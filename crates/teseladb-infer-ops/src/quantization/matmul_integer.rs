@@ -143,7 +143,28 @@ pub(crate) fn gemm_batch(
     batch: &[Batch],
     c: &mut [i32],
 ) -> Result<(), KernelError> {
-    let products = batch
+    let products = products(
+        base,
+        (m, n, k),
+        (a, a_signed, zero_point_a),
+        (b_data, b_signed),
+        (b_zero_points, per_column),
+        batch,
+    )?;
+    let outputs = c.chunks_mut((m * n).max(1)).take(batch.len()).collect();
+    qgemm_batch(parallel, base.kernel, &products, outputs, n).map_err(|e| invalid(e.to_string()))
+}
+
+/// The quantized products of the matrices `batch`, for [`gemm_batch`] or a batch with an output processor.
+pub(crate) fn products<'a>(
+    base: &'a MatMulIntegerBase,
+    (m, n, k): (usize, usize, usize),
+    (a, a_signed, zero_point_a): (&'a [u8], bool, u8),
+    (b_data, b_signed): (Option<&'a [u8]>, bool),
+    (b_zero_points, per_column): (&'a [u8], bool),
+    batch: &[Batch],
+) -> Result<Vec<QGemm<'a>>, KernelError> {
+    batch
         .iter()
         .map(|at| {
             let b = match (&base.packed_b, b_data) {
@@ -161,9 +182,7 @@ pub(crate) fn gemm_batch(
             let a = QuantOperand { data: &a[at.a..], ld: k, signed: a_signed };
             Ok(QGemm { m, n, k, a, zero_point_a, b, zero_point_b })
         })
-        .collect::<Result<Vec<_>, KernelError>>()?;
-    let outputs = c.chunks_mut((m * n).max(1)).take(batch.len()).collect();
-    qgemm_batch(parallel, base.kernel, &products, outputs, n).map_err(|e| invalid(e.to_string()))
+        .collect()
 }
 
 /// The kernel of MatMulInteger.

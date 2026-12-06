@@ -96,6 +96,63 @@ fn batch_split_along_columns_writes_c_in_place() {
     assert_eq!(check_batch((2, 40, 1_639), 1, true, 8), 3);
 }
 
+/// The output processor runs inside each share on its sums and writes the share's own rows and columns of the
+/// processed output, every element once (`MLAS_QGEMM_OUTPUT_PROCESSOR::Process`): sums doubled into `i64` here, against the
+/// sums of the batch without a processor.
+#[test]
+fn processor_runs_inside_each_share_on_its_rows_and_columns() {
+    use super::qgemm_batch_with;
+    use crate::inplace::StridedMut;
+    use std::ops::Range;
+    for ((m, n, k), batch, threads, tasks) in
+        [((33, 20, 200), 2, 4, 4), ((2, 40, 1_639), 1, 8, 3), ((64, 64, 16), 1, 1, 0)]
+    {
+        let a = bytes(batch * m * k, 1);
+        let b = bytes(k * n, 2);
+        let kernel = QuantKernel::scalar();
+        let products: Vec<QGemm<'_>> = (0..batch)
+            .map(|i| QGemm {
+                m,
+                n,
+                k,
+                a: QuantOperand { data: &a[i * m * k..], ld: k, signed: false },
+                zero_point_a: 3,
+                b: QuantB::Plain(QuantOperand { data: &b, ld: n, signed: false }),
+                zero_point_b: ZeroPointB::Tensor(7),
+            })
+            .collect();
+        let mut plain = vec![0i32; batch * m * n];
+        qgemm_batch(&Counting::new(1), kernel, &products, plain.chunks_mut(m * n).collect(), n)
+            .expect("a valid batch");
+        let process = |index: usize,
+                       columns: Range<usize>,
+                       sums: &mut StridedMut<'_, i32>,
+                       out: &mut StridedMut<'_, i64>| {
+            assert!(index < batch && columns.len() == sums.cols() && columns.end <= n);
+            for row in 0..sums.rows() {
+                for (o, &s) in out.row_mut(row).iter_mut().zip(sums.row(row)) {
+                    *o = 2 * i64::from(s);
+                }
+            }
+            Ok(())
+        };
+        let pool = Counting::new(threads);
+        let mut sums = vec![0i32; batch * m * n];
+        let mut doubled = vec![-1i64; batch * m * n];
+        qgemm_batch_with(
+            &pool,
+            kernel,
+            (&products, sums.chunks_mut(m * n).collect(), n),
+            (doubled.chunks_mut(m * n).collect(), n),
+            &process,
+        )
+        .expect("a valid batch");
+        assert_eq!(sums, plain);
+        assert_eq!(doubled, plain.iter().map(|&s| 2 * i64::from(s)).collect::<Vec<_>>());
+        assert_eq!(pool.tasks.get(), tasks, "[{m},{n},{k}] × {batch} on {threads}");
+    }
+}
+
 #[test]
 fn batch_of_mixed_shapes_or_short_outputs_is_refused() {
     let a = [1u8; 8];

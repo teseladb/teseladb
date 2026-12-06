@@ -2,24 +2,28 @@
 // Origin: 33e7429923d400a992f24b9c12d8fc7aa66e4159e34ff8fae250655dac4e25c9
 //! QLinearMatMul of the standard domain (026 T260, FR-117), from the original's `quantize_linear_matmul.cc` and
 //! `.h`: the checks of the scales and zero points, the batched quantized product of [`super::matmul_integer`] (with
-//! its packed weight `B`), and each product's 32-bit sums requantized into the output with the scale
-//! `a_scale · b_scale / y_scale`, for the tensor or per column, and the output's zero point (the original's
-//! `MLAS_QGEMM_REQUANT_OUTPUT_PROCESSOR`, that is `MlasRequantizeOutput`).
+//! its packed weight `B`) split over the job's threads, and each share's 32-bit sums requantized by the share's own
+//! task into its rows and columns of the output with the scale `a_scale · b_scale / y_scale`, for the tensor or per
+//! column, and the output's zero point (the original's `MLAS_QGEMM_REQUANT_OUTPUT_PROCESSOR`, that is
+//! `MlasRequantizeOutput`, called inside `MlasGemmBatch`).
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use teseladb_infer::exec::{
-    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
+    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, Element, Tensor};
+use teseladb_infer_math::inplace::StridedMut;
 use teseladb_infer_math::platform::FloatKernel;
+use teseladb_infer_math::qgemm::{QGemm, QGemmError, qgemm_batch_with};
 use teseladb_infer_math::quant::{QuantByte, Requant, RequantScale, Window, requantize_output};
 
 use super::common::{
     bytes, def, first_byte, invalid, is_b_quant_param_supported, is_scalar_or_1_element_vector,
     quant_param_offsets,
 };
-use super::matmul_integer::{Batch, MatMulIntegerBase, gemm_batch};
+use super::matmul_integer::{Batch, MatMulIntegerBase, products};
 use crate::math::linalg::matmul_helper::MatMulComputeHelper;
 
 const IN_A: usize = 0;
@@ -41,36 +45,59 @@ fn enforce(condition: bool, message: &str) -> Result<(), KernelError> {
     if condition { Ok(()) } else { Err(invalid(message)) }
 }
 
+/// What the requantization of each share reads: the scales, the offset of each product's scales and the output's zero
+/// point.
+type RequantParams<'a> = (&'a [f32], &'a [usize], i32);
+
 impl QLinearMatMul {
-    fn requantize<T: QuantByte + Element>(
+    /// The batched product with the original's `MLAS_QGEMM_REQUANT_OUTPUT_PROCESSOR` (`quantize_linear_matmul.cc:162`):
+    /// each share requantizes its own sums into its rows and columns of the output, on its own thread.
+    fn run<T: QuantByte + Element + Send>(
         &self,
-        sums: &[i32],
+        parallel: &dyn Parallel,
+        (products, sums, n): (&[QGemm<'_>], &mut [i32], usize),
         y: &mut Tensor<'_>,
-        offsets: &[usize],
-        (m, n): (usize, usize),
-        (scales, scale_offsets, zero_point): (&[f32], &[usize], i32),
+        (scales, scale_offsets, zero_point): RequantParams<'_>,
     ) -> Result<(), KernelError> {
-        let out = y.as_mut_slice::<T>()?;
-        for (i, &o) in offsets.iter().enumerate() {
+        let len = sums.len() / products.len().max(1);
+        let outputs = sums.chunks_mut(len.max(1)).take(products.len()).collect();
+        let processed =
+            y.as_mut_slice::<T>()?.chunks_mut(len.max(1)).take(products.len()).collect();
+        let kernel = self.float_kernel;
+        let process = |index: usize,
+                       columns: Range<usize>,
+                       sums: &mut StridedMut<'_, i32>,
+                       out: &mut StridedMut<'_, T>| {
             let scale = if scales.len() > 1 {
-                RequantScale::PerColumn(&scales[scale_offsets[i]..])
+                RequantScale::PerColumn(&scales[scale_offsets[index] + columns.start..])
             } else {
                 RequantScale::PerTensor(scales[0])
             };
             let requant = Requant { bias: None, scale, zero_point };
-            let window = Window { start_m: 0, start_n: 0, count_m: m, count_n: n };
-            requantize_output(
-                self.float_kernel,
-                &sums[i * m * n..],
-                n,
-                &mut out[o..],
-                n,
-                &requant,
-                window,
-            )
-            .map_err(|e| invalid(format!("{e:?}")))?;
-        }
-        Ok(())
+            let window = Window { start_m: 0, start_n: 0, count_m: 1, count_n: columns.len() };
+            for row in 0..sums.rows() {
+                let ld = columns.len();
+                requantize_output(
+                    kernel,
+                    sums.row(row),
+                    ld,
+                    out.row_mut(row),
+                    ld,
+                    &requant,
+                    window,
+                )
+                .map_err(|_| QGemmError::ShortC)?;
+            }
+            Ok(())
+        };
+        qgemm_batch_with(
+            parallel,
+            self.base.kernel,
+            (products, outputs, n),
+            (processed, n),
+            &process,
+        )
+        .map_err(|e| invalid(e.to_string()))
     }
 }
 
@@ -146,6 +173,10 @@ impl OpKernel for QLinearMatMul {
             return Ok(());
         }
         let (m, n) = (helper.m(), helper.n());
+        // The output's matrices follow one another, as the original's `Y + helper.OutputOffsets()[i]` of `M · N`.
+        if helper.output_offsets().iter().enumerate().any(|(i, &out)| out != i * m * n) {
+            return Err(invalid("QLinearMatmul : the output's matrices are not contiguous"));
+        }
         let mut sums = vec![0i32; m * n * helper.output_offsets().len()];
         let batch: Vec<Batch> = (0..helper.output_offsets().len())
             .map(|i| Batch {
@@ -154,21 +185,19 @@ impl OpKernel for QLinearMatMul {
                 b_zero_point: zp_offsets[i],
             })
             .collect();
-        gemm_batch(
+        let products = products(
             &self.base,
-            parallel,
             (m, n, k),
             (&a_bytes, a_signed, zero_point_a),
             (b_data.as_deref(), b_signed),
             (&b_zero_points, per_column),
             &batch,
-            &mut sums,
         )?;
         let params = (&output_scales[..], &scale_offsets[..], output_offset);
-        let offsets = helper.output_offsets();
+        let product = (&products[..], &mut sums[..], n);
         match y.dtype() {
-            DataType::I8 => self.requantize::<i8>(&sums, y, offsets, (m, n), params),
-            _ => self.requantize::<u8>(&sums, y, offsets, (m, n), params),
+            DataType::I8 => self.run::<i8>(parallel, product, y, params),
+            _ => self.run::<u8>(parallel, product, y, params),
         }
     }
 

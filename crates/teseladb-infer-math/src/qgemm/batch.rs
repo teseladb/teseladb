@@ -12,7 +12,7 @@ use std::ops::Range;
 
 use super::{QGemm, QGemmError, QuantKernel, check};
 use crate::gemm::BatchSplit;
-use crate::inplace::{Region, split_regions};
+use crate::inplace::{Region, StridedMut, split_regions};
 use crate::parallel::{Parallel, maximum_thread_count, partition_work, try_simple_parallel};
 
 /// Multiplications of the batch per thread it asks for (`MLAS_QGEMM_THREAD_COMPLEXITY`).
@@ -70,6 +70,51 @@ pub fn qgemm_batch(
     outputs: Vec<&mut [i32]>,
     ldc: usize,
 ) -> Result<(), QGemmError> {
+    run_batch::<i32>(parallel, kernel, products, outputs, ldc, None)
+}
+
+/// What each share does with its sums once written, the original's output processor of `MlasGemmBatch`
+/// (`MLAS_QGEMM_OUTPUT_PROCESSOR::Process`, called by the share's own thread): it gets the product's index, the
+/// columns of the share in the product, the share's sums and the share's region of the processed output.
+pub type ShareProcessor<'p, T> = dyn Fn(
+        usize,
+        Range<usize>,
+        &mut StridedMut<'_, i32>,
+        &mut StridedMut<'_, T>,
+    ) -> Result<(), QGemmError>
+    + Sync
+    + 'p;
+
+/// [`qgemm_batch`] with an output processor: product `i`'s sums go to `outputs[i]` as there, then each share hands its
+/// sums and its rows and columns of `processed[i]` (leading dimension `ld_processed`) to `process` on its own thread,
+/// as the original's requantization or scaling inside each share (`quantize_linear_matmul.cc:162-172`,
+/// `dynamic_quantize_matmul.cc`).
+///
+/// # Errors
+///
+/// Those of [`qgemm_batch`], [`QGemmError::ShortC`] when `processed` does not match the products, and the first error
+/// `process` gives, in the order of the shares.
+pub fn qgemm_batch_with<T: Send>(
+    parallel: &dyn Parallel,
+    kernel: QuantKernel,
+    (products, outputs, ldc): (&[QGemm<'_>], Vec<&mut [i32]>, usize),
+    (processed, ld_processed): (Vec<&mut [T]>, usize),
+    process: &ShareProcessor<'_, T>,
+) -> Result<(), QGemmError> {
+    run_batch(parallel, kernel, products, outputs, ldc, Some((processed, ld_processed, process)))
+}
+
+/// The processed outputs, their leading dimension and the processor of [`qgemm_batch_with`].
+type Post<'a, 'p, T> = (Vec<&'a mut [T]>, usize, &'p ShareProcessor<'p, T>);
+
+fn run_batch<T: Send>(
+    parallel: &dyn Parallel,
+    kernel: QuantKernel,
+    products: &[QGemm<'_>],
+    outputs: Vec<&mut [i32]>,
+    ldc: usize,
+    post: Option<Post<'_, '_, T>>,
+) -> Result<(), QGemmError> {
     let Some(first) = products.first() else {
         return if outputs.is_empty() { Ok(()) } else { Err(QGemmError::ShortC) };
     };
@@ -82,31 +127,59 @@ pub fn qgemm_batch(
         signs.push(product.check(kernel)?);
         check(c.len(), (m, n), ldc, QGemmError::ShortC)?;
     }
+    let (processed, ld_processed, process) = match post {
+        Some((processed, ld, process)) => {
+            if processed.len() != products.len() {
+                return Err(QGemmError::ShortC);
+            }
+            for p in &processed {
+                check(p.len(), (m, n), ld, QGemmError::ShortC)?;
+            }
+            (processed.into_iter().map(Some).collect(), ld, Some(process))
+        }
+        None => ((0..products.len()).map(|_| None).collect::<Vec<_>>(), 0, None),
+    };
     if m == 0 || n == 0 {
         return Ok(());
     }
     let split = qgemm_batch_split((m, n, k), products.len(), maximum_thread_count(parallel));
     let shares = shares(split, m, n);
-    let regions: Vec<Region> = shares
-        .iter()
-        .map(|(rows, columns)| Region {
-            offset: rows.start * ldc + columns.start,
-            rows: rows.len(),
-            cols: columns.len(),
-            ld: ldc,
-        })
-        .collect();
+    let regions = |ld: usize| -> Vec<Region> {
+        shares
+            .iter()
+            .map(|(rows, columns)| Region {
+                offset: rows.start * ld + columns.start,
+                rows: rows.len(),
+                cols: columns.len(),
+                ld,
+            })
+            .collect()
+    };
+    let (c_regions, p_regions) = (regions(ldc), regions(ld_processed));
     let mut tasks = Vec::with_capacity(split.tasks(products.len()));
-    for ((product, c), &b_signed) in products.iter().zip(outputs).zip(&signs) {
+    let items = products.iter().zip(outputs).zip(processed).zip(&signs).enumerate();
+    for (index, (((product, c), processed), &b_signed)) in items {
         // The shares were checked against `C` above; a refusal here is a defect of this module.
-        let views = split_regions(c, &regions).map_err(|_| QGemmError::ShortC)?;
-        for (share, view) in shares.iter().cloned().zip(views) {
-            let mut view = Some(view);
+        let views = split_regions(c, &c_regions).map_err(|_| QGemmError::ShortC)?;
+        let mut targets: Vec<Option<StridedMut<'_, T>>> = match processed {
+            Some(p) => split_regions(p, &p_regions)
+                .map_err(|_| QGemmError::ShortC)?
+                .into_iter()
+                .map(Some)
+                .collect(),
+            None => shares.iter().map(|_| None).collect(),
+        };
+        for ((share, view), target) in shares.iter().cloned().zip(views).zip(targets.drain(..)) {
+            let mut slot = Some((view, target));
             tasks.push(move || {
-                if let Some(view) = view.take() {
-                    product.run_share(kernel, b_signed, share.clone(), view);
+                let Some((mut view, target)) = slot.take() else { return Ok(()) };
+                product.run_share(kernel, b_signed, share.clone(), view.reborrow());
+                match (process, target) {
+                    (Some(process), Some(mut target)) => {
+                        process(index, share.1.clone(), &mut view, &mut target)
+                    }
+                    _ => Ok::<(), QGemmError>(()),
                 }
-                Ok::<(), QGemmError>(())
             });
         }
     }

@@ -31,7 +31,7 @@ pub mod symm;
 #[cfg(test)]
 mod tests;
 
-pub use batch::{qgemm_batch, qgemm_batch_split};
+pub use batch::{ShareProcessor, qgemm_batch, qgemm_batch_split, qgemm_batch_with};
 use kernel::Path;
 pub use kernel::QuantKernel;
 use pack::{GROUP_BYTES, PANEL, ROWS, padded_k, to_sign, value};

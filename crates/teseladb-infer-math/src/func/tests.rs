@@ -441,6 +441,35 @@ fn transpose_every_type_and_shape() {
     check_transpose::<u32>(|i| 0x7fa0_0000 | i as u32);
 }
 
+/// `transpose.cpp:1148-1156`: `min(threads, M)` tasks over the rows of the input, each writing its columns of the
+/// output in place, the same bits as the transpose on one thread.
+#[test]
+fn threaded_transpose_splits_the_rows_as_the_original() {
+    use crate::parallel::testing::Counting;
+    fn tasks<T: super::TransposeElement + Send + Sync + PartialEq + std::fmt::Debug>(
+        make: fn(usize) -> T,
+        (m, n, threads): (usize, usize, usize),
+    ) -> usize {
+        let input: Vec<T> = (0..m * n).map(make).collect();
+        let mut alone = vec![make(usize::MAX); m * n];
+        super::transpose(&input, &mut alone, m, n).unwrap();
+        let mut output = vec![make(usize::MAX); m * n];
+        let pool = Counting::new(threads);
+        super::transpose_threaded(&pool, &input, &mut output, m, n).unwrap();
+        assert_eq!(output, alone, "[{m},{n}] on {threads} threads");
+        pool.tasks.get()
+    }
+    // 4 threads over 19 rows: 4 tasks of 5, 5, 5 and 4 rows; the blocks of 8 and of 4 cross the shares' edges.
+    assert_eq!(tasks::<u8>(|i| (i % 251) as u8, (19, 21, 4)), 4);
+    assert_eq!(tasks::<u16>(|i| i as u16, (19, 21, 4)), 4);
+    assert_eq!(tasks::<f32>(|i| i as f32, (19, 21, 4)), 4);
+    // More threads than rows: one task per row.
+    assert_eq!(tasks::<u8>(|i| (i % 251) as u8, (3, 40, 16)), 3);
+    // One row, or one thread: the calling thread.
+    assert_eq!(tasks::<u8>(|i| (i % 251) as u8, (1, 40, 16)), 0);
+    assert_eq!(tasks::<u32>(|i| i as u32, (64, 64, 1)), 0);
+}
+
 #[test]
 fn transpose_rejects_a_wrong_shape() {
     let mut out = [0u8; 6];

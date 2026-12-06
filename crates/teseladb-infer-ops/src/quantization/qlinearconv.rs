@@ -18,20 +18,30 @@
 //!   the filters are not constant) of the input's columns, padding filled with the input's zero point.
 //!
 //! The last three give 32-bit sums of the output's channels-last layout, requantized with the bias, the scale
-//! `x_scale · w_scale / y_scale` of each channel and the output's zero point (`MlasRequantizeOutput`). The symmetric
-//! convolution and the depthwise one read the input channels last, through the original's indirection buffer
-//! (`Im2col` of `math_cpu.cc` for `NHWC`), with a row of the input's zero point as padding. The products read the
-//! input's columns in the order of `Im2col` for `NCHW` (input channel, then kernel element), and the filters are
-//! reordered the same way, which gives the original's sums.
+//! `x_scale · w_scale / y_scale` of each channel and the output's zero point (`MlasRequantizeOutput`). Every routine
+//! reads the input channels last, transposed from each image with the job's threads (`MlasTranspose` with the pool,
+//! `qlinearconv.cc:823`), and the output is transposed back the same way (`:1037`). The convolutions read the input
+//! through the original's indirection buffer (`Im2col` of `math_cpu.cc` for `NHWC`), with a row of the input's zero
+//! point as padding; the products read the columns of `Im2col` for `NHWC` (kernel element, then input channel), with
+//! the filters reordered the same way (`ReorderFilter`), or the input itself for a pointwise convolution with strides
+//! of 1 and no padding.
+//!
+//! The split follows the original's `Compute`: the pixels of each image in stripes of `ComputeOutputStride`
+//! (`qlinearconv_split`), one task per stripe with `TrySimpleParallelFor`, each building the indirection or the columns
+//! of its own pixels (for kernels of more than two axes the columns of every group are built before the tasks, as the
+//! original does) and writing its own pixels of the output. The original's `parallel_batch`, the stripes of every
+//! image in one parallel section, runs only for its channels-last kernel (`NhwcQLinearConv` of its own domain), which
+//! the copy does not register.
 
 use std::borrow::Cow;
 
 use teseladb_infer::exec::parallel::try_simple_parallel_for;
 use teseladb_infer::exec::{
-    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
+    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, Element, Tensor};
 use teseladb_infer_math::conv::sym::{ConvSym, ConvSymParams, SymInput};
+use teseladb_infer_math::func::{self, TransposeElement};
 use teseladb_infer_math::platform::FloatKernel;
 use teseladb_infer_math::qgemm::symm::{SymmPackedB, SymmQgemm, SymmQgemmData, SymmShape};
 use teseladb_infer_math::qgemm::{
@@ -42,7 +52,7 @@ use teseladb_infer_math::quant::{
 };
 
 use super::common::{bytes, def, invalid, is_scalar_or_1_element_vector};
-use super::conv_integer::{ColumnGeometry, im2col_bytes};
+use super::conv_integer::ColumnGeometry;
 use super::qlinearconv_split::{Split, compute_output_stride};
 use crate::nn::conv::conv_attributes::{ConvAttributes, signed_dims};
 use crate::nn::conv::convolution::shape_of;
@@ -137,13 +147,20 @@ fn act_value(b: u8, signed: bool) -> i32 {
     if signed { i32::from(b as i8) } else { i32::from(b) }
 }
 
-/// The original's `ReorderFilter` for one group: filter `oc` of `group_output_channels`, of `kernel_dim` values, becomes
-/// column `oc` of a `kernel_dim × group_output_channels` matrix.
-fn reorder_group(w: &[u8], group_output_channels: usize, kernel_dim: usize) -> Vec<u8> {
-    let mut out = vec![0u8; kernel_dim * group_output_channels];
-    for oc in 0..group_output_channels {
-        for kd in 0..kernel_dim {
-            out[kd * group_output_channels + oc] = w[oc * kernel_dim + kd];
+/// The original's `ReorderFilter` (`qlinearconv.cc:284-297`) for `output_channels` filters of `input_channels ×
+/// kernel_size` values: the filters as the columns of a matrix whose rows go by kernel element, then input channel.
+fn reorder_group(
+    w: &[u8],
+    output_channels: usize,
+    input_channels: usize,
+    kernel_size: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(output_channels * input_channels * kernel_size);
+    for k in 0..kernel_size {
+        for ic in 0..input_channels {
+            for oc in 0..output_channels {
+                out.push(w[(oc * input_channels + ic) * kernel_size + k]);
+            }
         }
     }
     out
@@ -154,6 +171,8 @@ fn reorder_group(w: &[u8], group_output_channels: usize, kernel_dim: usize) -> V
 struct GroupShape {
     groups: usize,
     output_channels: usize,
+    input_channels: usize,
+    kernel_size: usize,
     kernel_dim: usize,
 }
 
@@ -167,6 +186,8 @@ impl GroupShape {
         Some(GroupShape {
             groups: group as usize,
             output_channels: (m / group) as usize,
+            input_channels: w_dims[1] as usize,
+            kernel_size: kernel_size as usize,
             kernel_dim: (w_dims[1] * kernel_size) as usize,
         })
     }
@@ -181,7 +202,12 @@ impl GroupShape {
         let per_group = self.output_channels * self.kernel_dim;
         (0..self.groups)
             .map(|g| {
-                let b = reorder_group(&w[g * per_group..], self.output_channels, self.kernel_dim);
+                let b = reorder_group(
+                    &w[g * per_group..],
+                    self.output_channels,
+                    self.input_channels,
+                    self.kernel_size,
+                );
                 let operand = QuantOperand { data: &b, ld: self.output_channels, signed };
                 PackedQuantB::new(
                     kernel,
@@ -196,16 +222,26 @@ impl GroupShape {
     }
 }
 
-/// The original's `Im2col<T, StorageOrder::NHWC>` that fills an indirection buffer, over every output from 0: for each
-/// output and each element of the kernel, the offset of its input pixel (`channels` values) in an image stored
+/// The original's `Im2col<T, StorageOrder::NHWC>` that fills an indirection buffer, over the outputs `outputs`: for
+/// each output and each element of the kernel, the offset of its input pixel (`channels` values) in an image stored
 /// channels last, or `padding` where the element falls in the padding.
-fn indirection(g: &ColumnGeometry<'_>, channels: usize, padding: usize) -> Vec<usize> {
+fn indirection(
+    g: &ColumnGeometry<'_>,
+    channels: usize,
+    padding: usize,
+    outputs: std::ops::Range<usize>,
+) -> Vec<usize> {
     let rank = g.kernel.len();
-    let outputs: i64 = g.columns.iter().product();
     let kernel_size: i64 = g.kernel.iter().product();
-    let mut out = Vec::with_capacity((outputs * kernel_size) as usize);
+    let mut out = Vec::with_capacity(outputs.len() * kernel_size as usize);
+    // The position of the first output, as the original's `output_start` split over the axes.
     let mut d_output = vec![0i64; rank];
-    for _ in 0..outputs {
+    let mut rest = outputs.start as i64;
+    for d in (0..rank).rev() {
+        d_output[d] = rest % g.columns[d].max(1);
+        rest /= g.columns[d].max(1);
+    }
+    for _ in outputs {
         let mut d_kernel = vec![0i64; rank];
         for _ in 0..kernel_size {
             let mut index_im = 0i64;
@@ -234,12 +270,18 @@ fn next_position(index: &mut [i64], dims: &[i64]) {
     }
 }
 
-/// An image of `channels × pixels` values stored channels last (`MlasTranspose`).
-fn to_channels_last(image: &[u8], channels: usize, pixels: usize, out: &mut [u8]) {
-    for c in 0..channels {
-        for p in 0..pixels {
-            out[p * channels + c] = image[c * pixels + p];
-        }
+/// The columns of `count` output pixels for one group, from the input stored channels last: for each pixel and each
+/// element of the kernel, the group's `input_channels` values of the input pixel `offsets` gives, the padding row
+/// where it falls in the padding (the original's `Im2col` for `NHWC` into a column buffer).
+fn gather_columns(
+    data: &[u8],
+    offsets: &[usize],
+    (first_channel, input_channels): (usize, usize),
+    rows: &mut [u8],
+) {
+    for (row, &offset) in rows.chunks_exact_mut(input_channels.max(1)).zip(offsets) {
+        let from = offset + first_channel;
+        row.copy_from_slice(&data[from..from + input_channels]);
     }
 }
 
@@ -442,8 +484,12 @@ impl QLinearConv {
         let per_group = group_output_channels * kernel_dim;
         let packs = (0..group_count)
             .map(|g| {
-                let reordered =
-                    reorder_group(&w[g * per_group..], group_output_channels, kernel_dim);
+                let reordered = reorder_group(
+                    &w[g * per_group..],
+                    group_output_channels,
+                    group_input_channels,
+                    kernel_size,
+                );
                 let reordered: Vec<i8> = reordered.into_iter().map(|b| b as i8).collect();
                 symm.pack_b(
                     (group_output_channels, kernel_dim),
@@ -492,7 +538,10 @@ impl QLinearConv {
         Ok((g, y_dims))
     }
 
-    fn run<T: QuantByte + Element>(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
+    fn run<T: QuantByte + Element + TransposeElement + Send + Sync>(
+        &self,
+        ctx: &mut KernelContext<'_>,
+    ) -> Result<(), KernelError> {
         let parallel = ctx.parallel();
         let x = ctx.required_input(IN_X)?;
         let w_input = if self.prepared.is_some() { None } else { Some(ctx.required_input(IN_W)?) };
@@ -519,7 +568,7 @@ impl QLinearConv {
         let reordered: Option<Cow<'_, [u8]>> = match (&self.prepared, w_input) {
             (Some(Prepared { w: PreparedW::Reordered(r), .. }), _) => Some(Cow::Borrowed(r)),
             (None, Some(w)) if group_input_channels == 1 && group_output_channels == 1 => {
-                Some(Cow::Owned(reorder_group(&bytes(w)?, m as usize, kernel_size as usize)))
+                Some(Cow::Owned(reorder_group(&bytes(w)?, m as usize, 1, kernel_size as usize)))
             }
             _ => None,
         };
@@ -601,9 +650,9 @@ impl QLinearConv {
         }
     }
 
-    /// The symmetric convolution of each image, its input channels last through the indirection buffer (or read
-    /// directly for a pointwise convolution with strides of 1 and no padding) and its output transposed back.
-    fn run_symmetric<T: QuantByte>(
+    /// The symmetric convolution of each image, its input channels last through the indirection buffer of each stripe
+    /// (or read directly for a pointwise convolution with strides of 1 and no padding), its output transposed back.
+    fn run_symmetric<T: QuantByte + TransposeElement + Send + Sync>(
         &self,
         x_data: &[u8],
         y: &mut [T],
@@ -623,22 +672,26 @@ impl QLinearConv {
         let depthwise = path == ConvPath::SymmetricDepthwise;
         let direct = !depthwise && im.kernel_size == 1 && self.has_strides_one_and_no_padding();
         let input_len = im.channels * im.input_pixels;
-        let offsets =
-            if direct { Vec::new() } else { indirection(&g.columns(), im.channels, input_len) };
-        // The input channels last, then a row of the input's zero point for the padding.
+        let columns = g.columns();
         let mut data = vec![params.x_zero_point; input_len + im.channels];
         let mut output = vec![0u8; im.output_pixels * im.m];
+        let mut nhwc = vec![T::from_i32(0); im.output_pixels * im.m];
         let (ic, ks) = (im.channels, im.kernel_size);
         for image in 0..im.n {
-            to_channels_last(&x_data[image * input_len..], im.channels, im.input_pixels, &mut data);
-            let (data, offsets) = (&data, &offsets);
-            // One slice of `stride_m` output pixels.
-            let work = |t: usize, out: &mut [u8]| {
+            self.channels_last(split.parallel, &x_data[image * input_len..], &mut data, im)?;
+            let data = &data;
+            // One stripe of `stride_m` output pixels, its indirection built by the task.
+            let work = |t: usize, (out, values): (&mut [u8], &mut [T])| {
                 let (start, count) = (t * split.stride_m, out.len() / im.m);
+                let offsets = if direct {
+                    Vec::new()
+                } else {
+                    indirection(&columns, im.channels, input_len, start..start + count)
+                };
                 let input = if direct {
                     SymInput::Direct(&data[start * ic..(start + count) * ic])
                 } else {
-                    SymInput::Indirect { data, offsets: &offsets[start * ks..(start + count) * ks] }
+                    SymInput::Indirect { data, offsets: &offsets[..count * ks] }
                 };
                 let p = ConvSymParams {
                     input,
@@ -654,23 +707,27 @@ impl QLinearConv {
                 };
                 let done =
                     if depthwise { conv_sym.run_depthwise(&p, out) } else { conv_sym.run(&p, out) };
-                done.map_err(|e| invalid(e.to_string()))
-            };
-            let chunks = output.chunks_mut(split.stride_m * im.m).collect();
-            try_simple_parallel_for(split.parallel, chunks, &work)?;
-            let y_image = &mut y[image * im.m * im.output_pixels..];
-            for (pixel, values) in output.chunks_exact(im.m).enumerate() {
-                for (c, &v) in values.iter().enumerate() {
-                    y_image[c * im.output_pixels + pixel] =
-                        T::from_i32(act_value(v, self.act_signed));
+                done.map_err(|e| invalid(e.to_string()))?;
+                for (v, &b) in values.iter_mut().zip(out.iter()) {
+                    *v = T::from_i32(act_value(b, self.act_signed));
                 }
-            }
+                Ok::<(), KernelError>(())
+            };
+            let step = split.stride_m * im.m;
+            let chunks = output.chunks_mut(step).zip(nhwc.chunks_mut(step)).collect();
+            try_simple_parallel_for(split.parallel, chunks, &work)?;
+            self.channels_first(
+                split.parallel,
+                &nhwc,
+                &mut y[image * im.m * im.output_pixels..],
+                im,
+            )?;
         }
         Ok(())
     }
 
     /// The depthwise convolution of each image (`MlasConvDepthwise`) into 32-bit sums, requantized and transposed back.
-    fn run_depthwise<T: QuantByte>(
+    fn run_depthwise<T: QuantByte + TransposeElement + Send + Sync>(
         &self,
         x_data: &[u8],
         y: &mut [T],
@@ -680,17 +737,19 @@ impl QLinearConv {
         (filter, w_signed, split): (&[u8], bool, Split<'_>),
     ) -> Result<(), KernelError> {
         let input_len = im.channels * im.input_pixels;
-        let offsets = indirection(&g.columns(), im.channels, input_len);
+        let columns = g.columns();
         let mut data = vec![params.x_zero_point; input_len + im.channels];
         let mut sums = vec![0i32; im.output_pixels * im.m];
         let mut nhwc = vec![T::from_i32(0); im.output_pixels * im.m];
         let requant = params.requant();
         let ks = im.kernel_size;
         for image in 0..im.n {
-            to_channels_last(&x_data[image * input_len..], im.channels, im.input_pixels, &mut data);
-            let rows: Vec<&[u8]> = offsets.iter().map(|&o| &data[o..o + im.channels]).collect();
+            self.channels_last(split.parallel, &x_data[image * input_len..], &mut data, im)?;
+            let data = &data;
             let work = |t: usize, (sums, nhwc): (&mut [i32], &mut [T])| {
                 let (start, count) = (t * split.stride_m, sums.len() / im.m);
+                let offsets = indirection(&columns, im.channels, input_len, start..start + count);
+                let rows: Vec<&[u8]> = offsets.iter().map(|&o| &data[o..o + im.channels]).collect();
                 let dw = DepthwiseParams {
                     input_zero_point: i32::from(params.x_zero_point),
                     input_signed: self.act_signed,
@@ -700,21 +759,27 @@ impl QLinearConv {
                     output_count: count,
                     kernel_size: ks,
                 };
-                let rows = &rows[start * ks..(start + count) * ks];
-                conv_depthwise(self.float_kernel, rows, filter, sums, &dw)
+                conv_depthwise(self.float_kernel, &rows, filter, sums, &dw)
                     .map_err(|e| invalid(format!("{e:?}")))?;
                 self.requantize_rows(sums, nhwc, im.m, &requant)
             };
             let step = split.stride_m * im.m;
             let chunks = sums.chunks_mut(step).zip(nhwc.chunks_mut(step)).collect();
             try_simple_parallel_for(split.parallel, chunks, &work)?;
-            to_channels_first(&nhwc, &mut y[image * im.m * im.output_pixels..], im);
+            self.channels_first(
+                split.parallel,
+                &nhwc,
+                &mut y[image * im.m * im.output_pixels..],
+                im,
+            )?;
         }
         Ok(())
     }
 
-    /// The general or the symmetric product of each image and group over the filters packed per group.
-    fn run_gemm<T: QuantByte>(
+    /// The general or the symmetric product of each image and group over the filters packed per group, the input
+    /// channels last: read in place for a pointwise convolution with strides of 1 and no padding, else through the
+    /// columns of each stripe, built by its task for kernels of one or two axes and before the tasks for more.
+    fn run_gemm<T: QuantByte + TransposeElement + Send + Sync>(
         &self,
         x_data: &[u8],
         y: &mut [T],
@@ -727,34 +792,59 @@ impl QLinearConv {
         let gout = im.m / groups;
         let group_input = im.channels / groups;
         let kernel_dim = group_input * im.kernel_size;
-        let geometry = g.columns();
-        let mut col = vec![0u8; kernel_dim * im.output_pixels];
-        // The columns of every group as the rows of its product: one row per output pixel (channels last).
-        let mut rows = vec![vec![0u8; kernel_dim * im.output_pixels]; groups];
+        let input_len = im.channels * im.input_pixels;
+        let columns = g.columns();
+        let direct = im.kernel_size == 1 && self.has_strides_one_and_no_padding();
+        let prebuilt = !direct && g.kernel_shape.len() > 2;
+        let mut data = vec![params.x_zero_point; input_len + im.channels];
+        // `qlinearconv.cc:835-851`: the columns of every group, built before the tasks for kernels of more than two
+        // axes.
+        let mut cols = vec![0u8; if prebuilt { groups * im.output_pixels * kernel_dim } else { 0 }];
+        let all_offsets = if prebuilt {
+            indirection(&columns, im.channels, input_len, 0..im.output_pixels)
+        } else {
+            Vec::new()
+        };
         let mut sums = vec![0i32; im.output_pixels * im.m];
         let mut nhwc = vec![T::from_i32(0); im.output_pixels * im.m];
         let requant = params.requant();
         let symm = SymmQgemm::new(self.kernel);
+        let shape = GemmShape { gout, kernel_dim };
         for image in 0..im.n {
-            let x_image = &x_data[image * im.channels * im.input_pixels..];
-            for (group, rows) in rows.iter_mut().enumerate() {
-                let x_group = &x_image[group * group_input * im.input_pixels..];
-                im2col_bytes(&geometry, kernel_dim as i64, x_group, &mut col, params.x_zero_point);
-                for (kd, row) in col.chunks_exact(im.output_pixels.max(1)).enumerate() {
-                    for (p, &v) in row.iter().enumerate() {
-                        rows[p * kernel_dim + kd] = v;
-                    }
-                }
+            self.channels_last(split.parallel, &x_data[image * input_len..], &mut data, im)?;
+            for (group, col) in
+                cols.chunks_exact_mut((im.output_pixels * kernel_dim).max(1)).enumerate()
+            {
+                gather_columns(&data, &all_offsets, (group * group_input, group_input), col);
             }
-            let rows = &rows;
+            let (data, cols) = (&data, &cols);
             let work = |t: usize, (sums, nhwc): (&mut [i32], &mut [T])| {
                 let (start, count) = (t * split.stride_m, sums.len() / im.m);
-                let a_range = start * kernel_dim..(start + count) * kernel_dim;
-                for (group, rows) in rows.iter().enumerate() {
+                let offsets = if direct || prebuilt {
+                    Vec::new()
+                } else {
+                    indirection(&columns, im.channels, input_len, start..start + count)
+                };
+                let mut col = vec![0u8; if direct || prebuilt { 0 } else { count * kernel_dim }];
+                for group in 0..groups {
+                    let (a, lda): (&[u8], usize) = if direct {
+                        (&data[start * im.channels + group * group_input..], im.channels)
+                    } else if prebuilt {
+                        let from = (group * im.output_pixels + start) * kernel_dim;
+                        (&cols[from..from + count * kernel_dim], kernel_dim)
+                    } else {
+                        gather_columns(
+                            data,
+                            &offsets,
+                            (group * group_input, group_input),
+                            &mut col,
+                        );
+                        (&col, kernel_dim)
+                    };
                     self.group_product(
                         (products, symm, params),
-                        (group, gout, kernel_dim),
-                        &rows[a_range.clone()],
+                        (group, shape),
+                        (a, lda, count),
                         &mut sums[group * gout..],
                         im.m,
                     )?;
@@ -764,21 +854,26 @@ impl QLinearConv {
             let step = split.stride_m * im.m;
             let chunks = sums.chunks_mut(step).zip(nhwc.chunks_mut(step)).collect();
             try_simple_parallel_for(split.parallel, chunks, &work)?;
-            to_channels_first(&nhwc, &mut y[image * im.m * im.output_pixels..], im);
+            self.channels_first(
+                split.parallel,
+                &nhwc,
+                &mut y[image * im.m * im.output_pixels..],
+                im,
+            )?;
         }
         Ok(())
     }
 
-    /// The product of one group over the rows `a` of some output pixels into `c`, rows `ldc` apart.
+    /// The product of one group over `count` rows of `a`, `lda` apart, into `c`, rows `ldc` apart.
     fn group_product(
         &self,
         (products, symm, params): (Products<'_>, Option<SymmQgemm>, &Params<'_>),
-        (group, gout, kernel_dim): (usize, usize, usize),
-        a: &[u8],
+        (group, shape): (usize, GemmShape),
+        (a, lda, count): (&[u8], usize, usize),
         c: &mut [i32],
         ldc: usize,
     ) -> Result<(), KernelError> {
-        let m = a.len() / kernel_dim.max(1);
+        let (gout, kernel_dim) = (shape.gout, shape.kernel_dim);
         let done = match products {
             Products::General(packs) => {
                 let zero_point_b = if params.w_zero_point_is_uniform {
@@ -787,10 +882,10 @@ impl QLinearConv {
                     ZeroPointB::Column(&params.w_zero_points[group * gout..])
                 };
                 QGemm {
-                    m,
+                    m: count,
                     n: gout,
                     k: kernel_dim,
-                    a: QuantOperand { data: a, ld: kernel_dim, signed: self.act_signed },
+                    a: QuantOperand { data: a, ld: lda, signed: self.act_signed },
                     zero_point_a: params.x_zero_point,
                     b: QuantB::Packed(&packs[group]),
                     zero_point_b,
@@ -799,12 +894,46 @@ impl QLinearConv {
             }
             Products::Symmetric(packs) => {
                 let symm = symm.ok_or_else(|| invalid("QLinearConv : no symmetric product"))?;
-                let shape = SymmShape { m, n: gout, k: kernel_dim };
-                let data = SymmQgemmData { a, lda: kernel_dim, b: &packs[group], c, ldc };
+                let shape = SymmShape { m: count, n: gout, k: kernel_dim };
+                let data = SymmQgemmData { a, lda, b: &packs[group], c, ldc };
                 symm.batch(shape, &mut [data])
             }
         };
         done.map_err(|e| invalid(e.to_string()))
+    }
+
+    /// An image stored channels first, transposed channels last into the start of `data` with the job's threads
+    /// (`MlasTranspose(X, C, input_image_size, thread_pool)`).
+    fn channels_last(
+        &self,
+        parallel: &dyn Parallel,
+        image: &[u8],
+        data: &mut [u8],
+        im: Images,
+    ) -> Result<(), KernelError> {
+        let len = im.channels * im.input_pixels;
+        func::transpose_threaded(
+            parallel,
+            &image[..len],
+            &mut data[..len],
+            im.channels,
+            im.input_pixels,
+        )
+        .map_err(|e| invalid(format!("{e:?}")))
+    }
+
+    /// An image's output stored channels last, transposed back channels first into `y_image` with the job's threads
+    /// (`MlasTranspose(output, Y, output_image_size, M, thread_pool)`).
+    fn channels_first<T: TransposeElement + Send + Sync>(
+        &self,
+        parallel: &dyn Parallel,
+        nhwc: &[T],
+        y_image: &mut [T],
+        im: Images,
+    ) -> Result<(), KernelError> {
+        let len = im.m * im.output_pixels;
+        func::transpose_threaded(parallel, nhwc, &mut y_image[..len], im.output_pixels, im.m)
+            .map_err(|e| invalid(format!("{e:?}")))
     }
 
     /// `MlasRequantizeOutput` of the sums of some output pixels, `m` channels each.
@@ -853,13 +982,11 @@ impl QLinearConv {
     }
 }
 
-/// An image's output stored channels last, transposed back to channels first (`MlasTranspose`).
-fn to_channels_first<T: Copy>(nhwc: &[T], y_image: &mut [T], im: Images) {
-    for (p, pixel) in nhwc.chunks_exact(im.m).enumerate() {
-        for (c, &v) in pixel.iter().enumerate() {
-            y_image[c * im.output_pixels + p] = v;
-        }
-    }
+/// The sizes of one group's product.
+#[derive(Clone, Copy)]
+struct GemmShape {
+    gout: usize,
+    kernel_dim: usize,
 }
 
 /// The filters of a product, packed per group.
@@ -923,7 +1050,7 @@ impl OpKernel for QLinearConv {
             None if group_input_channels != 1 || shape.output_channels != 1 => {
                 PreparedW::Gemm(shape.pack(self.kernel, self.act_signed, (&w, signed))?)
             }
-            None => PreparedW::Reordered(reorder_group(&w, output_channels, kernel_size)),
+            None => PreparedW::Reordered(reorder_group(&w, output_channels, 1, kernel_size)),
         };
         self.prepared = Some(Prepared { w: prepared, dims, signed });
         Ok(true)
