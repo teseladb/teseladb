@@ -1,5 +1,6 @@
 // Origin: 78502c3bf3707d5bed7054aed3c38fa2382821d04ebbde41d18a2af2e1f1dc37
 // Origin: 1c6a90f17f37ab3e1157a3442a42570efda3d5e8fa622bd227e40146cf70fe11
+// Origin: f6d7f028bd436fbf85bc538c14d0352f48a7550659099647b0f93b473d00b905
 //! The original's tests of the encoder optimizers (026 T289, FR-126, FR-128), with its graphs of
 //! `test/testdata/transform` where it reads one and its built graphs where it builds them. The cases that read a
 //! graph are generated from the original's test file by the lane's translator. The original also runs some built
@@ -8,7 +9,8 @@
 //! passes the check of structure of the load.
 
 use super::{
-    BiasGeluFusion, FastGeluFusion, GeluApproximation, GeluFusion, Level, QuickGeluFusion,
+    BiasGeluFusion, FastGeluFusion, GeluApproximation, GeluFusion, LayerNormFusion, Level,
+    QuickGeluFusion, SimplifiedLayerNormFusion,
 };
 use crate::model::check::{GraphLimits, check_model};
 use crate::model::{AttrValue, Graph, Model, Opset, ValueType, Weight, load};
@@ -516,4 +518,272 @@ fn gelu_approximation_is_not_in_the_default_levels() {
     run_levels(&mut g, &mut w, &[&[&GeluApproximation]]);
     assert_eq!(count(&g, &contrib("Gelu")), 0);
     assert_eq!(count(&g, &contrib("FastGelu")), 1);
+}
+#[test]
+fn layer_norm_fusion_test() {
+    let (mut g, mut w) = load_graph(graph_file!("fusion/layer_norm"));
+    run_levels(
+        &mut g,
+        &mut w,
+        &[&[&LayerNormFusion::new(Level::L1)], &[&LayerNormFusion::new(Level::L2)]],
+    );
+    assert_eq!(count(&g, "Div"), 0);
+    assert_eq!(count(&g, "Add"), 0);
+    assert_eq!(count(&g, "Sub"), 0);
+    assert_eq!(count(&g, "ReduceMean"), 0);
+    assert_eq!(count(&g, "Pow"), 0);
+    assert_eq!(count(&g, "Sqrt"), 0);
+    assert_eq!(count(&g, "LayerNormalization"), 1);
+    check_fused_nodes(&g, "LayerNormalization", 3, true, true);
+}
+
+#[test]
+fn two_layer_norm_share_same_input() {
+    let (mut g, mut w) = load_graph(graph_file!("fusion/layer_norm_shared_input"));
+    run_levels(
+        &mut g,
+        &mut w,
+        &[&[&LayerNormFusion::new(Level::L1)], &[&LayerNormFusion::new(Level::L2)]],
+    );
+    assert_eq!(count(&g, "LayerNormalization"), 2);
+    assert_eq!(operators(&g), 1);
+}
+
+#[test]
+fn layer_norm_with_cast_fusion_test() {
+    let (mut g, mut w) = load_graph(graph_file!("fusion/layer_norm_with_cast"));
+    run_levels(
+        &mut g,
+        &mut w,
+        &[&[&LayerNormFusion::new(Level::L1)], &[&LayerNormFusion::new(Level::L2)]],
+    );
+    assert_eq!(count(&g, "Cast"), 1);
+    assert_eq!(count(&g, "LayerNormalization"), 0);
+}
+
+#[test]
+fn layer_norm_with_cast_fusion_test_2() {
+    let (mut g, mut w) = load_graph(graph_file!("fusion/layer_norm_with_cast_2"));
+    run_levels(
+        &mut g,
+        &mut w,
+        &[&[&LayerNormFusion::new(Level::L1)], &[&LayerNormFusion::new(Level::L2)]],
+    );
+    assert_eq!(count(&g, "Cast"), 0);
+    assert_eq!(count(&g, "LayerNormalization"), 1);
+}
+
+#[test]
+fn layer_norm_with_cast_fusion_test_3() {
+    let (mut g, mut w) = load_graph(graph_file!("fusion/layer_norm_with_cast_3"));
+    run_levels(
+        &mut g,
+        &mut w,
+        &[&[&LayerNormFusion::new(Level::L1)], &[&LayerNormFusion::new(Level::L2)]],
+    );
+    assert_eq!(count(&g, "Cast"), 0);
+    assert_eq!(count(&g, "LayerNormalization"), 1);
+}
+
+#[test]
+fn layer_norm_with_cast_fusion_test_4() {
+    let (mut g, mut w) = load_graph(graph_file!("fusion/layer_norm_with_cast_4"));
+    run_levels(
+        &mut g,
+        &mut w,
+        &[&[&LayerNormFusion::new(Level::L1)], &[&LayerNormFusion::new(Level::L2)]],
+    );
+    assert_eq!(count(&g, "Cast"), 0);
+    assert_eq!(count(&g, "LayerNormalization"), 1);
+}
+
+#[test]
+fn layer_norm_with_sub_dup_fusion_test() {
+    let (mut g, mut w) = load_graph(graph_file!("fusion/layer_norm_sub_dup"));
+    run_levels(
+        &mut g,
+        &mut w,
+        &[&[&LayerNormFusion::new(Level::L1)], &[&LayerNormFusion::new(Level::L2)]],
+    );
+    assert_eq!(count(&g, "LayerNormalization"), 0);
+    assert!(count(&g, "Div") > 0);
+    assert!(count(&g, "Add") > 0);
+    assert!(count(&g, "Sub") > 0);
+    assert!(count(&g, "ReduceMean") > 0);
+    assert!(count(&g, "Pow") > 0);
+    assert!(count(&g, "Sqrt") > 0);
+}
+
+#[test]
+fn simplified_layer_norm_fusion_test() {
+    let (mut g, mut w) = load_graph(graph_file!("fusion/layer_norm_t5"));
+    run_levels(&mut g, &mut w, &[&[&SimplifiedLayerNormFusion]]);
+    assert_eq!(count(&g, "Div"), 0);
+    assert_eq!(count(&g, "Add"), 0);
+    assert_eq!(count(&g, "ReduceMean"), 0);
+    assert_eq!(count(&g, "Pow"), 0);
+    assert_eq!(count(&g, "Sqrt"), 0);
+    assert_eq!(count(&g, "SimplifiedLayerNormalization"), 1);
+    check_fused_nodes(&g, "SimplifiedLayerNormalization", 2, false, true);
+}
+
+#[test]
+fn layer_norm_scale_bias_test() {
+    let (mut g, mut w) = load_graph(graph_file!("fusion/layer_norm_fusion_scale_bias"));
+    run_levels(
+        &mut g,
+        &mut w,
+        &[&[&LayerNormFusion::new(Level::L1)], &[&LayerNormFusion::new(Level::L2)]],
+    );
+    assert_eq!(count(&g, "ReduceMean"), 0);
+    assert_eq!(count(&g, "Sub"), 0);
+    assert_eq!(count(&g, "Cast"), 0);
+    assert_eq!(count(&g, "Pow"), 0);
+    assert_eq!(count(&g, "Add"), 0);
+    assert_eq!(count(&g, "Sqrt"), 0);
+    assert_eq!(count(&g, "Div"), 0);
+    assert_eq!(count(&g, "Mul"), 0);
+    assert_eq!(count(&g, "LayerNormalization"), 1);
+    check_fused_nodes(&g, "LayerNormalization", 3, false, false);
+}
+
+/// How many operators the graph has, as the size of the original's `CountOpsInGraph`.
+fn operators(graph: &Graph) -> usize {
+    let mut ops: Vec<&str> = graph.nodes.iter().map(|n| n.op_type.as_str()).collect();
+    ops.sort_unstable();
+    ops.dedup();
+    ops.len()
+}
+
+/// The dimensions of a value of the graph.
+fn dims_of(graph: &Graph, value: Option<u32>) -> Vec<Dim> {
+    value
+        .and_then(|v| graph.value(v))
+        .and_then(|v| v.ty.as_ref())
+        .and_then(|t| t.shape.as_ref())
+        .map(|s| s.dims().to_vec())
+        .expect("a value of a known shape")
+}
+
+/// The original's loop over the nodes after a layer normalization fusion: each fused node has `inputs` inputs and a
+/// scale of one dimension, a bias of the same one when `bias`, and, when `only`, no other node is left.
+fn check_fused_nodes(graph: &Graph, op: &str, inputs: usize, bias: bool, only: bool) {
+    for node in &graph.nodes {
+        if node.op_type != op {
+            assert!(!only, "unexpected node {}", node.name);
+            continue;
+        }
+        assert_eq!(node.inputs.len(), inputs, "the inputs of {op}");
+        let scale = dims_of(graph, node.inputs[1]);
+        assert_eq!(scale.len(), 1, "the scale of {op} has one dimension");
+        if bias {
+            let bias = dims_of(graph, node.inputs[2]);
+            assert_eq!(bias.len(), 1, "the bias of {op} has one dimension");
+            assert_eq!(scale[0], bias[0]);
+        }
+    }
+}
+
+/// The original's `BuildLayerNorm`: the layer normalization of a `[2, 3, 3, 3]` input over `reduce1_axes` and
+/// `reduce2_axes`, with a `Cast` after the `Sub` and one after the `Div`. Its input of half precision is built in
+/// single precision, which the importer turns half precision into, and so are its casts.
+fn build_layer_norm(opset: i64, reduce1_axes: &[i64], reduce2_axes: &[i64]) -> Builder {
+    const INPUT_SHAPE: [usize; 4] = [2, 3, 3, 3];
+    let mut b = Builder::named("layer_norm");
+    b.input("data", ty(DataType::F32, &INPUT_SHAPE));
+    b.f32_weight("pow_exponent", &[], &[2.0]);
+    b.f32_weight("epsilon", &[], &[1e-5]);
+    let mut axes: Vec<usize> = reduce1_axes
+        .iter()
+        .map(|&a| usize::try_from(if a < 0 { a + 4 } else { a }).expect("an axis"))
+        .collect();
+    axes.sort_unstable();
+    let normalized: Vec<usize> = axes.iter().map(|&a| INPUT_SHAPE[a]).collect();
+    let size = normalized.iter().product();
+    b.f32_weight("weight", &normalized, &vec![1.0; size]);
+    b.f32_weight("bias", &normalized, &vec![0.0; size]);
+    let node = |b: &mut Builder, name: &str, op: &str, inputs: &[&str], outputs: &[&str]| {
+        b.node_in("", opset, name, op, inputs, outputs)
+    };
+    let reduce = |b: &mut Builder, name: &str, input: &str, axes: &[i64], output: &str| {
+        if opset >= 18 {
+            let axes_name = format!("{name}_axes");
+            let data = axes.iter().flat_map(|a| a.to_le_bytes()).collect();
+            b.weight(&axes_name, DataType::I64, &[axes.len()], data);
+            node(b, name, "ReduceMean", &[input, &axes_name], &[output]);
+        } else {
+            let n = node(b, name, "ReduceMean", &[input], &[output]);
+            b.attribute(n, "axes", AttrValue::Ints(axes.to_vec()));
+        }
+    };
+    let to_float = i64::from(DataType::F32.format_code());
+    reduce(&mut b, "reduce_mean_1", "data", reduce1_axes, "reduce_mean_out_1");
+    node(&mut b, "sub", "Sub", &["data", "reduce_mean_out_1"], &["sub_out"]);
+    let cast1 = node(&mut b, "cast_1", "Cast", &["sub_out"], &["cast_out_1"]);
+    b.attribute(cast1, "to", AttrValue::Int(to_float));
+    node(&mut b, "pow", "Pow", &["cast_out_1", "pow_exponent"], &["pow_out"]);
+    reduce(&mut b, "reduce_mean_2", "pow_out", reduce2_axes, "reduce_mean_out_2");
+    node(&mut b, "add_1", "Add", &["reduce_mean_out_2", "epsilon"], &["add_out_1"]);
+    node(&mut b, "sqrt", "Sqrt", &["add_out_1"], &["sqrt_out"]);
+    node(&mut b, "div", "Div", &["cast_out_1", "sqrt_out"], &["div_out"]);
+    let cast2 = node(&mut b, "cast_2", "Cast", &["div_out"], &["cast_out_2"]);
+    b.attribute(cast2, "to", AttrValue::Int(to_float));
+    node(&mut b, "mul", "Mul", &["cast_out_2", "weight"], &["mul_out"]);
+    node(&mut b, "add_2", "Add", &["mul_out", "bias"], &["add_out_2"]);
+    b.output("add_out_2");
+    b
+}
+
+/// The counts of the original's `LayerNormWithCastFusionTest_5` to `_9`: the whole subgraph, or the one fused node.
+fn check_layer_norm_counts(graph: &Graph, fused: bool) {
+    let n = usize::from(fused);
+    for (op, before) in [
+        ("ReduceMean", 2),
+        ("Sub", 1),
+        ("Cast", 2),
+        ("Pow", 1),
+        ("Add", 2),
+        ("Sqrt", 1),
+        ("Div", 1),
+        ("Mul", 1),
+    ] {
+        assert_eq!(count(graph, op), before * (1 - n), "{op}");
+    }
+    assert_eq!(count(graph, "LayerNormalization"), n);
+}
+
+/// The original runs the case at opset 18 with the fusion of level 1 and at opset 14 with that of level 2.
+fn check_build_layer_norm(reduce1_axes: &[i64], reduce2_axes: &[i64], fused: bool) {
+    for (opset, level) in [(18, Level::L1), (14, Level::L2)] {
+        let (mut g, mut w) = infer(build_layer_norm(opset, reduce1_axes, reduce2_axes), opset);
+        check_layer_norm_counts(&g, false);
+        run_levels(&mut g, &mut w, &[&[&LayerNormFusion::new(level)]]);
+        check_layer_norm_counts(&g, fused);
+    }
+}
+
+#[test]
+fn layer_norm_with_cast_fusion_test_5() {
+    check_build_layer_norm(&[-1], &[-1], true);
+}
+
+#[test]
+fn layer_norm_with_cast_fusion_test_6() {
+    check_build_layer_norm(&[-2], &[-1], false);
+}
+
+#[test]
+fn layer_norm_with_cast_fusion_test_7() {
+    // Scale and bias of two dimensions are fused only in a build for training.
+    check_build_layer_norm(&[-2, -1], &[-1, -2], false);
+}
+
+#[test]
+fn layer_norm_with_cast_fusion_test_8() {
+    check_build_layer_norm(&[-3, -2, -1], &[-1, -2], false);
+}
+
+#[test]
+fn layer_norm_with_cast_fusion_test_9() {
+    check_build_layer_norm(&[2, -1], &[-1, -2], false);
 }
