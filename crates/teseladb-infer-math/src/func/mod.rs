@@ -41,7 +41,7 @@ mod tests_flashattn_gqa;
 
 use crate::gemm::GemmError;
 use crate::platform::FloatKernel;
-pub use activate::{Activation, activation};
+pub use activate::{Activation, activation, activation_strided};
 pub use flashattn::FlashAttention;
 pub use flashattn_gqa::{FlashAttentionGqa, GqaAttentionBias};
 use lanes::{Lanes, Portable4};

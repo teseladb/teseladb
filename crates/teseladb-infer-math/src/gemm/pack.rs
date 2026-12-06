@@ -8,6 +8,8 @@
 //! The original moves the elements with vector loads and stores; the copies here give the same buffer element for
 //! element, in safe code.
 
+use crate::inplace::StridedMut;
+
 /// The width of a panel in bytes: one 512-bit register, two 256-bit ones or four 128-bit ones.
 pub(crate) const PANEL_BYTES: usize = 64;
 
@@ -79,14 +81,13 @@ pub(crate) fn transpose_a<T: Copy>(d: &mut [T], a: &[T], lda: usize, rows: usize
 
 /// Multiplies `rows × cols` of `c` by `beta` (`MlasSgemmMultiplyBeta`).
 pub(crate) fn multiply_beta<T: Copy + std::ops::Mul<Output = T>>(
-    c: &mut [T],
+    c: &mut StridedMut<'_, T>,
     rows: usize,
     cols: usize,
-    ldc: usize,
     beta: T,
 ) {
     for r in 0..rows {
-        for cell in &mut c[r * ldc..r * ldc + cols] {
+        for cell in &mut c.row_mut(r)[..cols] {
             *cell = *cell * beta;
         }
     }

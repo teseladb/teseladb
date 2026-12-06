@@ -19,16 +19,16 @@
 #![allow(unsafe_code)]
 
 use super::pack::{packed_len, panel};
+use crate::inplace::StridedMut;
 use crate::platform::FloatChoice;
 
 /// What one call of a kernel works on: the first rows of `a` (`k` elements each, `lda` apart), the panels of `b` (`k`
-/// rows, covering `n` columns), and the first rows of `c` (`n` elements each, `ldc` apart).
+/// rows, covering `n` columns), and the first rows of `c` (`n` elements each, its leading dimension apart).
 pub(crate) struct KernelArgs<'a, T> {
     pub a: &'a [T],
     pub lda: usize,
     pub b: &'a [T],
-    pub c: &'a mut [T],
-    pub ldc: usize,
+    pub c: StridedMut<'a, T>,
     pub m: usize,
     pub n: usize,
     pub k: usize,
@@ -156,20 +156,17 @@ pub(crate) fn run<T: KernelElement>(choice: FloatChoice, args: KernelArgs<'_, T>
         "matrix A shorter than its rows"
     );
     assert!(args.b.len() >= packed_len::<T>(n, k), "matrix B shorter than its panels");
-    assert!(
-        args.ldc >= n && args.c.len() >= (m - 1) * args.ldc + n,
-        "matrix C shorter than its rows"
-    );
+    assert!(args.c.rows() >= m && args.c.cols() >= n, "matrix C shorter than its rows");
     if choice == FloatChoice::Scalar {
         return scalar(args);
     }
-    let KernelArgs { a, lda, b, c, ldc, alpha, zero_mode, .. } = args;
+    let KernelArgs { a, lda, b, mut c, alpha, zero_mode, .. } = args;
     let raw = Raw {
         a: a.as_ptr(),
         lda,
         b: b.as_ptr(),
         c: c.as_mut_ptr(),
-        ldc,
+        ldc: c.ld(),
         m,
         n,
         k,
@@ -177,24 +174,24 @@ pub(crate) fn run<T: KernelElement>(choice: FloatChoice, args: KernelArgs<'_, T>
         zero_mode,
     };
     // SAFETY: the assertions above are the bounds every kernel relies on (each reads at most `m` rows of `k` elements of
-    // `a`, the panels of `n` columns and `k` rows of `b`, and writes at most `m` rows of `n` elements of `c`), and a
+    // `a`, the panels of `n` columns and `k` rows of `b`, and writes at most `m` rows of `n` elements of `c`, rows the
+    // view lends to this call alone, `ld` apart, with `ld ≥ n` when `m > 1` as every view checks), and a
     // `FloatChoice` other than `Scalar` comes only from a `FloatKernel` built after detecting its instructions.
     unsafe { T::simd(choice, raw) }
 }
 
 /// The scalar kernel: every row at once, one sum per output in the order of `K`, as the original's portable one.
 fn scalar<T: KernelElement>(args: KernelArgs<'_, T>) -> usize {
-    let KernelArgs { a, lda, b, c, ldc, m, n, k, alpha, zero_mode } = args;
+    let KernelArgs { a, lda, b, mut c, m, n, k, alpha, zero_mode } = args;
     let p = panel::<T>();
     for r in 0..m {
         let row = &a[r * lda..r * lda + k];
-        for col in 0..n {
+        for (col, cell) in c.row_mut(r)[..n].iter_mut().enumerate() {
             let panel_start = col / p * p * k + col % p;
             let mut sum = T::default();
             for (kk, x) in row.iter().enumerate() {
                 sum = sum + *x * b[panel_start + kk * p];
             }
-            let cell = &mut c[r * ldc + col];
             *cell = if zero_mode { sum * alpha } else { sum * alpha + *cell };
         }
     }

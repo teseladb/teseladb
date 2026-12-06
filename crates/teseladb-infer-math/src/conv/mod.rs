@@ -17,13 +17,14 @@
 //! shares the images and groups among the threads when there are several (`MlasConv` for the direct product, the
 //! segments and the depthwise kernels), or else runs each one with the pool: the products split by
 //! [`gemm_batch`], and the segments of one image as one task each (`MlasConvTryMultithread`). A segment's columns are
-//! not contiguous in the output, so each computes into a buffer of its own that is copied into the output once all
-//! are done.
+//! not contiguous in the output, so each task writes its region of the output in place
+//! ([`crate::inplace::split_regions`]).
 
 use std::fmt;
 use std::ops::Range;
 
 use crate::gemm::{Gemm, Transpose, gemm_batch};
+use crate::inplace::{Region, StridedMut, split_regions};
 use crate::parallel::{
     CallingThread, Parallel, maximum_thread_count, partition_work, try_simple_parallel,
 };
@@ -514,7 +515,12 @@ impl ConvPlan {
                     Some(parallel) if self.thread_stride_n < w.output_size => {
                         self.segments_threaded(parallel, &operands, output)?;
                     }
-                    _ => self.segmented(&operands, working, output, ld, 0..w.output_size)?,
+                    _ => {
+                        // The output was checked against the shape; a refusal here is a defect of this module.
+                        let region = StridedMut::new(output, w.filters, w.output_size, ld)
+                            .map_err(|_| ConvError::TooLarge)?;
+                        self.segmented(&operands, working, region, 0..w.output_size)?;
+                    }
                 }
             }
         }
@@ -522,7 +528,7 @@ impl ConvPlan {
     }
 
     /// The original's `MlasConvTryMultithread`: the output's columns in segments of `thread_stride_n`, one task each
-    /// with its own tile, each into a buffer of its own copied into `output` once every task is done.
+    /// with its own tile, each writing its columns of `output` in place.
     fn segments_threaded(
         &self,
         parallel: &dyn Parallel,
@@ -531,35 +537,36 @@ impl ConvPlan {
     ) -> Result<(), ConvError> {
         let w = &self.work;
         let (filters, size) = (w.filters, w.output_size);
-        let mut buffers: Vec<(Range<usize>, Vec<f32>)> = (0..size)
+        let segments: Vec<Range<usize>> = (0..size)
             .step_by(self.thread_stride_n)
-            .map(|start| {
-                let columns = start..(start + self.thread_stride_n).min(size);
-                let mut buffer = vec![0.0f32; filters * columns.len()];
-                if w.beta != 0.0 {
-                    for (row, out) in buffer.chunks_exact_mut(columns.len()).enumerate() {
-                        out.copy_from_slice(&output[row * size..][columns.clone()]);
+            .map(|start| start..(start + self.thread_stride_n).min(size))
+            .collect();
+        let regions: Vec<Region> = segments
+            .iter()
+            .map(|columns| Region {
+                offset: columns.start,
+                rows: filters,
+                cols: columns.len(),
+                ld: size,
+            })
+            .collect();
+        // The output was checked against the shape; a refusal here is a defect of this module.
+        let views = split_regions(output, &regions).map_err(|_| ConvError::TooLarge)?;
+        let tasks: Vec<_> = segments
+            .into_iter()
+            .zip(views)
+            .map(|(columns, view)| {
+                let mut view = Some(view);
+                move || match view.take() {
+                    Some(view) => {
+                        let mut working = vec![0.0f32; WORKING_BUFFER_PER_THREAD];
+                        self.segmented(operands, &mut working, view, columns.clone())
                     }
-                }
-                (columns, buffer)
-            })
-            .collect();
-        let tasks: Vec<_> = buffers
-            .iter_mut()
-            .map(|(columns, buffer)| {
-                move || {
-                    let mut working = vec![0.0f32; WORKING_BUFFER_PER_THREAD];
-                    self.segmented(operands, &mut working, buffer, columns.len(), columns.clone())
+                    None => Ok(()),
                 }
             })
             .collect();
-        try_simple_parallel(parallel, tasks)?;
-        for (columns, buffer) in &buffers {
-            for (row, values) in buffer.chunks_exact(columns.len()).enumerate() {
-                output[row * size..][columns.clone()].copy_from_slice(values);
-            }
-        }
-        Ok(())
+        try_simple_parallel(parallel, tasks)
     }
 
     /// One product `C = op(A) · op(B) + beta · C` of `m × n` by `k`, with `C` of leading dimension `ldc`: split over
@@ -584,13 +591,12 @@ impl ConvPlan {
 
     /// The original's `MlasConvOperation` on the output's columns `columns`: segments of those columns and of the
     /// product's rows of one tile, each expanded and multiplied, then the bias and the activation of each column
-    /// segment. `output` starts at the first of `columns` and has leading dimension `ldc`.
+    /// segment. `output` is the region of `columns` of the filters' rows, written in place.
     fn segmented(
         &self,
         operands: &Operands<'_>,
         working: &mut [f32],
-        output: &mut [f32],
-        ldc: usize,
+        mut output: StridedMut<'_, f32>,
         columns: Range<usize>,
     ) -> Result<(), ConvError> {
         let w = &self.work;
@@ -611,19 +617,34 @@ impl ConvPlan {
         let mut n = columns.start;
         while n < columns.end {
             let count_n = (columns.end - n).min(stride_n);
-            let segment = &mut output[n - columns.start..];
+            let first = n - columns.start;
+            let mut segment = output.sub(0..w.filters, first..first + count_n);
             let mut beta = w.beta;
             let mut k0 = 0;
             while k0 < k {
                 let count_k = (k - k0).min(stride_k);
                 expand(w, input, working, (k0, count_k), (n, count_n));
-                let a = (&filter[k0..], k);
-                let b = (&working[..count_k * count_n], count_n, Transpose::No);
-                self.gemm(None, (w.filters, count_n, count_k), a, b, (&mut *segment, ldc, beta))?;
+                let product = Gemm {
+                    trans_a: Transpose::No,
+                    trans_b: Transpose::No,
+                    m: w.filters,
+                    n: count_n,
+                    k: count_k,
+                    alpha: 1.0,
+                    a: &filter[k0..],
+                    lda: k,
+                    b: &working[..count_k * count_n],
+                    ldb: count_n,
+                    beta,
+                };
+                // The slices were checked against the shape; a refusal here is a defect of this module.
+                product
+                    .run_strided(self.kernel, segment.reborrow())
+                    .map_err(|_| ConvError::TooLarge)?;
                 beta = 1.0;
                 k0 += count_k;
             }
-            activation(self.kernel, w, segment, operands.bias, count_n, ldc);
+            crate::func::activation_strided(self.kernel, w.activation, &mut segment, operands.bias);
             n += count_n;
         }
         Ok(())
