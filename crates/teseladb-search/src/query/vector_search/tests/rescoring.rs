@@ -172,7 +172,15 @@ fn without_rescoring_the_results_keep_the_score_of_the_quantized_vectors() {
                 d.push(RESCORE, r);
             }
         });
-        assert_eq!(found(&ix, &q), vec![(0, want)], "{declared:?} {asked:?}");
+        let got = found(&ix, &q);
+        // A build with the `rabitq` feature scores without rescore with RaBitQ's estimate (026 T343).
+        match crate::vector::BINARY_BUILDS == crate::vector::Quantization::Rabitq && want != whole {
+            true => {
+                assert_eq!(got.first().map(|g| g.0), Some(0), "{declared:?} {asked:?}");
+                assert_ne!(got[0].1, whole, "{declared:?} {asked:?}");
+            }
+            false => assert_eq!(got, vec![(0, want)], "{declared:?} {asked:?}"),
+        }
     }
     // The scalar quantization's own score, on the field's range of 255 steps, is not the whole one.
     let ix = index(
