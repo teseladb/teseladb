@@ -3,6 +3,7 @@
 //! against the compatibility tool (026 T058), the static models of the list (T060) and its level-2 models (T304).
 
 mod closed_list;
+mod closed_list_graphs;
 mod default_table;
 
 use teseladb_embed::listed::{ListedModel, folder_in_list, hex};
