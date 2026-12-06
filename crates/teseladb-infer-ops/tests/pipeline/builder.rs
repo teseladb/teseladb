@@ -375,7 +375,9 @@ impl Tester {
             let value = model.graph.value(id).expect("an input");
             let dtype = value.ty.as_ref().expect("a typed input").dtype;
             let &(_, dims, low, high) =
-                feeds.iter().find(|f| f.0 == value.name).expect("a feed for each input");
+                feeds.iter().find(|f| f.0 == value.name).unwrap_or_else(|| {
+                    panic!("no feed for input '{}' of type {:?}", value.name, value.ty)
+                });
             b.feeds.push(Feed { dtype, dims: dims.to_vec(), low, high, values: None });
         }
         self.run_model(&b, &model, check);
