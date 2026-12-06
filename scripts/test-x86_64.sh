@@ -13,9 +13,36 @@
 # The arguments after `--` (test filters, `--skip`) go to every test binary, and RUST_TEST_THREADS, when it is
 # set, reaches the binaries inside the container, as do TESELADB_INFER_FLOAT_KERNEL and TESELADB_INFER_QUANT_KERNEL,
 # the kernels that scripts/infer-conformance.sh forces, so that each x86_64 kernel runs alone under the emulator.
+# `TESELADB_X86_CPUS` (a cpuset such as `8-11` or `0,2,4-5`) pins the container to those CPUs, as
+# `TESELADB_LINUX_CPUS` does for scripts/test-linux.sh, and caps CARGO_BUILD_JOBS and RUST_TEST_THREADS at the
+# set's size, so that the emulator does not take every core of a shared machine; a wrong set exits with 2.
 #   scripts/test-x86_64.sh [crate...] [-- test-args...]
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# The number of CPUs of a cpuset (`a`, `a-b`, joined by commas), or nothing when the set is wrong.
+cpuset_size() {
+  local item first last size=0
+  [[ $1 =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || return 0
+  for item in ${1//,/ }; do
+    first=${item%-*} last=${item#*-}
+    ((10#$first <= 10#$last)) || return 0
+    size=$((size + 10#$last - 10#$first + 1))
+  done
+  echo "$size"
+}
+
+cpuset=()
+if [[ -n ${TESELADB_X86_CPUS:-} ]]; then
+  cpus=$(cpuset_size "$TESELADB_X86_CPUS")
+  if [[ -z $cpus ]]; then
+    echo "test-x86_64: TESELADB_X86_CPUS=$TESELADB_X86_CPUS is not a cpuset (a, a-b, joined by commas)" >&2
+    exit 2
+  fi
+  cpuset=(--cpuset-cpus "$TESELADB_X86_CPUS")
+  export CARGO_BUILD_JOBS=$((${CARGO_BUILD_JOBS:-$cpus} < cpus ? ${CARGO_BUILD_JOBS:-$cpus} : cpus))
+  export RUST_TEST_THREADS=$((${RUST_TEST_THREADS:-$cpus} < cpus ? ${RUST_TEST_THREADS:-$cpus} : cpus))
+fi
 
 TARGET=x86_64-unknown-linux-musl
 IMAGE=teseladb-x86_64-qemu
@@ -57,7 +84,7 @@ while IFS= read -r run; do runs+=("$run"); done < <(
 run_lines=$(printf '%s\n' "${runs[@]}")
 docker run --rm -i -e TESELADB_EXPECT_ACCEL=crc32c,sha1,sha256,adler32 -e TESELADB_EXPECT_ROW_SUMS=sse2,avx2 \
   -e TESELADB_EXPECT_MATH_KERNELS=sse2,avx,fma3 -e TESELADB_EXPECT_QUANT_KERNELS=sse2,sse41,avx2 \
-  ${passed_env[@]+"${passed_env[@]}"} -v "$PWD:$PWD" -w "$PWD" \
+  ${cpuset[@]+"${cpuset[@]}"} ${passed_env[@]+"${passed_env[@]}"} -v "$PWD:$PWD" -w "$PWD" \
   "$IMAGE" sh -s -- "$run_lines" ${test_args[@]+"${test_args[@]}"} <<'EOF'
 fail=0
 runs=$1
