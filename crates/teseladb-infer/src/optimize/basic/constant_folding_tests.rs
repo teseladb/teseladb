@@ -10,17 +10,22 @@
 //! session over local functions (`IfConstantInlining*`), which are the optimization pipeline's (T296): a built `If` of
 //! a constant condition checks the inlining here.
 
+use std::cell::RefCell;
+
 use super::constant_folding::{ConstantFolding, DEFAULT_MAX_OUTPUT_BYTES};
 use super::elimination::CommonSubexpressionElimination;
 use super::elimination_tests::{
     count, infer, load_declared, load_graph, sorted_names, value_name, weight_read,
 };
 use super::test_kernels::registry;
+use crate::exec::budget::{Budget, BudgetExceeded, NoDeadline, NotCancelled};
 use crate::exec::registry::KernelRegistry;
-use crate::model::{AttrValue, Graph, Initializer, TensorValue, Weight};
+use crate::model::{AttrValue, Graph, Initializer, Model, Opset, TensorValue, Weight};
+use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::weight_i64s;
-use crate::optimize::rule::{GraphTransformer, apply_transformers};
+use crate::optimize::rule::{GraphTransformer, apply_transformer, apply_transformers};
 use crate::optimize::tests::{Builder, ty};
+use crate::shape::infer::infer_model;
 use crate::tensor::DataType;
 
 macro_rules! graph_file {
@@ -417,6 +422,77 @@ fn constant_folding_qdq_node_unit() {
     run(&[&ConstantFolding::new(&kernels, true)], &mut g, &mut w);
     let ops = (count(&g, "DequantizeLinear"), count(&g, "Unsqueeze"), count(&g, "QuantizeLinear"));
     assert_eq!(ops, (0, 0, 0));
+}
+
+/// A chain of four Adds of constants whose last result a Mul of a graph input reads.
+fn add_chain() -> (Graph, Vec<Weight<'static>>) {
+    let mut b = Builder::named("chain");
+    b.input("x", ty(DataType::F32, &[2]));
+    b.f32_weight("a", &[2], &[1.0, 2.0]);
+    b.f32_weight("one", &[1], &[1.0]);
+    let mut previous = "a".to_string();
+    for k in 1..=4 {
+        let out = format!("c{k}");
+        b.node(&format!("add{k}"), "Add", &[&previous, "one"], &[&out]);
+        previous = out;
+    }
+    b.node("mul", "Mul", &["x", &previous], &["y"]);
+    b.output("y");
+    infer(b, 13)
+}
+
+/// The task's case: each folded node counts against the node budget of the job that folds it. When the budget runs
+/// out, folding stops with the reason, the nodes folded so far stay folded and the graph is still valid.
+#[test]
+fn constant_folding_stops_when_the_node_budget_runs_out() {
+    let (mut g, mut w) = add_chain();
+    let kernels = registry();
+    let budget = RefCell::new(Budget::new(&NoDeadline, &NotCancelled).with_node_budget(2));
+    let folding = ConstantFolding::new(&kernels, false).with_budget(&budget);
+    let error = apply_transformer(&folding, &mut g, &mut w).expect_err("the budget runs out");
+    let reason = BudgetExceeded::Nodes { budget: 2 }.to_string();
+    assert_eq!(error, OptimizeError::new("ConstantFolding", &reason));
+    assert_eq!(budget.borrow().nodes_run(), 2);
+    assert_eq!((count(&g, "Add"), count(&g, "Mul")), (2, 1));
+    let opsets = vec![Opset { domain: String::new(), version: 13 }];
+    let model = Model { opsets, graph: g.clone(), functions: Vec::new() };
+    infer_model(&model, &w).expect("the folded graph is valid");
+    let mul = g.nodes.iter().find(|n| n.op_type == "Mul").expect("the Mul");
+    assert_eq!(value_name(&g, mul.inputs[1]), "c4");
+    // With a budget left, the rest folds.
+    let budget = RefCell::new(Budget::new(&NoDeadline, &NotCancelled).with_node_budget(2));
+    let folding = ConstantFolding::new(&kernels, false).with_budget(&budget);
+    apply_transformer(&folding, &mut g, &mut w).expect("the rest folds");
+    assert_eq!((count(&g, "Add"), count(&g, "Mul")), (0, 1));
+    let mul = g.nodes.iter().find(|n| n.op_type == "Mul").expect("the Mul");
+    assert_eq!(weight_read(&g, &w, mul, 1), ("c4", 1, vec![5.0, 6.0]));
+}
+
+/// The task's case: inference is redone on the nodes after a fold, as the original's `UpdateShapeInference`. The
+/// Clip has no propagation of shape data, so the Reshape of its result has no known sizes when the model is loaded;
+/// once the Clip is folded, the Reshape's sizes are inferred, and the Shape of its output folds in the same pass.
+#[test]
+fn constant_folding_infers_again_after_a_fold() {
+    let mut b = Builder::named("reinfer");
+    b.input("x", ty(DataType::F32, &[6]));
+    b.weight("raw", DataType::I64, &[2], i64_bytes(&[2, 3]));
+    b.weight("low", DataType::I64, &[], i64_bytes(&[1]));
+    b.node("clip", "Clip", &["raw", "low"], &["shape"]);
+    b.node("reshape", "Reshape", &["x", "shape"], &["y"]);
+    b.node("shape_of", "Shape", &["y"], &["dims"]);
+    b.output("y");
+    b.output("dims");
+    let (mut g, mut w) = infer(b, 13);
+    let y = g.value_id("y").expect("y");
+    let dims = |g: &Graph| g.values[y as usize].ty.as_ref().and_then(|t| t.shape.clone());
+    assert!(dims(&g).and_then(|s| s.fixed()).is_none(), "{:?}", dims(&g));
+    let kernels = registry();
+    apply_transformer(&ConstantFolding::new(&kernels, false), &mut g, &mut w).expect("it folds");
+    assert_eq!((count(&g, "Clip"), count(&g, "Shape"), count(&g, "Reshape")), (0, 0, 1));
+    let y = g.value_id("y").expect("y");
+    let shape = g.values[y as usize].ty.as_ref().and_then(|t| t.shape.as_ref());
+    assert_eq!(shape.and_then(|s| s.fixed()).map(|s| s.dims().to_vec()), Some(vec![2, 3]));
+    assert_eq!(weight_of(&g, &w, "dims").and_then(weight_i64s), Some(vec![2, 3]));
 }
 
 #[test]

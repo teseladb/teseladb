@@ -135,6 +135,26 @@ pub fn infer_model(model: &Model, weights: &[Weight<'_>]) -> Result<Model, Infer
     Ok(out)
 }
 
+/// Infers the types and shapes of the values of a graph of no model functions, and returns the graph with them; the
+/// optimizers infer a node again this way, alone in a graph of its values and constant inputs.
+///
+/// # Errors
+///
+/// [`InferenceError`] as [`infer_model`].
+pub(crate) fn infer_graph(graph: &Graph, weights: &[Weight<'_>]) -> Result<Graph, InferenceError> {
+    let mut engine = Engine {
+        weights,
+        functions: &[],
+        symbolic: BTreeMap::new(),
+        inferred: HashMap::new(),
+        depth: 0,
+    };
+    engine.graph(graph, &BTreeMap::new(), None)?;
+    let mut out = graph.clone();
+    apply(&engine.inferred, graph, &mut out)?;
+    Ok(out)
+}
+
 /// The types inferred for the values of each graph, by the graph's address in the model being inferred.
 type Inferred = HashMap<*const Graph, BTreeMap<String, TypeInfo>>;
 

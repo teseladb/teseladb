@@ -17,19 +17,26 @@
 //! memory of the job bounded by that limit, so nothing over it is ever allocated. With `skip_dequantize_linear`, a
 //! DequantizeLinear is folded only with the node after it and the QuantizeLinear after that, as the unit they form.
 //!
-//! The original updates the shape inference of a node after an earlier one was folded; the executor's inference
-//! propagates the data of shapes when the model is loaded, so the shapes a folded node feeds are already known, and the
-//! transformer does not infer again.
+//! Once a node of the graph is folded, each node after it that holds no subgraph is inferred again before it is looked
+//! at, alone with its values and constant inputs, as the original's `UpdateShapeInference`: a folded input may fix the
+//! shapes of its outputs, and so let a Shape after it fold in the same pass.
+//!
+//! With the node budget of the job that folds ([`ConstantFolding::with_budget`], the executor's budget of FR-122),
+//! each node folded, run on its kernel or a Shape replaced, counts against it. When the budget runs out the transformer
+//! stops with the reason; every fold before it is whole, so the graph it leaves is valid.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::inline_if::inline_if_subgraph;
+use crate::exec::budget::Budget;
 use crate::exec::kernel::{KernelContext, KernelOutput, OpKernel, Sequential};
 use crate::exec::registry::KernelRegistry;
 use crate::model::{AttrValue, Graph, Node, TensorValue, Value, ValueType, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::{Editor, is_operation_deterministic, weight_i64s};
 use crate::optimize::rule::{GraphTransformer, recurse};
+use crate::shape::infer::infer_graph;
 use crate::tensor::{DataType, Dim, Element, JobMemory, SymbolicShape, Tensor, TensorShape};
 
 /// The kernels constant folding runs nodes with, which its caller gives.
@@ -61,9 +68,16 @@ pub struct ConstantFolding<'k> {
     skip_dequantize_linear: bool,
     max_output_bytes: usize,
     excluded_initializers: BTreeSet<String>,
+    budget: Option<&'k RefCell<Budget<'k>>>,
 }
 
 impl<'k> ConstantFolding<'k> {
+    /// With the node budget of the job that folds: each folded node counts against it.
+    #[must_use]
+    pub fn with_budget(self, budget: &'k RefCell<Budget<'k>>) -> ConstantFolding<'k> {
+        ConstantFolding { budget: Some(budget), ..self }
+    }
+
     /// Constant folding with `kernels`; with `skip_dequantize_linear`, a DequantizeLinear is folded only within its
     /// whole unit of dequantize, node and quantize.
     #[must_use]
@@ -73,6 +87,7 @@ impl<'k> ConstantFolding<'k> {
             skip_dequantize_linear,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             excluded_initializers: BTreeSet::new(),
+            budget: None,
         }
     }
 
@@ -180,6 +195,7 @@ impl<'k> ConstantFolding<'k> {
         let limit = if self.max_output_bytes == 0 { usize::MAX } else { self.max_output_bytes };
         let mut memory = JobMemory::new(limit);
         let refs: Vec<Option<&Tensor<'_>>> = inputs.iter().map(Option::as_ref).collect();
+        self.count_node()?;
         let ran = {
             let mut ctx =
                 KernelContext::new(&mini_node, &refs, &mut slots, &mut memory, &Sequential);
@@ -201,6 +217,81 @@ impl<'k> ConstantFolding<'k> {
         remove_folded(graph, index);
         Ok(true)
     }
+
+    /// Counts one folded node against the node budget of the job, when there is one.
+    fn count_node(&self) -> Result<(), OptimizeError> {
+        match self.budget {
+            Some(budget) => budget
+                .borrow_mut()
+                .before_node()
+                .map_err(|e| OptimizeError::new("ConstantFolding", &e.to_string())),
+            None => Ok(()),
+        }
+    }
+
+    /// Replaces a Shape node whose input has a fixed shape by the weight of that shape, sliced by `start` and `end`,
+    /// as the original's `ConstantFoldShapeNode`; whether it did.
+    fn fold_shape_node(
+        &self,
+        graph: &mut Editor,
+        weights: &mut Vec<Weight<'_>>,
+        index: usize,
+    ) -> Result<bool, OptimizeError> {
+        let Some(node) = graph.node(index) else { return Ok(false) };
+        let int = |name: &str| match node.attribute(name).map(|a| &a.value) {
+            Some(AttrValue::Int(v)) => Some(*v),
+            _ => None,
+        };
+        let (start, end) = (int("start").unwrap_or(0), int("end").unwrap_or(i64::MAX));
+        let Some(input) = node.inputs.first().copied().flatten() else { return Ok(false) };
+        let Some(output) = node.outputs.first().copied().flatten() else { return Ok(false) };
+        let shape = graph.value(input).and_then(|v| v.ty.as_ref()).and_then(|t| t.shape.as_ref());
+        let Some(dims) = shape.and_then(SymbolicShape::fixed) else { return Ok(false) };
+        let dims: Vec<i64> =
+            dims.dims().iter().map(|&d| i64::try_from(d).unwrap_or(i64::MAX)).collect();
+        let rank = i64::try_from(dims.len()).unwrap_or(i64::MAX);
+        let clamp = |v: i64| (if v < 0 { v + rank } else { v }).clamp(0, rank);
+        let (start, end) = (clamp(start), clamp(end));
+        let start = usize::try_from(start).unwrap_or(0);
+        let end = usize::try_from(end).unwrap_or(0).max(start);
+        let slice = &dims[start..end];
+        let data: Vec<u8> = slice.iter().flat_map(|d| d.to_le_bytes()).collect();
+        self.count_node()?;
+        set_weight_bytes(graph, weights, output, DataType::I64, vec![slice.len()], data);
+        remove_folded(graph, index);
+        Ok(true)
+    }
+}
+
+/// Infers node `index` again, alone in a graph of its values and its constant inputs, as the original's
+/// `Graph::UpdateShapeInference`: the types of its outputs take what a folded input now tells.
+fn update_shape_inference(
+    graph: &mut Editor,
+    weights: &[Weight<'_>],
+    index: usize,
+) -> Result<(), OptimizeError> {
+    let Some(node) = graph.node(index) else { return Ok(()) };
+    let (mut mini, mini_node) = node_graph(graph, node);
+    for (&v, &m) in node.inputs.iter().zip(&mini_node.inputs) {
+        let (Some(v), Some(m)) = (v, m) else { continue };
+        if mini.initializers.iter().any(|i| i.value == m) {
+            continue;
+        }
+        if let Some(tensor) = graph.constant_initializer(graph.value_name(v), true) {
+            mini.initializers.push(crate::model::Initializer { value: m, tensor });
+        }
+    }
+    let inferred = infer_graph(&mini, weights)
+        .map_err(|e| OptimizeError::new("ConstantFolding", &e.to_string()))?;
+    let outputs: Vec<(u32, u32)> =
+        node.outputs.iter().zip(&mini_node.outputs).filter_map(|(&v, &m)| Some((v?, m?))).collect();
+    for (v, m) in outputs {
+        let ty = inferred.value(m).and_then(|x| x.ty.clone());
+        if let (Some(ty), Some(value)) = (ty, graph.values.get_mut(v as usize)) {
+            value.ty = Some(ty);
+        }
+    }
+    Ok(())
 }
 
 /// The node alone in a graph of its own values, for its kernel.
@@ -402,32 +493,6 @@ fn constant_of_shape_bytes(graph: &Editor, weights: &[Weight<'_>], node: &Node) 
     bytes_of(dtype, count)
 }
 
-/// Replaces a Shape node whose input has a fixed shape by the weight of that shape, sliced by `start` and `end`, as
-/// the original's `ConstantFoldShapeNode`; whether it did.
-fn fold_shape_node(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, index: usize) -> bool {
-    let Some(node) = graph.node(index) else { return false };
-    let int = |name: &str| match node.attribute(name).map(|a| &a.value) {
-        Some(AttrValue::Int(v)) => Some(*v),
-        _ => None,
-    };
-    let (start, end) = (int("start").unwrap_or(0), int("end").unwrap_or(i64::MAX));
-    let Some(input) = node.inputs.first().copied().flatten() else { return false };
-    let Some(output) = node.outputs.first().copied().flatten() else { return false };
-    let shape = graph.value(input).and_then(|v| v.ty.as_ref()).and_then(|t| t.shape.as_ref());
-    let Some(dims) = shape.and_then(SymbolicShape::fixed) else { return false };
-    let dims: Vec<i64> =
-        dims.dims().iter().map(|&d| i64::try_from(d).unwrap_or(i64::MAX)).collect();
-    let rank = i64::try_from(dims.len()).unwrap_or(i64::MAX);
-    let clamp = |v: i64| (if v < 0 { v + rank } else { v }).clamp(0, rank);
-    let (start, end) = (clamp(start), clamp(end));
-    let start = usize::try_from(start).unwrap_or(0);
-    let end = usize::try_from(end).unwrap_or(0).max(start);
-    let slice = &dims[start..end];
-    let data: Vec<u8> = slice.iter().flat_map(|d| d.to_le_bytes()).collect();
-    set_weight_bytes(graph, weights, output, DataType::I64, vec![slice.len()], data);
-    true
-}
-
 /// Inlines an `If` whose condition is a constant of one element; whether it did.
 fn fold_if_node(
     graph: &mut Editor,
@@ -463,18 +528,20 @@ impl GraphTransformer for ConstantFolding<'_> {
         level: usize,
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
+        let mut have_updated_nodes = false;
         for index in graph.topological_order() {
             let Some(node) = graph.node(index) else { continue };
             let op_type = node.op_type.clone();
+            let has_subgraph = node.subgraphs().next().is_some();
             modified |= recurse(self, graph, weights, index, level)?;
+            // A fold may let inference tell more of the nodes after it; control flow nodes are left as they are.
+            if have_updated_nodes && !has_subgraph {
+                update_shape_inference(graph, weights, index)?;
+            }
             let folded = if op_type == IF {
                 fold_if_node(graph, weights, index)?
             } else if op_type == SHAPE {
-                let done = fold_shape_node(graph, weights, index);
-                if done {
-                    remove_folded(graph, index);
-                }
-                done
+                self.fold_shape_node(graph, weights, index)?
             } else {
                 if !self.can_fold(graph, index, false) {
                     continue;
@@ -492,6 +559,7 @@ impl GraphTransformer for ConstantFolding<'_> {
                 self.fold_node(graph, weights, index, &tensors)?
             };
             modified |= folded;
+            have_updated_nodes |= folded;
         }
         Ok(modified)
     }
