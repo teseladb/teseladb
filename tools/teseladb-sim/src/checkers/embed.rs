@@ -1,0 +1,407 @@
+//! The oracle of the `embed` workload (026 FR-110, SC-003, SC-007): it embeds document by document
+//! with the scalar path of the static model and checks what every replica keeps and what every
+//! search answers.
+//!
+//! - A replica keeps, for each version of a document of an index of levels 2 and 3, the passages
+//!   its derived writes gave: they must be the oracle's, offsets and vector bits, on every replica;
+//!   and every version at or below the replica's embedding mark has them (a version another one
+//!   replaced included, 026 FR-068).
+//! - A search with text at a mark answers the exact top-k over the newest committed version of
+//!   each document at or below the mark, scored by the cosine of the oracle's vectors.
+//!
+//! The model is a static model (level 1's executor, 026 FR-025) whose table comes from a seed over
+//! a fixed list of words: the leader of the simulated cluster runs it with the kernel the CPU has
+//! (`RowSums::detect`), the oracle with the scalar one, and level 1 gives the same bits on both.
+
+use std::collections::BTreeMap;
+
+use teseladb_embed::derived::Passage;
+use teseladb_embed::distance::cosine;
+use teseladb_embed::static_model::kernels::RowSums;
+use teseladb_embed::static_model::{StaticTableView, embed};
+use teseladb_hlc::Hlc;
+
+use crate::checkers::Violation;
+
+/// Name of the checker in its violations.
+pub const NAME: &str = "embed";
+
+/// The words of the documents and queries: the model's vocabulary, one token each.
+pub const WORDS: [&str; 12] = [
+    "rio", "monte", "valle", "costa", "isla", "lago", "selva", "llano", "cueva", "playa", "bosque",
+    "desierto",
+];
+
+/// Results of a search.
+pub const LIMIT: usize = 3;
+
+/// The scale of the model's table: its output is normalized, so it only has to be valid.
+const SCALE: f32 = 1.0 / 127.0;
+
+/// A static model over [`WORDS`] whose rows and weights come from its version and dimensions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Model {
+    version: u32,
+    dims: usize,
+    rows: Vec<i8>,
+    weights: Vec<u8>,
+}
+
+/// A step of a 64-bit generator (SplitMix64): the model's table is the same on every run.
+fn next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+impl Model {
+    /// The model of `version` with vectors of `dims` dimensions.
+    pub fn new(version: u32, dims: usize) -> Model {
+        let mut state = (u64::from(version) << 32) | dims as u64;
+        let rows = (0..WORDS.len() * dims).map(|_| (next(&mut state) % 255) as i64 - 127);
+        let rows = rows.map(|v| v as i8).collect();
+        let weights = (0..WORDS.len()).map(|_| 1 + (next(&mut state) % 255) as u8).collect();
+        Model { version, dims, rows, weights }
+    }
+
+    /// Its version.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// The dimensions of its vectors.
+    pub fn dims(&self) -> usize {
+        self.dims
+    }
+
+    /// The vector of `text` with `kernel`; `None` when it has no token of [`WORDS`] or its sum
+    /// has norm zero.
+    pub fn embed(&self, text: &str, kernel: RowSums) -> Option<Vec<f32>> {
+        let table = StaticTableView::new(&self.rows, &self.weights, self.dims, SCALE, true)
+            .expect("the table has one row per word");
+        embed(&table, &tokens(text), kernel).expect("every token is a row")
+    }
+
+    /// The oracle's vector of `text`: the scalar path.
+    pub fn oracle(&self, text: &str) -> Option<Vec<f32>> {
+        self.embed(text, RowSums::scalar())
+    }
+}
+
+/// The tokens of `text`: each word of [`WORDS`] it has, by its position; other words have none.
+pub fn tokens(text: &str) -> Vec<u32> {
+    let id = |w: &str| WORDS.iter().position(|x| *x == w).map(|i| i as u32);
+    text.split(' ').filter_map(id).collect()
+}
+
+/// The passages the oracle gives a version whose embedded field holds `text` (`None`: a
+/// deletion, or no text): one passage, the whole text, with its vector; none without text or
+/// without a vector.
+pub fn expected_passages(model: &Model, text: Option<&str>) -> Vec<Passage> {
+    let Some(text) = text.filter(|t| !t.is_empty()) else { return Vec::new() };
+    let Some(vector) = model.oracle(text) else { return Vec::new() };
+    let end = u32::try_from(text.len()).unwrap_or(u32::MAX);
+    vec![Passage { ordinal: 0, start: 0, end, vector }]
+}
+
+/// Whether two lists of passages are the same, vector bits included.
+fn same_passages(a: &[Passage], b: &[Passage]) -> bool {
+    let bits = |p: &Passage| {
+        (p.ordinal, p.start, p.end, p.vector.iter().map(|x| x.to_bits()).collect::<Vec<_>>())
+    };
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| bits(x) == bits(y))
+}
+
+/// A short readable form of passages: ordinal, bytes and the first bits of the vector.
+fn show(p: &[Passage]) -> String {
+    let one = |p: &Passage| {
+        let head = p.vector.first().map_or(0, |x| x.to_bits());
+        format!("#{} [{}, {}) {head:08x}", p.ordinal, p.start, p.end)
+    };
+    format!("[{}]", p.iter().map(one).collect::<Vec<_>>().join(", "))
+}
+
+/// A version a replica holds and what its derived writes gave it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stored {
+    /// The document's key.
+    pub document: Vec<u8>,
+    /// The version: its commit mark.
+    pub version: Hlc,
+    /// The embedded field's text at that version; `None` for a deletion.
+    pub text: Option<String>,
+    /// The passages its derived writes gave; `None` when the replica stores none for it.
+    pub passages: Option<Vec<Passage>>,
+}
+
+/// What one replica of a range holds of one index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplicaView {
+    /// The node.
+    pub node: u32,
+    /// The range.
+    pub range: u64,
+    /// The index.
+    pub index: u64,
+    /// The replica's embedding mark of the index.
+    pub mark: Hlc,
+    /// The versions it holds above its GC threshold.
+    pub stored: Vec<Stored>,
+}
+
+/// Checks one replica against the oracle.
+pub fn check_replica(model: &Model, view: &ReplicaView) -> Result<(), Violation> {
+    let at = |s: &Stored| {
+        format!(
+            "node {} range {} index {}: document {:x?} version {:?}",
+            view.node, view.range, view.index, s.document, s.version
+        )
+    };
+    for s in &view.stored {
+        let want = expected_passages(model, s.text.as_deref());
+        match &s.passages {
+            Some(got) if !same_passages(got, &want) => {
+                let detail = format!(
+                    "{} stores passages {} where the oracle gives {}",
+                    at(s),
+                    show(got),
+                    show(&want)
+                );
+                return Err(Violation::safety(NAME, detail));
+            }
+            None if s.version <= view.mark => {
+                let detail = format!(
+                    "{} has no derived write although the embedding mark {:?} passed it",
+                    at(s),
+                    view.mark
+                );
+                return Err(Violation::safety(NAME, detail));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A committed version of a document: its key, mark and text (`None`: a deletion).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Write {
+    /// The document's key.
+    pub key: Vec<u8>,
+    /// The commit mark.
+    pub ts: Hlc,
+    /// The embedded field's text; `None` for a deletion.
+    pub text: Option<String>,
+}
+
+/// A search a client answered: its index, its mark, its text and the documents with the bits of
+/// their scores, best first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchLog {
+    /// The index.
+    pub index: u64,
+    /// The mark it read at.
+    pub mark: Hlc,
+    /// Its text.
+    pub query: String,
+    /// What it answered.
+    pub found: Vec<(Vec<u8>, u32)>,
+}
+
+/// The exact top-[`LIMIT`] of `query`'s vector over the passages of `docs`: a document scores the
+/// best cosine of its passages; ties go by key. Documents without passages are not found.
+pub fn exact_search<'a>(
+    query: &[f32],
+    docs: impl IntoIterator<Item = (&'a [u8], &'a [Passage])>,
+) -> Vec<(Vec<u8>, u32)> {
+    let best = |p: &[Passage]| p.iter().map(|x| cosine(query, &x.vector)).reduce(f32::max);
+    let mut scored: Vec<(Vec<u8>, f32)> = docs
+        .into_iter()
+        .filter_map(|(key, passages)| best(passages).map(|s| (key.to_vec(), s)))
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.into_iter().take(LIMIT).map(|(k, s)| (k, s.to_bits())).collect()
+}
+
+/// The newest version of each document at or below `mark` among `writes`, deletions left out.
+fn visible_at(writes: &[Write], mark: Hlc) -> BTreeMap<&[u8], &str> {
+    let mut newest: BTreeMap<&[u8], &Write> = BTreeMap::new();
+    for w in writes.iter().filter(|w| w.ts <= mark) {
+        let slot = newest.entry(w.key.as_slice()).or_insert(w);
+        if w.ts > slot.ts {
+            *slot = w;
+        }
+    }
+    newest.into_iter().filter_map(|(k, w)| w.text.as_deref().map(|t| (k, t))).collect()
+}
+
+/// Checks each search against the oracle over the committed `writes`.
+pub fn check_searches(
+    models: &BTreeMap<u64, Model>,
+    writes: &[Write],
+    logs: &[SearchLog],
+) -> Result<(), Violation> {
+    if logs.is_empty() {
+        return Err(Violation::liveness(NAME, "no search answered"));
+    }
+    for log in logs {
+        let Some(model) = models.get(&log.index) else {
+            return Err(Violation::safety(
+                NAME,
+                format!("a search of unknown index {}", log.index),
+            ));
+        };
+        let Some(query) = model.oracle(&log.query) else { continue };
+        let held: Vec<(&[u8], Vec<Passage>)> = visible_at(writes, log.mark)
+            .into_iter()
+            .map(|(k, t)| (k, expected_passages(model, Some(t))))
+            .collect();
+        let want = exact_search(&query, held.iter().map(|(k, p)| (*k, p.as_slice())));
+        if want != log.found {
+            let detail = format!(
+                "a search of index {} for {:?} at {:?} answered {:x?}; the committed documents \
+                 at that mark give {:x?}",
+                log.index, log.query, log.mark, log.found, want
+            );
+            return Err(Violation::safety(NAME, detail));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    fn at(p: u64) -> Hlc {
+        Hlc { physical: p, logical: 0 }
+    }
+
+    fn stored(model: &Model, doc: &[u8], v: u64, text: Option<&str>) -> Stored {
+        let passages = Some(expected_passages(model, text));
+        Stored { document: doc.to_vec(), version: at(v), text: text.map(str::to_owned), passages }
+    }
+
+    fn view(stored: Vec<Stored>, mark: u64) -> ReplicaView {
+        ReplicaView { node: 1, range: 2, index: 3, mark: at(mark), stored }
+    }
+
+    #[test]
+    fn the_model_gives_the_same_bits_with_every_kernel_and_none_without_words() {
+        let m = Model::new(1, 8);
+        let scalar = m.oracle("rio monte rio").expect("a vector");
+        assert_eq!(scalar.len(), 8);
+        for k in RowSums::available() {
+            let v = m.embed("rio monte rio", k).expect("a vector");
+            let bits = |x: &[f32]| x.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&v), bits(&scalar), "kernel {}", k.name());
+        }
+        assert_eq!(m.oracle("w7 nada"), None);
+        assert_ne!(Model::new(2, 8).oracle("rio monte rio"), Some(scalar));
+    }
+
+    #[test]
+    fn the_oracle_gives_one_passage_with_the_whole_text_and_none_without_text() {
+        let m = Model::new(1, 4);
+        let p = expected_passages(&m, Some("w3 lago isla"));
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].ordinal, p[0].start, p[0].end), (0, 0, 12));
+        assert_eq!(Some(p[0].vector.clone()), m.oracle("w3 lago isla"));
+        assert!(expected_passages(&m, None).is_empty());
+        assert!(expected_passages(&m, Some("w3")).is_empty());
+    }
+
+    #[test]
+    fn a_replica_with_the_oracles_passages_passes() {
+        let m = Model::new(1, 4);
+        let all = vec![stored(&m, b"a", 5, Some("w1 rio")), stored(&m, b"a", 9, None)];
+        assert_eq!(check_replica(&m, &view(all, 10)), Ok(()));
+        // A version above the mark may still wait for its derived write.
+        let waiting = Stored { passages: None, ..stored(&m, b"b", 12, Some("w2 isla")) };
+        assert_eq!(check_replica(&m, &view(vec![waiting], 10)), Ok(()));
+    }
+
+    #[test]
+    fn a_replica_with_other_vectors_offsets_or_a_lost_version_is_reported() {
+        let m = Model::new(1, 4);
+        let other = Model::new(2, 4);
+        // Another model's vector.
+        let wrong = Stored {
+            passages: Some(expected_passages(&other, Some("w1 rio"))),
+            ..stored(&m, b"a", 5, Some("w1 rio"))
+        };
+        let v = check_replica(&m, &view(vec![wrong], 10)).expect_err("another vector");
+        assert_eq!(v.checker, NAME);
+        assert!(v.detail.contains("node 1") && v.detail.contains("range 2"), "{}", v.detail);
+        // Other offsets.
+        let mut cut = stored(&m, b"a", 5, Some("w1 rio"));
+        cut.passages.as_mut().expect("passages")[0].end = 3;
+        assert!(check_replica(&m, &view(vec![cut], 10)).is_err());
+        // A passage twice.
+        let mut twice = stored(&m, b"a", 5, Some("w1 rio"));
+        let p = twice.passages.as_ref().expect("passages")[0].clone();
+        twice.passages.as_mut().expect("passages").push(p);
+        assert!(check_replica(&m, &view(vec![twice], 10)).is_err());
+        // A version at or below the mark without its derived write.
+        let lost = Stored { passages: None, ..stored(&m, b"a", 5, Some("w1 rio")) };
+        let v = check_replica(&m, &view(vec![lost], 5)).expect_err("lost");
+        assert!(v.detail.contains("no derived write"), "{}", v.detail);
+    }
+
+    #[test]
+    fn the_exact_search_ranks_by_the_best_passage_and_ties_by_key() {
+        let m = Model::new(1, 4);
+        let q = m.oracle("rio").expect("a vector");
+        let a = expected_passages(&m, Some("w1 rio"));
+        let b = expected_passages(&m, Some("w2 rio"));
+        let c = expected_passages(&m, Some("w3 cueva"));
+        let docs: Vec<(&[u8], &[Passage])> =
+            vec![(b"c", &c), (b"b", &b), (b"a", &a), (b"d", &[][..])];
+        let found = exact_search(&q, docs);
+        assert_eq!(found.len(), 3);
+        assert_eq!((found[0].0.as_slice(), found[1].0.as_slice()), (&b"a"[..], &b"b"[..]));
+        assert_eq!(found[0].1, found[1].1, "the same text, the same score");
+        assert_eq!(found[2].0, b"c".to_vec());
+    }
+
+    #[test]
+    fn a_search_that_misses_a_committed_version_or_sees_a_later_one_is_reported() {
+        let m = Model::new(1, 4);
+        let models = BTreeMap::from([(3, m.clone())]);
+        let writes = vec![
+            Write { key: b"a".to_vec(), ts: at(5), text: Some("w1 rio".into()) },
+            Write { key: b"b".to_vec(), ts: at(6), text: Some("w2 lago".into()) },
+            Write { key: b"a".to_vec(), ts: at(8), text: None },
+        ];
+        let q = m.oracle("rio").expect("a vector");
+        let docs_at = |pairs: Vec<(&'static [u8], Option<&str>)>| {
+            let held: Vec<(&[u8], Vec<Passage>)> =
+                pairs.into_iter().map(|(k, t)| (k, expected_passages(&m, t))).collect();
+            exact_search(&q, held.iter().map(|(k, p)| (*k, p.as_slice())))
+        };
+        let good = SearchLog {
+            index: 3,
+            mark: at(7),
+            query: "rio".into(),
+            found: docs_at(vec![(b"a", Some("w1 rio")), (b"b", Some("w2 lago"))]),
+        };
+        assert_eq!(check_searches(&models, &writes, std::slice::from_ref(&good)), Ok(()));
+        // At 8 the first document is gone.
+        let after = SearchLog {
+            mark: at(8),
+            found: docs_at(vec![(b"b", Some("w2 lago"))]),
+            ..good.clone()
+        };
+        assert_eq!(check_searches(&models, &writes, &[after]), Ok(()));
+        // A search at 7 that misses the second document's version.
+        let missing = SearchLog { found: docs_at(vec![(b"a", Some("w1 rio"))]), ..good.clone() };
+        let v = check_searches(&models, &writes, &[missing]).expect_err("missed");
+        assert_eq!(v.checker, NAME);
+        // No search at all.
+        let v = check_searches(&models, &writes, &[]).expect_err("nothing");
+        assert!(v.liveness);
+    }
+}
