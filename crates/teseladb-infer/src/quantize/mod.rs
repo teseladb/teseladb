@@ -164,9 +164,11 @@ impl fmt::Display for QuantizeError {
                 write!(f, "unable to find data type for '{value}'")
             }
             QuantizeError::OpsetTooOld { version } => {
+                // The reason's name is the contract's (`contracts/onnx-import.md`, «Cuantización»).
                 write!(
                     f,
-                    "opset {version}: dynamic quantization needs opset {FIRST_OPSET} or later"
+                    "OpsetTooOld: opset {version}: dynamic quantization needs opset {FIRST_OPSET} or later; export \
+                     the model again at opset {FIRST_OPSET} or later"
                 )
             }
             QuantizeError::NoStandardOpset => {

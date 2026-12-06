@@ -252,6 +252,10 @@ fn dynamic_quantization_refuses_an_opset_of_nine_or_older() {
     let mut dynamic = options(Kind::Embedding);
     dynamic.quantize = Quantize::Dynamic;
     let error = run(&bytes, &dynamic).unwrap_err();
+    // The contract's reason (`contracts/onnx-import.md`, «Cuantización») and what to do: export at opset 10 or later.
+    let message = error.to_string();
+    assert!(message.contains("OpsetTooOld") && message.contains("opset 9"), "{message}");
+    assert!(message.contains("export the model again at opset 10 or later"), "{message}");
     assert!(
         matches!(error, ImportError::Quantize(QuantizeError::OpsetTooOld { version: 9 })),
         "{error}"
