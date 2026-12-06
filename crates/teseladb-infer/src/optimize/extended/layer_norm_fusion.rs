@@ -362,6 +362,17 @@ fn match_layer_norm(
     {
         return None;
     }
+    // The unfused graph may give an empty tensor, but LayerNormalization refuses a normalized extent of zero; a
+    // symbolic dimension is not taken as zero.
+    if let Some(dims) = value_dims(graph, x) {
+        let rank = i64::try_from(dims.len()).ok()?;
+        let zero = |a: &i64| {
+            usize::try_from(a + rank).ok().and_then(|i| dims.get(i)) == Some(&Dim::Value(0))
+        };
+        if axes.iter().any(zero) {
+            return None;
+        }
+    }
     // Scale and bias of one dimension: those of more are for training only.
     if axes.len() != 1 {
         return None;

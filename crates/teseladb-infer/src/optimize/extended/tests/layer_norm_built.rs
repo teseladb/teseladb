@@ -217,6 +217,70 @@ fn layer_norm_fusion_current_opset_test() {
     }
 }
 
+/// The original's `LayerNormFusionZeroNormalizedDimension`: a normalized dimension of zero is not fused, a symbolic
+/// one is.
+#[test]
+fn layer_norm_fusion_zero_normalized_dimension() {
+    for opset in [10, 17, 18] {
+        for axis in [-1i64, 1] {
+            for shape in
+                [[Some(1), Some(0)], [Some(0), Some(4)], [Some(2), Some(4)], [Some(2), None]]
+            {
+                let hidden = shape[1].unwrap_or(4);
+                let dims = shape
+                    .iter()
+                    .map(|d| d.map_or(Dim::Param("hidden".into()), Dim::Value))
+                    .collect();
+                let mut b = Builder::named("layer_norm_zero");
+                b.input(
+                    "input",
+                    ValueType {
+                        dtype: DataType::F32,
+                        shape: Some(SymbolicShape::new(dims).expect("a shape")),
+                    },
+                );
+                b.f32_weight("scale", &[hidden], &vec![1.0; hidden]);
+                b.f32_weight("bias", &[hidden], &vec![0.0; hidden]);
+                b.f32_weight("two", &[], &[2.0]);
+                b.f32_weight("epsilon", &[], &[1e-5]);
+                b.weight("axes", DataType::I64, &[1], axis.to_le_bytes().to_vec());
+                let reduce_mean = |b: &mut Builder, name: &str, input: &str, output: &str| {
+                    if opset >= 18 {
+                        op(b, opset, name, "ReduceMean", &[input, "axes"], &[output]);
+                    } else {
+                        let rm = op(b, opset, name, "ReduceMean", &[input], &[output]);
+                        b.attribute(rm, "axes", AttrValue::Ints(vec![axis]));
+                    }
+                };
+                reduce_mean(&mut b, "mean", "input", "mean_out");
+                op(&mut b, opset, "sub", "Sub", &["input", "mean_out"], &["centered"]);
+                op(&mut b, opset, "pow", "Pow", &["centered", "two"], &["squared"]);
+                reduce_mean(&mut b, "variance", "squared", "variance_out");
+                op(
+                    &mut b,
+                    opset,
+                    "add_eps",
+                    "Add",
+                    &["variance_out", "epsilon"],
+                    &["variance_eps"],
+                );
+                op(&mut b, opset, "sqrt", "Sqrt", &["variance_eps"], &["stddev"]);
+                op(&mut b, opset, "div", "Div", &["centered", "stddev"], &["normalized"]);
+                op(&mut b, opset, "mul", "Mul", &["scale", "normalized"], &["scaled"]);
+                op(&mut b, opset, "add", "Add", &["scaled", "bias"], &["output"]);
+                b.output("output");
+                let (mut g, mut w) = infer(b, opset);
+                let level = if opset >= 17 { Level::L1 } else { Level::L2 };
+                run_levels(&mut g, &mut w, &[&[&LayerNormFusion::new(level)]]);
+                let fused = shape[1] != Some(0);
+                let case = format!("opset {opset} axis {axis} shape {shape:?}");
+                assert_eq!(count(&g, "LayerNormalization"), usize::from(fused), "{case}");
+                assert_eq!(count(&g, "ReduceMean"), if fused { 0 } else { 2 }, "{case}");
+            }
+        }
+    }
+}
+
 /// The original's zero-element-epsilon graphs: an input of no known shape, an epsilon of no element, the exponent,
 /// and a scale of four ones.
 fn zero_element_epsilon_graph(name: &str) -> Builder {
