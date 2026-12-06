@@ -2,6 +2,7 @@
 //! elements, the range of a type of quantization and the new nodes of the standard domain.
 
 use crate::model::{Node, Weight};
+use crate::optimize::extended::utils::constant_weight;
 use crate::optimize::graph_edit::Editor;
 use crate::tensor::DataType;
 
@@ -12,8 +13,7 @@ pub(super) fn constant_input<'w, 'a>(
     node: &Node,
     input: usize,
 ) -> Option<&'w Weight<'a>> {
-    let tensor = graph.constant_value(node.inputs.get(input).copied().flatten())?;
-    weights.get(tensor as usize)
+    constant_weight(graph, weights, node.inputs.get(input).copied().flatten())
 }
 
 /// How many elements a weight has.
@@ -62,10 +62,8 @@ pub(super) fn standard_version(graph: &Editor) -> i64 {
         .map_or(crate::onnx::MIN_STANDARD_OPSET, |n| n.version)
 }
 
-/// The type of the value an input or output reads or writes.
-pub(super) fn value_dtype(graph: &Editor, value: Option<u32>) -> Option<DataType> {
-    graph.value(value?)?.ty.as_ref().map(|t| t.dtype)
-}
+/// The type of the value an input or output reads or writes: the helper the encoder optimizers translated.
+pub(super) use crate::optimize::extended::utils::value_dtype;
 
 /// Whether a value has a shape of no dimension.
 pub(super) fn is_rank_zero(graph: &Editor, value: Option<u32>) -> bool {
