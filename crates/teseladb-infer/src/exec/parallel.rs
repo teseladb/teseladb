@@ -163,7 +163,9 @@ fn run_ranges<T: Send, E: Send>(
         let mut rest = out;
         let mut tasks = Vec::with_capacity(ranges.len());
         for ((index, range), result) in ranges.into_iter().enumerate().zip(results.iter_mut()) {
-            let (chunk, tail) = std::mem::take(&mut rest).split_at_mut(range.len() * unit);
+            let rest_len = rest.len();
+            let (chunk, tail) =
+                std::mem::take(&mut rest).split_at_mut((range.len() * unit).min(rest_len));
             rest = tail;
             tasks.push(move || *result = f(index, range.clone(), &mut *chunk));
         }
@@ -212,6 +214,38 @@ pub fn try_parallel_for<T: Send>(
             Ok(())
         });
     let Ok(()) = done;
+}
+
+/// Runs `f` once per stretch of `stretch` elements of `out`, the last one shorter, as the original's kernels that cut
+/// their work into tasks of a fixed length and hand the count of tasks to `TryBatchParallelFor` with 0 batches (Erf
+/// and Gelu with 4,096 elements, Clip with 16,384): the stretches are grouped into one batch per thread of the job, at
+/// most one per stretch, with [`partition_work`], and the batches run at once. A job of one thread, or a single
+/// stretch, runs every stretch on the calling thread in order. `f` gets the offset of the stretch's first element and
+/// the stretch.
+///
+/// # Errors
+///
+/// The first error `f` gives, in the order of the stretches.
+pub fn try_batch_parallel_for_stretches<T: Send, E: Send>(
+    parallel: &dyn Parallel,
+    out: &mut [T],
+    stretch: usize,
+    f: impl Fn(usize, &mut [T]) -> Result<(), E> + Sync,
+) -> Result<(), E> {
+    let stretch = stretch.max(1);
+    let total = out.len().div_ceil(stretch);
+    let each = |first: usize, chunk: &mut [T]| -> Result<(), E> {
+        chunk
+            .chunks_mut(stretch)
+            .enumerate()
+            .try_for_each(|(i, part)| f((first + i) * stretch, part))
+    };
+    let batches = total.min(degree_of_parallelism(parallel));
+    if total <= 1 || batches <= 1 {
+        return each(0, out);
+    }
+    let ranges = (0..batches).map(|b| partition_work(b, batches, total)).collect();
+    run_ranges(parallel, out, stretch, ranges, &|_, range, chunk| each(range.start, chunk))
 }
 
 /// Runs `f` over the units of `out`, `unit` elements each, cut into `batches` batches with [`partition_work`], one per

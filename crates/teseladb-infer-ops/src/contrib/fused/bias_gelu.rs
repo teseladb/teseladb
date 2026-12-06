@@ -14,8 +14,8 @@ use teseladb_infer::exec::{KernelContext, KernelError, KernelInfo, OpKernel};
 use teseladb_infer_math::func;
 use teseladb_infer_math::platform::FloatKernel;
 
-use crate::activation::{func_error, stretches};
-use crate::math::unary::ELEMENTS_PER_TASK;
+use crate::activation::func_error;
+use crate::math::unary::{ELEMENTS_PER_TASK, Split, split_map};
 
 /// `sqrt(2 / pi)`, the original's `B` of the approximation.
 const B: f32 = 0.797_884_6;
@@ -119,15 +119,16 @@ impl OpKernel for BiasGelu {
             if !self.use_approximation {
                 return Err(invalid("BiasGelu needs its bias".to_string()));
             }
-            return stretches(parallel, x, y, ELEMENTS_PER_TASK, &|input, output| {
+            // `contrib_ops/cpu/bert/bias_gelu.cc:49-70`: tasks of 4,096 elements.
+            let split = Split::Stretches(ELEMENTS_PER_TASK);
+            return split_map(parallel, split, x, y, &|input, output| {
                 self.without_bias(input, output);
                 Ok::<(), KernelError>(())
             });
         };
         let bias = bias.as_slice::<f32>()?;
-        // Whole rows of the bias's length per stretch, about as many elements as the original's stretch.
-        let rows = (ELEMENTS_PER_TASK / bias.len()).max(1);
-        stretches(parallel, x, y, rows * bias.len(), &|input, output| {
+        // `contrib_ops/cpu/bert/bias_gelu.cc:84-95`: one task per row of the bias's length.
+        split_map(parallel, Split::Stretches(bias.len()), x, y, &|input, output| {
             self.add_bias_gelu(input, bias, output).map_err(func_error)
         })
     }

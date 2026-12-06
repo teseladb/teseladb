@@ -651,13 +651,34 @@ fn every_kernel_of_the_family_runs_at_the_first_and_last_opset_of_its_range_for_
 
 // Not in the original's tests: the split of the work over the job's threads.
 
-#[test]
-fn the_work_is_split_over_the_threads_of_the_job() {
-    let x: Vec<f32> = (0..10_000).map(|i| i as f32 - 5000.0).collect();
-    let y: Vec<f32> = x.iter().map(|v| v.max(0.0)).collect();
-    let mut test = OpTester::with_opset("Relu", LATEST_OPSET);
+/// Tasks `op` of `len` elements runs with 3 threads, checked against `expected` of each.
+fn tasks_of(op: &'static str, len: usize, expected: &dyn Fn(f32) -> f32) -> usize {
+    let x: Vec<f32> = (0..len).map(|i| (i % 2000) as f32 / 500.0 - 2.0).collect();
+    let y: Vec<f32> = x.iter().map(|&v| expected(v)).collect();
+    let mut test = OpTester::with_opset(op, LATEST_OPSET);
     test.set_threads(3);
     test.add_input::<f32>(&[x.len()], &x).add_output::<f32>(&[y.len()], &y);
     test.run();
-    assert!(test.tasks_run() > 1);
+    test.tasks_run()
+}
+
+/// The functors split by their cost `{4, 4, Cost()}` (`element_wise_ranged_transform.h:101`): Relu, of 1 cycle, does
+/// not pay a second thread with 10,000 elements and takes 12 blocks of 16,842 with 200,000; Elu, of 30 cycles,
+/// pays three threads with 10,000 and takes 6 blocks of 1,667.
+#[test]
+fn the_functors_split_by_their_cost() {
+    assert_eq!(tasks_of("Relu", 10_000, &|v| v.max(0.0)), 0);
+    assert_eq!(tasks_of("Relu", 200_000, &|v| v.max(0.0)), 12);
+    let elu = |v: f32| if v >= 0.0 { v } else { v.exp() - 1.0 };
+    assert_eq!(tasks_of("Elu", 10_000, &elu), 6);
+}
+
+/// Clip hands its tasks of 16,384 elements to `TryBatchParallelFor` (`math/clip.cc:119-135`): 50,000 elements are 4
+/// tasks in 3 batches; Shrink computes on the calling thread.
+#[test]
+fn clip_splits_in_tasks_of_16384_and_shrink_does_not_split() {
+    assert_eq!(tasks_of("Clip", 50_000, &|v| v), 3);
+    assert_eq!(tasks_of("Clip", 16_384, &|v| v), 0);
+    let shrink = |v: f32| if v.abs() > 0.5 { v } else { 0.0 };
+    assert_eq!(tasks_of("Shrink", 200_000, &shrink), 0);
 }

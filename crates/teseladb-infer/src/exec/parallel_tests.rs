@@ -17,7 +17,7 @@ use std::ops::Range;
 use super::kernel::{Parallel, Sequential};
 use super::parallel::{
     TensorOpCost, blocks, degree_of_parallelism, num_threads, partition_work, should_parallelize,
-    try_batch_parallel_for, try_parallel_for,
+    try_batch_parallel_for, try_batch_parallel_for_stretches, try_parallel_for,
 };
 
 /// A job with `threads` threads: its tasks run in reverse order, and each task it ran is counted.
@@ -146,6 +146,41 @@ fn batches_take_the_partition_of_the_work() {
     let mut one = vec![usize::MAX; 10];
     try_batch_parallel_for(&Sequential, &mut one, 1, 0, |batch, _, chunk| chunk.fill(batch));
     assert_eq!(one, vec![0; 10]);
+}
+
+/// Tasks of a fixed length handed to `TryBatchParallelFor` with 0 batches, as the original's Erf hands its stretches of
+/// 4,096 elements: 10,000 elements are 3 stretches (4,096, 4,096 and 1,808), one batch per stretch with 3 threads and
+/// 2 batches of 2 and 1 stretches with 2 threads; a single stretch, or one thread, runs on the calling thread.
+#[test]
+fn fixed_stretches_are_grouped_into_one_batch_per_thread() {
+    let three = Threads::new(3);
+    let mut out = vec![(usize::MAX, 0usize); 10_000];
+    let done: Result<(), ()> =
+        try_batch_parallel_for_stretches(&three, &mut out, 4_096, |first, chunk| {
+            let len = chunk.len();
+            chunk.fill((first, len));
+            Ok(())
+        });
+    assert_eq!(done, Ok(()));
+    assert_eq!(three.tasks(), 3);
+    assert_eq!(
+        (out[0], out[4_096], out[8_192], out[9_999]),
+        ((0, 4_096), (4_096, 4_096), (8_192, 1_808), (8_192, 1_808))
+    );
+    let two = Threads::new(2);
+    let mut halves = vec![0u8; 10_000];
+    let ok: Result<(), ()> =
+        try_batch_parallel_for_stretches(&two, &mut halves, 4_096, |_, _| Ok(()));
+    assert_eq!((ok, two.tasks()), (Ok(()), 2));
+    let short = Threads::new(3);
+    let mut one = vec![0u8; 4_096];
+    let ok: Result<(), ()> =
+        try_batch_parallel_for_stretches(&short, &mut one, 4_096, |_, _| Ok(()));
+    assert_eq!((ok, short.tasks()), (Ok(()), 0));
+    let failed = try_batch_parallel_for_stretches(&three, &mut out, 4_096, |first, _| {
+        if first >= 4_096 { Err(first) } else { Ok(()) }
+    });
+    assert_eq!(failed, Err(4_096), "the first failure in the order of the stretches");
 }
 
 // -------------------------------------------------------------------------------------------------------------------

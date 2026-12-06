@@ -13,6 +13,7 @@ use teseladb_infer_math::func;
 use teseladb_infer_math::platform::FloatKernel;
 
 use crate::activation::{Activation, boxed, vectorized};
+use crate::math::unary::{ELEMENTS_PER_TASK, Split};
 
 /// The default `alpha` of QuickGelu.
 const QUICK_GELU_ALPHA: f32 = 1.702;
@@ -41,10 +42,12 @@ struct QuickGelu {
 impl OpKernel for QuickGelu {
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
         let (alpha, kernel) = (self.alpha, self.kernel);
+        // `contrib_ops/cpu/activations.h:71-99`: tasks of 4,096 elements to `TryBatchParallelFor`.
+        let split = Split::Stretches(ELEMENTS_PER_TASK);
         if alpha == 1.0 {
-            return vectorized(ctx, &|x, y| func::silu(kernel, x, y));
+            return vectorized(ctx, split, &|x, y| func::silu(kernel, x, y));
         }
-        vectorized(ctx, &|x, y| {
+        vectorized(ctx, split, &|x, y| {
             for (o, &v) in y.iter_mut().zip(x) {
                 *o = v * alpha;
             }
