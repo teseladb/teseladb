@@ -31,7 +31,8 @@ fn written(branch: &Graph) -> Vec<u32> {
 }
 
 /// Replaces node `index`, an `If`, by the nodes of its branch of `condition`; whether it did. It does not when the
-/// branch is missing, reads a value the graph does not have, or has inputs.
+/// branch is missing or has inputs. A value the branch reads from a scope around the graph, which the graph itself did
+/// not read, becomes a value of the graph read by name, as in any subgraph.
 pub(crate) fn inline_if_subgraph(graph: &mut Editor, index: usize, condition: bool) -> bool {
     let Some(node) = graph.node(index) else { return false };
     let name = if condition { "then_branch" } else { "else_branch" };
@@ -67,7 +68,10 @@ pub(crate) fn inline_if_subgraph(graph: &mut Editor, index: usize, condition: bo
         } else if branch.nodes.iter().any(|n| n.inputs.contains(&Some(id)))
             || branch.outputs.contains(&id)
         {
-            return false;
+            // A value of a scope around the graph, which the graph only read through the If's branch (one of the If's
+            // implicit inputs in the original): the moved nodes read it by name from the graph now.
+            let outer = graph.add_value(&value.name, value.ty.clone());
+            map.insert(id, outer);
         }
     }
     let renames: Vec<(String, String)> = map

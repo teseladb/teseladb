@@ -352,6 +352,31 @@ fn expands_the_functions_of_the_model() {
     assert!(model.functions.is_empty());
 }
 
+/// The Constant nodes of a function's body become weights when the body is expanded, as the original's inlining makes
+/// them initializers: the executor has no Constant kernel.
+#[test]
+fn the_constants_of_an_expanded_function_become_weights() {
+    let mut g = embedding_graph();
+    g.nodes[2] = node("Unsq", "local.functions", "unsq", &["maskf"], &["mask3"], &[]);
+    let unsq = onnx::function(
+        "Unsq",
+        "local.functions",
+        &["x"],
+        &["y"],
+        &[
+            node("Constant", "", "k", &[], &["axes_k"], &[attr_ints("value_ints", &[-1])]),
+            node("Unsqueeze", "", "u", &["x", "axes_k"], &["y"], &[]),
+        ],
+        &[("", OPSET)],
+    );
+    let bytes = onnx::model(&[("", OPSET), ("local.functions", 1)], &g, &[unsq]);
+    let imported = run(&bytes, &options(Kind::Embedding)).unwrap();
+    let file = ModelFile::parse(&imported.file).unwrap();
+    let (model, _) = read_back(&file);
+    let ops: Vec<&str> = model.graph.nodes.iter().map(|n| n.op_type.as_str()).collect();
+    assert!(!ops.contains(&"Constant") && ops.contains(&"Unsqueeze"), "{ops:?}");
+}
+
 /// A cross encoder: the mean of the masked rows, then a product to one score.
 pub(super) fn cross_encoder_graph(scores: i64) -> onnx::Graph {
     let mut g = embedding_graph();

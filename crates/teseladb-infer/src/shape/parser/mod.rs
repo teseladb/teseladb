@@ -12,6 +12,7 @@
 //! failure gives the original's message: `[ParseError at position (line: L column: C)]`, the line it happened on and
 //! what was expected.
 
+pub mod model;
 mod onnx;
 pub mod proto;
 

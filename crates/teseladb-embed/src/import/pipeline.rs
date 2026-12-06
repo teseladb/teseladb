@@ -7,7 +7,7 @@
 //! 3. Turns the 16-bit floats into `f32` ([`super::halfs`]) and builds the graph, whose structure check refuses a
 //!    value written twice.
 //! 4. Expands the model's functions, and the operators defined as a function that have no kernel, with the types of
-//!    their inputs.
+//!    their inputs; the Constant nodes of their bodies become weights.
 //! 5. Infers the types and shapes of every value, a declared shape the inference contradicts replaced with a warning
 //!    ([`super::graph_edit::infer_types`]).
 //! 6. Keeps the output the descriptor reads and applies the optimization pipeline of the executor's crate, then infers
@@ -26,7 +26,7 @@
 use teseladb_infer::exec::KernelRegistry;
 use teseladb_infer::model::check::GraphLimits;
 use teseladb_infer::model::section::write_section;
-use teseladb_infer::model::{self, Model, Node};
+use teseladb_infer::model::{self, Model, Node, lift_constants};
 use teseladb_infer::onnx::{self, ExternalFiles, Limits};
 use teseladb_infer::optimize::pipeline::{PipelineOptions, optimize};
 use teseladb_infer::plan::memory_bound::memory_bound;
@@ -114,7 +114,7 @@ pub fn import_onnx<'a>(
         warnings.push("the 16-bit floats of the model are converted to float32".to_string());
     }
     let loaded = model::from_onnx(converted).map_err(ImportError::Read)?;
-    let constants = loaded.constants;
+    let mut constants = loaded.constants;
     let mut weights = loaded.weights;
     steps.push(Step::ConvertTypes);
 
@@ -125,6 +125,9 @@ pub fn import_onnx<'a>(
     warnings.extend(found);
     let no_kernel = |node: &Node| !has_kernel(registry, node);
     let graph = expand(&typed.graph, &SchemaFunctions(no_kernel)).map_err(ImportError::Function)?;
+    // The Constant nodes of the bodies become weights, as the original's inlining makes them initializers.
+    let (graph, lifted) = lift_constants(&graph, &mut weights).map_err(ImportError::Read)?;
+    constants.extend(lifted);
     let expanded = Model { graph, ..typed };
     steps.push(Step::ExpandFunctions);
 
