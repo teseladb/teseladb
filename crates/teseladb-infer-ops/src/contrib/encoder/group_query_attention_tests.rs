@@ -54,6 +54,8 @@ struct SeqlensKCase<'a> {
     provide_past: bool,
     past_seq_len: i64,
     seqlens_k_shape: Option<&'a [i64]>,
+    /// The shape, values and whether it is a weight of `total_sequence_length`, in place of `[1]` of `total_seq_len`.
+    total_seq_len_input: Option<(&'a [usize], &'a [i32], bool)>,
 }
 
 /// The original's `RunGQASeqlensKTest`: a minimal node (one head of eight) with the given `seqlens_k` and
@@ -84,7 +86,14 @@ fn run_seqlens_k_case(case: &SeqlensKCase<'_>) {
         None => vec![b],
     };
     tester.add_input::<i32>(&shape, case.seqlens_k_data);
-    tester.add_input::<i32>(&[1], &[case.total_seq_len]);
+    match case.total_seq_len_input {
+        Some((dims, values, is_initializer)) => {
+            tester.add_input_initializer::<i32>(dims, values, is_initializer);
+        }
+        None => {
+            tester.add_input::<i32>(&[1], &[case.total_seq_len]);
+        }
+    }
     tester.add_optional_input_edge::<f32>(); // cos_cache
     tester.add_optional_input_edge::<f32>(); // sin_cache
     tester.add_optional_input_edge::<i64>(); // position_ids
@@ -123,6 +132,7 @@ macro_rules! run_gqa_seqlens_k_test {
             provide_past: $past,
             past_seq_len: $past_len,
             seqlens_k_shape: $shape,
+            total_seq_len_input: None,
         })
     };
 }
@@ -549,6 +559,25 @@ fn total_seq_len_negative() {
             0,
             None
         );
+    });
+}
+
+// GroupQueryAttentionTest.EmptyTotalSequenceLengthInitializerRejected
+#[test]
+fn empty_total_sequence_length_initializer_rejected() {
+    on_both_paths(|| {
+        run_seqlens_k_case(&SeqlensKCase {
+            seqlens_k_data: &[0],
+            total_seq_len: 1,
+            batch_size: 1,
+            sequence_length: 1,
+            expect: ExpectResult::Failure,
+            expected_message: "total_sequence_length input must contain a single element",
+            provide_past: false,
+            past_seq_len: 0,
+            seqlens_k_shape: None,
+            total_seq_len_input: Some((&[0], &[], true)),
+        });
     });
 }
 

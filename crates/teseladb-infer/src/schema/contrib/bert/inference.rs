@@ -172,7 +172,10 @@ fn total_sequence_length(ctx: &InferenceContext<'_, '_>) -> Result<i64, Inferenc
             data.dtype.name()
         )));
     }
-    Ok(data.ints().and_then(|v| v.first().copied()).unwrap_or(0))
+    match data.ints().as_deref() {
+        Some(&[value]) => Ok(value),
+        _ => Err(fail("total_sequence_length input must contain a single element")),
+    }
 }
 
 fn group_query_attention(ctx: Ctx<'_, '_, '_>) -> Res {
