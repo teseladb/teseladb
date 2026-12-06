@@ -247,6 +247,69 @@ fn embed_layer_normalization_checks_the_rank_of_beta() {
     );
 }
 
+/// The original's `ResolveGroupQueryAttention`: a packed query of `query` (no key and value), or with
+/// `unshaped_value` a key of `[1, 1, 8]` and a value of no shape; `seqlens_k` and `total_sequence_length` of one.
+fn packed_gqa(num_heads: i64, kv_num_heads: i64, query: Vec<Dim>, unshaped_value: bool) -> OneNode {
+    let node = OneNode::new(MS, "GroupQueryAttention").input_dims("query", F32, Some(query));
+    let node = if unshaped_value {
+        node.input("key", F32, &[1, 1, 8]).input_dims("value", F32, None)
+    } else {
+        node.missing().missing()
+    };
+    node.missing()
+        .missing()
+        .input("seqlens_k", I32, &[1])
+        .weight("total_sequence_length", I32, &[1], i32_scalar(1))
+        .int("num_heads", num_heads)
+        .int("kv_num_heads", kv_num_heads)
+}
+
+fn gqa_failure(num_heads: i64, kv_num_heads: i64, hidden: usize) -> String {
+    let query = vec![Dim::Value(1), Dim::Value(1), Dim::Value(hidden)];
+    packed_gqa(num_heads, kv_num_heads, query, false)
+        .outputs(&["output"])
+        .infer()
+        .expect_err("refused")
+        .message
+}
+
+// GroupQueryAttentionShapeInferenceTest.RejectsNonPositiveHeadCounts, RejectsGroupedHeadCountOverflow and
+// RejectsNonDivisiblePackedHiddenSize.
+#[test]
+fn group_query_attention_packed_rejects_invalid_head_counts() {
+    for (heads, kv_heads) in [(0, 1), (-1, 1), (1, 0), (1, -1)] {
+        assert_eq!(gqa_failure(heads, kv_heads, 3), "num_heads and kv_num_heads must be positive.");
+    }
+    assert_eq!(gqa_failure(i64::MAX, 1, 3), "num_heads + 2 * kv_num_heads must not overflow.");
+    assert_eq!(
+        gqa_failure(2, 1, 5),
+        "Packed query hidden size must be divisible by the grouped head count."
+    );
+}
+
+// GroupQueryAttentionShapeInferenceTest.LeavesDerivedSymbolicHiddenSizeUnknown
+#[test]
+fn group_query_attention_packed_leaves_symbolic_hidden_size_unknown() {
+    let query = vec![Dim::Value(1), Dim::Value(2), Dim::Param("packed_hidden_size".into())];
+    let out = packed_gqa(2, 1, query, false).outputs(&["output"]).infer().expect("resolves");
+    assert_eq!(out[0], Some((F32, Some(vec![Dim::Value(1), Dim::Value(2), Dim::Unknown]))));
+}
+
+// GroupQueryAttentionShapeInferenceTest.UnshapedValueInputIsNotPacked
+#[test]
+fn group_query_attention_unshaped_value_input_is_not_packed() {
+    let query = vec![Dim::Value(1), Dim::Value(1), Dim::Value(32)];
+    let out = packed_gqa(4, 1, query, true)
+        .outputs(&["output", "present_key", "present_value"])
+        .infer()
+        .expect("resolves");
+    assert_eq!(out[0], some(F32, &[1, 1, 32]));
+    for present in &out[1..] {
+        let dims = present.as_ref().and_then(|(_, d)| d.clone()).expect("a shape");
+        assert_eq!((dims.len(), &dims[3]), (4, &Dim::Value(8)));
+    }
+}
+
 #[test]
 fn skip_layer_normalization_types_its_statistics_as_float() {
     for op in ["SkipLayerNormalization", "SkipSimplifiedLayerNormalization"] {

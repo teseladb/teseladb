@@ -206,7 +206,8 @@ fn group_query_attention_shape(
         if query.len() != 3 {
             return Err(fail("Inputs 0 (query) shall be 3 dimensions"));
         }
-        if ctx.has_input_shape(2) {
+        // A value that is given but of no known shape is not a packed QKV.
+        if ctx.has_input(2) {
             ctx.propagate_shape(0, 0);
             let value = shape_or_empty(ctx, 2);
             if value.len() == 3
@@ -215,9 +216,22 @@ fn group_query_attention_shape(
                 kv_sequence_length = v;
             }
         } else {
-            let heads = num_heads + 2 * kv_num_heads;
-            let head_size = size(&query[2]).checked_div(heads).unwrap_or(0);
-            let hidden = symbolic::dim(head_size * num_heads);
+            if num_heads <= 0 || kv_num_heads <= 0 {
+                return Err(fail("num_heads and kv_num_heads must be positive."));
+            }
+            if kv_num_heads > (i64::MAX - num_heads) / 2 {
+                return Err(fail("num_heads + 2 * kv_num_heads must not overflow."));
+            }
+            let grouped_heads = num_heads + 2 * kv_num_heads;
+            let hidden = match symbolic::value(&query[2]) {
+                Some(hidden_size) if hidden_size % grouped_heads != 0 => {
+                    return Err(fail(
+                        "Packed query hidden size must be divisible by the grouped head count.",
+                    ));
+                }
+                Some(hidden_size) => symbolic::dim(hidden_size / grouped_heads * num_heads),
+                None => Dim::Unknown,
+            };
             ctx.set_shape(0, vec![query[0].clone(), query[1].clone(), hidden]);
             if let Some(v) = symbolic::value(&query[1]) {
                 kv_sequence_length = v;
@@ -256,7 +270,7 @@ fn group_query_attention_shape(
         && query.len() == 3
         && let Some(hidden) = symbolic::value(&query[2])
     {
-        let head_size = if ctx.has_input_shape(2) {
+        let head_size = if ctx.has_input(2) {
             hidden / num_heads
         } else {
             hidden / (num_heads + 2 * kv_num_heads)
