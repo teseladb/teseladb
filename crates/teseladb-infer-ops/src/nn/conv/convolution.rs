@@ -59,6 +59,14 @@ impl OpKernel for Conv {
         let (x_dims, w_dims) = (signed_dims(x.shape()), signed_dims(w.shape()));
         self.conv_attrs.validate_input_shape(&x_dims, &w_dims)?;
         let (n, c, m) = (x_dims[0], x_dims[1], w_dims[0]);
+        // The original's check of 1.31.1: the bias is a vector of one value per output channel.
+        if let Some(b) = b
+            && (b.shape().rank() != 1 || b.len() as i64 != m)
+        {
+            return Err(KernelError::Invalid(format!(
+                "Conv : bias must be a 1D tensor of size output_channels ({m})"
+            )));
+        }
         let kernel_shape = self.conv_attrs.compute_kernel_shape(&w_dims)?;
         let rank = kernel_shape.len();
         let mut pads = self.conv_attrs.pads.clone();
