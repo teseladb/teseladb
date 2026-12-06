@@ -495,6 +495,26 @@ fn constant_folding_infers_again_after_a_fold() {
     assert_eq!(weight_of(&g, &w, "dims").and_then(weight_i64s), Some(vec![2, 3]));
 }
 
+/// The inference redone after a fold disagrees with the declared rank of the Reshape's output (two sizes in its shape
+/// input, three declared): as the original's `MergeShapeInfo` when the inference is not strict, the session option's
+/// default, the declared shape gives way to the union of both, which of another rank has no shape, and folding goes on.
+#[test]
+fn constant_folding_merges_a_disagreeing_inference_leniently() {
+    let (mut g, mut w) = load_graph(graph_file!("reshape_fusion_with_graph_inputs"));
+    let result = g.value_id("Result").expect("the output");
+    assert_eq!(
+        g.values[result as usize].ty.as_ref().and_then(|t| t.shape.as_ref()).map(|s| s.rank()),
+        Some(3)
+    );
+    let kernels = registry();
+    apply_transformer(&ConstantFolding::new(&kernels, false), &mut g, &mut w)
+        .expect("folding goes on");
+    assert_eq!(count(&g, "Reshape"), 1);
+    let result = g.value_id("Result").expect("the output");
+    let ty = g.values[result as usize].ty.as_ref().expect("its type");
+    assert_eq!((ty.dtype, ty.shape.as_ref()), (DataType::F32, None));
+}
+
 #[test]
 fn cse_merge_constants() {
     let (mut g, mut w) = load_graph(graph_file!("cse_merge_constants"));

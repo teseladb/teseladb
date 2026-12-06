@@ -395,10 +395,7 @@ const NOT_RUNNABLE: &[(&str, &str)] = &[
 
 /// The pinned graphs the pipeline does not keep equal, with why; each one is a defect of the pipeline or of the original
 /// that the test keeps in view: it fails when one of them starts to pass.
-const NOT_EQUAL: &[(&str, &str)] = &[(
-    "basic/testdata/reshape_fusion_with_graph_inputs.onnx",
-    "the inference after a fusion contradicts the declared rank of a Reshape output fed from a graph input",
-)];
+const NOT_EQUAL: &[(&str, &str)] = &[];
 
 /// A graph with its values by name, so that two graphs that differ only in the numbering of their values compare
 /// equal: each node's operator, attributes and value names, the graph inputs and outputs, and each weight's name and
