@@ -501,8 +501,9 @@ const SECOND_PASS_CHANGES: &[(&str, &str)] = &[
     ),
     (
         "extended/testdata/fusion/fast_gelu_public_entry.onnx",
-        "the second pass keeps 63 nodes and changes the names of values; the original only initializes its session \
-         with this graph (5d049681), and the cause is not traced yet",
+        "ReshapeFusion (level 1, after ConstantSharing) turns the shape Concats of the query and the key, outputs \
+         `55` and `70`, into weights of those names with equal bytes; ConstantSharing (level 1, first step only) \
+         shares them on the next optimization, and the Reshape of the key reads `55`",
     ),
 ];
 
@@ -538,12 +539,16 @@ fn each_test_graph_gives_the_same_graph_in_two_runs_and_a_second_pass_changes_no
                 }
             }
             Ok(_) if SECOND_PASS_CHANGES.iter().any(|(n, _)| *n == name) => {}
-            Ok(again) => failures.push(format!(
-                "{name}: a second pass changes the graph: {} nodes to {}; {}",
-                first.0.nodes.len(),
-                again.0.nodes.len(),
-                first_difference(&first.0, &again.0)
-            )),
+            Ok(again) => {
+                let (a, b) = (canonical(&first.0, &first.1), canonical(&again.0, &again.1));
+                let named = a.iter().zip(&b).find(|(x, y)| x != y);
+                failures.push(format!(
+                    "{name}: a second pass changes the graph: {} nodes to {}; {}; by name {named:?}",
+                    first.0.nodes.len(),
+                    again.0.nodes.len(),
+                    first_difference(&first.0, &again.0)
+                ))
+            }
             Err(e) => failures.push(format!("{name}: a second pass fails: {e}")),
         }
     }
