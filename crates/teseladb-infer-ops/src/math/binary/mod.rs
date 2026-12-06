@@ -10,6 +10,13 @@
 //! The kernels are registered as the original registers them, by operator, version range and element type, in the
 //! types of contracts/graph-runtime.md; those of 16-bit floats and of strings stay out. The arithmetic of each type is
 //! the original's ([`num`]); an integer division or modulus by 0 fails, as the original checks the divisor first.
+//!
+//! The work is split over the job's threads as the original's kernel splits it: the operators of two inputs it
+//! broadcasts with `UntypedBroadcastTwo(context, funcs, 1.0)` (Add, Sub, Mul, Div, Pow, the comparisons, And, Or,
+//! Xor, the bitwise operators, BitShift, PRelu, and Max of two inputs from version 8; `math/element_wise_ops.cc`)
+//! by [`broadcast::Split::of_two`] with a cost of 1 cycle per element, and the rest (Mod, Where, Sum, Mean and Min,
+//! Max of one or of three or more inputs, and the versions before 8) on the calling thread, as the original
+//! broadcasts them without its thread pool.
 
 pub(crate) mod broadcast;
 pub(crate) mod num;
@@ -19,7 +26,7 @@ use teseladb_infer::exec::{
 };
 use teseladb_infer::tensor::{DataType, Element, Tensor};
 
-use self::broadcast::Layout;
+use self::broadcast::{Layout, Split};
 use self::num::{Num, pow};
 use crate::math::unary::{Range, def, elements};
 
@@ -86,17 +93,25 @@ fn inputs<'a>(ctx: &KernelContext<'a>) -> Result<Vec<&'a Tensor<'a>>, KernelErro
     (0..ctx.input_count()).map(|i| ctx.required_input(i)).collect()
 }
 
-/// Output 0 of the broadcast of inputs 0 and 1, each element `f` of theirs.
+/// The cycles per element of the original's `UntypedBroadcastTwo` for the operators it splits.
+const UNIT_COST: f64 = 1.0;
+
+/// Output 0 of the broadcast of inputs 0 and 1, each element `f` of theirs; split over the job's threads by `unit_cost`
+/// cycles per element as the original's `UntypedBroadcastTwo`, or on the calling thread without it.
 fn binary<A: Element + Sync, B: Element + Sync, O: Element + Send>(
     ctx: &mut KernelContext<'_>,
+    unit_cost: Option<f64>,
     f: &(dyn Fn(A, B) -> O + Sync),
 ) -> Result<(), KernelError> {
     let (a, b) = (ctx.required_input(0)?, ctx.required_input(1)?);
     let layout = Layout::new(&[*a.shape(), *b.shape()])?;
+    let sizes = (size_of::<A>(), size_of::<B>(), size_of::<O>());
+    let split =
+        unit_cost.map(|cost| Split::of_two(a.shape().dims(), b.shape().dims(), sizes, cost));
     let (x, y) = (elements::<A>(a)?, elements::<B>(b)?);
     let parallel = ctx.parallel();
     let out = ctx.required_output(0, layout.shape())?.as_mut_slice::<O>()?;
-    layout.fill(parallel, out, &|o: &[usize]| f(x[o[0]], y[o[1]]));
+    layout.fill(parallel, split.as_ref(), out, &|o: &[usize]| f(x[o[0]], y[o[1]]));
     Ok(())
 }
 
@@ -153,7 +168,7 @@ impl Arith {
                 T::div
             }
         };
-        binary::<T, T, T>(ctx, &f)
+        binary::<T, T, T>(ctx, Some(UNIT_COST), &f)
     }
 }
 
@@ -180,7 +195,8 @@ impl Mod {
             ));
         }
         let f: fn(T, T) -> T = if self.fmod { T::fmod } else { T::modulus };
-        binary::<T, T, T>(ctx, &f)
+        // `math/element_wise_ops.cc:2158-2242`: `UntypedBroadcastTwo` without a cost, on the calling thread.
+        binary::<T, T, T>(ctx, None, &f)
     }
 }
 
@@ -217,13 +233,13 @@ fn pow_typed<B: Num, E: Num>(ctx: &mut KernelContext<'_>) -> Result<(), KernelEr
     if y.len() == 1 && base.shape().size().is_ok_and(|n| n != 1) {
         let e = y[0].to_f64();
         if e == 2.0 {
-            return binary::<B, E, B>(ctx, &|x: B, _| x.mul(x));
+            return binary::<B, E, B>(ctx, Some(UNIT_COST), &|x: B, _| x.mul(x));
         }
         if e == 3.0 {
-            return binary::<B, E, B>(ctx, &|x: B, _| x.mul(x).mul(x));
+            return binary::<B, E, B>(ctx, Some(UNIT_COST), &|x: B, _| x.mul(x).mul(x));
         }
     }
-    binary::<B, E, B>(ctx, &pow::<B, E>)
+    binary::<B, E, B>(ctx, Some(UNIT_COST), &pow::<B, E>)
 }
 
 fn pow_base<B: Num>(ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
@@ -279,9 +295,16 @@ impl VariadicKernel {
         };
         let weight = T::from_f64(1.0 / data.len() as f64);
         let mean = matches!(self.op, Variadic::Mean);
+        // `math/element_wise_ops.cc:1057-1061`: Max of two inputs from version 8 is `UntypedBroadcastTwo` with a cost;
+        // the rest is `UntypedBroadcastVariadic`, on the calling thread (`element_wise_ops.cc:2403-2443`).
+        let split = (matches!(self.op, Variadic::Max) && !self.same_shape && shapes.len() == 2)
+            .then(|| {
+                let size = size_of::<T>();
+                Split::of_two(shapes[0].dims(), shapes[1].dims(), (size, size, size), UNIT_COST)
+            });
         let parallel = ctx.parallel();
         let out = ctx.required_output(0, layout.shape())?.as_mut_slice::<T>()?;
-        layout.fill(parallel, out, &|o: &[usize]| {
+        layout.fill(parallel, split.as_ref(), out, &|o: &[usize]| {
             let sum = data.iter().zip(o).skip(1).fold(data[0][o[0]], |acc, (d, &i)| f(acc, d[i]));
             if mean { sum.mul(weight) } else { sum }
         });
@@ -318,7 +341,7 @@ impl Compare {
             Compare::Greater => |a, b| a > b,
             Compare::GreaterOrEqual => |a, b| a >= b,
         };
-        binary::<T, T, bool>(ctx, &f)
+        binary::<T, T, bool>(ctx, Some(UNIT_COST), &f)
     }
 }
 
@@ -347,7 +370,7 @@ impl OpKernel for Logical {
             Logical::Or => |a, b| a || b,
             Logical::Xor => |a, b| a != b,
         };
-        binary::<bool, bool, bool>(ctx, &f)
+        binary::<bool, bool, bool>(ctx, Some(UNIT_COST), &f)
     }
 }
 
@@ -393,7 +416,7 @@ impl Bitwise {
             Bitwise::Or => |a, b| a | b,
             Bitwise::Xor => T::xor,
         };
-        binary::<T, T, T>(ctx, &f)
+        binary::<T, T, T>(ctx, Some(UNIT_COST), &f)
     }
 }
 
@@ -453,7 +476,7 @@ struct BitShift {
 impl BitShift {
     fn compute_typed<T: Bits>(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
         let f: fn(T, T) -> T = if self.left { T::shift_left } else { T::shift_right };
-        binary::<T, T, T>(ctx, &f)
+        binary::<T, T, T>(ctx, Some(UNIT_COST), &f)
     }
 }
 
@@ -488,7 +511,8 @@ fn where_typed<T: Element + Sync + Send>(ctx: &mut KernelContext<'_>) -> Result<
     let (cond, x, y) = (elements::<bool>(c)?, elements::<T>(a)?, elements::<T>(b)?);
     let parallel = ctx.parallel();
     let out = ctx.required_output(0, layout.shape())?.as_mut_slice::<T>()?;
-    layout.fill(parallel, out, &|o: &[usize]| if cond[o[0]] { x[o[1]] } else { y[o[2]] });
+    // `tensor/where_op.cc:217-247` broadcasts without the thread pool: on the calling thread.
+    layout.fill(parallel, None, out, &|o: &[usize]| if cond[o[0]] { x[o[1]] } else { y[o[2]] });
     Ok(())
 }
 
@@ -504,7 +528,9 @@ struct PRelu;
 
 impl OpKernel for PRelu {
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
-        binary::<f32, f32, f32>(ctx, &|x: f32, slope: f32| if x >= 0.0 { x } else { x * slope })
+        binary::<f32, f32, f32>(ctx, Some(UNIT_COST), &|x: f32, slope: f32| {
+            if x >= 0.0 { x } else { x * slope }
+        })
     }
 }
 

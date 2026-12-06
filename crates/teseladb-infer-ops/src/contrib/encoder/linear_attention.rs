@@ -455,6 +455,10 @@ impl OpKernel for LinearAttention {
         }
         Ok(())
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
 }
 
 fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
@@ -485,7 +489,7 @@ fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
         kv_num_heads,
         update_rule,
         scale,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }
 

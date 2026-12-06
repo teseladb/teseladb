@@ -103,7 +103,7 @@ impl RowKernel {
             return Ok(());
         }
         let (kind, kernel, width) = (self.kind, self.kernel, rows.width);
-        Self::by_rows(&rows, &x, y, |x, y| match kind {
+        Self::by_rows(&rows, x, y, |x, y| match kind {
             Kind::Hardmax => {
                 hardmax(x, y, width);
                 Ok(())
@@ -191,6 +191,10 @@ impl OpKernel for RowKernel {
             other => Err(KernelError::Invalid(format!("{} of {other}", ctx.op_type()))),
         }
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
 }
 
 fn create(
@@ -199,7 +203,7 @@ fn create(
     from_13: bool,
 ) -> Result<Box<dyn OpKernel>, KernelError> {
     let axis = info.attr_int_or("axis", if from_13 { -1 } else { 1 })?;
-    Ok(Box::new(RowKernel { kind, axis, from_13, kernel: FloatKernel::detect() }))
+    Ok(Box::new(RowKernel { kind, axis, from_13, kernel: crate::cpu::float_kernel(info) }))
 }
 
 fn create_softmax(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {

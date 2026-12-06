@@ -26,6 +26,7 @@ use std::fmt;
 use super::kernel::{KernelError, KernelInfo, OpKernel};
 use crate::model::{Graph, Node};
 use crate::onnx::normalize_domain;
+use crate::plan::cpu_adjust::CpuTarget;
 use crate::schema::{FormalParameter, OpSchema, SchemaError, registry as schemas};
 use crate::tensor::{DataType, Tensor};
 
@@ -251,6 +252,38 @@ impl KernelCreateInfo {
         constants: &[(u32, Tensor<'_>)],
     ) -> Result<Box<dyn OpKernel>, KernelError> {
         (self.create)(&KernelInfo::new(node, graph, &self.def).with_constant_inputs(constants))
+    }
+
+    /// Builds the kernel of `node` of `graph` for the math kernels of `cpu`.
+    ///
+    /// # Errors
+    ///
+    /// The [`KernelError`] of a node the kernel refuses.
+    pub fn create_for(
+        &self,
+        node: &Node,
+        graph: &Graph,
+        cpu: CpuTarget,
+    ) -> Result<Box<dyn OpKernel>, KernelError> {
+        (self.create)(&KernelInfo::new(node, graph, &self.def).with_cpu(cpu))
+    }
+
+    /// Builds the kernel of `node` of `graph` for the math kernels of `cpu`, which sees `constants`, the graph's
+    /// constant tensors by value.
+    ///
+    /// # Errors
+    ///
+    /// The [`KernelError`] of a node the kernel refuses.
+    pub fn create_for_with_constants(
+        &self,
+        node: &Node,
+        graph: &Graph,
+        cpu: CpuTarget,
+        constants: &[(u32, Tensor<'_>)],
+    ) -> Result<Box<dyn OpKernel>, KernelError> {
+        (self.create)(
+            &KernelInfo::new(node, graph, &self.def).with_cpu(cpu).with_constant_inputs(constants),
+        )
     }
 }
 

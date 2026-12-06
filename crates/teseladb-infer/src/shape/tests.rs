@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use super::infer::{check, merge};
 use super::symbolic::{broadcast, merge_shape};
-use super::{InferenceError, TypeInfo, infer_model};
+use super::{FailureKind, InferenceError, TypeInfo, infer_model};
 use crate::model::{Loaded, load};
 use crate::onnx::{Limits, NoExternalFiles};
 use crate::tensor::{DataType, Dim};
@@ -97,10 +97,11 @@ fn cases(text: &str, stride: usize) -> (Vec<Case>, usize) {
     (out, index)
 }
 
-/// The op type, node name and message of the original's error, without its prefixes.
+/// The op type, node name and message of the original's error: the message keeps the kind the original puts before
+/// it (`[ShapeInferenceError] `, `[TypeInferenceError] `), and loses the `Inference error(s): ` around a node's.
 fn original_error(text: &str) -> (Option<String>, Option<String>, String) {
     let Some(start) = text.find("(op_type:") else {
-        return (None, None, strip_kind(text).to_string());
+        return (None, None, text.trim().to_string());
     };
     let rest = &text[start + "(op_type:".len()..];
     let close = rest.find("): ").unwrap_or(rest.len());
@@ -110,16 +111,7 @@ fn original_error(text: &str) -> (Option<String>, Option<String>, String) {
         None => (head.to_string(), None),
     };
     let message = rest.get(close + 3..).unwrap_or("");
-    (Some(op), node, strip_kind(message).to_string())
-}
-
-/// A message without the `[ShapeInferenceError] ` or `[TypeInferenceError] ` the original puts before it.
-fn strip_kind(text: &str) -> &str {
-    let mut t = text.trim();
-    while let Some(rest) = t.strip_prefix('[').and_then(|r| r.split_once("] ")).map(|(_, r)| r) {
-        t = rest;
-    }
-    t
+    (Some(op), node, message.trim().to_string())
 }
 
 /// Runs one case and returns what differs from the original, if anything.
@@ -162,10 +154,9 @@ fn run(case: &Case) -> Option<String> {
 
 fn compare_error(expected: &str, ours: &InferenceError) -> Option<String> {
     let (op, node, message) = original_error(expected);
-    let ours_message = strip_kind(&ours.message);
     let same_node = op.as_deref().is_none_or(|op| op == ours.op_type)
         && node.as_deref().is_none_or(|n| n == ours.node);
-    if same_node && message == ours_message {
+    if same_node && message == ours.reason() {
         None
     } else {
         Some(format!("fails with «{ours}» where the original fails with «{expected}»"))
@@ -219,12 +210,21 @@ fn a_declared_name_takes_an_inferred_size_and_keeps_against_an_unknown() {
 fn a_shape_that_does_not_fit_the_declared_one_is_refused() {
     let declared = info(Some(DataType::F32), Some(vec![Dim::Value(3), Dim::Value(4)]));
     let rank = check(&info(None, Some(vec![Dim::Value(3)])), &declared).expect_err("rank");
-    assert_eq!(rank.0, "Inferred shape and existing shape differ in rank: (1) vs (2)");
+    assert_eq!(
+        rank.to_string(),
+        "[ShapeInferenceError] Inferred shape and existing shape differ in rank: (1) vs (2)"
+    );
     let size =
         check(&info(None, Some(vec![Dim::Value(3), Dim::Value(5)])), &declared).expect_err("size");
-    assert_eq!(size.0, "Inferred shape and existing shape differ in dimension 1: (5) vs (4)");
+    assert_eq!(
+        size.to_string(),
+        "[ShapeInferenceError] Inferred shape and existing shape differ in dimension 1: (5) vs (4)"
+    );
     let elem = check(&info(Some(DataType::I64), None), &declared).expect_err("type");
-    assert_eq!(elem.0, "Inferred elem type differs from existing elem type: (int64) vs (float)");
+    assert_eq!(
+        elem.to_string(),
+        "[TypeInferenceError] Inferred elem type differs from existing elem type: (int64) vs (float)"
+    );
 }
 
 #[test]
@@ -252,10 +252,27 @@ fn named_dimensions_broadcast_and_merge() {
 
 #[test]
 fn an_error_names_its_node() {
-    let e = InferenceError { op_type: "Reshape".into(), node: "n1".into(), message: "m".into() };
-    assert_eq!(e.to_string(), "(op_type:Reshape, node name: n1): m");
-    let e = InferenceError { op_type: "Reshape".into(), node: String::new(), message: "m".into() };
-    assert_eq!(e.to_string(), "(op_type:Reshape): m");
+    let e = InferenceError {
+        op_type: "Reshape".into(),
+        node: "n1".into(),
+        kind: Some(FailureKind::Shape),
+        message: "m".into(),
+    };
+    assert_eq!(e.to_string(), "(op_type:Reshape, node name: n1): [ShapeInferenceError] m");
+    let e = InferenceError {
+        op_type: "Reshape".into(),
+        node: String::new(),
+        kind: Some(FailureKind::Type),
+        message: "m".into(),
+    };
+    assert_eq!(e.to_string(), "(op_type:Reshape): [TypeInferenceError] m");
+    let e = InferenceError {
+        op_type: String::new(),
+        node: String::new(),
+        kind: None,
+        message: "m".into(),
+    };
+    assert_eq!(e.to_string(), "m");
 }
 
 /// The element type and shape inferred for a value.

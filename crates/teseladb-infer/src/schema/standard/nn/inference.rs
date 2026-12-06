@@ -7,7 +7,7 @@
 //! `MeanVarianceNormalization` has no inference function: the original infers it through the body of its function.
 
 use crate::schema::standard::tensor::inference::unify_input_dim;
-use crate::shape::symbolic::{self, fail, multiply_dims};
+use crate::shape::symbolic::{self, fail, fail_type, multiply_dims};
 use crate::shape::{DataPropagationFn, InferenceContext, InferenceFailure, InferenceFn};
 use crate::tensor::{DataType, Dim};
 
@@ -226,7 +226,7 @@ fn conv(ctx: Ctx<'_, '_, '_>) -> Res {
 
 fn conv_integer(ctx: Ctx<'_, '_, '_>) -> Res {
     if ctx.input_type(0).is_none() || ctx.input_type(1).is_none() {
-        return Err(fail(
+        return Err(fail_type(
             "inputs are expected to have tensor type and output type should not be null.",
         ));
     }
@@ -237,19 +237,19 @@ fn conv_integer(ctx: Ctx<'_, '_, '_>) -> Res {
 fn qlinear_conv(ctx: Ctx<'_, '_, '_>) -> Res {
     let elem = |ctx: &InferenceContext<'_, '_>, i: usize| ctx.input_type(i).map(|t| t.elem);
     let (Some(x), Some(w)) = (elem(ctx, 0), elem(ctx, 3)) else {
-        return Err(fail(format!(
+        return Err(fail_type(format!(
             "inputs are expected to have tensor type in {}.",
             ctx.display_name()
         )));
     };
     if elem(ctx, 2).is_none_or(|z| z != x) {
-        return Err(fail(format!(
+        return Err(fail_type(format!(
             "input and zero_point pair is expected to have be same type in {}.",
             ctx.display_name()
         )));
     }
     if elem(ctx, 5).is_none_or(|z| z != w) {
-        return Err(fail(format!(
+        return Err(fail_type(format!(
             "weight and zero_point pair is expected to have same type in {}.",
             ctx.display_name()
         )));
@@ -536,7 +536,7 @@ fn attention(ctx: Ctx<'_, '_, '_>) -> Res {
         if q.len() == 3
             && (ctx.attribute("q_num_heads").is_none() || ctx.attribute("kv_num_heads").is_none())
         {
-            return Err(fail("3D inputs expected to have q_num_heads attribute."));
+            return Err(fail_type("3D inputs expected to have q_num_heads attribute."));
         }
         let mut out = vec![q[0].clone(), q[1].clone()];
         qk.push(q[0].clone());
@@ -560,7 +560,7 @@ fn attention(ctx: Ctx<'_, '_, '_>) -> Res {
                 let q_heads = ctx.attr_int("q_num_heads", 0);
                 let kv_heads = ctx.attr_int("kv_num_heads", 0);
                 if ctx.attribute("kv_num_heads").is_none() {
-                    return Err(fail("3D inputs expected to have kv_num_heads attribute."));
+                    return Err(fail_type("3D inputs expected to have kv_num_heads attribute."));
                 }
                 let v_head = if kv_heads == 0 { 0 } else { dim_value(&v[2]) / kv_heads };
                 out.push(symbolic::dim(v_head * q_heads));

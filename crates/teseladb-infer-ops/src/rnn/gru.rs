@@ -436,7 +436,7 @@ fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
         clip,
         linear_before_reset: info.attr_int_or("linear_before_reset", 0)? != 0,
         hidden_size,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }
 

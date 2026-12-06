@@ -436,6 +436,20 @@ impl PackedB {
     pub fn k(&self) -> usize {
         self.k
     }
+
+    /// The bytes of its panels.
+    #[must_use]
+    pub fn size_in_bytes(&self) -> usize {
+        self.data.len() * size_of::<f32>()
+    }
+
+    /// The bytes an `op(B)` of `k × n` takes once packed, the same with every kernel: a panel is as wide as the widest
+    /// register. `None` past the address space.
+    #[must_use]
+    pub fn bytes_for(n: usize, k: usize) -> Option<usize> {
+        let aligned_n = n.div_ceil(pack::panel::<f32>()).checked_mul(pack::panel::<f32>())?;
+        aligned_n.checked_mul(k)?.checked_mul(size_of::<f32>())
+    }
 }
 
 /// One `f32` product with `B` packed beforehand: `C = alpha · op(A) · B + beta · C`.

@@ -26,6 +26,7 @@
 
 use std::borrow::Cow;
 
+use teseladb_infer::exec::parallel::try_simple_parallel_for;
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
@@ -42,7 +43,7 @@ use teseladb_infer_math::quant::{
 
 use super::common::{bytes, def, invalid, is_scalar_or_1_element_vector};
 use super::conv_integer::{ColumnGeometry, im2col_bytes};
-use super::qlinearconv_split::{Split, compute_output_stride, run_tasks};
+use super::qlinearconv_split::{Split, compute_output_stride};
 use crate::nn::conv::conv_attributes::{ConvAttributes, signed_dims};
 use crate::nn::conv::convolution::shape_of;
 
@@ -656,7 +657,7 @@ impl QLinearConv {
                 done.map_err(|e| invalid(e.to_string()))
             };
             let chunks = output.chunks_mut(split.stride_m * im.m).collect();
-            run_tasks(split.parallel, chunks, &work)?;
+            try_simple_parallel_for(split.parallel, chunks, &work)?;
             let y_image = &mut y[image * im.m * im.output_pixels..];
             for (pixel, values) in output.chunks_exact(im.m).enumerate() {
                 for (c, &v) in values.iter().enumerate() {
@@ -706,7 +707,7 @@ impl QLinearConv {
             };
             let step = split.stride_m * im.m;
             let chunks = sums.chunks_mut(step).zip(nhwc.chunks_mut(step)).collect();
-            run_tasks(split.parallel, chunks, &work)?;
+            try_simple_parallel_for(split.parallel, chunks, &work)?;
             to_channels_first(&nhwc, &mut y[image * im.m * im.output_pixels..], im);
         }
         Ok(())
@@ -762,7 +763,7 @@ impl QLinearConv {
             };
             let step = split.stride_m * im.m;
             let chunks = sums.chunks_mut(step).zip(nhwc.chunks_mut(step)).collect();
-            run_tasks(split.parallel, chunks, &work)?;
+            try_simple_parallel_for(split.parallel, chunks, &work)?;
             to_channels_first(&nhwc, &mut y[image * im.m * im.output_pixels..], im);
         }
         Ok(())
@@ -928,8 +929,53 @@ impl OpKernel for QLinearConv {
         Ok(true)
     }
 
+    fn packed_bytes(&self) -> usize {
+        let Some(prepared) = &self.prepared else { return 0 };
+        match &prepared.w {
+            PreparedW::Gemm(groups) => groups.iter().map(PackedQuantB::size_in_bytes).sum(),
+            PreparedW::Reordered(reordered) => reordered.len(),
+            PreparedW::Symmetric { packed, column_sums } => {
+                packed.len() + column_sums.len() * size_of::<i32>()
+            }
+            PreparedW::SymmetricGemm(packs) => packs.iter().map(SymmPackedB::size_in_bytes).sum(),
+        }
+    }
+
+    /// The largest of the routes [`OpKernel::pre_pack`] may keep the filters for: packed per group for the general
+    /// product (one layout for every kernel), reordered for the depthwise convolution (the filters' bytes), and
+    /// packed for the symmetric convolution or the symmetric product with each 8-bit kernel of this machine.
+    fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        if input != IN_W || weight.shape().rank() <= 2 {
+            return None;
+        }
+        let dims = signed_dims(weight.shape());
+        let shape = GroupShape::of(&dims, self.conv_attrs.group)?;
+        let gemm = PackedQuantB::bytes_for(shape.output_channels, shape.kernel_dim)
+            .and_then(|g| g.checked_mul(shape.groups))
+            .unwrap_or(usize::MAX);
+        let output_channels = dims[0] as usize;
+        let group_input_channels = dims[1] as usize;
+        let kernel_size = dims[2..].iter().product::<i64>() as usize;
+        let symmetric = QuantKernel::available().into_iter().map(|kernel| {
+            let conv = ConvSym::new(kernel, self.act_signed).map_or(0, |s| {
+                s.pack_size(shape.groups, group_input_channels, shape.output_channels, kernel_size)
+                    .saturating_add(output_channels.saturating_mul(size_of::<i32>()))
+            });
+            let product = SymmQgemm::new(kernel).map_or(0, |s| {
+                s.pack_b_size(shape.output_channels, shape.kernel_dim, self.act_signed)
+                    .saturating_mul(shape.groups)
+            });
+            conv.max(product)
+        });
+        Some(symmetric.fold(gemm.max(weight.size_in_bytes()), usize::max))
+    }
+
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
         if self.act_signed { self.run::<i8>(ctx) } else { self.run::<u8>(ctx) }
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.float_kernel.name()), Some(self.kernel.name()))
     }
 }
 
@@ -958,8 +1004,8 @@ pub(crate) fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelE
     let act_signed = info.input_type(IN_X) == Some(DataType::I8);
     Ok(Box::new(QLinearConv {
         conv_attrs: ConvAttributes::new(info)?,
-        kernel: QuantKernel::detect(),
-        float_kernel: FloatKernel::detect(),
+        kernel: crate::cpu::quant_kernel(info),
+        float_kernel: crate::cpu::float_kernel(info),
         act_signed,
         constants: constants(info, act_signed)?,
         prepared: None,

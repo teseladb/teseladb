@@ -168,6 +168,20 @@ impl PackedQuantB {
         let (panels, sums) = pack::pack_b(b.data, b.ld, (n, k), (b.signed, to));
         Ok(PackedQuantB { kernel, a_signed, b_signed: b.signed, n, k, panels, sums })
     }
+
+    /// The bytes it holds: its panels and the sum of each column.
+    #[must_use]
+    pub fn size_in_bytes(&self) -> usize {
+        self.panels.len() + self.sums.len() * size_of::<i32>()
+    }
+
+    /// The bytes a `B` of `k × n` takes once packed, the same with every kernel: the panels have one layout for all of
+    /// them. `None` past the address space.
+    #[must_use]
+    pub fn bytes_for(n: usize, k: usize) -> Option<usize> {
+        let panel_len = (padded_k(k) / 4).checked_mul(GROUP_BYTES)?;
+        n.div_ceil(PANEL).checked_mul(panel_len)?.checked_add(n.checked_mul(size_of::<i32>())?)
+    }
 }
 
 /// The signs the kernel of `path` takes, `(A, B)`.

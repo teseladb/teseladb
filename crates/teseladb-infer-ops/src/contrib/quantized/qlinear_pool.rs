@@ -35,7 +35,7 @@ pub(super) fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelE
     // The original's `PoolBase` takes the name without its `QLinear` prefix, at the node's version.
     let attrs = PoolAttributes::new(info, "AveragePool", 1)?;
     let channels_last = info.attr_int_or("channels_last", 0)? != 0;
-    let kernel = FloatKernel::detect();
+    let kernel = crate::cpu::float_kernel(info);
     Ok(match info.input_type(0) {
         Some(DataType::I8) => {
             Box::new(QLinearAveragePool::<i8> { attrs, channels_last, kernel, _t: PhantomData })

@@ -6,7 +6,7 @@
 //! `Loop` and `Scan` infer their subgraphs with the types they give them and take the types of their outputs.
 
 use crate::model::Graph;
-use crate::shape::symbolic::{fail, merge_dim, merge_shape};
+use crate::shape::symbolic::{fail, fail_type, merge_dim, merge_shape};
 use crate::shape::{DataPropagationFn, InferenceContext, InferenceFailure, InferenceFn, TypeInfo};
 use crate::tensor::{DataType, Dim};
 
@@ -35,7 +35,7 @@ pub(super) fn data_propagation(_name: &str, _since: i64) -> Option<DataPropagati
 /// The subgraph of a graph attribute.
 fn subgraph<'a>(ctx: &InferenceContext<'a, '_>, name: &str) -> Result<&'a Graph, InferenceFailure> {
     ctx.graph_attribute(name)
-        .ok_or_else(|| fail(format!("Attribute {name} does not contain a graph.")))
+        .ok_or_else(|| fail_type(format!("Attribute {name} does not contain a graph.")))
 }
 
 /// The format's code of a type's kind: 1 for a tensor, 0 for none.
@@ -52,14 +52,14 @@ fn branches(
     let then_out = ctx.infer_subgraph(then_graph, &[])?;
     let else_out = ctx.infer_subgraph(else_graph, &[])?;
     if then_out.len() != else_out.len() {
-        return Err(fail(format!(
+        return Err(fail_type(format!(
             "then_branch and else_branch produce different number of outputs. {} != {}",
             then_out.len(),
             else_out.len()
         )));
     }
     if then_out.len() != ctx.num_outputs() {
-        return Err(fail(format!(
+        return Err(fail_type(format!(
             "If node has {} but subgraphs produce {}",
             ctx.num_outputs(),
             then_out.len()
@@ -75,7 +75,7 @@ fn code(t: Option<DataType>) -> i32 {
 fn if_1(ctx: Ctx<'_, '_, '_>) -> Res {
     for (i, (then, else_)) in branches(ctx)?.into_iter().enumerate() {
         if value_case(then.as_ref()) != value_case(else_.as_ref()) {
-            return Err(fail(format!(
+            return Err(fail_type(format!(
                 "Mismatched type for output {i} then={} else={}",
                 value_case(then.as_ref()),
                 value_case(else_.as_ref())
@@ -83,7 +83,7 @@ fn if_1(ctx: Ctx<'_, '_, '_>) -> Res {
         }
         let (Some(mut out), Some(e)) = (then, else_) else { continue };
         if out.elem != e.elem {
-            return Err(fail(format!(
+            return Err(fail_type(format!(
                 "Mismatched tensor element type for output {i} then={} else={}",
                 code(out.elem),
                 code(e.elem)
@@ -121,7 +121,7 @@ fn union_shape(source: Option<&[Dim]>, target: &mut Option<Vec<Dim>>) {
 fn if_11(ctx: Ctx<'_, '_, '_>) -> Res {
     for (i, (then, else_)) in branches(ctx)?.into_iter().enumerate() {
         if value_case(then.as_ref()) != value_case(else_.as_ref()) {
-            return Err(fail(format!(
+            return Err(fail_type(format!(
                 "Mismatched type for output {i} then={} else={}",
                 value_case(then.as_ref()),
                 value_case(else_.as_ref())
@@ -129,7 +129,7 @@ fn if_11(ctx: Ctx<'_, '_, '_>) -> Res {
         }
         let (Some(mut out), Some(e)) = (then, else_) else { continue };
         if out.elem != e.elem {
-            return Err(fail(format!(
+            return Err(fail_type(format!(
                 "Mismatched tensor element type for output {i} then={} else={}",
                 code(out.elem),
                 code(e.elem)
@@ -147,7 +147,7 @@ fn if_13(ctx: Ctx<'_, '_, '_>) -> Res {
     };
     for (i, (then, else_)) in branches(ctx)?.into_iter().enumerate() {
         if value_case(then.as_ref()) != value_case(else_.as_ref()) {
-            return Err(fail(format!(
+            return Err(fail_type(format!(
                 "Mismatched type: inferred={} declared={}",
                 value_case(else_.as_ref()),
                 value_case(then.as_ref())
@@ -155,7 +155,7 @@ fn if_13(ctx: Ctx<'_, '_, '_>) -> Res {
         }
         let (Some(mut out), Some(e)) = (then, else_) else { continue };
         if out.elem != e.elem {
-            return Err(fail(format!(
+            return Err(fail_type(format!(
                 "Mismatched tensor element type: inferred={} declared={}",
                 type_name(e.elem),
                 type_name(out.elem)
@@ -169,12 +169,12 @@ fn if_13(ctx: Ctx<'_, '_, '_>) -> Res {
 
 /// Sets the element type of an output from a subgraph's, checking it against the one it has.
 fn elem_with_validation(ctx: Ctx<'_, '_, '_>, from: Option<&TypeInfo>, o: usize) -> Res {
-    let from = from.ok_or_else(|| fail("Input type was null"))?;
+    let from = from.ok_or_else(|| fail_type("Input type was null"))?;
     let elem = from
         .elem
-        .ok_or_else(|| fail("Element type of tensor or sparse tensor input was unknown"))?;
+        .ok_or_else(|| fail_type("Element type of tensor or sparse tensor input was unknown"))?;
     match ctx.output(o).elem {
-        Some(e) if e != elem => Err(fail(format!(
+        Some(e) if e != elem => Err(fail_type(format!(
             "Input element type of {} does not match existing output type of {}",
             elem.format_code(),
             e.format_code()
@@ -210,7 +210,7 @@ fn loop_(ctx: Ctx<'_, '_, '_>) -> Res {
     }
     let num_outputs = ctx.num_outputs();
     if outputs.len() != num_outputs + 1 {
-        return Err(fail(format!(
+        return Err(fail_type(format!(
             "Graph attribute inferencing returned type information for {} outputs. Expected {}",
             outputs.len(),
             num_outputs + 1
@@ -219,7 +219,7 @@ fn loop_(ctx: Ctx<'_, '_, '_>) -> Res {
     for i in 0..num_outputs {
         let out = outputs[i + 1].as_ref();
         if out.is_none() {
-            return Err(fail(format!(
+            return Err(fail_type(format!(
                 "Loop 'body' subgraph outputs should all be tensors or sequences or optionals, but output {i} was 0"
             )));
         }
@@ -279,7 +279,7 @@ fn scan(ctx: Ctx<'_, '_, '_>) -> Res {
     let mut sequence_len = Dim::Unknown;
     for i in 0..n {
         let Some(t) = ctx.input_type(i).cloned() else {
-            return Err(fail(format!("Scan input {i} was not a tensor.")));
+            return Err(fail_type(format!("Scan input {i} was not a tensor.")));
         };
         if i < state_vars {
             ctx.propagate_elem(i, i)?;
@@ -303,14 +303,14 @@ fn scan(ctx: Ctx<'_, '_, '_>) -> Res {
         return Ok(());
     }
     if outputs.len() != num_outputs {
-        return Err(fail(format!(
+        return Err(fail_type(format!(
             "Graph attribute inferencing returned type information for {} outputs. Expected {num_outputs}",
             outputs.len()
         )));
     }
     for (i, out) in outputs.iter().enumerate() {
         let Some(out) = out else {
-            return Err(fail(format!(
+            return Err(fail_type(format!(
                 "Scan 'body' subgraph outputs should all be tensors but output {i} was not"
             )));
         };
@@ -346,7 +346,7 @@ fn scan_8(ctx: Ctx<'_, '_, '_>) -> Res {
     let (mut batch, mut sequence_len) = (Dim::Unknown, Dim::Unknown);
     for i in 1..n {
         let Some(t) = ctx.input_type(i).cloned() else {
-            return Err(fail(format!("Scan input {i} was not a tensor.")));
+            return Err(fail_type(format!("Scan input {i} was not a tensor.")));
         };
         if i - 1 < state_vars {
             ctx.propagate_elem(i, i - 1)?;
@@ -376,14 +376,14 @@ fn scan_8(ctx: Ctx<'_, '_, '_>) -> Res {
     }
     let num_outputs = ctx.num_outputs();
     if outputs.len() != num_outputs {
-        return Err(fail(format!(
+        return Err(fail_type(format!(
             "Graph attribute inferencing returned type information for {} outputs. Expected {num_outputs}",
             outputs.len()
         )));
     }
     for (i, out) in outputs.iter().enumerate() {
         let Some(out) = out else {
-            return Err(fail(format!(
+            return Err(fail_type(format!(
                 "Scan 'body' subgraph outputs should all be tensors but output {i} was not"
             )));
         };

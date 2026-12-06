@@ -365,7 +365,12 @@ fn a_borrowed_tensor_reads_its_elements_without_a_copy() {
         Err(TensorError::TypeMismatch { expected: DataType::I32, actual: DataType::F32 })
     );
     assert_eq!(t.to_vec::<f32>(), Ok(vec![1.0, -2.0, 3.5, 4.25]));
-    assert_eq!(t.as_slice::<f32>().err(), Some(TensorError::Borrowed));
+    // The typed slice is the borrowed bytes themselves, read in place; they are never written.
+    let slice = t.as_slice::<f32>().unwrap();
+    assert_eq!(slice, [1.0, -2.0, 3.5, 4.25]);
+    assert_eq!(slice.as_ptr().cast::<u8>(), buffer.slice().as_ptr());
+    let mut t = t;
+    assert_eq!(t.as_mut_slice::<f32>().err(), Some(TensorError::Borrowed));
 }
 
 #[test]

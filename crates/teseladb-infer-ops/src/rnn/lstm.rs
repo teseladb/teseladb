@@ -317,7 +317,7 @@ impl LstmBase {
             clip,
             input_forget: info.attr_int_or("input_forget", 0)? != 0,
             hidden_size,
-            kernel: FloatKernel::detect(),
+            kernel: crate::cpu::float_kernel(info),
         })
     }
 

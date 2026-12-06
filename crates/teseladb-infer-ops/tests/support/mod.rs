@@ -23,11 +23,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use teseladb_infer::exec::{KernelContext, KernelOutput, KernelRegistry, Sequential};
+use teseladb_infer::exec::{
+    Arena, Budget, Job, KernelContext, KernelOutput, KernelRegistry, NoDeadline, NotCancelled,
+    Sequential, SequentialExecutor,
+};
 use teseladb_infer::model::{self, Graph, GraphError, Model, Node, Weight};
 use teseladb_infer::onnx::{
     self, ElemType, Limits, NoExternalFiles, OnnxError, TensorProto, normalize_domain,
 };
+use teseladb_infer::plan::memory_plan::PlanCache;
+use teseladb_infer::plan::prepare::prepare;
 use teseladb_infer::shape::function::{self, SchemaFunctions};
 use teseladb_infer::shape::infer::infer_model;
 use teseladb_infer::tensor::{DataType, Element, JobMemory, Tensor, TensorShape};
@@ -411,8 +416,18 @@ pub fn run_case(registry: &KernelRegistry, dir: &Path, case: &Case) -> Result<()
             Ok((init.value, owned(w.dtype, &dims, &w.data, &mut data_memory)?))
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let has_subgraphs = graph.nodes.iter().any(|n| n.subgraphs().next().is_some());
     for (k, (inputs, expected)) in data_sets(dir, &mut data_memory)?.into_iter().enumerate() {
-        let got = run_graph(registry, &graph, &weights, inputs)?;
+        let got = if has_subgraphs {
+            let model = Model {
+                opsets: loaded.model.opsets.clone(),
+                graph: graph.clone(),
+                functions: Vec::new(),
+            };
+            run_executor(registry, model, &loaded.weights, &weights, inputs)?
+        } else {
+            run_graph(registry, &graph, &weights, inputs)?
+        };
         compare_outputs(&expected, &got, case).map_err(|e| format!("data set {k}: {e}"))?;
     }
     Ok(())
@@ -433,13 +448,56 @@ fn expanded(
     let graph = function::expand(&model.graph, &SchemaFunctions(|n: &Node| !has_kernel(n)))
         .map_err(|e| CaseFailure::Failed(format!("expand: {e}")))?;
     let ops = |g: &Graph| g.nodes.iter().map(|n| n.op_type.clone()).collect::<Vec<_>>();
-    if ops(&graph) == ops(&model.graph) {
+    // The values of a subgraph in the file may come without types, which the inference writes as the importer does
+    // (FR-119): a graph with subgraphs is always inferred.
+    let has_subgraphs = graph.nodes.iter().any(|n| n.subgraphs().next().is_some());
+    if ops(&graph) == ops(&model.graph) && !has_subgraphs {
         return Ok(model.graph.clone());
     }
     let model = Model { opsets: model.opsets.clone(), graph, functions: Vec::new() };
     infer_model(&model, weights)
         .map(|m| m.graph)
         .map_err(|e| CaseFailure::Failed(format!("inference after the expansion: {e}")))
+}
+
+/// Runs a model whose nodes hold subgraphs (If, Loop, Scan) with the executor, which runs the subgraphs: prepared
+/// for this CPU with its table of tensors `table`, the graph inputs that are weights fed from `weights` and the others
+/// from `inputs`, in order.
+fn run_executor(
+    registry: &KernelRegistry,
+    model: Model,
+    table: &[Weight<'_>],
+    weights: &[(u32, Tensor<'static>)],
+    inputs: Vec<Tensor<'static>>,
+) -> Result<Vec<Tensor<'static>>, String> {
+    let mut data = inputs.into_iter();
+    let fed: Vec<Tensor<'static>> = model
+        .graph
+        .inputs
+        .iter()
+        .map(|id| match weights.iter().find(|(w, _)| w == id) {
+            Some((_, t)) => Ok(t.clone()),
+            None => data
+                .next()
+                .ok_or_else(|| "the data set has fewer inputs than the graph".to_string()),
+        })
+        .collect::<Result<_, String>>()?;
+    let cpu = teseladb_infer_ops::cpu::detected_cpu();
+    let prepared = prepare(model, table, registry, cpu, usize::MAX).map_err(|e| e.to_string())?;
+    let executor = SequentialExecutor::new(&prepared);
+    let mut arena = Arena::new(CASE_MEMORY_BYTES);
+    let mut plans = PlanCache::new();
+    let mut budget = Budget::new(&NoDeadline, &NotCancelled);
+    executor
+        .execute(Job {
+            inputs: &fed,
+            arena: &mut arena,
+            plans: &mut plans,
+            budget: &mut budget,
+            parallel: &Sequential,
+            l2_cache_size: 0,
+        })
+        .map_err(|e| e.to_string())
 }
 
 /// Runs the nodes of `graph` in order over its weights and `inputs`, fed to the graph inputs that are not weights; its
@@ -469,9 +527,15 @@ fn run_graph(
     let mut memory = JobMemory::new(CASE_MEMORY_BYTES);
     for node in &graph.nodes {
         let kernel = registry.find(graph, node).map_err(|e| e.to_string())?;
-        // The weights are the graph's constants, which a kernel may read when it is built.
+        // The fastest math kernels of this CPU, those the node prepares its models for; the weights are the graph's
+        // constants, which a kernel may read when it is built.
         let kernel = kernel
-            .create_with_constants(node, graph, weights)
+            .create_for_with_constants(
+                node,
+                graph,
+                teseladb_infer_ops::cpu::detected_cpu(),
+                weights,
+            )
             .map_err(|e| format!("node '{}': {e}", node.label()))?;
         let mut outputs = node
             .outputs

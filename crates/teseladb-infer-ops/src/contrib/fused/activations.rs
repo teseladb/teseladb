@@ -13,13 +13,14 @@ use teseladb_infer_math::func;
 use teseladb_infer_math::platform::FloatKernel;
 
 use crate::activation::{Activation, boxed, vectorized};
+use crate::math::unary::{ELEMENTS_PER_TASK, Split};
 
 /// The default `alpha` of QuickGelu.
 const QUICK_GELU_ALPHA: f32 = 1.702;
 
 /// The functor `kind` of the node's attributes, as the original's `ElementWiseKernel` builds it.
 fn element_wise(kind: &str, info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::create(kind, &|name| info.attribute(name))?)
+    boxed(info, Activation::create(kind, &|name| info.attribute(name))?)
 }
 
 pub(super) fn create_scaled_tanh(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
@@ -41,10 +42,12 @@ struct QuickGelu {
 impl OpKernel for QuickGelu {
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
         let (alpha, kernel) = (self.alpha, self.kernel);
+        // `contrib_ops/cpu/activations.h:71-99`: tasks of 4,096 elements to `TryBatchParallelFor`.
+        let split = Split::Stretches(ELEMENTS_PER_TASK);
         if alpha == 1.0 {
-            return vectorized(ctx, &|x, y| func::silu(kernel, x, y));
+            return vectorized(ctx, split, &|x, y| func::silu(kernel, x, y));
         }
-        vectorized(ctx, &|x, y| {
+        vectorized(ctx, split, &|x, y| {
             for (o, &v) in y.iter_mut().zip(x) {
                 *o = v * alpha;
             }
@@ -55,11 +58,15 @@ impl OpKernel for QuickGelu {
             Ok(())
         })
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
 }
 
 pub(super) fn create_quick_gelu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(QuickGelu {
         alpha: info.attr_float_or("alpha", QUICK_GELU_ALPHA)?,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }
