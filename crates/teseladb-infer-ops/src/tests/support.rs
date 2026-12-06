@@ -17,7 +17,7 @@ use teseladb_infer::exec::{KernelContext, KernelOutput, KernelRegistry, Parallel
 use teseladb_infer::model::{
     AttrValue, Attribute, Graph, Initializer, Model, Node, Opset, Value, ValueType,
 };
-use teseladb_infer::shape::infer_model;
+use teseladb_infer::shape::{infer_model, merge_shape};
 use teseladb_infer::tensor::{DataType, Element, JobMemory, SymbolicShape, Tensor, TensorShape};
 
 /// The opset version of the standard domain a test runs at unless it names one: the last the executor loads.
@@ -480,7 +480,9 @@ impl OpTester {
 
     /// The reason the shape inference of the node's schema refuses it, given the shapes of its inputs, as the
     /// original's tester resolves its graph before it runs the kernel; `None` when inference takes it. Weights are
-    /// given as inputs, so inference sees their shapes and not their values.
+    /// given as inputs, so inference sees their shapes and not their values. The original's `AddData` declares the
+    /// expected outputs with their shapes too, and its graph merges each inferred output shape into the declared one
+    /// (`MergeShapeInfo` of `graph.cc`): that merge is the last check.
     fn inference_failure(&self) -> Option<String> {
         let mut graph = self.graph();
         let given = self.inputs.len();
@@ -495,17 +497,36 @@ impl OpTester {
             (0..given as u32).filter(|&i| !self.inputs[i as usize].missing).collect::<Vec<u32>>();
         graph.initializers = Vec::new();
         let opsets = vec![Opset { domain: String::new(), version: self.version }];
-        infer_model(&Model { opsets, graph, functions: Vec::new() }, &[])
-            .err()
-            .map(|e| e.to_string())
+        let model = match infer_model(&Model { opsets, graph, functions: Vec::new() }, &[]) {
+            Ok(model) => model,
+            Err(e) => return Some(e.to_string()),
+        };
+        if !self.shape_to_tensor_data {
+            return None;
+        }
+        let inferred = model.graph.values.iter().skip(given).map(|v| v.ty.as_ref());
+        self.outputs.iter().zip(inferred).find_map(|(want, ty)| {
+            let source = ty.and_then(|t| t.shape.as_ref())?;
+            let mut target = SymbolicShape::from_fixed(want.tensor.shape()).dims().to_vec();
+            merge_shape(source.dims(), &mut target).err().map(|e| e.to_string())
+        })
     }
 
     /// Runs the node and fails unless it fails with a reason that holds `expected`: the reason of the shape
     /// inference of its schema, which the original meets first, or else that of its kernel.
     pub(crate) fn run_expect_failure(&mut self, expected: &str) {
         // The executor's inference gives its reasons without the kind the original puts before them
-        // (`[ShapeInferenceError] `, `[TypeInferenceError] `).
+        // (`[ShapeInferenceError] `, `[TypeInferenceError] `), nor the node and output the original names before
+        // a reason of its graph's resolution (`Node:node1 Output:Y `).
         let mut reason = expected;
+        if let Some(rest) = reason.strip_prefix("Node:") {
+            let mut words = rest.splitn(3, ' ');
+            if let (Some(_), Some(output), Some(rest)) = (words.next(), words.next(), words.next())
+                && output.starts_with("Output:")
+            {
+                reason = rest;
+            }
+        }
         while let Some(rest) =
             reason.strip_prefix('[').and_then(|r| r.split_once("] ")).map(|(_, r)| r)
         {
@@ -589,6 +610,32 @@ impl RandomValueGenerator {
     /// `Uniform<float>(dims, min, max)`: `count` values in `[min, max)`, as `canonical * (max - min) + min`.
     pub(crate) fn uniform(&mut self, count: usize, min: f32, max: f32) -> Vec<f32> {
         (0..count).map(|_| self.canonical() * (max - min) + min).collect()
+    }
+
+    /// `Gaussian<float>(dims, mean, stddev)`: `count` values of libstdc++'s `std::normal_distribution<float>`, a new
+    /// one per call: Marsaglia's polar method in 32-bit floats, two canonical draws per pair until the point falls
+    /// inside the unit circle (and not at its centre), the second value of each pair given first and the first one
+    /// kept for the next value.
+    pub(crate) fn gaussian(&mut self, count: usize, mean: f32, stddev: f32) -> Vec<f32> {
+        let mut saved = None;
+        (0..count)
+            .map(|_| {
+                let value = saved.take().unwrap_or_else(|| {
+                    let (x, y, r2) = loop {
+                        let x = 2.0 * self.canonical() - 1.0;
+                        let y = 2.0 * self.canonical() - 1.0;
+                        let r2 = x * x + y * y;
+                        if r2 <= 1.0 && r2 != 0.0 {
+                            break (x, y, r2);
+                        }
+                    };
+                    let mult = (-2.0 * r2.ln() / r2).sqrt();
+                    saved = Some(x * mult);
+                    y * mult
+                });
+                value * stddev + mean
+            })
+            .collect()
     }
 
     /// `Discrete(dims, candidates)`: `count` values each drawn among `candidates` by libstdc++'s
