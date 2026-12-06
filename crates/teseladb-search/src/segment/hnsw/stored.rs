@@ -13,8 +13,10 @@
 //!   it (026 FR-094), so that reading a node costs no quantization.
 //!
 //! [`Hnsw::from_records`] reads every record back into the graph the section gives, and [`StoredGraph`] searches
-//! the records without reading them all: the campaign of T352 gives it the store's read path ([`GraphStore`]) and
-//! compares it with the graph in memory.
+//! the records without reading them all, through a [`GraphStore`]; a record it cannot read, missing or damaged makes
+//! the search an error ([`GraphError`]). [`records_file`] puts the records in one file read by ranges
+//! ([`RecordFile`]), which the node keeps next to the index's segment file (`teseladb_wire::commands::search_graphs`)
+//! and the campaign of T352 compares with the graph in memory.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -32,16 +34,51 @@ const HEADER: u8 = 0;
 /// The byte after the prefix of a node's key.
 const NODE: u8 = 1;
 
+mod file;
+
+pub use file::{RangeRead, RecordFile, records_file};
+
 /// The records of a graph in the store, by key.
 pub trait GraphStore {
-    /// The value of `key`, if it has one.
-    fn get(&self, key: &[u8]) -> Option<Cow<'_, [u8]>>;
+    /// The value of `key`, if it has one, or the error of the read.
+    fn get(&self, key: &[u8]) -> Result<Option<Cow<'_, [u8]>>, String>;
 }
 
 impl GraphStore for BTreeMap<Vec<u8>, Vec<u8>> {
-    fn get(&self, key: &[u8]) -> Option<Cow<'_, [u8]>> {
-        BTreeMap::get(self, key).map(|v| Cow::Borrowed(v.as_slice()))
+    fn get(&self, key: &[u8]) -> Result<Option<Cow<'_, [u8]>>, String> {
+        Ok(BTreeMap::get(self, key).map(|v| Cow::Borrowed(v.as_slice())))
     }
+}
+
+/// Why a graph in the store cannot be read or searched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GraphError {
+    /// The store failed to read a record.
+    Read(String),
+    /// A record is missing or fails its checks.
+    Corrupt(Corrupt),
+}
+
+impl From<Corrupt> for GraphError {
+    fn from(c: Corrupt) -> GraphError {
+        GraphError::Corrupt(c)
+    }
+}
+
+impl std::fmt::Display for GraphError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GraphError::Read(e) => write!(f, "cannot read the graph: {e}"),
+            GraphError::Corrupt(c) => write!(f, "a damaged record of the graph: {}", c.0),
+        }
+    }
+}
+
+impl std::error::Error for GraphError {}
+
+/// The record of `key`: an error when the store fails or the record is missing.
+fn record<'s>(store: &'s impl GraphStore, key: &[u8]) -> Result<Cow<'s, [u8]>, GraphError> {
+    store.get(key).map_err(GraphError::Read)?.ok_or(GraphError::Corrupt(BAD))
 }
 
 fn header_key(prefix: &[u8]) -> Vec<u8> {
@@ -136,21 +173,21 @@ impl Hnsw {
 
     /// The graph whose records [`Hnsw::to_records`] put under `prefix` in `store`: the graph the section of the same
     /// nodes gives, with its checks.
-    pub fn from_records(store: &impl GraphStore, prefix: &[u8]) -> Result<Hnsw, Corrupt> {
-        let header = Header::read(&store.get(&header_key(prefix)).ok_or(BAD)?)?;
+    pub fn from_records(store: &impl GraphStore, prefix: &[u8]) -> Result<Hnsw, GraphError> {
+        let header = Header::read(&record(store, &header_key(prefix))?)?;
         let mut vectors = header.section.clone();
         vectors.extend_from_slice(&header.docs.to_le_bytes());
         let mut links = header.entry.unwrap_or(u32::MAX).to_le_bytes().to_vec();
         let mut codes = Vec::new();
         for doc in 0..header.docs {
-            let record = store.get(&node_key(prefix, doc)).ok_or(BAD)?;
-            let (vector_end, links_end) = split(&record)?;
-            if !header.codes && links_end != record.len() {
-                return Err(BAD);
+            let node = record(store, &node_key(prefix, doc))?;
+            let (vector_end, links_end) = split(&node)?;
+            if !header.codes && links_end != node.len() {
+                return Err(BAD.into());
             }
-            vectors.extend_from_slice(&record[..vector_end]);
-            links.extend_from_slice(&record[vector_end..links_end]);
-            codes.extend_from_slice(&record[links_end..]);
+            vectors.extend_from_slice(&node[..vector_end]);
+            links.extend_from_slice(&node[vector_end..links_end]);
+            codes.extend_from_slice(&node[links_end..]);
         }
         vectors.extend_from_slice(&links);
         vectors.extend_from_slice(&header.ef_construction.to_le_bytes());
@@ -159,7 +196,7 @@ impl Hnsw {
             vectors.push(flags);
         }
         vectors.extend_from_slice(&codes);
-        Hnsw::decode(&vectors)
+        Ok(Hnsw::decode(&vectors)?)
     }
 }
 
@@ -185,21 +222,23 @@ struct StoredNode {
     links: Vec<Vec<u32>>,
 }
 
-/// A graph searched through its records in the store: each node is read once per search, when the walk first
-/// reaches it.
+/// A graph searched through its records in the store: each node is read once, when a walk first reaches it. A
+/// node that cannot be read, is missing or fails its checks makes the search an error.
 pub struct StoredGraph<'s, S: GraphStore> {
     store: &'s S,
     prefix: Vec<u8>,
     header: Header,
     read: RefCell<HashMap<u32, Rc<StoredNode>>>,
+    /// The first node the walk could not read, since the last search.
+    failed: RefCell<Option<GraphError>>,
 }
 
 impl<'s, S: GraphStore> StoredGraph<'s, S> {
     /// The graph under `prefix` in `store`: only its header is read.
-    pub fn open(store: &'s S, prefix: &[u8]) -> Result<StoredGraph<'s, S>, Corrupt> {
-        let header = Header::read(&store.get(&header_key(prefix)).ok_or(BAD)?)?;
-        let read = RefCell::new(HashMap::new());
-        Ok(StoredGraph { store, prefix: prefix.to_vec(), header, read })
+    pub fn open(store: &'s S, prefix: &[u8]) -> Result<StoredGraph<'s, S>, GraphError> {
+        let header = Header::read(&record(store, &header_key(prefix))?)?;
+        let (read, failed) = (RefCell::new(HashMap::new()), RefCell::new(None));
+        Ok(StoredGraph { store, prefix: prefix.to_vec(), header, read, failed })
     }
 
     /// The nodes read from the store since it was opened.
@@ -207,24 +246,44 @@ impl<'s, S: GraphStore> StoredGraph<'s, S> {
         self.read.borrow().len()
     }
 
-    /// Node `doc`, from the store the first time; a missing or damaged record reads as a node without a vector
-    /// or links, which the walk passes by.
+    /// Node `doc`, from the store the first time; one that cannot be read reads as a node without a vector or
+    /// links, which the walk passes by, and the search ends in its error.
     fn node(&self, doc: u32) -> Rc<StoredNode> {
         if let Some(n) = self.read.borrow().get(&doc) {
             return Rc::clone(n);
         }
-        let node = self
-            .store
-            .get(&node_key(&self.prefix, doc))
-            .and_then(|record| parse_node(&record, &self.header).ok())
-            .unwrap_or(StoredNode { vector: None, view: None, links: Vec::new() });
+        let read = record(self.store, &node_key(&self.prefix, doc))
+            .and_then(|r| Ok(parse_node(&r, &self.header)?));
+        let node = match read {
+            Ok(node) => node,
+            // Not kept: the next search reads it again.
+            Err(e) => {
+                self.failed.borrow_mut().get_or_insert(e);
+                return Rc::new(StoredNode { vector: None, view: None, links: Vec::new() });
+            }
+        };
         let node = Rc::new(node);
         self.read.borrow_mut().insert(doc, Rc::clone(&node));
         node
     }
 
-    /// [`Hnsw::candidates_walk`] over the records.
+    /// [`Hnsw::candidates_walk`] over the records, or the error of the first node it could not read.
     pub fn candidates_walk(
+        &self,
+        query: &[f32],
+        num_candidates: usize,
+        keep: impl Fn(u32) -> bool,
+        (rerank, walk): (Rerank, FilterWalk),
+    ) -> Result<Vec<Scored>, GraphError> {
+        let found = self.walk(query, num_candidates, keep, (rerank, walk));
+        match self.failed.borrow_mut().take() {
+            Some(e) => Err(e),
+            None => Ok(found),
+        }
+    }
+
+    /// The walk of [`StoredGraph::candidates_walk`], which records the nodes it could not read.
+    fn walk(
         &self,
         query: &[f32],
         num_candidates: usize,
@@ -250,16 +309,16 @@ impl<'s, S: GraphStore> StoredGraph<'s, S> {
         num_candidates: usize,
         limit: usize,
         keep: impl Fn(u32) -> bool,
-    ) -> Vec<Scored> {
+    ) -> Result<Vec<Scored>, GraphError> {
         let rerank = Rerank::defaults(self.header.space.quantization);
         let mut scored = self.candidates_walk(
             query,
             num_candidates.max(limit),
             keep,
             (rerank, walk::FILTER_WALK),
-        );
+        )?;
         scored.truncate(limit);
-        scored
+        Ok(scored)
     }
 }
 

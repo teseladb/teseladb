@@ -1,9 +1,12 @@
 //! 026 T347 (FR-097): the filter inside the graph and the graph kept as data of the store, each against the exact
 //! filtered search on small data, and the records of the store against the section of the segment file.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use teseladb_search::segment::hnsw::stored::StoredGraph;
+use teseladb_search::segment::hnsw::stored::{
+    GraphError, GraphStore, RecordFile, StoredGraph, records_file,
+};
 use teseladb_search::segment::hnsw::{DEFAULT_M, FILTER_WALK, FilterWalk, Hnsw, Rerank};
 use teseladb_search::vector::{Quantization, Similarity, exact};
 
@@ -116,7 +119,8 @@ fn the_records_of_the_store_give_back_the_graph_of_the_section() {
     let store = store_of(&flat, b"f/");
     assert_eq!(Hnsw::from_records(&store, b"f/").expect("reads").encode(), flat.encode());
     let stored = StoredGraph::open(&store, b"f/").expect("opens");
-    assert_eq!(stored.search(&[0.5; 6], 10, 5, |_| true), flat.search(&[0.5; 6], 10, 5, |_| true));
+    let got = stored.search(&[0.5; 6], 10, 5, |_| true).expect("searched");
+    assert_eq!(got, flat.search(&[0.5; 6], 10, 5, |_| true));
 }
 
 #[test]
@@ -127,12 +131,15 @@ fn the_graph_in_the_store_searches_like_the_graph_in_memory_reading_only_what_it
     let rerank = Rerank::defaults(Quantization::None);
     for q in vectors(10, 8, 37).iter().flatten() {
         let stored = StoredGraph::open(&store, b"p").expect("opens");
-        assert_eq!(stored.search(q, 20, 10, |_| true), g.search(q, 20, 10, |_| true));
+        assert_eq!(
+            stored.search(q, 20, 10, |_| true).expect("searched"),
+            g.search(q, 20, 10, |_| true)
+        );
         assert!(stored.nodes_read() < 2_000 / 2, "{} nodes read", stored.nodes_read());
         for walk in [FilterWalk::Prefilter, FilterWalk::InGraph] {
             for (name, keep) in filters() {
                 let stored = StoredGraph::open(&store, b"p").expect("opens");
-                let got = stored.candidates_walk(q, LARGE, keep, (rerank, walk));
+                let got = stored.candidates_walk(q, LARGE, keep, (rerank, walk)).expect("searched");
                 assert_eq!(
                     got,
                     g.candidates_walk(q, LARGE, keep, (rerank, walk)),
@@ -141,5 +148,81 @@ fn the_graph_in_the_store_searches_like_the_graph_in_memory_reading_only_what_it
                 assert_eq!(docs(&got), exact_docs(&g, q, keep), "{walk:?}, {name}");
             }
         }
+    }
+}
+
+/// A store whose reads of the node records fail from a given document on.
+struct Failing {
+    records: BTreeMap<Vec<u8>, Vec<u8>>,
+    from: u32,
+}
+
+impl GraphStore for Failing {
+    fn get(&self, key: &[u8]) -> Result<Option<Cow<'_, [u8]>>, String> {
+        let doc = key.get(key.len().saturating_sub(4)..).and_then(|b| b.try_into().ok());
+        match (key.len() > 5, doc.map(u32::from_be_bytes)) {
+            (true, Some(d)) if d >= self.from => Err(format!("cannot read node {d}")),
+            _ => GraphStore::get(&self.records, key),
+        }
+    }
+}
+
+#[test]
+fn a_node_that_cannot_be_read_is_an_error_of_the_search_not_a_panic() {
+    let data = vectors(400, 8, 38);
+    for quantization in [Quantization::None, Quantization::Binary, Quantization::Rabitq] {
+        let g = Hnsw::build(8, Similarity::Euclidean, quantization, DEFAULT_M, data.clone());
+        let records = store_of(&g, b"ix");
+        let rerank = Rerank::defaults(quantization);
+        let failing = Failing { records: records.clone(), from: 200 };
+        let stored = StoredGraph::open(&failing, b"ix").expect("the header reads");
+        let err = stored
+            .candidates_walk(&[0.1; 8], LARGE, |_| true, (rerank, FILTER_WALK))
+            .expect_err("the walk reaches a node it cannot read");
+        assert!(matches!(&err, GraphError::Read(e) if e.starts_with("cannot read node")), "{err}");
+        // The next search reads only nodes already read or readable, and gives the error again.
+        assert!(stored.search(&[0.1; 8], LARGE, 10, |_| true).is_err());
+        // A missing node and a damaged node.
+        let mut missing = records.clone();
+        missing.remove(&[&b"ix"[..], &[1], &7u32.to_be_bytes()].concat());
+        let stored = StoredGraph::open(&missing, b"ix").expect("opens");
+        assert!(stored.search(&[0.1; 8], LARGE, LARGE, |_| true).is_err(), "{quantization:?}");
+        let mut damaged = records.clone();
+        damaged.insert([&b"ix"[..], &[1], &7u32.to_be_bytes()].concat(), vec![1, 200]);
+        let stored = StoredGraph::open(&damaged, b"ix").expect("opens");
+        let err = stored.search(&[0.1; 8], LARGE, LARGE, |_| true).expect_err("damaged");
+        assert!(matches!(err, GraphError::Corrupt(_)));
+        // A store that cannot read the header.
+        let none = Failing { records: BTreeMap::new(), from: 0 };
+        assert!(StoredGraph::open(&none, b"ix").is_err());
+    }
+}
+
+#[test]
+fn the_records_in_one_file_read_by_ranges_search_like_the_graph_in_memory() {
+    let data = vectors(2_000, 8, 39);
+    for quantization in [Quantization::None, Quantization::Binary, Quantization::Rabitq] {
+        let g = Hnsw::build(8, Similarity::Cosine, quantization, DEFAULT_M, data.clone());
+        let bytes = records_file(&g.to_records(b"f"));
+        let file = RecordFile::open(bytes.clone()).expect("its table");
+        assert_eq!(Hnsw::from_records(&file, b"f").expect("reads").encode(), g.encode());
+        let file = RecordFile::open(bytes.clone()).expect("its table");
+        let stored = StoredGraph::open(&file, b"f").expect("its header");
+        let q = [0.2, -0.1, 0.4, 0.0, -0.3, 0.1, 0.05, -0.2];
+        assert_eq!(
+            stored.search(&q, 20, 10, |_| true).expect("searched"),
+            g.search(&q, 20, 10, |_| true)
+        );
+        assert_eq!(
+            file.reads(),
+            stored.nodes_read() + 1,
+            "the header and each node it reached, once"
+        );
+        assert!(file.reads() < 1_000, "{} records read", file.reads());
+        // A table cut short, or a value past the end of the file.
+        assert!(RecordFile::open(bytes[..20].to_vec()).is_err());
+        let cut = RecordFile::open(bytes[..bytes.len() - 10].to_vec()).expect("the table is whole");
+        let stored = StoredGraph::open(&cut, b"f").expect("its header");
+        assert!(stored.search(&q, LARGE, LARGE, |_| true).is_err(), "{quantization:?}");
     }
 }

@@ -374,7 +374,37 @@ pub trait SegmentStore: Send + Sync + std::fmt::Debug {
     fn get(&self, id: &[u8; 12]) -> Result<Option<Vec<u8>>, String>;
     /// Removes the file of index `id`; one that is not there is already removed.
     fn remove(&self, id: &[u8; 12]) -> Result<(), String>;
+
+    /// Replaces graph file `graph` of index `id` with `bytes`, whole or not at all, as `put` its segment file: the
+    /// records of an HNSW graph kept as data of the store (026 FR-097, [`super::search_graphs`]). A store that keeps
+    /// no graph files says so.
+    fn put_graph(&self, id: &[u8; 12], graph: u32, bytes: &[u8]) -> Result<(), String> {
+        let _ = (id, graph, bytes);
+        Err(NO_GRAPH_FILES.to_owned())
+    }
+
+    /// `len` bytes from position `offset` of graph file `graph` of index `id`, if the file is there; a range past
+    /// its end is an error. It may wait, as `get`.
+    fn read_graph(
+        &self,
+        id: &[u8; 12],
+        graph: u32,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let _ = (id, graph, offset, len);
+        Err(NO_GRAPH_FILES.to_owned())
+    }
+
+    /// Removes graph file `graph` of index `id`; one that is not there is already removed.
+    fn remove_graph(&self, id: &[u8; 12], graph: u32) -> Result<(), String> {
+        let _ = (id, graph);
+        Err(NO_GRAPH_FILES.to_owned())
+    }
 }
+
+/// The error of a [`SegmentStore`] that keeps no graph files.
+pub const NO_GRAPH_FILES: &str = "this store keeps no graph files";
 
 /// The indexes this node built, by identifier.
 #[derive(Clone, Debug, Default)]
