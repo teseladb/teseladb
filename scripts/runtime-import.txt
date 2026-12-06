@@ -97,7 +97,13 @@ crates/teseladb-infer/src/plan/prepack.rs
 crates/teseladb-infer/src/plan/prepare.rs
 crates/teseladb-infer/src/plan/sequence.rs
 crates/teseladb-infer/src/plan/memory_plan.rs
+crates/teseladb-infer/src/quantize/mod.rs
+crates/teseladb-infer/src/quantize/onnx_model.rs
+crates/teseladb-infer/src/quantize/operators.rs
+crates/teseladb-infer/src/quantize/quant_utils.rs
+crates/teseladb-infer/src/quantize/quantizer.rs
 crates/teseladb-infer/src/quantize/tests.rs
+crates/teseladb-infer/tests/quantize.rs
 crates/teseladb-infer/src/optimize/basic/constant_folding.rs
 crates/teseladb-infer/src/optimize/basic/constant_folding_tests.rs
 crates/teseladb-infer/src/optimize/basic/elimination/constant_sharing.rs

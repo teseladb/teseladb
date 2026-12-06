@@ -1,15 +1,49 @@
-//! Dynamic quantization.
+// Origin: b96538a6a4f2311cf9af9ece760170b3d90c527cd7dfc4760ad8cafbbf694324
+// Origin: e6a397c6f48639307150aa6d495826b3a3f3229220748a095837a592c9beac8c
+//! Dynamic quantization (026 FR-127), the importer's step 7 with `--quantize dynamic`: a Rust translation of the
+//! original's `quantize_dynamic` and the parts of its quantization tool that run under it.
+//!
+//! The weights of MatMul, Conv, Attention, LSTM, Gather and EmbedLayerNormalization go to 8 bits, per tensor or per
+//! channel, and the activations are quantized at each run with the range of their tensor. [`DynamicOptions::default`]
+//! is the original tool's default configuration: signed symmetric 8-bit weights per tensor, unsigned activations, a
+//! MatMul only when its B is a weight. The graph comes in with the types of its values inferred (step 5); the values
+//! the quantizer adds have no type, and the importer infers them again.
+//!
+//! - [`quant_utils`], ranges, scales, zero points and the quantization of the values.
+//! - [`onnx_model`], the graph being quantized, its order and the weights nothing reads.
+//! - [`quantizer`], the quantizer: weights, activations and the way back to floats.
+//! - [`operators`], what each operator becomes.
+//!
+//! Where the importer differs from the original's tool: a Constant node is a weight once the graph is loaded, so a
+//! MatMul whose B is a Constant's output is quantized here and not by the tool, which looks only at the file's weights;
+//! a model of opset 9 or older is refused where the tool converts it to opset 11 first; a Gemm inside a subgraph stays
+//! a Gemm, where the tool turns it into a MatMul and an Add even though it leaves the subgraph unquantized; and
+//! float-16 weights do not reach here, because step 4 converts them to `f32`.
 
 pub(crate) mod onnx_model;
+pub(crate) mod operators;
 pub(crate) mod quant_utils;
+pub(crate) mod quantizer;
 
 #[cfg(test)]
 mod tests;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::model::{Model, Weight};
-use crate::tensor::DataType;
+use onnx_model::{QInit, QModel, QNode, outer_reads, topological_sort};
+use operators::CONTRIB_DOMAIN;
+use quantizer::Quantizer;
+
+use crate::model::{
+    AttrValue, Graph, Initializer, Model, Node, Opset, TensorValue, Value, ValueType, Weight,
+};
+use crate::tensor::{DataType, Dim, SymbolicShape};
+
+/// The first opset the quantizer takes as it is.
+const FIRST_OPSET: i64 = 10;
+/// The opset of the contrib domain the quantizer imports when it adds one of its operators.
+const CONTRIB_OPSET: i64 = 1;
 
 /// The 8-bit type of the weights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,28 +65,28 @@ impl WeightType {
     }
 }
 
-/// The options of dynamic quantization.
+/// The options of dynamic quantization, those of the original's `quantize_dynamic` and its `extra_options`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DynamicOptions {
-    /// Weights quantized per channel.
+    /// Weights quantized per channel (`per_channel`).
     pub per_channel: bool,
-    /// Weights quantized with 7 bits.
+    /// Weights quantized with 7 bits (`reduce_range`).
     pub reduce_range: bool,
-    /// The type of the weights.
+    /// The type of the weights (`weight_type`).
     pub weight_type: WeightType,
-    /// Only these nodes, by name, when not empty.
+    /// Only these nodes, by name, when not empty (`nodes_to_quantize`).
     pub nodes_to_quantize: Vec<String>,
-    /// Never these nodes, by name.
+    /// Never these nodes, by name (`nodes_to_exclude`).
     pub nodes_to_exclude: Vec<String>,
-    /// Only these operators; empty for all those the quantizer knows.
+    /// Only these operators; empty for all those of the registry (`op_types_to_quantize`).
     pub op_types_to_quantize: Vec<String>,
-    /// A MatMul is quantized only when its B is a weight.
+    /// A MatMul is quantized only when its B is a weight (`MatMulConstBOnly`).
     pub matmul_const_b_only: bool,
-    /// Weights quantized symmetrically; `None` for the default of their type.
+    /// Weights quantized symmetrically; `None` for symmetric signed and asymmetric unsigned (`WeightSymmetric`).
     pub weight_symmetric: Option<bool>,
-    /// Activations quantized symmetrically.
+    /// Weights quantized to the activation type, symmetrically (`ActivationSymmetric`).
     pub activation_symmetric: bool,
-    /// The type of a value whose type is not known.
+    /// The type of a value whose type is not known (`DefaultTensorType`).
     pub default_tensor_type: Option<DataType>,
 }
 
@@ -76,7 +110,7 @@ impl Default for DynamicOptions {
 /// A model the quantizer cannot quantize.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuantizeError {
-    /// A value whose element type is not known.
+    /// A value whose element type is not known, without a default type.
     UnknownType {
         /// The value.
         value: String,
@@ -86,6 +120,34 @@ pub enum QuantizeError {
         /// Its opset.
         version: i64,
     },
+    /// A model without one opset of the standard domain.
+    NoStandardOpset,
+    /// Values read that no node, weight or input gives.
+    UnknownTensors {
+        /// The names.
+        names: Vec<String>,
+    },
+    /// A weight the operator needs that is not one.
+    NotAWeight {
+        /// The value.
+        value: String,
+    },
+    /// An axis outside the weight it quantizes.
+    InvalidAxis {
+        /// The weight.
+        value: String,
+        /// The axis.
+        axis: i64,
+    },
+    /// A node without an input the operator needs.
+    MissingInput {
+        /// The node.
+        node: String,
+        /// The input.
+        index: usize,
+    },
+    /// Nodes that depend on each other in a cycle.
+    NotADag,
 }
 
 impl fmt::Display for QuantizeError {
@@ -94,22 +156,240 @@ impl fmt::Display for QuantizeError {
             QuantizeError::UnknownType { value } => {
                 write!(f, "unable to find data type for '{value}'")
             }
-            QuantizeError::OpsetTooOld { version } => write!(f, "opset {version}"),
+            QuantizeError::OpsetTooOld { version } => {
+                write!(
+                    f,
+                    "opset {version}: dynamic quantization needs opset {FIRST_OPSET} or later"
+                )
+            }
+            QuantizeError::NoStandardOpset => {
+                f.write_str("failed to find the opset of the standard domain")
+            }
+            QuantizeError::UnknownTensors { names } => {
+                write!(
+                    f,
+                    "invalid model with unknown initializers or tensors: {}",
+                    names.join(", ")
+                )
+            }
+            QuantizeError::NotAWeight { value } => {
+                write!(f, "expected '{value}' to be an initializer")
+            }
+            QuantizeError::InvalidAxis { value, axis } => {
+                write!(f, "weight '{value}' has a per-channel axis {axis} out of its bounds")
+            }
+            QuantizeError::MissingInput { node, index } => {
+                write!(f, "node '{node}' has no input {index}")
+            }
+            QuantizeError::NotADag => f.write_str("graph is not a DAG"),
         }
     }
 }
 
 impl std::error::Error for QuantizeError {}
 
-/// Quantizes a model.
+/// Quantizes a model with the original's dynamic quantization; `weights` is the table the graph refers to by index.
+/// Returns the quantized model and its table, with the weights nothing reads dropped.
 ///
 /// # Errors
 ///
-/// [`QuantizeError`].
+/// [`QuantizeError`] for a model the original's tool refuses too, and for one of opset 9 or older.
 pub fn quantize_dynamic<'a>(
     model: &Model,
     weights: &[Weight<'a>],
-    _options: &DynamicOptions,
+    options: &DynamicOptions,
 ) -> Result<(Model, Vec<Weight<'a>>), QuantizeError> {
-    Ok((model.clone(), weights.to_vec()))
+    let mut standard = model.opsets.iter().filter(|o| o.domain.is_empty());
+    let opset = match (standard.next(), standard.next()) {
+        (Some(o), None) => o.version,
+        _ => return Err(QuantizeError::NoStandardOpset),
+    };
+    if opset < FIRST_OPSET {
+        return Err(QuantizeError::OpsetTooOld { version: opset });
+    }
+    let g = &model.graph;
+    let (qmodel, types) = to_qmodel(g, weights);
+    let mut quantizer = Quantizer::new(qmodel, types, options, opset);
+    quantizer.quantize_model()?;
+    let qmodel = quantizer.model;
+
+    let mut opsets = model.opsets.clone();
+    if !opsets.iter().any(|o| o.domain == CONTRIB_DOMAIN)
+        && qmodel.nodes.iter().any(|n| n.domain == CONTRIB_DOMAIN)
+    {
+        opsets.push(Opset { domain: CONTRIB_DOMAIN.to_string(), version: CONTRIB_OPSET });
+    }
+    let initializer_names: Vec<String> =
+        qmodel.initializers.iter().map(|t| t.name.clone()).collect();
+    let nodes = topological_sort(&qmodel.nodes, &initializer_names, &qmodel.inputs)?;
+    let (graph, table) = to_graph(g, QModel { nodes, ..qmodel }, &opsets, weights);
+    Ok((Model { opsets, graph, functions: model.functions.clone() }, table))
+}
+
+/// The graph by names, and the element type of each value whose type is known.
+fn to_qmodel<'a>(g: &Graph, weights: &[Weight<'a>]) -> (QModel<'a>, BTreeMap<String, DataType>) {
+    let name = |id: u32| g.values.get(id as usize).map_or(String::new(), |v| v.name.clone());
+    let names = |ids: &[Option<u32>]| ids.iter().map(|v| v.map(name).unwrap_or_default()).collect();
+    let nodes = g
+        .nodes
+        .iter()
+        .map(|n| QNode {
+            name: n.name.clone(),
+            domain: n.domain.clone(),
+            op_type: n.op_type.clone(),
+            inputs: names(&n.inputs),
+            outputs: names(&n.outputs),
+            attributes: n.attributes.clone(),
+        })
+        .collect();
+    let initializers = g
+        .initializers
+        .iter()
+        .filter_map(|i| {
+            let w = weights.get(i.tensor as usize)?;
+            Some(QInit {
+                name: name(i.value),
+                dtype: w.dtype,
+                dims: w.dims.clone(),
+                data: w.data.clone(),
+            })
+        })
+        .collect();
+    let mut reads = BTreeSet::new();
+    for node in &g.nodes {
+        for sub in node.subgraphs() {
+            reads.extend(outer_reads(sub));
+        }
+    }
+    let types =
+        g.values.iter().filter_map(|v| Some((v.name.clone(), v.ty.as_ref()?.dtype))).collect();
+    let qmodel = QModel {
+        nodes,
+        initializers,
+        inputs: g.inputs.iter().map(|&v| name(v)).collect(),
+        outputs: g.outputs.iter().map(|&v| name(v)).collect(),
+        outer_reads: reads,
+    };
+    (qmodel, types)
+}
+
+/// The quantized graph and its table of tensors: its weights in order, then the tensors its subgraphs and attributes
+/// refer to, taken from the table it came with.
+fn to_graph<'a>(
+    original: &Graph,
+    q: QModel<'a>,
+    opsets: &[Opset],
+    weights: &[Weight<'a>],
+) -> (Graph, Vec<Weight<'a>>) {
+    let known: BTreeMap<&str, &Option<ValueType>> =
+        original.values.iter().map(|v| (v.name.as_str(), &v.ty)).collect();
+    let mut values: Vec<Value> = Vec::new();
+    let mut ids: BTreeMap<String, u32> = BTreeMap::new();
+    let mut id = |name: &str, ty: Option<ValueType>| -> u32 {
+        if let Some(&v) = ids.get(name) {
+            return v;
+        }
+        let v = u32::try_from(values.len()).unwrap_or(u32::MAX);
+        let ty = ty.or_else(|| known.get(name).and_then(|t| (*t).clone()));
+        values.push(Value { name: name.to_string(), ty });
+        ids.insert(name.to_string(), v);
+        v
+    };
+    let mut table: Vec<Weight<'a>> = Vec::with_capacity(q.initializers.len());
+    let mut initializers = Vec::with_capacity(q.initializers.len());
+    for t in q.initializers {
+        let shape = SymbolicShape::new(t.dims.iter().map(|&d| Dim::Value(d)).collect()).ok();
+        let value = id(&t.name, Some(ValueType { dtype: t.dtype, shape }));
+        let tensor = u32::try_from(table.len()).unwrap_or(u32::MAX);
+        table.push(Weight { name: t.name, dtype: t.dtype, dims: t.dims, data: t.data });
+        initializers.push(Initializer { value, tensor });
+    }
+    let inputs = q.inputs.iter().map(|n| id(n, None)).collect();
+    let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut nodes = Vec::with_capacity(q.nodes.len());
+    for n in q.nodes {
+        let version = opsets.iter().find(|o| o.domain == n.domain).map_or(0, |o| o.version);
+        let mut values_of = |names: &[String]| -> Vec<Option<u32>> {
+            names.iter().map(|s| if s.is_empty() { None } else { Some(id(s, None)) }).collect()
+        };
+        let node_inputs = values_of(&n.inputs);
+        let node_outputs = values_of(&n.outputs);
+        let mut attributes = n.attributes;
+        for a in &mut attributes {
+            remap_attribute(&mut a.value, &mut remap, weights, &mut table);
+        }
+        nodes.push(Node {
+            name: n.name,
+            domain: n.domain,
+            op_type: n.op_type,
+            overload: String::new(),
+            version,
+            inputs: node_inputs,
+            outputs: node_outputs,
+            attributes,
+        });
+    }
+    let outputs = q.outputs.iter().map(|n| id(n, None)).collect();
+    let graph = Graph { name: original.name.clone(), values, inputs, outputs, initializers, nodes };
+    (graph, table)
+}
+
+/// The index in the new table of a tensor of the old one, copied there the first time.
+fn remap_tensor<'a>(
+    old: u32,
+    remap: &mut BTreeMap<u32, u32>,
+    weights: &[Weight<'a>],
+    table: &mut Vec<Weight<'a>>,
+) -> u32 {
+    if let Some(&new) = remap.get(&old) {
+        return new;
+    }
+    let new = u32::try_from(table.len()).unwrap_or(u32::MAX);
+    if let Some(w) = weights.get(old as usize) {
+        table.push(w.clone());
+    }
+    remap.insert(old, new);
+    new
+}
+
+/// Points the tensors an attribute keeps in the table, and those of its subgraphs, at the new table.
+fn remap_attribute<'a>(
+    value: &mut AttrValue,
+    remap: &mut BTreeMap<u32, u32>,
+    weights: &[Weight<'a>],
+    table: &mut Vec<Weight<'a>>,
+) {
+    match value {
+        AttrValue::Tensor(TensorValue::Table(i)) => *i = remap_tensor(*i, remap, weights, table),
+        AttrValue::Tensors(ts) => {
+            for t in ts {
+                if let TensorValue::Table(i) = t {
+                    *i = remap_tensor(*i, remap, weights, table);
+                }
+            }
+        }
+        AttrValue::Graph(g) => remap_graph(g, remap, weights, table),
+        AttrValue::Graphs(gs) => {
+            for g in gs {
+                remap_graph(g, remap, weights, table);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn remap_graph<'a>(
+    g: &mut Graph,
+    remap: &mut BTreeMap<u32, u32>,
+    weights: &[Weight<'a>],
+    table: &mut Vec<Weight<'a>>,
+) {
+    for i in &mut g.initializers {
+        i.tensor = remap_tensor(i.tensor, remap, weights, table);
+    }
+    for n in &mut g.nodes {
+        for a in &mut n.attributes {
+            remap_attribute(&mut a.value, remap, weights, table);
+        }
+    }
 }
