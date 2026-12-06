@@ -148,7 +148,7 @@ pub(super) fn for_each_item<T: Send>(
 
 /// The rows of each head `i` (batch by head) of an output `(B, S, N · H_v)` whose rows are `ld` apart: `S` rows of
 /// `H_v` elements from `(batch · S) · ld + head · H_v`, written in place by the head's task as the original's
-/// `ComputeVxAttentionScore` copies them (`attention_cpu_base.h:540-549`, `gqa_attention_base.h:1640-1650`).
+/// `ComputeVxAttentionScore` writes them (`attention_cpu_base.h:563-574`, `gqa_attention_base.h:1646-1651`).
 ///
 /// # Errors
 ///
@@ -533,7 +533,7 @@ pub(crate) fn apply_attention(
         compute_cycles: (2 * s * hv * t) as f64,
     };
     // Each head's product goes to a buffer of its own and its rows into the output `(B, S, N · H_v)` in place,
-    // inside the head's task (`bert/attention_cpu_base.h:540-549`).
+    // inside the head's task (`bert/attention_cpu_base.h:563-574`).
     let mut heads = head_rows(o.output, (bh, n, s, hv), a.v_hidden_size)?;
     for_each_item(parallel, &mut heads, &step3, &|i, rows| {
         let mut product = vec![0.0f32; s * hv];
