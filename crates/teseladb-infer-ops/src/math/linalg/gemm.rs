@@ -284,6 +284,10 @@ impl OpKernel for Gemm {
         self.packed.as_ref().map_or(0, |(b, _)| b.size_in_bytes())
     }
 
+    fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        out.extend(self.packed.as_ref().map(|(b, _)| b.bytes()));
+    }
+
     fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
         (Some(self.kernel.name()), None)
     }

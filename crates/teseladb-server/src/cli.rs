@@ -200,6 +200,9 @@ pub struct EmbedOpts {
     /// `--embed-provider-allowed-networks`: the private networks, in CIDR notation, the node connects to as the
     /// endpoint of a provider (FR-079, `contracts/provider.md`, «Direcciones»).
     pub provider_allowed_networks: Vec<String>,
+    /// `--inference-threads`, `--inference-cpu-list`, `--inference-cpu-quota`, `--inference-memory-bytes` and
+    /// `--inference-job-threads`: the inference threads of the models of level 2 (FR-082, FR-124).
+    pub inference: crate::inference_pool::PoolOpts,
 }
 
 impl Default for EmbedOpts {
@@ -212,6 +215,7 @@ impl Default for EmbedOpts {
             queue_bytes_per_core: EMBED_QUEUE.default,
             provider_fail_after: EMBED_PROVIDER_FAIL_AFTER_DEFAULT,
             provider_allowed_networks: Vec::new(),
+            inference: crate::inference_pool::PoolOpts::default(),
         }
     }
 }
@@ -354,6 +358,66 @@ fn embed_opts(o: &Opts) -> Result<EmbedOpts, CliError> {
         queue_bytes_per_core: size_option(o, &EMBED_QUEUE)?,
         provider_fail_after: fail_after(o)?,
         provider_allowed_networks: allowed_networks(o)?,
+        inference: inference_opts(o)?,
+    })
+}
+
+/// `--inference-threads <n>`.
+pub(crate) const INFERENCE_THREADS: &str = "inference-threads";
+/// `--inference-cpu-list <list>`.
+pub(crate) const INFERENCE_CPU_LIST: &str = "inference-cpu-list";
+/// `--inference-cpu-quota <percent>`.
+pub(crate) const INFERENCE_CPU_QUOTA: &str = "inference-cpu-quota";
+/// `--inference-job-threads <n>`.
+pub(crate) const INFERENCE_JOB_THREADS: &str = "inference-job-threads";
+/// `--inference-memory-bytes`: 1 GiB by default, from 1 MiB to 1 TiB, without the weights.
+const INFERENCE_MEMORY: SizeOption =
+    SizeOption { name: "inference-memory-bytes", default: GIB, min: MIB, max: TIB };
+/// `--inference-memory-bytes <bytes>`.
+pub(crate) const INFERENCE_MEMORY_BYTES: &str = INFERENCE_MEMORY.name;
+
+/// The whole number of option `name` within `min..=max`, `default` without it.
+fn count_option(
+    o: &Opts,
+    name: &str,
+    default: usize,
+    (min, max): (usize, usize),
+) -> Result<usize, CliError> {
+    let Some(v) = o.get(name) else { return Ok(default) };
+    match v.trim().parse::<usize>() {
+        Ok(n) if (min..=max).contains(&n) => Ok(n),
+        _ => err(format!("--{name}: `{v}` ({min} to {max})")),
+    }
+}
+
+/// The options of the inference threads (FR-082, FR-124).
+fn inference_opts(o: &Opts) -> Result<crate::inference_pool::PoolOpts, CliError> {
+    use crate::inference_pool::{MOST_THREADS, PoolOpts};
+    let defaults = PoolOpts::default();
+    let cpu_list = match o.get(INFERENCE_CPU_LIST).map(str::trim) {
+        None | Some("") => Vec::new(),
+        Some(v) => teseladb_io::engine::options::parse_cpu_list(v)
+            .map_err(|e| CliError(format!("--{INFERENCE_CPU_LIST}: {e}")))?,
+    };
+    let quota = match o.get(INFERENCE_CPU_QUOTA) {
+        None => defaults.cpu_quota_percent,
+        Some(v) => match v.trim().trim_end_matches('%').parse::<u32>() {
+            Ok(n) if (1..=100).contains(&n) => n,
+            _ => return err(format!("--{INFERENCE_CPU_QUOTA}: `{v}` (1 % to 100 %)")),
+        },
+    };
+    Ok(PoolOpts {
+        threads: count_option(o, INFERENCE_THREADS, defaults.threads, (0, MOST_THREADS))?,
+        cpu_list,
+        cpu_quota_percent: quota,
+        memory_bytes: size_option(o, &INFERENCE_MEMORY)?,
+        job_threads: count_option(
+            o,
+            INFERENCE_JOB_THREADS,
+            defaults.job_threads,
+            (1, MOST_THREADS),
+        )?,
+        queue_jobs: defaults.queue_jobs,
     })
 }
 
@@ -622,6 +686,11 @@ const START: &[Spec] = &[
     (EMBED_QUEUE_BYTES, VALUE),
     (EMBED_PROVIDER_FAIL_AFTER, VALUE),
     (EMBED_PROVIDER_ALLOWED_NETWORKS, VALUE),
+    (INFERENCE_THREADS, VALUE),
+    (INFERENCE_CPU_LIST, VALUE),
+    (INFERENCE_CPU_QUOTA, VALUE),
+    (INFERENCE_MEMORY_BYTES, VALUE),
+    (INFERENCE_JOB_THREADS, VALUE),
     ("log-format", VALUE),
     ("config", VALUE),
     ("logpath", VALUE),
@@ -1552,6 +1621,8 @@ usage:
                  [--embed-model-memory-bytes <bytes[K|M|G|T]>] [--embed-queue-bytes <bytes[K|M|G|T]>]
                  [--embed-provider-fail-after <90s|30m|1h|2d>]
                  [--embed-provider-allowed-networks <cidr>,...]
+                 [--inference-threads <n>] [--inference-cpu-list <list>] [--inference-cpu-quota <1-100>%]
+                 [--inference-memory-bytes <bytes[K|M|G|T]>] [--inference-job-threads <n>]
                  [--log-format text|json] [--config <file.yaml>]
                  [--logpath <file>] [--logappend] [--quiet | --verbose] [--maxConns <n>]
                  [--networkMessageCompressors <zstd,snappy,zlib|disabled>]

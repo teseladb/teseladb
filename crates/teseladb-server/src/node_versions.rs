@@ -384,8 +384,8 @@ pub const CHUNKERS: [u32; 1] = [teseladb_embed::chunk::CHUNKER_VERSION];
 
 /// What this binary announces of its inference (026 `data-model.md` §12, FR-012, FR-014, FR-017, FR-118): the rows of
 /// the closed list it carries (`listed`, built-in or loadable, each with its version and SHA-256), its executors with
-/// the operator set of the graph one, its tokenizers and chunker versions, no copy of a loaded model yet, and
-/// `model_memory_free` bytes of memory of models.
+/// the operator set of the graph one, its tokenizers and chunker versions, no copy of a loaded model yet,
+/// `model_memory_free` bytes of memory of models, and the instructions and math kernels of its CPU (FR-009).
 #[must_use]
 pub fn inference(listed: &[ListedModel], model_memory_free: u64) -> NodeInference {
     use teseladb_embed::executor::{Executor, GRAPH_OPERATOR_SET};
@@ -403,6 +403,21 @@ pub fn inference(listed: &[ListedModel], model_memory_free: u64) -> NodeInferenc
         chunkers: CHUNKERS.into_iter().collect(),
         copies: std::collections::BTreeSet::new(),
         model_memory_free,
+        cpu: cpu_kernels(crate::embed_prepare::node_machine()),
+        inference_threads: 0,
+    }
+}
+
+/// What the node announces of its CPU (026 FR-009): the instructions it read at the start and the math kernels it
+/// prepares its models for.
+#[must_use]
+pub fn cpu_kernels(
+    cpu: &crate::embed_prepare::NodeCpu,
+) -> teseladb_meta::embedding_models::CpuKernels {
+    teseladb_meta::embedding_models::CpuKernels {
+        instructions: cpu.instructions.iter().map(|s| (*s).to_owned()).collect(),
+        float_kernel: cpu.target.float_kernel().to_owned(),
+        quant_kernel: cpu.target.quant_kernel().to_owned(),
     }
 }
 
@@ -773,6 +788,22 @@ mod tests {
         assert_eq!(i.chunkers, CHUNKERS.into_iter().collect());
         assert!(i.copies.is_empty(), "a node starts without the copy of a loaded model");
         assert_eq!(i.model_memory_free, 512 << 20);
+    }
+
+    /// 026 T314 (FR-009): the node announces the instructions of its CPU and the math kernels it prepares its models
+    /// for, as it read them at the start.
+    #[test]
+    fn a_node_announces_the_instructions_and_math_kernels_of_its_cpu() {
+        let i = inference(&[], 1 << 30);
+        let cpu = crate::embed_prepare::node_machine();
+        let instructions: std::collections::BTreeSet<String> =
+            cpu.instructions.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(i.cpu.instructions, instructions);
+        assert!(!i.cpu.instructions.is_empty(), "every CPU the node runs on has some");
+        assert_eq!(i.cpu.float_kernel, cpu.target.float_kernel());
+        assert_eq!(i.cpu.quant_kernel, cpu.target.quant_kernel());
+        let back = NodeInference::from_bytes(&i.to_bytes()).expect("the announcement read back");
+        assert_eq!(back.cpu, i.cpu, "it goes to Group 0 and with the join");
     }
 
     /// 026 FR-017, FR-019: the node runs the tokenizers of `teseladb-embed`, each with the code its model files carry

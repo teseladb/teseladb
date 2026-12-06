@@ -88,6 +88,11 @@ impl MatMulIntegerBase {
         self.packed_b.as_ref().map_or(0, |p| p.packed.size_in_bytes())
     }
 
+    /// The buffers of the packed `B`, added to `out`.
+    pub(crate) fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        out.extend(self.packed_b.iter().flat_map(|p| p.packed.buffers()));
+    }
+
     /// The bytes of `B` once packed, the same with every kernel: the panels have one layout for all of them.
     pub(crate) fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
         if input != self.b_index || weight.shape().rank() != 2 {
@@ -199,6 +204,10 @@ impl OpKernel for MatMulInteger {
 
     fn packed_bytes(&self) -> usize {
         self.base.packed_bytes()
+    }
+
+    fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        self.base.packed_buffers(out);
     }
 
     fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {

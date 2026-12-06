@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use teseladb_server::cli::{Command, StartOpts, parse_with};
 use teseladb_server::config::yaml_args;
+use teseladb_server::inference_pool::PoolOpts;
 use teseladb_server::log::{Format, Level};
 
 const FULL: &str = "\
@@ -224,9 +225,51 @@ fn the_embedding_options_have_their_defaults() {
             queue_bytes_per_core: 64 << 20,
             provider_fail_after: std::time::Duration::from_secs(15 * 60),
             provider_allowed_networks: Vec::new(),
+            inference: PoolOpts {
+                threads: 0,
+                cpu_list: Vec::new(),
+                cpu_quota_percent: 100,
+                memory_bytes: 1 << 30,
+                job_threads: 1,
+                queue_jobs: 0,
+            },
         }
     );
     assert_eq!(o.embed, EmbedOpts::default());
+}
+
+/// 026 T316 (FR-082, FR-102, FR-124): the options of the inference threads, from the command line or the
+/// `teseladb.inference` section, with their limits.
+#[test]
+fn the_inference_options_from_the_command_line_or_the_file_within_their_limits() {
+    let o = with_file(
+        "start --inference-threads 4 --inference-cpu-list 6-7 --inference-cpu-quota 50% \
+         --inference-memory-bytes 256M --inference-job-threads 2",
+        "",
+    )
+    .unwrap();
+    let want = PoolOpts {
+        threads: 4,
+        cpu_list: vec![6, 7],
+        cpu_quota_percent: 50,
+        memory_bytes: 256 << 20,
+        job_threads: 2,
+        queue_jobs: PoolOpts::default().queue_jobs,
+    };
+    assert_eq!(o.embed.inference, want);
+    let file = "teseladb:\n  inference:\n    threads: 4\n    cpuList: \"6-7\"\n    cpuQuota: 50\n    \
+                memoryBytes: 256M\n    jobThreads: 2\n";
+    assert_eq!(with_file("start --config c.yaml", file).unwrap().embed.inference, want);
+    for bad in [
+        "--inference-threads 257",
+        "--inference-cpu-quota 0",
+        "--inference-cpu-quota 101",
+        "--inference-memory-bytes 1K",
+        "--inference-job-threads 0",
+        "--inference-cpu-list x",
+    ] {
+        assert!(with_file(&format!("start {bad}"), "").is_err(), "{bad}");
+    }
 }
 
 /// 026 T183 (FR-069, FR-079, FR-102): `--embed-queue-bytes`, `--embed-provider-fail-after` and

@@ -1614,14 +1614,14 @@ impl NodeLogic {
                 let _ = reply.send(a);
             }
             CatalogReq::EmbedCatalog(tenant) => {
-                use crate::embed_catalog::{INFERENCE_THREADS, chunker_version, of};
+                use crate::embed_catalog::{chunker_version, inference_threads, of};
                 let a = match self.group0() {
                     Some(sm) if sm.bootstrapped() => CatalogAnswer::EmbedCatalog(Box::new(of(
                         &sm.embedding_models,
                         &sm.embedding_providers.of(tenant).collect::<Vec<_>>(),
                         tenant,
                         chunker_version(),
-                        INFERENCE_THREADS,
+                        inference_threads(&sm.embedding_models),
                     ))),
                     Some(_) | None => CatalogAnswer::Unavailable,
                 };

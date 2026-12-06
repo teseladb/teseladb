@@ -140,6 +140,12 @@ pub trait OpKernel: Send + Sync {
         0
     }
 
+    /// The buffers of the weights the kernel keeps after [`OpKernel::pre_pack`], read-only and where they lie, added to
+    /// `out`: [`OpKernel::packed_bytes`] bytes in all, which the node locks in memory with the model's file.
+    fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        let _ = out;
+    }
+
     /// The bytes [`OpKernel::pre_pack`] would keep for the constant weight of input `input`, with the math kernel that
     /// takes the most among those of every instruction set, whatever the CPU this runs on: the importer works out the
     /// bound of the prepared model's memory with it. `None` for an input the kernel does not pack.
