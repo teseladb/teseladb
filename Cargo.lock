@@ -478,6 +478,7 @@ dependencies = [
  "teseladb-columns",
  "teseladb-crypto",
  "teseladb-embed",
+ "teseladb-embed-default",
  "teseladb-exec",
  "teseladb-hash",
  "teseladb-hlc",

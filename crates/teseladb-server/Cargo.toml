@@ -350,6 +350,8 @@ teseladb = { path = "../teseladb-engine", default-features = false }
 teseladb-multiraft = { path = "../teseladb-multiraft" }
 teseladb-meta = { path = "../teseladb-meta" }
 teseladb-embed = { path = "../teseladb-embed" }
+# The default model's file, which the binary carries as a built-in model (026 FR-013).
+teseladb-embed-default = { path = "../teseladb-embed-default" }
 # The graph executor of level 2: the node prepares each `graph` model for its CPU with the kernels of the binary
 # (026 FR-121), and the importer of `teseladb admin model import` (026 FR-089) reads the graph format's external
 # files and runs the self-test with them.

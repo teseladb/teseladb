@@ -35,6 +35,8 @@ pub enum ModelBytes {
     Map(ModelMap),
     /// The file in memory.
     Heap(Vec<u8>),
+    /// The file of a built-in model, in the binary's read-only pages.
+    Static(&'static [u8]),
 }
 
 impl ModelBytes {
@@ -44,6 +46,7 @@ impl ModelBytes {
         match self {
             ModelBytes::Map(m) => m.bytes(),
             ModelBytes::Heap(v) => v,
+            ModelBytes::Static(s) => s,
         }
     }
 }

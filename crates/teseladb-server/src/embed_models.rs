@@ -20,10 +20,10 @@
 //!   of models.
 //! - As Group 0's leader the node moves a model to `READY` once every node has its whole copy and its executor, and
 //!   out of the catalog once a `RETIRING` one is on no node ([`due_state_change`]).
-//! - The built-in models' tables ([`BUILTIN_TABLES`]) are paged in and locked at the start, before any port takes a
-//!   client ([`pin_builtin_tables`]). The binary carries none yet: T061 (`teseladb-embed-default`) puts the default
-//!   model's table there, and T060's `builtin_list.rs` gives the rows each node announces
-//!   (`node_versions::inference`).
+//! - The built-in models' files ([`builtin_files`], the default model's of `teseladb-embed-default`) are paged in and
+//!   locked at the start, before any port takes a client ([`pin_builtin_tables`]), and their static models are held
+//!   for the process ([`hold_builtins`]). The node announces every row of the closed list ([`listed_rows`]) and gives
+//!   Group 0's leader the built-in entries to register ([`builtin_entries`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -73,9 +73,55 @@ pub const CPU_READ_ID: i32 = 9_026_016;
 /// Where the header of a model file gives the file's length (`contracts/model-catalog.md`, «Fichero de modelo»).
 const HEADER_TOTAL: std::ops::Range<usize> = 32..40;
 
-/// The tables of the built-in models the binary carries, paged in and locked at the start: none until T061 brings the
-/// default model's (`teseladb-embed-default`).
-pub const BUILTIN_TABLES: &[&[u8]] = &[];
+/// The files of the built-in models the binary carries (FR-013): the default model's (`teseladb-embed-default`).
+#[must_use]
+pub fn builtin_files() -> [&'static [u8]; 1] {
+    [teseladb_embed_default::default_model()]
+}
+
+/// The catalog entries of the built-in models (FR-012): each file's, built-in and `READY`, with no memory of models
+/// counted, since the binary's pages hold it. Group 0's leader registers one once every node announces it.
+#[must_use]
+pub fn builtin_entries() -> Vec<ModelEntry> {
+    builtin_files()
+        .iter()
+        .filter_map(|f| entry_of(f).ok())
+        .map(|e| ModelEntry {
+            source: ModelSource::Builtin,
+            state: ModelState::Ready,
+            memory_bytes: 0,
+            ..e
+        })
+        .collect()
+}
+
+/// The rows of the closed list this node announces (FR-012, FR-014): every row with its version and SHA-256, built-in
+/// when the binary carries the row's file, loadable otherwise.
+#[must_use]
+pub fn listed_rows() -> Vec<teseladb_meta::embedding_models::ListedModel> {
+    let carried: Vec<[u8; 32]> = builtin_entries().iter().map(|e| e.sha256).collect();
+    teseladb_embed::builtin_list::CLOSED_LIST
+        .iter()
+        .map(|r| teseladb_meta::embedding_models::ListedModel {
+            name: r.name.to_owned(),
+            version: r.version,
+            sha256: r.sha256,
+            builtin: carried.contains(&r.sha256),
+        })
+        .collect()
+}
+
+/// Makes the static models of the built-in files findable by [`static_model`] for the whole process, read in place
+/// from the binary's pages; once.
+pub fn hold_builtins() {
+    static HELD: std::sync::OnceLock<Vec<Arc<LoadedStatic>>> = std::sync::OnceLock::new();
+    HELD.get_or_init(|| {
+        builtin_files()
+            .into_iter()
+            .filter_map(|f| LoadedStatic::new(ModelBytes::Static(f)).ok())
+            .collect()
+    });
+}
 
 /// The copy of the file `sha` in the data directory `dir`.
 #[must_use]
@@ -93,9 +139,8 @@ pub(crate) fn warn(id: i32, msg: &str, attr: String) {
 
 /// Pages in and locks `tables` (FR-014), each in the pool of blocking calls, with a warning when the system refuses
 /// the lock; the node goes on.
-pub fn pin_builtin_tables(tables: &'static [&'static [u8]]) {
-    for t in tables {
-        let t: &'static [u8] = t;
+pub fn pin_builtin_tables(tables: &[&'static [u8]]) {
+    for &t in tables {
         match off_shard(move || teseladb_sys::model_map::pin_static(t)) {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => warn(
