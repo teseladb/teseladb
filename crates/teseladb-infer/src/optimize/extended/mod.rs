@@ -12,14 +12,20 @@
 //! - [`bias_skip_layer_norm_fusion`], the `Add` of a bias into the `SkipLayerNormalization` that reads it.
 //! - [`bias_softmax_fusion`], `Softmax(input + bias)` into `BiasSoftmax` on a GPU device.
 //! - [`matmul_scale_fusion`], the scales by a constant around a `MatMul` into the `alpha` of `FusedMatMul`.
+//! - [`gemm_activation_fusion`], a `Gemm` and its activation into `FusedGemm`.
+//! - [`conv_activation_fusion`], a `Conv` and its activation into `FusedConv`.
+//! - [`conv_add_act_fusion`], a `Conv`, the `Add` of a residual and its activation into `FusedConv`.
 //! - [`utils`], the helpers they share.
 
 pub mod bias_gelu_fusion;
 pub mod bias_skip_layer_norm_fusion;
 pub mod bias_softmax_fusion;
+pub mod conv_activation_fusion;
+pub mod conv_add_act_fusion;
 pub mod fast_gelu_fusion;
 pub mod gelu_approximation;
 pub mod gelu_fusion;
+pub mod gemm_activation_fusion;
 pub mod layer_norm_fusion;
 pub mod matmul_scale_fusion;
 pub mod quick_gelu_fusion;
@@ -32,9 +38,12 @@ mod tests;
 pub use bias_gelu_fusion::BiasGeluFusion;
 pub use bias_skip_layer_norm_fusion::BiasSkipLayerNormFusion;
 pub use bias_softmax_fusion::BiasSoftmaxFusion;
+pub use conv_activation_fusion::ConvActivationFusion;
+pub use conv_add_act_fusion::ConvAddActivationFusion;
 pub use fast_gelu_fusion::FastGeluFusion;
 pub use gelu_approximation::GeluApproximation;
 pub use gelu_fusion::GeluFusion;
+pub use gemm_activation_fusion::GemmActivationFusion;
 pub use layer_norm_fusion::{LayerNormFusion, SimplifiedLayerNormFusion};
 pub use matmul_scale_fusion::MatMulScaleFusion;
 pub use quick_gelu_fusion::QuickGeluFusion;

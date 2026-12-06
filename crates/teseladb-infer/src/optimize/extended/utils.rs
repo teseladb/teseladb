@@ -4,8 +4,8 @@
 //! scalars of an expected value, the element types of the inputs of a node, its first parent or child of an operator
 //! and the shapes of its values.
 
-use crate::model::{Node, Weight};
-use crate::optimize::graph_edit::{Editor, is_scalar, weight_f64s};
+use crate::model::{AttrValue, Node, Weight};
+use crate::optimize::graph_edit::{Editor, is_scalar, since_version, weight_f64s};
 use crate::tensor::{DataType, Dim};
 
 /// The absolute tolerance of [`is_initializer_with_expected_value`].
@@ -148,6 +148,72 @@ pub fn new_node(
         outputs: Vec::new(),
         attributes: Vec::new(),
     }
+}
+
+/// Whether a tensor of `dims` is a scalar or one element of one dimension, as the original's
+/// `IsScalarOr1Element1DTensor`.
+fn is_scalar_or_one_element(dims: &[usize]) -> bool {
+    dims.is_empty() || dims == [1]
+}
+
+/// The integer types a quantized `Clip` bound may hold, and its zero point.
+const QUANTIZED_TYPES: [DataType; 5] =
+    [DataType::U8, DataType::I8, DataType::U16, DataType::I16, DataType::I32];
+
+/// The value of a bound of a `Clip` read from its input `input`: the default when it has none, a constant of one
+/// single-precision element, or a `DequantizeLinear` of constants of one element; `None` when it may change.
+fn clip_bound(
+    graph: &Editor,
+    weights: &[Weight<'_>],
+    node: usize,
+    input: usize,
+    default: f32,
+) -> Option<f32> {
+    let Some(value) = input_at(graph, node, input) else { return Some(default) };
+    if let Some(w) = constant_weight(graph, weights, Some(value)) {
+        return (w.dims.iter().product::<usize>() == 1 && w.dtype == DataType::F32)
+            .then(|| weight_f64s(w).first().map(|&v| v as f32))
+            .flatten();
+    }
+    let producer = graph.producer(value).map(|(n, _)| n)?;
+    if graph.node(producer).is_none_or(|n| n.op_type != "DequantizeLinear") {
+        return None;
+    }
+    let constant = |i: usize| constant_weight(graph, weights, input_at(graph, producer, i));
+    let (x, scale, zero_point) = (constant(0)?, constant(1)?, constant(2)?);
+    if !is_scalar_or_one_element(&scale.dims)
+        || !is_scalar_or_one_element(&zero_point.dims)
+        || !is_scalar_or_one_element(&x.dims)
+        || scale.dtype != DataType::F32
+        || !QUANTIZED_TYPES.contains(&zero_point.dtype)
+        || !QUANTIZED_TYPES.contains(&x.dtype)
+    {
+        return None;
+    }
+    let first = |w: &Weight<'_>| weight_f64s(w).first().map(|&v| v as f32);
+    Some(first(scale)? * (first(x)? - first(zero_point)?))
+}
+
+/// The bounds of a `Clip` when they cannot change, as the original's `GetClipConstantMinMax`: its attributes before
+/// opset 11, its inputs from then on, each one the lowest or the largest float when it has none.
+#[must_use]
+pub fn clip_constant_min_max(
+    graph: &Editor,
+    weights: &[Weight<'_>],
+    node: usize,
+) -> Option<(f32, f32)> {
+    let n = graph.node(node)?;
+    if since_version(n).is_some_and(|v| v < 11) {
+        let attribute = |name: &str, default: f32| match n.attribute(name).map(|a| &a.value) {
+            Some(AttrValue::Float(v)) => *v,
+            _ => default,
+        };
+        return Some((attribute("min", f32::MIN), attribute("max", f32::MAX)));
+    }
+    Some((
+        clip_bound(graph, weights, node, 1, f32::MIN)?,
+        clip_bound(graph, weights, node, 2, f32::MAX)?,
+    ))
 }
 
 /// The version of the standard opset the nodes of a graph were written for; 0 when it has none.
