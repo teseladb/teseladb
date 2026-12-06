@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The runner that scripts/miri-embed.sh and scripts/miri-infer.sh source (026 T027, T051): it builds the tests of
-# their crates under Miri once for each set of flags, then runs their stretches at once, as scripts/miri-columns.sh
-# does for the columns of the SQL. The sourcing script sets:
+# their crates under Miri once for each set of flags, as scripts/miri-columns.sh does for the columns of the SQL, then
+# runs their stretches in their order, MIRI_PROCESSES at a time (two by default); the longest go first, so that the
+# short ones fill the end. The sourcing script sets:
 #   MIRI_LABEL      the name its lines start with;
 #   MIRI_PACKAGES   the crates, as `-p <crate>` arguments of cargo, of every stretch and build that names none;
 #   STRETCHES       `<name>|[<VARIABLE>=<value> ...] <arguments of cargo test>`; the variables at the front go to the
@@ -33,9 +34,38 @@ split_words() {
   done
 }
 
-# Runs the builds, then the stretches at once; exits with 1 when one fails.
+# Waits for the stretch `names[$1]`, reports it and sets fail=1 when it failed.
+finish_stretch() {
+  if wait "${pids[$1]}"; then
+    echo "$MIRI_LABEL: ${names[$1]} OK"
+  else
+    echo "$MIRI_LABEL: ${names[$1]} FAILED" >&2
+    tail -40 "$logs/${names[$1]}.log" >&2
+    fail=1
+  fi
+  pids[$1]=
+}
+
+# Reports the stretches that ended and sets `running` to the number of those still running. (Without `wait -n`, which
+# the bash of macOS lacks.)
+count_running() {
+  local i
+  running=0
+  for i in "${!pids[@]}"; do
+    [[ -z ${pids[$i]} ]] && continue
+    if kill -0 "${pids[$i]}" 2>/dev/null; then
+      running=$((running + 1))
+    else
+      finish_stretch "$i"
+    fi
+  done
+}
+
+# Runs the builds, then the stretches in their order, MIRI_PROCESSES of them at a time (two by default: each Miri
+# process takes a core and memory, and more at once lengthen every stretch); exits with 1 when one fails.
 run_stretches() {
-  local logs=$1 build stretch name i fail=0 names=() pids=()
+  local build stretch name i limit=${MIRI_PROCESSES:-2}
+  logs=$1 fail=0 running=0 names=() pids=()
   mkdir -p "$logs"
   for build in "${BUILDS[@]}"; do
     split_words "$build"
@@ -43,6 +73,11 @@ run_stretches() {
       ${arguments[@]+"${arguments[@]}"} --no-run || exit 1
   done
   for stretch in "${STRETCHES[@]}"; do
+    count_running
+    while ((running >= limit)); do
+      sleep 1
+      count_running
+    done
     name=${stretch%%|*}
     split_words "${stretch#*|}"
     env ${variables[@]+"${variables[@]}"} "${MIRI[@]}" ${packages[@]+"${packages[@]}"} \
@@ -50,13 +85,7 @@ run_stretches() {
     names+=("$name") pids+=("$!")
   done
   for i in "${!pids[@]}"; do
-    if wait "${pids[$i]}"; then
-      echo "$MIRI_LABEL: ${names[$i]} OK"
-    else
-      echo "$MIRI_LABEL: ${names[$i]} FAILED" >&2
-      tail -40 "$logs/${names[$i]}.log" >&2
-      fail=1
-    fi
+    [[ -n ${pids[$i]} ]] && finish_stretch "$i"
   done
   exit "$fail"
 }

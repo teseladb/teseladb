@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Tests of scripts/miri-embed.sh (026 T027) and scripts/miri-infer.sh (026 T051) with a cargo that only records its
-# calls: each script builds once for every target and set of crates before its stretches and runs every stretch once;
-# every crate of the script runs on the host and no call names another crate; the crates with SIMD kernels also run
-# in both x86_64 stretches, which name the Linux target the gate's container has; the host stretch runs the unit tests
-# and those outside the crates with the host's kernels, through `--tests` and not a pattern of test names, which fails
-# on a crate without tests/ (the operators' conformance cases, in tests/ of teseladb-infer-ops, are the one pattern,
-# in a stretch of their own beside two of the operators' unit tests, split by module); the AVX2 stretch has its flags
-# and its own build directory in its environment and not as arguments; a stretch that fails is reported FAILED and
-# fails the script; a build that fails runs no stretch.
+# calls: each script builds once for every target and set of crates before its stretches and runs every stretch once,
+# never more than MIRI_PROCESSES (two by default) at a time; every crate of the script runs on the host and no call
+# names another crate; the crates with SIMD kernels also run in both x86_64 stretches, which name the Linux target the
+# gate's container has; the host stretch runs the unit tests and those outside the crates with the host's kernels,
+# through `--tests` and not a pattern of test names, which fails on a crate without tests/ (the operators' conformance
+# cases, in tests/ of teseladb-infer-ops, are the one pattern, in two stretches of their own split by operator, beside
+# two of the operators' unit tests, split by module); teseladb-infer runs on the host alone and in no x86_64 stretch,
+# and miri-infer.sh refuses to run, with no call to cargo, when that crate gains unsafe code, code for a CPU or a
+# dependency on teseladb-infer-math; the AVX2 stretch has its flags and its own build directory in its environment and
+# not as arguments; a stretch that fails is reported FAILED and fails the script; a build that fails runs no stretch.
 #   scripts/tests/miri_embed_infer_test.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -30,23 +32,29 @@ check() { # <name> <0 when it holds> [<what to show when it does not>]
 holds() { if "$@"; then echo 0; else echo 1; fi; }
 
 # The cargo of the test: one line for each call, with the two variables a stretch may set and its arguments. It fails
-# when its arguments hold the text of FAKE_FAIL.
+# when its arguments hold the text of FAKE_FAIL. A stretch (a call that is not a build) leaves a file in
+# FAKE_RUNNING while it lasts and records in FAKE_RECORD.running how many such files it saw.
 FAKE=$WORK/cargo
 # shellcheck disable=SC2016 # the lines are the fake's own code: they expand when it runs.
 printf '%s\n' '#!/usr/bin/env bash' \
   'echo "rustflags=${RUSTFLAGS-} target_dir=${CARGO_TARGET_DIR-} args=$*" >>"$FAKE_RECORD"' \
+  'if [[ " $* " != *" --no-run "* ]]; then' \
+  '  mkdir -p "$FAKE_RUNNING"; touch "$FAKE_RUNNING/$$"; sleep 0.3' \
+  '  running=("$FAKE_RUNNING"/*); echo "${#running[@]}" >>"$FAKE_RECORD.running"' \
+  '  sleep 0.3; rm -f "$FAKE_RUNNING/$$"' \
+  'fi' \
   'if [[ -n ${FAKE_FAIL-} && " $* " == *"$FAKE_FAIL"* ]]; then exit 1; fi' \
   'exit 0' >"$FAKE"
 chmod +x "$FAKE"
 
 run() { # <script> <record> [<text that fails>]
-  env -u RUSTFLAGS -u CARGO_TARGET_DIR TESELADB_MIRI_CARGO="$FAKE" FAKE_RECORD="$2" FAKE_FAIL="${3-}" \
-    "$PWD/scripts/$1" "$WORK/logs-$(basename "$2")"
+  env -u RUSTFLAGS -u CARGO_TARGET_DIR MIRI_PROCESSES="${MIRI_PROCESSES-}" TESELADB_MIRI_CARGO="$FAKE" FAKE_RECORD="$2" \
+    FAKE_RUNNING="$2.dir" FAKE_FAIL="${3-}" "$PWD/scripts/$1" "$WORK/logs-$(basename "$2")"
 }
 
 # <script>|<label>|<crates>|<crates of the x86_64 stretches>|<stretches>
 for case in "miri-embed.sh|miri-embed|teseladb-embed|teseladb-embed|4" \
-  "miri-infer.sh|miri-infer|teseladb-infer teseladb-infer-ops teseladb-infer-math|teseladb-infer teseladb-infer-math|7"; do
+  "miri-infer.sh|miri-infer|teseladb-infer teseladb-infer-ops teseladb-infer-math|teseladb-infer-math|9"; do
   IFS='|' read -r script label crates x86_crates expected <<<"$case"
   record=$WORK/$label
   stretches=$(grep -cE '^  "[a-z0-9-]+\|' "scripts/$script")
@@ -62,6 +70,12 @@ for case in "miri-embed.sh|miri-embed|teseladb-embed|teseladb-embed|4" \
     "$(holds test "$(head -"$builds" "$record-all" | grep -c -- '--no-run')" -eq "$builds")"
   oks=$(grep -c "^$label: .* OK$" <<<"$out" || true)
   check "$script: each stretch is reported OK ($oks of $stretches)" "$(holds test "$oks" -eq "$stretches")"
+  most=$(sort -n "$record-all.running" | tail -1)
+  check "$script: two stretches at a time and never more (at most $most at once)" "$(holds test "$most" -eq 2)"
+  out=$(MIRI_PROCESSES=3 run "$script" "$record-three" 2>&1) && rc=0 || rc=$?
+  most=$(sort -n "$record-three.running" | tail -1)
+  check "$script: MIRI_PROCESSES=3 runs three at a time and never more (exit $rc, at most $most at once)" \
+    "$(holds test "$rc" -eq 0 -a "$most" -eq 3)" "$out"
 
   # Every call names crates of the script and no other; each crate runs on the host, those with SIMD kernels on x86_64.
   stretch_calls=$(grep -v -- '--no-run' "$record-all")
@@ -82,7 +96,7 @@ for case in "miri-embed.sh|miri-embed|teseladb-embed|teseladb-embed|4" \
   # The host, the x86_64 Linux target and AVX2.
   check "$script: the unit tests and those outside the crates run on the host" \
     "$(holds grep -qE '^rustflags= target_dir= args=.* --tests$' "$record-all")"
-  patterns=$(grep -- '--test ' "$record-all" | grep -cv -- '-p teseladb-infer-ops --test conformance$' || true)
+  patterns=$(grep -- '--test ' "$record-all" | grep -cv -- '-p teseladb-infer-ops --test conformance\( --\|$\)' || true)
   check "$script: no stretch names a test pattern but the operators' conformance cases" \
     "$(holds test "$patterns" -eq 0)"
   check "$script: the unit tests run for x86_64 Linux, with and without AVX2" \
@@ -99,8 +113,18 @@ for case in "miri-embed.sh|miri-embed|teseladb-embed|teseladb-embed|4" \
       "$(holds grep -qE '^rustflags= target_dir= args=.* -p teseladb-infer-ops --lib -- tensor::$' <<<"$host")"
     check "$script: the operators' other unit tests run on the host in another" \
       "$(holds grep -qE '^rustflags= target_dir= args=.* -p teseladb-infer-ops --lib -- --skip tensor::$' <<<"$host")"
-    check "$script: the operators' conformance cases run on the host in a stretch of their own" \
-      "$(holds grep -qE '^rustflags= target_dir= args=.* -p teseladb-infer-ops --test conformance$' <<<"$host")"
+    check "$script: the conformance cases of the operators from A to L run on the host in a stretch of their own" \
+      "$(holds grep -qE '^rustflags= target_dir= args=.* -p teseladb-infer-ops --test conformance -- a_to_l::$' \
+        <<<"$host")"
+    check "$script: the other conformance tests run on the host in another" \
+      "$(holds grep -qE \
+        '^rustflags= target_dir= args=.* -p teseladb-infer-ops --test conformance -- --skip a_to_l::$' <<<"$host")"
+    check "$script: teseladb-infer runs on the host in a stretch of its own" \
+      "$(holds grep -qE '^rustflags= target_dir= args=.* -p teseladb-infer --tests$' <<<"$host")"
+    check "$script: the math kernels run on the host in another" \
+      "$(holds grep -qE '^rustflags= target_dir= args=.* -p teseladb-infer-math --tests$' <<<"$host")"
+    check "$script: no x86_64 stretch runs teseladb-infer, whose code is the same on every target" \
+      "$(holds test "$(grep -c -- '-p teseladb-infer\( \|$\)' <<<"$x86")" -eq 0)" "$x86"
   fi
 
   # A stretch that fails.
@@ -114,6 +138,36 @@ for case in "miri-embed.sh|miri-embed|teseladb-embed|teseladb-embed|4" \
   check "$script: a build that fails runs no stretch (exit $rc)" \
     "$(holds test "$rc" -ne 0 -a "$(grep -c . "$record-build")" -eq 1)" "$out"
 done
+
+# The guard of miri-infer.sh on a copy of teseladb-infer: each change that would make its code differ between the host
+# and the x86_64 targets stops the script before any call to cargo, and a mention in a comment does not.
+guard() { # <name of the copy> <file of the copy> <line to append, or - to drop the crate's forbid>
+  local copy=$WORK/infer-$1
+  cp -R crates/teseladb-infer "$copy"
+  if [[ $3 == - ]]; then
+    grep -v 'forbid(unsafe_code)' crates/teseladb-infer/src/lib.rs >"$copy/src/lib.rs"
+  else
+    printf '%s\n' "$3" >>"$copy/$2"
+  fi
+  TESELADB_INFER_DIR=$copy run miri-infer.sh "$WORK/guard-$1" 2>&1
+}
+for case in "unsafe|src/extra.rs|pub fn f(p: *const u8) -> u8 { unsafe { *p } }" \
+  "arch|src/extra.rs|#[cfg(target_arch = \"x86_64\")]" \
+  "feature|src/tensor/extra.rs|const AVX2: bool = cfg!(target_feature = \"avx2\");" \
+  "math|Cargo.toml|teseladb-infer-math.workspace = true" \
+  "cargo-arch|Cargo.toml|[target.'cfg(target_arch = \"x86_64\")'.dependencies]" \
+  "build|build.rs|fn main() {}" \
+  "forbid|src/lib.rs|-"; do
+  IFS='|' read -r name file line <<<"$case"
+  out=$(guard "$name" "$file" "$line") && rc=0 || rc=$?
+  calls=$(grep -c . "$WORK/guard-$name" 2>/dev/null || true)
+  check "miri-infer.sh refuses teseladb-infer with $name (exit $rc, ${calls:-0} calls to cargo)" \
+    "$(holds test "$rc" -ne 0 -a "${calls:-0}" -eq 0)" "$out"
+  check "miri-infer.sh says why it refuses teseladb-infer with $name" \
+    "$(holds grep -q '^miri-infer: teseladb-infer ' <<<"$out")" "$out"
+done
+out=$(guard comment src/extra.rs "// unsafe code, target_arch and target_feature are named here only") && rc=0 || rc=$?
+check "miri-infer.sh runs with a mention of unsafe and of the CPU in a comment (exit $rc)" "$rc" "$out"
 
 echo "miri_embed_infer_test: $passed passed, $failed failed"
 [[ $failed -eq 0 ]]
