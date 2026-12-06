@@ -7,9 +7,10 @@
 //! transaction's commit mark: each such version is pending under local key `13 · index · version · document`, whose
 //! value is the next ordinal the version waits for and the retired bytes its first order brought,
 //! until the last order of the version applies.
-//! The embedding mark of an index is just below the oldest pending version, or the range's last
-//! mark when none is pending: it only goes up to the oldest committed version that lacks its
-//! order, and it counts a version another one replaced. Applying reads nothing from the disk, so
+//! The embedding mark of an index is just below the oldest pending version, at most the closed
+//! mark the range's log published, and never below the mark it published before
+//! (module `mark`): it only goes up to the oldest committed version that lacks its order, and it
+//! counts a version another one replaced. Applying reads nothing from the disk, so
 //! every rule depends on the state the log built, the same on every replica:
 //!
 //! - an order of a version that is not pending, or a chunk below the ordinal the version waits
@@ -24,12 +25,16 @@
 //! A deletion, or a version without text in the index's fields, of a document of an index's
 //! collection waits for a «no vector» order of reason 5 too, which carries the bytes of the
 //! derived writes of the version before it. Once the last order of a version applied, it stays
-//! under local key `13` with [`RETIRING`] until the mark passes it; then the derived writes of the
-//! versions before it retire and the retired bytes leave the range's live bytes, which
+//! under local key `13` with [`RETIRING`] until the mark and the GC threshold pass it; then the
+//! derived writes of the versions before it retire and the retired bytes leave the range's live bytes, which
 //! `storageBytes` reads, as what each order stores entered them. A range with no index of levels 2
 //! and 3 writes nothing more.
 
 mod backfill;
+mod mark;
+
+pub use mark::closed_bound_key;
+use mark::take_passed;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -152,8 +157,13 @@ pub(crate) struct Derived {
     /// Per index, the versions whose last order applied and that the mark has not passed, with
     /// their retired bytes: once it does, the derived writes of the versions they replaced retire.
     retiring: BTreeMap<u64, BTreeMap<Waiting, u64>>,
-    /// The indexes the range has a mark for.
+    /// The indexes the range has a mark for, with the mark it published last: the mark never
+    /// goes below it.
     marks: BTreeMap<u64, Hlc>,
+    /// The highest closed mark the range's log published while it had an index of levels 2 and
+    /// 3 (local key `15`): no version at or below it comes after, so the mark of an index with
+    /// nothing waiting reaches it and never passes it.
+    closed_bound: Option<Hlc>,
     /// The indexes built over the range's documents, with the version of the definition built
     /// (local key `14`).
     backfilled: BTreeMap<u64, u64>,
@@ -275,6 +285,9 @@ impl Derived {
                 d.marks.insert(m.index, m.mark);
             }
         }
+        if d.load_closed_bound(lsm, range, wait)?.is_none() {
+            return Ok(None);
+        }
         Ok(d.load_backfilled(lsm, range, wait)?.map(|()| d))
     }
 
@@ -336,6 +349,7 @@ impl Derived {
         self.pending = loaded.pending;
         self.retiring = loaded.retiring;
         self.marks = loaded.marks;
+        self.closed_bound = loaded.closed_bound;
         self.backfilled = loaded.backfilled;
     }
 
@@ -429,13 +443,10 @@ impl RangeSm {
     }
 
     /// The embedding mark of `index` in the range (026 FR-044): just below its oldest version
-    /// that lacks its order, or the range's last mark when none does.
+    /// that lacks its order, at most the closed mark its log published, or that closed mark (the
+    /// range's last mark before it has one) when none lacks it; never below the mark it published.
     pub fn embed_mark(&self, index: u64) -> Hlc {
-        self.derived
-            .pending
-            .get(&index)
-            .and_then(|p| p.keys().next())
-            .map_or(self.last_mark, |(v, _)| below(*v))
+        self.derived.mark_of(index, self.derived.pending.get(&index), self.last_mark)
     }
 
     /// The indexes of the range with a mark or a version waiting for its order.
@@ -718,14 +729,10 @@ impl RangeSm {
                 after.insert(id.clone(), Track { next, retired: retired_bytes });
             }
         }
-        let mark = after.keys().next().map_or(ctx.ts.max(self.last_mark), |(v, _)| below(*v));
-        // The versions the mark passed retire what they replaced (026 FR-066).
-        let passed: Vec<(Waiting, u64)> = retiring
-            .iter()
-            .take_while(|((v, _), _)| *v <= mark)
-            .map(|(id, bytes)| (id.clone(), *bytes))
-            .collect();
-        retiring.retain(|(v, _), _| *v > mark);
+        let mark = self.derived.mark_of(h.index, Some(&after), ctx.ts.max(self.last_mark));
+        // The versions the mark and the GC threshold passed retire what they replaced (026
+        // FR-066): no read asks for a mark between them and what they replaced.
+        let passed = take_passed(&mut retiring, mark.min(self.gc_threshold));
         let retired: Vec<Waiting> = passed.iter().map(|(id, _)| id.clone()).collect();
         let retired_keys: Vec<Vec<u8>> = retired
             .iter()
@@ -849,6 +856,7 @@ impl RangeSm {
         out.extend(
             crate::local_keys::embed_mark_writes(new_range, &self.own_embed_marks())
                 .into_iter()
+                .chain(self.split_closed_bound(new_range))
                 .chain(self.split_backfilled(new_range))
                 .map(|(k, v)| (k, Kind::Put, v)),
         );

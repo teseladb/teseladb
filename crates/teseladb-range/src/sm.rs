@@ -29,7 +29,10 @@ use crate::fence::Span;
 mod derived;
 mod txn;
 
-pub use derived::{DERIVED_VALUE, Delivered, Delivery, DerivedReadError, EmbedCatalog, IndexShape};
+pub use derived::{
+    DERIVED_VALUE, Delivered, Delivery, DerivedReadError, EmbedCatalog, IndexShape,
+    closed_bound_key,
+};
 
 /// Prefix of the local key space: the keys under which the storage takes the values as raw
 /// bytes, with no type in their first byte (004 FR-047).
@@ -1825,6 +1828,7 @@ impl StateMachine for RangeSm {
                 if self.closed.is_none_or(|(c, _)| c < closed) {
                     self.closed = Some((closed, ctx.index));
                 }
+                self.note_closed_bound(closed, ctx)?;
                 RangeOutput::Applied { ts: ctx.ts }
             }
             Command::SetGcThreshold { ts } => {
@@ -1837,6 +1841,7 @@ impl StateMachine for RangeSm {
                         &[EntryWrite { key: &key, kind: Kind::Put, value: &value }],
                     )?;
                     self.gc_threshold = ts;
+                    self.retire_below_gc(ctx)?;
                 }
                 RangeOutput::Applied { ts: ctx.ts }
             }
