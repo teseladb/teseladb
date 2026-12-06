@@ -12,11 +12,9 @@ use super::fusion::{
     ConvAddFusion, ConvBNFusion, ConvMulFusion, DivMulFusion, FuseReluClip, GemmSumFusion,
     GemmTransposeFusion, NotWhereFusion,
 };
-use crate::model::{AttrValue, Graph, Node, Value, Weight, from_onnx};
-use crate::onnx::{self, Limits, NoExternalFiles};
+use crate::model::{AttrValue, Graph, Node, Value, Weight};
 use crate::optimize::rule::{RewriteRule, RuleBasedTransformer, apply_transformers};
 use crate::optimize::tests::{Builder, ty};
-use crate::shape::infer_model;
 use crate::tensor::DataType;
 
 macro_rules! graph_file {
@@ -357,21 +355,6 @@ fn relu_clip11_fusion_gh_issue_9753() {
     assert_eq!((count(&g, "Relu"), count(&g, "Clip")), (0, 1));
 }
 
-/// The format's IR version from which a weight need not be a graph input.
-const IR_VERSION_WEIGHTS_NOT_INPUTS: i64 = 4;
-
-/// A graph of the original's test data of IR version 3 whose weights are not graph inputs, which the loader refuses
-/// for that version; the original loads them as constants, the meaning they have from version 4 on, so the version
-/// is raised to 4 before the graph is loaded.
-fn load_old_ir(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
-    let mut model =
-        onnx::read_model(bytes, &Limits::default(), &NoExternalFiles).expect("the model reads");
-    model.ir_version = model.ir_version.max(IR_VERSION_WEIGHTS_NOT_INPUTS);
-    let loaded = from_onnx(model).expect("the model loads");
-    let model = infer_model(&loaded.model, &loaded.weights).expect("the types are inferred");
-    (model.graph, loaded.weights)
-}
-
 fn conv_rules(rules: Vec<Box<dyn RewriteRule>>, graph: &mut Graph, weights: &mut Vec<Weight<'_>>) {
     let mut t = RuleBasedTransformer::new("RuleTransformer1");
     for rule in rules {
@@ -382,14 +365,14 @@ fn conv_rules(rules: Vec<Box<dyn RewriteRule>>, graph: &mut Graph, weights: &mut
 
 #[test]
 fn fuse_conv_mul_no_bias() {
-    let (mut g, mut w) = load_old_ir(graph_file!("fuse-conv-mul-no-bias"));
+    let (mut g, mut w) = load_graph(graph_file!("fuse-conv-mul-no-bias"));
     conv_rules(vec![Box::new(UnsqueezeElimination), Box::new(ConvMulFusion)], &mut g, &mut w);
     assert_eq!((count(&g, "Mul"), count(&g, "Unsqueeze")), (0, 0));
 }
 
 #[test]
 fn fuse_conv_add_no_bias() {
-    let (mut g, mut w) = load_old_ir(graph_file!("fuse-conv-add-no-bias"));
+    let (mut g, mut w) = load_graph(graph_file!("fuse-conv-add-no-bias"));
     conv_rules(vec![Box::new(UnsqueezeElimination), Box::new(ConvAddFusion)], &mut g, &mut w);
     assert_eq!((count(&g, "Add"), count(&g, "Unsqueeze")), (0, 0));
 }
@@ -406,7 +389,7 @@ fn negative_fuse_conv_add_no_bias() {
 /// The original adds a missing optional output to the normalization first; the fusion still applies.
 #[test]
 fn fuse_conv_bn_no_bias() {
-    let (mut g, mut w) = load_old_ir(graph_file!("fuse-conv-bn-no-bias"));
+    let (mut g, mut w) = load_graph(graph_file!("fuse-conv-bn-no-bias"));
     let bn = g.nodes.iter_mut().find(|n| n.op_type == "BatchNormalization").expect("the BN");
     bn.outputs.push(None);
     let bn_output = bn.outputs[0];
@@ -419,7 +402,7 @@ fn fuse_conv_bn_no_bias() {
 
 #[test]
 fn dont_fuse_conv_with_bn_with_optional_outputs() {
-    let (mut g, mut w) = load_old_ir(graph_file!("fuse-conv-bn-no-bias"));
+    let (mut g, mut w) = load_graph(graph_file!("fuse-conv-bn-no-bias"));
     let index = g.nodes.iter().position(|n| n.op_type == "BatchNormalization").expect("the BN");
     let mean = g.nodes[index].inputs[3].expect("the mean");
     let name = format!("{}.output", value_name(&g, Some(mean)));
@@ -439,7 +422,7 @@ fn fuse_conv_bn_mul_add_unsqueeze() {
         graph_file!("fuse-conv-bn-mul-add-unsqueeze-no-bias"),
     ];
     for bytes in models {
-        let (mut g, mut w) = load_old_ir(bytes);
+        let (mut g, mut w) = load_graph(bytes);
         let rules: Vec<Box<dyn RewriteRule>> = vec![
             Box::new(UnsqueezeElimination),
             Box::new(ConvAddFusion),
