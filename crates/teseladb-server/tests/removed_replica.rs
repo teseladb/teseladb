@@ -34,6 +34,8 @@ mod cases {
     const LEFT_BYTES: u64 = 1 << 20;
     /// How long a drain and the removal that follows it may take.
     const MOVE: Duration = Duration::from_secs(120);
+    /// The code of a node that authorizes nothing until its copy of the users and roles catches up.
+    const NOT_PRIMARY_OR_SECONDARY: i32 = 13436;
 
     /// A node on files in the directory it is given, with an administration port.
     pub fn recipe(a: &NodeArgs) -> NodeConfig {
@@ -113,6 +115,16 @@ mod cases {
         assert!(ok(&r), "{r:?}");
     }
 
+    /// `compact` on node `n` if it authorizes commands. A node removed from the cluster while it was down holds no
+    /// authorization lease (013 FR-012): its copy of Group 0 stopped before the drain and no longer catches up, so it
+    /// refuses every command, `compact` too, with `NotPrimaryOrSecondary` (007 FR-001); its replica's files then go
+    /// without one, as a drained node's do.
+    fn compact_if_authorized(n: &NodeProc) {
+        let r = Client::new(n).run(DB, Document::new().with("compact", COLL).with("force", true));
+        let refused = r.get("code") == Some(&Value::Int32(NOT_PRIMARY_OR_SECONDARY));
+        assert!(ok(&r) || refused, "{r:?}");
+    }
+
     /// The bytes of the files of every core's store under `dir`.
     fn store_bytes(dir: &Path) -> u64 {
         fn walk(p: &Path) -> u64 {
@@ -170,7 +182,7 @@ mod cases {
         wait(&format!("the store emptied after {after}"), || {
             // A drained node closed its clients' port (FR-015): its files go without a `compact`.
             if serves_clients {
-                compact(n);
+                compact_if_authorized(n);
             }
             let bytes = store_bytes(dir);
             (bytes < LEFT_BYTES).then_some(()).ok_or_else(|| format!("{bytes} bytes in the store"))
@@ -267,7 +279,7 @@ mod cases {
         moved(&n1, &[&n2, &n4], gone);
         let n3 = start_self("node", &seed, Some(&dirs[2]), &[]);
         // Its copy of Group 0 stopped before the drain: it still names the node, whose clients'
-        // port stays open.
+        // port stays open, though without an authorization lease it refuses the commands.
         holds_nothing(&n3, &dirs[2], "its start", true);
         serves(&[&n1, &n2, &n4]);
         stop_all(vec![n1, n2, n3, n4], &root);
