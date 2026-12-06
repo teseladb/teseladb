@@ -105,9 +105,14 @@ crates/teseladb-infer/src/optimize/qdq/selector_kinds.rs
 crates/teseladb-infer/src/optimize/qdq/selector_manager.rs
 crates/teseladb-infer/src/optimize/qdq/selectors.rs
 crates/teseladb-infer/src/optimize/qdq/tests.rs
+crates/teseladb-infer/src/optimize/qdq/tests/conv_pool.rs
 crates/teseladb-infer/src/optimize/qdq/tests/double_qdq.rs
+crates/teseladb-infer/src/optimize/qdq/tests/drop.rs
 crates/teseladb-infer/src/optimize/qdq/tests/ensure_unique_dq.rs
 crates/teseladb-infer/src/optimize/qdq/tests/final_cleanup.rs
+crates/teseladb-infer/src/optimize/qdq/tests/fused_weights.rs
+crates/teseladb-infer/src/optimize/qdq/tests/level2_matmul.rs
+crates/teseladb-infer/src/optimize/qdq/tests/level2_rules.rs
 crates/teseladb-infer/src/optimize/qdq/tests/matmul_fusion.rs
 crates/teseladb-infer/src/optimize/qdq/tests/propagation.rs
 crates/teseladb-infer/src/optimize/qdq/tests/qlinear.rs

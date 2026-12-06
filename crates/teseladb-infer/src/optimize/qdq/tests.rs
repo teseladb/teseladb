@@ -8,9 +8,14 @@
 //! the original runs a level of its pipeline, [`level1`] and [`level2`] run the optimizers of that level that check or
 //! rewrite quantization nodes, in the original's order.
 
+mod conv_pool;
 mod double_qdq;
+mod drop;
 mod ensure_unique_dq;
 mod final_cleanup;
+mod fused_weights;
+mod level2_matmul;
+mod level2_rules;
 mod matmul_fusion;
 mod propagation;
 mod qlinear;
@@ -349,8 +354,14 @@ pub(super) fn run(
 /// The options of the original's session the tests set.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Options {
-    /// `session.disable_quant_qdq`: no optimizer of quantization at level 1.
+    /// `session.disable_quant_qdq`: no optimizer of quantization at level 1, nor the selectors and actions of level 2.
     pub(super) disable_quant_qdq: bool,
+    /// The original's `QDQIsInt8Allowed` of the build (true on ARM): without it level 2 turns signed 8-bit pairs into
+    /// unsigned ones before the selectors and actions.
+    pub(super) int8_allowed: bool,
+    /// `session.x64quantprecision` of the original's x86 build: level 2 also turns the `i8` weights of lone DQ nodes
+    /// into `u8` ones.
+    pub(super) avx2_precision_mode: bool,
 }
 
 /// The optimizers of quantization of the original's level 1, after the unique DQ nodes the session ensures before
@@ -393,16 +404,27 @@ pub(super) fn with_selector_actions(t: QdqBuilder, int8: bool) -> Graph {
     g
 }
 
-/// The level 1 of [`level1`] and the optimizers of quantization of the original's level 2 that these cases reach:
-/// the rules that fuse a Clip or a Relu into the Q after it, the fusions of the integer matrix products and the final
-/// cleanup of DQ and Q pairs.
+/// The level 1 of [`level1`] and the optimizers of quantization of the original's level 2 that these cases reach, in
+/// its order: the rules that fuse a Clip or a Relu into the Q after it, the turn of signed 8-bit pairs into unsigned
+/// ones and the selectors and actions, the fusions of the integer matrix products and the final cleanup of DQ and Q
+/// pairs.
 pub(super) fn level2(graph: &mut Graph, weights: &mut Vec<Weight<'_>>, options: Options) {
     level1(graph, weights, options, &[]);
     let mut rules = RuleBasedTransformer::new("Level2_RuleBasedTransformer");
     rules.register(Box::new(ClipQuantFusion));
     rules.register(Box::new(ReluQuantFusion));
+    let s8_to_u8 = super::QdqS8ToU8Transformer { weights_to_u8: options.avx2_precision_mode };
+    let selector_actions = super::QdqSelectorActionTransformer::new(options.int8_allowed);
     let cleanup = QdqFinalCleanup { enable_q_dq_cleanup: false };
     let integer_to_float = super::MatMulIntegerToFloatFusion;
     let dynamic = super::DynamicQuantizeMatMulFusion;
-    run(&[&rules, &integer_to_float, &dynamic, &cleanup], graph, weights);
+    let mut transformers: Vec<&dyn GraphTransformer> = vec![&rules];
+    if !options.disable_quant_qdq {
+        if !options.int8_allowed {
+            transformers.push(&s8_to_u8);
+        }
+        transformers.push(&selector_actions);
+    }
+    transformers.extend([&integer_to_float as &dyn GraphTransformer, &dynamic, &cleanup]);
+    run(&transformers, graph, weights);
 }

@@ -1,7 +1,8 @@
 // Origin: 2dc093b5759da5d6a32aa398cb12e8ada8c855c29f2e51a76c2e12adb147fb86
-//! The original's tests of `WeightBiasQuantization` that run the transformer alone. Its cases that run level 2 and
-//! check a QLinearConv or a QGemm need the selectors of level 2 (`qdq_selector_action.rs`), and its two ConvTranspose
-//! cases count the nodes the folding of constants leaves, which runs with the pipeline (T295).
+//! The original's tests of `WeightBiasQuantization` that run the transformer alone. Its case of a Gemm bias that runs
+//! level 2 is in `fused_weights.rs`; its cases whose weight or bias the folding of constants turns into constants
+//! (`Conv_Bias`, `Conv_Weight_Bias`, `Gemm_Weight`, `Gemm_Weight_Bias` and the two ConvTranspose cases) run with the
+//! pipeline (T295).
 
 use super::{CONTRIB, QdqBuilder, count, count_in, run};
 use crate::model::{AttrValue, Graph};

@@ -1,7 +1,6 @@
 // Origin: 435a4ad78a0ff1dd5ffb2d279560d02699c52bd1f19885352eeee01dd8d93522
 //! Tests of `QDQS8ToU8Transformer` from the rules of the original's `qdq_s8_to_u8.cc` and `s8_to_u8.h`. The original's
-//! own case, `DQ_S8_to_U8`, runs level 2 and checks the MatMulIntegerToFloat the selectors make
-//! (`qdq_selector_action.rs`).
+//! own case, `DQ_S8_to_U8`, runs level 2 and checks the MatMulIntegerToFloat the selectors make (`fused_weights.rs`).
 
 use super::{QdqBuilder, run};
 use crate::model::{Graph, Weight};
