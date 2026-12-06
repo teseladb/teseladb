@@ -154,6 +154,10 @@ fn check_case(case: &str) {
     let Loaded { model, weights, constants } = load(&float);
     let (quantized, q_weights) = quantize_dynamic(&model, &weights, &constants, &options_of(case))
         .unwrap_or_else(|e| panic!("{case}: {e}"));
+    // The importer infers again after quantizing (`contracts/onnx-import.md`), which gives each node the attributes
+    // its schema defaults, as the reference gets them when it is loaded.
+    let quantized = infer_model(&quantized, &q_weights)
+        .unwrap_or_else(|e| panic!("{case}: inference after quantizing: {e}"));
     let reference = read(case, QUANTIZED);
     let Loaded { model: expected, weights: e_weights, .. } = load(&reference);
     let got = dump(&quantized, &q_weights);
