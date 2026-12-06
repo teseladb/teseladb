@@ -4,6 +4,7 @@
 
 mod backfill;
 mod mark;
+mod stall;
 
 use std::cell::RefCell;
 use std::rc::Rc;

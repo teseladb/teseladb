@@ -33,6 +33,8 @@ pub use derived::{
     DERIVED_VALUE, Delivered, Delivery, DerivedReadError, EmbedCatalog, IndexShape,
     closed_bound_key,
 };
+#[cfg(test)]
+pub(crate) use derived::{MAX_IO_ROUNDS as DERIVED_IO_ROUNDS, bounded_io as derived_io_wait};
 
 /// Prefix of the local key space: the keys under which the storage takes the values as raw
 /// bytes, with no type in their first byte (004 FR-047).

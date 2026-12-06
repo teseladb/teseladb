@@ -191,6 +191,28 @@ pub enum DerivedReadError {
     Lsm(LsmError),
     /// A stored value that no order writes, under this key.
     Stored(Vec<u8>),
+    /// A block the read needs did not come after [`MAX_IO_ROUNDS`] rounds of the LSM's I/O (a
+    /// disk that does not answer): the caller reads again later.
+    Unavailable,
+}
+
+/// Rounds of the LSM's I/O a read of derived writes runs before it gives up, as the range's other
+/// reads of a local key.
+pub(crate) const MAX_IO_ROUNDS: usize = 1000;
+
+/// A wait that runs the LSM's I/O on `disk` up to [`MAX_IO_ROUNDS`] times and then says to stop.
+pub(crate) fn bounded_io(
+    disk: &mut dyn teseladb_raftlog::Disk,
+) -> impl FnMut(&RefCell<Lsm>) -> bool + '_ {
+    let mut rounds = 0;
+    move |lsm: &RefCell<Lsm>| {
+        if rounds >= MAX_IO_ROUNDS {
+            return false;
+        }
+        rounds += 1;
+        lsm.borrow_mut().run_io(disk, teseladb_types::Nanos::ZERO);
+        true
+    }
 }
 
 impl std::fmt::Display for DerivedReadError {
@@ -200,6 +222,7 @@ impl std::fmt::Display for DerivedReadError {
             DerivedReadError::Stored(k) => {
                 write!(f, "a derived write that no order writes: {k:x?}")
             }
+            DerivedReadError::Unavailable => write!(f, "a block of derived writes did not come"),
         }
     }
 }
@@ -471,10 +494,8 @@ impl RangeSm {
         &mut self,
         disk: &mut dyn teseladb_raftlog::Disk,
     ) -> Result<Vec<Delivery>, DerivedReadError> {
-        self.take_derived_with(&mut |lsm| {
-            lsm.borrow_mut().run_io(disk, teseladb_types::Nanos::ZERO);
-            true
-        })
+        // A block that never comes leaves the version and those after it for the next call.
+        self.take_derived_with(&mut bounded_io(disk))
     }
 
     fn take_derived_with(
@@ -549,12 +570,8 @@ impl RangeSm {
         version: Hlc,
         disk: &mut dyn teseladb_raftlog::Disk,
     ) -> Result<Option<Vec<Passage>>, DerivedReadError> {
-        let mut wait = |lsm: &RefCell<Lsm>| {
-            lsm.borrow_mut().run_io(disk, teseladb_types::Nanos::ZERO);
-            true
-        };
-        let read = self.stored_passages_with(index, document, version, &mut wait)?;
-        Ok(read.flatten())
+        let read = self.stored_passages_with(index, document, version, &mut bounded_io(disk))?;
+        read.ok_or(DerivedReadError::Unavailable)
     }
 
     /// The stored passages of a version, reading with `wait`: `None` once `wait` says not to go on.
@@ -618,12 +635,9 @@ impl RangeSm {
         version: Hlc,
         disk: &mut dyn teseladb_raftlog::Disk,
     ) -> Result<u64, DerivedReadError> {
-        let mut wait = |lsm: &RefCell<Lsm>| {
-            lsm.borrow_mut().run_io(disk, teseladb_types::Nanos::ZERO);
-            true
-        };
-        let read = self.derived_bytes_before_with(index, document, version, &mut wait)?;
-        Ok(read.unwrap_or_default())
+        let read =
+            self.derived_bytes_before_with(index, document, version, &mut bounded_io(disk))?;
+        read.ok_or(DerivedReadError::Unavailable)
     }
 
     /// The retired bytes of `version`, reading with `wait`: `None` once `wait` says not to go on.
