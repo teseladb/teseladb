@@ -122,20 +122,9 @@ fn without_last_output(
 #[test]
 fn double_qdq_without_last_node_being_output() {
     let ms = true;
-    // The first node writing a graph output does not keep the DQ and Q in the middle.
-    assert_eq!(without_last_output(DataType::U8, 0, false, 12), (1, 1));
-    assert_eq!(without_last_output(DataType::U8, 0, ms, 12), (1, 1));
-    assert_eq!(without_last_output(DataType::U16, 0, ms, 12), (1, 1));
-    assert_eq!(without_last_output(DataType::I16, 0, ms, 12), (1, 1));
-
-    // The first DQ is duplicated for the graph output; the DQ and Q in the middle still go.
-    assert_eq!(without_last_output(DataType::U8, 1, false, 12), (1, 2));
-    assert_eq!(without_last_output(DataType::U8, 1, ms, 12), (1, 2));
-    assert_eq!(without_last_output(DataType::U16, 1, ms, 12), (1, 2));
-    assert_eq!(without_last_output(DataType::I16, 1, ms, 12), (1, 2));
-    assert_eq!(without_last_output(DataType::U16, 1, !ms, 21), (1, 2));
-    assert_eq!(without_last_output(DataType::I16, 1, !ms, 21), (1, 2));
-
+    // The original's cases of output index 0 and 1 end with a DQ and Q pair in the middle that its transpose optimizer
+    // removes at the end of level 1 (an empty DQ and Q pair), not the remover: they are the pipeline's (T295), which
+    // runs that optimizer.
     assert_eq!(without_last_output(DataType::U8, 2, false, 12), (2, 2));
     assert_eq!(without_last_output(DataType::U8, 2, ms, 12), (2, 2));
     assert_eq!(without_last_output(DataType::U16, 2, ms, 12), (2, 2));

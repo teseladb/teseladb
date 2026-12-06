@@ -35,6 +35,11 @@ fn clip_case(scale: f32, zp: (DataType, f64), clip_count: usize, opset: i64, con
     assert_eq!(got, (1, clip_count, 2), "scale {scale} zp {zp:?} opset {opset} contrib {contrib}");
 }
 
+/// A literal of the original written with more digits than `f32` holds, as its compiler rounds it.
+fn single(value: f64) -> f32 {
+    value as f32
+}
+
 const I8: DataType = DataType::I8;
 const U8: DataType = DataType::U8;
 const I16: DataType = DataType::I16;
@@ -50,7 +55,7 @@ fn clip_fuses_into_the_q_that_covers_its_range() {
             clip_case(0.02, (I8, 127.0), 1, opset, contrib); // [-5.1, 0]
             clip_case(0.02, (I8, 0.0), 1, opset, contrib); // [-2.56, 2.54]
             clip_case(0.04, (I8, -97.0), 1, opset, contrib); // [-1.24, 8.96]
-            clip_case(0.023_529_411_76, (U8, 0.0), 0, opset, contrib); // [0, 6]
+            clip_case(single(0.023_529_411_76), (U8, 0.0), 0, opset, contrib); // [0, 6]
             clip_case(0.02, (U8, 0.0), 0, opset, contrib); // [0, 5.1]
             clip_case(0.03, (U8, 0.0), 1, opset, contrib); // [0, 7.65]
             clip_case(0.02, (U8, 255.0), 1, opset, contrib); // [-5.1, 0]
@@ -58,9 +63,10 @@ fn clip_fuses_into_the_q_that_covers_its_range() {
             clip_case(0.04, (U8, 31.0), 1, opset, contrib); // [-1.24, 8.96]
         }
         // 16 bits, of the contrib domain.
-        clip_case(9.155_413_138_017_85e-5, (I16, -32768.0), 0, opset, true); // [0, 6]
+        let scale_16 = single(9.155_413_138_017_85e-5);
+        clip_case(scale_16, (I16, -32768.0), 0, opset, true); // [0, 6]
         clip_case(0.0009, (I16, -32768.0), 1, opset, true); // [0, 58.98]
-        clip_case(9.155_413_138_017_85e-5, (U16, 0.0), 0, opset, true); // [0, 6]
+        clip_case(scale_16, (U16, 0.0), 0, opset, true); // [0, 6]
         clip_case(0.0009, (U16, 0.0), 1, opset, true); // [0, 58.98]
     }
 
