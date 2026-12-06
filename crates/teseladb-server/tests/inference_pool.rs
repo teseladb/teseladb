@@ -491,6 +491,7 @@ fn embed_job(
                     t.result.map(|e| match e {
                         Embedding::Dense(v) => v.len(),
                         Embedding::Sparse(v) => v.len(),
+                        Embedding::Score(_) => 1,
                     })
                 })
                 .collect(),
