@@ -3,6 +3,9 @@
 //! delivery of its vectors to the indexer with their version, and the embedding mark.
 
 mod backfill;
+mod copy;
+mod mark;
+mod stall;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -351,9 +354,9 @@ impl Replica {
     }
 }
 
-/// 026 T172 (FR-066): once the mark passes the version that replaces another, the derived writes
-/// of the replaced one go under a range tombstone at that entry's mark, which the compaction
-/// that follows `SetGcThreshold` drops with them once the threshold passes it.
+/// 026 T172 (FR-066): once the mark and the GC threshold pass the version that replaces another,
+/// the derived writes of the replaced one go under a range tombstone at that entry's mark, which
+/// the compaction that follows drops with them once the threshold passes it.
 #[test]
 fn the_derived_writes_of_a_replaced_version_retire_once_the_mark_passes_its_successor() {
     let mut r = Replica::new();
@@ -365,8 +368,10 @@ fn the_derived_writes_of_a_replaced_version_retire_once_the_mark_passes_its_succ
     let old = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(10), 1);
     assert!(r.get(old.as_bytes()).is_some(), "the mark has not passed its successor yet");
     r.derived(ts(32), &vectors(b"\x01b", ts(20), &[0], true));
+    assert!(r.get(old.as_bytes()).is_some(), "a read between 10 and 20 may still come");
+    r.gc(ts(33), ts(20));
     assert!(r.get(old.as_bytes()).is_none(), "retired for reads at and past the entry");
-    assert!(r.get_at(old.as_bytes(), ts(31)).is_some(), "an older read still sees it");
+    assert!(r.get_at(old.as_bytes(), ts(32)).is_some(), "an older read still sees it");
     let new = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(20), 0);
     assert!(r.get(new.as_bytes()).is_some(), "the successor's stay");
     let other = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01c", ts(21), 0);
@@ -406,6 +411,7 @@ fn a_successor_applied_first_retires_its_predecessor_when_the_mark_passes_it() {
     r.derived(ts(30), &vectors(b"\x01b", ts(20), &[0], true));
     r.derived(ts(31), &vectors(b"\x01b", ts(10), &[0], true));
     let old = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(10), 0);
+    r.gc(ts(32), ts(20));
     assert!(r.get(old.as_bytes()).is_none());
     // The successor waits to retire across a restart.
     let mut s = Replica::new();
@@ -421,6 +427,8 @@ fn a_successor_applied_first_retires_its_predecessor_when_the_mark_passes_it() {
     let mut s = Replica { disk, lsm, sm, index: 3 };
     s.derived(ts(31), &vectors(b"\x01b", ts(10), &[0], true));
     assert_eq!(s.sm.embed_mark(INDEX), ts(31));
+    let mut s = reopen(s);
+    s.gc(ts(32), ts(20));
     assert!(s.get(old.as_bytes()).is_none());
 }
 
@@ -470,7 +478,9 @@ fn an_order_counts_what_it_stores_and_the_retired_bytes_leave_once_the_mark_pass
     assert_eq!(r.sm.live_bytes(), first + second, "the mark has not passed 20: 15 waits");
     r.derived(ts(24), &vectors(b"\x01c", ts(15), &[0], true));
     let other = passages_size(b"\x01c", ts(15), &[0]);
-    assert_eq!(r.sm.live_bytes(), second + other, "the mark passed 20: the bytes of 10 left");
+    assert_eq!(r.sm.live_bytes(), first + second + other, "the threshold has not passed 20");
+    r.gc(ts(25), ts(20));
+    assert_eq!(r.sm.live_bytes(), second + other, "both passed 20: the bytes of 10 left");
     let old = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(10), 1);
     assert!(r.get(old.as_bytes()).is_none());
 }
@@ -490,7 +500,8 @@ fn a_deletion_waits_for_its_reason_5_order_and_then_retires_the_version_it_repla
     let retired = passages_size(b"\x01b", ts(10), &[0]);
     let gone = DerivedWrite::no_vector(header(b"\x01b", ts(30)), Reason::Deleted, retired);
     assert_eq!(r.derived(ts(31), &gone), RangeOutput::Applied { ts: ts(31) });
-    assert!(r.get(old.as_bytes()).is_none(), "retired once the mark passed the deletion");
+    r.gc(ts(32), ts(30));
+    assert!(r.get(old.as_bytes()).is_none(), "retired once both passed the deletion");
     assert!(r.get_at(old.as_bytes(), ts(30)).is_some(), "an older read still sees it");
     assert_eq!(r.sm.embed_mark(INDEX), ts(31));
     assert_eq!(r.sm.live_bytes(), no_vector_size(b"\x01b", ts(30)));
@@ -515,6 +526,7 @@ fn the_derived_bytes_of_a_span_of_documents_come_and_retire_with_their_orders() 
     r.delete(b"\x01b", ts(20));
     let gone = DerivedWrite::no_vector(header(b"\x01b", ts(20)), Reason::Deleted, b);
     r.derived(ts(21), &gone);
+    r.gc(ts(22), ts(20));
     let after = no_vector_size(b"\x01b", ts(20)) + c;
     assert_eq!(r.sm.derived_bytes_in(START, END).unwrap(), Some(after));
     assert_eq!(r.sm.live_bytes(), after, "the same figure as the range's live bytes");
@@ -537,6 +549,7 @@ fn a_version_without_text_retires_its_predecessor_once_the_mark_passes_it() {
         }
         assert_eq!(r.sm.embed_mark(INDEX), below(ts(10)), "restart {restart}");
         r.derived(ts(31), &vectors(b"\x01b", ts(10), &[0], true));
+        r.gc(ts(32), ts(20));
         let old = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(10), 0);
         assert!(r.get(old.as_bytes()).is_none(), "restart {restart}: retired");
         assert_eq!(r.sm.embed_mark(INDEX), ts(31));
@@ -645,9 +658,13 @@ fn the_stored_passages_of_a_version_read_back() {
     assert_eq!(read(&mut r, b"\x01b", ts(20)), both, "a copy gives its origin's passages");
     assert_eq!(read(&mut r, b"\x01c", ts(15)), None, "still waiting for its order");
     assert_eq!(read(&mut r, b"\x01d", ts(31)), Some(vec![]), "no vector");
-    // Once the mark passes 20 the origin's derived writes retire: the copy gives nothing.
+    // Once the mark and the threshold pass 20 the copy still gives its origin's passages: a copy
+    // inherits them, and they retire with it (`derived-writes.md`).
     r.derived(ts(33), &vectors(b"\x01c", ts(15), &[0], true));
-    assert_eq!(read(&mut r, b"\x01b", ts(20)), None);
+    r.gc(ts(34), ts(20));
+    assert_eq!(read(&mut r, b"\x01b", ts(20)), both, "the copy keeps its origin's passages");
+    let mut r = reopen(r);
+    assert_eq!(read(&mut r, b"\x01b", ts(20)), both, "also after a restart");
 }
 
 /// 026 FR-066 («Bytes retirados»): the leader reads the bytes the stored derived writes of the

@@ -29,7 +29,12 @@ use crate::fence::Span;
 mod derived;
 mod txn;
 
-pub use derived::{DERIVED_VALUE, Delivered, Delivery, DerivedReadError, EmbedCatalog, IndexShape};
+pub use derived::{
+    DERIVED_VALUE, Delivered, Delivery, DerivedReadError, EmbedCatalog, IndexShape,
+    closed_bound_key,
+};
+#[cfg(test)]
+pub(crate) use derived::{MAX_IO_ROUNDS as DERIVED_IO_ROUNDS, bounded_io as derived_io_wait};
 
 /// Prefix of the local key space: the keys under which the storage takes the values as raw
 /// bytes, with no type in their first byte (004 FR-047).
@@ -446,6 +451,13 @@ pub struct RangeSm {
     /// intents and its live bytes in the local keys the range opened with, and changes none of
     /// them again (007 FR-039). Entries' marks only go up, so no other entry is below it.
     held_mark: Hlc,
+    /// The GC threshold the LSM held when the range restored a snapshot (026 FR-066): the
+    /// replica's own snapshot, after a restart, may come from before a threshold whose
+    /// retirements its files already hold. The log replays from the snapshot's threshold, so that
+    /// every entry retires what it retired the first time, while reads are refused below this
+    /// one: a read at the snapshot's threshold would not find the derived writes of a version its
+    /// files retired.
+    held_gc: Hlc,
     /// The next local identifier of a new document (009 FR-023): past every one a write gave.
     next_local: u32,
     /// The cold tier's cuts and released windows (025 FR-065), shared with the leader's
@@ -495,12 +507,19 @@ struct SnapState {
     archive: Archive,
     /// The counts with the intents not resolved yet, when they were exact (007 FR-039).
     counts: Option<Counts>,
+    /// The state of the derived writes at its index (026 FR-069), when the range had any.
+    embed: Option<derived::Derived>,
 }
 
 /// The tag of the section of a snapshot that carries exact counts and the intents not resolved
 /// yet (007 FR-039): the first version of that section. A snapshot taken while the counts were
 /// estimated, or by an earlier binary, ends before it.
 const SNAPSHOT_COUNTS_V1: u8 = 1;
+
+/// The tag of the section of a snapshot that carries the state of the derived writes (026 FR-069),
+/// after the counts' section when there is one. A range without indexes of levels 2 and 3 writes
+/// none, and its snapshot is the same as before.
+const SNAPSHOT_DERIVED_V1: u8 = 2;
 
 /// What a range keeps of merges: the merge it is frozen for, the last range it absorbed and the
 /// last merge it gave up (0: none).
@@ -772,6 +791,7 @@ impl RangeSm {
             intents_at: 0,
             intents,
             held_mark: s.mark,
+            held_gc: s.gc,
             fences: s.fences,
             next_local: s.next_local,
             archive: Arc::new(s.archive),
@@ -957,9 +977,10 @@ impl RangeSm {
         (&self.start, &self.end)
     }
 
-    /// GC threshold of the range.
+    /// GC threshold of the range: no read below it is answered. After a restored snapshot older
+    /// than the LSM's data, the threshold the LSM held until the replay passes it.
     pub fn gc_threshold(&self) -> Hlc {
-        self.gc_threshold
+        self.gc_threshold.max(self.held_gc)
     }
 
     /// Mark of the last `Write` applied.
@@ -1605,19 +1626,27 @@ impl RangeSm {
             _ => Archive::get(&mut d)?,
         };
         // And those taken while the counts were estimated, or before they travelled (007 FR-039).
-        let counts = match d.remaining() {
-            0 => None,
-            _ => {
-                let at = d.position();
-                if d.u8()? != SNAPSHOT_COUNTS_V1 {
-                    return Err(DecodeError::InvalidValue { offset: at });
+        // And the state of the derived writes of a range with indexes of levels 2 and 3 (026
+        // FR-069), after the counts when they travel.
+        let (mut counts, mut embed) = (None, None);
+        let mut tag = SNAPSHOT_COUNTS_V1;
+        while d.remaining() > 0 {
+            let at = d.position();
+            let next = d.u8()?;
+            match next {
+                SNAPSHOT_COUNTS_V1 if tag == SNAPSHOT_COUNTS_V1 => {
+                    let at = d.position();
+                    let read = Counts::decode(d.bytes()?)
+                        .ok_or(DecodeError::InvalidValue { offset: at })?;
+                    counts = read.exact().then_some(read);
                 }
-                let at = d.position();
-                let counts =
-                    Counts::decode(d.bytes()?).ok_or(DecodeError::InvalidValue { offset: at })?;
-                counts.exact().then_some(counts)
+                SNAPSHOT_DERIVED_V1 if embed.is_none() => {
+                    embed = Some(derived::Derived::get(&mut d)?)
+                }
+                _ => return Err(DecodeError::InvalidValue { offset: at }),
             }
-        };
+            tag = next + 1;
+        }
         d.finish()?;
         Ok(SnapState {
             applied,
@@ -1633,13 +1662,14 @@ impl RangeSm {
             next_local,
             archive,
             counts,
+            embed,
         })
     }
 }
 
 impl RangeState for RangeSm {
     fn gc_threshold(&self) -> Hlc {
-        self.gc_threshold
+        RangeSm::gc_threshold(self)
     }
 
     fn applied_mark(&self) -> Hlc {
@@ -1825,6 +1855,7 @@ impl StateMachine for RangeSm {
                 if self.closed.is_none_or(|(c, _)| c < closed) {
                     self.closed = Some((closed, ctx.index));
                 }
+                self.note_closed_bound(closed, ctx)?;
                 RangeOutput::Applied { ts: ctx.ts }
             }
             Command::SetGcThreshold { ts } => {
@@ -1837,6 +1868,7 @@ impl StateMachine for RangeSm {
                         &[EntryWrite { key: &key, kind: Kind::Put, value: &value }],
                     )?;
                     self.gc_threshold = ts;
+                    self.retire_below_gc(ctx)?;
                 }
                 RangeOutput::Applied { ts: ctx.ts }
             }
@@ -1957,13 +1989,19 @@ impl StateMachine for RangeSm {
         // after it, so a snapshot this replica's leader sends it during an upgrade is the one it
         // reads; it recounts. Cuts exist only once every node reads the cold tier's commands.
         let counts = self.counts.exact() && self.snapshot_counts();
-        if !self.archive.is_empty() || counts {
+        // Derived writes need command format 9 on every node, whose binaries read their section.
+        let embed = !self.derived.is_empty();
+        if !self.archive.is_empty() || counts || embed {
             self.archive.put(&mut e);
         }
         // Exact counts, with the intents not resolved yet, travel (007 FR-039): the replica that
         // restores the snapshot takes them for the state at its index instead of recounting.
         if counts {
             e.u8(SNAPSHOT_COUNTS_V1).bytes(&self.counts.encode_with(Some(self.intents)));
+        }
+        if embed {
+            e.u8(SNAPSHOT_DERIVED_V1);
+            self.derived.put(&mut e);
         }
         e.finish()
     }
@@ -1983,6 +2021,7 @@ impl StateMachine for RangeSm {
             next_local,
             archive,
             counts,
+            embed,
         } = self
             .decode_snapshot(snap)
             .map_err(|e| RestoreError(format!("range {}: {e}", self.range.0)))?;
@@ -1993,10 +2032,18 @@ impl StateMachine for RangeSm {
                 self.range.0
             )));
         }
+        // The versions waiting for their derived writes and the embedding marks are those of the
+        // snapshot's index (026 FR-068, FR-069), not what this replica waited for before: the
+        // snapshot carries them. One that carries none comes from a range without derived
+        // writes, whose local keys hold none either.
+        self.derived.reload(embed.unwrap_or_default());
         // A snapshot may bring records: the reaper reads the range again (H-040).
         self.txn_mark = applied;
         self.applied = applied;
         self.last_write = last_write;
+        // The threshold only goes up along the log: the LSM's, if higher, is that of entries past
+        // the snapshot whose retirements it already holds.
+        self.held_gc = RangeSm::gc_threshold(self);
         self.gc_threshold = gc;
         self.last_mark = mark;
         self.end = end;

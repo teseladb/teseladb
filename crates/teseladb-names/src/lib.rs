@@ -186,6 +186,13 @@ pub const HELP_GET_PARAMETER: &str = "get administrative option(s)\nexample:\n{ 
 pub const HELP_LIST_SEARCH_INDEXES: &str =
     "Command to list search indexes. Only supported with Atlas.";
 
+/// The command that measures the recall of a vector index (026 FR-098), an extension.
+pub const SEARCH_INDEX_RECALL: &str = "searchIndexRecall";
+
+/// The `listCommands` help of [`SEARCH_INDEX_RECALL`].
+pub const HELP_SEARCH_INDEX_RECALL: &str =
+    "Command to measure the recall of a vector search index against its exact search.";
+
 /// The `listCommands` help of `mapReduce`.
 pub const HELP_MAP_REDUCE: &str =
     "Runs the mapReduce command. See http://dochub.mongodb.org/core/mapreduce for details.";
@@ -407,6 +414,8 @@ pub const ALL: &[(&str, &str)] = &[
     ("HELP_GET_CLUSTER_PARAMETER", HELP_GET_CLUSTER_PARAMETER),
     ("HELP_GET_PARAMETER", HELP_GET_PARAMETER),
     ("HELP_LIST_SEARCH_INDEXES", HELP_LIST_SEARCH_INDEXES),
+    ("SEARCH_INDEX_RECALL", SEARCH_INDEX_RECALL),
+    ("HELP_SEARCH_INDEX_RECALL", HELP_SEARCH_INDEX_RECALL),
     ("HELP_MAP_REDUCE", HELP_MAP_REDUCE),
     ("HELP_PROFILE", HELP_PROFILE),
     ("HELP_REPL_SET_FREEZE", HELP_REPL_SET_FREEZE),

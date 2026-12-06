@@ -8,6 +8,12 @@ use std::collections::BTreeMap;
 
 use teseladb_types::{Nanos, Rng};
 
+/// The time an answer of the simulated embedding provider takes to come back (026 T200): uniform
+/// up to `max_ms`, so two requests answer in either order.
+pub fn provider_delay(rng: &mut Rng, max_ms: u64) -> Nanos {
+    Nanos::from_millis(rng.range(0, max_ms.max(1)))
+}
+
 /// Network parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NetParams {

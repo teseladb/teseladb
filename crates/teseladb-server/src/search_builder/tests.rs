@@ -110,6 +110,7 @@ fn field(dimensions: Option<i64>) -> AutoEmbedField {
         similarity: None,
         quantization: None,
         chunking: None,
+        graph: Default::default(),
     }
 }
 

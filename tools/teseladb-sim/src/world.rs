@@ -445,7 +445,7 @@ fn lsm_error(e: LsmError) -> StorageError {
 /// The state machine of a new group of `kind` on core `c`: a range goes over the core's LSM, which
 /// opens here the first time.
 fn make_sm(
-    registry: &Registry,
+    (registry, embed): (&Registry, Option<&Rc<dyn teseladb_range::sm::EmbedCatalog>>),
     range_lsm: Option<&LsmConfig>,
     c: &mut SimCore,
     desc: &GroupDesc,
@@ -460,8 +460,12 @@ fn make_sm(
         c.lsm = Some(Rc::new(RefCell::new(lsm)));
     }
     let lsm = c.lsm.clone().expect("open");
-    let sm = RangeSm::open(desc.group, start.to_vec(), end.to_vec(), lsm, &mut c.disk);
-    sm.map(NodeSm::Range).map_err(lsm_error)
+    let mut sm = RangeSm::open(desc.group, start.to_vec(), end.to_vec(), lsm, &mut c.disk)
+        .map_err(lsm_error)?;
+    if let Some(catalog) = embed {
+        sm.set_embed_catalog(catalog.clone());
+    }
+    Ok(NodeSm::Range(sm))
 }
 
 /// The world.
@@ -506,6 +510,16 @@ pub struct World {
     pub edge_cut_at: Option<(u32, Nanos)>,
     /// Snapshots `(node, core, group, index)` waiting for their data (005 FR-012).
     pub snapshot_waits: Vec<(u32, u16, GroupId, u64)>,
+    /// The catalog of the search indexes with derived writes every range opens with (026
+    /// FR-065), in a workload that has them.
+    pub embed_catalog: Option<Rc<dyn teseladb_range::sm::EmbedCatalog>>,
+    /// The search indexes of that catalog, whose derived writes a range's snapshot carries.
+    pub embed_indexes: Vec<u64>,
+    /// How the simulated embedding provider of level 3 fails under the run's plan (026 T200).
+    pub provider_faults: crate::faults::ProviderFaults,
+    /// How the simulated inference threads of level 2 are slow and fail under the run's plan (026
+    /// T330).
+    pub inference_faults: crate::faults::InferenceFaults,
     /// The pending `Bootstrap` of Group 0: node, core and operation.
     bootstrap_op: Option<(u32, u16, OpId)>,
     /// No more `Bootstrap` proposals: the cluster already existed (the final check).
@@ -646,6 +660,10 @@ impl World {
             edge_cut: None,
             edge_cut_at: None,
             snapshot_waits: Vec::new(),
+            embed_catalog: None,
+            embed_indexes: Vec::new(),
+            provider_faults: crate::faults::ProviderFaults::NONE,
+            inference_faults: crate::faults::InferenceFaults::NONE,
             bootstrap_op: None,
             bootstrap_closed: false,
             events: Vec::new(),
@@ -797,8 +815,9 @@ impl World {
             if c.cluster.is_none() {
                 continue;
             }
-            let sm = make_sm(&self.registry, self.range_lsm.as_ref(), c, &desc, kind)
-                .expect("a new LSM opens");
+            let owners = (&self.registry, self.embed_catalog.as_ref());
+            let sm =
+                make_sm(owners, self.range_lsm.as_ref(), c, &desc, kind).expect("a new LSM opens");
             let cluster = c.cluster.as_mut().expect("checked");
             cluster.create_group(desc.clone(), sm).expect("a new group");
             self.settle(node, core);
@@ -910,7 +929,8 @@ impl World {
                     .iter()
                     .filter(|(d, _)| (d.group.0 % u64::from(cores)) as u16 == i as u16)
                 {
-                    let sm = make_sm(&self.registry, self.range_lsm.as_ref(), c, desc, *kind)?;
+                    let owners = (&self.registry, self.embed_catalog.as_ref());
+                    let sm = make_sm(owners, self.range_lsm.as_ref(), c, desc, *kind)?;
                     core.create_group(desc.clone(), sm).expect("each group once");
                 }
                 c.cluster = Some(Box::new(core));

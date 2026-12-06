@@ -420,7 +420,13 @@ impl<'a, 'w> Encoder<'a, 'w> {
             ));
         }
         let vectors = TokenVectors { values, tokens, width };
-        for (row, &t) in batch.texts.iter().enumerate() {
+        for row in 0..batch.texts.len() {
+            #[cfg(not(teseladb_bug = "embed_inference_other_text"))]
+            let t = batch.texts[row];
+            // Faulty variant (026 T330): each row's vector goes to the next text of the batch, so the
+            // thread answers a text with another document's vector.
+            #[cfg(teseladb_bug = "embed_inference_other_text")]
+            let t = batch.texts[(row + 1) % batch.texts.len()];
             let length = batch.ids[row].len();
             let embedding = if kind == Kind::Sparse {
                 let mut terms = Vec::new();

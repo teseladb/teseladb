@@ -3,6 +3,7 @@
 pub mod changestream_delivery;
 pub mod doc_counts;
 pub mod durability;
+pub mod embed;
 pub mod index_consistency;
 pub mod linearizable;
 pub mod liveness;

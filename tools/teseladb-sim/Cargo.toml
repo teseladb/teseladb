@@ -32,6 +32,10 @@ teseladb-changestream = { path = "../../crates/teseladb-changestream" }
 teseladb-txn = { path = "../../crates/teseladb-txn" }
 teseladb-wire = { path = "../../crates/teseladb-wire" }
 teseladb-search = { path = "../../crates/teseladb-search" }
+teseladb-embed = { path = "../../crates/teseladb-embed" }
+teseladb-infer = { path = "../../crates/teseladb-infer" }
+teseladb-infer-ops = { path = "../../crates/teseladb-infer-ops" }
+teseladb-names = { workspace = true }
 teseladb-hlc = { path = "../../crates/teseladb-hlc" }
 teseladb-objstore = { path = "../../crates/teseladb-objstore" }
 teseladb-columns = { path = "../../crates/teseladb-columns" }

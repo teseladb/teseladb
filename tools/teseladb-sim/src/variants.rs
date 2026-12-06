@@ -85,6 +85,36 @@ variants!(
     // the transaction never began and leaves that record aborted; the transaction itself goes on
     // and commits, and `txn_recovery` finds the recovery that answered «not committed».
     ("decision_not_durable", "txn_recovery", Default, 1000),
+    // The chunker closes each window one token short (026 T139): the embedding leader of `embed`
+    // cuts its documents elsewhere than the oracle, which chunks on its own, and a replica keeps
+    // passages with other offsets (`embed`).
+    ("embed_chunker_cuts_elsewhere", "embed", Default, 1000),
+    // A copy waits as any version and, once the embedding mark and the GC threshold pass it,
+    // retires the derived writes of its origin (026 T201): `embed`, whose writers repeat texts and
+    // whose ranges keep a short history, finds a copy a read at the threshold sees without vectors.
+    ("embed_gc_retires_before_copy", "embed", Default, 1000),
+    // An inference thread gives each row of a batch's output to the next text of the batch (026
+    // T330): the graph index of `embed`, whose jobs carry the passages of several documents, finds a
+    // replica whose version holds another text's vector.
+    ("embed_inference_other_text", "embed", Default, 1000),
+    // A derived write lands on another version of its document than its order's (026 T201):
+    // `embed` finds a replica whose version holds another text's passages.
+    ("embed_order_to_other_version", "embed", Default, 1000),
+    // A copy of a model counts whatever its version (026 T114): the node of `embed` that holds
+    // another version of the indexes' model leads ranges and embeds with it, and a replica keeps
+    // vectors other than the oracle's (`embed`).
+    ("embed_other_model_version", "embed", Default, 1000),
+    // A replaced version stops waiting for its derived write once its successor's applies (026
+    // T201): `embed` finds a version the embedding mark passed without its derived write.
+    ("embed_replaced_version_loses_write", "embed", Default, 1000),
+    // A search with text answers without waiting for the vectors of the versions at its mark (026
+    // T114): `embed` finds an answer that ranks a document by the vectors of an older version
+    // (seed 3, measured 06-12-2026 on lane/e026-ge once searches no longer starved).
+    ("embed_search_without_wait", "embed", Default, 1000),
+    // The first derived write applied after a change of leader takes its version off the
+    // waiting list without storing it (026 T201): `embed` finds a version the embedding mark
+    // passed without its derived write.
+    ("embed_vector_lost_after_leader_change", "embed", Default, 1000),
     // A cursor whose resolved mark ignores the pending intents (014 T020): a transaction commits
     // at its intents' mark below what the cursor read past, and `changestream` never emits it
     // (seed 6). Since a search reads up to its own mark (011 FR-010), the `search` workload finds

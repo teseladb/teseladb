@@ -21,6 +21,21 @@ use super::{PassageVector, Slots, VectorIndexer};
 use crate::embed_source::text_of;
 use crate::query::search::value_at;
 
+/// Whether an index whose oldest version still waiting for its vectors is `oldest_waiting` holds
+/// every vector a search at `target` reads (026 FR-042): no version at or below the mark waits.
+#[must_use]
+pub fn embedded_reached(oldest_waiting: Option<Hlc>, target: Hlc) -> bool {
+    // Faulty variant (026 T114): the search answers with the vectors its segments hold, and the
+    // simulator's `embed` workload finds an answer without the vectors of a version at its mark.
+    #[cfg(teseladb_bug = "embed_search_without_wait")]
+    return {
+        let _ = (oldest_waiting, target);
+        true
+    };
+    #[cfg(not(teseladb_bug = "embed_search_without_wait"))]
+    oldest_waiting.is_none_or(|v| v > target)
+}
+
 /// What the derived writes give a version.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DerivedContent {

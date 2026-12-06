@@ -101,6 +101,7 @@ pub mod router_info;
 pub mod search_indexes;
 pub mod search_ops;
 pub mod search_read_at;
+pub mod search_recall;
 pub mod server_params;
 pub mod session;
 pub mod shard_key_analysis;
@@ -1812,7 +1813,7 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
 }
 
 /// The commands of this module.
-const NAMES: [&str; 129] = [
+const NAMES: [&str; 130] = [
     maintenance::ARCHIVE_ROTATE_KEY,
     sql::SQL,
     sql_schema::SQL_SET_SCHEMA,
@@ -1916,6 +1917,7 @@ const NAMES: [&str; 129] = [
     search_indexes::LIST_SEARCH_INDEXES,
     search_indexes::UPDATE_SEARCH_INDEX,
     search_indexes::DROP_SEARCH_INDEX,
+    search_recall::SEARCH_INDEX_RECALL,
     catalog::DROP_DATABASE,
     session::END_SESSIONS,
     session::REFRESH_SESSIONS,
@@ -2368,6 +2370,7 @@ fn dispatch<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comma
         search_indexes::LIST_SEARCH_INDEXES => search_indexes::list(ctx),
         search_indexes::UPDATE_SEARCH_INDEX => search_indexes::update(ctx),
         search_indexes::DROP_SEARCH_INDEX => search_indexes::drop(ctx),
+        search_recall::SEARCH_INDEX_RECALL => search_recall::recall(ctx),
         catalog::DROP_DATABASE => catalog::drop_database(ctx),
         session::END_SESSIONS => session::end_sessions(ctx),
         session::REFRESH_SESSIONS => session::refresh_sessions(ctx),
