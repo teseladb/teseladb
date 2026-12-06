@@ -11,7 +11,8 @@
 //! 5. Infers the types and shapes of every value, a declared shape the inference contradicts replaced with a warning
 //!    ([`super::graph_edit::infer_types`]).
 //! 6. Keeps the output the descriptor reads and applies the optimization pipeline of the executor's crate, then infers
-//!    again.
+//!    again; a node the optimizers fuse into an operator of the original's own domain brings the import of that
+//!    domain into the model.
 //! 7. With `--quantize dynamic`, quantizes, refusing an opset of 9 or older, and infers again: the values the
 //!    quantization adds come without a type.
 //! 8. Checks the inputs and the output against the kind of output and the limits, and works out the set of operators
@@ -28,7 +29,7 @@
 use teseladb_infer::exec::KernelRegistry;
 use teseladb_infer::model::check::GraphLimits;
 use teseladb_infer::model::section::write_section;
-use teseladb_infer::model::{self, Model, Node, lift_constants};
+use teseladb_infer::model::{self, Graph, Model, Node, Opset, lift_constants};
 use teseladb_infer::onnx::{self, ExternalFiles, Limits};
 use teseladb_infer::optimize::pipeline::{PipelineOptions, optimize};
 use teseladb_infer::plan::memory_bound::memory_bound;
@@ -150,6 +151,7 @@ pub fn import_onnx<'a>(
     let mut model = keep_output(&typed, &iface.output);
     optimize(&mut model.graph, &mut weights, &PipelineOptions::default(), registry)
         .map_err(ImportError::Optimize)?;
+    import_fused_domain(&mut model);
     let (mut model, found) = infer_types(&model, &weights).map_err(ImportError::Inference)?;
     warnings.extend(found);
     steps.push(Step::Optimize);
@@ -221,6 +223,21 @@ pub fn import_onnx<'a>(
     let mut sha256 = [0u8; DIGEST_LEN];
     sha256.copy_from_slice(&file[file.len() - DIGEST_LEN..]);
     Ok(Imported { file, sha256, memory_bytes, warnings, steps })
+}
+
+/// Whether a node of `graph` or of its subgraphs is of `domain`.
+fn uses_domain(graph: &Graph, domain: &str) -> bool {
+    graph.nodes.iter().any(|n| n.domain == domain || n.subgraphs().any(|g| uses_domain(g, domain)))
+}
+
+/// The optimizers fuse nodes into operators of the original's own domain, as the original does on a graph that
+/// imports every domain it knows; the model imports that domain, at its opset, when a node of it is there, so that the
+/// load check and the node take the fused nodes (the quantization does the same for its own nodes).
+fn import_fused_domain(model: &mut Model) {
+    let contrib = teseladb_names::ONNX_DOMAIN_CONTRIB;
+    if !model.opsets.iter().any(|o| o.domain == contrib) && uses_domain(&model.graph, contrib) {
+        model.opsets.push(Opset { domain: contrib.to_string(), version: onnx::CONTRIB_OPSET });
+    }
 }
 
 /// A sparse model comes with its query weight table, and the options of a sparse model come with no other kind.

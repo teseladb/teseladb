@@ -545,6 +545,23 @@ pub(crate) fn options_with_pooling(kind: Kind, pooling: Pooling) -> ImportOption
     ImportOptions { pooling, ..options(kind) }
 }
 
+/// A product by a scalar after a matrix product is fused into an operator of the original's own domain, as the
+/// original's optimizer does on the attention of an exported transformer (the importer's test list, 026 T306): the file
+/// imports that domain, so the load check and the node take the fused node. Without the quantization, whose step adds
+/// the domain for its own nodes, the file used to import only the standard domain and failed its load check.
+#[test]
+fn a_node_fused_into_the_original_domain_brings_its_domain_into_the_file() {
+    let mut g = embedding_graph();
+    g.nodes[4] = node("MatMul", "", "mm", &["masked", "square"], &["product"], &[]);
+    g.nodes.push(node("Mul", "", "scale", &["product", "half"], &["last_hidden_state"], &[]));
+    g.initializers.push(floats("half", &[], &[0.5]));
+    let imported = run(&model_of(&g), &options(Kind::Embedding)).unwrap();
+    let (model, _) = read_back(&ModelFile::parse(&imported.file).unwrap());
+    let contrib = teseladb_names::ONNX_DOMAIN_CONTRIB;
+    assert!(model.graph.nodes.iter().any(|n| n.domain == contrib), "{:?}", model.graph.nodes);
+    assert!(model.opsets.iter().any(|o| o.domain == contrib), "{:?}", model.opsets);
+}
+
 #[test]
 fn keeps_only_the_output_the_descriptor_reads() {
     let mut g = embedding_graph();

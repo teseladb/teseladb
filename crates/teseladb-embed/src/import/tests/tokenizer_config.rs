@@ -158,6 +158,30 @@ fn takes_the_padding_token_from_the_padding_or_the_added_tokens() {
     );
 }
 
+/// The truncation and the padding written by the original's runtime before it had a direction (the file of the
+/// importer's test list's embedding model, 026 T306): the original reads them as on the right, its default.
+#[test]
+fn reads_a_truncation_and_a_padding_without_a_direction_as_on_the_right() {
+    let truncation = r#"{"max_length": 128, "strategy": "LongestFirst", "stride": 0}"#;
+    let padding = r#"{"strategy": {"Fixed": 128}, "pad_to_multiple_of": null, "pad_id": 0,
+        "pad_type_id": 0, "pad_token": "[PAD]"}"#;
+    let t = read(&Parts { truncation, padding, ..Parts::bert() });
+    assert_eq!((t.padding_token(), t.encode("hola mundos", 512)), (0, vec![2, 4, 5, 6, 3]));
+    let left =
+        r#"{"direction": "Left", "max_length": 128, "strategy": "LongestFirst", "stride": 0}"#;
+    refused_naming(&Parts { truncation: left, ..Parts::bert() }, &["truncation direction Left"]);
+}
+
+/// A WordPiece tokenizer whose normalizer or pre-tokenizer is of another type is refused with that type's name
+/// (FR-090; the importer's test list, 026 T306, whose message named only the component).
+#[test]
+fn refuses_a_wordpiece_normalizer_or_pre_tokenizer_of_another_type_with_its_type() {
+    let digits = r#"{"type": "Digits", "individual_digits": true}"#;
+    refused_naming(&Parts { pre_tokenizer: digits, ..Parts::bert() }, &["pre-tokenizer", "Digits"]);
+    let nfkc = r#"{"type": "NFKC"}"#;
+    refused_naming(&Parts { normalizer: nfkc, ..Parts::bert() }, &["normalizer", "NFKC"]);
+}
+
 #[test]
 fn refuses_each_component_it_does_not_run_with_its_name() {
     let base = Parts::bert();
