@@ -48,7 +48,7 @@ const LAST_ROW: i64 = 99;
 const DIGEST: usize = 32;
 
 /// The seed model files, built once per test process.
-fn model_files() -> &'static [Vec<u8>] {
+pub(super) fn model_files() -> &'static [Vec<u8>] {
     static FILES: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
     FILES.get_or_init(|| {
         let mut files: Vec<Vec<u8>> =
@@ -78,7 +78,7 @@ fn model_files() -> &'static [Vec<u8>] {
 
 /// The test embedding graph with its token ids held under its table's rows, so that a tokenizer of any vocabulary
 /// passes the importer's self-test.
-fn any_vocabulary(mut graph: Graph) -> Graph {
+pub(super) fn any_vocabulary(mut graph: Graph) -> Graph {
     graph.nodes[0] = node("Gather", "", "gather", &["table", "ids"], &["rows"], &[]);
     graph.nodes.insert(0, node("Min", "", "clip", &["input_ids", "last_row"], &["ids"], &[]));
     graph.initializers.push(ints("last_row", &[1], &[LAST_ROW]));
@@ -86,7 +86,7 @@ fn any_vocabulary(mut graph: Graph) -> Graph {
 }
 
 /// Writes again the declared length and the SHA-256 of a damaged model file.
-fn reseal(file: &mut [u8]) {
+pub(super) fn reseal(file: &mut [u8]) {
     if file.len() < HEADER_LEN + DIGEST {
         return;
     }

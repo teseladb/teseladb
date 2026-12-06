@@ -20,6 +20,8 @@ teseladb-types.workspace = true
 [dev-dependencies]
 # The loop, the mutations and the allocation bound of the fuzzing targets (026 FR-113).
 teseladb-sqltest = { path = "../teseladb-sqltest" }
+# The graph generator of the executor's fuzzing targets, which run here with the binary's kernels (026 SC-021).
+teseladb-infer = { path = "../teseladb-infer", features = ["fuzz"] }
 
 [lints]
 workspace = true

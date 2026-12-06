@@ -25,7 +25,8 @@ use crate::model::section::read_section_with;
 use crate::model::{Graph, GraphError, Model, Node, Value, ValueType, Weight};
 use crate::onnx::normalize_domain;
 use crate::schema::{
-    OPERATOR_SET_VERSION, OpSchema, SchemaError, domain_range, min_operator_set, resolve,
+    FormalOption, OPERATOR_SET_VERSION, OpSchema, SchemaError, domain_range, min_operator_set,
+    resolve,
 };
 use crate::shape::{InferenceError, infer_model};
 use crate::tensor::{DataType, Dim};
@@ -51,6 +52,14 @@ pub struct ModelInterface<'a> {
 pub enum LoadError {
     /// The section or the structure of its graph.
     Graph(GraphError),
+    /// A node with an absent input in the variadic list of its operator, which no kernel reads: the original's checker
+    /// lets it through and its kernels then read a null input.
+    AbsentVariadicInput {
+        /// The node.
+        node: String,
+        /// The position of the absent input.
+        index: usize,
+    },
     /// A weight whose bytes are not those its type and dimensions take.
     WeightLength {
         /// The tensor's index in the table.
@@ -172,6 +181,10 @@ impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LoadError::Graph(e) => write!(f, "{e}"),
+            LoadError::AbsentVariadicInput { node, index } => write!(
+                f,
+                "node '{node}': input {index} is absent from the list of inputs of its operator"
+            ),
             LoadError::WeightLength { index, expected: Some(expected), actual } => write!(
                 f,
                 "tensor {index} of the table has {actual} bytes where its type and dimensions take {expected}"
@@ -313,12 +326,30 @@ fn check_nodes(model: &Model, graph: &Graph) -> Result<(), LoadError> {
         let schema_error = |error| LoadError::Schema { node: node.label().to_string(), error };
         let schema = resolve(node).map_err(schema_error)?.schema;
         schema.verify(node).map_err(schema_error)?;
+        check_variadic_inputs(node, schema)?;
         check_value_types(graph, node, schema)?;
         for sub in node.subgraphs() {
             check_nodes(model, sub)?;
         }
     }
     Ok(())
+}
+
+/// Refuses a node with an absent input among those of its operator's variadic formal input (026 FR-113): the
+/// original's checker stops at the variadic list and lets an absent input through, and the kernels read every input
+/// of the list.
+fn check_variadic_inputs(node: &Node, schema: &OpSchema) -> Result<(), LoadError> {
+    let Some(variadic) = schema.inputs.iter().position(|p| p.option == FormalOption::Variadic)
+    else {
+        return Ok(());
+    };
+    match node.inputs.iter().skip(variadic).position(Option::is_none) {
+        Some(offset) => Err(LoadError::AbsentVariadicInput {
+            node: node.label().to_string(),
+            index: variadic + offset,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// The types the file keeps for a node's values against its formal parameters, as the original's graph resolution

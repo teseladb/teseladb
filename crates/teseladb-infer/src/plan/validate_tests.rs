@@ -126,6 +126,25 @@ fn a_node_with_another_number_of_inputs_than_its_schema_is_refused() {
     names(&e, "input size 3");
 }
 
+/// Found by the fuzzing of the executor (026 T332): a node of a variadic operator with an absent input passed the load
+/// check, and every run of the model then failed in the kernel, which reads each input of the list.
+#[test]
+fn a_node_with_an_absent_input_in_its_variadic_list_is_refused() {
+    for absent in [1, 2] {
+        let mut m = model();
+        let product = &mut m.graph.nodes[2];
+        product.op_type = "Min".into();
+        product.inputs = vec![Some(IDS_F), Some(MASK_F), Some(IDS_F)];
+        product.inputs[absent] = None;
+        let e = refused(&m);
+        assert!(
+            matches!(&e, LoadError::AbsentVariadicInput { node, index } if node == "product" && *index == absent),
+            "{e:?}"
+        );
+        names(&e, &format!("input {absent}"));
+    }
+}
+
 #[test]
 fn a_node_reading_a_type_its_schema_does_not_allow_is_refused() {
     let mut m = model();

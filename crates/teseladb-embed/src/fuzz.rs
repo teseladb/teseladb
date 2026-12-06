@@ -13,6 +13,7 @@
 
 mod chunk;
 mod derived;
+mod graph;
 mod provider;
 mod texts;
 mod tokenizer;
