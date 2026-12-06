@@ -320,6 +320,22 @@ fn data_size_malformed_int64_initializers_rejected() {
     }
 }
 
+// TensorProtoDataSizeShapeValidationTest.UnpackInitializerDataRejectsInlineRawDataShapeMismatch
+#[test]
+fn data_size_inline_raw_data_shape_mismatch_rejected() {
+    let file = tensor_with("inline_raw_mismatch", FLOAT, &[2], |t| {
+        t.bytes(9, &1.0f32.to_le_bytes());
+    });
+    assert_eq!(
+        read_initializer(&file, &NoExternalFiles),
+        Err(OnnxError::TensorDataMismatch {
+            tensor: "inline_raw_mismatch".into(),
+            expected: 8,
+            actual: 4
+        })
+    );
+}
+
 #[test]
 fn data_size_embedded_tensor_over_2_gib_rejected() {
     let file = tensor_with("too_large", FLOAT, &[536_870_913], |_| {});
