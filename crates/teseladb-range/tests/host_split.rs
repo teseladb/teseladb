@@ -273,6 +273,40 @@ fn a_table_that_cannot_be_read_drops_the_split_until_it_is_asked_again() {
     assert!(node.host.split(G, AT, NEW));
 }
 
+/// A cut its log refuses because it holds as many proposals as it takes (`Overloaded`) waits for room and is
+/// proposed again, without dropping the job: a dropped job let the writes past the cut take their latches again and
+/// the next ask drained, read the table and counted the right half again, so under load a range refused its cut 15
+/// times and every write past it gave up after 30 s (026 T192, csharp driver, range 437).
+#[test]
+fn a_cut_its_log_refuses_as_overloaded_is_proposed_again_once_the_log_has_room() {
+    let lsm = LsmConfig { dir: "core-00/lsm".into(), ..LsmConfig::default() };
+    let mut c = Cluster::new(lsm, 2);
+    let l = c.elect();
+    // The followers' disks stop: the leader's two proposals stay in flight and fill its log.
+    for o in c.others(l) {
+        c.slow.insert(o);
+    }
+    let first = write_on(&mut c, l, G, b"\x01b", 1, 1);
+    let second = write_on(&mut c, l, G, b"\x01c", 2, 2);
+    assert!(c.nodes.get_mut(&l).unwrap().host.split(G, AT, NEW));
+    c.ticks_following(20);
+    let node = c.nodes.get_mut(&l).unwrap();
+    assert_eq!(node.host.take_split_drops(), Vec::new(), "the job stays while the log is full");
+    assert_eq!(node.host.split_phase(G), Some("proposing"));
+    // A write past the cut still waits for it.
+    let past = write_on(&mut c, l, G, b"\x01r", 3, 3);
+    c.slow.clear();
+    c.ticks_following(100);
+    mutated_ts(c.reply(l, first));
+    mutated_ts(c.reply(l, second));
+    assert_eq!(c.reply(l, past), Some(Err(RangeError::OutOfRange)));
+    let done = c.nodes.get_mut(&l).unwrap().host.take_splits();
+    assert_eq!(done, [SplitDone { g: G, at: AT.to_vec(), new_range: NEW }]);
+    for node in c.nodes.values() {
+        assert_eq!(node.core.state_machine(G).and_then(RangeState::end), Some(AT));
+    }
+}
+
 #[test]
 fn a_new_leader_refuses_the_keys_a_cut_it_applied_gave_away_before_its_host_followed_it() {
     let mut c = Cluster::standard();

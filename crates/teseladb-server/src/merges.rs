@@ -411,8 +411,14 @@ impl Merges {
         if self.off || busy || !replicas.vacant(d) {
             return;
         }
-        let Some((paired, target)) =
-            replicas.left_neighbour(d).map(|(l, core)| (l.replicas == d.replicas, core))
+        // A left neighbour vacant too goes to its own left neighbour first: moved at once, each of a
+        // row of vacant ranges on alternate cores followed a neighbour that moved away meanwhile,
+        // back and forth (026 T192: range 549 went from core 1 to 0 and back within 20 s, and
+        // the exports of those moves waited up to 17 s behind each other).
+        let Some((paired, target)) = replicas
+            .left_neighbour(d)
+            .filter(|(l, _)| !replicas.vacant(l))
+            .map(|(l, core)| (l.replicas == d.replicas, core))
         else {
             return;
         };
@@ -525,6 +531,10 @@ impl Merges {
                 .is_none_or(|sm| lsm.borrow().flushed_index(right) >= sm.last_write());
             if !durable {
                 continue;
+            }
+            // What the barriers of the commands that wrote in it check their entries against.
+            if let Some((applied, runs)) = core.applied_terms(right) {
+                replicas.note_merged(right, crate::hosting::MergedAway { applied, runs });
             }
             let removed = core.remove_group(right).is_ok();
             let was_open = replicas.retire(right);

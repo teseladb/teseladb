@@ -315,11 +315,18 @@ fn unassign(dir: &Dir) {
 
 #[cfg(target_os = "linux")]
 fn a_node_that_stopped_before_its_identifier_joins_again_and_never_founds() {
-    let (d1, d2) = (Dir::new("unassigned-1"), Dir::new("unassigned-2"));
+    let (d1, d2, d3) =
+        (Dir::new("unassigned-1"), Dir::new("unassigned-2"), Dir::new("unassigned-3"));
     let n1 = spawn(&d1, Some(1), Vec::new()).unwrap();
     ready(&n1);
     let seeds = vec![n1.peer_addr().to_string()];
     let n2 = spawn(&d2, None, seeds.clone()).unwrap();
+    // A node that ran is promoted once its start is recorded: with node 2 a voter of two, its stop
+    // took Group 0's majority and no join could be taken (the node waited for its join past the
+    // parent's wait). Three voters keep a majority without node 2, as a cluster that takes joins has.
+    let n3 = spawn(&d3, None, seeds.clone()).unwrap();
+    let ids = [NodeId(1), NodeId(2), NodeId(3)];
+    assert_eq!(wait_view(&n1, |v| v.voters == ids).voters, ids);
     let addr2 = n2.peer_addr();
     n2.stop();
     unassign(&d2);
@@ -331,6 +338,7 @@ fn a_node_that_stopped_before_its_identifier_joins_again_and_never_founds() {
     assert_eq!((n2.node_id(), n2.cluster_id()), (NodeId(2), n1.cluster_id()));
     ready(&n2);
     n2.stop();
+    n3.stop();
     n1.stop();
 }
 

@@ -613,12 +613,10 @@ impl NodeLogic {
             KillScope::All | KillScope::Sessions(_) => None,
         };
         let body = Request::KillSessions(scope).encode();
-        let others: Vec<NodeId> = self
-            .peers
-            .keys()
-            .copied()
-            .filter(|n| *n != me && only.is_none_or(|o| o == *n))
-            .collect();
+        // A removed node holds no sessions and may answer nothing: as `currentOp`, the kill goes
+        // to the nodes Group 0 has not removed.
+        let others: Vec<NodeId> =
+            self.live_others(me).into_iter().filter(|n| only.is_none_or(|o| o == *n)).collect();
         let ops = others
             .into_iter()
             .map(|to| self.core.forward(to, Bytes::from_vec(body.clone()), self.now))
@@ -626,18 +624,24 @@ impl NodeLogic {
         self.kills.start(ops, reply);
     }
 
-    /// Asks every other node for its operations in progress (010 FR-016).
-    fn current_ops(&mut self, reply: AnswersSender) {
-        let me = self.me.as_ref().map_or(NodeId(0), |(id, _)| *id);
-        let body = Request::CurrentOps.encode();
-        let others: Vec<NodeId> = self.group0().map_or_else(Vec::new, |sm| {
+    /// The nodes of Group 0 other than `me` that it has not removed: those a question or a kill
+    /// for every node goes to.
+    fn live_others(&self, me: NodeId) -> Vec<NodeId> {
+        self.group0().map_or_else(Vec::new, |sm| {
             sm.nodes
                 .values()
                 .filter(|n| n.id != me && n.state != NodeState::Removed)
                 .map(|n| n.id)
                 .collect()
-        });
-        let ops = others
+        })
+    }
+
+    /// Asks every other node for its operations in progress (010 FR-016).
+    fn current_ops(&mut self, reply: AnswersSender) {
+        let me = self.me.as_ref().map_or(NodeId(0), |(id, _)| *id);
+        let body = Request::CurrentOps.encode();
+        let ops = self
+            .live_others(me)
             .into_iter()
             .map(|to| self.core.forward(to, Bytes::from_vec(body.clone()), self.now))
             .collect();
@@ -669,15 +673,9 @@ impl NodeLogic {
         reply: KillSender,
     ) {
         let me = self.me.as_ref().map_or(NodeId(0), |(id, _)| *id);
-        let others: Vec<NodeId> = self.group0().map_or_else(Vec::new, |sm| {
-            sm.nodes
-                .values()
-                .filter(|n| n.id != me && n.state != NodeState::Removed)
-                .map(|n| n.id)
-                .collect()
-        });
         let body = Request::Gate(want).encode();
-        let ops = others
+        let ops = self
+            .live_others(me)
             .into_iter()
             .map(|to| self.core.forward(to, Bytes::from_vec(body.clone()), self.now))
             .collect();
@@ -1711,7 +1709,17 @@ impl NodeLogic {
                 let refused = teseladb_meta::group0::Group0Error::NotEveryNodeRunsIt;
                 let _ = reply.send(CatalogAnswer::Refused(refused));
             }
-            CatalogReq::Write(cmd) => self.catalog_change(CatalogOps::payload(cmd), reply),
+            // A change of a collection's options (its validator, its limits) answers once every
+            // node applied it, as a change of the indexes (009 FR-006): the drivers send the next
+            // write to any node, and one whose copy was behind wrote without the new validator
+            // (the PHP driver's `findOneAndUpdate-errorResponse`, 007 FR-001).
+            CatalogReq::Write(cmd) => {
+                let fence = matches!(cmd, teseladb_meta::catalog::CatalogCommand::Modify { .. });
+                self.catalog_change(CatalogOps::payload(cmd), reply);
+                if fence {
+                    self.catalog.fence_last();
+                }
+            }
             // A change every node proposes with the same request (025 FR-019): applied once, under the same rule
             // for the nodes of an earlier version.
             CatalogReq::WriteOnce { cmd, .. }
@@ -4727,6 +4735,47 @@ mod tests {
         let all = [NodeId(1), NodeId(2), NodeId(3)];
         c.run_until(|c| (1..=3).all(|i| c.logic(i).view().voters == all));
         c
+    }
+
+    /// A kill of the sessions goes to the nodes Group 0 has not removed, as `currentOp` does: a
+    /// removed node that no longer answers does not hold the kill until its forward times out.
+    #[test]
+    fn a_kill_of_the_sessions_skips_the_removed_nodes() {
+        let mut c = three_voters();
+        c.logic(1).send_group0(Group0Command::SetNodeState {
+            node: NodeId(3),
+            state: NodeState::Removed,
+        });
+        let removed = |c: &mut Cluster| {
+            c.logic(1)
+                .group0()
+                .and_then(|sm| sm.nodes.get(&NodeId(3)))
+                .is_some_and(|n| n.state == NodeState::Removed)
+        };
+        c.run_until(removed);
+        // Node 1 knows every node of Group 0 as a peer, as a node of several cores does, and the
+        // removed node is gone.
+        let peers = c.logic(1).group0().map(|sm| {
+            sm.nodes
+                .values()
+                .map(|n| (n.id, String::from_utf8_lossy(&n.addrs.peer_addr).into_owned()))
+                .collect()
+        });
+        c.logic(1).peers = peers.expect("Group 0");
+        c.cut.insert(NodeId(3));
+        let (tx, rx) = channel();
+        let now = c.now;
+        c.logic(1).on_message(NodeMsg::KillSessions(KillScope::All, tx), now);
+        // Well inside the 5 s a forward to a node that does not answer waits.
+        let mut all = None;
+        for _ in 0..20 {
+            all = rx.try_recv().ok();
+            if all.is_some() {
+                break;
+            }
+            c.step();
+        }
+        assert_eq!(all, Some(true), "every node not removed answered at once");
     }
 
     #[test]

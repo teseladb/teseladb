@@ -96,6 +96,18 @@ impl RangeHost {
                     return true;
                 }
                 Held::No => {
+                    let why = format!(
+                        "entry {}:{}, leader term {}, last {}, applied {}, snapshot {:?}, term \
+                         there {:?}",
+                        e.term,
+                        e.index,
+                        l.term,
+                        st.last_index,
+                        st.applied,
+                        core.snapshot_index(b.g),
+                        core.durable_term(b.g, e.index),
+                    );
+                    self.lost_entries.push((b.g, why));
                     self.reply(id, Err(RangeError::EntryLost));
                     return true;
                 }
@@ -108,6 +120,12 @@ impl RangeHost {
         }
         self.reply(id, Ok(Reply::Barrier));
         true
+    }
+
+    /// The barriers failed with `EntryLost` since the last call: the range and where the entry
+    /// stood against its leader's log, for the node's log.
+    pub fn take_lost_entries(&mut self) -> Vec<(GroupId, String)> {
+        std::mem::take(&mut self.lost_entries)
     }
 }
 

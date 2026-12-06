@@ -1344,6 +1344,8 @@ impl Node {
                 Ok(Box::new(disk) as Box<dyn Disk>)
             }),
         )?;
+        // From here on what runs on the shards stops if the start fails, before the engine stops.
+        let mut undo = crate::node_undo::StartUndo::new(clock_keeper);
         let backend = teseladb_io::engine::resources::backend_name();
         log.step(&engine_cfg.describe(&backend).to_string(), &[("shards", &engine.shards())]);
         if let Some(why) = &ordinary_pages {
@@ -1366,9 +1368,10 @@ impl Node {
         };
         let (device_logs, mut ports) =
             crate::log_place::start(&engine, &place, cores, log_run, &log_bound)?;
+        undo.device_logs = device_logs;
         crate::clock::wait_past(&clock, log_bound.durable());
-        let recovered: usize = device_logs.iter().map(DeviceLog::recovered_files).sum();
-        log.step("raft log", &[("files", &recovered), ("logs", &device_logs.len())]);
+        let recovered: usize = undo.device_logs.iter().map(DeviceLog::recovered_files).sum();
+        log.step("raft log", &[("files", &recovered), ("logs", &undo.device_logs.len())]);
         if import_logs {
             let mut disk = place.startup_disk()?;
             for port in &mut ports {
@@ -1380,9 +1383,10 @@ impl Node {
         }
         // The outbound clients (LDAP, KMIP, HTTPS) run on it from now on (023 FR-024).
         crate::outbound::install(Arc::new(crate::outbound::NodeRunner(engine.poster())));
+        undo.outbound = true;
         // The OCSP stapler of the clients' certificate, as a task of shard 0 (023 FR-023).
         let certs = cfg.client.as_ref().and_then(|c| c.certificates.clone());
-        let stapling = match (&cfg.ocsp_issuer, certs) {
+        undo.stapling = match (&cfg.ocsp_issuer, certs) {
             (Some(issuer), Some(certs)) => crate::ocsp_staple::start_for(certs, issuer),
             _ => false,
         };
@@ -1507,7 +1511,6 @@ impl Node {
             )));
         }
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut replica_port = None;
         // The fold threads (012 FR-037), with a handle of their own to the node.
         let folds = crate::fold_pool::FoldPool::start(
             &NodeHandle {
@@ -1568,7 +1571,7 @@ impl Node {
         // The built-in models' tables are paged in and locked before any port takes a client, and the copies of the
         // loaded models have their keeper (026 FR-014).
         crate::embed_models::pin_builtin_tables(crate::embed_models::BUILTIN_TABLES);
-        let embed_models = crate::embed_models::spawn(
+        undo.embed_models = crate::embed_models::spawn(
             NodeHandle {
                 node: node_id,
                 senders: senders.iter().map(CoreSender::senders).collect(),
@@ -1614,7 +1617,7 @@ impl Node {
                     state = state.with_keys(slot.clone());
                 }
                 let port_state = Arc::new(NodeClockState::clone(&state).on_replica_set_port());
-                replica_port = Some(crate::replica_port::PortKeeper::spawn(
+                undo.replica_port = Some(crate::replica_port::PortKeeper::spawn(
                     c.clone(),
                     port_state,
                     presence.clone(),
@@ -1885,6 +1888,7 @@ impl Node {
                 }
             }
         };
+        let kept = undo.keep();
         Ok(Node {
             node_id,
             cluster_id: meta.cluster_id,
@@ -1894,13 +1898,13 @@ impl Node {
             senders: senders.iter().map(CoreSender::senders).collect(),
             cores_run: threads,
             client,
-            replica_port,
-            embed_models,
+            replica_port: kept.replica_port,
+            embed_models: kept.embed_models,
             admin,
             http,
             sql,
             flight,
-            clock: clock_keeper,
+            clock: kept.clock,
             routes,
             enroller: cfg.enroller.clone(),
             memory,
@@ -1910,8 +1914,8 @@ impl Node {
             presence,
             roles,
             sessions: Arc::clone(&sessions),
-            device_logs,
-            stapling,
+            device_logs: kept.device_logs,
+            stapling: kept.stapling,
             _lock: lock,
             engine: Some(engine),
         })

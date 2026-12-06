@@ -22,6 +22,7 @@ use super::{RETRY_PAUSE, ServerBackend};
 use crate::data::{DataReply, DataReq};
 use crate::data_wire::{RemoteReply, RemoteReq};
 use crate::logic::NodeMsg;
+use crate::routes::Gone;
 
 /// The entries a command wrote: for each range, the last index of each term.
 #[derive(Debug, Default)]
@@ -43,6 +44,32 @@ enum Failed {
     Range(RangeError),
     /// An answer of another kind.
     Answer,
+}
+
+/// What the barrier of range `g`, gone from the routing table, settles from where it stands on
+/// this node (`gone`): its entries hold if the replica merged away here applied each of them
+/// with its term, since all it applied was committed and on every replica's disk before the
+/// merge; the cause of the doubt otherwise; `None` while a core of the node still holds it, to
+/// look again.
+fn after_merge(gone: &Gone, entries: &[EntryId]) -> Option<Result<(), &'static str>> {
+    match gone {
+        Gone::Merged(kept) if entries.iter().all(|e| kept.holds(e.term, e.index)) => Some(Ok(())),
+        Gone::Merged(_) => Some(Err("the range merged away without an entry")),
+        Gone::Leaving => None,
+        Gone::Unknown => Some(Err("the range left the routing table")),
+    }
+}
+
+/// A line of the node's log saying why the barrier of range `g` over `entries` left them in
+/// doubt (`EntryLost`, 11602): which of its causes fired.
+fn tell_failed(cause: &str, g: GroupId, entries: &[EntryId]) {
+    let entries: Vec<String> = entries.iter().map(|e| format!("{}:{}", e.term, e.index)).collect();
+    crate::ranges::tell_range(
+        crate::log::Level::Warn,
+        "a command's barrier left its writes in doubt",
+        g,
+        &format!(",\"cause\":{cause:?},\"entries\":{entries:?}"),
+    );
 }
 
 /// The write concern a barrier falls back to when the command's asks for more replicas than a
@@ -121,6 +148,10 @@ impl ServerBackend {
         let mut unsatisfiable = false;
         for ((g, entries), first) in asks.into_iter().zip(first) {
             let settled = match first_answer(first) {
+                Some(Err(Failed::Range(RangeError::EntryLost))) => {
+                    tell_failed("the range's leader does not hold an entry", g, &entries);
+                    Err(Failed::Range(RangeError::EntryLost))
+                }
                 Some(settled) => settled,
                 None => self.barrier(g, &entries, wc),
             };
@@ -145,7 +176,21 @@ impl ServerBackend {
         let until = self.until();
         loop {
             let Some(route) = self.h.routes.entry(g) else {
-                return Err(Failed::Range(RangeError::EntryLost));
+                match after_merge(&self.h.routes.gone(g), entries) {
+                    Some(Ok(())) => return Ok(()),
+                    Some(Err(cause)) => {
+                        tell_failed(cause, g, entries);
+                        return Err(Failed::Range(RangeError::EntryLost));
+                    }
+                    None if Instant::now() >= until => {
+                        tell_failed("the range left the routing table", g, entries);
+                        return Err(Failed::Range(RangeError::EntryLost));
+                    }
+                    None => {
+                        wait::sleep(RETRY_PAUSE);
+                        continue;
+                    }
+                }
             };
             let req = RemoteReq::Barrier { entries: entries.to_vec(), wc };
             let core = usize::from(route.core);
@@ -157,10 +202,18 @@ impl ServerBackend {
             };
             if !asks_again(&e) || Instant::now() >= until {
                 // Past the deadline a range that did not answer leaves its entries in doubt.
-                return Err(Failed::Range(match e {
-                    RangeError::OutOfRange => RangeError::EntryLost,
+                let e = match e {
+                    RangeError::OutOfRange => {
+                        tell_failed("no replica of the range answered by the deadline", g, entries);
+                        RangeError::EntryLost
+                    }
+                    RangeError::EntryLost => {
+                        tell_failed("the range's leader does not hold an entry", g, entries);
+                        RangeError::EntryLost
+                    }
                     e => e,
-                }));
+                };
+                return Err(Failed::Range(e));
             }
             wait::sleep(RETRY_PAUSE);
         }
@@ -223,6 +276,24 @@ mod tests {
             assert!(first_answer(Some(Err(again))).is_none());
         }
         assert!(first_answer(None).is_none());
+    }
+
+    /// 005 FR-036: a range merged into another while a command wrote in it took its log with it,
+    /// and the command's barrier failed with 11602 (the drivers' bulk writes with an
+    /// `updateMany`). What its replica here applied, with its terms, settles the barrier.
+    #[test]
+    fn a_barrier_of_a_range_merged_away_holds_the_entries_its_replica_applied() {
+        use crate::hosting::MergedAway;
+        let at = |term, index| EntryId { term, index };
+        // Terms 1 for 1..=4, 3 from 5; applied up to 9.
+        let kept = Gone::Merged(MergedAway { applied: 9, runs: vec![(1, 1), (5, 3)] });
+        assert_eq!(after_merge(&kept, &[at(1, 4), at(3, 9)]), Some(Ok(())));
+        // Past what it applied, or of another term at its index: in doubt.
+        assert!(matches!(after_merge(&kept, &[at(3, 10)]), Some(Err(_))));
+        assert!(matches!(after_merge(&kept, &[at(1, 4), at(2, 5)]), Some(Err(_))));
+        // Its replica here still going: asked again. None here: in doubt.
+        assert_eq!(after_merge(&Gone::Leaving, &[at(1, 1)]), None);
+        assert!(matches!(after_merge(&Gone::Unknown, &[at(1, 1)]), Some(Err(_))));
     }
 
     #[test]

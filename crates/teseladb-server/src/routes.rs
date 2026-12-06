@@ -7,7 +7,7 @@
 //! Each shard reads its own copy of what core 0 published, without a lock, and takes the new one
 //! once core 0 publishes again (023 FR-020, [`Published`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use teseladb_meta::group0::{RangeDesc, ReplicaRole};
@@ -41,6 +41,9 @@ pub struct SharedRoutes {
     /// The replicas of each range with their roles in Group 0's descriptor, from which [`SharedRoutes::learners`]
     /// takes the learners: the leaf fragments of a statement read those of the non-voting nodes (025 FR-081).
     learners: Published<BTreeMap<GroupId, Vec<(NodeId, ReplicaRole)>>>,
+    /// The ranges whose cut Group 0 recorded and this node's copy has not completed: each may already refuse the keys
+    /// past the cut while the table still names it for them ([`SharedRoutes::cut_pending`]).
+    cutting: Published<BTreeSet<GroupId>>,
     /// Which cores of the node hold each range: a range on its way to another core is sent to
     /// the core that holds it (007 FR-011).
     hosting: Hosting,
@@ -140,6 +143,15 @@ impl SharedRoutes {
         t.refresh_ranges(ranges.iter());
         replace(&self.table, Arc::new(t));
         replace(&self.learners, Arc::new(replicas_of(ranges)));
+        let cutting = ranges.iter().filter(|d| d.pending_split.is_some()).map(|d| d.group);
+        replace(&self.cutting, Arc::new(cutting.collect()));
+    }
+
+    /// Whether Group 0, as this node's copy has it, recorded a cut of range `g` it has not completed (007 FR-007): the
+    /// range refuses the keys past the cut as soon as it applies it, before the copy completes the cut and the table
+    /// names the new range, so a refusal of such a range says the table is behind, not that the request is wrong.
+    pub fn cut_pending(&self, g: GroupId) -> bool {
+        read(&self.cutting).contains(&g)
     }
 
     /// The nodes with a learner replica of range `g` (025 FR-081): a non-voting node's permanent one, or a node's
@@ -494,6 +506,27 @@ impl SharedRoutes {
             overlaps && self.hosting.holds_data(e.group)
         })
     }
+
+    /// Where range `g`, gone from the table, stands on this node (005 FR-036): what a replica
+    /// of it here kept when another range absorbed it, or whether a core still holds it.
+    pub fn gone(&self, g: GroupId) -> Gone {
+        match self.hosting.merged_away(g) {
+            Some(kept) => Gone::Merged(kept),
+            None if self.hosting.held(g) => Gone::Leaving,
+            None => Gone::Unknown,
+        }
+    }
+}
+
+/// Where a range gone from the routing table stands on this node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Gone {
+    /// A replica of it here was absorbed by another range, with what it kept of its log.
+    Merged(crate::hosting::MergedAway),
+    /// A core of this node still holds it: its replica goes in a moment.
+    Leaving,
+    /// No replica of it was here.
+    Unknown,
 }
 
 /// The replicas of each of `ranges`, with their roles in its descriptor.

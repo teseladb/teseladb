@@ -25,8 +25,42 @@ pub(crate) enum SplitJob {
     Scanning { at: Vec<u8>, new_range: GroupId, scan: Box<RecordScan> },
     /// Counting the live bytes of `[at, end)`, with the records read.
     Counting { at: Vec<u8>, new_range: GroupId, records: Vec<CopiedRecord>, scan: Box<LiveScan> },
+    /// `Split` is built and its log had no room for it (`Overloaded`): it goes again at `retry_at`, and each refusal
+    /// doubles the wait up to [`CUT_RETRY_MOST`]. Writes on `[at, end)` keep waiting, so what was read stays true.
+    Proposing { at: Vec<u8>, new_range: GroupId, payload: Vec<u8>, retry_at: Nanos, pause: Nanos },
     /// `Split` is proposed; it ends when the state machine's end is `at`.
     Proposed { at: Vec<u8>, new_range: GroupId },
+}
+
+/// The first wait before a cut its log refused as overloaded goes again.
+pub(crate) const CUT_RETRY_FIRST: Nanos = Nanos::from_millis(10);
+/// The longest wait between two tries of a cut its log refuses as overloaded.
+pub(crate) const CUT_RETRY_MOST: Nanos = Nanos::from_millis(500);
+
+/// What became of a try to propose a cut.
+enum CutTry {
+    /// In the log.
+    Proposed,
+    /// The log had no room (`Overloaded`): it goes again later.
+    Full,
+    /// Refused for good (no longer the leader, too large): the job is dropped, with why.
+    Refused(String),
+}
+
+/// Proposes the built `Split` of `g`.
+fn try_cut<S: StateMachine>(
+    core: &mut MultiRaftCore<S>,
+    g: GroupId,
+    payload: &[u8],
+    now: Nanos,
+) -> CutTry {
+    let zero = Hlc { physical: 0, logical: 0 };
+    let build = |_| Ok::<_, std::convert::Infallible>(payload.to_vec());
+    match core.propose_at(g, zero, now, build) {
+        Ok(_) => CutTry::Proposed,
+        Err(ProposeAt::Op(OpError::Overloaded)) => CutTry::Full,
+        Err(e) => CutTry::Refused(format!("its log refused the cut: {e:?}")),
+    }
 }
 
 impl SplitJob {
@@ -37,6 +71,7 @@ impl SplitJob {
             SplitJob::Draining { at, .. }
             | SplitJob::Scanning { at, .. }
             | SplitJob::Counting { at, .. }
+            | SplitJob::Proposing { at, .. }
             | SplitJob::Proposed { at, .. } => Some(at),
         }
     }
@@ -100,6 +135,7 @@ impl RangeHost {
             SplitJob::Draining { .. } => Some("draining"),
             SplitJob::Scanning { .. } => Some("scanning"),
             SplitJob::Counting { .. } => Some("counting"),
+            SplitJob::Proposing { .. } => Some("proposing"),
             SplitJob::Proposed { .. } => Some("proposed"),
         }
     }
@@ -175,21 +211,41 @@ impl RangeHost {
                         .collect();
                     let split = Command::Split { at: at.clone(), new_range, records, right_live };
                     let payload = split.encode();
-                    let zero = Hlc { physical: 0, logical: 0 };
-                    let build = |_| Ok::<_, std::convert::Infallible>(payload);
-                    // A proposal refused (full queue, a handover) drops the job: the embedder asks
-                    // again.
-                    let proposed = core.propose_at(g, zero, now, build);
-                    let refused =
-                        proposed.as_ref().err().map(|e| format!("its log refused the cut: {e:?}"));
-                    l.split =
-                        proposed.map_or(SplitJob::Idle, |_| SplitJob::Proposed { at, new_range });
-                    if let Some(why) = refused {
-                        self.split_drops.push((g, why));
-                    }
+                    l.split = match try_cut(core, g, &payload, now) {
+                        CutTry::Proposed => SplitJob::Proposed { at, new_range },
+                        // A full log keeps the job: draining, reading and counting again would let
+                        // the writes past the cut in, and under load the cut never got its turn.
+                        CutTry::Full => {
+                            let (retry_at, pause) = (now + CUT_RETRY_FIRST, CUT_RETRY_FIRST);
+                            SplitJob::Proposing { at, new_range, payload, retry_at, pause }
+                        }
+                        // A refusal for good (a handover) drops it: the embedder asks again.
+                        CutTry::Refused(why) => {
+                            self.split_drops.push((g, why));
+                            SplitJob::Idle
+                        }
+                    };
                     true
                 }
             },
+            SplitJob::Proposing { retry_at, .. } if now < *retry_at => false,
+            SplitJob::Proposing { at, new_range, payload, retry_at, pause } => {
+                match try_cut(core, g, payload, now) {
+                    CutTry::Proposed => {
+                        l.split = SplitJob::Proposed { at: at.clone(), new_range: *new_range };
+                    }
+                    CutTry::Full => {
+                        *pause = (*pause + *pause).min(CUT_RETRY_MOST);
+                        *retry_at = now + *pause;
+                        return false;
+                    }
+                    CutTry::Refused(why) => {
+                        self.split_drops.push((g, why));
+                        l.split = SplitJob::Idle;
+                    }
+                }
+                true
+            }
             SplitJob::Proposed { at, new_range } => {
                 if end != *at {
                     return false;

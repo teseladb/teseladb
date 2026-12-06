@@ -167,10 +167,14 @@ impl AuthLease {
         }
     }
 
-    /// Whether a request is still in flight at `now_ms`: one the leader has not answered and
-    /// whose answer could still give a lease.
+    /// Whether the node's last request is still in flight at `now_ms`: the leader has not
+    /// answered it and its answer could still give a lease. An earlier request does not count:
+    /// the leader holds one request of each node, so the last one replaced it there and it may
+    /// never be answered; waiting for it held every request ahead of the period for a whole
+    /// lease.
     pub fn awaits_answer(&self, now_ms: u64) -> bool {
-        self.asked.iter().flatten().any(|(_, at)| lease_end(*at) > now_ms)
+        let last = self.next_seq;
+        self.asked.iter().flatten().any(|(seq, at)| *seq == last && lease_end(*at) > now_ms)
     }
 
     /// When the lease ends (0 without one).

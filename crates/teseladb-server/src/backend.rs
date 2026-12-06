@@ -116,7 +116,8 @@ const RETRY_PAUSE: Duration = Duration::from_millis(20);
 /// from Group 0 within a few ticks; a range that still refuses the key with the table unchanged refuses what was
 /// asked of it (a collection it holds no documents of), and waiting out the command's time would hide that.
 pub const OUT_OF_RANGE_MOST: u32 = 100;
-/// The longest a request waits for the table to change while one range at one generation refuses its key.
+/// The longest a request waits for the table to change while one range at one generation refuses its key, when
+/// Group 0 records no cut of that range in progress.
 pub const OUT_OF_RANGE_WAIT: Duration = Duration::from_secs(2);
 /// How often the wait for a core's compaction looks at the order's time limit (007 FR-018).
 const COMPACTION_LOOK: Duration = Duration::from_millis(50);
@@ -848,6 +849,19 @@ impl ServerBackend {
         retryable: bool,
         build: impl Fn(&RouteEntry, u64) -> RemoteReq,
     ) -> Result<(RouteEntry, RemoteReply), CommandError> {
+        self.data_again_if(key, (retryable, &|| retryable), build)
+    }
+
+    /// [`ServerBackend::data`] for a request that goes again after an unknown outcome when
+    /// `resend` says so, asked only then: whether a write may go again costs the decoding of its
+    /// mutation, which no write that is answered pays. `retryable_write`: the request is a
+    /// retryable write, as its error says.
+    fn data_again_if(
+        &mut self,
+        key: &[u8],
+        (retryable_write, resend): (bool, &dyn Fn() -> bool),
+        build: impl Fn(&RouteEntry, u64) -> RemoteReq,
+    ) -> Result<(RouteEntry, RemoteReply), CommandError> {
         let until = self.until();
         let until = self.selection.as_ref().map_or(until, |(at, _)| until.min(*at));
         let deadline = self.deadline_of(until);
@@ -920,7 +934,7 @@ impl ServerBackend {
                 RangeError::NotLeader { .. } | RangeError::Overloaded | RangeError::OutOfRange => {
                     true
                 }
-                RangeError::Timeout | RangeError::Unavailable => retryable || !sent,
+                RangeError::Timeout | RangeError::Unavailable => !sent || resend(),
                 // A write outside a transaction waits for the intent's owner (008 FR-002).
                 RangeError::IntentConflict(owner) if plain_write => {
                     let owner = owner.clone();
@@ -961,7 +975,9 @@ impl ServerBackend {
             if let (RangeError::OutOfRange, Some(at)) = (&e, asked_of) {
                 let run = OutOfRangeRun::after(refused, at, Instant::now());
                 log_out_of_range(&run, key);
-                if run.exhausted(Instant::now()) {
+                // A range with a cut Group 0 has not completed refuses the keys past it until this node's copy
+                // completes the cut: the table is behind, so the request waits for it up to its deadline (007 FR-007).
+                if run.exhausted(Instant::now()) && !self.h.routes.cut_pending(at.0) {
                     return Err(run.error(key));
                 }
                 refused = Some(run);
@@ -994,7 +1010,7 @@ impl ServerBackend {
                 if again && !max_time_expired {
                     log_gave_up(group, &e, key);
                 }
-                let ctx = RangeContext { retryable_write: retryable, max_time_expired };
+                let ctx = RangeContext { retryable_write, max_time_expired };
                 return Err(from_range(&e, ctx));
             }
             if !paused && !at_once {
@@ -1741,7 +1757,15 @@ impl Backend for ServerBackend {
             deadline: Some(deadline),
             prepared: prepared.clone(),
         };
-        let (route, reply) = match self.data(&first, dedup.is_some(), build) {
+        // A retryable write goes again with its statement's number, which the range answers
+        // once; an index build's backfill goes again as it is, since it writes the same entries
+        // (026 T192: a unique `createIndexes` failed on a forward that did not answer in 5 s
+        // while its range moved between cores).
+        let resend = || {
+            dedup.is_some()
+                || teseladb_wire::commands::mutation::Bound::encoded_sends_again_alike(&mutation)
+        };
+        let (route, reply) = match self.data_again_if(&first, (dedup.is_some(), &resend), build) {
             Ok(answer) => answer,
             Err(e) => {
                 // A write refused below a release cut, counted by collection (025 FR-086).

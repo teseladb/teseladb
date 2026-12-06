@@ -704,6 +704,9 @@ pub struct RangeHost {
     splits: Vec<SplitDone>,
     /// Splits this host's leaders dropped since the last call, with why (007 FR-005).
     split_drops: Vec<(GroupId, String)>,
+    /// Barriers this host's leaders failed with `EntryLost` since the last call, with where the
+    /// entry stood against the leader's log (005 FR-036).
+    lost_entries: Vec<(GroupId, String)>,
     next: ReqId,
     /// Latches of writes that failed with an uncertain outcome, `(range, term, latch, index)`: the
     /// entry may still be applied at its mark, so the reads above it wait until it is or the term
@@ -825,6 +828,7 @@ impl RangeHost {
             replies: Vec::new(),
             splits: Vec::new(),
             split_drops: Vec::new(),
+            lost_entries: Vec::new(),
             next: 1,
             uncertain: Vec::new(),
             moving: BTreeSet::new(),

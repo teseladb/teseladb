@@ -513,6 +513,24 @@ fn a_node_without_its_lease_authorizes_nothing() {
     assert!(ok(&run(&mut m, &mut conn("root"), TEST, Document::new().with("find", "c"))));
 }
 
+/// Without authorization too (`--insecure`): the lease says the node's copy of the catalog holds
+/// every change the fence passed, and a node whose copy was behind wrote without the validator a
+/// `collMod` answered on another node had set (007 FR-001).
+#[test]
+fn a_node_without_its_lease_runs_no_command_without_authorization_either() {
+    let mut m = node();
+    m.lease_lost = true;
+    let mut c = Connection::new(3);
+    let req = request(&Document::new().with("find", "c").with("$db", TEST), &[]);
+    let shared = std::mem::take(&mut m.shared);
+    let r = teseladb_wire::commands::authorize::authorize(&mut c, &req, "find", &mut m, &shared);
+    let e = r.expect_err("no lease, no command");
+    assert_eq!(e.code.code, 13436, "{e:?}");
+    m.lease_lost = false;
+    let r = teseladb_wire::commands::authorize::authorize(&mut c, &req, "find", &mut m, &shared);
+    assert_eq!(r.unwrap(), None);
+}
+
 /// A node whose lease lapsed waits for it, up to one lease, before it refuses: on a loaded
 /// machine the renewal can come late, and the commands answered 13436 although no node was cut
 /// off (the gate of 05-11-2026, with a load of 24 on 18 cores).

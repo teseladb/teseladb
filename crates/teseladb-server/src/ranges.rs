@@ -383,6 +383,9 @@ pub struct Replicas {
     /// Since when each range waits for another core of the node to take it
     /// ([`PARENT_CORE_WAIT`]).
     parent_wait: BTreeMap<GroupId, Nanos>,
+    /// What [`Replicas::open`] last did with each range it did not open yet: a line goes to the
+    /// node's log each time that changes.
+    open_told: BTreeMap<GroupId, &'static str>,
     /// When this core next looks for the ranges its replicas cut ([`TAKE_EVERY`]).
     take_at: Nanos,
     /// A split may name the core its new half is born on ([`Ranges::split_cores`]).
@@ -461,6 +464,35 @@ fn tell_split(msg: &str, g: GroupId, at: &[u8], attr: &str) {
     );
 }
 
+/// A line of the node's log of severity `level` about range `g`, with the attributes `attr`
+/// (each led by a comma).
+pub(crate) fn tell_range(level: crate::log::Level, msg: &str, g: GroupId, attr: &str) {
+    crate::log::defer_at(
+        level,
+        crate::log::Pending {
+            id: 0,
+            msg: msg.to_owned(),
+            attr: format!("{{\"range\":{}{attr}}}", g.0),
+        },
+    );
+}
+
+/// A line of the node's log saying what [`Replicas::open`] of core `core` did with range `g`,
+/// once each time that changes (`told` keeps the last one): the drivers' runs could not tell
+/// from the logs which range a core never opened, nor why.
+fn tell_open(
+    told: &mut BTreeMap<GroupId, &'static str>,
+    g: GroupId,
+    core: u16,
+    what: &'static str,
+) {
+    if told.insert(g, what) == Some(what) {
+        return;
+    }
+    let attr = format!(",\"core\":{core},\"what\":{what:?}");
+    tell_range(crate::log::Level::Info, "a core's replica of a range", g, &attr);
+}
+
 impl Replicas {
     /// The replicas of core `core` of node `me`; a range splits at `split_bytes`.
     pub fn new(me: NodeId, core: u16, split_bytes: u64) -> Replicas {
@@ -492,6 +524,7 @@ impl Replicas {
             occupied: Occupied::default(),
             now: Nanos::ZERO,
             parent_wait: BTreeMap::new(),
+            open_told: BTreeMap::new(),
             take_at: Nanos::ZERO,
             split_to: false,
             born_away: BTreeSet::new(),
@@ -515,6 +548,12 @@ impl Replicas {
     /// The node's table of which cores hold each range, shared with the other cores.
     pub fn set_hosting(&mut self, hosting: Hosting) {
         self.hosting = (hosting, u64::MAX);
+    }
+
+    /// This core's replica of range `g` goes, absorbed by another range, with `kept` of its log
+    /// (005 FR-036): the barriers of the commands that wrote in it are answered from it.
+    pub fn note_merged(&self, g: GroupId, kept: crate::hosting::MergedAway) {
+        self.hosting.0.merged(g, kept);
     }
 
     /// The descriptors of the ranges this node holds on this core: Group 0's core, or a core
@@ -687,8 +726,10 @@ impl Replicas {
     }
 
     /// Creates and opens, in key order, the replicas Group 0 gives this core that are not open
-    /// yet; it stops at the first one that has to wait (a read from the disk, or its parent's
-    /// cut).
+    /// yet; it stops at the first one that has to read from the disk. One that waits for the cut
+    /// of the range it was cut from is passed over: the ranges cut from it wait with it, and the
+    /// others of the core open (stopped there, one range whose parent never cut it on this node
+    /// held up every later range of the core, 026 drivers' battery, 6-12-2026).
     pub fn open(
         &mut self,
         core: &mut MultiRaftCore<CoreSm>,
@@ -716,14 +757,24 @@ impl Replicas {
             // Another core of the node holds the range (it moves between cores, 007 FR-011): no
             // replica of it is created here.
             let others = self.hosting.0.others(d.group, self.core);
+            let (g, here) = (d.group, self.core);
             if others && core.store().group(d.group).is_none() {
+                tell_open(&mut self.open_told, g, here, "held by another core of the node");
                 continue;
             }
-            if self.parent_uncut(core, &opened, &d.start) || self.parent_away(core, &opened, d) {
-                break;
+            if self.parent_uncut(core, &opened, &d.start) {
+                tell_open(&mut self.open_told, g, here, "waits for its parent's cut");
+                continue;
+            }
+            if self.parent_away(core, &opened, d) {
+                tell_open(&mut self.open_told, g, here, "waits for its parent to open");
+                continue;
             }
             let sm = RangeSm::try_open(d.group, d.start.clone(), d.end.clone(), lsm.clone());
-            let Ok(Some(mut sm)) = sm else { break };
+            let Ok(Some(mut sm)) = sm else {
+                tell_open(&mut self.open_told, g, here, "waits for the disk");
+                break;
+            };
             // Born here from a cut and moved by Group 0 to another core before it started (a
             // split that named that core, 007 FR-040): it starts there, from the files of
             // the cut, and never here.
@@ -737,6 +788,7 @@ impl Replicas {
                 && sm.born().is_some()
                 && core.store().group(d.group).is_none()
             {
+                tell_open(&mut self.open_told, g, here, "born for another core");
                 away.push((d.group, target, sm.intervals()));
                 continue;
             }
@@ -747,6 +799,7 @@ impl Replicas {
             sm.set_lingers(true);
             // A copy imported here starts once no other core holds the range.
             if others && sm.relocated().is_some_and(|(t, _)| t == self.core) {
+                tell_open(&mut self.open_told, g, here, "imported, waits for the old core");
                 continue;
             }
             // Taken from the core that cut it while Group 0 gives it another one, it stops at
@@ -765,6 +818,7 @@ impl Replicas {
             if empty && self.parent_elsewhere(d) {
                 let since = *self.parent_wait.entry(d.group).or_insert(self.now);
                 if self.now.saturating_since(since) < PARENT_CORE_WAIT {
+                    tell_open(&mut self.open_told, g, here, "waits for its parent's core");
                     continue;
                 }
             }
@@ -795,8 +849,11 @@ impl Replicas {
                 None => core.create_group(desc, CoreSm::Range(sm)),
             };
             if created.is_err() {
+                tell_open(&mut self.open_told, g, here, "refused by the core");
                 break;
             }
+            tell_open(&mut self.open_told, g, here, "opened");
+            self.open_told.remove(&g);
             if waits_data {
                 self.hosting.0.await_data(d.group);
             }
@@ -816,6 +873,8 @@ impl Replicas {
             let (open, descs) = (&self.open, &self.descs);
             self.parent_wait.retain(|g, _| !open.contains(g) && descs.contains_key(g));
         }
+        let (open, descs) = (&self.open, &self.descs);
+        self.open_told.retain(|g, _| !open.contains(g) && descs.contains_key(g));
     }
 
     /// Takes the ranges this core's replicas cut, or are about to cut, that Group 0 gives
@@ -961,6 +1020,14 @@ impl Replicas {
         for (g, why) in host.take_split_drops() {
             let at = self.told.get(&g).cloned().unwrap_or_default();
             tell_split("a range's cut was dropped", g, &at, &format!(",\"why\":{why:?}"));
+        }
+        for (g, why) in host.take_lost_entries() {
+            tell_range(
+                crate::log::Level::Warn,
+                "a barrier found an entry its range's leader does not hold",
+                g,
+                &format!(",\"why\":{why:?}"),
+            );
         }
         self.spread_halves(&mut out);
         let measure = now >= self.check_at;
@@ -1111,11 +1178,13 @@ impl Replicas {
                     let at_index = l.applied;
                     out.push(Group0Command::CompleteSplit { group: g, at: at.clone(), at_index });
                 }
-            } else if l.moving {
+            } else if self.moving_to.contains_key(&g) {
                 // A range that changes core cuts once it is on its new core: from the start of a
                 // cut no write past it takes its latches, and the cut waited for the move while
                 // the writes waited for the cut (aggregate.slt: an insert gave up after 30 s on a
-                // range whose export sat queued 40 s, lane STOR2).
+                // range whose export sat queued 40 s, lane STOR2). Only a move Group 0 recorded:
+                // one this core asked for is refused while the cut is pending, and the cut that
+                // waited for it never came (026 T192: writes past it gave up after 30 s).
             } else if let Some(new_range) = self.splits.get(&g) {
                 // `false` while a split is in progress: it goes on by itself.
                 host.split(g, at, *new_range);
@@ -2171,6 +2240,50 @@ mod tests {
         assert!(!out.iter().any(|c| matches!(c, Group0Command::RelocateRange { .. })), "{out:?}");
     }
 
+    /// 026 T192 (C# driver, 30 s timeouts on `drop` and on writes): the vacant ranges the dropped
+    /// collections of a run left lay one after the other, each partition on another core. Each one
+    /// moved to the core of its left neighbour while that neighbour, vacant too, moved to the core
+    /// of its own: range 549 went from core 1 to 0 and back within 20 s, and the exports of those
+    /// moves waited up to 17 s behind each other in the cores' storage. A vacant range whose left
+    /// neighbour is vacant on another core waits for it to merge into its own left neighbour.
+    #[test]
+    fn a_vacant_range_waits_for_a_vacant_left_neighbour_on_another_core() {
+        use crate::merges::Merges;
+        use teseladb_keys::KeyBuilder;
+        use teseladb_keys::partition::Partitions;
+        let edge = |n: u32| KeyBuilder::collection_start(0, n).as_bytes().to_vec();
+        let mut o = One::new();
+        let descs = || vec![desc(1, &edge(10), &edge(13)), desc(2, &edge(13), &edge(16))];
+        let ranges = |descs: Vec<RangeDesc>, live: u32| Ranges {
+            descs,
+            occupied: Occupied::of([(0, Partitions::single(live))].into_iter(), &BTreeSet::new()),
+            ..Ranges::default()
+        };
+        o.r.set(&ranges(descs(), 10));
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        o.run(50);
+        let ask = |o: &mut One| {
+            let lsm = o.lsm.clone();
+            let mut m = Merges::new(ME, 1, Nanos::from_secs(600));
+            m.step(&mut o.core, &mut o.host, &mut o.r, &lsm, o.now)
+        };
+        let moves = |out: &[Group0Command]| {
+            out.iter().any(|c| matches!(c, Group0Command::RelocateRange { group: GroupId(2), .. }))
+        };
+        let mut far = descs();
+        far[0].core = 2;
+        // Range 1 holds the live collection 10 on core 2: the vacant range 2 moves there.
+        o.r.set(&ranges(far.clone(), 10));
+        let out = ask(&mut o);
+        assert!(moves(&out), "{out:?}");
+        // Range 1 holds only the numbers of dropped collections too (collection 20 lives on): it
+        // goes to the core of its own left neighbour first, and range 2 waits.
+        o.r.set(&ranges(far, 20));
+        let out = ask(&mut o);
+        assert!(!moves(&out), "{out:?}");
+    }
+
     #[test]
     fn neighbours_ask_to_merge_only_when_paired_free_small_and_cold() {
         use crate::merges::Merges;
@@ -2461,6 +2574,35 @@ mod tests {
     /// its deadline (the archive job's `NetworkTimeout` every pass, the clients' finds and
     /// counts). The new range waits until the range it was cut from opens on the core.
     #[test]
+    fn a_recorded_cut_does_not_wait_for_a_move_group_0_never_recorded() {
+        // 026 T192 (go, r2 of lane e026-dz): range 119 asked to move its half to its partition's
+        // core, then Group 0 recorded a cut of it, which refuses any move while it is pending. The
+        // move asked stayed counted, the cut waited for it, and the writes past the cut waited
+        // 30 s for the cut.
+        use teseladb_keys::KeyBuilder;
+        let edge = KeyBuilder::collection_start(0, 12).as_bytes().to_vec();
+        let mut o = One::new();
+        let mut pending = desc(1, &[1], &[4]);
+        pending.pending_split = Some(edge);
+        let splits = BTreeMap::from([(G, GroupId(9))]);
+        o.r.set(&Ranges { descs: vec![pending], splits, ..Ranges::default() });
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        o.r.note_asked_move(G, 2);
+        let mut carried = false;
+        for _ in 0..100 {
+            o.run(20);
+            let asked = o.lead();
+            let completes = |a: &Group0Command| matches!(a, Group0Command::CompleteSplit { .. });
+            if o.host.split_phase(G).is_some() || asked.iter().any(completes) {
+                carried = true;
+                break;
+            }
+        }
+        assert!(carried, "the recorded cut waited for a move Group 0 refuses while it is pending");
+    }
+
+    #[test]
     fn a_range_cut_from_one_that_moves_to_this_core_waits_until_that_one_opens_here() {
         let mut o = One::new();
         let hosting = Hosting::default();
@@ -2486,6 +2628,26 @@ mod tests {
             o.r.open(&mut o.core, &mut o.host, &lsm);
         }
         assert!(o.r.is_open(born), "it opens once the range it was cut from is open here");
+    }
+
+    /// 026 drivers' battery (csharp, 6-12-2026): on tdb2 core 1 the halves its replicas cut for
+    /// core 0 (ranges 267 and 269) were never exported, while core 0 cleared their keys and waited
+    /// for them, and the statistics of those ranges timed out for 45 minutes. A range that waits for
+    /// the one it was cut from held up every range after it on the core: the pass stopped there.
+    /// Only a range cut from the waiting one waits with it.
+    #[test]
+    fn a_range_that_waits_for_its_parent_holds_up_no_unrelated_range_of_the_core() {
+        let mut o = One::new();
+        let hosting = Hosting::default();
+        o.r.set_hosting(hosting.clone());
+        // Another core of the node still holds the range that moves here.
+        hosting.add(G, 1);
+        let (born, other) = (GroupId(7), GroupId(9));
+        o.set(vec![desc(1, &[1], &[2]), desc(born.0, &[2], &[4]), desc(other.0, &[5], &[6])], &[]);
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        assert!(!o.r.is_open(born), "the new range waits for the range it was cut from");
+        assert!(o.r.is_open(other), "a range cut from neither opens without waiting for them");
     }
 
     /// 025 drivers' battery, run `arc2b` (2-12-2026): tdb1 ran range 28 on core 9 while its leader

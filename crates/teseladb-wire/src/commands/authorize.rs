@@ -39,17 +39,19 @@ pub fn authorize<B: Backend + ?Sized>(
     backend: &mut B,
     shared: &Shared,
 ) -> Result<Option<Vec<Privilege>>, CommandError> {
-    if !conn.auth.required {
-        return Ok(None);
-    }
     // A lease that lapsed may be on its way: on a loaded machine its renewal comes late. The
     // command waits up to one lease for it, then refuses, as a node cut off from Group 0 does
-    // (DV-098).
+    // (DV-098). Also without authorization: the lease says this node's copy of the catalog holds
+    // every change the fence passed, and a node whose copy was behind wrote without a validator
+    // `collMod` had set and answered on another node (007 FR-001).
     let give_up = backend.now_ms().saturating_add(teseladb_auth::fence::AUTH_LEASE_MS);
     while !backend.authorization_lease() {
         if backend.now_ms() >= give_up || !backend.pause() {
             return Err(CommandError::new(NOT_PRIMARY_OR_SECONDARY, LEASE_LOST));
         }
+    }
+    if !conn.auth.required {
+        return Ok(None);
     }
     let Some(auth) = conn.auth.user.clone() else {
         // Only the commands open before authentication get here.

@@ -188,6 +188,43 @@ fn a_transfer_lost_while_the_replica_asks_again_goes_again_after_its_timeout() {
     assert_ne!(c.nodes[&f].core.awaited_snapshot(G).map(<[u8]>::to_vec), own, "never sent again");
 }
 
+/// A replica that keeps its snapshot without its data has neither the state nor the terms of the
+/// entries below it, which its log no longer holds: an export taken while it runs (007 FR-011)
+/// is refused until the snapshot is restored, even where its state machine reports the state at
+/// the snapshot's entry, as a range whose LSM flushed that far does. It was built from the log
+/// and stopped the node on the missing terms.
+#[test]
+fn a_replica_waiting_for_its_snapshots_data_is_not_exported_while_it_runs() {
+    let mut c = Cluster::with(3, small);
+    let l = c.elect();
+    for i in 0..8u8 {
+        c.propose(l, &[b'a' + i]).unwrap();
+        c.ticks(1);
+    }
+    c.ticks(5);
+    let f = c.others(l)[0];
+    let snap = c.nodes[&f].core.store().group(G).unwrap().snapshot_index;
+    assert!(snap > 1, "compacted past its first entry");
+    c.restart(f);
+    let without = Appender { applied: snap, ..Appender::default() };
+    without.missing_data.set(true);
+    let recovered = GroupDesc { group: G, voters: vec![], learners: vec![] };
+    c.nodes.get_mut(&f).unwrap().core.create_group(recovered, without).unwrap();
+    while c.nodes[&f].core.awaited_snapshot(G).is_none() {
+        c.tick();
+    }
+    let core = &mut c.nodes.get_mut(&f).unwrap().core;
+    assert_eq!(core.capture_export(G), Err(teseladb_multiraft::OpError::Unavailable));
+    // Once the data is here and the snapshot restored, it is exported.
+    c.sm(f).missing_data.set(false);
+    let now = c.now;
+    c.nodes.get_mut(&f).unwrap().core.snapshot_data_ready(G, now);
+    c.ticks(10);
+    let l = c.leader().expect("a leader");
+    write(&mut c, l, b"after");
+    assert!(c.nodes.get_mut(&f).unwrap().core.capture_export(G).is_ok());
+}
+
 /// A leader's snapshot that a replica parked and then kept as its own without its data
 /// (`reject_awaited`) stays without it across a restart until its data arrives, whatever the
 /// state machine then says of its data: the LSM's flushed index may reach the snapshot's last
