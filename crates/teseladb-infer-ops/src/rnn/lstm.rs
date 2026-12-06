@@ -11,22 +11,31 @@
 //! clip, the cell `C_t = f (.) C_{t-1} + i (.) c`, the output gate on `C_t` and `H_t = h(C_t) (.) o`.
 //!
 //! The original registers `f64` too and then refuses it in `Compute`; so does this kernel. Its products run on the
-//! gemm of `teseladb-infer-math` with the weights as they come: the original's pre-packing into MLAS's layout and its
-//! split of the batch among threads (`batch_parallel_`) have no counterpart here (T280, D-237), and nor does the
-//! training mode. [`LstmBase::compute_impl`] also runs DynamicQuantizeLSTM, whose weights are quantized
+//! gemm of `teseladb-infer-math` with the weights as they come (the original's pre-packing into MLAS's layout has no
+//! counterpart here, D-237, and nor does the training mode). The work splits over the job's threads as the
+//! original's (T280): the product by `W` on the pool, then more than 4 rows, or 2 rows or more of at most 256 cells,
+//! go in groups of `⌈B / threads⌉` rows (`batch_parallel_`), each group stepping through the sequence on its own with
+//! its products on no pool and writing its rows in place; otherwise every row steps at once with each step's product
+//! on the pool. [`LstmBase::compute_impl`] also runs DynamicQuantizeLSTM, whose weights are quantized
 //! ([`Weights::Quant`]).
 
+use teseladb_infer::exec::parallel::{
+    TensorOpCost, degree_of_parallelism, try_parallel_for_result,
+};
 use teseladb_infer::exec::{
-    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel, Parallel,
+    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
+    Parallel, Sequential,
 };
 use teseladb_infer::tensor::{DataType, Tensor};
+use teseladb_infer_math::gemm::{Gemm, Transpose, gemm_batch};
+use teseladb_infer_math::inplace::{Region, RegionError, StridedMut, split_regions};
 use teseladb_infer_math::platform::FloatKernel;
 
 use super::deepcpu::{GateActivation, clip_with_bias};
 use super::gru::{RANGES, Sizes, common_attributes, read_activations, write_direction_output};
 use super::helpers::{
-    ActivationEntry, CommonInputs, Direction, QuantWeights, compute_gemm, compute_quant_gemm,
-    reverse_sequence, validate_rnn_inputs_of_layout,
+    ActivationEntry, CommonInputs, Direction, QuantWeights, compute_quant_gemm, reverse_sequence,
+    validate_rnn_inputs_of_layout,
 };
 use super::simple_rnn::def;
 use crate::nn::conv::conv_attributes::{dims_string, invalid, signed_dims};
@@ -60,8 +69,40 @@ struct UniDirectionalLstm<'a> {
     g: GateActivation,
     h: GateActivation,
     kernel: FloatKernel,
-    parallel: &'a dyn Parallel,
 }
+
+/// The rows a group of [`UniDirectionalLstm::compute`] steps through the sequence on its own: the original's
+/// `num_seq_to_compute` rows from `seq_start` of `sequences_calculator`, with what they read and write.
+struct Group<'a> {
+    /// The first row.
+    first: usize,
+    /// The rows.
+    rows: usize,
+    /// `X · W[iofc]^T` of the rows at every step, `rows · 4H` elements a step, `B · 4H` apart.
+    iofc: StridedMut<'a, f32>,
+    /// The output of the rows at every step, `rows · H` elements a step, `B · H` apart, when the node produces `Y`.
+    out: Option<StridedMut<'a, f32>>,
+    /// The cells of the rows, updated in place.
+    cell: &'a mut [f32],
+    /// The hidden states of the rows the next step reads.
+    prev_h: &'a mut [f32],
+    /// The rows of `Y_c`.
+    final_cell: &'a mut [f32],
+    /// The rows of `Y_h`, the output of each step when the node does not produce `Y`.
+    final_hidden: &'a mut [f32],
+}
+
+/// The sequence lengths of the rows and the bounds of the steps.
+struct Steps<'a> {
+    lengths: &'a [i32],
+    min_len: usize,
+    max_len: usize,
+}
+
+/// Rows above which the original splits the batch into groups (`SetNumThreads`).
+const BATCH_PARALLEL_ROWS: usize = 4;
+/// Cells up to which two rows or more split into groups.
+const BATCH_PARALLEL_HIDDEN: usize = 256;
 
 /// The weights of one direction, the original's `GemmWeights`: floats of `{gates, inner}` for LSTM, or quantized
 /// weights of `{inner, gates}` for DynamicQuantizeLSTM.
@@ -90,21 +131,38 @@ struct FinalStates<'a> {
 }
 
 impl UniDirectionalLstm<'_> {
-    /// The original's `ComputeGemm` of either kind of weights: `C = A · W + beta · C`, with `A` of `m × k` and `C`
-    /// of `m × n` with leading dimension `ldc`.
+    /// The original's `ComputeGemm` of either kind of weights on the threads of `parallel`: `C = A · W + beta · C`,
+    /// with `A` of `m × k` and `C` of `m × n` with leading dimension `ldc`. The float product goes to the math
+    /// library's batch of one, as the original's `GemmEx` to `MlasGemm` with its pool.
     fn gemm(
         &self,
+        parallel: &dyn Parallel,
         weights: &Weights<'_>,
-        dims: (usize, usize, usize),
-        beta: f32,
-        a: &[f32],
+        (m, n, k): (usize, usize, usize),
+        (beta, a): (f32, &[f32]),
         c: &mut [f32],
         ldc: usize,
     ) -> Result<(), KernelError> {
         match weights {
-            Weights::Float(w) => compute_gemm(self.kernel, dims, (1.0, beta), a, w, c, ldc),
+            Weights::Float(w) => {
+                let product = Gemm {
+                    trans_a: Transpose::No,
+                    trans_b: Transpose::Yes,
+                    m,
+                    n,
+                    k,
+                    alpha: 1.0,
+                    a,
+                    lda: k,
+                    b: w,
+                    ldb: k,
+                    beta,
+                };
+                gemm_batch(parallel, self.kernel, &[product], vec![c], ldc)
+                    .map_err(|e| invalid(e.to_string()))
+            }
             Weights::Quant(q) => {
-                compute_quant_gemm(self.parallel, self.kernel, dims, beta, a, q, c, ldc)
+                compute_quant_gemm(parallel, self.kernel, (m, n, k), beta, a, q, c, ldc)
             }
         }
     }
@@ -112,6 +170,7 @@ impl UniDirectionalLstm<'_> {
     /// The original's `ComputeImpl`: `outputs` gets each step's state when the node produces `Y`.
     fn compute(
         &self,
+        parallel: &dyn Parallel,
         inputs: &[f32],
         sequence_lengths: &[i32],
         (w, r): (Weights<'_>, Weights<'_>),
@@ -144,7 +203,8 @@ impl UniDirectionalLstm<'_> {
 
         // apply the weights to all the inputs and save to output_IOFC
         let mut iofc = vec![0.0f32; self.sizes.count(&[h4, total_rows])?];
-        self.gemm(&w, (total_rows, h4, input), 0.0, &inputs[..total_rows * input], &mut iofc, h4)?;
+        let first_inputs = &inputs[..total_rows * input];
+        self.gemm(parallel, &w, (total_rows, h4, input), (0.0, first_inputs), &mut iofc, h4)?;
 
         // Wb + Rb of each gate, in the order i, o, f, c
         let bias: Option<Vec<f32>> =
@@ -161,44 +221,40 @@ impl UniDirectionalLstm<'_> {
         if let Some(c0) = self.initial_cell {
             c_prev.copy_from_slice(c0);
         }
-        let mut scratch = Vec::with_capacity(hidden);
 
-        for step in 0..max_len {
-            let step_iofc = &mut iofc[step * batch * h4..(step + 1) * batch * h4];
-            // calculate Xt*(W[iofc]^T) + Ht-t*R[iofc]
-            self.gemm(&r, (batch, h4, hidden), 1.0, &prev_h, step_iofc, h4)?;
-            let output: &mut [f32] = if output_sequence {
-                &mut out[step * frame..(step + 1) * frame]
+        if max_len > 0 && batch > 0 {
+            // `SetNumThreads` and `ComputeImpl` (`uni_directional_lstm.cc:304-413, 604-622`): more than 4 rows, or 2
+            // rows or more of at most 256 cells, go in groups of `⌈B / threads⌉` rows, `TryParallelFor` over the
+            // groups at `max_len · (rows · 4H · H + rows)` cycles each, each group's products on no pool; else every
+            // row steps at once with the products on the pool.
+            let threads = degree_of_parallelism(parallel);
+            let batch_parallel =
+                batch > BATCH_PARALLEL_ROWS || (batch >= 2 && hidden <= BATCH_PARALLEL_HIDDEN);
+            let per_group = if batch_parallel { batch.div_ceil(threads) } else { batch };
+            let steps = Steps { lengths: sequence_lengths, min_len, max_len };
+            let gates = (&bias_gates, &peep);
+            let out = output_sequence.then_some(&mut out[..]);
+            let last = (&mut *last.cell, &mut *last.hidden);
+            let mut groups =
+                self.groups(&mut iofc, out, (&mut c_prev, &mut prev_h), last, max_len, per_group)?;
+            if batch_parallel {
+                let cycles = max_len * (per_group * h4 * hidden + per_group);
+                try_parallel_for_result(
+                    parallel,
+                    &mut groups,
+                    1,
+                    &TensorOpCost::cycles(cycles as f64),
+                    |_, groups| {
+                        groups
+                            .iter_mut()
+                            .try_for_each(|g| self.run_group(&Sequential, g, &r, &steps, gates))
+                    },
+                )?;
             } else {
-                &mut *last.hidden
-            };
-            for b in 0..batch {
-                let len = sequence_lengths[b].max(0) as usize;
-                if step >= min_len && step >= len {
-                    if output_sequence {
-                        output[b * hidden..(b + 1) * hidden].fill(0.0);
-                    }
-                    continue;
-                }
-                let row = &mut step_iofc[b * h4..(b + 1) * h4];
-                let (pi, rest) = row.split_at_mut(hidden);
-                let (po, rest) = rest.split_at_mut(hidden);
-                let (pf, pc) = rest.split_at_mut(hidden);
-                let c = &mut c_prev[b * hidden..(b + 1) * hidden];
-                self.gates((pi, po, pf, pc), c, (&bias_gates, &peep), &mut scratch)?;
-                self.h.merge(self.kernel, (c, po), &mut output[b * hidden..(b + 1) * hidden])?;
-            }
-            // copy last row to final_cell_state
-            for (row, &len) in sequence_lengths.iter().enumerate() {
-                let dst = &mut last.cell[row * hidden..(row + 1) * hidden];
-                if step + 1 == len.max(0) as usize {
-                    dst.copy_from_slice(&c_prev[row * hidden..(row + 1) * hidden]);
-                }
-                if step == 0 && len == 0 {
-                    dst.fill(0.0);
+                for g in &mut groups {
+                    self.run_group(parallel, g, &r, &steps, gates)?;
                 }
             }
-            prev_h.copy_from_slice(output);
         }
 
         for (i, &len) in sequence_lengths.iter().enumerate() {
@@ -220,6 +276,118 @@ impl UniDirectionalLstm<'_> {
                 (self.direction, self.num_directions),
                 self.sizes,
             );
+        }
+        Ok(())
+    }
+
+    /// The groups of `per_group` rows: each takes its rows of `iofc`, of `out` (`max_len` steps), of the cells and
+    /// hidden states and of `Y_c` and `Y_h`, written in place.
+    fn groups<'g>(
+        &self,
+        iofc: &'g mut [f32],
+        out: Option<&'g mut [f32]>,
+        (cells, prev_h): (&'g mut [f32], &'g mut [f32]),
+        (final_cell, final_hidden): (&'g mut [f32], &'g mut [f32]),
+        max_len: usize,
+        per_group: usize,
+    ) -> Result<Vec<Group<'g>>, KernelError> {
+        let Sizes { batch, hidden, .. } = self.sizes;
+        let h4 = 4 * hidden;
+        let firsts: Vec<usize> = (0..batch).step_by(per_group).collect();
+        let rows = |first: usize| per_group.min(batch - first);
+        let regions = |width: usize| -> Vec<Region> {
+            firsts
+                .iter()
+                .map(|&first| Region {
+                    offset: first * width,
+                    rows: max_len,
+                    cols: rows(first) * width,
+                    ld: batch * width,
+                })
+                .collect()
+        };
+        let region_error = |e: RegionError| invalid(format!("{e:?}"));
+        let iofc = split_regions(iofc, &regions(h4)).map_err(region_error)?;
+        let mut outs: Vec<Option<StridedMut<'g, f32>>> = match out {
+            Some(out) => split_regions(out, &regions(hidden))
+                .map_err(region_error)?
+                .into_iter()
+                .map(Some)
+                .collect(),
+            None => firsts.iter().map(|_| None).collect(),
+        };
+        let stretch = per_group * hidden;
+        Ok(iofc
+            .into_iter()
+            .zip(outs.drain(..))
+            .zip(cells.chunks_mut(stretch).zip(prev_h.chunks_mut(stretch)))
+            .zip(final_cell.chunks_mut(stretch).zip(final_hidden.chunks_mut(stretch)))
+            .zip(&firsts)
+            .map(|((((iofc, out), (cell, prev_h)), (final_cell, final_hidden)), &first)| Group {
+                first,
+                rows: rows(first),
+                iofc,
+                out,
+                cell,
+                prev_h,
+                final_cell,
+                final_hidden,
+            })
+            .collect())
+    }
+
+    /// The original's `sequences_calculator` for one group: every step of its rows, the product of the step on
+    /// `parallel`.
+    fn run_group(
+        &self,
+        parallel: &dyn Parallel,
+        g: &mut Group<'_>,
+        r: &Weights<'_>,
+        steps: &Steps<'_>,
+        gates: (&Option<BiasGates>, &Option<Peepholes>),
+    ) -> Result<(), KernelError> {
+        let hidden = self.sizes.hidden;
+        let h4 = 4 * hidden;
+        let mut scratch = Vec::with_capacity(hidden);
+        let Group { first, rows, iofc, out, cell, prev_h, final_cell, final_hidden } = g;
+        let output_sequence = out.is_some();
+        for step in 0..steps.max_len {
+            let step_iofc = iofc.row_mut(step);
+            // calculate Xt*(W[iofc]^T) + Ht-t*R[iofc]
+            self.gemm(parallel, r, (*rows, h4, hidden), (1.0, prev_h), step_iofc, h4)?;
+            let output: &mut [f32] = match out {
+                Some(out) => out.row_mut(step),
+                None => final_hidden,
+            };
+            for local in 0..*rows {
+                let len = steps.lengths[*first + local].max(0) as usize;
+                let at = local * hidden..(local + 1) * hidden;
+                if step >= steps.min_len && step >= len {
+                    if output_sequence {
+                        output[at].fill(0.0);
+                    }
+                    continue;
+                }
+                let row = &mut step_iofc[local * h4..(local + 1) * h4];
+                let (pi, rest) = row.split_at_mut(hidden);
+                let (po, rest) = rest.split_at_mut(hidden);
+                let (pf, pc) = rest.split_at_mut(hidden);
+                let c = &mut cell[at.clone()];
+                self.gates((pi, po, pf, pc), c, gates, &mut scratch)?;
+                self.h.merge(self.kernel, (c, po), &mut output[at])?;
+            }
+            // copy last row to final_cell_state
+            for local in 0..*rows {
+                let len = steps.lengths[*first + local];
+                let at = local * hidden..(local + 1) * hidden;
+                if step + 1 == len.max(0) as usize {
+                    final_cell[at.clone()].copy_from_slice(&cell[at.clone()]);
+                }
+                if step == 0 && len == 0 {
+                    final_cell[at].fill(0.0);
+                }
+            }
+            prev_h.copy_from_slice(output);
         }
         Ok(())
     }
@@ -417,14 +585,13 @@ impl LstmBase {
                 g: GateActivation::new(&self.activations[3 * d + 1])?,
                 h: GateActivation::new(&self.activations[3 * d + 2])?,
                 kernel: self.kernel,
-                parallel: ctx.parallel(),
             };
             let outputs = if produce_y { Some(&mut y[d * frame..]) } else { None };
             let last = FinalStates {
                 hidden: &mut y_h[d * frame..(d + 1) * frame],
                 cell: &mut y_c[d * frame..(d + 1) * frame],
             };
-            lstm.compute(x_data, lens, weights(d), outputs, last)?;
+            lstm.compute(ctx.parallel(), x_data, lens, weights(d), outputs, last)?;
         }
         for (index, produced, data, dims) in [
             (0, produce_y, &y, &y_dims[..]),
