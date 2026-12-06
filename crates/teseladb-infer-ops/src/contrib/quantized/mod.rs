@@ -84,6 +84,10 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
         let constraints = [("T", FLOAT), ("TA", a), ("TB", b), ("TC", i32s), ("TYZ", a), ("TY", y)];
         registry.register(def("QGemm", &constraints), quant_gemm::create)?;
     }
+    registry.register(
+        def("QAttention", &[("T1", u8s), ("T2", BYTES), ("T3", FLOAT), ("T4", i32s)]),
+        attention_quant::create,
+    )?;
     // The standard kernels of QuantizeLinear and DequantizeLinear, with the 16-bit types (`quantize_linear.cc`).
     for ty in [DataType::U8, DataType::I8, DataType::U16, DataType::I16, DataType::I32] {
         let one = std::slice::from_ref(&ty);
@@ -97,6 +101,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     Ok(())
 }
 
+mod attention_quant;
 mod common;
 mod dynamic_quantize_matmul;
 mod matmul_integer16;

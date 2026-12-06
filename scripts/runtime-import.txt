@@ -183,6 +183,7 @@ crates/teseladb-infer-ops/src/contrib/misc/tests/pad.rs
 crates/teseladb-infer-ops/src/contrib/misc/tests/range.rs
 crates/teseladb-infer-ops/src/contrib/misc/tests/trilu.rs
 crates/teseladb-infer-ops/src/contrib/misc/tests/unique_op.rs
+crates/teseladb-infer-ops/src/contrib/quantized/attention_quant.rs
 crates/teseladb-infer-ops/src/contrib/quantized/common.rs
 crates/teseladb-infer-ops/src/contrib/quantized/dynamic_quantize_matmul.rs
 crates/teseladb-infer-ops/src/contrib/quantized/matmul_integer16.rs
