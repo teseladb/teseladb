@@ -4,7 +4,7 @@ use teseladb_bson::{Document, Value};
 
 use super::graph::{
     DEFAULT_MAX_EDGES, DEFAULT_NUM_EDGE_CANDIDATES, HNSW_OPTIONS, HnswOptions, INDEXING_METHOD,
-    IndexingMethod, MAX_EDGES, METHOD_HNSW, NUM_EDGE_CANDIDATES,
+    IndexingMethod, MAX_EDGES, METHOD_FLAT, METHOD_HNSW, NUM_EDGE_CANDIDATES,
 };
 use super::{VectorDefinition, VectorField};
 
@@ -108,6 +108,24 @@ fn hnsw_options_out_of_their_bounds_are_refused() {
     assert_eq!(
         error(&def(vector().with(HNSW_OPTIONS, max_edges))),
         format!("{at}.{MAX_EDGES}\" must be an integer")
+    );
+}
+
+#[test]
+fn indexing_method_is_flat_or_hnsw_and_flat_takes_no_graph_options() {
+    let flat = def(vector().with(INDEXING_METHOD, METHOD_FLAT));
+    assert_eq!(graph_of(&flat).method(), IndexingMethod::Flat);
+    assert_eq!(VectorDefinition::parse(&flat).expect("valid").normalized(), flat);
+    let at = format!("\"{PREFIX}fields[0].");
+    assert_eq!(
+        error(&def(vector().with(INDEXING_METHOD, "ivf"))),
+        format!("{at}{INDEXING_METHOD}\" must be one of [flat, hnsw]")
+    );
+    let both =
+        vector().with(INDEXING_METHOD, METHOD_FLAT).with(HNSW_OPTIONS, options(Some(32), None));
+    assert_eq!(
+        error(&def(both)),
+        format!("{at}{HNSW_OPTIONS}\" cannot be set with \"{INDEXING_METHOD}\" \"{METHOD_FLAT}\"")
     );
 }
 

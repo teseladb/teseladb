@@ -56,7 +56,11 @@ fn the_graphs_take_max_edges_and_num_edge_candidates_of_the_definition() {
     assert_eq!(plain.segments[0].graphs[0].hnsw.params(), GraphParams::default());
     assert_eq!(
         GraphParams::default(),
-        GraphParams { max_edges: 16, num_edge_candidates: DEFAULT_EF_CONSTRUCTION }
+        GraphParams {
+            max_edges: 16,
+            num_edge_candidates: DEFAULT_EF_CONSTRUCTION,
+            ..GraphParams::default()
+        }
     );
     assert!(plain.segments[0].graphs[0].hnsw.widest_node() <= 2 * 16);
 
@@ -65,8 +69,11 @@ fn the_graphs_take_max_edges_and_num_edge_candidates_of_the_definition() {
         let mut ix = VectorIndexer::new(def);
         ix.apply(spread(300));
         let g = &ix.segments[0].graphs[0].hnsw;
-        let want =
-            GraphParams { max_edges: edges as usize, num_edge_candidates: candidates as usize };
+        let want = GraphParams {
+            max_edges: edges as usize,
+            num_edge_candidates: candidates as usize,
+            ..GraphParams::default()
+        };
         assert_eq!(g.params(), want);
         assert!(g.widest_node() <= 2 * edges as usize, "{edges}: {}", g.widest_node());
         // Every setting finds the nearest documents of an exact search here.
@@ -80,7 +87,7 @@ fn a_segment_file_keeps_the_graph_parameters() {
     let mut ix = VectorIndexer::new(def.clone());
     ix.apply(spread(50));
     let files = ix.dump(teseladb_keys::Hlc { physical: 3, logical: 1 });
-    let want = GraphParams { max_edges: 32, num_edge_candidates: 800 };
+    let want = GraphParams { max_edges: 32, num_edge_candidates: 800, ..GraphParams::default() };
     // A `vector` field's vectors are read again from the documents: loaded again, the index
     // builds its graphs with the definition's parameters.
     let loaded = VectorIndexer::load(def, &files).expect("loads");
@@ -110,13 +117,17 @@ fn a_segment_file_keeps_the_graph_parameters() {
 fn a_graph_section_written_before_the_candidates_reads_with_the_default() {
     let vectors: Vec<Option<Vec<f32>>> =
         (0..20).map(|i| Some(vec![i as f32, (i * i) as f32 % 7.0])).collect();
-    let params = GraphParams { max_edges: 20, num_edge_candidates: 300 };
+    let params = GraphParams { max_edges: 20, num_edge_candidates: 300, ..GraphParams::default() };
     let space = (Similarity::Euclidean, Quantization::None);
     let g = Hnsw::build_with(2, space, params, vectors);
     let bytes = g.encode();
     assert_eq!(Hnsw::decode(&bytes).expect("decodes").params(), params);
+    assert!(!Hnsw::decode(&bytes).expect("decodes").params().flat);
     let older = &bytes[..bytes.len() - 2];
     let read = Hnsw::decode(older).expect("decodes");
-    assert_eq!(read.params(), GraphParams { max_edges: 20, num_edge_candidates: 100 });
+    assert_eq!(
+        read.params(),
+        GraphParams { max_edges: 20, num_edge_candidates: 100, ..GraphParams::default() }
+    );
     assert_eq!(read.vectors(), g.vectors());
 }

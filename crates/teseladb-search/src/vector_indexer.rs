@@ -27,7 +27,7 @@ use teseladb_types::GroupId;
 use crate::analysis::ANALYZERS_VERSION;
 use teseladb_embed::chunk::{ChunkConfig, ChunkingSpec, DEFAULT_MAX_TOKENS, MIN_MAX_TOKENS};
 
-use crate::definition::graph::GraphOptions;
+use crate::definition::graph::{GraphOptions, IndexingMethod};
 use crate::definition::{AutoEmbedField, Chunking, VectorDefinition, VectorField};
 pub use crate::embed_source::PassageVector;
 use crate::embed_source::{
@@ -118,6 +118,7 @@ fn graph_params(options: &GraphOptions) -> GraphParams {
         max_edges: usize::try_from(o.max_edges).unwrap_or(DEFAULT_M),
         num_edge_candidates: usize::try_from(o.num_edge_candidates)
             .unwrap_or(DEFAULT_EF_CONSTRUCTION),
+        flat: options.method() == IndexingMethod::Flat,
     }
 }
 

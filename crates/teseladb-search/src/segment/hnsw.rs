@@ -19,7 +19,8 @@
 //! and its components as `f32`; then the entry point (`u32`, `u32::MAX` for none), the top level,
 //! and per document with a vector its level and per level the `u32` count and numbers of its
 //! neighbours; last the `u16` candidates kept while building (`numEdgeCandidates`, 026 FR-077),
-//! which a section written before it leaves out and then reads as [`DEFAULT_EF_CONSTRUCTION`].
+//! which a section written before it leaves out and then reads as [`DEFAULT_EF_CONSTRUCTION`];
+//! and a `u8` 1 for a field with `indexingMethod: "flat"` (026 FR-074), whose nodes have no links.
 //! M is `maxEdges`.
 
 use std::cmp::Ordering;
@@ -40,18 +41,25 @@ pub const DEFAULT_EF_CONSTRUCTION: usize = 100;
 
 /// How a graph is built, from `hnswOptions` of its field (026 FR-077): `maxEdges`, the
 /// neighbours of a node on the upper levels (twice as many on level 0), and `numEdgeCandidates`,
-/// the candidates weighed when a node is linked.
+/// the candidates weighed when a node is linked; or `indexingMethod: "flat"` (026 FR-074), no
+/// links at all and every vector compared ([`crate::segment::flat`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GraphParams {
     /// `maxEdges`.
     pub max_edges: usize,
     /// `numEdgeCandidates`.
     pub num_edge_candidates: usize,
+    /// `indexingMethod: "flat"`.
+    pub flat: bool,
 }
 
 impl Default for GraphParams {
     fn default() -> GraphParams {
-        GraphParams { max_edges: DEFAULT_M, num_edge_candidates: DEFAULT_EF_CONSTRUCTION }
+        GraphParams {
+            max_edges: DEFAULT_M,
+            num_edge_candidates: DEFAULT_EF_CONSTRUCTION,
+            flat: false,
+        }
     }
 }
 
@@ -137,6 +145,8 @@ pub struct Hnsw {
     dims: usize,
     m: usize,
     ef_construction: usize,
+    /// `indexingMethod: "flat"`: no node is linked and a search compares every vector.
+    flat: bool,
     space: Space,
     vectors: Vec<Option<Vec<f32>>>,
     views: Vec<Option<Vec<f32>>>,
@@ -176,7 +186,7 @@ impl Hnsw {
         m: usize,
         vectors: Vec<Option<Vec<f32>>>,
     ) -> Hnsw {
-        let params = GraphParams { max_edges: m, num_edge_candidates: DEFAULT_EF_CONSTRUCTION };
+        let params = GraphParams { max_edges: m, ..GraphParams::default() };
         Hnsw::build_with(dims, (similarity, quantization), params, vectors)
     }
 
@@ -193,6 +203,7 @@ impl Hnsw {
             dims,
             m: params.max_edges.max(2),
             ef_construction: params.num_edge_candidates.max(1),
+            flat: params.flat,
             space,
             links: Vec::new(),
             vectors,
@@ -272,7 +283,10 @@ impl Hnsw {
     pub fn memory_bytes(&self) -> u64 {
         const HEADER: usize = std::mem::size_of::<Vec<f32>>();
         let vector = HEADER + self.dims * std::mem::size_of::<f32>();
-        let links = 2 * HEADER + 2 * self.m * std::mem::size_of::<u32>();
+        let links = match self.flat {
+            true => 0,
+            false => 2 * HEADER + 2 * self.m * std::mem::size_of::<u32>(),
+        };
         let bytes =
             self.vectors.len() * vector + self.views.len() * vector + self.links.len() * links;
         bytes as u64
@@ -286,7 +300,11 @@ impl Hnsw {
 
     /// The parameters it was built with.
     pub fn params(&self) -> GraphParams {
-        GraphParams { max_edges: self.m, num_edge_candidates: self.ef_construction }
+        GraphParams {
+            max_edges: self.m,
+            num_edge_candidates: self.ef_construction,
+            flat: self.flat,
+        }
     }
 
     /// The most neighbours any node has on level 0.
@@ -330,6 +348,9 @@ impl Hnsw {
     /// Algorithm 1: inserts `doc`.
     fn insert(&mut self, doc: u32) {
         self.insertions += 1;
+        if self.flat {
+            return;
+        }
         let level = self.level_of(doc);
         self.links[doc as usize] = vec![Vec::new(); level + 1];
         let Some(entry) = self.entry else {
@@ -461,6 +482,9 @@ impl Hnsw {
         num_candidates: usize,
         keep: impl Fn(u32) -> bool,
     ) -> Vec<Scored> {
+        if self.flat {
+            return super::flat::scan(&self.vectors, query, self.space.similarity, keep);
+        }
         let Some(entry) = self.entry.filter(|_| query.len() == self.dims) else {
             return Vec::new();
         };
@@ -519,6 +543,9 @@ impl Hnsw {
         }
         let ef = u16::try_from(self.ef_construction).unwrap_or(u16::MAX);
         out.extend_from_slice(&ef.to_le_bytes());
+        if self.flat {
+            out.push(1);
+        }
         out
     }
 
@@ -564,13 +591,19 @@ impl Hnsw {
             true => DEFAULT_EF_CONSTRUCTION,
             false => usize::from(r.u16()?),
         };
+        // A flat field's section ends with a 1.
+        let flat = match r.at < bytes.len() {
+            true if r.u8()? == 1 => true,
+            true => return Err(BAD),
+            false => false,
+        };
         if r.at != bytes.len() || entry.is_some_and(|e| links[e as usize].is_empty()) {
             return Err(BAD);
         }
         let space = Space { similarity, quantization, range };
         let views = vectors.iter().map(|v| v.as_ref().map(|v| space.view(v))).collect();
         let insertions = 0;
-        Ok(Hnsw { dims, m, ef_construction, space, vectors, views, links, entry, insertions })
+        Ok(Hnsw { dims, m, ef_construction, flat, space, vectors, views, links, entry, insertions })
     }
 }
 
