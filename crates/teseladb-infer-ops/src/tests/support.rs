@@ -112,6 +112,8 @@ pub(crate) struct OpTester {
     outputs: Vec<Operand>,
     rtol: f64,
     atol: f64,
+    /// Limit of the memory of the test's tensors and of the job the node runs in.
+    memory_limit: usize,
     memory: JobMemory,
     parallel: InTurn,
     /// Whether the kernel gets the chance to reorder its weights before the run, as a prepared model gives it (the
@@ -139,6 +141,7 @@ impl OpTester {
             outputs: Vec::new(),
             rtol: DEFAULT_RTOL,
             atol: DEFAULT_ATOL,
+            memory_limit: TEST_MEMORY_BYTES,
             memory: JobMemory::new(TEST_MEMORY_BYTES),
             parallel: InTurn { threads: 1, tasks: Cell::new(0) },
             pre_pack: true,
@@ -163,6 +166,18 @@ impl OpTester {
     /// unknown, as the original's `AddShapeToTensorData`: without them the kernel meets a wrong shape first.
     pub(crate) fn add_shape_to_tensor_data(&mut self, add_shape: bool) -> &mut Self {
         self.shape_to_tensor_data = add_shape;
+        self
+    }
+
+    /// Gives the test's tensors and the node's job `bytes` of memory each, for a test whose shapes need more than
+    /// the default; it comes before the inputs and outputs.
+    pub(crate) fn set_job_memory(&mut self, bytes: usize) -> &mut Self {
+        assert!(
+            self.inputs.is_empty() && self.outputs.is_empty(),
+            "the job memory is set before the inputs and outputs"
+        );
+        self.memory_limit = bytes;
+        self.memory = JobMemory::new(bytes);
         self
     }
 
@@ -365,7 +380,7 @@ impl OpTester {
                 if t.missing { KernelOutput::unused() } else { KernelOutput::new(t.tensor.dtype()) }
             })
             .collect();
-        let mut memory = JobMemory::new(TEST_MEMORY_BYTES);
+        let mut memory = JobMemory::new(self.memory_limit);
         let mut ctx = KernelContext::new(node, &inputs, &mut slots, &mut memory, &self.parallel);
         kernel.compute(&mut ctx).map_err(|e| e.to_string())?;
         slots
