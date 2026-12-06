@@ -43,7 +43,10 @@ fn second_nodes(
         NodeSequence::DqQ => (match_dq_node, match_q_node),
     };
     let edges = graph.output_edges(first);
-    if !graph.node(first).is_some_and(match_first) || edges.is_empty() {
+    if !graph.node(first).is_some_and(match_first)
+        || edges.is_empty()
+        || graph.node_produces_graph_output(first)
+    {
         return None;
     }
     let mut seconds: Vec<usize> = edges.iter().map(|e| e.dst).collect();
@@ -78,8 +81,15 @@ fn clean_up_node_sequence(
     else {
         return false;
     };
-    let source =
-        graph.input_edges(first).first().filter(|_| graph.input_edges(first).len() == 1).copied();
+    // The node before the pair may take over the graph output only when the pair alone reads its value and that
+    // value is not a graph output itself.
+    let source_alone =
+        graph.consumers(first_input).len() == 1 && !graph.is_graph_output(first_input);
+    let source = graph
+        .input_edges(first)
+        .first()
+        .filter(|_| graph.input_edges(first).len() == 1 && source_alone)
+        .copied();
     for &second in &seconds {
         if graph.node_produces_graph_output(second) {
             let Some(output) =

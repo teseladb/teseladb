@@ -53,7 +53,7 @@ use super::attention_fusion_helper::{
     PathV, PathVNodes, RESHAPE, SOFTMAX, TRANSPOSE, cast_mask_to_int32, check_nodes_in_path_k,
     check_nodes_in_path_q, check_nodes_in_path_v, edges_out, fuse_gpt_attention, has_ints,
     input_count, is_op, match_input_mask_subgraph, match_input_mask_subgraph_distil_bert,
-    set_distil_bert_mask_nodes_to_remove, set_mask_nodes_to_remove, step,
+    only_internal, set_distil_bert_mask_nodes_to_remove, set_mask_nodes_to_remove, step,
 };
 use super::utils::{
     initialized_weight, input_at, is_initializer, known_dims, new_node, output0,
@@ -694,7 +694,10 @@ fn fuse_sub_graph_qk_impl(
     let q = graph.find_path(last, true, &branch(0))?;
     let [q_transpose, q_reshape, q_add, q_matmul, q_root] = q[..] else { return None };
     let hidden = ctx.hidden_size;
+    // The projections of q and k go into the fused node: no other node may read them.
     if q_root != ctx.layer_norm
+        || !only_internal(graph, q_matmul)
+        || !only_internal(graph, q_add)
         || !check_nodes_in_path_q(
             graph,
             weights,
@@ -712,6 +715,8 @@ fn fuse_sub_graph_qk_impl(
     let k = graph.find_path(qk_matmul, true, &branch(1))?;
     let [k_transpose, k_reshape, k_add, k_matmul, k_root] = k[..] else { return None };
     if k_root != ctx.layer_norm
+        || !only_internal(graph, k_matmul)
+        || !only_internal(graph, k_add)
         || !check_nodes_in_path_k(
             graph,
             weights,

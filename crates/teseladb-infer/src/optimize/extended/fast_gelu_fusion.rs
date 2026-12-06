@@ -105,6 +105,7 @@ fn first_formula(
 ) -> Option<Formula> {
     if !is_op(graph, mul1, "Mul", &BINARY_VERSIONS)
         || output_edges_count(graph, mul1) != 1
+        || graph.node_produces_graph_output(mul1)
         || !is_supported_data_type(graph, mul1, &SUPPORTED_TYPES)
     {
         return None;
@@ -146,6 +147,7 @@ fn second_formula(
     if !is_op(graph, pow1, "Pow", &[7, 12, 13, 15])
         || graph.node(pow1).is_none_or(|n| n.inputs.len() != 2)
         || output_edges_count(graph, pow1) != 1
+        || graph.node_produces_graph_output(pow1)
         || !is_supported_data_type(graph, pow1, &SUPPORTED_TYPES)
         || !is_initializer_with_expected_value(graph, weights, input_at(graph, pow1, 1), 3.0)
     {

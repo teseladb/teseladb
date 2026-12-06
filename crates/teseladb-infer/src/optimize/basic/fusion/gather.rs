@@ -315,6 +315,7 @@ impl GatherToSliceFusion {
         let edges = graph.output_edges(range_index);
         if !is_supported_optype_version_and_domain(&range, "Range", &[11, 27], STANDARD)
             || edges.len() != 1
+            || graph.node_produces_graph_output(range_index)
         {
             return false;
         }

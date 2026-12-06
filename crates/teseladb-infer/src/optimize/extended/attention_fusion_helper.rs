@@ -798,6 +798,9 @@ pub(super) fn check_nodes_in_path_q(
     num_heads: i64,
     head_size: i64,
 ) -> bool {
+    if !only_internal(graph, q_reshape) || !only_internal(graph, q_transpose) {
+        return false;
+    }
     if !reshapes_to_heads(graph, weights, q_reshape, num_heads, head_size) {
         return false;
     }
@@ -806,6 +809,12 @@ pub(super) fn check_nodes_in_path_q(
     let expected = (head_size as f32).sqrt();
     is_initialized_with_expected_value(graph, weights, input_at(graph, qk_div, 1), expected)
         && swaps_middle_two(graph, q_transpose)
+}
+
+/// Whether one node alone reads node `node` and none of its outputs is a graph output, as the original's checks of
+/// `GetOutputEdgesCount() != 1 || NodeProducesGraphOutput`.
+pub(super) fn only_internal(graph: &Editor, node: usize) -> bool {
+    graph.output_edges(node).len() == 1 && !graph.node_produces_graph_output(node)
 }
 
 /// Whether a `Reshape` takes its input to `(0, 0 or -1, num_heads, head_size)`.
@@ -832,6 +841,9 @@ pub(super) fn check_nodes_in_path_k(
     head_size: i64,
     transpose_optimized_pattern: bool,
 ) -> bool {
+    if !only_internal(graph, k_reshape) || !only_internal(graph, k_transpose) {
+        return false;
+    }
     let Some(perm) = graph.node(k_transpose).and_then(|n| ints_attribute(n, "perm")) else {
         return false;
     };
@@ -962,7 +974,7 @@ fn match_gpt_attention(
         let mut concat = graph.input_node(qk_matmul, 1)?;
         if is_op(graph, concat, "Transpose", TRANSPOSE) {
             transpose_optimized_pattern = true;
-            if !swaps_last_two(graph, concat) {
+            if !only_internal(graph, concat) || !swaps_last_two(graph, concat) {
                 return None;
             }
             opt_k_transpose = Some(concat);

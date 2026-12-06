@@ -688,6 +688,75 @@ fn quick_gelu_fusion_current_opset_test() {
     assert_eq!(count(&g, "Sigmoid"), 0);
 }
 
+/// The original's `GraphTransformationTests.FusionPreservesPublicAndSharedValues`: each graph has a value that is a
+/// graph output or that another node reads inside a pattern a fusion would take; the whole pipeline (with the Q/DQ
+/// cleanup where the original turns it on) leaves a graph that passes the check of structure of the load.
+#[test]
+fn fusion_preserves_public_and_shared_values() {
+    use crate::optimize::basic::test_kernels::registry;
+    use crate::optimize::pipeline::{PipelineOptions, optimize};
+    let models: [(&str, &'static [u8], bool); 7] = [
+        ("matmul_transpose_public_cast", graph_file!("fusion/matmul_transpose_public_cast"), false),
+        ("gather_to_slice_public_range", graph_file!("fusion/gather_to_slice_public_range"), false),
+        ("fast_gelu_public_entry", graph_file!("fusion/fast_gelu_public_entry"), false),
+        (
+            "attention_public_past_key_transpose",
+            graph_file!("fusion/attention_public_past_key_transpose"),
+            false,
+        ),
+        (
+            "attention_public_qk_intermediate",
+            graph_file!("fusion/attention_public_qk_intermediate"),
+            false,
+        ),
+        ("qdq_public_first_node", graph_file!("fusion/qdq_public_first_node"), true),
+        ("qdq_shared_source_value", graph_file!("fusion/qdq_shared_source_value"), true),
+    ];
+    // Some files import domains out of the port (FR-090) that none of their nodes uses: they load without them.
+    let load = |bytes: &'static [u8]| {
+        let limits = Limits::default();
+        let mut model = onnx::proto::parse_model(bytes, &limits, &NoExternalFiles).expect("parses");
+        model.opset_import.retain(|o| {
+            let domain = onnx::normalize_domain(o.domain);
+            domain == teseladb_names::ONNX_DOMAIN_DEFAULT
+                || teseladb_names::ONNX_DOMAINS.contains(&domain)
+        });
+        single_precision(&mut model.graph);
+        onnx::check_model(&model).expect("the file passes its checks");
+        let loaded = from_onnx(model).expect("the model loads");
+        let model = infer_model(&loaded.model, &loaded.weights).expect("the types are inferred");
+        (model.graph, loaded.weights)
+    };
+    let kernels = registry();
+    for (name, bytes, enable_quant_qdq_cleanup) in models {
+        let (mut g, mut w) = load(bytes);
+        let outputs: Vec<String> =
+            g.outputs.iter().map(|&o| g.values[o as usize].name.clone()).collect();
+        let options = PipelineOptions { enable_quant_qdq_cleanup, ..PipelineOptions::default() };
+        optimize(&mut g, &mut w, &options, &kernels).expect("the pipeline runs");
+        let model = Model { opsets: Vec::new(), graph: g.clone(), functions: Vec::new() };
+        if let Err(e) = check_model(&model, w.len(), &GraphLimits::default()) {
+            panic!("{name}: the graph fails its checks: {e:?}");
+        }
+        for output in &outputs {
+            let id = g.value_id(output).expect("the output value");
+            let produced = g.nodes.iter().any(|n| n.outputs.contains(&Some(id)))
+                || g.inputs.contains(&id)
+                || g.initializers.iter().any(|i| i.value == id);
+            assert!(produced && g.outputs.contains(&id), "{name}: output {output} is lost");
+        }
+        // Every value a node reads is still written by a node, a graph input or a weight.
+        for node in &g.nodes {
+            for &v in node.inputs.iter().flatten() {
+                let written = g.nodes.iter().any(|n| n.outputs.contains(&Some(v)))
+                    || g.inputs.contains(&v)
+                    || g.initializers.iter().any(|i| i.value == v);
+                assert!(written, "{name}: {} reads an unwritten value", node.name);
+            }
+        }
+    }
+}
+
 /// The original's `BuildCpuErfGeluPattern<T>`: `x * (Erf(x / sqrt 2) + 1) * 0.5` of `dtype`.
 fn erf_gelu_of(dtype: DataType, opset: i64) -> (Graph, Vec<Weight<'static>>) {
     let mut b = Builder::named("erf_gelu");
