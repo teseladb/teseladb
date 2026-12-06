@@ -6,6 +6,7 @@
 //! - [`node_unit`], a node or a group of a node with its quantize and dequantize nodes, seen as one operation.
 
 pub mod basic;
+pub mod extended;
 pub mod graph_edit;
 pub mod node_unit;
 pub mod rule;
