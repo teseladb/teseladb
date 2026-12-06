@@ -479,14 +479,17 @@ pub fn join_cluster_with(
                 Err(e) => last = format!("{addr}: {e}"),
             }
         }
+        // The round is reported before the deadline is looked at: a first round that outlasts the
+        // deadline (a seed that takes the connection and never answers, a loaded machine) is
+        // logged too.
         let now = Instant::now();
-        if now >= end {
-            return Err(NodeError::Join(format!("could not join the cluster: {last}")));
-        }
         if now >= next_report {
             let ms = now.duration_since(start).as_millis();
             log.step("join attempt failed", &[("last", &last), ("ms", &ms)]);
             next_report = now + JOIN_REPORT;
+        }
+        if now >= end {
+            return Err(NodeError::Join(format!("could not join the cluster: {last}")));
         }
         thread::sleep(JOIN_RETRY);
     }
@@ -2431,6 +2434,38 @@ mod tests {
             lines.iter().filter(|l| l.starts_with("join attempt failed")).collect();
         assert_eq!(failed.len(), 1, "{lines:?}");
         assert!(failed[0].contains(&dead), "{lines:?}");
+    }
+
+    /// The first failed round is logged even when the deadline passes during it: under load, or
+    /// with a seed that takes the connection and never answers, the first round alone outlasts
+    /// the deadline, and the join gave up without one line about its attempts.
+    #[test]
+    fn a_first_round_that_outlasts_the_deadline_is_logged() {
+        // Bound and kept: the connection waits in its backlog and the handshake gets no answer.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = silent.local_addr().unwrap().to_string();
+        let req = JoinRequest {
+            name: "joining".to_owned(),
+            peer_addr: "127.0.0.1:1".to_owned(),
+            http_addr: String::new(),
+            native_addr: String::new(),
+            cores: 1,
+            inference: Vec::new(),
+        };
+        let (log, lines) = captured();
+        let deadline = Duration::from_millis(100);
+        let Err(NodeError::Join(e)) =
+            join_cluster_with(std::slice::from_ref(&addr), &req, deadline, None, &log)
+        else {
+            panic!("the join should fail");
+        };
+        assert!(e.contains(&addr), "{e}");
+        let lines = lines.lock().unwrap();
+        let failed: Vec<_> =
+            lines.iter().filter(|l| l.starts_with("join attempt failed")).collect();
+        assert_eq!(failed.len(), 1, "{lines:?}");
+        assert!(failed[0].contains(&addr), "{lines:?}");
+        drop(silent);
     }
 
     #[test]
