@@ -19,6 +19,8 @@ pub mod sequence;
 pub mod validate;
 
 #[cfg(test)]
+mod constant_inputs_tests;
+#[cfg(test)]
 mod memory_tests;
 #[cfg(test)]
 mod prepare_tests;
