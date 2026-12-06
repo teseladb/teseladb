@@ -3,7 +3,8 @@
 //! (A and B transposed first with `transA` and `transB`) plus C in int32, then each sum scaled by
 //! `alpha · a_scale · b_scale` (B's scale for the tensor or per column) and, with Y's scale and zero point,
 //! requantized into Y, else written as floats. The product is the quantized product of `MatMulIntegerBase`
-//! (`quantization::matmul_integer`, with a weight `B` packed before the first run when it is not transposed).
+//! (`quantization::matmul_integer`, with a weight `B` of the graph packed before the first run, transposed first with
+//! `transB`).
 
 use teseladb_infer::exec::{KernelContext, KernelError, KernelInfo, OpKernel};
 use teseladb_infer::tensor::{DataType, Tensor, TensorShape};
@@ -14,7 +15,9 @@ use teseladb_infer_math::quant::{Requant, RequantScale, Window, requantize_outpu
 use super::common::{invalid, is_scalar_or_1_element_vector, quant_error};
 use crate::math::linalg::gemm::{GemmHelper, broadcast_bias};
 use crate::quantization::common::bytes;
-use crate::quantization::matmul_integer::{Batch, MatMulIntegerBase, gemm};
+use crate::quantization::matmul_integer::{
+    Batch, MatMulIntegerBase, gemm, transpose_bytes as transpose,
+};
 
 const IN_A: usize = 0;
 const IN_A_SCALE: usize = 1;
@@ -36,24 +39,16 @@ struct QGemm {
 }
 
 pub(super) fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    let trans_b = info.attr_int_or("transB", 0)? != 0;
+    let mut base = MatMulIntegerBase::new(info, IN_B);
+    base.b_transposed = trans_b;
     Ok(Box::new(QGemm {
-        base: MatMulIntegerBase::new(info, IN_B),
+        base,
         trans_a: info.attr_int_or("transA", 0)? != 0,
-        trans_b: info.attr_int_or("transB", 0)? != 0,
+        trans_b,
         alpha: info.attr_float_or("alpha", 1.0)?,
         float_kernel: FloatKernel::detect(),
     }))
-}
-
-/// The rows by columns matrix `data` transposed (the original's `TransPoseInputData`).
-fn transpose(data: &[u8], rows: usize, cols: usize) -> Vec<u8> {
-    let mut out = vec![0u8; data.len()];
-    for r in 0..rows {
-        for c in 0..cols {
-            out[c * rows + r] = data[r * cols + c];
-        }
-    }
-    out
 }
 
 /// The original's `CheckInputs`.
@@ -91,9 +86,6 @@ fn check_inputs(ctx: &KernelContext<'_>, n: usize) -> Result<(), KernelError> {
 
 impl OpKernel for QGemm {
     fn pre_pack(&mut self, input: usize, weight: &Tensor<'_>) -> Result<bool, KernelError> {
-        if self.trans_b {
-            return Ok(false);
-        }
         self.base.pre_pack(input, weight)
     }
 

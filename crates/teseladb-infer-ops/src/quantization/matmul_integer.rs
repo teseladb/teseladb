@@ -41,6 +41,8 @@ pub(crate) struct MatMulIntegerBase {
     pub(crate) a_signed: bool,
     pub(crate) b_index: usize,
     pub(crate) packed_b: Option<PackedB>,
+    /// Whether the operator reads `B` transposed (the original's `IsBTransposed`, QGemm's `transB`).
+    pub(crate) b_transposed: bool,
 }
 
 impl MatMulIntegerBase {
@@ -50,10 +52,12 @@ impl MatMulIntegerBase {
             a_signed: info.input_type(0) == Some(DataType::I8),
             b_index,
             packed_b: None,
+            b_transposed: false,
         }
     }
 
-    /// The original's `PrePack`: a weight `B` of two dimensions packed for the product.
+    /// The original's `PrePack`: a weight `B` of two dimensions packed for the product, transposed first when the
+    /// operator reads it transposed. The packed weight keeps the shape of the input.
     pub(crate) fn pre_pack(
         &mut self,
         input: usize,
@@ -62,9 +66,14 @@ impl MatMulIntegerBase {
         if input != self.b_index || weight.shape().rank() != 2 {
             return Ok(false);
         }
-        let (k, n) = (weight.shape().dims()[0], weight.shape().dims()[1]);
+        let (rows, cols) = (weight.shape().dims()[0], weight.shape().dims()[1]);
         let signed = weight.dtype() == DataType::I8;
         let data = bytes(weight)?;
+        let (k, n, data) = if self.b_transposed {
+            (cols, rows, Cow::Owned(transpose_bytes(&data, rows, cols)))
+        } else {
+            (rows, cols, data)
+        };
         let b = QuantOperand { data: &data, ld: n, signed };
         let packed = PackedQuantB::new(self.kernel, self.a_signed, n, k, b)
             .map_err(|e| invalid(e.to_string()))?;
@@ -83,6 +92,17 @@ impl MatMulIntegerBase {
             (None, None) => Err(KernelError::MissingInput { index: self.b_index }),
         }
     }
+}
+
+/// The `rows × cols` matrix `data` transposed (the original's `TransPoseInputData`).
+pub(crate) fn transpose_bytes(data: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    let mut out = vec![0u8; data.len()];
+    for r in 0..rows {
+        for c in 0..cols {
+            out[c * rows + r] = data[r * cols + c];
+        }
+    }
+    out
 }
 
 /// One product of a batch: the offsets of its `A`, `B`, zero points of `B` and output.

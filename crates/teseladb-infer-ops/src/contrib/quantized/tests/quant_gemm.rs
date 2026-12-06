@@ -183,6 +183,48 @@ fn gemv() {
     }
 }
 
+/// One QGemm of `u8` A (3 by 7) and `i8` B per column, with C, B transposed or not and given as a weight of the graph
+/// or as an input: its float output and the number of weights the kernel packed.
+fn qgemm_with_b(trans_b: bool, b_constant: bool) -> (Vec<f32>, usize) {
+    let (m, n, k) = (3usize, 5usize, 7usize);
+    let a: Vec<u8> = (0..m * k).map(|i| (i * 37 % 251) as u8).collect();
+    let b: Vec<i8> = (0..n * k).map(|i| ((i * 53 % 200) as i32 - 100) as i8).collect();
+    let b_scale: Vec<f32> = (0..n).map(|i| 0.002 + 0.0005 * i as f32).collect();
+    let b_zero_point: Vec<i8> = (0..n).map(|i| i as i8 - 2).collect();
+    let c: Vec<i32> = (0..m * n).map(|i| i as i32 * 11 - 70).collect();
+    let mut test = OpTester::with_domain("QGemm", 1, ONNX_DOMAIN_CONTRIB);
+    test.add_attribute_int("transB", i64::from(trans_b));
+    test.add_attribute_float("alpha", 1.5);
+    test.add_input::<u8>(&[m, k], &a);
+    test.add_input::<f32>(&[], &[0.0035]);
+    test.add_input::<u8>(&[], &[121]);
+    let b_dims = if trans_b { [n, k] } else { [k, n] };
+    test.add_input_initializer::<i8>(&b_dims, &b, b_constant);
+    test.add_input::<f32>(&[n], &b_scale);
+    test.add_input::<i8>(&[n], &b_zero_point);
+    test.add_input::<i32>(&[m, n], &c);
+    test.add_optional_input_edge::<f32>();
+    test.add_optional_input_edge::<u8>();
+    test.add_output::<f32>(&[m, n], &vec![0.0; m * n]);
+    test.set_pre_pack(true);
+    let outputs = test.outputs().unwrap_or_else(|e| panic!("QGemm: {e}"));
+    let y = outputs[0].to_vec::<f32>().expect("float output");
+    (y, test.pre_packed_weights())
+}
+
+// A weight B of the graph, transposed or not, is packed before the first run (the original's `PrePack`) and gives the
+// values of the same B given as an input.
+#[test]
+fn constant_b_is_packed_and_matches_the_input_b() {
+    for trans_b in [false, true] {
+        let (from_input, packed_input) = qgemm_with_b(trans_b, false);
+        let (from_constant, packed_constant) = qgemm_with_b(trans_b, true);
+        assert_eq!(packed_input, 0, "transB {trans_b}: an input B is not packed");
+        assert_eq!(packed_constant, 1, "transB {trans_b}: a constant B is packed");
+        assert_eq!(from_constant, from_input, "transB {trans_b}");
+    }
+}
+
 // QuantGemmTest.GEMM
 #[test]
 fn gemm() {
