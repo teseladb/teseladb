@@ -110,6 +110,15 @@ impl PreparedGraph {
     pub fn with_model<R>(&self, f: impl for<'q> FnOnce(&'q GraphModel<'q>) -> R) -> R {
         self.chain.with(|_, _, model| f(model))
     }
+
+    /// Runs `f` with the model file and the prepared model: an inference thread reads the tokenizer from the first and
+    /// makes its executor from the second.
+    pub fn with_file_model<R>(
+        &self,
+        f: impl for<'q> FnOnce(&'q ModelFile<'q>, &'q GraphModel<'q>) -> R,
+    ) -> R {
+        self.chain.with(|_, (file, _), model| f(file, model))
+    }
 }
 
 impl Drop for PreparedGraph {

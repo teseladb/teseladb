@@ -110,7 +110,15 @@ impl UsageSource for crate::backend::ServerBackend {
 
     fn derived_indexes(&mut self, collection: u32) -> Result<Vec<u64>, CommandError> {
         let indexes = Backend::search_indexes(self, collection)?;
-        Ok(indexes.iter().filter(|e| e.derives()).map(|e| e.derived_index()).collect())
+        // A provider's index derives without the catalog; one of level 2 needs it (026 FR-084).
+        let catalog = match indexes.iter().all(|e| e.models.is_empty() || e.derives()) {
+            true => None,
+            false => Some(Backend::embed_models(self)?.models),
+        };
+        let derives = |e: &&teseladb_meta::indexes::SearchIndexEntry| {
+            e.derives() || catalog.as_ref().is_some_and(|c| e.derives_in(c))
+        };
+        Ok(indexes.iter().filter(derives).map(|e| e.derived_index()).collect())
     }
 
     fn derived_bytes(&mut self, span: (&[u8], &[u8])) -> Result<u64, CommandError> {

@@ -107,6 +107,10 @@ name = "inference_pool"
 harness = false
 
 [[test]]
+name = "embed_encoder_index"
+harness = false
+
+[[test]]
 name = "embed_providers"
 harness = false
 

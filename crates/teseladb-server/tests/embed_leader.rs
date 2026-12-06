@@ -310,6 +310,34 @@ fn an_encoder_failure_is_tried_again_and_then_gives_no_vector() {
     assert_eq!(leader.next_batch(ID, 1).texts(), vec!["perro"]);
 }
 
+/// 026 T317 (FR-069, FR-084): the orders of a batch the inference threads embedded: a version whose texts all have a
+/// vector gets its passages, and one with a text the encoder gave none goes back to its queue, and then gets «no
+/// vector» once it fails again; the other versions are not held back by it.
+#[test]
+fn a_batch_of_the_inference_threads_gives_passages_and_tries_a_failed_text_again() {
+    let mut leader = EmbedLeader::new(CAP);
+    leader.assume(ID, SHAPE, v(9), v(0), [committed(1, 10, "gato"), committed(2, 11, "broken")]);
+    let batch = leader.next_batch(ID, 2);
+    assert_eq!(batch.texts(), vec!["gato", "broken"]);
+    let results =
+        vec![Ok(vec![0.5; DIMS as usize]), Err("a value that is not a number".to_owned())];
+    let made = leader.encoder_orders(ID, &batch, &results).expect("the orders");
+    assert_eq!(made.orders.len(), 1);
+    assert!(matches!(&made.orders[0].content, Content::Passages(p) if p.len() == 1));
+    assert_eq!(made.done.iter().map(|p| p.version).collect::<Vec<_>>(), [v(10)]);
+    assert_eq!(made.retried.iter().map(|p| p.version).collect::<Vec<_>>(), [v(11)]);
+    for p in &made.done {
+        leader.proposed(ID, &p.document, p.version);
+    }
+    let again = leader.next_batch(ID, 2);
+    assert_eq!(again.texts(), vec!["broken"], "the failed text once more");
+    let results = vec![Err("a value that is not a number".to_owned())];
+    let made = leader.encoder_orders(ID, &again, &results).expect("the orders");
+    assert_eq!(made.orders.len(), 1);
+    assert_eq!(made.orders[0].content, Content::NoVector(Reason::EncoderFailed));
+    assert_eq!((made.done.len(), made.retried.len()), (1, 0));
+}
+
 #[test]
 fn a_version_halfway_proposes_only_the_chunks_that_are_missing() {
     let mut leader = EmbedLeader::new(CAP);

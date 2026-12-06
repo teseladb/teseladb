@@ -143,6 +143,25 @@ fn an_index_of_several_models_lists_each_in_the_order_of_its_definition() {
     assert_eq!(inside.map(|s| s.sends_text_outside), Some(false));
 }
 
+/// 026 T317 (FR-084): an index of a model of level 2 takes its vectors from derived writes, as one of a provider's
+/// does; one of level 1 embeds where it indexes, and a pin the catalog lost derives nothing.
+#[test]
+fn an_index_of_level_two_derives_its_vectors_and_one_of_level_one_does_not() {
+    let c = catalog();
+    assert!(index(&[ENCODER]).derives_in(&c));
+    assert!(!index(&[STATIC]).derives_in(&c));
+    assert!(!index(&[ENCODER, STATIC]).derives_in(&c), "every pin has to derive");
+    let mut provided = index(&[]);
+    provided.models = vec![SearchModelPin::provider(PROVIDER, 1)];
+    assert!(provided.derives_in(&c));
+    let mut lost = c.clone();
+    lost.models.clear();
+    assert!(!index(&[ENCODER]).derives_in(&lost));
+    let mut search = index(&[ENCODER]);
+    search.kind = SearchIndexKind::Search;
+    assert!(!search.derives_in(&c), "only a vectorSearch index");
+}
+
 #[test]
 fn one_pin_the_catalog_no_longer_has_hides_the_embedding_of_the_index() {
     let mut c = catalog();

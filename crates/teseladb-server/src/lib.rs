@@ -49,6 +49,7 @@ pub mod diag;
 pub mod diagnostic_capture;
 pub mod embed_catalog;
 pub mod embed_driver;
+pub mod embed_infer;
 pub mod embed_leader;
 pub mod embed_metrics;
 pub mod embed_models;
