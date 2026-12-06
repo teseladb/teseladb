@@ -92,6 +92,12 @@ crates/teseladb-infer/src/optimize/basic/elimination/unsqueeze.rs
 crates/teseladb-infer/src/optimize/basic/elimination_tests.rs
 crates/teseladb-infer/src/optimize/graph_edit.rs
 crates/teseladb-infer/src/optimize/node_unit.rs
+crates/teseladb-infer/src/optimize/qdq/tests.rs
+crates/teseladb-infer/src/optimize/qdq/tests/double_qdq.rs
+crates/teseladb-infer/src/optimize/qdq/tests/ensure_unique_dq.rs
+crates/teseladb-infer/src/optimize/qdq/tests/final_cleanup.rs
+crates/teseladb-infer/src/optimize/qdq/tests/quant_fusion.rs
+crates/teseladb-infer/src/optimize/qdq/tests/where_dummy_dq.rs
 crates/teseladb-infer/src/optimize/rule.rs
 crates/teseladb-infer/src/optimize/selector_action.rs
 crates/teseladb-infer/src/optimize/tests.rs
