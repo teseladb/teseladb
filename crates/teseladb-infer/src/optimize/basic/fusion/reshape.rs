@@ -10,13 +10,13 @@
 //! Squeeze and Unsqueeze nodes after it when the output shape of the last one is known.
 
 use super::STANDARD;
-use super::utils::{
-    attribute_ints, compare_shape, constant_ints, dims, is_full_shape_node, is_initializer,
-    is_initializer_with_expected_value, is_shape_known_on_all_dims, known_size,
-    remove_nodes_with_one_output_bottom_up, same_dim, validate_shape,
-};
+use super::utils::{compare_shape, dims, is_shape_known_on_all_dims, known_size, same_dim};
 use crate::model::{Initializer, Node, ValueType, Weight};
 use crate::optimize::OptimizeError;
+use crate::optimize::extended::utils::{
+    ints_attribute, is_full_shape_node, is_initialized_with_expected_int, is_initializer,
+    remove_nodes_with_one_output_bottom_up, tensor_from_initializer, validate_shape,
+};
 use crate::optimize::graph_edit::{
     EdgeEndToMatch, Editor, is_supported_optype_version_and_domain, matches_op_since_version,
 };
@@ -59,9 +59,9 @@ fn input(graph: &Editor, node: usize, index: usize) -> Option<u32> {
 fn unsqueeze_axes(graph: &Editor, weights: &[Weight<'_>], unsqueeze: usize) -> Option<Vec<i64>> {
     let node = graph.node(unsqueeze)?;
     if matches_op_since_version(node, &UNSQUEEZE_AXES_ATTRIBUTE) {
-        return attribute_ints(node, "axes");
+        return ints_attribute(node, "axes");
     }
-    constant_ints(graph, weights, node.inputs.get(1).copied().flatten())
+    tensor_from_initializer(graph, weights, node.inputs.get(1).copied().flatten())
 }
 
 fn axes_are_zero(graph: &Editor, weights: &[Weight<'_>], unsqueeze: usize) -> bool {
@@ -90,7 +90,7 @@ fn match_linear_subgraph_1(graph: &Editor, concat: usize, root: usize) -> bool {
         return false;
     }
     let Some(add_b) = input(graph, add, 1) else { return false };
-    if !is_initializer(graph, add_b) || !is_shape_known_on_all_dims(graph, Some(add_b), 1) {
+    if !is_initializer(graph, Some(add_b)) || !is_shape_known_on_all_dims(graph, Some(add_b), 1) {
         return false;
     }
     let Some(Dim::Value(hidden)) = dims(graph, Some(add_b)).and_then(|d| d.first()) else {
@@ -171,7 +171,7 @@ fn match_one_element_output_subgraph_1(
         return true;
     }
     let expected = i64::try_from(gather_index).unwrap_or(-1);
-    is_initializer_with_expected_value(graph, weights, input(graph, gather, 1), expected)
+    is_initialized_with_expected_int(graph, weights, input(graph, gather, 1), expected)
         && match_shape(graph, concat, shape, root, expected)
 }
 
@@ -198,13 +198,13 @@ fn match_one_element_output_subgraph_2(
     let Some(slice_node) = graph.node(slice) else { return false };
     let (starts, ends) = if graph.input_edges(slice).len() >= SLICE_INPUT_EDGES_WITH_INPUTS {
         (
-            constant_ints(graph, weights, input(graph, slice, 1)).unwrap_or_default(),
-            constant_ints(graph, weights, input(graph, slice, 2)).unwrap_or_default(),
+            tensor_from_initializer(graph, weights, input(graph, slice, 1)).unwrap_or_default(),
+            tensor_from_initializer(graph, weights, input(graph, slice, 2)).unwrap_or_default(),
         )
     } else {
         (
-            attribute_ints(slice_node, "starts").unwrap_or_default(),
-            attribute_ints(slice_node, "ends").unwrap_or_default(),
+            ints_attribute(slice_node, "starts").unwrap_or_default(),
+            ints_attribute(slice_node, "ends").unwrap_or_default(),
         )
     };
     let ([start], [end]) = (starts.as_slice(), ends.as_slice()) else { return false };
@@ -272,7 +272,7 @@ fn fused_shape(
     }
     let mut shape: Vec<i64> = Vec::with_capacity(concat_node.inputs.len());
     for (i, value) in concat_node.inputs.iter().enumerate() {
-        if let Some(values) = constant_ints(graph, weights, *value) {
+        if let Some(values) = tensor_from_initializer(graph, weights, *value) {
             shape.extend(values);
         } else if match_one_element_output_subgraph_1(
             graph,

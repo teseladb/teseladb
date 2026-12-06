@@ -298,6 +298,21 @@ pub fn is_initializer_with_expected_int(
         .is_some_and(|v| v.first() == Some(&expected))
 }
 
+/// Whether a value is a scalar weight of this graph, constant or not, of an integer type equal to `expected`, as the
+/// original's `IsInitializerWithExpectedValue` of an integer that does not ask for a constant: a weight that is also
+/// a graph input counts.
+#[must_use]
+pub fn is_initialized_with_expected_int(
+    graph: &Editor,
+    weights: &[Weight<'_>],
+    value: Option<u32>,
+    expected: i64,
+) -> bool {
+    scalar_weight(graph, weights, value, false)
+        .and_then(weight_i64s)
+        .is_some_and(|v| v.first() == Some(&expected))
+}
+
 /// The value of a scalar weight of single precision, as the original's `GetScalarInitializerValue` of a float: a
 /// constant one when `is_constant`, any weight of this graph otherwise.
 #[must_use]

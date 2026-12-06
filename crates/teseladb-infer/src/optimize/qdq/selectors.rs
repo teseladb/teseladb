@@ -12,9 +12,9 @@
 //! `import/runtime-ops.tsv`), so a value of one never reaches a selector and those flags have nothing to check. The
 //! selector of a DQ before a MatMul that becomes a MatMulNBits is out with that operator (`import/runtime-files.tsv`).
 
-use super::quant_fusion::clip_constant_min_max;
 use super::util::{constant_input, value_dtype};
 use crate::model::{Attribute, Weight};
+use crate::optimize::extended::utils::clip_constant_min_max;
 use crate::optimize::graph_edit::{Editor, weight_f64s};
 use crate::optimize::node_unit::{
     DQ_OP_NAME, NodeGroup, Q_OP_NAME, SCALE_ID, ZERO_POINT_ID, is_dq_supported,
@@ -193,8 +193,7 @@ pub fn is_clip_made_redundant_by_q(
     match clip_node.op_type.as_str() {
         "Relu" => zp == min,
         "Clip" => {
-            let Some((clip_min, clip_max)) = clip_constant_min_max(graph, weights, clip_node)
-            else {
+            let Some((clip_min, clip_max)) = clip_constant_min_max(graph, weights, clip) else {
                 return false;
             };
             let q_min = ((clip_min / scale).round_ties_even() as i32).saturating_add(zp);

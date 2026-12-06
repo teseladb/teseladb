@@ -11,6 +11,7 @@
 
 use crate::model::{AttrValue, Attribute, Node, ValueType, Weight};
 use crate::optimize::OptimizeError;
+use crate::optimize::extended::utils::is_initializer;
 use crate::optimize::graph_edit::{Editor, is_scalar};
 use crate::optimize::node_unit::{DQ_OP_NAME, Q_OP_NAME, SCALE_ID};
 use crate::optimize::rule::{GraphTransformer, recurse};
@@ -54,12 +55,6 @@ fn is_no_branch_path_to_quantize_linear(graph: &Editor, node: usize) -> bool {
         }
         current = consumer;
     }
-}
-
-/// Whether a value is a weight of this graph or of a graph around it, as the original's `IsInitializer` that checks
-/// the outer scope.
-fn is_initializer(graph: &Editor, value: u32) -> bool {
-    graph.initializer_tensor(value).is_some() || graph.constant_value(Some(value)).is_some()
 }
 
 /// The dimensions of a value whose rank is known, a symbolic dimension as 0.
@@ -251,7 +246,9 @@ fn apply_to_node(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, index: usize
     let mut bias_size = -1;
     if let Some(bias) = bias {
         match known_dims(graph, bias) {
-            Some(dims) if is_initializer(graph, bias) && dims.len() == 1 => bias_size = dims[0],
+            Some(dims) if is_initializer(graph, Some(bias)) && dims.len() == 1 => {
+                bias_size = dims[0]
+            }
             _ => return false,
         }
     }
