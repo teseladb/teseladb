@@ -95,6 +95,7 @@ crates/teseladb-infer/src/optimize/node_unit.rs
 crates/teseladb-infer/src/optimize/qdq/double_qdq.rs
 crates/teseladb-infer/src/optimize/qdq/ensure_unique_dq.rs
 crates/teseladb-infer/src/optimize/qdq/final_cleanup.rs
+crates/teseladb-infer/src/optimize/qdq/integer_matmul.rs
 crates/teseladb-infer/src/optimize/qdq/quant_fusion.rs
 crates/teseladb-infer/src/optimize/qdq/tests.rs
 crates/teseladb-infer/src/optimize/qdq/tests/double_qdq.rs
