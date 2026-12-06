@@ -3,7 +3,8 @@
 //! - [`constant_folding`], the folding of nodes whose inputs are constants into weights.
 //! - [`fusion`], the fusions of a few nodes into one: Div and Mul, Not and Where, Relu and Clip, a Gemm and the Sum or
 //!   the Transposes around it, a Conv and the Add, Mul or BatchNormalization after it, a Pad and the Conv or pool
-//!   after it, a MatMul and the BatchNormalization or Add after it.
+//!   after it, a MatMul and the BatchNormalization or Add after it, and the subgraph that computes the shape of a
+//!   Reshape.
 //! - [`elimination`], the optimizers that remove nodes that change nothing, and equal weights and subexpressions.
 
 pub mod constant_folding;
@@ -21,5 +22,7 @@ mod fusion_tests;
 mod matmul_fusion_tests;
 #[cfg(test)]
 mod pad_fusion_tests;
+#[cfg(test)]
+mod reshape_fusion_tests;
 #[cfg(test)]
 mod test_kernels;

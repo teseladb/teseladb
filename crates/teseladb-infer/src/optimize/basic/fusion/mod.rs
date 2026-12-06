@@ -12,6 +12,8 @@ mod matmul_bn;
 mod not_where;
 mod pad;
 mod relu_clip;
+mod reshape;
+mod utils;
 
 pub use conv_add::ConvAddFusion;
 pub use conv_bn::ConvBNFusion;
@@ -24,5 +26,6 @@ pub use matmul_bn::MatmulBNFusion;
 pub use not_where::NotWhereFusion;
 pub use pad::PadFusion;
 pub use relu_clip::FuseReluClip;
+pub use reshape::ReshapeFusion;
 
 const STANDARD: &str = teseladb_names::ONNX_DOMAIN_DEFAULT;
