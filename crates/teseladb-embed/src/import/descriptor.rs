@@ -13,6 +13,7 @@
 use teseladb_infer::model::{Graph, Value, ValueType, Weight};
 use teseladb_infer::tensor::{DataType, Dim};
 
+use super::SparseActivation;
 use super::{
     DEFAULT_EMBEDDING_OUTPUTS, DEFAULT_LOGITS_OUTPUT, DEFAULT_TOKEN_TYPE_IDS, ImportError,
     ImportOptions, ImportTokenizer,
@@ -20,7 +21,7 @@ use super::{
 use crate::executor::{
     self, GRAPH_NAME, GRAPH_WEIGHT_PREFIX, PARAM_ATTENTION_MASK, PARAM_INPUT_IDS,
     PARAM_MEMORY_BYTES, PARAM_OPERATOR_SET, PARAM_OUTPUT, PARAM_PADDING_TOKEN,
-    PARAM_SCORE_ACTIVATION, PARAM_TOKEN_TYPE_IDS, TENSOR_VOCABULARY,
+    PARAM_SCORE_ACTIVATION, PARAM_SPARSE_ACTIVATION, PARAM_TOKEN_TYPE_IDS, TENSOR_VOCABULARY,
 };
 use crate::weights::descriptor::{Descriptor, Kind, Level, ParamValue, Parameter, Pooling};
 use crate::weights::format::DType;
@@ -210,6 +211,10 @@ pub fn build_descriptor<'a>(options: &'a ImportOptions, p: &DescriptorParts<'a>)
     }
     architecture.push(uint(PARAM_OPERATOR_SET, u64::from(p.operator_set)));
     architecture.push(uint(PARAM_MEMORY_BYTES, p.memory_bytes));
+    if options.kind == Kind::Sparse {
+        let activation = options.sparse_activation.unwrap_or(SparseActivation::Relu);
+        architecture.push(text(PARAM_SPARSE_ACTIVATION, activation.name()));
+    }
     architecture.extend(p.tokenizer.settings().parameters());
     Descriptor {
         name: &options.name,

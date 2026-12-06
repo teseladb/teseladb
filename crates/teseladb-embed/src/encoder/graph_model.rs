@@ -30,8 +30,10 @@ use teseladb_infer::tensor::{DataType, Dim};
 use super::input::{GraphInput, Prefixes, TokenInput};
 use crate::executor::{
     Executor, GRAPH_WEIGHT_PREFIX, PARAM_ATTENTION_MASK, PARAM_INPUT_IDS, PARAM_MEMORY_BYTES,
-    PARAM_OPERATOR_SET, PARAM_OUTPUT, PARAM_PADDING_TOKEN, PARAM_TOKEN_TYPE_IDS,
+    PARAM_OPERATOR_SET, PARAM_OUTPUT, PARAM_PADDING_TOKEN, PARAM_SPARSE_ACTIVATION,
+    PARAM_TOKEN_TYPE_IDS,
 };
+use crate::import::SparseActivation;
 use crate::weights::descriptor::{Descriptor, Kind, Pooling};
 use crate::weights::format::DType;
 use crate::weights::model_file::ModelFile;
@@ -197,6 +199,7 @@ pub struct GraphModel<'w> {
     max_tokens: u32,
     padding_token: u32,
     prefixes: Prefixes<'w>,
+    sparse_activation: SparseActivation,
 }
 
 impl<'w> GraphModel<'w> {
@@ -247,6 +250,15 @@ impl<'w> GraphModel<'w> {
                 GraphModelError::Load(LoadError::MissingOutput { name: arch.output.to_string() })
             })?;
         check_output_dimension(d, graph, output, arch.output)?;
+        // The reader of the model file checked that a sparse model names one of the activations.
+        let sparse_activation = match d.kind {
+            Kind::Sparse => d
+                .parameter(PARAM_SPARSE_ACTIVATION)
+                .and_then(|v| v.as_text())
+                .and_then(SparseActivation::from_name)
+                .ok_or(GraphModelError::Parameter(PARAM_SPARSE_ACTIVATION))?,
+            Kind::Embedding | Kind::CrossEncoder => SparseActivation::Relu,
+        };
         let prepared = prepare(model, weights, registry, cpu, arch.memory_bytes)
             .map_err(GraphModelError::Prepare)?;
         Ok(GraphModel {
@@ -261,7 +273,14 @@ impl<'w> GraphModel<'w> {
             max_tokens: d.max_tokens,
             padding_token: arch.padding_token,
             prefixes: Prefixes { query: d.query_prefix, document: d.document_prefix },
+            sparse_activation,
         })
+    }
+
+    /// The activation of a sparse model's output; `relu` for the other kinds, which do not read it.
+    #[must_use]
+    pub fn sparse_activation(&self) -> SparseActivation {
+        self.sparse_activation
     }
 
     /// The prepared model.

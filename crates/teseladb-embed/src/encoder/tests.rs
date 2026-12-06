@@ -14,6 +14,7 @@ use super::input::{
 use super::output::{finish_dense, sparse_terms};
 use super::pooling::{TokenVectors, pool};
 use super::{MAX_BATCH_TEXTS, MAX_BATCH_TOKENS, PAD_MULTIPLE};
+use crate::import::SparseActivation;
 use crate::tokenizer::stream::Scratch;
 use crate::weights::descriptor::Pooling;
 
@@ -343,12 +344,16 @@ fn reference_sparse(
     vocabulary: usize,
     row: usize,
     length: usize,
+    twice: bool,
 ) -> Vec<(u32, f64)> {
     (0..vocabulary)
         .filter_map(|v| {
             let weight = (0..length)
                 .map(|t| {
-                    (1.0 + f64::from(logits[(row * tokens + t) * vocabulary + v]).max(0.0)).ln()
+                    let once = (1.0
+                        + f64::from(logits[(row * tokens + t) * vocabulary + v]).max(0.0))
+                    .ln();
+                    if twice { (1.0 + once).ln() } else { once }
                 })
                 .fold(0.0f64, f64::max);
             (weight > 0.0).then_some((v as u32, weight))
@@ -357,7 +362,7 @@ fn reference_sparse(
 }
 
 #[test]
-fn the_sparse_output_is_the_masked_maximum_of_log_one_plus_relu_per_term() {
+fn the_sparse_output_is_the_masked_maximum_of_the_activation_per_term() {
     let (batch, tokens, vocabulary) = (2, 16, 50);
     let mut logits = values(13, batch * tokens * vocabulary);
     let lengths = [16, 3];
@@ -367,10 +372,13 @@ fn the_sparse_output_is_the_masked_maximum_of_log_one_plus_relu_per_term() {
         }
     }
     let view = TokenVectors { values: &logits, tokens, width: vocabulary };
-    for (row, &length) in lengths.iter().enumerate() {
+    for ((row, &length), activation) in
+        lengths.iter().enumerate().flat_map(|r| SparseActivation::ALL.map(|a| (r, a)))
+    {
         let mut out = Vec::new();
-        sparse_terms(&view, row, length, &mut out);
-        let expected = reference_sparse(&logits, tokens, vocabulary, row, length);
+        sparse_terms(&view, row, length, activation, &mut out);
+        let twice = activation == SparseActivation::Log1pRelu;
+        let expected = reference_sparse(&logits, tokens, vocabulary, row, length, twice);
         assert_eq!(
             out.iter().map(|t| t.0).collect::<Vec<_>>(),
             expected.iter().map(|t| t.0).collect::<Vec<_>>()
@@ -384,6 +392,6 @@ fn the_sparse_output_is_the_masked_maximum_of_log_one_plus_relu_per_term() {
     let quiet = vec![-1.0f32; tokens * vocabulary];
     let view = TokenVectors { values: &quiet, tokens, width: vocabulary };
     let mut out = vec![(1, 1.0)];
-    sparse_terms(&view, 0, tokens, &mut out);
+    sparse_terms(&view, 0, tokens, SparseActivation::Relu, &mut out);
     assert!(out.is_empty());
 }

@@ -1,7 +1,7 @@
 //! The closed list the binary carries (026 FR-002, FR-013, FR-014). Written by `tools/teseladb-embedgen` from the
 //! pinned originals; do not edit.
 
-use crate::import::{Quantize, ScoreActivation};
+use crate::import::{Quantize, ScoreActivation, SparseActivation};
 use crate::listed::{ListedModel, ListedSource, digest};
 use crate::weights::descriptor::{Kind, Pooling};
 
@@ -139,5 +139,43 @@ pub const CLOSED_LIST: &[ListedModel] = &[
         quantize: Quantize::Dynamic,
         original_sha256: digest("3e9a03ed1e966f7c5288dd4230e3d6a9bf5e3a170a06f1f4241c5bca12c6487c"),
         sha256: digest("d0f7191167fdaf8dfb08416e1ae51885bcd785efa158eb0057cae18f2f73b9b6"),
+    },
+    ListedModel {
+        name: "teseladb/sparse-en-1",
+        version: 1,
+        license: "Apache-2.0",
+        source: ListedSource::Sparse { graph: "onnx/model.onnx", tokenizer: "tokenizer.json", query_weights: "query_0_SparseStaticEmbedding/model.safetensors", query_weights_sha256: digest("711ec64837a7962d2ae106996079782b7ee87860089a0b2348bf7cb840f252d3"), activation: SparseActivation::Log1pRelu },
+        kind: Kind::Sparse,
+        pooling: Pooling::None,
+        normalize: false,
+        max_tokens: 512,
+        query_prefix: "",
+        document_prefix: "",
+        matryoshka_dimensions: &[],
+        dimensions: None,
+        output: None,
+        score_activation: ScoreActivation::Identity,
+        quantize: Quantize::Dynamic,
+        original_sha256: digest("21ea1b0cda6b4f35b9597110373023910dd40fdd36d0fbf585513e90b383532c"),
+        sha256: digest("90d76b61b74c64b88d9f8faf23027e3b0f8ed87ceabc7173d9e39c1971a2cc38"),
+    },
+    ListedModel {
+        name: "teseladb/sparse-multilingual-1",
+        version: 1,
+        license: "Apache-2.0",
+        source: ListedSource::Sparse { graph: "onnx/model.onnx", tokenizer: "tokenizer.json", query_weights: "query_0_SparseStaticEmbedding/model.safetensors", query_weights_sha256: digest("336ae862c6ee224095e2155085bbe79f076af77caa4b403a11e8cd0ec9f0ceb5"), activation: SparseActivation::Relu },
+        kind: Kind::Sparse,
+        pooling: Pooling::None,
+        normalize: false,
+        max_tokens: 512,
+        query_prefix: "",
+        document_prefix: "",
+        matryoshka_dimensions: &[],
+        dimensions: None,
+        output: None,
+        score_activation: ScoreActivation::Identity,
+        quantize: Quantize::Dynamic,
+        original_sha256: digest("4bf342e40fbc1c1444adfa994fdeb2dc94c6034d0016eb5fb3fab457f32527df"),
+        sha256: digest("4678a1f7fe1fa2cc2d87d5701d2e95270af2fc70b087a0991b1c896e00073759"),
     },
 ];

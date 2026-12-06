@@ -4,13 +4,16 @@
 //!
 //! The list's level-2 rows with a graph published by their author: the two English encoders, whose graph ends in the
 //! text's vector (mean pooling, dense layer and, in the first, normalization), the multilingual encoder and the two
-//! cross encoders.
+//! cross encoders; and the two sparse models, from the graph of their document side exported by the pinned exporter
+//! (D-234) with their query weight table.
 
 use teseladb_embed::builtin_list::CLOSED_LIST;
-use teseladb_embed::executor::{GRAPH_NAME, PARAM_OUTPUT};
-use teseladb_embed::import::{Quantize, Step};
+use teseladb_embed::executor::{
+    GRAPH_NAME, PARAM_OUTPUT, PARAM_SPARSE_ACTIVATION, TENSOR_QUERY_WEIGHTS,
+};
+use teseladb_embed::import::{Quantize, SparseActivation, Step, read_query_weights};
 use teseladb_embed::listed::{ListedModel, ListedSource, convert, convert_checked, hex};
-use teseladb_embed::weights::descriptor::{Level, Pooling};
+use teseladb_embed::weights::descriptor::{Kind, Level, Pooling};
 use teseladb_embed::weights::format::DType;
 use teseladb_embed::weights::model_file::ModelFile;
 
@@ -24,7 +27,10 @@ const ENGLISH_QUERY_PREFIX: &str = "Represent this sentence for searching releva
 const SENTENCE_EMBEDDING: &str = "sentence_embedding";
 
 fn level_two() -> Vec<&'static ListedModel> {
-    CLOSED_LIST.iter().filter(|r| matches!(r.source, ListedSource::Onnx { .. })).collect()
+    CLOSED_LIST
+        .iter()
+        .filter(|r| matches!(r.source, ListedSource::Onnx { .. } | ListedSource::Sparse { .. }))
+        .collect()
 }
 
 #[test]
@@ -38,6 +44,8 @@ fn the_list_has_the_level_two_models_with_their_graph() {
             teseladb_names::MODEL_ENCODER_MULTILINGUAL_1,
             teseladb_names::MODEL_CROSS_ENCODER_EN_1,
             teseladb_names::MODEL_CROSS_ENCODER_MULTILINGUAL_1,
+            teseladb_names::MODEL_SPARSE_EN_1,
+            teseladb_names::MODEL_SPARSE_MULTILINGUAL_1,
         ]
     );
     for row in level_two() {
@@ -91,6 +99,38 @@ fn the_english_encoders_read_the_vector_their_graph_gives() {
             "{name}"
         );
         assert_eq!((row.query_prefix, row.document_prefix), (ENGLISH_QUERY_PREFIX, ""), "{name}");
+    }
+}
+
+/// The sparse models: the graph of the document side exported by the pinned exporter, the query weight table of
+/// their module `query_0_SparseStaticEmbedding` in the model file as `query_weights`, and the activation of their
+/// module `document_1_SpladePooling` (`contracts/onnx-import.md`, `--query-weights` and `--sparse-activation`).
+#[test]
+fn the_sparse_models_carry_their_query_weight_table_and_their_activation() {
+    // (name, vocabulary, activation) as research.md R2 and the pooling module of each model give them.
+    let expected = [
+        (teseladb_names::MODEL_SPARSE_EN_1, 30_522u64, SparseActivation::Log1pRelu),
+        (teseladb_names::MODEL_SPARSE_MULTILINGUAL_1, 105_879, SparseActivation::Relu),
+    ];
+    for (name, vocabulary, activation) in expected {
+        let row = CLOSED_LIST.iter().find(|r| r.name == name).expect(name);
+        let ListedSource::Sparse { query_weights, activation: listed, .. } = row.source else {
+            panic!("{name}: not a sparse source");
+        };
+        assert_eq!((row.kind, listed, row.quantize), (Kind::Sparse, activation, Quantize::Dynamic));
+        let imported = convert_checked(row, &mut reader(row)).unwrap_or_else(|e| panic!("{e}"));
+        let file = ModelFile::parse(&imported.file).expect(name);
+        let d = file.descriptor();
+        assert_eq!(u64::from(d.dimensions), vocabulary, "{name}");
+        assert_eq!(
+            d.parameter(PARAM_SPARSE_ACTIVATION).and_then(|v| v.as_text()),
+            Some(activation.name())
+        );
+        let table = file.tensor(TENSOR_QUERY_WEIGHTS).expect("query_weights");
+        assert_eq!((table.dtype(), table.shape().dims()), (DType::F32, &[vocabulary][..]));
+        let original = reader(row)(query_weights).unwrap();
+        let want = read_query_weights(&original).unwrap();
+        assert!(table.bytes() == want.as_slice(), "{name}: the table is the original's");
     }
 }
 

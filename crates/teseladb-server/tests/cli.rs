@@ -810,6 +810,19 @@ fn original_table() -> Vec<u8> {
     out
 }
 
+/// A query weight table of `terms` weights, the tensor `weight` of float32 in safetensors.
+fn query_table(terms: usize) -> Vec<u8> {
+    let data: Vec<u8> = (0..terms).flat_map(|i| (i as f32 / 4.0 + 0.5).to_le_bytes()).collect();
+    let header = format!(
+        r#"{{"weight":{{"dtype":"F32","shape":[{terms}],"data_offsets":[0,{}]}}}}"#,
+        data.len()
+    );
+    let mut out = (header.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(&data);
+    out
+}
+
 /// A new empty folder of the test `name`.
 fn fresh_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("teseladb-cli-{name}-{}", std::process::id()));
@@ -1099,7 +1112,9 @@ fn onnx_model(location: Option<&str>) -> (Vec<u8>, Vec<u8>) {
 #[test]
 fn the_model_import_writes_the_model_file_off_the_node() {
     use std::net::SocketAddr;
-    use teseladb_embed::executor::{GRAPH_NAME, PARAM_MEMORY_BYTES};
+    use teseladb_embed::executor::{
+        GRAPH_NAME, PARAM_MEMORY_BYTES, PARAM_SPARSE_ACTIVATION, TENSOR_QUERY_WEIGHTS,
+    };
     use teseladb_embed::weights::descriptor::{Kind, Level, ParamValue, Pooling};
     use teseladb_embed::weights::model_file::ModelFile;
     use teseladb_server::admin_model_import::{MODEL_SAFETENSORS, TOKENIZER_JSON};
@@ -1242,6 +1257,44 @@ fn the_model_import_writes_the_model_file_off_the_node() {
         (parsed.descriptor().name, parsed.descriptor().level),
         ("acme/static", Level::Static)
     );
+    // A sparse model with its query weight table and its activation; the table on a static model is a usage error.
+    let table = fresh_dir("import-sparse").join("query.safetensors");
+    std::fs::write(&table, query_table(4)).unwrap();
+    let table = table.to_str().unwrap();
+    let sparse_out = statics.join("sparse.tmodel");
+    let sparse_args = [
+        "model",
+        "import",
+        "--from-onnx",
+        onnx,
+        "--name",
+        "acme/sparse",
+        "--license",
+        "MIT",
+        "--kind",
+        "sparse",
+        "--output",
+        "last_hidden_state",
+        "--query-weights",
+        table,
+        "--sparse-activation",
+        "log1p_relu",
+        "--out",
+        sparse_out.to_str().unwrap(),
+    ];
+    admin_ok(&at, &sparse_args);
+    let file = std::fs::read(&sparse_out).unwrap();
+    let parsed = ModelFile::parse(&file).unwrap();
+    assert_eq!(parsed.descriptor().kind, Kind::Sparse);
+    assert_eq!(
+        parsed.descriptor().parameter(PARAM_SPARSE_ACTIVATION).and_then(ParamValue::as_text),
+        Some("log1p_relu")
+    );
+    assert_eq!(parsed.tensor(TENSOR_QUERY_WEIGHTS).unwrap().shape().dims(), [4]);
+    let with_table: Vec<&str> = args.into_iter().chain(["--query-weights", table]).collect();
+    let (code, _, err) = admin(&at, &with_table);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--query-weights"), "{err}");
     let _ = std::fs::remove_dir_all(&statics);
     // `load --from-onnx` imports and sends in one step: the model enters the catalog as one of the user's (the licence
     // of the user's own is the case of `embed_models.rs`).

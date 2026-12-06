@@ -114,6 +114,18 @@ pub enum ImportError {
     NotStatic(String),
     /// The check of the static model file written.
     StaticFile(StaticFileError),
+    /// The query weight table of `--query-weights`, with what fails in it.
+    QueryWeights {
+        /// What fails.
+        reason: String,
+    },
+    /// An option of a sparse model that is missing on one or given to another kind of output.
+    SparseOption {
+        /// The option.
+        option: &'static str,
+        /// What fails.
+        reason: String,
+    },
 }
 
 impl fmt::Display for ImportError {
@@ -162,6 +174,10 @@ impl fmt::Display for ImportError {
             ImportError::Table(e) => write!(f, "model.safetensors: the table: {e}"),
             ImportError::NotStatic(reason) => write!(f, "static model: {reason}"),
             ImportError::StaticFile(e) => write!(f, "the static model file fails its check: {e}"),
+            ImportError::QueryWeights { reason } => {
+                write!(f, "the query weight table (--query-weights): {reason}")
+            }
+            ImportError::SparseOption { option, reason } => write!(f, "{option}: {reason}"),
         }
     }
 }

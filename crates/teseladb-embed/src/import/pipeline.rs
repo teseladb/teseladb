@@ -17,7 +17,9 @@
 //! 8. Checks the inputs and the output against the kind of output and the limits, and works out the set of operators
 //!    and the memory bound of the prepared model (`plan::memory_bound`).
 //! 9. Runs the result on the fixed set of texts ([`super::selftest`]).
-//! 10. Writes the model file with its descriptor and checks it as a node checks it at load (`plan::validate`).
+//! 10. Writes the model file with its descriptor and checks it as a node checks it at load (`plan::validate`). A
+//!     sparse model's file carries its query weight table after the graph's weights, one weight per term of the
+//!     output, and the activation of its output.
 //!
 //! The contract lists the expansion before the conversion of types. Here the conversion comes first because the graph
 //! the expansion works on has no 16-bit type; the two commute, so the file is the same. Everything is a function of the
@@ -41,9 +43,12 @@ use super::descriptor::{
 };
 use super::graph_edit::{compact_weights, infer_types, keep_output};
 use super::selftest::self_test;
+use super::sparse::{QUERY_WEIGHTS_OPTION, SPARSE_ACTIVATION_OPTION};
 use super::{ImportError, ImportOptions, ImportTokenizer, Quantize, halfs, scope};
-use crate::weights::format::{DIGEST_LEN, MAX_GRAPH_VOCABULARY};
-use crate::weights::model_writer::write_model;
+use crate::executor::TENSOR_QUERY_WEIGHTS;
+use crate::weights::descriptor::Kind;
+use crate::weights::format::{DIGEST_LEN, DType, MAX_GRAPH_VOCABULARY};
+use crate::weights::model_writer::{TensorData, write_model};
 
 /// Largest vocabulary of a model of level 2 (`contracts/encoder.md`, «Límites de un modelo»).
 pub const MAX_VOCABULARY: u64 = MAX_GRAPH_VOCABULARY as u64;
@@ -103,6 +108,7 @@ pub fn import_onnx<'a>(
 ) -> Result<Imported, ImportError> {
     let mut steps = Vec::new();
     let mut warnings = Vec::new();
+    check_sparse_options(options)?;
     if options.dimensions.is_some() {
         warnings.push(
             "the dimensions cut only the table of a static model; a graph keeps its output".into(),
@@ -168,6 +174,7 @@ pub fn import_onnx<'a>(
     steps.push(Step::Descriptor);
 
     let dimensions = self_test(&model, &weights, registry, &iface, tokenizer, options)?;
+    check_query_weights(options, dimensions)?;
     steps.push(Step::SelfTest);
 
     let section = write_section(&model).map_err(ImportError::Section)?;
@@ -187,8 +194,18 @@ pub fn import_onnx<'a>(
             origin: &origin,
         },
     );
-    let table =
+    let mut table =
         tensors(&weights, &names, &shapes, tokenizer.tensors(), vocabulary, &vocabulary_shape);
+    let query_shape = [u64::from(dimensions)];
+    if let Some(query) = &options.query_weights {
+        let query = TensorData {
+            name: TENSOR_QUERY_WEIGHTS,
+            dtype: DType::F32,
+            shape: &query_shape,
+            bytes: query,
+        };
+        table.insert(names.len(), query);
+    }
     let file = write_model(&descriptor, &section, &table).map_err(ImportError::Write)?;
     let inputs = iface.inputs();
     let check = ModelInterface {
@@ -204,6 +221,40 @@ pub fn import_onnx<'a>(
     let mut sha256 = [0u8; DIGEST_LEN];
     sha256.copy_from_slice(&file[file.len() - DIGEST_LEN..]);
     Ok(Imported { file, sha256, memory_bytes, warnings, steps })
+}
+
+/// A sparse model comes with its query weight table, and the options of a sparse model come with no other kind.
+fn check_sparse_options(options: &ImportOptions) -> Result<(), ImportError> {
+    let refused = |option, reason: String| Err(ImportError::SparseOption { option, reason });
+    match (options.kind, &options.query_weights, options.sparse_activation) {
+        (Kind::Sparse, None, _) => refused(
+            QUERY_WEIGHTS_OPTION,
+            "a sparse model needs its query weight table, which the operator sparse reads".into(),
+        ),
+        (Kind::Sparse, Some(_), _) => Ok(()),
+        (kind, Some(_), _) => {
+            refused(QUERY_WEIGHTS_OPTION, format!("only a sparse model has one, not {kind:?}"))
+        }
+        (kind, None, Some(_)) => {
+            refused(SPARSE_ACTIVATION_OPTION, format!("only a sparse model has one, not {kind:?}"))
+        }
+        (_, None, None) => Ok(()),
+    }
+}
+
+/// The query weight table has one weight per term of the vocabulary the graph's output gives.
+fn check_query_weights(options: &ImportOptions, dimensions: u32) -> Result<(), ImportError> {
+    match &options.query_weights {
+        Some(table) if table.len() != dimensions as usize * std::mem::size_of::<f32>() => {
+            Err(ImportError::QueryWeights {
+                reason: format!(
+                    "{} weights, and the graph's output has {dimensions} terms",
+                    table.len() / std::mem::size_of::<f32>()
+                ),
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Whether the registry has a kernel of the node's operator for the version of its opset.

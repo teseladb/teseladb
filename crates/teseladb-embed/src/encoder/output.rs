@@ -4,10 +4,12 @@
 //!   normalized, in the reference's order: the norm is that of the cut vector, with the reference's floor of
 //!   [`NORM_FLOOR`] under it, so a vector of zeros stays zeros.
 //! - A sparse model gives logits `(batch, tokens, vocabulary)`: the weight of a term is the maximum over the tokens
-//!   that are not padding of `log(1 + ReLU(x))`, as the reference takes it over the masked values (whose 0 is the
-//!   floor). The terms of weight 0 are left out and the rest go by id.
+//!   that are not padding of the model's activation, `log(1 + ReLU(x))` or `log(1 + log(1 + ReLU(x)))`, as the
+//!   reference takes it over the masked values (whose 0 is the floor). The terms of weight 0 are left out and the
+//!   rest go by id.
 
 use super::pooling::TokenVectors;
+use crate::import::SparseActivation;
 
 /// The floor of the norm a vector is divided by.
 pub const NORM_FLOOR: f32 = 1e-12;
@@ -25,7 +27,7 @@ pub fn finish_dense(vector: &mut Vec<f32>, dimensions: usize, normalize: bool) {
 }
 
 /// Puts in `out` the terms of text `row`, whose first `length` tokens are not padding, with their weight above 0, by
-/// id.
+/// id; each logit goes through the model's `activation` before the maximum.
 ///
 /// # Panics
 ///
@@ -34,6 +36,7 @@ pub fn sparse_terms(
     logits: &TokenVectors<'_>,
     row: usize,
     length: usize,
+    activation: SparseActivation,
     out: &mut Vec<(u32, f32)>,
 ) {
     out.clear();
@@ -42,7 +45,7 @@ pub fn sparse_terms(
     for term in 0..logits.width {
         let weight = (0..length)
             .map(|t| logits.values[base + t * logits.width + term])
-            .map(|x| (1.0 + x.max(0.0)).ln())
+            .map(|x| activation.apply(x))
             .fold(0.0f32, f32::max);
         if weight > 0.0 {
             out.push((term as u32, weight));

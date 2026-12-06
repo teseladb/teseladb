@@ -2191,6 +2191,7 @@ usage: teseladb admin [--node <ip:port>] [--format text|json] [--dbpath <dir>]
     [--query-prefix <text>] [--document-prefix <text>] [--max-tokens <n>] [--matryoshka-dimensions <d1,d2,...>]
     [--input-ids <name>] [--attention-mask <name>] [--token-type-ids <name>] [--output <name>]
     [--score-activation identity|sigmoid] [--quantize none|dynamic]
+    [--query-weights <model.safetensors>] [--sparse-activation relu|log1p_relu]
   model drop <name>
   embedding provider set [--tenant <name>] --name <n> --api <form> --endpoint <url>
     [--model <name>:<dims>[:<d1,d2,...>]]... [--rerank-model <name>]...

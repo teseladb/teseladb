@@ -314,7 +314,7 @@ impl<'a, 'w> Encoder<'a, 'w> {
             let embedding = match self.model.kind() {
                 Kind::Sparse => {
                     let mut terms = Vec::new();
-                    sparse_terms(&vectors, row, length, &mut terms);
+                    sparse_terms(&vectors, row, length, self.model.sparse_activation(), &mut terms);
                     Embedding::Sparse(terms)
                 }
                 Kind::Embedding | Kind::CrossEncoder => {
