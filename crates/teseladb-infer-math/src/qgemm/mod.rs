@@ -21,6 +21,7 @@ pub(crate) mod kernel;
 mod kernels;
 mod pack;
 mod scalar;
+pub mod symm;
 #[cfg(test)]
 mod tests;
 
@@ -45,6 +46,8 @@ pub enum QGemmError {
     PackedMismatch,
     /// The shape does not fit in the address space.
     TooLarge,
+    /// The symmetric product has no kernels for these signs on this CPU.
+    Unsupported,
 }
 
 impl fmt::Display for QGemmError {
@@ -57,6 +60,7 @@ impl fmt::Display for QGemmError {
             QGemmError::ShortZeroPoints => "fewer zero points, scales or biases than columns",
             QGemmError::PackedMismatch => "the packed B is for another kernel, sign of A or shape",
             QGemmError::TooLarge => "the shape of the product does not fit in memory",
+            QGemmError::Unsupported => "the symmetric product has no kernels for these signs here",
         })
     }
 }
