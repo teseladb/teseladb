@@ -422,6 +422,37 @@ fn attention_mask_1d_fp32_b2_s64() {
     );
 }
 
+/// The node of the original's pre-pack tests: two heads, the given hidden sizes and weights of `(4, columns)`.
+fn pre_pack_tester(qkv_hidden_sizes: &[i64], columns: usize) -> OpTester {
+    let mut tester = OpTester::with_domain(ATTENTION, CONTRIB_VERSION, ONNX_DOMAIN_CONTRIB);
+    tester.add_attribute_int("num_heads", 2);
+    tester.add_attribute_ints("qkv_hidden_sizes", qkv_hidden_sizes);
+    tester.add_input::<f32>(&[1, 1, 4], &[0.0; 4]);
+    tester.add_input_initializer::<f32>(&[4, columns], &vec![0.0; 4 * columns], true);
+    tester.add_input::<f32>(&[columns], &vec![0.0; columns]);
+    tester.add_optional_input_edge::<i32>();
+    tester.add_optional_input_edge::<f32>();
+    tester.add_optional_input_edge::<f32>();
+    tester.add_optional_input_edge::<i32>();
+    tester.add_output::<f32>(&[1, 1, 8], &[0.0; 8]);
+    tester
+}
+
+// ContribOpAttentionTest.PrePackRejectsQkvHiddenSizeMismatch
+#[test]
+fn pre_pack_rejects_qkv_hidden_size_mismatch() {
+    pre_pack_tester(&[8, 8, 8], 12).run_expect_failure(
+        "Input 'weights' dimension 1 should have same length as sum of Q/K/V hidden sizes",
+    );
+}
+
+// ContribOpAttentionTest.PrePackRejectsNonpositiveQkvHiddenSize
+#[test]
+fn pre_pack_rejects_nonpositive_qkv_hidden_size() {
+    pre_pack_tester(&[8, 0, 8], 16)
+        .run_expect_failure("qkv_hidden_sizes values should be positive");
+}
+
 // ContribOpAttentionTest.SharedPrepackedWeights: each run of the model reorders the same number of weights.
 #[test]
 fn shared_prepacked_weights() {
