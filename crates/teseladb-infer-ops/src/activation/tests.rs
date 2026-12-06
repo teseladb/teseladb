@@ -15,7 +15,7 @@
 use teseladb_infer::tensor::Element;
 use teseladb_names::ONNX_DOMAIN_DEFAULT;
 
-use crate::tests::miri_sample::Sample;
+use crate::tests::miri_sample::{Sample, size};
 use crate::tests::support::{
     LATEST_OPSET, OpTester, activation_inputs_f32, erf, gelu_erf, test_activation_op, uniform,
 };
@@ -694,12 +694,16 @@ fn clip_splits_in_tasks_of_16384_and_shrink_does_not_split() {
 /// shares of rows; 3 threads give 3. The output is the one of one thread, bit for bit.
 #[test]
 fn double_softmax_subtracts_the_maximum_with_the_threaded_product() {
-    let x: Vec<f64> = (0..512 * 512).map(|i| ((i * 37) % 1001) as f64 / 97.0 - 5.0).collect();
+    // 512 × 512 asks for five tasks of the product (one per 65,536 multiplications and one more); under Miri, where
+    // that size ran for over 50 minutes, 64 × 64 asks for one, so the threads give the same bits with one task.
+    let side = size(512, 64);
+    let split: [(usize, usize); 2] = if cfg!(miri) { [(3, 1), (8, 1)] } else { [(3, 3), (8, 5)] };
+    let x: Vec<f64> = (0..side * side).map(|i| ((i * 37) % 1001) as f64 / 97.0 - 5.0).collect();
     for op in ["Softmax", "LogSoftmax"] {
         let run = |threads: usize| {
             let mut test = OpTester::with_opset(op, LATEST_OPSET);
             test.set_threads(threads);
-            test.add_input::<f64>(&[512, 512], &x).add_output::<f64>(&[512, 512], &x);
+            test.add_input::<f64>(&[side, side], &x).add_output::<f64>(&[side, side], &x);
             let outputs = test.outputs().expect("the node runs");
             let bits: Vec<u64> = outputs[0]
                 .as_slice::<f64>()
@@ -711,7 +715,7 @@ fn double_softmax_subtracts_the_maximum_with_the_threaded_product() {
         };
         let (alone, none) = run(1);
         assert_eq!(none, 0);
-        for (threads, tasks) in [(3, 3), (8, 5)] {
+        for (threads, tasks) in split {
             let (bits, ran) = run(threads);
             assert_eq!(ran, tasks, "{op} at {threads} threads");
             assert!(bits == alone, "{op} at {threads} threads gives other bits");
