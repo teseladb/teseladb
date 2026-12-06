@@ -337,6 +337,76 @@ fn fast_gelu_fusion_test() {
     assert_eq!(count(&g, &contrib("FastGelu")), 1);
 }
 
+/// The first node of `op` with an input that is a single-precision weight of `value`.
+fn node_with_constant(g: &Graph, w: &[Weight<'_>], op: &str, value: f32) -> usize {
+    let is_value = |v: Option<u32>| {
+        g.initializers.iter().any(|i| {
+            Some(i.value) == v
+                && w[i.tensor as usize].dtype == DataType::F32
+                && w[i.tensor as usize]
+                    .data
+                    .get(..4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    == Some(value)
+        })
+    };
+    g.nodes
+        .iter()
+        .position(|n| n.op_type == op && n.inputs.iter().any(|&v| is_value(v)))
+        .expect("the node")
+}
+
+/// The node that reads the single output of node `index`.
+fn reader_of(g: &Graph, index: usize) -> usize {
+    let out = g.nodes[index].outputs[0];
+    g.nodes.iter().position(|n| n.inputs.contains(&out)).expect("a reader")
+}
+
+/// Runs FastGeluFusion on a graph made malformed by hand, without the check of structure of the load.
+fn fast_gelu_count_after(mut g: Graph, mut w: Vec<Weight<'static>>) -> usize {
+    apply_transformers(&[&FastGeluFusion], &mut g, &mut w, STEPS).expect("the fusion applies");
+    count(&g, &contrib("FastGelu"))
+}
+
+/// The value of `sqrt(2 / pi)` the graphs of the original hold.
+const SQRT_TWO_BY_PI: f32 = 0.797_884_6;
+
+#[test]
+fn fast_gelu_fusion_skips_malformed_scale_mul() {
+    let (mut g, w) = load_graph(graph_file!("fusion/fast_gelu"));
+    let scale_mul = node_with_constant(&g, &w, "Mul", SQRT_TWO_BY_PI);
+    g.nodes[scale_mul].inputs.pop();
+    assert_eq!(fast_gelu_count_after(g, w), 0);
+}
+
+#[test]
+fn fast_gelu_fusion_skips_malformed_first_formula_intermediate_mul() {
+    let (mut g, w) = load_graph(graph_file!("fusion/fast_gelu"));
+    let coefficient_mul = node_with_constant(&g, &w, "Mul", 0.044_715);
+    let intermediate_mul = reader_of(&g, coefficient_mul);
+    g.nodes[intermediate_mul].inputs.pop();
+    assert_eq!(fast_gelu_count_after(g, w), 0);
+}
+
+#[test]
+fn fast_gelu_fusion_skips_malformed_second_formula_intermediate_mul() {
+    let (mut g, w) = load_graph(graph_file!("fusion/fast_gelu2"));
+    let pow = g.nodes.iter().position(|n| n.op_type == "Pow").expect("the Pow");
+    let intermediate_mul = reader_of(&g, pow);
+    g.nodes[intermediate_mul].inputs.pop();
+    assert_eq!(fast_gelu_count_after(g, w), 0);
+}
+
+/// The node of `sqrt(2 / pi)` of the first formula must be a Mul: the original checked the next node's type in its
+/// place until the change that brought the tests above.
+#[test]
+fn fast_gelu_fusion_skips_a_scale_node_that_is_not_mul() {
+    let (mut g, w) = load_graph(graph_file!("fusion/fast_gelu"));
+    let scale_mul = node_with_constant(&g, &w, "Mul", SQRT_TWO_BY_PI);
+    g.nodes[scale_mul].op_type = "Div".to_string();
+    assert_eq!(fast_gelu_count_after(g, w), 0);
+}
+
 #[test]
 fn fast_gelu_use_graph_input_fusion_test() {
     let (mut g, mut w) = load_graph(graph_file!("fusion/fast_gelu_use_graph_input"));
