@@ -8,6 +8,7 @@ mod analyzers;
 mod auto_embed;
 mod chunking;
 mod fields;
+pub mod graph;
 mod vector;
 
 use teseladb_bson::{Document, Value};
@@ -537,5 +538,7 @@ fn type_sets(def: &Document) -> Result<Vec<(String, Vec<FieldMapping>)>, Definit
         .collect()
 }
 
+#[cfg(test)]
+mod graph_tests;
 #[cfg(test)]
 mod tests;

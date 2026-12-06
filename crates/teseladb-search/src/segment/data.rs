@@ -71,6 +71,9 @@ pub struct SegmentData {
     /// The passages of each automatic embedding field by path (026 FR-023, FR-035), by document
     /// and ordinal: the nodes of its vectors.
     pub passages: BTreeMap<String, Vec<Passage>>,
+    /// The graph parameters of each vector field by path whose `hnswOptions` are not the
+    /// defaults (026 FR-077): its graph section is built with them and keeps them.
+    pub graphs: BTreeMap<String, crate::segment::hnsw::GraphParams>,
 }
 
 /// A passage of an automatic embedding field (026 FR-023): the part of the field's text whose
@@ -119,6 +122,7 @@ impl SegmentData {
             stored: Vec::new(),
             vectors: BTreeMap::new(),
             passages: BTreeMap::new(),
+            graphs: BTreeMap::new(),
         }
     }
 

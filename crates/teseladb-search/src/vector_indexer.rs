@@ -27,6 +27,7 @@ use teseladb_types::GroupId;
 use crate::analysis::ANALYZERS_VERSION;
 use teseladb_embed::chunk::{ChunkConfig, ChunkingSpec, DEFAULT_MAX_TOKENS, MIN_MAX_TOKENS};
 
+use crate::definition::graph::GraphOptions;
 use crate::definition::{AutoEmbedField, Chunking, VectorDefinition, VectorField};
 pub use crate::embed_source::PassageVector;
 use crate::embed_source::{
@@ -39,7 +40,7 @@ use crate::query::vector_search::VectorQuery;
 use crate::query::vector_search::passages::{Candidate, Grouped, group};
 use crate::segment::data::{DocEntry, Passage, SegmentData, VectorData};
 use crate::segment::file::{self, Segment as File};
-use crate::segment::hnsw::{DEFAULT_M, Hnsw};
+use crate::segment::hnsw::{DEFAULT_EF_CONSTRUCTION, DEFAULT_M, GraphParams, Hnsw};
 use crate::segment::passages::{is_held, rows_of, write_held};
 use crate::vector::{self, Quantization, Similarity};
 
@@ -106,6 +107,18 @@ struct Field {
     auto: Option<AutoEmbedField>,
     /// How its text is cut into passages, when it has `chunking` (026 FR-022).
     chunks: Option<ChunkConfig>,
+    /// `maxEdges` and `numEdgeCandidates` of its `hnswOptions` (026 FR-077).
+    params: GraphParams,
+}
+
+/// The graph parameters of `options`, a field's `hnswOptions` or their defaults.
+fn graph_params(options: &GraphOptions) -> GraphParams {
+    let o = options.hnsw_options();
+    GraphParams {
+        max_edges: usize::try_from(o.max_edges).unwrap_or(DEFAULT_M),
+        num_edge_candidates: usize::try_from(o.num_edge_candidates)
+            .unwrap_or(DEFAULT_EF_CONSTRUCTION),
+    }
 }
 
 impl Field {
@@ -125,12 +138,13 @@ impl Field {
         let (similarity, quantization) = auto_space(f);
         let (path, auto) = (f.source.clone(), Some(f.clone()));
         let chunks = f.chunking.as_ref().and_then(chunk_config);
-        Some(Field { path, dims, similarity, quantization, auto, chunks })
+        let params = graph_params(&f.graph);
+        Some(Field { path, dims, similarity, quantization, auto, chunks, params })
     }
 
     fn graph(&self, vectors: Vec<Option<Vec<f32>>>, owners: Vec<Owner>) -> Graph {
-        let (dims, sim, q) = (self.dims, self.similarity, self.quantization);
-        let hnsw = Hnsw::build(dims, sim, q, DEFAULT_M, vectors);
+        let space = (self.similarity, self.quantization);
+        let hnsw = Hnsw::build_with(self.dims, space, self.params, vectors);
         Graph { path: self.path.clone(), hnsw, owners }
     }
 }
@@ -360,6 +374,9 @@ impl Segment {
                 continue;
             }
             let (dims, similarity, quantization) = (f.dims, f.similarity, f.quantization);
+            if f.params != GraphParams::default() {
+                data.graphs.insert(f.path.clone(), f.params);
+            }
             data.vectors
                 .insert(f.path.clone(), VectorData { dims, similarity, quantization, values });
             data.passages.insert(f.path.clone(), rows);
@@ -552,12 +569,12 @@ impl VectorIndexer {
             .fields
             .iter()
             .filter_map(|f| match f {
-                VectorField::Vector { path, dimensions, similarity, quantization } => {
+                VectorField::Vector { path, dimensions, similarity, quantization, graph } => {
                     let (similarity, quantization) = space(similarity, quantization.as_deref());
                     let dims = usize::try_from(*dimensions).unwrap_or(0);
                     let path = path.clone();
-                    let (auto, chunks) = (None, None);
-                    Some(Field { path, dims, similarity, quantization, auto, chunks })
+                    let (auto, chunks, params) = (None, None, graph_params(graph));
+                    Some(Field { path, dims, similarity, quantization, auto, chunks, params })
                 }
                 VectorField::AutoEmbed(f) => Field::auto(f),
                 _ => None,

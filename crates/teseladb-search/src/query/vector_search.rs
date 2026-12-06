@@ -425,7 +425,7 @@ impl VectorQuery {
                 .fields
                 .iter()
                 .find_map(|f| match f {
-                    VectorField::Vector { path, dimensions, similarity, quantization }
+                    VectorField::Vector { path, dimensions, similarity, quantization, .. }
                         if *path == self.path =>
                     {
                         Some((*dimensions, similarity.clone(), quantization.clone()))

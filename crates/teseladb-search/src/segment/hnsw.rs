@@ -18,7 +18,9 @@
 //! `u32` documents, then per document a `u8` flag (1 when it has a vector)
 //! and its components as `f32`; then the entry point (`u32`, `u32::MAX` for none), the top level,
 //! and per document with a vector its level and per level the `u32` count and numbers of its
-//! neighbours.
+//! neighbours; last the `u16` candidates kept while building (`numEdgeCandidates`, 026 FR-077),
+//! which a section written before it leaves out and then reads as [`DEFAULT_EF_CONSTRUCTION`].
+//! M is `maxEdges`.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
@@ -33,8 +35,25 @@ use crate::vector::{
 pub const DEFAULT_M: usize = 16;
 /// How many more candidates the binary quantization scores again on the full vectors.
 const BINARY_OVERSAMPLING: usize = 8;
-/// The candidates kept while building.
-const EF_CONSTRUCTION: usize = 100;
+/// The candidates kept while building, when the definition names none.
+pub const DEFAULT_EF_CONSTRUCTION: usize = 100;
+
+/// How a graph is built, from `hnswOptions` of its field (026 FR-077): `maxEdges`, the
+/// neighbours of a node on the upper levels (twice as many on level 0), and `numEdgeCandidates`,
+/// the candidates weighed when a node is linked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphParams {
+    /// `maxEdges`.
+    pub max_edges: usize,
+    /// `numEdgeCandidates`.
+    pub num_edge_candidates: usize,
+}
+
+impl Default for GraphParams {
+    fn default() -> GraphParams {
+        GraphParams { max_edges: DEFAULT_M, num_edge_candidates: DEFAULT_EF_CONSTRUCTION }
+    }
+}
 
 /// How the graph compares vectors.
 #[derive(Clone, Debug)]
@@ -117,6 +136,7 @@ impl PartialOrd for Near {
 pub struct Hnsw {
     dims: usize,
     m: usize,
+    ef_construction: usize,
     space: Space,
     vectors: Vec<Option<Vec<f32>>>,
     views: Vec<Option<Vec<f32>>>,
@@ -156,10 +176,23 @@ impl Hnsw {
         m: usize,
         vectors: Vec<Option<Vec<f32>>>,
     ) -> Hnsw {
+        let params = GraphParams { max_edges: m, num_edge_candidates: DEFAULT_EF_CONSTRUCTION };
+        Hnsw::build_with(dims, (similarity, quantization), params, vectors)
+    }
+
+    /// Builds the graph of `vectors` (by document number) with the parameters of its field's
+    /// `hnswOptions` (026 FR-077).
+    pub fn build_with(
+        dims: usize,
+        (similarity, quantization): (Similarity, Quantization),
+        params: GraphParams,
+        vectors: Vec<Option<Vec<f32>>>,
+    ) -> Hnsw {
         let space = Space::new(similarity, quantization, &vectors);
         let mut g = Hnsw {
             dims,
-            m: m.max(2),
+            m: params.max_edges.max(2),
+            ef_construction: params.num_edge_candidates.max(1),
             space,
             links: Vec::new(),
             vectors,
@@ -251,6 +284,16 @@ impl Hnsw {
         self.insertions
     }
 
+    /// The parameters it was built with.
+    pub fn params(&self) -> GraphParams {
+        GraphParams { max_edges: self.m, num_edge_candidates: self.ef_construction }
+    }
+
+    /// The most neighbours any node has on level 0.
+    pub fn widest_node(&self) -> usize {
+        self.links.iter().filter_map(|levels| levels.first().map(Vec::len)).max().unwrap_or(0)
+    }
+
     /// The dimensions.
     pub fn dims(&self) -> usize {
         self.dims
@@ -299,7 +342,7 @@ impl Hnsw {
             ep = vec![self.search_layer(&q, &ep, 1, l, &|_| true)[0].1];
         }
         for l in (0..=level.min(self.top())).rev() {
-            let found = self.search_layer(&q, &ep, EF_CONSTRUCTION, l, &|_| true);
+            let found = self.search_layer(&q, &ep, self.ef_construction, l, &|_| true);
             let max = if l == 0 { 2 * self.m } else { self.m };
             let chosen = self.select(doc, &found, self.m);
             for &n in &chosen {
@@ -474,6 +517,8 @@ impl Hnsw {
                 n.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
             }
         }
+        let ef = u16::try_from(self.ef_construction).unwrap_or(u16::MAX);
+        out.extend_from_slice(&ef.to_le_bytes());
         out
     }
 
@@ -514,12 +559,18 @@ impl Hnsw {
             }
             links.push(doc);
         }
+        // A section written before `numEdgeCandidates` ends with the links.
+        let ef_construction = match r.at == bytes.len() {
+            true => DEFAULT_EF_CONSTRUCTION,
+            false => usize::from(r.u16()?),
+        };
         if r.at != bytes.len() || entry.is_some_and(|e| links[e as usize].is_empty()) {
             return Err(BAD);
         }
         let space = Space { similarity, quantization, range };
         let views = vectors.iter().map(|v| v.as_ref().map(|v| space.view(v))).collect();
-        Ok(Hnsw { dims, m, space, vectors, views, links, entry, insertions: 0 })
+        let insertions = 0;
+        Ok(Hnsw { dims, m, ef_construction, space, vectors, views, links, entry, insertions })
     }
 }
 

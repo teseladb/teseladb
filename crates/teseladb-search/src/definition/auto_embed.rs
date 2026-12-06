@@ -8,6 +8,7 @@ use teseladb_bson::{Document, Value};
 
 use super::chunking::{CHUNKING, Chunking};
 use super::fields::{Dynamic, FieldMapping, Mapping, SIMILARITIES, int32};
+use super::graph::{GraphOptions, HNSW_OPTIONS, INDEXING_METHOD};
 use super::{
     DefinitionError, StoredSource, embedding_model, int_of, join, no_embedding_service, one_of,
     string_of, unrecognized,
@@ -171,6 +172,8 @@ impl AutoEmbedForm {
                 "similarity",
                 "quantization",
                 CHUNKING,
+                INDEXING_METHOD,
+                HNSW_OPTIONS,
             ],
             AutoEmbedForm::VectorText => &[
                 "type",
@@ -189,6 +192,8 @@ impl AutoEmbedForm {
                 "similarity",
                 "quantization",
                 CHUNKING,
+                INDEXING_METHOD,
+                HNSW_OPTIONS,
             ],
             AutoEmbedForm::SearchAutoEmbedVector => &[
                 "type",
@@ -224,6 +229,8 @@ pub struct AutoEmbedField {
     pub quantization: Option<Quantization>,
     /// How the text is cut into passages, when the field asks for it (an `autoEmbed` field only).
     pub chunking: Option<Chunking>,
+    /// `indexingMethod` and `hnswOptions` (026 FR-074, FR-077).
+    pub graph: GraphOptions,
 }
 
 /// A model of the field that the tenant's provider would give, had it one.
@@ -270,6 +277,7 @@ impl AutoEmbedField {
             similarity: one_of(d, at, "similarity", &SIMILARITIES)?.map(str::to_owned),
             quantization,
             chunking: Chunking::parse(d, at)?,
+            graph: GraphOptions::parse(d, at)?,
         })
     }
 
@@ -370,6 +378,7 @@ impl AutoEmbedField {
         if let Some(c) = &self.chunking {
             d.push(CHUNKING, c.normalized());
         }
+        self.graph.push_to(&mut d);
         d
     }
 }

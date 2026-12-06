@@ -7,6 +7,7 @@ use super::auto_embed::{
     AutoEmbedField, AutoEmbedForm, EmbedContext, TYPE_AUTO_EMBED, TYPE_TEXT, resolve_vector_fields,
 };
 use super::fields::{MAX_DIMENSIONS, SIMILARITIES, int32};
+use super::graph::{GraphOptions, HNSW_OPTIONS, INDEXING_METHOD};
 use super::{DefinitionError, int_of, join, one_of, string_of, unrecognized};
 
 /// The field types of a `vectorSearch` index, in the reference search server's order.
@@ -27,6 +28,8 @@ pub enum VectorField {
         similarity: String,
         /// Quantization, as given.
         quantization: Option<String>,
+        /// `indexingMethod` and `hnswOptions` (026 FR-074, FR-077).
+        graph: GraphOptions,
     },
     /// A field the pre-filter may use.
     Filter {
@@ -114,7 +117,15 @@ impl VectorField {
         };
         match kind {
             "vector" => {
-                only(&["type", "path", "numDimensions", "similarity", "quantization"])?;
+                only(&[
+                    "type",
+                    "path",
+                    "numDimensions",
+                    "similarity",
+                    "quantization",
+                    INDEXING_METHOD,
+                    HNSW_OPTIONS,
+                ])?;
                 let path = path()?;
                 let dimensions = int_of(d, at, "numDimensions")?.ok_or_else(|| {
                     DefinitionError::shape(&join(at, "numDimensions"), "is required")
@@ -128,7 +139,8 @@ impl VectorField {
                     .to_owned();
                 let quantization =
                     one_of(d, at, "quantization", &QUANTIZATIONS)?.map(str::to_owned);
-                Ok(VectorField::Vector { path, dimensions, similarity, quantization })
+                let graph = GraphOptions::parse(d, at)?;
+                Ok(VectorField::Vector { path, dimensions, similarity, quantization, graph })
             }
             "filter" => {
                 only(&["type", "path"])?;
@@ -148,7 +160,7 @@ impl VectorField {
 
     fn normalized(&self) -> Document {
         match self {
-            VectorField::Vector { path, dimensions, similarity, quantization } => {
+            VectorField::Vector { path, dimensions, similarity, quantization, graph } => {
                 let mut d = Document::new()
                     .with("type", "vector")
                     .with("path", path.as_str())
@@ -157,6 +169,7 @@ impl VectorField {
                 if let Some(q) = quantization {
                     d.push("quantization", q.as_str());
                 }
+                graph.push_to(&mut d);
                 d
             }
             VectorField::Filter { path } => {
