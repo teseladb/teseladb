@@ -575,6 +575,29 @@ fn model_local_functions_that_call_each_other_in_a_cycle() {
     assert!(matches!(read(&file, &NoExternalFiles), Err(OnnxError::FunctionCycle { .. })));
 }
 
+// FunctionTest.RejectDuplicateFunctionIdentifiersFromModelProto (fix between 1.29.0 and 1.31.1, 026 T338): two
+// functions with the same domain, name and overload are refused instead of one replacing the other.
+#[test]
+fn reject_duplicate_function_identifiers_from_model_proto() {
+    let identity = |overload: &str| {
+        let mut f = function(
+            "local",
+            "myfun",
+            &["x"],
+            &["y"],
+            &[node("Identity", &["x"], &["y"])],
+            &[opset13()],
+        );
+        f.string(13, overload);
+        f
+    };
+    let file = local_function_model(&[identity(""), identity("")], "myfun");
+    let err = read(&file, &NoExternalFiles).unwrap_err();
+    assert!(err.to_string().contains("Duplicate model-local function identifier"), "{err}");
+    let file = local_function_model(&[identity("same_overload"), identity("same_overload")], "myfun");
+    assert!(read(&file, &NoExternalFiles).is_err());
+}
+
 // The executor's own cases (026 T209).
 
 /// A model with a function, a subgraph and an attribute of every type the reader takes.
