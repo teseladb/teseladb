@@ -100,24 +100,46 @@ fn binary<A: Element + Sync, B: Element + Sync, O: Element + Send>(
     Ok(())
 }
 
-/// Fails with `reason` when an element of input 1 is 0: the original's check of an integer divisor.
-fn check_divisor<T: Num>(ctx: &KernelContext<'_>, reason: &str) -> Result<(), KernelError> {
+/// Fails with `reason` when an element of `divisor` is 0, for an integer type.
+fn check_zero<T: Num>(divisor: &Tensor<'_>, reason: &str) -> Result<(), KernelError> {
     if T::FLOAT {
         return Ok(());
     }
-    if elements::<T>(ctx.required_input(1)?)?.iter().any(|v| v.is_zero()) {
+    if elements::<T>(divisor)?.iter().any(|v| v.is_zero()) {
         return Err(KernelError::Invalid(reason.to_string()));
     }
     Ok(())
 }
 
-/// The arithmetic operators of two inputs.
+/// Fails with `reason` when an element of input 1 is 0: the original's check of an integer divisor at each run, which
+/// it skips when the kernel checked the constant divisor once at its creation (`validated`).
+fn check_divisor<T: Num>(
+    ctx: &KernelContext<'_>,
+    reason: &str,
+    validated: bool,
+) -> Result<(), KernelError> {
+    if validated {
+        return Ok(());
+    }
+    check_zero::<T>(ctx.required_input(1)?, reason)
+}
+
+/// The original's check of a constant divisor when it builds the kernel (`TryGetConstantInput(1)` in the
+/// constructors of Div and Mod): a 0 of an integer type fails the creation; `true` when the divisor is a constant and
+/// passed, so the runs do not check it again.
+fn validate_constant_divisor(info: &KernelInfo<'_>, reason: &str) -> Result<bool, KernelError> {
+    let Some(divisor) = info.try_get_constant_input(1) else { return Ok(false) };
+    numeric!(info.node().op_type.as_str(), divisor.dtype(), |E| check_zero::<E>(divisor, reason))?;
+    Ok(true)
+}
+
+/// The arithmetic operators of two inputs; Div knows whether its divisor is a constant checked at its creation.
 #[derive(Clone, Copy)]
 enum Arith {
     Add,
     Sub,
     Mul,
-    Div,
+    Div { divisor_is_validated_constant: bool },
 }
 
 impl Arith {
@@ -126,8 +148,8 @@ impl Arith {
             Arith::Add => T::add,
             Arith::Sub => T::sub,
             Arith::Mul => T::mul,
-            Arith::Div => {
-                check_divisor::<T>(ctx, "Integer division by zero")?;
+            Arith::Div { divisor_is_validated_constant } => {
+                check_divisor::<T>(ctx, "Integer division by zero", divisor_is_validated_constant)?;
                 T::div
             }
         };
@@ -145,11 +167,13 @@ impl OpKernel for Arith {
 /// The kernel of Mod: with `fmod` the remainder truncated toward 0, otherwise the integer modulus.
 struct Mod {
     fmod: bool,
+    /// Whether the divisor is a constant checked at the creation.
+    divisor_is_validated_constant: bool,
 }
 
 impl Mod {
     fn compute_typed<T: Num>(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
-        check_divisor::<T>(ctx, "Integer modulo by zero")?;
+        check_divisor::<T>(ctx, "Integer modulo by zero", self.divisor_is_validated_constant)?;
         if T::FLOAT && !self.fmod {
             return Err(KernelError::Invalid(
                 "fmod attribute must be true for floating point types".to_string(),
@@ -172,7 +196,14 @@ fn create_mod(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     if fmod != 0 && fmod != 1 {
         return Err(KernelError::Invalid("fmod must have value either 0 or 1".to_string()));
     }
-    Ok(Box::new(Mod { fmod: fmod == 1 }))
+    let divisor_is_validated_constant = validate_constant_divisor(info, "Integer modulo by zero")?;
+    Ok(Box::new(Mod { fmod: fmod == 1, divisor_is_validated_constant }))
+}
+
+fn create_div(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    let divisor_is_validated_constant =
+        validate_constant_divisor(info, "Integer division by zero")?;
+    Ok(Box::new(Arith::Div { divisor_is_validated_constant }))
 }
 
 /// The kernel of Pow: the base's type for the output, the exponent of its own type.
@@ -490,7 +521,6 @@ builders! {
     create_add => Arith::Add;
     create_sub => Arith::Sub;
     create_mul => Arith::Mul;
-    create_div => Arith::Div;
     create_pow => Pow;
     create_sum_6 => VariadicKernel { op: Variadic::Sum, same_shape: true };
     create_sum => VariadicKernel { op: Variadic::Sum, same_shape: false };
@@ -657,5 +687,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     Ok(())
 }
 
+#[cfg(test)]
+mod constant_divisor_tests;
 #[cfg(test)]
 mod tests;

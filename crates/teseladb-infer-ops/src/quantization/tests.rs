@@ -2,6 +2,7 @@
 //! translated one file each with its name (`quantize_linear_test.cc`), and the routines of QLinearConv
 //! (`qlinearconv_paths`).
 
+mod constant_inputs;
 mod conv_integer;
 mod dynamic_quantize_linear;
 mod matmul_integer;
