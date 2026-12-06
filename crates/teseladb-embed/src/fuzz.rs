@@ -12,6 +12,8 @@
 //! change every batch (`scripts/fuzz-embed-24h.sh`), and `TESELADB_FUZZ_SEED` replays one seed.
 
 mod chunk;
+mod derived;
+mod provider;
 mod texts;
 mod tokenizer;
 mod weights;

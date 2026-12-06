@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The fuzzing of the embeddings (026 T141, T204, T332, T376; FR-113): the tokenizers of level 1 in steps and those of
 # the pinned models, damaged tokenizer.json files, the four chunkers, the model file's reader with the tokenizer and
-# the static model it holds, and the reader of safetensors (crates/teseladb-embed/src/fuzz/). Each target runs the
+# the static model it holds, the reader of safetensors, the reader of a provider's answers and the encoding of the
+# derived writes (crates/teseladb-embed/src/fuzz/). Each target runs the
 # given duration (24 hours by default) with seeds that change every batch, one target after another so that each has
 # the machine to itself (the tests of one target run side by side, a thread each). A failure prints the seed that
 # replays it (TESELADB_FUZZ_SEED=<seed>) and fails its test with the input's own message. Logs go to
@@ -20,6 +21,8 @@ targets=(
   "teseladb-embed lib:fuzz::tokenizer"
   "teseladb-embed lib:fuzz::chunk"
   "teseladb-embed lib:fuzz::weights"
+  "teseladb-embed lib:fuzz::provider"
+  "teseladb-embed lib:fuzz::derived"
 )
 
 if [[ ${1:-} == --list ]]; then
