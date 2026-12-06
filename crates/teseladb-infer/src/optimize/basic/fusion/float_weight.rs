@@ -95,6 +95,35 @@ impl FloatWeight {
         true
     }
 
+    /// Multiplies each element of each block of the dimensions from `axis` on by the scaler of its place in the block,
+    /// or every element by the only one, as the original's `scale_by_axis` in column-major order; `false` when the
+    /// scalers fit neither.
+    pub(super) fn scale_by_axis_column_major(
+        &mut self,
+        scalers: &FloatWeight,
+        axis: usize,
+    ) -> bool {
+        let block: usize = self.dims.iter().skip(axis).product();
+        if block == 0 {
+            return true;
+        }
+        if scalers.size() != 1 && scalers.size() != block {
+            return false;
+        }
+        let scaled: Vec<f64> = self
+            .values
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| {
+                let s =
+                    if scalers.size() == 1 { scalers.values[0] } else { scalers.values[k % block] };
+                self.round(v * s)
+            })
+            .collect();
+        self.values = scaled;
+        true
+    }
+
     /// Its elements, little-endian.
     pub(super) fn bytes(&self) -> Vec<u8> {
         match self.dtype {
