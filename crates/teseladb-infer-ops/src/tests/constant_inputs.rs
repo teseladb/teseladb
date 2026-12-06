@@ -2,7 +2,7 @@
 //! session state hands its kernels the constant initializers: QLinearConv packs its filters for the route its constant
 //! zero points and bias allow, within the import bound, and Div checks a constant divisor at creation, a divisor of 0
 //! failing the preparation. The bound turns `i8` filters into `u8` only as the preparation does on x86_64 without VNNI:
-//! a convolution of `i8` activations keeps a kernel and a bound.
+//! a convolution of `i8` activations keeps its `i8` filters, a kernel and a bound on every CPU.
 
 use std::borrow::Cow;
 
@@ -202,10 +202,17 @@ fn a_convolution_of_i8_activations_is_accepted_by_the_bound_and_prepared_within_
     let p = prepare(model, &weights, &registry, detected_cpu(), usize::MAX).expect("prepared");
     assert_eq!(input_of(p.model(), CONV_W_INPUT).0, Some(DataType::I8), "the filters stay i8");
     assert!(p.memory_bytes() <= bound, "{} bytes over the bound of {bound}", p.memory_bytes());
-    // Filters outside 7 bits would turn into u8 on x86_64 without VNNI, where no kernel of i8 activations reads them,
-    // as in the original; the other CPUs prepare the model, and the bound covers them.
+    // Filters outside 7 bits stay i8 on x86_64 without VNNI too: no kernel reads i8 activations with u8 filters, so
+    // the preparation does not turn them, and every CPU prepares the model within the bound.
     let (model, weights, _) = convolution_of(DataType::I8, wide_filters());
-    memory_bound(&model, &weights, &registry).expect("a bound of the wide filters");
+    let bound = memory_bound(&model, &weights, &registry).expect("a bound of the wide filters");
+    let saturating = CpuTarget::new(PORTABLE, PORTABLE, true);
+    for cpu in [CpuTarget::portable(), saturating, detected_cpu()] {
+        let p = prepare(model.clone(), &weights, &registry, cpu, usize::MAX)
+            .unwrap_or_else(|e| panic!("prepared on {}: {e}", cpu.quant_kernel()));
+        assert_eq!(p.graph(), &model.graph, "the filters stay i8 on {}", cpu.quant_kernel());
+        assert!(p.memory_bytes() <= bound, "{} bytes over the bound of {bound}", p.memory_bytes());
+    }
 }
 
 #[test]

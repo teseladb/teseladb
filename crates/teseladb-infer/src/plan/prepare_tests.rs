@@ -610,7 +610,8 @@ fn the_preparation_and_the_bound_turn_the_same_weights_into_u8() {
                 qw_values().iter().map(|&v| v.clamp(-64, 64).to_le_bytes()[0]).collect();
             weights[QW_TENSOR as usize].data = values.into();
         }
-        let graphs = bound_graphs(&model, &weights).expect("the graphs of the bound");
+        let graphs =
+            bound_graphs(&model, &weights, &registry(true)).expect("the graphs of the bound");
         for cpu in targets() {
             let p = prepared(model.clone(), &weights, cpu);
             assert!(
@@ -621,6 +622,41 @@ fn the_preparation_and_the_bound_turn_the_same_weights_into_u8() {
         }
         let converted = graphs.iter().filter(|g| **g != model.graph).count();
         assert_eq!(converted, usize::from(!narrow), "the graphs that turn a weight into u8");
+    }
+}
+
+/// The test kernels, with an integer product of `i8` activations that reads `i8` weights only, as the kernels of
+/// QLinearConv of `i8` activations do.
+fn registry_with_i8_activations() -> KernelRegistry {
+    let mut r = registry(true);
+    let integer = KernelDef::builder("MatMulInteger")
+        .since_version(MATMUL_INTEGER_SINCE)
+        .type_constraint("T1", &[DataType::I8])
+        .type_constraint("T2", &[DataType::I8])
+        .type_constraint("T3", &[DataType::I32])
+        .build();
+    r.register(integer, TestMatMulInteger::create).expect("registered");
+    r
+}
+
+/// A wide `i8` weight of a node of `i8` activations stays `i8` where no kernel reads `i8` activations with `u8`
+/// weights (FR-081): the bound works out the graph of the file for both adjustments, and every CPU, x86_64 without
+/// VNNI too, prepares it within the bound.
+#[test]
+fn a_node_whose_converted_form_has_no_kernel_keeps_its_i8_weight() {
+    let registry = registry_with_i8_activations();
+    for with_zero_point in [true, false] {
+        let (mut model, weights) = model(with_zero_point);
+        model.graph.values[QA as usize] = typed("qa", DataType::I8, &[M, K]);
+        let graphs = bound_graphs(&model, &weights, &registry).expect("the graphs of the bound");
+        assert!(graphs.iter().all(|g| *g == model.graph), "no adjustment turns the weight into u8");
+        let bound = memory_bound(&model, &weights, &registry).expect("a bound");
+        for cpu in targets() {
+            let p = prepare(model.clone(), &weights, &registry, cpu, usize::MAX)
+                .unwrap_or_else(|e| panic!("prepared on {}: {e}", cpu.quant_kernel()));
+            assert_eq!(p.graph(), &model.graph, "the weight stays i8 on {}", cpu.quant_kernel());
+            assert!(p.memory_bytes() <= bound, "{} bytes over {bound}", p.memory_bytes());
+        }
     }
 }
 

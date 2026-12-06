@@ -24,15 +24,18 @@
 //! | `QLinearConv` | standard | 10 | 3 | 5 |
 //! | `DequantizeLinear` | contrib | 10, 13 | 0 | 2 |
 //!
-//! A weight converts when it is a constant of `i8` and its zero point, if the node has one, is too, whatever the type
-//! of the activations, as in the original (a node of `i8` activations is then left with no kernel there); and only when one of its values is outside `[-64, 64]`, since a weight of seven bits
-//! cannot make a sum saturate. Each byte gets its top bit flipped, which adds 128; the zero point too, or one of 128
+//! A weight converts when it is a constant of `i8` and its zero point, if the node has one, is too, and one of its
+//! values is outside `[-64, 64]`, since a weight of seven bits cannot make a sum saturate; these are the original's
+//! conditions. The specification adds one: the node, once its weight and zero point are `u8`, must have a kernel in the
+//! registry. The original converts whatever the type of the activations and leaves a node of `i8` activations with no
+//! kernel there; here such a node keeps its `i8` weight wherever no kernel reads `i8` activations with `u8` weights. Each byte gets its top bit flipped, which adds 128; the zero point too, or one of 128
 //! when the node had none. Only a weight of the node's own graph converts, as in the original, which looks the weight up
 //! in that graph. `DynamicQuantizeLSTM`, which the original converts with its two weights, is not in the set of
 //! operators of the executor.
 
 use std::collections::BTreeMap;
 
+use crate::exec::registry::KernelRegistry;
 use crate::model::{AttrValue, Graph, Initializer, Node, Value, ValueType, Weight};
 use crate::onnx::normalize_domain;
 use crate::schema::resolve;
@@ -111,8 +114,9 @@ fn overflow_op(node: &Node) -> Option<&'static S8OverflowOp> {
 
 /// Turns into `u8` the constant `i8` weights of the 8-bit products of `graph` and its subgraphs that saturate, with
 /// their zero points, when `converts` (the CPU converts them, [`CpuTarget::converts_i8_weights`], or the bound of the
-/// memory works out the model of such a CPU). The copies come back in the order of their index in the table, which
-/// goes on after the `weights` of the file; the nodes read them in place of the weights of the file.
+/// memory works out the model of such a CPU) and `registry` has a kernel for the converted node. The copies come back
+/// in the order of their index in the table, which goes on after the `weights` of the file; the nodes read them in
+/// place of the weights of the file.
 ///
 /// # Errors
 ///
@@ -121,18 +125,20 @@ pub(crate) fn turn_i8_weights_into_u8(
     graph: &mut Graph,
     weights: &[Weight<'_>],
     converts: bool,
+    registry: &KernelRegistry,
     memory: &mut JobMemory,
 ) -> Result<Vec<Tensor<'static>>, (u32, TensorError)> {
     if !converts {
         return Ok(Vec::new());
     }
-    let mut converter = Converter { weights, added: Vec::new(), memory };
+    let mut converter = Converter { weights, registry, added: Vec::new(), memory };
     converter.graph(graph)?;
     Ok(converter.added)
 }
 
 struct Converter<'a, 'w> {
     weights: &'a [Weight<'w>],
+    registry: &'a KernelRegistry,
     added: Vec<Tensor<'static>>,
     memory: &'a mut JobMemory,
 }
@@ -193,7 +199,9 @@ impl Converter<'_, '_> {
             .data
             .iter()
             .any(|&b| !(-SEVEN_BITS..=SEVEN_BITS).contains(&i8::from_le_bytes([b])));
-        if !saturates {
+        // The converted node reads its weight and the weight's zero point in u8, the zero point added when it had none.
+        let converted = [(op.weight, DataType::U8), (op.zero_point, DataType::U8)];
+        if !saturates || self.registry.find_retyped(graph, node, &converted).is_err() {
             return Ok(());
         }
         let label = node.label().to_string();
