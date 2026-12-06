@@ -97,6 +97,7 @@ crates/teseladb-infer/src/optimize/basic/fusion/conv_bn.rs
 crates/teseladb-infer/src/optimize/basic/fusion/conv_mul.rs
 crates/teseladb-infer/src/optimize/basic/fusion/div_mul.rs
 crates/teseladb-infer/src/optimize/basic/fusion/float_weight.rs
+crates/teseladb-infer/src/optimize/basic/fusion/gather.rs
 crates/teseladb-infer/src/optimize/basic/fusion/gemm_sum.rs
 crates/teseladb-infer/src/optimize/basic/fusion/gemm_transpose.rs
 crates/teseladb-infer/src/optimize/basic/fusion/matmul_add.rs
@@ -107,6 +108,7 @@ crates/teseladb-infer/src/optimize/basic/fusion/relu_clip.rs
 crates/teseladb-infer/src/optimize/basic/fusion/reshape.rs
 crates/teseladb-infer/src/optimize/basic/fusion/utils.rs
 crates/teseladb-infer/src/optimize/basic/fusion_tests.rs
+crates/teseladb-infer/src/optimize/basic/gather_fusion_tests.rs
 crates/teseladb-infer/src/optimize/basic/inline_if.rs
 crates/teseladb-infer/src/optimize/basic/matmul_fusion_tests.rs
 crates/teseladb-infer/src/optimize/basic/pad_fusion_tests.rs
