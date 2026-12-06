@@ -1111,11 +1111,13 @@ impl Replicas {
                     let at_index = l.applied;
                     out.push(Group0Command::CompleteSplit { group: g, at: at.clone(), at_index });
                 }
-            } else if l.moving {
+            } else if self.moving_to.contains_key(&g) {
                 // A range that changes core cuts once it is on its new core: from the start of a
                 // cut no write past it takes its latches, and the cut waited for the move while
                 // the writes waited for the cut (aggregate.slt: an insert gave up after 30 s on a
-                // range whose export sat queued 40 s, lane STOR2).
+                // range whose export sat queued 40 s, lane STOR2). Only a move Group 0 recorded:
+                // one this core asked for is refused while the cut is pending, and the cut that
+                // waited for it never came (026 T192: writes past it gave up after 30 s).
             } else if let Some(new_range) = self.splits.get(&g) {
                 // `false` while a split is in progress: it goes on by itself.
                 host.split(g, at, *new_range);
@@ -2460,6 +2462,35 @@ mod tests {
     /// of that node to the new range, and to the ranges later cut from it, went unanswered until
     /// its deadline (the archive job's `NetworkTimeout` every pass, the clients' finds and
     /// counts). The new range waits until the range it was cut from opens on the core.
+    #[test]
+    fn a_recorded_cut_does_not_wait_for_a_move_group_0_never_recorded() {
+        // 026 T192 (go, r2 of lane e026-dz): range 119 asked to move its half to its partition's
+        // core, then Group 0 recorded a cut of it, which refuses any move while it is pending. The
+        // move asked stayed counted, the cut waited for it, and the writes past the cut waited
+        // 30 s for the cut.
+        use teseladb_keys::KeyBuilder;
+        let edge = KeyBuilder::collection_start(0, 12).as_bytes().to_vec();
+        let mut o = One::new();
+        let mut pending = desc(1, &[1], &[4]);
+        pending.pending_split = Some(edge);
+        let splits = BTreeMap::from([(G, GroupId(9))]);
+        o.r.set(&Ranges { descs: vec![pending], splits, ..Ranges::default() });
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        o.r.note_asked_move(G, 2);
+        let mut carried = false;
+        for _ in 0..100 {
+            o.run(20);
+            let asked = o.lead();
+            let completes = |a: &Group0Command| matches!(a, Group0Command::CompleteSplit { .. });
+            if o.host.split_phase(G).is_some() || asked.iter().any(completes) {
+                carried = true;
+                break;
+            }
+        }
+        assert!(carried, "the recorded cut waited for a move Group 0 refuses while it is pending");
+    }
+
     #[test]
     fn a_range_cut_from_one_that_moves_to_this_core_waits_until_that_one_opens_here() {
         let mut o = One::new();
