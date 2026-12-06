@@ -115,7 +115,7 @@ impl<'f> ExecutionFrame<'f> {
             Slot::Owned(t) => Ok(Some(t)),
             Slot::Borrowed(t) => {
                 *slot = Slot::Borrowed(t);
-                copy(t, memory).map(Some)
+                copy_tensor(t, memory).map(Some)
             }
         }
     }
@@ -138,7 +138,14 @@ impl<'f> ExecutionFrame<'f> {
 }
 
 /// A copy of `t` reserved from `memory`.
-fn copy(t: &Tensor<'_>, memory: &mut JobMemory) -> Result<Tensor<'static>, TensorError> {
+///
+/// # Errors
+///
+/// Those of [`Tensor::from_vec`].
+pub(crate) fn copy_tensor(
+    t: &Tensor<'_>,
+    memory: &mut JobMemory,
+) -> Result<Tensor<'static>, TensorError> {
     fn typed<T: crate::tensor::Element>(
         t: &Tensor<'_>,
         memory: &mut JobMemory,

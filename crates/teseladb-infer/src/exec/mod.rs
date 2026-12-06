@@ -9,6 +9,7 @@
 
 pub mod arena;
 pub mod budget;
+pub mod controlflow;
 pub mod executor;
 pub mod frame;
 pub mod kernel;
@@ -26,7 +27,7 @@ pub use budget::{
 pub use executor::{Job, RunError, SequentialExecutor};
 pub use frame::ExecutionFrame;
 pub use kernel::{
-    KernelContext, KernelError, KernelInfo, KernelOutput, OpKernel, Parallel, Sequential,
+    KernelContext, KernelError, KernelInfo, KernelOutput, OpKernel, Parallel, Sequential, Subgraphs,
 };
 pub use registry::{
     KernelCreateFn, KernelCreateInfo, KernelDef, KernelDefBuilder, KernelLookupError,
