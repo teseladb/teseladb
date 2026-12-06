@@ -9,10 +9,13 @@
 //! original's quantized product (`GemmWeights<uint8_t>`) serves only the contrib operators and is not here; the
 //! allocation helpers become vectors of the job's thread.
 
-use teseladb_infer::exec::{KernelError, KernelInfo};
+use teseladb_infer::exec::{KernelError, KernelInfo, Parallel};
 use teseladb_infer::model::AttrValue;
 use teseladb_infer_math::gemm::{Element as GemmElement, Gemm, Transpose};
 use teseladb_infer_math::platform::FloatKernel;
+use teseladb_infer_math::qgemm::{QGemm, QuantB, QuantKernel, QuantOperand, ZeroPointB};
+
+use crate::quantization::qmath::{get_quantization_parameter, par_quantize_linear_std};
 
 use crate::nn::conv::conv_attributes::{dims_string, invalid, overflow};
 
@@ -84,6 +87,22 @@ pub(crate) fn validate_common_rnn_inputs(
     num_directions: i64,
     hidden_size: i64,
 ) -> Result<(), KernelError> {
+    validate_rnn_inputs_of_layout(inputs, multiplier, (num_directions, hidden_size), false)
+}
+
+/// The original's `ValidateCommonRnnInputs` of either layout: with `weights_transposed` (the quantized operators'),
+/// `W` is `{directions, input_size, gates}` and `R` `{directions, hidden_size, gates}`, the last two dimensions of the
+/// standard layout swapped.
+///
+/// # Errors
+///
+/// [`KernelError::Invalid`] with the original's reason.
+pub(crate) fn validate_rnn_inputs_of_layout(
+    inputs: &CommonInputs<'_>,
+    multiplier: i64,
+    (num_directions, hidden_size): (i64, i64),
+    weights_transposed: bool,
+) -> Result<(), KernelError> {
     let x = inputs.x;
     if x.len() != 3 {
         return Err(invalid(format!(
@@ -93,17 +112,21 @@ pub(crate) fn validate_common_rnn_inputs(
     }
     let (seq_length, batch_size, input_size) = (x[0], x[1], x[2]);
     let gate_dim = hidden_size * multiplier;
+    // The gate dimension and the input or hidden one, in the order of the layout.
+    let order = |inner: i64| if weights_transposed { (inner, gate_dim) } else { (gate_dim, inner) };
     let w = inputs.w;
-    if w.len() != 3 || w[0] != num_directions || w[1] != gate_dim || w[2] != input_size {
+    let (w1, w2) = order(input_size);
+    if w.len() != 3 || w[0] != num_directions || w[1] != w1 || w[2] != w2 {
         return Err(invalid(format!(
-            "Input W must have shape {{{num_directions},{gate_dim},{input_size}}}. Actual:{}",
+            "Input W must have shape {{{num_directions},{w1},{w2}}}. Actual:{}",
             dims_string(w)
         )));
     }
     let r = inputs.r;
-    if r.len() != 3 || r[0] != num_directions || r[1] != gate_dim || r[2] != hidden_size {
+    let (r1, r2) = order(hidden_size);
+    if r.len() != 3 || r[0] != num_directions || r[1] != r1 || r[2] != r2 {
         return Err(invalid(format!(
-            "Input R must have shape {{{num_directions},{gate_dim},{hidden_size}}}. Actual:{}",
+            "Input R must have shape {{{num_directions},{r1},{r2}}}. Actual:{}",
             dims_string(r)
         )));
     }
@@ -303,4 +326,69 @@ pub(crate) fn compute_gemm<T: GemmElement>(
     }
     .run(kernel, c, ldc)
     .map_err(|e| invalid(e.to_string()))
+}
+
+/// Quantized weights of `k × n` (the original's `GemmWeights<uint8_t>` with its `QuantizationParameter`): as stored or
+/// packed for `kernel`, with one scale or one per column and the zero point of the whole matrix.
+#[derive(Clone, Copy)]
+pub(crate) struct QuantWeights<'a> {
+    pub(crate) b: QuantB<'a>,
+    pub(crate) kernel: QuantKernel,
+    pub(crate) scales: &'a [f32],
+    pub(crate) zero_point: u8,
+}
+
+/// The original's `ComputeGemm` with quantized weights: `A` quantized to `u8` over its range with zero, the product
+/// `(A - za) · (B - zb)` scaled by A's scale times B's, written into `C` (`beta` 0) or added to it (`beta` 1).
+///
+/// # Errors
+///
+/// [`KernelError::Invalid`] for another `beta` or a slice shorter than its matrix.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_quant_gemm(
+    parallel: &dyn Parallel,
+    kernel: FloatKernel,
+    (m, n, k): (usize, usize, usize),
+    beta: f32,
+    a: &[f32],
+    weights: &QuantWeights<'_>,
+    c: &mut [f32],
+    ldc: usize,
+) -> Result<(), KernelError> {
+    if beta != 0.0 && beta != 1.0 {
+        return Err(invalid(
+            "Quantized GEMM only support alpha equal to 1.0f and beta equal to 0.0f or 1.0f",
+        ));
+    }
+    let accumulate = beta == 1.0;
+    let a = a.get(..m * k).ok_or_else(|| invalid("the matrix A of the product is too short"))?;
+    let (a_scale, a_zero_point) = get_quantization_parameter::<u8>(parallel, kernel, a);
+    let mut quantized_a = vec![0u8; a.len()];
+    par_quantize_linear_std(parallel, kernel, a, &mut quantized_a, a_scale, a_zero_point)
+        .map_err(|e| invalid(format!("{e:?}")))?;
+    let scales: Vec<f32> = weights.scales.iter().map(|&s| a_scale * s).collect();
+    let mut sums = vec![0i32; m * n];
+    QGemm {
+        m,
+        n,
+        k,
+        a: QuantOperand { data: &quantized_a, ld: k, signed: false },
+        zero_point_a: a_zero_point,
+        b: weights.b,
+        zero_point_b: ZeroPointB::Tensor(weights.zero_point),
+    }
+    .run(weights.kernel, &mut sums, n)
+    .map_err(|e| invalid(e.to_string()))?;
+    if c.len() < m.saturating_sub(1) * ldc + n || (scales.len() > 1 && scales.len() < n) {
+        return Err(invalid("the matrix C of the product is too short"));
+    }
+    for (r, row) in sums.chunks_exact(n.max(1)).enumerate().take(m) {
+        let out = &mut c[r * ldc..r * ldc + n];
+        for (col, (o, &sum)) in out.iter_mut().zip(row).enumerate() {
+            let scale = if scales.len() == 1 { scales[0] } else { scales[col] };
+            let value = scale * sum as f32;
+            *o = if accumulate { *o + value } else { value };
+        }
+    }
+    Ok(())
 }

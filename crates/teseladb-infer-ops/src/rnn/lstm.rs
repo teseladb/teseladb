@@ -12,11 +12,12 @@
 //!
 //! The original registers `f64` too and then refuses it in `Compute`; so does this kernel. Its products run on the
 //! gemm of `teseladb-infer-math` with the weights as they come: the original's pre-packing into MLAS's layout and its
-//! split of the batch among threads (`batch_parallel_`) have no counterpart here (T280, D-237), and nor do the
-//! training mode and the quantized weights, which serve operators outside this one.
+//! split of the batch among threads (`batch_parallel_`) have no counterpart here (T280, D-237), and nor does the
+//! training mode. [`LstmBase::compute_impl`] also runs DynamicQuantizeLSTM, whose weights are quantized
+//! ([`Weights::Quant`]).
 
 use teseladb_infer::exec::{
-    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
+    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, Tensor};
 use teseladb_infer_math::platform::FloatKernel;
@@ -24,15 +25,15 @@ use teseladb_infer_math::platform::FloatKernel;
 use super::deepcpu::{GateActivation, clip_with_bias};
 use super::gru::{RANGES, Sizes, common_attributes, read_activations, write_direction_output};
 use super::helpers::{
-    ActivationEntry, CommonInputs, Direction, compute_gemm, reverse_sequence,
-    validate_common_rnn_inputs,
+    ActivationEntry, CommonInputs, Direction, QuantWeights, compute_gemm, compute_quant_gemm,
+    reverse_sequence, validate_rnn_inputs_of_layout,
 };
 use super::simple_rnn::def;
 use crate::nn::conv::conv_attributes::{dims_string, invalid, signed_dims};
 use crate::nn::conv::convolution::shape_of;
 
-/// The kernel of LSTM.
-struct Lstm {
+/// The original's `LSTMBase`: the attributes LSTM and DynamicQuantizeLSTM share.
+pub(crate) struct LstmBase {
     direction: Direction,
     num_directions: usize,
     activations: Vec<ActivationEntry>,
@@ -59,6 +60,15 @@ struct UniDirectionalLstm<'a> {
     g: GateActivation,
     h: GateActivation,
     kernel: FloatKernel,
+    parallel: &'a dyn Parallel,
+}
+
+/// The weights of one direction, the original's `GemmWeights`: floats of `{gates, inner}` for LSTM, or quantized
+/// weights of `{inner, gates}` for DynamicQuantizeLSTM.
+#[derive(Clone, Copy)]
+pub(crate) enum Weights<'a> {
+    Float(&'a [f32]),
+    Quant(QuantWeights<'a>),
 }
 
 /// The original's `elementwise_product`: `dest += op1 (.) op2`.
@@ -80,12 +90,31 @@ struct FinalStates<'a> {
 }
 
 impl UniDirectionalLstm<'_> {
+    /// The original's `ComputeGemm` of either kind of weights: `C = A · W + beta · C`, with `A` of `m × k` and `C`
+    /// of `m × n` with leading dimension `ldc`.
+    fn gemm(
+        &self,
+        weights: &Weights<'_>,
+        dims: (usize, usize, usize),
+        beta: f32,
+        a: &[f32],
+        c: &mut [f32],
+        ldc: usize,
+    ) -> Result<(), KernelError> {
+        match weights {
+            Weights::Float(w) => compute_gemm(self.kernel, dims, (1.0, beta), a, w, c, ldc),
+            Weights::Quant(q) => {
+                compute_quant_gemm(self.parallel, self.kernel, dims, beta, a, q, c, ldc)
+            }
+        }
+    }
+
     /// The original's `ComputeImpl`: `outputs` gets each step's state when the node produces `Y`.
     fn compute(
         &self,
         inputs: &[f32],
         sequence_lengths: &[i32],
-        (w, r): (&[f32], &[f32]),
+        (w, r): (Weights<'_>, Weights<'_>),
         outputs: Option<&mut [f32]>,
         last: FinalStates<'_>,
     ) -> Result<(), KernelError> {
@@ -115,15 +144,7 @@ impl UniDirectionalLstm<'_> {
 
         // apply the weights to all the inputs and save to output_IOFC
         let mut iofc = vec![0.0f32; self.sizes.count(&[h4, total_rows])?];
-        compute_gemm(
-            self.kernel,
-            (total_rows, h4, input),
-            (1.0, 0.0),
-            &inputs[..total_rows * input],
-            w,
-            &mut iofc,
-            h4,
-        )?;
+        self.gemm(&w, (total_rows, h4, input), 0.0, &inputs[..total_rows * input], &mut iofc, h4)?;
 
         // Wb + Rb of each gate, in the order i, o, f, c
         let bias: Option<Vec<f32>> =
@@ -145,7 +166,7 @@ impl UniDirectionalLstm<'_> {
         for step in 0..max_len {
             let step_iofc = &mut iofc[step * batch * h4..(step + 1) * batch * h4];
             // calculate Xt*(W[iofc]^T) + Ht-t*R[iofc]
-            compute_gemm(self.kernel, (batch, h4, hidden), (1.0, 1.0), &prev_h, r, step_iofc, h4)?;
+            self.gemm(&r, (batch, h4, hidden), 1.0, &prev_h, step_iofc, h4)?;
             let output: &mut [f32] = if output_sequence {
                 &mut out[step * frame..(step + 1) * frame]
             } else {
@@ -283,18 +304,41 @@ fn validate_inputs(
     Ok(())
 }
 
-impl OpKernel for Lstm {
-    fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
+impl LstmBase {
+    /// The original's constructor of `LSTMBase`.
+    pub(crate) fn new(info: &KernelInfo<'_>) -> Result<LstmBase, KernelError> {
+        let (direction, hidden_size, clip) = common_attributes(info)?;
+        let num_directions = if direction == Direction::Bidirectional { 2 } else { 1 };
+        let activations = read_activations(info, num_directions, &["sigmoid", "tanh", "tanh"])?;
+        Ok(LstmBase {
+            direction,
+            num_directions,
+            activations,
+            clip,
+            input_forget: info.attr_int_or("input_forget", 0)? != 0,
+            hidden_size,
+            kernel: FloatKernel::detect(),
+        })
+    }
+
+    pub(crate) fn num_directions(&self) -> usize {
+        self.num_directions
+    }
+
+    pub(crate) fn hidden_size(&self) -> i64 {
+        self.hidden_size
+    }
+
+    /// The original's `LSTMBase::ComputeImpl` with the shapes of `W` and `R` (of the quantized layout when
+    /// `weights_transposed` holds) and the weights of each direction from `weights`.
+    pub(crate) fn compute_impl<'w>(
+        &self,
+        ctx: &mut KernelContext<'_>,
+        (w_dims, r_dims): (&[i64], &[i64]),
+        weights_transposed: bool,
+        weights: &dyn Fn(usize) -> (Weights<'w>, Weights<'w>),
+    ) -> Result<(), KernelError> {
         let x = ctx.required_input(0)?;
-        match x.dtype() {
-            DataType::F32 => {}
-            DataType::F64 => return Err(invalid("LSTM operator does not support double yet")),
-            other => {
-                return Err(invalid(format!("Invalid data type for LSTM operator of {other:?}")));
-            }
-        }
-        let w = ctx.required_input(1)?;
-        let r = ctx.required_input(2)?;
         let (b, sequence_lens, initial_h, initial_c, p) =
             (ctx.input(3), ctx.input(4), ctx.input(5), ctx.input(6), ctx.input(7));
 
@@ -305,13 +349,18 @@ impl OpKernel for Lstm {
         let (lens_dims, b_dims, h_dims) = (dims_of(sequence_lens), dims_of(b), dims_of(initial_h));
         let common = CommonInputs {
             x: &x_dims,
-            w: &signed_dims(w.shape()),
-            r: &signed_dims(r.shape()),
+            w: w_dims,
+            r: r_dims,
             b: b_dims.as_deref(),
             sequence_lens: lens_dims.as_deref().zip(lens),
             initial_h: h_dims.as_deref(),
         };
-        validate_common_rnn_inputs(&common, 4, nd as i64, self.hidden_size)?;
+        validate_rnn_inputs_of_layout(
+            &common,
+            4,
+            (nd as i64, self.hidden_size),
+            weights_transposed,
+        )?;
         let (seq_length, batch_size) = (x_dims[0], x_dims[1]);
         let (c_dims, p_dims) = (dims_of(initial_c), dims_of(p));
         validate_inputs(
@@ -341,14 +390,12 @@ impl OpKernel for Lstm {
         let all_lengths = vec![seq_length as i32; sizes.batch];
         let lens = lens.unwrap_or(&all_lengths);
         let slice = data_of;
-        let (x_data, w_data, r_data) =
-            (x.as_slice::<f32>()?, w.as_slice::<f32>()?, r.as_slice::<f32>()?);
+        let x_data = x.as_slice::<f32>()?;
         let (b_data, p_data, h0, c0) = (slice(b)?, slice(p)?, slice(initial_h)?, slice(initial_c)?);
         let mut y = vec![0.0f32; if produce_y { sizes.seq * nd * frame } else { 0 }];
         let mut y_h = vec![0.0f32; nd * frame];
         let mut y_c = vec![0.0f32; nd * frame];
         let h = sizes.hidden;
-        let (w_size, r_size) = (4 * h * sizes.input, 4 * h * h);
         for d in 0..nd {
             let direction = match self.direction {
                 Direction::Bidirectional if d == 0 => Direction::Forward,
@@ -370,19 +417,14 @@ impl OpKernel for Lstm {
                 g: GateActivation::new(&self.activations[3 * d + 1])?,
                 h: GateActivation::new(&self.activations[3 * d + 2])?,
                 kernel: self.kernel,
+                parallel: ctx.parallel(),
             };
             let outputs = if produce_y { Some(&mut y[d * frame..]) } else { None };
             let last = FinalStates {
                 hidden: &mut y_h[d * frame..(d + 1) * frame],
                 cell: &mut y_c[d * frame..(d + 1) * frame],
             };
-            lstm.compute(
-                x_data,
-                lens,
-                (&w_data[d * w_size..(d + 1) * w_size], &r_data[d * r_size..(d + 1) * r_size]),
-                outputs,
-                last,
-            )?;
+            lstm.compute(x_data, lens, weights(d), outputs, last)?;
         }
         for (index, produced, data, dims) in [
             (0, produce_y, &y, &y_dims[..]),
@@ -397,19 +439,39 @@ impl OpKernel for Lstm {
     }
 }
 
+/// The kernel of LSTM.
+struct Lstm {
+    base: LstmBase,
+}
+
+impl OpKernel for Lstm {
+    fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
+        let x = ctx.required_input(0)?;
+        match x.dtype() {
+            DataType::F32 => {}
+            DataType::F64 => return Err(invalid("LSTM operator does not support double yet")),
+            other => {
+                return Err(invalid(format!("Invalid data type for LSTM operator of {other:?}")));
+            }
+        }
+        let w = ctx.required_input(1)?;
+        let r = ctx.required_input(2)?;
+        let (w_data, r_data) = (w.as_slice::<f32>()?, r.as_slice::<f32>()?);
+        let (w_dims, r_dims) = (signed_dims(w.shape()), signed_dims(r.shape()));
+        let nd = self.base.num_directions.max(1);
+        let (w_size, r_size) = (w_data.len() / nd, r_data.len() / nd);
+        let direction_weights = |d: usize| {
+            (
+                Weights::Float(&w_data[d * w_size..(d + 1) * w_size]),
+                Weights::Float(&r_data[d * r_size..(d + 1) * r_size]),
+            )
+        };
+        self.base.compute_impl(ctx, (&w_dims, &r_dims), false, &direction_weights)
+    }
+}
+
 fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    let (direction, hidden_size, clip) = common_attributes(info)?;
-    let num_directions = if direction == Direction::Bidirectional { 2 } else { 1 };
-    let activations = read_activations(info, num_directions, &["sigmoid", "tanh", "tanh"])?;
-    Ok(Box::new(Lstm {
-        direction,
-        num_directions,
-        activations,
-        clip,
-        input_forget: info.attr_int_or("input_forget", 0)? != 0,
-        hidden_size,
-        kernel: FloatKernel::detect(),
-    }))
+    Ok(Box::new(Lstm { base: LstmBase::new(info)? }))
 }
 
 /// Registers the kernels of LSTM.

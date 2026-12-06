@@ -89,6 +89,10 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
         attention_quant::create,
     )?;
     registry.register(def("QEmbedLayerNormalization", &[(T, FLOAT)]), qembed_layer_norm::create)?;
+    registry.register(
+        def("DynamicQuantizeLSTM", &[(T, FLOAT), ("T1", i32s), ("T2", BYTES)]),
+        dynamic_quantize_lstm::create,
+    )?;
     // The standard kernels of QuantizeLinear and DequantizeLinear, with the 16-bit types (`quantize_linear.cc`).
     for ty in [DataType::U8, DataType::I8, DataType::U16, DataType::I16, DataType::I32] {
         let one = std::slice::from_ref(&ty);
@@ -104,6 +108,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
 
 mod attention_quant;
 mod common;
+mod dynamic_quantize_lstm;
 mod dynamic_quantize_matmul;
 mod matmul_integer16;
 mod qembed_layer_norm;
