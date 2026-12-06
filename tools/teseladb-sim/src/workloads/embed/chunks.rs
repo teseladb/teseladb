@@ -53,6 +53,18 @@ impl LeaderChunker {
         kernel: RowSums,
     ) -> Option<Vec<Passage>> {
         let text = text.filter(|t| !t.is_empty())?;
+        self.windows(text)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (start, end))| {
+                let vector = model.embed(&text[start as usize..end as usize], kernel)?;
+                Some(Passage { ordinal: i as u32, start, end, vector })
+            })
+            .collect()
+    }
+
+    /// The byte offsets of the passages of `text`, as the code's chunker cuts them.
+    pub(crate) fn windows(&self, text: &str) -> Vec<(u32, u32)> {
         let model_vocab = Vocab::from_bytes(&self.vocab).expect("the vocabulary it built");
         let wordpiece = WordPiece {
             vocab: model_vocab,
@@ -64,14 +76,7 @@ impl LeaderChunker {
         let added = AddedTokens::new(&[]).expect("no added tokens");
         let tokenizer = Tokenizer::new(pipeline, added, Limits::NONE).expect("a WordPiece model");
         let chunked = chunk_text(text, &CONFIG, &mut TokenizerCounter::new(&tokenizer));
-        chunked
-            .passages
-            .iter()
-            .map(|p| {
-                let vector = model.embed(&text[p.start..p.end], kernel)?;
-                let at = |b: usize| u32::try_from(b).unwrap_or(u32::MAX);
-                Some(Passage { ordinal: p.ordinal, start: at(p.start), end: at(p.end), vector })
-            })
-            .collect()
+        let at = |b: usize| u32::try_from(b).unwrap_or(u32::MAX);
+        chunked.passages.iter().map(|p| (at(p.start), at(p.end))).collect()
     }
 }

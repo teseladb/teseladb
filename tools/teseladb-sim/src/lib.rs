@@ -200,6 +200,7 @@ pub fn run_with_checkers(
     let mode = (wl.cluster(), wl.clocks());
     let mut w = World::with_layout(seed, (nodes, cfg.cores), cfg.trace, mode, non_voting);
     (w.net.params.reorder, w.net.params.duplicate) = cfg.faults.net_disorder();
+    w.provider_faults = cfg.faults.provider_faults();
     let window = cfg.sim_time.saturating_since(HEAL_PERIOD);
     let rate = f64::from(cfg.fault_rate_pct) / 100.0;
     let plan = faults::schedule(cfg.faults, nodes, cfg.cores, window, rate, &mut w.rng);

@@ -49,6 +49,43 @@ impl FaultPlan {
             FaultPlan::Heavy => (0.01, 0.01),
         }
     }
+
+    /// How the simulated embedding provider of level 3 fails (026 T200, SC-011).
+    pub fn provider_faults(self) -> ProviderFaults {
+        match self {
+            FaultPlan::None => ProviderFaults { max_delay_ms: 50, ..ProviderFaults::NONE },
+            FaultPlan::Light => {
+                ProviderFaults { max_delay_ms: 800, lost: 0.02, too_many: 0.02, other_dims: 0.01 }
+            }
+            FaultPlan::Default => {
+                ProviderFaults { max_delay_ms: 2_000, lost: 0.05, too_many: 0.05, other_dims: 0.03 }
+            }
+            FaultPlan::Heavy => {
+                ProviderFaults { max_delay_ms: 4_000, lost: 0.1, too_many: 0.1, other_dims: 0.05 }
+            }
+        }
+    }
+}
+
+/// How the simulated embedding provider fails: each request answers after up to `max_delay_ms`
+/// (so answers come out of order), and is lost, answered 429 or answered with vectors of another
+/// dimension with these probabilities.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProviderFaults {
+    /// The longest an answer takes, in milliseconds.
+    pub max_delay_ms: u64,
+    /// A request without an answer.
+    pub lost: f64,
+    /// An answer 429.
+    pub too_many: f64,
+    /// An answer with vectors of another dimension.
+    pub other_dims: f64,
+}
+
+impl ProviderFaults {
+    /// A provider that never fails and answers at once.
+    pub const NONE: ProviderFaults =
+        ProviderFaults { max_delay_ms: 0, lost: 0.0, too_many: 0.0, other_dims: 0.0 };
 }
 
 /// Least and most a clock at the edge of the margin is off the median of the others (D-044):

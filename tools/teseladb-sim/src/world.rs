@@ -515,6 +515,8 @@ pub struct World {
     pub embed_catalog: Option<Rc<dyn teseladb_range::sm::EmbedCatalog>>,
     /// The search indexes of that catalog, whose derived writes a range's snapshot carries.
     pub embed_indexes: Vec<u64>,
+    /// How the simulated embedding provider of level 3 fails under the run's plan (026 T200).
+    pub provider_faults: crate::faults::ProviderFaults,
     /// The pending `Bootstrap` of Group 0: node, core and operation.
     bootstrap_op: Option<(u32, u16, OpId)>,
     /// No more `Bootstrap` proposals: the cluster already existed (the final check).
@@ -657,6 +659,7 @@ impl World {
             snapshot_waits: Vec::new(),
             embed_catalog: None,
             embed_indexes: Vec::new(),
+            provider_faults: crate::faults::ProviderFaults::NONE,
             bootstrap_op: None,
             bootstrap_closed: false,
             events: Vec::new(),

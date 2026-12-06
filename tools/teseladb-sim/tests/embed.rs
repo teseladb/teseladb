@@ -55,3 +55,15 @@ fn with_faults_every_replica_keeps_the_oracles_vectors_seeds_1_6_10_12() {
         passes(FaultPlan::Default, seed);
     }
 }
+
+/// 026 T200: with the provider of level 3 delayed, losing requests, answering 429, rejecting
+/// texts, answering out of order and with vectors of another dimension, the first twelve seeds
+/// keep the oracle's vectors on every replica and answer every search at its mark, also a mark
+/// between two versions; and so does the heavy plan.
+#[test]
+fn with_the_provider_failing_seeds_1_to_12_keep_the_oracles_vectors() {
+    for seed in 1..=12 {
+        passes(FaultPlan::Default, seed);
+    }
+    passes(FaultPlan::Heavy, 1);
+}

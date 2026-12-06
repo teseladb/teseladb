@@ -45,6 +45,9 @@ pub struct Model {
     dims: usize,
     rows: Vec<i8>,
     weights: Vec<u8>,
+    /// The phrase whose texts the model's provider rejects (level 3): their versions keep no
+    /// passage.
+    rejects: Option<&'static str>,
 }
 
 /// A step of a 64-bit generator (SplitMix64): the model's table is the same on every run.
@@ -63,7 +66,17 @@ impl Model {
         let rows = (0..WORDS.len() * dims).map(|_| (next(&mut state) % 255) as i64 - 127);
         let rows = rows.map(|v| v as i8).collect();
         let weights = (0..WORDS.len()).map(|_| 1 + (next(&mut state) % 255) as u8).collect();
-        Model { version, dims, rows, weights }
+        Model { version, dims, rows, weights, rejects: None }
+    }
+
+    /// The model of `version` behind a provider of level 3 that rejects the texts with `phrase`.
+    pub fn behind_provider(version: u32, dims: usize, phrase: &'static str) -> Model {
+        Model { rejects: Some(phrase), ..Model::new(version, dims) }
+    }
+
+    /// Whether its provider rejects `text`.
+    pub fn rejects(&self, text: &str) -> bool {
+        self.rejects.is_some_and(|p| text.contains(p))
     }
 
     /// Its version.
@@ -139,7 +152,9 @@ pub fn oracle_windows(text: &str) -> Vec<(u32, u32)> {
 /// deletion, or no text): one per window of [`oracle_windows`], with the vector of its text;
 /// none without text, or when a window has no vector (the leader proposes «no vector» then).
 pub fn expected_passages(model: &Model, text: Option<&str>) -> Vec<Passage> {
-    let Some(text) = text.filter(|t| !t.is_empty()) else { return Vec::new() };
+    let Some(text) = text.filter(|t| !t.is_empty() && !model.rejects(t)) else {
+        return Vec::new();
+    };
     let windows = oracle_windows(text);
     let passages: Option<Vec<Passage>> = windows
         .iter()

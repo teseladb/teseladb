@@ -17,6 +17,7 @@
 //! end, and at the end checks each search against the versions the writers committed.
 
 mod chunks;
+mod provider;
 mod read;
 
 use std::cell::RefCell;
@@ -59,7 +60,14 @@ const PROFILE: Profile = Profile {
 };
 
 /// The search indexes of level 2 over the collection, with their dimensions.
-pub(crate) const INDEXES: [(u64, usize); 2] = [(1, 8), (2, 4)];
+pub(crate) const INDEXES: [(u64, usize); 2] = [(1, 8), (PROVIDER_INDEX, 6)];
+/// The index of level 3, whose vectors come from the simulated provider (026 T200).
+const PROVIDER_INDEX: u64 = 3;
+/// The index of level 1, with its dimensions: the search's indexer embeds each version with the
+/// static model as it indexes it, with no derived write (026 FR-025).
+const LEVEL1_INDEX: (u64, usize) = (2, 4);
+/// One search in this many reads at a mark between two committed versions of a document.
+const BETWEEN_ONE_IN: u64 = 3;
 /// The version of the model the indexes pin.
 pub(crate) const MODEL_VERSION: u32 = 1;
 /// The name of that model in the catalog.
@@ -201,6 +209,11 @@ enum Asker {
 pub struct EmbedWorkload {
     /// The chunker and tokenizer the embedding leader runs.
     chunker: chunks::LeaderChunker,
+    /// The provider of the index of level 3 and the leader's requests to it.
+    provider: provider::Provider,
+    /// The node that led each range at the embedding leader's last turn: a new one drops what
+    /// the old one had in flight with the provider.
+    led: BTreeMap<GroupId, u32>,
     engine: MultiRangeWorkload,
     catalog: Rc<Catalog>,
     nodes: u32,
@@ -242,9 +255,19 @@ impl EmbedWorkload {
     }
 
     fn new(nodes: u32, cores: u16) -> EmbedWorkload {
-        let models = INDEXES.iter().map(|(i, dims)| (*i, Model::new(MODEL_VERSION, *dims)));
+        let models = INDEXES.iter().chain([&LEVEL1_INDEX]).map(|(i, dims)| {
+            let model = match *i {
+                PROVIDER_INDEX => {
+                    Model::behind_provider(MODEL_VERSION, *dims, provider::REJECTED_PHRASE)
+                }
+                _ => Model::new(MODEL_VERSION, *dims),
+            };
+            (*i, model)
+        });
         EmbedWorkload {
             chunker: chunks::LeaderChunker::new(),
+            provider: provider::Provider::new(crate::faults::ProviderFaults::NONE),
+            led: BTreeMap::new(),
             engine: MultiRangeWorkload::new(nodes, cores, PROFILE),
             nodes,
             model_catalog: model_catalog(nodes),
@@ -354,6 +377,11 @@ impl EmbedWorkload {
         }
         for g in self.engine.ranges() {
             let Some(node) = self.hosted_leader(w, g) else { continue };
+            // A new leader drops what the old one had in flight with the provider
+            // (`derived-writes.md`, «Líder»).
+            if self.led.insert(g, node).is_some_and(|before| before != node) {
+                self.provider.forget(g);
+            }
             // A node without the whole copy of every ready model leads no range (026 FR-014):
             // its leadership goes to the next node while it takes the copy from the system
             // collection.
@@ -418,6 +446,8 @@ impl EmbedWorkload {
     fn orders_of(&mut self, w: &mut World, node: u32, g: GroupId) -> Vec<(OrderKey, Vec<u8>)> {
         let core = self.engine.core();
         let wall = w.wall_ms(node);
+        let now = w.now();
+        let rng = &mut w.rng;
         let c = &mut w.nodes[node as usize].cores[core as usize];
         let (Some(cluster), Some(lsm)) = (c.cluster.as_deref(), c.lsm.clone()) else {
             return Vec::new();
@@ -431,8 +461,9 @@ impl EmbedWorkload {
             let model = &Model::new(self.copy_version(node), dims);
             for (version, document, next) in sm.embed_pending(index, BATCH) {
                 // The encoder takes its time with some texts: their vectors come after searches
-                // at marks past them began.
-                if wall < version.physical + embed_delay_ms(&document, version) {
+                // at marks past them began. The provider has delays of its own.
+                let delay = embed_delay_ms(&document, version);
+                if index != PROVIDER_INDEX && wall < version.physical + delay {
                     continue;
                 }
                 let Ok(Some(retired)) = sm.derived_bytes_before(index, &document, version) else {
@@ -455,8 +486,31 @@ impl EmbedWorkload {
                 self.observed.insert((document.clone(), version, text.clone()));
                 let header =
                     header_of(index, &document, version, text.as_deref().unwrap_or("").as_bytes());
-                let passages = self.chunker.passages(model, text.as_deref(), RowSums::detect());
-                let orders = match (text.as_deref().filter(|t| !t.is_empty()), passages) {
+                let written = text.as_deref().filter(|t| !t.is_empty());
+                let passages = match (index, written) {
+                    (PROVIDER_INDEX, Some(t)) => {
+                        let key = (g, index, document.clone(), version);
+                        let windows = self.chunker.windows(t);
+                        let texts: Vec<&str> =
+                            windows.iter().map(|(s, e)| &t[*s as usize..*e as usize]).collect();
+                        let provider_model = &self.models[&PROVIDER_INDEX];
+                        match self.provider.poll(&key, &texts, provider_model, now, rng) {
+                            provider::Poll::Wait => continue,
+                            provider::Poll::Rejected => {
+                                let order =
+                                    DerivedWrite::no_vector(header, Reason::Rejected, retired);
+                                out.push((
+                                    (g, index, document.clone(), version, 0),
+                                    order.encode(),
+                                ));
+                                continue;
+                            }
+                            provider::Poll::Vectors(v) => provider_passages(&windows, v),
+                        }
+                    }
+                    _ => self.chunker.passages(model, text.as_deref(), RowSums::detect()),
+                };
+                let orders = match (written, passages) {
                     (None, _) => vec![DerivedWrite::no_vector(header, Reason::Deleted, retired)],
                     (Some(_), None) => {
                         vec![DerivedWrite::no_vector(header, Reason::EncoderFailed, retired)]
@@ -487,7 +541,15 @@ impl EmbedWorkload {
             // which a read at an older cluster time takes.
             let (now, closed) = (c.read_mark(local), c.closed(g).map(|(m, _)| m));
             let Some(mark) = (if w.rng.chance(0.5) { now } else { closed }) else { return };
-            let index = INDEXES[w.rng.range(0, INDEXES.len() as u64) as usize].0;
+            // Now and then the search reads at a mark between two committed versions of a
+            // document (026 T200), which a replica answers with the first one's vectors.
+            let between = w.rng.range(0, BETWEEN_ONE_IN) == 0;
+            let mark = match between.then(|| self.between_versions(w)).flatten() {
+                Some(m) => m,
+                None => mark,
+            };
+            let all: Vec<u64> = INDEXES.iter().chain([&LEVEL1_INDEX]).map(|(i, _)| *i).collect();
+            let index = all[w.rng.range(0, all.len() as u64) as usize];
             let words =
                 (0..w.rng.range(1, 3)).map(|_| WORDS[w.rng.range(0, WORDS.len() as u64) as usize]);
             let query = words.collect::<Vec<_>>().join(" ");
@@ -506,6 +568,22 @@ impl EmbedWorkload {
         self.searches.remove(&client);
         let log = SearchLog { index: s.index, mark: s.mark, query: s.query, found };
         self.logs.push((s.started, log));
+    }
+
+    /// A mark just below a committed version of a document that replaced another one answered
+    /// before it: a search there reads the replaced version. Drawn among the answered writes.
+    fn between_versions(&self, w: &mut World) -> Option<Hlc> {
+        let pairs: Vec<Hlc> = self
+            .acked
+            .iter()
+            .filter(|b| self.acked.iter().any(|a| a.key == b.key && a.ts < b.ts))
+            .map(|b| b.ts)
+            .collect();
+        let at = *pairs.get(w.rng.range(0, pairs.len().max(1) as u64) as usize)?;
+        Some(match (at.physical, at.logical) {
+            (p, 0) => Hlc { physical: p - 1, logical: u32::MAX },
+            (p, l) => Hlc { physical: p, logical: l - 1 },
+        })
     }
 
     /// The answer of search `s` if every document's range embedded up to its mark at its leader.
@@ -551,7 +629,17 @@ impl EmbedWorkload {
             return None;
         }
         let disk = &mut c.disk;
-        let Some((ts, _)) = read::read_at(&lsm, disk, key, s.mark).ok()? else { return Some(None) };
+        let Some((ts, value)) = read::read_at(&lsm, disk, key, s.mark).ok()? else {
+            return Some(None);
+        };
+        // Level 1: the indexer embeds the version it reads with the static model, cut by the
+        // index's chunking, and waits for no derived write (026 FR-025).
+        if s.index == LEVEL1_INDEX.0 {
+            let text = String::from_utf8_lossy(&value);
+            let model = &self.models[&s.index];
+            let passages = self.chunker.passages(model, Some(&text), RowSums::detect());
+            return Some(Some(passages.unwrap_or_default()));
+        }
         // A version still waiting for its vectors: the index keeps the one it linked before, as
         // the vector indexer does (026 FR-068).
         if waiting.iter().any(|(v, d, _)| *v == ts && d == key) {
@@ -651,6 +739,24 @@ fn embed_delay_ms(document: &[u8], version: Hlc) -> u64 {
     if h % 8 == 0 { (h >> 8) % MAX_EMBED_DELAY_MS } else { 0 }
 }
 
+/// The passages of `windows` with the provider's vectors, one per window; `None` when a window
+/// has no vector (a text without a word of the model).
+fn provider_passages(windows: &[(u32, u32)], vectors: Vec<Vec<f32>>) -> Option<Vec<Passage>> {
+    windows
+        .iter()
+        .zip(vectors)
+        .enumerate()
+        .map(|(i, ((start, end), vector))| {
+            (!vector.is_empty()).then_some(Passage {
+                ordinal: i as u32,
+                start: *start,
+                end: *end,
+                vector,
+            })
+        })
+        .collect()
+}
+
 /// The SHA-256 of the file of the model's `version`.
 fn model_sha(version: u32) -> [u8; 32] {
     teseladb_embed::derived::digest(&version.to_be_bytes())
@@ -721,6 +827,7 @@ impl Workload for EmbedWorkload {
     fn start(&mut self, w: &mut World) {
         w.embed_catalog = Some(self.catalog.clone());
         w.embed_indexes = INDEXES.iter().map(|(i, _)| *i).collect();
+        self.provider = provider::Provider::new(w.provider_faults);
         self.engine.start(w);
         for client in FIRST_WRITER..=SAMPLER {
             MultiRangeWorkload::next_turn(w, client);
@@ -795,12 +902,15 @@ mod tests {
         let c = Catalog::new();
         let mut out = Vec::new();
         c.indexes_of(&text_doc(3), &mut out);
-        assert_eq!(out, vec![1, 2]);
+        // Levels 2 and 3 have derived writes; level 1 (index 2) has none.
+        assert_eq!(out, vec![1, PROVIDER_INDEX]);
         out.clear();
         c.indexes_of(&crate::workloads::multirange::doc(3), &mut out);
         c.embeds(&[1, 12 + 16 * DOCS as u8], 1, b"", &mut out);
         assert!(out.is_empty());
-        assert_eq!(c.shape(2), Some(IndexShape { definition: DEFINITION, dims: 4 }));
+        let level3 = Some(IndexShape { definition: DEFINITION, dims: 6 });
+        assert_eq!(c.shape(PROVIDER_INDEX), level3);
+        assert_eq!(c.shape(LEVEL1_INDEX.0), None);
         assert_eq!(c.shape(9), None);
     }
 
