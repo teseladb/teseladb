@@ -36,10 +36,10 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     skip_layer_norm::register(registry)
 }
 
-mod attention;
-mod attention_base;
-mod attention_cpu_base;
-mod embed_layer_norm;
+pub(crate) mod attention;
+pub(crate) mod attention_base;
+pub(crate) mod attention_cpu_base;
+pub(crate) mod embed_layer_norm;
 mod gqa_attention_base;
 mod group_query_attention;
 mod group_query_attention_helper;
@@ -53,9 +53,9 @@ mod simplified_layer_norm;
 mod skip_layer_norm;
 
 #[cfg(test)]
-mod attention_tests;
+pub(crate) mod attention_tests;
 #[cfg(test)]
-mod embed_layer_norm_tests;
+pub(crate) mod embed_layer_norm_tests;
 #[cfg(test)]
 mod group_query_attention_flash_tests;
 #[cfg(test)]

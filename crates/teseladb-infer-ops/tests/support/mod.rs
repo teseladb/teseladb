@@ -469,8 +469,10 @@ fn run_graph(
     let mut memory = JobMemory::new(CASE_MEMORY_BYTES);
     for node in &graph.nodes {
         let kernel = registry.find(graph, node).map_err(|e| e.to_string())?;
-        let kernel =
-            kernel.create(node, graph).map_err(|e| format!("node '{}': {e}", node.label()))?;
+        // The weights are the graph's constants, which a kernel may read when it is built.
+        let kernel = kernel
+            .create_with_constants(node, graph, weights)
+            .map_err(|e| format!("node '{}': {e}", node.label()))?;
         let mut outputs = node
             .outputs
             .iter()

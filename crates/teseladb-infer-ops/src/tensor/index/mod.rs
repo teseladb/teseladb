@@ -105,6 +105,8 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     Ok(())
 }
 
+pub(crate) use gather::create_gather_nd;
+
 mod gather;
 mod scatter;
 mod select;

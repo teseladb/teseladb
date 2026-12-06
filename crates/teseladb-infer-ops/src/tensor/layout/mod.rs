@@ -268,6 +268,11 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     Ok(())
 }
 
+pub(crate) use concat_split::concat_shape;
+pub(crate) use pad::create_dynamic as create_pad;
+pub(crate) use range::create_range;
+pub(crate) use trilu::create_trilu;
+
 mod bit_cast;
 mod cast;
 mod concat_split;

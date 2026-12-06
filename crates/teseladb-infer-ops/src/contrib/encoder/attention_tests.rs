@@ -155,29 +155,29 @@ fn run_attention_test(a: &Args<'_>) {
 }
 
 /// The mask of the reference: none, the length of each batch's keys (1D), or a 0/1 mask of the keys (2D).
-enum ReferenceMask<'a> {
+pub(crate) enum ReferenceMask<'a> {
     None,
     KeyLength(&'a [i32]),
     KeyPadding(&'a [i32]),
 }
 
 /// The inputs of the reference.
-struct Reference<'a> {
-    input: &'a [f32],
-    weights: &'a [f32],
-    bias: &'a [f32],
-    batch_size: usize,
-    sequence_length: usize,
-    hidden_size: usize,
-    num_heads: usize,
-    mask: ReferenceMask<'a>,
+pub(crate) struct Reference<'a> {
+    pub(crate) input: &'a [f32],
+    pub(crate) weights: &'a [f32],
+    pub(crate) bias: &'a [f32],
+    pub(crate) batch_size: usize,
+    pub(crate) sequence_length: usize,
+    pub(crate) hidden_size: usize,
+    pub(crate) num_heads: usize,
+    pub(crate) mask: ReferenceMask<'a>,
     /// The past state `(2, B, N, P, H)` and its `P`.
-    past: Option<(&'a [f32], usize)>,
-    unidirectional: bool,
+    pub(crate) past: Option<(&'a [f32], usize)>,
+    pub(crate) unidirectional: bool,
 }
 
 /// The operator's definition in `f64`: the output `(B, S, D)` and the present state `(2, B, N, P + S, H)`.
-fn reference_attention(r: &Reference<'_>) -> (Vec<f32>, Vec<f32>) {
+pub(crate) fn reference_attention(r: &Reference<'_>) -> (Vec<f32>, Vec<f32>) {
     let (b, s, d, n) = (r.batch_size, r.sequence_length, r.hidden_size, r.num_heads);
     let h = d / n;
     let p = r.past.map_or(0, |(_, p)| p);

@@ -25,7 +25,7 @@ use std::fmt;
 use super::registry::KernelDef;
 use crate::model::{AttrValue, Graph, Node};
 use crate::schema::AttrType;
-use crate::tensor::{DataType, JobMemory, Tensor, TensorError, TensorShape};
+use crate::tensor::{DataType, JobMemory, SymbolicShape, Tensor, TensorError, TensorShape};
 
 /// A run of a kernel that fails, or a kernel that cannot be built.
 #[derive(Clone, Debug, PartialEq)]
@@ -129,19 +129,37 @@ pub trait OpKernel: Send + Sync {
     }
 }
 
-/// What a kernel is built from: its node, the graph that holds it and its definition.
+/// What a kernel is built from: its node, the graph that holds it, its definition and the graph's constant tensors.
 #[derive(Clone, Copy, Debug)]
 pub struct KernelInfo<'a> {
     node: &'a Node,
     graph: &'a Graph,
     def: &'a KernelDef,
+    /// The original's `constant_initialized_tensors_`: the value of each constant of the graph and its tensor.
+    constants: &'a [(u32, Tensor<'a>)],
 }
 
 impl<'a> KernelInfo<'a> {
-    /// The information of `node` of `graph`, for the kernel of `def`.
+    /// The information of `node` of `graph`, for the kernel of `def`, with no constant input.
     #[must_use]
     pub fn new(node: &'a Node, graph: &'a Graph, def: &'a KernelDef) -> KernelInfo<'a> {
-        KernelInfo { node, graph, def }
+        KernelInfo { node, graph, def, constants: &[] }
+    }
+
+    /// The same information with the constant tensors of the graph, each by its value: the initializers the executor
+    /// holds and a graph input cannot replace.
+    #[must_use]
+    pub fn with_constant_inputs(self, constants: &'a [(u32, Tensor<'a>)]) -> KernelInfo<'a> {
+        KernelInfo { constants, ..self }
+    }
+
+    /// The original's `TryGetConstantInput`: the tensor of input `index` when the node has that input and it is a
+    /// constant of the graph, else `None`. A kernel reads it when it is built, to choose its routine or to prepare a
+    /// weight.
+    #[must_use]
+    pub fn try_get_constant_input(&self, index: usize) -> Option<&'a Tensor<'a>> {
+        let value = (*self.node.inputs.get(index)?)?;
+        self.constants.iter().find(|(v, _)| *v == value).map(|(_, t)| t)
     }
 
     /// The node.
@@ -178,6 +196,14 @@ impl<'a> KernelInfo<'a> {
     #[must_use]
     pub fn output_type(&self, index: usize) -> Option<DataType> {
         self.value_type(self.node.outputs.get(index).copied().flatten())
+    }
+
+    /// The shape of input `index` as the graph declares it, when the node has that input and its shape is known (the
+    /// original's `InputDefs()[index]->Shape()`).
+    #[must_use]
+    pub fn input_shape(&self, index: usize) -> Option<&'a SymbolicShape> {
+        let value = (*self.node.inputs.get(index)?)?;
+        self.graph.value(value)?.ty.as_ref()?.shape.as_ref()
     }
 
     fn value_type(&self, value: Option<u32>) -> Option<DataType> {

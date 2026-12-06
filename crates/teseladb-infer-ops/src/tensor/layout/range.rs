@@ -25,7 +25,8 @@ const COUNT_LIMIT: f64 = 9_223_372_036_854_775_808.0;
 /// The kernel of Range.
 struct Range;
 
-fn create_range(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+/// The kernel of Range, of the standard domain and of the original's own (`range.cc` registers both).
+pub(crate) fn create_range(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(Range))
 }
 

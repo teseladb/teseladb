@@ -88,7 +88,9 @@ fn create_static(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError
     Ok(Box::new(Pad { mode: mode_of(info)?, attributes: Some((pads, value)) }))
 }
 
-fn create_dynamic(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+/// The kernel with its pads and value as inputs: that of opset 11 on and of the original's own domain (`pad.cc`
+/// registers it there for float).
+pub(crate) fn create_dynamic(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(Pad { mode: mode_of(info)?, attributes: None }))
 }
 

@@ -10,6 +10,7 @@
 //! floats within `atol + rtol * |expected|` (two NaN equal, an infinity only equal to itself). The default tolerances
 //! are those of [`DEFAULT_RTOL`] and [`DEFAULT_ATOL`]; a test may set its own, as the original's tests do.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
@@ -18,7 +19,7 @@ use teseladb_infer::exec::{
     KernelContext, KernelCreateInfo, KernelOutput, KernelRegistry, Parallel,
 };
 use teseladb_infer::model::{
-    AttrValue, Attribute, Graph, Initializer, Model, Node, Opset, Value, ValueType,
+    AttrValue, Attribute, Graph, Initializer, Model, Node, Opset, Value, ValueType, Weight,
 };
 use teseladb_infer::shape::{infer_model, merge_shape};
 use teseladb_infer::tensor::{DataType, Element, JobMemory, SymbolicShape, Tensor, TensorShape};
@@ -108,6 +109,8 @@ struct Operand {
     sorted: bool,
     /// The relative and absolute tolerance of this output alone, each `None` for the test's.
     tolerance: (Option<f64>, Option<f64>),
+    /// The elements written little-endian, as a weight of the graph gives them to the shape inference.
+    bytes: Vec<u8>,
 }
 
 /// What a test expects of a run, as the original's `OpTester::ExpectResult`.
@@ -285,12 +288,18 @@ impl OpTester {
         let shape = TensorShape::new(dims).expect("shape of the test");
         let tensor =
             Tensor::from_vec(shape, values.to_vec(), &mut self.memory).expect("tensor of the test");
+        let size = T::DATA_TYPE.size();
+        let mut bytes = vec![0u8; values.len() * size];
+        for (value, out) in values.iter().zip(bytes.chunks_exact_mut(size)) {
+            value.write_le(out);
+        }
         Operand {
             tensor,
             initializer: false,
             missing: false,
             sorted: false,
             tolerance: (None, None),
+            bytes,
         }
     }
 
@@ -425,11 +434,18 @@ impl OpTester {
         self
     }
 
-    /// The graph of the node: its inputs, then its outputs. A weight's tensor is its place among the weights.
+    /// The graph of the node: its inputs, then its outputs. A weight's tensor is its place among the weights. The
+    /// inputs carry their shapes unless the test leaves them out (`AddShapeToTensorData(false)`), as the original's
+    /// graph declares them.
     fn graph(&self) -> Graph {
+        let given = self.inputs.len();
         let typed = |i: usize, t: &Operand| Value {
             name: format!("v{i}"),
-            ty: Some(ValueType { dtype: t.tensor.dtype(), shape: None }),
+            ty: Some(ValueType {
+                dtype: t.tensor.dtype(),
+                shape: (i < given && self.shape_to_tensor_data && !t.missing)
+                    .then(|| SymbolicShape::from_fixed(t.tensor.shape())),
+            }),
         };
         let values: Vec<Value> =
             self.inputs.iter().chain(&self.outputs).enumerate().map(|(i, t)| typed(i, t)).collect();
@@ -471,7 +487,15 @@ impl OpTester {
             Some(registry) => registry.find(&graph, node).map_err(|e| e.to_string())?,
             None => find_kernel(&graph, node)?,
         };
-        let mut kernel = kernel.create(node, &graph).map_err(|e| e.to_string())?;
+        // The weights are the graph's constants, which the kernel may read when it is built (the original's tester
+        // makes an input added as an initializer a constant initializer of the session).
+        let constants: Vec<(u32, Tensor<'_>)> = graph
+            .initializers
+            .iter()
+            .map(|init| (init.value, self.inputs[init.value as usize].tensor.clone()))
+            .collect();
+        let mut kernel =
+            kernel.create_with_constants(node, &graph, &constants).map_err(|e| e.to_string())?;
         if self.pre_pack {
             for (i, operand) in self.inputs.iter().enumerate() {
                 if operand.initializer
@@ -548,8 +572,10 @@ impl OpTester {
     }
 
     /// The reason the shape inference of the node's schema refuses it, given the shapes of its inputs, as the
-    /// original's tester resolves its graph before it runs the kernel; `None` when inference takes it. Weights are
-    /// given as inputs, so inference sees their shapes and not their values. The original's `AddData` declares the
+    /// original's tester resolves its graph before it runs the kernel; `None` when inference takes it. Weights stay
+    /// weights, so inference sees their shapes and their values, as the original's graph gives them; an operator of
+    /// another domain is resolved with that domain imported at the test's version and the standard one at the last
+    /// opset the executor loads. The original's `AddData` declares the
     /// expected outputs with their shapes too, and its graph merges each inferred output shape into the declared one
     /// (`MergeShapeInfo` of `graph.cc`): that merge is the last check.
     fn inference_failure(&self) -> Option<String> {
@@ -562,16 +588,33 @@ impl OpTester {
                 .then(|| SymbolicShape::from_fixed(operand.tensor.shape()));
             value.ty = Some(ValueType { dtype: operand.tensor.dtype(), shape });
         }
-        graph.inputs =
-            (0..given as u32).filter(|&i| !self.inputs[i as usize].missing).collect::<Vec<u32>>();
-        graph.initializers = Vec::new();
-        // As the original's tester, the node's domain at the test's version and, for another domain than the
-        // standard one, the standard domain at the last opset.
-        let mut opsets = vec![Opset { domain: self.domain.to_string(), version: self.version }];
-        if !self.domain.is_empty() {
-            opsets.push(Opset { domain: String::new(), version: LATEST_OPSET });
+        let weights: Vec<Weight<'_>> = self
+            .inputs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.initializer)
+            .map(|(i, t)| Weight {
+                name: format!("v{i}"),
+                dtype: t.tensor.dtype(),
+                dims: t.tensor.shape().dims().to_vec(),
+                data: Cow::Borrowed(&t.bytes),
+            })
+            .collect();
+        for (i, value) in graph.values.iter_mut().enumerate().take(given) {
+            if self.inputs[i].initializer {
+                let shape = Some(SymbolicShape::from_fixed(self.inputs[i].tensor.shape()));
+                value.ty = Some(ValueType { dtype: self.inputs[i].tensor.dtype(), shape });
+            }
         }
-        let model = match infer_model(&Model { opsets, graph, functions: Vec::new() }, &[]) {
+        let opsets = if self.domain.is_empty() {
+            vec![Opset { domain: String::new(), version: self.version }]
+        } else {
+            vec![
+                Opset { domain: String::new(), version: LATEST_OPSET },
+                Opset { domain: self.domain.to_string(), version: self.version },
+            ]
+        };
+        let model = match infer_model(&Model { opsets, graph, functions: Vec::new() }, &weights) {
             Ok(model) => model,
             Err(e) => return Some(e.to_string()),
         };

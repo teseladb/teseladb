@@ -169,13 +169,17 @@ ConvTranspose
 
 # The fused operators of the original's own domain and the old experimental operators it registers in the standard
 # domain (contrib/fused, T264) have no node conformance case; Gelu of the standard domain is above.
-# The quantization operators of the standard domain (quantization, T260).
-ConvInteger
-DequantizeLinear
-MatMulInteger
-QLinearConv
-QLinearMatMul
+
 # The recurrent operators (rnn, T256).
 GRU
 LSTM
 RNN
+
+# The quantization operators of the standard domain (quantization, T260).
+ConvInteger
+DequantizeLinear
+DynamicQuantizeLinear
+MatMulInteger
+QLinearConv
+QLinearMatMul
+QuantizeLinear

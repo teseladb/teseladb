@@ -17,12 +17,12 @@ use super::attention_base::AttentionBase;
 /// The plain softmax.
 const SOFTMAX: SoftmaxMode = SoftmaxMode { log: false, smooth: false, sink: 0.0 };
 
-pub(super) fn math_error(e: impl std::fmt::Display) -> KernelError {
+pub(crate) fn math_error(e: impl std::fmt::Display) -> KernelError {
     KernelError::Invalid(e.to_string())
 }
 
 /// Runs `f` on each chunk of `width` elements of `data` with its index, the chunks in stretches over the job's threads.
-pub(super) fn for_each_chunk(
+pub(crate) fn for_each_chunk(
     parallel: &dyn Parallel,
     data: &mut [f32],
     width: usize,
@@ -59,7 +59,7 @@ pub(super) fn for_each_chunk(
 }
 
 /// The softmax of each row of `width` elements of `rows`, in place.
-pub(super) fn softmax_in_place(
+pub(crate) fn softmax_in_place(
     kernel: FloatKernel,
     rows: &mut [f32],
     width: usize,
@@ -69,43 +69,43 @@ pub(super) fn softmax_in_place(
 }
 
 /// The mask of a run: its values, its shape, and how the scores of the run read it.
-pub(super) struct MaskIndex<'a> {
-    pub(super) data: &'a [i32],
-    pub(super) dims: &'a [usize],
+pub(crate) struct MaskIndex<'a> {
+    pub(crate) data: &'a [i32],
+    pub(crate) dims: &'a [usize],
 }
 
 /// The attention bias of a run, `(B or 1, N or 1, S, T)`.
-pub(super) struct AttentionBias<'a> {
-    pub(super) data: &'a [f32],
-    pub(super) dims: &'a [usize],
+pub(crate) struct AttentionBias<'a> {
+    pub(crate) data: &'a [f32],
+    pub(crate) dims: &'a [usize],
 }
 
 /// The inputs of [`apply_attention`]: `Q` of `(B, N, S, H)`, `K` of `(B, N, L, H)` and `V` of `(B, N, L, H_v)`, and the
 /// past keys and values of `(B, N, P, H)` and `(B, N, P, H_v)`.
-pub(super) struct Inputs<'a> {
-    pub(super) q: &'a [f32],
-    pub(super) k: &'a [f32],
-    pub(super) v: &'a [f32],
-    pub(super) mask_index: Option<MaskIndex<'a>>,
-    pub(super) past_key: Option<&'a [f32]>,
-    pub(super) past_value: Option<&'a [f32]>,
-    pub(super) attention_bias: Option<AttentionBias<'a>>,
-    pub(super) batch_size: usize,
-    pub(super) sequence_length: usize,
-    pub(super) kv_sequence_length: usize,
-    pub(super) past_sequence_length: usize,
-    pub(super) qk_head_size: usize,
-    pub(super) v_head_size: usize,
-    pub(super) v_hidden_size: usize,
+pub(crate) struct Inputs<'a> {
+    pub(crate) q: &'a [f32],
+    pub(crate) k: &'a [f32],
+    pub(crate) v: &'a [f32],
+    pub(crate) mask_index: Option<MaskIndex<'a>>,
+    pub(crate) past_key: Option<&'a [f32]>,
+    pub(crate) past_value: Option<&'a [f32]>,
+    pub(crate) attention_bias: Option<AttentionBias<'a>>,
+    pub(crate) batch_size: usize,
+    pub(crate) sequence_length: usize,
+    pub(crate) kv_sequence_length: usize,
+    pub(crate) past_sequence_length: usize,
+    pub(crate) qk_head_size: usize,
+    pub(crate) v_head_size: usize,
+    pub(crate) v_hidden_size: usize,
 }
 
 /// The outputs of [`apply_attention`]: the output `(B, S, D_v)`, the present keys and values `(B, N, T, H)` and
 /// `(B, N, T, H_v)`, and the scores before the softmax `(B, N, S, T)`, each when the node asks for it.
-pub(super) struct Outputs<'a> {
-    pub(super) output: &'a mut [f32],
-    pub(super) present_key: Option<&'a mut [f32]>,
-    pub(super) present_value: Option<&'a mut [f32]>,
-    pub(super) output_qk: Option<&'a mut [f32]>,
+pub(crate) struct Outputs<'a> {
+    pub(crate) output: &'a mut [f32],
+    pub(crate) present_key: Option<&'a mut [f32]>,
+    pub(crate) present_value: Option<&'a mut [f32]>,
+    pub(crate) output_qk: Option<&'a mut [f32]>,
 }
 
 /// The original's `PreparePaddingMask`: a mask of `(B, T)` from a 1D mask or a 2D mask of the keys.
@@ -264,7 +264,7 @@ fn with_past<'a>(
 /// # Errors
 ///
 /// [`KernelError::Invalid`] for a 4D mask, which the CPU kernel does not take.
-pub(super) fn apply_attention(
+pub(crate) fn apply_attention(
     base: &AttentionBase,
     kernel: FloatKernel,
     parallel: &dyn Parallel,
@@ -404,33 +404,33 @@ pub(super) fn apply_attention(
 /// The inputs of [`apply_attention_with_beams`]: `Q`, `K` and `V` of the new token, `(B, N, 1, H)` and
 /// `(B, N, 1, H_v)`; the past keys and values `(B, N, M, H)` shared with the present, of which the first `P` positions
 /// are filled; and the cache of beams `(B / W, W, M)`, the beam each past position of each sequence reads.
-pub(super) struct BeamInputs<'a> {
-    pub(super) q: &'a [f32],
-    pub(super) k: &'a [f32],
-    pub(super) v: &'a [f32],
+pub(crate) struct BeamInputs<'a> {
+    pub(crate) q: &'a [f32],
+    pub(crate) k: &'a [f32],
+    pub(crate) v: &'a [f32],
     /// A mask of `(B, P + 1)`.
-    pub(super) mask_index: Option<&'a [i32]>,
-    pub(super) past_key: Option<&'a [f32]>,
-    pub(super) past_value: Option<&'a [f32]>,
-    pub(super) attention_bias: Option<&'a [f32]>,
-    pub(super) broadcast_attn_bias_dim_0: bool,
-    pub(super) broadcast_attn_bias_dim_1: bool,
-    pub(super) cache_indirection: &'a [i32],
-    pub(super) batch_size: usize,
-    pub(super) past_sequence_length: usize,
-    pub(super) max_sequence_length: usize,
-    pub(super) head_size: usize,
-    pub(super) v_head_size: usize,
-    pub(super) beam_width: usize,
+    pub(crate) mask_index: Option<&'a [i32]>,
+    pub(crate) past_key: Option<&'a [f32]>,
+    pub(crate) past_value: Option<&'a [f32]>,
+    pub(crate) attention_bias: Option<&'a [f32]>,
+    pub(crate) broadcast_attn_bias_dim_0: bool,
+    pub(crate) broadcast_attn_bias_dim_1: bool,
+    pub(crate) cache_indirection: &'a [i32],
+    pub(crate) batch_size: usize,
+    pub(crate) past_sequence_length: usize,
+    pub(crate) max_sequence_length: usize,
+    pub(crate) head_size: usize,
+    pub(crate) v_head_size: usize,
+    pub(crate) beam_width: usize,
 }
 
 /// The outputs of [`apply_attention_with_beams`]: the output `(B, 1, N·H_v)`, the present keys and values
 /// `(B, N, M, H)` and `(B, N, M, H_v)` with the past already in them, and the scores before the softmax `(B, N, 1, T)`.
-pub(super) struct BeamOutputs<'a> {
-    pub(super) output: &'a mut [f32],
-    pub(super) present_key: &'a mut [f32],
-    pub(super) present_value: &'a mut [f32],
-    pub(super) output_qk: Option<&'a mut [f32]>,
+pub(crate) struct BeamOutputs<'a> {
+    pub(crate) output: &'a mut [f32],
+    pub(crate) present_key: &'a mut [f32],
+    pub(crate) present_value: &'a mut [f32],
+    pub(crate) output_qk: Option<&'a mut [f32]>,
 }
 
 fn beam_error(message: &str) -> KernelError {
@@ -529,7 +529,7 @@ fn attention_probs_with_beams(
 ///
 /// [`KernelError::Invalid`] for a beam of the cache outside `[0, W)`, as the original, and for a past that is missing
 /// or does not hold its positions, which the original reads without a check.
-pub(super) fn apply_attention_with_beams(
+pub(crate) fn apply_attention_with_beams(
     base: &AttentionBase,
     kernel: FloatKernel,
     parallel: &dyn Parallel,

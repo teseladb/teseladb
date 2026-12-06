@@ -271,7 +271,8 @@ impl OpKernel for GatherNd {
     }
 }
 
-fn create_gather_nd(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+/// The kernel of GatherND, of the standard domain and of the original's own (`gather_nd.cc` registers both).
+pub(crate) fn create_gather_nd(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     let batch_dims = info.attr_int_or("batch_dims", 0)?;
     let batch_dims = usize::try_from(batch_dims)
         .map_err(|_| KernelError::Invalid(format!("batch_dims {batch_dims} is negative")))?;

@@ -35,7 +35,10 @@ struct Concat {
 
 /// The original's `ConcatBase::PrepareForCompute`: the output's dimensions and the axis, or the reason the inputs do
 /// not join.
-fn concat_shape(inputs: &[&Tensor<'_>], axis: i64) -> Result<(Vec<usize>, usize), KernelError> {
+pub(crate) fn concat_shape(
+    inputs: &[&Tensor<'_>],
+    axis: i64,
+) -> Result<(Vec<usize>, usize), KernelError> {
     let reference = inputs.iter().position(|t| !t.is_empty()).unwrap_or(0);
     let reference_dims = inputs[reference].shape().dims();
     let rank = reference_dims.len();

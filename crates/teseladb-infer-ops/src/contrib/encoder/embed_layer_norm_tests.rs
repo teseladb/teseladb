@@ -11,26 +11,27 @@ use crate::tests::support::OpTester;
 
 const EMBED_LAYER_NORM: &str = "EmbedLayerNormalization";
 /// The epsilon of the original's data (`kEpsilon`).
-const EPSILON: f32 = 1e-12;
-const HIDDEN_SIZE: usize = 4;
+pub(crate) const EPSILON: f32 = 1e-12;
+pub(crate) const HIDDEN_SIZE: usize = 4;
 
-const WORD_EMBEDDING: [f32; 24] = [
+pub(crate) const WORD_EMBEDDING: [f32; 24] = [
     0.2, 0.1, 0.4, -0.6, 0.3, 0.2, 0.5, 0.6, 0.6, 0.7, 0.0, -0.1, 0.8, 0.6, 0.9, 1.2, 0.1, 0.3,
     0.5, 0.9, 1.0, -2.0, 1.1, 0.8,
 ];
-const POSITION_EMBEDDING: [f32; 12] = [0.1, 0.1, 0.4, 0.6, 0.6, 0.0, 0.8, 0.6, 0.3, 0.9, -2.0, 0.8];
-const SEGMENT_EMBEDDING: [f32; 8] = [0.3, 0.4, 0.9, 0.1, 0.7, 0.3, 0.5, 0.2];
-const GAMMA: [f32; 4] = [0.25, 0.15, 0.45, -0.66];
-const BETA: [f32; 4] = [0.6, 0.2, 0.5, -0.6];
+pub(crate) const POSITION_EMBEDDING: [f32; 12] =
+    [0.1, 0.1, 0.4, 0.6, 0.6, 0.0, 0.8, 0.6, 0.3, 0.9, -2.0, 0.8];
+pub(crate) const SEGMENT_EMBEDDING: [f32; 8] = [0.3, 0.4, 0.9, 0.1, 0.7, 0.3, 0.5, 0.2];
+pub(crate) const GAMMA: [f32; 4] = [0.25, 0.15, 0.45, -0.66];
+pub(crate) const BETA: [f32; 4] = [0.6, 0.2, 0.5, -0.6];
 
 /// The two rows of output of input ids 1 and 3 with segments 0 and 1.
-const OUTPUT_SEGMENTED: [f32; 8] =
+pub(crate) const OUTPUT_SEGMENTED: [f32; 8] =
     [0.3691717, 0.061503, 1.1598974, -0.85092413, 0.7430194, -0.057434864, 0.8432466, -0.8517142];
 /// The two rows of output of input ids 2 and 0 with segment 0.
-const OUTPUT_SEGMENTED_2_0: [f32; 8] =
+pub(crate) const OUTPUT_SEGMENTED_2_0: [f32; 8] =
     [0.5766874, 0.29791307, 0.9615899, 0.44627035, 0.6497793, 0.110397376, 1.1869535, 0.14469735];
 /// The two rows of output of input ids 1 and 3 without segments.
-const OUTPUT_DISTILL: [f32; 8] = [
+pub(crate) const OUTPUT_DISTILL: [f32; 8] = [
     0.39587587,
     0.03670068,
     0.74494886,
@@ -41,7 +42,7 @@ const OUTPUT_DISTILL: [f32; 8] = [
     -1.1954958,
 ];
 /// The two rows of output of input ids 2 and 0 without segments.
-const OUTPUT_DISTILL_2_0: [f32; 8] = [
+pub(crate) const OUTPUT_DISTILL_2_0: [f32; 8] = [
     0.7581139,
     0.38973665,
     -0.06920993,
@@ -55,25 +56,25 @@ const EMBEDDING_SUM: [f32; 8] = [0.4, 0.3, 0.9, 1.2, 1.4000001, 0.6, 1.7, 1.8000
 
 /// The original's `OpData`.
 #[derive(Default)]
-struct OpData {
-    batch_size: usize,
-    sequence_size: usize,
-    input_ids: Vec<i32>,
-    segment_ids: Vec<i32>,
-    mask: Vec<i32>,
-    segment_embedding: Vec<f32>,
-    output: Vec<f32>,
-    mask_index: Vec<i32>,
-    mask_index_type: i64,
-    has_mask: bool,
-    has_segment: bool,
-    embedding_sum: Vec<f32>,
-    position_ids: Vec<i32>,
+pub(crate) struct OpData {
+    pub(crate) batch_size: usize,
+    pub(crate) sequence_size: usize,
+    pub(crate) input_ids: Vec<i32>,
+    pub(crate) segment_ids: Vec<i32>,
+    pub(crate) mask: Vec<i32>,
+    pub(crate) segment_embedding: Vec<f32>,
+    pub(crate) output: Vec<f32>,
+    pub(crate) mask_index: Vec<i32>,
+    pub(crate) mask_index_type: i64,
+    pub(crate) has_mask: bool,
+    pub(crate) has_segment: bool,
+    pub(crate) embedding_sum: Vec<f32>,
+    pub(crate) position_ids: Vec<i32>,
 }
 
 impl OpData {
     /// The data every test shares: the embeddings, gamma and beta of the original's vectors.
-    fn new(batch_size: usize, sequence_size: usize) -> OpData {
+    pub(crate) fn new(batch_size: usize, sequence_size: usize) -> OpData {
         OpData {
             batch_size,
             sequence_size,
@@ -86,7 +87,7 @@ impl OpData {
     }
 }
 
-fn concat(parts: &[&[f32]]) -> Vec<f32> {
+pub(crate) fn concat(parts: &[&[f32]]) -> Vec<f32> {
     parts.concat()
 }
 
@@ -136,7 +137,7 @@ fn run_test(data: &OpData, sum_output: bool, broadcast_position_ids: bool) {
     tester.run();
 }
 
-fn data_batch1() -> OpData {
+pub(crate) fn data_batch1() -> OpData {
     OpData {
         input_ids: vec![1, 3],
         segment_ids: vec![0, 1],
@@ -147,7 +148,7 @@ fn data_batch1() -> OpData {
     }
 }
 
-fn data_batch2(has_mask: bool) -> OpData {
+pub(crate) fn data_batch2(has_mask: bool) -> OpData {
     OpData {
         input_ids: vec![1, 3, 1, 3, 2, 0],
         segment_ids: vec![0, 1, 0, 1, 0, 0],
@@ -160,7 +161,7 @@ fn data_batch2(has_mask: bool) -> OpData {
 }
 
 /// The data without segments of input ids 1 and 3, as the original's distilled tests give it.
-fn distill(batch_size: usize) -> OpData {
+pub(crate) fn distill(batch_size: usize) -> OpData {
     OpData {
         input_ids: [1, 3].repeat(batch_size),
         mask: vec![1; 2 * batch_size],

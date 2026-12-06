@@ -39,10 +39,10 @@ fn invalid(message: impl Into<String>) -> KernelError {
 }
 
 /// The Q, K and V of a run, `(B, N, S, H)`, `(B, N, S, H)` and `(B, N, S, H_v)`.
-struct Projections {
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
+pub(crate) struct Projections {
+    pub(crate) q: Vec<f32>,
+    pub(crate) k: Vec<f32>,
+    pub(crate) v: Vec<f32>,
 }
 
 impl Attention {
@@ -163,81 +163,8 @@ impl OpKernel for Attention {
             weights.map(Tensor::as_slice::<f32>).transpose()?,
             bias.as_slice::<f32>()?,
         )?;
-        let (b, s, n, hv) =
-            (params.batch_size, params.sequence_length, self.base.num_heads, params.v_head_size);
-        let p = params.past_sequence_length;
-        let mut output = vec![0.0f32; b * s * params.v_hidden_size];
-        let present_dims = [2, b, n, s + p, hv];
-        let wants_present = ctx.output_type(PRESENT).is_some();
-        if past.is_some() && !wants_present {
-            return Err(invalid(
-                "Expect to have present state output when past state input is given",
-            ));
-        }
-        let mut present =
-            if wants_present { vec![0.0f32; 2 * b * n * (s + p) * hv] } else { Vec::new() };
-        let half = present.len() / 2;
-        let (present_key, present_value) = present.split_at_mut(half);
-        let past_data = past.map(Tensor::as_slice::<f32>).transpose()?;
-        let (past_key, past_value) = match past_data {
-            Some(past) => {
-                let (k, v) = past.split_at(past.len() / 2);
-                (Some(k), Some(v))
-            }
-            None => (None, None),
-        };
-        let mask = match params.mask_type {
-            MaskType::None => None,
-            _ => mask_index,
-        };
-        let inputs = Inputs {
-            q: &projections.q,
-            k: &projections.k,
-            v: &projections.v,
-            mask_index: mask
-                .map(|m| {
-                    Ok::<_, KernelError>(MaskIndex {
-                        data: m.as_slice::<i32>()?,
-                        dims: m.shape().dims(),
-                    })
-                })
-                .transpose()?,
-            past_key,
-            past_value,
-            attention_bias: attention_bias
-                .map(|t| {
-                    Ok::<_, KernelError>(AttentionBias {
-                        data: t.as_slice::<f32>()?,
-                        dims: t.shape().dims(),
-                    })
-                })
-                .transpose()?,
-            batch_size: b,
-            sequence_length: s,
-            kv_sequence_length: s,
-            past_sequence_length: p,
-            qk_head_size: params.head_size,
-            v_head_size: hv,
-            v_hidden_size: params.v_hidden_size,
-        };
-        let outputs = Outputs {
-            output: &mut output,
-            present_key: wants_present.then_some(present_key),
-            present_value: wants_present.then_some(present_value),
-            output_qk: None,
-        };
-        apply_attention(&self.base, self.kernel, ctx.parallel(), &inputs, outputs)?;
-        let output_shape = TensorShape::new(&[b, s, params.v_hidden_size])
-            .map_err(|e| KernelError::Tensor(e.into()))?;
-        ctx.required_output(0, output_shape)?.as_mut_slice::<f32>()?.copy_from_slice(&output);
-        if wants_present {
-            let shape =
-                TensorShape::new(&present_dims).map_err(|e| KernelError::Tensor(e.into()))?;
-            if let Some(out) = ctx.output(PRESENT, shape)? {
-                out.as_mut_slice::<f32>()?.copy_from_slice(&present);
-            }
-        }
-        Ok(())
+        let states = States { mask_index, past, attention_bias };
+        attend(&self.base, self.kernel, ctx, &params, &projections, &states)
     }
 
     fn pre_pack(&mut self, input: usize, weights: &Tensor<'_>) -> Result<bool, KernelError> {
@@ -275,6 +202,100 @@ impl OpKernel for Attention {
         self.packed = Some((packed, *weights.shape()));
         Ok(true)
     }
+}
+
+/// The inputs of a run besides the projections: the mask, the past state and the attention bias.
+#[derive(Clone, Copy)]
+pub(crate) struct States<'a> {
+    pub(crate) mask_index: Option<&'a Tensor<'a>>,
+    pub(crate) past: Option<&'a Tensor<'a>>,
+    pub(crate) attention_bias: Option<&'a Tensor<'a>>,
+}
+
+/// The original's `ApplyAttention` of `AttentionCPUBase` from the projected `Q`, `K` and `V`, with the past state of
+/// `(2, B, N, P, H)` before the new keys and values: output 0 and, when the node has it, the present state of output 1.
+/// QAttention runs it after its quantized projection.
+pub(crate) fn attend(
+    base: &AttentionBase,
+    kernel: FloatKernel,
+    ctx: &mut KernelContext<'_>,
+    params: &Parameters,
+    projections: &Projections,
+    states: &States<'_>,
+) -> Result<(), KernelError> {
+    let States { mask_index, past, attention_bias } = *states;
+    let (b, s, n, hv) =
+        (params.batch_size, params.sequence_length, base.num_heads, params.v_head_size);
+    let p = params.past_sequence_length;
+    let mut output = vec![0.0f32; b * s * params.v_hidden_size];
+    let present_dims = [2, b, n, s + p, hv];
+    let wants_present = ctx.output_type(PRESENT).is_some();
+    if past.is_some() && !wants_present {
+        return Err(invalid("Expect to have present state output when past state input is given"));
+    }
+    let mut present =
+        if wants_present { vec![0.0f32; 2 * b * n * (s + p) * hv] } else { Vec::new() };
+    let half = present.len() / 2;
+    let (present_key, present_value) = present.split_at_mut(half);
+    let past_data = past.map(Tensor::as_slice::<f32>).transpose()?;
+    let (past_key, past_value) = match past_data {
+        Some(past) => {
+            let (k, v) = past.split_at(past.len() / 2);
+            (Some(k), Some(v))
+        }
+        None => (None, None),
+    };
+    let mask = match params.mask_type {
+        MaskType::None => None,
+        _ => mask_index,
+    };
+    let inputs = Inputs {
+        q: &projections.q,
+        k: &projections.k,
+        v: &projections.v,
+        mask_index: mask
+            .map(|m| {
+                Ok::<_, KernelError>(MaskIndex {
+                    data: m.as_slice::<i32>()?,
+                    dims: m.shape().dims(),
+                })
+            })
+            .transpose()?,
+        past_key,
+        past_value,
+        attention_bias: attention_bias
+            .map(|t| {
+                Ok::<_, KernelError>(AttentionBias {
+                    data: t.as_slice::<f32>()?,
+                    dims: t.shape().dims(),
+                })
+            })
+            .transpose()?,
+        batch_size: b,
+        sequence_length: s,
+        kv_sequence_length: s,
+        past_sequence_length: p,
+        qk_head_size: params.head_size,
+        v_head_size: hv,
+        v_hidden_size: params.v_hidden_size,
+    };
+    let outputs = Outputs {
+        output: &mut output,
+        present_key: wants_present.then_some(present_key),
+        present_value: wants_present.then_some(present_value),
+        output_qk: None,
+    };
+    apply_attention(base, kernel, ctx.parallel(), &inputs, outputs)?;
+    let output_shape = TensorShape::new(&[b, s, params.v_hidden_size])
+        .map_err(|e| KernelError::Tensor(e.into()))?;
+    ctx.required_output(0, output_shape)?.as_mut_slice::<f32>()?.copy_from_slice(&output);
+    if wants_present {
+        let shape = TensorShape::new(&present_dims).map_err(|e| KernelError::Tensor(e.into()))?;
+        if let Some(out) = ctx.output(PRESENT, shape)? {
+            out.as_mut_slice::<f32>()?.copy_from_slice(&present);
+        }
+    }
+    Ok(())
 }
 
 fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {

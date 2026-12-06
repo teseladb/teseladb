@@ -6,20 +6,22 @@
 //!
 //! Both take the original's three layouts of the scale (`PrepareForQDQ`): one for the tensor, one per value of an
 //! axis, or blocks of `block_size` values along an axis. DequantizeLinear is the original's loop of `(x - zp) · scale`.
-//! QuantizeLinear quantizes each run of values that share a scale with `teseladb-infer-math`'s `quantize_linear` (the
-//! original's `MlasQuantizeLinear` through `ParQuantizeLinearStd`); a block along an axis that is not the last one
-//! has one scale per value, and each value is quantized as `MlasQuantizeLinear` quantizes it. The original's helpers
-//! of `core/util/qmath.h` that do this are not in the pinned source tree; their arithmetic is that of
-//! `MlasQuantizeLinear`, which this file calls. The `saturate` attribute only applies to 8-bit floats.
+//! QuantizeLinear calls the original's helpers of `core/util/qmath.h`, translated in [`super::qmath`]:
+//! `ParQuantizeLinearStd` for each run of values that share a scale, and `BlockedQuantizeLinear` for the blocks
+//! along the last axis or along another one. The `saturate` attribute only applies to 8-bit floats.
 
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
 use teseladb_infer::tensor::{DataType, Element, ShapeError, Tensor, TensorShape};
 use teseladb_infer_math::platform::FloatKernel;
-use teseladb_infer_math::quant::{QuantInt, quantize_linear};
+use teseladb_infer_math::quant::{QuantError, QuantInt};
 
 use super::common::{def, invalid, is_scalar_or_1_element_vector};
+use super::qmath::{
+    Blocked, THREAD_BLOCK_SIZE, blocked_quantize_last_axis, blocked_quantize_not_last_axis,
+    par_quantize_linear_std,
+};
 
 const FLOAT: &[DataType] = &[DataType::F32];
 /// The quantized types of DequantizeLinear before opset 21.
@@ -245,7 +247,7 @@ impl OpKernel for DequantizeLinear {
     }
 }
 
-fn create_dequantize(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+pub(crate) fn create_dequantize(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     let (axis, block_size) = axis_and_block_size(info)?;
     Ok(Box::new(DequantizeLinear { axis, block_size: block_size as usize }))
 }
@@ -260,18 +262,9 @@ struct QuantizeLinear {
     kernel: FloatKernel,
 }
 
-/// The value `x` quantized with `scale` and `zero_point` into the range `[min, max]`, as `MlasQuantizeLinear`
-/// quantizes one value: divided by the scale, clamped to the range the zero point leaves, rounded to the nearest
-/// even integer and moved by the zero point.
-fn quantize_value(x: f32, scale: f32, zero_point: i32, (min, max): (i32, i32)) -> i32 {
-    let (lo, hi) = ((min - zero_point) as f32, (max - zero_point) as f32);
-    let v = x / scale;
-    let v = if v.is_nan() { lo } else { v.max(lo) };
-    v.min(hi).round_ties_even() as i32 + zero_point
-}
-
 impl QuantizeLinear {
     fn run<T: QuantInt + Element>(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
+        let parallel = ctx.parallel();
         let x = ctx.required_input(0)?;
         let y_scale = ctx.required_input(1)?;
         let y_zero_point = ctx.input(2);
@@ -281,48 +274,45 @@ impl QuantizeLinear {
         let scale = y_scale.as_slice::<f32>()?;
         let zero_point = y_zero_point.map(|z| z.as_slice::<T>()).transpose()?;
         let output = ctx.required_output(0, *x.shape())?.as_mut_slice::<T>()?;
-        let zp_at = |i: usize| zero_point.map_or(T::from_i32(0), |z| z[i]);
-        let quantize = |x: &[f32], y: &mut [T], scale: f32, zp: T| {
-            quantize_linear(self.kernel, x, y, scale, zp).map_err(|e| invalid(format!("{e:?}")))
-        };
-        if self.block_size == 0 {
-            // The original's `ComputeLoop`: one call per slice of the axis.
-            let block = layout.block.max(1);
-            let mut chunks = input.chunks(block).zip(output.chunks_mut(block));
-            for _ in 0..layout.count {
-                for (bd, &sc) in scale.iter().enumerate().take(layout.broadcast_dim) {
-                    let Some((x, y)) = chunks.next() else { return Ok(()) };
-                    quantize(x, y, sc, zp_at(bd))?;
-                }
+        let quant_error = |e: QuantError| invalid(format!("{e:?}"));
+        if self.block_size != 0 {
+            let sizes = Blocked {
+                k: layout.broadcast_dim,
+                n: layout.block,
+                quant_block_size: self.block_size,
+            };
+            if layout.block > 1 {
+                blocked_quantize_not_last_axis(
+                    parallel,
+                    input,
+                    scale,
+                    zero_point,
+                    output,
+                    sizes,
+                    THREAD_BLOCK_SIZE,
+                );
+                return Ok(());
             }
-            return Ok(());
+            return blocked_quantize_last_axis(
+                parallel,
+                self.kernel,
+                input,
+                scale,
+                zero_point,
+                output,
+                sizes,
+            )
+            .map_err(quant_error);
         }
-        let (k_dim, n_dim, quant_block) = (layout.broadcast_dim, layout.block, self.block_size);
-        if n_dim > 1 {
-            // A block along an axis that is not the last: each value has its own scale.
-            let mut i = 0;
-            for m in 0..layout.count {
-                for k in 0..k_dim {
-                    let param_row = (m * k_dim.div_ceil(quant_block) + k / quant_block) * n_dim;
-                    for n in 0..n_dim {
-                        let zp = zp_at(param_row + n).to_i32();
-                        let v =
-                            quantize_value(input[i], scale[param_row + n], zp, (T::MIN, T::MAX));
-                        output[i] = T::from_i32(v);
-                        i += 1;
-                    }
-                }
-            }
-            return Ok(());
-        }
-        // A block along the last axis: one call per block.
-        let blocks_per_row = k_dim.div_ceil(quant_block);
-        for m in 0..layout.count {
-            for b in 0..blocks_per_row {
-                let start = m * k_dim + b * quant_block;
-                let end = (start + quant_block).min((m + 1) * k_dim);
-                let p = m * blocks_per_row + b;
-                quantize(&input[start..end], &mut output[start..end], scale[p], zp_at(p))?;
+        // The original's `ComputeLoop`: one `ParQuantizeLinearStd` per slice of the axis.
+        let block = layout.block.max(1);
+        let mut chunks = input.chunks(block).zip(output.chunks_mut(block));
+        for _ in 0..layout.count {
+            for (bd, &sc) in scale.iter().enumerate().take(layout.broadcast_dim) {
+                let Some((x, y)) = chunks.next() else { return Ok(()) };
+                let zp = zero_point.map_or(T::from_i32(0), |z| z[bd]);
+                par_quantize_linear_std(parallel, self.kernel, x, y, sc, zp)
+                    .map_err(quant_error)?;
             }
         }
         Ok(())
@@ -344,7 +334,7 @@ impl OpKernel for QuantizeLinear {
     }
 }
 
-fn create_quantize(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+pub(crate) fn create_quantize(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     let (axis, block_size) = axis_and_block_size(info)?;
     Ok(Box::new(QuantizeLinear {
         axis,

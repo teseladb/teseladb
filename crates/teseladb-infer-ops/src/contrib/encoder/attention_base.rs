@@ -15,7 +15,7 @@ const DEFAULT_MASK_FILTER_VALUE: f32 = -10000.0;
 
 /// The original's `AttentionMaskType`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MaskType {
+pub(crate) enum MaskType {
     /// No mask.
     None,
     /// `(B)`: the end of each batch's keys.
@@ -36,30 +36,30 @@ pub(super) enum MaskType {
 
 /// The original's `AttentionParameters`, the fields the CPU kernel reads.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Parameters {
-    pub(super) batch_size: usize,
-    pub(super) sequence_length: usize,
-    pub(super) past_sequence_length: usize,
-    pub(super) input_hidden_size: usize,
-    pub(super) hidden_size: usize,
-    pub(super) v_hidden_size: usize,
-    pub(super) head_size: usize,
-    pub(super) v_head_size: usize,
-    pub(super) do_rotary: bool,
-    pub(super) mask_type: MaskType,
+pub(crate) struct Parameters {
+    pub(crate) batch_size: usize,
+    pub(crate) sequence_length: usize,
+    pub(crate) past_sequence_length: usize,
+    pub(crate) input_hidden_size: usize,
+    pub(crate) hidden_size: usize,
+    pub(crate) v_hidden_size: usize,
+    pub(crate) head_size: usize,
+    pub(crate) v_head_size: usize,
+    pub(crate) do_rotary: bool,
+    pub(crate) mask_type: MaskType,
 }
 
 /// The original's `AttentionBase`: the attributes of the node.
 #[derive(Clone, Debug)]
-pub(super) struct AttentionBase {
-    pub(super) num_heads: usize,
-    pub(super) is_unidirectional: bool,
-    pub(super) qkv_hidden_sizes: Vec<i64>,
-    pub(super) require_same_hidden_size: bool,
-    pub(super) past_present_share_buffer: bool,
-    pub(super) do_rotary: bool,
-    pub(super) mask_filter_value: f32,
-    pub(super) scale: f32,
+pub(crate) struct AttentionBase {
+    pub(crate) num_heads: usize,
+    pub(crate) is_unidirectional: bool,
+    pub(crate) qkv_hidden_sizes: Vec<i64>,
+    pub(crate) require_same_hidden_size: bool,
+    pub(crate) past_present_share_buffer: bool,
+    pub(crate) do_rotary: bool,
+    pub(crate) mask_filter_value: f32,
+    pub(crate) scale: f32,
 }
 
 fn invalid(message: impl Into<String>) -> KernelError {
@@ -68,7 +68,7 @@ fn invalid(message: impl Into<String>) -> KernelError {
 
 impl AttentionBase {
     /// The original's constructor: `num_heads` required and positive, the others with their defaults.
-    pub(super) fn new(
+    pub(crate) fn new(
         info: &KernelInfo<'_>,
         require_same_hidden_size: bool,
     ) -> Result<AttentionBase, KernelError> {
@@ -77,6 +77,10 @@ impl AttentionBase {
             .ok()
             .filter(|&n| n > 0)
             .ok_or_else(|| invalid(format!("num_heads {num_heads} must be positive")))?;
+        // The original keeps the number of heads in an `int` (`narrow<int>`).
+        if i32::try_from(num_heads).is_err() {
+            return Err(invalid("narrowing_error"));
+        }
         let qkv_hidden_sizes = if info.attribute("qkv_hidden_sizes").is_some() {
             info.attr_ints("qkv_hidden_sizes")?.to_vec()
         } else {
@@ -168,7 +172,7 @@ impl AttentionBase {
 
     /// The original's `CheckInputs` of Attention, for a node without the input `past_sequence_length`: the parameters
     /// of the run. A dummy mask gives [`MaskType::None`], and the run leaves the mask out.
-    pub(super) fn check_inputs(
+    pub(crate) fn check_inputs(
         &self,
         input_shape: &TensorShape,
         weights_shape: &TensorShape,
