@@ -179,6 +179,49 @@ fn explain_traces_the_documents_it_is_asked_for() {
 }
 
 #[test]
+fn a_nested_index_scores_each_document_by_its_elements() {
+    let section = |x: f64, page: i32| {
+        Value::Document(Document::new().with("v", floats(&[x, 0.0])).with("page", page))
+    };
+    let docs = vec![
+        doc(&[
+            ("_id", 1.into()),
+            ("kind", "a".into()),
+            ("s", Value::Array(vec![section(0.0, 1), section(9.0, 2)])),
+        ]),
+        doc(&[("_id", 2.into()), ("kind", "b".into()), ("s", Value::Array(vec![section(0.5, 3)]))]),
+    ];
+    let fields = vec![
+        Document::new()
+            .with("type", "vector")
+            .with("path", "s.v")
+            .with("numDimensions", 2)
+            .with("similarity", "euclidean"),
+        Document::new().with("type", "filter").with("path", "s.page"),
+        Document::new().with("type", "filter").with("path", "kind"),
+    ];
+    let definition = Document::new().with("fields", arr(fields)).with("nestedRoot", "s");
+    let mut m = node(docs, definition);
+    let nested = |d: Document| d.with("path", "s.v");
+    let base = Document::new()
+        .with("index", "vi")
+        .with("queryVector", floats(&[0.0, 0.0]))
+        .with("numCandidates", 10)
+        .with("limit", 5);
+    let ids = |r: &Document| -> Vec<Value> {
+        batch(r).iter().map(|d| d.get("_id").cloned().unwrap_or(Value::Null)).collect()
+    };
+    let all = aggregate(&mut m, nested(base.clone()));
+    assert_eq!(ids(&all), vec![Value::Int32(1), Value::Int32(2)], "{all:?}");
+    let avg = nested(base.clone()).with("nestedOptions", Document::new().with("scoreMode", "avg"));
+    assert_eq!(ids(&aggregate(&mut m, avg)), vec![Value::Int32(2), Value::Int32(1)]);
+    let page = nested(base.clone()).with("filter", Document::new().with("s.page", 3));
+    assert_eq!(ids(&aggregate(&mut m, page)), vec![Value::Int32(2)]);
+    let parent = nested(base).with("parentFilter", Document::new().with("kind", "a"));
+    assert_eq!(ids(&aggregate(&mut m, parent)), vec![Value::Int32(1)]);
+}
+
+#[test]
 fn search_node_preference_is_accepted_and_changes_nothing() {
     let mut m = node(plain_docs(), Document::new().with("fields", arr(vec![vector_field()])));
     let plain = batch(&aggregate(&mut m, search(|d| d)));

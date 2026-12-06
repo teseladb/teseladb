@@ -6,12 +6,15 @@ use teseladb_bson::{Document, Value};
 use super::auto_embed::{
     AutoEmbedField, AutoEmbedForm, EmbedContext, TYPE_AUTO_EMBED, TYPE_TEXT, resolve_vector_fields,
 };
+use super::chunking::CHUNKING;
 use super::fields::{MAX_DIMENSIONS, SIMILARITIES, int32};
 use super::graph::{GraphOptions, HNSW_OPTIONS, INDEXING_METHOD};
 use super::{DefinitionError, StoredSource, int_of, join, one_of, string_of, unrecognized};
 
 /// The option of what the index keeps of each document (026 FR-076).
 pub const STORED_SOURCE: &str = "storedSource";
+/// The option naming the array of embedded documents of nested vectors (026 FR-073).
+pub const NESTED_ROOT: &str = "nestedRoot";
 
 /// The field types of a `vectorSearch` index, in the reference search server's order.
 pub const VECTOR_FIELD_TYPES: [&str; 5] =
@@ -52,6 +55,9 @@ pub enum VectorField {
 pub struct VectorDefinition {
     /// Fields, in the order given.
     pub fields: Vec<VectorField>,
+    /// `nestedRoot`: the path of the array of embedded documents whose elements are each a vector
+    /// of their document (026 FR-073).
+    pub nested_root: Option<String>,
     /// What the index keeps of each document for `returnStoredSource` (026 FR-076).
     pub stored_source: StoredSource,
 }
@@ -93,14 +99,36 @@ impl VectorDefinition {
                 }
             })
             .collect::<Result<Vec<VectorField>, _>>()?;
+        let nested_root = string_of(def, "", NESTED_ROOT)?.map(str::to_owned);
+        if nested_root.is_some() {
+            // Passages and nested elements both make several vectors of one document (026 FR-073).
+            let chunked = fields
+                .iter()
+                .position(|f| matches!(f, VectorField::AutoEmbed(a) if a.chunking.is_some()));
+            if let Some(i) = chunked {
+                let what = format!("cannot be set in an index with \"{NESTED_ROOT}\"");
+                return Err(DefinitionError::shape(&format!("fields[{i}].{CHUNKING}"), what));
+            }
+        }
         let stored_source = StoredSource::parse(def.get(STORED_SOURCE), STORED_SOURCE)?;
-        Ok(VectorDefinition { fields, stored_source })
+        Ok(VectorDefinition { fields, nested_root, stored_source })
+    }
+
+    /// The path of the nested elements that `path` lies in, and its path inside each element:
+    /// `Some` for a path under `nestedRoot` (026 FR-073).
+    pub fn nested_path<'p>(&self, path: &'p str) -> Option<(&str, &'p str)> {
+        let root = self.nested_root.as_deref()?;
+        let rest = path.strip_prefix(root)?.strip_prefix('.')?;
+        Some((root, rest))
     }
 
     /// The definition as the reference search server shows it.
     pub fn normalized(&self) -> Document {
         let all = self.fields.iter().map(|f| Value::Document(f.normalized())).collect();
         let mut d = Document::new().with("fields", Value::Array(all));
+        if let Some(root) = &self.nested_root {
+            d.push(NESTED_ROOT, root.as_str());
+        }
         if let Some(s) = self.stored_source.normalized() {
             d.push(STORED_SOURCE, s);
         }

@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 
 use teseladb_bson::{Document, RawDoc, Value};
 use teseladb_keys::Hlc;
-use teseladb_mql::{Filter, FilterUse, MatchContext, NoExtensions};
+use teseladb_mql::{Filter, MatchContext, NoExtensions};
 use teseladb_types::GroupId;
 
 use crate::analysis::ANALYZERS_VERSION;
@@ -43,6 +43,7 @@ use crate::segment::file::{self, Segment as File};
 use crate::segment::hnsw::{DEFAULT_EF_CONSTRUCTION, DEFAULT_M, GraphParams, Hnsw};
 use crate::segment::passages::{is_held, rows_of, write_held};
 use crate::vector::{self, Quantization, Similarity};
+use nested::{compile, element_bytes};
 
 mod derived;
 pub use derived::{DerivedContent, DerivedVectors};
@@ -109,6 +110,9 @@ struct Field {
     chunks: Option<ChunkConfig>,
     /// `maxEdges` and `numEdgeCandidates` of its `hnswOptions` (026 FR-077).
     params: GraphParams,
+    /// For a `vector` field under `nestedRoot`, the path of the elements and the field's path
+    /// inside each: each element is a vector of its document (026 FR-073).
+    nested: Option<(String, String)>,
 }
 
 /// The graph parameters of `options`, a field's `hnswOptions` or their defaults.
@@ -129,8 +133,35 @@ impl Field {
         if self.auto.is_some() {
             return None;
         }
-        let v = value_at(doc, &self.path).and_then(vector_of)?;
+        self.usable(value_at(doc, &self.path))
+    }
+
+    /// The vector of `value`, if it is one this field takes.
+    fn usable(&self, value: Option<&Value>) -> Option<Vec<f32>> {
+        let v = value.and_then(vector_of)?;
         Some(v).filter(|v| v.len() == self.dims && v.iter().all(|x| x.is_finite()))
+    }
+
+    /// The vector of each nested element of `doc`, by ordinal (026 FR-073): the elements of the
+    /// array at the root, or the one document there.
+    fn nested_vectors(&self, doc: &Document) -> Vec<(u32, Option<Vec<f32>>)> {
+        let Some((root, sub)) = &self.nested else { return Vec::new() };
+        let elements: Vec<&Value> = match value_at(doc, root) {
+            Some(Value::Array(items)) => items.iter().collect(),
+            Some(v @ Value::Document(_)) => vec![v],
+            _ => Vec::new(),
+        };
+        elements
+            .into_iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let v = match e {
+                    Value::Document(d) => self.usable(value_at(d, sub)),
+                    _ => None,
+                };
+                (u32::try_from(i).unwrap_or(u32::MAX), v)
+            })
+            .collect()
     }
 
     /// An `autoEmbed` or `text` field with its dimensions known: its graph is over its path.
@@ -140,7 +171,7 @@ impl Field {
         let (path, auto) = (f.source.clone(), Some(f.clone()));
         let chunks = f.chunking.as_ref().and_then(chunk_config);
         let params = graph_params(&f.graph);
-        Some(Field { path, dims, similarity, quantization, auto, chunks, params })
+        Some(Field { path, dims, similarity, quantization, auto, chunks, params, nested: None })
     }
 
     fn graph(&self, vectors: Vec<Option<Vec<f32>>>, owners: Vec<Owner>) -> Graph {
@@ -483,6 +514,14 @@ fn push_passages(
     passages: Vec<PassageVector>,
     (vectors, owners): (&mut Vec<Option<Vec<f32>>>, &mut Vec<Owner>),
 ) -> u64 {
+    if f.nested.is_some() {
+        // One node per nested element with a vector; the passages count stays the embedded ones.
+        for (ordinal, v) in f.nested_vectors(doc).into_iter().filter(|(_, v)| v.is_some()) {
+            owners.push(Owner { node, ordinal, start: 0, end: 0 });
+            vectors.push(v);
+        }
+        return 0;
+    }
     if f.auto.is_none() {
         vectors.push(f.vector(doc));
         owners.push(Owner { node, ordinal: 0, start: 0, end: 0 });
@@ -573,9 +612,21 @@ impl VectorIndexer {
                 VectorField::Vector { path, dimensions, similarity, quantization, graph } => {
                     let (similarity, quantization) = space(similarity, quantization.as_deref());
                     let dims = usize::try_from(*dimensions).unwrap_or(0);
+                    let nested = definition
+                        .nested_path(path)
+                        .map(|(root, sub)| (root.to_owned(), sub.to_owned()));
                     let path = path.clone();
                     let (auto, chunks, params) = (None, None, graph_params(graph));
-                    Some(Field { path, dims, similarity, quantization, auto, chunks, params })
+                    Some(Field {
+                        path,
+                        dims,
+                        similarity,
+                        quantization,
+                        auto,
+                        chunks,
+                        params,
+                        nested,
+                    })
                 }
                 VectorField::AutoEmbed(f) => Field::auto(f),
                 _ => None,
@@ -865,15 +916,16 @@ impl VectorIndexer {
     ) -> Result<Vec<Found>, SearchError> {
         let (_, similarity, quantization) = query.check(&self.definition)?;
         let (similarity, _) = space(&similarity, quantization.as_deref());
-        let filter = match &query.filter {
-            None => None,
-            Some(f) => {
-                let bytes = f.to_bytes().map_err(|e| SearchError(format!("{e:?}")))?;
-                let raw = RawDoc::from_bytes(&bytes).map_err(|e| SearchError(format!("{e:?}")))?;
-                Some(Filter::parse(raw, FilterUse::Query).map_err(|e| SearchError(e.message))?)
-            }
-        };
+        let filter = compile(query.filter.as_ref())?;
+        let parent = compile(query.parent_filter.as_ref())?;
         let ctx = MatchContext { collation: None, ext: &NoExtensions, vars: None };
+        let matches = |f: &Filter, bytes: &[u8]| {
+            RawDoc::from_bytes(bytes).ok().is_some_and(|raw| f.matches(raw, &ctx).unwrap_or(false))
+        };
+        // Over nested elements `filter` reads the element: the document with its root replaced
+        // by that element alone (026 FR-073).
+        let nested =
+            self.fields.iter().find(|f| f.path == query.path).and_then(|f| f.nested.as_ref());
         let mut found = Vec::new();
         let overlaps = |s: &Segment| {
             (end.is_empty() || s.start.as_slice() < end) && (s.end.is_empty() || start < &s.end[..])
@@ -886,17 +938,28 @@ impl VectorIndexer {
                 let key = s.nodes.get(owner.node as usize)?.as_ref()?;
                 s.docs.get(key).map(|d| (key, d))
             };
-            let keep = |node: u32| match (&filter, stored(node)) {
-                (_, Some((key, d))) if !in_range(key, start, end) || !accept(&d.bytes) => false,
-                (None, Some(_)) => true,
-                (Some(f), Some((_, d))) => RawDoc::from_bytes(&d.bytes)
-                    .ok()
-                    .is_some_and(|raw| f.matches(raw, &ctx).unwrap_or(false)),
-                (_, None) => false,
+            let keep = |node: u32| {
+                let Some((key, d)) = stored(node) else { return false };
+                if !in_range(key, start, end) || !accept(&d.bytes) {
+                    return false;
+                }
+                if parent.as_ref().is_some_and(|p| !matches(p, &d.bytes)) {
+                    return false;
+                }
+                let Some(f) = &filter else { return true };
+                match nested {
+                    None => matches(f, &d.bytes),
+                    Some((root, _)) => {
+                        let ordinal = graph.owners.get(node as usize).map_or(0, |o| o.ordinal);
+                        element_bytes(&d.doc, root, ordinal).is_some_and(|b| matches(f, &b))
+                    }
+                }
             };
             // Every candidate comes back, so that equal scores go in key order below whatever
             // order the nodes were linked in.
-            let by_passage = self.fields.iter().any(|f| f.path == query.path && f.auto.is_some());
+            let by_passage = nested.is_some()
+                || self.fields.iter().any(|f| f.path == query.path && f.auto.is_some());
+            let is_auto = self.fields.iter().any(|f| f.path == query.path && f.auto.is_some());
             let hits = match query.exact {
                 true => {
                     vector::exact(graph.hnsw.vectors(), &query.vector, similarity, usize::MAX, keep)
@@ -922,7 +985,7 @@ impl VectorIndexer {
             let mut grouped = group(candidates, documents, query.score_mode);
             grouped.truncate(query.limit);
             for Grouped { doc: key, score, best: (owner, d) } in grouped {
-                let passage = by_passage.then(|| FoundPassage {
+                let passage = is_auto.then(|| FoundPassage {
                     path: query.path.clone(),
                     ordinal: owner.ordinal,
                     start: owner.start,
@@ -994,6 +1057,7 @@ fn id_order(a: &Document, b: &Document) -> std::cmp::Ordering {
 }
 
 mod held;
+mod nested;
 #[cfg(test)]
 pub(crate) mod tests;
 mod trace;

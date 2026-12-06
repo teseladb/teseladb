@@ -65,7 +65,15 @@ pub struct VectorQuery {
     pub trace_ids: Vec<Value>,
     /// `searchNodePreference.key`, accepted and without effect (DV-124).
     pub node_preference: Option<String>,
+    /// `parentFilter`, as given: over an index with `nestedRoot`, the prefilter of the documents
+    /// while `filter` reads their nested elements (026 FR-073).
+    pub parent_filter: Option<Document>,
+    /// The paths `parentFilter` reads, in the order given.
+    pub parent_filter_paths: Vec<String>,
 }
+
+/// The prefilter of the documents over an index with `nestedRoot` (026 FR-073).
+pub const PARENT_FILTER: &str = "parentFilter";
 
 /// The option of `$vectorSearch` that returns what the index keeps (026 FR-076).
 pub const RETURN_STORED_SOURCE: &str = "returnStoredSource";
@@ -455,7 +463,18 @@ impl VectorQuery {
             Some(_) => return Err(shape(RETURN_STORED_SOURCE, "must be a boolean")),
         };
         let (trace_ids, node_preference) = (trace_ids(spec)?, node_preference(spec)?);
+        let mut parent_filter_paths = Vec::new();
+        let parent_filter = match spec.get(PARENT_FILTER) {
+            None => None,
+            Some(Value::Document(f)) => {
+                check_filter(f, PARENT_FILTER, &mut parent_filter_paths)?;
+                Some(f.clone())
+            }
+            Some(_) => return Err(shape(PARENT_FILTER, FILTER_TYPES)),
+        };
         Ok(VectorQuery {
+            parent_filter,
+            parent_filter_paths,
             return_stored_source,
             trace_ids,
             node_preference,
@@ -520,7 +539,13 @@ impl VectorQuery {
         if self.return_stored_source && def.stored_source == StoredSource::None {
             return Err(SearchError(STORED_SOURCE_MISSING.to_owned()));
         }
-        for p in &self.filter_paths {
+        if self.parent_filter.is_some() && def.nested_root.is_none() {
+            return Err(SearchError(format!(
+                "\"{PARENT_FILTER}\" needs an index with \"{}\"",
+                crate::definition::NESTED_ROOT
+            )));
+        }
+        for p in self.filter_paths.iter().chain(&self.parent_filter_paths) {
             let filtered =
                 def.fields.iter().any(|f| matches!(f, VectorField::Filter { path } if path == p));
             if !filtered {

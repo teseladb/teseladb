@@ -27,7 +27,7 @@ pub use teseladb_embed::chunk::{
     CHUNKER_VERSION, FORMAT_HTML, FORMAT_MARKDOWN, STRATEGY_ARRAY, STRATEGY_FIXED,
     STRATEGY_SENTENCE, STRATEGY_STRUCTURE,
 };
-pub use vector::{VectorDefinition, VectorField};
+pub use vector::{NESTED_ROOT, STORED_SOURCE, VectorDefinition, VectorField};
 
 use crate::analysis::analyzer::Analyzer;
 
