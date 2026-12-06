@@ -459,6 +459,38 @@ fn tile() {
     }
 }
 
+/// The original's `TestTileRepeatsRankMismatchNoOpt` with constant repeats of `repeats` values for a Transpose of rank
+/// 4 and an input of no shape: the handler leaves both Transposes.
+fn tile_repeats_rank_mismatch(repeats: &[i64]) {
+    let mut b = TestBuilder::new(18);
+    let input0_arg = b.input(DataType::F32, None);
+    b.feed_range(input0_arg, &[2, 4, 6, 3], 0.0, 1.0);
+    let const_1 = b.init_i64(&[repeats.len()], repeats);
+    let transpose_1_out_0 = b.intermediate();
+    let tile_1_out_0 = b.intermediate();
+    let transpose_2_out_0 = b.output();
+    let transpose_1 = b.node("Transpose", &[input0_arg], &[transpose_1_out_0]);
+    b.ints(transpose_1, "perm", &[0, 3, 1, 2]);
+    b.node("Tile", &[transpose_1_out_0, const_1], &[tile_1_out_0]);
+    let transpose_2 = b.node("Transpose", &[tile_1_out_0], &[transpose_2_out_0]);
+    b.ints(transpose_2, "perm", &[0, 2, 3, 1]);
+    check(b, |g| {
+        assert_eq!((count(g, "Transpose"), count(g, "Tile")), (2, 1), "repeats {repeats:?}");
+    });
+}
+
+/// The original's `TestTileRepeatsRankMismatchNoOpt`: 2 repeats.
+#[test]
+fn tile_repeats_rank_mismatch_no_opt() {
+    tile_repeats_rank_mismatch(&[1, 2]);
+}
+
+/// Its other half: 5 repeats, more than the rank, which the handler would cut to 4 and so change the result.
+#[test]
+fn tile_repeats_longer_than_rank_no_opt() {
+    tile_repeats_rank_mismatch(&[1, 2, 1, 3, 1]);
+}
+
 /// The original's `TestTileNonconstReps`.
 #[test]
 fn tile_nonconst_reps() {

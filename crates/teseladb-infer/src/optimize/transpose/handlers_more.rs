@@ -255,6 +255,10 @@ fn handle_tile(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
     let api = &mut ctx.api;
     if let Some(repeats_const) = api.get_constant(Some(repeats_input)) {
         let repeats = repeats_const.data_i64();
+        // Tile takes one repeat per dimension; the inference of shapes may not have checked it.
+        if repeats.len() != args.perm.len() {
+            return false;
+        }
         let Some(new_repeats) = args
             .perm_inv
             .iter()
