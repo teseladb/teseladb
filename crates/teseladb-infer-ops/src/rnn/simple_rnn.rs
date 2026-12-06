@@ -6,7 +6,8 @@
 //! and the frames past it cleared at the end.
 //!
 //! The original adds the rows with Eigen; here they are plain loops (D-237). The products run on the gemm of
-//! `teseladb-infer-math` where the original calls `math::Gemm` (MLAS), on the job's thread (D-237, T280).
+//! `teseladb-infer-math` where the original calls `math::Gemm` (MLAS), split over the job's threads as the original
+//! passes its pool (`rnn.cc:225-272`, T280).
 
 use teseladb_infer::exec::{
     KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
@@ -151,6 +152,7 @@ impl OpKernel for Rnn {
             // X * W[direction]^t + B
             let w_dir = &w_data[direction * hidden * input..(direction + 1) * hidden * input];
             compute_gemm(
+                ctx.parallel(),
                 self.kernel,
                 (seq * batch, hidden, input),
                 (1.0, 1.0),
@@ -175,6 +177,7 @@ impl OpKernel for Rnn {
                 match &h_prev {
                     // H_t_1 * R[direction]^t
                     Some(h) => compute_gemm(
+                        ctx.parallel(),
                         self.kernel,
                         (batch, hidden, hidden),
                         (1.0, 0.0),

@@ -9,12 +9,12 @@ use teseladb_infer_math::gemm::batch_split;
 use crate::tests::support::{OpTester, uniform};
 
 /// The threads of the split runs.
-const THREADS: usize = 4;
+pub(super) const THREADS: usize = 4;
 /// The opset of the node.
 const OPSET: i64 = 14;
 
 /// The tasks a product of `m × n × k` runs on [`THREADS`] threads: none when it stays on the calling thread.
-fn gemm_tasks(m: usize, n: usize, k: usize) -> usize {
+pub(super) fn gemm_tasks(m: usize, n: usize, k: usize) -> usize {
     match batch_split::<f32>((m, n, k), 1, THREADS).tasks(1) {
         1 => 0,
         tasks => tasks,
@@ -39,7 +39,7 @@ fn lstm(seq: usize, input: usize, hidden: usize, lens: &[i32]) -> OpTester {
 }
 
 /// The bits of the outputs and the tasks of a run at `threads` threads.
-fn run(threads: usize, build: &dyn Fn() -> OpTester) -> (Vec<Vec<u32>>, usize) {
+pub(super) fn run(threads: usize, build: &dyn Fn() -> OpTester) -> (Vec<Vec<u32>>, usize) {
     let mut tester = build();
     tester.set_threads(threads);
     let outputs = tester.outputs().expect("the node runs");
@@ -51,7 +51,7 @@ fn run(threads: usize, build: &dyn Fn() -> OpTester) -> (Vec<Vec<u32>>, usize) {
 }
 
 /// The tasks at [`THREADS`] threads, after checking the outputs against one thread's, which runs no task.
-fn tasks(build: &dyn Fn() -> OpTester) -> usize {
+pub(super) fn tasks(build: &dyn Fn() -> OpTester) -> usize {
     let (alone, none) = run(1, build);
     assert_eq!(none, 0, "one thread runs on the calling thread");
     let (shared, tasks) = run(THREADS, build);

@@ -16,7 +16,8 @@
 //! original's (T280): the product by `W` on the pool, then more than 4 rows, or 2 rows or more of at most 256 cells,
 //! go in groups of `⌈B / threads⌉` rows (`batch_parallel_`), each group stepping through the sequence on its own with
 //! its products on no pool and writing its rows in place; otherwise every row steps at once with each step's product
-//! on the pool. [`LstmBase::compute_impl`] also runs DynamicQuantizeLSTM, whose weights are quantized
+//! on the pool. The forward direction writes `Y` in place and the reverse one through its own buffer, as the
+//! original's. [`LstmBase::compute_impl`] also runs DynamicQuantizeLSTM, whose weights are quantized
 //! ([`Weights::Quant`]).
 
 use teseladb_infer::exec::parallel::{
@@ -27,15 +28,14 @@ use teseladb_infer::exec::{
     Parallel, Sequential,
 };
 use teseladb_infer::tensor::{DataType, Tensor};
-use teseladb_infer_math::gemm::{Gemm, Transpose, gemm_batch};
 use teseladb_infer_math::inplace::{Region, RegionError, StridedMut, split_regions};
 use teseladb_infer_math::platform::FloatKernel;
 
 use super::deepcpu::{GateActivation, clip_with_bias};
-use super::gru::{RANGES, Sizes, common_attributes, read_activations, write_direction_output};
+use super::gru::{RANGES, Sizes, common_attributes, read_activations};
 use super::helpers::{
-    ActivationEntry, CommonInputs, Direction, QuantWeights, compute_quant_gemm, reverse_sequence,
-    validate_rnn_inputs_of_layout,
+    ActivationEntry, CommonInputs, Direction, QuantWeights, calculate_output_step_length,
+    compute_gemm, compute_quant_gemm, reverse_sequence, validate_rnn_inputs_of_layout,
 };
 use super::simple_rnn::def;
 use crate::nn::conv::conv_attributes::{dims_string, invalid, signed_dims};
@@ -80,7 +80,8 @@ struct Group<'a> {
     rows: usize,
     /// `X · W[iofc]^T` of the rows at every step, `rows · 4H` elements a step, `B · 4H` apart.
     iofc: StridedMut<'a, f32>,
-    /// The output of the rows at every step, `rows · H` elements a step, `B · H` apart, when the node produces `Y`.
+    /// The output of the rows at every step, `rows · H` elements a step, `output_step_length` apart in `Y` (or `B · H`
+    /// apart in the reverse direction's buffer), when the node produces `Y`.
     out: Option<StridedMut<'a, f32>>,
     /// The cells of the rows, updated in place.
     cell: &'a mut [f32],
@@ -132,8 +133,7 @@ struct FinalStates<'a> {
 
 impl UniDirectionalLstm<'_> {
     /// The original's `ComputeGemm` of either kind of weights on the threads of `parallel`: `C = A · W + beta · C`,
-    /// with `A` of `m × k` and `C` of `m × n` with leading dimension `ldc`. The float product goes to the math
-    /// library's batch of one, as the original's `GemmEx` to `MlasGemm` with its pool.
+    /// with `A` of `m × k` and `C` of `m × n` with leading dimension `ldc`.
     fn gemm(
         &self,
         parallel: &dyn Parallel,
@@ -145,21 +145,7 @@ impl UniDirectionalLstm<'_> {
     ) -> Result<(), KernelError> {
         match weights {
             Weights::Float(w) => {
-                let product = Gemm {
-                    trans_a: Transpose::No,
-                    trans_b: Transpose::Yes,
-                    m,
-                    n,
-                    k,
-                    alpha: 1.0,
-                    a,
-                    lda: k,
-                    b: w,
-                    ldb: k,
-                    beta,
-                };
-                gemm_batch(parallel, self.kernel, &[product], vec![c], ldc)
-                    .map_err(|e| invalid(e.to_string()))
+                compute_gemm(parallel, self.kernel, (m, n, k), (1.0, beta), a, w, c, ldc)
             }
             Weights::Quant(q) => {
                 compute_quant_gemm(parallel, self.kernel, (m, n, k), beta, a, q, c, ldc)
@@ -190,11 +176,25 @@ impl UniDirectionalLstm<'_> {
             inputs
         };
         let output_sequence = outputs.is_some();
-        let mut out =
-            vec![
-                0.0f32;
-                if output_sequence { self.sizes.count(&[seq, batch, hidden])? } else { 0 }
-            ];
+        // The forward direction writes `Y` in place, its steps `output_step_length` apart; the reverse direction
+        // writes a buffer of its own, reversed into `Y` at the end (`uni_directional_lstm.cc:249-267, 454-456`).
+        let reverse = self.direction == Direction::Reverse;
+        let mut y = outputs;
+        let mut reversed_out = vec![
+            0.0f32;
+            if output_sequence && reverse {
+                self.sizes.count(&[seq, batch, hidden])?
+            } else {
+                0
+            }
+        ];
+        let (mut out, out_ld) = if reverse {
+            (output_sequence.then_some(&mut reversed_out[..]), frame)
+        } else {
+            let step_length =
+                calculate_output_step_length(batch, hidden, self.num_directions, self.direction);
+            (y.as_deref_mut(), step_length)
+        };
 
         let max_len = sequence_lengths.iter().copied().max().unwrap_or(0).max(0) as usize;
         let min_len =
@@ -233,10 +233,15 @@ impl UniDirectionalLstm<'_> {
             let per_group = if batch_parallel { batch.div_ceil(threads) } else { batch };
             let steps = Steps { lengths: sequence_lengths, min_len, max_len };
             let gates = (&bias_gates, &peep);
-            let out = output_sequence.then_some(&mut out[..]);
             let last = (&mut *last.cell, &mut *last.hidden);
-            let mut groups =
-                self.groups(&mut iofc, out, (&mut c_prev, &mut prev_h), last, max_len, per_group)?;
+            let mut groups = self.groups(
+                &mut iofc,
+                (out.as_deref_mut(), out_ld),
+                (&mut c_prev, &mut prev_h),
+                last,
+                max_len,
+                per_group,
+            )?;
             if batch_parallel {
                 let cycles = max_len * (per_group * h4 * hidden + per_group);
                 try_parallel_for_result(
@@ -262,30 +267,31 @@ impl UniDirectionalLstm<'_> {
             if len <= 0 {
                 // zero out final_hidden_state if seq_len == 0
                 dst.fill(0.0);
-            } else if output_sequence {
+            } else if let Some(out) = out.as_deref() {
                 // copy last output to final_hidden_state
-                let src = (len as usize - 1) * frame + i * hidden;
+                let src = (len as usize - 1) * out_ld + i * hidden;
                 dst.copy_from_slice(&out[src..src + hidden]);
             }
         }
-        if let Some(y) = outputs {
-            write_direction_output(
-                &out,
+        if reverse && let Some(y) = y {
+            reverse_sequence(
+                &reversed_out,
                 y,
                 sequence_lengths,
-                (self.direction, self.num_directions),
-                self.sizes,
+                seq,
+                (batch, hidden),
+                self.num_directions,
             );
         }
         Ok(())
     }
 
-    /// The groups of `per_group` rows: each takes its rows of `iofc`, of `out` (`max_len` steps), of the cells and
-    /// hidden states and of `Y_c` and `Y_h`, written in place.
+    /// The groups of `per_group` rows: each takes its rows of `iofc`, of `out` (`max_len` steps `out_ld` apart), of
+    /// the cells and hidden states and of `Y_c` and `Y_h`, written in place.
     fn groups<'g>(
         &self,
         iofc: &'g mut [f32],
-        out: Option<&'g mut [f32]>,
+        (out, out_ld): (Option<&'g mut [f32]>, usize),
         (cells, prev_h): (&'g mut [f32], &'g mut [f32]),
         (final_cell, final_hidden): (&'g mut [f32], &'g mut [f32]),
         max_len: usize,
@@ -295,21 +301,21 @@ impl UniDirectionalLstm<'_> {
         let h4 = 4 * hidden;
         let firsts: Vec<usize> = (0..batch).step_by(per_group).collect();
         let rows = |first: usize| per_group.min(batch - first);
-        let regions = |width: usize| -> Vec<Region> {
+        let regions = |width: usize, ld: usize| -> Vec<Region> {
             firsts
                 .iter()
                 .map(|&first| Region {
                     offset: first * width,
                     rows: max_len,
                     cols: rows(first) * width,
-                    ld: batch * width,
+                    ld,
                 })
                 .collect()
         };
         let region_error = |e: RegionError| invalid(format!("{e:?}"));
-        let iofc = split_regions(iofc, &regions(h4)).map_err(region_error)?;
+        let iofc = split_regions(iofc, &regions(h4, batch * h4)).map_err(region_error)?;
         let mut outs: Vec<Option<StridedMut<'g, f32>>> = match out {
-            Some(out) => split_regions(out, &regions(hidden))
+            Some(out) => split_regions(out, &regions(hidden, out_ld))
                 .map_err(region_error)?
                 .into_iter()
                 .map(Some)
@@ -560,10 +566,15 @@ impl LstmBase {
         let slice = data_of;
         let x_data = x.as_slice::<f32>()?;
         let (b_data, p_data, h0, c0) = (slice(b)?, slice(p)?, slice(initial_h)?, slice(initial_c)?);
-        let mut y = vec![0.0f32; if produce_y { sizes.seq * nd * frame } else { 0 }];
         let mut y_h = vec![0.0f32; nd * frame];
         let mut y_c = vec![0.0f32; nd * frame];
         let h = sizes.hidden;
+        let parallel = ctx.parallel();
+        // `Y` is written in place, as the original's directions write into its span (`lstm_base.cc:104-167`).
+        let mut y = match ctx.output(0, shape_of(&y_dims)?)? {
+            Some(t) if produce_y => Some(t.as_mut_slice::<f32>()?),
+            _ => None,
+        };
         for d in 0..nd {
             let direction = match self.direction {
                 Direction::Bidirectional if d == 0 => Direction::Forward,
@@ -586,18 +597,16 @@ impl LstmBase {
                 h: GateActivation::new(&self.activations[3 * d + 2])?,
                 kernel: self.kernel,
             };
-            let outputs = if produce_y { Some(&mut y[d * frame..]) } else { None };
+            let outputs = y.as_deref_mut().map(|y| &mut y[d * frame..]);
             let last = FinalStates {
                 hidden: &mut y_h[d * frame..(d + 1) * frame],
                 cell: &mut y_c[d * frame..(d + 1) * frame],
             };
-            lstm.compute(ctx.parallel(), x_data, lens, weights(d), outputs, last)?;
+            lstm.compute(parallel, x_data, lens, weights(d), outputs, last)?;
         }
-        for (index, produced, data, dims) in [
-            (0, produce_y, &y, &y_dims[..]),
-            (1, produce_y_h, &y_h, &state_dims[..]),
-            (2, produce_y_c, &y_c, &state_dims[..]),
-        ] {
+        for (index, produced, data, dims) in
+            [(1, produce_y_h, &y_h, &state_dims[..]), (2, produce_y_c, &y_c, &state_dims[..])]
+        {
             if produced && let Some(t) = ctx.output(index, shape_of(dims)?)? {
                 t.as_mut_slice::<f32>()?.copy_from_slice(data);
             }
