@@ -12,12 +12,13 @@ mod double_qdq;
 mod ensure_unique_dq;
 mod final_cleanup;
 mod matmul_fusion;
+mod propagation;
 mod quant_fusion;
 mod where_dummy_dq;
 
 use super::{
     ClipQuantFusion, DoubleQdqPairsRemover, EnsureUniqueDqForNodeUnit, QdqFinalCleanup,
-    ReluQuantFusion, WhereDummyDq,
+    QdqPropagationTransformer, ReluQuantFusion, WhereDummyDq,
 };
 use crate::model::check::{GraphLimits, check_model};
 use crate::model::{AttrValue, Graph, Model, Opset, Weight};
@@ -241,6 +242,58 @@ pub(super) fn load_graph_without_unused_opsets(
     (model.graph, loaded.weights)
 }
 
+/// The order the original's graph viewer gives the nodes: a walk back from the nodes no node reads, the last of them
+/// first, the inputs of a node by index (`graph_viewer.cc`, `Graph::ReverseDFSFrom`).
+pub(super) fn viewer_order(g: &Graph) -> Vec<usize> {
+    let editor = crate::optimize::graph_edit::Editor::new(g.clone());
+    let count = g.nodes.len();
+    let inputs: Vec<std::collections::BTreeSet<usize>> =
+        (0..count).map(|n| editor.input_edges(n).iter().map(|e| e.src).collect()).collect();
+    let mut has_consumer = vec![false; count];
+    for &p in inputs.iter().flatten() {
+        has_consumer[p] = true;
+    }
+    let mut stack: Vec<(usize, bool)> =
+        (0..count).filter(|&n| !has_consumer[n]).map(|n| (n, false)).collect();
+    let mut visited = vec![false; count];
+    let mut order = Vec::with_capacity(count);
+    while let Some((n, leave)) = stack.pop() {
+        if leave {
+            order.push(n);
+            continue;
+        }
+        if visited[n] {
+            continue;
+        }
+        visited[n] = true;
+        stack.push((n, true));
+        stack.extend(inputs[n].iter().filter(|&&p| !visited[p]).map(|&p| (p, false)));
+    }
+    order
+}
+
+/// The graph with its nodes in the order the original writes them to a model file, the order of its graph viewer: its
+/// tester writes the graph it builds to a file and its session loads that file.
+pub(super) fn as_written(mut g: Graph) -> Graph {
+    let order = viewer_order(&g);
+    let mut nodes: Vec<Option<crate::model::Node>> = g.nodes.drain(..).map(Some).collect();
+    g.nodes = order.into_iter().filter_map(|i| nodes[i].take()).collect();
+    g
+}
+
+/// The operators of the graph in the order of the original's graph viewer, those of a domain other than the standard
+/// one with the domain in front, as the original's `GetNodeOpTypesInTopologicalOrder` with domains.
+pub(super) fn op_types_in_order(g: &Graph) -> Vec<String> {
+    viewer_order(g)
+        .into_iter()
+        .map(|i| {
+            let n = &g.nodes[i];
+            let domain = crate::onnx::normalize_domain(&n.domain);
+            if domain.is_empty() { n.op_type.clone() } else { format!("{domain}.{}", n.op_type) }
+        })
+        .collect()
+}
+
 /// How many nodes of an operator of a domain the graph has, those of its subgraphs included.
 pub(super) fn count_in(graph: &Graph, domain: &str, op: &str) -> usize {
     let domain = crate::onnx::normalize_domain(domain);
@@ -306,12 +359,17 @@ pub(super) fn level1(
     let unique = EnsureUniqueDqForNodeUnit;
     let double = DoubleQdqPairsRemover;
     let where_dummy = WhereDummyDq;
+    let propagation = QdqPropagationTransformer;
     if !options.disable_quant_qdq {
         run(&[&unique], graph, weights);
     }
     let mut transformers: Vec<&dyn GraphTransformer> = vec![&double];
     if !options.disable_quant_qdq {
-        transformers.extend([&unique as &dyn GraphTransformer, &where_dummy]);
+        transformers.extend([
+            &propagation as &dyn GraphTransformer,
+            &unique as &dyn GraphTransformer,
+            &where_dummy,
+        ]);
     }
     run(&transformers, graph, weights);
     if !extra.is_empty() {
