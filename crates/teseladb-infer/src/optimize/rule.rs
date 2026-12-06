@@ -80,6 +80,11 @@ pub trait GraphTransformer {
     /// The name of the transformer.
     fn name(&self) -> &str;
 
+    /// Whether a manager runs it on the first step of a level only, as the original's `ShouldOnlyApplyOnce`.
+    fn should_only_apply_once(&self) -> bool {
+        false
+    }
+
     /// Rewrites `graph`, a main graph at `level` 0 and a subgraph deeper; whether it changed it.
     ///
     /// # Errors
@@ -115,7 +120,7 @@ pub fn apply_transformer(
 }
 
 /// Runs the transformers in order, again and again up to `steps` times while one of them changes the graph, as the
-/// original's transformer manager; whether any changed it.
+/// original's transformer manager: one that should apply once runs on the first step only. Whether any changed it.
 ///
 /// # Errors
 ///
@@ -127,9 +132,12 @@ pub fn apply_transformers(
     steps: usize,
 ) -> Result<bool, OptimizeError> {
     let mut any = false;
-    for _ in 0..steps {
+    for step in 0..steps {
         let mut changed = false;
         for t in transformers {
+            if step > 0 && t.should_only_apply_once() {
+                continue;
+            }
             changed |= apply_transformer(*t, graph, weights)?;
         }
         any |= changed;

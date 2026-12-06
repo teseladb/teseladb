@@ -5,16 +5,20 @@
 //! - [`selector_action`], selectors of groups of nodes and the actions that rewrite them.
 //! - [`node_unit`], a node or a group of a node with its quantize and dequantize nodes, seen as one operation.
 //! - [`qdq`], the optimizers of quantization.
+//! - [`pipeline`], the levels of optimizers in the original's order and the manager that runs them.
 
 pub mod basic;
 pub mod extended;
 pub mod graph_edit;
 pub mod node_unit;
+pub mod pipeline;
 pub mod qdq;
 pub mod rule;
 pub mod selector_action;
 pub mod transpose;
 
+#[cfg(test)]
+mod pipeline_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 

@@ -65,8 +65,14 @@ fn standard_opset(graph: &Editor) -> Option<i64> {
 }
 
 impl GraphTransformer for TransposeOptimizer {
+    /// The original's name: that of the instance of a device ends in the device's name.
     fn name(&self) -> &str {
-        "TransposeOptimizer"
+        if self.cpu { "TransposeOptimizer_CPUExecutionProvider" } else { "TransposeOptimizer" }
+    }
+
+    /// The original runs it once a level: its second pass would undo what the first did on some graphs.
+    fn should_only_apply_once(&self) -> bool {
+        true
     }
 
     fn apply_impl(

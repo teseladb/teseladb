@@ -155,6 +155,8 @@ crates/teseladb-infer/src/optimize/extended/tests/skip_layer_norm.rs
 crates/teseladb-infer/src/optimize/extended/utils.rs
 crates/teseladb-infer/src/optimize/graph_edit.rs
 crates/teseladb-infer/src/optimize/node_unit.rs
+crates/teseladb-infer/src/optimize/pipeline.rs
+crates/teseladb-infer/src/optimize/pipeline_tests.rs
 crates/teseladb-infer/src/optimize/qdq/actions.rs
 crates/teseladb-infer/src/optimize/qdq/double_qdq.rs
 crates/teseladb-infer/src/optimize/qdq/ensure_unique_dq.rs

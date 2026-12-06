@@ -30,4 +30,4 @@ mod pad_fusion_tests;
 #[cfg(test)]
 mod reshape_fusion_tests;
 #[cfg(test)]
-mod test_kernels;
+pub(crate) mod test_kernels;
