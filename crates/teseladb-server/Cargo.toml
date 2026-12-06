@@ -126,6 +126,10 @@ name = "embed_encoder_index"
 harness = false
 
 [[test]]
+name = "embed_sparse"
+harness = false
+
+[[test]]
 name = "embed_remote"
 harness = false
 
