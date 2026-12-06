@@ -295,6 +295,31 @@ fn data_size_large_dims_without_their_data_rejected() {
     );
 }
 
+/// The original's `ShapeInferenceDataPropagationTest.RejectsMalformed*`: the axes of an Unsqueeze of 10000 values with
+/// one, the shape of a Reshape of 2 with one, the indices of a Gather of none with two. The original refuses them
+/// before its inference reads them; the reader refuses them when it loads the model.
+#[test]
+fn data_size_malformed_int64_initializers_rejected() {
+    for (name, dims, values, expected) in [
+        ("axes", &[10_000i64][..], &[0i64][..], 10_000),
+        ("shape", &[2][..], &[6][..], 2),
+        ("indices", &[][..], &[0, 1][..], 1),
+    ] {
+        let file = tensor_with(name, INT64, dims, |t| {
+            t.packed_ints(7, values);
+        });
+        assert_eq!(
+            read_initializer(&file, &NoExternalFiles),
+            Err(OnnxError::TensorDataMismatch {
+                tensor: name.into(),
+                expected,
+                actual: values.len()
+            }),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn data_size_embedded_tensor_over_2_gib_rejected() {
     let file = tensor_with("too_large", FLOAT, &[536_870_913], |_| {});
