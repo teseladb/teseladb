@@ -465,6 +465,8 @@ dependencies = [
  "teseladb-hash",
  "teseladb-hlc",
  "teseladb-http",
+ "teseladb-infer",
+ "teseladb-infer-ops",
  "teseladb-io",
  "teseladb-json",
  "teseladb-keys",

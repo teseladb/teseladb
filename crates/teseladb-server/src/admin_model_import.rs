@@ -4,16 +4,29 @@
 //! - [`convert_listed`]: `model load <name> --from <dir>` converts the originals of a model of the closed list from a
 //!   folder and checks that the SHA-256 of the result is the one of the list the binary carries ([`CLOSED_LIST`]).
 //!   Nothing is downloaded.
+//! - [`request`] and [`import`]: `model import` and `model load --from-onnx` import a model of the user's own with
+//!   the options of the contract, from its file in the graph format or from its static table in safetensors. The files
+//!   of external data are read only from the model's folder, each by the name the model gives, which the reader checks
+//!   first (no path separator, no `..`).
 //!
 //! Every file is read with [`read_regular`]: a link, a folder or another file that is not regular is refused, and the
 //! file opened is checked to be the one looked at, so a link put in its place between the two is refused too.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use teseladb_embed::import::{ImportOptions, Imported, StaticSources, import_static};
-use teseladb_embed::weights::descriptor::Kind;
+use teseladb_embed::convert::tokenizer::Cap;
+use teseladb_embed::import::{
+    ImportOptions, Imported, Quantize, ScoreActivation, StaticSources, TokenizerConfig,
+    import_onnx, import_static,
+};
+use teseladb_embed::weights::descriptor::{Kind, Pooling};
+use teseladb_infer::onnx::{self, ExternalFiles, ExternalRefusal, Limits};
+use teseladb_names::{MODEL_DEFAULT, MODEL_PREFIX};
+use teseladb_types::ModelKind;
 use teseladb_wire::commands::embedding_models::hex;
 
 /// The table of a static model in its folder.
@@ -147,4 +160,211 @@ pub fn convert_listed(name: &str, dir: &Path, rows: &[ListedRow]) -> Result<Impo
         ));
     }
     Ok(imported)
+}
+
+/// The options of `model import` and `model load --from-onnx` that take a value (`contracts/onnx-import.md`,
+/// «Entradas»), besides `--name` and `--out` of the other subcommands.
+pub const VALUE_OPTIONS: [&str; 16] = [
+    FROM_ONNX,
+    FROM_SAFETENSORS,
+    "tokenizer",
+    "license",
+    "kind",
+    "pooling",
+    "query-prefix",
+    "document-prefix",
+    "max-tokens",
+    "matryoshka-dimensions",
+    "input-ids",
+    "attention-mask",
+    "token-type-ids",
+    "output",
+    "score-activation",
+    "quantize",
+];
+/// `--from-onnx <file>`.
+pub const FROM_ONNX: &str = "from-onnx";
+/// `--from-safetensors <dir>`.
+pub const FROM_SAFETENSORS: &str = "from-safetensors";
+/// `--normalize`, which takes no value: the output is normalized.
+pub const NORMALIZE: &str = "normalize";
+
+/// The names of `--pooling`.
+pub const POOLINGS: [(&str, Pooling); 4] = [
+    ("none", Pooling::None),
+    ("mean", Pooling::Mean),
+    ("first", Pooling::First),
+    ("last", Pooling::Last),
+];
+/// The names of `--quantize`.
+pub const QUANTIZATIONS: [(&str, Quantize); 2] =
+    [("none", Quantize::None), ("dynamic", Quantize::Dynamic)];
+/// The kinds of `--kind`, by the catalog's names.
+const KINDS: [(ModelKind, Kind); 3] = [
+    (ModelKind::Embedding, Kind::Embedding),
+    (ModelKind::CrossEncoder, Kind::CrossEncoder),
+    (ModelKind::Sparse, Kind::Sparse),
+];
+/// The activations of `--score-activation`.
+const ACTIVATIONS: [ScoreActivation; 2] = [ScoreActivation::Identity, ScoreActivation::Sigmoid];
+
+/// What a model is imported from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportSource {
+    /// `--from-onnx <file>`: a model of level 2.
+    Onnx(PathBuf),
+    /// `--from-safetensors <dir>`: a static model.
+    Safetensors(PathBuf),
+}
+
+/// An import with its options.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportRequest {
+    /// Its originals.
+    pub source: ImportSource,
+    /// `--tokenizer`: the `tokenizer.json`; by default the one of the model's folder.
+    pub tokenizer: Option<PathBuf>,
+    /// What the originals do not say.
+    pub options: ImportOptions,
+}
+
+fn named<T: Copy>(option: &str, value: &str, table: &[(&str, T)]) -> Result<T, String> {
+    table.iter().find(|(n, _)| *n == value).map(|(_, v)| *v).ok_or_else(|| {
+        let names: Vec<&str> = table.iter().map(|(n, _)| *n).collect();
+        format!("--{option}: {}, not {value}", names.join(", "))
+    })
+}
+
+fn number(option: &str, value: &str) -> Result<u32, String> {
+    value.parse().map_err(|_| format!("--{option}: not a whole number: {value}"))
+}
+
+/// The import the options `opts` of the command line ask for.
+///
+/// # Errors
+///
+/// A missing source, name or licence, a name with the prefix `teseladb/` or not `<organization>/<name>`, and a value
+/// an option does not take.
+pub fn request(opts: &[(String, String)]) -> Result<ImportRequest, String> {
+    let one = |n: &str| opts.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+    let source = match (one(FROM_ONNX), one(FROM_SAFETENSORS)) {
+        (Some(f), None) => ImportSource::Onnx(PathBuf::from(f)),
+        (None, Some(d)) => ImportSource::Safetensors(PathBuf::from(d)),
+        _ => {
+            return Err(format!(
+                "the import takes --{FROM_ONNX} <file> or --{FROM_SAFETENSORS} <dir>"
+            ));
+        }
+    };
+    let name = one("name").ok_or("the import needs --name <organization>/<name>")?;
+    if name.starts_with(MODEL_PREFIX) || name == MODEL_DEFAULT {
+        return Err(format!(
+            "the prefix {MODEL_PREFIX} is the closed list's: name a model of your own otherwise"
+        ));
+    }
+    let mut parts = name.split('/');
+    if !matches!((parts.next(), parts.next(), parts.next()), (Some(o), Some(n), None) if !o.is_empty() && !n.is_empty())
+    {
+        return Err(format!("a model of your own is named <organization>/<name>, not {name}"));
+    }
+    let license =
+        one("license").filter(|l| !l.is_empty()).ok_or("the import needs --license <licence>")?;
+    let kinds: Vec<(&str, Kind)> = KINDS.iter().map(|(m, k)| (m.name(), *k)).collect();
+    let kind = one("kind").map_or(Ok(Kind::Embedding), |k| named("kind", k, &kinds))?;
+    let mut o = ImportOptions::new(name, license, kind);
+    if let Some(p) = one("pooling") {
+        o.pooling = named("pooling", p, &POOLINGS)?;
+    }
+    o.normalize = opts.iter().any(|(k, _)| k == NORMALIZE);
+    o.query_prefix = one("query-prefix").unwrap_or_default().to_owned();
+    o.document_prefix = one("document-prefix").unwrap_or_default().to_owned();
+    if let Some(m) = one("max-tokens") {
+        o.max_tokens = number("max-tokens", m)?;
+    }
+    if let Some(list) = one("matryoshka-dimensions") {
+        o.matryoshka_dimensions = list
+            .split(',')
+            .map(|d| number("matryoshka-dimensions", d.trim()))
+            .collect::<Result<_, _>>()?;
+    }
+    if let Some(v) = one("input-ids") {
+        v.clone_into(&mut o.input_ids);
+    }
+    if let Some(v) = one("attention-mask") {
+        v.clone_into(&mut o.attention_mask);
+    }
+    o.token_type_ids = one("token-type-ids").map(str::to_owned);
+    o.output = one("output").map(str::to_owned);
+    if let Some(a) = one("score-activation") {
+        let names: Vec<(&str, ScoreActivation)> =
+            ACTIVATIONS.iter().map(|a| (a.name(), *a)).collect();
+        o.score_activation = named("score-activation", a, &names)?;
+    }
+    if let Some(q) = one("quantize") {
+        o.quantize = named("quantize", q, &QUANTIZATIONS)?;
+    }
+    Ok(ImportRequest { source, tokenizer: one("tokenizer").map(PathBuf::from), options: o })
+}
+
+/// The files of external data of a model: read once each from its folder, by [`read_regular`].
+struct Externals<'m> {
+    files: &'m BTreeMap<String, Vec<u8>>,
+    /// The first name asked that is not read yet.
+    asked: RefCell<Option<String>>,
+}
+
+impl<'m> ExternalFiles<'m> for Externals<'m> {
+    fn file(&self, name: &str) -> Result<&'m [u8], ExternalRefusal> {
+        if let Some(bytes) = self.files.get(name) {
+            return Ok(bytes);
+        }
+        self.asked.borrow_mut().get_or_insert_with(|| name.to_owned());
+        Err(ExternalRefusal::Missing)
+    }
+}
+
+/// The files of external data the model `bytes` names, read from the folder `dir`: the reader is run until it asks
+/// for no file that is not read yet, one more file each time. The reader checks each name (no path separator, no
+/// `..`) before it asks.
+fn external_files(bytes: &[u8], dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut files = BTreeMap::new();
+    loop {
+        let asked = {
+            let view = Externals { files: &files, asked: RefCell::new(None) };
+            let read = onnx::read_model(bytes, &Limits::default(), &view);
+            match (read, view.asked.into_inner()) {
+                (Err(_), Some(name)) => name,
+                _ => return Ok(files),
+            }
+        };
+        let data = read_regular(&dir.join(&asked))
+            .map_err(|e| format!("the file of external data {asked} is refused: {e}"))?;
+        files.insert(asked, data);
+    }
+}
+
+/// Imports the model of `req` on this machine.
+///
+/// # Errors
+///
+/// A file that is not read, or the importer's refusal with what it names.
+pub fn import(req: &ImportRequest) -> Result<Imported, String> {
+    let file = match &req.source {
+        ImportSource::Safetensors(dir) => {
+            return import_static_dir(dir, req.tokenizer.as_deref(), &req.options);
+        }
+        ImportSource::Onnx(file) => file,
+    };
+    let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let bytes = read_regular(file)?;
+    let tokenizer_path = req.tokenizer.clone().unwrap_or_else(|| dir.join(TOKENIZER_JSON));
+    let json = read_regular(&tokenizer_path)?;
+    let tokenizer = TokenizerConfig::from_json(&json, Cap::None)
+        .map_err(|e| format!("{}: {e}", tokenizer_path.display()))?;
+    let files = external_files(&bytes, dir)?;
+    let view = Externals { files: &files, asked: RefCell::new(None) };
+    let registry = teseladb_infer_ops::cpu_kernels()
+        .map_err(|e| format!("the kernels of the binary: {e:?}"))?;
+    import_onnx(&bytes, &view, &tokenizer, &req.options, &registry)
+        .map_err(|e| format!("the import of {} is refused: {e}", file.display()))
 }

@@ -3,6 +3,11 @@
 //! binary's exit codes.
 #![cfg(target_os = "linux")]
 
+/// The writer of the graph format of the importer's tests, shared with them.
+#[path = "../../teseladb-embed/src/import/tests/onnx.rs"]
+#[allow(dead_code)]
+mod onnx;
+
 use std::path::PathBuf;
 use std::process::Command as Process;
 use teseladb_io::engine::DirectIo;
@@ -989,5 +994,204 @@ fn the_provider_subcommands_set_show_and_clear_without_keys_on_the_line() {
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("nobody"), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
+    node.stop();
+}
+
+/// A model of level 2 in the graph format: the rows of its table, `[ORIGINAL_ROWS, 4]`, masked by the attention mask
+/// and multiplied by a square weight; the table goes in a file of external data at `location` when one is given.
+fn onnx_model(location: Option<&str>) -> (Vec<u8>, Vec<u8>) {
+    use onnx::{D, FLOAT, INT64, attr_int, external_tensor, floats, ints, node, value};
+    let rows = ORIGINAL_ROWS as i64;
+    let table: Vec<f32> = (0..rows * 4).map(|i| ((i % 17) as f32 - 8.0) / 16.0).collect();
+    let raw: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let square: Vec<f32> = (0..16).map(|i| (i % 5) as f32 / 4.0 - 0.5).collect();
+    let table = match location {
+        Some(at) => {
+            let length = raw.len().to_string();
+            external_tensor("table", FLOAT, &[rows, 4], &[("location", at), ("length", &length)])
+        }
+        None => floats("table", &[rows, 4], &table),
+    };
+    let tokens = |name: &str| value(name, INT64, &[D::P("batch"), D::P("tokens")]);
+    let graph = onnx::Graph {
+        nodes: vec![
+            node("Gather", "", "gather", &["table", "input_ids"], &["rows"], &[]),
+            node("Cast", "", "cast", &["attention_mask"], &["maskf"], &[attr_int("to", FLOAT)]),
+            node("Unsqueeze", "", "unsqueeze", &["maskf", "axes"], &["mask3"], &[]),
+            node("Mul", "", "mul", &["rows", "mask3"], &["masked"], &[]),
+            node("MatMul", "", "mm", &["masked", "square"], &["last_hidden_state"], &[]),
+        ],
+        initializers: vec![table, ints("axes", &[1], &[-1]), floats("square", &[4, 4], &square)],
+        inputs: vec![tokens("input_ids"), tokens("attention_mask")],
+        outputs: vec![value("last_hidden_state", FLOAT, &[D::P("batch"), D::P("tokens"), D::V(4)])],
+    };
+    (onnx::model(&[("", 17)], &graph, &[]), raw)
+}
+
+/// 026 T302 (FR-089, FR-090, FR-101): `model import` imports off the node, from the graph format or from safetensors,
+/// with each option of `contracts/onnx-import.md`; the files of external data are read only from the model's folder
+/// and no link is followed; a name of the closed list's prefix is refused; `model load --from-onnx` imports and sends.
+#[test]
+fn the_model_import_writes_the_model_file_off_the_node() {
+    use std::net::SocketAddr;
+    use teseladb_embed::executor::{GRAPH_NAME, PARAM_MEMORY_BYTES};
+    use teseladb_embed::weights::descriptor::{Kind, Level, ParamValue, Pooling};
+    use teseladb_embed::weights::model_file::ModelFile;
+    use teseladb_server::admin_model_import::{MODEL_SAFETENSORS, TOKENIZER_JSON};
+    use teseladb_server::node::{Node, NodeConfig};
+    let cfg = NodeConfig {
+        cores: Some(1),
+        admin_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        ..NodeConfig::default()
+    };
+    let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(std::time::Duration::from_secs(30)));
+    let at = node.admin_addr().unwrap().to_string();
+    let dir = fresh_dir("import");
+    let (model, table) = onnx_model(Some("weights.bin"));
+    std::fs::write(dir.join("model.onnx"), &model).unwrap();
+    std::fs::write(dir.join("weights.bin"), &table).unwrap();
+    std::fs::write(dir.join(TOKENIZER_JSON), ORIGINAL_TOKENIZER).unwrap();
+    let onnx = dir.join("model.onnx");
+    let onnx = onnx.to_str().unwrap();
+    let out = dir.join("acme-enc.tmodel");
+    let out = out.to_str().unwrap();
+    let options = [
+        "--name",
+        "acme/enc",
+        "--license",
+        "LicenseRef-Acme",
+        "--pooling",
+        "mean",
+        "--normalize",
+        "--query-prefix",
+        "q: ",
+        "--document-prefix",
+        "d: ",
+        "--max-tokens",
+        "128",
+        "--matryoshka-dimensions",
+        "2",
+        "--input-ids",
+        "input_ids",
+        "--attention-mask",
+        "attention_mask",
+        "--output",
+        "last_hidden_state",
+        "--quantize",
+        "none",
+    ];
+    let import: Vec<&str> =
+        ["model", "import", "--from-onnx", onnx, "--out", out].into_iter().chain(options).collect();
+    let said = admin_ok(&at, &import);
+    let file = std::fs::read(out).unwrap();
+    let parsed = ModelFile::parse(&file).unwrap();
+    let d = parsed.descriptor();
+    assert_eq!(
+        (d.name, d.license, d.executor, d.level),
+        ("acme/enc", "LicenseRef-Acme", GRAPH_NAME, Level::Encoder)
+    );
+    assert_eq!(
+        (d.kind, d.pooling, d.normalize, d.max_tokens),
+        (Kind::Embedding, Pooling::Mean, true, 128)
+    );
+    assert_eq!((d.query_prefix, d.document_prefix, d.dimensions), ("q: ", "d: ", 4));
+    assert_eq!(d.matryoshka_dimensions, [2]);
+    let memory = d.parameter(PARAM_MEMORY_BYTES).and_then(ParamValue::as_uint).unwrap();
+    let hex: String = parsed.digest().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(said, format!("sha256\t{hex}\nmemoryBytes\t{memory}\n"));
+    // The same originals and options give the same file.
+    std::fs::remove_file(out).unwrap();
+    admin_ok(&at, &import);
+    assert_eq!(std::fs::read(out).unwrap(), file);
+    let json = admin_ok(&at, &[&import[..], &["--format", "json"]].concat());
+    assert!(json.contains(&hex) && json.contains("memoryBytes"), "{json}");
+    // A name of the closed list's prefix, a value an option does not take and a missing licence: usage errors.
+    let with = |name: &str, value: &str| -> Vec<String> {
+        let mut args: Vec<String> = import.iter().map(|s| (*s).to_owned()).collect();
+        let at = args.iter().position(|a| a == name).unwrap();
+        args[at + 1] = value.to_owned();
+        args
+    };
+    for (option, value, words) in [
+        ("--name", "teseladb/mine", "teseladb/"),
+        ("--name", "mine", "<organization>/<name>"),
+        ("--quantize", "static", "dynamic"),
+        ("--pooling", "max", "mean"),
+        ("--max-tokens", "many", "many"),
+    ] {
+        let args = with(option, value);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (code, _, err) = admin(&at, &args);
+        assert_eq!(code, 2, "{option} {value}: {err}");
+        assert!(err.contains(words), "{option} {value}: {err}");
+    }
+    // The file of external data is a link: not followed, refused with its name.
+    let linked = fresh_dir("import-link");
+    std::fs::write(linked.join("model.onnx"), &model).unwrap();
+    std::fs::write(linked.join(TOKENIZER_JSON), ORIGINAL_TOKENIZER).unwrap();
+    std::os::unix::fs::symlink(dir.join("weights.bin"), linked.join("weights.bin")).unwrap();
+    let linked_onnx = linked.join("model.onnx");
+    let args: Vec<&str> =
+        ["model", "import", "--from-onnx", linked_onnx.to_str().unwrap(), "--out", out]
+            .into_iter()
+            .chain(options)
+            .collect();
+    let (code, _, err) = admin(&at, &args);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("weights.bin") && err.contains("not a regular file"), "{err}");
+    // A location outside the folder is refused by its name before any file is opened.
+    let (outside, _) = onnx_model(Some("../weights.bin"));
+    std::fs::write(linked.join("model.onnx"), &outside).unwrap();
+    let (code, _, err) = admin(&at, &args);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("../weights.bin"), "{err}");
+    // The model file itself as a link.
+    std::fs::remove_file(linked.join("model.onnx")).unwrap();
+    std::os::unix::fs::symlink(dir.join("model.onnx"), linked.join("model.onnx")).unwrap();
+    let (code, _, err) = admin(&at, &args);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("not a regular file"), "{err}");
+    let _ = std::fs::remove_dir_all(&linked);
+    // A static model from safetensors.
+    let statics = fresh_dir("import-static");
+    std::fs::write(statics.join(MODEL_SAFETENSORS), original_table()).unwrap();
+    std::fs::write(statics.join(TOKENIZER_JSON), ORIGINAL_TOKENIZER).unwrap();
+    let static_out = statics.join("static.tmodel");
+    let args = [
+        "model",
+        "import",
+        "--from-safetensors",
+        statics.to_str().unwrap(),
+        "--name",
+        "acme/static",
+        "--license",
+        "MIT",
+        "--out",
+        static_out.to_str().unwrap(),
+    ];
+    admin_ok(&at, &args);
+    let file = std::fs::read(&static_out).unwrap();
+    let parsed = ModelFile::parse(&file).unwrap();
+    assert_eq!(
+        (parsed.descriptor().name, parsed.descriptor().level),
+        ("acme/static", Level::Static)
+    );
+    let _ = std::fs::remove_dir_all(&statics);
+    // `load --from-onnx` imports and sends in one step: the model enters the catalog as one of the user's (the licence
+    // of the user's own is the case of `embed_models.rs`).
+    let mut options = options;
+    options[3] = "MIT";
+    let load: Vec<&str> =
+        ["model", "load", "--from-onnx", onnx].into_iter().chain(options).collect();
+    assert_eq!(admin_ok(&at, &load), "model acme/enc REGISTERING\n");
+    let list = admin_ok(&at, &["model", "list"]);
+    let line =
+        list.lines().find(|l| l.starts_with("acme/enc\t")).unwrap_or_else(|| panic!("{list}"));
+    assert!(
+        line.contains("\tcustom\t") && line.contains(&format!("memoryBytes={memory}")),
+        "{line}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
     node.stop();
 }
