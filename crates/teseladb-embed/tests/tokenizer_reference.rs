@@ -340,3 +340,77 @@ fn graph_unigram_multilingual_cuts_each_word_from_zero() {
     let got = graph::encode_all(graph::RECORDS[4], &["i badan---------------"]);
     assert_eq!(got, [(vec![0, 17, 4407, 106115, 9, 195626, 2], false)]);
 }
+
+/// The six English corpus passages the full differential found to differ with the multilingual Unigram tokenizer
+/// before each word was cut from score 0, with the reference's ids.
+const UNIGRAM_WORDS_APART_PASSAGES: [(&str, &[u32]); 6] = [
+    (
+        "37. Jalta hai badan---------------------Razia Sultan",
+        &[0, 4669, 5, 823, 8090, 1337, 4407, 106115, 9, 103428, 12248, 5320, 26672, 2],
+    ),
+    (
+        r#"Local phone numbers in Brazil observe an eight-digit pattern ("nnnn-nnnn") for landlines and nine digits ("nnnnn-nnnn") for mobile phones. Mobile numbers share the same geographic area codes as landlines, but the first digit differentiates them. Landline numbers start with digits "2" through "5". Initial digits "6" through "9" are reserved for mobile numbers, but as of 2017 all mobile numbers in Brazil start with the digit "9". (There is an exception for some iDEN mobile lines operated by Nextel, which are eight digits long and start with "7".)"#,
+        &[
+            0, 24172, 24089, 101935, 23, 30089, 139999, 142, 136659, 9, 4803, 217, 103510, 24073,
+            10713, 10713, 9, 10713, 10713, 18939, 100, 3551, 59801, 136, 300, 86, 153939, 7, 24073,
+            10713, 19, 10713, 9, 10713, 10713, 18939, 100, 14288, 24089, 7, 5, 19745, 101935,
+            12008, 70, 5701, 20787, 48461, 16128, 18151, 7, 237, 3551, 59801, 4, 1284, 70, 5117,
+            153939, 99710, 63614, 2856, 5, 6557, 2256, 101935, 4034, 678, 153939, 7, 44, 304, 58,
+            8305, 44, 758, 740, 360, 1890, 289, 153939, 7, 44, 910, 58, 8305, 44, 1126, 58, 621,
+            70488, 100, 14288, 101935, 4, 1284, 237, 111, 505, 756, 14288, 101935, 23, 30089, 4034,
+            678, 70, 153939, 44, 1126, 740, 15, 116959, 83, 142, 131527, 100, 3060, 17, 45854,
+            14288, 124519, 160404, 71, 390, 4997, 583, 4, 3129, 621, 136659, 153939, 7, 4989, 136,
+            4034, 678, 44, 966, 740, 16, 2,
+        ],
+    ),
+    (
+        r#"Noah at one time belonged to the group Tickle Tune Typhoon, and wrote the lyrics for some of their songs, including their theme. He later left the group to become a solo artist. In 1985, he released a movie entitled "In Search of the Wow Wow Wibble Woggle Wazzie Woodle Woo" ("WWWWWWW"), which was released throughout the U.S. The soundtrack to the video was a previous album by the same name. In 1990, Noah wrote and performed in the independent film "Daredreamer"."#,
+        &[
+            0, 438, 1366, 99, 1632, 1733, 186, 10617, 297, 47, 70, 21115, 133552, 8828, 1371, 86,
+            33417, 497, 191, 4, 136, 54397, 70, 68944, 100, 3060, 111, 2363, 52336, 4, 26719, 2363,
+            73986, 5, 1529, 14432, 25737, 70, 21115, 47, 24209, 10, 2639, 22104, 5, 360, 20231, 4,
+            764, 121447, 10, 14277, 233234, 44, 4153, 33086, 111, 70, 53505, 53505, 5140, 73163,
+            13787, 129384, 198550, 5556, 39076, 133, 89568, 58, 24073, 95162, 95162, 1456, 95162,
+            74054, 3129, 509, 121447, 87420, 70, 345, 5, 294, 5, 581, 217148, 47, 70, 1202, 509,
+            10, 96362, 7156, 390, 70, 5701, 9351, 5, 360, 11704, 4, 438, 1366, 54397, 136, 51339,
+            297, 23, 70, 41371, 1346, 44, 62051, 297, 1283, 1991, 740, 2,
+        ],
+    ),
+    (
+        r#"Until 2005, some localities still used a seven-digit local number ("nnn-nnnn"). Until the 1990s, there were also certain regions with three-digit area codes and five- ("n-nnnn") or six-digit ("nn-nnnn") phone numbers. Even shorter numbers used to exist in previous decades, especially in small towns and before direct distance dialing became universal."#,
+        &[
+            0, 992, 3675, 73584, 3060, 39861, 2449, 7464, 11814, 10, 59671, 9, 4803, 217, 4000,
+            14012, 24073, 10713, 19, 9, 10713, 10713, 51029, 992, 3675, 70, 11704, 7, 4, 2685,
+            3542, 2843, 24233, 10776, 7, 678, 17262, 9, 4803, 217, 16128, 18151, 7, 136, 43606, 9,
+            24073, 19, 9, 10713, 10713, 18939, 707, 37195, 9, 4803, 217, 24073, 10713, 9, 10713,
+            10713, 18939, 24089, 101935, 5, 31267, 16610, 56, 101935, 11814, 47, 32316, 23, 96362,
+            8, 23662, 7, 4, 41866, 23, 19336, 59444, 7, 136, 8108, 8951, 62488, 879, 2069, 100512,
+            32813, 5, 2,
+        ],
+    ),
+    (
+        r#"Motorcycles are numbered in the same series as cars, but with the letters and numbers group transposed ("nnn XXX")."#,
+        &[
+            0, 15366, 75457, 7, 621, 14012, 297, 23, 70, 5701, 36549, 237, 2258, 7, 4, 1284, 678,
+            70, 120820, 136, 101935, 21115, 3900, 144429, 24073, 10713, 19, 44585, 51029, 2,
+        ],
+    ),
+    (
+        "In 2013 after the Saradha Group financial scandal it was again bought by Kalom Welfare Association.\nnews editor-----ZAIDUL HAQUE\nSAHITYA EDITOR-------SHAFIQUL ISLAM",
+        &[
+            0, 360, 1210, 7103, 70, 13156, 5236, 10760, 53477, 98881, 442, 509, 13438, 123997, 390,
+            50744, 39, 30982, 44937, 56187, 5, 7123, 30391, 106115, 9, 27008, 7146, 11176, 11666,
+            53966, 170718, 63823, 284, 172864, 24638, 9, 110405, 67619, 22724, 2737, 11176, 129854,
+            2,
+        ],
+    ),
+];
+
+#[test]
+fn graph_unigram_multilingual_gives_the_reference_ids_of_the_six_passages() {
+    let texts: Vec<&str> = UNIGRAM_WORDS_APART_PASSAGES.iter().map(|(t, _)| *t).collect();
+    let got = graph::encode_all(graph::RECORDS[4], &texts);
+    for ((text, want), (ids, cut)) in UNIGRAM_WORDS_APART_PASSAGES.iter().zip(got) {
+        assert_eq!((ids.as_slice(), cut), (*want, false), "{text:?}");
+    }
+}
