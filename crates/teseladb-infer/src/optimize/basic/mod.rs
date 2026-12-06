@@ -2,7 +2,7 @@
 //!
 //! - [`constant_folding`], the folding of nodes whose inputs are constants into weights.
 //! - [`fusion`], the fusions of a few nodes into one: Div and Mul, Not and Where, Relu and Clip, a Gemm and the Sum or
-//!   the Transposes around it.
+//!   the Transposes around it, a Conv and the Add, Mul or BatchNormalization after it.
 //! - [`elimination`], the optimizers that remove nodes that change nothing, and equal weights and subexpressions.
 
 pub mod constant_folding;

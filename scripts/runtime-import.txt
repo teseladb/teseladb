@@ -92,7 +92,11 @@ crates/teseladb-infer/src/optimize/basic/elimination/cse.rs
 crates/teseladb-infer/src/optimize/basic/elimination/remove.rs
 crates/teseladb-infer/src/optimize/basic/elimination/unsqueeze.rs
 crates/teseladb-infer/src/optimize/basic/elimination_tests.rs
+crates/teseladb-infer/src/optimize/basic/fusion/conv_add.rs
+crates/teseladb-infer/src/optimize/basic/fusion/conv_bn.rs
+crates/teseladb-infer/src/optimize/basic/fusion/conv_mul.rs
 crates/teseladb-infer/src/optimize/basic/fusion/div_mul.rs
+crates/teseladb-infer/src/optimize/basic/fusion/float_weight.rs
 crates/teseladb-infer/src/optimize/basic/fusion/gemm_sum.rs
 crates/teseladb-infer/src/optimize/basic/fusion/gemm_transpose.rs
 crates/teseladb-infer/src/optimize/basic/fusion/not_where.rs
