@@ -1056,7 +1056,11 @@ fn fresh(
     let (indexer, definition, view) = definition_of(entry)?;
     let shipped = received.and_then(|r| from_received(r, entry));
     let (indexer, applied) = shipped.unwrap_or((indexer, Hlc { physical: 0, logical: 0 }));
-    let embeds = !indexer.embed_models().is_empty();
+    // The terms of a `search` index's sparse fields come from derived writes; only its dense fields embed here.
+    let embeds = match &indexer {
+        Segments::Search(ix) => ix.has_dense_fields(),
+        Segments::Vector(ix) => !ix.embed_models().is_empty(),
+    };
     Ok(Built {
         collection: coll.id,
         tenant: coll.tenant,
@@ -1078,13 +1082,13 @@ fn fresh(
 }
 
 /// Whether the vectors of `entry` come from derived writes (026 FR-065, FR-084): its models are a provider's, or of
-/// level 2 in the catalog `backend` reads, which only an index pinning a model of the catalog asks for.
+/// level 2 in the catalog `backend` reads, which only an index pinning a model of the catalog asks for; a `search`
+/// index takes the terms of a sparse model of level 2 from them (FR-095).
 fn derives<B: Backend + ?Sized>(backend: &mut B, entry: &SearchIndexEntry) -> bool {
     if entry.derives() {
         return true;
     }
-    let pins_catalog = entry.kind == SearchIndexKind::VectorSearch && !entry.models.is_empty();
-    pins_catalog && backend.embed_models().is_ok_and(|v| entry.derives_in(&v.models))
+    !entry.models.is_empty() && backend.embed_models().is_ok_and(|v| entry.derives_in(&v.models))
 }
 
 /// Records that building `built` failed with `e` when a document cannot be analyzed: the index
@@ -1249,34 +1253,72 @@ fn wait_embedded<B: Backend + ?Sized>(
     built: &mut Built,
     target: Hlc,
 ) -> Result<(), CommandError> {
-    let (Some(index), Segments::Vector(ix)) = (built.derived, &mut built.indexer) else {
-        return Ok(());
-    };
+    let Some(index) = built.derived else { return Ok(()) };
     let mut waited = Ok(());
-    while ix.oldest_waiting().is_some_and(|v| v <= target) {
+    while oldest_waiting(&built.indexer).is_some_and(|v| v <= target) {
         if !backend.pause() {
             waited = Err(CommandError::new(MAX_TIME_MS_EXPIRED, "operation exceeded time limit"));
             break;
         }
-        if let Err(e) = read_derived(backend, index, ix) {
+        if let Err(e) = read_derived_of(backend, index, &mut built.indexer) {
             waited = Err(e);
             break;
         }
     }
     // The lag of a provider's index counts from what it embedded, not from what it applied (026 FR-045): it rises
     // while the provider is down.
-    let waiting = ix.waiting_versions().len() as u64;
+    let waiting = match &built.indexer {
+        Segments::Vector(ix) => ix.waiting_versions().len(),
+        Segments::Search(ix) => ix.waiting_terms().len(),
+    } as u64;
     built.lag_ms = lag_ms(target, embedded_through(built), built.defined_ms);
     built.lag_documents = built.lag_documents.max(waiting);
     waited
 }
 
+/// The oldest version the segments `indexer` wait for the vectors or terms of.
+fn oldest_waiting(indexer: &Segments) -> Option<Hlc> {
+    match indexer {
+        Segments::Vector(ix) => ix.oldest_waiting(),
+        Segments::Search(ix) => ix.oldest_waiting_terms(),
+    }
+}
+
+/// Reads back what the derived writes of index `index` hold for the versions the segments `indexer` wait for: the
+/// vectors of a `vectorSearch` index, the terms of a `search` index's sparse fields (026 FR-095).
+fn read_derived_of<B: Backend + ?Sized>(
+    backend: &mut B,
+    index: u64,
+    indexer: &mut Segments,
+) -> Result<(), CommandError> {
+    match indexer {
+        Segments::Vector(ix) => read_derived(backend, index, ix),
+        Segments::Search(ix) => read_terms(backend, index, ix),
+    }
+}
+
+/// Asks the ranges for the terms of the versions the documents of `ix`, the segments of `search` index `index`, wait
+/// for, and gives them to their fields (026 FR-095).
+fn read_terms<B: Backend + ?Sized>(
+    backend: &mut B,
+    index: u64,
+    ix: &mut Indexer,
+) -> Result<(), CommandError> {
+    let wanted = ix.waiting_terms();
+    if let (Some((first, _)), Some((last, _))) = (wanted.first(), wanted.last()) {
+        let end = [last.as_slice(), &[0]].concat();
+        let got = backend.derived_terms((first, &end), index, &wanted)?;
+        ix.apply_terms(got);
+    }
+    Ok(())
+}
+
 /// The mark the segments of `built` hold every vector up to: below the oldest version a document still waits for
 /// the vectors of, at most the mark they applied (026 FR-043).
 fn embedded_through(built: &Built) -> Hlc {
-    let waiting = match (&built.derived, &built.indexer) {
-        (Some(_), Segments::Vector(ix)) => ix.oldest_waiting(),
-        _ => None,
+    let waiting = match &built.derived {
+        Some(_) => oldest_waiting(&built.indexer),
+        None => None,
     };
     match waiting {
         Some(v) if v <= built.applied => just_below(v),
@@ -1345,6 +1387,17 @@ fn apply_changes<B: Backend + ?Sized>(
         built.applied = resolved;
         return Ok(applied as u64);
     }
+    // The terms of a `search` index's sparse fields come from the ranges' derived writes (026 FR-095): each version
+    // with text in one waits for them by its version; its dense fields embed here as below.
+    let mut pins = std::borrow::Cow::Borrowed(built.pins.as_slice());
+    if let (Some(_), Segments::Search(ix)) = (built.derived, &mut built.indexer) {
+        let zero = Hlc { physical: 0, logical: 0 };
+        for (k, doc) in &newest {
+            ix.note_version(k, marks.get(k).copied().unwrap_or(zero), doc.as_ref());
+        }
+        let sparse = ix.sparse_models();
+        pins = pins.iter().filter(|p| !sparse.contains(&p.name.as_str())).cloned().collect();
+    }
     // Documents the tenant's cap left passages of out wait for room, also when nothing changed (026 FR-071).
     let waiting = if built.embeds { built.indexer.held_documents() } else { 0 };
     if built.embeds && (applied > 0 || waiting > 0) {
@@ -1352,7 +1405,7 @@ fn apply_changes<B: Backend + ?Sized>(
         // with the tables of the models the index pins; nothing goes to the log.
         let indexer = &mut built.indexer;
         let mut batch = Some(newest);
-        let embedded = backend.embed_documents(built.tenant, &built.pins, &mut |embedder| {
+        let embedded = backend.embed_documents(built.tenant, &pins, &mut |embedder| {
             let newest = batch.take().unwrap_or_default();
             match embedder {
                 Some(e) => indexer.apply_with(newest, &mut Embedder(e)),
@@ -1369,6 +1422,9 @@ fn apply_changes<B: Backend + ?Sized>(
         built.pending += usize::try_from(indexed_again).unwrap_or(usize::MAX);
     } else {
         built.indexer.apply(newest)?;
+    }
+    if let (Some(index), Segments::Search(ix)) = (built.derived, &mut built.indexer) {
+        read_terms(backend, index, ix)?;
     }
     built.applied = resolved;
     Ok(applied as u64)
@@ -1899,17 +1955,28 @@ fn embedded_spec<B: Backend + ?Sized>(
     let (raw, pins) = query_side(Some(shared), entry)?;
     let def = search_definition(&raw)?;
     let texts = teseladb_search::query::search::query_texts(&def, spec);
-    if texts.is_empty() {
+    let sparse = teseladb_search::query::search::sparse_queries(&def, spec);
+    if texts.is_empty() && sparse.is_empty() {
         return Ok(None);
     }
     let mut vectors = Vec::with_capacity(texts.len());
     for t in &texts {
         vectors.push(embed_text(backend, &pins, &t.field, &t.text)?.vector);
     }
-    Ok(Some(teseladb_search::query::search::with_query_vectors(&def, spec, &vectors)))
+    let spec = teseladb_search::query::search::with_query_vectors(&def, spec, &vectors);
+    // The text of a `sparse` operator turns into the weights of its tokens here, once, from the model file's table
+    // (026 FR-095): every range scores the same weights.
+    let mut weights = Vec::with_capacity(sparse.len());
+    for q in &sparse {
+        let text = QueryText { text: q.text.clone(), model: None };
+        let ask =
+            QueryToEmbed { tenant: backend.tenant(), pins: &pins, field: &q.field, text: &text };
+        weights.push(backend.sparse_query(&ask)?);
+    }
+    Ok(Some(teseladb_search::query::search::with_query_weights(&def, &spec, &weights)))
 }
 
-/// Whether `doc` has a `vectorSearch` operator with `query`, at any depth.
+/// Whether `doc` has a `vectorSearch` or `sparse` operator with `query`, at any depth.
 fn has_query_text(doc: &Document) -> bool {
     fn in_value(v: &Value) -> bool {
         match v {
@@ -1919,7 +1986,11 @@ fn has_query_text(doc: &Document) -> bool {
         }
     }
     doc.iter().any(|(k, v)| match v {
-        Value::Document(d) if k == "vectorSearch" && d.get("query").is_some() => true,
+        Value::Document(d)
+            if (k == "vectorSearch" || k == "sparse") && d.get("query").is_some() =>
+        {
+            true
+        }
         other => in_value(other),
     })
 }

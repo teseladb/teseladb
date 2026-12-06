@@ -162,6 +162,27 @@ fn an_index_of_level_two_derives_its_vectors_and_one_of_level_one_does_not() {
     assert!(!search.derives_in(&c), "only a vectorSearch index");
 }
 
+/// 026 T345 (FR-065, FR-095): a `search` index takes the terms of its sparse fields from derived writes when it pins a
+/// sparse model of level 2; its other models, of level 1, embed where it indexes. A dense model of level 2 or a lost
+/// pin derives nothing.
+#[test]
+fn a_search_index_of_a_sparse_model_of_level_two_derives_its_terms() {
+    const SPARSE: &str = "acme/sparse";
+    let mut c = catalog();
+    let mut sparse = entry(SPARSE, ModelLevel::Encoder);
+    sparse.kind = ModelKind::Sparse;
+    c.models.insert(ModelKey { name: SPARSE.to_owned(), version: 3 }, sparse);
+    let search =
+        |models: &[&str]| SearchIndexEntry { kind: SearchIndexKind::Search, ..index(models) };
+    assert!(search(&[SPARSE]).derives_in(&c));
+    assert!(search(&[STATIC, SPARSE]).derives_in(&c), "a static model beside it");
+    assert!(!search(&[ENCODER]).derives_in(&c), "a dense model of level 2");
+    assert!(!search(&[STATIC]).derives_in(&c));
+    let mut lost = c.clone();
+    lost.models.retain(|k, _| k.name != SPARSE);
+    assert!(!search(&[SPARSE]).derives_in(&lost));
+}
+
 #[test]
 fn one_pin_the_catalog_no_longer_has_hides_the_embedding_of_the_index() {
     let mut c = catalog();

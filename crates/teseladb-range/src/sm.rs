@@ -29,7 +29,9 @@ use crate::fence::Span;
 mod derived;
 mod txn;
 
-pub use derived::{DERIVED_VALUE, Delivered, Delivery, DerivedReadError, EmbedCatalog, IndexShape};
+pub use derived::{
+    DERIVED_VALUE, Delivered, Delivery, DerivedReadError, EmbedCatalog, IndexShape, StoredDerived,
+};
 
 /// Prefix of the local key space: the keys under which the storage takes the values as raw
 /// bytes, with no type in their first byte (004 FR-047).

@@ -920,6 +920,14 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.call(|b| b.embed_query(&ask))
     }
 
+    fn sparse_query(
+        &mut self,
+        ask: &crate::commands::QueryToEmbed<'_>,
+    ) -> Result<Vec<(String, f32)>, CommandError> {
+        let ask = crate::commands::QueryToEmbed { tenant: self.tenant, ..*ask };
+        self.call(|b| b.sparse_query(&ask))
+    }
+
     fn rerank(
         &mut self,
         _tenant: u32,
@@ -951,6 +959,15 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         wanted: &[(Vec<u8>, teseladb_hlc::Hlc)],
     ) -> Result<Vec<teseladb_search::vector_indexer::DerivedVectors>, CommandError> {
         self.call(|b| b.derived_vectors(span, index, wanted))
+    }
+
+    fn derived_terms(
+        &mut self,
+        span: (&[u8], &[u8]),
+        index: u64,
+        wanted: &[(Vec<u8>, teseladb_hlc::Hlc)],
+    ) -> Result<Vec<teseladb_search::indexer::DerivedTerms>, CommandError> {
+        self.call(|b| b.derived_terms(span, index, wanted))
     }
 
     fn passage_cap(&mut self, tenant: u32) -> Option<u64> {

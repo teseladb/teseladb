@@ -96,11 +96,18 @@ fn a_sparse_field_keeps_the_terms_of_each_version_with_their_weights() {
     // Each version with text waits for the leader's terms.
     let all: Vec<(Vec<u8>, Hlc)> = (1..=3u8).map(|i| (vec![i], at(10))).collect();
     assert_eq!(ix.waiting_terms(), all);
+    assert_eq!(ix.oldest_waiting_terms(), Some(at(10)));
+    assert_eq!(ix.sparse_models(), vec![MODEL_SPARSE_EN_1]);
+    assert!(!ix.has_dense_fields(), "a sparse field is no dense one");
     ix.apply_terms([
         delivered(1, 10, &[("10", 1.5), ("20", 0.5)]),
         delivered(2, 10, &[("20", 2.0)]),
     ]);
     assert_eq!(ix.waiting_terms(), vec![(vec![3], at(10))]);
+    // A version noted apart from its apply waits as one applied with its version.
+    ix.note_version(&[3], at(15), Some(&doc(3, "gato")));
+    assert_eq!(ix.waiting_terms(), vec![(vec![3], at(15))]);
+    ix.note_version(&[3], at(10), Some(&doc(3, "gato perro")));
     assert_eq!(ix.terms_of(&[1], TERMS), Some(terms(&[("10", 1.5), ("20", 0.5)]).as_slice()));
     // Terms of a version the index no longer holds are left out; a new version waits for its own.
     ix.apply_versions([(vec![1], at(20), Some(doc(1, "raton")))]).expect("applied");
@@ -114,6 +121,16 @@ fn a_sparse_field_keeps_the_terms_of_each_version_with_their_weights() {
         .expect("applied");
     assert_eq!(ix.terms_of(&[2], TERMS), None);
     assert!(ix.waiting_terms().is_empty());
+}
+
+/// The leader expands the text of each sparse field with text, in the order the definition names them; the
+/// position of each is the ordinal of its passage.
+#[test]
+fn the_leader_expands_the_text_of_each_sparse_field_with_text() {
+    let def = definition();
+    assert_eq!(sparse_texts(&def, &doc(1, "gato perro")), vec!["gato perro".to_owned()]);
+    assert!(sparse_texts(&def, &Document::new().with("_id", 2)).is_empty(), "no text");
+    assert!(sparse_texts(&def, &Document::new().with("body", 7)).is_empty(), "not a text");
 }
 
 #[test]

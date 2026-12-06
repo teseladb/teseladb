@@ -31,13 +31,13 @@ use teseladb_bson::{Document, Value};
 #[cfg(target_os = "linux")]
 use teseladb_embed::weights::model_file::ModelFile;
 #[cfg(target_os = "linux")]
+use teseladb_server::inference_pool::PoolOpts;
+#[cfg(target_os = "linux")]
 use teseladb_server::node::NodeConfig;
 #[cfg(target_os = "linux")]
 use teseladb_server::node_versions::inference;
 #[cfg(target_os = "linux")]
 use teseladb_server::procs::{NodeArgs, start_self};
-#[cfg(target_os = "linux")]
-use teseladb_server::inference_pool::PoolOpts;
 #[cfg(target_os = "linux")]
 use teseladb_wire::commands::embedding_models::{
     LIST_EMBEDDING_MODELS, LOAD_EMBEDDING_MODEL, MODELS_DB,
@@ -124,7 +124,8 @@ fn ids(text: &str) -> Vec<u32> {
 /// tokens and the start and end tokens, those above 0.
 #[cfg(target_os = "linux")]
 fn document_terms(text: &str) -> BTreeMap<u32, f32> {
-    let tokens: Vec<u32> = SPECIAL[..1].iter().copied().chain(ids(text)).chain([SPECIAL[1]]).collect();
+    let tokens: Vec<u32> =
+        SPECIAL[..1].iter().copied().chain(ids(text)).chain([SPECIAL[1]]).collect();
     (0..graph_model::SPARSE_TERMS)
         .filter_map(|term| {
             let w = tokens
@@ -284,7 +285,10 @@ fn sparse_search(c: &mut Client, query: &str) -> Option<Vec<(i32, f32)>> {
 #[cfg(target_os = "linux")]
 fn same_ranking(got: &[(i32, f32)], want: &[(i32, f32)]) -> bool {
     got.len() == want.len()
-        && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && (g.1 - w.1).abs() <= 1e-4 * w.1.abs().max(1.0))
+        && got
+            .iter()
+            .zip(want)
+            .all(|(g, w)| g.0 == w.0 && (g.1 - w.1).abs() <= 1e-4 * w.1.abs().max(1.0))
 }
 
 /// Waits until the sparse search of [`QUERY`] on `c` ranks `texts` as the model and the table say.
@@ -362,12 +366,15 @@ fn a_sparse_field_scores_by_the_query_weights_on_every_replica() {
     // `$rankFusion` of the sparse search with the vector search: each document by the sum of its reciprocal ranks.
     let sparse_order: Vec<i32> = expected(&texts, QUERY).iter().map(|(id, _)| *id).collect();
     let cosine = |v: [f64; 2]| v[0] / (v[0] * v[0] + v[1] * v[1]).sqrt();
-    let mut vector_order: Vec<(i32, f64)> = vectors.iter().map(|(id, v)| (*id, cosine(*v))).collect();
+    let mut vector_order: Vec<(i32, f64)> =
+        vectors.iter().map(|(id, v)| (*id, cosine(*v))).collect();
     vector_order.sort_by(|a, b| b.1.total_cmp(&a.1));
     let mut fused: BTreeMap<i32, f64> = BTreeMap::new();
-    let ranked = sparse_order.iter().copied().enumerate().chain(
-        vector_order.iter().map(|(id, _)| *id).enumerate(),
-    );
+    let ranked = sparse_order
+        .iter()
+        .copied()
+        .enumerate()
+        .chain(vector_order.iter().map(|(id, _)| *id).enumerate());
     for (rank, id) in ranked {
         *fused.entry(id).or_default() += 1.0 / (RANK_CONSTANT + rank as f64 + 1.0);
     }
@@ -389,8 +396,11 @@ fn a_sparse_field_scores_by_the_query_weights_on_every_replica() {
     assert!(n1.stop().success());
     let set = Document::new().with("$set", Document::new().with("t", "negro"));
     let update = Document::new().with("q", Document::new().with("_id", 2)).with("u", set);
-    let cmd = Document::new().with("update", "c").with("updates", Value::Array(vec![update.into()]));
-    common::until("the update without the first node", || common::ok(&c2.run("db", cmd.clone())).then_some(()));
+    let cmd =
+        Document::new().with("update", "c").with("updates", Value::Array(vec![update.into()]));
+    common::until("the update without the first node", || {
+        common::ok(&c2.run("db", cmd.clone())).then_some(())
+    });
     texts.insert(2, "negro");
     ranks(&mut c2, &texts, "the second node without the first");
     ranks(&mut c3, &texts, "the third node without the first");

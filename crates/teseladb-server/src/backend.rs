@@ -2694,6 +2694,27 @@ impl Backend for ServerBackend {
         Ok(rows.into_iter().filter_map(crate::embed_driver::vectors_of).collect())
     }
 
+    fn derived_terms(
+        &mut self,
+        span: (&[u8], &[u8]),
+        index: u64,
+        wanted: &[(Vec<u8>, Hlc)],
+    ) -> Result<Vec<teseladb_search::indexer::DerivedTerms>, CommandError> {
+        // Read back by version from the leaders of the documents' ranges (026 FR-065, FR-095).
+        let rows = self.derived_rows(span, index, 0, wanted)?;
+        Ok(rows.into_iter().filter_map(crate::embed_driver::terms_of).collect())
+    }
+
+    fn sparse_query(
+        &mut self,
+        ask: &teseladb_wire::commands::QueryToEmbed<'_>,
+    ) -> Result<Vec<(String, f32)>, CommandError> {
+        // On the core that coordinates the query, from this node's copy of the model file: no model runs (026
+        // FR-095).
+        let models = self.embed_models()?.models;
+        crate::embed_query::sparse_terms(&models, ask)
+    }
+
     fn passage_cap(&mut self, tenant: u32) -> Option<u64> {
         let cap =
             self.routes().tenants().get(&tenant).map_or(0, |s| s.limits.max_passages_per_index);

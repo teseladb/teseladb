@@ -330,14 +330,31 @@ impl SearchIndexEntry {
     }
 
     /// Whether its vectors come from derived writes with the catalog `models` (026 FR-065, FR-084): a `vectorSearch`
-    /// index whose every pinned model is one of its tenant's provider or a model of level 2 of the catalog. A pin the
-    /// catalog lost counts as not derived.
+    /// index whose every pinned model is one of its tenant's provider or a model of level 2 of the catalog, or a
+    /// `search` index that pins a sparse model of level 2, whose terms the leader expands (FR-095); its other models
+    /// embed where it indexes. A pin the catalog lost counts as not derived.
     #[must_use]
     pub fn derives_in(&self, models: &EmbeddingModels) -> bool {
-        self.kind == SearchIndexKind::VectorSearch
-            && !self.models.is_empty()
-            && self.models.iter().all(|pin| {
-                pin.is_provider() || Self::pinned_level(models, pin) == Some(ModelLevel::Encoder)
+        match self.kind {
+            SearchIndexKind::VectorSearch => {
+                !self.models.is_empty()
+                    && self.models.iter().all(|pin| {
+                        pin.is_provider()
+                            || Self::pinned_level(models, pin) == Some(ModelLevel::Encoder)
+                    })
+            }
+            SearchIndexKind::Search => self.models.iter().any(|pin| Self::is_sparse(models, pin)),
+        }
+    }
+
+    /// Whether `pin` names a sparse model of level 2 of the catalog `models`.
+    #[must_use]
+    pub fn is_sparse(models: &EmbeddingModels, pin: &SearchModelPin) -> bool {
+        let key = ModelKey { name: pin.name.clone(), version: pin.version };
+        !pin.is_provider()
+            && models.get(&key).is_some_and(|e| {
+                e.level == ModelLevel::Encoder
+                    && e.kind == crate::embedding_models::ModelKind::Sparse
             })
     }
 

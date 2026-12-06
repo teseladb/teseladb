@@ -6,6 +6,7 @@
 use teseladb_bson::Document;
 
 use super::Indexer;
+use crate::definition::Definition;
 use crate::embed_source::text_of;
 use crate::index::IndexError;
 use crate::query::search::value_at;
@@ -31,6 +32,19 @@ pub struct TermsPassage {
     pub terms: Vec<(String, f32)>,
 }
 
+/// The texts of the `autoEmbedSparse` fields of `definition` with text in `doc`, in the order the definition names
+/// them: what the leader expands, the text of position `i` giving the passage of ordinal `i` that
+/// [`Indexer::apply_terms`] takes.
+#[must_use]
+pub fn sparse_texts(definition: &Definition, doc: &Document) -> Vec<String> {
+    let mut fields = Vec::new();
+    crate::index::sparse::sparse_fields(&definition.mappings, "", &mut fields);
+    fields
+        .iter()
+        .filter_map(|(_, f)| text_of(value_at(doc, &f.source)).map(str::to_owned))
+        .collect()
+}
+
 impl Indexer {
     /// The paths of the `autoEmbedSparse` fields with text in `doc`, in the order the definition names them: the
     /// fields whose terms the passages of a version bring, by ordinal.
@@ -54,14 +68,41 @@ impl Indexer {
     ) -> Result<(), IndexError> {
         let mut changes = Vec::new();
         for (key, version, doc) in versions {
-            let waits = doc.as_ref().is_some_and(|d| !self.sparse_paths_of(d).is_empty());
-            match waits {
-                true => self.sparse_versions.insert(key.clone(), (version, true)),
-                false => self.sparse_versions.remove(&key),
-            };
+            self.note_version(&key, version, doc.as_ref());
             changes.push((key, doc));
         }
         self.apply(changes)
+    }
+
+    /// Notes that `version` of the document of `key` is the one the next apply brings: with text in an
+    /// `autoEmbedSparse` field it waits for its terms. What [`Indexer::apply_versions`] does before it applies, for
+    /// a caller that applies with an embedding source.
+    pub fn note_version(&mut self, key: &[u8], version: Hlc, doc: Option<&Document>) {
+        match doc.is_some_and(|d| !self.sparse_paths_of(d).is_empty()) {
+            true => self.sparse_versions.insert(key.to_vec(), (version, true)),
+            false => self.sparse_versions.remove(key),
+        };
+    }
+
+    /// The oldest version that waits for its terms.
+    pub fn oldest_waiting_terms(&self) -> Option<Hlc> {
+        self.sparse_versions.values().filter(|(_, waits)| *waits).map(|(v, _)| *v).min()
+    }
+
+    /// The models of its `autoEmbedSparse` fields, as the catalog lists them, each once.
+    pub fn sparse_models(&self) -> Vec<&str> {
+        let mut models: Vec<&str> = Vec::new();
+        for (_, f) in &self.sparse {
+            if !models.contains(&f.catalog_name()) {
+                models.push(f.catalog_name());
+            }
+        }
+        models
+    }
+
+    /// Whether it has automatic embedding fields of dense vectors, which embed where it indexes.
+    pub fn has_dense_fields(&self) -> bool {
+        !self.embedded.is_empty()
     }
 
     /// The versions that wait for their terms, in key order.

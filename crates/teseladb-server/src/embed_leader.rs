@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 
 use teseladb_embed::derived::{
-    Content, DerivedError, DerivedWrite, Header, Passage, Reason, cut_version, digest,
+    Content, DerivedError, DerivedWrite, Header, Passage, Reason, TermPassage, cut_version, digest,
 };
 use teseladb_embed::provider::{
     ClientConfig, IndexError, Job, KeyChoice, Mode, Outcome, TextResult,
@@ -399,6 +399,54 @@ impl EmbedLeader {
         Ok(out)
     }
 
+    /// The orders of `batch` of an index of a sparse model once the inference threads gave `results`, the ids and
+    /// weights of each text of [`Batch::texts`] in its order (026 FR-065, FR-095): the terms of each passage of a
+    /// version whose every text has them, named by [`teseladb_embed::sparse::expanded`], in orders of at most
+    /// [`TERM_ORDER_BYTES`]; a version with a text the encoder gave none goes as in [`EmbedLeader::encoder_orders`].
+    pub fn encoder_term_orders(
+        &mut self,
+        id: QueueId,
+        batch: &Batch,
+        results: &[Result<Vec<(u32, f32)>, String>],
+    ) -> EncoderOrders {
+        let mut out = EncoderOrders::default();
+        let mut at = 0;
+        for (p, pieces) in batch.requests.iter().zip(&batch.pieces) {
+            let mine = results.get(at..at + pieces.len()).unwrap_or_default();
+            at += pieces.len();
+            let all: Option<Vec<&Vec<(u32, f32)>>> = mine.iter().map(|r| r.as_ref().ok()).collect();
+            let Some(all) = all.filter(|v| v.len() == pieces.len()) else {
+                match self.encoder_failed(id, p) {
+                    Some(order) => {
+                        out.orders.push(order);
+                        out.done.push(p.clone());
+                    }
+                    None => out.retried.push(p.clone()),
+                }
+                continue;
+            };
+            let Some(led) = self.led.get(&id) else { return out };
+            let header = header_of(id, led.shape, p);
+            let known = led.known.get(&(p.document.clone(), p.version));
+            let (next, retired) = known.map_or((0, 0), |k| (k.next, k.retired_now()));
+            let passages = pieces
+                .iter()
+                .zip(all)
+                .zip(0u32..)
+                .map(|((piece, ids), ordinal)| TermPassage {
+                    ordinal,
+                    start: piece.start,
+                    end: piece.end,
+                    terms: teseladb_embed::sparse::expanded(ids),
+                })
+                .filter(|t| t.ordinal >= next)
+                .collect();
+            out.orders.extend(term_orders(header, passages, next, retired));
+            out.done.push(p.clone());
+        }
+        out
+    }
+
     /// The order of version `version` of `document` was proposed: it leaves the queue.
     pub fn proposed(&mut self, id: QueueId, document: &[u8], version: Hlc) {
         self.queue.done(id, document, version);
@@ -447,6 +495,53 @@ fn passage_orders(
         return Ok(vec![last]);
     }
     cut_version(&header, dims, missing, retired).map_err(LeaderError::Order)
+}
+
+/// Most bytes of terms one order of terms carries, besides its first passage.
+pub const TERM_ORDER_BYTES: usize = 1 << 20;
+
+/// The bytes a passage of terms takes in an order: its ordinal, bytes and count, and each term with its weight.
+fn term_bytes(p: &TermPassage) -> usize {
+    16 + p.terms.iter().map(|(t, _)| t.len() + 8).sum::<usize>()
+}
+
+/// The orders of a version's terms `passages`, those from ordinal `next` on, in orders of at most
+/// [`TERM_ORDER_BYTES`] (one passage at least each); the first carries the `retired` bytes, and a version with
+/// nothing left gets its last order without passages.
+fn term_orders(
+    header: Header,
+    passages: Vec<TermPassage>,
+    next: u32,
+    retired: u64,
+) -> Vec<DerivedWrite> {
+    let mut cut: Vec<Vec<TermPassage>> = Vec::new();
+    let mut bytes = 0;
+    for p in passages {
+        let size = term_bytes(&p);
+        match cut.last_mut() {
+            Some(order) if bytes + size <= TERM_ORDER_BYTES => order.push(p),
+            _ => {
+                bytes = 0;
+                cut.push(vec![p]);
+            }
+        }
+        bytes += size;
+    }
+    if cut.is_empty() {
+        let content = Content::Terms(Vec::new());
+        return vec![DerivedWrite { header, first: next, last: true, retired, content }];
+    }
+    let last = cut.len() - 1;
+    cut.into_iter()
+        .enumerate()
+        .map(|(i, order)| DerivedWrite {
+            header: header.clone(),
+            first: order.first().map_or(next, |p| p.ordinal),
+            last: i == last,
+            retired: if i == 0 { retired } else { 0 },
+            content: Content::Terms(order),
+        })
+        .collect()
 }
 
 /// Why the leader made no orders for a batch.

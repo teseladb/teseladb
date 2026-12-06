@@ -615,7 +615,7 @@ impl Indexer {
 }
 
 mod sparse;
-pub use sparse::{DerivedTerms, TermsPassage};
+pub use sparse::{DerivedTerms, TermsPassage, sparse_texts};
 
 #[cfg(test)]
 mod tests;

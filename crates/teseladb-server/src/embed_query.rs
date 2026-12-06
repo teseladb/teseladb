@@ -303,6 +303,51 @@ pub fn embed_missed_until(
     }
 }
 
+/// The terms of `ask`'s text with their weights, for the `sparse` operator of `$search` over a field of a sparse
+/// model of level 2 (026 FR-095, `contracts/embed-index.md`, «Vector disperso»): the text tokenized with the
+/// tokenizer of this node's copy of the model file, without its special tokens and cut to the model's `maxTokens`,
+/// and each distinct token's weight taken from the file's table of query weights. No model runs.
+///
+/// # Errors
+///
+/// `EmbeddingModelNotFound` when the index pins no model for the field or the catalog lost it,
+/// `EmbeddingModelNotReady` when it is not `READY` or this node does not hold its copy, `EmbeddingModelRejected` when
+/// the file has no table or tokenizer this node reads.
+pub fn sparse_terms(
+    models: &EmbeddingModels,
+    ask: &QueryToEmbed<'_>,
+) -> Result<Vec<(String, f32)>, CommandError> {
+    let name = ask.field.catalog_name();
+    let Some(pin) = pin_of(ask).filter(|p| !p.is_provider()) else {
+        return Err(CommandError::new(
+            EMBEDDING_MODEL_NOT_FOUND,
+            format!("the index pins no sparse model {name} for field {}", ask.field.source),
+        ));
+    };
+    let entry = pinned_entry(models, pin)?;
+    let Some(prepared) = crate::embed_prepare::prepared(&entry.sha256) else {
+        return Err(CommandError::new(
+            EMBEDDING_MODEL_NOT_READY,
+            format!(
+                "embedding model {name} cannot weigh queries on this node: it does not hold its copy"
+            ),
+        ));
+    };
+    let max_tokens = usize::try_from(entry.max_tokens).unwrap_or(usize::MAX);
+    let text = ask.text.text.as_str();
+    prepared
+        .with_file_model(|file, _| {
+            use teseladb_embed::encoder::file_tokenizer::{FileTokenizer, merges_of};
+            let table = teseladb_embed::sparse::query_weights(file)?;
+            let merges = merges_of(file)?;
+            let tokenizer = FileTokenizer::new(file, merges.as_ref())?;
+            Ok(teseladb_embed::sparse::query_terms(&tokenizer, max_tokens, &table, text))
+        })
+        .map_err(|why: String| {
+            CommandError::new(EMBEDDING_MODEL_REJECTED, format!("embedding model {name}: {why}"))
+        })
+}
+
 /// The vector of `ask`'s text with the model of level 2 of `entry`, on this node's inference threads in the queue of
 /// queries, within `deadline` (026 FR-085).
 fn embed_encoded(

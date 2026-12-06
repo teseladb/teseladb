@@ -27,12 +27,12 @@ use std::time::Duration;
 
 use teseladb_changestream::changes::{Versioned, changes};
 use teseladb_embed::chunk::TokenCounter;
-use teseladb_embed::derived::Passage;
+use teseladb_embed::derived::{Passage, TermPassage};
 use teseladb_embed::provider::estimate_tokens;
 use teseladb_embed::provider::{IndexError, Mode, Outcome, TextResult};
 use teseladb_embed::queue::QueueId;
 use teseladb_hlc::Hlc;
-use teseladb_range::sm::RangeSm;
+use teseladb_range::sm::{RangeSm, StoredDerived};
 use teseladb_search::definition::{Chunking, VectorField};
 use teseladb_search::embed_source::field_parts;
 use teseladb_wire::commands::Backend;
@@ -43,7 +43,8 @@ use crate::backend::ServerBackend;
 use crate::client_tasks::{Task, TaskStop, spawn_background};
 use crate::embed_leader::{Committed, EmbedLeader, FieldText, Shape};
 use crate::embed_provider::{ProviderAsk, describe};
-use crate::embed_ranges::EmbedIndex;
+use crate::embed_ranges::{EmbedDefinition, EmbedIndex};
+use teseladb_search::indexer::sparse_texts;
 
 /// How long the task rests between two passes.
 const PASS_EVERY: Duration = Duration::from_millis(50);
@@ -99,12 +100,27 @@ pub enum DerivedRow {
         /// The version.
         version: Hlc,
     },
+    /// The stored terms of a version of a `search` index's sparse fields (026 FR-095).
+    StoredTerms {
+        /// The document's key.
+        document: Vec<u8>,
+        /// The version.
+        version: Hlc,
+        /// Its passages with their terms.
+        passages: Vec<TermPassage>,
+    },
 }
 
 const PENDING: u8 = 0;
 const STORED: u8 = 1;
 const UNBUILT: u8 = 2;
 const UNREAD: u8 = 3;
+const STORED_TERMS: u8 = 4;
+
+/// Puts `n` as four bytes in big-endian, the largest when it does not fit.
+fn put_len(out: &mut Vec<u8>, n: usize) {
+    out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_be_bytes());
+}
 
 fn put_hlc(out: &mut Vec<u8>, v: Hlc) {
     out.extend_from_slice(&v.physical.to_be_bytes());
@@ -183,6 +199,23 @@ impl DerivedRow {
                 put_hlc(&mut v, *version);
                 (document.clone(), v)
             }
+            DerivedRow::StoredTerms { document, version, passages } => {
+                v.push(STORED_TERMS);
+                put_hlc(&mut v, *version);
+                put_len(&mut v, passages.len());
+                for p in passages {
+                    for n in [p.ordinal, p.start, p.end] {
+                        v.extend_from_slice(&n.to_be_bytes());
+                    }
+                    put_len(&mut v, p.terms.len());
+                    for (term, weight) in &p.terms {
+                        put_len(&mut v, term.len());
+                        v.extend_from_slice(term.as_bytes());
+                        v.extend_from_slice(&weight.to_le_bytes());
+                    }
+                }
+                (document.clone(), v)
+            }
         }
     }
 
@@ -214,6 +247,23 @@ impl DerivedRow {
                 DerivedRow::Unbuilt { start: document, end, built: (known == 1).then_some(built) }
             }
             UNREAD => DerivedRow::Unread { document, version: r.hlc()? },
+            STORED_TERMS => {
+                let (version, n) = (r.hlc()?, r.u32()?);
+                let mut passages = Vec::new();
+                for _ in 0..n {
+                    let (ordinal, start, end, count) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                    let mut terms = Vec::new();
+                    for _ in 0..count {
+                        let len = usize::try_from(r.u32()?).ok()?;
+                        let (term, rest) = r.0.split_at_checked(len)?;
+                        r.0 = rest;
+                        let term = String::from_utf8(term.to_vec()).ok()?;
+                        terms.push((term, r.take::<4>().map(f32::from_le_bytes)?));
+                    }
+                    passages.push(TermPassage { ordinal, start, end, terms });
+                }
+                DerivedRow::StoredTerms { document, version, passages }
+            }
             _ => return None,
         };
         r.0.is_empty().then_some(row)
@@ -242,6 +292,23 @@ pub fn vectors_of(row: DerivedRow) -> Option<teseladb_search::vector_indexer::De
     Some(DerivedVectors { key: document, version, content })
 }
 
+/// The terms a `search` index takes from `row`, the stored terms of a version of its sparse fields (026 FR-095); a
+/// «no vector» order gives the version no terms. None for a waiting version.
+#[must_use]
+pub fn terms_of(row: DerivedRow) -> Option<teseladb_search::indexer::DerivedTerms> {
+    use teseladb_search::indexer::{DerivedTerms, TermsPassage};
+    let (key, version, passages) = match row {
+        DerivedRow::StoredTerms { document, version, passages } => (document, version, passages),
+        DerivedRow::Stored { document, version, .. } => (document, version, Vec::new()),
+        DerivedRow::Pending { .. } | DerivedRow::Unbuilt { .. } | DerivedRow::Unread { .. } => {
+            return None;
+        }
+    };
+    let passages =
+        passages.into_iter().map(|p| TermsPassage { ordinal: p.ordinal, terms: p.terms }).collect();
+    Some(DerivedTerms { key, version, passages })
+}
+
 /// What the leader of a range answers to [`crate::data_wire::RemoteReq::Derived`]: up to `pending` versions of
 /// `index` waiting for their order, with the retired bytes of those that wait for their first one, and the stored
 /// passages of the versions of `read` that have them now. A read that needs a block the LSM does not hold leaves its
@@ -264,9 +331,16 @@ pub fn serve(
     let stored = read.iter().filter_map(|(document, version)| {
         let (document, version) = (document.clone(), *version);
         // The outer `None`: a block not in memory; the inner one: the version waits or has nothing.
-        match sm.stored_passages(index, &document, version).ok()? {
+        match sm.stored_derived(index, &document, version).ok()? {
             None => Some(DerivedRow::Unread { document, version }),
-            Some(passages) => Some(DerivedRow::Stored { document, version, passages: passages? }),
+            Some(stored) => Some(match stored? {
+                StoredDerived::Passages(passages) => {
+                    DerivedRow::Stored { document, version, passages }
+                }
+                StoredDerived::Terms(passages) => {
+                    DerivedRow::StoredTerms { document, version, passages }
+                }
+            }),
         }
     });
     // Only the embedding leader of the range's own node builds the index over its documents.
@@ -391,20 +465,32 @@ fn embed_index(
             DerivedRow::Unbuilt { start, end, built } => {
                 backfill(backend, id, index, (&start, &end), built)?;
             }
-            DerivedRow::Stored { .. } | DerivedRow::Unread { .. } => {}
+            DerivedRow::Stored { .. }
+            | DerivedRow::StoredTerms { .. }
+            | DerivedRow::Unread { .. } => {}
         }
     }
     let Some(oldest) = pending.iter().map(|p| p.1).min() else { return Ok(()) };
     let docs = documents(backend, span, below(oldest))?;
     let def = index.read().map_err(|e| CommandError::new(INTERNAL_ERROR, e))?;
-    let fields: Vec<(String, Option<Chunking>)> = def
-        .fields
-        .iter()
-        .filter_map(|f| match f {
-            VectorField::AutoEmbed(a) => Some((a.source.clone(), a.chunking)),
-            _ => None,
-        })
-        .collect();
+    let fields: Vec<(String, Option<Chunking>)> = match &def {
+        EmbedDefinition::Vector(def) => def
+            .fields
+            .iter()
+            .filter_map(|f| match f {
+                VectorField::AutoEmbed(a) => Some((a.source.clone(), a.chunking)),
+                _ => None,
+            })
+            .collect(),
+        EmbedDefinition::Search(_) => Vec::new(),
+    };
+    let texts = |doc: Option<&teseladb_bson::Document>| match &def {
+        EmbedDefinition::Vector(_) => texts_of(doc, &fields),
+        // The text of each sparse field, whole: its terms are one passage (026 FR-095).
+        EmbedDefinition::Search(def) => doc.map_or_else(Vec::new, |d| {
+            sparse_texts(def, d).iter().map(|t| FieldText::whole(t)).collect()
+        }),
+    };
     // The queue takes them in commit order, the documents of one mark in key order, over every range.
     pending.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
     let committed: Vec<Committed> = pending
@@ -412,7 +498,7 @@ fn embed_index(
         .filter_map(|(document, version, next, retired)| {
             // A version the changes do not reach yet, or whose retired bytes the range has not read, waits.
             let doc = docs.get(&(document.clone(), version))?;
-            let fields = texts_of(doc.as_ref(), &fields);
+            let fields = texts(doc.as_ref());
             Some(Committed { document, version, fields, successor: None, next, retired: retired? })
         })
         .collect();
@@ -591,7 +677,8 @@ fn encoded(
         model: &index.model,
         sha256,
         role: teseladb_embed::encoder::input::Role::Document,
-        dimensions: u32::try_from(index.dims).ok(),
+        // A sparse model's output has a weight per term of its vocabulary, not dimensions to cut.
+        dimensions: (!index.sparse).then(|| u32::try_from(index.dims).ok()).flatten(),
         deadline: std::time::Instant::now() + ENCODER_BATCH_WAIT,
     };
     let outputs = match crate::embed_infer::embed(&ask, batch.texts()) {
@@ -599,19 +686,41 @@ fn encoded(
         Err(InferError::QueueFull) => return Ok(None),
         Err(e) => return Err(e.into_command()),
     };
-    let results: Vec<Result<Vec<f32>, String>> = outputs
-        .into_iter()
-        .map(|o| match o.result {
-            Ok(Embedding::Dense(v)) => Ok(v),
-            Ok(Embedding::Sparse(_)) => Err("a sparse model gives no dense vector".to_owned()),
-            Ok(Embedding::Score(_)) => Err("a cross encoder gives no dense vector".to_owned()),
-            Err(why) => Err(why),
-        })
-        .collect();
-    let made = leader.encoder_orders(qid, batch, &results).map_err(|e| {
-        CommandError::new(INTERNAL_ERROR, format!("embedding model {}: {e}", index.model))
-    })?;
-    let failed: Vec<&String> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+    let (made, failed) = match index.sparse {
+        // The terms of a sparse model's output (026 FR-095).
+        true => {
+            let results: Vec<Result<Vec<(u32, f32)>, String>> = outputs
+                .into_iter()
+                .map(|o| match o.result {
+                    Ok(Embedding::Sparse(ids)) => Ok(ids),
+                    Ok(Embedding::Dense(_)) => Err("a dense model gives no terms".to_owned()),
+                    Ok(Embedding::Score(_)) => Err("a cross encoder gives no terms".to_owned()),
+                    Err(why) => Err(why),
+                })
+                .collect();
+            let made = leader.encoder_term_orders(qid, batch, &results);
+            (made, results.into_iter().filter_map(Result::err).collect::<Vec<String>>())
+        }
+        false => {
+            let results: Vec<Result<Vec<f32>, String>> = outputs
+                .into_iter()
+                .map(|o| match o.result {
+                    Ok(Embedding::Dense(v)) => Ok(v),
+                    Ok(Embedding::Sparse(_)) => {
+                        Err("a sparse model gives no dense vector".to_owned())
+                    }
+                    Ok(Embedding::Score(_)) => {
+                        Err("a cross encoder gives no dense vector".to_owned())
+                    }
+                    Err(why) => Err(why),
+                })
+                .collect();
+            let made = leader.encoder_orders(qid, batch, &results).map_err(|e| {
+                CommandError::new(INTERNAL_ERROR, format!("embedding model {}: {e}", index.model))
+            })?;
+            (made, results.into_iter().filter_map(Result::err).collect())
+        }
+    };
     let without = made
         .orders
         .iter()
@@ -720,6 +829,16 @@ mod tests {
                 version: v,
                 passages: vec![Passage { ordinal: 0, start: 0, end: 4, vector: vec![0.5, -1.0] }],
             },
+            DerivedRow::StoredTerms {
+                document: vec![5],
+                version: v,
+                passages: vec![TermPassage {
+                    ordinal: 1,
+                    start: 2,
+                    end: 9,
+                    terms: vec![("7".to_owned(), 1.5), ("ñu".to_owned(), 0.25)],
+                }],
+            },
         ];
         for row in rows {
             let (key, mut value) = row.encode();
@@ -733,6 +852,15 @@ mod tests {
         let unread = DerivedRow::Unread { document: vec![4], version: v };
         let (key, value) = unread.encode();
         assert_eq!(DerivedRow::decode(key, &value), Some(unread));
+        // 026 T345 (FR-095): stored terms become the terms of their version, a «no vector» order none.
+        let terms = TermPassage { ordinal: 0, start: 0, end: 4, terms: vec![("7".into(), 2.0)] };
+        let row = DerivedRow::StoredTerms { document: vec![6], version: v, passages: vec![terms] };
+        let got = terms_of(row).expect("the terms of a version");
+        assert_eq!((got.key, got.version), (vec![6], v));
+        assert_eq!(got.passages[0].terms, vec![("7".to_owned(), 2.0)]);
+        let none = DerivedRow::Stored { document: vec![6], version: v, passages: vec![] };
+        assert!(terms_of(none).expect("a version without terms").passages.is_empty());
+        assert!(terms_of(DerivedRow::Unread { document: vec![6], version: v }).is_none());
         assert_eq!(below(v), Hlc { physical: 7, logical: 1 });
         assert_eq!(below(Hlc { physical: 7, logical: 0 }), Hlc { physical: 6, logical: u32::MAX });
     }
