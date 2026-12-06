@@ -462,12 +462,14 @@ impl OpKernel for LinearAttention {
 }
 
 fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    // The original's bound of 1.31.1: a head count is an int in [1, INT_MAX].
     let positive = |name: &str| -> Result<usize, KernelError> {
         let value = info.attr_int_or(name, 0)?;
-        usize::try_from(value)
+        i32::try_from(value)
             .ok()
             .filter(|&v| v > 0)
-            .ok_or_else(|| invalid(format!("{name} must be a positive integer")))
+            .map(|v| v as usize)
+            .ok_or_else(|| invalid(format!("{name} must be an integer in [1, INT_MAX]")))
     };
     let q_num_heads = positive("q_num_heads")?;
     let kv_num_heads = positive("kv_num_heads")?;
