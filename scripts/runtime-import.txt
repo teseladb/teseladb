@@ -169,6 +169,7 @@ crates/teseladb-infer-ops/src/contrib/encoder/skip_layer_norm_tests.rs
 crates/teseladb-infer-ops/src/llm/attention.rs
 crates/teseladb-infer-ops/src/llm/attention_helper.rs
 crates/teseladb-infer-ops/src/llm/rotary_embedding.rs
+crates/teseladb-infer-ops/src/llm/rotary_embedding_int32_utils.rs
 crates/teseladb-infer-ops/src/llm/tests.rs
 crates/teseladb-infer-ops/src/llm/tests/attention_1.rs
 crates/teseladb-infer-ops/src/llm/tests/attention_10.rs

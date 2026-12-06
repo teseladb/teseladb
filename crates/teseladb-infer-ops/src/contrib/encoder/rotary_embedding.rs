@@ -1,10 +1,9 @@
 // Origin: e0c44c5cd042e9a8e8c93b7443b66d8de5ffb5c36fa562f1f63c19723aa0ecd1
 // Origin: 13216492ca6b8ad56e2734a73cf2543e837119511b2a189c5c26efa0685e1e3f
 // Origin: 67fb32a03440725c3a8a882d32468dfa7f70e6539da10af4245678f9a72098ca
-// Origin: 66808b6aa7ce4a89fa97e97be4ceb7387eb7bc28c7c1f2ec700aa89f28f397f8
 //! RotaryEmbedding of the original's own domain (026 T262, FR-117), from its kernel on the CPU
 //! (`contrib_ops/cpu/bert/rotary_embedding`, its checks in `rotary_embedding_helper` and the checked arithmetic of
-//! `core/providers/cpu/llm/rotary_embedding_int32_utils`): each head of each token of `input` (batch, sequence,
+//! `core/providers/cpu/llm/rotary_embedding_int32_utils`, shared in `llm::rotary_embedding_int32_utils`): each head of each token of `input` (batch, sequence,
 //! hidden, or batch, heads, sequence, head when it has four dimensions) has its first `rotary_embedding_dim` elements
 //! (the whole head by default) turned by the angles of the rows of `cos_cache` and `sin_cache` of its position, and
 //! the rest copied. The position is `position_ids[0]` plus the token's index in the sequence when `position_ids` has
@@ -24,39 +23,10 @@ use teseladb_infer_math::platform::FloatKernel;
 use teseladb_names::ONNX_DOMAIN_CONTRIB;
 
 use super::CONTRIB_VERSION;
+use crate::llm::rotary_embedding_int32_utils::{add_offset, mul_int32, mul_offset, narrow};
 
 fn invalid(message: impl Into<String>) -> KernelError {
     KernelError::Invalid(message.into())
-}
-
-/// The original's `NarrowNonNegativeToInt32`: `value` when it is in `[0, i32::MAX]`.
-pub(super) fn narrow(value: usize, name: &str) -> Result<usize, KernelError> {
-    if i32::try_from(value).is_err() {
-        return Err(invalid(format!("RotaryEmbedding: {name}={value} is out of range for int32")));
-    }
-    Ok(value)
-}
-
-/// The original's `CheckedMulToInt32`.
-pub(super) fn mul_int32(lhs: usize, rhs: usize, name: &str) -> Result<usize, KernelError> {
-    let product = lhs as u128 * rhs as u128;
-    if product > i32::MAX as u128 {
-        return Err(invalid(format!("RotaryEmbedding: {name}={product} overflows int32")));
-    }
-    Ok(product as usize)
-}
-
-/// The original's `CheckedMulToPtrdiff` and `CheckedAddToPtrdiff`.
-pub(super) fn mul_offset(lhs: usize, rhs: usize, name: &str) -> Result<usize, KernelError> {
-    lhs.checked_mul(rhs)
-        .filter(|&p| isize::try_from(p).is_ok())
-        .ok_or_else(|| invalid(format!("RotaryEmbedding: {name} overflows ptrdiff_t")))
-}
-
-fn add_offset(lhs: usize, rhs: usize, name: &str) -> Result<usize, KernelError> {
-    lhs.checked_add(rhs)
-        .filter(|&p| isize::try_from(p).is_ok())
-        .ok_or_else(|| invalid(format!("RotaryEmbedding: {name} overflows ptrdiff_t")))
 }
 
 /// How the positions are given.
