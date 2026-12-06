@@ -3,13 +3,19 @@
 //! DynamicQuantizeLinear call: `RoundHalfToEven`, `GetQuantizationParameter`, `ParQuantizeLinearStd` and the
 //! `BlockedQuantizeLinear` of float into the integer types of 8 and 16 bits (its `output_type_group` 0).
 //!
-//! The original's thread pool is the job's [`Parallel`] (D-237): the work is cut into the original's blocks and each
-//! task owns its stretch of the output. A task computes where its block starts from the block's index, as the
-//! original's lambda does at the start of each range. The 16-bit float, 8-bit float, 4-bit and 2-bit paths stay out
+//! The original's thread pool is the job's [`Parallel`] (D-237): each helper hands its blocks to `TryParallelFor`
+//! with the original's cost of a block (`qmath.h:72-73,128-135,464-471,518-521`), which groups consecutive blocks into
+//! the tasks [`blocks`] gives, each owning its stretch of the output. A task computes where its first block starts from
+//! the block's index, as the original's lambda does at the start of each range. The 16-bit float, 8-bit float, 4-bit and 2-bit paths stay out
 //! with the operators' types, and so do `GetQuantizationParameter`'s `ReduceRange` and `Symmetric`, which the
 //! original keeps for its tests.
 
+use std::ops::Range;
+
 use teseladb_infer::exec::Parallel;
+use teseladb_infer::exec::parallel::{
+    TensorOpCost, blocks, degree_of_parallelism, try_simple_parallel_for,
+};
 use teseladb_infer_math::func::min_max;
 use teseladb_infer_math::platform::FloatKernel;
 use teseladb_infer_math::quant::{QuantByte, QuantError, QuantInt, quantize_linear};
@@ -22,6 +28,24 @@ const MIN_MAX_GRANULARITY: usize = 128;
 const PAR_QUANTIZE_BLOCK_SIZE: usize = 128;
 /// The `thread_block_size` that `quantize_linear.cc` passes to `BlockedQuantizeLinear::opNotLastAxis`.
 pub(crate) const THREAD_BLOCK_SIZE: usize = 128;
+
+/// The original's `TryParallelFor` over the blocks `items`, block `i` of `cost` handed to `f` with its index: the
+/// blocks of each range [`blocks`] gives run in order in one task, the ranges at once on the job's threads, a single
+/// range on the calling thread.
+fn try_parallel_for_items<C: Send, E: Send>(
+    parallel: &dyn Parallel,
+    items: Vec<C>,
+    cost: &TensorOpCost,
+    f: &(dyn Fn(usize, C) -> Result<(), E> + Sync),
+) -> Result<(), E> {
+    let ranges = blocks(items.len(), cost, degree_of_parallelism(parallel));
+    let mut items = items.into_iter().enumerate();
+    let groups: Vec<Vec<(usize, C)>> =
+        ranges.iter().map(|r| items.by_ref().take(r.len()).collect()).collect();
+    try_simple_parallel_for(parallel, groups, &|_, group| {
+        group.into_iter().try_for_each(|(i, item)| f(i, item))
+    })
+}
 
 /// The original's `RoundHalfToEven`: `input - remainderf(input, 1)`, the input itself when it is not finite.
 /// `remainderf(x, 1)` is `x - n` with `n` the integer nearest to `x`, the even one on a tie.
@@ -42,11 +66,27 @@ fn std_max(a: f32, b: f32) -> f32 {
     if a < b { b } else { a }
 }
 
-/// Runs each task on the job's threads (the original's `TryParallelFor` over the blocks of a split).
-fn run_tasks<F: FnMut() + Send>(parallel: &dyn Parallel, tasks: &mut [F]) {
-    let mut refs: Vec<&mut (dyn FnMut() + Send)> =
-        tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
-    parallel.run(&mut refs);
+/// The original's `TryParallelFor` over `units` blocks of `cost`, `unit_len` elements of `out` each (the last one
+/// shorter): `f` gets the blocks of each range [`blocks`] gives and their stretch of `out`, the ranges at once on the
+/// job's threads, a single range on the calling thread.
+fn try_parallel_for_blocks<T: Send, E: Send>(
+    parallel: &dyn Parallel,
+    out: &mut [T],
+    unit_len: usize,
+    cost: &TensorOpCost,
+    f: &(dyn Fn(Range<usize>, &mut [T]) -> Result<(), E> + Sync),
+) -> Result<(), E> {
+    let unit_len = unit_len.max(1);
+    let ranges = blocks(out.len().div_ceil(unit_len), cost, degree_of_parallelism(parallel));
+    let mut rest = out;
+    let mut items = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let take = (range.len() * unit_len).min(rest.len());
+        let (chunk, tail) = std::mem::take(&mut rest).split_at_mut(take);
+        rest = tail;
+        items.push((range, chunk));
+    }
+    try_simple_parallel_for(parallel, items, &|_, (range, chunk)| f(range, chunk))
 }
 
 /// The original's `GetQuantizationParameter<QType>` (with `ReduceRange` and `Symmetric` false): the scale and zero
@@ -65,19 +105,25 @@ pub(crate) fn get_quantization_parameter<Q: QuantByte>(
         } else {
             num_of_elements
         };
-    let aggregate: Vec<(f32, f32)> = if block_size == num_of_elements {
-        vec![min_max(kernel, data)]
-    } else {
-        let mut aggregate = vec![(f32::MAX, f32::MIN); num_of_elements.div_ceil(block_size)];
-        let mut tasks: Vec<_> = data
-            .chunks(block_size)
-            .zip(aggregate.iter_mut())
-            .map(|(block, slot)| move || *slot = min_max(kernel, block))
-            .collect();
-        run_tasks(parallel, &mut tasks);
-        drop(tasks);
-        aggregate
+    // `qmath.h:72-78`: the blocks go to `TryParallelFor` with a cost of `block_size` floats read, 2 bytes written and
+    // `block_size` cycles; each range finds the minimum and maximum of all its values in one call, into the slot of
+    // its first block (the slots of the other blocks keep their start, which leaves the result as it is).
+    let num_blocks = num_of_elements.div_ceil(block_size.max(1)).max(1);
+    let cost = TensorOpCost {
+        bytes_loaded: block_size as f64 * 4.0,
+        bytes_stored: 2.0,
+        compute_cycles: block_size as f64,
     };
+    let ranges = blocks(num_blocks, &cost, degree_of_parallelism(parallel));
+    let mut aggregate = vec![(f32::MAX, f32::MIN); ranges.len()];
+    let items: Vec<_> = ranges.into_iter().zip(aggregate.iter_mut()).collect();
+    let run: Result<(), std::convert::Infallible> =
+        try_simple_parallel_for(parallel, items, &|_, (range, slot)| {
+            let end = (range.end * block_size).min(num_of_elements);
+            *slot = min_max(kernel, &data[range.start * block_size..end]);
+            Ok(())
+        });
+    let Ok(()) = run;
 
     let (mut min, mut max) = aggregate[0];
     for &(block_min, block_max) in &aggregate[1..] {
@@ -110,20 +156,20 @@ pub(crate) fn par_quantize_linear_std<T: QuantInt>(
     scale: f32,
     zero_point: T,
 ) -> Result<(), QuantError> {
-    let num_blocks = input.len().div_ceil(PAR_QUANTIZE_BLOCK_SIZE);
-    if parallel.degree_of_parallelism() <= 1 || num_blocks <= 1 || input.len() != output.len() {
+    if input.len() != output.len() {
         return quantize_linear(kernel, input, output, scale, zero_point);
     }
-    let mut results = vec![Ok(()); num_blocks];
-    let mut tasks: Vec<_> = input
-        .chunks(PAR_QUANTIZE_BLOCK_SIZE)
-        .zip(output.chunks_mut(PAR_QUANTIZE_BLOCK_SIZE))
-        .zip(results.iter_mut())
-        .map(|((x, y), result)| move || *result = quantize_linear(kernel, x, y, scale, zero_point))
-        .collect();
-    run_tasks(parallel, &mut tasks);
-    drop(tasks);
-    results.into_iter().collect()
+    // `qmath.h:128-135`: blocks of 128 floats read, 128 bytes written and 256 cycles.
+    let block = PAR_QUANTIZE_BLOCK_SIZE as f64;
+    let cost = TensorOpCost {
+        bytes_loaded: block * 4.0,
+        bytes_stored: block,
+        compute_cycles: block * 2.0,
+    };
+    try_parallel_for_blocks(parallel, output, PAR_QUANTIZE_BLOCK_SIZE, &cost, &|range, y| {
+        let start = range.start * PAR_QUANTIZE_BLOCK_SIZE;
+        quantize_linear(kernel, &input[start..start + y.len()], y, scale, zero_point)
+    })
 }
 
 /// The sizes of a blocked quantization: `k` values on the axis, `n` after it, and the `quant_block_size` along
@@ -177,15 +223,21 @@ pub(crate) fn blocked_quantize_not_last_axis<T: QuantInt>(
                 T::from_i32(quantize_not_last_axis_value(input[output_idx + i], sc, zp, low, high));
         }
     };
-    let blocks = output.chunks_mut(n_dim).flat_map(|row| row.chunks_mut(thread_block_size));
-    if parallel.degree_of_parallelism() <= 1 {
-        blocks.enumerate().for_each(|(begin, out)| block(begin, out));
-        return;
-    }
-    let block = &block;
-    let mut tasks: Vec<_> =
-        blocks.enumerate().map(|(begin, out)| move || block(begin, out)).collect();
-    run_tasks(parallel, &mut tasks);
+    let items: Vec<&mut [T]> =
+        output.chunks_mut(n_dim).flat_map(|row| row.chunks_mut(thread_block_size)).collect();
+    // `qmath.h:464-471`: a block of `thread_block_size` reads two floats and writes one `T` per value, 2 cycles each.
+    let tbs = thread_block_size as f64;
+    let cost = TensorOpCost {
+        bytes_loaded: tbs * 8.0,
+        bytes_stored: tbs * size_of::<T>() as f64,
+        compute_cycles: tbs * 2.0,
+    };
+    let run: Result<(), std::convert::Infallible> =
+        try_parallel_for_items(parallel, items, &cost, &|begin, out| {
+            block(begin, out);
+            Ok(())
+        });
+    let Ok(()) = run;
 }
 
 /// The original's `BlockedQuantizeLinear<float, TOut, 0>::opLastAxis`: the quantize axis is the last one and each
@@ -212,25 +264,19 @@ pub(crate) fn blocked_quantize_last_axis<T: QuantInt>(
         let zp = zero_point.map_or(T::from_i32(0), |z| z[begin]);
         quantize_linear(kernel, x, y, scale[begin], zp)
     };
-    let mut blocks = input
+    let items: Vec<(&[f32], &mut [T])> = input
         .chunks(k_dim)
         .zip(output.chunks_mut(k_dim))
         .flat_map(|(x, y)| x.chunks(quant_block_size).zip(y.chunks_mut(quant_block_size)))
-        .enumerate();
-    if parallel.degree_of_parallelism() <= 1 {
-        return blocks.try_for_each(|(begin, (x, y))| block(begin, x, y));
-    }
-    let blocks: Vec<_> = blocks.collect();
-    let mut results = vec![Ok(()); blocks.len()];
-    let block = &block;
-    let mut tasks: Vec<_> = blocks
-        .into_iter()
-        .zip(results.iter_mut())
-        .map(|((begin, (x, y)), result)| move || *result = block(begin, x, y))
         .collect();
-    run_tasks(parallel, &mut tasks);
-    drop(tasks);
-    results.into_iter().collect()
+    // `qmath.h:518-521`: a quantization block reads its floats and writes its `T`s, 2 cycles a value.
+    let qbs = quant_block_size as f64;
+    let cost = TensorOpCost {
+        bytes_loaded: qbs * 4.0,
+        bytes_stored: qbs * size_of::<T>() as f64,
+        compute_cycles: qbs * 2.0,
+    };
+    try_parallel_for_items(parallel, items, &cost, &|begin, (x, y)| block(begin, x, y))
 }
 
 #[cfg(test)]
@@ -327,6 +373,61 @@ mod tests {
         let (scale, zp) = get_quantization_parameter::<u8>(&FourThreads, kernel(), &extreme);
         assert_eq!(scale, 16.0 / 255.0);
         assert_eq!(zp, 112);
+    }
+
+    /// A job of four threads that counts the tasks it runs.
+    struct Counting(std::cell::Cell<usize>);
+
+    impl Parallel for Counting {
+        fn degree_of_parallelism(&self) -> usize {
+            4
+        }
+
+        fn run(&self, tasks: &mut [&mut (dyn FnMut() + Send)]) {
+            self.0.set(self.0.get() + tasks.len());
+            for task in tasks {
+                task();
+            }
+        }
+    }
+
+    /// The tasks `run` hands to a job of four threads.
+    fn tasks_of(run: impl FnOnce(&dyn Parallel)) -> usize {
+        let job = Counting(std::cell::Cell::new(0));
+        run(&job);
+        job.0.into_inner()
+    }
+
+    /// `qmath.h:72-73,128-135,518-521`: `TryParallelFor` with the original's cost of a block. Four threads:
+    /// - the minimum and maximum of 1,000,000 floats, 32 blocks of 31,360 that cost 52,920 cycles each, ranges of 2
+    ///   blocks: 16 tasks; 300 floats are one range on the calling thread;
+    /// - `ParQuantizeLinearStd` of 1,000,000 floats, 7,813 blocks of 128 at 366 cycles, ranges of 489: 16 tasks;
+    /// - the blocked quantization along the last axis of 64 × 4,096 in blocks of 128, 2,048 blocks at 366 cycles,
+    ///   ranges of 128: 16 tasks.
+    #[test]
+    fn quantize_helpers_split_as_the_original_try_parallel_for() {
+        let x: Vec<f32> = (0..1_000_000).map(|i| ((i % 1000) as f32 - 400.0) * 0.25).collect();
+        let k = kernel();
+        let whole = get_quantization_parameter::<u8>(&Sequential, k, &x);
+        let mut split = (0.0, 0);
+        assert_eq!(tasks_of(|p| split = get_quantization_parameter::<u8>(p, k, &x)), 16);
+        assert_eq!(split, whole);
+        let mut small = (0.0, 0);
+        assert_eq!(tasks_of(|p| small = get_quantization_parameter::<u8>(p, k, &x[..300])), 0);
+        assert_eq!(small, get_quantization_parameter::<u8>(&Sequential, k, &x[..300]));
+        let (mut a, mut b) = (vec![0u8; x.len()], vec![0u8; x.len()]);
+        par_quantize_linear_std(&Sequential, k, &x, &mut a, 0.5, 100).unwrap();
+        let tasks = tasks_of(|p| par_quantize_linear_std(p, k, &x, &mut b, 0.5, 100).unwrap());
+        assert_eq!((tasks, a == b), (16, true));
+        let x = &x[..64 * 4096];
+        let scales: Vec<f32> = (0..64 * 32).map(|i| 0.1 + (i % 5) as f32 * 0.05).collect();
+        let sizes = Blocked { k: 4096, n: 1, quant_block_size: 128 };
+        let (mut a, mut b) = (vec![0u8; x.len()], vec![0u8; x.len()]);
+        blocked_quantize_last_axis(&Sequential, k, x, &scales, None, &mut a, sizes).unwrap();
+        let tasks = tasks_of(|p| {
+            blocked_quantize_last_axis(p, k, x, &scales, None, &mut b, sizes).unwrap();
+        });
+        assert_eq!((tasks, a == b), (16, true));
     }
 
     #[test]
