@@ -1,5 +1,6 @@
 // Origin: de474fd9cb3ba38ab02c9f6d97400038d719f63e80d7d2dd583bca03f7ed81da
 // Origin: 93f4874452958eedbc6a532031b93c8fb572d39afe101436f04dbd79a0fb0d73
+// Origin: db59b5283754d7e323a96d8f4014c4e2c3ba78e892062185091fe66e378c821c
 //! The kernels of the 8-bit products and which one runs each combination of signs, as the original's
 //! `MlasGemmQuantGetDispatch` and the dispatch tables its platform fills for each instruction set.
 //!
@@ -145,6 +146,31 @@ impl Path {
         }
     }
 
+    /// The rows of one call of the kernel (`StrideM` of the original's dispatch). On x86_64 the AVX-VNNI and AVX-512
+    /// levels keep the AVX2 dispatches, whose stride is 6.
+    pub(crate) fn stride_m(self) -> usize {
+        match self {
+            Path::Scalar => 16,
+            #[cfg(target_arch = "aarch64")]
+            Path::NeonWiden => 4,
+            #[cfg(target_arch = "aarch64")]
+            Path::Udot | Path::Sdot | Path::Ummla | Path::Smmla => 8,
+            #[cfg(target_arch = "x86_64")]
+            Path::Sse2Widen | Path::Sse41Maddubs => 1,
+            #[cfg(target_arch = "x86_64")]
+            Path::Avx2Maddubs
+            | Path::Avx2Widen
+            | Path::AvxVnni
+            | Path::Avx512Maddubs
+            | Path::Avx512Vnni
+            | Path::Avx512Widen => 6,
+            #[cfg(target_arch = "x86_64")]
+            Path::VnniInt8Uu | Path::VnniInt8Ss | Path::VnniInt8Su => 4,
+            #[cfg(target_arch = "x86_64")]
+            Path::Amx => 32,
+        }
+    }
+
     /// Whether the kernel adds the products of each pair of `K` in 16 bits with saturation.
     pub(crate) fn saturates(self) -> bool {
         #[cfg(target_arch = "x86_64")]
@@ -273,6 +299,12 @@ impl QuantKernel {
     #[must_use]
     pub fn saturates(self, a_signed: bool, b_signed: bool) -> bool {
         self.path(a_signed, b_signed).saturates()
+    }
+
+    /// The rows of one call of the kernel of a product of these signs (`MlasQgemmGetKernelOutputCnt`).
+    #[must_use]
+    pub fn kernel_output_count(self, a_signed: bool, b_signed: bool) -> usize {
+        self.path(a_signed, b_signed).stride_m()
     }
 
     /// The kernel that runs a product of these signs.

@@ -69,8 +69,15 @@ impl Conv {
 
     /// Runs the node, with every input but `x` a constant of the graph when `constant`; its output and the routine.
     fn run(&self, constant: bool) -> (Vec<u8>, ConvPath) {
+        let (out, path, _) = self.run_on(constant, 1);
+        (out, path)
+    }
+
+    /// [`Conv::run`] on `threads` threads, with the tasks the run split into.
+    fn run_on(&self, constant: bool, threads: usize) -> (Vec<u8>, ConvPath, usize) {
         let m = self.w_dims[0];
         let mut test = OpTester::with_opset("QLinearConv", 10);
+        test.set_threads(threads);
         test.add_attribute_int("group", self.group as i64);
         test.add_attribute_ints("pads", &[self.pad as i64; 4]);
         test.add_input::<u8>(&self.x_dims, &self.x);
@@ -97,7 +104,7 @@ impl Conv {
         LAST_PATH.with(|p| p.set(None));
         let outputs = test.outputs().expect("QLinearConv runs");
         let path = LAST_PATH.with(|p| p.get()).expect("a routine ran");
-        (outputs[0].to_vec::<u8>().expect("u8 output"), path)
+        (outputs[0].to_vec::<u8>().expect("u8 output"), path, test.tasks_run())
     }
 
     /// The direct quantized convolution.
@@ -391,6 +398,39 @@ fn a_bias_given_at_run_time_sends_symmetric_filters_to_the_symmetric_product() {
     assert_eq!(path, conv.expected_path(false));
     assert_ne!(path, ConvPath::Symmetric);
     assert_close_i8(&got, &conv.reference(), 0, "runtime bias");
+}
+
+/// The threads of the split runs; under Miri one count, to keep its run short.
+const THREAD_COUNTS: &[usize] = if cfg!(miri) { &[3] } else { &[2, 3, 8, 64] };
+
+#[test]
+fn a_run_split_over_threads_gives_the_values_of_one_thread() {
+    // Shapes whose images split into several slices of pixels: the general product, the depthwise convolution.
+    for (conv, path) in [
+        (Conv::new([2, 4, 40, 40], [6, 2, 3, 3], 2, false, 130), ConvPath::Gemm),
+        (Conv::new([1, 8, 30, 30], [8, 1, 3, 3], 8, false, 125), ConvPath::Depthwise),
+    ] {
+        let (one, got_path, tasks) = conv.run_on(true, 1);
+        assert_eq!(got_path, path);
+        assert!(tasks > conv.x_dims[0], "{path:?}: {tasks} tasks");
+        assert_close(&one, &conv.reference(), 0, "one thread");
+        for &threads in THREAD_COUNTS {
+            let (got, _, _) = conv.run_on(true, threads);
+            assert_eq!(got, one, "{path:?}, {threads} threads");
+        }
+    }
+    // The symmetric convolution (or the products where it packs nothing) and the symmetric product.
+    for conv in [
+        I8Conv::new([1, 64, 4, 4], [16, 64, 3, 3], 1, 1),
+        I8Conv::new([2, 8, 60, 60], [6, 8, 1, 1], 1, 0),
+    ] {
+        let (one, path, tasks) = conv.run(true, true, 1);
+        assert!(tasks > conv.x_dims[0], "{path:?}: {tasks} tasks");
+        for &threads in THREAD_COUNTS {
+            let (got, _, _) = conv.run(true, true, threads);
+            assert_eq!(got, one, "{path:?}, {threads} threads");
+        }
+    }
 }
 
 /// Runs `conv` with every input but `x` and the bias constant.
