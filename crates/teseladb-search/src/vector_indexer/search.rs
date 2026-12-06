@@ -10,6 +10,7 @@ use super::nested::{compile, element_bytes};
 use super::segment::{Segment, Stored};
 use super::{VectorIndexer, in_range};
 use crate::indexer::{Found, FoundPassage};
+use crate::query::late_interaction;
 use crate::query::search::SearchError;
 use crate::query::vector_search::VectorQuery;
 use crate::query::vector_search::passages::{Candidate, Grouped, group};
@@ -143,6 +144,41 @@ impl VectorIndexer {
         found.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| id_order(&a.doc, &b.doc)));
         found.truncate(query.limit);
         Ok(found)
+    }
+}
+
+impl VectorIndexer {
+    /// The documents `keys` reranked by late interaction against the vectors `query` (026 FR-096, T346): the
+    /// MaxSim of [`late_interaction`] over the vectors of each document's passages at `path`, best first, at most
+    /// `limit`. A key without a vector at `path` is left out.
+    pub fn late_interaction(
+        &self,
+        path: &str,
+        query: &[Vec<f32>],
+        keys: &[Vec<u8>],
+        limit: usize,
+    ) -> Vec<(Vec<u8>, f32)> {
+        let wanted: std::collections::BTreeSet<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        let mut passages: std::collections::BTreeMap<Vec<u8>, Vec<&[f32]>> = Default::default();
+        let mut similarity = None;
+        for s in &self.segments {
+            let Some(graph) = s.graphs.iter().find(|g| g.path == path) else { continue };
+            similarity.get_or_insert(graph.hnsw.similarity());
+            for (node, owner) in graph.owners.iter().enumerate() {
+                let Some(key) = s.nodes.get(owner.node as usize).and_then(Option::as_ref) else {
+                    continue;
+                };
+                if !wanted.contains(key.as_slice()) || !s.docs.contains_key(key) {
+                    continue;
+                }
+                if let Some(v) = graph.hnsw.vectors().get(node).and_then(Option::as_deref) {
+                    passages.entry(key.clone()).or_default().push(v);
+                }
+            }
+        }
+        let Some(similarity) = similarity else { return Vec::new() };
+        let candidates: Vec<(Vec<u8>, Vec<&[f32]>)> = passages.into_iter().collect();
+        late_interaction::rerank(query, &candidates, similarity, limit)
     }
 }
 
