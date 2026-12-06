@@ -17,9 +17,11 @@ use teseladb_names::ONNX_DOMAIN_CONTRIB;
 
 use super::attention_base::{AttentionBase, MaskType, Parameters};
 use super::attention_cpu_base::{
-    AttentionBias, Inputs, MaskIndex, Outputs, apply_attention, for_each_chunk, math_error,
+    AttentionBias, Inputs, MaskIndex, Outputs, apply_attention, math_error,
 };
 use super::{CONTRIB_VERSION, T};
+use teseladb_infer::exec::parallel::{TensorOpCost, blocks, degree_of_parallelism};
+use teseladb_infer_math::parallel::try_simple_parallel;
 
 /// The input of the weights.
 const WEIGHTS: usize = 1;
@@ -80,49 +82,81 @@ impl Attention {
         );
         let qkv_hidden_size = 2 * params.hidden_size + params.v_hidden_size;
         let head_sizes = [params.head_size, params.head_size, params.v_head_size];
+        // `bert/attention.cc:253-262`: one `TryParallelFor` over the 3·B·N projections, Q, K and V of each head in turn,
+        // each costing S·H·D_in; each projection goes to a buffer of its own, scattered into Q, K and V after.
+        let units = 3 * b * n;
+        let unit_len = |i: usize| s * head_sizes[i % 3];
+        let cost = TensorOpCost::cycles(s as f64 * params.head_size as f64 * d_in as f64);
+        let ranges = blocks(units, &cost, degree_of_parallelism(ctx.parallel()));
+        let project = |i: usize, dest: &mut [f32]| -> Result<(), KernelError> {
+            let qkv_index = i % 3;
+            let (batch_index, head_index) = ((i / 3) / n, (i / 3) % n);
+            let head_size = head_sizes[qkv_index];
+            let bias_offset = qkv_index * params.hidden_size + head_index * head_size;
+            for row in dest.chunks_mut(head_size) {
+                row.copy_from_slice(&bias[bias_offset..bias_offset + head_size]);
+            }
+            let a = &input[batch_index * s * d_in..(batch_index + 1) * s * d_in];
+            match (&self.packed, weights) {
+                (Some((packed, _)), _) => PackedGemm {
+                    trans_a: Transpose::No,
+                    m: s,
+                    alpha: 1.0,
+                    a,
+                    lda: d_in,
+                    b: &packed[qkv_index][head_index],
+                    beta: 1.0,
+                }
+                .run(self.kernel, dest, head_size),
+                (None, Some(weights)) => Gemm {
+                    trans_a: Transpose::No,
+                    trans_b: Transpose::No,
+                    m: s,
+                    n: head_size,
+                    k: d_in,
+                    alpha: 1.0,
+                    a,
+                    lda: d_in,
+                    b: &weights[bias_offset..],
+                    ldb: qkv_hidden_size,
+                    beta: 1.0,
+                }
+                .run(self.kernel, dest, head_size),
+                (None, None) => return Err(invalid("Attention: the weights are missing")),
+            }
+            .map_err(math_error)
+        };
+        let mut projections = vec![0.0f32; (0..units).map(unit_len).sum()];
+        let mut rest = projections.as_mut_slice();
+        let tasks: Vec<_> = ranges
+            .into_iter()
+            .map(|range| {
+                let len = range.clone().map(unit_len).sum();
+                let (block, tail) = std::mem::take(&mut rest).split_at_mut(len);
+                rest = tail;
+                move || {
+                    let mut block = &mut *block;
+                    for i in range.clone() {
+                        let (dest, tail) = std::mem::take(&mut block).split_at_mut(unit_len(i));
+                        block = tail;
+                        project(i, dest)?;
+                    }
+                    Ok::<(), KernelError>(())
+                }
+            })
+            .collect();
+        try_simple_parallel(ctx.parallel(), tasks)?;
         let mut buffers = [
             vec![0.0f32; b * n * s * head_sizes[0]],
             vec![0.0f32; b * n * s * head_sizes[1]],
             vec![0.0f32; b * n * s * head_sizes[2]],
         ];
-        for (qkv_index, buffer) in buffers.iter_mut().enumerate() {
-            let head_size = head_sizes[qkv_index];
-            for_each_chunk(ctx.parallel(), buffer, s * head_size, &|i, dest| {
-                let (batch_index, head_index) = (i / n, i % n);
-                let bias_offset = qkv_index * params.hidden_size + head_index * head_size;
-                for row in dest.chunks_mut(head_size) {
-                    row.copy_from_slice(&bias[bias_offset..bias_offset + head_size]);
-                }
-                let a = &input[batch_index * s * d_in..(batch_index + 1) * s * d_in];
-                match (&self.packed, weights) {
-                    (Some((packed, _)), _) => PackedGemm {
-                        trans_a: Transpose::No,
-                        m: s,
-                        alpha: 1.0,
-                        a,
-                        lda: d_in,
-                        b: &packed[qkv_index][head_index],
-                        beta: 1.0,
-                    }
-                    .run(self.kernel, dest, head_size),
-                    (None, Some(weights)) => Gemm {
-                        trans_a: Transpose::No,
-                        trans_b: Transpose::No,
-                        m: s,
-                        n: head_size,
-                        k: d_in,
-                        alpha: 1.0,
-                        a,
-                        lda: d_in,
-                        b: &weights[bias_offset..],
-                        ldb: qkv_hidden_size,
-                        beta: 1.0,
-                    }
-                    .run(self.kernel, dest, head_size),
-                    (None, None) => return Err(invalid("Attention: the weights are missing")),
-                }
-                .map_err(math_error)
-            })?;
+        let mut offset = 0;
+        for i in 0..units {
+            let len = unit_len(i);
+            buffers[i % 3][(i / 3) * len..(i / 3 + 1) * len]
+                .copy_from_slice(&projections[offset..offset + len]);
+            offset += len;
         }
         let [q, k, v] = buffers;
         Ok(Projections { q, k, v })

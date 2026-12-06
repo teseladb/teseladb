@@ -7,7 +7,8 @@ use std::cell::Cell;
 use teseladb_infer::exec::Parallel;
 use teseladb_infer::exec::parallel::TensorOpCost;
 
-use super::attention_cpu_base::{ChunkSplit, for_each_chunk_split, gemm_batches, softmax_batches};
+use super::attention_cpu_base::{ChunkSplit, for_each_chunk_split, softmax_threaded_in_place};
+use teseladb_infer_math::platform::FloatKernel;
 
 /// A job of `threads` threads whose tasks run in turn on the calling thread, counted.
 struct Threads {
@@ -33,37 +34,45 @@ fn job(threads: usize) -> Threads {
 }
 
 /// `MlasComputeSoftmax` (`mlas/lib/compute.cpp:1063-1079`): the threads of the job, at most one per row and one per
-/// 16,384 elements, plus one.
+/// 16,384 elements, plus one; the math library splits the rows.
 #[test]
 fn a_softmax_takes_the_threads_of_the_math_library() {
-    assert_eq!(softmax_batches(&job(4), 10, 100), 1);
-    assert_eq!(softmax_batches(&job(4), 400, 100), 3);
-    assert_eq!(softmax_batches(&job(4), 3, 100_000), 3);
-    assert_eq!(softmax_batches(&job(4), 4_000, 100), 4);
+    for (rows, width, tasks) in [(10, 100, 0), (400, 100, 3), (3, 100_000, 3), (4_000, 100, 4)] {
+        let threads = job(4);
+        let mut data = vec![0.0f32; rows * width];
+        softmax_threaded_in_place(&threads, FloatKernel::scalar(), &mut data, width)
+            .expect("softmax");
+        assert_eq!(threads.tasks.get(), tasks);
+        assert!(data.iter().all(|&v| v == 1.0 / width as f32));
+    }
 }
 
-/// `MlasGemmBatch` (`mlas/lib/sgemm.cpp:1545-1595`): one product of fewer than 65,536 multiplications runs on the
-/// calling thread; a batch of several runs one task per product.
+/// The heads of GroupQueryAttention go to `TryParallelFor` with the original's cost of a head
+/// (`bert/gqa_attention_base.h:1338-1356, 1589-1614`): 32 heads of one token over 128 positions of 64 take blocks of
+/// two heads at 4 threads; 2 heads of one token over 8 positions do not pay a second thread.
 #[test]
-fn a_batch_of_products_takes_one_task_per_product() {
-    assert_eq!(gemm_batches(&job(4), 1, (8, 8, 8)), 1);
-    assert_eq!(gemm_batches(&job(4), 6, (8, 8, 8)), 6);
-    assert_eq!(gemm_batches(&job(1), 6, (8, 8, 8)), 6);
+fn group_query_heads_split_by_the_cost_of_a_head() {
+    use teseladb_infer::exec::parallel::blocks;
+
+    use super::gqa_attention_base::{probs_cost, vx_cost};
+    assert_eq!(blocks(32, &probs_cost(1, 64, 128), 4).len(), 16);
+    assert_eq!(blocks(32, &vx_cost(1, 64, 128), 4).len(), 16);
+    assert_eq!(blocks(2, &probs_cost(1, 8, 8), 4).len(), 1);
 }
 
-/// A step split by batches runs that many tasks with the chunks of `PartitionWork`, and one by cost the blocks of its
-/// cost; with one thread neither splits.
+/// A step split by cost runs the blocks of its cost; with one thread it does not split.
 #[test]
-fn the_chunks_of_a_step_split_by_batches_or_by_cost() {
+fn the_chunks_of_a_step_split_by_cost() {
     let mut data = vec![0.0f32; 10 * 4];
     let mark = |i: usize, chunk: &mut [f32], _: Option<&mut [f32]>| {
         chunk.fill(i as f32);
         Ok(())
     };
+    let heavy = TensorOpCost { bytes_loaded: 0.0, bytes_stored: 0.0, compute_cycles: 1_000_000.0 };
     let three = job(3);
-    for_each_chunk_split(&three, (&mut data, None), 4, &ChunkSplit::Batches(3), &mark)
-        .expect("batches");
-    assert_eq!(three.tasks.get(), 3);
+    for_each_chunk_split(&three, (&mut data, None), 4, &ChunkSplit::Cost(heavy), &mark)
+        .expect("heavy");
+    assert!(three.tasks.get() > 1);
     assert!(data.chunks(4).enumerate().all(|(i, c)| c.iter().all(|&v| v == i as f32)));
     let cheap = TensorOpCost { bytes_loaded: 16.0, bytes_stored: 16.0, compute_cycles: 4.0 };
     let cost = job(3);
@@ -71,7 +80,7 @@ fn the_chunks_of_a_step_split_by_batches_or_by_cost() {
         .expect("cost");
     assert_eq!(cost.tasks.get(), 0, "ten cheap chunks do not pay a second thread");
     let one = job(1);
-    for_each_chunk_split(&one, (&mut data, None), 4, &ChunkSplit::Batches(3), &mark)
+    for_each_chunk_split(&one, (&mut data, None), 4, &ChunkSplit::Cost(heavy), &mark)
         .expect("one thread");
     assert_eq!(one.tasks.get(), 0);
 }
