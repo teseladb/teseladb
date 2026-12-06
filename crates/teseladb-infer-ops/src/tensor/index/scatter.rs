@@ -22,6 +22,7 @@ use teseladb_infer::tensor::{DataType, Element, Tensor};
 use super::{
     INDEX_TYPES, Range, T, TIND, def, handle_negative_axis, indices_of, layout_copy, shape_text,
 };
+use crate::spans::{run_spans, unit_spans};
 
 const SCATTER_RANGES: &[Range] = &[(9, Some(10))];
 const SCATTER_ELEMENTS_RANGES: &[Range] =
@@ -195,36 +196,10 @@ fn apply_slices_threaded<E: Combine + Send + Sync>(
     if ranges.len() <= 1 || run == 0 || !disjoint {
         return apply_slices(out, updates, places, run, reduction);
     }
-    let block_of: Vec<usize> =
-        ranges.iter().enumerate().flat_map(|(b, r)| r.clone().map(move |_| b)).collect();
-    let mut owned: Vec<Vec<(usize, &mut [E])>> = ranges.iter().map(|_| Vec::new()).collect();
-    let (mut rest, mut at) = (out, 0usize);
-    for i in order {
-        let (_, tail) = std::mem::take(&mut rest).split_at_mut(places[i] - at);
-        let (mine, tail) = tail.split_at_mut(run);
-        rest = tail;
-        at = places[i] + run;
-        owned[block_of[i]].push((i, mine));
-    }
-    let mut results: Vec<Result<(), KernelError>> = ranges.iter().map(|_| Ok(())).collect();
-    {
-        let mut tasks: Vec<_> = owned
-            .into_iter()
-            .zip(results.iter_mut())
-            .map(|(mut list, result)| {
-                move || {
-                    list.sort_unstable_by_key(|(i, _)| *i);
-                    *result = list.iter_mut().try_for_each(|(i, slice)| {
-                        combine_slice(slice, &updates[*i * run..(*i + 1) * run], reduction)
-                    });
-                }
-            })
-            .collect();
-        let mut refs: Vec<&mut (dyn FnMut() + Send)> =
-            tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
-        parallel.run(&mut refs);
-    }
-    results.into_iter().collect()
+    let spans = unit_spans(&ranges, run, |i| places[i]);
+    run_spans(parallel, out, spans, ranges.len(), &|i, slice| {
+        combine_slice(slice, &updates[i * run..(i + 1) * run], reduction)
+    })
 }
 
 /// The kernel of Scatter and ScatterElements: its attributes `axis` and `reduction`.

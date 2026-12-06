@@ -14,6 +14,7 @@ use teseladb_infer::exec::{
 use teseladb_infer::tensor::{DataType, Element};
 
 use super::{Range as VersionRange, T, def, shape_of};
+use crate::spans::{Span, run_spans, unit_spans};
 
 const RANGES: &[VersionRange] = &[(8, Some(12)), (13, None)];
 
@@ -84,49 +85,19 @@ fn groups(dims: &[usize], out: &[usize]) -> Option<Groups> {
     Some(Groups { input, output, expand })
 }
 
-/// Cuts each span `(start, len)` of `spans`, in ascending order and disjoint, out of `out`, and hands it to the block
-/// its owner belongs to.
-fn carve<'a, E>(
-    out: &'a mut [E],
-    spans: &[(usize, usize, usize)],
-    blocks_count: usize,
-) -> Vec<Vec<(usize, &'a mut [E])>> {
-    let mut owned: Vec<Vec<(usize, &mut [E])>> = (0..blocks_count).map(|_| Vec::new()).collect();
-    let (mut rest, mut at) = (out, 0usize);
-    for &(block, start, len) in spans {
-        let (_, tail) = std::mem::take(&mut rest).split_at_mut(start - at);
-        let (mine, tail) = tail.split_at_mut(len);
-        rest = tail;
-        at = start + len;
-        owned[block].push((start, mine));
-    }
-    owned
-}
-
-/// Runs `f` on every span of each block, the blocks at once on the job's threads, or in turn on the calling thread
-/// for one block.
+/// Runs `f` on every span, the blocks at once on the job's threads.
 fn run_blocks<E: Send>(
     parallel: &dyn Parallel,
-    owned: Vec<Vec<(usize, &mut [E])>>,
+    y: &mut [E],
+    (spans, blocks): (Vec<Span>, usize),
     f: &(dyn Fn(usize, &mut [E]) + Sync),
 ) {
-    let mut tasks: Vec<_> = owned
-        .into_iter()
-        .map(|mut list| {
-            move || {
-                for (start, span) in &mut list {
-                    f(*start, span);
-                }
-            }
-        })
-        .collect();
-    if tasks.len() <= 1 {
-        tasks.iter_mut().for_each(|task| task());
-        return;
-    }
-    let mut refs: Vec<&mut (dyn FnMut() + Send)> =
-        tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
-    parallel.run(&mut refs);
+    let done: Result<(), std::convert::Infallible> =
+        run_spans(parallel, y, spans, blocks, &|key, span| {
+            f(key, span);
+            Ok(())
+        });
+    let Ok(()) = done;
 }
 
 /// The blocks of `count` units of `cost` when the original splits them, else one.
@@ -176,28 +147,19 @@ fn broadcast<E: Element + Send + Sync>(
     let per_thread = distribute_count / degree_of_parallelism(parallel);
     let cost = TensorOpCost::cycles((copy_len * std::mem::size_of::<E>()) as f64);
     let ranges = split_when(parallel, per_thread > SPLIT_DISTRIBUTE, distribute_count, &cost);
-    let spans: Vec<(usize, usize, usize)> = ranges
-        .iter()
-        .enumerate()
-        .flat_map(|(b, r)| r.clone().map(move |i| (b, i)))
-        .map(|(b, i)| (b, offsets[i], copy_len))
-        .collect();
-    run_blocks(parallel, carve(y, &spans, ranges.len()), &|start, span| {
-        let from = offsets.partition_point(|&o| o < start) * copy_len;
-        span.copy_from_slice(&x[from..from + copy_len]);
+    let spans = unit_spans(&ranges, copy_len, |i| offsets[i]);
+    run_blocks(parallel, y, (spans, ranges.len()), &|i, span| {
+        span.copy_from_slice(&x[i * copy_len..(i + 1) * copy_len]);
     });
     let ranges = split_when(parallel, per_thread > SPLIT_COPY, distribute_count, &cost);
     for level in (0..=last).rev() {
         let group = g.output[level];
         let first = group / g.expand[level];
-        let spans: Vec<(usize, usize, usize)> = ranges
-            .iter()
-            .enumerate()
-            .flat_map(|(b, r)| r.clone().map(move |j| (b, j)))
-            .filter(|&(_, j)| offsets[j].is_multiple_of(group))
-            .map(|(b, j)| (b, offsets[j], group))
+        let spans: Vec<Span> = unit_spans(&ranges, group, |j| offsets[j])
+            .into_iter()
+            .filter(|span| span.start.is_multiple_of(group))
             .collect();
-        run_blocks(parallel, carve(y, &spans, ranges.len()), &|_, span| double(span, first));
+        run_blocks(parallel, y, (spans, ranges.len()), &|_, span| double(span, first));
     }
 }
 

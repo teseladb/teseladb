@@ -5,6 +5,7 @@
 //! `RotaryEmbedding_RejectsTotalElementsOverflow` is written by hand: the original calls its
 //! `RunRotaryEmbedding<float>` directly.
 
+use teseladb_infer_math::parallel::CallingThread;
 use teseladb_infer_math::platform::FloatKernel;
 
 use crate::llm::rotary_embedding::{PositionIdsFormat, RotaryParameters, run_rotary_embedding};
@@ -73,7 +74,7 @@ fn rotary_embedding_rejects_total_elements_overflow() {
     };
     let position_ids: [i64; 1] = [0];
     let status = run_rotary_embedding(
-        FloatKernel::detect(),
+        (FloatKernel::detect(), &CallingThread),
         &parameters,
         &[],
         &position_ids,

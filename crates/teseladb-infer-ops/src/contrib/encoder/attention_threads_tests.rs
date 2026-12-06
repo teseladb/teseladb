@@ -102,6 +102,44 @@ fn multi_head_attention_prepares_its_inputs_and_splits_its_tasks_as_the_original
     assert_eq!(tasks_at_four(&|| mha(false)), 4);
 }
 
+/// RotaryEmbedding of 2 batches of 128 tokens, 8 heads of 64, of the contrib domain or of the standard one.
+fn rotary(contrib: bool) -> OpTester {
+    let (b, s, n, h) = (2, 128, 8, 64);
+    let mut t = if contrib {
+        OpTester::with_domain("RotaryEmbedding", CONTRIB_VERSION, ONNX_DOMAIN_CONTRIB)
+    } else {
+        OpTester::with_opset("RotaryEmbedding", 23)
+    };
+    t.add_attribute_int("num_heads", n as i64);
+    t.add_input::<f32>(&[b, s, n * h], &uniform(1, b * s * n * h, -1.0, 1.0));
+    let positions: Vec<i64> = (0..(b * s) as i64).map(|i| i % s as i64).collect();
+    if contrib {
+        t.add_input::<i64>(&[b, s], &positions);
+    }
+    t.add_input::<f32>(&[s, h / 2], &uniform(2, s * h / 2, -1.0, 1.0));
+    t.add_input::<f32>(&[s, h / 2], &uniform(3, s * h / 2, -1.0, 1.0));
+    if !contrib {
+        t.add_input::<i64>(&[b, s], &positions);
+    }
+    t.add_output::<f32>(&[b, s, n * h], &vec![0.0; b * s * n * h]);
+    t
+}
+
+/// `contrib_ops/cpu/bert/rotary_embedding.cc:137-142` and `core/providers/cpu/llm/rotary_embedding.cc:115-120`:
+/// `TryParallelFor` over the 2,048 heads of every token at `2 · 64 · 4 + 32 · 64` cycles each.
+#[test]
+fn rotary_embedding_splits_its_heads_by_their_cost() {
+    let blocks = teseladb_infer::exec::parallel::blocks(
+        2048,
+        &teseladb_infer::exec::parallel::TensorOpCost::cycles(2560.0),
+        4,
+    )
+    .len();
+    assert!(blocks > 1);
+    assert_eq!(tasks_at_four(&|| rotary(true)), blocks);
+    assert_eq!(tasks_at_four(&|| rotary(false)), blocks);
+}
+
 /// `linear_attention.cc:474-504`: `TryParallelFor` over the 8 pairs of batch and head at `3 · 64 · 32 · 32` cycles
 /// each, one block per pair at 4 threads.
 #[test]

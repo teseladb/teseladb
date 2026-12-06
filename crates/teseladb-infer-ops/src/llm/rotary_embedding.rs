@@ -12,15 +12,17 @@
 //! The kernel is that of float; the original's 16-bit one stays out with its type. The dimensions are checked to fit
 //! in the 32-bit integers of the original and their products in its offsets, with its messages.
 
+use teseladb_infer::exec::parallel::{TensorOpCost, blocks, degree_of_parallelism};
 use teseladb_infer::exec::{
     KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
-    OpKernel,
+    OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, Tensor};
 use teseladb_infer_math::func;
 use teseladb_infer_math::platform::FloatKernel;
 
 use super::rotary_embedding_int32_utils::{add_offset, mul_int32, mul_offset, narrow};
+use crate::spans::{run_spans, unit_spans};
 
 /// The opset of the kernel.
 const OPSET: i64 = 23;
@@ -293,9 +295,17 @@ fn check_offsets(p: &RotaryParameters, position_ids: &[i64]) -> Result<usize, Ke
     Ok(loop_len)
 }
 
-/// The original's `RunRotaryEmbedding` of float: `output` from `input` with the parameters `p`.
+/// The bytes of a float.
+const FLOAT_BYTES: usize = 4;
+/// The original's cycles of one element of the rotation.
+const ROTARY_CYCLES: usize = 32;
+
+/// The original's `RunRotaryEmbedding` of float: `output` from `input` with the parameters `p`, the heads of every
+/// token split with `TryParallelFor` at `2 · H · 4 + 32 · rotary_dim` cycles each (`llm/rotary_embedding.cc:115-120`),
+/// each block writing its heads in place.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_rotary_embedding(
-    kernel: FloatKernel,
+    (kernel, parallel): (FloatKernel, &dyn Parallel),
     p: &RotaryParameters,
     input: &[f32],
     position_ids: &[i64],
@@ -307,13 +317,23 @@ pub(crate) fn run_rotary_embedding(
     let loop_len = check_offsets(p, position_ids)?;
     let (rot, half) = (p.rotary_embedding_dim, p.rotary_embedding_dim / 2);
     let out_of_range = || invalid("RotaryEmbedding: an offset is outside its tensor");
-    for ptr in 0..loop_len {
+    let offset_of = |ptr: usize| {
         let (b, s, n) = (
             ptr / p.num_heads / p.sequence_length,
             ptr / p.num_heads % p.sequence_length,
             ptr % p.num_heads,
         );
-        let offset = b * p.batch_stride + s * p.seq_stride + n * p.head_stride;
+        b * p.batch_stride + s * p.seq_stride + n * p.head_stride
+    };
+    if (0..loop_len).any(|ptr| offset_of(ptr) + p.head_size > output.len()) {
+        return Err(out_of_range());
+    }
+    let cost = TensorOpCost::cycles((p.head_size * FLOAT_BYTES * 2 + rot * ROTARY_CYCLES) as f64);
+    let ranges = blocks(loop_len, &cost, degree_of_parallelism(parallel));
+    let spans = unit_spans(&ranges, p.head_size, offset_of);
+    run_spans(parallel, output, spans, ranges.len(), &|ptr, y| {
+        let (b, s) = (ptr / p.num_heads / p.sequence_length, ptr / p.num_heads % p.sequence_length);
+        let offset = offset_of(ptr);
         let token = b * p.sequence_length + s;
         let row = match p.position_ids_format {
             PositionIdsFormat::None => token,
@@ -322,14 +342,13 @@ pub(crate) fn run_rotary_embedding(
         };
         let cache = row * half;
         let x = input.get(offset..offset + p.head_size).ok_or_else(out_of_range)?;
-        let y = output.get_mut(offset..offset + p.head_size).ok_or_else(out_of_range)?;
         let cos = cos_cache.get(cache..cache + half).ok_or_else(out_of_range)?;
         let sin = sin_cache.get(cache..cache + half).ok_or_else(out_of_range)?;
         func::rotary_one_row(kernel, &x[..rot], sin, cos, interleaved, &mut y[..rot])
             .map_err(|e| invalid(e.to_string()))?;
         y[rot..].copy_from_slice(&x[rot..]);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// The kernel: the operator's attributes.
@@ -387,8 +406,9 @@ impl OpKernel for RotaryEmbedding {
         };
         let (x, cos, sin) =
             (input.as_slice::<f32>()?, cos_cache.as_slice::<f32>()?, sin_cache.as_slice::<f32>()?);
+        let parallel = ctx.parallel();
         let y = ctx.required_output(0, *input.shape())?.as_mut_slice::<f32>()?;
-        run_rotary_embedding(self.kernel, &p, x, ids, cos, sin, y, self.interleaved)
+        run_rotary_embedding((self.kernel, parallel), &p, x, ids, cos, sin, y, self.interleaved)
     }
 
     fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
