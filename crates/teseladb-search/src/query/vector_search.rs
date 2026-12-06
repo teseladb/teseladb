@@ -12,8 +12,10 @@
 
 use teseladb_bson::{Document, Value};
 
-use super::search::SearchError;
-use crate::definition::{AutoEmbedField, Quantization, VectorDefinition, VectorField};
+use super::search::{STORED_SOURCE_MISSING, SearchError};
+use crate::definition::{
+    AutoEmbedField, Quantization, StoredSource, VectorDefinition, VectorField,
+};
 
 pub mod passages;
 
@@ -56,7 +58,13 @@ pub struct VectorQuery {
     pub filter_paths: Vec<String>,
     /// `nestedOptions.scoreMode`: how the passages of a document score it (026 FR-041).
     pub score_mode: ScoreMode,
+    /// `returnStoredSource`: the documents come back as the index's `storedSource` keeps them
+    /// (026 FR-076).
+    pub return_stored_source: bool,
 }
+
+/// The option of `$vectorSearch` that returns what the index keeps (026 FR-076).
+pub const RETURN_STORED_SOURCE: &str = "returnStoredSource";
 
 /// The text of a query that the coordinator embeds with the model of the index's field (026
 /// FR-038, FR-039), and the model the query names, if it names one.
@@ -382,7 +390,13 @@ impl VectorQuery {
             Some(_) => return Err(shape("filter", FILTER_TYPES)),
         };
         let score_mode = ScoreMode::parse(spec)?;
+        let return_stored_source = match spec.get(RETURN_STORED_SOURCE) {
+            None => false,
+            Some(Value::Boolean(b)) => *b,
+            Some(_) => return Err(shape(RETURN_STORED_SOURCE, "must be a boolean")),
+        };
         Ok(VectorQuery {
+            return_stored_source,
             index,
             path,
             exact,
@@ -440,6 +454,9 @@ impl VectorQuery {
                 field.0,
                 self.vector.len()
             )));
+        }
+        if self.return_stored_source && def.stored_source == StoredSource::None {
+            return Err(SearchError(STORED_SOURCE_MISSING.to_owned()));
         }
         for p in &self.filter_paths {
             let filtered =

@@ -759,3 +759,4 @@ mod flat;
 mod memory;
 mod options;
 pub(crate) mod passages;
+mod stored;

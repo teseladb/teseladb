@@ -913,10 +913,15 @@ impl VectorIndexer {
                     start: owner.start,
                     end: owner.end,
                 });
+                // With `returnStoredSource` the document is what the index keeps (026 FR-076).
+                let doc = match query.return_stored_source {
+                    true => self.definition.stored_source.project(&d.doc),
+                    false => d.doc.clone(),
+                };
                 found.push(Found {
                     key: key.clone(),
                     score,
-                    doc: d.doc.clone(),
+                    doc,
                     token: None,
                     details: None,
                     highlights: None,

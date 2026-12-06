@@ -8,7 +8,10 @@ use super::auto_embed::{
 };
 use super::fields::{MAX_DIMENSIONS, SIMILARITIES, int32};
 use super::graph::{GraphOptions, HNSW_OPTIONS, INDEXING_METHOD};
-use super::{DefinitionError, int_of, join, one_of, string_of, unrecognized};
+use super::{DefinitionError, StoredSource, int_of, join, one_of, string_of, unrecognized};
+
+/// The option of what the index keeps of each document (026 FR-076).
+pub const STORED_SOURCE: &str = "storedSource";
 
 /// The field types of a `vectorSearch` index, in the reference search server's order.
 pub const VECTOR_FIELD_TYPES: [&str; 5] =
@@ -49,6 +52,8 @@ pub enum VectorField {
 pub struct VectorDefinition {
     /// Fields, in the order given.
     pub fields: Vec<VectorField>,
+    /// What the index keeps of each document for `returnStoredSource` (026 FR-076).
+    pub stored_source: StoredSource,
 }
 
 impl VectorDefinition {
@@ -65,7 +70,7 @@ impl VectorDefinition {
         ctx: &EmbedContext<'_>,
     ) -> Result<VectorDefinition, DefinitionError> {
         let read = VectorDefinition::read(def)?;
-        Ok(VectorDefinition { fields: resolve_vector_fields(read.fields, ctx)? })
+        Ok(VectorDefinition { fields: resolve_vector_fields(read.fields, ctx)?, ..read })
     }
 
     /// Reads a `vectorSearch` definition as stored, with its automatic embedding fields as given:
@@ -88,13 +93,18 @@ impl VectorDefinition {
                 }
             })
             .collect::<Result<Vec<VectorField>, _>>()?;
-        Ok(VectorDefinition { fields })
+        let stored_source = StoredSource::parse(def.get(STORED_SOURCE), STORED_SOURCE)?;
+        Ok(VectorDefinition { fields, stored_source })
     }
 
     /// The definition as the reference search server shows it.
     pub fn normalized(&self) -> Document {
         let all = self.fields.iter().map(|f| Value::Document(f.normalized())).collect();
-        Document::new().with("fields", Value::Array(all))
+        let mut d = Document::new().with("fields", Value::Array(all));
+        if let Some(s) = self.stored_source.normalized() {
+            d.push(STORED_SOURCE, s);
+        }
+        d
     }
 }
 
