@@ -275,7 +275,7 @@ struct ScatterNd {
 }
 
 /// The original's `ScatterND::ValidateShapes`.
-fn validate_scatter_nd(
+pub(super) fn validate_scatter_nd(
     dims: &[usize],
     index_dims: &[usize],
     update_dims: &[usize],
@@ -294,6 +294,12 @@ fn validate_scatter_nd(
         ));
     }
     let leading = &index_dims[..index_dims.len() - 1];
+    // The original's check of 1.31.1: an index into a dimension of size 0 can never be valid.
+    if leading.iter().product::<usize>() > 0 && dims[..last].contains(&0) {
+        return Err(KernelError::Invalid(
+            "indices must be empty when an indexed data dimension has size 0".into(),
+        ));
+    }
     let valid = update_dims.len() + last == dims.len() + index_dims.len() - 1
         && update_dims.get(..leading.len()) == Some(leading)
         && update_dims.get(leading.len()..) == Some(&dims[last..]);
@@ -322,25 +328,34 @@ impl OpKernel for ScatterNd {
         for i in (1..dims.len()).rev() {
             strides[i - 1] = strides[i] * dims[i];
         }
-        let values = indices_of(indices)?;
-        let places: Vec<usize> = values
-            .chunks(last.max(1))
-            .take(values.len().checked_div(last).unwrap_or(0))
-            .map(|row| {
-                row.iter().enumerate().try_fold(0usize, |offset, (j, &index)| {
-                    let limit = dims[j] as i64;
-                    if index >= limit || index < -limit {
-                        return Err(KernelError::Invalid(format!(
-                            "invalid indice found, indice = {index}"
-                        )));
-                    }
-                    Ok(offset
-                        + (if index < 0 { index + limit } else { index }) as usize * strides[j])
-                })
-            })
-            .collect::<Result<_, _>>()?;
         let output = ctx.required_output(0, *data.shape())?;
         layout_copy(data, output)?;
+        // As the original of 1.31.1: one update per row of the indices, also when a row is empty (an index depth of
+        // 0 updates the whole tensor), and nothing to do when either count is 0.
+        let count: usize = index_dims[..index_dims.len() - 1].iter().product();
+        if run == 0 || count == 0 {
+            return Ok(());
+        }
+        let values = indices_of(indices)?;
+        let places: Vec<usize> = if last == 0 {
+            vec![0; count]
+        } else {
+            values
+                .chunks(last)
+                .map(|row| {
+                    row.iter().enumerate().try_fold(0usize, |offset, (j, &index)| {
+                        let limit = dims[j] as i64;
+                        if index >= limit || index < -limit {
+                            return Err(KernelError::Invalid(format!(
+                                "invalid indice found, indice = {index}"
+                            )));
+                        }
+                        Ok(offset
+                            + (if index < 0 { index + limit } else { index }) as usize * strides[j])
+                    })
+                })
+                .collect::<Result<_, _>>()?
+        };
         with_element!(data.dtype(), E => apply_slices::<E>(
             output.as_mut_slice::<E>()?,
             updates.as_slice::<E>()?,

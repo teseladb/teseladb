@@ -220,8 +220,13 @@ fn scatter_case(
 #[test]
 fn linear_write_index_addition_overflow() {
     let zeros = [0.0; 4];
-    let mut test =
-        scatter_case("linear", (&[1, 4, 1], &zeros), (&[1, 2, 1], &[1.0, 2.0]), Some(&[i64::MAX]), &zeros);
+    let mut test = scatter_case(
+        "linear",
+        (&[1, 4, 1], &zeros),
+        (&[1, 2, 1], &[1.0, 2.0]),
+        Some(&[i64::MAX]),
+        &zeros,
+    );
     test.run_expect_failure("exceeds max_sequence_length");
 }
 
@@ -230,8 +235,14 @@ fn linear_write_index_addition_overflow() {
 fn circular_large_write_index_wraps_without_overflow() {
     let zeros = [0.0; 4];
     let expected = [2.0, 0.0, 0.0, 1.0];
-    scatter_case("circular", (&[1, 4, 1], &zeros), (&[1, 2, 1], &[1.0, 2.0]), Some(&[i64::MAX]), &expected)
-        .run();
+    scatter_case(
+        "circular",
+        (&[1, 4, 1], &zeros),
+        (&[1, 2, 1], &[1.0, 2.0]),
+        Some(&[i64::MAX]),
+        &expected,
+    )
+    .run();
 }
 
 // TensorScatterTest.Circular_ZeroSequenceLengthIsNoOp
@@ -244,7 +255,8 @@ fn circular_zero_sequence_length_is_no_op() {
 #[test]
 fn zero_sequence_length_without_write_indices_skips_large_batch() {
     let large_batch = i64::MAX as usize;
-    scatter_case("circular", (&[large_batch, 0, 1], &[]), (&[large_batch, 0, 1], &[]), None, &[]).run();
+    scatter_case("circular", (&[large_batch, 0, 1], &[]), (&[large_batch, 0, 1], &[]), None, &[])
+        .run();
 }
 
 // TensorScatterTest.ExplicitWriteIndicesValidatedWithZeroPrefixDimension
@@ -264,7 +276,8 @@ fn explicit_write_indices_validated_with_zero_prefix_dimension() {
 #[test]
 fn circular_zero_sequence_length_preserves_cache() {
     let cache = [1.0, 2.0, 3.0, 4.0];
-    scatter_case("circular", (&[1, 4, 1], &cache), (&[1, 0, 1], &[]), Some(&[i64::MAX]), &cache).run();
+    scatter_case("circular", (&[1, 4, 1], &cache), (&[1, 0, 1], &[]), Some(&[i64::MAX]), &cache)
+        .run();
 }
 
 // TensorScatterTest.Linear_ZeroSequenceLengthPreservesCache
