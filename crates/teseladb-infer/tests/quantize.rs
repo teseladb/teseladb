@@ -12,7 +12,7 @@
 //! and the options of `cases.tsv`): teseladb-compat builds the float models with the builders of the original's tests
 //! (MatMul, Conv, Gemm, Attention, EmbedLayerNormalization, the per-channel weight read by an Identity) and a few of
 //! its own (Gather with Transpose, LSTM, the exclusion options, a MatMul whose B is not a weight, a graph already
-//! quantized), quantizes each with the original's tool and pins both files (`scripts/quantize-cases.sha256`, fetched
+//! quantized, a MatMul whose B is a Constant node's output), quantizes each with the original's tool and pins both files (`scripts/quantize-cases.sha256`, fetched
 //! to `.tools/quantize/`). Each case here quantizes the float model and compares the result with the original's: the
 //! same nodes in the same order with the same names, values and attributes, and the same weights with the same bytes
 //! (8-bit weights, scales and zero points). The cases are files, so they live here and not in the crate, which reads
@@ -20,11 +20,12 @@
 //! float 8 and 4-bit quantization, of subgraphs (a downloaded model with `EnableSubgraph`) and of the symmetric flags
 //! of calibration are not dynamic quantization in its default configuration and are not translated.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
 use teseladb_infer::model::section::write_section;
-use teseladb_infer::model::{Model, Weight};
+use teseladb_infer::model::{AttrValue, Graph, Model, Weight};
 use teseladb_infer::onnx::{Limits, NoExternalFiles};
 use teseladb_infer::quantize::{DynamicOptions, WeightType, quantize_dynamic};
 use teseladb_infer::shape::infer::infer_model;
@@ -78,31 +79,53 @@ fn options_of(case: &str) -> DynamicOptions {
     }
 }
 
-/// Loads a file of the format with the types of its values inferred, as the importer's step 5 leaves it.
-fn load(bytes: &[u8]) -> (Model, Vec<Weight<'_>>) {
+/// A model loaded from a file of the format with the types of its values inferred, as the importer's step 5 leaves
+/// it, with its weights and the names of those that were Constant nodes.
+struct Loaded<'a> {
+    model: Model,
+    weights: Vec<Weight<'a>>,
+    constants: BTreeSet<String>,
+}
+
+fn load(bytes: &[u8]) -> Loaded<'_> {
     let loaded =
         teseladb_infer::model::load(bytes, &Limits::default(), &NoExternalFiles).expect("a model");
     let model = infer_model(&loaded.model, &loaded.weights).expect("types inferred");
-    (model, loaded.weights)
+    Loaded { model, weights: loaded.weights, constants: loaded.constants }
 }
 
-/// What a quantized graph is, line by line: opsets, inputs, outputs, each node with its name, operator, values and
-/// attributes, and each weight with its type, dimensions and bytes.
+/// What a quantized model is, line by line: its opsets, then its main graph.
 fn dump(model: &Model, weights: &[Weight<'_>]) -> Vec<String> {
-    let g = &model.graph;
-    let name = |id: u32| g.values[id as usize].name.clone();
     let mut lines: Vec<String> =
         model.opsets.iter().map(|o| format!("opset '{}' {}", o.domain, o.version)).collect();
-    lines.extend(g.inputs.iter().map(|&v| format!("input {}", name(v))));
-    lines.extend(g.outputs.iter().map(|&v| format!("output {}", name(v))));
+    dump_graph(&model.graph, weights, "", &mut lines);
+    lines
+}
+
+/// A graph by names: inputs, outputs, each node with its name, operator, values and attributes (a subgraph with the
+/// same lines, indented, after its node), and each weight with its type, dimensions and bytes.
+fn dump_graph(g: &Graph, weights: &[Weight<'_>], indent: &str, lines: &mut Vec<String>) {
+    let name = |id: u32| g.values[id as usize].name.clone();
+    lines.extend(g.inputs.iter().map(|&v| format!("{indent}input {}", name(v))));
+    lines.extend(g.outputs.iter().map(|&v| format!("{indent}output {}", name(v))));
+    let inner = format!("{indent}  ");
     for n in &g.nodes {
         let values = |vs: &[Option<u32>]| {
             vs.iter().map(|v| v.map(name).unwrap_or_default()).collect::<Vec<_>>()
         };
-        let attrs: Vec<String> =
-            n.attributes.iter().map(|a| format!("{}={:?}", a.name, a.value)).collect();
+        let mut subgraphs: Vec<String> = Vec::new();
+        let mut attrs: Vec<String> = Vec::new();
+        for a in &n.attributes {
+            if let AttrValue::Graph(sub) = &a.value {
+                attrs.push(format!("{}=graph '{}'", a.name, sub.name));
+                subgraphs.push(format!("{inner}graph {}", a.name));
+                dump_graph(sub, weights, &inner, &mut subgraphs);
+            } else {
+                attrs.push(format!("{}={:?}", a.name, a.value));
+            }
+        }
         lines.push(format!(
-            "node '{}' '{}' {} v{} {:?} -> {:?} {:?}",
+            "{indent}node '{}' '{}' {} v{} {:?} -> {:?} {:?}",
             n.name,
             n.domain,
             n.op_type,
@@ -111,22 +134,28 @@ fn dump(model: &Model, weights: &[Weight<'_>]) -> Vec<String> {
             values(&n.outputs),
             attrs
         ));
+        lines.extend(subgraphs);
     }
     for i in &g.initializers {
         let w = &weights[i.tensor as usize];
-        lines.push(format!("weight {} {:?} {:?} {:?}", name(i.value), w.dtype, w.dims, w.data));
+        lines.push(format!(
+            "{indent}weight {} {:?} {:?} {:?}",
+            name(i.value),
+            w.dtype,
+            w.dims,
+            w.data
+        ));
     }
-    lines
 }
 
 /// Quantizes the float model of a case with its options and compares the result with the original tool's.
 fn check_case(case: &str) {
     let float = read(case, FLOAT);
-    let (model, weights) = load(&float);
-    let (quantized, q_weights) = quantize_dynamic(&model, &weights, &options_of(case))
+    let Loaded { model, weights, constants } = load(&float);
+    let (quantized, q_weights) = quantize_dynamic(&model, &weights, &constants, &options_of(case))
         .unwrap_or_else(|e| panic!("{case}: {e}"));
     let reference = read(case, QUANTIZED);
-    let (expected, e_weights) = load(&reference);
+    let Loaded { model: expected, weights: e_weights, .. } = load(&reference);
     let got = dump(&quantized, &q_weights);
     let want = dump(&expected, &e_weights);
     for (i, (g, w)) in got.iter().zip(&want).enumerate() {
@@ -184,6 +213,7 @@ mod reference {
         lstm_bidirectional_per_channel,
         lstm_bidirectional_reduce_range,
         already_quantized,
+        matmul_constant_b,
     );
 
     #[test]
@@ -212,10 +242,10 @@ fn bytes_of(model: &Model, weights: &[Weight<'_>]) -> Vec<u8> {
 fn two_runs_give_the_same_bytes() {
     for case in reference::all() {
         let float = read(case, FLOAT);
-        let (model, weights) = load(&float);
+        let Loaded { model, weights, constants } = load(&float);
         let options = options_of(case);
-        let (a, wa) = quantize_dynamic(&model, &weights, &options).expect("quantized");
-        let (b, wb) = quantize_dynamic(&model, &weights, &options).expect("quantized");
+        let (a, wa) = quantize_dynamic(&model, &weights, &constants, &options).expect("quantized");
+        let (b, wb) = quantize_dynamic(&model, &weights, &constants, &options).expect("quantized");
         assert_eq!(bytes_of(&a, &wa), bytes_of(&b, &wb), "{case}");
     }
 }
@@ -223,9 +253,10 @@ fn two_runs_give_the_same_bytes() {
 #[test]
 fn already_quantized_graph_is_left_as_it_is() {
     let float = read("already_quantized", FLOAT);
-    let (model, weights) = load(&float);
+    let Loaded { model, weights, constants } = load(&float);
     let (quantized, q_weights) =
-        quantize_dynamic(&model, &weights, &DynamicOptions::default()).expect("quantized");
+        quantize_dynamic(&model, &weights, &constants, &DynamicOptions::default())
+            .expect("quantized");
     assert_eq!(dump(&quantized, &q_weights), dump(&model, &weights));
 }
 
@@ -234,9 +265,10 @@ fn already_quantized_graph_is_left_as_it_is() {
 #[test]
 fn per_channel_dequantize_has_its_axis() {
     let float = read("weight_shared_by_identity", FLOAT);
-    let (model, weights) = load(&float);
+    let Loaded { model, weights, constants } = load(&float);
     let options = DynamicOptions { per_channel: true, ..DynamicOptions::default() };
-    let (q, q_weights) = quantize_dynamic(&model, &weights, &options).expect("quantized");
+    let (q, q_weights) =
+        quantize_dynamic(&model, &weights, &constants, &options).expect("quantized");
     let g = &q.graph;
     let weight_of = |v: u32| {
         g.initializers.iter().find(|i| i.value == v).map(|i| &q_weights[i.tensor as usize])

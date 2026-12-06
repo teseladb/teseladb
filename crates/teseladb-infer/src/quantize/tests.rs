@@ -5,6 +5,8 @@
 //! the 8-bit cases of `compute_scale_zp`, `ONNXModel.topological_sort` and the quantizer without a value type. The
 //! cases quantized by the original's tool, which are files, are in the crate's `tests/quantize.rs`.
 
+use std::collections::BTreeSet;
+
 use super::onnx_model::{QNode, topological_sort};
 use super::quant_utils::{compute_scale_zp, get_qmin_qmax};
 use super::{DynamicOptions, QuantizeError, WeightType, quantize_dynamic};
@@ -169,11 +171,13 @@ fn value_without_type_needs_a_default_type() {
         op_types_to_quantize: vec!["MatMul".to_string()],
         ..DynamicOptions::default()
     };
-    let err = quantize_dynamic(&model, &weights, &options).expect_err("a value without type");
+    let none = BTreeSet::new();
+    let err =
+        quantize_dynamic(&model, &weights, &none, &options).expect_err("a value without type");
     assert!(matches!(err, QuantizeError::UnknownType { ref value } if value == "T3"), "{err}");
 
     let options = DynamicOptions { default_tensor_type: Some(DataType::F32), ..options };
-    let (q, _) = quantize_dynamic(&model, &weights, &options).expect("quantized");
+    let (q, _) = quantize_dynamic(&model, &weights, &none, &options).expect("quantized");
     let mut ops: Vec<&str> = q.graph.nodes.iter().map(|n| n.op_type.as_str()).collect();
     ops.sort_unstable();
     ops.dedup();
@@ -187,7 +191,8 @@ fn opset_older_than_ten_is_refused() {
     let nodes: &[(&str, &str, &[&str], &[&str])] = &[("MatMul", "", &["X", "W1"], &["Y"])];
     let (mut model, weights) = hand_graph(nodes, &["X", "Y"], &["W1"]);
     model.opsets[0].version = 9;
-    let err = quantize_dynamic(&model, &weights, &DynamicOptions::default()).expect_err("opset 9");
+    let err = quantize_dynamic(&model, &weights, &BTreeSet::new(), &DynamicOptions::default())
+        .expect_err("opset 9");
     assert_eq!(err, QuantizeError::OpsetTooOld { version: 9 });
 }
 

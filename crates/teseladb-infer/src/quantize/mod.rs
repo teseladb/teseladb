@@ -14,9 +14,12 @@
 //! - [`quantizer`], the quantizer: weights, activations and the way back to floats.
 //! - [`operators`], what each operator becomes.
 //!
-//! Where the importer differs from the original's tool: a Constant node is a weight once the graph is loaded, so a
-//! MatMul whose B is a Constant's output is quantized here and not by the tool, which looks only at the file's weights;
-//! a model of opset 9 or older is refused where the tool converts it to opset 11 first; a Gemm inside a subgraph stays
+//! A Constant node is a weight once the graph is loaded; the quantizer gets the names of those weights
+//! ([`crate::model::Loaded::constants`]) and takes them as Constant nodes again, as the tool does, which looks only at
+//! the file's weights: a MatMul whose B is a Constant's output stays in floats.
+//!
+//! Where the importer differs from the original's tool: a model of opset 9 or older is refused where the tool converts
+//! it to opset 11 first; a Gemm inside a subgraph stays
 //! a Gemm, where the tool turns it into a MatMul and an Add even though it leaves the subgraph unquantized; and
 //! float-16 weights do not reach here, because step 4 converts them to `f32`.
 
@@ -36,7 +39,8 @@ use operators::CONTRIB_DOMAIN;
 use quantizer::Quantizer;
 
 use crate::model::{
-    AttrValue, Graph, Initializer, Model, Node, Opset, TensorValue, Value, ValueType, Weight,
+    AttrValue, Attribute, Graph, Initializer, Model, Node, Opset, TensorValue, Value, ValueType,
+    Weight,
 };
 use crate::tensor::{DataType, Dim, SymbolicShape};
 
@@ -44,6 +48,9 @@ use crate::tensor::{DataType, Dim, SymbolicShape};
 const FIRST_OPSET: i64 = 10;
 /// The opset of the contrib domain the quantizer imports when it adds one of its operators.
 const CONTRIB_OPSET: i64 = 1;
+/// The operator of a Constant node and the attribute of its value.
+const CONSTANT: &str = "Constant";
+const CONSTANT_VALUE: &str = "value";
 
 /// The 8-bit type of the weights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,7 +195,8 @@ impl fmt::Display for QuantizeError {
 
 impl std::error::Error for QuantizeError {}
 
-/// Quantizes a model with the original's dynamic quantization; `weights` is the table the graph refers to by index.
+/// Quantizes a model with the original's dynamic quantization; `weights` is the table the graph refers to by index and
+/// `constants` the names of the weights that were Constant nodes in the file ([`crate::model::Loaded::constants`]).
 /// Returns the quantized model and its table, with the weights nothing reads dropped.
 ///
 /// # Errors
@@ -197,6 +205,7 @@ impl std::error::Error for QuantizeError {}
 pub fn quantize_dynamic<'a>(
     model: &Model,
     weights: &[Weight<'a>],
+    constants: &BTreeSet<String>,
     options: &DynamicOptions,
 ) -> Result<(Model, Vec<Weight<'a>>), QuantizeError> {
     let mut standard = model.opsets.iter().filter(|o| o.domain.is_empty());
@@ -208,7 +217,7 @@ pub fn quantize_dynamic<'a>(
         return Err(QuantizeError::OpsetTooOld { version: opset });
     }
     let g = &model.graph;
-    let (qmodel, types) = to_qmodel(g, weights);
+    let (qmodel, types) = to_qmodel(g, weights, constants);
     let mut quantizer = Quantizer::new(qmodel, types, options, opset);
     quantizer.quantize_model()?;
     let qmodel = quantizer.model;
@@ -226,35 +235,39 @@ pub fn quantize_dynamic<'a>(
     Ok((Model { opsets, graph, functions: model.functions.clone() }, table))
 }
 
-/// The graph by names, and the element type of each value whose type is known.
-fn to_qmodel<'a>(g: &Graph, weights: &[Weight<'a>]) -> (QModel<'a>, BTreeMap<String, DataType>) {
+/// The graph by names, and the element type of each value whose type is known. A weight that was a Constant node in
+/// the file is a Constant node again, ahead of the others in the order of the weights, its value the weight's tensor in
+/// the table: the original's tool takes it as a node.
+fn to_qmodel<'a>(
+    g: &Graph,
+    weights: &[Weight<'a>],
+    constants: &BTreeSet<String>,
+) -> (QModel<'a>, BTreeMap<String, DataType>) {
     let name = |id: u32| g.values.get(id as usize).map_or(String::new(), |v| v.name.clone());
     let names = |ids: &[Option<u32>]| ids.iter().map(|v| v.map(name).unwrap_or_default()).collect();
-    let nodes = g
-        .nodes
-        .iter()
-        .map(|n| QNode {
-            name: n.name.clone(),
-            domain: n.domain.clone(),
-            op_type: n.op_type.clone(),
-            inputs: names(&n.inputs),
-            outputs: names(&n.outputs),
-            attributes: n.attributes.clone(),
-        })
-        .collect();
-    let initializers = g
-        .initializers
-        .iter()
-        .filter_map(|i| {
-            let w = weights.get(i.tensor as usize)?;
-            Some(QInit {
-                name: name(i.value),
+    let mut nodes: Vec<QNode> = Vec::with_capacity(g.nodes.len());
+    let mut initializers = Vec::with_capacity(g.initializers.len());
+    for i in &g.initializers {
+        let value = name(i.value);
+        if constants.contains(&value) {
+            nodes.push(constant_node(value, i.tensor));
+        } else if let Some(w) = weights.get(i.tensor as usize) {
+            initializers.push(QInit {
+                name: value,
                 dtype: w.dtype,
                 dims: w.dims.clone(),
                 data: w.data.clone(),
-            })
-        })
-        .collect();
+            });
+        }
+    }
+    nodes.extend(g.nodes.iter().map(|n| QNode {
+        name: n.name.clone(),
+        domain: n.domain.clone(),
+        op_type: n.op_type.clone(),
+        inputs: names(&n.inputs),
+        outputs: names(&n.outputs),
+        attributes: n.attributes.clone(),
+    }));
     let mut reads = BTreeSet::new();
     for node in &g.nodes {
         for sub in node.subgraphs() {
@@ -295,9 +308,29 @@ fn to_graph<'a>(
         ids.insert(name.to_string(), v);
         v
     };
+    // The Constant nodes become weights again, after the others, as loading the original tool's result makes them;
+    // one whose value nothing reads goes away, as loading drops it.
+    let (constant_nodes, q_nodes): (Vec<QNode>, Vec<QNode>) =
+        q.nodes.into_iter().partition(|n| constant_tensor(n).is_some());
+    let mut reads: BTreeSet<&str> = q.outputs.iter().map(String::as_str).collect();
+    reads.extend(q.outer_reads.iter().map(String::as_str));
+    reads.extend(q_nodes.iter().flat_map(|n| n.inputs.iter().map(String::as_str)));
+    let constant_weights: Vec<QInit<'a>> = constant_nodes
+        .iter()
+        .filter(|n| reads.contains(n.outputs[0].as_str()))
+        .filter_map(|n| {
+            let w = weights.get(constant_tensor(n)? as usize)?;
+            Some(QInit {
+                name: n.outputs[0].clone(),
+                dtype: w.dtype,
+                dims: w.dims.clone(),
+                data: w.data.clone(),
+            })
+        })
+        .collect();
     let mut table: Vec<Weight<'a>> = Vec::with_capacity(q.initializers.len());
     let mut initializers = Vec::with_capacity(q.initializers.len());
-    for t in q.initializers {
+    for t in q.initializers.into_iter().chain(constant_weights) {
         let shape = SymbolicShape::new(t.dims.iter().map(|&d| Dim::Value(d)).collect()).ok();
         let value = id(&t.name, Some(ValueType { dtype: t.dtype, shape }));
         let tensor = u32::try_from(table.len()).unwrap_or(u32::MAX);
@@ -306,8 +339,8 @@ fn to_graph<'a>(
     }
     let inputs = q.inputs.iter().map(|n| id(n, None)).collect();
     let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut nodes = Vec::with_capacity(q.nodes.len());
-    for n in q.nodes {
+    let mut nodes = Vec::with_capacity(q_nodes.len());
+    for n in q_nodes {
         let version = opsets.iter().find(|o| o.domain == n.domain).map_or(0, |o| o.version);
         let mut values_of = |names: &[String]| -> Vec<Option<u32>> {
             names.iter().map(|s| if s.is_empty() { None } else { Some(id(s, None)) }).collect()
@@ -332,6 +365,32 @@ fn to_graph<'a>(
     let outputs = q.outputs.iter().map(|n| id(n, None)).collect();
     let graph = Graph { name: original.name.clone(), values, inputs, outputs, initializers, nodes };
     (graph, table)
+}
+
+/// A Constant node whose value is a tensor of the table.
+fn constant_node(output: String, tensor: u32) -> QNode {
+    QNode {
+        name: String::new(),
+        domain: String::new(),
+        op_type: CONSTANT.to_string(),
+        inputs: Vec::new(),
+        outputs: vec![output],
+        attributes: vec![Attribute {
+            name: CONSTANT_VALUE.to_string(),
+            value: AttrValue::Tensor(TensorValue::Table(tensor)),
+        }],
+    }
+}
+
+/// The tensor of a Constant node that [`constant_node`] made.
+fn constant_tensor(node: &QNode) -> Option<u32> {
+    if node.op_type != CONSTANT || !node.domain.is_empty() || node.outputs.len() != 1 {
+        return None;
+    }
+    match node.attribute(CONSTANT_VALUE)?.value {
+        AttrValue::Tensor(TensorValue::Table(i)) => Some(i),
+        _ => None,
+    }
 }
 
 /// The index in the new table of a tensor of the old one, copied there the first time.
