@@ -6,6 +6,10 @@
 #[cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
 mod common;
+/// The cases of the frames `InferRequest` and `InferResponse` and of the choice of a node, without processes.
+#[cfg(target_os = "linux")]
+#[path = "embed_remote/frames.rs"]
+mod frames;
 #[cfg(target_os = "linux")]
 #[path = "common/graph_model.rs"]
 mod graph_model;
@@ -52,6 +56,30 @@ fn main() {
             (
                 "without_a_node_to_embed_them_the_pending_versions_wait_in_their_queue",
                 without_a_node_to_embed_them_the_pending_versions_wait_in_their_queue,
+            ),
+            (
+                "no_infer_frame_passes_four_mib_with_its_header",
+                frames::no_infer_frame_passes_four_mib_with_its_header,
+            ),
+            (
+                "a_batch_whose_vectors_do_not_fit_one_answer_goes_in_several_requests",
+                frames::a_batch_whose_vectors_do_not_fit_one_answer_goes_in_several_requests,
+            ),
+            (
+                "a_text_that_does_not_fit_alone_is_embedded_on_the_leaders_threads",
+                frames::a_text_that_does_not_fit_alone_is_embedded_on_the_leaders_threads,
+            ),
+            (
+                "an_oversized_infer_frame_received_closes_the_connection",
+                frames::an_oversized_infer_frame_received_closes_the_connection,
+            ),
+            (
+                "a_node_without_the_model_refuses_the_request",
+                frames::a_node_without_the_model_refuses_the_request,
+            ),
+            (
+                "a_slow_node_gives_way_to_another_node_or_to_the_leaders_threads",
+                frames::a_slow_node_gives_way_to_another_node_or_to_the_leaders_threads,
             ),
         ],
         &[("lead", |a| config(a, 0, false)), ("infer", |a| config(a, 2, true))],
