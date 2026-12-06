@@ -451,7 +451,7 @@ fn checks_the_inputs_and_the_output_against_each_kind_of_output() {
 }
 
 /// A sparse model over a vocabulary of `terms`: the masked rows times a head of one column per term.
-fn sparse_graph(terms: i64) -> onnx::Graph {
+pub(crate) fn sparse_graph(terms: i64) -> onnx::Graph {
     let mut g = embedding_graph();
     g.nodes[4] = node("MatMul", "", "terms", &["masked", "head"], &["logits"], &[]);
     let head: Vec<f32> = (0..WIDTH * terms).map(|i| (i % 7) as f32 / 8.0).collect();

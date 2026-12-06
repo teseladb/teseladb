@@ -134,7 +134,7 @@ fn loads_prepares_and_runs_an_embedding_model() {
 
 /// A graph with `int32` token inputs and token types: the rows of the table plus those of a table of token types,
 /// masked.
-fn typed_graph() -> onnx::Graph {
+pub(crate) fn typed_graph() -> onnx::Graph {
     let types: Vec<f32> = (0..2 * WIDTH).map(|i| i as f32 / 8.0).collect();
     let int32 = |name| value(name, INT32, &[D::P("batch"), D::P("tokens")]);
     onnx::Graph {

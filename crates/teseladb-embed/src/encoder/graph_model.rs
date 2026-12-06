@@ -365,4 +365,4 @@ fn check_output_dimension(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

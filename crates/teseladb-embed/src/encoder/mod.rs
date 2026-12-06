@@ -15,6 +15,7 @@
 pub mod batch;
 pub mod graph_model;
 pub mod input;
+pub mod job;
 pub mod output;
 pub mod pooling;
 
