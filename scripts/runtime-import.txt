@@ -102,6 +102,7 @@ crates/teseladb-infer/src/quantize/onnx_model.rs
 crates/teseladb-infer/src/quantize/operators.rs
 crates/teseladb-infer/src/quantize/quant_utils.rs
 crates/teseladb-infer/src/quantize/quantizer.rs
+crates/teseladb-infer/src/quantize/subgraph.rs
 crates/teseladb-infer/src/quantize/tests.rs
 crates/teseladb-infer/tests/quantize.rs
 crates/teseladb-infer/src/optimize/basic/constant_folding.rs

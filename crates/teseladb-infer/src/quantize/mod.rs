@@ -11,6 +11,7 @@
 //!
 //! - [`quant_utils`], ranges, scales, zero points and the quantization of the values.
 //! - [`onnx_model`], the graph being quantized, its order and the weights nothing reads.
+//! - [`subgraph`], the Gemm nodes inside subgraphs, which become a MatMul and an Add as in the main graph.
 //! - [`quantizer`], the quantizer: weights, activations and the way back to floats.
 //! - [`operators`], what each operator becomes.
 //!
@@ -19,14 +20,13 @@
 //! the file's weights: a MatMul whose B is a Constant's output stays in floats.
 //!
 //! Where the importer differs from the original's tool: a model of opset 9 or older is refused where the tool converts
-//! it to opset 11 first; a Gemm inside a subgraph stays
-//! a Gemm, where the tool turns it into a MatMul and an Add even though it leaves the subgraph unquantized; and
-//! float-16 weights do not reach here, because step 4 converts them to `f32`.
+//! it to opset 11 first; and float-16 weights do not reach here, because step 4 converts them to `f32`.
 
 pub(crate) mod onnx_model;
 pub(crate) mod operators;
 pub(crate) mod quant_utils;
 pub(crate) mod quantizer;
+pub(crate) mod subgraph;
 
 #[cfg(test)]
 mod tests;
@@ -231,7 +231,7 @@ pub fn quantize_dynamic<'a>(
     let initializer_names: Vec<String> =
         qmodel.initializers.iter().map(|t| t.name.clone()).collect();
     let nodes = topological_sort(&qmodel.nodes, &initializer_names, &qmodel.inputs)?;
-    let (graph, table) = to_graph(g, QModel { nodes, ..qmodel }, &opsets, weights);
+    let (graph, table) = to_graph(g, QModel { nodes, ..qmodel }, &opsets);
     Ok((Model { opsets, graph, functions: model.functions.clone() }, table))
 }
 
@@ -282,18 +282,18 @@ fn to_qmodel<'a>(
         inputs: g.inputs.iter().map(|&v| name(v)).collect(),
         outputs: g.outputs.iter().map(|&v| name(v)).collect(),
         outer_reads: reads,
+        table: weights.to_vec(),
+        constants: constants.clone(),
     };
     (qmodel, types)
 }
 
 /// The quantized graph and its table of tensors: its weights in order, then the tensors its subgraphs and attributes
-/// refer to, taken from the table it came with.
-fn to_graph<'a>(
-    original: &Graph,
-    q: QModel<'a>,
-    opsets: &[Opset],
-    weights: &[Weight<'a>],
-) -> (Graph, Vec<Weight<'a>>) {
+/// refer to, taken from the table the model being quantized keeps.
+fn to_graph<'a>(original: &Graph, q: QModel<'a>, opsets: &[Opset]) -> (Graph, Vec<Weight<'a>>) {
+    let mut q = q;
+    let weights = std::mem::take(&mut q.table);
+    let weights = weights.as_slice();
     let known: BTreeMap<&str, &Option<ValueType>> =
         original.values.iter().map(|v| (v.name.as_str(), &v.ty)).collect();
     let mut values: Vec<Value> = Vec::new();

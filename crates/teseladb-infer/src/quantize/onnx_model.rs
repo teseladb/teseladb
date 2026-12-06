@@ -12,7 +12,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::QuantizeError;
-use crate::model::{AttrValue, Attribute, Graph};
+use super::subgraph::has_subgraphs;
+use crate::model::{AttrValue, Attribute, Graph, Weight};
 use crate::tensor::DataType;
 
 /// A node, its values by name; an empty name is a missing optional value.
@@ -76,6 +77,21 @@ pub(crate) struct QModel<'a> {
     pub(crate) outputs: Vec<String>,
     /// The names the subgraphs of the nodes read from this graph.
     pub(crate) outer_reads: BTreeSet<String>,
+    /// The tensors the subgraphs and the attributes refer to by index, with the weights the rewrite of a subgraph's
+    /// Gemm transposes added at the end.
+    pub(crate) table: Vec<Weight<'a>>,
+    /// The names of the weights, in every graph, that were Constant nodes in the file.
+    pub(crate) constants: BTreeSet<String>,
+}
+
+/// Whether a Gemm with these attributes becomes a MatMul (alpha and beta of 1, A not transposed), and then whether its
+/// B is transposed.
+pub(crate) fn gemm_as_matmul(attributes: &[Attribute]) -> Option<bool> {
+    let find = |n: &str| attributes.iter().find(|a| a.name == n);
+    let float = |n: &str| find(n).and_then(Attribute::as_float).unwrap_or(1.0);
+    let int = |n: &str| find(n).and_then(Attribute::as_int).unwrap_or(0);
+    (float("alpha") == 1.0 && float("beta") == 1.0 && int("transA") == 0)
+        .then(|| int("transB") == 1)
 }
 
 impl<'a> QModel<'a> {
@@ -118,31 +134,25 @@ impl<'a> QModel<'a> {
     /// Replaces each Gemm with alpha and beta of 1 and A not transposed by a MatMul, and an Add of C when it has one.
     /// A transposed B that is a weight is transposed in place; another gets a Transpose. Returns the new values with
     /// the value whose type each takes: the MatMul output that of the Gemm output, the transposed B that of B.
-    pub(crate) fn replace_gemm_with_matmul(&mut self) -> Vec<(String, String)> {
+    /// The subgraphs of the nodes go first, as [`super::subgraph`] says; `version` is the opset of the standard domain.
+    pub(crate) fn replace_gemm_with_matmul(&mut self, version: i64) -> Vec<(String, String)> {
         let mut typed_as = Vec::new();
         let mut new_nodes = Vec::with_capacity(self.nodes.len());
         for node in std::mem::take(&mut self.nodes) {
-            if node.op_type != "Gemm" || !node.domain.is_empty() {
+            let node = if has_subgraphs(&node.attributes) {
+                self.rewrite_subgraphs(node, version)
+            } else {
+                node
+            };
+            let gemm = if node.op_type == "Gemm" { gemm_as_matmul(&node.attributes) } else { None };
+            let Some(trans_b) = gemm else {
                 new_nodes.push(node);
                 continue;
-            }
-            let float =
-                |n: &str, d: f32| node.attribute(n).and_then(Attribute::as_float).unwrap_or(d);
-            let int = |n: &str| node.attribute(n).and_then(Attribute::as_int).unwrap_or(0);
-            let (alpha, beta, trans_a, trans_b) =
-                (float("alpha", 1.0), float("beta", 1.0), int("transA"), int("transB"));
-            if alpha != 1.0 || beta != 1.0 || trans_a != 0 {
-                new_nodes.push(node);
-                continue;
-            }
+            };
             let mut input_b = node.inputs[1].clone();
-            if trans_b == 1 {
-                if let Some(b) = self.get_initializer_mut(&input_b) {
-                    transpose_2d(b);
-                    // The original removes B and adds the transposed one at the end, and drops its graph input.
-                    let moved = b.clone();
-                    self.remove_initializer(&input_b);
-                    self.initializers.push(moved);
+            if trans_b {
+                if self.get_initializer(&input_b).is_some() {
+                    self.transpose_initializer(&input_b);
                 } else {
                     let transposed = format!("{input_b}_Transposed");
                     let name = if node.name.is_empty() {
@@ -189,6 +199,21 @@ impl<'a> QModel<'a> {
         typed_as
     }
 
+    /// Transposes a 2-D weight of the main graph in place; as the original, removes it and adds it at the end, and
+    /// drops its graph input.
+    pub(crate) fn transpose_initializer(&mut self, name: &str) {
+        let Some(b) = self.get_initializer_mut(name) else {
+            return;
+        };
+        if let Some((dims, data)) = transposed(b.dtype.size(), &b.dims, &b.data) {
+            b.dims = dims;
+            b.data = Cow::Owned(data);
+        }
+        let moved = b.clone();
+        self.remove_initializer(name);
+        self.initializers.push(moved);
+    }
+
     /// Drops the weights nothing reads, and their graph inputs, as the original's `clean_initializers`.
     ///
     /// # Errors
@@ -229,22 +254,24 @@ impl<'a> QModel<'a> {
     }
 }
 
-/// Transposes a 2-D weight in place.
-fn transpose_2d(t: &mut QInit<'_>) {
-    let &[rows, cols] = t.dims.as_slice() else {
-        return;
+/// The dimensions and bytes of a 2-D tensor transposed, its elements of `size` bytes; `None` for another rank.
+pub(crate) fn transposed(
+    size: usize,
+    dims: &[usize],
+    data: &[u8],
+) -> Option<(Vec<usize>, Vec<u8>)> {
+    let &[rows, cols] = dims else {
+        return None;
     };
-    let size = t.dtype.size();
-    let mut out = vec![0u8; t.data.len()];
+    let mut out = vec![0u8; data.len()];
     for r in 0..rows {
         for c in 0..cols {
             let from = (r * cols + c) * size;
             let to = (c * rows + r) * size;
-            out[to..to + size].copy_from_slice(&t.data[from..from + size]);
+            out[to..to + size].copy_from_slice(&data[from..from + size]);
         }
     }
-    t.dims = vec![cols, rows];
-    t.data = Cow::Owned(out);
+    Some((vec![cols, rows], out))
 }
 
 /// The nodes in the original's topological order (`ONNXModel.topological_sort`).

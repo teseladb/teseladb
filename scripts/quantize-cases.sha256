@@ -4,7 +4,7 @@
 # to .tools/quantize/, where crates/teseladb-infer/src/quantize/tests.rs reads them.
 # source compat:embed/quantize/cases
 # dest .tools/quantize
-5ea54d2202b828b62a65d5c2026457e6665540438fd170b415f29884cf28bb4e  cases.tsv
+724294c90fc33e71ee3c54648660f6ad53442ce45f67d29365e88b925147b995  cases.tsv
 da26077c2bc683ff319b51d1fff01614fd8ac4919c5f9cb800fd5fc4707a8220  matmul/float.onnx
 146cf3f46848a692b6c946c779679d74bfd7d943779176b87bcae7ca73213c31  matmul/quantized.onnx
 da26077c2bc683ff319b51d1fff01614fd8ac4919c5f9cb800fd5fc4707a8220  matmul_per_channel/float.onnx
@@ -59,3 +59,5 @@ e599ff772fb7db92d1ae9ce645a24924dced8f06be95ccc349af98845dd45455  lstm/quantized
 e649b0835471d8cb9332aa555dec28c79429b2a36f2ccf9c5c1bae64c12becbe  already_quantized/quantized.onnx
 c9ee4aee8f1e9c45a7142710e17e858a5bf7fbb1c66bf05e1e4a68520d578429  matmul_constant_b/float.onnx
 24b88a69b55da13e863d84f68bbeae057e7a8d19186d2f1e4040460b2b7eea61  matmul_constant_b/quantized.onnx
+52e80cae19d739418809aa27ad2c8bb514ea9b38cccdec5ebb2240eeed0ee60c  gemm_in_subgraph/float.onnx
+aa1465317dad4d7e3762f6087c23c5ccb36a9dba9265e1abcb957158fe320e3b  gemm_in_subgraph/quantized.onnx

@@ -12,7 +12,7 @@
 //! and the options of `cases.tsv`): teseladb-compat builds the float models with the builders of the original's tests
 //! (MatMul, Conv, Gemm, Attention, EmbedLayerNormalization, the per-channel weight read by an Identity) and a few of
 //! its own (Gather with Transpose, LSTM, the exclusion options, a MatMul whose B is not a weight, a graph already
-//! quantized, a MatMul whose B is a Constant node's output), quantizes each with the original's tool and pins both files (`scripts/quantize-cases.sha256`, fetched
+//! quantized, a MatMul whose B is a Constant node's output, Gemm nodes inside the branches of an If), quantizes each with the original's tool and pins both files (`scripts/quantize-cases.sha256`, fetched
 //! to `.tools/quantize/`). Each case here quantizes the float model and compares the result with the original's: the
 //! same nodes in the same order with the same names, values and attributes, and the same weights with the same bytes
 //! (8-bit weights, scales and zero points). The cases are files, so they live here and not in the crate, which reads
@@ -162,12 +162,18 @@ fn check_case(case: &str) {
         assert_eq!(g, w, "{case}: line {i}");
     }
     assert_eq!(got.len(), want.len(), "{case}: {got:#?}");
-    // Every weight of the table is a weight of the graph: the float weights that went to 8 bits are gone.
+    // Every weight of the table is a weight of a graph: the float weights that went to 8 bits are gone.
     assert_eq!(
         q_weights.len(),
-        quantized.graph.initializers.len(),
+        weight_count(&quantized.graph),
         "{case}: weights left in the table"
     );
+}
+
+/// The weights of a graph and of its subgraphs.
+fn weight_count(g: &Graph) -> usize {
+    g.initializers.len()
+        + g.nodes.iter().flat_map(|n| n.subgraphs()).map(weight_count).sum::<usize>()
 }
 
 macro_rules! reference_cases {
@@ -214,6 +220,7 @@ mod reference {
         lstm_bidirectional_reduce_range,
         already_quantized,
         matmul_constant_b,
+        gemm_in_subgraph,
     );
 
     #[test]

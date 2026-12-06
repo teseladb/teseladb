@@ -102,7 +102,7 @@ impl<'a, 'o> Quantizer<'a, 'o> {
         options: &'o DynamicOptions,
         opset: i64,
     ) -> Quantizer<'a, 'o> {
-        for (value, like) in model.replace_gemm_with_matmul() {
+        for (value, like) in model.replace_gemm_with_matmul(opset) {
             if let Some(t) = types.get(&like).copied() {
                 types.insert(value, t);
             }
