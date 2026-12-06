@@ -280,7 +280,7 @@ mod pad;
 mod range;
 mod reshape;
 mod reverse_sequence;
-mod slice;
+pub(crate) mod slice;
 mod tile;
 mod transpose;
 mod trilu;

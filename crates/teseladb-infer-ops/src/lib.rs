@@ -51,5 +51,6 @@ pub fn cpu_kernels() -> Result<KernelRegistry, KernelRegistryError> {
     nn::conv::register(&mut registry)?;
     llm::register(&mut registry)?;
     contrib::register(&mut registry)?;
+    quantization::register(&mut registry)?;
     Ok(registry)
 }

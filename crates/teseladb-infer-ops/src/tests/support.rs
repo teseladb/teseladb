@@ -17,7 +17,7 @@ use teseladb_infer::exec::{KernelContext, KernelOutput, KernelRegistry, Parallel
 use teseladb_infer::model::{
     AttrValue, Attribute, Graph, Initializer, Model, Node, Opset, Value, ValueType,
 };
-use teseladb_infer::shape::infer_model;
+use teseladb_infer::shape::{infer_model, merge_shape};
 use teseladb_infer::tensor::{DataType, Element, JobMemory, SymbolicShape, Tensor, TensorShape};
 
 /// The opset version of the standard domain a test runs at unless it names one: the last the executor loads.
@@ -28,6 +28,8 @@ pub(crate) const ORIGINAL_DEFAULT_OPSET: i64 = 7;
 pub(crate) const DEFAULT_RTOL: f64 = 1e-4;
 /// Absolute tolerance of a float output unless the test sets one.
 pub(crate) const DEFAULT_ATOL: f64 = 1e-5;
+/// The kinds the original puts before a reason of its inference, which some tests expect alone.
+const INFERENCE_ERROR_KINDS: [&str; 2] = ["ShapeInferenceError", "TypeInferenceError"];
 /// Memory of the job a test runs in: a bound on what the job may reserve, not memory taken up front. The original's
 /// tests reach 4 GiB (Gather's output of 46341 by 46341 bytes, beyond 2^31 elements, with its expected values).
 const TEST_MEMORY_BYTES: usize = 1 << 33;
@@ -480,7 +482,9 @@ impl OpTester {
 
     /// The reason the shape inference of the node's schema refuses it, given the shapes of its inputs, as the
     /// original's tester resolves its graph before it runs the kernel; `None` when inference takes it. Weights are
-    /// given as inputs, so inference sees their shapes and not their values.
+    /// given as inputs, so inference sees their shapes and not their values. The original's `AddData` declares the
+    /// expected outputs with their shapes too, and its graph merges each inferred output shape into the declared one
+    /// (`MergeShapeInfo` of `graph.cc`): that merge is the last check.
     fn inference_failure(&self) -> Option<String> {
         let mut graph = self.graph();
         let given = self.inputs.len();
@@ -494,24 +498,50 @@ impl OpTester {
         graph.inputs =
             (0..given as u32).filter(|&i| !self.inputs[i as usize].missing).collect::<Vec<u32>>();
         graph.initializers = Vec::new();
-        let opsets = vec![Opset { domain: String::new(), version: self.version }];
-        infer_model(&Model { opsets, graph, functions: Vec::new() }, &[])
-            .err()
-            .map(|e| e.to_string())
+        // As the original's tester, the node's domain at the test's version and, for another domain than the
+        // standard one, the standard domain at the last opset.
+        let mut opsets = vec![Opset { domain: self.domain.to_string(), version: self.version }];
+        if !self.domain.is_empty() {
+            opsets.push(Opset { domain: String::new(), version: LATEST_OPSET });
+        }
+        let model = match infer_model(&Model { opsets, graph, functions: Vec::new() }, &[]) {
+            Ok(model) => model,
+            Err(e) => return Some(e.to_string()),
+        };
+        if !self.shape_to_tensor_data {
+            return None;
+        }
+        let inferred = model.graph.values.iter().skip(given).map(|v| v.ty.as_ref());
+        self.outputs.iter().zip(inferred).find_map(|(want, ty)| {
+            let source = ty.and_then(|t| t.shape.as_ref())?;
+            let mut target = SymbolicShape::from_fixed(want.tensor.shape()).dims().to_vec();
+            merge_shape(source.dims(), &mut target).err().map(|e| e.to_string())
+        })
     }
 
     /// Runs the node and fails unless it fails with a reason that holds `expected`: the reason of the shape
     /// inference of its schema, which the original meets first, or else that of its kernel.
     pub(crate) fn run_expect_failure(&mut self, expected: &str) {
         // The executor's inference gives its reasons without the kind the original puts before them
-        // (`[ShapeInferenceError] `, `[TypeInferenceError] `).
+        // (`[ShapeInferenceError] `, `[TypeInferenceError] `), nor the node and output the original names before
+        // a reason of its graph's resolution (`Node:node1 Output:Y `).
         let mut reason = expected;
+        if let Some(rest) = reason.strip_prefix("Node:") {
+            let mut words = rest.splitn(3, ' ');
+            if let (Some(_), Some(output), Some(rest)) = (words.next(), words.next(), words.next())
+                && output.starts_with("Output:")
+            {
+                reason = rest;
+            }
+        }
         while let Some(rest) =
             reason.strip_prefix('[').and_then(|r| r.split_once("] ")).map(|(_, r)| r)
         {
             reason = rest;
         }
-        if self.inference_failure().is_some_and(|e| e.contains(reason)) {
+        // A test that names only the kind of the original's inference error takes any refusal of the inference.
+        let kind_only = INFERENCE_ERROR_KINDS.contains(&reason);
+        if self.inference_failure().is_some_and(|e| kind_only || e.contains(reason)) {
             return;
         }
         match self.outputs() {
@@ -591,6 +621,32 @@ impl RandomValueGenerator {
         (0..count).map(|_| self.canonical() * (max - min) + min).collect()
     }
 
+    /// `Gaussian<float>(dims, mean, stddev)`: `count` values of libstdc++'s `std::normal_distribution<float>`, a new
+    /// one per call: Marsaglia's polar method in 32-bit floats, two canonical draws per pair until the point falls
+    /// inside the unit circle (and not at its centre), the second value of each pair given first and the first one
+    /// kept for the next value.
+    pub(crate) fn gaussian(&mut self, count: usize, mean: f32, stddev: f32) -> Vec<f32> {
+        let mut saved = None;
+        (0..count)
+            .map(|_| {
+                let value = saved.take().unwrap_or_else(|| {
+                    let (x, y, r2) = loop {
+                        let x = 2.0 * self.canonical() - 1.0;
+                        let y = 2.0 * self.canonical() - 1.0;
+                        let r2 = x * x + y * y;
+                        if r2 <= 1.0 && r2 != 0.0 {
+                            break (x, y, r2);
+                        }
+                    };
+                    let mult = (-2.0 * r2.ln() / r2).sqrt();
+                    saved = Some(x * mult);
+                    y * mult
+                });
+                value * stddev + mean
+            })
+            .collect()
+    }
+
     /// `Discrete(dims, candidates)`: `count` values each drawn among `candidates` by libstdc++'s
     /// `uniform_int_distribution` over the engine, which scales the engine's range down to the candidates and draws
     /// again past the last whole multiple.
@@ -635,6 +691,71 @@ pub(crate) fn activation_inputs_f32() -> Vec<Vec<f32>> {
         sets.push(uniform(i as u64 + 1, n, -1.0, 1.0));
     }
     sets
+}
+
+/// The error function in double, by its series near 0 and its continued fraction away from it.
+pub(crate) fn erf(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    let a = x.abs();
+    // Beyond 6 the complement is below half the double's epsilon: the error function rounds to 1.
+    if a >= 6.0 {
+        return 1f64.copysign(x);
+    }
+    if a < 2.5 {
+        let (mut term, mut sum, mut n) = (a, a, 0.0);
+        while term.abs() > 1e-17 * sum.abs() {
+            n += 1.0;
+            term *= -a * a / n;
+            sum += term / (2.0 * n + 1.0);
+        }
+        return (2.0 / std::f64::consts::PI.sqrt() * sum).copysign(x);
+    }
+    let mut fraction = 0.0;
+    for k in (1..60).rev() {
+        fraction = f64::from(k) / 2.0 / (a + fraction);
+    }
+    let erfc = (-a * a).exp() / std::f64::consts::PI.sqrt() / (a + fraction);
+    (1.0 - erfc).copysign(x)
+}
+
+/// The original's expected Gelu with the error function, `x * 0.5 * (1 + erf(x / sqrt(2)))`, worked in double and
+/// rounded once to float so that its tails hold.
+pub(crate) fn gelu_erf(x: f32) -> f32 {
+    (0.5 * f64::from(x) * (1.0 + erf(f64::from(x) * std::f64::consts::FRAC_1_SQRT_2))) as f32
+}
+
+/// The absolute tolerance the original's `TestActivationOp` gives QuickGelu.
+const QUICK_GELU_ABS_ERROR: f64 = 0.0001;
+
+/// The original's `TestActivationOp`: `op` of `domain` at `opset` with float `attributes` and `strings` on each set of
+/// `inputs`, a run per set, against `f` of each element; QuickGelu with the original's tolerance.
+pub(crate) fn test_activation_op<T: Element>(
+    op: &'static str,
+    opset: i64,
+    domain: &'static str,
+    inputs: &[Vec<T>],
+    f: impl Fn(T) -> T,
+    attributes: &[(&str, f32)],
+    strings: &[(&str, &str)],
+) {
+    for input in inputs {
+        let mut test = OpTester::with_domain(op, opset, domain);
+        for &(name, value) in attributes {
+            test.add_attribute_float(name, value);
+        }
+        for &(name, value) in strings {
+            test.add_attribute_string(name, value);
+        }
+        let output: Vec<T> = input.iter().map(|&x| f(x)).collect();
+        test.add_input::<T>(&[input.len()], input);
+        test.add_output::<T>(&[output.len()], &output);
+        if op == "QuickGelu" {
+            test.set_output_abs_err(QUICK_GELU_ABS_ERROR);
+        }
+        test.run();
+    }
 }
 
 /// Whether `got` is `expected`: the same type and shape and each element equal, floats within the tolerance.

@@ -14,6 +14,10 @@
 //! float, the two Gelu), the kernels call the vectorized functions of `teseladb-infer-math` with the CPU's fastest
 //! kernel. An attribute missing from the node takes the default of the operator's schema. The work is split over the
 //! job's threads in stretches of [`ELEMENTS_PER_TASK`] elements.
+//!
+//! [`Activation`] is also the original's `ElementWiseRangedTransform`: [`Activation::create`] builds one by name, with
+//! Tanh and the ScaledTanh and ParametricSoftplus of the original's own operators, for FusedGemm and for those two
+//! kernels (`contrib::fused`); Gelu of the original's own domain is the kernel of Gelu here.
 
 mod softmax;
 
@@ -21,6 +25,7 @@ use teseladb_infer::exec::{
     KernelContext, KernelCreateFn, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
     OpKernel, Parallel,
 };
+use teseladb_infer::model::AttrValue;
 use teseladb_infer::tensor::{DataType, Element, Tensor};
 use teseladb_infer_math::func::{self, FuncError};
 use teseladb_infer_math::platform::FloatKernel;
@@ -70,12 +75,40 @@ fn unary<E: Element + Sync + Send>(
     Ok(())
 }
 
-fn func_error(e: FuncError) -> KernelError {
+/// A refusal of a function of `teseladb-infer-math` as a kernel's error.
+pub(crate) fn func_error(e: FuncError) -> KernelError {
     KernelError::Invalid(e.to_string())
 }
 
+/// `f` of each stretch of `stretch` elements of `x` into the same stretch of `y` (the last one shorter), over the
+/// job's threads; the first error of a stretch, if any.
+pub(crate) fn stretches<E: Send>(
+    parallel: &dyn Parallel,
+    x: &[f32],
+    y: &mut [f32],
+    stretch: usize,
+    f: &(dyn Fn(&[f32], &mut [f32]) -> Result<(), E> + Sync),
+) -> Result<(), E> {
+    let stretch = stretch.max(1);
+    if parallel.degree_of_parallelism() <= 1 || x.len() <= stretch {
+        return x.chunks(stretch).zip(y.chunks_mut(stretch)).try_for_each(|(i, o)| f(i, o));
+    }
+    let mut results: Vec<Option<E>> = (0..x.len().div_ceil(stretch)).map(|_| None).collect();
+    let mut tasks: Vec<_> = y
+        .chunks_mut(stretch)
+        .zip(x.chunks(stretch))
+        .zip(results.iter_mut())
+        .map(|((out, input), result)| move || *result = f(input, out).err())
+        .collect();
+    let mut refs: Vec<&mut (dyn FnMut() + Send)> =
+        tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
+    parallel.run(&mut refs);
+    drop(tasks);
+    results.into_iter().flatten().next().map_or(Ok(()), Err)
+}
+
 /// Output 0 of a function of `teseladb-infer-math` over input 0, a float, in stretches over the job's threads.
-fn vectorized(
+pub(crate) fn vectorized(
     ctx: &mut KernelContext<'_>,
     f: &(dyn Fn(&[f32], &mut [f32]) -> Result<(), FuncError> + Sync),
 ) -> Result<(), KernelError> {
@@ -83,21 +116,10 @@ fn vectorized(
     let parallel = ctx.parallel();
     let x = elements::<f32>(input)?;
     let y = ctx.required_output(0, *input.shape())?.as_mut_slice::<f32>()?;
-    if parallel.degree_of_parallelism() <= 1 || x.len() <= ELEMENTS_PER_TASK {
+    if parallel.degree_of_parallelism() <= 1 {
         return f(&x, y).map_err(func_error);
     }
-    let mut results: Vec<Result<(), FuncError>> = vec![Ok(()); x.len().div_ceil(ELEMENTS_PER_TASK)];
-    let mut tasks: Vec<_> = y
-        .chunks_mut(ELEMENTS_PER_TASK)
-        .zip(x.chunks(ELEMENTS_PER_TASK))
-        .zip(results.iter_mut())
-        .map(|((out, input), result)| move || *result = f(input, out))
-        .collect();
-    let mut refs: Vec<&mut (dyn FnMut() + Send)> =
-        tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
-    parallel.run(&mut refs);
-    drop(tasks);
-    results.into_iter().collect::<Result<(), FuncError>>().map_err(func_error)
+    stretches(parallel, &x, y, ELEMENTS_PER_TASK, f).map_err(func_error)
 }
 
 /// The floats of the family, with the functions of Eigen's array expressions.
@@ -106,8 +128,10 @@ trait Float: Num + std::ops::Neg<Output = Self> {
     const ONE: Self;
     fn of(v: f32) -> Self;
     fn exp(self) -> Self;
+    fn ln(self) -> Self;
     fn ln_1p(self) -> Self;
     fn abs(self) -> Self;
+    fn tanh(self) -> Self;
 }
 
 macro_rules! float {
@@ -121,11 +145,17 @@ macro_rules! float {
             fn exp(self) -> $ty {
                 <$ty>::exp(self)
             }
+            fn ln(self) -> $ty {
+                <$ty>::ln(self)
+            }
             fn ln_1p(self) -> $ty {
                 <$ty>::ln_1p(self)
             }
             fn abs(self) -> $ty {
                 <$ty>::abs(self)
+            }
+            fn tanh(self) -> $ty {
+                <$ty>::tanh(self)
             }
         }
     )*};
@@ -142,18 +172,22 @@ fn min_of<E: PartialOrd>(a: E, b: E) -> E {
     if b < a { b } else { a }
 }
 
-/// The element-wise activations with their attributes.
-#[derive(Clone, Copy)]
-enum Activation {
+/// The element-wise activations with their attributes, the original's functors of `ElementWiseRangedTransform`
+/// (with ScaledTanh and ParametricSoftplus of its own domain's `contrib_ops/cpu/activations.h`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Activation {
     Celu { alpha: f32 },
     Elu { alpha: f32 },
     HardSigmoid { alpha: f32, beta: f32 },
     LeakyRelu { alpha: f32 },
+    ParametricSoftplus { alpha: f32, beta: f32 },
     Relu,
+    ScaledTanh { alpha: f32, beta: f32 },
     Selu { alpha: f32, gamma: f32 },
     Sigmoid,
     Softplus,
     Softsign,
+    Tanh,
     ThresholdedRelu { alpha: f32 },
 }
 
@@ -209,11 +243,93 @@ impl Activation {
                     E::ZERO
                 }
             }
+            Activation::Tanh => x.tanh(),
+            Activation::ScaledTanh { alpha, beta } => E::of(alpha).mul(x.mul(E::of(beta)).tanh()),
+            Activation::ParametricSoftplus { alpha, beta } => {
+                let bx = x.mul(E::of(beta));
+                let softplus = if bx > E::ZERO {
+                    bx.add((-bx).exp().add(E::ONE).ln())
+                } else {
+                    bx.exp().add(E::ONE).ln()
+                };
+                E::of(alpha).mul(softplus)
+            }
+        }
+    }
+
+    /// The activation of `data` of float in place: the logistic function and the hyperbolic tangent on the
+    /// vectorized functions of `teseladb-infer-math`, as the original's functors of float call its math library,
+    /// the rest element by element.
+    pub(crate) fn apply_in_place(self, kernel: FloatKernel, data: &mut [f32]) {
+        match self {
+            Activation::Sigmoid => func::logistic_in_place(kernel, data),
+            Activation::Tanh => func::tanh_in_place(kernel, data),
+            a => {
+                for v in data {
+                    *v = a.apply(*v);
+                }
+            }
+        }
+    }
+
+    /// The activation of `data` of double in place, element by element.
+    pub(crate) fn apply_in_place_f64(self, data: &mut [f64]) {
+        for v in data {
+            *v = self.apply(*v);
+        }
+    }
+
+    /// The original's `ElementWiseRangedTransform<float>::Create`: the activation named `kind`, each parameter its
+    /// functor reads taken by `attribute` from the attributes of that name ([`float_param`]), or the original's
+    /// errors.
+    ///
+    /// # Errors
+    ///
+    /// [`KernelError::Invalid`] for an unknown kind or a parameter missing or not a float.
+    pub(crate) fn create<'v>(
+        kind: &str,
+        attribute: &dyn Fn(&str) -> Option<&'v AttrValue>,
+    ) -> Result<Activation, KernelError> {
+        let param = |name: &str| float_param(name, attribute(name));
+        Ok(match kind {
+            "Celu" => Activation::Celu { alpha: param("alpha")? },
+            "Elu" => Activation::Elu { alpha: param("alpha")? },
+            "HardSigmoid" => {
+                Activation::HardSigmoid { alpha: param("alpha")?, beta: param("beta")? }
+            }
+            "LeakyRelu" => Activation::LeakyRelu { alpha: param("alpha")? },
+            "Softplus" => Activation::Softplus,
+            "Relu" => Activation::Relu,
+            "Sigmoid" => Activation::Sigmoid,
+            "Softsign" => Activation::Softsign,
+            "Tanh" => Activation::Tanh,
+            "ThresholdedRelu" => Activation::ThresholdedRelu { alpha: param("alpha")? },
+            "Selu" => Activation::Selu { alpha: param("alpha")?, gamma: param("gamma")? },
+            "ParametricSoftplus" => {
+                Activation::ParametricSoftplus { alpha: param("alpha")?, beta: param("beta")? }
+            }
+            "ScaledTanh" => Activation::ScaledTanh { alpha: param("alpha")?, beta: param("beta")? },
+            _ => return Err(KernelError::Invalid("unknown kernel type".to_string())),
+        })
+    }
+}
+
+/// The original's `GetFloatParam`: the float of attribute `name`, which must be there and be a float.
+///
+/// # Errors
+///
+/// [`KernelError::Invalid`] with the original's messages.
+pub(crate) fn float_param(name: &str, value: Option<&AttrValue>) -> Result<f32, KernelError> {
+    match value {
+        None => Err(KernelError::Invalid(format!("No attribute with name:'{name}'is defined."))),
+        Some(AttrValue::Float(v)) => Ok(*v),
+        Some(_) => {
+            Err(KernelError::Invalid(format!("Attribute name and type don't match for '{name}'")))
         }
     }
 }
 
-/// The kernel of an element-wise activation; Sigmoid of float on the logistic function of `teseladb-infer-math`.
+/// The kernel of an element-wise activation; Sigmoid and Tanh of float on the functions of `teseladb-infer-math`.
 struct ActivationKernel {
     activation: Activation,
     kernel: FloatKernel,
@@ -227,6 +343,9 @@ impl OpKernel for ActivationKernel {
             DataType::F32 if matches!(a, Activation::Sigmoid) => {
                 vectorized(ctx, &|x, y| func::logistic(kernel, x, y))
             }
+            DataType::F32 if matches!(a, Activation::Tanh) => {
+                vectorized(ctx, &|x, y| func::tanh(kernel, x, y))
+            }
             DataType::F32 => unary::<f32>(ctx, &|x| a.apply(x)),
             DataType::F64 => unary::<f64>(ctx, &|x| a.apply(x)),
             DataType::I8 if matches!(a, Activation::Relu) => unary::<i8>(ctx, &|x| max_of(x, 0)),
@@ -236,7 +355,8 @@ impl OpKernel for ActivationKernel {
     }
 }
 
-fn boxed(activation: Activation) -> Result<Box<dyn OpKernel>, KernelError> {
+/// The kernel of an element-wise activation.
+pub(crate) fn boxed(activation: Activation) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(ActivationKernel { activation, kernel: FloatKernel::detect() }))
 }
 
@@ -320,7 +440,8 @@ impl OpKernel for Gelu {
     }
 }
 
-fn create_gelu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+/// The kernel of Gelu, of the standard domain and of the original's own (`gelu.cc` registers both).
+pub(crate) fn create_gelu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     let approximate = info.attr_string_or("approximate", b"none")?;
     let tanh = match approximate {
         b"none" => false,

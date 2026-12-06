@@ -7,6 +7,7 @@ use teseladb_infer::exec::{KernelRegistry, KernelRegistryError};
 mod attention;
 mod attention_helper;
 mod rotary_embedding;
+pub(crate) mod rotary_embedding_int32_utils;
 
 #[cfg(test)]
 mod attention_reference_tests;

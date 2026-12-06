@@ -20,7 +20,8 @@ use teseladb_infer_math::platform::FloatKernel;
 use teseladb_names::ONNX_DOMAIN_CONTRIB;
 
 use super::CONTRIB_VERSION;
-use super::rotary_embedding::{int_attr, mul_int32, mul_offset, narrow};
+use super::rotary_embedding::int_attr;
+use crate::llm::rotary_embedding_int32_utils::{mul_int32, mul_offset, narrow};
 
 /// The number of position streams: T, H and W.
 const STREAMS: usize = 3;

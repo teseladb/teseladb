@@ -13,11 +13,13 @@
 //! and each element type.
 
 use teseladb_infer::tensor::Element;
+use teseladb_names::ONNX_DOMAIN_DEFAULT;
 
-use crate::tests::support::{LATEST_OPSET, OpTester, activation_inputs_f32, uniform};
+use crate::tests::support::{
+    LATEST_OPSET, OpTester, activation_inputs_f32, erf, gelu_erf, test_activation_op, uniform,
+};
 
-/// The original's `TestActivationOp`: `op` at `opset` with `attributes` on each set of `inputs`, against `f` of each
-/// element.
+/// The original's `TestActivationOp` on the standard domain.
 fn activation<T: Element>(
     op: &'static str,
     opset: i64,
@@ -26,19 +28,7 @@ fn activation<T: Element>(
     attributes: &[(&str, f32)],
     strings: &[(&str, &str)],
 ) {
-    for input in inputs {
-        let mut test = OpTester::with_opset(op, opset);
-        for &(name, value) in attributes {
-            test.add_attribute_float(name, value);
-        }
-        for &(name, value) in strings {
-            test.add_attribute_string(name, value);
-        }
-        let output: Vec<T> = input.iter().map(|&x| f(x)).collect();
-        test.add_input::<T>(&[input.len()], input);
-        test.add_output::<T>(&[output.len()], &output);
-        test.run();
-    }
+    test_activation_op(op, opset, ONNX_DOMAIN_DEFAULT, inputs, f, attributes, strings);
 }
 
 /// The original's inputs of double: as those of float, without the random batches.
@@ -233,38 +223,9 @@ fn softsign_at_7_and_22() {
     }
 }
 
-/// The error function in double, by its series near 0 and its continued fraction away from it.
-fn erf(x: f64) -> f64 {
-    if x.is_nan() {
-        return x;
-    }
-    let a = x.abs();
-    // Beyond 6 the complement is below half the double's epsilon: the error function rounds to 1.
-    if a >= 6.0 {
-        return 1f64.copysign(x);
-    }
-    if a < 2.5 {
-        let (mut term, mut sum, mut n) = (a, a, 0.0);
-        while term.abs() > 1e-17 * sum.abs() {
-            n += 1.0;
-            term *= -a * a / n;
-            sum += term / (2.0 * n + 1.0);
-        }
-        return (2.0 / std::f64::consts::PI.sqrt() * sum).copysign(x);
-    }
-    let mut fraction = 0.0;
-    for k in (1..60).rev() {
-        fraction = f64::from(k) / 2.0 / (a + fraction);
-    }
-    let erfc = (-a * a).exp() / std::f64::consts::PI.sqrt() / (a + fraction);
-    (1.0 - erfc).copysign(x)
-}
-
 #[test]
 fn onnx_gelu() {
-    let none = |x: f32| {
-        (0.5 * f64::from(x) * (1.0 + erf(f64::from(x) * std::f64::consts::FRAC_1_SQRT_2))) as f32
-    };
+    let none = gelu_erf;
     activation::<f32>("Gelu", 20, &activation_inputs_f32(), none, &[], &[("approximate", "none")]);
     activation::<f32>("Gelu", 20, &activation_inputs_f32(), none, &[], NONE);
     let tanh = |x: f32| {
