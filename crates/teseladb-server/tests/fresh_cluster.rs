@@ -43,6 +43,10 @@ fn main() {
                 "a_cluster_whose_nodes_just_joined_takes_catalog_changes_at_once",
                 a_cluster_whose_nodes_just_joined_takes_catalog_changes_at_once,
             ),
+            (
+                "a_validator_set_on_one_node_holds_for_the_next_write_on_another",
+                a_validator_set_on_one_node_holds_for_the_next_write_on_another,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -205,6 +209,72 @@ fn a_cluster_whose_nodes_just_joined_takes_catalog_changes_at_once() {
     }
     routes_on_every_node(&nodes);
     changes_on_every_node(&nodes);
+    assert!(nodes.into_iter().map(NodeProc::stop).all(|s| s.success()));
+}
+
+/// How many times the validator is set on one node and checked on another.
+#[cfg(target_os = "linux")]
+const RULE_ROUNDS: usize = 6;
+
+/// Sends `signal` (`STOP`, `CONT`) to the process of `node`.
+#[cfg(target_os = "linux")]
+fn signal(node: &NodeProc, signal: &str) {
+    let sent = std::process::Command::new("kill")
+        .args([format!("-{signal}"), node.pid().to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(sent.success(), "kill -{signal}");
+}
+
+/// `DocumentValidationFailure`.
+#[cfg(target_os = "linux")]
+const DOCUMENT_VALIDATION_FAILURE: i32 = 121;
+
+/// A collection made again and given a validator on one node holds both for the next write on any
+/// other (007 FR-001, 006 FR-022): the drivers see the three nodes as routers and send the write
+/// after the change to whichever they pick, as they do the reference's routers once a change
+/// answered (the PHP driver's `findOneAndUpdate-errorResponse`: drop, insert, `collMod`, then
+/// `findAndModify` with no error). The node that takes the write is held stopped while `collMod`
+/// is made, so its copy of Group 0 is behind when the write reaches it.
+#[cfg(target_os = "linux")]
+fn a_validator_set_on_one_node_holds_for_the_next_write_on_another() {
+    let opts = DevOpts { nodes: 3, cores: 2, port: 0, test_commands: false };
+    let nodes = teseladb_server::dev::start(
+        std::path::Path::new(env!("CARGO_BIN_EXE_teseladb")),
+        &opts,
+        None,
+    )
+    .unwrap();
+    // Every node a voter with its lease first: catalog changes on each, as a cluster takes them.
+    changes_on_every_node(&nodes);
+    let mut clients: Vec<Client> = nodes.iter().map(Client::new).collect();
+    let string_x = Document::new().with("x", Document::new().with("$type", "string"));
+    for round in 0..RULE_ROUNDS {
+        let (on, then) = (round % 3, (round + 1) % 3);
+        prompt(&mut clients[on], Document::new().with("drop", "rules"));
+        let doc = Document::new().with("_id", 1).with("x", "foo");
+        let documents = Value::Array(vec![Value::Document(doc)]);
+        let insert = Document::new().with("insert", "rules").with("documents", documents);
+        prompt(&mut clients[on], insert);
+        signal(&nodes[then], "STOP");
+        let set = Document::new().with("collMod", "rules").with("validator", string_x.clone());
+        let t = Instant::now();
+        let r = clients[on].run("fresh", set);
+        assert!(ok(&r), "round {round}: collMod: {r:?} after {:?}", t.elapsed());
+        let update = Document::new()
+            .with("findAndModify", "rules")
+            .with("query", Document::new().with("_id", 1))
+            .with("update", Document::new().with("$set", Document::new().with("x", 1)));
+        clients[then].send("fresh", update);
+        signal(&nodes[then], "CONT");
+        let r = clients[then].receive();
+        assert_eq!(
+            r.get("code"),
+            Some(&Value::from(DOCUMENT_VALIDATION_FAILURE)),
+            "round {round}: the validator set on node {on} did not hold on node {then}: {r:?}"
+        );
+    }
+    drop(clients);
     assert!(nodes.into_iter().map(NodeProc::stop).all(|s| s.success()));
 }
 

@@ -1709,7 +1709,17 @@ impl NodeLogic {
                 let refused = teseladb_meta::group0::Group0Error::NotEveryNodeRunsIt;
                 let _ = reply.send(CatalogAnswer::Refused(refused));
             }
-            CatalogReq::Write(cmd) => self.catalog_change(CatalogOps::payload(cmd), reply),
+            // A change of a collection's options (its validator, its limits) answers once every
+            // node applied it, as a change of the indexes (009 FR-006): the drivers send the next
+            // write to any node, and one whose copy was behind wrote without the new validator
+            // (the PHP driver's `findOneAndUpdate-errorResponse`, 007 FR-001).
+            CatalogReq::Write(cmd) => {
+                let fence = matches!(cmd, teseladb_meta::catalog::CatalogCommand::Modify { .. });
+                self.catalog_change(CatalogOps::payload(cmd), reply);
+                if fence {
+                    self.catalog.fence_last();
+                }
+            }
             // A change every node proposes with the same request (025 FR-019): applied once, under the same rule
             // for the nodes of an earlier version.
             CatalogReq::WriteOnce { cmd, .. }
