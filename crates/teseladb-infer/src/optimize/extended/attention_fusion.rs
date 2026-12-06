@@ -156,7 +156,8 @@ fn qkv_reshape_info(
         return None;
     }
     let hidden_size = num_heads.checked_mul(head_size)?;
-    (hidden_size > 0).then_some((num_heads, head_size, hidden_size))
+    // The packed weight is `hidden_size` by 3 × `hidden_size`.
+    (hidden_size > 0 && hidden_size <= i64::MAX / 3).then_some((num_heads, head_size, hidden_size))
 }
 
 /// The bytes of 64-bit integers.
@@ -1007,5 +1008,45 @@ impl GraphTransformer for AttentionFusion {
             }
         }
         Ok(modified)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::qkv_reshape_info;
+    use crate::model::Weight;
+    use crate::optimize::graph_edit::Editor;
+    use crate::optimize::tests::{Builder, ty};
+    use crate::tensor::DataType;
+
+    /// The reshape of the packed q, k and v to `(1, 1, 3, num_heads, head_size)`.
+    fn reshape_of(num_heads: i64, head_size: i64) -> (Editor, Vec<Weight<'static>>, usize) {
+        let mut b = Builder::named("qkv");
+        b.input("qkv", ty(DataType::F32, &[1, 1, 3]));
+        let dims: Vec<u8> =
+            [1, 1, 3, num_heads, head_size].iter().flat_map(|v| v.to_le_bytes()).collect();
+        b.weight("shape", DataType::I64, &[5], dims);
+        let reshape = b.node("reshape", "Reshape", &["qkv", "shape"], &["out"]);
+        b.output("out");
+        (Editor::new(b.graph), b.weights, reshape)
+    }
+
+    /// The original's `TryGetMobileClipQkvReshapeInfo` refuses a hidden size whose triple overflows.
+    #[test]
+    fn a_hidden_size_whose_triple_overflows_is_refused() {
+        let (graph, weights, reshape) = reshape_of(2, 4);
+        assert_eq!(qkv_reshape_info(&graph, &weights, reshape), Some((2, 4, 8)));
+        // The original's `AttentionFusionMobileClipMhaOverflowingQkvShapeTest`: both of its shapes.
+        let (graph, weights, reshape) = reshape_of(i64::MAX, 2);
+        assert_eq!(qkv_reshape_info(&graph, &weights, reshape), None);
+        let (graph, weights, reshape) = reshape_of(i64::MAX / 3 + 1, 1);
+        assert_eq!(qkv_reshape_info(&graph, &weights, reshape), None);
+        let (graph, weights, reshape) = reshape_of(1, i64::MAX / 3 + 1);
+        assert_eq!(qkv_reshape_info(&graph, &weights, reshape), None);
+        let (graph, weights, reshape) = reshape_of(1, i64::MAX / 3);
+        assert_eq!(
+            qkv_reshape_info(&graph, &weights, reshape),
+            Some((1, i64::MAX / 3, i64::MAX / 3))
+        );
     }
 }
