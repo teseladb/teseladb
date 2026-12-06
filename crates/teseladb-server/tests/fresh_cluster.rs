@@ -584,7 +584,12 @@ fn the_chunks_of_a_file_deleted_right_after_they_were_written_are_gone() {
         let id = Value::ObjectId([file + 1; 12]);
         // A bucket of its own, its index made right before its chunks on another node, as a
         // driver's first upload makes it through whichever node its pool picks.
-        let chunks = format!("fs{file}.chunks");
+        // Odd files reuse the bucket of the file before, dropped first, as the driver's tests
+        // drop their bucket before each test.
+        let chunks = format!("fs{}.chunks", file / 2);
+        if file % 2 == 1 {
+            prompt(&mut clients[(on + 2) % 3], Document::new().with("drop", chunks.as_str()));
+        }
         let index = Document::new().with("createIndexes", chunks.as_str());
         prompt(&mut clients[(on + 1) % 3], index.with("indexes", unique.clone()));
         for n in 0..CHUNKS {
@@ -600,11 +605,15 @@ fn the_chunks_of_a_file_deleted_right_after_they_were_written_are_gone() {
                 Document::new().with("insert", chunks.as_str()).with("documents", documents),
             );
         }
+        // An even file's chunks stay: the drop before the next file takes them.
+        if file % 2 == 0 {
+            continue;
+        }
         let q = Document::new().with("files_id", id.clone());
         let delete = Document::new().with("q", q.clone()).with("limit", 0);
         let deletes = Value::Array(vec![Value::Document(delete)]);
         // A driver's pool sends the delete to the node of the inserts or to another one.
-        let by = if file % 2 == 0 { on } else { (on + 1) % 3 };
+        let by = if file % 4 == 1 { on } else { (on + 1) % 3 };
         let r = clients[by]
             .run("fresh", Document::new().with("delete", chunks.as_str()).with("deletes", deletes));
         let count = clients[(on + 2) % 3]
