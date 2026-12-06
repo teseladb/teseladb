@@ -2545,6 +2545,41 @@ impl Backend for ServerBackend {
         Ok(embedded)
     }
 
+    fn rerank(
+        &mut self,
+        tenant: u32,
+        ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
+    ) -> Result<Vec<f64>, CommandError> {
+        // The pairs of a cross encoder of the catalog go to this node's inference threads, within the operation's
+        // `maxTimeMS` and the tenant's `embedTokensPerSecond` (026 FR-086, FR-088).
+        let view = self.embed_models()?;
+        let entry = crate::embed_rerank::catalog_entry(&view.models, ask.model)?;
+        let model = crate::embed_rerank::held(entry)?;
+        let pool = crate::inference_pool::node_pool().ok_or_else(|| {
+            CommandError::new(
+                teseladb_wire::error::EMBEDDING_INFERENCE_UNAVAILABLE,
+                format!(
+                    "rerank model {} needs inference threads, which this node does not run",
+                    ask.model
+                ),
+            )
+        })?;
+        let limits = crate::embed_rerank::Limits {
+            max_until: self.max_until,
+            until: self.until(),
+            cancel: self.cancel.clone(),
+        };
+        let rate =
+            self.routes().tenants().get(&tenant).map_or(0, |s| s.limits.embed_tokens_per_second);
+        let routes = self.routes().clone();
+        let name = routes.tenant_name(tenant).unwrap_or_else(|| tenant.to_string());
+        let limiter = routes.limiter();
+        let quota = crate::embed_rerank::Quota { limiter, rate, tenant_name: &name };
+        let pairs = (ask.query, ask.texts);
+        crate::embed_rerank::score_within_quota(&pool, tenant, &model, pairs, &limits, &quota)
+            .map(|s| s.scores)
+    }
+
     fn embed_documents(
         &mut self,
         tenant: u32,

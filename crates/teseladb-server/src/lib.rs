@@ -58,6 +58,7 @@ pub mod embed_provider;
 pub mod embed_providers;
 pub mod embed_query;
 pub mod embed_ranges;
+pub mod embed_rerank;
 pub mod engine_jobs;
 pub mod enroll;
 pub mod fold_pool;
