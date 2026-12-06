@@ -124,7 +124,10 @@ fn partial_segment_inputs_rejected_by_inference() {
             "mask {segment_inputs_mask}: {failure}"
         );
     }
-    assert_eq!(tester_masked::<i8>(&data, ACCURACY_THRESHOLD, ALL_SEGMENT_INPUTS).schema_failure(), None);
+    assert_eq!(
+        tester_masked::<i8>(&data, ACCURACY_THRESHOLD, ALL_SEGMENT_INPUTS).schema_failure(),
+        None
+    );
 }
 
 /// The original's default `accuracy_threshold`.

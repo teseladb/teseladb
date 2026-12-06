@@ -594,7 +594,8 @@ fn reject_duplicate_function_identifiers_from_model_proto() {
     let file = local_function_model(&[identity(""), identity("")], "myfun");
     let err = read(&file, &NoExternalFiles).unwrap_err();
     assert!(err.to_string().contains("Duplicate model-local function identifier"), "{err}");
-    let file = local_function_model(&[identity("same_overload"), identity("same_overload")], "myfun");
+    let file =
+        local_function_model(&[identity("same_overload"), identity("same_overload")], "myfun");
     assert!(read(&file, &NoExternalFiles).is_err());
 }
 

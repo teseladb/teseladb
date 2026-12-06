@@ -191,7 +191,14 @@ fn pad_wrap_pre_pad_greater_than_sliced_extent() {
     let y = [2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0];
     run_19(
         "wrap",
-        &Case { dims: &[4], x: &[1.0, 2.0, 3.0, 4.0], pads: &[5, -2], value: 0.0, out: &[7], y: &y },
+        &Case {
+            dims: &[4],
+            x: &[1.0, 2.0, 3.0, 4.0],
+            pads: &[5, -2],
+            value: 0.0,
+            out: &[7],
+            y: &y,
+        },
     );
 }
 

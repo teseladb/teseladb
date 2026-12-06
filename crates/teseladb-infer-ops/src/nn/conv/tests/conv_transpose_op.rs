@@ -2570,7 +2570,10 @@ fn zero_input_channels_fill_output_with_bias() {
     test.add_input::<f32>(&[2, 0, 2], &[]);
     test.add_input::<f32>(&[0, 3, 1], &[]);
     test.add_input::<f32>(&[3], &[1.0, 2.0, 3.0]);
-    test.add_output::<f32>(&[2, 3, 2], &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0]);
+    test.add_output::<f32>(
+        &[2, 3, 2],
+        &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0],
+    );
     test.run();
 }
 
