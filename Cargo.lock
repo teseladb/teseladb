@@ -135,8 +135,11 @@ name = "teseladb-embed"
 version = "0.1.0"
 dependencies = [
  "teseladb-hash",
+ "teseladb-infer",
+ "teseladb-infer-ops",
  "teseladb-json",
  "teseladb-keys",
+ "teseladb-names",
  "teseladb-types",
 ]
 

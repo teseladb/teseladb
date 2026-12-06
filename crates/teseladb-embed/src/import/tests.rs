@@ -1,0 +1,439 @@
+//! Tests of the importer's pipeline (026 T299, FR-089, FR-125; `contracts/onnx-import.md`): its ten steps in order,
+//! the same bytes in two runs, the 16-bit floats converted, the inputs and the output against each kind of output,
+//! the inference that replaces a declared shape it contradicts, the expansion of functions, the quantization and the
+//! memory bound the descriptor declares. The rejections of the contract's table are in [`rejections`].
+
+mod onnx;
+mod rejections;
+
+use std::borrow::Cow;
+
+use teseladb_infer::exec::KernelRegistry;
+use teseladb_infer::model::check::GraphLimits;
+use teseladb_infer::model::section::read_section;
+use teseladb_infer::model::{Model, Weight};
+use teseladb_infer::onnx::NoExternalFiles;
+use teseladb_infer::plan::memory_bound::memory_bound;
+use teseladb_infer::plan::validate::{ModelInterface, validate_model};
+use teseladb_infer::tensor::DataType;
+
+use self::onnx::{D, FLOAT, INT64, attr_int, attr_ints, floats, ints, node, value};
+use super::halfs::{bf16_to_f32, f16_to_f32};
+use super::{ImportError, ImportOptions, ImportTokenizer, Imported, Quantize, Step, import_onnx};
+use crate::executor::{
+    GRAPH_NAME, GRAPH_OPERATOR_SET, PARAM_ATTENTION_MASK, PARAM_INPUT_IDS, PARAM_MEMORY_BYTES,
+    PARAM_OPERATOR_SET, PARAM_OUTPUT, PARAM_PADDING_TOKEN, PARAM_SCORE_ACTIVATION,
+    PARAM_TOKEN_TYPE_IDS, TENSOR_VOCABULARY,
+};
+use crate::weights::descriptor::{Kind, Level, ParamValue, Pooling, TokenizerKind};
+use crate::weights::format::DType;
+use crate::weights::model_file::ModelFile;
+
+/// Tokens of the vocabulary of the test tokenizer.
+pub(super) const VOCABULARY: i64 = 100;
+/// Width of the test table.
+pub(super) const WIDTH: i64 = 4;
+/// The standard opset of the test graphs.
+pub(super) const OPSET: i64 = 17;
+
+/// A tokenizer for the tests: a start token, one token per byte of the text and an end token.
+pub(super) struct TestTokenizer {
+    pub(super) size: usize,
+}
+
+impl ImportTokenizer for TestTokenizer {
+    fn kind(&self) -> TokenizerKind {
+        TokenizerKind::WordPiece
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn vocabulary(&self) -> &[u8] {
+        b"test vocabulary"
+    }
+
+    fn vocabulary_size(&self) -> usize {
+        self.size
+    }
+
+    fn padding_token(&self) -> u32 {
+        0
+    }
+
+    fn encode(&self, text: &str, max_tokens: usize) -> Vec<u32> {
+        let mut ids = vec![1];
+        ids.extend(text.bytes().map(|b| 4 + u32::from(b) % 90));
+        ids.push(2);
+        ids.truncate(max_tokens);
+        ids
+    }
+}
+
+pub(super) fn registry() -> KernelRegistry {
+    teseladb_infer_ops::cpu_kernels().expect("the kernels of the binary")
+}
+
+pub(super) fn options(kind: Kind) -> ImportOptions {
+    ImportOptions::new("acme/test-model", "Apache-2.0", kind)
+}
+
+pub(super) fn run(bytes: &[u8], options: &ImportOptions) -> Result<Imported, ImportError> {
+    import_onnx(bytes, &NoExternalFiles, &TestTokenizer { size: 100 }, options, &registry())
+}
+
+pub(super) fn token_input(name: &str) -> Vec<u8> {
+    value(name, INT64, &[D::P("batch"), D::P("tokens")])
+}
+
+/// The table of the tests, `[VOCABULARY, WIDTH]`.
+pub(super) fn table_values() -> Vec<f32> {
+    (0..VOCABULARY * WIDTH).map(|i| ((i % 17) as f32 - 8.0) / 16.0).collect()
+}
+
+/// A token embedding: the rows of the table masked by the attention mask, then a product by a square weight.
+pub(super) fn embedding_graph() -> onnx::Graph {
+    let square: Vec<f32> = (0..WIDTH * WIDTH).map(|i| (i % 5) as f32 / 4.0 - 0.5).collect();
+    onnx::Graph {
+        nodes: vec![
+            node("Gather", "", "gather", &["table", "input_ids"], &["rows"], &[]),
+            node("Cast", "", "cast", &["attention_mask"], &["maskf"], &[attr_int("to", FLOAT)]),
+            node("Unsqueeze", "", "unsqueeze", &["maskf", "axes"], &["mask3"], &[]),
+            node("Mul", "", "mul", &["rows", "mask3"], &["masked"], &[]),
+            node("MatMul", "", "mm", &["masked", "square"], &["last_hidden_state"], &[]),
+        ],
+        initializers: vec![
+            floats("table", &[VOCABULARY, WIDTH], &table_values()),
+            ints("axes", &[1], &[-1]),
+            floats("square", &[WIDTH, WIDTH], &square),
+        ],
+        inputs: vec![token_input("input_ids"), token_input("attention_mask")],
+        outputs: vec![value(
+            "last_hidden_state",
+            FLOAT,
+            &[D::P("batch"), D::P("tokens"), D::V(WIDTH)],
+        )],
+    }
+}
+
+pub(super) fn model_of(graph: &onnx::Graph) -> Vec<u8> {
+    onnx::model(&[("", OPSET)], graph, &[])
+}
+
+/// The weights of a model file as the graph refers to them, and its section read back.
+fn read_back(file: &ModelFile<'_>) -> (Model, Vec<Weight<'static>>) {
+    let weights: Vec<Weight<'static>> = file
+        .tensors()
+        .iter()
+        .filter(|t| t.name() != TENSOR_VOCABULARY)
+        .map(|t| Weight {
+            name: t.name().to_string(),
+            dtype: data_type(t.dtype()),
+            dims: t.shape().dims().iter().map(|&d| d as usize).collect(),
+            data: Cow::Owned(t.bytes().to_vec()),
+        })
+        .collect();
+    let model = read_section(file.graph(), weights.len()).expect("the graph section");
+    (model, weights)
+}
+
+fn data_type(t: DType) -> DataType {
+    match t {
+        DType::Bool => DataType::Bool,
+        DType::I8 => DataType::I8,
+        DType::U8 => DataType::U8,
+        DType::I16 => DataType::I16,
+        DType::U16 => DataType::U16,
+        DType::I32 => DataType::I32,
+        DType::U32 => DataType::U32,
+        DType::I64 => DataType::I64,
+        DType::U64 => DataType::U64,
+        DType::F32 => DataType::F32,
+        DType::F64 => DataType::F64,
+    }
+}
+
+fn uint(file: &ModelFile<'_>, key: &str) -> Option<u64> {
+    file.descriptor().parameter(key).and_then(ParamValue::as_uint)
+}
+
+fn text<'f>(file: &'f ModelFile<'_>, key: &str) -> Option<&'f str> {
+    file.descriptor().parameter(key).and_then(ParamValue::as_text)
+}
+
+#[test]
+fn runs_the_ten_steps_of_the_contract_in_order() {
+    let mut options = options(Kind::Embedding);
+    options.quantize = Quantize::Dynamic;
+    let imported = run(&model_of(&embedding_graph()), &options).unwrap();
+    assert_eq!(
+        imported.steps,
+        [
+            Step::Read,
+            Step::Scope,
+            Step::ConvertTypes,
+            Step::ExpandFunctions,
+            Step::InferTypes,
+            Step::Optimize,
+            Step::Quantize,
+            Step::Descriptor,
+            Step::SelfTest,
+            Step::Write,
+        ]
+    );
+    let file = ModelFile::parse(&imported.file).unwrap();
+    assert_eq!(file.digest(), &imported.sha256);
+    let d = file.descriptor();
+    assert_eq!((d.level, d.kind, d.executor), (Level::Encoder, Kind::Embedding, GRAPH_NAME));
+    assert_eq!(d.dimensions, WIDTH as u32);
+    assert_eq!(d.name, "acme/test-model");
+    assert_eq!(d.license, "Apache-2.0");
+    assert!(d.origin.starts_with("sha256:"));
+    // The weights of 8 bits are in the file: the dynamic quantization ran.
+    assert!(file.tensors().iter().any(|t| t.dtype() == DType::I8 || t.dtype() == DType::U8));
+    assert_eq!(file.tensors().last().map(|t| t.name()), Some(TENSOR_VOCABULARY));
+}
+
+#[test]
+fn without_quantization_the_graph_keeps_its_types_and_skips_step_seven() {
+    let imported = run(&model_of(&embedding_graph()), &options(Kind::Embedding)).unwrap();
+    assert!(!imported.steps.contains(&Step::Quantize));
+    assert_eq!(imported.steps.len(), 9);
+    let file = ModelFile::parse(&imported.file).unwrap();
+    let graph: Vec<DType> = file
+        .tensors()
+        .iter()
+        .filter(|t| t.name() != TENSOR_VOCABULARY)
+        .map(|t| t.dtype())
+        .collect();
+    assert!(graph.contains(&DType::F32));
+    assert!(!graph.contains(&DType::I8) && !graph.contains(&DType::U8));
+}
+
+#[test]
+fn the_same_model_and_options_give_the_same_bytes() {
+    for quantize in [Quantize::None, Quantize::Dynamic] {
+        let mut options = options(Kind::Embedding);
+        options.quantize = quantize;
+        let bytes = model_of(&embedding_graph());
+        let first = run(&bytes, &options).unwrap();
+        let second = run(&bytes.clone(), &options.clone()).unwrap();
+        assert_eq!(first.file, second.file);
+        assert_eq!(first.sha256, second.sha256);
+        assert_eq!(first.memory_bytes, second.memory_bytes);
+    }
+}
+
+#[test]
+fn the_descriptor_carries_the_architecture_of_the_graph_executor() {
+    let imported = run(&model_of(&embedding_graph()), &options(Kind::Embedding)).unwrap();
+    let file = ModelFile::parse(&imported.file).unwrap();
+    assert_eq!(text(&file, PARAM_INPUT_IDS), Some("input_ids"));
+    assert_eq!(text(&file, PARAM_ATTENTION_MASK), Some("attention_mask"));
+    assert_eq!(text(&file, PARAM_OUTPUT), Some("last_hidden_state"));
+    assert_eq!(text(&file, PARAM_TOKEN_TYPE_IDS), None);
+    assert_eq!(text(&file, PARAM_SCORE_ACTIVATION), None);
+    assert_eq!(uint(&file, PARAM_PADDING_TOKEN), Some(0));
+    assert_eq!(uint(&file, PARAM_OPERATOR_SET), Some(u64::from(GRAPH_OPERATOR_SET)));
+    assert_eq!(file.descriptor().tokenizer, TokenizerKind::WordPiece);
+    assert_eq!(file.descriptor().pooling, Pooling::Mean);
+}
+
+#[test]
+fn declares_the_memory_bound_of_the_prepared_model_and_passes_the_load_check() {
+    for quantize in [Quantize::None, Quantize::Dynamic] {
+        let mut options = options(Kind::Embedding);
+        options.quantize = quantize;
+        let imported = run(&model_of(&embedding_graph()), &options).unwrap();
+        let file = ModelFile::parse(&imported.file).unwrap();
+        assert_eq!(uint(&file, PARAM_MEMORY_BYTES), Some(imported.memory_bytes));
+        let (model, weights) = read_back(&file);
+        let bound = memory_bound(&model, &weights, &registry()).unwrap();
+        assert_eq!(bound as u64, imported.memory_bytes);
+        assert!(imported.memory_bytes > 0);
+        let inputs = ["input_ids", "attention_mask"];
+        let interface = ModelInterface {
+            inputs: &inputs,
+            output: "last_hidden_state",
+            output_ranks: &[3],
+            operator_set: GRAPH_OPERATOR_SET,
+        };
+        validate_model(file.graph(), &weights, &interface, &GraphLimits::default()).unwrap();
+    }
+}
+
+#[test]
+fn converts_the_16_bit_floats_to_float32() {
+    assert_eq!(f16_to_f32(0x3c00), 1.0);
+    assert_eq!(f16_to_f32(0xc000), -2.0);
+    assert_eq!(f16_to_f32(0x7bff), 65504.0);
+    assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24));
+    assert_eq!(f16_to_f32(0x8000).to_bits(), 0x8000_0000);
+    assert!(f16_to_f32(0x7c00).is_infinite());
+    assert!(f16_to_f32(0x7e00).is_nan());
+    assert_eq!(bf16_to_f32(0x3f80), 1.0);
+    assert_eq!(bf16_to_f32(0xbf00), -0.5);
+
+    // A table of binary16, a weight of bfloat16 and Cast nodes to binary16: the file has only float32.
+    let halfs: [u16; 5] = [0x3c00, 0xc000, 0x7bff, 0x0001, 0x3555];
+    let table: Vec<u8> =
+        (0..VOCABULARY * WIDTH).flat_map(|i| halfs[(i % 5) as usize].to_le_bytes()).collect();
+    let brains: [u16; 3] = [0x3f80, 0xbf00, 0x4040];
+    let square: Vec<u8> =
+        (0..WIDTH * WIDTH).flat_map(|i| brains[(i % 3) as usize].to_le_bytes()).collect();
+    let mut g = embedding_graph();
+    g.initializers[0] = onnx::tensor("table", onnx::FLOAT16, &[VOCABULARY, WIDTH], &table);
+    g.initializers[2] = onnx::tensor("square", onnx::BFLOAT16, &[WIDTH, WIDTH], &square);
+    g.nodes[1] =
+        node("Cast", "", "cast", &["attention_mask"], &["maskf"], &[attr_int("to", onnx::FLOAT16)]);
+    // The product of binary16 rows and a bfloat16 weight is only well typed once both are float32.
+    g.nodes[4] = node("MatMul", "", "mm", &["masked", "square"], &["product"], &[]);
+    g.nodes.push(node(
+        "Cast",
+        "",
+        "back",
+        &["product"],
+        &["last_hidden_state"],
+        &[attr_int("to", FLOAT)],
+    ));
+    let imported = run(&model_of(&g), &options(Kind::Embedding)).unwrap();
+    assert!(imported.warnings.iter().any(|w| w.contains("16-bit")));
+    let file = ModelFile::parse(&imported.file).unwrap();
+    let rows = file
+        .tensors()
+        .iter()
+        .find(|t| t.shape().dims() == [VOCABULARY as u64, WIDTH as u64])
+        .expect("the table");
+    assert_eq!(rows.dtype(), DType::F32);
+    let (elements, rest) = rows.bytes().as_chunks::<4>();
+    assert!(rest.is_empty());
+    let got: Vec<f32> = elements.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    let want: Vec<f32> =
+        (0..VOCABULARY * WIDTH).map(|i| f16_to_f32(halfs[(i % 5) as usize])).collect();
+    assert_eq!(got, want);
+    assert!(file.tensors().iter().all(|t| t.dtype() != DType::U16 && t.dtype() != DType::I16));
+}
+
+#[test]
+fn a_declared_shape_the_inference_contradicts_is_replaced_with_a_warning() {
+    let mut g = embedding_graph();
+    g.outputs = vec![value("last_hidden_state", FLOAT, &[D::P("batch"), D::P("tokens"), D::V(7)])];
+    let imported = run(&model_of(&g), &options(Kind::Embedding)).unwrap();
+    assert!(
+        imported
+            .warnings
+            .iter()
+            .any(|w| w.contains("last_hidden_state") && w.contains('7') && w.contains("replaced")),
+        "{:?}",
+        imported.warnings
+    );
+    let file = ModelFile::parse(&imported.file).unwrap();
+    assert_eq!(file.descriptor().dimensions, WIDTH as u32);
+}
+
+#[test]
+fn expands_the_functions_of_the_model() {
+    let mut g = embedding_graph();
+    g.nodes[3] = node("Twice", "local.functions", "twice", &["rows"], &["masked"], &[]);
+    let twice = onnx::function(
+        "Twice",
+        "local.functions",
+        &["x"],
+        &["y"],
+        &[node("Add", "", "add", &["x", "x"], &["y"], &[])],
+        &[("", OPSET)],
+    );
+    let bytes = onnx::model(&[("", OPSET), ("local.functions", 1)], &g, &[twice]);
+    let imported = run(&bytes, &options(Kind::Embedding)).unwrap();
+    let file = ModelFile::parse(&imported.file).unwrap();
+    let (model, _) = read_back(&file);
+    assert!(model.graph.nodes.iter().all(|n| n.op_type != "Twice"));
+    assert!(model.functions.is_empty());
+}
+
+/// A cross encoder: the mean of the masked rows, then a product to one score.
+pub(super) fn cross_encoder_graph(scores: i64) -> onnx::Graph {
+    let mut g = embedding_graph();
+    g.nodes[4] = node(
+        "ReduceMean",
+        "",
+        "mean",
+        &["masked"],
+        &["pooled"],
+        &[attr_ints("axes", &[1]), attr_int("keepdims", 0)],
+    );
+    g.nodes.push(node("MatMul", "", "score", &["pooled", "head"], &["logits"], &[]));
+    g.initializers[2] = floats("head", &[WIDTH, scores], &vec![0.25; (WIDTH * scores) as usize]);
+    g.outputs = vec![value("logits", FLOAT, &[D::P("batch"), D::V(scores)])];
+    g
+}
+
+#[test]
+fn checks_the_inputs_and_the_output_against_each_kind_of_output() {
+    // A cross encoder gives one score per pair.
+    let mut cross = options(Kind::CrossEncoder);
+    cross.score_activation = super::ScoreActivation::Sigmoid;
+    let imported = run(&model_of(&cross_encoder_graph(1)), &cross).unwrap();
+    let file = ModelFile::parse(&imported.file).unwrap();
+    assert_eq!(text(&file, PARAM_OUTPUT), Some("logits"));
+    assert_eq!(text(&file, PARAM_SCORE_ACTIVATION), Some("sigmoid"));
+    assert_eq!(file.descriptor().dimensions, 1);
+    assert!(matches!(
+        run(&model_of(&cross_encoder_graph(2)), &cross),
+        Err(ImportError::OutputShape { name, .. }) if name == "logits"
+    ));
+
+    // A sparse model gives a weight per token and term of the vocabulary.
+    let mut g = embedding_graph();
+    g.nodes[4] = node("MatMul", "", "terms", &["masked", "head"], &["logits"], &[]);
+    g.initializers[2] = floats("head", &[WIDTH, 8], &[0.5; 32]);
+    g.outputs = vec![value("logits", FLOAT, &[D::P("batch"), D::P("tokens"), D::V(8)])];
+    let imported = run(&model_of(&g), &options_with_pooling(Kind::Sparse, Pooling::None)).unwrap();
+    assert_eq!(ModelFile::parse(&imported.file).unwrap().descriptor().dimensions, 8);
+
+    // An embedding without pooling gives one vector per text; with a pooling it needs one per token.
+    let mut g = embedding_graph();
+    g.nodes.push(node(
+        "ReduceMean",
+        "",
+        "mean",
+        &["last_hidden_state"],
+        &["sentence_embedding"],
+        &[attr_ints("axes", &[1]), attr_int("keepdims", 0)],
+    ));
+    g.outputs = vec![value("sentence_embedding", FLOAT, &[D::P("batch"), D::V(WIDTH)])];
+    let imported =
+        run(&model_of(&g), &options_with_pooling(Kind::Embedding, Pooling::None)).unwrap();
+    let file = ModelFile::parse(&imported.file).unwrap();
+    assert_eq!(text(&file, PARAM_OUTPUT), Some("sentence_embedding"));
+    assert!(matches!(
+        run(&model_of(&g), &options(Kind::Embedding)),
+        Err(ImportError::OutputShape { name, .. }) if name == "sentence_embedding"
+    ));
+
+    // The token types go in the descriptor when the graph takes them.
+    let mut g = embedding_graph();
+    g.inputs.push(token_input("token_type_ids"));
+    g.nodes[0] = node("Gather", "", "gather", &["table", "input_ids"], &["words"], &[]);
+    g.nodes.insert(1, node("Gather", "", "types", &["table", "token_type_ids"], &["kinds"], &[]));
+    g.nodes.insert(2, node("Add", "", "sum", &["words", "kinds"], &["rows"], &[]));
+    let imported = run(&model_of(&g), &options(Kind::Embedding)).unwrap();
+    let file = ModelFile::parse(&imported.file).unwrap();
+    assert_eq!(text(&file, PARAM_TOKEN_TYPE_IDS), Some("token_type_ids"));
+}
+
+pub(super) fn options_with_pooling(kind: Kind, pooling: Pooling) -> ImportOptions {
+    ImportOptions { pooling, ..options(kind) }
+}
+
+#[test]
+fn keeps_only_the_output_the_descriptor_reads() {
+    let mut g = embedding_graph();
+    g.outputs.push(value("pooler_output", FLOAT, &[D::P("batch"), D::P("tokens"), D::V(WIDTH)]));
+    g.nodes.push(node("Relu", "", "pooler", &["masked"], &["pooler_output"], &[]));
+    let imported = run(&model_of(&g), &options(Kind::Embedding)).unwrap();
+    let (model, _) = read_back(&ModelFile::parse(&imported.file).unwrap());
+    assert_eq!(model.graph.outputs.len(), 1);
+    assert!(model.graph.nodes.iter().all(|n| n.op_type != "Relu"));
+}
