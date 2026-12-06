@@ -7,10 +7,13 @@
 //! thread pool splits it. [`apply_attention_with_beams`] is the original's `ApplyAttentionWithBeams`, which
 //! MultiHeadAttention runs for one new token over a past shared with the present and a cache of beams.
 
-use teseladb_infer::exec::parallel::{TensorOpCost, blocks, degree_of_parallelism};
+use teseladb_infer::exec::parallel::{
+    TensorOpCost, blocks, degree_of_parallelism, try_parallel_for_result,
+};
 use teseladb_infer::exec::{KernelError, Parallel};
 use teseladb_infer_math::func::{self, SoftmaxMode};
 use teseladb_infer_math::gemm::{Gemm, Transpose, gemm_batch};
+use teseladb_infer_math::inplace::{Region, StridedMut, split_regions};
 use teseladb_infer_math::platform::FloatKernel;
 
 use super::attention_base::AttentionBase;
@@ -128,6 +131,44 @@ pub(super) fn for_each_chunk_split_widths(
     drop(refs);
     drop(tasks);
     results.into_iter().collect()
+}
+
+/// Runs `f` on each item of `items` with its index, the items split over the job's threads by the cost of one as the
+/// original's `TryParallelFor` splits its units; each block owns its items.
+pub(super) fn for_each_item<T: Send>(
+    parallel: &dyn Parallel,
+    items: &mut [T],
+    cost: &TensorOpCost,
+    f: &(dyn Fn(usize, &mut T) -> Result<(), KernelError> + Sync),
+) -> Result<(), KernelError> {
+    try_parallel_for_result(parallel, items, 1, cost, |units, block| {
+        block.iter_mut().enumerate().try_for_each(|(j, item)| f(units.start + j, item))
+    })
+}
+
+/// The rows of each head `i` (batch by head) of an output `(B, S, N · H_v)` whose rows are `ld` apart: `S` rows of
+/// `H_v` elements from `(batch · S) · ld + head · H_v`, written in place by the head's task as the original's
+/// `ComputeVxAttentionScore` copies them (`attention_cpu_base.h:540-549`, `gqa_attention_base.h:1640-1650`).
+///
+/// # Errors
+///
+/// [`KernelError::Invalid`] when the output does not hold the rows.
+pub(super) fn head_rows(
+    output: &mut [f32],
+    (bh, n, s, hv): (usize, usize, usize, usize),
+    ld: usize,
+) -> Result<Vec<StridedMut<'_, f32>>, KernelError> {
+    let regions: Vec<Region> = (0..bh)
+        .map(|i| Region { offset: (i / n * s) * ld + i % n * hv, rows: s, cols: hv, ld })
+        .collect();
+    split_regions(output, &regions).map_err(|e| KernelError::Invalid(format!("{e:?}")))
+}
+
+/// `rows` of `width` elements into the rows of `view`.
+pub(super) fn copy_rows(rows: &[f32], width: usize, view: &mut StridedMut<'_, f32>) {
+    for (j, row) in rows.chunks(width).enumerate() {
+        view.row_mut(j).copy_from_slice(row);
+    }
 }
 
 /// The softmax of each row of `width` elements of `rows`, in place, split over the job's threads by the math
@@ -481,18 +522,21 @@ pub(crate) fn apply_attention(
         return Ok(());
     }
     let hv = a.v_head_size;
-    let mut out_tmp = vec![0.0f32; bh * s * hv];
     let probs = &probs;
     // `bert/attention_cpu_base.h:518-538`: the cost of one head's product by V and of its copies.
     let f32_bytes = size_of::<f32>() as f64;
     let copy_value = if o_has_present_value { (t * hv) as f64 * f32_bytes } else { 0.0 };
     let copy_out = (s * hv) as f64 * f32_bytes;
-    let step3 = ChunkSplit::Cost(TensorOpCost {
+    let step3 = TensorOpCost {
         bytes_loaded: ((s + hv) * t) as f64 * f32_bytes + copy_value + copy_out,
         bytes_stored: (s * hv) as f64 * f32_bytes + copy_value + copy_out,
         compute_cycles: (2 * s * hv * t) as f64,
-    });
-    for_each_chunk_split(parallel, (&mut out_tmp, None), s * hv, &step3, &|i, out, _| {
+    };
+    // Each head's product goes to a buffer of its own and its rows into the output `(B, S, N · H_v)` in place,
+    // inside the head's task (`bert/attention_cpu_base.h:540-549`).
+    let mut heads = head_rows(o.output, (bh, n, s, hv), a.v_hidden_size)?;
+    for_each_item(parallel, &mut heads, &step3, &|i, rows| {
+        let mut product = vec![0.0f32; s * hv];
         Gemm {
             trans_a: Transpose::No,
             trans_b: Transpose::No,
@@ -506,17 +550,11 @@ pub(crate) fn apply_attention(
             ldb: hv,
             beta: 0.0,
         }
-        .run(kernel, out, hv)
-        .map_err(math_error)
-    })?;
-    for (i, src) in out_tmp.chunks(s * hv).enumerate() {
-        let (batch_index, head_index) = (i / n, i % n);
-        for (j, row) in src.chunks(hv).enumerate() {
-            let dest = (batch_index * s + j) * a.v_hidden_size + head_index * hv;
-            o.output[dest..dest + hv].copy_from_slice(row);
-        }
-    }
-    Ok(())
+        .run(kernel, &mut product, hv)
+        .map_err(math_error)?;
+        copy_rows(&product, hv, rows);
+        Ok(())
+    })
 }
 
 /// The inputs of [`apply_attention_with_beams`]: `Q`, `K` and `V` of the new token, `(B, N, 1, H)` and

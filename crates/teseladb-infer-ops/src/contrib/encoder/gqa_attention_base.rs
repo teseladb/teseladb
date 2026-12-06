@@ -12,16 +12,22 @@
 //! second-level cache, the batches over the job's threads. The original's quantized cache (`ApplyAttentionQuantized`
 //! and `ApplyAttentionQuantizedFlash`) stays out with its kernels.
 
-use teseladb_infer::exec::parallel::TensorOpCost;
+use teseladb_infer::exec::parallel::{TensorOpCost, blocks, degree_of_parallelism};
 use teseladb_infer::exec::{KernelError, KernelInfo, Parallel};
 use teseladb_infer_math::func::{self, FlashAttentionGqa, GqaAttentionBias, SoftmaxMode};
 use teseladb_infer_math::gemm::{Gemm, Transpose};
+use teseladb_infer_math::inplace::StridedMut;
 use teseladb_infer_math::platform::FloatKernel;
 
-use super::attention_cpu_base::{
-    ChunkSplit, for_each_chunk_split, for_each_chunk_split_widths, math_error,
-};
+use super::attention_cpu_base::{ChunkSplit, for_each_chunk_split, head_rows, math_error};
 use super::group_query_attention_helper::{GqaParameters, QK_OUTPUT_TYPES};
+
+/// The fill of the present chunk of a key-value head (the original's `ConcatStateChunkGQA`).
+type CacheFill<'a> = dyn Fn(usize, &mut [f32]) -> Result<(), KernelError> + Sync + 'a;
+/// The work of a head on its item with the keys or values of its key-value head.
+type HeadWork<'a, T> = dyn Fn(usize, T, &[f32]) -> Result<(), KernelError> + Sync + 'a;
+/// A head's probabilities `(S, M)` and its scores `(S, T)` when the node writes them out.
+type ProbsItem<'a> = (&'a mut [f32], Option<&'a mut [f32]>);
 
 /// The bytes of a float, which the original's sizes of blocks count in.
 const FLOAT_BYTES: usize = std::mem::size_of::<f32>();
@@ -208,27 +214,9 @@ impl Run<'_> {
         }
     }
 
-    /// The original's `ConcatStateChunkGQA` for every key-value head: `present[i]` gets the first past rows of
-    /// `past[i]` (unless the present holds the past already) and then the `L` new rows, which start at `new_offset`
-    /// of each batch in a packed `Q`.
-    fn concat_state(
-        &self,
-        past: Option<&[f32]>,
-        past_buffer: usize,
-        new: (&[f32], usize),
-        present: &mut [f32],
-    ) -> Result<(), KernelError> {
-        let width = self.present_buffer * self.p.head_size;
-        if width == 0 {
-            return Ok(());
-        }
-        for (i, chunk) in present.chunks_mut(width).enumerate() {
-            self.concat_chunk(i, past, past_buffer, new, chunk)?;
-        }
-        Ok(())
-    }
-
-    /// The original's `ConcatStateChunkGQA` of key-value head `i` (batch by head) into its `chunk` of the present.
+    /// The original's `ConcatStateChunkGQA` of key-value head `i` (batch by head) into its `chunk` of the present: the
+    /// first past rows of `past[i]` (unless the present holds the past already) and then the `L` new rows, which
+    /// start at `new_offset` of each batch in a packed `Q`.
     fn concat_chunk(
         &self,
         i: usize,
@@ -317,11 +305,87 @@ impl GqaAttentionBase {
             (a.k.unwrap_or(&[]), a.v.unwrap_or(&[]), 0, 0)
         };
         let (past_k, past_v) = (caches.past.map(|(k, _)| k), caches.past.map(|(_, v)| v));
-        run.concat_state(past_k, past_buffer, (new_k, k_offset), caches.present_key)?;
-        run.concat_state(past_v, past_buffer, (new_v, v_offset), caches.present_value)?;
         let mut probs = vec![0.0f32; p.batch_size * self.num_heads * s * run.present_buffer];
-        self.compute_attention_probs(&run, parallel, a, caches.present_key, &mut probs, output_qk)?;
-        self.compute_vx_attention_score(&run, parallel, &probs, caches.present_value, output)
+        let key_fill = |kv: usize, chunk: &mut [f32]| {
+            run.concat_chunk(kv, past_k, past_buffer, (new_k, k_offset), chunk)
+        };
+        let keys = (&mut *caches.present_key, &key_fill as &CacheFill<'_>);
+        self.compute_attention_probs(&run, parallel, a, keys, &mut probs, output_qk)?;
+        let value_fill = |kv: usize, chunk: &mut [f32]| {
+            run.concat_chunk(kv, past_v, past_buffer, (new_v, v_offset), chunk)
+        };
+        let values = (&mut *caches.present_value, &value_fill as &CacheFill<'_>);
+        self.compute_vx_attention_score(&run, parallel, &probs, values, output)
+    }
+
+    /// Runs `f` on each head `i` (batch by head) with its item and the keys or values of its key-value head
+    /// `i / factor`, the heads split over the job's threads by `cost`, as the original's heads that call
+    /// `ConcatStateChunkGQA` inside their task (`gqa_attention_base.h:1413-1417, 1637-1641`). The present chunk of a
+    /// key-value head belongs to the block that holds its first head, which fills it with `fill` before its heads read
+    /// it; a head of a later block fills a buffer of its own with the same values, where the original's heads write
+    /// the same chunk again.
+    fn for_each_head_with_cache<T: Send>(
+        &self,
+        parallel: &dyn Parallel,
+        mut items: Vec<T>,
+        (cache, width, fill): (&mut [f32], usize, &CacheFill<'_>),
+        cost: &TensorOpCost,
+        f: &HeadWork<'_, T>,
+    ) -> Result<(), KernelError> {
+        let factor = (self.num_heads / self.kv_num_heads.max(1)).max(1);
+        let heads = items.len();
+        let ranges = blocks(heads, cost, degree_of_parallelism(parallel));
+        let kv_heads = cache.len().checked_div(width).unwrap_or(0);
+        let mut rest = cache;
+        let mut work = Vec::with_capacity(ranges.len());
+        let mut drained = items.drain(..);
+        for range in ranges {
+            let owned = range.start.div_ceil(factor).min(kv_heads)
+                ..range.end.div_ceil(factor).min(kv_heads);
+            let (mine, tail) = std::mem::take(&mut rest).split_at_mut(owned.len() * width);
+            rest = tail;
+            let list: Vec<(usize, T)> = range.clone().zip(drained.by_ref()).collect();
+            work.push((list, owned, mine));
+        }
+        drop(drained);
+        let run_block =
+            |(list, owned, mine): &mut (Vec<(usize, T)>, std::ops::Range<usize>, &mut [f32])| {
+                let mut scratch: Option<(usize, Vec<f32>)> = None;
+                for (i, item) in list.drain(..) {
+                    let kv = i / factor;
+                    if owned.contains(&kv) {
+                        let chunk = &mut mine[(kv - owned.start) * width..][..width];
+                        if i % factor == 0 {
+                            fill(kv, chunk)?;
+                        }
+                        f(i, item, chunk)?;
+                    } else {
+                        if scratch.as_ref().is_none_or(|(at, _)| *at != kv) {
+                            let mut own = vec![0.0f32; width];
+                            fill(kv, &mut own)?;
+                            scratch = Some((kv, own));
+                        }
+                        let own = scratch.as_ref().map_or(&[][..], |(_, own)| &own[..]);
+                        f(i, item, own)?;
+                    }
+                }
+                Ok(())
+            };
+        if work.len() <= 1 {
+            return work.iter_mut().try_for_each(run_block);
+        }
+        let mut results: Vec<Result<(), KernelError>> = work.iter().map(|_| Ok(())).collect();
+        let mut tasks: Vec<_> = work
+            .iter_mut()
+            .zip(results.iter_mut())
+            .map(|(block, result)| move || *result = run_block(block))
+            .collect();
+        let mut refs: Vec<&mut (dyn FnMut() + Send)> =
+            tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
+        parallel.run(&mut refs);
+        drop(refs);
+        drop(tasks);
+        results.into_iter().collect()
     }
 
     /// The original's `ApplyAttentionFlash`: the new keys and values copied into the present caches as
@@ -476,21 +540,30 @@ impl GqaAttentionBase {
         run: &Run<'_>,
         parallel: &dyn Parallel,
         a: &AttentionInputs<'_>,
-        present_key: &[f32],
+        (present_key, fill): (&mut [f32], &CacheFill<'_>),
         probs: &mut [f32],
         output_qk: Option<&mut [f32]>,
     ) -> Result<(), KernelError> {
-        let (s, m) = (run.p.sequence_length, run.present_buffer);
-        // `bert/gqa_attention_base.h:1338-1356`: `TryParallelFor` over the heads with the cost of one; with the
-        // scores written out each head also writes its `(S, T)` of them.
-        let split = ChunkSplit::Cost(probs_cost(s, run.p.head_size, m));
+        let (s, h, m) = (run.p.sequence_length, run.p.head_size, run.present_buffer);
+        // `bert/gqa_attention_base.h:1338-1417`: `TryParallelFor` over the heads with the cost of one, each copying
+        // the keys of its key-value head into the present; with the scores written out each head also writes its
+        // `(S, T)` of them.
         let qk_len = s * run.p.total_sequence_length;
-        for_each_chunk_split_widths(
+        if s * m == 0 {
+            return Ok(());
+        }
+        let items: Vec<ProbsItem<'_>> = match output_qk {
+            Some(qk) if qk_len > 0 => {
+                probs.chunks_mut(s * m).zip(qk.chunks_mut(qk_len).map(Some)).collect()
+            }
+            _ => probs.chunks_mut(s * m).map(|out| (out, None)).collect(),
+        };
+        self.for_each_head_with_cache(
             parallel,
-            (probs, output_qk),
-            (s * m, qk_len),
-            &split,
-            &|i, out, qk| self.head_probs(run, a, present_key, i, out, qk),
+            items,
+            (present_key, m * h, fill),
+            &probs_cost(s, h, m),
+            &|i, (out, qk), keys| self.head_probs(run, a, keys, i, out, qk),
         )
     }
 
@@ -500,21 +573,19 @@ impl GqaAttentionBase {
         &self,
         run: &Run<'_>,
         a: &AttentionInputs<'_>,
-        present_key: &[f32],
+        keys: &[f32],
         i: usize,
         out: &mut [f32],
         qk: Option<&mut [f32]>,
     ) -> Result<(), KernelError> {
         let p = run.p;
         let (s, h, m) = (p.sequence_length, p.head_size, run.present_buffer);
-        let factor = self.num_heads / self.kv_num_heads;
         let alpha = if self.scale == 0.0 { 1.0 / (h as f32).sqrt() } else { self.scale };
         let qk_kind = if qk.is_some() { self.qk_output_kind() } else { QkOutput::None };
         let (batch_index, head_index) = (i / self.num_heads, i % self.num_heads);
         let total_seqlen = run.total_seqlen(batch_index)?;
         let causal_past_seqlen = run.past_lengths(batch_index)?.1;
-        let kv_head = batch_index * self.kv_num_heads + head_index / factor;
-        let k = &present_key[kv_head * m * h..][..total_seqlen * h];
+        let k = &keys[..total_seqlen * h];
         let q_start = if p.is_packed_qkv {
             run.packed_batch_stride() * batch_index + s * h * head_index
         } else {
@@ -615,43 +686,42 @@ impl GqaAttentionBase {
         run: &Run<'_>,
         parallel: &dyn Parallel,
         probs: &[f32],
-        present_value: &[f32],
+        (present_value, fill): (&mut [f32], &CacheFill<'_>),
         output: &mut [f32],
     ) -> Result<(), KernelError> {
         let p = run.p;
         let (s, h, m, n) = (p.sequence_length, p.head_size, run.present_buffer, self.num_heads);
-        let factor = n / self.kv_num_heads;
-        let mut heads = vec![0.0f32; p.batch_size * n * s * h];
-        // `bert/gqa_attention_base.h:1586-1614`: `TryParallelFor` over the heads with the cost of one.
-        let split = ChunkSplit::Cost(vx_cost(s, h, m));
-        for_each_chunk_split(parallel, (&mut heads, None), s * h, &split, &|i, out, _| {
-            let (batch_index, head_index) = (i / n, i % n);
-            let total_seqlen = run.total_seqlen(batch_index)?;
-            let kv_head = batch_index * self.kv_num_heads + head_index / factor;
-            Gemm {
-                trans_a: Transpose::No,
-                trans_b: Transpose::No,
-                m: s,
-                n: h,
-                k: total_seqlen,
-                alpha: 1.0,
-                a: &probs[i * s * m..(i + 1) * s * m],
-                lda: m,
-                b: &present_value[kv_head * m * h..][..total_seqlen * h],
-                ldb: h,
-                beta: 0.0,
-            }
-            .run(run.kernel, out, h)
-            .map_err(math_error)
-        })?;
-        for (i, head) in heads.chunks(s * h).enumerate() {
-            let (batch_index, head_index) = (i / n, i % n);
-            for (seq, row) in head.chunks(h).enumerate() {
-                let dest = (batch_index * s + seq) * p.hidden_size + head_index * h;
-                output[dest..dest + h].copy_from_slice(row);
-            }
+        if s * h == 0 {
+            return Ok(());
         }
-        Ok(())
+        // `bert/gqa_attention_base.h:1586-1651`: `TryParallelFor` over the heads with the cost of one, each copying
+        // the values of its key-value head into the present and writing its product into the output `(B, S, N · H)`
+        // in place.
+        let heads = head_rows(output, (p.batch_size * n, n, s, h), p.hidden_size)?;
+        self.for_each_head_with_cache(
+            parallel,
+            heads,
+            (present_value, m * h, fill),
+            &vx_cost(s, h, m),
+            &|i, rows: StridedMut<'_, f32>, values| {
+                let total_seqlen = run.total_seqlen(i / n)?;
+                Gemm {
+                    trans_a: Transpose::No,
+                    trans_b: Transpose::No,
+                    m: s,
+                    n: h,
+                    k: total_seqlen,
+                    alpha: 1.0,
+                    a: &probs[i * s * m..(i + 1) * s * m],
+                    lda: m,
+                    b: &values[..total_seqlen * h],
+                    ldb: h,
+                    beta: 0.0,
+                }
+                .run_strided(run.kernel, rows)
+                .map_err(math_error)
+            },
+        )
     }
 }
 
