@@ -1814,7 +1814,7 @@ fn vector_index<B: Backend + ?Sized>(
 }
 
 /// The vector of query text `text` over `field` of index `entry`, for the command's tenant.
-fn embed_text<B: Backend + ?Sized>(
+pub(super) fn embed_text<B: Backend + ?Sized>(
     backend: &mut B,
     entry: &SearchIndexEntry,
     field: &AutoEmbedField,

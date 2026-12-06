@@ -44,6 +44,8 @@ use {
 
 mod derived;
 mod field;
+mod recall;
+pub use recall::{Recall, RecallAsk};
 mod search;
 mod segment;
 pub use derived::{DerivedContent, DerivedVectors};
