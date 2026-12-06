@@ -36,6 +36,30 @@ fn compute_scale_zp_of_the_original() {
     assert_eq!(compute_scale_zp(-tiny, 0.0, 0, 255, false), (0, 1.0));
 }
 
+/// test_quant_util.py, test_compute_scale_zp_large_finite_range, its single-precision cases: a range whose width
+/// overflows single precision gives a finite scale, the difference being taken in double precision.
+#[test]
+fn compute_scale_zp_large_finite_range() {
+    const MAGNITUDE: f32 = 3e38;
+    for (qmin, qmax) in [(-128, 127), (0, 255), (-32768, 32767), (0, 65535)] {
+        for symmetric in [false, true] {
+            let (rmin, rmax) = (-0.75 * MAGNITUDE, MAGNITUDE);
+            let (zero_point, scale) = compute_scale_zp(rmin, rmax, qmin, qmax, symmetric);
+            let real_min = if symmetric { -f64::from(rmax) } else { f64::from(rmin) };
+            let expected_scale = (f64::from(rmax) - real_min) / (f64::from(qmax) - f64::from(qmin));
+            let expected_zero = if symmetric {
+                (f64::from(qmax + qmin) / 2.0).round_ties_even()
+            } else {
+                (f64::from(qmin) - real_min / expected_scale).round_ties_even()
+            };
+            let case = format!("{qmin}..{qmax} symmetric {symmetric}");
+            assert!(scale.is_finite(), "{case}");
+            assert_eq!(scale, expected_scale as f32, "{case}");
+            assert_eq!(f64::from(zero_point), expected_zero, "{case}");
+        }
+    }
+}
+
 fn qnode(name: &str, op_type: &str, inputs: &[&str], outputs: &[&str]) -> QNode {
     QNode {
         name: name.to_string(),

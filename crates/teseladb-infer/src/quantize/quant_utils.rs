@@ -64,7 +64,8 @@ pub(crate) fn compute_scale_zp(
         rmin = -absmax;
         rmax = absmax;
     }
-    let dr = f64::from(rmax - rmin);
+    // Widened before the difference: a finite range can overflow single precision.
+    let dr = f64::from(rmax) - f64::from(rmin);
     let dq = f64::from(qmax) - f64::from(qmin);
     let scale = dr / dq;
     if scale < f64::from(f32::MIN_POSITIVE) {
