@@ -213,8 +213,20 @@ fn constant_folding_for_ops_with_missing_optional_outputs() {
 
 #[test]
 fn constant_folding_remove_dangling_input_nodes_to_constant_folded_node() {
-    // The executor's inference has no random operators: the graph keeps the types its file declares.
+    // The executor's inference has no random operators: the graph keeps the types its file declares, and the output of
+    // the RandomUniform and of the Add after it take the shape of its `shape` attribute, as the original infers them.
     let (mut g, mut w) = load_declared(graph_file!("constant_folding_remove_dangling_inputs"));
+    let random = g.nodes.iter().find(|n| n.op_type == "RandomUniform").expect("the RandomUniform");
+    let Some(AttrValue::Ints(dims)) = random.attribute("shape").map(|a| a.value.clone()) else {
+        panic!("a shape attribute")
+    };
+    let dims: Vec<usize> = dims.iter().map(|&d| usize::try_from(d).expect("a size")).collect();
+    let random_out = random.outputs[0].expect("an output");
+    let add = g.nodes.iter().find(|n| n.op_type == "Add").expect("the Add");
+    let add_out = add.outputs[0].expect("an output");
+    for v in [random_out, add_out] {
+        g.values[v as usize].ty = Some(ty(DataType::F32, &dims));
+    }
     assert_eq!((count(&g, "Shape"), count(&g, "Add"), count(&g, "RandomUniform")), (1, 1, 1));
     fold(&registry(), &mut g, &mut w);
     assert_eq!((count(&g, "Shape"), count(&g, "Add"), count(&g, "RandomUniform")), (0, 0, 0));
@@ -368,16 +380,14 @@ fn constant_folding_if_constant_inlining() {
     }
 }
 
-/// A DequantizeLinear of a constant feeding a node that is not a quantize, its pair, with or without
-/// `skip_dequantize_linear`.
+/// A DequantizeLinear of a constant feeding a Transpose, and the QuantizeLinear after it when `then_quantize`.
 fn dequantize_graph(then_quantize: bool) -> (Graph, Vec<Weight<'static>>) {
     let mut b = Builder::named("qdq");
-    b.weight("q", DataType::U8, &[2], vec![3, 5]);
+    b.weight("q", DataType::U8, &[1, 2], vec![3, 5]);
     b.f32_weight("scale", &[], &[0.5]);
     b.u8_weight("zero", 1);
     b.node("dq", "DequantizeLinear", &["q", "scale", "zero"], &["dq_out"]);
-    b.node("unsqueeze", "Unsqueeze", &["dq_out", "axes"], &["u_out"]);
-    b.weight("axes", DataType::I64, &[1], i64_bytes(&[0]));
+    b.node("transpose", "Transpose", &["dq_out"], &["u_out"]);
     if then_quantize {
         b.node("quantize", "QuantizeLinear", &["u_out", "scale", "zero"], &["q_out"]);
         b.output("q_out");
@@ -392,10 +402,10 @@ fn constant_folding_skip_dequantize_linear() {
     let kernels = registry();
     let (mut g, mut w) = dequantize_graph(false);
     run(&[&ConstantFolding::new(&kernels, true)], &mut g, &mut w);
-    assert_eq!((count(&g, "DequantizeLinear"), count(&g, "Unsqueeze")), (1, 1));
+    assert_eq!((count(&g, "DequantizeLinear"), count(&g, "Transpose")), (1, 1));
     let (mut g, mut w) = dequantize_graph(false);
     run(&[&ConstantFolding::new(&kernels, false)], &mut g, &mut w);
-    assert_eq!((count(&g, "DequantizeLinear"), count(&g, "Unsqueeze")), (0, 0));
+    assert_eq!((count(&g, "DequantizeLinear"), count(&g, "Transpose")), (0, 0));
 }
 
 /// The original's `ConstantFoldingQDQNodeUnit` on a built graph: a whole unit of dequantize, node and quantize of

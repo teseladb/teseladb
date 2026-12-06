@@ -145,7 +145,7 @@ fn rename_outer_value(g: &mut Graph, removed: &str, new: &str) {
 }
 
 /// The subgraphs of `node` read `new` where they read `removed` from outside.
-fn update_implicit_input_name(node: &mut Node, removed: &str, new: &str) {
+pub(crate) fn update_implicit_input_name(node: &mut Node, removed: &str, new: &str) {
     for attr in &mut node.attributes {
         match &mut attr.value {
             crate::model::AttrValue::Graph(g) => rename_outer_value(g, removed, new),

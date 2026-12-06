@@ -5,6 +5,7 @@
 
 pub mod constant_folding;
 pub mod elimination;
+mod inline_if;
 
 #[cfg(test)]
 mod constant_folding_tests;

@@ -321,6 +321,54 @@ fn unique(_: &Stand, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
     write(ctx, 3, &[n], &counts)
 }
 
+/// The axis of the `axis` attribute, made positive for `rank`.
+fn axis_of(stand: &Stand, rank: usize) -> Result<usize, KernelError> {
+    let axis = stand.axis.unwrap_or(0);
+    let rank = i64::try_from(rank).map_err(|_| invalid("rank"))?;
+    usize::try_from(if axis < 0 { axis + rank } else { axis }).map_err(|_| invalid("axis"))
+}
+
+/// Gather along the axis, the indices of any rank.
+fn gather(stand: &Stand, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
+    let (dims, data) = input(ctx, 0)?;
+    let (index_dims, indices) = input(ctx, 1)?;
+    let axis = axis_of(stand, dims.len())?;
+    let outer: usize = dims[..axis].iter().product();
+    let inner: usize = dims[axis + 1..].iter().product();
+    let mut values = Vec::new();
+    for o in 0..outer {
+        for &i in &indices {
+            #[allow(clippy::cast_possible_truncation)]
+            let i = if i < 0.0 { i as i64 + dims[axis] as i64 } else { i as i64 };
+            let i = usize::try_from(i).map_err(|_| invalid("index"))?;
+            let start = (o * dims[axis] + i) * inner;
+            values.extend_from_slice(&data[start..start + inner]);
+        }
+    }
+    let out: Vec<usize> =
+        dims[..axis].iter().chain(&index_dims).chain(&dims[axis + 1..]).copied().collect();
+    write(ctx, 0, &out, &values)
+}
+
+/// Concat along the axis.
+fn concat(stand: &Stand, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
+    let parts: Vec<(Vec<usize>, Vec<f64>)> =
+        (0..ctx.input_count()).map(|i| input(ctx, i)).collect::<Result<_, _>>()?;
+    let first = parts.first().map(|p| p.0.clone()).ok_or_else(|| invalid("no input"))?;
+    let axis = axis_of(stand, first.len())?;
+    let outer: usize = first[..axis].iter().product();
+    let mut out = first.clone();
+    out[axis] = parts.iter().map(|p| p.0[axis]).sum();
+    let mut values = Vec::new();
+    for o in 0..outer {
+        for (dims, data) in &parts {
+            let block: usize = dims[axis..].iter().product();
+            values.extend_from_slice(&data[o * block..(o + 1) * block]);
+        }
+    }
+    write(ctx, 0, &out, &values)
+}
+
 /// Clip between the optional minimum of input 1 and maximum of input 2.
 fn clip(_: &Stand, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
     let (dims, x) = input(ctx, 0)?;
@@ -378,6 +426,8 @@ fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
         "Transpose" => transpose,
         "Unique" => unique,
         "Clip" => clip,
+        "Gather" => gather,
+        "Concat" => concat,
         "DequantizeLinear" => dequantize,
         "QuantizeLinear" => quantize,
         other => return Err(invalid(other)),
@@ -392,7 +442,9 @@ fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
 }
 
 /// The operators the kernels of the tests compute.
-pub(crate) const OPERATORS: [&str; 16] = [
+pub(crate) const OPERATORS: [&str; 18] = [
+    "Gather",
+    "Concat",
     "Identity",
     "Reshape",
     "Unsqueeze",

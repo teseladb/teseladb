@@ -703,11 +703,10 @@ fn parse_shape<'a>(
         while let Some((f, dv)) = d.field()? {
             match f {
                 1 => {
+                    // A negative size of a value's type is cleared, as the original's `RemoveInvalidValues`
+                    // does when it loads a graph: the size is unknown.
                     let size = dv.as_i64(f)?;
-                    if size < 0 {
-                        return Err(OnnxError::NegativeDim { value: value.to_string(), dim: size });
-                    }
-                    dim = DimProto::Value(size);
+                    dim = if size < 0 { DimProto::Unknown } else { DimProto::Value(size) };
                 }
                 2 => dim = DimProto::Param(dv.as_str(f)?),
                 _ => {}

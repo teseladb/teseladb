@@ -85,12 +85,14 @@ crates/teseladb-infer/src/plan/prepack.rs
 crates/teseladb-infer/src/plan/prepare.rs
 crates/teseladb-infer/src/plan/sequence.rs
 crates/teseladb-infer/src/plan/memory_plan.rs
+crates/teseladb-infer/src/optimize/basic/constant_folding.rs
 crates/teseladb-infer/src/optimize/basic/constant_folding_tests.rs
 crates/teseladb-infer/src/optimize/basic/elimination/constant_sharing.rs
 crates/teseladb-infer/src/optimize/basic/elimination/cse.rs
 crates/teseladb-infer/src/optimize/basic/elimination/remove.rs
 crates/teseladb-infer/src/optimize/basic/elimination/unsqueeze.rs
 crates/teseladb-infer/src/optimize/basic/elimination_tests.rs
+crates/teseladb-infer/src/optimize/basic/inline_if.rs
 crates/teseladb-infer/src/optimize/graph_edit.rs
 crates/teseladb-infer/src/optimize/node_unit.rs
 crates/teseladb-infer/src/optimize/rule.rs
