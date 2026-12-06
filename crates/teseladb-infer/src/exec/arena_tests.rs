@@ -69,6 +69,16 @@ fn allocate_zero_buf_size() {
     check_stats(&a, 0, 0, 0, 0);
 }
 
+// BFCArenaTest.RoundedBytesOverflowThrows (fix between 1.29.0 and 1.31.1, 026 T338): the largest size refuses with an
+// error, with no overflow.
+#[test]
+fn rounded_bytes_overflow_throws() {
+    let mut a = Arena::new(1 << 30);
+    alloc(&mut a, 256).unwrap();
+    free(&mut a, 256);
+    assert!(alloc(&mut a, usize::MAX).is_err());
+}
+
 #[test]
 fn test_custom_memory_limit() {
     let mut a = Arena::new(1 << 20);
