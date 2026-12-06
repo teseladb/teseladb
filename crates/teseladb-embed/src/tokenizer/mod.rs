@@ -19,10 +19,12 @@ pub const WORDPIECE_VERSION: u32 = 1;
 pub const UNIGRAM_VERSION: u32 = 1;
 /// The version of this crate's BPE tokenizer, under the same rule.
 pub const BPE_VERSION: u32 = 1;
-/// The tokenizers a node announces and an index pins, each algorithm with its version. BPE, which only graph models
-/// run, joins them when the node runs graph models (the server's list of tokenizers changes with it).
-pub const IMPLEMENTED: [(TokenizerKind, u32); 2] =
-    [(TokenizerKind::WordPiece, WORDPIECE_VERSION), (TokenizerKind::Unigram, UNIGRAM_VERSION)];
+/// The tokenizers a node announces and an index pins, each algorithm with its version. BPE is run only by graph models.
+pub const IMPLEMENTED: [(TokenizerKind, u32); 3] = [
+    (TokenizerKind::WordPiece, WORDPIECE_VERSION),
+    (TokenizerKind::Unigram, UNIGRAM_VERSION),
+    (TokenizerKind::Bpe, BPE_VERSION),
+];
 
 pub mod added;
 pub mod bpe;

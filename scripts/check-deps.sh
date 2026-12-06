@@ -27,8 +27,9 @@ IO_CRATES=(teseladb-io teseladb-sys teseladb-server teseladb-engine)
 # Tools: the benchmark measures the real system, the Unicode and time zone generators read the
 # official files and write their tables, and the battery's comparator reads the runners' output files
 # (constitution, principle II); the simulator is logic except these files (artifacts, histories
-# and child processes); the upgrade check drives Docker and talks to the nodes it starts (025 FR-056).
-IO_TOOLS=(teseladb-bench teseladb-unicodegen teseladb-tzgen teseladb-upgrade)
+# and child processes); the upgrade check drives Docker and talks to the nodes it starts (025 FR-056);
+# the embedding list's generator reads the pinned originals and writes the list and the default model (026 T060).
+IO_TOOLS=(teseladb-bench teseladb-unicodegen teseladb-tzgen teseladb-upgrade teseladb-embedgen)
 SIM_IO_FILES=(tools/teseladb-sim/src/main.rs tools/teseladb-sim/src/cli.rs)
 # Crates whose code runs on a core's thread for each operation (012 FR-008): no lock shared between
 # threads there.

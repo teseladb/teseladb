@@ -1,0 +1,15 @@
+TeselaDB default embedding model
+
+data/default.tmodel holds data derived from the static embedding model
+static-similarity-mrl-multilingual-v1 by the Sentence Transformers authors
+(https://huggingface.co/sentence-transformers/static-similarity-mrl-multilingual-v1),
+revision b68f4122911bcffcd6e1f695f2d99cd6788972d8, file 0_StaticEmbedding/model.safetensors of
+SHA-256 8245ab78ee71dded845a82d2270fcb9e785b29dad0e1619f69d5390c47d9ba00 and its
+0_StaticEmbedding/tokenizer.json of SHA-256
+11aaf894a4ccf3d95e8830e27c0f8152791fbbff2b988e29a265580b86edd216. The model's card gives its
+licence as Apache-2.0 (the Apache License, Version 2.0; see LICENSE-APACHE).
+
+The data has been modified: the table keeps the first 256 of its 1,024 dimensions and is
+quantized to int8 with one scale, and the vocabulary and tokenizer settings are written in
+TeselaDB's model file format. tools/teseladb-embedgen makes the file again from the pinned
+original, and scripts/embed-weights.sha256 pins every original file.

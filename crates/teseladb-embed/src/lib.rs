@@ -18,11 +18,15 @@
 //!   sparse output.
 //! - [`convert`], from the published weights to the model file.
 //! - [`import`], the import of a model of one's own.
+//! - [`listed`], the closed list's rows and their conversion, and [`builtin_list`], the rows the binary carries,
+//!   written by `tools/teseladb-embedgen`.
 //! - [`provider`], the client of an external provider (level 3).
 //! - [`executor`], [`derived`], [`queue`], [`cache`], [`distance`], [`sparse`]: the executor a model names, the derived
 //!   writes, the queue of pending documents, the query cache, the distances and the sparse vectors.
 #![deny(unsafe_code)]
 
+#[rustfmt::skip]
+pub mod builtin_list;
 pub mod cache;
 pub mod chunk;
 pub mod convert;
@@ -31,6 +35,7 @@ pub mod distance;
 pub mod encoder;
 pub mod executor;
 pub mod import;
+pub mod listed;
 pub mod provider;
 pub mod query;
 pub mod queue;

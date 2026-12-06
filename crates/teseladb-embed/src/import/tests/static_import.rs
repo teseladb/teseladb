@@ -3,7 +3,7 @@
 //! and each rejection with what it names.
 
 use super::tokenizer_config::Parts;
-use crate::convert::static_table::ConvertError;
+use crate::convert::static_table::{ConvertError, FloatTable, find_table, quantize};
 use crate::convert::tokenizer::Cap;
 use crate::executor::STATIC_NAME;
 use crate::import::config::{StaticSources, import_static, read_config};
@@ -12,6 +12,7 @@ use crate::static_model::file::StaticModelFile;
 use crate::tokenizer::stream::Scratch;
 use crate::weights::descriptor::{Kind, Level, Pooling, TokenizerKind};
 use crate::weights::model_file::ModelFile;
+use crate::weights::safetensors::SafeTensors;
 
 /// A safetensors file with one float32 table of `rows` × `columns` under `name`.
 fn table_file(name: &str, rows: usize, columns: usize, value: impl Fn(usize) -> f32) -> Vec<u8> {
@@ -116,6 +117,31 @@ fn without_a_configuration_the_table_gives_the_dimensions() {
     let normalized = ImportOptions { normalize: true, ..options() };
     let file = import(&table(7, 2), None, &normalized).unwrap();
     assert!(ModelFile::parse(&file).unwrap().descriptor().normalize);
+}
+
+/// 026 FR-005: a static model of the list keeps the first dimensions its row fixes (the default model keeps 256), with
+/// the scale of the cut table; a cut wider than the table, or of none, is refused.
+#[test]
+fn keeps_the_first_dimensions_the_options_give() {
+    let weights = table_file("embeddings", 7, 4, |i| (i % 4) as f32 - 1.0);
+    let cut = ImportOptions { dimensions: Some(2), ..options() };
+    let file = import(&weights, None, &cut).unwrap();
+    let d = ModelFile::parse(&file).unwrap().descriptor().clone();
+    assert_eq!(d.dimensions, 2);
+    let model = StaticModelFile::read(&file).unwrap();
+    let view = model.table(&file).unwrap();
+    let parsed = SafeTensors::parse(&weights).unwrap();
+    let whole = FloatTable::from_safetensor(find_table(&parsed, None).unwrap()).unwrap();
+    let expected = quantize(&whole, 2, None).unwrap();
+    assert_eq!(view.scale(), expected.scale());
+    for token in 0..7u32 {
+        let (row, _) = view.row(token).unwrap();
+        assert_eq!(row, &expected.rows()[token as usize * 2..token as usize * 2 + 2]);
+    }
+    for wide in [Some(0), Some(5)] {
+        let options = ImportOptions { dimensions: wide, ..options() };
+        refused_naming(import(&weights, None, &options), &["dimensions"]);
+    }
 }
 
 #[test]

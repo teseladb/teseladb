@@ -262,7 +262,8 @@ pub enum ModelError {
     NoMemory,
     /// The cluster has its most loaded models.
     TooManyModels,
-    /// An entry the command cannot take: a level-3 model, which comes with its provider.
+    /// An entry the command cannot take: a level-3 model, which comes with its provider, or a custom model without a
+    /// licence.
     InvalidEntry,
     /// No such model.
     NotFound,
@@ -429,7 +430,10 @@ impl EmbeddingModels {
     /// `RegisterEmbeddingModel` (kind 57) of `entry` with the nodes `live` that are not removed: a built-in model
     /// enters `READY`, a loaded or custom one `REGISTERING`. The same entry again changes nothing.
     pub fn register(&mut self, entry: &ModelEntry, live: &[NodeId]) -> Result<(), ModelError> {
-        if entry.level == ModelLevel::Provider {
+        // A model of the user's own carries the licence whoever loads it declares (FR-091): any one, but one.
+        if entry.level == ModelLevel::Provider
+            || (entry.source == ModelSource::Custom && entry.license.is_empty())
+        {
             return Err(ModelError::InvalidEntry);
         }
         self.check_name(entry, live)?;
