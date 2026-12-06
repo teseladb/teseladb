@@ -188,9 +188,14 @@ pub fn listed(c: &mut Client, name: &str) -> Document {
     listing(c, name).expect("the index is listed")
 }
 
-/// The listing of index `name`, if the node lists it: a node that has just started may not have read its catalog yet.
+/// The listing of index `name`, if the node lists it: a node that has just started may not have read its catalog yet,
+/// nor hold its authorization lease, without which it answers `NotPrimaryOrSecondary` (007 FR-001, DV-098).
 pub fn listing(c: &mut Client, name: &str) -> Option<Document> {
     let r = c.run("db", Document::new().with("listSearchIndexes", "c"));
+    let recovering = teseladb_wire::error::NOT_PRIMARY_OR_SECONDARY.code;
+    if r.get("code") == Some(&Value::Int32(recovering)) {
+        return None;
+    }
     assert!(ok(&r), "{r:?}");
     batch(&r, "firstBatch").into_iter().find_map(|i| match i {
         Value::Document(d) if d.get("name") == Some(&Value::from(name)) => Some(d),
