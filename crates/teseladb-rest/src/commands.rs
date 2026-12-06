@@ -441,6 +441,7 @@ pub fn build(
         | Op::KillCursor
         | Op::OpenApi
         | Op::Transaction
+        | Op::Embeddings
         | Op::WatchCollection
         | Op::WatchDatabase
         | Op::WatchCluster => {

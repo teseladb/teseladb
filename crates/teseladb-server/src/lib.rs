@@ -105,6 +105,7 @@ pub mod ranges;
 pub mod relocations;
 pub mod replica_port;
 pub mod replicas;
+mod rest_embed;
 pub mod rest_executor;
 pub mod rollback;
 pub mod routes;

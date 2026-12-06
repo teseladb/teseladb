@@ -177,12 +177,12 @@ fn sql_vector(c: &mut Client, model: &str, text: &str, mode: &str) -> Vec<f64> {
         Some(Value::Document(row)) => row.clone(),
         other => panic!("{other:?} in {r:?}"),
     };
-    let Some(Value::Array(xs)) = row.get("v") else { panic!("{row:?}") };
-    xs.iter()
-        .map(|x| match x {
-            Value::Double(f) => *f,
-            other => panic!("{other:?}"),
-        })
+    // A BSON vector of float32 (subtype 9): its kind, its padding, then the little-endian floats.
+    let Some(Value::Binary { subtype: 9, bytes }) = row.get("v") else { panic!("{row:?}") };
+    assert_eq!(bytes[0], 0x27, "a vector of float32: {row:?}");
+    bytes[2..]
+        .chunks_exact(4)
+        .map(|b| f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
         .collect()
 }
 
@@ -320,9 +320,8 @@ fn the_route_embeds_with_the_catalog_under_the_keys_and_limits_of_019() {
     let nobody = user_key(&mut c, at, &root, "nobody", Value::Array(Vec::new()));
     let (st, d) = embeddings(at, &nobody, &one);
     assert_eq!((st, code(&d)), (403, Some(13)), "{d:?}");
-    let reads = Value::Array(vec![Value::Document(
-        Document::new().with("role", "read").with("db", "app"),
-    )]);
+    let reads =
+        Value::Array(vec![Value::Document(Document::new().with("role", "read").with("db", "app"))]);
     let ann = user_key(&mut c, at, &root, "ann", reads);
     assert_eq!(embeddings(at, &ann, &one).0, 200);
 
@@ -358,9 +357,13 @@ fn the_route_embeds_with_the_catalog_under_the_keys_and_limits_of_019() {
         (l.iter().filter(|l| l.contains("/v1/embeddings") && l.contains("\"texts\"")).count() >= 4)
             .then_some(l)
     });
-    let used: Vec<&String> =
-        lines.iter().filter(|l| l.contains("embeddingModelUse") && l.contains("\"texts\"")).collect();
-    assert!(used.iter().any(|l| l.contains(embed::MODEL) && l.contains("\"texts\":3")), "{used:?}");
+    let used: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("embeddingModelUse") && l.contains("\"texts\""))
+        .collect();
+    let three =
+        |l: &&String| l.contains(embed::MODEL) && l.replace(' ', "").contains("\"texts\":3");
+    assert!(used.iter().any(three), "{used:?}");
     for l in &lines {
         assert!(!l.contains("gato negro") && !l.contains("blanco"), "a text in the audit: {l}");
     }

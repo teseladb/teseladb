@@ -24,6 +24,22 @@ const SQL_RESULT: &str = "{\"type\":\"object\",\"required\":[\"columns\",\"rows\
     \"properties\":{\"name\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"}}}},\
     \"rows\":{\"type\":\"array\",\"items\":{\"type\":\"array\"}},\"cursor\":{\"type\":[\"string\",\"null\"]}}}";
 
+/// The body of `POST /v1/embeddings` (026 FR-099, `contracts/rest-embeddings.md`).
+const EMBEDDINGS_BODY: &str = "{\"type\":\"object\",\"required\":[\"model\",\"input\"],\
+    \"properties\":{\"model\":{\"type\":\"string\",\"minLength\":1},\
+    \"input\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"},\
+    \"minItems\":1,\"maxItems\":256}]},\"input_type\":{\"enum\":[\"query\",\"document\"]},\
+    \"dimensions\":{\"type\":\"integer\",\"minimum\":1},\"encoding_format\":{\"enum\":[\"float\",\"base64\"]}}}";
+
+/// The reply of `POST /v1/embeddings`: the vector of each text in its order and the tokens counted.
+const EMBEDDINGS_RESULT: &str = "{\"type\":\"object\",\"required\":[\"object\",\"model\",\"data\",\"usage\"],\
+    \"properties\":{\"object\":{\"const\":\"list\"},\"model\":{\"type\":\"string\"},\
+    \"data\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"object\",\"index\",\"embedding\"],\
+    \"properties\":{\"object\":{\"const\":\"embedding\"},\"index\":{\"type\":\"integer\"},\
+    \"embedding\":{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"number\"}},{\"type\":\"string\"}]}}}},\
+    \"usage\":{\"type\":\"object\",\"properties\":{\"prompt_tokens\":{\"type\":\"integer\"},\
+    \"total_tokens\":{\"type\":\"integer\"}}}}}";
+
 /// The `operationId` of `route`: its method and path, unique in the table.
 pub fn operation_id(route: &Route) -> String {
     let mut id = route.method.to_ascii_lowercase();
@@ -63,12 +79,17 @@ fn operation(route: &Route) -> String {
     if !params.is_empty() {
         let _ = write!(o, ",\"parameters\":[{}]", params.join(","));
     }
-    if route.op == Op::Sql {
-        o.push_str(",\"x-teseladb-specification\":\"025\"");
+    match route.op {
+        Op::Sql => o.push_str(",\"x-teseladb-specification\":\"025\""),
+        Op::Embeddings => o.push_str(",\"x-teseladb-specification\":\"026\""),
+        _ => {}
     }
     if route.body {
-        let (required, schema) =
-            if route.op == Op::Sql { (true, SQL_BODY) } else { (false, "{\"type\":\"object\"}") };
+        let (required, schema) = match route.op {
+            Op::Sql => (true, SQL_BODY),
+            Op::Embeddings => (true, EMBEDDINGS_BODY),
+            _ => (false, "{\"type\":\"object\"}"),
+        };
         let _ = write!(
             o,
             ",\"requestBody\":{{\"required\":{required},\"content\":{{{}}}}}",
@@ -83,6 +104,7 @@ fn operation(route: &Route) -> String {
             "{},\"{ARROW_STREAM}\":{{\"schema\":{{\"type\":\"string\",\"format\":\"binary\"}}}}",
             content(SQL_RESULT)
         ),
+        Op::Embeddings => format!("\"{JSON}\":{{\"schema\":{EMBEDDINGS_RESULT}}}"),
         _ => content("{\"type\":\"object\"}"),
     };
     let _ = write!(

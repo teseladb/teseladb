@@ -89,10 +89,9 @@ fn header<'a>(r: &'a Response, name: &str) -> Option<&'a str> {
 
 fn data(d: &Document) -> Vec<Document> {
     match d.get("data") {
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|v| v.as_document().cloned().expect("an embedding object"))
-            .collect(),
+        Some(Value::Array(items)) => {
+            items.iter().map(|v| v.as_document().cloned().expect("an embedding object")).collect()
+        }
         other => panic!("data: {other:?} in {d:?}"),
     }
 }
@@ -210,7 +209,13 @@ fn too_many_texts_or_too_many_bytes_are_too_large() {
 #[test]
 fn each_error_of_the_node_answers_its_status() {
     let cases = [
-        (CommandError::new(EMBEDDING_MODEL_NOT_FOUND, format!("embedding model not found: {MODEL}")), 404),
+        (
+            CommandError::new(
+                EMBEDDING_MODEL_NOT_FOUND,
+                format!("embedding model not found: {MODEL}"),
+            ),
+            404,
+        ),
         (CommandError::new(EMBEDDING_MODEL_NOT_READY, "not ready"), 404),
         (CommandError::new(EMBEDDING_MODEL_KIND_MISMATCH, "a cross encoder"), 400),
         (CommandError::new(BAD_VALUE, "no dimension 3"), 400),
@@ -246,7 +251,9 @@ fn the_route_takes_post_only_and_is_in_the_openapi_document() {
     let at = doc.find("\"/embeddings\"").expect("the route in the document");
     let after = &doc[at..];
     assert!(after.contains("\"operationId\":\"postEmbeddings\""), "{after}");
-    for field in ["\"model\"", "\"input\"", "\"input_type\"", "\"dimensions\"", "\"encoding_format\""] {
+    for field in
+        ["\"model\"", "\"input\"", "\"input_type\"", "\"dimensions\"", "\"encoding_format\""]
+    {
         assert!(after.contains(field), "{field} in the body's schema");
     }
     assert!(after.contains("\"x-teseladb-specification\":\"026\""));

@@ -396,7 +396,7 @@ impl NodeEmbedder {
 }
 
 /// The catalog's name of `asked`: the default model's alias reads the static model's.
-fn catalog_name(asked: &str) -> &str {
+pub(crate) fn catalog_name(asked: &str) -> &str {
     match asked {
         teseladb_names::MODEL_DEFAULT => teseladb_names::MODEL_STATIC_MULTILINGUAL_1,
         other => other,
