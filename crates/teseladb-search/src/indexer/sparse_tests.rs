@@ -25,6 +25,7 @@ fn definition() -> Definition {
         dimensions: VOCABULARY,
         matryoshka_dimensions: Vec::new(),
         max_tokens: Some(512),
+        normalized: false,
     }];
     let ctx = EmbedContext {
         models: &models,

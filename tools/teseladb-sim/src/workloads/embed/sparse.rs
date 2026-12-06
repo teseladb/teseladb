@@ -43,6 +43,7 @@ fn definition() -> Definition {
         dimensions: VOCABULARY as i64,
         matryoshka_dimensions: Vec::new(),
         max_tokens: Some(MAX_QUERY_TOKENS),
+        normalized: false,
     }];
     let ctx = EmbedContext {
         models: &models,
