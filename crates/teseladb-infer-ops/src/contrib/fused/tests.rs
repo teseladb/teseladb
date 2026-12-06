@@ -3,7 +3,7 @@
 //! one part per file of the original: `activation_op_test.cc` (ScaledTanh, ParametricSoftplus, Gelu, QuickGelu and
 //! ThresholdedRelu of versions 1 to 9), `dynamic_slice_op_test.cc`, `element_wise_ops_test.cc` (Affine, Scale and
 //! BiasGelu), `fastgelu_op_test.cc`, `fused_conv_test.cc` and `fused_matmul_op_test.cc` (FusedMatMul; TransposeMatMul
-//! has no test of its own in the original). The original has no test of FusedGemm on the CPU; its comparison with a
+//! has no test of its own in the original, so its test runs the same cases against the plain product). The original has no test of FusedGemm on the CPU; its comparison with a
 //! plain reference is with the kernels. The tests the original runs at opset 1 of the standard domain (DynamicSlice
 //! and ThresholdedRelu of versions 1 to 9) run at the lowest opset the executor loads, 7, where the same versions
 //! resolve.
