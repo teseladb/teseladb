@@ -71,6 +71,9 @@ pub struct SegmentData {
     /// The passages of each automatic embedding field by path (026 FR-023, FR-035), by document
     /// and ordinal: the nodes of its vectors.
     pub passages: BTreeMap<String, Vec<Passage>>,
+    /// The graph parameters of each vector field by path whose `hnswOptions` are not the
+    /// defaults (026 FR-077): its graph section is built with them and keeps them.
+    pub graphs: BTreeMap<String, crate::segment::hnsw::GraphParams>,
 }
 
 /// A passage of an automatic embedding field (026 FR-023): the part of the field's text whose
@@ -96,7 +99,8 @@ pub struct VectorData {
     pub similarity: crate::vector::Similarity,
     /// `quantization`.
     pub quantization: crate::vector::Quantization,
-    /// The vector of each document, by number.
+    /// The vector of each document, by number, whole whatever the quantization: the second pass
+    /// of a search over quantized vectors scores the candidates with it (026 FR-092).
     pub values: Vec<Option<Vec<f32>>>,
 }
 
@@ -119,6 +123,7 @@ impl SegmentData {
             stored: Vec::new(),
             vectors: BTreeMap::new(),
             passages: BTreeMap::new(),
+            graphs: BTreeMap::new(),
         }
     }
 

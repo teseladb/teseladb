@@ -79,6 +79,7 @@ fn field(model: &str) -> AutoEmbedField {
         similarity: None,
         quantization: None,
         chunking: None,
+        graph: Default::default(),
     }
 }
 

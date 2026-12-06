@@ -8,6 +8,7 @@ mod analyzers;
 mod auto_embed;
 mod chunking;
 mod fields;
+pub mod graph;
 mod vector;
 
 use teseladb_bson::{Document, Value};
@@ -26,7 +27,7 @@ pub use teseladb_embed::chunk::{
     CHUNKER_VERSION, FORMAT_HTML, FORMAT_MARKDOWN, STRATEGY_ARRAY, STRATEGY_FIXED,
     STRATEGY_SENTENCE, STRATEGY_STRUCTURE,
 };
-pub use vector::{VectorDefinition, VectorField};
+pub use vector::{NESTED_ROOT, STORED_SOURCE, VectorDefinition, VectorField};
 
 use crate::analysis::analyzer::Analyzer;
 
@@ -537,5 +538,11 @@ fn type_sets(def: &Document) -> Result<Vec<(String, Vec<FieldMapping>)>, Definit
         .collect()
 }
 
+#[cfg(test)]
+mod graph_tests;
+#[cfg(test)]
+mod matryoshka_tests;
+#[cfg(test)]
+mod rescore_tests;
 #[cfg(test)]
 mod tests;

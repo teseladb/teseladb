@@ -54,9 +54,9 @@ const BOTH: &str = "Cannot set both 'name' and 'id'.";
 
 /// The collection holding the search indexes of the namespace a command names, and that
 /// namespace (a view's name stays what the client gave).
-struct Target {
-    ns: Namespace,
-    coll: CollectionEntry,
+pub(super) struct Target {
+    pub(super) ns: Namespace,
+    pub(super) coll: CollectionEntry,
     /// The view the command names, when its stages are not empty.
     view: Option<IndexView>,
 }
@@ -173,7 +173,7 @@ pub fn split_definition(bytes: &[u8]) -> Result<(Document, Option<IndexView>), C
 }
 
 /// The collection the command's first field names, through its views.
-fn target<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Target, CommandError> {
+pub(super) fn target<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Target, CommandError> {
     let named = match ctx.first() {
         Value::String(s) => names::ns(ctx.db, s),
         v => {
@@ -204,7 +204,7 @@ fn target<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Target, CommandEr
 }
 
 /// Refuses a field of the command other than `allowed` and the ones every command may carry.
-fn only(cmd: &Document, name: &str, allowed: &[&str]) -> Result<(), CommandError> {
+pub(super) fn only(cmd: &Document, name: &str, allowed: &[&str]) -> Result<(), CommandError> {
     for (k, _) in cmd.iter().skip(1) {
         if !allowed.contains(&k) && !crate::generic::GENERIC_ARGUMENTS.contains(&k) {
             return Err(unknown_field(name, k));
@@ -281,7 +281,7 @@ fn matches(entry: &SearchIndexEntry, which: &Pick) -> bool {
 }
 
 /// The reference server's error for an index `which` names that is not there.
-fn not_found(which: &Pick, ns: &Namespace) -> CommandError {
+pub(super) fn not_found(which: &Pick, ns: &Namespace) -> CommandError {
     let (what, value) = match which {
         Pick::Name(n) => ("name", n.clone()),
         Pick::Id(i) => ("id", hex_id(i)),

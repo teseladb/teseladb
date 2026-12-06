@@ -102,7 +102,7 @@ pub enum Segments {
     /// A `search` index.
     Search(Box<Indexer>),
     /// A `vectorSearch` index.
-    Vector(VectorIndexer),
+    Vector(Box<VectorIndexer>),
 }
 
 impl Segments {
@@ -112,7 +112,9 @@ impl Segments {
             Segments::Search(ix) => {
                 Segments::Search(Box::new(Indexer::new(ix.definition().clone())))
             }
-            Segments::Vector(ix) => Segments::Vector(VectorIndexer::new(ix.definition().clone())),
+            Segments::Vector(ix) => {
+                Segments::Vector(Box::new(VectorIndexer::new(ix.definition().clone())))
+            }
         }
     }
 
@@ -736,7 +738,7 @@ fn from_received(shipped: Shipped, entry: &SearchIndexEntry) -> Option<(Segments
         }
         SearchIndexKind::VectorSearch => {
             let definition = VectorDefinition::read(&raw).ok()?;
-            Segments::Vector(VectorIndexer::load(definition, &shipped.files).ok()?)
+            Segments::Vector(Box::new(VectorIndexer::load(definition, &shipped.files).ok()?))
         }
     };
     Some((segments, applied))
@@ -764,7 +766,7 @@ fn definition_of(
             // and a node without an embedding service would refuse them again (026 FR-030).
             let def = VectorDefinition::read(&raw).map_err(|e| query_error(e.message("")))?;
             let completed = def.normalized();
-            (Segments::Vector(VectorIndexer::new(def)), completed)
+            (Segments::Vector(Box::new(VectorIndexer::new(def))), completed)
         }
     };
     Ok((segments, completed, view))
@@ -1695,7 +1697,9 @@ fn vector_source<B: Backend + ?Sized>(
         let field = text_field(&entry, &query)?;
         query.vector = embed_text(backend, &entry, &field, text)?.vector;
     }
-    let on_view = view.is_some();
+    // With `returnStoredSource` the documents are the index's, as its own view gave them (026
+    // FR-076): the collection's are not read.
+    let on_view = view.is_some() || query.return_stored_source;
     let found = with_index(backend, shared, ns, &coll, &entry, &[], |ix, stored| match ix {
         Segments::Vector(ix) => {
             ix.search(&query).map(|f| scored(as_read(f, stored, on_view), VECTOR_SEARCH_SCORE))
@@ -1810,7 +1814,7 @@ fn vector_index<B: Backend + ?Sized>(
 }
 
 /// The vector of query text `text` over `field` of index `entry`, for the command's tenant.
-fn embed_text<B: Backend + ?Sized>(
+pub(super) fn embed_text<B: Backend + ?Sized>(
     backend: &mut B,
     entry: &SearchIndexEntry,
     field: &AutoEmbedField,
@@ -1902,6 +1906,32 @@ pub fn explained_embedding<B: Backend + ?Sized>(
         shown.push("passagesScored", Value::Array(Vec::new()));
     }
     Ok(Some(shown))
+}
+
+/// What `explain` shows as `vectorTracing` for `$vectorSearch` `spec` on `ns` (026 FR-075): one
+/// document per `_id` of `explainOptions.traceDocumentIds`, from the search run again as the query
+/// runs it (its text embedded again). `None` without ids, or when the query finds no index.
+pub fn explained_trace<B: Backend + ?Sized>(
+    backend: &mut B,
+    shared: &Shared,
+    ns: &Namespace,
+    spec: &Document,
+) -> Result<Option<Value>, CommandError> {
+    let mut query = VectorQuery::parse(spec).map_err(|e| query_error(e.0))?;
+    if query.trace_ids.is_empty() {
+        return Ok(None);
+    }
+    let Some((coll, _, entry)) = vector_index(backend, ns, &query)? else { return Ok(None) };
+    if let Some(text) = &query.text {
+        let field = text_field(&entry, &query)?;
+        query.vector = embed_text(backend, &entry, &field, text)?.vector;
+    }
+    let traced = with_index(backend, shared, ns, &coll, &entry, &[], |ix, _| match ix {
+        Segments::Vector(ix) => ix.trace(&query),
+        Segments::Search(_) => Err(vector_search::not_vector(&query.path)),
+    })?;
+    let traced = traced.map_err(|e: SearchError| query_error(e.0))?;
+    Ok(Some(Value::Array(traced.into_iter().map(Value::Document).collect())))
 }
 
 /// The documents found, with their score as metadata `name` and their sequence token.
@@ -2013,7 +2043,7 @@ mod tests {
             version,
             defined_ms: 0,
             definition: def.normalized(),
-            indexer: Segments::Vector(VectorIndexer::new(def)),
+            indexer: Segments::Vector(Box::new(VectorIndexer::new(def))),
             applied: Hlc { physical: 0, logical: 0 },
             view: None,
             stored: BTreeMap::new(),
@@ -2087,7 +2117,7 @@ mod tests {
     fn auto_built() -> Built {
         Built {
             name: "semantic".to_owned(),
-            indexer: Segments::Vector(VectorIndexer::new(auto_definition())),
+            indexer: Segments::Vector(Box::new(VectorIndexer::new(auto_definition()))),
             ..built(0)
         }
     }
@@ -2160,8 +2190,9 @@ mod tests {
 
         let (got, shipped) = Shipped::decode(&written[0]).expect("a segment file");
         assert_eq!(got, id);
-        let mut loaded =
-            Segments::Vector(VectorIndexer::load(auto_definition(), &shipped.files).expect("load"));
+        let mut loaded = Segments::Vector(Box::new(
+            VectorIndexer::load(auto_definition(), &shipped.files).expect("load"),
+        ));
         assert_eq!(loaded.passages_indexed(), 2);
         assert_eq!(loaded.take_tally().passages, 0, "the vectors came with the file");
 
