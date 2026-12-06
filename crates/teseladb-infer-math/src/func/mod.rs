@@ -39,6 +39,8 @@ mod tests_cast;
 mod tests_flashattn;
 #[cfg(test)]
 mod tests_flashattn_gqa;
+#[cfg(test)]
+mod tests_softmax_parts;
 
 use std::ops::Range;
 
@@ -413,6 +415,28 @@ fn sum_exp(
         return t.run(|w| avx512::sum_exp(w, input, output, negative_maximum));
     }
     with_int_lanes!(kernel, v => compute::sum_exp(v, input, output, negative_maximum))
+}
+
+/// The softmax's second step on its own, as the original's kernel bench calls `MlasComputeSumExpF32Kernel` of a
+/// kernel: `exp(x + negative_maximum)` of each element of `input` into `output`, of the same length, and their sum.
+///
+/// # Errors
+///
+/// [`FuncError::Length`] when `output` is not as long as `input`.
+pub fn softmax_sum_exp(
+    kernel: FloatKernel,
+    input: &[f32],
+    output: &mut [f32],
+    negative_maximum: f32,
+) -> Result<f32, FuncError> {
+    same_length(input.len(), output.len())?;
+    Ok(sum_exp(kernel, input, Some(output), negative_maximum))
+}
+
+/// The softmax's last step on its own, as the original's kernel bench calls `MlasComputeSoftmaxOutputF32Kernel` of a
+/// kernel: each element of `buffer` times `scale`.
+pub fn softmax_scale(kernel: FloatKernel, buffer: &mut [f32], scale: f32) {
+    with_float_lanes!(kernel, v => compute::softmax_output(v, buffer, scale));
 }
 
 /// The largest element of `input`, or the lowest `f32` when it is empty.

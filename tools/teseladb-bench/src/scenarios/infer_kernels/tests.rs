@@ -19,9 +19,63 @@ fn the_cases_are_the_original_ones_with_its_names() {
     let symm = SymmQgemm::new(QuantKernel::detect()).is_some();
     assert_eq!(count("SYMMQGEMM/"), if symm { 21 } else { 0 });
     assert_eq!(count("COMPUTESOFTMAXINPLACE/"), 2 * 16);
-    assert_eq!(count("BM_"), 4 * 18);
-    let families = ["SGEMM/", "QGEMM/", "SYMMQGEMM/", "COMPUTESOFTMAXINPLACE/", "BM_"];
+    // The casts of `f16` are registered on aarch64 only, as the original's.
+    let casts = if cfg!(target_arch = "aarch64") { 2 * 2 } else { 0 };
+    assert_eq!(count("BM_Convert"), casts);
+    assert_eq!(count("BM_"), 4 * 18 + casts);
+    assert_eq!(count("RoPE<float>/"), 4 * 2);
+    assert_eq!(count("SCONV_NCHW/"), 23 + 17 + 3 + 4 + 8);
+    assert_eq!(count("SCONV_NCHW_THREADED/"), 17 + 3);
+    // The single kernels of the softmax, on the x86_64 machines that have them.
+    let has = |name: &str| FloatKernel::by_name(name).is_some();
+    let (avx, avx512) = (has("avx"), has("avx512f"));
+    let per = |on: bool, ds: usize| if on { 6 * ds } else { 0 };
+    assert_eq!(count("REDUCEMAXIMUMF32KERNELAVX/"), per(avx, 11));
+    assert_eq!(count("COMPUTESOFTMAXOUTPUTF32KERNELAVX/"), per(avx, 11));
+    assert_eq!(count("REDUCEMAXIMUMF32KERNELAVX512F/"), per(avx512, 11));
+    assert_eq!(count("COMPUTESUMEXPF32KERNELAVX512F/"), per(avx512, 10));
+    let families = [
+        "SGEMM/",
+        "QGEMM/",
+        "SYMMQGEMM/",
+        "COMPUTESOFTMAXINPLACE/",
+        "BM_",
+        "RoPE<float>/",
+        "SCONV_NCHW/",
+        "SCONV_NCHW_THREADED/",
+        "REDUCEMAXIMUMF32KERNELAVX/",
+        "COMPUTESOFTMAXOUTPUTF32KERNELAVX/",
+        "REDUCEMAXIMUMF32KERNELAVX512F/",
+        "COMPUTESUMEXPF32KERNELAVX512F/",
+    ];
     assert_eq!(all.len(), families.iter().map(|f| count(f)).sum::<usize>());
+    assert_eq!(cfg!(target_arch = "aarch64"), named("BM_ConvertF16ToF32/aligned:0/real_time"));
+    assert_eq!(cfg!(target_arch = "aarch64"), named("BM_ConvertF32ToF16/aligned:1/real_time"));
+    assert!(named("RoPE<float>/rotary_emb_dim:128/interleaved:0/real_time"));
+    assert!(named("RoPE<float>/rotary_emb_dim:1024/interleaved:1/real_time"));
+    assert!(named(
+        "SCONV_NCHW/ResNet50/Rank:2/N:1/G:1/Cpg:3/Fpg:64/I:224/224/K:7/7/P:3/3/3/3/S:2/2/D:1/1/real_time"
+    ));
+    assert!(named(
+        "SCONV_NCHW_THREADED/TeamsModel/Rank:2/N:1/G:960/Cpg:1/Fpg:1/I:378/378/K:3/3/P:1/1/1/1/S:1/1/D:1/1/real_time"
+    ));
+    assert!(named(
+        "SCONV_NCHW/KleidiAiNhwcComparison_NchwBaseline/Rank:2/N:1/G:72/Cpg:1/Fpg:1/I:48/80/K:3/3/P:1/1/1/1/S:2/2/D:1/1/real_time"
+    ));
+    assert!(named(
+        "SCONV_NCHW_THREADED/MobileClip/Rank:2/N:1/G:256/Cpg:1/Fpg:2/I:16/16/K:7/7/P:3/3/3/3/S:2/2/D:1/1/real_time"
+    ));
+    let conv_2d: Vec<&str> =
+        all.iter().map(|c| c.name.as_str()).filter(|n| n.starts_with("SCONV_NCHW/2d/")).collect();
+    assert_eq!(
+        conv_2d[..2],
+        [
+            "SCONV_NCHW/2d/Rank:2/N:1/G:1/Cpg:3/Fpg:6/I:24/36/K:3/3/P:0/0/0/0/S:1/1/D:1/1/real_time",
+            "SCONV_NCHW/2d/Rank:2/N:1/G:1/Cpg:3/Fpg:6/I:72/36/K:3/3/P:0/0/0/0/S:1/1/D:1/1/real_time",
+        ]
+    );
+    assert_eq!(avx, named("REDUCEMAXIMUMF32KERNELAVX/ByteAligned:128/D:2000/real_time"));
+    assert_eq!(avx512, named("COMPUTESUMEXPF32KERNELAVX512F/ByteAligned:4/D:3/real_time"));
     assert!(named("COMPUTESOFTMAXINPLACE/ByteAligned:64/N:240000/D:2000/Threads:8/real_time"));
     assert!(named("BM_GeluErfUnfusedExact/262144/real_time"));
     assert!(named("BM_SiluDispatch/1/real_time"));
@@ -37,8 +91,18 @@ fn the_cases_are_the_original_ones_with_its_names() {
         symm,
         named("SYMMQGEMM/SignedActivation/M:512/N:64/K:512/Batch:12/Threads:6/real_time")
     );
-    let names: HashSet<&str> = all.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names.len(), all.len(), "a name twice");
+    // `TeamsModel` lists one shape twice (its `Conv_38` and `Conv_59`), so the original registers that name twice in
+    // each of its two captures; no other name repeats.
+    let mut seen = HashSet::new();
+    let twice: Vec<&str> =
+        all.iter().map(|c| c.name.as_str()).filter(|n| !seen.insert(*n)).collect();
+    let teams =
+        "TeamsModel/Rank:2/N:1/G:1/Cpg:12/Fpg:72/I:48/80/K:1/1/P:0/0/0/0/S:1/1/D:1/1/real_time";
+    assert_eq!(
+        twice,
+        [format!("SCONV_NCHW/{teams}"), format!("SCONV_NCHW_THREADED/{teams}")],
+        "the names twice"
+    );
 }
 
 #[test]
@@ -101,6 +165,30 @@ fn a_measured_case_gives_positive_times_per_iteration() {
     assert_eq!(m.repetitions.len(), 2);
     assert!(m.iterations > 1);
     assert!(m.repetitions.iter().all(|r| r.real_ns > 0.0 && r.cpu_ns > 0.0));
+}
+
+#[test]
+fn a_buffer_starts_aligned_to_the_bytes_asked_and_not_to_twice_as_many() {
+    for byte_aligned in [4, 8, 16, 32, 64, 128] {
+        let buffer = vec![0.0f32; 3 + spare(byte_aligned, 4)];
+        let start = restricted_start(&buffer, byte_aligned);
+        let address = buffer[start..].as_ptr().addr();
+        assert_eq!(address % byte_aligned, 0, "{byte_aligned}");
+        assert_ne!(address % (2 * byte_aligned), 0, "{byte_aligned}");
+        assert!(start + 3 <= buffer.len());
+    }
+}
+
+#[test]
+fn the_shrunk_conv_keeps_a_shape_that_convolves() {
+    for case in cases().into_iter().filter(|c| c.name.starts_with("SCONV_")) {
+        let small = case.shrunk(TINY);
+        assert_eq!(small.name, case.name);
+        let Kernel::Conv { args, .. } = small.kernel else { panic!("{}", case.name) };
+        let shape = ConvShape::of(args);
+        assert!(shape.groups <= TINY && shape.input.iter().all(|&i| i <= 7), "{}", case.name);
+        assert!(shape.output().iter().all(|&o| o >= 1), "{}", case.name);
+    }
 }
 
 #[test]

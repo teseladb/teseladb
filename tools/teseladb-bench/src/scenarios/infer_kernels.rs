@@ -6,9 +6,10 @@
 //! beforehand and the large ones), `bench_qgemm.cpp` (every capture of `QGEMM`), `bench_symm_qgemm.cpp` (the
 //! symmetric product, on the machines where the original registers it: those whose 8-bit kernel has a symmetric
 //! product, [`SymmQgemm::new`], with the table [`BENCH_CASES`] of the math crate), `COMPUTESOFTMAXINPLACE` of
-//! `bench_computesoftmax.cpp` and the four benchmarks of `bench_transcendental.cpp`. The other files of the bench
-//! (convolutions, casts of `f16`, rotary embedding, `f16` and 4-bit products, and the x86_64 benchmarks of single
-//! softmax kernels) have no case here yet.
+//! `bench_computesoftmax.cpp` and its x86_64 benchmarks of single kernels, the four benchmarks of
+//! `bench_transcendental.cpp`, the casts of `bench_cast.cpp`, `RoPE<float>` of `bench_rope.cpp` ([`parts`]) and the
+//! convolutions of `bench_sconv.cpp` ([`conv`]). The bench files of kernels the import leaves out (`f16` and 4-bit
+//! products, blocked convolutions, quantized attention caches) have no case, as `import/runtime-files.tsv` says.
 //!
 //! A case runs on one CPU core: the process is pinned by the caller (`taskset -c <cpu>`, as the original's `run.sh`)
 //! and `--cpu` records the core in the measure file. The original's cases split their work over a pool (8 threads in
@@ -39,6 +40,16 @@ use teseladb_infer_math::qgemm::{
 use crate::cli::Args;
 use crate::client::{debug, text};
 use crate::report::Report;
+
+mod conv;
+mod parts;
+
+use conv::ConvArgs;
+#[cfg(test)]
+use conv::ConvShape;
+use parts::SoftmaxPart;
+#[cfg(test)]
+use parts::{restricted_start, spare};
 
 /// The least wall time of one repetition (`--benchmark_min_time` of `run.sh`).
 pub const MIN_TIME: Duration = Duration::from_millis(500);
@@ -149,6 +160,15 @@ enum Kernel {
     Softmax,
     /// A function of `M` elements of `bench_transcendental.cpp`.
     Unary(Unary),
+    /// The NEON cast of `M` values of `f16` to `f32` (`to_float`) or back of `bench_cast.cpp`, the output aligned to
+    /// 16 bytes or not.
+    Cast { to_float: bool, aligned: bool },
+    /// `MlasRotaryEmbedOneRow<float>` of one row of `M` values of `bench_rope.cpp`.
+    Rope { interleaved: bool },
+    /// A single softmax kernel of `bench_computesoftmax.cpp` on `M` values aligned to `byte_aligned` bytes.
+    SoftmaxPart { part: SoftmaxPart, byte_aligned: usize },
+    /// `MlasConv` of `bench_sconv.cpp` with the arguments of its case, on the calling thread or with its pool.
+    Conv { args: ConvArgs, threaded: bool },
 }
 
 /// The functions of `bench_transcendental.cpp`.
@@ -214,10 +234,23 @@ pub struct Case {
 
 impl Case {
     /// The same case, of the same name, with `M`, `N` and `K` at most `most`: for the scenario's tests.
+    /// A convolution keeps a shape that convolves and a rotary row an even length.
     #[cfg(test)]
     #[must_use]
     pub fn shrunk(&self, most: usize) -> Case {
-        Case { m: self.m.min(most), n: self.n.min(most), k: self.k.min(most), ..self.clone() }
+        match self.kernel {
+            Kernel::Conv { args, threaded } => Case {
+                kernel: Kernel::Conv { args: conv::shrunk(args, most), threaded },
+                ..self.clone()
+            },
+            Kernel::Rope { .. } => Case { m: (self.m.min(most) / 2 * 2).max(2), ..self.clone() },
+            _ => Case {
+                m: self.m.min(most),
+                n: self.n.min(most),
+                k: self.k.min(most),
+                ..self.clone()
+            },
+        }
     }
 }
 
@@ -285,6 +318,10 @@ pub fn cases() -> Vec<Case> {
             threads: 1,
         }));
     }
+    out.extend(parts::cast_cases());
+    out.extend(parts::softmax_part_cases());
+    out.extend(parts::rope_cases());
+    out.extend(conv::cases());
     out
 }
 
@@ -337,6 +374,10 @@ fn prepare(case: &Case) -> Result<Body, String> {
         Kernel::Symm => symm(case),
         Kernel::Softmax => softmax(case),
         Kernel::Unary(unary) => unary_body(case, unary),
+        Kernel::Cast { to_float, aligned } => parts::cast(case, to_float, aligned),
+        Kernel::Rope { interleaved } => parts::rope(case, interleaved),
+        Kernel::SoftmaxPart { part, byte_aligned } => parts::softmax_part(case, part, byte_aligned),
+        Kernel::Conv { args, threaded } => conv::body(case, args, threaded),
     }
 }
 
