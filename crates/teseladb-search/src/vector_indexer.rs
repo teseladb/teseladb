@@ -48,7 +48,7 @@ mod recall;
 pub use recall::{Recall, RecallAsk};
 mod search;
 mod segment;
-pub use derived::{DerivedContent, DerivedVectors};
+pub use derived::{DerivedContent, DerivedVectors, embedded_reached};
 
 /// The segments of one `vectorSearch` index.
 #[derive(Clone, Debug)]

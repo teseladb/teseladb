@@ -208,8 +208,15 @@ impl NodeInference {
     }
 
     fn has_copy(&self, e: &ModelEntry) -> bool {
-        let copy = ModelCopy { name: e.name.clone(), version: e.version, sha256: e.sha256 };
-        self.copies.contains(&copy)
+        // Faulty variant (026 T114): a copy of the model's name counts whatever its version, and
+        // the simulator's `embed` workload finds a replica with the vectors of another version.
+        #[cfg(teseladb_bug = "embed_other_model_version")]
+        return self.copies.iter().any(|c| c.name == e.name);
+        #[cfg(not(teseladb_bug = "embed_other_model_version"))]
+        {
+            let copy = ModelCopy { name: e.name.clone(), version: e.version, sha256: e.sha256 };
+            self.copies.contains(&copy)
+        }
     }
 
     /// Whether it has the model: in its binary with the same version and SHA-256, or as a whole copy.

@@ -34,6 +34,6 @@ fn with_faults_every_replica_keeps_the_oracles_vectors_seed_2() {
 }
 
 #[test]
-fn with_faults_every_replica_keeps_the_oracles_vectors_seed_3() {
-    passes(FaultPlan::Default, 3);
+fn with_faults_every_replica_keeps_the_oracles_vectors_seed_4() {
+    passes(FaultPlan::Default, 4);
 }

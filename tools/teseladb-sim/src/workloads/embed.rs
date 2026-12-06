@@ -25,13 +25,18 @@ use std::rc::Rc;
 use teseladb_embed::derived::{DerivedWrite, Header, Passage, Reason, cut_version, digest};
 use teseladb_embed::static_model::kernels::RowSums;
 use teseladb_hlc::Hlc;
+use teseladb_meta::embedding_models::{
+    EmbeddingModels, ModelCopy, ModelEntry, ModelKind, ModelLevel, ModelSource, ModelState,
+    NodeInference,
+};
 use teseladb_raftlog::Completions;
 use teseladb_range::ack::{W, WriteConcern};
 use teseladb_range::command::{Command, DedupKey, Put};
 use teseladb_range::host::{Mutation, MutationError, RangeError, Reply, ReqId, WriteReq};
 use teseladb_range::mutate::Outcome;
 use teseladb_range::sm::{EmbedCatalog, IndexShape};
-use teseladb_types::{GroupId, Nanos};
+use teseladb_search::vector_indexer::embedded_reached;
+use teseladb_types::{GroupId, Nanos, NodeId};
 
 use crate::checkers::Violation;
 use crate::checkers::embed::{self, Model, SearchLog, WORDS, Write};
@@ -56,6 +61,8 @@ const PROFILE: Profile = Profile {
 pub(crate) const INDEXES: [(u64, usize); 2] = [(1, 8), (2, 4)];
 /// The version of the model the indexes pin.
 pub(crate) const MODEL_VERSION: u32 = 1;
+/// The name of that model in the catalog.
+const MODEL_NAME: &str = "sim/encoder";
 /// The version of each index's definition.
 const DEFINITION: u64 = teseladb_embed::derived::FIRST_DEFINITION;
 /// Documents of the collection.
@@ -75,6 +82,10 @@ const DOC_TYPE: u8 = 1;
 const BATCH: usize = 8;
 /// An order proposed and not applied after this long goes again.
 const RESEND: Nanos = Nanos::from_millis(400);
+/// How often a node without the model's copy hands a range's leadership over.
+const TRANSFER_EVERY: Nanos = Nanos::from_secs(1);
+/// The longest the encoder takes with a text.
+const MAX_EMBED_DELAY_MS: u64 = 2_000;
 /// A search not answered after this long starts again.
 const SEARCH_GIVE_UP: Nanos = Nanos::from_secs(8);
 /// One in this many writes is a deletion.
@@ -183,6 +194,11 @@ enum Asker {
 pub struct EmbedWorkload {
     engine: MultiRangeWorkload,
     catalog: Rc<Catalog>,
+    nodes: u32,
+    /// Group 0's catalog of embedding models, with the copy each node announced.
+    model_catalog: EmbeddingModels,
+    /// When each range's leadership was last handed over by a node without the model's copy.
+    transferred: BTreeMap<GroupId, Nanos>,
     /// The model of each index, the oracle's.
     models: BTreeMap<u64, Model>,
     pending: BTreeMap<(u32, ReqId), Asker>,
@@ -218,6 +234,9 @@ impl EmbedWorkload {
         let models = INDEXES.iter().map(|(i, dims)| (*i, Model::new(MODEL_VERSION, *dims)));
         EmbedWorkload {
             engine: MultiRangeWorkload::new(nodes, cores, PROFILE),
+            nodes,
+            model_catalog: model_catalog(nodes),
+            transferred: BTreeMap::new(),
             catalog: Rc::new(Catalog::new()),
             models: models.collect(),
             pending: BTreeMap::new(),
@@ -233,6 +252,13 @@ impl EmbedWorkload {
             dropped: 0,
             applied: 0,
         }
+    }
+
+    /// The version of the model's copy `node` announced.
+    fn copy_version(&self, node: u32) -> u32 {
+        let announced = self.model_catalog.nodes.get(&NodeId(u64::from(node) + 1));
+        let copy = announced.and_then(|i| i.copies.iter().find(|c| c.name == MODEL_NAME));
+        copy.map_or(MODEL_VERSION, |c| c.version)
     }
 
     /// The node that leads range `g`, with a host.
@@ -309,6 +335,27 @@ impl EmbedWorkload {
     fn embed_turn(&mut self, w: &mut World) {
         for g in self.engine.ranges() {
             let Some(node) = self.hosted_leader(w, g) else { continue };
+            // A node without the whole copy of every ready model leads no range (026 FR-014):
+            // its leadership goes to the next node.
+            if !self.model_catalog.holds_ready_copies(NodeId(u64::from(node) + 1)) {
+                let to = (0..self.nodes).map(|i| (node + 1 + i) % self.nodes).find(|n| {
+                    *n != node
+                        && w.nodes[*n as usize].alive
+                        && self.model_catalog.holds_ready_copies(NodeId(u64::from(*n) + 1))
+                });
+                let now = w.now();
+                let due = self
+                    .transferred
+                    .get(&g)
+                    .is_none_or(|at| now.saturating_since(*at) >= TRANSFER_EVERY);
+                if let (Some(to), true) = (to, due)
+                    && let Some(c) = w.cluster_core(node, self.engine.core())
+                {
+                    c.transfer_leader(g, NodeId(u64::from(to) + 1));
+                    self.transferred.insert(g, now);
+                }
+                continue;
+            }
             let orders = self.orders_of(w, node, g);
             let core = self.engine.core();
             for (key, body) in orders {
@@ -334,6 +381,7 @@ impl EmbedWorkload {
     /// [`EmbedWorkload::proposed`].
     fn orders_of(&mut self, w: &mut World, node: u32, g: GroupId) -> Vec<(OrderKey, Vec<u8>)> {
         let core = self.engine.core();
+        let wall = w.wall_ms(node);
         let c = &mut w.nodes[node as usize].cores[core as usize];
         let (Some(cluster), Some(lsm)) = (c.cluster.as_deref(), c.lsm.clone()) else {
             return Vec::new();
@@ -343,8 +391,14 @@ impl EmbedWorkload {
         let gc = sm.gc_threshold();
         let mut out = Vec::new();
         for (index, dims) in INDEXES {
-            let model = &self.models[&index];
+            // The node embeds with the copy of the model it has (026 FR-014).
+            let model = &Model::new(self.copy_version(node), dims);
             for (version, document, next) in sm.embed_pending(index, BATCH) {
+                // The encoder takes its time with some texts: their vectors come after searches
+                // at marks past them began.
+                if wall < version.physical + embed_delay_ms(&document, version) {
+                    continue;
+                }
                 let Ok(Some(retired)) = sm.derived_bytes_before(index, &document, version) else {
                     continue;
                 };
@@ -455,11 +509,22 @@ impl EmbedWorkload {
         let (start, end) = sm.bounds();
         let inside = start <= key && (end.is_empty() || key < end);
         let applied = teseladb_multiraft::StateMachine::applied_index(sm) >= at;
-        if !inside || !applied || closed < s.mark || !reached(sm.embed_mark(s.index), s.mark) {
+        let waiting = sm.embed_pending(s.index, usize::MAX);
+        let oldest = waiting.first().map(|(v, _, _)| *v);
+        if !inside || !applied || closed < s.mark || !embedded_reached(oldest, s.mark) {
             return None;
         }
         let disk = &mut c.disk;
         let Some((ts, _)) = read::read_at(&lsm, disk, key, s.mark).ok()? else { return Some(None) };
+        // A version still waiting for its vectors: the index keeps the one it linked before, as
+        // the vector indexer does (026 FR-068).
+        if waiting.iter().any(|(v, d, _)| *v == ts && d == key) {
+            let linked = self.held.range(
+                (s.index, key.to_vec(), Hlc { physical: 0, logical: 0 })
+                    ..(s.index, key.to_vec(), ts),
+            );
+            return Some(linked.last().map(|(_, p)| p.clone()));
+        }
         let id = (s.index, key.to_vec(), ts);
         let passages = match self.held.get(&id) {
             Some(p) => p.clone(),
@@ -539,6 +604,56 @@ impl EmbedWorkload {
     }
 }
 
+/// How long the encoder takes with `version` of `document`: none for most versions, up to
+/// [`MAX_EMBED_DELAY_MS`] for one in eight.
+fn embed_delay_ms(document: &[u8], version: Hlc) -> u64 {
+    let h = document.iter().fold(version.physical ^ u64::from(version.logical), |h, b| {
+        h.wrapping_mul(0x100_0000_01b3) ^ u64::from(*b)
+    });
+    if h % 8 == 0 { (h >> 8) % MAX_EMBED_DELAY_MS } else { 0 }
+}
+
+/// The catalog of models of `nodes` nodes: the indexes' model, loaded and ready, whose copy every
+/// node announced at its version but the last node, which holds another version of it.
+fn model_catalog(nodes: u32) -> EmbeddingModels {
+    let sha = |version: u32| teseladb_embed::derived::digest(&version.to_be_bytes());
+    let entry = ModelEntry {
+        name: MODEL_NAME.into(),
+        version: MODEL_VERSION,
+        level: ModelLevel::Encoder,
+        kind: ModelKind::Embedding,
+        executor: "static".into(),
+        architecture: Vec::new(),
+        sha256: sha(MODEL_VERSION),
+        dimensions: 8,
+        matryoshka_dimensions: Vec::new(),
+        tokenizer: 0,
+        tokenizer_version: 1,
+        max_tokens: 512,
+        pooling: 0,
+        normalize: true,
+        query_prefix: String::new(),
+        document_prefix: String::new(),
+        license: String::new(),
+        origin: String::new(),
+        source: ModelSource::Custom,
+        state: ModelState::Ready,
+        pinned_by: BTreeMap::new(),
+        memory_bytes: 0,
+        operator_set: 0,
+    };
+    let mut m = EmbeddingModels::default();
+    m.models.insert(entry.key(), entry);
+    for n in 0..nodes {
+        let version = if n + 1 == nodes { MODEL_VERSION + 1 } else { MODEL_VERSION };
+        let copy = ModelCopy { name: MODEL_NAME.into(), version, sha256: sha(version) };
+        let inference =
+            NodeInference { copies: BTreeSet::from([copy]), ..NodeInference::default() };
+        m.announce(NodeId(u64::from(n) + 1), inference);
+    }
+    m
+}
+
 /// The header of an order of `index` for `version` of `document`, whose embedded value is `value`.
 fn header_of(index: u64, document: &[u8], version: Hlc, value: &[u8]) -> Header {
     Header {
@@ -557,12 +672,6 @@ fn passages_of(model: &Model, text: Option<&str>, kernel: RowSums) -> Option<Vec
     let vector = model.embed(text, kernel)?;
     let end = u32::try_from(text.len()).unwrap_or(u32::MAX);
     Some(vec![Passage { ordinal: 0, start: 0, end, vector }])
-}
-
-/// Whether a range whose embedding mark is `embedded` holds the vectors a search at `mark` needs
-/// (026 FR-042).
-fn reached(embedded: Hlc, mark: Hlc) -> bool {
-    embedded >= mark
 }
 
 impl Workload for EmbedWorkload {
@@ -666,7 +775,8 @@ mod tests {
         let p = passages_of(&m, Some("w1 rio lago"), RowSums::detect()).expect("a vector");
         assert_eq!(p, embed::expected_passages(&m, Some("w1 rio lago")));
         assert_eq!(passages_of(&m, Some("w2"), RowSums::detect()), None);
-        assert!(reached(Hlc { physical: 3, logical: 0 }, Hlc { physical: 3, logical: 0 }));
-        assert!(!reached(Hlc { physical: 2, logical: 9 }, Hlc { physical: 3, logical: 0 }));
+        let at = |p| Hlc { physical: p, logical: 0 };
+        assert!(embedded_reached(Some(at(4)), at(3)) && embedded_reached(None, at(3)));
+        assert!(!embedded_reached(Some(at(3)), at(3)));
     }
 }

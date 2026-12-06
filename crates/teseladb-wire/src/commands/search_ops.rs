@@ -1214,7 +1214,7 @@ fn wait_embedded<B: Backend + ?Sized>(
         return Ok(());
     };
     let mut waited = Ok(());
-    while ix.oldest_waiting().is_some_and(|v| v <= target) {
+    while !teseladb_search::vector_indexer::embedded_reached(ix.oldest_waiting(), target) {
         if !backend.pause() {
             waited = Err(CommandError::new(MAX_TIME_MS_EXPIRED, "operation exceeded time limit"));
             break;
