@@ -376,6 +376,9 @@ crates/teseladb-infer-ops/src/quantization/conv_integer.rs
 crates/teseladb-infer-ops/src/quantization/dynamic_quantize_linear.rs
 crates/teseladb-infer-ops/src/quantization/matmul_integer.rs
 crates/teseladb-infer-ops/src/quantization/qlinearconv.rs
+crates/teseladb-infer-ops/src/quantization/qlinearconv/columns.rs
+crates/teseladb-infer-ops/src/quantization/qlinearconv/packing.rs
+crates/teseladb-infer-ops/src/quantization/qlinearconv/routes.rs
 crates/teseladb-infer-ops/src/quantization/qlinearconv_split.rs
 crates/teseladb-infer-ops/src/quantization/qmath.rs
 crates/teseladb-infer-ops/src/quantization/quantize_linear.rs
