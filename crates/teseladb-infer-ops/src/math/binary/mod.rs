@@ -11,7 +11,7 @@
 //! types of contracts/graph-runtime.md; those of 16-bit floats and of strings stay out. The arithmetic of each type is
 //! the original's ([`num`]); an integer division or modulus by 0 fails, as the original checks the divisor first.
 
-mod broadcast;
+pub(crate) mod broadcast;
 pub(crate) mod num;
 
 use teseladb_infer::exec::{

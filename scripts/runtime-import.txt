@@ -183,6 +183,16 @@ crates/teseladb-infer-ops/src/contrib/misc/tests/pad.rs
 crates/teseladb-infer-ops/src/contrib/misc/tests/range.rs
 crates/teseladb-infer-ops/src/contrib/misc/tests/trilu.rs
 crates/teseladb-infer-ops/src/contrib/misc/tests/unique_op.rs
+crates/teseladb-infer-ops/src/contrib/quantized/common.rs
+crates/teseladb-infer-ops/src/contrib/quantized/matmul_integer16.rs
+crates/teseladb-infer-ops/src/contrib/quantized/qlinear_activations.rs
+crates/teseladb-infer-ops/src/contrib/quantized/qlinear_binary_op.rs
+crates/teseladb-infer-ops/src/contrib/quantized/qlinear_concat.rs
+crates/teseladb-infer-ops/src/contrib/quantized/qlinear_global_average_pool.rs
+crates/teseladb-infer-ops/src/contrib/quantized/qlinear_lookup_table.rs
+crates/teseladb-infer-ops/src/contrib/quantized/qlinear_pool.rs
+crates/teseladb-infer-ops/src/contrib/quantized/qlinear_softmax.rs
+crates/teseladb-infer-ops/src/contrib/quantized/qlinear_where.rs
 crates/teseladb-infer-ops/src/contrib/quantized/tests/dynamic_quantize_matmul.rs
 crates/teseladb-infer-ops/src/contrib/quantized/tests/matmul_integer16.rs
 crates/teseladb-infer-ops/src/contrib/quantized/tests/matmul_integer_to_float.rs

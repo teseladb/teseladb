@@ -379,11 +379,18 @@ impl OpTester {
         self
     }
 
-    /// The graph of the node: its inputs, then its outputs. A weight's tensor is its place among the weights.
+    /// The graph of the node: its inputs, then its outputs. A weight's tensor is its place among the weights. The
+    /// inputs carry their shapes unless the test leaves them out (`AddShapeToTensorData(false)`), as the original's
+    /// graph declares them.
     fn graph(&self) -> Graph {
+        let given = self.inputs.len();
         let typed = |i: usize, t: &Operand| Value {
             name: format!("v{i}"),
-            ty: Some(ValueType { dtype: t.tensor.dtype(), shape: None }),
+            ty: Some(ValueType {
+                dtype: t.tensor.dtype(),
+                shape: (i < given && self.shape_to_tensor_data && !t.missing)
+                    .then(|| SymbolicShape::from_fixed(t.tensor.shape())),
+            }),
         };
         let values: Vec<Value> =
             self.inputs.iter().chain(&self.outputs).enumerate().map(|(i, t)| typed(i, t)).collect();

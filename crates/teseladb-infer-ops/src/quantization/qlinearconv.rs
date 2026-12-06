@@ -785,7 +785,7 @@ fn constants(info: &KernelInfo<'_>, act_signed: bool) -> Result<Constants, Kerne
     Ok(Constants { x_zero_point, w_zero_point, has_bias_input, bias })
 }
 
-fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+pub(crate) fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     let act_signed = info.input_type(IN_X) == Some(DataType::I8);
     Ok(Box::new(QLinearConv {
         conv_attrs: ConvAttributes::new(info)?,

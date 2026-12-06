@@ -1,16 +1,96 @@
 //! The quantized operators of the original's own domain (026 T266, FR-117), translated from
-//! `contrib_ops/cpu/quantization`.
+//! `contrib_ops/cpu/quantization` and registered as the original's `cpu_contrib_kernels.cc` registers them.
 
 use teseladb_infer::exec::{KernelRegistry, KernelRegistryError};
+use teseladb_infer::tensor::DataType;
+
+use crate::quantization::quantize_linear::{create_dequantize, create_quantize};
+use common::{BYTES, def};
+
+/// The type constraint of the data.
+const T: &str = "T";
+const FLOAT: &[DataType] = &[DataType::F32];
 
 /// Registers the quantized kernels of the original's own domain.
 ///
 /// # Errors
 ///
 /// Those of [`KernelRegistry::register`].
-pub fn register(_registry: &mut KernelRegistry) -> Result<(), KernelRegistryError> {
+pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError> {
+    registry.register(
+        def("QLinearAdd", &[(T, &[DataType::U8])]),
+        qlinear_binary_op::create_add::<u8>,
+    )?;
+    registry.register(
+        def("QLinearAdd", &[(T, &[DataType::I8])]),
+        qlinear_binary_op::create_add::<i8>,
+    )?;
+    registry.register(
+        def("QLinearMul", &[(T, &[DataType::U8])]),
+        qlinear_binary_op::create_mul::<u8>,
+    )?;
+    registry.register(
+        def("QLinearMul", &[(T, &[DataType::I8])]),
+        qlinear_binary_op::create_mul::<i8>,
+    )?;
+    registry.register(
+        def("QLinearLeakyRelu", &[(T, &[DataType::I8])]),
+        qlinear_activations::create_leaky_relu::<i8>,
+    )?;
+    registry.register(
+        def("QLinearLeakyRelu", &[(T, &[DataType::U8])]),
+        qlinear_activations::create_leaky_relu::<u8>,
+    )?;
+    registry.register(
+        def("QLinearSigmoid", &[(T, &[DataType::I8])]),
+        qlinear_activations::create_sigmoid::<i8>,
+    )?;
+    registry.register(
+        def("QLinearSigmoid", &[(T, &[DataType::U8])]),
+        qlinear_activations::create_sigmoid::<u8>,
+    )?;
+    registry.register(def("QLinearSoftmax", &[(T, BYTES)]), qlinear_softmax::create)?;
+    registry.register(def("QLinearWhere", &[(T, BYTES)]), qlinear_where::create)?;
+    registry.register(def("QLinearConcat", &[]), qlinear_concat::create)?;
+    registry.register(def("QLinearGlobalAveragePool", &[]), qlinear_global_average_pool::create)?;
+    registry.register(def("QLinearAveragePool", &[]), qlinear_pool::create)?;
+    let int16: &[DataType] = &[DataType::I16];
+    registry.register(
+        def("MatMulInteger16", &[("T1", int16), ("T2", int16), ("T3", &[DataType::I32])]),
+        matmul_integer16::create,
+    )?;
+    // The standard kernel of QLinearConv (`qlinearconv.cc` registers it in this domain too).
+    let (u8s, i8s, i32s): (&[DataType], &[DataType], &[DataType]) =
+        (&[DataType::U8], &[DataType::I8], &[DataType::I32]);
+    for (act, filter) in [(u8s, BYTES), (i8s, i8s)] {
+        registry.register(
+            def("QLinearConv", &[("T1", act), ("T2", filter), ("T3", act), ("T4", i32s)]),
+            crate::quantization::qlinearconv::create,
+        )?;
+    }
+    // The standard kernels of QuantizeLinear and DequantizeLinear, with the 16-bit types (`quantize_linear.cc`).
+    for ty in [DataType::U8, DataType::I8, DataType::U16, DataType::I16, DataType::I32] {
+        let one = std::slice::from_ref(&ty);
+        registry
+            .register(def("DequantizeLinear", &[("T1", one), ("T2", FLOAT)]), create_dequantize)?;
+        if ty != DataType::I32 {
+            registry
+                .register(def("QuantizeLinear", &[("T1", FLOAT), ("T2", one)]), create_quantize)?;
+        }
+    }
     Ok(())
 }
+
+mod common;
+mod matmul_integer16;
+mod qlinear_activations;
+mod qlinear_binary_op;
+mod qlinear_concat;
+mod qlinear_global_average_pool;
+mod qlinear_lookup_table;
+mod qlinear_pool;
+mod qlinear_softmax;
+mod qlinear_where;
 
 #[cfg(test)]
 mod tests;

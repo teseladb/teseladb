@@ -25,7 +25,7 @@ use std::fmt;
 use super::registry::KernelDef;
 use crate::model::{AttrValue, Graph, Node};
 use crate::schema::AttrType;
-use crate::tensor::{DataType, JobMemory, Tensor, TensorError, TensorShape};
+use crate::tensor::{DataType, JobMemory, SymbolicShape, Tensor, TensorError, TensorShape};
 
 /// A run of a kernel that fails, or a kernel that cannot be built.
 #[derive(Clone, Debug, PartialEq)]
@@ -196,6 +196,14 @@ impl<'a> KernelInfo<'a> {
     #[must_use]
     pub fn output_type(&self, index: usize) -> Option<DataType> {
         self.value_type(self.node.outputs.get(index).copied().flatten())
+    }
+
+    /// The shape of input `index` as the graph declares it, when the node has that input and its shape is known (the
+    /// original's `InputDefs()[index]->Shape()`).
+    #[must_use]
+    pub fn input_shape(&self, index: usize) -> Option<&'a SymbolicShape> {
+        let value = (*self.node.inputs.get(index)?)?;
+        self.graph.value(value)?.ty.as_ref()?.shape.as_ref()
     }
 
     fn value_type(&self, value: Option<u32>) -> Option<DataType> {

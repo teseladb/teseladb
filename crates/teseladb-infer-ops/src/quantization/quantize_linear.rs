@@ -247,7 +247,7 @@ impl OpKernel for DequantizeLinear {
     }
 }
 
-fn create_dequantize(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+pub(crate) fn create_dequantize(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     let (axis, block_size) = axis_and_block_size(info)?;
     Ok(Box::new(DequantizeLinear { axis, block_size: block_size as usize }))
 }
@@ -334,7 +334,7 @@ impl OpKernel for QuantizeLinear {
     }
 }
 
-fn create_quantize(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+pub(crate) fn create_quantize(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     let (axis, block_size) = axis_and_block_size(info)?;
     Ok(Box::new(QuantizeLinear {
         axis,
