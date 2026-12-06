@@ -1694,6 +1694,7 @@ fn m_auto_embed() -> MemIndex {
         dimensions: 256,
         matryoshka_dimensions: Vec::new(),
         max_tokens: None,
+        normalized: true,
     }];
     let ctx = EmbedContext {
         models: &models,

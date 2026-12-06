@@ -27,13 +27,19 @@ const PORTION: usize = 512;
 pub const SETTLE: Duration = Duration::from_secs(60);
 
 /// The rows of the test model: `[UNK]` (zeros), `gato`, `negro`, `perro`, `blanco`.
-const ROWS: [[i8; 4]; 5] = [[0, 0, 0, 0], [3, 4, 0, 0], [0, 0, 0, 5], [0, 0, 6, 0], [1, 0, 0, 0]];
+pub const ROWS: [[i8; 4]; 5] =
+    [[0, 0, 0, 0], [3, 4, 0, 0], [0, 0, 0, 5], [0, 0, 6, 0], [1, 0, 0, 0]];
 
 /// The texts of the documents 1 to 5: the first four have vectors, the fifth has no token the model knows.
 pub const TEXTS: [&str; 5] = ["gato negro", "perro blanco", "gato", "perro", "xyz"];
 
 /// The model file: WordPiece over the pieces of [`ROWS`], four dimensions and a Matryoshka dimension of two.
 pub fn static_file() -> Vec<u8> {
+    static_file_of(MODEL, &ROWS)
+}
+
+/// [`static_file`] of model `name` with the rows `rows` for `[UNK]`, `gato`, `negro`, `perro` and `blanco`.
+pub fn static_file_of(name: &str, rows: &[[i8; 4]; 5]) -> Vec<u8> {
     use teseladb_embed::tokenizer::added::encode;
     use teseladb_embed::tokenizer::normalize::BertNormalizer;
     use teseladb_embed::tokenizer::settings::{Common, TokenizerSettings};
@@ -50,7 +56,7 @@ pub fn static_file() -> Vec<u8> {
         max_word_chars: 100,
     };
     let d = Descriptor {
-        name: MODEL,
+        name,
         version: 1,
         level: Level::Static,
         kind: Kind::Embedding,
@@ -74,7 +80,7 @@ pub fn static_file() -> Vec<u8> {
     let keys: [(&[u8], u32); 5] =
         [(b"[UNK]", 0), (b"gato", 1), (b"negro", 2), (b"perro", 3), (b"blanco", 4)];
     let vocab = build(&keys).unwrap();
-    let rows: Vec<u8> = ROWS.iter().flatten().map(|&v| v as u8).collect();
+    let rows: Vec<u8> = rows.iter().flatten().map(|&v| v as u8).collect();
     let added = encode(&[]);
     let tensors = [
         TensorData { name: ex::TENSOR_EMBEDDINGS, dtype: DType::I8, shape: &[5, 4], bytes: &rows },
@@ -111,22 +117,32 @@ pub fn settle(what: &str, mut f: impl FnMut() -> bool) {
 
 /// Whether [`MODEL`] is `READY` in the listing of `c`'s node.
 pub fn model_ready(c: &mut Client) -> bool {
+    model_ready_of(c, MODEL)
+}
+
+/// Whether model `name` is `READY` in the listing of `c`'s node.
+pub fn model_ready_of(c: &mut Client, name: &str) -> bool {
     let r = c.run(MODELS_DB, Document::new().with(LIST_EMBEDDING_MODELS, 1));
     let Some(Value::Array(models)) = r.get("models") else { return false };
     models.iter().any(|m| {
-        matches!(m, Value::Document(d) if d.get("name") == Some(&Value::from(MODEL))
+        matches!(m, Value::Document(d) if d.get("name") == Some(&Value::from(name))
             && d.get("state") == Some(&Value::from("READY")))
     })
 }
 
 /// Loads `file` by portions and waits until the model is `READY`.
 pub fn load(c: &mut Client, file: &[u8]) {
+    load_of(c, MODEL, file);
+}
+
+/// [`load`] of model `name`.
+pub fn load_of(c: &mut Client, name: &str, file: &[u8]) {
     let sha = file[file.len() - 32..].to_vec();
     let mut at = 0;
     while at < file.len() {
         let end = (at + PORTION).min(file.len());
         let portion = Document::new()
-            .with(LOAD_EMBEDDING_MODEL, MODEL)
+            .with(LOAD_EMBEDDING_MODEL, name)
             .with("offset", Value::Int64(at as i64))
             .with("totalBytes", Value::Int64(file.len() as i64))
             .with("sha256", Value::Binary { subtype: 0, bytes: sha.clone() })
@@ -136,7 +152,7 @@ pub fn load(c: &mut Client, file: &[u8]) {
         assert!(ok(&r), "{r:?}");
         at = end;
     }
-    settle("the model READY", || model_ready(c));
+    settle("the model READY", || model_ready_of(c, name));
 }
 
 /// An `autoEmbed` index named `name` over `t` of [`MODEL`], of `dims` dimensions.

@@ -40,6 +40,7 @@ fn index() -> MemIndex {
         dimensions: DIMS,
         matryoshka_dimensions: Vec::new(),
         max_tokens: Some(512),
+        normalized: true,
     }];
     let ctx = EmbedContext {
         models: &models,

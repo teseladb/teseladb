@@ -2022,6 +2022,18 @@ impl Backend for TxnBackend<'_> {
         self.inner.embed_query(ask)
     }
 
+    fn rerank(
+        &mut self,
+        tenant: u32,
+        ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
+    ) -> Result<Vec<f64>, CommandError> {
+        self.inner.rerank(tenant, ask)
+    }
+
+    fn rerank_provider(&mut self, tenant: u32, model: &str) -> Option<String> {
+        self.inner.rerank_provider(tenant, model)
+    }
+
     fn embed_documents(
         &mut self,
         tenant: u32,
@@ -2133,6 +2145,10 @@ impl Backend for TxnBackend<'_> {
 
     fn holds_data_in(&mut self, start: &[u8], end: &[u8]) -> bool {
         self.inner.holds_data_in(start, end)
+    }
+
+    fn data_nodes_in(&mut self, start: &[u8], end: &[u8]) -> Vec<u64> {
+        self.inner.data_nodes_in(start, end)
     }
 
     fn txn_route(&self, key: &[u8]) -> Option<teseladb_types::GroupId> {

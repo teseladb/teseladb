@@ -604,6 +604,7 @@ fn encoded(
         .map(|o| match o.result {
             Ok(Embedding::Dense(v)) => Ok(v),
             Ok(Embedding::Sparse(_)) => Err("a sparse model gives no dense vector".to_owned()),
+            Ok(Embedding::Score(_)) => Err("a cross encoder gives no dense vector".to_owned()),
             Err(why) => Err(why),
         })
         .collect();
@@ -662,7 +663,7 @@ fn note_health(id: [u8; 12], outcome: &Outcome, now_ms: u64) {
                 .iter()
                 .filter_map(|r| match r {
                     TextResult::Rejected(why) => Some(why),
-                    TextResult::Vector(_) => None,
+                    TextResult::Vector(_) | TextResult::Score(_) => None,
                 })
                 .collect();
             if let Some(why) = refused.last() {

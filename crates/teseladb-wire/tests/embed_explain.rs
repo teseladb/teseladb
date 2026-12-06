@@ -44,6 +44,7 @@ fn node() -> Mem {
             dimensions: DIMENSIONS as i64,
             matryoshka_dimensions: Vec::new(),
             max_tokens: None,
+            normalized: true,
         }],
         ..Default::default()
     };

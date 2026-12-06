@@ -21,6 +21,8 @@ use std::time::Instant;
 use teseladb_embed::encoder::graph_model::{GraphModel, graph_weights};
 use teseladb_embed::encoder::input::TextTokenizer;
 use teseladb_embed::encoder::job::Encoder;
+use teseladb_embed::tokenizer::bpe::Merges;
+use teseladb_embed::tokenizer::graph::{GraphTokenizer, file_merges};
 use teseladb_embed::weights::model_file::ModelFile;
 use teseladb_infer::exec::KernelRegistry;
 use teseladb_infer::exec::Parallel;
@@ -51,18 +53,19 @@ impl ModelBytes {
     }
 }
 
-/// The model file read from the copy's bytes, with the weights of its graph borrowed from them.
+/// The model file read from the copy's bytes, with the weights of its graph borrowed from them and the merges of a BPE
+/// tokenizer, read once.
 struct FileWeights;
 
 impl Family for FileWeights {
-    type Of<'a> = (ModelFile<'a>, Vec<Weight<'a>>);
+    type Of<'a> = (ModelFile<'a>, Vec<Weight<'a>>, Option<Merges>);
 }
 
-/// The model prepared over the file's weights.
+/// The model prepared over the file's weights, and the tokenizer the file carries.
 struct Prepared;
 
 impl Family for Prepared {
-    type Of<'a> = GraphModel<'a>;
+    type Of<'a> = (GraphModel<'a>, GraphTokenizer<'a>);
 }
 
 /// A model of the executor `graph` prepared for the node's CPU, once per process, with the copy it reads.
@@ -111,7 +114,13 @@ impl PreparedGraph {
 
     /// Runs `f` with the prepared model: an inference thread makes its executor from it.
     pub fn with_model<R>(&self, f: impl for<'q> FnOnce(&'q GraphModel<'q>) -> R) -> R {
-        self.chain.with(|_, _, model| f(model))
+        self.chain.with(|_, _, (model, _)| f(model))
+    }
+
+    /// Runs `f` with the tokenizer the model file carries (`contracts/model-catalog.md`, «Tensores de cada
+    /// ejecutor»), built once with the model.
+    pub fn with_tokenizer<R>(&self, f: impl for<'q> FnOnce(&'q GraphTokenizer<'q>) -> R) -> R {
+        self.chain.with(|_, _, (_, tokenizer)| f(tokenizer))
     }
 
     /// Runs `f` with the model file and the prepared model: an inference thread reads the tokenizer from the first and
@@ -120,7 +129,7 @@ impl PreparedGraph {
         &self,
         f: impl for<'q> FnOnce(&'q ModelFile<'q>, &'q GraphModel<'q>) -> R,
     ) -> R {
-        self.chain.with(|_, (file, _), model| f(file, model))
+        self.chain.with(|_, (file, _, _), (model, _)| f(file, model))
     }
 }
 
@@ -235,22 +244,27 @@ fn off_the_reactors(what: &str) -> Result<(), String> {
     }
 }
 
-/// The model of `file` with the weights of its graph, prepared for `cpu`.
+/// The model of `file` with the weights of its graph, prepared for `cpu`, and the tokenizer the file carries.
 fn load<'a>(
-    file: &'a (ModelFile<'a>, Vec<Weight<'a>>),
+    file: &'a (ModelFile<'a>, Vec<Weight<'a>>, Option<Merges>),
     cpu: CpuTarget,
-) -> Result<GraphModel<'a>, String> {
-    GraphModel::load(&file.0, &file.1, registry()?, cpu).map_err(|e| e.to_string())
+) -> Result<(GraphModel<'a>, GraphTokenizer<'a>), String> {
+    let model = GraphModel::load(&file.0, &file.1, registry()?, cpu).map_err(|e| e.to_string())?;
+    let tokenizer = GraphTokenizer::of_file(&file.0, file.2.as_ref())
+        .map_err(|e| format!("the tokenizer of the model file: {e}"))?;
+    Ok((model, tokenizer))
 }
 
-fn read(bytes: &[u8]) -> Result<(ModelFile<'_>, Vec<Weight<'_>>), String> {
+fn read(bytes: &[u8]) -> Result<(ModelFile<'_>, Vec<Weight<'_>>, Option<Merges>), String> {
     let file = ModelFile::parse(bytes).map_err(|e| e.to_string())?;
     let weights = graph_weights(&file).map_err(|e| e.to_string())?;
-    Ok((file, weights))
+    let merges = file_merges(&file).map_err(|e| format!("the tokenizer of the model file: {e}"))?;
+    Ok((file, weights, merges))
 }
 
 /// Checks the whole model file `bytes` of the executor `graph` and prepares it for `cpu` (FR-120, FR-121): the bytes
-/// it takes once prepared, within the bound of its descriptor.
+/// it takes once prepared, within the bound of its descriptor. A file whose tokenizer the node cannot build is
+/// refused too.
 ///
 /// # Errors
 ///
@@ -258,7 +272,7 @@ fn read(bytes: &[u8]) -> Result<(ModelFile<'_>, Vec<Weight<'_>>), String> {
 pub fn check(bytes: &[u8], cpu: CpuTarget) -> Result<u64, String> {
     off_the_reactors("check")?;
     let file = read(bytes)?;
-    let model = load(&file, cpu)?;
+    let (model, _) = load(&file, cpu)?;
     Ok(model.prepared().memory_bytes() as u64)
 }
 
@@ -287,11 +301,11 @@ pub fn prepare(bytes: ModelBytes, cpu: CpuTarget) -> Result<Arc<PreparedGraph>, 
             }
         },
     )?;
-    let (name, prepared_bytes) = chain.with(|_, (file, _), model| {
+    let (name, prepared_bytes) = chain.with(|_, (file, ..), (model, _)| {
         (file.descriptor().name.to_owned(), model.prepared().memory_bytes() as u64)
     });
     // The packed weights and the copied constants are locked as the keeper locks the copy's pages (FR-014, FR-121).
-    let (locked, heap_bytes) = chain.with(|_, _, model| {
+    let (locked, heap_bytes) = chain.with(|_, _, (model, _)| {
         let heap = model.prepared().heap_buffers();
         let bytes = heap.iter().map(|b| b.len() as u64).sum::<u64>();
         (teseladb_sys::model_map::lock_ranges(&heap), bytes)

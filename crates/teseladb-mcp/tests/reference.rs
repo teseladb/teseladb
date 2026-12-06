@@ -41,9 +41,10 @@ fn every_tool_matches_the_pinned_reference_mcp_server() {
     let mut ours: Vec<String> = TOOLS.iter().map(|t| t.name.to_owned()).collect();
     ours.sort();
     assert_eq!(ours, reference_names);
-    // The 25 of the reference server and the node's own `sql` (025 FR-075), whose entry the pinned file carries
-    // after the reference's so that its listing is checked the same way.
-    assert_eq!(ours.len(), 26);
+    // The 25 of the reference server and the node's own `sql` (025 FR-075), `semantic-search` and `hybrid-search`
+    // (026 FR-100), whose entries the pinned file carries beside the reference's so that their listing is checked the
+    // same way.
+    assert_eq!(ours.len(), 28);
     for t in TOOLS {
         let r = reference(t.name).unwrap();
         let schema = input_schema(t);

@@ -34,6 +34,7 @@ pub(crate) fn chunked_definition(chunking: Document) -> VectorDefinition {
         dimensions: AUTO_DIMS,
         matryoshka_dimensions: Vec::new(),
         max_tokens: None,
+        normalized: true,
     }];
     let ctx = EmbedContext { models: &models, ..EmbedContext::NONE };
     VectorDefinition::parse_with(&Document::new().with("fields", fields), &ctx).expect("valid")

@@ -107,8 +107,51 @@ pub fn asked_of(body: &str) -> (String, Vec<String>) {
     (mode, texts)
 }
 
-/// How the fake provider answers the document requests that come while it is set; a query's request is always
-/// answered, so a search's text embeds (or hits the cache) whatever the indexing does.
+/// The mode under which the fake provider keeps a rerank request.
+pub const RERANK: &str = "rerank";
+
+/// The score the fake provider's rerank model gives `text` against `query`: the words of the text that the query holds,
+/// over the words of the text plus one, so that a text with more of the query's words scores higher.
+pub fn rerank_score(query: &str, text: &str) -> f64 {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let shared = words.iter().filter(|w| query.split_whitespace().any(|q| q == **w)).count();
+    shared as f64 / (words.len() as f64 + 1.0)
+}
+
+/// Whether the request of `head` is a rerank: `POST <endpoint>/v1/rerank` (026 `contracts/provider.md`).
+fn is_rerank(head: &str) -> bool {
+    head.lines().next().is_some_and(|l| l.starts_with("post ") && l.contains("/v1/rerank "))
+}
+
+/// The query and the texts of a rerank request's body.
+pub fn rerank_asked_of(body: &str) -> (String, Vec<String>) {
+    let v = teseladb_json::parse(body.as_bytes()).expect("a JSON body");
+    let text = |x: &teseladb_json::Value| match x {
+        teseladb_json::Value::String(s) => Some(s.clone()),
+        _ => None,
+    };
+    let query = v.get("query").and_then(text).unwrap_or_default();
+    let texts = match v.get("documents") {
+        Some(teseladb_json::Value::Array(a)) => a.iter().filter_map(text).collect(),
+        _ => Vec::new(),
+    };
+    (query, texts)
+}
+
+/// The body of an answer to a rerank of `texts` against `query`, the scores listed from the last text to the first so
+/// that the client places them by their index.
+pub fn rerank_answer(query: &str, texts: &[String]) -> String {
+    let data: Vec<String> = texts
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, t)| format!(r#"{{"index":{i},"relevance_score":{}}}"#, rerank_score(query, t)))
+        .collect();
+    format!(r#"{{"data":[{}],"usage":{{"total_tokens":{}}}}}"#, data.join(","), texts.len())
+}
+
+/// How the fake provider answers the document and rerank requests that come while it is set; a query's request is
+/// always answered, so a search's text embeds (or hits the cache) whatever the indexing does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Mode {
     /// The vectors of the texts.
@@ -124,12 +167,13 @@ pub enum Mode {
 /// The mode the fake provider answers in; the test changes it while the node runs.
 pub type Control = Arc<Mutex<Mode>>;
 
-/// The HTTP answer of `mode` to a request with `texts`; `None` while it holds. A failure asks the client to try
-/// again in a second, so a test's retries do not wait the client's growing wait.
-fn reply_of(mode: &Mode, texts: &[String]) -> Option<String> {
+/// The HTTP answer of `mode` to a request with `texts`, whose answer is `answered` when the mode answers; `None`
+/// while it holds. A failure asks the client to try again in a second, so a test's retries do not wait the client's
+/// growing wait.
+fn reply_of(mode: &Mode, texts: &[String], answered: &str) -> Option<String> {
     let (status, body) = match mode {
         Mode::Hold => return None,
-        Mode::Answer => ("200 OK".to_owned(), answer(texts)),
+        Mode::Answer => ("200 OK".to_owned(), answered.to_owned()),
         Mode::Fail { status, message } => {
             (format!("{status} Failed"), format!(r#"{{"error":{{"message":"{message}"}}}}"#))
         }
@@ -137,7 +181,7 @@ fn reply_of(mode: &Mode, texts: &[String]) -> Option<String> {
             "400 Bad Request".to_owned(),
             format!(r#"{{"error":{{"message":"a text holds {word}"}}}}"#),
         ),
-        Mode::Reject { .. } => ("200 OK".to_owned(), answer(texts)),
+        Mode::Reject { .. } => ("200 OK".to_owned(), answered.to_owned()),
     };
     let retry = if status.starts_with("200") { "" } else { "Retry-After: 1\r\n" };
     Some(format!(
@@ -179,20 +223,29 @@ pub fn keyed_provider(config: Arc<ServerConfig>, control: Control, keys: Keys) -
             std::thread::spawn(move || {
                 let Ok(mut s) = TlsStream::server(sock, config, &[]) else { return };
                 while let Some((head, body)) = read_request(&mut s) {
-                    let (mode, texts) = asked_of(&body);
-                    // A document's request takes the indexing key, a query's the query key.
+                    // A rerank answers the scores of its texts, an embedding their vectors.
+                    let (mode, texts, answered) = if is_rerank(&head) {
+                        let (query, texts) = rerank_asked_of(&body);
+                        let answered = rerank_answer(&query, &texts);
+                        (RERANK.to_owned(), texts, answered)
+                    } else {
+                        let (mode, texts) = asked_of(&body);
+                        let answered = answer(&texts);
+                        (mode, texts, answered)
+                    };
+                    // A document's request takes the indexing key, a query's and a rerank's the query key.
                     let key = {
                         let keys = keys.lock().unwrap();
                         if mode == "document" { keys.0.clone() } else { keys.1.clone() }
                     };
                     assert!(head.contains(&format!("bearer {key}")), "{mode} with its own key");
-                    let documents = mode == "document";
+                    let controlled = mode == "document" || mode == RERANK;
                     let http = loop {
-                        let now = match documents {
+                        let now = match controlled {
                             true => control.lock().unwrap().clone(),
                             false => Mode::Answer,
                         };
-                        match reply_of(&now, &texts) {
+                        match reply_of(&now, &texts, &answered) {
                             Some(http) => break http,
                             None => std::thread::sleep(std::time::Duration::from_millis(10)),
                         }
@@ -290,13 +343,20 @@ pub fn documents_asked(asked: &Asked) -> Vec<String> {
 
 /// Sets the fake provider at `port` with the model of [`MODEL`].
 pub fn set_provider(c: &mut Client, port: u16) {
+    set_provider_reranking(c, port, &[]);
+}
+
+/// [`set_provider`] with the rerank models `rerank`.
+pub fn set_provider_reranking(c: &mut Client, port: u16, rerank: &[&str]) {
     let model =
         Document::new().with("name", MODEL).with("dimensions", i32::try_from(DIMS).unwrap());
+    let rerank = Value::Array(rerank.iter().map(|m| Value::from(*m)).collect());
     let set = Document::new()
         .with(SET_EMBEDDING_PROVIDER, "remote")
         .with("api", PROVIDER_API_WITH_RERANK)
         .with("endpoint", format!("https://localhost:{port}/api"))
         .with("models", arr(vec![model]))
+        .with("rerankModels", rerank)
         .with("indexingKey", test_key(1))
         .with("queryKey", test_key(2))
         .with("timeoutMillis", PROVIDER_TIMEOUT_MS);

@@ -19,21 +19,26 @@
 //! that of float, the one type the original registers; packed query, key and value of 5 dimensions are refused, as the
 //! original's CPU kernel refuses them.
 
+use std::ops::Range;
 use teseladb_infer::exec::{
     KernelContext, KernelCreateFn, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
     OpKernel, Parallel,
 };
+
+use teseladb_infer::exec::parallel::{TensorOpCost, try_parallel_for};
 use teseladb_infer::tensor::{DataType, Tensor, TensorShape};
-use teseladb_infer_math::func::FlashAttention;
+use teseladb_infer_math::func::{self, FlashAttention};
+use teseladb_infer_math::parallel::CallingThread;
 use teseladb_infer_math::platform::{self, FloatKernel};
 
 use super::attention_base::{AttentionBase, MaskType};
 use super::attention_cpu_base::{
     AttentionBias, BeamInputs, BeamOutputs, Inputs, MaskIndex, Outputs, apply_attention,
-    apply_attention_with_beams, for_each_chunk, math_error,
+    apply_attention_with_beams, math_error,
 };
 use super::def;
 use super::multihead_attention_helper::{MhaInputs, MhaParameters, QkvFormat, check_inputs};
+use crate::tensor::layout::strided_copy::strided_copy;
 
 const MULTI_HEAD_ATTENTION: &str = "MultiHeadAttention";
 const QUERY: usize = 0;
@@ -103,9 +108,45 @@ fn shape(dims: &[usize]) -> Result<TensorShape, KernelError> {
     TensorShape::new(dims).map_err(|e| KernelError::Tensor(e.into()))
 }
 
-/// The original's `MaybeTransposeToBNSHAndAddBias`: `input` of `(B, S, D)` or `(B, S, N, H)` laid out as
-/// `(B, N, S, H)`, plus `bias[bias_offset..]` of `D` on each row when there is a bias. Its two paths with a bias (a
-/// reshape for one row, a transpose for more) give the same values.
+/// The original's `Transpose_BSNH_to_BNSH` (`attention_utils.cc:24-32`), its `SingleAxisTranspose` of axis 2 to
+/// axis 1 (`framework/transpose_helper.cc:65-125`): per batch, rows of one float go through the transpose of the
+/// math library with the pool, rows of two floats (no transpose of 8 bytes there) are moved on the calling thread,
+/// and longer rows go through the strided copy with the pool.
+fn transpose_bsnh_to_bnsh(
+    parallel: &dyn Parallel,
+    (b, n, s, h): (usize, usize, usize, usize),
+    input: &[f32],
+    out: &mut [f32],
+) -> Result<(), KernelError> {
+    let batch = s * n * h;
+    match h {
+        1 => input.chunks(batch).zip(out.chunks_mut(batch)).try_for_each(|(src, dst)| {
+            func::transpose_threaded(parallel, src, dst, s, n).map_err(math_error)
+        }),
+        2 => {
+            for (src, dst) in input.chunks(batch).zip(out.chunks_mut(batch)) {
+                for (row, pair) in src.chunks(h).enumerate() {
+                    let (s_i, head) = (row / n, row % n);
+                    let at = (head * s + s_i) * h;
+                    dst[at..at + h].copy_from_slice(pair);
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            let dst_strides = [n * s * h, h, s * h, 1];
+            let src_strides = [s * n * h, n * h, h, 1];
+            strided_copy(parallel, out, &dst_strides, &[b, s, n, h], input, &src_strides);
+            Ok(())
+        }
+    }
+}
+
+/// The original's `MaybeTransposeToBNSHAndAddBias` (`attention_utils.cc:191-219`): `input` of `(B, S, D)` or
+/// `(B, S, N, H)` laid out as `(B, N, S, H)`, plus `bias[bias_offset..]` of `D` on each row when there is a bias.
+/// Without a bias the input is transposed with no pool. With one, the rows get their bias with `TryParallelFor` over
+/// the `B · S` rows at `{4D, 4D, D}` each (`AddBiasReshape`, `AddBiasTranspose`), into the output for one row and
+/// into a buffer that is then transposed with the pool for more.
 fn maybe_transpose_to_bnsh_and_add_bias(
     parallel: &dyn Parallel,
     (batch_size, num_heads, sequence_length, head_size): (usize, usize, usize, usize),
@@ -127,18 +168,30 @@ fn maybe_transpose_to_bnsh_and_add_bias(
     if bias.is_some_and(|bias| bias.len() < bias_offset + n * h) {
         return Err(invalid("MultiHeadAttention: the bias is shorter than its parts"));
     }
-    for_each_chunk(parallel, &mut out, s * h, &|i, dest| {
-        let (batch_index, head_index) = (i / n, i % n);
-        for (s_i, row) in dest.chunks_mut(h).enumerate() {
-            let src = ((batch_index * s + s_i) * n + head_index) * h;
-            row.copy_from_slice(&input[src..src + h]);
-            if let Some(bias) = bias {
-                let at = bias_offset + head_index * h;
-                row.iter_mut().zip(&bias[at..at + h]).for_each(|(x, y)| *x += y);
-            }
+    let Some(bias) = bias else {
+        transpose_bsnh_to_bnsh(&CallingThread, (b, n, s, h), input, &mut out)?;
+        return Ok(out);
+    };
+    let d = n * h;
+    if d == 0 {
+        return Ok(out);
+    }
+    let bias = &bias[bias_offset..bias_offset + d];
+    let bytes = (d * FLOAT_BYTES) as f64;
+    let cost = TensorOpCost { bytes_loaded: bytes, bytes_stored: bytes, compute_cycles: d as f64 };
+    let add = |rows: Range<usize>, dest: &mut [f32]| {
+        let src = &input[rows.start * d..rows.end * d];
+        for (row, x) in dest.chunks_mut(d).zip(src.chunks(d)) {
+            row.iter_mut().zip(bias.iter().zip(x)).for_each(|(o, (y, x))| *o = y + x);
         }
-        Ok(())
-    })?;
+    };
+    if s == 1 {
+        try_parallel_for(parallel, &mut out, d, &cost, add);
+        return Ok(out);
+    }
+    let mut with_bias = vec![0.0f32; b * s * d];
+    try_parallel_for(parallel, &mut with_bias, d, &cost, add);
+    transpose_bsnh_to_bnsh(parallel, (b, n, s, h), &with_bias, &mut out)?;
     Ok(out)
 }
 
@@ -218,10 +271,8 @@ impl MultiHeadAttention {
             key: k,
             value: v,
         };
-        let batch_len = p.sequence_length * p.v_hidden_size;
-        for_each_chunk(parallel, output, batch_len, &|batch, out| {
-            args.run_batch(self.kernel, batch, out).map_err(math_error)
-        })
+        // `MlasFlashAttention(&args, tp)` with `thread_count = DegreeOfParallelism(tp)` (`multihead_attention.cc:250`).
+        args.run_threaded(parallel, self.kernel, output).map_err(math_error)
     }
 
     /// The original's `ApplyAttention` of MultiHeadAttention: the past before the new keys and values only when the

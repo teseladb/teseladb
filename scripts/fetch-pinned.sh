@@ -9,7 +9,10 @@
 # are fetched TESELADB_FETCH_JOBS at a time (8 by default): a list of a thousand small files
 # otherwise spends its time waiting on one connection after another.
 # A file already there with the right SHA-256 is not downloaded again; one that does not match is
-# never left in place. Prints the destination directory.
+# never left in place. Prints the destination directory. A failure names the files and places it
+# tried, a file:// place that does not exist, and how many files were not fetched.
+# A `# local <how it is produced>` line marks a list whose files are made on this machine: it says
+# so and is skipped when it has no source or its source directory is not there yet.
 #   scripts/fetch-pinned.sh scripts/unicode-cldr.sha256
 #   TESELADB_FETCH_URL=file:///dir scripts/fetch-pinned.sh <list>   another source (tests)
 #   TESELADB_FETCH_DIR=/dir scripts/fetch-pinned.sh <list>          another destination (tests)
@@ -23,10 +26,36 @@ if [[ $# -ne 1 || ! -f $1 ]]; then
   exit 2
 fi
 LIST=$1
+if [[ ! -s $LIST ]]; then
+  echo "fetch-pinned: $LIST is empty" >&2
+  exit 2
+fi
 SOURCE=$(sed -nE 's/^# source (.+)$/\1/p' "$LIST")
 DEST=$(sed -nE 's/^# dest (.+)$/\1/p' "$LIST")
-if [[ -z $SOURCE || -z $DEST ]]; then
-  echo "fetch-pinned: $LIST needs '# source <url>' and '# dest <directory>' lines" >&2
+# `# local <how it is produced>` marks a list whose files are made on this machine (by a test, or by a tool of the
+# teseladb-compat checkout) rather than downloaded: with no source there is nothing to fetch, and a source directory
+# not made yet is skipped instead of failing.
+LOCAL=$(sed -nE 's/^# local (.+)$/\1/p' "$LIST")
+if [[ -n $LOCAL ]]; then
+  echo "fetch-pinned: $LIST is produced locally, not downloaded: $LOCAL" >&2
+  if [[ -z $SOURCE ]]; then
+    echo "fetch-pinned: $LIST has no source; skipped" >&2
+    exit 0
+  fi
+fi
+missing=()
+[[ -z $SOURCE ]] && missing+=("'# source <url>'")
+[[ -z $DEST ]] && missing+=("'# dest <directory>'")
+if [[ ${#missing[@]} -gt 0 ]]; then
+  for line in "${missing[@]}"; do
+    echo "fetch-pinned: $LIST has no $line line" >&2
+  done
+  echo "fetch-pinned: a list to download needs both; a list of files made on this machine says so with" \
+    "'# local <how it is produced>'" >&2
+  exit 2
+fi
+if ! grep -qvE '^(#|[[:space:]]*$)' "$LIST"; then
+  echo "fetch-pinned: $LIST has no file lines" >&2
   exit 2
 fi
 # `# source compat:<path>` names a directory of the teseladb-compat checkout, the one beside this
@@ -36,6 +65,10 @@ if [[ $SOURCE == compat:* ]]; then
   SOURCE="file://${TESELADB_COMPAT_DIR:-$ROOT/../teseladb-compat}/${SOURCE#compat:}"
 fi
 URL=${TESELADB_FETCH_URL:-$SOURCE}
+if [[ -n $LOCAL && $URL == file://* && ! -d ${URL#file://} ]]; then
+  echo "fetch-pinned: ${URL#file://} does not exist; skipped" >&2
+  exit 0
+fi
 PLACES=("$URL")
 while read -r mirror; do
   PLACES+=("$mirror")
@@ -99,6 +132,13 @@ for ((k = 0; k < JOBS; k++)); do
 done
 wait
 if [[ -s $WORK/failed ]]; then
+  for place in "${PLACES[@]}"; do
+    if [[ $place == file://* && ! -d ${place#file://} ]]; then
+      echo "fetch-pinned: ${place#file://} does not exist" >&2
+    fi
+  done
+  total=$(grep -cvE '^(#|[[:space:]]*$)' "$LIST")
+  echo "fetch-pinned: $(wc -l <"$WORK/failed" | tr -d ' ') of $total files of $LIST not fetched" >&2
   exit 1
 fi
 fetched=0

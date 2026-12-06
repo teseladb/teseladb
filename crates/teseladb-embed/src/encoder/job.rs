@@ -1,15 +1,18 @@
 //! The embedding job of level 2 (026 FR-049, FR-069, FR-080, FR-122, `contracts/encoder.md` and
-//! `contracts/graph-runtime.md`, «Ejecución»): the texts of one job, on one inference thread.
+//! `contracts/graph-runtime.md`, «Ejecución»): the texts of one job, on one inference thread, and the pairs of a
+//! cross encoder (FR-086), its query with each text.
 //!
 //! 1. The native input tokenizes each text with the prefix of its role and cuts it to `maxTokens`
-//!    ([`super::input`]); the texts are sorted by tokens and split into batches ([`super::batch`]).
+//!    ([`super::input`]), or writes each pair in the model's template, cut as the reference
+//!    ([`super::cross`]); the texts are sorted by tokens and split into batches ([`super::batch`]).
 //! 2. Each batch writes its token tensors into the memory of the thread and runs the prepared graph with the job's
 //!    budget: the executor asks it between two nodes, so a cancelled job, a deadline that passed or the nodes of the
 //!    budget spent stop the job there, with everything it reserved given back. A batch whose plan of memory does not
 //!    fit in the thread fails without running a node: its texts are left without a vector, with that reason, and the
 //!    job goes on with the next batch.
-//! 3. The native output pools, cuts and normalizes each text's vector, or gives the weights of its terms
-//!    ([`super::pooling`], [`super::output`]), and the batch's tensors go back to the thread.
+//! 3. The native output pools, cuts and normalizes each text's vector, gives the weights of its terms or the score of
+//!    its pair ([`super::pooling`], [`super::output`], [`super::cross`]), and the batch's tensors go back to the
+//!    thread.
 //!
 //! An output with a value that is not a finite number fails the text it belongs to (FR-069): the executor refuses the
 //! whole batch, so each of its texts runs again alone, and only those whose own output has one are left without a
@@ -26,8 +29,9 @@ use teseladb_infer::plan::memory_plan::PlanCache;
 use teseladb_infer::tensor::Tensor;
 
 use super::batch::{Batch, plan_batches};
+use super::cross::{PairInput, PairTruncation, encode_pair, read_scores};
 use super::graph_model::GraphModel;
-use super::input::{Role, TextTokenizer, batch_tensors, encode_text};
+use super::input::{Role, TextTokenizer, encode_text, pair_batch_tensors};
 use super::output::{finish_dense, sparse_terms};
 use super::pooling::{TokenVectors, pool};
 use crate::tokenizer::stream::Scratch;
@@ -87,6 +91,17 @@ pub enum Embedding {
     Dense(Vec<f32>),
     /// The terms with their weight above 0, by id.
     Sparse(Vec<(u32, f32)>),
+    /// The score of a pair of a cross encoder, after its activation.
+    Score(f32),
+}
+
+/// The pairs of a score job: one query and the texts it is scored against.
+#[derive(Clone, Copy, Debug)]
+pub struct ScoreRequest<'r> {
+    /// The query.
+    pub query: &'r str,
+    /// The texts.
+    pub texts: &'r [&'r str],
 }
 
 /// The result of one text of a job.
@@ -144,7 +159,17 @@ pub struct Encoder<'a, 'w> {
 struct BatchRun<'b> {
     texts: Vec<usize>,
     ids: Vec<&'b [u32]>,
+    /// Where the text of each pair starts; empty for single texts.
+    seconds: Vec<usize>,
     tokens: usize,
+}
+
+/// The texts of a job, written: their ids, where the text of each pair starts (empty for single texts), and those
+/// that go to the graph, by position.
+struct Texts<'t> {
+    ids: &'t [Vec<u32>],
+    seconds: &'t [usize],
+    pending: &'t [usize],
 }
 
 impl<'a, 'w> Encoder<'a, 'w> {
@@ -200,13 +225,87 @@ impl<'a, 'w> Encoder<'a, 'w> {
             outputs.push(TextOutput { result: Err(String::new()), tokens: out.len(), truncated });
             ids.push(out);
         }
-        let lengths: Vec<usize> = ids.iter().map(Vec::len).collect();
-        for Batch { texts, tokens } in plan_batches(&lengths) {
-            let run =
-                BatchRun { ids: texts.iter().map(|&t| ids[t].as_slice()).collect(), texts, tokens };
-            self.run_batch(thread, &run, dimensions, budget, &mut outputs)?;
-        }
+        let pending: Vec<usize> = (0..ids.len()).collect();
+        let texts = Texts { ids: &ids, seconds: &[], pending: &pending };
+        self.run_texts(thread, &texts, dimensions, budget, &mut outputs)?;
         Ok(outputs)
+    }
+
+    /// Scores the pairs of `request`, the query with each text, on the thread whose memory is `thread`, within
+    /// `budget`: each pair is written as the reference cut with `longest_first` ([`super::cross`]), and its score is the
+    /// logit of the graph through the model's `scoreActivation`.
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::Budget`] when the budget stops it, with the thread's memory given back; [`JobError::Kind`] for a
+    /// model that is not a cross encoder, before any text is read.
+    pub fn score(
+        &self,
+        thread: &mut ThreadMemory,
+        request: &ScoreRequest<'_>,
+        budget: &mut Budget<'_>,
+    ) -> Result<Vec<TextOutput>, JobError> {
+        let kind = self.model.kind();
+        if kind != Kind::CrossEncoder {
+            return Err(JobError::Kind(kind));
+        }
+        let input = PairInput {
+            tokenizer: self.tokenizer,
+            prefixes: self.model.prefixes(),
+            max_tokens: self.model.max_tokens() as usize,
+            truncation: PairTruncation::LongestFirst,
+        };
+        let mut scratch = Scratch::new();
+        let n = request.texts.len();
+        let (mut ids, mut seconds, mut pending) =
+            (Vec::with_capacity(n), Vec::with_capacity(n), Vec::new());
+        let mut outputs: Vec<TextOutput> = Vec::with_capacity(n);
+        for (t, text) in request.texts.iter().enumerate() {
+            let mut out = Vec::new();
+            let output = match encode_pair(&input, request.query, text, &mut scratch, &mut out) {
+                Ok(pair) => {
+                    seconds.push(pair.second);
+                    pending.push(t);
+                    TextOutput {
+                        result: Err(String::new()),
+                        tokens: out.len(),
+                        truncated: pair.truncated,
+                    }
+                }
+                Err(e) => {
+                    seconds.push(0);
+                    TextOutput { result: Err(e.to_string()), tokens: 0, truncated: true }
+                }
+            };
+            outputs.push(output);
+            ids.push(out);
+        }
+        let texts = Texts { ids: &ids, seconds: &seconds, pending: &pending };
+        self.run_texts(thread, &texts, 1, budget, &mut outputs)?;
+        Ok(outputs)
+    }
+
+    /// Runs the pending texts of `texts` in batches and writes the result of each.
+    fn run_texts(
+        &self,
+        thread: &mut ThreadMemory,
+        texts: &Texts<'_>,
+        dimensions: usize,
+        budget: &mut Budget<'_>,
+        outputs: &mut [TextOutput],
+    ) -> Result<(), JobError> {
+        let lengths: Vec<usize> = texts.pending.iter().map(|&t| texts.ids[t].len()).collect();
+        for Batch { texts: rows, tokens } in plan_batches(&lengths) {
+            let members: Vec<usize> = rows.iter().map(|&r| texts.pending[r]).collect();
+            let run = BatchRun {
+                ids: members.iter().map(|&t| texts.ids[t].as_slice()).collect(),
+                seconds: members.iter().filter_map(|&t| texts.seconds.get(t).copied()).collect(),
+                texts: members,
+                tokens,
+            };
+            self.run_batch(thread, &run, dimensions, budget, outputs)?;
+        }
+        Ok(())
     }
 
     /// Runs one batch and writes the result of each of its texts; a batch refused for a value that is not a finite
@@ -224,9 +323,10 @@ impl<'a, 'w> Encoder<'a, 'w> {
                 outputs[t].result = Err(reason.clone());
             }
         };
-        let inputs = match batch_tensors(
+        let inputs = match pair_batch_tensors(
             self.model.inputs(),
             &batch.ids,
+            &batch.seconds,
             batch.tokens,
             self.model.padding_token(),
             thread.arena.memory(),
@@ -274,6 +374,7 @@ impl<'a, 'w> Encoder<'a, 'w> {
                     let alone = BatchRun {
                         texts: vec![t],
                         ids: vec![batch.ids[i]],
+                        seconds: batch.seconds.get(i).copied().into_iter().collect(),
                         tokens: super::batch::padded_tokens(batch.ids[i].len()),
                     };
                     self.run_batch(thread, &alone, dimensions, budget, outputs)?;
@@ -298,6 +399,16 @@ impl<'a, 'w> Encoder<'a, 'w> {
     ) -> Result<(), String> {
         let values = output.as_slice::<f32>().map_err(|e| e.to_string())?;
         let dims = output.shape().dims();
+        let kind = self.model.kind();
+        if kind == Kind::CrossEncoder {
+            let mut scores = Vec::with_capacity(batch.texts.len());
+            let activation = self.model.score_activation();
+            read_scores(values, dims, batch.texts.len(), activation, &mut scores)?;
+            for (&t, score) in batch.texts.iter().zip(scores) {
+                outputs[t].result = finite(Embedding::Score(score));
+            }
+            return Ok(());
+        }
         let width = dims.last().copied().unwrap_or(0);
         let tokens = if dims.len() == 3 { dims[1] } else { 1 };
         if dims.first() != Some(&batch.texts.len())
@@ -311,19 +422,16 @@ impl<'a, 'w> Encoder<'a, 'w> {
         let vectors = TokenVectors { values, tokens, width };
         for (row, &t) in batch.texts.iter().enumerate() {
             let length = batch.ids[row].len();
-            let embedding = match self.model.kind() {
-                Kind::Sparse => {
-                    let mut terms = Vec::new();
-                    sparse_terms(&vectors, row, length, self.model.sparse_activation(), &mut terms);
-                    Embedding::Sparse(terms)
-                }
-                Kind::Embedding | Kind::CrossEncoder => {
-                    let pooling = if tokens == 1 { Pooling::None } else { self.model.pooling() };
-                    let mut v = Vec::with_capacity(width);
-                    pool(pooling, &vectors, row, length, &mut v);
-                    finish_dense(&mut v, dimensions, self.model.normalize());
-                    Embedding::Dense(v)
-                }
+            let embedding = if kind == Kind::Sparse {
+                let mut terms = Vec::new();
+                sparse_terms(&vectors, row, length, self.model.sparse_activation(), &mut terms);
+                Embedding::Sparse(terms)
+            } else {
+                let pooling = if tokens == 1 { Pooling::None } else { self.model.pooling() };
+                let mut v = Vec::with_capacity(width);
+                pool(pooling, &vectors, row, length, &mut v);
+                finish_dense(&mut v, dimensions, self.model.normalize());
+                Embedding::Dense(v)
             };
             outputs[t].result = finite(embedding);
         }
@@ -336,6 +444,7 @@ fn finite(embedding: Embedding) -> Result<Embedding, String> {
     let bad = match &embedding {
         Embedding::Dense(v) => v.iter().position(|x| !x.is_finite()),
         Embedding::Sparse(terms) => terms.iter().position(|t| !t.1.is_finite()),
+        Embedding::Score(s) => (!s.is_finite()).then_some(0),
     };
     match bad {
         None => Ok(embedding),

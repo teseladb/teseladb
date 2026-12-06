@@ -14,7 +14,7 @@
 //! server's message with code 8.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use teseladb_bson::{Document, RawDoc, Value};
 use teseladb_changestream::changes::{Versioned, changes};
@@ -59,6 +59,14 @@ static QUERIES: AtomicU64 = AtomicU64::new(0);
 static QUERY_MICROS: AtomicU64 = AtomicU64::new(0);
 /// How far behind the mark of the read the last index brought up to date was, in ms.
 static INDEXER_LAG_MS: AtomicU64 = AtomicU64::new(0);
+/// Whether the failpoint [`crate::failpoint::HOLD_SEARCH_INDEXER`] holds the indexer back: only a node started with
+/// `enableTestCommands` answers `configureFailPoint`, and nothing else sets it (026 T104).
+static INDEXER_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Holds the node's search indexer back (`held`) or lets it go; whether it was held.
+pub fn hold_indexer(held: bool) -> bool {
+    INDEXER_HELD.swap(held, Ordering::SeqCst)
+}
 
 /// The search metrics of the node (011 FR-026).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -334,6 +342,7 @@ impl Built {
             version: self.version,
             defined_ms: self.defined_ms,
             definition: self.definition.clone(),
+            pins: self.pins.clone(),
             failure: None,
         }
     }
@@ -409,6 +418,8 @@ pub struct SearchIndexes {
     /// The mark each index's segments applied every write up to when last given back: what a SQL statement under
     /// `vector_read_at = 'indexed'` reads at (026 FR-043).
     embedded: BTreeMap<[u8; 12], Hlc>,
+    /// The definition version of each index this node told Group 0 it built over an older one (026 FR-033).
+    reported: BTreeMap<[u8; 12], u32>,
 }
 
 /// An estimate of the bytes `built`'s segments take: those of a `vectorSearch` index too (026 T138), whose documents
@@ -450,6 +461,9 @@ pub struct Served {
     pub defined_ms: i64,
     /// The definition completed with its defaults.
     pub definition: Document,
+    /// The models that definition pins (026 FR-017): a query's text over the segments embeds with them, also while a
+    /// newer definition with other models is built (FR-033).
+    pub pins: Vec<teseladb_meta::indexes::SearchModelPin>,
     /// Why building it failed: the index is then `FAILED` and cannot be queried.
     pub failure: Option<String>,
 }
@@ -488,6 +502,16 @@ impl SearchIndexes {
     /// Whether a builder fills new indexes outside the commands.
     pub fn has_builder(&self) -> bool {
         self.background
+    }
+
+    /// Whether this node told Group 0 that it built version `version` of index `id` (026 FR-033).
+    pub fn reported(&self, id: &[u8; 12], version: u32) -> bool {
+        self.reported.get(id) == Some(&version)
+    }
+
+    /// This node told Group 0 that it built version `version` of index `id`.
+    pub fn note_reported(&mut self, id: [u8; 12], version: u32) {
+        self.reported.insert(id, version);
     }
 
     /// The mark the segments of index `id` on this node applied every write up to when an operation last gave them
@@ -898,12 +922,7 @@ pub fn build_index<B: Backend + ?Sized>(
         (Some(b), None) if b.version == entry.version => b,
         (_, received) => fresh(coll, entry, received, derives(backend, entry))?,
     };
-    let serving = Served {
-        version: built.version,
-        defined_ms: built.defined_ms,
-        definition: built.definition.clone(),
-        failure: None,
-    };
+    let serving = built.served();
     lock(shared).search.building.insert(entry.id, serving);
     let mut progress = BuildProgress::default();
     let caught = catch_up_with(backend, coll, &mut built, &mut |b| progress.note(shared, entry, b));
@@ -1083,6 +1102,7 @@ fn fail(shared: &Shared, entry: &SearchIndexEntry, mut built: Built, e: &Command
         version: built.version,
         defined_ms: built.defined_ms,
         definition: built.definition,
+        pins: built.pins,
         failure: Some(format!("replication failed (action=drop): {}", e.errmsg)),
     };
     lock(shared).search.failed.insert(entry.id, failed);
@@ -1177,6 +1197,16 @@ fn catch_up_with<B: Backend + ?Sized>(
     built.lag_documents = 0;
     loop {
         let before = built.applied;
+        // Held back by a test's failpoint: the segments apply nothing until it lets go or the time runs out.
+        if INDEXER_HELD.load(Ordering::Relaxed) {
+            if !backend.pause() {
+                return Err(CommandError::new(
+                    MAX_TIME_MS_EXPIRED,
+                    "operation exceeded time limit",
+                ));
+            }
+            continue;
+        }
         let mut ranges = Vec::new();
         for (start, end) in &spans {
             ranges.extend(backend.range_changes(start, end, built.applied, Some(target))?);
@@ -1550,7 +1580,7 @@ fn answer<B: Backend + ?Sized>(
     if failed.is_some_and(|s| s.version == entry.version && s.failure.is_some()) {
         return Err(query_error(state_message(&entry, &coll, ns, "FAILED")));
     }
-    let embedded = embedded_spec(backend, &entry, spec)?;
+    let embedded = embedded_spec(backend, shared, &entry, spec)?;
     let spec = embedded.as_ref().unwrap_or(spec);
     let synonyms = synonym_documents(backend, ns, &entry)?;
     let found =
@@ -1703,8 +1733,9 @@ fn vector_source<B: Backend + ?Sized>(
     if let Some(text) = &query.text {
         // The text is embedded once here, with the model the index pins for the field it reads,
         // and the vector goes to the ranges with the query (026 FR-039, 011 FR-017).
-        let field = text_field(&entry, &query)?;
-        query.vector = embed_text(backend, &entry, &field, text)?.vector;
+        let (definition, pins) = query_side(Some(shared), &entry)?;
+        let field = text_field(&definition, &query)?;
+        query.vector = embed_text(backend, &pins, &field, text)?.vector;
     }
     let on_view = view.is_some();
     let found = with_index(backend, shared, ns, &coll, &entry, &[], |ix, stored| match ix {
@@ -1820,15 +1851,36 @@ fn vector_index<B: Backend + ?Sized>(
     Ok(Some((coll, view, entry)))
 }
 
-/// The vector of query text `text` over `field` of index `entry`, for the command's tenant.
+/// The vector of query text `text` over `field`, with the models `pins`, for the command's tenant.
 fn embed_text<B: Backend + ?Sized>(
     backend: &mut B,
-    entry: &SearchIndexEntry,
+    pins: &[teseladb_meta::indexes::SearchModelPin],
     field: &AutoEmbedField,
     text: &QueryText,
 ) -> Result<EmbeddedQuery, CommandError> {
-    let ask = QueryToEmbed { tenant: backend.tenant(), pins: &entry.models, field, text };
+    let ask = QueryToEmbed { tenant: backend.tenant(), pins, field, text };
     backend.embed_query(&ask)
+}
+
+/// The definition, as stored, and the models a query's text over index `entry` embeds with: on a node whose builder
+/// fills the indexes (`shared`), those of the older version its segments still serve while a newer definition is
+/// built (026 FR-033), since the query reads those segments; otherwise the catalog's latest.
+fn query_side(
+    shared: Option<&Shared>,
+    entry: &SearchIndexEntry,
+) -> Result<(Document, Vec<teseladb_meta::indexes::SearchModelPin>), CommandError> {
+    let older = shared.and_then(|shared| {
+        let indexes = lock(shared);
+        let served = indexes.search.served(&entry.id);
+        served.filter(|s| {
+            indexes.search.has_builder() && s.failure.is_none() && s.version != entry.version
+        })
+    });
+    if let Some(s) = older {
+        return Ok((s.definition, s.pins));
+    }
+    let (raw, _) = split_definition(&entry.definition)?;
+    Ok((raw, entry.models.clone()))
 }
 
 /// `$search` `spec` over index `entry` with the text of each of its `vectorSearch` operators
@@ -1836,6 +1888,7 @@ fn embed_text<B: Backend + ?Sized>(
 /// same vector (026 FR-039, 011 FR-017); `spec` itself when it has no text to embed.
 fn embedded_spec<B: Backend + ?Sized>(
     backend: &mut B,
+    shared: &Shared,
     entry: &SearchIndexEntry,
     spec: &Document,
 ) -> Result<Option<Document>, CommandError> {
@@ -1843,7 +1896,7 @@ fn embedded_spec<B: Backend + ?Sized>(
     if !has_query_text(spec) {
         return Ok(None);
     }
-    let (raw, _) = split_definition(&entry.definition)?;
+    let (raw, pins) = query_side(Some(shared), entry)?;
     let def = search_definition(&raw)?;
     let texts = teseladb_search::query::search::query_texts(&def, spec);
     if texts.is_empty() {
@@ -1851,7 +1904,7 @@ fn embedded_spec<B: Backend + ?Sized>(
     }
     let mut vectors = Vec::with_capacity(texts.len());
     for t in &texts {
-        vectors.push(embed_text(backend, entry, &t.field, &t.text)?.vector);
+        vectors.push(embed_text(backend, &pins, &t.field, &t.text)?.vector);
     }
     Ok(Some(teseladb_search::query::search::with_query_vectors(&def, spec, &vectors)))
 }
@@ -1871,13 +1924,9 @@ fn has_query_text(doc: &Document) -> bool {
     })
 }
 
-/// The automatic embedding field of `entry` whose text a query with text reads (026 FR-038).
-fn text_field(
-    entry: &SearchIndexEntry,
-    query: &VectorQuery,
-) -> Result<AutoEmbedField, CommandError> {
-    let (raw, _) = split_definition(&entry.definition)?;
-    let def = VectorDefinition::read(&raw).map_err(|e| query_error(e.message("")))?;
+/// The automatic embedding field of vector definition `raw` whose text a query with text reads (026 FR-038).
+fn text_field(raw: &Document, query: &VectorQuery) -> Result<AutoEmbedField, CommandError> {
+    let def = VectorDefinition::read(raw).map_err(|e| query_error(e.message("")))?;
     query.text_field(&def).cloned().map_err(|e| query_error(e.0))
 }
 
@@ -1902,11 +1951,12 @@ pub fn explained_embedding<B: Backend + ?Sized>(
     let Some((_, _, entry)) = vector_index(backend, ns, &query).ok().flatten() else {
         return Ok(None);
     };
-    let Ok(field) = text_field(&entry, &query) else { return Ok(None) };
+    let (definition, pins) = query_side(None, &entry)?;
+    let Ok(field) = text_field(&definition, &query) else { return Ok(None) };
     let mut shown = Document::new().with("model", field.catalog_name());
     if run {
         let start = backend.now_micros();
-        let embedded = embed_text(backend, &entry, &field, text)?;
+        let embedded = embed_text(backend, &pins, &field, text)?;
         let millis = backend.now_micros().saturating_sub(start) / 1000;
         shown.push("millis", Value::Int64(i64::try_from(millis).unwrap_or(i64::MAX)));
         shown.push("cacheHit", embedded.cache_hit);
@@ -2124,6 +2174,7 @@ mod tests {
             dimensions: 2,
             matryoshka_dimensions: Vec::new(),
             max_tokens: None,
+            normalized: true,
         }];
         let ctx = EmbedContext { models: &models, ..EmbedContext::NONE };
         let raw = Document::new().with("fields", Value::Array(vec![Value::Document(auto)]));

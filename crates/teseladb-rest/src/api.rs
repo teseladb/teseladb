@@ -60,6 +60,21 @@ pub trait Executor {
             "this node does not answer SQL in the Arrow stream",
         ))
     }
+    /// The vectors of `ask` for the request's caller (026 FR-099): the node authorizes the caller, holds the tenant's
+    /// limits, embeds and leaves the call's line in the audit log. By default the node embeds nothing.
+    ///
+    /// # Errors
+    ///
+    /// The node's error with its code, which [`crate::embeddings::handle`] answers with the contract's status.
+    fn embeddings(
+        &mut self,
+        _ask: &crate::embeddings::EmbeddingsAsk,
+    ) -> Result<crate::embeddings::Embedded, CommandError> {
+        Err(CommandError::new(
+            teseladb_wire::error::COMMAND_NOT_SUPPORTED,
+            "this node does not embed texts",
+        ))
+    }
 }
 
 /// The Arrow reply of `POST /v1/sql` (025 FR-074): its status and fields, and its body in pieces.
@@ -228,6 +243,9 @@ pub fn handle<E: Executor>(req: &Request, exec: &mut E) -> Response {
     };
     if route.op == Op::Transaction {
         return transaction(&body, exec, format);
+    }
+    if route.op == Op::Embeddings {
+        return crate::embeddings::handle(&body, exec, format);
     }
     let op = route.op;
     let run = |e: &mut dyn Executor| execute(req, op, &params, query, &body, e, format);

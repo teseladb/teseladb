@@ -9,12 +9,17 @@
 //! softcap, smooth softmax or head sink; the operator takes its plain attention for them.
 //!
 //! The original splits the tasks (batch, head and query block, or batch, head and chunk) among the threads of a pool,
-//! each task writing rows of the output no other task writes; here [`FlashAttentionGqa::run_batch`] runs the tasks of
-//! one batch, so a caller can hand the batches to its threads, and [`FlashAttentionGqa::run`] runs them all on the
-//! caller's thread. The split does not change a result: each task computes its rows alone.
+//! each task writing rows of the output no other task writes; [`FlashAttentionGqa::run_threaded`] splits them the
+//! same way, [`FlashAttentionGqa::run`] runs them all on the caller's thread and [`FlashAttentionGqa::run_batch`]
+//! those of one batch. The split does not change a result: each task computes its rows alone.
 
+use super::flash_split::{Shape, shares};
 use super::{FuncError, reduce_max, same_length, sum_exp};
 use crate::gemm::{Gemm, Transpose};
+use crate::inplace::StridedMut;
+use crate::parallel::{
+    CallingThread, Parallel, maximum_thread_count, partition_work, try_simple_parallel,
+};
 use crate::platform::FloatKernel;
 
 /// The value of a masked score, the original's `std::numeric_limits<float>::lowest()`.
@@ -162,6 +167,59 @@ fn decode_sv(probs: &[f32], v_cache: &[f32], out: &mut [f32]) {
     }
 }
 
+/// The values before the output in an entry of the flash decoding's partials, `m` and `l`.
+const PARTIAL_HEADER: usize = 2;
+
+/// The original's `MlasFlashDecodingGQAReduceThreaded` for one head: the partials `[m, l, output]` of its chunks,
+/// `stride` apart, rescaled to the largest maximum and divided by their sum, into `out`.
+fn reduce_partials(partials: &[f32], stride: usize, out: &mut [f32]) {
+    let global_m = partials.chunks(stride).fold(MASKED, |m, p| m.max(p[0]));
+    out.fill(0.0);
+    if global_m == MASKED {
+        return;
+    }
+    let mut global_l = 0.0f32;
+    for partial in partials.chunks(stride) {
+        let (chunk_m, chunk_l) = (partial[0], partial[1]);
+        if chunk_l <= 0.0 {
+            continue;
+        }
+        let rescale = (chunk_m - global_m).exp();
+        global_l += rescale * chunk_l;
+        for (o, &x) in out.iter_mut().zip(&partial[PARTIAL_HEADER..]) {
+            *o += rescale * x;
+        }
+    }
+    let inv_l = if global_l > 0.0 { 1.0 / global_l } else { 0.0 };
+    for o in out.iter_mut() {
+        *o *= inv_l;
+    }
+}
+
+/// `total` tasks over `out`, each writing `width` elements in turn, shared among `threads` threads with
+/// `MlasPartitionWork`: one share per thread, run with `MlasExecuteThreaded`.
+fn split_rows(
+    parallel: &dyn Parallel,
+    out: &mut [f32],
+    (total, width): (usize, usize),
+    threads: usize,
+    f: &(dyn Fn(usize, &mut [f32]) + Sync),
+) -> Result<(), FuncError> {
+    same_length(total * width, out.len())?;
+    let mut rest = out;
+    let mut work = Vec::with_capacity(threads);
+    for thread in 0..threads {
+        let tasks = partition_work(thread, threads, total);
+        let (mine, tail) = std::mem::take(&mut rest).split_at_mut(tasks.len() * width);
+        rest = tail;
+        work.push(move || -> Result<(), FuncError> {
+            mine.chunks_mut(width.max(1)).zip(tasks.clone()).for_each(|(row, task)| f(task, row));
+            Ok(())
+        });
+    }
+    try_simple_parallel(parallel, work)
+}
+
 /// The elements a buffer needs, or an error when it holds fewer.
 fn at_least(expected: usize, found: usize) -> Result<(), FuncError> {
     if found < expected { Err(FuncError::Length { expected, found }) } else { Ok(()) }
@@ -208,16 +266,111 @@ impl FlashAttentionGqa<'_> {
     /// [`FuncError::BlockSize`] for a block of no rows, [`FuncError::Heads`] for query heads the key-value heads do
     /// not divide, [`FuncError::Length`] for buffers that do not hold the shape or a cache shorter than `T`.
     pub fn run(&self, kernel: FloatKernel, output: &mut [f32]) -> Result<(), FuncError> {
+        self.run_threaded(&CallingThread, kernel, output)
+    }
+
+    /// The attention of every batch into `output` of `(B, S, N, H)` with the tasks split over the threads of
+    /// `parallel` as the original's `MlasFlashAttentionGQA` (`flashattn_gqa.cpp:774-817`): one share per thread of the
+    /// pool, thread `t` taking `MlasPartitionWork(t, threads, tasks)`, for the prefill's (batch, head, query block),
+    /// the decode's (batch, head), and the flash decoding's (batch, head, chunk) and then (batch, head) for the
+    /// reduction; each share writes its rows in place. A pool of one thread runs every task on the calling thread.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FlashAttentionGqa::run`].
+    pub fn run_threaded(
+        &self,
+        parallel: &dyn Parallel,
+        kernel: FloatKernel,
+        output: &mut [f32],
+    ) -> Result<(), FuncError> {
         self.check()?;
         let batch_len = self.batch_len();
         same_length(self.batch_size * batch_len, output.len())?;
         if batch_len == 0 {
             return Ok(());
         }
-        for (batch, out) in output.chunks_mut(batch_len).enumerate() {
-            self.batch(kernel, batch, out)?;
+        let threads = maximum_thread_count(parallel);
+        if self.sequence_length != 1 {
+            return self.prefill_threaded(parallel, kernel, output, threads);
         }
-        Ok(())
+        let (n, h) = (self.num_heads, self.head_size);
+        let bn = self.batch_size * n;
+        if !self.flash_decoding {
+            return split_rows(parallel, output, (bn, h), threads, &|bh, out| {
+                self.decode(kernel, bh / n, bh % n, out);
+            });
+        }
+        let chunks = self.total_seqlen.div_ceil(self.kv_block_size);
+        let stride = PARTIAL_HEADER + h;
+        let mut partials = vec![0.0f32; bn * chunks * stride];
+        split_rows(parallel, &mut partials, (bn * chunks, stride), threads, &|task, partial| {
+            let bh = task / chunks;
+            self.decode_chunk(
+                kernel,
+                (bh / n, bh % n),
+                task % chunks * self.kv_block_size,
+                partial,
+            );
+        })?;
+        let partials = &partials;
+        split_rows(parallel, output, (bn, h), threads, &|bh, out| {
+            reduce_partials(
+                &partials[bh * chunks * stride..(bh + 1) * chunks * stride],
+                stride,
+                out,
+            );
+        })
+    }
+
+    /// The prefill's tasks split as `MlasFlashAttentionGQAThreaded` splits them.
+    fn prefill_threaded(
+        &self,
+        parallel: &dyn Parallel,
+        kernel: FloatKernel,
+        output: &mut [f32],
+        threads: usize,
+    ) -> Result<(), FuncError> {
+        let n = self.num_heads;
+        let shape = Shape {
+            bn: self.batch_size * n,
+            s: self.sequence_length,
+            n,
+            h: self.head_size,
+            q_block: self.q_block_size,
+        };
+        let q_chunks = shape.q_chunks();
+        let work: Vec<_> = shares(output, shape, threads)?
+            .into_iter()
+            .map(|mut share| {
+                move || -> Result<(), FuncError> {
+                    let mut scratch = self.scratch();
+                    for task in share.tasks.clone() {
+                        let (bh, q_idx) = (task / q_chunks, task % q_chunks * self.q_block_size);
+                        self.prefill_task(kernel, (bh / n, bh % n, q_idx), &mut scratch)?;
+                        if let Some((view, first)) = share.rows(bh, q_idx) {
+                            self.write_rows(q_idx, &scratch.rows, view, first);
+                        }
+                    }
+                    Ok(())
+                }
+            })
+            .collect();
+        try_simple_parallel(parallel, work)
+    }
+
+    /// The scratch of one thread of the prefill.
+    fn scratch(&self) -> Scratch {
+        let (br, bc, h) = (self.q_block_size, self.kv_block_size, self.head_size);
+        Scratch {
+            scores: vec![0.0; br * bc],
+            rows: RowState {
+                l: vec![0.0; br],
+                m: vec![MASKED; br],
+                temp_output: vec![0.0; br * h],
+                row: vec![0.0; bc],
+            },
+        }
     }
 
     /// The attention of batch `batch` into `output` of `(S, N, H)`, that batch's part of the whole output.
@@ -298,22 +451,18 @@ impl FlashAttentionGqa<'_> {
         batch: usize,
         output: &mut [f32],
     ) -> Result<(), FuncError> {
-        let (br, bc, h) = (self.q_block_size, self.kv_block_size, self.head_size);
-        let mut scratch = Scratch {
-            scores: vec![0.0; br * bc],
-            rows: RowState {
-                l: vec![0.0; br],
-                m: vec![MASKED; br],
-                temp_output: vec![0.0; br * h],
-                row: vec![0.0; bc],
-            },
-        };
-        let q_chunk_count = self.sequence_length.div_ceil(br);
-        for head in 0..self.num_heads {
+        let (br, h, n, s) =
+            (self.q_block_size, self.head_size, self.num_heads, self.sequence_length);
+        let mut scratch = self.scratch();
+        let q_chunk_count = s.div_ceil(br);
+        for head in 0..n {
+            let len = output.len();
+            let mut view = StridedMut::new(&mut output[head * h..], s, h, n * h)
+                .map_err(|_| FuncError::Length { expected: len, found: len })?;
             for chunk in 0..q_chunk_count {
                 let q_idx = chunk * br;
                 self.prefill_task(kernel, (batch, head, q_idx), &mut scratch)?;
-                self.write_rows(head, q_idx, &scratch.rows, output);
+                self.write_rows(q_idx, &scratch.rows, &mut view, q_idx);
             }
         }
         Ok(())
@@ -394,17 +543,22 @@ impl FlashAttentionGqa<'_> {
         Ok(())
     }
 
-    /// The rows of a task, each divided by its sum (zero for a row with no key), into the output of the batch at
-    /// `(q_idx.., head)`.
-    fn write_rows(&self, head: usize, q_idx: usize, scratch: &RowState, output: &mut [f32]) {
-        let (n, h) = (self.num_heads, self.head_size);
+    /// The rows of the task of queries `q_idx..`, each divided by its sum (zero for a row with no key), into the rows
+    /// of its head from `first` on.
+    fn write_rows(
+        &self,
+        q_idx: usize,
+        scratch: &RowState,
+        view: &mut StridedMut<'_, f32>,
+        first: usize,
+    ) {
+        let h = self.head_size;
         let rows = self.q_block_size.min(self.sequence_length - q_idx);
         for irow in 0..rows {
             let l = scratch.l[irow];
             let inv_l = if l > 0.0 { 1.0 / l } else { 0.0 };
-            let dest = ((q_idx + irow) * n + head) * h;
             let src = &scratch.temp_output[irow * h..(irow + 1) * h];
-            for (o, &t) in output[dest..dest + h].iter_mut().zip(src) {
+            for (o, &t) in view.row_mut(first + irow).iter_mut().zip(src) {
                 *o = t * inv_l;
             }
         }
@@ -450,34 +604,31 @@ impl FlashAttentionGqa<'_> {
     /// `MlasFlashDecodingGQAReduceThreaded` rescales the chunks to the largest maximum and divides by their sum.
     fn split_decode(&self, kernel: FloatKernel, batch: usize, head: usize, out: &mut [f32]) {
         let (t, bc) = (self.total_seqlen, self.kv_block_size);
-        let partials: Vec<(f32, f32, Vec<f32>)> = (0..t.div_ceil(bc))
-            .map(|chunk| self.decode_chunk(kernel, (batch, head), chunk * bc))
-            .collect();
-        let global_m = partials.iter().fold(MASKED, |m, &(chunk_m, _, _)| m.max(chunk_m));
-        out.fill(0.0);
-        if global_m == MASKED {
-            return;
+        let stride = PARTIAL_HEADER + self.head_size;
+        let mut partials = vec![0.0f32; t.div_ceil(bc) * stride];
+        for (chunk, partial) in partials.chunks_mut(stride).enumerate() {
+            self.decode_chunk(kernel, (batch, head), chunk * bc, partial);
         }
-        let mut global_l = 0.0f32;
-        for (chunk_m, chunk_l, chunk_output) in &partials {
-            if *chunk_l <= 0.0 {
-                continue;
-            }
-            let rescale = (chunk_m - global_m).exp();
-            global_l += rescale * chunk_l;
-            for (o, &x) in out.iter_mut().zip(chunk_output) {
-                *o += rescale * x;
-            }
-        }
-        let inv_l = if global_l > 0.0 { 1.0 / global_l } else { 0.0 };
-        for o in out.iter_mut() {
-            *o *= inv_l;
-        }
+        reduce_partials(&partials, stride, out);
     }
 
-    /// One task of `MlasFlashDecodingGQAThreaded`: the chunk of keys from `ir`, its `(m, l, output)`; a chunk the
-    /// masks cover whole is `(lowest, 0, zeros)`.
+    /// One task of `MlasFlashDecodingGQAThreaded`: the chunk of keys from `ir`, its `[m, l, output]` into `partial`;
+    /// a chunk the masks cover whole is `[lowest, 0, zeros]`.
     fn decode_chunk(
+        &self,
+        kernel: FloatKernel,
+        (batch, head): (usize, usize),
+        ir: usize,
+        partial: &mut [f32],
+    ) {
+        let (m, l, output) = self.chunk_partial(kernel, (batch, head), ir);
+        partial[0] = m;
+        partial[1] = l;
+        partial[PARTIAL_HEADER..].copy_from_slice(&output);
+    }
+
+    /// The `(m, l, output)` of the chunk of keys from `ir`.
+    fn chunk_partial(
         &self,
         kernel: FloatKernel,
         (batch, head): (usize, usize),

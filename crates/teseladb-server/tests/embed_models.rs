@@ -237,14 +237,13 @@ fn wordpiece_settings() -> TokenizerSettings<'static> {
     }
 }
 
-/// The shared graph model file of `name` written again with `max_tokens` in its descriptor: its tokenizer, graph and
-/// weights as the importer wrote them.
+/// The graph model file of `name` ([`graph_model::graph_file`]) written again with a descriptor that gives
+/// `max_tokens`, for the limits checked before the graph.
 #[cfg(target_os = "linux")]
 fn graph_file_with(name: &str, max_tokens: u32) -> Vec<u8> {
     let file = graph_model::graph_file(name);
-    let model = teseladb_embed::weights::model_file::ModelFile::parse(&file).expect("a model file");
-    let mut descriptor = model.descriptor().clone();
-    descriptor.max_tokens = max_tokens;
+    let model = teseladb_embed::weights::model_file::ModelFile::parse(&file).unwrap();
+    let descriptor = Descriptor { max_tokens, ..model.descriptor().clone() };
     let shapes: Vec<Vec<u64>> = model.tensors().iter().map(|t| t.shape().dims().to_vec()).collect();
     let tensors: Vec<TensorData<'_>> = model
         .tensors()
@@ -252,7 +251,7 @@ fn graph_file_with(name: &str, max_tokens: u32) -> Vec<u8> {
         .zip(&shapes)
         .map(|(t, shape)| TensorData { name: t.name(), dtype: t.dtype(), shape, bytes: t.bytes() })
         .collect();
-    write_model(&descriptor, model.graph(), &tensors).expect("written again")
+    write_model(&descriptor, model.graph(), &tensors).unwrap()
 }
 
 /// The SHA-256 of a model file: its closing digest, the one the catalog keeps.

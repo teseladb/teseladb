@@ -26,6 +26,7 @@ pub mod nn;
 pub mod quantization;
 pub mod reduction;
 pub mod rnn;
+pub(crate) mod spans;
 pub mod tensor;
 
 #[cfg(test)]

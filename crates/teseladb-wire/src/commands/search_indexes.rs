@@ -591,19 +591,63 @@ pub fn build_pending<B: Backend + ?Sized>(
         let mut held = None;
         for e in backend.search_indexes(coll.id)? {
             if lock(shared).search.served(&e.id).is_some_and(|s| s.version == e.version) {
+                // Built before a restart, or a report that failed: told again until Group 0 has it.
+                replaced(backend, shared, &coll, &e)?;
                 continue;
             }
             if !*held.get_or_insert_with(|| search_ops::holds_collection(backend, &coll)) {
                 break;
             }
             match search_ops::build_index(backend, shared, &coll, &e) {
-                Ok(()) => built += 1,
+                Ok(()) => {
+                    built += 1;
+                    replaced(backend, shared, &coll, &e)?;
+                }
                 Err(err) if err.code == UNKNOWN_ERROR => {}
                 Err(err) => return Err(err),
             }
         }
     }
     Ok(built)
+}
+
+/// After this node built a new definition of `e` over one it replaces, tells Group 0, with the nodes that serve the
+/// index; once each of them told it, the index is `Ready` and the models only the definition before pinned are let go
+/// (026 FR-033, `contracts/model-catalog.md`, «Modelo que fija un índice»). A first definition replaces nothing, one
+/// already `Ready` needs no report, and this node tells each version once.
+fn replaced<B: Backend + ?Sized>(
+    backend: &mut B,
+    shared: &Shared,
+    coll: &CollectionEntry,
+    e: &SearchIndexEntry,
+) -> Result<(), CommandError> {
+    if e.version == 0
+        || e.status == SearchIndexStatus::Ready
+        || lock(shared).search.reported(&e.id, e.version)
+    {
+        return Ok(());
+    }
+    // A change that came during the build is not built yet: it is told when it is.
+    let now = backend.search_indexes(coll.id)?.into_iter().find(|n| n.id == e.id);
+    if now.is_none_or(|n| n.version != e.version) {
+        return Ok(());
+    }
+    let (start, end) = super::query::documents_of(coll);
+    let spans = super::partition_spans(backend, &start, &end).unwrap_or_else(|| vec![(start, end)]);
+    let mut serving = std::collections::BTreeSet::new();
+    for (start, end) in &spans {
+        serving.extend(backend.data_nodes_in(start, end));
+    }
+    let built = IndexCommand::SearchBuilt {
+        collection: coll.id,
+        name: e.name.clone(),
+        version: e.version,
+        node: backend.node(),
+        serving: serving.into_iter().collect(),
+    };
+    backend.index_write(built)?;
+    lock(shared).search.note_reported(e.id, e.version);
+    Ok(())
 }
 
 /// The status name `$listSearchIndexes` shows.
@@ -674,9 +718,15 @@ pub fn described(
             None => (status_name(e.status), queryable(e), Vec::new()),
         },
     };
+    // Every index carries its type after its name, as the reference lists it.
+    let kind = match e.kind {
+        SearchIndexKind::Search => SEARCH,
+        SearchIndexKind::VectorSearch => VECTOR_SEARCH,
+    };
     let d = Document::new()
         .with(ID, hex_id(&e.id))
         .with(NAME, e.name.clone())
+        .with(TYPE, kind)
         .with("status", status)
         .with("queryable", queryable)
         .with("latestDefinitionVersion", version)
@@ -885,6 +935,7 @@ mod tests {
             version: 0,
             defined_ms: e.defined_ms,
             definition: completed.clone(),
+            pins: Vec::new(),
             failure: None,
         };
         let d = described(&e, 1, None, Some(&building), None).expect("described");
@@ -904,12 +955,17 @@ mod tests {
         let want = Document::new()
             .with("id", "070707070707070707070707")
             .with("name", "default")
+            .with("type", SEARCH)
             .with("status", "BUILDING")
             .with("queryable", false)
             .with("latestDefinitionVersion", version)
             .with("latestDefinition", definition)
             .with("statusDetail", Value::Array(vec![Value::Document(detail)]));
         assert_eq!(d, want);
+        // Every index carries its type, as the reference lists it: `vectorSearch` for a vector one.
+        let vector = SearchIndexEntry { kind: SearchIndexKind::VectorSearch, ..e.clone() };
+        let listed = described(&vector, 1, None, None, None).expect("described");
+        assert_eq!(listed.get("type"), Some(&Value::from(VECTOR_SEARCH)));
         // Before the builder takes it, the catalog's `PENDING` with no `statusDetail`.
         let pending = described(&e, 1, None, None, None).expect("described");
         assert_eq!(pending.get("status"), Some(&Value::from("PENDING")));

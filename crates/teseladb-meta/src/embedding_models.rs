@@ -632,6 +632,15 @@ impl EmbeddingModels {
         }
     }
 
+    /// Search index `index` pins only the models of `keep`: the pins of a definition it replaced go (026 FR-033).
+    pub fn retain_pins(&mut self, index: IndexId, keep: &[ModelKey]) {
+        for (key, e) in &mut self.models {
+            if !keep.contains(key) {
+                e.pinned_by.remove(&index);
+            }
+        }
+    }
+
     /// The models of the providers of `tenant` become `names` (none: the tenant has none): a name of the prefix
     /// `teseladb/` or of a cluster model is refused. Another tenant's providers may have the same names: a name is
     /// unique among the cluster's models and the providers of one tenant (`data-model.md` §1), each tenant's

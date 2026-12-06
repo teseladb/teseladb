@@ -11,8 +11,11 @@
 
 use std::cmp::Ordering;
 
+use teseladb_infer::exec::parallel::{
+    degree_of_parallelism, partition_work, try_simple_parallel_for,
+};
 use teseladb_infer::exec::{
-    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
+    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, Element, Tensor};
 
@@ -67,29 +70,56 @@ struct TopK {
     largest: bool,
 }
 
-/// The `k` best of each run of `x` along the axis, `values` and `indices` laid out as the output.
-fn top_k<E: Ranked>(
+/// The elements of work above which the original gives TopK one more thread (`top_k.cc:173`).
+const ELEMENTS_PER_THREAD: usize = 128 * 1024;
+
+/// The `k` best of each run of `x` along the axis, `values` and `indices` laid out as the output: the rows before the
+/// axis shared among `min(threads, rows, ⌊size · k / 131072⌋)` threads with `PartitionWork`, at least one, run with
+/// `TrySimpleParallelFor` (`top_k.cc:167-174,318-326`), each thread writing its rows.
+fn top_k<E: Ranked + Send + Sync>(
+    parallel: &dyn Parallel,
     x: &[E],
-    dims: &[usize],
-    axis: usize,
-    k: usize,
-    largest: bool,
+    (dims, axis): (&[usize], usize),
+    (k, largest): (usize, bool),
     values: &mut [E],
     indices: &mut [i64],
 ) -> Result<(), KernelError> {
-    let (rows, n, inner) = (
-        dims[..axis].iter().product::<usize>(),
-        dims[axis],
-        dims[axis + 1..].iter().product::<usize>(),
-    );
+    let rows = dims[..axis].iter().product::<usize>();
+    let threads_needed = x.len() * k / ELEMENTS_PER_THREAD;
+    let num_threads = threads_needed.min(degree_of_parallelism(parallel).min(rows)).max(1);
+    let row_len = values.len() / rows.max(1);
+    let (mut values, mut indices) = (values, indices);
+    let mut shares = Vec::with_capacity(num_threads);
+    for batch in 0..num_threads {
+        let work = partition_work(batch, num_threads, rows);
+        let (v, v_rest) = std::mem::take(&mut values).split_at_mut(work.len() * row_len);
+        let (i, i_rest) = std::mem::take(&mut indices).split_at_mut(work.len() * row_len);
+        (values, indices) = (v_rest, i_rest);
+        shares.push((work, v, i));
+    }
+    try_simple_parallel_for(parallel, shares, &|_, (work, v, i)| {
+        top_k_rows(x, (dims, axis), work, (k, largest), v, i)
+    })
+}
+
+/// [`top_k`] of the rows `work`, into their part of the outputs.
+fn top_k_rows<E: Ranked>(
+    x: &[E],
+    (dims, axis): (&[usize], usize),
+    work: std::ops::Range<usize>,
+    (k, largest): (usize, bool),
+    values: &mut [E],
+    indices: &mut [i64],
+) -> Result<(), KernelError> {
+    let (n, inner) = (dims[axis], dims[axis + 1..].iter().product::<usize>());
     let better = |a: E, b: E| {
         if largest { E::rank(a, b) == Ordering::Greater } else { E::rank(a, b) == Ordering::Less }
     };
     let mut order: Vec<usize> = Vec::with_capacity(n);
-    for r in 0..rows {
+    for (local, r) in work.enumerate() {
         for j in 0..inner {
             let at = |l: usize| x[(r * n + l) * inner + j];
-            let out = |l: usize| (r * k + l) * inner + j;
+            let out = |l: usize| (local * k + l) * inner + j;
             if k == 1 {
                 let mut best = 0;
                 for l in 1..n {
@@ -137,7 +167,7 @@ impl TopK {
         Ok(k)
     }
 
-    fn run<E: Ranked>(
+    fn run<E: Ranked + Send + Sync>(
         &self,
         ctx: &mut KernelContext<'_>,
         x: &Tensor<'_>,
@@ -159,7 +189,8 @@ impl TopK {
         let mut values = vec![E::default(); count];
         let mut indices = vec![0i64; count];
         if count > 0 {
-            top_k(x.as_slice::<E>()?, dims, axis, k, self.largest, &mut values, &mut indices)?;
+            let (x, parallel) = (x.as_slice::<E>()?, ctx.parallel());
+            top_k(parallel, x, (dims, axis), (k, self.largest), &mut values, &mut indices)?;
         }
         ctx.required_output(0, shape)?.as_mut_slice::<E>()?.copy_from_slice(&values);
         ctx.required_output(1, shape)?.as_mut_slice::<i64>()?.copy_from_slice(&indices);

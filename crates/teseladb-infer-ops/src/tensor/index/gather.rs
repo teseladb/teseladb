@@ -14,8 +14,11 @@
 //! dimension of its indices, the slice of the data those coordinates name, past the first `batch_dims` dimensions that
 //! the data and the indices share.
 
+use teseladb_infer::exec::parallel::{
+    TensorOpCost, try_batch_parallel_for, try_parallel_for, try_parallel_for_result,
+};
 use teseladb_infer::exec::{
-    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
+    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, Element, Tensor};
 
@@ -25,23 +28,26 @@ const GATHER_RANGES: &[Range] = &[(1, Some(10)), (11, Some(12)), (13, None)];
 const GATHER_ELEMENTS_RANGES: &[Range] = &[(11, Some(12)), (13, None)];
 const GATHER_ND_RANGES: &[Range] = &[(11, Some(11)), (12, Some(12)), (13, None)];
 
-/// Copies, for each of the `outer` blocks of `src`, the `inner`-long runs that `picks` name into `dst`.
-fn gather_runs<E: Element>(
+/// Copies, for each of the `outer` blocks of `src`, the `inner`-long runs that `picks` name into `dst`: the runs of
+/// every block go to `TryParallelFor` at the bytes of a run as its cycles (`gather.cc:78-103`).
+fn gather_runs<E: Element + Send + Sync>(
+    parallel: &dyn Parallel,
     src: &[E],
     dst: &mut [E],
     picks: &[usize],
-    axis_dim: usize,
-    inner: usize,
+    (axis_dim, inner): (usize, usize),
 ) {
-    if inner == 0 {
+    if inner == 0 || picks.is_empty() {
         return;
     }
-    for (o, block) in dst.chunks_mut(picks.len() * inner).enumerate() {
-        for (run, &pick) in block.chunks_mut(inner).zip(picks) {
-            let at = (o * axis_dim + pick) * inner;
+    let n = picks.len();
+    let cost = TensorOpCost::cycles((inner * std::mem::size_of::<E>()) as f64);
+    try_parallel_for(parallel, dst, inner, &cost, |runs, out| {
+        for (index, run) in runs.zip(out.chunks_mut(inner)) {
+            let at = ((index / n) * axis_dim + picks[index % n]) * inner;
             run.copy_from_slice(&src[at..at + inner]);
         }
-    }
+    });
 }
 
 /// The kernel of Gather: its attribute `axis`.
@@ -76,12 +82,14 @@ impl OpKernel for Gather {
             .copied()
             .collect();
         let inner: usize = dims[axis + 1..].iter().product();
+        let parallel = ctx.parallel();
         let output = ctx.required_output(0, shape_of(&out_dims)?)?;
         if output.is_empty() {
             return Ok(());
         }
         with_element!(data.dtype(), E => {
-            gather_runs::<E>(data.as_slice::<E>()?, output.as_mut_slice::<E>()?, &picks, dims[axis], inner);
+            let (src, dst) = (data.as_slice::<E>()?, output.as_mut_slice::<E>()?);
+            gather_runs::<E>(parallel, src, dst, &picks, (dims[axis], inner));
             Ok(())
         })
     }
@@ -157,6 +165,7 @@ impl OpKernel for GatherElements {
         let axis = handle_negative_axis(self.axis, dims.len())?;
         let index_dims = indices.shape().dims();
         validate_gather_elements(dims, index_dims, axis)?;
+        let parallel = ctx.parallel();
         let output = ctx.required_output(0, *indices.shape())?;
         if output.is_empty() {
             return Ok(());
@@ -176,11 +185,17 @@ impl OpKernel for GatherElements {
                 Ok(base + i as usize * data_strides[axis])
             })
             .collect::<Result<_, _>>()?;
+        // `gather_elements.cc:111-131`: the rows of the last dimension of the indices go to `TryBatchParallelFor`
+        // with one batch per thread.
+        let row = index_dims.last().copied().unwrap_or(1);
         with_element!(data.dtype(), E => {
             let src = data.as_slice::<E>()?;
-            for (y, &at) in output.as_mut_slice::<E>()?.iter_mut().zip(&places) {
-                *y = src[at];
-            }
+            try_batch_parallel_for(parallel, output.as_mut_slice::<E>()?, row, 0, |_, rows, out| {
+                let places = &places[rows.start * row..rows.end * row];
+                for (y, &at) in out.iter_mut().zip(places) {
+                    *y = src[at];
+                }
+            });
             Ok(())
         })
     }
@@ -197,6 +212,7 @@ struct GatherNd {
 
 /// The original's `GatherNDBase::PrepareForCompute`: the offset into the data of each slice the indices name.
 fn slice_offsets(
+    parallel: &dyn Parallel,
     dims: &[usize],
     indices: &Tensor<'_>,
     batch_dims: usize,
@@ -220,22 +236,25 @@ fn slice_offsets(
     let sizes: Vec<usize> =
         (0..slice_rank).map(|i| dims[batch_dims + i + 1..].iter().product()).collect();
     let values = indices_of(indices)?;
-    (0..num_slices)
-        .map(|slice| {
-            let coordinates = &values[slice * slice_rank..(slice + 1) * slice_rank];
-            let mut offset = (slice / per_batch) * batch_stride;
-            for (d, &index) in coordinates.iter().enumerate() {
-                let limit = dims[batch_dims + d] as i64;
-                if index < -limit || index >= limit {
-                    return Err(KernelError::Invalid(format!(
-                        "invalid index found, index = {index}"
-                    )));
-                }
-                offset += (if index < 0 { index + limit } else { index }) as usize * sizes[d];
+    let offset_of = |slice: usize| {
+        let coordinates = &values[slice * slice_rank..(slice + 1) * slice_rank];
+        let mut offset = (slice / per_batch) * batch_stride;
+        for (d, &index) in coordinates.iter().enumerate() {
+            let limit = dims[batch_dims + d] as i64;
+            if index < -limit || index >= limit {
+                return Err(KernelError::Invalid(format!("invalid index found, index = {index}")));
             }
-            Ok(offset)
-        })
-        .collect()
+            offset += (if index < 0 { index + limit } else { index }) as usize * sizes[d];
+        }
+        Ok(offset)
+    };
+    // `gather_nd.cc:97-127`: the offsets go to `TryParallelFor` at the coordinates of a slice as its cycles.
+    let mut offsets = vec![0usize; num_slices];
+    let cost = TensorOpCost::cycles(slice_rank as f64);
+    try_parallel_for_result(parallel, &mut offsets, 1, &cost, |slices, out| {
+        slices.zip(out.iter_mut()).try_for_each(|(slice, o)| offset_of(slice).map(|at| *o = at))
+    })?;
+    Ok(offsets)
 }
 
 impl OpKernel for GatherNd {
@@ -255,17 +274,22 @@ impl OpKernel for GatherNd {
         }
         let out_dims: Vec<usize> =
             index_dims[..index_dims.len() - 1].iter().chain(&dims[last..]).copied().collect();
+        let parallel = ctx.parallel();
         let output = ctx.required_output(0, shape_of(&out_dims)?)?;
         if output.is_empty() {
             return Ok(());
         }
-        let offsets = slice_offsets(dims, indices, self.batch_dims)?;
+        let offsets = slice_offsets(parallel, dims, indices, self.batch_dims)?;
         let slice: usize = dims[last..].iter().product();
         with_element!(data.dtype(), E => {
             let src = data.as_slice::<E>()?;
-            for (run, &at) in output.as_mut_slice::<E>()?.chunks_mut(slice).zip(&offsets) {
-                run.copy_from_slice(&src[at..at + slice]);
-            }
+            // `gather_nd.cc:198-211`: the slices go to `TryParallelFor` at their bytes as cycles.
+            let cost = TensorOpCost::cycles((slice * std::mem::size_of::<E>()) as f64);
+            try_parallel_for(parallel, output.as_mut_slice::<E>()?, slice, &cost, |slices, out| {
+                for (run, &at) in out.chunks_mut(slice).zip(&offsets[slices]) {
+                    run.copy_from_slice(&src[at..at + slice]);
+                }
+            });
             Ok(())
         })
     }

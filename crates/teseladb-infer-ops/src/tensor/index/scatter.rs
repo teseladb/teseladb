@@ -13,14 +13,16 @@
 //! TensorScatter writes its update into a cache along `axis` from the position of `write_indices` for each batch,
 //! from position zero without them, wrapping around in `circular` mode.
 
+use teseladb_infer::exec::parallel::{TensorOpCost, blocks, degree_of_parallelism};
 use teseladb_infer::exec::{
-    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
+    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, Element, Tensor};
 
 use super::{
     INDEX_TYPES, Range, T, TIND, def, handle_negative_axis, indices_of, layout_copy, shape_text,
 };
+use crate::spans::{run_spans, unit_spans};
 
 const SCATTER_RANGES: &[Range] = &[(9, Some(10))];
 const SCATTER_ELEMENTS_RANGES: &[Range] =
@@ -156,13 +158,48 @@ fn apply_slices<E: Combine>(
     reduction: Reduction,
 ) -> Result<(), KernelError> {
     for (&at, slice) in places.iter().zip(updates.chunks(run.max(1))) {
-        for (y, &u) in out[at..at + run].iter_mut().zip(slice) {
-            *y = y
-                .combine(u, reduction)
-                .ok_or_else(|| refused(E::DATA_TYPE, "ScatterND", reduction))?;
-        }
+        combine_slice(&mut out[at..at + run], slice, reduction)?;
     }
     Ok(())
+}
+
+/// One slice of ScatterND combined into its place.
+fn combine_slice<E: Combine>(
+    out: &mut [E],
+    slice: &[E],
+    reduction: Reduction,
+) -> Result<(), KernelError> {
+    for (y, &u) in out.iter_mut().zip(slice) {
+        *y =
+            y.combine(u, reduction).ok_or_else(|| refused(E::DATA_TYPE, "ScatterND", reduction))?;
+    }
+    Ok(())
+}
+
+/// [`apply_slices`] with the slices split over the job's threads as the original's `TryParallelFor` at the elements
+/// of a slice as its cycles (`scatter_nd.cc:346-352`), each block writing its slices in place, cut out of `out` in
+/// the order of their places. Slices that share an element race in the original, whose result then depends on the
+/// order the threads reach them; here they run in the order of the updates on the calling thread.
+fn apply_slices_threaded<E: Combine + Send + Sync>(
+    parallel: &dyn Parallel,
+    out: &mut [E],
+    updates: &[E],
+    places: &[usize],
+    run: usize,
+    reduction: Reduction,
+) -> Result<(), KernelError> {
+    let ranges =
+        blocks(places.len(), &TensorOpCost::cycles(run as f64), degree_of_parallelism(parallel));
+    let mut order: Vec<usize> = (0..places.len()).collect();
+    order.sort_unstable_by_key(|&i| places[i]);
+    let disjoint = order.windows(2).all(|w| places[w[0]] + run <= places[w[1]]);
+    if ranges.len() <= 1 || run == 0 || !disjoint {
+        return apply_slices(out, updates, places, run, reduction);
+    }
+    let spans = unit_spans(&ranges, run, |i| places[i]);
+    run_spans(parallel, out, spans, ranges.len(), &|i, slice| {
+        combine_slice(slice, &updates[i * run..(i + 1) * run], reduction)
+    })
 }
 
 /// The kernel of Scatter and ScatterElements: its attributes `axis` and `reduction`.
@@ -339,9 +376,11 @@ impl OpKernel for ScatterNd {
                 })
             })
             .collect::<Result<_, _>>()?;
+        let parallel = ctx.parallel();
         let output = ctx.required_output(0, *data.shape())?;
         layout_copy(data, output)?;
-        with_element!(data.dtype(), E => apply_slices::<E>(
+        with_element!(data.dtype(), E => apply_slices_threaded::<E>(
+            parallel,
             output.as_mut_slice::<E>()?,
             updates.as_slice::<E>()?,
             &places,

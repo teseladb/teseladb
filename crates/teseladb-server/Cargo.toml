@@ -82,6 +82,17 @@ name = "embed_redefine"
 harness = false
 
 [[test]]
+name = "rest_embeddings"
+harness = false
+
+[[test]]
+name = "embed_views"
+harness = false
+
+[[test]]
+name = "embed_read_your_writes"
+harness = false
+[[test]]
 name = "embed_large_document"
 harness = false
 
@@ -104,6 +115,10 @@ harness = false
 
 [[test]]
 name = "inference_pool"
+harness = false
+
+[[test]]
+name = "embed_rerank_node"
 harness = false
 
 [[test]]
@@ -353,8 +368,8 @@ teseladb-embed = { path = "../teseladb-embed" }
 # The default model's file, which the binary carries as a built-in model (026 FR-013).
 teseladb-embed-default = { path = "../teseladb-embed-default" }
 # The graph executor of level 2: the node prepares each `graph` model for its CPU with the kernels of the binary
-# (026 FR-121), and the importer of `teseladb admin model import` (026 FR-089) reads the graph format's external
-# files and runs the self-test with them.
+# (026 FR-121), and the importer of `teseladb admin model import` (026 FR-089) reads the graph format's external files
+# and runs the kernels of the import's self-test.
 teseladb-infer = { path = "../teseladb-infer" }
 teseladb-infer-ops = { path = "../teseladb-infer-ops" }
 # The size of the second-level cache from the identification words of the CPU and the text of sysfs (026 FR-009).

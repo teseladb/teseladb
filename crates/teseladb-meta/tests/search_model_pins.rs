@@ -17,7 +17,7 @@ use teseladb_meta::group0::{
     Group0Error, Group0Result, Group0Sm, SNAPSHOT_VERSION,
     SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS,
 };
-use teseladb_meta::indexes::{IndexCommand, SearchIndexKind, SearchModelPin};
+use teseladb_meta::indexes::{IndexCommand, SearchIndexKind, SearchIndexStatus, SearchModelPin};
 use teseladb_meta::node_versions::{FORMAT, all_read_entry, key as node_key};
 use teseladb_multiraft::StateMachine;
 use teseladb_types::NodeId;
@@ -148,6 +148,15 @@ fn update_with(collection: u32, models: Vec<SearchModelPin>) -> Group0Command {
     })
 }
 
+/// The new definition of the index built: it replaces the one before.
+fn ready(collection: u32) -> Group0Command {
+    Group0Command::Indexes(IndexCommand::SetSearchStatus {
+        collection,
+        name: "vec".into(),
+        status: SearchIndexStatus::Ready,
+    })
+}
+
 fn stored(sm: &Group0Sm, c: u32) -> Vec<SearchModelPin> {
     sm.indexes.search[&(c, "vec".to_owned())].models.clone()
 }
@@ -247,7 +256,8 @@ fn one_model_it_cannot_pin_refuses_the_whole_index() {
     assert!(pins(&sm, SECOND).is_empty());
 }
 
-/// A change pins the new set and lets go of the models it no longer uses; a model it keeps stays pinned.
+/// A change pins the new set and, once the new definition is built, lets go of the models it no longer uses; a model
+/// it keeps stays pinned.
 #[test]
 fn a_change_keeps_the_models_it_still_uses_and_lets_the_others_go() {
     let (mut sm, c) = cluster(SNAPSHOT_VERSION);
@@ -256,6 +266,12 @@ fn a_change_keeps_the_models_it_still_uses_and_lets_the_others_go() {
         Group0Result::Ok
     );
     assert_eq!(sm.apply_command(9, &update_with(c, vec![pin(SECOND)])), Group0Result::Ok);
+    assert_eq!(
+        pins(&sm, FIRST).len(),
+        1,
+        "the definition before answers until the new one is built"
+    );
+    assert_eq!(sm.apply_command(9, &ready(c)), Group0Result::Ok);
     assert!(pins(&sm, FIRST).is_empty(), "no field uses it any more");
     assert_eq!(pins(&sm, SECOND).len(), 1);
     assert_eq!(stored(&sm, c), vec![pin(SECOND)]);
@@ -267,6 +283,71 @@ fn a_change_keeps_the_models_it_still_uses_and_lets_the_others_go() {
     let drop = IndexCommand::DropSearch { collection: c, name: "vec".into() };
     assert_eq!(sm.apply_command(11, &Group0Command::Indexes(drop)), Group0Result::Ok);
     assert!(pins(&sm, FIRST).is_empty() && pins(&sm, SECOND).is_empty(), "a drop lets both go");
+}
+
+/// Node `node` built version `version` of the index, with the nodes that serve it.
+fn built(collection: u32, version: u32, node: u64, serving: &[u64]) -> Group0Command {
+    Group0Command::Indexes(IndexCommand::SearchBuilt {
+        collection,
+        name: "vec".into(),
+        version,
+        node,
+        serving: serving.to_vec(),
+    })
+}
+
+/// 026 T095 (FR-033, `contracts/model-catalog.md`, «Modelo que fija un índice»): the pins of the definition before go
+/// only once every node that serves the index reported the new definition built; a node removed holds nothing back,
+/// and the reports travel in the snapshot.
+#[test]
+fn the_pins_before_go_once_every_node_that_serves_the_index_built_the_new_definition() {
+    let (mut sm, c) = cluster(SNAPSHOT_VERSION);
+    for (at, name) in [(20, b"n2".to_vec()), (21, b"n3".to_vec())] {
+        let add = Group0Command::AddNode {
+            node: NodeAddrs {
+                peer_addr: [b"p-".as_slice(), &name].concat(),
+                http_addr: [b"h-".as_slice(), &name].concat(),
+                native_addr: [b"c-".as_slice(), &name].concat(),
+                name,
+                cores: 2,
+            },
+            cert_fingerprint: [at as u8; 32],
+        };
+        assert!(matches!(sm.apply_command(at, &add), Group0Result::Node(_)));
+    }
+    let report = built(3, 1, 2, &[1, 2, 3]);
+    assert_eq!(Group0Command::decode(&report.encode()), Ok(report));
+    assert_eq!(sm.apply_command(22, &create(c, Some(pin(FIRST)))), Group0Result::Ok);
+    assert_eq!(sm.apply_command(23, &update(c, Some(pin(SECOND)))), Group0Result::Ok);
+    // A report of the definition before changes nothing.
+    assert_eq!(sm.apply_command(24, &built(c, 0, 1, &[1, 2, 3])), Group0Result::Ok);
+    assert!(sm.indexes.builds_of(c, "vec").is_none());
+    // Two of the three nodes built it: the model before stays pinned.
+    assert_eq!(sm.apply_command(25, &built(c, 1, 1, &[1, 2, 3])), Group0Result::Ok);
+    assert_eq!(sm.apply_command(26, &built(c, 1, 2, &[1, 2, 3])), Group0Result::Ok);
+    assert_eq!(pins(&sm, FIRST).len(), 1, "the third node still serves the definition before");
+    assert_eq!(sm.indexes.search[&(c, "vec".to_owned())].status, SearchIndexStatus::Pending);
+    let mut copy = Group0Sm::default();
+    copy.restore(&sm.snapshot()).expect("restores");
+    assert_eq!(copy.indexes, sm.indexes, "the reports travel in the snapshot");
+    // The third one too: `Ready`, and the model before goes.
+    assert_eq!(sm.apply_command(27, &built(c, 1, 3, &[1, 2, 3])), Group0Result::Ok);
+    assert!(pins(&sm, FIRST).is_empty());
+    assert_eq!(pins(&sm, SECOND).len(), 1);
+    assert_eq!(sm.indexes.search[&(c, "vec".to_owned())].status, SearchIndexStatus::Ready);
+    assert!(sm.indexes.builds_of(c, "vec").is_none());
+
+    // A node removed before it reported holds nothing back.
+    assert_eq!(sm.apply_command(28, &update(c, Some(pin(FIRST)))), Group0Result::Ok);
+    assert_eq!(sm.apply_command(29, &built(c, 2, 1, &[1, 3])), Group0Result::Ok);
+    assert_eq!(pins(&sm, SECOND).len(), 1);
+    let remove = Group0Command::SetNodeState {
+        node: NodeId(3),
+        state: teseladb_meta::command::NodeState::Removed,
+    };
+    assert_eq!(sm.apply_command(30, &remove), Group0Result::Ok);
+    assert!(pins(&sm, SECOND).is_empty(), "the only node left that serves it built it");
+    assert_eq!(pins(&sm, FIRST).len(), 1);
 }
 
 #[test]
@@ -300,8 +381,14 @@ fn an_index_is_not_created_with_a_model_it_cannot_pin() {
 fn changing_or_dropping_the_index_lets_its_pin_go() {
     let (mut sm, c) = cluster(SNAPSHOT_VERSION);
     assert_eq!(sm.apply_command(8, &create(c, Some(pin(FIRST)))), Group0Result::Ok);
-    // A change to another model moves the pin.
+    // A change to another model pins it, and lets the model before go once the new definition is built (FR-033):
+    // until then the model before cannot retire.
     assert_eq!(sm.apply_command(9, &update(c, Some(pin(SECOND)))), Group0Result::Ok);
+    assert_eq!(pins(&sm, FIRST).len(), 1);
+    let retire =
+        Group0Command::SetEmbeddingModelState { model: key(FIRST), change: StateChange::Retiring };
+    assert_eq!(sm.apply_command(9, &retire), refused(ModelError::InUse));
+    assert_eq!(sm.apply_command(9, &ready(c)), Group0Result::Ok);
     assert!(pins(&sm, FIRST).is_empty());
     assert_eq!(pins(&sm, SECOND).len(), 1);
     assert_eq!(stored(&sm, c), vec![pin(SECOND)]);
@@ -310,8 +397,10 @@ fn changing_or_dropping_the_index_lets_its_pin_go() {
     assert_eq!(sm.apply_command(10, &update(c, Some(bad))), refused(ModelError::ShaMismatch));
     assert_eq!(pins(&sm, SECOND).len(), 1);
     assert_eq!(sm.indexes.search[&(c, "vec".to_owned())].definition, vec![3]);
-    // A change to a definition without a model lets it go.
+    // A change to a definition without a model lets it go once built.
     assert_eq!(sm.apply_command(11, &update(c, None)), Group0Result::Ok);
+    assert_eq!(pins(&sm, SECOND).len(), 1);
+    assert_eq!(sm.apply_command(11, &ready(c)), Group0Result::Ok);
     assert!(pins(&sm, SECOND).is_empty());
     assert!(stored(&sm, c).is_empty());
     // Dropping the index lets its pin go.

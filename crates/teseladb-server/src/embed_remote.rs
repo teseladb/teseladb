@@ -41,6 +41,8 @@ const SERVE_WAIT: Duration = Duration::from_secs(30);
 const FALLBACK_DIMS: u32 = 4096;
 /// The reason of a text a sparse model embeds, which gives no dense vector.
 const SPARSE: &str = "a sparse model gives no dense vector";
+/// The reason of a text a cross encoder scored: it gives a score, not a vector.
+const SCORE: &str = "a cross encoder gives no dense vector";
 
 /// How the texts of a batch go: the indexes of each request, and those of the texts embedded on the leader.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -322,6 +324,7 @@ fn response(req: u64, outcome: Result<Vec<TextOutput>, String>) -> InferResponse
             result: match o.result {
                 Ok(Embedding::Dense(v)) => Ok(v),
                 Ok(Embedding::Sparse(_)) => Err(SPARSE.to_owned()),
+                Ok(Embedding::Score(_)) => Err(SCORE.to_owned()),
                 Err(why) => Err(why),
             },
         })

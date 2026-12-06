@@ -60,6 +60,9 @@ struct WireEnv<'a, B: Backend + ?Sized> {
     searched: RefCell<Vec<Planned>>,
     /// The node's temporary store and the memory of a stage (010 FR-010, D-105).
     spill: super::Spill,
+    /// The rerank models checked against the tenant's catalog in this run (026 FR-086), each with the provider that
+    /// scores with it: the catalog is read once per model, not once per batch.
+    reranked: RefCell<Vec<(String, Option<String>)>>,
 }
 
 /// A search stage's query run while the pipeline was planned: the stage, its specification, the
@@ -471,6 +474,47 @@ impl<B: Backend + ?Sized> Env for WireEnv<'_, B> {
         self.allow_disk_use
     }
 
+    fn rerank(
+        &self,
+        ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
+    ) -> Result<Vec<f64>, MqlError> {
+        let mut backend = self.backend.borrow_mut();
+        let tenant = backend.tenant();
+        let known =
+            self.reranked.borrow().iter().find(|(m, _)| m == ask.model).map(|(_, p)| p.clone());
+        let provider = match known {
+            Some(provider) => provider,
+            None => {
+                let catalog = backend.embed_catalog(tenant).map_err(to_mql)?;
+                super::rerank::check_model(&catalog, ask.model).map_err(to_mql)?;
+                let privileges = backend.privileges();
+                super::rerank::check_embed(&catalog, ask.model, privileges.as_deref(), self.db)
+                    .map_err(to_mql)?;
+                let provider = backend.rerank_provider(tenant, ask.model);
+                self.reranked.borrow_mut().push((ask.model.to_owned(), provider.clone()));
+                provider
+            }
+        };
+        // The node's clock: a logic crate reads none of its own.
+        let began = backend.now_micros();
+        let scores = backend.rerank(tenant, ask).map_err(to_mql)?;
+        // Each batch sent to a provider leaves its line, with the model, the provider and the number of texts (FR-078).
+        if let Some(provider) = provider {
+            use teseladb_auth::audit_param::{ModelUseSource, embedding_model_use};
+            let line = embedding_model_use(
+                ModelUseSource::RerankStage,
+                ask.model,
+                Some(&provider),
+                ask.texts.len(),
+            );
+            backend.audit_event(teseladb_auth::audit::AuditType::EmbeddingModelUse, line);
+        }
+        let micros = backend.now_micros().saturating_sub(began);
+        teseladb_stages::record(teseladb_stages::Stage::Rerank, micros.saturating_mul(1_000));
+        super::rerank::note(ask.model, ask.texts.len(), std::time::Duration::from_micros(micros));
+        Ok(scores)
+    }
+
     fn stage_memory_limit(&self) -> usize {
         self.spill.stage_limit()
     }
@@ -812,6 +856,7 @@ fn read_through_on<B: Backend + ?Sized>(
         allow_disk_use,
         node: shared.map(|sh| (sh, base.clone())),
         searched: RefCell::new(Vec::new()),
+        reranked: RefCell::new(Vec::new()),
         spill,
     };
     let sbe = pipeline.runs_in_sbe();
@@ -840,6 +885,7 @@ pub(crate) fn run_stages<B: Backend + ?Sized>(
         allow_disk_use: true,
         node: None,
         searched: RefCell::new(Vec::new()),
+        reranked: RefCell::new(Vec::new()),
         spill: super::Spill::default(),
     };
     pipeline.run(docs, &env).map_err(from_mql)
@@ -1002,7 +1048,17 @@ fn check_write_stage_concern(cmd: &Document, stages: &[RawValue<'_>]) -> Result<
 
 /// `aggregate`.
 pub fn aggregate<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, CommandError> {
-    aggregate_from(ctx, false)
+    // `readAt` of the search stages is the node's, not the stages' parsers' (026 FR-043).
+    let Some(stripped) = super::search_read_at::strip(ctx.cmd)? else {
+        return aggregate_from(ctx, false);
+    };
+    let mut inner =
+        Ctx { backend: &mut *ctx.backend, shared: ctx.shared, db: ctx.db, cmd: &stripped.cmd };
+    if !stripped.indexed.is_empty() {
+        super::search_read_at::check(inner.cmd)?;
+        super::search_read_at::read_at_indexed(&mut inner, &stripped.indexed);
+    }
+    aggregate_from(&mut inner, false)
 }
 
 /// [`aggregate`]; with `find`, the command is a `find` run as a pipeline, whose `$match` may hold
@@ -1151,6 +1207,7 @@ pub(crate) fn aggregate_from<B: Backend + ?Sized>(
         allow_disk_use: a.allow_disk_use,
         node: Some((ctx.shared, ns.clone())),
         searched: RefCell::new(Vec::new()),
+        reranked: RefCell::new(Vec::new()),
         spill: super::lock(ctx.shared).spill.clone(),
     };
     let executor = |mut err: CommandError| {

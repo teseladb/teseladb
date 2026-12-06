@@ -291,6 +291,7 @@ fn auto_definition() -> Definition {
         dimensions: AUTO_DIMS as i64,
         matryoshka_dimensions: Vec::new(),
         max_tokens: None,
+        normalized: true,
     }];
     let ctx = EmbedContext { models: &models, ..EmbedContext::NONE };
     Definition::parse_with(&def, &ctx).expect("valid")

@@ -20,6 +20,7 @@ mod narrow;
 pub mod optimize;
 pub mod out_merge;
 pub mod radix;
+pub mod rerank;
 mod sbe;
 mod scatter;
 mod scoped;
@@ -32,6 +33,8 @@ pub mod sort;
 pub mod spill;
 mod stages;
 mod system;
+#[cfg(test)]
+mod tests;
 pub use system::{LIST_SAMPLED_QUERIES, SHARDED_DATA_DISTRIBUTION};
 
 pub use group::{Fed, PartialGroups};
@@ -181,6 +184,13 @@ pub trait Env {
         self.check_search(stage, spec)
     }
 
+    /// The score of each text of `ask` against its query with the rerank model it names, in the texts' order (026
+    /// FR-086, FR-088): the node checks the model and the tenant's `embedTokensPerSecond` and scores on its
+    /// inference threads. Without them, `EmbeddingInferenceUnavailable`.
+    fn rerank(&self, ask: &rerank::RerankAsk<'_>) -> Result<Vec<f64>, MqlError> {
+        Err(rerank::unavailable(ask.model))
+    }
+
     /// The collation strings compare with (010 FR-014): the binary order by default.
     fn collation(&self) -> crate::collation::Collation {
         crate::collation::Collation::default()
@@ -267,6 +277,8 @@ enum Stage {
     GeoNear(Box<geo_near::GeoNear>),
     Score(Box<meta::Score>),
     Fusion(Box<fusion::Fusion>),
+    /// `$rerank` (026 FR-086).
+    Rerank(Box<rerank::Rerank>),
     /// A stage the node answers itself, first in its pipeline.
     System(&'static str, Document),
     /// A search stage, first in its pipeline (011 FR-022).
@@ -688,6 +700,12 @@ impl Pipeline {
                 given.extend(s.gives().iter().map(|n| (*n).to_owned()));
                 continue;
             }
+            if let Stage::Rerank(r) = st {
+                let own = metas.take().unwrap_or_else(|| vec![meta::Meta::new(); docs.len()]);
+                let (ranked, scores) = r.run(docs, own, env)?;
+                (docs, metas) = (ranked, Some(scores));
+                continue;
+            }
             // `$sample` gives each document it takes a random value (`{$meta: "randVal"}`).
             let sample = matches!(st, Stage::Sample(_));
             if metas.is_none() && (sample || self.reads_sort_key && matches!(st, Stage::Sort(_))) {
@@ -933,6 +951,7 @@ fn parse_stage(d: RawDoc<'_>, ctx: &Ctx) -> Result<Stage, MqlError> {
         }
         "$geoNear" => Stage::GeoNear(Box::new(geo_near::GeoNear::parse(arg, ctx)?)),
         "$score" => Stage::Score(Box::new(meta::Score::parse(arg, ctx)?)),
+        teseladb_names::STAGE_RERANK => Stage::Rerank(Box::new(rerank::Rerank::parse(arg)?)),
         "$rankFusion" | "$scoreFusion" => {
             Stage::Fusion(Box::new(fusion::Fusion::parse(name, arg, ctx)?))
         }
@@ -1111,6 +1130,7 @@ fn sbe_capable(st: &Stage) -> bool {
         | Stage::GeoNear(_)
         | Stage::Score(_)
         | Stage::Fusion(_)
+        | Stage::Rerank(_)
         | Stage::System(..)
         | Stage::Search(..)
         | Stage::Text(_)
@@ -1324,6 +1344,10 @@ fn run_stage(
         // Without metadata before it, `$score` gives each document its own.
         Stage::Score(_) => docs,
         Stage::Fusion(f) => f.run(docs, env)?.0,
+        Stage::Rerank(r) => {
+            let metas = vec![meta::Meta::new(); docs.len()];
+            r.run(docs, metas, env)?.0
+        }
         Stage::System(name, spec) => env.system_stage(name, spec)?,
         Stage::Search(name, spec) => {
             env.search_source(name, spec)?.into_iter().map(|s| s.doc).collect()

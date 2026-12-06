@@ -51,3 +51,5 @@ teseladb-sqlplan = { path = "../../crates/teseladb-sqlplan" }
 # tokenizer of the model file it loads (its short run writes that file with the model file's writer).
 teseladb-names = { workspace = true }
 teseladb-embed = { path = "../../crates/teseladb-embed" }
+# 026 T233: the `infer-kernels` scenario runs the math kernels with the cases of the original's kernel bench.
+teseladb-infer-math = { path = "../../crates/teseladb-infer-math" }

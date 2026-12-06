@@ -6,7 +6,9 @@
 //! row of `A` and that of the row of `B` are added in that order, and the absolute value (and the square root) takes
 //! away the small negatives the cancellation can leave. The product runs on the gemm of `teseladb-infer-math`.
 
-use teseladb_infer::exec::{KernelContext, KernelError, KernelInfo, OpKernel};
+use teseladb_infer::exec::{
+    KernelContext, KernelError, KernelInfo, OpKernel, Parallel, Sequential,
+};
 use teseladb_infer::tensor::{DataType, Tensor};
 use teseladb_infer_math::gemm::Element as GemmElement;
 use teseladb_infer_math::platform::FloatKernel;
@@ -72,8 +74,11 @@ fn squared_norms<E: Float>(data: &[E], k: usize) -> Vec<E> {
     data.chunks_exact(k).map(|row| row.iter().fold(E::ZERO, |sum, &v| sum + v * v)).collect()
 }
 
-/// The original's `CalculateSqeuclidean` followed by the metric's absolute value and square root.
-fn compute<E: Float + teseladb_infer::tensor::Element>(
+/// The original's `CalculateSqeuclidean` followed by the metric's absolute value and square root. The product takes
+/// the operator's threads on x86_64, where the original's `math::Gemm` gets its pool, and one thread elsewhere, where
+/// the original multiplies on one thread (`cdist.cc:61-82`).
+fn compute<E: Float + teseladb_infer::tensor::Element + Send + Sync>(
+    parallel: &dyn Parallel,
     kernel: FloatKernel,
     mode: Mode,
     (a, b): (&Tensor<'_>, &Tensor<'_>),
@@ -84,7 +89,8 @@ fn compute<E: Float + teseladb_infer::tensor::Element>(
     let c = c.as_mut_slice::<E>()?;
     let a_ss = squared_norms(a, k);
     let b_ss = squared_norms(b, k);
-    compute_gemm(kernel, (m, n, k), (E::MINUS_TWO, E::ZERO), a, b, c, n)?;
+    let parallel = if cfg!(target_arch = "x86_64") { parallel } else { &Sequential };
+    compute_gemm(parallel, kernel, (m, n, k), (E::MINUS_TWO, E::ZERO), a, b, c, n)?;
     for (row, &a_val) in c.chunks_exact_mut(n.max(1)).zip(&a_ss) {
         for (out, &b_val) in row.iter_mut().zip(&b_ss) {
             *out = (*out + a_val) + b_val;
@@ -124,10 +130,11 @@ impl OpKernel for CDist {
             )));
         }
         let (m, n, k) = (shape_a[0] as usize, shape_b[0] as usize, shape_a[1] as usize);
+        let parallel = ctx.parallel();
         let c = ctx.required_output(0, shape_of(&[shape_a[0], shape_b[0]])?)?;
         match a.dtype() {
-            DataType::F32 => compute::<f32>(self.kernel, self.mode, (a, b), (m, n, k), c),
-            DataType::F64 => compute::<f64>(self.kernel, self.mode, (a, b), (m, n, k), c),
+            DataType::F32 => compute::<f32>(parallel, self.kernel, self.mode, (a, b), (m, n, k), c),
+            DataType::F64 => compute::<f64>(parallel, self.kernel, self.mode, (a, b), (m, n, k), c),
             other => Err(invalid(format!("CDist: unsupported type {other}"))),
         }
     }

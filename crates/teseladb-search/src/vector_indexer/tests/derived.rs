@@ -135,10 +135,63 @@ fn two_fields() -> crate::vector_indexer::VectorDefinition {
         dimensions: AUTO_DIMS,
         matryoshka_dimensions: Vec::new(),
         max_tokens: None,
+        normalized: true,
     }];
     let ctx = EmbedContext { models: &models, ..EmbedContext::NONE };
     let d = Document::new().with("fields", fields);
     crate::vector_indexer::VectorDefinition::parse_with(&d, &ctx).expect("valid")
+}
+
+/// 026 `contracts/embed-index.md`: an `autoEmbed` field of the default model that names no
+/// similarity scores in [0, 1]. The static model's vectors are not normalized (their norm is
+/// about a hundred), so the field takes `cosine`, the similarity its original pipeline declares,
+/// and not the `dotProduct` of a provider's normalized vectors.
+#[test]
+fn the_default_model_without_a_similarity_scores_between_zero_and_one() {
+    use crate::definition::{
+        CatalogModel, EmbedContext, MODALITY_TEXT, ModelKind, ModelLevel, ModelState,
+        TYPE_AUTO_EMBED,
+    };
+    let auto = Document::new()
+        .with("type", TYPE_AUTO_EMBED)
+        .with("path", "body")
+        .with("model", teseladb_names::MODEL_DEFAULT)
+        .with("modality", MODALITY_TEXT);
+    let models = [CatalogModel {
+        name: teseladb_names::MODEL_STATIC_MULTILINGUAL_1.to_owned(),
+        level: ModelLevel::Static,
+        kind: ModelKind::Embedding,
+        state: ModelState::Ready,
+        dimensions: AUTO_DIMS,
+        matryoshka_dimensions: Vec::new(),
+        max_tokens: None,
+        normalized: false,
+    }];
+    let ctx = EmbedContext { models: &models, ..EmbedContext::NONE };
+    let fields = Value::Array(vec![Value::Document(auto)]);
+    let def = crate::vector_indexer::VectorDefinition::parse_with(
+        &Document::new().with("fields", fields),
+        &ctx,
+    )
+    .expect("valid");
+    let mut ix = VectorIndexer::new(def);
+    let long = |id: u8, vector: Vec<f32>| {
+        let passages = vec![PassageVector { ordinal: 0, start: 0, end: 4, vector }];
+        DerivedVectors {
+            key: vec![id],
+            version: v(10),
+            content: DerivedContent::Passages(passages),
+        }
+    };
+    ix.apply_versions([body_at(1, v(10), "gato"), body_at(2, v(10), "perro")]);
+    ix.apply_derived([long(1, vec![60.0, 80.0, 0.0, 0.0]), long(2, vec![0.0, 90.0, 120.0, 0.0])]);
+    let mut q = text_query("gato");
+    q.vector = vec![30.0, 40.0, 0.0, 0.0];
+    let found = run(&ix, &q);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().all(|(_, s)| (0.0..=1.0).contains(s)), "{found:?}");
+    assert_eq!(found[0].0, 1, "{found:?}");
+    assert!((found[0].1 - 1.0).abs() < 1e-6, "the same direction scores 1: {found:?}");
 }
 
 /// A passage of a derived write: its ordinal in the version and its bytes in its field.

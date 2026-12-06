@@ -39,6 +39,7 @@ impl TypePlanner for VectorTypePlanner {
 pub mod distance;
 pub mod embed;
 pub mod planner;
+pub mod rerank;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests;
@@ -49,10 +50,11 @@ make_udf_function!(distance::VecInnerProduct, vec_inner_product);
 make_udf_function!(distance::VecDims, vec_dims);
 make_udf_function!(distance::VecNorm, vec_norm);
 make_udf_function!(embed::Embed, embed_without_node, embed::Embed::default);
+make_udf_function!(rerank::Rerank, rerank_without_node, rerank::Rerank::default);
 
-/// The vector functions, registered with the node's other scalar functions. `embed` is there without a node, so that
-/// the catalogue lists it and a statement planned without one says why it refuses it; a statement of a node gets its
-/// own ([`embed::embed_function`]).
+/// The vector functions, registered with the node's other scalar functions. `embed` and `rerank` are there without a
+/// node, so that the catalogue lists them and a statement planned without one says why it refuses them; a statement of
+/// a node gets its own ([`embed::embed_function_shared`], [`rerank::rerank_function`]).
 pub fn functions() -> Vec<Rc<teseladb_sqlplan::expr::ScalarUDF>> {
     vec![
         vec_cosine_distance(),
@@ -61,6 +63,7 @@ pub fn functions() -> Vec<Rc<teseladb_sqlplan::expr::ScalarUDF>> {
         vec_dims(),
         vec_norm(),
         embed_without_node(),
+        rerank_without_node(),
     ]
 }
 

@@ -7,6 +7,7 @@ use teseladb_auth::actions::ActionType;
 use teseladb_auth::authz::{self, Check, Target};
 use teseladb_auth::authz_rules::{self, Subject};
 use teseladb_auth::privileges::Privilege;
+use teseladb_auth::users::RoleName;
 use teseladb_bson::{Document, Value};
 
 use super::roles::Graph;
@@ -39,31 +40,14 @@ pub fn authorize<B: Backend + ?Sized>(
     backend: &mut B,
     shared: &Shared,
 ) -> Result<Option<Vec<Privilege>>, CommandError> {
-    // A lease that lapsed may be on its way: on a loaded machine its renewal comes late. The
-    // command waits up to one lease for it, then refuses, as a node cut off from Group 0 does
-    // (DV-098). Also without authorization: the lease says this node's copy of the catalog holds
-    // every change the fence passed, and a node whose copy was behind wrote without a validator
-    // `collMod` had set and answered on another node (007 FR-001).
-    let give_up = backend.now_ms().saturating_add(teseladb_auth::fence::AUTH_LEASE_MS);
-    while !backend.authorization_lease() {
-        if backend.now_ms() >= give_up || !backend.pause() {
-            return Err(CommandError::new(NOT_PRIMARY_OR_SECONDARY, LEASE_LOST));
-        }
-    }
-    if !conn.auth.required {
-        return Ok(None);
-    }
-    let Some(auth) = conn.auth.user.clone() else {
+    let (privileges, roles) = match resolve(conn, backend)? {
+        Resolved::NotRequired => return Ok(None),
         // Only the commands open before authentication get here.
-        return Ok(Some(Vec::new()));
+        Resolved::Unauthenticated => return Ok(Some(Vec::new())),
+        Resolved::User { privileges, roles } => (privileges, roles),
     };
+    let Some(auth) = conn.auth.user.clone() else { return Ok(Some(Vec::new())) };
     let who = auth.name.clone();
-    let roles = auth.direct_roles(&mut *backend)?;
-    let mut privileges = Graph::new(&mut *backend).inherit(&roles, None)?.privileges;
-    // What the tenants share is the default tenant's to administer (013 FR-024).
-    if auth.tenant != teseladb_meta::tenants::DEFAULT_TENANT {
-        privileges = teseladb_auth::privileges::of_tenant(privileges);
-    }
     conn.bypass_default_max_time =
         authz::allows(&privileges, &Target::Cluster, ActionType::BypassDefaultMaxTimeMS);
     let cmd = by_name(backend, &req.db, &req.command)?;
@@ -116,6 +100,63 @@ pub fn authorize<B: Backend + ?Sized>(
         return Err(unauthorized(req));
     }
     Ok(Some(privileges))
+}
+
+/// The privileges of the user of `conn`: none when the node does not authorize, an empty list before
+/// authentication. It waits up to one lease for the node's authorization lease, as [`authorize`]
+/// does. A route that runs no command (026 FR-099, `POST /v1/embeddings`) authorizes with them.
+///
+/// # Errors
+///
+/// `NotPrimaryOrSecondary` without the lease, or the error of reading the user's roles.
+pub fn privileges_of<B: Backend + ?Sized>(
+    conn: &Connection,
+    backend: &mut B,
+) -> Result<Option<Vec<Privilege>>, CommandError> {
+    Ok(match resolve(conn, backend)? {
+        Resolved::NotRequired => None,
+        Resolved::Unauthenticated => Some(Vec::new()),
+        Resolved::User { privileges, .. } => Some(privileges),
+    })
+}
+
+/// Who the user of a connection is, for the authorization.
+enum Resolved {
+    /// The node does not authorize.
+    NotRequired,
+    /// No user signed in yet.
+    Unauthenticated,
+    /// A user, with its privileges and the roles it holds directly.
+    User { privileges: Vec<Privilege>, roles: Vec<RoleName> },
+}
+
+/// [`privileges_of`] with the user's direct roles, which [`authorize`] checks the command against.
+fn resolve<B: Backend + ?Sized>(
+    conn: &Connection,
+    backend: &mut B,
+) -> Result<Resolved, CommandError> {
+    // A lease that lapsed may be on its way: on a loaded machine its renewal comes late. The
+    // command waits up to one lease for it, then refuses, as a node cut off from Group 0 does
+    // (DV-098). Also without authorization: the lease says this node's copy of the catalog holds
+    // every change the fence passed, and a node whose copy was behind wrote without a validator
+    // `collMod` had set and answered on another node (007 FR-001).
+    let give_up = backend.now_ms().saturating_add(teseladb_auth::fence::AUTH_LEASE_MS);
+    while !backend.authorization_lease() {
+        if backend.now_ms() >= give_up || !backend.pause() {
+            return Err(CommandError::new(NOT_PRIMARY_OR_SECONDARY, LEASE_LOST));
+        }
+    }
+    if !conn.auth.required {
+        return Ok(Resolved::NotRequired);
+    }
+    let Some(auth) = conn.auth.user.as_ref() else { return Ok(Resolved::Unauthenticated) };
+    let roles = auth.direct_roles(&mut *backend)?;
+    let mut privileges = Graph::new(&mut *backend).inherit(&roles, None)?.privileges;
+    // What the tenants share is the default tenant's to administer (013 FR-024).
+    if auth.tenant != teseladb_meta::tenants::DEFAULT_TENANT {
+        privileges = teseladb_auth::privileges::of_tenant(privileges);
+    }
+    Ok(Resolved::User { privileges, roles })
 }
 
 /// The command with a collection given by its UUID named instead, as the reference server resolves

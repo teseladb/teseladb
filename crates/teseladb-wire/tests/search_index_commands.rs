@@ -113,6 +113,7 @@ fn indexes_are_created_listed_and_given_back_when_asked_again() {
     let want = Document::new()
         .with("id", id.clone())
         .with("name", "i1")
+        .with("type", "search")
         .with("status", "READY")
         .with("queryable", true)
         .with("latestDefinitionVersion", version)
@@ -1381,6 +1382,7 @@ fn catalog_model(
         dimensions: MODEL_DIMENSIONS,
         matryoshka_dimensions: vec![64],
         max_tokens: Some(MODEL_MAX_TOKENS),
+        normalized: true,
     }
 }
 
@@ -1733,6 +1735,7 @@ fn create_pins_the_providers_model_of_an_auto_embed_index() {
         dimensions: 1024,
         matryoshka_dimensions: Vec::new(),
         max_tokens: None,
+        normalized: true,
     });
     let pin = SearchModelPin::provider(PROVIDER_MODEL_GEN4, 3);
     m.embed_catalog.pins.push(pin.clone());

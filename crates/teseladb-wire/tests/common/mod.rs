@@ -395,6 +395,13 @@ pub struct Mem {
     pub embed_asked: Vec<(u32, Vec<teseladb_meta::indexes::SearchModelPin>)>,
     /// Whether the node's cache of embedded queries answers.
     pub embed_cache_hit: bool,
+    /// The rerank calls (026 FR-086): the tenant, the model, the query and the texts of each.
+    pub reranked: Vec<(u32, String, String, Vec<String>)>,
+    /// The error every rerank call answers (the tenant's token cap, a provider that does not answer).
+    pub rerank_refuse: Option<CommandError>,
+    /// The rerank calls after which `interrupted` answers `MaxTimeMSExpired`, as an operation whose `maxTimeMS` ran
+    /// out while it scored.
+    pub rerank_time_after: Option<usize>,
     /// Whether the node embeds the documents of its indexes with automatic embedding fields, with [`Keywords`].
     pub embeds_documents: bool,
     /// The pins of each batch of versions the node was asked to embed (026 FR-028, FR-047).
@@ -1446,7 +1453,32 @@ impl Backend for Mem {
 
     fn interrupted(&self) -> Result<(), CommandError> {
         self.asked.set(self.asked.get() + 1);
-        Ok(())
+        match self.rerank_time_after {
+            Some(n) if self.reranked.len() >= n => Err(CommandError::new(
+                teseladb_wire::error::MAX_TIME_MS_EXPIRED,
+                "operation exceeded time limit",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Scores each text by how many words of the query it holds.
+    fn rerank(
+        &mut self,
+        tenant: u32,
+        ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
+    ) -> Result<Vec<f64>, CommandError> {
+        let texts = ask.texts.iter().map(|t| (*t).to_owned()).collect();
+        self.reranked.push((tenant, ask.model.to_owned(), ask.query.to_owned(), texts));
+        if let Some(e) = &self.rerank_refuse {
+            return Err(e.clone());
+        }
+        let words: Vec<&str> = ask.query.split_whitespace().collect();
+        Ok(ask
+            .texts
+            .iter()
+            .map(|t| t.split_whitespace().filter(|w| words.contains(w)).count() as f64)
+            .collect())
     }
 
     // One range, with no intents: a read sees the committed documents.

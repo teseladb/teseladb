@@ -337,6 +337,10 @@ pub(crate) fn encoded_vector(
             BAD_VALUE,
             format!("embedding model {name} gives the weights of terms, not a vector"),
         )),
+        Some(Ok(Embedding::Score(_))) => Err(CommandError::new(
+            BAD_VALUE,
+            format!("embedding model {name} scores pairs of texts, not a vector"),
+        )),
         Some(Err(why)) => Err(CommandError::new(
             BAD_VALUE,
             format!("embedding model {name} gives no vector: {why}"),

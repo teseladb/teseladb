@@ -72,6 +72,33 @@ fn the_importer_writes_the_whole_tokenizer_and_reads_it_back() {
     assert_eq!(added.bytes(), original.bytes);
 }
 
+/// 026 T325: the node reads the tokenizer back from the model file alone, and it cuts as the one the import read.
+#[test]
+fn the_tokenizer_of_the_model_file_cuts_as_the_one_the_import_read() {
+    use crate::encoder::cross::{PairInput, PairTruncation, encode_pair};
+    use crate::encoder::input::{Prefixes, TextTokenizer};
+    use crate::tokenizer::graph::{GraphTokenizer, file_merges};
+    use crate::tokenizer::stream::Scratch;
+    let file = imported(&config(&Parts::bert()));
+    let model = ModelFile::parse(&file).unwrap();
+    let merges = file_merges(&model).unwrap();
+    assert!(merges.is_none(), "a WordPiece tokenizer has no merges");
+    let t = GraphTokenizer::of_file(&model, merges.as_ref()).unwrap();
+    let mut out = Vec::new();
+    TextTokenizer::encode(&t, "Hola mundos", usize::MAX, &mut Scratch::default(), &mut out);
+    assert_eq!(out, [4, 5, 6]);
+    assert_eq!(TextTokenizer::special_tokens(&t), (&[2][..], &[3][..]));
+    let input = PairInput {
+        tokenizer: &t,
+        prefixes: Prefixes { query: "", document: "" },
+        max_tokens: 64,
+        truncation: PairTruncation::LongestFirst,
+    };
+    let pair = encode_pair(&input, "hola", "mundos", &mut Scratch::default(), &mut out).unwrap();
+    assert_eq!(out, [2, 4, 3, 5, 6, 3], "[CLS] A [SEP] B [SEP]");
+    assert_eq!(pair.second, 3, "type 1 from the second text");
+}
+
 /// 026 T317: the node's tokenizer of a graph model, read from the file alone, gives the ids the importer's tokenizer
 /// gives, with the special tokens apart so that the input step puts the prefix inside them.
 #[test]
