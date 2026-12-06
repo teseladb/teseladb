@@ -91,6 +91,8 @@ pub struct Space {
     quantization: Quantization,
     /// Lowest and highest component, for the scalar quantization.
     range: (f32, f32),
+    /// The first components the graph compares, when fewer than all (026 FR-093).
+    prefix: Option<usize>,
 }
 
 /// The lowest and highest component of `v`.
@@ -111,11 +113,12 @@ impl Space {
         if range.0 > range.1 {
             range = (0.0, 0.0);
         }
-        Space { similarity, quantization, range }
+        Space { similarity, quantization, range, prefix: None }
     }
 
-    /// `v` as the graph sees it.
+    /// `v` as the graph sees it: its first components with `candidateDimensions`, quantized.
     fn view(&self, v: &[f32]) -> Vec<f32> {
+        let v = &v[..self.prefix.map_or(v.len(), |p| p.min(v.len()))];
         match self.quantization {
             Quantization::None => v.to_vec(),
             Quantization::Scalar => {
@@ -215,11 +218,26 @@ impl Hnsw {
     /// `hnswOptions` (026 FR-077).
     pub fn build_with(
         dims: usize,
-        (similarity, quantization): (Similarity, Quantization),
+        space: (Similarity, Quantization),
         params: GraphParams,
         vectors: Vec<Option<Vec<f32>>>,
     ) -> Hnsw {
-        let space = Space::new(similarity, quantization, &vectors);
+        Hnsw::build_prefixed(dims, space, params, None, vectors)
+    }
+
+    /// [`Hnsw::build_with`] whose graph compares the first `prefix` components of each vector,
+    /// when given: the Matryoshka dimension of `candidateDimensions` (026 FR-093). A search
+    /// takes its candidates with them and, with [`Rerank::rescore`], scores them with every
+    /// component.
+    pub fn build_prefixed(
+        dims: usize,
+        (similarity, quantization): (Similarity, Quantization),
+        params: GraphParams,
+        prefix: Option<usize>,
+        vectors: Vec<Option<Vec<f32>>>,
+    ) -> Hnsw {
+        let mut space = Space::new(similarity, quantization, &vectors);
+        space.prefix = prefix.filter(|&p| p > 0 && p < dims);
         let mut g = Hnsw {
             dims,
             m: params.max_edges.max(2),
@@ -331,6 +349,11 @@ impl Hnsw {
     /// The most neighbours any node has on level 0.
     pub fn widest_node(&self) -> usize {
         self.links.iter().filter_map(|levels| levels.first().map(Vec::len)).max().unwrap_or(0)
+    }
+
+    /// The first components its graph compares, when it compares fewer than all (026 FR-093).
+    pub fn candidate_dims(&self) -> Option<usize> {
+        self.space.prefix
     }
 
     /// The dimensions.
@@ -639,7 +662,9 @@ impl Hnsw {
         if r.at != bytes.len() || entry.is_some_and(|e| links[e as usize].is_empty()) {
             return Err(BAD);
         }
-        let space = Space { similarity, quantization, range };
+        // The section keeps no `candidateDimensions`: the index of the field builds its graph again
+        // from the vectors with the definition's (026 FR-093).
+        let space = Space { similarity, quantization, range, prefix: None };
         let views = vectors.iter().map(|v| v.as_ref().map(|v| space.view(v))).collect();
         let insertions = 0;
         Ok(Hnsw { dims, m, ef_construction, flat, space, vectors, views, links, entry, insertions })

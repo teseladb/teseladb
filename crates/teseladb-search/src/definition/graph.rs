@@ -5,6 +5,8 @@
 //! absent), as the reference documents them. As extensions of a field with quantized vectors (026
 //! FR-092), `oversampling` (1 to 20) and `rescore`: how many times `numCandidates` the graph ranks
 //! with the quantized vectors, and whether the candidates are scored again with the whole vector.
+//! As an extension of an `autoEmbed` field whose model has Matryoshka dimensions (026 FR-093),
+//! `candidateDimensions`: one of them below `numDimensions`, the components the graph compares.
 
 use std::ops::RangeInclusive;
 
@@ -43,6 +45,9 @@ pub const RESCORE: &str = "rescore";
 pub const OVERSAMPLING_RANGE: RangeInclusive<i64> = 1..=20;
 /// Why `oversampling` or `rescore` is refused on a field whose vectors are kept whole.
 pub const QUANTIZED_ONLY: &str = "can only be set with \"quantization\" \"scalar\" or \"binary\"";
+/// The Matryoshka dimension the graph of an `autoEmbed` field takes its candidates with, before the
+/// second pass scores them with all of `numDimensions` (026 FR-093).
+pub const CANDIDATE_DIMENSIONS: &str = "candidateDimensions";
 
 /// How the vectors of a field are searched.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,6 +103,8 @@ pub struct GraphOptions {
     pub oversampling: Option<i64>,
     /// `rescore`, when given (026 FR-092).
     pub rescore: Option<bool>,
+    /// `candidateDimensions`, when given (026 FR-093): only an `autoEmbed` field takes it.
+    pub candidate_dimensions: Option<i64>,
 }
 
 /// A whole number option of `d` at `at` within `range`, or `default`.
@@ -135,7 +142,8 @@ impl GraphOptions {
             Some(_) => Some(bounded(d, at, OVERSAMPLING, (OVERSAMPLING_RANGE, 1))?),
         };
         let rescore = bool_of(d, at, RESCORE)?;
-        Ok(GraphOptions { method, hnsw, oversampling, rescore })
+        let candidate_dimensions = int_of(d, at, CANDIDATE_DIMENSIONS)?;
+        Ok(GraphOptions { method, hnsw, oversampling, rescore, candidate_dimensions })
     }
 
     /// Refuses `oversampling` and `rescore` on field `at` when its vectors are not `quantized`
@@ -177,6 +185,9 @@ impl GraphOptions {
         }
         if let Some(r) = self.rescore {
             d.push(RESCORE, r);
+        }
+        if let Some(n) = self.candidate_dimensions {
+            d.push(CANDIDATE_DIMENSIONS, int32(n));
         }
     }
 }

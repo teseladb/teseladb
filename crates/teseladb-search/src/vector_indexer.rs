@@ -101,6 +101,13 @@ impl VectorIndexer {
         VectorIndexer { definition, fields, segments, tally, derived }
     }
 
+    /// The first components the graphs of field `path` compare, when fewer than all (026 FR-093).
+    #[cfg(test)]
+    pub(crate) fn candidate_dims(&self, path: &str) -> Option<usize> {
+        let i = self.fields.iter().position(|f| f.path == path)?;
+        self.segments.first()?.graphs.get(i)?.hnsw.candidate_dims()
+    }
+
     /// The definition.
     pub fn definition(&self) -> &VectorDefinition {
         &self.definition

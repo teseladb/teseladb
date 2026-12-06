@@ -144,7 +144,9 @@ impl Field {
 
     pub(super) fn graph(&self, vectors: Vec<Option<Vec<f32>>>, owners: Vec<Owner>) -> Graph {
         let space = (self.similarity, self.quantization);
-        let hnsw = Hnsw::build_with(self.dims, space, self.params, vectors);
+        // With `candidateDimensions` the graph compares the first components (026 FR-093).
+        let prefix = self.options.candidate_dimensions.and_then(|n| usize::try_from(n).ok());
+        let hnsw = Hnsw::build_prefixed(self.dims, space, self.params, prefix, vectors);
         Graph { path: self.path.clone(), hnsw, owners }
     }
 }

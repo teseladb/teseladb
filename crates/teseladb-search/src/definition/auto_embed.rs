@@ -8,7 +8,9 @@ use teseladb_bson::{Document, Value};
 
 use super::chunking::{CHUNKING, Chunking};
 use super::fields::{Dynamic, FieldMapping, Mapping, SIMILARITIES, int32};
-use super::graph::{GraphOptions, HNSW_OPTIONS, INDEXING_METHOD, OVERSAMPLING, RESCORE};
+use super::graph::{
+    CANDIDATE_DIMENSIONS, GraphOptions, HNSW_OPTIONS, INDEXING_METHOD, OVERSAMPLING, RESCORE,
+};
 use super::{
     DefinitionError, StoredSource, embedding_model, int_of, join, no_embedding_service, one_of,
     string_of, unrecognized,
@@ -176,6 +178,7 @@ impl AutoEmbedForm {
                 HNSW_OPTIONS,
                 OVERSAMPLING,
                 RESCORE,
+                CANDIDATE_DIMENSIONS,
             ],
             AutoEmbedForm::VectorText => &[
                 "type",
@@ -302,6 +305,7 @@ impl AutoEmbedField {
         };
         check_model(model, &self.model, ctx).map_err(Err)?;
         let dimensions = self.dimensions_of(model).map_err(Err)?;
+        self.check_candidate_dimensions(model, dimensions).map_err(Err)?;
         if let Some(p) = encrypted(&self.source, ctx.encrypted_paths) {
             return Err(Err(invalid(format!("cannot embed an encrypted field: {p}"))));
         }
@@ -352,6 +356,27 @@ impl AutoEmbedField {
         let list: Vec<String> = allowed.iter().map(i64::to_string).collect();
         Err(invalid(format!(
             "numDimensions {asked} is not a dimension of embedding model {}; it takes [{}]",
+            self.model,
+            list.join(", ")
+        )))
+    }
+
+    /// Checks `candidateDimensions` (026 FR-093): one of the model's Matryoshka dimensions below
+    /// the field's `dimensions`, those its first components keep the meaning of.
+    fn check_candidate_dimensions(
+        &self,
+        model: &CatalogModel,
+        dimensions: i64,
+    ) -> Result<(), DefinitionError> {
+        let Some(asked) = self.graph.candidate_dimensions else { return Ok(()) };
+        let shorter: Vec<i64> =
+            model.matryoshka_dimensions.iter().copied().filter(|&n| n < dimensions).collect();
+        if shorter.contains(&asked) {
+            return Ok(());
+        }
+        let list: Vec<String> = shorter.iter().map(i64::to_string).collect();
+        Err(invalid(format!(
+            "{CANDIDATE_DIMENSIONS} {asked} is not a Matryoshka dimension of embedding model {} below numDimensions {dimensions}; it takes [{}]",
             self.model,
             list.join(", ")
         )))
