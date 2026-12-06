@@ -11,6 +11,7 @@
 
 pub mod attribute;
 pub mod check;
+pub mod constants;
 pub mod function;
 pub mod graph;
 pub mod node;
@@ -22,6 +23,7 @@ mod tests;
 use std::fmt;
 
 pub use attribute::{AttrValue, Attribute, TensorValue};
+pub use constants::lift_constants;
 pub use graph::{
     Graph, Initializer, Loaded, Model, Opset, Value, ValueType, Weight, from_onnx, load,
 };

@@ -178,6 +178,23 @@ pub enum AttrDefault {
     Strings(&'static [&'static str]),
 }
 
+impl AttrDefault {
+    /// The attribute value of the default.
+    #[must_use]
+    pub fn value(self) -> AttrValue {
+        match self {
+            AttrDefault::Float(v) => AttrValue::Float(v),
+            AttrDefault::Int(v) => AttrValue::Int(v),
+            AttrDefault::String(v) => AttrValue::String(v.as_bytes().to_vec()),
+            AttrDefault::Floats(v) => AttrValue::Floats(v.to_vec()),
+            AttrDefault::Ints(v) => AttrValue::Ints(v.to_vec()),
+            AttrDefault::Strings(v) => {
+                AttrValue::Strings(v.iter().map(|s| s.as_bytes().to_vec()).collect())
+            }
+        }
+    }
+}
+
 /// An attribute of a schema.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AttrSchema {

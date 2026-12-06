@@ -40,9 +40,12 @@ impl Plain for bool {
 }
 
 /// `bytes` as a slice of `T`, or `None` on a big-endian CPU, for bytes not aligned to `T` or not whole elements, and
-/// for bools with a byte other than 0 or 1.
+/// for bools with a byte other than 0 or 1. No bytes are no elements, wherever they lie.
 #[must_use]
 pub fn view<T: Plain>(bytes: &[u8]) -> Option<&[T]> {
+    if bytes.is_empty() {
+        return Some(&[]);
+    }
     let size = size_of::<T>();
     if cfg!(target_endian = "big")
         || !bytes.len().is_multiple_of(size)
@@ -117,5 +120,14 @@ mod tests {
         let flags = aligned_bytes(&[1, 2]);
         assert!(view::<bool>(flags.as_slice()).is_none());
         assert_eq!(view::<f64>(&b[..0]).map(<[f64]>::len), Some(0));
+    }
+
+    /// No bytes are no elements wherever they lie: the empty weight of a model sits at any address.
+    #[test]
+    fn empty_bytes_at_any_address_are_an_empty_view() {
+        let base = aligned_bytes(&[0u8; 8]);
+        let b = base.as_slice();
+        assert_eq!(view::<f32>(&b[1..1]).map(<[f32]>::len), Some(0));
+        assert_eq!(view::<i64>(&b[3..3]).map(<[i64]>::len), Some(0));
     }
 }

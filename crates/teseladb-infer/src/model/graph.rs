@@ -10,7 +10,8 @@
 //! the graphs around them by name.
 //!
 //! [`from_onnx`] builds the graph of a model the reader of [`crate::onnx`] read, as the original builds its graph
-//! when it loads one: each Constant node becomes a weight named after its output and the node goes away; the nodes
+//! when it loads one: each Constant node becomes a weight named after its output, listed in [`Loaded::constants`],
+//! and the node goes away; the nodes
 //! are put in topological order, the first of the file first; weights and types of values that nothing reads are
 //! dropped, except a weight that backs a graph input; and in a model of IR version 3 or older every weight of the file
 //! must be a graph input, a node's input or output or a typed graph output, and is a constant all the same. The weights go out in the order of their index, borrowed from the file where they lie, for
@@ -132,6 +133,9 @@ pub struct Loaded<'a> {
     pub model: Model,
     /// Its weights, in the order of their index.
     pub weights: Vec<Weight<'a>>,
+    /// The names of the weights that were Constant nodes in the file, in every graph: the original's quantization
+    /// tool takes them as nodes and not as weights.
+    pub constants: BTreeSet<String>,
 }
 
 /// Reads a file of the format and builds its graph.
@@ -162,18 +166,20 @@ pub fn from_onnx(model: onnx::Model<'_>) -> Result<Loaded<'_>, GraphError> {
         versions: opsets.iter().map(|o| (o.domain.clone(), o.version)).collect(),
         ir_version: model.ir_version,
         weights: Vec::new(),
+        constants: BTreeSet::new(),
     };
     let functions = functions_of(&model)?;
     let graph = convert.graph(model.graph)?;
     let model = Model { opsets, graph, functions };
     check_model(&model, convert.weights.len(), &GraphLimits::default())?;
-    Ok(Loaded { model, weights: convert.weights })
+    Ok(Loaded { model, weights: convert.weights, constants: convert.constants })
 }
 
 struct Convert<'a> {
     versions: BTreeMap<String, i64>,
     ir_version: i64,
     weights: Vec<Weight<'a>>,
+    constants: BTreeSet<String>,
 }
 
 /// The table of values of a graph under construction.
@@ -355,7 +361,9 @@ impl<'a> Convert<'a> {
         let mut nodes = Vec::with_capacity(g.nodes.len());
         for node in g.nodes {
             if is_constant(&node) {
-                weights.push(constant_weight(&node)?);
+                let weight = constant_weight(&node)?;
+                self.constants.insert(weight.name.to_string());
+                weights.push(weight);
             } else {
                 nodes.push(node);
             }

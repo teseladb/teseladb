@@ -84,14 +84,24 @@ fn fuse_pad_with_no_pads_conv() {
     pad_fuses(graph_file!("fuse-pad-nopadsconv"), "Conv", false);
 }
 
+/// Runs PadFusion on a graph of the original and checks the Pad stays before the `child_op` node.
+fn pad_stays(bytes: &'static [u8], child_op: &str) {
+    let (mut g, mut w) = load_graph(bytes);
+    run_pad_fusion(&mut g, &mut w);
+    assert_eq!((count(&g, "Pad"), count(&g, child_op)), (1, 1));
+}
+
+/// A MaxPool skips its padding where the Pad gives zeros, so a window of negative values next to the border has
+/// another maximum: the original fuses it and changes the result (and here leaves a pad as large as the kernel, which
+/// the MaxPool refuses). The Pad stays.
 #[test]
-fn fuse_pad_with_max_pool() {
-    pad_fuses(graph_file!("fuse-pad-maxpool"), "MaxPool", true);
+fn fuse_pad_with_max_pool_keeps_the_pad() {
+    pad_stays(graph_file!("fuse-pad-maxpool"), "MaxPool");
 }
 
 #[test]
-fn fuse_pad_with_max_pool_opset_less_than_11() {
-    pad_fuses(graph_file!("fuse-pad-maxpool-opset8"), "MaxPool", true);
+fn fuse_pad_with_max_pool_opset_less_than_11_keeps_the_pad() {
+    pad_stays(graph_file!("fuse-pad-maxpool-opset8"), "MaxPool");
 }
 
 #[test]
@@ -214,6 +224,27 @@ fn pad_fusion_through_a_cast() {
     );
     let conv = g.nodes.iter().find(|n| n.op_type == "Conv").expect("the Conv");
     assert_eq!(ints_of(conv, "pads"), Some(vec![1, 1, 1, 1]));
+}
+
+/// The pools refuse a padding as large as their kernel (the original's `PoolAttributes`): a Pad that would leave one
+/// in the AveragePool after it stays, and a smaller one fuses.
+#[test]
+fn pad_fusion_keeps_a_pad_as_large_as_the_pool_kernel() {
+    const OPSET: i64 = 18;
+    for (pad, fused) in [(2i64, false), (1, true)] {
+        let mut b = Builder::named("pad_average_pool");
+        b.input("data", ty(DataType::F32, &[1, 1, 4, 4]));
+        let pads = [0i64, 0, pad, 0, 0, 0, 0, pad];
+        b.weight("pads", DataType::I64, &[8], pads.iter().flat_map(|v| v.to_le_bytes()).collect());
+        b.node_in("", OPSET, "pad", "Pad", &["data", "pads"], &["pad_out"]);
+        let pool = b.node_in("", OPSET, "pool", "AveragePool", &["pad_out"], &["pool_out"]);
+        b.attribute(pool, "kernel_shape", AttrValue::Ints(vec![2, 2]));
+        b.output("pool_out");
+        let (mut g, mut w) = infer(b, OPSET);
+        run_pad_fusion(&mut g, &mut w);
+        let expected = if fused { (0, 1) } else { (1, 1) };
+        assert_eq!((count(&g, "Pad"), count(&g, "AveragePool")), expected, "pad {pad}");
+    }
 }
 
 /// A Pad whose constant value is not zero stays.

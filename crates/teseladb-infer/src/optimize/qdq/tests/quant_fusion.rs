@@ -106,7 +106,9 @@ fn relu(level: u8, zp: f64) -> (usize, usize, usize) {
     if level == 1 {
         level1(&mut g, &mut w, Options::default(), &[]);
     } else {
-        level2(&mut g, &mut w, Options::default());
+        // As the original's ARM build runs level 2. Elsewhere its level 2 turns the `i8` Q and DQ pair into `u8`
+        // first, and the DQ and Q pair left goes with its transposition optimizer, which runs in the pipeline (T295).
+        level2(&mut g, &mut w, Options { int8_allowed: true, ..Options::default() });
     }
     (q_count(&g, false), count(&g, "Relu"), dq_count(&g, false))
 }

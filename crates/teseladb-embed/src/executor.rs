@@ -11,6 +11,9 @@
 //! are the vocabulary and the weights of the graph, named `graph/…` and referenced by index from the graph section,
 //! and its parameters are those of `contracts/encoder.md`. Adding an executor is adding a variant here with its code.
 
+use teseladb_infer::model::{Graph, section::read_section};
+use teseladb_infer::schema::{OPERATOR_SET_VERSION, SchemaError, resolve};
+
 use crate::tokenizer::settings::ascii_mask;
 use crate::weights::descriptor::{Descriptor, Kind, Level, ParamValue, TokenizerKind};
 use crate::weights::format::DType;
@@ -20,8 +23,9 @@ use crate::weights::model_file::{Entry, ModelFileError};
 pub const STATIC_NAME: &str = "static";
 /// Name of the executor of graphs.
 pub const GRAPH_NAME: &str = "graph";
-/// Version of the operator set of this binary's executor of graphs, which each node announces.
-pub const GRAPH_OPERATOR_SET: u32 = 1;
+/// Version of the operator set of this binary's executor of graphs, which each node announces: the set of operators of
+/// `teseladb-infer` (026 FR-118).
+pub const GRAPH_OPERATOR_SET: u32 = OPERATOR_SET_VERSION;
 
 /// Scale of the int8 table of a static model (float32, finite and positive).
 pub const PARAM_SCALE: &str = "scale";
@@ -296,7 +300,7 @@ impl Executor {
         if d.max_tokens > self.max_tokens() {
             return Err(ModelFileError::MaxTokensOutOfRange(d.max_tokens));
         }
-        self.check_parameters(d)?;
+        self.check_parameters(d, graph, tensors.len())?;
         self.check_tensor_set(d, tensors)?;
         match self {
             Executor::Static => check_static_shapes(d, tensors),
@@ -304,7 +308,13 @@ impl Executor {
         }
     }
 
-    fn check_parameters(self, d: &Descriptor<'_>) -> Result<(), ModelFileError> {
+    /// The parameters of `architecture`; `graph` and `tensor_count` name the operators a later operator set needs.
+    fn check_parameters(
+        self,
+        d: &Descriptor<'_>,
+        graph: &[u8],
+        tensor_count: usize,
+    ) -> Result<(), ModelFileError> {
         let cross_encoder = d.kind == Kind::CrossEncoder;
         let tokenizer = self.tokenizer_parameters(d.tokenizer);
         for p in &d.architecture {
@@ -344,6 +354,7 @@ impl Executor {
                     return Err(ModelFileError::OperatorSetTooNew {
                         file: operator_set,
                         node: GRAPH_OPERATOR_SET,
+                        missing: missing_operators(graph, tensor_count),
                     });
                 }
                 if required_uint(d, PARAM_MEMORY_BYTES)? == 0 {
@@ -386,6 +397,30 @@ impl Executor {
         }
         Ok(())
     }
+}
+
+/// The operators of a graph section, its subgraphs included, that this binary does not run, each once in the order
+/// they first appear, with their domain, name and opset: what a node needs to run a graph of a later operator set. Empty
+/// when the section cannot be read or every operator is the binary's.
+fn missing_operators(section: &[u8], tensor_count: usize) -> Vec<String> {
+    fn walk(graph: &Graph, out: &mut Vec<String>) {
+        for node in &graph.nodes {
+            if let Err(e @ SchemaError::NotFound { .. }) = resolve(node) {
+                let name = e.to_string();
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+            for sub in node.subgraphs() {
+                walk(sub, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(model) = read_section(section, tensor_count) {
+        walk(&model.graph, &mut out);
+    }
+    out
 }
 
 fn is_graph_weight(name: &str) -> bool {

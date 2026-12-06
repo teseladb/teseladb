@@ -1,0 +1,371 @@
+// Origin: 78502c3bf3707d5bed7054aed3c38fa2382821d04ebbde41d18a2af2e1f1dc37
+//! The original's tests of `ReshapeFusion` (026 T287, FR-126, FR-128), with its graphs of `test/testdata/transform`
+//! and the graphs it builds. Each case checks the graph the fusion leaves and the shape the Reshape reads.
+//!
+//! Two cases of the original are not here: `ReshapeFusionOpsetTest` builds its graph with `ConcatTraining`, an
+//! operator of training the executor does not have, and is taken with Concat in [`reshape_fusion_opset`];
+//! `ReshapeFusionContiguousReshapesWithZeroDimExecution` runs the graph, which is the optimization pipeline's (T296),
+//! and the graph it checks is the one of [`reshape_fusion_contiguous_reshapes_with_zero_dim`].
+
+use super::elimination_tests::{count, infer, load_graph, value_name};
+use super::fusion::ReshapeFusion;
+use crate::model::check::{GraphLimits, check_model};
+use crate::model::{AttrValue, Graph, Model, ValueType, Weight};
+use crate::optimize::graph_edit::weight_i64s;
+use crate::optimize::rule::apply_transformers;
+use crate::optimize::tests::{Builder, ty};
+use crate::tensor::{DataType, Dim, SymbolicShape};
+
+macro_rules! graph_file {
+    ($name:literal) => {
+        include_bytes!(concat!("testdata/", $name, ".onnx"))
+    };
+}
+
+/// Steps of the transformer manager.
+const STEPS: usize = 5;
+
+fn run(graph: &mut Graph, weights: &mut Vec<Weight<'_>>) {
+    apply_transformers(&[&ReshapeFusion], graph, weights, STEPS).expect("the fusion applies");
+    let model = Model { opsets: Vec::new(), graph: graph.clone(), functions: Vec::new() };
+    check_model(&model, weights.len(), &GraphLimits::default())
+        .expect("the graph passes its checks");
+}
+
+/// The counts of Shape, Gather, Unsqueeze, Concat and Reshape nodes.
+fn ops(g: &Graph) -> [usize; 5] {
+    ["Shape", "Gather", "Unsqueeze", "Concat", "Reshape"].map(|op| count(g, op))
+}
+
+/// The constant shape the Reshape reads, when it reads one.
+fn reshape_shape(g: &Graph, w: &[Weight<'_>]) -> Option<Vec<i64>> {
+    let reshape = g.nodes.iter().find(|n| n.op_type == "Reshape").expect("the Reshape");
+    let value = reshape.inputs[1].expect("a shape");
+    let init = g.initializers.iter().find(|i| i.value == value)?;
+    let weight = &w[init.tensor as usize];
+    assert_eq!(weight.dtype, DataType::I64);
+    weight_i64s(weight)
+}
+
+fn fused(bytes: &'static [u8], expected: &[i64]) {
+    let (mut g, mut w) = load_graph(bytes);
+    run(&mut g, &mut w);
+    assert_eq!(ops(&g), [0, 0, 0, 0, 1]);
+    assert_eq!(reshape_shape(&g, &w).as_deref(), Some(expected));
+}
+
+#[test]
+fn reshape_fusion_test() {
+    fused(graph_file!("reshape"), &[0, 0, 12, 64]);
+}
+
+#[test]
+fn reshape_fusion_one_const_test() {
+    fused(graph_file!("reshape_one_const"), &[0, 0, 768]);
+}
+
+#[test]
+fn reshape_fusion_internal_node_is_output() {
+    let (mut g, mut w) = load_graph(graph_file!("reshape_fusion_internal_node_is_graph_output"));
+    run(&mut g, &mut w);
+    assert_eq!(ops(&g), [1, 1, 0, 0, 1]);
+    assert_eq!(reshape_shape(&g, &w), Some(vec![0, 0, -1]));
+}
+
+/// A Shape read by two Gather nodes, and a third Gather that is a graph output.
+#[test]
+fn reshape_fusion_internal_reuse_test() {
+    let (mut g, mut w) = load_graph(graph_file!("reshape_fusion_internal_nodes_reused"));
+    run(&mut g, &mut w);
+    assert_eq!(ops(&g), [1, 1, 0, 0, 1]);
+    assert_eq!(reshape_shape(&g, &w), Some(vec![0, 128, 0, 0, -1]));
+    let name = |op: &str| g.nodes.iter().find(|n| n.op_type == op).map(|n| n.name.as_str());
+    assert_eq!(name("Shape"), Some("shape2"));
+    assert_eq!(name("Gather"), Some("gather3"));
+}
+
+/// The Shape reads another input than the Reshape, whose shape has nothing in common with it.
+#[test]
+fn reshape_fusion_graph_inputs_test() {
+    let (mut g, mut w) = load_graph(graph_file!("reshape_fusion_with_graph_inputs"));
+    run(&mut g, &mut w);
+    assert_eq!(ops(&g), [1, 1, 1, 1, 1]);
+}
+
+#[test]
+fn reshape_fusion_multiple_values_in_initializer_subgraph_test() {
+    fused(graph_file!("reshape_fusion_multiple_values_in_initializer_tensor_1"), &[1, 200, -1]);
+}
+
+#[test]
+fn reshape_fusion_multiple_values_in_initializer_applies_test() {
+    fused(graph_file!("reshape_fusion_multiple_values_in_initializer_tensor_2"), &[1, 200, 0]);
+}
+
+/// The Shape reads another input whose dimensions are named: the inference of the Gather gives one element.
+#[test]
+fn reshape_fusion_another_graph_input() {
+    let (mut g, mut w) = load_graph(graph_file!("reshape_fusion_input_is_graph_input"));
+    run(&mut g, &mut w);
+    assert_eq!(ops(&g), [0, 0, 0, 0, 1]);
+}
+
+/// The Concat reads a weight that is also a graph input, which a caller may replace.
+#[test]
+fn reshape_fusion_overridable_initializer() {
+    let (mut g, mut w) = load_graph(graph_file!("reshape_fusion_overridable_initializer"));
+    let before = ops(&g);
+    run(&mut g, &mut w);
+    assert_eq!(ops(&g), before);
+}
+
+#[test]
+fn reshape_fusion_concat_subgraph_multiple_outputs() {
+    let (mut g, mut w) = load_graph(graph_file!("reshape_fusion_concat_subgraph_multiple_outputs"));
+    run(&mut g, &mut w);
+    assert_eq!(ops(&g), [3, 1, 1, 0, 1]);
+    assert_eq!(count(&g, "Slice"), 1);
+    assert_eq!(reshape_shape(&g, &w), Some(vec![0, 0, -1]));
+}
+
+fn fused_subgraph(bytes: &'static [u8], removed: &[&str]) {
+    let (mut g, mut w) = load_graph(bytes);
+    run(&mut g, &mut w);
+    assert_eq!(ops(&g), [0, 0, 0, 0, 1]);
+    for op in removed {
+        assert_eq!(count(&g, op), 0, "{op}");
+    }
+    assert_eq!(reshape_shape(&g, &w), Some(vec![0, 0, -1]));
+}
+
+#[test]
+fn reshape_fusion_concat_subgraph() {
+    fused_subgraph(graph_file!("reshape_fusion_concat_subgraph"), &["Slice"]);
+}
+
+#[test]
+fn reshape_fusion_with_slice1() {
+    fused_subgraph(graph_file!("reshape_fusion_with_slice1"), &["Slice"]);
+}
+
+#[test]
+fn reshape_fusion_concat_subgraph_with_div() {
+    fused_subgraph(graph_file!("reshape_fusion_concat_subgraph_div"), &["Slice", "Div", "Squeeze"]);
+}
+
+#[test]
+fn reshape_fusion_concat_subgraph_with_mul() {
+    fused_subgraph(graph_file!("reshape_fusion_concat_subgraph_mul"), &["Slice", "Mul", "Squeeze"]);
+}
+
+/// The third input of the Concat is padded to two elements: the fusion does not apply.
+#[test]
+fn reshape_fusion_concat_subgraph_not_triggered() {
+    let (mut g, mut w) = load_graph(graph_file!("reshape_fusion_concat_subgraph_not_triggered"));
+    run(&mut g, &mut w);
+    assert_eq!(ops(&g), [3, 2, 2, 1, 1]);
+    assert_eq!(count(&g, "Slice"), 1);
+    assert_eq!(count(&g, "Pad"), 1);
+    assert_eq!(reshape_shape(&g, &w), None);
+}
+
+#[test]
+fn reshape_fusion_distil_bert_test() {
+    fused(graph_file!("reshape_fusion_distillbert"), &[0, -1, 2, 4]);
+}
+
+fn shape_weight(b: &mut Builder, name: &str, values: &[i64]) {
+    let data = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    b.weight(name, DataType::I64, &[values.len()], data);
+}
+
+/// Two Reshapes whose second keeps zeros (`allowzero`): merged, the zeros would copy dimensions of the input.
+#[test]
+fn reshape_fusion_contiguous_reshapes_with_zero_dim() {
+    const OPSET: i64 = 21;
+    let mut b = Builder::named("zero_dim");
+    b.input("X", ty(DataType::F32, &[0, 6, 2]));
+    shape_weight(&mut b, "shape1", &[3, 2, -1]);
+    shape_weight(&mut b, "shape2", &[0, 0, 3]);
+    b.node_in("", OPSET, "reshape1", "Reshape", &["X", "shape1"], &["mid"]);
+    let r2 = b.node_in("", OPSET, "reshape2", "Reshape", &["mid", "shape2"], &["Y"]);
+    b.attribute(r2, "allowzero", AttrValue::Int(1));
+    b.output("Y");
+    let (mut g, mut w) = infer(b, OPSET);
+    assert_eq!(count(&g, "Reshape"), 2);
+    run(&mut g, &mut w);
+    assert_eq!(count(&g, "Reshape"), 2);
+    let y = g.value(g.outputs[0]).and_then(|v| v.ty.clone()).expect("a type of Y");
+    let expected = [0, 0, 3].map(Dim::Value);
+    assert_eq!(y.shape.expect("a shape").dims(), expected);
+}
+
+#[test]
+fn reshape_fusion_contiguous_reshape() {
+    const OPSET: i64 = 18;
+    let mut b = Builder::named("contiguous");
+    b.input("input", ty(DataType::F32, &[8, 16, 32]));
+    shape_weight(&mut b, "shape1", &[2, 4, 16, 32]);
+    shape_weight(&mut b, "shape2", &[2, 64, 32]);
+    shape_weight(&mut b, "axes", &[1]);
+    b.node_in("", OPSET, "reshape1", "Reshape", &["input", "shape1"], &["r1"]);
+    b.node_in("", OPSET, "reshape2", "Reshape", &["r1", "shape2"], &["r2"]);
+    b.node_in("", OPSET, "unsqueeze", "Unsqueeze", &["r2", "axes"], &["u"]);
+    b.node_in("", OPSET, "identity", "Identity", &["u"], &["output"]);
+    b.output("output");
+    let (mut g, mut w) = infer(b, OPSET);
+    assert_eq!((count(&g, "Reshape"), count(&g, "Unsqueeze")), (2, 1));
+    run(&mut g, &mut w);
+    assert_eq!((count(&g, "Reshape"), count(&g, "Unsqueeze")), (1, 0));
+    assert_eq!(reshape_shape(&g, &w), Some(vec![2, 1, 64, 32]));
+    let reshape = g.nodes.iter().find(|n| n.op_type == "Reshape").expect("the Reshape");
+    assert_eq!(value_name(&g, reshape.inputs[0]), "input");
+    assert_eq!(value_name(&g, reshape.outputs[0]), "u");
+}
+
+/// `Add -> Shape -> Gather(0), Gather(1) -> Unsqueeze -> Concat(.., 16, 64) -> Reshape(Add)`, as the original's
+/// `ReshapeFusionOpsetTest` with a Concat; `shape_range` gives the Shape a `start` and `end`.
+fn opset_case(opset: i64, shape_range: Option<(i64, i64)>) -> (Graph, Vec<Weight<'static>>) {
+    const BATCH: usize = 64;
+    const SEQUENCE: usize = 1024;
+    const HIDDEN: usize = 1024;
+    let mut b = Builder::named("reshape_opset");
+    b.input("input0", ty(DataType::F32, &[BATCH, SEQUENCE, HIDDEN]));
+    b.input("input1", ty(DataType::F32, &[HIDDEN]));
+    b.weight("scalar_0", DataType::I64, &[], 0i64.to_le_bytes().to_vec());
+    b.weight("scalar_1", DataType::I64, &[], 1i64.to_le_bytes().to_vec());
+    shape_weight(&mut b, "one_0", &[0]);
+    shape_weight(&mut b, "one_16", &[16]);
+    shape_weight(&mut b, "one_64", &[64]);
+    b.node_in("", opset, "add", "Add", &["input0", "input1"], &["add_out"]);
+    let shape = b.node_in("", opset, "shape", "Shape", &["add_out"], &["shape_out"]);
+    match shape_range {
+        Some((start, end)) => {
+            b.attribute(shape, "start", AttrValue::Int(start));
+            b.attribute(shape, "end", AttrValue::Int(end));
+        }
+        None if opset >= 15 => b.attribute(shape, "start", AttrValue::Int(0)),
+        None => {}
+    }
+    b.node_in("", opset, "gather0", "Gather", &["shape_out", "scalar_0"], &["g0"]);
+    b.node_in("", opset, "gather1", "Gather", &["shape_out", "scalar_1"], &["g1"]);
+    for (g, u) in [("g0", "u0"), ("g1", "u1")] {
+        if opset >= 13 {
+            b.node_in("", opset, u, "Unsqueeze", &[g, "one_0"], &[u]);
+        } else {
+            let n = b.node_in("", opset, u, "Unsqueeze", &[g], &[u]);
+            b.attribute(n, "axes", AttrValue::Ints(vec![0]));
+        }
+    }
+    let concat =
+        b.node_in("", opset, "concat", "Concat", &["u0", "u1", "one_16", "one_64"], &["c"]);
+    b.attribute(concat, "axis", AttrValue::Int(0));
+    b.node_in("", opset, "reshape", "Reshape", &["add_out", "c"], &["out"]);
+    b.output("out");
+    if shape_range.is_some() {
+        // The Gather of index 1 reads a shape of one element, which the inference refuses; the original runs this
+        // case with the inference not strict. The graph keeps the types of its inputs.
+        return (b.graph, b.weights);
+    }
+    infer(b, opset)
+}
+
+#[test]
+fn reshape_fusion_opset() {
+    let mut opsets = vec![11, 12, 13, 14, 15, 18, 19, 21, 23, 24, 25];
+    opsets.retain(|&o| o <= crate::onnx::MAX_STANDARD_OPSET);
+    if !opsets.contains(&crate::onnx::MAX_STANDARD_OPSET) {
+        opsets.push(crate::onnx::MAX_STANDARD_OPSET);
+    }
+    for opset in opsets {
+        let (mut g, mut w) = opset_case(opset, None);
+        assert_eq!(ops(&g), [1, 2, 2, 1, 1], "opset {opset}");
+        run(&mut g, &mut w);
+        assert_eq!(ops(&g), [0, 0, 0, 0, 1], "opset {opset}");
+        assert_eq!(count(&g, "Add"), 1);
+        assert_eq!(reshape_shape(&g, &w), Some(vec![0, 0, 16, 64]), "opset {opset}");
+        if opset >= 15 {
+            // A Shape of part of the dimensions does not fuse.
+            let (mut g, mut w) = opset_case(opset, Some((1, 2)));
+            run(&mut g, &mut w);
+            assert_eq!(ops(&g), [1, 2, 2, 1, 1], "opset {opset}");
+        }
+    }
+}
+
+fn symbolic(dims: &[Dim]) -> ValueType {
+    ValueType {
+        dtype: DataType::F32,
+        shape: Some(SymbolicShape::new(dims.to_vec()).expect("a shape")),
+    }
+}
+
+fn param(name: &str) -> Dim {
+    Dim::Param(name.to_string())
+}
+
+/// `Shape(shape_of) -> Gather(0) -> Unsqueeze -> Concat(unsqueeze, rest...) -> Reshape(root)`, at opset 14.
+fn shape_of_other(
+    mut b: Builder,
+    shape_of: &str,
+    root: &str,
+    rest: &[(&str, i64)],
+) -> (Graph, Vec<Weight<'static>>) {
+    const OPSET: i64 = 14;
+    b.weight("scalar_0", DataType::I64, &[], 0i64.to_le_bytes().to_vec());
+    shape_weight(&mut b, "axes", &[0]);
+    let mut concat_inputs = vec!["u"];
+    for (name, value) in rest {
+        shape_weight(&mut b, name, &[*value]);
+        concat_inputs.push(name);
+    }
+    b.node_in("", OPSET, "shape", "Shape", &[shape_of], &["s"]);
+    b.node_in("", OPSET, "gather", "Gather", &["s", "scalar_0"], &["g"]);
+    b.node_in("", OPSET, "unsqueeze", "Unsqueeze", &["g", "axes"], &["u"]);
+    let concat = b.node_in("", OPSET, "concat", "Concat", &concat_inputs, &["c"]);
+    b.attribute(concat, "axis", AttrValue::Int(0));
+    b.node_in("", OPSET, "reshape", "Reshape", &[root, "c"], &["out"]);
+    b.output("out");
+    infer(b, OPSET)
+}
+
+/// The Shape reads a value whose dimensions have the names of the Reshape's input.
+#[test]
+fn reshape_fusion_dim_param_match() {
+    let mut b = Builder::named("dim_param");
+    let dims = [param("batch_size"), param("sequence_length")];
+    b.input("input_ids", symbolic(&dims));
+    b.input("position_ids", symbolic(&dims));
+    let (mut g, mut w) = shape_of_other(b, "input_ids", "position_ids", &[("minus_one", -1)]);
+    assert_eq!(ops(&g), [1, 1, 1, 1, 1]);
+    run(&mut g, &mut w);
+    assert_eq!(ops(&g), [0, 0, 0, 0, 1]);
+}
+
+/// The Shape reads a value of another shape whose gathered dimension has the name of the Reshape's input's.
+#[test]
+fn reshape_fusion_cross_tensor_dim_match() {
+    const PRE: usize = 768;
+    const POST: usize = 2304;
+    let mut b = Builder::named("cross_tensor");
+    b.input("pre_proj", symbolic(&[param("batch_size"), param("seq_len"), Dim::Value(PRE)]));
+    b.input("post_proj", symbolic(&[param("batch_size"), param("seq_len"), Dim::Value(POST)]));
+    let rest = [("minus_one", -1), ("three", 3), ("heads", 256)];
+    let (mut g, mut w) = shape_of_other(b, "pre_proj", "post_proj", &rest);
+    assert_eq!(ops(&g), [1, 1, 1, 1, 1]);
+    run(&mut g, &mut w);
+    assert_eq!(ops(&g), [0, 0, 0, 0, 1]);
+}
+
+/// The Shape reads the input of the GlobalAveragePool whose output the Reshape reads, and takes the batch.
+#[test]
+fn reshape_fusion_global_average_pool_passthrough() {
+    let mut b = Builder::named("pool");
+    b.input("input", ty(DataType::F32, &[1, 1280, 7, 7]));
+    b.node_in("", 14, "pool", "GlobalAveragePool", &["input"], &["pool_out"]);
+    let (mut g, mut w) = shape_of_other(b, "input", "pool_out", &[("minus_one", -1)]);
+    assert_eq!(ops(&g), [1, 1, 1, 1, 1]);
+    run(&mut g, &mut w);
+    assert_eq!(ops(&g), [0, 0, 0, 0, 1]);
+    assert_eq!(count(&g, "GlobalAveragePool"), 1);
+}
