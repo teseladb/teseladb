@@ -93,6 +93,10 @@ variants!(
     // retires the derived writes of its origin (026 T201): `embed`, whose writers repeat texts and
     // whose ranges keep a short history, finds a copy a read at the threshold sees without vectors.
     ("embed_gc_retires_before_copy", "embed", Default, 1000),
+    // An inference thread gives each row of a batch's output to the next text of the batch (026
+    // T330): the graph index of `embed`, whose jobs carry the passages of several documents, finds a
+    // replica whose version holds another text's vector.
+    ("embed_inference_other_text", "embed", Default, 1000),
     // A derived write lands on another version of its document than its order's (026 T201):
     // `embed` finds a replica whose version holds another text's passages.
     ("embed_order_to_other_version", "embed", Default, 1000),
