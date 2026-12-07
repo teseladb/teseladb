@@ -326,7 +326,13 @@ pub fn count_document(total: bool, n: usize) -> Document {
     Document::new().with("count", Document::new().with(name, n))
 }
 
-/// The error of `returnStoredSource: true` on an index without `storedSource` (measured).
+/// The error of `returnStoredSource: true` in `$vectorSearch` on an index without `storedSource`
+/// (the reference search server 1.70.6, 026 T203).
+pub(crate) const VECTOR_STORED_SOURCE_MISSING: &str =
+    "storedSource is not configured for this index.";
+
+/// The error of `returnStoredSource: true` in `$search` on an index without `storedSource`
+/// (measured): [`VECTOR_STORED_SOURCE_MISSING`] and the sentence about `returnScope`.
 pub(crate) const STORED_SOURCE_MISSING: &str = "storedSource is not configured for this index. \
      For queries on 'embeddedDocument' fields with 'storedSource', the 'returnScope' option must \
      be populated";

@@ -556,8 +556,12 @@ mod over_passages {
             edit(&mut d);
             VectorQuery::parse(&d).map(|q| q.score_mode).map_err(|e| e.0)
         };
+        // The reference search server's words (1.70.6, 026 T203).
         let bad = parse(&|d| score_mode(d, "sum")).expect_err("refused");
-        assert!(bad.contains("nestedOptions.scoreMode"), "{bad}");
+        assert_eq!(
+            bad,
+            "scoreMode: \"sum\" is not supported. Accepted values are \"max\" or \"avg\""
+        );
         let other = parse(&|d| d.push("nestedOptions", Document::new().with("x", 1)));
         assert!(other.expect_err("refused").contains("nestedOptions"));
         let shape = parse(&|d| d.push("nestedOptions", 5)).expect_err("refused");

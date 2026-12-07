@@ -12,7 +12,7 @@
 
 use teseladb_bson::{Document, Value};
 
-use super::search::{STORED_SOURCE_MISSING, SearchError};
+use super::search::{SearchError, VECTOR_STORED_SOURCE_MISSING};
 use crate::definition::graph::{OVERSAMPLING, OVERSAMPLING_RANGE, RESCORE};
 use crate::definition::{
     AutoEmbedField, Quantization, StoredSource, VectorDefinition, VectorField,
@@ -618,7 +618,7 @@ impl VectorQuery {
             ));
         }
         if self.return_stored_source && def.stored_source == StoredSource::None {
-            return Err(SearchError(STORED_SOURCE_MISSING.to_owned()));
+            return Err(SearchError(VECTOR_STORED_SOURCE_MISSING.to_owned()));
         }
         // Without `nestedRoot`, `parentFilter` filters the documents with `filter`, as the
         // reference search server 1.70.6 does (026 FR-073, T203).

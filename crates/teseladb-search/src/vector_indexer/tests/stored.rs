@@ -78,7 +78,9 @@ fn return_stored_source_needs_an_index_that_keeps_some() {
     let mut ix = VectorIndexer::new(definition(None));
     ix.apply(corpus());
     let err = docs(&ix, &query(Some(Value::Boolean(true))).expect("valid")).expect_err("refused");
-    assert!(err.starts_with("storedSource is not configured for this index"), "{err}");
+    // Only the first sentence of `$search`'s message, as the reference search server 1.70.6 gives
+    // it for `$vectorSearch` (026 T203).
+    assert_eq!(err, "storedSource is not configured for this index.");
     let shape = query(Some(Value::from("yes"))).expect_err("refused");
     assert_eq!(shape, "\"returnStoredSource\" must be a boolean");
 }

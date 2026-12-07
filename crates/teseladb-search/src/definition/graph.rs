@@ -134,8 +134,11 @@ impl GraphOptions {
             }
         };
         if hnsw.is_some() && method == Some(IndexingMethod::Flat) {
-            let what = format!("cannot be set with \"{INDEXING_METHOD}\" \"{METHOD_FLAT}\"");
-            return Err(DefinitionError::shape(&join(at, HNSW_OPTIONS), what));
+            // The reference search server's words (1.70.6, 026 T203).
+            let what = format!(
+                "{HNSW_OPTIONS} is only supported with \"{INDEXING_METHOD}: {METHOD_HNSW}\"."
+            );
+            return Err(DefinitionError::shape(at, what));
         }
         // `oversampling` and `rescore` are TeselaDB's own options (DV-126): their errors are `BadValue`.
         let oversampling = match d.get(OVERSAMPLING) {

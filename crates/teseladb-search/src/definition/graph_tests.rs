@@ -123,9 +123,12 @@ fn indexing_method_is_flat_or_hnsw_and_flat_takes_no_graph_options() {
     );
     let both =
         vector().with(INDEXING_METHOD, METHOD_FLAT).with(HNSW_OPTIONS, options(Some(32), None));
+    // The reference search server's words (1.70.6, 026 T203).
     assert_eq!(
         error(&def(both)),
-        format!("{at}{HNSW_OPTIONS}\" cannot be set with \"{INDEXING_METHOD}\" \"{METHOD_FLAT}\"")
+        format!(
+            "\"{PREFIX}fields[0]\" {HNSW_OPTIONS} is only supported with \"{INDEXING_METHOD}: {METHOD_HNSW}\"."
+        )
     );
 }
 
