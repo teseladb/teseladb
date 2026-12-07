@@ -297,9 +297,17 @@ impl TenantLimiter {
     }
 
     /// This node starts counting at wall-clock `now_ms`: what it let through before is unknown,
-    /// so only the windows after this one count whole.
+    /// so only the windows after this one count whole. A node that [`TenantLimiter::count_from_start`]
+    /// keeps counting every window whole.
     pub fn start_counting(&self, now_ms: u64) {
         let _ = self.since.set(teseladb_meta::tenant_quota::window_of(now_ms) + 1);
+    }
+
+    /// This node never served a client (a new directory): it let nothing through before it
+    /// started, so every window counts whole and a new tenant is read at its first write. Called
+    /// before the reader's [`TenantLimiter::start_counting`], which then changes nothing.
+    pub fn count_from_start(&self) {
+        let _ = self.since.set(0);
     }
 
     /// Keeps `r` among the node's last three readings: a write goes by those of the two epochs
@@ -786,6 +794,25 @@ mod tests {
         let e = begin(&routes, 1, &user, (1, true), &mut || Some(1000)).unwrap_err();
         assert_eq!(e.code, teseladb_wire::error::OUT_OF_DISK_SPACE);
         assert!(e.errmsg.contains("1000 of 1000"), "{e:?}");
+    }
+
+    /// FR-031: a node that starts again does not know what it let through before, so a write that
+    /// grows a tenant's data waits until the node counts a window whole; a node that never served
+    /// a client (a new directory) let nothing through and admits it at once, read on the spot.
+    #[test]
+    fn only_a_node_that_served_before_waits_for_a_whole_window_to_admit_a_write() {
+        let user = teseladb_auth::users::UserName { user: "u".into(), db: "admin".into() };
+        let now = crate::clock::wall_ms();
+        let restarted = quota_routes(1000);
+        restarted.limiter().start_counting(now);
+        let e = begin(&restarted, 1, &user, (100, true), &mut || Some(100)).unwrap_err();
+        assert_eq!(e.code, teseladb_wire::error::INGRESS_REQUEST_RATE_LIMIT_EXCEEDED, "{e:?}");
+        // The reader's start, after the node's, leaves a new node counting from its start.
+        let new = quota_routes(1000);
+        new.limiter().count_from_start();
+        new.limiter().start_counting(now);
+        assert_eq!(begin(&new, 1, &user, (100, true), &mut || Some(100)), Ok(Some(0)));
+        new.limiter().end(1);
     }
 
     /// 026 FR-071: the tokens a tenant embeds go into a bucket of `embedTokensPerSecond` on the node, which every core
