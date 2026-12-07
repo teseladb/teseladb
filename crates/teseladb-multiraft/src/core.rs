@@ -929,7 +929,9 @@ impl<S: StateMachine> MultiRaftCore<S> {
 
     /// Hands the leadership of `g` to voter `to` (007 FR-010, the balancer's leader moves): once
     /// `to` is up to date it campaigns at once. `false` if this replica does not lead `g` or `to`
-    /// is not another voter of it; a transfer that does not end in time leaves this one leader.
+    /// is not another voter of it. A transfer that does not end in time leaves this one leader if
+    /// `to` was never told to stand; if it was, this one steps down (a late election of `to`
+    /// would lose the writes it took meanwhile).
     pub fn transfer_leader(&mut self, g: GroupId, to: NodeId) -> bool {
         let me = self.cfg.node_id;
         let Some(grp) = self.groups.get_mut(&g) else { return false };
