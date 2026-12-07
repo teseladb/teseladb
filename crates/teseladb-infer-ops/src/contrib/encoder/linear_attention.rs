@@ -287,7 +287,8 @@ impl LinearAttention {
                 };
                 let qt = &x.q[row * q_num * d_k + h_q * d_k..][..d_k];
                 read_state(self.kernel, use_product, s, qt, ot, (d_k, d_v))?;
-                if !use_product || self.scale != 1.0 {
+                // A product by 1 leaves every float as it is: both paths skip it for a scale of 1.
+                if self.scale != 1.0 {
                     ot.iter_mut().for_each(|o| *o *= self.scale);
                 }
             }
@@ -306,15 +307,14 @@ fn dims3<'a>(t: &'a Tensor<'_>, name: &str) -> Result<&'a [usize], KernelError> 
 
 impl OpKernel for LinearAttention {
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
-        let query = ctx.input(QUERY).ok_or_else(|| invalid("query input is required"))?;
+        // The schema marks query, key and value single: a node that leaves one out is refused before the kernel.
+        let query = ctx.required_input(QUERY)?;
         let q_dims = query.shape().dims();
         if q_dims.len() != 3 {
             return Err(invalid(format!("query must be 3D [B, T, H*D], got {}D", q_dims.len())));
         }
         let (batch_size, seq_len, query_hidden) = (q_dims[0], q_dims[1], q_dims[2]);
-        let (Some(key), Some(value)) = (ctx.input(KEY), ctx.input(VALUE)) else {
-            return Err(invalid("key and value inputs are required"));
-        };
+        let (key, value) = (ctx.required_input(KEY)?, ctx.required_input(VALUE)?);
         let (k_dims, v_dims) = (key.shape().dims(), value.shape().dims());
         if k_dims.len() != 3 || v_dims.len() != 3 {
             return Err(invalid("key and value must be 3D"));
@@ -430,18 +430,9 @@ impl OpKernel for LinearAttention {
         let state_len = d_k * d_v;
         let tasks = batch_size * kv_num;
         let parallel = ctx.parallel();
-        let mut present = match ctx.output_type(PRESENT_STATE) {
-            Some(_) => Some(Tensor::zeroed(DataType::F32, state_shape, ctx.memory())?),
-            None => None,
-        };
-        let mut own_state = Vec::new();
-        let state: &mut [f32] = match present.as_mut() {
-            Some(t) => t.as_mut_slice::<f32>()?,
-            None => {
-                own_state.resize(tasks * state_len, 0.0);
-                &mut own_state
-            }
-        };
+        // The schema marks present_state single, so the node always has it.
+        let mut present = Tensor::zeroed(DataType::F32, state_shape, ctx.memory())?;
+        let state = present.as_mut_slice::<f32>()?;
         if let Some(past) = past_state {
             state.copy_from_slice(past.as_slice::<f32>()?);
         }
@@ -469,9 +460,7 @@ impl OpKernel for LinearAttention {
             kernel.process_head((s, out), x, gates, d, (task / kv_num, task % kv_num))
         })?;
         drop(items);
-        if let Some(t) = present {
-            ctx.set_output(PRESENT_STATE, t)?;
-        }
+        ctx.set_output(PRESENT_STATE, present)?;
         Ok(())
     }
 

@@ -57,6 +57,9 @@ mod skip_layer_norm;
 mod attention_base_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod attention_cpu_base_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod attention_split_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
@@ -64,6 +67,9 @@ pub(crate) mod attention_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod attention_threads_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod embed_layer_norm_refusal_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 pub(crate) mod embed_layer_norm_tests;
@@ -79,6 +85,9 @@ mod group_query_attention_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod group_query_attention_window_op_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod linear_attention_refusal_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod linear_attention_tests;
