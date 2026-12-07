@@ -181,6 +181,35 @@ fn embeds_the_texts_of_a_job_in_batches_as_the_reference() {
     }
 }
 
+/// A graph that pools its tokens itself gives one vector per text: the job takes it as it is.
+#[test]
+fn a_graph_that_pools_gives_its_output_as_the_vector() {
+    use crate::import::tests::onnx::{D, FLOAT, attr_int, attr_ints, node, value};
+    let mut g = embedding_graph();
+    g.nodes.push(node(
+        "ReduceMean",
+        "",
+        "mean",
+        &["last_hidden_state"],
+        &["sentence_embedding"],
+        &[attr_ints("axes", &[1]), attr_int("keepdims", 0)],
+    ));
+    g.outputs = vec![value("sentence_embedding", FLOAT, &[D::P("batch"), D::V(WIDTH)])];
+    let options = crate::import::tests::options_with_pooling(
+        Kind::Embedding,
+        crate::weights::descriptor::Pooling::None,
+    );
+    let bytes = import(&g, &options, VOCABULARY as usize);
+    // Sixteen tokens with its two special ones: the batch pads to that length, so the graph's mean is over the text's
+    // tokens alone.
+    let text = "word word word";
+    assert_eq!(ids("", text).len(), 16);
+    let request = EmbedRequest { texts: &[text], role: Role::Query, dimensions: None };
+    let out = run_all(&bytes, &request);
+    let want = reference_dense(&ids("", text), WIDTH as usize, options.normalize);
+    assert_close(dense(&out[0]), &want);
+}
+
 #[test]
 fn refuses_dimensions_that_are_not_the_models() {
     let bytes = import(&embedding_graph(), &embedding_options(), VOCABULARY as usize);

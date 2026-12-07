@@ -132,3 +132,22 @@ fn passages_past_the_cap_are_counted_and_not_emitted() {
         ChunkProgress::Done
     );
 }
+
+/// With `array` each string is one passage, and an empty string is none.
+#[test]
+fn an_array_string_is_one_passage_and_an_empty_one_none() {
+    let spec = ChunkingSpec {
+        strategy: Strategy::Array,
+        max_tokens: None,
+        overlap_tokens: None,
+        format: None,
+    };
+    let c = spec.resolve(None).unwrap();
+    for (text, want) in [("", vec![]), ("una frase", vec![(0, 9)])] {
+        let mut chunker = Chunker::with_cap(text, &c, 4);
+        let mut passages = Vec::new();
+        assert_eq!(chunker.step(&mut Words, 1, &mut |p| passages.push(p)), ChunkProgress::Done);
+        let spans: Vec<(usize, usize)> = passages.iter().map(|p| (p.start, p.end)).collect();
+        assert_eq!(spans, want, "{text:?}");
+    }
+}

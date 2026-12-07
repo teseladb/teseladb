@@ -57,7 +57,7 @@ pub struct Scores {
 /// # Errors
 ///
 /// The [`ResponseError`] of the first check that fails: a body that is not an object with a list `data`, fewer or
-/// more scores than texts, an index missing, outside the batch or repeated, a score that is not a finite number.
+/// more scores than texts, an index missing, outside the batch or repeated, a score that is not a number.
 pub fn parse_scores(body: &[u8], texts: usize) -> Result<Scores, ResponseError> {
     let limits = teseladb_json::Limits { max_depth: 16, max_size: super::MAX_RESPONSE_BYTES };
     let root = teseladb_json::parse_with(body, limits).map_err(|_| ResponseError::Malformed)?;
@@ -76,13 +76,11 @@ pub fn parse_scores(body: &[u8], texts: usize) -> Result<Scores, ResponseError> 
         if scores[index].is_some() {
             return Err(ResponseError::RepeatedIndex(index));
         }
+        // The reader gives finite numbers only: one past the range of f64 is no JSON it reads.
         let score = match item.get(FIELD_RELEVANCE_SCORE) {
             Some(Value::Number(n)) => n.as_f64(),
             _ => return Err(ResponseError::NotANumber { index }),
         };
-        if !score.is_finite() {
-            return Err(ResponseError::NotFinite { index });
-        }
         scores[index] = Some(score);
     }
     let tokens = root

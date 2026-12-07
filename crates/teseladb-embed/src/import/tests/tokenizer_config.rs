@@ -224,6 +224,29 @@ fn refuses_each_component_it_does_not_run_with_its_name() {
     refused_naming(&Parts { model: bpe, ..base }, &["BPE"]);
 }
 
+#[test]
+fn refuses_a_single_text_template_the_input_step_does_not_build() {
+    let sequence_a = r#"{"Sequence": {"id": "A", "type_id": 0}}"#;
+    let twice = TEMPLATE.replacen(sequence_a, &format!("{sequence_a}, {sequence_a}"), 1);
+    refused_naming(&Parts { post_processor: &twice, ..Parts::bert() }, &["Sequence A"]);
+    let without = TEMPLATE.replacen(&format!("{sequence_a},"), "", 1);
+    refused_naming(&Parts { post_processor: &without, ..Parts::bert() }, &["sequence A"]);
+    // Two tokens before the text: the node puts one on each side.
+    let two = TEMPLATE.replacen(r#""ids": [2]"#, r#""ids": [2, 3]"#, 1);
+    refused_naming(&Parts { post_processor: &two, ..Parts::bert() }, &["[2, 3]"]);
+    // A special token of a BertProcessing is a name and an id.
+    let unnamed = r#"{"type": "BertProcessing", "sep": ["[SEP]", 3], "cls": [2, 2]}"#;
+    assert_eq!(
+        refused(&Parts { post_processor: unnamed, ..Parts::bert() }),
+        TokenizerJsonError::Field("cls")
+    );
+    let wide = PADDING.replace(r#""pad_id": 0"#, r#""pad_id": 4294967296"#);
+    assert_eq!(
+        refused(&Parts { padding: &wide, ..Parts::bert() }),
+        TokenizerJsonError::TooLarge("pad_id")
+    );
+}
+
 /// A Unigram `tokenizer.json` with the Metaspace pre-tokenizer and no normalizer step but the folding of white space.
 fn unigram_json() -> String {
     r#"{"version": "1.0", "truncation": null, "padding": null,
@@ -292,6 +315,10 @@ fn a_graph_model_takes_a_byte_level_bpe_tokenizer() {
     assert_eq!(t.special_tokens(), (&[4u32][..], &[][..]));
     // The space is the byte-level «Ġ»; the pair merges into «ab».
     assert_eq!(t.encode("ab ab", 512), [4, 2, 3, 2]);
+    // With a space put before a word: the first word gets one, the second has its own.
+    let spaced = BPE_JSON.replace(r#""add_prefix_space": false"#, r#""add_prefix_space": true"#);
+    let t = TokenizerConfig::from_json(spaced.as_bytes(), Cap::Graph).unwrap();
+    assert_eq!(t.encode("ab ab", 512), [4, 3, 2, 3, 2]);
     // A static model does not run BPE.
     let static_bpe =
         crate::import::StaticSources { weights: &[], config: None, tokenizer: BPE_JSON.as_bytes() };
