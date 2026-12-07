@@ -605,8 +605,9 @@ fn the_search_functions_give_the_rows_of_their_stages() {
         errmsg(&aggregate(&mut c, vec![Document::new().with("$vectorSearch", text_query)]));
     let sql = format!("SELECT * FROM hybrid_search('{TABLE}', '{INDEX}', 'ti', 'azul', 5)");
     let hybrid_error = errmsg(&run(&mut c, &sql, 4));
-    assert!(stage_error.contains("is not indexed as autoEmbed"), "{stage_error}");
-    assert!(hybrid_error.contains("is not indexed as autoEmbed"), "{hybrid_error}");
+    let not_defined = "is not defined in Automated Embedding index";
+    assert!(stage_error.contains(not_defined), "{stage_error}");
+    assert!(hybrid_error.contains(not_defined), "{hybrid_error}");
     node.stop();
 }
 

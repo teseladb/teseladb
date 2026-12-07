@@ -384,15 +384,15 @@ fn mapped_models(mapping: &Mapping, out: &mut Vec<String>) {
 }
 
 /// The error of a wrong definition: a shape error is `UnknownError` with the path behind
-/// `prefix` when creating; a model the catalog or the collection does not allow is `BadValue`
-/// when creating and when updating (026 FR-030); a model that needs a service this node lacks is
+/// `prefix` when creating; a model the catalog or the collection does not allow, and an extension's
+/// option, are `BadValue` when creating and when updating (026 FR-030, `contracts/embed-index.md`); a model that needs a service this node lacks is
 /// `BadValue` when creating; a missing analyzer and the other errors when updating are
 /// `CommandFailed`.
 fn definition_error(e: &DefinitionError, prefix: Option<&str>) -> CommandError {
     match (e, prefix) {
         (DefinitionError::Shape { .. }, Some(p)) => CommandError::new(UNKNOWN_ERROR, e.message(p)),
         (DefinitionError::Unsupported(_), Some(p)) => CommandError::new(BAD_VALUE, e.message(p)),
-        (DefinitionError::Invalid(_), p) => {
+        (DefinitionError::Invalid(_) | DefinitionError::Extension { .. }, p) => {
             CommandError::new(BAD_VALUE, e.message(p.unwrap_or("")))
         }
         (_, p) => CommandError::new(COMMAND_FAILED, e.message(p.unwrap_or(""))),

@@ -134,14 +134,21 @@ impl GraphOptions {
             }
         };
         if hnsw.is_some() && method == Some(IndexingMethod::Flat) {
-            let what = format!("cannot be set with \"{INDEXING_METHOD}\" \"{METHOD_FLAT}\"");
-            return Err(DefinitionError::shape(&join(at, HNSW_OPTIONS), what));
+            // The reference search server's words (1.70.6, 026 T203).
+            let what = format!(
+                "{HNSW_OPTIONS} is only supported with \"{INDEXING_METHOD}: {METHOD_HNSW}\"."
+            );
+            return Err(DefinitionError::shape(at, what));
         }
+        // `oversampling` and `rescore` are TeselaDB's own options (DV-126): their errors are `BadValue`.
         let oversampling = match d.get(OVERSAMPLING) {
             None => None,
-            Some(_) => Some(bounded(d, at, OVERSAMPLING, (OVERSAMPLING_RANGE, 1))?),
+            Some(_) => Some(
+                bounded(d, at, OVERSAMPLING, (OVERSAMPLING_RANGE, 1))
+                    .map_err(DefinitionError::of_extension)?,
+            ),
         };
-        let rescore = bool_of(d, at, RESCORE)?;
+        let rescore = bool_of(d, at, RESCORE).map_err(DefinitionError::of_extension)?;
         let candidate_dimensions = int_of(d, at, CANDIDATE_DIMENSIONS)?;
         Ok(GraphOptions { method, hnsw, oversampling, rescore, candidate_dimensions })
     }
@@ -153,7 +160,7 @@ impl GraphOptions {
             [(OVERSAMPLING, self.oversampling.is_some()), (RESCORE, self.rescore.is_some())];
         match given.iter().find(|(_, set)| *set) {
             Some((name, _)) if !quantized => {
-                Err(DefinitionError::shape(&join(at, name), QUANTIZED_ONLY))
+                Err(DefinitionError::extension(&join(at, name), QUANTIZED_ONLY))
             }
             _ => Ok(()),
         }

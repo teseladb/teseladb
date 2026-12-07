@@ -178,6 +178,17 @@ fn the_shape_of_chunking_is_checked_as_the_other_options() {
         error(Value::Document(chunking(STRATEGY_FIXED).with("size", 3))),
         "\"fields[0].chunking\" unrecognized field \"size\""
     );
+    // `chunking` is an extension: a wrong shape of it is `BadValue` (`contracts/embed-index.md`), as its limits.
+    let kind = |c: Document| {
+        let def = vector_def(vec![auto_field(STATIC).with("chunking", c)]);
+        VectorDefinition::parse_with(&def, &ctx).expect_err("refused")
+    };
+    assert!(matches!(kind(Document::new()), DefinitionError::Extension { .. }));
+    assert!(matches!(kind(chunking("words")), DefinitionError::Extension { .. }));
+    let nested = vector_def(vec![auto_field(STATIC).with("chunking", chunking(STRATEGY_FIXED))])
+        .with("nestedRoot", "parts");
+    let refused = VectorDefinition::parse_with(&nested, &ctx).expect_err("refused");
+    assert!(matches!(refused, DefinitionError::Extension { .. }), "{refused:?}");
     // The earlier form `text` keeps the reference search server's options.
     let text = Document::new().with("type", TYPE_TEXT).with("path", "body");
     let def = vector_def(vec![text.with("chunking", chunking(STRATEGY_FIXED))]);

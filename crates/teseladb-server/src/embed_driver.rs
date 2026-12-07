@@ -34,7 +34,7 @@ use teseladb_embed::queue::QueueId;
 use teseladb_hlc::Hlc;
 use teseladb_range::sm::{RangeSm, StoredDerived};
 use teseladb_search::definition::{Chunking, VectorField};
-use teseladb_search::embed_source::field_parts;
+use teseladb_search::embed_source::{field_parts, provider_field_parts};
 use teseladb_wire::commands::Backend;
 use teseladb_wire::commands::embed_health::{self, ErrorKind};
 use teseladb_wire::error::{CommandError, EMBEDDING_PROVIDER_UNAVAILABLE, INTERNAL_ERROR};
@@ -433,15 +433,23 @@ impl TokenCounter for ProviderTokens {
 }
 
 /// The texts of `doc` in the automatic embedding fields `fields` (path and `chunking`), in their order, each with
-/// its passages cut field by field; none for a deletion.
+/// its passages cut field by field; none for a deletion. The fields of a provider's model (`provider`) take from
+/// an array the text the reference search server embeds of it (026 FR-034).
 fn texts_of(
     doc: Option<&teseladb_bson::Document>,
     fields: &[(String, Option<Chunking>)],
+    provider: bool,
 ) -> Vec<FieldText> {
     let Some(doc) = doc else { return Vec::new() };
     fields
         .iter()
-        .flat_map(|(path, chunking)| field_parts(doc, path, chunking.as_ref(), &mut ProviderTokens))
+        .flat_map(|(path, chunking)| {
+            if provider {
+                provider_field_parts(doc, path, chunking.as_ref(), &mut ProviderTokens)
+            } else {
+                field_parts(doc, path, chunking.as_ref(), &mut ProviderTokens)
+            }
+        })
         .map(|(text, cuts)| FieldText { text: text.to_owned(), cuts })
         .collect()
 }
@@ -485,7 +493,8 @@ fn embed_index(
         EmbedDefinition::Search(_) => Vec::new(),
     };
     let texts = |doc: Option<&teseladb_bson::Document>| match &def {
-        EmbedDefinition::Vector(_) => texts_of(doc, &fields),
+        // A model of level 2 runs on the inference threads; the others the leader sends are a provider's.
+        EmbedDefinition::Vector(_) => texts_of(doc, &fields, index.encoder.is_none()),
         // The text of each sparse field, whole: its terms are one passage (026 FR-095).
         EmbedDefinition::Search(def) => doc.map_or_else(Vec::new, |d| {
             sparse_texts(def, d).iter().map(|t| FieldText::whole(t)).collect()

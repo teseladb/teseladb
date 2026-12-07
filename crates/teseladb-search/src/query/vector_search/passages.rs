@@ -48,6 +48,11 @@ impl ScoreMode {
             None => Ok(ScoreMode::Max),
             Some(Value::String(s)) if s == SCORE_MODE_MAX => Ok(ScoreMode::Max),
             Some(Value::String(s)) if s == SCORE_MODE_AVG => Ok(ScoreMode::Avg),
+            // The reference search server's words for another name (1.70.6, 026 T203).
+            Some(Value::String(s)) => Err(SearchError(format!(
+                "{SCORE_MODE}: \"{s}\" is not supported. Accepted values are \"{SCORE_MODE_MAX}\" \
+                 or \"{SCORE_MODE_AVG}\""
+            ))),
             Some(_) => Err(SearchError(format!(
                 "\"{at}\" must be one of [{SCORE_MODE_MAX}, {SCORE_MODE_AVG}]"
             ))),

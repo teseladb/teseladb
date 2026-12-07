@@ -28,6 +28,30 @@ pub const TYPE_AUTO_EMBED_SPARSE: &str = "autoEmbedSparse";
 /// The one modality the fields take.
 pub const MODALITY_TEXT: &str = "text";
 const MODALITIES: [&str; 1] = [MODALITY_TEXT];
+/// The fields of an `autoEmbed` field of a `vectorSearch` index that the reference search server 1.79.1 lists when it
+/// meets another, in its order (026 T202). TeselaDB's own extensions of the form are not in its list.
+const REFERENCE_AUTO_EMBED_FIELDS: [&str; 9] = [
+    HNSW_OPTIONS,
+    INDEXING_METHOD,
+    "modality",
+    "model",
+    "numDimensions",
+    "path",
+    "quantization",
+    "similarity",
+    "type",
+];
+
+/// `modality` of field `d` at `at`: `text`, the only one, or the reference search server 1.79.1's
+/// error naming it (026 T202).
+fn modality_of(d: &Document, at: &str) -> Result<Option<String>, DefinitionError> {
+    match d.get("modality") {
+        Some(Value::String(m)) if !MODALITIES.contains(&m.as_str()) => {
+            Err(DefinitionError::shape(&join(at, "modality"), format!("must be '{MODALITY_TEXT}'")))
+        }
+        _ => Ok(one_of(d, at, "modality", &MODALITIES)?.map(str::to_owned)),
+    }
+}
 
 const SIMILARITY_COSINE: &str = SIMILARITIES[0];
 const SIMILARITY_DOT_PRODUCT: &str = SIMILARITIES[1];
@@ -283,6 +307,14 @@ impl AutoEmbedField {
     ) -> Result<AutoEmbedField, DefinitionError> {
         embedding_model(d, at, form.required())?;
         if let Some((k, _)) = d.iter().find(|(k, _)| !form.allowed().contains(k)) {
+            if form == AutoEmbedForm::VectorAutoEmbed {
+                // The reference search server 1.79.1 lists the fields it takes (026 T202).
+                let what = format!(
+                    "unrecognized field \"{k}\". Expected fields are: {}",
+                    REFERENCE_AUTO_EMBED_FIELDS.join(", ")
+                );
+                return Err(DefinitionError::shape(at, what));
+            }
             return Err(unrecognized(at, k));
         }
         let source = match form {
@@ -313,7 +345,7 @@ impl AutoEmbedField {
             form,
             source,
             model,
-            modality: one_of(d, at, "modality", &MODALITIES)?.map(str::to_owned),
+            modality: modality_of(d, at)?,
             dimensions: int_of(d, at, "numDimensions")?,
             similarity: one_of(d, at, "similarity", &SIMILARITIES)?.map(str::to_owned),
             quantization,
@@ -398,9 +430,11 @@ impl AutoEmbedField {
         if allowed.contains(&asked) {
             return Ok(asked);
         }
+        // The reference search server 1.79.1's words (026 T202).
         let list: Vec<String> = allowed.iter().map(i64::to_string).collect();
         Err(invalid(format!(
-            "numDimensions {asked} is not a dimension of embedding model {}; it takes [{}]",
+            "numDimensions {asked} for autoEmbed path \"{}\" is not supported by model {}. Supported values: [{}].",
+            self.source,
             self.model,
             list.join(", ")
         )))

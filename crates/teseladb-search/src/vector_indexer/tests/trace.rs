@@ -105,15 +105,18 @@ fn each_traced_document_says_whether_it_was_visited_scored_and_returned() {
     let trace = ix.trace(&q).expect("traces");
     assert_eq!(trace.len(), 5);
     let first = entry(&trace, 1);
+    // The fields of the reference's `vectorTracing` (measured on the reference search server
+    // 1.70.6, 026 T203): `documentId`, `vectorSearchScore`, `visited` and, for a document that
+    // did not come back, `dropReason`.
     assert_eq!(first.get("visited"), Some(&Value::Boolean(true)));
-    assert_eq!(first.get("returned"), Some(&Value::Boolean(true)));
-    assert_eq!(first.get("rank"), Some(&Value::Int32(1)));
+    assert!(first.get("returned").is_none() && first.get("rank").is_none(), "{first:?}");
     assert!(matches!(first.get("vectorSearchScore"), Some(Value::Double(s)) if *s > 0.0));
     assert!(first.get("dropReason").is_none());
-    // Scored, but past the limit.
+    // Scored, but past the limit: the reference's `LimitCap`.
     let fifth = entry(&trace, 5);
     assert_eq!(fifth.get("visited"), Some(&Value::Boolean(true)));
-    assert_eq!(fifth.get("returned"), Some(&Value::Boolean(false)));
+    assert!(fifth.get("returned").is_none(), "{fifth:?}");
+    assert_eq!(DROP_LIMIT, "LimitCap");
     assert_eq!(fifth.get("dropReason"), Some(&Value::from(DROP_LIMIT)));
     // In the collection without a vector, and not in it at all.
     assert_eq!(entry(&trace, 7).get("dropReason"), Some(&Value::from(DROP_NO_VECTOR)));
@@ -130,6 +133,13 @@ fn the_trace_names_the_filter_and_a_document_the_graph_did_not_reach() {
     });
     let q = VectorQuery::parse(&filtered).expect("valid");
     let trace = ix.trace(&q).expect("traces");
+    assert_eq!(entry(&trace, 1).get("dropReason"), Some(&Value::from(DROP_FILTER)));
+    // `parentFilter` without `nestedRoot` filters the documents too (026 FR-073).
+    let parent = spec(|d| {
+        traced(vec![1.into()])(d);
+        d.push("parentFilter", Document::new().with("g", "b"));
+    });
+    let trace = ix.trace(&VectorQuery::parse(&parent).expect("valid")).expect("traces");
     assert_eq!(entry(&trace, 1).get("dropReason"), Some(&Value::from(DROP_FILTER)));
     // One candidate only: a document with a vector that is not it was not reached.
     let mut narrow = Document::new()

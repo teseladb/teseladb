@@ -53,6 +53,14 @@ pub enum DefinitionError {
     /// tier 2 without inference threads, dimensions the model lacks, a field encrypted in use.
     /// `createSearchIndexes` and `updateSearchIndex` both refuse it with `BadValue`.
     Invalid(String),
+    /// The shape of an option the reference search server does not have (026 `chunking`, `oversampling`,
+    /// `rescore`): worded as a shape error, refused with `BadValue` (`contracts/embed-index.md`).
+    Extension {
+        /// Path inside the definition (`fields[0].chunking.strategy`).
+        path: String,
+        /// What is wrong.
+        what: String,
+    },
 }
 
 /// The models of `models` refused because no embedding service is configured (measured on
@@ -88,11 +96,24 @@ impl DefinitionError {
         DefinitionError::Shape { path: path.to_owned(), what: what.into() }
     }
 
+    /// The error of an extension's option at `path`.
+    pub(crate) fn extension(path: &str, what: impl Into<String>) -> DefinitionError {
+        DefinitionError::Extension { path: path.to_owned(), what: what.into() }
+    }
+
+    /// A shape error made the error of an extension's option, the others as they are.
+    pub(crate) fn of_extension(self) -> DefinitionError {
+        match self {
+            DefinitionError::Shape { path, what } => DefinitionError::Extension { path, what },
+            other => other,
+        }
+    }
+
     /// The message the reference search server gives, with the shape errors' paths behind `prefix`
     /// (`userCommand.indexes[0].` when creating, nothing when updating).
     pub fn message(&self, prefix: &str) -> String {
         match self {
-            DefinitionError::Shape { path, what } => {
+            DefinitionError::Shape { path, what } | DefinitionError::Extension { path, what } => {
                 let at = format!("{prefix}{path}");
                 format!("\"{}\" {what}", at.trim_end_matches('.'))
             }

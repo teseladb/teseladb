@@ -13,9 +13,19 @@ use crate::query::vector_search::{
     DROP_FILTER, DROP_LIMIT, DROP_NO_VECTOR, DROP_NOT_CANDIDATE, DROP_NOT_FOUND, VectorQuery,
 };
 
-/// Whether the document of `bytes` passes the prefilter of `query` (no prefilter passes all).
+/// Whether the document of `bytes` passes the prefilter of `query` and its `parentFilter` (none
+/// passes all).
 fn passes(query: &VectorQuery, bytes: &[u8]) -> Result<bool, SearchError> {
-    let Some(f) = &query.filter else { return Ok(true) };
+    for f in [&query.filter, &query.parent_filter].into_iter().flatten() {
+        if !matches(f, bytes)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the document of `bytes` matches filter `f`.
+fn matches(f: &Document, bytes: &[u8]) -> Result<bool, SearchError> {
     let filter_bytes = f.to_bytes().map_err(|e| SearchError(format!("{e:?}")))?;
     let raw = RawDoc::from_bytes(&filter_bytes).map_err(|e| SearchError(format!("{e:?}")))?;
     let filter = Filter::parse(raw, FilterUse::Query).map_err(|e| SearchError(e.message))?;
@@ -75,11 +85,10 @@ impl VectorIndexer {
                 out.push(dropped(t, visited, DROP_FILTER));
                 continue;
             }
+            // The reference's fields (026 T203, the reference search server 1.70.6): a returned document carries no `dropReason`.
             match found.iter().position(|f| &f.key == key) {
-                Some(rank) => {
+                Some(_) => {
                     t.push("visited", true);
-                    t.push("returned", true);
-                    t.push("rank", Value::Int32(i32::try_from(rank + 1).unwrap_or(i32::MAX)));
                     out.push(t);
                 }
                 None if visited => out.push(dropped(t, true, DROP_LIMIT)),
@@ -93,7 +102,6 @@ impl VectorIndexer {
 /// `t` of a document that did not come back, for `reason`.
 fn dropped(mut t: Document, visited: bool, reason: &str) -> Document {
     t.push("visited", visited);
-    t.push("returned", false);
     t.push("dropReason", reason);
     t
 }

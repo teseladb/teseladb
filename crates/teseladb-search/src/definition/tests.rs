@@ -695,7 +695,7 @@ fn a_catalog_model_fills_dimensions_similarity_and_float_quantization() {
     assert_eq!(
         vector_with(wrong, &ctx),
         Err(invalid(&format!(
-            "numDimensions 100 is not a dimension of embedding model {MODEL_STATIC_MULTILINGUAL_1}; it takes [64, 128, 256]"
+            "numDimensions 100 for autoEmbed path \"body\" is not supported by model {MODEL_STATIC_MULTILINGUAL_1}. Supported values: [64, 128, 256]."
         )))
     );
 }
@@ -759,7 +759,8 @@ fn each_quantization_has_its_default_similarity_and_others_are_refused() {
     let bad = auto_field(MODEL_ENCODER_EN_1).with("foo", 1);
     assert_eq!(
         vector_with(bad, &ctx).expect_err("refused").message(""),
-        "\"fields[0]\" unrecognized field \"foo\""
+        "\"fields[0]\" unrecognized field \"foo\". Expected fields are: hnswOptions, indexingMethod, modality, model, \
+         numDimensions, path, quantization, similarity, type"
     );
 }
 
@@ -832,7 +833,7 @@ fn a_provider_model_without_its_provider_is_refused_as_today_and_with_it_takes_i
     assert_eq!(
         vector_with(odd, &ctx),
         Err(invalid(&format!(
-            "numDimensions 300 is not a dimension of embedding model {PROVIDER_MODEL_GEN4}; it takes [256, 512, 1024, 2048]"
+            "numDimensions 300 for autoEmbed path \"body\" is not supported by model {PROVIDER_MODEL_GEN4}. Supported values: [256, 512, 1024, 2048]."
         )))
     );
     // A name the configured provider does not have is not in the catalog.
@@ -892,8 +893,42 @@ fn an_encrypted_field_and_a_modality_other_than_text_are_refused() {
     let image = auto_field(MODEL_STATIC_MULTILINGUAL_1).with("modality", "image");
     assert_eq!(
         vector_with(image, &ctx).expect_err("refused").message(""),
-        "\"fields[0].modality\" must be one of [text]"
+        "\"fields[0].modality\" must be 'text'"
     );
+}
+
+/// 026 FR-072 (T202): the errors of an `autoEmbed` field of a `vectorSearch` index that the reference search server
+/// 1.79.1 gives in its own words: an unknown field lists the fields it expects, and a vector or automatic embedding
+/// field shares its path with no other field.
+#[test]
+fn auto_embed_definition_errors_are_the_reference_s() {
+    let models = catalog(true);
+    let ctx = context(&models, &[]);
+    let colored = auto_field(PROVIDER_MODEL_GEN4).with("color", "red");
+    assert_eq!(
+        vector_with(colored, &ctx).expect_err("refused").message(""),
+        "\"fields[0]\" unrecognized field \"color\". Expected fields are: hnswOptions, indexingMethod, modality, \
+         model, numDimensions, path, quantization, similarity, type"
+    );
+    let distinct = "\"fields\" Vector and filter fields should have distinct paths";
+    let same_vector =
+        vector_def(vec![auto_field(PROVIDER_MODEL_GEN4), vector("body", 4, "cosine")]);
+    let same_filter = vector_def(vec![
+        auto_field(PROVIDER_MODEL_GEN4),
+        Document::new().with("type", "filter").with("path", "body"),
+    ]);
+    for def in [same_vector, same_filter] {
+        assert_eq!(
+            VectorDefinition::parse_with(&def, &ctx).expect_err("refused").message(""),
+            distinct,
+            "{def:?}"
+        );
+    }
+    let apart = vector_def(vec![
+        auto_field(PROVIDER_MODEL_GEN4),
+        Document::new().with("type", "filter").with("path", "genre"),
+    ]);
+    assert!(VectorDefinition::parse_with(&apart, &ctx).is_ok());
 }
 
 fn search_auto(model: &str) -> Document {

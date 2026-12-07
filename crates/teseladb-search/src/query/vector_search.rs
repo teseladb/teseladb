@@ -12,7 +12,7 @@
 
 use teseladb_bson::{Document, Value};
 
-use super::search::{STORED_SOURCE_MISSING, SearchError};
+use super::search::{SearchError, VECTOR_STORED_SOURCE_MISSING};
 use crate::definition::graph::{OVERSAMPLING, OVERSAMPLING_RANGE, RESCORE};
 use crate::definition::{
     AutoEmbedField, Quantization, StoredSource, VectorDefinition, VectorField,
@@ -67,7 +67,8 @@ pub struct VectorQuery {
     /// `searchNodePreference.key`, accepted and without effect (DV-124).
     pub node_preference: Option<String>,
     /// `parentFilter`, as given: over an index with `nestedRoot`, the prefilter of the documents
-    /// while `filter` reads their nested elements (026 FR-073).
+    /// while `filter` reads their nested elements; without it, a filter of the documents beside
+    /// `filter` (026 FR-073).
     pub parent_filter: Option<Document>,
     /// The paths `parentFilter` reads, in the order given.
     pub parent_filter_paths: Vec<String>,
@@ -90,8 +91,8 @@ pub const TRACE_DOCUMENT_IDS: &str = "traceDocumentIds";
 pub const SEARCH_NODE_PREFERENCE: &str = "searchNodePreference";
 /// Why a traced document did not come back: the prefilter left it out.
 pub const DROP_FILTER: &str = "FILTER";
-/// It was scored, past `limit`.
-pub const DROP_LIMIT: &str = "LIMIT";
+/// It was scored, past `limit`: the reference's word (the reference search server 1.70.6, 026 T203).
+pub const DROP_LIMIT: &str = "LimitCap";
 /// The search did not reach it among its candidates.
 pub const DROP_NOT_CANDIDATE: &str = "NOT_CANDIDATE";
 /// It has no vector the index takes at the path.
@@ -164,26 +165,41 @@ pub(crate) fn not_embedded(path: &str) -> SearchError {
     SearchError(format!("query text of {path} is not embedded"))
 }
 
+/// The error of `$vectorSearch` with text over a path the index embeds no text of, in the words of
+/// the reference search server 1.79.1 (026 T202).
+fn not_defined_in(path: &str, index: &str) -> SearchError {
+    SearchError(format!("Path '{path}' is not defined in Automated Embedding index '{index}'"))
+}
+
+/// The reference search server 1.79.1's error of a missing or empty query text (026 T202).
+const EMPTY_QUERY_TEXT: &str =
+    "'query' field cannot be empty when querying Automated Embedding index";
+
 /// The text of `query` at `at`: the reference's documented form `{text}`, or the text itself,
-/// as the reference search server 1.79.1 also took it. Empty or blank text embeds nothing.
+/// as the reference search server 1.79.1 also took it. Empty or blank text embeds nothing. The
+/// errors of its shape are that server's own, which name no path (026 T202).
 fn query_text(v: &Value, at: &str) -> Result<String, SearchError> {
-    let (text, text_at) = match v {
-        Value::String(s) => (s, at.to_owned()),
+    let text = match v {
+        Value::String(s) => s,
         Value::Document(d) => {
             if let Some((k, _)) = d.iter().find(|(k, _)| *k != "text") {
                 return Err(SearchError(format!("\"{at}\" unrecognized field \"{k}\"")));
             }
-            let text_at = format!("{at}.text");
             match d.get("text") {
-                None => return Err(shape(&text_at, "is required")),
-                Some(Value::String(s)) => (s, text_at),
-                Some(_) => return Err(shape(&text_at, "must be a string")),
+                None => return Err(SearchError(EMPTY_QUERY_TEXT.to_owned())),
+                Some(Value::String(s)) => s,
+                Some(_) => return Err(shape("text", "must be a string")),
             }
         }
-        _ => return Err(shape(at, "must be a string or a document")),
+        other => {
+            return Err(SearchError(format!(
+                "query must be a string or document, but got {}",
+                bson_type(other)
+            )));
+        }
     };
     if text.trim().is_empty() {
-        return Err(shape(&text_at, "cannot be empty"));
+        return Err(SearchError(EMPTY_QUERY_TEXT.to_owned()));
     }
     Ok(text.clone())
 }
@@ -407,9 +423,48 @@ fn check_filter(doc: &Document, at: &str, paths: &mut Vec<String>) -> Result<(),
     Ok(())
 }
 
+/// Which code a refused `$vectorSearch` answers with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryCode {
+    /// The reference search server's own error, which reaches the client as code 8.
+    Reference,
+    /// A wrong value of an option TeselaDB adds (`BadValue`, 026 `contracts/embed-index.md`).
+    BadValue,
+}
+
+/// A `$vectorSearch` the query reader refuses: its message and its code.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorQueryError(pub String, pub QueryCode);
+
+impl From<SearchError> for VectorQueryError {
+    fn from(e: SearchError) -> VectorQueryError {
+        VectorQueryError(e.0, QueryCode::Reference)
+    }
+}
+
+impl From<VectorQueryError> for SearchError {
+    fn from(e: VectorQueryError) -> SearchError {
+        SearchError(e.0)
+    }
+}
+
 impl VectorQuery {
-    /// Reads a `$vectorSearch` as the reference search server does, before looking up its index.
-    pub fn parse(spec: &Document) -> Result<VectorQuery, SearchError> {
+    /// Reads a `$vectorSearch` as the reference search server does, before looking up its index,
+    /// then the options TeselaDB adds.
+    ///
+    /// # Errors
+    ///
+    /// The reference search server's (code 8), then `BadValue` for a wrong `oversampling` or
+    /// `rescore`.
+    pub fn parse(spec: &Document) -> Result<VectorQuery, VectorQueryError> {
+        let read = VectorQuery::read(spec)?;
+        let (oversampling, rescore) = VectorQuery::rerank(spec, read.exact)
+            .map_err(|e| VectorQueryError(e.0, QueryCode::BadValue))?;
+        Ok(VectorQuery { oversampling, rescore, ..read })
+    }
+
+    /// The fields of `spec` the reference search server reads, in its order.
+    fn read(spec: &Document) -> Result<VectorQuery, SearchError> {
         let index = string(spec, "index")?.ok_or_else(|| shape("index", "is required"))?;
         let path = string(spec, "path")?.ok_or_else(|| shape("path", "is required"))?;
         let exact = match spec.get("exact") {
@@ -477,7 +532,6 @@ impl VectorQuery {
             }
             Some(_) => return Err(shape(PARENT_FILTER, FILTER_TYPES)),
         };
-        let (oversampling, rescore) = VectorQuery::rerank(spec, exact)?;
         Ok(VectorQuery {
             parent_filter,
             parent_filter_paths,
@@ -494,8 +548,8 @@ impl VectorQuery {
             filter,
             filter_paths,
             score_mode,
-            oversampling,
-            rescore,
+            oversampling: None,
+            rescore: None,
         })
     }
 
@@ -534,7 +588,7 @@ impl VectorQuery {
                 VectorField::AutoEmbed(a) if a.source == self.path => Some(a),
                 _ => None,
             })
-            .ok_or_else(|| not_auto_embed(&self.path))
+            .ok_or_else(|| not_defined_in(&self.path, &self.index))
     }
 
     /// Checks the query against a `vectorSearch` definition: its path is a vector field, or an
@@ -579,14 +633,10 @@ impl VectorQuery {
             ));
         }
         if self.return_stored_source && def.stored_source == StoredSource::None {
-            return Err(SearchError(STORED_SOURCE_MISSING.to_owned()));
+            return Err(SearchError(VECTOR_STORED_SOURCE_MISSING.to_owned()));
         }
-        if self.parent_filter.is_some() && def.nested_root.is_none() {
-            return Err(SearchError(format!(
-                "\"{PARENT_FILTER}\" needs an index with \"{}\"",
-                crate::definition::NESTED_ROOT
-            )));
-        }
+        // Without `nestedRoot`, `parentFilter` filters the documents with `filter`, as the
+        // reference search server 1.70.6 does (026 FR-073, T203).
         for p in self.filter_paths.iter().chain(&self.parent_filter_paths) {
             let filtered =
                 def.fields.iter().any(|f| matches!(f, VectorField::Filter { path } if path == p));

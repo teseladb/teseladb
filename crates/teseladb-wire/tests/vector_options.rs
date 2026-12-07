@@ -169,9 +169,11 @@ fn explain_traces_the_documents_it_is_asked_for() {
         other => panic!("{other:?}"),
     };
     assert_eq!(of(0, "documentId"), Some(Value::Int32(1)));
-    assert_eq!(of(0, "returned"), Some(Value::Boolean(true)));
-    assert_eq!(of(0, "rank"), Some(Value::Int32(1)));
-    assert_eq!(of(1, "dropReason"), Some(Value::from("LIMIT")));
+    // The reference's fields and words (the reference search server 1.70.6, 026 T203).
+    assert_eq!(of(0, "visited"), Some(Value::Boolean(true)));
+    assert_eq!(of(0, "dropReason"), None);
+    assert_eq!(of(0, "returned"), None);
+    assert_eq!(of(1, "dropReason"), Some(Value::from("LimitCap")));
     assert_eq!(of(2, "dropReason"), Some(Value::from("NOT_FOUND")));
     // `queryPlanner` runs nothing and traces nothing.
     let planned = explain(&mut m, stage, "queryPlanner");
@@ -221,6 +223,34 @@ fn a_nested_index_scores_each_document_by_its_elements() {
     assert_eq!(ids(&aggregate(&mut m, parent)), vec![Value::Int32(1)]);
 }
 
+/// `explainOptions` outside `explain` is the reference search server's error, code 8 (1.70.6,
+/// 026 T203); `explain` still traces.
+#[test]
+fn explain_options_outside_explain_is_refused() {
+    let mut m = node(plain_docs(), Document::new().with("fields", arr(vec![vector_field()])));
+    let ids = Value::Array(vec![1.into()]);
+    let stage = search(|d| d.with("explainOptions", Document::new().with("traceDocumentIds", ids)));
+    let (code, msg) = refusal(&aggregate(&mut m, stage.clone()));
+    assert_eq!(code, "UnknownError", "{msg}");
+    assert!(
+        msg.ends_with(":: caused by :: Query must be run in explain mode, because 'explainOptions' are present."),
+        "{msg}"
+    );
+    let r = explain(&mut m, stage, "executionStats");
+    assert!(find(&Value::Document(r.clone()), "vectorTracing").is_some(), "{r:?}");
+}
+
+/// Without `nestedRoot`, `parentFilter` filters the documents as `filter` does (the reference
+/// search server 1.70.6, 026 T203).
+#[test]
+fn parent_filter_without_nested_root_filters_the_documents() {
+    let fields = vec![vector_field(), Document::new().with("type", "filter").with("path", "g")];
+    let mut m = node(plain_docs(), Document::new().with("fields", arr(fields)));
+    let r = aggregate(&mut m, search(|d| d.with("parentFilter", Document::new().with("g", "g3"))));
+    let ids: Vec<Option<Value>> = batch(&r).iter().map(|d| d.get("_id").cloned()).collect();
+    assert_eq!(ids, vec![Some(Value::Int32(3))], "{r:?}");
+}
+
 #[test]
 fn search_node_preference_is_accepted_and_changes_nothing() {
     let mut m = node(plain_docs(), Document::new().with("fields", arr(vec![vector_field()])));
@@ -228,6 +258,45 @@ fn search_node_preference_is_accepted_and_changes_nothing() {
     let pref = Document::new().with("key", "node-b");
     let with = batch(&aggregate(&mut m, search(|d| d.with("searchNodePreference", pref))));
     assert_eq!(with, plain);
+}
+
+/// The code and message of a refused `aggregate`.
+fn refusal(r: &Document) -> (String, String) {
+    assert_eq!(r.get("ok"), Some(&Value::Double(0.0)), "{r:?}");
+    let name = match r.get("codeName") {
+        Some(Value::String(s)) => s.clone(),
+        other => panic!("{other:?}"),
+    };
+    let msg = match r.get("errmsg") {
+        Some(Value::String(s)) => s.clone(),
+        other => panic!("{other:?}"),
+    };
+    (name, msg)
+}
+
+/// The options TeselaDB adds to `$vectorSearch` are `BadValue` when they are wrong (026
+/// `contracts/embed-index.md`); the errors the reference search server also gives stay its code 8.
+#[test]
+fn an_extension_option_error_is_bad_value_and_a_reference_error_is_code_8() {
+    let mut m = node(plain_docs(), Document::new().with("fields", arr(vec![vector_field()])));
+    let exact = |name: &str, value: Value| {
+        Document::new()
+            .with("index", "vi")
+            .with("path", "v")
+            .with("queryVector", floats(&[0.0, 0.0]))
+            .with("exact", true)
+            .with("limit", 2)
+            .with(name, value)
+    };
+    for (name, value) in [("oversampling", Value::Int32(2)), ("rescore", Value::Boolean(true))] {
+        let (code, msg) = refusal(&aggregate(&mut m, exact(name, value)));
+        assert_eq!(code, "BadValue", "{msg}");
+        assert!(msg.contains("must be omitted when \"exact\" is set to true"), "{msg}");
+    }
+    let range = search(|d| d.with("oversampling", 0));
+    assert_eq!(refusal(&aggregate(&mut m, range)).0, "BadValue");
+    let candidates = search(|d| d.with("numCandidates", 0));
+    assert_eq!(refusal(&aggregate(&mut m, candidates)).0, "UnknownError");
 }
 
 #[test]
