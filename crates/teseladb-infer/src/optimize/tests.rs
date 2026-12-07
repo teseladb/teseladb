@@ -601,6 +601,28 @@ fn editor_finds_nodes_with_their_indices() {
     assert!(gone.to_string().contains("gone"), "{gone}");
 }
 
+/// A node removed, or an index no node had, is no node to the Editor: its edits leave the graph as it was and its
+/// questions answer no.
+#[test]
+fn editor_takes_a_removed_node_as_none() {
+    let mut editor = Editor::new(identity_chain().graph);
+    let ids: Vec<usize> = editor.indexed_nodes().map(|(i, _)| i).collect();
+    let (abs, id0, neg) = (ids[0], ids[1], ids[3]);
+    assert!(editor.remove_node(id0));
+    let before = editor.indexed_nodes().count();
+    for gone in [id0, usize::MAX] {
+        assert!(editor.input_edges(gone).is_empty());
+        assert!(!editor.can_remove_node(gone));
+        assert!(!editor.remove_node_and_merge(gone));
+        assert!(!editor.can_replace_node_with_initializer(gone, "w"));
+        editor.replace_node_input(gone, 0, 0);
+        editor.finalize_node_fusion(gone, gone);
+        editor.finalize_fusion(&[gone], gone);
+    }
+    assert_eq!(editor.indexed_nodes().count(), before);
+    assert!(editor.node(abs).is_some() && editor.node(neg).is_some());
+}
+
 #[test]
 fn rule_after_one_that_removed_the_node_does_not_run() {
     let b = identity_chain();

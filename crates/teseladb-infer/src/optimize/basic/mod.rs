@@ -18,6 +18,9 @@ mod inline_if;
 mod constant_folding_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod elimination_refusals_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod elimination_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]

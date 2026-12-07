@@ -253,6 +253,11 @@ impl Editor {
         (0..self.nodes.len()).filter(|&i| self.nodes[i].is_some()).collect()
     }
 
+    /// The nodes with their indices, in the order they were added.
+    pub fn indexed_nodes(&self) -> impl Iterator<Item = (usize, &Node)> {
+        self.nodes.iter().enumerate().filter_map(|(i, n)| n.as_ref().map(|n| (i, n)))
+    }
+
     /// How many nodes the graph has.
     #[must_use]
     pub fn node_count(&self) -> usize {
@@ -386,8 +391,7 @@ impl Editor {
 
     fn edges_of(&self, src: usize, src_output: usize, value: u32) -> Vec<Edge> {
         let mut edges = Vec::new();
-        for dst in self.node_indices() {
-            let Some(node) = self.node(dst) else { continue };
+        for (dst, node) in self.indexed_nodes() {
             for (j, input) in node.inputs.iter().enumerate() {
                 if *input == Some(value) {
                     edges.push(Edge { src, src_output, dst, dst_input: j, value });
@@ -624,8 +628,10 @@ impl Editor {
     /// Whether a node can give way to the weight `name`, as the original's `CanReplaceNodeWithInitializer`.
     #[must_use]
     pub fn can_replace_node_with_initializer(&self, index: usize, name: &str) -> bool {
-        let Some(Some(output)) = self.only_one_output_used(index) else { return false };
-        let Some(node) = self.node(index) else { return false };
+        let (Some(Some(output)), Some(node)) = (self.only_one_output_used(index), self.node(index))
+        else {
+            return false;
+        };
         let changing = node.outputs[output].is_none_or(|v| self.value_name(v) != name);
         let graph_outputs = self.node_outputs_in_graph_outputs(index).len();
         if graph_outputs > 1 || (graph_outputs == 1 && changing) {
