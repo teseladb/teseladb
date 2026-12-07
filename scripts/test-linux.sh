@@ -11,7 +11,8 @@
 # `teseladb-linux-target`) under `TESELADB_LINUX_TARGET_DIR`, and the crates come from the host's
 # Cargo registry (offline). `TESELADB_LINUX_CPUS` pins the container to a cpuset, and
 # `TESELADB_LINUX_FREE_GIB` (50) is the room a build of tests wants on the volume's disk and
-# `TESELADB_LINUX_DEBUG` the debug information of the tests' build (none). `TESELADB_LINUX_TIMEOUT`, in
+# `TESELADB_LINUX_DEBUG` the debug information of the tests' build (none). `TESELADB_LINUX_SCCACHE_SIZE`
+# (60G) is the size of the compiler cache the runs share in `/target/sccache`. `TESELADB_LINUX_TIMEOUT`, in
 # seconds, ends each test program that runs longer (it then fails), so that a hang ends the run. Every other
 # `TESELADB_*` variable of the caller (`TESELADB_KILL_ROUNDS`…) reaches the tests.
 # The container is privileged (io_uring, the engine's huge pages and NUMA binding, and the tests of
@@ -143,7 +144,7 @@ docker run --rm -i --privileged --dns 127.0.0.1 ${cpuset[@]+"${cpuset[@]}"} \
   -e TEST_TIMEOUT="${TESELADB_LINUX_TIMEOUT:-}" \
   -e CARGO_HOME=/cargo-home -e CARGO_TARGET_DIR="$TARGET_DIR" -e TARGET="$TARGET" \
   -e CARGO_PROFILE_DEV_DEBUG="$TEST_DEBUG" -e RUSTC_WRAPPER=sccache -e CARGO_INCREMENTAL=0 -e SCCACHE_DIR=/target/sccache \
-  -e SCCACHE_BASEDIRS="$PWD" -e SCCACHE_CACHE_SIZE="${TESELADB_LINUX_SCCACHE_SIZE:-30G}" \
+  -e SCCACHE_BASEDIRS="$PWD" -e SCCACHE_CACHE_SIZE="${TESELADB_LINUX_SCCACHE_SIZE:-60G}" \
   -v "$REGISTRY:/cargo-home/registry" -v "$VOLUME:/target" -v "$PWD:$PWD" -w "$PWD" "$IMAGE" \
   bash -s -- "${args[@]}" <<'SH'
 set -uo pipefail

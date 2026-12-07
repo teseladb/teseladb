@@ -9,7 +9,8 @@
 # sees at its own path.
 # Every option goes to final-phase.sh as given, and so do the caller's `FINAL_*` variables and the
 # `TESELADB_*` ones that are not this script's (`TESELADB_LINUX_*`). `TESELADB_LINUX_CPUS` pins the
-# container to a cpuset and `TESELADB_LINUX_IMAGE` names another image. The status is the run's.
+# container to a cpuset, `TESELADB_LINUX_IMAGE` names another image and `TESELADB_LINUX_SCCACHE_SIZE`
+# (60G, as in scripts/test-linux.sh) sizes the compiler cache in `/target/sccache`. The status is the run's.
 #   TESELADB_LINUX_VOLUME=<volume> scripts/final-phase-linux.sh [options of final-phase.sh]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -39,7 +40,7 @@ docker run --rm --privileged --ulimit memlock=-1 ${cpuset[@]+"${cpuset[@]}"} \
   ${passed_env[@]+"${passed_env[@]}"} -e FINAL_REPORTS="$REPORTS" \
   -e CARGO_HOME=/cargo-home -e CARGO_TARGET_DIR="$TARGET_DIR" \
   -e RUSTC_WRAPPER=sccache -e SCCACHE_DIR=/target/sccache -e SCCACHE_BASEDIRS="$PWD" \
-  -e SCCACHE_CACHE_SIZE="${TESELADB_LINUX_SCCACHE_SIZE:-30G}" \
+  -e SCCACHE_CACHE_SIZE="${TESELADB_LINUX_SCCACHE_SIZE:-60G}" \
   -v "$REGISTRY:/cargo-home/registry" -v "$VOLUME:/target" -v "$PWD:$PWD" -w "$PWD" \
   "$IMAGE" scripts/final-phase.sh "$@" || status=$?
 exit "$status"
