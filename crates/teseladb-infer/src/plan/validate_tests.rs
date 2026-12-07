@@ -145,6 +145,24 @@ fn a_node_with_an_absent_input_in_its_variadic_list_is_refused() {
     }
 }
 
+/// The types of a node's values are checked where the file keeps them: an absent optional input passes, and a value of
+/// the main graph without a type passes that check and is refused by the comparison with the inference.
+#[test]
+fn absent_inputs_and_values_without_a_kept_type_are_not_checked() {
+    let mut m = model();
+    let product = &mut m.graph.nodes[2];
+    product.op_type = "Clip".into();
+    product.inputs = vec![Some(IDS_F), None, None];
+    load(&m, &INTERFACE).expect("the file passes");
+    m.graph.values[MASK_F as usize].ty = None;
+    let e = refused(&m);
+    assert!(
+        matches!(&e, LoadError::StoredType { value, stored, .. }
+            if value == "mask_f" && stored == "a value without a type"),
+        "{e:?}"
+    );
+}
+
 #[test]
 fn a_node_reading_a_type_its_schema_does_not_allow_is_refused() {
     let mut m = model();

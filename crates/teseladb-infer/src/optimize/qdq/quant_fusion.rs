@@ -13,7 +13,9 @@ use super::util::{constant_input, element_count, first_f32, quant_range};
 use crate::model::{Node, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::extended::utils::clip_constant_min_max;
-use crate::optimize::graph_edit::{Editor, is_supported_optype_version_and_domain, weight_f64s};
+use crate::optimize::graph_edit::{
+    Editor, found, is_supported_optype_version_and_domain, weight_f64s,
+};
 use crate::optimize::node_unit::match_q_node;
 use crate::optimize::rule::{RewriteRule, RuleEffect};
 use crate::tensor::DataType;
@@ -83,11 +85,7 @@ impl RewriteRule for ClipQuantFusion {
         if f32::EPSILON < min - lower || f32::EPSILON < upper - max {
             return Ok(RuleEffect::None);
         }
-        Ok(if graph.remove_node_and_merge(node) {
-            RuleEffect::RemovedCurrentNode
-        } else {
-            RuleEffect::None
-        })
+        remove(graph, node, self.name())
     }
 }
 
@@ -129,10 +127,13 @@ impl RewriteRule for ReluQuantFusion {
         if element_count(zero_point) != 1 || (lowest.is_some() && value != lowest) {
             return Ok(RuleEffect::None);
         }
-        Ok(if graph.remove_node_and_merge(node) {
-            RuleEffect::RemovedCurrentNode
-        } else {
-            RuleEffect::None
-        })
+        remove(graph, node, self.name())
     }
+}
+
+/// Removes a node the rule's condition found removable.
+fn remove(graph: &mut Editor, node: usize, rule: &str) -> Result<RuleEffect, OptimizeError> {
+    let removable = found(graph.removable_node(node), rule)?;
+    graph.remove_node_and_merge(removable);
+    Ok(RuleEffect::RemovedCurrentNode)
 }

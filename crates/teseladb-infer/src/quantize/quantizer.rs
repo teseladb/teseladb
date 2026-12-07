@@ -18,7 +18,7 @@ use super::onnx_model::{QInit, QModel, QNode, int_attribute};
 use super::operators::{INTEGER_OPS, quantize_node};
 use super::quant_utils::{
     TENSOR_NAME_QUANT_SUFFIX, compute_scale_zp, f32_bytes, f32s, get_qmin_qmax, get_qrange,
-    normalize_axis, quantize_data, quantize_nparray, to_bytes,
+    normalize_axis, np_maximum, np_minimum, quantize_data, quantize_nparray, to_bytes,
 };
 use super::{DynamicOptions, QuantizeError};
 use crate::tensor::DataType;
@@ -170,10 +170,9 @@ impl<'a, 'o> Quantizer<'a, 'o> {
         if !self.options.nodes_to_quantize.is_empty() && !named(&self.options.nodes_to_quantize) {
             return false;
         }
+        // The original also refuses its QuantizeLinear and DequantizeLinear here; only the operators of the registry
+        // reach this question ([`super::operators::quantize_node`]), and neither is one.
         if !self.op_types.contains(&node.op_type) {
-            return false;
-        }
-        if node.op_type == DEQUANT_OP_NAME || node.op_type == QUANT_OP_NAME {
             return false;
         }
         !named(&self.options.nodes_to_exclude)
@@ -187,12 +186,10 @@ impl<'a, 'o> Quantizer<'a, 'o> {
         self.types.get(name).is_some_and(|&t| t == DataType::F32)
     }
 
-    /// The element type of `name`; with `mandatory`, the default type of the options or an error when it is not
-    /// known.
+    /// The element type of a node's output, or the default type of the options, or an error when it is not known. The
+    /// original looks among the weights first; a node's output is never a weight of the graph, and the types of the
+    /// file's values are in `types`.
     pub(crate) fn get_tensor_type(&self, name: &str) -> Result<DataType, QuantizeError> {
-        if let Some(t) = self.model.get_initializer(name) {
-            return Ok(t.dtype);
-        }
         if let Some(&t) = self.types.get(name) {
             return Ok(t);
         }
@@ -392,13 +389,13 @@ impl<'a, 'o> Quantizer<'a, 'o> {
                 out.push("", "", "");
                 continue;
             }
-            if self.is_initializer(&input) {
+            if let Some(weight) = self.model.get_initializer(&input).cloned() {
                 let qtype =
                     if use_weight_qtype { self.weight_qtype } else { self.activation_qtype };
                 let (q, zp, scale) = if self.options.per_channel && op_level_per_channel {
-                    self.quantize_weight_per_channel(&input, qtype, axis, reduce_range)?
+                    self.quantize_weight_per_channel(&input, weight, qtype, axis, reduce_range)?
                 } else {
-                    self.quantize_initializer(&input, qtype, reduce_range)?
+                    self.quantize_initializer(&input, &weight, qtype, reduce_range)
                 };
                 out.push(&q, &zp, &scale);
             } else if self.contains_tensor(&input) {
@@ -429,21 +426,15 @@ impl<'a, 'o> Quantizer<'a, 'o> {
         Ok(out)
     }
 
-    /// Quantizes a weight per tensor; the names of its quantized value, zero point and scale.
-    pub(crate) fn quantize_initializer(
+    /// Quantizes `weight`, the weight `name` not quantized yet ([`Self::quantize_inputs`] looks first), per tensor; the
+    /// names of its quantized value, zero point and scale.
+    fn quantize_initializer(
         &mut self,
         name: &str,
+        weight: &QInit<'a>,
         qtype: DataType,
         reduce_range: bool,
-    ) -> Result<(String, String, String), QuantizeError> {
-        if let Some(v) = self.quantized.get(name) {
-            return Ok((v.q_name.clone(), v.zp_name.clone(), v.scale_name.clone()));
-        }
-        let weight = self
-            .model
-            .get_initializer(name)
-            .cloned()
-            .ok_or_else(|| QuantizeError::NotAWeight { value: name.to_string() })?;
+    ) -> (String, String, String) {
         let (q_name, zp_name, scale_name) = quantized_names(name);
         let symmetric = if qtype == self.weight_qtype {
             self.is_weight_symmetric(qtype)
@@ -483,13 +474,15 @@ impl<'a, 'o> Quantizer<'a, 'o> {
                 axis: None,
             },
         );
-        Ok((q_name, zp_name, scale_name))
+        (q_name, zp_name, scale_name)
     }
 
-    /// Quantizes a weight per channel of `axis`; the names of its quantized value, zero point and scale.
+    /// Quantizes `weight`, the weight `name`, per channel of `axis`, unless it is quantized already; the names of its
+    /// quantized value, zero point and scale.
     pub(crate) fn quantize_weight_per_channel(
         &mut self,
         name: &str,
+        weight: QInit<'a>,
         qtype: DataType,
         axis: i64,
         reduce_range: bool,
@@ -497,11 +490,6 @@ impl<'a, 'o> Quantizer<'a, 'o> {
         if let Some(v) = self.quantized.get(name) {
             return Ok((v.q_name.clone(), v.zp_name.clone(), v.scale_name.clone()));
         }
-        let weight = self
-            .model
-            .get_initializer(name)
-            .cloned()
-            .ok_or_else(|| QuantizeError::NotAWeight { value: name.to_string() })?;
         let channel_axis = normalize_axis(axis, weight.dims.len())
             .ok_or_else(|| QuantizeError::InvalidAxis { value: name.to_string(), axis })?;
         let channels = weight.dims[channel_axis];
@@ -513,8 +501,8 @@ impl<'a, 'o> Quantizer<'a, 'o> {
         let mut ranges = vec![(f32::INFINITY, f32::NEG_INFINITY, 0usize); channels];
         for (i, &v) in data.iter().enumerate() {
             let r = &mut ranges[channel_of(i)];
-            r.0 = if r.0.is_nan() || v.is_nan() { f32::NAN } else { r.0.min(v) };
-            r.1 = if r.1.is_nan() || v.is_nan() { f32::NAN } else { r.1.max(v) };
+            r.0 = np_minimum(r.0, v);
+            r.1 = np_maximum(r.1, v);
             r.2 += 1;
         }
         let (qmin, qmax) = get_qmin_qmax(qtype, reduce_range, symmetric);

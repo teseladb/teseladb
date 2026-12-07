@@ -191,6 +191,10 @@ fn unused_initializer_and_values_are_dropped() {
     assert!(loaded.weights.is_empty());
     assert_eq!(loaded.model.graph.value_id("unused"), None);
     assert_eq!(loaded.model.graph.value_id("unused_initializer"), None);
+    let a_in = loaded.model.graph.value_id("node_a_in_1").unwrap();
+    assert_eq!(loaded.model.graph.value_name(a_in), "node_a_in_1");
+    // An index past the table names itself.
+    assert_eq!(loaded.model.graph.value_name(1000), "1000");
     // A graph of a single weight and no node.
     let g = graph("graph", &[], &[tensor_floats("node_1_in_2", &[1], &[1.0])], &[], &[]);
     let file = model(8, &[opset13()], &g).finish();
@@ -906,4 +910,123 @@ fn a_section_with_another_version_or_a_bad_tag_is_refused() {
     let mut bytes = write_section(&hand_model()).unwrap();
     bytes[0] = 2;
     assert_eq!(read_section(&bytes, 1).err(), Some(GraphError::SectionVersion { version: 2 }));
+}
+
+/// A model read from a file whose one node `Identity (x) -> y` has `attributes`, and the Constant `nodes` before it.
+fn read_model<'a>(
+    attributes: Vec<crate::onnx::Attribute<'a>>,
+    constants: Vec<crate::onnx::Node<'a>>,
+    x: crate::onnx::TypeInfo<'a>,
+) -> crate::onnx::Model<'a> {
+    use crate::onnx;
+    let mut nodes = constants;
+    nodes.push(onnx::Node {
+        name: "id",
+        op_type: "Identity",
+        domain: "",
+        overload: "",
+        inputs: vec!["x"],
+        outputs: vec!["y"],
+        attributes,
+    });
+    onnx::Model {
+        ir_version: 10,
+        opset_import: vec![onnx::OpsetId { domain: "", version: 17 }],
+        producer_name: "",
+        producer_version: "",
+        domain: "",
+        model_version: 0,
+        graph: onnx::Graph {
+            name: "g",
+            nodes,
+            inputs: vec![onnx::ValueInfo { name: "x", ty: Some(x) }],
+            outputs: vec![onnx::ValueInfo { name: "y", ty: None }],
+            ..onnx::Graph::default()
+        },
+        functions: Vec::new(),
+        metadata: Vec::new(),
+    }
+}
+
+/// The lists of tensors, graphs and types of a node pass to the graph; an attribute without a value, a Constant of a
+/// graph and a value of more dimensions than a shape holds are refused.
+#[test]
+fn a_node_keeps_its_lists_and_the_graph_refuses_what_it_cannot_hold() {
+    use std::borrow::Cow;
+
+    use crate::model::from_onnx;
+    use crate::onnx::{Attribute as A, AttributeValue as V, DimProto, ElemType, Node as N};
+    let f32_type = |rank: usize| crate::onnx::TypeInfo {
+        elem: ElemType::Tensor(DataType::F32),
+        shape: Some(vec![DimProto::Value(1); rank]),
+    };
+    let attribute = |name, value: V<'static>| A {
+        name,
+        ref_attr_name: None,
+        kind: value.kind(),
+        value: Some(value),
+    };
+    let tensor = crate::onnx::TensorProto {
+        name: "",
+        elem: ElemType::Tensor(DataType::F32),
+        dims: vec![1],
+        data: Cow::Owned(1f32.to_le_bytes().to_vec()),
+    };
+    let lists = vec![
+        attribute("ts", V::Tensors(vec![tensor])),
+        attribute(
+            "gs",
+            V::Graphs(vec![crate::onnx::Graph {
+                name: "sub",
+                nodes: vec![N {
+                    name: "pass",
+                    op_type: "Identity",
+                    domain: "",
+                    overload: "",
+                    inputs: vec!["x"],
+                    outputs: vec!["s"],
+                    attributes: Vec::new(),
+                }],
+                outputs: vec![crate::onnx::ValueInfo { name: "s", ty: None }],
+                ..Default::default()
+            }]),
+        ),
+        attribute("tys", V::TypeProtos(vec![f32_type(1)])),
+    ];
+    let loaded = from_onnx(read_model(lists, Vec::new(), f32_type(1))).expect("loads");
+    let node = &loaded.model.graph.nodes[0];
+    assert!(
+        matches!(node.attribute("ts").map(|a| &a.value), Some(AttrValue::Tensors(t)) if t.len() == 1)
+    );
+    assert!(
+        matches!(node.attribute("gs").map(|a| &a.value), Some(AttrValue::Graphs(g)) if g.len() == 1)
+    );
+    assert!(
+        matches!(node.attribute("tys").map(|a| &a.value), Some(AttrValue::Types(t)) if t.len() == 1)
+    );
+
+    let no_value =
+        A { name: "a", ref_attr_name: None, kind: crate::onnx::AttributeKind::Int, value: None };
+    assert_eq!(
+        from_onnx(read_model(vec![no_value], Vec::new(), f32_type(1))).err(),
+        Some(GraphError::AttributeWithoutValue { node: "id".into(), attribute: "a".into() })
+    );
+    let constant = N {
+        name: "c",
+        op_type: "Constant",
+        domain: "",
+        overload: "",
+        inputs: Vec::new(),
+        outputs: vec!["k"],
+        attributes: vec![attribute("g", V::Graph(crate::onnx::Graph::default()))],
+    };
+    assert_eq!(
+        from_onnx(read_model(Vec::new(), vec![constant], f32_type(1))).err(),
+        Some(GraphError::UnsupportedConstant { node: "c".into(), kind: "graphs" })
+    );
+    let too_deep = from_onnx(read_model(Vec::new(), Vec::new(), f32_type(9))).err();
+    assert!(
+        matches!(too_deep, Some(GraphError::Shape { ref value, .. }) if value == "x"),
+        "{too_deep:?}"
+    );
 }

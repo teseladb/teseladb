@@ -254,8 +254,9 @@ pub fn add_default_attributes(graph: &mut Graph) {
     for node in &mut graph.nodes {
         if let Ok(registered) = schema::resolve(node) {
             for attr in registered.schema.attributes {
+                // An attribute with a default is never required: `schema::with_default` is the one that gives one.
                 let Some(default) = attr.default else { continue };
-                if attr.required || node.attribute(attr.name).is_some() {
+                if node.attribute(attr.name).is_some() {
                     continue;
                 }
                 node.attributes
@@ -692,6 +693,10 @@ impl<'a> GraphInferencer<'a> for Subgraphs<'_, 'a, '_> {
             }
         })
     }
+
+    fn table_tensor(&self, index: u32) -> Option<(DataType, Vec<usize>)> {
+        self.engine.weight(index).ok().map(|w| (w.dtype, w.dims.clone()))
+    }
 }
 
 fn value_name(graph: &Graph, id: u32) -> Result<&str, InferenceError> {
@@ -791,11 +796,10 @@ fn apply_attribute(
     a: &Attribute,
     b: &mut Attribute,
 ) -> Result<(), InferenceError> {
+    // Inference enters only the subgraphs of the operators that have one (If, Loop, Scan); no schema declares a list of
+    // graphs, so the graphs of such an attribute have nothing inferred to write.
     match (&a.value, &mut b.value) {
         (AttrValue::Graph(g), AttrValue::Graph(h)) => apply(inferred, g, h),
-        (AttrValue::Graphs(gs), AttrValue::Graphs(hs)) => {
-            gs.iter().zip(hs.iter_mut()).try_for_each(|(g, h)| apply(inferred, g, h))
-        }
         _ => Ok(()),
     }
 }

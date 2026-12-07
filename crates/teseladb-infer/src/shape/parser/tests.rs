@@ -9,6 +9,8 @@ use super::proto::{DimText, TypeText, code};
 use super::{ParseResult, Parser};
 use crate::schema::AttrType;
 
+mod cases;
+
 /// Parses all of `text` with `f`, as the original's `Parse` helper: the parse succeeds and nothing is left.
 fn parse<'t, T>(text: &'t str, f: impl FnOnce(&mut Parser<'t>) -> ParseResult<T>) -> T {
     let mut p = Parser::new(text);
@@ -136,6 +138,16 @@ fn attribute_test() {
     let a = parse("type = float[3]", Parser::parse_attribute);
     assert_eq!(a.ty, Some(AttrType::TypeProto));
     assert!(matches!(a.tp, Some(TypeText::Tensor { elem: code::FLOAT, .. })));
+}
+
+/// Numbers the text does not write as numbers are refused: a leading point, a word longer than `infinity`, an
+/// exponent with no digits, in a float and in a tensor of doubles.
+#[test]
+fn malformed_numbers_are_refused() {
+    fails("x : float = .5", Parser::parse_attribute);
+    fails("x : float = infinityinfinity", Parser::parse_attribute);
+    fails("x : float = 1e", Parser::parse_attribute);
+    fails("x = double[1] {1e}", Parser::parse_attribute);
 }
 
 #[test]

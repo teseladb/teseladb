@@ -279,6 +279,35 @@ fn group_query_attention_checks_its_output_of_products() {
     assert_eq!(out[3], typed(F32));
 }
 
+/// No key and value heads: no present shape; a query of no known batch: an output of products with a type alone; a
+/// past of no length and no total data: a present of no known length.
+#[test]
+fn group_query_attention_without_key_heads_or_known_batch_shapes_less() {
+    let q = || fixed(&[1, 3, 8]);
+    let kv = || fixed(&[1, 3, 4]);
+    let no_kv_heads = OneNode::new(MS, "GroupQueryAttention")
+        .input("query", F32, &[1, 3, 8])
+        .input("key", F32, &[1, 3, 4])
+        .input("value", F32, &[1, 3, 4])
+        .missing()
+        .missing()
+        .input("seqlens_k", I32, &[1])
+        .weight("total_sequence_length", I32, &[], 8i32.to_le_bytes().to_vec())
+        .int("num_heads", 4)
+        .outputs(&["y", "present_key", "present_value"]);
+    assert_eq!(infers(&no_kv_heads)[1], typed(F32));
+    let past = || fixed(&[1, 2, 5, 2]);
+    let batch = dims(&[None, Some(3), Some(8)]);
+    let out = infers(
+        &gqa(batch, kv(), past(), Some(8))
+            .outputs(&["y", "present_key", "present_value", "qk"])
+            .int("qk_output", 1),
+    );
+    assert_eq!(out[3], typed(F32));
+    let empty_past = infers(&gqa(q(), kv(), fixed(&[1, 2, 0, 2]), Some(0)));
+    assert_eq!(empty_past[1], Some((F32, dims(&[Some(1), Some(2), None, Some(2)]))));
+}
+
 /// A `LinearAttention` of `query`, a key, `value` and `state`, of 2 heads each unless `heads` says otherwise.
 fn linear(query: Option<Vec<Dim>>, value: Option<Vec<Dim>>, state: bool, heads: i64) -> OneNode {
     let node = OneNode::new(MS, "LinearAttention")

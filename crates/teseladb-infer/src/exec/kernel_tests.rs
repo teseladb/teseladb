@@ -16,7 +16,7 @@ use super::registry::{
 };
 use crate::model::{AttrValue, Attribute, Graph, Node, Value, ValueType};
 use crate::schema::{AttrType, SchemaError};
-use crate::tensor::{DataType, JobMemory, Tensor, TensorError, TensorShape};
+use crate::tensor::{DataType, JobMemory, SymbolicShape, Tensor, TensorError, TensorShape};
 
 const ELU: &str = "Elu";
 const RELU: &str = "Relu";
@@ -590,4 +590,88 @@ fn a_kernel_keeps_no_weight_unless_it_packs_it() {
     let mut memory = JobMemory::new(64);
     let weight = vector(&[1.0], &mut memory);
     assert_eq!(kernel.pre_pack(1, &weight), Ok(false));
+    assert_eq!(kernel.math_kernels(), (None, None));
+}
+
+#[test]
+fn a_kernel_reads_the_floats_and_string_attributes_and_the_declared_shapes_of_its_node() {
+    let mut graph = one_node(ELU, "", 6, &[Some(DataType::F32), Some(DataType::F32)], 1);
+    let def = elu("").since_version(6).build();
+    let info = KernelInfo::new(&graph.nodes[0], &graph, &def);
+    assert_eq!(info.input_shape(0), None);
+    assert_eq!(info.input_shape(3), None);
+    assert_eq!(
+        info.attr_floats("scales"),
+        Err(KernelError::MissingAttribute { name: "scales".into() })
+    );
+    assert_eq!(
+        info.attr_string("mode"),
+        Err(KernelError::MissingAttribute { name: "mode".into() })
+    );
+    assert_eq!(info.attr_string_or("mode", b"linear"), Ok(&b"linear"[..]));
+
+    let shape = SymbolicShape::from_fixed(&TensorShape::new(&[2, 3]).expect("shape"));
+    graph.values[0].ty = Some(ValueType { dtype: DataType::F32, shape: Some(shape.clone()) });
+    graph.nodes[0]
+        .attributes
+        .push(Attribute { name: "scales".into(), value: AttrValue::Floats(vec![0.5, 2.0]) });
+    graph.nodes[0]
+        .attributes
+        .push(Attribute { name: "mode".into(), value: AttrValue::String(b"nearest".to_vec()) });
+    let info = KernelInfo::new(&graph.nodes[0], &graph, &def);
+    assert_eq!(info.input_shape(0), Some(&shape));
+    assert_eq!(info.attr_floats("scales"), Ok(&[0.5f32, 2.0][..]));
+    assert_eq!(info.attr_string("mode"), Ok(&b"nearest"[..]));
+    assert_eq!(info.attr_string_or("mode", b"linear"), Ok(&b"nearest"[..]));
+    assert_eq!(
+        info.attr_floats("mode"),
+        Err(KernelError::AttributeType {
+            name: "mode".into(),
+            expected: AttrType::Floats,
+            actual: AttrType::String,
+        })
+    );
+    assert_eq!(
+        info.attr_string_or("scales", b""),
+        Err(KernelError::AttributeType {
+            name: "scales".into(),
+            expected: AttrType::String,
+            actual: AttrType::Floats,
+        })
+    );
+}
+
+#[test]
+fn a_kernel_sets_whole_outputs_once_and_of_their_type() {
+    let graph = one_node(ADD, ONNX_DOMAIN_CONTRIB, 1, &[Some(DataType::F32); 3], 2);
+    let mut outputs = [KernelOutput::new(DataType::F32), KernelOutput::unused()];
+    let mut memory = JobMemory::new(256);
+    let mut ctx = KernelContext::new(&graph.nodes[0], &[], &mut outputs, &mut memory, &Sequential);
+    assert_eq!(ctx.domain(), ONNX_DOMAIN_CONTRIB);
+    let debug = format!("{ctx:?}");
+    assert!(debug.contains("KernelContext") && debug.contains("threads: 1"), "{debug}");
+
+    // An output past the node's and one the node does not produce give the tensor back.
+    let past = vector(&[1.0], ctx.memory());
+    assert_eq!(ctx.set_output(5, past), Ok(()));
+    let unused = vector(&[1.0], ctx.memory());
+    assert_eq!(ctx.set_output(1, unused), Ok(()));
+    assert_eq!(ctx.memory().used(), 0);
+
+    let ints = Tensor::from_vec(TensorShape::new(&[1]).expect("shape"), vec![3i64], ctx.memory())
+        .expect("tensor");
+    let refused = ctx.set_output(0, ints).expect_err("another type");
+    assert!(matches!(&refused, KernelError::Invalid(r) if r.contains("of type")), "{refused:?}");
+    assert_eq!(ctx.memory().used(), 0);
+
+    let first = vector(&[1.0, 2.0], ctx.memory());
+    assert_eq!(ctx.set_output(0, first), Ok(()));
+    let second = vector(&[3.0], ctx.memory());
+    let twice = ctx.set_output(0, second).expect_err("set twice");
+    assert_eq!(twice, KernelError::Invalid("output 0 set twice".into()));
+    assert_eq!(ctx.memory().used(), 8);
+    assert_eq!(outputs[0].tensor().map(|t| t.to_vec::<f32>()), Some(Ok(vec![1.0, 2.0])));
+    assert!(outputs[1].tensor().is_none());
+    outputs[0].take().expect("output").release(&mut memory);
+    assert_eq!(memory.used(), 0);
 }

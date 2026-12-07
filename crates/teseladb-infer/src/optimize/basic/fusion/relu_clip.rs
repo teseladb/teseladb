@@ -6,7 +6,9 @@
 use super::STANDARD;
 use crate::model::{AttrValue, Attribute, Node, Weight};
 use crate::optimize::OptimizeError;
-use crate::optimize::graph_edit::{Editor, is_supported_optype_version_and_domain, weight_f64s};
+use crate::optimize::graph_edit::{
+    Editor, found, is_supported_optype_version_and_domain, weight_f64s,
+};
 use crate::optimize::rule::{RewriteRule, RuleEffect};
 use crate::tensor::DataType;
 
@@ -87,9 +89,9 @@ impl RewriteRule for FuseReluClip {
             return Ok(RuleEffect::None);
         };
         let relu_name = graph.node(node).map(|n| n.name.clone()).unwrap_or_default();
-        if !graph.remove_node_and_merge(node) {
-            return Ok(RuleEffect::None);
-        }
+        // The condition found the Relu removable.
+        let removable = found(graph.removable_node(node), self.name())?;
+        graph.remove_node_and_merge(removable);
         match change {
             NewMin::Keep => {}
             NewMin::Attribute => {

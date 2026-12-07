@@ -135,18 +135,6 @@ pub struct ConstData<'a> {
 }
 
 impl ConstData<'_> {
-    /// Number of elements.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.bytes.len() / self.dtype.size()
-    }
-
-    /// Whether it has no elements.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
-    }
-
     /// The elements as integers, for an integer type.
     #[must_use]
     pub fn ints(&self) -> Option<Vec<i64>> {
@@ -197,6 +185,10 @@ pub trait GraphInferencer<'a> {
         graph: &'a Graph,
         inputs: &[Option<TypeInfo>],
     ) -> Result<Vec<Option<TypeInfo>>, InferenceFailure>;
+
+    /// The element type and the sizes of tensor `index` of the model's table, which a tensor attribute may name in
+    /// place of holding its value (`None` when the table has no such tensor).
+    fn table_tensor(&self, index: u32) -> Option<(DataType, Vec<usize>)>;
 }
 
 /// The node an inference function reads and the outputs it writes.
@@ -314,6 +306,12 @@ impl<'a, 'g> InferenceContext<'a, 'g> {
         self.symbolic.get(i).and_then(Option::as_ref)
     }
 
+    /// The element type and the sizes of tensor `index` of the model's table, as [`GraphInferencer::table_tensor`].
+    #[must_use]
+    pub fn table_tensor(&self, index: u32) -> Option<(DataType, Vec<usize>)> {
+        self.graphs.table_tensor(index)
+    }
+
     /// The attribute of a name.
     #[must_use]
     pub fn attribute(&self, name: &str) -> Option<&'a Attribute> {
@@ -324,12 +322,6 @@ impl<'a, 'g> InferenceContext<'a, 'g> {
     #[must_use]
     pub fn attr_int(&self, name: &str, default: i64) -> i64 {
         self.attribute(name).and_then(Attribute::as_int).unwrap_or(default)
-    }
-
-    /// A float attribute, or `default`.
-    #[must_use]
-    pub fn attr_float(&self, name: &str, default: f32) -> f32 {
-        self.attribute(name).and_then(Attribute::as_float).unwrap_or(default)
     }
 
     /// A list of integers attribute.
@@ -566,18 +558,4 @@ impl<'a, 'g> InferenceContext<'a, 'g> {
             Some(_) => Err(fail("shape input must be 1D tensor")),
         }
     }
-}
-
-/// Reads an axis attribute relative to a rank, as the format does.
-///
-/// # Errors
-///
-/// An axis outside `[-rank, rank)`.
-pub fn normalize_axis(axis: i64, rank: usize, what: &str) -> Result<usize, InferenceFailure> {
-    let r = i64::try_from(rank).unwrap_or(i64::MAX);
-    if axis < -r || axis >= r {
-        return Err(fail(format!("{what} {axis} is out of bounds for tensor of rank {rank}")));
-    }
-    // In range, so not negative after the adjustment and under the rank.
-    Ok(usize::try_from(if axis < 0 { axis + r } else { axis }).unwrap_or(0))
 }

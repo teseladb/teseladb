@@ -36,6 +36,10 @@ use crate::plan::memory_plan::PlanCache;
 use crate::plan::prepare::prepare;
 use crate::tensor::{DataType, Dim, JobMemory, SymbolicShape, Tensor, TensorError, TensorShape};
 
+mod executor_cases;
+mod loop_cases;
+mod scan_cases;
+
 /// The last opset the test models import.
 const LAST_TEST_OPSET: i64 = 17;
 /// Memory of a thread that holds every test job.

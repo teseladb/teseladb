@@ -142,12 +142,11 @@ impl<'k> ConstantFolding<'k> {
             .collect()
     }
 
-    /// Whether node `index` can be folded, its inputs taken as constants when `skip_inputs_check`.
-    fn can_fold(&self, graph: &Editor, index: usize, skip_inputs_check: bool) -> bool {
+    /// Whether node `index` is of a kind that can be folded once its inputs are constants: deterministic and
+    /// without subgraphs.
+    fn can_fold(graph: &Editor, index: usize) -> bool {
         graph.node(index).is_some_and(|n| {
-            is_operation_deterministic(&n.domain, &n.op_type)
-                && n.subgraphs().next().is_none()
-                && (skip_inputs_check || self.constant_inputs(graph, index).is_some())
+            is_operation_deterministic(&n.domain, &n.op_type) && n.subgraphs().next().is_none()
         })
     }
 
@@ -166,8 +165,8 @@ impl<'k> ConstantFolding<'k> {
         }
         let Some(q) = single(x) else { return false };
         graph.node(q).is_some_and(|n| n.op_type == QUANTIZE_LINEAR)
-            && self.can_fold(graph, x, true)
-            && self.can_fold(graph, q, true)
+            && Self::can_fold(graph, x)
+            && Self::can_fold(graph, q)
     }
 
     /// Whether the outputs of node `index` fit in the limit, as worked out before it runs.
@@ -306,17 +305,17 @@ fn update_shape_inference(
             mini.initializers.push(crate::model::Initializer { value: m, tensor });
         }
     }
+    // `node_graph` gives each output of the node a value of the mini graph.
     for m in mini_node.outputs.iter().flatten() {
-        if let Some(value) = mini.values.get_mut(*m as usize) {
-            value.ty = None;
-        }
+        mini.values[*m as usize].ty = None;
     }
     let inferred = infer_graph(&mini, weights).map_err(folding_error)?;
     let outputs: Vec<(u32, u32)> =
         node.outputs.iter().zip(&mini_node.outputs).filter_map(|(&v, &m)| Some((v?, m?))).collect();
     for (v, m) in outputs {
-        let ty = inferred.value(m).and_then(|x| x.ty.clone());
-        if let (Some(ty), Some(value)) = (ty, graph.values.get_mut(v as usize)) {
+        // `v` is an output of a node of the graph, so a value of it.
+        if let Some(ty) = inferred.value(m).and_then(|x| x.ty.clone()) {
+            let value = &mut graph.values[v as usize];
             let shape = match value.ty.as_ref().and_then(|t| t.shape.as_ref()) {
                 Some(existing) => merge_shape_info(ty.shape.as_ref(), existing),
                 None => ty.shape,
@@ -441,9 +440,8 @@ fn set_weight_bytes(
 ) {
     let name = graph.value_name(value).to_string();
     let shape = SymbolicShape::new(dims.iter().map(|&d| Dim::Value(d)).collect()).ok();
-    if let Some(v) = graph.values.get_mut(value as usize) {
-        v.ty = Some(ValueType { dtype, shape });
-    }
+    // `value` is an output of a node of the graph.
+    graph.values[value as usize].ty = Some(ValueType { dtype, shape });
     let tensor = u32::try_from(weights.len()).unwrap_or(u32::MAX);
     weights.push(Weight { name, dtype, dims, data: data.into() });
     graph.initializers.push(crate::model::Initializer { value, tensor });
@@ -574,17 +572,19 @@ fn fold_if_node(
     let Some(tensor) = graph.constant_value(node.inputs.first().copied().flatten()) else {
         return Ok(false);
     };
-    let Some(weight) = weights.get(tensor as usize) else { return Ok(false) };
-    if weight.dims.iter().product::<usize>() != 1 || weight.data.is_empty() {
+    let weight = weights.get(tensor as usize);
+    let Some(&first) =
+        weight.filter(|w| w.dims.iter().product::<usize>() == 1).and_then(|w| w.data.first())
+    else {
         return Err(OptimizeError::new(
             "ConstantFolding",
             &format!(
                 "If node condition initializer: '{}' is expected to have a single boolean element",
-                weight.name
+                weight.map_or("", |w| w.name.as_str())
             ),
         ));
-    }
-    Ok(inline_if_subgraph(graph, index, weight.data[0] != 0))
+    };
+    Ok(inline_if_subgraph(graph, index, first != 0))
 }
 
 impl GraphTransformer for ConstantFolding<'_> {
@@ -620,9 +620,10 @@ impl GraphTransformer for ConstantFolding<'_> {
             } else if op_type == SHAPE {
                 self.fold_shape_node(graph, weights, index)?
             } else {
-                if !self.can_fold(graph, index, false) {
+                if !Self::can_fold(graph, index) {
                     continue;
                 }
+                let Some(tensors) = self.constant_inputs(graph, index) else { continue };
                 if self.skip_dequantize_linear
                     && op_type == DEQUANTIZE_LINEAR
                     && !self.can_fold_qdq_node_unit(graph, index)
@@ -632,7 +633,6 @@ impl GraphTransformer for ConstantFolding<'_> {
                 if !self.fits(graph, weights, index) {
                     continue;
                 }
-                let Some(tensors) = self.constant_inputs(graph, index) else { continue };
                 self.fold_node(graph, weights, index, &tensors)?
             };
             modified |= folded;

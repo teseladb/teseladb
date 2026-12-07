@@ -556,10 +556,8 @@ fn attention(ctx: Ctx<'_, '_, '_>) -> Res {
             } else if v.len() == 3 && q.len() == 3 {
                 kv_sequence_length = dim_value(&v[1]);
                 let q_heads = ctx.attr_int("q_num_heads", 0);
+                // A query of 3 dimensions has both counts of heads, checked above.
                 let kv_heads = ctx.attr_int("kv_num_heads", 0);
-                if ctx.attribute("kv_num_heads").is_none() {
-                    return Err(fail_type("3D inputs expected to have kv_num_heads attribute."));
-                }
                 let v_head = if kv_heads == 0 { 0 } else { dim_value(&v[2]) / kv_heads };
                 out.push(symbolic::dim(v_head * q_heads));
                 ctx.set_shape(0, out);
@@ -590,7 +588,8 @@ fn attention(ctx: Ctx<'_, '_, '_>) -> Res {
             }
             if let (true, Some(past)) = (kv_sequence_length > 0, symbolic::value(&pk[2])) {
                 let total = symbolic::dim(kv_sequence_length + past);
-                if ctx.has_output(3) && qk.len() == 4 {
+                // A known length of the key and value sequences comes with the four sizes of `qk`.
+                if ctx.has_output(3) {
                     qk[3] = total.clone();
                     ctx.set_shape(3, qk);
                 }

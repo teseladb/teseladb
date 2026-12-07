@@ -333,17 +333,6 @@ pub enum SchemaError {
         /// Most.
         max: usize,
     },
-    /// More inputs or outputs than declared, and the last is not variadic.
-    MoreThanDeclared {
-        /// The node.
-        node: String,
-        /// `inputs` or `outputs`.
-        what: &'static str,
-        /// Its number.
-        count: usize,
-        /// Declared.
-        declared: usize,
-    },
     /// A single input or output left out.
     MissingSingle {
         /// The node.
@@ -410,10 +399,6 @@ impl fmt::Display for SchemaError {
             SchemaError::Count { node, what, count, min, max } => {
                 write!(f, "{node} has {what} size {count} not in range [min={min}, max={max}].")
             }
-            SchemaError::MoreThanDeclared { node, what, count, declared } => write!(
-                f,
-                "Node ({node}) has more {what} ({count}) than declared ({declared}) in op definition."
-            ),
             SchemaError::MissingSingle { node, what, index } => write!(
                 f,
                 "Node ({node})'s {what} {index} is marked single but has an empty string in the graph"
@@ -514,8 +499,8 @@ impl OpSchema {
         }
         self.verify_input_num(node.inputs.len(), &node.name)?;
         self.verify_output_num(node.outputs.len(), &node.name)?;
-        verify_values(&node.name, "inputs", "input", self.inputs, &node.inputs)?;
-        verify_values(&node.name, "outputs", "output", self.outputs, &node.outputs)?;
+        verify_values(&node.name, "input", self.inputs, &node.inputs)?;
+        verify_values(&node.name, "output", self.outputs, &node.outputs)?;
         let mut seen = BTreeSet::new();
         for a in &node.attributes {
             if !seen.insert(a.name.as_str()) {
@@ -552,25 +537,16 @@ fn is_internal_symbol(name: &str) -> bool {
     name.starts_with("__")
 }
 
+/// Checks that no value of a single parameter is missing. The values past the parameters belong to a last variadic
+/// one: [`OpSchema::verify`] counts them first, and a schema whose last parameter is not variadic takes no more values
+/// than it declares (`every_schema_counts_no_more_values_than_it_declares`), the original's «more than declared» check.
 fn verify_values(
     node: &str,
-    plural: &'static str,
     what: &'static str,
     formal: &[FormalParameter],
     values: &[Option<u32>],
 ) -> Result<(), SchemaError> {
-    for (index, value) in values.iter().enumerate() {
-        let Some(param) = formal.get(index) else {
-            if formal.last().is_some_and(|p| p.option == FormalOption::Variadic) {
-                break;
-            }
-            return Err(SchemaError::MoreThanDeclared {
-                node: node.to_string(),
-                what: plural,
-                count: values.len(),
-                declared: formal.len(),
-            });
-        };
+    for (index, (value, param)) in values.iter().zip(formal).enumerate() {
         if value.is_none() && param.option == FormalOption::Single {
             return Err(SchemaError::MissingSingle { node: node.to_string(), what, index });
         }

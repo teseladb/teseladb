@@ -323,35 +323,40 @@ fn transposed<'a>(
     })
 }
 
+/// Gives the weights of a name, which the caller has just found or made, new dimensions.
+fn set_dims(q: &mut Quantizer<'_, '_>, name: &str, dims: &[usize]) {
+    for t in q.model.initializers.iter_mut().filter(|t| t.name == name) {
+        t.dims = dims.to_vec();
+    }
+}
+
 /// LSTM to DynamicQuantizeLSTM (`LSTMQuant`): W and R per channel in signed 8 bits, transposed to
 /// `[directions, input, 4 * hidden]`.
 fn lstm(q: &mut Quantizer<'_, '_>, node: QNode) -> Result<(), QuantizeError> {
     let (w_name, r_name) = (input_or_empty(&node, 1), input_or_empty(&node, 2));
-    if !q.is_valid_quantize_weight(&w_name) || !q.is_valid_quantize_weight(&r_name) {
+    // W and R float weights of three dimensions, or the LSTM stays in floats.
+    let float_weight =
+        |n: &str| q.model.get_initializer(n).filter(|t| t.dtype == DataType::F32).cloned();
+    let (Some(w), Some(r)) = (float_weight(&w_name), float_weight(&r_name)) else {
         base_quantize(q, node);
         return Ok(());
-    }
-    let dims = |q: &Quantizer<'_, '_>, n: &str| {
-        q.model.get_initializer(n).map(|t| t.dims.clone()).unwrap_or_default()
     };
-    let (w_dims, r_dims) = (dims(q, &w_name), dims(q, &r_name));
-    let (&[w_dirs, w_4h, w_in], &[r_dirs, r_4h, r_hidden]) = (w_dims.as_slice(), r_dims.as_slice())
+    let (&[w_dirs, w_4h, w_in], &[r_dirs, r_4h, r_hidden]) = (w.dims.as_slice(), r.dims.as_slice())
     else {
         base_quantize(q, node);
         return Ok(());
     };
     let per_channel = q.options.per_channel;
-    if per_channel {
-        for (name, d) in
-            [(&w_name, vec![w_dirs * w_4h, w_in]), (&r_name, vec![r_dirs * r_4h, r_hidden])]
-        {
-            if let Some(t) = q.model.get_initializer_mut(name) {
-                t.dims = d;
-            }
-        }
-    }
-    let (wq, wzp, wscale) = q.quantize_weight_per_channel(&w_name, DataType::I8, 0, true)?;
-    let (rq, rzp, rscale) = q.quantize_weight_per_channel(&r_name, DataType::I8, 0, true)?;
+    let (w, r) = if per_channel {
+        let (w_2d, r_2d) = (vec![w_dirs * w_4h, w_in], vec![r_dirs * r_4h, r_hidden]);
+        set_dims(q, &w_name, &w_2d);
+        set_dims(q, &r_name, &r_2d);
+        (QInit { dims: w_2d, ..w }, QInit { dims: r_2d, ..r })
+    } else {
+        (w, r)
+    };
+    let (wq, wzp, wscale) = q.quantize_weight_per_channel(&w_name, w, DataType::I8, 0, true)?;
+    let (rq, rzp, rscale) = q.quantize_weight_per_channel(&r_name, r, DataType::I8, 0, true)?;
     let w_t = transposed(q.model.get_initializer(&wq), w_dirs, w_4h, w_in);
     let r_t = transposed(q.model.get_initializer(&rq), r_dirs, r_4h, r_hidden);
     q.model.remove_initializer(&wq);
@@ -366,9 +371,7 @@ fn lstm(q: &mut Quantizer<'_, '_>, node: QNode) -> Result<(), QuantizeError> {
             (&rzp, [r_dirs, r_4h]),
             (&rscale, [r_dirs, r_4h]),
         ] {
-            if let Some(t) = q.model.get_initializer_mut(name) {
-                t.dims = d.to_vec();
-            }
+            set_dims(q, name, &d);
         }
     }
     let mut inputs = vec![input_or_empty(&node, 0), wq, rq];

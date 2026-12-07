@@ -75,7 +75,7 @@ struct Builder {
 /// The nodes of a text that the builder writes; the texts of this module parse (the crate's tests build each one).
 fn nodes(text: &str) -> Vec<NodeText> {
     let mut p = Parser::new(text);
-    p.parse_node_list().unwrap_or_else(|e| panic!("a builder's text does not parse: {e}\n{text}"))
+    p.parse_node_list().expect("a builder's text parses")
 }
 
 /// The element type code of a tensor input, when known.
@@ -361,31 +361,34 @@ fn rms_normalization_23(ctx: &BuildContext<'_>) -> Option<Vec<NodeText>> {
     )))
 }
 
-const fn builder(name: &'static str, since: i64, opset: i64, build: BuildFn) -> Builder {
-    Builder { name, since, opset, build }
+/// A builder, written as a literal so that the table needs no function.
+macro_rules! builder {
+    ($name:expr, $since:expr, $opset:expr, $build:expr) => {
+        Builder { name: $name, since: $since, opset: $opset, build: $build }
+    };
 }
 
 /// Every builder, by schema and opset.
 const BUILDERS: &[Builder] = &[
-    builder("Attention", 23, 23, attention_23),
-    builder("Attention", 24, 24, attention_24),
-    builder("CastLike", 15, 15, cast_like_15),
-    builder("CastLike", 19, 19, cast_like_19),
-    builder("CastLike", 21, 21, cast_like_19),
-    builder("CastLike", 23, 23, cast_like_19),
-    builder("CastLike", 24, 24, cast_like_19),
-    builder("CastLike", 25, 25, cast_like_19),
-    builder("Celu", 12, 12, celu_12),
-    builder("Clip", 13, 13, clip_13),
-    builder("Gelu", 20, 20, gelu_20),
-    builder("LayerNormalization", 17, 17, layer_normalization_17),
-    builder("LayerNormalization", 17, 18, layer_normalization_18),
-    builder("LogSoftmax", 13, 13, log_softmax_13),
-    builder("RMSNormalization", 23, 23, rms_normalization_23),
-    builder("RotaryEmbedding", 23, 23, rotary_embedding_23),
-    builder("LogSoftmax", 13, 18, log_softmax_18),
-    builder("Softmax", 13, 13, softmax_13),
-    builder("Softmax", 13, 18, softmax_18),
+    builder!("Attention", 23, 23, attention_23),
+    builder!("Attention", 24, 24, attention_24),
+    builder!("CastLike", 15, 15, cast_like_15),
+    builder!("CastLike", 19, 19, cast_like_19),
+    builder!("CastLike", 21, 21, cast_like_19),
+    builder!("CastLike", 23, 23, cast_like_19),
+    builder!("CastLike", 24, 24, cast_like_19),
+    builder!("CastLike", 25, 25, cast_like_19),
+    builder!("Celu", 12, 12, celu_12),
+    builder!("Clip", 13, 13, clip_13),
+    builder!("Gelu", 20, 20, gelu_20),
+    builder!("LayerNormalization", 17, 17, layer_normalization_17),
+    builder!("LayerNormalization", 17, 18, layer_normalization_18),
+    builder!("LogSoftmax", 13, 13, log_softmax_13),
+    builder!("RMSNormalization", 23, 23, rms_normalization_23),
+    builder!("RotaryEmbedding", 23, 23, rotary_embedding_23),
+    builder!("LogSoftmax", 13, 18, log_softmax_18),
+    builder!("Softmax", 13, 13, softmax_13),
+    builder!("Softmax", 13, 18, softmax_18),
 ];
 
 fn builders_of(s: &OpSchema) -> impl Iterator<Item = &'static Builder> {

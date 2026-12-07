@@ -190,6 +190,30 @@ fn validate_external_data_path() {
     assert_eq!(validate_location(".."), Err("directory"));
     assert_eq!(validate_location("."), Err("directory"));
     assert_eq!(validate_location("data\0.bin"), Err("control character"));
+    assert_eq!(validate_location("\\data.bin"), Err("absolute path"));
+    assert_eq!(validate_location(&"d".repeat(256)), Err("too long"));
+    assert_eq!(validate_location(&"d".repeat(255)), Ok(()));
+}
+
+/// Empty `offset` and `length` entries are left to their defaults; a number with other characters than digits is
+/// refused with its key.
+#[test]
+fn external_entries_skip_empty_numbers_and_refuse_ones_that_are_not_decimal() {
+    let info =
+        ExternalInfo::from_entries("w", &[("location", "w.bin"), ("offset", ""), ("length", "")])
+            .expect("read");
+    assert_eq!((info.offset, info.length), (0, None));
+    for value in ["-1", "0x10", "1 "] {
+        let e = ExternalInfo::from_entries("w", &[("location", "w.bin"), ("offset", value)])
+            .expect_err("refused");
+        assert_eq!(
+            e,
+            OnnxError::ExternalEntry {
+                tensor: "w".into(),
+                reason: "failed to parse value of 'offset'".into()
+            }
+        );
+    }
 }
 
 #[test]
@@ -419,6 +443,10 @@ fn external_data_file_too_small_or_offset_past_its_end() {
     );
     let t = tensor_external("far", FLOAT, &[0], &[("location", "ext.bin"), ("offset", "17")]);
     let file = model_with_initializer(&t);
+    assert!(matches!(read_initializer(&file, &files), Err(OnnxError::ExternalOutOfBounds { .. })));
+    // A length whose end does not fit in the sizes of memory is past the end of the file too.
+    let entries = [("location", "ext.bin"), ("offset", "8"), ("length", "18446744073709551615")];
+    let file = model_with_initializer(&tensor_external("huge", FLOAT, &[4], &entries));
     assert!(matches!(read_initializer(&file, &files), Err(OnnxError::ExternalOutOfBounds { .. })));
     let t = tensor_external("valid_external", FLOAT, &[4], &[("location", "ext.bin")]);
     let file = model_with_initializer(&t);

@@ -231,7 +231,7 @@ fn update_subgraph_when_removing_node(nested: bool) {
     let graph = removal_graph(true, nested);
     let mut editor = Editor::new(graph);
     assert!(editor.can_remove_node(1));
-    assert!(editor.remove_node_and_merge(1));
+    editor.remove_node_and_merge(editor.removable_node(1).expect("removable"));
     let graph = editor.into_graph();
     let if_node = node_named(&graph, "if");
     let first_output = name_of(&graph, node_named(&graph, "id_0").outputs[0]).to_string();
@@ -286,7 +286,7 @@ fn multi_edge_removal_nodes() {
     assert_eq!(editor.input_edges(2).len(), 1);
     assert_eq!(editor.output_edges(2).len(), 2);
 
-    assert!(editor.remove_node_and_merge(2));
+    editor.remove_node_and_merge(editor.removable_node(2).expect("removable"));
     assert_eq!(editor.node_count(), 4);
     assert_eq!(editor.output_edges(0).len(), 3);
     for i in [3, 4] {
@@ -298,7 +298,7 @@ fn multi_edge_removal_nodes() {
         );
     }
 
-    assert!(editor.remove_node_and_merge(0));
+    editor.remove_node_and_merge(editor.removable_node(0).expect("removable"));
     assert_eq!(editor.node_count(), 3);
     for i in [1, 3, 4] {
         let input = editor.node(i).expect("the node").inputs[0].expect("an input");
@@ -323,10 +323,10 @@ fn multi_output_remove_node() {
     // Both outputs of do_0 are read downstream.
     assert!(!editor.can_remove_node(0));
     assert!(editor.can_remove_node(1));
-    assert!(editor.remove_node_and_merge(1));
+    editor.remove_node_and_merge(editor.removable_node(1).expect("removable"));
     assert!(!editor.is_output_used(0, 0));
     assert!(editor.can_remove_node(0));
-    assert!(editor.remove_node_and_merge(0));
+    editor.remove_node_and_merge(editor.removable_node(0).expect("removable"));
     assert_checks(&editor.into_graph(), &[]);
 }
 
@@ -546,10 +546,12 @@ impl RewriteRule for RemoveIdentity {
         _: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        Ok(if graph.remove_node_and_merge(node) {
-            RuleEffect::RemovedCurrentNode
-        } else {
-            RuleEffect::None
+        Ok(match graph.removable_node(node) {
+            Some(removable) => {
+                graph.remove_node_and_merge(removable);
+                RuleEffect::RemovedCurrentNode
+            }
+            None => RuleEffect::None,
         })
     }
 }
@@ -576,7 +578,9 @@ impl RewriteRule for RemoveIdentityQuietly {
         _: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        graph.remove_node_and_merge(node);
+        if let Some(removable) = graph.removable_node(node) {
+            graph.remove_node_and_merge(removable);
+        }
         Ok(RuleEffect::ModifiedRestOfGraph)
     }
 }
@@ -615,7 +619,7 @@ fn editor_takes_a_removed_node_as_none() {
     for gone in [id0, usize::MAX] {
         assert!(editor.input_edges(gone).is_empty());
         assert!(!editor.can_remove_node(gone));
-        assert!(!editor.remove_node_and_merge(gone));
+        assert_eq!(editor.removable_node(gone), None);
         assert!(!editor.can_replace_node_with_initializer(gone, "w"));
         editor.replace_node_input(gone, 0, 0);
         editor.finalize_node_fusion(gone, gone);

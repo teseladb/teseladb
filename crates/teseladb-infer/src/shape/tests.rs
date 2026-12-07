@@ -20,9 +20,16 @@ use crate::model::{AttrValue, Loaded, load};
 use crate::onnx::{Limits, NoExternalFiles};
 use crate::tensor::{DataType, Dim};
 
+mod constants;
+mod context;
+mod contrib_quantized;
+mod families;
 mod formats;
+mod generators;
+mod nn_cases;
 mod propagation;
 mod standard_tensor;
+mod tensor_bounds;
 
 /// The cases, one block each (format in `shape_cases.py`).
 const CASES: &str = include_str!("testdata/inference_cases.txt");
@@ -290,6 +297,8 @@ enum Slot {
     Weight(&'static str, DataType, Vec<usize>, Vec<u8>),
     /// An optional input the node leaves out.
     Missing,
+    /// A graph input without a type.
+    Untyped(&'static str),
 }
 
 /// A model of one node of the original's own domain (or the standard one), with its inputs in order (typed graph
@@ -301,6 +310,9 @@ pub(super) struct OneNode {
     outputs: Vec<&'static str>,
     attributes: Vec<crate::model::Attribute>,
     version: i64,
+    opset: i64,
+    /// Tensors of the model's table that no input reads, after the weights of the inputs.
+    table: Vec<crate::model::Weight<'static>>,
 }
 
 impl OneNode {
@@ -313,7 +325,27 @@ impl OneNode {
             outputs: vec!["y"],
             attributes: Vec::new(),
             version,
+            opset: 17,
+            table: Vec::new(),
         }
+    }
+
+    /// A tensor of the model's table that no input reads (an attribute may name it by index).
+    pub(super) fn table(mut self, dtype: DataType, dims: &[usize], data: Vec<u8>) -> OneNode {
+        let name = format!("table{}", self.table.len());
+        self.table.push(crate::model::Weight {
+            name,
+            dtype,
+            dims: dims.to_vec(),
+            data: data.into(),
+        });
+        self
+    }
+
+    /// The model's opset of the standard domain (17 by default).
+    pub(super) fn opset(mut self, v: i64) -> OneNode {
+        self.opset = v;
+        self
     }
 
     pub(super) fn input(self, name: &'static str, dtype: DataType, dims: &[usize]) -> OneNode {
@@ -334,6 +366,12 @@ impl OneNode {
     /// An optional input left out.
     pub(super) fn missing(mut self) -> OneNode {
         self.inputs.push(Slot::Missing);
+        self
+    }
+
+    /// An input of no type.
+    pub(super) fn untyped(mut self, name: &'static str) -> OneNode {
+        self.inputs.push(Slot::Untyped(name));
         self
     }
 
@@ -361,6 +399,12 @@ impl OneNode {
             name: name.into(),
             value: crate::model::AttrValue::Ints(v.to_vec()),
         });
+        self
+    }
+
+    /// An attribute of any value.
+    pub(super) fn attribute(mut self, name: &str, value: crate::model::AttrValue) -> OneNode {
+        self.attributes.push(crate::model::Attribute { name: name.into(), value });
         self
     }
 
@@ -416,8 +460,14 @@ impl OneNode {
                     });
                 }
                 Slot::Missing => node_inputs.push(None),
+                Slot::Untyped(name) => {
+                    graph_inputs.push(index(&values));
+                    node_inputs.push(Some(index(&values)));
+                    values.push(Value { name: (*name).into(), ty: None });
+                }
             }
         }
+        weights.extend(self.table.iter().cloned());
         let first_output = values.len();
         let mut node_outputs: Vec<Option<u32>> = Vec::new();
         for name in &self.outputs {
@@ -447,7 +497,7 @@ impl OneNode {
             nodes: vec![node],
         };
         let opsets = vec![
-            Opset { domain: String::new(), version: 17 },
+            Opset { domain: String::new(), version: self.opset },
             Opset { domain: teseladb_names::ONNX_DOMAIN_CONTRIB.into(), version: 1 },
         ];
         let model = infer_model(&Model { opsets, graph, functions: Vec::new() }, &weights)?;
@@ -765,6 +815,26 @@ fn propagated_data_keeps_its_rank_and_its_elements() {
     assert_eq!(named.to_const(), None);
 }
 
+/// A named size times 1 keeps its name and times another number is unknown; a shape of another rank does not merge;
+/// a fixed size unifies with its own value only, and an unknown one takes the value.
+#[test]
+fn symbolic_products_merges_and_unifications_of_sizes() {
+    use super::symbolic::{mul_int, unify_value};
+    let n = Dim::Param("N".into());
+    assert_eq!(mul_int(&n, 1), n);
+    assert_eq!(mul_int(&n, 2), Dim::Unknown);
+    assert_eq!(mul_int(&Dim::Value(3), 2), Dim::Value(6));
+    let e = merge_shape(&[Dim::Value(1)], &mut [Dim::Value(1), Dim::Value(2)]).expect_err("ranks");
+    assert!(e.message.contains("inferred=1 declared=2"), "{}", e.message);
+    let mut fixed = Dim::Value(4);
+    assert!(unify_value(&mut fixed, 4).is_ok());
+    let e = unify_value(&mut fixed, 5).expect_err("another size");
+    assert!(e.message.contains("between 4 and 5"), "{}", e.message);
+    let mut unknown = Dim::Unknown;
+    assert!(unify_value(&mut unknown, 7).is_ok());
+    assert_eq!(unknown, Dim::Value(7));
+}
+
 /// The value of an attribute of a node.
 fn attribute_value<'n>(node: &'n crate::model::Node, name: &str) -> Option<&'n AttrValue> {
     node.attribute(name).map(|a| &a.value)
@@ -784,6 +854,31 @@ fn a_loaded_node_reads_the_schema_default_of_an_attribute_it_leaves_out() {
     let model = infer_model(&loaded.model, &loaded.weights).expect("the model resolves");
     let dq = model.graph.nodes.iter().find(|n| n.name == "DQ1").expect("a node DQ1");
     assert_eq!(attribute_value(dq, "axis"), Some(&AttrValue::Int(1)));
+}
+
+/// No schema declares a list of graphs, so inference never enters one: its graphs keep the types the file gives them
+/// (the model checker refuses such an attribute when the model is loaded).
+#[test]
+fn the_graphs_of_a_list_of_graphs_keep_their_types() {
+    use crate::model::{Model, Opset};
+    use crate::optimize::tests::{Builder, ty};
+    let mut body = Builder::named("inner");
+    body.input("p", ty(DataType::F32, &[1]));
+    body.node("relu", "Relu", &["p"], &["q"]);
+    body.output("q");
+    let mut b = Builder::named("g");
+    b.input("x", ty(DataType::F32, &[1]));
+    let relu = b.node("outer", "Relu", &["x"], &["y"]);
+    b.attribute(relu, "graphs", AttrValue::Graphs(vec![body.graph.clone()]));
+    b.output("y");
+    let opsets = vec![Opset { domain: String::new(), version: 17 }];
+    let model = Model { opsets, graph: b.graph, functions: Vec::new() };
+    let model = infer_model(&model, &b.weights).expect("the model resolves");
+    let AttrValue::Graphs(graphs) = &model.graph.nodes[0].attributes[0].value else {
+        panic!("a list of graphs")
+    };
+    assert_eq!(graphs[0].values, body.graph.values);
+    assert_eq!(graphs[0].value(1).expect("q").ty, None);
 }
 
 /// Every node of a resolved model, those of subgraphs included, gets the defaults of its schema for the attributes it

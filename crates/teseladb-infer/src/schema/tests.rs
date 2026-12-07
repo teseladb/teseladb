@@ -10,6 +10,8 @@ use super::*;
 use crate::miri_sample::sample;
 use crate::model::{Attribute, Graph, Model, Opset};
 
+mod builders;
+
 const SCHEMAS_TSV: &str = include_str!("testdata/schemas.tsv");
 const RESOLVE_TSV: &str = include_str!("testdata/resolve.tsv");
 
@@ -238,6 +240,22 @@ fn registries_of_several_opsets_through_a_manager() {
     assert_eq!(since(manager.schema("Op5", 1, "Domain1")), Some(1));
 }
 
+/// The same schema twice keeps the first, as the original does; a schema newer than the opset is refused; an opset of
+/// a domain out of scope holds no schema.
+#[test]
+fn an_op_set_keeps_a_repeated_schema_once_and_refuses_one_past_its_opset() {
+    let twice = [test_schema("Op1", "Domain1", 1), test_schema("Op1", "Domain1", 1)];
+    let mut registry = CustomRegistry::new();
+    registry.register_op_set(&twice, "Domain1", 0, 1).expect("the first stays");
+    assert_eq!(since(registry.schema("Op1", 1, "Domain1")), Some(1));
+    let newer = [test_schema("Op1", "Domain2", 3)];
+    assert!(matches!(
+        CustomRegistry::new().register_op_set(&newer, "Domain2", 0, 2),
+        Err(RegistryError::VersionAboveOpset { version: 3, opset: 2, .. })
+    ));
+    assert!(opset_schemas("no.such.domain", 1).is_empty());
+}
+
 fn option_letter(o: FormalOption) -> &'static str {
     match o {
         FormalOption::Single => "S",
@@ -314,6 +332,35 @@ fn default_matches(default: Option<AttrDefault>, text: &str) -> bool {
         }
         Some(AttrDefault::Strings(v)) => strings(text) == v,
     }
+}
+
+/// The original's checker refuses a node with more values than its schema declares when the last is not variadic; here
+/// the count of [`OpSchema::verify`] refuses it first, because no such schema takes more values than it declares.
+#[test]
+fn every_schema_counts_no_more_values_than_it_declares() {
+    let variadic = |formal: &[FormalParameter]| {
+        formal.last().is_some_and(|p| p.option == FormalOption::Variadic)
+    };
+    for r in registry::all() {
+        let s = r.schema;
+        let label = format!("{} {}", s.name, s.since_version);
+        assert!(variadic(s.inputs) || s.max_input <= s.inputs.len(), "{label} inputs");
+        assert!(variadic(s.outputs) || s.max_output <= s.outputs.len(), "{label} outputs");
+    }
+    // A node with one input more than Relu declares.
+    let relu = registry::schema("Relu", 14, "").expect("Relu");
+    let node = Node {
+        name: "r".to_string(),
+        domain: String::new(),
+        op_type: "Relu".to_string(),
+        overload: String::new(),
+        version: 14,
+        inputs: vec![Some(0), Some(1)],
+        outputs: vec![Some(2)],
+        attributes: Vec::new(),
+    };
+    let err = relu.schema.verify(&node).expect_err("two inputs");
+    assert!(matches!(err, SchemaError::Count { what: "input", count: 2, .. }), "{err}");
 }
 
 // Each operator in scope, with each of its versions, against the pinned schemas.

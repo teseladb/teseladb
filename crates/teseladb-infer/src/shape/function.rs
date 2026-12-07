@@ -150,9 +150,10 @@ struct Inliner<'p> {
 impl Inliner<'_> {
     fn make_unique(&mut self, name: &mut String) {
         let new_name = format!("{}_{name}", self.prefix);
-        if let Some(scope) = self.scopes.last_mut() {
+        // The inliner starts with the scope of the call, and each subgraph pops only the scope it pushed.
+        self.scopes.last_mut().into_iter().for_each(|scope| {
             scope.insert(name.clone(), new_name.clone());
-        }
+        });
         *name = new_name;
     }
 

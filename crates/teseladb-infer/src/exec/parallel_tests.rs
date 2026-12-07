@@ -295,3 +295,55 @@ fn a_float_kernel_gives_the_same_result_within_tolerance_with_one_and_several_th
         }
     }
 }
+
+/// Work of no cost, or of a cost that is no number, pays one thread.
+#[test]
+fn work_of_no_cost_pays_one_thread() {
+    assert_eq!(num_threads(1_000, &TensorOpCost::cycles(0.0), 8), 1);
+    assert_eq!(num_threads(1_000, &TensorOpCost::cycles(f64::NAN), 8), 1);
+    assert_eq!(concatenated(&blocks(1_000, &TensorOpCost::cycles(0.0), 8)).len(), 1_000);
+    assert_eq!(blocks(1_000, &TensorOpCost::cycles(0.0), 8).len(), 1);
+    assert_eq!(num_threads(1_000, &TensorOpCost::cycles(1.0e6), 8), 8);
+}
+
+/// Batches: no work runs nothing; a count of batches is kept up to the units; a job of one thread, or one batch, runs
+/// on the calling thread as batch 0.
+#[test]
+fn batch_parallel_for_edges() {
+    let job = Threads::new(4);
+    try_batch_parallel_for(&job, &mut [0u32; 0], 1, 0, |_, _, _| panic!("no work"));
+    assert_eq!(job.tasks(), 0);
+    let mut out = [0usize; 10];
+    try_batch_parallel_for(&job, &mut out, 1, 3, |batch, range, chunk| {
+        for (o, unit) in chunk.iter_mut().zip(range) {
+            *o = batch * 100 + unit;
+        }
+    });
+    assert_eq!(job.tasks(), 3);
+    assert_eq!(out, [0, 1, 2, 3, 104, 105, 106, 207, 208, 209]);
+    for (threads, batches) in [(1, 0), (4, 1)] {
+        let job = Threads::new(threads);
+        let mut out = [0usize; 6];
+        try_batch_parallel_for(&job, &mut out, 2, batches, |batch, range, chunk| {
+            assert_eq!((batch, range), (0, 0..3));
+            chunk.fill(7);
+        });
+        assert_eq!((job.tasks(), out), (0, [7; 6]), "{threads} threads, {batches} batches");
+    }
+}
+
+/// Stretches with a job of one thread run in order on the calling thread.
+#[test]
+fn stretches_of_a_job_of_one_thread_run_in_order() {
+    let job = Threads::new(1);
+    let mut out = [0usize; 10];
+    let done: Result<(), usize> =
+        try_batch_parallel_for_stretches(&job, &mut out, 4, |first, part| {
+            part.fill(first);
+            if first == 8 { Err(first) } else { Ok(()) }
+        });
+    // The last stretch failed after the two before it ran, on the calling thread.
+    assert_eq!(done, Err(8));
+    assert_eq!(job.tasks(), 0);
+    assert_eq!(out, [0, 0, 0, 0, 4, 4, 4, 4, 8, 8]);
+}
