@@ -94,6 +94,9 @@ mod einsum_pairs_tests;
 mod einsum_refusal_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod gemm_edges_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod gemm_paths_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]

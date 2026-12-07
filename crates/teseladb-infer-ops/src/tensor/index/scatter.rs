@@ -251,11 +251,7 @@ fn scatter_places(
             limit - 1
         )));
     }
-    if dims.is_empty() {
-        return Err(KernelError::Invalid(
-            "ScatterElements op: input tensor must have at least one dimension".into(),
-        ));
-    }
+    // Scalar data does not reach here: its axis, read first, refuses a rank of 0.
     let mut strides = vec![1usize; dims.len()];
     for i in (1..dims.len()).rev() {
         strides[i - 1] = strides[i] * dims[i];

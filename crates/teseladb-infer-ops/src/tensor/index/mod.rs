@@ -120,6 +120,9 @@ mod gather_refusal_tests;
 mod scatter_refusal_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod scatter_type_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
