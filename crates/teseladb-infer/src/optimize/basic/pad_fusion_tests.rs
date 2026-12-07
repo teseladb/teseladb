@@ -174,6 +174,46 @@ fn pad_fusion_rejects_negative_pads() {
     pad_conv_not_fused(18, &[0, 0, 1, 1, 0, 0, -1, 1], None);
 }
 
+/// A padding of the batch or channel dimension, at the start or the end, stays a Pad.
+#[test]
+fn pad_fusion_rejects_pads_of_batch_or_channels() {
+    for pads in [
+        [1, 0, 0, 0, 0, 0, 0, 0],
+        [0, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 1, 0, 0, 0],
+        [0, 0, 0, 0, 0, 1, 0, 0],
+    ] {
+        pad_conv_not_fused(18, &pads, None);
+    }
+}
+
+/// A Cast after the Pad read by two nodes, or writing a graph output, keeps the Pad.
+#[test]
+fn pad_fusion_through_a_cast_read_twice_or_returned() {
+    const OPSET: i64 = 18;
+    for returned in [false, true] {
+        let mut b = Builder::named("pad_cast_twice");
+        b.input("data", ty(DataType::F64, &[1, 1, 2, 2]));
+        b.f32_weight("weight", &[1, 1, 1, 1], &[1.0]);
+        let pads = [0i64, 0, 1, 1, 0, 0, 1, 1];
+        b.weight("pads", DataType::I64, &[8], pads.iter().flat_map(|v| v.to_le_bytes()).collect());
+        b.node_in("", OPSET, "pad", "Pad", &["data", "pads"], &["pad_out"]);
+        let cast = b.node_in("", OPSET, "cast", "Cast", &["pad_out"], &["cast_out"]);
+        b.attribute(cast, "to", AttrValue::Int(i64::from(DataType::F32.format_code())));
+        b.node_in("", OPSET, "conv", "Conv", &["cast_out", "weight"], &["conv_out"]);
+        b.output("conv_out");
+        if returned {
+            b.output("cast_out");
+        } else {
+            b.node_in("", OPSET, "relu", "Relu", &["cast_out"], &["relu_out"]);
+            b.output("relu_out");
+        }
+        let (mut g, mut w) = infer(b, OPSET);
+        run_pad_fusion(&mut g, &mut w);
+        assert_eq!(count(&g, "Pad"), 1, "returned {returned}");
+    }
+}
+
 #[test]
 fn pad_fusion_rejects_mismatched_child_pads_rank() {
     pad_conv_not_fused(18, &[0, 0, 1, 1, 0, 0, 1, 1], Some(&[0, 0, 0, 0, 0, 0]));

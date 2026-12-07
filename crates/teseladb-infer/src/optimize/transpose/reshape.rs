@@ -12,8 +12,12 @@ use crate::tensor::DataType;
 /// Removes a transpose and the node after it, a transpose or a reshape, whose effects cancel.
 fn remove_canceling_transpose_nodes(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) {
     let api = &mut ctx.api;
-    let Some(transpose_input) = api.input(args.transpose, 0) else { return };
-    let Some(node_output) = api.outputs(args.node)[0] else { return };
+    // The first transpose reads its input and the second node writes its output: the handler's caller checked both.
+    let (Some(transpose_input), Some(node_output)) =
+        (api.input(args.transpose, 0), api.outputs(args.node)[0])
+    else {
+        return;
+    };
     let consumers = api.value_consumers(node_output);
     if consumers.comprehensive {
         replace_value_references(api, &consumers.nodes, node_output, transpose_input);
@@ -39,10 +43,13 @@ fn remove_canceling_transpose_nodes(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArg
         }
     }
     api.remove_node(args.node);
-    if let Some(out) = api.outputs(args.transpose)[0]
-        && !api.has_value_consumers(out)
-    {
-        api.remove_node(args.transpose);
+    remove_transpose_if_unread(api, args.transpose);
+}
+
+/// Removes the first transpose when nothing reads its output any more; a transpose has its output.
+fn remove_transpose_if_unread(api: &mut super::api::Api<'_, '_, '_>, transpose: usize) {
+    if api.outputs(transpose)[0].is_some_and(|out| !api.has_value_consumers(out)) {
+        api.remove_node(transpose);
     }
 }
 
@@ -66,11 +73,7 @@ fn handle_transpose_impl(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs, node_per
         args.node
     };
     api.set_attr_ints(target, "perm", &new_perm);
-    if let Some(out) = api.outputs(args.transpose)[0]
-        && !api.has_value_consumers(out)
-    {
-        api.remove_node(args.transpose);
-    }
+    remove_transpose_if_unread(api, args.transpose);
     true
 }
 
@@ -244,11 +247,7 @@ fn handle_reshape_split(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) -> bool {
         let inv = invert_perm(&new_perm);
         transpose_output(api, args.node, 0, &new_perm, &inv);
     }
-    if let Some(out) = api.outputs(args.transpose)[0]
-        && !api.has_value_consumers(out)
-    {
-        api.remove_node(args.transpose);
-    }
+    remove_transpose_if_unread(api, args.transpose);
     true
 }
 

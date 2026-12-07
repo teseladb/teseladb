@@ -105,6 +105,25 @@ fn slice_axes_read_by_another_slice_stay() {
     });
 }
 
+/// A Reshape that splits a transposed axis moves before the Transpose; its old shape, read by another Reshape, stays.
+#[test]
+fn reshape_split_shape_read_by_another_reshape_stays() {
+    let mut b = TestBuilder::new(OPSET);
+    let t = transposed(&mut b, Some(&[2, 6]), &[1, 0], None);
+    let shape = b.init_i64(&[3], &[2, 3, 2]);
+    let other = b.input(DataType::F32, Some(&[12]));
+    b.feed_range(other, &[12], 0.0, 1.0);
+    let (out, other_out) = (b.output(), b.output());
+    b.node("Reshape", &[t, shape], &[out]);
+    b.node("Reshape", &[other, shape], &[other_out]);
+    let name = name_of(&b, shape);
+    check(b, |g| {
+        assert_eq!(count(g, "Reshape"), 2);
+        assert!(reads(g, "Reshape", 1, &name));
+        assert_eq!(producer_of(g, "Transpose").as_deref(), Some("Reshape"));
+    });
+}
+
 #[test]
 fn tile_repeats_read_by_another_tile_stay() {
     let mut b = TestBuilder::new(OPSET);

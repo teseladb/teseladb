@@ -38,6 +38,7 @@ mod shape;
 mod slice_gather_tile;
 mod split_concat_pad;
 mod squeeze;
+mod util_direct;
 
 use helpers::*;
 
