@@ -243,6 +243,34 @@ fn a_unigram_tokenizer_converts_into_what_its_file_carries() {
     assert_eq!(ids(&read, "Ａ hola"), [8, 1]);
 }
 
+/// The stream tokenizer as the input step of an encoder: no special tokens, its own caps first and then
+/// `max_tokens`, with the cut reported.
+#[test]
+fn the_stream_tokenizer_feeds_an_encoder_without_special_tokens() {
+    use crate::encoder::input::TextTokenizer;
+    let keys: [(&[u8], u32); 4] = [(b"[UNK]", 0), (b"hola", 1), (b"mundo", 2), (b"##s", 3)];
+    let vocab = build(&keys).unwrap();
+    let pipeline = Pipeline::WordPiece {
+        normalizer: BertNormalizer::BERT,
+        model: WordPiece {
+            vocab: Vocab::from_bytes(&vocab).unwrap(),
+            unk_id: 0,
+            prefix: b"##",
+            max_input_chars_per_word: 100,
+        },
+    };
+    let t = Tokenizer::new(pipeline, AddedTokens::new(&[]).unwrap(), Limits::NONE).unwrap();
+    let mut out = Vec::new();
+    assert!(!TextTokenizer::encode(&t, "Hola mundos", 8, &mut Scratch::new(), &mut out));
+    assert_eq!(out, [1, 2, 3]);
+    out.clear();
+    assert!(TextTokenizer::encode(&t, "Hola mundos", 2, &mut Scratch::new(), &mut out));
+    assert_eq!(out, [1, 2]);
+    assert_eq!(TextTokenizer::special_tokens(&t), (&[][..], &[][..]));
+    assert_eq!(t.pair_separator(), &[] as &[u32]);
+    assert_eq!(t.second_type_from(), Some(0));
+}
+
 #[test]
 fn the_cap_comes_from_the_reference_runtime() {
     let json = wordpiece_json(BERT, "", ADDED);

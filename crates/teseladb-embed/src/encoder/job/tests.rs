@@ -188,6 +188,12 @@ fn refuses_dimensions_that_are_not_the_models() {
     let mut thread = ThreadMemory::new(THREAD_BYTES);
     let e = embed(&bytes, &request, &mut thread, &mut Budget::new(&NoDeadline, &NotCancelled));
     assert_eq!(e.unwrap_err(), JobError::Dimensions { requested: 3 });
+    // The model's own dimensions are the vector the model gives without asking for any.
+    let own = EmbedRequest { texts: &["a"], role: Role::Query, dimensions: Some(WIDTH as u32) };
+    let own = run_all(&bytes, &own);
+    let plain =
+        run_all(&bytes, &EmbedRequest { texts: &["a"], role: Role::Query, dimensions: None });
+    assert_eq!(dense(&own[0]), dense(&plain[0]));
 }
 
 #[test]

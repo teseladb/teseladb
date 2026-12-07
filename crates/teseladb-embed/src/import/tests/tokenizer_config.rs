@@ -299,6 +299,35 @@ fn a_graph_model_takes_a_byte_level_bpe_tokenizer() {
     assert!(error.to_string().contains("BPE"), "{error}");
 }
 
+/// The node reads the merges of a BPE tokenizer back from the model file, and its tokenizer cuts as the import's.
+#[test]
+fn the_merges_of_a_bpe_tokenizer_come_back_from_the_model_file() {
+    use crate::encoder::input::TextTokenizer;
+    use crate::tokenizer::graph::{GraphTokenizer, file_merges};
+    use crate::tokenizer::stream::Scratch;
+    let t = TokenizerConfig::from_json(BPE_JSON.as_bytes(), Cap::Graph).unwrap();
+    let imported = import_onnx(
+        &model_of(&embedding_graph()),
+        &NoExternalFiles,
+        &t,
+        &options(Kind::Embedding),
+        &registry(),
+    )
+    .unwrap();
+    let file = ModelFile::parse(&imported.file).unwrap();
+    let merges = file_merges(&file).unwrap().expect("the merges of a BPE tokenizer");
+    assert_eq!(merges.len(), 1);
+    let read = GraphTokenizer::of_file(&file, Some(&merges)).unwrap();
+    let mut out = Vec::new();
+    assert!(!TextTokenizer::encode(&read, "ab ab", 8, &mut Scratch::default(), &mut out));
+    assert_eq!(out, [2, 3, 2]);
+    assert_eq!(TextTokenizer::special_tokens(&read), (&[4u32][..], &[][..]));
+    // Cut at two tokens, it says so.
+    out.clear();
+    assert!(TextTokenizer::encode(&read, "ab ab", 2, &mut Scratch::default(), &mut out));
+    assert_eq!(out, [2, 3]);
+}
+
 fn bpe_refusal(from: &str, to: &str) -> TokenizerJsonError {
     assert!(BPE_JSON.contains(from), "{from}");
     TokenizerConfig::from_json(BPE_JSON.replace(from, to).as_bytes(), Cap::Graph)
