@@ -43,6 +43,9 @@ pub struct Net {
     /// Whether a delivered `SnapshotReq` is reported to its leader right away (what the core does
     /// once the chunks are sent).
     pub report_snapshots: bool,
+    /// Nodes whose state machine holds back what it was handed (a replica replaying a long tail):
+    /// the last index handed to each, reported applied only by [`Net::release_apply`].
+    pub held_apply: BTreeMap<NodeId, u64>,
 }
 
 pub fn id(i: u64) -> NodeId {
@@ -101,6 +104,7 @@ impl Net {
             snapshot_fill: Bytes::from("snapshot state"),
             snapshots_sent: 0,
             report_snapshots: true,
+            held_apply: BTreeMap::new(),
         }
     }
 
@@ -148,7 +152,10 @@ impl Net {
             }
             let node = self.nodes.get_mut(&n).expect("get_mut succeeds");
             if let Some(last) = rd.committed.last() {
-                node.raw.on_applied(last.index);
+                match self.held_apply.get_mut(&n) {
+                    Some(held) => *held = last.index,
+                    None => node.raw.on_applied(last.index),
+                }
             }
             node.applied.extend(rd.committed);
             node.read_states.extend(rd.read_states);
@@ -330,6 +337,21 @@ impl Net {
         node.applied.clear();
         self.nodes.insert(n, node);
         self.restart(n, cfg);
+    }
+
+    /// Holds back what node `n`'s state machine is handed from now on: Raft hears of none of it
+    /// applied until [`Net::release_apply`].
+    pub fn hold_apply(&mut self, n: NodeId) {
+        let applied = self.nodes[&n].raw.applied();
+        self.held_apply.insert(n, applied);
+    }
+
+    /// Node `n`'s state machine reports applied everything it was handed while held back.
+    pub fn release_apply(&mut self, n: NodeId) {
+        if let Some(last) = self.held_apply.remove(&n) {
+            self.nodes.get_mut(&n).expect("get_mut succeeds").raw.on_applied(last);
+        }
+        self.deliver();
     }
 
     /// Terms of a node's persisted log.

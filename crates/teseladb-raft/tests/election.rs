@@ -149,6 +149,47 @@ fn a_node_that_may_not_lead_votes_but_neither_campaigns_nor_takes_a_transfer() {
     assert_eq!(net.leader(), Some(aside));
 }
 
+/// 026 (lane HR's open question): a replica that installed a snapshot whose data reaches past the
+/// snapshot's index replays the committed entries between them, its applied index behind what its
+/// files hold. Elected while it replays, it serves no leader read: the first entry of its term
+/// comes after every entry of its log, the files' newest one included, and `leader_ready` waits
+/// until that entry is applied. The server's derived-write reads (`RemoteReq::Derived`, the
+/// stored vectors and terms behind `$vectorSearch` and `$search`) ask exactly `leader_ready`.
+#[test]
+fn a_leader_still_replaying_its_log_serves_no_read_until_it_applied_its_term_entry() {
+    let mut net = Net::new(3, 0, 43);
+    let l = net.elect(300);
+    net.process_all();
+    let replaying = (1..=3).map(id).find(|&n| n != l).expect("a follower");
+    // From here its state machine holds back what it is handed, as a replay over a snapshot's data.
+    net.hold_apply(replaying);
+    let snapshot_index = net.nodes[&replaying].raw.applied();
+    for i in 0..8u8 {
+        net.propose(l, &[b'w', i]).expect("propose succeeds");
+    }
+    net.ticks(2);
+    let files_reach = net.nodes[&replaying].raw.last_index(&net.nodes[&replaying].store);
+    assert!(files_reach > snapshot_index, "the tail it replays");
+    assert_eq!(net.nodes[&replaying].raw.applied(), snapshot_index);
+    // Leadership moves to it while it replays.
+    let node = net.nodes.get_mut(&l).expect("get_mut succeeds");
+    node.raw.transfer_leader(replaying, &node.store);
+    net.deliver();
+    net.ticks(5);
+    assert_eq!(net.leader(), Some(replaying));
+    let node = &net.nodes[&replaying];
+    let term_entry = node.raw.last_index(&node.store);
+    assert!(term_entry > files_reach, "its term's first entry follows every entry it replays");
+    assert!(node.raw.applied() < files_reach, "still replaying");
+    assert!(!node.raw.leader_ready(), "no read while it replays");
+    // The replay ends: the reads open.
+    net.release_apply(replaying);
+    net.ticks(2);
+    let node = &net.nodes[&replaying];
+    assert!(node.raw.applied() >= term_entry);
+    assert!(node.raw.leader_ready());
+}
+
 #[test]
 fn role_leader_ready_and_lost_quorum_follow_the_group() {
     let mut net = Net::new(3, 0, 41);
