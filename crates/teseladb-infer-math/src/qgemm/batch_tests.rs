@@ -8,6 +8,16 @@ use crate::qgemm::{
     PackedQuantB, QGemm, QGemmError, QuantB, QuantKernel, QuantOperand, ZeroPointB,
 };
 
+/// Under Miri, where the split along the columns at its original size (131,000 multiplications, whole and split, with
+/// every kernel) ran for minutes, the tests take a product of half that, split in two shares: a share needs 65,536
+/// multiplications. Natively both run.
+const MIRI: bool = cfg!(miri);
+
+/// The product split along the columns: its shape and its shares, those of the original's size natively.
+fn column_cases() -> &'static [((usize, usize, usize), usize)] {
+    if MIRI { &[((2, 40, 820), 2)] } else { &[((2, 40, 1_639), 3), ((2, 40, 820), 2)] }
+}
+
 fn bytes(len: usize, seed: usize) -> Vec<u8> {
     (0..len).map(|i| ((i * 37 + seed * 101) % 251) as u8).collect()
 }
@@ -46,8 +56,14 @@ fn check_batch(
     let b = bytes(k * n, 2);
     let zb = bytes(n, 3);
     let mut tasks = 0;
-    for kernel in QuantKernel::available() {
-        for signs in [(false, false), (false, true), (true, true)] {
+    const SIGNS: [(bool, bool); 3] = [(false, false), (false, true), (true, true)];
+    for (kernel_index, kernel) in QuantKernel::available().into_iter().enumerate() {
+        for (sign_index, signs) in SIGNS.into_iter().enumerate() {
+            // Under Miri every kernel with one of the signs, another for each kernel: a split needs 65,536
+            // multiplications, and every pair ran for over half an hour in all.
+            if !crate::miri_sample::runs(kernel_index * SIGNS.len() + sign_index, SIGNS.len() + 1) {
+                continue;
+            }
             let plain = QuantOperand { data: &b, ld: n, signed: signs.1 };
             let packed_b = PackedQuantB::new(kernel, signs.0, n, k, plain).expect("a valid B");
             let products: Vec<QGemm<'_>> = (0..batch)
@@ -91,9 +107,12 @@ fn batch_split_along_rows_writes_c_in_place() {
 
 #[test]
 fn batch_split_along_columns_writes_c_in_place() {
-    // 2 × 40 by 1,639 asks for 3 threads: shares of 16, 16 and 8 columns, the last ones of a packed B included.
-    assert_eq!(check_batch((2, 40, 1_639), 1, false, 8), 3);
-    assert_eq!(check_batch((2, 40, 1_639), 1, true, 8), 3);
+    // 2 × 40 by 1,639 asks for 3 threads: shares of 16, 16 and 8 columns, the last ones of a packed B included; by
+    // 820, 2 threads: shares of 32 and 8 columns.
+    for &(shape, shares) in column_cases() {
+        assert_eq!(check_batch(shape, 1, false, 8), shares);
+        assert_eq!(check_batch(shape, 1, true, 8), shares);
+    }
 }
 
 /// The output processor runs inside each share on its sums and writes the share's own rows and columns of the
@@ -104,9 +123,9 @@ fn processor_runs_inside_each_share_on_its_rows_and_columns() {
     use super::qgemm_batch_with;
     use crate::inplace::StridedMut;
     use std::ops::Range;
-    for ((m, n, k), batch, threads, tasks) in
-        [((33, 20, 200), 2, 4, 4), ((2, 40, 1_639), 1, 8, 3), ((64, 64, 16), 1, 1, 0)]
-    {
+    let columns = column_cases().iter().map(|&(shape, shares)| (shape, 1, 8, shares));
+    let cases = [((33, 20, 200), 2, 4, 4), ((64, 64, 16), 1, 1, 0)].into_iter().chain(columns);
+    for ((m, n, k), batch, threads, tasks) in cases {
         let a = bytes(batch * m * k, 1);
         let b = bytes(k * n, 2);
         let kernel = QuantKernel::scalar();

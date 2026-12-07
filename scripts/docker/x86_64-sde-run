@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Runs the loop of scripts/test-x86_64.sh (its script on stdin, its arguments after) inside the x86_64 guest of
+# x86_64-sde.Dockerfile, with SDE's launcher and the chip of TESELADB_X86_SDE in front of each binary. The guest's root
+# (/guest) goes to a disk of its own for each run; /io carries the script, its arguments and the variables of the
+# tests in, and the output and the status out; the folders of TESELADB_X86_SDE_SHARES (joined by `:`) are shared at
+# their own paths, and the guest has TESELADB_X86_SDE_CPUS CPUs. When the guest ends without a status, its console
+# says why.
+set -euo pipefail
+io=$(mktemp -d /tmp/io.XXXXXX)
+cat >"$io/loop.sh"
+{
+  for var in $(compgen -e); do
+    case $var in RUST_TEST_THREADS | TESELADB_*) printf 'export %s=%q\n' "$var" "${!var}" ;; esac
+  done
+  printf 'export X86_RUNNER=%q\n' "/sde/sde64 -$TESELADB_X86_SDE --"
+  printf 'cd %q\n' "$PWD"
+  printf 'sh /io/loop.sh'
+  printf ' %q' "$@"
+  printf '\n'
+} >"$io/cmd.sh"
+shares=()
+: >"$io/mounts"
+IFS=: read -r -a folders <<<"$TESELADB_X86_SDE_SHARES"
+for i in "${!folders[@]}"; do
+  shares+=(-virtfs "local,path=${folders[$i]},mount_tag=share$i,security_model=none,id=share$i")
+  echo "share$i ${folders[$i]}" >>"$io/mounts"
+done
+mke2fs -q -t ext4 -d /guest /tmp/root.ext4 3G
+qemu-system-x86_64 -M q35 -cpu max -accel tcg,thread=multi -smp "${TESELADB_X86_SDE_CPUS:-4}" -m 4096 \
+  -kernel /guest/boot/vmlinuz -initrd /guest/boot/initrd.img \
+  -append "root=/dev/vda rw console=ttyS0 init=/sbin/x86_64-sde-init panic=1 quiet" \
+  -drive file=/tmp/root.ext4,if=virtio,format=raw \
+  -virtfs "local,path=$io,mount_tag=io,security_model=none,id=io" "${shares[@]}" \
+  -nographic -no-reboot >"$io/console.log" 2>&1 || true
+if [[ ! -s $io/status ]]; then
+  cat "$io/console.log" "$io/out.log" 2>/dev/null
+  echo "x86_64-sde-run: the guest ended without a status" >&2
+  exit 1
+fi
+cat "$io/out.log"
+exit "$(cat "$io/status")"

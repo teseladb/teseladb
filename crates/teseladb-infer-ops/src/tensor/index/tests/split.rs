@@ -5,6 +5,7 @@
 use teseladb_infer::exec::parallel::{TensorOpCost, blocks};
 use teseladb_infer::tensor::Element;
 
+use crate::tests::miri_sample::both;
 use crate::tests::support::OpTester;
 
 /// The tasks at 4 threads of the node `build` gives, after checking every output, read as `T`, against one thread's,
@@ -40,50 +41,59 @@ fn shuffled(len: usize) -> Vec<i64> {
     (0..len).map(|i| ((i * 7 + 3) % len) as i64).collect()
 }
 
-/// `gather.cc:97-103`: `TryParallelFor` over the 1,024 rows taken at their 1,024 bytes as cycles.
+/// `gather.cc:97-103`: `TryParallelFor` over the 1,024 rows taken at their 1,024 bytes as cycles (under Miri, where
+/// 1,024 rows of 256 floats ran for hours, 256 rows, the fewest of that cost that split).
 #[test]
 fn gather_splits_its_runs_by_their_bytes() {
-    let build = || {
-        let mut t = OpTester::new("Gather");
-        t.add_input::<f32>(&[1024, 256], &floats(1024 * 256));
-        t.add_input::<i64>(&[1024], &shuffled(1024));
-        t.add_output::<f32>(&[1024, 256], &[0.0; 1024 * 256]);
-        t
-    };
-    assert_eq!(tasks_at_four::<f32>(&build), split(1024, 1024));
+    for (rows, width) in both((1024, 256), (256, 256)) {
+        let build = || {
+            let mut t = OpTester::new("Gather");
+            t.add_input::<f32>(&[rows, width], &floats(rows * width));
+            t.add_input::<i64>(&[rows], &shuffled(rows));
+            t.add_output::<f32>(&[rows, width], &vec![0.0; rows * width]);
+            t
+        };
+        assert_eq!(tasks_at_four::<f32>(&build), split(rows, 4 * width), "{rows} x {width}");
+    }
 }
 
-/// `gather_elements.cc:131`: `TryBatchParallelFor` over the 64 rows of the indices, one batch per thread.
+/// `gather_elements.cc:131`: `TryBatchParallelFor` over the 64 rows of the indices, one batch per thread (under
+/// Miri, 8 rows).
 #[test]
 fn gather_elements_splits_its_rows_into_one_batch_per_thread() {
-    let build = || {
-        let mut t = OpTester::new("GatherElements");
-        t.add_attribute_int("axis", 1);
-        t.add_input::<f32>(&[64, 128], &floats(64 * 128));
-        let indices: Vec<i64> = (0..64 * 128).map(|i| ((i * 5) % 128) as i64).collect();
-        t.add_input::<i64>(&[64, 128], &indices);
-        t.add_output::<f32>(&[64, 128], &[0.0; 64 * 128]);
-        t
-    };
-    assert_eq!(tasks_at_four::<f32>(&build), 4);
+    for rows in both(64, 8) {
+        let build = || {
+            let mut t = OpTester::new("GatherElements");
+            t.add_attribute_int("axis", 1);
+            t.add_input::<f32>(&[rows, 128], &floats(rows * 128));
+            let indices: Vec<i64> = (0..rows * 128).map(|i| ((i * 5) % 128) as i64).collect();
+            t.add_input::<i64>(&[rows, 128], &indices);
+            t.add_output::<f32>(&[rows, 128], &vec![0.0; rows * 128]);
+            t
+        };
+        assert_eq!(tasks_at_four::<f32>(&build), 4, "{rows} rows");
+    }
 }
 
 /// `gather_nd.cc:121, 203`: the offsets of 1,024 slices at one coordinate each do not pay a second thread; their
-/// copies at 1,024 bytes each split.
+/// copies at 1,024 bytes each split (under Miri, 256 slices, the fewest of that cost that split).
 #[test]
 fn gather_nd_splits_its_copies_by_their_bytes() {
-    let build = || {
-        let mut t = OpTester::new("GatherND");
-        t.add_input::<f32>(&[1024, 256], &floats(1024 * 256));
-        t.add_input::<i64>(&[1024, 1], &shuffled(1024));
-        t.add_output::<f32>(&[1024, 256], &[0.0; 1024 * 256]);
-        t
-    };
-    assert_eq!(tasks_at_four::<f32>(&build), split(1024, 1024));
+    for (rows, width) in both((1024, 256), (256, 256)) {
+        let build = || {
+            let mut t = OpTester::new("GatherND");
+            t.add_input::<f32>(&[rows, width], &floats(rows * width));
+            t.add_input::<i64>(&[rows, 1], &shuffled(rows));
+            t.add_output::<f32>(&[rows, width], &vec![0.0; rows * width]);
+            t
+        };
+        assert_eq!(tasks_at_four::<f32>(&build), split(rows, 4 * width), "{rows} x {width}");
+    }
 }
 
 /// `scatter_nd.cc:346-352`: `TryParallelFor` over the 1,024 updates at their 256 elements as cycles. Updates that
-/// land on the same place race in the original; here they run in order on the calling thread.
+/// land on the same place race in the original; here they run in order on the calling thread. Its cost is one cycle
+/// an element, so fewer elements do not split: Miri runs the same size.
 #[test]
 fn scatter_nd_splits_its_updates_and_keeps_the_order_of_updates_that_meet() {
     let build = |indices: Vec<i64>| {
@@ -103,22 +113,24 @@ fn scatter_nd_splits_its_updates_and_keeps_the_order_of_updates_that_meet() {
 }
 
 /// `top_k.cc:167-174`: `min(threads, rows, ⌊size · k / 131072⌋)` threads, at least one: 64 rows of 4,096 give 4
-/// threads for `k` 4 and 2 for `k` 1.
+/// threads for `k` 4 and 2 for `k` 1; under Miri 16 rows of 1,024 give the same for `k` 32 and 16.
 #[test]
 fn top_k_takes_threads_by_its_work() {
-    let build = |k: i64| {
-        move || {
-            let mut t = OpTester::new("TopK");
-            t.add_input::<f32>(&[64, 4096], &floats(64 * 4096));
-            t.add_input::<i64>(&[1], &[k]);
-            let k = k as usize;
-            t.add_output::<f32>(&[64, k], &vec![0.0; 64 * k]);
-            t.add_output::<i64>(&[64, k], &vec![0; 64 * k]);
-            t
-        }
-    };
-    assert_eq!(tasks_at_four::<f32>(&build(4)), 4);
-    assert_eq!(tasks_at_four::<f32>(&build(1)), 2);
+    for (rows, width, [four, two]) in both((64, 4096, [4, 1]), (16, 1024, [32, 16])) {
+        let build = |k: i64| {
+            move || {
+                let mut t = OpTester::new("TopK");
+                t.add_input::<f32>(&[rows, width], &floats(rows * width));
+                t.add_input::<i64>(&[1], &[k]);
+                let k = k as usize;
+                t.add_output::<f32>(&[rows, k], &vec![0.0; rows * k]);
+                t.add_output::<i64>(&[rows, k], &vec![0; rows * k]);
+                t
+            }
+        };
+        assert_eq!(tasks_at_four::<f32>(&build(four)), 4, "{rows} x {width}");
+        assert_eq!(tasks_at_four::<f32>(&build(two)), 2, "{rows} x {width}");
+    }
 }
 
 /// `cumprod.cc:153-240`: `TryBatchParallelFor` over the 8 slices before the axis, one batch per thread; CumSum does
@@ -140,15 +152,18 @@ fn cum_prod_splits_its_slices_into_one_batch_per_thread() {
 }
 
 /// `expand.cc:133-184`: 256 runs of 256 floats, 64 a thread: the first copy (more than 4 a thread) and the doubling
-/// of each of the two groups (more than 20) go to `TryParallelFor` at 1,024 bytes a run.
+/// of each of the two groups (more than 20) go to `TryParallelFor` at 1,024 bytes a run. Under Miri, where 524,288
+/// floats ran for hours, the same runs expanded twice instead of eight times, which split the same.
 #[test]
 fn expand_splits_its_copies_as_the_original() {
-    let build = || {
-        let mut t = OpTester::new("Expand");
-        t.add_input::<f32>(&[256, 1, 256], &floats(256 * 256));
-        t.add_input::<i64>(&[3], &[256, 8, 256]);
-        t.add_output::<f32>(&[256, 8, 256], &[0.0; 256 * 8 * 256]);
-        t
-    };
-    assert_eq!(tasks_at_four::<f32>(&build), 3 * split(256, 1024));
+    for factor in both(8, 2) {
+        let build = || {
+            let mut t = OpTester::new("Expand");
+            t.add_input::<f32>(&[256, 1, 256], &floats(256 * 256));
+            t.add_input::<i64>(&[3], &[256, factor as i64, 256]);
+            t.add_output::<f32>(&[256, factor, 256], &vec![0.0; 256 * factor * 256]);
+            t
+        };
+        assert_eq!(tasks_at_four::<f32>(&build), 3 * split(256, 1024), "expanded {factor} times");
+    }
 }

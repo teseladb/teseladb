@@ -37,8 +37,15 @@ fn job(threads: usize) -> Threads {
 /// 16,384 elements, plus one; the math library splits the rows.
 #[test]
 fn a_softmax_takes_the_threads_of_the_math_library() {
-    for (rows, width, tasks) in [(10, 100, 0), (400, 100, 3), (3, 100_000, 3), (4_000, 100, 4)] {
-        let threads = job(4);
+    // (threads, rows, width, tasks). Under Miri, where 400,000 elements ran for hours, the same three limits on fewer
+    // elements: the elements (16,400: two), the rows (two) and the threads (two of three by the elements). The
+    // native run checks both sets.
+    let miri = [(4, 10, 100, 0), (4, 100, 164, 2), (4, 2, 16_384, 2), (2, 4, 8_192, 2)];
+    let native = [(4, 10, 100, 0), (4, 400, 100, 3), (4, 3, 100_000, 3), (4, 4_000, 100, 4)];
+    let cases: Vec<(usize, usize, usize, usize)> =
+        if cfg!(miri) { miri.to_vec() } else { native.iter().chain(&miri).copied().collect() };
+    for (threads, rows, width, tasks) in cases {
+        let threads = job(threads);
         let mut data = vec![0.0f32; rows * width];
         softmax_threaded_in_place(&threads, FloatKernel::scalar(), &mut data, width)
             .expect("softmax");

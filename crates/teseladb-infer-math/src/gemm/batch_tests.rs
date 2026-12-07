@@ -83,27 +83,63 @@ fn check_batch<T: Element + Send + Sync>(
     pool.tasks.get()
 }
 
+/// Under Miri, where the cases at the original's sizes ran for over ten minutes each (each product runs whole and
+/// split through the scalar kernel), the tests run smaller cases that take the same paths of the split: a share needs
+/// 65,536 multiplications, so they stay near that. Natively both sets run.
+const MIRI: bool = cfg!(miri);
+
 #[test]
 fn batch_split_along_rows_matches_the_whole_products() {
     let no = (Transpose::No, Transpose::No);
+    let yes = (Transpose::Yes, Transpose::Yes);
+    if !MIRI {
+        assert_eq!(check_batch::<f32>((96, 32, 128), 2, yes, 0.5, 8), 8);
+        assert_eq!(check_batch::<f64>((64, 64, 16), 3, no, 1.0, 4), 3);
+        assert_eq!(check_batch::<f32>((64, 64, 16), 1, no, 0.0, 1), 0);
+    }
     assert_eq!(check_batch::<f32>((64, 64, 16), 1, no, 0.0, 8), 2);
-    assert_eq!(check_batch::<f32>((96, 32, 128), 2, (Transpose::Yes, Transpose::Yes), 0.5, 8), 8);
-    assert_eq!(check_batch::<f64>((64, 64, 16), 3, no, 1.0, 4), 3);
-    assert_eq!(check_batch::<f32>((64, 64, 16), 1, no, 0.0, 1), 0);
+    // 64 × 32 × 65 multiplications ask for 3 threads, 2 for each of the two products.
+    assert_eq!(check_batch::<f32>((64, 32, 65), 2, yes, 0.5, 8), 4);
+    // Small products: one task each, and none on a pool of one thread.
+    assert_eq!(check_batch::<f64>((8, 8, 8), 3, no, 1.0, 4), 3);
+    assert_eq!(check_batch::<f32>((8, 8, 8), 1, no, 0.0, 1), 0);
 }
 
 #[test]
 fn batch_split_along_columns_matches_the_whole_products() {
-    assert_eq!(check_batch::<f32>((2, 100, 1024), 1, (Transpose::No, Transpose::No), 0.0, 8), 4);
-    assert_eq!(check_batch::<f32>((3, 70, 1024), 2, (Transpose::No, Transpose::Yes), 2.0, 8), 4);
-    assert_eq!(check_batch::<f64>((2, 50, 2048), 1, (Transpose::Yes, Transpose::No), 1.0, 8), 4);
+    let (no, no_yes, yes_no) = (
+        (Transpose::No, Transpose::No),
+        (Transpose::No, Transpose::Yes),
+        (Transpose::Yes, Transpose::No),
+    );
+    if !MIRI {
+        assert_eq!(check_batch::<f32>((2, 100, 1024), 1, no, 0.0, 8), 4);
+        assert_eq!(check_batch::<f32>((3, 70, 1024), 2, no_yes, 2.0, 8), 4);
+        assert_eq!(check_batch::<f64>((2, 50, 2048), 1, yes_no, 1.0, 8), 4);
+    }
+    // 2 × 40 × 820 multiplications ask for 2 threads, shares of 16 columns.
+    assert_eq!(check_batch::<f32>((2, 40, 820), 1, no, 0.0, 8), 2);
+    // 3 × 40 × 1093 ask for 3 threads, 2 for each of the two products.
+    assert_eq!(check_batch::<f32>((3, 40, 1093), 2, no_yes, 2.0, 8), 4);
+    // 2 × 24 × 1366 ask for 2 threads, shares of 8 columns of doubles.
+    assert_eq!(check_batch::<f64>((2, 24, 1366), 1, yes_no, 1.0, 8), 2);
 }
 
 #[test]
 fn shares_of_columns_write_c_in_place_with_its_leading_dimension() {
-    // 2 × 40 by 65,536 asks for 3 shares of columns (16, 16, 8); `C` has 4 more columns per row than the product,
-    // which no share may touch. Every kernel of the CPU gives the same bits split as whole, at 1 and 8 threads.
-    let (m, n, k, ldc) = (2, 40, 65_536 / 40 + 1, 44);
+    // 2 × 40 by 65,536 asks for 3 shares of columns (16, 16, 8), and by half that for 2 (the only case under Miri);
+    // `C` has 4 more columns per row than the product, which no share may touch. Every kernel of the CPU gives the
+    // same bits split as whole, at 1 and 8 threads.
+    let cases: &[(usize, usize)] =
+        if MIRI { &[(820, 2)] } else { &[(65_536 / 40 + 1, 3), (820, 2)] };
+    for &(k, shares) in cases {
+        shares_of_columns(k, shares);
+    }
+}
+
+/// [`shares_of_columns_write_c_in_place_with_its_leading_dimension`] with `k` columns of `A`, in `shares` shares.
+fn shares_of_columns(k: usize, shares: usize) {
+    let (m, n, ldc) = (2, 40, 44);
     let a = values::<f32>(m * k, 1);
     let b = values::<f32>(k * n, 2);
     let c0 = values::<f32>(m * ldc, 3);
@@ -128,7 +164,12 @@ fn shares_of_columns_write_c_in_place_with_its_leading_dimension() {
                 let pool = Counting::new(threads);
                 let mut split = c0.clone();
                 gemm_batch(&pool, kernel, &[g], vec![&mut split[..]], ldc).expect("a valid batch");
-                assert_eq!(pool.tasks.get(), if threads == 1 { 0 } else { 3 }, "{}", kernel.name());
+                assert_eq!(
+                    pool.tasks.get(),
+                    if threads == 1 { 0 } else { shares },
+                    "{}",
+                    kernel.name()
+                );
                 assert_eq!(
                     whole.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                     split.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
@@ -145,7 +186,13 @@ fn shares_of_columns_write_c_in_place_with_its_leading_dimension() {
 
 #[test]
 fn packed_batch_matches_the_whole_products() {
-    for (m, n, k) in [(64, 64, 16), (2, 100, 1024)] {
+    // A split along the rows and along the columns; under Miri only the columns as few as a split allows.
+    let shapes: &[(usize, usize, usize)] = if MIRI {
+        &[(64, 64, 16), (2, 40, 820)]
+    } else {
+        &[(64, 64, 16), (2, 100, 1024), (2, 40, 820)]
+    };
+    for &(m, n, k) in shapes {
         let a = values::<f32>(m * k, 1);
         let b = values::<f32>(k * n, 2);
         let packed = PackedB::new(Transpose::No, n, k, &b, n).expect("a valid B");

@@ -574,7 +574,12 @@ fn softmax_threaded_splits_rows_as_the_original() {
     assert_eq!(super::softmax_tasks(1000, 100, 8), 7);
     assert_eq!(super::softmax_tasks(3, 100_000, 8), 3);
     assert_eq!(super::softmax_tasks(1000, 100, 1), 1);
-    for (rows, d, tasks) in [(1000, 100, 7), (1000, 10, 0), (5, 40_000, 5)] {
+    // The runs, split by the elements, not split, and split by the rows. Under Miri, where the first set ran for
+    // minutes, only the second, which splits the same three ways over 65,000 elements; natively both.
+    let original: &[(usize, usize, usize)] = &[(1000, 100, 7), (1000, 10, 0), (5, 40_000, 5)];
+    let small: &[(usize, usize, usize)] = &[(24, 1000, 2), (100, 10, 0), (2, 20_000, 2)];
+    let sets: &[&[(usize, usize, usize)]] = if MIRI { &[small] } else { &[original, small] };
+    for &(rows, d, tasks) in sets.iter().copied().flatten() {
         let x: Vec<f32> = (0..rows * d).map(|i| ((i * 37) % 101) as f32 / 17.0).collect();
         for log in [false, true] {
             let mode = SoftmaxMode { log, smooth: false, sink: 0.0 };
