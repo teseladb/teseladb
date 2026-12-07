@@ -37,3 +37,10 @@ fn a_shape_debugs_as_it_displays() {
     let shape = TensorShape::new(&[2, 3]).expect("a shape");
     assert_eq!(format!("{shape:?}"), shape.to_string());
 }
+
+#[test]
+fn a_shape_splits_its_size_at_an_axis() {
+    let shape = TensorShape::new(&[2, 3, 4]).expect("a shape");
+    assert_eq!(shape.size_to_dimension(1), Ok(2));
+    assert_eq!(shape.size_from_dimension(1), Ok(12));
+}

@@ -47,6 +47,19 @@ fn one_hot_with_unknown_depth_or_values_and_its_axis() {
     assert_eq!(e, "'axis' must be in [-rank(indices), rank(indices)-1]");
 }
 
+/// ArgMax of the schema of version 1 (opsets up to 10), without `select_last_index`, reduces its axis to 1 by
+/// default.
+#[test]
+fn arg_max_of_the_first_version_keeps_the_reduced_axis() {
+    let out = OneNode::new(STANDARD, "ArgMax")
+        .version(10)
+        .input("x", DataType::F32, &[2, 3])
+        .int("axis", 1)
+        .infer()
+        .expect("infers");
+    assert_eq!(out, vec![Some((DataType::I64, fixed(&[2, 1])))]);
+}
+
 #[test]
 fn pad_with_pads_of_another_type_is_refused() {
     let pad = OneNode::new(STANDARD, "Pad").version(13).input("x", DataType::F32, &[2, 3]).weight(
