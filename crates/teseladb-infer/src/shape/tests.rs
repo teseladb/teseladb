@@ -21,7 +21,9 @@ use crate::onnx::{Limits, NoExternalFiles};
 use crate::tensor::{DataType, Dim};
 
 mod context;
+mod families;
 mod formats;
+mod generators;
 mod propagation;
 mod standard_tensor;
 mod tensor_bounds;
@@ -371,6 +373,12 @@ impl OneNode {
             name: name.into(),
             value: crate::model::AttrValue::Ints(v.to_vec()),
         });
+        self
+    }
+
+    /// An attribute of any value.
+    pub(super) fn attribute(mut self, name: &str, value: crate::model::AttrValue) -> OneNode {
+        self.attributes.push(crate::model::Attribute { name: name.into(), value });
         self
     }
 

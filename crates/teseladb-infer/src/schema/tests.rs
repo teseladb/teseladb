@@ -10,6 +10,8 @@ use super::*;
 use crate::miri_sample::sample;
 use crate::model::{Attribute, Graph, Model, Opset};
 
+mod builders;
+
 const SCHEMAS_TSV: &str = include_str!("testdata/schemas.tsv");
 const RESOLVE_TSV: &str = include_str!("testdata/resolve.tsv");
 

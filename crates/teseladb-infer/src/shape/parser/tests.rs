@@ -9,6 +9,8 @@ use super::proto::{DimText, TypeText, code};
 use super::{ParseResult, Parser};
 use crate::schema::AttrType;
 
+mod cases;
+
 /// Parses all of `text` with `f`, as the original's `Parse` helper: the parse succeeds and nothing is left.
 fn parse<'t, T>(text: &'t str, f: impl FnOnce(&mut Parser<'t>) -> ParseResult<T>) -> T {
     let mut p = Parser::new(text);
