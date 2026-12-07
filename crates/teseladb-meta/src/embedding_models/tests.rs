@@ -423,6 +423,8 @@ fn a_built_in_model_is_never_retired() {
     let k = key(MODEL_STATIC_MULTILINGUAL_1);
     assert_eq!(m.set_state(&k, StateChange::Retiring, &live()), Err(ModelError::BuiltinStays));
     assert_eq!(m.set_state(&k, StateChange::Gone, &live()), Err(ModelError::BuiltinStays));
+    // It is ready from its entry on: being made ready again is no transition.
+    assert_eq!(m.set_state(&k, StateChange::Ready, &live()), Err(ModelError::BadTransition));
 }
 
 #[test]
