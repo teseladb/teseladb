@@ -329,6 +329,9 @@ mod pad_tests;
 mod range_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod reshape_refusal_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod reshape_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]

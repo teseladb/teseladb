@@ -242,20 +242,19 @@ impl<V: Value> EinsumTypedComputeProcessor<'_, '_, V> {
             return self.finalize_output(candidate, &all_dims);
         }
 
-        for input in 1..inputs.len() {
-            let reduced_dims: Vec<usize> =
-                (0..num_subscript_labels).filter(|&dim| last_input[dim] == Some(input)).collect();
-            let is_final_pair = input == inputs.len() - 1;
+        // Two inputs or more: each pair before the last gives the left operand of the next, the last the output.
+        let reduced_in = |input: usize| -> Vec<usize> {
+            (0..num_subscript_labels).filter(|&dim| last_input[dim] == Some(input)).collect()
+        };
+        let last = inputs.len() - 1;
+        for input in 1..last {
             let left: &Operand<'_, V> = result.as_ref().unwrap_or(&inputs[0]);
-            result = Some(self.pairwise_operand_process(
-                left,
-                &inputs[input],
-                &reduced_dims,
-                is_final_pair,
-            )?);
+            let pair =
+                self.pairwise_operand_process(left, &inputs[input], &reduced_in(input), false)?;
+            result = Some(pair);
         }
-        result
-            .map(|r| r.data.into_owned())
-            .ok_or_else(|| internal("Einsum op: no pair of operands was processed"))
+        let left: &Operand<'_, V> = result.as_ref().unwrap_or(&inputs[0]);
+        let output = self.pairwise_operand_process(left, &inputs[last], &reduced_in(last), true)?;
+        Ok(output.data.into_owned())
     }
 }

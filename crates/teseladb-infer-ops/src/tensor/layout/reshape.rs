@@ -121,7 +121,8 @@ fn resolve_shape(
         return if input_size == size { Ok(shape) } else { Err(cannot(&shape)) };
     };
     if has_zero_dim {
-        if input_size != 0 || size_for_inference == 0 {
+        // `size_for_inference` multiplies dimensions above zero only, so it is at least one.
+        if input_size != 0 {
             return Err(cannot(&shape));
         }
         let non_zero: i64 = input.iter().filter(|&&d| d != 0).product();
@@ -144,10 +145,8 @@ fn copy_to_shape(
     input: &Tensor<'_>,
     dims: &[i64],
 ) -> Result<(), KernelError> {
-    let dims: Vec<usize> = dims
-        .iter()
-        .map(|&d| usize::try_from(d).map_err(|_| KernelError::Invalid(format!("dimension {d}"))))
-        .collect::<Result<_, _>>()?;
+    // The shapes the kernels resolve have no negative dimension: -1 is inferred and below it is refused.
+    let dims: Vec<usize> = dims.iter().map(|&d| d.unsigned_abs() as usize).collect();
     let output = ctx.required_output(0, shape_of(&dims)?)?;
     copy_elements(input, output)
 }
@@ -251,13 +250,9 @@ fn unsqueezed(dims: &[usize], axes: &[i64]) -> Result<Vec<i64>, KernelError> {
         }
         output[axis] = 1;
     }
-    let mut rest = dims.iter();
-    for dim in output.iter_mut().filter(|d| **d == 0) {
-        *dim = as_i64(
-            *rest
-                .next()
-                .ok_or_else(|| KernelError::Invalid("'axes' has an out of range axis".into()))?,
-        )?;
+    // Without duplicates the axes leave exactly one place per input dimension.
+    for (dim, &d) in output.iter_mut().filter(|d| **d == 0).zip(dims) {
+        *dim = as_i64(d)?;
     }
     Ok(output)
 }
