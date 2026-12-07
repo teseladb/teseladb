@@ -297,6 +297,8 @@ pub struct Mem {
     pub gate_lagging: usize,
     /// The tenants Group 0 knows, by number and name (007 FR-025).
     pub tenants: Vec<(u32, String)>,
+    /// The tenant the commands run in, the default one unless a test sets it (as `$tenant` does).
+    pub running_tenant: u32,
     /// The tenants suspended (007 FR-034).
     pub suspended: Vec<u32>,
     /// Every node of the cluster has `--archive-url` (025 FR-060).
@@ -1190,6 +1192,10 @@ impl Backend for Mem {
             floor: self.ddl.floor,
             resolved: self.mark(),
         })
+    }
+
+    fn tenant(&self) -> u32 {
+        self.running_tenant
     }
 
     fn tenant_named(&mut self, name: &str) -> Result<Option<u32>, CommandError> {

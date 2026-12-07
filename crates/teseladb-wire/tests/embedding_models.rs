@@ -306,6 +306,30 @@ fn a_load_no_node_announced_for_is_refused() {
 }
 
 #[test]
+fn a_tenant_sees_only_its_own_indexes_among_the_pins() {
+    let f = file(14);
+    let mut m = node(&f);
+    let mut model = entry("acme/m", &f, "MIT");
+    model.state = ModelState::Ready;
+    for (id, tenant) in [([1; 12], 1), ([2; 12], 2)] {
+        model.pinned_by.insert(id, IndexPin { chunker_version: 1 });
+        let db = teseladb_meta::tenants::qualified_db(tenant, "shop");
+        m.embed_models.pinned_names.insert(id, (format!("{db}.items"), format!("idx{tenant}")));
+    }
+    m.embed_models.models.models.insert(model.key(), model);
+    // The default tenant sees every pin of the cluster.
+    let all = array(&list(&mut m), "models");
+    assert_eq!(array(&all[0], "pinnedBy").len(), 2, "{all:?}");
+    // A tenant sees its own index by the names it gives it, and nothing of the other tenant's.
+    m.running_tenant = 1;
+    let own = list(&mut m);
+    let pins = array(&array(&own, "models")[0], "pinnedBy");
+    assert_eq!(pins.len(), 1, "{pins:?}");
+    assert_eq!(pins[0].get("ns"), Some(&Value::from("shop.items")));
+    assert_eq!(pins[0].get("index"), Some(&Value::from("idx1")));
+}
+
+#[test]
 fn a_drop_retires_what_no_index_pins() {
     let f = file(9);
     let mut m = node(&f);
