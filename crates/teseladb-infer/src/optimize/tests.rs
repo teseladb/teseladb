@@ -888,3 +888,27 @@ fn nodes_to_optimize_with_a_variadic_input() {
     assert_eq!(selected.output(0), Some(6));
     assert_eq!(selected.all_nodes(), vec![0, 1, 5, 6]);
 }
+
+/// A set of nodes goes into a fusion only when no node outside it, and no graph output, reads a value it writes other
+/// than those the fused node takes over (026 T374: the fusions removed values another node read).
+#[test]
+fn a_fusion_takes_only_nodes_whose_values_stay_inside() {
+    let mut b = Builder::named("g");
+    b.input("a", float1());
+    b.node("first", "Relu", &["a"], &["b"]);
+    b.node("second", "Relu", &["b"], &["c"]);
+    b.node("reader", "Identity", &["b"], &["d"]);
+    b.output("c");
+    b.output("d");
+    let editor = Editor::new(b.graph);
+    let c = editor.value_id("c");
+    // `b` is read by `reader`, outside the set.
+    assert!(!editor.reads_stay_inside(&[0, 1], &[c]));
+    assert!(!editor.can_finalize_fusion(&[0, 1]));
+    // With its reader in the set, only `c` and `d` leave it, and the fused node takes them over.
+    let d = editor.value_id("d");
+    assert!(editor.reads_stay_inside(&[0, 1, 2], &[c, d]));
+    // A graph output the fused node does not take over keeps the nodes apart.
+    assert!(!editor.reads_stay_inside(&[0, 1, 2], &[c]));
+    assert!(editor.can_finalize_fusion(&[0, 2]) == editor.reads_stay_inside(&[0, 2], &[d]));
+}

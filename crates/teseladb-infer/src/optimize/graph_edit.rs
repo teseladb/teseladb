@@ -446,6 +446,17 @@ impl Editor {
         })
     }
 
+    /// Whether a set of nodes can go together, a fused node writing the values of `taken_over`: no other value they
+    /// write is an output of the graph or is read by a node outside the set.
+    #[must_use]
+    pub fn reads_stay_inside(&self, nodes: &[usize], taken_over: &[Option<u32>]) -> bool {
+        nodes.iter().filter_map(|&n| self.node(n)).all(|node| {
+            node.outputs.iter().flatten().filter(|v| !taken_over.contains(&Some(**v))).all(|&v| {
+                !self.is_graph_output(v) && self.consumers(v).iter().all(|c| nodes.contains(c))
+            })
+        })
+    }
+
     /// Whether a node writes an output of the graph.
     #[must_use]
     pub fn node_produces_graph_output(&self, index: usize) -> bool {
@@ -650,6 +661,14 @@ impl Editor {
         if let Some(node) = self.node_mut(first) {
             node.outputs = outputs;
         }
+    }
+
+    /// Whether [`Editor::finalize_fusion`] may take `nodes`: only their last one's outputs may have readers outside them.
+    #[must_use]
+    pub fn can_finalize_fusion(&self, nodes: &[usize]) -> bool {
+        let outputs =
+            nodes.last().and_then(|&n| self.node(n)).map(|n| n.outputs.clone()).unwrap_or_default();
+        self.reads_stay_inside(nodes, &outputs)
     }
 
     /// `end` takes the outputs of the last of `nodes`, which all go away, as the original's `FinalizeNodeFusion` over

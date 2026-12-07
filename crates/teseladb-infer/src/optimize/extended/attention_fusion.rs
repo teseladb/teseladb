@@ -488,6 +488,11 @@ fn try_fuse_packed_attention(
     qkv_matmul: usize,
 ) -> bool {
     let Some(m) = match_packed_attention(graph, weights, qkv_matmul) else { return false };
+    let (nodes_to_remove, kept) = packed_nodes_to_remove(graph, &m);
+    // The new nodes write the projection's output: any other value of the nodes they take must have no reader left.
+    if !graph.reads_stay_inside(&nodes_to_remove, &[kept]) {
+        return false;
+    }
     let qkv_output = output0(graph, qkv_matmul);
     let mha_type =
         qkv_output.and_then(|v| graph.value(v)).and_then(|v| v.ty.clone()).map(|mut t| {
@@ -562,6 +567,14 @@ fn try_fuse_packed_attention(
     if matches!(m.proj, PackedProjection::GemmWithReshapes { .. }) {
         graph.replace_downstream_node_input(m.reshape_2, 0, mha, 0);
     }
+    for n in nodes_to_remove {
+        graph.remove_node(n);
+    }
+    true
+}
+
+/// The nodes a packed attention fusion takes, and the value of them its projection keeps writing.
+fn packed_nodes_to_remove(graph: &Editor, m: &PackedAttention) -> (Vec<usize>, Option<u32>) {
     let mut nodes_to_remove = vec![
         m.qkv_reshape,
         m.split,
@@ -578,15 +591,18 @@ fn try_fuse_packed_attention(
         m.transpose_3,
         m.reshape_2,
     ];
-    match m.proj {
-        PackedProjection::MatMulAdd { matmul, add } => nodes_to_remove.extend([matmul, add]),
-        PackedProjection::Gemm(gemm) => nodes_to_remove.push(gemm),
-        PackedProjection::GemmWithReshapes { .. } => {}
-    }
-    for n in nodes_to_remove {
-        graph.remove_node(n);
-    }
-    true
+    let kept = match m.proj {
+        PackedProjection::MatMulAdd { matmul, add } => {
+            nodes_to_remove.extend([matmul, add]);
+            output0(graph, add)
+        }
+        PackedProjection::Gemm(gemm) => {
+            nodes_to_remove.push(gemm);
+            output0(graph, gemm)
+        }
+        PackedProjection::GemmWithReshapes { .. } => output0(graph, m.reshape_2),
+    };
+    (nodes_to_remove, kept)
 }
 
 /// The original's `LoadQkvWeights`: the weights q, k and v read at input 1, of single precision; half precision
@@ -794,6 +810,11 @@ fn fuse_sub_graph_qk(
     let Some(mask) = &mask_nodes.mask else { return false };
     let path = [step(0, 0, "Div", BINARY), step(0, 0, "MatMul", MATMUL)];
     let Some(pivot) = graph.find_path(mask.add, true, &path) else { return false };
+    // The product of q and k and its scaling go into the fused node: the scaling is read by the mask's `Add` only, the
+    // product by the scaling only.
+    if !edges_out(graph, pivot[0], 1) || !edges_out(graph, pivot[1], 1) {
+        return false;
+    }
     let Some(mut nodes_to_remove) =
         fuse_sub_graph_qk_impl(graph, weights, ctx, &pivot, mask_int32_map)
     else {
@@ -817,6 +838,11 @@ fn fuse_sub_graph_qk_distil_bert(
 ) -> bool {
     let path = [step(0, 2, "MatMul", MATMUL), step(0, 0, "Div", BINARY)];
     let Some(pivot) = graph.find_path(mask_nodes.where_node, true, &path) else { return false };
+    // The product of q and k goes into the fused node, read by the mask's `Where` and the `Shape` of its expansion; its
+    // scaling is read by the product only.
+    if !edges_out(graph, pivot[0], 2) || !edges_out(graph, pivot[1], 1) {
+        return false;
+    }
     let Some(mut nodes_to_remove) =
         fuse_sub_graph_qk_impl(graph, weights, ctx, &pivot, mask_int32_map)
     else {

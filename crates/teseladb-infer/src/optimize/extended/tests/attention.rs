@@ -503,6 +503,54 @@ const UNFUSED_MATMUL: [(&str, usize); 9] = [
     ("Add", 2),
 ];
 
+/// Every malformed copy of each graph the attention fusion takes is refused unchanged, or fused into a graph that
+/// passes its checks (026 T374).
+#[test]
+fn attention_fusion_refuses_or_keeps_valid_every_malformed_graph() {
+    let fuse = |g: &mut Graph, w: &mut Vec<Weight<'static>>| run_attention_fusion(g, w);
+    let attention = contrib("Attention");
+    let mha = contrib("MultiHeadAttention");
+    let cases: Vec<(crate::optimize::mutation_tests::Build, &str)> = vec![
+        (Box::new(|| load_graph(graph_file!("fusion/attention_int32_mask"))), &attention),
+        (Box::new(|| load_graph(graph_file!("fusion/attention_symbolic_batch"))), &attention),
+        (Box::new(|| load_graph(graph_file!("fusion/attention_mask_no_cast"))), &attention),
+        (Box::new(|| load_graph(graph_file!("fusion/attention_distilbert"))), &attention),
+        (Box::new(graphs::attention_past_unidir), &attention),
+        (Box::new(graphs::attention_past_no_unidir), &attention),
+        (Box::new(graphs::gpt2_past_mask_one_layer), &attention),
+        (Box::new(graphs::gpt2_past_one_layer), &attention),
+        (Box::new(graphs::gpt2_one_layer), &attention),
+        (
+            Box::new(|| {
+                let b = build_packed_attention(Projection::MatMulAdd, DEFAULT_SHAPE, false, false);
+                infer(at_opset(b, 14), 14)
+            }),
+            &mha,
+        ),
+        (
+            Box::new(|| {
+                let b = build_packed_attention(
+                    Projection::GemmWithReshapes,
+                    DEFAULT_SHAPE,
+                    false,
+                    false,
+                );
+                infer(at_opset(b, 14), 14)
+            }),
+            &mha,
+        ),
+    ];
+    for (build, op) in &cases {
+        let outcome = crate::optimize::mutation_tests::check_mutations(
+            build.as_ref(),
+            &fuse,
+            &crate::optimize::mutation_tests::nodes_of(op),
+            true,
+        );
+        assert!(outcome.refused > 0, "{outcome:?}");
+    }
+}
+
 #[test]
 fn attention_fusion_mobile_clip_mha_invalid_qkv_weight_shape_test() {
     let shape = ShapeConfig {

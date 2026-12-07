@@ -191,6 +191,10 @@ impl GraphTransformer for SkipLayerNormFusion {
                 }
                 Format::Three { .. } => {}
             }
+            // The fused node writes the outputs of the normalization: the sums may have no other reader.
+            if !graph.reads_stay_inside(&remove, &outputs) {
+                continue;
+            }
             for n in remove {
                 graph.remove_node(n);
             }

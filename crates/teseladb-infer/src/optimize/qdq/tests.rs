@@ -16,6 +16,7 @@ mod final_cleanup;
 mod fused_weights;
 mod level2_matmul;
 mod level2_rules;
+mod malformed;
 mod matmul_fusion;
 mod propagation;
 mod qlinear;

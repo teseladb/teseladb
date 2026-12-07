@@ -561,7 +561,9 @@ pub(super) fn match_input_mask_subgraph_distil_bert(
         &[step(0, 1, "Shape", SHAPE), step(0, 0, "MatMul", MATMUL)],
     )?;
     let (shape, qk_matmul) = (sp[0], sp[1]);
+    // The `Shape` of the expansion goes with the fusion: the `Expand` is its only reader.
     if graph.input_node(where_node, 2)? != qk_matmul
+        || !edges_out(graph, shape, 1)
         || !is_initializer_with_expected_value(graph, weights, input_at(graph, equal, 1), 0.0)
     {
         return None;
@@ -1039,12 +1041,20 @@ pub(super) fn fuse_gpt_attention(
     else {
         return false;
     };
+    let mut outputs = vec![output0(graph, m.path_v.reshape)];
+    if let Some(past) = &m.past {
+        outputs.push(past.present);
+    }
+    let nodes_to_remove = gpt_nodes_to_remove(graph, &m);
+    // The fused node writes the outputs above: any other value of the nodes it takes must have no reader left.
+    if !graph.reads_stay_inside(&nodes_to_remove, &outputs) {
+        return false;
+    }
     let mut inputs = vec![
         output0(graph, layer_norm),
         input_at(graph, m.gemm0.gemm, 1),
         input_at(graph, m.gemm0.gemm, 2),
     ];
-    let mut outputs = vec![output0(graph, m.path_v.reshape)];
     if let Some(mask) = &m.mask_nodes.mask {
         let Some(mask_input) = input_at(graph, mask.unsqueeze_1, 0) else { return false };
         inputs.push(Some(get_or_create_mask_int32(graph, mask_input, mask_int32_map)));
@@ -1054,7 +1064,6 @@ pub(super) fn fuse_gpt_attention(
     }
     if let Some(past) = &m.past {
         inputs.push(past.past);
-        outputs.push(past.present);
     }
     let name = graph.generate_node_name("Attention");
     let mut node = new_node(name, CONTRIB, CONTRIB_OPSET, "Attention", inputs);
@@ -1075,6 +1084,14 @@ pub(super) fn fuse_gpt_attention(
     }
     node.outputs = outputs;
     graph.add_node(node);
+    for n in nodes_to_remove {
+        graph.remove_node(n);
+    }
+    true
+}
+
+/// The nodes a GPT attention fusion takes into its `Attention` node.
+fn gpt_nodes_to_remove(graph: &Editor, m: &GptMatch) -> Vec<usize> {
     let PathVNodes { reshape, transpose, qkv_matmul, v_transpose, v_reshape } = m.path_v;
     let [qk_div, qk_matmul, q_transpose, q_reshape] = m.q_nodes;
     let [k_transpose, k_reshape] = m.k_nodes;
@@ -1099,8 +1116,5 @@ pub(super) fn fuse_gpt_attention(
         nodes_to_remove.extend(m.opt_k_transpose);
     }
     set_mask_nodes_to_remove(graph, &m.mask_nodes, &mut nodes_to_remove);
-    for n in nodes_to_remove {
-        graph.remove_node(n);
-    }
-    true
+    nodes_to_remove
 }

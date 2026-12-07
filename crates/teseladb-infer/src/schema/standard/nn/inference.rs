@@ -170,10 +170,8 @@ fn auto_pads(
     for i in 0..n {
         let mut rest = 0;
         if residual && strides[i] > 1 {
+            // A size is never negative: `symbolic::value` reads only the sizes a `usize` holds.
             let Some(v) = symbolic::value(&input[2 + i]) else { continue };
-            if v < 0 {
-                continue;
-            }
             rest = v % strides[i];
         }
         let total = if rest == 0 { effective[i] - strides[i] } else { effective[i] - rest }.max(0);
