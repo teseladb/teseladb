@@ -5,7 +5,14 @@
 
 use teseladb_infer::tensor::Element;
 
+use crate::tests::miri_sample::both;
 use crate::tests::support::{OpTester, RandomValueGenerator, dims};
+
+/// The height and width of the input of the original's 15 × 11 tests of many channels; under Miri, where those ran for
+/// hours, 4 × 3, which still has a padded border and an inside. A native run checks both.
+fn spatial_15_11() -> Vec<(i64, i64)> {
+    both((15, 11), (4, 3))
+}
 
 /// An element type of the original's QLinearConv tester: its range and its value as an integer.
 trait QLinearType: Element + Copy {
@@ -641,11 +648,16 @@ fn test_q_linear_conv2d_depthwise_kernelsize<A: QLinearType, F: QLinearType>() {
 }
 
 fn test_q_linear_conv2d_depthwise_kernelsize_per_channel<A: QLinearType, F: QLinearType>() {
-    for channels in miri_sweep(&[32, 96]) {
+    // Under Miri, where 37 × 37 ran for hours, 24 × 6: the 25 × 1 kernel still fits the padded height and the 5 × 5
+    // one the width. A native run checks both.
+    for ((h, w), channels) in both((37, 37), (24, 6))
+        .into_iter()
+        .flat_map(|hw| miri_sweep(&[32, 96]).into_iter().map(move |c| (hw, c)).collect::<Vec<_>>())
+    {
         for kd in [(3, 3), (5, 5), (25, 1)] {
             for with_bias in [0, 1] {
                 let mut test = QLinearConvOpTester::<A, F>::new();
-                test.generate_random_input(&[1, channels, 37, 37], 0.03, 12);
+                test.generate_random_input(&[1, channels, h, w], 0.03, 12);
                 test.generate_random_weights(&[channels, 1, kd.0, kd.1], 0.1, 0);
                 let mut weight_scales: Vec<f32> = Vec::new();
                 for i in 0..channels {
@@ -904,13 +916,15 @@ fn conv1_d_u8_s8() {
 // QLinearConvTest.Conv2D_U8S8_Sym_M64_C64
 #[test]
 fn conv2_d_u8_s8_sym_m64_c64() {
-    let mut test = QLinearConvOpTester::<u8, i8>::new();
-    test.generate_random_input(&[1, 64, 15, 11], 0.05, 4);
-    test.generate_random_weights(&[64, 64, 3, 3], 0.125, 0);
-    test.generate_random_bias();
-    test.set_pads(&[1, 1, 1, 1]);
-    test.set_output_scale_and_zero_point(0.55, 54);
-    test.run();
+    for (h, w) in spatial_15_11() {
+        let mut test = QLinearConvOpTester::<u8, i8>::new();
+        test.generate_random_input(&[1, 64, h, w], 0.05, 4);
+        test.generate_random_weights(&[64, 64, 3, 3], 0.125, 0);
+        test.generate_random_bias();
+        test.set_pads(&[1, 1, 1, 1]);
+        test.set_output_scale_and_zero_point(0.55, 54);
+        test.run();
+    }
 }
 
 // QLinearConvTest.Conv2D_U8S8_Sym_M16_C4_Bias
@@ -940,25 +954,29 @@ fn conv2_d_u8_s8_sym_m16_c4_bias_pads() {
 // QLinearConvTest.Conv2D_U8S8_Sym_M48_C48_Bias_Pads
 #[test]
 fn conv2_d_u8_s8_sym_m48_c48_bias_pads() {
-    let mut test = QLinearConvOpTester::<u8, i8>::new();
-    test.generate_random_input(&[1, 48, 15, 11], 0.05, 4);
-    test.generate_random_weights(&[48, 48, 3, 3], 0.125, 0);
-    test.generate_random_bias();
-    test.set_pads(&[1, 1, 1, 1]);
-    test.set_output_scale_and_zero_point(0.55, 54);
-    test.run();
+    for (h, w) in spatial_15_11() {
+        let mut test = QLinearConvOpTester::<u8, i8>::new();
+        test.generate_random_input(&[1, 48, h, w], 0.05, 4);
+        test.generate_random_weights(&[48, 48, 3, 3], 0.125, 0);
+        test.generate_random_bias();
+        test.set_pads(&[1, 1, 1, 1]);
+        test.set_output_scale_and_zero_point(0.55, 54);
+        test.run();
+    }
 }
 
 // QLinearConvTest.Conv2D_U8S8_Sym_M32_C32_Bias_Pads
 #[test]
 fn conv2_d_u8_s8_sym_m32_c32_bias_pads() {
-    let mut test = QLinearConvOpTester::<u8, i8>::new();
-    test.generate_random_input(&[1, 32, 15, 11], 0.05, 4);
-    test.generate_random_weights(&[32, 32, 3, 3], 0.125, 0);
-    test.generate_random_bias();
-    test.set_pads(&[1, 1, 1, 1]);
-    test.set_output_scale_and_zero_point(0.55, 54);
-    test.run();
+    for (h, w) in spatial_15_11() {
+        let mut test = QLinearConvOpTester::<u8, i8>::new();
+        test.generate_random_input(&[1, 32, h, w], 0.05, 4);
+        test.generate_random_weights(&[32, 32, 3, 3], 0.125, 0);
+        test.generate_random_bias();
+        test.set_pads(&[1, 1, 1, 1]);
+        test.set_output_scale_and_zero_point(0.55, 54);
+        test.run();
+    }
 }
 
 // QLinearConvTest.Conv2D_U8S8_Sym_M8_C8
@@ -976,13 +994,15 @@ fn conv2_d_u8_s8_sym_m8_c8() {
 // QLinearConvTest.Conv2D_U8S8
 #[test]
 fn conv2_d_u8_s8() {
-    let mut test = QLinearConvOpTester::<u8, i8>::new();
-    test.generate_random_input(&[3, 24, 15, 11], 0.05, 4);
-    test.generate_random_weights(&[32, 24, 3, 3], 0.125, 0);
-    test.generate_random_bias();
-    test.set_pads(&[1, 1, 1, 1]);
-    test.set_output_scale_and_zero_point(0.55, 54);
-    test.run();
+    for (h, w) in spatial_15_11() {
+        let mut test = QLinearConvOpTester::<u8, i8>::new();
+        test.generate_random_input(&[3, 24, h, w], 0.05, 4);
+        test.generate_random_weights(&[32, 24, 3, 3], 0.125, 0);
+        test.generate_random_bias();
+        test.set_pads(&[1, 1, 1, 1]);
+        test.set_output_scale_and_zero_point(0.55, 54);
+        test.run();
+    }
 }
 
 // QLinearConvTest.Conv3D_U8S8
@@ -1011,12 +1031,14 @@ fn conv1_d_u8_s8_pointwise() {
 // QLinearConvTest.Conv2D_U8S8_Pointwise
 #[test]
 fn conv2_d_u8_s8_pointwise() {
-    let mut test = QLinearConvOpTester::<u8, i8>::new();
-    test.generate_random_input(&[3, 24, 15, 11], 0.05, 4);
-    test.generate_random_weights(&[32, 24, 1, 1], 0.125, 0);
-    test.generate_random_bias();
-    test.set_output_scale_and_zero_point(0.55, 54);
-    test.run();
+    for (h, w) in spatial_15_11() {
+        let mut test = QLinearConvOpTester::<u8, i8>::new();
+        test.generate_random_input(&[3, 24, h, w], 0.05, 4);
+        test.generate_random_weights(&[32, 24, 1, 1], 0.125, 0);
+        test.generate_random_bias();
+        test.set_output_scale_and_zero_point(0.55, 54);
+        test.run();
+    }
 }
 
 // QLinearConvTest.Conv2D_U8U8_Pointwise
@@ -1136,14 +1158,22 @@ fn conv2_d_u8_s8_groups() {
 // QLinearConvTest.Conv3D_U8S8_Groups
 #[test]
 fn conv3_d_u8_s8_groups() {
-    let mut test = QLinearConvOpTester::<u8, i8>::new();
-    test.generate_random_input(&[2, 4, 13, 17, 13], 0.03, 7);
-    test.generate_random_weights(&[6, 2, 3, 3, 3], 0.1, 0);
-    test.generate_random_bias();
-    test.set_pads(&[1, 1, 1, 1, 1, 1]);
-    test.set_groups(2);
-    test.set_output_scale_and_zero_point(0.76, 88);
-    test.run();
+    for [d, h, w] in volume_13_17_13() {
+        let mut test = QLinearConvOpTester::<u8, i8>::new();
+        test.generate_random_input(&[2, 4, d, h, w], 0.03, 7);
+        test.generate_random_weights(&[6, 2, 3, 3, 3], 0.1, 0);
+        test.generate_random_bias();
+        test.set_pads(&[1, 1, 1, 1, 1, 1]);
+        test.set_groups(2);
+        test.set_output_scale_and_zero_point(0.76, 88);
+        test.run();
+    }
+}
+
+/// The volume of the input of the original's 13 × 17 × 13 grouped tests; under Miri, where those took the longest of
+/// the file, 3 × 5 × 4, which still has a padded border and an inside in each dimension. A native run checks both.
+fn volume_13_17_13() -> Vec<[i64; 3]> {
+    both([13, 17, 13], [3, 5, 4])
 }
 
 // QLinearConvTest.Conv2D_U8S8_Groups_PerChannel
@@ -1386,13 +1416,15 @@ fn conv1_d_s8_s8() {
 // QLinearConvTest.Conv2D_S8S8_Sym_M64_C64
 #[test]
 fn conv2_d_s8_s8_sym_m64_c64() {
-    let mut test = QLinearConvOpTester::<i8, i8>::new();
-    test.generate_random_input(&[1, 64, 15, 11], 0.05, 4);
-    test.generate_random_weights(&[64, 64, 3, 3], 0.125, 0);
-    test.generate_random_bias();
-    test.set_pads(&[1, 1, 1, 1]);
-    test.set_output_scale_and_zero_point(0.55, 54);
-    test.run();
+    for (h, w) in spatial_15_11() {
+        let mut test = QLinearConvOpTester::<i8, i8>::new();
+        test.generate_random_input(&[1, 64, h, w], 0.05, 4);
+        test.generate_random_weights(&[64, 64, 3, 3], 0.125, 0);
+        test.generate_random_bias();
+        test.set_pads(&[1, 1, 1, 1]);
+        test.set_output_scale_and_zero_point(0.55, 54);
+        test.run();
+    }
 }
 
 // QLinearConvTest.Conv2D_S8S8_Sym_M16_C4_Bias
@@ -1422,37 +1454,43 @@ fn conv2_d_s8_s8_sym_m16_c4_bias_pads() {
 // QLinearConvTest.Conv2D_S8S8_Sym_M48_C48_Bias_Pads
 #[test]
 fn conv2_d_s8_s8_sym_m48_c48_bias_pads() {
-    let mut test = QLinearConvOpTester::<i8, i8>::new();
-    test.generate_random_input(&[1, 48, 15, 11], 0.05, -4);
-    test.generate_random_weights(&[48, 48, 3, 3], 0.125, 0);
-    test.generate_random_bias();
-    test.set_pads(&[1, 1, 1, 1]);
-    test.set_output_scale_and_zero_point(0.55, 54);
-    test.run();
+    for (h, w) in spatial_15_11() {
+        let mut test = QLinearConvOpTester::<i8, i8>::new();
+        test.generate_random_input(&[1, 48, h, w], 0.05, -4);
+        test.generate_random_weights(&[48, 48, 3, 3], 0.125, 0);
+        test.generate_random_bias();
+        test.set_pads(&[1, 1, 1, 1]);
+        test.set_output_scale_and_zero_point(0.55, 54);
+        test.run();
+    }
 }
 
 // QLinearConvTest.Conv2D_S8S8_Sym_M32_C32_Bias_Pads
 #[test]
 fn conv2_d_s8_s8_sym_m32_c32_bias_pads() {
-    let mut test = QLinearConvOpTester::<i8, i8>::new();
-    test.generate_random_input(&[1, 32, 15, 11], 0.05, -4);
-    test.generate_random_weights(&[32, 32, 3, 3], 0.125, 0);
-    test.generate_random_bias();
-    test.set_pads(&[1, 1, 1, 1]);
-    test.set_output_scale_and_zero_point(0.55, 54);
-    test.run();
+    for (h, w) in spatial_15_11() {
+        let mut test = QLinearConvOpTester::<i8, i8>::new();
+        test.generate_random_input(&[1, 32, h, w], 0.05, -4);
+        test.generate_random_weights(&[32, 32, 3, 3], 0.125, 0);
+        test.generate_random_bias();
+        test.set_pads(&[1, 1, 1, 1]);
+        test.set_output_scale_and_zero_point(0.55, 54);
+        test.run();
+    }
 }
 
 // QLinearConvTest.Conv2D_S8S8
 #[test]
 fn conv2_d_s8_s8() {
-    let mut test = QLinearConvOpTester::<i8, i8>::new();
-    test.generate_random_input(&[3, 24, 15, 11], 0.05, 4);
-    test.generate_random_weights(&[32, 24, 3, 3], 0.125, 0);
-    test.generate_random_bias();
-    test.set_pads(&[1, 1, 1, 1]);
-    test.set_output_scale_and_zero_point(0.55, 54);
-    test.run();
+    for (h, w) in spatial_15_11() {
+        let mut test = QLinearConvOpTester::<i8, i8>::new();
+        test.generate_random_input(&[3, 24, h, w], 0.05, 4);
+        test.generate_random_weights(&[32, 24, 3, 3], 0.125, 0);
+        test.generate_random_bias();
+        test.set_pads(&[1, 1, 1, 1]);
+        test.set_output_scale_and_zero_point(0.55, 54);
+        test.run();
+    }
 }
 
 // QLinearConvTest.Conv3D_S8S8
@@ -1481,12 +1519,14 @@ fn conv1_d_s8_s8_pointwise() {
 // QLinearConvTest.Conv2D_S8S8_Pointwise
 #[test]
 fn conv2_d_s8_s8_pointwise() {
-    let mut test = QLinearConvOpTester::<i8, i8>::new();
-    test.generate_random_input(&[3, 24, 15, 11], 0.05, -4);
-    test.generate_random_weights(&[32, 24, 1, 1], 0.125, 0);
-    test.generate_random_bias();
-    test.set_output_scale_and_zero_point(0.55, -54);
-    test.run();
+    for (h, w) in spatial_15_11() {
+        let mut test = QLinearConvOpTester::<i8, i8>::new();
+        test.generate_random_input(&[3, 24, h, w], 0.05, -4);
+        test.generate_random_weights(&[32, 24, 1, 1], 0.125, 0);
+        test.generate_random_bias();
+        test.set_output_scale_and_zero_point(0.55, -54);
+        test.run();
+    }
 }
 
 // QLinearConvTest.Conv2D_S8U8_Pointwise
@@ -1606,14 +1646,16 @@ fn conv2_d_s8_s8_groups() {
 // QLinearConvTest.Conv3D_S8S8_Groups
 #[test]
 fn conv3_d_s8_s8_groups() {
-    let mut test = QLinearConvOpTester::<i8, i8>::new();
-    test.generate_random_input(&[2, 4, 13, 17, 13], 0.03, 7);
-    test.generate_random_weights(&[6, 2, 3, 3, 3], 0.1, 0);
-    test.generate_random_bias();
-    test.set_pads(&[1, 1, 1, 1, 1, 1]);
-    test.set_groups(2);
-    test.set_output_scale_and_zero_point(0.76, -88);
-    test.run();
+    for [d, h, w] in volume_13_17_13() {
+        let mut test = QLinearConvOpTester::<i8, i8>::new();
+        test.generate_random_input(&[2, 4, d, h, w], 0.03, 7);
+        test.generate_random_weights(&[6, 2, 3, 3, 3], 0.1, 0);
+        test.generate_random_bias();
+        test.set_pads(&[1, 1, 1, 1, 1, 1]);
+        test.set_groups(2);
+        test.set_output_scale_and_zero_point(0.76, -88);
+        test.run();
+    }
 }
 
 // QLinearConvTest.Conv2D_S8S8_Groups_PerChannel
