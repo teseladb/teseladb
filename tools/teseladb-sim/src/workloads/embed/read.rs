@@ -176,7 +176,10 @@ fn each_replica(w: &mut World, core: u16, f: &mut Visit<'_>) -> Result<(), Strin
         for g in cluster.group_ids() {
             let Some(sm) = cluster.state_machine(g).and_then(as_range) else { continue };
             let behind = newest.get(&g.0).is_some_and(|n| StateMachine::applied_index(sm) < *n);
-            if StateMachine::needs_snapshot(sm) || behind {
+            // A replica waiting for a snapshot's data may have its range cleared under a state
+            // machine that keeps what it applied before: a node serves nothing from it (D-067).
+            let awaiting = cluster.awaited_snapshot(g).is_some();
+            if StateMachine::needs_snapshot(sm) || behind || awaiting {
                 continue;
             }
             f(sm, &lsm, disk, (node, g.0))

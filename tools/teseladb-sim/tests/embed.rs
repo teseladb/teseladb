@@ -96,6 +96,15 @@ fn the_sparse_index_keeps_the_oracles_terms_and_answers_sparse_searches_and_thei
     passes(FaultPlan::Heavy, 3);
 }
 
+/// Seed 55: a replica restarted and then waiting for a snapshot's data has its range cleared in
+/// the LSM while its state machine keeps the applied index and embedding marks of before. A node
+/// serves nothing from it until the data is here (D-067), so the oracle does not look at it and no
+/// search reads it either.
+#[test]
+fn a_replica_waiting_for_a_snapshots_data_is_not_looked_at_seed_55() {
+    passes(FaultPlan::Default, 55);
+}
+
 #[test]
 fn with_the_inference_threads_slow_and_failing_the_graph_index_and_its_rerank_keep_the_oracle() {
     passes(FaultPlan::None, 2);

@@ -841,6 +841,10 @@ impl EmbedWorkload {
         let n = &mut w.nodes[node as usize];
         let c = n.alive.then_some(&mut n.cores[core as usize])?;
         let (Some(cluster), Some(lsm)) = (c.cluster.as_deref(), c.lsm.clone()) else { return None };
+        // A replica waiting for a snapshot's data serves nothing (D-067).
+        if cluster.awaited_snapshot(g).is_some() {
+            return None;
+        }
         let (closed, at) = cluster.closed(g)?;
         let sm = cluster.state_machine(g).and_then(as_range)?;
         let (start, end) = sm.bounds();
@@ -927,6 +931,10 @@ impl EmbedWorkload {
         let n = &mut w.nodes[node as usize];
         let c = n.alive.then_some(&mut n.cores[core as usize])?;
         let (Some(cluster), Some(lsm)) = (c.cluster.as_deref(), c.lsm.clone()) else { return None };
+        // A replica waiting for a snapshot's data serves nothing (D-067).
+        if cluster.awaited_snapshot(g).is_some() {
+            return None;
+        }
         let (closed, at) = cluster.closed(g)?;
         let sm = cluster.state_machine(g).and_then(as_range)?;
         let (start, end) = sm.bounds();
