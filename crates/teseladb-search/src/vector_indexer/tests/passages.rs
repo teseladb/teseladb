@@ -230,6 +230,24 @@ fn a_batch_embeds_at_most_the_tokens_the_tenant_leaves_it() {
     assert_eq!(source.spent(), 5);
 }
 
+/// 026 FR-071: the documents that wait for the tenant's tokens are embedded before a later write, so that a tenant
+/// writing at its rate or faster does not leave the documents that wait without passages for good, and a new
+/// write's vector waits behind them.
+#[test]
+fn the_documents_that_wait_for_tokens_go_before_a_later_write() {
+    let mut ix = VectorIndexer::new(super::auto_definition());
+    let mut source = FakeSource::new(64).with_token_room(2);
+    ix.apply_with([body(1, "gato negro"), body(2, "perro pardo")], &mut source);
+    assert_eq!((ix.passages_indexed(), ix.held_documents()), (1, 1));
+    ix.apply_with([body(3, "oso pardo negro")], &mut source);
+    assert_eq!(ix.passages(&[2], "body").len(), 1);
+    assert!(ix.passages(&[3], "body").is_empty());
+    assert_eq!((ix.passages_indexed(), ix.held_documents()), (2, 1));
+    ix.apply_with(nothing(), &mut source);
+    assert_eq!(ix.passages(&[3], "body").len(), 1);
+    assert_eq!(source.spent(), 7);
+}
+
 /// No change: what a batch applies when the ranges wrote nothing since the last one.
 fn nothing() -> Vec<(Vec<u8>, Option<Document>)> {
     Vec::new()

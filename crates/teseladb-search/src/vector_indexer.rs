@@ -280,9 +280,10 @@ impl VectorIndexer {
     /// such a field asks `source` for nothing (FR-047). With the tenant's `maxPassagesPerIndex` the
     /// passages past it are not embedded and count as dropped, and the source hears the tokens the
     /// batch embedded (FR-071). Once the cap leaves room, the documents it left passages of out are embedded again
-    /// after the changes, with or without changes ([`VectorIndexer::held_documents`]); without changes and without
+    /// before the changes, with or without changes ([`VectorIndexer::held_documents`]); without changes and without
     /// room the source is not asked for a job. A batch embeds documents until it read the source's
-    /// [`EmbedSource::token_room`]; the documents after wait without passages the same way.
+    /// [`EmbedSource::token_room`]; the documents after wait without passages the same way, and the next batch embeds
+    /// them before its own changes.
     pub fn apply_with<S: EmbedSource>(
         &mut self,
         changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
@@ -292,8 +293,9 @@ impl VectorIndexer {
             return self.apply(changes);
         }
         let cap = source.passage_cap();
-        let mut changes = changes.into_iter().peekable();
-        if changes.peek().is_none() && !self.retries(cap) {
+        let changes: Vec<(Vec<u8>, Option<Document>)> = changes.into_iter().collect();
+        let retries = self.retries(cap);
+        if changes.is_empty() && !retries {
             return;
         }
         let mut jobs: Vec<Option<S::Job>> =
@@ -305,11 +307,12 @@ impl VectorIndexer {
             tokens_until: source.token_room().map(|r| before.saturating_add(r)),
             retry: false,
         };
-        self.apply_jobs(changes, &mut jobs, limits);
-        if self.retries(cap) && limits.has_tokens(self.tally.tokens) {
-            let waiting = self.held_versions();
+        // The documents that wait go first: a later write does not take the tokens they wait for (FR-071).
+        if retries {
+            let waiting = self.held_versions_without(&changes);
             self.apply_jobs(waiting, &mut jobs, limits.retrying());
         }
+        self.apply_jobs(changes, &mut jobs, limits);
         source.spent(self.tally.tokens.saturating_sub(before));
     }
 

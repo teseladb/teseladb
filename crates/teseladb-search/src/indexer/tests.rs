@@ -520,6 +520,24 @@ fn a_batch_embeds_at_most_the_tokens_the_tenant_leaves_it() {
     assert_eq!(source.spent(), 6);
 }
 
+/// 026 FR-071: the documents of a `search` index that wait for the tenant's tokens are embedded before a later write,
+/// so that a tenant writing at its rate or faster does not leave them without vectors for good.
+#[test]
+fn the_documents_that_wait_for_tokens_go_before_a_later_write() {
+    let mut ix = Indexer::new(auto_definition());
+    let mut source = FakeSource::new(64).with_token_room(2);
+    let changes = [texts(1, "gato", "perro"), texts(2, "raton", "pez")];
+    ix.apply_with(changes, &mut source).expect("applied");
+    assert_eq!((ix.passages_indexed(), ix.held_documents()), (2, 1));
+    ix.apply_with([texts(3, "oso", "lobo")], &mut source).expect("applied");
+    assert_eq!(ix.embedded_vector(&[2], "e"), Some(&want("pez")[..]));
+    assert_eq!(ix.embedded_vector(&[3], "e"), None);
+    assert_eq!((ix.passages_indexed(), ix.held_documents()), (4, 1));
+    ix.apply_with([], &mut source).expect("applied");
+    assert_eq!(ix.embedded_vector(&[3], "e"), Some(&want("lobo")[..]));
+    assert_eq!(source.spent(), 6);
+}
+
 /// 026 FR-047 (T091): an index without an automatic embedding field creates no job and takes no
 /// step, and its segments score as before.
 #[test]
