@@ -50,6 +50,10 @@ fn main() {
                 "embedding_holds_back_and_drops_at_the_tenant_limits",
                 embedding_holds_back_and_drops_at_the_tenant_limits,
             ),
+            (
+                "every_document_is_embedded_under_the_token_limit_without_queries",
+                every_document_is_embedded_under_the_token_limit_without_queries,
+            ),
         ],
         &[
             ("secured", |a| secured::config(a.join.clone())),
@@ -236,6 +240,53 @@ fn embedding_holds_back_and_drops_at_the_tenant_limits() {
     stop(nodes);
 }
 
+/// Documents written after the build of [`every_document_is_embedded_under_the_token_limit_without_queries`].
+#[cfg(target_os = "linux")]
+const UNDER_LIMIT: i32 = 120;
+/// Their writes.
+#[cfg(target_os = "linux")]
+const UNDER_LIMIT_BATCH: i32 = 20;
+/// How long their embedding may take: 1,920 tokens at 100 a second are about 19 s.
+#[cfg(target_os = "linux")]
+const UNDER_LIMIT_WITHIN: Duration = Duration::from_secs(120);
+
+/// 026 FR-031, FR-045, FR-071: under a small `embedTokensPerSecond`, the documents written after the build are all
+/// embedded with no query reading the index, each batch after the wait for the tokens the tenant owes.
+#[cfg(target_os = "linux")]
+fn every_document_is_embedded_under_the_token_limit_without_queries() {
+    let (nodes, mut root) = nodes_of(start_embedding, 1);
+    embed::load(&mut root, &embed::static_file());
+    admin(&nodes[0], &["tenant", "limits", "acme", "--embed-tokens-per-second", "100"]);
+    embed::settle("the limit set", || {
+        admin(&nodes[0], &["tenant", "limits", "acme"]).contains("embedTokensPerSecond\t100")
+    });
+    let mut c = ann(&nodes[0]);
+    assert!(ok(&c.run("db", Document::new().with("create", "c"))));
+    embed::create(&mut c, "v", 4);
+    embed::settle("the index READY", || embed::index_ready(&mut c, "v"));
+    // Sixteen tokens a document, 320 a batch: each batch is written once the one before is embedded, so that it
+    // waits for the 2.2 s of tokens that one left owed. Only the metrics are read: nothing queries the index.
+    let text = "gato negro perro blanco ".repeat(4);
+    let end = std::time::Instant::now() + UNDER_LIMIT_WITHIN;
+    for start in (0..UNDER_LIMIT).step_by(UNDER_LIMIT_BATCH as usize) {
+        let docs = (start..start + UNDER_LIMIT_BATCH)
+            .map(|i| Document::new().with("_id", 100 + i).with("t", text.as_str()))
+            .collect();
+        embed::insert(&mut c, docs);
+        let want = u64::try_from(start + UNDER_LIMIT_BATCH).expect("positive");
+        loop {
+            let embedded = embed::passages_embedded(&nodes[0], "v");
+            if embedded == want {
+                break;
+            }
+            assert!(std::time::Instant::now() < end, "documents embedded: {embedded} of {want}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    assert!(throttled_seconds(&nodes[0]) > 0.0, "the embedding waited for the tokens");
+    stop(nodes);
+}
+
 /// The cold tier of the nodes of the test process `test`: one folder for its three node processes.
 #[cfg(target_os = "linux")]
 fn archive_dir(test: u32) -> std::path::PathBuf {
@@ -300,10 +351,16 @@ fn cluster() -> (Vec<NodeProc>, Client) {
 /// Three nodes started with `start`, the tenant `acme` and its user Ann.
 #[cfg(target_os = "linux")]
 fn cluster_of(start: fn(Vec<String>) -> NodeProc) -> (Vec<NodeProc>, Client) {
+    nodes_of(start, 3)
+}
+
+/// `count` nodes started with `start`, the tenant `acme` and its user Ann.
+#[cfg(target_os = "linux")]
+fn nodes_of(start: fn(Vec<String>) -> NodeProc, count: usize) -> (Vec<NodeProc>, Client) {
     let first = start(Vec::new());
     let seed = vec![first.peer_addr().to_string()];
     let mut nodes = vec![first];
-    nodes.extend((0..2).map(|_| start(seed.clone())));
+    nodes.extend((1..count).map(|_| start(seed.clone())));
     admin(&nodes[0], &["tenant", "create", "acme"]);
     let mut root = Client::new(&nodes[0]);
     assert!(ok(&login(&mut root, "root", ROOT_PASSWORD)));
