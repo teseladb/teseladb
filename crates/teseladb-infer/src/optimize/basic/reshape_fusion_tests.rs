@@ -507,6 +507,159 @@ fn reshape_fusion_distil_bert_linear_subgraph() {
     assert_eq!(ops(&g), [0, 0, 0, 0, 1]);
 }
 
+/// How the Slice of [`squeezed_slice`] gets its starts and ends.
+#[derive(Clone, Copy, Debug)]
+enum SliceBounds {
+    /// Attributes, at opset 9.
+    Attributes(i64, i64),
+    /// Constant inputs at opset 14, with the axes and steps written by Identity nodes: three input edges.
+    InputsWithEdges(i64, i64),
+    /// Constant inputs at opset 14 and nothing else: the original reads the attributes then, which it has none of.
+    Inputs(i64, i64),
+}
+
+/// `X (no shape) -> Shape -> Slice -> Squeeze -> [Div] -> Unsqueeze(0) -> Concat(.., [4]) -> Reshape(X)`: the
+/// inference cannot give the Squeeze one element, so the fusion matches the Slice of one element itself. The Shape
+/// reads `Y` instead of X with `other_root`.
+fn squeezed_slice(
+    bounds: SliceBounds,
+    div: bool,
+    other_root: bool,
+) -> (Graph, Vec<Weight<'static>>) {
+    let opset = if matches!(bounds, SliceBounds::Attributes(..)) { 9 } else { 14 };
+    let mut b = Builder::named("squeezed_slice");
+    let unknown = ValueType { dtype: DataType::F32, shape: None };
+    b.input("X", unknown.clone());
+    b.input("Y", unknown);
+    shape_weight(&mut b, "four", &[4]);
+    b.node_in("", opset, "shape", "Shape", &[if other_root { "Y" } else { "X" }], &["s"]);
+    match bounds {
+        SliceBounds::Attributes(start, end) => {
+            let slice = b.node_in("", opset, "slice", "Slice", &["s"], &["sl"]);
+            b.attribute(slice, "starts", AttrValue::Ints(vec![start]));
+            b.attribute(slice, "ends", AttrValue::Ints(vec![end]));
+        }
+        SliceBounds::InputsWithEdges(start, end) => {
+            shape_weight(&mut b, "starts", &[start]);
+            shape_weight(&mut b, "ends", &[end]);
+            shape_weight(&mut b, "axes_w", &[0]);
+            shape_weight(&mut b, "steps_w", &[1]);
+            b.node_in("", opset, "axes_id", "Identity", &["axes_w"], &["axes"]);
+            b.node_in("", opset, "steps_id", "Identity", &["steps_w"], &["steps"]);
+            let inputs = ["s", "starts", "ends", "axes", "steps"];
+            b.node_in("", opset, "slice", "Slice", &inputs, &["sl"]);
+        }
+        SliceBounds::Inputs(start, end) => {
+            shape_weight(&mut b, "starts", &[start]);
+            shape_weight(&mut b, "ends", &[end]);
+            b.node_in("", opset, "slice", "Slice", &["s", "starts", "ends"], &["sl"]);
+        }
+    }
+    b.node_in("", opset, "squeeze", "Squeeze", &["sl"], &["sq"]);
+    let unsqueezed = if div {
+        b.weight("two", DataType::I64, &[], 2i64.to_le_bytes().to_vec());
+        b.node_in("", opset, "div", "Div", &["sq", "two"], &["d"]);
+        "d"
+    } else {
+        "sq"
+    };
+    if opset < 13 {
+        let u = b.node_in("", opset, "unsqueeze", "Unsqueeze", &[unsqueezed], &["u"]);
+        b.attribute(u, "axes", AttrValue::Ints(vec![0]));
+    } else {
+        shape_weight(&mut b, "axes0", &[0]);
+        b.node_in("", opset, "unsqueeze", "Unsqueeze", &[unsqueezed, "axes0"], &["u"]);
+    }
+    let concat = b.node_in("", opset, "concat", "Concat", &["u", "four"], &["c"]);
+    b.attribute(concat, "axis", AttrValue::Int(0));
+    b.node_in("", opset, "reshape", "Reshape", &["X", "c"], &["out"]);
+    b.output("out");
+    infer(b, opset)
+}
+
+/// The original's `Match_One_Element_Output_Subgraph_2`: the inference leaves the Squeeze of an input of unknown rank
+/// without a shape, and the Slice of one element (the last one, or one of starts and ends next to each other) is
+/// matched by its bounds.
+#[test]
+fn reshape_fusion_squeezed_slice_of_one_element() {
+    const END: i64 = i32::MAX as i64;
+    for (bounds, div) in [
+        (SliceBounds::Attributes(-1, END), false),
+        (SliceBounds::Attributes(-1, END), true),
+        (SliceBounds::Attributes(2, 1), false),
+        (SliceBounds::InputsWithEdges(1, 2), false),
+        (SliceBounds::InputsWithEdges(1, 2), true),
+    ] {
+        let (mut g, mut w) = squeezed_slice(bounds, div, false);
+        let sq = g.value_id("sq").expect("sq");
+        assert!(g.values[sq as usize].ty.as_ref().is_none_or(|t| t.shape.is_none()), "{bounds:?}");
+        run(&mut g, &mut w);
+        assert_eq!(count(&g, "Concat"), 0, "{bounds:?} {div}");
+        assert_eq!(reshape_shape(&g, &w), Some(vec![-1, 4]), "{bounds:?} {div}");
+    }
+}
+
+#[test]
+fn reshape_fusion_squeezed_slice_refusals() {
+    for (bounds, other_root) in [
+        (SliceBounds::Attributes(0, 2), false),
+        (SliceBounds::Attributes(-2, i64::from(i32::MAX)), false),
+        (SliceBounds::Attributes(-1, 5), false),
+        (SliceBounds::Attributes(-1, i64::from(i32::MAX)), true),
+        (SliceBounds::InputsWithEdges(0, 3), false),
+        (SliceBounds::Inputs(1, 2), false),
+    ] {
+        let (mut g, mut w) = squeezed_slice(bounds, false, other_root);
+        run(&mut g, &mut w);
+        assert_eq!(count(&g, "Concat"), 1, "{bounds:?} {other_root}");
+    }
+    // Starts and ends of two elements.
+    let (mut g, mut w) = squeezed_slice(SliceBounds::Attributes(-1, 1), false, false);
+    let slice = g.nodes.iter_mut().find(|n| n.op_type == "Slice").expect("the Slice");
+    for attribute in &mut slice.attributes {
+        attribute.value = AttrValue::Ints(vec![0, 1]);
+    }
+    run(&mut g, &mut w);
+    assert_eq!(count(&g, "Concat"), 1);
+}
+
+/// The graph of [`shape_of_other`] with the type of the Unsqueeze's output taken away, as a graph whose inference did
+/// not reach it: a Gather of one index of a Shape of another value is then taken as the dimension that is left.
+#[test]
+fn reshape_fusion_gather_of_one_index_without_the_type_of_the_unsqueeze() {
+    let mut b = Builder::named("untyped_unsqueeze");
+    b.input("input", ty(DataType::F32, &[2, 3]));
+    b.input("other", ty(DataType::F32, &[4, 5, 6]));
+    let (mut g, mut w) = shape_of_other(b, "other", "input", &[("three", 3)]);
+    let u = g.value_id("u").expect("u");
+    g.values[u as usize].ty = None;
+    run(&mut g, &mut w);
+    assert_eq!(ops(&g), [0, 0, 0, 0, 1]);
+    assert_eq!(reshape_shape(&g, &w), Some(vec![-1, 3]));
+}
+
+/// `Unsqueeze(n, axes) -> Concat(u, [4]) -> Reshape(X)` with `n` a scalar input and no type of `u`: an Unsqueeze on
+/// axis 0 of one element is the dimension that is left; on axis 1 it is not.
+#[test]
+fn reshape_fusion_unsqueeze_of_one_element_without_its_type() {
+    for (axis, fused) in [(0, true), (1, false)] {
+        const OPSET: i64 = 14;
+        let mut b = Builder::named("untyped_unsqueeze_of_scalar");
+        b.input("X", ty(DataType::F32, &[2, 4]));
+        b.input("n", ty(DataType::I64, &[]));
+        shape_weight(&mut b, "axes", &[axis]);
+        shape_weight(&mut b, "four", &[4]);
+        b.node_in("", OPSET, "unsqueeze", "Unsqueeze", &["n", "axes"], &["u"]);
+        let concat = b.node_in("", OPSET, "concat", "Concat", &["u", "four"], &["c"]);
+        b.attribute(concat, "axis", AttrValue::Int(0));
+        b.node_in("", OPSET, "reshape", "Reshape", &["X", "c"], &["out"]);
+        b.output("out");
+        let (mut g, mut w) = (b.graph, b.weights);
+        run(&mut g, &mut w);
+        assert_eq!(count(&g, "Concat") == 0, fused, "axis {axis}");
+    }
+}
+
 /// The built graphs of the linear pattern and of the opset case through the mutations of
 /// [`crate::optimize::mutation_tests`].
 #[test]

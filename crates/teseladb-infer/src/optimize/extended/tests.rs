@@ -45,6 +45,7 @@ mod level_one;
 mod malformed;
 mod scale_softmax;
 mod skip_layer_norm;
+mod utils_cases;
 
 /// The element of half precision of `bits` in single precision.
 fn half_to_f32(bits: u16) -> f32 {
