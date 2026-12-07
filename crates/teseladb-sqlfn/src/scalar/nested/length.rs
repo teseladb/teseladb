@@ -188,6 +188,10 @@ fn compute_array_length(arr: Option<ArrayRef>, dimension: Option<i64>) -> Result
         if current_dimension == dimension {
             return Ok(Some(value.len() as u64));
         }
+        // An empty array has no element whose dimensions go deeper.
+        if value.is_empty() {
+            return Ok(None);
+        }
 
         match value.data_type() {
             List(..) => {
