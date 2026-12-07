@@ -166,7 +166,8 @@ pub(super) fn head_rows(
 
 /// `rows` of `width` elements into the rows of `view`.
 pub(super) fn copy_rows(rows: &[f32], width: usize, view: &mut StridedMut<'_, f32>) {
-    for (j, row) in rows.chunks(width).enumerate() {
+    // Rows of no elements leave `rows` empty and the view with nothing to write.
+    for (j, row) in rows.chunks(width.max(1)).enumerate() {
         view.row_mut(j).copy_from_slice(row);
     }
 }
@@ -355,7 +356,8 @@ fn concat_state(
     present_chunk: usize,
 ) {
     let new_chunk = present_chunk - past_chunk;
-    for (i, out) in present.chunks_mut(present_chunk).enumerate() {
+    // Heads of size zero have chunks of no values and an empty present, with no chunks to fill.
+    for (i, out) in present.chunks_mut(present_chunk.max(1)).enumerate() {
         if let Some(past) = past {
             out[..past_chunk].copy_from_slice(&past[i * past_chunk..(i + 1) * past_chunk]);
         }

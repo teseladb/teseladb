@@ -75,6 +75,9 @@ mod embed_layer_norm_refusal_tests;
 pub(crate) mod embed_layer_norm_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod gqa_attention_base_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod group_query_attention_flash_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
@@ -97,6 +100,9 @@ mod mrotary_embedding_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod multihead_attention_beam_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod multihead_attention_dispatch_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod multihead_attention_helper_tests;

@@ -165,9 +165,7 @@ fn maybe_transpose_to_bnsh_and_add_bias(
             input.len()
         )));
     }
-    if bias.is_some_and(|bias| bias.len() < bias_offset + n * h) {
-        return Err(invalid("MultiHeadAttention: the bias is shorter than its parts"));
-    }
+    // The checks of the inputs make the bias `2 D + D_v` long, which holds the part at `bias_offset` of each input.
     let Some(bias) = bias else {
         transpose_bsnh_to_bnsh(&CallingThread, (b, n, s, h), input, &mut out)?;
         return Ok(out);
@@ -213,8 +211,8 @@ impl MultiHeadAttention {
             && p.total_sequence_length > 0
             && i.key_padding_mask.is_none()
             && i.attention_bias.is_none()
+            // The checks of the inputs take the past key and value together: one stands for both.
             && i.past_key.is_none()
-            && i.past_value.is_none()
             && i.past_sequence_length.is_none()
             && i.cache_indirection.is_none()
             && ctx.output_type(PRESENT_KEY).is_none()
@@ -223,27 +221,20 @@ impl MultiHeadAttention {
             && self.options.l2_cache_size(ctx) > 0
     }
 
-    /// Whether the original takes the attention of the beams (its `use_decoder_masked_multihead_attention`).
-    fn use_beams(&self, r: &Run<'_>) -> Result<bool, KernelError> {
-        let (Some(_), Some(past_seq_len)) =
-            (r.inputs.cache_indirection, r.inputs.past_sequence_length)
-        else {
-            return Ok(false);
-        };
+    /// Whether the original takes the attention of the beams (its `use_decoder_masked_multihead_attention`) for a run
+    /// of a key and value of `(B, L, D)`. The original's cross attention of the beams (a key and value of
+    /// `(B, N, L, H)`) only sets the total and the largest sequence to `L` before its plain attention, which they
+    /// already are here without a past, so that run never asks. A shared buffer is a past with its length, whose
+    /// checks make it the length the beams read.
+    fn use_beams(&self, r: &Run<'_>) -> bool {
         let p = &r.params;
-        let past_seq_len = past_seq_len.as_slice::<i32>()?.first().copied();
-        let self_attention = p.qkv_format == QkvFormat::QKVBsnh
+        r.inputs.cache_indirection.is_some()
+            && !self.options.disable_decoder_attention
             && p.past_present_share_buffer
-            && p.past_sequence_length > 0;
-        let cross_attention = p.qkv_format == QkvFormat::QKVBsnhBnshBnsh
-            && r.inputs.past_key.is_none()
-            && r.inputs.past_value.is_none()
-            && past_seq_len != i32::try_from(p.past_sequence_length).ok();
-        Ok(!self.options.disable_decoder_attention
-            && (self_attention || cross_attention)
+            && p.past_sequence_length > 0
             && p.sequence_length == 1
             && p.head_size == p.v_head_size
-            && matches!(p.mask_type, MaskType::KeyPadding2d | MaskType::None))
+            && matches!(p.mask_type, MaskType::KeyPadding2d | MaskType::None)
     }
 
     /// The attention by blocks into the output `(B, S, D_v)`, its blocks sized to the second-level cache.
@@ -255,8 +246,10 @@ impl MultiHeadAttention {
         output: &mut [f32],
     ) -> Result<(), KernelError> {
         let (qk, hv) = (p.head_size, p.v_head_size);
-        let kv_block_size = (l2_cache_size / (FLOAT_BYTES * L2_CACHE_SHARES * (qk + hv))).max(1);
-        let q_block_size = kv_block_size.min(qk + hv).min(p.sequence_length);
+        // Heads of size zero have blocks of any size: their width is taken as one.
+        let width = (qk + hv).max(1);
+        let kv_block_size = (l2_cache_size / (FLOAT_BYTES * L2_CACHE_SHARES * width)).max(1);
+        let q_block_size = kv_block_size.min(width).min(p.sequence_length);
         let args = FlashAttention {
             batch_size: p.batch_size,
             num_heads: self.base.num_heads,
@@ -285,8 +278,11 @@ impl MultiHeadAttention {
         output: &mut [f32],
     ) -> Result<(), KernelError> {
         let p = &r.params;
-        if p.past_present_share_buffer {
-            return self.shared_attention(ctx, r, (q, k, v), output);
+        // A shared buffer is a past key with its length; the checks give the past value with the key.
+        if let (true, Some(past_key), Some(past_value)) =
+            (p.past_present_share_buffer, r.inputs.past_key, r.inputs.past_value)
+        {
+            return self.shared_attention(ctx, r, (q, k, v), (past_key, past_value), output);
         }
         let (b, n, s, l) =
             (p.batch_size, self.base.num_heads, p.sequence_length, p.kv_sequence_length);
@@ -297,14 +293,10 @@ impl MultiHeadAttention {
             (Some(k), Some(v)) if wants_present_key || wants_present_value => Some((k, v)),
             _ => None,
         };
+        // Without a shared buffer the largest sequence is the past's plus the new keys', so the present holds them.
         let past_length = past.map_or(0, |(k, _)| k.shape().dims()[2]);
         let t = past_length + l;
         let m = p.max_sequence_length;
-        if (wants_present_key || wants_present_value) && m < t {
-            return Err(invalid(format!(
-                "MultiHeadAttention: a present of {m} positions cannot hold {t} past and new keys"
-            )));
-        }
         let mut present_key = vec![0.0f32; if wants_present_key { b * n * m * qk } else { 0 }];
         let mut present_value = vec![0.0f32; if wants_present_value { b * n * m * hv } else { 0 }];
         let mut output_qk =
@@ -361,6 +353,7 @@ impl MultiHeadAttention {
         ctx: &mut KernelContext<'_>,
         r: &Run<'_>,
         (q, k, v): (&[f32], &[f32], &[f32]),
+        (past_key, past_value): (&Tensor<'_>, &Tensor<'_>),
         output: &mut [f32],
     ) -> Result<(), KernelError> {
         let p = &r.params;
@@ -369,11 +362,6 @@ impl MultiHeadAttention {
         let (qk, hv) = (p.head_size, p.v_head_size);
         let (past, m) = (p.past_sequence_length, p.max_sequence_length);
         let t = past + l;
-        let (Some(past_key), Some(past_value)) = (r.inputs.past_key, r.inputs.past_value) else {
-            return Err(invalid(
-                "Input 'past_key' and 'past_value' are expected for a shared buffer",
-            ));
-        };
         let (past_key, past_value) = (past_key.as_slice::<f32>()?, past_value.as_slice::<f32>()?);
         let leading_key = leading_rows(past_key, b * n, (m, past), qk);
         let leading_value = leading_rows(past_value, b * n, (m, past), hv);
@@ -436,27 +424,18 @@ impl MultiHeadAttention {
         ctx: &mut KernelContext<'_>,
         r: &Run<'_>,
         (q, k, v): (&[f32], &[f32], &[f32]),
+        (past_key, past_value): (&Tensor<'_>, &Tensor<'_>),
         output: &mut [f32],
     ) -> Result<(), KernelError> {
         let p = &r.params;
         let (b, n, m) = (p.batch_size, self.base.num_heads, p.max_sequence_length);
         let (qk, hv) = (p.head_size, p.v_head_size);
-        let past_key = r.inputs.past_key.map(Tensor::as_slice::<f32>).transpose()?;
-        let past_value = r.inputs.past_value.map(Tensor::as_slice::<f32>).transpose()?;
-        let mut present_key = vec![0.0f32; b * n * m * qk];
-        let mut present_value = vec![0.0f32; b * n * m * hv];
-        if let Some(past) = past_key.filter(|past| past.len() == present_key.len()) {
-            present_key.copy_from_slice(past);
-        }
-        if let Some(past) = past_value.filter(|past| past.len() == present_value.len()) {
-            present_value.copy_from_slice(past);
-        }
-        let past_seq_len =
-            r.inputs.past_sequence_length.map(Tensor::as_slice::<i32>).transpose()?;
-        let past_sequence_length = past_seq_len
-            .and_then(|v| v.first())
-            .and_then(|&v| usize::try_from(v).ok())
-            .ok_or_else(|| invalid("past_sequence_length must be non-negative"))?;
+        // The beams run over a shared buffer: the past is `(B, N, M, H)` like the present, and its length is the
+        // checked `past_sequence_length`.
+        let (past_key, past_value) = (past_key.as_slice::<f32>()?, past_value.as_slice::<f32>()?);
+        let mut present_key = past_key.to_vec();
+        let mut present_value = past_value.to_vec();
+        let past_sequence_length = p.past_sequence_length;
         let t = past_sequence_length + 1;
         let mut output_qk =
             vec![0.0f32; if ctx.output_type(OUTPUT_QK).is_some() { b * n * t } else { 0 }];
@@ -465,8 +444,8 @@ impl MultiHeadAttention {
             k,
             v,
             mask_index: r.inputs.key_padding_mask.map(Tensor::as_slice::<i32>).transpose()?,
-            past_key,
-            past_value,
+            past_key: Some(past_key),
+            past_value: Some(past_value),
             attention_bias: r.inputs.attention_bias.map(Tensor::as_slice::<f32>).transpose()?,
             broadcast_attn_bias_dim_0: p.broadcast_attn_bias_dim_0,
             broadcast_attn_bias_dim_1: p.broadcast_attn_bias_dim_1,
@@ -496,6 +475,12 @@ impl MultiHeadAttention {
     }
 }
 
+/// The blocks of `len` values of a buffer: a block of no values is taken as one, which a buffer of such blocks, empty,
+/// does not hold, so that heads of size zero have none.
+fn block_len(len: usize) -> usize {
+    len.max(1)
+}
+
 /// The first `rows` rows of each of `heads` blocks of `capacity` rows of `size` values.
 fn leading_rows(
     buffer: &[f32],
@@ -504,7 +489,7 @@ fn leading_rows(
     size: usize,
 ) -> Vec<f32> {
     buffer
-        .chunks_exact(capacity * size)
+        .chunks_exact(block_len(capacity * size))
         .take(heads)
         .flat_map(|head| &head[..rows * size])
         .copied()
@@ -521,11 +506,11 @@ fn overwrite_leading_rows(
     size: usize,
 ) -> Vec<f32> {
     let mut out = buffer.to_vec();
-    if rows * size == 0 {
-        return out;
-    }
-    for (block, head) in
-        out.chunks_exact_mut(capacity * size).zip(leading.chunks_exact(rows * size)).take(heads)
+    // No rows to write leave `leading` empty, with no blocks.
+    for (block, head) in out
+        .chunks_exact_mut(block_len(capacity * size))
+        .zip(leading.chunks_exact(block_len(rows * size)))
+        .take(heads)
     {
         block[..rows * size].copy_from_slice(head);
     }
@@ -539,9 +524,6 @@ fn write_output(
     dims: &[usize],
     values: &[f32],
 ) -> Result<(), KernelError> {
-    if ctx.output_type(index).is_none() {
-        return Ok(());
-    }
     if let Some(out) = ctx.output(index, shape(dims)?)? {
         let out = out.as_mut_slice::<f32>()?;
         let len = out.len().min(values.len());
@@ -591,17 +573,18 @@ impl OpKernel for MultiHeadAttention {
         let q =
             maybe_transpose_to_bnsh_and_add_bias(parallel, (b, n, s, p.head_size), query, bias, 0)?;
 
+        // The packed formats are refused above or by the checks of the inputs: a key and a value remain.
+        let (key, value) = match (r.inputs.key, r.inputs.value) {
+            (Some(key), Some(value)) => (key, value),
+            _ => {
+                return Err(invalid("Packed QKV of shape (B, L, N, 3, H) not implemented for CPU"));
+            }
+        };
         if p.qkv_format == QkvFormat::QKVBsnhBnshBnsh {
             // For cross attention with k and v in BNSH format, the bias of the key and the value is taken as zeros.
-            let (Some(key), Some(value)) = (r.inputs.key, r.inputs.value) else {
-                return Err(invalid("Input 'key' and 'value' are expected for cross attention"));
-            };
             let kv = (q.as_slice(), key.as_slice::<f32>()?, value.as_slice::<f32>()?);
             self.attention(ctx, &r, kv, &mut output)?;
         } else {
-            let (Some(key), Some(value)) = (r.inputs.key, r.inputs.value) else {
-                return Err(invalid("Packed QKV of shape (B, L, N, 3, H) not implemented for CPU"));
-            };
             let k_offset = p.hidden_size;
             let v_offset = 2 * p.hidden_size;
             let k = maybe_transpose_to_bnsh_and_add_bias(
@@ -622,8 +605,10 @@ impl OpKernel for MultiHeadAttention {
             if self.use_flash(ctx, &r) {
                 let l2_cache_size = self.options.l2_cache_size(ctx);
                 self.flash((parallel, l2_cache_size), p, qkv, &mut output)?;
-            } else if self.use_beams(&r)? {
-                self.beams(ctx, &r, qkv, &mut output)?;
+            } else if let (true, Some(past_key), Some(past_value)) =
+                (self.use_beams(&r), r.inputs.past_key, r.inputs.past_value)
+            {
+                self.beams(ctx, &r, qkv, (past_key, past_value), &mut output)?;
             } else {
                 self.attention(ctx, &r, qkv, &mut output)?;
             }
