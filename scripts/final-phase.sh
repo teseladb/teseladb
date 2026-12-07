@@ -55,7 +55,8 @@ DATA=${FINAL_DATA_DIR:-$CARGO_TARGET_DIR/final-phase-data}
 
 # Fuzzing targets: `crate:test file[:test name]` (`lib` is the crate's own tests). The pending ones
 # are those of plan step 1 (013 federated, OCSP and configuration, 016 T009, 019 T034, 025 T211); the
-# others already ran their 24 h and come back with FINAL_FUZZ_ALL=1.
+# others already ran their 24 h and come back with FINAL_FUZZ_ALL=1. The targets of 026 (embed, infer and the
+# inference frames of teseladb-io) run their 24 h in 026 T376, outside this script.
 FUZZ_PENDING="teseladb-auth:fuzz_federated teseladb-auth:fuzz_config teseladb-x509:fuzz_ocsp
 teseladb-server:forward_fuzz teseladb-js:fuzz teseladb-http:fuzz teseladb-http:fuzz_server
 teseladb-mcp:fuzz teseladb-rest:fuzz
@@ -71,7 +72,8 @@ teseladb-parquet:sealed_chunks_fuzz teseladb-sql:archive_nans_fuzz
 teseladb-server:store_response_fuzz teseladb-auth:throttle_ipv6_fuzz
 teseladb-sqlwire:bind_formats_fuzz"
 FUZZ_DONE="teseladb-wire:fuzz teseladb-io:peer:frames_survive_mutated_bytes teseladb-x509:fuzz
-teseladb-tls:fuzz teseladb-auth:fuzz teseladb-server:lib:tokens_and_sealed_answers_survive_mutations"
+teseladb-tls:fuzz teseladb-auth:fuzz teseladb-server:lib:tokens_and_sealed_answers_survive_mutations
+teseladb-embed:lib:fuzz:: teseladb-infer:lib:fuzz:: teseladb-io:infer_frames_fuzz"
 
 # Rough durations, in seconds, for the dry run's estimates.
 est_sim() { # seeds plan: about 1.5 s of a core per seed, twice that with heavy faults
