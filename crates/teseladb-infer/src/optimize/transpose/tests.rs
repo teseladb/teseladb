@@ -30,6 +30,7 @@ mod helpers;
 mod quantize;
 mod reduce;
 mod reshape;
+mod reuse;
 mod shape;
 mod slice_gather_tile;
 mod split_concat_pad;
