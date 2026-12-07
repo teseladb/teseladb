@@ -435,7 +435,14 @@ impl Editor {
     ///
     /// [`OptimizeError`] when the graph has no node `index`.
     pub fn found_node(&self, index: usize, transformer: &str) -> Result<&Node, OptimizeError> {
-        self.node(index).ok_or_else(|| OptimizeError::new(transformer, "the node it found is gone"))
+        found(self.node(index), transformer)
+    }
+
+    /// The node that writes input `input` of a node, with its index and the output it writes it at, if one does.
+    #[must_use]
+    pub fn input_source(&self, index: usize, input: usize) -> Option<(usize, usize, &Node)> {
+        let edge = self.input_edges(index).into_iter().find(|e| e.dst_input == input)?;
+        self.node(edge.src).map(|n| (edge.src, edge.src_output, n))
     }
 
     /// Node `index` when it is operator `op` of `domain` with a schema of one of `versions`.
@@ -949,6 +956,16 @@ pub fn weight_i64s(weight: &Weight<'_>) -> Option<Vec<i64>> {
         ),
         _ => None,
     }
+}
+
+/// Something `transformer` found in the graph before (a node, its input, an edge); an error of the transformer when
+/// it is gone.
+///
+/// # Errors
+///
+/// [`OptimizeError`] when `value` is `None`.
+pub fn found<T>(value: Option<T>, transformer: &str) -> Result<T, OptimizeError> {
+    value.ok_or_else(|| OptimizeError::new(transformer, "the node it found is gone"))
 }
 
 /// The elements of a numeric weight as `f64`.

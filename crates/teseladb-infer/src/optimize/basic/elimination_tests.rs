@@ -926,3 +926,24 @@ fn cse_simple_test() {
     assert_eq!(count(&g, "Add"), 2);
     assert_eq!(count(&g, "Relu"), 1);
 }
+
+/// The original's identity elimination keeps an Identity after its `YieldOp`, of its training graphs; the graph
+/// runtime contract leaves that operator out and a graph with it is refused before the optimizer sees it.
+#[test]
+fn a_graph_with_a_yield_op_is_refused_before_the_optimizer() {
+    let mut b = Builder::named("yield");
+    b.input("x", ty(DataType::F32, &[2]));
+    b.node_in(teseladb_names::ONNX_DOMAIN_CONTRIB, 1, "yield", "YieldOp", &["x"], &["y"]);
+    b.node("identity", "Identity", &["y"], &["z"]);
+    b.output("z");
+    let model = Model {
+        opsets: vec![
+            Opset { domain: String::new(), version: 17 },
+            Opset { domain: teseladb_names::ONNX_DOMAIN_CONTRIB.into(), version: 1 },
+        ],
+        graph: b.graph,
+        functions: Vec::new(),
+    };
+    let refused = infer_model(&model, &b.weights).expect_err("refused");
+    assert_eq!(refused.op_type, "YieldOp", "{refused:?}");
+}

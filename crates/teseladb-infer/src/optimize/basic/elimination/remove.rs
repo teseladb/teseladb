@@ -20,8 +20,8 @@
 use crate::model::{Node, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::{
-    Editor, input_index, is_attribute_with_expected_value, is_supported_optype_version_and_domain,
-    matches_op_since_version, output_index, weight_f64s, weight_i64s,
+    Editor, found, is_attribute_with_expected_value, is_supported_optype_version_and_domain,
+    matches_op_since_version, weight_f64s, weight_i64s,
 };
 use crate::optimize::rule::{RewriteRule, RuleEffect};
 use crate::tensor::{DataType, Dim};
@@ -84,25 +84,16 @@ impl RewriteRule for EliminateIdentity {
         &["Identity"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, n: &Node) -> bool {
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, _: &Node) -> bool {
         if graph.can_remove_node(node) {
             return true;
         }
-        if !graph.output_edges(node).is_empty()
-            || n.outputs.len() != 1
-            || !graph.node_produces_graph_output(node)
-        {
+        // An Identity has one output by its schema. The original also keeps one after its `YieldOp`, an operator
+        // the graph runtime contract leaves out: a graph with it is refused before the optimizer.
+        if !graph.output_edges(node).is_empty() || !graph.node_produces_graph_output(node) {
             return false;
         }
-        let Some(input_node) = graph.input_node(node, 0) else { return false };
-        let Some(input) = graph.node(input_node) else { return false };
-        if input.op_type == "YieldOp" {
-            return false;
-        }
-        let Some(src) = n.inputs.first().copied().flatten().and_then(|v| output_index(input, v))
-        else {
-            return false;
-        };
+        let Some((input_node, src, input)) = graph.input_source(node, 0) else { return false };
         if input.outputs[src].is_some_and(|v| graph.is_graph_output(v)) {
             return false;
         }
@@ -119,20 +110,11 @@ impl RewriteRule for EliminateIdentity {
             return Ok(remove(graph, node));
         }
         // The node before writes the graph output in place of the Identity.
-        let n = graph.found_node(node, "EliminateIdentity")?;
-        let output = n.outputs[0];
-        let input = n.inputs[0];
-        let input_node = graph
-            .input_node(node, 0)
-            .ok_or_else(|| OptimizeError::new("EliminateIdentity", "no input node"))?;
-        let src = graph
-            .node(input_node)
-            .and_then(|p| input.and_then(|v| output_index(p, v)))
-            .ok_or_else(|| OptimizeError::new("EliminateIdentity", "no input value"))?;
+        const NAME: &str = "EliminateIdentity";
+        let output = graph.found_node(node, NAME)?.outputs[0];
+        let (input_node, src, _) = found(graph.input_source(node, 0), NAME)?;
         graph.remove_node(node);
-        if let Some(p) = graph.node_mut(input_node) {
-            p.outputs[src] = output;
-        }
+        found(graph.node_mut(input_node), NAME)?.outputs[src] = output;
         Ok(RuleEffect::RemovedCurrentNode)
     }
 }
@@ -270,17 +252,11 @@ impl RewriteRule for CastChainElimination {
         _: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        let error = || OptimizeError::new("CastChainElimination", "the chain is gone");
-        let next = graph.output_edges(node).first().map(|e| e.dst).ok_or_else(error)?;
-        let n = graph.node(node).ok_or_else(error)?;
-        let (input, output) = (n.inputs[0], n.outputs[0]);
-        let slot = graph
-            .node(next)
-            .and_then(|m| output.and_then(|v| input_index(m, v)))
-            .ok_or_else(error)?;
-        if let Some(m) = graph.node_mut(next) {
-            m.inputs[slot] = input;
-        }
+        const NAME: &str = "CastChainElimination";
+        // The one edge out of the Cast reaches the next one at the input it reads.
+        let edge = found(graph.output_edges(node).first().copied(), NAME)?;
+        let input = graph.found_node(node, NAME)?.inputs[0];
+        found(graph.node_mut(edge.dst), NAME)?.inputs[edge.dst_input] = input;
         graph.remove_node(node);
         Ok(RuleEffect::RemovedCurrentNode)
     }
@@ -327,9 +303,7 @@ impl RewriteRule for PreShapeNodeElimination {
         let consumers: Vec<usize> = graph.output_edges(node).iter().map(|e| e.dst).collect();
         let input = graph.node(node).and_then(|n| n.inputs.first().copied()).flatten();
         for c in consumers {
-            if let Some(shape) = graph.node_mut(c) {
-                shape.inputs[0] = input;
-            }
+            found(graph.node_mut(c), "PreShapeNodeElimination")?.inputs[0] = input;
         }
         graph.remove_node(node);
         Ok(RuleEffect::RemovedCurrentNode)
