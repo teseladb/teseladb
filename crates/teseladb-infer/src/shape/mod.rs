@@ -185,6 +185,10 @@ pub trait GraphInferencer<'a> {
         graph: &'a Graph,
         inputs: &[Option<TypeInfo>],
     ) -> Result<Vec<Option<TypeInfo>>, InferenceFailure>;
+
+    /// The element type and the sizes of tensor `index` of the model's table, which a tensor attribute may name in
+    /// place of holding its value (`None` when the table has no such tensor).
+    fn table_tensor(&self, index: u32) -> Option<(DataType, Vec<usize>)>;
 }
 
 /// The node an inference function reads and the outputs it writes.
@@ -300,6 +304,12 @@ impl<'a, 'g> InferenceContext<'a, 'g> {
     #[must_use]
     pub fn symbolic_input(&self, i: usize) -> Option<&ShapeData> {
         self.symbolic.get(i).and_then(Option::as_ref)
+    }
+
+    /// The element type and the sizes of tensor `index` of the model's table, as [`GraphInferencer::table_tensor`].
+    #[must_use]
+    pub fn table_tensor(&self, index: u32) -> Option<(DataType, Vec<usize>)> {
+        self.graphs.table_tensor(index)
     }
 
     /// The attribute of a name.

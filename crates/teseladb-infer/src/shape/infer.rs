@@ -692,6 +692,10 @@ impl<'a> GraphInferencer<'a> for Subgraphs<'_, 'a, '_> {
             }
         })
     }
+
+    fn table_tensor(&self, index: u32) -> Option<(DataType, Vec<usize>)> {
+        self.engine.weight(index).ok().map(|w| (w.dtype, w.dims.clone()))
+    }
 }
 
 fn value_name(graph: &Graph, id: u32) -> Result<&str, InferenceError> {

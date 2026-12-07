@@ -15,6 +15,10 @@ impl<'a> GraphInferencer<'a> for NoGraphs {
     ) -> Result<Vec<Option<TypeInfo>>, InferenceFailure> {
         Ok(Vec::new())
     }
+
+    fn table_tensor(&self, _index: u32) -> Option<(DataType, Vec<usize>)> {
+        None
+    }
 }
 
 fn node() -> Node {
@@ -46,6 +50,7 @@ fn the_context_refuses_inputs_it_cannot_read() {
         "Input 1 must have a non null shape in node Op[dom] (n1)."
     );
     assert_eq!(message(ctx.input_elem(1)), "Element type of input 1 unknown");
+    assert_eq!(ctx.table_tensor(0), None);
     assert_eq!(message(ctx.required_int("f")), "Required attribute 'f' must be an integer");
     assert_eq!(
         message(ctx.elem_from_attribute("f", 0, None)),
