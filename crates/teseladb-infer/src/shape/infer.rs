@@ -796,11 +796,10 @@ fn apply_attribute(
     a: &Attribute,
     b: &mut Attribute,
 ) -> Result<(), InferenceError> {
+    // Inference enters only the subgraphs of the operators that have one (If, Loop, Scan); no schema declares a list of
+    // graphs, so the graphs of such an attribute have nothing inferred to write.
     match (&a.value, &mut b.value) {
         (AttrValue::Graph(g), AttrValue::Graph(h)) => apply(inferred, g, h),
-        (AttrValue::Graphs(gs), AttrValue::Graphs(hs)) => {
-            gs.iter().zip(hs.iter_mut()).try_for_each(|(g, h)| apply(inferred, g, h))
-        }
         _ => Ok(()),
     }
 }

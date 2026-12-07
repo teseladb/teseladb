@@ -856,6 +856,31 @@ fn a_loaded_node_reads_the_schema_default_of_an_attribute_it_leaves_out() {
     assert_eq!(attribute_value(dq, "axis"), Some(&AttrValue::Int(1)));
 }
 
+/// No schema declares a list of graphs, so inference never enters one: its graphs keep the types the file gives them
+/// (the model checker refuses such an attribute when the model is loaded).
+#[test]
+fn the_graphs_of_a_list_of_graphs_keep_their_types() {
+    use crate::model::{Model, Opset};
+    use crate::optimize::tests::{Builder, ty};
+    let mut body = Builder::named("inner");
+    body.input("p", ty(DataType::F32, &[1]));
+    body.node("relu", "Relu", &["p"], &["q"]);
+    body.output("q");
+    let mut b = Builder::named("g");
+    b.input("x", ty(DataType::F32, &[1]));
+    let relu = b.node("outer", "Relu", &["x"], &["y"]);
+    b.attribute(relu, "graphs", AttrValue::Graphs(vec![body.graph.clone()]));
+    b.output("y");
+    let opsets = vec![Opset { domain: String::new(), version: 17 }];
+    let model = Model { opsets, graph: b.graph, functions: Vec::new() };
+    let model = infer_model(&model, &b.weights).expect("the model resolves");
+    let AttrValue::Graphs(graphs) = &model.graph.nodes[0].attributes[0].value else {
+        panic!("a list of graphs")
+    };
+    assert_eq!(graphs[0].values, body.graph.values);
+    assert_eq!(graphs[0].value(1).expect("q").ty, None);
+}
+
 /// Every node of a resolved model, those of subgraphs included, gets the defaults of its schema for the attributes it
 /// leaves out; an attribute it gives keeps its value, and one whose schema has no default stays out.
 #[test]

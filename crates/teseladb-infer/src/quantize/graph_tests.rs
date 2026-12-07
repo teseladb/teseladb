@@ -232,15 +232,65 @@ fn weight_read_by_a_loop_body_stays() {
     input(&mut body, "cond", None);
     node(&mut body, "Add", "", &["X", "W"], &["s"], Vec::new());
     node(&mut body, "Identity", "", &["cond"], &["cond_out"], Vec::new());
+    // A Gemm of a weight of the body that is also one of its inputs: the input goes with the transposition.
+    weight(&mut body, &mut table, "i", &[4, 2], &ramp(8));
+    node(&mut body, "Gemm", "", &["X", "i"], &["t"], vec![attr("transB", AttrValue::Int(1))]);
     output(&mut body, "cond_out");
     output(&mut body, "s");
+    output(&mut body, "t");
     input(&mut g, "n", None);
     input(&mut g, "c", None);
     let attrs = vec![attr("body", AttrValue::Graph(body))];
-    node(&mut g, "Loop", "loop", &["n", "c"], &["Y"], attrs);
+    node(&mut g, "Loop", "loop", &["n", "c"], &["Y", "T"], attrs);
     output(&mut g, "Y");
     let (q, q_table) = run(g, &table, &DynamicOptions::default()).expect("quantized");
     assert!(weight_of(&q.graph, &q_table, "W").is_some());
+    let AttrValue::Graph(body) = &q.graph.nodes[0].attributes[0].value else { panic!("a body") };
+    assert_eq!(names(body, &body.inputs), ["cond"]);
+    assert_eq!(weight_of(body, &q_table, "i").expect("i").dims, vec![2, 4]);
+}
+
+/// The cases of the operators the other tests leave: a MatMul whose B is no float, a MatMul without its B, a Gather
+/// the options leave out, a Gemm without a name reading a B that is no weight.
+#[test]
+fn operator_edges() {
+    let (mut g, table) = with_x();
+    input(&mut g, "Bu", None);
+    node(&mut g, "MatMul", "m", &["X", "Bu"], &["Y"], Vec::new());
+    output(&mut g, "Y");
+    let (q, _) = run(g, &table, &DynamicOptions::default()).expect("quantized");
+    assert_eq!(ops(&q.graph), ["MatMul"]);
+
+    let (mut g, table) = with_x();
+    node(&mut g, "MatMul", "half", &["X"], &["Y"], Vec::new());
+    output(&mut g, "Y");
+    let options = DynamicOptions { matmul_const_b_only: false, ..DynamicOptions::default() };
+    let err = run(g, &table, &options).expect_err("no B");
+    assert_eq!(err, QuantizeError::MissingInput { node: "half".to_string(), index: 1 });
+
+    let (mut g, mut table) = with_x();
+    weight(&mut g, &mut table, "E", &[4, 4], &ramp(16));
+    input(&mut g, "idx", None);
+    node(&mut g, "Gather", "gather", &["E", "idx"], &["Y"], Vec::new());
+    output(&mut g, "Y");
+    let options = DynamicOptions {
+        nodes_to_exclude: vec!["gather".to_string()],
+        ..DynamicOptions::default()
+    };
+    let (q, _) = run(g, &table, &options).expect("quantized");
+    assert_eq!(ops(&q.graph), ["Gather"]);
+
+    let (mut g, table) = with_x();
+    input(&mut g, "B", Some(f32_type(&[4, 4])));
+    node(&mut g, "Gemm", "", &["X", "B"], &["Y"], vec![attr("transB", AttrValue::Int(1))]);
+    output(&mut g, "Y");
+    let options = DynamicOptions {
+        op_types_to_quantize: vec!["Conv".to_string()],
+        ..DynamicOptions::default()
+    };
+    let (q, _) = run(g, &table, &options).expect("quantized");
+    assert_eq!(ops(&q.graph), ["Transpose", "MatMul"]);
+    assert!(q.graph.nodes.iter().all(|n| n.name.is_empty()));
 }
 
 #[test]
@@ -298,16 +348,27 @@ fn gather_output_read_by_a_float_node_and_by_the_graph() {
     input(&mut g, "idx", None);
     node(&mut g, "Gather", "gather", &["E", "idx"], &["G"], Vec::new());
     typed(&mut g, "G", f32_type(&[4, 4]));
-    node(&mut g, "Relu", "relu", &["G"], &["R"], Vec::new());
+    // A float node reading the 8-bit G twice gets one DequantizeLinear.
+    node(&mut g, "Add", "add", &["G", "G"], &["R"], Vec::new());
     // A Gather of a value that is no weight stays.
     node(&mut g, "Gather", "plain", &["X", "idx"], &["P"], Vec::new());
-    for y in ["G", "R", "P"] {
+    // A Gather whose 8-bit output only the graph reads gets its DequantizeLinear at the end.
+    weight(&mut g, &mut table, "E2", &[4, 4], &ramp(16));
+    node(&mut g, "Gather", "only", &["E2", "idx"], &["G2"], Vec::new());
+    typed(&mut g, "G2", f32_type(&[4, 4]));
+    for y in ["G", "R", "P", "G2"] {
         output(&mut g, y);
     }
     let (q, _) = run(g, &table, &DynamicOptions::default()).expect("quantized");
-    let dq = q.graph.nodes.iter().filter(|n| n.op_type == "DequantizeLinear").count();
-    assert_eq!(dq, 1, "{:?}", ops(&q.graph));
-    assert_eq!(ops(&q.graph).iter().filter(|o| **o == "Gather").count(), 2);
+    let dq: Vec<&str> = q
+        .graph
+        .nodes
+        .iter()
+        .filter(|n| n.op_type == "DequantizeLinear")
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(dq, ["G_DequantizeLinear", "G2_DequantizeLinear"], "{:?}", ops(&q.graph));
+    assert_eq!(ops(&q.graph).iter().filter(|o| **o == "Gather").count(), 3);
 }
 
 #[test]
