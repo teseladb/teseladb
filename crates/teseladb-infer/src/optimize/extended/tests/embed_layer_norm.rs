@@ -345,10 +345,10 @@ fn embed_layer_norm_fusion_refuses_or_keeps_valid_every_malformed_graph() {
     ];
     let op = contrib("EmbedLayerNormalization");
     for build in builders {
-        let outcome = super::mutations::check_mutations(
+        let outcome = crate::optimize::mutation_tests::check_mutations(
             &|| load(build()),
             &|g, w| run_embed_layer_norm_fusion(g, w),
-            &op,
+            &crate::optimize::mutation_tests::nodes_of(&op),
             true,
         );
         assert!(outcome.refused > 0, "{outcome:?}");

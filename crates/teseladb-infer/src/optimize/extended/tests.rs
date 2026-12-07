@@ -42,7 +42,6 @@ mod attention;
 mod embed_layer_norm;
 mod layer_norm_built;
 mod malformed;
-mod mutations;
 mod scale_softmax;
 mod skip_layer_norm;
 

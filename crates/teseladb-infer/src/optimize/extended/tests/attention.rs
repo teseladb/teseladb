@@ -510,7 +510,7 @@ fn attention_fusion_refuses_or_keeps_valid_every_malformed_graph() {
     let fuse = |g: &mut Graph, w: &mut Vec<Weight<'static>>| run_attention_fusion(g, w);
     let attention = contrib("Attention");
     let mha = contrib("MultiHeadAttention");
-    let cases: Vec<(super::mutations::Build, &str)> = vec![
+    let cases: Vec<(crate::optimize::mutation_tests::Build, &str)> = vec![
         (Box::new(|| load_graph(graph_file!("fusion/attention_int32_mask"))), &attention),
         (Box::new(|| load_graph(graph_file!("fusion/attention_symbolic_batch"))), &attention),
         (Box::new(|| load_graph(graph_file!("fusion/attention_mask_no_cast"))), &attention),
@@ -541,7 +541,12 @@ fn attention_fusion_refuses_or_keeps_valid_every_malformed_graph() {
         ),
     ];
     for (build, op) in &cases {
-        let outcome = super::mutations::check_mutations(build.as_ref(), &fuse, op, true);
+        let outcome = crate::optimize::mutation_tests::check_mutations(
+            build.as_ref(),
+            &fuse,
+            &crate::optimize::mutation_tests::nodes_of(op),
+            true,
+        );
         assert!(outcome.refused > 0, "{outcome:?}");
     }
 }

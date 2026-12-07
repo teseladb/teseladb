@@ -27,6 +27,9 @@ mod fusion_tests;
 mod gather_fusion_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod malformed_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod matmul_fusion_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]

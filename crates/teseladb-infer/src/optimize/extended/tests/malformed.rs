@@ -1,13 +1,12 @@
 //! Malformed copies of the graphs the normalization and activation fusions take (026 T374): each copy is refused
-//! unchanged, or fused into a graph that passes its checks ([`super::mutations`]).
+//! unchanged, or fused into a graph that passes its checks ([`crate::optimize::mutation_tests`]).
 
 use super::*;
 use crate::optimize::extended::{BiasSoftmaxFusion, SkipLayerNormFusion};
-
-type Built = (Graph, Vec<Weight<'static>>);
+use crate::optimize::mutation_tests::{Build, check_mutations, nodes_of};
 
 /// Checks the mutations of each graph file against a fusion that fuses it into operator key `op`; `strict` for a
-/// single transformer (see [`super::mutations::check_mutations`]).
+/// single transformer (see [`check_mutations`]).
 fn check_files(
     files: &[&'static [u8]],
     fuse: &dyn Fn(&mut Graph, &mut Vec<Weight<'static>>),
@@ -15,7 +14,7 @@ fn check_files(
     strict: bool,
 ) {
     for &bytes in files {
-        let outcome = super::mutations::check_mutations(&|| load_graph(bytes), fuse, op, strict);
+        let outcome = check_mutations(&|| load_graph(bytes), fuse, &nodes_of(op), strict);
         assert!(outcome.refused > 0, "{outcome:?}");
     }
 }
@@ -34,17 +33,13 @@ fn layer_norm_fusion_refuses_or_keeps_valid_every_malformed_graph() {
         graph_file!("fusion/layer_norm_fusion_scale_bias"),
     ];
     check_files(&files, &layer_norm, "LayerNormalization", false);
-    let built: Vec<Box<dyn Fn() -> Built>> = vec![
+    let built: Vec<Build> = vec![
         Box::new(|| infer(build_layer_norm(18, &[-1], &[-1]), 18)),
         Box::new(|| infer(build_layer_norm(14, &[-1], &[-1]), 14)),
     ];
     for build in &built {
-        let outcome = super::mutations::check_mutations(
-            build.as_ref(),
-            &layer_norm,
-            "LayerNormalization",
-            false,
-        );
+        let outcome =
+            check_mutations(build.as_ref(), &layer_norm, &nodes_of("LayerNormalization"), false);
         assert!(outcome.refused > 0, "{outcome:?}");
     }
 }

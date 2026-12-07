@@ -8,11 +8,11 @@ use crate::model::{AttrValue, Graph, ValueType, Weight};
 use crate::tensor::{DataType, SymbolicShape};
 
 /// What builds a graph and its weights.
-pub(super) type Build = Box<dyn Fn() -> (Graph, Vec<Weight<'static>>)>;
+pub(crate) type Build = Box<dyn Fn() -> (Graph, Vec<Weight<'static>>)>;
 
 /// One change to a graph.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Mutation {
+pub(crate) enum Mutation {
     /// The node takes version 3 of its operator, which none of the fusions accepts.
     Version(usize),
     /// A new `Identity` node reads the node's first output, which becomes a graph output.
@@ -26,7 +26,7 @@ pub(super) enum Mutation {
 }
 
 /// Every mutation of a graph.
-pub(super) fn mutations(g: &Graph) -> Vec<Mutation> {
+pub(crate) fn mutations(g: &Graph) -> Vec<Mutation> {
     let mut out = Vec::new();
     for (n, node) in g.nodes.iter().enumerate() {
         out.push(Mutation::Version(n));
@@ -84,7 +84,7 @@ fn changed_data(w: &Weight<'_>) -> Vec<u8> {
 }
 
 /// Applies a mutation to copies of a graph and its weights; `None` when the mutation changes nothing.
-pub(super) fn apply(
+pub(crate) fn apply(
     g: &Graph,
     w: &[Weight<'static>],
     m: Mutation,
@@ -135,6 +135,34 @@ pub(super) fn apply(
     Some((g, w))
 }
 
+/// Fails unless a graph passes the structure check of the load: no node reads a value nothing writes before it.
+fn assert_checks(g: &Graph, w: &[Weight<'_>]) {
+    let model = crate::model::Model { opsets: Vec::new(), graph: g.clone(), functions: Vec::new() };
+    let limits = crate::model::check::GraphLimits::default();
+    crate::model::check::check_model(&model, w.len(), &limits)
+        .expect("the graph passes its checks");
+}
+
+/// The fusion count of the operator key `op`, as [`crate::optimize::extended`]'s tests count nodes: the nodes of
+/// operator `op`, or `domain.op` outside the standard domain.
+pub(crate) fn nodes_of(op: &str) -> impl Fn(&Graph) -> usize + '_ {
+    move |g: &Graph| {
+        g.nodes
+            .iter()
+            .filter(|n| {
+                let standard =
+                    n.domain.is_empty() || n.domain == teseladb_names::ONNX_DOMAIN_STANDARD;
+                if standard { n.op_type == op } else { format!("{}.{}", n.domain, n.op_type) == op }
+            })
+            .count()
+    }
+}
+
+/// The fusion count of a fusion that only removes nodes: fewer nodes count more.
+pub(crate) fn fewer_nodes(g: &Graph) -> usize {
+    usize::MAX - g.nodes.len()
+}
+
 /// The node a mutation changes (`usize::MAX` for a weight).
 fn mutated_node(m: Mutation) -> usize {
     match m {
@@ -150,39 +178,41 @@ fn nodes(g: &Graph) -> Vec<(String, String, i64)> {
 
 /// What the mutations of a graph give.
 #[derive(Debug, Default)]
-pub(super) struct Outcome {
+pub(crate) struct Outcome {
     /// Mutations the fusion still fuses.
-    pub(super) fused: usize,
+    pub(crate) fused: usize,
     /// Mutations it refuses.
-    pub(super) refused: usize,
+    pub(crate) refused: usize,
 }
 
-/// Runs `fuse` on every mutation of the graph `build` gives, which `fuse` must fuse into at least one node of operator
-/// key `fused` (as [`super::count`] counts it), and checks the two rules of this module. With several transformers
+/// Runs `fuse` on every mutation of the graph `build` gives, which `fuse` must fuse, as the
+/// count `fused` gives a graph (a count that grows as the fusion fuses), and checks the two rules of this module. With several transformers
 /// one may change a copy another refuses: then only the first rule is `strict`.
-pub(super) fn check_mutations(
+pub(crate) fn check_mutations(
     build: &dyn Fn() -> (Graph, Vec<Weight<'static>>),
     fuse: &dyn Fn(&mut Graph, &mut Vec<Weight<'static>>),
-    fused: &str,
+    fused: &dyn Fn(&Graph) -> usize,
     strict: bool,
 ) -> Outcome {
     let (g0, w0) = build();
     let (mut g, mut w) = (g0.clone(), w0.clone());
     fuse(&mut g, &mut w);
-    assert!(super::count(&g, fused) > 0, "the original graph fuses into {fused}");
+    assert!(fused(&g) > fused(&g0), "the original graph fuses");
+    assert_checks(&g, &w);
     let mut outcome = Outcome::default();
     for m in mutations(&g0) {
         let Some((mut g, mut w)) = apply(&g0, &w0, m) else { continue };
         let before =
             (nodes(&g), w.iter().map(|x| (x.dims.clone(), x.data.clone())).collect::<Vec<_>>());
-        let fused_before = super::count(&g, fused);
+        let fused_before = fused(&g);
         eprintln!(
             "MUTATION {} {m:?} {}",
             g0.name,
             g0.nodes.get(mutated_node(m)).map_or("", |n| n.name.as_str())
         );
         fuse(&mut g, &mut w);
-        if super::count(&g, fused) > fused_before {
+        assert_checks(&g, &w);
+        if fused(&g) > fused_before {
             outcome.fused += 1;
         } else {
             outcome.refused += 1;
