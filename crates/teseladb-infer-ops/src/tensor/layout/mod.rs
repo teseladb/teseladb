@@ -347,10 +347,16 @@ mod slice_refusal_tests;
 mod slice_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod split_kernel_refusal_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tile_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod transpose_edges_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod transpose_tests;

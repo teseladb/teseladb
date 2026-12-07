@@ -31,6 +31,9 @@ mod value;
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod cumulative_edges_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 /// A version range as the original registers it: closed, or open at its end (`None`).

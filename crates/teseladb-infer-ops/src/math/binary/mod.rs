@@ -718,4 +718,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
 mod constant_divisor_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod pow_exact_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

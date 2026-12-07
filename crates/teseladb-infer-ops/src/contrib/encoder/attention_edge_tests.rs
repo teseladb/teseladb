@@ -85,6 +85,16 @@ fn the_rotary_embedding_is_refused() {
     assert!(err.contains("Rotary embedding is not supported"), "{err}");
 }
 
+/// A mask of four dimensions passes the checks of the inputs but not the CPU kernel.
+#[test]
+fn a_mask_of_four_dimensions_is_refused_by_the_kernel() {
+    let mut tester = node(1, 12, &[], false);
+    tester.add_input::<i32>(&[1, 1, 1, 1], &[1]);
+    tester.add_output::<f32>(&[1, 1, 4], &[0.0; 4]);
+    let err = tester.outputs().expect_err("4D mask");
+    assert!(err.contains("4D mask in attention cpu kernel is not supported"), "{err}");
+}
+
 /// A past state without the output of the present state is refused.
 #[test]
 fn a_past_without_the_present_is_refused() {

@@ -24,6 +24,8 @@ struct Options {
     initial_states: bool,
     input_forget: bool,
     y: bool,
+    /// Whether the node has the attention layer's weights.
+    attention_layer: bool,
 }
 
 const PLAIN: Options = Options {
@@ -33,6 +35,7 @@ const PLAIN: Options = Options {
     initial_states: false,
     input_forget: false,
     y: true,
+    attention_layer: true,
 };
 
 fn directions(o: Options) -> usize {
@@ -109,10 +112,15 @@ fn values(t: &mut OpTester) -> Vec<Vec<f32>> {
 fn attn_lstm(o: Options) -> Vec<Vec<f32>> {
     let nd = directions(o);
     let s = shared(nd);
-    let columns = X_DEPTH + AW_ATTN;
+    // Without the attention layer the attention is the context of the memory, of its depth.
+    let attention = if o.attention_layer { AW_ATTN } else { MEMORY_DEPTH };
+    let columns = X_DEPTH + attention;
     // Each row of W: the weights of X, then zeros for the attention.
-    let w: Vec<f32> =
-        s.w_x.chunks(X_DEPTH).flat_map(|row| row.iter().copied().chain([0.0; AW_ATTN])).collect();
+    let w: Vec<f32> = s
+        .w_x
+        .chunks(X_DEPTH)
+        .flat_map(|row| row.iter().copied().chain(std::iter::repeat_n(0.0, attention)))
+        .collect();
     let mut t = OpTester::with_domain("AttnLSTM", 1, ONNX_DOMAIN_CONTRIB);
     common(&mut t, o, &s, &w, columns);
     t.add_input::<f32>(&[nd, HIDDEN, AM_ATTN], &uniform(7, nd * HIDDEN * AM_ATTN, -0.5, 0.5));
@@ -126,10 +134,14 @@ fn attn_lstm(o: Options) -> Vec<Vec<f32>> {
         &uniform(10, BATCH * MEMORY_STEPS * MEMORY_DEPTH, -1.0, 1.0),
     );
     t.add_input::<i32>(&[BATCH], &[3, 2]);
-    t.add_input::<f32>(
-        &[nd, MEMORY_DEPTH + HIDDEN, AW_ATTN],
-        &vec![0.0; nd * (MEMORY_DEPTH + HIDDEN) * AW_ATTN],
-    );
+    if o.attention_layer {
+        t.add_input::<f32>(
+            &[nd, MEMORY_DEPTH + HIDDEN, AW_ATTN],
+            &vec![0.0; nd * (MEMORY_DEPTH + HIDDEN) * AW_ATTN],
+        );
+    } else {
+        t.add_optional_input_edge::<f32>();
+    }
     outputs(&mut t, o);
     values(&mut t)
 }
@@ -196,6 +208,16 @@ fn every_path_at_once_in_both_directions_is_the_lstm() {
         initial_states: true,
         input_forget: false,
         y: true,
+        attention_layer: true,
     };
     assert_same(o, "all");
+}
+
+/// Without the attention layer the attention is the memory's context; with its rows of W at zero the run is still
+/// the LSTM's.
+#[test]
+fn without_the_attention_layer_it_is_the_lstm() {
+    for direction in ["forward", "bidirectional"] {
+        assert_same(Options { direction, attention_layer: false, ..PLAIN }, direction);
+    }
 }

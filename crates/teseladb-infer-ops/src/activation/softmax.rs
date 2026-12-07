@@ -119,14 +119,13 @@ impl RowKernel {
     }
 }
 
-/// Hardmax of each row of `width` elements of `x` into `y`.
+/// Hardmax of each row of `width` elements of `x` into `y`: 1 at the original's `std::max_element`, the first
+/// element no later one is larger than (a NaN first stays, as no comparison with it holds).
 fn hardmax<E: RowFloat>(x: &[E], y: &mut [E], width: usize) {
     for (row, out) in x.chunks_exact(width).zip(y.chunks_exact_mut(width)) {
-        let max = row.iter().copied().fold(row[0], |m, v| if m < v { v } else { m });
+        let k = (1..row.len()).fold(0, |best, j| if row[best] < row[j] { j } else { best });
         out.fill(E::default());
-        if let Some(k) = row.iter().position(|&v| v == max) {
-            out[k] = E::ONE;
-        }
+        out[k] = E::ONE;
     }
 }
 

@@ -98,6 +98,54 @@ fn double_stores_its_statistics_in_double() {
     }
 }
 
+/// Doubles with a scale by batch, by the first axis and shared by every row normalize as the definition (026 T374).
+#[test]
+fn doubles_with_scales_that_broadcast_normalize_as_the_definition() {
+    let x = uniform(1, 24, -2.0, 2.0);
+    let by_batch = uniform(3, 8, 0.5, 1.5);
+    let by_axis = uniform(4, 12, 0.5, 1.5);
+    let shared = uniform(5, 4, 0.5, 1.5);
+    for (dims, values) in
+        [(&[2, 1, 4][..], &by_batch), (&[1, 3, 4], &by_axis), (&[1, 1, 4], &shared)]
+    {
+        let wide = |v: &[f32]| v.iter().map(|&e| f64::from(e)).collect::<Vec<f64>>();
+        let mut t = OpTester::with_opset("LayerNormalization", 17);
+        t.add_attribute_int("axis", 2);
+        t.add_input::<f64>(&X, &wide(&x));
+        t.add_input::<f64>(dims, &wide(values));
+        t.add_output::<f64>(&X, &[0.0; 24]);
+        let out = t.outputs().unwrap_or_else(|e| panic!("{dims:?}: {e}"));
+        let want = reference(&x, (dims, values), None);
+        for (i, (&g, w)) in out[0].as_slice::<f64>().unwrap().iter().zip(&want).enumerate() {
+            assert!((g - w).abs() <= 1e-9, "scale {dims:?} element {i}: {g} vs {w}");
+        }
+    }
+    // A scale shared by every row, without bias, in float.
+    let mut t = tester((&[1, 1, 4], &shared), None);
+    t.add_output::<f32>(&X, &[0.0; 24]);
+    let out = t.outputs().unwrap();
+    let want = reference(&x, (&[1, 1, 4], &shared), None);
+    for (&g, w) in out[0].as_slice::<f32>().unwrap().iter().zip(&want) {
+        assert!((f64::from(g) - w).abs() <= 1e-4, "{g} vs {w}");
+    }
+}
+
+/// The kernel itself refuses a scale of a higher rank and a scale whose first dimension neither matches nor
+/// broadcasts (026 T374).
+#[test]
+fn the_kernel_refuses_scales_that_do_not_normalize() {
+    let wrong = [1.0f32; 36];
+    for (dims, text) in [
+        (&[1, 1, 1, 4][..], "Scale/Bias rank cannot exceed Input rank."),
+        (&[3, 3, 4], "scale.shape={3,3,4}"),
+    ] {
+        let mut t = tester((dims, &wrong[..dims.iter().product()]), None);
+        t.add_output::<f32>(&X, &[0.0; 24]);
+        let err = t.outputs().expect_err("refused");
+        assert!(err.contains(text), "{dims:?}: {err}");
+    }
+}
+
 #[test]
 fn refuses_shapes_that_do_not_normalize() {
     let mismatch = |scale: (&[usize], &[f32]), bias: Option<(&[usize], &[f32])>, text: &str| {

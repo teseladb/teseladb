@@ -651,6 +651,9 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod softmax_edges_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod softmax_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]

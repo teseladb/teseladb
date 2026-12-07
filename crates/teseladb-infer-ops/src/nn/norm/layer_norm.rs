@@ -66,9 +66,10 @@ fn make_strides(dims: &[usize]) -> Vec<usize> {
     strides
 }
 
-/// The original's `GetBroadcastParam`.
+/// The original's `GetBroadcastParam`. Its test of a rank of at least 3 is the axis's: an axis of 2 is inside the
+/// input's rank.
 fn broadcast_param(x: &[usize], scale: &[usize], bias: Option<&[usize]>, axis: usize) -> i64 {
-    if axis == 2 && x.len() >= 3 && x.len() == scale.len() && bias.is_none_or(|b| b == scale) {
+    if axis == 2 && x.len() == scale.len() && bias.is_none_or(|b| b == scale) {
         if x[2..] != scale[2..] {
             return INVALID_INPUT;
         }
@@ -234,7 +235,8 @@ impl<T: Float> Rows<'_, T> {
         let (mut off_sc_row, mut off_bi_row) = (0, 0);
         for d in 0..p.axis {
             let dim = p.x_dims[d];
-            let idx = if dim == 0 { 0 } else { (row / p.x_outer_strides[d]) % dim };
+            // A row exists, so no outer dimension is 0.
+            let idx = (row / p.x_outer_strides[d]) % dim;
             off_sc_row += idx * p.scale_strides[d];
             if self.bias.is_some() {
                 off_bi_row += idx * p.bias_strides[d];

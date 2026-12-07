@@ -14,7 +14,7 @@
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel, Parallel,
 };
-use teseladb_infer::tensor::{DataType, Tensor};
+use teseladb_infer::tensor::Tensor;
 use teseladb_infer_math::gemm::Transpose;
 use teseladb_infer_math::platform::FloatKernel;
 
@@ -108,9 +108,10 @@ impl OpKernel for ConvTranspose {
 }
 
 impl ConvTranspose {
-    /// The rows and columns of the filter of one group, and the groups, when the kernel packs input `input`.
+    /// The rows and columns of the filter of one group, and the groups, when the kernel packs input `input`. The
+    /// filters are float, the one type registered for `T`.
     fn packing(&self, input: usize, weight: &Tensor<'_>) -> Option<(usize, usize, usize)> {
-        if input != 1 || weight.dtype() != DataType::F32 || weight.shape().rank() <= 2 {
+        if input != 1 || weight.shape().rank() <= 2 {
             return None;
         }
         let dims = signed_dims(weight.shape());

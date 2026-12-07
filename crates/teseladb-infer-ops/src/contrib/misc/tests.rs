@@ -146,6 +146,7 @@ mod cdist_split;
 mod expand_dims;
 mod gather_nd_op;
 mod inverse;
+mod misc_edges;
 mod pad;
 mod range;
 mod trilu;

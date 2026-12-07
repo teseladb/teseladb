@@ -85,6 +85,8 @@ mod constant_inputs;
 mod conv_op;
 mod conv_refusals;
 mod conv_transpose_op;
+mod conv_transpose_packing;
 mod conv_transpose_refusals;
+mod pool_attribute_refusals;
 mod pool_op;
 mod pool_paths;

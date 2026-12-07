@@ -111,7 +111,13 @@ mod multihead_attention_dispatch_tests;
 mod multihead_attention_helper_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod multihead_attention_past_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod multihead_attention_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod rotary_embedding_attr_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod rotary_embedding_check_tests;
