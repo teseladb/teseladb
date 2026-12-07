@@ -56,8 +56,14 @@ fn check_batch(
     let b = bytes(k * n, 2);
     let zb = bytes(n, 3);
     let mut tasks = 0;
-    for kernel in QuantKernel::available() {
-        for signs in [(false, false), (false, true), (true, true)] {
+    const SIGNS: [(bool, bool); 3] = [(false, false), (false, true), (true, true)];
+    for (kernel_index, kernel) in QuantKernel::available().into_iter().enumerate() {
+        for (sign_index, signs) in SIGNS.into_iter().enumerate() {
+            // Under Miri every kernel with one of the signs, another for each kernel: a split needs 65,536
+            // multiplications, and every pair ran for over half an hour in all.
+            if !crate::miri_sample::runs(kernel_index * SIGNS.len() + sign_index, SIGNS.len() + 1) {
+                continue;
+            }
             let plain = QuantOperand { data: &b, ld: n, signed: signs.1 };
             let packed_b = PackedQuantB::new(kernel, signs.0, n, k, plain).expect("a valid B");
             let products: Vec<QGemm<'_>> = (0..batch)
