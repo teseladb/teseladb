@@ -251,7 +251,8 @@ const UNDER_LIMIT_BATCH: i32 = 20;
 const UNDER_LIMIT_WITHIN: Duration = Duration::from_secs(120);
 
 /// 026 FR-031, FR-045, FR-071: under a small `embedTokensPerSecond`, the documents written after the build are all
-/// embedded with no query reading the index, each batch after the wait for the tokens the tenant owes.
+/// embedded with no query reading the index, each batch after the wait for the tokens the tenant owes; then the
+/// index shows no lag in `$listSearchIndexes`, neither in time nor in documents.
 #[cfg(target_os = "linux")]
 fn every_document_is_embedded_under_the_token_limit_without_queries() {
     let (nodes, mut root) = nodes_of(start_embedding, 1);
@@ -284,6 +285,13 @@ fn every_document_is_embedded_under_the_token_limit_without_queries() {
         }
     }
     assert!(throttled_seconds(&nodes[0]) > 0.0, "the embedding waited for the tokens");
+    // Everything embedded: `$listSearchIndexes` shows no lag, neither in time nor in documents (026 FR-045).
+    let lag = until("no lag", || {
+        let lag = embed::embedding(&embed::listed(&mut c, "v"))
+            .map(|e| (embed::long(&e, "lagMillis"), embed::long(&e, "lagDocuments")));
+        (lag == Some((0, 0))).then_some(lag)
+    });
+    assert_eq!(lag, Some((0, 0)));
     stop(nodes);
 }
 

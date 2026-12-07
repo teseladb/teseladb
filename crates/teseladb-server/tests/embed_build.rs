@@ -107,10 +107,8 @@ fn an_auto_embed_index_is_built_over_the_collection_and_found_by_text() {
     assert_eq!(e.get("model"), Some(&Value::from(MODEL)), "{e:?}");
     assert_eq!(e.get("level"), Some(&Value::Int32(1)), "{e:?}");
     assert_eq!(long(e, "failedDocuments"), 1, "{e:?}");
-    assert!(
-        long(e, "lagDocuments") >= i64::from(FILLER),
-        "the build applied the collection: {e:?}"
-    );
+    // The build embedded the whole collection: nothing is behind (026 FR-045).
+    assert_eq!((long(e, "lagMillis"), long(e, "lagDocuments")), (0, 0), "{e:?}");
     // By the cosine of the normalized sums (dotProduct over unit vectors): «gato» is [0.6, 0.8, 0, 0].
     assert_eq!(found(&mut c, "whole", "gato"), [3, 1, 2, 4]);
     // «perro» is [0, 0, 1, 0]: «gato negro» and «gato» both score 0 against it.
