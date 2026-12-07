@@ -48,6 +48,10 @@ fn main() {
                 chunking_embeds_passages_and_a_new_chunking_builds_while_the_old_answers,
             ),
             (
+                "the_search_vector_search_operator_gives_the_best_passage",
+                the_search_vector_search_operator_gives_the_best_passage,
+            ),
+            (
                 "a_new_model_dimensions_or_quantization_builds_while_the_old_answers",
                 a_new_model_dimensions_or_quantization_builds_while_the_old_answers,
             ),
@@ -242,6 +246,83 @@ fn chunking_embeds_passages_and_a_new_chunking_builds_while_the_old_answers() {
     // blanco» comes first.
     let perro = found(&mut c, "ix", "perro");
     assert_eq!(perro.first(), Some(&2), "{perro:?}");
+    assert!(n.stop().success());
+}
+
+/// 026 FR-041 (`contracts/chunking.md`): on a `search` index whose `autoEmbed` field has `chunking`, the
+/// `vectorSearch` operator of `$search` finds a document by its best passage, and `{$meta: "vectorSearchPassage"}`
+/// after it gives that passage with its text, as after `$vectorSearch`.
+#[cfg(target_os = "linux")]
+fn the_search_vector_search_operator_gives_the_best_passage() {
+    let d = common::DataDir::new("embed-search-passage");
+    let n = start_self("one", &[], Some(&d.0), &[]);
+    assert!(n.wait_ready(common::READY));
+    let mut c = Client::new(&n);
+    load(&mut c, &static_file());
+    let long = format!("{}{}", repeat("gato", 32), repeat("perro", 16));
+    insert(
+        &mut c,
+        vec![
+            Document::new().with("_id", 1).with("t", long.as_str()),
+            Document::new().with("_id", 3).with("t", "gato negro"),
+        ],
+    );
+    let Some(Value::Array(fields)) = chunked(16).get("fields").cloned() else { panic!() };
+    let Some(Value::Document(mut field)) = fields.into_iter().next() else { panic!() };
+    field.remove("path");
+    let mappings =
+        Document::new().with("dynamic", false).with("fields", Document::new().with("t", field));
+    let spec = Document::new()
+        .with("name", "ix")
+        .with("type", "search")
+        .with("definition", Document::new().with("mappings", mappings));
+    let r = c.run(
+        "db",
+        Document::new()
+            .with("createSearchIndexes", "c")
+            .with("indexes", Value::Array(vec![Value::Document(spec)])),
+    );
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    until("the index READY", || (status(&listed(&mut c, "ix")) == "READY").then_some(()));
+    let op = Document::new()
+        .with("path", "t")
+        .with("query", "perro")
+        .with("numCandidates", 10)
+        .with("limit", 1);
+    let project = Document::new()
+        .with("_id", 1)
+        .with("p", Document::new().with("$meta", "vectorSearchPassage"));
+    let pipeline = vec![
+        Value::Document(
+            Document::new()
+                .with("$search", Document::new().with("index", "ix").with("vectorSearch", op)),
+        ),
+        Value::Document(Document::new().with("$project", project)),
+    ];
+    let start = 32 * "gato ".len();
+    let want = Document::new().with("_id", 1).with(
+        "p",
+        Document::new()
+            .with("ordinal", 2)
+            .with("start", start as i32)
+            .with("end", long.len() as i32)
+            .with("text", &long[start..]),
+    );
+    until("document 1 found by its «perro» passage", || {
+        let r = c.run(
+            "db",
+            Document::new()
+                .with("aggregate", "c")
+                .with("pipeline", Value::Array(pipeline.clone()))
+                .with("cursor", Document::new())
+                .with("maxTimeMS", 20_000),
+        );
+        assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+        match common::batch(&r, "firstBatch").first() {
+            Some(Value::Document(got)) => (got == &want).then_some(()),
+            _ => None,
+        }
+    });
     assert!(n.stop().success());
 }
 

@@ -12,11 +12,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use teseladb_bson::Document;
+use teseladb_bson::{Document, Value};
 
 use crate::analysis::ANALYZERS_VERSION;
 use crate::definition::{AutoEmbedField, Definition, FieldMapping, Mapping, join};
-use crate::embed_source::{EmbedJob, EmbedSource, EmbedTally, NoJob, embed_counted, text_of};
+use crate::embed_source::{
+    EmbedJob, EmbedSource, EmbedTally, NoJob, PassageVector, embed_counted, embed_passages, text_of,
+};
 pub use crate::index::DumpError;
 use crate::index::sparse::sparse_fields;
 use crate::index::{Contents, IndexError, MemIndex, Stats};
@@ -131,6 +133,33 @@ pub(crate) fn embedded_fields(m: &Mapping, prefix: &str, out: &mut Vec<Embedded>
     }
 }
 
+/// The passages of automatic embedding field `e` whose value is `value`, embedded by `job` in steps
+/// of `budget` tokens, at most `room` of them (026 FR-022, FR-071): those its `chunking` cuts, or
+/// one over the whole text without it. Those past `room` count as dropped in `tally`. False when a
+/// text gave no vector.
+fn embed_value<J: EmbedJob>(
+    e: &Embedded,
+    job: &mut J,
+    value: Option<&Value>,
+    (budget, room): (u32, usize),
+    tally: &mut EmbedTally,
+) -> (bool, Vec<PassageVector>) {
+    let mut out = Vec::new();
+    if let Some(config) = e.field.chunking.as_ref().and_then(crate::vector_indexer::chunk_config) {
+        let ok = embed_passages(job, value, (&config, room), (budget, e.dims), tally, &mut out);
+        return (ok, out);
+    }
+    let Some(text) = text_of(value) else { return (true, out) };
+    if room == 0 {
+        tally.passages_dropped = tally.passages_dropped.saturating_add(1);
+        return (true, out);
+    }
+    let Some(vector) = embed_counted(job, text, budget, e.dims, tally) else { return (false, out) };
+    let end = u32::try_from(text.len()).unwrap_or(u32::MAX);
+    out.push(PassageVector { ordinal: 0, start: 0, end, vector });
+    (true, out)
+}
+
 /// Whether `key` is in `[start, end)`.
 fn in_range(key: &[u8], start: &[u8], end: &[u8]) -> bool {
     start <= key && (end.is_empty() || key < end)
@@ -237,7 +266,7 @@ impl Indexer {
         let mut moved: Vec<(Vec<u8>, Document)> = Vec::new();
         // The embedded vectors of the documents that move, by key and path: they are not
         // embedded again (026 FR-035).
-        let mut vectors: Vec<(Vec<u8>, String, Vec<f32>)> = Vec::new();
+        let mut vectors: Vec<(Vec<u8>, String, Vec<PassageVector>)> = Vec::new();
         // Their terms of the `autoEmbedSparse` fields, likewise (026 FR-095).
         let mut terms: Vec<(Vec<u8>, String, Vec<(String, f32)>)> = Vec::new();
         let before = old.len();
@@ -248,7 +277,7 @@ impl Indexer {
             if !stays {
                 for (k, d) in s.index.entries() {
                     for e in embedded {
-                        if let Some(v) = s.index.embedded_vector(k, &e.path) {
+                        if let Some(v) = s.index.embedded_passages(k, &e.path) {
                             vectors.push((k.to_vec(), e.path.clone(), v.to_vec()));
                         }
                     }
@@ -463,21 +492,19 @@ impl Indexer {
                         live = live.saturating_sub(had.saturating_sub(s.index.embedded_count()));
                         let mut failed = false;
                         for (e, job) in embedded.iter().zip(jobs.iter_mut()) {
-                            let Some(text) = text_of(value_at(&d, &e.field.source)) else {
-                                continue;
-                            };
-                            if cap.is_some_and(|c| live >= c) {
-                                tally.passages_dropped = tally.passages_dropped.saturating_add(1);
-                                left_out = true;
-                                continue;
-                            }
-                            match embed_counted(job, text, budget, e.dims, &mut tally) {
-                                Some(v) => {
-                                    s.index.put_embedded(&key, &e.path, v);
-                                    live = live.saturating_add(1);
-                                }
-                                None => failed = true,
-                            }
+                            let room = cap.map_or(usize::MAX, |c| {
+                                usize::try_from(c.saturating_sub(live)).unwrap_or(usize::MAX)
+                            });
+                            let dropped = tally.passages_dropped;
+                            let value = value_at(&d, &e.field.source);
+                            let (ok, passages) =
+                                embed_value(e, job, value, (budget, room), &mut tally);
+                            failed |= !ok;
+                            // Passages left out because the index had no more room, not for the
+                            // cap per document.
+                            left_out |= tally.passages_dropped > dropped && passages.len() == room;
+                            live = live.saturating_add(passages.len() as u64);
+                            s.index.put_embedded(&key, &e.path, passages);
                         }
                         tally.documents_failed += u64::from(failed);
                     }
@@ -589,6 +616,16 @@ impl Indexer {
         if sorted {
             found.iter_mut().for_each(|f| f.doc = Document::new());
         }
+        // The best passage of the first `vectorSearch` operator over an automatic embedding field,
+        // for `{$meta: "vectorSearchPassage"}` (026 FR-041), as `$vectorSearch` gives it.
+        if let Some((path, query)) = search::first_vector_query(spec) {
+            for f in &mut found {
+                f.passage = self
+                    .segments
+                    .iter()
+                    .find_map(|s| search::best_passage(&s.index, (&path, &query), &f.key));
+            }
+        }
         // Only the documents of the final result are highlighted (FR-015).
         if spec.get("highlight").is_some() {
             for f in &mut found {
@@ -622,3 +659,6 @@ mod tests;
 
 #[cfg(test)]
 mod sparse_tests;
+
+#[cfg(test)]
+mod passage_tests;

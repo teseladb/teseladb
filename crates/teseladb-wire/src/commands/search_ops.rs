@@ -1744,7 +1744,12 @@ fn answer<B: Backend + ?Sized>(
             (Segments::Search(ix), true) => ix.meta(spec).map(|d| Ranked::read(vec![plain(d)])),
             (Segments::Search(ix), false) => ix
                 .rank(spec, limit)
-                .map(|found| {
+                .map(|mut found| {
+                    // The text of a passage is read from the document (026 FR-041), which
+                    // `rank` leaves out.
+                    for f in found.iter_mut().filter(|f| f.passage.is_some()) {
+                        f.doc = ix.document_of(&f.key).cloned().unwrap_or_default();
+                    }
                     let keys = found.iter().map(|f| f.key.clone()).collect();
                     let metas = scored(found, SEARCH_SCORE).into_iter().map(|s| s.meta).collect();
                     (metas, keys)

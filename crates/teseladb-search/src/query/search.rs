@@ -1088,6 +1088,7 @@ mod clauses;
 mod describe;
 mod embedded;
 pub(crate) use embedded::element_stats;
+pub(crate) use knn::{best_passage, first_vector_query};
 mod explain;
 pub mod facet;
 mod function;

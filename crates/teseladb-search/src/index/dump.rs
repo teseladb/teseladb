@@ -24,9 +24,8 @@ use super::table::TermTable;
 use super::{MemIndex, TextField};
 use crate::analysis::ANALYZERS_VERSION;
 use crate::definition::Definition;
-use crate::embed_source::text_of;
+use crate::embed_source::PassageVector;
 use crate::indexer::embedded_fields;
-use crate::query::search::value_at;
 use crate::segment::Corrupt;
 use crate::segment::data::{
     DocEntry, FieldData, Occurrence, Passage, PostingEntry, SegmentData, VectorData,
@@ -160,8 +159,8 @@ impl MemIndex {
     }
 
     /// Puts in `data` the vectors of the automatic embedding fields of the documents `live` (in
-    /// their order in the file) with their passages: one per document with a vector, over the
-    /// whole text of its field, until `chunking` (026 FR-023, FR-035).
+    /// their order in the file) with their passages: each passage a row with its ordinal and
+    /// offsets, one over the whole text without `chunking` (026 FR-023, FR-035, FR-041).
     fn dump_embedded(&self, live: &[u32], data: &mut SegmentData) {
         let mut auto = Vec::new();
         embedded_fields(&self.definition.mappings, "", &mut auto);
@@ -170,12 +169,12 @@ impl MemIndex {
             let mut rows = Vec::new();
             let mut values = Vec::new();
             for (n, id) in live.iter().enumerate() {
-                let Some(v) = by_doc.get(id) else { continue };
-                let doc = self.docs[*id as usize].as_ref();
-                let text = doc.and_then(|d| text_of(value_at(d, &e.field.source)));
-                let end = text.map_or(0, |t| u32::try_from(t.len()).unwrap_or(u32::MAX));
-                rows.push(Passage { doc: n as u32, ordinal: 0, start: 0, end });
-                values.push(Some(v.clone()));
+                let Some(passages) = by_doc.get(id) else { continue };
+                for p in passages {
+                    let (ordinal, start, end) = (p.ordinal, p.start, p.end);
+                    rows.push(Passage { doc: n as u32, ordinal, start, end });
+                    values.push(Some(p.vector.clone()));
+                }
             }
             if rows.is_empty() {
                 continue;
@@ -187,15 +186,17 @@ impl MemIndex {
         }
     }
 
-    /// Takes the vectors of the automatic embedding fields that `data` holds by passage: the
-    /// vector of a document's first passage, its only one until `chunking`.
+    /// Takes the vectors of the automatic embedding fields that `data` holds by passage, each
+    /// passage with its ordinal and offsets, in the order the file keeps them.
     fn load_embedded(&mut self, data: &SegmentData) -> Result<(), DumpError> {
         for (path, rows) in &data.passages {
             let v = data.vectors.get(path).ok_or(DumpError::Corrupt("segment: passages"))?;
             for (row, vector) in rows.iter().zip(&v.values) {
-                if let (0, Some(vector)) = (row.ordinal, vector) {
-                    self.embedded.entry(path.clone()).or_default().insert(row.doc, vector.clone());
-                }
+                let Some(vector) = vector else { continue };
+                let (ordinal, start, end) = (row.ordinal, row.start, row.end);
+                let passage = PassageVector { ordinal, start, end, vector: vector.clone() };
+                let by_doc = self.embedded.entry(path.clone()).or_default();
+                by_doc.entry(row.doc).or_default().push(passage);
             }
         }
         Ok(())
