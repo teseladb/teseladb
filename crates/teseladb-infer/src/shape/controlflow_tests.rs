@@ -481,6 +481,34 @@ fn scan_refuses_an_untyped_input_and_a_body_that_does_not_fit() {
 }
 
 #[test]
+fn a_body_refuses_a_number_of_inputs_the_node_does_not_give_and_an_input_that_is_a_weight() {
+    let mut b = loop_graph(false, 3);
+    body_mut(&mut b).inputs.pop();
+    assert_eq!(refusal(b), "[ShapeInferenceError] Graph has 2 inputs but 3 were provided");
+    let mut b = loop_graph(false, 3);
+    let body = body_mut(&mut b);
+    let s_in = body.inputs[2];
+    body.initializers.push(crate::model::Initializer { value: s_in, tensor: 0 });
+    assert_eq!(
+        refusal(b),
+        "[ShapeInferenceError] Cannot use the same name as both a subgraph initializer and subgraph input: s_in"
+    );
+}
+
+#[test]
+fn inference_with_symbols_names_the_unknown_sizes_of_a_body() {
+    let mut b = loop_graph(false, 3);
+    let n = crate::tensor::SymbolicShape::new(vec![Dim::Param("N".into())]).expect("a shape");
+    retype(&mut b, "s0", Some(crate::model::ValueType { dtype: DataType::F32, shape: Some(n) }));
+    let opsets = vec![Opset { domain: String::new(), version: 17 }];
+    let model = Model { opsets, graph: b.graph, functions: Vec::new() };
+    let model = super::infer_model_with_symbols(&model, &b.weights).expect("infers");
+    let dims = typed(&model.graph, "scans").and_then(|(_, d)| d).expect("a shape");
+    assert!(matches!(&dims[0], Dim::Param(p) if p.starts_with("unk__")), "{dims:?}");
+    assert_eq!(dims[1], Dim::Value(3));
+}
+
+#[test]
 fn scan_8_reads_no_batch_from_a_scanned_input_of_two_dimensions() {
     let g = infer_built(scan_graph(8, ty(DataType::F32, &[2, 3]), ty(DataType::F32, &[2, 5])))
         .expect("infers");

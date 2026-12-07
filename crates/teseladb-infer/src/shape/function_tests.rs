@@ -23,6 +23,8 @@ use crate::model::{
 };
 use crate::schema::{self, OpSchema};
 
+mod calls;
+
 fn op(name: &str, since: i64) -> &'static OpSchema {
     schema::registry::all()
         .map(|r| r.schema)
