@@ -29,4 +29,5 @@ pub mod sql;
 pub mod txn;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
