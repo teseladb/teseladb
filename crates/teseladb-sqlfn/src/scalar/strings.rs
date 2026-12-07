@@ -1945,4 +1945,16 @@ mod tests {
             assert_eq!(array.value(i), value);
         }
     }
+
+    #[test]
+    fn the_widest_type_of_strings_and_binaries_holds_them_all() {
+        use DataType::*;
+        assert_eq!(widest_binary_type(&[Binary, BinaryView, LargeBinary]), BinaryView);
+        assert_eq!(widest_binary_type(&[Binary, FixedSizeBinary(4)]), LargeBinary);
+        assert_eq!(widest_binary_type(&[Binary, LargeBinary]), LargeBinary);
+        assert_eq!(widest_binary_type(&[Binary]), Binary);
+        assert_eq!(widest_string_type(&[Utf8, Utf8View, LargeUtf8]), Utf8View);
+        assert_eq!(widest_string_type(&[Utf8, LargeUtf8]), LargeUtf8);
+        assert_eq!(widest_string_type(&[Utf8]), Utf8);
+    }
 }

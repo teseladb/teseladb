@@ -794,6 +794,100 @@ mod tests {
         Ok(())
     }
 
+    fn evaluator(
+        func: NthValue,
+        n: Option<i64>,
+        ignore_nulls: bool,
+    ) -> Result<Box<dyn PartitionEvaluator>> {
+        let mut exprs = vec![Rc::new(Column::new("c", 0)) as Rc<dyn PhysicalExpr>];
+        if let Some(n) = n {
+            exprs.push(Rc::new(Literal::new(ScalarValue::Int64(Some(n)))));
+        }
+        func.partition_evaluator(PartitionEvaluatorArgs::new(
+            &exprs,
+            &[Field::new("f", DataType::Int32, true).into()],
+            false,
+            ignore_nulls,
+        ))
+    }
+
+    /// The frame start after `memoize` with `out` rows of results and the frame `frame`.
+    fn start_after_memoize(
+        evaluator: &mut dyn PartitionEvaluator,
+        out: ArrayRef,
+        frame: Range<usize>,
+    ) -> Result<usize> {
+        let mut state = WindowAggState::new(&DataType::Int32)?;
+        state.out_col = out;
+        state.window_frame_range = frame;
+        evaluator.memoize(&mut state)?;
+        Ok(state.window_frame_range.start)
+    }
+
+    fn ints(values: Vec<Option<i32>>) -> ArrayRef {
+        Rc::new(Int32Array::from(values))
+    }
+
+    #[test]
+    fn memoize_prunes_only_once_the_result_is_known() -> Result<()> {
+        let three = || ints(vec![Some(1), Some(2), Some(3)]);
+        // FIRST_VALUE: an empty frame, or no result yet, keeps the frame.
+        let mut first = evaluator(NthValue::first(), None, false)?;
+        assert_eq!(start_after_memoize(first.as_mut(), three(), 2..2)?, 2);
+        assert_eq!(start_after_memoize(first.as_mut(), ints(vec![]), 0..2)?, 0);
+        assert_eq!(start_after_memoize(first.as_mut(), three(), 0..3)?, 2);
+        // Once final, the result is kept and the frame still pruned.
+        assert_eq!(start_after_memoize(first.as_mut(), ints(vec![Some(9)]), 0..5)?, 4);
+        assert_eq!(first.evaluate(&[three()], &(0..3))?, ScalarValue::Int32(Some(3)));
+        // NTH_VALUE(c, 3) needs three rows in the frame and more than three results.
+        let mut nth = evaluator(NthValue::nth(), Some(3), false)?;
+        assert_eq!(start_after_memoize(nth.as_mut(), three(), 0..2)?, 0);
+        assert_eq!(start_after_memoize(nth.as_mut(), three(), 0..4)?, 0);
+        // LAST_VALUE keeps the last row only, and is never final.
+        let mut last = evaluator(NthValue::last(), None, false)?;
+        assert_eq!(start_after_memoize(last.as_mut(), three(), 0..3)?, 2);
+        assert_eq!(last.evaluate(&[three()], &(0..2))?, ScalarValue::Int32(Some(2)));
+        Ok(())
+    }
+
+    #[test]
+    fn memoize_ignoring_nulls_keeps_what_later_frames_need() -> Result<()> {
+        // LAST_VALUE whose last result is null keeps no value but skips the frame.
+        let mut last = evaluator(NthValue::last(), None, true)?;
+        assert_eq!(start_after_memoize(last.as_mut(), ints(vec![Some(1), None]), 0..4)?, 4);
+        assert_eq!(last.evaluate(&[ints(vec![None])], &(0..1))?, ScalarValue::Int32(None));
+        // FIRST_VALUE before any frame was evaluated keeps the frame.
+        let mut first = evaluator(NthValue::first(), None, true)?;
+        assert_eq!(start_after_memoize(first.as_mut(), ints(vec![]), 0..4)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn frames_without_rows_or_without_nulls_select_by_position() -> Result<()> {
+        let values = ints(vec![Some(5), Some(6), Some(7)]);
+        let mut first = evaluator(NthValue::first(), None, true)?;
+        // No ranges: nothing to remember.
+        assert_eq!(first.evaluate_ranges(&[Rc::clone(&values)], &[])?.len(), 0);
+        let got = first.evaluate_ranges(&[Rc::clone(&values)], &[0..0, 1..3])?;
+        assert_eq!(as_int32_array(&got)?, &Int32Array::from(vec![None, Some(6)]));
+        let mut nth = evaluator(NthValue::nth(), Some(2), false)?;
+        let got = nth.evaluate_ranges(&[values], &[0..3, 1..3])?;
+        assert_eq!(as_int32_array(&got)?, &Int32Array::from(vec![Some(6), Some(7)]));
+        Ok(())
+    }
+
+    #[test]
+    fn last_value_ignoring_nulls_fills_null_frames_with_its_last_valid_value() -> Result<()> {
+        let mut last = evaluator(NthValue::last(), None, true)?;
+        let values = ints(vec![Some(1), None, Some(3)]);
+        let out = last.evaluate_ranges(&[Rc::clone(&values)], &[0..1, 0..3])?;
+        assert_eq!(start_after_memoize(last.as_mut(), out, 0..3)?, 3);
+        // Every later frame has a valid row: the last valid value is not needed.
+        let got = last.evaluate_ranges(&[values], &[0..1, 2..3])?;
+        assert_eq!(as_int32_array(&got)?, &Int32Array::from(vec![Some(1), Some(3)]));
+        Ok(())
+    }
+
     #[test]
     fn nth_set_bit_from_end_matches_a_scan_from_the_end() {
         // The slices cover every bit offset within a word, byte-aligned and unaligned starts,

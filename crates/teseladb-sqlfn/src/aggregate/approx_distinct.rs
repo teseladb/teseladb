@@ -1383,4 +1383,16 @@ mod tests {
         dst.merge_serialized(&bytes).unwrap();
         assert_eq!(dst.count(), 0);
     }
+
+    #[test]
+    fn a_sparse_state_is_whole_hashes_within_the_limit() {
+        let err = SerializedHll::decode(&[0; 9]).err().expect("nine bytes").to_string();
+        assert!(err.contains("length 9 is not a multiple of 8"), "{err}");
+        let too_many = vec![0; (SPARSE_LIMIT + 1) * size_of::<u64>()];
+        let err = SerializedHll::decode(&too_many).err().expect("past the limit").to_string();
+        assert!(err.contains("exceeds sparse limit 2048"), "{err}");
+        assert!(
+            matches!(SerializedHll::decode(&[0; 16]), Ok(SerializedHll::Sparse(hashes)) if hashes.len() == 2)
+        );
+    }
 }

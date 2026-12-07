@@ -115,3 +115,40 @@ where
 
     if remainder != T::ZERO && value < T::ZERO { quotient.sub_wrapping(T::ONE) } else { quotient }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+    use teseladb_columns::array::Decimal64Array;
+    use teseladb_columns::datatypes::Decimal64Type;
+
+    #[test]
+    fn floor_and_ceil_of_a_decimal_with_a_fraction_drop_the_fraction() {
+        use DataType::*;
+        assert_eq!(decimal_floor_ceil_return_type(&Null), Float64);
+        assert_eq!(decimal_floor_ceil_return_type(&Decimal32(5, 2)), Decimal32(4, 0));
+        assert_eq!(decimal_floor_ceil_return_type(&Decimal64(10, 3)), Decimal64(8, 0));
+        assert_eq!(decimal_floor_ceil_return_type(&Decimal128(38, 1)), Decimal128(38, 0));
+        assert_eq!(decimal_floor_ceil_return_type(&Decimal256(20, 4)), Decimal256(17, 0));
+        // Without a fraction the type stays.
+        for kind in [Decimal32(5, 0), Decimal64(5, -1), Decimal128(5, 0), Decimal256(5, 0), Int32] {
+            assert_eq!(decimal_floor_ceil_return_type(&kind), kind);
+        }
+    }
+
+    #[test]
+    fn a_decimal_without_a_fraction_is_left_as_it_is() -> Result<()> {
+        let array: ArrayRef =
+            Rc::new(Decimal64Array::from(vec![12, -7]).with_precision_and_scale(5, 0)?);
+        let same =
+            apply_decimal_op::<Decimal64Type, _>(&array, 5, 0, 0, "floor", floor_decimal_value)?;
+        assert!(Rc::ptr_eq(&same, &array));
+        let fraction: ArrayRef =
+            Rc::new(Decimal64Array::from(vec![125, -125]).with_precision_and_scale(5, 2)?);
+        let floored =
+            apply_decimal_op::<Decimal64Type, _>(&fraction, 4, 2, 0, "floor", floor_decimal_value)?;
+        assert_eq!(floored.as_primitive::<Decimal64Type>().values().to_vec(), vec![1, -2]);
+        Ok(())
+    }
+}

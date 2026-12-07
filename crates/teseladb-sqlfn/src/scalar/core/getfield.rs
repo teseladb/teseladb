@@ -1244,4 +1244,50 @@ mod tests {
         assert!(message.contains("Field z not found in dictionary struct"), "{message}");
         Ok(())
     }
+
+    #[test]
+    fn nested_field_accesses_of_a_column_become_one_path() {
+        let nested = get_field(vec![get_field(vec![col("s"), lit_str("a")]), lit_str("b")]);
+        let ExprSimplifyResult::Simplified(flat) = GetFieldFunc::new()
+            .simplify(vec![nested, lit_str("c")], &SimplifyContext::default())
+            .unwrap()
+        else {
+            panic!("a nested access is flattened");
+        };
+        assert_eq!(flat, get_field(vec![col("s"), lit_str("a"), lit_str("b"), lit_str("c")]));
+        // A field of the result of another function stays.
+        let upper = Expr::ScalarFunction(ScalarFunction::new_udf(
+            crate::scalar::string::upper(),
+            vec![col("t")],
+        ));
+        assert_not_simplified(vec![upper, lit_str("x")]);
+    }
+
+    #[test]
+    fn the_name_of_a_field_access_needs_a_base_and_a_field() {
+        let function = GetFieldFunc::new();
+        assert_eq!(function.schema_name(&[col("s"), lit_str("a")]).unwrap(), "s[a]");
+        let message = function.schema_name(&[col("s")]).unwrap_err().to_string();
+        assert!(message.contains("requires at least 2 arguments, got 1"), "{message}");
+    }
+
+    #[test]
+    fn a_field_of_a_required_struct_keeps_its_own_nullability() -> Result<()> {
+        let inner = Fields::from(vec![Field::new("a", DataType::Int32, false)]);
+        let name = ScalarValue::Utf8(Some("a".to_string()));
+        let field_of = |base: Field| {
+            GetFieldFunc::new()
+                .return_field_from_args(ReturnFieldArgs {
+                    arg_fields: &[Rc::new(base), Rc::new(Field::new("n", DataType::Utf8, false))],
+                    scalar_arguments: &[None, Some(&name)],
+                })
+                .map(|field| field.is_nullable())
+        };
+        assert!(!field_of(Field::new("s", DataType::Struct(inner.clone()), false))?);
+        assert!(field_of(Field::new("s", DataType::Struct(inner.clone()), true))?);
+        let dictionary =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Struct(inner)));
+        assert!(!field_of(Field::new("d", dictionary, false))?);
+        Ok(())
+    }
 }

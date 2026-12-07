@@ -1286,6 +1286,80 @@ mod tests {
         })
     }
 
+    /// `array_slice` of the list `[1, 2, 3, 4, 5]` as a list and as a large list, from `from` to `to` by `stride`.
+    fn sliced(from: i64, to: i64, stride: Option<i64>) -> Result<Vec<Vec<Option<i32>>>> {
+        let list = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(
+            (1..=5).map(Some).collect::<Vec<_>>(),
+        )]);
+        let large = teseladb_columns::compute::cast(
+            &list,
+            &DataType::new_large_list(DataType::Int32, true),
+        )?;
+        let mut results = Vec::new();
+        for input in [Rc::new(list) as ArrayRef, large] {
+            let mut args: Vec<ArrayRef> = vec![
+                input,
+                Rc::new(Int64Array::from(vec![from])),
+                Rc::new(Int64Array::from(vec![to])),
+            ];
+            if let Some(stride) = stride {
+                args.push(Rc::new(Int64Array::from(vec![stride])));
+            }
+            let result = super::array_slice_inner(&args)?;
+            let row = match result.data_type() {
+                DataType::List(_) => result.as_list::<i32>().value(0),
+                _ => result.as_list::<i64>().value(0),
+            };
+            results.push(row.as_primitive::<Int32Type>().iter().collect());
+        }
+        assert_eq!(results[0], results[1], "a list and a large list slice alike");
+        Ok(vec![results.remove(0)])
+    }
+
+    #[test]
+    fn element_and_slice_names_need_their_arguments() -> Result<()> {
+        use teseladb_sqlplan::expr::{ScalarUDFImpl, col, lit};
+        let element = super::ArrayElement::new();
+        assert_eq!(element.schema_name(&[col("a"), lit(2_i64)])?, "a[Int64(2)]");
+        let err = element.schema_name(&[col("a")]).unwrap_err().to_string();
+        assert!(err.contains("expect 2 args, got 1"), "{err}");
+        let slice = super::ArraySlice::new();
+        assert_eq!(slice.schema_name(&[col("a"), lit(1_i64), lit(2_i64)])?, "a[Int64(1):Int64(2)]");
+        let err = slice.schema_name(&[]).unwrap_err().to_string();
+        assert!(err.contains("no argument"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_element_of_a_list_of_nulls_is_null() -> Result<()> {
+        let nulls: ArrayRef = Rc::new(teseladb_columns::array::NullArray::new(3));
+        let list = ListArray::new(
+            Rc::new(Field::new_list_field(DataType::Null, true)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0, 2, 3])),
+            nulls,
+            None,
+        );
+        let result = general_array_element(&list, &Int64Array::from(vec![1, 1]))?;
+        assert_eq!(result.data_type(), &DataType::Null);
+        assert_eq!(result.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn array_slice_counts_negative_bounds_from_the_end_and_steps_by_its_stride() -> Result<()> {
+        assert_eq!(sliced(-2, 5, None)?, vec![vec![Some(4), Some(5)]]);
+        // A start before the beginning starts at the first element.
+        assert_eq!(sliced(-9, 2, None)?, vec![vec![Some(1), Some(2)]]);
+        assert_eq!(sliced(1, -2, Some(2))?, vec![vec![Some(1), Some(3)]]);
+        assert_eq!(sliced(5, 1, Some(-2))?, vec![vec![Some(5), Some(3), Some(1)]]);
+        // A stride against the direction of the bounds gives nothing.
+        assert_eq!(sliced(1, 4, Some(-1))?, vec![Vec::<Option<i32>>::new()]);
+        assert_eq!(sliced(4, 1, Some(1))?, vec![Vec::<Option<i32>>::new()]);
+        let err = sliced(1, 4, Some(0)).unwrap_err().to_string();
+        assert!(err.contains("it cannot be 0"), "{err}");
+        Ok(())
+    }
+
     #[test]
     fn test_slice_sliced_capacity() -> Result<()> {
         crate::scalar::nested::utils::tests::check_sliced_list_behavior(|input| {

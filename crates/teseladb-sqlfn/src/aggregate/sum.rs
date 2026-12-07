@@ -853,4 +853,82 @@ mod tests {
             Some(ScalarValue::Decimal128(Some(12345), 15, 2))
         );
     }
+
+    #[test]
+    fn an_inexact_sum_in_the_statistics_is_not_used() {
+        let statistics = teseladb_sqlplan::common::Statistics {
+            num_rows: Precision::Absent,
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![teseladb_sqlplan::common::ColumnStatistics {
+                sum_value: Precision::Inexact(ScalarValue::Int64(Some(10))),
+                ..Default::default()
+            }],
+        };
+        let expr: Rc<dyn crate::physical::PhysicalExpr> = Rc::new(Column::new("a", 0));
+        let exprs = vec![expr];
+        let statistics_args = StatisticsArgs {
+            statistics: &statistics,
+            return_type: &DataType::Int64,
+            is_distinct: false,
+            exprs: &exprs,
+        };
+        assert_eq!(Sum::new().value_from_stats(&statistics_args), None);
+    }
+
+    #[test]
+    fn a_sum_plus_a_number_is_rewritten_only_for_integers_and_floats() -> Result<()> {
+        use teseladb_sqlplan::expr::{col, lit};
+        let call = match sum(col("a")) {
+            Expr::AggregateFunction(call) => call,
+            other => panic!("not an aggregate: {other}"),
+        };
+        let rewrite = |op, literal: Expr| {
+            Sum::new().simplify_expr_op_literal(&call, &col("a"), op, &literal, true)
+        };
+        let int = rewrite(Operator::Plus, lit(2_i64))?.expect("an integer is rewritten");
+        assert_eq!(int.to_string(), "sum(a) + Int64(2) * CAST(count(a) AS Int64)");
+        assert!(rewrite(Operator::Plus, lit(0.5_f64))?.is_some());
+        assert_eq!(rewrite(Operator::Minus, lit(2_i64))?, None);
+        assert_eq!(rewrite(Operator::Plus, lit(ScalarValue::Null))?, None);
+        assert_eq!(rewrite(Operator::Plus, lit("2"))?, None);
+        assert_eq!(rewrite(Operator::Plus, lit(ScalarValue::Decimal128(Some(2), 5, 0)))?, None);
+        let err = rewrite(Operator::Plus, col("b")).unwrap_err().to_string();
+        assert!(err.contains("got a non literal argument"), "{err}");
+        Ok(())
+    }
+
+    fn ints(values: Vec<Option<i64>>) -> ArrayRef {
+        Rc::new(Int64Array::from(values))
+    }
+
+    #[test]
+    fn a_sliding_sum_over_nulls_alone_stays_empty() -> Result<()> {
+        let mut acc = SlidingSumAccumulator::<Int64Type>::new(DataType::Int64);
+        acc.update_batch(&[ints(vec![None, None])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(None));
+        let nulls: ArrayRef = Rc::new(teseladb_columns::array::UInt64Array::from(vec![None]));
+        acc.merge_batch(&[ints(vec![None]), nulls])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(None));
+        acc.update_batch(&[ints(vec![Some(4), Some(6)])])?;
+        acc.retract_batch(&[ints(vec![None])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(10)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_sliding_distinct_sum_takes_only_integers_and_skips_what_it_never_saw() -> Result<()> {
+        let err = SlidingDistinctSumAccumulator::try_new(&DataType::Int32).unwrap_err().to_string();
+        assert!(err.contains("only supports Int64, got Int32"), "{err}");
+        let mut acc = SlidingDistinctSumAccumulator::try_new(&DataType::Int64)?;
+        acc.update_batch(&[ints(vec![Some(3), Some(3), Some(4)])])?;
+        acc.retract_batch(&[ints(vec![Some(9)])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(7)));
+        let keys: ArrayRef = ScalarValue::new_list_nullable(
+            &[ScalarValue::Int64(None), ScalarValue::Int64(Some(5))],
+            &DataType::Int64,
+        );
+        acc.merge_batch(&[keys])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(12)));
+        Ok(())
+    }
 }

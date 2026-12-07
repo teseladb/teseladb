@@ -578,14 +578,11 @@ impl ArrayAggGroupsAccumulator {
             debug_assert_eq!(retained_entries.len(), retained_len);
             debug_assert_eq!(retained_rows.len(), retained_len);
 
-            let batch = if retained_len == batch.len() {
-                batch
-            } else {
-                // Compact mixed batches so retained rows no longer pin the
-                // original array.
-                let retained_rows = UInt32Array::from(retained_rows);
-                teseladb_columns::compute::take(batch.as_ref(), &retained_rows, None)?
-            };
+            // Compact mixed batches so retained rows no longer pin the original
+            // array. A batch has at least as many rows as entries, and some of
+            // its entries were emitted, so fewer rows than the batch's remain.
+            let retained_rows = UInt32Array::from(retained_rows);
+            let batch = teseladb_columns::compute::take(batch.as_ref(), &retained_rows, None)?;
 
             batches.push(batch);
             batch_entries.push(retained_entries);
@@ -988,10 +985,9 @@ impl GroupsAccumulator for DistinctArrayAggGroupsAccumulator {
         total_num_groups: usize,
     ) -> Result<()> {
         // With `ORDER BY x` the ordering column is passed too. It is the
-        // argument itself, so only the first column is needed.
-        let Some(input) = values.first() else {
-            return internal_err!("array_agg(DISTINCT) expects an argument");
-        };
+        // argument itself, so only the first column is needed. The signature
+        // takes one argument, so there is always a first column.
+        let input = &values[0];
         self.num_groups = self.num_groups.max(total_num_groups);
 
         let nulls = if self.ignore_nulls { input.logical_nulls() } else { None };
@@ -1145,10 +1141,7 @@ impl GroupsAccumulator for DistinctArrayAggGroupsAccumulator {
         values: &[ArrayRef],
         opt_filter: Option<&BooleanArray>,
     ) -> Result<Vec<ArrayRef>> {
-        let Some(input) = values.first() else {
-            return internal_err!("array_agg(DISTINCT) expects an argument");
-        };
-        Ok(vec![single_value_lists(input, opt_filter, self.ignore_nulls, &self.datatype)])
+        Ok(vec![single_value_lists(&values[0], opt_filter, self.ignore_nulls, &self.datatype)])
     }
 
     fn set_metrics(&mut self, metrics: Rc<dyn AggregateMetrics>) {
@@ -1506,7 +1499,8 @@ impl Accumulator for DistinctArrayAggAccumulator {
                             // it points to dead_idx instead.
                             let last_hash = row_hashes[last_idx];
                             self.map
-                                .find_mut(last_hash, |&(_, idx)| idx == last_idx && idx != DEAD)
+                                // `last_idx` is an index of `group_rows`, never `DEAD`.
+                                .find_mut(last_hash, |&(_, idx)| idx == last_idx)
                                 .ok_or_else(|| {
                                     teseladb_sqlplan::internal_error!(
                                         "DistinctArrayAggAccumulator: map is missing \
@@ -4761,6 +4755,191 @@ mod tests {
             "expected null list after retracting every row, got {result:?}"
         );
 
+        Ok(())
+    }
+
+    fn int_list(offsets: Vec<i32>, values: Vec<i32>, valid: Vec<bool>) -> ArrayRef {
+        Rc::new(ListArray::new(
+            Rc::new(Field::new_list_field(DataType::Int32, true)),
+            OffsetBuffer::new(ScalarBuffer::from(offsets)),
+            Rc::new(Int32Array::from(values)),
+            Some(NullBuffer::from(valid)),
+        ))
+    }
+
+    #[test]
+    fn a_state_whose_nulls_hold_values_merges_only_its_valid_lists() -> Result<()> {
+        // [1], null over [2], [3]: the valid lists are not contiguous.
+        let mut acc = ArrayAggAccumulator::try_new(&DataType::Int32, false)?;
+        acc.merge_batch(&[int_list(vec![0, 1, 2, 3], vec![1, 2, 3], vec![true, false, true])])?;
+        let ScalarValue::List(list) = acc.evaluate()? else { panic!("not a list") };
+        assert_eq!(list_array_to_i32_vecs(&list), vec![Some(vec![Some(1), Some(3)])]);
+        // [], null over [5], []: only empty lists are kept, and the result is null.
+        let mut acc = ArrayAggAccumulator::try_new(&DataType::Int32, false)?;
+        acc.merge_batch(&[int_list(vec![0, 0, 1, 1], vec![5], vec![true, false, true])])?;
+        let ScalarValue::List(list) = acc.evaluate()? else { panic!("not a list") };
+        assert!(list.is_null(0));
+        Ok(())
+    }
+
+    #[test]
+    fn the_state_of_an_ordered_array_agg_adds_the_orderings() -> Result<()> {
+        let input: FieldRef = Rc::new(Field::new("col", DataType::Int32, true));
+        let ordering: FieldRef = Rc::new(Field::new("o", DataType::Int64, true));
+        let return_field: FieldRef = Rc::new(Field::new(
+            "f",
+            DataType::List(Rc::new(Field::new_list_field(DataType::Int32, true))),
+            true,
+        ));
+        let fields = ArrayAgg::default().state_fields(StateFieldsArgs {
+            name: "array_agg(col)",
+            input_fields: &[input],
+            return_field,
+            ordering_fields: &[ordering],
+            is_distinct: false,
+        })?;
+        let names = fields.iter().map(|f| f.name().as_str()).collect::<Vec<_>>();
+        assert_eq!(names, vec!["array_agg(col)[array_agg]", "array_agg(col)[array_agg_orderings]"]);
+        Ok(())
+    }
+
+    fn distinct_with_order(
+        order_by: &str,
+        is_reversed: bool,
+        options: SortOptions,
+    ) -> Result<Box<dyn Accumulator>> {
+        let schema = Schema::new(vec![
+            Field::new("col", DataType::Int32, true),
+            Field::new("other", DataType::Int32, true),
+        ]);
+        let expr: Rc<dyn PhysicalExpr> = Rc::new(Column::new("col", 0));
+        let order_bys =
+            [PhysicalSortExpr::new(Rc::new(Column::new_with_schema(order_by, &schema)?), options)];
+        let expr_field = expr.return_field(&schema)?;
+        ArrayAgg::default().accumulator(AccumulatorArgs {
+            return_field: Rc::new(Field::new(
+                "f",
+                DataType::List(Rc::new(Field::new_list_field(DataType::Int32, true))),
+                true,
+            )),
+            schema: &schema,
+            expr_fields: &[expr_field],
+            ignore_nulls: false,
+            order_bys: &order_bys,
+            is_reversed,
+            name: "",
+            is_distinct: true,
+            exprs: &[expr],
+        })
+    }
+
+    #[test]
+    fn a_reversed_distinct_array_agg_sorts_the_other_way() -> Result<()> {
+        let values: ArrayRef = Rc::new(Int32Array::from(vec![2, 1, 3, 1]));
+        let ascending = SortOptions { descending: false, nulls_first: false };
+        let mut acc = distinct_with_order("col", true, ascending)?;
+        acc.update_batch(&[values])?;
+        let ScalarValue::List(list) = acc.evaluate()? else { panic!("not a list") };
+        assert_eq!(list_array_to_i32_vecs(&list), vec![Some(vec![Some(3), Some(2), Some(1)])]);
+        let err = distinct_with_order("other", false, ascending).unwrap_err().to_string();
+        assert!(err.contains("ORDER BY expressions must appear in argument list"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn ignoring_nulls_in_a_column_with_a_validity_and_no_null_keeps_every_value() -> Result<()> {
+        let values: ArrayRef = Rc::new(Int32Array::new(
+            ScalarBuffer::from(vec![4, 4, 6]),
+            Some(NullBuffer::from(vec![true, true, true])),
+        ));
+        let mut acc = DistinctArrayAggAccumulator::try_new(&DataType::Int32, None, true)?;
+        acc.update_batch(&[values])?;
+        let ScalarValue::List(list) = acc.evaluate()? else { panic!("not a list") };
+        let mut got = list_array_to_i32_vecs(&list).remove(0).expect("a list");
+        got.sort();
+        assert_eq!(got, vec![Some(4), Some(6)]);
+        Ok(())
+    }
+
+    #[test]
+    fn emitting_the_first_groups_keeps_a_batch_of_later_groups_whole() -> Result<()> {
+        let mut acc = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        acc.update_batch(&[Rc::new(Int32Array::from(vec![1, 2]))], &[0, 0], None, 1)?;
+        acc.update_batch(&[Rc::new(Int32Array::from(vec![3, 4]))], &[1, 1], None, 2)?;
+        assert_eq!(eval_i32_lists(&mut acc, EmitTo::First(1))?, vec![Some(vec![Some(1), Some(2)])]);
+        assert_eq!(acc.batches.len(), 1);
+        assert_eq!(eval_i32_lists(&mut acc, EmitTo::All)?, vec![Some(vec![Some(3), Some(4)])]);
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_groups_without_values_emit_nulls() -> Result<()> {
+        let mut acc = distinct_groups_accumulator(false);
+        let values: ArrayRef = Rc::new(Int32Array::from(vec![7]));
+        let none = BooleanArray::from(vec![false]);
+        // No value yet: the first group is emitted before any row was encoded.
+        acc.update_batch(&[Rc::clone(&values)], &[1], Some(&none), 2)?;
+        assert_eq!(eval_i32_lists(&mut acc, EmitTo::First(1))?, vec![None]);
+        // Values were encoded, then emitted: the encoder stays and the next group is null.
+        acc.update_batch(&[Rc::clone(&values)], &[0], None, 1)?;
+        assert_eq!(eval_i32_lists(&mut acc, EmitTo::All)?, vec![Some(vec![Some(7)])]);
+        acc.update_batch(&[values], &[0], Some(&none), 1)?;
+        assert_eq!(eval_i32_lists(&mut acc, EmitTo::All)?, vec![None]);
+        Ok(())
+    }
+
+    #[test]
+    fn many_distinct_values_in_and_out_of_the_window_keep_their_counts() -> Result<()> {
+        const VALUES: i32 = 20_000;
+        let all: ArrayRef = Rc::new(Int32Array::from_iter_values(0..VALUES));
+        let mut acc = DistinctArrayAggAccumulator::try_new(&DataType::Int32, None, false)?;
+        acc.update_batch(&[Rc::clone(&all)])?;
+        acc.retract_batch(&[Rc::clone(&all)])?;
+        acc.update_batch(&[Rc::clone(&all)])?;
+        acc.update_batch(&[Rc::clone(&all)])?;
+        acc.retract_batch(&[Rc::clone(&all)])?;
+        let ScalarValue::List(list) = acc.evaluate()? else { panic!("not a list") };
+        assert_eq!(list.value(0).len(), VALUES as usize);
+        // The same values in two groups are kept once.
+        let mut groups = distinct_groups_accumulator(false);
+        let half = vec![0; VALUES as usize];
+        groups.update_batch(&[Rc::clone(&all)], &half, None, 2)?;
+        groups.update_batch(&[all], &vec![1; VALUES as usize], None, 2)?;
+        assert_eq!(groups.values.as_ref().map(Rows::num_rows), Some(VALUES as usize));
+        Ok(())
+    }
+
+    #[test]
+    fn an_ordered_merge_needs_the_payload_and_the_orderings() -> Result<()> {
+        let ordering = SortOptions::default();
+        let mut acc = ArrayAggAccumulatorBuilder::new(DataType::Int32)
+            .order_by_col("col", ordering)
+            .build()?;
+        let err =
+            acc.merge_batch(&[int_list(vec![0, 1], vec![1], vec![true])]).unwrap_err().to_string();
+        assert!(err.contains("ordered array_agg expects two state arrays"), "{err}");
+        // A row null in both states adds nothing.
+        let mut source = ArrayAggAccumulatorBuilder::new(DataType::Int32)
+            .order_by_col("col", ordering)
+            .build()?;
+        source.update_batch(&[
+            Rc::new(Int32Array::from(vec![5])),
+            Rc::new(Int32Array::from(vec![5])),
+        ])?;
+        let state =
+            source.state()?.iter().map(ScalarValue::to_array).collect::<Result<Vec<_>>>()?;
+        let nulls: Vec<ArrayRef> = state
+            .iter()
+            .map(|s| teseladb_columns::array::new_null_array(s.data_type(), 1))
+            .collect();
+        let both = state
+            .iter()
+            .zip(&nulls)
+            .map(|(s, n)| teseladb_columns::compute::concat(&[n.as_ref(), s.as_ref()]))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        acc.merge_batch(&both)?;
+        let ScalarValue::List(list) = acc.evaluate()? else { panic!("not a list") };
+        assert_eq!(list_array_to_i32_vecs(&list), vec![Some(vec![Some(5)])]);
         Ok(())
     }
 }

@@ -338,3 +338,56 @@ pub(crate) mod test_utils {
         LargeListArray::new(list_field, offsets, Rc::new(values.into()), nulls)
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod argument_tests {
+    use super::*;
+    use teseladb_columns::array::{Int32Array, ListArray};
+    use teseladb_columns::datatypes::Field;
+
+    fn message<T>(result: Result<T>) -> String {
+        result.err().expect("an error").to_string()
+    }
+
+    #[test]
+    fn a_lambda_function_takes_one_list_and_then_a_lambda() {
+        let message_of = message(coerce_single_list_arg("f", &[DataType::Int32, DataType::Int32]));
+        assert!(
+            message_of.contains("f function requires 1 value arguments, got 2"),
+            "{message_of}"
+        );
+        let swapped: [ValueOrLambda<i32, i32>; 2] =
+            [ValueOrLambda::Lambda(1), ValueOrLambda::Value(2)];
+        let message_of = message(value_lambda_pair("f", &swapped));
+        assert!(message_of.contains("f expects a value followed by a lambda"), "{message_of}");
+        let not_a_list: [ValueOrLambda<FieldRef, Option<FieldRef>>; 2] = [
+            ValueOrLambda::Value(Rc::new(Field::new("v", DataType::Int32, true))),
+            ValueOrLambda::Lambda(None),
+        ];
+        let message_of = message(single_list_lambda_parameters("f", &not_a_list));
+        assert!(message_of.contains("expected list, got"), "{message_of}");
+    }
+
+    fn lists(offsets: Vec<i32>, nulls: Option<Vec<bool>>) -> ArrayRef {
+        Rc::new(ListArray::new(
+            Rc::new(Field::new_list_field(DataType::Int32, true)),
+            OffsetBuffer::new(offsets.into()),
+            Rc::new(Int32Array::from(Vec::<i32>::new())),
+            nulls.map(NullBuffer::from),
+        ))
+    }
+
+    #[test]
+    fn empty_lists_return_at_once_unless_a_row_is_null() -> Result<()> {
+        let list_type = DataType::new_list(DataType::Int32, true);
+        let empty = extract_list_values(&lists(vec![0, 0, 0], None), &list_type)?;
+        assert!(matches!(empty, ListValuesResult::EarlyReturn(ColumnarValue::Scalar(_))));
+        let with_null =
+            extract_list_values(&lists(vec![0, 0, 0], Some(vec![true, false])), &list_type)?;
+        assert!(matches!(with_null, ListValuesResult::Values(values) if values.is_empty()));
+        let to_numbers = extract_list_values(&lists(vec![0, 0], None), &DataType::Int32)?;
+        assert!(matches!(to_numbers, ListValuesResult::Values(_)));
+        Ok(())
+    }
+}
