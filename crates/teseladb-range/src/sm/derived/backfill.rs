@@ -9,16 +9,14 @@
 //! retired bytes: the leader then reads the bytes of the version's own derived writes, which its
 //! first order carries, and that order hides them before it writes its own.
 
-use std::cell::RefCell;
-
 use teseladb_embed::derived::FIRST_DEFINITION;
 use teseladb_hlc::Hlc;
 use teseladb_keys::KeyBuilder;
-use teseladb_lsm::{EntryWrite, Kind, Lsm, LsmError};
+use teseladb_lsm::{EntryWrite, Kind};
 use teseladb_multiraft::{ApplyCtx, ApplyError};
 use teseladb_types::GroupId;
 
-use super::{Derived, RETIRING, Track, below, pending_key, scan_local};
+use super::{Derived, LocalPairs, RETIRING, Track, below, pending_key};
 use crate::sm::{RangeOutput, RangeSm, local_key};
 
 /// Local keys of the indexes built over the range's documents: `00 · range · 14 · index`, with
@@ -37,7 +35,7 @@ pub(super) fn backfilled_key(range: GroupId, index: u64) -> Vec<u8> {
 }
 
 /// The local keys of the indexes built in range `range`.
-fn backfilled_interval(range: GroupId) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn backfilled_interval(range: GroupId) -> (Vec<u8>, Vec<u8>) {
     (local_key(range, BACKFILLED), local_key(range, BACKFILLED + 1))
 }
 
@@ -48,18 +46,9 @@ fn backfilled_of(key: &[u8], value: &[u8]) -> Option<(u64, u64)> {
 }
 
 impl Derived {
-    /// Reads the indexes built in range `range` into `self`; `None` once `wait` says not to go on.
-    pub(super) fn load_backfilled(
-        &mut self,
-        lsm: &RefCell<Lsm>,
-        range: GroupId,
-        wait: &mut dyn FnMut(&RefCell<Lsm>) -> bool,
-    ) -> Result<Option<()>, LsmError> {
-        let Some(pairs) = scan_local(lsm, backfilled_interval(range), wait)? else {
-            return Ok(None);
-        };
+    /// Takes the indexes built in the range from the pairs of [`backfilled_interval`].
+    pub(super) fn load_backfilled(&mut self, pairs: &LocalPairs) {
         self.backfilled = pairs.iter().filter_map(|(k, v)| backfilled_of(k, v)).collect();
-        Ok(Some(()))
     }
 }
 

@@ -4,15 +4,14 @@
 //! whose order applied retires the derived writes of the versions it replaced once the mark and
 //! the GC threshold passed it: no read asks for a mark between them any more (FR-066).
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use teseladb_hlc::Hlc;
-use teseladb_lsm::{EntryWrite, Kind, Lsm, LsmError};
+use teseladb_lsm::{EntryWrite, Kind};
 use teseladb_multiraft::{ApplyCtx, ApplyError};
 use teseladb_types::GroupId;
 
-use super::{Derived, Track, Waiting, below, pending_key, retiring_before, scan_local};
+use super::{Derived, LocalPairs, Track, Waiting, below, pending_key, retiring_before};
 use crate::sm::{RangeSm, decode_hlc, encode_hlc, local_key};
 
 /// Local key of the highest closed mark the range published with an index of levels 2 and 3:
@@ -39,19 +38,16 @@ pub(super) fn take_passed(
     passed
 }
 
+/// The local keys that hold range `range`'s closed bound.
+pub(super) fn closed_bound_interval(range: GroupId) -> (Vec<u8>, Vec<u8>) {
+    (closed_bound_key(range), local_key(range, CLOSED_BOUND + 1))
+}
+
 impl Derived {
-    /// Reads range `range`'s closed bound into `self`; `None` once `wait` says not to go on.
-    pub(super) fn load_closed_bound(
-        &mut self,
-        lsm: &RefCell<Lsm>,
-        range: GroupId,
-        wait: &mut dyn FnMut(&RefCell<Lsm>) -> bool,
-    ) -> Result<Option<()>, LsmError> {
+    /// Takes range `range`'s closed bound from the pairs of [`closed_bound_interval`].
+    pub(super) fn load_closed_bound(&mut self, range: GroupId, pairs: &LocalPairs) {
         let key = closed_bound_key(range);
-        let end = local_key(range, CLOSED_BOUND + 1);
-        let Some(pairs) = scan_local(lsm, (key.clone(), end), wait)? else { return Ok(None) };
         self.closed_bound = pairs.iter().find(|(k, _)| *k == key).and_then(|(_, v)| decode_hlc(v));
-        Ok(Some(()))
     }
 
     /// The mark of `index` with `pending` waiting and `last` as the range's last mark: just below

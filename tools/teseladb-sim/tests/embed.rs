@@ -96,6 +96,57 @@ fn the_sparse_index_keeps_the_oracles_terms_and_answers_sparse_searches_and_thei
     passes(FaultPlan::Heavy, 3);
 }
 
+/// Seed 55: a replica restarted and then waiting for a snapshot's data has its range cleared in
+/// the LSM while its state machine keeps the applied index and embedding marks of before. A node
+/// serves nothing from it until the data is here (D-067), so the oracle does not look at it and no
+/// search reads it either.
+#[test]
+fn a_replica_waiting_for_a_snapshots_data_is_not_looked_at_seed_55() {
+    passes(FaultPlan::Default, 55);
+}
+
+/// Seeds 151, 196, 278, 521 and 598: a version under the GC threshold that puts again the text
+/// of the one before it was ordered as a copy of it, but that one's successor is under the
+/// threshold too, so its order was a «no vector» and the copy stored no vectors. The leader copies
+/// only from a version whose successor is above the threshold (026 FR-066).
+#[test]
+fn a_version_under_the_gc_threshold_is_not_a_copy_of_the_one_before_it() {
+    for seed in [151, 196, 278, 521, 598] {
+        passes(FaultPlan::Default, seed);
+    }
+}
+
+/// Seed 1200: a read of the workload ran the I/O of node 0's LSM, which finished the exports of
+/// a snapshot's data node 1 waited for, and dropped their completions. The transfer waited for
+/// good, node 1 kept the snapshot parked and answered no vote, and with node 2 down no leader was
+/// elected after the heal. A read keeps what the I/O it runs completes for the node.
+#[test]
+fn the_io_a_read_runs_keeps_its_completions_for_the_node_seed_1200() {
+    passes(FaultPlan::Default, 1200);
+}
+
+/// Seeds 599 and 1323: one node lost for good to a damaged log; another one restarted and
+/// reopened only its first range. The opening of the next one read its local keys again from the
+/// first one at each attempt, and the waiting derived writes took more blocks than the cache
+/// kept: it never ended, four ranges kept one live replica, and no write was answered after the
+/// heal. An opening goes on from the block it missed (`RangeOpening`).
+/// Seed 21 of plan `heavy`: node 0 took a snapshot at entry 461 whose data reached entry 513,
+/// where entries past 461 had retired the derived writes of old versions; its mark was still that
+/// of entry 461. The replica that sent the data went down, so node 0 was no longer behind any live
+/// replica and the oracle looked at it while it replayed. A replica whose LSM holds entries past
+/// what it applied is looked at once it caught up.
+#[test]
+fn a_replica_replaying_past_a_snapshot_is_not_looked_at_seed_21_heavy() {
+    passes(FaultPlan::Heavy, 21);
+}
+
+#[test]
+fn a_restarted_node_reopens_every_range_whatever_its_local_keys_seeds_599_1323() {
+    for seed in [599, 1323] {
+        passes(FaultPlan::Default, seed);
+    }
+}
+
 #[test]
 fn with_the_inference_threads_slow_and_failing_the_graph_index_and_its_rerank_keep_the_oracle() {
     passes(FaultPlan::None, 2);

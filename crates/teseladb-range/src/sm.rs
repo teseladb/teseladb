@@ -27,7 +27,10 @@ use crate::doc_count::{self, Change, Coll, Counts};
 use crate::fence::Span;
 
 mod derived;
+mod opening;
 mod txn;
+
+pub use opening::RangeOpening;
 
 pub use derived::{
     DERIVED_VALUE, Delivered, Delivery, DerivedReadError, EmbedCatalog, IndexShape, StoredDerived,
@@ -712,22 +715,15 @@ impl RangeSm {
     /// [`RangeSm::open`] without waiting for the disk: `Ok(None)` while a local key needs a block
     /// that is not in memory; the read is queued, and once the LSM's I/O has run the caller tries
     /// again. For a range created while the core runs (007), whose embedder has no disk at hand.
+    /// A caller that tries again until the range opens keeps a [`RangeOpening`], which goes on
+    /// from the block it missed: this one reads every key again.
     pub fn try_open(
         range: GroupId,
         start: Vec<u8>,
         end: Vec<u8>,
         lsm: Rc<RefCell<Lsm>>,
     ) -> Result<Option<RangeSm>, LsmError> {
-        assert!(start.first().is_some_and(|b| *b > LOCAL) && start < end, "bounds of a data range");
-        let Some(state) = read_state(range, |k| try_read_local_raw(&lsm, k))? else {
-            return Ok(None);
-        };
-        let Some(derived) = derived::Derived::load(&lsm, range, &mut |_| false)? else {
-            return Ok(None);
-        };
-        let mut sm = RangeSm::with_state(range, start, end, lsm, state);
-        sm.derived = derived;
-        Ok(Some(sm))
+        RangeOpening::new(range, start, end, lsm).poll()
     }
 
     fn with_state(
