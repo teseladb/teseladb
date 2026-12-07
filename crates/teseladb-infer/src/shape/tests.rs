@@ -26,6 +26,7 @@ mod contrib_quantized;
 mod families;
 mod formats;
 mod generators;
+mod nn_cases;
 mod propagation;
 mod standard_tensor;
 mod tensor_bounds;
@@ -296,6 +297,8 @@ enum Slot {
     Weight(&'static str, DataType, Vec<usize>, Vec<u8>),
     /// An optional input the node leaves out.
     Missing,
+    /// A graph input without a type.
+    Untyped(&'static str),
 }
 
 /// A model of one node of the original's own domain (or the standard one), with its inputs in order (typed graph
@@ -363,6 +366,12 @@ impl OneNode {
     /// An optional input left out.
     pub(super) fn missing(mut self) -> OneNode {
         self.inputs.push(Slot::Missing);
+        self
+    }
+
+    /// An input of no type.
+    pub(super) fn untyped(mut self, name: &'static str) -> OneNode {
+        self.inputs.push(Slot::Untyped(name));
         self
     }
 
@@ -451,6 +460,11 @@ impl OneNode {
                     });
                 }
                 Slot::Missing => node_inputs.push(None),
+                Slot::Untyped(name) => {
+                    graph_inputs.push(index(&values));
+                    node_inputs.push(Some(index(&values)));
+                    values.push(Value { name: (*name).into(), ty: None });
+                }
             }
         }
         weights.extend(self.table.iter().cloned());

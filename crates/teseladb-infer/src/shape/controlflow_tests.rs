@@ -379,6 +379,114 @@ fn scan_refuses_a_negative_number_of_scan_inputs() {
     );
 }
 
+/// The graph of the first attribute of the first node of a built graph (the body or the then branch).
+fn body_mut(b: &mut Builder) -> &mut Graph {
+    match &mut b.graph.nodes[0].attributes[0].value {
+        AttrValue::Graph(g) => g,
+        other => panic!("not a graph: {other:?}"),
+    }
+}
+
+/// Output `k` of a subgraph becomes a value of the outer graph that nothing types.
+fn untyped_output(g: &mut Graph, k: usize) {
+    g.values.push(crate::model::Value { name: "u".into(), ty: None });
+    g.outputs[k] = u32::try_from(g.values.len() - 1).expect("an index");
+}
+
+/// A value of the main graph loses its type, or takes another.
+fn retype(b: &mut Builder, name: &str, t: Option<crate::model::ValueType>) {
+    let id = b.value(name);
+    b.graph.values[id as usize].ty = t;
+}
+
+/// A branch whose only output is a value of the outer graph, read as it is.
+fn reading(name: &str, source: &str) -> Graph {
+    let mut g = Builder::named(name);
+    g.output(source);
+    g.graph
+}
+
+#[test]
+fn if_refuses_a_branch_output_that_has_a_type_against_one_that_has_none() {
+    let build = |version, then_: &str, else_: &str| {
+        let mut b =
+            if_graph(version, ty(DataType::F32, &[2]), ty(DataType::F32, &[2]), &[], &[], &["y"]);
+        b.value("u");
+        b.graph.nodes[0].attributes[0].value = AttrValue::Graph(reading("then", then_));
+        b.graph.nodes[0].attributes[1].value = AttrValue::Graph(reading("else", else_));
+        b
+    };
+    let codes = "[TypeInferenceError] Mismatched type for output 0 then=1 else=0";
+    assert_eq!(refusal(build(7, "a", "u")), codes);
+    assert_eq!(refusal(build(11, "a", "u")), codes);
+    assert_eq!(
+        refusal(build(13, "a", "u")),
+        "[TypeInferenceError] Mismatched type: inferred=0 declared=1"
+    );
+    // Two branches without a type leave the output without one.
+    for version in [7, 11, 13] {
+        let g = infer_built(build(version, "u", "u")).expect("infers");
+        assert_eq!(typed(&g, "y"), None, "{version}");
+    }
+}
+
+#[test]
+fn loop_without_body_outputs_or_with_an_untyped_one() {
+    let g = infer_built(loop_graph(false, 0)).expect("a body without outputs gives no types");
+    assert_eq!(typed(&g, "scans"), None);
+    let mut b = loop_graph(false, 3);
+    untyped_output(body_mut(&mut b), 1);
+    assert_eq!(
+        refusal(b),
+        "[TypeInferenceError] Loop 'body' subgraph outputs should all be tensors or sequences or optionals, but \
+         output 0 was 0"
+    );
+    // A scan output without a shape leaves the stacked output without one.
+    let mut b = loop_graph(false, 3);
+    retype(&mut b, "x", Some(no_shape(DataType::F32)));
+    let g = infer_built(b).expect("infers");
+    assert_eq!(typed(&g, "scans"), Some((DataType::F32, None)));
+}
+
+#[test]
+fn scan_refuses_an_untyped_input_and_a_body_that_does_not_fit() {
+    for version in [8, 16] {
+        let mut b = scan_graph(version, ty(DataType::F32, &[2, 3]), ty(DataType::F32, &[2, 5, 3]));
+        retype(&mut b, "xs", None);
+        let input = if version == 8 { 2 } else { 1 };
+        assert_eq!(
+            refusal(b),
+            format!("[TypeInferenceError] Scan input {input} was not a tensor."),
+            "{version}"
+        );
+        let mut b = scan_graph(version, ty(DataType::F32, &[2, 3]), ty(DataType::F32, &[2, 5, 3]));
+        body_mut(&mut b).outputs.clear();
+        let g = infer_built(b).expect("a body without outputs gives no types");
+        assert_eq!(typed(&g, "ys"), None, "{version}");
+        let mut b = scan_graph(version, ty(DataType::F32, &[2, 3]), ty(DataType::F32, &[2, 5, 3]));
+        body_mut(&mut b).outputs.pop();
+        assert_eq!(
+            refusal(b),
+            "[TypeInferenceError] Graph attribute inferencing returned type information for 1 outputs. Expected 2",
+            "{version}"
+        );
+        let mut b = scan_graph(version, ty(DataType::F32, &[2, 3]), ty(DataType::F32, &[2, 5, 3]));
+        untyped_output(body_mut(&mut b), 1);
+        assert_eq!(
+            refusal(b),
+            "[TypeInferenceError] Scan 'body' subgraph outputs should all be tensors but output 1 was not",
+            "{version}"
+        );
+    }
+}
+
+#[test]
+fn scan_8_reads_no_batch_from_a_scanned_input_of_two_dimensions() {
+    let g = infer_built(scan_graph(8, ty(DataType::F32, &[2, 3]), ty(DataType::F32, &[2, 5])))
+        .expect("infers");
+    assert_eq!(typed(&g, "ys"), Some((DataType::F32, Some(vec![Dim::Unknown, Dim::Unknown]))));
+}
+
 #[test]
 fn scan_8_keeps_the_batch_and_the_sequence_of_its_inputs() {
     let g = infer_built(scan_graph(8, ty(DataType::F32, &[2, 3]), ty(DataType::F32, &[2, 5, 3])))

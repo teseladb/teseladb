@@ -72,21 +72,22 @@ pub struct Editor {
 /// The names the nodes of `g` and of its subgraphs read and `g` does not write, in the order they are first read.
 fn outer_reads(g: &Graph) -> Vec<String> {
     let mut defined: BTreeSet<&str> = BTreeSet::new();
-    let name = |id: u32| g.value(id).map_or("", |v| v.name.as_str());
-    defined.extend(g.inputs.iter().map(|&v| name(v)));
-    defined.extend(g.initializers.iter().map(|i| name(i.value)));
+    // A value id the graph does not hold has no name, and is neither written nor read.
+    let name = |&id: &u32| g.value(id).map(|v| v.name.as_str());
+    defined.extend(g.inputs.iter().filter_map(name));
+    defined.extend(g.initializers.iter().filter_map(|i| name(&i.value)));
     for node in &g.nodes {
-        defined.extend(node.outputs.iter().flatten().map(|&v| name(v)));
+        defined.extend(node.outputs.iter().flatten().filter_map(name));
     }
     let mut reads: Vec<String> = Vec::new();
     let mut push = |n: &str| {
-        if !n.is_empty() && !defined.contains(n) && !reads.iter().any(|r| r == n) {
+        if !defined.contains(n) && !reads.iter().any(|r| r == n) {
             reads.push(n.to_string());
         }
     };
     for node in &g.nodes {
-        for &v in node.inputs.iter().flatten() {
-            push(name(v));
+        for n in node.inputs.iter().flatten().filter_map(name) {
+            push(n);
         }
         for sub in node.subgraphs() {
             for n in outer_reads(sub) {
@@ -583,10 +584,12 @@ impl Editor {
     }
 
     fn can_update_implicit_input_names(&self, edges: &[Edge], new_name: &str) -> bool {
+        // The edges of a graph reach nodes it holds.
         edges.iter().all(|e| {
-            let Some(dst) = self.node(e.dst) else { return true };
-            e.dst_input < dst.inputs.len()
-                || can_update_implicit_input_name(dst, self.value_name(e.value), new_name)
+            self.node(e.dst).is_none_or(|dst| {
+                e.dst_input < dst.inputs.len()
+                    || can_update_implicit_input_name(dst, self.value_name(e.value), new_name)
+            })
         })
     }
 
@@ -640,8 +643,8 @@ impl Editor {
             return false;
         };
         let changing = node.outputs[output].is_none_or(|v| self.value_name(v) != name);
-        let graph_outputs = self.node_outputs_in_graph_outputs(index).len();
-        if graph_outputs > 1 || (graph_outputs == 1 && changing) {
+        // A node with two outputs of the graph has no single output in use, refused above.
+        if changing && self.node_produces_graph_output(index) {
             return false;
         }
         !changing || self.can_update_implicit_input_names(&self.output_edges(index), name)
@@ -802,7 +805,8 @@ impl Editor {
                 writer.insert(v, i);
             }
         }
-        let mut pending: BTreeMap<usize, usize> = BTreeMap::new();
+        // The writers each live node waits for, by node index.
+        let mut pending: Vec<usize> = vec![0; self.nodes.len()];
         let mut readers: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for &i in &live {
             let mut deps: BTreeSet<usize> = BTreeSet::new();
@@ -814,22 +818,20 @@ impl Editor {
                     deps.insert(w);
                 }
             }
-            pending.insert(i, deps.len());
+            pending[i] = deps.len();
             for d in deps {
                 readers.entry(d).or_default().push(i);
             }
         }
         let mut ready: BTreeSet<usize> =
-            pending.iter().filter(|&(_, &n)| n == 0).map(|(&i, _)| i).collect();
+            live.iter().copied().filter(|&i| pending[i] == 0).collect();
         let mut order = Vec::with_capacity(live.len());
         while let Some(i) = ready.pop_first() {
             order.push(i);
             for &r in readers.get(&i).map_or(&[][..], Vec::as_slice) {
-                if let Some(n) = pending.get_mut(&r) {
-                    *n -= 1;
-                    if *n == 0 {
-                        ready.insert(r);
-                    }
+                pending[r] -= 1;
+                if pending[r] == 0 {
+                    ready.insert(r);
                 }
             }
         }
@@ -981,3 +983,8 @@ pub fn weight_f64s(weight: &Weight<'_>) -> Vec<f64> {
     }
     out
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+#[path = "graph_edit_tests.rs"]
+mod tests;

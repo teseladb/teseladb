@@ -572,17 +572,19 @@ fn fold_if_node(
     let Some(tensor) = graph.constant_value(node.inputs.first().copied().flatten()) else {
         return Ok(false);
     };
-    let Some(weight) = weights.get(tensor as usize) else { return Ok(false) };
-    if weight.dims.iter().product::<usize>() != 1 || weight.data.is_empty() {
+    let weight = weights.get(tensor as usize);
+    let Some(&first) =
+        weight.filter(|w| w.dims.iter().product::<usize>() == 1).and_then(|w| w.data.first())
+    else {
         return Err(OptimizeError::new(
             "ConstantFolding",
             &format!(
                 "If node condition initializer: '{}' is expected to have a single boolean element",
-                weight.name
+                weight.map_or("", |w| w.name.as_str())
             ),
         ));
-    }
-    Ok(inline_if_subgraph(graph, index, weight.data[0] != 0))
+    };
+    Ok(inline_if_subgraph(graph, index, first != 0))
 }
 
 impl GraphTransformer for ConstantFolding<'_> {
