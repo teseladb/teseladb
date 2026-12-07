@@ -69,13 +69,22 @@ pub(crate) mod embed_layer_norm_tests;
 mod group_query_attention_flash_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod group_query_attention_helper_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod group_query_attention_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod group_query_attention_window_op_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod linear_attention_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod mrotary_embedding_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod multihead_attention_helper_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod multihead_attention_tests;

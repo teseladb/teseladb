@@ -21,7 +21,7 @@ use teseladb_infer::exec::{
     KernelContext, KernelCreateFn, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
     OpKernel, Parallel,
 };
-use teseladb_infer::tensor::{DataType, Tensor, TensorShape};
+use teseladb_infer::tensor::{DataType, Tensor, TensorError, TensorShape};
 use teseladb_infer_math::platform::{self, FloatKernel};
 
 use super::def;
@@ -62,7 +62,7 @@ fn invalid(message: impl Into<String>) -> KernelError {
 }
 
 fn shape(dims: &[usize]) -> Result<TensorShape, KernelError> {
-    TensorShape::new(dims).map_err(|e| KernelError::Tensor(e.into()))
+    Ok(TensorShape::new(dims).map_err(TensorError::from)?)
 }
 
 fn floats<'a>(t: &'a Tensor<'_>) -> Result<&'a [f32], KernelError> {
@@ -128,7 +128,8 @@ impl FlashCondition {
 
 struct GroupQueryAttention {
     base: GqaAttentionBase,
-    sliding_window_cache: bool,
+    /// The window of `sliding_window_cache=1` (its `local_window_size`, positive), `None` without a windowed cache.
+    sliding_window: Option<usize>,
     options: Options,
     kernel: FloatKernel,
 }
@@ -148,17 +149,13 @@ struct Inputs<'a> {
     head_sink: Option<&'a Tensor<'a>>,
 }
 
-/// The original's `MaybeTransposeToBNSH` without a bias: `(B, S, N · H)` laid out as `(B, N, S, H)`.
-fn transpose_to_bnsh(
-    input: &[f32],
-    (b, n, s, h): (usize, usize, usize, usize),
-) -> Result<Vec<f32>, KernelError> {
+/// The original's `MaybeTransposeToBNSH` without a bias: `(B, S, N · H)` laid out as `(B, N, S, H)`. The checks of
+/// the inputs make every input hold at least `B · S · N · H` values: the head size is the query's hidden size over
+/// its heads, rounded down, and the key and value hold exactly theirs.
+fn transpose_to_bnsh(input: &[f32], (b, n, s, h): (usize, usize, usize, usize)) -> Vec<f32> {
     let mut out = vec![0.0f32; b * n * s * h];
     if out.is_empty() {
-        return Ok(out);
-    }
-    if input.len() < out.len() {
-        return Err(invalid("GroupQueryAttention: an input holds fewer values than its shape"));
+        return out;
     }
     for (i, head) in out.chunks_mut(s * h).enumerate() {
         let (batch_index, head_index) = (i / n, i % n);
@@ -167,7 +164,7 @@ fn transpose_to_bnsh(
             row.copy_from_slice(&input[src..src + row.len()]);
         }
     }
-    Ok(out)
+    out
 }
 
 impl GroupQueryAttention {
@@ -230,12 +227,11 @@ impl GroupQueryAttention {
     }
 }
 
-/// The original's checks of the values of `seqlens_k`, before they size the products.
-fn check_seqlens_k(
-    p: &GqaParameters,
-    seqlens_k: &[i32],
-    has_past: bool,
-) -> Result<(), KernelError> {
+/// The original's checks of the values of `seqlens_k`, before they size the products. Its third one, that a decode
+/// copies no more past rows (`seqlens_k + 1 - S`) than the past buffer holds, follows here from the first: a
+/// non-windowed cache with new keys has `S` of them, and its present holds the past plus `S` rows (a dynamic cache)
+/// or no more than the past (a static one), so `seqlens_k < present` leaves at most the past's rows to copy.
+fn check_seqlens_k(p: &GqaParameters, seqlens_k: &[i32]) -> Result<(), KernelError> {
     let present = p.seqlen_present_kv_cache as i64;
     let windowed = p.is_windowed_kv_cache;
     for (b, &k) in seqlens_k.iter().enumerate().take(p.batch_size) {
@@ -248,17 +244,6 @@ fn check_seqlens_k(
                 "seqlens_k[{b}] = {k} is too small for sequence_length {}",
                 p.sequence_length
             )));
-        }
-        // The past rows a decode copies out of the past buffers; shared KV appends nothing and needs no check.
-        if !windowed && has_past && p.kv_sequence_length != 0 && !p.is_first_prompt {
-            let past_rows = i64::from(k) + 1 - p.sequence_length as i64;
-            if past_rows > p.seqlen_past_kv_cache as i64 {
-                return Err(invalid(format!(
-                    "seqlens_k[{b}] = {k} requires {past_rows} past KV rows, which exceeds the past buffer \
-                     sequence length {}.",
-                    p.seqlen_past_kv_cache
-                )));
-            }
         }
     }
     Ok(())
@@ -284,15 +269,15 @@ impl GroupQueryAttention {
         let (n, kv_n) = (self.base.num_heads, self.base.kv_num_heads);
         let query = floats(x.query)?;
         let mut laid = if p.is_packed_qkv {
-            Laid { q: transpose_to_bnsh(query, (b, n + 2 * kv_n, s, h))?, k: None, v: None }
+            Laid { q: transpose_to_bnsh(query, (b, n + 2 * kv_n, s, h)), k: None, v: None }
         } else {
             let l = p.kv_sequence_length;
             let key = x.key.map(floats).transpose()?.unwrap_or(&[]);
             let value = x.value.map(floats).transpose()?.unwrap_or(&[]);
             Laid {
-                q: transpose_to_bnsh(query, (b, n, s, h))?,
-                k: Some(transpose_to_bnsh(key, (b, kv_n, l, h))?),
-                v: Some(transpose_to_bnsh(value, (b, kv_n, l, h))?),
+                q: transpose_to_bnsh(query, (b, n, s, h)),
+                k: Some(transpose_to_bnsh(key, (b, kv_n, l, h))),
+                v: Some(transpose_to_bnsh(value, (b, kv_n, l, h))),
             }
         };
         if self.base.do_rotary {
@@ -313,10 +298,10 @@ impl GroupQueryAttention {
         let seqlens = x.seqlens_k.as_slice::<i32>()?;
         let s = p.sequence_length as i64;
         let mut ids = Vec::with_capacity(p.batch_size * p.sequence_length);
+        // The positions after each batch's past: `past + i` for the `S` new tokens, all below the total.
         for &k in seqlens.iter().take(p.batch_size) {
             let total = i64::from(k) + 1;
-            let past = total - s;
-            ids.extend((0..s).map(|i| if past + i < total { past + i } else { 1 }));
+            ids.extend(total - s..total);
         }
         Ok(ids)
     }
@@ -401,14 +386,24 @@ impl GroupQueryAttention {
             interleaved,
         )?;
         laid.q = q_rotary;
-        if p.kv_sequence_length > 0
-            && let Some(k) = &laid.k
-        {
+        // A separate key is always laid out here; shared KV (no new keys) rotates none.
+        if p.kv_sequence_length > 0 {
             rp.num_heads = kv_n;
             rp.batch_stride = kv_n * rp.head_stride;
-            let mut k_rotary = vec![0.0f32; k.len()];
-            run_rotary_embedding(kernel, &rp, k, &positions, cos, sin, &mut k_rotary, interleaved)?;
-            laid.k = Some(k_rotary);
+            for k in laid.k.iter_mut() {
+                let mut k_rotary = vec![0.0f32; k.len()];
+                run_rotary_embedding(
+                    kernel,
+                    &rp,
+                    k,
+                    &positions,
+                    cos,
+                    sin,
+                    &mut k_rotary,
+                    interleaved,
+                )?;
+                *k = k_rotary;
+            }
         }
         Ok(())
     }
@@ -427,14 +422,13 @@ impl GroupQueryAttention {
     /// the attention reads them, and the parameters of the attention.
     fn plan_window(
         &self,
+        window: usize,
         p: &mut GqaParameters,
         seqlens_k: &[i32],
         past: (&[f32], &[f32]),
         present: (&mut [f32], &mut [f32]),
-    ) -> Result<Windowed, KernelError> {
+    ) -> Windowed {
         let capacity = p.kv_cache_capacity;
-        let window = usize::try_from(self.base.local_window_size)
-            .map_err(|_| invalid("local_window_size"))?;
         let plan =
             plan_windowed_kv_cache(&seqlens_k[..p.batch_size], p.sequence_length, capacity, window);
         let kv_n = self.base.kv_num_heads;
@@ -464,7 +458,7 @@ impl GroupQueryAttention {
         p.kv_cache_capacity = plan.staged_capacity;
         p.total_sequence_length =
             plan.cache_seqlens_k.iter().copied().max().map_or(0, |k| k as usize + 1);
-        Ok(Windowed { plan, capacity, staged })
+        Windowed { plan, capacity, staged }
     }
 }
 
@@ -548,7 +542,7 @@ impl OpKernel for GroupQueryAttention {
             num_heads: base.num_heads,
             kv_num_heads: base.kv_num_heads,
             kv_cache_bit_width: usize::try_from(base.kv_cache_bit_width).unwrap_or(usize::MAX),
-            sliding_window_cache: self.sliding_window_cache,
+            sliding_window_cache: self.sliding_window.is_some(),
             local_window_size: base.local_window_size,
         };
         let gqa_inputs = GqaInputs {
@@ -566,8 +560,7 @@ impl OpKernel for GroupQueryAttention {
         check_custom_attention_inputs(x.position_ids, x.attention_bias, x.head_sink, &p)?;
         self.check_scales(ctx, p.head_size)?;
         let seqlens_k = x.seqlens_k.as_slice::<i32>()?;
-        let has_past = x.past_key.is_some() && x.past_value.is_some();
-        check_seqlens_k(&p, seqlens_k, has_past)?;
+        check_seqlens_k(&p, seqlens_k)?;
 
         let (b, s, h, kv_n) = (p.batch_size, p.sequence_length, p.head_size, base.kv_num_heads);
         let present_len = p.seqlen_present_kv_cache;
@@ -609,14 +602,15 @@ impl OpKernel for GroupQueryAttention {
             if self.options.disable_flash { 0 } else { self.options.l2_cache_size(ctx) };
         let exec = Exec { kernel: self.kernel, parallel: ctx.parallel(), l2_cache_size };
 
-        if p.is_windowed_kv_cache {
-            let Some(past) = past else {
-                return Err(invalid(
-                    "sliding_window_cache=1 requires past_key and past_value to be present.",
-                ));
-            };
-            let mut window =
-                self.plan_window(&mut p, seqlens_k, past, (&mut present_key, &mut present_value))?;
+        // A windowed cache always has its past: the checks of the inputs refuse one without it.
+        if let Some((window_size, past)) = self.sliding_window.zip(past) {
+            let mut window = self.plan_window(
+                window_size,
+                &mut p,
+                seqlens_k,
+                past,
+                (&mut present_key, &mut present_value),
+            );
             let a = AttentionInputs {
                 q: &laid.q,
                 k: laid.k.as_deref(),
@@ -702,15 +696,19 @@ pub(super) fn create_with(
     options: Options,
 ) -> Result<Box<dyn OpKernel>, KernelError> {
     let base = GqaAttentionBase::new(info, true)?;
-    let sliding_window_cache = info.attr_int_or("sliding_window_cache", 0)? == 1;
-    if sliding_window_cache && base.local_window_size <= 0 {
-        return Err(invalid(
-            "GroupQueryAttention (CPU): sliding_window_cache=1 requires local_window_size > 0.",
-        ));
-    }
+    let sliding_window = if info.attr_int_or("sliding_window_cache", 0)? == 1 {
+        let window = usize::try_from(base.local_window_size).ok().filter(|&w| w > 0);
+        Some(window.ok_or_else(|| {
+            invalid(
+                "GroupQueryAttention (CPU): sliding_window_cache=1 requires local_window_size > 0.",
+            )
+        })?)
+    } else {
+        None
+    };
     Ok(Box::new(GroupQueryAttention {
         base,
-        sliding_window_cache,
+        sliding_window,
         options,
         kernel: crate::cpu::float_kernel(info),
     }))
