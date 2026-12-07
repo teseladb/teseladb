@@ -115,7 +115,8 @@ impl<T: Q8> OpKernel for QLinearAveragePool<T> {
             let channel = dims.pop().unwrap_or(1);
             dims.insert(1, channel);
         }
-        let nchw = TensorShape::new(&dims).map_err(|e| KernelError::from(TensorError::from(e)))?;
+        let nchw =
+            TensorShape::new(&dims).map_err(TensorError::from).map_err(KernelError::Tensor)?;
         let mut pads = self.attrs.pads.clone();
         let mut output_dims = self.attrs.set_output_size(&nchw, dims[1] as i64, &mut pads)?;
         let kernel_shape = &self.attrs.kernel_shape;
@@ -131,7 +132,7 @@ impl<T: Q8> OpKernel for QLinearAveragePool<T> {
         }
         let out_dims: Vec<usize> = output_dims.iter().map(|&d| d as usize).collect();
         let out_shape =
-            TensorShape::new(&out_dims).map_err(|e| KernelError::from(TensorError::from(e)))?;
+            TensorShape::new(&out_dims).map_err(TensorError::from).map_err(KernelError::Tensor)?;
         let x = x.as_slice::<T>()?;
         let fallback_to_global = dims[2..].iter().zip(kernel_shape).all(|(&d, &k)| d as i64 == k)
             && dims.len() - 2 == spatial

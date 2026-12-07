@@ -16,7 +16,7 @@ use teseladb_infer::exec::parallel::TensorOpCost;
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
-use teseladb_infer::tensor::{DataType, Tensor, TensorShape};
+use teseladb_infer::tensor::{DataType, Tensor, TensorError, TensorShape};
 use teseladb_infer_math::gemm::{Gemm, Transpose};
 use teseladb_infer_math::platform::FloatKernel;
 
@@ -117,7 +117,8 @@ fn check_inputs(
     past_state: Option<&Tensor<'_>>,
 ) -> Result<TensorShape, KernelError> {
     let state_shape = TensorShape::new(&[batch_size, kv_num_heads, d_k, d_v])
-        .map_err(|e| KernelError::Tensor(e.into()))?;
+        .map_err(TensorError::from)
+        .map_err(KernelError::Tensor)?;
     if let Some(past) = past_state.filter(|past| *past.shape() != state_shape) {
         return Err(invalid(format!(
             "Input 'past_state' is expected to have shape {:?}, got {:?}. LinearAttention uses (batch_size, \
@@ -445,7 +446,8 @@ impl OpKernel for LinearAttention {
             state.copy_from_slice(past.as_slice::<f32>()?);
         }
         let output_shape = TensorShape::new(&[batch_size, seq_len, d.output_hidden])
-            .map_err(|e| KernelError::Tensor(e.into()))?;
+            .map_err(TensorError::from)
+            .map_err(KernelError::Tensor)?;
         let output = ctx.required_output(0, output_shape)?.as_mut_slice::<f32>()?;
         let span = d.out_heads_per_task * d_v;
         let regions: Vec<Region> = (0..tasks)

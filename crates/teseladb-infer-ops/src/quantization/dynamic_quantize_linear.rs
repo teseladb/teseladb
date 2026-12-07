@@ -8,7 +8,7 @@
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
-use teseladb_infer::tensor::{DataType, TensorShape};
+use teseladb_infer::tensor::{DataType, TensorError, TensorShape};
 use teseladb_infer_math::platform::FloatKernel;
 
 use super::common::{def, invalid};
@@ -25,7 +25,8 @@ impl OpKernel for DynamicQuantizeLinear {
         let x = ctx.required_input(0)?;
         let x_data = x.as_slice::<f32>()?;
         let (scale, zero_point) = get_quantization_parameter::<u8>(parallel, self.kernel, x_data);
-        let scalar = TensorShape::new(&[]).map_err(|e| KernelError::Tensor(e.into()))?;
+        let scalar =
+            TensorShape::new(&[]).map_err(TensorError::from).map_err(KernelError::Tensor)?;
         ctx.required_output(1, scalar)?.as_mut_slice::<f32>()?[0] = scale;
         ctx.required_output(2, scalar)?.as_mut_slice::<u8>()?[0] = zero_point;
         let y = ctx.required_output(0, *x.shape())?.as_mut_slice::<u8>()?;

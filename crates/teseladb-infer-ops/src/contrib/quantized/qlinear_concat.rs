@@ -173,7 +173,7 @@ impl OpKernel for QLinearConcat {
             initial_output_offset += input_axis_pitch;
         }
         let shape =
-            TensorShape::new(&out_dims).map_err(|e| KernelError::from(TensorError::from(e)))?;
+            TensorShape::new(&out_dims).map_err(TensorError::from).map_err(KernelError::Tensor)?;
         let y = ctx.required_output(0, shape)?;
         if y_zp.dtype() == DataType::I8 {
             for (o, &b) in y.as_mut_slice::<i8>()?.iter_mut().zip(&out) {

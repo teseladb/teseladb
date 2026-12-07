@@ -26,7 +26,7 @@ use teseladb_infer::exec::{
 };
 
 use teseladb_infer::exec::parallel::{TensorOpCost, try_parallel_for};
-use teseladb_infer::tensor::{DataType, Tensor, TensorShape};
+use teseladb_infer::tensor::{DataType, Tensor, TensorError, TensorShape};
 use teseladb_infer_math::func::{self, FlashAttention};
 use teseladb_infer_math::parallel::CallingThread;
 use teseladb_infer_math::platform::{self, FloatKernel};
@@ -105,7 +105,7 @@ fn invalid(message: impl Into<String>) -> KernelError {
 }
 
 fn shape(dims: &[usize]) -> Result<TensorShape, KernelError> {
-    TensorShape::new(dims).map_err(|e| KernelError::Tensor(e.into()))
+    TensorShape::new(dims).map_err(TensorError::from).map_err(KernelError::Tensor)
 }
 
 /// The original's `Transpose_BSNH_to_BNSH` (`attention_utils.cc:24-32`), its `SingleAxisTranspose` of axis 2 to

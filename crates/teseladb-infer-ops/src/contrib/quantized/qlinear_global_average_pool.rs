@@ -86,8 +86,9 @@ impl<T: Q8> OpKernel for QLinearGlobalAveragePool<T> {
             output_zero_point: first::<T>(ctx.required_input(4)?)?.to_i32(),
         };
         let x = x.as_slice::<T>()?;
-        let shape =
-            TensorShape::new(&output_dims).map_err(|e| KernelError::from(TensorError::from(e)))?;
+        let shape = TensorShape::new(&output_dims)
+            .map_err(TensorError::from)
+            .map_err(KernelError::Tensor)?;
         let y = ctx.required_output(0, shape)?.as_mut_slice::<T>()?;
         compute_qlinear_global_avg_pool(
             self.kernel,

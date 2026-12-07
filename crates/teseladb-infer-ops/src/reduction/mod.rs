@@ -217,7 +217,7 @@ fn split_of(
 
 /// The shape of `dims`.
 fn shape_of(dims: &[usize]) -> Result<TensorShape, KernelError> {
-    TensorShape::new(dims).map_err(|e| KernelError::from(TensorError::from(e)))
+    TensorShape::new(dims).map_err(TensorError::from).map_err(KernelError::Tensor)
 }
 
 /// The original's `HandleNegativeAxis`, refusing an axis outside `[-rank, rank)`.

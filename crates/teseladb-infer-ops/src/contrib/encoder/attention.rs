@@ -10,7 +10,7 @@ use teseladb_infer::exec::{
     KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
     OpKernel,
 };
-use teseladb_infer::tensor::{DataType, Tensor, TensorShape};
+use teseladb_infer::tensor::{DataType, Tensor, TensorError, TensorShape};
 use teseladb_infer_math::gemm::{Gemm, PackedB, PackedGemm, Transpose};
 use teseladb_infer_math::platform::FloatKernel;
 use teseladb_names::ONNX_DOMAIN_CONTRIB;
@@ -368,10 +368,13 @@ pub(crate) fn attend(
     };
     apply_attention(base, kernel, ctx.parallel(), &inputs, outputs)?;
     let output_shape = TensorShape::new(&[b, s, params.v_hidden_size])
-        .map_err(|e| KernelError::Tensor(e.into()))?;
+        .map_err(TensorError::from)
+        .map_err(KernelError::Tensor)?;
     ctx.required_output(0, output_shape)?.as_mut_slice::<f32>()?.copy_from_slice(&output);
     if wants_present {
-        let shape = TensorShape::new(&present_dims).map_err(|e| KernelError::Tensor(e.into()))?;
+        let shape = TensorShape::new(&present_dims)
+            .map_err(TensorError::from)
+            .map_err(KernelError::Tensor)?;
         if let Some(out) = ctx.output(PRESENT, shape)? {
             out.as_mut_slice::<f32>()?.copy_from_slice(&present);
         }

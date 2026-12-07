@@ -14,7 +14,7 @@
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
-use teseladb_infer::tensor::{DataType, Element, Tensor, TensorShape};
+use teseladb_infer::tensor::{DataType, Element, Tensor, TensorError, TensorShape};
 use teseladb_infer_math::gemm::{
     Gemm as Product, PackedB, PackedGemm, Transpose, gemm_batch, packed_gemm_batch,
 };
@@ -164,7 +164,8 @@ impl Gemm {
         let c_shape = c.map_or(&scalar, |c| c.shape());
         let helper = GemmHelper::new(a.shape(), self.trans_a, b_shape, self.trans_b, c_shape)?;
         let (m, n, k) = (helper.m, helper.n, helper.k);
-        let shape = TensorShape::new(&[m, n]).map_err(|e| KernelError::Tensor(e.into()))?;
+        let shape =
+            TensorShape::new(&[m, n]).map_err(TensorError::from).map_err(KernelError::Tensor)?;
         let y = ctx.required_output(0, shape)?.as_mut_slice::<F>()?;
         if m == 0 || n == 0 {
             return Ok((None, y));

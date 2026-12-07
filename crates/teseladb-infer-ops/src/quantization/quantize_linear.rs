@@ -13,7 +13,7 @@
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
-use teseladb_infer::tensor::{DataType, Element, ShapeError, Tensor, TensorShape};
+use teseladb_infer::tensor::{DataType, Element, ShapeError, Tensor, TensorError, TensorShape};
 use teseladb_infer_math::platform::FloatKernel;
 use teseladb_infer_math::quant::{QuantError, QuantInt};
 
@@ -62,7 +62,8 @@ fn prepare_for_qdq(
     axis: i64,
     quant_block_size: i64,
 ) -> Result<Layout, KernelError> {
-    let size = |r: Result<usize, ShapeError>| r.map_err(|e| KernelError::Tensor(e.into()));
+    let size =
+        |r: Result<usize, ShapeError>| r.map_err(TensorError::from).map_err(KernelError::Tensor);
     if is_scalar_or_1_element_vector(scale) {
         enforce(
             zero_point.is_none_or(is_scalar_or_1_element_vector),

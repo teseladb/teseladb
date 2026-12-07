@@ -23,7 +23,7 @@
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
-use teseladb_infer::tensor::{DataType, TensorShape};
+use teseladb_infer::tensor::{DataType, TensorError, TensorShape};
 
 use super::{Float, Range, def_with, for_each_row, handle_negative_axis};
 
@@ -297,7 +297,8 @@ impl LayerNorm {
             .enumerate()
             .map(|(i, &d)| if i < axis { d } else { 1 })
             .collect();
-        let stat_shape = TensorShape::new(&stat_dims).map_err(|e| KernelError::Tensor(e.into()))?;
+        let stat_shape =
+            TensorShape::new(&stat_dims).map_err(TensorError::from).map_err(KernelError::Tensor)?;
         let rows = Rows {
             x: x.as_slice::<T>()?,
             scale: scale.as_slice::<T>()?,

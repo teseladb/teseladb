@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel, Parallel,
 };
-use teseladb_infer::tensor::{DataType, TensorShape};
+use teseladb_infer::tensor::{DataType, TensorError, TensorShape};
 use teseladb_infer_math::platform::FloatKernel;
 
 use super::einsum_auxiliary_ops::{Operand, Value, diagonal, is_transpose_required, transpose};
@@ -452,7 +452,8 @@ impl Einsum {
             .collect::<Result<Vec<_>, KernelError>>()?;
         let parallel = ctx.parallel();
         let (dims, output) = einsum(&self.equation, &inputs, parallel, self.kernel)?;
-        let shape = TensorShape::new(&dims).map_err(|e| KernelError::Tensor(e.into()))?;
+        let shape =
+            TensorShape::new(&dims).map_err(TensorError::from).map_err(KernelError::Tensor)?;
         let y = ctx.required_output(0, shape)?.as_mut_slice::<V>()?;
         y.copy_from_slice(&output);
         Ok(())
