@@ -873,6 +873,149 @@ fn node_group_refuses_a_quantized_output_that_is_a_graph_output() {
     assert!(NodeUnit::group(&editor, &group).is_err());
 }
 
+/// The name of a value of a unit and of its scale.
+type IoName = (String, Option<String>);
+
+/// The value names of the inputs or outputs of a unit and of their scales.
+fn unit_io_names(editor: &Editor, io: &[super::node_unit::NodeUnitIoDef]) -> Vec<IoName> {
+    let name = |v: u32| editor.value(v).expect("a value").name.clone();
+    io.iter()
+        .map(|d| {
+            (d.value.map(name).unwrap_or_default(), d.quant_param.as_ref().map(|q| name(q.scale)))
+        })
+        .collect()
+}
+
+fn io(value: &str, scale: Option<&str>) -> IoName {
+    (value.to_string(), scale.map(str::to_string))
+}
+
+/// A unit of a QLinear operator alone carries the scales of its inputs and output: one input for a unary operator,
+/// two and the plain bias for a binary one, one per group of three for the variadic one.
+#[test]
+fn node_unit_of_a_single_qlinear_node() {
+    let cases: [(&str, &[&str], Vec<IoName>); 4] = [
+        ("QLinearSigmoid", &["x", "xs", "xz", "ys", "yz"], vec![io("x", Some("xs"))]),
+        (
+            "QLinearConv",
+            &["x", "xs", "xz", "w", "ws", "wz", "ys", "yz", "b"],
+            vec![io("x", Some("xs")), io("w", Some("ws")), io("b", None)],
+        ),
+        (
+            "QLinearMatMul",
+            &["x", "xs", "xz", "w", "ws", "wz", "ys", "yz"],
+            vec![io("x", Some("xs")), io("w", Some("ws"))],
+        ),
+        (
+            "QLinearConcat",
+            &["ys", "yz", "x", "xs", "xz", "w", "ws", "wz"],
+            vec![io("x", Some("xs")), io("w", Some("ws"))],
+        ),
+    ];
+    for (op, inputs, expected) in cases {
+        let mut b = Builder::named("qlinear");
+        b.node("n", op, inputs, &["y"]);
+        b.output("y");
+        let editor = Editor::new(b.graph);
+        let unit = NodeUnit::single(&editor, 0);
+        assert_eq!(unit_io_names(&editor, unit.inputs()), expected, "{op}");
+        assert_eq!(unit_io_names(&editor, unit.outputs()), vec![io("y", Some("ys"))], "{op}");
+    }
+}
+
+/// A Q node of a scale of the given shape and value, with or without its scale input.
+fn q_with_scale(dims: &[usize], scale: f32, with_scale: bool) -> (Editor, Vec<Weight<'static>>) {
+    let mut b = Builder::named("q");
+    b.input("x", ty(DataType::F32, &[4]));
+    let values = vec![scale; dims.iter().product()];
+    b.f32_weight("scale", dims, &values);
+    let inputs: &[&str] = if with_scale { &["x", "scale"] } else { &["x"] };
+    b.node("q", "QuantizeLinear", inputs, &["y"]);
+    b.output("y");
+    (Editor::new(b.graph), b.weights)
+}
+
+#[test]
+fn only_a_positive_constant_scalar_scale_is_one() {
+    use super::node_unit::is_q_or_dq_scale_positive_constant_scalar as positive;
+    let (g, w) = q_with_scale(&[], 0.5, true);
+    assert!(positive(&g, &w, 0));
+    for (dims, scale, with_scale) in
+        [(&[][..], -0.5, true), (&[2][..], 0.5, true), (&[][..], 0.5, false)]
+    {
+        let (g, w) = q_with_scale(dims, scale, with_scale);
+        assert!(!positive(&g, &w, 0), "{dims:?} {scale} {with_scale}");
+    }
+}
+
+/// DQ -> Relu -> Clip -> Q, with the edits `edit` makes to the builder before the graph is made.
+fn qdq_relu_clip(edit: impl Fn(&mut Builder)) -> Editor {
+    let mut b = Builder::named("qdq_clip");
+    b.input("x", ty(DataType::U8, &[4]));
+    b.f32_weight("scale", &[], &[0.5]);
+    b.u8_weight("zp", 128);
+    b.node("dq", "DequantizeLinear", &["x", "scale", "zp"], &["dq_out"]);
+    b.node("relu", "Relu", &["dq_out"], &["relu_out"]);
+    b.node("clip", "Clip", &["relu_out"], &["clip_out"]);
+    b.node("q", "QuantizeLinear", &["clip_out", "scale", "zp"], &["y"]);
+    b.output("y");
+    edit(&mut b);
+    Editor::new(b.graph)
+}
+
+/// A group with a redundant Clip needs the target read by the Clip alone, the Clip read by the one Q node alone and
+/// neither a graph output.
+#[test]
+fn node_group_with_a_redundant_clip() {
+    let group = |q_nodes: Vec<usize>, clip: usize| NodeGroup {
+        dq_nodes: vec![0],
+        q_nodes,
+        target: 1,
+        redundant_clip: Some(clip),
+    };
+    let editor = qdq_relu_clip(|_| {});
+    let unit = NodeUnit::group(&editor, &group(vec![3], 2)).expect("a group");
+    assert_eq!(unit_io_names(&editor, unit.outputs()), vec![io("y", Some("scale"))]);
+    assert!(NodeUnit::group(&editor, &group(vec![], 2)).is_err(), "no Q node");
+    assert!(
+        NodeUnit::group(&editor, &group(vec![3], 3)).is_err(),
+        "the target is not read by the Clip"
+    );
+    let refused = [
+        qdq_relu_clip(|b| {
+            b.node("other", "Neg", &["relu_out"], &["z"]);
+            b.output("z");
+        }),
+        qdq_relu_clip(|b| b.output("clip_out")),
+        qdq_relu_clip(|b| {
+            b.node("other", "Neg", &["clip_out"], &["z"]);
+            b.output("z");
+        }),
+    ];
+    for (k, editor) in refused.iter().enumerate() {
+        assert!(NodeUnit::group(editor, &group(vec![3], 2)).is_err(), "case {k}");
+    }
+}
+
+#[test]
+fn node_group_of_a_dq_read_by_another_node_or_an_output_read_by_two_q_nodes() {
+    let b = qdq_relu(128, false);
+    let editor = Editor::new(b.graph);
+    let group = NodeGroup { dq_nodes: vec![0], q_nodes: vec![], target: 2, redundant_clip: None };
+    assert!(NodeUnit::group(&editor, &group).is_err());
+    // A group without the DQ node keeps the plain input that the DQ node writes.
+    let group = NodeGroup { dq_nodes: vec![], q_nodes: vec![2], target: 1, redundant_clip: None };
+    let unit = NodeUnit::group(&editor, &group).expect("a group");
+    assert_eq!(unit_io_names(&editor, unit.inputs()), vec![io("dq_out", None)]);
+    let mut b = qdq_relu(128, false);
+    b.node("q2", "QuantizeLinear", &["relu_out", "scale", "q_zp"], &["y2"]);
+    b.output("y2");
+    let editor = Editor::new(b.graph);
+    let group =
+        NodeGroup { dq_nodes: vec![0], q_nodes: vec![2, 3], target: 1, redundant_clip: None };
+    assert!(NodeUnit::group(&editor, &group).is_ok());
+}
+
 /// Selects DQ -> Relu -> Q around a Relu.
 struct DqReluQ;
 
