@@ -1214,6 +1214,8 @@ fn a_scan_outside_the_core_goes_to_it_when_it_cannot_be_served_there() {
     let before = early();
     assert!(scan_outside(&n, span, 10, ReadConcern::Local).is_none());
     assert!(early() > before, "counted with its own reason");
+    let view = n.host.views().get(G).expect("the view");
+    assert_eq!(view.statement_marks(|| n.now), None, "nor does it give a statement its marks");
     n.settle();
     // A span past the range, a linearizable read and no limit go to the core.
     assert!(scan_outside(&n, (b"\x01a", b"\x02"), 10, ReadConcern::Local).is_none());

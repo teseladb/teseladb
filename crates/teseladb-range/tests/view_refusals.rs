@@ -12,8 +12,9 @@ use teseladb_keys::zone::Zones;
 use teseladb_lsm::ViewCache;
 use teseladb_range::host::TxnOp;
 use teseladb_range::intents::TxnStatus;
+use teseladb_range::push::Piece;
 use teseladb_range::read::ReadConcern;
-use teseladb_range::view::{FastRead, Part, RangeView};
+use teseladb_range::view::{FastRead, FastWrite, MATCH_BATCH, Newest, NoChange, Part, RangeView};
 use teseladb_types::Nanos;
 use txn_node::*;
 
@@ -106,12 +107,108 @@ fn an_intent_sends_every_scan_that_meets_it_to_the_core() {
     let view = n.host.views().get(G).expect("the view of a range this node leads");
     let at = view.applied_mark();
     assert_eq!(served(&view, (A, END), at, n.now), [false; 6]);
+    // From the intent's key on, the bounds and the visible documents meet it first.
+    assert_eq!(served(&view, (B, END), at, n.now), [false; 6]);
     // Before the intent's key the same view serves them all but the bounds, which the test's values lack.
     let below = served(&view, (A, B), at, n.now);
     assert_eq!(below[..4], [true; 4], "{below:?}");
     let mut cache = ViewCache::default();
     let read = view.read(&mut cache, B, n.wall(), || n.now, ReadConcern::Local);
     assert!(matches!(read, FastRead::Core), "{read:?}");
+    let keys = vec![B.to_vec()];
+    let w = NoChange {
+        mutation: &Set(B.to_vec(), b"x".to_vec()),
+        keys: &keys,
+        dedup: None,
+        wc: MAJORITY,
+        deadline: None,
+        absent_only: false,
+    };
+    let answer = view.no_change(&mut cache, &w, n.wall(), || n.now);
+    assert!(matches!(answer, FastWrite::Core), "{answer:?}");
+}
+
+/// FR-013: below the GC threshold the versions a read needs may be gone: every read of a view whose threshold is above
+/// its mark goes to the core.
+#[test]
+fn a_view_below_its_gc_threshold_serves_no_read() {
+    let mut n = Node::new();
+    n.write(A, b"v1");
+    let applied = n.host.views().get(G).expect("the view").applied_mark();
+    let threshold = Hlc { physical: applied.physical + 3_600_000, logical: 0 };
+    let cmd = teseladb_range::command::Command::SetGcThreshold { ts: threshold };
+    let now = n.now;
+    n.core.propose(G, &cmd.encode(), now).expect("proposed");
+    n.settle();
+    // The host hands the threshold on as it follows the state machines; a later write publishes a view with it.
+    assert!(n.host.follow_state(&n.core), "a threshold to hand on");
+    n.write(B, b"v2");
+    let view = n.host.views().get(G).expect("the view of a range this node leads");
+    let at = view.applied_mark();
+    assert!(at < threshold, "{at:?} below {threshold:?}");
+    assert_eq!(view.statement_marks(|| n.now).map(|(floor, _)| floor), Some(threshold));
+    assert_eq!(served(&view, (A, END), at, n.now), [false; 6]);
+    let mut cache = ViewCache::default();
+    let part = Part { docs: 10, backward: false, blocks: 64 };
+    let scan = view.scan(&mut cache, (A, END), part, || n.now, ReadConcern::Local, |_| false);
+    assert!(scan.is_none(), "the view's own mark is below the threshold");
+    let read = view.read(&mut cache, A, n.wall(), || n.now, ReadConcern::Local);
+    assert!(matches!(read, FastRead::Core), "the clock's mark is below the threshold: {read:?}");
+}
+
+/// 010 FR-028: a scan of pieces hands its filter the documents a batch at a time: more documents than a batch come
+/// whole, in key order, and the scan stops at the documents it was to examine.
+#[test]
+fn a_scan_of_pieces_hands_its_filter_batches_and_stops_at_its_documents() {
+    let mut n = Node::new();
+    let docs = MATCH_BATCH + 6;
+    let keys: Vec<Vec<u8>> = (0..docs).map(|k| format!("\x01k{k:03}").into_bytes()).collect();
+    for k in &keys {
+        n.write(k, b"v");
+    }
+    let view = n.host.views().get(G).expect("the view of a range this node leads");
+    let mut cache = ViewCache::default();
+    let keep = (every, &any_block as &dyn Fn(&dyn Zones) -> bool);
+    let rows = |p: &teseladb_range::view::Pieces| -> Vec<Vec<u8>> {
+        p.pieces
+            .iter()
+            .map(|p| match p {
+                Piece::Row((k, _)) => k.clone(),
+                other => panic!("no columns in memory: {other:?}"),
+            })
+            .collect()
+    };
+    let at = view.applied_mark();
+    let local = ReadConcern::Local;
+    let all = view
+        .scan_pieces_at(
+            &mut cache,
+            (A, END),
+            (docs + 10, 64),
+            at,
+            || n.now,
+            local,
+            |_| false,
+            keep,
+            no_columns(),
+        )
+        .expect("served outside");
+    assert_eq!((rows(&all), all.examined, all.next), (keys.clone(), docs, None));
+    let part = view
+        .scan_pieces_at(
+            &mut cache,
+            (A, END),
+            (docs - 1, 64),
+            at,
+            || n.now,
+            local,
+            |_| false,
+            keep,
+            no_columns(),
+        )
+        .expect("served outside");
+    assert_eq!(rows(&part), keys[..docs - 1].to_vec());
+    assert_eq!(part.next, Some([keys[docs - 2].as_slice(), &[0]].concat()));
 }
 
 /// A span the range does not hold, a mark past the closed one and an expired view go to the core; so do a point
@@ -133,6 +230,8 @@ fn a_read_the_view_cannot_serve_goes_to_the_core() {
     // Spans that end before they start, or past the range.
     assert_eq!(served(&view, (B, A), at, n.now), [false; 6]);
     assert_eq!(served(&view, (A, b"\x04"), at, n.now), [false; 6]);
+    assert_eq!(served(&view, (b"\x00", A), at, n.now), [false; 6]);
+    assert!(matches!(view.newest(&mut ViewCache::default(), &[b"\x00".to_vec()]), Newest::No));
     let mut cache = ViewCache::default();
     let part = Part { docs: 10, backward: false, blocks: 64 };
     let empty = view.scan_at_pausing(

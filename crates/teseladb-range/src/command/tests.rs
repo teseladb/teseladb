@@ -223,6 +223,38 @@ fn an_order_before_the_one_of_an_earlier_version_applies_and_the_mark_waits() {
     assert_eq!(r.sm.embed_mark(INDEX), ts(21));
 }
 
+/// Each failure of a read of derived writes says what failed, for the node's log.
+#[test]
+fn a_failed_read_of_derived_writes_says_what_failed() {
+    use crate::sm::DerivedReadError;
+    let lsm =
+        DerivedReadError::Lsm(teseladb_lsm::LsmError::Corrupt { file: 3, offset: 4 }).to_string();
+    assert!(lsm.starts_with("reading derived writes: "), "{lsm}");
+    let stored = DerivedReadError::Stored(vec![1, 0xab]).to_string();
+    assert_eq!(stored, "a derived write that no order writes: [1, ab]");
+    assert_eq!(DerivedReadError::Unavailable.to_string(), "a block of derived writes did not come");
+}
+
+/// A host that reads the vectors back from the derived space takes none from the range: setting it drops the
+/// deliveries queued, and no order queues one after; the stored passages hold them.
+#[test]
+fn a_range_whose_host_reads_back_queues_no_delivery() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.write(b"\x01c", ts(11));
+    r.derived(ts(20), &vectors(b"\x01b", ts(10), &[0], true));
+    r.sm.set_reads_back(false);
+    r.sm.set_reads_back(true);
+    assert_eq!(r.sm.take_derived().unwrap(), vec![], "the queued delivery is dropped");
+    assert_eq!(
+        r.derived(ts(21), &vectors(b"\x01c", ts(11), &[0], true)),
+        RangeOutput::Applied { ts: ts(21) }
+    );
+    assert_eq!(r.sm.take_derived().unwrap(), vec![], "none queued");
+    let read = r.sm.stored_passages_reading(INDEX, b"\x01c", ts(11), &mut r.disk).unwrap();
+    assert_eq!(read, Some(vec![passage(0)]));
+}
+
 #[test]
 fn the_chunks_of_a_version_deliver_nothing_until_the_last() {
     let mut r = Replica::new();

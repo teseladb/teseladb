@@ -163,6 +163,8 @@ fn a_first_build_of_the_first_definition_keeps_the_derived_writes_already_applie
     assert_eq!(r.apply(ts(20), &build), RangeOutput::Applied { ts: ts(20) });
     let retired = r.sm.derived_bytes_before_reading(INDEX, b"\x01b", ts(5), &mut r.disk).unwrap();
     assert_eq!(retired, 0, "a waiting version of the first definition retires nothing of its own");
+    // In memory, as the leader asks before it reads a block: the same.
+    assert_eq!(r.sm.derived_bytes_before(INDEX, b"\x01b", ts(5)).unwrap(), Some(0));
 }
 
 /// A definition change builds again: the versions with derived writes of the earlier definition

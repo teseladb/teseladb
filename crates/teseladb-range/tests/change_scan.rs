@@ -55,6 +55,8 @@ fn a_history_larger_than_the_cache_is_read_to_the_end() {
     let zero = Hlc { physical: 0, logical: 0 };
     let far = Hlc { physical: u64::MAX, logical: 0 };
     let mut scan = ChangeScan::new(&lsm, (&[1u8], &[2u8]), (zero, far));
+    let shown = format!("{scan:?}");
+    assert!(shown.starts_with("ChangeScan { rows: 0, to: "), "{shown}");
     let mut rounds = 0;
     let got = loop {
         match scan.step(&lsm) {

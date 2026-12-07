@@ -214,3 +214,51 @@ impl PurgeScan {
         Some(Ok(std::mem::take(&mut self.keys)))
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    fn key(lsid: u128, txn_number: i64) -> DedupKey {
+        DedupKey { lsid, txn_number, stmt_id: 0 }
+    }
+
+    /// FR-011: a leader remembers a bounded number of sessions; a new one past them starts the map again, and the
+    /// sessions it forgot read the LSM again.
+    #[test]
+    fn a_session_past_the_remembered_ones_starts_the_map_again() {
+        let mut newest = NewestTxns::default();
+        for lsid in 0..REMEMBERED_SESSIONS as u128 {
+            newest.note(&key(lsid, 1));
+        }
+        assert!(newest.is_new(&key(0, 2)));
+        newest.note(&key(0, 5));
+        assert!(
+            !newest.is_new(&key(0, 5)) && newest.is_new(&key(0, 6)),
+            "a session it remembers moves on"
+        );
+        newest.note(&key(u128::MAX, 1));
+        assert!(!newest.is_new(&key(0, 6)), "forgotten: it reads the LSM again");
+        assert!(newest.is_new(&key(u128::MAX, 2)));
+    }
+
+    /// A statement of the greatest `txnNumber` has none above it to search for.
+    #[test]
+    fn the_greatest_txn_number_has_nothing_above_it() {
+        let mut disk = teseladb_raftlog::MemDisk::new();
+        let cfg = teseladb_lsm::LsmConfig {
+            dir: "core-00/lsm".into(),
+            ..teseladb_lsm::LsmConfig::default()
+        };
+        let lsm = RefCell::new(Lsm::recover(&cfg, &mut disk).unwrap().0);
+        let before = searches();
+        assert_eq!(superseded(&lsm, GroupId(7), key(1, i64::MAX)), Some(Ok(None)));
+        assert_eq!(searches(), before, "no search");
+        assert_eq!(
+            superseded(&lsm, GroupId(7), key(u128::MAX, 1)),
+            Some(Ok(None)),
+            "the last session"
+        );
+    }
+}

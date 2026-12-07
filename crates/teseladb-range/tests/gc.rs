@@ -285,6 +285,12 @@ fn a_new_retention_raises_the_threshold_at_once() {
         "the threshold {raised:?} follows the new window at {}",
         c.wall()
     );
+    // The same retention again changes nothing: the next round stays where it was.
+    for n in c.nodes.values_mut() {
+        n.host.set_gc_ttl_ms(ttl);
+    }
+    c.ticks_following(1);
+    assert_eq!(gc_threshold(&c, l), raised);
 }
 
 /// The load a leader measures (007 FR-006) is the leader's own: a follower serves none, and a

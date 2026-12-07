@@ -1129,10 +1129,9 @@ impl RangeSm {
     /// Keeps the change of counted write `index` for the recounts.
     fn remember(&mut self, index: u64, delta: Vec<(Coll, Change)>) {
         self.recent.push_back((index, delta));
-        while self.recent.len() > RECENT_WRITES {
-            if let Some((i, _)) = self.recent.pop_front() {
-                self.recent_from = i;
-            }
+        let excess = self.recent.len().saturating_sub(RECENT_WRITES);
+        if let Some((i, _)) = self.recent.drain(..excess).next_back() {
+            self.recent_from = i;
         }
     }
 

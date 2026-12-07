@@ -597,6 +597,68 @@ fn sized_writes_and_a_sized_recount_keep_the_bytes_of_each_collection_exact() {
     assert_eq!(r.sm.counts().sizes.get(&coll), Some(&(200, 40)));
 }
 
+/// 007 FR-039: a leader's count is taken only when the replica can add every counted write since it. A count at an
+/// entry before the bytes were left estimated, one at an entry the replica no longer remembers the writes after, and
+/// an entry the LSM already held when the range opened all leave the counts as they are; a collection the count
+/// finds empty keeps no bytes.
+#[test]
+fn a_leaders_count_the_replica_cannot_complete_leaves_the_counts_estimated() {
+    let mut r = Replica::new();
+    let (coll, gone) = ((0x6100_0000, 4), (0x6100_0000, 5));
+    let sized = |n, bytes, keys| Command::Write {
+        puts: vec![],
+        deletes: vec![],
+        dedup: None,
+        live_delta: 0,
+        docs: Some(vec![(coll, Change::sized(n, bytes, keys))]),
+    };
+    r.apply(1, ts(10), &sized(2, 200, 40)).unwrap();
+    r.apply(2, ts(20), &counted(&doc_key(4, b"z"), 1)).unwrap();
+    assert!(!r.sm.counts().sized());
+    let adjust =
+        |base, sizes| Command::AdjustCounts { base, counts: vec![(coll, 3), (gone, 0)], sizes };
+    // Counted at entry 1, before the write that left the bytes estimated.
+    r.apply(3, ts(30), &adjust(1, Some(vec![(coll, (300, 60)), (gone, (5, 5))]))).unwrap();
+    assert!(!r.sm.counts().sized(), "the bytes stay estimated");
+    // Counted at entry 3: taken; the empty collection keeps no bytes.
+    r.apply(4, ts(40), &adjust(3, Some(vec![(coll, (300, 60)), (gone, (5, 5))]))).unwrap();
+    assert!(r.sm.counts().sized());
+    assert_eq!(r.sm.counts().sizes.get(&gone), None);
+    assert_eq!(r.sm.counts().sizes.get(&coll), Some(&(300, 60)));
+    // After a restart, an entry at or below the mark the LSM held changes nothing.
+    let mut r = r.restart();
+    r.apply(4, ts(40), &adjust(3, Some(vec![(coll, (1, 1))]))).unwrap();
+    assert_eq!(r.sm.counts().sizes.get(&coll), Some(&(300, 60)), "the bytes as they were");
+}
+
+/// 007 FR-039: a replica remembers a bounded number of counted writes; a leader's count from before the oldest one it
+/// remembers is not taken.
+#[test]
+fn a_count_older_than_the_writes_a_replica_remembers_is_not_taken() {
+    let mut r = Replica::new();
+    let coll = (0x6100_0000, 4);
+    r.apply(1, ts(10), &counted(&doc_key(4, b"z"), 1)).unwrap();
+    let sized = Command::Write {
+        puts: vec![],
+        deletes: vec![],
+        dedup: None,
+        live_delta: 0,
+        docs: Some(vec![(coll, Change::sized(0, 1, 1))]),
+    };
+    let writes = 16_384 + 2;
+    for i in 0..writes {
+        r.apply(2 + i, ts(20 + i), &sized).unwrap();
+    }
+    assert!(!r.sm.counts().sized());
+    let adjust = Command::AdjustCounts {
+        base: 1,
+        counts: vec![(coll, 1)],
+        sizes: Some(vec![(coll, (1, 1))]),
+    };
+    r.apply(2 + writes, ts(20 + writes), &adjust).unwrap();
+    assert!(!r.sm.counts().sized(), "it lacks the writes since entry 1");
+}
+
 #[test]
 fn a_write_of_documents_without_its_change_leaves_the_counts_estimated() {
     let mut r = Replica::new();

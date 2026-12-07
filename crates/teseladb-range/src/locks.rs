@@ -123,6 +123,21 @@ mod tests {
         assert_eq!(t.holder(&[k("z")], Some(b), 1_500), None);
     }
 
+    /// A key that passes to another transaction leaves its first holder: letting the first one go keeps the lock of
+    /// the second, which it holds again on a later lock.
+    #[test]
+    fn a_key_that_passes_to_another_transaction_stays_with_it_when_the_first_lets_go() {
+        let mut t = LockTable::default();
+        let (a, b) = (TxnId(1), TxnId(2));
+        t.lock(a, &[k("x"), k("y")], 1_000);
+        t.lock(b, &[k("x")], 1_000);
+        t.lock(b, &[k("x")], 1_100);
+        t.release(a);
+        assert_eq!(t.holder(&[k("x")], None, 1_200), Some(b));
+        assert_eq!(t.holder(&[k("y")], None, 1_200), None);
+        assert_eq!(t.len(), 1);
+    }
+
     #[test]
     fn the_locks_of_an_idle_transaction_stop_counting_and_go_with_the_next_lock() {
         let mut t = LockTable::default();
