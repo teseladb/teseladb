@@ -27,7 +27,12 @@ const TWO_OUTPUTS: &str = r#"<opset_import: [ "" : 16 ], domain: "local"> two (a
 
 /// The model of `main` and the function `two`, its input `x` of type float and dimensions `dims`.
 fn model_of(main: &str, dims: Vec<Dim>) -> Model {
-    let mut m = local_model(main, &[TWO_OUTPUTS]);
+    model_with(main, &[TWO_OUTPUTS], dims)
+}
+
+/// The model of `main` and `functions`, its input `x` of type float and dimensions `dims`.
+fn model_with(main: &str, functions: &[&str], dims: Vec<Dim>) -> Model {
+    let mut m = local_model(main, functions);
     let x = m.graph.value_id("x").expect("x") as usize;
     let shape = SymbolicShape::new(dims).expect("a shape");
     m.graph.values[x].ty = Some(ValueType { dtype: DataType::F32, shape: Some(shape) });
@@ -59,6 +64,47 @@ fn a_call_types_the_outputs_it_writes_and_its_body_types() {
     }"#;
     let model = infer_model(&model_of(main, n_by_2()), &[]).expect("infers");
     assert_eq!(typed(&model, "y"), Some((DataType::F32, Some(n_by_2()))));
+}
+
+/// Inference through bodies: a call that leaves an attribute to its default, a body of a tensor constant, and a
+/// function and a node of the long name of the standard domain.
+#[test]
+fn inference_through_bodies_reads_defaults_tensors_and_the_long_name_of_the_standard_domain() {
+    let main = r#"<opset_import: [ "" : 16, "local" : 1 ]> agraph (x) => (y) {
+        y0 = local.myfun (x)
+        y = Twice (y0)
+    }"#;
+    let myfun = r#"<opset_import: [ "" : 16 ], domain: "local"> myfun <a: float=1.0> (x) => (y) {
+        x2 = Constant <value_float: float=@a>()
+        x3 = CastLike (x2, x)
+        y = Add (x, x3)
+    }"#;
+    let twice = r#"<opset_import: [ "" : 16, "ai.onnx" : 16 ], domain: "ai.onnx"> Twice (a) => (b) {
+        two = Constant <value = float[1] {2.0}> ()
+        b = ai.onnx.Mul (a, two)
+    }"#;
+    let model = model_with(main, &[myfun, twice], vec![Dim::Value(2)]);
+    let model = infer_model(&model, &[]).expect("infers");
+    assert_eq!(typed(&model, "y0"), Some((DataType::F32, Some(vec![Dim::Value(2)]))));
+    assert_eq!(typed(&model, "y"), Some((DataType::F32, Some(vec![Dim::Value(2)]))));
+}
+
+/// The expansion of a call names the body's named nodes with its prefix, keeps an input left out and a name the body
+/// reads without defining it, and refuses a call of more outputs than the function.
+#[test]
+fn an_expanded_call_names_its_nodes_and_keeps_the_names_it_does_not_bind() {
+    let text = r#"<domain: "test", opset_import: [ "" : 18 ]> G (a, b) => (c) {
+        c = Pad (a, , undefined)
+    }"#;
+    let mut f = super::function(text);
+    f.nodes[0].name = Some("pad".into());
+    let source = super::Source([(f.name.clone(), f)].into_iter().collect());
+    let out = super::expand(&super::main_graph("y = test.G (x)"), &source).expect("expands");
+    let pad = &out.nodes[0];
+    assert!(pad.name.ends_with("_pad") && pad.name != "_pad", "{:?}", out.nodes);
+    assert_eq!(super::names(&out, &pad.inputs), ["x", "", "undefined"]);
+    let e = super::expand(&super::main_graph("y, z = test.G (x)"), &source).expect_err("refused");
+    assert_eq!(e, super::FunctionError::TooManyParameters { op: "G".into() });
 }
 
 #[test]
