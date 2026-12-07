@@ -496,6 +496,12 @@ pub struct MultiRaftCore<S: StateMachine> {
     /// The peers this core began to hold silent ([`SILENT_AFTER`] without a frame), with how long
     /// it had not heard them: the node's log says it ([`MultiRaftCore::take_silenced`]).
     silenced: Vec<(NodeId, Nanos)>,
+    /// When this core last ticked: a gap past [`PING_EVERY`] is time it did not run, which does
+    /// not count toward its peers' silence ([`MultiRaftCore::discount_held_up`]).
+    last_tick: Option<Nanos>,
+    /// The peers of this core's groups at its last tick: one that was not starts its silence
+    /// count anew ([`MultiRaftCore::ping_and_suspect`]).
+    peers_last: BTreeSet<NodeId>,
     /// When this core next tells its peers it is alive.
     next_ping: Nanos,
     /// Snapshots not sent because they were below their state machine's floor, by group and
@@ -608,6 +614,8 @@ impl<S: StateMachine> MultiRaftCore<S> {
             unreachable: BTreeSet::new(),
             heard: BTreeMap::new(),
             silenced: Vec::new(),
+            last_tick: None,
+            peers_last: BTreeSet::new(),
             next_ping: Nanos::ZERO,
             refused: BTreeSet::new(),
             now: Nanos::ZERO,
@@ -1225,6 +1233,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// Global tick of the core; `wall_ms` is the node's wall clock.
     pub fn on_tick(&mut self, now: Nanos, wall_ms: u64) {
         self.on_wake(now, wall_ms);
+        self.discount_held_up(now);
         self.ping_and_suspect(now);
         let ids: Vec<GroupId> = self.groups.keys().copied().collect();
         for g in ids {
@@ -1286,6 +1295,26 @@ impl<S: StateMachine> MultiRaftCore<S> {
         self.store.on_tick(now);
     }
 
+    /// A core that did not run for a while (its thread not scheduled on a loaded machine, a long
+    /// turn) heard nothing meanwhile, whatever its peers sent: their frames wait in its sockets and
+    /// are read in its next turns, maybe after this tick. Only the time the core ran counts toward
+    /// a peer's silence, as its groups' election timeouts count only the ticks it ran: the time
+    /// between two ticks past [`PING_EVERY`] (the longest a core at rest waits between ticks) moves
+    /// each peer's last frame forward by as much. A peer that stops is still held silent after
+    /// [`SILENT_AFTER`] of this core running (e026-iw: a core held up 700 ms marked both of its
+    /// live peers silent at once, and its ranges' followers stood against a live leader).
+    fn discount_held_up(&mut self, now: Nanos) {
+        let previous = self.last_tick.replace(now);
+        let Some(previous) = previous else { return };
+        let held = (now - previous) - PING_EVERY;
+        if held == Nanos::ZERO {
+            return;
+        }
+        for at in self.heard.values_mut() {
+            *at = (*at + held).min(now);
+        }
+    }
+
     /// Node-level liveness between quiet groups (005 FR-016). A quiescent group's leader sends no
     /// heartbeats, and only a dropped connection used to tell its followers that it was gone; a
     /// partition that drops packets closes no connection, and the group never elected again.
@@ -1301,8 +1330,15 @@ impl<S: StateMachine> MultiRaftCore<S> {
             peers.extend(conf.voters.iter().chain(&conf.learners).copied().filter(|n| *n != me));
         }
         for p in &peers {
-            // A peer starts counting from when this core first has it.
-            self.heard.entry(*p).or_insert(now);
+            // A peer starts counting from when this core has it again: while no group of this core
+            // had it, the core pinged it not and was maybe pinged by no core of it, so the last
+            // frame before then says nothing (a range that came back to this core found its live
+            // peers silent at once).
+            let fresh = !self.peers_last.contains(p);
+            let at = self.heard.entry(*p).or_insert(now);
+            if fresh {
+                *at = (*at).max(now);
+            }
         }
         if now >= self.next_ping {
             self.next_ping = now + PING_EVERY;
@@ -1313,9 +1349,11 @@ impl<S: StateMachine> MultiRaftCore<S> {
             }
         }
         let silent: BTreeSet<NodeId> = peers
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|p| self.heard.get(p).is_some_and(|at| *at + SILENT_AFTER <= now))
             .collect();
+        self.peers_last = peers;
         if silent.is_empty() {
             return;
         }

@@ -26,10 +26,15 @@ fn cluster_with(n: u8) -> (Cluster, NodeId, NodeId) {
 
 /// Runs a core's disk until nothing is left.
 fn run_disk(core: &mut MultiRaftCore<Appender>, disk: &mut MemDisk, c: &Cluster) {
+    drain_disk(core, disk, c.now);
+}
+
+/// Runs a core's disk until nothing is left, at `now`.
+fn drain_disk(core: &mut MultiRaftCore<Appender>, disk: &mut MemDisk, now: Nanos) {
     for _ in 0..10_000 {
-        let Some(op) = core.poll_io(c.now) else { return };
+        let Some(op) = core.poll_io(now) else { return };
         let d = disk.execute(op);
-        core.on_io_done(d, c.now);
+        core.on_io_done(d, now);
     }
     panic!("the disk never empties");
 }
@@ -127,6 +132,41 @@ fn a_group_handed_to_another_core_starts_knowing_its_leader() {
     let recovered = GroupDesc { group: G, voters: vec![], learners: vec![] };
     target.create_group(recovered, Appender::default()).unwrap();
     assert_eq!(target.status(G).unwrap().leader, l, "it starts knowing the leader");
+}
+
+/// A core that held no group with the other nodes for a while neither pinged them nor heard from
+/// them: when a range comes back to it, their silence counts from then, not from the last frame
+/// before the range left. Otherwise the core holds its live peers silent the moment the range is
+/// back, and the range's followers stand against a live leader (e026-iw: marks of 1.4 to 3.9 s
+/// as ranges came to a core in `fresh_cluster`).
+#[test]
+fn a_range_back_on_a_core_does_not_find_its_peers_silent() {
+    let (mut c, l, f) = cluster_with(2);
+    let now = c.now;
+    let old = c.nodes.get_mut(&f).unwrap();
+    let imp = old.core.export_group(G).unwrap();
+    old.core.retire_group(G).unwrap();
+    drain_disk(&mut old.core, &mut old.disk, now);
+    assert_eq!(old.core.take_durable(), vec![Durable::Removed(G)]);
+    // Three seconds with no group of its own: it pings no one, and nothing reaches this core (in a
+    // node, the other nodes' cores of its index held no group with it either).
+    c.isolate(f);
+    c.ticks(300);
+    c.heal();
+    let now = c.now;
+    let old = c.nodes.get_mut(&f).unwrap();
+    old.core.import_group(G, imp).unwrap();
+    drain_disk(&mut old.core, &mut old.disk, now);
+    assert_eq!(old.core.take_durable(), vec![Durable::Imported(G)]);
+    let recovered = GroupDesc { group: G, voters: vec![], learners: vec![] };
+    old.core.create_group(recovered, Appender::default()).unwrap();
+    let _ = old.core.take_silenced();
+    c.ticks(1);
+    let told = c.nodes.get_mut(&f).unwrap().core.take_silenced();
+    assert!(told.is_empty(), "a range back on the core found its live peers silent: {told:?}");
+    c.ticks(20);
+    assert!(c.nodes.get_mut(&f).unwrap().core.take_silenced().is_empty());
+    assert_eq!(c.nodes[&f].core.status(G).unwrap().leader, l, "the range keeps its leader");
 }
 
 /// A group is exported from a state taken while it ran, with the entries that followed (007

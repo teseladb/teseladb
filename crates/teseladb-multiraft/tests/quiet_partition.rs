@@ -97,6 +97,40 @@ fn a_peer_held_silent_is_told_once_with_how_long_it_was_not_heard() {
     assert_eq!(again.iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec![g]);
 }
 
+/// A core whose own thread did not run for 700 ms (a loaded machine) heard nothing meanwhile,
+/// whatever its peers sent: their frames wait in its sockets for its next turns. It does not hold
+/// them silent for it, and its range keeps its leader: only the time the core ran counts toward a
+/// peer's silence. A peer that then truly stops is still held silent after 500 ms of the core
+/// running (e026-iw: 1236 silence marks of live nodes in ten copies of fresh_cluster, half of them
+/// a core marking both of its peers in the same millisecond).
+#[test]
+fn a_core_that_was_held_up_does_not_hold_its_live_peers_silent() {
+    let mut c = Cluster::new(3);
+    let l = c.elect();
+    c.propose(l, b"a").unwrap();
+    c.ticks(20);
+    let f = c.others(l)[0];
+    assert!(c.nodes.get_mut(&f).unwrap().core.take_silenced().is_empty(), "all heard");
+    // Core f does not run for 700 ms: the others' frames are not read until it runs again.
+    let held = c.now + teseladb_types::Nanos::from_millis(700);
+    c.now = held;
+    let wall = WALL0 + held.as_millis();
+    c.nodes.get_mut(&f).unwrap().core.on_tick(held, wall);
+    let told = c.nodes.get_mut(&f).unwrap().core.take_silenced();
+    assert!(told.is_empty(), "a held-up core blamed its live peers: {told:?}");
+    assert!(c.nodes[&f].core.silent_peers(held).is_empty());
+    c.ticks(5);
+    assert_eq!(c.nodes[&f].core.status(G).unwrap().leader, l, "the range keeps its leader");
+    assert!(c.nodes.get_mut(&f).unwrap().core.take_silenced().is_empty());
+    // A peer that truly stops is held silent within the usual bound.
+    let g = c.others(l)[1];
+    c.isolate(g);
+    c.ticks(ELECT_WITHIN_TICKS);
+    let gone = c.nodes.get_mut(&f).unwrap().core.take_silenced();
+    assert_eq!(gone.iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec![g]);
+    assert!(gone[0].1.as_millis() >= 500 && gone[0].1.as_millis() < 700, "{:?}", gone[0].1);
+}
+
 /// The last index of a group's log, read on every poll by the views' publication (025 FR-084), is the one its whole
 /// status gives, on the leader and on a follower, before and after a write, and none for a group the core lacks.
 #[test]
