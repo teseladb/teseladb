@@ -1583,3 +1583,12 @@ fn the_safetensors_reader_never_panics_on_a_mutated_file() {
         let _ = SafeTensors::parse(&file);
     }
 }
+
+#[test]
+fn a_shape_holds_at_most_the_rank_of_the_format() {
+    use super::format::{MAX_RANK, Shape};
+    let dims = vec![2u64; MAX_RANK + 1];
+    assert!(Shape::new(&dims).is_none());
+    let shape = Shape::new(&dims[..MAX_RANK]).expect("a shape of the largest rank");
+    assert_eq!(shape.dims(), &dims[..MAX_RANK]);
+}
