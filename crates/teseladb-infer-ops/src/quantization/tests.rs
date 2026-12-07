@@ -10,5 +10,6 @@ mod qlinearconv_edges;
 mod qlinearconv_op;
 mod qlinearconv_paths;
 mod quantize_linear;
+mod quantize_linear_edges;
 mod quantize_linear_matmul;
 mod split;

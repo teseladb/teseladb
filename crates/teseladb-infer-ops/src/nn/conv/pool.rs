@@ -308,8 +308,8 @@ impl PoolKernel {
                 max_pool_task(&geometry, (c as i64, x_step as i64, storage_order), x_d, y_d, i_d);
             },
         );
-        if wants_indices && let Some(i) = ctx.output(1, shape)? {
-            i.as_mut_slice::<i64>()?.copy_from_slice(&indices);
+        if wants_indices {
+            ctx.required_output(1, shape)?.as_mut_slice::<i64>()?.copy_from_slice(&indices);
         }
         Ok(())
     }

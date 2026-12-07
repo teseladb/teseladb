@@ -123,4 +123,7 @@ mod rotary_embedding_tests;
 mod simplified_layer_norm_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod skip_layer_norm_refusal_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod skip_layer_norm_tests;

@@ -91,6 +91,9 @@ mod einsum_refusal_tests;
 mod gemm_paths_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod matmul_helper_refusal_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod split_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]

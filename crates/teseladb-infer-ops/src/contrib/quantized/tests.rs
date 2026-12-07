@@ -378,6 +378,7 @@ mod qlinear_lookup_table;
 mod qlinear_pool;
 mod qlinear_softmax_paths;
 mod qlinear_where;
+mod qlinear_where_paths;
 mod quant_gemm;
 mod quantize_attention_edges;
 mod quantize_attention_op;

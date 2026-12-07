@@ -86,3 +86,27 @@ fn each_loop_refuses_a_pooling_of_more_than_three_dimensions() {
     refused::<f32>(("LpPool", 11), &dims, 4, "Unsupported pooling size : ");
     refused::<f32>(("LpPool", 18), &dims, 4, "Unsupported kernel dimension : 4");
 }
+
+/// An empty batch and a window wider than the input give empty outputs on the loops by channel.
+#[test]
+fn the_loops_by_channel_give_empty_outputs_for_no_channels_or_no_pixels() {
+    for (dims, out) in [([0usize, 2, 4], [0usize, 2, 2]), ([1, 2, 2], [1, 2, 0])] {
+        let mut t = OpTester::with_opset("LpPool", 18);
+        t.add_attribute_ints("kernel_shape", &[3]);
+        t.add_input::<f32>(&dims, &vec![1.0; dims.iter().product()]);
+        t.add_output::<f32>(&out, &vec![0.0; out.iter().product()]);
+        t.run();
+    }
+}
+
+/// MaxPool of one output with the column-major storage order runs the loop by channel, not the math library's
+/// pooling: the same maxima.
+#[test]
+fn a_column_major_max_pool_of_one_output_gives_the_maxima() {
+    let mut t = OpTester::with_opset("MaxPool", 12);
+    t.add_attribute_ints("kernel_shape", &[2, 2]);
+    t.add_attribute_int("storage_order", 1);
+    t.add_input::<f32>(&[1, 1, 2, 3], &[1.0, 5.0, 2.0, 4.0, 3.0, 6.0]);
+    t.add_output::<f32>(&[1, 1, 1, 2], &[5.0, 6.0]);
+    t.run();
+}
