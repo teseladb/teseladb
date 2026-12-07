@@ -54,6 +54,9 @@ mod skip_layer_norm;
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod attention_base_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod attention_split_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
@@ -84,10 +87,16 @@ mod linear_attention_tests;
 mod mrotary_embedding_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod multihead_attention_beam_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod multihead_attention_helper_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod multihead_attention_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod rotary_embedding_check_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod rotary_embedding_tests;
