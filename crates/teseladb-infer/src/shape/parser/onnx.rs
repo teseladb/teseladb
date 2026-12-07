@@ -2,8 +2,8 @@
 //! The parse of each element of the syntax, from the original's `OnnxParser`.
 
 use super::proto::{
-    AttrText, DimText, FunctionText, GraphText, ModelText, NodeText, OpsetText, TensorText,
-    TypeText, ValueInfoText, code,
+    AttrText, AttrTextValue, DimText, FunctionText, GraphText, ModelText, NodeText, OpsetText,
+    TensorText, TypeText, ValueInfoText, code,
 };
 use super::{
     KeyWord, LiteralType, ParseResult, Parser, attribute_type, float32_of, primitive_type,
@@ -327,70 +327,52 @@ impl Parser<'_> {
     }
 
     /// One value of an attribute, checked against the type the text annotates, if any.
-    fn single_attribute_value(
-        &mut self,
-        attr: &mut AttrText,
-        expected: Option<AttrType>,
-    ) -> ParseResult<()> {
+    fn single_attribute_value(&mut self, expected: Option<AttrType>) -> ParseResult<AttrTextValue> {
         let next = self.next_char();
-        if next.is_ascii_alphabetic() || next == b'_' {
+        let value = if next.is_ascii_alphabetic() || next == b'_' {
             if self.next_is_type() {
                 let ty = self.parse_type()?;
                 let next = self.next_char();
                 if next == b'{' || next == b'=' || self.next_is_identifier() {
-                    attr.ty = Some(AttrType::Tensor);
                     let name = self.optional_quotable_identifier()?;
                     let _ = self.matches(b'=');
                     let mut t = self.tensor_data(Some(&ty))?;
                     t.name = name;
-                    attr.t = Some(t);
+                    AttrTextValue::Tensor(t)
                 } else {
-                    attr.ty = Some(AttrType::TypeProto);
-                    attr.tp = Some(ty);
+                    AttrTextValue::TypeProto(ty)
                 }
             } else if self.next_is_valid_float_string() {
                 let lit = self.literal()?;
-                attr.ty = Some(AttrType::Float);
-                attr.f = float32_of(&lit.value).unwrap_or(f32::NAN);
+                AttrTextValue::Float(float32_of(&lit.value).unwrap_or(f32::NAN))
             } else {
-                attr.ty = Some(AttrType::Graph);
-                attr.g = Some(Box::new(self.parse_graph()?));
+                AttrTextValue::Graph(Box::new(self.parse_graph()?))
             }
         } else if self.matches(b'@') {
-            attr.ref_attr_name = Some(self.quotable_identifier()?);
+            // A reference takes the annotated type, so it always matches it.
+            return Ok(AttrTextValue::Ref { name: self.quotable_identifier()?, ty: expected });
         } else {
             let lit = self.literal()?;
             match lit.ty {
                 None => return Err(self.error("Internal error")),
                 Some(LiteralType::Int) => {
-                    attr.ty = Some(AttrType::Int);
-                    attr.i = lit.value.parse().map_err(|_| self.error("Internal error"))?;
+                    AttrTextValue::Int(lit.value.parse().map_err(|_| self.error("Internal error"))?)
                 }
-                Some(LiteralType::Float) => {
-                    attr.ty = Some(AttrType::Float);
-                    attr.f = float32_of(&lit.value).ok_or_else(|| self.error("Internal error"))?;
-                }
-                Some(LiteralType::String) => {
-                    attr.ty = Some(AttrType::String);
-                    attr.s = lit.value;
-                }
+                Some(LiteralType::Float) => AttrTextValue::Float(
+                    float32_of(&lit.value).ok_or_else(|| self.error("Internal error"))?,
+                ),
+                Some(LiteralType::String) => AttrTextValue::String(lit.value),
             }
+        };
+        match (expected, value) {
+            (Some(AttrType::Float), AttrTextValue::Int(i)) => Ok(AttrTextValue::Float(i as f32)),
+            (Some(expected), value) if Some(expected) != value.ty() => Err(self.error(format!(
+                "Mismatch between expected type {} and specified value's type{}",
+                expected.name(),
+                value.ty().map_or("UNDEFINED", AttrType::name)
+            ))),
+            (_, value) => Ok(value),
         }
-        if let Some(expected) = expected
-            && Some(expected) != attr.ty
-        {
-            if expected == AttrType::Float && attr.ty == Some(AttrType::Int) {
-                attr.ty = Some(AttrType::Float);
-                attr.f = attr.i as f32;
-            } else {
-                return Err(self.error(format!(
-                    "Mismatch between expected type {} and specified value's type{}",
-                    expected.name(),
-                    attr.ty.map_or("UNDEFINED", AttrType::name)
-                )));
-            }
-        }
-        Ok(())
     }
 
     /// An attribute: `name = value`, `name : type = value`, a list in `[...]` or a reference `@name`.
@@ -404,21 +386,23 @@ impl Parser<'_> {
     }
 
     fn attribute_named(&mut self, name: String) -> ParseResult<AttrText> {
-        let mut attr = AttrText { name, ..AttrText::default() };
+        let mut ty = None;
         if self.matches(b':') {
-            let ty = self.identifier()?;
-            attr.ty =
-                Some(attribute_type(&ty).ok_or_else(|| self.error("Unexpected attribute type."))?);
+            let annotated = self.identifier()?;
+            ty = Some(
+                attribute_type(&annotated)
+                    .ok_or_else(|| self.error("Unexpected attribute type."))?,
+            );
         }
         self.expect(b'=')?;
         if self.next_char() != b'[' {
-            let expected = attr.ty;
-            self.single_attribute_value(&mut attr, expected)?;
-            return Ok(attr);
+            let value = self.single_attribute_value(ty)?;
+            return Ok(AttrText { name, value });
         }
         self.expect(b'[')?;
+        let (mut ints, mut floats, mut strings) = (Vec::new(), Vec::new(), Vec::new());
         if self.next_char() == b']' {
-            match attr.ty {
+            match ty {
                 None => {
                     return Err(self.error("Empty list attribute value requires type annotation."));
                 }
@@ -431,21 +415,19 @@ impl Parser<'_> {
             }
         } else {
             loop {
-                let mut next = AttrText::default();
-                let expected = attr.ty.map(to_singleton);
-                self.single_attribute_value(&mut next, expected)?;
-                match next.ty {
-                    Some(AttrType::Int) => {
-                        attr.ty = Some(AttrType::Ints);
-                        attr.ints.push(next.i);
+                // The first element of a kept type sets the type the others must have, as in the original's parser.
+                match self.single_attribute_value(ty.map(to_singleton))? {
+                    AttrTextValue::Int(i) => {
+                        ty = Some(AttrType::Ints);
+                        ints.push(i);
                     }
-                    Some(AttrType::Float) => {
-                        attr.ty = Some(AttrType::Floats);
-                        attr.floats.push(next.f);
+                    AttrTextValue::Float(f) => {
+                        ty = Some(AttrType::Floats);
+                        floats.push(f);
                     }
-                    Some(AttrType::String) => {
-                        attr.strings.push(next.s);
-                        attr.ty = Some(AttrType::Strings);
+                    AttrTextValue::String(s) => {
+                        ty = Some(AttrType::Strings);
+                        strings.push(s);
                     }
                     _ => {}
                 }
@@ -455,7 +437,13 @@ impl Parser<'_> {
             }
         }
         self.expect(b']')?;
-        Ok(attr)
+        let value = match ty {
+            Some(AttrType::Ints) => AttrTextValue::Ints(ints),
+            Some(AttrType::Floats) => AttrTextValue::Floats(floats),
+            Some(AttrType::Strings) => AttrTextValue::Strings(strings),
+            other => AttrTextValue::Unkept(other),
+        };
+        Ok(AttrText { name, value })
     }
 
     /// Attributes between `<` and `>`, or none.

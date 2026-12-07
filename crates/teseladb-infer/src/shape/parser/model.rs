@@ -10,8 +10,8 @@
 use std::borrow::Cow;
 
 use super::proto::{
-    AttrText, DimText, FunctionText, GraphText, ModelText, NodeText, OpsetText, TensorText,
-    TypeText, ValueInfoText, code,
+    AttrText, AttrTextValue, DimText, FunctionText, GraphText, ModelText, NodeText, OpsetText,
+    TensorText, TypeText, ValueInfoText, code,
 };
 use super::{ParseError, ParseResult, Parser};
 use crate::onnx::{
@@ -153,7 +153,35 @@ fn function(f: &FunctionText) -> ParseResult<Function<'_>> {
 /// An attribute with its value, or with none when it refers to an attribute of the enclosing function.
 fn attribute(a: &AttrText) -> ParseResult<Attribute<'_>> {
     let unsupported = || ParseError(format!("attribute '{}': its type is not supported", a.name));
-    let kind = match a.ty.ok_or_else(unsupported)? {
+    let (kind, value) = match &a.value {
+        AttrTextValue::Float(f) => (AttributeKind::Float, AttributeValue::Float(*f)),
+        AttrTextValue::Int(i) => (AttributeKind::Int, AttributeValue::Int(*i)),
+        AttrTextValue::String(s) => (AttributeKind::String, AttributeValue::String(s.as_bytes())),
+        AttrTextValue::Tensor(t) => (AttributeKind::Tensor, AttributeValue::Tensor(tensor(t)?)),
+        AttrTextValue::Graph(g) => (AttributeKind::Graph, AttributeValue::Graph(graph(g)?)),
+        AttrTextValue::TypeProto(t) => (
+            AttributeKind::TypeProto,
+            AttributeValue::TypeProto(type_info(t, &format!("attribute '{}'", a.name))?),
+        ),
+        AttrTextValue::Floats(v) => (AttributeKind::Floats, AttributeValue::Floats(v.clone())),
+        AttrTextValue::Ints(v) => (AttributeKind::Ints, AttributeValue::Ints(v.clone())),
+        AttrTextValue::Strings(v) => (
+            AttributeKind::Strings,
+            AttributeValue::Strings(v.iter().map(String::as_bytes).collect()),
+        ),
+        AttrTextValue::Ref { name, ty } => {
+            let kind = ty.and_then(kept_kind).ok_or_else(unsupported)?;
+            return Ok(Attribute { name: &a.name, ref_attr_name: Some(name), kind, value: None });
+        }
+        AttrTextValue::Unkept(_) => return Err(unsupported()),
+    };
+    Ok(Attribute { name: &a.name, ref_attr_name: None, kind, value: Some(value) })
+}
+
+/// The reader's kind of an attribute type the text keeps a value of; `None` for a list of tensors, graphs, types or
+/// sparse tensors.
+fn kept_kind(ty: AttrType) -> Option<AttributeKind> {
+    Some(match ty {
         AttrType::Float => AttributeKind::Float,
         AttrType::Int => AttributeKind::Int,
         AttrType::String => AttributeKind::String,
@@ -167,41 +195,14 @@ fn attribute(a: &AttrText) -> ParseResult<Attribute<'_>> {
         | AttrType::Graphs
         | AttrType::TypeProtos
         | AttrType::SparseTensor
-        | AttrType::SparseTensors => return Err(unsupported()),
-    };
-    let reference = a.ref_attr_name.as_deref();
-    if reference.is_some() {
-        return Ok(Attribute { name: &a.name, ref_attr_name: reference, kind, value: None });
-    }
-    let value = match kind {
-        AttributeKind::Float => AttributeValue::Float(a.f),
-        AttributeKind::Int => AttributeValue::Int(a.i),
-        AttributeKind::String => AttributeValue::String(a.s.as_bytes()),
-        AttributeKind::Tensor => {
-            AttributeValue::Tensor(tensor(a.t.as_ref().ok_or_else(unsupported)?)?)
-        }
-        AttributeKind::Graph => {
-            AttributeValue::Graph(graph(a.g.as_deref().ok_or_else(unsupported)?)?)
-        }
-        AttributeKind::TypeProto => AttributeValue::TypeProto(type_info(
-            a.tp.as_ref().ok_or_else(unsupported)?,
-            &format!("attribute '{}'", a.name),
-        )?),
-        AttributeKind::Floats => AttributeValue::Floats(a.floats.clone()),
-        AttributeKind::Ints => AttributeValue::Ints(a.ints.clone()),
-        AttributeKind::Strings => {
-            AttributeValue::Strings(a.strings.iter().map(String::as_bytes).collect())
-        }
-        AttributeKind::Tensors | AttributeKind::Graphs | AttributeKind::TypeProtos => {
-            return Err(unsupported());
-        }
-    };
-    Ok(Attribute { name: &a.name, ref_attr_name: None, kind, value: Some(value) })
+        | AttrType::SparseTensors => return None,
+    })
 }
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
+    use super::super::proto::AttrTextValue;
     use super::{parse_model_text, to_onnx};
     use crate::model::{Attribute, from_onnx};
     use crate::onnx::check_model;
@@ -262,11 +263,12 @@ mod tests {
         let ops: Vec<&str> = function.nodes.iter().map(|n| n.op_type.as_str()).collect();
         assert_eq!(ops, ["Size", "Constant", "Equal", "If"]);
         let branch = function.nodes[3].attributes.iter().find(|a| a.name == "else_branch");
-        let reference = branch
-            .and_then(|a| a.g.as_ref())
-            .and_then(|g| g.nodes[1].attributes.first())
-            .and_then(|a| a.ref_attr_name.clone());
-        assert_eq!(reference.as_deref(), Some("dim"));
+        let Some(AttrTextValue::Graph(g)) = branch.map(|a| &a.value) else {
+            panic!("the else branch is a graph")
+        };
+        assert!(
+            matches!(&g.nodes[1].attributes[0].value, AttrTextValue::Ref { name, .. } if name == "dim")
+        );
     }
 
     #[test]
@@ -328,13 +330,15 @@ mod tests {
         let e = to_onnx(&sequence).expect_err("a sequence");
         assert!(e.0.contains("only tensor types"), "{e:?}");
 
-        for ty in [None, Some(AttrType::Tensors)] {
+        let unread = [
+            AttrTextValue::Unkept(None),
+            AttrTextValue::Unkept(Some(AttrType::Tensors)),
+            AttrTextValue::Ref { name: "r".into(), ty: None },
+            AttrTextValue::Ref { name: "r".into(), ty: Some(AttrType::Graphs) },
+        ];
+        for value in unread {
             let mut attribute = parsed.clone();
-            attribute.graph.nodes[0].attributes.push(AttrText {
-                name: "a".into(),
-                ty,
-                ..AttrText::default()
-            });
+            attribute.graph.nodes[0].attributes.push(AttrText { name: "a".into(), value });
             let e = to_onnx(&attribute).expect_err("an attribute of no supported type");
             assert!(e.0.contains("its type is not supported"), "{e:?}");
         }

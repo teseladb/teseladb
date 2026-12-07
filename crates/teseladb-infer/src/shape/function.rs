@@ -24,9 +24,10 @@ use std::fmt;
 use teseladb_names::{ONNX_DOMAIN_DEFAULT, ONNX_DOMAIN_STANDARD};
 
 use super::parser::model::tensor_bytes;
-use super::parser::proto::{AttrText, FunctionText, GraphText, NodeText, TensorText};
+use super::parser::proto::{
+    AttrText, AttrTextValue, FunctionText, GraphText, NodeText, TensorText,
+};
 use crate::model::{AttrValue, Attribute, Graph, Model, Node, TensorValue, Value, ValueType};
-use crate::schema::AttrType;
 use crate::tensor::DataType;
 
 /// Most functions inside one another when expanding (`contracts/graph-runtime.md`, «Límites»).
@@ -196,7 +197,7 @@ impl Inliner<'_> {
             self.rename(y, true);
         }
         for a in &mut n.attributes {
-            if let Some(g) = a.g.as_mut() {
+            if let AttrTextValue::Graph(g) = &mut a.value {
                 self.transform_graph(g);
             }
         }
@@ -399,7 +400,7 @@ fn defaults<'f>(
     f.attribute_proto
         .iter()
         .filter(|a| call.attribute(&a.name).is_none())
-        .map(|a| Ok((a.name.as_str(), attr_value(a, imports, &BTreeMap::new())?)))
+        .map(|a| Ok((a.name.as_str(), attr_value(&a.name, &a.value, imports, &BTreeMap::new())?)))
         .collect()
 }
 
@@ -499,47 +500,42 @@ fn attributes(
 ) -> Result<Vec<Attribute>, FunctionError> {
     let mut out = Vec::new();
     for a in list {
-        let value = match &a.ref_attr_name {
-            Some(r) => match call.get(r.as_str()) {
+        let value = match &a.value {
+            AttrTextValue::Ref { name, .. } => match call.get(name.as_str()) {
                 Some(v) => (*v).clone(),
                 None => continue,
             },
-            None => attr_value(a, imports, call)?,
+            value => attr_value(&a.name, value, imports, call)?,
         };
         out.push(Attribute { name: a.name.clone(), value });
     }
     Ok(out)
 }
 
+/// The value of a body attribute that is not a reference.
 fn attr_value(
-    a: &AttrText,
+    name: &str,
+    value: &AttrTextValue,
     imports: &BTreeMap<String, i64>,
     call: &BTreeMap<&str, &AttrValue>,
 ) -> Result<AttrValue, FunctionError> {
-    Ok(match a.ty {
-        Some(AttrType::Float) => AttrValue::Float(a.f),
-        Some(AttrType::Int) => AttrValue::Int(a.i),
-        Some(AttrType::String) => AttrValue::String(a.s.clone().into_bytes()),
-        Some(AttrType::Floats) => AttrValue::Floats(a.floats.clone()),
-        Some(AttrType::Ints) => AttrValue::Ints(a.ints.clone()),
-        Some(AttrType::Strings) => {
-            AttrValue::Strings(a.strings.iter().map(|s| s.clone().into_bytes()).collect())
+    Ok(match value {
+        AttrTextValue::Float(f) => AttrValue::Float(*f),
+        AttrTextValue::Int(i) => AttrValue::Int(*i),
+        AttrTextValue::String(s) => AttrValue::String(s.clone().into_bytes()),
+        AttrTextValue::Floats(v) => AttrValue::Floats(v.clone()),
+        AttrTextValue::Ints(v) => AttrValue::Ints(v.clone()),
+        AttrTextValue::Strings(v) => {
+            AttrValue::Strings(v.iter().map(|s| s.clone().into_bytes()).collect())
         }
-        Some(AttrType::Tensor) => {
-            AttrValue::Tensor(tensor(a.t.as_ref().ok_or_else(|| unsupported(a))?)?)
+        AttrTextValue::Tensor(t) => AttrValue::Tensor(tensor(t)?),
+        AttrTextValue::Graph(g) => AttrValue::Graph(graph(g, imports, call)?),
+        AttrTextValue::TypeProto(_) | AttrTextValue::Ref { .. } | AttrTextValue::Unkept(_) => {
+            return Err(FunctionError::Unsupported(format!(
+                "attribute '{name}' of a function body is not supported"
+            )));
         }
-        Some(AttrType::Graph) => {
-            AttrValue::Graph(graph(a.g.as_deref().ok_or_else(|| unsupported(a))?, imports, call)?)
-        }
-        _ => return Err(unsupported(a)),
     })
-}
-
-fn unsupported(a: &AttrText) -> FunctionError {
-    FunctionError::Unsupported(format!(
-        "attribute '{}' of a function body is not supported",
-        a.name
-    ))
 }
 
 /// A tensor of the text as a tensor kept in the node.

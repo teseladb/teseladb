@@ -4,7 +4,7 @@
 use super::{fails, parse};
 use crate::schema::AttrType;
 use crate::shape::parser::Parser;
-use crate::shape::parser::proto::code;
+use crate::shape::parser::proto::{AttrTextValue, code};
 
 fn error(text: &str, f: impl FnOnce(&mut Parser<'_>) -> super::ParseResult<()>) -> String {
     let mut p = Parser::new(text);
@@ -70,18 +70,18 @@ fn map_and_sparse_tensor_types_need_a_primitive_element() {
 #[test]
 fn attribute_values_of_each_form() {
     let a = parse("a = float[1] = {2.5}", Parser::parse_attribute);
-    assert_eq!((a.ty, a.t.map(|t| t.float_data)), (Some(AttrType::Tensor), Some(vec![2.5])));
+    assert!(matches!(a.value, AttrTextValue::Tensor(t) if t.float_data == [2.5]));
     let n = parse("[\"node 1\"] x = foo(y)", Parser::parse_node);
     assert_eq!(n.name.as_deref(), Some("node 1"));
     let a = parse("a = inf", Parser::parse_attribute);
-    assert_eq!((a.ty, a.f), (Some(AttrType::Float), f32::INFINITY));
+    assert_eq!(a.value, AttrTextValue::Float(f32::INFINITY));
     let a = parse(
         "a = _body (float[N] x) => (float[N] y) { y = Identity(x) }",
         Parser::parse_attribute,
     );
-    assert_eq!(a.ty, Some(AttrType::Graph));
+    assert_eq!(a.value.ty(), Some(AttrType::Graph));
     let a = parse("a: float = 3", Parser::parse_attribute);
-    assert_eq!((a.ty, a.f), (Some(AttrType::Float), 3.0));
+    assert_eq!(a.value, AttrTextValue::Float(3.0));
 }
 
 #[test]

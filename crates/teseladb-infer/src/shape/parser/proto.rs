@@ -109,32 +109,64 @@ pub struct TensorText {
 }
 
 /// An attribute (`AttributeProto`): a value, or a reference to an attribute of the enclosing function.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AttrText {
     /// Name.
     pub name: String,
-    /// Type; `None` while undefined.
-    pub ty: Option<AttrType>,
-    /// The attribute of the enclosing function it refers to (`@name`).
-    pub ref_attr_name: Option<String>,
+    /// Its value, which carries its type.
+    pub value: AttrTextValue,
+}
+
+/// The value of an attribute, of the type of its variant: a value of a type always has it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AttrTextValue {
     /// One float.
-    pub f: f32,
+    Float(f32),
     /// One integer.
-    pub i: i64,
+    Int(i64),
     /// One string.
-    pub s: String,
+    String(String),
     /// One tensor.
-    pub t: Option<TensorText>,
+    Tensor(TensorText),
     /// One graph.
-    pub g: Option<Box<GraphText>>,
+    Graph(Box<GraphText>),
     /// One type.
-    pub tp: Option<TypeText>,
+    TypeProto(TypeText),
     /// Floats.
-    pub floats: Vec<f32>,
+    Floats(Vec<f32>),
     /// Integers.
-    pub ints: Vec<i64>,
+    Ints(Vec<i64>),
     /// Strings.
-    pub strings: Vec<String>,
+    Strings(Vec<String>),
+    /// The attribute of the enclosing function it refers to (`@name`), of the type the text annotates, if any.
+    Ref {
+        /// The function's attribute.
+        name: String,
+        /// The annotated type.
+        ty: Option<AttrType>,
+    },
+    /// A list whose elements the parser does not keep (tensors, graphs, types or sparse tensors), of the type the text
+    /// annotates; `None` for a list of no type the parser keeps and no annotation.
+    Unkept(Option<AttrType>),
+}
+
+impl AttrTextValue {
+    /// The type of the value; `None` for an unannotated reference or list of no kept type.
+    #[must_use]
+    pub fn ty(&self) -> Option<AttrType> {
+        match self {
+            AttrTextValue::Float(_) => Some(AttrType::Float),
+            AttrTextValue::Int(_) => Some(AttrType::Int),
+            AttrTextValue::String(_) => Some(AttrType::String),
+            AttrTextValue::Tensor(_) => Some(AttrType::Tensor),
+            AttrTextValue::Graph(_) => Some(AttrType::Graph),
+            AttrTextValue::TypeProto(_) => Some(AttrType::TypeProto),
+            AttrTextValue::Floats(_) => Some(AttrType::Floats),
+            AttrTextValue::Ints(_) => Some(AttrType::Ints),
+            AttrTextValue::Strings(_) => Some(AttrType::Strings),
+            AttrTextValue::Ref { ty, .. } | AttrTextValue::Unkept(ty) => *ty,
+        }
+    }
 }
 
 /// A node (`NodeProto`).
