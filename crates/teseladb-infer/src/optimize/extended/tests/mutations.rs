@@ -1,0 +1,203 @@
+//! Malformed copies of a graph a fusion takes, one change each, and the checks every fusion meets on them (026
+//! FR-126, T374): a copy the fusion leaves unfused keeps every node and weight as it was, and a copy it fuses passes
+//! the graph's checks, so no node reads a value the fusion removed.
+
+use std::borrow::Cow;
+
+use crate::model::{AttrValue, Graph, ValueType, Weight};
+use crate::tensor::{DataType, SymbolicShape};
+
+/// What builds a graph and its weights.
+pub(super) type Build = Box<dyn Fn() -> (Graph, Vec<Weight<'static>>)>;
+
+/// One change to a graph.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Mutation {
+    /// The node takes version 3 of its operator, which none of the fusions accepts.
+    Version(usize),
+    /// A new `Identity` node reads the node's first output, which becomes a graph output.
+    ExtraReader(usize),
+    /// The node's attribute changes its value.
+    Attribute(usize, usize),
+    /// Every element of the weight changes its value.
+    WeightData(usize),
+    /// The weight takes another shape with the same elements.
+    WeightShape(usize),
+}
+
+/// Every mutation of a graph.
+pub(super) fn mutations(g: &Graph) -> Vec<Mutation> {
+    let mut out = Vec::new();
+    for (n, node) in g.nodes.iter().enumerate() {
+        out.push(Mutation::Version(n));
+        if node.outputs.first().copied().flatten().is_some() {
+            out.push(Mutation::ExtraReader(n));
+        }
+        for a in 0..node.attributes.len() {
+            out.push(Mutation::Attribute(n, a));
+        }
+    }
+    for i in 0..g.initializers.len() {
+        out.push(Mutation::WeightData(i));
+        out.push(Mutation::WeightShape(i));
+    }
+    out
+}
+
+/// A value of an attribute that differs from the one it has; `None` for one of a kind no fusion reads.
+fn changed(value: &AttrValue) -> Option<AttrValue> {
+    Some(match value {
+        AttrValue::Int(v) => AttrValue::Int(if *v == 0 { 1 } else { -*v - 1 }),
+        AttrValue::Float(v) => AttrValue::Float(v + 1.5),
+        AttrValue::Ints(v) if v.is_empty() => AttrValue::Ints(vec![7]),
+        AttrValue::Ints(v) => AttrValue::Ints(v.iter().rev().map(|x| x + 1).collect()),
+        AttrValue::Floats(v) => AttrValue::Floats(v.iter().map(|x| x + 1.5).collect()),
+        AttrValue::String(s) => AttrValue::String([s.as_slice(), b"_x"].concat()),
+        _ => return None,
+    })
+}
+
+/// The bytes of a weight with every element changed.
+fn changed_data(w: &Weight<'_>) -> Vec<u8> {
+    let data = w.data.as_ref();
+    match w.dtype {
+        DataType::F32 => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|c| (f32::from_le_bytes(*c) + 1.5).to_le_bytes())
+            .collect(),
+        DataType::I64 => data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .flat_map(|c| (i64::from_le_bytes(*c).wrapping_add(1)).to_le_bytes())
+            .collect(),
+        DataType::I32 => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|c| (i32::from_le_bytes(*c).wrapping_add(1)).to_le_bytes())
+            .collect(),
+        _ => data.iter().map(|b| b.wrapping_add(1)).collect(),
+    }
+}
+
+/// Applies a mutation to copies of a graph and its weights; `None` when the mutation changes nothing.
+pub(super) fn apply(
+    g: &Graph,
+    w: &[Weight<'static>],
+    m: Mutation,
+) -> Option<(Graph, Vec<Weight<'static>>)> {
+    let (mut g, mut w) = (g.clone(), w.to_vec());
+    match m {
+        Mutation::Version(n) => g.nodes[n].version = 3,
+        Mutation::ExtraReader(n) => {
+            let read = g.nodes[n].outputs[0]?;
+            let name = format!("extra_reader_{n}");
+            let out = u32::try_from(g.values.len()).ok()?;
+            let ty = g.values[read as usize].ty.clone();
+            g.values.push(crate::model::Value { name: name.clone(), ty });
+            g.nodes.push(crate::model::Node {
+                name,
+                domain: String::new(),
+                op_type: "Identity".to_string(),
+                overload: String::new(),
+                version: 13,
+                inputs: vec![Some(read)],
+                outputs: vec![Some(out)],
+                attributes: Vec::new(),
+            });
+            g.outputs.push(out);
+        }
+        Mutation::Attribute(n, a) => {
+            let attr = &mut g.nodes[n].attributes[a];
+            attr.value = changed(&attr.value)?;
+        }
+        Mutation::WeightData(i) => {
+            let tensor = g.initializers[i].tensor as usize;
+            let data = changed_data(&w[tensor]);
+            w[tensor].data = Cow::Owned(data);
+        }
+        Mutation::WeightShape(i) => {
+            let init = g.initializers[i];
+            let tensor = init.tensor as usize;
+            let count: usize = w[tensor].dims.iter().product();
+            let dims = if w[tensor].dims.len() == 1 { vec![1, count] } else { vec![count] };
+            w[tensor].dims.clone_from(&dims);
+            let dtype = w[tensor].dtype;
+            let shape =
+                SymbolicShape::new(dims.into_iter().map(crate::tensor::Dim::Value).collect())
+                    .ok()?;
+            g.values[init.value as usize].ty = Some(ValueType { dtype, shape: Some(shape) });
+        }
+    }
+    Some((g, w))
+}
+
+/// The node a mutation changes (`usize::MAX` for a weight).
+fn mutated_node(m: Mutation) -> usize {
+    match m {
+        Mutation::Version(n) | Mutation::ExtraReader(n) | Mutation::Attribute(n, _) => n,
+        Mutation::WeightData(_) | Mutation::WeightShape(_) => usize::MAX,
+    }
+}
+
+/// The operators of a graph's nodes, by name.
+fn nodes(g: &Graph) -> Vec<(String, String, i64)> {
+    g.nodes.iter().map(|n| (n.name.clone(), n.op_type.clone(), n.version)).collect()
+}
+
+/// What the mutations of a graph give.
+#[derive(Debug, Default)]
+pub(super) struct Outcome {
+    /// Mutations the fusion still fuses.
+    pub(super) fused: usize,
+    /// Mutations it refuses.
+    pub(super) refused: usize,
+}
+
+/// Runs `fuse` on every mutation of the graph `build` gives, which `fuse` must fuse into at least one node of operator
+/// key `fused` (as [`super::count`] counts it), and checks the two rules of this module. With several transformers
+/// one may change a copy another refuses: then only the first rule is `strict`.
+pub(super) fn check_mutations(
+    build: &dyn Fn() -> (Graph, Vec<Weight<'static>>),
+    fuse: &dyn Fn(&mut Graph, &mut Vec<Weight<'static>>),
+    fused: &str,
+    strict: bool,
+) -> Outcome {
+    let (g0, w0) = build();
+    let (mut g, mut w) = (g0.clone(), w0.clone());
+    fuse(&mut g, &mut w);
+    assert!(super::count(&g, fused) > 0, "the original graph fuses into {fused}");
+    let mut outcome = Outcome::default();
+    for m in mutations(&g0) {
+        let Some((mut g, mut w)) = apply(&g0, &w0, m) else { continue };
+        let before =
+            (nodes(&g), w.iter().map(|x| (x.dims.clone(), x.data.clone())).collect::<Vec<_>>());
+        let fused_before = super::count(&g, fused);
+        eprintln!(
+            "MUTATION {} {m:?} {}",
+            g0.name,
+            g0.nodes.get(mutated_node(m)).map_or("", |n| n.name.as_str())
+        );
+        fuse(&mut g, &mut w);
+        if super::count(&g, fused) > fused_before {
+            outcome.fused += 1;
+        } else {
+            outcome.refused += 1;
+            if !strict {
+                continue;
+            }
+            let after =
+                (nodes(&g), w.iter().map(|x| (x.dims.clone(), x.data.clone())).collect::<Vec<_>>());
+            assert!(before.0 == after.0, "{m:?}: a graph left unfused keeps its nodes");
+            // A fusion may leave a new weight it prepared (the embedding fusion folds a position embedding first).
+            assert!(
+                after.1.starts_with(&before.1),
+                "{m:?}: a graph left unfused keeps its weights"
+            );
+        }
+    }
+    outcome
+}

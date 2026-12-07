@@ -235,7 +235,8 @@ fn match_at(
         return None;
     }
     nodes.extend([tanh, add2, mul6, mul5]);
-    Some((nodes, formula.input))
+    // The `FastGelu` writes the output of the last `Mul`: no other value of the match may have a reader left.
+    graph.reads_stay_inside(&nodes, &[output0(graph, mul5)]).then_some((nodes, formula.input))
 }
 
 impl GraphTransformer for FastGeluFusion {

@@ -418,7 +418,11 @@ impl GraphTransformer for LayerNormFusion {
                 continue;
             }
             modified |= recurse(self, graph, weights, index, level)?;
-            let Some(m) = match_layer_norm(graph, weights, index) else { continue };
+            let Some(m) = match_layer_norm(graph, weights, index)
+                .filter(|m| graph.can_finalize_fusion(&m.nodes))
+            else {
+                continue;
+            };
             let base = graph.node(m.mul).map(|n| format!("{}/LayerNormFusion/", n.name));
             let name = graph.generate_node_name(&base.unwrap_or_default());
             let node =
@@ -600,7 +604,9 @@ impl GraphTransformer for SimplifiedLayerNormFusion {
                 continue;
             }
             modified |= recurse(self, graph, weights, index, level)?;
-            let Some(m) = match_simplified(graph, weights, index, SKIP_DEVICE_CHECK) else {
+            let Some(m) = match_simplified(graph, weights, index, SKIP_DEVICE_CHECK)
+                .filter(|m| graph.can_finalize_fusion(&m.nodes))
+            else {
                 continue;
             };
             let base = graph.node(m.mul).map(|n| format!("{}/SimplifiedLayerNormFusion/", n.name));

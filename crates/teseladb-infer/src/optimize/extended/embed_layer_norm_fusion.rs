@@ -450,6 +450,10 @@ fn fuse_sub_graph(
         return false;
     }
     let (Some(ids), Some(segment)) = (input_ids, segment_ids) else { return false };
+    let taken = [word_gather, segment_gather, add_node, layer_norm_add, layer_norm];
+    if !graph.reads_stay_inside(&taken, &[output0(graph, layer_norm)]) {
+        return false;
+    }
     create_embed_layer_norm_node(
         graph,
         ids,
@@ -461,7 +465,7 @@ fn fuse_sub_graph(
     if let Some(&first) = nodes_to_remove.first() {
         remove_nodes_with_one_output_bottom_up(graph, first);
     }
-    for n in [word_gather, segment_gather, add_node, layer_norm_add, layer_norm] {
+    for n in taken {
         graph.remove_node(n);
     }
     true
@@ -499,11 +503,15 @@ fn fuse_sub_graph_distil_bert(
         return false;
     }
     let Some(ids) = input_ids else { return false };
+    let taken = [word_gather, add_node, layer_norm];
+    if !graph.reads_stay_inside(&taken, &[output0(graph, layer_norm)]) {
+        return false;
+    }
     create_embed_layer_norm_node(graph, ids, None, word_embedding, position_embedding, layer_norm);
     if let Some(&first) = nodes_to_remove.first() {
         remove_nodes_with_one_output_bottom_up(graph, first);
     }
-    for n in [word_gather, add_node, layer_norm] {
+    for n in taken {
         graph.remove_node(n);
     }
     true

@@ -317,3 +317,40 @@ fn embed_layer_norm_fusion_multiple() {
 fn embed_layer_norm_fusion_multiple_op_set13() {
     fused(load(graphs::embed_layer_norm_multiple_opset13()), &MULTIPLE);
 }
+
+/// Every malformed copy of each graph the fusion takes is refused unchanged, or fused into a graph that passes its
+/// checks (026 T374).
+#[test]
+fn embed_layer_norm_fusion_refuses_or_keeps_valid_every_malformed_graph() {
+    let builders: [fn() -> (Builder, i64); 19] = [
+        graphs::embed_layer_norm_format1,
+        graphs::embed_layer_norm_format2,
+        graphs::embed_layer_norm_format3,
+        graphs::embed_layer_norm_format3_opset13,
+        graphs::embed_layer_norm_format3_no_cast,
+        graphs::embed_layer_norm_format3_no_cast_opset13,
+        graphs::embed_layer_norm_format4,
+        graphs::embed_layer_norm_format5,
+        graphs::embed_layer_norm_format5_opset13,
+        graphs::embed_layer_norm_format6,
+        graphs::embed_layer_norm_format6_opset13,
+        graphs::embed_layer_norm_format7,
+        graphs::embed_layer_norm_format7_opset13,
+        graphs::embed_layer_norm_format8,
+        graphs::embed_layer_norm_format8_opset13,
+        graphs::embed_layer_norm_format9,
+        graphs::embed_layer_norm_format9_opset13,
+        graphs::embed_layer_norm_multiple,
+        graphs::embed_layer_norm_multiple_opset13,
+    ];
+    let op = contrib("EmbedLayerNormalization");
+    for build in builders {
+        let outcome = super::mutations::check_mutations(
+            &|| load(build()),
+            &|g, w| run_embed_layer_norm_fusion(g, w),
+            &op,
+            true,
+        );
+        assert!(outcome.refused > 0, "{outcome:?}");
+    }
+}
