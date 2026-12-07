@@ -592,8 +592,9 @@ impl EmbedWorkload {
                 let written = text.as_deref().filter(|t| !t.is_empty());
                 // A version that puts again the text of the one just before it, whose derived
                 // write applied, gets a copy of that one's vectors (026 FR-066,
-                // `derived-writes.md`).
-                if let Some(t) = written.filter(|_| next == 0) {
+                // `derived-writes.md`). Not under the GC threshold: there the one before it has its
+                // successor under the threshold, and its order is a «no vector» (it was replaced).
+                if let Some(t) = written.filter(|_| next == 0 && version > gc) {
                     let before = read::read_at(&lsm, disk, &document, just_below(version));
                     let origin = before.ok().flatten().filter(|(from, v)| {
                         v.as_slice() == t.as_bytes()

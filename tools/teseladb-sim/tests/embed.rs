@@ -105,6 +105,17 @@ fn a_replica_waiting_for_a_snapshots_data_is_not_looked_at_seed_55() {
     passes(FaultPlan::Default, 55);
 }
 
+/// Seeds 151, 196, 278, 521 and 598: a version under the GC threshold that puts again the text
+/// of the one before it was ordered as a copy of it, but that one's successor is under the
+/// threshold too, so its order was a «no vector» and the copy stored no vectors. The leader copies
+/// only from a version whose successor is above the threshold (026 FR-066).
+#[test]
+fn a_version_under_the_gc_threshold_is_not_a_copy_of_the_one_before_it() {
+    for seed in [151, 196, 278, 521, 598] {
+        passes(FaultPlan::Default, seed);
+    }
+}
+
 #[test]
 fn with_the_inference_threads_slow_and_failing_the_graph_index_and_its_rerank_keep_the_oracle() {
     passes(FaultPlan::None, 2);
