@@ -1,7 +1,9 @@
 //! The original's `ValidateCommonRnnInputs` called directly (026 T374): each shape and length it refuses, in the
 //! standard layout and in the transposed one of the quantized operators, with its message.
 
-use crate::rnn::helpers::{CommonInputs, validate_common_rnn_inputs, validate_rnn_inputs_of_layout};
+use crate::rnn::helpers::{
+    CommonInputs, validate_common_rnn_inputs, validate_rnn_inputs_of_layout,
+};
 
 /// One direction, 3 gates of a hidden size of 2 (a GRU), a sequence of 4 over a batch of 2 with 5 inputs.
 const X: [i64; 3] = [4, 2, 5];
@@ -70,7 +72,10 @@ fn sequence_lengths_of_the_wrong_shape_or_out_of_range_are_refused() {
     let lens = [1, 1];
     for shape in [&[][..], &[3], &[2, 1]] {
         let got = refusal(&CommonInputs { sequence_lens: Some((shape, &lens)), ..inputs(&W, &R) });
-        assert!(got.contains("Input sequence_lens must have shape {2}. Actual:"), "{shape:?}: {got}");
+        assert!(
+            got.contains("Input sequence_lens must have shape {2}. Actual:"),
+            "{shape:?}: {got}"
+        );
     }
     for lens in [[-1, 2], [2, 5]] {
         let got = refusal(&CommonInputs { sequence_lens: Some((&[2], &lens)), ..inputs(&W, &R) });
