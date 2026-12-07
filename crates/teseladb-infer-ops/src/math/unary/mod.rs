@@ -541,4 +541,5 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

@@ -127,6 +127,7 @@ fn constant_weight<'w>(node: &Node, graph: &Graph) -> Result<(u32, Lifted<'w>), 
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::lift_constants;
     use crate::model::{AttrValue, Attribute, Graph, Node, TensorValue, Value};

@@ -24,6 +24,7 @@ pub mod registry;
 pub mod standard;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 use std::collections::BTreeSet;

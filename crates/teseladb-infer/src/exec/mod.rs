@@ -17,10 +17,13 @@ pub mod parallel;
 pub mod registry;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod kernel_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod parallel_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 pub use arena::{AllocatorStats, Arena};

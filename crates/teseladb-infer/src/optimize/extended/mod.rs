@@ -40,6 +40,7 @@ pub mod skip_layer_norm_fusion;
 pub mod utils;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 pub use attention_fusion::AttentionFusion;

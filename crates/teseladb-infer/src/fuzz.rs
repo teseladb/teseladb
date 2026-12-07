@@ -143,6 +143,7 @@ pub fn graph_model(rng: &mut StdRng) -> (Model, Vec<Weight<'static>>) {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod targets {
     use std::time::Instant;
 

@@ -19,10 +19,13 @@ pub mod parser;
 pub mod symbolic;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod contrib_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod function_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 use std::borrow::Cow;

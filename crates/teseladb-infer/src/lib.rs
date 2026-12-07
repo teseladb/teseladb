@@ -17,11 +17,13 @@
 //! - [`plan`], validation, preparation, the order of execution and the memory plan.
 //! - [`exec`], the execution frame, the budget of a job, control flow and the split of work over threads.
 #![forbid(unsafe_code)]
+#![cfg_attr(coverage, feature(coverage_attribute))]
 
 pub mod exec;
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod miri_sample;
 pub mod model;
 pub mod onnx;

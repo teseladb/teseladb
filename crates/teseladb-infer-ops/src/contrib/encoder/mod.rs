@@ -53,26 +53,38 @@ mod simplified_layer_norm;
 mod skip_layer_norm;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod attention_split_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod attention_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod attention_threads_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod embed_layer_norm_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod group_query_attention_flash_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod group_query_attention_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod linear_attention_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod mrotary_embedding_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod multihead_attention_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod rotary_embedding_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod simplified_layer_norm_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod skip_layer_norm_tests;

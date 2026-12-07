@@ -16,6 +16,7 @@
 //! - [`contrib`], operators outside the standard domain.
 //! - [`cpu`], the math kernels a kernel computes with, those of the CPU the model is prepared for.
 #![forbid(unsafe_code)]
+#![cfg_attr(coverage, feature(coverage_attribute))]
 
 pub mod activation;
 pub mod contrib;
@@ -30,6 +31,7 @@ pub(crate) mod spans;
 pub mod tensor;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 use teseladb_infer::exec::{KernelRegistry, KernelRegistryError};

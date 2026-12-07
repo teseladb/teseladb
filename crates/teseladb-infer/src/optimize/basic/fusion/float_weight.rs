@@ -142,6 +142,7 @@ impl FloatWeight {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::FloatWeight;
     use crate::tensor::DataType;

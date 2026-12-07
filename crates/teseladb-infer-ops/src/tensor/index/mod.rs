@@ -113,4 +113,5 @@ mod select;
 mod top_k;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

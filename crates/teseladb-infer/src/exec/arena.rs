@@ -94,5 +94,6 @@ impl Arena {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 #[path = "arena_tests.rs"]
 mod tests;

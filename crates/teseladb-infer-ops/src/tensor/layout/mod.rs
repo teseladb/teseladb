@@ -292,36 +292,53 @@ mod transpose;
 mod trilu;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod bit_cast_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod cast_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod concat_split_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod constant_of_shape_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod dropout_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod expand_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod eye_like_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod one_hot_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod pad_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod range_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod reshape_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod reverse_sequence_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod slice_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tile_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod transpose_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod trilu_tests;

@@ -57,6 +57,7 @@ pub(crate) struct Split<'a> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::compute_output_stride;
 
