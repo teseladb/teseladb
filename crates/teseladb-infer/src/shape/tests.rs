@@ -21,6 +21,7 @@ use crate::onnx::{Limits, NoExternalFiles};
 use crate::tensor::{DataType, Dim};
 
 mod context;
+mod contrib_quantized;
 mod families;
 mod formats;
 mod generators;

@@ -30,6 +30,8 @@ use crate::plan::memory_plan::PlanCache;
 use crate::plan::prepare::{PreparedModel, prepare};
 use crate::tensor::{DataType, Dim, JobMemory, SymbolicShape, Tensor, TensorError, TensorShape};
 
+mod registry_cases;
+
 /// The standard opset of the test models.
 const OPSET: i64 = 17;
 /// The first versions of the schemas the test kernels are registered for, at [`OPSET`].
