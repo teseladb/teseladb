@@ -20,6 +20,8 @@ use crate::model::{AttrValue, Loaded, load};
 use crate::onnx::{Limits, NoExternalFiles};
 use crate::tensor::{DataType, Dim};
 
+mod propagation;
+
 /// The cases, one block each (format in `shape_cases.py`).
 const CASES: &str = include_str!("testdata/inference_cases.txt");
 /// Under Miri, every this many cases run; the rest run natively.

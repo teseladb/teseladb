@@ -114,7 +114,7 @@ pub struct DataPropagationContext<'a> {
     pub(crate) node: &'a Node,
     pub(crate) inputs: Vec<Option<TypeInfo>>,
     pub(crate) data: Vec<Option<ShapeData>>,
-    pub(crate) written: Vec<Option<ShapeData>>,
+    pub(crate) written: Option<ShapeData>,
 }
 
 impl<'a> DataPropagationContext<'a> {
@@ -125,14 +125,14 @@ impl<'a> DataPropagationContext<'a> {
         inputs: Vec<Option<TypeInfo>>,
         data: Vec<Option<ShapeData>>,
     ) -> DataPropagationContext<'a> {
-        let written = vec![None; node.outputs.len()];
-        DataPropagationContext { node, inputs, data, written }
+        DataPropagationContext { node, inputs, data, written: None }
     }
 
-    /// The data written to each output.
+    /// The data written to each output: every propagation writes only the first one, so the list has one element
+    /// (zipped with the node's outputs, it gives nothing to a node without outputs).
     #[must_use]
     pub fn into_outputs(self) -> Vec<Option<ShapeData>> {
-        self.written
+        vec![self.written]
     }
 
     fn input_data(&self, i: usize) -> Option<&ShapeData> {
@@ -151,10 +151,8 @@ impl<'a> DataPropagationContext<'a> {
         self.attribute(name).and_then(Attribute::as_int).unwrap_or(default)
     }
 
-    fn write(&mut self, o: usize, data: ShapeData) {
-        if let Some(slot) = self.written.get_mut(o) {
-            *slot = Some(data);
-        }
+    fn write(&mut self, data: ShapeData) {
+        self.written = Some(data);
     }
 
     /// Whether the `axis` attribute names the first axis; `default_zero` when the node leaves it out.
@@ -198,7 +196,7 @@ pub fn shape(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFailur
     let (start, end) = shape_range(ctx, dims.len());
     let out =
         dims.get(start..end.max(start)).unwrap_or_default().iter().map(ShapeValue::of).collect();
-    ctx.write(0, ShapeData::list(out));
+    ctx.write(ShapeData::list(out));
     Ok(())
 }
 
@@ -210,7 +208,7 @@ pub fn shape(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFailur
 pub fn size(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFailure> {
     if let Some(d) = ctx.input_data(0) {
         let n = i64::try_from(d.dims.len()).unwrap_or(i64::MAX);
-        ctx.write(0, ShapeData::list(vec![ShapeValue::Value(n)]));
+        ctx.write(ShapeData::list(vec![ShapeValue::Value(n)]));
     }
     Ok(())
 }
@@ -222,7 +220,7 @@ pub fn size(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFailure
 /// Never.
 pub fn pass_through(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFailure> {
     if let Some(d) = ctx.input_data(0).cloned() {
-        ctx.write(0, d);
+        ctx.write(d);
     }
     Ok(())
 }
@@ -244,7 +242,7 @@ pub fn concat(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFailu
         }
     }
     if !out.is_empty() {
-        ctx.write(0, ShapeData::list(out));
+        ctx.write(ShapeData::list(out));
     }
     Ok(())
 }
@@ -273,7 +271,7 @@ pub fn gather(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFailu
         out.push(data.dims[i].clone());
     }
     if !out.is_empty() {
-        ctx.write(0, ShapeData { dims: out, scalar: indices.scalar });
+        ctx.write(ShapeData { dims: out, scalar: indices.scalar });
     }
     Ok(())
 }
@@ -337,7 +335,7 @@ pub fn slice(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFailur
         i += step;
     }
     if !out.is_empty() {
-        ctx.write(0, ShapeData::list(out));
+        ctx.write(ShapeData::list(out));
     }
     Ok(())
 }
@@ -408,7 +406,7 @@ fn known_list_and_axes(
 pub fn squeeze(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFailure> {
     let Some(data) = ctx.input_data(0).cloned() else { return Ok(()) };
     if data.scalar {
-        ctx.write(0, data);
+        ctx.write(data);
         return Ok(());
     }
     if let Some((values, axes)) = known_list_and_axes(ctx, &data) {
@@ -418,7 +416,7 @@ pub fn squeeze(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFail
             .filter(|&(i, &v)| if axes.is_empty() { v != 1 } else { !axes.contains(&i) })
             .map(|(_, &v)| ShapeValue::Value(v))
             .collect();
-        ctx.write(0, ShapeData::list(kept));
+        ctx.write(ShapeData::list(kept));
         return Ok(());
     }
     let squeezes = match axes(ctx) {
@@ -426,9 +424,9 @@ pub fn squeeze(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFail
         None => ctx.node.inputs.get(1).is_none_or(Option::is_none),
     };
     if squeezes && data.dims.len() == 1 {
-        ctx.write(0, ShapeData::scalar(data.dims[0].clone()));
+        ctx.write(ShapeData::scalar(data.dims[0].clone()));
     } else if !squeezes {
-        ctx.write(0, data);
+        ctx.write(data);
     }
     Ok(())
 }
@@ -442,7 +440,7 @@ pub fn squeeze(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFail
 pub fn unsqueeze(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFailure> {
     let Some(data) = ctx.input_data(0).cloned() else { return Ok(()) };
     if data.scalar && axes(ctx).is_some_and(|a| a.len() == 1 && (a[0] == 0 || a[0] == -1)) {
-        ctx.write(0, ShapeData::list(data.dims));
+        ctx.write(ShapeData::list(data.dims));
     } else if let Some((values, axes)) = known_list_and_axes(ctx, &data)
         && !axes.is_empty()
     {
@@ -453,7 +451,7 @@ pub fn unsqueeze(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFa
             }
             out.push(ShapeValue::Value(v));
         }
-        ctx.write(0, ShapeData::list(out));
+        ctx.write(ShapeData::list(out));
     }
     Ok(())
 }
@@ -492,7 +490,7 @@ fn arith(ctx: &mut DataPropagationContext<'_>, op: Arith) -> Result<(), Inferenc
             v.map_or(ShapeValue::Unknown, ShapeValue::Value)
         })
         .collect();
-    ctx.write(0, ShapeData { dims: out, scalar: a.scalar && b.scalar });
+    ctx.write(ShapeData { dims: out, scalar: a.scalar && b.scalar });
     Ok(())
 }
 
