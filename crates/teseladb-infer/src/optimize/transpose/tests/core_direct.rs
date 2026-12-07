@@ -9,6 +9,7 @@ use crate::optimize::tests::{Builder, ty};
 use crate::optimize::transpose::api::Api;
 use crate::optimize::transpose::core::{
     Ctx, normalize_input_ranks, permute_1d_constant, transpose_input, transpose_outputs,
+    unsqueeze_input,
 };
 use crate::optimize::transpose::quant::{
     QuantizationMode, QuantizeAttrs, check_qdq_node_pair_match,
@@ -107,6 +108,24 @@ fn transposes_after_the_outputs_a_node_has() {
     transpose_outputs(&mut ctx, split, &[1, 0]);
     assert_eq!(count(&ctx.api, "Transpose"), 1);
     assert_eq!(ctx.api.outputs(split)[1], None);
+}
+
+#[test]
+fn inputs_a_node_does_not_have_are_left_alone() {
+    let mut b = Builder::named("missing");
+    b.input("x", ty(DataType::F32, &[2, 3]));
+    let clip = b.node("clip", "Clip", &["x", ""], &["y"]);
+    b.output("y");
+    let mut weights = b.weights;
+    let mut editor = Editor::new(b.graph);
+    let api = Api::new(&mut editor, &mut weights, OPSET);
+    let mut ctx = Ctx { api, opset: OPSET, cost_check: None };
+    for i in [1, 5] {
+        transpose_input(&mut ctx.api, clip, i, &[1, 0], &[1, 0]);
+        unsqueeze_input(&mut ctx, clip, i, &[0]);
+    }
+    assert_eq!(count(&ctx.api, "Transpose") + count(&ctx.api, "Unsqueeze"), 0);
+    assert_eq!(ctx.api.inputs(clip), vec![ctx.api.input(clip, 0), None]);
 }
 
 #[test]

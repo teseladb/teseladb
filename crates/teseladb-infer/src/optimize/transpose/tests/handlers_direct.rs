@@ -110,6 +110,9 @@ fn reductions_of_axes_they_cannot_follow_are_refused() {
     let (mut b, node) = unary("ReduceSum", &["axes"], None);
     b.input("axes", ty(DataType::I64, &[1]));
     assert!(!run(b, 13, node, handle_reduce_ops, no_change), "axes that are not a weight");
+    let (mut b, node) = unary("ReduceSum", &["axes"], None);
+    i64_weight(&mut b, "axes", &[2]);
+    assert!(!run(b, 13, node, handle_reduce_ops, no_change), "an axis weight past the rank");
 }
 
 fn i64_weight(b: &mut Builder, name: &str, values: &[i64]) -> u32 {
