@@ -1902,6 +1902,7 @@ impl RangeHost {
             }
             // Every view is built at the poll that publishes it (only the faulty variant
             // `sql_closed_mark_stale_after_idle` keeps the last one while no statement asks).
+            #[cfg(teseladb_bug = "sql_closed_mark_stale_after_idle")]
             if crate::closed_ts::view_kept(closing)
                 && let Some(kept) = self.views.get(*g)
             {

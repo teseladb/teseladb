@@ -1193,6 +1193,11 @@ mod tests {
         };
         let (o, v) = &stored_values(&w)[0];
         assert_eq!(passage_of(&key(*o), v).unwrap(), p);
+        // A vector whose bytes are not whole floats is no passage an order writes.
+        let torn = [v.as_slice(), &[0]].concat();
+        assert!(
+            matches!(passage_of(&key(*o), &torn), Err(DerivedReadError::Stored(k)) if k == key(*o))
+        );
     }
 
     #[test]

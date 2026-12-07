@@ -595,6 +595,9 @@ fn sized_writes_and_a_sized_recount_keep_the_bytes_of_each_collection_exact() {
     assert!(r.sm.counts().sized());
     assert_eq!(r.sm.doc_counts().and_then(|c| c.get(&coll)).copied(), Some(3));
     assert_eq!(r.sm.counts().sizes.get(&coll), Some(&(200, 40)));
+    // `collStats` reads the documents with their bytes of BSON and of keys.
+    assert_eq!(r.sm.doc_tally(coll), Some((3, 200, 40)));
+    assert_eq!(r.sm.doc_tally((0x6100_0000, 9)), Some((0, 0, 0)), "a collection with none");
 }
 
 /// 007 FR-039: a leader's count is taken only when the replica can add every counted write since it. A count at an
@@ -937,6 +940,22 @@ fn a_recount_after_the_intents_clears_their_number_and_its_key() {
     assert_eq!(r.sm.counts().sizes.get(&empty), None, "no bytes, none kept");
     let r = r.restart();
     assert_eq!(r.sm.unresolved_intents(), Some(0), "read back as 0");
+}
+
+/// 007 FR-039: a resolution of more intents than the range counts (a number from before the counts were exact)
+/// leaves the counts estimated, and the entry writes their key once.
+#[test]
+fn a_resolution_of_intents_the_counts_never_held_leaves_them_estimated() {
+    let (a, b) = (doc_key(4, b"a"), doc_key(4, b"b"));
+    let mut r = Replica::new();
+    r.apply(1, ts(10), &counted(&a, 1)).unwrap();
+    assert_eq!(r.sm.unresolved_intents(), Some(0));
+    r.apply(2, ts(20), &resolve(&[&b], ts(20), 1)).unwrap();
+    assert_eq!(r.sm.doc_counts(), None, "estimated");
+    assert_eq!(r.sm.counts().dirty_at, 2);
+    assert_eq!(r.get(&local(0x11), ts(20)), Some(0u64.to_be_bytes().to_vec()));
+    let r = r.restart();
+    assert_eq!(r.sm.counts().dirty_at, 2, "kept on disk");
 }
 
 /// The local key `sub` of the test range.

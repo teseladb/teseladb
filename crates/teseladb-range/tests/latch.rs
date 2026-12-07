@@ -282,4 +282,9 @@ fn the_holder_of_keys_is_the_pipelined_write_first_then_the_latched_one() {
     assert!(!spans.any_in(b"c", b"a"), "an empty span holds nothing");
     assert!(!spans.any_in(b"b", b"b"));
     assert_eq!(format!("{spans:?}"), "SpanKeys { keys: 2 }");
+    // A write that does not go on pipelined writes waits for the one of a key it would add.
+    let c = b"c".to_vec();
+    let third = latches.acquire(std::slice::from_ref(&c)).unwrap();
+    assert_eq!(latches.extend(third, std::slice::from_ref(&a)), Err(first));
+    assert!(!latches.is_held(b"d"), "nothing taken");
 }

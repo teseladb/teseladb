@@ -209,6 +209,26 @@ fn a_freeze_refuses_writes_and_intents_of_documents_dated_below_the_cut() {
     assert_eq!(apply(&mut sm, G, 6, ts(15), &write(b"\x01g", undated)), applied(15));
     assert_eq!(apply(&mut sm, G, 7, ts(16), &write(OUTSIDE, dated(10))), applied(16));
     assert_eq!(sm.archive().cut_of(b"\x01d"), Some(("t", CUT)));
+    // A value that is not a document, and an intent of a document dated at the cut, go through.
+    let other = Put { key: b"\x01h".to_vec(), value_type: 3, value: dated(10) };
+    let c = Command::Write {
+        puts: vec![other],
+        deletes: vec![],
+        dedup: None,
+        live_delta: 0,
+        docs: None,
+    };
+    assert_eq!(apply(&mut sm, G, 8, ts(17), &c), applied(17));
+    let intent = Command::PutIntents {
+        txn: TxnId(6),
+        record_key: record_key(TxnId(6)),
+        intents: vec![IntentPut {
+            key: b"\x01i".to_vec(),
+            op: IntentOp::Put { value_type: DOCUMENT_VALUE, value: dated(CUT) },
+            replaces: None,
+        }],
+    };
+    assert_eq!(apply(&mut sm, G, 9, ts(18), &intent), applied(18));
 }
 
 #[test]
@@ -259,8 +279,14 @@ fn a_release_notes_the_next_window_below_the_cut_and_reads_hide_it_from_its_mark
     assert!(!a.hides_stored(b"\x01d", &stored(600), ts(14)));
     assert!(!a.hides_stored(b"\x01d", &stored(100), ts(13)));
     assert!(!a.hides_stored(b"\x01d", &[teseladb_lsm::HISTORY_VALUE, 1], ts(14)));
+    // Dates past every window released at the mark hide nothing.
+    assert_eq!(a.block(b"\x01d", b"\x01e", Some((600, 900)), ts(14)), Hide::Nothing);
     // The next window starts where this one ends.
     assert_eq!(apply(&mut sm, G, 7, ts(16), &release(FROM, TO, 500, CUT, 2)), applied(16));
+    // Dates across both windows: no one window holds the whole block, each document is looked at.
+    let a = sm.archive();
+    assert_eq!(a.block(b"\x01d", b"\x01e", Some((400, 600)), ts(16)), Hide::Each);
+    assert_eq!(a.block(b"\x01d", b"\x01e", Some((600, 900)), ts(16)), Hide::All);
 }
 
 #[test]

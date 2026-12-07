@@ -51,14 +51,17 @@ impl RangeHost {
         {
             return false;
         }
-        if !matches!(l.recount, RecountJob::Counting { .. }) {
+        let (base, mut scan) = match std::mem::take(&mut l.recount) {
+            RecountJob::Counting { base, scan } => (base, scan),
             // The view and the entry are taken together: nothing applies in between.
-            let scan = Box::new(DocScan::new(&lsm, &start, &end));
-            l.recount = RecountJob::Counting { base: applied, scan };
-        }
-        let RecountJob::Counting { base, scan } = &mut l.recount else { return false };
-        let base = *base;
-        let Some(done) = scan.step(&lsm) else { return false };
+            RecountJob::Idle | RecountJob::Until(_) => {
+                (applied, Box::new(DocScan::new(&lsm, &start, &end)))
+            }
+        };
+        let Some(done) = scan.step(&lsm) else {
+            l.recount = RecountJob::Counting { base, scan };
+            return false;
+        };
         l.recount = RecountJob::Until(now + RECOUNT_EVERY);
         let Recount::Counted(docs, sizes) = done else { return false };
         let counts = docs.into_iter().collect();

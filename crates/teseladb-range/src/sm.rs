@@ -1568,9 +1568,9 @@ impl RangeSm {
     }
 
     /// Whether a document `value` of type `value_type` written at `key` is refused by a cut
-    /// (025 FR-065). A range without cuts reads nothing of it.
+    /// (025 FR-065). Asked only of a range with cuts: one without reads nothing of it.
     fn frozen_put(&self, key: &[u8], value_type: u8, value: &[u8]) -> bool {
-        if self.archive.is_empty() || value_type != teseladb_lsm::DOCUMENT_VALUE {
+        if value_type != teseladb_lsm::DOCUMENT_VALUE {
             return false;
         }
         teseladb_keys::stored::raw(value).is_ok_and(|doc| self.archive.refuses(key, doc))
