@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use teseladb_hlc::{ClockGuard, Hlc, LOGICAL_BITS, Next};
 
 use teseladb_raft::{
-    ConfChange, ConfState, Entry, EntryKind, LogStore, Message, MessageType, ProposeError,
-    RaftConfig, RawNode, Ready, Role, Snapshot, Status,
+    ConfChange, ConfState, Entry, EntryKind, LeaderChange, LogStore, Message, MessageType,
+    ProposeError, RaftConfig, RawNode, Ready, Role, Snapshot, Status,
 };
 use teseladb_raftlog::{
     CoreStore, IoDone, IoOp, LogEntry, ReadToken, ReleaseProvider, SnapshotMeta, Ticket,
@@ -515,9 +515,31 @@ pub struct MultiRaftCore<S: StateMachine> {
     /// The nodes that sent a group this core leads a message while its configuration does not
     /// have them, since [`MultiRaftCore::take_outsiders`].
     outsiders: BTreeSet<(GroupId, NodeId)>,
+    /// The changes of the leader each group's replica knows, with the core's wall clock when it
+    /// saw them, until the host takes them ([`MultiRaftCore::take_leader_changes`]).
+    leader_changes: VecDeque<(GroupId, LeaderChange, u64)>,
 }
 
+/// Leader changes a core keeps while its host does not take them: the oldest go first.
+const CORE_LEADER_CHANGES_KEPT: usize = 4096;
+
 impl<S: StateMachine> MultiRaftCore<S> {
+    /// The changes of the leader each group's replica knows since the last call, with the core's
+    /// wall clock (ms) when it saw them: what the node's log says of each range's leader change.
+    pub fn take_leader_changes(&mut self) -> Vec<(GroupId, LeaderChange, u64)> {
+        self.leader_changes.drain(..).collect()
+    }
+
+    fn keep_leader_changes(&mut self, g: GroupId) {
+        let Some(grp) = self.groups.get_mut(&g) else { return };
+        for c in grp.raw.take_leader_changes() {
+            if self.leader_changes.len() == CORE_LEADER_CHANGES_KEPT {
+                self.leader_changes.pop_front();
+            }
+            self.leader_changes.push_back((g, c, self.wall_ms));
+        }
+    }
+
     /// The groups this core leads that heard from a node their configuration does not have, with
     /// that node, since the last call: a replica removed from the group that never learnt it.
     pub fn take_outsiders(&mut self) -> BTreeSet<(GroupId, NodeId)> {
@@ -550,6 +572,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
             forwarded: Vec::new(),
             snapshot_data: Vec::new(),
             observations: Vec::new(),
+            leader_changes: VecDeque::new(),
             rolled_back: Vec::new(),
             rolled_counts: (0, 0, 0),
             reassembly: Reassembly::default(),
@@ -1879,6 +1902,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
             let rd = grp.raw.ready(&GroupStore::new(&self.store, g), &mut self.rng);
             self.handle_ready(g, rd);
         }
+        self.keep_leader_changes(g);
         if self.groups.get(&g).is_some_and(|grp| grp.raw.read_round_due()) {
             self.read_rounds.insert(g);
         }

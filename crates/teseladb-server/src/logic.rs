@@ -2465,6 +2465,7 @@ impl CoreLogic for NodeLogic {
         self.now = now;
         self.wall_ms = wall_ms;
         self.core.on_tick(now, wall_ms);
+        crate::leader_log::tell(self.core.take_leader_changes());
         let due = self.me.is_some() && self.liveness.due(now);
         let load = self.node_load(now, due);
         self.publish_presence();

@@ -7,6 +7,7 @@ use teseladb_types::{Bytes, GroupId, Nanos, NodeId, Rng};
 
 use crate::conf::{ConfChange, ConfChangeKind, ConfState};
 use crate::config::RaftConfig;
+use crate::leader_change::{ElectionStart, LeaderChange, LeaderChangeCause, LeaderChanges};
 use crate::log::{LogGap, LogStore, RaftLog};
 use crate::message::{Entry, EntryKind, HardState, Message, MessageType, Snapshot};
 use crate::progress::{Progress, ProgressState};
@@ -165,6 +166,8 @@ pub struct RawNode {
     /// A committed configuration change whose entry did not decode was handed out: the
     /// configuration past it is unknown, and nothing more is handed out to apply.
     conf_unknown: bool,
+    /// The changes of the leader this node knows, with their causes, until the host takes them.
+    changes: LeaderChanges,
 }
 
 impl RawNode {
@@ -223,6 +226,7 @@ impl RawNode {
             ready_number: 0,
             transfer: None,
             uncommitted_bytes: 0,
+            changes: LeaderChanges::default(),
             cfg,
         };
         n.prev_hs.commit = n.log.committed;
@@ -380,6 +384,8 @@ impl RawNode {
         self.transfer = None;
         self.election_elapsed = 0;
         self.heartbeat_elapsed = 0;
+        let start = self.changes.standing.take().unwrap_or(ElectionStart::Request);
+        self.note(LeaderChangeCause::Elected(start));
         let last = self.log.last_index(store);
         self.prs.clear();
         for m in self.conf.members().collect::<Vec<_>>() {
@@ -418,6 +424,8 @@ impl RawNode {
                 (MessageType::VoteReq, self.term, transfer_ctx)
             }
         };
+        let start = *self.changes.standing.get_or_insert(ElectionStart::Request);
+        self.note(LeaderChangeCause::Campaign(start));
         self.votes.clear();
         self.votes.insert(self.id, true);
         if self.votes_won() {
@@ -473,6 +481,8 @@ impl RawNode {
                 } else {
                     Campaign::Election { transfer_ctx: 0 }
                 };
+                self.changes.standing =
+                    Some(ElectionStart::Timeout { waited: self.election_elapsed });
                 self.campaign(kind, store, rng);
             }
         }
@@ -492,6 +502,7 @@ impl RawNode {
                 self.quorum_lost_ticks += self.cfg.election_ticks_min;
                 if self.quorum_lost_ticks >= self.cfg.step_down_ticks {
                     self.become_follower(self.term, NodeId(0), rng);
+                    self.note(LeaderChangeCause::LostQuorum);
                     return;
                 }
             }
@@ -601,15 +612,26 @@ impl RawNode {
                         return false;
                     }
                     if m.ty == MessageType::VoteReq {
+                        let cause = LeaderChangeCause::VoteRequest {
+                            from: m.from,
+                            transfer: m.ctx != 0 && m.ctx == self.term,
+                            heard_ago: self.election_elapsed,
+                            had_quorum: self.role == Role::Leader && self.has_quorum,
+                        };
                         self.become_follower(m.term, NodeId(0), rng);
+                        self.note(cause);
                     }
                 }
                 // A granted pre-vote carries the election's term (the current one + 1).
                 MessageType::PreVoteResp if !m.reject => {}
                 MessageType::AppendReq | MessageType::Heartbeat | MessageType::SnapshotReq => {
                     self.become_follower(m.term, m.from, rng);
+                    self.note(LeaderChangeCause::LeaderHeard);
                 }
-                _ => self.become_follower(m.term, NodeId(0), rng),
+                _ => {
+                    self.become_follower(m.term, NodeId(0), rng);
+                    self.note(LeaderChangeCause::NewerTermAnswer { from: m.from });
+                }
             }
         } else if m.term < self.term {
             match m.ty {
@@ -693,6 +715,7 @@ impl RawNode {
             }
             MessageType::TimeoutNow => {
                 if self.promotable() && self.role != Role::Leader {
+                    self.changes.standing = Some(ElectionStart::Transfer);
                     self.campaign(Campaign::Election { transfer_ctx: m.term }, store, rng);
                 }
             }
@@ -736,6 +759,18 @@ impl RawNode {
         }
         self.leader = from;
         self.election_elapsed = 0;
+        self.note(LeaderChangeCause::LeaderHeard);
+    }
+
+    /// Notes the leader this node knows now, if it changed, for `cause`.
+    fn note(&mut self, cause: LeaderChangeCause) {
+        self.changes.note(self.term, self.leader, cause);
+    }
+
+    /// The changes of the leader this node knows, with their causes, since the last call (at
+    /// most the last [`crate::LEADER_CHANGES_KEPT`]).
+    pub fn take_leader_changes(&mut self) -> Vec<LeaderChange> {
+        self.changes.take()
     }
 
     fn handle_vote(&mut self, m: &Message, store: &dyn LogStore) {
@@ -1210,6 +1245,7 @@ impl RawNode {
     /// Forces an election now (start-up of a single node or tests).
     pub fn campaign_now(&mut self, store: &dyn LogStore, rng: &mut Rng) {
         if self.role != Role::Leader {
+            self.changes.standing = Some(ElectionStart::Request);
             self.campaign(Campaign::Election { transfer_ctx: 0 }, store, rng);
         }
     }
@@ -1547,6 +1583,7 @@ impl RawNode {
             if !self.conf.is_voter(self.id) {
                 // The leader removed itself.
                 self.become_follower(self.term, NodeId(0), rng);
+                self.note(LeaderChangeCause::LeftVoters);
                 return true;
             }
             let last = self.log.last_index(store);

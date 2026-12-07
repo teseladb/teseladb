@@ -77,6 +77,7 @@ mod idle_flush;
 pub mod inference_pool;
 pub mod kmip;
 pub mod ldap_client;
+pub mod leader_log;
 pub mod leaders;
 pub mod liveness;
 pub mod local_zone;

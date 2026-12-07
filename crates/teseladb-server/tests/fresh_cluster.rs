@@ -545,7 +545,7 @@ fn bulk_writes_keep_their_writes_while_their_ranges_are_cut_merged_and_moved() {
     }
     eprintln!("{ran} bulk writes, {failed} failed otherwise, {moved} moves, {cut} cuts");
     assert!(enough(moved, cut), "only {moved} moves and {cut} cuts taken in {round} rounds");
-    // Why each barrier failed, as the nodes logged it.
+    // Why each barrier failed, and each change of a range's leader, as the nodes logged them.
     let why: Vec<String> = match lost.is_empty() {
         true => Vec::new(),
         false => nodes
@@ -560,7 +560,12 @@ fn bulk_writes_keep_their_writes_while_their_ranges_are_cut_merged_and_moved() {
                 lines
                     .into_iter()
                     .filter_map(|l| match l {
-                        Value::String(s) if s.contains("barrier") => Some(format!("node {k}: {s}")),
+                        Value::String(s)
+                            if s.contains("barrier")
+                                || s.contains(teseladb_server::leader_log::LEADER_CHANGED) =>
+                        {
+                            Some(format!("node {k}: {s}"))
+                        }
                         _ => None,
                     })
                     .collect::<Vec<_>>()
