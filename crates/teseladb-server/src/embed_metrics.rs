@@ -460,6 +460,14 @@ pub fn render(out: &mut String, cores: usize, indexes: &[EmbedIndexSeries]) {
     }
     prepared_series(out);
     provider_series(out);
+    // None while no provider is configured: the battery without a way out reads it (026 FR-079, SC-017, T192).
+    let name = "teseladb_embed_provider_connections_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Connections the process tried to open to embedding providers since it started.\n\
+         # TYPE {name} counter\n{name} {}",
+        crate::embed_outbound::connections_opened()
+    );
     inference::inference_series(out);
 }
 
@@ -634,6 +642,17 @@ mod tests {
         ] {
             assert!(out.lines().any(|l| l == line), "{line} in {out}");
         }
+    }
+
+    /// 026 T192 (FR-079, SC-017): the connections the process opened to embedding providers, the count the battery
+    /// without a way out reads on each node.
+    #[test]
+    fn the_connections_to_providers_have_their_series() {
+        let name = "teseladb_embed_provider_connections_total";
+        let out = rendered(1, &[]);
+        assert_eq!(out.matches(&format!("# TYPE {name} counter")).count(), 1, "{out}");
+        let line = format!("{name} {}", crate::embed_outbound::connections_opened());
+        assert!(out.lines().any(|l| l == line), "{line} in {out}");
     }
 
     fn rendered(cores: usize, indexes: &[EmbedIndexSeries]) -> String {
