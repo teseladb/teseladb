@@ -29,7 +29,7 @@ echo "docker $*" >>"$CALLS"
 [[ $1 == run ]] || exit 0
 shift
 envs=()
-while [[ $# -gt 0 && $1 != teseladb-x86_64-qemu ]]; do
+while [[ $# -gt 0 && $1 != teseladb-x86_64-qemu && $1 != teseladb-x86_64-sde ]]; do
   case $1 in
     -e) envs+=("$2"); shift 2 ;;
     -v | -w) shift 2 ;;
@@ -48,7 +48,24 @@ shift
 echo "qemu $(basename "$bin") threads=${RUST_TEST_THREADS:-unset} float=${TESELADB_INFER_FLOAT_KERNEL:-unset} quant=${TESELADB_INFER_QUANT_KERNEL:-unset} args=[$*]" >>"$CALLS"
 echo "test result: ok. 1 passed"
 EOF
-chmod +x "$WORK/bin/cargo" "$WORK/bin/docker" "$WORK/bin/qemu-x86_64"
+# The guest of the SDE image (scripts/docker/x86_64-sde-run): logs what the guest gets and runs the loop of the script
+# here with the runner it would have, SDE's launcher with the chip, which logs as qemu-x86_64 does.
+cat >"$WORK/bin/x86_64-sde-run" <<'EOF'
+#!/usr/bin/env bash
+echo "sde-run chip=${TESELADB_X86_SDE:-unset} cpus=${TESELADB_X86_SDE_CPUS:-unset} shares=${TESELADB_X86_SDE_SHARES:-unset}" >>"$CALLS"
+X86_RUNNER="sde64 -$TESELADB_X86_SDE --" exec sh -s "$@"
+EOF
+cat >"$WORK/bin/sde64" <<'EOF'
+#!/usr/bin/env bash
+chip=$1
+shift 2
+bin=$1
+shift
+echo "sde $chip $(basename "$bin") threads=${RUST_TEST_THREADS:-unset} float=${TESELADB_INFER_FLOAT_KERNEL:-unset} quant=${TESELADB_INFER_QUANT_KERNEL:-unset} args=[$*]" >>"$CALLS"
+echo "test result: ok. 1 passed"
+EOF
+chmod +x "$WORK/bin/cargo" "$WORK/bin/docker" "$WORK/bin/qemu-x86_64" "$WORK/bin/x86_64-sde-run" "$WORK/bin/sde64"
+REPO=$PWD
 
 # check <name> <expected status> <expected text in the calls> [env...] [-- script args...]
 check() {
@@ -59,7 +76,7 @@ check() {
   [[ ${1:-} == -- ]] && { shift; args=("$@"); }
   : >"$WORK/calls"
   env -u RUST_TEST_THREADS -u TESELADB_INFER_FLOAT_KERNEL -u TESELADB_INFER_QUANT_KERNEL -u TESELADB_X86_CPUS \
-    -u CARGO_BUILD_JOBS -u TESELADB_X86_TOOLS PATH="$WORK/bin:$PATH" CALLS="$WORK/calls" ${vars[@]+"${vars[@]}"} \
+    -u CARGO_BUILD_JOBS -u TESELADB_X86_TOOLS -u TESELADB_X86_SDE PATH="$WORK/bin:$PATH" CALLS="$WORK/calls" ${vars[@]+"${vars[@]}"} \
     "$SCRIPT" ${args[@]+"${args[@]}"} >"$WORK/out" 2>&1 || status=$?
   if [[ $status -eq $want ]] && grep -qF -- "$text" "$WORK/calls"; then
     passed=$((passed + 1))
@@ -128,7 +145,48 @@ if grep -q "/tools/plain" "$WORK/calls"; then
 else
   passed=$((passed + 1))
 fi
+# TESELADB_X86_SDE names a chip of Intel's Software Development Emulator (`spr`, `dmr`): the binaries run under SDE,
+# inside a full x86_64 guest of qemu-system (qemu-user has no ptrace, which SDE needs), so that the AVX-512, VNNI and
+# AMX kernels that qemu does not emulate run on any host.
+check "SDE has its own image" 0 "docker build -q -t teseladb-x86_64-sde -f scripts/docker/x86_64-sde.Dockerfile" \
+  TESELADB_X86_SDE=spr -- teseladb-infer-ops
+check "the binaries run under SDE with the chip" 0 "sde -spr unit-a threads=unset float=unset quant=unset args=[]" \
+  TESELADB_X86_SDE=spr -- teseladb-infer-ops
+check "every binary runs under SDE" 0 "sde -dmr unit-b threads=unset float=unset quant=unset args=[]" \
+  TESELADB_X86_SDE=dmr -- teseladb-infer-ops
+check "a forced kernel reaches the binaries under SDE" 0 "sde -spr unit-b threads=unset float=unset quant=amx args=[]" \
+  TESELADB_X86_SDE=spr TESELADB_INFER_QUANT_KERNEL=amx -- teseladb-infer-ops
+check "the arguments reach the binaries under SDE" 0 "sde -spr unit-a threads=2 float=avx512f quant=unset args=[--exact m_to_z::]" \
+  TESELADB_X86_SDE=spr RUST_TEST_THREADS=2 TESELADB_INFER_FLOAT_KERNEL=avx512f -- teseladb-infer-ops -- --exact m_to_z::
+check "the guest has the set's CPUs" 0 "sde-run chip=spr cpus=4 " TESELADB_X86_SDE=spr TESELADB_X86_CPUS=8-11 \
+  -- teseladb-infer-ops
+check "the guest has four CPUs without a set" 0 "sde-run chip=spr cpus=4 " TESELADB_X86_SDE=spr -- teseladb-infer-ops
+check "the guest shares the repository" 0 "shares=$REPO" TESELADB_X86_SDE=spr -- teseladb-infer-ops
+check "the guest shares the targets of linked .tools" 0 "shares=$REPO:$pinned/embed:$pinned/jars" TESELADB_X86_SDE=spr \
+  TESELADB_X86_TOOLS="$WORK/tools" -- teseladb-infer
+if grep -q '^qemu ' "$WORK/calls"; then
+  failed=$((failed + 1)); echo "FAIL a binary ran under qemu-x86_64 with TESELADB_X86_SDE" >&2
+else
+  passed=$((passed + 1))
+fi
+# A chip that is not a word of letters and digits stops the script with 2 before it builds or runs anything.
+for chip in -spr "spr x" "spr;true" ../spr SPR; do
+  : >"$WORK/calls"
+  status=0
+  env -u RUST_TEST_THREADS -u CARGO_BUILD_JOBS PATH="$WORK/bin:$PATH" CALLS="$WORK/calls" TESELADB_X86_SDE="$chip" \
+    "$SCRIPT" teseladb-infer-ops >"$WORK/out" 2>&1 || status=$?
+  if [[ $status -eq 2 && ! -s $WORK/calls ]] && grep -q 'TESELADB_X86_SDE' "$WORK/out"; then
+    passed=$((passed + 1))
+  else
+    failed=$((failed + 1)); echo "FAIL the wrong chip «${chip}» was not refused (status $status)" >&2
+  fi
+done
 check "without a set there is no cpuset" 0 "cargo jobs=unset " -- teseladb-infer-math
+if grep -q 'sde' "$WORK/calls"; then
+  failed=$((failed + 1)); echo "FAIL SDE ran without TESELADB_X86_SDE" >&2
+else
+  passed=$((passed + 1))
+fi
 if grep -q 'cpuset' "$WORK/calls"; then
   failed=$((failed + 1)); echo "FAIL a cpuset without TESELADB_X86_CPUS" >&2
 else
