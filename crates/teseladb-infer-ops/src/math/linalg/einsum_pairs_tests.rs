@@ -18,22 +18,24 @@ fn kernel(equation: &str, shapes: &[&[usize]], inputs: &[Vec<f32>], out: &[usize
 }
 
 /// The direct sum of an explicit equation of letters: every assignment of the labels, the product of the inputs'
-/// elements added to the output's element.
+/// elements added to the output's element. A label of 1 in an input is broadcast: that input reads its only element
+/// along it.
 fn direct(equation: &str, shapes: &[&[usize]], inputs: &[Vec<f32>]) -> (Vec<f32>, Vec<usize>) {
     let (lhs, rhs) = equation.split_once("->").expect("explicit");
     let terms: Vec<&str> = lhs.split(',').collect();
-    let mut sizes = BTreeMap::new();
+    let mut sizes: BTreeMap<char, usize> = BTreeMap::new();
     for (term, dims) in terms.iter().zip(shapes) {
         for (label, &dim) in term.chars().zip(dims.iter()) {
-            sizes.insert(label, dim);
+            let size = sizes.entry(label).or_insert(1);
+            *size = (*size).max(dim);
         }
     }
     let labels: Vec<char> = sizes.keys().copied().collect();
     let out_dims: Vec<usize> = rhs.chars().map(|l| sizes[&l]).collect();
     let mut out = vec![0.0f32; out_dims.iter().product()];
     let total: usize = labels.iter().map(|l| sizes[l]).product();
-    let offset = |term: &str, values: &BTreeMap<char, usize>| {
-        term.chars().fold(0, |at, l| at * sizes[&l] + values[&l])
+    let offset = |term: &str, dims: &[usize], values: &BTreeMap<char, usize>| {
+        term.chars().zip(dims).fold(0, |at, (l, &d)| at * d + if d == 1 { 0 } else { values[&l] })
     };
     for flat in 0..total {
         let mut rest = flat;
@@ -42,9 +44,13 @@ fn direct(equation: &str, shapes: &[&[usize]], inputs: &[Vec<f32>]) -> (Vec<f32>
             values.insert(*l, rest % sizes[l]);
             rest /= sizes[l];
         }
-        let product: f32 =
-            terms.iter().zip(inputs).map(|(term, data)| data[offset(term, &values)]).product();
-        out[offset(rhs, &values)] += product;
+        let product: f32 = terms
+            .iter()
+            .zip(shapes)
+            .zip(inputs)
+            .map(|((term, dims), data)| data[offset(term, dims, &values)])
+            .product();
+        out[offset(rhs, &out_dims, &values)] += product;
     }
     (out, out_dims)
 }
@@ -71,6 +77,20 @@ fn chains_of_three_operands_give_the_direct_sum() {
     check("abc,bd,ca->d", &[&[2, 3, 4], &[3, 5], &[4, 2]]);
     check("ab,cd,bc->da", &[&[2, 3], &[4, 5], &[3, 4]]);
     check("abc,dc,bd->ad", &[&[2, 3, 4], &[5, 4], &[3, 5]]);
+}
+
+/// Labels of 1 in some operands and above 1 in others, in every role of a pair: kept by both, by one, summed by both
+/// or by one, and in the output with a size only one input gives. The sizes of each product come from the checked
+/// labels, which must give the direct sum as the operands' own dimensions did.
+#[test]
+fn labels_broadcast_in_chains_give_the_direct_sum() {
+    check("ab,bc,cd->ad", &[&[2, 1], &[3, 4], &[1, 5]]);
+    check("ab,bc,cd->ad", &[&[1, 3], &[3, 1], &[4, 5]]);
+    check("abc,bd,ca->abd", &[&[2, 1, 4], &[3, 5], &[4, 1]]);
+    check("ij,jk,kl,lm->im", &[&[2, 3], &[1, 4], &[4, 1], &[1, 2]]);
+    check("ab,ab,ab->b", &[&[3, 1], &[1, 2], &[3, 2]]);
+    check("abc,abc->", &[&[1, 3, 1], &[2, 1, 4]]);
+    check("ab->b", &[&[3, 1]]);
 }
 
 /// A label of 3 in one operand and 1 (broadcast) in the other, summed away in the pair: the operand that has it sums

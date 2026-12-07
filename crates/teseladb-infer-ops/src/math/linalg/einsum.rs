@@ -84,6 +84,8 @@ pub(super) struct EinsumComputePreprocessor<'a, V: Value> {
     pub(super) subscript_indices_to_output_indices: Vec<Option<usize>>,
     /// The output's dimensions.
     pub(super) output_dims: Vec<usize>,
+    /// For each label, its dimension once the inputs are checked against each other: every input has it there or 1.
+    pub(super) label_dims: Vec<usize>,
     /// Each input homogenized: its elements (preprocessed or as given) with one dimension for each label.
     pub(super) inputs: Vec<Operand<'a, V>>,
     /// Whether an input has no element.
@@ -106,6 +108,7 @@ impl<'a, V: Value> EinsumComputePreprocessor<'a, V> {
             subscript_indices_to_last_input: Vec::new(),
             subscript_indices_to_output_indices: Vec::new(),
             output_dims: Vec::new(),
+            label_dims: Vec::new(),
             inputs: Vec::new(),
             has_empty_input: inputs.iter().any(|(_, shape)| shape.dims().contains(&0)),
         };
@@ -114,6 +117,8 @@ impl<'a, V: Value> EinsumComputePreprocessor<'a, V> {
         let right_equation = pre.parse_or_create_output_subscript(equation)?;
         pre.calculate_output_shape(&right_equation)?;
         pre.preprocess_inputs(inputs)?;
+        pre.label_dims =
+            pre.subscript_indices_to_dim_value.iter().map(|d| d.unwrap_or(1)).collect();
         Ok(pre)
     }
 
