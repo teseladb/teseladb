@@ -125,17 +125,14 @@ pub(super) fn add_clip_params(
 struct FuseConvActivationAction;
 
 impl ReplaceWithNew for FuseConvActivationAction {
-    fn op_type(&self, graph: &Editor, selected: &NodesToOptimize) -> String {
-        let op = graph.node(selected.target()).map_or("", |n| n.op_type.as_str());
-        if op == "NhwcConv" || op == "NhwcFusedConv" { "NhwcFusedConv" } else { "FusedConv" }
-            .to_string()
+    /// Always `FusedConv` of the original's own domain: the target is a standard `Conv`. The original's `NhwcConv`
+    /// and `NhwcFusedConv` of channels last have no schema here, so no node of theirs is ever selected.
+    fn op_type(&self, _: &Editor, _: &NodesToOptimize) -> String {
+        "FusedConv".to_string()
     }
 
-    fn domain(&self, graph: &Editor, selected: &NodesToOptimize) -> String {
-        let domain = graph.node(selected.target()).map_or("", |n| n.domain.as_str());
-        let standard =
-            crate::onnx::normalize_domain(domain) == crate::onnx::normalize_domain(DOMAIN);
-        if standard { CONTRIB } else { domain }.to_string()
+    fn domain(&self, _: &Editor, _: &NodesToOptimize) -> String {
+        CONTRIB.to_string()
     }
 
     fn extra_attributes(&self, graph: &Editor, selected: &NodesToOptimize) -> Vec<Attribute> {
@@ -170,7 +167,7 @@ impl Default for ConvActivationFusion {
         let mut registry = SelectorActionRegistry::default();
         registry.register(
             "ConvAct",
-            &[("Conv", DOMAIN, &[1, 11, 22]), ("NhwcConv", CONTRIB, &[1])],
+            &[("Conv", DOMAIN, &[1, 11, 22])],
             Box::new(ConvActivationSelector),
             Box::new(Replace(FuseConvActivationAction)),
         );
