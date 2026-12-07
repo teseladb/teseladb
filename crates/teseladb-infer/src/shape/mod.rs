@@ -20,6 +20,9 @@ pub mod symbolic;
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod contrib_bert_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod contrib_general_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
@@ -30,6 +33,9 @@ mod controlflow_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod function_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod math_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod nn_tests;

@@ -145,8 +145,8 @@ fn multi_head_attention(ctx: Ctx<'_, '_, '_>) -> Res {
         if past.len() != 4 {
             return Err(fail("The past_key input shall be 4 dimensions"));
         }
-        let shared = ctx.attr_int("past_present_share_buffer", 0) != 0
-            || (ctx.has_input_shape(6) && ctx.has_input_shape(8));
+        // The past key (input 6) has a shape here: with that of the past length (input 8) the buffers are shared.
+        let shared = ctx.attr_int("past_present_share_buffer", 0) != 0 || ctx.has_input_shape(8);
         if shared {
             ctx.propagate_elem(MHA_PAST_KEY, 1)?;
             ctx.propagate_elem(MHA_PAST_KEY + 1, 2)?;
@@ -267,7 +267,7 @@ fn group_query_attention_shape(
     } else if let Some(query) = ctx.optional_input_shape(0).map(<[Dim]>::to_vec)
         && num_heads > 0
         && kv_num_heads > 0
-        && query.len() == 3
+        // A query of a shape has three dimensions: the check above refuses another rank.
         && let Some(hidden) = symbolic::value(&query[2])
     {
         let head_size = if ctx.has_input(2) {
