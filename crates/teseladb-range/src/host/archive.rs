@@ -80,14 +80,10 @@ impl RangeHost {
         id
     }
 
-    /// Whether a `Freeze` this leader proposed and the range has not applied holds one of `keys`
-    /// of range `g`: the write waits for it.
-    pub(super) fn freeze_holds(&self, g: GroupId, keys: &[Vec<u8>]) -> bool {
-        let freezing = self
-            .ranges
-            .get(&g)
-            .and_then(|r| r.leader.as_ref())
-            .map_or(&[][..], |l| l.freezing.as_slice());
+    /// Whether a `Freeze` `leader` proposed and its range has not applied holds one of `keys`:
+    /// the write waits for it.
+    pub(super) fn freeze_holds(leader: &super::Leader, keys: &[Vec<u8>]) -> bool {
+        let freezing = leader.freezing.as_slice();
         !freezing.is_empty() && keys.iter().any(|k| crate::fence::covers(freezing, k))
     }
 }

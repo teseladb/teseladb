@@ -49,8 +49,19 @@ impl Node {
 
     /// A node whose LSM runs with `lcfg`.
     pub fn with_lsm(lcfg: LsmConfig) -> Node {
+        Node::with_lsm_and_clock(lcfg, NodeClock::for_node(NodeId(1)))
+    }
+
+    /// A node whose HLC is `clock`, as the server builds it with the bound of its `node.meta`.
+    pub fn with_clock(clock: NodeClock) -> Node {
+        Node::with_lsm_and_clock(
+            LsmConfig { dir: "core-00/lsm".into(), ..LsmConfig::default() },
+            clock,
+        )
+    }
+
+    fn with_lsm_and_clock(lcfg: LsmConfig, clock: NodeClock) -> Node {
         let mut disk = MemDisk::new();
-        let clock = NodeClock::for_node(NodeId(1));
         let store = CoreStore::recover(&StorageConfig::default(), 0, &mut disk).unwrap().0;
         let cfg = CoreConfig { clock: clock.clone(), ..CoreConfig::new(NodeId(1), 0) };
         let mut core = MultiRaftCore::new(cfg, store, 1);

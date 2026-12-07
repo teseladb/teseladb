@@ -121,19 +121,16 @@ impl RangeHost {
                 Work::Mutation(_) => true,
                 Work::Txn(op) => matches!(**op, TxnOp::PutIntents { .. } | TxnOp::OnePhase { .. }),
             };
-            if fenced_work && self.fence_holds(core, m.g, &m.keys) {
+            if fenced_work && RangeHost::fence_holds(l, core, m.g, &m.keys) {
                 self.reply(id, Err(RangeError::Fenced));
                 return true;
             }
             // A proposed `Freeze` holds the write latch of its span (025 FR-065): the write is
             // evaluated once the cut is applied.
-            if fenced_work && crate::archive::in_use() && self.freeze_holds(m.g, &m.keys) {
+            if fenced_work && crate::archive::in_use() && RangeHost::freeze_holds(l, &m.keys) {
                 self.reqs.insert(id, Req::Mut(m));
                 return false;
             }
-            let Some(l) = self.ranges.get_mut(&m.g).and_then(|r| r.leader.as_mut()) else {
-                unreachable!("led above")
-            };
             // Writes on the part being split off wait for the cut (007 FR-007), and all of them
             // for a merge's freeze (FR-009).
             let split_gate =
