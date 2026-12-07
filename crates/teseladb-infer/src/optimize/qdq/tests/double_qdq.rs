@@ -282,6 +282,64 @@ fn double_qdq_pairs_with_a_computed_dq1_scale_stay() {
     assert_eq!(chain(t, &[2, 2], [p; 4], true), (false, 2, 2));
 }
 
+/// The weight read at input `k` of node `node` becomes one of `dtype`, `dims` and `values`.
+fn set_input_weight(
+    g: &crate::model::Graph,
+    w: &mut [crate::model::Weight<'_>],
+    node: usize,
+    k: usize,
+    (dtype, dims, values): (DataType, &[usize], &[f64]),
+) {
+    let id = g.nodes[node].inputs[k].expect("the input");
+    let name = &g.values[id as usize].name;
+    let weight = w.iter_mut().find(|x| &x.name == name).expect("a weight");
+    weight.dtype = dtype;
+    weight.dims = dims.to_vec();
+    weight.data = values.iter().flat_map(|&v| super::element_bytes(dtype, v)).collect();
+}
+
+/// `Q1 -> DQ1 -> Q2 -> DQ2` of the zero points `zp` and scales 4 then 8, with `change` applied to the graph's
+/// weights (the nodes are 0 to 3); the Q and DQ nodes the remover leaves.
+fn changed_pairs(
+    zp: DataType,
+    change: &dyn Fn(&crate::model::Graph, &mut [crate::model::Weight<'_>]),
+) -> (usize, usize) {
+    let mut t = QdqBuilder::new(19, false);
+    let input = t.input(DataType::F32, &[2, 2]);
+    let (q1, dq1, q2, dq2) = (t.intermediate(), t.intermediate(), t.intermediate(), t.output());
+    t.q(&input, GOOD_FP_1, Some((zp, 1.0)), &q1);
+    t.dq(&q1, GOOD_FP_1, Some((zp, 1.0)), &dq1);
+    t.q(&dq1, GOOD_FP_2, Some((zp, 2.0)), &q2);
+    t.dq(&q2, GOOD_FP_2, Some((zp, 2.0)), &dq2);
+    let (mut g, mut w) = t.build();
+    change(&g, &mut w);
+    run(&[&DoubleQdqPairsRemover], &mut g, &mut w);
+    (q_count(&g, false), dq_count(&g, false))
+}
+
+/// The pairs join only with scales of `f32`, parameters of one element and a zero point of a type of a range.
+#[test]
+fn double_qdq_pairs_of_parameters_the_remover_cannot_join_stay() {
+    let none = |_: &crate::model::Graph, _: &mut [crate::model::Weight<'_>]| {};
+    assert_eq!(changed_pairs(DataType::U8, &none), (1, 1));
+    let f64_scale = |pair: [usize; 2]| {
+        move |g: &crate::model::Graph, w: &mut [crate::model::Weight<'_>]| {
+            for node in pair {
+                set_input_weight(g, w, node, 1, (DataType::F64, &[], &[4.0]));
+            }
+        }
+    };
+    assert_eq!(changed_pairs(DataType::U8, &f64_scale([0, 1])), (2, 2));
+    assert_eq!(changed_pairs(DataType::U8, &f64_scale([2, 3])), (2, 2));
+    let two_zero_points = |g: &crate::model::Graph, w: &mut [crate::model::Weight<'_>]| {
+        for node in [0, 1] {
+            set_input_weight(g, w, node, 2, (DataType::U8, &[2], &[1.0, 1.0]));
+        }
+    };
+    assert_eq!(changed_pairs(DataType::U8, &two_zero_points), (2, 2));
+    assert_eq!(changed_pairs(DataType::I32, &none), (2, 2));
+}
+
 #[test]
 fn double_qdq_pairs_remover_alone_reports_no_change_without_pairs() {
     let mut t = QdqBuilder::new(13, false);

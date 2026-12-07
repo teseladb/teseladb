@@ -11,7 +11,7 @@
 use crate::model::{AttrValue, Attribute, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::{Editor, since_version};
-use crate::optimize::node_unit::{DQ_OP_NAME, Q_OP_NAME, TOTAL_COUNT, ZERO_POINT_ID};
+use crate::optimize::node_unit::{DQ_OP_NAME, Q_OP_NAME, ZERO_POINT_ID};
 use crate::optimize::selector_action::{
     Action, ArgType, NodeAndMoveInfo, NodeLocation, NodeType, NodesToOptimize, Replace,
     ReplaceWithNew, move_all, move_and_append,
@@ -159,10 +159,12 @@ impl ReplaceWithNew for Replacement {
     fn extra_attributes(&self, graph: &Editor, selected: &NodesToOptimize) -> Vec<Attribute> {
         // The QLinearSoftmax takes the opset of the Softmax it replaces, as the original's
         // `UnaryReplaceWithQLinear::ExtraAttributes`.
-        let Some(target) = graph.node(selected.target()) else { return Vec::new() };
-        if !matches!(self, Replacement::QLinear(..)) || target.op_type != "Softmax" {
+        let Some(target) = graph
+            .node(selected.target())
+            .filter(|t| matches!(self, Replacement::QLinear(..)) && t.op_type == "Softmax")
+        else {
             return Vec::new();
-        }
+        };
         let opset = since_version(target).unwrap_or(target.version);
         vec![Attribute { name: "opset".to_string(), value: AttrValue::Int(opset) }]
     }
@@ -183,27 +185,28 @@ fn set_optional_zero_points(
     weights: &mut Vec<Weight<'_>>,
     selected: &NodesToOptimize,
 ) {
-    for node in selected.all_nodes() {
-        let Some(n) = graph.node(node) else { continue };
-        let (is_dq, is_q) = (n.op_type == DQ_OP_NAME, n.op_type == Q_OP_NAME);
-        let has_zp_input = n.inputs.len() == TOTAL_COUNT;
-        if (!is_dq && !is_q) || (has_zp_input && n.inputs[ZERO_POINT_ID].is_some()) {
-            continue;
-        }
-        let signed =
-            is_dq && value_dtype(graph, n.inputs.first().copied().flatten()) == Some(DataType::I8);
+    // The Q and DQ nodes of no zero point, each with whether it is a DQ of `i8` values.
+    let missing: Vec<(usize, bool)> = selected
+        .all_nodes()
+        .into_iter()
+        .filter_map(|node| {
+            let n = graph.node(node)?;
+            let (is_dq, is_q) = (n.op_type == DQ_OP_NAME, n.op_type == Q_OP_NAME);
+            let has_zp = n.inputs.get(ZERO_POINT_ID).copied().flatten().is_some();
+            let input = n.inputs.first().copied().flatten();
+            ((is_dq || is_q) && !has_zp)
+                .then(|| (node, is_dq && value_dtype(graph, input) == Some(DataType::I8)))
+        })
+        .collect();
+    for (node, signed) in missing {
         let (name, dtype) =
             if signed { (ZERO_POINT_I8, DataType::I8) } else { (ZERO_POINT_U8, DataType::U8) };
         let value = match graph.constant_initializer(name, false).and(graph.value_id(name)) {
             Some(value) => value,
             None => graph.add_initializer(weights, name, dtype, Vec::new(), vec![0]),
         };
-        let Some(n) = graph.node_mut(node) else { continue };
-        if has_zp_input {
-            n.inputs[ZERO_POINT_ID] = Some(value);
-        } else {
-            n.inputs.push(Some(value));
-        }
+        // An input of no name is replaced; a node of two inputs gets a third.
+        graph.replace_node_input(node, ZERO_POINT_ID, value);
     }
 }
 
@@ -262,11 +265,11 @@ impl Action for QdqReplaceAction {
         weights: &mut Vec<Weight<'_>>,
         selected: &NodesToOptimize,
     ) -> Result<(), OptimizeError> {
-        if *self == QdqReplaceAction::Gemm {
-            // QGemm takes no beta, as the original's `RemoveAttrBeta`.
-            if let Some(target) = graph.node_mut(selected.target()) {
-                target.attributes.retain(|a| a.name != "beta");
-            }
+        // QGemm takes no beta, as the original's `RemoveAttrBeta`.
+        if let Some(target) =
+            graph.node_mut(selected.target()).filter(|_| *self == QdqReplaceAction::Gemm)
+        {
+            target.attributes.retain(|a| a.name != "beta");
         }
         set_optional_zero_points(graph, weights, selected);
         Replace(self.replacement(graph, selected)).run(graph, weights, selected)

@@ -3,7 +3,8 @@
 //! the readers of a normalization that make an attention pattern or not.
 
 use super::fusion::{
-    ConvAddFusion, ConvBNFusion, ConvMulFusion, GemmSumFusion, MatMulAddFusion, MatmulBNFusion,
+    ConvAddFusion, ConvBNFusion, ConvMulFusion, FuseReluClip, GemmSumFusion, MatMulAddFusion,
+    MatmulBNFusion,
 };
 use crate::model::{AttrValue, Graph, Weight};
 use crate::optimize::rule::{
@@ -308,4 +309,22 @@ fn gemm_sum_takes_a_bias_that_broadcasts_to_its_output() {
     assert!(!gemm_sum(&[2, 4], Some(&[3, 4]), true));
     assert!(!gemm_sum(&[2, 4, 1], Some(&[4]), true));
     assert!(!gemm_sum(&[2, 4], None, true));
+}
+
+/// A Relu of two graph inputs before a Clip: the original's `RemoveNode` keeps a node of several inputs and no input
+/// edge, so the Relu stays; one of one graph input goes.
+#[test]
+fn relu_clip_keeps_a_relu_it_cannot_merge() {
+    for inputs in [&["x"][..], &["x", "x2"]] {
+        let mut b = Builder::named("relu_clip");
+        b.input("x", ty(F32, &[2]));
+        b.input("x2", ty(F32, &[2]));
+        b.typed("r", ty(F32, &[2]));
+        b.node("relu", "Relu", inputs, &["r"]);
+        b.node("clip", "Clip", &["r"], &["y"]);
+        b.output("y");
+        let (mut g, mut w) = (b.graph, b.weights);
+        run_rule(Box::new(FuseReluClip), &mut g, &mut w);
+        assert_eq!(count(&g, "Relu"), inputs.len() - 1, "{inputs:?}");
+    }
 }

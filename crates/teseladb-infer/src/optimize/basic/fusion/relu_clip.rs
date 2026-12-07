@@ -103,12 +103,8 @@ impl RewriteRule for FuseReluClip {
                 let base = format!("FuseReluClip_{relu_name}_min_zero_constant");
                 let zero =
                     graph.add_initializer(weights, &base, dtype, Vec::new(), vec![0; dtype.size()]);
-                if let Some(n) = graph.node_mut(clip) {
-                    if n.inputs.len() < 2 {
-                        n.inputs.resize(2, None);
-                    }
-                    n.inputs[1] = Some(zero);
-                }
+                // A Clip of one input gets a second.
+                graph.replace_node_input(clip, 1, zero);
             }
         }
         Ok(RuleEffect::RemovedCurrentNode)

@@ -1,11 +1,13 @@
 //! The Slice and the Expand the eliminations keep (026 FR-126, T374): each built graph has one thing that makes the
-//! node change its input, or that the rule cannot read, and the node stays.
+//! node change its input, or that the rule cannot read, and the node stays. Also the attributes that keep two nodes
+//! out of one class of the common subexpression elimination.
 
 use super::elimination::{
-    CastElimination, EliminateSlice, ExpandElimination, NoopElimination, PreShapeNodeElimination,
+    CastElimination, CommonSubexpressionElimination, ConstantSharing, EliminateDropout,
+    EliminateSlice, ExpandElimination, NoopElimination, PreShapeNodeElimination,
 };
 use super::elimination_tests::count;
-use crate::model::{AttrValue, Graph, Weight};
+use crate::model::{AttrValue, Graph, TensorValue, Weight};
 use crate::optimize::rule::{RewriteRule, RuleBasedTransformer, apply_transformers};
 use crate::optimize::tests::{Builder, ty};
 use crate::tensor::DataType;
@@ -208,4 +210,106 @@ fn a_cast_nothing_reads_is_not_removed_before_shapes() {
     let (mut g, mut w) = (b.graph, b.weights);
     run_rule(Box::new(PreShapeNodeElimination), &mut g, &mut w);
     assert_eq!(count(&g, "Cast"), 1);
+}
+
+/// Two `op` nodes of the same input with attributes `a` and `b` and outputs `outputs` (the first read by a Neg); how
+/// many of them the common subexpression elimination leaves.
+fn twins(
+    op: &str,
+    outputs: &[&str],
+    a: &[(&str, AttrValue)],
+    b_attrs: &[(&str, AttrValue)],
+) -> usize {
+    let mut b = Builder::named("twins");
+    b.input("x", ty(DataType::F32, &[2]));
+    for (k, attrs) in [a, b_attrs].into_iter().enumerate() {
+        let outs: Vec<String> = outputs
+            .iter()
+            .map(|o| if o.is_empty() { String::new() } else { format!("{o}{k}") })
+            .collect();
+        let refs: Vec<&str> = outs.iter().map(String::as_str).collect();
+        let node = b.node(&format!("{op}{k}"), op, &["x"], &refs);
+        for (name, value) in attrs {
+            b.attribute(node, name, value.clone());
+        }
+        b.node(&format!("neg{k}"), "Neg", &[&outs[0]], &[&format!("y{k}")]);
+        b.output(&format!("y{k}"));
+    }
+    let (mut g, mut w) = (b.graph, b.weights);
+    apply_transformers(&[&CommonSubexpressionElimination], &mut g, &mut w, STEPS)
+        .expect("the elimination applies");
+    count(&g, op)
+}
+
+fn tensor(dims: &[usize]) -> AttrValue {
+    let data = dims.iter().product::<usize>();
+    AttrValue::Tensor(TensorValue::Inline {
+        dtype: DataType::F32,
+        dims: dims.to_vec(),
+        data: vec![0; data * 4],
+    })
+}
+
+/// Nodes of equal attributes merge; another name, another count of attributes or a tensor of more than one element
+/// keep both. An output of no name is no class.
+#[test]
+fn common_subexpressions_need_attributes_the_original_compares() {
+    let alpha = || ("alpha", AttrValue::Float(0.1));
+    assert_eq!(twins("LeakyRelu", &["r"], &[alpha()], &[alpha()]), 1);
+    assert_eq!(twins("LeakyRelu", &["r"], &[alpha()], &[("gamma", AttrValue::Float(0.1))]), 2);
+    assert_eq!(twins("LeakyRelu", &["r"], &[alpha()], &[]), 2);
+    let value = |dims: &[usize]| [("value", tensor(dims))];
+    assert_eq!(twins("ConstantOfShape", &["c"], &value(&[1]), &value(&[1])), 1);
+    assert_eq!(twins("ConstantOfShape", &["c"], &value(&[2]), &value(&[2])), 2);
+    assert_eq!(twins("TopK", &["d", ""], &[], &[]), 1);
+}
+
+/// `Add(x, a)` and `Add(x, b)` of two equal weights of two floats, with `change` applied to the graph of `b`'s value
+/// id, and an equal weight `c` that nothing reads; whether the Adds read one weight after the sharing.
+fn shared_weights(change: &dyn Fn(&mut Graph, u32)) -> bool {
+    let mut b = Builder::named("sharing");
+    b.input("x", ty(DataType::F32, &[2]));
+    let data: Vec<u8> = [1f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    b.weight("a", DataType::F32, &[2], data.clone());
+    let second = b.weight("b", DataType::F32, &[2], data.clone());
+    b.weight("c", DataType::F32, &[2], data);
+    b.node("add_a", "Add", &["x", "a"], &["ya"]);
+    b.node("add_b", "Add", &["x", "b"], &["yb"]);
+    b.output("ya");
+    b.output("yb");
+    let (mut g, mut w) = (b.graph, b.weights);
+    change(&mut g, second);
+    apply_transformers(&[&ConstantSharing::default()], &mut g, &mut w, STEPS)
+        .expect("the sharing applies");
+    g.nodes[0].inputs[1] == g.nodes[1].inputs[1]
+}
+
+/// A Dropout of a graph input and a weight of its ratio: the original's `RemoveNode` keeps a node of several inputs
+/// and no input edge, so it stays; one of the input alone goes.
+#[test]
+fn a_dropout_of_no_input_edge_and_two_inputs_stays() {
+    for inputs in [&["x"][..], &["x", "ratio"]] {
+        let mut b = Builder::named("dropout");
+        b.input("x", ty(DataType::F32, &[2]));
+        b.f32_weight("ratio", &[], &[0.5]);
+        b.node("dropout", "Dropout", inputs, &["d"]);
+        b.node("neg", "Neg", &["d"], &["y"]);
+        b.output("y");
+        let (mut g, mut w) = (b.graph, b.weights);
+        run_rule(Box::new(EliminateDropout), &mut g, &mut w);
+        assert_eq!(count(&g, "Dropout"), inputs.len() - 1, "{inputs:?}");
+    }
+}
+
+/// A weight that a graph input may replace, or of a dimension of no size, is not shared.
+#[test]
+fn constant_sharing_needs_constant_weights_of_known_sizes() {
+    assert!(shared_weights(&|_, _| {}));
+    assert!(!shared_weights(&|g, b| g.inputs.push(b)));
+    assert!(!shared_weights(&|g, b| {
+        let dims = vec![crate::tensor::Dim::Param("n".to_string())];
+        let shape = crate::tensor::SymbolicShape::new(dims).expect("a shape");
+        g.values[b as usize].ty =
+            Some(crate::model::ValueType { dtype: DataType::F32, shape: Some(shape) });
+    }));
 }

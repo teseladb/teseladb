@@ -32,12 +32,13 @@ struct OpKey {
     discriminator: usize,
 }
 
-/// The first value of a class: the value, and the node and output that write it.
+/// The first value of a class: the value, and the node and output that write it. A class of an input has no node: its
+/// node and output are 0 and never read, since no output of a node is of such a class.
 #[derive(Clone, Copy, Debug)]
 struct Representative {
     value: Option<u32>,
     node: usize,
-    output: Option<usize>,
+    output: usize,
 }
 
 fn tensor_equal(lhs: &TensorValue, rhs: &TensorValue) -> bool {
@@ -101,14 +102,14 @@ impl Classes {
             if let Some(c) = self.missing {
                 return c;
             }
-            let c = self.add(Representative { value: None, node: 0, output: None });
+            let c = self.add(Representative { value: None, node: 0, output: 0 });
             self.missing = Some(c);
             return c;
         }
         if let Some(&c) = self.of_value.get(&value) {
             return c;
         }
-        let c = self.add(Representative { value, node: 0, output: None });
+        let c = self.add(Representative { value, node: 0, output: 0 });
         self.of_value.insert(value, c);
         c
     }
@@ -129,7 +130,9 @@ impl GraphTransformer for CommonSubexpressionElimination {
         let mut modified = false;
         let mut classes = Classes::default();
         let mut unique_discriminator = 1usize;
-        // Neither loop removes a node but the one it is on, so each finds every node of the order.
+        // The outputs of each node with their classes, in the order of the nodes.
+        let mut assigned: Vec<(usize, Vec<(usize, u32, usize)>)> = Vec::with_capacity(order.len());
+        // The loop removes no node, so it finds every node of the order.
         for &index in &order {
             if graph.found_node(index, NAME)?.op_type == "EPContext" {
                 continue;
@@ -146,6 +149,7 @@ impl GraphTransformer for CommonSubexpressionElimination {
                 unique_discriminator += 1;
                 unique_discriminator
             };
+            let mut outputs = Vec::with_capacity(node.outputs.len());
             for (output, value) in node.outputs.iter().enumerate() {
                 let Some(value) = *value else { continue };
                 let key = OpKey {
@@ -166,34 +170,25 @@ impl GraphTransformer for CommonSubexpressionElimination {
                 let class = match found {
                     Some(c) => c,
                     None => {
-                        let c = classes.add(Representative {
-                            value: Some(value),
-                            node: index,
-                            output: Some(output),
-                        });
+                        let c =
+                            classes.add(Representative { value: Some(value), node: index, output });
                         classes.of_op.entry(key).or_default().push(c);
                         c
                     }
                 };
                 classes.of_value.insert(Some(value), class);
+                outputs.push((output, value, class));
             }
+            assigned.push((index, outputs));
         }
-        for &index in &order {
-            let node = graph.found_node(index, NAME)?;
-            if node.op_type == "EPContext" {
-                continue;
-            }
-            let outputs = node.outputs.clone();
+        for (index, outputs) in assigned {
             let mut replaced = false;
-            for (output, value) in outputs.into_iter().enumerate() {
-                let Some(value) = value else { continue };
-                let Some(&class) = classes.of_value.get(&Some(value)) else { continue };
+            for (output, value, class) in outputs {
                 let rep = classes.representatives[class];
                 if rep.value == Some(value) || graph.is_graph_output(value) {
                     continue;
                 }
-                let Some(rep_output) = rep.output else { continue };
-                graph.replace_downstream_node_input(index, output, rep.node, rep_output);
+                graph.replace_downstream_node_input(index, output, rep.node, rep.output);
                 replaced = true;
             }
             if replaced {
