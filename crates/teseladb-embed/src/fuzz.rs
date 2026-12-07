@@ -55,9 +55,15 @@ mod outside {
     const WEIGHTS_LIST: &str = "scripts/embed-weights.sha256";
     /// Where `scripts/fetch-pinned.sh` leaves them, under the repository.
     const WEIGHTS_DIR: &str = ".tools/embed";
+    /// The rounds of each target under Miri, where a few hundred of them did not end in hours.
+    const MIRI_ROUNDS: u64 = 4;
+    /// The pinned files a target reads under Miri, the smallest of those it asks for.
+    const MIRI_PINNED_FILES: usize = 3;
 
     /// Runs `input` under the budget of the environment, `rounds` times without one.
     pub(super) fn run(first_seed: u64, rounds: u64, input: impl FnMut(&mut StdRng)) {
+        // Under Miri the first few rounds, which a native run also checks.
+        let rounds = if cfg!(miri) { rounds.min(MIRI_ROUNDS) } else { rounds };
         let budget = Budget::parse(
             std::env::var("TESELADB_FUZZ_SECS").ok().as_deref(),
             std::env::var("TESELADB_FUZZ_SEED").ok().as_deref(),
@@ -75,13 +81,23 @@ mod outside {
     pub(super) fn pinned(suffix: &str, most: usize) -> Vec<Vec<u8>> {
         let list = std::fs::read_to_string(format!("{REPOSITORY}/{WEIGHTS_LIST}"))
             .expect("the pinned list of the originals");
-        let mut files: Vec<Vec<u8>> = list
+        let mut paths: Vec<String> = list
             .lines()
             .filter(|line| !line.starts_with('#'))
             .filter_map(|line| line.split_whitespace().nth(1))
             .filter(|path| path.ends_with(suffix))
-            .map(|path| {
-                let full = format!("{REPOSITORY}/{WEIGHTS_DIR}/{path}");
+            .map(|path| format!("{REPOSITORY}/{WEIGHTS_DIR}/{path}"))
+            .collect();
+        if cfg!(miri) {
+            // The interpreter reads and decodes a file of a megabyte for many minutes: the smallest few only.
+            let size = |full: &String| std::fs::metadata(full).map_or(0, |m| m.len());
+            paths.retain(|full| size(full) <= most as u64);
+            paths.sort_by_key(size);
+            paths.truncate(MIRI_PINNED_FILES);
+        }
+        let mut files: Vec<Vec<u8>> = paths
+            .into_iter()
+            .map(|full| {
                 std::fs::read(&full).unwrap_or_else(|e| {
                 panic!(
                     "cannot open {full} ({e}); fetch it with scripts/fetch-pinned.sh {WEIGHTS_LIST}"
