@@ -792,4 +792,49 @@ mod tests {
         assert_eq!(at(&d, "n.t"), None, "under a number");
         assert_eq!(at(&d, "o.u"), None, "missing");
     }
+
+    fn window(span: (&[u8], &[u8]), low: i64, high: i64) -> super::Released {
+        let mark = teseladb_hlc::Hlc { physical: 1, logical: 0 };
+        let span = (span.0.to_vec(), span.1.to_vec());
+        super::Released { span, low, high, entry: 1, mark, indexes_cleared: false }
+    }
+
+    /// 025 FR-065: a window starts where the windows released before it end over every key of its span, with no gap;
+    /// a window released over keys without an end covers whatever follows.
+    #[test]
+    fn a_window_follows_the_released_ones_only_where_they_end_over_its_keys() {
+        use super::next_window;
+        let part = window((b"b", b"f"), 10, 20);
+        let first_half = window((b"a", b"d"), 0, 10);
+        let second_half = window((b"c", b"g"), 0, 10);
+        assert!(
+            next_window(&[first_half.clone(), second_half.clone()], &part),
+            "two windows that overlap cover it"
+        );
+        assert!(!next_window(std::slice::from_ref(&first_half), &part), "a gap after the first");
+        let open = window((b"a", b""), 0, 10);
+        assert!(
+            next_window(std::slice::from_ref(&open), &part),
+            "a window without an end covers it"
+        );
+        assert!(next_window(&[open], &window((b"b", b""), 10, 20)));
+        assert!(
+            !next_window(&[first_half], &window((b"b", b""), 10, 20)),
+            "a part without an end needs an open one"
+        );
+        let (outer, inner) = (window((b"a", b"d"), 0, 10), window((b"b", b"c"), 0, 10));
+        assert!(next_window(&[outer, inner], &window((b"a", b"d"), 10, 20)), "one inside another");
+        assert!(
+            !next_window(&[second_half], &window((b"a", b"g"), 5, 20)),
+            "it starts inside a released window"
+        );
+    }
+
+    /// The span of two windows that meet reaches the wider end, an empty end being past every key.
+    #[test]
+    fn the_wider_end_of_two_spans_is_the_later_or_none() {
+        assert_eq!(super::wider_end(b"c", b"e"), b"e".to_vec());
+        assert_eq!(super::wider_end(b"", b"e"), Vec::<u8>::new());
+        assert_eq!(super::wider_end(b"c", b""), Vec::<u8>::new());
+    }
 }

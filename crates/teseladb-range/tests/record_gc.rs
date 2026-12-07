@@ -87,4 +87,6 @@ fn the_intents_of_an_interval_are_found_range_by_range() {
     let past = rows(n.txn(find(b"\x01m", b"\x05")));
     assert_eq!(past, vec![(END.to_vec(), (0, CONTINUES.to_vec()))]);
     assert_eq!(rows(n.txn(find(b"\x01", b"\x05"))).len(), 3, "the keys come first");
+    // An interval without an end goes past the range's end too.
+    assert_eq!(rows(n.txn(find(b"\x01m", b""))), past);
 }
