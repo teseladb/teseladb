@@ -177,13 +177,18 @@ impl Pass {
     }
 
     fn fuse(&mut self, graph: &mut Editor, index: usize) -> bool {
-        let Some(node) = graph.node(index).cloned() else { return false };
-        let is_fused = node.op_type == "FusedMatMul";
-        if !is_supported_optype_version_and_domain(&node, "MatMul", &[9, 13], STANDARD)
-            && !is_supported_optype_version_and_domain(&node, "FusedMatMul", &[1], CONTRIB)
-        {
+        // A MatMul or a FusedMatMul.
+        let Some(node) = graph
+            .node(index)
+            .filter(|n| {
+                is_supported_optype_version_and_domain(n, "MatMul", &[9, 13], STANDARD)
+                    || is_supported_optype_version_and_domain(n, "FusedMatMul", &[1], CONTRIB)
+            })
+            .cloned()
+        else {
             return false;
-        }
+        };
+        let is_fused = node.op_type == "FusedMatMul";
         let left_input = node.inputs.first().copied().flatten();
         let right_input = node.inputs.get(1).copied().flatten();
         if !is_allowed_data_type(graph, left_input) || !is_allowed_data_type(graph, right_input) {
@@ -272,10 +277,9 @@ impl GraphTransformer for MatmulTransposeFusion {
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
         let mut pass = Pass { counts: BTreeMap::new(), removed: Vec::new() };
+        // The pass removes a Cast before the MatMul that reads it and the Transposes at the end: every node of the
+        // order is there when its turn comes.
         for index in graph.topological_order() {
-            if graph.node(index).is_none() {
-                continue;
-            }
             modified |= recurse(self, graph, weights, index, level)?;
             modified |= pass.fuse(graph, index);
         }

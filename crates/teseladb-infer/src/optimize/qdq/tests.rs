@@ -26,6 +26,7 @@ mod quant_fusion;
 mod s8_to_u8;
 mod selector_checks;
 mod selector_kinds;
+mod selector_params;
 mod selectors;
 mod weight_bias;
 mod where_dummy_dq;

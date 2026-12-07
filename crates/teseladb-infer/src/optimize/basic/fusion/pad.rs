@@ -179,44 +179,33 @@ impl RewriteRule for PadFusion {
         weights: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        let Some((pads, input)) = graph.node(node).and_then(|pad| {
+        // The pads, the Pad's input, its reader (one, as the condition found) and the node that takes the padding:
+        // the reader, or the one reader of the Cast that reads the Pad.
+        let Some((pads, input, child, is_cast, target)) = graph.node(node).and_then(|pad| {
             let pads = if reads_pads_as_inputs(pad) {
                 constant(graph, weights, pad.inputs.get(1).copied().flatten()).and_then(weight_i64s)
             } else {
                 ints(pad, "pads")
             };
-            Some((pads.filter(|p| spatial_pads(p))?, pad.inputs.first().copied().flatten()?))
+            let child = graph.output_edges(node).first()?.dst;
+            let is_cast = graph.node(child)?.op_type == "Cast";
+            let target = if is_cast { graph.output_edges(child).first()?.dst } else { child };
+            let pads = pads.filter(|p| spatial_pads(p))?;
+            Some((pads, pad.inputs.first().copied().flatten()?, child, is_cast, target))
         }) else {
             return Ok(RuleEffect::None);
         };
-        let Some(child) = graph.output_edges(node).first().map(|e| e.dst) else {
-            return Ok(RuleEffect::None);
-        };
-        let is_cast = graph.node(child).is_some_and(|n| n.op_type == "Cast");
-        let target = if is_cast {
-            let Some(t) = graph.output_edges(child).first().map(|e| e.dst) else {
-                return Ok(RuleEffect::None);
-            };
-            t
-        } else {
-            child
-        };
         // A padding of the target of another rank would take the pads at the wrong places.
-        let target_pads = graph.node(target).and_then(|n| ints(n, "pads")).unwrap_or_default();
-        if !target_pads.is_empty() && target_pads.len() != pads.len() - NON_SPATIAL_PADS {
-            return Ok(RuleEffect::None);
-        }
-        let Some(child_pads) = graph
-            .node(target)
-            .map(|n| (fused_pads(n, &pads), n))
-            .filter(|(p, n)| pool_takes(n, p))
-            .map(|(p, _)| p)
-        else {
+        let Some(target_node) = graph.node_mut(target).filter(|n| {
+            ints(n, "pads").is_none_or(|p| p.is_empty() || p.len() == pads.len() - NON_SPATIAL_PADS)
+        }) else {
             return Ok(RuleEffect::None);
         };
-        if let Some(n) = graph.node_mut(target) {
-            update_padding_attribute(n, child_pads);
+        let child_pads = fused_pads(target_node, &pads);
+        if !pool_takes(target_node, &child_pads) {
+            return Ok(RuleEffect::None);
         }
+        update_padding_attribute(target_node, child_pads);
         graph.replace_node_input(child, 0, input);
         if is_cast {
             let shape =

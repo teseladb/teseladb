@@ -691,3 +691,100 @@ fn reshape_fusion_distil_bert_linear_subgraph_refusals() {
         assert_eq!(ops(&g), [1, 1, 1, 1, 1], "{}", c.matmul_input);
     }
 }
+
+/// A gathered dimension of [`gathered`]: the Shape reads `S` of `shape_of`, the Reshape reads `R` of `root`, or the
+/// output of a GlobalAveragePool of `S` (of type `root`) with `pool`.
+struct Gathered<'a> {
+    shape_of: &'a [usize],
+    root: &'a [usize],
+    pool: bool,
+    /// A constant first input of the Concat of this one value.
+    prefix: Option<i64>,
+    /// The indices of the Gather: a scalar of one value, or a vector of these.
+    indices: &'a [i64],
+}
+
+/// `Shape(S) -> Gather -> Unsqueeze(0) -> Concat([prefix,] u) -> Reshape(root)`, built without inferred types; the
+/// Concat count and the shape the Reshape reads once fused.
+fn gathered(c: &Gathered<'_>) -> (usize, Option<Vec<i64>>) {
+    const OPSET: i64 = 14;
+    let mut b = Builder::named("gathered");
+    b.input("S", ty(DataType::F32, c.shape_of));
+    let root = if c.pool {
+        b.typed("pool_out", ty(DataType::F32, c.root));
+        b.node_in("", OPSET, "pool", "GlobalAveragePool", &["S"], &["pool_out"]);
+        "pool_out"
+    } else {
+        b.input("R", ty(DataType::F32, c.root));
+        "R"
+    };
+    match c.indices {
+        [one] => b.weight("indices", DataType::I64, &[], one.to_le_bytes().to_vec()),
+        many => {
+            shape_weight(&mut b, "indices", many);
+            0
+        }
+    };
+    shape_weight(&mut b, "axes", &[0]);
+    b.node_in("", OPSET, "shape", "Shape", &["S"], &["s"]);
+    b.node_in("", OPSET, "gather", "Gather", &["s", "indices"], &["g"]);
+    b.node_in("", OPSET, "unsqueeze", "Unsqueeze", &["g", "axes"], &["u"]);
+    let mut concat_inputs = vec!["u"];
+    if let Some(p) = c.prefix {
+        shape_weight(&mut b, "prefix", &[p]);
+        concat_inputs.insert(0, "prefix");
+    }
+    let concat = b.node_in("", OPSET, "concat", "Concat", &concat_inputs, &["c"]);
+    b.attribute(concat, "axis", AttrValue::Int(0));
+    b.node_in("", OPSET, "reshape", "Reshape", &[root, "c"], &["out"]);
+    b.output("out");
+    let (mut g, mut w) = (b.graph, b.weights);
+    run(&mut g, &mut w);
+    (count(&g, "Concat"), reshape_shape(&g, &w))
+}
+
+/// The gathered dimension is copied (0) when the Shape's input has it too, and is the one left (-1) otherwise: a
+/// GlobalAveragePool whose input keeps the channels, a Shape of a scalar, or of a value of more dimensions than the
+/// Reshape's input. A Gather of two indices is no dimension.
+#[test]
+fn reshape_fusion_gathered_dimension_of_another_value() {
+    let pool = Gathered {
+        shape_of: &[1, 1280, 7, 7],
+        root: &[1, 1280, 1, 1],
+        pool: true,
+        prefix: Some(1),
+        indices: &[1],
+    };
+    assert_eq!(gathered(&pool), (0, Some(vec![1, 0])));
+    let scalar =
+        Gathered { shape_of: &[], root: &[2, 3], pool: false, prefix: None, indices: &[0] };
+    assert_eq!(gathered(&scalar), (0, Some(vec![-1])));
+    let longer =
+        Gathered { shape_of: &[2, 3, 4], root: &[5], pool: false, prefix: Some(1), indices: &[1] };
+    assert_eq!(gathered(&longer), (0, Some(vec![1, -1])));
+    let two = Gathered { indices: &[0, 1], ..longer };
+    assert_eq!(gathered(&two).0, 1);
+}
+
+/// `Unsqueeze(Div(n, 2), 0) -> Concat(u, [4]) -> Reshape(X)` with `n` a scalar and no types after it: the Div of one
+/// element is the dimension that is left.
+#[test]
+fn reshape_fusion_unsqueeze_of_a_div_of_one_element() {
+    const OPSET: i64 = 14;
+    let mut b = Builder::named("div_of_scalar");
+    b.input("X", ty(DataType::F32, &[2, 4]));
+    b.input("n", ty(DataType::I64, &[]));
+    b.weight("two", DataType::I64, &[], 2i64.to_le_bytes().to_vec());
+    shape_weight(&mut b, "axes", &[0]);
+    shape_weight(&mut b, "four", &[4]);
+    b.node_in("", OPSET, "div", "Div", &["n", "two"], &["d"]);
+    b.node_in("", OPSET, "unsqueeze", "Unsqueeze", &["d", "axes"], &["u"]);
+    let concat = b.node_in("", OPSET, "concat", "Concat", &["u", "four"], &["c"]);
+    b.attribute(concat, "axis", AttrValue::Int(0));
+    b.node_in("", OPSET, "reshape", "Reshape", &["X", "c"], &["out"]);
+    b.output("out");
+    let (mut g, mut w) = (b.graph, b.weights);
+    run(&mut g, &mut w);
+    assert_eq!(count(&g, "Concat"), 0);
+    assert_eq!(reshape_shape(&g, &w), Some(vec![-1, 4]));
+}

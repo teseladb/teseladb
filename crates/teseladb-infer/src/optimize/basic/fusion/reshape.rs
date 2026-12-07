@@ -105,7 +105,7 @@ fn match_shape(
     concat: usize,
     shape: usize,
     root: Option<u32>,
-    gather_index: i64,
+    gather_index: usize,
 ) -> bool {
     let shape_input = input(graph, shape, 0);
     if shape_input == root {
@@ -126,11 +126,8 @@ fn match_shape(
         if !a.is_empty() && a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_dim(x, y)) {
             return true;
         }
-        if let Ok(i) = usize::try_from(gather_index)
-            && i < a.len()
-            && i < b.len()
-            && same_dim(&a[i], &b[i])
-        {
+        let i = gather_index;
+        if i < a.len() && i < b.len() && same_dim(&a[i], &b[i]) {
             return true;
         }
     }
@@ -168,7 +165,7 @@ fn match_one_element_output_subgraph_1(
     }
     let expected = i64::try_from(gather_index).unwrap_or(-1);
     is_initialized_with_expected_int(graph, weights, input(graph, gather, 1), expected)
-        && match_shape(graph, concat, shape, root, expected)
+        && match_shape(graph, concat, shape, root, gather_index)
 }
 
 /// Whether input `index` of `node` is `root -> Shape -> Slice -> Squeeze` with a Slice of one element, as the
@@ -188,10 +185,10 @@ fn match_one_element_output_subgraph_2(
     ];
     let Some(found) = graph.find_path(node, true, &path) else { return false };
     let (slice, shape) = (found[1], found[2]);
-    if input(graph, shape, 0) != root {
+    // The Shape reads the Reshape's input.
+    let Some(slice_node) = graph.node(slice).filter(|_| input(graph, shape, 0) == root) else {
         return false;
-    }
-    let Some(slice_node) = graph.node(slice) else { return false };
+    };
     let (starts, ends) = if graph.input_edges(slice).len() >= SLICE_INPUT_EDGES_WITH_INPUTS {
         (
             tensor_from_initializer(graph, weights, input(graph, slice, 1)).unwrap_or_default(),

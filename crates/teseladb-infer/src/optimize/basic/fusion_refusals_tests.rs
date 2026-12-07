@@ -2,7 +2,9 @@
 //! than the node they would fold into, a normalization whose epsilon is not a float, inputs that are not weights, and
 //! the readers of a normalization that make an attention pattern or not.
 
-use super::fusion::{ConvAddFusion, ConvBNFusion, ConvMulFusion, MatMulAddFusion, MatmulBNFusion};
+use super::fusion::{
+    ConvAddFusion, ConvBNFusion, ConvMulFusion, GemmSumFusion, MatMulAddFusion, MatmulBNFusion,
+};
 use crate::model::{AttrValue, Graph, Weight};
 use crate::optimize::rule::{
     GraphTransformer, RewriteRule, RuleBasedTransformer, apply_transformers,
@@ -273,4 +275,37 @@ fn attention_patterns_keep_their_matmul_and_add_pairs() {
     assert_eq!(attention(true, true, false), 0, "the normalization second");
     assert_eq!(attention(false, false, false), 3, "a residual of a graph input");
     assert_eq!(attention(false, true, true), 3, "another reader");
+}
+
+/// `Sum(c, Gemm(a, b))` (or `Sum(Gemm(a, b), c)` with `gemm_first`), with the Gemm's output of `out` dimensions and
+/// `c` of `bias` dimensions (or of no type); whether the Sum went into the Gemm.
+fn gemm_sum(out: &[usize], bias: Option<&[usize]>, gemm_first: bool) -> bool {
+    let mut b = Builder::named("gemm_sum");
+    b.input("a", ty(F32, &[2, 3]));
+    b.input("b", ty(F32, &[3, 4]));
+    match bias {
+        Some(dims) => b.input("c", ty(F32, dims)),
+        None => {
+            let id = b.value("c");
+            b.graph.inputs.push(id);
+            id
+        }
+    };
+    b.typed("g", ty(F32, out));
+    b.node_in("", 13, "gemm", "Gemm", &["a", "b"], &["g"]);
+    let inputs = if gemm_first { ["g", "c"] } else { ["c", "g"] };
+    b.node_in("", 13, "sum", "Sum", &inputs, &["y"]);
+    b.output("y");
+    let (mut g, mut w) = (b.graph, b.weights);
+    run_rule(Box::new(GemmSumFusion), &mut g, &mut w);
+    count(&g, "Sum") == 0
+}
+
+#[test]
+fn gemm_sum_takes_a_bias_that_broadcasts_to_its_output() {
+    assert!(gemm_sum(&[2, 4], Some(&[2, 1]), false));
+    assert!(gemm_sum(&[2, 4], Some(&[1, 4]), true));
+    assert!(!gemm_sum(&[2, 4], Some(&[3, 4]), true));
+    assert!(!gemm_sum(&[2, 4, 1], Some(&[4]), true));
+    assert!(!gemm_sum(&[2, 4], None, true));
 }
