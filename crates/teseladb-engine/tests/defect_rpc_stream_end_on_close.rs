@@ -1,9 +1,8 @@
-#![cfg(target_os = "linux")]
 //! An RPC stream whose peer sends its last frames and the end of the stream and then
 //! closes the connection delivers those frames: the source reads the queued values and
 //! then the end of the stream. The connection's end, which follows the end-of-stream frame,
 //! does not drop them and turn the end of the stream into a "stream closed" error.
-
+#![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 #![allow(clippy::type_complexity)]
 

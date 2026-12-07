@@ -3,6 +3,7 @@
 //! into and removes from a map whose inner maps and values were allocated by any shard, so most
 //! frees go through the owner's cross-shard list. Every block keeps its bytes until it is freed,
 //! and the allocator's lists stay sound (a corrupt list faults the next allocation).
+#![cfg(target_os = "linux")]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

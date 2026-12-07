@@ -1,6 +1,6 @@
-#![cfg(target_os = "linux")]
 //! The memory limit of a slab allocator holds for all its classes together: once the pages
 //! of the limit are taken, a class that has no page yet cannot take a new one either.
+#![cfg(target_os = "linux")]
 // This file calls unsafe engine interfaces directly; every `unsafe` block states why it is
 // sound in a `// SAFETY:` comment.
 #![allow(unsafe_code)]

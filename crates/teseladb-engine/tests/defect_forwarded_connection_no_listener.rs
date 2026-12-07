@@ -1,4 +1,3 @@
-#![cfg(target_os = "linux")]
 //! A connection that the listening shard forwards to a shard where nothing listens on that
 //! address (it never listened, or its listener is gone) is closed there, instead of being
 //! queued for an accept that never comes: the client sees the end of the stream instead of a
@@ -7,7 +6,7 @@
 //! A Unix domain listener has its socket on shard 0, which accepts every connection and hands
 //! some of them to the other shards (connection distribution). Only shard 0 listens here; it
 //! greets each connection it keeps. Runs on two shards (the program's own `main` adds it).
-
+#![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;

@@ -1,8 +1,8 @@
-#![cfg(target_os = "linux")]
 //! A slab class whose objects fill a whole page holds one object per page. Allocating its
 //! first object takes a new page, which then has no free object left, so it must not be
 //! on the list of pages with free objects: the next allocation of the class must take
 //! another new page (or evict), not pop a free object from an empty page.
+#![cfg(target_os = "linux")]
 // This file calls unsafe engine interfaces directly; every `unsafe` block states why it is
 // sound in a `// SAFETY:` comment.
 #![allow(unsafe_code)]

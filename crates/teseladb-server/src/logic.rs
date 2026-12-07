@@ -19,7 +19,7 @@ use std::time::Instant;
 use teseladb_io::engine::answer::Sender;
 
 use teseladb_io::engine::SendError;
-use teseladb_io::engine::{CoreInput, CoreLogic, CoreSender};
+use teseladb_io::engine::{CoreInput, CoreLogic, CoreSender, LinkDown};
 use teseladb_io::handshake::JoinRequest;
 use teseladb_io::peer::{JoinAccepted, PeerMsg};
 use teseladb_io::service::ServiceClass;
@@ -2465,6 +2465,11 @@ impl CoreLogic for NodeLogic {
         self.now = now;
         self.wall_ms = wall_ms;
         self.core.on_tick(now, wall_ms);
+        crate::leader_log::tell(self.core.node_id(), self.core.take_leader_changes());
+        let silenced = self.core.take_silenced();
+        if !silenced.is_empty() {
+            crate::link_log::tell_silent(self.core.node_id(), self.core.core_index(), silenced);
+        }
         let due = self.me.is_some() && self.liveness.due(now);
         let load = self.node_load(now, due);
         self.publish_presence();
@@ -2823,7 +2828,10 @@ impl CoreLogic for NodeLogic {
         }
     }
 
-    fn peer_unreachable(&mut self, node: NodeId) {
+    fn peer_unreachable(&mut self, node: NodeId, why: &LinkDown) {
+        // The node's log says why: a link between live nodes that drops is told from a node that
+        // stopped.
+        crate::link_log::tell(self.core.node_id(), self.core.core_index(), node, why);
         self.core.report_unreachable(node);
         // The SQL frames queued on the link went with it: the statements that exchange frames with it answer the loss
         // (025 FR-025, FR-055).
@@ -4704,7 +4712,7 @@ mod tests {
         assert!(rx.try_recv().unwrap().bootstrapped);
         // An idle core waits for nothing.
         assert_eq!(l.next_deadline(), None);
-        l.peer_unreachable(NodeId(2));
+        l.peer_unreachable(NodeId(2), &LinkDown::PeerClosed);
         // A forwarded request gets an empty answer.
         let fwd = PeerMsg::Forward { req: 3, deadline_ms: 100, hlc: None, body: Bytes::new() };
         l.on_peer(NodeId(2), fwd, now);

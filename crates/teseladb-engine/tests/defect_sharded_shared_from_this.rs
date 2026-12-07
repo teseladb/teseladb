@@ -1,9 +1,9 @@
-#![cfg(target_os = "linux")]
 //! A pointer a sharded service takes to itself is one more owner of its instance: the count
 //! grows by one, and `Sharded::stop` waits until the pointer is released. The pointer used to be
 //! made from a `&Service`, through which the count next to the service may not be written, and
 //! an optimized build dropped the increment: the instance was destroyed while the pointer was
 //! still in use (`distributed_test` and `cov_sharded_test` failed, 18-11-2026).
+#![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 
 use std::pin::Pin;

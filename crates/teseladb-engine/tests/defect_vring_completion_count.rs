@@ -1,7 +1,7 @@
-#![cfg(target_os = "linux")]
 //! The completion poller of a virtio ring reports, before completing them, how many used
 //! buffers it found: the device's used index minus the ones already completed. The receive
 //! queue adds that number to its packet statistics, so it must be the number of buffers.
+#![cfg(target_os = "linux")]
 // This file calls unsafe engine interfaces directly; every `unsafe` block states why it is
 // sound in a `// SAFETY:` comment.
 #![allow(unsafe_code)]

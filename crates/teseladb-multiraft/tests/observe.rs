@@ -4,6 +4,7 @@ mod common;
 
 use common::*;
 use teseladb_multiraft::{CoreConfig, Observation, PeerFrame, ReadMode};
+use teseladb_raft::LeaderChangeCause;
 
 #[test]
 fn elections_commits_applied_entries_and_reads_are_recorded() {
@@ -63,6 +64,30 @@ fn elections_commits_applied_entries_and_reads_are_recorded() {
     let mut plain = Cluster::new(1);
     plain.elect();
     assert!(plain.nodes.get_mut(&id(1)).unwrap().core.take_observations().is_empty());
+}
+
+/// Each core hands its host the leader changes of its groups, with their causes, once.
+#[test]
+fn a_core_hands_over_each_leader_change_of_its_groups_once() {
+    let mut c = Cluster::new(3);
+    let l = c.elect();
+    let core = &mut c.nodes.get_mut(&l).unwrap().core;
+    let got = core.take_leader_changes();
+    assert!(
+        got.iter().any(|(g, ch, _)| *g == G
+            && ch.leader == l
+            && matches!(ch.cause, LeaderChangeCause::Elected(_))),
+        "{got:?}"
+    );
+    assert!(core.take_leader_changes().is_empty());
+    let f = c.others(l)[0];
+    let heard = c.nodes.get_mut(&f).unwrap().core.take_leader_changes();
+    assert!(
+        heard.iter().any(|(g, ch, _)| *g == G
+            && ch.leader == l
+            && ch.cause == LeaderChangeCause::LeaderHeard),
+        "{heard:?}"
+    );
 }
 
 #[test]

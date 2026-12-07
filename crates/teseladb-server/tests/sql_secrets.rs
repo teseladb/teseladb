@@ -148,3 +148,6 @@ fn the_store_s_credentials_reach_no_log_metric_error_or_request() {
     let r = c.run("admin", Document::new().with("getLog", "global"));
     assert!(!holds_a_credential(&format!("{r:?}")), "getLog holds a credential");
 }
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}

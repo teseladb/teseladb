@@ -1,6 +1,6 @@
 //! Connections between nodes on the engine's POSIX network stack (023 FR-015): one outbound
 //! connection per node, dialed by the core that has frames for it and redialed with a backoff of
-//! 10 ms to 1 s with jitter after a failure; up to [`MAX_PENDING`] bytes of frames wait for a
+//! 10 ms to 1 s with jitter after a failure, and never once its node stops; up to [`MAX_PENDING`] bytes of frames wait for a
 //! node that is not connected; the inbound connections come from the node's listening socket,
 //! which the engine hands to the shard of the core that the dialer's source port names.
 //!
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use teseladb::engine::core::coroutine::make_coroutine;
 use teseladb::engine::core::future::{ExceptionPtr, SystemError};
 use teseladb::engine::core::iostream::{InputStream, OutputStream};
-use teseladb::engine::core::reactor::{connect_from, listen_with};
+use teseladb::engine::core::reactor::{listen_with, make_socket};
 use teseladb::engine::core::temporary_buffer::TemporaryBuffer;
 use teseladb::engine::core::timer::{Clock, SteadyClockType, Timer};
 use teseladb::engine::core::with_timeout::with_timeout;
@@ -36,7 +36,7 @@ use teseladb_types::{Nanos, NodeId, Rng};
 use super::accept::listen_concrete;
 use super::blocking;
 use super::connect::socket_address;
-use super::core_loop::{BACKOFF_MAX_MS, BACKOFF_MIN_MS, CoreLogic, MAX_PENDING};
+use super::core_loop::{BACKOFF_MAX_MS, BACKOFF_MIN_MS, CoreLogic, LinkDown, MAX_PENDING};
 use super::post::{CoreIo, Gate, ShardPost, Wake};
 use super::tls_stream::{self, TlsSession};
 use crate::file_send::FileSend;
@@ -50,17 +50,20 @@ use crate::secure::PeerTls;
 
 /// Bytes an output stream of a peer connection buffers before it writes.
 const OUTPUT_BUFFER: usize = 64 * 1024;
-/// Source ports tried for a dial that must come from a port of its core (see [`source_port`]).
+/// Source ports of its core a dial tries while each is taken (see [`source_port`]); then the
+/// system picks one, and the connection is relayed to the core.
 const SOURCE_PORT_TRIES: u32 = 16;
-/// The ephemeral ports a dial picks its source port from.
-const SOURCE_PORTS: std::ops::Range<u32> = 32_768..61_000;
+/// The ports a dial picks its source port from: above the system's ephemeral ports (Linux
+/// gives `32768..61000` to the connections that do not bind one), so that no connection the
+/// kernel numbered holds the port the dial binds.
+const SOURCE_PORTS: std::ops::Range<u32> = 61_000..65_536;
 
 /// What happens on a core's connections, handed from their tasks to the core's turn.
 pub(crate) enum NetEvent {
     /// Bytes read from connection `token`.
     Data(u64, TemporaryBuffer<u8>),
-    /// Connection `token` ended (read or write failed, or the peer closed).
-    Closed(u64),
+    /// Connection `token` ended (read or write failed, or the peer closed), and why.
+    Closed(u64, LinkDown),
     /// A dial this core asked for ended.
     Dialed(NodeId, Result<Established, HandshakeError>),
     /// A connection of a node to this core passed its handshake on this shard.
@@ -211,8 +214,68 @@ fn source_port(rng: &mut Rng, core: u16, cores: u16) -> u16 {
     let n = u32::from(cores.max(1));
     let p = rng.range(u64::from(SOURCE_PORTS.start), u64::from(SOURCE_PORTS.end)) as u32;
     let p = p - p % n + u32::from(core) % n;
-    let p = if p >= SOURCE_PORTS.end { p - n } else { p };
+    let p = match p {
+        p if p < SOURCE_PORTS.start => p + n,
+        p if p >= SOURCE_PORTS.end => p - n,
+        p => p,
+    };
     u16::try_from(p).unwrap_or(u16::MAX)
+}
+
+/// What a dial does after a try from a source port failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterTry {
+    /// The port was taken: another port of the core.
+    OtherPort,
+    /// The core's ports tried were all taken: a port the system picks.
+    SystemPort,
+    /// The dial failed (refused, unreachable, past its deadline): it ends, and the link waits
+    /// for its backoff.
+    GiveUp,
+}
+
+/// What follows try `tried` (from 1) of a dial from a port of its core, which failed with `kind`.
+/// Only a taken port (or one whose connection to the peer exists) is tried again: a refused dial
+/// tried sixteen ports before, one connection attempt each.
+fn after_failed_try(kind: Option<std::io::ErrorKind>, tried: u32) -> AfterTry {
+    use std::io::ErrorKind::{AddrInUse, AddrNotAvailable};
+    match kind {
+        Some(AddrInUse | AddrNotAvailable) if tried < SOURCE_PORT_TRIES => AfterTry::OtherPort,
+        Some(AddrInUse | AddrNotAvailable) => AfterTry::SystemPort,
+        _ => AfterTry::GiveUp,
+    }
+}
+
+/// The system's kind of a failed connection attempt, if it is a system error.
+fn error_kind(e: &ExceptionPtr) -> Option<std::io::ErrorKind> {
+    match e.downcast_ref::<SystemError>() {
+        Some(s) => Some(std::io::Error::from_raw_os_error(s.code()).kind()),
+        None => e.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+    }
+}
+
+/// One connection attempt to `target` from `local`, until `deadline`. The socket sets
+/// `SO_REUSEADDR`: a port the node's own connections to other peers hold, or one left in
+/// `TIME_WAIT` by an earlier link, serves a connection to another address. It lives until the
+/// attempt ends, as the engine's socket API requires.
+async fn connect_once(
+    target: SocketAddr,
+    local: SocketAddress,
+    deadline: <SteadyClockType as Clock>::TimePoint,
+) -> Result<ConnectedSocket, ExceptionPtr> {
+    let sock = Rc::new(RefCell::new(make_socket()));
+    sock.borrow_mut().set_reuseaddr(true)?;
+    let keep = Rc::clone(&sock);
+    let attempt = sock
+        .borrow_mut()
+        .connect(socket_address(target), local, Transport::TCP)
+        .finally(move || drop(keep));
+    let r = with_timeout::<SteadyClockType, _>(deadline, attempt).await;
+    if r.is_err() {
+        // Cancels an attempt still in flight.
+        let _ = sock.borrow_mut().shutdown();
+    }
+    r
 }
 
 /// The wildcard address of `target`'s family with `port`.
@@ -223,30 +286,36 @@ fn wildcard(target: SocketAddr, port: u16) -> SocketAddr {
     }
 }
 
-/// Connects to `target` from a source port of core `hello.core` when the node has several cores.
+/// Connects to `target` from a source port of core `hello.core` when the node has several cores:
+/// another one while the port is taken, then one the system picks.
 async fn connect(
     target: SocketAddr,
     hello: &Hello,
     rng: &mut Rng,
 ) -> Result<ConnectedSocket, HandshakeError> {
     let deadline = SteadyClockType::add(SteadyClockType::now(), HANDSHAKE_TIMEOUT);
-    let tries = if hello.cores > 1 { SOURCE_PORT_TRIES } else { 1 };
-    let mut last = eof();
-    for _ in 0..tries {
-        let local = match hello.cores > 1 {
+    let mut core_port = hello.cores > 1;
+    let mut tried = 0;
+    loop {
+        let local = match core_port {
             true => socket_address(wildcard(target, source_port(rng, hello.core, hello.cores))),
             false => SocketAddress::default(),
         };
-        let f = connect_from(socket_address(target), local, Transport::TCP);
-        match with_timeout::<SteadyClockType, _>(deadline, f).await {
+        let e = match connect_once(target, local, deadline).await {
             Ok(s) => return Ok(s),
-            Err(e) => last = io_error(e),
-        }
-        if SteadyClockType::now() >= deadline {
-            break;
+            Err(e) => e,
+        };
+        tried += 1;
+        let next = match core_port && SteadyClockType::now() < deadline {
+            true => after_failed_try(error_kind(&e), tried),
+            false => AfterTry::GiveUp,
+        };
+        match next {
+            AfterTry::OtherPort => {}
+            AfterTry::SystemPort => core_port = false,
+            AfterTry::GiveUp => return Err(io_error(e)),
         }
     }
-    Err(last)
 }
 
 /// Dials `node` at `addr` as `hello` and runs the handshake, over TLS with `client`.
@@ -563,13 +632,14 @@ async fn reader(
     token: u64,
     io: Rc<CoreIo>,
 ) -> Result<(), ExceptionPtr> {
-    loop {
+    let why = loop {
         match input.read().await {
             Ok(b) if !b.empty() => io.push_net(NetEvent::Data(token, b)),
-            _ => break,
+            Ok(_) => break LinkDown::PeerClosed,
+            Err(e) => break LinkDown::Read(e.to_string()),
         }
-    }
-    io.push_net(NetEvent::Closed(token));
+    };
+    io.push_net(NetEvent::Closed(token, why));
     Ok(())
 }
 
@@ -592,8 +662,8 @@ async fn writer(
         }
         .await;
         batch.clear();
-        if sent.is_err() {
-            io.push_net(NetEvent::Closed(token));
+        if let Err(e) = sent {
+            io.push_net(NetEvent::Closed(token, LinkDown::Write(e.to_string())));
             break;
         }
     }
@@ -660,6 +730,21 @@ pub(crate) struct Net {
     next_token: u64,
     events: VecDeque<NetEvent>,
     frame: Vec<u8>,
+    /// The node stops: no dial any more ([`Net::leave`]).
+    leaving: bool,
+}
+
+/// The wait before the next dial after a failure, from the last wait (0 after a dial that
+/// succeeded): twice it, from [`BACKOFF_MIN_MS`] to [`BACKOFF_MAX_MS`] (023 FR-015).
+fn next_backoff(last_ms: u64) -> u64 {
+    last_ms.saturating_mul(2).clamp(BACKOFF_MIN_MS, BACKOFF_MAX_MS)
+}
+
+/// When the dial after a wait of `backoff` ms from `now_ms` is due, with `draw` (from
+/// `0..=backoff / 2`) for a jitter of ±25 %, so that the nodes of a restarted cluster do not dial
+/// in lockstep.
+fn redial_at(now_ms: u64, backoff: u64, draw: u64) -> u64 {
+    now_ms + backoff - backoff / 4 + draw
 }
 
 impl Net {
@@ -686,6 +771,7 @@ impl Net {
             next_token: 1,
             events: VecDeque::new(),
             frame: Vec::new(),
+            leaving: false,
         }
     }
 
@@ -710,10 +796,10 @@ impl Net {
                     worked = true;
                     self.on_data(token, buf.as_slice(), logic, now);
                 }
-                NetEvent::Closed(token) => {
+                NetEvent::Closed(token, why) => {
                     worked = true;
                     if self.conns.contains_key(&token) {
-                        self.close(token, logic);
+                        self.close(token, why, logic);
                     }
                 }
                 other => rest.push_back(other),
@@ -733,9 +819,9 @@ impl Net {
         while let Some(ev) = self.events.pop_front() {
             match ev {
                 NetEvent::Data(token, buf) => self.on_data(token, buf.as_slice(), logic, now),
-                NetEvent::Closed(token) => {
+                NetEvent::Closed(token, why) => {
                     if self.conns.contains_key(&token) {
-                        self.close(token, logic);
+                        self.close(token, why, logic);
                     }
                 }
                 NetEvent::Accepted(e) => {
@@ -757,7 +843,9 @@ impl Net {
                         self.queue_on(token, &pending);
                     }
                 }
-                NetEvent::Dialed(node, Err(_)) => self.link_failed(node, logic),
+                NetEvent::Dialed(node, Err(e)) => {
+                    self.link_failed(node, LinkDown::Dial(e.to_string()), logic);
+                }
                 NetEvent::Relayed(r) => self.on_relayed(r, logic, now),
             }
         }
@@ -789,7 +877,7 @@ impl Net {
             }
             Relayed::Closed(from) => {
                 if let Some(&token) = self.relays.get(&from) {
-                    self.close(token, logic);
+                    self.close(token, LinkDown::PeerClosed, logic);
                 }
             }
         }
@@ -833,7 +921,7 @@ impl Net {
     fn deliver<L: CoreLogic>(&mut self, token: u64, logic: &mut L, now: Nanos) -> bool {
         let valid = self.read_frames(token, logic, now);
         if !valid {
-            self.close(token, logic);
+            self.close(token, LinkDown::InvalidFrame, logic);
         }
         valid
     }
@@ -859,12 +947,12 @@ impl Net {
         valid
     }
 
-    /// Closes connection `token`; an outbound one takes its link down.
-    fn close<L: CoreLogic>(&mut self, token: u64, logic: &mut L) {
+    /// Closes connection `token`, which ended for `why`; an outbound one takes its link down.
+    fn close<L: CoreLogic>(&mut self, token: u64, why: LinkDown, logic: &mut L) {
         let conn = self.conns.remove(&token).expect("open connection");
         self.drop_conn(&conn);
         if conn.outbound {
-            self.link_failed(conn.peer, logic);
+            self.link_failed(conn.peer, why, logic);
         }
     }
 
@@ -889,22 +977,40 @@ impl Net {
         }
     }
 
-    /// The outbound link to `node` is down: drop what was queued, tell the logic and redial later.
-    fn link_failed<L: CoreLogic>(&mut self, node: NodeId, logic: &mut L) {
+    /// The outbound link to `node` is down for `why`: drop what was queued, tell the logic and
+    /// redial later.
+    fn link_failed<L: CoreLogic>(&mut self, node: NodeId, why: LinkDown, logic: &mut L) {
         crate::counters::record_peer_link_failed();
         let link = self.links.entry(node).or_insert_with(Link::new);
-        let backoff = (link.backoff_ms * 2).clamp(BACKOFF_MIN_MS, BACKOFF_MAX_MS);
-        link.backoff_ms = backoff;
-        link.state = LinkState::Backoff;
         link.pending.clear();
         // An announced address that fails is forgotten: the next dial uses the logic's, which may
         // be newer (the node moved again without dialing us).
         self.learned.remove(&node);
-        // Jitter of ±25 % so that the nodes of a restarted cluster do not dial in lockstep.
-        let jitter = self.rng.range(0, backoff / 2 + 1);
-        let at = self.now_ms() + backoff - backoff / 4 + jitter;
-        self.backoffs.insert((at, node));
-        logic.peer_unreachable(node);
+        if self.leaving {
+            // A node that stops dials no one again: the link stays down.
+            link.state = LinkState::Idle;
+        } else {
+            let backoff = next_backoff(link.backoff_ms);
+            link.backoff_ms = backoff;
+            link.state = LinkState::Backoff;
+            let draw = self.rng.range(0, backoff / 2 + 1);
+            self.backoffs.insert((redial_at(self.now_ms(), backoff, draw), node));
+        }
+        logic.peer_unreachable(node, &why);
+    }
+
+    /// The node stops (its clients and statements end before its cores do): the core dials no
+    /// other node any more, and frames for a node it has no connection to are dropped. Its open
+    /// connections stay until the core stops.
+    pub(crate) fn leave(&mut self) {
+        self.leaving = true;
+        self.backoffs.clear();
+        for link in self.links.values_mut() {
+            if !matches!(link.state, LinkState::Up(_)) {
+                link.state = LinkState::Idle;
+                link.pending.clear();
+            }
+        }
     }
 
     /// When the next backoff ends, in nanoseconds of the core's clock.
@@ -929,6 +1035,10 @@ impl Net {
     }
 
     fn dial<L: CoreLogic>(&mut self, node: NodeId, logic: &L) {
+        if self.leaving {
+            self.links.get_mut(&node).expect("link").pending.clear();
+            return;
+        }
         // The address the node itself announced in its last `Hello` is newer than the logic's
         // (a node that came back on another port); the logic's serves nodes that never dialed us.
         let Some(addr) = self.learned.get(&node).cloned().or_else(|| logic.peer_addr(node)) else {
@@ -966,6 +1076,8 @@ impl Net {
         let link = self.links.entry(node).or_insert_with(Link::new);
         match link.state {
             LinkState::Up(token) => self.queue_on(token, frame),
+            // A node that stops keeps no frame for a link it will not dial.
+            LinkState::Idle | LinkState::Backoff | LinkState::Dialing if self.leaving => {}
             LinkState::Idle | LinkState::Backoff | LinkState::Dialing => {
                 if link.pending.len() + frame.len() <= MAX_PENDING {
                     link.pending.extend_from_slice(frame);
@@ -1010,5 +1122,64 @@ impl Net {
         let Some(q) = &conn.out else { return };
         q.buf.borrow_mut().extend_from_slice(bytes);
         q.wake.wake();
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use std::io::ErrorKind;
+
+    use super::*;
+
+    /// Dials refused one after another wait 10, 20, 40… ms, up to 1 s (023 FR-015).
+    #[test]
+    fn refused_dials_wait_twice_as_long_each_time_up_to_a_second() {
+        let mut waits = Vec::new();
+        let mut last = 0;
+        for _ in 0..10 {
+            last = next_backoff(last);
+            waits.push(last);
+        }
+        assert_eq!(waits, [10, 20, 40, 80, 160, 320, 640, 1_000, 1_000, 1_000]);
+        // ±25 %: from three quarters of the wait to five quarters.
+        assert_eq!(redial_at(5_000, 160, 0), 5_120);
+        assert_eq!(redial_at(5_000, 160, 80), 5_200);
+    }
+
+    #[test]
+    fn a_dial_tries_another_port_of_its_core_only_while_the_port_is_taken() {
+        assert_eq!(after_failed_try(Some(ErrorKind::AddrInUse), 1), AfterTry::OtherPort);
+        assert_eq!(after_failed_try(Some(ErrorKind::AddrNotAvailable), 15), AfterTry::OtherPort);
+        // The core's ports all taken: the system picks one, and the connection is relayed.
+        let last = SOURCE_PORT_TRIES;
+        assert_eq!(after_failed_try(Some(ErrorKind::AddrInUse), last), AfterTry::SystemPort);
+        // A refused dial ends at once: the link's backoff decides when it is tried again.
+        assert_eq!(after_failed_try(Some(ErrorKind::ConnectionRefused), 1), AfterTry::GiveUp);
+        assert_eq!(after_failed_try(None, 1), AfterTry::GiveUp);
+    }
+
+    #[test]
+    fn the_system_error_of_a_taken_port_reads_as_address_in_use() {
+        let e = ExceptionPtr::from(SystemError::new(98, "bind"));
+        assert_eq!(error_kind(&e), Some(ErrorKind::AddrInUse));
+        let e = ExceptionPtr::from(std::io::Error::from(ErrorKind::ConnectionRefused));
+        assert_eq!(error_kind(&e), Some(ErrorKind::ConnectionRefused));
+    }
+
+    /// The source port names the dialer's core and lies above the system's ephemeral ports, where
+    /// no connection the kernel numbered holds it.
+    #[test]
+    fn a_source_port_names_its_core_above_the_system_s_ephemeral_ports() {
+        let mut rng = Rng::new(7);
+        for cores in [2u16, 3, 7, 64] {
+            for core in 0..cores {
+                for _ in 0..200 {
+                    let p = u32::from(source_port(&mut rng, core, cores));
+                    assert!(SOURCE_PORTS.contains(&p), "{p} of core {core} of {cores}");
+                    assert_eq!(p % u32::from(cores), u32::from(core), "{p}");
+                }
+            }
+        }
     }
 }

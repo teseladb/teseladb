@@ -1,4 +1,3 @@
-#![cfg(target_os = "linux")]
 //! The congestion window of the native TCP stack never divides by zero, whatever the
 //! peer's SYN carries:
 //!
@@ -10,6 +9,7 @@
 //! Before, both cases left the MSS and the congestion window at 0, and the first
 //! acknowledgment in congestion avoidance divided by zero, a panic a remote peer could
 //! trigger.
+#![cfg(target_os = "linux")]
 // This file calls unsafe engine interfaces directly; every `unsafe` block states why it is
 // sound in a `// SAFETY:` comment.
 #![allow(unsafe_code)]

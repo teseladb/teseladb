@@ -1,10 +1,9 @@
-#![cfg(target_os = "linux")]
 //! When an I/O stream reserves capacity for several queued requests, the reactor is asked to
 //! wake when the first of them can be dispatched, not when the whole reservation is
 //! available: with idle polling off, it slept past the first request's turn (for eight
 //! 4 KiB requests at 1000 requests per second, about 8 ms instead of 1 ms). With no request
 //! left (they were cancelled) there is nothing to wake for.
-
+#![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 
 use std::pin::pin;

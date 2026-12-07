@@ -1,7 +1,7 @@
-#![cfg(target_os = "linux")]
 //! The redirect of a directory path to its form with a trailing slash puts the slash at the
 //! end of the path, before the query: before, it was appended to the whole target (after the
 //! query), and a slash at the end of the query was taken for one at the end of the path.
+#![cfg(target_os = "linux")]
 
 use teseladb::engine::core::future::make_ready_future;
 use teseladb::engine::core::sstring::Sstring;

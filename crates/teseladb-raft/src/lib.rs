@@ -8,6 +8,7 @@
 
 mod conf;
 mod config;
+mod leader_change;
 mod log;
 mod message;
 mod progress;
@@ -16,6 +17,7 @@ mod ready;
 
 pub use conf::{ConfChange, ConfChangeKind, ConfState};
 pub use config::{MAX_ENTRY_BYTES, RaftConfig};
+pub use leader_change::{ElectionStart, LEADER_CHANGES_KEPT, LeaderChange, LeaderChangeCause};
 pub use log::{LogGap, LogStore, MemLogStore};
 pub use message::{
     DecodeError, Entry, EntryKind, HardState, Message, MessageType, Snapshot, SnapshotMeta,

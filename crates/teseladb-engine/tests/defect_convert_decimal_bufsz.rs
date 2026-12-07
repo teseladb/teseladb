@@ -1,7 +1,7 @@
-#![cfg(target_os = "linux")]
 //! `convert_decimal_safe(buf, bufsz, n)` writes the decimal digits of `n` at the start of
 //! `buf`, using at most `bufsz` bytes, and returns their number. The digits do not depend on
 //! `bufsz`, as long as they fit in it.
+#![cfg(target_os = "linux")]
 
 use teseladb::engine::util::print_safe::convert_decimal_safe;
 

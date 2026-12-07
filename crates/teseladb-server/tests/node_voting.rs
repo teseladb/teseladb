@@ -260,3 +260,6 @@ fn a_reconfig_without_votes_takes_a_voter_out_and_one_with_a_vote_brings_it_back
     assert_eq!(member(&r, 2, "votes"), Value::Int32(1), "{r:?}");
     nodes.into_iter().for_each(|n| assert!(n.stop().success()));
 }
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}

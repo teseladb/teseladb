@@ -3,7 +3,7 @@
 //! compression and decompression, and checks blocks another implementation made from the same
 //! corpus.
 //!
-//! `cargo run --release -p teseladb-lsm --example lz4_compare -- write <dir>` writes
+//! `cargo run --release -p teseladb-lsm --example block_lz4_compare -- write <dir>` writes
 //! `<dir>/blocks.bin` (the corpus in blocks) and `<dir>/ours.bin` (our LZ4 blocks) and prints our
 //! ratio and speeds; `... -- check <dir>` decompresses `<dir>/theirs.bin` with ours and checks
 //! each block against the corpus. Each file is a series of records: length (u32 little-endian),

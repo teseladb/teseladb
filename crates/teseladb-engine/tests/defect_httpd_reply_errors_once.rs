@@ -1,6 +1,6 @@
-#![cfg(target_os = "linux")]
 //! The HTTP server's `reply_errors` metric counts one error for a reply whose body writer
 //! fails, not two.
+#![cfg(target_os = "linux")]
 // This file calls unsafe engine interfaces directly; every `unsafe` block states why it is
 // sound in a `// SAFETY:` comment.
 #![allow(unsafe_code)]

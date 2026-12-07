@@ -1,7 +1,7 @@
-#![cfg(target_os = "linux")]
 //! The remote address of a connected socket that the kernel no longer has connected (the peer
 //! reset it) is the unspecified address. Before, `getpeername`'s ENOTCONN was fatal: the
 //! process aborted.
+#![cfg(target_os = "linux")]
 
 use std::time::Duration;
 

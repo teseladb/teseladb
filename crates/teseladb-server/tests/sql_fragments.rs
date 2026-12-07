@@ -6,6 +6,7 @@
 //! node's common queue, at most [`MOST_PIECES_AWAY`] at once, and passes on what each gives in the order of its
 //! pieces, whatever order they end in; a piece that fails away ends the fragment with its code; a queue that takes no
 //! piece leaves the fragment reading them where it runs.
+#![cfg(target_os = "linux")]
 
 mod sql_frag_host;
 

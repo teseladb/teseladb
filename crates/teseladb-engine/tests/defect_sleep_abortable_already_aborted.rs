@@ -1,7 +1,7 @@
-#![cfg(target_os = "linux")]
 //! An abortable sleep on an abort source that was already aborted fails as an abort during the
 //! sleep would: with the abort's own error when it carried one, and with `SleepAborted` when
 //! it was a plain abort.
+#![cfg(target_os = "linux")]
 
 use std::pin::Pin;
 use std::time::Duration;

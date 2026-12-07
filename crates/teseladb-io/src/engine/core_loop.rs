@@ -34,6 +34,49 @@ pub const REST_AFTER: Nanos = Nanos::from_secs(1);
 /// clock read in the same tick that checked it for jumps (005 FR-007).
 pub const REST_TICK: Duration = Duration::from_millis(100);
 
+/// Why a core's link to another node went down ([`CoreLogic::peer_unreachable`]): the node's log
+/// says it, so that a link between live nodes that drops can be told from a node that stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkDown {
+    /// The dial, or the handshake after it, failed.
+    Dial(String),
+    /// The other node closed the connection: a read found its end.
+    PeerClosed,
+    /// A read on the connection failed.
+    Read(String),
+    /// A write on the connection failed.
+    Write(String),
+    /// A frame that does not decode, or of a protocol the connection's nodes did not agree on:
+    /// the contract closes the connection.
+    InvalidFrame,
+}
+
+impl fmt::Display for LinkDown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LinkDown::Dial(e) => write!(f, "the dial failed: {e}"),
+            LinkDown::PeerClosed => f.write_str("the other node closed the connection"),
+            LinkDown::Read(e) => write!(f, "a read failed: {e}"),
+            LinkDown::Write(e) => write!(f, "a write failed: {e}"),
+            LinkDown::InvalidFrame => f.write_str("an invalid frame closed the connection"),
+        }
+    }
+}
+
+impl LinkDown {
+    /// A short name of the reason, to search the log by.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            LinkDown::Dial(_) => "dial",
+            LinkDown::PeerClosed => "peer-closed",
+            LinkDown::Read(_) => "read",
+            LinkDown::Write(_) => "write",
+            LinkDown::InvalidFrame => "invalid-frame",
+        }
+    }
+}
+
 /// What a core does; the runtime only moves bytes and time.
 pub trait CoreLogic {
     /// Messages other threads send to this core.
@@ -85,8 +128,9 @@ pub trait CoreLogic {
     fn take_file_sends(&mut self, _out: &mut Vec<(NodeId, FileSend)>) {}
     /// Inter-node address of `node`, if known.
     fn peer_addr(&self, node: NodeId) -> Option<String>;
-    /// The connection to `node` failed or closed: what was in flight may be lost.
-    fn peer_unreachable(&mut self, node: NodeId);
+    /// The connection to `node` failed or closed, for the reason `why`: what was in flight may be
+    /// lost.
+    fn peer_unreachable(&mut self, node: NodeId, why: &LinkDown);
     /// Whether every write the logic has taken is on disk: none waits to be handed out and none
     /// is in flight. A stop waits for it, so that a clean stop loses nothing the logic
     /// acknowledged (005 FR-010: a `w: 1` write is in the leader's log once confirmed).
@@ -112,6 +156,10 @@ pub trait CoreLogic {
 pub enum CoreInput<M> {
     /// Message for the logic.
     App(M),
+    /// The node stops: the core dials no other node any more (its open connections stay until
+    /// [`CoreInput::Stop`]), so a node whose stop waits for its clients does not redial the nodes
+    /// that stopped before it.
+    Leaving,
     /// Ends the core's task (it settles its writes first).
     Stop,
 }
@@ -285,7 +333,7 @@ impl<M: PartialEq> PartialEq for CoreInput<M> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (CoreInput::App(a), CoreInput::App(b)) => a == b,
-            (CoreInput::Stop, CoreInput::Stop) => true,
+            (CoreInput::Stop, CoreInput::Stop) | (CoreInput::Leaving, CoreInput::Leaving) => true,
             _ => false,
         }
     }

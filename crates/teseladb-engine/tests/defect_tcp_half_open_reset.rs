@@ -1,8 +1,8 @@
-#![cfg(target_os = "linux")]
 //! A listener counts the connections it has answered with SYN-ACK and not yet queued for
 //! accept, and refuses new SYNs while that count and its queue fill its backlog. A
 //! half-open connection that the peer resets gives its slot back, so the listener keeps
 //! accepting new connections.
+#![cfg(target_os = "linux")]
 // This file calls unsafe engine interfaces directly; every `unsafe` block states why it is
 // sound in a `// SAFETY:` comment.
 #![allow(unsafe_code)]

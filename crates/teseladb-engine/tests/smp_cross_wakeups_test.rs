@@ -1,4 +1,3 @@
-#![cfg(target_os = "linux")]
 //! Shards that sleep between messages keep waking each other on every backend, and a start that
 //! asks for more shards than CPUs fails cleanly.
 //!
@@ -18,6 +17,7 @@
 //! not finish in time counts as a hang. A program with its own `main` (`harness = false`): one
 //! engine per process, so each case runs this program again with `SMP_CROSS_WAKEUPS_BACKEND`
 //! naming the backend and `SMP_CROSS_WAKEUPS_SHARDS` the shard count.
+#![cfg(target_os = "linux")]
 
 use std::io::Read;
 use std::process::{Command, Stdio};

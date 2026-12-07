@@ -1,10 +1,10 @@
-#![cfg(target_os = "linux")]
 //! A gathered read of an append-challenged file that crosses the file's logical size is
 //! cut there: the buffer that crosses the size keeps the bytes before the size, so the read
 //! returns every byte of the file from its position.
 //!
 //! The file lives under the build's temporary directory, which must be on a file system
 //! the engine treats as append-challenged (not tmpfs, NFS or FUSE).
+#![cfg(target_os = "linux")]
 // This file calls unsafe engine interfaces directly; every `unsafe` block states why it is
 // sound in a `// SAFETY:` comment.
 #![allow(unsafe_code)]

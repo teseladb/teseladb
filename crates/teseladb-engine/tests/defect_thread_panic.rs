@@ -1,5 +1,3 @@
-#![allow(unsafe_code)]
-#![cfg(target_os = "linux")]
 //! A panic raised in an engine thread unwinds to the thread's entry and fails the thread's
 //! future with the panic message, as an exception thrown in the thread's function fails
 //! it: the entry catches whatever its function throws and stores it in the `done`
@@ -7,6 +5,8 @@
 //! undefined), so a panic that nothing on the thread's stack catches must not reach past
 //! it: the unwinder would find no handler and the process would abort with "failed to
 //! initiate panic".
+#![allow(unsafe_code)]
+#![cfg(target_os = "linux")]
 
 use teseladb::engine::core::future::{ExceptionPtr, Future};
 use teseladb::engine::core::thread::{Thread, async_};

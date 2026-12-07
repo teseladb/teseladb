@@ -1,8 +1,8 @@
-#![cfg(target_os = "linux")]
 //! `InputStream::skip(n)` consumes exactly `n` bytes: when the stream ends first it fails with
 //! "premature end of stream" instead of returning as if it had skipped them, which left the
 //! stream not marked as ended after its source had reported the end (the next read asked the
 //! source again).
+#![cfg(target_os = "linux")]
 
 use teseladb::engine::core::future::{ExceptionPtr, RuntimeError};
 use teseladb::engine::core::reactor::{connect, listen_with};

@@ -1,6 +1,7 @@
 //! The embedding of a query text on the coordinator (026 FR-039, T102): the model the index pins for the field, the
 //! error of each level that cannot embed on this node yet, and the cache of embedded queries of each core (FR-040,
 //! T103).
+#![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
 

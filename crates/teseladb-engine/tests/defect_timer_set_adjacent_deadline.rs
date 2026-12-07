@@ -1,10 +1,10 @@
-#![cfg(target_os = "linux")]
 //! A timer armed one tick after the time the timer set last expired at goes in the bucket of
 //! the bit in which the two differ, as in the original, whose `count_leading_zeros` of a signed
 //! timestamp does not count the sign bit (`bitset-iter.hh`). Counting it put such a timer one
 //! bucket too high: in the bucket reserved for the timers already due, and when the last expiry
 //! was at an even tick the set's assertion `index < N_BUCKETS - 1` aborted the process (seen
 //! after minutes of a node's load, where steady-clock deadlines one nanosecond apart happen).
+#![cfg(target_os = "linux")]
 
 use std::cell::Cell;
 use std::rc::Rc;

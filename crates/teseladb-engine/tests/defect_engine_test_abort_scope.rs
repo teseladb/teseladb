@@ -1,9 +1,9 @@
-#![cfg(target_os = "linux")]
 //! A test that starts on another harness thread does not turn aborting on internal errors back
 //! on while a running test holds it off: the runner sets it at the start of each test's own
 //! turn, not before taking the turn. Set before, a test waiting for its turn overwrote the scope
 //! of the one running, whose internal error then aborted the process
 //! (`cov3_core_metrics_test` died now and then, 18-11-2026).
+#![cfg(target_os = "linux")]
 
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;

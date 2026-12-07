@@ -1,8 +1,8 @@
-#![cfg(target_os = "linux")]
 //! The native IPv4 layer drops a packet whose header length field does not fit: shorter
 //! than the 20 bytes of a header, or longer than the packet's total length. Before, a
 //! header length of 60 in a 40-byte packet trimmed more than the packet held, which the
 //! packet code asserts against: one packet from the network ended the process.
+#![cfg(target_os = "linux")]
 
 #[path = "common/cov_net_wire.rs"]
 mod wire;

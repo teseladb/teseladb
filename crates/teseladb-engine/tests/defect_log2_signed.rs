@@ -1,8 +1,8 @@
-#![cfg(target_os = "linux")]
 //! `log2ceil` and `log2floor` accept every primitive integer. For a positive signed value
 //! they must give the same result as for the same unsigned value: `leading_zeros` of a
 //! positive signed value counts the sign bit, so the width they subtract from is the full
 //! bit width of the type.
+#![cfg(target_os = "linux")]
 
 use teseladb::engine::core::bitops::{log2ceil, log2floor};
 

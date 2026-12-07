@@ -1,10 +1,10 @@
-#![allow(unsafe_code)]
-#![cfg(target_os = "linux")]
 //! A file output stream whose `dma_write` completes only part of a request resumes the write
 //! from an aligned position. For `O_DIRECT` files the completed amount is always a multiple of
 //! the disk write alignment, but a buffered write (what the reactor does with the kernel page
 //! cache enabled) can complete any amount; resuming at `pos + completed` broke the alignment
 //! that `dma_write` requires and wrote zero padding past the end of the request.
+#![allow(unsafe_code)]
+#![cfg(target_os = "linux")]
 
 #[path = "common/mock_file.rs"]
 mod mock_file;

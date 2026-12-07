@@ -1,7 +1,7 @@
-#![cfg(target_os = "linux")]
 //! `abort_accept()` and `local_address()` are safe on a listener with no implementation (one
 //! built by `ServerSocket::new`, or left empty by a move): the abort only marks it aborted and
 //! the address is unspecified. Before, both reached the missing implementation and panicked.
+#![cfg(target_os = "linux")]
 
 use teseladb::engine::core::future::ExceptionPtr;
 use teseladb::engine::core::reactor::listen_with;

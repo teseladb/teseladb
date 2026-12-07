@@ -1,8 +1,8 @@
-#![allow(unsafe_code)]
-#![cfg(all(target_os = "linux", not(engine_default_allocator)))]
 //! An aligned allocation whose page count does not fit a span fails (null, `ENOMEM`, an
 //! allocation error) and is counted as a failed allocation, as an unaligned one does, instead
 //! of truncating the page count and returning a block far smaller than asked for.
+#![allow(unsafe_code)]
+#![cfg(all(target_os = "linux", not(engine_default_allocator)))]
 
 use std::alloc::Layout;
 use std::ffi::c_void;

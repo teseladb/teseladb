@@ -7,6 +7,7 @@
 //!
 //! By default a fixed number of inputs from fixed seeds; `TESELADB_FUZZ_SECS=<n>` runs `n` seconds with seeds that
 //! change every batch (`scripts/fuzz-sql-24h.sh`), and `TESELADB_FUZZ_SEED` replays one seed.
+#![cfg(target_os = "linux")]
 
 use std::rc::Rc;
 use std::time::Instant;

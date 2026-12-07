@@ -1,6 +1,6 @@
-#![cfg(target_os = "linux")]
 //! The two-path file-system error (of a rename or a link, for instance) carries both paths
 //! it was given, in order, and its message names both.
+#![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
 

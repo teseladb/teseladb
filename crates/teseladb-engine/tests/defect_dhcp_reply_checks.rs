@@ -1,9 +1,9 @@
-#![cfg(target_os = "linux")]
 //! The DHCP client takes a server reply only if it answers its own request: the
 //! transaction id and the client hardware address must be the ones it sent (RFC 2131,
 //! section 4.4.1). Replies for another exchange or another client on the same network
 //! are ignored. In the options, a PAD byte (code 0) is one byte long and has no length
 //! byte (RFC 2132, section 3.1).
+#![cfg(target_os = "linux")]
 // This file calls unsafe engine interfaces directly; every `unsafe` block states why it is
 // sound in a `// SAFETY:` comment.
 #![allow(unsafe_code)]

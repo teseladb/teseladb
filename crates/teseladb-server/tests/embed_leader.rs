@@ -5,6 +5,7 @@
 //! is under the range's GC threshold, without asking for anything. Taking the leadership rebuilds
 //! the queue from the embedding mark; losing it drops what was in flight. The provider is a local
 //! fake that answers the client's requests in this process: no network, no key.
+#![cfg(target_os = "linux")]
 
 use teseladb_embed::derived::{Content, Reason, TermPassage, digest};
 use teseladb_embed::provider::TextResult;

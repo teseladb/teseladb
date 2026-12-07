@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use teseladb_io::IoClass;
 use teseladb_io::engine::{
-    CoreConfig, CoreDisk, CoreHandle, CoreInput, CoreLogic, CoreSender, DiskWaker, NodeEngine,
+    CoreConfig, CoreDisk, CoreHandle, CoreInput, CoreLogic, CoreSender, DiskWaker, LinkDown,
+    NodeEngine,
 };
 use teseladb_io::handshake::{self, AcceptorOptions};
 use teseladb_io::peer::{Hello, PeerMsg, Versions};
@@ -70,6 +71,10 @@ pub struct Toy {
     pub done: Vec<IoDone>,
     pub out: Vec<(NodeId, PeerMsg)>,
     pub unreachable: Vec<NodeId>,
+    /// Why each link went down, in order.
+    pub link_downs: Vec<(NodeId, LinkDown)>,
+    /// When each of [`Toy::link_downs`] went down.
+    pub link_down_at: Vec<Instant>,
     /// Report a (far) deadline of its own.
     pub deadline: bool,
     pub shared_seen: Arc<AtomicU64>,
@@ -241,8 +246,10 @@ impl CoreLogic for Toy {
         self.addrs.get(&node).cloned()
     }
 
-    fn peer_unreachable(&mut self, node: NodeId) {
+    fn peer_unreachable(&mut self, node: NodeId, why: &LinkDown) {
         self.unreachable.push(node);
+        self.link_downs.push((node, why.clone()));
+        self.link_down_at.push(Instant::now());
         self.shared_unreachable.fetch_add(1, Ordering::Relaxed);
     }
 

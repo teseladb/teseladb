@@ -1,10 +1,10 @@
-#![allow(unsafe_code)]
-// The WebSocket server exists only with the tls feature (its handshake key uses gnutls).
-#![cfg(all(target_os = "linux", feature = "tls"))]
 //! A WebSocket connection whose upgrade request is refused (here, a plain HTTP request
 //! without `Upgrade: websocket`) ends: the server stops both its loops and closes the
 //! socket, so the client reads the end of the stream. It does not stay open until the
 //! server stops.
+#![allow(unsafe_code)]
+// The WebSocket server exists only with the tls feature (its handshake key uses gnutls).
+#![cfg(all(target_os = "linux", feature = "tls"))]
 
 use std::io::{Read, Write};
 use std::net::TcpStream;

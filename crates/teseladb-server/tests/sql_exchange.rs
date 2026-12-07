@@ -2,6 +2,7 @@
 //! as the port's SQL frames, with their partition; the rows of a batch are cut so that each frame fits 1 MiB and a
 //! larger row goes alone (the port carries it in pieces); every frame reaches the endpoint of its statement on the
 //! node, frames that come before their endpoint wait for it, and those of an ended statement are dropped.
+#![cfg(target_os = "linux")]
 
 use teseladb_io::peer::{
     KeySpan, MAX_SQL_FRAME_LEN, PeerMsg, RAFT_CHUNK_KIND, SQL_FRAMES_VERSION, SqlBatch,

@@ -1,8 +1,8 @@
-#![cfg(target_os = "linux")]
 //! The stage an inheriting execution stage keeps for a scheduling group is named after the
 //! group, and follows its renames. Before, it kept the old name: its metrics were named after
 //! a group that no longer existed, and once a new group took the old name, the stage for it
 //! could not be created ("Execution stage ... already exists"), so calls from it failed.
+#![cfg(target_os = "linux")]
 // This file calls unsafe engine interfaces directly; every `unsafe` block states why it is
 // sound in a `// SAFETY:` comment.
 #![allow(unsafe_code)]

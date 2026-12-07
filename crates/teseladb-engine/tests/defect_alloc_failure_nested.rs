@@ -1,8 +1,8 @@
-#![cfg(target_os = "linux")]
 //! While the failure action of the allocation failure injector runs, it is out of its slot
 //! (so a nested `run_with_callback` cannot replace the function being called). A failure
 //! injected inside the action itself, with no action of its own installed, fails with
 //! `BadAlloc`, the default action, and not with a call to the empty slot.
+#![cfg(target_os = "linux")]
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};

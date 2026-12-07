@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use teseladb_hlc::{ClockGuard, Hlc, LOGICAL_BITS, Next};
 
 use teseladb_raft::{
-    ConfChange, ConfState, Entry, EntryKind, LogStore, Message, MessageType, ProposeError,
-    RaftConfig, RawNode, Ready, Role, Snapshot, Status,
+    ConfChange, ConfState, Entry, EntryKind, LeaderChange, LogStore, Message, MessageType,
+    ProposeError, RaftConfig, RawNode, Ready, Role, Snapshot, Status,
 };
 use teseladb_raftlog::{
     CoreStore, IoDone, IoOp, LogEntry, ReadToken, ReleaseProvider, SnapshotMeta, Ticket,
@@ -366,6 +366,8 @@ pub const PING_EVERY: Nanos = Nanos::from_millis(100);
 /// Silence after which a peer is suspect: several pings lost, below the election timeouts that
 /// follow it (150 to 300 ms by default), so a quiet group elects within about a second.
 pub const SILENT_AFTER: Nanos = Nanos::from_millis(500);
+/// The most peers held silent that [`MultiRaftCore::take_silenced`] keeps between two calls.
+const MAX_SILENCED: usize = 1024;
 
 /// Snapshot file: the group's highest cluster time, the terms of the log up to the snapshot and
 /// the state machine's snapshot.
@@ -491,6 +493,15 @@ pub struct MultiRaftCore<S: StateMachine> {
     unreachable: BTreeSet<NodeId>,
     /// When each peer of this core's groups was last heard from (any frame).
     heard: BTreeMap<NodeId, Nanos>,
+    /// The peers this core began to hold silent ([`SILENT_AFTER`] without a frame), with how long
+    /// it had not heard them: the node's log says it ([`MultiRaftCore::take_silenced`]).
+    silenced: Vec<(NodeId, Nanos)>,
+    /// When this core last ticked: a gap past [`PING_EVERY`] is time it did not run, which does
+    /// not count toward its peers' silence ([`MultiRaftCore::discount_held_up`]).
+    last_tick: Option<Nanos>,
+    /// The peers of this core's groups at its last tick: one that was not starts its silence
+    /// count anew ([`MultiRaftCore::ping_and_suspect`]).
+    peers_last: BTreeSet<NodeId>,
     /// When this core next tells its peers it is alive.
     next_ping: Nanos,
     /// Snapshots not sent because they were below their state machine's floor, by group and
@@ -515,9 +526,47 @@ pub struct MultiRaftCore<S: StateMachine> {
     /// The nodes that sent a group this core leads a message while its configuration does not
     /// have them, since [`MultiRaftCore::take_outsiders`].
     outsiders: BTreeSet<(GroupId, NodeId)>,
+    /// The changes of the leader each group's replica knows, with the core's wall clock when it
+    /// saw them, until the host takes them ([`MultiRaftCore::take_leader_changes`]).
+    leader_changes: VecDeque<(GroupId, LeaderChange, u64)>,
+    /// The term and the leader a replica knew when it was closed or handed over: opened again
+    /// (here or on the core it was handed to), it starts knowing that leader.
+    known_leaders: BTreeMap<GroupId, (u64, NodeId)>,
 }
 
+/// Leader changes a core keeps while its host does not take them: the oldest go first.
+const CORE_LEADER_CHANGES_KEPT: usize = 4096;
+
 impl<S: StateMachine> MultiRaftCore<S> {
+    /// The changes of the leader each group's replica knows since the last call, with the core's
+    /// wall clock (ms) when it saw them: what the node's log says of each range's leader change.
+    pub fn take_leader_changes(&mut self) -> Vec<(GroupId, LeaderChange, u64)> {
+        self.leader_changes.drain(..).collect()
+    }
+
+    /// The peers this core began to hold silent since the last call, each with how long it had
+    /// not heard from it: a node held silent has its ranges' followers here stand as after a
+    /// dropped link, and the node's log says so.
+    pub fn take_silenced(&mut self) -> Vec<(NodeId, Nanos)> {
+        core::mem::take(&mut self.silenced)
+    }
+
+    /// The node this core belongs to.
+    #[must_use]
+    pub fn node_id(&self) -> NodeId {
+        self.cfg.node_id
+    }
+
+    fn keep_leader_changes(&mut self, g: GroupId) {
+        let Some(grp) = self.groups.get_mut(&g) else { return };
+        for c in grp.raw.take_leader_changes() {
+            if self.leader_changes.len() == CORE_LEADER_CHANGES_KEPT {
+                self.leader_changes.pop_front();
+            }
+            self.leader_changes.push_back((g, c, self.wall_ms));
+        }
+    }
+
     /// The groups this core leads that heard from a node their configuration does not have, with
     /// that node, since the last call: a replica removed from the group that never learnt it.
     pub fn take_outsiders(&mut self) -> BTreeSet<(GroupId, NodeId)> {
@@ -550,6 +599,8 @@ impl<S: StateMachine> MultiRaftCore<S> {
             forwarded: Vec::new(),
             snapshot_data: Vec::new(),
             observations: Vec::new(),
+            leader_changes: VecDeque::new(),
+            known_leaders: BTreeMap::new(),
             rolled_back: Vec::new(),
             rolled_counts: (0, 0, 0),
             reassembly: Reassembly::default(),
@@ -562,6 +613,9 @@ impl<S: StateMachine> MultiRaftCore<S> {
             floor_wait_mark: 0,
             unreachable: BTreeSet::new(),
             heard: BTreeMap::new(),
+            silenced: Vec::new(),
+            last_tick: None,
+            peers_last: BTreeSet::new(),
             next_ping: Nanos::ZERO,
             refused: BTreeSet::new(),
             now: Nanos::ZERO,
@@ -645,6 +699,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
         let created = self.create_group(desc, sm);
         if new && created.is_err() {
             self.led.remove(&g);
+            self.known_leaders.remove(&g);
         }
         created
     }
@@ -668,6 +723,8 @@ impl<S: StateMachine> MultiRaftCore<S> {
         // A single replica leads without waiting for the election timeout.
         if single {
             raw.campaign_now(&view, &mut self.rng);
+        } else if let Some((term, leader)) = self.known_leaders.remove(&g) {
+            raw.know_leader(term, leader);
         }
         // A log of its own under a state machine with nothing of the range: the founder of a group
         // applies its first entries from a log created now, never from one it had before. A sole
@@ -733,6 +790,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
     fn forget_group(&mut self, g: GroupId) -> Option<Ticket> {
         let ticket = self.store.delete_group(g).ok();
         self.led.remove(&g);
+        self.known_leaders.remove(&g);
         self.received.remove(&g);
         self.snapshot_reqs.remove(&g);
         self.installing_from.remove(&g);
@@ -758,6 +816,11 @@ impl<S: StateMachine> MultiRaftCore<S> {
         let grp = self.groups.get(&g).ok_or(OpError::GroupNotFound)?;
         if self.close_refused(g, grp) {
             return Err(OpError::Busy);
+        }
+        // Opened again on this core, the replica starts knowing the leader it knew.
+        let st = grp.raw.status(&GroupStore::new(&self.store, g));
+        if st.leader.0 != 0 {
+            self.known_leaders.insert(g, (st.hard_state.term, st.leader));
         }
         self.groups.remove(&g);
         self.snapshot_reqs.remove(&g);
@@ -887,7 +950,9 @@ impl<S: StateMachine> MultiRaftCore<S> {
 
     /// Hands the leadership of `g` to voter `to` (007 FR-010, the balancer's leader moves): once
     /// `to` is up to date it campaigns at once. `false` if this replica does not lead `g` or `to`
-    /// is not another voter of it; a transfer that does not end in time leaves this one leader.
+    /// is not another voter of it. A transfer that does not end in time leaves this one leader if
+    /// `to` was never told to stand; if it was, this one steps down (a late election of `to`
+    /// would lose the writes it took meanwhile).
     pub fn transfer_leader(&mut self, g: GroupId, to: NodeId) -> bool {
         let me = self.cfg.node_id;
         let Some(grp) = self.groups.get_mut(&g) else { return false };
@@ -1168,6 +1233,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// Global tick of the core; `wall_ms` is the node's wall clock.
     pub fn on_tick(&mut self, now: Nanos, wall_ms: u64) {
         self.on_wake(now, wall_ms);
+        self.discount_held_up(now);
         self.ping_and_suspect(now);
         let ids: Vec<GroupId> = self.groups.keys().copied().collect();
         for g in ids {
@@ -1175,6 +1241,16 @@ impl<S: StateMachine> MultiRaftCore<S> {
             if grp.stopped {
                 continue;
             }
+            // A leader whose node this core still hears (any frame, for any group, within
+            // `SILENT_AFTER`) is alive, only held up: its followers here do not depose it before
+            // `leader_alive_ticks`. A node that dropped its connection or went silent
+            // leaves the election timeout as it is.
+            let leader = grp.raw.leader();
+            let heard = leader.0 != 0
+                && leader != self.cfg.node_id
+                && !self.unreachable.contains(&leader)
+                && self.heard.get(&leader).is_some_and(|at| *at + SILENT_AFTER > now);
+            grp.raw.set_leader_node_heard(heard);
             grp.raw.tick(&GroupStore::new(&self.store, g), &mut self.rng, now);
             self.declare_floor(g);
             self.save_pending_snapshot(g);
@@ -1219,6 +1295,26 @@ impl<S: StateMachine> MultiRaftCore<S> {
         self.store.on_tick(now);
     }
 
+    /// A core that did not run for a while (its thread not scheduled on a loaded machine, a long
+    /// turn) heard nothing meanwhile, whatever its peers sent: their frames wait in its sockets and
+    /// are read in its next turns, maybe after this tick. Only the time the core ran counts toward
+    /// a peer's silence, as its groups' election timeouts count only the ticks it ran: the time
+    /// between two ticks past [`PING_EVERY`] (the longest a core at rest waits between ticks) moves
+    /// each peer's last frame forward by as much. A peer that stops is still held silent after
+    /// [`SILENT_AFTER`] of this core running (e026-iw: a core held up 700 ms marked both of its
+    /// live peers silent at once, and its ranges' followers stood against a live leader).
+    fn discount_held_up(&mut self, now: Nanos) {
+        let previous = self.last_tick.replace(now);
+        let Some(previous) = previous else { return };
+        let held = (now - previous) - PING_EVERY;
+        if held == Nanos::ZERO {
+            return;
+        }
+        for at in self.heard.values_mut() {
+            *at = (*at + held).min(now);
+        }
+    }
+
     /// Node-level liveness between quiet groups (005 FR-016). A quiescent group's leader sends no
     /// heartbeats, and only a dropped connection used to tell its followers that it was gone; a
     /// partition that drops packets closes no connection, and the group never elected again.
@@ -1234,8 +1330,15 @@ impl<S: StateMachine> MultiRaftCore<S> {
             peers.extend(conf.voters.iter().chain(&conf.learners).copied().filter(|n| *n != me));
         }
         for p in &peers {
-            // A peer starts counting from when this core first has it.
-            self.heard.entry(*p).or_insert(now);
+            // A peer starts counting from when this core has it again: while no group of this core
+            // had it, the core pinged it not and was maybe pinged by no core of it, so the last
+            // frame before then says nothing (a range that came back to this core found its live
+            // peers silent at once).
+            let fresh = !self.peers_last.contains(p);
+            let at = self.heard.entry(*p).or_insert(now);
+            if fresh {
+                *at = (*at).max(now);
+            }
         }
         if now >= self.next_ping {
             self.next_ping = now + PING_EVERY;
@@ -1246,13 +1349,22 @@ impl<S: StateMachine> MultiRaftCore<S> {
             }
         }
         let silent: BTreeSet<NodeId> = peers
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|p| self.heard.get(p).is_some_and(|at| *at + SILENT_AFTER <= now))
             .collect();
+        self.peers_last = peers;
         if silent.is_empty() {
             return;
         }
-        self.unreachable.extend(silent.iter().copied());
+        for p in &silent {
+            // Only the change: a peer already held unreachable (its link dropped, or silent
+            // before) is not told again; a caller that never takes them keeps a bounded list.
+            if self.unreachable.insert(*p) && self.silenced.len() < MAX_SILENCED {
+                let at = self.heard.get(p).copied().unwrap_or(now);
+                self.silenced.push((*p, now.saturating_since(at)));
+            }
+        }
         let ids: Vec<GroupId> = self.groups.keys().copied().collect();
         for g in ids {
             let grp = self.groups.get_mut(&g).expect("listed");
@@ -1879,6 +1991,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
             let rd = grp.raw.ready(&GroupStore::new(&self.store, g), &mut self.rng);
             self.handle_ready(g, rd);
         }
+        self.keep_leader_changes(g);
         if self.groups.get(&g).is_some_and(|grp| grp.raw.read_round_due()) {
             self.read_rounds.insert(g);
         }

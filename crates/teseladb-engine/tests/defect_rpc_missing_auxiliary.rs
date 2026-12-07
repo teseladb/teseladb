@@ -1,8 +1,8 @@
-#![cfg(target_os = "linux")]
 //! A handler that asks a client's info for auxiliary data that was never attached gets an rpc
 //! error (and the connection is aborted), instead of an assertion that aborts the whole
 //! process: the data is attached by a verb the peer sends, which may have failed, so a missing
 //! key is the peer's doing, not a programming error.
+#![cfg(target_os = "linux")]
 
 use teseladb::engine::core::sstring::Sstring;
 use teseladb::engine::net::api::make_ipv4_address_ip_port;

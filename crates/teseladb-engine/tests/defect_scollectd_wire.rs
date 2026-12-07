@@ -1,4 +1,3 @@
-#![cfg(target_os = "linux")]
 //! Two collectd protocol details of the exporter.
 //!
 //! A text field longer than the protocol limit is cut and gets a `~<n>` suffix; the result
@@ -8,6 +7,7 @@
 //! (0) and DERIVE (2) are big-endian integers, GAUGE (1) is a little-endian double. The
 //! exporter sends gauges as doubles and every other type as an unsigned integer, so a gauge
 //! must be tagged 1 and an integer value 0.
+#![cfg(target_os = "linux")]
 
 use teseladb::engine::core::metrics::impl_::DataType;
 use teseladb::engine::core::scollectd::{

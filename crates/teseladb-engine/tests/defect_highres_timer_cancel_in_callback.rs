@@ -1,5 +1,3 @@
-#![allow(unsafe_code)]
-#![cfg(target_os = "linux")]
 //! A periodic high resolution timer that cancels itself in its callback must not leave the
 //! timer descriptor off for the timers armed afterwards.
 //!
@@ -9,6 +7,8 @@
 //! the next timer, which then never fires. The fix of the upstream change "timer: Enable
 //! highres timer based on next timeout value" (issue 3013 of the original): re-arm from the next timeout.
 //! The test is the upstream regression test `test_highres_periodic_cancel_in_callback`.
+#![allow(unsafe_code)]
+#![cfg(target_os = "linux")]
 
 use std::cell::Cell;
 use std::pin::{Pin, pin};

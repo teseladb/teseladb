@@ -1,9 +1,9 @@
-#![cfg(target_os = "linux")]
 //! A panic of the function given to `submit_to` for another shard fails the returned future
 //! with the panic message, as a throw of the function fails it (the target shard runs it
 //! through futurize::invoke and sends the exception back), and as the same panic does when
 //! the target is the calling shard. Unwinding through the target shard's reactor instead
 //! finds no handler and aborts the process.
+#![cfg(target_os = "linux")]
 
 use teseladb::engine::core::future::{Future, make_ready_future};
 use teseladb::engine::core::smp::Smp;

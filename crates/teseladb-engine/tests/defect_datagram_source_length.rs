@@ -1,10 +1,10 @@
-#![allow(unsafe_code)]
-#![cfg(target_os = "linux")]
 //! A received datagram's source address has the length the kernel returned, not the size of
 //! a whole `sockaddr_storage`. Before, a received `AF_UNIX` source never compared equal to the
 //! address its sender was bound to, and a reply to it failed (the kernel rejects an address
 //! longer than `sockaddr_un`). Each receive also asks for the full name and control buffers
 //! again, and an unbound `AF_UNIX` sender is reported as an unnamed `AF_UNIX` address.
+#![allow(unsafe_code)]
+#![cfg(target_os = "linux")]
 
 use teseladb::engine::core::future::ExceptionPtr;
 use teseladb::engine::core::reactor::{make_bound_datagram_channel, make_unbound_datagram_channel};

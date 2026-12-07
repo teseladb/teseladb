@@ -441,6 +441,55 @@ fn carries(r: &Document, code: i32) -> bool {
     is(r) || in_list || in_concern
 }
 
+/// The lines of each node's global log, each with the node's place in `nodes`.
+#[cfg(target_os = "linux")]
+fn logged_lines(nodes: &[NodeProc]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, n) in nodes.iter().enumerate() {
+        let r = Client::new(n).run("admin", Document::new().with("getLog", "global"));
+        if let Some(Value::Array(lines)) = r.get("log") {
+            for l in lines {
+                if let Value::String(s) = l {
+                    out.push(format!("node {k}: {s}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How many of node `n`'s core ticks ran past their time by more than 128 ms, 512 ms, 1 s and 2 s,
+/// of all of them, from its `/metrics` (`core_tick_late`, 012 FR-015).
+#[cfg(target_os = "linux")]
+fn ticks_late(n: &NodeProc) -> String {
+    let Some(at) = n.admin_addr() else { return "no administration port".to_owned() };
+    let Ok((_, body)) = teseladb_server::admin_http::request(
+        &at.to_string(),
+        teseladb_server::admin_http::Method::Get,
+        "/metrics",
+        b"",
+    ) else {
+        return "no metrics".to_owned();
+    };
+    let text = String::from_utf8_lossy(&body);
+    let bucket = |le: &str| {
+        let key = format!("teseladb_stage_seconds_bucket{{stage=\"core_tick_late\",le=\"{le}\"}} ");
+        text.lines()
+            .find_map(|l| l.strip_prefix(key.as_str()))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let all = bucket("+Inf");
+    let over = |le: &str| all - bucket(le);
+    format!(
+        "core ticks late >128 ms {}, >512 ms {}, >1 s {}, >2 s {} of {all}",
+        over("0.131072"),
+        over("0.524288"),
+        over("1.048576"),
+        over("2.097152")
+    )
+}
+
 /// The moves and cuts the bulk-write test needs the cluster to have taken (more than these), the
 /// rounds of range changes it always runs, and the most it runs while they are not taken yet.
 #[cfg(target_os = "linux")]
@@ -545,25 +594,26 @@ fn bulk_writes_keep_their_writes_while_their_ranges_are_cut_merged_and_moved() {
     }
     eprintln!("{ran} bulk writes, {failed} failed otherwise, {moved} moves, {cut} cuts");
     assert!(enough(moved, cut), "only {moved} moves and {cut} cuts taken in {round} rounds");
-    // Why each barrier failed, as the nodes logged it.
-    let why: Vec<String> = match lost.is_empty() {
+    // Each link between these live nodes that went down, always (a drop between live nodes is a
+    // defect to find); and on failure why each barrier failed and each change of a range's leader,
+    // as the nodes logged them.
+    // How late each node's core ticks ran: a node whose ticks all ran late was not given the CPU.
+    for (k, n) in nodes.iter().enumerate() {
+        eprintln!("node {k}: {}", ticks_late(n));
+    }
+    let logged = logged_lines(&nodes);
+    let links = logged.iter().filter(|s| s.contains(teseladb_server::link_log::LINK_DOWN));
+    for l in links {
+        eprintln!("{l}");
+    }
+    let why: Vec<&String> = match lost.is_empty() {
         true => Vec::new(),
-        false => nodes
+        false => logged
             .iter()
-            .enumerate()
-            .flat_map(|(k, n)| {
-                let r = Client::new(n).run("admin", Document::new().with("getLog", "global"));
-                let lines = match r.get("log") {
-                    Some(Value::Array(lines)) => lines.clone(),
-                    _ => Vec::new(),
-                };
-                lines
-                    .into_iter()
-                    .filter_map(|l| match l {
-                        Value::String(s) if s.contains("barrier") => Some(format!("node {k}: {s}")),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
+            .filter(|s| {
+                s.contains("barrier")
+                    || s.contains(teseladb_server::leader_log::LEADER_CHANGED)
+                    || s.contains(teseladb_server::link_log::LINK_DOWN)
             })
             .collect(),
     };

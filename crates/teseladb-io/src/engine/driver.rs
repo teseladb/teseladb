@@ -428,6 +428,7 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
                 ServiceClass::Foreground => self.logic.on_message(m, now),
                 ServiceClass::Background => self.background.push_back((Instant::now(), m)),
             },
+            CoreInput::Leaving => self.net.leave(),
             CoreInput::Stop => self.stopped = true,
         }
     }
