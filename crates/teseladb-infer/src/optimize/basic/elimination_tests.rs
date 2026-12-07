@@ -146,6 +146,11 @@ fn rules(rule: Box<dyn RewriteRule>) -> RuleBasedTransformer {
 }
 
 fn run(transformers: &[&dyn GraphTransformer], graph: &mut Graph, weights: &mut Vec<Weight<'_>>) {
+    // Every copy of the graph with one change ([`crate::optimize::mutation_tests`]) is rewritten, or refused with an
+    // error, into a graph that still passes its checks.
+    crate::optimize::mutation_tests::sweep_mutations(graph, weights, &|g, w| {
+        let _refused = apply_transformers(transformers, g, w, STEPS);
+    });
     apply_transformers(transformers, graph, weights, STEPS).expect("the transformers apply");
     let model = Model { opsets: Vec::new(), graph: graph.clone(), functions: Vec::new() };
     check_model(&model, weights.len(), &GraphLimits::default())

@@ -65,10 +65,12 @@ pub(crate) fn mutations(g: &Graph) -> Vec<Mutation> {
 /// A value of an attribute that differs from the one it has; `None` for one of a kind no fusion reads.
 fn changed(value: &AttrValue) -> Option<AttrValue> {
     Some(match value {
-        AttrValue::Int(v) => AttrValue::Int(if *v == 0 { 1 } else { -*v - 1 }),
+        AttrValue::Int(v) => {
+            AttrValue::Int(if *v == 0 { 1 } else { v.wrapping_neg().wrapping_sub(1) })
+        }
         AttrValue::Float(v) => AttrValue::Float(v + 1.5),
         AttrValue::Ints(v) if v.is_empty() => AttrValue::Ints(vec![7]),
-        AttrValue::Ints(v) => AttrValue::Ints(v.iter().rev().map(|x| x + 1).collect()),
+        AttrValue::Ints(v) => AttrValue::Ints(v.iter().rev().map(|x| x.wrapping_add(1)).collect()),
         AttrValue::Floats(v) => AttrValue::Floats(v.iter().map(|x| x + 1.5).collect()),
         AttrValue::String(s) => AttrValue::String([s.as_slice(), b"_x"].concat()),
         _ => return None,
@@ -102,11 +104,11 @@ fn changed_data(w: &Weight<'_>) -> Vec<u8> {
 }
 
 /// Applies a mutation to copies of a graph and its weights; `None` when the mutation changes nothing.
-pub(crate) fn apply(
+pub(crate) fn apply<'a>(
     g: &Graph,
-    w: &[Weight<'static>],
+    w: &[Weight<'a>],
     m: Mutation,
-) -> Option<(Graph, Vec<Weight<'static>>)> {
+) -> Option<(Graph, Vec<Weight<'a>>)> {
     let (mut g, mut w) = (g.clone(), w.to_vec());
     match m {
         Mutation::Version(n) => g.nodes[n].version = 3,
@@ -231,10 +233,10 @@ pub(crate) struct Outcome {
 
 /// Runs `optimize` on every mutation of a graph, which it may change in part or not at all: each copy still passes the
 /// graph's checks after it. Returns how many copies it changed.
-pub(crate) fn sweep_mutations(
+pub(crate) fn sweep_mutations<'a>(
     g0: &Graph,
-    w0: &[Weight<'static>],
-    optimize: &dyn Fn(&mut Graph, &mut Vec<Weight<'static>>),
+    w0: &[Weight<'a>],
+    optimize: &dyn Fn(&mut Graph, &mut Vec<Weight<'a>>),
 ) -> usize {
     let mut changed = 0;
     for m in mutations(g0) {
