@@ -116,6 +116,15 @@ fn a_version_under_the_gc_threshold_is_not_a_copy_of_the_one_before_it() {
     }
 }
 
+/// Seed 1200: a read of the workload ran the I/O of node 0's LSM, which finished the exports of
+/// a snapshot's data node 1 waited for, and dropped their completions. The transfer waited for
+/// good, node 1 kept the snapshot parked and answered no vote, and with node 2 down no leader was
+/// elected after the heal. A read keeps what the I/O it runs completes for the node.
+#[test]
+fn the_io_a_read_runs_keeps_its_completions_for_the_node_seed_1200() {
+    passes(FaultPlan::Default, 1200);
+}
+
 #[test]
 fn with_the_inference_threads_slow_and_failing_the_graph_index_and_its_rerank_keep_the_oracle() {
     passes(FaultPlan::None, 2);

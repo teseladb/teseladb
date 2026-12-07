@@ -550,7 +550,7 @@ impl EmbedWorkload {
             return Vec::new();
         };
         let Some(sm) = cluster.state_machine(g).and_then(as_range) else { return Vec::new() };
-        let disk = &mut c.disk;
+        let io = &mut read::Io { disk: &mut c.disk, done: &mut c.lsm_done };
         let gc = sm.gc_threshold();
         let mut out = Vec::new();
         for (index, dims) in INDEXES.into_iter().chain([(SPARSE_INDEX, 0)]) {
@@ -572,7 +572,7 @@ impl EmbedWorkload {
                 let Ok(Some(retired)) = sm.derived_bytes_before(index, &document, version) else {
                     continue;
                 };
-                let Ok(found) = read::read_at(&lsm, disk, &document, version) else { continue };
+                let Ok(found) = read::read_at(&lsm, io, &document, version) else { continue };
                 let text = match found {
                     Some((ts, v)) if ts == version => {
                         Some(String::from_utf8_lossy(&v).into_owned())
@@ -595,7 +595,7 @@ impl EmbedWorkload {
                 // `derived-writes.md`). Not under the GC threshold: there the one before it has its
                 // successor under the threshold, and its order is a «no vector» (it was replaced).
                 if let Some(t) = written.filter(|_| next == 0 && version > gc) {
-                    let before = read::read_at(&lsm, disk, &document, just_below(version));
+                    let before = read::read_at(&lsm, io, &document, just_below(version));
                     let origin = before.ok().flatten().filter(|(from, v)| {
                         v.as_slice() == t.as_bytes()
                             && !waiting.contains(&(*from, document.clone()))
@@ -859,14 +859,14 @@ impl EmbedWorkload {
         {
             return None;
         }
-        let disk = &mut c.disk;
-        let Some((ts, value)) = read::read_at(&lsm, disk, key, s.mark).ok()? else {
+        let io = &mut read::Io { disk: &mut c.disk, done: &mut c.lsm_done };
+        let Some((ts, value)) = read::read_at(&lsm, io, key, s.mark).ok()? else {
             return Some(None);
         };
         let text = String::from_utf8_lossy(&value).into_owned();
-        let stored = read::terms_at(sm, &lsm, disk, (SPARSE_INDEX, key, ts)).ok()??;
+        let stored = read::terms_at(sm, &lsm, io, (SPARSE_INDEX, key, ts)).ok()??;
         let terms = stored?.into_iter().next().map(|p| p.terms).unwrap_or_default();
-        let passages = read::passages_at(sm, &lsm, disk, (FUSED_INDEX, key, ts)).ok()???;
+        let passages = read::passages_at(sm, &lsm, io, (FUSED_INDEX, key, ts)).ok()???;
         Some(Some((key.to_vec(), ts, text, terms, passages)))
     }
 
@@ -946,8 +946,8 @@ impl EmbedWorkload {
         if !inside || !applied || closed < s.mark || !embedded_reached(oldest, s.mark) {
             return None;
         }
-        let disk = &mut c.disk;
-        let Some((ts, value)) = read::read_at(&lsm, disk, key, s.mark).ok()? else {
+        let io = &mut read::Io { disk: &mut c.disk, done: &mut c.lsm_done };
+        let Some((ts, value)) = read::read_at(&lsm, io, key, s.mark).ok()? else {
             return Some(None);
         };
         let text = String::from_utf8_lossy(&value).into_owned();
@@ -970,7 +970,7 @@ impl EmbedWorkload {
         let id = (s.index, key.to_vec(), ts);
         let passages = match self.held.get(&id) {
             Some(p) => p.clone(),
-            None => read::passages_at(sm, &lsm, disk, (s.index, key, ts)).ok()???,
+            None => read::passages_at(sm, &lsm, io, (s.index, key, ts)).ok()???,
         };
         self.held.entry(id).or_insert_with(|| passages.clone());
         Some(Some((passages, text)))
