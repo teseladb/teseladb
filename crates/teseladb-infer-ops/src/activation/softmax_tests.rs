@@ -1288,13 +1288,12 @@ fn softmax_and_log_softmax_of_double() {
 #[test]
 fn softmax_of_floats_splits_its_rows_as_the_math_library() {
     // One task per 16,384 elements and one more, no more than the threads or the rows. Under Miri, where these sizes
-    // ran for five minutes, a size that splits in two and one that does not split.
-    let cases: &[(usize, usize, usize)] = if cfg!(miri) {
-        &[(100, 10, 0), (2, 8192, 2)]
-    } else {
-        &[(1000, 100, 3), (1000, 10, 0), (2, 20_000, 2)]
-    };
-    for &(rows, width, tasks) in cases {
+    // ran for five minutes, a size that splits in two and one that does not split. The native run checks both sets.
+    let miri: &[(usize, usize, usize)] = &[(100, 10, 0), (2, 8192, 2)];
+    let native: &[(usize, usize, usize)] = &[(1000, 100, 3), (1000, 10, 0), (2, 20_000, 2)];
+    let cases: Vec<(usize, usize, usize)> =
+        if cfg!(miri) { miri.to_vec() } else { native.iter().chain(miri).copied().collect() };
+    for (rows, width, tasks) in cases {
         let mut test = OpTester::with_opset("Softmax", 13);
         test.set_threads(3);
         let y = vec![1.0 / width as f32; rows * width];

@@ -15,7 +15,7 @@
 use teseladb_infer::tensor::Element;
 use teseladb_names::ONNX_DOMAIN_DEFAULT;
 
-use crate::tests::miri_sample::{Sample, size};
+use crate::tests::miri_sample::Sample;
 use crate::tests::support::{
     LATEST_OPSET, OpTester, activation_inputs_f32, erf, gelu_erf, test_activation_op, uniform,
 };
@@ -694,10 +694,18 @@ fn clip_splits_in_tasks_of_16384_and_shrink_does_not_split() {
 /// shares of rows; 3 threads give 3. The output is the one of one thread, bit for bit.
 #[test]
 fn double_softmax_subtracts_the_maximum_with_the_threaded_product() {
-    // 512 × 512 asks for five tasks of the product (one per 65,536 multiplications and one more); under Miri, where
-    // that size ran for over 50 minutes, 64 × 64 asks for one, so the threads give the same bits with one task.
-    let side = size(512, 64);
-    let split: [(usize, usize); 2] = if cfg!(miri) { [(3, 1), (8, 1)] } else { [(3, 3), (8, 5)] };
+    // 512 × 512 asks for five tasks of the product (one per 65,536 multiplications and one more). Under Miri, where
+    // that size ran for over 50 minutes, 256 × 256 asks for two by the same rule, the fewest that still split; one
+    // task would run on the caller and leave the pool out. The native run checks both sizes.
+    if !cfg!(miri) {
+        double_softmax_split(512, &[(3, 3), (8, 5)]);
+    }
+    double_softmax_split(256, &[(3, 2)]);
+}
+
+/// [`double_softmax_subtracts_the_maximum_with_the_threaded_product`] over `side × side`, with the tasks of the
+/// product `split` gives for each number of threads.
+fn double_softmax_split(side: usize, split: &[(usize, usize)]) {
     let x: Vec<f64> = (0..side * side).map(|i| ((i * 37) % 1001) as f64 / 97.0 - 5.0).collect();
     for op in ["Softmax", "LogSoftmax"] {
         let run = |threads: usize| {
@@ -715,7 +723,7 @@ fn double_softmax_subtracts_the_maximum_with_the_threaded_product() {
         };
         let (alone, none) = run(1);
         assert_eq!(none, 0);
-        for (threads, tasks) in split {
+        for &(threads, tasks) in split {
             let (bits, ran) = run(threads);
             assert_eq!(ran, tasks, "{op} at {threads} threads");
             assert!(bits == alone, "{op} at {threads} threads gives other bits");
