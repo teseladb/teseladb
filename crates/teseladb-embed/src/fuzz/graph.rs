@@ -10,6 +10,8 @@
 //!
 //! Every target holds memory bounded by its input plus the memory of a job.
 
+use std::time::Duration;
+
 use teseladb_infer::exec::{
     Arena, Budget, Job, KernelRegistry, NoDeadline, NotCancelled, RunError, Sequential,
     SequentialExecutor,
@@ -145,14 +147,37 @@ fn generated_run(rng: &mut StdRng, registry: &KernelRegistry) {
     }
 }
 
+/// One input of the generated graphs, with the memory it may hold.
+fn generated_case(rng: &mut StdRng, registry: &KernelRegistry) {
+    bounded(MODEL_BYTES, 1, ARENA_BYTES + (16 << 20), "a generated graph and its run", || {
+        generated_run(rng, registry);
+    });
+}
+
 #[test]
 fn generated_and_damaged_graphs_run_within_their_budget() {
     let registry = registry();
-    run(0x4558_0001, CASES, |rng| {
-        bounded(MODEL_BYTES, 1, ARENA_BYTES + (16 << 20), "a generated graph and its run", || {
-            generated_run(rng, &registry);
-        });
-    });
+    run(0x4558_0001, CASES, |rng| generated_case(rng, &registry));
+}
+
+/// The seeds whose batch failed in a run of 24 hours (026 T376), each replayed on every run:
+/// - 14429336851498781420: a damaged section kept a fixed dimension past the address space for a value whose dimension
+///   the inference names; the load check let it through and the plan of memory of every run overflowed.
+const FOUND_SEEDS: [u64; 1] = [14_429_336_851_498_781_420];
+
+#[test]
+fn the_seeds_the_long_runs_found_run_within_their_budget() {
+    let registry = registry();
+    for seed in FOUND_SEEDS {
+        let replay = fuzz::Budget { secs: None, replay: Some(seed) };
+        fuzz::run(
+            replay,
+            seed,
+            fuzz::BATCH,
+            || Duration::ZERO,
+            |rng| generated_case(rng, &registry),
+        );
+    }
 }
 
 /// The graph files the importer is given, damaged: the importer tests' graphs and the pinned ones.

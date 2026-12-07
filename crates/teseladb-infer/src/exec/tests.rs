@@ -484,6 +484,34 @@ fn a_batch_that_does_not_fit_in_the_memory_of_its_thread_fails_before_any_node_r
     assert!(thread.arena.is_idle());
 }
 
+/// A value whose fixed dimensions fit and whose bytes, with the sizes of the batch, pass the address space is a batch
+/// that does not fit (026 T376): the job fails with its memory, as any other batch too large, and no node runs.
+#[test]
+fn a_batch_whose_bytes_pass_the_address_space_fails_with_its_memory_before_any_node_runs() {
+    let wide = isize::MAX as usize / 4;
+    let m = model(
+        vec![
+            value("x", DataType::F32, named(&["N"])),
+            value("y", DataType::F32, Some(vec![Dim::Param("N".into()), Dim::Value(wide)])),
+        ],
+        &[0],
+        &[1],
+        vec![node("relu", "Relu", &[0], &[1])],
+    );
+    let model = prepared(m, &[]);
+    let executor = SequentialExecutor::new(&model);
+    let mut thread = Thread::new(THREAD_MEMORY);
+    let mut budget = Budget::new(&NoDeadline, &NotCancelled);
+    let err =
+        thread.run(&executor, &[input_f32(&[3], vec![1.0; 3])], &mut budget).expect_err("too big");
+    assert!(
+        matches!(err, RunError::Memory { needed: usize::MAX, available: THREAD_MEMORY }),
+        "{err}"
+    );
+    assert_eq!(budget.nodes_run(), 0);
+    assert!(thread.arena.is_idle());
+}
+
 #[test]
 fn a_reservation_that_depends_on_the_data_is_checked_against_the_limit() {
     let m = model(
