@@ -500,6 +500,44 @@ fn a_replica_reopened_over_its_log_without_its_data_applies_nothing_of_that_log(
     assert_eq!(c.applied(f), c.applied(l));
 }
 
+/// A replica reopened over its log without its data (a range that just arrived on a core) takes
+/// the leader's snapshot at an entry its log has, and parks it for its data. Raft counts that
+/// entry as applied from then on; data that enters meanwhile (the arriving range's ingest) asks
+/// for a snapshot now, which was taken there, and the leader's one, no longer newer than the
+/// latest, could not be saved: the range stopped (driver battery of 026, range 50 of node 3, and
+/// range 378 of the run before it). No snapshot is taken while one from the leader waits.
+#[test]
+fn no_snapshot_is_taken_now_while_the_leaders_one_waits_for_its_data() {
+    let mut c = Cluster::new(1_000);
+    let l = c.elect();
+    let f = *c.nodes.keys().find(|&&n| n != l).unwrap();
+    for i in 0..AWAY_ENTRIES {
+        c.propose(l, &[i]);
+    }
+    c.ticks(3);
+    let node = c.nodes.get_mut(&f).unwrap();
+    node.core.close_group(G).unwrap();
+    let (needs, missing) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(true)));
+    let sm = Cutter { needs: needs.clone(), missing: missing.clone(), ..Cutter::default() };
+    let voters: Vec<NodeId> = (1..=3).map(NodeId).collect();
+    node.core.create_group(GroupDesc { group: G, voters, learners: vec![] }, sm).unwrap();
+    c.ticks(20);
+    assert!(c.nodes[&f].core.awaits_snapshot(G), "the leader's snapshot is parked");
+    let before = c.nodes[&f].core.snapshot_index(G);
+    let core = &mut c.nodes.get_mut(&f).unwrap().core;
+    assert!(!core.data_entered(G, |sm| sm.applied = 1_000));
+    assert_eq!(core.snapshot_index(G), before, "no snapshot of its own meanwhile");
+    missing.set(false);
+    let now = c.now;
+    c.nodes.get_mut(&f).unwrap().core.snapshot_data_ready(G, now);
+    c.ticks(20);
+    assert_eq!(c.nodes.get_mut(&f).unwrap().core.take_stops(), vec![]);
+    assert!(!needs.get(), "the leader's snapshot was installed");
+    c.propose(l, CUT);
+    c.ticks(20);
+    assert_eq!(c.applied(f), c.applied(l));
+}
+
 #[test]
 fn a_sole_replica_reopened_over_its_log_without_its_data_applies_that_log() {
     // A range with one voter (a node alone, or a range held by one replica) restarted before its

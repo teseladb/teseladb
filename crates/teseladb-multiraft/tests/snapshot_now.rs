@@ -64,3 +64,27 @@ fn a_quiet_group_snapshots_once_its_snapshot_is_old_and_not_again_without_entrie
     let again: Vec<u64> = c.nodes.values().map(|n| n.core.snapshot_index(G).unwrap()).collect();
     assert_eq!(again, at, "nothing applied since: no new one");
 }
+
+/// A stopped group takes no snapshot: it applies nothing more, and the node's log pressure asks
+/// every group that holds the WAL's oldest segment for one, a stopped group too, since it holds
+/// its segment for good. A replica stopped after a leader's snapshot it could not save keeps the
+/// terms of that snapshot under a log compacted past them, and the snapshot asked for then
+/// panicked its core (driver battery of 026, node 3: «an entry above the last snapshot» nine
+/// minutes after range 50 stopped).
+#[test]
+fn a_stopped_group_takes_no_snapshot_now() {
+    let mut c = Cluster::new(3);
+    let l = c.elect();
+    c.propose(l, b"a").unwrap();
+    c.ticks(3);
+    c.propose(l, b"poison").unwrap();
+    c.propose(l, b"b").unwrap();
+    c.ticks(3);
+    let core = &mut c.nodes.get_mut(&l).unwrap().core;
+    assert_eq!(core.take_stops().len(), 1, "the poison stops the group");
+    assert_eq!(core.snapshot_index(G), Some(0));
+    assert!(!core.snapshot_now(G));
+    assert!(!core.data_entered(G, |_| {}));
+    c.ticks(1_010);
+    assert_eq!(c.nodes[&l].core.snapshot_index(G), Some(0), "nor by age");
+}

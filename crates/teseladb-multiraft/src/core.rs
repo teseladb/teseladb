@@ -2994,7 +2994,20 @@ impl<S: StateMachine> MultiRaftCore<S> {
         // a snapshot at 6 by age, and the leader applied nothing for the five seconds after the
         // heal). The state past the index goes with the snapshot as `snapshot_state_index` says.
         let index = grp.sm.applied_index().min(grp.raw.applied());
-        if grp.pending_snap.is_some() || index <= grp.snap_index || grp.loading || grp.own.is_some()
+        // A stopped group applies nothing more, and its terms may stop below its log (one stopped
+        // because the leader's snapshot it restored could not be saved): the node's log pressure
+        // still asks it for one, since it holds its WAL segment for good. Nor while a leader's
+        // snapshot is on its way in (taken by Raft, parked for its data or being saved): Raft
+        // counts its index as applied, and one taken there made the leader's no longer newer than
+        // the latest, so that it could not be saved and the group stopped.
+        if grp.stopped
+            || grp.installing
+            || grp.parked.is_some()
+            || grp.raw.has_snapshot_to_apply()
+            || grp.pending_snap.is_some()
+            || index <= grp.snap_index
+            || grp.loading
+            || grp.own.is_some()
         {
             return false;
         }

@@ -1589,6 +1589,13 @@ impl RawNode {
         self.log.applied
     }
 
+    /// A snapshot from the leader that Raft took and has not handed out yet: [`RawNode::applied`]
+    /// already counts its index, which the state machine does not hold.
+    #[must_use]
+    pub fn has_snapshot_to_apply(&self) -> bool {
+        self.log.pending_snapshot.is_some()
+    }
+
     /// The caller applied up to `index`.
     pub fn on_applied(&mut self, index: u64) {
         self.log.applied = self.log.applied.max(index.min(self.log.handed_apply));
