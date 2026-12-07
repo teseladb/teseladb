@@ -456,3 +456,45 @@ fn symbolic_shapes_broadcast_and_keep_their_names() {
     let g = SymbolicShape::new(vec![Dim::Value(3)]).unwrap();
     assert!(broadcast_symbolic(&f, &g).is_err());
 }
+
+/// An input of more axes than the output does not broadcast to it; a shape error becomes the error of a tensor or of
+/// a broadcast; a rank past the limit from the format's dimensions is refused; a name with no binding stays.
+#[test]
+fn shapes_refuse_what_they_cannot_hold_and_keep_unbound_names() {
+    use super::broadcast::BroadcastError;
+    assert!(matches!(
+        broadcast_strides(&shape(&[2, 3]), &shape(&[3])),
+        Err(BroadcastError::Incompatible { axis_from_end: 1, .. })
+    ));
+    assert_eq!(TensorError::from(ShapeError::Overflow), TensorError::Overflow);
+    let rank = ShapeError::RankTooLarge { rank: MAX_RANK + 1 };
+    assert_eq!(TensorError::from(rank), TensorError::Shape(rank));
+    assert_eq!(BroadcastError::from(rank), BroadcastError::Shape(rank));
+    assert!(matches!(
+        TensorShape::from_i64(&[1; MAX_RANK + 1]),
+        Err(ShapeError::RankTooLarge { .. })
+    ));
+    let named = SymbolicShape::new(vec![Dim::Param("n".into()), Dim::Param("m".into())]).unwrap();
+    assert_eq!(named.bind(&[("n", 2)]).dims(), [Dim::Value(2), Dim::Param("m".into())]);
+}
+
+/// An owned tensor gives its bytes and tells whether it is empty; booleans over bytes of 0 and 1 are taken; a
+/// borrowed tensor gives nothing back to the memory of the job.
+#[test]
+fn tensors_give_their_bytes_take_valid_booleans_and_release_only_what_they_own() {
+    let mut memory = JobMemory::new(64);
+    let owned = Tensor::from_vec(shape(&[2]), vec![1u16, 2], &mut memory).unwrap();
+    assert_eq!(owned.owned_bytes(), Some(&[1u8, 0, 2, 0][..]));
+    assert!(!owned.is_empty());
+    let empty = Tensor::from_vec(shape(&[0]), Vec::<u16>::new(), &mut memory).unwrap();
+    assert!(empty.is_empty());
+    let bools = [0u8, 1, 1];
+    let borrowed = Tensor::borrowed(DataType::Bool, shape(&[3]), &bools).unwrap();
+    assert_eq!(borrowed.owned_bytes(), None);
+    let used = memory.used();
+    borrowed.release(&mut memory);
+    assert_eq!(memory.used(), used);
+    owned.release(&mut memory);
+    empty.release(&mut memory);
+    assert_eq!(memory.used(), 0);
+}

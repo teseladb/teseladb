@@ -240,6 +240,22 @@ fn registries_of_several_opsets_through_a_manager() {
     assert_eq!(since(manager.schema("Op5", 1, "Domain1")), Some(1));
 }
 
+/// The same schema twice keeps the first, as the original does; a schema newer than the opset is refused; an opset of
+/// a domain out of scope holds no schema.
+#[test]
+fn an_op_set_keeps_a_repeated_schema_once_and_refuses_one_past_its_opset() {
+    let twice = [test_schema("Op1", "Domain1", 1), test_schema("Op1", "Domain1", 1)];
+    let mut registry = CustomRegistry::new();
+    registry.register_op_set(&twice, "Domain1", 0, 1).expect("the first stays");
+    assert_eq!(since(registry.schema("Op1", 1, "Domain1")), Some(1));
+    let newer = [test_schema("Op1", "Domain2", 3)];
+    assert!(matches!(
+        CustomRegistry::new().register_op_set(&newer, "Domain2", 0, 2),
+        Err(RegistryError::VersionAboveOpset { version: 3, opset: 2, .. })
+    ));
+    assert!(opset_schemas("no.such.domain", 1).is_empty());
+}
+
 fn option_letter(o: FormalOption) -> &'static str {
     match o {
         FormalOption::Single => "S",

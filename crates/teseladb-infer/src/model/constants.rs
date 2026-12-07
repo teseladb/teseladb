@@ -230,4 +230,29 @@ mod tests {
             vec![attribute("value_strings", AttrValue::Strings(vec![b"a".to_vec()]))];
         assert!(lift_constants(&g, &mut Vec::new()).is_err());
     }
+
+    /// A Constant of floats lifts as a vector; one of another domain stays a node; one without a value is refused
+    /// with its operator when it has no name.
+    #[test]
+    fn constants_of_floats_lift_and_others_stay_or_are_refused() {
+        use crate::model::GraphError;
+        let mut g = graph();
+        g.nodes[0].attributes = vec![attribute("value_floats", AttrValue::Floats(vec![1.0, 2.0]))];
+        let mut weights = Vec::new();
+        lift_constants(&g, &mut weights).expect("lifts");
+        assert_eq!((weights[0].dtype, weights[0].dims.clone()), (DataType::F32, vec![2]));
+
+        let mut g = graph();
+        g.nodes[0].domain = "com.example".into();
+        let (lifted, _) = lift_constants(&g, &mut Vec::new()).expect("lifts");
+        assert_eq!(lifted.nodes[0].op_type, "Constant");
+
+        let mut g = graph();
+        g.nodes[0].attributes.clear();
+        g.nodes[0].name.clear();
+        assert_eq!(
+            lift_constants(&g, &mut Vec::new()).err(),
+            Some(GraphError::ConstantWithoutValue { node: "Constant".into() })
+        );
+    }
 }

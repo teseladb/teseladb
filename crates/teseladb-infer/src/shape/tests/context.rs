@@ -61,3 +61,23 @@ fn the_context_refuses_inputs_it_cannot_read() {
     assert!(shown.starts_with("InferenceContext"), "{shown}");
     assert_eq!(ctx.into_outputs()[0].elem, Some(DataType::F32));
 }
+
+/// An output past the node's is not written, whatever the function sets on it; the first `n` inputs have shapes only
+/// when the node has `n` inputs.
+#[test]
+fn the_context_writes_no_output_past_the_node_and_counts_its_inputs() {
+    use crate::tensor::Dim;
+    let node = node();
+    let mut graphs = NoGraphs;
+    let shaped = Some(TypeInfo { elem: Some(DataType::F32), shape: Some(vec![Dim::Value(2)]) });
+    let inputs = vec![shaped.clone(), shaped, None];
+    let mut ctx = InferenceContext::new(&node, inputs, Vec::new(), Vec::new(), &mut graphs);
+    assert!(ctx.has_n_input_shapes(2));
+    assert!(!ctx.has_n_input_shapes(4));
+    assert!(ctx.set_elem(5, DataType::I64).is_ok());
+    ctx.propagate_shape(0, 5);
+    ctx.set_shape(5, vec![Dim::Value(3)]);
+    let outputs = ctx.into_outputs();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0], TypeInfo::default());
+}

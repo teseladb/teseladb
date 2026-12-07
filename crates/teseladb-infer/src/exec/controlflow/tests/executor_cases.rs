@@ -55,6 +55,53 @@ fn create_packed_mul(_: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelErro
     Ok(Box::new(PackedMul::default()))
 }
 
+/// A Mul that refuses the weight it is offered.
+struct RefusingMul;
+
+impl OpKernel for RefusingMul {
+    fn compute(&self, _ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    fn pre_pack(&mut self, _input: usize, _weight: &Tensor<'_>) -> Result<bool, KernelError> {
+        Err(KernelError::Invalid("no such layout".into()))
+    }
+}
+
+fn create_refusing_mul(_: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(Box::new(RefusingMul))
+}
+
+/// A kernel that refuses the weight it is offered fails the preparation, naming the node and the input; a prepared
+/// model shows its graph, its kernels and the graph it keeps.
+#[test]
+fn a_kernel_that_refuses_its_weight_fails_the_preparation() {
+    let model = || {
+        let mut b = Body::new("main", OPSET);
+        b.val("x", DataType::F32, fixed(&[2]))
+            .val("w", DataType::F32, fixed(&[2]))
+            .val("y", DataType::F32, fixed(&[2]))
+            .inputs(&["x"])
+            .weight("w", 0)
+            .outputs(&["y"])
+            .node("mul_w", "Mul", &["x", "w"], &["y"], Vec::new());
+        b.model()
+    };
+    let weights = [weight_f32("w", &[2], &[2.0, 3.0])];
+    let cpu = CpuTarget::new("neon", "dot", false);
+    let refusing = registry_with(&[("Mul", create_refusing_mul)]);
+    let e = prepare(model(), &weights, &refusing, cpu, usize::MAX).expect_err("refused");
+    assert_eq!(
+        e.to_string(),
+        "node 'mul_w': the weight of input 1 cannot be packed: no such layout"
+    );
+    let packing = registry_with(&[("Mul", create_packed_mul)]);
+    let prepared = prepare(model(), &weights, &packing, cpu, usize::MAX).expect("prepared");
+    assert_eq!(prepared.model().graph.name, "main");
+    let shown = format!("{prepared:?} {:?}", prepared.prepared_graph().view());
+    assert!(shown.contains("PreparedModel") && shown.contains("PreparedGraphRef"), "{shown}");
+}
+
 /// An If that asks for a subgraph the node does not have, then feeds its then branch one input it does not take, and
 /// fails with both refusals.
 struct ProbeIf;

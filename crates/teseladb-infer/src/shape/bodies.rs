@@ -260,42 +260,45 @@ const REDUCE_L2: &str = r"{
     reduced = CastLike(sqrt, data)
 }";
 
-const fn body(name: &'static str, since: i64, opset: i64, text: &'static str) -> Body {
-    Body { domain: ONNX_DOMAIN_DEFAULT, name, since, opset, text }
+/// A body of the standard domain, written as a literal so that the table needs no function.
+macro_rules! body {
+    ($name:expr, $since:expr, $opset:expr, $text:expr) => {
+        Body { domain: ONNX_DOMAIN_DEFAULT, name: $name, since: $since, opset: $opset, text: $text }
+    };
 }
 
 /// Every body written in the text syntax, by schema and opset.
 const BODIES: &[Body] = &[
-    body("Range", 11, 11, RANGE),
-    body("GreaterOrEqual", 12, 12, GREATER_OR_EQUAL),
-    body("GreaterOrEqual", 16, 16, GREATER_OR_EQUAL),
-    body("LessOrEqual", 12, 12, LESS_OR_EQUAL),
-    body("LessOrEqual", 16, 16, LESS_OR_EQUAL),
-    body("Elu", 6, 18, ELU),
-    body("Elu", 22, 18, ELU),
-    body("HardSigmoid", 6, 18, HARD_SIGMOID),
-    body("HardSigmoid", 22, 18, HARD_SIGMOID),
-    body("LeakyRelu", 16, 16, LEAKY_RELU),
-    body("PRelu", 16, 16, PRELU),
-    body("Relu", 14, 18, RELU),
-    body("Selu", 6, 18, SELU),
-    body("Selu", 22, 18, SELU),
-    body("Softplus", 1, 18, SOFTPLUS),
-    body("Softplus", 22, 18, SOFTPLUS),
-    body("Softsign", 1, 18, SOFTSIGN),
-    body("Softsign", 22, 18, SOFTSIGN),
-    body("ThresholdedRelu", 10, 18, THRESHOLDED_RELU),
-    body("ThresholdedRelu", 22, 18, THRESHOLDED_RELU),
-    body("MeanVarianceNormalization", 9, 9, MVN_AXES_ATTRIBUTE),
-    body("MeanVarianceNormalization", 13, 13, MVN_AXES_ATTRIBUTE),
-    body("MeanVarianceNormalization", 13, 18, MVN_AXES_INPUT),
-    body("Shrink", 9, 18, SHRINK),
-    body("DynamicQuantizeLinear", 11, 11, DYNAMIC_QUANTIZE_LINEAR),
-    body("ReduceL1", 18, 18, REDUCE_L1),
-    body("ReduceL2", 18, 18, REDUCE_L2),
-    body("ReduceLogSum", 18, 18, REDUCE_LOG_SUM),
-    body("ReduceLogSumExp", 18, 18, REDUCE_LOG_SUM_EXP),
-    body("ReduceSumSquare", 18, 18, REDUCE_SUM_SQUARE),
+    body!("Range", 11, 11, RANGE),
+    body!("GreaterOrEqual", 12, 12, GREATER_OR_EQUAL),
+    body!("GreaterOrEqual", 16, 16, GREATER_OR_EQUAL),
+    body!("LessOrEqual", 12, 12, LESS_OR_EQUAL),
+    body!("LessOrEqual", 16, 16, LESS_OR_EQUAL),
+    body!("Elu", 6, 18, ELU),
+    body!("Elu", 22, 18, ELU),
+    body!("HardSigmoid", 6, 18, HARD_SIGMOID),
+    body!("HardSigmoid", 22, 18, HARD_SIGMOID),
+    body!("LeakyRelu", 16, 16, LEAKY_RELU),
+    body!("PRelu", 16, 16, PRELU),
+    body!("Relu", 14, 18, RELU),
+    body!("Selu", 6, 18, SELU),
+    body!("Selu", 22, 18, SELU),
+    body!("Softplus", 1, 18, SOFTPLUS),
+    body!("Softplus", 22, 18, SOFTPLUS),
+    body!("Softsign", 1, 18, SOFTSIGN),
+    body!("Softsign", 22, 18, SOFTSIGN),
+    body!("ThresholdedRelu", 10, 18, THRESHOLDED_RELU),
+    body!("ThresholdedRelu", 22, 18, THRESHOLDED_RELU),
+    body!("MeanVarianceNormalization", 9, 9, MVN_AXES_ATTRIBUTE),
+    body!("MeanVarianceNormalization", 13, 13, MVN_AXES_ATTRIBUTE),
+    body!("MeanVarianceNormalization", 13, 18, MVN_AXES_INPUT),
+    body!("Shrink", 9, 18, SHRINK),
+    body!("DynamicQuantizeLinear", 11, 11, DYNAMIC_QUANTIZE_LINEAR),
+    body!("ReduceL1", 18, 18, REDUCE_L1),
+    body!("ReduceL2", 18, 18, REDUCE_L2),
+    body!("ReduceLogSum", 18, 18, REDUCE_LOG_SUM),
+    body!("ReduceLogSumExp", 18, 18, REDUCE_LOG_SUM_EXP),
+    body!("ReduceSumSquare", 18, 18, REDUCE_SUM_SQUARE),
 ];
 
 /// The bodies of a schema, oldest first.
@@ -347,9 +350,8 @@ pub fn schema_body(node: &Node, input_types: &[Option<ValueType>]) -> Option<Fun
 
 fn parse_body(s: &OpSchema, b: &Body) -> FunctionText {
     let mut p = Parser::new(b.text);
-    let nodes = p.parse_node_list().unwrap_or_else(|e| {
-        panic!("the body of {} {} does not parse: {e}", s.name, s.since_version)
-    });
+    // The texts of this module parse: every_text_body_parses_into_a_function_of_its_schema builds each one.
+    let nodes = p.parse_node_list().expect("the body of a schema parses");
     FunctionText {
         domain: s.domain.to_string(),
         name: s.name.to_string(),

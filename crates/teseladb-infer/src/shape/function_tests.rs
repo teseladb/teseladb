@@ -857,6 +857,38 @@ fn a_builder_serves_later_opsets_with_the_opset_requested() {
     assert_eq!(at21.opset_import[0].version, 21);
 }
 
+/// A Gelu of another approximation than `tanh` builds the `Erf` form; a normalization whose `stash_type` its builder
+/// does not take has no body, one of bfloat16 has; a schema of another domain has no builder.
+#[test]
+fn builders_read_their_attributes_and_refuse_a_stash_type_they_do_not_take() {
+    use super::builders::has_context_function;
+    use crate::tensor::DataType;
+    let call = |op: &str, version, attributes: Vec<Attribute>| Node {
+        op_type: op.into(),
+        version,
+        inputs: vec![Some(0), Some(1)],
+        outputs: vec![Some(2)],
+        attributes,
+        ..call_of_nothing()
+    };
+    let string = |name: &str, v: &str| Attribute {
+        name: name.into(),
+        value: AttrValue::String(v.as_bytes().to_vec()),
+    };
+    let int = |name: &str, v: i64| Attribute { name: name.into(), value: AttrValue::Int(v) };
+    let types = [typed(DataType::F32), typed(DataType::F32)];
+    let gelu = schema_body(&call("Gelu", 20, vec![string("approximate", "none")]), &types)
+        .expect("a body");
+    assert!(gelu.nodes.iter().any(|n| n.op_type == "Erf"), "the Erf form");
+    let layer = |stash| call("LayerNormalization", 17, vec![int("stash_type", stash)]);
+    assert!(schema_body(&layer(16), &types).is_some(), "bfloat16");
+    assert!(schema_body(&layer(7), &types).is_none(), "int64");
+    let rms = call("RMSNormalization", 23, vec![int("stash_type", 7)]);
+    assert!(schema_body(&rms, &types).is_none(), "int64");
+    let contrib = schema::schema("Gelu", 1, teseladb_names::ONNX_DOMAIN_CONTRIB).expect("in scope");
+    assert!(!has_context_function(contrib.schema));
+}
+
 // The bodies the pinned format gives fixed calls (compat `embed/reference/onnx/function_bodies.py`): each one is
 // compared with the body built here, node by node.
 

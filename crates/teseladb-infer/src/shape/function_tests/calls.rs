@@ -133,6 +133,32 @@ fn an_expanded_call_names_its_nodes_and_keeps_the_names_it_does_not_bind() {
     assert_eq!(e, super::FunctionError::TooManyParameters { op: "G".into() });
 }
 
+/// A body's attributes as the node keeps them: a list of strings passes; a tensor of strings, a subgraph with weights
+/// and a type attribute are refused.
+#[test]
+fn a_body_keeps_lists_of_strings_and_refuses_what_a_node_cannot_hold() {
+    let body = |nodes: &str| {
+        let f =
+            super::function(&format!("<opset_import: [\"\" : 18]> main (x) => (y) {{ {nodes} }}"));
+        let call = super::call_of_nothing();
+        super::body_graph(&f, &call)
+    };
+    let g = body(r#"y = Identity <names: strings = ["p", "q"]> (x)"#).expect("a graph");
+    assert_eq!(
+        g.nodes[0].attribute("names").map(|a| a.value.clone()),
+        Some(crate::model::AttrValue::Strings(vec![b"p".to_vec(), b"q".to_vec()]))
+    );
+    for nodes in [
+        r#"y = Constant <value: tensor = string[1] {"s"}> ()"#,
+        "y = If (x) <then_branch: graph = t () => (r) <float[1] w = {1.0}> { r = Identity (w) }, \
+         else_branch: graph = e () => (s) { s = Identity (x) }>",
+        "y = Identity <t: type_proto = float[2]> (x)",
+    ] {
+        let e = body(nodes).expect_err("refused");
+        assert!(matches!(e, super::FunctionError::Unsupported(_)), "{nodes}: {e:?}");
+    }
+}
+
 #[test]
 fn inference_with_symbols_names_the_unknown_sizes_of_a_call() {
     let main = r#"<opset_import: [ "" : 16, "local" : 1 ]> agraph (x) => (y) {

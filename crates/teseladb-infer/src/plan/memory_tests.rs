@@ -332,6 +332,52 @@ fn the_pattern_planner_fills_the_best_gap_and_grows_the_buffer_only_when_none_fi
     assert_eq!(pattern.peak_size(), 250);
 }
 
+/// Of two gaps that fit with the same waste the first is taken; the end of the buffer is taken when it is tighter
+/// than any gap, and left when it is too small or a gap is as tight.
+#[test]
+fn the_pattern_planner_prefers_the_first_tightest_gap_and_the_end_only_when_tighter() {
+    let mut p = MemPatternPlanner::new();
+    for (value, size) in [(0, 10), (1, 30), (2, 10), (3, 20), (4, 5)] {
+        p.trace_allocation(value, size);
+    }
+    p.trace_free(0);
+    p.trace_free(2);
+    p.trace_free(4);
+    p.trace_allocation(5, 8); // gaps of 10 at 0 and at 40 waste 2 each, the end of 5 is too small
+    p.trace_allocation(6, 4); // the gap of 10 at 40 wastes 6, the end of 5 at 70 wastes 1
+    let pattern = p.generate();
+    assert_eq!(pattern.block(5), Some(MemoryBlock { offset: 0, size: 8 }));
+    assert_eq!(pattern.block(6), Some(MemoryBlock { offset: 70, size: 4 }));
+    assert_eq!(pattern.peak_size(), 75);
+
+    let mut p = MemPatternPlanner::new();
+    for (value, size) in [(0, 4), (1, 10), (2, 10)] {
+        p.trace_allocation(value, size);
+    }
+    p.trace_free(0);
+    p.trace_free(2);
+    p.trace_allocation(3, 4); // the gap of 4 at 0 wastes nothing, the end of 10 at 14 wastes 6
+    assert_eq!(p.generate().block(3), Some(MemoryBlock { offset: 0, size: 4 }));
+}
+
+/// A value read twice before it is computed, once directly and once through another reader, is ordered once and
+/// before both.
+#[test]
+fn a_value_reached_by_two_paths_is_ordered_once() {
+    let g = graph(
+        vec![
+            value("x", fixed(&[2])),
+            value("a", fixed(&[2])),
+            value("b", fixed(&[2])),
+            value("c", fixed(&[2])),
+        ],
+        &[0],
+        &[3],
+        vec![node("Relu", &[0], &[1]), node("Relu", &[1], &[2]), node("Add", &[1, 2], &[3])],
+    );
+    assert_eq!(ExecutionPlan::new(&g).order(), [0, 1, 2]);
+}
+
 // -------------------------------------------------------------------------------------------------------------------
 // The cache of plans.
 

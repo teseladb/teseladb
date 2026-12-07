@@ -140,6 +140,16 @@ fn attribute_test() {
     assert!(matches!(a.tp, Some(TypeText::Tensor { elem: code::FLOAT, .. })));
 }
 
+/// Numbers the text does not write as numbers are refused: a leading point, a word longer than `infinity`, an
+/// exponent with no digits, in a float and in a tensor of doubles.
+#[test]
+fn malformed_numbers_are_refused() {
+    fails("x : float = .5", Parser::parse_attribute);
+    fails("x : float = infinityinfinity", Parser::parse_attribute);
+    fails("x : float = 1e", Parser::parse_attribute);
+    fails("x = double[1] {1e}", Parser::parse_attribute);
+}
+
 #[test]
 fn attr_list_test() {
     let attrs = parse(

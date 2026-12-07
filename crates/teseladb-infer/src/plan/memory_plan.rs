@@ -86,14 +86,14 @@ impl MemPatternPlanner {
         let mut current = 0;
         let mut waste = usize::MAX;
         let mut best = None;
+        // The blocks in use are in the order of their offsets and do not overlap, so each starts at or after the end
+        // of the ones before it; a block that did not would leave no gap (`size` is not 0 here).
         for &i in &self.blocks {
             let block = self.allocs[i].1;
-            if block.offset >= current {
-                let gap = block.offset - current;
-                if gap >= size && gap - size < waste {
-                    waste = gap - size;
-                    best = Some(current);
-                }
+            let gap = block.offset.saturating_sub(current);
+            if gap >= size && gap - size < waste {
+                waste = gap - size;
+                best = Some(current);
             }
             current = current.max(block.end());
         }
@@ -106,13 +106,11 @@ impl MemPatternPlanner {
         let offset = best.unwrap_or(current);
         self.buffer_size = self.buffer_size.max(offset.saturating_add(size));
         self.allocs.push((value, MemoryBlock { offset, size }));
+        // No block in use starts where the new one does: it took a gap or the end of the buffer.
         let at = self
             .blocks
             .iter()
-            .position(|&i| {
-                let b = self.allocs[i].1;
-                b.offset > offset || (b.offset == offset && b.size >= size)
-            })
+            .position(|&i| self.allocs[i].1.offset > offset)
             .unwrap_or(self.blocks.len());
         self.blocks.insert(at, self.allocs.len() - 1);
     }

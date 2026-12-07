@@ -205,3 +205,150 @@ fn type_text(t: &onnx::TypeInfo<'_>) -> TypeText {
 fn value_info(v: &onnx::ValueInfo<'_>) -> ValueInfoText {
     ValueInfoText { name: v.name.to_string(), ty: v.ty.as_ref().map(type_text) }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    //! The conversion of a function of the file (026 T374): every kind of attribute value and of tensor its body may
+    //! hold, and the refusals with the function and the attribute.
+
+    use std::borrow::Cow;
+
+    use super::functions_of;
+    use crate::model::GraphError;
+    use crate::onnx::{
+        self, Attribute, AttributeValue, DimProto, ElemType, TensorProto, TypeInfo, ValueInfo,
+    };
+    use crate::shape::parser::proto::{DimText, TypeText, code};
+    use crate::tensor::DataType;
+
+    fn attribute<'a>(name: &'a str, value: AttributeValue<'a>) -> Attribute<'a> {
+        Attribute { name, ref_attr_name: None, kind: value.kind(), value: Some(value) }
+    }
+
+    fn tensor(elem: ElemType, data: &[u8]) -> TensorProto<'_> {
+        TensorProto { name: "", elem, dims: vec![2], data: Cow::Borrowed(data) }
+    }
+
+    /// A model whose one function `f` has one node `n` of `attributes`.
+    fn model(attributes: Vec<Attribute<'_>>) -> onnx::Model<'_> {
+        let node = onnx::Node {
+            name: "n",
+            op_type: "Op",
+            domain: "",
+            overload: "",
+            inputs: vec!["x"],
+            outputs: vec!["y"],
+            attributes,
+        };
+        let function = onnx::Function {
+            name: "f",
+            domain: "local",
+            overload: "",
+            inputs: vec!["x"],
+            outputs: vec!["y"],
+            attributes: Vec::new(),
+            attribute_protos: Vec::new(),
+            nodes: vec![node],
+            opset_import: Vec::new(),
+            value_info: Vec::new(),
+        };
+        onnx::Model {
+            ir_version: 10,
+            opset_import: Vec::new(),
+            producer_name: "",
+            producer_version: "",
+            domain: "",
+            model_version: 0,
+            graph: onnx::Graph::default(),
+            functions: vec![function],
+            metadata: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_function_body_keeps_every_value_its_nodes_hold() {
+        let ty = TypeInfo {
+            elem: ElemType::Float16,
+            shape: Some(vec![DimProto::Value(2), DimProto::Param("n"), DimProto::Unknown]),
+        };
+        let graph = onnx::Graph {
+            name: "g",
+            initializers: vec![TensorProto {
+                name: "w",
+                ..tensor(ElemType::Tensor(DataType::I8), &[255, 1])
+            }],
+            inputs: vec![ValueInfo { name: "i", ty: Some(ty.clone()) }],
+            ..onnx::Graph::default()
+        };
+        let u32s: Vec<u8> = [7u32, 8].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let i16s: Vec<u8> = [-3i16, 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let u16s: Vec<u8> = [65535u16, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let m = model(vec![
+            attribute("names", AttributeValue::Strings(vec![b"a", b"b"])),
+            attribute("type", AttributeValue::TypeProto(ty)),
+            attribute("body", AttributeValue::Graph(graph)),
+            attribute(
+                "u32",
+                AttributeValue::Tensor(tensor(ElemType::Tensor(DataType::U32), &u32s)),
+            ),
+            attribute(
+                "i16",
+                AttributeValue::Tensor(tensor(ElemType::Tensor(DataType::I16), &i16s)),
+            ),
+            attribute(
+                "u16",
+                AttributeValue::Tensor(tensor(ElemType::Tensor(DataType::U16), &u16s)),
+            ),
+            attribute(
+                "u8",
+                AttributeValue::Tensor(tensor(ElemType::Tensor(DataType::U8), &[9, 10])),
+            ),
+        ]);
+        let f = functions_of(&m).expect("converted").swap_remove(0);
+        let node = &f.nodes[0];
+        assert_eq!(node.name.as_deref(), Some("n"));
+        let a = |name: &str| node.attributes.iter().find(|a| a.name == name).expect("an attribute");
+        assert_eq!(a("names").strings, ["a", "b"]);
+        assert_eq!(
+            a("type").tp,
+            Some(TypeText::Tensor {
+                elem: code::FLOAT16,
+                shape: Some(vec![DimText::Value(2), DimText::Param("n".into()), DimText::Unknown]),
+            })
+        );
+        let body = a("body").g.as_ref().expect("a graph");
+        assert_eq!(body.initializers[0].int32_data, [-1, 1]);
+        assert!(matches!(&body.inputs[0].ty, Some(TypeText::Tensor { elem: code::FLOAT16, .. })));
+        let t = |name: &str| a(name).t.clone().expect("a tensor");
+        assert_eq!(t("u32").uint64_data, [7, 8]);
+        assert_eq!(t("i16").int32_data, [-3, 4]);
+        assert_eq!(t("u16").int32_data, [65535, 1]);
+        assert_eq!(t("u8").int32_data, [9, 10]);
+    }
+
+    #[test]
+    fn a_function_attribute_the_executor_cannot_hold_is_refused_with_its_names() {
+        let refused = |value: AttributeValue<'_>, reason: &str| {
+            let e = functions_of(&model(vec![attribute("a", value)])).expect_err("refused");
+            assert_eq!(
+                e,
+                GraphError::UnsupportedFunctionAttribute {
+                    function: "f".into(),
+                    attribute: "a".into(),
+                    reason: reason.into(),
+                }
+            );
+        };
+        refused(AttributeValue::String(&[0xff, 0xfe]), "a string that is not UTF-8");
+        refused(AttributeValue::Strings(vec![b"ok", &[0xff]]), "a string that is not UTF-8");
+        refused(
+            AttributeValue::Tensor(tensor(ElemType::BFloat16, &[0, 0, 0, 0])),
+            "a 16-bit float tensor in a function",
+        );
+        refused(
+            AttributeValue::Tensors(Vec::new()),
+            "a list of tensors, graphs or types in a function",
+        );
+    }
+}
