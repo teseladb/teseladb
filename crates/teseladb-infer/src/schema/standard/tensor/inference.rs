@@ -201,14 +201,13 @@ fn one_hot(ctx: Ctx<'_, '_, '_>) -> Res {
 }
 
 /// The output of `Pad` for pads of every axis in order: a padded dimension of a number grows by its pads, an unknown
-/// one keeps itself where the pads add up to zero.
-fn padded(shape: &[Dim], axes: &[usize], pads: &[i64], keep_names: bool) -> Vec<Dim> {
+/// one keeps itself where the pads add up to zero. A named dimension of an axis not padded becomes unknown.
+fn padded(shape: &[Dim], axes: &[usize], pads: &[i64]) -> Vec<Dim> {
     let n = axes.len();
     let mut out: Vec<Dim> = shape
         .iter()
         .map(|d| match d {
             Dim::Value(_) => d.clone(),
-            _ if keep_names => d.clone(),
             _ => Dim::Unknown,
         })
         .collect();
@@ -234,7 +233,7 @@ fn pad_2(ctx: Ctx<'_, '_, '_>) -> Res {
         return Err(fail("Attribute pads has incorrect length"));
     }
     let axes: Vec<usize> = (0..shape.len()).collect();
-    ctx.set_shape(0, padded(&shape, &axes, &pads, false));
+    ctx.set_shape(0, padded(&shape, &axes, &pads));
     Ok(())
 }
 
@@ -266,7 +265,7 @@ fn pad_11(ctx: Ctx<'_, '_, '_>) -> Res {
         return Err(fail("Pads has incorrect number of values"));
     }
     let axes: Vec<usize> = (0..shape.len()).collect();
-    ctx.set_shape(0, padded(&shape, &axes, &pads, false));
+    ctx.set_shape(0, padded(&shape, &axes, &pads));
     Ok(())
 }
 
@@ -299,7 +298,7 @@ fn pad_18(ctx: Ctx<'_, '_, '_>) -> Res {
             pads.len()
         )));
     }
-    ctx.set_shape(0, padded(&shape, &axes, &pads, false));
+    ctx.set_shape(0, padded(&shape, &axes, &pads));
     Ok(())
 }
 
