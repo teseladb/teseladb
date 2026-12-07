@@ -1,8 +1,10 @@
 //! GroupQueryAttention with a windowed key-value cache (`sliding_window_cache=1`, 026 T262, T374), run step after
 //! step with each step's present caches fed back as the next one's past, against a scalar attention over the
 //! absolute sequence: each query reads the `local_window_size` keys up to its own position. The steps cross the
-//! compaction of the cache in place and through a staging cache, on every path of the kernel. Also the kernel's own
-//! refusals: the quantized cache, the scores with a window, the normalization weights and a missing rotary cache.
+//! compaction of the cache in place and through a staging cache, on every path of the kernel. A prompt with an
+//! attention bias (per head or broadcast) and sinks per head against the same reference with them. Also the
+//! kernel's own refusals: the quantized cache, the scores with a window, the normalization weights and a missing
+//! rotary cache.
 
 use super::group_query_attention_flash_tests::{Path, tester_for};
 use crate::tests::support::{OpTester, uniform};
@@ -33,6 +35,19 @@ impl Sequence {
     /// The attention output `(S, N · H)` of the queries at `[from, from + s)`, each over the window of keys that ends
     /// at its own position.
     fn reference(&self, from: usize, s: usize, window: usize) -> Vec<f32> {
+        self.reference_with(from, s, window, &|_, _, _| 0.0, None)
+    }
+
+    /// [`Sequence::reference`] with `bias(head, i, j)` added to the score of query `i` of the step and key `j`, and
+    /// with a sink per head: a score that enters the softmax's maximum and sum and reads no value.
+    fn reference_with(
+        &self,
+        from: usize,
+        s: usize,
+        window: usize,
+        bias: &dyn Fn(usize, usize, usize) -> f32,
+        sink: Option<&[f32]>,
+    ) -> Vec<f32> {
         let scale = 1.0 / (H as f32).sqrt();
         let mut out = vec![0.0f32; s * N * H];
         for i in 0..s {
@@ -43,11 +58,15 @@ impl Sequence {
                 let q = &self.q[(pos * N + head) * H..][..H];
                 let key = |j: usize| &self.k[(j * KV_N + kv) * H..][..H];
                 let scores: Vec<f32> = (first..=pos)
-                    .map(|j| q.iter().zip(key(j)).map(|(a, b)| a * b).sum::<f32>() * scale)
+                    .map(|j| {
+                        q.iter().zip(key(j)).map(|(a, b)| a * b).sum::<f32>() * scale
+                            + bias(head, i, j)
+                    })
                     .collect();
-                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sink = sink.map(|sink| sink[head]);
+                let max = scores.iter().copied().chain(sink).fold(f32::NEG_INFINITY, f32::max);
                 let weights: Vec<f32> = scores.iter().map(|x| (x - max).exp()).collect();
-                let sum: f32 = weights.iter().sum();
+                let sum = weights.iter().sum::<f32>() + sink.map_or(0.0, |x| (x - max).exp());
                 let row = &mut out[(i * N + head) * H..][..H];
                 for (w, j) in weights.iter().zip(first..=pos) {
                     let value = &self.v[(j * KV_N + kv) * H..][..H];
@@ -122,6 +141,53 @@ fn a_windowed_cache_attends_to_the_window_of_the_absolute_sequence() {
             past_k = outputs[1].as_slice::<f32>().unwrap().to_vec();
             past_v = outputs[2].as_slice::<f32>().unwrap().to_vec();
             p += s;
+        }
+    }
+}
+
+/// A first prompt of `S` positions, with an attention bias of `(1, heads, S, S)` and a sink per head when given, on
+/// each path of the kernel, against the scalar attention with them.
+#[test]
+fn a_prompt_adds_its_attention_bias_and_its_sinks_as_the_reference() {
+    const S: usize = 3;
+    let seq = Sequence::new(53, S);
+    let sink = [0.75f32, -0.5];
+    for path in [Path::Standard, Path::Registered, Path::SmallBlocks, Path::SplitDecode] {
+        for (heads, with_sink) in [(N, false), (1, false), (N, true), (0, true)] {
+            let bias = uniform(59, heads * S * S, -1.0, 1.0);
+            let mut t = tester_for(path);
+            t.add_attribute_int("num_heads", N as i64);
+            t.add_attribute_int("kv_num_heads", KV_N as i64);
+            t.add_input::<f32>(&[1, S, N * H], &seq.q);
+            t.add_input::<f32>(&[1, S, KV_N * H], &seq.k);
+            t.add_input::<f32>(&[1, S, KV_N * H], &seq.v);
+            t.add_input::<f32>(&[1, KV_N, 0, H], &[]);
+            t.add_input::<f32>(&[1, KV_N, 0, H], &[]);
+            t.add_input::<i32>(&[1], &[S as i32 - 1]);
+            t.add_input::<i32>(&[1], &[S as i32]);
+            for _ in 0..3 {
+                t.add_optional_input_edge::<f32>();
+            }
+            if heads == 0 {
+                t.add_optional_input_edge::<f32>();
+            } else {
+                t.add_input::<f32>(&[1, heads, S, S], &bias);
+            }
+            if with_sink {
+                t.add_input::<f32>(&[N], &sink);
+            } else {
+                t.add_optional_input_edge::<f32>();
+            }
+            for _ in 0..3 {
+                t.add_output::<f32>(&[1], &[0.0]);
+            }
+            let label = format!("{path:?} bias over {heads} heads, sink {with_sink}");
+            let outputs = t.outputs().unwrap_or_else(|e| panic!("{label}: {e}"));
+            let read = |head: usize, i: usize, j: usize| {
+                if heads == 0 { 0.0 } else { bias[((head % heads) * S + i) * S + j] }
+            };
+            let want = seq.reference_with(0, S, usize::MAX, &read, with_sink.then_some(&sink[..]));
+            assert_close(outputs[0].as_slice::<f32>().unwrap(), &want, &label);
         }
     }
 }
