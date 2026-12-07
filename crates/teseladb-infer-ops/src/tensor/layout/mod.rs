@@ -317,6 +317,9 @@ mod eye_like_tests;
 mod one_hot_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod pad_refusal_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod pad_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]

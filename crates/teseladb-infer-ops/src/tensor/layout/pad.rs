@@ -290,10 +290,9 @@ fn pad<E: Element>(
     }
     let tables = index_tables(&dims, pads, mode, &out)?;
     let y = ctx.required_output(0, shape_of(&out)?)?;
-    let y = y.as_mut_slice::<E>()?;
-    if !y.is_empty() {
-        fill(x.as_slice::<E>()?, &dims, &tables, &out, value, y);
-    }
+    // Not empty: an output dimension of 0 has an extent of 0 (`dim + pre + post = 0` and the extent is at most that),
+    // which returned above.
+    fill(x.as_slice::<E>()?, &dims, &tables, &out, value, y.as_mut_slice::<E>()?);
     Ok(())
 }
 
