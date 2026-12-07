@@ -303,6 +303,9 @@ fn a_copy_without_its_origin_is_discarded() {
     let copy = DerivedWrite::copy(header(b"\x01b", ts(20)), ts(10), 0);
     assert_eq!(r.derived(ts(30), &copy), RangeOutput::DerivedDiscarded);
     assert_eq!(r.sm.take_derived().unwrap(), vec![]);
+    // Nor does one whose origin is not before its own version.
+    let ahead = DerivedWrite::copy(header(b"\x01b", ts(10)), ts(20), 0);
+    assert_eq!(r.derived(Hlc { physical: 30, logical: 1 }, &ahead), RangeOutput::DerivedDiscarded);
     // Once the origin has them, the copy applies and hands the origin's version to the indexer.
     r.derived(ts(31), &vectors(b"\x01b", ts(10), &[0], true));
     r.take_and_forget();
@@ -710,6 +713,7 @@ fn the_stored_passages_of_a_version_read_back() {
     assert_eq!(read(&mut r, b"\x01b", ts(20)), both, "a copy gives its origin's passages");
     assert_eq!(read(&mut r, b"\x01c", ts(15)), None, "still waiting for its order");
     assert_eq!(read(&mut r, b"\x01d", ts(31)), Some(vec![]), "no vector");
+    assert_eq!(read(&mut r, b"\x01e", ts(31)), None, "nothing stored and nothing waiting");
     // Once the mark and the threshold pass 20 the copy still gives its origin's passages: a copy
     // inherits them, and they retire with it (`derived-writes.md`).
     r.derived(ts(33), &vectors(b"\x01c", ts(15), &[0], true));

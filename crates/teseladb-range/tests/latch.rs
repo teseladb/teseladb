@@ -224,6 +224,7 @@ fn released_writes_are_kept_with_their_keys_for_the_scans_outside_the_core() {
     assert_eq!(recent.any_in((before, now), (b"c", b"d")), Some(true), "between b and d");
     assert_eq!(recent.any_in((before, now), (b"e", b"w")), Some(false), "nothing in [e, w)");
     assert_eq!(recent.any_in((before + 1, now), (b"a", b"c")), Some(false), "only the second");
+    assert_eq!(recent.any_in((before, before + 1), (b"w", b"y")), Some(false), "only the first");
     assert_eq!(recent.any_in((now, now), (b"a", b"z")), Some(false), "none since");
     // Past what it keeps, it cannot say.
     for i in 0..RECENT_RELEASES {

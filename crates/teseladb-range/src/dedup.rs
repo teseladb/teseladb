@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 
 use teseladb_hlc::Hlc;
-use teseladb_lsm::{Kind, Lookup, Lsm, Scan, Step};
+use teseladb_lsm::{Lookup, Lsm, Scan, Step};
 
 use crate::command::DedupKey;
 use crate::sm::{dedup_interval, dedup_key};
@@ -103,8 +103,9 @@ pub fn superseded(
     let mut newest = None;
     loop {
         match cursor.next(&mut lsm.borrow_mut()) {
-            Step::Item(i) if i.kind == Kind::Put => newest = parse(&i.key).map(|(_, t)| t),
-            Step::Item(_) => {}
+            // A scan in key order gives puts and intents, and no intent is a local key: every
+            // item is a record.
+            Step::Item(i) => newest = parse(&i.key).map(|(_, t)| t),
             Step::Done => return Some(Ok(newest)),
             Step::Miss(_) => return None,
             Step::Failed(_) => return Some(Err(())),
@@ -186,7 +187,8 @@ impl PurgeScan {
     pub fn step(&mut self, lsm: &RefCell<Lsm>) -> Option<Result<Vec<Vec<u8>>, ()>> {
         while self.keys.len() < PURGE_BATCH {
             match self.cursor.next(&mut lsm.borrow_mut()) {
-                Step::Item(i) if i.kind == Kind::Put => {
+                // Every item is a record: no intent is a local key.
+                Step::Item(i) => {
                     let Some((lsid, txn)) = parse(&i.key) else { continue };
                     if self.session.as_ref().is_some_and(|(l, _)| *l != lsid) {
                         self.end_session();
@@ -195,7 +197,6 @@ impl PurgeScan {
                     let (_, records) = self.session.get_or_insert_with(|| (lsid, Vec::new()));
                     records.push(SessionRecord { key: i.key, txn, expired });
                 }
-                Step::Item(_) => {}
                 Step::Done => {
                     self.end_session();
                     break;
