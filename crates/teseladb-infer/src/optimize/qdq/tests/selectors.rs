@@ -154,18 +154,25 @@ fn qdq_selector_test_conv_relu() {
 }
 
 /// The original's `ConvRedundantActivationNotFusedIntoQ` (its Relu case): a Q without a zero point makes the Relu
-/// redundant, but the Relu fusion into the Q needs a zero point; the Relu goes with the group.
+/// redundant, but the Relu fusion into the Q needs a zero point; the Relu goes with the group. From opset 21 shape
+/// inference writes `output_dtype` 0 on the Q, which keeps `u8`.
 #[test]
 fn conv_redundant_activation_not_fused_into_q() {
-    let mut t = QdqBuilder::new(18, false);
-    let conv_output = conv_with_dqs(&mut t);
-    let relu_output = t.intermediate();
-    t.node("Relu", &[&conv_output], &[&relu_output]);
-    let q_output = t.output();
-    t.q(&relu_output, 0.0039, None, &q_output);
-    let g = super::with_selector_actions(t, false);
-    let count = |op: &str| super::count(&g, op);
-    assert_eq!((count("QLinearConv"), count("Conv"), count("Relu")), (1, 0, 0));
+    for opset in [18, 21] {
+        let mut t = QdqBuilder::new(opset, false);
+        let conv_output = conv_with_dqs(&mut t);
+        let relu_output = t.intermediate();
+        t.node("Relu", &[&conv_output], &[&relu_output]);
+        let q_output = t.output();
+        t.q(&relu_output, 0.0039, None, &q_output);
+        let g = super::with_selector_actions(t, false);
+        let count = |op: &str| super::count(&g, op);
+        assert_eq!(
+            (count("QLinearConv"), count("Conv"), count("Relu")),
+            (1, 0, 0),
+            "opset {opset}"
+        );
+    }
 }
 
 /// An Add of two DQ nodes, a Clip of `min` and `max` and a Q.

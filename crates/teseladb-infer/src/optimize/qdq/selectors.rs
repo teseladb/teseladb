@@ -12,8 +12,8 @@
 //! `import/runtime-ops.tsv`), so a value of one never reaches a selector and those flags have nothing to check. The
 //! selector of a DQ before a MatMul that becomes a MatMulNBits is out with that operator (`import/runtime-files.tsv`).
 
-use super::util::{constant_input, value_dtype};
-use crate::model::{Attribute, Weight};
+use super::util::{constant_input, q_type_without_zero_point, value_dtype};
+use crate::model::{Attribute, Node, Weight};
 use crate::optimize::extended::utils::clip_constant_min_max;
 use crate::optimize::graph_edit::{Editor, weight_f64s};
 use crate::optimize::node_unit::{
@@ -160,13 +160,8 @@ fn q_scalar_scale_zp(
         return None;
     }
     let scale = *weight_f64s(scale).first()? as f32;
-    if node.inputs.len() != 3 || node.inputs[ZERO_POINT_ID].is_none() {
-        let code = node.attribute("output_dtype").and_then(Attribute::as_int);
-        let dtype = match code {
-            Some(code) => DataType::from_format_code(i32::try_from(code).ok()?).ok()?,
-            None => DataType::U8,
-        };
-        return Some((scale, 0, dtype));
+    if node.inputs.get(ZERO_POINT_ID).copied().flatten().is_none() {
+        return Some((scale, 0, q_type_without_zero_point(node)?));
     }
     let zp = constant_input(graph, weights, node, ZERO_POINT_ID)?;
     if !zp.dims.is_empty() {
@@ -259,9 +254,9 @@ impl Default for DropQdqNodeGroupSelector {
     }
 }
 
-/// Whether a Resize keeps the values it reads: mode `nearest` and no coordinate mode `tf_crop_and_resize`.
-fn resize_copies_values(graph: &Editor, node: usize) -> bool {
-    let Some(n) = graph.node(node) else { return false };
+/// Whether a node keeps the values it reads: any node but a Resize, and a Resize of mode `nearest` and no coordinate
+/// mode `tf_crop_and_resize`.
+fn copies_values(n: &Node) -> bool {
     if n.op_type != "Resize" {
         return true;
     }
@@ -279,7 +274,7 @@ impl NodeGroupSelector for DropQdqNodeGroupSelector {
         if input != s.q_type(0) || (!self.allow_16bit && is_16bit(input)) {
             return false;
         }
-        if !resize_copies_values(s.graph, s.node) {
+        if !s.graph.node(s.node).is_some_and(copies_values) {
             return false;
         }
         if !self.allow_nonpositive_scale

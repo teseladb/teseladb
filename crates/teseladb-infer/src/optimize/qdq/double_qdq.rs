@@ -6,8 +6,10 @@
 //! same type, DQ1 and Q2 go and Q1 feeds every DQ2. When the two pairs have different scales or zero points, Q1 and
 //! every DQ2 take the scale and zero point of the range both pairs cover.
 
-use super::util::{constant_input, element_bytes, element_count, first_f32, quant_range};
-use crate::model::{Attribute, Weight};
+use super::util::{
+    constant_input, element_bytes, element_count, first_f32, q_type_without_zero_point, quant_range,
+};
+use crate::model::Weight;
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::Editor;
 use crate::optimize::node_unit::{
@@ -23,11 +25,7 @@ pub struct DoubleQdqPairsRemover;
 fn q_zero_point_type(graph: &Editor, weights: &[Weight<'_>], q: usize) -> Option<DataType> {
     let node = graph.node(q)?;
     if node.inputs.get(ZERO_POINT_ID).copied().flatten().is_none() {
-        let code = node.attribute("output_dtype").and_then(Attribute::as_int);
-        return match code {
-            Some(code) => DataType::from_format_code(i32::try_from(code).ok()?).ok(),
-            None => Some(DataType::U8),
-        };
+        return q_type_without_zero_point(node);
     }
     constant_input(graph, weights, node, ZERO_POINT_ID).map(|w| w.dtype)
 }
