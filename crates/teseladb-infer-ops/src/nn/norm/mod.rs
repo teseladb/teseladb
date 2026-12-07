@@ -174,4 +174,7 @@ pub(crate) fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegist
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod layer_norm_broadcast_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

@@ -203,6 +203,17 @@ fn the_symmetric_convolution_takes_constant_symmetric_filters() {
 }
 
 #[test]
+fn a_pointwise_symmetric_convolution_reads_its_input_directly() {
+    // A 1 × 1 kernel with strides of 1 and no padding: the symmetric convolution reads the channels-last input as it
+    // is, with no indirection buffer.
+    let mut conv = Conv::new([1, 64, 4, 4], [16, 64, 1, 1], 1, true, 0);
+    conv.pad = 0;
+    let (got, path) = conv.run(true);
+    assert_eq!(path, conv.symmetric_or(ConvPath::Symmetric, ConvPath::Gemm));
+    assert_close(&got, &conv.reference(), 1, "pointwise symmetric");
+}
+
+#[test]
 fn the_symmetric_depthwise_convolution_takes_constant_symmetric_depthwise_filters() {
     let conv = Conv::new([1, 16, 4, 4], [16, 1, 3, 3], 16, true, 0);
     let want = conv.reference();
