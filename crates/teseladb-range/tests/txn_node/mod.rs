@@ -60,28 +60,17 @@ impl Node {
         )
     }
 
-    /// A node whose range has no end: it holds every key from [`START`] on.
-    #[allow(dead_code)]
-    pub fn without_end() -> Node {
-        let lcfg = LsmConfig { dir: "core-00/lsm".into(), ..LsmConfig::default() };
-        Node::with_range(lcfg, NodeClock::for_node(NodeId(1)), &[])
-    }
-
     fn with_lsm_and_clock(lcfg: LsmConfig, clock: NodeClock) -> Node {
-        Node::with_range(lcfg, clock, END)
-    }
-
-    fn with_range(lcfg: LsmConfig, clock: NodeClock, end: &[u8]) -> Node {
         let mut disk = MemDisk::new();
         let store = CoreStore::recover(&StorageConfig::default(), 0, &mut disk).unwrap().0;
         let cfg = CoreConfig { clock: clock.clone(), ..CoreConfig::new(NodeId(1), 0) };
         let mut core = MultiRaftCore::new(cfg, store, 1);
         let lsm = Rc::new(RefCell::new(Lsm::recover(&lcfg, &mut disk).unwrap().0));
-        let sm = RangeSm::open(G, START.to_vec(), end.to_vec(), lsm.clone(), &mut disk).unwrap();
+        let sm = RangeSm::open(G, START.to_vec(), END.to_vec(), lsm.clone(), &mut disk).unwrap();
         let desc = GroupDesc { group: G, voters: vec![NodeId(1)], learners: vec![] };
         core.create_group(desc, sm).unwrap();
         let mut host = RangeHost::new(lsm, clock);
-        host.add_range(G, START.to_vec(), end.to_vec());
+        host.add_range(G, START.to_vec(), END.to_vec());
         let mut n = Node { disk, core, host, now: Nanos::ZERO, replies: vec![] };
         n.settle();
         n

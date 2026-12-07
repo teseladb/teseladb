@@ -1397,9 +1397,7 @@ impl RangeView {
         now: impl FnOnce() -> Nanos,
         mut supply: impl FnMut(&BlockNeed) -> bool,
     ) -> Option<teseladb_keys::columns::Bounds> {
-        let servable = self.start.as_slice() <= start
-            && start <= end
-            && (self.end.is_empty() || end <= self.end.as_slice());
+        let servable = holds_part((&self.start, &self.end), (start, end));
         if !servable || at > self.closed || at < self.gc_floor || self.releases() {
             return None;
         }
@@ -1492,10 +1490,7 @@ impl RangeView {
         now: impl FnOnce() -> Nanos,
         mut supply: impl FnMut(&BlockNeed) -> bool,
     ) -> Result<Visible, Unseen> {
-        let servable = self.start.as_slice() <= start
-            && start <= end
-            && (self.end.is_empty() || end <= self.end.as_slice());
-        if !servable {
+        if !holds_part((&self.start, &self.end), (start, end)) {
             return Err(Unseen::Span);
         }
         if at > self.closed {

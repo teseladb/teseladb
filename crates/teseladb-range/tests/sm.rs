@@ -889,6 +889,56 @@ fn a_recount_before_an_entry_of_intents_leaves_the_counts_estimated() {
     assert_eq!(r.sm.doc_counts().and_then(|d| d.get(&coll)).copied(), Some(2));
 }
 
+/// 007 FR-039: a leader's count changes nothing in counts already exact with their bytes, whether it carries the
+/// bytes or not.
+#[test]
+fn a_count_of_counts_already_exact_and_sized_changes_nothing() {
+    let coll = (0x6100_0000, 4);
+    let mut r = Replica::new();
+    let sized = Command::Write {
+        puts: vec![doc_put(&doc_key(4, b"a"))],
+        deletes: vec![],
+        dedup: None,
+        live_delta: 0,
+        docs: Some(vec![(coll, Change::sized(1, 10, 2))]),
+    };
+    r.apply(2, ts(20), &sized).unwrap();
+    let before = r.sm.counts().clone();
+    assert!(before.exact() && before.sized(), "{before:?}");
+    let adjust = |sizes| Command::AdjustCounts { base: 2, counts: vec![(coll, 9)], sizes };
+    r.apply(3, ts(30), &adjust(None)).unwrap();
+    r.apply(4, ts(40), &adjust(Some(vec![(coll, (90, 18))]))).unwrap();
+    assert_eq!(r.sm.counts(), &before, "the counts as they were");
+    assert_eq!(r.sm.doc_counts().and_then(|c| c.get(&coll)).copied(), Some(1));
+}
+
+/// 007 FR-039: a recount at or after the last entry of intents makes the counts exact with no intent: the number of
+/// intents left from before goes, and its key is written 0 so that the next opening does not read it back. A
+/// collection whose bytes the count gives as nothing keeps none.
+#[test]
+fn a_recount_after_the_intents_clears_their_number_and_its_key() {
+    let (coll, empty) = ((0x6100_0000, 4), (0x6100_0000, 5));
+    let intents_key = local(0x11);
+    let mut r = Replica::new();
+    r.apply(1, ts(10), &uncounted(&doc_key(4, b"a"))).unwrap();
+    r.apply(2, ts(20), &put_intents(&[&doc_key(4, b"b")], None)).unwrap();
+    assert_eq!(r.get(&intents_key, ts(20)), Some(1u64.to_be_bytes().to_vec()));
+    assert_eq!(r.sm.doc_counts(), None, "estimated");
+    let adjust = Command::AdjustCounts {
+        base: 2,
+        counts: vec![(coll, 1), (empty, 2)],
+        sizes: Some(vec![(coll, (40, 8)), (empty, (0, 0))]),
+    };
+    r.apply(3, ts(30), &adjust).unwrap();
+    assert_eq!(r.sm.unresolved_intents(), Some(0));
+    assert_eq!(r.get(&intents_key, ts(30)), Some(0u64.to_be_bytes().to_vec()), "its key written 0");
+    assert_eq!(r.sm.doc_counts().and_then(|c| c.get(&coll)).copied(), Some(1));
+    assert_eq!(r.sm.counts().sizes.get(&coll), Some(&(40, 8)));
+    assert_eq!(r.sm.counts().sizes.get(&empty), None, "no bytes, none kept");
+    let r = r.restart();
+    assert_eq!(r.sm.unresolved_intents(), Some(0), "read back as 0");
+}
+
 /// The local key `sub` of the test range.
 fn local(sub: u8) -> Vec<u8> {
     let mut k = vec![teseladb_lsm::RAW_KEYS];

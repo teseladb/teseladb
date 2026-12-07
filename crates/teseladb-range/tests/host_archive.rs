@@ -303,7 +303,11 @@ fn a_view_with_a_released_window_gives_no_count_and_no_bounds() {
     c.follow();
     mark(c.reply(l, id));
     c.ticks(20);
-    assert_eq!(view_figures(&c, l), (Some(0), Some(Some((CUT - 1, CUT - 1)))), "frozen, none released");
+    assert_eq!(
+        view_figures(&c, l),
+        (Some(0), Some(Some((CUT - 1, CUT - 1)))),
+        "frozen, none released"
+    );
     let release = Command::Release {
         start: FROM.to_vec(),
         end: TO.to_vec(),

@@ -89,4 +89,12 @@ fn the_intents_of_an_interval_are_found_range_by_range() {
     assert_eq!(rows(n.txn(find(b"\x01", b"\x05"))).len(), 3, "the keys come first");
     // An interval without an end goes past the range's end too.
     assert_eq!(rows(n.txn(find(b"\x01m", b""))), past);
+    // A key the transaction wrote twice is found once; the search stops at its limit.
+    intents_mark(n.txn(intents(T1, read_ts, &[(A, put(b"5"))])));
+    let lsm = n.host.lsm();
+    let search = |span, limit| teseladb_range::push::intent_keys(lsm, span, T1, limit);
+    let once = search((A, B), teseladb_range::host::FIND_BATCH).expect("in memory").unwrap();
+    assert_eq!(once, vec![A.to_vec()]);
+    let first = search((b"\x01", b"\x02"), 1).expect("in memory").unwrap();
+    assert_eq!(first, vec![A.to_vec()]);
 }

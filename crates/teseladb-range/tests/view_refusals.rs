@@ -32,6 +32,11 @@ fn no_columns() -> Arc<[String]> {
     Arc::from(Vec::<String>::new())
 }
 
+/// The count of a collection the view gives for the whole range at `at`, at monotonic time `now`.
+fn count(view: &RangeView, at: Hlc, now: Nanos) -> Option<u64> {
+    view.count_at((1, 1), ((START, END), (START, END)), at, || now)
+}
+
 /// Each kind of read of `span` at `at` through `view`, at monotonic time `now`: whether each was served.
 fn served(view: &RangeView, span: (&[u8], &[u8]), at: Hlc, now: Nanos) -> [bool; 6] {
     let mut cache = ViewCache::default();
@@ -76,7 +81,12 @@ fn served(view: &RangeView, span: (&[u8], &[u8]), at: Hlc, now: Nanos) -> [bool;
 #[test]
 fn a_view_that_lacks_a_resolution_serves_no_read_of_any_kind() {
     let mut n = Node::new();
+    n.host.set_counted_writes(true);
     n.write(A, b"v1");
+    // A view without intents counts; the resolution of intents written after it was published takes that away.
+    let clean = n.host.views().get(G).expect("the view of a range this node leads");
+    let clean_mark = clean.applied_mark();
+    assert_eq!(count(&clean, clean_mark, n.now), Some(0), "it counts before the resolution");
     let at = intents_mark(n.txn(intents(T1, far(), &[(B, put(b"x"))])));
     let before = n.host.views().get(G).expect("the view of a range this node leads");
     let then = n.now;
@@ -95,6 +105,7 @@ fn a_view_that_lacks_a_resolution_serves_no_read_of_any_kind() {
     }));
     assert_eq!(before.statement_marks(|| then), None);
     assert_eq!(served(&before, (A, END), mark, then), [false; 6]);
+    assert_eq!(count(&clean, clean_mark, then), None, "a resolution begun after it");
 }
 
 /// An intent the view holds sends each scan that meets it to the core, and no mutation is answered on its key.
@@ -133,8 +144,11 @@ fn an_intent_sends_every_scan_that_meets_it_to_the_core() {
 #[test]
 fn a_view_below_its_gc_threshold_serves_no_read() {
     let mut n = Node::new();
+    n.host.set_counted_writes(true);
     n.write(A, b"v1");
-    let applied = n.host.views().get(G).expect("the view").applied_mark();
+    let first = n.host.views().get(G).expect("the view");
+    let applied = first.applied_mark();
+    assert_eq!(count(&first, applied, n.now), Some(0), "it counts above its threshold");
     let threshold = Hlc { physical: applied.physical + 3_600_000, logical: 0 };
     let cmd = teseladb_range::command::Command::SetGcThreshold { ts: threshold };
     let now = n.now;
@@ -148,6 +162,7 @@ fn a_view_below_its_gc_threshold_serves_no_read() {
     assert!(at < threshold, "{at:?} below {threshold:?}");
     assert_eq!(view.statement_marks(|| n.now).map(|(floor, _)| floor), Some(threshold));
     assert_eq!(served(&view, (A, END), at, n.now), [false; 6]);
+    assert_eq!(count(&view, at, n.now), None);
     let mut cache = ViewCache::default();
     let part = Part { docs: 10, backward: false, blocks: 64 };
     let scan = view.scan(&mut cache, (A, END), part, || n.now, ReadConcern::Local, |_| false);

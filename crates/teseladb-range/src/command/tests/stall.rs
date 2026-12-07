@@ -35,6 +35,52 @@ impl Disk for Stalled {
     }
 }
 
+/// The last chunk of a version whose earlier chunks are in a file the cache lacks: the delivery
+/// waits for their block, and so does the count of the derived bytes of the range's documents,
+/// until a reading call runs the I/O; then both are whole.
+#[test]
+fn a_delivery_and_a_count_of_derived_bytes_wait_for_a_block_not_in_memory() {
+    let mut r = Replica::unread();
+    r.write(b"\x01b", ts(10));
+    r.derived(ts(20), &vectors(b"\x01b", ts(10), &[0, 1], false));
+    r.flush();
+    r.derived(ts(21), &vectors(b"\x01b", ts(10), &[2], true));
+    assert_eq!(r.sm.take_derived().unwrap(), vec![], "the earlier passages are not in memory");
+    assert_eq!(r.sm.derived_bytes_in(START, END).unwrap(), None);
+    let got = r.sm.take_derived_reading(&mut r.disk).unwrap();
+    let delivered = Delivered::Passages(vec![passage(0), passage(1), passage(2)]);
+    let want = Delivery { index: INDEX, document: b"\x01b".to_vec(), version: ts(10), delivered };
+    assert_eq!(got, vec![want]);
+    let bytes = passages_size(b"\x01b", ts(10), &[0, 1, 2]);
+    assert_eq!(r.sm.derived_bytes_in(START, END).unwrap(), Some(bytes));
+}
+
+/// A read of stored derived writes, or of the bytes a new version retires, whose block never
+/// comes ends with `DerivedReadError::Unavailable`.
+#[test]
+fn the_reads_of_stored_derived_writes_whose_block_never_comes_are_unavailable() {
+    use crate::sm::DerivedReadError;
+    let mut r = Replica::unread();
+    r.write(b"\x01b", ts(10));
+    r.derived(ts(20), &vectors(b"\x01b", ts(10), &[0], true));
+    r.flush();
+    r.write(b"\x01b", ts(30));
+    let mut disk = Stalled { inner: MemDisk::new(), calls: 0 };
+    let stored = r.sm.stored_passages_reading(INDEX, b"\x01b", ts(10), &mut disk);
+    assert!(matches!(stored, Err(DerivedReadError::Unavailable)), "{stored:?}");
+    let retired = r.sm.derived_bytes_before_reading(INDEX, b"\x01b", ts(30), &mut disk);
+    assert!(matches!(retired, Err(DerivedReadError::Unavailable)), "{retired:?}");
+}
+
+/// A range opened over pending versions in a file the cache lacks reads them through the I/O.
+#[test]
+fn a_range_opens_its_pending_versions_from_a_block_not_in_memory() {
+    let mut r = Replica::unread();
+    r.write(b"\x01b", ts(10));
+    let r = reopen(r);
+    assert_eq!(r.sm.embed_mark(INDEX), below(ts(10)), "the version still waits for its order");
+}
+
 /// The wait of the reading calls runs the LSM's I/O a bounded number of times and then says to
 /// stop, which ends the read with `DerivedReadError::Unavailable`.
 #[test]

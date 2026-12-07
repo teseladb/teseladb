@@ -71,8 +71,26 @@ struct Replica {
 impl Replica {
     fn with(shape: Option<IndexShape>) -> Replica {
         let cfg = LsmConfig { dir: "core-00/lsm".into(), ..LsmConfig::default() };
+        Replica::with_lsm(shape, &cfg)
+    }
+
+    /// A replica whose flushes leave their blocks out of the cache: the first read of each waits
+    /// for its I/O.
+    fn unread() -> Replica {
+        let cfg =
+            LsmConfig { dir: "core-00/lsm".into(), keep_written: false, ..LsmConfig::default() };
+        Replica::with_lsm(Some(IndexShape { definition: DEFINITION, dims: DIMS }), &cfg)
+    }
+
+    /// Flushes the LSM to its files, whose blocks the cache then lacks if the LSM keeps none.
+    fn flush(&mut self) {
+        self.lsm.borrow_mut().flush();
+        self.lsm.borrow_mut().run_io(&mut self.disk, Nanos::ZERO);
+    }
+
+    fn with_lsm(shape: Option<IndexShape>, cfg: &LsmConfig) -> Replica {
         let mut disk = MemDisk::new();
-        let lsm = Rc::new(RefCell::new(Lsm::recover(&cfg, &mut disk).unwrap().0));
+        let lsm = Rc::new(RefCell::new(Lsm::recover(cfg, &mut disk).unwrap().0));
         let mut sm =
             RangeSm::open(G, START.to_vec(), END.to_vec(), lsm.clone(), &mut disk).unwrap();
         sm.set_embed_catalog(Rc::new(Catalog { shape }));

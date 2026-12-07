@@ -1828,13 +1828,13 @@ fn a_pruned_scan_at_a_mark_reads_that_mark_in_the_core() {
     n.mutate(&b, Box::new(SetKey(b.clone(), Some(2))), MAJORITY);
     n.settle();
     let want = vec![(a.clone(), (1, vec![1]))];
-    let pruned = |n: &mut Node, backward: bool| {
+    let scan_to = |n: &mut Node, end: &[u8], backward: bool, at: Option<Hlc>| {
         let spec = ReadSpec {
             g: G,
             key: a.clone(),
-            scan: Some((b"\x01y".to_vec(), 10)),
+            scan: Some((end.to_vec(), 10)),
             backward,
-            at: Some(mark),
+            at,
             concern: ReadConcern::Local,
             view: teseladb_range::push::TxnView::default(),
             uncertain_to: None,
@@ -1845,12 +1845,16 @@ fn a_pruned_scan_at_a_mark_reads_that_mark_in_the_core() {
         n.settle();
         format!("{:?}", n.reply(id))
     };
+    let batch = |rows: Vec<Row>| format!("{:?}", Some(&Ok::<_, RangeError>(Reply::Batch(rows))));
     for backward in [false, true] {
-        assert_eq!(
-            pruned(&mut n, backward),
-            format!("{:?}", Some(&Ok::<_, RangeError>(Reply::Batch(want.clone()))))
-        );
+        assert_eq!(scan_to(&mut n, b"\x01y", backward, Some(mark)), batch(want.clone()));
     }
+    // Without a mark it reads the newest versions, as a scan does.
+    let both = vec![(a.clone(), (1, vec![1])), (b.clone(), (1, vec![2]))];
+    assert_eq!(scan_to(&mut n, b"\x01y", false, None), batch(both.clone()));
+    // A span past the range's end is not the range's alone: the caller splits it by range.
+    let out = format!("{:?}", Some(&Err::<Reply, _>(RangeError::OutOfRange)));
+    assert_eq!(scan_to(&mut n, b"\x05", false, None), out);
 }
 
 /// H-004: reads its view would serve keep the range's group awake, as reads served outside the core do; a range this
