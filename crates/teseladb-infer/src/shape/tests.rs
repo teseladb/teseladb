@@ -20,6 +20,7 @@ use crate::model::{AttrValue, Loaded, load};
 use crate::onnx::{Limits, NoExternalFiles};
 use crate::tensor::{DataType, Dim};
 
+mod constants;
 mod context;
 mod contrib_quantized;
 mod families;
@@ -307,6 +308,8 @@ pub(super) struct OneNode {
     attributes: Vec<crate::model::Attribute>,
     version: i64,
     opset: i64,
+    /// Tensors of the model's table that no input reads, after the weights of the inputs.
+    table: Vec<crate::model::Weight<'static>>,
 }
 
 impl OneNode {
@@ -320,7 +323,20 @@ impl OneNode {
             attributes: Vec::new(),
             version,
             opset: 17,
+            table: Vec::new(),
         }
+    }
+
+    /// A tensor of the model's table that no input reads (an attribute may name it by index).
+    pub(super) fn table(mut self, dtype: DataType, dims: &[usize], data: Vec<u8>) -> OneNode {
+        let name = format!("table{}", self.table.len());
+        self.table.push(crate::model::Weight {
+            name,
+            dtype,
+            dims: dims.to_vec(),
+            data: data.into(),
+        });
+        self
     }
 
     /// The model's opset of the standard domain (17 by default).
@@ -437,6 +453,7 @@ impl OneNode {
                 Slot::Missing => node_inputs.push(None),
             }
         }
+        weights.extend(self.table.iter().cloned());
         let first_output = values.len();
         let mut node_outputs: Vec<Option<u32>> = Vec::new();
         for name in &self.outputs {
