@@ -557,6 +557,17 @@ fn the_fixed_point_sum_takes_the_scales_the_original_takes() {
     // A greater ratio from 2^8 down to 2^-10 keeps the shift within 13 to 31.
     assert!(add_fixed_point_parameters(255.0, 1.0).is_some());
     assert!(add_fixed_point_parameters(2.0e-4, 1.0e-4).is_none());
+    // A greater ratio whose mantissa rounds up to 2^22 leaves the fixed point, whichever input it belongs to.
+    let below_two = f32::from_bits(2.0_f32.to_bits() - 1);
+    assert!(add_fixed_point_parameters(below_two, 1.0).is_none());
+    assert!(add_fixed_point_parameters(1.0, below_two).is_none());
+    // The greater multiplier is always from 2^21, so the second one may be small.
+    for (a, b) in [(0.25, 0.5), (1.0e-3, 3.0), (7.0, 7.0), (0.0, 1.0)] {
+        let Some(f) = add_fixed_point_parameters(a, b) else { continue };
+        assert!(f.multiplier_a.max(f.multiplier_b) >= 1 << 21, "{a} {b}: {f:?}");
+    }
+    let f = add_fixed_point_parameters(0.25, 0.5).expect("in range");
+    assert_eq!((f.multiplier_a, f.multiplier_b), (1 << 20, 1 << 21));
     // Scales that leave the fixed point still add right on every kernel.
     let p = QLinearParams::new(1e-6, 3, 0.5, 7, 0.25, 128);
     for kernel in kernels() {
@@ -734,6 +745,27 @@ fn global_average_pool_refuses_what_the_original_refuses() {
     let wide = NhwcShape { batch: 1, image_size: 4, stride: 2, channels: 3 };
     let wide_nhwc = global_average_pool_nhwc(kernel, &input, &mut [0; 4], &q(1.0), wide, &mut acc);
     assert_eq!(wide_nhwc, Err(QuantError::Length));
+    // An output shorter than the channels, and fewer sums than channels in channels-last.
+    let narrow =
+        global_average_pool_nchw(kernel, &input, &mut output[..1], &q(1.0), 2, 8, &mut acc);
+    assert_eq!(narrow, Err(QuantError::Length));
+    let two = NhwcShape { batch: 1, image_size: 4, stride: 2, channels: 2 };
+    let few_nhwc =
+        global_average_pool_nhwc(kernel, &input, &mut output, &q(1.0), two, &mut acc[..1]);
+    assert_eq!(few_nhwc, Err(QuantError::Length));
+    // An input shorter than the rows of the batch, with an output long enough.
+    let rows = NhwcShape { batch: 2, image_size: 4, stride: 2, channels: 2 };
+    let short_rows =
+        global_average_pool_nhwc(kernel, &input[..15], &mut [0; 4], &q(1.0), rows, &mut acc);
+    assert_eq!(short_rows, Err(QuantError::Length));
+    // No image or no channel: nothing to write, even into empty buffers.
+    let none = NhwcShape { batch: 0, image_size: 4, stride: 2, channels: 2 };
+    let nothing = global_average_pool_nhwc::<u8>(kernel, &[], &mut [], &q(1.0), none, &mut acc);
+    assert_eq!(nothing, Ok(()));
+    let no_channel = NhwcShape { batch: 2, image_size: 4, stride: 2, channels: 0 };
+    let empty =
+        global_average_pool_nhwc(kernel, &[], &mut [0_u8; 0], &q(1.0), no_channel, &mut acc);
+    assert_eq!(empty, Ok(()));
     assert_eq!(safe_padding_element_count(4, 10), Ok(10 + 63));
     assert_eq!(safe_padding_element_count(1, 0), Ok(255));
     assert_eq!(safe_padding_element_count(3, 10), Err(QuantError::ElementSize));
@@ -914,6 +946,37 @@ fn every_routine_refuses_buffers_of_the_wrong_length() {
     let narrow = requantize_output(kernel, &[0; 4], 1, &mut [0_u8; 4], 2, &per_tensor, all);
     assert_eq!(narrow, Err(QuantError::Length));
     assert_eq!(requantize_output(kernel, &[0; 4], 2, &mut [0_u8; 4], 2, &per_tensor, all), Ok(()));
+    // An output shorter than the window, with an input that holds it.
+    let short_output = requantize_output(kernel, &[0; 4], 2, &mut [0_u8; 3], 2, &per_tensor, all);
+    assert_eq!(short_output, Err(QuantError::Length));
+}
+
+#[test]
+fn an_empty_window_writes_nothing_even_into_empty_buffers() {
+    let per_tensor = Requant { bias: None, scale: RequantScale::PerTensor(1.0), zero_point: 0 };
+    for kernel in kernels() {
+        for window in [
+            Window { start_m: 5, start_n: 0, count_m: 0, count_n: 3 },
+            Window { start_m: 0, start_n: 9, count_m: 2, count_n: 0 },
+        ] {
+            let mut output = [7_u8; 0];
+            let done = requantize_output(kernel, &[], 1, &mut output, 1, &per_tensor, window);
+            assert_eq!(done, Ok(()), "{} {window:?}", kernel.name());
+        }
+    }
+}
+
+#[test]
+fn a_sum_scaled_to_not_a_number_requantizes_to_the_low_end() {
+    let nan = Requant { bias: None, scale: RequantScale::PerTensor(f32::NAN), zero_point: 10 };
+    let window = Window { start_m: 0, start_n: 0, count_m: 1, count_n: 3 };
+    let mut unsigned = [99_u8; 3];
+    let mut signed = [99_i8; 3];
+    let kernel = FloatKernel::scalar();
+    requantize_output(kernel, &[1, -5, 0], 3, &mut unsigned, 3, &nan, window).expect("fits");
+    requantize_output(kernel, &[1, -5, 0], 3, &mut signed, 3, &nan, window).expect("fits");
+    assert_eq!(unsigned, [0; 3]);
+    assert_eq!(signed, [-128; 3]);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

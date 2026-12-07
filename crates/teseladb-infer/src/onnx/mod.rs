@@ -26,8 +26,10 @@ mod tensor_proto;
 pub(crate) mod wire;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod build;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};

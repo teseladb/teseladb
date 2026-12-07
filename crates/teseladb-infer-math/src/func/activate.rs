@@ -136,6 +136,7 @@ pub fn activation_strided(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

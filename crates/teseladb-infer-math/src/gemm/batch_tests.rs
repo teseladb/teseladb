@@ -192,3 +192,43 @@ fn batch_of_mixed_shapes_is_refused() {
     let err = gemm_batch(&pool, FloatKernel::scalar(), &[g(1)], vec![&mut c1, &mut c2], 1);
     assert_eq!(err, Err(GemmError::BatchShape));
 }
+
+#[test]
+fn an_empty_batch_or_products_without_rows_or_columns_write_nothing() {
+    let a = [1.0_f32; 4];
+    let g = |m, n| Gemm {
+        trans_a: Transpose::No,
+        trans_b: Transpose::No,
+        m,
+        n,
+        k: 1,
+        alpha: 1.0,
+        a: &a,
+        lda: 1,
+        b: &a,
+        ldb: n.max(1),
+        beta: 0.0,
+    };
+    let pool = Counting::new(4);
+    let kernel = FloatKernel::scalar();
+    let none: &[Gemm<'_, f32>] = &[];
+    assert_eq!(gemm_batch(&pool, kernel, none, Vec::new(), 1), Ok(()));
+    let mut c = [5.0_f32; 2];
+    assert_eq!(gemm_batch(&pool, kernel, none, vec![&mut c], 1), Err(GemmError::BatchShape));
+    for (m, n) in [(0, 2), (2, 0)] {
+        assert_eq!(gemm_batch(&pool, kernel, &[g(m, n)], vec![&mut c], 2), Ok(()), "{m}×{n}");
+    }
+    let packed = PackedB::new(Transpose::No, 2, 1, &a, 2).expect("a valid B");
+    let rowless = PackedGemm {
+        trans_a: Transpose::No,
+        m: 0,
+        alpha: 1.0,
+        a: &a,
+        lda: 1,
+        b: &packed,
+        beta: 0.0,
+    };
+    assert_eq!(packed_gemm_batch(&pool, kernel, &[rowless], vec![&mut c], 2), Ok(()));
+    assert_eq!(c, [5.0; 2]);
+    assert_eq!(pool.tasks.get(), 0);
+}

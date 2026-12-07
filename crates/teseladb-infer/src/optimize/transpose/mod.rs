@@ -23,6 +23,7 @@ pub mod reshape;
 pub mod util;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 use super::OptimizeError;

@@ -14,20 +14,29 @@ pub mod fusion;
 mod inline_if;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod constant_folding_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod elimination_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod fusion_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod gather_fusion_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod matmul_fusion_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod matmul_transpose_fusion_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod pad_fusion_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod reshape_fusion_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod test_kernels;

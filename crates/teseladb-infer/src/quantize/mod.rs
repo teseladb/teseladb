@@ -29,6 +29,7 @@ pub(crate) mod quantizer;
 pub(crate) mod subgraph;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};

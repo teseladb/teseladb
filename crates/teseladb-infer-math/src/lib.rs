@@ -19,12 +19,14 @@
 //!   crate starts none.
 //! - [`inplace`], the disjoint regions of one output the tasks of a split write in place.
 #![deny(unsafe_code)]
+#![cfg_attr(coverage, feature(coverage_attribute))]
 
 pub mod conv;
 pub mod func;
 pub mod gemm;
 pub mod inplace;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod miri_sample;
 pub mod parallel;
 pub mod plain;

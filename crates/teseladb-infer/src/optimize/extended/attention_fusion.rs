@@ -1012,6 +1012,7 @@ impl GraphTransformer for AttentionFusion {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::qkv_reshape_info;
     use crate::model::Weight;

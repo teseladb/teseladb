@@ -439,4 +439,98 @@ fn the_scale_and_bias_output_is_the_original_formula() {
     }
     let mut out = vec![0.0f32; 4];
     assert!(scale_bias_output(&c, n, [m, n], OutputScale::Tensor(1.0), None, &mut out, n).is_err());
+    // Fewer scales or biases than columns.
+    let mut out = vec![0.0f32; m * n];
+    let few_scales = OutputScale::Column(&scales[..4]);
+    let refused = scale_bias_output(&c, n, [m, n], few_scales, None, &mut out, n);
+    assert_eq!(refused, Err(QGemmError::ShortZeroPoints));
+    let few_biases = Some(&bias[..4]);
+    let refused =
+        scale_bias_output(&c, n, [m, n], OutputScale::Tensor(1.0), few_biases, &mut out, n);
+    assert_eq!(refused, Err(QGemmError::ShortZeroPoints));
+    assert_eq!(out, vec![0.0; m * n]);
+}
+
+#[test]
+fn a_packed_b_of_another_kernel_or_depth_is_refused_and_reports_its_bytes() {
+    let a = [1u8; 12];
+    let b = [1u8; 16];
+    let plain = QuantOperand { data: &b, ld: 4, signed: false };
+    let g = QGemm {
+        m: 3,
+        n: 4,
+        k: 3,
+        a: QuantOperand { data: &a, ld: 3, signed: false },
+        zero_point_a: 0,
+        b: QuantB::Plain(plain),
+        zero_point_b: ZeroPointB::Tensor(0),
+    };
+    let mut c = [0i32; 12];
+    let deeper = PackedQuantB::new(QuantKernel::scalar(), false, 4, 4, plain).expect("a valid B");
+    let other = QGemm { b: QuantB::Packed(&deeper), ..g };
+    assert_eq!(other.run(QuantKernel::scalar(), &mut c, 4), Err(QGemmError::PackedMismatch));
+    let packed = PackedQuantB::new(QuantKernel::scalar(), false, 4, 3, plain).expect("a valid B");
+    for kernel in QuantKernel::available().into_iter().filter(|k| *k != QuantKernel::scalar()) {
+        let other = QGemm { b: QuantB::Packed(&packed), ..g };
+        assert_eq!(other.run(kernel, &mut c, 4), Err(QGemmError::PackedMismatch), "{kernel}");
+    }
+    assert_eq!(c, [0; 12]);
+    assert_eq!(packed.size_in_bytes(), packed.buffers().iter().map(|x| x.len()).sum::<usize>());
+    assert_eq!(PackedQuantB::bytes_for(4, 3), Some(packed.size_in_bytes()));
+    assert_eq!(PackedQuantB::bytes_for(usize::MAX, 3), None);
+    // A product without columns writes nothing.
+    let mut c = [5i32; 6];
+    let columnless = QGemm { n: 0, b: QuantB::Plain(QuantOperand { ld: 0, ..plain }), ..g };
+    assert_eq!(columnless.run(QuantKernel::scalar(), &mut c, 0), Ok(()));
+    assert_eq!(c, [5; 6]);
+}
+
+/// `MlasQgemmGetKernelOutputCnt` of each kernel of this CPU, for each pair of signs: the portable path 16 rows, NEON
+/// 4, the dot and matrix paths 8; and each kernel shows its name.
+#[test]
+fn each_kernel_names_itself_and_reports_the_rows_of_one_call() {
+    for kernel in QuantKernel::available() {
+        assert_eq!(kernel.to_string(), kernel.name());
+        for (a_signed, b_signed) in [(false, false), (false, true), (true, false), (true, true)] {
+            let rows = kernel.kernel_output_count(a_signed, b_signed);
+            let want = match kernel.path(a_signed, b_signed) {
+                super::kernel::Path::Scalar => 16,
+                #[cfg(target_arch = "aarch64")]
+                super::kernel::Path::NeonWiden => 4,
+                #[cfg(target_arch = "aarch64")]
+                _ => 8,
+                #[cfg(not(target_arch = "aarch64"))]
+                path => path.stride_m(),
+            };
+            assert_eq!(rows, want, "{kernel} {a_signed} {b_signed}");
+        }
+    }
+}
+
+#[test]
+fn every_refusal_of_the_product_describes_itself() {
+    let messages = [
+        QGemmError::LeadingDimension,
+        QGemmError::ShortA,
+        QGemmError::ShortB,
+        QGemmError::ShortC,
+        QGemmError::ShortZeroPoints,
+        QGemmError::PackedMismatch,
+        QGemmError::TooLarge,
+        QGemmError::Unsupported,
+    ]
+    .map(|e| e.to_string());
+    assert_eq!(
+        messages,
+        [
+            "a leading dimension is shorter than its row",
+            "matrix A ends before its last row",
+            "matrix B ends before its last row",
+            "matrix C ends before its last row",
+            "fewer zero points, scales or biases than columns",
+            "the packed B is for another kernel, sign of A or shape",
+            "the shape of the product does not fit in memory",
+            "the symmetric product has no kernels for these signs here",
+        ]
+    );
 }

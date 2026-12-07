@@ -203,6 +203,7 @@ fn attribute(a: &AttrText) -> ParseResult<Attribute<'_>> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{parse_model_text, to_onnx};
     use crate::model::{Attribute, from_onnx};

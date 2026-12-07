@@ -28,4 +28,5 @@ pub(crate) fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegist
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

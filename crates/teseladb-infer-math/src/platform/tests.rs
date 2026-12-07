@@ -191,6 +191,7 @@ fn the_current_core_answers_as_the_original_on_this_system() {
 /// On aarch64 Linux the MIDR the current core gives is one of those the kernel publishes for the cores, in sysfs and
 /// in `/proc/cpuinfo`, the files the original's CPU library reads.
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 #[cfg(all(target_os = "linux", target_arch = "aarch64", not(miri)))]
 mod linux_cores {
     use super::cores;

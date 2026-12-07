@@ -179,5 +179,6 @@ pub(crate) fn strided_copy<T: Copy + Send + Sync>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 #[path = "strided_copy_tests.rs"]
 mod tests;

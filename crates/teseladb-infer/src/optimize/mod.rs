@@ -18,8 +18,10 @@ pub mod selector_action;
 pub mod transpose;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod pipeline_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod tests;
 
 use std::fmt;

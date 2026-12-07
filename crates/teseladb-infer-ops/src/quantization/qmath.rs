@@ -280,6 +280,7 @@ pub(crate) fn blocked_quantize_last_axis<T: QuantInt>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_infer::exec::{Parallel, Sequential};
     use teseladb_infer_math::platform::FloatKernel;

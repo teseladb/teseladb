@@ -66,4 +66,5 @@ mod uni_dir_attn_lstm;
 mod unique;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

@@ -26,6 +26,7 @@
 
 mod kernels;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 use crate::platform::{FloatChoice, FloatKernel};
@@ -449,6 +450,9 @@ pub(crate) struct FixedPoint {
 
 /// The fixed point for the ratios of the input scales to the output scale, if both fit: each ratio from 2^-14 up to
 /// under 256, a shift of 13 to 31 set by the greater ratio, the multipliers under 2^22 and the greater one from 2^21.
+///
+/// The shift scales the greater ratio's mantissa to `[2^21, 2^22)`, so its multiplier is always from 2^21 and the
+/// original's check of that bound always holds; only rounding up to 2^22 refuses a pair.
 #[cfg(any(target_arch = "aarch64", test))]
 pub(crate) fn add_fixed_point_parameters(ratio_a: f32, ratio_b: f32) -> Option<FixedPoint> {
     const MIN_RATIO: f32 = 1.0 / 16384.0;
@@ -467,11 +471,11 @@ pub(crate) fn add_fixed_point_parameters(ratio_a: f32, ratio_b: f32) -> Option<F
     let multiplier_a = (ratio_a * multiplier).round_ties_even() as i32;
     let multiplier_b = (ratio_b * multiplier).round_ties_even() as i32;
     let limit = 0x0040_0000;
-    let floor = 0x0020_0000;
-    (multiplier_a < limit
-        && multiplier_b < limit
-        && (multiplier_a >= floor || multiplier_b >= floor))
-        .then_some(FixedPoint { shift, multiplier_a, multiplier_b })
+    (multiplier_a < limit && multiplier_b < limit).then_some(FixedPoint {
+        shift,
+        multiplier_a,
+        multiplier_b,
+    })
 }
 
 fn binary_lengths<T>(a: &[T], b: &[T], b_is_scalar: bool, c: &[T]) -> Result<(), QuantError> {
@@ -642,7 +646,8 @@ pub fn global_average_pool_nhwc<T: QuantByte>(
     }
     let rows = batch.checked_mul(image_size).ok_or(QuantError::Length)?;
     let last = |count: usize| (count - 1).checked_mul(stride).and_then(|s| s.checked_add(channels));
-    let input_end = if rows == 0 { Some(0) } else { last(rows) };
+    // `rows` is at least 1: the batch is, and an image of no value has an infinite scale, refused above.
+    let input_end = last(rows);
     if input_end.is_none_or(|e| input.len() < e) || last(batch).is_none_or(|e| output.len() < e) {
         return Err(QuantError::Length);
     }

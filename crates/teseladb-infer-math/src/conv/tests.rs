@@ -336,6 +336,33 @@ fn the_grouped_seven_by_seven_shapes_take_the_kernel_with_two_filters_per_group_
     }
 }
 
+/// Beyond the original's lists: the 3×3 depthwise shapes with an initial output and an activation, with padding on
+/// one side only and on none, on planes from 1 column (whose only column is both edges) to more than one block of
+/// four, and padding 2, which leaves the depthwise kernel for the general path.
+#[test]
+fn the_three_by_three_depthwise_shapes_with_an_initial_output_and_uneven_padding_give_the_reference_bits()
+ {
+    let paddings =
+        [[1, 1, 1, 1], [0, 0, 1, 1], [1, 1, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1], [2, 2, 2, 2]];
+    let widths = [1usize, 2, 3, 5, 6, 9, 14];
+    let mut cases = Vec::new();
+    for pads in paddings {
+        for w in widths {
+            cases.push(Shape::two([2, 3, 1, 4, w, 1], [3, 3], pads, [1, 1], [1, 1]));
+        }
+    }
+    for s in miri_sample::sample(cases, 7) {
+        case_with(&s, Activation::Relu, 1.0);
+        case_with(&s, Activation::Identity, 0.0);
+        let Some(out) = s.output() else { continue };
+        let padding = s.padding();
+        let plan = s.conv(&padding, &out, Activation::Identity, 0.0).prepare(FloatKernel::scalar());
+        let algorithm = plan.expect("valid").algorithm();
+        let depthwise = cfg!(target_arch = "aarch64") && s.pad_before[0] < 2;
+        assert_eq!(algorithm == Algorithm::Depthwise, depthwise, "{s:?}");
+    }
+}
+
 #[test]
 fn a_batched_three_dimensional_convolution_takes_a_working_buffer_of_one_tile() {
     let input = [32, 64, 64];

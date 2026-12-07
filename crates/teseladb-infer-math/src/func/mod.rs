@@ -30,16 +30,22 @@ mod transpose;
 mod wide;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests_avx512;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests_cast;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests_flashattn;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests_flashattn_gqa;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests_softmax_parts;
 
 use std::ops::Range;

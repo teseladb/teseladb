@@ -34,6 +34,7 @@ mod weight_bias;
 mod where_dummy_dq;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 pub use actions::QdqReplaceAction;

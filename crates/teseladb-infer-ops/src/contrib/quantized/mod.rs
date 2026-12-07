@@ -123,4 +123,5 @@ mod qlinear_where;
 mod quant_gemm;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

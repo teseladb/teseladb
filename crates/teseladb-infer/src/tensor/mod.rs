@@ -17,4 +17,5 @@ pub use dtype::{DataType, Element, UnsupportedType};
 pub use shape::{Dim, MAX_RANK, ShapeError, SymbolicShape, TensorShape};
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

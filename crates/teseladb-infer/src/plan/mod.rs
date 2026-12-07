@@ -19,10 +19,14 @@ pub mod sequence;
 pub mod validate;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod constant_inputs_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod memory_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod prepare_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod validate_tests;

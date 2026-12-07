@@ -455,3 +455,6 @@ mod pack_x86;
 mod single_row_avx;
 #[cfg(target_arch = "x86_64")]
 mod sse2;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests;

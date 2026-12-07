@@ -588,3 +588,78 @@ fn softmax_threaded_splits_rows_as_the_original() {
         }
     }
 }
+
+#[test]
+fn rows_of_no_width_or_that_do_not_divide_the_input_are_refused_split_or_not() {
+    let pool = crate::parallel::testing::Counting::new(4);
+    let input = [1.0f32; 6];
+    let mut output = [0.0f32; 6];
+    for d in [0, 4] {
+        let refused = super::softmax_threaded(
+            &pool,
+            FloatKernel::scalar(),
+            &input,
+            &mut output,
+            d,
+            SoftmaxMode { log: false, smooth: false, sink: 0.0 },
+        );
+        assert_eq!(refused, Err(FuncError::RowWidth(d)));
+    }
+    assert_eq!(output, [0.0; 6]);
+}
+
+#[test]
+fn a_rotary_table_shorter_than_half_the_row_is_refused() {
+    let (input, mut output) = ([1.0f32; 4], [0.0f32; 4]);
+    let (short, whole) = ([0.5f32; 1], [0.5f32; 2]);
+    for (sin, cos) in [(&short[..], &whole[..]), (&whole[..], &short[..])] {
+        let refused =
+            super::rotary_one_row(FloatKernel::scalar(), &input, sin, cos, false, &mut output);
+        assert_eq!(refused, Err(FuncError::Length { expected: 2, found: 1 }));
+        let refused = super::rotary_one_row_reference(&input, sin, cos, true, &mut output);
+        assert_eq!(refused, Err(FuncError::Length { expected: 2, found: 1 }));
+    }
+    assert_eq!(output, [0.0; 4]);
+}
+
+#[test]
+fn an_activation_of_no_row_or_no_column_touches_nothing() {
+    let mut buffer = [3.0f32; 0];
+    for (m, n) in [(0, 4), (4, 0)] {
+        super::activation(
+            FloatKernel::scalar(),
+            super::Activation::Relu,
+            &mut buffer,
+            None,
+            m,
+            n,
+            4,
+        );
+    }
+}
+
+#[test]
+fn every_refusal_of_the_functions_describes_itself() {
+    let messages = [
+        FuncError::Length { expected: 4, found: 3 },
+        FuncError::RowWidth(5),
+        FuncError::RotaryDim(7),
+        FuncError::BlockSize,
+        FuncError::Batch(2),
+        FuncError::Heads { num_heads: 6, kv_num_heads: 4 },
+        FuncError::Product(crate::gemm::GemmError::ShortA),
+    ]
+    .map(|e| e.to_string());
+    assert_eq!(
+        messages,
+        [
+            "a buffer of 3 elements where 4 are needed",
+            "rows of 5 elements do not divide the input",
+            "a rotary dimension of 7, which is not even",
+            "a block of the attention with no rows",
+            "batch 2 is past the last one of the attention",
+            "6 query heads do not split into groups of 4 key-value heads",
+            "a product of the attention: matrix A ends before its last row",
+        ]
+    );
+}

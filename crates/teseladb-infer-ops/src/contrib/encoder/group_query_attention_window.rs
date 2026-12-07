@@ -134,6 +134,7 @@ pub(super) fn move_kv_cache_rows<T: Copy>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

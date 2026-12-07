@@ -154,6 +154,7 @@ pub(super) fn vrshlq_s32(a: int32x4_t, b: int32x4_t) -> int32x4_t {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::arch::aarch64 as native;
     use std::arch::aarch64::{int8x8_t, int16x4_t, uint8x8_t, vst1_s8, vst1_s16, vst1_u8};

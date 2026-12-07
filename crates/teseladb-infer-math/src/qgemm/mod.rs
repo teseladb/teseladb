@@ -29,6 +29,7 @@ mod pack;
 mod scalar;
 pub mod symm;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 pub use batch::{ShareProcessor, qgemm_batch, qgemm_batch_split, qgemm_batch_with};

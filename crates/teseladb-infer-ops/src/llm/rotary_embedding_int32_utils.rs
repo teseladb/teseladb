@@ -42,6 +42,7 @@ pub(crate) fn add_offset(lhs: usize, rhs: usize, name: &str) -> Result<usize, Ke
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

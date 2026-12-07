@@ -37,11 +37,9 @@ impl Region {
         self.rows == 0 || self.cols == 0
     }
 
-    /// One past its last element, or `None` past the address space.
+    /// One past its last element, or `None` past the address space, of a region holding an element ([`check`] asks
+    /// only for those).
     fn end(&self) -> Option<usize> {
-        if self.is_empty() {
-            return Some(self.offset);
-        }
         (self.rows - 1).checked_mul(self.ld)?.checked_add(self.offset)?.checked_add(self.cols)
     }
 }
@@ -318,5 +316,6 @@ pub fn split_regions<'a, T>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 #[path = "inplace_tests.rs"]
 mod tests;

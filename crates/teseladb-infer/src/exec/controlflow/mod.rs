@@ -21,6 +21,7 @@ pub mod loop_op;
 pub mod scan;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 use super::kernel::{KernelContext, KernelError, KernelInfo};

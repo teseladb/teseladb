@@ -242,8 +242,10 @@ impl QuantKernel {
         let mut out = vec![QuantKernel::scalar()];
         let levels = detected();
         out.extend(levels.iter().map(|&level| QuantKernel { level, ext: Extras::default() }));
-        let found = detected_extras();
+        // The extensions exist on x86_64 alone; elsewhere they are never found, and their code is built only there.
+        #[cfg(target_arch = "x86_64")]
         if let Some(&level) = levels.last() {
+            let found = detected_extras();
             if found.vnni_int8 {
                 out.push(QuantKernel { level, ext: Extras { vnni_int8: true, amx: false } });
             }
@@ -263,9 +265,11 @@ impl QuantKernel {
     /// The kernel's name, one of [`QuantKernel::NAMES`].
     #[must_use]
     pub fn name(self) -> &'static str {
+        #[cfg(target_arch = "x86_64")]
         if self.ext.amx {
             return Self::NAMES[11];
         }
+        #[cfg(target_arch = "x86_64")]
         if self.ext.vnni_int8 {
             return Self::NAMES[10];
         }
@@ -376,21 +380,18 @@ fn x86_path(choice: QuantChoice, a_signed: bool, b_signed: bool) -> Path {
 /// The extensions this CPU has, on top of AVX2: AVX-VNNI-INT8, and AMX when the CPU has AMX-TILE and AMX-INT8, the
 /// operating system saves the tile state and, on Linux, grants it to the process
 /// ([`super::kernels::amx::tiles_allowed`]). The original leaves AMX out on macOS. Under Miri, none: it runs neither.
+#[cfg(target_arch = "x86_64")]
 fn detected_extras() -> Extras {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::is_x86_feature_detected as has;
-        if cfg!(miri) || !has!("avx2") {
-            return Extras::default();
-        }
-        let amx = !cfg!(target_os = "macos") && super::kernels::amx::tiles_allowed();
-        Extras { vnni_int8: has!("avxvnniint8"), amx }
+    use std::arch::is_x86_feature_detected as has;
+    if cfg!(miri) || !has!("avx2") {
+        return Extras::default();
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    Extras::default()
+    let amx = !cfg!(target_os = "macos") && super::kernels::amx::tiles_allowed();
+    Extras { vnni_int8: has!("avxvnniint8"), amx }
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 #[path = "dispatch_tests.rs"]
 mod tests;
 

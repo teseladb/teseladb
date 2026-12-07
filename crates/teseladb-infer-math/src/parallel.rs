@@ -83,6 +83,7 @@ pub fn try_simple_parallel<E: Send, F: FnMut() -> Result<(), E> + Send>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod testing {
     use std::cell::Cell;
 

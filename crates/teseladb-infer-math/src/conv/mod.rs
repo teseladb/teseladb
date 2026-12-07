@@ -33,8 +33,10 @@ use crate::platform::FloatKernel;
 mod kernels;
 pub mod sym;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod threading_tests;
 
 /// The columns of one tile of the original's `f32` product (`MLAS_SGEMM_STRIDEN`).
@@ -501,12 +503,8 @@ impl ConvPlan {
                 self.gemm(parallel, shape, (filter, w.k), columns, (output, ld, w.beta))?;
                 activation(self.kernel, w, output, bias, w.output_size, ld);
             }
-            Algorithm::Depthwise => {
-                kernels::depthwise(w, self.kernel, input, filter, output);
-                activation(self.kernel, w, output, bias, w.output_size, ld);
-            }
-            Algorithm::DepthwiseMultiplierGreaterThan1 => {
-                kernels::multiplier_two(w, self.kernel, input, filter, output);
+            Algorithm::Depthwise | Algorithm::DepthwiseMultiplierGreaterThan1 => {
+                kernels::direct(w, self.kernel, input, filter, output);
                 activation(self.kernel, w, output, bias, w.output_size, ld);
             }
             Algorithm::ExpandThenGemmSegmented => {
