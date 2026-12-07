@@ -249,6 +249,79 @@ fn a_read_the_view_cannot_serve_goes_to_the_core() {
     assert!(matches!(read, FastRead::Core), "a key before the range");
 }
 
+/// Writes a value of type `.1` at key `.0`.
+struct Typed(Vec<u8>, u8, Vec<u8>);
+
+impl teseladb_range::host::Mutation for Typed {
+    fn eval(
+        &self,
+        _: &[Option<(u8, &[u8])>],
+        _: Hlc,
+    ) -> Result<teseladb_range::mutate::Outcome, teseladb_range::host::MutationError> {
+        let put = teseladb_range::command::Put {
+            key: self.0.clone(),
+            value_type: self.1,
+            value: self.2.clone(),
+        };
+        Ok(teseladb_range::mutate::Outcome {
+            puts: vec![put],
+            deletes: vec![],
+            change: vec![],
+            result: vec![],
+        })
+    }
+}
+
+/// A version that only serves the history is no document: the scans, the bounds and the visible documents of a view
+/// pass over it.
+#[test]
+fn a_version_that_only_serves_the_history_is_no_document_of_any_read() {
+    let mut n = Node::new();
+    let doc = teseladb_bson::Document::new().with("f", 3i64).to_bytes().unwrap();
+    n.write(A, &doc);
+    let (now, wall) = (n.now, n.wall());
+    let m = Box::new(Typed(B.to_vec(), teseladb_lsm::HISTORY_VALUE, doc.clone()));
+    let w = teseladb_range::host::WriteReq {
+        g: G,
+        keys: vec![B.to_vec()],
+        m,
+        dedup: None,
+        wc: MAJORITY,
+    };
+    let id = n.host.mutate(&mut n.core, w, now, wall);
+    assert!(n.answer(id).is_ok());
+    let view = n.host.views().get(G).expect("the view of a range this node leads");
+    let at = view.applied_mark();
+    let mut cache = ViewCache::default();
+    let keep = (every, &any_block as &dyn Fn(&dyn Zones) -> bool);
+    let local = ReadConcern::Local;
+    let span = (A, END);
+    let matched = view
+        .scan_matching_at(&mut cache, span, (10, 64), at, || n.now, local, |_| false, keep)
+        .expect("served outside");
+    assert_eq!((matched.rows.len(), matched.examined), (1, 1));
+    let pieces = view
+        .scan_pieces_at(
+            &mut cache,
+            span,
+            (10, 64),
+            at,
+            || n.now,
+            local,
+            |_| false,
+            keep,
+            no_columns(),
+        )
+        .expect("served outside");
+    assert_eq!((pieces.pieces.len(), pieces.examined), (1, 1));
+    let bounds = view.bounds_at(&mut cache, span, "f", at, || n.now, |_| false).expect("bounds");
+    assert_eq!(bounds.ints, Some((3, 3)));
+    let visible = view
+        .visible_at(&mut cache, span, ("d", &[]), None, at, || n.now, |_| false)
+        .expect("visible");
+    assert_eq!(visible.docs, 1);
+}
+
 /// 012 FR-039, 025 FR-045: the cuts and bytes of a span come from the view's LSM only for a span the range holds;
 /// the view names its range and term, and carries no cold tier and no multikey mark it lacks.
 #[test]
