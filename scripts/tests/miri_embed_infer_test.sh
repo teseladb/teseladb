@@ -9,8 +9,9 @@
 # pattern, in two stretches of their own split by operator, beside two of the operators' unit tests, split by module);
 # teseladb-infer, whose preparation of a model depends on the CPU, runs with its tests outside the crate on the host
 # and on x86_64 with and without AVX2, in stretches of its own; the AVX2 stretches have their flags and their own build
-# directory in their environment and not as arguments; a stretch that fails is reported FAILED and fails the script; a
-# build that fails runs no stretch.
+# directory in their environment and not as arguments; miri-embed.sh leaves out of its three stretches of tests, by
+# name, the ten that compare whole pinned models, and nothing else; a stretch that fails is reported FAILED and fails
+# the script; a build that fails runs no stretch.
 #   scripts/tests/miri_embed_infer_test.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -101,7 +102,25 @@ for case in "miri-embed.sh|miri-embed|teseladb-embed|teseladb-embed|4" \
 
   # The host, the x86_64 Linux target and AVX2.
   check "$script: the unit tests and those outside the crates run on the host" \
-    "$(holds grep -qE '^rustflags= target_dir= args=.* --tests$' "$record-all")"
+    "$(holds grep -qE '^rustflags= target_dir= args=.* --tests( -- .*)?$' <<<"$stretch_calls")"
+  if [[ $script == miri-embed.sh ]]; then
+    # The tests over whole pinned models stay out of every stretch, by name, and only they.
+    whole=(pinned:: reads_the_configuration_and_the_tokenizer_of_a_published_static_model
+      reads_the_tokenizer_of_a_published_cross_encoder
+      a_sparse_model_takes_the_vocabulary_limit_and_a_dense_one_the_dimension_limit)
+    for tokenizer in wordpiece_uncased_a wordpiece_uncased_b wordpiece_uncased_c wordpiece_multilingual \
+      unigram_multilingual bpe_multilingual; do
+      whole+=("graph_${tokenizer}_gives_the_reference_ids")
+    done
+    for name in "${whole[@]}"; do
+      skipping=$(grep -c -- "--skip $name\( \|$\)" <<<"$stretch_calls" || true)
+      check "$script: the host and both x86_64 stretches leave out $name" "$(holds test "$skipping" -eq 3)" \
+        "$stretch_calls"
+    done
+    skips=$(grep -o -- '--skip [^ ]*' <<<"$stretch_calls" | sort -u | grep -c . || true)
+    check "$script: no other test is left out ($skips names)" "$(holds test "$skips" -eq "${#whole[@]}")"
+    check "$script: the examples leave out nothing" "$(holds grep -q -- 'args=.* --doc$' <<<"$stretch_calls")"
+  fi
   patterns=$(grep -- '--test ' "$record-all" | grep -cv -- '-p teseladb-infer-ops --test conformance\( --\|$\)' || true)
   check "$script: no stretch names a test pattern but the operators' conformance cases" \
     "$(holds test "$patterns" -eq 0)"
