@@ -28,6 +28,8 @@ use crate::optimize::tests::{Builder, ty};
 use crate::shape::infer::infer_model;
 use crate::tensor::DataType;
 
+mod cases;
+
 macro_rules! graph_file {
     ($name:literal) => {
         include_bytes!(concat!("testdata/", $name, ".onnx"))
