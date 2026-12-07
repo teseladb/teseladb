@@ -254,8 +254,9 @@ pub fn add_default_attributes(graph: &mut Graph) {
     for node in &mut graph.nodes {
         if let Ok(registered) = schema::resolve(node) {
             for attr in registered.schema.attributes {
+                // An attribute with a default is never required: `schema::with_default` is the one that gives one.
                 let Some(default) = attr.default else { continue };
-                if attr.required || node.attribute(attr.name).is_some() {
+                if node.attribute(attr.name).is_some() {
                     continue;
                 }
                 node.attributes

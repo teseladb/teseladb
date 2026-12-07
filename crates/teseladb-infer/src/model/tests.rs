@@ -191,6 +191,10 @@ fn unused_initializer_and_values_are_dropped() {
     assert!(loaded.weights.is_empty());
     assert_eq!(loaded.model.graph.value_id("unused"), None);
     assert_eq!(loaded.model.graph.value_id("unused_initializer"), None);
+    let a_in = loaded.model.graph.value_id("node_a_in_1").unwrap();
+    assert_eq!(loaded.model.graph.value_name(a_in), "node_a_in_1");
+    // An index past the table names itself.
+    assert_eq!(loaded.model.graph.value_name(1000), "1000");
     // A graph of a single weight and no node.
     let g = graph("graph", &[], &[tensor_floats("node_1_in_2", &[1], &[1.0])], &[], &[]);
     let file = model(8, &[opset13()], &g).finish();

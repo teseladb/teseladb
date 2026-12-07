@@ -200,19 +200,15 @@ pub struct SequentialExecutor<'m, 'w> {
     root: GraphPlan,
 }
 
-/// The values of `graph` computed by its nodes that die after each step of `plan`.
+/// The values of `graph` computed by its nodes that die after each step of `plan`: after the last step that reads
+/// each, or the step that computes it when no step reads it. The plan reads a value only at or after the step that
+/// computes it, and within its steps.
 fn frees(graph: &Graph, plan: &ExecutionPlan) -> Vec<Vec<u32>> {
     let mut frees = vec![Vec::new(); plan.order().len()];
-    for node in &graph.nodes {
-        for &v in node.outputs.iter().flatten() {
-            if graph.outputs.contains(&v) {
-                continue;
-            }
-            let p = plan.value(v);
-            if let Some(step) = p.last_read.or(p.produced_at)
-                && let Some(list) = frees.get_mut(step)
-            {
-                list.push(v);
+    for (step, &n) in plan.order().iter().enumerate() {
+        for &v in graph.nodes[n].outputs.iter().flatten() {
+            if !graph.outputs.contains(&v) {
+                frees[plan.value(v).last_read.unwrap_or(step)].push(v);
             }
         }
     }
@@ -268,11 +264,6 @@ impl<'m, 'w> SequentialExecutor<'m, 'w> {
         &self.root.plan
     }
 
-    /// The name of value `v`.
-    fn name(&self, v: u32) -> String {
-        self.model.graph().value(v).map_or_else(|| v.to_string(), |x| x.name.clone())
-    }
-
     /// Checks the inputs against the graph and the plan of memory of the batch against the memory of the thread.
     fn check_batch(&self, job: &mut Job<'_, '_>) -> Result<(), RunError> {
         let graph = self.model.graph();
@@ -320,7 +311,7 @@ impl<'m, 'w> SequentialExecutor<'m, 'w> {
         shared.run_steps(level, &mut frame, None, job.budget, memory)?;
         let mut outputs = Vec::with_capacity(graph.outputs.len());
         for &v in &graph.outputs {
-            let output = || self.name(v);
+            let output = || graph.value_name(v);
             let checked = match frame.take(v, memory) {
                 Ok(Some(t)) => match first_non_finite(&t) {
                     None => Ok(t),
@@ -408,17 +399,17 @@ impl Shared<'_, '_> {
             let inputs: Vec<Option<&Tensor<'_>>> =
                 node.inputs.iter().map(|v| v.and_then(|v| frame.value(v))).collect();
             let here = Outer { graph, frame, parent: outer };
-            let mut subgraphs = NodeSubgraphs {
-                shared: self,
-                node,
-                kernels: level.kernels.subgraphs(n).collect(),
-                plans: level.plan.subgraphs.get(n).map_or(&[][..], Vec::as_slice),
-                outer: &here,
-                budget,
-            };
+            let plans = level.plan.subgraphs.get(n).map_or(&[][..], Vec::as_slice);
+            let levels = node
+                .subgraphs()
+                .zip(level.kernels.subgraphs(n))
+                .zip(plans)
+                .map(|((graph, kernels), plan)| Level { graph, kernels, plan })
+                .collect();
+            let mut subgraphs = NodeSubgraphs { shared: self, node, levels, outer: &here, budget };
             let mut ctx = KernelContext::new(node, &inputs, &mut slots, memory, self.parallel)
                 .with_l2_cache_size(self.l2_cache_size);
-            if !subgraphs.plans.is_empty() {
+            if !subgraphs.levels.is_empty() {
                 ctx = ctx.with_subgraphs(&mut subgraphs);
             }
             kernel.compute(&mut ctx)
@@ -472,7 +463,7 @@ impl Shared<'_, '_> {
         self.run_steps(level, &mut frame, Some(outer), budget, memory)?;
         let mut outputs = Vec::with_capacity(graph.outputs.len());
         for &v in &graph.outputs {
-            let name = || graph.value(v).map_or_else(|| v.to_string(), |x| x.name.clone());
+            let name = || graph.value_name(v);
             let taken = match frame.take(v, memory) {
                 Ok(Some(t)) => Ok(t),
                 Ok(None) => Err(RunError::MissingOutput { output: name() }),
@@ -491,12 +482,12 @@ impl Shared<'_, '_> {
     }
 }
 
-/// The subgraphs of one node as it runs, with what its job lends them.
+/// The subgraphs of one node as it runs, each with its kernels and its plan, with what its job lends them.
 struct NodeSubgraphs<'n, 's, 'w, 'b> {
     shared: &'n Shared<'s, 'w>,
     node: &'n Node,
-    kernels: Vec<PreparedGraphRef<'n>>,
-    plans: &'n [GraphPlan],
+    /// The subgraphs in the order of the node's attributes.
+    levels: Vec<Level<'n>>,
     outer: &'n Outer<'n>,
     budget: &'n mut Budget<'b>,
 }
@@ -508,20 +499,16 @@ impl Subgraphs for NodeSubgraphs<'_, '_, '_, '_> {
         feeds: &[&Tensor<'_>],
         memory: &mut JobMemory,
     ) -> Result<Vec<Tensor<'static>>, KernelError> {
-        let missing = || KernelError::MissingAttribute { name: attribute.to_string() };
-        let index = subgraph_index(self.node, attribute).ok_or_else(missing)?;
-        let graph = self.node.subgraphs().nth(index).ok_or_else(missing)?;
-        let (Some(&kernels), Some(plan)) = (self.kernels.get(index), self.plans.get(index)) else {
-            return Err(missing());
-        };
-        if feeds.len() != graph.inputs.len() {
+        let level = subgraph_index(self.node, attribute)
+            .and_then(|index| self.levels.get(index).copied())
+            .ok_or_else(|| KernelError::MissingAttribute { name: attribute.to_string() })?;
+        let inputs = level.graph.inputs.len();
+        if feeds.len() != inputs {
             return Err(KernelError::Invalid(format!(
-                "the subgraph of '{attribute}' has {} inputs and was given {}",
-                graph.inputs.len(),
+                "the subgraph of '{attribute}' has {inputs} inputs and was given {}",
                 feeds.len()
             )));
         }
-        let level = Level { graph, kernels, plan };
         self.shared
             .run_subgraph(level, feeds, self.outer, self.budget, memory)
             .map_err(|e| KernelError::Subgraph(Box::new(e)))

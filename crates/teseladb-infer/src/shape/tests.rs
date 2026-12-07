@@ -815,6 +815,26 @@ fn propagated_data_keeps_its_rank_and_its_elements() {
     assert_eq!(named.to_const(), None);
 }
 
+/// A named size times 1 keeps its name and times another number is unknown; a shape of another rank does not merge;
+/// a fixed size unifies with its own value only, and an unknown one takes the value.
+#[test]
+fn symbolic_products_merges_and_unifications_of_sizes() {
+    use super::symbolic::{mul_int, unify_value};
+    let n = Dim::Param("N".into());
+    assert_eq!(mul_int(&n, 1), n);
+    assert_eq!(mul_int(&n, 2), Dim::Unknown);
+    assert_eq!(mul_int(&Dim::Value(3), 2), Dim::Value(6));
+    let e = merge_shape(&[Dim::Value(1)], &mut [Dim::Value(1), Dim::Value(2)]).expect_err("ranks");
+    assert!(e.message.contains("inferred=1 declared=2"), "{}", e.message);
+    let mut fixed = Dim::Value(4);
+    assert!(unify_value(&mut fixed, 4).is_ok());
+    let e = unify_value(&mut fixed, 5).expect_err("another size");
+    assert!(e.message.contains("between 4 and 5"), "{}", e.message);
+    let mut unknown = Dim::Unknown;
+    assert!(unify_value(&mut unknown, 7).is_ok());
+    assert_eq!(unknown, Dim::Value(7));
+}
+
 /// The value of an attribute of a node.
 fn attribute_value<'n>(node: &'n crate::model::Node, name: &str) -> Option<&'n AttrValue> {
     node.attribute(name).map(|a| &a.value)

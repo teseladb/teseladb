@@ -100,6 +100,12 @@ impl Graph {
     pub fn value(&self, id: u32) -> Option<&Value> {
         self.values.get(id as usize)
     }
+
+    /// The name of the value of an index, for a message; the index itself for one past the table.
+    #[must_use]
+    pub fn value_name(&self, id: u32) -> String {
+        self.value(id).map_or_else(|| id.to_string(), |x| x.name.clone())
+    }
 }
 
 /// A model: its opsets, its main graph and its functions.

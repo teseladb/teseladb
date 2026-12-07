@@ -66,6 +66,32 @@ fn a_call_types_the_outputs_it_writes_and_its_body_types() {
     assert_eq!(typed(&model, "y"), Some((DataType::F32, Some(n_by_2()))));
 }
 
+const BOTH_OUTPUTS: &str = r#"<opset_import: [ "" : 16 ], domain: "local"> both (a) => (b, c) {
+    b = Identity (a)
+    c = Identity (a)
+}"#;
+
+/// A call that leaves its first output out types the second; a call whose output the graph declares of another
+/// element type than the body gives it is refused, naming the call.
+#[test]
+fn a_call_types_the_outputs_it_names_and_refuses_a_declared_type_its_body_contradicts() {
+    let main = r#"<opset_import: [ "" : 16, "local" : 1 ]> agraph (x) => (z) {
+        , z = local.both (x)
+    }"#;
+    let model = infer_model(&model_with(main, &[BOTH_OUTPUTS], n_by_2()), &[]).expect("infers");
+    assert_eq!(typed(&model, "z"), Some((DataType::F32, Some(n_by_2()))));
+
+    let main = r#"<opset_import: [ "" : 16, "local" : 1 ]> agraph (x) => (y, z) {
+        y, z = local.both (x)
+    }"#;
+    let mut model = model_with(main, &[BOTH_OUTPUTS], n_by_2());
+    let z = model.graph.value_id("z").expect("z") as usize;
+    model.graph.values[z].ty = Some(ValueType { dtype: DataType::I64, shape: None });
+    let e = infer_model(&model, &[]).expect_err("refused");
+    let text = e.to_string();
+    assert!(text.contains("Inferred elem type differs") && text.contains("both"), "{text}");
+}
+
 /// Inference through bodies: a call that leaves an attribute to its default, a body of a tensor constant, and a
 /// function and a node of the long name of the standard domain.
 #[test]
