@@ -17,7 +17,8 @@ use teseladb_bson::{Document, Value};
 use crate::analysis::ANALYZERS_VERSION;
 use crate::definition::{AutoEmbedField, Definition, FieldMapping, Mapping, join};
 use crate::embed_source::{
-    EmbedJob, EmbedSource, EmbedTally, NoJob, PassageVector, embed_counted, embed_passages, text_of,
+    EmbedJob, EmbedSource, EmbedTally, Limits, NoJob, PassageVector, embed_counted, embed_passages,
+    text_of,
 };
 pub use crate::index::DumpError;
 use crate::index::sparse::sparse_fields;
@@ -417,7 +418,7 @@ impl Indexer {
         &mut self,
         changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
     ) -> Result<(), IndexError> {
-        self.apply_jobs::<NoJob>(changes, &mut [], (0, None))
+        self.apply_jobs::<NoJob>(changes, &mut [], Limits::steps(0))
     }
 
     /// [`Indexer::apply`] with the vectors of the automatic embedding fields (026 FR-031): one
@@ -427,7 +428,8 @@ impl Indexer {
     /// texts past it are not embedded and count as dropped, and the source hears the tokens the
     /// batch embedded (FR-071). Once the cap leaves room, the documents it left values of out are embedded again after
     /// the changes, with or without changes ([`Indexer::held_documents`]); without changes and without room the
-    /// source is not asked for a job.
+    /// source is not asked for a job. A batch embeds documents until it read the source's [`EmbedSource::token_room`];
+    /// the documents after are indexed by their text and wait the same way.
     pub fn apply_with<S: EmbedSource>(
         &mut self,
         changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
@@ -442,39 +444,48 @@ impl Indexer {
             return Ok(());
         }
         let mut jobs: Vec<S::Job> = self.embedded.iter().map(|e| source.job(&e.field)).collect();
-        let budget = source.step_tokens();
         let before = self.tally.tokens;
-        let mut outcome = self.apply_jobs(changes, &mut jobs, (budget, cap));
-        if outcome.is_ok() && self.retries(cap) {
+        let limits = Limits {
+            budget: source.step_tokens(),
+            cap,
+            tokens_until: source.token_room().map(|r| before.saturating_add(r)),
+            retry: false,
+        };
+        let mut outcome = self.apply_jobs(changes, &mut jobs, limits);
+        if outcome.is_ok() && self.retries(cap) && limits.has_tokens(self.tally.tokens) {
             let waiting: Vec<(Vec<u8>, Option<Document>)> = (self.held.iter())
                 .map(|key| (key.clone(), self.document_of(key).cloned()))
                 .collect();
-            outcome = self.apply_jobs(waiting, &mut jobs, (budget, cap));
+            outcome = self.apply_jobs(waiting, &mut jobs, limits.retrying());
         }
         source.spent(self.tally.tokens.saturating_sub(before));
         outcome
     }
 
     /// Whether the documents that wait are embedded again in a batch whose cap is `cap`: some wait and the index has
-    /// room for more passages.
+    /// room for more passages. A batch without tokens left does not try them (see [`Limits::has_tokens`]).
     fn retries(&self, cap: Option<u64>) -> bool {
         !self.held.is_empty() && cap.is_none_or(|c| self.passages_indexed() < c)
     }
 
     /// Applies `changes`, embedding the text of the automatic embedding field `i` with `jobs[i]`
-    /// (none for no job), in steps of `budget` tokens, up to `cap` passages in the index.
+    /// (none for no job), within `limits`.
     fn apply_jobs<J: EmbedJob>(
         &mut self,
         changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
         jobs: &mut [J],
-        (budget, cap): (u32, Option<u64>),
+        limits: Limits,
     ) -> Result<(), IndexError> {
+        let Limits { budget, cap, .. } = limits;
         let mut outcome = Ok(());
         let embedded = std::mem::take(&mut self.embedded);
         let mut tally = self.tally;
         // The passages the index holds as the batch goes, against the cap.
         let mut live = self.passages_indexed();
         for (key, doc) in changes {
+            if limits.stops(tally.tokens) {
+                break;
+            }
             let Some(s) = self.segment_of(&key) else { continue };
             // Faulty variant (011 T018): a key the segment holds keeps its old version, and the
             // `search` workload finds a document the query no longer selects or one it misses.
@@ -490,6 +501,11 @@ impl Indexer {
                     Ok(()) => {
                         // The old version's vectors went with it.
                         live = live.saturating_sub(had.saturating_sub(s.index.embedded_count()));
+                        // The batch read the tokens the tenant leaves it: the document waits for a later one.
+                        if !limits.has_tokens(tally.tokens) {
+                            self.held.insert(key);
+                            continue;
+                        }
                         let mut failed = false;
                         for (e, job) in embedded.iter().zip(jobs.iter_mut()) {
                             let room = cap.map_or(usize::MAX, |c| {

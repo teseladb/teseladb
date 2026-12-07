@@ -54,6 +54,10 @@ fn main() {
                 "every_document_is_embedded_under_the_token_limit_without_queries",
                 every_document_is_embedded_under_the_token_limit_without_queries,
             ),
+            (
+                "one_long_write_is_embedded_at_the_tenants_pace",
+                one_long_write_is_embedded_at_the_tenants_pace,
+            ),
         ],
         &[
             ("secured", |a| secured::config(a.join.clone())),
@@ -286,6 +290,65 @@ fn every_document_is_embedded_under_the_token_limit_without_queries() {
     }
     assert!(throttled_seconds(&nodes[0]) > 0.0, "the embedding waited for the tokens");
     // Everything embedded: `$listSearchIndexes` shows no lag, neither in time nor in documents (026 FR-045).
+    let lag = until("no lag", || {
+        let lag = embed::embedding(&embed::listed(&mut c, "v"))
+            .map(|e| (embed::long(&e, "lagMillis"), embed::long(&e, "lagDocuments")));
+        (lag == Some((0, 0))).then_some(lag)
+    });
+    assert_eq!(lag, Some((0, 0)));
+    stop(nodes);
+}
+
+/// Documents of the one write of [`one_long_write_is_embedded_at_the_tenants_pace`]: sixteen tokens each.
+#[cfg(target_os = "linux")]
+const LONG_WRITE: i64 = 60;
+/// Its `embedTokensPerSecond`: its 960 tokens take about 8.6 s past the second the bucket holds.
+#[cfg(target_os = "linux")]
+const LONG_WRITE_RATE: &str = "100";
+/// The least it may take to embed them all: well under the 8.6 s, well over what a batch takes without the limit.
+#[cfg(target_os = "linux")]
+const LONG_WRITE_AT_LEAST: Duration = Duration::from_secs(5);
+
+/// 026 FR-045, FR-071: the documents of one long write, which the index reads in one batch, are embedded at the
+/// tenant's `embedTokensPerSecond` and not all at once: while they are, `$listSearchIndexes` shows documents behind,
+/// and once all are embedded, no lag.
+#[cfg(target_os = "linux")]
+fn one_long_write_is_embedded_at_the_tenants_pace() {
+    let (nodes, mut root) = nodes_of(start_embedding, 1);
+    embed::load(&mut root, &embed::static_file());
+    admin(&nodes[0], &["tenant", "limits", "acme", "--embed-tokens-per-second", LONG_WRITE_RATE]);
+    embed::settle("the limit set", || {
+        let want = format!("embedTokensPerSecond\t{LONG_WRITE_RATE}");
+        admin(&nodes[0], &["tenant", "limits", "acme"]).contains(&want)
+    });
+    let mut c = ann(&nodes[0]);
+    assert!(ok(&c.run("db", Document::new().with("create", "c"))));
+    embed::create(&mut c, "v", 4);
+    embed::settle("the index READY", || embed::index_ready(&mut c, "v"));
+    let text = "gato negro perro blanco ".repeat(4);
+    let docs = (0..LONG_WRITE).map(|i| Document::new().with("_id", i).with("t", text.as_str()));
+    let written = std::time::Instant::now();
+    embed::insert(&mut c, docs.collect());
+    let want = u64::try_from(LONG_WRITE).expect("positive");
+    let mut seen_behind = false;
+    loop {
+        let embedded = embed::passages_embedded(&nodes[0], "v");
+        if embedded == want {
+            break;
+        }
+        let behind = embed::embedding(&embed::listed(&mut c, "v"))
+            .map(|e| embed::long(&e, "lagDocuments"))
+            .unwrap_or_default();
+        seen_behind |= behind > 0;
+        assert!(written.elapsed() < UNDER_LIMIT_WITHIN, "documents embedded: {embedded} of {want}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let took = written.elapsed();
+    assert!(
+        took >= LONG_WRITE_AT_LEAST,
+        "embedded in {took:?}: past the tenant's tokens per second"
+    );
+    assert!(seen_behind, "the index never showed documents behind");
     let lag = until("no lag", || {
         let lag = embed::embedding(&embed::listed(&mut c, "v"))
             .map(|e| (embed::long(&e, "lagMillis"), embed::long(&e, "lagDocuments")));

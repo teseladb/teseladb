@@ -260,6 +260,10 @@ impl<'m> EmbedSource for Embedder<'_, 'm> {
         self.0.passage_cap()
     }
 
+    fn token_room(&self) -> Option<u64> {
+        self.0.token_room()
+    }
+
     fn spent(&mut self, tokens: u64) {
         self.0.spent(tokens);
     }
@@ -2363,6 +2367,32 @@ mod tests {
         fn step_tokens(&self) -> u32 {
             64
         }
+    }
+
+    /// A source whose batches embed at most 5 tokens.
+    struct RoomSource;
+
+    impl teseladb_search::embed_source::EmbedSource for RoomSource {
+        type Job = Words;
+        fn job(&mut self, _: &AutoEmbedField) -> Words {
+            Words(0)
+        }
+        fn step_tokens(&self) -> u32 {
+            64
+        }
+        fn token_room(&self) -> Option<u64> {
+            Some(5)
+        }
+    }
+
+    /// 026 FR-071: the source the indexer takes from a backend's embedder keeps the tokens a batch may embed.
+    #[test]
+    fn the_indexer_sees_the_token_room_of_the_backend() {
+        let mut source = RoomSource;
+        let embedder: &mut dyn DocumentEmbedder<'_> = &mut source;
+        assert_eq!(EmbedSource::token_room(&Embedder(embedder)), Some(5));
+        let mut words = WordsSource;
+        assert_eq!(EmbedSource::token_room(&Embedder(&mut words)), None);
     }
 
     /// The segments of an index named `semantic` with an `autoEmbed` field over `body` of the static model, over
