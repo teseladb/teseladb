@@ -67,7 +67,8 @@ pub struct VectorQuery {
     /// `searchNodePreference.key`, accepted and without effect (DV-124).
     pub node_preference: Option<String>,
     /// `parentFilter`, as given: over an index with `nestedRoot`, the prefilter of the documents
-    /// while `filter` reads their nested elements (026 FR-073).
+    /// while `filter` reads their nested elements; without it, a filter of the documents beside
+    /// `filter` (026 FR-073).
     pub parent_filter: Option<Document>,
     /// The paths `parentFilter` reads, in the order given.
     pub parent_filter_paths: Vec<String>,
@@ -619,12 +620,8 @@ impl VectorQuery {
         if self.return_stored_source && def.stored_source == StoredSource::None {
             return Err(SearchError(STORED_SOURCE_MISSING.to_owned()));
         }
-        if self.parent_filter.is_some() && def.nested_root.is_none() {
-            return Err(SearchError(format!(
-                "\"{PARENT_FILTER}\" needs an index with \"{}\"",
-                crate::definition::NESTED_ROOT
-            )));
-        }
+        // Without `nestedRoot`, `parentFilter` filters the documents with `filter`, as the
+        // reference search server 1.70.6 does (026 FR-073, T203).
         for p in self.filter_paths.iter().chain(&self.parent_filter_paths) {
             let filtered =
                 def.fields.iter().any(|f| matches!(f, VectorField::Filter { path } if path == p));

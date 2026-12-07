@@ -223,6 +223,17 @@ fn a_nested_index_scores_each_document_by_its_elements() {
     assert_eq!(ids(&aggregate(&mut m, parent)), vec![Value::Int32(1)]);
 }
 
+/// Without `nestedRoot`, `parentFilter` filters the documents as `filter` does (the reference
+/// search server 1.70.6, 026 T203).
+#[test]
+fn parent_filter_without_nested_root_filters_the_documents() {
+    let fields = vec![vector_field(), Document::new().with("type", "filter").with("path", "g")];
+    let mut m = node(plain_docs(), Document::new().with("fields", arr(fields)));
+    let r = aggregate(&mut m, search(|d| d.with("parentFilter", Document::new().with("g", "g3"))));
+    let ids: Vec<Option<Value>> = batch(&r).iter().map(|d| d.get("_id").cloned()).collect();
+    assert_eq!(ids, vec![Some(Value::Int32(3))], "{r:?}");
+}
+
 #[test]
 fn search_node_preference_is_accepted_and_changes_nothing() {
     let mut m = node(plain_docs(), Document::new().with("fields", arr(vec![vector_field()])));

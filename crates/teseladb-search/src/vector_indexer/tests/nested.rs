@@ -167,8 +167,32 @@ fn filter_reads_the_elements_and_parent_filter_the_document() {
     assert_eq!(ids(&run(&ix, &both).expect("runs")), [1, 2]);
 }
 
+/// Without `nestedRoot`, `parentFilter` filters the documents with `filter`, as the reference
+/// search server 1.70.6 does (026 T203).
 #[test]
-fn parent_filter_needs_nested_root_and_its_paths_indexed() {
+fn parent_filter_without_nested_root_filters_the_documents() {
+    let mut flat = VectorIndexer::new(
+        VectorDefinition::parse(&nested_def(None, vec![vector("v"), field("filter", "kind")]))
+            .expect("valid"),
+    );
+    let d = |id: i32, kind: &str, v: [f64; 2]| {
+        let doc = Document::new().with("_id", id).with("kind", kind).with("v", floats(&v));
+        (vec![id as u8], Some(doc))
+    };
+    flat.apply(vec![d(1, "a", [0.0, 0.0]), d(2, "b", [0.1, 0.0]), d(3, "a", [1.0, 0.0])]);
+    let q = query_at("v", false, |d| d.push(PARENT_FILTER, Document::new().with("kind", "a")))
+        .expect("valid");
+    assert_eq!(ids(&run(&flat, &q).expect("runs")), [1, 3]);
+    let both = query_at("v", true, |d| {
+        d.push(PARENT_FILTER, Document::new().with("kind", "a"));
+        d.push("filter", Document::new().with("kind", "b"));
+    })
+    .expect("valid");
+    assert!(run(&flat, &both).expect("runs").is_empty());
+}
+
+#[test]
+fn parent_filter_paths_are_indexed_filters() {
     let ix = indexer();
     let unindexed =
         query(|d| d.push(PARENT_FILTER, Document::new().with("other", 1))).expect("valid");
@@ -178,13 +202,4 @@ fn parent_filter_needs_nested_root_and_its_paths_indexed() {
     );
     let shape = query(|d| d.push(PARENT_FILTER, 1)).expect_err("refused");
     assert!(shape.starts_with(&format!("\"{PARENT_FILTER}\"")), "{shape}");
-    let mut flat = VectorIndexer::new(
-        VectorDefinition::parse(&nested_def(None, vec![vector("v"), field("filter", "kind")]))
-            .expect("valid"),
-    );
-    flat.apply(Vec::new());
-    let q = query_at("v", false, |d| d.push(PARENT_FILTER, Document::new().with("kind", "a")))
-        .expect("valid");
-    let err = flat.search(&q).expect_err("refused").0;
-    assert_eq!(err, format!("\"{PARENT_FILTER}\" needs an index with \"{NESTED_ROOT}\""));
 }

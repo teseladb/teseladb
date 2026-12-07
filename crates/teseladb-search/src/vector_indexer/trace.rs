@@ -13,9 +13,19 @@ use crate::query::vector_search::{
     DROP_FILTER, DROP_LIMIT, DROP_NO_VECTOR, DROP_NOT_CANDIDATE, DROP_NOT_FOUND, VectorQuery,
 };
 
-/// Whether the document of `bytes` passes the prefilter of `query` (no prefilter passes all).
+/// Whether the document of `bytes` passes the prefilter of `query` and its `parentFilter` (none
+/// passes all).
 fn passes(query: &VectorQuery, bytes: &[u8]) -> Result<bool, SearchError> {
-    let Some(f) = &query.filter else { return Ok(true) };
+    for f in [&query.filter, &query.parent_filter].into_iter().flatten() {
+        if !matches(f, bytes)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the document of `bytes` matches filter `f`.
+fn matches(f: &Document, bytes: &[u8]) -> Result<bool, SearchError> {
     let filter_bytes = f.to_bytes().map_err(|e| SearchError(format!("{e:?}")))?;
     let raw = RawDoc::from_bytes(&filter_bytes).map_err(|e| SearchError(format!("{e:?}")))?;
     let filter = Filter::parse(raw, FilterUse::Query).map_err(|e| SearchError(e.message))?;
