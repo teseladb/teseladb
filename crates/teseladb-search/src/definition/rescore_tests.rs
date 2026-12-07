@@ -93,6 +93,22 @@ fn oversampling_out_of_its_bounds_or_of_another_type_is_refused() {
     );
 }
 
+/// `oversampling` and `rescore` are extensions (DV-126): their errors are `BadValue`, not the reference's shape errors.
+#[test]
+fn the_errors_of_oversampling_and_rescore_are_of_an_extension() {
+    let extension = |d: &Document| {
+        matches!(
+            VectorDefinition::read(d).expect_err("refused"),
+            super::DefinitionError::Extension { .. }
+        )
+    };
+    assert!(extension(&def(vector(Some("binary")).with(OVERSAMPLING, 21))));
+    assert!(extension(&def(vector(Some("binary")).with(OVERSAMPLING, "x"))));
+    assert!(extension(&def(vector(Some("binary")).with(RESCORE, 1))));
+    assert!(extension(&def(vector(None).with(OVERSAMPLING, 2))));
+    assert!(extension(&def(auto("float").with(RESCORE, true))));
+}
+
 #[test]
 fn a_field_without_quantized_vectors_refuses_them() {
     let at = format!("\"{PREFIX}fields[0].");

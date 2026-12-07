@@ -109,7 +109,7 @@ impl VectorDefinition {
                 .position(|f| matches!(f, VectorField::AutoEmbed(a) if a.chunking.is_some()));
             if let Some(i) = chunked {
                 let what = format!("cannot be set in an index with \"{NESTED_ROOT}\"");
-                return Err(DefinitionError::shape(&format!("fields[{i}].{CHUNKING}"), what));
+                return Err(DefinitionError::extension(&format!("fields[{i}].{CHUNKING}"), what));
             }
         }
         let stored_source = StoredSource::parse(def.get(STORED_SOURCE), STORED_SOURCE)?;

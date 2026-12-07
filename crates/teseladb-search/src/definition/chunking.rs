@@ -47,7 +47,13 @@ pub struct Chunking {
 impl Chunking {
     /// The `chunking` of field `d` at `at`, if it has one.
     pub(crate) fn parse(d: &Document, at: &str) -> Result<Option<Chunking>, DefinitionError> {
-        let at = join(at, CHUNKING);
+        // `chunking` is TeselaDB's own option: its shape errors are `BadValue` (`contracts/embed-index.md`).
+        Self::read(d, &join(at, CHUNKING)).map_err(DefinitionError::of_extension)
+    }
+
+    /// The `chunking` of field `d`, whose path is `at`, with the shape errors of the other options.
+    fn read(d: &Document, at: &str) -> Result<Option<Chunking>, DefinitionError> {
+        let at = at.to_owned();
         let c = match d.get(CHUNKING) {
             None => return Ok(None),
             Some(Value::Document(c)) => c,
