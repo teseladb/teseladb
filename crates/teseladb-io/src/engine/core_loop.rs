@@ -156,6 +156,10 @@ pub trait CoreLogic {
 pub enum CoreInput<M> {
     /// Message for the logic.
     App(M),
+    /// The node stops: the core dials no other node any more (its open connections stay until
+    /// [`CoreInput::Stop`]), so a node whose stop waits for its clients does not redial the nodes
+    /// that stopped before it.
+    Leaving,
     /// Ends the core's task (it settles its writes first).
     Stop,
 }
@@ -329,7 +333,7 @@ impl<M: PartialEq> PartialEq for CoreInput<M> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (CoreInput::App(a), CoreInput::App(b)) => a == b,
-            (CoreInput::Stop, CoreInput::Stop) => true,
+            (CoreInput::Stop, CoreInput::Stop) | (CoreInput::Leaving, CoreInput::Leaving) => true,
             _ => false,
         }
     }

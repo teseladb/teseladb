@@ -23,6 +23,8 @@ pub fn run() {
         ("two_nodes_play_ping_pong_and_tick", two_nodes_play_ping_pong_and_tick),
         ("disk_operations_complete_in_order", disk_operations_complete_in_order),
         ("a_refused_dial_is_retried_with_the_new_address", a_refused_dial_is_retried),
+        ("refused_dials_wait_longer_each_time_up_to_a_second", refused_dials_back_off),
+        ("a_core_whose_node_stops_dials_no_one", a_core_whose_node_stops_dials_no_one),
         ("a_reply_goes_to_the_address_the_peer_announced_last", a_reply_goes_to_the_announced),
         ("a_stale_announced_address_gives_way", a_stale_announced_address_gives_way),
         ("every_tick_records_how_late_it_ran", every_tick_records_how_late_it_ran),
@@ -133,6 +135,68 @@ fn a_refused_dial_is_retried(e: &NodeEngine) {
     assert!(ta.unreachable.contains(&NodeId(5)));
     assert_eq!(ta.link_downs[0].1.kind(), "dial", "{:?}", ta.link_downs);
     assert!(tb.last_seen >= 1, "B never heard from A");
+}
+
+/// The waits of 023 FR-015 between dials a closed port refuses: 10, 20, 40… ms, up to 1 s.
+const WAITS_MS: [u64; 8] = [10, 20, 40, 80, 160, 320, 640, 1_000];
+
+/// Dials a closed port refuses, with frames always waiting for it, wait twice as long each time
+/// (less a jitter of at most a quarter), up to a second.
+fn refused_dials_back_off(e: &NodeEngine) {
+    let a = start(e, 0, 14, Toy::default());
+    send(&a, Cmd::Addr(NodeId(15), free_port().to_string()));
+    let end = Instant::now() + Duration::from_millis(2_600);
+    while Instant::now() < end {
+        send(&a, Cmd::Ping(NodeId(15), 1));
+        thread::sleep(Duration::from_millis(2));
+    }
+    let (ta, _, _) = stop(e, a);
+    let dials: Vec<Instant> = ta
+        .link_downs
+        .iter()
+        .zip(&ta.link_down_at)
+        .filter(|((n, why), _)| *n == NodeId(15) && why.kind() == "dial")
+        .map(|(_, at)| *at)
+        .collect();
+    // In 2.6 s the waits allow ten dials at most (the eighth after 0.95 s at the earliest, then
+    // one every 0.75 s at the earliest); every 2 ms would be over a thousand.
+    assert!((6..=10).contains(&dials.len()), "{} dials", dials.len());
+    for (k, pair) in dials.windows(2).enumerate() {
+        let wait = WAITS_MS[k.min(WAITS_MS.len() - 1)];
+        let gap = pair[1].duration_since(pair[0]);
+        assert!(gap >= Duration::from_millis(wait * 3 / 4), "dial {}: {gap:?} < {wait} ms", k + 2);
+    }
+}
+
+/// Once its node stops, a core dials no one: the nodes that stopped before it are not redialed,
+/// and a link that is up still carries its frames.
+fn a_core_whose_node_stops_dials_no_one(e: &NodeEngine) {
+    let (b_seen, refused) = (Arc::default(), Arc::default());
+    let a = start(e, 0, 16, Toy { shared_unreachable: Arc::clone(&refused), ..Toy::default() });
+    let b = start(e, 1, 17, Toy { shared_seen: Arc::clone(&b_seen), ..Toy::default() });
+    send(&a, Cmd::Addr(NodeId(17), b.addr.to_string()));
+    send(&b, Cmd::Addr(NodeId(16), a.addr.to_string()));
+    send(&a, Cmd::Addr(NodeId(18), free_port().to_string()));
+    // A's link to B comes up; node 18 refuses A.
+    send(&a, Cmd::Ping(NodeId(17), 1));
+    wait(|| load(&b_seen) >= 1);
+    send(&a, Cmd::Ping(NodeId(18), 1));
+    wait(|| load(&refused) >= 1);
+    assert!(a.tx.send(CoreInput::Leaving).is_ok());
+    thread::sleep(Duration::from_millis(50));
+    let dials = load(&refused);
+    for _ in 0..50 {
+        send(&a, Cmd::Ping(NodeId(18), 1));
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Half a second of frames for node 18: five dials or more with the waits of a live node.
+    assert_eq!(load(&refused), dials, "a core whose node stops dialed node 18 again");
+    // A's link to B is up: a ping-pong of five rounds goes over it.
+    send(&a, Cmd::Ping(NodeId(17), 5));
+    wait(|| load(&b_seen) >= 5);
+    let (ta, _, _) = stop(e, a);
+    drop(stop(e, b));
+    assert!(!ta.unreachable.contains(&NodeId(17)), "{:?}", ta.link_downs);
 }
 
 fn a_reply_goes_to_the_announced(e: &NodeEngine) {

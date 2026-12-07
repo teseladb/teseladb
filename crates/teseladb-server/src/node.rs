@@ -2224,6 +2224,12 @@ impl Node {
     /// would otherwise wait for its cores and ports forever.
     fn shutdown(&mut self) {
         let Some(engine) = self.engine.take() else { return };
+        // From here the cores dial no other node: the nodes stopped before this one were redialed
+        // once a second for as long as the commands and statements below took to end (seconds
+        // with a range without its quorum). The links that are up stay until the cores stop.
+        for s in &self.senders {
+            let _ = s.sender().send_waiting(CoreInput::Leaving);
+        }
         if let Some(p) = self.replica_port.take() {
             p.stop();
         }
