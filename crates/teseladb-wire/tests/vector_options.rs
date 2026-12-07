@@ -223,6 +223,23 @@ fn a_nested_index_scores_each_document_by_its_elements() {
     assert_eq!(ids(&aggregate(&mut m, parent)), vec![Value::Int32(1)]);
 }
 
+/// `explainOptions` outside `explain` is the reference search server's error, code 8 (1.70.6,
+/// 026 T203); `explain` still traces.
+#[test]
+fn explain_options_outside_explain_is_refused() {
+    let mut m = node(plain_docs(), Document::new().with("fields", arr(vec![vector_field()])));
+    let ids = Value::Array(vec![1.into()]);
+    let stage = search(|d| d.with("explainOptions", Document::new().with("traceDocumentIds", ids)));
+    let (code, msg) = refusal(&aggregate(&mut m, stage.clone()));
+    assert_eq!(code, "UnknownError", "{msg}");
+    assert!(
+        msg.ends_with(":: caused by :: Query must be run in explain mode, because 'explainOptions' are present."),
+        "{msg}"
+    );
+    let r = explain(&mut m, stage, "executionStats");
+    assert!(find(&Value::Document(r.clone()), "vectorTracing").is_some(), "{r:?}");
+}
+
 /// Without `nestedRoot`, `parentFilter` filters the documents as `filter` does (the reference
 /// search server 1.70.6, 026 T203).
 #[test]

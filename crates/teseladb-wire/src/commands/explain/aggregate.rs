@@ -159,6 +159,8 @@ pub(super) fn aggregate<B: Backend + ?Sized>(
     verbosity: Verbosity,
     command: Document,
 ) -> Result<Document, CommandError> {
+    // The `$vectorSearch` stages it runs may carry `explainOptions` (026 FR-075).
+    let _explaining = search_ops::Explaining::enter();
     let stages: Vec<Document> = match inner.get("pipeline") {
         Some(Value::Array(items)) => items
             .iter()

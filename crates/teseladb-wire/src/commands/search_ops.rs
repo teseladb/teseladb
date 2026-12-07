@@ -866,6 +866,36 @@ fn query_error(msg: String) -> CommandError {
     CommandError::new(UNKNOWN_ERROR, msg)
 }
 
+thread_local! {
+    /// Whether the command running on this thread is an `explain`: only there may a
+    /// `$vectorSearch` carry `explainOptions` (026 FR-075).
+    static EXPLAINING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The error of `explainOptions` in a `$vectorSearch` that does not run under `explain`, as the
+/// reference search server 1.70.6 gives it (code 8, measured in 026 T203).
+const EXPLAIN_OPTIONS_OUTSIDE_EXPLAIN: &str =
+    "Query must be run in explain mode, because 'explainOptions' are present.";
+
+/// While it lives, the `$vectorSearch` stages this thread runs are an `explain`'s.
+pub(crate) struct Explaining {
+    before: bool,
+}
+
+impl Explaining {
+    /// Marks this thread's command as an `explain` until the guard drops.
+    pub(crate) fn enter() -> Explaining {
+        Explaining { before: EXPLAINING.with(|e| e.replace(true)) }
+    }
+}
+
+impl Drop for Explaining {
+    fn drop(&mut self) {
+        let before = self.before;
+        EXPLAINING.with(|e| e.set(before));
+    }
+}
+
 /// A `$vectorSearch` the query reader refused, with its code: the reference search server's
 /// code 8, or `BadValue` for an option TeselaDB adds (026 `contracts/embed-index.md`).
 fn vector_query_error(e: VectorQueryError) -> CommandError {
@@ -1895,6 +1925,10 @@ fn vector_source<B: Backend + ?Sized>(
     spec: &Document,
 ) -> Result<Vec<Scored>, CommandError> {
     let mut query = VectorQuery::parse(spec).map_err(vector_query_error)?;
+    if spec.get(vector_search::EXPLAIN_OPTIONS).is_some() && !EXPLAINING.with(std::cell::Cell::get)
+    {
+        return Err(query_error(EXPLAIN_OPTIONS_OUTSIDE_EXPLAIN.to_owned()));
+    }
     let Some((coll, view, entry)) = vector_index(backend, ns, &query)? else {
         return Ok(Vec::new());
     };
