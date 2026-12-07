@@ -119,8 +119,7 @@ impl RewriteRule for EliminateIdentity {
             return Ok(remove(graph, node));
         }
         // The node before writes the graph output in place of the Identity.
-        let n =
-            graph.node(node).ok_or_else(|| OptimizeError::new("EliminateIdentity", "no node"))?;
+        let n = graph.found_node(node, "EliminateIdentity")?;
         let output = n.outputs[0];
         let input = n.inputs[0];
         let input_node = graph

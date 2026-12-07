@@ -117,10 +117,7 @@ impl RewriteRule for GemmTransposeFusion {
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
         // The condition found the Gemm.
-        let gemm = graph
-            .node(node)
-            .cloned()
-            .ok_or(OptimizeError::new("GemmTransposeFusion", "the Gemm is gone"))?;
+        let gemm = graph.found_node(node, "GemmTransposeFusion")?.clone();
         let mut trans_a = int_attribute(&gemm, "transA") != 0;
         let mut trans_b = int_attribute(&gemm, "transB") != 0;
         let mut inputs = gemm.inputs.clone();

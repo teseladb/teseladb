@@ -15,6 +15,9 @@ use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::{Editor, is_operation_deterministic};
 use crate::optimize::rule::{GraphTransformer, recurse};
 
+/// The name of the transformer.
+const NAME: &str = "CommonSubexpressionElimination";
+
 /// Removes the nodes that compute what an earlier node computes.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CommonSubexpressionElimination;
@@ -113,7 +116,7 @@ impl Classes {
 
 impl GraphTransformer for CommonSubexpressionElimination {
     fn name(&self) -> &str {
-        "CommonSubexpressionElimination"
+        NAME
     }
 
     fn apply_impl(
@@ -126,12 +129,13 @@ impl GraphTransformer for CommonSubexpressionElimination {
         let mut modified = false;
         let mut classes = Classes::default();
         let mut unique_discriminator = 1usize;
+        // Neither loop removes a node but the one it is on, so each finds every node of the order.
         for &index in &order {
-            if graph.node(index).is_none_or(|n| n.op_type == "EPContext") {
+            if graph.found_node(index, NAME)?.op_type == "EPContext" {
                 continue;
             }
             modified |= recurse(self, graph, weights, index, level)?;
-            let Some(node) = graph.node(index) else { continue };
+            let node = graph.found_node(index, NAME)?;
             let mut inputs: Vec<usize> = node.inputs.iter().map(|&v| classes.input(v)).collect();
             while inputs.last().is_some_and(|&c| Some(c) == classes.missing) {
                 inputs.pop();
@@ -175,7 +179,7 @@ impl GraphTransformer for CommonSubexpressionElimination {
             }
         }
         for &index in &order {
-            let Some(node) = graph.node(index) else { continue };
+            let node = graph.found_node(index, NAME)?;
             if node.op_type == "EPContext" {
                 continue;
             }

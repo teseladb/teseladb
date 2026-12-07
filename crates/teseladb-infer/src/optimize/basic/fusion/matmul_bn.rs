@@ -121,10 +121,7 @@ impl RewriteRule for MatmulBNFusion {
         mean.mul(&scale);
         bias.sub(&mean);
         // The condition found the MatMul.
-        let matmul = graph
-            .node(node)
-            .cloned()
-            .ok_or(OptimizeError::new("MatmulBNFusion", "the MatMul is gone"))?;
+        let matmul = graph.found_node(node, "MatmulBNFusion")?.clone();
         // The node before the normalization takes its output: the Gemm, or the last Reshape or Transpose.
         let path_end = graph.input_node(bn, 0).filter(|_| child != bn);
         let new_b = graph.generate_value_name(&format!("MatMulBnFusion_GemmB_{b_name}"));

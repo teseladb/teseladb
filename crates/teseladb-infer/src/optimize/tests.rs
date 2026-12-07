@@ -596,6 +596,9 @@ fn editor_finds_nodes_with_their_indices() {
     assert_eq!(editor.input_node_ref(reader, 0).map(|(i, _)| i), Some(abs));
     assert!(editor.single_reader(neg).is_none());
     assert!(editor.input_node_ref(abs, 0).is_none());
+    assert_eq!(editor.found_node(abs, "t").ok().map(|n| n.op_type.as_str()), Some("Abs"));
+    let gone = editor.found_node(usize::MAX, "t").expect_err("no such node");
+    assert!(gone.to_string().contains("gone"), "{gone}");
 }
 
 #[test]

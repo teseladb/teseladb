@@ -15,6 +15,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::OptimizeError;
 use crate::model::{Graph, Initializer, Node, Value, ValueType, Weight};
 use crate::onnx::normalize_domain;
 use crate::schema::resolve;
@@ -422,6 +423,15 @@ impl Editor {
     #[must_use]
     pub fn input_node(&self, index: usize, input: usize) -> Option<usize> {
         self.input_edges(index).iter().find(|e| e.dst_input == input).map(|e| e.src)
+    }
+
+    /// Node `index`, which `transformer` found in the graph before; an error of the transformer when it is gone.
+    ///
+    /// # Errors
+    ///
+    /// [`OptimizeError`] when the graph has no node `index`.
+    pub fn found_node(&self, index: usize, transformer: &str) -> Result<&Node, OptimizeError> {
+        self.node(index).ok_or_else(|| OptimizeError::new(transformer, "the node it found is gone"))
     }
 
     /// Node `index` when it is operator `op` of `domain` with a schema of one of `versions`.
