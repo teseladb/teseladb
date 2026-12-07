@@ -200,6 +200,34 @@ fn reshape_fusion_contiguous_reshapes_with_zero_dim() {
     assert_eq!(y.shape.expect("a shape").dims(), expected);
 }
 
+/// A Reshape of an empty input and an Unsqueeze after it: the merged shape would have a 0, which copies a dimension of
+/// the input, so the two stay.
+#[test]
+fn reshape_fusion_contiguous_reshapes_to_an_empty_shape() {
+    const OPSET: i64 = 21;
+    let mut b = Builder::named("empty_shape");
+    b.input("X", ty(DataType::F32, &[0, 6, 2]));
+    shape_weight(&mut b, "shape1", &[0, 12]);
+    shape_weight(&mut b, "axes", &[0]);
+    b.node_in("", OPSET, "reshape1", "Reshape", &["X", "shape1"], &["mid"]);
+    b.node_in("", OPSET, "unsqueeze", "Unsqueeze", &["mid", "axes"], &["Y"]);
+    b.output("Y");
+    let (mut g, mut w) = infer(b, OPSET);
+    run(&mut g, &mut w);
+    assert_eq!((count(&g, "Reshape"), count(&g, "Unsqueeze")), (1, 1));
+    assert_eq!(reshape_shape(&g, &w), Some(vec![0, 12]));
+}
+
+/// Two Reshapes whose first takes its shape from a Where, which is also a graph output: the Where stays.
+#[test]
+fn reshape_fusion_contiguous_reshapes_keep_a_shape_producer_that_is_an_output() {
+    let (mut g, mut w) = reshapes_with_node_produced_shape(false);
+    let where_out = g.nodes.iter().find(|n| n.op_type == "Where").expect("the Where").outputs[0];
+    g.outputs.push(where_out.expect("its output"));
+    run(&mut g, &mut w);
+    assert_eq!((count(&g, "Reshape"), count(&g, "Where")), (1, 1));
+}
+
 /// Two Reshapes whose first takes its shape from a Where; with `shared`, an Identity reads the Where too.
 fn reshapes_with_node_produced_shape(shared: bool) -> (Graph, Vec<Weight<'static>>) {
     const OPSET: i64 = 18;
