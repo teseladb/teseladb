@@ -24,10 +24,9 @@ const TRANSPOSE_VERSIONS: [i64; 6] = [1, 13, 21, 23, 24, 25];
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GemmTransposeFusion;
 
-/// Whether node `index` is a Transpose that swaps the two dimensions of a matrix, as the original's
+/// Whether a node is a Transpose that swaps the two dimensions of a matrix, as the original's
 /// `IsMatrixTranspose`: a `perm` of `[1, 0]`, or no `perm` and an input of rank 2.
-fn is_matrix_transpose(graph: &Editor, index: usize) -> bool {
-    let Some(node) = graph.node(index) else { return false };
+fn is_matrix_transpose(graph: &Editor, node: &Node) -> bool {
     if node.op_type != "Transpose" {
         return false;
     }
@@ -49,8 +48,8 @@ fn only_gemm_readers(graph: &Editor, index: usize) -> bool {
 
 /// The Transpose that writes input `input` of node `index` and only Gemms read, if there is one.
 fn transposed_input(graph: &Editor, index: usize, input: usize) -> Option<usize> {
-    let src = graph.input_node(index, input)?;
-    (is_matrix_transpose(graph, src) && only_gemm_readers(graph, src)).then_some(src)
+    let (src, n) = graph.input_node_ref(index, input)?;
+    (is_matrix_transpose(graph, n) && only_gemm_readers(graph, src)).then_some(src)
 }
 
 impl RewriteRule for GemmTransposeFusion {
@@ -62,8 +61,13 @@ impl RewriteRule for GemmTransposeFusion {
         &["Gemm"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
-        let Some(gemm) = graph.node(node) else { return false };
+    fn satisfy_condition(
+        &self,
+        graph: &Editor,
+        _: &[Weight<'_>],
+        node: usize,
+        gemm: &Node,
+    ) -> bool {
         let edges = graph.output_edges(node);
         if !is_supported_optype_version_and_domain(gemm, "Gemm", &GEMM_VERSIONS, STANDARD)
             || edges.len() > 1
@@ -77,9 +81,8 @@ impl RewriteRule for GemmTransposeFusion {
                     "Transpose",
                     &TRANSPOSE_VERSIONS,
                     STANDARD,
-                )
-            }) && is_matrix_transpose(graph, e.src)
-                && !graph.node_produces_graph_output(e.src)
+                ) && is_matrix_transpose(graph, n)
+            }) && !graph.node_produces_graph_output(e.src)
                 && only_gemm_readers(graph, e.src)
         });
         if transposed {
@@ -102,9 +105,8 @@ impl RewriteRule for GemmTransposeFusion {
                     "Transpose",
                     &TRANSPOSE_VERSIONS,
                     STANDARD,
-                )
-            }) && is_matrix_transpose(graph, e.dst)
-                && graph.input_edges(e.dst).len() == 1
+                ) && is_matrix_transpose(graph, n)
+            }) && graph.input_edges(e.dst).len() == 1
         })
     }
 
@@ -114,7 +116,11 @@ impl RewriteRule for GemmTransposeFusion {
         _: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        let Some(gemm) = graph.node(node).cloned() else { return Ok(RuleEffect::None) };
+        // The condition found the Gemm.
+        let gemm = graph
+            .node(node)
+            .cloned()
+            .ok_or(OptimizeError::new("GemmTransposeFusion", "the Gemm is gone"))?;
         let mut trans_a = int_attribute(&gemm, "transA") != 0;
         let mut trans_b = int_attribute(&gemm, "transB") != 0;
         let mut inputs = gemm.inputs.clone();
@@ -135,7 +141,7 @@ impl RewriteRule for GemmTransposeFusion {
         if let Some(next) = next
             && gemm.inputs.len() <= 2
             && !graph.node_produces_graph_output(node)
-            && is_matrix_transpose(graph, next)
+            && graph.node(next).is_some_and(|n| is_matrix_transpose(graph, n))
         {
             inputs.reverse();
             (trans_a, trans_b) = (!trans_b, !trans_a);

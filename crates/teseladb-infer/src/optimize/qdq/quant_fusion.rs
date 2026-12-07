@@ -59,10 +59,9 @@ impl RewriteRule for ClipQuantFusion {
         &["Clip"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
-        graph.node(node).is_some_and(|n| {
-            is_supported_optype_version_and_domain(n, "Clip", &[1, 6, 11, 12, 13], "")
-        }) && next_q(graph, node).is_some()
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, n: &Node) -> bool {
+        is_supported_optype_version_and_domain(n, "Clip", &[1, 6, 11, 12, 13], "")
+            && next_q(graph, node).is_some()
             && graph.can_remove_node(node)
     }
 
@@ -72,14 +71,12 @@ impl RewriteRule for ClipQuantFusion {
         weights: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        let (Some(_), Some(q)) = (graph.node(node), next_q(graph, node)) else {
-            return Ok(RuleEffect::None);
-        };
         let Some((min, max)) = clip_constant_min_max(graph, weights, node) else {
             return Ok(RuleEffect::None);
         };
-        let Some((lower, upper)) =
-            graph.node(q).and_then(|q| q_constant_lower_upper(graph, weights, q))
+        let Some((lower, upper)) = next_q(graph, node)
+            .and_then(|q| graph.node(q))
+            .and_then(|q| q_constant_lower_upper(graph, weights, q))
         else {
             return Ok(RuleEffect::None);
         };
@@ -103,10 +100,8 @@ impl RewriteRule for ReluQuantFusion {
         &["Relu"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
-        graph
-            .node(node)
-            .is_some_and(|n| is_supported_optype_version_and_domain(n, "Relu", &[6, 13, 14], ""))
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, n: &Node) -> bool {
+        is_supported_optype_version_and_domain(n, "Relu", &[6, 13, 14], "")
             && next_q(graph, node).is_some()
             && graph.can_remove_node(node)
     }
@@ -117,12 +112,11 @@ impl RewriteRule for ReluQuantFusion {
         weights: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        let Some(q) = next_q(graph, node).and_then(|q| graph.node(q)) else {
+        let Some(q) =
+            next_q(graph, node).and_then(|q| graph.node(q)).filter(|q| q.inputs.len() == 3)
+        else {
             return Ok(RuleEffect::None);
         };
-        if q.inputs.len() != 3 {
-            return Ok(RuleEffect::None);
-        }
         let Some(zero_point) = q.inputs[2]
             .and_then(|v| graph.initializer_tensor(v))
             .filter(|_| graph.constant_value(q.inputs[2]).is_some())

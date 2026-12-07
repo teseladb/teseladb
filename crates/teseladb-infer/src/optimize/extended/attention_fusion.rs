@@ -905,7 +905,7 @@ fn fuse_sub_graph(
     }
     let path_v = PathVNodes { reshape, transpose, qkv_matmul, v_transpose, v_reshape };
     let Some(PathV { num_heads, head_size, record_node_idx }) =
-        check_nodes_in_path_v(graph, weights, &path_v, 0, 0, hidden_size)
+        check_nodes_in_path_v(graph, weights, &path_v, 0, hidden_size)
     else {
         return false;
     };

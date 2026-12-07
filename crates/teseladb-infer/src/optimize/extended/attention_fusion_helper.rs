@@ -15,8 +15,7 @@ use super::utils::{
 use crate::model::{AttrValue, Attribute, ValueType, Weight};
 use crate::onnx::CONTRIB_OPSET;
 use crate::optimize::graph_edit::{
-    EdgeEndToMatch, Editor, is_attribute_with_expected_value,
-    is_supported_optype_version_and_domain, weight_f64s,
+    EdgeEndToMatch, Editor, is_attribute_with_expected_value, weight_f64s,
 };
 use crate::tensor::{DataType, Dim, SymbolicShape};
 
@@ -58,9 +57,7 @@ pub(super) const fn step(
 
 /// Whether a node is operator `op` of the standard domain of one of `versions`.
 pub(super) fn is_op(graph: &Editor, node: usize, op: &str, versions: &[i64]) -> bool {
-    graph
-        .node(node)
-        .is_some_and(|n| is_supported_optype_version_and_domain(n, op, versions, DOMAIN))
+    graph.op_node(node, op, versions, DOMAIN).is_some()
 }
 
 /// Whether a node writes no graph output and has `n` edges out.
@@ -738,13 +735,13 @@ pub(super) struct PathVNodes {
 }
 
 /// The original's `CheckNodesInPathV`: the shapes of the reshapes of v and of the output and the permutations of path
-/// v. `num_heads` and `head_size` are those known so far: 0 when unknown, a `head_size` below 0 asks for a reshape
-/// of v whose last size is -1.
+/// v. `head_size` is 0 when unknown, and below 0 asks for a reshape of v whose last size is -1. The original also
+/// takes the number of heads known so far and compares it with the head size when both are above 0; every caller of
+/// it, as here, knows neither, so that check is left out.
 pub(super) fn check_nodes_in_path_v(
     graph: &Editor,
     weights: &[Weight<'_>],
     nodes: &PathVNodes,
-    num_heads: i64,
     head_size: i64,
     hidden_size: i64,
 ) -> Option<PathV> {
@@ -753,10 +750,6 @@ pub(super) fn check_nodes_in_path_v(
         || !swaps_middle_two(graph, transpose)
         || !swaps_middle_two(graph, v_transpose)
     {
-        return None;
-    }
-    // The original compares the head size with the product of the heads and the head size here.
-    if num_heads > 0 && head_size > 0 && head_size != num_heads * head_size {
         return None;
     }
     let v_shape = tensor_from_initializer(graph, weights, input_at(graph, v_reshape, 1))?;
@@ -934,7 +927,7 @@ fn match_gpt_attention(
     }
     let path_v = PathVNodes { reshape, transpose, qkv_matmul, v_transpose, v_reshape };
     let PathV { num_heads, head_size, .. } =
-        check_nodes_in_path_v(graph, weights, &path_v, 0, -1, hidden_size)?;
+        check_nodes_in_path_v(graph, weights, &path_v, -1, hidden_size)?;
     if !edges_out(graph, v_split, 3) {
         return None;
     }

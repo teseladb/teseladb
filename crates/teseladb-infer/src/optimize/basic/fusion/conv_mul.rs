@@ -6,7 +6,7 @@
 
 use super::conv_add::{channel_axis, constant_input, conv_then, set_weight_input};
 use super::float_weight::FloatWeight;
-use crate::model::Weight;
+use crate::model::{Node, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::Editor;
 use crate::optimize::rule::{RewriteRule, RuleEffect};
@@ -27,7 +27,7 @@ impl RewriteRule for ConvMulFusion {
         &["Conv"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, _: &Node) -> bool {
         conv_then(graph, node, "Mul", &MUL_VERSIONS, &[1]).is_some()
     }
 

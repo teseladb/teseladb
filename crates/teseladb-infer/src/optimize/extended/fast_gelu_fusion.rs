@@ -25,7 +25,7 @@ use super::utils::{
 use crate::model::Weight;
 use crate::onnx::CONTRIB_OPSET;
 use crate::optimize::OptimizeError;
-use crate::optimize::graph_edit::{Editor, is_supported_optype_version_and_domain};
+use crate::optimize::graph_edit::Editor;
 use crate::optimize::rule::{GraphTransformer, recurse};
 use crate::tensor::DataType;
 
@@ -60,9 +60,7 @@ fn check_node(graph: &Editor, node: usize, require_single_output: bool) -> bool 
 }
 
 fn is_op(graph: &Editor, node: usize, op: &str, versions: &[i64]) -> bool {
-    graph
-        .node(node)
-        .is_some_and(|n| is_supported_optype_version_and_domain(n, op, versions, DOMAIN))
+    graph.op_node(node, op, versions, DOMAIN).is_some()
 }
 
 /// The index of the other input of a node of exactly two inputs than input `at`, as the original's `OtherInputIndex`.

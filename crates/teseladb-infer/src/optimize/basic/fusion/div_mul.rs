@@ -4,7 +4,7 @@
 //! `DivMulFusion`: `1 / x1 * x2` becomes `x2 / x1`.
 
 use super::STANDARD;
-use crate::model::Weight;
+use crate::model::{Node, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::{Editor, is_supported_optype_version_and_domain, weight_f64s};
 use crate::optimize::rule::{RewriteRule, RuleEffect};
@@ -26,16 +26,18 @@ impl RewriteRule for DivMulFusion {
         &["Div"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, weights: &[Weight<'_>], node: usize) -> bool {
-        let Some(div) = graph.node(node) else { return false };
-        let edges = graph.output_edges(node);
+    fn satisfy_condition(
+        &self,
+        graph: &Editor,
+        weights: &[Weight<'_>],
+        node: usize,
+        div: &Node,
+    ) -> bool {
         if !is_supported_optype_version_and_domain(div, "Div", &VERSIONS, STANDARD)
-            || edges.len() != 1
+            || !graph.single_reader(node).is_some_and(|(_, mul)| {
+                is_supported_optype_version_and_domain(mul, "Mul", &VERSIONS, STANDARD)
+            })
         {
-            return false;
-        }
-        let Some(mul) = graph.node(edges[0].dst) else { return false };
-        if !is_supported_optype_version_and_domain(mul, "Mul", &VERSIONS, STANDARD) {
             return false;
         }
         let Some(tensor) =
@@ -59,12 +61,15 @@ impl RewriteRule for DivMulFusion {
         _: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        let Some(&edge) = graph.output_edges(node).first() else { return Ok(RuleEffect::None) };
-        let Some(mul) = graph.node(edge.dst) else { return Ok(RuleEffect::None) };
-        let other = if mul.inputs[0] == Some(edge.value) { mul.inputs[1] } else { mul.inputs[0] };
-        let Some(other) = other else { return Ok(RuleEffect::None) };
-        graph.replace_node_input(node, 0, other);
-        graph.finalize_node_fusion(node, edge.dst);
-        Ok(RuleEffect::ModifiedRestOfGraph)
+        let read = graph.node(node).and_then(|n| n.outputs.first().copied().flatten());
+        let fused = graph.single_reader(node).and_then(|(mul_index, mul)| {
+            let other = if mul.inputs[0] == read { mul.inputs[1] } else { mul.inputs[0] };
+            Some((mul_index, other?))
+        });
+        Ok(fused.map_or(RuleEffect::None, |(mul, other)| {
+            graph.replace_node_input(node, 0, other);
+            graph.finalize_node_fusion(node, mul);
+            RuleEffect::ModifiedRestOfGraph
+        }))
     }
 }

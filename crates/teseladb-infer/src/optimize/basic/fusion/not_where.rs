@@ -4,7 +4,7 @@
 //! reads the input of the Not as its condition and its two values swapped, and the Not goes.
 
 use super::STANDARD;
-use crate::model::Weight;
+use crate::model::{Node, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::{Editor, is_supported_optype_version_and_domain};
 use crate::optimize::rule::{RewriteRule, RuleEffect};
@@ -33,17 +33,15 @@ impl RewriteRule for NotWhereFusion {
         &["Where"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
-        if !is_where(graph, node) {
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, n: &Node) -> bool {
+        if !is_supported_optype_version_and_domain(n, "Where", &WHERE_VERSIONS, STANDARD) {
             return false;
         }
-        let Some(not) = graph.input_node(node, 0) else { return false };
-        let is_not = graph.node(not).is_some_and(|n| {
+        let Some((not, _)) = graph.input_node_ref(node, 0).filter(|(_, n)| {
             is_supported_optype_version_and_domain(n, "Not", &NOT_VERSIONS, STANDARD)
-        });
-        if !is_not {
+        }) else {
             return false;
-        }
+        };
         let edges = graph.output_edges(not);
         if edges.len() > 1 && !edges.iter().all(|e| is_where(graph, e.dst)) {
             return false;
@@ -57,8 +55,9 @@ impl RewriteRule for NotWhereFusion {
         _: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        let Some(not) = graph.input_node(node, 0) else { return Ok(RuleEffect::None) };
-        let Some(condition) = graph.node(not).and_then(|n| n.inputs[0]) else {
+        let Some((not, condition)) =
+            graph.input_node_ref(node, 0).and_then(|(not, n)| Some((not, n.inputs[0]?)))
+        else {
             return Ok(RuleEffect::None);
         };
         let mut wheres: Vec<usize> = graph.output_edges(not).iter().map(|e| e.dst).collect();

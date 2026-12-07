@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use super::OptimizeError;
-use super::graph_edit::{Editor, is_scalar};
+use super::graph_edit::{Editor, is_scalar, since_version};
 use super::node_unit::{NodeGroup, NodeUnit, NodeUnitType, is_qdq_pair_supported};
 use super::rule::{
     GraphTransformer, RewriteRule, RuleBasedTransformer, RuleEffect, apply_transformer,
@@ -507,7 +507,7 @@ impl RewriteRule for DummyRewriteRule {
         self.targets
     }
 
-    fn satisfy_condition(&self, _: &Editor, _: &[Weight<'_>], _: usize) -> bool {
+    fn satisfy_condition(&self, _: &Editor, _: &[Weight<'_>], _: usize, _: &Node) -> bool {
         true
     }
 
@@ -534,7 +534,7 @@ impl RewriteRule for RemoveIdentity {
         &["Identity"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, _: &Node) -> bool {
         graph.can_remove_node(node)
     }
 
@@ -550,6 +550,69 @@ impl RewriteRule for RemoveIdentity {
             RuleEffect::None
         })
     }
+}
+
+/// Removes every Identity it can but says it changed the rest of the graph, so the rules after it still run.
+struct RemoveIdentityQuietly;
+
+impl RewriteRule for RemoveIdentityQuietly {
+    fn name(&self) -> &str {
+        "RemoveIdentityQuietly"
+    }
+
+    fn target_op_types(&self) -> &[&str] {
+        &["Identity"]
+    }
+
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, _: &Node) -> bool {
+        graph.can_remove_node(node)
+    }
+
+    fn apply(
+        &self,
+        graph: &mut Editor,
+        _: &mut Vec<Weight<'_>>,
+        node: usize,
+    ) -> Result<RuleEffect, OptimizeError> {
+        graph.remove_node_and_merge(node);
+        Ok(RuleEffect::ModifiedRestOfGraph)
+    }
+}
+
+#[test]
+fn editor_finds_nodes_with_their_indices() {
+    let editor = Editor::new(identity_chain().graph);
+    let index_of = |op: &str| {
+        editor.node_indices().into_iter().find(|&i| editor.node(i).is_some_and(|n| n.op_type == op))
+    };
+    let (abs, neg) = (index_of("Abs").expect("abs"), index_of("Neg").expect("neg"));
+    let version = since_version(editor.node(abs).expect("abs")).expect("resolves");
+    assert!(editor.op_node(abs, "Abs", &[version], "").is_some());
+    assert!(editor.op_node(abs, "Abs", &[], "").is_none());
+    assert!(editor.op_node(abs, "Neg", &[version], "").is_none());
+    assert!(editor.op_node(usize::MAX, "Abs", &[version], "").is_none());
+    let (reader, node) = editor.single_reader(abs).expect("one reader");
+    assert_eq!(node.op_type, "Identity");
+    assert_eq!(editor.input_node_ref(reader, 0).map(|(i, _)| i), Some(abs));
+    assert!(editor.single_reader(neg).is_none());
+    assert!(editor.input_node_ref(abs, 0).is_none());
+}
+
+#[test]
+fn rule_after_one_that_removed_the_node_does_not_run() {
+    let b = identity_chain();
+    let later = DummyRewriteRule::new("Later", &["Identity"]);
+    let later_count = Rc::clone(&later.invoked);
+    let mut editor = Editor::new(b.graph);
+    let mut weights = b.weights;
+    let mut transformer = RuleBasedTransformer::new("t");
+    transformer.register(Box::new(RemoveIdentityQuietly));
+    transformer.register(Box::new(later));
+    assert!(transformer.apply_impl(&mut editor, &mut weights, 0).expect("applies"));
+    assert_eq!(later_count.get(), 0);
+    let graph = editor.into_graph();
+    let ops: Vec<&str> = graph.nodes.iter().map(|n| n.op_type.as_str()).collect();
+    assert_eq!(ops, ["Abs", "Neg"]);
 }
 
 fn identity_chain() -> Builder {

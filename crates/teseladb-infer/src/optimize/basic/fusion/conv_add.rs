@@ -6,7 +6,7 @@
 
 use super::STANDARD;
 use super::float_weight::FloatWeight;
-use crate::model::Weight;
+use crate::model::{Node, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::{Editor, is_supported_optype_version_and_domain};
 use crate::optimize::rule::{RewriteRule, RuleEffect};
@@ -106,7 +106,7 @@ impl RewriteRule for ConvAddFusion {
         &["Conv"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, _: &Node) -> bool {
         conv_then(graph, node, "Add", &ELEMENTWISE_VERSIONS, &[1]).is_some()
     }
 

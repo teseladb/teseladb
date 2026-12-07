@@ -4,7 +4,7 @@
 //! minimum, so the Relu goes, and a minimum below zero, or none, becomes zero to do what the Relu did.
 
 use super::STANDARD;
-use crate::model::{AttrValue, Attribute, Weight};
+use crate::model::{AttrValue, Attribute, Node, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::{Editor, is_supported_optype_version_and_domain, weight_f64s};
 use crate::optimize::rule::{RewriteRule, RuleEffect};
@@ -60,18 +60,18 @@ impl RewriteRule for FuseReluClip {
         &["Relu"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
-        let Some(relu) = graph.node(node) else { return false };
-        let edges = graph.output_edges(node);
-        if !is_supported_optype_version_and_domain(relu, "Relu", &RELU_VERSIONS, STANDARD)
-            || edges.len() != 1
-        {
-            return false;
-        }
-        let is_clip = graph.node(edges[0].dst).is_some_and(|n| {
-            is_supported_optype_version_and_domain(n, "Clip", &CLIP_VERSIONS, STANDARD)
-        });
-        is_clip && graph.can_remove_node(node)
+    fn satisfy_condition(
+        &self,
+        graph: &Editor,
+        _: &[Weight<'_>],
+        node: usize,
+        relu: &Node,
+    ) -> bool {
+        is_supported_optype_version_and_domain(relu, "Relu", &RELU_VERSIONS, STANDARD)
+            && graph.single_reader(node).is_some_and(|(_, n)| {
+                is_supported_optype_version_and_domain(n, "Clip", &CLIP_VERSIONS, STANDARD)
+            })
+            && graph.can_remove_node(node)
     }
 
     fn apply(
@@ -80,9 +80,12 @@ impl RewriteRule for FuseReluClip {
         weights: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        let Some(&edge) = graph.output_edges(node).first() else { return Ok(RuleEffect::None) };
-        let clip = edge.dst;
-        let Some(change) = new_min(graph, weights, clip) else { return Ok(RuleEffect::None) };
+        let Some((clip, change)) = graph
+            .single_reader(node)
+            .and_then(|(clip, _)| Some((clip, new_min(graph, weights, clip)?)))
+        else {
+            return Ok(RuleEffect::None);
+        };
         let relu_name = graph.node(node).map(|n| n.name.clone()).unwrap_or_default();
         if !graph.remove_node_and_merge(node) {
             return Ok(RuleEffect::None);

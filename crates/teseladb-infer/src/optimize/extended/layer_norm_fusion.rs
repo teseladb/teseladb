@@ -32,9 +32,7 @@ use super::utils::{
 };
 use crate::model::{AttrValue, Attribute, Node, Weight};
 use crate::optimize::OptimizeError;
-use crate::optimize::graph_edit::{
-    Editor, is_supported_optype_version_and_domain, weight_f64s, weight_i64s,
-};
+use crate::optimize::graph_edit::{Editor, weight_f64s, weight_i64s};
 use crate::optimize::rule::{GraphTransformer, recurse};
 use crate::tensor::{DataType, Dim};
 
@@ -52,9 +50,7 @@ const REDUCE_MEAN_VERSIONS: [i64; 4] = [1, 11, 13, 18];
 const POW_VERSIONS: [i64; 4] = [7, 12, 13, 15];
 
 fn is_op(graph: &Editor, node: usize, op: &str, versions: &[i64]) -> bool {
-    graph
-        .node(node)
-        .is_some_and(|n| is_supported_optype_version_and_domain(n, op, versions, DOMAIN))
+    graph.op_node(node, op, versions, DOMAIN).is_some()
 }
 
 /// Whether the first `first_n` inputs of a node (all of them for `None`) are of the supported types.
@@ -86,8 +82,7 @@ fn check_axes_on_reduce_mean(axes: &mut Vec<i64>, rank: Option<i64>) -> bool {
 }
 
 /// The axes of a `ReduceMean`: its attribute, or its constant second input.
-fn reduce_mean_axes(graph: &Editor, weights: &[Weight<'_>], node: usize) -> Vec<i64> {
-    let Some(n) = graph.node(node) else { return Vec::new() };
+fn reduce_mean_axes(graph: &Editor, weights: &[Weight<'_>], n: &Node) -> Vec<i64> {
     if let Some(a) = n.attribute("axes") {
         return match &a.value {
             AttrValue::Ints(v) => v.clone(),
@@ -212,8 +207,8 @@ fn match_layer_norm(
     reduce_mean: usize,
 ) -> Option<LayerNormMatch> {
     let edges = output_edges_count(graph, reduce_mean);
-    if !is_op(graph, reduce_mean, "ReduceMean", &REDUCE_MEAN_VERSIONS)
-        || (edges != 1 && edges != 2)
+    let mean_node = graph.op_node(reduce_mean, "ReduceMean", &REDUCE_MEAN_VERSIONS, DOMAIN)?;
+    if (edges != 1 && edges != 2)
         || graph.node_produces_graph_output(reduce_mean)
         || !is_supported_data_type(graph, reduce_mean, Some(1))
     {
@@ -297,8 +292,8 @@ fn match_layer_norm(
     }
     nodes.push(add2);
     let reduce_mean2 = first_parent_by_type(graph, add2, "ReduceMean")?;
-    if !is_op(graph, reduce_mean2, "ReduceMean", &REDUCE_MEAN_VERSIONS)
-        || !graph.check_output_edges(reduce_mean2, 1)
+    let mean2_node = graph.op_node(reduce_mean2, "ReduceMean", &REDUCE_MEAN_VERSIONS, DOMAIN)?;
+    if !graph.check_output_edges(reduce_mean2, 1)
         || !is_supported_data_type(graph, reduce_mean2, Some(1))
     {
         return None;
@@ -350,8 +345,8 @@ fn match_layer_norm(
         return None;
     }
     nodes.push(last_add);
-    let mut axes = reduce_mean_axes(graph, weights, reduce_mean);
-    let mut axes2 = reduce_mean_axes(graph, weights, reduce_mean2);
+    let mut axes = reduce_mean_axes(graph, weights, mean_node);
+    let mut axes2 = reduce_mean_axes(graph, weights, mean2_node);
     if axes.is_empty() || axes2.is_empty() {
         return None;
     }
@@ -502,8 +497,8 @@ fn match_simplified(
     }
     let mut nodes = vec![pow];
     let reduce_mean = first_child_by_type(graph, pow, "ReduceMean")?;
-    if !is_op(graph, reduce_mean, "ReduceMean", &REDUCE_MEAN_VERSIONS)
-        || !graph.check_output_edges(reduce_mean, 1)
+    let mean_node = graph.op_node(reduce_mean, "ReduceMean", &REDUCE_MEAN_VERSIONS, DOMAIN)?;
+    if !graph.check_output_edges(reduce_mean, 1)
         || !is_supported_data_type(graph, reduce_mean, Some(1))
     {
         return None;
@@ -568,7 +563,7 @@ fn match_simplified(
         return None;
     }
     nodes.push(mul);
-    let mut axes = reduce_mean_axes(graph, weights, reduce_mean);
+    let mut axes = reduce_mean_axes(graph, weights, mean_node);
     if axes.is_empty()
         || !check_axes_on_reduce_mean(&mut axes, rank_of(graph, input_at(graph, reduce_mean, 0)))
     {

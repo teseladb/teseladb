@@ -77,19 +77,20 @@ impl RewriteRule for GemmSumFusion {
         &["Gemm"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
-        let Some(gemm) = graph.node(node) else { return false };
+    fn satisfy_condition(
+        &self,
+        graph: &Editor,
+        _: &[Weight<'_>],
+        node: usize,
+        gemm: &Node,
+    ) -> bool {
         if !is_supported_optype_version_and_domain(gemm, "Gemm", &GEMM_VERSIONS, STANDARD)
             || graph.node_produces_graph_output(node)
             || gemm.inputs.len() != 2
         {
             return false;
         }
-        let edges = graph.output_edges(node);
-        if edges.len() != 1 {
-            return false;
-        }
-        let Some(sum) = graph.node(edges[0].dst) else { return false };
+        let Some((_, sum)) = graph.single_reader(node) else { return false };
         if !is_supported_optype_version_and_domain(sum, "Sum", &SUM_VERSIONS, STANDARD)
             || sum.inputs.len() != 2
         {
@@ -109,30 +110,32 @@ impl RewriteRule for GemmSumFusion {
         _: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        let Some(&edge) = graph.output_edges(node).first() else { return Ok(RuleEffect::None) };
-        let (Some(gemm), Some(sum)) = (graph.node(node), graph.node(edge.dst)) else {
-            return Ok(RuleEffect::None);
-        };
-        let output = gemm.outputs.first().copied().flatten();
-        let other = if sum.inputs[0] == output { sum.inputs[1] } else { sum.inputs[0] };
-        let mut inputs = gemm.inputs.clone();
-        inputs.push(other);
-        let attributes = gemm_attributes(
-            int_attribute(gemm, "transA") != 0,
-            int_attribute(gemm, "transB") != 0,
-            float_attribute(gemm, "alpha"),
-            1.0,
-        );
-        let fused = Node {
-            name: graph.generate_node_name(&format!("{}/GemmSumFusion/", gemm.name)),
-            inputs,
-            outputs: sum.outputs.clone(),
-            attributes,
-            ..gemm.clone()
-        };
-        graph.remove_node(node);
-        graph.remove_node(edge.dst);
-        graph.add_node(fused);
-        Ok(RuleEffect::RemovedCurrentNode)
+        let fused =
+            graph.node(node).zip(graph.single_reader(node)).map(|(gemm, (sum_index, sum))| {
+                let output = gemm.outputs.first().copied().flatten();
+                let other = if sum.inputs[0] == output { sum.inputs[1] } else { sum.inputs[0] };
+                let mut inputs = gemm.inputs.clone();
+                inputs.push(other);
+                let attributes = gemm_attributes(
+                    int_attribute(gemm, "transA") != 0,
+                    int_attribute(gemm, "transB") != 0,
+                    float_attribute(gemm, "alpha"),
+                    1.0,
+                );
+                let fused = Node {
+                    name: graph.generate_node_name(&format!("{}/GemmSumFusion/", gemm.name)),
+                    inputs,
+                    outputs: sum.outputs.clone(),
+                    attributes,
+                    ..gemm.clone()
+                };
+                (sum_index, fused)
+            });
+        Ok(fused.map_or(RuleEffect::None, |(sum, fused)| {
+            graph.remove_node(node);
+            graph.remove_node(sum);
+            graph.add_node(fused);
+            RuleEffect::RemovedCurrentNode
+        }))
     }
 }

@@ -132,11 +132,14 @@ impl RewriteRule for PadFusion {
         &["Pad"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, weights: &[Weight<'_>], node: usize) -> bool {
-        let Some(pad) = graph.node(node) else { return false };
-        let edges = graph.output_edges(node);
+    fn satisfy_condition(
+        &self,
+        graph: &Editor,
+        weights: &[Weight<'_>],
+        node: usize,
+        pad: &Node,
+    ) -> bool {
         if !is_supported_optype_version_and_domain(pad, "Pad", &PAD_VERSIONS, STANDARD)
-            || edges.len() != 1
             || pad.inputs.len() > 3
             || graph.node_produces_graph_output(node)
         {
@@ -159,8 +162,7 @@ impl RewriteRule for PadFusion {
         } else if pad.attribute("value").and_then(Attribute::as_float).is_some_and(|v| v != 0.0) {
             return false;
         }
-        let child_index = edges[0].dst;
-        let Some(child) = graph.node(child_index) else { return false };
+        let Some((child_index, child)) = graph.single_reader(node) else { return false };
         if is_supported_optype_version_and_domain(child, "Cast", &CAST_VERSIONS, STANDARD) {
             let cast_edges = graph.output_edges(child_index);
             if cast_edges.len() != 1 || graph.node_produces_graph_output(child_index) {
@@ -177,14 +179,14 @@ impl RewriteRule for PadFusion {
         weights: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        let Some(pad) = graph.node(node) else { return Ok(RuleEffect::None) };
-        let pads = if reads_pads_as_inputs(pad) {
-            constant(graph, weights, pad.inputs.get(1).copied().flatten()).and_then(weight_i64s)
-        } else {
-            ints(pad, "pads")
-        };
-        let Some(pads) = pads.filter(|p| spatial_pads(p)) else { return Ok(RuleEffect::None) };
-        let Some(input) = pad.inputs.first().copied().flatten() else {
+        let Some((pads, input)) = graph.node(node).and_then(|pad| {
+            let pads = if reads_pads_as_inputs(pad) {
+                constant(graph, weights, pad.inputs.get(1).copied().flatten()).and_then(weight_i64s)
+            } else {
+                ints(pad, "pads")
+            };
+            Some((pads.filter(|p| spatial_pads(p))?, pad.inputs.first().copied().flatten()?))
+        }) else {
             return Ok(RuleEffect::None);
         };
         let Some(child) = graph.output_edges(node).first().map(|e| e.dst) else {

@@ -7,7 +7,7 @@
 
 use super::conv_add::{constant_input, conv_then, set_weight_input};
 use super::float_weight::FloatWeight;
-use crate::model::{AttrValue, Weight};
+use crate::model::{AttrValue, Node, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::Editor;
 use crate::optimize::rule::{RewriteRule, RuleEffect};
@@ -52,7 +52,7 @@ impl RewriteRule for ConvBNFusion {
         &["Conv"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, _: &Node) -> bool {
         let Some(bn) = conv_then(graph, node, "BatchNormalization", &BN_VERSIONS, &[1, 2, 3, 4])
         else {
             return false;

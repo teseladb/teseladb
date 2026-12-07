@@ -424,6 +424,27 @@ impl Editor {
         self.input_edges(index).iter().find(|e| e.dst_input == input).map(|e| e.src)
     }
 
+    /// Node `index` when it is operator `op` of `domain` with a schema of one of `versions`.
+    #[must_use]
+    pub fn op_node(&self, index: usize, op: &str, versions: &[i64], domain: &str) -> Option<&Node> {
+        self.node(index).filter(|n| is_supported_optype_version_and_domain(n, op, versions, domain))
+    }
+
+    /// The node that writes input `input` of a node, with its index, if one does.
+    #[must_use]
+    pub fn input_node_ref(&self, index: usize, input: usize) -> Option<(usize, &Node)> {
+        let src = self.input_node(index, input)?;
+        self.node(src).map(|n| (src, n))
+    }
+
+    /// The node that alone reads a node, with its index, when exactly one edge leaves the node.
+    #[must_use]
+    pub fn single_reader(&self, index: usize) -> Option<(usize, &Node)> {
+        let edges = self.output_edges(index);
+        let [edge] = edges.as_slice() else { return None };
+        self.node(edge.dst).map(|n| (edge.dst, n))
+    }
+
     /// Whether a value is an input of the graph.
     #[must_use]
     pub fn is_graph_input(&self, value: u32) -> bool {

@@ -17,7 +17,7 @@
 //! The rewrite rules that remove a node that changes nothing (026 FR-126), from the original's identity, slice,
 //! dropout, expand, cast, cast chain, pre-shape and no-op eliminations.
 
-use crate::model::Weight;
+use crate::model::{Node, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::{
     Editor, input_index, is_attribute_with_expected_value, is_supported_optype_version_and_domain,
@@ -53,8 +53,9 @@ macro_rules! removing_rule {
                 graph: &Editor,
                 weights: &[Weight<'_>],
                 node: usize,
+                n: &Node,
             ) -> bool {
-                $condition(graph, weights, node)
+                $condition(graph, weights, node, n)
             }
 
             fn apply(
@@ -83,11 +84,10 @@ impl RewriteRule for EliminateIdentity {
         &["Identity"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, n: &Node) -> bool {
         if graph.can_remove_node(node) {
             return true;
         }
-        let Some(n) = graph.node(node) else { return false };
         if !graph.output_edges(node).is_empty()
             || n.outputs.len() != 1
             || !graph.node_produces_graph_output(node)
@@ -142,8 +142,7 @@ impl RewriteRule for EliminateIdentity {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EliminateSlice;
 
-fn slice_condition(graph: &Editor, weights: &[Weight<'_>], node: usize) -> bool {
-    let Some(n) = graph.node(node) else { return false };
+fn slice_condition(graph: &Editor, weights: &[Weight<'_>], node: usize, n: &Node) -> bool {
     if !is_supported_optype_version_and_domain(n, "Slice", &[1, 10, 11, 13], STANDARD)
         || !graph.can_remove_node(node)
     {
@@ -190,10 +189,9 @@ removing_rule!(EliminateSlice, "EliminateSlice", &["Slice"], slice_condition);
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EliminateDropout;
 
-fn dropout_condition(graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
-    graph.node(node).is_some_and(|n| {
-        is_supported_optype_version_and_domain(n, "Dropout", &[1, 6, 7, 10, 12, 13, 22], STANDARD)
-    }) && graph.can_remove_node(node)
+fn dropout_condition(graph: &Editor, _: &[Weight<'_>], node: usize, n: &Node) -> bool {
+    is_supported_optype_version_and_domain(n, "Dropout", &[1, 6, 7, 10, 12, 13, 22], STANDARD)
+        && graph.can_remove_node(node)
         && !graph.is_output_used(node, 1)
 }
 
@@ -203,11 +201,10 @@ removing_rule!(EliminateDropout, "EliminateDropout", &["Dropout"], dropout_condi
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExpandElimination;
 
-fn expand_condition(graph: &Editor, weights: &[Weight<'_>], node: usize) -> bool {
+fn expand_condition(graph: &Editor, weights: &[Weight<'_>], node: usize, n: &Node) -> bool {
     if !graph.can_remove_node(node) {
         return false;
     }
-    let Some(n) = graph.node(node) else { return false };
     let input = n.inputs.first().copied().flatten().and_then(|v| graph.value(v));
     let Some(shape) = input.and_then(|v| v.ty.as_ref()).and_then(|t| t.shape.as_ref()) else {
         return false;
@@ -236,11 +233,10 @@ removing_rule!(ExpandElimination, "ExpandElimination", &["Expand"], expand_condi
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CastElimination;
 
-fn cast_condition(graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
+fn cast_condition(graph: &Editor, _: &[Weight<'_>], node: usize, n: &Node) -> bool {
     if !graph.can_remove_node(node) {
         return false;
     }
-    let Some(n) = graph.node(node) else { return false };
     let input = n.inputs.first().copied().flatten().and_then(|v| graph.value(v));
     let Some(ty) = input.and_then(|v| v.ty.as_ref()) else { return false };
     is_attribute_with_expected_value(n, "to", i64::from(ty.dtype.format_code()))
@@ -261,7 +257,7 @@ impl RewriteRule for CastChainElimination {
         &["Cast"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, _: &Node) -> bool {
         if !graph.can_remove_node(node) {
             return false;
         }
@@ -304,13 +300,11 @@ impl RewriteRule for PreShapeNodeElimination {
         &["Cast"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, n: &Node) -> bool {
         if !graph.can_remove_node(node) {
             return false;
         }
-        let Some(Some(output)) = graph.node(node).and_then(|n| n.outputs.first().copied()) else {
-            return false;
-        };
+        let Some(&Some(output)) = n.outputs.first() else { return false };
         let consumers = graph.consumers(output);
         !consumers.is_empty()
             && consumers.iter().all(|&c| {
@@ -347,8 +341,7 @@ impl RewriteRule for PreShapeNodeElimination {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopElimination;
 
-fn noop_condition(graph: &Editor, weights: &[Weight<'_>], node: usize) -> bool {
-    let Some(n) = graph.node(node) else { return false };
+fn noop_condition(graph: &Editor, weights: &[Weight<'_>], node: usize, n: &Node) -> bool {
     let input = |i: usize| n.inputs.get(i).copied().flatten();
     let constant = |i: usize| graph.constant_value(input(i));
     let (c0, c1) = (constant(0), constant(1));
