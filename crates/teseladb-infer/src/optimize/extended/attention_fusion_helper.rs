@@ -137,7 +137,6 @@ pub(super) fn match_gemm_subgraph(
         step(0, 0, "Slice", SLICE),
         step(0, 0, "Shape", SHAPE),
     ];
-    let path = graph.find_path(node_after_gemm_reshape, true, &parent_path)?;
     let [
         reshape_after_gemm,
         gemm,
@@ -147,10 +146,7 @@ pub(super) fn match_gemm_subgraph(
         squeeze,
         slice,
         shape_before_slice,
-    ] = path[..]
-    else {
-        return None;
-    };
+    ] = graph.find_path_of(node_after_gemm_reshape, true, &parent_path)?;
     if !graph.node(shape_before_slice).is_some_and(is_full_shape_node) {
         return None;
     }
@@ -338,10 +334,8 @@ pub(super) fn match_unidir_mask_subgraph(
         step(0, 0, "Slice", SLICE_10),
         step(0, 0, "Shape", SHAPE),
     ];
-    let p = graph.find_path(where_node, true, &path1)?;
-    let [cast, last_slice, mask_slice, unsqueeze1, sub, squeeze1, slice1, shape1] = p[..] else {
-        return None;
-    };
+    let [cast, last_slice, mask_slice, unsqueeze1, sub, squeeze1, slice1, shape1] =
+        graph.find_path_of(where_node, true, &path1)?;
     let shared = |a: usize, b: usize| if use_shared_node { a } else { b };
     let ones = [where_node, cast, last_slice, mask_slice, unsqueeze1, sub, slice1];
     if !ones.iter().all(|&n| edges_out(graph, n, 1))
@@ -542,8 +536,8 @@ pub(super) fn match_input_mask_subgraph_distil_bert(
         step(0, 0, "Reshape", &[1, 5, 13]),
         step(0, 0, "Equal", &[1, 7, 11, 13]),
     ];
-    let p = graph.find_path(qkv_matmul, true, &mask_path)?;
-    let [softmax, where_node, expand, reshape, equal] = p[..] else { return None };
+    let [softmax, where_node, expand, reshape, equal] =
+        graph.find_path_of(qkv_matmul, true, &mask_path)?;
     if ![softmax, where_node, expand, reshape, equal].iter().all(|&n| edges_out(graph, n, 1))
         || !graph.node(softmax).is_some_and(|n| is_attribute_with_expected_value(n, "axis", 3))
         || !is_initializer_with_expected_value(

@@ -697,28 +697,55 @@ impl Editor {
         let mut current = index;
         let mut path = Vec::with_capacity(edges_to_match.len());
         for step in edges_to_match {
-            let edges =
-                if is_input_edge { self.input_edges(current) } else { self.output_edges(current) };
-            let mut found = None;
-            for e in edges {
-                let other = if is_input_edge { e.src } else { e.dst };
-                let node = self.node(other)?;
-                if e.src_output == step.src_arg_index
-                    && e.dst_input == step.dst_arg_index
-                    && node.op_type == step.op_type
-                    && matches_op_since_version(node, step.versions)
-                    && matches_op_set_domain(node, step.domain)
-                {
-                    if found.is_some() {
-                        return None;
-                    }
-                    found = Some(other);
-                }
-            }
-            current = found?;
+            current = self.find_step(current, is_input_edge, step)?;
             path.push(current);
         }
         Some(path)
+    }
+
+    /// [`Self::find_path`] of a path of a known length, as an array of its nodes.
+    #[must_use]
+    pub fn find_path_of<const N: usize>(
+        &self,
+        index: usize,
+        is_input_edge: bool,
+        edges_to_match: &[EdgeEndToMatch; N],
+    ) -> Option<[usize; N]> {
+        let mut current = index;
+        let mut path = [0; N];
+        for (slot, step) in path.iter_mut().zip(edges_to_match) {
+            current = self.find_step(current, is_input_edge, step)?;
+            *slot = current;
+        }
+        Some(path)
+    }
+
+    /// The one node a step of [`Self::find_path`] reaches from `current`.
+    fn find_step(
+        &self,
+        current: usize,
+        is_input_edge: bool,
+        step: &EdgeEndToMatch,
+    ) -> Option<usize> {
+        let edges =
+            if is_input_edge { self.input_edges(current) } else { self.output_edges(current) };
+        let mut found = None;
+        for e in edges {
+            let other = if is_input_edge { e.src } else { e.dst };
+            let node = self.node(other)?;
+            if e.src_output == step.src_arg_index
+                && e.dst_input == step.dst_arg_index
+                && node.op_type == step.op_type
+                && matches_op_since_version(node, step.versions)
+                && matches_op_set_domain(node, step.domain)
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(other);
+            }
+        }
+        found
     }
 
     /// The order the nodes run in: each after the nodes that write what it reads, the first added first otherwise.
