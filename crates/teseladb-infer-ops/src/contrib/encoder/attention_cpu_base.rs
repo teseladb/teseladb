@@ -664,6 +664,9 @@ fn attention_probs_with_beams(
     for_each_chunk_split(parallel, (probs, None), t, &cost, &|i, row, _| {
         let (batch_index, head_index) = (i / n, i % n);
         let beam_batch_index = batch_index / a.beam_width;
+        // The bias is read by sequence (`beam_batch_index`), not by row, as the original's
+        // `attn_bias_base_offset` (`bert/attention_cpu_base.h:628-632`): a bias of one row per sequence and beam
+        // `(B·W, N, 1, T)` is read at row `r / W` here and at row `r` by the plain attention.
         let bias_base = ((if a.broadcast_attn_bias_dim_0 { 0 } else { beam_batch_index * n })
             + (if a.broadcast_attn_bias_dim_1 { 0 } else { head_index }))
             * t;
