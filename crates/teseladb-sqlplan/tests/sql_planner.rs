@@ -466,6 +466,17 @@ fn clauses_written_twice_or_unknown_inside_a_call_are_refused_by_their_name() {
             "cannot be used together",
         ),
         ("SELECT f(id ORDER BY id ORDER BY total) FROM orders", "Duplicated ORDER BY"),
+        ("SELECT f(id IGNORE NULLS) IGNORE NULLS FROM orders", "Duplicated null treatment"),
+        (
+            "SELECT f(id) WITHIN GROUP (ORDER BY id, total) FROM orders",
+            "Only a single ordering expression",
+        ),
+        (
+            "SELECT f(id) WITHIN GROUP (ORDER BY id) OVER () FROM orders",
+            "OVER and WITHIN GROUP clause cannot be used together",
+        ),
+        // A name of several parts is looked up whole.
+        ("SELECT s.f(id) FROM orders", "Invalid function 's.f'"),
     ] {
         if Parser::parse_sql(&Dialect, sql).is_err() {
             continue;

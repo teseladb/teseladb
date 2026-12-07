@@ -751,6 +751,11 @@ fn check_equality(current: &[ScalarValue], target: &[ScalarValue]) -> Result<boo
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+#[path = "window_state_tests.rs"]
+mod frame_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 
