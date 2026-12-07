@@ -410,3 +410,103 @@ fn reshape_fusion_global_average_pool_passthrough() {
     assert_eq!(ops(&g), [0, 0, 0, 0, 1]);
     assert_eq!(count(&g, "GlobalAveragePool"), 1);
 }
+
+/// A GlobalAveragePool of another input than the one the Shape reads, of other dimensions: no fusion.
+#[test]
+fn reshape_fusion_global_average_pool_of_another_input() {
+    let mut b = Builder::named("pool_other");
+    b.input("input", ty(DataType::F32, &[2, 1280, 7, 7]));
+    b.input("other", ty(DataType::F32, &[4, 5, 7, 7]));
+    b.node_in("", 14, "pool", "GlobalAveragePool", &["input"], &["pool_out"]);
+    let (mut g, mut w) = shape_of_other(b, "other", "pool_out", &[("minus_one", -1)]);
+    run(&mut g, &mut w);
+    assert_eq!(ops(&g), [1, 1, 1, 1, 1]);
+}
+
+/// The pieces of the DistilBert pattern: `x -> Identity -> v`, a Shape of `v` (of no known shape) whose dimension 0
+/// goes to the Concat, and `Reshape(Add(MatMul(matmul_input, w), bias), concat)`.
+struct Linear {
+    matmul_input: &'static str,
+    w_dims: &'static [usize],
+    bias: Option<&'static [usize]>,
+    reshape_reads_add: bool,
+}
+
+const LINEAR: Linear =
+    Linear { matmul_input: "v", w_dims: &[4, 4], bias: Some(&[4]), reshape_reads_add: true };
+
+fn linear_case(c: &Linear) -> (Graph, Vec<Weight<'static>>) {
+    const OPSET: i64 = 14;
+    let mut b = Builder::named("linear");
+    b.input("x", ty(DataType::F32, &[2, 3, 4]));
+    b.node_in("", OPSET, "before", "Identity", &["x"], &["v"]);
+    b.node_in("", OPSET, "other", "Identity", &["x"], &["v2"]);
+    let w_count: usize = c.w_dims.iter().product();
+    b.f32_weight("w", c.w_dims, &vec![0.5; w_count]);
+    match c.bias {
+        Some(dims) => {
+            let n: usize = dims.iter().product();
+            b.f32_weight("bias", dims, &vec![0.25; n]);
+        }
+        None => {
+            b.input("bias", ty(DataType::F32, &[4]));
+        }
+    }
+    b.node_in("", OPSET, "matmul", "MatMul", &[c.matmul_input, "w"], &["mm"]);
+    b.node_in("", OPSET, "add", "Add", &["mm", "bias"], &["a"]);
+    let (g0, w0) = shape_of_other(
+        b,
+        "v",
+        if c.reshape_reads_add { "a" } else { "mm" },
+        &[("minus_one", -1), ("four", 4)],
+    );
+    // The Shape's input has no known shape: only the pattern says which dimension it takes.
+    let mut g = g0;
+    let v = g.value_id("v").expect("v");
+    g.values[v as usize].ty = None;
+    (g, w0)
+}
+
+#[test]
+fn reshape_fusion_distil_bert_linear_subgraph() {
+    let (mut g, mut w) = linear_case(&LINEAR);
+    run(&mut g, &mut w);
+    assert_eq!(ops(&g), [0, 0, 0, 0, 1]);
+    assert_eq!(reshape_shape(&g, &w), Some(vec![0, -1, 4]));
+    // A MatMul of a graph input is taken as the original takes it.
+    let (mut g, mut w) = linear_case(&Linear { matmul_input: "x", ..LINEAR });
+    run(&mut g, &mut w);
+    assert_eq!(ops(&g), [0, 0, 0, 0, 1]);
+}
+
+/// The built graphs of the linear pattern and of the opset case through the mutations of
+/// [`crate::optimize::mutation_tests`].
+#[test]
+fn reshape_fusion_built_graphs_refuse_or_keep_valid_every_malformed_graph() {
+    use crate::optimize::mutation_tests::{check_mutations, fewer_nodes};
+    let fuse = |g: &mut Graph, w: &mut Vec<Weight<'static>>| {
+        // A copy the fusion refuses with an error is refused as well.
+        let _refused = apply_transformers(&[&ReshapeFusion], g, w, STEPS);
+    };
+    let builds: [&dyn Fn() -> (Graph, Vec<Weight<'static>>); 2] =
+        [&|| linear_case(&LINEAR), &|| opset_case(14, None)];
+    for build in builds {
+        let outcome = check_mutations(build, &fuse, &fewer_nodes, true);
+        assert!(outcome.refused > 0, "{outcome:?}");
+    }
+}
+
+#[test]
+fn reshape_fusion_distil_bert_linear_subgraph_refusals() {
+    for c in [
+        Linear { matmul_input: "v2", ..LINEAR },
+        Linear { reshape_reads_add: false, ..LINEAR },
+        Linear { bias: None, ..LINEAR },
+        Linear { bias: Some(&[1, 4]), ..LINEAR },
+        Linear { w_dims: &[4, 1], ..LINEAR },
+    ] {
+        let (mut g, mut w) = linear_case(&c);
+        run(&mut g, &mut w);
+        assert_eq!(ops(&g), [1, 1, 1, 1, 1], "{}", c.matmul_input);
+    }
+}

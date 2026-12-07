@@ -10,7 +10,7 @@
 //! Squeeze and Unsqueeze nodes after it when the output shape of the last one is known.
 
 use super::STANDARD;
-use super::utils::{compare_shape, dims, is_shape_known_on_all_dims, known_size, same_dim};
+use super::utils::{compare_shape, dims, known_size, same_dim};
 use crate::model::{Initializer, Node, ValueType, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::extended::utils::{
@@ -74,29 +74,26 @@ fn is_one_element_input(graph: &Editor, node: usize, index: usize) -> bool {
 }
 
 /// The DistilBert pattern of the original's `Match_Linear_Subgraph_1`: the Reshape after `concat` reads
-/// `root -> MatMul(hidden x hidden) -> Add(hidden)`.
+/// `root -> MatMul(hidden x hidden) -> Add(hidden)`. The caller has checked that the Concat has one edge out, to the
+/// Reshape whose shape it computes.
 fn match_linear_subgraph_1(graph: &Editor, concat: usize, root: usize) -> bool {
-    if !graph.check_output_edges(concat, 1) {
-        return false;
-    }
-    let Some(reshape) = graph.output_edges(concat).first().map(|e| e.dst) else { return false };
-    if graph.node(reshape).is_none_or(|n| n.op_type != "Reshape") {
-        return false;
-    }
+    graph.output_edges(concat).first().is_some_and(|e| reads_linear_subgraph(graph, e.dst, root))
+}
+
+/// Whether `reshape` reads `root -> MatMul(hidden x hidden) -> Add(hidden)`.
+fn reads_linear_subgraph(graph: &Editor, reshape: usize, root: usize) -> bool {
     let path = [step(0, "Add", BINARY_VERSIONS), step(0, "MatMul", &[1, 9, 13])];
     let Some(found) = graph.find_path(reshape, true, &path) else { return false };
     let (add, matmul) = (found[0], found[1]);
     if graph.input_node(matmul, 0).is_some_and(|p| p != root) {
         return false;
     }
-    let Some(add_b) = input(graph, add, 1) else { return false };
-    if !is_initializer(graph, Some(add_b)) || !is_shape_known_on_all_dims(graph, Some(add_b), 1) {
+    let add_b = input(graph, add, 1);
+    if !is_initializer(graph, add_b) {
         return false;
     }
-    let Some(Dim::Value(hidden)) = dims(graph, Some(add_b)).and_then(|d| d.first()) else {
-        return false;
-    };
-    let hidden = i64::try_from(*hidden).unwrap_or(-1);
+    let Some(&[Dim::Value(hidden)]) = dims(graph, add_b) else { return false };
+    let hidden = i64::try_from(hidden).unwrap_or(-1);
     validate_shape(graph, input(graph, matmul, 1), &[hidden, hidden])
 }
 
@@ -117,8 +114,7 @@ fn match_shape(
     let pool = root.and_then(|r| graph.producer(r)).and_then(|(p, _)| graph.node(p));
     if let Some(pool) = pool
         && pool.op_type == "GlobalAveragePool"
-        && pool.inputs.first().copied().flatten().is_some()
-        && pool.inputs.first().copied().flatten() == shape_input
+        && pool.inputs.first().copied().flatten().is_some_and(|v| Some(v) == shape_input)
         && gather_index == 0
     {
         return true;
