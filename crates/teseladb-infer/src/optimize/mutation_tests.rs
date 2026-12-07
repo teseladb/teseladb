@@ -231,13 +231,38 @@ pub(crate) struct Outcome {
     pub(crate) refused: usize,
 }
 
+std::thread_local! {
+    /// Whether this thread is already running the copies of a graph: a test helper that sweeps, called on a copy, does
+    /// not sweep the copy again.
+    static SWEEPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the thread as sweeping until it drops.
+struct SweepGuard(bool);
+
+impl SweepGuard {
+    fn enter() -> Self {
+        Self(SWEEPING.with(|s| s.replace(true)))
+    }
+}
+
+impl Drop for SweepGuard {
+    fn drop(&mut self) {
+        SWEEPING.with(|s| s.set(self.0));
+    }
+}
+
 /// Runs `optimize` on every mutation of a graph, which it may change in part or not at all: each copy still passes the
-/// graph's checks after it. Returns how many copies it changed.
+/// graph's checks after it. Returns how many copies it changed; none when called on a copy of another sweep.
 pub(crate) fn sweep_mutations<'a>(
     g0: &Graph,
     w0: &[Weight<'a>],
     optimize: &dyn Fn(&mut Graph, &mut Vec<Weight<'a>>),
 ) -> usize {
+    let guard = SweepGuard::enter();
+    if guard.0 {
+        return 0;
+    }
     let mut changed = 0;
     for m in mutations(g0) {
         let Some((mut g, mut w)) = apply(g0, w0, m) else { continue };
@@ -259,6 +284,7 @@ pub(crate) fn check_mutations(
     fused: &dyn Fn(&Graph) -> usize,
     strict: bool,
 ) -> Outcome {
+    let _guard = SweepGuard::enter();
     let (g0, w0) = build();
     let (mut g, mut w) = (g0.clone(), w0.clone());
     fuse(&mut g, &mut w);

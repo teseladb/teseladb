@@ -185,11 +185,17 @@ fn count(graph: &Graph, key: &str) -> usize {
 }
 
 /// Runs the transformers of each level in turn, as the original's manager applies its levels, and checks the graph.
+/// Every one-change copy of the graph runs them first and must still pass the graph's checks (FR-126, T374).
 fn run_levels(
     graph: &mut Graph,
     weights: &mut Vec<Weight<'_>>,
     levels: &[&[&dyn GraphTransformer]],
 ) {
+    crate::optimize::mutation_tests::sweep_mutations(graph, weights, &|g, w| {
+        for transformers in levels {
+            apply_transformers(transformers, g, w, STEPS).expect("the transformers apply");
+        }
+    });
     for transformers in levels {
         apply_transformers(transformers, graph, weights, STEPS).expect("the transformers apply");
     }
