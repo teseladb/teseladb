@@ -93,6 +93,9 @@ pub(crate) enum ConvPath {
 thread_local! {
     /// The routine of the last run on this thread, for the tests.
     pub(crate) static LAST_PATH: std::cell::Cell<Option<ConvPath>> = const { std::cell::Cell::new(None) };
+    /// Whether the last symmetric convolution on this thread read its input directly, for the tests.
+    pub(crate) static LAST_SYMMETRIC_DIRECT: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The constants of the graph the original reads when it packs the filters (`TryConvSymPrepack`).

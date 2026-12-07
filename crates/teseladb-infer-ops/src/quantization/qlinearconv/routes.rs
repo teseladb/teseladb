@@ -36,6 +36,8 @@ impl QLinearConv {
             .ok_or_else(|| invalid("QLinearConv : no symmetric convolution on this CPU"))?;
         let depthwise = path == ConvPath::SymmetricDepthwise;
         let direct = !depthwise && im.kernel_size == 1 && self.has_strides_one_and_no_padding();
+        #[cfg(test)]
+        super::LAST_SYMMETRIC_DIRECT.with(|d| d.set(Some(direct)));
         let input_len = im.channels * im.input_pixels;
         let columns = g.columns();
         let mut data = vec![params.x_zero_point; input_len + im.channels];
