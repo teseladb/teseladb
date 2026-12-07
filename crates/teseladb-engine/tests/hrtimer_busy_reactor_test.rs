@@ -1,4 +1,3 @@
-#![cfg(target_os = "linux")]
 //! A reactor that never sleeps keeps firing its high resolution timers on every backend.
 //!
 //! A poller that is never passive and never has work (like the native stack's transmit
@@ -16,6 +15,7 @@
 //! finish in time counts as a hang. A program with its own `main` (`harness = false`): one
 //! engine per process, so each backend runs this program again with `HRTIMER_BUSY_REACTOR_BACKEND`
 //! naming it.
+#![cfg(target_os = "linux")]
 
 use std::pin::pin;
 use std::process::Command;

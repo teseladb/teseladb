@@ -1,7 +1,7 @@
-#![cfg(target_os = "linux")]
 //! A percent escape is `%` followed by two hexadecimal digits (RFC 3986, section 2.1).
 //! Decoding input with a `%` followed by anything else fails, as input cut short after a
 //! `%` does, instead of producing a byte computed from the non-hex characters.
+#![cfg(target_os = "linux")]
 
 use teseladb::engine::core::sstring::Sstring;
 use teseladb::engine::http::url::internal::{path_decode, url_decode};

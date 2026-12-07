@@ -1,6 +1,6 @@
-#![cfg(target_os = "linux")]
 //! A packet fragment printed as text writes a control byte other than `\r`, `\n` and `\t`
 //! as `\x` and its two hexadecimal digits.
+#![cfg(target_os = "linux")]
 
 use teseladb::engine::net::packet::Packet;
 

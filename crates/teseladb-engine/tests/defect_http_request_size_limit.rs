@@ -1,5 +1,3 @@
-#![allow(unsafe_code)]
-#![cfg(target_os = "linux")]
 //! The HTTP server bounds the request line and headers together (32 KiB by default): once a
 //! request head goes past it, the server answers 431 Request Header Fields Too Large (or 414
 //! URI Too Long when the request line is what overflowed) and closes, without waiting for the
@@ -9,6 +7,8 @@
 //! The oversized heads are sent unfinished, in two writes: the server reads all of the first
 //! and waits, then reads the second, which takes it past the limit. It has then read every
 //! byte sent, so its close is a FIN and not a reset that could drop the reply.
+#![allow(unsafe_code)]
+#![cfg(target_os = "linux")]
 
 use std::cell::Cell;
 use std::pin::{Pin, pin};

@@ -3,6 +3,7 @@
 //! range command format in its versions setting; while it does, the SQL frames are not sent and
 //! the range commands of the archive (`Freeze`, `Release`, a merge that carries the cut) are not
 //! proposed.
+#![cfg(target_os = "linux")]
 
 use teseladb_bson::Document;
 use teseladb_meta::command::{NodeAddrs, NodeState};

@@ -75,3 +75,6 @@ fn a_statement_reads_its_tables_by_the_names_it_gives_and_answers_a_cursor() {
     assert_eq!(teseladb_server::sql::metrics::queued(), 0);
     node.stop();
 }
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}

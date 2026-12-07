@@ -1,7 +1,7 @@
-#![cfg(target_os = "linux")]
 //! The output stream of an HTTP body with a declared Content-Length fails a write past that
 //! length, also when the body is already exactly full: before, bytes written to a full body
 //! were silently dropped.
+#![cfg(target_os = "linux")]
 // This file calls unsafe engine interfaces directly; every `unsafe` block states why it is
 // sound in a `// SAFETY:` comment.
 #![allow(unsafe_code)]

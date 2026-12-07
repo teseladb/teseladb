@@ -1,9 +1,9 @@
-#![cfg(target_os = "linux")]
 //! A directory handler never serves a file outside its document root: a path with a `..`
 //! segment, raw (`/../secret`) or percent-encoded (`/%2e%2e%2fsecret`), or a doubled leading
 //! slash, is answered with "not found" before the filesystem is touched, so a sibling of the
 //! document root stays unreachable although it exists. Names that only start with `..` are
 //! still served.
+#![cfg(target_os = "linux")]
 
 #[path = "common/tmpdir.rs"]
 mod tmpdir;

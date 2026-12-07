@@ -1,8 +1,8 @@
-#![cfg(target_os = "linux")]
 //! An I/O queue that is not configured (no io-properties) does not throttle: its default rates
 //! are unbounded, so requests of any usual length cost nothing. Before, the defaults were
 //! `i32::MAX` requests and blocks per second, which gave requests a cost and capped the
 //! bandwidth of an unconfigured disk at about 8 GB/s.
+#![cfg(target_os = "linux")]
 // This file calls unsafe engine interfaces directly; every `unsafe` block states why it is
 // sound in a `// SAFETY:` comment.
 #![allow(unsafe_code)]

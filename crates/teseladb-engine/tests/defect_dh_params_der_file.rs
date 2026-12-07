@@ -1,10 +1,10 @@
-#![cfg(all(target_os = "linux", feature = "tls"))]
 //! Diffie-Hellman parameters read from a DER file use every byte of the file. Before, the
 //! bytes were taken up to the first null, as for a C string, and a DER encoding has null
 //! bytes (the leading zero of the prime, for one), so a valid DER file did not load.
 //!
 //! `tests/data/dh-params.der` holds 1024-bit PKCS #3 parameters; the same bytes load from
 //! memory.
+#![cfg(all(target_os = "linux", feature = "tls"))]
 
 use teseladb::engine::core::future::ExceptionPtr;
 use teseladb::engine::core::sstring::Sstring;

@@ -1,4 +1,3 @@
-#![cfg(all(target_os = "linux", feature = "tls"))]
 //! A TLS handshake that fails in its verification (here a DN callback that aborts the
 //! connection and fails) while one of its writes is still in flight waits for that write,
 //! and ignores its result, before failing. Before, it failed at once and left the write's
@@ -8,6 +7,7 @@
 //!
 //! The server's writes are deferred by one reactor tick, so that a write is still in flight
 //! when gnutls finishes the handshake and the DN callback runs.
+#![cfg(all(target_os = "linux", feature = "tls"))]
 #![allow(unsafe_code)]
 
 #[path = "common/loopback_socket.rs"]

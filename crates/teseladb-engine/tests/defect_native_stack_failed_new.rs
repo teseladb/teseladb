@@ -1,4 +1,3 @@
-#![cfg(target_os = "linux")]
 //! `NativeNetworkStack::new` with an option it cannot use (here a host address that does
 //! not parse) fails without touching the device: the device keeps no receive callback and
 //! no packet provider pointing into the stack that was never built, and a stack built
@@ -13,6 +12,7 @@
 //! RUSTFLAGS=-Zsanitizer=address cargo +nightly test --release \
 //!     -Zbuild-std --target x86_64-unknown-linux-gnu --test defect_native_stack_failed_new
 //! ```
+#![cfg(target_os = "linux")]
 // This file calls unsafe engine interfaces directly; every `unsafe` block states why it is
 // sound in a `// SAFETY:` comment.
 #![allow(unsafe_code)]

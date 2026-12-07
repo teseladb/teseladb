@@ -1,7 +1,7 @@
-#![cfg(target_os = "linux")]
 //! An I/O group configured with write rates so large that a write costs no token is built: the
 //! search for the maximum write length stops at its cut-off instead of looping forever (every
 //! length has a capacity of 0, never above the maximum).
+#![cfg(target_os = "linux")]
 
 use teseladb::engine::core::future::make_ready_future;
 use teseladb::engine::core::io_queue::{IoGroup, IoQueueConfig};

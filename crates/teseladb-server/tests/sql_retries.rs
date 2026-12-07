@@ -3,6 +3,7 @@
 //! next attempt reads the pieces of the first at the same mark, also when the range was split or merged meanwhile;
 //! three attempts end the statement with a `RetryableError`, and so does the fall of a node that runs a stage other
 //! than a leaf.
+#![cfg(target_os = "linux")]
 
 mod sql_frag_host;
 

@@ -1,10 +1,9 @@
-#![cfg(target_os = "linux")]
 //! The reactor's busy time is exported as a counter, so it never decreases, even when it is
 //! read from code that runs while the reactor is idle or right after it wakes up (timer
 //! callbacks, tasks resumed by a sleep). Work done by a task woken from sleep counts as busy
 //! even when the reactor finds nothing else to do before sleeping again, and the sleeps do
 //! not.
-
+#![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;

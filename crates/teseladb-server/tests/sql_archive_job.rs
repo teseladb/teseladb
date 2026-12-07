@@ -1138,3 +1138,6 @@ fn the_metrics_give_each_collection_s_archive_and_what_it_released() {
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}

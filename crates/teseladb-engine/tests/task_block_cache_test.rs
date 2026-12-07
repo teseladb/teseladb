@@ -1,7 +1,7 @@
-#![cfg(target_os = "linux")]
 //! The memory of the task of `yield()` is reused through the thread's task block cache: a
 //! loop that yields allocates nothing once the cache holds a block, keeps nothing live, and
 //! every yield still resolves after the tasks queued before it.
+#![cfg(target_os = "linux")]
 
 use std::cell::Cell;
 use std::rc::Rc;

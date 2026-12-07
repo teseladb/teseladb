@@ -1,10 +1,10 @@
-#![allow(unsafe_code)]
-#![cfg(target_os = "linux")]
 //! A datagram received on an IPv6 channel reports the address it was sent to. The channel
 //! asked for `IP_PKTINFO`, which the kernel attaches to IPv4 datagrams only, so an IPv6
 //! datagram carried no destination and `get_dst()` returned the bind address (the wildcard on
 //! a `[::]` channel). IPv6 channels now ask for `IPV6_RECVPKTINFO`, which also reports the
 //! IPv4 datagrams of a dual-stack channel, as v4-mapped addresses.
+#![allow(unsafe_code)]
+#![cfg(target_os = "linux")]
 
 use teseladb::engine::core::future::ExceptionPtr;
 use teseladb::engine::core::reactor::{engine, make_bound_datagram_channel};

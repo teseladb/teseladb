@@ -1,9 +1,8 @@
-#![cfg(target_os = "linux")]
 //! A waiter that leaves the head of a semaphore's wait list because it timed out or was
 //! aborted lets the semaphore serve the waiters behind it whose units are available, without
 //! waiting for another signal. A waiter that leaves from the middle of the list does not let
 //! the ones behind it overtake the one still waiting ahead of it.
-
+#![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 
 use std::pin::Pin;

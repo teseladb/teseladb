@@ -2,6 +2,7 @@
 //! back as they are written, survive damaged bytes, need protocol 8 and are never written for a
 //! node that speaks up to 7, are at most 1 MiB, and a batch with a row larger than a frame goes in
 //! `RaftChunk` pieces of version 2, as a large `Forward` does.
+#![cfg(target_os = "linux")]
 
 use teseladb_io::peer::{
     FrameError, KeySpan, MAX_PIECE_LEN, MAX_SQL_FRAME_LEN, PeerMsg, RAFT_CHUNK_KIND,

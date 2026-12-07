@@ -1,6 +1,7 @@
 //! 025 T110 (FR-052, frame `SqlFilter`): the bounds of a join's build side and the threshold of a top-k reach the
 //! fragments that still read; the rows outside them are not sent, and the pieces planned after the filter carry it
 //! to the scan, which may rule out blocks with it.
+#![cfg(target_os = "linux")]
 
 mod sql_frag_host;
 

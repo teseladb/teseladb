@@ -1,4 +1,3 @@
-#![cfg(target_os = "linux")]
 //! `File::allocate` reserves space with `fallocate(FALLOC_FL_ZERO_RANGE)` and succeeds
 //! without doing anything on a file system that does not support it. That a file system
 //! (tmpfs) does not support it must not turn the reservation off for files on other file
@@ -6,6 +5,7 @@
 //!
 //! Needs `/dev/shm` on tmpfs and the build's temporary directory on a file system that
 //! supports zero-range allocation; both are checked first.
+#![cfg(target_os = "linux")]
 // This file calls libc directly; every `unsafe` block states why it is sound in a
 // `// SAFETY:` comment.
 #![allow(unsafe_code)]

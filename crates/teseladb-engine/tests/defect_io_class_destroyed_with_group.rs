@@ -1,11 +1,11 @@
-#![allow(unsafe_code)]
-#![cfg(target_os = "linux")]
 //! The I/O class of a scheduling group is destroyed with the group. Before, it stayed in the
 //! I/O queue, and a group created later under the same index reused it: its requests were
 //! accounted (and its metrics labelled) under the destroyed group's name, with its shares.
 //!
 //! Observed through the I/O queue's metrics: the class label of the requests of the new
 //! group must be its own name.
+#![allow(unsafe_code)]
+#![cfg(target_os = "linux")]
 
 use std::collections::BTreeSet;
 

@@ -1,4 +1,3 @@
-#![cfg(target_os = "linux")]
 //! The memory limit of an RPC sink used away from the shard of its connection holds until
 //! its frames are freed. A frame is made on the sink's shard and sent from the connection's
 //! shard, which works on a copy that keeps the original alive until its bytes are written
@@ -8,7 +7,7 @@
 //! The stream connection's socket holds, once negotiated, every packet it is given (as a
 //! peer that does not take data would): the sends return at once, and the frames stay
 //! alive. With frames of 64 KiB against the 100 KiB limit, the second call must wait.
-
+#![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 
 #[path = "common/loopback_socket.rs"]

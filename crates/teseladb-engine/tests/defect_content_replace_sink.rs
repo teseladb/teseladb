@@ -1,8 +1,8 @@
-#![cfg(target_os = "linux")]
 //! The stream `ContentReplace::transform` returns replaces `{{Host}}` and `{{Protocol}}` in
 //! what is written through it and passes the result to the stream it wraps. Data written
 //! without copying (as a packet or a temporary buffer) goes through the same replacement,
 //! and closing the transformed stream closes the stream it wraps.
+#![cfg(target_os = "linux")]
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

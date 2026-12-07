@@ -1,9 +1,9 @@
-#![cfg(target_os = "linux")]
 //! Creating the native network device from a configuration it cannot use fails with the
 //! reason: more than one interface ("only one network interface is supported") or, without
 //! DPDK, the new configuration format at all. Before, the errors were built and dropped: the
 //! extra interfaces were ignored, and without DPDK the creation failed later with an
 //! unrelated "no network device".
+#![cfg(target_os = "linux")]
 
 use teseladb::engine::core::future::{ExceptionPtr, RuntimeError};
 use teseladb::engine::core::thread::async_ as thread_async;
