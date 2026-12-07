@@ -1,0 +1,58 @@
+//! The helpers of the inference context refuse what an inference function cannot read: a null input, an input
+//! without shape or element type, and an attribute of another type (026 T374).
+
+use crate::model::{AttrValue, Attribute, Graph, Node};
+use crate::shape::{GraphInferencer, InferenceContext, InferenceFailure, TypeInfo};
+use crate::tensor::DataType;
+
+struct NoGraphs;
+
+impl<'a> GraphInferencer<'a> for NoGraphs {
+    fn infer(
+        &mut self,
+        _graph: &'a Graph,
+        _inputs: &[Option<TypeInfo>],
+    ) -> Result<Vec<Option<TypeInfo>>, InferenceFailure> {
+        Ok(Vec::new())
+    }
+}
+
+fn node() -> Node {
+    Node {
+        name: "n1".into(),
+        domain: "dom".into(),
+        op_type: "Op".into(),
+        overload: String::new(),
+        version: 1,
+        inputs: vec![Some(0), Some(1), None],
+        outputs: vec![Some(3)],
+        attributes: vec![Attribute { name: "f".into(), value: AttrValue::Float(1.5) }],
+    }
+}
+
+fn message(r: Result<impl std::fmt::Debug, InferenceFailure>) -> String {
+    r.expect_err("refused").message
+}
+
+#[test]
+fn the_context_refuses_inputs_it_cannot_read() {
+    let node = node();
+    let mut graphs = NoGraphs;
+    let inputs = vec![None, Some(TypeInfo { elem: None, shape: None }), None];
+    let mut ctx = InferenceContext::new(&node, inputs, Vec::new(), Vec::new(), &mut graphs);
+    assert_eq!(message(ctx.input_shape(0)), "Input 0 is null in node Op[dom] (n1).");
+    assert_eq!(
+        message(ctx.input_shape(1)),
+        "Input 1 must have a non null shape in node Op[dom] (n1)."
+    );
+    assert_eq!(message(ctx.input_elem(1)), "Element type of input 1 unknown");
+    assert_eq!(message(ctx.required_int("f")), "Required attribute 'f' must be an integer");
+    assert_eq!(
+        message(ctx.elem_from_attribute("f", 0, None)),
+        "Attribute f should be of integer type and specify a type in node Op[dom] (n1)."
+    );
+    assert!(ctx.elem_from_attribute("to", 0, Some(DataType::F32)).is_ok());
+    let shown = format!("{ctx:?}");
+    assert!(shown.starts_with("InferenceContext"), "{shown}");
+    assert_eq!(ctx.into_outputs()[0].elem, Some(DataType::F32));
+}

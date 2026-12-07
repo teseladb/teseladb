@@ -20,9 +20,11 @@ use crate::model::{AttrValue, Loaded, load};
 use crate::onnx::{Limits, NoExternalFiles};
 use crate::tensor::{DataType, Dim};
 
+mod context;
 mod formats;
 mod propagation;
 mod standard_tensor;
+mod tensor_bounds;
 
 /// The cases, one block each (format in `shape_cases.py`).
 const CASES: &str = include_str!("testdata/inference_cases.txt");
@@ -301,6 +303,7 @@ pub(super) struct OneNode {
     outputs: Vec<&'static str>,
     attributes: Vec<crate::model::Attribute>,
     version: i64,
+    opset: i64,
 }
 
 impl OneNode {
@@ -313,7 +316,14 @@ impl OneNode {
             outputs: vec!["y"],
             attributes: Vec::new(),
             version,
+            opset: 17,
         }
+    }
+
+    /// The model's opset of the standard domain (17 by default).
+    pub(super) fn opset(mut self, v: i64) -> OneNode {
+        self.opset = v;
+        self
     }
 
     pub(super) fn input(self, name: &'static str, dtype: DataType, dims: &[usize]) -> OneNode {
@@ -447,7 +457,7 @@ impl OneNode {
             nodes: vec![node],
         };
         let opsets = vec![
-            Opset { domain: String::new(), version: 17 },
+            Opset { domain: String::new(), version: self.opset },
             Opset { domain: teseladb_names::ONNX_DOMAIN_CONTRIB.into(), version: 1 },
         ];
         let model = infer_model(&Model { opsets, graph, functions: Vec::new() }, &weights)?;
