@@ -294,7 +294,6 @@ fn try_fix_transpose_missing_q(ctx: &mut Ctx<'_, '_, '_>, transpose: usize) -> b
 fn try_fix_transpose_missing_dq(ctx: &mut Ctx<'_, '_, '_>, transpose: usize) -> bool {
     let api = &mut ctx.api;
     let Some(input) = api.input(transpose, 0) else { return false };
-    let Some(output) = api.outputs(transpose)[0] else { return false };
     let Some(q) =
         output_single_consumer(api, transpose, 0).filter(|&n| api.op_type(n) == "QuantizeLinear")
     else {
@@ -304,11 +303,8 @@ fn try_fix_transpose_missing_dq(ctx: &mut Ctx<'_, '_, '_>, transpose: usize) -> 
     if api.op_type(prev) == "DequantizeLinear" {
         return false;
     }
-    let out_consumers = api.value_consumers(output);
-    if !out_consumers.comprehensive
-        || out_consumers.nodes.len() != 1
-        || api.value_consumers(input).nodes.len() != 1
-    {
+    // The Q alone reads the output (`output_single_consumer`); the Transpose must be the input's one reader.
+    if api.value_consumers(input).nodes.len() != 1 {
         return false;
     }
     let q_domain = api.domain(q).to_string();
@@ -349,12 +345,9 @@ fn try_fix_transpose_missing_dq(ctx: &mut Ctx<'_, '_, '_>, transpose: usize) -> 
     api.copy_value_info(input, new_dq_out);
     let prev_outputs = api.outputs(prev);
     let index = prev_outputs.iter().position(|o| *o == Some(input)).unwrap_or(0);
-    api.move_output(prev, index, new_dq, 0);
-    let new_prev_out = api.outputs(prev)[index];
-    api.set_input(new_q, 0, new_prev_out);
-    if let Some(v) = new_prev_out {
-        api.copy_value_info(new_dq_out, v);
-    }
+    let new_prev_out = api.move_output(prev, index, new_dq, 0);
+    api.set_input(new_q, 0, Some(new_prev_out));
+    api.copy_value_info(new_dq_out, new_prev_out);
     true
 }
 

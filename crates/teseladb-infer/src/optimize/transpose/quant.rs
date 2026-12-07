@@ -369,7 +369,8 @@ pub fn make_qdq_node_unit(api: &mut Api<'_, '_, '_>, dq: usize) -> bool {
         saturate: api.attr_int(dq, "saturate"),
     };
     let new_q = make_quantize_op(api, &dq_domain, &inputs, attrs);
-    let Some(q_out) = api.outputs(new_q)[0] else { return false };
+    // The nodes added have their one output.
+    let q_out = api.first_output(new_q);
     if let Some(dq_in) = dq_inputs[0] {
         api.copy_value_info(dq_in, q_out);
     }
@@ -377,14 +378,12 @@ pub fn make_qdq_node_unit(api: &mut Api<'_, '_, '_>, dq: usize) -> bool {
     inputs[0] = Some(q_out);
     let block_size = api.attr_int(dq, "block_size");
     let new_dq = make_dequantize_op(api, &dq_domain, &inputs, Some(axis), block_size);
-    let Some(new_dq_out) = api.outputs(new_dq)[0] else { return false };
+    let new_dq_out = api.first_output(new_dq);
     api.copy_value_info(next_output, new_dq_out);
-    api.move_output(next, 0, new_dq, 0);
-    let Some(new_next_output) = api.outputs(next)[0] else { return false };
+    let new_next_output = api.move_output(next, 0, new_dq, 0);
     api.set_input(new_q, 0, Some(new_next_output));
-    if let Some(out) = api.outputs(new_dq)[0] {
-        api.copy_value_info(out, new_next_output);
-    }
+    // The DequantizeLinear now writes the old output of `next`.
+    api.copy_value_info(next_output, new_next_output);
     true
 }
 

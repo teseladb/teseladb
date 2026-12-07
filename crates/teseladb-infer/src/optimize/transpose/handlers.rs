@@ -167,8 +167,7 @@ fn handle_shape(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
     let perm_const = api.add_initializer_i64(&[to_i64(new_perm.len())], &new_perm);
     let gather = api.add_node("Gather", "Gather", &[None, Some(perm_const)], 1, "");
     api.set_attr_int(gather, "axis", 0);
-    api.move_output(args.node, 0, gather, 0);
-    let Some(new_output) = api.outputs(args.node)[0] else { return true };
+    let new_output = api.move_output(args.node, 0, gather, 0);
     api.set_input(gather, 0, Some(new_output));
     let gather_out = api.first_output(gather);
     api.copy_value_info(gather_out, new_output);

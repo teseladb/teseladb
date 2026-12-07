@@ -427,14 +427,11 @@ pub fn transpose_output(
     perm_inv: &[i64],
 ) -> Option<u32> {
     let transpose = make_transpose(api, None, perm);
-    api.move_output(node, i, transpose, 0);
-    let new_output = api.outputs(node)[i];
-    api.set_input(transpose, 0, new_output);
+    let new_output = api.move_output(node, i, transpose, 0);
+    api.set_input(transpose, 0, Some(new_output));
     let old_output = api.first_output(transpose);
-    if let Some(new) = new_output {
-        api.copy_value_info(old_output, new);
-        api.permute_dims(new, perm_inv);
-    }
+    api.copy_value_info(old_output, new_output);
+    api.permute_dims(new_output, perm_inv);
     Some(old_output)
 }
 

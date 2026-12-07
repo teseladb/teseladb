@@ -92,7 +92,7 @@ pub const TRANSPOSE_HANDLER: HandlerInfo = HandlerInfo {
 
 /// The shape a Reshape writes from a fixed input shape: -1 inferred, 0 copied from the input unless `allow_zero`;
 /// `None` when the ranks differ or the sizes do not match.
-fn finalize_reshape_shape(
+pub(super) fn finalize_reshape_shape(
     input_shape: &[i64],
     requested: &[i64],
     allow_zero: bool,
@@ -173,7 +173,7 @@ fn handle_reshape_as_transpose(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) ->
 
 /// The groups of consecutive dimensions of `requested` whose products are the dimensions of `transposed`, one per
 /// dimension and every dimension used; `None` when there is no such split.
-fn split_groups(transposed: &[i64], requested: &[i64]) -> Option<Vec<(usize, usize)>> {
+pub(super) fn split_groups(transposed: &[i64], requested: &[i64]) -> Option<Vec<(usize, usize)>> {
     let mut groups = Vec::with_capacity(transposed.len());
     let mut cursor = 0;
     for &target in transposed {

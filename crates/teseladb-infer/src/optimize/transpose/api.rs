@@ -476,13 +476,15 @@ impl<'e, 'w, 'a> Api<'e, 'w, 'a> {
         )
     }
 
-    /// Output `src_idx` of `src` becomes output `dst_idx` of `dst`, with its readers; `src` gets a new value there.
-    pub fn move_output(&mut self, src: usize, src_idx: usize, dst: usize, dst_idx: usize) {
+    /// Output `src_idx` of `src` becomes output `dst_idx` of `dst`, with its readers; `src` gets a new value there, which
+    /// is returned.
+    pub fn move_output(&mut self, src: usize, src_idx: usize, dst: usize, dst_idx: usize) -> u32 {
         let value = self.node(src).outputs[src_idx];
         self.node_mut(dst).outputs[dst_idx] = value;
         let base = self.node(src).name.clone();
         let fresh = self.editor.add_value(&base, None);
         self.node_mut(src).outputs[src_idx] = Some(fresh);
+        fresh
     }
 
     /// `dst` takes the type and shape of `src`, when `src` has one.
