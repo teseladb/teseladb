@@ -225,6 +225,11 @@ fn conv_takes_a_bias_of_the_scale_of_input_times_weight() {
     managed(&conv(x, &[0.25], &[0.125], P::Absent), 3, 1);
     refused(&conv(x, &[0.25], &[0.125], P::Input(&[])));
     refused(&conv(x, &[0.25], &[0.125], P::Const(&[], &[1.0])));
+    refused(&conv(x, &[0.25], &[0.125], P::Const(&[0], &[])));
+    // Scales of no value.
+    refused(&conv(x_of(&[]), &[0.25], &[0.125], zp));
+    refused(&conv(x, &[], &[0.125], zp));
+    refused(&conv(x, &[0.25], &[], zp));
     // A scale of the input that is no constant, or not one value.
     let x_input = In::DqWith(U8, &[1, 1, 3, 3], P::Input(&[]), P::Const(&[], &[0.0]), None);
     refused(&conv(x_input, &[0.25], &[0.125], zp));

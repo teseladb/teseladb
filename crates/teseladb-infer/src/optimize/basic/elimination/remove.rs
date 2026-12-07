@@ -317,20 +317,16 @@ pub struct NoopElimination;
 fn noop_condition(graph: &Editor, weights: &[Weight<'_>], node: usize, n: &Node) -> bool {
     let input = |i: usize| n.inputs.get(i).copied().flatten();
     let constant = |i: usize| graph.constant_value(input(i));
-    let (c0, c1) = (constant(0), constant(1));
-    if c0.is_some() == c1.is_some() {
-        return false;
-    }
     let op = n.op_type.as_str();
-    if (op == "Sub" || op == "Div") && c1.is_none() {
-        return false;
-    }
-    let (tensor, other) = match (c0, c1) {
-        (Some(t), _) => (t, input(1)),
-        (_, Some(t)) => (t, input(0)),
-        _ => return false,
+    // One input alone is a constant; the second for Sub and Div.
+    let found = match (constant(0), constant(1)) {
+        (Some(t), None) if op != "Sub" && op != "Div" => {
+            weights.get(t as usize).zip(Some(input(1)))
+        }
+        (None, Some(t)) => weights.get(t as usize).zip(Some(input(0))),
+        _ => None,
     };
-    let Some(weight) = weights.get(tensor as usize) else { return false };
+    let Some((weight, other)) = found else { return false };
     let other_rank = other
         .and_then(|v| graph.value(v))
         .and_then(|v| v.ty.as_ref())

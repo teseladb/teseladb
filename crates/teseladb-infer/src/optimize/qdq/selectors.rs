@@ -117,8 +117,9 @@ impl Selection<'_, '_> {
 fn find_parents_by_type(graph: &Editor, node: usize, op: &str) -> Vec<usize> {
     let count = graph.node(node).map_or(0, |n| n.inputs.len());
     let mut parents = vec![None; count];
+    // An edge into the node is at one of its inputs.
     for e in graph.input_edges(node) {
-        if e.dst_input < count && graph.node(e.src).is_some_and(|n| n.op_type == op) {
+        if graph.node(e.src).is_some_and(|n| n.op_type == op) {
             parents[e.dst_input] = Some(e.src);
         }
     }
@@ -441,10 +442,12 @@ fn check_conv_bias_scale(s: &Selection<'_, '_>) -> bool {
 /// Whether the zero point of the bias of a Conv is missing or a constant `i32` of zeros, as the original's
 /// `CheckConvBiasZeroPoint`.
 fn check_conv_bias_zero_point(s: &Selection<'_, '_>) -> bool {
-    let Some(node) = s.graph.node(s.dq[2]) else { return false };
-    if node.inputs.get(ZERO_POINT_ID).copied().flatten().is_none() {
+    // The bias's DequantizeLinear, when it has a zero point.
+    let Some(node) =
+        s.graph.node(s.dq[2]).filter(|n| n.inputs.get(ZERO_POINT_ID).copied().flatten().is_some())
+    else {
         return true;
-    }
+    };
     let Some(zp) = constant_input(s.graph, s.weights, node, ZERO_POINT_ID) else { return false };
     if zp.dtype != DataType::I32 {
         return false;
@@ -619,11 +622,10 @@ impl NodeGroupSelector for GemmNodeGroupSelector {
         if a == Some(DataType::I8) && a != b {
             return false;
         }
-        if let Some(&q) = s.q.first() {
+        if let Some(qn) = s.q.first().and_then(|&q| s.graph.node(q)) {
             if a != s.q_type(0) {
                 return false;
             }
-            let Some(qn) = s.graph.node(q) else { return false };
             let y = |k: usize| qn.inputs.get(k).copied().flatten();
             if !is_scalar_or_1d_with_size_one_or_n(s.graph, y(SCALE_ID), None)
                 || (qn.inputs.len() > 2
