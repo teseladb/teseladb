@@ -235,7 +235,7 @@ impl DqToLookPast {
     /// Input 0 of the node.
     #[must_use]
     pub fn input0(&self, api: &Api<'_, '_, '_>) -> Option<u32> {
-        api.inputs(self.dq)[0]
+        api.input(self.dq, 0)
     }
 
     /// The output of the node.
@@ -295,7 +295,7 @@ pub fn dq_with_const_input_and_single_consumer(
     value: Option<u32>,
 ) -> Option<DqToLookPast> {
     let dq = dq_producing(api, value)?;
-    let dq_input = api.inputs(dq)[0];
+    let dq_input = api.input(dq, 0);
     api.get_constant(dq_input)?;
     let info = quantization_info(api, dq).filter(|i| i.mode.is_supported())?;
     if !api.value_consumers(dq_input?).comprehensive {
@@ -420,7 +420,7 @@ fn zero_points_match(api: &Api<'_, '_, '_>, dq_zp: Option<u32>, q_zp: Option<u32
 #[must_use]
 pub fn check_qdq_node_pair_match(api: &Api<'_, '_, '_>, dq: usize, q: usize) -> bool {
     if api.domain(dq) == api.domain(q) {
-        let t1 = api.inputs(dq)[0].and_then(|v| api.dtype(v));
+        let t1 = api.input(dq, 0).and_then(|v| api.dtype(v));
         let t2 = api.outputs(q)[0].and_then(|v| api.dtype(v));
         if t1.is_none() || t1 != t2 {
             return false;

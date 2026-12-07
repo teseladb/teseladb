@@ -243,9 +243,16 @@ fn check(b: TestBuilder, check: impl Fn(&Graph)) {
     let opset = b.opset;
     let mut weights: Vec<Weight<'static>> = b.b.weights;
     let mut graph = inferred(b.b.graph, &weights, opset);
+    let (graph0, weights0) = (graph.clone(), weights.clone());
     optimize(&mut graph, &mut weights);
     check_graph(&graph, &weights, opset);
     check(&graph);
+    // Every copy of the case with one change ([`crate::optimize::mutation_tests`]) is optimized, or refused with an
+    // error, into a graph that still passes its checks.
+    crate::optimize::mutation_tests::sweep_mutations(&graph0, &weights0, &|g, w| {
+        let optimizer = TransposeOptimizer::basic();
+        let _refused = apply_transformers(&[&optimizer], g, w, STEPS);
+    });
 }
 
 /// As [`check`], with the weight `weight` turned into `count` zeros of 8-bit integers once the types are inferred, as
@@ -421,4 +428,46 @@ fn per_axis_q_axis_exceeds_transpose_perm_no_opt() {
         let producer = g.nodes.iter().find(|n| n.outputs.contains(&q.inputs[0]));
         assert_eq!(producer.map(|n| n.op_type.as_str()), Some("Transpose"));
     });
+}
+
+/// `x -> Transpose(perm) -> Relu -> Transpose(perm) -> y` of an input of `[2, 3, 4]`, its types inferred.
+fn two_transposes(perm: &[i64]) -> (Graph, Vec<Weight<'static>>) {
+    let mut b = TestBuilder::new(18);
+    let x = b.input(DataType::F32, Some(&[2, 3, 4]));
+    let (t1, r) = (b.intermediate(), b.intermediate());
+    let y = b.output();
+    let first = b.node("Transpose", &[x], &[t1]);
+    b.ints(first, "perm", perm);
+    b.node("Relu", &[t1], &[r]);
+    let second = b.node("Transpose", &[r], &[y]);
+    b.ints(second, "perm", perm);
+    let weights = b.b.weights;
+    (inferred(b.b.graph, &weights, 18), weights)
+}
+
+/// A Transpose of no input (malformed) is left as it is; the optimizer read its first input unchecked.
+#[test]
+fn transpose_of_no_input_is_left_alone() {
+    let (mut g, mut w) = two_transposes(&[1, 2, 0]);
+    g.nodes[0].inputs.clear();
+    let before = g.nodes.clone();
+    optimize(&mut g, &mut w);
+    assert_eq!(g.nodes, before);
+}
+
+/// A shape of another rank than the permutation that moves it is stale: it becomes unknown, where the optimizer
+/// indexed out of the shape.
+#[test]
+fn a_stale_shape_of_another_rank_becomes_unknown() {
+    let (g, mut w) = two_transposes(&[1, 2, 0]);
+    let relu_out = g.nodes[1].outputs[0].expect("the Relu writes");
+    let mut editor = crate::optimize::graph_edit::Editor::new(g);
+    let mut api = super::api::Api::new(&mut editor, &mut w, 18);
+    api.permute_dims(relu_out, &[1, 0]);
+    assert_eq!(api.shape(relu_out), None);
+    let (g, mut w) = two_transposes(&[1, 2, 0]);
+    let mut editor = crate::optimize::graph_edit::Editor::new(g);
+    let mut api = super::api::Api::new(&mut editor, &mut w, 18);
+    api.permute_dims(relu_out, &[2, 0, 1]);
+    assert_eq!(api.shape(relu_out), Some(vec![2, 3, 4]));
 }

@@ -1,5 +1,5 @@
 //! Malformed copies of a graph a fusion takes, one change each (a version, a reader, an attribute, a weight, an
-//! input read from elsewhere or dropped), and the checks every fusion meets on them (026
+//! input read from elsewhere or dropped, the type of an output), and the checks every fusion meets on them (026
 //! FR-126, T374): a copy the fusion leaves unfused keeps every node and weight as it was, and a copy it fuses passes
 //! the graph's checks, so no node reads a value the fusion removed.
 
@@ -28,6 +28,8 @@ pub(crate) enum Mutation {
     Detach(usize, usize),
     /// The node loses its last input.
     DropInput(usize),
+    /// The node's first output takes type `f64`, which none of the fusions takes.
+    Retype(usize),
 }
 
 /// Every mutation of a graph.
@@ -35,8 +37,11 @@ pub(crate) fn mutations(g: &Graph) -> Vec<Mutation> {
     let mut out = Vec::new();
     for (n, node) in g.nodes.iter().enumerate() {
         out.push(Mutation::Version(n));
-        if node.outputs.first().copied().flatten().is_some() {
+        if let Some(output) = node.outputs.first().copied().flatten() {
             out.push(Mutation::ExtraReader(n));
+            if g.values[output as usize].ty.as_ref().is_some_and(|t| t.dtype != DataType::F64) {
+                out.push(Mutation::Retype(n));
+            }
         }
         for a in 0..node.attributes.len() {
             out.push(Mutation::Attribute(n, a));
@@ -155,6 +160,10 @@ pub(crate) fn apply(
         Mutation::DropInput(n) => {
             g.nodes[n].inputs.pop()?;
         }
+        Mutation::Retype(n) => {
+            let output = g.nodes[n].outputs[0]?;
+            g.values[output as usize].ty.as_mut()?.dtype = DataType::F64;
+        }
     }
     Some((g, w))
 }
@@ -165,6 +174,12 @@ fn assert_checks(g: &Graph, w: &[Weight<'_>]) {
     let limits = crate::model::check::GraphLimits::default();
     crate::model::check::check_model(&model, w.len(), &limits)
         .expect("the graph passes its checks");
+    for &output in &g.outputs {
+        let written = g.inputs.contains(&output)
+            || g.initializers.iter().any(|i| i.value == output)
+            || g.nodes.iter().any(|n| n.outputs.contains(&Some(output)));
+        assert!(written, "graph output {output} is written");
+    }
 }
 
 /// The fusion count of the operator key `op`, as [`crate::optimize::extended`]'s tests count nodes: the nodes of
@@ -194,7 +209,8 @@ fn mutated_node(m: Mutation) -> usize {
         | Mutation::ExtraReader(n)
         | Mutation::Attribute(n, _)
         | Mutation::Detach(n, _)
-        | Mutation::DropInput(n) => n,
+        | Mutation::DropInput(n)
+        | Mutation::Retype(n) => n,
         Mutation::WeightData(_) | Mutation::WeightShape(_) => usize::MAX,
     }
 }
@@ -211,6 +227,25 @@ pub(crate) struct Outcome {
     pub(crate) fused: usize,
     /// Mutations it refuses.
     pub(crate) refused: usize,
+}
+
+/// Runs `optimize` on every mutation of a graph, which it may change in part or not at all: each copy still passes the
+/// graph's checks after it. Returns how many copies it changed.
+pub(crate) fn sweep_mutations(
+    g0: &Graph,
+    w0: &[Weight<'static>],
+    optimize: &dyn Fn(&mut Graph, &mut Vec<Weight<'static>>),
+) -> usize {
+    let mut changed = 0;
+    for m in mutations(g0) {
+        let Some((mut g, mut w)) = apply(g0, w0, m) else { continue };
+        let before = nodes(&g);
+        eprintln!("MUTATION {} {m:?}", g0.name);
+        optimize(&mut g, &mut w);
+        assert_checks(&g, &w);
+        changed += usize::from(nodes(&g) != before);
+    }
+    changed
 }
 
 /// Runs `fuse` on every mutation of the graph `build` gives, which `fuse` must fuse, as the

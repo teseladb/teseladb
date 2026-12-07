@@ -138,7 +138,7 @@ pub fn unsqueeze_input(ctx: &mut Ctx<'_, '_, '_>, node: usize, i: usize, axes: &
         && let Some(info) = quantization_info(api, p).filter(|q| q.mode.is_supported())
     {
         dq_to_look_past = Some(DqToLookPast::new(p, info));
-        let dq_input = api.inputs(p)[0];
+        let dq_input = api.input(p, 0);
         inp_node = api.producer(dq_input);
         consumers = dq_input.map(|v| api.value_consumers(v)).unwrap_or_default();
     }
@@ -311,7 +311,7 @@ pub fn transpose_input(
         })
     {
         dq_to_look_past = Some(DqToLookPast::new(p, info));
-        let dq_input = api.inputs(p)[0];
+        let dq_input = api.input(p, 0);
         inp_node = api.producer(dq_input);
         consumers = dq_input.map(|v| api.value_consumers(v)).unwrap_or_default();
     }
@@ -320,7 +320,7 @@ pub fn transpose_input(
         && let Some(perm2) = perm_attr_if_valid(api, p)
         && perm2.len() == perm.len()
     {
-        let pre_transpose = api.inputs(p)[0];
+        let pre_transpose = api.input(p, 0);
         if perm2 == perm_inv {
             if let Some(dq) = &mut dq_to_look_past {
                 if let Some(pre) = pre_transpose {
@@ -485,10 +485,10 @@ fn estimate_transpose_value_cost(api: &Api<'_, '_, '_>, value: u32, perm_inv: &[
     }
     if let Some(mut producer) = api.producer(Some(value)) {
         if api.op_type(producer) == "DequantizeLinear"
-            && let Some(dq_input_node) = api.producer(api.inputs(producer)[0])
+            && let Some(dq_input_node) = api.producer(api.input(producer, 0))
         {
             if api.op_type(dq_input_node) == "Squeeze" {
-                if let Some(s) = api.producer(api.inputs(dq_input_node)[0])
+                if let Some(s) = api.producer(api.input(dq_input_node, 0))
                     && api.op_type(s) == "Transpose"
                 {
                     producer = s;

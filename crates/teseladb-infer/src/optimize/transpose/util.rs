@@ -42,10 +42,11 @@ pub fn is_valid_perm(perm: &[i64]) -> bool {
     true
 }
 
-/// The `perm` of a node when it has one that is a valid permutation.
+/// The `perm` of a node when it has one that is a valid permutation and the node reads an input: a malformed
+/// transpose of no input moves nothing.
 #[must_use]
 pub fn perm_attr_if_valid(api: &Api<'_, '_, '_>, node: usize) -> Option<Vec<i64>> {
-    api.attr_ints(node, "perm").filter(|p| is_valid_perm(p))
+    api.input(node, 0).and(api.attr_ints(node, "perm")).filter(|p| is_valid_perm(p))
 }
 
 /// Adds `rank` to a negative axis; whether it is then within `[0, rank)`.

@@ -193,7 +193,7 @@ pub fn cpu_cost_check(
         return CostCheckResult::PushTranspose;
     }
     if api.is_op(node, "Resize", "")
-        && let Some(x) = api.inputs(node)[0]
+        && let Some(x) = api.input(node, 0)
         && api.shape(x).is_some_and(|s| s.len() == 4)
         && matches!(api.dtype(x), Some(DataType::U8 | DataType::I8))
         && api.attr_string(node, "mode").as_deref() == Some("linear")

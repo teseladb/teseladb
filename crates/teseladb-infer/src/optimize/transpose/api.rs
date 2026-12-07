@@ -171,6 +171,12 @@ impl<'e, 'w, 'a> Api<'e, 'w, 'a> {
         self.node(n).inputs.clone()
     }
 
+    /// Input `k` of a node; `None` for one it does not read, as a malformed node of fewer inputs than its operator.
+    #[must_use]
+    pub fn input(&self, n: usize, k: usize) -> Option<u32> {
+        self.node(n).inputs.get(k).copied().flatten()
+    }
+
     /// The outputs of a node; `None` for one it does not write.
     #[must_use]
     pub fn outputs(&self, n: usize) -> Vec<Option<u32>> {
@@ -309,11 +315,14 @@ impl<'e, 'w, 'a> Api<'e, 'w, 'a> {
         self.set_dims(value, dims);
     }
 
-    /// The shape of a value becomes its dimensions in the order of `perm`.
+    /// The shape of a value becomes its dimensions in the order of `perm`. A shape of another rank than `perm` is stale
+    /// (its node changed after the types were inferred): the shape becomes unknown.
     pub fn permute_dims(&mut self, value: u32, perm: &[i64]) {
         let Some(dims) = self.dims(value) else { return };
-        let new = perm.iter().map(|&p| dims[index(p)].clone()).collect();
-        self.set_dims(value, Some(new));
+        let new = (dims.len() == perm.len())
+            .then(|| perm.iter().map(|&p| dims.get(index(p)).cloned()).collect::<Option<Vec<_>>>())
+            .flatten();
+        self.set_dims(value, new);
     }
 
     /// The shape of a value gets a dimension of 1 at each of `axes`, positive and of the new rank.

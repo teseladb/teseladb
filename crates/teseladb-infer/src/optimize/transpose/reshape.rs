@@ -12,7 +12,7 @@ use crate::tensor::DataType;
 /// Removes a transpose and the node after it, a transpose or a reshape, whose effects cancel.
 fn remove_canceling_transpose_nodes(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) {
     let api = &mut ctx.api;
-    let Some(transpose_input) = api.inputs(args.transpose)[0] else { return };
+    let Some(transpose_input) = api.input(args.transpose, 0) else { return };
     let Some(node_output) = api.outputs(args.node)[0] else { return };
     let consumers = api.value_consumers(node_output);
     if consumers.comprehensive {
@@ -55,7 +55,7 @@ fn handle_transpose_impl(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs, node_per
     }
     let new_perm = compose_perm(&args.perm, node_perm);
     let api = &mut ctx.api;
-    let transpose_input = api.inputs(args.transpose)[0];
+    let transpose_input = api.input(args.transpose, 0);
     let target = if api.op_type(args.node) == "Reshape" {
         let new_node = api.add_node("Transpose", "Transpose", &[transpose_input], 1, "");
         api.move_output(args.node, 0, new_node, 0);
@@ -133,7 +133,7 @@ fn finalize_reshape_shape(
 /// A Reshape that keeps the dimensions other than 1 in order and size is a transpose: handled as one.
 fn handle_reshape_as_transpose(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) -> bool {
     let api = &ctx.api;
-    let Some(input_shape) = api.inputs(args.transpose)[0].and_then(|v| api.shape(v)) else {
+    let Some(input_shape) = api.input(args.transpose, 0).and_then(|v| api.shape(v)) else {
         return false;
     };
     let Some(transposed) = api.outputs(args.transpose)[0].and_then(|v| api.shape(v)) else {
@@ -202,7 +202,7 @@ fn split_groups(transposed: &[i64], requested: &[i64]) -> Option<Vec<(usize, usi
 /// Transpose.
 fn handle_reshape_split(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) -> bool {
     let api = &mut ctx.api;
-    let Some(transpose_input) = api.inputs(args.transpose)[0] else { return false };
+    let Some(transpose_input) = api.input(args.transpose, 0) else { return false };
     let Some(input_shape) = api.shape(transpose_input).filter(|s| s.iter().all(|&d| d >= 0)) else {
         return false;
     };

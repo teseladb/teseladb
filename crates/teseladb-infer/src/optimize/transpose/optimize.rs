@@ -229,7 +229,7 @@ pub fn process_transpose(
 /// DQ -> Q -> node becomes node, and parent -> DQ -> Q -> graph output becomes parent -> graph output.
 fn try_remove_empty_dq_q(ctx: &mut Ctx<'_, '_, '_>, q: usize) -> bool {
     let api = &mut ctx.api;
-    let Some(dq) = api.producer(api.inputs(q)[0]).filter(|&n| api.op_type(n) == "DequantizeLinear")
+    let Some(dq) = api.producer(api.input(q, 0)).filter(|&n| api.op_type(n) == "DequantizeLinear")
     else {
         return false;
     };
@@ -238,7 +238,7 @@ fn try_remove_empty_dq_q(ctx: &mut Ctx<'_, '_, '_>, q: usize) -> bool {
     }
     let Some(q_output) = api.outputs(q)[0] else { return false };
     let q_consumers = api.value_consumers(q_output);
-    let dq_input = api.inputs(dq)[0];
+    let dq_input = api.input(dq, 0);
     if q_consumers.comprehensive && q_consumers.nodes.len() == 1 {
         let consumer = q_consumers.nodes[0];
         let inputs = api.inputs(consumer);
@@ -275,7 +275,7 @@ fn try_remove_empty_dq_q(ctx: &mut Ctx<'_, '_, '_>, q: usize) -> bool {
 fn try_fix_transpose_missing_q(ctx: &mut Ctx<'_, '_, '_>, transpose: usize) -> bool {
     let api = &mut ctx.api;
     let Some(dq) =
-        api.producer(api.inputs(transpose)[0]).filter(|&n| api.op_type(n) == "DequantizeLinear")
+        api.producer(api.input(transpose, 0)).filter(|&n| api.op_type(n) == "DequantizeLinear")
     else {
         return false;
     };
@@ -293,7 +293,7 @@ fn try_fix_transpose_missing_q(ctx: &mut Ctx<'_, '_, '_>, transpose: usize) -> b
 /// with the scale and zero point of the Q.
 fn try_fix_transpose_missing_dq(ctx: &mut Ctx<'_, '_, '_>, transpose: usize) -> bool {
     let api = &mut ctx.api;
-    let Some(input) = api.inputs(transpose)[0] else { return false };
+    let Some(input) = api.input(transpose, 0) else { return false };
     let Some(output) = api.outputs(transpose)[0] else { return false };
     let Some(q) =
         output_single_consumer(api, transpose, 0).filter(|&n| api.op_type(n) == "QuantizeLinear")
@@ -385,7 +385,7 @@ pub fn try_constant_fold_node(ctx: &mut Ctx<'_, '_, '_>, node: usize) -> bool {
     if op != "Transpose" && op != "Squeeze" {
         return false;
     }
-    let Some(input) = api.inputs(node)[0] else { return false };
+    let Some(input) = api.input(node, 0) else { return false };
     let Some(constant) = api.get_local_constant(Some(input)) else { return false };
     let Some(output) = api.outputs(node)[0] else { return false };
     let consumers = api.value_consumers(output);
@@ -433,7 +433,7 @@ fn outputs_leading_to_transpose(ctx: &Ctx<'_, '_, '_>, nodes: &[usize]) -> BTree
     let mut leading = BTreeSet::new();
     for &node in nodes.iter().rev() {
         if api.is_op(node, "Transpose", "") {
-            if let Some(v) = api.inputs(node)[0] {
+            if let Some(v) = api.input(node, 0) {
                 leading.insert(v);
             }
             continue;
