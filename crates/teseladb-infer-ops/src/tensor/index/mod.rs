@@ -114,4 +114,7 @@ mod top_k;
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod scatter_refusal_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
