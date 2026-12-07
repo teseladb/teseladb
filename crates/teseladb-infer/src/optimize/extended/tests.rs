@@ -40,6 +40,7 @@ macro_rules! graph_file {
 mod activation;
 mod attention;
 mod embed_layer_norm;
+mod gelu_approx;
 mod layer_norm_built;
 mod level_one;
 mod malformed;

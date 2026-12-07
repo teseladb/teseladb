@@ -145,20 +145,19 @@ impl GraphTransformer for SkipLayerNormFusion {
         level: usize,
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
+        // A node a fusion removed is skipped by both steps.
         for ln in graph.topological_order() {
-            if graph.node(ln).is_none() {
-                continue;
-            }
             modified |= recurse(self, graph, weights, ln, level)?;
-            let is_ln = graph.node(ln).is_some_and(|n| {
+            let Some(ln_node) = graph.node(ln).filter(|n| {
                 is_supported_optype_version_and_domain(n, "LayerNormalization", &[1, 17], DOMAIN)
-            });
-            if !is_ln || !is_supported_data_type(graph, ln) {
+            }) else {
+                continue;
+            };
+            if !is_supported_data_type(graph, ln) {
                 continue;
             }
             let Some(format) = match_format(graph, ln) else { continue };
             // The fused node takes gamma and beta of one dimension.
-            let Some(ln_node) = graph.node(ln) else { continue };
             let gamma = input_at(graph, ln, 1);
             let beta = ln_node.inputs.get(2).copied().flatten();
             if not_one_dimension(graph, gamma)

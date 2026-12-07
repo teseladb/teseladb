@@ -457,6 +457,28 @@ fn matmul_scale_fusion_double_type() {
     assert_eq!(count(&g, &contrib("FusedMatMul")), 1);
 }
 
+/// An excluded divisor, and a scale whose weight holds bytes, are not taken.
+#[test]
+fn matmul_scale_fusion_refuses_an_excluded_divisor_and_a_scale_of_bytes() {
+    let mut b = Builder::named("MatMulScaleTest");
+    b.input("input_0", shape(DataType::F32, &["2", "M", "K"]));
+    b.input("input_1", shape(DataType::F32, &["2", "K", "N"]));
+    b.f32_weight("divisor", &[], &[SCALE_VALUE]);
+    scale_node(&mut b, "scale input_0", "Div", &["input_0", "divisor"], "scaled_input_0");
+    b.node_in("", SCALE_OPSET, "MatMul", "MatMul", &["scaled_input_0", "input_1"], &["output"]);
+    b.output("output");
+    let graph = infer(b, SCALE_OPSET);
+    let (before, g) = run_scale(graph, &MatMulScaleFusion::excluding(&["divisor"]));
+    assert_eq!(op_counts(&g), before);
+    let (g, mut w) = matmul_scale_typed(DataType::F32, SCALE_VALUE.to_le_bytes().to_vec(), 13);
+    let scale = g.value_id("scale").expect("the scale");
+    let tensor = g.initializers.iter().find(|i| i.value == scale).expect("a weight").tensor;
+    w[tensor as usize].dtype = DataType::U8;
+    w[tensor as usize].data = vec![2].into();
+    let (before, g) = run_scale((g, w), &MatMulScaleFusion::default());
+    assert_eq!(op_counts(&g), before);
+}
+
 #[test]
 fn matmul_scale_fusion_with_scale_input() {
     const OPSET: i64 = 14;

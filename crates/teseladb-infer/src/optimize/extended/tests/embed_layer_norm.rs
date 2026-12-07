@@ -490,4 +490,68 @@ fn embed_layer_norm_fusion_refuses_ids_and_masks_it_cannot_take() {
         node.inputs.swap(1, 2);
     };
     assert_eq!(fused_after(graphs::embed_layer_norm_format6, &where_swapped), 0);
+    let rank_3 = |g: &mut Graph, _: &mut Vec<Weight<'static>>| {
+        retype(g, "X", DataType::I32, sized(&[2, 3, 1]));
+    };
+    assert_eq!(fused_after(graphs::embed_layer_norm_format1, &rank_3), 0, "ids of rank 3");
+}
+
+/// The node of a name.
+fn node_named(g: &Graph, name: &str) -> usize {
+    g.nodes.iter().position(|n| n.name == name).expect("the node")
+}
+
+/// A new value `output`, a graph output, that an Identity writes from the value `input`.
+fn read_also(g: &mut Graph, input: &str, output: &str) {
+    let input = g.value_id(input).expect("the value");
+    let id = u32::try_from(g.values.len()).expect("a value id");
+    g.values.push(crate::model::Value { name: output.to_string(), ty: None });
+    let mut node = g.nodes[0].clone();
+    node.name = format!("extra_{output}");
+    node.domain = String::new();
+    node.op_type = "Identity".to_string();
+    node.attributes = Vec::new();
+    node.inputs = vec![Some(input)];
+    node.outputs = vec![Some(id)];
+    g.nodes.push(node);
+    g.outputs.push(id);
+}
+
+/// The sizes Concat of format 3 from one Shape of the ids, read by its two Gathers alone or by a third node.
+#[test]
+fn embed_layer_norm_fusion_takes_a_shared_shape_of_two_readers() {
+    let share = |g: &mut Graph| {
+        let shape2 = node_named(g, "shape2");
+        let gather1 = node_named(g, "gather1");
+        g.nodes[gather1].inputs[0] = g.nodes[node_named(g, "shape1")].outputs[0];
+        g.nodes.remove(shape2);
+    };
+    assert_eq!(fused_after(graphs::embed_layer_norm_format3, &|g, _| share(g)), 1);
+    let three_readers = |g: &mut Graph, _: &mut Vec<Weight<'static>>| {
+        share(g);
+        read_also(g, "shape1_out", "shape_reader");
+    };
+    assert_eq!(fused_after(graphs::embed_layer_norm_format3, &three_readers), 0);
+}
+
+/// A Gather of the sequence size read by a third node, or the Concat's Gather another than the positions' one.
+#[test]
+fn embed_layer_norm_fusion_refuses_a_sizes_gather_it_does_not_share() {
+    let third_reader = |g: &mut Graph, _: &mut Vec<Weight<'static>>| {
+        read_also(g, "gather1_out", "gather_reader");
+    };
+    assert_eq!(fused_after(graphs::embed_layer_norm_format3, &third_reader), 0);
+    let other_gather = |g: &mut Graph, _: &mut Vec<Weight<'static>>| {
+        let gather1 = node_named(g, "gather1");
+        let mut copy = g.nodes[gather1].clone();
+        copy.name = "gather1_copy".to_string();
+        let out = u32::try_from(g.values.len()).expect("a value id");
+        g.values.push(crate::model::Value { name: "gather1_copy_out".to_string(), ty: None });
+        copy.outputs = vec![Some(out)];
+        g.nodes.push(copy);
+        let unsqueeze1 = node_named(g, "unsqueeze1");
+        g.nodes[unsqueeze1].inputs[0] = Some(out);
+        read_also(g, "gather1_copy_out", "copy_reader");
+    };
+    assert_eq!(fused_after(graphs::embed_layer_norm_format3, &other_gather), 0);
 }

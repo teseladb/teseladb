@@ -27,6 +27,8 @@ use crate::model::{
 };
 use crate::tensor::{DataType, Dim, SymbolicShape};
 
+mod selector_moves;
+
 /// Builds a graph by hand, as the original's tests build theirs with `Graph::AddNode`.
 #[derive(Default)]
 pub(crate) struct Builder {

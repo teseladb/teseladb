@@ -596,7 +596,7 @@ pub struct Entry {
     /// Operator, domain and versions.
     pub ops_and_versions: Vec<(String, String, Vec<i64>)>,
     /// The selector.
-    pub selector: Option<Box<dyn NodeSelector>>,
+    pub selector: Box<dyn NodeSelector>,
     /// The action.
     pub action: Box<dyn Action>,
 }
@@ -624,7 +624,7 @@ impl SelectorActionRegistry {
                     ((*op).to_string(), normalize_domain(domain).to_string(), versions.to_vec())
                 })
                 .collect(),
-            selector: Some(selector),
+            selector,
             action,
         });
     }
@@ -669,7 +669,6 @@ impl SelectorActionTransformer {
         let version = since_version(node);
         let domain = normalize_domain(&node.domain);
         for entry in self.registry.look_up_by_op_type_and_domain(&node.op_type, domain) {
-            let Some(selector) = &entry.selector else { continue };
             let versions = entry
                 .ops_and_versions
                 .iter()
@@ -679,7 +678,7 @@ impl SelectorActionTransformer {
             if !versions.is_empty() && !version.is_some_and(|v| versions.contains(&v)) {
                 continue;
             }
-            let Some(selection) = selector.select(graph, weights, index) else { continue };
+            let Some(selection) = entry.selector.select(graph, weights, index) else { continue };
             entry.action.run(graph, weights, &selection)?;
             return Ok(true);
         }
@@ -699,10 +698,8 @@ impl GraphTransformer for SelectorActionTransformer {
         level: usize,
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
+        // A node an earlier action removed is skipped by both steps.
         for index in graph.topological_order() {
-            if graph.node(index).is_none() {
-                continue;
-            }
             modified |= recurse(self, graph, weights, index, level)?;
             modified |= self.match_and_process(graph, weights, index)?;
         }
