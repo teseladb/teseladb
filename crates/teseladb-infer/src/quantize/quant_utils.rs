@@ -39,11 +39,11 @@ pub(crate) fn get_qrange(qtype: DataType) -> i32 {
 }
 
 /// NumPy's `minimum` and `maximum`: a NaN on either side gives NaN.
-fn np_minimum(a: f32, b: f32) -> f32 {
+pub(crate) fn np_minimum(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() { f32::NAN } else { a.min(b) }
 }
 
-fn np_maximum(a: f32, b: f32) -> f32 {
+pub(crate) fn np_maximum(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() { f32::NAN } else { a.max(b) }
 }
 

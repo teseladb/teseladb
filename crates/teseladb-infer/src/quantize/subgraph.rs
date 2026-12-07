@@ -220,34 +220,34 @@ impl QModel<'_> {
 
     /// Transposes a weight of `g` in place and moves it to the end of the weights the original sees, ahead of those
     /// that were Constant nodes; the graph input of its name goes away.
+    /// The callers know the weight is there: [`Self::owner`] found it in `g`, or in the weights of `g` it kept. A
+    /// weight whose tensor is outside the table goes away, as nothing can transpose it.
     fn transpose_local(&mut self, g: &mut Graph, name: &str) {
-        let Some(id) = g.value_id(name) else {
-            return;
-        };
-        let Some(at) = g.initializers.iter().position(|i| i.value == id) else {
-            return;
-        };
-        let init = g.initializers.remove(at);
-        let Some(w) = self.table.get(init.tensor as usize) else {
-            return;
-        };
-        let (dims, data) = transposed(w.dtype.size(), &w.dims, &w.data)
-            .unwrap_or((w.dims.clone(), w.data.to_vec()));
-        let dtype = w.dtype;
-        let tensor = u32::try_from(self.table.len()).unwrap_or(u32::MAX);
-        let shape = SymbolicShape::new(dims.iter().map(|&d| Dim::Value(d)).collect()).ok();
-        self.table.push(Weight { name: name.to_string(), dtype, dims, data: Cow::Owned(data) });
-        if let Some(v) = g.values.get_mut(id as usize) {
-            v.ty = Some(ValueType { dtype, shape });
-        }
-        let end = g
-            .initializers
-            .iter()
-            .position(|i| self.constants.contains(&name_of(g, Some(i.value))))
-            .unwrap_or(g.initializers.len());
-        g.initializers.insert(end, Initializer { value: id, tensor });
-        if let Some(j) = g.inputs.iter().position(|&v| v == id) {
-            g.inputs.remove(j);
+        let (moved, kept): (Vec<Initializer>, Vec<Initializer>) =
+            std::mem::take(&mut g.initializers)
+                .into_iter()
+                .partition(|i| name_of(g, Some(i.value)) == name);
+        g.initializers = kept;
+        for init in moved {
+            let Some(w) = self.table.get(init.tensor as usize) else {
+                continue;
+            };
+            let (dims, data) = transposed(w.dtype.size(), &w.dims, &w.data)
+                .unwrap_or((w.dims.clone(), w.data.to_vec()));
+            let dtype = w.dtype;
+            let tensor = u32::try_from(self.table.len()).unwrap_or(u32::MAX);
+            let shape = SymbolicShape::new(dims.iter().map(|&d| Dim::Value(d)).collect()).ok();
+            self.table.push(Weight { name: name.to_string(), dtype, dims, data: Cow::Owned(data) });
+            for v in g.values.iter_mut().filter(|v| v.name == name) {
+                v.ty = Some(ValueType { dtype, shape: shape.clone() });
+            }
+            let end = g
+                .initializers
+                .iter()
+                .position(|i| self.constants.contains(&name_of(g, Some(i.value))))
+                .unwrap_or(g.initializers.len());
+            g.initializers.insert(end, Initializer { value: init.value, tensor });
+            g.inputs.retain(|&v| v != init.value);
         }
     }
 }

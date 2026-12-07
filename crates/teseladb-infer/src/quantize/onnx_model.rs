@@ -99,10 +99,6 @@ impl<'a> QModel<'a> {
         self.initializers.iter().find(|t| t.name == name)
     }
 
-    pub(crate) fn get_initializer_mut(&mut self, name: &str) -> Option<&mut QInit<'a>> {
-        self.initializers.iter_mut().find(|t| t.name == name)
-    }
-
     /// Adds a weight unless one of its name is there.
     pub(crate) fn add_initializer(&mut self, tensor: QInit<'a>) {
         if self.get_initializer(&tensor.name).is_none() {
@@ -115,14 +111,11 @@ impl<'a> QModel<'a> {
         self.initializers.extend(tensors);
     }
 
-    /// Removes the first weight of a name, and the graph input of that name.
+    /// Removes the weight of a name, which its callers know is there (the names of the weights are unique), and the
+    /// graph input of that name.
     pub(crate) fn remove_initializer(&mut self, name: &str) {
-        if let Some(i) = self.initializers.iter().position(|t| t.name == name) {
-            self.initializers.remove(i);
-            if let Some(j) = self.inputs.iter().position(|n| n == name) {
-                self.inputs.remove(j);
-            }
-        }
+        self.initializers.retain(|t| t.name != name);
+        self.inputs.retain(|n| n != name);
     }
 
     /// The graph inputs that are not weights.
@@ -199,19 +192,19 @@ impl<'a> QModel<'a> {
         typed_as
     }
 
-    /// Transposes a 2-D weight of the main graph in place; as the original, removes it and adds it at the end, and
-    /// drops its graph input.
+    /// Transposes the weight of a name, which its callers know is there, in place when it has two dimensions; as the
+    /// original, removes it and adds it at the end, and drops its graph input.
     pub(crate) fn transpose_initializer(&mut self, name: &str) {
-        let Some(b) = self.get_initializer_mut(name) else {
-            return;
-        };
-        if let Some((dims, data)) = transposed(b.dtype.size(), &b.dims, &b.data) {
-            b.dims = dims;
-            b.data = Cow::Owned(data);
-        }
-        let moved = b.clone();
-        self.remove_initializer(name);
-        self.initializers.push(moved);
+        let (moved, kept): (Vec<QInit<'a>>, Vec<QInit<'a>>) =
+            std::mem::take(&mut self.initializers).into_iter().partition(|t| t.name == name);
+        self.initializers = kept;
+        self.inputs.retain(|n| n != name);
+        self.initializers.extend(moved.into_iter().map(|b| {
+            match transposed(b.dtype.size(), &b.dims, &b.data) {
+                Some((dims, data)) => QInit { dims, data: Cow::Owned(data), ..b },
+                None => b,
+            }
+        }));
     }
 
     /// Drops the weights nothing reads, and their graph inputs, as the original's `clean_initializers`.
@@ -341,6 +334,8 @@ pub(crate) fn outer_reads(g: &Graph) -> BTreeSet<String> {
             reads.extend(outer_reads(sub));
         }
     }
-    reads.retain(|n| !n.is_empty() && !defined.contains(n));
+    reads.retain(|n| !defined.contains(n));
+    // A value index outside the graph has the empty name, which names nothing.
+    reads.remove("");
     reads
 }
