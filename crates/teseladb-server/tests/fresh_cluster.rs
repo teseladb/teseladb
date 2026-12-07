@@ -441,6 +441,23 @@ fn carries(r: &Document, code: i32) -> bool {
     is(r) || in_list || in_concern
 }
 
+/// The lines of each node's global log, each with the node's place in `nodes`.
+#[cfg(target_os = "linux")]
+fn logged_lines(nodes: &[NodeProc]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, n) in nodes.iter().enumerate() {
+        let r = Client::new(n).run("admin", Document::new().with("getLog", "global"));
+        if let Some(Value::Array(lines)) = r.get("log") {
+            for l in lines {
+                if let Value::String(s) = l {
+                    out.push(format!("node {k}: {s}"));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The moves and cuts the bulk-write test needs the cluster to have taken (more than these), the
 /// rounds of range changes it always runs, and the most it runs while they are not taken yet.
 #[cfg(target_os = "linux")]
@@ -545,30 +562,22 @@ fn bulk_writes_keep_their_writes_while_their_ranges_are_cut_merged_and_moved() {
     }
     eprintln!("{ran} bulk writes, {failed} failed otherwise, {moved} moves, {cut} cuts");
     assert!(enough(moved, cut), "only {moved} moves and {cut} cuts taken in {round} rounds");
-    // Why each barrier failed, and each change of a range's leader, as the nodes logged them.
-    let why: Vec<String> = match lost.is_empty() {
+    // Each link between these live nodes that went down, always (a drop between live nodes is a
+    // defect to find); and on failure why each barrier failed and each change of a range's leader,
+    // as the nodes logged them.
+    let logged = logged_lines(&nodes);
+    let links = logged.iter().filter(|s| s.contains(teseladb_server::link_log::LINK_DOWN));
+    for l in links {
+        eprintln!("{l}");
+    }
+    let why: Vec<&String> = match lost.is_empty() {
         true => Vec::new(),
-        false => nodes
+        false => logged
             .iter()
-            .enumerate()
-            .flat_map(|(k, n)| {
-                let r = Client::new(n).run("admin", Document::new().with("getLog", "global"));
-                let lines = match r.get("log") {
-                    Some(Value::Array(lines)) => lines.clone(),
-                    _ => Vec::new(),
-                };
-                lines
-                    .into_iter()
-                    .filter_map(|l| match l {
-                        Value::String(s)
-                            if s.contains("barrier")
-                                || s.contains(teseladb_server::leader_log::LEADER_CHANGED) =>
-                        {
-                            Some(format!("node {k}: {s}"))
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
+            .filter(|s| {
+                s.contains("barrier")
+                    || s.contains(teseladb_server::leader_log::LEADER_CHANGED)
+                    || s.contains(teseladb_server::link_log::LINK_DOWN)
             })
             .collect(),
     };

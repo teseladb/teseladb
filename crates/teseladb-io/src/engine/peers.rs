@@ -36,7 +36,7 @@ use teseladb_types::{Nanos, NodeId, Rng};
 use super::accept::listen_concrete;
 use super::blocking;
 use super::connect::socket_address;
-use super::core_loop::{BACKOFF_MAX_MS, BACKOFF_MIN_MS, CoreLogic, MAX_PENDING};
+use super::core_loop::{BACKOFF_MAX_MS, BACKOFF_MIN_MS, CoreLogic, LinkDown, MAX_PENDING};
 use super::post::{CoreIo, Gate, ShardPost, Wake};
 use super::tls_stream::{self, TlsSession};
 use crate::file_send::FileSend;
@@ -59,8 +59,8 @@ const SOURCE_PORTS: std::ops::Range<u32> = 32_768..61_000;
 pub(crate) enum NetEvent {
     /// Bytes read from connection `token`.
     Data(u64, TemporaryBuffer<u8>),
-    /// Connection `token` ended (read or write failed, or the peer closed).
-    Closed(u64),
+    /// Connection `token` ended (read or write failed, or the peer closed), and why.
+    Closed(u64, LinkDown),
     /// A dial this core asked for ended.
     Dialed(NodeId, Result<Established, HandshakeError>),
     /// A connection of a node to this core passed its handshake on this shard.
@@ -563,13 +563,14 @@ async fn reader(
     token: u64,
     io: Rc<CoreIo>,
 ) -> Result<(), ExceptionPtr> {
-    loop {
+    let why = loop {
         match input.read().await {
             Ok(b) if !b.empty() => io.push_net(NetEvent::Data(token, b)),
-            _ => break,
+            Ok(_) => break LinkDown::PeerClosed,
+            Err(e) => break LinkDown::Read(e.to_string()),
         }
-    }
-    io.push_net(NetEvent::Closed(token));
+    };
+    io.push_net(NetEvent::Closed(token, why));
     Ok(())
 }
 
@@ -592,8 +593,8 @@ async fn writer(
         }
         .await;
         batch.clear();
-        if sent.is_err() {
-            io.push_net(NetEvent::Closed(token));
+        if let Err(e) = sent {
+            io.push_net(NetEvent::Closed(token, LinkDown::Write(e.to_string())));
             break;
         }
     }
@@ -710,10 +711,10 @@ impl Net {
                     worked = true;
                     self.on_data(token, buf.as_slice(), logic, now);
                 }
-                NetEvent::Closed(token) => {
+                NetEvent::Closed(token, why) => {
                     worked = true;
                     if self.conns.contains_key(&token) {
-                        self.close(token, logic);
+                        self.close(token, why, logic);
                     }
                 }
                 other => rest.push_back(other),
@@ -733,9 +734,9 @@ impl Net {
         while let Some(ev) = self.events.pop_front() {
             match ev {
                 NetEvent::Data(token, buf) => self.on_data(token, buf.as_slice(), logic, now),
-                NetEvent::Closed(token) => {
+                NetEvent::Closed(token, why) => {
                     if self.conns.contains_key(&token) {
-                        self.close(token, logic);
+                        self.close(token, why, logic);
                     }
                 }
                 NetEvent::Accepted(e) => {
@@ -757,7 +758,9 @@ impl Net {
                         self.queue_on(token, &pending);
                     }
                 }
-                NetEvent::Dialed(node, Err(_)) => self.link_failed(node, logic),
+                NetEvent::Dialed(node, Err(e)) => {
+                    self.link_failed(node, LinkDown::Dial(e.to_string()), logic);
+                }
                 NetEvent::Relayed(r) => self.on_relayed(r, logic, now),
             }
         }
@@ -789,7 +792,7 @@ impl Net {
             }
             Relayed::Closed(from) => {
                 if let Some(&token) = self.relays.get(&from) {
-                    self.close(token, logic);
+                    self.close(token, LinkDown::PeerClosed, logic);
                 }
             }
         }
@@ -833,7 +836,7 @@ impl Net {
     fn deliver<L: CoreLogic>(&mut self, token: u64, logic: &mut L, now: Nanos) -> bool {
         let valid = self.read_frames(token, logic, now);
         if !valid {
-            self.close(token, logic);
+            self.close(token, LinkDown::InvalidFrame, logic);
         }
         valid
     }
@@ -859,12 +862,12 @@ impl Net {
         valid
     }
 
-    /// Closes connection `token`; an outbound one takes its link down.
-    fn close<L: CoreLogic>(&mut self, token: u64, logic: &mut L) {
+    /// Closes connection `token`, which ended for `why`; an outbound one takes its link down.
+    fn close<L: CoreLogic>(&mut self, token: u64, why: LinkDown, logic: &mut L) {
         let conn = self.conns.remove(&token).expect("open connection");
         self.drop_conn(&conn);
         if conn.outbound {
-            self.link_failed(conn.peer, logic);
+            self.link_failed(conn.peer, why, logic);
         }
     }
 
@@ -889,8 +892,9 @@ impl Net {
         }
     }
 
-    /// The outbound link to `node` is down: drop what was queued, tell the logic and redial later.
-    fn link_failed<L: CoreLogic>(&mut self, node: NodeId, logic: &mut L) {
+    /// The outbound link to `node` is down for `why`: drop what was queued, tell the logic and
+    /// redial later.
+    fn link_failed<L: CoreLogic>(&mut self, node: NodeId, why: LinkDown, logic: &mut L) {
         crate::counters::record_peer_link_failed();
         let link = self.links.entry(node).or_insert_with(Link::new);
         let backoff = (link.backoff_ms * 2).clamp(BACKOFF_MIN_MS, BACKOFF_MAX_MS);
@@ -904,7 +908,7 @@ impl Net {
         let jitter = self.rng.range(0, backoff / 2 + 1);
         let at = self.now_ms() + backoff - backoff / 4 + jitter;
         self.backoffs.insert((at, node));
-        logic.peer_unreachable(node);
+        logic.peer_unreachable(node, &why);
     }
 
     /// When the next backoff ends, in nanoseconds of the core's clock.

@@ -72,7 +72,7 @@ pub mod xdp_clients;
 
 pub use core_loop::{
     BACKOFF_MAX_MS, BACKOFF_MIN_MS, CoreInput, CoreLogic, CoreReceiver, CoreSender, CoreSenders,
-    MAX_PENDING, REST_AFTER, REST_TICK, STOP_SETTLE_LIMIT, SendError, core_channel,
+    LinkDown, MAX_PENDING, REST_AFTER, REST_TICK, STOP_SETTLE_LIMIT, SendError, core_channel,
     core_channel_with,
 };
 #[cfg(target_os = "linux")]

@@ -68,6 +68,35 @@ fn a_peer_that_answers_nothing_turns_silent_and_the_others_stay_heard() {
     assert!(c.nodes[&f].core.silent_peers(c.now).is_empty(), "heard again");
 }
 
+/// Each peer a core begins to hold silent is told once, with how long it had not heard it (the
+/// node's log says so): not again while it stays silent, again after it is heard and goes silent
+/// once more.
+#[test]
+fn a_peer_held_silent_is_told_once_with_how_long_it_was_not_heard() {
+    let mut c = Cluster::new(3);
+    let l = c.elect();
+    c.propose(l, b"a").unwrap();
+    c.ticks(400);
+    let f = c.others(l)[0];
+    assert!(c.nodes.get_mut(&f).unwrap().core.take_silenced().is_empty(), "all heard");
+    let g = c.others(l)[1];
+    c.isolate(g);
+    c.ticks(ELECT_WITHIN_TICKS);
+    let told = c.nodes.get_mut(&f).unwrap().core.take_silenced();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].0, g);
+    // The core's silence bound (`SILENT_AFTER`, 500 ms).
+    assert!(told[0].1.as_millis() >= 500, "{:?}", told[0].1);
+    c.ticks(50);
+    assert!(c.nodes.get_mut(&f).unwrap().core.take_silenced().is_empty(), "still silent");
+    c.heal();
+    c.ticks(100);
+    c.isolate(g);
+    c.ticks(ELECT_WITHIN_TICKS);
+    let again = c.nodes.get_mut(&f).unwrap().core.take_silenced();
+    assert_eq!(again.iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec![g]);
+}
+
 /// The last index of a group's log, read on every poll by the views' publication (025 FR-084), is the one its whole
 /// status gives, on the leader and on a follower, before and after a write, and none for a group the core lacks.
 #[test]

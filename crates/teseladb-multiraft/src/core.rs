@@ -366,6 +366,8 @@ pub const PING_EVERY: Nanos = Nanos::from_millis(100);
 /// Silence after which a peer is suspect: several pings lost, below the election timeouts that
 /// follow it (150 to 300 ms by default), so a quiet group elects within about a second.
 pub const SILENT_AFTER: Nanos = Nanos::from_millis(500);
+/// The most peers held silent that [`MultiRaftCore::take_silenced`] keeps between two calls.
+const MAX_SILENCED: usize = 1024;
 
 /// Snapshot file: the group's highest cluster time, the terms of the log up to the snapshot and
 /// the state machine's snapshot.
@@ -491,6 +493,9 @@ pub struct MultiRaftCore<S: StateMachine> {
     unreachable: BTreeSet<NodeId>,
     /// When each peer of this core's groups was last heard from (any frame).
     heard: BTreeMap<NodeId, Nanos>,
+    /// The peers this core began to hold silent ([`SILENT_AFTER`] without a frame), with how long
+    /// it had not heard them: the node's log says it ([`MultiRaftCore::take_silenced`]).
+    silenced: Vec<(NodeId, Nanos)>,
     /// When this core next tells its peers it is alive.
     next_ping: Nanos,
     /// Snapshots not sent because they were below their state machine's floor, by group and
@@ -531,6 +536,13 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// wall clock (ms) when it saw them: what the node's log says of each range's leader change.
     pub fn take_leader_changes(&mut self) -> Vec<(GroupId, LeaderChange, u64)> {
         self.leader_changes.drain(..).collect()
+    }
+
+    /// The peers this core began to hold silent since the last call, each with how long it had
+    /// not heard from it: a node held silent has its ranges' followers here stand as after a
+    /// dropped link, and the node's log says so.
+    pub fn take_silenced(&mut self) -> Vec<(NodeId, Nanos)> {
+        core::mem::take(&mut self.silenced)
     }
 
     /// The node this core belongs to.
@@ -595,6 +607,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
             floor_wait_mark: 0,
             unreachable: BTreeSet::new(),
             heard: BTreeMap::new(),
+            silenced: Vec::new(),
             next_ping: Nanos::ZERO,
             refused: BTreeSet::new(),
             now: Nanos::ZERO,
@@ -1306,7 +1319,14 @@ impl<S: StateMachine> MultiRaftCore<S> {
         if silent.is_empty() {
             return;
         }
-        self.unreachable.extend(silent.iter().copied());
+        for p in &silent {
+            // Only the change: a peer already held unreachable (its link dropped, or silent
+            // before) is not told again; a caller that never takes them keeps a bounded list.
+            if self.unreachable.insert(*p) && self.silenced.len() < MAX_SILENCED {
+                let at = self.heard.get(p).copied().unwrap_or(now);
+                self.silenced.push((*p, now.saturating_since(at)));
+            }
+        }
         let ids: Vec<GroupId> = self.groups.keys().copied().collect();
         for g in ids {
             let grp = self.groups.get_mut(&g).expect("listed");

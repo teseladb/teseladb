@@ -131,6 +131,7 @@ fn a_refused_dial_is_retried(e: &NodeEngine) {
     let (ta, _, _) = stop(e, a);
     let (tb, _, _) = stop(e, b);
     assert!(ta.unreachable.contains(&NodeId(5)));
+    assert_eq!(ta.link_downs[0].1.kind(), "dial", "{:?}", ta.link_downs);
     assert!(tb.last_seen >= 1, "B never heard from A");
 }
 
@@ -194,6 +195,9 @@ fn a_peer_that_goes_away(e: &NodeEngine) {
     }
     let (ta, _, _) = stop(e, a);
     assert!(ta.unreachable.contains(&NodeId(7)));
+    // The first drop says the other node closed the connection (or a write found it gone).
+    let first = ta.link_downs.iter().find(|(n, _)| *n == NodeId(7)).map(|(_, w)| w.kind());
+    assert!(matches!(first, Some("peer-closed" | "write" | "read")), "{:?}", ta.link_downs);
     // The metric counts the link that went down (012 FR-015).
     assert!(teseladb_io::counters::peer_links_failed() > failed);
 }
@@ -234,6 +238,8 @@ fn a_dial_to_another_identity_fails(e: &NodeEngine) {
     thread::sleep(Duration::from_millis(200));
     let (ta, _, _) = stop(e, a);
     assert!(ta.unreachable.contains(&NodeId(31)));
+    let (_, why) = &ta.link_downs[0];
+    assert!(why.to_string().contains("31") && why.kind() == "dial", "{why}");
 }
 
 fn a_slow_reader_gets_everything(e: &NodeEngine) {
@@ -274,6 +280,7 @@ fn garbage_after_the_peers_hello(e: &NodeEngine) {
     thread::sleep(Duration::from_millis(200));
     let (ta, _, _) = stop(e, a);
     assert!(ta.unreachable.contains(&NodeId(25)));
+    assert_eq!(ta.link_downs[0], (NodeId(25), teseladb_io::engine::LinkDown::InvalidFrame));
 }
 
 struct PanicDisk;

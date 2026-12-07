@@ -79,6 +79,7 @@ pub mod kmip;
 pub mod ldap_client;
 pub mod leader_log;
 pub mod leaders;
+pub mod link_log;
 pub mod liveness;
 pub mod local_zone;
 pub mod log;
