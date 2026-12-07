@@ -518,6 +518,9 @@ pub struct MultiRaftCore<S: StateMachine> {
     /// The changes of the leader each group's replica knows, with the core's wall clock when it
     /// saw them, until the host takes them ([`MultiRaftCore::take_leader_changes`]).
     leader_changes: VecDeque<(GroupId, LeaderChange, u64)>,
+    /// The term and the leader a replica knew when it was closed or handed over: opened again
+    /// (here or on the core it was handed to), it starts knowing that leader.
+    known_leaders: BTreeMap<GroupId, (u64, NodeId)>,
 }
 
 /// Leader changes a core keeps while its host does not take them: the oldest go first.
@@ -528,6 +531,12 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// wall clock (ms) when it saw them: what the node's log says of each range's leader change.
     pub fn take_leader_changes(&mut self) -> Vec<(GroupId, LeaderChange, u64)> {
         self.leader_changes.drain(..).collect()
+    }
+
+    /// The node this core belongs to.
+    #[must_use]
+    pub fn node_id(&self) -> NodeId {
+        self.cfg.node_id
     }
 
     fn keep_leader_changes(&mut self, g: GroupId) {
@@ -573,6 +582,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
             snapshot_data: Vec::new(),
             observations: Vec::new(),
             leader_changes: VecDeque::new(),
+            known_leaders: BTreeMap::new(),
             rolled_back: Vec::new(),
             rolled_counts: (0, 0, 0),
             reassembly: Reassembly::default(),
@@ -668,6 +678,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
         let created = self.create_group(desc, sm);
         if new && created.is_err() {
             self.led.remove(&g);
+            self.known_leaders.remove(&g);
         }
         created
     }
@@ -691,6 +702,8 @@ impl<S: StateMachine> MultiRaftCore<S> {
         // A single replica leads without waiting for the election timeout.
         if single {
             raw.campaign_now(&view, &mut self.rng);
+        } else if let Some((term, leader)) = self.known_leaders.remove(&g) {
+            raw.know_leader(term, leader);
         }
         // A log of its own under a state machine with nothing of the range: the founder of a group
         // applies its first entries from a log created now, never from one it had before. A sole
@@ -756,6 +769,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
     fn forget_group(&mut self, g: GroupId) -> Option<Ticket> {
         let ticket = self.store.delete_group(g).ok();
         self.led.remove(&g);
+        self.known_leaders.remove(&g);
         self.received.remove(&g);
         self.snapshot_reqs.remove(&g);
         self.installing_from.remove(&g);
@@ -781,6 +795,11 @@ impl<S: StateMachine> MultiRaftCore<S> {
         let grp = self.groups.get(&g).ok_or(OpError::GroupNotFound)?;
         if self.close_refused(g, grp) {
             return Err(OpError::Busy);
+        }
+        // Opened again on this core, the replica starts knowing the leader it knew.
+        let st = grp.raw.status(&GroupStore::new(&self.store, g));
+        if st.leader.0 != 0 {
+            self.known_leaders.insert(g, (st.hard_state.term, st.leader));
         }
         self.groups.remove(&g);
         self.snapshot_reqs.remove(&g);
@@ -1198,6 +1217,16 @@ impl<S: StateMachine> MultiRaftCore<S> {
             if grp.stopped {
                 continue;
             }
+            // A leader whose node this core still hears (any frame, for any group, within
+            // `SILENT_AFTER`) is alive, only held up: its followers here do not depose it before
+            // `leader_alive_ticks`. A node that dropped its connection or went silent
+            // leaves the election timeout as it is.
+            let leader = grp.raw.leader();
+            let heard = leader.0 != 0
+                && leader != self.cfg.node_id
+                && !self.unreachable.contains(&leader)
+                && self.heard.get(&leader).is_some_and(|at| *at + SILENT_AFTER > now);
+            grp.raw.set_leader_node_heard(heard);
             grp.raw.tick(&GroupStore::new(&self.store, g), &mut self.rng, now);
             self.declare_floor(g);
             self.save_pending_snapshot(g);

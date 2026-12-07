@@ -38,6 +38,11 @@ pub struct GroupImport {
     /// keys was then its node's, and the core that takes it on the same node may win its next
     /// term without the margin over its wall clock (005 FR-005).
     pub led: Option<u64>,
+    /// The term and the leader the replica knew when it was handed over: the copy on the other
+    /// core starts knowing that leader, and does not stand against it before it hears it (a new
+    /// replica that knew no leader stood after one election timeout and deposed a leader that was
+    /// only held up, 11602 in `fresh_cluster`).
+    pub leader: Option<(u64, NodeId)>,
 }
 
 /// The state of a group at one of its entries, taken while it runs (007 FR-011): what an
@@ -199,6 +204,8 @@ impl<S: StateMachine> MultiRaftCore<S> {
             return Err(OpError::Unavailable);
         }
         self.close_group(g)?;
+        // The leader it knew goes with the replica.
+        let leader = self.known_leaders.remove(&g);
         // What this node served of its reads goes with the replica. One that never led keeps
         // nothing: its parent stays in this core.
         let led = self.led.remove(&g).filter(|l| l.parent.is_none()).map(|l| l.term);
@@ -212,7 +219,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
                 .to_vec(),
             false => Vec::new(),
         };
-        Ok(GroupImport { conf, hard, index, term, state, entries, led })
+        Ok(GroupImport { conf, hard, index, term, state, entries, led, leader })
     }
 
     /// Writes group `g` whole to this core's log from `imp`, without starting it:
@@ -240,6 +247,10 @@ impl<S: StateMachine> MultiRaftCore<S> {
         match imp.led {
             Some(term) => self.led.insert(g, Led { term, parent: None }),
             None => self.led.remove(&g),
+        };
+        match imp.leader {
+            Some(known) => self.known_leaders.insert(g, known),
+            None => self.known_leaders.remove(&g),
         };
         Ok(())
     }

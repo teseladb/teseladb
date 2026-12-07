@@ -56,6 +56,14 @@ pub enum LeaderChangeCause {
     LostQuorum,
     /// The leader left the group's voters.
     LeftVoters,
+    /// The leader's hand-over sent its `TimeoutNow` and did not end in time: it stepped down
+    /// rather than take writes a late election of the target would lose.
+    HandOverGivenUp,
+    /// The replica was opened again knowing the leader its earlier copy knew.
+    Reopened,
+    /// It lost its pre-vote, or its election: a lost pre-vote leaves it knowing the leader it
+    /// knew before it stood.
+    PreVoteLost,
 }
 
 /// One change of the leader a node knows for its group.
@@ -104,6 +112,14 @@ impl fmt::Display for LeaderChangeCause {
                 f.write_str("it led without hearing a quorum for too long and stepped down")
             }
             LeaderChangeCause::LeftVoters => f.write_str("the leader left the voters"),
+            LeaderChangeCause::HandOverGivenUp => f.write_str(
+                "its hand-over did not end in time after the target was told to stand, and it \
+                 stepped down",
+            ),
+            LeaderChangeCause::Reopened => {
+                f.write_str("opened again, knowing the leader its earlier copy knew")
+            }
+            LeaderChangeCause::PreVoteLost => f.write_str("it lost the vote it stood for"),
         }
     }
 }

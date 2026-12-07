@@ -37,6 +37,12 @@ pub struct RaftConfig {
     pub step_down_ticks: u32,
     /// Idle ticks before quiescing.
     pub quiesce_after_ticks: u32,
+    /// Ticks without a message of the group's leader after which a follower stands, and gives
+    /// its pre-vote, even though its host still hears the leader's node
+    /// ([`crate::RawNode::set_leader_node_heard`]): the leader's core may be held up by other
+    /// work, and a leader that is alive is not deposed for that. A leader's node that its host
+    /// no longer hears leaves the election timeout as it is.
+    pub leader_alive_ticks: u32,
 }
 
 impl RaftConfig {
@@ -57,6 +63,7 @@ impl RaftConfig {
             check_quorum: true,
             step_down_ticks: 1000,
             quiesce_after_ticks: 200,
+            leader_alive_ticks: 100,
         }
     }
 
@@ -77,6 +84,9 @@ impl RaftConfig {
         }
         if self.election_ticks_max <= self.election_ticks_min {
             return Err("the maximum election timeout has to exceed the minimum");
+        }
+        if self.leader_alive_ticks < self.election_ticks_max {
+            return Err("a follower that hears the leader's node cannot stand before the timeout");
         }
         if self.max_inflight_msgs == 0 || self.max_msg_bytes == 0 {
             return Err("zero flow limits");

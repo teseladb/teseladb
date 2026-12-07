@@ -1926,6 +1926,7 @@ mod tests {
             state: Vec::new(),
             entries: Vec::new(),
             led: None,
+            leader: None,
         };
         let h = Handover {
             group: G,
@@ -1949,6 +1950,7 @@ mod tests {
             state: Vec::new(),
             entries: Vec::new(),
             led: None,
+            leader: None,
         };
         Box::new(Handover {
             group: g,

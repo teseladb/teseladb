@@ -108,6 +108,27 @@ fn a_group_handed_to_another_core_goes_on_there_with_its_raft_state() {
     let _ = l;
 }
 
+/// A group handed to another core starts there knowing the leader its old copy knew: a copy that
+/// knew none stood after one election timeout and deposed a leader that was only held up (11602
+/// in `fresh_cluster`, writes the leader had answered lost).
+#[test]
+fn a_group_handed_to_another_core_starts_knowing_its_leader() {
+    let (mut c, l, f) = cluster_with(2);
+    let old = c.nodes.get_mut(&f).unwrap();
+    let term = old.core.status(G).unwrap().hard_state.term;
+    let imp = old.core.export_group(G).unwrap();
+    assert_eq!(imp.leader, Some((term, l)), "the leader the old copy knew goes with it");
+    let mut disk = MemDisk::new();
+    let (store, _) = CoreStore::recover(&StorageConfig::default(), 1, &mut disk).unwrap();
+    let mut target = MultiRaftCore::new(CoreConfig { core: 1, ..cfg(f.0) }, store, 9);
+    target.import_group(G, imp).unwrap();
+    run_disk(&mut target, &mut disk, &c);
+    assert_eq!(target.take_durable(), vec![Durable::Imported(G)]);
+    let recovered = GroupDesc { group: G, voters: vec![], learners: vec![] };
+    target.create_group(recovered, Appender::default()).unwrap();
+    assert_eq!(target.status(G).unwrap().leader, l, "it starts knowing the leader");
+}
+
 /// A group is exported from a state taken while it ran, with the entries that followed (007
 /// FR-011, H-059 of the native tests): the core that takes it applies them as after a restart.
 /// A group that stopped for its whole export was served by no one meanwhile where it has a

@@ -189,7 +189,10 @@ fn a_leader_cut_off_with_a_clock_ahead_leaves_the_cluster_time_alone() {
     // Longer than the second a jump keeps a clock aside: after it, cut off, the node is its own
     // median.
     c.ticks(300);
-    assert!(c.nodes[&l].core.status(G).is_some_and(|s| s.role == teseladb_raft::Role::Leader));
+    // Out of margin it hands its leadership over; cut off, the hand-over told its target to
+    // stand and never ended, so it stepped down rather than take writes that target's late
+    // election would lose.
+    assert!(c.nodes[&l].core.status(G).is_some_and(|s| s.role != teseladb_raft::Role::Leader));
     let wall = WALL0 + c.now.as_millis();
     let ahead = clock_of(&clocks, l);
     assert!(ahead.physical < wall + AHEAD_MS / 2, "its clock went to {ahead:?} at {wall}");
