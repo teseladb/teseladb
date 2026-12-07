@@ -103,6 +103,122 @@ fn fuse_conv_activation() {
     }
 }
 
+/// A `Conv` of `X` by `W` (with bias `B` of two channels when `bias`), and the `Add` of `A` of `a_dims`; the
+/// convolution's input of `dims` and element type `dtype`; `edit` changes the graph after its types are inferred.
+struct ConvAddCase {
+    x: Vec<usize>,
+    a: Vec<usize>,
+    dtype: DataType,
+    bias: bool,
+    /// Whether the `Add` reads a `Relu` of `A` as its first input.
+    relu_first: bool,
+}
+
+impl ConvAddCase {
+    fn new() -> ConvAddCase {
+        ConvAddCase {
+            x: vec![1, 1, 3, 3],
+            a: vec![1, 2, 2, 2],
+            dtype: DataType::F32,
+            bias: true,
+            relu_first: false,
+        }
+    }
+
+    /// The count of `Add` nodes after the fusion.
+    fn adds_after(&self, edit: impl FnOnce(&mut Graph)) -> usize {
+        const OPSET: i64 = 14;
+        let kernel: Vec<usize> = [2, 1].into_iter().chain(self.x[2..].iter().map(|_| 2)).collect();
+        let mut b = Builder::named("conv_add_case");
+        b.input("X", ty(self.dtype, &self.x));
+        b.input("W", ty(self.dtype, &kernel));
+        b.input("B", ty(self.dtype, &[2]));
+        b.input("A", ty(self.dtype, &self.a));
+        let conv_inputs: &[&str] = if self.bias { &["X", "W", "B"] } else { &["X", "W"] };
+        b.node_in("", OPSET, "conv", "Conv", conv_inputs, &["C"]);
+        if self.relu_first {
+            b.node_in("", OPSET, "relu", "Relu", &["A"], &["R"]);
+            b.node_in("", OPSET, "add", "Add", &["R", "C"], &["Y"]);
+        } else {
+            b.node_in("", OPSET, "add", "Add", &["C", "A"], &["Y"]);
+        }
+        b.output("Y");
+        let (mut g, mut w) = infer(b, OPSET);
+        edit(&mut g);
+        run_levels(&mut g, &mut w, &[&[&ConvAddActivationFusion::default()]]);
+        count(&g, "Add")
+    }
+}
+
+#[test]
+fn conv_add_activation_fusion_needs_two_inputs_of_four_dimensions() {
+    let mut one_d = ConvAddCase::new();
+    one_d.x = vec![1, 1, 3];
+    one_d.a = vec![1, 2, 2];
+    assert_eq!(one_d.adds_after(|_| {}), 1);
+    let mut broadcast = ConvAddCase::new();
+    broadcast.a = vec![2, 1, 1];
+    assert_eq!(broadcast.adds_after(|_| {}), 1);
+    let unknown = ConvAddCase::new();
+    let unknown_dim = |g: &mut Graph| {
+        let id = g.value_id("C").expect("the convolution's output");
+        let dims = vec![Dim::Value(1), Dim::Value(2), Dim::Value(2), Dim::Unknown];
+        let shape = SymbolicShape::new(dims).ok();
+        g.values[id as usize].ty = Some(ValueType { dtype: DataType::F32, shape });
+    };
+    assert_eq!(unknown.adds_after(unknown_dim), 1);
+}
+
+#[test]
+fn conv_add_activation_fusion_needs_a_conv_with_bias_of_single_precision() {
+    let mut no_bias = ConvAddCase::new();
+    no_bias.bias = false;
+    assert_eq!(no_bias.adds_after(|_| {}), 1);
+    let mut double = ConvAddCase::new();
+    double.dtype = DataType::F64;
+    assert_eq!(double.adds_after(|_| {}), 1);
+    let mut relu_first = ConvAddCase::new();
+    relu_first.relu_first = true;
+    assert_eq!(relu_first.adds_after(|_| {}), 0);
+}
+
+/// Changes the graph's `Conv` with `change`.
+fn edit_conv(g: &mut Graph, change: impl FnOnce(&mut crate::model::Node)) {
+    change(g.nodes.iter_mut().find(|n| n.op_type == "Conv").expect("the Conv"));
+}
+
+/// A `Conv` with a stray `channels_last` attribute fuses into the `FusedConv` the executor runs: the original's
+/// `NhwcFusedConv` has no kernel here.
+#[test]
+fn conv_add_activation_fusion_writes_a_fused_conv_whatever_channels_last_says() {
+    for channels_last in [0, 1] {
+        let (mut g, mut w) = conv_add();
+        edit_conv(&mut g, |n| {
+            n.attributes.push(crate::model::Attribute {
+                name: "channels_last".to_string(),
+                value: AttrValue::Int(channels_last),
+            });
+        });
+        run_levels(&mut g, &mut w, &[&[&ConvAddActivationFusion::default()]]);
+        assert_eq!(count(&g, "Add"), 0, "{channels_last}");
+        assert_eq!(count(&g, &contrib("FusedConv")), 1, "{channels_last}");
+        assert_eq!(count(&g, &contrib("NhwcFusedConv")), 0, "{channels_last}");
+    }
+}
+
+#[test]
+fn conv_add_activation_fusion_refuses_a_conv_with_an_activation() {
+    let (mut g, mut w) = conv_add();
+    edit_conv(&mut g, |n| {
+        n.attributes.push(crate::model::Attribute {
+            name: "activation".to_string(),
+            value: AttrValue::String(b"Relu".to_vec()),
+        });
+    });
+    run_levels(&mut g, &mut w, &[&[&ConvAddActivationFusion::default()]]);
+    assert_eq!(count(&g, "Add"), 1);
+}
+
 /// The floats of an attribute of a node.
 fn floats(node: &crate::model::Node, name: &str) -> Vec<f32> {
     match node.attribute(name).map(|a| &a.value) {

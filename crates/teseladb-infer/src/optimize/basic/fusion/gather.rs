@@ -12,7 +12,6 @@
 use std::collections::BTreeMap;
 
 use super::STANDARD;
-use super::utils::dims;
 use crate::model::{AttrValue, Attribute, Node, ValueType, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::{
@@ -178,9 +177,8 @@ fn candidates(graph: &Editor) -> Vec<u32> {
         {
             continue;
         }
-        if let Some(out) = node.outputs.first().copied().flatten() {
-            values.push(out);
-        }
+        // A node with readers has its output.
+        values.extend(node.outputs.first().copied().flatten());
     }
     values
 }
@@ -188,7 +186,12 @@ fn candidates(graph: &Editor) -> Vec<u32> {
 impl GatherSliceToSplitFusion {
     /// The Split of the readers of `value`, when they split it.
     fn fuse(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, value: u32) -> bool {
-        let Some(shape) = dims(graph, Some(value)).map(<[Dim]>::to_vec) else { return false };
+        let typed = graph.value(value).and_then(|v| v.ty.as_ref());
+        let Some((dtype, shape)) =
+            typed.and_then(|t| Some((t.dtype, t.shape.as_ref()?.dims().to_vec())))
+        else {
+            return false;
+        };
         let rank = i64::try_from(shape.len()).unwrap_or(i64::MAX);
         let readers: Vec<(usize, &Node)> = graph
             .consumers(value)
@@ -220,9 +223,6 @@ impl GatherSliceToSplitFusion {
             return false;
         }
         let readers: Vec<usize> = readers.into_iter().map(|(i, _)| i).collect();
-        let Some(dtype) = graph.value(value).and_then(|v| v.ty.as_ref()).map(|t| t.dtype) else {
-            return false;
-        };
         let axis_usize = usize::try_from(axis).unwrap_or(0);
         let mut outputs = Vec::with_capacity(parts.len());
         let mut lengths = Vec::with_capacity(parts.len());
