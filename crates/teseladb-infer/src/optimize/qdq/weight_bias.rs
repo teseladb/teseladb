@@ -39,21 +39,20 @@ fn quantization_parameter(data: &[f32]) -> (f32, i8) {
 
 /// Whether the only reader of the output of a node is a Q node, through Relu or Clip nodes with one reader each, as the
 /// original's `IsNoBranchPathToQuantizeLinear`.
-fn is_no_branch_path_to_quantize_linear(graph: &Editor, node: usize) -> bool {
-    let mut current = node;
+fn is_no_branch_path_to_quantize_linear(graph: &Editor, node: &Node) -> bool {
+    let mut n = node;
     loop {
-        let Some(n) = graph.node(current) else { return false };
         let [Some(output)] = n.outputs[..] else { return false };
-        let consumers = graph.consumers(output);
-        let [consumer] = consumers[..] else { return false };
-        let Some(c) = graph.node(consumer) else { return false };
+        let consumers: Vec<&Node> =
+            graph.consumers(output).into_iter().filter_map(|c| graph.node(c)).collect();
+        let [c] = consumers[..] else { return false };
         if c.op_type == Q_OP_NAME {
             return true;
         }
         if c.op_type != "Relu" && c.op_type != "Clip" {
             return false;
         }
-        current = consumer;
+        n = c;
     }
 }
 
@@ -209,9 +208,14 @@ fn quantize_bias(
 
 /// Quantizes the weight and bias of one node; whether it changed the graph.
 fn apply_to_node(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, index: usize) -> bool {
-    let Some(node) = graph.node(index).cloned() else { return false };
-    if !matches!(node.op_type.as_str(), "Conv" | "ConvTranspose" | "Gemm") || node.inputs.len() < 2
-    {
+    let Some(node) = graph
+        .node(index)
+        .filter(|n| matches!(n.op_type.as_str(), "Conv" | "ConvTranspose" | "Gemm"))
+        .cloned()
+    else {
+        return false;
+    };
+    if node.inputs.len() < 2 {
         return false;
     }
     let producer_of = |input: usize| {
@@ -225,7 +229,7 @@ fn apply_to_node(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, index: usize
     };
     let Some(input_scale) = dq_0.inputs.get(SCALE_ID).copied().flatten() else { return false };
     if !graph.value(input_scale).is_some_and(is_scalar)
-        || !is_no_branch_path_to_quantize_linear(graph, index)
+        || !is_no_branch_path_to_quantize_linear(graph, &node)
     {
         return false;
     }
@@ -289,10 +293,8 @@ impl GraphTransformer for WeightBiasQuantization {
         level: usize,
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
+        // A quantization adds nodes and removes none, so every node of the order is still there.
         for node in graph.topological_order() {
-            if graph.node(node).is_none() {
-                continue;
-            }
             modified |= recurse(self, graph, weights, node, level)?;
             modified |= apply_to_node(graph, weights, node);
         }

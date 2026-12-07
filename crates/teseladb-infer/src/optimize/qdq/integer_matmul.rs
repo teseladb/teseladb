@@ -26,12 +26,11 @@ const CONTRIB: &str = teseladb_names::ONNX_DOMAIN_CONTRIB;
 
 /// The first node of operator `op` among those that write the inputs of a node, as the original's
 /// `FirstParentByType`.
-fn first_parent_by_type(graph: &Editor, node: usize, op: &str) -> Option<usize> {
+fn first_parent_by_type<'g>(graph: &'g Editor, node: usize, op: &str) -> Option<(usize, &'g Node)> {
     graph
         .input_edges(node)
         .iter()
-        .map(|e| e.src)
-        .find(|&src| graph.node(src).is_some_and(|n| n.op_type == op))
+        .find_map(|e| graph.node(e.src).filter(|n| n.op_type == op).map(|n| (e.src, n)))
 }
 
 /// The first node of operator `op` among those that read a node, as the original's `FirstChildByType`.
@@ -55,8 +54,8 @@ fn check_bias_shape(graph: &Editor, value: Option<u32>) -> bool {
     rest.iter().all(|d| *d == Dim::Value(1)) && matches!(last, Dim::Value(n) if *n > 1)
 }
 
-/// The constant bias of the Add that alone reads node `mul`, and its input there.
-fn bias_add(graph: &Editor, mul: usize) -> Option<(usize, usize)> {
+/// The Add that alone reads node `mul`, with its constant bias.
+fn bias_add(graph: &Editor, mul: usize) -> Option<(usize, Option<u32>, Vec<Option<u32>>)> {
     if !graph.check_output_edges(mul, 1) {
         return None;
     }
@@ -66,7 +65,7 @@ fn bias_add(graph: &Editor, mul: usize) -> Option<(usize, usize)> {
         let candidate = node.inputs.get(idx).copied().flatten();
         let name = candidate.map(|v| graph.value_name(v)).unwrap_or_default();
         (graph.constant_initializer(name, true).is_some() && check_bias_shape(graph, candidate))
-            .then_some((add, idx))
+            .then(|| (add, candidate, node.outputs.clone()))
     })
 }
 
@@ -91,15 +90,16 @@ fn contrib_node(
 
 /// The fusion at node `mul`; whether it made one.
 fn fuse_matmul_integer_to_float(graph: &mut Editor, mul: usize) -> bool {
-    let Some(mul_node) = graph.node(mul) else { return false };
     // The original also skips a Mul of half precision; the executor's graphs hold none, the importer turns them into
     // single precision.
-    if !is_supported_optype_version_and_domain(mul_node, "Mul", &[7, 13, 14], "") {
+    if graph.op_node(mul, "Mul", &[7, 13, 14], "").is_none() {
         return false;
     }
-    let Some(cast) = first_parent_by_type(graph, mul, "Cast") else { return false };
-    let Some(matmul) = first_parent_by_type(graph, cast, "MatMulInteger") else { return false };
-    let Some(mul_right) = first_parent_by_type(graph, mul, "Mul") else { return false };
+    let Some((cast, _)) = first_parent_by_type(graph, mul, "Cast") else { return false };
+    let Some((matmul, mm)) = first_parent_by_type(graph, cast, "MatMulInteger") else {
+        return false;
+    };
+    let Some((mul_right, right)) = first_parent_by_type(graph, mul, "Mul") else { return false };
     if !graph.check_output_edges(cast, 1)
         || !graph.check_output_edges(matmul, 1)
         || !graph.check_output_edges(mul_right, 1)
@@ -107,7 +107,6 @@ fn fuse_matmul_integer_to_float(graph: &mut Editor, mul: usize) -> bool {
         return false;
     }
     let add = bias_add(graph, mul);
-    let (Some(mm), Some(right)) = (graph.node(matmul), graph.node(mul_right)) else { return false };
     let input = |n: &Node, i: usize| n.inputs.get(i).copied().flatten();
     let mut inputs = vec![input(mm, 0), input(mm, 1), input(right, 0), input(right, 1), None, None];
     if mm.inputs.len() >= 3 {
@@ -116,17 +115,16 @@ fn fuse_matmul_integer_to_float(graph: &mut Editor, mul: usize) -> bool {
             inputs[5] = input(mm, 3);
         }
     }
-    let outputs = match add {
-        Some((add, idx)) => {
-            let Some(add_node) = graph.node(add) else { return false };
-            inputs.push(input(add_node, idx));
-            add_node.outputs.clone()
+    let outputs = match &add {
+        Some((_, bias, add_outputs)) => {
+            inputs.push(*bias);
+            add_outputs.clone()
         }
         None => graph.node(mul).map(|n| n.outputs.clone()).unwrap_or_default(),
     };
     let name = mm.name.clone();
     let mut remove = vec![matmul, cast, mul_right, mul];
-    remove.extend(add.map(|(a, _)| a));
+    remove.extend(add.map(|(a, _, _)| a));
     for node in remove {
         graph.remove_node(node);
     }
@@ -136,14 +134,13 @@ fn fuse_matmul_integer_to_float(graph: &mut Editor, mul: usize) -> bool {
 
 /// The fusion at node `node`; whether it made one.
 fn fuse_dynamic_quantize_matmul(graph: &mut Editor, node: usize) -> bool {
-    let Some(mtf) = graph.node(node) else { return false };
-    if !is_supported_optype_version_and_domain(mtf, "MatMulIntegerToFloat", &[1], CONTRIB)
-        || mtf.inputs.len() < 5
-    {
+    let Some(mtf) = graph.op_node(node, "MatMulIntegerToFloat", &[1], CONTRIB) else {
+        return false;
+    };
+    if mtf.inputs.len() < 5 {
         return false;
     }
-    let Some(dql) = graph.input_node(node, 0) else { return false };
-    let Some(dql_node) = graph.node(dql) else { return false };
+    let Some((dql, dql_node)) = graph.input_node_ref(node, 0) else { return false };
     if !is_supported_optype_version_and_domain(dql_node, "DynamicQuantizeLinear", &[11], "")
         || !graph.check_output_edges(dql, dql_node.outputs.len())
     {

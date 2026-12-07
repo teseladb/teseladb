@@ -12,7 +12,7 @@
 //! raised by 128 the same way, or one of 128 when it had none. The plan does that conversion for the 8-bit products of
 //! a model on the CPUs where their sums saturate (`plan::cpu_adjust`).
 
-use crate::model::Weight;
+use crate::model::{Node, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::Editor;
 use crate::optimize::node_unit::{INPUT_ID, ZERO_POINT_ID, match_dq_node, match_q_node};
@@ -43,10 +43,12 @@ fn constant_i8(graph: &Editor, weights: &[Weight<'_>], value: Option<u32>) -> Op
 
 /// The Q node `q` and the DQ node `dq` with one `u8` zero point, as the original's `QDQ_S8_to_U8`; whether it changed
 /// them.
-fn qdq_s8_to_u8(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, q: usize, dq: usize) -> bool {
-    let (Some(q_node), Some(dq_node)) = (graph.node(q).cloned(), graph.node(dq).cloned()) else {
-        return false;
-    };
+fn qdq_s8_to_u8(
+    graph: &mut Editor,
+    weights: &mut Vec<Weight<'_>>,
+    (q, q_node): (usize, &Node),
+    (dq, dq_node): (usize, &Node),
+) -> bool {
     if q_node.inputs.len() != INPUTS_WITH_ZERO_POINT
         || !(INPUTS_WITHOUT_ZERO_POINT..=INPUTS_WITH_ZERO_POINT).contains(&dq_node.inputs.len())
     {
@@ -100,11 +102,10 @@ fn qdq_s8_to_u8(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, q: usize, dq:
 pub(super) fn convert_s8_weight_to_u8(
     graph: &mut Editor,
     weights: &mut Vec<Weight<'_>>,
-    node: usize,
+    (node, n): (usize, &Node),
     weight: usize,
     zero_point: usize,
 ) -> bool {
-    let Some(n) = graph.node(node).cloned() else { return false };
     let Some(&weight_value) = n.inputs.get(weight) else { return false };
     let Some(tensor) = constant_i8(graph, weights, weight_value) else { return false };
     let zp_value = n.inputs.get(zero_point).copied().flatten();
@@ -160,21 +161,24 @@ impl GraphTransformer for QdqS8ToU8Transformer {
         level: usize,
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
+        // The transformer changes inputs and outputs and removes no node, so every node of the order is still there.
         for index in graph.topological_order() {
-            if graph.node(index).is_none() {
-                continue;
-            }
             modified |= recurse(self, graph, weights, index, level)?;
-            let Some(node) = graph.node(index).cloned() else { continue };
-            if match_q_node(&node) && graph.check_output_edges(index, 1) {
-                let dq = graph.output_edges(index).first().map(|e| e.dst);
-                if let Some(dq) = dq.filter(|&d| graph.node(d).is_some_and(match_dq_node)) {
-                    modified |= qdq_s8_to_u8(graph, weights, index, dq);
+            let node = graph.found_node(index, TRANSFORMER_NAME)?;
+            if match_q_node(node) && graph.check_output_edges(index, 1) {
+                let pair = graph
+                    .single_reader(index)
+                    .filter(|(_, d)| match_dq_node(d))
+                    .map(|(dq, dq_node)| (node.clone(), dq, dq_node.clone()));
+                if let Some((q_node, dq, dq_node)) = pair {
+                    modified |= qdq_s8_to_u8(graph, weights, (index, &q_node), (dq, &dq_node));
                 }
                 continue;
             }
-            if self.weights_to_u8 && match_dq_node(&node) {
-                modified |= convert_s8_weight_to_u8(graph, weights, index, INPUT_ID, ZERO_POINT_ID);
+            if self.weights_to_u8 && match_dq_node(node) {
+                let dq = node.clone();
+                modified |=
+                    convert_s8_weight_to_u8(graph, weights, (index, &dq), INPUT_ID, ZERO_POINT_ID);
             }
         }
         Ok(modified)
