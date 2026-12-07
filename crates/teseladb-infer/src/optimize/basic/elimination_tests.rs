@@ -832,6 +832,36 @@ fn cse(graph: &mut Graph, weights: &mut Vec<Weight<'_>>) {
         .expect("the transformer applies");
 }
 
+/// Two ConstantOfShape nodes of the same shape: merged when their values are the same tensor of one element, kept
+/// for another value, another type, or a tensor of more elements (026 T374).
+#[test]
+fn cse_compares_tensor_attributes_of_one_element() {
+    use crate::model::TensorValue;
+    let tensor = |dtype: DataType, dims: &[usize], data: &[u8]| {
+        AttrValue::Tensor(TensorValue::Inline { dtype, dims: dims.to_vec(), data: data.to_vec() })
+    };
+    let one = tensor(DataType::F32, &[1], &1f32.to_le_bytes());
+    let cases = [
+        (one.clone(), 1),
+        (tensor(DataType::F32, &[1], &2f32.to_le_bytes()), 2),
+        (tensor(DataType::I32, &[1], &1i32.to_le_bytes()), 2),
+        (tensor(DataType::F32, &[2], &[1f32.to_le_bytes(), 1f32.to_le_bytes()].concat()), 2),
+    ];
+    for (other, left) in cases {
+        let mut b = Builder::named("constant_of_shape");
+        b.input("shape", ty(DataType::I64, &[2]));
+        let first = b.node("first", "ConstantOfShape", &["shape"], &["a"]);
+        b.attribute(first, "value", one.clone());
+        let second = b.node("second", "ConstantOfShape", &["shape"], &["b"]);
+        b.attribute(second, "value", other.clone());
+        b.node("sum", "Sum", &["a", "b"], &["y"]);
+        b.output("y");
+        let (mut g, mut w) = (b.graph, b.weights);
+        cse(&mut g, &mut w);
+        assert_eq!(count(&g, "ConstantOfShape"), left, "{other:?}");
+    }
+}
+
 #[test]
 fn cse_graph_output() {
     let (mut g, mut w) = load_graph(graph_file!("cse_graph_output"));

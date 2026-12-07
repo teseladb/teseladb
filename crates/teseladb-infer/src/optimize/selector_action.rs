@@ -129,12 +129,6 @@ impl NodesToOptimize {
         self.nodes.get(index).copied().flatten()
     }
 
-    /// The node that feeds input `index`.
-    #[must_use]
-    pub fn input(&self, index: usize) -> Option<usize> {
-        self.get(index)
-    }
-
     /// The target.
     #[must_use]
     pub fn target(&self) -> usize {

@@ -99,14 +99,11 @@ fn clean_up_node_sequence(
             };
             match source {
                 Some(edge) if seconds.len() == 1 => {
-                    // The node before the pair writes the graph output; what read its old output reads it too.
+                    // The node before the pair writes the graph output. The pair alone read its old output (the scale
+                    // and zero point of a supported pair are weights, so the one edge in is that of the input), so no
+                    // other reader follows it.
                     if let Some(src) = graph.node_mut(edge.src) {
                         src.outputs[edge.src_output] = Some(output);
-                    }
-                    for reader in graph.consumers(edge.value) {
-                        if reader != first {
-                            rename_input(graph, reader, edge.value, output);
-                        }
                     }
                 }
                 _ => {
@@ -131,17 +128,6 @@ fn clean_up_node_sequence(
     }
     graph.remove_node(first);
     true
-}
-
-/// Node `node` reads `new` where it read `old`.
-fn rename_input(graph: &mut Editor, node: usize, old: u32, new: u32) {
-    if let Some(n) = graph.node_mut(node) {
-        for input in &mut n.inputs {
-            if *input == Some(old) {
-                *input = Some(new);
-            }
-        }
-    }
 }
 
 impl GraphTransformer for QdqFinalCleanup {
