@@ -257,7 +257,7 @@ impl DqToLookPast {
     pub fn set_transposed_input(
         &mut self,
         api: &mut Api<'_, '_, '_>,
-        new_input: u32,
+        new_input: Option<u32>,
         perm_inv: &[i64],
     ) {
         if self.info.mode == QuantizationMode::PerAxis {
@@ -266,11 +266,12 @@ impl DqToLookPast {
         self.set_updated_input(api, new_input);
     }
 
-    /// The node reads `new_input`, the unsqueezed input; its axis and output shape follow.
+    /// The node reads `new_input`, the unsqueezed input (missing when the Squeeze it replaces read nothing); its axis
+    /// and output shape follow.
     pub fn set_unsqueezed_input(
         &mut self,
         api: &mut Api<'_, '_, '_>,
-        new_input: u32,
+        new_input: Option<u32>,
         positive_axes: &[i64],
     ) {
         if self.info.mode == QuantizationMode::PerAxis {
@@ -279,10 +280,10 @@ impl DqToLookPast {
         self.set_updated_input(api, new_input);
     }
 
-    fn set_updated_input(&self, api: &mut Api<'_, '_, '_>, new_input: u32) {
-        api.set_input(self.dq, 0, Some(new_input));
+    fn set_updated_input(&self, api: &mut Api<'_, '_, '_>, new_input: Option<u32>) {
+        api.set_input(self.dq, 0, new_input);
         api.set_attr_int(self.dq, "axis", self.info.norm_axis);
-        let shape = api.shape(new_input);
+        let shape = new_input.and_then(|v| api.shape(v));
         api.set_shape(self.out, shape.as_deref());
     }
 }

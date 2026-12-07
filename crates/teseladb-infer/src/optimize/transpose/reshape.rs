@@ -9,41 +9,51 @@ use super::util::{
 };
 use crate::tensor::DataType;
 
-/// Removes a transpose and the node after it, a transpose or a reshape, whose effects cancel.
+/// Removes a transpose and the node after it, a transpose or a reshape, whose effects cancel. A second node that
+/// writes nothing goes as well.
 fn remove_canceling_transpose_nodes(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) {
     let api = &mut ctx.api;
-    // The first transpose reads its input and the second node writes its output: the handler's caller checked both.
-    let (Some(transpose_input), Some(node_output)) =
+    // The first transpose reads its input: the handler's caller found its `perm` with `perm_attr_if_valid`.
+    if let (Some(transpose_input), Some(node_output)) =
         (api.input(args.transpose, 0), api.outputs(args.node)[0])
-    else {
-        return;
-    };
-    let consumers = api.value_consumers(node_output);
-    if consumers.comprehensive {
-        replace_value_references(api, &consumers.nodes, node_output, transpose_input);
-    } else {
-        // The output of the second node must keep its name, a graph output most often: move it to the node that
-        // writes the input of the first transpose.
-        let input_consumers = api.value_consumers(transpose_input);
-        let input_node = api.producer(Some(transpose_input));
-        if let Some(p) = input_node
-            && input_consumers.comprehensive
-        {
-            api.set_input(args.node, 0, None);
-            replace_value_references(api, &input_consumers.nodes, transpose_input, node_output);
-            let outputs = api.outputs(p);
-            let i =
-                outputs.iter().position(|o| *o == Some(transpose_input)).unwrap_or(outputs.len());
-            api.move_output(args.node, 0, p, i);
-        } else {
-            // Both values must stay, graph outputs both: an Identity between them.
-            let identity = api.add_node("Identity", "Identity", &[None], 1, "");
-            api.move_output(args.node, 0, identity, 0);
-            api.set_input(identity, 0, Some(transpose_input));
-        }
+    {
+        redirect_readers(api, args.node, node_output, transpose_input);
     }
     api.remove_node(args.node);
     remove_transpose_if_unread(api, args.transpose);
+}
+
+/// The readers of `node_output`, the output of the second of two canceling nodes, read `transpose_input`, the input of
+/// the first.
+fn redirect_readers(
+    api: &mut super::api::Api<'_, '_, '_>,
+    node: usize,
+    node_output: u32,
+    transpose_input: u32,
+) {
+    let consumers = api.value_consumers(node_output);
+    if consumers.comprehensive {
+        replace_value_references(api, &consumers.nodes, node_output, transpose_input);
+        return;
+    }
+    // The output of the second node must keep its name, a graph output most often: move it to the node that writes
+    // the input of the first transpose.
+    let input_consumers = api.value_consumers(transpose_input);
+    let input_node = api.producer(Some(transpose_input));
+    if let Some(p) = input_node
+        && input_consumers.comprehensive
+    {
+        api.set_input(node, 0, None);
+        replace_value_references(api, &input_consumers.nodes, transpose_input, node_output);
+        let outputs = api.outputs(p);
+        let i = outputs.iter().position(|o| *o == Some(transpose_input)).unwrap_or(outputs.len());
+        api.move_output(node, 0, p, i);
+    } else {
+        // Both values must stay, graph outputs both: an Identity between them.
+        let identity = api.add_node("Identity", "Identity", &[None], 1, "");
+        api.move_output(node, 0, identity, 0);
+        api.set_input(identity, 0, Some(transpose_input));
+    }
 }
 
 /// Removes the first transpose when nothing reads its output any more; a transpose has its output.
@@ -205,8 +215,11 @@ pub(super) fn split_groups(transposed: &[i64], requested: &[i64]) -> Option<Vec<
 /// Transpose.
 fn handle_reshape_split(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) -> bool {
     let api = &mut ctx.api;
-    let Some(transpose_input) = api.input(args.transpose, 0) else { return false };
-    let Some(input_shape) = api.shape(transpose_input).filter(|s| s.iter().all(|&d| d >= 0)) else {
+    // The transpose reads its input: the handler's caller found its `perm` with `perm_attr_if_valid`.
+    let transpose_input = api.input(args.transpose, 0);
+    let Some(input_shape) =
+        transpose_input.and_then(|v| api.shape(v)).filter(|s| s.iter().all(|&d| d >= 0))
+    else {
         return false;
     };
     let rank = args.perm.len();
@@ -238,7 +251,7 @@ fn handle_reshape_split(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) -> bool {
         }
     }
     let new_shape_value = api.add_initializer_i64(&[to_i64(new_shape.len())], &new_shape);
-    api.set_input(args.node, 0, Some(transpose_input));
+    api.set_input(args.node, 0, transpose_input);
     api.set_input(args.node, 1, Some(new_shape_value));
     if !api.has_value_consumers(old_shape) {
         api.remove_initializer(old_shape);

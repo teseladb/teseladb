@@ -233,10 +233,10 @@ fn try_remove_empty_dq_q(ctx: &mut Ctx<'_, '_, '_>, q: usize) -> bool {
     else {
         return false;
     };
+    let Some(q_output) = api.outputs(q)[0] else { return false };
     if output_single_consumer(api, dq, 0).is_none() || !check_qdq_node_pair_match(api, dq, q) {
         return false;
     }
-    let Some(q_output) = api.outputs(q)[0] else { return false };
     let q_consumers = api.value_consumers(q_output);
     let dq_input = api.input(dq, 0);
     if q_consumers.comprehensive && q_consumers.nodes.len() == 1 {
@@ -482,8 +482,9 @@ pub fn optimize_impl(ctx: &mut Ctx<'_, '_, '_>) -> bool {
     if !have_dq {
         return changed;
     }
+    // A fold removes only the node it folds: every node of the list is still there when reached.
     for node in ctx.api.nodes() {
-        if ctx.api.editor.node(node).is_some() && try_constant_fold_node(ctx, node) {
+        if try_constant_fold_node(ctx, node) {
             changed = true;
         }
     }

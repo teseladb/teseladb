@@ -490,8 +490,6 @@ impl<'e, 'w, 'a> Api<'e, 'w, 'a> {
     /// `dst` takes the type and shape of `src`, when `src` has one.
     pub fn copy_value_info(&mut self, src: u32, dst: u32) {
         let Some(ty) = self.value_ref(src).and_then(|v| v.ty.clone()) else { return };
-        if let Some(v) = self.editor.values.get_mut(dst as usize) {
-            v.ty = Some(ty);
-        }
+        self.editor.values[dst as usize].ty = Some(ty);
     }
 }

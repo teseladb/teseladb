@@ -123,7 +123,7 @@ pub fn unsqueeze_input(ctx: &mut Ctx<'_, '_, '_>, node: usize, i: usize, axes: &
         let new_shape = unsqueeze_shape(&constant.shape, axes);
         api.reshape_initializer(value_to_modify, &new_shape);
         if let Some(dq) = &mut dq_to_look_past {
-            dq.set_unsqueezed_input(api, value_to_modify, axes);
+            dq.set_unsqueezed_input(api, Some(value_to_modify), axes);
         }
         api.set_input(node, i, Some(input));
         return;
@@ -147,9 +147,7 @@ pub fn unsqueeze_input(ctx: &mut Ctx<'_, '_, '_>, node: usize, i: usize, axes: &
         let squeeze_axes = read_from_attr_or_input(api, p, "axes", 1, 13);
         if squeeze_axes.as_deref() == Some(axes) {
             if let Some(dq) = &mut dq_to_look_past {
-                if let Some(pre) = p_inputs[0] {
-                    dq.set_unsqueezed_input(api, pre, axes);
-                }
+                dq.set_unsqueezed_input(api, p_inputs[0], axes);
                 api.set_input(node, i, Some(dq.output()));
             } else {
                 api.set_input(node, i, p_inputs[0]);
@@ -158,8 +156,8 @@ pub fn unsqueeze_input(ctx: &mut Ctx<'_, '_, '_>, node: usize, i: usize, axes: &
                 && consumers.nodes.len() == usize::from(dq_to_look_past.is_some())
             {
                 api.remove_node(p);
-                if opset >= 13
-                    && let Some(axes_value) = p_inputs.get(1).copied().flatten()
+                // Before opset 13 the axes are an attribute and the Squeeze has no second input.
+                if let Some(axes_value) = p_inputs.get(1).copied().flatten()
                     && !api.has_value_consumers(axes_value)
                 {
                     api.remove_initializer(axes_value);
@@ -283,7 +281,7 @@ pub fn transpose_input(
                 }
                 api.transpose_initializer(to_modify, perm);
                 if let Some(dq) = &mut dq_to_look_past {
-                    dq.set_transposed_input(api, to_modify, perm_inv);
+                    dq.set_transposed_input(api, Some(to_modify), perm_inv);
                     reconnect_dq = None;
                 }
             }
@@ -319,10 +317,9 @@ pub fn transpose_input(
     {
         let pre_transpose = api.input(p, 0);
         if perm2 == perm_inv {
+            // `perm_attr_if_valid` found the Transpose's input: `pre_transpose` is there.
             if let Some(dq) = &mut dq_to_look_past {
-                if let Some(pre) = pre_transpose {
-                    dq.set_transposed_input(api, pre, perm_inv);
-                }
+                dq.set_transposed_input(api, pre_transpose, perm_inv);
                 api.set_input(node, i, Some(dq.output()));
             } else {
                 api.set_input(node, i, pre_transpose);

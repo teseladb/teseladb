@@ -224,3 +224,71 @@ fn an_empty_pair_before_a_graph_output_goes_when_its_parent_has_one_reader() {
         });
     }
 }
+
+/// Nodes that write nothing: a QuantizeLinear after a DequantizeLinear, a Transpose after one, and the
+/// QuantizeLinear after a Transpose that gets its pair.
+#[test]
+fn units_of_nodes_that_write_nothing() {
+    let mut b = Builder::named("q_no_output");
+    b.input("x", ty(DataType::U8, &[4]));
+    b.f32_weight("scale", &[], &[0.5]);
+    b.u8_weight("zp", 0);
+    b.node("dq", "DequantizeLinear", &["x", "scale", "zp"], &["d"]);
+    b.node("q", "QuantizeLinear", &["d", "scale", "zp"], &[""]);
+    with_ctx(b, |ctx| {
+        assert!(!fix_qdq_node_units(ctx));
+        assert_eq!(count(ctx, "QuantizeLinear"), 1);
+    });
+    let b = dq_transpose(|b| b.graph.nodes[1].outputs = vec![None]);
+    with_ctx(b, |ctx| {
+        assert!(!fix_qdq_node_units(ctx));
+        assert_eq!(count(ctx, "QuantizeLinear"), 0);
+    });
+    let b = transpose_q(|b, q| {
+        b.graph.nodes[q].outputs = vec![None];
+        b.graph.outputs.clear();
+    });
+    with_ctx(b, |ctx| {
+        assert!(fix_qdq_node_units(ctx));
+        assert_eq!((count(ctx, "QuantizeLinear"), count(ctx, "DequantizeLinear")), (2, 1));
+    });
+}
+
+/// A DequantizeLinear and QuantizeLinear in a cycle: the repair of the Q removes the DQ the list reaches after it.
+#[test]
+fn a_pair_in_a_cycle_is_removed_once() {
+    let mut b = Builder::named("cycle");
+    b.f32_weight("scale", &[], &[0.5]);
+    b.u8_weight("zp", 0);
+    b.typed("y", ty(DataType::U8, &[4]));
+    b.node("q", "QuantizeLinear", &["d", "scale", "zp"], &["y"]);
+    b.node("dq", "DequantizeLinear", &["y", "scale", "zp"], &["d"]);
+    with_ctx(b, |ctx| {
+        assert!(fix_qdq_node_units(ctx));
+        assert_eq!(ctx.api.nodes().len(), 0);
+    });
+}
+
+/// Two Transposes in a cycle: the push of the first removes the second, which the pass then skips.
+#[test]
+fn transposes_in_a_cycle_are_reached_once() {
+    let mut b = Builder::named("cycle");
+    b.typed("a", ty(DataType::F32, &[2, 3]));
+    b.typed("c", ty(DataType::F32, &[3, 2]));
+    let t1 = b.node("t1", "Transpose", &["c"], &["a"]);
+    b.attribute(t1, "perm", AttrValue::Ints(vec![1, 0]));
+    let t2 = b.node("t2", "Transpose", &["a"], &["c"]);
+    b.attribute(t2, "perm", AttrValue::Ints(vec![1, 0]));
+    with_ctx(b, |ctx| {
+        assert!(crate::optimize::transpose::optimize::optimize_impl(ctx));
+        assert!(count(ctx, "Transpose") < 2);
+    });
+}
+
+#[test]
+fn a_constant_fold_of_a_node_that_writes_nothing_does_not_apply() {
+    let (mut b, node) = fold_case("Transpose", false, false, false);
+    b.attribute(node, "perm", AttrValue::Ints(vec![1, 0]));
+    b.graph.nodes[node].outputs = vec![None];
+    with_ctx(b, |ctx| assert!(!try_constant_fold_node(ctx, node)));
+}
