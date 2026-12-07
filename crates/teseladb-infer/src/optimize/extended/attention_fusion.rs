@@ -165,13 +165,10 @@ fn i64_bytes(values: &[i64]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// A type of fixed sizes.
-fn fixed_type(dtype: DataType, dims: &[i64]) -> Option<ValueType> {
-    let dims = dims
-        .iter()
-        .map(|&d| usize::try_from(d).ok().map(Dim::Value))
-        .collect::<Option<Vec<_>>>()?;
-    Some(ValueType { dtype, shape: SymbolicShape::new(dims).ok() })
+/// A type of the sizes `dims`, which are known and not negative.
+fn fixed_type(dtype: DataType, dims: &[i64]) -> ValueType {
+    let dims = dims.iter().map(|&d| usize::try_from(d).map_or(Dim::Unknown, Dim::Value)).collect();
+    ValueType { dtype, shape: SymbolicShape::new(dims).ok() }
 }
 
 /// The projection a fused packed attention writes through: what it reads and writes.
@@ -191,31 +188,25 @@ fn create_normalized_projection_gemm(
     projection_input: u32,
     projection: &Projection,
 ) -> bool {
-    let Some(input_dims) = value_dims(graph, projection.original_input) else { return false };
-    let Some(input_shape) = known_dims(graph, projection.original_input, input_dims.len()) else {
+    let input = projection.original_input;
+    let Some((input_shape, dtype)) = value_dims(graph, input)
+        .and_then(|d| known_dims(graph, input, d.len()))
+        .zip(value_dtype(graph, input))
+    else {
         return false;
     };
     let Some(&[k, n]) = known_dims(graph, projection.weight, 2).as_deref() else { return false };
-    let Some((&last, leading)) = input_shape.split_last() else { return false };
-    if leading.is_empty() {
+    // The input has a last dimension and at least one before it.
+    let Some((&last, leading)) = input_shape.split_last().filter(|(_, l)| !l.is_empty()) else {
         return false;
-    }
+    };
     let m: i64 = leading.iter().product();
     if m <= 0 || last != k || known_dims(graph, projection.bias, 1).as_deref() != Some(&[n]) {
         return false;
     }
-    let Some(dtype) = value_dtype(graph, projection.original_input) else { return false };
-    let (Some(gemm_input_type), Some(gemm_output_type)) =
-        (fixed_type(dtype, &[m, k]), fixed_type(dtype, &[m, n]))
-    else {
-        return false;
-    };
-    let mut output_shape = input_shape.clone();
-    if let Some(l) = output_shape.last_mut() {
-        *l = n;
-    }
-    let gemm_input = graph.add_value("proj_gemm_input", Some(gemm_input_type));
-    let gemm_output = graph.add_value("proj_gemm_output", Some(gemm_output_type));
+    let output_shape: Vec<i64> = leading.iter().copied().chain([n]).collect();
+    let gemm_input = graph.add_value("proj_gemm_input", Some(fixed_type(dtype, &[m, k])));
+    let gemm_output = graph.add_value("proj_gemm_output", Some(fixed_type(dtype, &[m, n])));
     let input_shape_arg = graph.add_initializer(
         weights,
         "proj_gemm_input_shape",

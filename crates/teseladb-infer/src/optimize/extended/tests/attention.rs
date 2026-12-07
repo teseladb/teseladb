@@ -11,6 +11,7 @@ use crate::optimize::extended::AttentionFusion;
 
 mod edits;
 mod graphs;
+mod packed_edits;
 
 fn run_attention_fusion(g: &mut Graph, w: &mut Vec<Weight<'static>>) {
     run_levels(g, w, &[&[&AttentionFusion]]);

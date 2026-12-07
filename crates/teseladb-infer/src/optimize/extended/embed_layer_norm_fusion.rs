@@ -329,19 +329,21 @@ fn create_embed_layer_norm_node(
         }
         _ => (None, None),
     };
-    let Some(ln) = graph.node(layer_norm) else { return };
-    let epsilon = ln.attribute("epsilon").cloned().unwrap_or(Attribute {
-        name: "epsilon".to_string(),
-        value: AttrValue::Float(DEFAULT_EMBED_LAYER_NORM_EPSILON),
-    });
+    // The caller found the normalization in the graph.
+    let epsilon = graph.node(layer_norm).and_then(|ln| ln.attribute("epsilon").cloned()).unwrap_or(
+        Attribute {
+            name: "epsilon".to_string(),
+            value: AttrValue::Float(DEFAULT_EMBED_LAYER_NORM_EPSILON),
+        },
+    );
     let inputs = vec![
         Some(input_ids),
         segment_ids,
         word_embedding,
         position_embedding,
         segment_embedding,
-        ln.inputs.get(1).copied().flatten(),
-        ln.inputs.get(2).copied().flatten(),
+        input_at(graph, layer_norm, 1),
+        input_at(graph, layer_norm, 2),
     ];
     let output = output0(graph, layer_norm);
     let mask_index = graph.add_value("mask_index", None);

@@ -318,6 +318,22 @@ fn embed_layer_norm_fusion_multiple_op_set13() {
     fused(load(graphs::embed_layer_norm_multiple_opset13()), &MULTIPLE);
 }
 
+/// Constant positions of another count than the ids, or not counting `0, 1, …` in each batch, leave format 1
+/// unfused (026 T374).
+#[test]
+fn embed_layer_norm_fusion_refuses_positions_of_another_count_or_order() {
+    let op = contrib("EmbedLayerNormalization");
+    for positions in [&[0, 1, 2, 0, 1][..], &[0, 1, 2, 0, 2, 1], &[0, 1, 2, 0, 1, 2]] {
+        let (mut g, mut w) = load(graphs::embed_layer_norm_format1());
+        let value = g.value_id("gather_init").expect("the positions");
+        let tensor = g.initializers.iter().find(|i| i.value == value).expect("a weight").tensor;
+        w[tensor as usize].dims = vec![positions.len()];
+        w[tensor as usize].data = i32s(positions).into();
+        run_embed_layer_norm_fusion(&mut g, &mut w);
+        assert_eq!(count(&g, &op), usize::from(positions == [0, 1, 2, 0, 1, 2]), "{positions:?}");
+    }
+}
+
 /// Every malformed copy of each graph the fusion takes is refused unchanged, or fused into a graph that passes its
 /// checks (026 T374).
 #[test]

@@ -16,6 +16,19 @@ fn gelu_fusion_in_the_first_level_writes_the_contrib_gelu_when_allowed() {
     assert_eq!(fused(GeluFusion::with_contrib_op_in_level_1(Level::L1)), 1);
 }
 
+/// The LayerNormFusion of the first level fuses a graph of an opset before the standard operator only when it is told
+/// to.
+#[test]
+fn layer_norm_fusion_in_the_first_level_fuses_before_the_standard_operator_when_allowed() {
+    let fused = |fusion: LayerNormFusion| {
+        let (mut g, mut w) = load_graph(graph_file!("fusion/layer_norm"));
+        apply_transformers(&[&fusion], &mut g, &mut w, STEPS).expect("the fusion applies");
+        count(&g, "LayerNormalization")
+    };
+    assert_eq!(fused(LayerNormFusion::new(Level::L1)), 0);
+    assert_eq!(fused(LayerNormFusion::with_contrib_op_in_level_1(Level::L1)), 1);
+}
+
 #[test]
 fn transformers_have_their_names() {
     assert_eq!(GeluApproximation.name(), "GeluApproximation");

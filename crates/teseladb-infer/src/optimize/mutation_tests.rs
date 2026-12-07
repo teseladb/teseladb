@@ -1,5 +1,5 @@
 //! Malformed copies of a graph a fusion takes, one change each (a version, a reader, an attribute, a weight, an
-//! input read from elsewhere or dropped, the type of an output), and the checks every fusion meets on them (026
+//! input read from elsewhere or dropped, the type of an output, a node shared by two readers split in two), and the checks every fusion meets on them (026
 //! FR-126, T374): a copy the fusion leaves unfused keeps every node and weight as it was, and a copy it fuses passes
 //! the graph's checks, so no node reads a value the fusion removed and every graph output is still written.
 
@@ -34,6 +34,33 @@ pub(crate) enum Mutation {
     RetypeBool(usize),
     /// The node's first output also becomes a graph output, with no new reader.
     Expose(usize),
+    /// A copy of the node, placed after it, writes new values, and input `k` of node `r`, which read the node's first
+    /// output, reads the copy's: a path that met the node from two readers meets two nodes of the same operator.
+    Twin(usize, usize, usize),
+}
+
+/// The twin mutations of a graph: one per reader of a first output that several inputs read.
+fn twins(g: &Graph) -> Vec<Mutation> {
+    let mut out = Vec::new();
+    for (n, node) in g.nodes.iter().enumerate() {
+        let Some(output) = node.outputs.first().copied().flatten() else { continue };
+        let readers: Vec<(usize, usize)> = g
+            .nodes
+            .iter()
+            .enumerate()
+            .flat_map(|(r, reader)| {
+                reader
+                    .inputs
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(k, input)| (*input == Some(output)).then_some((r, k)))
+            })
+            .collect();
+        if readers.len() >= 2 {
+            out.extend(readers.into_iter().map(|(r, k)| Mutation::Twin(n, r, k)));
+        }
+    }
+    out
 }
 
 /// Every mutation of a graph.
@@ -70,6 +97,7 @@ pub(crate) fn mutations(g: &Graph) -> Vec<Mutation> {
         out.push(Mutation::WeightData(i));
         out.push(Mutation::WeightShape(i));
     }
+    out.extend(twins(g));
     out
 }
 
@@ -185,6 +213,19 @@ pub(crate) fn apply<'a>(
             let output = g.nodes[n].outputs[0]?;
             g.outputs.push(output);
         }
+        Mutation::Twin(n, r, k) => {
+            let mut twin = g.nodes[n].clone();
+            twin.name = format!("{}_twin", twin.name);
+            for (i, slot) in twin.outputs.iter_mut().enumerate() {
+                let Some(v) = *slot else { continue };
+                let id = u32::try_from(g.values.len()).ok()?;
+                let ty = g.values[v as usize].ty.clone();
+                g.values.push(crate::model::Value { name: format!("{}_{i}", twin.name), ty });
+                *slot = Some(id);
+            }
+            g.nodes[r].inputs[k] = twin.outputs[0];
+            g.nodes.insert(n + 1, twin);
+        }
     }
     Some((g, w))
 }
@@ -233,7 +274,8 @@ fn mutated_node(m: Mutation) -> usize {
         | Mutation::DropInput(n)
         | Mutation::Retype(n)
         | Mutation::RetypeBool(n)
-        | Mutation::Expose(n) => n,
+        | Mutation::Expose(n)
+        | Mutation::Twin(n, _, _) => n,
         Mutation::WeightData(_) | Mutation::WeightShape(_) => usize::MAX,
     }
 }
