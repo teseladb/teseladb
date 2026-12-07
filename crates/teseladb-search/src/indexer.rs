@@ -426,10 +426,11 @@ impl Indexer {
     /// source's token budget, on this core, and its vector goes to the segment. An index without
     /// such a field asks `source` for nothing (FR-047). With the tenant's `maxPassagesPerIndex` the
     /// texts past it are not embedded and count as dropped, and the source hears the tokens the
-    /// batch embedded (FR-071). Once the cap leaves room, the documents it left values of out are embedded again after
-    /// the changes, with or without changes ([`Indexer::held_documents`]); without changes and without room the
-    /// source is not asked for a job. A batch embeds documents until it read the source's [`EmbedSource::token_room`];
-    /// the documents after are indexed by their text and wait the same way.
+    /// batch embedded (FR-071). Once the cap leaves room, the documents it left values of out are embedded again
+    /// before the changes, with or without changes ([`Indexer::held_documents`]); without changes and without room
+    /// the source is not asked for a job. A batch embeds documents until it read the source's
+    /// [`EmbedSource::token_room`]; the documents after are indexed by their text and wait the same way, and the next
+    /// batch embeds them before its own changes.
     pub fn apply_with<S: EmbedSource>(
         &mut self,
         changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
@@ -439,8 +440,9 @@ impl Indexer {
             return self.apply(changes);
         }
         let cap = source.passage_cap();
-        let mut changes = changes.into_iter().peekable();
-        if changes.peek().is_none() && !self.retries(cap) {
+        let changes: Vec<(Vec<u8>, Option<Document>)> = changes.into_iter().collect();
+        let retries = self.retries(cap);
+        if changes.is_empty() && !retries {
             return Ok(());
         }
         let mut jobs: Vec<S::Job> = self.embedded.iter().map(|e| source.job(&e.field)).collect();
@@ -451,15 +453,29 @@ impl Indexer {
             tokens_until: source.token_room().map(|r| before.saturating_add(r)),
             retry: false,
         };
-        let mut outcome = self.apply_jobs(changes, &mut jobs, limits);
-        if outcome.is_ok() && self.retries(cap) && limits.has_tokens(self.tally.tokens) {
-            let waiting: Vec<(Vec<u8>, Option<Document>)> = (self.held.iter())
-                .map(|key| (key.clone(), self.document_of(key).cloned()))
-                .collect();
+        // The documents that wait go first: a later write does not take the tokens they wait for (FR-071).
+        let mut outcome = Ok(());
+        if retries {
+            let waiting = self.held_versions_without(&changes);
             outcome = self.apply_jobs(waiting, &mut jobs, limits.retrying());
         }
+        let applied = self.apply_jobs(changes, &mut jobs, limits);
         source.spent(self.tally.tokens.saturating_sub(before));
-        outcome
+        outcome.and(applied)
+    }
+
+    /// The documents that wait, as changes that apply their versions again, without those `changes` gives a new
+    /// version or deletes: their old version would spend tokens for vectors the batch replaces.
+    fn held_versions_without(
+        &self,
+        changes: &[(Vec<u8>, Option<Document>)],
+    ) -> Vec<(Vec<u8>, Option<Document>)> {
+        let changed: std::collections::HashSet<&[u8]> =
+            changes.iter().map(|(key, _)| key.as_slice()).collect();
+        (self.held.iter())
+            .filter(|key| !changed.contains(key.as_slice()))
+            .map(|key| (key.clone(), self.document_of(key).cloned()))
+            .collect()
     }
 
     /// Whether the documents that wait are embedded again in a batch whose cap is `cap`: some wait and the index has

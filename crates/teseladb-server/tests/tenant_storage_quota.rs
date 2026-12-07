@@ -170,8 +170,8 @@ fn embedding_holds_back_and_drops_at_the_tenant_limits() {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    // Without the limit of passages, 640 tokens at 20 a second are embedded at once when a query brings the index up
-    // to date: the nodes that lead the ranges owe 31 s of tokens among them.
+    // Without the limit of passages, 640 tokens at 20 a second are embedded a second's worth per batch, each batch
+    // after the tokens the last one left owed: each node's index runs about half a minute behind.
     admin(&nodes[0], &["tenant", "limits", "acme", "--max-passages-per-index", "0"]);
     embed::settle("the limit taken away", || {
         admin(&nodes[0], &["tenant", "limits", "acme"]).contains("maxPassagesPerIndex\t0")
@@ -228,7 +228,8 @@ fn embedding_holds_back_and_drops_at_the_tenant_limits() {
         last = on_each[owing].run("db", Document::new().with("sql", sql.as_str()));
     }
     assert!(errmsg(&last).contains("embedTokensPerSecond"), "{last:?}");
-    // A write goes in at once; its vector waits for the tokens the tenant owes, and the wait counts as held back.
+    // A write goes in at once; its vector waits behind the documents that wait for the tenant's tokens, and the wait
+    // counts as held back.
     let written = std::time::Instant::now();
     embed::insert(&mut c, vec![Document::new().with("_id", 40).with("t", "gato")]);
     // On whichever node serves the index already.

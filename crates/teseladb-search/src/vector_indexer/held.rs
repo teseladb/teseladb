@@ -4,7 +4,10 @@
 //! raised or taken away leaves passages out that the other nodes index. Each such document stays marked in its
 //! segment, also in the segment's file, and the first batch that finds room again (the cap raised or taken away, or
 //! passages freed by deletions and new versions) embeds it again whole, after its own changes and with or without
-//! them. Until then the index holds what the cap lets in.
+//! them. Until then the index holds what the cap lets in. The documents a batch left without passages because it read
+//! the tenant's tokens wait the same way, and the next batch embeds them before its own changes.
+
+use std::collections::HashSet;
 
 use teseladb_bson::Document;
 
@@ -22,9 +25,17 @@ impl VectorIndexer {
         self.held_documents() > 0 && cap.is_none_or(|c| self.passages_indexed() < c)
     }
 
-    /// The documents that wait, as changes that apply their versions again, in key order.
-    pub(super) fn held_versions(&self) -> Vec<(Vec<u8>, Option<Document>)> {
+    /// The documents that wait, as changes that apply their versions again, in key order, without those `changes`
+    /// gives a new version or deletes: their old version would spend tokens for passages the batch buries.
+    pub(super) fn held_versions_without(
+        &self,
+        changes: &[(Vec<u8>, Option<Document>)],
+    ) -> Vec<(Vec<u8>, Option<Document>)> {
+        let changed: HashSet<&[u8]> = changes.iter().map(|(key, _)| key.as_slice()).collect();
         let waiting = self.segments.iter().flat_map(|s| s.docs.iter().filter(|(_, d)| d.held));
-        waiting.map(|(key, d)| (key.clone(), Some(d.doc.clone()))).collect()
+        waiting
+            .filter(|(key, _)| !changed.contains(key.as_slice()))
+            .map(|(key, d)| (key.clone(), Some(d.doc.clone())))
+            .collect()
     }
 }

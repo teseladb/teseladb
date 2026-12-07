@@ -1277,6 +1277,11 @@ impl Node {
 
         let hosting = Hosting::default();
         let routes = SharedRoutes::default().with_hosting(hosting.clone());
+        // A node without an identifier never served a client: it let no write of a tenant through
+        // before this start (007 FR-031).
+        if unassigned {
+            routes.limiter().count_from_start();
+        }
         let mut tables =
             cfg.client.as_ref().map_or_else(NodeSessions::default, ClientConfig::sessions);
         if let Some(dir) = &cfg.data_dir {
