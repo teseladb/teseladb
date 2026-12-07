@@ -72,6 +72,46 @@ fn the_reads_of_stored_derived_writes_whose_block_never_comes_are_unavailable() 
     assert!(matches!(retired, Err(DerivedReadError::Unavailable)), "{retired:?}");
 }
 
+/// A range opened while the core runs, without waiting for the disk, asks again while a block
+/// of its derived state is not in memory, and opens once the LSM's I/O has run.
+#[test]
+fn a_range_opened_without_the_disk_waits_for_the_blocks_of_its_derived_state() {
+    let mut r = Replica::unread();
+    r.write(b"\x01b", ts(10));
+    r.flush();
+    r.write(b"\x01c", ts(11));
+    let mark = r.sm.embed_mark(INDEX);
+    let open = |r: &Replica| RangeSm::try_open(G, START.to_vec(), END.to_vec(), r.lsm.clone());
+    assert!(open(&r).unwrap().is_none(), "a block is not in memory");
+    let mut opened = None;
+    for _ in 0..MAX_ROUNDS {
+        r.lsm.borrow_mut().run_io(&mut r.disk, Nanos::ZERO);
+        opened = open(&r).unwrap();
+        if opened.is_some() {
+            break;
+        }
+    }
+    let mut sm = opened.expect("opened once the blocks came");
+    sm.set_embed_catalog(Rc::new(Catalog {
+        shape: Some(IndexShape { definition: DEFINITION, dims: DIMS }),
+    }));
+    assert_eq!(sm.embed_mark(INDEX), mark);
+}
+
+/// A local key among the marks that is no mark is passed over when the range opens.
+#[test]
+fn a_key_among_the_marks_that_is_no_mark_is_passed_over_at_opening() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.derived(ts(11), &vectors(b"\x01b", ts(10), &[0], true));
+    let mark = r.sm.embed_mark(INDEX);
+    let (start, _) = crate::local_keys::embed_marks_interval(G);
+    let odd = teseladb_lsm::EntryWrite { key: &start, kind: teseladb_lsm::Kind::Put, value: b"x" };
+    r.lsm.borrow_mut().write_entry(G, r.index, ts(11), &[odd]).unwrap();
+    let r = reopen(r);
+    assert_eq!(r.sm.embed_mark(INDEX), mark);
+}
+
 /// A range opened over pending versions in a file the cache lacks reads them through the I/O.
 #[test]
 fn a_range_opens_its_pending_versions_from_a_block_not_in_memory() {

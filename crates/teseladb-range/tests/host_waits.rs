@@ -48,6 +48,22 @@ fn a_write_waiting_for_a_write_that_reads_its_keys_names_it() {
     assert_eq!(n.get(B), Some(b"new".to_vec()));
 }
 
+/// A write that the split of its range holds back waits for no latch: the host says no write holds its keys.
+#[test]
+fn a_write_held_back_by_a_split_names_no_holder() {
+    let mut n = Node::new();
+    n.write(B, b"b0");
+    assert!(n.host.split(G, B, teseladb_types::GroupId(8)));
+    let (now, wall) = (n.now, n.wall());
+    send_write(&mut n, B);
+    n.host.poll(&mut n.core, now, wall);
+    let limit = Nanos::from_secs(1);
+    assert!(n.host.long_waits(now, limit).is_empty(), "none waited long yet");
+    let waits = n.host.long_waits(now + limit, limit);
+    let held = "write of range 7 waiting for latches, key 0162, 1 keys; no write holds its keys";
+    assert!(waits.iter().any(|w| w == held), "{waits:?}");
+}
+
 /// A range the host gives up leaves the transaction marks it publishes at its next poll.
 #[test]
 fn a_range_the_host_gives_up_leaves_the_published_transaction_marks() {

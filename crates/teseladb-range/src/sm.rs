@@ -1021,13 +1021,8 @@ impl RangeSm {
         (dedup, (live_delta, docs)): WriteExtras<'_>,
         ctx: &ApplyCtx,
     ) -> Result<(), ApplyError> {
-        // Faulty variant (007 T017): a range frozen for a merge goes on taking writes.
-        if self.frozen != 0 && cfg!(not(teseladb_bug = "merge_without_freeze")) {
-            return Err(ApplyError(format!(
-                "range {}: entry {} writes while the range is frozen for merge {}",
-                self.range.0, ctx.index, self.frozen
-            )));
-        }
+        // A write that reaches a range frozen for a merge is refused before it gets here
+        // (`RangeOutput::MergeFrozen`; only the faulty variant `merge_without_freeze` lets it in).
         // The range's next local identifier (009 FR-023) is the one key outside its data a write
         // puts: it only goes up.
         let next_key = next_local_key(self.range);

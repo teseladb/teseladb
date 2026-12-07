@@ -245,6 +245,32 @@ fn a_merge_joins_the_overlapping_spans_of_a_collection_with_the_higher_cut() {
     assert_eq!(joined.cut_of(FROM), Some(("t", 2 * CUT)));
 }
 
+/// A window released over the open end of its collection's span drops up to the range's end.
+#[test]
+fn a_window_released_to_an_open_end_drops_up_to_the_range_s_end() {
+    use teseladb_range::sm::RangeState;
+    let mut core = Core::new();
+    let mut sm = core.open(G, START, END);
+    let open =
+        Command::Freeze { start: FROM.to_vec(), end: Vec::new(), field: "t".into(), below: CUT };
+    assert_eq!(apply(&mut sm, G, 1, ts(10), &open), applied(10));
+    let release = Command::Release {
+        start: FROM.to_vec(),
+        end: Vec::new(),
+        from: FROM.to_vec(),
+        to: Vec::new(),
+        low: FIRST,
+        high: 500,
+        entry: 1,
+        no_indexes: true,
+    };
+    assert_eq!(apply(&mut sm, G, 2, ts(20), &release), applied(20));
+    apply(&mut sm, G, 3, ts(21), &Command::SetGcThreshold { ts: ts(20) });
+    let drops = sm.released_drops();
+    assert_eq!(drops.len(), 1);
+    assert_eq!((drops[0].start.as_slice(), drops[0].end.as_slice()), (FROM, END));
+}
+
 #[test]
 fn the_cut_only_rises() {
     let mut core = Core::new();

@@ -362,6 +362,11 @@ fn a_command_that_is_not_the_archives_is_refused_and_a_range_not_held_is_out_of_
     let fence = Command::Fence { start: FROM.to_vec(), end: TO.to_vec(), on: true };
     let r = archive(&mut c, l, fence);
     assert_eq!(at_once(&mut c, l, r), Some(Err(RangeError::Unsatisfiable)));
+    // An embedding leader's order goes the same way, answered with its mark once applied.
+    let order = Command::EmbedBackfill { index: 70, definition: 1, documents: vec![], last: true };
+    let r = archive(&mut c, l, order);
+    c.follow();
+    mark(c.reply(l, r));
     let now = c.now;
     let node = c.nodes.get_mut(&l).unwrap();
     let r = node.host.archive(&mut node.core, GroupId(99), freeze(CUT), now);

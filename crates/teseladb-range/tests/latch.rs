@@ -271,6 +271,7 @@ fn the_holder_of_keys_is_the_pipelined_write_first_then_the_latched_one() {
     assert_eq!(latches.holder_of(&[b.clone(), a.clone()]), Some((first, false)));
     latches.set_mark(first, ts(4));
     latches.pipeline(first, ts(4), &[], Default::default());
+    assert!(!latches.is_empty(), "a pipelined write still holds its key");
     let second = latches.acquire_pipelined(&[a.clone(), b.clone()]).expect("goes on the first");
     // The pipelined write of `a` is named before the latch the second holds on `b`.
     assert_eq!(latches.holder_of(&[b.clone(), a.clone()]), Some((first, true)));
