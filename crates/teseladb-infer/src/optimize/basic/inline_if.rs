@@ -34,11 +34,12 @@ fn written(branch: &Graph) -> Vec<u32> {
 /// branch is missing or has inputs. A value the branch reads from a scope around the graph, which the graph itself did
 /// not read, becomes a value of the graph read by name, as in any subgraph.
 pub(crate) fn inline_if_subgraph(graph: &mut Editor, index: usize, condition: bool) -> bool {
-    let Some(node) = graph.node(index) else { return false };
     let name = if condition { "then_branch" } else { "else_branch" };
-    let Some(AttrValue::Graph(branch)) = node.attribute(name).map(|a| &a.value) else {
-        return false;
-    };
+    let taken = graph.node(index).and_then(|node| match node.attribute(name).map(|a| &a.value) {
+        Some(AttrValue::Graph(branch)) => Some((node, branch)),
+        _ => None,
+    });
+    let Some((node, branch)) = taken else { return false };
     if !branch.inputs.is_empty() || branch.outputs.len() != node.outputs.len() {
         return false;
     }
@@ -92,11 +93,15 @@ pub(crate) fn inline_if_subgraph(graph: &mut Editor, index: usize, condition: bo
         moved.name = graph.generate_node_name(&moved.name);
         graph.add_node(moved);
     }
-    for init in &branch.initializers {
-        if let Some(value) = at(Some(init.value)) {
-            graph.initializers.push(Initializer { value, tensor: init.tensor });
-        }
-    }
+    // Every weight of the branch is a value it writes, so `map` holds it.
+    let weights: Vec<Initializer> = branch
+        .initializers
+        .iter()
+        .filter_map(|init| {
+            at(Some(init.value)).map(|value| Initializer { value, tensor: init.tensor })
+        })
+        .collect();
+    graph.initializers.extend(weights);
     for (k, &out) in branch.outputs.iter().enumerate() {
         let Some(target) = if_outputs[k] else { continue };
         if by_node.get(&out) == Some(&target) {

@@ -8,7 +8,7 @@
 
 use super::STANDARD;
 use super::conv_add::constant_input;
-use super::conv_bn::{bn_weights, epsilon};
+use super::conv_bn::{bn_weights, epsilon, truncate_outputs};
 use super::float_weight::FloatWeight;
 use crate::model::{Node, Weight};
 use crate::optimize::OptimizeError;
@@ -98,20 +98,21 @@ impl RewriteRule for MatmulBNFusion {
         weights: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        let Some((child, bn, eps)) = batch_norm_of(graph, node)
-            .and_then(|(child, bn, _)| Some((child, bn, epsilon(graph, bn)?)))
+        // The normalization's epsilon is a float, its weights fit [`bn_weights`], and the MatMul's B is a weight of
+        // floating point of two dimensions, one column per value of the normalization.
+        let found = batch_norm_of(graph, node).and_then(|(child, bn, _)| {
+            let eps = epsilon(graph, bn)?;
+            let bn_ws = bn_weights(graph, weights, bn)?;
+            let b = constant_input(graph, weights, node, 1)?;
+            let matmul_b = FloatWeight::of(b)
+                .filter(|m| m.dims.len() == GEMM_RANK && m.dims[1] == bn_ws[0].dims[0])?;
+            Some((child, bn, eps, bn_ws, b.name.clone(), matmul_b))
+        });
+        let Some((child, bn, eps, [mut scale, mut bias, mut mean, mut var], b_name, mut matmul_b)) =
+            found
         else {
             return Ok(RuleEffect::None);
         };
-        let Some([mut scale, mut bias, mut mean, mut var]) = bn_weights(graph, weights, bn) else {
-            return Ok(RuleEffect::None);
-        };
-        let Some(b) = constant_input(graph, weights, node, 1) else { return Ok(RuleEffect::None) };
-        let b_name = b.name.clone();
-        let Some(mut matmul_b) = FloatWeight::of(b) else { return Ok(RuleEffect::None) };
-        if matmul_b.dims.len() != GEMM_RANK || scale.dims[0] != matmul_b.dims[1] {
-            return Ok(RuleEffect::None);
-        }
         var.add_scalar(f64::from(eps));
         var.sqrt();
         scale.div(&var);
@@ -144,9 +145,7 @@ impl RewriteRule for MatmulBNFusion {
         };
         let gemm = graph.add_node(gemm);
         graph.remove_node(node);
-        if let Some(n) = graph.node_mut(bn) {
-            n.outputs.truncate(1);
-        }
+        truncate_outputs(graph, bn);
         graph.finalize_node_fusion(path_end.unwrap_or(gemm), bn);
         Ok(RuleEffect::RemovedCurrentNode)
     }

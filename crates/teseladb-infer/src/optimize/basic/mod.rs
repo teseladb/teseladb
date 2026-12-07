@@ -24,10 +24,16 @@ mod elimination_refusals_tests;
 mod elimination_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod fusion_refusals_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod fusion_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod gather_fusion_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod inline_if_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod malformed_tests;
