@@ -82,7 +82,13 @@ pub(crate) fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegist
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod einsum_auxiliary_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod einsum_refusal_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod gemm_paths_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod split_tests;

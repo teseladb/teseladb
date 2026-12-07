@@ -299,6 +299,9 @@ mod bit_cast_tests;
 mod cast_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod concat_split_refusal_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod concat_split_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
@@ -330,6 +333,9 @@ mod reshape_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod reverse_sequence_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod slice_refusal_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod slice_tests;

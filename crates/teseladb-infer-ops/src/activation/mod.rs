@@ -238,13 +238,6 @@ impl Activation {
         }
     }
 
-    /// The activation of `data` of double in place, element by element.
-    pub(crate) fn apply_in_place_f64(self, data: &mut [f64]) {
-        for v in data {
-            *v = self.apply(*v);
-        }
-    }
-
     /// The original's `ElementWiseRangedTransform<float>::Create`: the activation named `kind`, each parameter its
     /// functor reads taken by `attribute` from the attributes of that name ([`float_param`]), or the original's
     /// errors.
