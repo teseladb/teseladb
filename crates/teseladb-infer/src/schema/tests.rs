@@ -334,6 +334,35 @@ fn default_matches(default: Option<AttrDefault>, text: &str) -> bool {
     }
 }
 
+/// The original's checker refuses a node with more values than its schema declares when the last is not variadic; here
+/// the count of [`OpSchema::verify`] refuses it first, because no such schema takes more values than it declares.
+#[test]
+fn every_schema_counts_no_more_values_than_it_declares() {
+    let variadic = |formal: &[FormalParameter]| {
+        formal.last().is_some_and(|p| p.option == FormalOption::Variadic)
+    };
+    for r in registry::all() {
+        let s = r.schema;
+        let label = format!("{} {}", s.name, s.since_version);
+        assert!(variadic(s.inputs) || s.max_input <= s.inputs.len(), "{label} inputs");
+        assert!(variadic(s.outputs) || s.max_output <= s.outputs.len(), "{label} outputs");
+    }
+    // A node with one input more than Relu declares.
+    let relu = registry::schema("Relu", 14, "").expect("Relu");
+    let node = Node {
+        name: "r".to_string(),
+        domain: String::new(),
+        op_type: "Relu".to_string(),
+        overload: String::new(),
+        version: 14,
+        inputs: vec![Some(0), Some(1)],
+        outputs: vec![Some(2)],
+        attributes: Vec::new(),
+    };
+    let err = relu.schema.verify(&node).expect_err("two inputs");
+    assert!(matches!(err, SchemaError::Count { what: "input", count: 2, .. }), "{err}");
+}
+
 // Each operator in scope, with each of its versions, against the pinned schemas.
 #[test]
 fn every_schema_in_scope_matches_the_pinned_one() {

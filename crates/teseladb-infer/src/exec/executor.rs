@@ -381,10 +381,8 @@ impl Shared<'_, '_> {
             node: node.name.clone(),
             error,
         };
-        let kernel = level
-            .kernels
-            .kernel(n)
-            .ok_or_else(|| failed(KernelError::Invalid("the node has no kernel".into())))?;
+        // `build_kernels` gave each node of the graph its kernel.
+        let kernel = level.kernels.node_kernel(n);
         let mut slots: Vec<KernelOutput> = node
             .outputs
             .iter()

@@ -343,6 +343,26 @@ fn feed_in_data_test() {
     assert!(!frame.owns(0));
 }
 
+/// A value past the frame: fed and taken it is nothing, it is never reserved, and a computed tensor set there goes
+/// back to the memory of the job.
+#[test]
+fn a_value_past_the_frame_holds_nothing() {
+    let mut memory = JobMemory::new(THREAD_MEMORY);
+    let x = input_f32(&[2], vec![1.0, 2.0]);
+    let mut frame = ExecutionFrame::new(1);
+    frame.feed(3, &x);
+    assert!(frame.value(3).is_none());
+    let err = frame.allocate(3, DataType::F32, shape(&[2]), &mut memory).expect_err("past");
+    assert_eq!(err, TensorError::IndexOutOfRange { index: 3, len: 1 });
+    assert_eq!(memory.used(), 0);
+    let t = Tensor::zeroed(DataType::F32, shape(&[2]), &mut memory).expect("reserved");
+    frame.set_computed(3, t, &mut memory);
+    assert_eq!(memory.used(), 0);
+    assert!(frame.take(3, &mut memory).expect("nothing").is_none());
+    frame.release(3, &mut memory);
+    assert!(!frame.owns(3));
+}
+
 #[test]
 fn output_shape_validation_test() {
     // The output declares `[2, 3]` and the kernel computes `[2, 9]`: the original warns and runs.
