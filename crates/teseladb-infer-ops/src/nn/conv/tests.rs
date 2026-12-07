@@ -83,5 +83,8 @@ fn every_pooling_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_t
 
 mod constant_inputs;
 mod conv_op;
+mod conv_refusals;
 mod conv_transpose_op;
+mod conv_transpose_refusals;
 mod pool_op;
+mod pool_paths;
