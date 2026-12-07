@@ -155,6 +155,23 @@ struct Sink {
     /// source that did not.
     reach: Option<u64>,
     state: SinkState,
+    /// A newer snapshot of the range the core parked meanwhile (its index and its range's end):
+    /// it waits for this transfer to end, and takes its place only if no replica serves this one.
+    newer: Option<(u64, Vec<u8>)>,
+}
+
+impl Sink {
+    fn new(serial: u64, group: GroupId, (index, end): (u64, Vec<u8>), at: Nanos) -> Sink {
+        let state = SinkState::Idle(at);
+        Sink { serial, group, index, end, segments: Vec::new(), reach: None, state, newer: None }
+    }
+
+    /// Takes the newer snapshot the core waits for in place of this one; `false` if there is none.
+    fn take_newer(&mut self) -> bool {
+        let Some((index, end)) = self.newer.take() else { return false };
+        (self.index, self.end) = (index, end);
+        true
+    }
 }
 
 enum SourceState {
@@ -374,12 +391,30 @@ impl Transfers {
     /// data is here; index 0 asks for the range as its split left it, for a replica that waits
     /// for a snapshot no leader sends.
     pub fn want(&mut self, group: GroupId, index: u64, end: Vec<u8>, now: Nanos) {
-        if self.sink.as_ref().is_some_and(|s| s.group == group && s.index == index) {
+        if let Some(s) = self.sink.as_mut().filter(|s| s.group == group && s.index == index) {
+            s.newer = None;
             return;
         }
-        // Another range's transfer goes on; this one waits for it.
-        if self.sink.as_ref().is_some_and(|s| s.group != group) {
-            self.queued.insert(group, (index, end, now));
+        // The transfer of an older snapshot of the range goes on to its end, and the newer one
+        // waits for it. A leader that sends a newer snapshot each time it takes one (at least
+        // every few seconds while entries are applied, and the replica asks for it) would
+        // otherwise start the transfer over each time, and a transfer slower than that would never
+        // end (e2e shared cluster, 7-12-2026: range 1 of a node waited for 40 minutes). Once its
+        // data is in, the core installs the newer one if the data reaches it, or asks again.
+        // Index 0 (the range as its split left it) is no snapshot's: one that comes replaces it.
+        if let Some(s) =
+            self.sink.as_mut().filter(|s| s.group == group && s.index != 0 && index != 0)
+        {
+            s.newer = Some((index, end));
+            return;
+        }
+        // Another range's transfer goes on, or other ranges wait for their turn: this one waits
+        // behind them, from the first time it asked (007: one transfer at a time per core, which
+        // never holds a range back for good).
+        let busy = self.sink.as_ref().is_some_and(|s| s.group != group);
+        if busy || (self.sink.is_none() && !self.queued.is_empty()) {
+            let since = self.queued.get(&group).map_or(now, |(.., at)| *at);
+            self.queued.insert(group, (index, end, since));
             return;
         }
         // The files of a replaced sink still being written go once written; those of one being
@@ -392,9 +427,7 @@ impl Transfers {
             Some(SinkState::Idle(_) | SinkState::Fetching { .. }) | None => {}
         }
         let serial = self.serial();
-        let state = SinkState::Idle(now);
-        let segments = Vec::new();
-        self.sink = Some(Sink { serial, group, index, end, segments, reach: None, state });
+        self.sink = Some(Sink::new(serial, group, (index, end), now));
     }
 
     /// Forgets the snapshots the core no longer waits for (a newer one replaced one, and its
@@ -440,29 +473,33 @@ impl Transfers {
         for key in idle {
             self.drop_source(key);
         }
+        // The range that has waited the longest goes next.
+        let next = self.queued.iter().min_by_key(|(_, (.., at))| *at).map(|(g, _)| *g);
         if self.sink.is_none()
-            && let Some((group, (index, end, at))) = self.queued.pop_first()
+            && let Some((group, (index, end, at))) = next.and_then(|g| self.queued.remove_entry(&g))
         {
             let serial = self.serial();
-            let state = SinkState::Idle(at);
-            let segments = Vec::new();
-            self.sink = Some(Sink { serial, group, index, end, segments, reach: None, state });
+            self.sink = Some(Sink::new(serial, group, (index, end), at));
         }
         let Some(sink) = &self.sink else { return };
         let SinkState::Idle(at) = sink.state else { return };
         if now < at {
             return;
         }
-        let (group, index) = (sink.group, sink.index);
+        let group = sink.group;
         // A snapshot whose range covers another range this core holds is older than a split
         // this core already applied or received: its data would land over that range's (an
-        // ingestion clears what is there first). It needs a newer snapshot (D-067).
-        if covers_another(core, group, &sink.end) {
-            let sink = self.sink.as_mut().expect("checked above");
-            sink.state = SinkState::Idle(now + FETCH_RETRY);
-            self.stale.push(group);
-            return;
+        // ingestion clears what is there first). It needs a newer snapshot (D-067), which may
+        // be waiting already.
+        let sink = self.sink.as_mut().expect("checked above");
+        while covers_another(core, group, &sink.end) {
+            if !sink.take_newer() {
+                sink.state = SinkState::Idle(now + FETCH_RETRY);
+                self.stale.push(group);
+                return;
+            }
         }
+        let index = sink.index;
         let mut candidates: Vec<NodeId> = nodes.to_vec();
         let conf = core.conf(group).cloned().unwrap_or_default();
         candidates.extend(conf.voters.iter().chain(&conf.learners));
@@ -509,7 +546,10 @@ impl Transfers {
             // the sink keeps asking until it replaces this one.
             Some(FetchReply::Stale) => {
                 sink.state = SinkState::Idle(now + FETCH_RETRY);
-                self.stale.push(group);
+                // A newer snapshot the core waits for takes its place.
+                if !sink.take_newer() {
+                    self.stale.push(group);
+                }
                 return true;
             }
             // Not ready, an error or no answer: the next source, a little later.
@@ -1469,6 +1509,79 @@ mod tests {
         assert!(dst.left_dirs().is_empty(), "{:?}", dst.left_dirs());
     }
 
+    /// The leader takes a newer snapshot while the data of the parked one travels, and the
+    /// replica parks each one in turn (e2e shared cluster, 7-12-2026: range 1 of a node waited 40
+    /// minutes, its transfer started over with every newer snapshot of its leader, which sends one
+    /// every 2 s to a replica that does not answer). The transfer under way goes on to its end.
+    #[test]
+    fn a_newer_snapshot_does_not_start_over_the_transfer_under_way() {
+        let mut src = side_past(1, 1500, 1540);
+        let mut dst = side(2, 0);
+        dst.t.set_stated(true);
+        let mut now = Nanos::from_secs(1);
+        dst.t.want(G, 1500, Vec::new(), now);
+        for step in 1..=30u64 {
+            dst.t.tick(&mut dst.core, &[src.t.me], now);
+            src.t.tick(&mut src.core, &[], now);
+            exchange(&mut src, &mut dst, now);
+            if !dst.ready.is_empty() {
+                break;
+            }
+            // A newer snapshot of the leader each round.
+            dst.t.want(G, 1500 + step, Vec::new(), now);
+            now = now + FETCH_RETRY;
+        }
+        assert_eq!(dst.ready, [G], "the transfer never ended");
+        assert!(dst.has(&key(1)) && dst.has(&key(1540)));
+        assert_eq!(dst.lsm.borrow().flushed_index(G), 1540);
+    }
+
+    /// A range whose snapshot waits for the transfer of another range of the core goes before that
+    /// range asks again: one transfer at a time per core never starves the others (the same node:
+    /// ranges 2 and 5 waited behind range 1 for good).
+    #[test]
+    fn a_range_that_waits_its_turn_goes_before_one_that_asks_again() {
+        let mut src = side(1, 10);
+        let mut dst = side(2, 0);
+        let other = GroupId(G.0 + 7);
+        dst.t.want(G, 10, Vec::new(), Nanos::from_secs(1));
+        dst.t.want(other, 6, Vec::new(), Nanos::from_secs(1));
+        transfer(&mut src, &mut dst, 10, 20);
+        assert_eq!(dst.ready, [G]);
+        assert_eq!(dst.t.sink_group(), None);
+        let later = Nanos::from_secs(5);
+        dst.t.want(G, 20, Vec::new(), later);
+        dst.t.tick(&mut dst.core, &[], later);
+        assert_eq!(dst.t.sink_group(), Some(other));
+        assert_eq!(dst.t.wanted_index(G), Some(20), "G waits in turn");
+    }
+
+    /// A newer snapshot waits behind the transfer of an older one of the range, and takes its place
+    /// once no replica serves the older one (a split past it, D-067): no stale snapshot is reported
+    /// for the core to reject, since the core waits for the newer one.
+    #[test]
+    fn a_newer_snapshot_takes_the_place_of_a_stale_one() {
+        let at = key(500);
+        let mut src = side_cut(1, 1000, Some(at));
+        let mut dst = side(2, 0);
+        dst.t.want(G, 900, Vec::new(), Nanos::from_secs(1));
+        dst.t.want(G, 1001, Vec::new(), Nanos::from_secs(1));
+        assert_eq!(dst.t.wanted_index(G), Some(900), "the older one goes on");
+        let mut now = Nanos::from_secs(1);
+        for _ in 0..20 {
+            dst.t.tick(&mut dst.core, &[src.t.me], now);
+            src.t.tick(&mut src.core, &[], now);
+            exchange(&mut src, &mut dst, now);
+            if !dst.ready.is_empty() {
+                break;
+            }
+            now = now + FETCH_RETRY;
+        }
+        assert!(dst.t.take_stale().is_empty(), "the newer one replaced it");
+        assert_eq!(dst.ready, [G]);
+        assert_eq!(dst.lsm.borrow().flushed_index(G), 1001);
+    }
+
     /// A node runs the range on another core than the one the asking replica's requests reach
     /// (archive-release run arc4a: range 25 on core 1 of one node and core 2 of the others; every
     /// request for its data reached core 1 of the others, which answered "not ready" for good).
@@ -2027,11 +2140,13 @@ mod tests {
         assert!(matches!(s.state, SourceState::Ready(_)));
     }
 
+    /// A snapshot replaces the range as its split left it (index 0, no snapshot's) while its files
+    /// are written.
     #[test]
-    fn a_newer_snapshot_replaces_the_one_being_written() {
+    fn a_snapshot_replaces_the_split_state_being_written() {
         let mut dst = side(2, 0);
         let lsm = dst.lsm.clone();
-        dst.t.want(G, 5, Vec::new(), Nanos::ZERO);
+        dst.t.want(G, 0, Vec::new(), Nanos::ZERO);
         dst.t.write(&dst.core, &mut lsm.borrow_mut(), &[vec![1, 2, 3]]);
         dst.t.want(G, 9, Vec::new(), Nanos::ZERO);
         dst.io(Nanos::ZERO);
@@ -2168,14 +2283,41 @@ mod tests {
         assert!(src.left_dirs().is_empty(), "{:?}", src.left_dirs());
     }
 
+    /// A newer snapshot of the range waits for the one whose files are being written and
+    /// ingested: that one is announced, and the core then installs the newer one or asks again.
+    #[test]
+    fn a_newer_snapshot_waits_for_the_one_being_written() {
+        let mut dst = side(2, 0);
+        let lsm = dst.lsm.clone();
+        dst.t.want(G, 5, Vec::new(), Nanos::ZERO);
+        dst.t.write(&dst.core, &mut lsm.borrow_mut(), &[vec![1, 2, 3]]);
+        dst.t.want(G, 9, Vec::new(), Nanos::ZERO);
+        assert_eq!(dst.t.wanted_index(G), Some(5));
+        let state = dst.t.sink.as_ref().map(|s| &s.state);
+        assert!(matches!(state, Some(SinkState::Writing { .. })));
+        // One being ingested (an empty range's, ingested at once) is announced.
+        let mut dst = side(2, 0);
+        let lsm = dst.lsm.clone();
+        dst.t.want(G, 5, Vec::new(), Nanos::ZERO);
+        dst.t.write(&dst.core, &mut lsm.borrow_mut(), &[]);
+        let state = dst.t.sink.as_ref().map(|s| &s.state);
+        assert!(matches!(state, Some(SinkState::Ingesting { .. })));
+        dst.t.want(G, 9, Vec::new(), Nanos::ZERO);
+        dst.io(Nanos::ZERO);
+        assert_eq!(dst.ready, [G], "the data of the older one is in");
+        assert_eq!((dst.t.sink_group(), dst.t.ingested()), (None, 1));
+        assert!(dst.left_dirs().is_empty(), "{:?}", dst.left_dirs());
+    }
+
     /// The files of a snapshot a newer one replaced while the LSM ingested them go when the
-    /// ingestion ends, also when it fails and leaves them where they were written.
+    /// ingestion ends, also when it fails and leaves them where they were written: the range as
+    /// its split left it (index 0) is replaced by the snapshot that comes.
     #[test]
     fn the_files_of_a_replaced_snapshot_go_when_its_ingestion_ends() {
         for fails in [false, true] {
             let mut dst = side(2, 0);
             let lsm = dst.lsm.clone();
-            dst.t.want(G, 5, Vec::new(), Nanos::ZERO);
+            dst.t.want(G, 0, Vec::new(), Nanos::ZERO);
             dst.t.write(&dst.core, &mut lsm.borrow_mut(), &[vec![1, 2, 3]]);
             // The file is written and its ingestion asked for, but the LSM has not run it.
             while let Some(op) = dst.t.poll_io() {
