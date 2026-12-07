@@ -360,6 +360,14 @@ impl OneNode {
         self
     }
 
+    pub(super) fn attr_string(mut self, name: &str, v: &str) -> OneNode {
+        self.attributes.push(crate::model::Attribute {
+            name: name.into(),
+            value: crate::model::AttrValue::String(v.as_bytes().to_vec()),
+        });
+        self
+    }
+
     pub(super) fn version(mut self, v: i64) -> OneNode {
         self.version = v;
         self

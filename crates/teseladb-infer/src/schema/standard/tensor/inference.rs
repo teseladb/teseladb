@@ -1195,6 +1195,12 @@ fn all_input_shapes(ctx: &InferenceContext<'_, '_>) -> Option<Vec<Vec<Dim>>> {
     (0..ctx.num_inputs()).map(|i| ctx.optional_input_shape(i).map(<[Dim]>::to_vec)).collect()
 }
 
+/// The axis of a `Concat`, which every version requires.
+fn concat_axis(ctx: &InferenceContext<'_, '_>) -> Result<i64, InferenceFailure> {
+    let axis = ctx.attribute("axis").ok_or_else(|| fail("Required attribute axis is missing"))?;
+    Ok(axis.as_int().unwrap_or(0))
+}
+
 fn concat_4(ctx: Ctx<'_, '_, '_>) -> Res {
     ctx.propagate_elem(0, 0)?;
     let n = ctx.num_inputs();
@@ -1203,8 +1209,7 @@ fn concat_4(ctx: Ctx<'_, '_, '_>) -> Res {
     }
     let shapes = all_input_shapes(ctx).unwrap_or_default();
     let rank = i64::try_from(shapes[0].len()).unwrap_or(i64::MAX);
-    let axis = ctx.attribute("axis").ok_or_else(|| fail("Required attribute axis is missing"))?;
-    let axis = axis.as_int().unwrap_or(0);
+    let axis = concat_axis(ctx)?;
     if rank <= axis {
         return Err(fail("rank must be greater than axis"));
     }
@@ -1224,8 +1229,7 @@ fn concat_11(ctx: Ctx<'_, '_, '_>) -> Res {
     }
     let shapes = all_input_shapes(ctx).unwrap_or_default();
     let rank = i64::try_from(shapes[0].len()).unwrap_or(i64::MAX);
-    let axis = ctx.attribute("axis").ok_or_else(|| fail("Required attribute axis is missing"))?;
-    let axis = axis.as_int().unwrap_or(0);
+    let axis = concat_axis(ctx)?;
     if axis < -rank || axis >= rank {
         return Err(fail("axis must be in [-rank, rank-1]."));
     }

@@ -20,10 +20,28 @@ pub mod symbolic;
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod contrib_general_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod contrib_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod controlflow_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod function_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod nn_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tensor_reshape_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tensor_split_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tensor_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests;
