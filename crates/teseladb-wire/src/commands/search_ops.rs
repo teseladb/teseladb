@@ -29,14 +29,17 @@ use teseladb_search::embed_source::{EmbedJob, EmbedSource, Progress};
 use teseladb_search::index::MemIndex;
 use teseladb_search::indexer::{Found, Indexer, SegmentFile};
 use teseladb_search::query::search::SearchError;
-use teseladb_search::query::vector_search::{self, QueryText, VectorQuery, passages};
+use teseladb_search::query::vector_search::{
+    self, QueryCode, QueryText, VectorQuery, VectorQueryError, passages,
+};
 use teseladb_search::vector_indexer::VectorIndexer;
 
 use super::query::documents_of;
 use super::search_indexes::{IndexView, check_view_stages, split_definition};
 use super::{Backend, DocumentEmbedder, EmbeddedQuery, QueryToEmbed, Shared, lock, views};
 use crate::error::{
-    CommandError, EMBEDDING_MODEL_NOT_READY, INTERNAL_ERROR, MAX_TIME_MS_EXPIRED, UNKNOWN_ERROR,
+    BAD_VALUE, CommandError, EMBEDDING_MODEL_NOT_READY, INTERNAL_ERROR, MAX_TIME_MS_EXPIRED,
+    UNKNOWN_ERROR,
 };
 
 /// The index a search stage uses when it names none.
@@ -861,6 +864,15 @@ fn from_received(shipped: Shipped, entry: &SearchIndexEntry) -> Option<(Segments
 /// A query error of the reference search server: its message with code 8.
 fn query_error(msg: String) -> CommandError {
     CommandError::new(UNKNOWN_ERROR, msg)
+}
+
+/// A `$vectorSearch` the query reader refused, with its code: the reference search server's
+/// code 8, or `BadValue` for an option TeselaDB adds (026 `contracts/embed-index.md`).
+fn vector_query_error(e: VectorQueryError) -> CommandError {
+    match e.1 {
+        QueryCode::Reference => query_error(e.0),
+        QueryCode::BadValue => CommandError::new(BAD_VALUE, e.0),
+    }
 }
 
 /// The empty segments of an index of the catalog and its definition completed with its
@@ -1882,7 +1894,7 @@ fn vector_source<B: Backend + ?Sized>(
     ns: &Namespace,
     spec: &Document,
 ) -> Result<Vec<Scored>, CommandError> {
-    let mut query = VectorQuery::parse(spec).map_err(|e| query_error(e.0))?;
+    let mut query = VectorQuery::parse(spec).map_err(vector_query_error)?;
     let Some((coll, view, entry)) = vector_index(backend, ns, &query)? else {
         return Ok(Vec::new());
     };
@@ -1925,7 +1937,7 @@ pub fn vector_keys<B: Backend + ?Sized>(
     spec: &Document,
     (span, accept): (KeySpan<'_>, &dyn Fn(&[u8]) -> bool),
 ) -> Result<Vec<Vec<u8>>, CommandError> {
-    let query = &VectorQuery::parse(spec).map_err(|e| query_error(e.0))?;
+    let query = &VectorQuery::parse(spec).map_err(vector_query_error)?;
     let missing = || {
         CommandError::new(
             crate::error::INDEX_NOT_FOUND,
@@ -2147,7 +2159,7 @@ pub fn explained_trace<B: Backend + ?Sized>(
     ns: &Namespace,
     spec: &Document,
 ) -> Result<Option<Value>, CommandError> {
-    let mut query = VectorQuery::parse(spec).map_err(|e| query_error(e.0))?;
+    let mut query = VectorQuery::parse(spec).map_err(vector_query_error)?;
     if query.trace_ids.is_empty() {
         return Ok(None);
     }

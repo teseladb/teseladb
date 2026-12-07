@@ -75,7 +75,7 @@ impl VectorIndexer {
                 out.push(dropped(t, visited, DROP_FILTER));
                 continue;
             }
-            // The reference's fields (026 T203, mongot 1.70.6): a returned document carries no `dropReason`.
+            // The reference's fields (026 T203, the reference search server 1.70.6): a returned document carries no `dropReason`.
             match found.iter().position(|f| &f.key == key) {
                 Some(_) => {
                     t.push("visited", true);

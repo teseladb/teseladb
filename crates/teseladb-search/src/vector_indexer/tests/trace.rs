@@ -105,7 +105,7 @@ fn each_traced_document_says_whether_it_was_visited_scored_and_returned() {
     let trace = ix.trace(&q).expect("traces");
     assert_eq!(trace.len(), 5);
     let first = entry(&trace, 1);
-    // The fields of the reference's `vectorTracing` (measured on mongot 1.70.6, 026 T203): `documentId`,
+    // The fields of the reference's `vectorTracing` (measured on the reference search server 1.70.6, 026 T203): `documentId`,
     // `vectorSearchScore`, `visited` and, for a document that did not come back, `dropReason`.
     assert_eq!(first.get("visited"), Some(&Value::Boolean(true)));
     assert!(first.get("returned").is_none() && first.get("rank").is_none(), "{first:?}");

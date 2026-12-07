@@ -169,7 +169,7 @@ fn explain_traces_the_documents_it_is_asked_for() {
         other => panic!("{other:?}"),
     };
     assert_eq!(of(0, "documentId"), Some(Value::Int32(1)));
-    // The reference's fields and words (mongot 1.70.6, 026 T203).
+    // The reference's fields and words (the reference search server 1.70.6, 026 T203).
     assert_eq!(of(0, "visited"), Some(Value::Boolean(true)));
     assert_eq!(of(0, "dropReason"), None);
     assert_eq!(of(0, "returned"), None);
@@ -230,6 +230,45 @@ fn search_node_preference_is_accepted_and_changes_nothing() {
     let pref = Document::new().with("key", "node-b");
     let with = batch(&aggregate(&mut m, search(|d| d.with("searchNodePreference", pref))));
     assert_eq!(with, plain);
+}
+
+/// The code and message of a refused `aggregate`.
+fn refusal(r: &Document) -> (String, String) {
+    assert_eq!(r.get("ok"), Some(&Value::Double(0.0)), "{r:?}");
+    let name = match r.get("codeName") {
+        Some(Value::String(s)) => s.clone(),
+        other => panic!("{other:?}"),
+    };
+    let msg = match r.get("errmsg") {
+        Some(Value::String(s)) => s.clone(),
+        other => panic!("{other:?}"),
+    };
+    (name, msg)
+}
+
+/// The options TeselaDB adds to `$vectorSearch` are `BadValue` when they are wrong (026
+/// `contracts/embed-index.md`); the errors the reference search server also gives stay its code 8.
+#[test]
+fn an_extension_option_error_is_bad_value_and_a_reference_error_is_code_8() {
+    let mut m = node(plain_docs(), Document::new().with("fields", arr(vec![vector_field()])));
+    let exact = |name: &str, value: Value| {
+        Document::new()
+            .with("index", "vi")
+            .with("path", "v")
+            .with("queryVector", floats(&[0.0, 0.0]))
+            .with("exact", true)
+            .with("limit", 2)
+            .with(name, value)
+    };
+    for (name, value) in [("oversampling", Value::Int32(2)), ("rescore", Value::Boolean(true))] {
+        let (code, msg) = refusal(&aggregate(&mut m, exact(name, value)));
+        assert_eq!(code, "BadValue", "{msg}");
+        assert!(msg.contains("must be omitted when \"exact\" is set to true"), "{msg}");
+    }
+    let range = search(|d| d.with("oversampling", 0));
+    assert_eq!(refusal(&aggregate(&mut m, range)).0, "BadValue");
+    let candidates = search(|d| d.with("numCandidates", 0));
+    assert_eq!(refusal(&aggregate(&mut m, candidates)).0, "UnknownError");
 }
 
 #[test]

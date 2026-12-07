@@ -90,7 +90,7 @@ pub const TRACE_DOCUMENT_IDS: &str = "traceDocumentIds";
 pub const SEARCH_NODE_PREFERENCE: &str = "searchNodePreference";
 /// Why a traced document did not come back: the prefilter left it out.
 pub const DROP_FILTER: &str = "FILTER";
-/// It was scored, past `limit`: the reference's word (mongot 1.70.6, 026 T203).
+/// It was scored, past `limit`: the reference's word (the reference search server 1.70.6, 026 T203).
 pub const DROP_LIMIT: &str = "LimitCap";
 /// The search did not reach it among its candidates.
 pub const DROP_NOT_CANDIDATE: &str = "NOT_CANDIDATE";
@@ -407,9 +407,48 @@ fn check_filter(doc: &Document, at: &str, paths: &mut Vec<String>) -> Result<(),
     Ok(())
 }
 
+/// Which code a refused `$vectorSearch` answers with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryCode {
+    /// The reference search server's own error, which reaches the client as code 8.
+    Reference,
+    /// A wrong value of an option TeselaDB adds (`BadValue`, 026 `contracts/embed-index.md`).
+    BadValue,
+}
+
+/// A `$vectorSearch` the query reader refuses: its message and its code.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorQueryError(pub String, pub QueryCode);
+
+impl From<SearchError> for VectorQueryError {
+    fn from(e: SearchError) -> VectorQueryError {
+        VectorQueryError(e.0, QueryCode::Reference)
+    }
+}
+
+impl From<VectorQueryError> for SearchError {
+    fn from(e: VectorQueryError) -> SearchError {
+        SearchError(e.0)
+    }
+}
+
 impl VectorQuery {
-    /// Reads a `$vectorSearch` as the reference search server does, before looking up its index.
-    pub fn parse(spec: &Document) -> Result<VectorQuery, SearchError> {
+    /// Reads a `$vectorSearch` as the reference search server does, before looking up its index,
+    /// then the options TeselaDB adds.
+    ///
+    /// # Errors
+    ///
+    /// The reference search server's (code 8), then `BadValue` for a wrong `oversampling` or
+    /// `rescore`.
+    pub fn parse(spec: &Document) -> Result<VectorQuery, VectorQueryError> {
+        let read = VectorQuery::read(spec)?;
+        let (oversampling, rescore) = VectorQuery::rerank(spec, read.exact)
+            .map_err(|e| VectorQueryError(e.0, QueryCode::BadValue))?;
+        Ok(VectorQuery { oversampling, rescore, ..read })
+    }
+
+    /// The fields of `spec` the reference search server reads, in its order.
+    fn read(spec: &Document) -> Result<VectorQuery, SearchError> {
         let index = string(spec, "index")?.ok_or_else(|| shape("index", "is required"))?;
         let path = string(spec, "path")?.ok_or_else(|| shape("path", "is required"))?;
         let exact = match spec.get("exact") {
@@ -477,7 +516,6 @@ impl VectorQuery {
             }
             Some(_) => return Err(shape(PARENT_FILTER, FILTER_TYPES)),
         };
-        let (oversampling, rescore) = VectorQuery::rerank(spec, exact)?;
         Ok(VectorQuery {
             parent_filter,
             parent_filter_paths,
@@ -494,8 +532,8 @@ impl VectorQuery {
             filter,
             filter_paths,
             score_mode,
-            oversampling,
-            rescore,
+            oversampling: None,
+            rescore: None,
         })
     }
 
