@@ -1362,11 +1362,7 @@ impl RangeView {
         if at < self.applied || at > self.closed || at < self.gc_floor {
             return None;
         }
-        let released = self
-            .archive
-            .as_deref()
-            .is_some_and(|a| a.frozen().iter().any(|f| !f.released.is_empty()));
-        if released || self.lacks_resolution() || self.gone(now) {
+        if self.releases() || self.lacks_resolution() || self.gone(now) {
             return None;
         }
         Some(counts.docs.get(&coll).copied().unwrap_or(0))

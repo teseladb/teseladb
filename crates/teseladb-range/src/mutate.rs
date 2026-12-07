@@ -25,11 +25,33 @@ pub struct Outcome {
     pub result: Vec<u8>,
 }
 
+/// The fields of the [`Command::Write`] an evaluated mutation proposes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteCommand {
+    /// Versions written.
+    pub puts: Vec<Put>,
+    /// Logical keys deleted.
+    pub deletes: Vec<Vec<u8>>,
+    /// Idempotence record, if the write is retryable.
+    pub dedup: Option<DedupRecord>,
+    /// Change of the range's live bytes (007 FR-005, D-068).
+    pub live_delta: i64,
+    /// Change of each collection's live documents (007 FR-039); `None`: not counted.
+    pub docs: Option<Vec<(crate::doc_count::Coll, crate::doc_count::Change)>>,
+}
+
+impl From<WriteCommand> for Command {
+    fn from(w: WriteCommand) -> Command {
+        let WriteCommand { puts, deletes, dedup, live_delta, docs } = w;
+        Command::Write { puts, deletes, dedup, live_delta, docs }
+    }
+}
+
 /// A mutation ready to propose.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Evaluated {
     /// The `Write` to propose at the mark it was evaluated at.
-    pub command: Command,
+    pub write: WriteCommand,
     /// Description of the change.
     pub change: Vec<u8>,
     /// What the driver gets back.
@@ -99,8 +121,8 @@ where
         result: result.clone(),
         reaching: false,
     });
-    let command = Command::Write { puts, deletes, dedup, live_delta, docs: None };
-    Ok(Evaluated { command, change, result, latch: id })
+    let write = WriteCommand { puts, deletes, dedup, live_delta, docs: None };
+    Ok(Evaluated { write, change, result, latch: id })
 }
 
 /// Bytes a live version of `key` with `value` takes: its key, its type and its value.

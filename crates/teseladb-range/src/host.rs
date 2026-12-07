@@ -475,12 +475,14 @@ impl MutState {
     }
 }
 
-pub(crate) struct MutReq {
+/// A write request; `W` is its work, [`Work`] while it waits, a mutation's or a transaction's
+/// command alone once its step knows which ([`MutReq::split`]).
+pub(crate) struct MutReq<W = Work> {
     g: GroupId,
     /// Term of the leader whose latches it holds.
     term: u64,
     keys: Vec<Vec<u8>>,
-    work: Work,
+    work: W,
     dedup: Option<DedupKey>,
     ack: AckWhen,
     state: MutState,
@@ -501,6 +503,115 @@ pub(crate) struct MutReq {
     arrived: Nanos,
     /// The write rate let it in (FR-038).
     admitted: bool,
+}
+
+/// A write request split by its work (`MutReq::split`).
+pub(crate) enum SplitReq {
+    Mutation(MutReq<Box<dyn Mutation>>),
+    Txn(MutReq<Box<TxnOp>>),
+}
+
+impl MutReq {
+    /// The request with its work as a mutation's or a transaction's own: what the step of each
+    /// does needs no second look at the kind.
+    fn split(self) -> SplitReq {
+        let (work, req) = self.take_work();
+        match work {
+            Work::Mutation(m) => SplitReq::Mutation(req.with_work(m)),
+            Work::Txn(t) => SplitReq::Txn(req.with_work(t)),
+        }
+    }
+}
+
+impl<W> MutReq<W> {
+    /// Its work, and the request without it.
+    fn take_work(self) -> (W, MutReq<()>) {
+        let MutReq {
+            g,
+            term,
+            keys,
+            work,
+            dedup,
+            ack,
+            state,
+            waited,
+            settled,
+            deadline,
+            read,
+            read_due,
+            arrived,
+            admitted,
+        } = self;
+        let req = MutReq {
+            g,
+            term,
+            keys,
+            work: (),
+            dedup,
+            ack,
+            state,
+            waited,
+            settled,
+            deadline,
+            read,
+            read_due,
+            arrived,
+            admitted,
+        };
+        (work, req)
+    }
+}
+
+impl MutReq<()> {
+    /// The request with work `work`.
+    fn with_work<V>(self, work: V) -> MutReq<V> {
+        let MutReq {
+            g,
+            term,
+            keys,
+            work: (),
+            dedup,
+            ack,
+            state,
+            waited,
+            settled,
+            deadline,
+            read,
+            read_due,
+            arrived,
+            admitted,
+        } = self;
+        MutReq {
+            g,
+            term,
+            keys,
+            work,
+            dedup,
+            ack,
+            state,
+            waited,
+            settled,
+            deadline,
+            read,
+            read_due,
+            arrived,
+            admitted,
+        }
+    }
+}
+
+impl From<MutReq<Box<dyn Mutation>>> for MutReq {
+    fn from(m: MutReq<Box<dyn Mutation>>) -> MutReq {
+        let (work, req) = m.take_work();
+        req.with_work(Work::Mutation(work))
+    }
+}
+
+impl From<MutReq<Box<TxnOp>>> for MutReq {
+    fn from(m: MutReq<Box<TxnOp>>) -> MutReq {
+        let (work, req) = m.take_work();
+        req.with_work(Work::Txn(work))
+    }
 }
 
 /// What a request read of its keys under one latch, key by key (`None`: not yet): the latch

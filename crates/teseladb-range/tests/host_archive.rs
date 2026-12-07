@@ -273,6 +273,54 @@ fn a_write_does_not_see_a_released_document_once_its_index_entries_are_cleared()
     mark(c.reply(l, new));
 }
 
+/// The count and the column bounds of the leader's view at its mark, `None` where it gives none.
+fn view_figures(c: &Cluster, l: NodeId) -> (Option<u64>, Option<Option<(i64, i64)>>) {
+    let view = c.nodes[&l].host.views().get(G).expect("the view of a range this node leads");
+    let at = view.applied_mark();
+    let span = (START, END);
+    let count = view.count_at((1, 1), (span, span), at, || c.now);
+    let mut cache = teseladb_lsm::ViewCache::default();
+    let bounds = view.bounds_at(&mut cache, span, "t", at, || c.now, |_| false);
+    (count, bounds.map(|b| b.dates))
+}
+
+/// 025 FR-065: once a window of the range is released, a read after the release hides its local documents, which
+/// the counts and the column bounds still hold: the leader's view gives neither, and the caller scans. A frozen
+/// window not yet released hides nothing.
+#[test]
+fn a_view_with_a_released_window_gives_no_count_and_no_bounds() {
+    let mut c = Cluster::standard();
+    let l = c.elect();
+    c.settle();
+    for node in c.nodes.values_mut() {
+        node.host.set_counted_writes(true);
+        node.host.views().ask_closed();
+    }
+    let old = doc(&mut c, l, Some(dated(CUT - 1)));
+    c.follow();
+    mark(c.reply(l, old));
+    let id = archive(&mut c, l, freeze(CUT));
+    c.follow();
+    mark(c.reply(l, id));
+    c.ticks(20);
+    assert_eq!(view_figures(&c, l), (Some(0), Some(Some((CUT - 1, CUT - 1)))), "frozen, none released");
+    let release = Command::Release {
+        start: FROM.to_vec(),
+        end: TO.to_vec(),
+        from: FROM.to_vec(),
+        to: TO.to_vec(),
+        low: FIRST,
+        high: CUT,
+        entry: 7,
+        no_indexes: false,
+    };
+    let r = archive(&mut c, l, release);
+    c.follow();
+    mark(c.reply(l, r));
+    c.ticks(20);
+    assert_eq!(view_figures(&c, l), (None, None), "a window released");
+}
+
 #[test]
 fn a_command_that_is_not_the_archives_is_refused_and_a_range_not_held_is_out_of_range() {
     let mut c = Cluster::standard();
