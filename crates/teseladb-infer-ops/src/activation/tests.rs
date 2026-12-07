@@ -673,20 +673,32 @@ fn tasks_of(op: &'static str, len: usize, expected: &dyn Fn(f32) -> f32) -> usiz
 /// pays three threads with 10,000 and takes 6 blocks of 1,667.
 #[test]
 fn the_functors_split_by_their_cost() {
-    assert_eq!(tasks_of("Relu", 10_000, &|v| v.max(0.0)), 0);
-    assert_eq!(tasks_of("Relu", 200_000, &|v| v.max(0.0)), 12);
     let elu = |v: f32| if v >= 0.0 { v } else { v.exp() - 1.0 };
-    assert_eq!(tasks_of("Elu", 10_000, &elu), 6);
+    // Under Miri, where 200,000 elements ran for hours, the same cost at 7,000 elements: Elu pays its threads in 6
+    // blocks and Relu does not pay a second one. The native run checks both.
+    if !cfg!(miri) {
+        assert_eq!(tasks_of("Relu", 10_000, &|v| v.max(0.0)), 0);
+        assert_eq!(tasks_of("Relu", 200_000, &|v| v.max(0.0)), 12);
+        assert_eq!(tasks_of("Elu", 10_000, &elu), 6);
+    }
+    assert_eq!(tasks_of("Relu", 7_000, &|v| v.max(0.0)), 0);
+    assert_eq!(tasks_of("Elu", 7_000, &elu), 6);
 }
 
 /// Clip hands its tasks of 16,384 elements to `TryBatchParallelFor` (`math/clip.cc:119-135`): 50,000 elements are 4
 /// tasks in 3 batches; Shrink computes on the calling thread.
 #[test]
 fn clip_splits_in_tasks_of_16384_and_shrink_does_not_split() {
-    assert_eq!(tasks_of("Clip", 50_000, &|v| v), 3);
-    assert_eq!(tasks_of("Clip", 16_384, &|v| v), 0);
     let shrink = |v: f32| if v.abs() > 0.5 { v } else { 0.0 };
-    assert_eq!(tasks_of("Shrink", 200_000, &shrink), 0);
+    // Under Miri, where these sizes ran for hours, one element past a task (two tasks, two batches), one task, and
+    // Shrink over 20,000 elements. The native run checks both.
+    if !cfg!(miri) {
+        assert_eq!(tasks_of("Clip", 50_000, &|v| v), 3);
+        assert_eq!(tasks_of("Shrink", 200_000, &shrink), 0);
+    }
+    assert_eq!(tasks_of("Clip", 16_385, &|v| v), 2);
+    assert_eq!(tasks_of("Clip", 16_384, &|v| v), 0);
+    assert_eq!(tasks_of("Shrink", 20_000, &shrink), 0);
 }
 
 /// The double Softmax and LogSoftmax subtract each row's maximum with `math::Gemm<double>` and the pool

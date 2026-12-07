@@ -24,6 +24,12 @@ pub(crate) fn size(native: usize, miri: usize) -> usize {
     if cfg!(miri) { miri } else { native }
 }
 
+/// The cases of a test sized for Miri: `native` and `miri` in a native run, which so checks the Miri case too, and
+/// `miri` alone under Miri.
+pub(crate) fn both<T>(native: T, miri: T) -> Vec<T> {
+    if cfg!(miri) { vec![miri] } else { vec![native, miri] }
+}
+
 /// The walk of a table of cases built by loops: each case asks whether it runs, and the walk counts them all.
 pub(crate) struct Sample {
     stride: usize,
@@ -90,9 +96,11 @@ fn a_small_walk_samples_the_small_cases_under_miri_and_keeps_every_case_natively
     if cfg!(miri) {
         assert_eq!(kept, [1, 3, 5]);
         assert_eq!(size(1000, 10), 10);
+        assert_eq!(both(1000, 10), [10]);
     } else {
         assert_eq!(kept, sizes);
         assert_eq!(size(1000, 10), 1000);
+        assert_eq!(both(1000, 10), [1000, 10]);
     }
     assert_eq!(walk.offered(), sizes.len());
 }
