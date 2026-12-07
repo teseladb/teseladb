@@ -76,8 +76,10 @@ fn clean_up_node_sequence(
     sequence: NodeSequence,
     first: usize,
 ) -> bool {
-    let Some(seconds) = second_nodes(graph, weights, sequence, first) else { return false };
-    let Some(first_input) = graph.node(first).and_then(|n| n.inputs.first().copied().flatten())
+    // A Q or DQ node has its data input: the schema requires it.
+    let first_input = graph.node(first).and_then(|n| n.inputs.first().copied().flatten());
+    let (Some(seconds), Some(first_input)) =
+        (second_nodes(graph, weights, sequence, first), first_input)
     else {
         return false;
     };
@@ -91,12 +93,12 @@ fn clean_up_node_sequence(
         .filter(|_| graph.input_edges(first).len() == 1 && source_alone)
         .copied();
     for &second in &seconds {
-        if graph.node_produces_graph_output(second) {
-            let Some(output) =
-                graph.node(second).and_then(|n| n.outputs.first().copied().flatten())
-            else {
-                continue;
-            };
+        // A Q or DQ node that writes a graph output has that output.
+        let graph_output = graph
+            .node(second)
+            .and_then(|n| n.outputs.first().copied().flatten())
+            .filter(|_| graph.node_produces_graph_output(second));
+        if let Some(output) = graph_output {
             match source {
                 Some(edge) if seconds.len() == 1 => {
                     // The node before the pair writes the graph output. The pair alone read its old output (the scale
@@ -121,8 +123,11 @@ fn clean_up_node_sequence(
                     });
                 }
             }
-        } else if let Some(edge) = graph.output_edges(second).first().copied() {
-            graph.replace_node_input(edge.dst, edge.dst_input, first_input);
+        } else {
+            // The second node has one reader: `second_nodes` checked it.
+            for edge in graph.output_edges(second) {
+                graph.replace_node_input(edge.dst, edge.dst_input, first_input);
+            }
         }
         graph.remove_node(second);
     }

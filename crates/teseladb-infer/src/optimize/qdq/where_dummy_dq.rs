@@ -112,13 +112,13 @@ fn insert_dummy_dq(
     let (Some(scale), Some(zp)) = (initializer(SCALE_ID), initializer(ZERO_POINT_ID)) else {
         return false;
     };
-    let Some(constant) = constant_input(graph, weights, node, const_idx) else { return false };
-    if scale.dtype != constant.dtype || constant.dtype != DataType::F32 {
-        return false;
-    }
     let (zp_type, scale_type) = (zp.dtype, scale.dtype);
-    let Some(x) = first_f32(constant) else { return false };
-    let Some((xq, dummy_scale, dummy_zp)) = dummy_values(zp_type, x) else { return false };
+    // The scalar branch is a constant (the condition checked it) of the Where's type, which is the DQ's output type.
+    let dummy = constant_input(graph, weights, node, const_idx)
+        .filter(|c| c.dtype == DataType::F32 && scale_type == DataType::F32)
+        .and_then(first_f32)
+        .and_then(|x| dummy_values(zp_type, x));
+    let Some((xq, dummy_scale, dummy_zp)) = dummy else { return false };
     let (name, domain, version) = (node.name.clone(), dq_node.domain.clone(), dq_node.version);
     let const_value = node.inputs[const_idx];
     let ty = const_value.and_then(|v| graph.value(v)).and_then(|v| v.ty.clone());

@@ -105,6 +105,44 @@ fn where_dummy_dq_test_dq_with_missing_zero_point_placeholder() {
     where_with_dq_without_zero_point(true);
 }
 
+/// The value the dummy DQ of a scalar branch `x` gives back, for a DQ branch of `zp_type`.
+fn dummy_dq_value(zp_type: DataType, x: f64) -> f32 {
+    let mut t = QdqBuilder::new(21, false);
+    let in1 = branch(&mut t, true, zp_type, false);
+    let in2 = t.scalar(DataType::F32, x);
+    let cond = t.input(DataType::Bool, &SHAPE);
+    let out = t.intermediate();
+    t.node("Where", &[&cond, &in1, &in2], &[&out]);
+    let (q_scale, q_zp, q_out) = (t.scalar(DataType::F32, 0.5), t.scalar(zp_type, 0.0), t.output());
+    t.node(Q_OP_NAME, &[&out, &q_scale, &q_zp], &[&q_out]);
+    let (g, w, modified) = apply(t);
+    assert!(modified, "{zp_type:?} {x}");
+    let where_node = g.nodes.iter().find(|n| n.op_type == "Where").expect("the Where");
+    let dummy = g
+        .nodes
+        .iter()
+        .find(|n| n.op_type == DQ_OP_NAME && n.outputs[0] == where_node.inputs[2])
+        .expect("the dummy DQ");
+    let scalar = |i: usize| {
+        let value = dummy.inputs[i].expect("an input");
+        let init = g.initializers.iter().find(|x| x.value == value).expect("a weight");
+        crate::optimize::graph_edit::weight_f64s(&w[init.tensor as usize])[0]
+    };
+    #[expect(clippy::cast_possible_truncation, reason = "a dequantized value of single precision")]
+    let value = ((scalar(0) - scalar(2)) * scalar(1)) as f32;
+    value
+}
+
+#[test]
+fn where_dummy_dq_gives_back_zero_and_negative_scalars() {
+    for zp_type in [DataType::I8, DataType::U8, DataType::I16, DataType::U16] {
+        for x in [0.0f32, -0.5, 0.75] {
+            let got = dummy_dq_value(zp_type, f64::from(x));
+            assert!((got - x).abs() < 1e-6, "{zp_type:?} {x}: {got}");
+        }
+    }
+}
+
 fn where_with_non_q_consumer(
     zp: DataType,
     is_dq_1: bool,

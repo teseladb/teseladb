@@ -334,6 +334,27 @@ fn embed_layer_norm_fusion_refuses_positions_of_another_count_or_order() {
     }
 }
 
+/// A normalization without its bias, left out or empty, leaves format 1 unfused: the fused node needs it.
+#[test]
+fn embed_layer_norm_fusion_refuses_a_normalization_without_bias() {
+    let op = contrib("EmbedLayerNormalization");
+    for truncate in [true, false] {
+        let (mut g, mut w) = load(graphs::embed_layer_norm_format1());
+        let ln = g
+            .nodes
+            .iter_mut()
+            .find(|n| n.op_type == "LayerNormalization")
+            .expect("the normalization");
+        if truncate {
+            ln.inputs.truncate(2);
+        } else {
+            ln.inputs[2] = None;
+        }
+        run_embed_layer_norm_fusion(&mut g, &mut w);
+        assert_eq!(count(&g, &op), 0, "truncate {truncate}");
+    }
+}
+
 /// Every malformed copy of each graph the fusion takes is refused unchanged, or fused into a graph that passes its
 /// checks (026 T374).
 #[test]

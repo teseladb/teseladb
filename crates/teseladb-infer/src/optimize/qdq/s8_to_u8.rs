@@ -32,8 +32,6 @@ const SIGN_FLIP: u8 = 0x80;
 const SEVEN_BITS: i8 = 64;
 /// The number of inputs of a Q or DQ node with a zero point.
 const INPUTS_WITH_ZERO_POINT: usize = 3;
-/// The number of inputs of a DQ node whose zero point is left out.
-const INPUTS_WITHOUT_ZERO_POINT: usize = 2;
 
 /// The constant `i8` weight a value is, by its index in the table.
 fn constant_i8(graph: &Editor, weights: &[Weight<'_>], value: Option<u32>) -> Option<u32> {
@@ -49,9 +47,8 @@ fn qdq_s8_to_u8(
     (q, q_node): (usize, &Node),
     (dq, dq_node): (usize, &Node),
 ) -> bool {
-    if q_node.inputs.len() != INPUTS_WITH_ZERO_POINT
-        || !(INPUTS_WITHOUT_ZERO_POINT..=INPUTS_WITH_ZERO_POINT).contains(&dq_node.inputs.len())
-    {
+    // A DQ node has two or three inputs: the schema says so.
+    if q_node.inputs.len() != INPUTS_WITH_ZERO_POINT {
         return false;
     }
     let single = |t: u32| {
@@ -106,7 +103,7 @@ pub(super) fn convert_s8_weight_to_u8(
     weight: usize,
     zero_point: usize,
 ) -> bool {
-    let Some(&weight_value) = n.inputs.get(weight) else { return false };
+    let weight_value = n.inputs.get(weight).copied().flatten();
     let Some(tensor) = constant_i8(graph, weights, weight_value) else { return false };
     let zp_value = n.inputs.get(zero_point).copied().flatten();
     let zp_tensor = match zp_value {

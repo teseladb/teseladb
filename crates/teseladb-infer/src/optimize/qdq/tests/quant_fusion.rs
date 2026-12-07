@@ -146,6 +146,32 @@ fn relu_quant_fusion_keeps_a_relu_the_graph_returns() {
     assert_eq!(count(&g, "Relu"), 1);
 }
 
+/// A Clip of constant bounds or a Relu that reads a graph input, before a Q that covers its range. The Relu goes: the Q
+/// reads the graph input. The Clip has no input edge and three inputs, which the editor's merge does not take: it
+/// stays, and the rule reports no change.
+#[test]
+fn quant_fusions_of_a_graph_input() {
+    for (op, left) in [("Clip", 1), ("Relu", 0)] {
+        let mut t = QdqBuilder::new(18, false);
+        let input = t.input(DataType::F32, &[1, 2, 2, 2]);
+        let out = t.intermediate();
+        if op == "Clip" {
+            let (lo, hi) = (t.scalar(DataType::F32, 0.0), t.scalar(DataType::F32, 6.0));
+            t.node("Clip", &[&input, &lo, &hi], &[&out]);
+        } else {
+            t.node("Relu", &[&input], &[&out]);
+        }
+        let output = t.output();
+        t.q(&out, 0.04, Some((U8, 0.0)), &output);
+        let (mut g, mut w) = t.build();
+        let mut rules = crate::optimize::rule::RuleBasedTransformer::new("rules");
+        rules.register(Box::new(crate::optimize::qdq::ClipQuantFusion));
+        rules.register(Box::new(crate::optimize::qdq::ReluQuantFusion));
+        super::run(&[&rules], &mut g, &mut w);
+        assert_eq!(count(&g, op), left, "{op}");
+    }
+}
+
 #[test]
 fn clip_quant_fusion_multiple_input_edges() {
     let mut t = QdqBuilder::new(18, false);
