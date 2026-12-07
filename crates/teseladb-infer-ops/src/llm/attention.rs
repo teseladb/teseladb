@@ -103,9 +103,7 @@ fn for_each_head(
     cost: &TensorOpCost,
     f: &HeadWork<'_>,
 ) -> Result<(), KernelError> {
-    if width == 0 || data.is_empty() {
-        return Ok(());
-    }
+    // The checks of the parameters make every size positive (`attention_helper.rs`): the width of a head is.
     let heads = data.len() / width;
     let extras: Vec<Option<&mut [f32]>> = match extra {
         Some(e) => e.chunks_mut(width).map(Some).collect(),
@@ -126,12 +124,10 @@ fn for_each_head(
     let mut tasks: Vec<_> = groups
         .into_iter()
         .zip(results.iter_mut())
-        .map(|(group, result)| {
-            let mut group = Some(group);
+        .map(|(mut group, result)| {
             move || {
-                if let Some(group) = group.take() {
-                    *result = group.into_iter().try_for_each(|(i, (d, e))| f(i, d, e));
-                }
+                *result =
+                    std::mem::take(&mut group).into_iter().try_for_each(|(i, (d, e))| f(i, d, e));
             }
         })
         .collect();
@@ -255,9 +251,8 @@ fn snapshot(
     stage: QkMatMulOutputMode,
     scores: &[f32],
 ) {
-    if mode == stage
-        && let Some(out) = out_qk.as_deref_mut()
-    {
+    // The fourth output is there exactly when the mode names a stage.
+    if let Some(out) = out_qk.as_deref_mut().filter(|_| mode == stage) {
         out.copy_from_slice(scores);
     }
 }

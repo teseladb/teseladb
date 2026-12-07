@@ -429,6 +429,72 @@ fn softcap_and_every_stage_of_the_scores_match_the_reference() {
 }
 
 #[test]
+fn heads_split_over_threads_give_the_bits_of_one_thread() {
+    // Heads large enough that the job's threads take them in several blocks.
+    for rank4 in [true, false] {
+        let mut c = Case::new(rank4, (2, 8, 4));
+        (c.q_len, c.kv_len, c.past, c.head, c.v_head) = (32, 64, 16, 64, 32);
+        c.qk_mode = Some(1);
+        c.float_mask = Some((vec![32, 80], uniform(61, 32 * 80, -1.0, 1.0)));
+        let d = data(&c, 62);
+        let bits = |threads: usize| {
+            let (y, rest) = run(&Case { threads, ..c.clone() }, &d);
+            let mut all: Vec<u64> = y.iter().map(|x| x.to_bits()).collect();
+            for t in &rest {
+                all.extend(t.to_vec::<f32>().unwrap().iter().map(|x| u64::from(x.to_bits())));
+            }
+            all
+        };
+        let one = bits(1);
+        for threads in [2, 4, 7] {
+            assert_eq!(bits(threads), one, "rank4={rank4} threads={threads}");
+        }
+    }
+}
+
+/// A first node of `(1, 2, 3, 8)` with `attrs`, a past of 2 when `past` is set, and the outputs `outputs` names.
+fn refusal(attrs: &[(&str, f32)], past: bool, outputs: [bool; 3], message: &str) {
+    let mut test = OpTester::with_opset("Attention", 23);
+    for (name, value) in attrs {
+        if name.starts_with("qk") {
+            test.add_attribute_int(name, *value as i64);
+        } else {
+            test.add_attribute_float(name, *value);
+        }
+    }
+    for seed in 1..=3 {
+        test.add_input::<f32>(&[1, 2, 3, 8], &uniform(seed, 48, -1.0, 1.0));
+    }
+    test.add_optional_input_edge::<bool>();
+    if past {
+        test.add_input::<f32>(&[1, 2, 2, 8], &uniform(4, 32, -1.0, 1.0));
+        test.add_input::<f32>(&[1, 2, 2, 8], &uniform(5, 32, -1.0, 1.0));
+    }
+    test.add_output::<f32>(&[1], &[0.0]);
+    for wanted in outputs {
+        if wanted {
+            test.add_output::<f32>(&[1], &[0.0]);
+        } else {
+            test.add_optional_output_edge::<f32>();
+        }
+    }
+    test.run_expect_failure(message);
+}
+
+#[test]
+fn refuses_an_unknown_stage_a_scale_below_zero_and_a_past_without_its_present() {
+    let message = "qk_matmul_output_mode must be -1 (absent), 0, 1, 2, or 3.";
+    refusal(&[("qk_matmul_output_mode", 7.0)], false, [false, false, true], message);
+    let message = "scale must be greater than 0 if specified";
+    refusal(&[("scale", -1.0)], false, [false; 3], message);
+    refusal(&[("scale", 0.0)], false, [false; 3], message);
+    let message = "past_key provided and present_key being null";
+    refusal(&[], true, [false, true, false], message);
+    let message = "past_value provided and present_value being null";
+    refusal(&[], true, [true, false, false], message);
+}
+
+#[test]
 fn valid_key_lengths_match_the_reference() {
     for rank4 in [true, false] {
         for causal in [false, true] {
