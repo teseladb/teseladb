@@ -19,57 +19,6 @@ pub struct WindowFunctionPlanner;
 
 impl ExprPlanner for WindowFunctionPlanner {
     fn plan_window(&self, raw_expr: RawWindowExpr) -> Result<PlannerResult<RawWindowExpr>> {
-        let RawWindowExpr {
-            func_def,
-            args,
-            partition_by,
-            order_by,
-            window_frame,
-            filter,
-            null_treatment,
-            distinct,
-        } = raw_expr;
-
-        let origin_expr = Expr::from(WindowFunction {
-            fun: func_def,
-            params: WindowFunctionParams {
-                args,
-                partition_by,
-                order_by,
-                window_frame,
-                filter,
-                null_treatment,
-                distinct,
-            },
-        });
-
-        let saved_name = NamePreserver::new_for_projection().save(&origin_expr);
-
-        let Expr::WindowFunction(window_fun) = origin_expr else { unreachable!("") };
-        let WindowFunction {
-            fun,
-            params:
-                WindowFunctionParams {
-                    args,
-                    partition_by,
-                    order_by,
-                    window_frame,
-                    null_treatment,
-                    distinct,
-                    filter,
-                },
-        } = *window_fun;
-        let raw_expr = RawWindowExpr {
-            func_def: fun,
-            args,
-            partition_by,
-            order_by,
-            window_frame,
-            filter,
-            null_treatment,
-            distinct,
-        };
-
         // TODO: remove the next line after `Expr::Wildcard` is removed
         #[expect(deprecated)]
         if raw_expr.func_def.name() == "count"
@@ -78,7 +27,7 @@ impl ExprPlanner for WindowFunctionPlanner {
         {
             let RawWindowExpr {
                 func_def,
-                args: _,
+                args,
                 partition_by,
                 order_by,
                 window_frame,
@@ -86,6 +35,20 @@ impl ExprPlanner for WindowFunctionPlanner {
                 null_treatment,
                 distinct,
             } = raw_expr;
+            // The call as written names the column of the rewritten one.
+            let origin_expr = Expr::from(WindowFunction {
+                fun: func_def.clone(),
+                params: WindowFunctionParams {
+                    args,
+                    partition_by: partition_by.clone(),
+                    order_by: order_by.clone(),
+                    window_frame: window_frame.clone(),
+                    filter: filter.clone(),
+                    null_treatment,
+                    distinct,
+                },
+            });
+            let saved_name = NamePreserver::new_for_projection().save(&origin_expr);
 
             let new_expr = Expr::from(WindowFunction {
                 fun: func_def,

@@ -4,6 +4,8 @@
 
 //! SQL planning extensions like [`AggregateFunctionPlanner`]
 
+use std::rc::Rc;
+
 use teseladb_sqlplan::common::Result;
 use teseladb_sqlplan::expr::{
     Expr,
@@ -22,24 +24,6 @@ impl ExprPlanner for AggregateFunctionPlanner {
         &self,
         raw_expr: RawAggregateExpr,
     ) -> Result<PlannerResult<RawAggregateExpr>> {
-        let RawAggregateExpr { func, args, distinct, filter, order_by, null_treatment } = raw_expr;
-
-        let origin_expr = Expr::AggregateFunction(AggregateFunction {
-            func,
-            params: AggregateFunctionParams { args, distinct, filter, order_by, null_treatment },
-        });
-
-        let saved_name = NamePreserver::new_for_projection().save(&origin_expr);
-
-        let Expr::AggregateFunction(AggregateFunction {
-            func,
-            params: AggregateFunctionParams { args, distinct, filter, order_by, null_treatment },
-        }) = origin_expr
-        else {
-            unreachable!("")
-        };
-        let raw_expr = RawAggregateExpr { func, args, distinct, filter, order_by, null_treatment };
-
         // handle count() and count(*) case
         // convert to count(1) as "count()"
         // or         count(1) as "count(*)"
@@ -49,8 +33,20 @@ impl ExprPlanner for AggregateFunctionPlanner {
             && (raw_expr.args.len() == 1 && matches!(raw_expr.args[0], Expr::Wildcard { .. })
                 || raw_expr.args.is_empty())
         {
-            let RawAggregateExpr { func, args: _, distinct, filter, order_by, null_treatment } =
+            let RawAggregateExpr { func, args, distinct, filter, order_by, null_treatment } =
                 raw_expr;
+            // The call as written names the column of the rewritten one.
+            let origin_expr = Expr::AggregateFunction(AggregateFunction {
+                func: Rc::clone(&func),
+                params: AggregateFunctionParams {
+                    args,
+                    distinct,
+                    filter: filter.clone(),
+                    order_by: order_by.clone(),
+                    null_treatment,
+                },
+            });
+            let saved_name = NamePreserver::new_for_projection().save(&origin_expr);
 
             let new_expr = Expr::AggregateFunction(AggregateFunction::new_udf(
                 func,

@@ -2,7 +2,6 @@
 //! `array_first`...): over lists of every layout, as a column or a constant, with a lambda that reads its element or
 //! one that gives a constant, a function either refuses the call or gives one value per row of the type it declared.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 use teseladb_columns::array::{Array, ArrayRef};
@@ -18,7 +17,7 @@ use teseladb_sqlplan::expr::{
     LambdaArgument, LambdaParametersProgress, ValueOrLambda,
 };
 
-use crate::{ROWS, Shape, i, lists, s, samples};
+use crate::{ROWS, Shape, i, lists, quietly, s, samples};
 
 /// The lists the lambdas run over: every list of the pool, lists of booleans, and a column of null lists.
 fn list_columns() -> Vec<ArrayRef> {
@@ -77,7 +76,7 @@ enum Body {
 /// What went wrong with one call of `function` over `list` with `body`.
 fn check(function: &HigherOrderUDF, list: &ArrayRef, body: &Body, how: Shape) -> Call {
     let what = || format!("{}({}) {how:?}", function.name(), list.data_type());
-    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<Option<String>> {
+    let outcome = quietly(|| -> Result<Option<String>> {
         let coerced = function.coerce_value_types(&[list.data_type().clone()])?;
         let list = cast(list, &coerced[0])?;
         let list_field = Rc::new(Field::new("l", list.data_type().clone(), true));
@@ -130,7 +129,7 @@ fn check(function: &HigherOrderUDF, list: &ArrayRef, body: &Body, how: Shape) ->
             )));
         }
         Ok(None)
-    }));
+    });
     match outcome {
         Ok(Ok(None)) => Call::Answered,
         Ok(Ok(Some(broken))) => Call::Broken(broken),
@@ -156,8 +155,6 @@ fn every_function_of_a_lambda_refuses_or_gives_a_value_of_its_type_for_each_row(
         Body::Constant(ScalarValue::Int64(Some(7))),
     ];
     let mut found = Vec::new();
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
     for function in all_default_higher_order_functions() {
         assert!(function.documentation().is_some(), "{} has no documentation", function.name());
         let (mut answered, mut refused) = (0, Vec::new());
@@ -176,6 +173,5 @@ fn every_function_of_a_lambda_refuses_or_gives_a_value_of_its_type_for_each_row(
             found.push(format!("{} answered no call: {}", function.name(), refused.join(" | ")));
         }
     }
-    std::panic::set_hook(hook);
     assert!(found.is_empty(), "{} calls broke the contract:\n{}", found.len(), found.join("\n"));
 }

@@ -3,11 +3,10 @@
 //! refuses them with an error or gives one value per row, of the type it declared for those arguments. It never
 //! panics. The arguments hold nulls, empty values and repeated ones.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 use teseladb_columns::array::{Array, ArrayRef, Int64Array, StructArray};
-use teseladb_columns::compute::cast;
+use teseladb_columns::compute::{SortOptions, cast};
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, IntervalUnit, Schema, TimeUnit};
 use teseladb_columns::time::{DateTime, Utc};
 use teseladb_sqlfn::scalar;
@@ -18,8 +17,35 @@ use teseladb_sqlplan::expr::type_coercion::functions::fields_with_udf;
 use teseladb_sqlplan::expr::{
     ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, col, lit,
 };
+use teseladb_sqlplan::expr_common::interval_arithmetic::Interval;
+use teseladb_sqlplan::expr_common::sort_properties::{ExprProperties, SortProperties};
 
+mod aggregates;
 mod lambdas;
+mod windows;
+
+thread_local! {
+    /// Whether a panic on this thread is one a sweep catches and reports itself.
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, catching a panic without printing it: the sweep reports it as a broken call. Panics elsewhere print as
+/// usual.
+fn quietly<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let usual = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !QUIET.with(std::cell::Cell::get) {
+                usual(info);
+            }
+        }));
+    });
+    QUIET.with(|q| q.set(true));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    QUIET.with(|q| q.set(false));
+    outcome
+}
 
 /// Rows of every sample column.
 const ROWS: usize = 5;
@@ -75,7 +101,7 @@ fn s(v: &str) -> ScalarValue {
 /// The sample columns: the wide pool, and the narrow one the calls of three and four arguments draw from.
 fn samples() -> (Vec<ArrayRef>, Vec<ArrayRef>) {
     let int = ints([Some(3), None, Some(-2), Some(0), Some(7)]);
-    let float = floats([Some(1.5), None, Some(-0.25), Some(0.0), Some(2.0)]);
+    let float = floats([Some(1.5), None, Some(-0.25), Some(0.5), Some(2.0)]);
     let text = texts([Some("abc"), None, Some("Hello World"), Some(""), Some("1")]);
     let dates = texts([
         Some("2024-01-02"),
@@ -160,6 +186,27 @@ fn samples() -> (Vec<ArrayRef>, Vec<ArrayRef>) {
         to(&stamps, DataType::Timestamp(TimeUnit::Nanosecond, None)),
         to(&dates, DataType::Date32),
         Rc::new(teseladb_columns::array::NullArray::new(ROWS)) as ArrayRef,
+        // Later or earlier instants than `stamps`, and steps of either sign, for the series between two instants.
+        to(
+            &texts([
+                Some("2024-01-05T00:00:00"),
+                None,
+                Some("1999-12-25T00:00:00"),
+                Some("2000-03-02T00:00:00"),
+                Some("2024-03-01T00:00:00"),
+            ]),
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+        ),
+        to(
+            &texts([
+                Some("1 day"),
+                None,
+                Some("-1 day"),
+                Some("1 month -1 day"),
+                Some("-2 months"),
+            ]),
+            DataType::Interval(IntervalUnit::MonthDayNano),
+        ),
     ];
     let mut wide = narrow.clone();
     wide.extend([
@@ -191,6 +238,23 @@ fn samples() -> (Vec<ArrayRef>, Vec<ArrayRef>) {
         texts([Some("sha256"), Some("md5"), Some("sha512"), Some("blake3"), Some("sha224")]),
         texts([Some("Int64"), Some("Utf8"), Some("Float64"), Some("Date32"), Some("Boolean")]),
         texts([Some("%Y-%m-%d"), Some("%H:%M"), Some("%Y"), Some("%d/%m/%Y %H"), Some("%s")]),
+        texts([
+            Some("'year'"),
+            Some("\"day\""),
+            Some("second"),
+            Some("nanosecond"),
+            Some("minute"),
+        ]),
+        // The other temporal kinds.
+        to(&stamps, DataType::Date64),
+        to(&times, DataType::Time32(TimeUnit::Second)),
+        to(&times, DataType::Time32(TimeUnit::Millisecond)),
+        to(&times, DataType::Time64(TimeUnit::Nanosecond)),
+        to(&spans, DataType::Interval(IntervalUnit::YearMonth)),
+        to(&spans, DataType::Interval(IntervalUnit::DayTime)),
+        to(&int, DataType::Duration(TimeUnit::Second)),
+        to(&int, DataType::Duration(TimeUnit::Millisecond)),
+        to(&int, DataType::Duration(TimeUnit::Nanosecond)),
     ]);
     let keys = lists(
         &DataType::Utf8,
@@ -284,7 +348,7 @@ fn check(function: &ScalarUDF, args: &[ArrayRef], how: Shape) -> Call {
             arg_fields.iter().map(|f| f.data_type()).collect::<Vec<_>>()
         )
     };
-    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<Option<String>> {
+    let outcome = quietly(|| -> Result<Option<String>> {
         let return_field = function.return_field_from_args(ReturnFieldArgs {
             arg_fields: &arg_fields,
             scalar_arguments: &scalar_refs,
@@ -309,7 +373,7 @@ fn check(function: &ScalarUDF, args: &[ArrayRef], how: Shape) -> Call {
             )));
         }
         Ok(None)
-    }));
+    });
     match outcome {
         Ok(Ok(None)) => Call::Answered,
         Ok(Ok(Some(broken))) => Call::Broken(broken),
@@ -328,7 +392,7 @@ fn simplified(function: &ScalarUDF, args: &[ArrayRef], constants: bool) -> Call 
         .map(|(index, a)| Field::new(format!("a{index}"), a.data_type().clone(), true))
         .collect();
     let what = || format!("simplify {}({:?}) constants {constants}", function.name(), fields);
-    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<Option<String>> {
+    let outcome = quietly(|| -> Result<Option<String>> {
         let schema = Rc::new(DFSchema::try_from(Schema::new(fields.clone()))?);
         let firsts: Vec<ScalarValue> =
             args.iter().map(|a| ScalarValue::try_from_array(a, 0)).collect::<Result<_>>()?;
@@ -365,12 +429,36 @@ fn simplified(function: &ScalarUDF, args: &[ArrayRef], constants: bool) -> Call 
             }
             ExprSimplifyResult::Original(_) => Ok(None),
         }
-    }));
+    });
     match outcome {
         Ok(Ok(None)) => Call::Answered,
         Ok(Ok(Some(broken))) => Call::Broken(broken),
         Ok(Err(_)) => Call::Refused,
         Err(_) => Call::Broken(format!("{}: panicked", what())),
+    }
+}
+
+/// What the planner learns of the order and bounds of a call of `function` on `args` from those of its arguments
+/// (each in ascending order with no bound, then each a single value): an answer or a refusal, never a panic.
+fn ordered(function: &ScalarUDF, args: &[ArrayRef]) -> Call {
+    let outcome = quietly(|| -> Result<()> {
+        let ranges: Vec<Interval> =
+            args.iter().map(|a| Interval::make_unbounded(a.data_type())).collect::<Result<_>>()?;
+        for order in [SortProperties::Ordered(SortOptions::default()), SortProperties::Singleton] {
+            let props: Vec<ExprProperties> = ranges
+                .iter()
+                .map(|r| ExprProperties::new_unknown().with_order(order).with_range(r.clone()))
+                .collect();
+            function.output_ordering(&props)?;
+            function.preserves_lex_ordering(&props)?;
+        }
+        function.evaluate_bounds(&ranges.iter().collect::<Vec<_>>())?;
+        Ok(())
+    });
+    match outcome {
+        Ok(Ok(())) => Call::Answered,
+        Ok(Err(_)) => Call::Refused,
+        Err(_) => Call::Broken(format!("ordering of {}: panicked", function.name())),
     }
 }
 
@@ -437,6 +525,7 @@ fn sweep(function: &ScalarUDF, pool: &[ArrayRef], arity: usize, tally: &mut Tall
                 for row in 2..ROWS {
                     tally.add(check(function, &cast_args, Shape::Constants(row)));
                 }
+                tally.add(ordered(function, &cast_args));
                 tally.add(simplified(function, &cast_args, true));
                 tally.add(simplified(function, &cast_args, false));
             }
@@ -506,9 +595,6 @@ fn every_scalar_function_refuses_or_gives_a_value_of_its_type_for_each_row() {
     let four: Vec<ArrayRef> =
         vec![narrow[4].clone(), narrow[0].clone(), narrow[2].clone(), narrow[1].clone()];
     let mut found = Vec::new();
-    // A panic is collected as a broken call: the report names them all.
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
     let mut silent = Vec::new();
     for function in every_scalar_function() {
         if function.documentation().is_none() {
@@ -528,6 +614,5 @@ fn every_scalar_function_refuses_or_gives_a_value_of_its_type_for_each_row() {
     // Every function answers some call of the pool but those that need a model loaded (026) or a union column.
     silent.retain(|name| !["embed", "rerank", "union_extract"].contains(&name.as_str()));
     assert!(silent.is_empty(), "functions that answered no call: {silent:?}");
-    std::panic::set_hook(hook);
     assert!(found.is_empty(), "{} calls broke the contract:\n{}", found.len(), found.join("\n"));
 }
