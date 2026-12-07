@@ -1167,6 +1167,7 @@ fn stored_values(w: &DerivedWrite) -> Vec<(u32, Vec<u8>)> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

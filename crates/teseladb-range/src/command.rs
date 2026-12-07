@@ -6,6 +6,7 @@
 
 mod codec;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 use teseladb_hlc::Hlc;

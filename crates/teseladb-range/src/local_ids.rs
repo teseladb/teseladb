@@ -78,6 +78,7 @@ pub fn settle(puts: &mut [Put]) {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_keys::local_id::{

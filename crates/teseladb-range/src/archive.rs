@@ -129,15 +129,15 @@ fn overlap(a: &Span, b: &Span) -> Option<Span> {
 /// The date of path `field` in document `doc`, when it is a date.
 pub fn date_of(doc: teseladb_bson::RawDoc<'_>, field: &str) -> Option<i64> {
     let mut d = doc;
-    let mut steps = field.split('.').peekable();
-    while let Some(step) = steps.next() {
-        match (d.get(step)?, steps.peek()) {
+    let mut steps = field.split('.');
+    let mut step = steps.next()?;
+    loop {
+        match (d.get(step)?, steps.next()) {
             (RawValue::DateTime(ms), None) => return Some(ms),
-            (RawValue::Document(inner), Some(_)) => d = inner,
+            (RawValue::Document(inner), Some(next)) => (d, step) = (inner, next),
             _ => return None,
         }
     }
-    None
 }
 
 /// Whether any range of this process ever had a cut or a proposed `Freeze` (025 FR-065): a cut
@@ -215,8 +215,9 @@ impl Archive {
     pub fn release(&self, collection: &Span, part: Released) -> Result<Archive, Refusal> {
         let mut out = self.clone();
         let f = out.frozen.iter_mut().find(|f| f.span == *collection).ok_or(Refusal::NotFrozen)?;
+        // An empty or reversed span has no overlap, so it is never within.
         let within = overlap(&f.span, &part.span).is_some_and(|o| o == part.span);
-        if !within || part.span.0 >= part.span.1 && !part.span.1.is_empty() {
+        if !within {
             return Err(Refusal::NotFrozen);
         }
         if part.low >= part.high || part.high > f.below {
@@ -342,7 +343,8 @@ impl Archive {
         let whole = seen.iter().any(|r| {
             inside(&r.span, first) && inside(&r.span, last) && r.low <= min && max < r.high
         });
-        if whole && inside(&f.span, last) { Hide::All } else { Hide::Each }
+        // A released span lies inside its collection's, so `last` is inside the collection too.
+        if whole { Hide::All } else { Hide::Each }
     }
 
     /// The part of the state for keys `[start, end)` (an empty `end`: no end): what each half of a
@@ -655,5 +657,139 @@ mod tests {
         assert_eq!(Archive::decode(&joined.encode()), Ok(joined.clone()));
         assert!(Archive::decode(&[1]).is_err());
         assert_eq!(Archive::default().clip(b"\x01a", b""), Archive::default());
+    }
+
+    /// A collection whose span has no end holds every key past its start; the collections stay in key order.
+    #[test]
+    fn a_span_without_an_end_holds_every_key_past_its_start() {
+        let open = span(b"\x01p", b"");
+        let a = Archive::default().freeze(&open, "t", 100).unwrap();
+        let a = a.freeze(&coll(), "t", 100).unwrap();
+        assert_eq!(a.frozen()[0].span, coll(), "in key order");
+        assert_eq!(a.cut_of(b"\x01zz"), Some(("t", 100)));
+        assert_eq!(a.freeze(&span(b"\x01q", b""), "t", 200), Err(Refusal::Overlaps));
+        let b = a.release(&open, part(b"\x01p", b"", FIRST, 50, 1, 10)).unwrap();
+        assert!(b.hides(b"\x01zz", 20, mark(10)));
+        assert_eq!(b.block(b"\x01q", b"\x01r", Some((10, 40)), mark(10)), Hide::All);
+        // The next window of a part of the open span starts where the first ended.
+        assert!(b.release(&open, part(b"\x01q", b"", 50, 90, 2, 11)).is_ok());
+    }
+
+    #[test]
+    fn a_release_of_an_empty_window_or_span_or_after_a_gap_is_refused() {
+        let a = Archive::default().freeze(&coll(), "t", 100).unwrap();
+        assert_eq!(a.release(&coll(), part(C.0, C.1, 50, 50, 1, 10)), Err(Refusal::AboveCut));
+        assert_eq!(
+            a.release(&coll(), part(b"\x01h", b"\x01d", FIRST, 50, 1, 10)),
+            Err(Refusal::NotFrozen),
+            "a reversed span"
+        );
+        assert_eq!(
+            a.release(&span(b"\x01x", b""), part(b"\x01x", b"", FIRST, 50, 1, 10)),
+            Err(Refusal::NotFrozen)
+        );
+        // Only the upper half released its first window: the whole span cannot go on after it.
+        let b = a.release(&coll(), part(b"\x01h", C.1, FIRST, 50, 1, 10)).unwrap();
+        assert_eq!(b.release(&coll(), part(C.0, C.1, 50, 90, 2, 11)), Err(Refusal::NotNext));
+    }
+
+    #[test]
+    fn clearing_needs_a_window_released_whole_inside_the_span() {
+        let a = Archive::default().freeze(&coll(), "t", 100).unwrap();
+        let a = a.release(&coll(), part(C.0, C.1, FIRST, 50, 1, 10)).unwrap();
+        let half = span(C.0, b"\x01h");
+        assert_eq!(a.clear_indexes(&coll(), &half, FIRST, 50), Err(Refusal::NotReleased));
+        assert_eq!(a.clear_indexes(&coll(), &coll(), FIRST, 40), Err(Refusal::NotReleased));
+        assert_eq!(a.clear_indexes(&half, &half, FIRST, 50), Err(Refusal::NotFrozen));
+    }
+
+    #[test]
+    fn what_is_not_a_released_document_is_never_hidden() {
+        let date = |ms: i64| Document::new().with("t", teseladb_bson::Value::DateTime(ms));
+        let stored =
+            |d: Document| [&[teseladb_lsm::DOCUMENT_VALUE][..], &d.to_bytes().unwrap()].concat();
+        let a = Archive::default().freeze(&coll(), "t", 100).unwrap();
+        assert!(!a.hides_stored(b"\x01d", &stored(date(20)), mark(10)), "nothing released");
+        let a = a.release(&coll(), part(C.0, C.1, FIRST, 50, 1, 10)).unwrap();
+        assert!(a.hides_stored(b"\x01d", &stored(date(20)), mark(10)));
+        assert!(!a.hides_stored(b"\x01b", &stored(date(20)), mark(10)), "another collection");
+        let mut other = stored(date(20));
+        other[0] = teseladb_lsm::DOCUMENT_VALUE + 1;
+        assert!(!a.hides_stored(b"\x01d", &other, mark(10)), "not a document");
+        let broken = [teseladb_lsm::DOCUMENT_VALUE, 9, 0];
+        assert!(!a.hides_stored(b"\x01d", &broken, mark(10)), "not readable");
+    }
+
+    #[test]
+    fn a_write_sees_documents_of_windows_not_cleared_or_outside_the_cleared_part() {
+        let doc = teseladb_lsm::DOCUMENT_VALUE;
+        let date = |ms: i64| {
+            Document::new().with("t", teseladb_bson::Value::DateTime(ms)).to_bytes().unwrap()
+        };
+        let a = Archive::default().freeze(&coll(), "t", 100).unwrap();
+        let a = a.release(&coll(), part(C.0, b"\x01h", FIRST, 50, 1, 10)).unwrap();
+        let a = a.release(&coll(), part(b"\x01h", C.1, FIRST, 50, 2, 10)).unwrap();
+        let a = a.release(&coll(), part(C.0, b"\x01h", 50, 90, 3, 11)).unwrap();
+        let a = a.clear_indexes(&coll(), &span(C.0, b"\x01h"), 50, 90).unwrap();
+        assert!(a.released_for_writes(b"\x01d", (doc, &date(60)), mark(11)));
+        assert!(
+            !a.released_for_writes(b"\x01d", (doc, &date(20)), mark(11)),
+            "a window not cleared"
+        );
+        assert!(
+            !a.released_for_writes(b"\x01k", (doc, &date(60)), mark(11)),
+            "outside the cleared part"
+        );
+        let none = Document::new().with("x", 1).to_bytes().unwrap();
+        assert!(!a.released_for_writes(b"\x01d", (doc, &none), mark(11)), "no date");
+        assert!(!a.released_for_writes(b"\x01d", (doc, &[9, 0]), mark(11)), "not readable");
+    }
+
+    #[test]
+    fn a_block_before_every_released_part_is_read_whole() {
+        let a = Archive::default().freeze(&coll(), "t", 100).unwrap();
+        let a = a.release(&coll(), part(b"\x01h", C.1, FIRST, 50, 1, 10)).unwrap();
+        assert_eq!(a.block(b"\x01d", b"\x01f", Some((10, 40)), mark(10)), Hide::Nothing);
+        assert_eq!(a.block(b"\x01d", b"\x01k", Some((10, 40)), mark(10)), Hide::Each);
+    }
+
+    /// A merge joins the parts of one collection that meet, in either order and with an open end, and keeps
+    /// apart those of another field or that do not meet.
+    #[test]
+    fn a_merge_joins_only_parts_of_one_collection_that_meet() {
+        let freeze = |s: Span, field: &str| Archive::default().freeze(&s, field, 100).unwrap();
+        let low = freeze(span(C.0, b"\x01h"), "t");
+        let joined = freeze(span(b"\x01h", b""), "t").merged(&low);
+        assert_eq!(joined.frozen().len(), 1);
+        assert_eq!(joined.frozen()[0].span, span(C.0, b""), "the open end stays open");
+        let apart = low.merged(&freeze(span(b"\x01x", b"\x01z"), "t"));
+        assert_eq!(apart.frozen().len(), 2, "parts that do not meet");
+        let other =
+            freeze(span(b"\x01x", b"\x01z"), "t").merged(&freeze(span(b"\x01h", b"\x01x"), "u"));
+        assert_eq!(other.frozen().len(), 2, "another field");
+        assert_eq!(other.frozen()[0].field, "u", "in key order");
+    }
+
+    #[test]
+    fn a_field_name_that_is_not_utf8_does_not_decode() {
+        let mut e = Encoder::new();
+        e.var(1);
+        e.bytes(C.0).bytes(C.1).bytes(&[0xff]).i64(100);
+        e.var(0);
+        assert!(matches!(Archive::decode(&e.finish()), Err(DecodeError::InvalidValue { .. })));
+    }
+
+    #[test]
+    fn a_date_is_found_under_documents_only_at_the_end_of_its_path() {
+        let raw = |d: &Document| d.to_bytes().unwrap();
+        let at =
+            |d: &Document, f: &str| date_of(teseladb_bson::RawDoc::from_bytes(&raw(d)).unwrap(), f);
+        let inner = Document::new().with("t", teseladb_bson::Value::DateTime(7));
+        let d = Document::new().with("o", inner.clone()).with("n", 3);
+        assert_eq!(at(&d, "o.t"), Some(7));
+        assert_eq!(at(&d, "o"), None, "a document is no date");
+        assert_eq!(at(&d, "o.t.x"), None, "past a date");
+        assert_eq!(at(&d, "n.t"), None, "under a number");
+        assert_eq!(at(&d, "o.u"), None, "missing");
     }
 }
