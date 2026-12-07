@@ -731,9 +731,9 @@ impl RangeView {
                         paused_at = taken;
                         pause();
                     }
-                    if let Some((t, v)) = split_value(&i.value)
-                        && t != crate::HISTORY_VALUE
-                    {
+                    // A scan in key order never gives a version that only serves the history
+                    // (014): the LSM reads as if it were not there.
+                    if let Some((t, v)) = split_value(&i.value) {
                         rows.push((i.key, (t, v.to_vec())));
                     }
                 }
@@ -918,8 +918,8 @@ impl RangeView {
                     return None;
                 }
                 SharedStep::Item(i) => {
-                    let Some((t, _)) = split_value(&i.value) else { continue };
-                    if t == crate::HISTORY_VALUE {
+                    // No version that only serves the history comes in key order (014).
+                    if split_value(&i.value).is_none() {
                         continue;
                     }
                     out.examined += 1;
@@ -1051,8 +1051,8 @@ impl RangeView {
                     return None;
                 }
                 SharedColumnStep::Step(SharedStep::Item(i)) => {
-                    let Some((t, _)) = split_value(&i.value) else { continue };
-                    if t == crate::HISTORY_VALUE {
+                    // No version that only serves the history comes in key order (014).
+                    if split_value(&i.value).is_none() {
                         continue;
                     }
                     out.examined += 1;
@@ -1209,12 +1209,10 @@ impl RangeView {
         for k in w.keys {
             match view.get(&self.lsm, k, ts) {
                 SharedRead::Hit(f) if f.kind == Kind::Intent => return FastWrite::Core,
+                // An insert of absent keys gets here only when no key may exist (`may_exist` is
+                // certain when it says no), so it finds no version.
                 SharedRead::Hit(f) => {
-                    let version = split_value(&f.value).map(|(t, v)| (t, v.to_vec()));
-                    if w.absent_only && version.is_some() {
-                        return FastWrite::Core;
-                    }
-                    current.push(version);
+                    current.push(split_value(&f.value).map(|(t, v)| (t, v.to_vec())))
                 }
                 SharedRead::NotFound => current.push(None),
                 SharedRead::Need(need) => return FastWrite::Need(need),
@@ -1364,11 +1362,7 @@ impl RangeView {
         if at < self.applied || at > self.closed || at < self.gc_floor {
             return None;
         }
-        let released = self
-            .archive
-            .as_deref()
-            .is_some_and(|a| a.frozen().iter().any(|f| !f.released.is_empty()));
-        if released || self.lacks_resolution() || self.gone(now) {
+        if self.releases() || self.lacks_resolution() || self.gone(now) {
             return None;
         }
         Some(counts.docs.get(&coll).copied().unwrap_or(0))
@@ -1403,9 +1397,7 @@ impl RangeView {
         now: impl FnOnce() -> Nanos,
         mut supply: impl FnMut(&BlockNeed) -> bool,
     ) -> Option<teseladb_keys::columns::Bounds> {
-        let servable = self.start.as_slice() <= start
-            && start <= end
-            && (self.end.is_empty() || end <= self.end.as_slice());
+        let servable = holds_part((&self.start, &self.end), (start, end));
         if !servable || at > self.closed || at < self.gc_floor || self.releases() {
             return None;
         }
@@ -1498,10 +1490,7 @@ impl RangeView {
         now: impl FnOnce() -> Nanos,
         mut supply: impl FnMut(&BlockNeed) -> bool,
     ) -> Result<Visible, Unseen> {
-        let servable = self.start.as_slice() <= start
-            && start <= end
-            && (self.end.is_empty() || end <= self.end.as_slice());
-        if !servable {
+        if !holds_part((&self.start, &self.end), (start, end)) {
             return Err(Unseen::Span);
         }
         if at > self.closed {
@@ -1835,7 +1824,7 @@ impl RangeViews {
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod span_tests {
-    use super::{holds_part, holds_span};
+    use super::{Decline, HiddenWindow, RangeViews, holds_part, holds_span};
 
     /// 025 FR-045: the last range of a node, whose end is empty, holds the spans of the collections at its end. It held
     /// none: the pieces of every fragment over it were one, planned before a join's bounds came, so its probe side
@@ -1868,5 +1857,51 @@ mod span_tests {
         assert!(holds_part(last, (b"\x01p", b"\x01p")), "an empty part");
         assert!(!holds_part(last, (b"\x01q", b"\x01p")), "a part that ends before it starts");
         assert!(!holds_part((b"\x01c", b"\x01m"), (b"\x01d", b"\x01n")));
+        assert!(
+            !holds_part((b"\x01c", b"\x01m"), (b"\x01a", b"\x01d")),
+            "it starts before the range"
+        );
+    }
+
+    /// 025 T240: a window of the cold tier holds the keys of its span, an empty end being no end, and reaches a span of
+    /// keys that shares one with it.
+    #[test]
+    fn a_hidden_window_holds_its_keys_and_reaches_the_spans_that_share_one() {
+        let closed =
+            HiddenWindow { span: (b"\x01c".to_vec(), b"\x01m".to_vec()), low: 0, high: 10 };
+        assert!(closed.holds(b"\x01c") && closed.holds(b"\x01l"));
+        assert!(!closed.holds(b"\x01b"), "before its start");
+        assert!(!closed.holds(b"\x01m"), "at its end");
+        assert!(closed.reaches(b"\x01a", b"\x01c") && closed.reaches(b"\x01l", b"\x01z"));
+        assert!(!closed.reaches(b"\x01a", b"\x01b"), "a span below it");
+        assert!(!closed.reaches(b"\x01m", b"\x01z"), "a span from its end on");
+        let open = HiddenWindow { span: (b"\x01c".to_vec(), Vec::new()), low: 0, high: 10 };
+        assert!(open.holds(b"\xff") && open.reaches(b"\x01x", b"\xff"));
+        assert!(!open.holds(b"\x01a") && !open.reaches(b"\x01a", b"\x01b"));
+    }
+
+    /// The reasons a read outside the core goes back to it carry one label each in the metrics.
+    #[test]
+    fn each_decline_has_its_own_label() {
+        let labels: std::collections::BTreeSet<&str> =
+            Decline::ALL.iter().map(|d| d.label()).collect();
+        assert_eq!(labels.len(), Decline::ALL.len());
+        assert!(labels.contains("no_view") && labels.contains("blocks"));
+    }
+
+    /// 025 FR-023: a reader's ask for closed marks is taken once, and asking again while it stands changes nothing.
+    #[test]
+    fn an_ask_for_closed_marks_is_taken_once() {
+        let views = RangeViews::default();
+        assert!(!views.take_closed_ask(), "nobody asked");
+        views.ask_closed();
+        views.ask_closed();
+        assert!(views.take_closed_ask());
+        assert!(!views.take_closed_ask(), "taken");
+        assert_eq!(format!("{views:?}"), "RangeViews");
+        assert!(
+            views.get(teseladb_types::GroupId(1)).is_none()
+                && views.txn_mark(teseladb_types::GroupId(1)).is_none()
+        );
     }
 }

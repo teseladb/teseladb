@@ -109,7 +109,8 @@ pub struct BlockReader {
     open_len: usize,
     /// Elements open past the last level.
     overflow: usize,
-    /// A block element closed: the next text or inline tag starts a block.
+    /// A block element closed: the next text or inline tag starts a block. Its closing tag is content of the block, so
+    /// the block has content whenever this is set.
     closed: bool,
 }
 
@@ -224,14 +225,14 @@ impl BlockReader {
         self.indents[..self.depth].iter().filter(|&&i| i < indent).count() + 1
     }
 
+    /// Pushes an item of `indent`, which [`Self::item_depth`] puts at [`MAX_NESTING`] or less: the indents left
+    /// after the pops are those under `indent`, one fewer than its depth, so there is room for it.
     fn push_item(&mut self, indent: usize) {
         while self.depth > 0 && self.indents[self.depth - 1] >= indent {
             self.depth -= 1;
         }
-        if self.depth < MAX_NESTING {
-            self.indents[self.depth] = indent;
-            self.depth += 1;
-        }
+        self.indents[self.depth] = indent;
+        self.depth += 1;
     }
 
     fn html(&mut self, text: &str, from: usize) -> usize {
@@ -244,7 +245,7 @@ impl BlockReader {
             if bytes[at] != b'<' {
                 let next = text[at..].find('<').map_or(text.len(), |i| at + i);
                 if !text[at..next].trim().is_empty() {
-                    if self.closed && self.has_content {
+                    if self.closed {
                         return at;
                     }
                     self.closed = false;
@@ -288,7 +289,7 @@ impl BlockReader {
                     self.closed = false;
                 }
                 (false, None) => {
-                    if self.closed && self.has_content && !tag.starts_with('!') {
+                    if self.closed && !tag.starts_with('!') {
                         return at;
                     }
                     self.closed = false;
@@ -335,7 +336,7 @@ fn raw_text_end(text: &str, from: usize, name: &str) -> usize {
 
 /// `h1` to `h6`.
 fn is_heading_element(name: &str) -> bool {
-    matches!(name.as_bytes(), [h, b'1'..=b'6'] if h.eq_ignore_ascii_case(&b'h'))
+    matches!(name.as_bytes(), [b'h' | b'H', b'1'..=b'6'])
 }
 
 /// The name of a tag from the text after `<` or `</`.
@@ -390,8 +391,9 @@ fn list_item(line: &str) -> Option<usize> {
     let trimmed = line.trim_start_matches([' ', '\t']);
     let indent = line.len() - trimmed.len();
     let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    // A line that starts with a sign has no digits before it.
     let marker = match trimmed.as_bytes().first()? {
-        b'-' | b'*' | b'+' if digits == 0 => 1,
+        b'-' | b'*' | b'+' => 1,
         _ if (1..=9).contains(&digits)
             && matches!(trimmed.as_bytes().get(digits), Some(b'.' | b')')) =>
         {

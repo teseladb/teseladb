@@ -462,4 +462,5 @@ fn finite(embedding: Embedding) -> Result<Embedding, String> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

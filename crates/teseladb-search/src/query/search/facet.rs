@@ -353,6 +353,7 @@ impl Partial {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod order_tests {
     use super::java_hash_map_order;
 

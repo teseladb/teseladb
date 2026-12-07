@@ -13,4 +13,5 @@ pub mod model_writer;
 pub mod safetensors;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod tests;

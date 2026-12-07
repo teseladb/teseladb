@@ -557,3 +557,69 @@ fn date32_to_string(value: i32) -> String {
         format!("{value} (unknown date)")
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+    use teseladb_columns::array::{
+        AsArray, Date32Array, IntervalMonthDayNanoArray, TimestampNanosecondArray,
+    };
+    use teseladb_columns::datatypes::IntervalMonthDayNano;
+
+    fn range_of(start: i64, stop: i64, step: i64, include_upper: bool) -> Result<Vec<i64>> {
+        let mut values = Vec::new();
+        generate_range_values(start, stop, step, include_upper, &mut values)?;
+        Ok(values)
+    }
+
+    #[test]
+    fn a_descending_range_stops_before_its_end_and_is_empty_when_it_starts_below() -> Result<()> {
+        assert_eq!(range_of(5, 1, -2, false)?, vec![5, 3]);
+        assert_eq!(range_of(5, 1, -2, true)?, vec![5, 3, 1]);
+        assert_eq!(range_of(1, 5, -1, false)?, Vec::<i64>::new());
+        Ok(())
+    }
+
+    fn interval(months: i32, days: i32, nanoseconds: i64) -> ArrayRef {
+        Rc::new(IntervalMonthDayNanoArray::from(vec![Some(IntervalMonthDayNano::new(
+            months,
+            days,
+            nanoseconds,
+        ))]))
+    }
+
+    #[test]
+    fn a_date_range_steps_by_at_least_a_day() {
+        let dates: ArrayRef = Rc::new(Date32Array::from(vec![10]));
+        let err = Range::new()
+            .gen_range_date(&[Rc::clone(&dates), dates, interval(0, 0, 1)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Cannot generate date range less than 1 day"), "{err}");
+    }
+
+    #[test]
+    fn a_timestamp_series_needs_a_step_and_is_null_for_a_null_bound() -> Result<()> {
+        let times: ArrayRef = Rc::new(TimestampNanosecondArray::from(vec![Some(0), None]));
+        let steps: ArrayRef = Rc::new(IntervalMonthDayNanoArray::from(vec![
+            Some(IntervalMonthDayNano::new(0, 0, 0)),
+            Some(IntervalMonthDayNano::new(0, 0, 1)),
+        ]));
+        let series = Range::generate_series();
+        let err = series
+            .gen_range_timestamp(&[Rc::clone(&times), Rc::clone(&times), steps])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Interval argument to generate_series must not be 0"), "{err}");
+        for step in [interval(1, 0, 0), interval(0, 1, 0), interval(0, 0, 1)] {
+            let step = teseladb_columns::compute::concat(&[step.as_ref(), step.as_ref()])?;
+            let result =
+                series.gen_range_timestamp(&[Rc::clone(&times), Rc::clone(&times), step])?;
+            assert!(!result.is_null(0));
+            assert_eq!(result.as_list::<i32>().value(0).len(), 1);
+            assert!(result.is_null(1));
+        }
+        Ok(())
+    }
+}

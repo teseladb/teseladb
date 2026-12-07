@@ -412,12 +412,12 @@ impl Latches {
         let mut gone = false;
         for k in &counted {
             self.keys.uncount(KeySlots::slot(k));
-            if let Some(n) = self.span_counts.get_mut(&k[..]) {
-                *n -= 1;
-                if *n == 0 {
-                    self.span_counts.remove(&k[..]);
-                    gone = true;
-                }
+            // Each key a latch counted went into the span counts once (`count_key`).
+            let n = self.span_counts.get_mut(&k[..]).expect("a counted key has its count");
+            *n -= 1;
+            if *n == 0 {
+                self.span_counts.remove(&k[..]);
+                gone = true;
             }
         }
         if gone {

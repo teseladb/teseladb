@@ -204,6 +204,7 @@ fn put_text(out: &mut Vec<u8>, s: &str) -> Result<(), ModelFileError> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{TensorData, WriteError, write_model};
     use crate::executor;
@@ -444,6 +445,14 @@ mod tests {
         assert!(matches!(
             write_model(&static_descriptor(), &[], &wide),
             Err(WriteError::Invalid(ModelFileError::RankTooLarge(9)))
+        ));
+        // A name whose length does not fit its 16-bit field.
+        let name = "n".repeat(usize::from(u16::MAX) + 1);
+        let mut named = tensors.clone();
+        named[2].name = &name;
+        assert!(matches!(
+            write_model(&static_descriptor(), &[], &named),
+            Err(WriteError::Invalid(ModelFileError::InvalidTensorName))
         ));
         assert!(matches!(
             write_model(&static_descriptor(), b"graph", &tensors),

@@ -577,10 +577,9 @@ impl EmbeddingModels {
             _ => return Err(ModelError::BadTransition),
         };
         match next {
+            // `get` found the model above.
             Some(state) => {
-                if let Some(e) = self.models.get_mut(key) {
-                    e.state = state;
-                }
+                self.models.entry(key.clone()).and_modify(|e| e.state = state);
             }
             None => {
                 self.models.remove(key);

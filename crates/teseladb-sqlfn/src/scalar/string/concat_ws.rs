@@ -109,14 +109,18 @@ impl ScalarUDFImpl for ConcatWsFunc {
 
         let with_binary = arg_types.iter().any(|dt| dt.is_binary());
 
-        let array_len = args.iter().find_map(|x| match x {
-            ColumnarValue::Array(array) => Some(array.len()),
-            _ => None,
-        });
+        // The arguments as scalars, when none of them is an array.
+        let scalars: Option<Vec<&ScalarValue>> = args
+            .iter()
+            .map(|arg| match arg {
+                ColumnarValue::Scalar(scalar) => Some(scalar),
+                ColumnarValue::Array(_) => None,
+            })
+            .collect();
 
         // Scalar
-        if array_len.is_none() {
-            let ColumnarValue::Scalar(scalar) = &args[0] else { unreachable!() };
+        if let Some(scalars) = scalars {
+            let scalar = scalars[0];
 
             return if with_binary {
                 // Binary scalar path
@@ -134,8 +138,7 @@ impl ScalarUDFImpl for ConcatWsFunc {
                 };
 
                 let mut values: Vec<&[u8]> = Vec::with_capacity(args.len() - 1);
-                for arg in &args[1..] {
-                    let ColumnarValue::Scalar(s) = arg else { unreachable!() };
+                for s in &scalars[1..] {
                     match s {
                         ScalarValue::Binary(Some(v))
                         | ScalarValue::LargeBinary(Some(v))
@@ -177,9 +180,7 @@ impl ScalarUDFImpl for ConcatWsFunc {
                 };
 
                 let mut values = Vec::with_capacity(args.len() - 1);
-                for arg in &args[1..] {
-                    let ColumnarValue::Scalar(scalar) = arg else { unreachable!() };
-
+                for scalar in &scalars[1..] {
                     match scalar.try_as_str() {
                         Some(Some(v)) => values.push(v),
                         Some(None) => {} // null literal string
@@ -205,8 +206,14 @@ impl ScalarUDFImpl for ConcatWsFunc {
             };
         }
 
-        // Array
-        let len = array_len.unwrap();
+        // Array: the number of rows of the arrays among the arguments.
+        let len = args
+            .iter()
+            .find_map(|arg| match arg {
+                ColumnarValue::Array(array) => Some(array.len()),
+                ColumnarValue::Scalar(_) => None,
+            })
+            .unwrap_or_default();
         let mut data_size = 0;
 
         let sep_column = &args[0];
@@ -898,5 +905,28 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    fn concat_scalars(args: Vec<ScalarValue>) -> Result<ColumnarValue> {
+        let arg_fields = args.iter().map(|a| Field::new("a", a.data_type(), true).into()).collect();
+        ConcatWsFunc::new().invoke_with_args(ScalarFunctionArgs {
+            args: args.into_iter().map(ColumnarValue::Scalar).collect(),
+            arg_fields,
+            number_rows: 1,
+            return_field: Field::new("f", Binary, true).into(),
+            config_options: Rc::new(ConfigOptions::default()),
+        })
+    }
+
+    #[test]
+    fn binary_constants_join_only_with_binaries() {
+        let bytes = |b: &[u8]| ScalarValue::Binary(Some(b.to_vec()));
+        let text = ScalarValue::Utf8(Some("x".to_string()));
+        let err = concat_scalars(vec![text.clone(), bytes(b"a")]).unwrap_err().to_string();
+        assert!(err.contains("Expected binary separator"), "{err}");
+        let err = concat_scalars(vec![bytes(b","), text]).unwrap_err().to_string();
+        assert!(err.contains("Expected binary value"), "{err}");
+        let null = concat_scalars(vec![ScalarValue::Binary(None), bytes(b"a")]).unwrap();
+        assert!(matches!(null, ColumnarValue::Scalar(ScalarValue::Binary(None))), "{null:?}");
     }
 }

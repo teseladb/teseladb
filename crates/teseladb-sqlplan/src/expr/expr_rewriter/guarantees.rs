@@ -585,4 +585,38 @@ mod tests {
             );
         }
     }
+
+    fn one_to_three() -> [(Expr, NullableInterval); 1] {
+        let values = Interval::make(Some(1), Some(3)).unwrap();
+        [(col("x"), NullableInterval::NotNull { values })]
+    }
+
+    /// The rewriter walked over a tree rewrites as the function does, and without guarantees it changes nothing.
+    #[test]
+    fn the_rewriter_applies_its_guarantees_bottom_up() {
+        let guarantees = one_to_three();
+        let mut rewriter = GuaranteeRewriter::new(guarantees.iter());
+        let expr = col("x").gt(lit(5)).or(col("x").is_null());
+        let got = expr.clone().rewrite(&mut rewriter).data().unwrap();
+        // Both sides are false, and so is their disjunction once rewritten.
+        assert_eq!(got, lit(false));
+        let mut none = GuaranteeRewriter::new(std::iter::empty());
+        let same = expr.clone().rewrite(&mut none).unwrap();
+        assert!(!same.transformed);
+        assert_eq!(same.data, expr);
+    }
+
+    /// Bounds that are not literals, or both null, are taken as they come; an item of a list that is not a literal
+    /// stays in the list.
+    #[test]
+    fn bounds_and_items_that_are_not_literals_are_kept() {
+        let guarantees = one_to_three();
+        let rewrite = |e: Expr| rewrite_with_guarantees(e, guarantees.iter()).data().unwrap();
+        let open = col("x").between(col("y"), lit(5));
+        assert_eq!(rewrite(open.clone()), open);
+        let nulls = col("x").between(lit(ScalarValue::Null), lit(ScalarValue::Null));
+        assert_eq!(rewrite(nulls), lit(ScalarValue::Null));
+        let list = col("x").in_list(vec![col("y"), lit(2), lit(7)], false);
+        assert_eq!(rewrite(list), col("x").in_list(vec![col("y"), lit(2)], false));
+    }
 }

@@ -62,6 +62,19 @@ fn samples() -> Vec<Command> {
     ]
 }
 
+/// The embedding a merge takes from its right range is empty only without marks, waiting versions and builds.
+#[test]
+fn an_absorbed_embedding_is_empty_only_with_nothing_of_it() {
+    use teseladb_range::command::{AbsorbedEmbed, Halfway};
+    assert!(AbsorbedEmbed::default().is_empty());
+    let version = Hlc { physical: 5, logical: 0 };
+    let halfway = Halfway { index: 70, version, document: b"\x01b".to_vec(), next: 1, retired: 0 };
+    let waiting = AbsorbedEmbed { halfway: vec![halfway], ..AbsorbedEmbed::default() };
+    assert!(!waiting.is_empty());
+    let built = AbsorbedEmbed { backfilled: vec![(70, 3)], ..AbsorbedEmbed::default() };
+    assert!(!built.is_empty());
+}
+
 #[test]
 fn every_command_survives_its_encoding() {
     let kinds: Vec<u16> = samples().iter().map(Command::kind).collect();

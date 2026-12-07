@@ -816,4 +816,78 @@ mod tests {
 
         Ok(())
     }
+
+    /// `substr` of a dictionary of texts with keys of `K`, as plain texts.
+    fn substr_of_dictionary<K: teseladb_columns::datatypes::ArrowDictionaryKeyType>(
+        keys: Vec<K::Native>,
+        values: Vec<&str>,
+        start: ColumnarValue,
+        length: ColumnarValue,
+    ) -> Result<Vec<Option<String>>> {
+        let rows = keys.len();
+        let dict = DictionaryArray::<K>::try_new(
+            teseladb_columns::array::PrimitiveArray::<K>::from_iter_values(keys),
+            Rc::new(StringArray::from(values)),
+        )?;
+        let dict_type = dict.data_type().clone();
+        let result = SubstrFunc::new()
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![ColumnarValue::Array(Rc::new(dict)), start, length],
+                arg_fields: vec![
+                    Rc::new(Field::new("s", dict_type.clone(), true)),
+                    Rc::new(Field::new("start", DataType::Int64, false)),
+                    Rc::new(Field::new("len", DataType::Int64, false)),
+                ],
+                number_rows: rows,
+                return_field: Rc::new(Field::new("r", dict_type, true)),
+                config_options: Rc::new(ConfigOptions::default()),
+            })?
+            .into_array(rows)?;
+        let texts = teseladb_columns::compute::cast(&result, &Utf8)?;
+        Ok(texts.as_string::<i32>().iter().map(|v| v.map(str::to_string)).collect())
+    }
+
+    fn texts(values: &[&str]) -> Vec<Option<String>> {
+        values.iter().map(|v| Some(v.to_string())).collect()
+    }
+
+    #[test]
+    fn substr_of_a_dictionary_takes_each_row_when_the_fast_path_does_not_apply() -> Result<()> {
+        use teseladb_columns::datatypes::Int8Type;
+        let one = || ColumnarValue::Scalar(ScalarValue::from(1i64));
+        let two = || ColumnarValue::Scalar(ScalarValue::from(2i64));
+        // Narrow keys are decoded first.
+        assert_eq!(
+            substr_of_dictionary::<Int8Type>(vec![1, 0], vec!["ab", "cd"], one(), two())?,
+            texts(&["cd", "ab"])
+        );
+        // More values than rows, a start per row, or a value that fails: row by row.
+        assert_eq!(
+            substr_of_dictionary::<Int32Type>(vec![2], vec!["ab", "cd", "ef"], one(), two())?,
+            texts(&["ef"])
+        );
+        let starts =
+            ColumnarValue::Array(Rc::new(teseladb_columns::array::Int64Array::from(vec![1, 2])));
+        assert_eq!(
+            substr_of_dictionary::<Int32Type>(vec![0, 1], vec!["ab", "cd"], starts, two())?,
+            texts(&["ab", "d"])
+        );
+        let negative = || ColumnarValue::Scalar(ScalarValue::from(-1i64));
+        let err =
+            substr_of_dictionary::<Int32Type>(vec![0, 1], vec!["ab", "cd"], one(), negative())
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("negative count not allowed: -1"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn substr_returns_texts_for_narrow_dictionaries_and_the_dictionary_for_wide_ones() -> Result<()>
+    {
+        let narrow = DataType::Dictionary(Box::new(DataType::Int8), Box::new(Utf8));
+        assert_eq!(SubstrFunc::new().return_type(&[narrow, DataType::Int64])?, Utf8);
+        let wide = DataType::Dictionary(Box::new(DataType::Int32), Box::new(Utf8));
+        assert_eq!(SubstrFunc::new().return_type(&[wide.clone(), DataType::Int64])?, wide);
+        Ok(())
+    }
 }

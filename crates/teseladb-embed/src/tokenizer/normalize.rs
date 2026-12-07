@@ -58,10 +58,8 @@ impl BertChars {
     fn push(&mut self, item: BertOut) {
         // The bound holds by construction: two spaces and at most MAX_DECOMPOSITION characters of at most
         // MAX_DECOMPOSITION each.
-        if let Some(slot) = self.items.get_mut(usize::from(self.len)) {
-            *slot = item;
-            self.len += 1;
-        }
+        self.items[usize::from(self.len)] = item;
+        self.len += 1;
     }
 }
 
@@ -456,5 +454,83 @@ impl MetaspaceNormalizer<'_> {
             }
             None => text.chars().for_each(push),
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    fn bert(normalizer: BertNormalizer, text: &str) -> String {
+        let mut out = String::new();
+        normalizer.normalize_str(text, &mut out);
+        out
+    }
+
+    #[test]
+    fn without_clean_text_control_characters_and_white_space_stay() {
+        let raw = BertNormalizer { clean_text: false, ..BertNormalizer::BERT };
+        assert_eq!(bert(raw, "a\u{0}b\tC"), "a\u{0}b\tc");
+        assert_eq!(bert(BertNormalizer::BERT, "a\u{0}b\tC"), "ab c");
+    }
+
+    #[test]
+    fn the_ascii_punctuation_is_the_32_characters_of_its_class() {
+        let mask = ascii_punctuation();
+        assert_eq!(mask, MetaspaceNormalizer::ASCII_PUNCTUATION);
+        assert_eq!(mask.count_ones(), 32);
+        for b in 0u8..128 {
+            assert_eq!(mask >> b & 1 == 1, b.is_ascii_punctuation(), "{b}");
+        }
+    }
+
+    #[test]
+    fn without_folding_a_spaced_character_gets_a_space_on_each_side_and_spaces_stay() {
+        let normalizer = MetaspaceNormalizer {
+            charsmap: None,
+            spaced_ascii: 1 << b'!',
+            collapse_whitespace: false,
+        };
+        let mut out = String::new();
+        normalizer.normalize_str("  a!b  ", &mut out);
+        assert_eq!(out, "  a ! b  ");
+    }
+
+    #[test]
+    fn a_charsmap_of_bytes_that_do_not_hold_one_is_refused_with_its_reason() {
+        let trie = [4u8, 0, 0, 0, 0, 0, 0, 0];
+        assert!(Charsmap::from_bytes(&trie).is_ok());
+        let cases: [(&[u8], CharsmapError); 5] = [
+            (&[4, 0, 0], CharsmapError::Truncated),
+            (&[0, 0, 0, 0], CharsmapError::BadTrieSize),
+            (&[6, 0, 0, 0, 0, 0, 0, 0, 0, 0], CharsmapError::BadTrieSize),
+            (&[8, 0, 0, 0, 0, 0, 0, 0], CharsmapError::Truncated),
+            (&[4, 0, 0, 0, 0, 0, 0, 0, 0xFF], CharsmapError::NotUtf8),
+        ];
+        for (bytes, error) in cases {
+            assert_eq!(Charsmap::from_bytes(bytes).unwrap_err(), error, "{bytes:?}");
+        }
+        assert_eq!(
+            CharsmapError::Truncated.to_string(),
+            "the charsmap's bytes end before its trie"
+        );
+        assert_eq!(
+            CharsmapError::BadTrieSize.to_string(),
+            "the charsmap's trie is not a whole number of units"
+        );
+        assert_eq!(CharsmapError::NotUtf8.to_string(), "the charsmap's strings are not UTF-8");
+    }
+
+    #[test]
+    fn a_cursor_at_the_end_of_the_text_gives_nothing_and_stays_there() {
+        let trie = [4u8, 0, 0, 0, 0, 0, 0, 0];
+        let map = Charsmap::from_bytes(&trie).unwrap();
+        let mut cursor = CharsmapCursor::default();
+        let mut out = String::new();
+        assert_eq!(cursor.step(&map, "ab", 2, &mut |c| out.push(c)), 2);
+        assert!(out.is_empty());
+        assert_eq!(cursor.step(&map, "ab", 0, &mut |c| out.push(c)), 1);
+        assert_eq!(out, "a");
     }
 }

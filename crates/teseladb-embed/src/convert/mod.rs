@@ -9,4 +9,5 @@ pub mod static_table;
 pub mod tokenizer;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

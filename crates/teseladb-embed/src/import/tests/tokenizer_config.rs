@@ -225,6 +225,29 @@ fn refuses_each_component_it_does_not_run_with_its_name() {
     refused_naming(&Parts { model: bpe, ..base }, &["BPE"]);
 }
 
+#[test]
+fn refuses_a_single_text_template_the_input_step_does_not_build() {
+    let sequence_a = r#"{"Sequence": {"id": "A", "type_id": 0}}"#;
+    let twice = TEMPLATE.replacen(sequence_a, &format!("{sequence_a}, {sequence_a}"), 1);
+    refused_naming(&Parts { post_processor: &twice, ..Parts::bert() }, &["Sequence A"]);
+    let without = TEMPLATE.replacen(&format!("{sequence_a},"), "", 1);
+    refused_naming(&Parts { post_processor: &without, ..Parts::bert() }, &["sequence A"]);
+    // Two tokens before the text: the node puts one on each side.
+    let two = TEMPLATE.replacen(r#""ids": [2]"#, r#""ids": [2, 3]"#, 1);
+    refused_naming(&Parts { post_processor: &two, ..Parts::bert() }, &["[2, 3]"]);
+    // A special token of a BertProcessing is a name and an id.
+    let unnamed = r#"{"type": "BertProcessing", "sep": ["[SEP]", 3], "cls": [2, 2]}"#;
+    assert_eq!(
+        refused(&Parts { post_processor: unnamed, ..Parts::bert() }),
+        TokenizerJsonError::Field("cls")
+    );
+    let wide = PADDING.replace(r#""pad_id": 0"#, r#""pad_id": 4294967296"#);
+    assert_eq!(
+        refused(&Parts { padding: &wide, ..Parts::bert() }),
+        TokenizerJsonError::TooLarge("pad_id")
+    );
+}
+
 /// A Unigram `tokenizer.json` with the Metaspace pre-tokenizer and no normalizer step but the folding of white space.
 fn unigram_json() -> String {
     r#"{"version": "1.0", "truncation": null, "padding": null,
@@ -306,11 +329,123 @@ fn a_graph_model_takes_a_byte_level_bpe_tokenizer() {
     assert_eq!(t.special_tokens(), (&[4u32][..], &[][..]));
     // The space is the byte-level «Ġ»; the pair merges into «ab».
     assert_eq!(t.encode("ab ab", 512), [4, 2, 3, 2]);
+    // With a space put before a word: the first word gets one, the second has its own.
+    let spaced = BPE_JSON.replace(r#""add_prefix_space": false"#, r#""add_prefix_space": true"#);
+    let t = TokenizerConfig::from_json(spaced.as_bytes(), Cap::Graph).unwrap();
+    assert_eq!(t.encode("ab ab", 512), [4, 3, 2, 3, 2]);
     // A static model does not run BPE.
     let static_bpe =
         crate::import::StaticSources { weights: &[], config: None, tokenizer: BPE_JSON.as_bytes() };
     let error = crate::import::import_static(&static_bpe, &options(Kind::Embedding)).unwrap_err();
     assert!(error.to_string().contains("BPE"), "{error}");
+}
+
+/// The node reads the merges of a BPE tokenizer back from the model file, and its tokenizer cuts as the import's.
+#[test]
+fn the_merges_of_a_bpe_tokenizer_come_back_from_the_model_file() {
+    use crate::encoder::input::TextTokenizer;
+    use crate::tokenizer::graph::{GraphTokenizer, file_merges};
+    use crate::tokenizer::stream::Scratch;
+    let t = TokenizerConfig::from_json(BPE_JSON.as_bytes(), Cap::Graph).unwrap();
+    let imported = import_onnx(
+        &model_of(&embedding_graph()),
+        &NoExternalFiles,
+        &t,
+        &options(Kind::Embedding),
+        &registry(),
+    )
+    .unwrap();
+    let file = ModelFile::parse(&imported.file).unwrap();
+    let merges = file_merges(&file).unwrap().expect("the merges of a BPE tokenizer");
+    assert_eq!(merges.len(), 1);
+    let read = GraphTokenizer::of_file(&file, Some(&merges)).unwrap();
+    let mut out = Vec::new();
+    assert!(!TextTokenizer::encode(&read, "ab ab", 8, &mut Scratch::default(), &mut out));
+    assert_eq!(out, [2, 3, 2]);
+    assert_eq!(TextTokenizer::special_tokens(&read), (&[4u32][..], &[][..]));
+    // Cut at two tokens, it says so.
+    out.clear();
+    assert!(TextTokenizer::encode(&read, "ab ab", 2, &mut Scratch::default(), &mut out));
+    assert_eq!(out, [2, 3]);
+}
+
+fn bpe_refusal(from: &str, to: &str) -> TokenizerJsonError {
+    assert!(BPE_JSON.contains(from), "{from}");
+    TokenizerConfig::from_json(BPE_JSON.replace(from, to).as_bytes(), Cap::Graph)
+        .expect_err("the tokenizer is refused")
+}
+
+#[test]
+fn refuses_a_bpe_tokenizer_it_does_not_run_the_same_way() {
+    let byte_level = r#"{"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}"#;
+    let split = |fields: &str| {
+        format!(
+            r#"{{"type": "Sequence", "pretokenizers": [{{"type": "Split"{fields}}}, {byte_level}]}}"#
+        )
+    };
+    let isolated = r#", "pattern": {"Regex": "x"}, "behavior": "Isolated", "invert": false"#;
+    let cases = [
+        ("a dropout", r#""dropout": null"#.to_owned(), r#""dropout": 0.1"#.to_owned()),
+        (
+            "a fused unknown token",
+            r#""fuse_unk": false"#.to_owned(),
+            r#""fuse_unk": true"#.to_owned(),
+        ),
+        (
+            "a normalizer",
+            r#""normalizer": null"#.to_owned(),
+            r#""normalizer": {"type": "NFC"}"#.to_owned(),
+        ),
+        ("another pre-tokenizer", byte_level.to_owned(), r#"{"type": "Whitespace"}"#.to_owned()),
+        (
+            "a byte level with its own expression",
+            r#""use_regex": false"#.to_owned(),
+            r#""use_regex": true"#.to_owned(),
+        ),
+        (
+            "a sequence of one",
+            byte_level.to_owned(),
+            format!(r#"{{"type": "Sequence", "pretokenizers": [{byte_level}]}}"#),
+        ),
+        (
+            "a sequence that does not start with a Split",
+            byte_level.to_owned(),
+            format!(
+                r#"{{"type": "Sequence", "pretokenizers": [{{"type": "Digits"}}, {byte_level}]}}"#
+            ),
+        ),
+        (
+            "a Split that removes",
+            byte_level.to_owned(),
+            split(&isolated.replace("Isolated", "Removed")),
+        ),
+        (
+            "a Split inverted",
+            byte_level.to_owned(),
+            split(&isolated.replace(r#""invert": false"#, r#""invert": true"#)),
+        ),
+        ("a Split of another expression", byte_level.to_owned(), split(isolated)),
+        (
+            "a merge repeated",
+            r#""merges": [["a", "b"]]"#.to_owned(),
+            r#""merges": [["a", "b"], ["a", "b"]]"#.to_owned(),
+        ),
+    ];
+    for (what, from, to) in &cases {
+        assert!(matches!(bpe_refusal(from, to), TokenizerJsonError::Unsupported(_)), "{what}");
+    }
+    // A merge that is not two pieces is a damaged list, in either of its two forms.
+    for merges in [r#"[["a"]]"#, r#"["ab"]"#, "[1]"] {
+        assert_eq!(
+            bpe_refusal(r#"[["a", "b"]]"#, merges),
+            TokenizerJsonError::Field("merges"),
+            "{merges}"
+        );
+    }
+    // The merge written as one text with a space reads as the pair.
+    let as_text = BPE_JSON.replace(r#"[["a", "b"]]"#, r#"["a b"]"#);
+    let t = TokenizerConfig::from_json(as_text.as_bytes(), Cap::Graph).unwrap();
+    assert_eq!(t.encode("ab ab", 512), [4, 2, 3, 2]);
 }
 
 #[test]

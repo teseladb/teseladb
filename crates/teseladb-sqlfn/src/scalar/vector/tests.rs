@@ -204,3 +204,36 @@ fn an_argument_that_is_not_a_vector_is_refused_when_planned() {
     assert_eq!(vec_norm().return_type(&[numbers]).ok(), Some(DataType::Float64));
     assert_eq!(vec_dims().return_type(&[vector_type(4)]).ok(), Some(DataType::Int32));
 }
+
+fn planned(name: &[&str], modifiers: &[&str]) -> Result<Option<DataType>> {
+    use teseladb_sqlparse::ast::{Ident, ObjectName};
+    let name = ObjectName::from(name.iter().map(|part| Ident::new(*part)).collect::<Vec<_>>());
+    let sql_type = SqlType::Custom(name, modifiers.iter().map(|m| m.to_string()).collect());
+    Ok(VectorTypePlanner.plan_type_field(&sql_type)?.map(|field| field.data_type().clone()))
+}
+
+#[test]
+fn vector_types_are_planned_in_any_case_with_positive_dimensions() {
+    assert_eq!(planned(&["vector"], &[" 3 "]).ok(), Some(Some(vector_type(3))));
+    assert_eq!(planned(&["Vector"], &[]).ok(), Some(Some(variable_vector_type())));
+    // Other types are left to the planner.
+    assert_eq!(planned(&["point"], &["3"]).ok(), Some(None));
+    assert_eq!(planned(&["s", "vector"], &["3"]).ok(), Some(None));
+    assert_eq!(VectorTypePlanner.plan_type_field(&SqlType::Int(None)).ok(), Some(None));
+    for dimensions in ["0", "-2", "three"] {
+        let error = planned(&["VECTOR"], &[dimensions]).expect_err(dimensions).to_string();
+        assert!(error.contains(&format!("a positive number, not {dimensions}")), "{error}");
+    }
+    let error = planned(&["VECTOR"], &["2", "3"]).expect_err("two modifiers").to_string();
+    assert!(error.contains("VECTOR takes one number of dimensions"), "{error}");
+}
+
+#[test]
+fn only_lists_of_float32_are_vectors() {
+    assert_eq!(vector_dimensions(&vector_type(5)), Some(Some(5)));
+    assert_eq!(vector_dimensions(&variable_vector_type()), Some(None));
+    let doubles =
+        DataType::FixedSizeList(Rc::new(Field::new_list_field(DataType::Float64, true)), 5);
+    assert_eq!(vector_dimensions(&doubles), None);
+    assert_eq!(vector_dimensions(&DataType::new_list(DataType::Float64, true)), None);
+}

@@ -169,3 +169,25 @@ fn a_version_tried_again_goes_back_to_the_head_of_its_queue() {
     q.retry(Q, item("c", 3, 10));
     assert!(q.take(Q, 1).is_empty());
 }
+
+/// A queue that is not open, or a version that is not in flight, changes nothing.
+#[test]
+fn a_closed_queue_or_a_version_not_in_flight_changes_nothing() {
+    let mut q = EmbedQueue::new(MIB);
+    const OTHER: QueueId = QueueId { index: 8, range: 3 };
+    assert!(q.take(OTHER, 4).is_empty());
+    q.retry(OTHER, item("a", 11, 10));
+    q.done(OTHER, b"a", at(11));
+    assert_eq!(q.used(), 0);
+    q.open(Q, at(10));
+    assert_eq!(q.offer(Q, item("a", 11, 10)), Offer::Taken);
+    let used = q.used();
+    // Not taken yet: its answer does not free its bytes.
+    q.done(Q, b"a", at(11));
+    assert_eq!(q.used(), used);
+    assert_eq!(q.take(Q, 4).len(), 1);
+    q.done(Q, b"a", at(12));
+    assert_eq!(q.used(), used);
+    q.done(Q, b"a", at(11));
+    assert_eq!(q.used(), 0);
+}

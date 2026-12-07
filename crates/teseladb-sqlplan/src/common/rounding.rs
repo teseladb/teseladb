@@ -553,4 +553,28 @@ mod tests {
         let result = next_down(value);
         assert_eq!(result, -0.0);
     }
+
+    #[test]
+    fn next_down_of_the_negative_zero_is_the_smallest_negative_float() {
+        assert_eq!(next_down(-0.0_f64), -f64::from_bits(1));
+        assert_eq!(next_down(-0.0_f32), -f32::from_bits(1));
+    }
+
+    /// An infinite operand gives the result the operation gives: there is no rest to round outwards.
+    #[test]
+    fn an_infinite_operand_keeps_the_result_of_the_operation() {
+        let add = |lhs: &ScalarValue, rhs: &ScalarValue| lhs.add_checked(rhs);
+        for (lhs, rhs) in [
+            (ScalarValue::from(f64::INFINITY), ScalarValue::from(1.0_f64)),
+            (ScalarValue::from(1.0_f64), ScalarValue::from(f64::NEG_INFINITY)),
+            (ScalarValue::from(f32::INFINITY), ScalarValue::from(1.0_f32)),
+            (ScalarValue::from(1.0_f32), ScalarValue::from(f32::NEG_INFINITY)),
+        ] {
+            let want = lhs.add_checked(&rhs).unwrap();
+            let upper = alter_fp_rounding_mode::<true, _>(&lhs, &rhs, BoundOperation::Add, add);
+            let lower = alter_fp_rounding_mode::<false, _>(&lhs, &rhs, BoundOperation::Add, add);
+            assert_eq!(upper.unwrap(), want, "{lhs:?} + {rhs:?}");
+            assert_eq!(lower.unwrap(), want, "{lhs:?} + {rhs:?}");
+        }
+    }
 }

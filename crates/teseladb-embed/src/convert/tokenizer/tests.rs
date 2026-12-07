@@ -244,6 +244,34 @@ fn a_unigram_tokenizer_converts_into_what_its_file_carries() {
     assert_eq!(ids(&read, "Ａ hola"), [8, 1]);
 }
 
+/// The stream tokenizer as the input step of an encoder: no special tokens, its own caps first and then
+/// `max_tokens`, with the cut reported.
+#[test]
+fn the_stream_tokenizer_feeds_an_encoder_without_special_tokens() {
+    use crate::encoder::input::TextTokenizer;
+    let keys: [(&[u8], u32); 4] = [(b"[UNK]", 0), (b"hola", 1), (b"mundo", 2), (b"##s", 3)];
+    let vocab = build(&keys).unwrap();
+    let pipeline = Pipeline::WordPiece {
+        normalizer: BertNormalizer::BERT,
+        model: WordPiece {
+            vocab: Vocab::from_bytes(&vocab).unwrap(),
+            unk_id: 0,
+            prefix: b"##",
+            max_input_chars_per_word: 100,
+        },
+    };
+    let t = Tokenizer::new(pipeline, AddedTokens::new(&[]).unwrap(), Limits::NONE).unwrap();
+    let mut out = Vec::new();
+    assert!(!TextTokenizer::encode(&t, "Hola mundos", 8, &mut Scratch::new(), &mut out));
+    assert_eq!(out, [1, 2, 3]);
+    out.clear();
+    assert!(TextTokenizer::encode(&t, "Hola mundos", 2, &mut Scratch::new(), &mut out));
+    assert_eq!(out, [1, 2]);
+    assert_eq!(TextTokenizer::special_tokens(&t), (&[][..], &[][..]));
+    assert_eq!(t.pair_separator(), &[] as &[u32]);
+    assert_eq!(t.second_type_from(), Some(0));
+}
+
 #[test]
 fn the_cap_comes_from_the_reference_runtime() {
     let json = wordpiece_json(BERT, "", ADDED);
@@ -371,4 +399,132 @@ fn base64_reads_the_vectors_of_rfc_4648() {
     for bad in ["Zg=", "Z===", "Zg==Zg==", "Zm9*", "Zm 9"] {
         assert_eq!(base64(bad).unwrap_err(), TokenizerJsonError::Base64, "{bad}");
     }
+}
+
+const FOLD_SPACES: &str = r#"{"type": "Replace", "pattern": {"Regex": " {2,}"}, "content": " "}"#;
+const FOLD_WHITESPACE: &str =
+    r#"{"type": "Replace", "pattern": {"Regex": "\\s+"}, "content": " "}"#;
+const STRIP: &str = r#"{"type": "Strip", "strip_left": true, "strip_right": true}"#;
+const SPACE_BANG: &str = r#"{"type": "Replace", "pattern": {"String": "!"}, "content": " ! "}"#;
+
+fn precompiled() -> String {
+    format!(
+        r#"{{"type": "Precompiled", "precompiled_charsmap": "{}"}}"#,
+        base64_encode(&charsmap())
+    )
+}
+
+fn refuse_steps(steps: &[&str]) -> TokenizerJsonError {
+    refuse(&unigram_json(&unigram_normalizer(&steps.join(", ")), "", METASPACE_PRE))
+}
+
+#[test]
+fn refuses_unigram_normalizer_steps_out_of_the_order_the_node_runs() {
+    let map = precompiled();
+    let fold_to_x = FOLD_SPACES.replace(r#""content": " ""#, r#""content": "x""#);
+    let whitespace_to_x = FOLD_WHITESPACE.replace(r#""content": " ""#, r#""content": "x""#);
+    let two_chars = SPACE_BANG.replace(r#""String": "!""#, r#""String": "ab""#);
+    let blank = SPACE_BANG.replace(r#""String": "!""#, r#""String": " ""#);
+    let left_kept = STRIP.replace(r#""strip_left": true"#, r#""strip_left": false"#);
+    let (map, fold_to_x, whitespace_to_x) =
+        (map.as_str(), fold_to_x.as_str(), whitespace_to_x.as_str());
+    let (two_chars, blank, left_kept) = (two_chars.as_str(), blank.as_str(), left_kept.as_str());
+    let cases: [(&str, &[&str]); 15] = [
+        ("a second character map", &[map, map]),
+        ("a character map after the folding of spaces", &[FOLD_SPACES, map]),
+        ("a character map after the Strip", &[FOLD_WHITESPACE, STRIP, map]),
+        ("runs of spaces replaced by another text", &[fold_to_x]),
+        ("runs of spaces folded after the Strip", &[FOLD_WHITESPACE, STRIP, FOLD_SPACES]),
+        ("white space replaced by another text", &[whitespace_to_x]),
+        ("white space folded twice", &[FOLD_WHITESPACE, STRIP, FOLD_WHITESPACE]),
+        ("two characters spaced apart", &[two_chars]),
+        ("a blank spaced apart", &[blank]),
+        ("the same character spaced twice", &[SPACE_BANG, SPACE_BANG]),
+        ("a character spaced after the Strip", &[FOLD_WHITESPACE, STRIP, SPACE_BANG]),
+        ("a Strip without the folding", &[STRIP]),
+        ("a second Strip", &[FOLD_WHITESPACE, STRIP, STRIP]),
+        ("a Strip of the right end only", &[FOLD_WHITESPACE, left_kept]),
+        ("runs of spaces folded without white space", &[FOLD_SPACES]),
+    ];
+    for (what, steps) in cases {
+        assert!(matches!(refuse_steps(steps), TokenizerJsonError::Unsupported(_)), "{what}");
+    }
+    // The same steps in the node's order convert.
+    let good = [map, FOLD_SPACES, SPACE_BANG, FOLD_WHITESPACE, STRIP].join(", ");
+    let json = unigram_json(&unigram_normalizer(&good), "", METASPACE_PRE);
+    assert!(ConvertedTokenizer::from_json(json.as_bytes(), Cap::None).is_ok());
+}
+
+fn sequence(pre: &[&str]) -> String {
+    format!(r#"{{"type": "Sequence", "pretokenizers": [{}]}}"#, pre.join(", "))
+}
+
+const WHITESPACE_SPLIT: &str = r#"{"type": "WhitespaceSplit"}"#;
+
+fn unigram_with_pre(pre: &str) -> Result<ConvertedTokenizer, TokenizerJsonError> {
+    let json = unigram_json(&unigram_normalizer(&unigram_steps()), "", pre);
+    ConvertedTokenizer::from_json(json.as_bytes(), Cap::None)
+}
+
+#[test]
+fn reads_the_unigram_pre_tokenizer_only_in_the_forms_the_node_runs() {
+    let meta = |fields: &str| format!(r#"{{"type": "Metaspace", "replacement": "▁"{fields}}}"#);
+    let refused = [
+        ("another pre-tokenizer", r#"{"type": "Whitespace"}"#.to_owned()),
+        ("another mark", METASPACE_PRE.replace('▁', "_")),
+        ("a Metaspace that splits", METASPACE_PRE.replace(r#""split": false"#, r#""split": true"#)),
+        ("a sequence of one", sequence(&[WHITESPACE_SPLIT])),
+        (
+            "another split first",
+            sequence(&[
+                r#"{"type": "Whitespace"}"#,
+                meta(r#", "prepend_scheme": "always""#).as_str(),
+            ]),
+        ),
+        ("another step second", sequence(&[WHITESPACE_SPLIT, WHITESPACE_SPLIT])),
+        (
+            "another mark after the split",
+            sequence(&[
+                WHITESPACE_SPLIT,
+                r#"{"type": "Metaspace", "replacement": "_", "prepend_scheme": "always"}"#,
+            ]),
+        ),
+        (
+            "a mark on the first word only",
+            sequence(&[WHITESPACE_SPLIT, meta(r#", "prepend_scheme": "first""#).as_str()]),
+        ),
+        (
+            "no mark before the words",
+            sequence(&[WHITESPACE_SPLIT, meta(r#", "add_prefix_space": false"#).as_str()]),
+        ),
+        ("no scheme at all", sequence(&[WHITESPACE_SPLIT, meta("").as_str()])),
+    ];
+    for (what, pre) in refused {
+        assert!(
+            matches!(unigram_with_pre(&pre), Err(TokenizerJsonError::Unsupported(_))),
+            "{what}"
+        );
+    }
+    // A Metaspace of the files before `prepend_scheme`, with its `add_prefix_space`, marks every word: the split on
+    // white space before it folds the white space as the node's Strip does.
+    let older = sequence(&[WHITESPACE_SPLIT, meta(r#", "add_prefix_space": true"#).as_str()]);
+    let converted = unigram_with_pre(&older).unwrap();
+    assert!(matches!(
+        converted.settings(),
+        TokenizerSettings::Unigram { collapse_whitespace: true, .. }
+    ));
+}
+
+#[test]
+fn refuses_a_damaged_unigram_vocabulary_or_setting() {
+    let good = unigram_json(&unigram_normalizer(&unigram_steps()), "", METASPACE_PRE);
+    let pair = good.replace(r#"["[UNK]", 0.0]"#, r#"["[UNK]"]"#);
+    assert_eq!(refuse(&pair), TokenizerJsonError::Field("vocab"));
+    let score = good.replace(r#"["[UNK]", 0.0]"#, r#"["[UNK]", "0"]"#);
+    assert_eq!(refuse(&score), TokenizerJsonError::Field("vocab"));
+    let outside = good.replace(r#""unk_id": 0"#, r#""unk_id": 10"#);
+    assert_eq!(refuse(&outside), TokenizerJsonError::UnknownToken);
+    let wide = wordpiece_json(BERT, "", ADDED)
+        .replace(r#""max_input_chars_per_word": 100"#, r#""max_input_chars_per_word": 4294967296"#);
+    assert_eq!(refuse(&wide), TokenizerJsonError::TooLarge("max_input_chars_per_word"));
 }

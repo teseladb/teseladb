@@ -258,3 +258,52 @@ fn the_route_takes_post_only_and_is_in_the_openapi_document() {
     }
     assert!(after.contains("\"x-teseladb-specification\":\"026\""));
 }
+
+/// An executor with only what every node gives: it neither embeds texts nor answers SQL in the Arrow stream.
+struct Bare;
+
+impl Executor for Bare {
+    fn run(&mut self, _db: &str, _command: Document) -> Document {
+        Document::new()
+    }
+    fn node(&self) -> u64 {
+        1
+    }
+    fn cursor_ns(&mut self, _id: i64) -> Option<String> {
+        None
+    }
+    fn object_id(&mut self) -> [u8; 12] {
+        [0; 12]
+    }
+    fn forward(&mut self, _node: u64, _request: &Request) -> Option<Response> {
+        None
+    }
+    fn random(&mut self, out: &mut [u8]) {
+        out.fill(0);
+    }
+    fn now_ms(&self) -> u64 {
+        0
+    }
+    fn principal(&self) -> String {
+        String::new()
+    }
+    fn run_internal(&mut self, db: &str, command: Document) -> Document {
+        self.run(db, command)
+    }
+}
+
+#[test]
+fn a_node_that_does_not_embed_or_stream_sql_says_so_with_its_code() {
+    let ask = EmbeddingsAsk {
+        model: MODEL.to_owned(),
+        texts: vec!["hola".to_owned()],
+        input_type: InputType::Document,
+        dimensions: None,
+    };
+    let embed = Bare.embeddings(&ask).unwrap_err();
+    assert_eq!(embed.code, teseladb_wire::error::COMMAND_NOT_SUPPORTED);
+    assert!(embed.errmsg.contains("embed"), "{}", embed.errmsg);
+    let sql = Bare.sql_batches("db", Document::new()).map(|_| ()).unwrap_err();
+    assert_eq!(sql.code, teseladb_wire::error::COMMAND_NOT_SUPPORTED);
+    assert!(sql.errmsg.contains("SQL"), "{}", sql.errmsg);
+}

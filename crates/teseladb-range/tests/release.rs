@@ -209,6 +209,66 @@ fn a_freeze_refuses_writes_and_intents_of_documents_dated_below_the_cut() {
     assert_eq!(apply(&mut sm, G, 6, ts(15), &write(b"\x01g", undated)), applied(15));
     assert_eq!(apply(&mut sm, G, 7, ts(16), &write(OUTSIDE, dated(10))), applied(16));
     assert_eq!(sm.archive().cut_of(b"\x01d"), Some(("t", CUT)));
+    // A value that is not a document, and an intent of a document dated at the cut, go through.
+    let other = Put { key: b"\x01h".to_vec(), value_type: 3, value: dated(10) };
+    let c = Command::Write {
+        puts: vec![other],
+        deletes: vec![],
+        dedup: None,
+        live_delta: 0,
+        docs: None,
+    };
+    assert_eq!(apply(&mut sm, G, 8, ts(17), &c), applied(17));
+    let intent = Command::PutIntents {
+        txn: TxnId(6),
+        record_key: record_key(TxnId(6)),
+        intents: vec![IntentPut {
+            key: b"\x01i".to_vec(),
+            op: IntentOp::Put { value_type: DOCUMENT_VALUE, value: dated(CUT) },
+            replaces: None,
+        }],
+    };
+    assert_eq!(apply(&mut sm, G, 9, ts(18), &intent), applied(18));
+}
+
+/// A merge joins the cuts of one collection whose spans overlap on its two sides, as it joins those that meet, with
+/// the higher cut.
+#[test]
+fn a_merge_joins_the_overlapping_spans_of_a_collection_with_the_higher_cut() {
+    use teseladb_range::archive::Archive;
+    let left = Archive::default().freeze(&(FROM.to_vec(), TO.to_vec()), "t", CUT).unwrap();
+    let wider = (b"\x01d".to_vec(), b"\x01q".to_vec());
+    let right = Archive::default().freeze(&wider, "t", 2 * CUT).unwrap();
+    let joined = left.merged(&right);
+    assert_eq!(joined.frozen().len(), 1);
+    assert_eq!(joined.frozen()[0].span, (FROM.to_vec(), b"\x01q".to_vec()));
+    assert_eq!(joined.cut_of(FROM), Some(("t", 2 * CUT)));
+}
+
+/// A window released over the open end of its collection's span drops up to the range's end.
+#[test]
+fn a_window_released_to_an_open_end_drops_up_to_the_range_s_end() {
+    use teseladb_range::sm::RangeState;
+    let mut core = Core::new();
+    let mut sm = core.open(G, START, END);
+    let open =
+        Command::Freeze { start: FROM.to_vec(), end: Vec::new(), field: "t".into(), below: CUT };
+    assert_eq!(apply(&mut sm, G, 1, ts(10), &open), applied(10));
+    let release = Command::Release {
+        start: FROM.to_vec(),
+        end: Vec::new(),
+        from: FROM.to_vec(),
+        to: Vec::new(),
+        low: FIRST,
+        high: 500,
+        entry: 1,
+        no_indexes: true,
+    };
+    assert_eq!(apply(&mut sm, G, 2, ts(20), &release), applied(20));
+    apply(&mut sm, G, 3, ts(21), &Command::SetGcThreshold { ts: ts(20) });
+    let drops = sm.released_drops();
+    assert_eq!(drops.len(), 1);
+    assert_eq!((drops[0].start.as_slice(), drops[0].end.as_slice()), (FROM, END));
 }
 
 #[test]
@@ -259,8 +319,14 @@ fn a_release_notes_the_next_window_below_the_cut_and_reads_hide_it_from_its_mark
     assert!(!a.hides_stored(b"\x01d", &stored(600), ts(14)));
     assert!(!a.hides_stored(b"\x01d", &stored(100), ts(13)));
     assert!(!a.hides_stored(b"\x01d", &[teseladb_lsm::HISTORY_VALUE, 1], ts(14)));
+    // Dates past every window released at the mark hide nothing.
+    assert_eq!(a.block(b"\x01d", b"\x01e", Some((600, 900)), ts(14)), Hide::Nothing);
     // The next window starts where this one ends.
     assert_eq!(apply(&mut sm, G, 7, ts(16), &release(FROM, TO, 500, CUT, 2)), applied(16));
+    // Dates across both windows: no one window holds the whole block, each document is looked at.
+    let a = sm.archive();
+    assert_eq!(a.block(b"\x01d", b"\x01e", Some((400, 600)), ts(16)), Hide::Each);
+    assert_eq!(a.block(b"\x01d", b"\x01e", Some((600, 900)), ts(16)), Hide::All);
 }
 
 #[test]

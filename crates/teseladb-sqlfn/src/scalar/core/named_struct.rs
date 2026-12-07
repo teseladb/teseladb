@@ -179,3 +179,35 @@ impl ScalarUDFImpl for NamedStructFunc {
         })
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    fn name(text: &str) -> Option<ScalarValue> {
+        Some(ScalarValue::Utf8(Some(text.to_string())))
+    }
+
+    #[test]
+    fn the_fields_of_a_named_struct_map_to_its_value_arguments() {
+        let function = NamedStructFunc::new();
+        let mapping = function
+            .struct_field_mapping(&[name("a"), None, name("b"), Some(ScalarValue::Int64(Some(1)))])
+            .expect("two named fields");
+        assert_eq!(mapping.field_accessor.name(), "get_field");
+        assert_eq!(
+            mapping.fields,
+            vec![(vec![name("a").unwrap()], 1), (vec![name("b").unwrap()], 3)]
+        );
+    }
+
+    #[test]
+    fn a_named_struct_without_pairs_of_distinct_literal_names_maps_nothing() {
+        let function = NamedStructFunc::new();
+        assert!(function.struct_field_mapping(&[]).is_none());
+        assert!(function.struct_field_mapping(&[name("a")]).is_none());
+        assert!(function.struct_field_mapping(&[name("a"), None, name("a"), None]).is_none());
+        assert!(function.struct_field_mapping(&[None, None]).is_none());
+    }
+}

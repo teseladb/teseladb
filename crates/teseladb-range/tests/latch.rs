@@ -224,6 +224,7 @@ fn released_writes_are_kept_with_their_keys_for_the_scans_outside_the_core() {
     assert_eq!(recent.any_in((before, now), (b"c", b"d")), Some(true), "between b and d");
     assert_eq!(recent.any_in((before, now), (b"e", b"w")), Some(false), "nothing in [e, w)");
     assert_eq!(recent.any_in((before + 1, now), (b"a", b"c")), Some(false), "only the second");
+    assert_eq!(recent.any_in((before, before + 1), (b"w", b"y")), Some(false), "only the first");
     assert_eq!(recent.any_in((now, now), (b"a", b"z")), Some(false), "none since");
     // Past what it keeps, it cannot say.
     for i in 0..RECENT_RELEASES {
@@ -258,4 +259,34 @@ fn long_keys_leave_short_bounds_when_released() {
     assert_eq!(recent.any_in((0, n), (b"c\x61", b"c\x62")), Some(true));
     assert_eq!(recent.any_in((0, n), (b"a", b"b")), Some(false));
     assert!(latches.is_empty());
+}
+
+/// What an operator reads of a waiting write: the write that holds one of its keys, and whether that write is
+/// pipelined; an empty span holds no key.
+#[test]
+fn the_holder_of_keys_is_the_pipelined_write_first_then_the_latched_one() {
+    let mut latches = Latches::default();
+    let (a, b) = (b"a".to_vec(), b"b".to_vec());
+    assert_eq!(latches.holder_of(&[a.clone(), b.clone()]), None);
+    let first = latches.acquire(std::slice::from_ref(&a)).unwrap();
+    assert_eq!(latches.holder_of(&[b.clone(), a.clone()]), Some((first, false)));
+    latches.set_mark(first, ts(4));
+    latches.pipeline(first, ts(4), &[], Default::default());
+    assert!(!latches.is_empty(), "a pipelined write still holds its key");
+    let second = latches.acquire_pipelined(&[a.clone(), b.clone()]).expect("goes on the first");
+    // The pipelined write of `a` is named before the latch the second holds on `b`.
+    assert_eq!(latches.holder_of(&[b.clone(), a.clone()]), Some((first, true)));
+    assert_eq!(latches.holder_of(std::slice::from_ref(&b)), Some((second, false)));
+    // A transaction on `b` waits for the second, the pipelined write of `a` being the first's.
+    assert_eq!(latches.extend(first, std::slice::from_ref(&b)), Err(second));
+    let spans = latches.spans();
+    assert!(spans.any_in(b"a", b"c"));
+    assert!(!spans.any_in(b"c", b"a"), "an empty span holds nothing");
+    assert!(!spans.any_in(b"b", b"b"));
+    assert_eq!(format!("{spans:?}"), "SpanKeys { keys: 2 }");
+    // A write that does not go on pipelined writes waits for the one of a key it would add.
+    let c = b"c".to_vec();
+    let third = latches.acquire(std::slice::from_ref(&c)).unwrap();
+    assert_eq!(latches.extend(third, std::slice::from_ref(&a)), Err(first));
+    assert!(!latches.is_held(b"d"), "nothing taken");
 }

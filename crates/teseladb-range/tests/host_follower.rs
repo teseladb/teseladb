@@ -204,6 +204,8 @@ fn a_state_without_closed_marks_has_none() {
         }
     }
     assert_eq!(NoRange.closed_mark(), None);
+    assert!(!NoRange.counts_dirty(), "no counts to estimate");
+    assert!(!NoRange.fenced(b"\x01a"), "no write fence");
     assert!(NoRange.shared_counts().is_none());
     assert!(!NoRange.frozen() && NoRange.end().is_none() && NoRange.checksum_request().is_none());
     assert_eq!(NoRange.gc_threshold(), Hlc { physical: 0, logical: 0 });

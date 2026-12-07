@@ -55,6 +55,8 @@ fn a_history_larger_than_the_cache_is_read_to_the_end() {
     let zero = Hlc { physical: 0, logical: 0 };
     let far = Hlc { physical: u64::MAX, logical: 0 };
     let mut scan = ChangeScan::new(&lsm, (&[1u8], &[2u8]), (zero, far));
+    let shown = format!("{scan:?}");
+    assert!(shown.starts_with("ChangeScan { rows: 0, to: "), "{shown}");
     let mut rounds = 0;
     let got = loop {
         match scan.step(&lsm) {
@@ -148,4 +150,31 @@ fn a_read_answers_its_budget_and_the_rest_comes_from_its_mark() {
     // Without a budget the whole interval comes at once, up to the mark asked.
     let (rows, to) = read_all(&lsm, &mut disk, ts(0), ts(1_000), usize::MAX);
     assert_eq!((rows.len(), to), (written.len(), ts(1_000)));
+}
+
+/// The versions a read gives up past its budget leave its answer once they weigh more than the budget: a mark heavier
+/// than the budget after a lighter one goes whole to the next read, and none of its versions stays in this answer.
+#[test]
+fn a_mark_heavier_than_the_budget_after_another_goes_whole_to_the_next_read() {
+    let mut disk = MemDisk::new();
+    let mut lsm =
+        Lsm::recover(&LsmConfig { dir: "core-00/lsm".into(), ..LsmConfig::default() }, &mut disk)
+            .expect("recovery")
+            .0;
+    let ts = |p: u64| Hlc { physical: p, logical: 0 };
+    let mut value = vec![1u8];
+    value.extend(std::iter::repeat_n(7u8, VALUE_BYTES));
+    let mut index = 0;
+    for (p, keys) in [(10u64, 1u8), (11, 5)] {
+        for k in 0..keys {
+            index += 1;
+            lsm.put(G, index, &[1u8, p as u8, k], ts(p), &value).expect("written");
+        }
+    }
+    let lsm = RefCell::new(lsm);
+    let (rows, to) = read_all(&lsm, &mut disk, ts(0), ts(1_000), 3 * VALUE_BYTES);
+    assert_eq!(rows, vec![ts(10)], "none of mark 11 stays");
+    assert!(ts(10) <= to && to < ts(11), "{to:?}");
+    let (rows, to) = read_all(&lsm, &mut disk, to, ts(1_000), 3 * VALUE_BYTES);
+    assert_eq!((rows, to), (vec![ts(11); 5], ts(1_000)), "the heavy mark whole, alone");
 }

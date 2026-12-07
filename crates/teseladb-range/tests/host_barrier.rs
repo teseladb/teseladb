@@ -131,6 +131,24 @@ fn a_barrier_fails_when_the_leader_lacks_an_entry_with_its_term() {
     let doubt = c.barrier(l2, &[kept, lost, next], MAJORITY);
     c.settle();
     assert_eq!(c.reply(l2, doubt), Some(Err(RangeError::EntryLost)));
+    // The node's log says where the lost entry stood, once.
+    let lost_entries = c.nodes.get_mut(&l2).unwrap().host.take_lost_entries();
+    assert!(
+        matches!(&lost_entries[..], [(g, why)] if *g == G && why.starts_with(&format!("entry {}:{}", lost.term, lost.index))),
+        "{lost_entries:?}"
+    );
+    assert!(c.nodes.get_mut(&l2).unwrap().host.take_lost_entries().is_empty());
+    // An entry past the leader's last index is no entry it holds either.
+    let past = EntryId { term: next.term, index: status.last_index + 1_000 };
+    let beyond = c.barrier(l2, &[past], MAJORITY);
+    c.settle();
+    assert_eq!(c.reply(l2, beyond), Some(Err(RangeError::EntryLost)));
+    // A range the node does not hold.
+    let (now, node) = (c.now, c.nodes.get_mut(&l2).unwrap());
+    let req = BarrierReq { g: teseladb_types::GroupId(99), entries: vec![next], wc: MAJORITY };
+    let unknown = node.host.barrier(&mut node.core, req, now);
+    c.settle();
+    assert_eq!(c.reply(l2, unknown), Some(Err(RangeError::OutOfRange)));
     // The entry of the earlier term it holds, with its term, and its own are confirmed.
     let ok = c.barrier(l2, &[kept, next], MAJORITY);
     c.settle();

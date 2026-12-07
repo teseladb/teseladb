@@ -212,6 +212,13 @@ fn scans_apply_the_same_rules_key_by_key() {
     let got = rows(n.scan_view(read_at, 10, own.clone()));
     assert_eq!(got, want);
     assert_eq!(rows(n.scan_back(read_at, 10, own)), back(&want));
+    // At its read mark, below its intents, transaction 1 reads them merged with what the scan finds: before a key
+    // of the scan, on one, and after the last.
+    let own = TxnView { own: Some(T1), known: BTreeMap::new() };
+    assert_eq!(rows(n.scan_view(old, 10, own.clone())), want);
+    assert_eq!(rows(n.scan_back(old, 10, own.clone())), back(&want));
+    let only_b = rows(n.scan_view(old, 2, own));
+    assert_eq!(only_b, want[..2]);
     // Transaction 2 reads its own deletion and, below its intents, T1's are above it: unseen.
     let own = TxnView { own: Some(T2), known: BTreeMap::new() };
     let got = rows(n.scan_view(old, 10, own.clone()));

@@ -923,4 +923,16 @@ mod tests {
         assert_eq!(result.null_count(), 2);
         Ok(())
     }
+
+    #[test]
+    fn the_variance_of_one_value_is_zero_for_a_population_and_null_for_a_sample() -> Result<()> {
+        let one: ArrayRef = Rc::new(Float64Array::from(vec![7.0]));
+        let mut population = VarianceAccumulator::try_new(StatsType::Population)?;
+        population.update_batch(std::slice::from_ref(&one))?;
+        assert_eq!(population.evaluate()?, ScalarValue::Float64(Some(0.0)));
+        let mut sample = VarianceAccumulator::try_new(StatsType::Sample)?;
+        sample.update_batch(&[one])?;
+        assert_eq!(sample.evaluate()?, ScalarValue::Float64(None));
+        Ok(())
+    }
 }

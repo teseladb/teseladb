@@ -169,12 +169,8 @@ fn a_rerank_answer_is_refused_whole_when_a_score_is_wrong() {
         assert_eq!(job.finish(), Some(Outcome::Failed(IndexError::BadResponse(want))));
     }
     let huge = br#"{"data":[{"relevance_score":1e999,"index":0}]}"#;
-    // A number past the range of f64 is either refused by the reader or read as an infinity the check refuses.
-    let refused = parse_scores(huge, 1);
-    assert!(
-        matches!(refused, Err(ResponseError::NotFinite { index: 0 } | ResponseError::Malformed)),
-        "{refused:?}"
-    );
+    // A number past the range of f64 is no JSON the reader reads.
+    assert_eq!(parse_scores(huge, 1), Err(ResponseError::Malformed));
     let fine = parse_scores(br#"{"data":[{"relevance_score":-2.5,"index":0}]}"#, 1).unwrap();
     assert_eq!(fine, Scores { scores: vec![-2.5], tokens: 0 });
 }

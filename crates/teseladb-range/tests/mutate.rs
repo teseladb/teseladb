@@ -4,9 +4,9 @@
 //! or above the mark sends it back for a higher one.
 
 use teseladb_hlc::Hlc;
-use teseladb_range::command::{Command, DedupKey, DedupRecord, Put};
+use teseladb_range::command::{DedupKey, DedupRecord, Put};
 use teseladb_range::latch::{Latches, ReadWait, WaitFor};
-use teseladb_range::mutate::{Outcome, Refused, evaluate};
+use teseladb_range::mutate::{Outcome, Refused, WriteCommand, evaluate};
 use teseladb_range::tscache::TsCache;
 
 const DOC: &[u8] = b"\x01doc/1";
@@ -51,7 +51,7 @@ fn two_increments_of_one_document_serialize_and_both_count() {
     let cur = [stored.as_deref().map(|v| (1, v))];
     let e = evaluate(&mut latches, &cache, first, (&docs, &cur), ts(10), counter, None).unwrap();
     assert_eq!(e.change, b"+1 at 10", "evaluated at the write's mark");
-    let Command::Write { puts, .. } = &e.command else { panic!("{:?}", e.command) };
+    let WriteCommand { puts, .. } = &e.write;
     stored = Some(puts[0].value.clone());
     latches.set_mark(first, ts(10));
     latches.release(first);
@@ -77,9 +77,7 @@ fn an_index_entry_read_at_or_above_the_mark_asks_for_a_higher_one() {
     let e =
         evaluate(&mut latches, &cache, id, (&docs, &cur), ts(301), reindex, Some(dedup)).unwrap();
     assert_eq!(e.latch, id);
-    let Command::Write { deletes, dedup: d, live_delta, .. } = &e.command else {
-        panic!("{:?}", e.command)
-    };
+    let WriteCommand { deletes, dedup: d, live_delta, .. } = &e.write;
     // The document keeps its size; the new index entry adds its own (D-068).
     assert_eq!(*live_delta, teseladb_range::mutate::live_size(INDEX_NEW, &[]));
     // The record keeps the mutation's result.

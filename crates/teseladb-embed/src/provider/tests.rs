@@ -198,8 +198,10 @@ fn a_429_and_a_5xx_are_retried_after_a_growing_wait() {
     let mut job = Job::new(config(ApiShape::WithMode), Mode::Document, texts(3), None);
     let first = send(&mut job, 1_000);
     assert_eq!(job.step(1_000), Step::AwaitReply { deadline_ms: 1_000 + TIMEOUT_MS });
+    assert_eq!(job.last_failure(), "");
     job.on_reply(1_010, &status(429, b"slow down"));
     assert_eq!(job.step(1_010), Step::Wait { until_ms: 1_010 + FIRST_WAIT_MS });
+    assert!(!job.last_failure().is_empty(), "the retried failure is kept");
     assert_eq!(job.step(1_100), Step::Wait { until_ms: 1_010 + FIRST_WAIT_MS });
     let again = send(&mut job, 1_210);
     assert_eq!(again, first, "the same batch again");
@@ -230,6 +232,7 @@ fn the_wait_doubles_up_to_thirty_seconds_and_starts_again_after_an_answer() {
     assert_eq!(retry_after_ms(" 0 "), Some(0));
     assert_eq!(retry_after_ms("Wed, 21 Oct 2026 07:28:00 GMT"), None);
     assert_eq!(retry_after_ms("-1"), None);
+    assert_eq!(retry_after_ms("  "), None);
 }
 
 #[test]
@@ -348,6 +351,36 @@ fn a_list_of_numbers_is_read_as_well_as_base64() {
     let (results, tokens) = embedded(job);
     assert_eq!(results, vec![TextResult::Vector(vec![0.5, -1.0, 2.0, 3.0])]);
     assert_eq!(tokens, 2);
+}
+
+/// A timeout or a failed connection with nothing in flight changes nothing, and a job with texts left has no outcome.
+#[test]
+fn a_timeout_without_a_request_in_flight_changes_nothing() {
+    let mut job = Job::new(config(ApiShape::WithMode), Mode::Document, texts(3), None);
+    job.on_timeout(5);
+    job.on_transport_error(5, "reset");
+    assert_eq!((job.retries(), job.errors(), job.last_failure()), (0, 0, ""));
+    assert!(matches!(job.step(5), Step::Send(_)));
+    assert!(job.finish().is_none(), "the texts are not sent yet");
+}
+
+/// Base64 that is not whole 32-bit numbers, or whose padding is not at its end or is longer than two, is no vector.
+#[test]
+fn base64_that_is_not_whole_numbers_is_refused_with_its_index() {
+    use super::response::{ResponseError, parse_embeddings};
+    let body = |embedding: &str| {
+        format!(
+            r#"{{"data":[{{"embedding":"{embedding}","index":0}}],"usage":{{"total_tokens":1}}}}"#
+        )
+    };
+    let three_bytes = base64(&[1, 2, 3]);
+    for bad in [three_bytes.as_str(), "AAA=AAAA", "A===", "AA*A"] {
+        let error = parse_embeddings(body(bad).as_bytes(), 1, 1).unwrap_err();
+        assert_eq!(error, ResponseError::NotANumber { index: 0 }, "{bad}");
+        assert_eq!(error.to_string(), "NotANumber { index: 0 }");
+    }
+    let one = base64(&1.5f32.to_le_bytes());
+    assert_eq!(parse_embeddings(body(&one).as_bytes(), 1, 1).unwrap().vectors, [vec![1.5f32]]);
 }
 
 #[test]

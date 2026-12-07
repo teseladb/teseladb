@@ -203,12 +203,30 @@ fn sizes_over_the_limits_of_a_static_model_are_refused_with_the_limit() {
     let long = ImportOptions { max_tokens: 16_385, ..options() };
     let error = import(&table(7, 2), None, &long).unwrap_err();
     assert!(matches!(error, ImportError::Limit { value: 16_385, limit: 16_384, .. }), "{error}");
+    let none = ImportOptions { max_tokens: 0, ..options() };
+    let error = import(&table(7, 2), None, &none).unwrap_err();
+    assert!(matches!(error, ImportError::Limit { value: 0, limit: 16_384, .. }), "{error}");
     let error =
         import(&table_file("embeddings", 1_000_001, 1, |_| 1.0), None, &options()).unwrap_err();
     assert!(
         matches!(error, ImportError::Limit { value: 1_000_001, limit: 1_000_000, .. }),
         "{error}"
     );
+}
+
+#[test]
+fn asking_to_quantize_a_static_model_warns_and_writes_the_same_file() {
+    let tokenizer = tokenizer();
+    let weights = table(7, 2);
+    let sources =
+        StaticSources { weights: &weights, config: None, tokenizer: tokenizer.as_bytes() };
+    let plain = import_static(&sources, &options()).unwrap();
+    assert!(plain.warnings.is_empty());
+    let asked = ImportOptions { quantize: crate::import::Quantize::Dynamic, ..options() };
+    let quantized = import_static(&sources, &asked).unwrap();
+    assert_eq!(quantized.file, plain.file);
+    assert_eq!(quantized.warnings.len(), 1);
+    assert!(quantized.warnings[0].contains("--quantize"), "{:?}", quantized.warnings);
 }
 
 #[test]

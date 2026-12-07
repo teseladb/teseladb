@@ -68,3 +68,23 @@ fn refuses_merges_that_are_not_a_list_of_the_vocabulary() {
     let twice = Merges::encode(&[[0, 1, 3], [0, 1, 4]]);
     assert_eq!(Merges::from_bytes(&twice, 7), Err(MergesError::Repeated(0, 1)));
 }
+
+#[test]
+fn the_merges_count_what_they_hold() {
+    let none = Merges::from_bytes(&Merges::encode(&[]), 7).unwrap();
+    assert!(none.is_empty());
+    assert_eq!(none.len(), 0);
+    let three = merges();
+    assert!(!three.is_empty());
+    assert_eq!(three.len(), 3);
+}
+
+#[test]
+fn the_scratch_counts_the_memory_it_keeps() {
+    let mut scratch = BpeScratch::default();
+    assert_eq!(scratch.bytes(), 0);
+    scratch.text.reserve(64);
+    scratch.symbols.reserve(2);
+    let held = scratch.bytes();
+    assert!(held >= 64 + 2 * std::mem::size_of::<Symbol>(), "{held}");
+}

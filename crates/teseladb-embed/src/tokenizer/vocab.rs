@@ -485,4 +485,5 @@ pub fn build(entries: &[(&[u8], u32)]) -> Result<Vec<u8>, VocabError> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

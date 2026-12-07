@@ -52,10 +52,12 @@ impl LockTable {
     pub fn lock(&mut self, txn: TxnId, keys: &[Vec<u8>], now_ms: u64) {
         self.expire(now_ms);
         for k in keys {
+            // Every locked key's holder is an owner that lists it (`expire` and `release` take
+            // the two away together).
             if let Some(old) = self.keys.insert(k.clone(), txn)
                 && old != txn
-                && let Some(o) = self.owners.get_mut(&old)
             {
+                let o = self.owners.get_mut(&old).expect("a locked key's holder owns it");
                 o.keys.retain(|x| x != k);
             }
         }
@@ -72,10 +74,9 @@ impl LockTable {
     /// Lets go of every lock of `txn`.
     pub fn release(&mut self, txn: TxnId) {
         let Some(owner) = self.owners.remove(&txn) else { return };
+        // An owner lists only the keys it holds: a key that passes to another leaves its list.
         for k in owner.keys {
-            if self.keys.get(&k) == Some(&txn) {
-                self.keys.remove(&k);
-            }
+            self.keys.remove(&k);
         }
     }
 
@@ -104,6 +105,7 @@ impl LockTable {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 
@@ -120,6 +122,21 @@ mod tests {
         assert_eq!(t.holder(&[k("y")], None, 1_500), Some(a));
         assert_eq!(t.holder(&[k("x"), k("y")], Some(a), 1_500), None);
         assert_eq!(t.holder(&[k("z")], Some(b), 1_500), None);
+    }
+
+    /// A key that passes to another transaction leaves its first holder: letting the first one go keeps the lock of
+    /// the second, which it holds again on a later lock.
+    #[test]
+    fn a_key_that_passes_to_another_transaction_stays_with_it_when_the_first_lets_go() {
+        let mut t = LockTable::default();
+        let (a, b) = (TxnId(1), TxnId(2));
+        t.lock(a, &[k("x"), k("y")], 1_000);
+        t.lock(b, &[k("x")], 1_000);
+        t.lock(b, &[k("x")], 1_100);
+        t.release(a);
+        assert_eq!(t.holder(&[k("x")], None, 1_200), Some(b));
+        assert_eq!(t.holder(&[k("y")], None, 1_200), None);
+        assert_eq!(t.len(), 1);
     }
 
     #[test]

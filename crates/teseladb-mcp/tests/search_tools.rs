@@ -353,3 +353,26 @@ fn the_nodes_refusal_is_the_calls_error() {
     assert!(out.expect_err("no index").contains("nope"));
     assert_eq!(ran.len(), 1);
 }
+
+/// An index without an `autoEmbed` field searches its field of vectors; one with neither has no field to search.
+#[test]
+fn semantic_search_falls_back_to_the_field_of_vectors() {
+    let listed = |fields: &str| {
+        d(&format!(
+            r#"{{"cursor":{{"id":0,"ns":"shop.docs","firstBatch":[{{"name":"vi","type":"vectorSearch",
+            "latestDefinition":{{"fields":{fields}}}}}]}},"ok":1.0}}"#
+        ))
+    };
+    let call = r#"{"connectionId":"7.s","database":"shop","collection":"docs","index":"vi","query":"q","limit":1}"#;
+    let vectors = listed(
+        r#"[{"type":"filter","path":"lang"},{"type":"vector","path":"emb","numDimensions":4,"similarity":"cosine"}]"#,
+    );
+    let (out, ran) = run(SEMANTIC, vec![vectors, found("[]")], LIMITS, call);
+    out.expect("the call answers");
+    let spec = sub(&pipeline(&ran[1].1)[0], "$vectorSearch");
+    assert_eq!(spec.get("path"), Some(&Bson::from("emb")));
+    let (out, ran) =
+        run(SEMANTIC, vec![listed(r#"[{"type":"filter","path":"lang"}]"#)], LIMITS, call);
+    assert!(out.expect_err("no field").contains("has no field to search"));
+    assert_eq!(ran.len(), 1);
+}

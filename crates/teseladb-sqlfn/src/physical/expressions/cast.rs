@@ -1870,4 +1870,41 @@ mod tests {
         assert!(!CastExpr::check_bigger_cast(&Int64, &UInt64));
         assert!(!CastExpr::check_bigger_cast(&Int8, &UInt16));
     }
+
+    #[test]
+    fn a_cast_to_a_field_is_built_only_when_it_changes_something() -> Result<()> {
+        let point = Fields::from(vec![Field::new("x", Int32, true)]);
+        let schema = Schema::new(vec![
+            Field::new("a", Int32, true),
+            Field::new("s", Struct(point.clone()), true),
+        ]);
+        let a = col("a", &schema)?;
+        let cast_to = |expr: &Rc<dyn PhysicalExpr>, field: Field| {
+            cast_with_target_field(Rc::clone(expr), &schema, &Rc::new(field), None)
+        };
+        // The same type with no name, nullability or metadata of its own: the expression itself.
+        let same = cast_to(&a, Field::new("", Int32, true))?;
+        assert!(Rc::ptr_eq(&same, &a));
+        // A named or non-nullable field of the same type is a cast to that field, which keeps the
+        // name of its source.
+        let named = cast_to(&a, Field::new("n", Int32, true))?;
+        assert!(!Rc::ptr_eq(&named, &a));
+        assert_eq!(named.return_field(&schema)?.name(), "a");
+        let required = cast_to(&a, Field::new("", Int32, false))?;
+        assert!(!required.return_field(&schema)?.is_nullable());
+        // Another type: a cast of the type alone.
+        let wider = cast_to(&a, Field::new("", Int64, true))?;
+        assert_eq!(wider.data_type(&schema)?, Int64);
+        // Structs are cast by the names of their fields.
+        let s = col("s", &schema)?;
+        let widened = Fields::from(vec![Field::new("x", Int64, true)]);
+        let structs = cast_to(&s, Field::new("", Struct(widened), true))?;
+        assert_eq!(
+            structs.data_type(&schema)?,
+            Struct(Fields::from(vec![Field::new("x", Int64, true)]))
+        );
+        let err = cast_to(&s, Field::new("", Int32, true)).unwrap_err().to_string();
+        assert!(err.contains("Unsupported CAST from Struct"), "{err}");
+        Ok(())
+    }
 }

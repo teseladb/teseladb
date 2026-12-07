@@ -689,30 +689,34 @@ impl ScanState {
                 self.count();
                 return Some(Err(e));
             }
-            let own_next = self.own.as_mut().and_then(|o| o.next.take());
-            let (key, visible) = match (self.main_next.take(), own_next) {
+            let backward = self.backward;
+            // The own scan's next intent goes back to it when the main scan's document comes first.
+            let own = self.own.as_mut();
+            let (key, visible) = match (self.main_next.take(), own) {
                 (None, None) => break,
                 (Some(m), None) => m,
-                (None, Some(o)) => o,
-                (Some(m), Some(o)) => {
-                    // The reader's own intent wins over what the main scan saw on its key; the
-                    // one that comes first in the scan's direction goes first.
-                    let first = |a: &[u8], b: &[u8]| match self.backward {
-                        true => a > b,
-                        false => a < b,
-                    };
-                    if o.0 == m.0 || first(&o.0, &m.0) {
-                        if o.0 != m.0 {
+                (main, Some(own)) => match (main, own.next.take()) {
+                    (None, None) => break,
+                    (Some(m), None) => m,
+                    (None, Some(o)) => o,
+                    (Some(m), Some(o)) => {
+                        // The reader's own intent wins over what the main scan saw on its key;
+                        // the one that comes first in the scan's direction goes first.
+                        let first = match backward {
+                            true => o.0 > m.0,
+                            false => o.0 < m.0,
+                        };
+                        if o.0 == m.0 {
+                            o
+                        } else if first {
                             self.main_next = Some(m);
-                        }
-                        o
-                    } else {
-                        if let Some(own) = self.own.as_mut() {
+                            o
+                        } else {
                             own.next = Some(o);
+                            m
                         }
-                        m
                     }
-                }
+                },
             };
             // A version that only serves the history (014) is no document.
             if self.is_document(&visible)

@@ -218,6 +218,23 @@ fn a_window_that_reaches_a_block_in_part_or_a_mark_past_the_closed_one_sends_the
     assert!(got.is_none());
 }
 
+/// A document outside the blocks counts by its own key and date: a window that does not hold its key hides nothing of
+/// it, a date past the window hides nothing either, and a document without the field asked adds no bound.
+#[test]
+fn a_document_in_memory_counts_by_its_own_key_date_and_field() {
+    let (mut c, n) = written(true);
+    write(&mut c, n, DOCS, Some(doc(DOCS, LATEST)));
+    let bare = Document::new().with("when", Value::DateTime(LATEST + 5)).to_bytes().unwrap();
+    write(&mut c, n, DOCS + 1, Some(bare));
+    c.ticks(20);
+    let hidden =
+        [HiddenWindow { span: (key(DOCS + 1), END.to_vec()), low: LATEST - 10, high: LATEST + 1 }];
+    let (docs, bounds) = from_scan(&mut c, n, &hidden);
+    assert_eq!(docs, (DOCS + 2) as u64);
+    let seen = from_blocks(&mut c, n, &hidden, Some("n")).expect("the blocks with their bounds");
+    assert_eq!((seen.docs, seen.bounds), (docs, Some(bounds)));
+}
+
 #[test]
 fn the_view_says_why_it_cannot_give_the_documents_seen_locally() {
     let (mut c, n) = written(true);

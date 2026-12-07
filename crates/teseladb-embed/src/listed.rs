@@ -372,4 +372,5 @@ pub fn external_files(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

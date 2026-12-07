@@ -920,11 +920,9 @@ impl Accumulator for TrivialFirstValueAccumulator {
             let flags = states[1].as_boolean();
             validate_is_set_flags(flags, "first_value")?;
 
-            let filtered_states = filter_states_according_to_is_set(&states[0..1], flags)?;
-            if let Some(first) = filtered_states.first()
-                && !first.is_empty()
-            {
-                self.first = ScalarValue::try_from_array(first, 0)?;
+            let first = compute::filter(&states[0], flags).map_err(|e| arrow_error!(e))?;
+            if !first.is_empty() {
+                self.first = ScalarValue::try_from_array(&first, 0)?;
                 self.first.compact();
                 self.is_set = true;
             }
@@ -1306,11 +1304,9 @@ impl Accumulator for TrivialLastValueAccumulator {
         let flags = states[1].as_boolean();
         validate_is_set_flags(flags, "last_value")?;
 
-        let filtered_states = filter_states_according_to_is_set(&states[0..1], flags)?;
-        if let Some(last) = filtered_states.last()
-            && !last.is_empty()
-        {
-            self.last = ScalarValue::try_from_array(last, last.len() - 1)?;
+        let last = compute::filter(&states[0], flags).map_err(|e| arrow_error!(e))?;
+        if !last.is_empty() {
+            self.last = ScalarValue::try_from_array(&last, last.len() - 1)?;
             self.is_set = true;
         }
         Ok(())
@@ -2770,6 +2766,94 @@ mod tests {
 
         assert_eq!(merged.evaluate()?, updated.evaluate()?);
         assert_eq!(merged.size(), updated.size());
+        Ok(())
+    }
+
+    fn by_ordering() -> Result<LexOrdering> {
+        let schema = Schema::new(vec![Field::new("ordering", DataType::Int64, false)]);
+        Ok(LexOrdering::new(vec![PhysicalSortExpr {
+            expr: col("ordering", &schema)?,
+            options: SortOptions::default(),
+        }])
+        .unwrap())
+    }
+
+    fn ints(values: Vec<Option<i64>>) -> ArrayRef {
+        Rc::new(Int64Array::from(values))
+    }
+
+    fn flags(values: Vec<bool>) -> ArrayRef {
+        Rc::new(BooleanArray::from(values))
+    }
+
+    #[test]
+    fn a_trivial_first_value_merged_from_unset_states_stays_unset() -> Result<()> {
+        let mut acc = TrivialFirstValueAccumulator::try_new(&DataType::Int64, false)?;
+        acc.merge_batch(&[ints(vec![Some(4)]), flags(vec![false])])?;
+        assert_eq!(acc.state()?, vec![ScalarValue::Int64(None), ScalarValue::from(false)]);
+        acc.merge_batch(&[ints(vec![Some(5)]), flags(vec![true])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(5)));
+        Ok(())
+    }
+
+    #[test]
+    fn an_ordered_first_value_takes_an_earlier_row_of_a_later_batch_or_state() -> Result<()> {
+        let mut acc = FirstValueAccumulator::try_new(
+            &DataType::Int64,
+            &[DataType::Int64],
+            by_ordering()?,
+            false,
+            false,
+        )?;
+        acc.update_batch(&[ints(vec![Some(10), Some(20)]), ints(vec![Some(5), Some(6)])])?;
+        acc.update_batch(&[ints(vec![Some(30)]), ints(vec![Some(7)])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(10)));
+        acc.update_batch(&[ints(vec![Some(40)]), ints(vec![Some(1)])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(40)));
+        // States with no row set change nothing; an earlier state wins, a later one does not.
+        acc.merge_batch(&[ints(vec![Some(50)]), ints(vec![Some(0)]), flags(vec![false])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(40)));
+        acc.merge_batch(&[ints(vec![Some(60)]), ints(vec![Some(9)]), flags(vec![true])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(40)));
+        acc.merge_batch(&[ints(vec![Some(70)]), ints(vec![Some(0)]), flags(vec![true])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(70)));
+        Ok(())
+    }
+
+    #[test]
+    fn an_ordered_last_value_keeps_its_row_against_earlier_rows_and_states() -> Result<()> {
+        let mut acc = LastValueAccumulator::try_new(
+            &DataType::Int64,
+            &[DataType::Int64],
+            by_ordering()?,
+            false,
+            false,
+        )?;
+        acc.update_batch(&[ints(vec![Some(10), Some(20)]), ints(vec![Some(5), Some(6)])])?;
+        acc.update_batch(&[ints(vec![Some(30)]), ints(vec![Some(1)])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(20)));
+        acc.merge_batch(&[ints(vec![Some(50)]), ints(vec![Some(99)]), flags(vec![false])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(20)));
+        acc.merge_batch(&[ints(vec![Some(60)]), ints(vec![Some(2)]), flags(vec![true])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(20)));
+        acc.merge_batch(&[ints(vec![Some(70)]), ints(vec![Some(8)]), flags(vec![true])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(70)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_pre_ordered_last_value_takes_every_later_state() -> Result<()> {
+        let mut acc = LastValueAccumulator::try_new(
+            &DataType::Int64,
+            &[DataType::Int64],
+            by_ordering()?,
+            true,
+            false,
+        )?;
+        acc.merge_batch(&[ints(vec![Some(1)]), ints(vec![Some(9)]), flags(vec![true])])?;
+        // In pre-ordered input a later state is later whatever its ordering value says.
+        acc.merge_batch(&[ints(vec![Some(2)]), ints(vec![Some(3)]), flags(vec![true])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(2)));
         Ok(())
     }
 }

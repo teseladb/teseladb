@@ -133,6 +133,33 @@ fn a_vector_of_other_dimensions_has_no_code_and_the_centroid_estimates_its_own_d
     let other = wide.code(&[0.5; 200]).expect("dims");
     assert_eq!(q.unit_dot(&probe, &other), None);
     assert_eq!(q.squared_distance(&probe, &other), f32::INFINITY);
+    let wide_probe = wide.probe(&[0.25; 200]).expect("dims");
+    assert_eq!(q.unit_dot(&wide_probe, &code), None, "a probe of other dimensions");
+    assert_eq!(q.inner_product(&wide_probe, &code), f32::NEG_INFINITY);
+}
+
+#[test]
+fn the_fit_leaves_out_vectors_of_other_dimensions_and_with_components_not_finite() {
+    let vectors: [&[f32]; 4] = [&[1.0, 1.0], &[3.0, 3.0], &[1.0, 2.0, 3.0], &[f32::NAN, 0.0]];
+    assert_eq!(Rabitq::fit(2, vectors.into_iter()).centroid(), &[2.0, 2.0]);
+    assert_eq!(Rabitq::fit(2, std::iter::empty()).centroid(), &[0.0, 0.0], "no vector");
+}
+
+/// One dimension: the rotated query has a single value, so its quantization has no step, and the error bound of a
+/// code is unbounded, as is that of a code whose projection on its signs is not over zero.
+#[test]
+fn a_single_dimension_and_a_flat_code_have_no_error_bound() {
+    let one = Rabitq::new(vec![0.0]);
+    let probe = one.probe(&[3.0]).expect("dims");
+    assert_eq!(probe.delta, 0.0);
+    assert!(probe.planes.iter().all(|&w| w == 0), "every quantized value is 0");
+    let code = one.code(&[2.0]).expect("dims");
+    assert_eq!(one.error_bound(&code, 1.9), f32::INFINITY);
+    let q = Rabitq::new(vec![0.0; 4]);
+    let flat = q.code_from_parts([1.0, 0.0, 0.0], vec![0]).expect("one clean word");
+    assert_eq!(q.error_bound(&flat, 1.9), f32::INFINITY);
+    let code = q.code(&[1.0, 0.0, 0.0, 0.0]).expect("dims");
+    assert!(q.error_bound(&code, 1.9).is_finite());
 }
 
 /// `⟨x̄, q̄⟩` the slow way: the signs of the rotated vector and the quantized query unpacked, one dimension at a

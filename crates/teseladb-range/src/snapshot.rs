@@ -164,15 +164,13 @@ pub fn trailer_at(ssts: usize, segments: usize, index: Option<u64>) -> Vec<u8> {
 pub fn unbundle(mut files: Vec<Vec<u8>>) -> Option<Bundle> {
     let last = files.pop()?;
     let rest = last.strip_prefix(BUNDLE_MAGIC.as_slice())?;
-    let (counts, index) = match rest.len() {
-        8 => (rest, None),
-        16 => {
-            let (counts, index) = rest.split_at(8);
-            (counts, Some(u64::from_le_bytes(index.try_into().ok()?)))
-        }
+    let (counts, tail) = rest.split_first_chunk::<8>()?;
+    let index = match tail.len() {
+        0 => None,
+        8 => Some(u64::from_le_bytes(tail.try_into().ok()?)),
         _ => return None,
     };
-    let &[a, b, c, d, e, f, g, h] = counts else { return None };
+    let [a, b, c, d, e, f, g, h] = *counts;
     let ssts = u32::from_le_bytes([a, b, c, d]) as usize;
     let segments = u32::from_le_bytes([e, f, g, h]) as usize;
     if ssts.checked_add(segments)? != files.len() {

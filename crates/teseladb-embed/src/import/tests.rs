@@ -573,3 +573,21 @@ fn keeps_only_the_output_the_descriptor_reads() {
     assert_eq!(model.graph.outputs.len(), 1);
     assert!(model.graph.nodes.iter().all(|n| n.op_type != "Relu"));
 }
+
+#[test]
+fn a_graph_keeps_its_output_and_warns_when_asked_for_fewer_dimensions() {
+    let plain = run(&model_of(&embedding_graph()), &options(Kind::Embedding)).unwrap();
+    assert!(plain.warnings.iter().all(|w| !w.contains("dimensions")), "{:?}", plain.warnings);
+    let cut = ImportOptions { dimensions: Some(2), ..options(Kind::Embedding) };
+    let imported = run(&model_of(&embedding_graph()), &cut).unwrap();
+    assert!(imported.warnings.iter().any(|w| w.contains("dimensions")), "{:?}", imported.warnings);
+    let file = ModelFile::parse(&imported.file).unwrap();
+    assert_eq!(i64::from(file.descriptor().dimensions), WIDTH);
+}
+
+#[test]
+fn a_maximum_length_of_no_tokens_is_refused_with_the_limit() {
+    let none = ImportOptions { max_tokens: 0, ..options(Kind::Embedding) };
+    let error = run(&model_of(&embedding_graph()), &none).unwrap_err();
+    assert!(matches!(error, ImportError::Limit { value: 0, .. }), "{error}");
+}

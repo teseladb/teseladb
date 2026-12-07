@@ -49,13 +49,27 @@ impl Node {
 
     /// A node whose LSM runs with `lcfg`.
     pub fn with_lsm(lcfg: LsmConfig) -> Node {
+        Node::with_lsm_and_clock(lcfg, NodeClock::for_node(NodeId(1)))
+    }
+
+    /// A node whose HLC is `clock`, as the server builds it with the bound of its `node.meta`.
+    pub fn with_clock(clock: NodeClock) -> Node {
+        Node::with_lsm_and_clock(
+            LsmConfig { dir: "core-00/lsm".into(), ..LsmConfig::default() },
+            clock,
+        )
+    }
+
+    fn with_lsm_and_clock(lcfg: LsmConfig, clock: NodeClock) -> Node {
         let mut disk = MemDisk::new();
-        let clock = NodeClock::for_node(NodeId(1));
         let store = CoreStore::recover(&StorageConfig::default(), 0, &mut disk).unwrap().0;
         let cfg = CoreConfig { clock: clock.clone(), ..CoreConfig::new(NodeId(1), 0) };
         let mut core = MultiRaftCore::new(cfg, store, 1);
         let lsm = Rc::new(RefCell::new(Lsm::recover(&lcfg, &mut disk).unwrap().0));
-        let sm = RangeSm::open(G, START.to_vec(), END.to_vec(), lsm.clone(), &mut disk).unwrap();
+        let mut sm =
+            RangeSm::open(G, START.to_vec(), END.to_vec(), lsm.clone(), &mut disk).unwrap();
+        // The range runs on core 0, as the server tells each range its core.
+        sm.set_core(0);
         let desc = GroupDesc { group: G, voters: vec![NodeId(1)], learners: vec![] };
         core.create_group(desc, sm).unwrap();
         let mut host = RangeHost::new(lsm, clock);

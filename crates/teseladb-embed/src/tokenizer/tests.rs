@@ -563,3 +563,53 @@ fn the_tokenizers_announced_are_wordpiece_unigram_and_bpe() {
         ]
     );
 }
+
+#[test]
+fn the_scores_hold_one_per_piece_up_to_the_highest_id() {
+    let bytes = scores_bytes(&[(0, 0.0), (3, -1.5)]);
+    assert_eq!(Scores::from_bytes(&bytes).unwrap().len(), 4);
+}
+
+#[test]
+fn a_unigram_model_needs_whole_scores_and_one_for_its_unknown_token() {
+    use super::unigram::UnigramError;
+    let vocab_bytes = build(&[(b"a", 0), (b"b", 1)]).unwrap();
+    let vocab = Vocab::from_bytes(&vocab_bytes).unwrap();
+    assert!(matches!(Scores::from_bytes(&[0u8; 7]), Err(UnigramError::BadScores)));
+    let none = Scores::from_bytes(&[]).unwrap();
+    assert!(matches!(Unigram::new(vocab, none, 0), Err(UnigramError::Empty)));
+    let bytes = scores_bytes(&[(0, -1.0), (1, -2.0)]);
+    let two = Scores::from_bytes(&bytes).unwrap();
+    assert!(matches!(Unigram::new(vocab, two, 2), Err(UnigramError::UnkOutOfRange)));
+    assert!(Unigram::new(vocab, two, 1).is_ok());
+}
+
+#[test]
+fn a_vocabulary_whose_units_are_not_whole_blocks_is_refused() {
+    use super::vocab::VocabError;
+    let bytes = build(&[(b"a", 0), (b"b", 1)]).unwrap();
+    assert!(Vocab::from_bytes(&bytes).is_ok());
+    let with_units = |units: u32| {
+        let mut b = bytes.clone();
+        b[12..16].copy_from_slice(&units.to_le_bytes());
+        b
+    };
+    for units in [0, 3] {
+        assert!(
+            matches!(Vocab::from_bytes(&with_units(units)), Err(VocabError::BadLength)),
+            "{units}"
+        );
+    }
+    // More units than the bytes hold.
+    let held = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let more = with_units(held * 2);
+    assert!(matches!(Vocab::from_bytes(&more), Err(VocabError::BadLength)));
+    assert!(bytes.len() > HEADER);
+}
+
+#[test]
+fn an_added_token_without_text_is_refused_with_its_index() {
+    use super::added::AddedTokenError;
+    let tokens = [AddedToken { content: "[CLS]", id: 1 }, AddedToken { content: "", id: 2 }];
+    assert!(matches!(AddedTokens::new(&tokens), Err(AddedTokenError::Empty { index: 1 })));
+}

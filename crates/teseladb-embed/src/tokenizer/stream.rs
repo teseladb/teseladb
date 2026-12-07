@@ -497,4 +497,5 @@ fn flush_unigram<F: FnMut(u32)>(
 mod chain;
 pub use chain::HeadCut;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

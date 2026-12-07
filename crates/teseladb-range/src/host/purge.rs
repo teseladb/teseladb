@@ -48,10 +48,10 @@ impl RangeHost {
                     true
                 }
             },
-            Purge::Latching(keys, resume) => {
+            Purge::Latching(keys, slot) => {
                 let Ok(latch) = l.latches.acquire(keys) else { return false };
                 let payload = Command::PurgeDedup { keys: keys.clone() }.encode();
-                let resume = resume.take();
+                let resume = slot.take();
                 let zero = Hlc { physical: 0, logical: 0 };
                 let build = |_| Ok::<_, std::convert::Infallible>(payload);
                 match core.propose_at(g, zero, now, build) {
@@ -67,9 +67,7 @@ impl RangeHost {
                     // moved nothing.
                     Err(ProposeAt::Op(OpError::Overloaded)) => {
                         l.latches.release(latch);
-                        if let Purge::Latching(_, r) = &mut l.purge {
-                            *r = resume;
-                        }
+                        *slot = resume;
                         return false;
                     }
                     Err(_) => {

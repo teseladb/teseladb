@@ -517,7 +517,7 @@ impl RangeHost {
         &mut self,
         core: &mut MultiRaftCore<S>,
         id: ReqId,
-        mut m: MutReq,
+        mut m: MutReq<Box<TxnOp>>,
         (latch, moved): (LatchId, bool),
         now: Nanos,
     ) -> bool {
@@ -547,7 +547,7 @@ impl RangeHost {
             match decided {
                 // A block is being read: the request waits for it.
                 None => {
-                    self.reqs.insert(id, Req::Mut(m));
+                    self.reqs.insert(id, Req::Mut(m.into()));
                     return moved;
                 }
                 // Nothing decided yet: the request goes on and leaves its record.
@@ -559,9 +559,9 @@ impl RangeHost {
                 }
             }
         }
-        let depth = match &m.work {
-            Work::Txn(op) if matches!(**op, TxnOp::ResolveIntents { .. }) => RESOLVE_DEPTH,
-            Work::Txn(_) | Work::Mutation(_) => 1,
+        let depth = match *m.work {
+            TxnOp::ResolveIntents { .. } => RESOLVE_DEPTH,
+            _ => 1,
         };
         // Every key is read in one pass: the blocks missing from the cache are all asked for
         // together, and the request waits once for them (H-051 of the native tests: one block at
@@ -598,7 +598,7 @@ impl RangeHost {
             self.reply(id, Err(RangeError::OutOfRange));
             return true;
         }
-        let Work::Txn(op) = &m.work else { unreachable!("a transaction's request") };
+        let op = &m.work;
         if let TxnOp::ReadRecord { .. } = &**op {
             let stored = versions.first().and_then(|v| stored_record(v));
             let answer = match stored.map(TxnRecord::decode) {
@@ -651,7 +651,7 @@ impl RangeHost {
             let found = match crate::push::intent_keys(&self.lsm, (start, &stop), *txn, FIND_BATCH)
             {
                 None => {
-                    self.reqs.insert(id, Req::Mut(m));
+                    self.reqs.insert(id, Req::Mut(m.into()));
                     return moved;
                 }
                 Some(Err(_)) => Err(RangeError::Unavailable),
@@ -709,7 +709,7 @@ impl RangeHost {
         &mut self,
         core: &mut MultiRaftCore<S>,
         id: ReqId,
-        mut m: MutReq,
+        mut m: MutReq<Box<TxnOp>>,
         latch: LatchId,
         versions: &[Vec<Item>],
         now: Nanos,
@@ -718,7 +718,7 @@ impl RangeHost {
         if self.refuse_moving(id, &m, latch, stopped) {
             return true;
         }
-        let Work::Txn(op) = &m.work else { unreachable!("a transaction's request") };
+        let op = &m.work;
         // A key another live transaction locked is a conflict for a transaction's writes, as its
         // intent would be; the writes of a transaction replace its own locks (008 FR-022).
         let writer = match &**op {
@@ -806,14 +806,14 @@ impl RangeHost {
                 };
                 m.state = MutState::Proposed(p);
                 self.ops.insert(op_id, id);
-                self.reqs.insert(id, Req::Mut(m));
+                self.reqs.insert(id, Req::Mut(m.into()));
             }
             // What the replica holds goes out only while it leads (005 FR-009).
             Err((e, true)) => match core.read(m.g, ReadMode::Lease, now) {
                 Ok(op_id) => {
                     m.state = MutState::Confirm(e);
                     self.ops.insert(op_id, id);
-                    self.reqs.insert(id, Req::Mut(m));
+                    self.reqs.insert(id, Req::Mut(m.into()));
                 }
                 Err(oe) => self.reply(id, Err(op_error(oe))),
             },
@@ -830,7 +830,7 @@ impl RangeHost {
         &mut self,
         core: &mut MultiRaftCore<S>,
         id: ReqId,
-        mut m: MutReq,
+        mut m: MutReq<Box<TxnOp>>,
         latch: LatchId,
         (txn, at, stored): (TxnId, Hlc, Option<Vec<u8>>),
         now: Nanos,
@@ -873,7 +873,7 @@ impl RangeHost {
             Ok(op_id) => {
                 m.state = MutState::Answer(Box::new(record));
                 self.ops.insert(op_id, id);
-                self.reqs.insert(id, Req::Mut(m));
+                self.reqs.insert(id, Req::Mut(m.into()));
             }
             Err(oe) => self.reply(id, Err(op_error(oe))),
         }

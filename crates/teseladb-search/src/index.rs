@@ -1405,4 +1405,5 @@ fn closest_terms<'t>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

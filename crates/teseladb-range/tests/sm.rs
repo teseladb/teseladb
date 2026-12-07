@@ -320,6 +320,37 @@ fn a_snapshot_restores_only_over_data_the_lsm_already_holds() {
     let mut other = snap.clone();
     other[0] ^= 1;
     assert!(r.sm.restore(&other).is_err(), "another range's snapshot");
+    // The state a snapshot holds is at its applied entry, past the index it was asked at when that is lower; a cut
+    // snapshot says nothing past that index.
+    assert_eq!(r.sm.data_index(&snap, 1), 2);
+    assert_eq!(r.sm.data_index(&snap, 9), 9);
+    assert_eq!(r.sm.data_index(&snap[..3], 1), 1);
+}
+
+/// The core freezes a range's memtable when its LSM wants it and takes the range's snapshot at the freeze: the frozen
+/// memtable is pending a flush until the LSM writes it.
+#[test]
+fn a_frozen_memtable_is_pending_until_it_is_flushed() {
+    let mut r = Replica::new();
+    assert!(r.sm.snapshots_at_freeze());
+    // Past the memtable's 32 KiB.
+    let big = vec![7u8; 40 << 10];
+    let docs = Command::Write {
+        puts: vec![put(b"\x01a", &big)],
+        deletes: vec![],
+        dedup: None,
+        live_delta: 0,
+        docs: None,
+    };
+    assert!(!r.sm.flushes_pending(), "nothing frozen yet");
+    r.apply(1, ts(10), &docs).unwrap();
+    r.sm.freeze();
+    assert!(r.sm.flushes_pending(), "the memtable waits for its flush");
+    for _ in 0..MAX_ROUNDS {
+        r.lsm.borrow_mut().run_io(&mut r.disk, Nanos::ZERO);
+    }
+    assert!(!r.sm.flushes_pending(), "flushed");
+    assert!(r.get(b"\x01a", ts(10)).is_some_and(|v| v.ends_with(&big)), "its document stays");
 }
 
 #[test]
@@ -428,6 +459,43 @@ fn a_purge_search_takes_a_batch_of_expired_records_and_skips_the_rest() {
     let rest = purge_search(&mut r, &mut next);
     assert_eq!(rest, vec![dedup_key(G, 7, 1, PURGE_BATCH as u32 + 1)], "what the batch left");
     assert_eq!(next.resume(), None, "this round read every record");
+}
+
+/// FR-011: a search over many sessions stops at a full batch of them; one asked to start at a key outside the range's
+/// records starts at its first, and a key of the records' interval that is no record is passed over.
+#[test]
+fn a_purge_search_of_many_sessions_stops_at_a_full_batch() {
+    use teseladb_range::dedup::{PURGE_BATCH, PurgeScan};
+    let mut r = Replica::new();
+    let record = |lsid: u128| Command::Write {
+        puts: vec![],
+        deletes: vec![],
+        dedup: Some(DedupRecord {
+            lsid,
+            txn_number: 1,
+            stmt_id: 0,
+            result: vec![],
+            reaching: false,
+        }),
+        live_delta: 0,
+        docs: None,
+    };
+    let sessions = PURGE_BATCH as u64 + 1;
+    for lsid in 1..=sessions {
+        r.apply(lsid, ts(10), &record(u128::from(lsid))).unwrap();
+    }
+    let (first, _) = teseladb_range::sm::dedup_interval(G);
+    let odd = teseladb_lsm::EntryWrite { key: &first, kind: teseladb_lsm::Kind::Put, value: b"x" };
+    r.lsm.borrow_mut().write_entry(G, sessions + 1, ts(11), &[odd]).unwrap();
+    let mut search = PurgeScan::new(&r.lsm, G, ts(500), Some(b"\x00"));
+    let batch = purge_search(&mut r, &mut search);
+    let want: Vec<Vec<u8>> =
+        (1..=PURGE_BATCH as u128).map(|lsid| dedup_key(G, lsid, 1, 0)).collect();
+    assert_eq!(batch, want, "the first sessions, from the first record");
+    assert_eq!(
+        search.resume().map(<[u8]>::to_vec),
+        Some(dedup_key(G, PURGE_BATCH as u128, i64::MIN, 0))
+    );
 }
 
 /// The records a purge search finds, reading the blocks it waits for.
@@ -564,6 +632,71 @@ fn sized_writes_and_a_sized_recount_keep_the_bytes_of_each_collection_exact() {
     assert!(r.sm.counts().sized());
     assert_eq!(r.sm.doc_counts().and_then(|c| c.get(&coll)).copied(), Some(3));
     assert_eq!(r.sm.counts().sizes.get(&coll), Some(&(200, 40)));
+    // `collStats` reads the documents with their bytes of BSON and of keys.
+    assert_eq!(r.sm.doc_tally(coll), Some((3, 200, 40)));
+    assert_eq!(r.sm.doc_tally((0x6100_0000, 9)), Some((0, 0, 0)), "a collection with none");
+}
+
+/// 007 FR-039: a leader's count is taken only when the replica can add every counted write since it. A count at an
+/// entry before the bytes were left estimated, one at an entry the replica no longer remembers the writes after, and
+/// an entry the LSM already held when the range opened all leave the counts as they are; a collection the count
+/// finds empty keeps no bytes.
+#[test]
+fn a_leaders_count_the_replica_cannot_complete_leaves_the_counts_estimated() {
+    let mut r = Replica::new();
+    let (coll, gone) = ((0x6100_0000, 4), (0x6100_0000, 5));
+    let sized = |n, bytes, keys| Command::Write {
+        puts: vec![],
+        deletes: vec![],
+        dedup: None,
+        live_delta: 0,
+        docs: Some(vec![(coll, Change::sized(n, bytes, keys))]),
+    };
+    r.apply(1, ts(10), &sized(2, 200, 40)).unwrap();
+    r.apply(2, ts(20), &counted(&doc_key(4, b"z"), 1)).unwrap();
+    assert!(!r.sm.counts().sized());
+    let adjust =
+        |base, sizes| Command::AdjustCounts { base, counts: vec![(coll, 3), (gone, 0)], sizes };
+    // Counted at entry 1, before the write that left the bytes estimated.
+    r.apply(3, ts(30), &adjust(1, Some(vec![(coll, (300, 60)), (gone, (5, 5))]))).unwrap();
+    assert!(!r.sm.counts().sized(), "the bytes stay estimated");
+    // Counted at entry 3: taken; the empty collection keeps no bytes.
+    r.apply(4, ts(40), &adjust(3, Some(vec![(coll, (300, 60)), (gone, (5, 5))]))).unwrap();
+    assert!(r.sm.counts().sized());
+    assert_eq!(r.sm.counts().sizes.get(&gone), None);
+    assert_eq!(r.sm.counts().sizes.get(&coll), Some(&(300, 60)));
+    // After a restart, an entry at or below the mark the LSM held changes nothing.
+    let mut r = r.restart();
+    r.apply(4, ts(40), &adjust(3, Some(vec![(coll, (1, 1))]))).unwrap();
+    assert_eq!(r.sm.counts().sizes.get(&coll), Some(&(300, 60)), "the bytes as they were");
+}
+
+/// 007 FR-039: a replica remembers a bounded number of counted writes; a leader's count from before the oldest one it
+/// remembers is not taken.
+#[test]
+fn a_count_older_than_the_writes_a_replica_remembers_is_not_taken() {
+    let mut r = Replica::new();
+    let coll = (0x6100_0000, 4);
+    r.apply(1, ts(10), &counted(&doc_key(4, b"z"), 1)).unwrap();
+    let sized = Command::Write {
+        puts: vec![],
+        deletes: vec![],
+        dedup: None,
+        live_delta: 0,
+        docs: Some(vec![(coll, Change::sized(0, 1, 1))]),
+    };
+    let writes = 16_384 + 2;
+    for i in 0..writes {
+        r.apply(2 + i, ts(20 + i), &sized).unwrap();
+    }
+    assert!(!r.sm.counts().sized());
+    let adjust = Command::AdjustCounts {
+        base: 1,
+        counts: vec![(coll, 1)],
+        sizes: Some(vec![(coll, (1, 1))]),
+    };
+    r.apply(2 + writes, ts(20 + writes), &adjust).unwrap();
+    assert!(!r.sm.counts().sized(), "it lacks the writes since entry 1");
 }
 
 #[test]
@@ -794,6 +927,72 @@ fn a_recount_before_an_entry_of_intents_leaves_the_counts_estimated() {
     r.apply(5, ts(50), &adjust(4, 2)).unwrap();
     assert_eq!(r.sm.unresolved_intents(), Some(0));
     assert_eq!(r.sm.doc_counts().and_then(|d| d.get(&coll)).copied(), Some(2));
+}
+
+/// 007 FR-039: a leader's count changes nothing in counts already exact with their bytes, whether it carries the
+/// bytes or not.
+#[test]
+fn a_count_of_counts_already_exact_and_sized_changes_nothing() {
+    let coll = (0x6100_0000, 4);
+    let mut r = Replica::new();
+    let sized = Command::Write {
+        puts: vec![doc_put(&doc_key(4, b"a"))],
+        deletes: vec![],
+        dedup: None,
+        live_delta: 0,
+        docs: Some(vec![(coll, Change::sized(1, 10, 2))]),
+    };
+    r.apply(2, ts(20), &sized).unwrap();
+    let before = r.sm.counts().clone();
+    assert!(before.exact() && before.sized(), "{before:?}");
+    let adjust = |sizes| Command::AdjustCounts { base: 2, counts: vec![(coll, 9)], sizes };
+    r.apply(3, ts(30), &adjust(None)).unwrap();
+    r.apply(4, ts(40), &adjust(Some(vec![(coll, (90, 18))]))).unwrap();
+    assert_eq!(r.sm.counts(), &before, "the counts as they were");
+    assert_eq!(r.sm.doc_counts().and_then(|c| c.get(&coll)).copied(), Some(1));
+}
+
+/// 007 FR-039: a recount at or after the last entry of intents makes the counts exact with no intent: the number of
+/// intents left from before goes, and its key is written 0 so that the next opening does not read it back. A
+/// collection whose bytes the count gives as nothing keeps none.
+#[test]
+fn a_recount_after_the_intents_clears_their_number_and_its_key() {
+    let (coll, empty) = ((0x6100_0000, 4), (0x6100_0000, 5));
+    let intents_key = local(0x11);
+    let mut r = Replica::new();
+    r.apply(1, ts(10), &uncounted(&doc_key(4, b"a"))).unwrap();
+    r.apply(2, ts(20), &put_intents(&[&doc_key(4, b"b")], None)).unwrap();
+    assert_eq!(r.get(&intents_key, ts(20)), Some(1u64.to_be_bytes().to_vec()));
+    assert_eq!(r.sm.doc_counts(), None, "estimated");
+    let adjust = Command::AdjustCounts {
+        base: 2,
+        counts: vec![(coll, 1), (empty, 2)],
+        sizes: Some(vec![(coll, (40, 8)), (empty, (0, 0))]),
+    };
+    r.apply(3, ts(30), &adjust).unwrap();
+    assert_eq!(r.sm.unresolved_intents(), Some(0));
+    assert_eq!(r.get(&intents_key, ts(30)), Some(0u64.to_be_bytes().to_vec()), "its key written 0");
+    assert_eq!(r.sm.doc_counts().and_then(|c| c.get(&coll)).copied(), Some(1));
+    assert_eq!(r.sm.counts().sizes.get(&coll), Some(&(40, 8)));
+    assert_eq!(r.sm.counts().sizes.get(&empty), None, "no bytes, none kept");
+    let r = r.restart();
+    assert_eq!(r.sm.unresolved_intents(), Some(0), "read back as 0");
+}
+
+/// 007 FR-039: a resolution of more intents than the range counts (a number from before the counts were exact)
+/// leaves the counts estimated, and the entry writes their key once.
+#[test]
+fn a_resolution_of_intents_the_counts_never_held_leaves_them_estimated() {
+    let (a, b) = (doc_key(4, b"a"), doc_key(4, b"b"));
+    let mut r = Replica::new();
+    r.apply(1, ts(10), &counted(&a, 1)).unwrap();
+    assert_eq!(r.sm.unresolved_intents(), Some(0));
+    r.apply(2, ts(20), &resolve(&[&b], ts(20), 1)).unwrap();
+    assert_eq!(r.sm.doc_counts(), None, "estimated");
+    assert_eq!(r.sm.counts().dirty_at, 2);
+    assert_eq!(r.get(&local(0x11), ts(20)), Some(0u64.to_be_bytes().to_vec()));
+    let r = r.restart();
+    assert_eq!(r.sm.counts().dirty_at, 2, "kept on disk");
 }
 
 /// The local key `sub` of the test range.

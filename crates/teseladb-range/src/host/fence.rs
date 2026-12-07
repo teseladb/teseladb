@@ -120,9 +120,10 @@ impl RangeHost {
         }
     }
 
-    /// Whether a fence, applied or proposed by this leader, holds one of `keys` of range `g`.
+    /// Whether a fence, applied or proposed by `leader`, the leader of range `g`, holds one of
+    /// `keys`.
     pub(super) fn fence_holds<S: StateMachine + RangeState>(
-        &self,
+        leader: &super::Leader,
         core: &MultiRaftCore<S>,
         g: GroupId,
         keys: &[Vec<u8>],
@@ -131,11 +132,7 @@ impl RangeHost {
         if cfg!(teseladb_bug = "reshard_without_fence") {
             return false;
         }
-        let proposed = self
-            .ranges
-            .get(&g)
-            .and_then(|r| r.leader.as_ref())
-            .map_or(&[][..], |l| l.fencing.as_slice());
+        let proposed = leader.fencing.as_slice();
         let sm = core.state_machine(g);
         keys.iter().any(|k| {
             crate::fence::covers(proposed, k) || sm.is_some_and(|sm| RangeState::fenced(sm, k))

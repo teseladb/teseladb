@@ -200,11 +200,6 @@ pub struct LiveScan {
 const NEWEST: Hlc = Hlc { physical: u64::MAX, logical: u32::MAX };
 
 impl LiveScan {
-    /// A count of `[start, end)` at its newest versions.
-    pub fn new(lsm: &std::cell::RefCell<teseladb_lsm::Lsm>, start: &[u8], end: &[u8]) -> LiveScan {
-        LiveScan::over(lsm, vec![(start.to_vec(), end.to_vec())])
-    }
-
     /// A count of each interval of `spans` at its newest versions, one after the other.
     #[must_use]
     pub fn over(

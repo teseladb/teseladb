@@ -638,12 +638,12 @@ impl Group0Sm {
         }
         let rest = self.provider_names_but(tenant, name);
         self.embedding_models.set_provider_models(tenant, rest).map_err(ProviderError::Model)?;
+        // `get` found the provider, so its tenant has its map.
         let providers = &mut self.embedding_providers.tenants;
-        if let Some(of_tenant) = providers.get_mut(&tenant) {
-            of_tenant.remove(name);
-            if of_tenant.is_empty() {
-                providers.remove(&tenant);
-            }
+        let of_tenant = providers.entry(tenant).or_default();
+        of_tenant.remove(name);
+        if of_tenant.is_empty() {
+            providers.remove(&tenant);
         }
         self.embedding_providers.last_version += 1;
         Ok(())

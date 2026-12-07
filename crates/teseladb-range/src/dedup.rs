@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 
 use teseladb_hlc::Hlc;
-use teseladb_lsm::{Kind, Lookup, Lsm, Scan, Step};
+use teseladb_lsm::{Lookup, Lsm, Scan, Step};
 
 use crate::command::DedupKey;
 use crate::sm::{dedup_interval, dedup_key};
@@ -103,8 +103,9 @@ pub fn superseded(
     let mut newest = None;
     loop {
         match cursor.next(&mut lsm.borrow_mut()) {
-            Step::Item(i) if i.kind == Kind::Put => newest = parse(&i.key).map(|(_, t)| t),
-            Step::Item(_) => {}
+            // A scan in key order gives puts and intents, and no intent is a local key: every
+            // item is a record.
+            Step::Item(i) => newest = parse(&i.key).map(|(_, t)| t),
             Step::Done => return Some(Ok(newest)),
             Step::Miss(_) => return None,
             Step::Failed(_) => return Some(Err(())),
@@ -186,7 +187,8 @@ impl PurgeScan {
     pub fn step(&mut self, lsm: &RefCell<Lsm>) -> Option<Result<Vec<Vec<u8>>, ()>> {
         while self.keys.len() < PURGE_BATCH {
             match self.cursor.next(&mut lsm.borrow_mut()) {
-                Step::Item(i) if i.kind == Kind::Put => {
+                // Every item is a record: no intent is a local key.
+                Step::Item(i) => {
                     let Some((lsid, txn)) = parse(&i.key) else { continue };
                     if self.session.as_ref().is_some_and(|(l, _)| *l != lsid) {
                         self.end_session();
@@ -195,7 +197,6 @@ impl PurgeScan {
                     let (_, records) = self.session.get_or_insert_with(|| (lsid, Vec::new()));
                     records.push(SessionRecord { key: i.key, txn, expired });
                 }
-                Step::Item(_) => {}
                 Step::Done => {
                     self.end_session();
                     break;
@@ -212,5 +213,53 @@ impl PurgeScan {
             self.resume = last.map(|(lsid, _)| dedup_key(self.g, lsid, i64::MIN, 0));
         }
         Some(Ok(std::mem::take(&mut self.keys)))
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    fn key(lsid: u128, txn_number: i64) -> DedupKey {
+        DedupKey { lsid, txn_number, stmt_id: 0 }
+    }
+
+    /// FR-011: a leader remembers a bounded number of sessions; a new one past them starts the map again, and the
+    /// sessions it forgot read the LSM again.
+    #[test]
+    fn a_session_past_the_remembered_ones_starts_the_map_again() {
+        let mut newest = NewestTxns::default();
+        for lsid in 0..REMEMBERED_SESSIONS as u128 {
+            newest.note(&key(lsid, 1));
+        }
+        assert!(newest.is_new(&key(0, 2)));
+        newest.note(&key(0, 5));
+        assert!(
+            !newest.is_new(&key(0, 5)) && newest.is_new(&key(0, 6)),
+            "a session it remembers moves on"
+        );
+        newest.note(&key(u128::MAX, 1));
+        assert!(!newest.is_new(&key(0, 6)), "forgotten: it reads the LSM again");
+        assert!(newest.is_new(&key(u128::MAX, 2)));
+    }
+
+    /// A statement of the greatest `txnNumber` has none above it to search for.
+    #[test]
+    fn the_greatest_txn_number_has_nothing_above_it() {
+        let mut disk = teseladb_raftlog::MemDisk::new();
+        let cfg = teseladb_lsm::LsmConfig {
+            dir: "core-00/lsm".into(),
+            ..teseladb_lsm::LsmConfig::default()
+        };
+        let lsm = RefCell::new(Lsm::recover(&cfg, &mut disk).unwrap().0);
+        let before = searches();
+        assert_eq!(superseded(&lsm, GroupId(7), key(1, i64::MAX)), Some(Ok(None)));
+        assert_eq!(searches(), before, "no search");
+        assert_eq!(
+            superseded(&lsm, GroupId(7), key(u128::MAX, 1)),
+            Some(Ok(None)),
+            "the last session"
+        );
     }
 }

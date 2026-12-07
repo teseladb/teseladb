@@ -560,10 +560,14 @@ fn type_sets(def: &Document) -> Result<Vec<(String, Vec<FieldMapping>)>, Definit
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod graph_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod matryoshka_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod rescore_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

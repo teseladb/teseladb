@@ -20,6 +20,7 @@ mod neon;
 mod sse2;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 /// Rows a kernel takes in one call.

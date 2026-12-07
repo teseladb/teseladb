@@ -378,4 +378,5 @@ fn get_hlc(d: &mut Decoder<'_>) -> Result<Hlc, DecodeError> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

@@ -475,12 +475,14 @@ impl MutState {
     }
 }
 
-pub(crate) struct MutReq {
+/// A write request; `W` is its work, [`Work`] while it waits, a mutation's or a transaction's
+/// command alone once its step knows which ([`MutReq::split`]).
+pub(crate) struct MutReq<W = Work> {
     g: GroupId,
     /// Term of the leader whose latches it holds.
     term: u64,
     keys: Vec<Vec<u8>>,
-    work: Work,
+    work: W,
     dedup: Option<DedupKey>,
     ack: AckWhen,
     state: MutState,
@@ -501,6 +503,115 @@ pub(crate) struct MutReq {
     arrived: Nanos,
     /// The write rate let it in (FR-038).
     admitted: bool,
+}
+
+/// A write request split by its work (`MutReq::split`).
+pub(crate) enum SplitReq {
+    Mutation(MutReq<Box<dyn Mutation>>),
+    Txn(MutReq<Box<TxnOp>>),
+}
+
+impl MutReq {
+    /// The request with its work as a mutation's or a transaction's own: what the step of each
+    /// does needs no second look at the kind.
+    fn split(self) -> SplitReq {
+        let (work, req) = self.take_work();
+        match work {
+            Work::Mutation(m) => SplitReq::Mutation(req.with_work(m)),
+            Work::Txn(t) => SplitReq::Txn(req.with_work(t)),
+        }
+    }
+}
+
+impl<W> MutReq<W> {
+    /// Its work, and the request without it.
+    fn take_work(self) -> (W, MutReq<()>) {
+        let MutReq {
+            g,
+            term,
+            keys,
+            work,
+            dedup,
+            ack,
+            state,
+            waited,
+            settled,
+            deadline,
+            read,
+            read_due,
+            arrived,
+            admitted,
+        } = self;
+        let req = MutReq {
+            g,
+            term,
+            keys,
+            work: (),
+            dedup,
+            ack,
+            state,
+            waited,
+            settled,
+            deadline,
+            read,
+            read_due,
+            arrived,
+            admitted,
+        };
+        (work, req)
+    }
+}
+
+impl MutReq<()> {
+    /// The request with work `work`.
+    fn with_work<V>(self, work: V) -> MutReq<V> {
+        let MutReq {
+            g,
+            term,
+            keys,
+            work: (),
+            dedup,
+            ack,
+            state,
+            waited,
+            settled,
+            deadline,
+            read,
+            read_due,
+            arrived,
+            admitted,
+        } = self;
+        MutReq {
+            g,
+            term,
+            keys,
+            work,
+            dedup,
+            ack,
+            state,
+            waited,
+            settled,
+            deadline,
+            read,
+            read_due,
+            arrived,
+            admitted,
+        }
+    }
+}
+
+impl From<MutReq<Box<dyn Mutation>>> for MutReq {
+    fn from(m: MutReq<Box<dyn Mutation>>) -> MutReq {
+        let (work, req) = m.take_work();
+        req.with_work(Work::Mutation(work))
+    }
+}
+
+impl From<MutReq<Box<TxnOp>>> for MutReq {
+    fn from(m: MutReq<Box<TxnOp>>) -> MutReq {
+        let (work, req) = m.take_work();
+        req.with_work(Work::Txn(work))
+    }
 }
 
 /// What a request read of its keys under one latch, key by key (`None`: not yet): the latch
@@ -872,9 +983,8 @@ impl RangeHost {
         }
     }
 
-    /// Counts an operation of range `g` on `keys` (at least one) if this host leads it.
-    fn count_load(&mut self, g: GroupId, keys: &[Vec<u8>], now: Nanos) {
-        let (Some(first), Some(last)) = (keys.iter().min(), keys.iter().max()) else { return };
+    /// Counts an operation of range `g` on the keys from `first` to `last` if this host leads it.
+    fn count_load(&mut self, g: GroupId, (first, last): (&[u8], &[u8]), now: Nanos) {
         if let Some(l) = self.ranges.get_mut(&g).and_then(|r| r.leader.as_mut()) {
             l.load.record_span(first, last, now);
         }
@@ -1124,7 +1234,7 @@ impl RangeHost {
         }
         // A mutation counts once proposed, with the keys it writes (`RangeHost::propose`).
         if matches!(work, Work::Txn(_)) {
-            self.count_load(g, &keys, now);
+            self.count_load(g, span_of(&keys), now);
         }
         let replicas = core.conf(g).map_or(1, |c| c.voters.len() + c.learners.len());
         let Ok(ack) = ack_when(wc, replicas) else {
@@ -1357,7 +1467,7 @@ impl RangeHost {
             }
         }
         for (g, keys) in &keys {
-            self.count_load(*g, keys, now);
+            self.count_load(*g, span_of(keys), now);
         }
         specs.into_iter().map(|spec| self.read_spec(core, spec, false, (now, wall_ms))).collect()
     }
@@ -1455,7 +1565,7 @@ impl RangeHost {
             return id;
         }
         if alone {
-            self.count_load(req.g, std::slice::from_ref(&req.key), now);
+            self.count_load(req.g, (&req.key, &req.key), now);
         }
         // Faulty variant (005 T017): a node that believes it leads serves the read at once, without
         // a lease or ReadIndex, also after a partition took its leadership.
@@ -1791,6 +1901,7 @@ impl RangeHost {
             }
             // Every view is built at the poll that publishes it (only the faulty variant
             // `sql_closed_mark_stale_after_idle` keeps the last one while no statement asks).
+            #[cfg(teseladb_bug = "sql_closed_mark_stale_after_idle")]
             if crate::closed_ts::view_kept(closing)
                 && let Some(kept) = self.views.get(*g)
             {
@@ -2138,6 +2249,12 @@ fn crossing(
         }
         _ => Err(RangeError::OutOfRange),
     }
+}
+
+/// The least and the greatest of `keys`, which hold at least one (a request has its keys).
+fn span_of(keys: &[Vec<u8>]) -> (&[u8], &[u8]) {
+    let one = keys[0].as_slice();
+    keys.iter().fold((one, one), |(lo, hi), k| (lo.min(k.as_slice()), hi.max(k.as_slice())))
 }
 
 /// Whether `r` is a scan that stopped at its step ([`crate::push::SCAN_STEP_ENTRIES`]).

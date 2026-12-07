@@ -180,4 +180,41 @@ mod tests {
             assert!(float64_power_checked(base, -0.5).is_err());
         }
     }
+
+    fn simplified(base: Expr, exponent: Expr) -> Result<ExprSimplifyResult> {
+        use teseladb_columns::datatypes::{Field, Schema};
+        use teseladb_sqlplan::common::DFSchema;
+        let schema = DFSchema::try_from(Schema::new(vec![
+            Field::new("x", DataType::Float64, false),
+            Field::new("y", DataType::Float64, true),
+            Field::new("i", DataType::Int64, false),
+            Field::new("n", DataType::Null, true),
+        ]))?;
+        let context = SimplifyContext::builder().with_schema(std::rc::Rc::new(schema)).build();
+        PowerFunc::new().simplify(vec![base, exponent], &context)
+    }
+
+    fn rewritten(result: ExprSimplifyResult) -> Option<String> {
+        match result {
+            ExprSimplifyResult::Simplified(expr) => Some(expr.to_string()),
+            ExprSimplifyResult::Original(_) => None,
+        }
+    }
+
+    #[test]
+    fn power_by_zero_one_or_null_is_simplified() -> Result<()> {
+        use teseladb_sqlplan::expr::col;
+        assert_eq!(rewritten(simplified(col("n"), lit(2.0))?).as_deref(), Some("Float64(NULL)"));
+        assert_eq!(rewritten(simplified(col("x"), col("n"))?).as_deref(), Some("Float64(NULL)"));
+        assert_eq!(rewritten(simplified(col("x"), lit(0.0))?).as_deref(), Some("Float64(1)"));
+        // A nullable base to the power of zero may be null, so it stays.
+        assert_eq!(rewritten(simplified(col("y"), lit(0.0))?), None);
+        assert_eq!(rewritten(simplified(col("x"), lit(1.0))?).as_deref(), Some("x"));
+        assert_eq!(
+            rewritten(simplified(col("i"), lit(1_i64))?).as_deref(),
+            Some("CAST(i AS Float64)")
+        );
+        assert_eq!(rewritten(simplified(col("x"), lit(2.0))?), None);
+        Ok(())
+    }
 }

@@ -24,8 +24,10 @@ pub mod output;
 pub mod pooling;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests_cross;
 
 /// The multiple the tokens of a batch are padded to (`contracts/encoder.md`, «Lotes»).

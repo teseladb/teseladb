@@ -1024,4 +1024,38 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_digest_with_infinite_bounds_estimates_within_the_whole_line() -> Result<(), SqlError> {
+        let digest = TDigest::try_from_parts(
+            100,
+            1.0,
+            1.0,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            vec![Centroid::new(1.0, 1.0)],
+        )?;
+        assert_eq!(digest.estimate_quantile(0.5), 1.0);
+        let restored = TDigest::from_scalar_state(&digest.to_scalar_state());
+        assert_eq!(restored.min(), f64::NEG_INFINITY);
+        assert_eq!(restored.estimate_quantile(0.5), 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn merging_nothing_keeps_the_digest() {
+        let digest = TDigest::new(10).merge_sorted_f64(&[1.0, 2.0]);
+        let same = digest.merge_sorted_f64(&[]);
+        assert_eq!((same.count(), same.min(), same.max()), (2.0, 1.0, 2.0));
+        let empty = TDigest::merge_digests(&[TDigest::new(10), TDigest::new(10)]);
+        assert_eq!(empty.count(), 0.0);
+        assert!(empty.centroids().is_empty());
+    }
+
+    #[test]
+    fn a_nan_bound_leaves_the_value_unclamped() {
+        assert_eq!(TDigest::clamp(5.0, f64::NAN, 1.0), 5.0);
+        assert_eq!(TDigest::clamp(5.0, 0.0, f64::NAN), 5.0);
+        assert_eq!(TDigest::clamp(5.0, 3.0, 1.0), 3.0);
+    }
 }

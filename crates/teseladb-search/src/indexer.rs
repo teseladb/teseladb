@@ -687,9 +687,11 @@ mod sparse;
 pub use sparse::{DerivedTerms, TermsPassage, sparse_texts};
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod sparse_tests;
 
 #[cfg(test)]

@@ -210,6 +210,21 @@ fn a_replica_that_went_on_stops_on_its_own_with_a_snapshot_and_after_a_restart()
     assert!(sm.halted(), "opened with a state that names the other core");
 }
 
+/// A replica told to go on whose range moves to its own core waits for no cut: it goes on applying.
+#[test]
+fn a_replica_told_to_go_on_waits_for_no_cut_when_the_range_moves_to_its_own_core() {
+    let mut core = Core::new();
+    let mut sm = core.open(OLD);
+    sm.set_lingers(true);
+    apply(&mut sm, 1, ts(10), &Command::Relocate { core: OLD, intent: INTENT }).unwrap();
+    sm.cut();
+    assert!(!sm.halted());
+    assert_eq!(
+        apply(&mut sm, 2, ts(20), &write(b"\x01b")),
+        Ok(RangeOutput::Applied { ts: ts(20) })
+    );
+}
+
 /// A replica not told to go on stops at `Relocate`, as one of a version without it does, and
 /// one that never moved stops at nothing.
 #[test]

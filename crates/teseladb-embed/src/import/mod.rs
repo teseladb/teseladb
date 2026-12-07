@@ -27,6 +27,7 @@ pub mod sparse;
 pub mod tokenizer_config;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod tests;
 
 pub use config::{StaticConfig, StaticSources, import_static, read_config};

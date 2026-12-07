@@ -383,6 +383,7 @@ pub(crate) fn embed_counted<J: EmbedJob>(
 /// A deterministic embedder for the tests: a token is a word between spaces, and the vector is
 /// the mean of a fixed integer row per word, so that it does not depend on the steps.
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod testing {
     use std::cell::Cell;
     use std::rc::Rc;

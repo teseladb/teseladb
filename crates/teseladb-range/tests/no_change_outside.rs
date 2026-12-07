@@ -184,3 +184,40 @@ fn a_mark_past_the_deadline_goes_to_the_core() {
     let f = view.no_change(&mut ViewCache::default(), &w, c.wall_of(l), || c.now);
     assert!(matches!(f, FastWrite::Core));
 }
+
+/// Deletes `KEY` and answers 0.
+struct Erase;
+
+impl Mutation for Erase {
+    fn eval(&self, _: &[Option<(u8, &[u8])>], _: Hlc) -> Result<Outcome, MutationError> {
+        Ok(Outcome { puts: vec![], deletes: vec![KEY.to_vec()], change: vec![], result: vec![0] })
+    }
+}
+
+/// Changes nothing but asks to read `OTHER` too (as a unique index's entry is read).
+struct ReadsOther;
+
+impl Mutation for ReadsOther {
+    fn eval(&self, _: &[Option<(u8, &[u8])>], _: Hlc) -> Result<Outcome, MutationError> {
+        Ok(Outcome { puts: vec![], deletes: vec![], change: vec![], result: vec![0] })
+    }
+
+    fn reads(&self, _: &Outcome) -> Vec<Vec<u8>> {
+        vec![OTHER.to_vec()]
+    }
+}
+
+#[test]
+fn a_mutation_without_keys_outside_the_range_that_deletes_or_reads_more_goes_to_the_core() {
+    let (c, l) = cluster();
+    let core = |m: &dyn Mutation, keys: &[&[u8]], wc: WriteConcern| {
+        matches!(outside(&c, l, m, keys, (None, wc)), FastWrite::Core)
+    };
+    assert!(core(&Nothing, &[], MAJORITY), "no key");
+    assert!(core(&Nothing, &[b"\x02past"], MAJORITY), "a key past the range");
+    assert!(core(&Nothing, &[b"\x00before"], MAJORITY), "a key before the range");
+    assert!(core(&Erase, &[KEY], MAJORITY), "a delete changes something");
+    assert!(core(&ReadsOther, &[KEY], MAJORITY), "another key to read under latches");
+    // The same mutation reading only its own keys is answered here.
+    assert_eq!(answered(outside(&c, l, &ReadsOther, &[KEY, OTHER], (None, MAJORITY))).1, vec![0]);
+}

@@ -737,3 +737,38 @@ impl Accumulator for RegrAccumulator {
         size_of_val(self)
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+    use teseladb_columns::array::Float64Array;
+
+    #[test]
+    fn with_no_rows_regr_count_is_zero_and_the_others_null() -> Result<()> {
+        assert_eq!(
+            regr_count_udaf().default_value(&DataType::UInt64)?,
+            ScalarValue::UInt64(Some(0))
+        );
+        assert_eq!(
+            regr_slope_udaf().default_value(&DataType::Float64)?,
+            ScalarValue::Float64(None)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retracting_the_last_point_empties_the_regression() -> Result<()> {
+        let y: ArrayRef = Rc::new(Float64Array::from(vec![1.0, 3.0]));
+        let x: ArrayRef = Rc::new(Float64Array::from(vec![2.0, 4.0]));
+        let mut acc = RegrAccumulator::try_new(&RegrType::Count)?;
+        acc.update_batch(&[Rc::clone(&y), Rc::clone(&x)])?;
+        acc.retract_batch(&[Rc::clone(&y), Rc::clone(&x)])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::UInt64(Some(0)));
+        let mut avg = RegrAccumulator::try_new(&RegrType::AvgX)?;
+        avg.update_batch(&[Rc::clone(&y), Rc::clone(&x)])?;
+        avg.retract_batch(&[y.slice(0, 1), x.slice(0, 1)])?;
+        assert_eq!(avg.evaluate()?, ScalarValue::Float64(Some(4.0)));
+        Ok(())
+    }
+}

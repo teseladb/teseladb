@@ -118,6 +118,30 @@ fn a_provider_is_added_changed_and_taken_out_with_its_models_in_the_catalog() {
 }
 
 #[test]
+fn taking_out_one_of_two_providers_keeps_the_other_and_its_models() {
+    let mut sm = cluster();
+    assert_eq!(set(&mut sm, 10, 1, provider(1, "first", &["embed-a"])), Group0Result::Ok);
+    assert_eq!(set(&mut sm, 11, 1, provider(1, "second", &["embed-b"])), Group0Result::Ok);
+    assert_eq!(clear(&mut sm, 12, 1, "first"), Group0Result::Ok);
+    assert!(sm.embedding_providers.get(1, "first").is_none());
+    assert!(sm.embedding_providers.get(1, "second").is_some());
+    let names = sm.embedding_models.provider_models.get(&1).cloned().unwrap_or_default();
+    assert_eq!(names, BTreeSet::from(["embed-b".to_owned()]));
+}
+
+#[test]
+fn a_key_given_again_counts_as_changed() {
+    let before = ProviderConfig { indexing_key: None, query_key: None, ..provider(1, "p", &[]) };
+    let with_keys = provider(1, "p", &[]);
+    let changed = with_keys.changed_fields(Some(&before));
+    assert!(changed.contains(&"indexingKey") && changed.contains(&"queryKey"), "{changed:?}");
+    let without = ProviderConfig { indexing_key: None, query_key: None, ..with_keys.clone() };
+    let changed = without.changed_fields(Some(&with_keys));
+    assert!(changed.contains(&"indexingKey") && changed.contains(&"queryKey"), "{changed:?}");
+    assert!(before.changed_fields(Some(&before)).is_empty());
+}
+
+#[test]
 fn the_version_goes_up_with_every_change_and_never_repeats_after_a_clear() {
     let mut sm = cluster();
     let mut seen = Vec::new();
@@ -223,6 +247,9 @@ fn an_endpoint_that_is_not_https_or_carries_credentials_is_refused() {
         "ftp://embeddings.example.net",
         "embeddings.example.net",
         "https://embeddings.example.net/a b",
+        "https://embeddings.example.net:",
+        "https://embeddings.example.net:84a3/api",
+        &format!("https://embeddings.example.net/{}", "a".repeat(MAX_ENDPOINT)),
     ] {
         let c = ProviderConfig { endpoint: endpoint.to_owned(), ..provider(1, "remote", &[]) };
         assert_eq!(set(&mut sm, 10, 1, c), refused(ProviderError::InvalidEndpoint), "{endpoint}");
@@ -274,6 +301,13 @@ fn invalid_names_models_and_limits_are_refused() {
     let above =
         ProviderModel { name: "m".to_owned(), dimensions: 512, matryoshka_dimensions: vec![1024] };
     let c = ProviderConfig { models: vec![above], ..provider(1, "p", &[]) };
+    assert_eq!(set(&mut sm, 15, 1, c), refused(ProviderError::InvalidModel));
+    let empty = ProviderModel {
+        name: "m".to_owned(),
+        dimensions: 512,
+        matryoshka_dimensions: vec![0, 256],
+    };
+    let c = ProviderConfig { models: vec![empty], ..provider(1, "p", &[]) };
     assert_eq!(set(&mut sm, 15, 1, c), refused(ProviderError::InvalidModel));
     for c in [
         ProviderConfig { timeout_ms: 0, ..provider(1, "p", &[]) },
@@ -350,6 +384,9 @@ fn the_keys_are_sealed_with_the_cluster_key_and_nodes_with_other_master_keys_ope
         open_secret(&ring(&[3; 32]), &secret_aad(1, "remote", KeyUse::Indexing), &s.sealed)
             .is_err()
     );
+    // Bytes shorter than a wrapped key and its seal are no key at all.
+    let aad = secret_aad(1, "remote", KeyUse::Indexing);
+    assert_eq!(open_secret(&cluster_ring, &aad, &s.sealed[..3]), Err(AtRestError::Corrupt));
 
     // Never in clear: not in the snapshot, not in the entry, not in what the state prints.
     let snapshot = sm.encode_snapshot_as(crate::group0::SNAPSHOT_VERSION);

@@ -507,9 +507,8 @@ where
         let mut i = 0;
         while i < self.all_values.len() {
             let k = Hashable(self.all_values[i]);
-            if let Some(count) = to_remove.get_mut(&k)
-                && *count > 0
-            {
+            // A value leaves `to_remove` when its count reaches zero, so every count found is positive.
+            if let Some(count) = to_remove.get_mut(&k) {
                 self.all_values.swap_remove(i);
                 *count -= 1;
                 if *count == 0 {
@@ -1240,5 +1239,166 @@ mod tests {
             -boundary / 2,
             "interpolation should split into two additive parts without overflowing"
         );
+    }
+
+    fn from_column() -> PercentileParam {
+        PercentileParam {
+            aggregate_fn_name: "PERCENTILE_CONT".to_string(),
+            state: PercentileParamState::Pending,
+            is_desc: false,
+        }
+    }
+
+    fn resolved(percentile: f64) -> PercentileParam {
+        PercentileParam {
+            aggregate_fn_name: "PERCENTILE_CONT".to_string(),
+            state: PercentileParamState::Resolved(percentile),
+            is_desc: false,
+        }
+    }
+
+    fn floats(values: Vec<Option<f64>>) -> ArrayRef {
+        Rc::new(Float64Array::from(values))
+    }
+
+    fn simplified(order_by: Vec<Sort>, value: Expr, percentile: Expr) -> Result<Expr> {
+        use teseladb_columns::datatypes::Schema;
+        use teseladb_sqlplan::common::DFSchema;
+        let schema = DFSchema::try_from(Schema::new(vec![
+            Field::new("x", DataType::Float64, true),
+            Field::new("n", DataType::Null, true),
+        ]))?;
+        let context = SimplifyContext::builder().with_schema(Rc::new(schema)).build();
+        let call = AggregateFunction::new_udf(
+            percentile_cont_udaf(),
+            vec![value, percentile],
+            false,
+            None,
+            order_by,
+            None,
+        );
+        let simplify = PercentileCont::new().simplify().expect("percentile_cont simplifies");
+        simplify(call, &context)
+    }
+
+    fn name_of(expr: &Expr) -> &str {
+        match expr {
+            Expr::AggregateFunction(call) => call.func.name(),
+            other => panic!("not an aggregate: {other}"),
+        }
+    }
+
+    #[test]
+    fn the_first_and_last_percentiles_become_min_and_max_by_the_order() -> Result<()> {
+        use teseladb_sqlplan::expr::{col, lit};
+        let asc = || vec![Sort::new(col("x"), true, false)];
+        let desc = || vec![Sort::new(col("x"), false, false)];
+        assert_eq!(name_of(&simplified(asc(), col("x"), lit(0.0_f64))?), "min");
+        assert_eq!(name_of(&simplified(desc(), col("x"), lit(0.0_f64))?), "max");
+        assert_eq!(name_of(&simplified(asc(), col("x"), lit(1.0_f64))?), "max");
+        assert_eq!(name_of(&simplified(desc(), col("x"), lit(1.0_f64))?), "min");
+        assert_eq!(name_of(&simplified(vec![], col("x"), lit(1.0_f64))?), "max");
+        // Another percentile, and a null-typed value, keep the call.
+        assert_eq!(name_of(&simplified(asc(), col("x"), lit(0.5_f64))?), "percentile_cont");
+        assert_eq!(name_of(&simplified(asc(), col("n"), lit(0.0_f64))?), "percentile_cont");
+        Ok(())
+    }
+
+    fn groups(
+        percentile: PercentileParam,
+    ) -> PercentileContGroupsAccumulator<Float64Type, FloatInterpolator> {
+        PercentileContGroupsAccumulator::new(percentile, DataType::Float64)
+    }
+
+    #[test]
+    fn groups_read_their_percentile_from_the_rows_they_keep() -> Result<()> {
+        let mut acc = groups(from_column());
+        let values =
+            floats(vec![Some(1.0), Some(3.0), Some(10.0), Some(20.0), Some(7.0), Some(9.0)]);
+        // Group 0 has percentile 0.5; group 1 has 1.0, its filtered rows say 0.9; group 2 has none.
+        let percentiles = floats(vec![Some(0.5), None, Some(1.0), Some(0.9), Some(0.9), Some(0.5)]);
+        let filter = BooleanArray::from(vec![
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(false),
+            None,
+            Some(false),
+        ]);
+        acc.update_batch(&[values, percentiles], &[0, 0, 1, 1, 1, 2], Some(&filter), 3)?;
+        let result = acc.evaluate(EmitTo::All)?;
+        let result = result.as_primitive::<Float64Type>();
+        assert_eq!(result.iter().collect::<Vec<_>>(), vec![Some(2.0), Some(10.0), None]);
+        Ok(())
+    }
+
+    #[test]
+    fn groups_with_a_constant_percentile_check_each_batch_and_merge_without_one() -> Result<()> {
+        let mut acc = groups(resolved(0.5));
+        let values = floats(vec![Some(1.0), Some(3.0)]);
+        acc.update_batch(
+            &[Rc::clone(&values), floats(vec![Some(0.5), Some(0.5)])],
+            &[0, 0],
+            None,
+            1,
+        )?;
+        let err = acc
+            .update_batch(&[values, floats(vec![Some(0.7), Some(0.7)])], &[0, 0], None, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("found differing values 0.7 and 0.5"), "{err}");
+        // A state of values alone merges into the groups.
+        let state = acc.state(EmitTo::All)?;
+        let mut merged = groups(resolved(0.5));
+        merged.merge_batch(&state[..1], &[0], 1)?;
+        let result = merged.evaluate(EmitTo::All)?;
+        assert_eq!(result.as_primitive::<Float64Type>().value(0), 2.0);
+        Ok(())
+    }
+
+    #[test]
+    fn rows_turned_into_states_carry_their_own_percentile() -> Result<()> {
+        let acc = groups(from_column());
+        let values = floats(vec![Some(1.0), Some(2.0)]);
+        let filter = BooleanArray::from(vec![true, false]);
+        let state =
+            acc.convert_to_state(&[values, floats(vec![Some(0.25), Some(0.75)])], Some(&filter))?;
+        let percentiles = state[1].as_primitive::<Float64Type>();
+        assert_eq!(percentiles.iter().collect::<Vec<_>>(), vec![Some(0.25), None]);
+        Ok(())
+    }
+
+    fn distinct(
+        percentile: PercentileParam,
+    ) -> DistinctPercentileContAccumulator<Float64Type, FloatInterpolator> {
+        DistinctPercentileContAccumulator::new(percentile, DataType::Float64)
+    }
+
+    #[test]
+    fn distinct_values_merge_without_a_percentile_and_retract_nothing_for_no_columns() -> Result<()>
+    {
+        let mut acc = distinct(resolved(0.5));
+        acc.update_batch(&[floats(vec![Some(1.0), Some(1.0), Some(5.0)])])?;
+        let state: Vec<ArrayRef> =
+            acc.state()?.iter().map(ScalarValue::to_array).collect::<Result<_>>()?;
+        let mut merged = distinct(resolved(0.5));
+        merged.merge_batch(&state[..1])?;
+        assert_eq!(merged.evaluate()?, ScalarValue::Float64(Some(3.0)));
+        merged.retract_batch(&[])?;
+        assert_eq!(merged.evaluate()?, ScalarValue::Float64(Some(3.0)));
+        Ok(())
+    }
+
+    #[test]
+    fn values_merge_without_a_percentile_and_retract_each_copy_once() -> Result<()> {
+        let mut acc = create_accumulator();
+        acc.update_batch(&[floats(vec![Some(1.0), Some(4.0), Some(4.0), Some(9.0)])])?;
+        let state: Vec<ArrayRef> =
+            acc.state()?.iter().map(ScalarValue::to_array).collect::<Result<_>>()?;
+        let mut merged = create_accumulator();
+        merged.merge_batch(&state[..1])?;
+        merged.retract_batch(&[floats(vec![Some(4.0), Some(9.0)])])?;
+        assert_eq!(merged.evaluate()?, ScalarValue::Float64(Some(2.5)));
+        Ok(())
     }
 }

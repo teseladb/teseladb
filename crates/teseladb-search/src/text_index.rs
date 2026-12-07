@@ -571,5 +571,6 @@ impl TextQuery {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 #[path = "text_index_tests.rs"]
 mod tests;

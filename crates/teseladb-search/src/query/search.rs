@@ -1114,20 +1114,29 @@ mod synonyms;
 pub(crate) mod values;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod explain_more_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod geo_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod m10_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod pattern_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod query_texts_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod similarity_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod synonyms_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod values_tests;

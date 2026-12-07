@@ -127,6 +127,7 @@ pub fn by_index(series: impl IntoIterator<Item = EmbedIndexSeries>) -> Vec<Embed
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

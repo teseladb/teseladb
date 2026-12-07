@@ -11,18 +11,13 @@ use crate::command::{IntentPut, Resolution};
 use crate::intents::{Intent, IntentOp, TxnId, TxnRecord, TxnStatus, record_key};
 
 impl RangeSm {
-    /// Fails the entry if the range is frozen or a key is outside it.
+    /// Fails the entry if a key is outside the range. A transaction's entry that reaches a range
+    /// frozen for a merge is refused before it gets here (`RangeOutput::MergeFrozen`).
     fn check_txn_keys<'k>(
         &self,
         keys: impl IntoIterator<Item = &'k [u8]>,
         ctx: &ApplyCtx,
     ) -> Result<(), ApplyError> {
-        if self.frozen != 0 {
-            return Err(ApplyError(format!(
-                "range {}: entry {} writes while the range is frozen for merge {}",
-                self.range.0, ctx.index, self.frozen
-            )));
-        }
         match keys.into_iter().find(|k| !self.inside(k)) {
             Some(key) => Err(ApplyError(format!(
                 "range {}: entry {} writes {key:?} outside the range",

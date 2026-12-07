@@ -442,6 +442,35 @@ mod tests {
         assert!(!touches_documents(&[put(&index, 2)], &[]));
     }
 
+    /// A replacement changes no count: with the bytes it is a change only when its document's size changes.
+    #[test]
+    fn a_replacement_is_a_change_only_of_the_bytes_it_moves() {
+        let a = doc(7, b"a");
+        let read = vec![a.clone()];
+        let puts = [put(&a, DOCUMENT_VALUE)];
+        let longer = [Some((DOCUMENT_VALUE, &b"xx"[..]))];
+        assert_eq!(doc_delta(&read, &longer, (&puts, &[]), false), vec![]);
+        assert_eq!(
+            doc_delta(&read, &longer, (&puts, &[]), true),
+            vec![((1, 7), Change::sized(0, -1, 0))]
+        );
+        let same = [Some((DOCUMENT_VALUE, &b"x"[..]))];
+        assert_eq!(doc_delta(&read, &same, (&puts, &[]), true), vec![]);
+    }
+
+    /// Exact counts stand for the documents only without intents, and are sized only while the bytes are exact too.
+    #[test]
+    fn exact_counts_stand_for_the_documents_without_intents_and_are_sized_with_exact_bytes() {
+        let unknown = Counts::unknown(5);
+        assert!(!unknown.exact() && !unknown.stand_for_documents() && !unknown.sized());
+        let mut c = Counts { unsized_at: 3, ..Counts::default() };
+        assert!(c.exact() && c.stand_for_documents() && !c.sized());
+        c.change_intents(1, 4);
+        assert!(!c.stand_for_documents());
+        c.change_intents(-2, 6);
+        assert!(!c.exact() && c.intents == 0, "below none: estimated from that entry");
+    }
+
     #[test]
     fn counts_add_changes_and_read_back_from_their_bytes() {
         let mut c = Counts::default();

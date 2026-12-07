@@ -161,6 +161,8 @@ fn a_model_loaded_by_chunks_enters_registering_and_is_ready_with_every_copy() {
     let k = key(MODEL_STATIC_EN_1);
     assert_eq!(m.get(&k).unwrap().state, ModelState::Registering);
     assert_eq!(m.missing_on(&k, &live()), live());
+    // A model the catalog does not hold is missing on no node: there is nothing to have.
+    assert!(m.missing_on(&key("acme/none"), &live()).is_empty());
     assert_eq!(m.set_state(&k, StateChange::Ready, &live()), Err(ModelError::CopyMissing));
     m.announce(NodeId(1), with_copy(node(), &k, SHA_A));
     assert_eq!(m.missing_on(&k, &live()), vec![NodeId(2)]);
@@ -423,6 +425,8 @@ fn a_built_in_model_is_never_retired() {
     let k = key(MODEL_STATIC_MULTILINGUAL_1);
     assert_eq!(m.set_state(&k, StateChange::Retiring, &live()), Err(ModelError::BuiltinStays));
     assert_eq!(m.set_state(&k, StateChange::Gone, &live()), Err(ModelError::BuiltinStays));
+    // It is ready from its entry on: being made ready again is no transition.
+    assert_eq!(m.set_state(&k, StateChange::Ready, &live()), Err(ModelError::BadTransition));
 }
 
 #[test]

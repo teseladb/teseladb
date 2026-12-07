@@ -121,19 +121,16 @@ impl RangeHost {
                 Work::Mutation(_) => true,
                 Work::Txn(op) => matches!(**op, TxnOp::PutIntents { .. } | TxnOp::OnePhase { .. }),
             };
-            if fenced_work && self.fence_holds(core, m.g, &m.keys) {
+            if fenced_work && RangeHost::fence_holds(l, core, m.g, &m.keys) {
                 self.reply(id, Err(RangeError::Fenced));
                 return true;
             }
             // A proposed `Freeze` holds the write latch of its span (025 FR-065): the write is
             // evaluated once the cut is applied.
-            if fenced_work && crate::archive::in_use() && self.freeze_holds(m.g, &m.keys) {
+            if fenced_work && crate::archive::in_use() && RangeHost::freeze_holds(l, &m.keys) {
                 self.reqs.insert(id, Req::Mut(m));
                 return false;
             }
-            let Some(l) = self.ranges.get_mut(&m.g).and_then(|r| r.leader.as_mut()) else {
-                unreachable!("led above")
-            };
             // Writes on the part being split off wait for the cut (007 FR-007), and all of them
             // for a merge's freeze (FR-009).
             let split_gate =
@@ -189,9 +186,10 @@ impl RangeHost {
                 self.reqs.insert(id, Req::Mut(m));
                 return moved;
             }
-            if matches!(m.work, Work::Txn(_)) {
-                return self.step_txn(core, id, m, (latch, moved), now);
-            }
+            let mut m = match m.split() {
+                SplitReq::Txn(t) => return self.step_txn(core, id, t, (latch, moved), now),
+                SplitReq::Mutation(m) => m,
+            };
             if let Some(key) = m.dedup
                 && !self.newest_txns(m.g).is_some_and(|n| n.is_new(&key))
             {
@@ -356,7 +354,8 @@ impl RangeHost {
 
     /// Leaves write `m` waiting for the blocks its reads just missed: it reads again once the
     /// block reads asked so far, its own among them, are back (FR-037).
-    pub(super) fn wait_for_blocks(&mut self, id: ReqId, mut m: MutReq) {
+    pub(super) fn wait_for_blocks(&mut self, id: ReqId, m: impl Into<MutReq>) {
+        let mut m = m.into();
         m.read_due = self.lsm.borrow().block_reads_asked();
         self.reqs.insert(id, Req::Mut(m));
     }
@@ -382,10 +381,10 @@ impl RangeHost {
 
     /// A write of a range on its way to another core is not proposed (H-025): it gives its latch
     /// back and is refused with `NotLeader` and no hint, which its client tries again.
-    pub(super) fn refuse_moving(
+    pub(super) fn refuse_moving<W>(
         &mut self,
         id: ReqId,
-        m: &MutReq,
+        m: &MutReq<W>,
         latch: LatchId,
         stopped: bool,
     ) -> bool {
@@ -422,7 +421,7 @@ impl RangeHost {
         &mut self,
         core: &mut MultiRaftCore<S>,
         id: ReqId,
-        mut m: MutReq,
+        m: MutReq<Box<dyn Mutation>>,
         latch: LatchId,
         current: &[Option<(u8, Vec<u8>)>],
         now: Nanos,
@@ -455,7 +454,7 @@ impl RangeHost {
         // A purge of a dropped collection sees and deletes every document, released copies and documents below the
         // cut alike (`Mutation::purges`). Asked only once some range had a cut: asking decodes a mutation sent as
         // bytes, which a prepared insert never needs.
-        let purges = || matches!(&m.work, Work::Mutation(mutation) if mutation.purges());
+        let purges = || m.work.purges();
         let archive = match crate::archive::in_use() && !purges() {
             true => core
                 .state_machine(m.g)
@@ -486,7 +485,7 @@ impl RangeHost {
         let mut no_change = None;
         let outcome = loop {
             let (mut change, mut result) = (Vec::new(), Vec::new());
-            let Work::Mutation(mutation) = &m.work else { unreachable!("a mutation") };
+            let mutation = &m.work;
             let (dedup, deadline) = (&m.dedup, m.deadline);
             // What the replica has applied is committed, so a write without change meets these
             // write concerns at once; a stored result of its statement was looked up before.
@@ -544,32 +543,27 @@ impl RangeHost {
                 let mut e = evaluate(&mut l.latches, &l.cache, latch, read, ts, f, *dedup)?;
                 // With every node reading it, the write says how many documents of each
                 // collection it adds or removes (007 FR-039).
-                if let (true, Command::Write { puts, deletes, docs, .. }) =
-                    (counted, &mut e.command)
-                {
-                    *docs =
-                        Some(crate::doc_count::doc_delta(read.0, read.1, (puts, deletes), sized));
+                let w = &mut e.write;
+                if counted {
+                    let delta = (w.puts.as_slice(), w.deletes.as_slice());
+                    w.docs = Some(crate::doc_count::doc_delta(read.0, read.1, delta, sized));
                 }
                 // With every node reading it, the record keeps the greatest key the write wrote
                 // (007 FR-022).
-                if let (true, Command::Write { dedup: Some(r), .. }) = (reaching, &mut e.command) {
+                if let (true, Some(r)) = (reaching, &mut w.dedup) {
                     r.reaching = true;
                 }
-                if let Command::Write { puts, deletes, .. } = &e.command {
-                    written = deletes.iter().map(|k| (k.clone(), None)).collect();
-                    written.extend(
-                        puts.iter().map(|p| (p.key.clone(), Some((p.value_type, p.value.clone())))),
-                    );
-                }
+                written = w.deletes.iter().map(|k| (k.clone(), None)).collect();
+                written.extend(
+                    w.puts.iter().map(|p| (p.key.clone(), Some((p.value_type, p.value.clone())))),
+                );
                 // Every replica raises the range's next number with the entry.
-                if let (true, Command::Write { puts, .. }) =
-                    (next_local.get() > first_local, &mut e.command)
-                {
+                if next_local.get() > first_local {
                     let value = next_local.get().to_be_bytes().to_vec();
-                    puts.push(Put { key: crate::sm::next_local_key(m.g), value_type: 0, value });
+                    w.puts.push(Put { key: crate::sm::next_local_key(m.g), value_type: 0, value });
                 }
                 (change, result) = (e.change, e.result);
-                Ok::<_, Refused<Eval>>(e.command.encode())
+                Ok::<_, Refused<Eval>>(Command::from(e.write).encode())
             };
             match core.propose_at(m.g, floor, now, build) {
                 Ok((op, ts)) => {
@@ -584,10 +578,10 @@ impl RangeHost {
                         .collect();
                     // Its load, on every key it read or writes: a split by load does not cut
                     // through a document and its index entries (007 FR-006).
-                    let keys = m.keys.iter().chain(written.keys());
-                    if let (Some(first), Some(last)) = (keys.clone().min(), keys.max()) {
-                        l.load.record_span(first, last, now);
-                    }
+                    let (first, last) = written.keys().fold(span_of(&m.keys), |(lo, hi), k| {
+                        (lo.min(k.as_slice()), hi.max(k.as_slice()))
+                    });
+                    l.load.record_span(first, last, now);
                     l.latches.pipeline(latch, ts, &records, std::mem::take(&mut written));
                     break Ok((op, ts, change, result));
                 }
@@ -627,6 +621,7 @@ impl RangeHost {
                 }
             }
         };
+        let mut m = MutReq::from(m);
         if let Some((result, ts)) = no_change {
             // What the replica holds goes out only while it leads (005 FR-009), as a read.
             let answer = Reply::Mutated { ts, change: Vec::new(), result, entry: None };
