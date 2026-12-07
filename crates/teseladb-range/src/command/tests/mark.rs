@@ -123,6 +123,24 @@ fn the_mark_never_passes_the_closed_mark_and_never_moves_back() {
     assert_eq!(r.sm.embed_mark(INDEX), ts(35));
 }
 
+/// A snapshot carries the closed bound of a range whose indexes wait for nothing, and the mark it gives: the
+/// replica that restores it gives the same mark.
+#[test]
+fn a_snapshot_carries_the_closed_bound_and_the_marks_of_a_range_with_nothing_waiting() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.close(ts(26), ts(25));
+    r.derived(ts(40), &vectors(b"\x01b", ts(10), &[0], true));
+    r.take_and_forget();
+    // A closed mark below the bound leaves it.
+    r.close(ts(41), ts(20));
+    let (mark, snap) = (r.sm.embed_mark(INDEX), r.sm.snapshot());
+    assert_eq!(mark, ts(25));
+    let mut r = reopen(r);
+    r.sm.restore(&snap).unwrap();
+    assert_eq!(r.sm.embed_mark(INDEX), mark);
+}
+
 /// A range without an index of levels 2 and 3 writes nothing for a closed mark.
 #[test]
 fn a_range_without_embedding_indexes_writes_no_closed_bound() {

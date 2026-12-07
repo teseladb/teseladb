@@ -36,6 +36,10 @@ fn a_mark_per_index_is_a_local_key_of_its_range() {
     assert_eq!(embed_mark_of(&k[..12], v), None);
     assert_eq!(embed_mark_of(k, &v[..11]), None);
     assert_eq!(embed_mark_of(&gc_threshold_key(GroupId(7)), v), None);
+    // Another local key of the same length is no mark.
+    let mut other = k.clone();
+    other[9] = 0x13;
+    assert_eq!(embed_mark_of(&other, v), None);
 }
 
 #[test]

@@ -231,6 +231,20 @@ fn a_freeze_refuses_writes_and_intents_of_documents_dated_below_the_cut() {
     assert_eq!(apply(&mut sm, G, 9, ts(18), &intent), applied(18));
 }
 
+/// A merge joins the cuts of one collection whose spans overlap on its two sides, as it joins those that meet, with
+/// the higher cut.
+#[test]
+fn a_merge_joins_the_overlapping_spans_of_a_collection_with_the_higher_cut() {
+    use teseladb_range::archive::Archive;
+    let left = Archive::default().freeze(&(FROM.to_vec(), TO.to_vec()), "t", CUT).unwrap();
+    let wider = (b"\x01d".to_vec(), b"\x01q".to_vec());
+    let right = Archive::default().freeze(&wider, "t", 2 * CUT).unwrap();
+    let joined = left.merged(&right);
+    assert_eq!(joined.frozen().len(), 1);
+    assert_eq!(joined.frozen()[0].span, (FROM.to_vec(), b"\x01q".to_vec()));
+    assert_eq!(joined.cut_of(FROM), Some(("t", 2 * CUT)));
+}
+
 #[test]
 fn the_cut_only_rises() {
     let mut core = Core::new();

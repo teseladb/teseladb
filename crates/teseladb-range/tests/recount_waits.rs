@@ -8,8 +8,10 @@ use std::collections::BTreeMap;
 
 use teseladb_hlc::Hlc;
 use teseladb_lsm::LsmConfig;
-use teseladb_range::host::TxnOp;
+use teseladb_range::command::Put;
+use teseladb_range::host::{Mutation, MutationError, TxnOp, WriteReq};
 use teseladb_range::intents::TxnStatus;
+use teseladb_range::mutate::Outcome;
 use teseladb_range::sm::RangeSm;
 use teseladb_types::Nanos;
 use txn_node::*;
@@ -23,6 +25,16 @@ fn doc(pk: &[u8]) -> Vec<u8> {
 
 fn counts(n: &Node) -> Option<BTreeMap<(u32, u32), u64>> {
     n.core.state_machine(G).and_then(RangeSm::doc_counts).cloned()
+}
+
+/// Writes a value of type `.1` at key `.0`.
+struct Typed(Vec<u8>, u8);
+
+impl Mutation for Typed {
+    fn eval(&self, _: &[Option<(u8, &[u8])>], _: Hlc) -> Result<Outcome, MutationError> {
+        let put = Put { key: self.0.clone(), value_type: self.1, value: b"v".to_vec() };
+        Ok(Outcome { puts: vec![put], deletes: vec![], change: vec![], result: vec![] })
+    }
 }
 
 /// Lets more than a recount's period go by.
@@ -63,6 +75,12 @@ fn a_recount_waits_for_a_block_not_in_memory_and_goes_on_where_it_was() {
     for pk in [b"a", b"b", b"c"] {
         n.write(&doc(pk), b"v");
     }
+    // A value of another type under a document's key is no document.
+    let (now, wall) = (n.now, n.wall());
+    let m = Box::new(Typed(doc(b"d"), 3));
+    let w = WriteReq { g: G, keys: vec![doc(b"d")], m, dedup: None, wc: MAJORITY };
+    let id = n.host.mutate(&mut n.core, w, now, wall);
+    assert!(n.answer(id).is_ok());
     n.host.lsm().borrow_mut().flush();
     n.settle();
     n.host.set_counted_writes(true);
