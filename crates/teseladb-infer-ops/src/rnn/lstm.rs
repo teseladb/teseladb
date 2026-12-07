@@ -545,8 +545,9 @@ impl LstmBase {
         )?;
 
         // The original's check of 1.31.1: the output strides must fit an int (the sequence lengths are int too), and
-        // it runs before any output or buffer is allocated.
-        if self.hidden_size > 0 && batch_size > i64::from(i32::MAX) / self.hidden_size / nd as i64 {
+        // it runs before any output or buffer is allocated. `hidden_size` is positive: `common_attributes` refuses
+        // the node otherwise.
+        if batch_size > i64::from(i32::MAX) / self.hidden_size / nd as i64 {
             return Err(KernelError::Invalid(format!(
                 "LSTM output stride exceeds the maximum supported int value. batch_size={batch_size}, \
                  hidden_size={}, num_directions={nd}",
@@ -556,9 +557,10 @@ impl LstmBase {
 
         let y_dims = [seq_length, nd as i64, batch_size, self.hidden_size];
         let state_dims = [nd as i64, batch_size, self.hidden_size];
-        let produce_y = ctx.output(0, shape_of(&y_dims)?)?.is_some();
-        let produce_y_h = ctx.output(1, shape_of(&state_dims)?)?.is_some();
-        let produce_y_c = ctx.output(2, shape_of(&state_dims)?)?.is_some();
+        // The outputs the node has are created, of zeros, before the early return below.
+        ctx.output(0, shape_of(&y_dims)?)?;
+        ctx.output(1, shape_of(&state_dims)?)?;
+        ctx.output(2, shape_of(&state_dims)?)?;
         // Reset output and return if max sequence length is 0: the outputs are created zero.
         if lens.is_some_and(|l| l.iter().max() == Some(&0)) {
             return Ok(());
@@ -581,10 +583,8 @@ impl LstmBase {
         let h = sizes.hidden;
         let parallel = ctx.parallel();
         // `Y` is written in place, as the original's directions write into its span (`lstm_base.cc:104-167`).
-        let mut y = match ctx.output(0, shape_of(&y_dims)?)? {
-            Some(t) if produce_y => Some(t.as_mut_slice::<f32>()?),
-            _ => None,
-        };
+        let mut y =
+            ctx.output(0, shape_of(&y_dims)?)?.map(Tensor::as_mut_slice::<f32>).transpose()?;
         for d in 0..nd {
             let direction = match self.direction {
                 Direction::Bidirectional if d == 0 => Direction::Forward,
@@ -614,10 +614,8 @@ impl LstmBase {
             };
             lstm.compute(parallel, x_data, lens, weights(d), outputs, last)?;
         }
-        for (index, produced, data, dims) in
-            [(1, produce_y_h, &y_h, &state_dims[..]), (2, produce_y_c, &y_c, &state_dims[..])]
-        {
-            if produced && let Some(t) = ctx.output(index, shape_of(dims)?)? {
+        for (index, data) in [(1, &y_h), (2, &y_c)] {
+            if let Some(t) = ctx.output(index, shape_of(&state_dims)?)? {
                 t.as_mut_slice::<f32>()?.copy_from_slice(data);
             }
         }

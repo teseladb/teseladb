@@ -11,7 +11,7 @@ use teseladb_infer_math::platform::FloatKernel;
 use super::attention_base::AttentionBase;
 use super::attention_cpu_base::{
     BeamInputs, BeamOutputs, ChunkSplit, apply_attention_with_beams, for_each_chunk,
-    for_each_chunk_split, softmax_threaded_in_place,
+    for_each_chunk_split, math_error, softmax_threaded_in_place,
 };
 
 /// A job of `threads` threads whose tasks run in turn on the calling thread, counted.
@@ -94,6 +94,15 @@ fn a_step_of_nothing_runs_no_chunk() {
         softmax_threaded_in_place(&job(4), FloatKernel::scalar(), &mut data[..len], width).unwrap();
     }
     assert_eq!(data, [1.0; 4]);
+}
+
+/// An error of the math library becomes a refusal of the kernel with its message.
+#[test]
+fn an_error_of_the_math_library_is_a_refusal_with_its_message() {
+    match math_error("a region ends past its output") {
+        KernelError::Invalid(message) => assert_eq!(message, "a region ends past its output"),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// One batch of 2 beams, one head of 2, a buffer of 3 positions with a past of 1.

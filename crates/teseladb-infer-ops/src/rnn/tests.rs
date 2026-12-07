@@ -89,5 +89,6 @@ mod common_inputs;
 mod deep_cpu_gru_op;
 mod deep_cpu_lstm_op;
 mod gemm_split;
+mod lstm_edges;
 mod lstm_split;
 mod rnn_op;

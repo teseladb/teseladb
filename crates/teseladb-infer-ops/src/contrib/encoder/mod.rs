@@ -60,6 +60,9 @@ mod attention_base_tests;
 mod attention_cpu_base_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod attention_edge_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod attention_split_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
