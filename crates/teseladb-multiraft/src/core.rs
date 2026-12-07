@@ -2617,10 +2617,25 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// The state machine's part of the snapshot of `g` that waits for its data
     /// (`Actions::snapshot_data`), if one does.
     pub fn awaited_snapshot(&self, g: GroupId) -> Option<&[u8]> {
+        let data = self.awaited_bytes(g)?;
+        unwrap_snapshot(data).ok().map(|(_, _, sm)| sm)
+    }
+
+    /// Whether `g` waits for the data of a snapshot, without decoding it: the layer above asks it
+    /// of its groups at every step, and decoding the snapshot's term runs each time, one per
+    /// leader the group had, held the cores of a node whose ranges changed leaders often for
+    /// hundreds of milliseconds at a time. A parked snapshot was decoded when it came, and the
+    /// replica's own one is a parked one or one this node wrote, so this is
+    /// [`MultiRaftCore::awaited_snapshot`]`.is_some()`.
+    pub fn awaits_snapshot(&self, g: GroupId) -> bool {
+        self.awaited_bytes(g).is_some()
+    }
+
+    /// The stored bytes of the snapshot `g` waits for: the parked one, or its own.
+    fn awaited_bytes(&self, g: GroupId) -> Option<&[u8]> {
         let grp = self.groups.get(&g)?;
         let parked = grp.parked.as_ref().map(|(snap, _)| &snap.data[..]);
-        let data = parked.or_else(|| grp.own.as_ref().map(|(_, data)| &data[..]))?;
-        unwrap_snapshot(data).ok().map(|(_, _, sm)| sm)
+        parked.or_else(|| grp.own.as_ref().map(|(_, data)| &data[..]))
     }
 
     /// The layer above learnt that no replica will serve the data of the snapshot `g` waits for

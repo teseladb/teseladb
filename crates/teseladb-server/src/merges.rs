@@ -139,7 +139,7 @@ pub fn ready(
     (right, merge): (GroupId, u64),
     now: Nanos,
 ) -> bool {
-    let awaiting = core.awaited_snapshot(right).is_some();
+    let awaiting = core.awaits_snapshot(right);
     replica_ready(range_sm(core, right), lsm.flushed_index(right), awaiting, merge)
         && host.views_settled(right, now)
 }
