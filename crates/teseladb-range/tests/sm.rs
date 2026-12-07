@@ -461,6 +461,43 @@ fn a_purge_search_takes_a_batch_of_expired_records_and_skips_the_rest() {
     assert_eq!(next.resume(), None, "this round read every record");
 }
 
+/// FR-011: a search over many sessions stops at a full batch of them; one asked to start at a key outside the range's
+/// records starts at its first, and a key of the records' interval that is no record is passed over.
+#[test]
+fn a_purge_search_of_many_sessions_stops_at_a_full_batch() {
+    use teseladb_range::dedup::{PURGE_BATCH, PurgeScan};
+    let mut r = Replica::new();
+    let record = |lsid: u128| Command::Write {
+        puts: vec![],
+        deletes: vec![],
+        dedup: Some(DedupRecord {
+            lsid,
+            txn_number: 1,
+            stmt_id: 0,
+            result: vec![],
+            reaching: false,
+        }),
+        live_delta: 0,
+        docs: None,
+    };
+    let sessions = PURGE_BATCH as u64 + 1;
+    for lsid in 1..=sessions {
+        r.apply(lsid, ts(10), &record(u128::from(lsid))).unwrap();
+    }
+    let (first, _) = teseladb_range::sm::dedup_interval(G);
+    let odd = teseladb_lsm::EntryWrite { key: &first, kind: teseladb_lsm::Kind::Put, value: b"x" };
+    r.lsm.borrow_mut().write_entry(G, sessions + 1, ts(11), &[odd]).unwrap();
+    let mut search = PurgeScan::new(&r.lsm, G, ts(500), Some(b"\x00"));
+    let batch = purge_search(&mut r, &mut search);
+    let want: Vec<Vec<u8>> =
+        (1..=PURGE_BATCH as u128).map(|lsid| dedup_key(G, lsid, 1, 0)).collect();
+    assert_eq!(batch, want, "the first sessions, from the first record");
+    assert_eq!(
+        search.resume().map(<[u8]>::to_vec),
+        Some(dedup_key(G, PURGE_BATCH as u128, i64::MIN, 0))
+    );
+}
+
 /// The records a purge search finds, reading the blocks it waits for.
 fn purge_search(r: &mut Replica, search: &mut teseladb_range::dedup::PurgeScan) -> Vec<Vec<u8>> {
     for _ in 0..MAX_ROUNDS * 100 {

@@ -731,9 +731,9 @@ impl RangeView {
                         paused_at = taken;
                         pause();
                     }
-                    if let Some((t, v)) = split_value(&i.value)
-                        && t != crate::HISTORY_VALUE
-                    {
+                    // A scan in key order never gives a version that only serves the history
+                    // (014): the LSM reads as if it were not there.
+                    if let Some((t, v)) = split_value(&i.value) {
                         rows.push((i.key, (t, v.to_vec())));
                     }
                 }
@@ -918,8 +918,8 @@ impl RangeView {
                     return None;
                 }
                 SharedStep::Item(i) => {
-                    let Some((t, _)) = split_value(&i.value) else { continue };
-                    if t == crate::HISTORY_VALUE {
+                    // No version that only serves the history comes in key order (014).
+                    if split_value(&i.value).is_none() {
                         continue;
                     }
                     out.examined += 1;
@@ -1051,8 +1051,8 @@ impl RangeView {
                     return None;
                 }
                 SharedColumnStep::Step(SharedStep::Item(i)) => {
-                    let Some((t, _)) = split_value(&i.value) else { continue };
-                    if t == crate::HISTORY_VALUE {
+                    // No version that only serves the history comes in key order (014).
+                    if split_value(&i.value).is_none() {
                         continue;
                     }
                     out.examined += 1;

@@ -363,6 +363,42 @@ fn a_version_that_only_serves_the_history_is_no_document_of_any_read() {
     assert_eq!(visible.docs, 1);
 }
 
+/// A value of another type than a document's is no document for the bounds or the count of visible documents, and a
+/// scan in key order gives it as it is.
+#[test]
+fn a_value_that_is_no_document_counts_in_no_bound_and_no_visible_document() {
+    let mut n = Node::new();
+    let doc = teseladb_bson::Document::new().with("f", 3i64).to_bytes().unwrap();
+    n.write(A, &doc);
+    let (now, wall) = (n.now, n.wall());
+    let other = teseladb_bson::Document::new().with("f", 9i64).to_bytes().unwrap();
+    let m = Box::new(Typed(B.to_vec(), 3, other.clone()));
+    let w = teseladb_range::host::WriteReq {
+        g: G,
+        keys: vec![B.to_vec()],
+        m,
+        dedup: None,
+        wc: MAJORITY,
+    };
+    let id = n.host.mutate(&mut n.core, w, now, wall);
+    assert!(n.answer(id).is_ok());
+    let view = n.host.views().get(G).expect("the view of a range this node leads");
+    let at = view.applied_mark();
+    let mut cache = ViewCache::default();
+    let span = (A, END);
+    let bounds = view.bounds_at(&mut cache, span, "f", at, || n.now, |_| false).expect("bounds");
+    assert_eq!(bounds.ints, Some((3, 3)), "the value of type 3 is no document");
+    let visible = view
+        .visible_at(&mut cache, span, ("d", &[]), None, at, || n.now, |_| false)
+        .expect("visible");
+    assert_eq!(visible.docs, 1);
+    let part = Part { docs: 10, backward: false, blocks: 64 };
+    let scanned = view
+        .scan_at_pausing(&mut cache, span, part, at, || n.now, ReadConcern::Local, |_| false, || {})
+        .expect("served outside");
+    assert_eq!(scanned.rows[1], (B.to_vec(), (3, other)));
+}
+
 /// A stored value without its type byte, written to the LSM beside the range's own entries, is no document: no scan,
 /// bound or count of visible documents of a view examines it, as none does a version that only serves the history. A
 /// span without documents gives empty reads.

@@ -52,10 +52,12 @@ impl LockTable {
     pub fn lock(&mut self, txn: TxnId, keys: &[Vec<u8>], now_ms: u64) {
         self.expire(now_ms);
         for k in keys {
+            // Every locked key's holder is an owner that lists it (`expire` and `release` take
+            // the two away together).
             if let Some(old) = self.keys.insert(k.clone(), txn)
                 && old != txn
-                && let Some(o) = self.owners.get_mut(&old)
             {
+                let o = self.owners.get_mut(&old).expect("a locked key's holder owns it");
                 o.keys.retain(|x| x != k);
             }
         }
@@ -72,10 +74,9 @@ impl LockTable {
     /// Lets go of every lock of `txn`.
     pub fn release(&mut self, txn: TxnId) {
         let Some(owner) = self.owners.remove(&txn) else { return };
+        // An owner lists only the keys it holds: a key that passes to another leaves its list.
         for k in owner.keys {
-            if self.keys.get(&k) == Some(&txn) {
-                self.keys.remove(&k);
-            }
+            self.keys.remove(&k);
         }
     }
 

@@ -983,9 +983,8 @@ impl RangeHost {
         }
     }
 
-    /// Counts an operation of range `g` on `keys` (at least one) if this host leads it.
-    fn count_load(&mut self, g: GroupId, keys: &[Vec<u8>], now: Nanos) {
-        let (Some(first), Some(last)) = (keys.iter().min(), keys.iter().max()) else { return };
+    /// Counts an operation of range `g` on the keys from `first` to `last` if this host leads it.
+    fn count_load(&mut self, g: GroupId, (first, last): (&[u8], &[u8]), now: Nanos) {
         if let Some(l) = self.ranges.get_mut(&g).and_then(|r| r.leader.as_mut()) {
             l.load.record_span(first, last, now);
         }
@@ -1235,7 +1234,7 @@ impl RangeHost {
         }
         // A mutation counts once proposed, with the keys it writes (`RangeHost::propose`).
         if matches!(work, Work::Txn(_)) {
-            self.count_load(g, &keys, now);
+            self.count_load(g, span_of(&keys), now);
         }
         let replicas = core.conf(g).map_or(1, |c| c.voters.len() + c.learners.len());
         let Ok(ack) = ack_when(wc, replicas) else {
@@ -1468,7 +1467,7 @@ impl RangeHost {
             }
         }
         for (g, keys) in &keys {
-            self.count_load(*g, keys, now);
+            self.count_load(*g, span_of(keys), now);
         }
         specs.into_iter().map(|spec| self.read_spec(core, spec, false, (now, wall_ms))).collect()
     }
@@ -1566,7 +1565,7 @@ impl RangeHost {
             return id;
         }
         if alone {
-            self.count_load(req.g, std::slice::from_ref(&req.key), now);
+            self.count_load(req.g, (&req.key, &req.key), now);
         }
         // Faulty variant (005 T017): a node that believes it leads serves the read at once, without
         // a lease or ReadIndex, also after a partition took its leadership.
@@ -2250,6 +2249,12 @@ fn crossing(
         }
         _ => Err(RangeError::OutOfRange),
     }
+}
+
+/// The least and the greatest of `keys`, which hold at least one (a request has its keys).
+fn span_of(keys: &[Vec<u8>]) -> (&[u8], &[u8]) {
+    let one = keys[0].as_slice();
+    keys.iter().fold((one, one), |(lo, hi), k| (lo.min(k.as_slice()), hi.max(k.as_slice())))
 }
 
 /// Whether `r` is a scan that stopped at its step ([`crate::push::SCAN_STEP_ENTRIES`]).

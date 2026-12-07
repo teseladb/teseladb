@@ -578,10 +578,10 @@ impl RangeHost {
                         .collect();
                     // Its load, on every key it read or writes: a split by load does not cut
                     // through a document and its index entries (007 FR-006).
-                    let keys = m.keys.iter().chain(written.keys());
-                    if let (Some(first), Some(last)) = (keys.clone().min(), keys.max()) {
-                        l.load.record_span(first, last, now);
-                    }
+                    let (first, last) = written.keys().fold(span_of(&m.keys), |(lo, hi), k| {
+                        (lo.min(k.as_slice()), hi.max(k.as_slice()))
+                    });
+                    l.load.record_span(first, last, now);
                     l.latches.pipeline(latch, ts, &records, std::mem::take(&mut written));
                     break Ok((op, ts, change, result));
                 }

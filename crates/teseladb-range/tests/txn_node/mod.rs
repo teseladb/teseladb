@@ -66,7 +66,10 @@ impl Node {
         let cfg = CoreConfig { clock: clock.clone(), ..CoreConfig::new(NodeId(1), 0) };
         let mut core = MultiRaftCore::new(cfg, store, 1);
         let lsm = Rc::new(RefCell::new(Lsm::recover(&lcfg, &mut disk).unwrap().0));
-        let sm = RangeSm::open(G, START.to_vec(), END.to_vec(), lsm.clone(), &mut disk).unwrap();
+        let mut sm =
+            RangeSm::open(G, START.to_vec(), END.to_vec(), lsm.clone(), &mut disk).unwrap();
+        // The range runs on core 0, as the server tells each range its core.
+        sm.set_core(0);
         let desc = GroupDesc { group: G, voters: vec![NodeId(1)], learners: vec![] };
         core.create_group(desc, sm).unwrap();
         let mut host = RangeHost::new(lsm, clock);
