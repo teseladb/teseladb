@@ -404,7 +404,7 @@ impl Transfers {
         // The range as its split left it (index 0) is wanted while the replica waits for a
         // snapshot no leader sends.
         let awaited = |g: &GroupId, index: u64| {
-            core.awaited_snapshot(*g).is_some()
+            core.awaits_snapshot(*g)
                 || (index == 0
                     && core.state_machine(*g).is_some_and(|sm| {
                         use teseladb_multiraft::StateMachine;

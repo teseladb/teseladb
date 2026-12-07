@@ -63,6 +63,8 @@ fn a_replica_restarted_without_its_snapshots_data_votes_and_takes_the_leaders_sn
     let (mut c, l, f) = restarted_without_data();
     wait_for_leader(&mut c, l);
     assert!(c.nodes[&f].core.awaited_snapshot(G).is_some(), "it still waits for its data");
+    assert!(c.nodes[&f].core.awaits_snapshot(G), "the same answer without decoding it");
+    assert!(!c.nodes[&l].core.awaits_snapshot(G));
     write(&mut c, l, b"while f waits");
     assert_eq!(c.sm(f).entries, 0, "nothing applied without the data");
     assert_ne!(c.leader(), Some(f));
@@ -82,11 +84,14 @@ fn a_replica_restarted_without_its_snapshots_data_votes_and_takes_the_leaders_sn
     c.ticks(5);
     assert_eq!(c.nodes[&f].core.snapshot_index(G), Some(own), "parked until its data is here");
     assert!(c.nodes[&f].core.awaited_snapshot(G).is_some());
+    assert!(c.nodes[&f].core.awaits_snapshot(G), "parked");
     c.sm(f).missing_data.set(false);
     let now = c.now;
     c.nodes.get_mut(&f).unwrap().core.snapshot_data_ready(G, now);
     c.ticks(5);
     assert_eq!(c.nodes[&f].core.awaited_snapshot(G), None);
+    assert!(!c.nodes[&f].core.awaits_snapshot(G));
+    assert!(!c.nodes[&f].core.awaits_snapshot(teseladb_types::GroupId(999)), "no such group");
     assert_eq!(c.nodes[&f].core.snapshot_index(G), Some(leaders));
     // Right away the leader replicates to it again.
     write(&mut c, l, b"after");

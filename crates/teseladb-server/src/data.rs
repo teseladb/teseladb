@@ -2228,7 +2228,7 @@ impl DataCore {
         let unserved: Vec<GroupId> = self
             .replicas
             .open_groups()
-            .filter(|g| core.awaited_snapshot(*g).is_none())
+            .filter(|g| !core.awaits_snapshot(*g))
             .filter(|g| {
                 core.state_machine(*g).is_some_and(|sm| {
                     use teseladb_multiraft::StateMachine;
@@ -2652,7 +2652,7 @@ impl DataCore {
             let ready = self.transfers.on_ingested(core, &mut lsm.borrow_mut(), id, r, now);
             match ready {
                 // The range as its split left it: the replica opens again with it.
-                Some(g) if core.awaited_snapshot(g).is_none() => {
+                Some(g) if !core.awaits_snapshot(g) => {
                     if core.close_group(g).is_ok() {
                         self.host.remove_range(g);
                         self.replicas.hold(g);
