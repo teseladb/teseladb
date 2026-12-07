@@ -17,8 +17,7 @@ use super::super::common::invalid;
 use super::super::qlinearconv_split::{Split, compute_output_stride};
 use super::columns::{gather_columns, indirection};
 use super::{
-    ConvPath, DEPTHWISE_KERNEL_OUTPUT_COUNT, Geometry, Images, Params, Prepared, PreparedW,
-    QLinearConv, act_value,
+    ConvPath, DEPTHWISE_KERNEL_OUTPUT_COUNT, Geometry, Images, Params, QLinearConv, act_value,
 };
 
 impl QLinearConv {
@@ -31,14 +30,8 @@ impl QLinearConv {
         params: &Params<'_>,
         g: &Geometry,
         im: Images,
-        (path, split): (ConvPath, Split<'_>),
+        (path, split, (packed, column_sums)): (ConvPath, Split<'_>, (&[i8], &[i32])),
     ) -> Result<(), KernelError> {
-        let Some(Prepared { w: PreparedW::Symmetric { packed, column_sums }, .. }) = &self.prepared
-        else {
-            return Err(invalid(
-                "QLinearConv : the filters are not packed for the symmetric convolution",
-            ));
-        };
         let conv_sym = ConvSym::new(self.kernel, self.act_signed)
             .ok_or_else(|| invalid("QLinearConv : no symmetric convolution on this CPU"))?;
         let depthwise = path == ConvPath::SymmetricDepthwise;

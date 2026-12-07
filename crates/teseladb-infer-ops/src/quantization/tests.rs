@@ -6,6 +6,7 @@ mod constant_inputs;
 mod conv_integer;
 mod dynamic_quantize_linear;
 mod matmul_integer;
+mod qlinearconv_edges;
 mod qlinearconv_op;
 mod qlinearconv_paths;
 mod quantize_linear;

@@ -110,8 +110,9 @@ impl OpKernel for Rnn {
 
         let y_dims = [seq_length, num_directions, batch_size, hidden_size];
         let y_h_dims = [num_directions, batch_size, hidden_size];
-        let produce_y = ctx.output(0, shape_of(&y_dims)?)?.is_some();
-        let produce_y_h = ctx.output(1, shape_of(&y_h_dims)?)?.is_some();
+        // The outputs the node has are created, of zeros, before the early return below.
+        ctx.output(0, shape_of(&y_dims)?)?;
+        ctx.output(1, shape_of(&y_h_dims)?)?;
 
         // Outputs are zero when the longest sequence is empty: as created.
         if lens.is_some_and(|l| !l.is_empty() && l.iter().max() == Some(&0)) {
@@ -224,10 +225,10 @@ impl OpKernel for Rnn {
             }
         }
 
-        if produce_y && let Some(y) = ctx.output(0, shape_of(&y_dims)?)? {
+        if let Some(y) = ctx.output(0, shape_of(&y_dims)?)? {
             y.as_mut_slice::<f32>()?.copy_from_slice(&y_buffer);
         }
-        if produce_y_h && let Some(y_h) = ctx.output(1, shape_of(&y_h_dims)?)? {
+        if let Some(y_h) = ctx.output(1, shape_of(&y_h_dims)?)? {
             y_h.as_mut_slice::<f32>()?.copy_from_slice(&y_h_buffer);
         }
         Ok(())
@@ -279,6 +280,10 @@ fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     let mut activations = attr_strings(info, "activations")?
         .unwrap_or_else(|| vec!["Tanh".to_string(), "Tanh".to_string()]);
     let hidden_size = info.attr_int("hidden_size")?;
+    // The original's constructor enforces a positive `hidden_size`.
+    if hidden_size <= 0 {
+        return Err(invalid("RNN op: hidden_size must be greater than 0"));
+    }
     if activations.len() == 2 && num_directions == 1 {
         // ONNX RNN default activations are {"Tanh", "Tanh"}; in this case, take the first.
         activations.truncate(1);

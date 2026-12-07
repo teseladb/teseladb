@@ -322,31 +322,28 @@ impl QLinearConv {
         let kernel_size: i64 = geometry.kernel_shape.iter().product();
         let (group_input_channels, group_output_channels) =
             (w_dims[1], m / self.conv_attrs.group.max(1));
-        let symmetric =
-            matches!(self.prepared, Some(Prepared { w: PreparedW::Symmetric { .. }, .. }));
+        let depthwise_shape = group_input_channels == 1 && group_output_channels == 1;
         // The filters reordered for the depthwise convolution: kept by `PrePack`, or reordered at this run when the
         // filters are not constant.
         let reordered: Option<Cow<'_, [u8]>> = match (&self.prepared, w_input) {
             (Some(Prepared { w: PreparedW::Reordered(r), .. }), _) => Some(Cow::Borrowed(r)),
-            (None, Some(w)) if group_input_channels == 1 && group_output_channels == 1 => {
+            (None, Some(w)) if depthwise_shape => {
                 Some(Cow::Owned(reorder_group(&bytes(w)?, m as usize, 1, kernel_size as usize)))
             }
             _ => None,
         };
         // MlasConvDepthwise takes one zero point of the filters.
-        let is_depthwise = params.w_zero_point_is_uniform
-            && (symmetric || reordered.is_some())
-            && group_input_channels == 1
-            && group_output_channels == 1;
-        let symmetric_gemm =
-            matches!(self.prepared, Some(Prepared { w: PreparedW::SymmetricGemm(_), .. }));
-        let path = match (symmetric, is_depthwise) {
-            (true, true) => ConvPath::SymmetricDepthwise,
-            (true, false) => ConvPath::Symmetric,
-            (false, true) => ConvPath::Depthwise,
-            (false, false) if symmetric_gemm => ConvPath::SymmetricGemm,
-            (false, false) => ConvPath::Gemm,
+        let depthwise = params.w_zero_point_is_uniform && depthwise_shape;
+        let route = match (self.prepared.as_ref().map(|p| &p.w), reordered) {
+            (Some(PreparedW::Symmetric { packed, column_sums }), _) => {
+                Route::Symmetric { packed, column_sums, depthwise }
+            }
+            (Some(PreparedW::SymmetricGemm(packs)), _) => Route::SymmetricGemm(packs),
+            (_, Some(filter)) if depthwise => Route::Depthwise(filter),
+            (Some(PreparedW::Gemm(groups)), _) => Route::PackedGemm(groups),
+            (_, reordered) => Route::Gemm(reordered),
         };
+        let path = route.path();
         #[cfg(test)]
         LAST_PATH.with(|p| p.set(Some(path)));
         let x_data = bytes(x)?;
@@ -362,52 +359,66 @@ impl QLinearConv {
             stride_m: self.output_stride(path, images, w_signed, parallel.degree_of_parallelism()),
             parallel,
         };
-        match path {
-            ConvPath::Symmetric | ConvPath::SymmetricDepthwise => {
-                self.run_symmetric(&x_data, y, &params, &geometry, images, (path, split))
+        match route {
+            Route::Symmetric { packed, column_sums, .. } => {
+                let filters = (path, split, (packed, column_sums));
+                self.run_symmetric(&x_data, y, &params, &geometry, images, filters)
             }
-            ConvPath::Depthwise => {
-                let filter =
-                    reordered.ok_or_else(|| invalid("QLinearConv : no reordered filter"))?;
+            Route::Depthwise(filter) => {
                 let filter = (&filter[..], w_signed, split);
                 self.run_depthwise(&x_data, y, &params, &geometry, images, filter)
             }
-            ConvPath::SymmetricGemm => {
-                let Some(Prepared { w: PreparedW::SymmetricGemm(packs), .. }) = &self.prepared
-                else {
-                    return Err(invalid(
-                        "QLinearConv : no filters packed for the symmetric product",
-                    ));
-                };
+            Route::SymmetricGemm(packs) => {
                 let products = (Products::Symmetric(packs), split);
                 self.run_gemm(&x_data, y, &params, &geometry, images, products)
             }
-            ConvPath::Gemm => {
-                let owned_packs;
-                let packs = match (&self.prepared, w_input) {
-                    (Some(Prepared { w: PreparedW::Gemm(groups), .. }), _) => groups,
-                    _ => {
-                        let w_bytes: Cow<'_, [u8]> = match (w_input, &reordered) {
-                            (Some(w), _) => bytes(w)?,
-                            // Filters reordered for a depthwise shape whose zero points differ: back to one
-                            // filter after the other.
-                            (None, Some(r)) => {
-                                Cow::Owned(unreorder_depthwise(r, images.m, images.kernel_size))
-                            }
-                            (None, None) => return Err(KernelError::MissingInput { index: IN_W }),
-                        };
-                        let shape =
-                            GroupShape::of(&w_dims, self.conv_attrs.group).ok_or_else(|| {
-                                invalid("QLinearConv : the filters do not split into the groups")
-                            })?;
-                        owned_packs =
-                            shape.pack(self.kernel, self.act_signed, (&w_bytes, w_signed))?;
-                        &owned_packs
-                    }
-                };
-                let products = (Products::General(packs), split);
+            Route::PackedGemm(groups) => {
+                let products = (Products::General(groups), split);
                 self.run_gemm(&x_data, y, &params, &geometry, images, products)
             }
+            Route::Gemm(reordered) => {
+                let w_bytes: Cow<'_, [u8]> = match (w_input, &reordered) {
+                    (Some(w), _) => bytes(w)?,
+                    // Filters reordered for a depthwise shape whose zero points differ: back to one filter after
+                    // the other.
+                    (None, Some(r)) => {
+                        Cow::Owned(unreorder_depthwise(r, images.m, images.kernel_size))
+                    }
+                    (None, None) => return Err(KernelError::MissingInput { index: IN_W }),
+                };
+                let shape = GroupShape::of(&w_dims, self.conv_attrs.group).ok_or_else(|| {
+                    invalid("QLinearConv : the filters do not split into the groups")
+                })?;
+                let packs = shape.pack(self.kernel, self.act_signed, (&w_bytes, w_signed))?;
+                let products = (Products::General(&packs), split);
+                self.run_gemm(&x_data, y, &params, &geometry, images, products)
+            }
+        }
+    }
+}
+
+/// The routine of a run with the filters it reads: packed by `PrePack`, reordered, or the node's input.
+enum Route<'a> {
+    Symmetric {
+        packed: &'a [i8],
+        column_sums: &'a [i32],
+        depthwise: bool,
+    },
+    Depthwise(Cow<'a, [u8]>),
+    SymmetricGemm(&'a [SymmPackedB]),
+    PackedGemm(&'a [PackedQuantB]),
+    /// The filters packed at this run, from the input or from the filters reordered for a depthwise shape.
+    Gemm(Option<Cow<'a, [u8]>>),
+}
+
+impl Route<'_> {
+    fn path(&self) -> ConvPath {
+        match self {
+            Route::Symmetric { depthwise: true, .. } => ConvPath::SymmetricDepthwise,
+            Route::Symmetric { .. } => ConvPath::Symmetric,
+            Route::Depthwise(_) => ConvPath::Depthwise,
+            Route::SymmetricGemm(_) => ConvPath::SymmetricGemm,
+            Route::PackedGemm(_) | Route::Gemm(_) => ConvPath::Gemm,
         }
     }
 }

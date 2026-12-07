@@ -91,4 +91,5 @@ mod deep_cpu_lstm_op;
 mod gemm_split;
 mod lstm_edges;
 mod lstm_split;
+mod rnn_edges;
 mod rnn_op;
