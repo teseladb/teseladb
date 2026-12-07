@@ -375,11 +375,12 @@ impl OpKernel for Gru {
                 &mut y_h[d * frame..(d + 1) * frame],
             )?;
         }
-        if produce_y && let Some(t) = ctx.output(0, shape_of(&y_dims)?)? {
-            t.as_mut_slice::<f32>()?.copy_from_slice(&y);
+        if produce_y {
+            ctx.required_output(0, shape_of(&y_dims)?)?.as_mut_slice::<f32>()?.copy_from_slice(&y);
         }
-        if produce_y_h && let Some(t) = ctx.output(1, shape_of(&y_h_dims)?)? {
-            t.as_mut_slice::<f32>()?.copy_from_slice(&y_h);
+        if produce_y_h {
+            let y_h_out = ctx.required_output(1, shape_of(&y_h_dims)?)?;
+            y_h_out.as_mut_slice::<f32>()?.copy_from_slice(&y_h);
         }
         Ok(())
     }

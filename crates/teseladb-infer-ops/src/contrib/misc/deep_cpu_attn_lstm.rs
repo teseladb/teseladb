@@ -378,3 +378,8 @@ impl OpKernel for DeepCpuAttnLstmOp {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+#[path = "deep_cpu_attn_lstm_shape_tests.rs"]
+mod shape_tests;

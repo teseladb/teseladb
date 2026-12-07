@@ -11,7 +11,7 @@
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
-use teseladb_infer::tensor::{DataType, TensorShape};
+use teseladb_infer::tensor::{DataType, TensorError, TensorShape};
 
 use super::{Range, T, def_with};
 
@@ -77,8 +77,9 @@ impl OpKernel for Det {
             ));
         }
         let n = dims[rank - 1];
-        let shape =
-            TensorShape::new(&dims[..rank - 2]).map_err(|e| KernelError::Tensor(e.into()))?;
+        let shape = TensorShape::new(&dims[..rank - 2])
+            .map_err(TensorError::from)
+            .map_err(KernelError::Tensor)?;
         let x = x.as_slice::<f32>()?;
         let y = ctx.required_output(0, shape)?.as_mut_slice::<f32>()?;
         let elements = (n * n).max(1);

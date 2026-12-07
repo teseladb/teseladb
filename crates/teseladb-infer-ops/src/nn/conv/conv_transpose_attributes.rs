@@ -290,14 +290,9 @@ impl ConvTransposeAttributes {
                     "Input spatial dimension must be positive. Got: {in_size}"
                 )));
             }
-            if stride <= 0 {
-                return Err(invalid(format!("Stride must be positive. Got: {stride}")));
-            }
+            // The strides and dilations are positive: the attributes refuse any other at the kernel's creation.
             if kernel <= 0 {
                 return Err(invalid(format!("Kernel size must be positive. Got: {kernel}")));
-            }
-            if dilation <= 0 {
-                return Err(invalid(format!("Dilation must be positive. Got: {dilation}")));
             }
             if adj < 0 {
                 return Err(invalid(format!("Output padding must be non-negative. Got: {adj}")));

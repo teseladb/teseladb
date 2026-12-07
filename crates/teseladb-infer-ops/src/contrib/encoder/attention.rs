@@ -10,7 +10,7 @@ use teseladb_infer::exec::{
     KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
     OpKernel,
 };
-use teseladb_infer::tensor::{DataType, Tensor, TensorShape};
+use teseladb_infer::tensor::{DataType, Tensor, TensorError, TensorShape};
 use teseladb_infer_math::gemm::{Gemm, PackedB, PackedGemm, Transpose};
 use teseladb_infer_math::platform::FloatKernel;
 use teseladb_names::ONNX_DOMAIN_CONTRIB;
@@ -89,6 +89,10 @@ impl Attention {
         let cost = TensorOpCost::cycles(s as f64 * params.head_size as f64 * d_in as f64);
         let ranges = blocks(units, &cost, degree_of_parallelism(ctx.parallel()));
         let project = |i: usize, dest: &mut [f32]| -> Result<(), KernelError> {
+            // An empty sequence or a head of size zero has nothing to project.
+            if dest.is_empty() {
+                return Ok(());
+            }
             let qkv_index = i % 3;
             let (batch_index, head_index) = ((i / 3) / n, (i / 3) % n);
             let head_size = head_sizes[qkv_index];
@@ -131,13 +135,18 @@ impl Attention {
             vec![0.0f32; b * n * s * head_sizes[1]],
             vec![0.0f32; b * n * s * head_sizes[2]],
         ];
-        if s > 0 {
-            // Unit `i` writes its head of Q, K or V in place, as the original's projections write theirs.
+        {
+            // Unit `i` writes its head of Q, K or V in place, as the original's projections write theirs; a head of an
+            // empty sequence or of size zero is an empty slice.
             let [q, k, v] = &mut buffers;
-            let mut heads =
-                [q.chunks_mut(unit_len(0)), k.chunks_mut(unit_len(1)), v.chunks_mut(unit_len(2))];
-            let mut dests: Vec<&mut [f32]> =
-                (0..units).filter_map(|i| heads[i % 3].next()).collect();
+            let mut rest: [&mut [f32]; 3] = [q, k, v];
+            let mut dests: Vec<&mut [f32]> = (0..units)
+                .map(|i| {
+                    let (head, tail) = std::mem::take(&mut rest[i % 3]).split_at_mut(unit_len(i));
+                    rest[i % 3] = tail;
+                    head
+                })
+                .collect();
             let tasks: Vec<_> = ranges
                 .into_iter()
                 .rev()
@@ -199,8 +208,9 @@ impl OpKernel for Attention {
         attend(&self.base, self.kernel, ctx, &params, &projections, &states)
     }
 
+    /// The weights are of `T`, float, the one type the kernel is registered for.
     fn pre_pack(&mut self, input: usize, weights: &Tensor<'_>) -> Result<bool, KernelError> {
-        if input != WEIGHTS || weights.dtype() != DataType::F32 || weights.shape().rank() != 2 {
+        if input != WEIGHTS || weights.shape().rank() != 2 {
             return Ok(false);
         }
         let dims = weights.shape().dims();
@@ -224,9 +234,6 @@ impl OpKernel for Attention {
         }
         let col_size = dims[1];
         let data = weights.as_slice::<f32>()?;
-        if data.len() < input_hidden_size * col_size {
-            return Ok(false);
-        }
         let mut packed: [Vec<PackedB>; 3] = Default::default();
         let mut start = 0;
         for (qkv_index, heads) in packed.iter_mut().enumerate() {
@@ -264,7 +271,7 @@ impl OpKernel for Attention {
 
     /// The panels of each head have one layout with every kernel.
     fn pre_pack_bound(&self, input: usize, weights: &Tensor<'_>) -> Option<usize> {
-        if input != WEIGHTS || weights.dtype() != DataType::F32 || weights.shape().rank() != 2 {
+        if input != WEIGHTS || weights.shape().rank() != 2 {
             return None;
         }
         let dims = weights.shape().dims();
@@ -368,13 +375,14 @@ pub(crate) fn attend(
     };
     apply_attention(base, kernel, ctx.parallel(), &inputs, outputs)?;
     let output_shape = TensorShape::new(&[b, s, params.v_hidden_size])
-        .map_err(|e| KernelError::Tensor(e.into()))?;
+        .map_err(TensorError::from)
+        .map_err(KernelError::Tensor)?;
     ctx.required_output(0, output_shape)?.as_mut_slice::<f32>()?.copy_from_slice(&output);
     if wants_present {
-        let shape = TensorShape::new(&present_dims).map_err(|e| KernelError::Tensor(e.into()))?;
-        if let Some(out) = ctx.output(PRESENT, shape)? {
-            out.as_mut_slice::<f32>()?.copy_from_slice(&present);
-        }
+        let shape = TensorShape::new(&present_dims)
+            .map_err(TensorError::from)
+            .map_err(KernelError::Tensor)?;
+        ctx.required_output(PRESENT, shape)?.as_mut_slice::<f32>()?.copy_from_slice(&present);
     }
     Ok(())
 }

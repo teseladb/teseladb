@@ -5,7 +5,7 @@
 //! is a vector: a row on the left, a column on the right, and its dimension leaves the output.
 
 use teseladb_infer::exec::KernelError;
-use teseladb_infer::tensor::TensorShape;
+use teseladb_infer::tensor::{TensorError, TensorShape};
 
 /// The shapes and offsets of one product.
 #[derive(Clone, Debug, Default)]
@@ -241,7 +241,7 @@ impl MatMulComputeHelper {
     ///
     /// [`KernelError::Tensor`] for a rank over the executor's limit.
     pub(crate) fn output_shape(&self) -> Result<TensorShape, KernelError> {
-        TensorShape::new(&self.output_dims).map_err(|e| KernelError::Tensor(e.into()))
+        TensorShape::new(&self.output_dims).map_err(TensorError::from).map_err(KernelError::Tensor)
     }
 
     pub(crate) fn m(&self) -> usize {

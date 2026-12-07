@@ -165,13 +165,10 @@ impl Split {
             sizes = vec![dim / count; outputs];
         }
         // The original's walk of 1.31.1: each size is checked against what is left of the axis, so no sum overflows.
+        // No size is negative: the attribute and the input are refused with one, and the sizes of `num_outputs` are
+        // quotients and remainders of the axis.
         let mut remaining = dim;
         for &s in &sizes {
-            if s < 0 {
-                return Err(KernelError::Invalid(
-                    "Invalid negative value in 'split'. All split sizes must be >= 0.".into(),
-                ));
-            }
             if s > remaining {
                 return Err(KernelError::Invalid(format!(
                     "Invalid value in 'split'. Split size {s} exceeds the remaining size of the selected axis, \

@@ -7,7 +7,7 @@
 //! `transB`).
 
 use teseladb_infer::exec::{KernelContext, KernelError, KernelInfo, OpKernel};
-use teseladb_infer::tensor::{DataType, Tensor, TensorShape};
+use teseladb_infer::tensor::{DataType, Tensor, TensorError, TensorShape};
 use teseladb_infer_math::platform::FloatKernel;
 use teseladb_infer_math::qgemm::{OutputScale, scale_bias_output};
 use teseladb_infer_math::quant::{Requant, RequantScale, Window, requantize_output};
@@ -169,7 +169,8 @@ impl OpKernel for QGemm {
                 *s = s.wrapping_add(*b);
             }
         }
-        let shape = TensorShape::new(&[m, n]).map_err(|e| KernelError::Tensor(e.into()))?;
+        let shape =
+            TensorShape::new(&[m, n]).map_err(TensorError::from).map_err(KernelError::Tensor)?;
         let y = ctx.required_output(0, shape)?;
         if m == 0 || n == 0 {
             return Ok(());

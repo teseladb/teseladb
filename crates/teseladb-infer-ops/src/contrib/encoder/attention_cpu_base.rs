@@ -166,7 +166,8 @@ pub(super) fn head_rows(
 
 /// `rows` of `width` elements into the rows of `view`.
 pub(super) fn copy_rows(rows: &[f32], width: usize, view: &mut StridedMut<'_, f32>) {
-    for (j, row) in rows.chunks(width).enumerate() {
+    // Rows of no elements leave `rows` empty and the view with nothing to write.
+    for (j, row) in rows.chunks(width.max(1)).enumerate() {
         view.row_mut(j).copy_from_slice(row);
     }
 }
@@ -355,7 +356,8 @@ fn concat_state(
     present_chunk: usize,
 ) {
     let new_chunk = present_chunk - past_chunk;
-    for (i, out) in present.chunks_mut(present_chunk).enumerate() {
+    // Heads of size zero have chunks of no values and an empty present, with no chunks to fill.
+    for (i, out) in present.chunks_mut(present_chunk.max(1)).enumerate() {
         if let Some(past) = past {
             out[..past_chunk].copy_from_slice(&past[i * past_chunk..(i + 1) * past_chunk]);
         }
@@ -664,6 +666,9 @@ fn attention_probs_with_beams(
     for_each_chunk_split(parallel, (probs, None), t, &cost, &|i, row, _| {
         let (batch_index, head_index) = (i / n, i % n);
         let beam_batch_index = batch_index / a.beam_width;
+        // The bias is read by sequence (`beam_batch_index`), not by row, as the original's
+        // `attn_bias_base_offset` (`bert/attention_cpu_base.h:628-632`): a bias of one row per sequence and beam
+        // `(B·W, N, 1, T)` is read at row `r / W` here and at row `r` by the plain attention.
         let bias_base = ((if a.broadcast_attn_bias_dim_0 { 0 } else { beam_batch_index * n })
             + (if a.broadcast_attn_bias_dim_1 { 0 } else { head_index }))
             * t;

@@ -11,7 +11,13 @@ pub(crate) mod rotary_embedding_int32_utils;
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod attention_helper_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod attention_reference_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod rotary_embedding_check_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod rotary_embedding_reference_tests;

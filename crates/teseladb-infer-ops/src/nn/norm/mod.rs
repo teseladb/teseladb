@@ -174,4 +174,13 @@ pub(crate) fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegist
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod batch_norm_edges_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod layer_norm_broadcast_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod mean_variance_normalization_paths_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

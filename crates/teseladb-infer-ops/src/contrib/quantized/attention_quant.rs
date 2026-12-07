@@ -17,7 +17,7 @@ use teseladb_infer_math::qgemm::{
 use super::common::{first, invalid, is_scalar_or_1_element_vector};
 use crate::contrib::encoder::attention::{Projections, States, attend};
 use crate::contrib::encoder::attention_base::{AttentionBase, Parameters};
-use crate::contrib::encoder::attention_cpu_base::for_each_chunk;
+use crate::contrib::encoder::attention_cpu_base::{for_each_chunk, math_error};
 use crate::quantization::common::bytes;
 
 const IN_INPUT: usize = 0;
@@ -136,7 +136,7 @@ impl QAttention {
                     zero_point_b,
                 }
                 .run(self.quant_kernel, &mut sums, head_size)
-                .map_err(|e| invalid(e.to_string()))?;
+                .map_err(math_error)?;
                 let scale = if quant.scale_per_column {
                     OutputScale::Column(&quant.scales[weights_offset..])
                 } else {
@@ -152,7 +152,7 @@ impl QAttention {
                     dest,
                     head_size,
                 )
-                .map_err(|e| invalid(e.to_string()))
+                .map_err(math_error)
             })?;
         }
         let [q, k, v] = buffers;
@@ -180,7 +180,7 @@ impl OpKernel for QAttention {
             .map(|i| {
                 let b = QuantOperand { data: &data[i * head_size..], ld: hidden_size_x3, signed };
                 PackedQuantB::new(self.quant_kernel, false, head_size, input_hidden_size, b)
-                    .map_err(|e| invalid(e.to_string()))
+                    .map_err(math_error)
             })
             .collect::<Result<Vec<_>, _>>()?;
         self.packed = Some(PackedWeights { heads, shape: *weights.shape() });

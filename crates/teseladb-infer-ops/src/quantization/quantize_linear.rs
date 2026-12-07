@@ -13,7 +13,7 @@
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
-use teseladb_infer::tensor::{DataType, Element, ShapeError, Tensor, TensorShape};
+use teseladb_infer::tensor::{DataType, Element, ShapeError, Tensor, TensorError, TensorShape};
 use teseladb_infer_math::platform::FloatKernel;
 use teseladb_infer_math::quant::{QuantError, QuantInt};
 
@@ -62,7 +62,8 @@ fn prepare_for_qdq(
     axis: i64,
     quant_block_size: i64,
 ) -> Result<Layout, KernelError> {
-    let size = |r: Result<usize, ShapeError>| r.map_err(|e| KernelError::Tensor(e.into()));
+    let size =
+        |r: Result<usize, ShapeError>| r.map_err(TensorError::from).map_err(KernelError::Tensor);
     if is_scalar_or_1_element_vector(scale) {
         enforce(
             zero_point.is_none_or(is_scalar_or_1_element_vector),
@@ -232,10 +233,8 @@ impl DequantizeLinear {
 }
 
 impl OpKernel for DequantizeLinear {
+    /// The scale is float: the schema's `tensor(float)` before opset 19 and the registered `T2` after.
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
-        if ctx.input_type(1) != Some(DataType::F32) {
-            return Err(invalid("DequantizeLinear only outputs FLOAT16, FLOAT or BFLOAT16."));
-        }
         match ctx.input_type(0) {
             Some(DataType::U8) => self.run::<u8>(ctx),
             Some(DataType::I8) => self.run::<i8>(ctx),
@@ -320,10 +319,8 @@ impl QuantizeLinear {
 }
 
 impl OpKernel for QuantizeLinear {
+    /// The input is float, the one type registered for `T1`.
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
-        if ctx.input_type(0) != Some(DataType::F32) {
-            return Err(invalid("Unsupported input type."));
-        }
         match ctx.output_type(0) {
             Some(DataType::U8) => self.run::<u8>(ctx),
             Some(DataType::I8) => self.run::<i8>(ctx),

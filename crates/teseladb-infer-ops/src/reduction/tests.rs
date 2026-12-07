@@ -207,6 +207,7 @@ fn arg_max_and_arg_min_fail_with_an_axis_outside_the_rank() {
     }
 }
 
+mod aggregators;
 mod cumprod;
 mod cumsum;
 mod reduction;

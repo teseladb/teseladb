@@ -14,7 +14,7 @@
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
-use teseladb_infer::tensor::{DataType, Element, Tensor, TensorShape};
+use teseladb_infer::tensor::{DataType, Element, Tensor, TensorError, TensorShape};
 use teseladb_infer_math::gemm::{
     Gemm as Product, PackedB, PackedGemm, Transpose, gemm_batch, packed_gemm_batch,
 };
@@ -120,22 +120,9 @@ pub(crate) struct Gemm {
     activation: Option<Activation>,
 }
 
-/// The element types of Gemm with the activation of each.
-trait Activated: Sized {
-    fn activate(activation: Activation, kernel: FloatKernel, y: &mut [Self]);
-}
-
-impl Activated for f32 {
-    fn activate(activation: Activation, kernel: FloatKernel, y: &mut [f32]) {
-        activation.apply_in_place(kernel, y);
-    }
-}
-
-impl Activated for f64 {
-    fn activate(activation: Activation, _kernel: FloatKernel, y: &mut [f64]) {
-        activation.apply_in_place_f64(y);
-    }
-}
+/// What a run does to Y after the product: the activation of FusedGemm, which registers float only, so double runs
+/// none.
+type Finish<'a, F> = &'a dyn Fn(&mut [F]);
 
 fn transpose(t: bool) -> Transpose {
     if t { Transpose::Yes } else { Transpose::No }
@@ -164,7 +151,8 @@ impl Gemm {
         let c_shape = c.map_or(&scalar, |c| c.shape());
         let helper = GemmHelper::new(a.shape(), self.trans_a, b_shape, self.trans_b, c_shape)?;
         let (m, n, k) = (helper.m, helper.n, helper.k);
-        let shape = TensorShape::new(&[m, n]).map_err(|e| KernelError::Tensor(e.into()))?;
+        let shape =
+            TensorShape::new(&[m, n]).map_err(TensorError::from).map_err(KernelError::Tensor)?;
         let y = ctx.required_output(0, shape)?.as_mut_slice::<F>()?;
         if m == 0 || n == 0 {
             return Ok((None, y));
@@ -184,15 +172,20 @@ impl Gemm {
     }
 
     /// The original's `ComputeActivation` on Y.
-    fn activate<F: Activated>(&self, y: &mut [F]) {
+    fn activate(&self, y: &mut [f32]) {
         if let Some(activation) = self.activation {
-            F::activate(activation, self.kernel, y);
+            activation.apply_in_place(self.kernel, y);
         }
     }
 
-    fn run<F>(&self, ctx: &mut KernelContext<'_>, alpha: F, beta: F) -> Result<(), KernelError>
+    fn run<F>(
+        &self,
+        ctx: &mut KernelContext<'_>,
+        (alpha, beta): (F, F),
+        finish: Finish<'_, F>,
+    ) -> Result<(), KernelError>
     where
-        F: teseladb_infer_math::gemm::Element + Element + Activated + Send + Sync,
+        F: teseladb_infer_math::gemm::Element + Element + Send + Sync,
     {
         let a = ctx.required_input(0)?;
         let b = ctx.required_input(1)?;
@@ -200,7 +193,7 @@ impl Gemm {
         let parallel = ctx.parallel();
         let (p, y) = self.prepare::<F>(ctx, b.shape(), beta)?;
         let Some(p) = p else {
-            self.activate(y);
+            finish(y);
             return Ok(());
         };
         let (a, b) = (a.as_slice::<F>()?, b.as_slice::<F>()?);
@@ -220,7 +213,7 @@ impl Gemm {
             beta,
         };
         gemm_batch(parallel, self.kernel, &[gemm], vec![&mut *y], p.n).map_err(gemm_error)?;
-        self.activate(y);
+        finish(y);
         Ok(())
     }
 
@@ -260,8 +253,13 @@ impl OpKernel for Gemm {
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
         match (ctx.required_input(0)?.dtype(), &self.packed) {
             (DataType::F32, Some(packed)) => self.run_packed(ctx, packed),
-            (DataType::F32, None) => self.run::<f32>(ctx, self.alpha, self.beta),
-            (DataType::F64, _) => self.run::<f64>(ctx, f64::from(self.alpha), f64::from(self.beta)),
+            (DataType::F32, None) => {
+                self.run::<f32>(ctx, (self.alpha, self.beta), &|y| self.activate(y))
+            }
+            (DataType::F64, _) => {
+                let scalars = (f64::from(self.alpha), f64::from(self.beta));
+                self.run::<f64>(ctx, scalars, &|_| {})
+            }
             (other, _) => Err(KernelError::Invalid(format!("Gemm: type {other} is not supported"))),
         }
     }

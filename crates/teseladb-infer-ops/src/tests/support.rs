@@ -584,6 +584,14 @@ impl OpTester {
     /// Builds the node's kernel with the graph's constants without running it: the reason the creation refuses it,
     /// as the original's session fails to create a kernel whose constructor throws.
     pub(crate) fn create_kernel(&self) -> Result<(), String> {
+        self.math_kernels().map(|_| ())
+    }
+
+    /// Builds the node's kernel as [`OpTester::create_kernel`] does and gives the names of the float and quantized
+    /// math kernels it computes with.
+    pub(crate) fn math_kernels(
+        &self,
+    ) -> Result<(Option<&'static str>, Option<&'static str>), String> {
         let graph = self.graph();
         let node = &graph.nodes[0];
         let kernel = match self.registry {
@@ -597,7 +605,7 @@ impl OpTester {
                 crate::cpu::detected_cpu(),
                 &self.constants(&graph),
             )
-            .map(|_| ())
+            .map(|kernel| kernel.math_kernels())
             .map_err(|e| e.to_string())
     }
 

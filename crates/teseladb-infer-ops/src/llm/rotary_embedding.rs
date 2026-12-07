@@ -159,11 +159,12 @@ fn check_caches_with_positions(
     Ok(max_sequence_length)
 }
 
-/// The batch, sequence, hidden size, head size and heads of the input, and whether it is 4D.
+/// The batch, sequence, head size and heads of the input, and whether it is 4D; the hidden size of a 4D input, its
+/// heads times its head size, must fit in an `int`.
 fn input_layout(
     dims: &[usize],
     num_heads: usize,
-) -> Result<(usize, usize, usize, usize, usize, bool), KernelError> {
+) -> Result<(usize, usize, usize, usize, bool), KernelError> {
     if dims.len() != 3 && dims.len() != 4 {
         return Err(invalid(format!(
             "Input 'x' is expected to have 3 or 4 dimensions, got {}",
@@ -175,8 +176,8 @@ fn input_layout(
         let sequence_length = narrow(dims[2], "sequence_length")?;
         let num_heads = narrow(dims[1], "num_heads")?;
         let head_size = narrow(dims[3], "head_size")?;
-        let hidden_size = mul_int32(num_heads, head_size, "hidden_size")?;
-        return Ok((batch_size, sequence_length, hidden_size, head_size, num_heads, true));
+        mul_int32(num_heads, head_size, "hidden_size")?;
+        return Ok((batch_size, sequence_length, head_size, num_heads, true));
     }
     let sequence_length = narrow(dims[1], "sequence_length")?;
     let hidden_size = narrow(dims[2], "hidden_size")?;
@@ -188,13 +189,9 @@ fn input_layout(
             "RotaryEmbedding: hidden_size={hidden_size} must be divisible by num_heads={num_heads} for rank-3 input"
         )));
     }
-    let head_size = hidden_size / num_heads;
-    if batch_size > 0 && sequence_length > 0 && hidden_size > 0 && head_size == 0 {
-        return Err(invalid(
-            "RotaryEmbedding: head_size must be greater than 0 for non-empty rank-3 input",
-        ));
-    }
-    Ok((batch_size, sequence_length, hidden_size, head_size, num_heads, false))
+    // The original's refusal of an empty head in a non-empty rank-3 input cannot happen: the hidden size is a
+    // multiple of the heads, so the head is empty only when the hidden size is.
+    Ok((batch_size, sequence_length, hidden_size / num_heads, num_heads, false))
 }
 
 /// The original's `rotary_embedding_helper::CheckInputs`.
@@ -206,7 +203,7 @@ pub(crate) fn check_inputs(
     num_heads: usize,
     rotary_embedding_dim: usize,
 ) -> Result<RotaryParameters, KernelError> {
-    let (batch_size, sequence_length, hidden_size, head_size, mut num_heads, transposed) =
+    let (batch_size, sequence_length, head_size, num_heads, transposed) =
         input_layout(input, num_heads)?;
     let sizes = (batch_size, sequence_length, head_size, rotary_embedding_dim);
     let (max_sequence_length, position_ids_format) = match position_ids {
@@ -221,23 +218,10 @@ pub(crate) fn check_inputs(
             "Updating cos_cache and sin_cache in RotaryEmbedding is not currently supported",
         ));
     }
-    if num_heads == 0 {
-        if head_size == 0 {
-            if batch_size != 0 && sequence_length != 0 && hidden_size != 0 {
-                return Err(invalid(
-                    "RotaryEmbedding: head_size must be greater than 0 when inferring num_heads",
-                ));
-            }
-        } else {
-            if !hidden_size.is_multiple_of(head_size) {
-                return Err(invalid(format!(
-                    "RotaryEmbedding: hidden_size={hidden_size} must be divisible by inferred head_size={head_size} \
-                     when inferring num_heads"
-                )));
-            }
-            num_heads = hidden_size / head_size;
-        }
-    }
+    // The original infers the heads when it has none, from the hidden size over the head size. Here the heads come
+    // from the attribute (positive for a rank-3 input) or from a rank-4 input itself, whose hidden size is its heads
+    // times its head size: without heads the hidden size is 0 and the inference gives 0 heads again, with none of its
+    // refusals reachable.
     let (head_stride, seq_stride, batch_stride) = if transposed {
         let seq_stride = head_size;
         let head_stride = mul_int32(sequence_length, seq_stride, "head_stride")?;

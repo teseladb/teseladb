@@ -143,6 +143,19 @@ fn expand_refuses_shapes_that_do_not_broadcast() {
     test.add_output::<f32>(&[3], &[0.0; 3]).run_expect_failure("invalid expand shape");
 }
 
+/// A shape shorter than the input keeps the input's leading dimensions; a dimension of 0 gives an empty output; a
+/// negative dimension is refused by the kernel (026 T374).
+#[test]
+fn expand_to_a_shorter_shape_an_empty_one_and_a_negative_one() {
+    expand_at::<i32>(13, &[2, 1], &[1, 2], &[3], &[2, 3], &[1, 1, 1, 2, 2, 2]);
+    expand_at::<i32>(13, &[2, 1], &[1, 2], &[0], &[2, 0], &[]);
+    let mut test = OpTester::with_opset("Expand", 13);
+    test.add_input::<f32>(&[2], &[1.0, 2.0]).add_input::<i64>(&[1], &[-2]);
+    test.add_output::<f32>(&[2], &[0.0; 2]);
+    let err = test.outputs().expect_err("negative");
+    assert!(err.contains("invalid expand shape"), "{err}");
+}
+
 // Every kernel of the operator in import/runtime-ops.tsv (one per type, 8 to 12 and from 13) at its first and last
 // opset, for each element type of contracts/graph-runtime.md.
 

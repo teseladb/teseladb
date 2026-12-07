@@ -120,9 +120,10 @@ fn as_matrices(dims: &[usize], perm: &[usize]) -> Option<(usize, usize, usize)> 
     let lead = perm.iter().zip(0..).take_while(|(p, i)| *p == i).count();
     let rest = &perm[lead..];
     let split = rest.first().copied()?;
-    // The output runs over the input's axes split..rank, then lead..split.
+    // The output runs over the input's axes split..rank, then lead..split. `split` is not `lead`: the leading axes
+    // that stay end at the first that moves.
     let expected: Vec<usize> = (split..rank).chain(lead..split).collect();
-    if rest != expected.as_slice() || split == lead {
+    if rest != expected.as_slice() {
         return None;
     }
     let batch = dims[..lead].iter().product();

@@ -18,10 +18,6 @@ use super::einsum_auxiliary_ops::{
     Operand, Value, is_transpose_required, mat_mul, reduce_sum, transpose,
 };
 
-fn internal(message: impl Into<String>) -> KernelError {
-    KernelError::Invalid(message.into())
-}
-
 /// The original's `IsTransposeReshapeForEinsum`: when the dimensions above 1 keep their relative order under
 /// `perm`, the transpose is a reshape and these are its dimensions.
 fn is_transpose_reshape_for_einsum(perm: &[usize], input_dims: &[usize]) -> Option<Vec<usize>> {
@@ -67,55 +63,45 @@ fn permute<V: Value>(
 }
 
 impl<V: Value> EinsumTypedComputeProcessor<'_, '_, V> {
-    /// The original's `FinalizeOutput`: `candidate`, whose axes hold the labels `ordered_subscript_indices`, as the
-    /// elements of the output.
+    /// The original's `FinalizeOutput`: the elements of a candidate whose axes hold the labels
+    /// `ordered_subscript_indices`, as the elements of the output.
+    ///
+    /// The original first checks the candidate's rank against the labels, its size against the output's and that every
+    /// label not in the output has a dimension of 1. None of the three can fail here: every operand has one axis per
+    /// label (the preprocessor homogenizes the inputs, the sums keep their axes as 1 and the pairs give one axis per
+    /// label); a label not in the output was summed away in the first input or in a pair, so it is 1; and a label of
+    /// the output has, in every operand, its checked dimension or 1, and the checked one in the candidate when any
+    /// input has it. So the candidate's dimensions are those of the output's labels, which this takes from the
+    /// preprocessor, and its elements are the only part read.
     fn finalize_output(
         &self,
-        candidate: &Operand<'_, V>,
+        candidate: &[V],
         ordered_subscript_indices: &[usize],
     ) -> Result<Vec<V>, KernelError> {
-        if candidate.dims.len() != ordered_subscript_indices.len() {
-            return Err(internal(
-                "Einsum op: The candidate output's rank has to be the same number of elements as the ordered \
-                 subscript indices in the candidate output",
-            ));
-        }
         let to_output = &self.preprocessor.subscript_indices_to_output_indices;
         let output_dims = &self.preprocessor.output_dims;
-        if candidate.dims.iter().product::<usize>() != output_dims.iter().product::<usize>() {
-            return Err(internal(
-                "Einsum op: The candidate output cannot be reshaped into the op's output",
-            ));
-        }
         let mut output_permutation = vec![0usize; output_dims.len()];
-        let mut without_reduced = Vec::with_capacity(candidate.dims.len());
-        let mut output_iter = 0;
-        for (iter, &index) in ordered_subscript_indices.iter().enumerate() {
-            match to_output[index] {
-                Some(output_index) => {
-                    output_permutation[output_index] = output_iter;
-                    output_iter += 1;
-                    without_reduced.push(candidate.dims[iter]);
-                }
-                None if candidate.dims[iter] != 1 => {
-                    return Err(internal(format!(
-                        "Not all dimensions to be reduced have been reduced in the candidate output. Candidate \
-                         output dims: {:?}",
-                        candidate.dims
-                    )));
-                }
-                None => {}
+        let mut without_reduced = Vec::with_capacity(output_dims.len());
+        for &index in ordered_subscript_indices {
+            if let Some(output_index) = to_output[index] {
+                output_permutation[output_index] = without_reduced.len();
+                without_reduced.push(output_dims[output_index]);
             }
         }
         if is_transpose_required(without_reduced.len(), &output_permutation)? {
-            let transposed = transpose(&candidate.data, &without_reduced, &output_permutation)?;
+            let transposed = transpose(candidate, &without_reduced, &output_permutation)?;
             return Ok(transposed.data.into_owned());
         }
-        Ok(candidate.data.to_vec())
+        Ok(candidate.to_vec())
     }
 
     /// The original's `PairwiseOperandProcess`: the product of `left` and `right`, summed along `reduce_dims`; for the
     /// final pair, the elements of the output.
+    ///
+    /// The original checks that the two operands have the same rank and, along a label both have above 1, the same
+    /// dimension. Neither can fail here: both have one axis per label (see `finalize_output`), and a dimension above 1
+    /// is the label's checked one in every operand, as the preprocessor refuses inputs that disagree on it. So the
+    /// labels run over the preprocessor's count and the sizes of the product take the checked dimensions.
     fn pairwise_operand_process(
         &self,
         left: &Operand<'_, V>,
@@ -124,29 +110,18 @@ impl<V: Value> EinsumTypedComputeProcessor<'_, '_, V> {
         is_final_pair: bool,
     ) -> Result<Operand<'static, V>, KernelError> {
         let (left_dims, right_dims) = (&left.dims, &right.dims);
-        if left_dims.len() != right_dims.len() {
-            return Err(internal(format!(
-                "Ranks of pair-wise operands must be equal. Left shape: {left_dims:?} Right shape: {right_dims:?}"
-            )));
-        }
+        let label_dims = &self.preprocessor.label_dims;
         let mut current_left: Option<Operand<'static, V>> = None;
         let mut current_right: Option<Operand<'static, V>> = None;
         let (mut lro, mut lo, mut ro) = (Vec::new(), Vec::new(), Vec::new());
         let (mut lro_size, mut lo_size, mut ro_size, mut reduced_size) = (1, 1, 1, 1);
         let mut reduce_dims_iter = 0;
-        for i in 0..left_dims.len() {
-            let (left_dim, right_dim) = (left_dims[i], right_dims[i]);
-            let (has_left_dim, has_right_dim) = (left_dim > 1, right_dim > 1);
+        for (i, &label_dim) in label_dims.iter().enumerate() {
+            let (has_left_dim, has_right_dim) = (left_dims[i] > 1, right_dims[i] > 1);
             if reduce_dims_iter < reduce_dims.len() && reduce_dims[reduce_dims_iter] == i {
                 reduce_dims_iter += 1;
                 if has_left_dim && has_right_dim {
-                    if left_dim != right_dim {
-                        return Err(internal(
-                            "Einsum op: Input dimensions must be equal along an axis to be reduced across all \
-                             inputs",
-                        ));
-                    }
-                    reduced_size *= left_dim;
+                    reduced_size *= label_dim;
                 } else if has_left_dim {
                     let source: &Operand<'_, V> = current_left.as_ref().unwrap_or(left);
                     current_left = Some(reduce_sum(&source.data, &source.dims, &[i]));
@@ -155,17 +130,15 @@ impl<V: Value> EinsumTypedComputeProcessor<'_, '_, V> {
                     current_right = Some(reduce_sum(&source.data, &source.dims, &[i]));
                 }
             } else if has_left_dim && has_right_dim {
-                if left_dim != right_dim {
-                    return Err(internal("Einsum op: Input shapes do not align"));
-                }
                 lro.push(i);
-                lro_size *= left_dim;
+                lro_size *= label_dim;
             } else if has_left_dim {
                 lo.push(i);
-                lo_size *= left_dim;
+                lo_size *= label_dim;
             } else {
+                // The right operand's dimension: the label's, or 1 when neither operand has it.
                 ro.push(i);
-                ro_size *= right_dim;
+                ro_size *= right_dims[i];
             }
         }
 
@@ -197,7 +170,7 @@ impl<V: Value> EinsumTypedComputeProcessor<'_, '_, V> {
         if is_final_pair {
             let current_subscript_order: Vec<usize> =
                 lro.iter().chain(&lo).chain(reduce_dims).chain(&ro).copied().collect();
-            let elements = self.finalize_output(&output, &current_subscript_order)?;
+            let elements = self.finalize_output(&output.data, &current_subscript_order)?;
             return Ok(Operand::owned(elements, self.preprocessor.output_dims.clone()));
         }
         // Back to the order of the labels the inputs follow, for the next pair.
@@ -221,7 +194,7 @@ impl<V: Value> EinsumTypedComputeProcessor<'_, '_, V> {
     ///
     /// # Errors
     ///
-    /// [`KernelError`] when the operands do not align or a product refuses them.
+    /// [`KernelError`] when a transpose or a product refuses its operands.
     pub(super) fn run(&self) -> Result<Vec<V>, KernelError> {
         let pre = self.preprocessor;
         if pre.has_empty_input {
@@ -239,23 +212,22 @@ impl<V: Value> EinsumTypedComputeProcessor<'_, '_, V> {
         if inputs.len() == 1 {
             let candidate: &Operand<'_, V> = result.as_ref().unwrap_or(&inputs[0]);
             let all_dims: Vec<usize> = (0..num_subscript_labels).collect();
-            return self.finalize_output(candidate, &all_dims);
+            return self.finalize_output(&candidate.data, &all_dims);
         }
 
-        for input in 1..inputs.len() {
-            let reduced_dims: Vec<usize> =
-                (0..num_subscript_labels).filter(|&dim| last_input[dim] == Some(input)).collect();
-            let is_final_pair = input == inputs.len() - 1;
+        // Two inputs or more: each pair before the last gives the left operand of the next, the last the output.
+        let reduced_in = |input: usize| -> Vec<usize> {
+            (0..num_subscript_labels).filter(|&dim| last_input[dim] == Some(input)).collect()
+        };
+        let last = inputs.len() - 1;
+        for input in 1..last {
             let left: &Operand<'_, V> = result.as_ref().unwrap_or(&inputs[0]);
-            result = Some(self.pairwise_operand_process(
-                left,
-                &inputs[input],
-                &reduced_dims,
-                is_final_pair,
-            )?);
+            let pair =
+                self.pairwise_operand_process(left, &inputs[input], &reduced_in(input), false)?;
+            result = Some(pair);
         }
-        result
-            .map(|r| r.data.into_owned())
-            .ok_or_else(|| internal("Einsum op: no pair of operands was processed"))
+        let left: &Operand<'_, V> = result.as_ref().unwrap_or(&inputs[0]);
+        let output = self.pairwise_operand_process(left, &inputs[last], &reduced_in(last), true)?;
+        Ok(output.data.into_owned())
     }
 }

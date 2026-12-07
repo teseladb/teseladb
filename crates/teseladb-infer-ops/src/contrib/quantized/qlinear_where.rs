@@ -10,7 +10,7 @@
 use std::marker::PhantomData;
 
 use teseladb_infer::exec::{KernelContext, KernelError, KernelInfo, OpKernel};
-use teseladb_infer::tensor::{Tensor, TensorShape};
+use teseladb_infer::tensor::{Tensor, TensorError, TensorShape};
 use teseladb_infer_math::platform::FloatKernel;
 
 use super::common::{Q8, has_same_scale, has_same_zero_point, invalid};
@@ -142,7 +142,10 @@ impl<T: Q8> OpKernel for QLinearWhere<T> {
         let (x, y) = (bytes(x)?, bytes(y)?);
         let parallel = ctx.parallel();
         let mut z_bytes =
-            vec![0u8; layout.shape().size().map_err(|e| KernelError::Tensor(e.into()))?];
+            vec![
+                0u8;
+                layout.shape().size().map_err(TensorError::from).map_err(KernelError::Tensor)?
+            ];
         let pick =
             |o: &[usize]| if condition[o[0]] { x_map.apply(x[o[1]]) } else { y_map.apply(y[o[2]]) };
         // The original's variadic broadcast of Where walks on the calling thread.

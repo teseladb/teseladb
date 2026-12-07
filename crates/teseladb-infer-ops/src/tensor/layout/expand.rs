@@ -60,17 +60,14 @@ struct Groups {
     expand: Vec<usize>,
 }
 
-/// The groups of `dims` expanded to `out`, or `None` when the output is empty.
-fn groups(dims: &[usize], out: &[usize]) -> Option<Groups> {
+/// The groups of `dims` expanded to `out`, an output that is not empty: no dimension of either is 0.
+fn groups(dims: &[usize], out: &[usize]) -> Groups {
     let (mut input, mut output, mut expand) = (Vec::new(), Vec::new(), Vec::new());
     let (mut input_count, mut output_count, mut last_dim_size) = (1usize, 1usize, 1usize);
     for k in (0..out.len()).rev() {
         let input_dim = (k + dims.len()).checked_sub(out.len()).map_or(1, |d| dims[d]);
         input_count *= input_dim;
         output_count *= out[k];
-        if input_count == 0 || output_count == 0 {
-            return None;
-        }
         if (input_dim == 1 && out[k] > 1) || k == 0 {
             let repeat = output_count / input_count / last_dim_size;
             input.push(input_count);
@@ -82,7 +79,7 @@ fn groups(dims: &[usize], out: &[usize]) -> Option<Groups> {
     input.reverse();
     output.reverse();
     expand.reverse();
-    Some(Groups { input, output, expand })
+    Groups { input, output, expand }
 }
 
 /// Runs `f` on every span, the blocks at once on the job's threads.
@@ -129,9 +126,8 @@ fn broadcast<E: Element + Send + Sync>(
         y[0] = x[0];
         return;
     }
-    let Some(g) = groups(dims, out) else {
-        return;
-    };
+    // The kernel returns before an empty output, so no dimension of the input or the output is 0.
+    let g = groups(dims, out);
     let last = g.input.len() - 1;
     let copy_len = g.input[last];
     let distribute_count = g.input[0] / copy_len;
@@ -164,16 +160,17 @@ fn broadcast<E: Element + Send + Sync>(
 }
 
 /// The original's doubling copy of one group: the first `len` elements copied after themselves, the copy doubling
-/// while it fits, then halving down to the end.
+/// while it fits, then halving down to the end. `first` is at least 1 (a group of an output that is not empty), and
+/// the halving stops at a length that fits before it reaches 0.
 fn double<E: Copy>(span: &mut [E], first: usize) {
     let end = span.len();
     let (mut len, mut at) = (first, first);
-    while len > 0 && at + len <= end {
+    while at + len <= end {
         span.copy_within(0..len, at);
         at += len;
         len <<= 1;
     }
-    while len > 0 && at < end {
+    while at < end {
         if at + len <= end {
             span.copy_within(0..len, at);
             at += len;

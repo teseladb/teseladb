@@ -118,14 +118,14 @@ fn assert_dims(dims: Option<&[usize]>, expected: [usize; 4]) -> Result<(), Kerne
     }
 }
 
-/// The original's `AttentionParameters::checkParameters`.
+/// The original's `AttentionParameters::checkParameters`. Its checks of a positive batch size and total length hold
+/// here already: [`compute_output_shape`] refuses an empty batch before the shapes are read, and the total length is
+/// the past one plus the key length, checked positive first.
 fn check_parameters(p: &AttentionParameters<'_>) -> Result<(), KernelError> {
-    enforce(p.batch_size > 0, || "Batch size must be greater than 0".into())?;
     enforce(p.q_sequence_length > 0, || "Q sequence length must be greater than 0".into())?;
     enforce(p.kv_sequence_length > 0, || "KV sequence length must be greater than 0".into())?;
     enforce(p.head_size > 0, || "Head size must be greater than 0".into())?;
     enforce(p.v_head_size > 0, || "V head size must be greater than 0".into())?;
-    enforce(p.total_sequence_length > 0, || "Total sequence length must be greater than 0".into())?;
     enforce(p.kv_num_heads > 0, || "KV number of heads must be greater than 0".into())?;
     enforce(p.q_num_heads > 0, || "Q number of heads must be greater than 0".into())
 }

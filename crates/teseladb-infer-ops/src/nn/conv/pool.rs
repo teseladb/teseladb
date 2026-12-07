@@ -17,7 +17,7 @@ use teseladb_infer::exec::{
     KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
     OpKernel, Parallel,
 };
-use teseladb_infer::tensor::{DataType, Element, TensorShape};
+use teseladb_infer::tensor::{DataType, Element, TensorError, TensorShape};
 use teseladb_infer_math::pool::{Pool, PoolKind};
 
 use super::pool_attributes::PoolAttributes;
@@ -60,7 +60,7 @@ struct PoolKernel {
 /// The shape of `dims`.
 fn shape_of(dims: &[i64]) -> Result<TensorShape, KernelError> {
     let dims: Vec<usize> = dims.iter().map(|&d| usize::try_from(d).unwrap_or(0)).collect();
-    TensorShape::new(&dims).map_err(|e| KernelError::Tensor(e.into()))
+    TensorShape::new(&dims).map_err(TensorError::from).map_err(KernelError::Tensor)
 }
 
 /// The loop of one channel: its index, its output and, for MaxPool, the indices of its maxima.
@@ -308,8 +308,8 @@ impl PoolKernel {
                 max_pool_task(&geometry, (c as i64, x_step as i64, storage_order), x_d, y_d, i_d);
             },
         );
-        if wants_indices && let Some(i) = ctx.output(1, shape)? {
-            i.as_mut_slice::<i64>()?.copy_from_slice(&indices);
+        if wants_indices {
+            ctx.required_output(1, shape)?.as_mut_slice::<i64>()?.copy_from_slice(&indices);
         }
         Ok(())
     }

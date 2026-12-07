@@ -29,7 +29,8 @@ const GATHER_ELEMENTS_RANGES: &[Range] = &[(11, Some(12)), (13, None)];
 const GATHER_ND_RANGES: &[Range] = &[(11, Some(11)), (12, Some(12)), (13, None)];
 
 /// Copies, for each of the `outer` blocks of `src`, the `inner`-long runs that `picks` name into `dst`: the runs of
-/// every block go to `TryParallelFor` at the bytes of a run as its cycles (`gather.cc:78-103`).
+/// every block go to `TryParallelFor` at the bytes of a run as its cycles (`gather.cc:78-103`). `dst` is not empty,
+/// so neither are the runs nor the picks.
 fn gather_runs<E: Element + Send + Sync>(
     parallel: &dyn Parallel,
     src: &[E],
@@ -37,9 +38,6 @@ fn gather_runs<E: Element + Send + Sync>(
     picks: &[usize],
     (axis_dim, inner): (usize, usize),
 ) {
-    if inner == 0 || picks.is_empty() {
-        return;
-    }
     let n = picks.len();
     let cost = TensorOpCost::cycles((inner * std::mem::size_of::<E>()) as f64);
     try_parallel_for(parallel, dst, inner, &cost, |runs, out| {
@@ -104,17 +102,13 @@ struct GatherElements {
     axis: i64,
 }
 
-/// The original's `ValidateInputShapes` of GatherElements.
+/// The original's `ValidateInputShapes` of GatherElements. Scalar data does not reach it: the axis, read first,
+/// refuses a rank of 0.
 fn validate_gather_elements(
     data: &[usize],
     indices: &[usize],
     axis: usize,
 ) -> Result<(), KernelError> {
-    if data.is_empty() {
-        return Err(KernelError::Invalid(
-            "GatherElements op: Cannot operate on scalar input".into(),
-        ));
-    }
     if data.len() != indices.len() {
         return Err(KernelError::Invalid(
             "GatherElements op: Rank of input 'data' needs to be equal to rank of input 'indices'"

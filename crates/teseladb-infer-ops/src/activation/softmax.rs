@@ -46,6 +46,9 @@ struct Rows {
     width: usize,
     /// Elements between two consecutive elements of a row: 1 for contiguous rows.
     stride: usize,
+    /// The size of the input's last axis when the original swaps the row's axis with it (version 13 and an axis
+    /// before the last), else `stride`.
+    last: usize,
 }
 
 impl Rows {
@@ -53,6 +56,17 @@ impl Rows {
     fn at(&self, row: usize, k: usize) -> usize {
         let (outer, inner) = (row / self.stride, row % self.stride);
         outer * self.width * self.stride + k * self.stride + inner
+    }
+
+    /// The place of row `row` among the rows of the original's buffer. The original swaps the row's axis with the
+    /// last one, so the axes after the row's axis run with the last one first, where here they keep their order.
+    fn original_row(&self, row: usize) -> usize {
+        if self.last == 0 || self.last == self.stride {
+            return row;
+        }
+        let (outer, inner) = (row / self.stride, row % self.stride);
+        let middle = self.stride / self.last;
+        outer * self.stride + (inner % self.last) * middle + inner / self.last
     }
 }
 
@@ -70,10 +84,16 @@ impl RowKernel {
         let axis = axis as usize;
         let before: usize = dims[..axis].iter().product();
         if !self.from_13 {
-            return Ok(Rows { count: before, width: dims[axis..].iter().product(), stride: 1 });
+            return Ok(Rows {
+                count: before,
+                width: dims[axis..].iter().product(),
+                stride: 1,
+                last: 1,
+            });
         }
         let after: usize = dims[axis + 1..].iter().product();
-        Ok(Rows { count: before * after, width: dims[axis], stride: after })
+        let last = if axis + 1 < dims.len() { dims[dims.len() - 1] } else { after };
+        Ok(Rows { count: before * after, width: dims[axis], stride: after, last })
     }
 
     /// Gathers the rows of `x` contiguous, computes them with `f` and scatters them into `y`.
@@ -109,7 +129,7 @@ impl RowKernel {
         let (kind, kernel, width) = (self.kind, self.kernel, rows.width);
         Self::by_rows(&rows, x, y, |x, y| match kind {
             Kind::Hardmax => {
-                hardmax(x, y, width);
+                hardmax(x, y, width, |row| rows.original_row(row));
                 Ok(())
             }
             Kind::Softmax | Kind::LogSoftmax => {
@@ -119,15 +139,68 @@ impl RowKernel {
     }
 }
 
-/// Hardmax of each row of `width` elements of `x` into `y`.
-fn hardmax<E: RowFloat>(x: &[E], y: &mut [E], width: usize) {
-    for (row, out) in x.chunks_exact(width).zip(y.chunks_exact_mut(width)) {
-        let max = row.iter().copied().fold(row[0], |m, v| if m < v { v } else { m });
+/// Hardmax of each row of `width` elements of `x` into `y`: 1 at the first element equal to the row's maximum as the
+/// original computes it (`row_max`), and 0 elsewhere. A maximum that is NaN equals no element and leaves the row all
+/// zeros, as in the original. `original_row` gives the place of each row in the original's buffer.
+fn hardmax<E: RowFloat>(x: &[E], y: &mut [E], width: usize, original_row: impl Fn(usize) -> usize) {
+    for (row_index, (row, out)) in x.chunks_exact(width).zip(y.chunks_exact_mut(width)).enumerate()
+    {
+        let max = row_max(row, original_row(row_index) * width);
         out.fill(E::default());
-        if let Some(k) = row.iter().position(|&v| v == max) {
+        if let Some(k) = row.iter().position(|v| *v == max) {
             out[k] = E::ONE;
         }
     }
+}
+
+/// Elements of a packet of the original's row maximum on x86_64 (four floats, the build without AVX).
+const LANES: usize = 4;
+
+/// The maximum of two elements as the original takes it, in the scalar and in the packet form alike: the second when
+/// the first is less, else the first. A NaN first stays; a NaN second is dropped.
+fn max_keep_first<E: RowFloat>(a: E, b: E) -> E {
+    if a < b { b } else { a }
+}
+
+/// The maximum of `row`, which starts `offset` elements into a buffer aligned to a packet, as the original's
+/// `math::RowwiseMax` computes it on x86_64: each row is a column of a matrix whose maximum is a vectorized reduction
+/// of its library of linear algebra. With no NaN that is the largest element. With NaN the result depends on where
+/// each NaN falls, and so does the original's: the elements before the first aligned packet (the head) and after the
+/// last whole packet (the tail) are left out of the packets; the packets go in two accumulators, element by element,
+/// that are then combined, plus a last single packet; the four lanes fold in halves (lane 0 with 2 and 1 with 3, then
+/// 0 with 1); then the head and the tail fold in, in that order. A row with no whole packet folds left to right. Every
+/// step is `max_keep_first`, so a NaN survives only where it is the first operand. Measured against the original
+/// built with its pinned library on x86_64 (lane e026-ix): the same maximum on every one of 1,831 rows, NaN or not, of
+/// widths 1 to 40. The original on aarch64 differs, as its packet maximum keeps any NaN; the port follows x86_64.
+fn row_max<E: RowFloat>(row: &[E], offset: usize) -> E {
+    let size = row.len();
+    let start = ((LANES - offset % LANES) % LANES).min(size);
+    let packets = (size - start) / LANES;
+    if packets == 0 {
+        return row[1..].iter().fold(row[0], |m, &v| max_keep_first(m, v));
+    }
+    let end = start + packets * LANES;
+    let packet =
+        |p: usize| -> [E; LANES] { std::array::from_fn(|lane| row[start + p * LANES + lane]) };
+    let combine = |a: [E; LANES], b: [E; LANES]| -> [E; LANES] {
+        std::array::from_fn(|lane| max_keep_first(a[lane], b[lane]))
+    };
+    let mut first = packet(0);
+    if packets > 1 {
+        let pairs = packets / 2;
+        let mut second = packet(1);
+        for pair in 1..pairs {
+            first = combine(first, packet(2 * pair));
+            second = combine(second, packet(2 * pair + 1));
+        }
+        first = combine(first, second);
+        if packets % 2 == 1 {
+            first = combine(first, packet(packets - 1));
+        }
+    }
+    let halves = [max_keep_first(first[0], first[2]), max_keep_first(first[1], first[3])];
+    let lanes = max_keep_first(halves[0], halves[1]);
+    row[..start].iter().chain(&row[end..]).fold(lanes, |m, &v| max_keep_first(m, v))
 }
 
 /// The floats of the family.

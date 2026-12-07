@@ -140,11 +140,13 @@ fn attn_lstm_of_double_fails_with_the_original_reason() {
 }
 
 mod attention_lstm_op;
+mod attention_lstm_paths;
 mod cdist_op;
 mod cdist_split;
 mod expand_dims;
 mod gather_nd_op;
 mod inverse;
+mod misc_edges;
 mod pad;
 mod range;
 mod trilu;

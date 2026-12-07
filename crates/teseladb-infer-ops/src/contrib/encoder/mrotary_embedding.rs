@@ -60,15 +60,11 @@ fn dim_assignments(section: &[usize; STREAMS], layout: MRopeLayout, half: usize)
     let mut assignment = vec![0; half];
     match layout {
         MRopeLayout::Sectioned => {
+            // The checks of the inputs make the sections add up to `half`: they fill it exactly.
             let mut pos = 0;
             for (stream, &size) in section.iter().enumerate() {
-                for _ in 0..size {
-                    if pos >= half {
-                        break;
-                    }
-                    assignment[pos] = stream;
-                    pos += 1;
-                }
+                assignment[pos..pos + size].fill(stream);
+                pos += size;
             }
         }
         MRopeLayout::Interleaved => {
@@ -125,11 +121,7 @@ fn check_inputs(
             "MRotaryEmbedding: Inputs 'cos_cache' and 'sin_cache' are expected to have the same shape",
         ));
     }
-    if rotary_embedding_dim > 0 && num_heads == 0 {
-        return Err(invalid(
-            "MRotaryEmbedding: num_heads must be provided if rotary_embedding_dim is specified",
-        ));
-    }
+    // The original refuses here a `rotary_embedding_dim` without `num_heads`; the kernel's construction already has.
     let batch_size = narrow(dims[0], "batch_size")?;
     let mut sequence_length = narrow(dims[1], "sequence_length")?;
     let hidden_size = narrow(dims[2], "hidden_size")?;
@@ -376,3 +368,8 @@ pub(super) fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegist
         .build();
     registry.register(def, create)
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+#[path = "mrotary_embedding_check_tests.rs"]
+mod check_tests;

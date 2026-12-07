@@ -17,6 +17,7 @@ use teseladb_infer::tensor::{DataType, Tensor};
 use teseladb_infer_math::qgemm::{PackedQuantB, QuantB, QuantKernel, QuantOperand};
 
 use super::common::invalid;
+use crate::contrib::encoder::attention_cpu_base::math_error;
 use crate::nn::conv::conv_attributes::{dims_string, signed_dims};
 use crate::quantization::common::bytes;
 use crate::rnn::helpers::{CommonInputs, QuantWeights, validate_rnn_inputs_of_layout};
@@ -120,8 +121,7 @@ impl DynamicQuantizeLstm {
         let directions = (0..nd)
             .map(|d| {
                 let b = QuantOperand { data: &data[d * k * n..], ld: n, signed };
-                PackedQuantB::new(self.quant_kernel, false, n, k, b)
-                    .map_err(|e| invalid(e.to_string()))
+                PackedQuantB::new(self.quant_kernel, false, n, k, b).map_err(math_error)
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Some(PackedWeights { directions, dims: signed_dims(weight.shape()), signed }))

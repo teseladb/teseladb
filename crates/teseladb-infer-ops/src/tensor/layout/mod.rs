@@ -99,7 +99,7 @@ fn def(op: &'static str, range: Range, constraints: &[(&'static str, &[DataType]
 
 /// The shape of `dims`.
 fn shape_of(dims: &[usize]) -> Result<TensorShape, KernelError> {
-    TensorShape::new(dims).map_err(|e| KernelError::from(TensorError::from(e)))
+    TensorShape::new(dims).map_err(TensorError::from).map_err(KernelError::Tensor)
 }
 
 /// A dimension or a count as the int64 the operators give.
@@ -299,6 +299,9 @@ mod bit_cast_tests;
 mod cast_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod concat_split_refusal_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod concat_split_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
@@ -314,7 +317,13 @@ mod expand_tests;
 mod eye_like_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod one_hot_refusal_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod one_hot_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod pad_refusal_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod pad_tests;
@@ -323,19 +332,31 @@ mod pad_tests;
 mod range_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod reshape_refusal_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod reshape_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod reverse_sequence_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod slice_refusal_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod slice_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod split_kernel_refusal_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tile_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod transpose_edges_tests;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod transpose_tests;

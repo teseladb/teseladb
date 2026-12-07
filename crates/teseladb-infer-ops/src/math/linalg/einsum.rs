@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel, Parallel,
 };
-use teseladb_infer::tensor::{DataType, TensorShape};
+use teseladb_infer::tensor::{DataType, TensorError, TensorShape};
 use teseladb_infer_math::platform::FloatKernel;
 
 use super::einsum_auxiliary_ops::{Operand, Value, diagonal, is_transpose_required, transpose};
@@ -84,6 +84,8 @@ pub(super) struct EinsumComputePreprocessor<'a, V: Value> {
     pub(super) subscript_indices_to_output_indices: Vec<Option<usize>>,
     /// The output's dimensions.
     pub(super) output_dims: Vec<usize>,
+    /// For each label, its dimension once the inputs are checked against each other: every input has it there or 1.
+    pub(super) label_dims: Vec<usize>,
     /// Each input homogenized: its elements (preprocessed or as given) with one dimension for each label.
     pub(super) inputs: Vec<Operand<'a, V>>,
     /// Whether an input has no element.
@@ -106,6 +108,7 @@ impl<'a, V: Value> EinsumComputePreprocessor<'a, V> {
             subscript_indices_to_last_input: Vec::new(),
             subscript_indices_to_output_indices: Vec::new(),
             output_dims: Vec::new(),
+            label_dims: Vec::new(),
             inputs: Vec::new(),
             has_empty_input: inputs.iter().any(|(_, shape)| shape.dims().contains(&0)),
         };
@@ -114,6 +117,8 @@ impl<'a, V: Value> EinsumComputePreprocessor<'a, V> {
         let right_equation = pre.parse_or_create_output_subscript(equation)?;
         pre.calculate_output_shape(&right_equation)?;
         pre.preprocess_inputs(inputs)?;
+        pre.label_dims =
+            pre.subscript_indices_to_dim_value.iter().map(|d| d.unwrap_or(1)).collect();
         Ok(pre)
     }
 
@@ -452,7 +457,8 @@ impl Einsum {
             .collect::<Result<Vec<_>, KernelError>>()?;
         let parallel = ctx.parallel();
         let (dims, output) = einsum(&self.equation, &inputs, parallel, self.kernel)?;
-        let shape = TensorShape::new(&dims).map_err(|e| KernelError::Tensor(e.into()))?;
+        let shape =
+            TensorShape::new(&dims).map_err(TensorError::from).map_err(KernelError::Tensor)?;
         let y = ctx.required_output(0, shape)?.as_mut_slice::<V>()?;
         y.copy_from_slice(&output);
         Ok(())

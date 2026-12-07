@@ -9,7 +9,7 @@ use teseladb_infer_math::conv::sym::ConvSym;
 use teseladb_infer_math::qgemm::QuantKernel;
 use teseladb_infer_math::qgemm::symm::symm_pack_b_size;
 
-use crate::quantization::qlinearconv::{ConvPath, LAST_PATH};
+use crate::quantization::qlinearconv::{ConvPath, LAST_PATH, LAST_SYMMETRIC_DIRECT};
 use crate::tests::support::OpTester;
 
 const X_SCALE: f32 = 0.05;
@@ -200,6 +200,35 @@ fn the_symmetric_convolution_takes_constant_symmetric_filters() {
     let (got, path) = conv.run(false);
     assert_eq!(path, ConvPath::Gemm);
     assert_close(&got, &want, 0, "gemm");
+}
+
+#[test]
+fn a_pointwise_symmetric_convolution_reads_its_input_directly() {
+    // A 1 × 1 kernel with strides of 1 and no padding: the symmetric convolution reads the channels-last input as it
+    // is, with no indirection buffer.
+    // On aarch64 the symmetric convolution does not pack a 1 × 1 kernel (the original's `MlasConvSymPackWSize`), so
+    // this route runs on x86_64 only: there any CPU with a symmetric convolution for unsigned inputs (AVX2 and up, as
+    // the emulator of `scripts/test-x86_64.sh` has) must take it.
+    let mut conv = Conv::new([1, 64, 4, 4], [16, 64, 1, 1], 1, true, 0);
+    conv.pad = 0;
+    LAST_SYMMETRIC_DIRECT.with(|d| d.set(None));
+    let (got, path) = conv.run(true);
+    assert_eq!(path, conv.symmetric_or(ConvPath::Symmetric, ConvPath::Gemm));
+    if cfg!(target_arch = "x86_64") && ConvSym::new(QuantKernel::detect(), false).is_some() {
+        assert_eq!(path, ConvPath::Symmetric, "the pointwise symmetric route on x86_64");
+    }
+    let direct = LAST_SYMMETRIC_DIRECT.with(std::cell::Cell::get);
+    assert_eq!(direct, (path == ConvPath::Symmetric).then_some(true));
+    assert_close(&got, &conv.reference(), 1, "pointwise symmetric");
+}
+
+#[test]
+fn a_symmetric_convolution_with_padding_reads_its_input_through_the_indirection() {
+    let conv = Conv::new([1, 64, 4, 4], [16, 64, 3, 3], 1, true, 0);
+    LAST_SYMMETRIC_DIRECT.with(|d| d.set(None));
+    let (_, path) = conv.run(true);
+    let direct = LAST_SYMMETRIC_DIRECT.with(std::cell::Cell::get);
+    assert_eq!(direct, (path == ConvPath::Symmetric).then_some(false));
 }
 
 #[test]

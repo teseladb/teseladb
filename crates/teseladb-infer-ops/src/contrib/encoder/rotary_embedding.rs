@@ -124,14 +124,13 @@ pub(super) fn check_inputs(
                  rank-3 input"
             )));
         }
+        // The original's refusal of an empty head in a non-empty rank-3 input cannot happen: the hidden size is a
+        // multiple of the heads, so the head is empty only when the hidden size is.
         head_size = hidden_size / num_heads;
-        if batch_size > 0 && sequence_length > 0 && hidden_size > 0 && head_size == 0 {
-            return Err(invalid(
-                "RotaryEmbedding: head_size must be greater than 0 for non-empty rank-3 input",
-            ));
-        }
     }
     let max_sequence_length = narrow(cos[0], "max_sequence_length")?;
+    // The original also refuses a partial rotation of a rank-3 input without heads; the check of
+    // `rotary_embedding_dim` above already has.
     if rotary_embedding_dim == 0 {
         let cache_width = narrow(cos[1], "cache_width")?;
         let effective = mul_int32(cache_width, 2, "effective_rotary_dim")?;
@@ -145,8 +144,6 @@ pub(super) fn check_inputs(
                  ({hidden_size}) when rotary_embedding_dim is 0"
             )));
         }
-    } else if !transposed && num_heads == 0 {
-        return Err(invalid("RotaryEmbedding: num_heads must be greater than 0 for rank-3 input"));
     }
     if rotary_embedding_dim > 0 && rotary_embedding_dim > head_size {
         return Err(invalid("rotary_embedding_dim must be less than or equal to head_size"));

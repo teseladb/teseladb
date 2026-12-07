@@ -49,7 +49,7 @@ fn def(op: &'static str, range: Range, constraints: &[(&'static str, &[DataType]
 
 /// The shape of `dims`.
 fn shape_of(dims: &[usize]) -> Result<TensorShape, KernelError> {
-    TensorShape::new(dims).map_err(|e| KernelError::from(TensorError::from(e)))
+    TensorShape::new(dims).map_err(TensorError::from).map_err(KernelError::Tensor)
 }
 
 /// A dimension or a count as the int64 the operators give.
@@ -114,4 +114,16 @@ mod top_k;
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod gather_refusal_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod scatter_refusal_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod scatter_type_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod top_k_refusal_tests;

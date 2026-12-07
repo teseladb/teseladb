@@ -20,7 +20,7 @@ use teseladb_infer::exec::{
     KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
     OpKernel, Parallel,
 };
-use teseladb_infer::tensor::{DataType, TensorShape};
+use teseladb_infer::tensor::{DataType, TensorError, TensorShape};
 use teseladb_infer_math::conv::{Activation, Conv as MathConv};
 use teseladb_infer_math::func;
 use teseladb_infer_math::gemm::Transpose;
@@ -48,7 +48,7 @@ pub(crate) fn sizes(values: &[i64]) -> Result<Vec<usize>, KernelError> {
 
 /// The shape of `dims`.
 pub(crate) fn shape_of(dims: &[i64]) -> Result<TensorShape, KernelError> {
-    TensorShape::new(&sizes(dims)?).map_err(|e| KernelError::Tensor(e.into()))
+    TensorShape::new(&sizes(dims)?).map_err(TensorError::from).map_err(KernelError::Tensor)
 }
 
 impl OpKernel for Conv {
