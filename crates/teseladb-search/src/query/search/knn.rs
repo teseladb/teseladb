@@ -10,7 +10,9 @@ use teseladb_bson::{Document, Value};
 
 use super::{Operator, Score, SearchError, parse_root, parse_score, shape, value_at};
 use crate::definition::{AutoEmbedForm, FieldMapping, Quantization};
+use crate::embed_source::PassageVector;
 use crate::index::MemIndex;
+use crate::indexer::FoundPassage;
 use crate::query::vector_search::{
     EXACTLY_ONE, QueryText, not_auto_embed, not_embedded, read_query_text,
 };
@@ -171,21 +173,20 @@ impl Knn {
             Some(f) => Some(super::eval(index, f)?),
             None => None,
         };
-        let stored = |doc: u32| match field.kind {
-            KNN_VECTOR => vector_at(index.document(doc)?, &self.path, self.vector.len()),
-            // The vector the index embedded for the document (026 FR-039).
-            _ => index
-                .embedded_of(doc, &self.path)
-                .filter(|v| v.len() == self.vector.len())
-                .map(|v| v.iter().map(|x| f64::from(*x)).collect()),
+        let score = |doc: u32| match field.kind {
+            KNN_VECTOR => {
+                let v = vector_at(index.document(doc)?, &self.path, self.vector.len())?;
+                Some(similarity_score(&field.similarity, &self.vector, &v))
+            }
+            // The best of the passages the index embedded for the document (026 FR-039,
+            // FR-041): `scoreMode` `max`, the default of `$vectorSearch`.
+            _ => best_of(index.embedded_of(doc, &self.path)?, &field.similarity, &self.vector)
+                .map(|(s, _)| s),
         };
         let mut found: Vec<(u32, f32)> = index
             .live()
             .filter(|doc| allowed.as_ref().is_none_or(|a| a.contains_key(doc)))
-            .filter_map(|doc| {
-                let v = stored(doc)?;
-                Some((doc, similarity_score(&field.similarity, &self.vector, &v)))
-            })
+            .filter_map(|doc| Some((doc, score(doc)?)))
             .collect();
         found.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         found.truncate(self.k);
@@ -228,6 +229,75 @@ fn read_field(t: &FieldMapping, queried: usize) -> Option<ReadField> {
         _ => None,
     }
 }
+
+/// The passage of `passages` that scores best against `query` with `similarity`, and its score;
+/// the first of equal ones. Passages of another length than the query's do not score.
+fn best_of<'p>(
+    passages: &'p [PassageVector],
+    similarity: &str,
+    query: &[f64],
+) -> Option<(f32, &'p PassageVector)> {
+    let mut best: Option<(f32, &PassageVector)> = None;
+    for p in passages.iter().filter(|p| p.vector.len() == query.len()) {
+        let v: Vec<f64> = p.vector.iter().map(|x| f64::from(*x)).collect();
+        let s = similarity_score(similarity, query, &v);
+        if best.is_none_or(|(b, _)| s > b) {
+            best = Some((s, p));
+        }
+    }
+    best
+}
+
+/// The path and query vector of the first `vectorSearch` operator of `spec` that names a
+/// `queryVector`, in the order the specification names them: the one whose passage
+/// `{$meta: "vectorSearchPassage"}` gives after `$search` (026 FR-041).
+pub(crate) fn first_vector_query(spec: &Document) -> Option<(String, Vec<f64>)> {
+    for (k, v) in spec.iter() {
+        let found = match v {
+            Value::Document(args) if k == VECTOR_SEARCH => match args.get("queryVector") {
+                Some(Value::Array(items)) => match args.get("path") {
+                    Some(Value::String(path)) => {
+                        let vector: Option<Vec<f64>> = items.iter().map(number).collect();
+                        vector.map(|vector| (path.clone(), vector))
+                    }
+                    _ => None,
+                },
+                _ => first_vector_query(args),
+            },
+            Value::Document(d) => first_vector_query(d),
+            Value::Array(items) => items.iter().find_map(|i| match i {
+                Value::Document(d) => first_vector_query(d),
+                _ => None,
+            }),
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// The best passage of the automatic embedding field at `path` of the document of `key` against
+/// `query` (026 FR-041): where its text is, for `{$meta: "vectorSearchPassage"}`. None for a path
+/// that is not such a field or a document without passages there.
+pub(crate) fn best_passage(
+    index: &MemIndex,
+    (path, query): (&str, &[f64]),
+    key: &[u8],
+) -> Option<FoundPassage> {
+    let types = super::values::types_at(index.definition(), path);
+    let field = types.iter().find_map(|t| match t {
+        FieldMapping::AutoEmbed(_) => read_field(t, query.len()),
+        _ => None,
+    })?;
+    let passages = index.embedded_passages(key, path)?;
+    let (_, p) = best_of(passages, &field.similarity, query)?;
+    Some(FoundPassage { path: path.to_owned(), ordinal: p.ordinal, start: p.start, end: p.end })
+}
+
+/// The operator of `$search` whose passages give `vectorSearchPassage`.
+const VECTOR_SEARCH: &str = "vectorSearch";
 
 /// The vector of `len` numbers at `path` of `doc`.
 fn vector_at(doc: &Document, path: &str, len: usize) -> Option<Vec<f64>> {

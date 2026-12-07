@@ -26,6 +26,7 @@ use teseladb_meta::embedding_models::{
     EmbeddingModels, IndexId, ModelEntry, ModelError, ModelLevel, ModelSource, ModelState,
     StateChange,
 };
+use teseladb_meta::tenants::{DEFAULT_TENANT, split_db};
 use teseladb_names::{MODEL_DEFAULT, MODEL_LICENSES, MODEL_PREFIX};
 use teseladb_types::NodeId;
 
@@ -487,7 +488,7 @@ fn list<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, CommandEr
     let view = ctx.backend.embed_models()?;
     let tenant = ctx.backend.tenant();
     let mut models: Vec<Value> =
-        view.models.models.values().map(|e| Value::Document(model_doc(&view, e))).collect();
+        view.models.models.values().map(|e| Value::Document(model_doc(&view, e, tenant))).collect();
     for name in view.models.provider_models.get(&tenant).into_iter().flatten() {
         models.push(Value::Document(
             Document::new()
@@ -547,18 +548,28 @@ fn source(s: ModelSource) -> &'static str {
     }
 }
 
-/// A model of the catalog as the list gives it.
-fn model_doc(view: &EmbedModelsView, e: &ModelEntry) -> Document {
+/// The pin of index `id` as tenant `tenant` sees it: the default tenant sees every index of the cluster; any other,
+/// only its own, by the names it gives its namespace.
+fn pin_doc(view: &EmbedModelsView, id: &IndexId, tenant: u32) -> Option<Value> {
+    let (ns, index) =
+        view.pinned_names.get(id).cloned().unwrap_or_else(|| (String::new(), hex(id)));
+    let ns = if tenant == DEFAULT_TENANT {
+        ns
+    } else {
+        let (owner, own) = split_db(&ns);
+        if owner != tenant {
+            return None;
+        }
+        own.to_owned()
+    };
+    Some(Value::Document(Document::new().with("ns", ns).with("index", index)))
+}
+
+/// A model of the catalog as tenant `tenant`'s list gives it.
+fn model_doc(view: &EmbedModelsView, e: &ModelEntry, tenant: u32) -> Document {
     let missing = view.models.missing_on(&e.key(), &view.live);
-    let pinned: Vec<Value> = e
-        .pinned_by
-        .keys()
-        .map(|id| {
-            let (ns, index) =
-                view.pinned_names.get(id).cloned().unwrap_or_else(|| (String::new(), hex(id)));
-            Value::Document(Document::new().with("ns", ns).with("index", index))
-        })
-        .collect();
+    let pinned: Vec<Value> =
+        e.pinned_by.keys().filter_map(|id| pin_doc(view, id, tenant)).collect();
     let memory = if e.source == ModelSource::Builtin { 0 } else { e.memory_bytes };
     Document::new()
         .with("name", e.name.as_str())

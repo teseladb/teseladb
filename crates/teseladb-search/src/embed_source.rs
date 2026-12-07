@@ -201,9 +201,49 @@ pub trait EmbedSource {
         None
     }
 
+    /// The tokens one batch may embed, a second of the tenant's `embedTokensPerSecond` (026 FR-071); `None` for no
+    /// limit. A batch embeds documents until it has read them; the documents after wait, as those the passage cap
+    /// leaves out do, and a later batch embeds them.
+    fn token_room(&self) -> Option<u64> {
+        None
+    }
+
     /// The tokens one batch of versions embedded, which the tenant's `embedTokensPerSecond` counts
     /// (026 FR-071).
     fn spent(&mut self, _tokens: u64) {}
+}
+
+/// What one batch of an indexer may embed (026 FR-071): steps of `budget` tokens, up to `cap` passages in the index,
+/// and documents until the index's count of tokens read reaches `tokens_until`. A pass over the documents that wait
+/// (`retry`) stops there: the rest keep waiting as they are, without being applied again.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    pub(crate) budget: u32,
+    pub(crate) cap: Option<u64>,
+    pub(crate) tokens_until: Option<u64>,
+    pub(crate) retry: bool,
+}
+
+impl Limits {
+    /// Steps of `budget` tokens, without caps.
+    pub(crate) fn steps(budget: u32) -> Limits {
+        Limits { budget, cap: None, tokens_until: None, retry: false }
+    }
+
+    /// The same limits for the pass over the documents that wait.
+    pub(crate) fn retrying(self) -> Limits {
+        Limits { retry: true, ..self }
+    }
+
+    /// Whether a batch whose index has read `tokens` tokens in all embeds one more document.
+    pub(crate) fn has_tokens(&self, tokens: u64) -> bool {
+        self.tokens_until.is_none_or(|until| tokens < until)
+    }
+
+    /// Whether a pass stops before its next document, its index having read `tokens` tokens in all.
+    pub(crate) fn stops(&self, tokens: u64) -> bool {
+        self.retry && !self.has_tokens(tokens)
+    }
 }
 
 /// The job of an index without automatic embedding fields: there is none, so applying a version
@@ -427,17 +467,24 @@ pub(crate) mod testing {
         jobs: usize,
         steps: Rc<Cell<u64>>,
         cap: Option<u64>,
+        room: Option<u64>,
         spent: u64,
     }
 
     impl FakeSource {
         pub(crate) fn new(budget: u32) -> FakeSource {
-            FakeSource { budget, jobs: 0, steps: Rc::new(Cell::new(0)), cap: None, spent: 0 }
+            let steps = Rc::new(Cell::new(0));
+            FakeSource { budget, jobs: 0, steps, cap: None, room: None, spent: 0 }
         }
 
         /// The same source with the tenant's `maxPassagesPerIndex` of `cap`.
         pub(crate) fn with_passage_cap(self, cap: u64) -> FakeSource {
             FakeSource { cap: Some(cap), ..self }
+        }
+
+        /// The same source letting each batch embed `tokens` tokens.
+        pub(crate) fn with_token_room(self, tokens: u64) -> FakeSource {
+            FakeSource { room: Some(tokens), ..self }
         }
 
         /// The tokens the indexer said it spent.
@@ -471,6 +518,10 @@ pub(crate) mod testing {
 
         fn passage_cap(&self) -> Option<u64> {
             self.cap
+        }
+
+        fn token_room(&self) -> Option<u64> {
+            self.room
         }
 
         fn spent(&mut self, tokens: u64) {

@@ -538,6 +538,9 @@ fn given_by(name: &str, arg: RawValue<'_>) -> Vec<&'static str> {
         "$score" | "$rankFusion" | "$scoreFusion" | teseladb_names::STAGE_RERANK => vec![SCORE],
         // `searchRootDocumentId` needs `returnScope`, which no stage of this engine runs
         // (measured on 9.0.4: 40218 after `$search`).
+        // With a `vectorSearch` operator, also the best passage of its automatic embedding field
+        // (026 FR-041, `contracts/chunking.md`).
+        "$search" if has_vector_search(arg) => vec![SEARCH_SCORE, VECTOR_SEARCH_PASSAGE, SCORE],
         "$search" => vec![SEARCH_SCORE, SCORE],
         "$vectorSearch" => vec![VECTOR_SEARCH_SCORE, VECTOR_SEARCH_PASSAGE, SCORE],
         "$geoNear" => vec!["geoNearDistance", "geoNearPoint"],
@@ -550,6 +553,17 @@ fn given_by(name: &str, arg: RawValue<'_>) -> Vec<&'static str> {
         given.push(SCORE_DETAILS);
     }
     given
+}
+
+/// Whether the `$search` specification `arg` has a `vectorSearch` operator at any depth.
+fn has_vector_search(arg: RawValue<'_>) -> bool {
+    match arg {
+        RawValue::Document(d) => d.iter().any(|(k, v)| {
+            (k == "vectorSearch" && matches!(v, RawValue::Document(_))) || has_vector_search(v)
+        }),
+        RawValue::Array(items) => items.iter().any(has_vector_search),
+        _ => false,
+    }
 }
 
 /// Refuses a stage that reads with `$meta` metadata that no stage before it gives (40218,

@@ -358,6 +358,8 @@ pub trait DocumentEmbedder<'m> {
     fn step_tokens(&self) -> u32;
     /// The tenant's `maxPassagesPerIndex` (026 FR-071); `None` for no limit.
     fn passage_cap(&self) -> Option<u64>;
+    /// The tokens one batch may embed, from the tenant's `embedTokensPerSecond` (026 FR-071); `None` for no limit.
+    fn token_room(&self) -> Option<u64>;
     /// The tokens one batch embedded, which the tenant's `embedTokensPerSecond` counts (026 FR-071).
     fn spent(&mut self, tokens: u64);
 }
@@ -380,6 +382,10 @@ where
 
     fn passage_cap(&self) -> Option<u64> {
         teseladb_search::embed_source::EmbedSource::passage_cap(self)
+    }
+
+    fn token_room(&self) -> Option<u64> {
+        teseladb_search::embed_source::EmbedSource::token_room(self)
     }
 
     fn spent(&mut self, tokens: u64) {

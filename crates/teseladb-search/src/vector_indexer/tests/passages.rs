@@ -211,6 +211,25 @@ fn splits_merges_dumps_and_loads_keep_the_passages_without_embedding_again() {
     assert_eq!(source.steps(), steps);
 }
 
+/// 026 FR-071: a batch embeds documents until it read the tokens the tenant's `embedTokensPerSecond` leaves it; the
+/// documents after wait with no passages, and the next batches embed them with no new version.
+#[test]
+fn a_batch_embeds_at_most_the_tokens_the_tenant_leaves_it() {
+    let mut ix = VectorIndexer::new(super::auto_definition());
+    let mut source = FakeSource::new(64).with_token_room(2);
+    let docs = [body(1, "gato negro"), body(2, "perro pardo"), body(3, "oso")];
+    ix.apply_with(docs, &mut source);
+    assert_eq!((ix.passages_indexed(), ix.held_documents()), (1, 2));
+    assert_eq!(source.spent(), 2);
+    assert!(ix.passages(&[2], "body").is_empty());
+    ix.apply_with(nothing(), &mut source);
+    assert_eq!((ix.passages_indexed(), ix.held_documents()), (2, 1));
+    ix.apply_with(nothing(), &mut source);
+    assert_eq!((ix.passages_indexed(), ix.held_documents()), (3, 0));
+    assert_eq!(ix.passages(&[3], "body").len(), 1);
+    assert_eq!(source.spent(), 5);
+}
+
 /// No change: what a batch applies when the ranges wrote nothing since the last one.
 fn nothing() -> Vec<(Vec<u8>, Option<Document>)> {
     Vec::new()

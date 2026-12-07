@@ -155,6 +155,12 @@ impl<'m> EmbedSource for PinnedSource<'m> {
         self.budget.as_ref().and_then(|b| b.cap)
     }
 
+    /// A second of the tenant's `embedTokensPerSecond`: the batch waited for what the tenant owed before its first
+    /// job, so it embeds about a second's worth and the next batch waits about a second (FR-071).
+    fn token_room(&self) -> Option<u64> {
+        self.budget.as_ref().and_then(|b| (b.rate > 0).then_some(b.rate))
+    }
+
     fn spent(&mut self, tokens: u64) {
         if let Some(b) = &self.budget {
             b.limiter.embed_spend(b.tenant, b.rate, tokens, b.limiter.now());

@@ -52,7 +52,13 @@ fn index() -> MemIndex {
     for (key, vector) in [(1u8, [1.0f32, 0.0]), (2, [0.0, 1.0]), (3, [0.6, 0.8])] {
         idx.put(&[key], &Document::new().with("_id", i32::from(key)).with("t", "texto"))
             .expect("indexed");
-        idx.put_embedded(&[key], "t", vector.to_vec());
+        let passage = crate::embed_source::PassageVector {
+            ordinal: 0,
+            start: 0,
+            end: 5,
+            vector: vector.to_vec(),
+        };
+        idx.put_embedded(&[key], "t", vec![passage]);
     }
     idx
 }

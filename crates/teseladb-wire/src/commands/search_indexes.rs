@@ -588,7 +588,7 @@ pub fn build_pending<B: Backend + ?Sized>(
     shared: &Shared,
 ) -> Result<usize, CommandError> {
     let mut built = 0;
-    for (_, coll) in backend.collections()? {
+    for (ns, coll) in backend.collections()? {
         let entries = backend.search_indexes(coll.id)?;
         release_left(backend, shared, &coll, &entries)?;
         let mut held = None;
@@ -596,6 +596,17 @@ pub fn build_pending<B: Backend + ?Sized>(
             if lock(shared).search.served(&e.id).is_some_and(|s| s.version == e.version) {
                 // Built before a restart, or a report that failed: told again until Group 0 has it.
                 replaced(backend, shared, &coll, &e)?;
+                // An index that embeds keeps embedding the versions written after its build, also when no query
+                // reads it, so that its lag goes down to nothing (026 FR-031, FR-045).
+                if !e.models.is_empty()
+                    && *held.get_or_insert_with(|| search_ops::holds_collection(backend, &coll))
+                {
+                    match search_ops::bring_up(backend, shared, &ns, &coll, &e) {
+                        Ok(()) => {}
+                        Err(err) if err.code == UNKNOWN_ERROR => {}
+                        Err(err) => return Err(err),
+                    }
+                }
                 continue;
             }
             if !*held.get_or_insert_with(|| search_ops::holds_collection(backend, &coll)) {

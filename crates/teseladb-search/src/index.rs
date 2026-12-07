@@ -14,6 +14,7 @@ use teseladb_bson::{Document, Value};
 use crate::analysis::analyzer::{Analyzer, TermBuffer};
 use crate::analysis::jregex::RegexError;
 use crate::definition::{DEFAULT_ANALYZER, Definition, Dynamic, FieldMapping, Mapping};
+use crate::embed_source::PassageVector;
 use crate::query::bm25::{Bm25, idf};
 use crate::query::fuzzy::Levenshtein;
 use crate::segment::norms;
@@ -135,8 +136,9 @@ pub struct MemIndex {
     element_global: BTreeMap<String, Stats>,
     /// The synonym mappings loaded from their collections, by name.
     synonyms: BTreeMap<String, synonyms::SynonymMap>,
-    /// The vectors of the automatic embedding fields (026 FR-031), by mapped path and document.
-    embedded: BTreeMap<String, BTreeMap<u32, Vec<f32>>>,
+    /// The passages of the automatic embedding fields with their vectors (026 FR-031, FR-041), by
+    /// mapped path and document: one over the whole text without `chunking`.
+    embedded: BTreeMap<String, BTreeMap<u32, Vec<PassageVector>>>,
     /// The terms of the `autoEmbedSparse` fields with their impacts (026 FR-095), by mapped path.
     sparse: BTreeMap<String, sparse::SparseField>,
 }
@@ -243,33 +245,38 @@ impl MemIndex {
         self.sparse.get(path)
     }
 
-    /// Gives the document of `key` the vector of its automatic embedding field at `path`; a key
-    /// the index does not hold takes none.
-    pub(crate) fn put_embedded(&mut self, key: &[u8], path: &str, vector: Vec<f32>) {
+    /// Gives the document of `key` the passages of its automatic embedding field at `path`, with
+    /// their vectors; a key the index does not hold, or no passage, takes none.
+    pub(crate) fn put_embedded(&mut self, key: &[u8], path: &str, passages: Vec<PassageVector>) {
         let Some(&id) = self.by_key.get(key) else { return };
-        match self.embedded.get_mut(path) {
-            Some(by_doc) => {
-                by_doc.insert(id, vector);
-            }
-            None => {
-                self.embedded.insert(path.to_owned(), BTreeMap::from([(id, vector)]));
-            }
+        if passages.is_empty() {
+            return;
         }
+        self.embedded.entry(path.to_owned()).or_default().insert(id, passages);
     }
 
-    /// The embedded vectors it holds, of every automatic embedding field.
+    /// The embedded passages it holds, of every automatic embedding field.
     pub(crate) fn embedded_count(&self) -> u64 {
-        self.embedded.values().map(|by_doc| by_doc.len() as u64).sum()
+        let per_doc = |by_doc: &BTreeMap<u32, Vec<PassageVector>>| {
+            by_doc.values().map(|p| p.len() as u64).sum::<u64>()
+        };
+        self.embedded.values().map(per_doc).sum()
     }
 
-    /// The vector of the automatic embedding field at `path` of the document of `key`.
+    /// The vector of the first passage of the automatic embedding field at `path` of the document
+    /// of `key`: the vector of the whole text without `chunking`.
     pub fn embedded_vector(&self, key: &[u8], path: &str) -> Option<&[f32]> {
+        self.embedded_passages(key, path)?.first().map(|p| p.vector.as_slice())
+    }
+
+    /// The passages of the automatic embedding field at `path` of the document of `key`.
+    pub fn embedded_passages(&self, key: &[u8], path: &str) -> Option<&[PassageVector]> {
         let id = self.by_key.get(key)?;
         self.embedded.get(path)?.get(id).map(Vec::as_slice)
     }
 
-    /// [`MemIndex::embedded_vector`] of document number `doc`.
-    pub(crate) fn embedded_of(&self, doc: u32, path: &str) -> Option<&[f32]> {
+    /// [`MemIndex::embedded_passages`] of document number `doc`.
+    pub(crate) fn embedded_of(&self, doc: u32, path: &str) -> Option<&[PassageVector]> {
         self.embedded.get(path)?.get(&doc).map(Vec::as_slice)
     }
 
@@ -773,7 +780,8 @@ impl MemIndex {
             .embedded
             .iter()
             .map(|(name, by_doc)| {
-                name.len() + by_doc.values().map(|v| 4 + 4 * v.len()).sum::<usize>()
+                let passages = by_doc.values().flatten();
+                name.len() + passages.map(|p| 16 + 4 * p.vector.len()).sum::<usize>()
             })
             .sum();
         let terms: usize = self.sparse.iter().map(|(name, f)| name.len() + f.memory_bytes()).sum();

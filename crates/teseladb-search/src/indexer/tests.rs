@@ -500,6 +500,26 @@ fn values_left_out_for_the_tenant_cap_are_embedded_once_it_leaves_room() {
     assert_eq!((ix.passages_indexed(), ix.held_documents()), (1, 0));
 }
 
+/// 026 FR-071: a batch of a `search` index embeds documents until it read the tokens the tenant's
+/// `embedTokensPerSecond` leaves it; the documents after are indexed by their text and wait, and the next batches
+/// embed them with no new version, so that a long load embeds at the tenant's pace and the index runs behind.
+#[test]
+fn a_batch_embeds_at_most_the_tokens_the_tenant_leaves_it() {
+    let mut ix = Indexer::new(auto_definition());
+    let mut source = FakeSource::new(64).with_token_room(2);
+    let changes = [texts(1, "gato", "perro"), texts(2, "raton", "pez"), texts(3, "oso", "lobo")];
+    ix.apply_with(changes, &mut source).expect("applied");
+    assert_eq!((ix.passages_indexed(), ix.held_documents()), (2, 2));
+    assert_eq!(source.spent(), 2);
+    assert_eq!(ix.embedded_vector(&[2], "e"), None);
+    ix.apply_with([], &mut source).expect("applied");
+    assert_eq!((ix.passages_indexed(), ix.held_documents()), (4, 1));
+    ix.apply_with([], &mut source).expect("applied");
+    assert_eq!((ix.passages_indexed(), ix.held_documents()), (6, 0));
+    assert_eq!(ix.embedded_vector(&[3], "e"), Some(&want("lobo")[..]));
+    assert_eq!(source.spent(), 6);
+}
+
 /// 026 FR-047 (T091): an index without an automatic embedding field creates no job and takes no
 /// step, and its segments score as before.
 #[test]

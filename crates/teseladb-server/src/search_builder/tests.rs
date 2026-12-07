@@ -243,6 +243,8 @@ fn a_batch_keeps_to_the_tenant_limits_of_the_embeddings() {
     >| {
         let e = e.expect("the server embeds");
         seen = Some(e.passage_cap());
+        // A batch embeds about a second of the tenant's tokens; the documents after wait for the next one.
+        assert_eq!(e.token_room(), Some(1_000));
         // 1 100 tokens at 1 000 a second: the bucket held one second, 100 ms of tokens are owed.
         e.spent(1_100);
         Ok(())
@@ -257,6 +259,7 @@ fn a_batch_keeps_to_the_tenant_limits_of_the_embeddings() {
     >| {
         let e = e.expect("the server embeds");
         assert_eq!(e.passage_cap(), None);
+        assert_eq!(e.token_room(), Some(1_000));
         e.job(&field(None));
         Ok(())
     })
@@ -264,6 +267,15 @@ fn a_batch_keeps_to_the_tenant_limits_of_the_embeddings() {
     // The second batch waited for the tokens before it ran.
     assert_eq!(limiter.embed_wait(7, limiter.now()), std::time::Duration::ZERO);
     assert!(limiter.usage(7).throttled_seconds > 0.0);
+    // Without `embedTokensPerSecond` a batch embeds what it has.
+    let uncapped = TenantBudget { limiter: &limiter, tenant: 8, rate: 0, cap: Some(3) };
+    with_embedder(Some(uncapped), &[pin(&file)], &mut |e: Option<
+        &mut dyn DocumentEmbedder<'_>,
+    >| {
+        assert_eq!(e.expect("the server embeds").token_room(), None);
+        Ok(())
+    })
+    .unwrap();
 }
 
 /// 026 FR-017: the manifest of a segment records the pin the catalog keeps.

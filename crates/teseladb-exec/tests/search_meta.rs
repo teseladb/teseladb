@@ -240,3 +240,22 @@ fn the_reference_checks_the_limit_and_filter_of_vector_search_first() {
         (9, "$vectorSearch value must be an object. Found: int".to_owned())
     );
 }
+
+const PASSAGE_MISSING: &str =
+    "query requires $vectorSearch passage metadata, but it is not available";
+
+/// 026 FR-041 (`contracts/chunking.md`): `$search` with a `vectorSearch` operator gives the best
+/// passage as `$vectorSearch` does, at any depth of its operators; without one the passage is
+/// refused before running, as before.
+#[test]
+fn search_with_the_vector_search_operator_gives_the_passage() {
+    let passage = || meta("p", "vectorSearchPassage");
+    let op = Document::new().with("path", "body").with("query", "bicicleta");
+    let top = Document::new().with("$search", Document::new().with("vectorSearch", op.clone()));
+    assert_eq!(run(vec![top, passage()]).expect("runs").len(), 2);
+    let should = Value::Array(vec![Document::new().with("vectorSearch", op).into()]);
+    let compound = Document::new().with("compound", Document::new().with("should", should));
+    let nested = Document::new().with("$search", compound);
+    assert_eq!(run(vec![nested, passage()]).expect("runs").len(), 2);
+    assert_eq!(message(run(vec![search(), passage()])), (40218, PASSAGE_MISSING.to_owned()));
+}

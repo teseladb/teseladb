@@ -263,6 +263,10 @@ impl<'m> EmbedSource for Embedder<'_, 'm> {
         self.0.passage_cap()
     }
 
+    fn token_room(&self) -> Option<u64> {
+        self.0.token_room()
+    }
+
     fn spent(&mut self, tokens: u64) {
         self.0.spent(tokens);
     }
@@ -1337,7 +1341,8 @@ fn catch_up_with<B: Backend + ?Sized>(
     let target = backend.read_mark().map_or_else(|| backend.cluster_mark(), |m| m.at);
     let lag = target.physical.saturating_sub(built.applied.physical);
     INDEXER_LAG_MS.store(lag, Ordering::Relaxed);
-    // The lag of this index's embedding (026 FR-045): how far behind it was, and the documents it applies now.
+    // The lag of this index's embedding (026 FR-045): how far behind it is, and the documents it applies now; once
+    // it reaches the mark, what is still not embedded ([`settled_lag`]).
     built.lag_ms = lag_ms(target, built.applied, built.defined_ms);
     built.lag_documents = 0;
     loop {
@@ -1359,6 +1364,9 @@ fn catch_up_with<B: Backend + ?Sized>(
         let reached = segments_reached(ranges.iter().map(|r| r.resolved), target);
         let applied = apply_changes(backend, built, ranges)?;
         built.lag_documents = built.lag_documents.saturating_add(applied);
+        if reached {
+            (built.lag_ms, built.lag_documents) = settled_lag(built, target);
+        }
         progress(built)?;
         if reached {
             return Ok(target);
@@ -1466,6 +1474,19 @@ fn embedded_through(built: &Built) -> Hlc {
         Some(v) if v <= built.applied => just_below(v),
         _ => built.applied,
     }
+}
+
+/// The lag of segments `built` that applied every version up to `target` (026 FR-045): the time from the mark they
+/// hold every vector up to, and the documents still without their vectors, those that wait for room under the
+/// tenant's cap or for the vectors or terms of their version. Nothing once everything is embedded.
+fn settled_lag(built: &Built, target: Hlc) -> (u64, u64) {
+    let waiting = match (&built.derived, &built.indexer) {
+        (None, _) => 0,
+        (Some(_), Segments::Vector(ix)) => ix.waiting_versions().len(),
+        (Some(_), Segments::Search(ix)) => ix.waiting_terms().len(),
+    } as u64;
+    let documents = built.indexer.held_documents().saturating_add(waiting);
+    (lag_ms(target, embedded_through(built), built.defined_ms), documents)
 }
 
 /// The mark right below `v`.
@@ -1786,7 +1807,12 @@ fn answer<B: Backend + ?Sized>(
             (Segments::Search(ix), true) => ix.meta(spec).map(|d| Ranked::read(vec![plain(d)])),
             (Segments::Search(ix), false) => ix
                 .rank(spec, limit)
-                .map(|found| {
+                .map(|mut found| {
+                    // The text of a passage is read from the document (026 FR-041), which
+                    // `rank` leaves out.
+                    for f in found.iter_mut().filter(|f| f.passage.is_some()) {
+                        f.doc = ix.document_of(&f.key).cloned().unwrap_or_default();
+                    }
                     let keys = found.iter().map(|f| f.key.clone()).collect();
                     let metas = scored(found, SEARCH_SCORE).into_iter().map(|s| s.meta).collect();
                     (metas, keys)
@@ -2387,6 +2413,32 @@ mod tests {
         fn step_tokens(&self) -> u32 {
             64
         }
+    }
+
+    /// A source whose batches embed at most 5 tokens.
+    struct RoomSource;
+
+    impl teseladb_search::embed_source::EmbedSource for RoomSource {
+        type Job = Words;
+        fn job(&mut self, _: &AutoEmbedField) -> Words {
+            Words(0)
+        }
+        fn step_tokens(&self) -> u32 {
+            64
+        }
+        fn token_room(&self) -> Option<u64> {
+            Some(5)
+        }
+    }
+
+    /// 026 FR-071: the source the indexer takes from a backend's embedder keeps the tokens a batch may embed.
+    #[test]
+    fn the_indexer_sees_the_token_room_of_the_backend() {
+        let mut source = RoomSource;
+        let embedder: &mut dyn DocumentEmbedder<'_> = &mut source;
+        assert_eq!(EmbedSource::token_room(&Embedder(embedder)), Some(5));
+        let mut words = WordsSource;
+        assert_eq!(EmbedSource::token_room(&Embedder(&mut words)), None);
     }
 
     /// The segments of an index named `semantic` with an `autoEmbed` field over `body` of the static model, over

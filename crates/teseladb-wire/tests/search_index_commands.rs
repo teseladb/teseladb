@@ -2166,13 +2166,13 @@ fn the_listing_shows_the_embedding_of_each_auto_embed_index() {
     let made = create(&mut m, "c", vec![one, two, index("plain", dynamic(true))]);
     assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
     let first = shown_model(MODEL_STATIC_MULTILINGUAL_1, 1);
-    // This node embeds no document (`embeds_documents` is false): the one document of the
-    // collection waits for its vectors in both indexes.
+    // The segments reached the read's mark and no document waits for room or for derived
+    // vectors: no lag (026 FR-045), as after an update that embedded everything.
     let want_one = first
         .clone()
         .with("models", Value::Array(vec![first.clone().into()]))
         .with("lagMillis", Value::Int64(0))
-        .with("lagDocuments", Value::Int64(1))
+        .with("lagDocuments", Value::Int64(0))
         .with("failedDocuments", Value::Int64(0))
         .with("sendsTextOutside", false);
     let encoder = shown_model(MODEL_ENCODER_EN_1, 2);
@@ -2180,7 +2180,7 @@ fn the_listing_shows_the_embedding_of_each_auto_embed_index() {
         .clone()
         .with("models", Value::Array(vec![encoder.clone().into(), first.clone().into()]))
         .with("lagMillis", Value::Int64(0))
-        .with("lagDocuments", Value::Int64(1))
+        .with("lagDocuments", Value::Int64(0))
         .with("failedDocuments", Value::Int64(0))
         .with("sendsTextOutside", false);
     let command = list(&mut m, &[]);
