@@ -116,6 +116,9 @@ passed_env=()
 while IFS= read -r name; do
   passed_env+=(-e "$name")
 done < <(env | sed -n 's/^\(TESELADB_[A-Za-z0-9_]*\)=.*/\1/p' | grep -v '^TESELADB_LINUX_' || true)
+# The number of threads of the test harness, when the caller sets it: a run with more threads than
+# CPUs is how a test that depends on the load is found.
+[[ -n ${RUST_TEST_THREADS:-} ]] && passed_env+=(-e RUST_TEST_THREADS)
 
 # The kernel's pools of huge pages: /sys/kernel/mm is the engine's, reached from a privileged
 # container.
