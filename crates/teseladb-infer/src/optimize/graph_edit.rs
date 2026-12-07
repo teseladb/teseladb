@@ -265,6 +265,15 @@ impl Editor {
         self.nodes.get_mut(index).and_then(Option::as_mut)
     }
 
+    /// Changes the node of an index with `edit`, as the original's `graph.GetNode(index)->...` on a node an optimizer
+    /// found; an index with no node, removed or never added, is left as it is. The one place that tells the two apart,
+    /// so the optimizers edit the nodes they matched without an `Option` of their own.
+    pub fn edit_node(&mut self, index: usize, edit: impl FnOnce(&mut Node)) {
+        if let Some(node) = self.node_mut(index) {
+            edit(node);
+        }
+    }
+
     /// The indices of the nodes, in the order they were added.
     #[must_use]
     pub fn node_indices(&self) -> Vec<usize> {
@@ -686,12 +695,13 @@ impl Editor {
         let new_name = self.value_name(value).to_string();
         for e in edges {
             let old_name = self.value_name(e.value).to_string();
-            let Some(dst) = self.node_mut(e.dst) else { continue };
-            if e.dst_input < dst.inputs.len() {
-                dst.inputs[e.dst_input] = Some(value);
-            } else {
-                update_implicit_input_name(dst, &old_name, &new_name);
-            }
+            self.edit_node(e.dst, |dst| {
+                if e.dst_input < dst.inputs.len() {
+                    dst.inputs[e.dst_input] = Some(value);
+                } else {
+                    update_implicit_input_name(dst, &old_name, &new_name);
+                }
+            });
         }
     }
 
@@ -715,21 +725,19 @@ impl Editor {
 
     /// Input `input` of a node reads `value`; missing optional inputs before it stay missing.
     pub fn replace_node_input(&mut self, index: usize, input: usize, value: u32) {
-        if let Some(node) = self.node_mut(index) {
+        self.edit_node(index, |node| {
             if node.inputs.len() <= input {
                 node.inputs.resize(input + 1, None);
             }
             node.inputs[input] = Some(value);
-        }
+        });
     }
 
     /// The first node takes the outputs of the second, which goes away, as the original's `FinalizeNodeFusion`.
     pub fn finalize_node_fusion(&mut self, first: usize, second: usize) {
         let outputs = self.node(second).map(|n| n.outputs.clone()).unwrap_or_default();
         self.remove_node(second);
-        if let Some(node) = self.node_mut(first) {
-            node.outputs = outputs;
-        }
+        self.edit_node(first, |node| node.outputs = outputs);
     }
 
     /// Whether [`Editor::finalize_fusion`] may take `nodes`: only their last one's outputs may have readers outside them.
@@ -749,9 +757,7 @@ impl Editor {
         for &n in nodes {
             self.remove_node(n);
         }
-        if let Some(node) = self.node_mut(end) {
-            node.outputs = outputs;
-        }
+        self.edit_node(end, |node| node.outputs = outputs);
     }
 
     /// The nodes of a path of edges from a node, one per step, each step matched by exactly one edge, as the

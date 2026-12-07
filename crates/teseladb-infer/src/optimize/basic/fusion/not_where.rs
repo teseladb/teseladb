@@ -63,10 +63,10 @@ impl RewriteRule for NotWhereFusion {
         let mut wheres: Vec<usize> = graph.output_edges(not).iter().map(|e| e.dst).collect();
         wheres.dedup();
         for w in wheres {
-            if let Some(n) = graph.node_mut(w) {
+            graph.edit_node(w, |n| {
                 n.inputs[0] = Some(condition);
                 n.inputs.swap(1, 2);
-            }
+            });
         }
         graph.remove_node(not);
         Ok(RuleEffect::ModifiedRestOfGraph)

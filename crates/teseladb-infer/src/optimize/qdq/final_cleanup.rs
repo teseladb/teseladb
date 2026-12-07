@@ -104,9 +104,7 @@ fn clean_up_node_sequence(
                     // The node before the pair writes the graph output. The pair alone read its old output (the scale
                     // and zero point of a supported pair are weights, so the one edge in is that of the input), so no
                     // other reader follows it.
-                    if let Some(src) = graph.node_mut(edge.src) {
-                        src.outputs[edge.src_output] = Some(output);
-                    }
+                    graph.edit_node(edge.src, |src| src.outputs[edge.src_output] = Some(output));
                 }
                 _ => {
                     let name = graph.generate_node_name("QDQFinalCleanupTransformer");

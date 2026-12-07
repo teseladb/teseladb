@@ -81,10 +81,10 @@ fn qdq_s8_to_u8(
         q_node.outputs.first().copied().flatten().and_then(|v| graph.value(v)?.ty.clone());
     let ty = quantized_ty.map(|t| crate::model::ValueType { dtype: DataType::U8, shape: t.shape });
     let output = graph.add_value("qdq_s8_to_u8_quant", ty);
-    if let Some(node) = graph.node_mut(q) {
+    graph.edit_node(q, |node| {
         node.outputs[0] = Some(output);
         node.inputs[ZERO_POINT_ID] = Some(zp);
-    }
+    });
     graph.replace_node_input(dq, INPUT_ID, output);
     graph.replace_node_input(dq, ZERO_POINT_ID, zp);
     true

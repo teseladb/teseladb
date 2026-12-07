@@ -624,7 +624,11 @@ fn editor_takes_a_removed_node_as_none() {
         editor.replace_node_input(gone, 0, 0);
         editor.finalize_node_fusion(gone, gone);
         editor.finalize_fusion(&[gone], gone);
+        editor.edit_node(gone, |_| panic!("no node to edit"));
     }
+    let mut edited = false;
+    editor.edit_node(abs, |_| edited = true);
+    assert!(edited);
     assert_eq!(editor.indexed_nodes().count(), before);
     assert!(editor.node(abs).is_some() && editor.node(neg).is_some());
 }

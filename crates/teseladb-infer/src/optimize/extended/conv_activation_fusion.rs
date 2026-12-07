@@ -111,13 +111,13 @@ pub(super) fn add_clip_params(
             "the bounds of the Clip are not constant",
         )
     })?;
-    if let Some(n) = graph.node_mut(node) {
+    graph.edit_node(node, |n| {
         n.attributes.retain(|a| a.name != "activation_params");
         n.attributes.push(Attribute {
             name: "activation_params".to_string(),
             value: AttrValue::Floats(vec![min, max]),
         });
-    }
+    });
     Ok(())
 }
 

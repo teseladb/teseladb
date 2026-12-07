@@ -95,11 +95,11 @@ impl RewriteRule for FuseReluClip {
         match change {
             NewMin::Keep => {}
             NewMin::Attribute => {
-                if let Some(n) = graph.node_mut(clip) {
+                graph.edit_node(clip, |n| {
                     n.attributes.retain(|a| a.name != "min");
                     n.attributes
                         .push(Attribute { name: "min".to_string(), value: AttrValue::Float(0.0) });
-                }
+                });
             }
             NewMin::Input(dtype) => {
                 let base = format!("FuseReluClip_{relu_name}_min_zero_constant");
