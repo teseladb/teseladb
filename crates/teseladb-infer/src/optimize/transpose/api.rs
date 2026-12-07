@@ -451,18 +451,6 @@ impl<'e, 'w, 'a> Api<'e, 'w, 'a> {
         self.create_node(name, op, inputs, outputs, domain)
     }
 
-    /// Adds a copy of a node, of operator `op` of `domain`, reading its inputs and with its attributes; its index.
-    pub fn copy_node(&mut self, source: usize, op: &str, domain: &str) -> usize {
-        let src = self.node(source).clone();
-        let n = self.create_node(&src.name, op, &src.inputs, src.outputs.len(), domain);
-        let node = self.node_mut(n);
-        node.attributes = src.attributes;
-        if normalize_domain(domain) == normalize_domain(&src.domain) {
-            node.version = src.version;
-        }
-        n
-    }
-
     /// Removes a node nothing reads.
     pub fn remove_node(&mut self, n: usize) {
         self.editor.remove_node(n);

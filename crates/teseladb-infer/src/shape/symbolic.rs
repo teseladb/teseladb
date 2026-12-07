@@ -66,16 +66,6 @@ pub fn div_int(a: &Dim, b: i64) -> Dim {
     }
 }
 
-/// A dimension plus a number.
-#[must_use]
-pub fn add_int(a: &Dim, b: i64) -> Dim {
-    match value(a) {
-        Some(x) => x.checked_add(b).map_or(Dim::Unknown, dim),
-        None if b == 0 => a.clone(),
-        None => Dim::Unknown,
-    }
-}
-
 /// The product of the dimensions from `from` to `upto`, not included.
 #[must_use]
 pub fn multiply_dims(dims: &[Dim], from: usize, upto: usize) -> Dim {

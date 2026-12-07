@@ -20,6 +20,7 @@ use crate::model::{AttrValue, Loaded, load};
 use crate::onnx::{Limits, NoExternalFiles};
 use crate::tensor::{DataType, Dim};
 
+mod formats;
 mod propagation;
 mod standard_tensor;
 

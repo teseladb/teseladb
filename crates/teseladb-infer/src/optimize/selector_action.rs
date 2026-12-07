@@ -115,12 +115,6 @@ impl NodesToOptimize {
         self.variadic_input
     }
 
-    /// Whether the last output is variadic.
-    #[must_use]
-    pub fn has_variadic_output(&self) -> bool {
-        self.variadic_output
-    }
-
     /// How many nodes feed the variadic input.
     #[must_use]
     pub fn num_variadic_inputs(&self) -> usize {
@@ -670,16 +664,6 @@ impl SelectorActionRegistry {
                 })
                 .collect(),
             selector: Some(selector),
-            action,
-        });
-    }
-
-    /// Adds an action with no selector.
-    pub fn register_action(&mut self, name: &str, action: Box<dyn Action>) {
-        self.entries.push(Entry {
-            name: name.to_string(),
-            ops_and_versions: Vec::new(),
-            selector: None,
             action,
         });
     }

@@ -254,20 +254,6 @@ impl KernelCreateInfo {
         (self.create)(&KernelInfo::new(node, graph, &self.def).with_constant_inputs(constants))
     }
 
-    /// Builds the kernel of `node` of `graph` for the math kernels of `cpu`.
-    ///
-    /// # Errors
-    ///
-    /// The [`KernelError`] of a node the kernel refuses.
-    pub fn create_for(
-        &self,
-        node: &Node,
-        graph: &Graph,
-        cpu: CpuTarget,
-    ) -> Result<Box<dyn OpKernel>, KernelError> {
-        (self.create)(&KernelInfo::new(node, graph, &self.def).with_cpu(cpu))
-    }
-
     /// Builds the kernel of `node` of `graph` for the math kernels of `cpu`, which sees `constants`, the graph's
     /// constant tensors by value.
     ///
