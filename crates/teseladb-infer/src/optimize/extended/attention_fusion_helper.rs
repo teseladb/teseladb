@@ -94,11 +94,11 @@ fn check_slice_parameters(
     input_indices: &[usize],
     expected: &[i64],
 ) -> bool {
-    let Some(&last) = input_indices.last() else { return false };
-    if input_count(graph, slice) <= last {
-        return false;
-    }
+    let count = input_count(graph, slice);
     input_indices.iter().zip(expected).all(|(&i, &e)| {
+        if i >= count {
+            return false;
+        }
         let input = input_at(graph, slice, i);
         if e >= INT_MAX {
             tensor_from_initializer(graph, weights, input)
@@ -237,7 +237,7 @@ pub(super) fn match_gemm_subgraph(
 }
 
 /// The original's `ValidateGemmInitializer`: the constant weights of a `Gemm` of `hidden_size` columns, or three times
-/// as many before the split of q, k and v.
+/// as many before the split of q, k and v. The bias is a weight: [`match_gemm_subgraph`] found the `Gemm` with it.
 pub(super) fn validate_gemm_initializer(
     graph: &Editor,
     gemm: usize,
@@ -247,8 +247,7 @@ pub(super) fn validate_gemm_initializer(
     let bias = input_at(graph, gemm, 2);
     let weights = input_at(graph, gemm, 1);
     let bias_length = if is_before_split { 3 } else { 1 } * hidden_size;
-    is_initializer(graph, bias)
-        && validate_shape(graph, bias, &[bias_length])
+    validate_shape(graph, bias, &[bias_length])
         && is_initializer(graph, weights)
         && validate_shape(graph, weights, &[hidden_size, bias_length])
 }
@@ -585,8 +584,8 @@ pub(super) fn match_input_mask_subgraph_distil_bert(
         return None;
     }
     let root = input_at(graph, shape_1, 0);
+    // A node without outputs has no output 0 for the root to be.
     if root != input_at(graph, shape_2, 0)
-        || graph.node(layer_norm).is_none_or(|n| n.outputs.is_empty())
         || root != output0(graph, layer_norm)
         || input_count(graph, concat) != 4
     {
@@ -697,16 +696,14 @@ fn check_distil_bert_reshape_shape(
     reshape: usize,
     hidden_size: i64,
 ) -> Option<usize> {
-    let concat = graph.input_node(reshape, 1)?;
-    if graph.node(concat).is_none_or(|n| n.op_type != "Concat") || input_count(graph, concat) != 3 {
-        return None;
-    }
-    let p = graph.find_path(
+    let [concat, record] = graph.find_path_of(
         reshape,
         true,
         &[step(0, 1, "Concat", CONCAT), step(0, 0, "Unsqueeze", UNSQUEEZE)],
     )?;
-    let record = p[1];
+    if input_count(graph, concat) != 3 {
+        return None;
+    }
     let value = |i: usize| tensor_from_initializer(graph, weights, input_at(graph, concat, i));
     (value(1)? == [-1] && value(2)? == [hidden_size]).then_some(record)
 }
@@ -833,11 +830,9 @@ pub(super) fn check_nodes_in_path_k(
     if !only_internal(graph, k_reshape) || !only_internal(graph, k_transpose) {
         return false;
     }
-    let Some(perm) = graph.node(k_transpose).and_then(|n| ints_attribute(n, "perm")) else {
-        return false;
-    };
     let expected: [i64; 4] = if transpose_optimized_pattern { [0, 2, 1, 3] } else { [0, 2, 3, 1] };
-    perm == expected && reshapes_to_heads(graph, weights, k_reshape, num_heads, head_size)
+    has_ints(graph, k_transpose, "perm", &expected)
+        && reshapes_to_heads(graph, weights, k_reshape, num_heads, head_size)
 }
 
 /// The original's `CastMaskToInt32`: a `Cast` of the mask to 32-bit integers; its output.

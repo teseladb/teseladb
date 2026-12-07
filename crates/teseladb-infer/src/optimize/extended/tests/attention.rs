@@ -9,6 +9,7 @@
 use super::*;
 use crate::optimize::extended::AttentionFusion;
 
+mod edits;
 mod graphs;
 
 fn run_attention_fusion(g: &mut Graph, w: &mut Vec<Weight<'static>>) {
