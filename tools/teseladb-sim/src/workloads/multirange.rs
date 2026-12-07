@@ -18,6 +18,7 @@
 //! linearizability checkers.
 
 use std::cell::RefCell;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
@@ -33,7 +34,7 @@ use teseladb_range::host::{
 };
 use teseladb_range::mutate::Outcome;
 use teseladb_range::read::ReadConcern;
-use teseladb_range::sm::RangeSm;
+use teseladb_range::sm::{RangeOpening, RangeSm};
 use teseladb_range::snapshot::{Assembler, local_interval, split};
 use teseladb_types::{GroupId, Nanos, NodeId};
 
@@ -295,6 +296,9 @@ pub struct MultiRangeWorkload {
     empty_violation: Option<Violation>,
     /// The history window of every host, when shorter than the default day (007 FR-019).
     gc_ttl_ms: Option<u64>,
+    /// The openings in progress of the ranges of each node, with the bounds they open: each goes
+    /// on from the block it missed, as the server's do.
+    openings: BTreeMap<(u32, GroupId), (Bounds, RangeOpening)>,
 }
 
 impl MultiRangeWorkload {
@@ -347,6 +351,7 @@ impl MultiRangeWorkload {
             opened_empty: BTreeSet::new(),
             empty_violation: None,
             gc_ttl_ms: None,
+            openings: BTreeMap::new(),
         }
     }
 
@@ -577,6 +582,8 @@ impl MultiRangeWorkload {
             .map(|(g, (s, e))| (*g, s.clone(), e.clone()))
             .collect();
         missing.sort_by(|a, b| a.1.cmp(&b.1));
+        // An opening of a range no longer missing here is dropped with the view it holds.
+        self.openings.retain(|(n, g), _| *n != node || missing.iter().any(|(m, ..)| m == g));
         for (g, start, end) in missing {
             let Some(c) = w.cluster_core(node, core) else { return };
             let uncut = c
@@ -591,7 +598,21 @@ impl MultiRangeWorkload {
                 return;
             }
             let Some(lsm) = w.nodes[node as usize].cores[core as usize].lsm.clone() else { return };
-            let Ok(Some(mut sm)) = RangeSm::try_open(g, start, end, lsm) else { return };
+            let bounds = (start, end);
+            let (_, opening) = match self.openings.entry((node, g)) {
+                Entry::Occupied(o) if o.get().0 == bounds => o.into_mut(),
+                Entry::Occupied(mut o) => {
+                    let fresh = RangeOpening::new(g, bounds.0.clone(), bounds.1.clone(), lsm);
+                    o.insert((bounds, fresh));
+                    o.into_mut()
+                }
+                Entry::Vacant(v) => {
+                    let fresh = RangeOpening::new(g, bounds.0.clone(), bounds.1.clone(), lsm);
+                    v.insert((bounds, fresh))
+                }
+            };
+            let Ok(Some(mut sm)) = opening.poll() else { return };
+            self.openings.remove(&(node, g));
             sm.expect_snapshot();
             if let Some(catalog) = &w.embed_catalog {
                 sm.set_embed_catalog(catalog.clone());
@@ -1554,6 +1575,8 @@ impl Workload for MultiRangeWorkload {
             rec.ended = Some(now);
         }
         self.hosts.remove(&node);
+        // Its openings went with its LSM.
+        self.openings.retain(|(n, _), _| *n != node);
         // Its replicas open again at the restart, each as its state then says.
         self.opened_empty.retain(|(n, _)| *n != node);
         // The server's idle flush starts again with the node: one done before the crash does not

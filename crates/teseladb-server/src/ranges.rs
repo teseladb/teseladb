@@ -15,14 +15,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use teseladb_lsm::Lsm;
+use teseladb_lsm::{Lsm, LsmError};
 use teseladb_meta::command::Group0Command;
 use teseladb_meta::group0::{Group0Sm, RangeDesc, ReplicaRole};
 use teseladb_meta::meta2::{Meta2Sm, in_interval};
 use teseladb_multiraft::{GroupDesc, MultiRaftCore, OpId, StateMachine};
 use teseladb_raft::{Role, Status};
 use teseladb_range::host::RangeHost;
-use teseladb_range::sm::RangeSm;
+use teseladb_range::sm::{RangeOpening, RangeSm};
 use teseladb_types::{GroupId, Nanos, NodeId};
 use teseladb_wire::commands::parameters;
 
@@ -398,6 +398,10 @@ pub struct Replicas {
     fresh_away: Vec<BornAway>,
     /// The catalog of the indexes with derived writes every replica of the core asks (026 FR-065).
     embed: std::rc::Rc<crate::embed_ranges::RangeCatalog>,
+    /// The openings of ranges waiting for the disk, with the bounds they open: each goes on from
+    /// the block it missed. Started again at each attempt, an opening whose local keys took more
+    /// blocks than the cache kept at once never ended (026 T375).
+    openings: BTreeMap<GroupId, (Vec<u8>, Vec<u8>, RangeOpening)>,
 }
 
 /// A range born on a core for another one (007 FR-040): the range, its target core and its
@@ -493,6 +497,28 @@ fn tell_open(
     tell_range(crate::log::Level::Info, "a core's replica of a range", g, &attr);
 }
 
+/// The next step of the opening of range `d` kept in `openings`, started now if there is none
+/// of its bounds: the replica once every local key it needs was read, `Ok(None)` while a block
+/// is missing. An opening that ended leaves `openings`: a replica built from it and not created
+/// is read again at the next attempt, from the LSM as it is then.
+fn poll_opening(
+    openings: &mut BTreeMap<GroupId, (Vec<u8>, Vec<u8>, RangeOpening)>,
+    d: &RangeDesc,
+    lsm: &Rc<RefCell<Lsm>>,
+) -> Result<Option<RangeSm>, LsmError> {
+    let same = |(s, e, _): &(Vec<u8>, Vec<u8>, RangeOpening)| *s == d.start && *e == d.end;
+    if !openings.get(&d.group).is_some_and(same) {
+        let opening = RangeOpening::new(d.group, d.start.clone(), d.end.clone(), lsm.clone());
+        openings.insert(d.group, (d.start.clone(), d.end.clone(), opening));
+    }
+    let (_, _, opening) = openings.get_mut(&d.group).expect("inserted above");
+    let opened = opening.poll();
+    if !matches!(opened, Ok(None)) {
+        openings.remove(&d.group);
+    }
+    opened
+}
+
 impl Replicas {
     /// The replicas of core `core` of node `me`; a range splits at `split_bytes`.
     pub fn new(me: NodeId, core: u16, split_bytes: u64) -> Replicas {
@@ -530,6 +556,7 @@ impl Replicas {
             born_away: BTreeSet::new(),
             fresh_away: Vec::new(),
             embed: std::rc::Rc::default(),
+            openings: BTreeMap::new(),
         }
     }
 
@@ -770,8 +797,7 @@ impl Replicas {
                 tell_open(&mut self.open_told, g, here, "waits for its parent to open");
                 continue;
             }
-            let sm = RangeSm::try_open(d.group, d.start.clone(), d.end.clone(), lsm.clone());
-            let Ok(Some(mut sm)) = sm else {
+            let Ok(Some(mut sm)) = poll_opening(&mut self.openings, d, lsm) else {
                 tell_open(&mut self.open_told, g, here, "waits for the disk");
                 break;
             };
@@ -875,6 +901,10 @@ impl Replicas {
         }
         let (open, descs) = (&self.open, &self.descs);
         self.open_told.retain(|g, _| !open.contains(g) && descs.contains_key(g));
+        let (open, held, retired) = (&self.open, &self.held, &self.retired);
+        self.openings.retain(|g, _| {
+            !open.contains(g) && !held.contains(g) && !retired.contains(g) && descs.contains_key(g)
+        });
     }
 
     /// Takes the ranges this core's replicas cut, or are about to cut, that Group 0 gives

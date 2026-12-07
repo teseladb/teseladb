@@ -125,6 +125,18 @@ fn the_io_a_read_runs_keeps_its_completions_for_the_node_seed_1200() {
     passes(FaultPlan::Default, 1200);
 }
 
+/// Seeds 599 and 1323: one node lost for good to a damaged log; another one restarted and
+/// reopened only its first range. The opening of the next one read its local keys again from the
+/// first one at each attempt, and the waiting derived writes took more blocks than the cache
+/// kept: it never ended, four ranges kept one live replica, and no write was answered after the
+/// heal. An opening goes on from the block it missed (`RangeOpening`).
+#[test]
+fn a_restarted_node_reopens_every_range_whatever_its_local_keys_seeds_599_1323() {
+    for seed in [599, 1323] {
+        passes(FaultPlan::Default, seed);
+    }
+}
+
 #[test]
 fn with_the_inference_threads_slow_and_failing_the_graph_index_and_its_rerank_keep_the_oracle() {
     passes(FaultPlan::None, 2);

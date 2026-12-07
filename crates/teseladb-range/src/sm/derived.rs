@@ -47,7 +47,7 @@ use teseladb_embed::derived::{
 };
 use teseladb_hlc::Hlc;
 use teseladb_keys::KeyBuilder;
-use teseladb_lsm::{EntryWrite, Kind, Lsm, LsmError, Step};
+use teseladb_lsm::{EntryWrite, Kind, Lsm, LsmError, Scan, Step, View};
 use teseladb_multiraft::{ApplyCtx, ApplyError};
 use teseladb_types::GroupId;
 
@@ -303,24 +303,92 @@ fn below(t: Hlc) -> Hlc {
 /// Local keys with their stored values.
 type LocalPairs = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// A scan of local keys at their last version that keeps its cursor and what it read between
+/// attempts: after a miss it goes on from the block it waited for. Started again from its first
+/// key, a scan whose blocks the cache cannot keep all at once while other reads run never ended,
+/// and the range it opened never opened (026 T375, seed 599).
+pub(super) struct LocalScan {
+    cursor: Scan,
+    out: LocalPairs,
+    done: bool,
+}
+
+impl LocalScan {
+    pub(super) fn new(view: &View, (start, end): (Vec<u8>, Vec<u8>)) -> LocalScan {
+        LocalScan { cursor: view.scan(&start, &end, NEWEST), out: Vec::new(), done: false }
+    }
+
+    /// Reads on until a block is missing (`Ok(false)`: run the I/O and call again) or the end
+    /// (`Ok(true)`).
+    pub(super) fn advance(&mut self, lsm: &RefCell<Lsm>) -> Result<bool, LsmError> {
+        while !self.done {
+            let step = self.cursor.next(&mut lsm.borrow_mut());
+            match step {
+                Step::Item(i) => self.out.push((i.key.clone(), i.value.to_vec())),
+                Step::Done => self.done = true,
+                Step::Failed(e) => return Err(e),
+                Step::Miss(_) => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// What the scan read.
+    pub(super) fn pairs(&self) -> &LocalPairs {
+        &self.out
+    }
+}
+
 /// Reads the local keys of `[start, end)` at their last version; `wait` runs the I/O a missing
 /// block needs and says whether to go on (`false`: `Ok(None)`, try again later).
 fn scan_local(
     lsm: &RefCell<Lsm>,
-    (start, end): (Vec<u8>, Vec<u8>),
+    span: (Vec<u8>, Vec<u8>),
     wait: &mut dyn FnMut(&RefCell<Lsm>) -> bool,
 ) -> Result<Option<LocalPairs>, LsmError> {
-    let mut cursor = lsm.borrow().view().scan(&start, &end, NEWEST);
-    let mut out = Vec::new();
+    let mut scan = LocalScan::new(&lsm.borrow().view(), span);
     loop {
-        let step = cursor.next(&mut lsm.borrow_mut());
-        match step {
-            Step::Item(i) => out.push((i.key.clone(), i.value.to_vec())),
-            Step::Done => return Ok(Some(out)),
-            Step::Failed(e) => return Err(e),
-            Step::Miss(_) if wait(lsm) => {}
-            Step::Miss(_) => return Ok(None),
+        if scan.advance(lsm)? {
+            return Ok(Some(scan.out));
         }
+        if !wait(lsm) {
+            return Ok(None);
+        }
+    }
+}
+
+/// The reads of [`Derived::load`] in progress, kept between attempts on one view of the LSM.
+pub(super) struct DerivedLoad {
+    range: GroupId,
+    /// The pending versions, the marks, the closed bound and the indexes built.
+    scans: [LocalScan; 4],
+}
+
+impl DerivedLoad {
+    pub(super) fn new(view: &View, range: GroupId) -> DerivedLoad {
+        let pending = (local_key(range, PENDING), local_key(range, PENDING + 1));
+        let spans = [
+            pending,
+            embed_mark_interval(range),
+            mark::closed_bound_interval(range),
+            backfill::backfilled_interval(range),
+        ];
+        DerivedLoad { range, scans: spans.map(|s| LocalScan::new(view, s)) }
+    }
+
+    /// Goes on with the reads: the range's derived state once they all ended, `None` while one
+    /// waits for a block.
+    pub(super) fn poll(&mut self, lsm: &RefCell<Lsm>) -> Result<Option<Derived>, LsmError> {
+        for scan in &mut self.scans {
+            if !scan.advance(lsm)? {
+                return Ok(None);
+            }
+        }
+        let [waiting, marked, closed, built] = &self.scans;
+        Ok(Some(Derived::from_pairs(
+            self.range,
+            [waiting, marked, closed, built].map(LocalScan::pairs),
+        )))
     }
 }
 
@@ -331,31 +399,36 @@ impl Derived {
         range: GroupId,
         wait: &mut dyn FnMut(&RefCell<Lsm>) -> bool,
     ) -> Result<Option<Derived>, LsmError> {
-        let pending_span = (local_key(range, PENDING), local_key(range, PENDING + 1));
-        let (Some(waiting), Some(marked)) = (
-            scan_local(lsm, pending_span, wait)?,
-            scan_local(lsm, embed_mark_interval(range), wait)?,
-        ) else {
-            return Ok(None);
-        };
+        let mut load = DerivedLoad::new(&lsm.borrow().view(), range);
+        loop {
+            if let Some(d) = load.poll(lsm)? {
+                return Ok(Some(d));
+            }
+            if !wait(lsm) {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// The derived state from the pairs of the four intervals [`DerivedLoad`] reads.
+    fn from_pairs(range: GroupId, [waiting, marked, closed, built]: [&LocalPairs; 4]) -> Derived {
         let mut d = Derived::default();
         for (key, value) in waiting {
             let (Some((index, version, document)), Some(track)) =
-                (pending_of(&key), Track::of(&value))
+                (pending_of(key), Track::of(value))
             else {
                 continue;
             };
             d.note(index, (version, document), track);
         }
         for (key, value) in marked {
-            if let Some(m) = crate::local_keys::embed_mark_of(&key, &value) {
+            if let Some(m) = crate::local_keys::embed_mark_of(key, value) {
                 d.marks.insert(m.index, m.mark);
             }
         }
-        if d.load_closed_bound(lsm, range, wait)?.is_none() {
-            return Ok(None);
-        }
-        Ok(d.load_backfilled(lsm, range, wait)?.map(|()| d))
+        d.load_closed_bound(range, closed);
+        d.load_backfilled(built);
+        d
     }
 
     /// The index, document and local key of each version of `puts` and `deletes` at `version`
