@@ -23,7 +23,7 @@ use super::attention_cpu_base::{ChunkSplit, for_each_chunk_split, head_rows, mat
 use super::group_query_attention_helper::{GqaParameters, QK_OUTPUT_TYPES};
 
 /// The fill of the present chunk of a key-value head (the original's `ConcatStateChunkGQA`).
-type CacheFill<'a> = dyn Fn(usize, &mut [f32]) -> Result<(), KernelError> + Sync + 'a;
+type CacheFill<'a> = dyn Fn(usize, &mut [f32]) + Sync + 'a;
 /// The work of a head on its item with the keys or values of its key-value head.
 type HeadWork<'a, T> = dyn Fn(usize, T, &[f32]) -> Result<(), KernelError> + Sync + 'a;
 /// A head's probabilities `(S, M)` and its scores `(S, T)` when the node writes them out.
@@ -93,11 +93,9 @@ fn positive_attr(info: &KernelInfo<'_>, name: &str) -> Result<usize, KernelError
 }
 
 impl GqaAttentionBase {
-    /// The attributes of the node; `has_local` reads `local_window_size`.
-    pub(super) fn new(
-        info: &KernelInfo<'_>,
-        has_local: bool,
-    ) -> Result<GqaAttentionBase, KernelError> {
+    /// The attributes of the node. The original's `has_local` is always true for the operator of the CPU, which reads
+    /// `local_window_size`.
+    pub(super) fn new(info: &KernelInfo<'_>) -> Result<GqaAttentionBase, KernelError> {
         let k_quant_type = kv_quantization_type(info.attr_string_or("k_quant_type", b"NONE")?)?;
         let v_quant_type = kv_quantization_type(info.attr_string_or("v_quant_type", b"NONE")?)?;
         Ok(GqaAttentionBase {
@@ -107,11 +105,7 @@ impl GqaAttentionBase {
             softcap: info.attr_float_or("softcap", 0.0)?,
             do_rotary: info.attr_int_or("do_rotary", 0)? == 1,
             rotary_interleaved: info.attr_int_or("rotary_interleaved", 0)? == 1,
-            local_window_size: if has_local {
-                info.attr_int_or("local_window_size", -1)?
-            } else {
-                -1
-            },
+            local_window_size: info.attr_int_or("local_window_size", -1)?,
             qk_output: info.attr_int_or("qk_output", QK_OUTPUT_TYPES[0])?,
             use_smooth_softmax: info.attr_int_or("smooth_softmax", 0)? == 1,
             k_quant_type,
@@ -152,8 +146,9 @@ pub(super) struct AttentionInputs<'a> {
     pub(super) v: Option<&'a [f32]>,
     pub(super) head_sink: Option<&'a [f32]>,
     pub(super) attention_bias: Option<GqaBias<'a>>,
-    /// The total sequence length of each batch less one.
-    pub(super) seqlens_k: &'a [i32],
+    /// The total sequence length of each batch (its `seqlens_k` plus one), as the operator's checks give them: no
+    /// longer than the present buffers, and outside a first prompt no shorter than the sequence.
+    pub(super) totals: &'a [usize],
 }
 
 /// The outputs of [`GqaAttentionBase::apply_attention`]: `(B, S, N · H)`, and the scores `(B, N, S, T)` when the
@@ -167,7 +162,8 @@ pub(super) struct AttentionOutputs<'a> {
 struct Run<'a> {
     kernel: FloatKernel,
     p: &'a GqaParameters,
-    seqlens_k: &'a [i32],
+    /// The total sequence length of each batch ([`AttentionInputs::totals`]).
+    totals: &'a [usize],
     /// Whether the run has a past.
     has_past: bool,
     /// The sequence length `M` of the present buffers.
@@ -176,32 +172,25 @@ struct Run<'a> {
 
 impl Run<'_> {
     /// The total sequence length of batch `b`.
-    fn total_seqlen(&self, b: usize) -> Result<usize, KernelError> {
-        let k = self.seqlens_k[b];
-        usize::try_from(k)
-            .map(|k| k + 1)
-            .map_err(|_| invalid(format!("GroupQueryAttention: seqlens_k[{b}] = {k} is negative")))
+    fn total_seqlen(&self, b: usize) -> usize {
+        self.totals[b]
     }
 
     /// The past rows batch `b` copies and the offset of its causal mask, as the original's `ComputeAttentionProbs`
-    /// derives them (they differ in a shared-KV prompt, which copies the whole past and masks from 0).
-    fn past_lengths(&self, b: usize) -> Result<(usize, usize), KernelError> {
-        let (p, total_seqlen) = (self.p, self.total_seqlen(b)?);
-        let past_of = |total: usize| {
-            total.checked_sub(p.sequence_length).ok_or_else(|| {
-                invalid("GroupQueryAttention: seqlens_k is smaller than the sequence")
-            })
-        };
-        Ok(if !self.has_past {
+    /// derives them (they differ in a shared-KV prompt, which copies the whole past and masks from 0). Outside a first
+    /// prompt the total holds the sequence ([`AttentionInputs::totals`]).
+    fn past_lengths(&self, b: usize) -> (usize, usize) {
+        let (p, total_seqlen) = (self.p, self.total_seqlen(b));
+        if !self.has_past {
             (0, 0)
         } else if p.kv_sequence_length == 0 {
-            (total_seqlen, if p.is_first_prompt { 0 } else { past_of(total_seqlen)? })
+            (total_seqlen, if p.is_first_prompt { 0 } else { total_seqlen - p.sequence_length })
         } else if p.is_first_prompt {
             (0, 0)
         } else {
-            let past = past_of(total_seqlen)?;
+            let past = total_seqlen - p.sequence_length;
             (past, past)
-        })
+        }
     }
 
     /// The offset in the packed `Q` of batch `b` (0 unpacked).
@@ -217,6 +206,10 @@ impl Run<'_> {
     /// The original's `ConcatStateChunkGQA` of key-value head `i` (batch by head) into its `chunk` of the present: the
     /// first past rows of `past[i]` (unless the present holds the past already) and then the `L` new rows, which
     /// start at `new_offset` of each batch in a packed `Q`.
+    ///
+    /// The operator's checks bound every range: the new rows are those of the inputs, the past rows of a batch
+    /// (its total less the sequence, or its whole total in a shared cache) fit in the past buffer, and they plus the
+    /// new rows fit in the present one, as `check_seqlens_k` of the operator sets out.
     fn concat_chunk(
         &self,
         i: usize,
@@ -224,27 +217,21 @@ impl Run<'_> {
         past_buffer: usize,
         (new, new_offset): (&[f32], usize),
         chunk: &mut [f32],
-    ) -> Result<(), KernelError> {
+    ) {
         let p = self.p;
         let (h, l) = (p.head_size, p.kv_sequence_length);
-        let out_of_range =
-            || invalid("GroupQueryAttention: the key-value caches are shorter than the run reads");
         let batch_index = i / p.kv_num_heads;
-        let past_chunk = self.past_lengths(batch_index)?.0 * h;
+        let past_chunk = self.past_lengths(batch_index).0 * h;
         if let Some(past) = past {
             let from = i * past_buffer * h;
-            let src = past.get(from..from + past_chunk).ok_or_else(out_of_range)?;
-            chunk.get_mut(..past_chunk).ok_or_else(out_of_range)?.copy_from_slice(src);
+            chunk[..past_chunk].copy_from_slice(&past[from..from + past_chunk]);
         }
         let start = if p.is_packed_qkv {
             self.packed_batch_stride() * batch_index + new_offset + l * h * (i % p.kv_num_heads)
         } else {
             l * h * i
         };
-        let src = new.get(start..start + l * h).ok_or_else(out_of_range)?;
-        let dest = chunk.get_mut(past_chunk..past_chunk + l * h).ok_or_else(out_of_range)?;
-        dest.copy_from_slice(src);
-        Ok(())
+        chunk[past_chunk..past_chunk + l * h].copy_from_slice(&new[start..start + l * h]);
     }
 }
 
@@ -284,18 +271,14 @@ impl GqaAttentionBase {
     ) -> Result<(), KernelError> {
         let AttentionOutputs { output, output_qk } = outputs;
         let (s, h) = (p.sequence_length, p.head_size);
+        // The original's check that a shared cache's total fits in the past buffer is the operator's check of the
+        // layout of the cache (a total over the past must be the past plus the new keys, of which a shared one has
+        // none), and a windowed cache takes no shared one.
         let past_buffer = caches.past_buffer_sequence_length;
-        // Shared KV: the total sequence must fit in the past buffer.
-        if p.kv_sequence_length == 0 && p.total_sequence_length > past_buffer {
-            return Err(invalid(format!(
-                "total_seqlen ({}) exceeds past buffer size ({past_buffer}) in shared KV mode",
-                p.total_sequence_length
-            )));
-        }
         let run = Run {
             kernel,
             p,
-            seqlens_k: a.seqlens_k,
+            totals: a.totals,
             has_past: caches.has_past,
             present_buffer: caches.present_buffer_sequence_length,
         };
@@ -307,12 +290,12 @@ impl GqaAttentionBase {
         let (past_k, past_v) = (caches.past.map(|(k, _)| k), caches.past.map(|(_, v)| v));
         let mut probs = vec![0.0f32; p.batch_size * self.num_heads * s * run.present_buffer];
         let key_fill = |kv: usize, chunk: &mut [f32]| {
-            run.concat_chunk(kv, past_k, past_buffer, (new_k, k_offset), chunk)
+            run.concat_chunk(kv, past_k, past_buffer, (new_k, k_offset), chunk);
         };
         let keys = (&mut *caches.present_key, &key_fill as &CacheFill<'_>);
         self.compute_attention_probs(&run, parallel, a, keys, &mut probs, output_qk)?;
         let value_fill = |kv: usize, chunk: &mut [f32]| {
-            run.concat_chunk(kv, past_v, past_buffer, (new_v, v_offset), chunk)
+            run.concat_chunk(kv, past_v, past_buffer, (new_v, v_offset), chunk);
         };
         let values = (&mut *caches.present_value, &value_fill as &CacheFill<'_>);
         self.compute_vx_attention_score(&run, parallel, &probs, values, output)
@@ -356,13 +339,13 @@ impl GqaAttentionBase {
                     if owned.contains(&kv) {
                         let chunk = &mut mine[(kv - owned.start) * width..][..width];
                         if i % factor == 0 {
-                            fill(kv, chunk)?;
+                            fill(kv, chunk);
                         }
                         f(i, item, chunk)?;
                     } else {
                         if scratch.as_ref().is_none_or(|(at, _)| *at != kv) {
                             let mut own = vec![0.0f32; width];
-                            fill(kv, &mut own)?;
+                            fill(kv, &mut own);
                             scratch = Some((kv, own));
                         }
                         let own = scratch.as_ref().map_or(&[][..], |(_, own)| &own[..]);
@@ -403,17 +386,12 @@ impl GqaAttentionBase {
         output: &mut [f32],
     ) -> Result<(), KernelError> {
         let (b, s, h, n) = (p.batch_size, p.sequence_length, p.head_size, self.num_heads);
+        // The shared cache's total fits in the past buffer, as in [`GqaAttentionBase::apply_attention`].
         let past_buffer = caches.past_buffer_sequence_length;
-        if p.kv_sequence_length == 0 && p.total_sequence_length > past_buffer {
-            return Err(invalid(format!(
-                "total_seqlen ({}) exceeds past buffer size ({past_buffer}) in shared KV mode",
-                p.total_sequence_length
-            )));
-        }
         let run = Run {
             kernel,
             p,
-            seqlens_k: a.seqlens_k,
+            totals: a.totals,
             has_past: caches.has_past,
             present_buffer: caches.present_buffer_sequence_length,
         };
@@ -433,13 +411,12 @@ impl GqaAttentionBase {
             run.present_buffer * h,
             &split,
             &|i, key, value| {
-                run.concat_chunk(i, past_k, past_buffer, (new_k, k_offset), key)?;
-                match value {
-                    Some(value) => {
-                        run.concat_chunk(i, past_v, past_buffer, (new_v, v_offset), value)
-                    }
-                    None => Ok(()),
-                }
+                run.concat_chunk(i, past_k, past_buffer, (new_k, k_offset), key);
+                // The values come with the keys: the split is given both caches.
+                value.into_iter().for_each(|value| {
+                    run.concat_chunk(i, past_v, past_buffer, (new_v, v_offset), value);
+                });
+                Ok(())
             },
         )?;
         let (present_key, present_value): (&[f32], &[f32]) =
@@ -447,11 +424,10 @@ impl GqaAttentionBase {
         if output.is_empty() {
             return Ok(());
         }
-        let totals = (0..b).map(|i| run.total_seqlen(i)).collect::<Result<Vec<_>, _>>()?;
-        let (Some(&max_total), Some(&min_total)) = (totals.iter().max(), totals.iter().min())
-        else {
-            return Ok(());
-        };
+        // An output with values has a batch at least.
+        let totals = &a.totals[..b];
+        let max_total = totals.iter().copied().max().unwrap_or(0);
+        let min_total = totals.iter().copied().min().unwrap_or(0);
         let kv_block = (l2_cache_size / (FLOAT_BYTES * L2_CACHE_SHARES * (h + h))).max(1);
         let q_block = kv_block.min(2 * h).min(s);
         let is_prompt = p.is_first_prompt;
@@ -463,9 +439,8 @@ impl GqaAttentionBase {
         } else if p.kv_sequence_length == 0 {
             None
         } else {
-            Some(max_total.checked_sub(s).ok_or_else(|| {
-                invalid("GroupQueryAttention: seqlens_k is smaller than the sequence")
-            })?)
+            // Outside a first prompt the totals hold the sequence.
+            Some(max_total - s)
         };
         let kv_block = kv_block.min(max_total);
         let thread_count = parallel.degree_of_parallelism().max(1);
@@ -547,16 +522,12 @@ impl GqaAttentionBase {
         let (s, h, m) = (run.p.sequence_length, run.p.head_size, run.present_buffer);
         // `bert/gqa_attention_base.h:1338-1417`: `TryParallelFor` over the heads with the cost of one, each copying
         // the keys of its key-value head into the present; with the scores written out each head also writes its
-        // `(S, T)` of them.
+        // `(S, T)` of them. The operator's checks make the sequence and the total positive, and the present buffers
+        // hold the total.
         let qk_len = s * run.p.total_sequence_length;
-        if s * m == 0 {
-            return Ok(());
-        }
         let items: Vec<ProbsItem<'_>> = match output_qk {
-            Some(qk) if qk_len > 0 => {
-                probs.chunks_mut(s * m).zip(qk.chunks_mut(qk_len).map(Some)).collect()
-            }
-            _ => probs.chunks_mut(s * m).map(|out| (out, None)).collect(),
+            Some(qk) => probs.chunks_mut(s * m).zip(qk.chunks_mut(qk_len).map(Some)).collect(),
+            None => probs.chunks_mut(s * m).map(|out| (out, None)).collect(),
         };
         self.for_each_head_with_cache(
             parallel,
@@ -581,10 +552,10 @@ impl GqaAttentionBase {
         let p = run.p;
         let (s, h, m) = (p.sequence_length, p.head_size, run.present_buffer);
         let alpha = if self.scale == 0.0 { 1.0 / (h as f32).sqrt() } else { self.scale };
-        let qk_kind = if qk.is_some() { self.qk_output_kind() } else { QkOutput::None };
+        let qk_kind = self.qk_output_kind();
         let (batch_index, head_index) = (i / self.num_heads, i % self.num_heads);
-        let total_seqlen = run.total_seqlen(batch_index)?;
-        let causal_past_seqlen = run.past_lengths(batch_index)?.1;
+        let total_seqlen = run.total_seqlen(batch_index);
+        let causal_past_seqlen = run.past_lengths(batch_index).1;
         let k = &keys[..total_seqlen * h];
         let q_start = if p.is_packed_qkv {
             run.packed_batch_stride() * batch_index + s * h * head_index
@@ -621,24 +592,29 @@ impl GqaAttentionBase {
                 &bias.data[offset..offset + bt]
             });
             let sink = a.head_sink.map(|sink| sink[head_index]);
-            let qk_row = qk.as_deref_mut().map(|qk| &mut qk[seq * t..(seq + 1) * t]);
+            let qk_row = qk.as_deref_mut().map(|qk| (qk_kind, &mut qk[seq * t..(seq + 1) * t]));
             let row_run =
                 RowRun { causal_length: causal_past_seqlen + seq + 1, total_seqlen, bias, sink };
-            self.softmax_row(run.kernel, &mut row[..total_seqlen], &row_run, qk_kind, qk_row)?;
+            self.softmax_row(run.kernel, &mut row[..total_seqlen], &row_run, qk_row)?;
         }
         Ok(())
     }
 
     /// One row of scores of [`GqaAttentionBase::compute_attention_probs`]: the local window, the softcap, the bias,
-    /// the causal zeros and the softmax, with the scores written out before or after the softmax when asked.
+    /// the causal zeros and the softmax, with the scores written out into `qk_row` before or after the softmax as its
+    /// kind asks.
     fn softmax_row(
         &self,
         kernel: FloatKernel,
         row: &mut [f32],
         r: &RowRun<'_>,
-        qk_kind: QkOutput,
-        qk_row: Option<&mut [f32]>,
+        qk_row: Option<(QkOutput, &mut [f32])>,
     ) -> Result<(), KernelError> {
+        let (before, after) = match qk_row {
+            Some((QkOutput::BeforeSoftmax, dest)) => (Some(dest), None),
+            Some((QkOutput::AfterSoftmax, dest)) => (None, Some(dest)),
+            Some((QkOutput::None, _)) | None => (None, None),
+        };
         // A right-padded prompt has positions past its total sequence: their window stops there.
         let effective_causal_length = r.causal_length.min(r.total_seqlen);
         let window = usize::try_from(self.local_window_size).ok();
@@ -657,10 +633,7 @@ impl GqaAttentionBase {
                 .for_each(|(x, y)| *x += y);
         }
         row[effective_causal_length..r.total_seqlen].fill(0.0);
-        let mut qk_row = qk_row;
-        if qk_kind == QkOutput::BeforeSoftmax
-            && let Some(dest) = qk_row.as_deref_mut()
-        {
+        if let Some(dest) = before {
             copy_scores(row, dest);
         }
         let mode = if self.use_smooth_softmax || r.sink.is_some() {
@@ -671,9 +644,7 @@ impl GqaAttentionBase {
         let window_input = row[start..start + width].to_vec();
         func::softmax(kernel, &window_input, &mut row[start..start + width], width, mode)
             .map_err(math_error)?;
-        if qk_kind == QkOutput::AfterSoftmax
-            && let Some(dest) = qk_row
-        {
+        if let Some(dest) = after {
             copy_scores(row, dest);
         }
         Ok(())
@@ -704,7 +675,7 @@ impl GqaAttentionBase {
             (present_value, m * h, fill),
             &vx_cost(s, h, m),
             &|i, rows: StridedMut<'_, f32>, values| {
-                let total_seqlen = run.total_seqlen(i / n)?;
+                let total_seqlen = run.total_seqlen(i / n);
                 Gemm {
                     trans_a: Transpose::No,
                     trans_b: Transpose::No,

@@ -140,6 +140,8 @@ struct Node {
     bias: Option<(usize, usize)>,
     rotary: bool,
     softcap: Option<f32>,
+    /// The node's `scale`, its default (one over the root of the head size) when absent.
+    scale: Option<f32>,
 }
 
 const BASE: Node = Node {
@@ -157,6 +159,7 @@ const BASE: Node = Node {
     bias: None,
     rotary: false,
     softcap: None,
+    scale: None,
 };
 
 /// The outputs of `node` (output, present key, present value) on `path`.
@@ -176,6 +179,9 @@ fn outputs(node: &Node, path: Path) -> Vec<Tensor<'static>> {
     }
     if let Some(cap) = node.softcap {
         t.add_attribute_float("softcap", cap);
+    }
+    if let Some(scale) = node.scale {
+        t.add_attribute_float("scale", scale);
     }
     if node.rotary {
         t.add_attribute_int("do_rotary", 1);
@@ -344,4 +350,56 @@ fn packed_windowed_biased_and_softcapped_nodes_match_on_both_paths() {
         softcap: Some(2.0),
         ..BASE
     });
+}
+
+#[test]
+fn ragged_batches_with_a_bias_or_a_past_and_a_given_scale_match_on_both_paths() {
+    // Ragged batches run one by one on the attention by blocks, each reading its rows of a bias by batch, by batch and
+    // head, or broadcast, and a first prompt over a past copies none of it.
+    let ragged = Node { b: 2, s: 6, kv_len: 6, seqlens_k: vec![3, 5], total: 6, ..BASE };
+    for bias in [(2, 2), (2, 1), (1, 1), (1, 2)] {
+        same_on_every_path(&Node { bias: Some(bias), ..ragged.clone() });
+    }
+    same_on_every_path(&Node {
+        b: 2,
+        s: 4,
+        past: Some(4),
+        kv_len: 4,
+        seqlens_k: vec![2, 3],
+        total: 4,
+        ..BASE
+    });
+    // A scale other than the default, in a decode and in a prompt.
+    same_on_every_path(&Node {
+        b: 2,
+        n: 4,
+        kv_n: 2,
+        past: Some(8),
+        seqlens_k: vec![8, 8],
+        total: 9,
+        scale: Some(0.5),
+        ..BASE
+    });
+    same_on_every_path(&Node { scale: Some(0.25), ..ragged });
+}
+
+#[test]
+fn the_default_scale_is_one_over_the_root_of_the_head_size_on_every_path() {
+    let node = Node { b: 2, s: 5, kv_len: 5, seqlens_k: vec![4, 2], total: 5, h: 16, ..BASE };
+    let given = Node { scale: Some(0.25), ..node.clone() };
+    for path in PATHS {
+        let (default, explicit) = (outputs(&node, path), outputs(&given, path));
+        for (d, e) in default.iter().zip(&explicit) {
+            assert_eq!(d.as_slice::<f32>().unwrap(), e.as_slice::<f32>().unwrap(), "{path:?}");
+        }
+    }
+}
+
+#[test]
+fn a_head_size_of_zero_gives_empty_outputs_on_both_paths() {
+    let node = Node { b: 2, s: 2, h: 0, kv_len: 2, seqlens_k: vec![1, 1], total: 2, ..BASE };
+    same_on_every_path(&node);
+    let out = outputs(&node, Path::Standard);
+    assert_eq!(out[0].shape().dims(), [2, 2, 0]);
+    assert_eq!(out[1].shape().dims(), [2, 1, 2, 0]);
 }

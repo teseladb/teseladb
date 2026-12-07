@@ -231,22 +231,30 @@ impl GroupQueryAttention {
 /// copies no more past rows (`seqlens_k + 1 - S`) than the past buffer holds, follows here from the first: a
 /// non-windowed cache with new keys has `S` of them, and its present holds the past plus `S` rows (a dynamic cache)
 /// or no more than the past (a static one), so `seqlens_k < present` leaves at most the past's rows to copy.
-fn check_seqlens_k(p: &GqaParameters, seqlens_k: &[i32]) -> Result<(), KernelError> {
-    let present = p.seqlen_present_kv_cache as i64;
+///
+/// The totals of the batches (`seqlens_k + 1`) it gives are what the attention reads: no longer than the present
+/// buffers of a non-windowed cache, and outside a first prompt no shorter than the sequence.
+fn check_seqlens_k(p: &GqaParameters, seqlens_k: &[i32]) -> Result<Vec<usize>, KernelError> {
+    let present = p.seqlen_present_kv_cache;
     let windowed = p.is_windowed_kv_cache;
-    for (b, &k) in seqlens_k.iter().enumerate().take(p.batch_size) {
+    let total_of = |b: usize, k: i32| {
         // A windowed cache is shorter than the sequence it serves: its rows are bounded when the step is planned.
-        if k < 0 || (!windowed && i64::from(k) >= present) {
-            return Err(invalid(format!("seqlens_k[{b}] = {k} is out of range [0, {present})")));
-        }
-        if (windowed || !p.is_first_prompt) && i64::from(k) + 1 < p.sequence_length as i64 {
+        let total = usize::try_from(k)
+            .ok()
+            .map(|k| k + 1)
+            .filter(|&total| windowed || total <= present)
+            .ok_or_else(|| {
+                invalid(format!("seqlens_k[{b}] = {k} is out of range [0, {present})"))
+            })?;
+        if (windowed || !p.is_first_prompt) && total < p.sequence_length {
             return Err(invalid(format!(
                 "seqlens_k[{b}] = {k} is too small for sequence_length {}",
                 p.sequence_length
             )));
         }
-    }
-    Ok(())
+        Ok(total)
+    };
+    seqlens_k.iter().take(p.batch_size).enumerate().map(|(b, &k)| total_of(b, k)).collect()
 }
 
 /// The query, key and value of a run laid out by head, the rotary embedding applied.
@@ -560,7 +568,7 @@ impl OpKernel for GroupQueryAttention {
         check_custom_attention_inputs(x.position_ids, x.attention_bias, x.head_sink, &p)?;
         self.check_scales(ctx, p.head_size)?;
         let seqlens_k = x.seqlens_k.as_slice::<i32>()?;
-        check_seqlens_k(&p, seqlens_k)?;
+        let totals = check_seqlens_k(&p, seqlens_k)?;
 
         let (b, s, h, kv_n) = (p.batch_size, p.sequence_length, p.head_size, base.kv_num_heads);
         let present_len = p.seqlen_present_kv_cache;
@@ -611,13 +619,17 @@ impl OpKernel for GroupQueryAttention {
                 past,
                 (&mut present_key, &mut present_value),
             );
+            // The plan's totals are its resident rows plus the step's, so they hold the sequence and fit in the
+            // capacity the attention runs against.
+            let cache_totals: Vec<usize> =
+                window.plan.cache_seqlens_k.iter().map(|&k| k as usize + 1).collect();
             let a = AttentionInputs {
                 q: &laid.q,
                 k: laid.k.as_deref(),
                 v: laid.v.as_deref(),
                 head_sink,
                 attention_bias,
-                seqlens_k: &window.plan.cache_seqlens_k,
+                totals: &cache_totals,
             };
             let outputs = AttentionOutputs { output: &mut output, output_qk: None };
             let staged_capacity = window.plan.staged_capacity;
@@ -662,7 +674,7 @@ impl OpKernel for GroupQueryAttention {
                 v: laid.v.as_deref(),
                 head_sink,
                 attention_bias,
-                seqlens_k,
+                totals: &totals,
             };
             let caches = KvCaches {
                 past,
@@ -695,7 +707,7 @@ pub(super) fn create_with(
     info: &KernelInfo<'_>,
     options: Options,
 ) -> Result<Box<dyn OpKernel>, KernelError> {
-    let base = GqaAttentionBase::new(info, true)?;
+    let base = GqaAttentionBase::new(info)?;
     let sliding_window = if info.attr_int_or("sliding_window_cache", 0)? == 1 {
         let window = usize::try_from(base.local_window_size).ok().filter(|&w| w > 0);
         Some(window.ok_or_else(|| {
