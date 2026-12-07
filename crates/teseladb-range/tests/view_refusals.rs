@@ -1,0 +1,171 @@
+//! The reads a view of a range serves outside the core, and those it sends back to it (005 FR-028, FR-031, 025
+//! FR-023): a view that lacks a resolution of intents begun after it, an intent the read meets, a span the range does
+//! not hold, a mark past the closed one and an expired view each send the read to the core, whatever kind of read it
+//! is. One replica that leads on its own.
+
+mod txn_node;
+
+use std::sync::Arc;
+
+use teseladb_hlc::Hlc;
+use teseladb_keys::zone::Zones;
+use teseladb_lsm::ViewCache;
+use teseladb_range::host::TxnOp;
+use teseladb_range::intents::TxnStatus;
+use teseladb_range::read::ReadConcern;
+use teseladb_range::view::{FastRead, Part, RangeView};
+use teseladb_types::Nanos;
+use txn_node::*;
+
+const LATE: Nanos = Nanos::from_secs(60);
+
+fn every(docs: &[&[u8]]) -> u64 {
+    u64::MAX >> (64 - docs.len())
+}
+
+fn any_block(_: &dyn Zones) -> bool {
+    true
+}
+
+fn no_columns() -> Arc<[String]> {
+    Arc::from(Vec::<String>::new())
+}
+
+/// Each kind of read of `span` at `at` through `view`, at monotonic time `now`: whether each was served.
+fn served(view: &RangeView, span: (&[u8], &[u8]), at: Hlc, now: Nanos) -> [bool; 6] {
+    let mut cache = ViewCache::default();
+    let part = Part { docs: 10, backward: false, blocks: 64 };
+    let local = ReadConcern::Local;
+    let begun = view.begin();
+    let keep = (every, &any_block as &dyn Fn(&dyn Zones) -> bool);
+    [
+        view.scan_at_pausing(&mut cache, span, part, at, || now, local, |_| false, || {}).is_some(),
+        view.scan_matching_at(&mut cache, span, (10, 64), at, || now, local, |_| false, keep)
+            .is_some(),
+        view.scan_pieces_at(
+            &mut cache,
+            span,
+            (10, 64),
+            at,
+            || now,
+            local,
+            |_| false,
+            keep,
+            no_columns(),
+        )
+        .is_some(),
+        view.scan_pieces_begun(
+            &mut cache,
+            span,
+            (10, 64, &begun),
+            || now,
+            local,
+            |_| false,
+            keep,
+            no_columns(),
+        )
+        .is_some(),
+        view.bounds_at(&mut cache, span, "f", at, || now, |_| false).is_some(),
+        view.visible_at(&mut cache, span, ("d", &[]), None, at, || now, |_| false).is_some(),
+    ]
+}
+
+/// FR-031: a view published before a resolution of intents began reads below the commit without the intent: once
+/// the resolution starts, it serves no read of any kind and gives no marks for a statement.
+#[test]
+fn a_view_that_lacks_a_resolution_serves_no_read_of_any_kind() {
+    let mut n = Node::new();
+    n.write(A, b"v1");
+    let at = intents_mark(n.txn(intents(T1, far(), &[(B, put(b"x"))])));
+    let before = n.host.views().get(G).expect("the view of a range this node leads");
+    let then = n.now;
+    let mark = before.applied_mark();
+    assert!(
+        before.statement_marks(|| then).is_some(),
+        "it serves a statement before the resolution"
+    );
+    let commit = Hlc { physical: at.physical, logical: at.logical + 1 };
+    let keys = vec![B.to_vec()];
+    intents_mark(n.txn(TxnOp::ResolveIntents {
+        txn: T1,
+        status: TxnStatus::Committed,
+        commit_ts: commit,
+        keys,
+    }));
+    assert_eq!(before.statement_marks(|| then), None);
+    assert_eq!(served(&before, (A, END), mark, then), [false; 6]);
+}
+
+/// An intent the view holds sends each scan that meets it to the core, and no mutation is answered on its key.
+#[test]
+fn an_intent_sends_every_scan_that_meets_it_to_the_core() {
+    let mut n = Node::new();
+    n.write(A, b"v1");
+    intents_mark(n.txn(intents(T1, far(), &[(B, put(b"x"))])));
+    n.settle();
+    let view = n.host.views().get(G).expect("the view of a range this node leads");
+    let at = view.applied_mark();
+    assert_eq!(served(&view, (A, END), at, n.now), [false; 6]);
+    // Before the intent's key the same view serves them all but the bounds, which the test's values lack.
+    let below = served(&view, (A, B), at, n.now);
+    assert_eq!(below[..4], [true; 4], "{below:?}");
+    let mut cache = ViewCache::default();
+    let read = view.read(&mut cache, B, n.wall(), || n.now, ReadConcern::Local);
+    assert!(matches!(read, FastRead::Core), "{read:?}");
+}
+
+/// A span the range does not hold, a mark past the closed one and an expired view go to the core; so do a point
+/// read of a key before the range and a scan whose span ends before it starts.
+#[test]
+fn a_read_the_view_cannot_serve_goes_to_the_core() {
+    let mut n = Node::new();
+    n.write(A, b"v1");
+    let view = n.host.views().get(G).expect("the view of a range this node leads");
+    let at = view.applied_mark();
+    assert_eq!(served(&view, (A, END), at, n.now)[..4], [true; 4]);
+    let mut past = view.closed_mark();
+    past.logical += 1;
+    // Every kind serves the span it holds at the view's mark; none past the closed mark or once expired.
+    assert_eq!(served(&view, (A, END), past, n.now)[..3], [false; 3]);
+    assert!(!served(&view, (A, END), past, n.now)[4..].iter().any(|s| *s));
+    assert_eq!(served(&view, (A, END), at, n.now + LATE), [false; 6]);
+    assert_eq!(view.statement_marks(|| n.now + LATE), None, "an expired view gives no marks");
+    // Spans that end before they start, or past the range.
+    assert_eq!(served(&view, (B, A), at, n.now), [false; 6]);
+    assert_eq!(served(&view, (A, b"\x04"), at, n.now), [false; 6]);
+    let mut cache = ViewCache::default();
+    let part = Part { docs: 10, backward: false, blocks: 64 };
+    let empty = view.scan_at_pausing(
+        &mut cache,
+        (A, END),
+        Part { docs: 0, ..part },
+        at,
+        || n.now,
+        ReadConcern::Local,
+        |_| false,
+        || {},
+    );
+    assert!(empty.is_none(), "no document to give");
+    let read = view.read(&mut cache, b"\x00", n.wall(), || n.now, ReadConcern::Local);
+    assert!(matches!(read, FastRead::Core), "a key before the range");
+}
+
+/// 012 FR-039, 025 FR-045: the cuts and bytes of a span come from the view's LSM only for a span the range holds;
+/// the view names its range and term, and carries no cold tier and no multikey mark it lacks.
+#[test]
+fn the_cuts_and_bytes_of_a_span_the_range_does_not_hold_are_none() {
+    let mut n = Node::new();
+    for k in 0..20u8 {
+        n.write(&[1, b'k', k], b"v");
+    }
+    let view = n.host.views().get(G).expect("the view of a range this node leads");
+    assert!(view.cuts(b"\x00", END, 4).is_empty() && view.cuts_at_most(b"\x00", END, 4).is_empty());
+    assert_eq!(view.bytes_over(b"\x00", END), 0);
+    // In memory only: no blocks to cut or to count yet.
+    assert!(view.cuts(A, END, 4).is_empty());
+    assert_eq!(view.bytes_over(A, END), 0);
+    assert!(view.cuts_at_most(A, END, 4).is_empty());
+    assert!(view.archive().is_none());
+    assert_eq!(view.multikey_noted(), Some(0));
+    assert!(format!("{view:?}").starts_with("RangeView"));
+}

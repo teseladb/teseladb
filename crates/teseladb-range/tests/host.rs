@@ -1812,3 +1812,81 @@ fn the_reads_of_one_request_are_one_operation_for_the_load() {
     n.get(b"\x01k0000", ReadConcern::Majority);
     assert_eq!(n.host.load(G), 1, "one request, one operation");
 }
+
+/// 025 FR-023, FR-052: a SQL fragment whose view did not serve it scans in the core at its mark, the blocks its filter
+/// rules out passed over and, without a reader's filter, the rows of that mark as a scan gives them: a later write stays
+/// above it.
+#[test]
+fn a_pruned_scan_at_a_mark_reads_that_mark_in_the_core() {
+    let mut n = Node::new();
+    let (a, b) = (b"\x01a".to_vec(), b"\x01b".to_vec());
+    n.mutate(&a, Box::new(SetKey(a.clone(), Some(1))), MAJORITY);
+    n.settle();
+    let mark = n.host.views().get(G).expect("the view").applied_mark();
+    n.mutate(&b, Box::new(SetKey(b.clone(), Some(2))), MAJORITY);
+    n.settle();
+    let want = vec![(a.clone(), (1, vec![1]))];
+    let pruned = |n: &mut Node, backward: bool| {
+        let spec = ReadSpec {
+            g: G,
+            key: a.clone(),
+            scan: Some((b"\x01y".to_vec(), 10)),
+            backward,
+            at: Some(mark),
+            concern: ReadConcern::Local,
+            view: teseladb_range::push::TxnView::default(),
+            uncertain_to: None,
+        };
+        let all: teseladb_range::push::BlockFilter = std::rc::Rc::new(|_: &dyn Zones| true);
+        let (now, wall) = (n.now, n.wall());
+        let id = n.host.scan_pruned_at(&mut n.core, (spec, (all, None)), now, wall);
+        n.settle();
+        format!("{:?}", n.reply(id))
+    };
+    for backward in [false, true] {
+        assert_eq!(
+            pruned(&mut n, backward),
+            format!("{:?}", Some(&Ok::<_, RangeError>(Reply::Batch(want.clone()))))
+        );
+    }
+}
+
+/// H-004: reads its view would serve keep the range's group awake, as reads served outside the core do; a range this
+/// host does not lead is only kept awake if it was read lately.
+#[test]
+fn reads_noted_for_a_range_keep_its_leader_awake() {
+    let mut n = Node::new();
+    let now = n.now;
+    n.host.note_reads(&mut n.core, G, now);
+    n.host.note_reads(&mut n.core, GroupId(99), now);
+    n.settle();
+    let id = n.get(b"\x01a", ReadConcern::Majority);
+    n.settle();
+    assert!(matches!(n.reply(id), Some(Ok(Reply::Value { value: None, .. }))));
+}
+
+/// H-037: a request that waits longer than a limit is described for an operator once, with its kind, range, state and
+/// first key; the host is idle once none waits.
+#[test]
+fn the_requests_that_wait_too_long_are_described_once() {
+    let mut n = Node::new();
+    assert!(n.host.idle());
+    n.mutate(b"\x01count", Box::new(Inc), MAJORITY);
+    n.mutate(b"\x01count", Box::new(Inc), MAJORITY);
+    n.get(b"\x01count", ReadConcern::Linearizable);
+    let (now, wall) = (n.now, n.wall());
+    n.host.poll(&mut n.core, now, wall);
+    assert!(!n.host.idle());
+    assert!(n.host.long_waits(now, Nanos::from_secs(1)).is_empty(), "none waited a second yet");
+    let mut waits = n.host.long_waits(now + Nanos::from_secs(2), Nanos::from_secs(1));
+    waits.sort();
+    let write = "write of range 7 proposed, key 01636f756e74, 1 keys";
+    let read = "read of range 7 confirming the leadership, key 01636f756e74";
+    assert_eq!(waits, vec![read, write, write]);
+    assert!(
+        n.host.long_waits(now + Nanos::from_secs(3), Nanos::from_secs(1)).is_empty(),
+        "told once"
+    );
+    n.settle();
+    assert!(n.host.idle());
+}

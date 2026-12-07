@@ -320,6 +320,37 @@ fn a_snapshot_restores_only_over_data_the_lsm_already_holds() {
     let mut other = snap.clone();
     other[0] ^= 1;
     assert!(r.sm.restore(&other).is_err(), "another range's snapshot");
+    // The state a snapshot holds is at its applied entry, past the index it was asked at when that is lower; a cut
+    // snapshot says nothing past that index.
+    assert_eq!(r.sm.data_index(&snap, 1), 2);
+    assert_eq!(r.sm.data_index(&snap, 9), 9);
+    assert_eq!(r.sm.data_index(&snap[..3], 1), 1);
+}
+
+/// The core freezes a range's memtable when its LSM wants it and takes the range's snapshot at the freeze: the frozen
+/// memtable is pending a flush until the LSM writes it.
+#[test]
+fn a_frozen_memtable_is_pending_until_it_is_flushed() {
+    let mut r = Replica::new();
+    assert!(r.sm.snapshots_at_freeze());
+    // Past the memtable's 32 KiB.
+    let big = vec![7u8; 40 << 10];
+    let docs = Command::Write {
+        puts: vec![put(b"\x01a", &big)],
+        deletes: vec![],
+        dedup: None,
+        live_delta: 0,
+        docs: None,
+    };
+    assert!(!r.sm.flushes_pending(), "nothing frozen yet");
+    r.apply(1, ts(10), &docs).unwrap();
+    r.sm.freeze();
+    assert!(r.sm.flushes_pending(), "the memtable waits for its flush");
+    for _ in 0..MAX_ROUNDS {
+        r.lsm.borrow_mut().run_io(&mut r.disk, Nanos::ZERO);
+    }
+    assert!(!r.sm.flushes_pending(), "flushed");
+    assert!(r.get(b"\x01a", ts(10)).is_some_and(|v| v.ends_with(&big)), "its document stays");
 }
 
 #[test]

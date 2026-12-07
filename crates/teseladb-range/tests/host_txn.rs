@@ -90,7 +90,9 @@ fn a_scan_outside_the_core_that_begins_after_the_check_of_the_intents_reads_a_vi
     let before = n.host.views().get(G).expect("the view of a range this node leads");
     assert!(before.holds(&before.begin()), "its transaction has not checked them yet");
     let check = TxnOp::CheckIntents { txn: T1, keys: vec![B.to_vec()] };
+    let checks = teseladb_range::host::intent_checks();
     assert!(matches!(n.txn(check), Ok(Reply::Intents { .. })));
+    assert!(teseladb_range::host::intent_checks() > checks, "the check is counted");
     assert!(!before.holds(&before.begin()), "published before the intents were applied");
     let after = n.host.views().get(G).expect("the view of a range this node leads");
     assert!(after.holds(&after.begin()));
@@ -707,4 +709,29 @@ fn settled_intents_answer_applied_at_the_range_s_majority() {
     let (now, wall) = (n.now, n.wall());
     let id = n.host.txn(&mut n.core, TxnReq { g: G, op: settled(T2, C), wc: piped }, now, wall);
     assert!(matches!(n.answer(id), Ok(Reply::Intents { .. })));
+}
+
+#[test]
+fn a_write_that_waits_for_latches_too_long_names_the_request_that_holds_them() {
+    let mut n = Node::new();
+    n.write(A, b"v1");
+    let (now, wall) = (n.now, n.wall());
+    let op = intents(T1, far(), &[(A, put(b"x"))]);
+    n.host.txn(&mut n.core, TxnReq { g: G, op, wc: MAJORITY }, now, wall);
+    let m = Box::new(Set(A.to_vec(), b"v2".to_vec()));
+    let w = WriteReq { g: G, keys: vec![A.to_vec()], m, dedup: None, wc: MAJORITY };
+    n.host.mutate(&mut n.core, w, now, wall);
+    n.host.poll(&mut n.core, now, wall);
+    let limit = teseladb_types::Nanos::from_secs(1);
+    assert!(n.host.long_waits(now, limit).is_empty());
+    let mut waits = n.host.long_waits(now + limit, limit);
+    waits.sort();
+    let holder = "transaction PutIntents of range 7 proposed, key 0161, 1 keys";
+    let waiting = format!(
+        "write of range 7 waiting for latches, key 0161, 1 keys; held by latch 2 (pipelined false, uncertain: no, \
+         leader term 1) of {holder}"
+    );
+    assert_eq!(waits, vec![holder.to_owned(), waiting]);
+    n.settle();
+    assert!(n.host.idle());
 }

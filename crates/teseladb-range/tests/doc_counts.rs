@@ -173,6 +173,8 @@ fn the_leaders_view_gives_the_exact_count_of_a_collection() {
     c.settle();
     for node in c.nodes.values_mut() {
         node.host.set_counted_writes(true);
+        // The writes carry their bytes too (007 FR-039): the count of documents is the same.
+        node.host.set_sized_counts(true);
     }
     for pk in [&b"a"[..], b"b", b"c"] {
         write(&mut c, l, &doc(pk), 1);
@@ -187,6 +189,13 @@ fn the_leaders_view_gives_the_exact_count_of_a_collection() {
     c.ticks(20);
     assert_eq!(count(&c, COLL), Some(3));
     assert_eq!(count(&c, (COLL.0, COLL.1 + 1)), Some(0), "a collection without documents here");
+    // A linearizable read, and a key before the range's start, go to the core.
+    let view = c.nodes[&l].host.views().get(G).expect("the view");
+    let from = teseladb_keys::space::KeyBuilder::document_of_pk(COLL.0, COLL.1, b"");
+    let linear =
+        view.count(COLL, from.as_bytes(), (c.wall_of(l), || c.now), ReadConcern::Linearizable);
+    assert_eq!(linear, None);
+    assert_eq!(view.count(COLL, b"\x00", (c.wall_of(l), || c.now), ReadConcern::Local), None);
     // A write in flight holds its latch: the count goes to the core.
     c.mutate_with(l, &[&doc(b"d")], Box::new(SetKey(doc(b"d"), 1)), None);
     assert_eq!(count(&c, COLL), None);
