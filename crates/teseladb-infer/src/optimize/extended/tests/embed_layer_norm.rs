@@ -391,3 +391,103 @@ fn embed_layer_norm_fusion_refuses_or_keeps_valid_every_malformed_graph() {
         assert!(outcome.refused > 0, "{outcome:?}");
     }
 }
+
+/// The value `name` of the graph takes type `dtype` and dimensions `dims`.
+fn retype(g: &mut Graph, name: &str, dtype: DataType, dims: Vec<Dim>) {
+    let id = g.value_id(name).expect("the value");
+    let shape = SymbolicShape::new(dims).expect("a shape");
+    g.values[id as usize].ty = Some(ValueType { dtype, shape: Some(shape) });
+}
+
+fn named(names: &[&str]) -> Vec<Dim> {
+    names.iter().map(|n| Dim::Param((*n).to_string())).collect()
+}
+
+fn sized(sizes: &[usize]) -> Vec<Dim> {
+    sizes.iter().map(|&n| Dim::Value(n)).collect()
+}
+
+/// The weight of value `name`.
+fn weight_of<'w>(g: &Graph, w: &'w mut [Weight<'static>], name: &str) -> &'w mut Weight<'static> {
+    let value = g.value_id(name).expect("the value");
+    let tensor = g.initializers.iter().find(|i| i.value == value).expect("a weight").tensor;
+    &mut w[tensor as usize]
+}
+
+/// How many `EmbedLayerNormalization` nodes the fusion leaves in the graph `build` gives once `change` applies.
+fn fused_after(
+    build: fn() -> (Builder, i64),
+    change: &dyn Fn(&mut Graph, &mut Vec<Weight<'static>>),
+) -> usize {
+    let (mut g, mut w) = load(build());
+    change(&mut g, &mut w);
+    run_embed_layer_norm_fusion(&mut g, &mut w);
+    count(&g, &contrib("EmbedLayerNormalization"))
+}
+
+/// Ids of no fixed batch and sequence, or of a batch or sequence of no element, leave the constant positions of
+/// format 1 and the folded position embedding of format 5 unfused.
+#[test]
+fn embed_layer_norm_fusion_refuses_ids_of_no_fixed_sizes() {
+    let free_x = |g: &mut Graph, _: &mut Vec<Weight<'static>>| {
+        retype(g, "X", DataType::I32, named(&["batch", "sequence"]));
+    };
+    assert_eq!(fused_after(graphs::embed_layer_norm_format1, &free_x), 0);
+    let free = |g: &mut Graph, _: &mut Vec<Weight<'static>>| {
+        retype(g, "input_ids", DataType::I64, named(&["batch", "sequence"]));
+    };
+    assert_eq!(fused_after(graphs::embed_layer_norm_format5, &free), 0);
+    for sizes in [[0, 3], [2, 0]] {
+        let empty = move |g: &mut Graph, _: &mut Vec<Weight<'static>>| {
+            retype(g, "input_ids", DataType::I64, sized(&sizes));
+        };
+        assert_eq!(fused_after(graphs::embed_layer_norm_format5, &empty), 0, "{sizes:?}");
+    }
+}
+
+/// A folded position embedding of another type, shorter than its dimensions or of batches that differ is not taken.
+#[test]
+fn embed_layer_norm_fusion_refuses_a_folded_position_embedding_it_cannot_take() {
+    let build = graphs::embed_layer_norm_format5;
+    assert_eq!(fused_after(build, &|_, _| {}), 1);
+    let f64_weight = |g: &mut Graph, w: &mut Vec<Weight<'static>>| {
+        weight_of(g, w, "pos_gather_out").dtype = DataType::F64;
+    };
+    assert_eq!(fused_after(build, &f64_weight), 0);
+    let short = |g: &mut Graph, w: &mut Vec<Weight<'static>>| {
+        let weight = weight_of(g, w, "pos_gather_out");
+        weight.data = weight.data[..48].to_vec().into();
+    };
+    assert_eq!(fused_after(build, &short), 0);
+    let other_batch = |g: &mut Graph, w: &mut Vec<Weight<'static>>| {
+        let weight = weight_of(g, w, "pos_gather_out");
+        let mut data = weight.data.to_vec();
+        data[48..52].copy_from_slice(&0.5f32.to_le_bytes());
+        weight.data = data.into();
+    };
+    assert_eq!(fused_after(build, &other_batch), 0);
+}
+
+/// Ids that are not integers, segment ids of another shape and a `Where` that does not read the `Reshape` second
+/// leave the fusion out.
+#[test]
+fn embed_layer_norm_fusion_refuses_ids_and_masks_it_cannot_take() {
+    let float_x = |g: &mut Graph, _: &mut Vec<Weight<'static>>| {
+        retype(g, "X", DataType::F32, sized(&[2, 3]));
+    };
+    assert_eq!(fused_after(graphs::embed_layer_norm_format1, &float_x), 0);
+    let float_ids = |g: &mut Graph, _: &mut Vec<Weight<'static>>| {
+        retype(g, "input_ids", DataType::F32, sized(&[2, 3]));
+    };
+    assert_eq!(fused_after(graphs::embed_layer_norm_format7, &float_ids), 0);
+    let other_segments = |g: &mut Graph, _: &mut Vec<Weight<'static>>| {
+        retype(g, "Y", DataType::I32, sized(&[2, 4]));
+    };
+    assert_eq!(fused_after(graphs::embed_layer_norm_format1, &other_segments), 0);
+    assert_eq!(fused_after(graphs::embed_layer_norm_format6, &|_, _| {}), 1);
+    let where_swapped = |g: &mut Graph, _: &mut Vec<Weight<'static>>| {
+        let node = g.nodes.iter_mut().find(|n| n.op_type == "Where").expect("the Where");
+        node.inputs.swap(1, 2);
+    };
+    assert_eq!(fused_after(graphs::embed_layer_norm_format6, &where_swapped), 0);
+}
