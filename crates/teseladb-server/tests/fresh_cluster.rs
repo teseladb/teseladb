@@ -441,6 +441,17 @@ fn carries(r: &Document, code: i32) -> bool {
     is(r) || in_list || in_concern
 }
 
+/// The moves and cuts the bulk-write test needs the cluster to have taken (more than these), the
+/// rounds of range changes it always runs, and the most it runs while they are not taken yet.
+#[cfg(target_os = "linux")]
+const MIN_MOVES: usize = 6;
+#[cfg(target_os = "linux")]
+const MIN_CUTS: usize = 3;
+#[cfg(target_os = "linux")]
+const MIN_ROUNDS: usize = 16;
+#[cfg(target_os = "linux")]
+const MAX_ROUNDS: usize = 48;
+
 /// One command of several write statements, one of them an `updateMany`, as the drivers' bulk
 /// writes that failed with 11602: writer `k`'s document `id` and every document of the writer.
 #[cfg(target_os = "linux")]
@@ -499,7 +510,12 @@ fn bulk_writes_keep_their_writes_while_their_ranges_are_cut_merged_and_moved() {
         })
         .collect();
     let (mut moved, mut cut) = (0, 0);
-    for round in 0..16 {
+    // At least 16 rounds, and more while the cluster has not yet taken the moves and cuts the test
+    // needs: a split asked while the range's previous change still settles is refused, which on a
+    // loaded machine left 3 cuts in 16 rounds (7-12-2026).
+    let enough = |moved: usize, cut: usize| moved > MIN_MOVES && cut > MIN_CUTS;
+    let mut round = 0;
+    while round < MIN_ROUNDS || (!enough(moved, cut) && round < MAX_ROUNDS) {
         for (g, core) in range_cores(&at) {
             if g == 0 {
                 continue;
@@ -516,6 +532,7 @@ fn bulk_writes_keep_their_writes_while_their_ranges_are_cut_merged_and_moved() {
             }
         }
         std::thread::sleep(Duration::from_millis(700));
+        round += 1;
     }
     std::thread::sleep(Duration::from_secs(3));
     stop.store(true, Ordering::Release);
@@ -527,7 +544,7 @@ fn bulk_writes_keep_their_writes_while_their_ranges_are_cut_merged_and_moved() {
         ran += r;
     }
     eprintln!("{ran} bulk writes, {failed} failed otherwise, {moved} moves, {cut} cuts");
-    assert!(moved > 6 && cut > 3, "only {moved} moves and {cut} cuts taken");
+    assert!(enough(moved, cut), "only {moved} moves and {cut} cuts taken in {round} rounds");
     // Why each barrier failed, as the nodes logged it.
     let why: Vec<String> = match lost.is_empty() {
         true => Vec::new(),
