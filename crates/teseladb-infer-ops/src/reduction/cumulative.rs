@@ -16,7 +16,7 @@ use teseladb_infer::exec::{
 };
 use teseladb_infer::tensor::{DataType, Tensor};
 
-use super::value::Value;
+use super::value::Number;
 use super::{Range, T, handle_negative_axis};
 
 /// The type constraint of the axis input.
@@ -63,7 +63,7 @@ impl Cumulative {
         handle_negative_axis(value, rank)
     }
 
-    fn run<V: Value + Send + Sync>(
+    fn run<V: Number>(
         &self,
         ctx: &mut KernelContext<'_>,
         input: &Tensor<'_>,

@@ -21,10 +21,9 @@ use teseladb_infer::exec::{
     KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
     OpKernel, Parallel,
 };
-use teseladb_infer::tensor::{DataType, Tensor, TensorError, TensorShape};
+use teseladb_infer::tensor::{DataType, Element, Tensor, TensorError, TensorShape};
 
-use aggregate::{Aggregator, Op};
-use value::Value;
+use aggregate::{Accumulation, Aggregate, ArgIndex, ArgOp, Extremum, InDouble, InType, Op};
 
 mod aggregate;
 mod cumulative;
@@ -193,7 +192,7 @@ fn split_of(
     threads: usize,
 ) -> (usize, TensorOpCost) {
     let cost = |rows: usize, cols: usize| reduce_fast_cost(rows, cols, element, ONE_LOOP_OPS);
-    if matches!(op, Op::Sum | Op::Mean | Op::Max | Op::Min) {
+    if matches!(op, Op::Accumulate(Accumulation::Sum | Accumulation::Mean) | Op::Extreme { .. }) {
         match kind {
             FastReduceKind::Kr => return (1, cost(1, folded[1])),
             FastReduceKind::Rk
@@ -240,6 +239,8 @@ fn shape_text(dims: &[usize]) -> String {
 
 /// The kernel of a reduction: its operator and attributes.
 struct Reduce {
+    /// The operator's name, for the messages.
+    name: String,
     op: Op,
     axes: Vec<i64>,
     keepdims: bool,
@@ -248,24 +249,9 @@ struct Reduce {
     axes_input: bool,
 }
 
-/// The output of an ArgMax or ArgMin, or of another reduction.
-enum Out<'a, T> {
-    Values(&'a mut [T]),
-    Indices(&'a mut [i64]),
-}
-
-impl<T: Value> Out<'_, T> {
-    fn set(&mut self, at: usize, agg: &Aggregator<T>) {
-        match self {
-            Out::Values(v) => v[at] = agg.value(),
-            Out::Indices(i) => i[at] = agg.arg(),
-        }
-    }
-}
-
 impl Reduce {
     fn is_arg(&self) -> bool {
-        matches!(self.op, Op::ArgMax { .. } | Op::ArgMin { .. })
+        matches!(self.op, Op::Arg(_))
     }
 
     /// The axes of the reduction: the second input when the node takes it and gives it, else the attribute.
@@ -281,10 +267,11 @@ impl Reduce {
         Ok(self.axes.clone())
     }
 
-    fn run<V: Value + Send + Sync>(
+    fn run<V: Element + Send + Sync, A: Aggregate<V>>(
         &self,
         ctx: &mut KernelContext<'_>,
         input: &Tensor<'_>,
+        op: A::Op,
     ) -> Result<(), KernelError> {
         let parallel = ctx.parallel();
         let dims = input.shape().dims();
@@ -294,16 +281,20 @@ impl Reduce {
         }
         let x = input.as_slice::<V>()?;
         // As the original of 1.31.1, `noop_with_empty_axes` with no axes wins over the empty-set reduction.
-        if x.is_empty() && !(axes.is_empty() && self.noop_with_empty_axes && !self.is_arg()) {
-            return self.empty_set::<V>(ctx, dims, &axes);
+        let noop = axes.is_empty() && self.noop_with_empty_axes && !self.is_arg();
+        if x.is_empty() && !noop {
+            return self.empty_set::<V, A>(ctx, dims, &axes, op);
         }
-        if axes.is_empty() && self.noop_with_empty_axes && !self.is_arg() {
-            let out = ctx.required_output(0, *input.shape())?.as_mut_slice::<V>()?;
+        let one = |v: V| {
+            let mut agg = A::new(op, 1, v);
+            agg.update0(v);
+            agg.update(v);
+            agg.result()
+        };
+        if noop {
+            let out = ctx.required_output(0, *input.shape())?.as_mut_slice::<A::Output>()?;
             for (y, &v) in out.iter_mut().zip(x) {
-                let mut agg = Aggregator::new(self.op, 1, v);
-                agg.update0(v);
-                agg.update(v);
-                *y = agg.value();
+                *y = one(v);
             }
             return Ok(());
         }
@@ -311,40 +302,30 @@ impl Reduce {
         let fast =
             optimize_shape_for_fast_reduce(&shape, &axes, self.keepdims, self.noop_with_empty_axes);
         let out_dims: Vec<usize> = fast.output_shape.iter().map(|&d| d as usize).collect();
-        let shape = shape_of(&out_dims)?;
-        let mut out = if self.is_arg() {
-            Out::Indices(ctx.required_output(0, shape)?.as_mut_slice::<i64>()?)
-        } else {
-            Out::Values(ctx.required_output(0, shape)?.as_mut_slice::<V>()?)
-        };
+        let out = ctx.required_output(0, shape_of(&out_dims)?)?.as_mut_slice::<A::Output>()?;
         if fast.kind == FastReduceKind::Empty {
             // A scalar input: its one element.
-            let mut agg = Aggregator::new(self.op, 1, x[0]);
-            agg.update0(x[0]);
-            agg.update(x[0]);
-            out.set(0, &agg);
+            out[0] = one(x[0]);
             return Ok(());
         }
         let folded: Vec<usize> = fast.shape.iter().map(|&d| d as usize).collect();
-        if fast.axes.len() == folded.len() && !self.is_arg() {
-            if let Out::Values(v) = &mut out {
-                v[0] = Aggregator::aggall(self.op, x);
-            }
+        if fast.axes.len() == folded.len() {
+            out[0] = A::aggall(op, x);
             return Ok(());
         }
-        self.groups(parallel, x, (fast.kind, &folded), &fast.axes, &mut out);
+        self.groups::<V, A>(parallel, x, (fast.kind, &folded), &fast.axes, (op, out));
         Ok(())
     }
 
     /// Reduces each group of the folded shape `folded` of kind `kind`, whose axes `axes` are reduced, in the order of
     /// the elements; the groups split over the job's threads as the original splits its outputs ([`split_of`]).
-    fn groups<V: Value + Send + Sync>(
+    fn groups<V: Element + Send + Sync, A: Aggregate<V>>(
         &self,
         parallel: &dyn Parallel,
         x: &[V],
         (kind, folded): (FastReduceKind, &[usize]),
         axes: &[i64],
-        out: &mut Out<'_, V>,
+        (op, out): (A::Op, &mut [A::Output]),
     ) {
         let reduced: Vec<bool> = (0..folded.len()).map(|d| axes.contains(&(d as i64))).collect();
         let mut strides = vec![1usize; folded.len()];
@@ -368,7 +349,7 @@ impl Reduce {
         let (bases, within) = (offsets(true), offsets(false));
         let one = |at: usize| {
             let base = bases[at];
-            let mut agg = Aggregator::new(self.op, within.len(), x[base + within[0]]);
+            let mut agg = A::new(op, within.len(), x[base + within[0]]);
             if self.op.two_passes() {
                 for &w in &within {
                     agg.update0(x[base + w]);
@@ -377,34 +358,29 @@ impl Reduce {
             for &w in &within {
                 agg.update(x[base + w]);
             }
-            agg
+            agg.result()
         };
         let element = size_of::<V>();
         let threads = degree_of_parallelism(parallel);
         let (unit, cost) = split_of(self.op, (kind, folded), within.len(), element, threads);
-        match out {
-            Out::Values(values) => try_parallel_for(parallel, values, unit, &cost, |units, y| {
-                for (i, y) in y.iter_mut().enumerate() {
-                    *y = one(units.start * unit + i).value();
-                }
-            }),
-            Out::Indices(indices) => {
-                try_parallel_for(parallel, indices, unit, &cost, |units, y| {
-                    for (i, y) in y.iter_mut().enumerate() {
-                        *y = one(units.start * unit + i).arg();
-                    }
-                })
+        try_parallel_for(parallel, out, unit, &cost, |units, y| {
+            for (i, y) in y.iter_mut().enumerate() {
+                *y = one(units.start * unit + i);
             }
-        }
+        });
     }
 
     /// The original's `check_and_reduce_empty_set_input`: an output of the value of an empty set.
-    fn empty_set<V: Value>(
+    fn empty_set<V, A: Aggregate<V>>(
         &self,
         ctx: &mut KernelContext<'_>,
         dims: &[usize],
         axes: &[i64],
-    ) -> Result<(), KernelError> {
+        op: A::Op,
+    ) -> Result<(), KernelError>
+    where
+        V: Copy,
+    {
         let out_dims: Vec<usize> = dims
             .iter()
             .enumerate()
@@ -417,38 +393,87 @@ impl Reduce {
             })
             .collect();
         let count: usize = out_dims.iter().product();
-        let shape = shape_of(&out_dims)?;
-        if self.is_arg() {
-            ctx.required_output(0, shape)?;
-            if count != 0 {
+        let out = ctx.required_output(0, shape_of(&out_dims)?)?;
+        match A::empty(op) {
+            Some(fill) => out.as_mut_slice::<A::Output>()?.fill(fill),
+            None if count != 0 => {
                 return Err(KernelError::Invalid(format!(
-                    "{:?}: an empty input has no index to give, input shape: {}",
-                    self.op,
+                    "{}: an empty input has no index to give, input shape: {}",
+                    self.name,
                     shape_text(dims)
                 )));
             }
-            return Ok(());
+            None => {}
         }
-        let fill = self.op.empty::<V>().unwrap_or_else(V::zero);
-        ctx.required_output(0, shape)?.as_mut_slice::<V>()?.fill(fill);
         Ok(())
+    }
+
+    /// ReduceMax or ReduceMin over the element type of `input`.
+    fn extreme(
+        &self,
+        ctx: &mut KernelContext<'_>,
+        input: &Tensor<'_>,
+        max: bool,
+    ) -> Result<(), KernelError> {
+        match input.dtype() {
+            DataType::F32 => self.run::<f32, Extremum<f32>>(ctx, input, max),
+            DataType::F64 => self.run::<f64, Extremum<f64>>(ctx, input, max),
+            DataType::I32 => self.run::<i32, Extremum<i32>>(ctx, input, max),
+            DataType::I64 => self.run::<i64, Extremum<i64>>(ctx, input, max),
+            DataType::I8 => self.run::<i8, Extremum<i8>>(ctx, input, max),
+            DataType::U8 => self.run::<u8, Extremum<u8>>(ctx, input, max),
+            DataType::Bool => self.run::<bool, Extremum<bool>>(ctx, input, max),
+            other => Err(self.unsupported(other)),
+        }
+    }
+
+    /// ArgMax or ArgMin over the element type of `input`.
+    fn arg(
+        &self,
+        ctx: &mut KernelContext<'_>,
+        input: &Tensor<'_>,
+        op: ArgOp,
+    ) -> Result<(), KernelError> {
+        match input.dtype() {
+            DataType::F32 => self.run::<f32, ArgIndex<f32>>(ctx, input, op),
+            DataType::F64 => self.run::<f64, ArgIndex<f64>>(ctx, input, op),
+            DataType::I32 => self.run::<i32, ArgIndex<i32>>(ctx, input, op),
+            DataType::I64 => self.run::<i64, ArgIndex<i64>>(ctx, input, op),
+            DataType::I8 => self.run::<i8, ArgIndex<i8>>(ctx, input, op),
+            DataType::U8 => self.run::<u8, ArgIndex<u8>>(ctx, input, op),
+            other => Err(self.unsupported(other)),
+        }
+    }
+
+    /// A reduction that accumulates over the element type of `input`: in its type for a float, in double for an
+    /// integer.
+    fn accumulate(
+        &self,
+        ctx: &mut KernelContext<'_>,
+        input: &Tensor<'_>,
+        op: Accumulation,
+    ) -> Result<(), KernelError> {
+        match input.dtype() {
+            DataType::F32 => self.run::<f32, InType<f32>>(ctx, input, op),
+            DataType::F64 => self.run::<f64, InType<f64>>(ctx, input, op),
+            DataType::I32 => self.run::<i32, InDouble<i32>>(ctx, input, op),
+            DataType::I64 => self.run::<i64, InDouble<i64>>(ctx, input, op),
+            other => Err(self.unsupported(other)),
+        }
+    }
+
+    fn unsupported(&self, dtype: DataType) -> KernelError {
+        KernelError::Invalid(format!("{}: type {dtype} is not supported", self.name))
     }
 }
 
 impl OpKernel for Reduce {
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
         let input = ctx.required_input(0)?;
-        match input.dtype() {
-            DataType::F32 => self.run::<f32>(ctx, input),
-            DataType::F64 => self.run::<f64>(ctx, input),
-            DataType::I32 => self.run::<i32>(ctx, input),
-            DataType::I64 => self.run::<i64>(ctx, input),
-            DataType::I8 => self.run::<i8>(ctx, input),
-            DataType::U8 => self.run::<u8>(ctx, input),
-            DataType::Bool => self.run::<bool>(ctx, input),
-            other => {
-                Err(KernelError::Invalid(format!("{:?}: type {other} is not supported", self.op)))
-            }
+        match self.op {
+            Op::Extreme { max } => self.extreme(ctx, input, max),
+            Op::Arg(op) => self.arg(ctx, input, op),
+            Op::Accumulate(op) => self.accumulate(ctx, input, op),
         }
     }
 }
@@ -467,18 +492,18 @@ fn def(op: &'static str, range: Range, types: &[DataType]) -> KernelDef {
 fn op_of(name: &str, info: &KernelInfo<'_>) -> Result<Op, KernelError> {
     let last = info.attr_int_or("select_last_index", 0)? == 1;
     Ok(match name {
-        "ReduceL1" => Op::L1,
-        "ReduceL2" => Op::L2,
-        "ReduceLogSum" => Op::LogSum,
-        "ReduceLogSumExp" => Op::LogSumExp,
-        "ReduceMax" => Op::Max,
-        "ReduceMean" => Op::Mean,
-        "ReduceMin" => Op::Min,
-        "ReduceProd" => Op::Prod,
-        "ReduceSum" => Op::Sum,
-        "ReduceSumSquare" => Op::SumSquare,
-        "ArgMax" => Op::ArgMax { last },
-        "ArgMin" => Op::ArgMin { last },
+        "ReduceL1" => Op::Accumulate(Accumulation::L1),
+        "ReduceL2" => Op::Accumulate(Accumulation::L2),
+        "ReduceLogSum" => Op::Accumulate(Accumulation::LogSum),
+        "ReduceLogSumExp" => Op::Accumulate(Accumulation::LogSumExp),
+        "ReduceMax" => Op::Extreme { max: true },
+        "ReduceMean" => Op::Accumulate(Accumulation::Mean),
+        "ReduceMin" => Op::Extreme { max: false },
+        "ReduceProd" => Op::Accumulate(Accumulation::Prod),
+        "ReduceSum" => Op::Accumulate(Accumulation::Sum),
+        "ReduceSumSquare" => Op::Accumulate(Accumulation::SumSquare),
+        "ArgMax" => Op::Arg(ArgOp { max: true, last }),
+        "ArgMin" => Op::Arg(ArgOp { max: false, last }),
         other => return Err(KernelError::Invalid(format!("{other} is not a reduction"))),
     })
 }
@@ -487,13 +512,14 @@ fn create_reduce(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError
     let node = info.node();
     let op = op_of(&node.op_type, info)?;
     let version = node.version;
-    let axes_since = if op == Op::Sum { 13 } else { 18 };
+    let axes_since = if op == Op::Accumulate(Accumulation::Sum) { 13 } else { 18 };
     let axes = match op {
-        Op::ArgMax { .. } | Op::ArgMin { .. } => vec![info.attr_int_or("axis", 0)?],
+        Op::Arg(_) => vec![info.attr_int_or("axis", 0)?],
         _ if info.attribute("axes").is_some() => info.attr_ints("axes")?.to_vec(),
         _ => Vec::new(),
     };
     Ok(Box::new(Reduce {
+        name: node.op_type.clone(),
         op,
         axes,
         keepdims: info.attr_int_or("keepdims", 1)? == 1,
