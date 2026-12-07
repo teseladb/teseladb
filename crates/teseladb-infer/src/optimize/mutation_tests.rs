@@ -1,7 +1,7 @@
 //! Malformed copies of a graph a fusion takes, one change each (a version, a reader, an attribute, a weight, an
 //! input read from elsewhere or dropped, the type of an output), and the checks every fusion meets on them (026
 //! FR-126, T374): a copy the fusion leaves unfused keeps every node and weight as it was, and a copy it fuses passes
-//! the graph's checks, so no node reads a value the fusion removed.
+//! the graph's checks, so no node reads a value the fusion removed and every graph output is still written.
 
 use std::borrow::Cow;
 
@@ -30,6 +30,10 @@ pub(crate) enum Mutation {
     DropInput(usize),
     /// The node's first output takes type `f64`, which none of the fusions takes.
     Retype(usize),
+    /// The node's first output takes type `bool`, which none of the arithmetic of the fusions takes.
+    RetypeBool(usize),
+    /// The node's first output also becomes a graph output, with no new reader.
+    Expose(usize),
 }
 
 /// Every mutation of a graph.
@@ -39,8 +43,15 @@ pub(crate) fn mutations(g: &Graph) -> Vec<Mutation> {
         out.push(Mutation::Version(n));
         if let Some(output) = node.outputs.first().copied().flatten() {
             out.push(Mutation::ExtraReader(n));
-            if g.values[output as usize].ty.as_ref().is_some_and(|t| t.dtype != DataType::F64) {
+            if !g.outputs.contains(&output) {
+                out.push(Mutation::Expose(n));
+            }
+            let dtype = g.values[output as usize].ty.as_ref().map(|t| t.dtype);
+            if dtype.is_some_and(|t| t != DataType::F64) {
                 out.push(Mutation::Retype(n));
+            }
+            if dtype.is_some_and(|t| t != DataType::Bool) {
+                out.push(Mutation::RetypeBool(n));
             }
         }
         for a in 0..node.attributes.len() {
@@ -166,6 +177,14 @@ pub(crate) fn apply<'a>(
             let output = g.nodes[n].outputs[0]?;
             g.values[output as usize].ty.as_mut()?.dtype = DataType::F64;
         }
+        Mutation::RetypeBool(n) => {
+            let output = g.nodes[n].outputs[0]?;
+            g.values[output as usize].ty.as_mut()?.dtype = DataType::Bool;
+        }
+        Mutation::Expose(n) => {
+            let output = g.nodes[n].outputs[0]?;
+            g.outputs.push(output);
+        }
     }
     Some((g, w))
 }
@@ -212,7 +231,9 @@ fn mutated_node(m: Mutation) -> usize {
         | Mutation::Attribute(n, _)
         | Mutation::Detach(n, _)
         | Mutation::DropInput(n)
-        | Mutation::Retype(n) => n,
+        | Mutation::Retype(n)
+        | Mutation::RetypeBool(n)
+        | Mutation::Expose(n) => n,
         Mutation::WeightData(_) | Mutation::WeightShape(_) => usize::MAX,
     }
 }

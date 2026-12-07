@@ -122,7 +122,10 @@ impl RewriteRule for GemmTransposeFusion {
         for (input, flag) in [(0, &mut trans_a), (1, &mut trans_b)] {
             let Some(transpose) = transposed_input(graph, node, input) else { continue };
             *flag = !*flag;
-            if graph.output_edges(transpose).len() <= 1 {
+            // A Transpose whose output the graph returns stays for it.
+            if graph.output_edges(transpose).len() <= 1
+                && !graph.node_produces_graph_output(transpose)
+            {
                 to_remove.push(transpose);
             }
             inputs[input] = graph.node(transpose).and_then(|t| t.inputs.first().copied().flatten());
@@ -131,6 +134,7 @@ impl RewriteRule for GemmTransposeFusion {
         let next = graph.output_edges(node).first().map(|e| e.dst);
         if let Some(next) = next
             && gemm.inputs.len() <= 2
+            && !graph.node_produces_graph_output(node)
             && is_matrix_transpose(graph, next)
         {
             inputs.reverse();

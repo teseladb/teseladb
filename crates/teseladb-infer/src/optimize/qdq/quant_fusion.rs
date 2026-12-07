@@ -108,6 +108,7 @@ impl RewriteRule for ReluQuantFusion {
             .node(node)
             .is_some_and(|n| is_supported_optype_version_and_domain(n, "Relu", &[6, 13, 14], ""))
             && next_q(graph, node).is_some()
+            && graph.can_remove_node(node)
     }
 
     fn apply(

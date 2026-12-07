@@ -336,6 +336,27 @@ fn transpose_node(b: &mut Builder, input: &str, output: &str, perm: &[i64]) {
 }
 
 #[test]
+fn gemm_transpose_fusion_keeps_the_nodes_the_graph_returns() {
+    let mut b = Builder::named("gemm_transpose_returned");
+    b.input("A", ty(DataType::F32, &[3, 4]));
+    b.input("B", ty(DataType::F32, &[5, 3]));
+    transpose_node(&mut b, "A", "a_t", &[1, 0]);
+    transpose_node(&mut b, "B", "b_t", &[1, 0]);
+    gemm_node(&mut b, &["a_t", "b_t"], "gemm_output", (0, 0, 1.0, 1.0));
+    transpose_node(&mut b, "gemm_output", "output", &[1, 0]);
+    for output in ["output", "a_t", "gemm_output"] {
+        b.output(output);
+    }
+    let (mut g, mut w) = infer(b, 13);
+    run_rule(Box::new(GemmTransposeFusion), &mut g, &mut w);
+    // The Transpose of A and the Gemm write graph outputs: the first stays, and the Transpose after the Gemm is not
+    // folded into it. The Transpose of B goes.
+    assert_eq!((count(&g, "Transpose"), count(&g, "Gemm")), (2, 1));
+    let (reads, trans_a, trans_b, _, _) = gemm_of(&g, only_gemm(&g));
+    assert_eq!((reads, trans_a, trans_b), (names(&["A", "B"]), true, true));
+}
+
+#[test]
 fn gemm_transpose_fusion_does_not_fuse_identity_transpose() {
     let mut b = Builder::named("gemm_identity_transpose");
     b.input("input", ty(DataType::F32, &[3, 4]));

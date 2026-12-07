@@ -124,6 +124,29 @@ fn relu_quant_fusion_level2_only() {
 }
 
 #[test]
+fn relu_quant_fusion_keeps_a_relu_the_graph_returns() {
+    let mut t = QdqBuilder::new(18, false);
+    let input = t.input(DataType::I8, &[1, 2, 2, 2]);
+    let output = t.output();
+    let dq_output = t.intermediate();
+    t.dq(&input, 1.0, Some((I8, -128.0)), &dq_output);
+    let relu_output = t.intermediate();
+    t.node("Relu", &[&dq_output], &[&relu_output]);
+    let q_output = t.intermediate();
+    t.q(&relu_output, 1.0, Some((I8, -128.0)), &q_output);
+    t.dq(&q_output, 1.0, Some((I8, -128.0)), &output);
+    let (mut g, mut w) = t.build();
+    let relu = g.nodes.iter().find(|n| n.op_type == "Relu").expect("the Relu");
+    let returned = relu.outputs[0].expect("an output");
+    g.outputs.push(returned);
+    let mut rules = crate::optimize::rule::RuleBasedTransformer::new("rules");
+    rules.register(Box::new(crate::optimize::qdq::ReluQuantFusion));
+    super::run(&[&rules], &mut g, &mut w);
+    // The Relu writes a graph output: it stays, and the graph passes its checks.
+    assert_eq!(count(&g, "Relu"), 1);
+}
+
+#[test]
 fn clip_quant_fusion_multiple_input_edges() {
     let mut t = QdqBuilder::new(18, false);
     let input = t.input(DataType::U8, &[1, 2, 2, 2]);
