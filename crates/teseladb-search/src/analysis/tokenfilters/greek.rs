@@ -648,3 +648,53 @@ pub(super) fn greek_stem(text: &str, out: &mut String) {
     rule22(&mut w);
     w.0.write(out);
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::greek_stem;
+
+    fn stem(word: &str) -> String {
+        let mut out = String::new();
+        greek_stem(word, &mut out);
+        out
+    }
+
+    /// The stems and endings after which a rule puts back the part it removed, and those after
+    /// which it does not.
+    #[test]
+    fn the_exceptions_of_each_rule_keep_their_ending() {
+        for (word, want) in [
+            // Rule 6: a stem of its list keeps `ικ`.
+            ("αδικα", "αδικ"),
+            // Rule 8 (b): a stem of its list keeps `αν`.
+            ("γανε", "γαν"),
+            // Rule 9: a stem of its list, or one with an ending of its list, keeps `ετ`.
+            ("αδετε", "αδετ"),
+            ("βαρετε", "βαρετ"),
+            // Rule 10: `αρχ` of three letters takes `οντ`, a stem in `κρε` takes `ωντ`, others none.
+            ("αρχοντασ", "αρχοντ"),
+            ("κρεοντασ", "κρεωντ"),
+            ("βαλοντασ", "βαλ"),
+            // Rule 11: `ον` of two letters keeps `ομαστ`.
+            ("ονομαστε", "ονομαστ"),
+            // Rule 13: a stem or an ending of its lists keeps `ηκ`.
+            ("θηκα", "θηκ"),
+            ("σφηκα", "σφηκ"),
+            // Rule 14: a stem or an ending of its lists keeps `ουσ`.
+            ("λουσα", "λουσ"),
+            ("βλεπουσα", "βλεπουσ"),
+            // Rule 15: a stem or an ending of its lists keeps `αγ`, unless it ends in `κολλ`.
+            ("λαγα", "λαγ"),
+            ("αλλαγα", "αλλαγ"),
+            ("κολλαγα", "κολλ"),
+            // Rules 6, 8, 9 and 14: a stem that ends in a vowel keeps the ending's first letters.
+            ("βαοικα", "βαοικ"),
+            ("κοανε", "κοαν"),
+            ("κοετε", "κοετ"),
+            ("καουσα", "καουσ"),
+        ] {
+            assert_eq!(stem(word), want, "{word}");
+        }
+    }
+}

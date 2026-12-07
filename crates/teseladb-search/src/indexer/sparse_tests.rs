@@ -175,6 +175,59 @@ fn the_sparse_operator_takes_the_text_once_the_coordinator_resolved_its_weights(
     assert!(ix.rank(&pathless, None).is_err());
 }
 
+/// The coordinator finds the texts inside compounds and lists, in order, and leaves alone an operator that already
+/// has its weights, one over a field that is not sparse and one past the weights it was given.
+#[test]
+fn the_coordinator_reads_every_text_in_order_and_leaves_the_rest() {
+    let def = definition();
+    let text = |q: &str| {
+        Value::Document(
+            Document::new().with("sparse", Document::new().with("path", TERMS).with("query", q)),
+        )
+    };
+    let given = Document::new()
+        .with("sparse", Document::new().with("path", TERMS).with("weights", Document::new()));
+    let other =
+        Document::new().with("sparse", Document::new().with("path", "body").with("query", "gato"));
+    let should =
+        Value::Array(vec![text("uno"), given.clone().into(), other.clone().into(), text("dos")]);
+    let spec = Document::new().with("compound", Document::new().with("should", should));
+    let found: Vec<String> = sparse_queries(&def, &spec).into_iter().map(|q| q.text).collect();
+    assert_eq!(found, vec!["uno".to_owned(), "dos".to_owned()]);
+    // One set of weights: the first text takes it, the second stays as given.
+    let resolved = with_query_weights(&def, &spec, &[terms(&[("10", 2.0)])]);
+    let weights = Document::new().with("10", 2.0);
+    let want = Value::Array(vec![
+        Value::Document(
+            Document::new()
+                .with("sparse", Document::new().with("path", TERMS).with("weights", weights)),
+        ),
+        given.into(),
+        other.into(),
+        text("dos"),
+    ]);
+    assert_eq!(resolved, Document::new().with("compound", Document::new().with("should", want)));
+}
+
+/// The options of the operator are checked by name and type; weights not above 0 add nothing.
+#[test]
+fn the_sparse_operator_checks_its_options() {
+    let ix = indexed();
+    let refused =
+        |op: Document| ix.rank(&Document::new().with("sparse", op), None).expect_err("refused").0;
+    let base = || Document::new().with("path", TERMS);
+    assert!(refused(base().with("foo", 1)).contains("unrecognized field \"foo\""));
+    assert!(refused(Document::new().with("path", 7)).contains("must be a string"));
+    assert!(refused(base().with("weights", 1)).contains("must be a document"));
+    let text = Document::new().with("10", "a");
+    assert!(refused(base().with("weights", text)).contains("must be a document of numbers"));
+    assert!(refused(base()).contains("query"), "neither a query nor weights");
+    // Int32, Int64 and Double weights; a zero or negative weight leaves its term out.
+    let mixed = Document::new().with("10", 2).with("20", 1_i64).with("30", 0.0).with("40", -1.0);
+    let spec = Document::new().with("sparse", base().with("weights", mixed));
+    assert_eq!(ranked(&ix, &spec), vec![(1, 3.5), (2, 2.0)]);
+}
+
 #[test]
 fn the_terms_go_with_their_documents_through_a_split_and_a_dump() {
     let mut ix = indexed();

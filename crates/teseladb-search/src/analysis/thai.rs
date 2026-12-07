@@ -329,6 +329,7 @@ fn word_end(chars: &[(usize, char)], mut i: usize) -> usize {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

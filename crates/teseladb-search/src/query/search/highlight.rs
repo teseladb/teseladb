@@ -422,6 +422,7 @@ pub(super) fn sentences(text: &[u16], split: bool) -> Vec<(usize, usize)> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

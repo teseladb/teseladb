@@ -209,6 +209,7 @@ fn longest(c: &[char], step: &Step, start: usize) -> Option<Rule> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::super::word::{regions, rv};
     use super::*;

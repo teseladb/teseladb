@@ -363,5 +363,6 @@ impl VectorIndexer {
 mod held;
 mod nested;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod tests;
 mod trace;

@@ -430,3 +430,46 @@ pub(super) fn bengali_stem(text: &str, out: &mut String) {
         None => out.push_str(text),
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::{bengali_normal, hindi_normal};
+
+    fn run(f: fn(&str, &mut String), text: &str) -> String {
+        let mut out = String::new();
+        f(text, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_dead_na_is_folded_into_the_anusvara() {
+        assert_eq!(run(hindi_normal, "\u{928}\u{94D}\u{915}"), "\u{902}\u{915}");
+        // A `न` with no virama after it stays.
+        assert_eq!(run(hindi_normal, "\u{928}\u{915}"), "\u{928}\u{915}");
+    }
+
+    #[test]
+    fn the_visarga_doubles_the_next_letter_or_goes_at_the_end() {
+        // At the end of a short word it becomes `হ`; of a longer one it goes.
+        assert_eq!(run(bengali_normal, "\u{995}\u{983}"), "\u{995}\u{9B9}");
+        assert_eq!(run(bengali_normal, "\u{995}\u{996}\u{997}\u{983}"), "\u{995}\u{996}\u{997}");
+        assert_eq!(run(bengali_normal, "\u{995}\u{983}\u{996}"), "\u{995}\u{996}\u{996}");
+    }
+
+    #[test]
+    fn the_ya_phala_after_the_first_letter_becomes_the_e_sign() {
+        assert_eq!(run(bengali_normal, "\u{995}\u{9CD}\u{9AF}\u{9BE}"), "\u{995}\u{9C7}");
+        assert_eq!(run(bengali_normal, "\u{995}\u{9CD}\u{9AF}\u{996}"), "\u{995}\u{9C7}\u{996}");
+    }
+
+    #[test]
+    fn the_ba_phala_goes_after_the_first_letter_or_a_conjunct_and_doubles_otherwise() {
+        assert_eq!(run(bengali_normal, "\u{995}\u{9CD}\u{9AC}"), "\u{995}");
+        let after_conjunct = "\u{995}\u{996}\u{9CD}\u{997}\u{9CD}\u{9AC}";
+        assert_eq!(run(bengali_normal, after_conjunct), "\u{995}\u{996}\u{9CD}\u{997}");
+        assert_eq!(run(bengali_normal, "\u{995}\u{996}\u{9CD}\u{9AC}"), "\u{995}\u{996}\u{996}");
+        let far = "\u{995}\u{996}\u{997}\u{998}\u{9CD}\u{9AC}";
+        assert_eq!(run(bengali_normal, far), "\u{995}\u{996}\u{997}\u{998}\u{998}");
+    }
+}

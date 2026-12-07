@@ -45,4 +45,5 @@ pub fn rerank<D: Ord + Clone>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

@@ -627,4 +627,5 @@ pub fn not_search(index: &str) -> SearchError {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

@@ -13,6 +13,8 @@ pub mod vector_search;
 pub mod wand;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod explain_tests;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod sort_tests;

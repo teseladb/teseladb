@@ -726,6 +726,68 @@ fn the_stored_definition_pins_cosine_for_a_model_that_does_not_normalize() {
     assert_eq!(first_field(&stored).get("similarity"), Some(&Value::from("cosine")));
 }
 
+/// The stored definition of a `search` index pins the dimensions of each automatic embedding field
+/// of its mappings, at any depth and in a list of types; other fields, and a field whose model the
+/// catalog does not list, are kept as given.
+#[test]
+fn the_stored_search_definition_pins_its_auto_embed_fields_at_any_depth() {
+    let models = catalog(false);
+    let ctx = context(&models, &[]);
+    let earlier = ty(TYPE_AUTO_EMBED_VECTOR)
+        .with("model", MODEL_ENCODER_EN_1)
+        .with("modality", MODALITY_TEXT)
+        .with("sourceField", "body");
+    let unknown = search_auto("not-a-model");
+    let def = mappings(
+        Document::new()
+            .with("body", search_auto(MODEL_STATIC_MULTILINGUAL_1))
+            .with("v", earlier.clone())
+            .with("meta", ty("document").with("fields", Document::new().with("x", unknown.clone())))
+            .with(
+                "both",
+                Value::Array(vec![search_auto(MODEL_ENCODER_EN_1).into(), ty("string").into()]),
+            ),
+    );
+    let pinned = pin_dimensions(&def, false, &ctx);
+    let fields = |d: &Document| match d.get("mappings") {
+        Some(Value::Document(m)) => match m.get("fields") {
+            Some(Value::Document(f)) => f.clone(),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    let got = fields(&pinned);
+    let want_body = search_auto(MODEL_STATIC_MULTILINGUAL_1)
+        .with("numDimensions", STATIC_DIMENSIONS)
+        .with("similarity", "cosine");
+    assert_eq!(got.get("body"), Some(&Value::Document(want_body)));
+    let want_v = earlier.with("numDimensions", ENCODER_DIMENSIONS);
+    assert_eq!(got.get("v"), Some(&Value::Document(want_v)));
+    let want_meta = ty("document").with("fields", Document::new().with("x", unknown));
+    assert_eq!(got.get("meta"), Some(&Value::Document(want_meta)));
+    let want_both = Value::Array(vec![
+        search_auto(MODEL_ENCODER_EN_1).with("numDimensions", ENCODER_DIMENSIONS).into(),
+        ty("string").into(),
+    ]);
+    assert_eq!(got.get("both"), Some(&want_both));
+    // Read as a `vectorSearch` definition, the mappings are not its fields: nothing changes.
+    assert_eq!(pin_dimensions(&def, true, &ctx), def);
+    // And a `search` definition has no `fields` list of vector fields to pin.
+    let listed = vector_def(vec![auto_field(MODEL_ENCODER_EN_1), Document::new()]);
+    assert_eq!(pin_dimensions(&listed, false, &ctx), listed);
+    // A `vector` field is kept; the earlier `text` form is pinned; given dimensions are kept.
+    let vector = ty("vector").with("path", "v").with("numDimensions", 3);
+    let text = ty(TYPE_TEXT).with("path", "body").with("model", MODEL_ENCODER_EN_1);
+    let sized = auto_field(MODEL_ENCODER_EN_1).with("numDimensions", ENCODER_DIMENSIONS);
+    let listed = vector_def(vec![vector.clone(), text.clone(), sized.clone()]);
+    let want = vector_def(vec![vector, text.with("numDimensions", ENCODER_DIMENSIONS), sized]);
+    assert_eq!(pin_dimensions(&listed, true, &ctx), want);
+    // A field the parser refuses is kept as given.
+    let bad = auto_field(MODEL_ENCODER_EN_1).with("numDimensions", "many");
+    let bad_def = vector_def(vec![bad]);
+    assert_eq!(pin_dimensions(&bad_def, true, &ctx), bad_def);
+}
+
 #[test]
 fn each_quantization_has_its_default_similarity_and_others_are_refused() {
     let models = catalog(false);

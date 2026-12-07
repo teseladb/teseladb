@@ -126,6 +126,7 @@ pub fn smartcn_words(text: &str, out: &mut impl FnMut(usize, usize)) {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 
