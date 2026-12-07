@@ -12,27 +12,19 @@ use super::util::{
     normalize_and_validate_axes, normalize_and_validate_axis, sorted_axes_for_transposed_input,
     squeeze_perm, to_i64, to_usize,
 };
-use crate::tensor::DataType;
 
 pub use super::handlers_more::{help_handle_unsqueeze, transpose_quantize_dequantize_axis};
 
-fn handle_simple_node_base(
-    ctx: &mut Ctx<'_, '_, '_>,
-    args: &HandlerArgs,
-    broadcast_inputs: bool,
-) -> bool {
-    let rank = args.perm.len();
-    if broadcast_inputs && !normalize_input_ranks(ctx, args.node, rank, &args.transposible_inputs) {
-        return false;
-    }
+/// Transposes the transposible inputs and every output.
+fn transpose_node(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) {
     transpose_inputs(ctx, args.node, &args.perm_inv, &args.transposible_inputs);
     transpose_outputs(ctx, args.node, &args.perm);
-    true
 }
 
 /// Transposes every input and output.
 pub fn handle_simple_node(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
-    handle_simple_node_base(ctx, args, false)
+    transpose_node(ctx, args);
+    true
 }
 
 /// Every input.
@@ -56,7 +48,11 @@ pub const NODE_1_INP_HANDLER: HandlerInfo = HandlerInfo {
 
 /// Transposes every input, unsqueezed to the rank of the transpose, and every output.
 pub fn handle_simple_node_broadcast(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
-    handle_simple_node_base(ctx, args, true)
+    if !normalize_input_ranks(ctx, args.node, args.perm.len(), &args.transposible_inputs) {
+        return false;
+    }
+    transpose_node(ctx, args);
+    true
 }
 
 /// The inputs that are not scalars.
@@ -86,9 +82,7 @@ pub fn handle_simple_node_with_axis(
     if !normalize_and_validate_axis(&mut axis, rank) {
         return false;
     }
-    if !handle_simple_node_base(ctx, args, false) {
-        return false;
-    }
+    transpose_node(ctx, args);
     ctx.api.set_attr_int(args.node, "axis", args.perm[to_usize(axis)]);
     true
 }
@@ -262,12 +256,13 @@ pub fn handle_reduce_ops(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> b
     let keepdims = ctx.api.attr_int_or(args.node, "keepdims", 1) != 0;
     let inputs = ctx.api.inputs(args.node);
     let axes_input = inputs.get(1).copied().flatten();
-    let axes_const = axes_input.and_then(|v| ctx.api.get_constant(Some(v)));
-    if axes_const.as_ref().is_some_and(|c| c.dtype != DataType::I64) {
-        return false;
-    }
-    let empty_axes =
-        axes_input.is_none() || axes_const.as_ref().is_some_and(|c| c.num_elements() == 0);
+    // The axes of a weight; a weight of another element type than 64-bit integers is refused.
+    let axes = match axes_input.and_then(|v| ctx.api.get_constant(Some(v))).map(|c| c.data_i64()) {
+        Some(None) => return false,
+        Some(Some(axes)) => Some(axes),
+        None => None,
+    };
+    let empty_axes = axes_input.is_none() || axes.as_ref().is_some_and(Vec::is_empty);
     if empty_axes {
         let noop = ctx.api.attr_int_or(args.node, "noop_with_empty_axes", 0) != 0;
         transpose_first_input(ctx, args.node, &args.perm_inv);
@@ -276,8 +271,7 @@ pub fn handle_reduce_ops(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> b
         }
         return true;
     }
-    let (Some(axes_const), Some(axes_input)) = (axes_const, axes_input) else { return false };
-    let Some(mut axes) = axes_const.data_i64() else { return false };
+    let (Some(mut axes), Some(axes_input)) = (axes, axes_input) else { return false };
     if !normalize_and_validate_axes(&mut axes, args.perm.len()) {
         return false;
     }

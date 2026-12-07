@@ -11,7 +11,8 @@ use crate::optimize::transpose::core::{
     Ctx, normalize_input_ranks, permute_1d_constant, transpose_input, transpose_outputs,
 };
 use crate::optimize::transpose::quant::{
-    QuantizationMode, QuantizeAttrs, check_qdq_node_pair_match, make_dequantize_op,
+    QuantizationMode, QuantizeAttrs, check_qdq_node_pair_match,
+    dq_with_const_input_and_single_consumer, make_dequantize_op, make_qdq_node_unit,
     make_quantize_op, make_squeeze_or_unsqueeze, quantization_info,
 };
 use crate::tensor::DataType;
@@ -234,6 +235,20 @@ fn a_per_axis_dequantization_whose_axis_the_perm_does_not_index_is_not_transpose
 }
 
 #[test]
+fn a_dequantized_weight_that_is_a_graph_output_is_not_looked_past() {
+    for output in [false, true] {
+        let (mut b, _, _, _) = dq_before_neg(&[2, 3], &[], None);
+        if output {
+            b.output("q");
+        }
+        with_api(b, |api| {
+            let d = api.input(1, 0);
+            assert_eq!(dq_with_const_input_and_single_consumer(api, d).is_some(), !output);
+        });
+    }
+}
+
+#[test]
 fn quantization_of_an_invalid_axis_or_by_blocks() {
     let (b, dq, _, _) = dq_before_neg(&[2, 3, 4], &[4], Some(5));
     with_api(b, |api| assert_eq!(quantization_info(api, dq), None));
@@ -259,6 +274,84 @@ fn nodes_added_before_opset_13_or_of_an_unknown_domain() {
         let dq = make_dequantize_op(api, "other.domain", &[Some(x)], Some(0), Some(4));
         assert_eq!((api.attr_int(dq, "axis"), api.attr_int(dq, "block_size")), (Some(0), None));
     });
+}
+
+/// `x -> DequantizeLinear(x, scale[, zp]) -> Transpose([1, 0]) -> t`, the DequantizeLinear of `domain`, `x` of
+/// `dtype` (untyped when `None`) or missing when `missing_x`, `t` missing when `missing_t`; whether
+/// `make_qdq_node_unit` added a pair at `opset`.
+struct QdqUnit<'a> {
+    dtype: Option<DataType>,
+    zero_point: bool,
+    domain: &'a str,
+    opset: i64,
+    block_size: bool,
+    missing_x: bool,
+    missing_t: bool,
+}
+
+impl QdqUnit<'_> {
+    fn adds(self) -> bool {
+        let mut b = Builder::named("qdq_unit");
+        match self.dtype {
+            Some(dtype) => b.input("x", ty(dtype, &[2, 3])),
+            None => b.input("x", ValueType { dtype: DataType::U8, shape: None }),
+        };
+        if self.dtype.is_none() {
+            b.graph.values[0].ty = None;
+        }
+        // By blocks, one scale per column (a scalar scale quantizes per tensor whatever the attributes).
+        if self.block_size {
+            b.f32_weight("scale", &[3], &[0.5; 3]);
+        } else {
+            b.f32_weight("scale", &[], &[0.5]);
+        }
+        let mut inputs = vec![if self.missing_x { "" } else { "x" }, "scale"];
+        if self.zero_point {
+            b.u8_weight("zp", 0);
+            inputs.push("zp");
+        }
+        let dq = b.node_in(self.domain, 21, "dq", "DequantizeLinear", &inputs, &["d"]);
+        if self.block_size {
+            b.attribute(dq, "block_size", AttrValue::Int(2));
+        }
+        let t = b.node("t", "Transpose", &["d"], &[if self.missing_t { "" } else { "t" }]);
+        b.attribute(t, "perm", AttrValue::Ints(vec![1, 0]));
+        if !self.missing_t {
+            b.output("t");
+        }
+        let mut weights = b.weights;
+        let mut editor = Editor::new(b.graph);
+        let mut api = Api::new(&mut editor, &mut weights, self.opset);
+        make_qdq_node_unit(&mut api, dq)
+    }
+}
+
+const QDQ_UNIT: QdqUnit<'static> = QdqUnit {
+    dtype: Some(DataType::U8),
+    zero_point: true,
+    domain: "",
+    opset: 21,
+    block_size: false,
+    missing_x: false,
+    missing_t: false,
+};
+
+#[test]
+fn a_qdq_pair_is_added_after_a_transpose_of_a_dequantization_it_can_repeat() {
+    assert!(QDQ_UNIT.adds());
+    assert!(QdqUnit { dtype: None, zero_point: false, ..QDQ_UNIT }.adds(), "an untyped input");
+    assert!(QdqUnit { zero_point: false, ..QDQ_UNIT }.adds(), "8-bit unsigned, no zero point");
+    let i8_input = QdqUnit { dtype: Some(DataType::I8), zero_point: false, ..QDQ_UNIT };
+    assert!(i8_input.adds(), "8-bit signed at opset 21");
+    assert!(!QdqUnit { missing_x: true, ..QDQ_UNIT }.adds(), "no input");
+    assert!(!QdqUnit { block_size: true, ..QDQ_UNIT }.adds(), "by blocks");
+    assert!(!QdqUnit { missing_t: true, ..QDQ_UNIT }.adds(), "the Transpose writes nothing");
+    let contrib = teseladb_names::ONNX_DOMAIN_CONTRIB;
+    let signed = QdqUnit { dtype: Some(DataType::I8), zero_point: false, ..QDQ_UNIT };
+    assert!(!QdqUnit { domain: contrib, ..signed }.adds(), "another domain");
+    assert!(!QdqUnit { opset: 18, ..signed }.adds(), "before opset 21");
+    let wide = QdqUnit { dtype: Some(DataType::I32), ..signed };
+    assert!(!wide.adds(), "32-bit integers");
 }
 
 /// `x (u8) -> DequantizeLinear(scale_a) -> Relu -> QuantizeLinear(scale_b) -> y (u8)`; `scale_b` a graph input with

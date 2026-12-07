@@ -135,7 +135,7 @@ pub fn unsqueeze_input(ctx: &mut Ctx<'_, '_, '_>, node: usize, i: usize, axes: &
         && api.op_type(p) == "DequantizeLinear"
         && let Some(info) = quantization_info(api, p).filter(|q| q.mode.is_supported())
     {
-        dq_to_look_past = Some(DqToLookPast::new(p, info));
+        dq_to_look_past = Some(DqToLookPast::new(p, input, info));
         let dq_input = api.input(p, 0);
         inp_node = api.producer(dq_input);
         consumers = dq_input.map(|v| api.value_consumers(v)).unwrap_or_default();
@@ -150,8 +150,7 @@ pub fn unsqueeze_input(ctx: &mut Ctx<'_, '_, '_>, node: usize, i: usize, axes: &
                 if let Some(pre) = p_inputs[0] {
                     dq.set_unsqueezed_input(api, pre, axes);
                 }
-                let out = dq.output(api);
-                api.set_input(node, i, out);
+                api.set_input(node, i, Some(dq.output()));
             } else {
                 api.set_input(node, i, p_inputs[0]);
             }
@@ -308,7 +307,7 @@ pub fn transpose_input(
                     || is_axis_in_range_for_perm(q.norm_axis, perm_inv))
         })
     {
-        dq_to_look_past = Some(DqToLookPast::new(p, info));
+        dq_to_look_past = Some(DqToLookPast::new(p, input, info));
         let dq_input = api.input(p, 0);
         inp_node = api.producer(dq_input);
         consumers = dq_input.map(|v| api.value_consumers(v)).unwrap_or_default();
@@ -324,8 +323,7 @@ pub fn transpose_input(
                 if let Some(pre) = pre_transpose {
                     dq.set_transposed_input(api, pre, perm_inv);
                 }
-                let out = dq.output(api);
-                api.set_input(node, i, out);
+                api.set_input(node, i, Some(dq.output()));
             } else {
                 api.set_input(node, i, pre_transpose);
             }
