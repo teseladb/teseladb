@@ -58,19 +58,23 @@ impl GraphTransformer for GemmActivationFusion {
                 continue;
             }
             modified |= recurse(self, graph, weights, gemm, level)?;
-            let Some(node) = graph.node(gemm) else { continue };
-            if !is_supported_optype_version_and_domain(node, "Gemm", &[7, 9, 11, 13], DOMAIN)
-                || output_edges_count(graph, gemm) != 1
-            {
+            let gemm_node = graph.node(gemm).filter(|n| {
+                is_supported_optype_version_and_domain(n, "Gemm", &[7, 9, 11, 13], DOMAIN)
+            });
+            let Some(node) = gemm_node else { continue };
+            if output_edges_count(graph, gemm) != 1 {
                 continue;
             }
             // FusedGemm has a kernel of single precision alone.
             if value_dtype(graph, output0(graph, gemm)) != Some(DataType::F32) {
                 continue;
             }
-            let Some(act) = first_output_node(graph, gemm) else { continue };
-            let Some(act_node) = graph.node(act) else { continue };
-            if !is_fusable_activation(act_node) || graph.node_produces_graph_output(gemm) {
+            // The Gemm has one reader: the activation, when it is one.
+            let activation = first_output_node(graph, gemm)
+                .and_then(|a| Some((a, graph.node(a)?)))
+                .filter(|(_, n)| is_fusable_activation(n));
+            let Some((act, act_node)) = activation else { continue };
+            if graph.node_produces_graph_output(gemm) {
                 continue;
             }
             let mut attributes = node.attributes.clone();
