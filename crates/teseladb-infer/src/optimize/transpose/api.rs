@@ -207,15 +207,6 @@ impl<'e, 'w, 'a> Api<'e, 'w, 'a> {
         self.attr_int(n, name).unwrap_or(default)
     }
 
-    /// A string attribute of a node.
-    #[must_use]
-    pub fn attr_string(&self, n: usize, name: &str) -> Option<String> {
-        self.node(n)
-            .attribute(name)
-            .and_then(Attribute::as_string)
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-    }
-
     /// An attribute of integers of a node.
     #[must_use]
     pub fn attr_ints(&self, n: usize, name: &str) -> Option<Vec<i64>> {

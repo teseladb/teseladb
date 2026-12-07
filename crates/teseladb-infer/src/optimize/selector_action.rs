@@ -121,12 +121,6 @@ impl NodesToOptimize {
         self.num_variadic_inputs
     }
 
-    /// How many nodes read the variadic output.
-    #[must_use]
-    pub fn num_variadic_outputs(&self) -> usize {
-        self.num_variadic_outputs
-    }
-
     fn num_input_entries(&self) -> usize {
         num_io_entries(self.variadic_input, self.num_inputs, self.num_variadic_inputs)
     }
@@ -408,20 +402,6 @@ pub trait Action {
     ) -> Result<(), OptimizeError>;
 }
 
-/// Several actions, one after the other.
-pub struct MultiAction(pub Vec<Box<dyn Action>>);
-
-impl Action for MultiAction {
-    fn run(
-        &self,
-        graph: &mut Editor,
-        weights: &mut Vec<Weight<'_>>,
-        selected: &NodesToOptimize,
-    ) -> Result<(), OptimizeError> {
-        self.0.iter().try_for_each(|a| a.run(graph, weights, selected))
-    }
-}
-
 /// Removes the nodes of the group that only nodes of the group read; the target too, unless `preserve_target`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RemoveNodes {
@@ -523,31 +503,18 @@ pub trait ReplaceWithNew {
     }
 }
 
-/// A replacement of a fixed operator, attributes and moves.
+/// A replacement of a fixed operator and moves, with the attributes of the target alone.
 pub struct ReplaceWithNewFixed {
     domain: String,
     op_type: String,
     moves: Vec<NodeAndMoveInfo>,
-    extra: Vec<Attribute>,
 }
 
 impl ReplaceWithNewFixed {
     /// The replacement by `op_type` of `domain`, with `moves`.
     #[must_use]
     pub fn new(domain: &str, op_type: &str, moves: Vec<NodeAndMoveInfo>) -> ReplaceWithNewFixed {
-        ReplaceWithNewFixed {
-            domain: domain.to_string(),
-            op_type: op_type.to_string(),
-            moves,
-            extra: Vec::new(),
-        }
-    }
-
-    /// The same with attributes besides those of the target.
-    #[must_use]
-    pub fn with_attributes(mut self, extra: Vec<Attribute>) -> ReplaceWithNewFixed {
-        self.extra = extra;
-        self
+        ReplaceWithNewFixed { domain: domain.to_string(), op_type: op_type.to_string(), moves }
     }
 }
 
@@ -559,7 +526,7 @@ impl ReplaceWithNew for ReplaceWithNewFixed {
         self.domain.clone()
     }
     fn extra_attributes(&self, _: &Editor, _: &NodesToOptimize) -> Vec<Attribute> {
-        self.extra.clone()
+        Vec::new()
     }
     fn value_moves(&self, _: &Editor, _: &NodesToOptimize) -> Vec<NodeAndMoveInfo> {
         self.moves.clone()
