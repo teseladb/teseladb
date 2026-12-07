@@ -143,6 +143,11 @@ TESELADB_LINUX_VOLUME=teseladb-linux-target-558572327 \
 UPGRADE_NEW_IMAGE=teseladb/teseladb:upgrade-local scripts/upgrade-check.sh --keep
 ```
 
+Si la imagen nueva no se construye, porque `release/local-image.sh` se niega (el disco de Docker pasa de su límite) o
+porque la compilación falla, la prueba termina con estado 1 y un mensaje propio debajo del motivo, sin tomar por buena
+una imagen de la misma etiqueta que dejó una construcción anterior. `scripts/tests/upgrade_check_test.sh` lo prueba con
+dobles de `docker` y `test-linux.sh`.
+
 No descarga nada: la imagen de la 0.2.2 va fijada por su resumen en el script (`UPGRADE_OLD_IMAGE` la cambia, también
 por resumen) y tiene que estar ya en el Docker local. Usa la red
 `teseladb-upgrade` (172.30.23.0/24), los volúmenes `teseladb-upgrade-data-1..3` y los puertos 27331 a 27333 de

@@ -138,7 +138,7 @@ pub const CLOSED_LIST: &[ListedModel] = &[
         score_activation: ScoreActivation::Identity,
         quantize: Quantize::Dynamic,
         original_sha256: digest("3e9a03ed1e966f7c5288dd4230e3d6a9bf5e3a170a06f1f4241c5bca12c6487c"),
-        sha256: digest("dca91f888ea801d1ef1a5bc424cd7f323e8b3bbec71af96dcc97125a46d23fa1"),
+        sha256: digest("5e13bbca452877a5e428be6b23b52c77e2b5ec03397cf45d3cd969f4cc3f8474"),
     },
     ListedModel {
         name: "teseladb/sparse-en-1",

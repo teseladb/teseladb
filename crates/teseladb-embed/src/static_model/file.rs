@@ -113,6 +113,7 @@ enum Kind {
         min_score: f64,
         spaced_ascii: u128,
         collapse_whitespace: bool,
+        words_apart: bool,
     },
 }
 
@@ -183,7 +184,9 @@ impl StaticModelFile {
                 prefix: continuation_prefix.as_bytes().into(),
                 max_word_chars: *max_word_chars as usize,
             },
-            TokenizerSettings::Unigram { spaced_ascii, collapse_whitespace, .. } => {
+            TokenizerSettings::Unigram {
+                spaced_ascii, collapse_whitespace, words_apart, ..
+            } => {
                 let charsmap = place(TENSOR_CHARSMAP)?;
                 Kind::Unigram {
                     scores: place(TENSOR_UNIGRAM_SCORES)?,
@@ -196,6 +199,7 @@ impl StaticModelFile {
                         ),
                     )?,
                     collapse_whitespace: *collapse_whitespace,
+                    words_apart: *words_apart,
                 }
             }
         };
@@ -275,7 +279,14 @@ impl StaticModelFile {
                     max_input_chars_per_word: *max_word_chars,
                 },
             },
-            Kind::Unigram { scores, charsmap, min_score, spaced_ascii, collapse_whitespace } => {
+            Kind::Unigram {
+                scores,
+                charsmap,
+                min_score,
+                spaced_ascii,
+                collapse_whitespace,
+                words_apart,
+            } => {
                 let scores = Scores::from_bytes(self.bytes(data, scores)?)
                     .map_err(StaticFileError::Unigram)?;
                 let charsmap = match charsmap {
@@ -292,7 +303,8 @@ impl StaticModelFile {
                         collapse_whitespace: *collapse_whitespace,
                     },
                     model: Unigram::with_min_score(vocab, scores, self.unk_id, *min_score)
-                        .map_err(StaticFileError::Unigram)?,
+                        .map_err(StaticFileError::Unigram)?
+                        .with_words_apart(*words_apart),
                 }
             }
         };

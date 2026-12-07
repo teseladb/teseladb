@@ -8,6 +8,7 @@ use super::{embedding_graph, model_of, options, registry};
 use crate::convert::tokenizer::{Cap, TokenizerJsonError};
 use crate::executor::{PARAM_PADDING_TOKEN, TENSOR_VOCABULARY};
 use crate::import::{ImportTokenizer, TokenizerConfig, import_onnx};
+use crate::tokenizer::settings::TokenizerSettings;
 use crate::tokenizer::{UNIGRAM_VERSION, WORDPIECE_VERSION};
 use crate::weights::descriptor::{Kind, ParamValue, TokenizerKind};
 use crate::weights::model_file::ModelFile;
@@ -263,6 +264,19 @@ fn a_graph_model_takes_a_unigram_tokenizer_that_splits_words_before_metaspace() 
     let t = TokenizerConfig::from_json(json.as_bytes(), Cap::Graph).unwrap();
     assert_eq!(t.kind(), TokenizerKind::Unigram);
     assert_eq!(t.encode("  hola\thola ", 512), [2, 2]);
+    // Each word is cut on its own, as the reference cuts each string the split gives it.
+    let settings = t.converted().expect("a Unigram tokenizer is converted").settings();
+    assert!(
+        matches!(settings, TokenizerSettings::Unigram { words_apart: true, .. }),
+        "{settings:?}"
+    );
+    // A Metaspace alone keeps the sums of the whole text.
+    let alone = TokenizerConfig::from_json(unigram_json().as_bytes(), Cap::Capped).unwrap();
+    let settings = alone.converted().unwrap().settings();
+    assert!(
+        matches!(settings, TokenizerSettings::Unigram { words_apart: false, .. }),
+        "{settings:?}"
+    );
 }
 
 /// A byte-level BPE `tokenizer.json`: four pieces, one merge and the padding token.

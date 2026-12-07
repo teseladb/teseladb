@@ -199,6 +199,7 @@ fn a_unigram_tokenizer_converts_into_what_its_file_carries() {
             common: Common { unknown_id: 0, chars_per_token: 1, drop_unknown: true },
             spaced_ascii: "!.",
             collapse_whitespace: true,
+            words_apart: false,
         }
     );
     let names: Vec<&str> = converted.tensors().iter().map(|t| t.name).collect();

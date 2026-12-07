@@ -76,6 +76,9 @@ pub const PARAM_TOKENIZER_MAX_WORD_CHARS: &str = "tokenizer.maxWordChars";
 pub const PARAM_TOKENIZER_SPACED_ASCII: &str = "tokenizer.spacedAscii";
 /// Unigram: fold each run of white space into one space and strip the ends (1) or not (0).
 pub const PARAM_TOKENIZER_COLLAPSE_WHITESPACE: &str = "tokenizer.collapseWhitespace";
+/// Unigram: cut each word on its own, its paths starting at score 0, as the original does after a split on white
+/// space (1), or carry the best score from word to word (0, also when the key is not there).
+pub const PARAM_TOKENIZER_WORDS_APART: &str = "tokenizer.wordsApart";
 /// BPE: the pieces are the bytes of the text written as characters (1) or its characters (0).
 pub const PARAM_TOKENIZER_BYTE_LEVEL: &str = "tokenizer.byteLevel";
 /// BPE: a space is put before the text (1) or not (0).
@@ -218,8 +221,11 @@ const WORDPIECE_PARAMETERS: &[&str] = &[
     PARAM_TOKENIZER_CONTINUATION_PREFIX,
     PARAM_TOKENIZER_MAX_WORD_CHARS,
 ];
-const UNIGRAM_PARAMETERS: &[&str] =
-    &[PARAM_TOKENIZER_SPACED_ASCII, PARAM_TOKENIZER_COLLAPSE_WHITESPACE];
+const UNIGRAM_PARAMETERS: &[&str] = &[
+    PARAM_TOKENIZER_SPACED_ASCII,
+    PARAM_TOKENIZER_COLLAPSE_WHITESPACE,
+    PARAM_TOKENIZER_WORDS_APART,
+];
 
 /// Most characters per token of the cut before tokenizing: the median length of a piece, well under this in every
 /// vocabulary.
@@ -647,6 +653,9 @@ fn check_static_tokenizer(d: &Descriptor<'_>) -> Result<(), ModelFileError> {
         TokenizerKind::Unigram => {
             spaced_ascii(d)?;
             required_flag(d, PARAM_TOKENIZER_COLLAPSE_WHITESPACE)?;
+            if d.parameter(PARAM_TOKENIZER_WORDS_APART).is_some() {
+                required_flag(d, PARAM_TOKENIZER_WORDS_APART)?;
+            }
         }
         TokenizerKind::Bpe => {}
     }

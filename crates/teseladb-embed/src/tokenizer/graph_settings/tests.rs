@@ -57,6 +57,7 @@ fn unigram() -> GraphTokenizerSettings<'static> {
             common: Common { unknown_id: 3, chars_per_token: 16, drop_unknown: false },
             spaced_ascii: "",
             collapse_whitespace: true,
+            words_apart: true,
         }),
         post: post(Some(0), "CLS A SEP SEP B SEP"),
     }

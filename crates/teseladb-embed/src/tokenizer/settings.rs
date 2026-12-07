@@ -4,7 +4,7 @@
 //! Every tokenizer has the id of its unknown token and its cap (the characters per token of the cut before
 //! tokenizing, 0 for none, and whether the unknown token is dropped); WordPiece has the four switches of the BERT
 //! normalizer, the continuation prefix and the longest word; Unigram has the ASCII characters it spaces apart and
-//! whether it folds white space. The conversion writes them with [`TokenizerSettings::parameters`] in a fixed order,
+//! whether it folds white space, and, only when set, whether it cuts each word on its own. The conversion writes them with [`TokenizerSettings::parameters`] in a fixed order,
 //! and the node reads them back with [`TokenizerSettings::from_descriptor`] from a file the reader already checked.
 
 use super::max_length::Limits;
@@ -14,7 +14,7 @@ use crate::executor::{
     PARAM_TOKENIZER_CLEAN_TEXT, PARAM_TOKENIZER_COLLAPSE_WHITESPACE,
     PARAM_TOKENIZER_CONTINUATION_PREFIX, PARAM_TOKENIZER_DROP_UNKNOWN, PARAM_TOKENIZER_LOWERCASE,
     PARAM_TOKENIZER_MAX_WORD_CHARS, PARAM_TOKENIZER_SPACED_ASCII, PARAM_TOKENIZER_STRIP_ACCENTS,
-    PARAM_TOKENIZER_UNKNOWN_ID,
+    PARAM_TOKENIZER_UNKNOWN_ID, PARAM_TOKENIZER_WORDS_APART,
 };
 use crate::weights::descriptor::{Descriptor, ParamValue, Parameter, TokenizerKind};
 use crate::weights::model_file::ModelFileError;
@@ -52,6 +52,8 @@ pub enum TokenizerSettings<'a> {
         spaced_ascii: &'a str,
         /// Fold runs of white space and strip the ends.
         collapse_whitespace: bool,
+        /// Cut each word on its own, from score 0, as the original does after a split on white space.
+        words_apart: bool,
     },
 }
 
@@ -122,7 +124,9 @@ impl<'a> TokenizerSettings<'a> {
                     uint(PARAM_TOKENIZER_MAX_WORD_CHARS, u64::from(*max_word_chars)),
                 ]);
             }
-            TokenizerSettings::Unigram { spaced_ascii, collapse_whitespace, .. } => {
+            TokenizerSettings::Unigram {
+                spaced_ascii, collapse_whitespace, words_apart, ..
+            } => {
                 out.extend([
                     Parameter {
                         key: PARAM_TOKENIZER_SPACED_ASCII,
@@ -130,6 +134,10 @@ impl<'a> TokenizerSettings<'a> {
                     },
                     flag(PARAM_TOKENIZER_COLLAPSE_WHITESPACE, *collapse_whitespace),
                 ]);
+                // Written only when set, so that the files of the tokenizers that carry the sums are unchanged.
+                if *words_apart {
+                    out.push(flag(PARAM_TOKENIZER_WORDS_APART, true));
+                }
             }
         }
         out
@@ -186,6 +194,10 @@ impl<'a> TokenizerSettings<'a> {
                 common,
                 spaced_ascii: executor::spaced_ascii(d)?,
                 collapse_whitespace: flag(PARAM_TOKENIZER_COLLAPSE_WHITESPACE)?,
+                words_apart: match d.parameter(PARAM_TOKENIZER_WORDS_APART) {
+                    None => false,
+                    Some(_) => flag(PARAM_TOKENIZER_WORDS_APART)?,
+                },
             }),
             TokenizerKind::Bpe => Err(ModelFileError::TokenizerNotRun {
                 executor: executor::STATIC_NAME,
@@ -252,12 +264,27 @@ mod tests {
             common: Common { unknown_id: 1, chars_per_token: 7, drop_unknown: true },
             spaced_ascii: "!,.",
             collapse_whitespace: true,
+            words_apart: false,
+        }
+    }
+
+    fn unigram_words_apart() -> TokenizerSettings<'static> {
+        match unigram() {
+            TokenizerSettings::Unigram { common, spaced_ascii, collapse_whitespace, .. } => {
+                TokenizerSettings::Unigram {
+                    common,
+                    spaced_ascii,
+                    collapse_whitespace,
+                    words_apart: true,
+                }
+            }
+            other => other,
         }
     }
 
     #[test]
     fn the_settings_go_through_the_descriptor_unchanged() {
-        for s in [wordpiece(), unigram()] {
+        for s in [wordpiece(), unigram(), unigram_words_apart()] {
             let d = descriptor(s.kind(), s.parameters());
             assert_eq!(TokenizerSettings::from_descriptor(&d).unwrap(), s);
         }
@@ -277,6 +304,20 @@ mod tests {
             ]
         );
         assert_eq!(wordpiece().parameters().len(), 9);
+        let keys: Vec<&str> = unigram_words_apart().parameters().iter().map(|p| p.key).collect();
+        assert_eq!(keys.last(), Some(&PARAM_TOKENIZER_WORDS_APART));
+        assert_eq!(keys.len(), 6);
+    }
+
+    #[test]
+    fn words_apart_is_a_switch() {
+        let mut params = unigram().parameters();
+        params.push(Parameter { key: PARAM_TOKENIZER_WORDS_APART, value: ParamValue::UInt(2) });
+        let d = descriptor(TokenizerKind::Unigram, params);
+        assert_eq!(
+            TokenizerSettings::from_descriptor(&d),
+            Err(ModelFileError::InvalidParameter(PARAM_TOKENIZER_WORDS_APART))
+        );
     }
 
     #[test]
