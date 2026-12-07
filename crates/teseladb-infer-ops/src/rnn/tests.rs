@@ -84,6 +84,7 @@ fn every_recurrent_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each
     }
 }
 
+mod activations;
 mod common_inputs;
 mod deep_cpu_gru_op;
 mod deep_cpu_lstm_op;

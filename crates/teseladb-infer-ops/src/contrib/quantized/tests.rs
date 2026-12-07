@@ -366,6 +366,7 @@ fn qlinear_where_with_constant_and_dynamic_parameters_is_the_plain_definition() 
 }
 
 mod dynamic_quantize_matmul;
+mod dynamic_quantize_matmul_scales;
 mod matmul_integer16;
 mod matmul_integer_to_float;
 mod qembed_layer_norm_op;
