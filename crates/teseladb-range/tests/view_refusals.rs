@@ -300,6 +300,11 @@ fn a_version_that_only_serves_the_history_is_no_document_of_any_read() {
         .scan_matching_at(&mut cache, span, (10, 64), at, || n.now, local, |_| false, keep)
         .expect("served outside");
     assert_eq!((matched.rows.len(), matched.examined), (1, 1));
+    let part = Part { docs: 10, backward: false, blocks: 64 };
+    let scanned = view
+        .scan_at_pausing(&mut cache, span, part, at, || n.now, local, |_| false, || {})
+        .expect("served outside");
+    assert_eq!(scanned.rows.len(), 1, "only the document");
     let pieces = view
         .scan_pieces_at(
             &mut cache,

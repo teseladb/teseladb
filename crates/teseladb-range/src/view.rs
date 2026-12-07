@@ -1209,12 +1209,10 @@ impl RangeView {
         for k in w.keys {
             match view.get(&self.lsm, k, ts) {
                 SharedRead::Hit(f) if f.kind == Kind::Intent => return FastWrite::Core,
+                // An insert of absent keys gets here only when no key may exist (`may_exist` is
+                // certain when it says no), so it finds no version.
                 SharedRead::Hit(f) => {
-                    let version = split_value(&f.value).map(|(t, v)| (t, v.to_vec()));
-                    if w.absent_only && version.is_some() {
-                        return FastWrite::Core;
-                    }
-                    current.push(version);
+                    current.push(split_value(&f.value).map(|(t, v)| (t, v.to_vec())))
                 }
                 SharedRead::NotFound => current.push(None),
                 SharedRead::Need(need) => return FastWrite::Need(need),
