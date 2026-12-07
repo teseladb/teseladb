@@ -105,10 +105,7 @@ fn validate_add_bias_initializer_either_input(
 /// The original's `ValidateProjectionGemmInitializer`: a `Gemm` of `alpha` and `beta` 1, no transposition and
 /// constant weights of `hidden_size` by `hidden_size` and of `hidden_size`.
 fn validate_projection_gemm_initializer(graph: &Editor, gemm: usize, hidden_size: i64) -> bool {
-    let Some(node) = graph.node(gemm) else { return false };
-    if node.inputs.len() < 3 {
-        return false;
-    }
+    let Some(node) = graph.node(gemm).filter(|n| n.inputs.len() >= 3) else { return false };
     let float_is_one = |name: &str| match node.attribute(name).map(|a| &a.value) {
         Some(AttrValue::Float(v)) => (v - 1.0).abs() <= GEMM_SCALE_TOLERANCE,
         _ => true,
@@ -156,8 +153,8 @@ fn qkv_reshape_info(
         return None;
     }
     let hidden_size = num_heads.checked_mul(head_size)?;
-    // The packed weight is `hidden_size` by 3 × `hidden_size`.
-    (hidden_size > 0 && hidden_size <= i64::MAX / 3).then_some((num_heads, head_size, hidden_size))
+    // The packed weight is `hidden_size` by 3 × `hidden_size`; both factors are positive, so the product is.
+    (hidden_size <= i64::MAX / 3).then_some((num_heads, head_size, hidden_size))
 }
 
 /// The bytes of 64-bit integers.
@@ -356,9 +353,10 @@ fn match_packed_attention(
     {
         return None;
     }
+    // The Squeeze's output has a value: the Mul reads it.
     let q_out = output0(graph, q_squeeze);
     let (a, b) = (input_at(graph, q_scale_mul, 0), input_at(graph, q_scale_mul, 1));
-    let scale_input = match (a.is_some() && a == q_out, b.is_some() && b == q_out) {
+    let scale_input = match (a == q_out, b == q_out) {
         (true, false) => b,
         (false, true) => a,
         _ => return None,

@@ -681,6 +681,40 @@ fn attention_fusion_mobile_clip_mha_projection_gemm_non_default_attributes_test(
     assert_eq!(gemm.attribute("transB").and_then(crate::model::Attribute::as_int), Some(1));
 }
 
+/// A weight of a `MatMul` of the BERT attention changed to `f64`, or cut to half its bytes: the q, k and v weights
+/// cannot be merged, so the attention stays; the output projection's does not take part.
+#[test]
+fn attention_fusion_refuses_projection_weights_it_cannot_merge() {
+    type Change = fn(&mut Weight<'static>);
+    let to_f64: Change = |weight| weight.dtype = DataType::F64;
+    let halve: Change = |weight| {
+        let half = weight.data.len() / 2;
+        weight.data = weight.data[..half].to_vec().into();
+    };
+    for change in [to_f64, halve] {
+        let tensors = {
+            let (g, _) = load_graph(graph_file!("fusion/attention_int32_mask"));
+            let weight_of = |n: &crate::model::Node| {
+                let v = n.inputs.get(1).copied().flatten()?;
+                g.initializers.iter().find(|i| i.value == v).map(|i| i.tensor as usize)
+            };
+            g.nodes
+                .iter()
+                .filter(|n| n.op_type == "MatMul")
+                .filter_map(weight_of)
+                .collect::<Vec<_>>()
+        };
+        let mut refused = 0;
+        for &tensor in &tensors {
+            let (mut g, mut w) = load_graph(graph_file!("fusion/attention_int32_mask"));
+            change(&mut w[tensor]);
+            run_attention_fusion(&mut g, &mut w);
+            refused += usize::from(count(&g, &contrib("Attention")) == 0);
+        }
+        assert_eq!(refused, 3, "{tensors:?}");
+    }
+}
+
 #[test]
 fn attention_fusion_mobile_clip_mha_projection_rewrite_failure_leaves_graph_unfused_test() {
     let b = build_packed_attention(Projection::MatMulAdd, DEFAULT_SHAPE, false, true);
