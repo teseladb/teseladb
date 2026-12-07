@@ -874,18 +874,6 @@ pub fn is_supported_optype_version_and_domain(
         && matches_op_since_version(node, versions)
 }
 
-/// The output of a node that writes a value of a name, as the original's `GetNodeOutputIndexFromOutputName`.
-#[must_use]
-pub fn output_index(node: &Node, value: u32) -> Option<usize> {
-    node.outputs.iter().position(|o| *o == Some(value))
-}
-
-/// The input of a node that reads a value, as the original's `GetNodeInputIndexFromInputName`.
-#[must_use]
-pub fn input_index(node: &Node, value: u32) -> Option<usize> {
-    node.inputs.iter().position(|o| *o == Some(value))
-}
-
 /// The standard operators whose result is not a function of their inputs.
 const NON_DETERMINISTIC_STANDARD_OPS: [&str; 6] = [
     "RandomUniform",
