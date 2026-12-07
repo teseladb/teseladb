@@ -169,9 +169,11 @@ fn explain_traces_the_documents_it_is_asked_for() {
         other => panic!("{other:?}"),
     };
     assert_eq!(of(0, "documentId"), Some(Value::Int32(1)));
-    assert_eq!(of(0, "returned"), Some(Value::Boolean(true)));
-    assert_eq!(of(0, "rank"), Some(Value::Int32(1)));
-    assert_eq!(of(1, "dropReason"), Some(Value::from("LIMIT")));
+    // The reference's fields and words (mongot 1.70.6, 026 T203).
+    assert_eq!(of(0, "visited"), Some(Value::Boolean(true)));
+    assert_eq!(of(0, "dropReason"), None);
+    assert_eq!(of(0, "returned"), None);
+    assert_eq!(of(1, "dropReason"), Some(Value::from("LimitCap")));
     assert_eq!(of(2, "dropReason"), Some(Value::from("NOT_FOUND")));
     // `queryPlanner` runs nothing and traces nothing.
     let planned = explain(&mut m, stage, "queryPlanner");

@@ -75,11 +75,10 @@ impl VectorIndexer {
                 out.push(dropped(t, visited, DROP_FILTER));
                 continue;
             }
+            // The reference's fields (026 T203, mongot 1.70.6): a returned document carries no `dropReason`.
             match found.iter().position(|f| &f.key == key) {
-                Some(rank) => {
+                Some(_) => {
                     t.push("visited", true);
-                    t.push("returned", true);
-                    t.push("rank", Value::Int32(i32::try_from(rank + 1).unwrap_or(i32::MAX)));
                     out.push(t);
                 }
                 None if visited => out.push(dropped(t, true, DROP_LIMIT)),
@@ -93,7 +92,6 @@ impl VectorIndexer {
 /// `t` of a document that did not come back, for `reason`.
 fn dropped(mut t: Document, visited: bool, reason: &str) -> Document {
     t.push("visited", visited);
-    t.push("returned", false);
     t.push("dropReason", reason);
     t
 }

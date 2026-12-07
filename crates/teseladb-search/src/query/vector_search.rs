@@ -90,8 +90,8 @@ pub const TRACE_DOCUMENT_IDS: &str = "traceDocumentIds";
 pub const SEARCH_NODE_PREFERENCE: &str = "searchNodePreference";
 /// Why a traced document did not come back: the prefilter left it out.
 pub const DROP_FILTER: &str = "FILTER";
-/// It was scored, past `limit`.
-pub const DROP_LIMIT: &str = "LIMIT";
+/// It was scored, past `limit`: the reference's word (mongot 1.70.6, 026 T203).
+pub const DROP_LIMIT: &str = "LimitCap";
 /// The search did not reach it among its candidates.
 pub const DROP_NOT_CANDIDATE: &str = "NOT_CANDIDATE";
 /// It has no vector the index takes at the path.
