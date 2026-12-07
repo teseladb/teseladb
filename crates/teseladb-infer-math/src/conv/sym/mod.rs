@@ -25,6 +25,7 @@ use crate::qgemm::kernel::QuantChoice;
 
 mod kernels;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 #[cfg(target_arch = "aarch64")]

@@ -54,10 +54,11 @@ pub(crate) fn run<T: Element>(
     if chosen == SingleRowKernel::None {
         return false;
     }
-    // A kernel was chosen, so `shape` matched: one row of a plain `A`, or else one column with swapped operands.
-    let swapped = !(g.m == 1 && g.trans_a == Transpose::No);
+    // A kernel was chosen, so `shape` matched: one row of a plain `A`, or else, on x86_64 alone (the other
+    // architectures have no kernel for swapped operands, see `single_row_kernel`), one column with swapped operands.
     let zero_mode = g.beta == T::from(0.0);
-    if swapped {
+    #[cfg(target_arch = "x86_64")]
+    if !(g.m == 1 && g.trans_a == Transpose::No) {
         // `op(B)` is one column of `k` contiguous elements and `C` one column of `m`, contiguous with `ldc = 1`.
         let mut column = c.sub(0..g.m, 0..1);
         let Some(column) = column.contiguous_mut() else {
@@ -73,11 +74,11 @@ pub(crate) fn run<T: Element>(
             zero_mode,
         };
         T::run_single_row(chosen, args);
-    } else {
-        let row = &mut c.row_mut(0)[..g.n];
-        let args =
-            SingleRowArgs { a: &g.a[..g.k], b: g.b, ldb: g.ldb, c: row, k: g.k, n: g.n, zero_mode };
-        T::run_single_row(chosen, args);
+        return true;
     }
+    let row = &mut c.row_mut(0)[..g.n];
+    let args =
+        SingleRowArgs { a: &g.a[..g.k], b: g.b, ldb: g.ldb, c: row, k: g.k, n: g.n, zero_mode };
+    T::run_single_row(chosen, args);
     true
 }

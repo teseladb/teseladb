@@ -20,6 +20,7 @@ pub(crate) fn sample<T>(
 // The whole module is built only for the tests (lib.rs); the mark tells `scripts/check-deps.sh`, which reads each file
 // alone, that the threads below belong to the tests.
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod parallel {
     use super::runs;
 
@@ -79,6 +80,7 @@ mod parallel {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

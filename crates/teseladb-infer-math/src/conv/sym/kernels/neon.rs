@@ -26,79 +26,66 @@ use std::arch::aarch64::{
 use super::depthwise_neon;
 use super::{ConvArgs, Dispatch, FLAG_PER_CHANNEL_SCALE, KernelInput, PostProcess};
 
-const fn neon_table(name: &'static str, unsigned: bool) -> Dispatch {
-    let kernel = if unsigned { conv_neon_u8 } else { conv_neon_s8 };
-    Dispatch {
-        name,
-        kernel,
-        kernel_little: kernel,
-        depthwise: if unsigned {
-            depthwise_neon::depthwise_u8
-        } else {
-            depthwise_neon::depthwise_s8
-        },
-        depthwise_3x3: Some(if unsigned {
-            depthwise_neon::size9_u8
-        } else {
-            depthwise_neon::size9_s8
-        }),
-        depthwise_5x5: Some(if unsigned {
-            depthwise_neon::size25_u8
-        } else {
-            depthwise_neon::size25_s8
-        }),
-        filter_input_channel_pack: 8,
-        filter_output_channel_pack: 8,
-        kernel_channel_count: 8,
-        kernel_output_count: 2,
-        input_channel_alignment: 8,
-        output_channel_alignment: 8,
-        depthwise_channel_count: 16,
-        depthwise_output_count: 4,
-        fixup_input_zero_point: unsigned,
-    }
-}
+/// The fields the NEON tables share; each table sets its kernels and whether its activations are unsigned. The tables
+/// are constant literals, not the result of a function: a `const fn` runs only while the crate builds.
+const NEON_SIGNED: Dispatch = Dispatch {
+    name: "neon-s8",
+    kernel: conv_neon_s8,
+    kernel_little: conv_neon_s8,
+    depthwise: depthwise_neon::depthwise_s8,
+    depthwise_3x3: Some(depthwise_neon::size9_s8),
+    depthwise_5x5: Some(depthwise_neon::size25_s8),
+    filter_input_channel_pack: 8,
+    filter_output_channel_pack: 8,
+    kernel_channel_count: 8,
+    kernel_output_count: 2,
+    input_channel_alignment: 8,
+    output_channel_alignment: 8,
+    depthwise_channel_count: 16,
+    depthwise_output_count: 4,
+    fixup_input_zero_point: false,
+};
 
-const fn dot_table(name: &'static str, unsigned: bool) -> Dispatch {
-    Dispatch {
-        name,
-        kernel: if unsigned { conv_dot_u8 } else { conv_dot_s8 },
-        kernel_little: if unsigned { conv_dot_u8 } else { conv_dot_s8_ld64 },
-        depthwise: if unsigned {
-            depthwise_neon::depthwise_u8
-        } else {
-            depthwise_neon::depthwise_s8
-        },
-        depthwise_3x3: Some(if unsigned {
-            depthwise_neon::size9_u8
-        } else {
-            depthwise_neon::size9_s8
-        }),
-        depthwise_5x5: Some(if unsigned {
-            depthwise_neon::size25_u8
-        } else {
-            depthwise_neon::size25_s8
-        }),
-        filter_input_channel_pack: 4,
-        filter_output_channel_pack: 16,
-        kernel_channel_count: 0,
-        kernel_output_count: 4,
-        input_channel_alignment: 4,
-        output_channel_alignment: 16,
-        depthwise_channel_count: 16,
-        depthwise_output_count: 4,
-        fixup_input_zero_point: unsigned,
-    }
-}
+/// The fields the dot tables share, as [`NEON_SIGNED`].
+const DOT_SIGNED: Dispatch = Dispatch {
+    name: "dot-s8",
+    kernel: conv_dot_s8,
+    kernel_little: conv_dot_s8_ld64,
+    filter_input_channel_pack: 4,
+    filter_output_channel_pack: 16,
+    kernel_channel_count: 0,
+    kernel_output_count: 4,
+    input_channel_alignment: 4,
+    output_channel_alignment: 16,
+    ..NEON_SIGNED
+};
 
 /// `MlasConvSymU8DispatchNeon`.
-pub(crate) static U8_NEON: Dispatch = neon_table("neon-u8", true);
+pub(crate) static U8_NEON: Dispatch = Dispatch {
+    name: "neon-u8",
+    kernel: conv_neon_u8,
+    kernel_little: conv_neon_u8,
+    depthwise: depthwise_neon::depthwise_u8,
+    depthwise_3x3: Some(depthwise_neon::size9_u8),
+    depthwise_5x5: Some(depthwise_neon::size25_u8),
+    fixup_input_zero_point: true,
+    ..NEON_SIGNED
+};
 /// `MlasConvSymS8DispatchNeon`.
-pub(crate) static S8_NEON: Dispatch = neon_table("neon-s8", false);
+pub(crate) static S8_NEON: Dispatch = NEON_SIGNED;
 /// `MlasConvSymU8DispatchDot`.
-pub(crate) static U8_DOT: Dispatch = dot_table("dot-u8", true);
+pub(crate) static U8_DOT: Dispatch = Dispatch {
+    name: "dot-u8",
+    kernel: conv_dot_u8,
+    kernel_little: conv_dot_u8,
+    depthwise: depthwise_neon::depthwise_u8,
+    depthwise_3x3: Some(depthwise_neon::size9_u8),
+    depthwise_5x5: Some(depthwise_neon::size25_u8),
+    fixup_input_zero_point: true,
+    ..DOT_SIGNED
+};
 /// `MlasConvSymS8DispatchDot`.
-pub(crate) static S8_DOT: Dispatch = dot_table("dot-s8", false);
+pub(crate) static S8_DOT: Dispatch = DOT_SIGNED;
 
 /// The address of row `r` (of `count`) of kernel element `k`; a row past the count is the first one, as the
 /// original's.
@@ -160,23 +147,17 @@ pub(super) unsafe fn scales8(post: &PostProcess, flags: u32, c: usize) -> [float
     }
 }
 
-/// Stores the first `n` of 8 bytes at `p`.
+/// Stores 8 bytes at `p`. Every call writes 8 channels: the NEON tables take output channels by multiples of 8
+/// (`output_channel_alignment`), each call of the convolution kernel takes 8 of them (`kernel_channel_count`), and the
+/// depthwise kernels go 8 or 16 channels at a time.
 ///
 /// # Safety
-/// `p` is valid for `n` bytes, `n <= 8`.
+/// `p` is valid for 8 bytes.
 #[inline]
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn store8(p: *mut u8, v: uint8x8_t, n: usize) {
-    if n >= 8 {
-        // SAFETY: the caller's contract.
-        unsafe { vst1_u8(p, v) };
-        return;
-    }
-    let mut tmp = [0u8; 8];
-    // SAFETY: `tmp` holds 8 bytes.
-    unsafe { vst1_u8(tmp.as_mut_ptr(), v) };
+pub(super) unsafe fn store8(p: *mut u8, v: uint8x8_t) {
     // SAFETY: the caller's contract.
-    unsafe { std::ptr::copy_nonoverlapping(tmp.as_ptr(), p, n) };
+    unsafe { vst1_u8(p, v) };
 }
 
 /// `MlasConvSymS8KernelNeon`.
@@ -254,8 +235,8 @@ unsafe fn conv_neon<const UNSIGNED: bool>(a: &ConvArgs) {
             scale,
             zero_point,
         );
-        // SAFETY: the output holds the call's channels of each of its outputs.
-        unsafe { store8(a.output.add(r * a.output_channels), bytes, a.channel_count) };
+        // SAFETY: the output holds the call's 8 channels of each of its outputs.
+        unsafe { store8(a.output.add(r * a.output_channels), bytes) };
     }
 }
 
@@ -361,7 +342,7 @@ unsafe fn conv_dot<const UNSIGNED: bool, const NARROW: bool>(a: &ConvArgs) {
                 let hi = vaddq_s32(acc[half * 2 + 1], bias[half * 2 + 1]);
                 let bytes = requantize8::<UNSIGNED>(lo, hi, scale[half], zero_point);
                 // SAFETY: the output holds the call's channels of each of its outputs.
-                unsafe { store8(a.output.add(r * a.output_channels + c + half * 8), bytes, 8) };
+                unsafe { store8(a.output.add(r * a.output_channels + c + half * 8), bytes) };
             }
         }
     }

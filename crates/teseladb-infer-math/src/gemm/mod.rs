@@ -30,6 +30,7 @@ mod kernels;
 mod pack;
 mod single_row;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 pub use batch::{BatchSplit, batch_split, gemm_batch, packed_gemm_batch};

@@ -23,6 +23,7 @@ use crate::parallel::{
 
 mod kernels;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 /// What each window gives.

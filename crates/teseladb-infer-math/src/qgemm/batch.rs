@@ -187,5 +187,6 @@ fn run_batch<T: Send>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 #[path = "batch_tests.rs"]
 mod tests;

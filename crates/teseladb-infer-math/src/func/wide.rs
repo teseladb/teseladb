@@ -65,6 +65,7 @@ pub(super) fn x86_max(a: f32, b: f32) -> f32 {
 pub(super) use emulated::Emulated16;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod emulated {
     use super::{LANES, Wide, x86_max};
 

@@ -270,6 +270,63 @@ fn short_operands_and_other_packings_are_refused() {
 }
 
 #[test]
+fn a_packing_for_other_columns_or_another_dispatch_is_refused_and_a_packing_reports_its_bytes() {
+    let Some(products) = products_or_none() else { return };
+    let shape = SymmShape { m: 1, n: 5, k: 7 };
+    for p in &products {
+        let b = p.pack_b((5, 7), &[1; 35], 5, true, 3).expect("packed");
+        assert_eq!((b.n(), b.k()), (5, 7));
+        assert_eq!(b.size_in_bytes(), b.buffers().iter().map(|x| x.len()).sum::<usize>());
+        if let Some(own) = SymmQgemm::new(QuantKernel::detect()) {
+            let size = symm_pack_b_size(QuantKernel::detect(), 16, 16, true);
+            assert_eq!(size, own.pack_b_size(16, 16, true));
+        }
+        let wider = p.pack_b((6, 7), &[1; 42], 6, true, 3).expect("packed");
+        let a = [1u8; 7];
+        let mut c = [0i32; 5];
+        let mismatch =
+            p.batch(shape, &mut [SymmQgemmData { a: &a, lda: 7, b: &wider, c: &mut c, ldc: 5 }]);
+        assert_eq!(mismatch, Err(QGemmError::PackedMismatch));
+        // Another dispatch's packing of the same shape.
+        if let Some(q) = products.iter().find(|q| q.name() != p.name()) {
+            let theirs = q.pack_b((5, 7), &[1; 35], 5, true, 3).expect("packed");
+            let data = SymmQgemmData { a: &a, lda: 7, b: &theirs, c: &mut c, ldc: 5 };
+            assert_eq!(p.batch(shape, &mut [data]), Err(QGemmError::PackedMismatch));
+        }
+        // An `A` of one row shorter than its packed depth is copied before the kernel reads it.
+        let data = SymmQgemmData { a: &a, lda: 7, b: &b, c: &mut c, ldc: 5 };
+        assert_eq!(p.batch(shape, &mut [data]), Ok(()));
+        assert_eq!(c, [7 * (1 - 3); 5], "{}", p.name());
+    }
+}
+
+#[test]
+fn products_without_rows_columns_or_depth_write_what_the_original_writes() {
+    let Some(products) = products_or_none() else { return };
+    for p in &products {
+        let b = p.pack_b((5, 0), &[], 5, true, 3).expect("packed");
+        let mut c = [-1i32; 10];
+        let data = SymmQgemmData { a: &[], lda: 0, b: &b, c: &mut c, ldc: 5 };
+        // No depth: every sum of `C` is 0.
+        assert_eq!(p.batch(SymmShape { m: 2, n: 5, k: 0 }, &mut [data]), Ok(()));
+        assert_eq!(c, [0; 10], "{}", p.name());
+        // No column packs nothing, so a product without columns has no packed `B` to run with.
+        assert_eq!(p.pack_b((0, 7), &[], 0, true, 3).map(|_| ()), Err(QGemmError::Unsupported));
+        let b = p.pack_b((5, 7), &[1; 35], 5, true, 3).expect("packed");
+        let mut c = [-1i32; 10];
+        let rowless = SymmShape { m: 0, n: 5, k: 7 };
+        let data = SymmQgemmData { a: &[1; 14], lda: 7, b: &b, c: &mut c, ldc: 5 };
+        assert_eq!(p.batch(rowless, &mut [data]), Ok(()));
+        let data = SymmQgemmData { a: &[1; 14], lda: 7, b: &b, c: &mut c, ldc: 5 };
+        assert_eq!(p.batch_parallel(rowless, &mut [data], 4, &threads), Ok(()));
+        for shape in [SymmShape { m: 2, n: 0, k: 7 }, SymmShape { m: 2, n: 5, k: 7 }] {
+            assert_eq!(p.batch_parallel(shape, &mut [], 4, &threads), Ok(()));
+        }
+        assert_eq!(c, [-1; 10], "{}", p.name());
+    }
+}
+
+#[test]
 fn the_split_of_a_batch_covers_every_element_once() {
     // Under Miri the first of each three run: the small shapes.
     let shapes =

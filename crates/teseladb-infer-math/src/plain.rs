@@ -69,6 +69,7 @@ pub fn bytes_of<T: Plain>(values: &[T]) -> &[u8] {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{bytes_of, view};
 

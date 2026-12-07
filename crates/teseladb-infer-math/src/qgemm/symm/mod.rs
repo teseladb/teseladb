@@ -30,6 +30,7 @@ use super::{QGemmError, QuantKernel, check};
 #[cfg(target_arch = "aarch64")]
 mod kernels;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 /// The columns of a task are a multiple of this (`MLAS_QGEMM_STRIDEN_THREAD_ALIGN`), and so are the packed columns.

@@ -141,6 +141,7 @@ fn identified_l2_cache_size() -> usize {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

@@ -141,9 +141,7 @@ impl Product<f32> for PackedGemm<'_> {
             ..*self
         };
         share.check_operands()?;
-        if c.rows() < rows.len() || c.cols() < columns.len() {
-            return Err(GemmError::ShortC);
-        }
+        // `c` is the region of this share, `rows × columns`, cut from the checked `C` by `run_batch`.
         share.run_columns(kernel, c, columns);
         Ok(())
     }
@@ -248,5 +246,6 @@ pub fn packed_gemm_batch(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 #[path = "batch_tests.rs"]
 mod tests;

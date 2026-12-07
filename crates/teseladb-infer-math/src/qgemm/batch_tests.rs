@@ -173,4 +173,45 @@ fn batch_of_mixed_shapes_or_short_outputs_is_refused() {
     let err = qgemm_batch(&pool, kernel, &[g(3)], vec![&mut c1], 1);
     assert_eq!(err, Err(QGemmError::ShortC));
     assert_eq!(c1, [0, 0]);
+    // As many outputs as products, and as many processed outputs as products.
+    let err = qgemm_batch(&pool, kernel, &[g(1)], vec![&mut c1, &mut c2], 1);
+    assert_eq!(err, Err(QGemmError::ShortC));
+    let process = |_: usize,
+                   _: std::ops::Range<usize>,
+                   _: &mut crate::inplace::StridedMut<'_, i32>,
+                   _: &mut crate::inplace::StridedMut<'_, i32>| Ok(());
+    let mut p = [0i32; 2];
+    let err = super::qgemm_batch_with(
+        &pool,
+        kernel,
+        (&[g(1), g(1)], vec![&mut c1, &mut c2], 1),
+        (vec![&mut p], 1),
+        &process,
+    );
+    assert_eq!(err, Err(QGemmError::ShortC));
+    assert_eq!(c1, [0, 0]);
+}
+
+#[test]
+fn an_empty_batch_or_a_product_without_rows_or_columns_writes_nothing() {
+    let a = [1u8; 4];
+    let g = |m, n| QGemm {
+        m,
+        n,
+        k: 1,
+        a: QuantOperand { data: &a, ld: 1, signed: false },
+        zero_point_a: 0,
+        b: QuantB::Plain(QuantOperand { data: &a, ld: n.max(1), signed: false }),
+        zero_point_b: ZeroPointB::Tensor(0),
+    };
+    let pool = Counting::new(4);
+    let kernel = QuantKernel::scalar();
+    assert_eq!(qgemm_batch(&pool, kernel, &[], Vec::new(), 1), Ok(()));
+    let mut c = [5i32; 2];
+    assert_eq!(qgemm_batch(&pool, kernel, &[], vec![&mut c], 1), Err(QGemmError::ShortC));
+    for (m, n) in [(0, 2), (2, 0)] {
+        assert_eq!(qgemm_batch(&pool, kernel, &[g(m, n)], vec![&mut c], 2), Ok(()), "{m}×{n}");
+        assert_eq!(c, [5, 5]);
+    }
+    assert_eq!(pool.tasks.get(), 0);
 }

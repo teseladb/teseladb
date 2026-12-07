@@ -29,9 +29,9 @@ pub(super) fn takes_depthwise(w: &Work) -> bool {
 
 /// Whether the original takes its 7×7 kernel with two filters per group: the AVX-512F kernel, two dimensions, more
 /// than one group, one channel and two filters per group, a 7×7 kernel, stride 2, dilation 1 and padding 3.
+#[cfg(target_arch = "x86_64")]
 pub(super) fn takes_multiplier_two(w: &Work, kernel: FloatKernel) -> bool {
-    cfg!(target_arch = "x86_64")
-        && kernel.name() == "avx512f"
+    kernel.name() == "avx512f"
         && w.dims == 2
         && w.groups > 1
         && w.channels == 1
@@ -41,6 +41,28 @@ pub(super) fn takes_multiplier_two(w: &Work, kernel: FloatKernel) -> bool {
         && w.pad_after[1..] == [3, 3]
         && w.stride[1..] == [2, 2]
         && w.dilation[1..] == [1, 1]
+}
+
+/// Outside x86_64 there is no AVX-512F kernel, so the 7×7 kernel with two filters is never taken; its code is built
+/// only where it runs.
+#[cfg(not(target_arch = "x86_64"))]
+pub(super) fn takes_multiplier_two(_: &Work, _: FloatKernel) -> bool {
+    false
+}
+
+/// The direct kernel the preparation picked ([`takes_depthwise`] or [`takes_multiplier_two`]) on one batch and group.
+pub(super) fn direct(
+    w: &Work,
+    kernel: FloatKernel,
+    input: &[f32],
+    filter: &[f32],
+    output: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if takes_multiplier_two(w, kernel) {
+        return multiplier_two(w, input, filter, output);
+    }
+    depthwise(w, kernel, input, filter, output);
 }
 
 /// Four columns of the output.
@@ -117,18 +139,17 @@ pub(super) fn depthwise(
             }
             out_row[ow] = acc;
         };
-        if pad_left != 0 && ow < out_cols {
+        // The preparation checked the output against the input: a row has `width + pad_left + pad_right - 2 >= 1`
+        // columns, so the left edge is inside it; the interior has `width - 2` columns (none for a width of 1), so a
+        // block of four from `base` reads up to `base + 6 <= width` (the original's guard of the block never fires).
+        if pad_left != 0 {
             edge_at(ow, out_row);
             ow += 1;
         }
         let interior = out_cols.saturating_sub(pad_left + pad_right);
         let mut processed = 0;
         while processed + 4 <= interior {
-            let iw = ow as isize - pad_left as isize;
-            if iw + 5 >= width as isize {
-                break;
-            }
-            let base = iw as usize;
+            let base = ow - pad_left;
             let mut acc = [0.0f32; 4];
             for (r, row) in rows.iter().enumerate() {
                 acc = row4(neon, acc, *row, base, weights(r));
@@ -159,6 +180,7 @@ pub(super) fn depthwise(
             ow += 1;
             processed += 1;
         }
+        // A width of 1 with padding on both sides has one column, which the left edge already wrote.
         if pad_right != 0 && ow < out_cols {
             edge_at(ow, out_row);
         }
@@ -190,6 +212,7 @@ mod neon {
 }
 
 /// The original's scalar border point of the 7×7 kernel with two filters: windows that leave the input.
+#[cfg(target_arch = "x86_64")]
 fn multiplier_two_border(
     (input, height, width): (&[f32], usize, usize),
     (f0, f1): (&[f32], &[f32]),
@@ -222,15 +245,10 @@ fn multiplier_two_border(
     out1[index] = acc1;
 }
 
-/// The original's `MlasConvDepthwiseMultiplier2CHWKernel7x7S2Avx512F` on one batch and group.
-pub(super) fn multiplier_two(
-    w: &Work,
-    kernel: FloatKernel,
-    input: &[f32],
-    filter: &[f32],
-    output: &mut [f32],
-) {
-    assert!(takes_multiplier_two(w, kernel), "the 7×7 kernel with two filters on its shape");
+/// The original's `MlasConvDepthwiseMultiplier2CHWKernel7x7S2Avx512F` on one batch and group, whose shape
+/// [`takes_multiplier_two`] accepted.
+#[cfg(target_arch = "x86_64")]
+fn multiplier_two(w: &Work, input: &[f32], filter: &[f32], output: &mut [f32]) {
     let [_, height, width] = w.input;
     let [_, out_height, out_width] = w.output;
     let (f0, f1) = filter[..98].split_at(49);
@@ -248,10 +266,7 @@ pub(super) fn multiplier_two(
             }
             let (y, x) = (origin_y as usize, origin_x as usize);
             let window: [&[f32]; 7] = std::array::from_fn(|kh| &input[(y + kh) * width + x..][..7]);
-            #[cfg(target_arch = "x86_64")]
             let (mut acc0, mut acc1) = avx512::window(&window, f0, f1);
-            #[cfg(not(target_arch = "x86_64"))]
-            let (mut acc0, mut acc1) = unreachable_window(&window);
             let index = oh * out_width + ow;
             if w.beta != 0.0 {
                 acc0 += out0[index] * w.beta;
@@ -261,12 +276,6 @@ pub(super) fn multiplier_two(
             out1[index] = acc1;
         }
     }
-}
-
-/// Outside x86_64 the preparation never takes the 7×7 kernel ([`takes_multiplier_two`]).
-#[cfg(not(target_arch = "x86_64"))]
-fn unreachable_window(_: &[&[f32]; 7]) -> (f32, f32) {
-    unreachable!("the 7×7 kernel with two filters runs only on x86_64")
 }
 
 #[cfg(target_arch = "x86_64")]

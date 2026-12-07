@@ -82,7 +82,7 @@ unsafe fn block8<const UNSIGNED: bool>(
     let scale = unsafe { scales8(post, flags, 0) };
     let bytes = requantize8::<UNSIGNED>(lo, hi, scale, vdupq_n_s16(post.zero_point as i16));
     // SAFETY: the caller's contract.
-    unsafe { store8(out, bytes, 8) };
+    unsafe { store8(out, bytes) };
 }
 
 /// The post-processing of the channels from `c` on.

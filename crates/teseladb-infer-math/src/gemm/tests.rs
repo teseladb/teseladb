@@ -537,6 +537,66 @@ fn a_packed_b_refuses_an_a_of_another_k() {
     );
 }
 
+#[test]
+fn a_packed_b_reports_its_shape_and_bytes_and_packs_without_columns_or_depth() {
+    let b = [1.0f32; 6];
+    let packed = PackedB::new(Transpose::No, 2, 3, &b, 2).expect("a valid B");
+    assert_eq!((packed.n(), packed.k()), (2, 3));
+    assert_eq!(packed.bytes().len(), packed.size_in_bytes());
+    assert_eq!(PackedB::bytes_for(2, 3), Some(packed.size_in_bytes()));
+    assert_eq!(PackedB::bytes_for(usize::MAX, 3), None);
+    let empty = PackedB::new(Transpose::No, 0, 3, &[], 0).expect("no column");
+    assert_eq!(empty.size_in_bytes(), 0);
+    // A product with a `B` of no depth only scales `C` by beta; one of no row writes nothing.
+    let flat = PackedB::new(Transpose::No, 2, 0, &[], 2).expect("no depth");
+    let p = PackedGemm {
+        trans_a: Transpose::No,
+        m: 2,
+        alpha: 1.0,
+        a: &[],
+        lda: 0,
+        b: &flat,
+        beta: 0.5,
+    };
+    let mut c = [4.0f32; 4];
+    assert_eq!(p.run(FloatKernel::scalar(), &mut c, 2), Ok(()));
+    assert_eq!(c, [2.0; 4]);
+    assert_eq!(PackedGemm { m: 0, ..p }.run(FloatKernel::scalar(), &mut c, 2), Ok(()));
+    assert_eq!(c, [2.0; 4]);
+}
+
+#[test]
+fn a_region_of_c_smaller_than_the_product_is_refused() {
+    let (a, b) = ([1.0f32; 6], [1.0f32; 6]);
+    let g = gemm_of(NN, [2, 2, 3], (1.0, 0.0), (&a, 3), (&b, 2));
+    let mut c = [7.0f32; 4];
+    for (rows, cols) in [(1, 2), (2, 1)] {
+        let region = crate::inplace::StridedMut::new(&mut c, rows, cols, 2).expect("fits");
+        assert_eq!(g.run_strided(FloatKernel::scalar(), region), Err(GemmError::ShortC));
+    }
+    assert_eq!(c, [7.0; 4]);
+    let messages = [
+        GemmError::LeadingDimension,
+        GemmError::ShortA,
+        GemmError::ShortB,
+        GemmError::ShortC,
+        GemmError::TooLarge,
+        GemmError::BatchShape,
+    ]
+    .map(|e| e.to_string());
+    assert_eq!(
+        messages,
+        [
+            "a leading dimension is shorter than its row",
+            "matrix A ends before its last row",
+            "matrix B ends before its last row",
+            "matrix C ends before its last row",
+            "the shape of the product does not fit in memory",
+            "the products of a batch differ in shape or in number from their outputs",
+        ]
+    );
+}
+
 /// The path of the original for a product of one row, by kernel: the AVX kernels of one row on x86_64 from AVX up,
 /// the NEON vector kernel on aarch64 when `B` is not transposed, the kernels of many rows otherwise.
 fn expected_single_row(kernel: FloatKernel, tb: Transpose) -> SingleRowKernel {

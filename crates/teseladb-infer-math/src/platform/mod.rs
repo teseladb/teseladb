@@ -21,6 +21,7 @@ pub mod cores;
 pub mod cpu;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 pub use cpu::CpuFeatures;

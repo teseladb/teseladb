@@ -434,3 +434,29 @@ fn channels_are_shared_one_batch_per_thread() {
         assert_eq!(parallel.tasks.get(), tasks);
     }
 }
+
+#[test]
+fn every_refusal_of_the_pooling_describes_itself() {
+    let messages = [
+        PoolError::Dimensions,
+        PoolError::ShapeMismatch,
+        PoolError::ZeroStride,
+        PoolError::ZeroKernel,
+        PoolError::ShortInput,
+        PoolError::ShortOutput,
+        PoolError::TooLarge,
+    ]
+    .map(|e| e.to_string());
+    assert_eq!(
+        messages,
+        [
+            "pooling takes 1, 2 or 3 spatial dimensions",
+            "the shapes, padding or strides of the pooling do not agree",
+            "a stride of the pooling is 0",
+            "the kernel of the pooling is 0 on some axis",
+            "the input ends before its shape",
+            "the output ends before its shape",
+            "the shape of the pooling does not fit in memory",
+        ]
+    );
+}

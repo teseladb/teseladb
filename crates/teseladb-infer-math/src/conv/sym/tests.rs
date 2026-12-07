@@ -548,6 +548,128 @@ fn the_pack_size_is_zero_where_the_original_packs_nothing() {
 }
 
 #[test]
+fn the_pack_writes_the_depthwise_and_the_blocked_layouts_and_refuses_short_slices() {
+    for conv in every_conv() {
+        let d = conv.dispatch;
+        // Depthwise: `groups × kernel` weights go kernel element by kernel element.
+        let groups = GROUP_ALIGN * 2;
+        let w: Vec<i8> = (0..groups * 9).map(|i| (i % 127) as i8).collect();
+        let mut packed = vec![-1i8; groups * 9];
+        assert_eq!(conv.pack(groups, 1, 1, 9, &w, &mut packed), Ok(()), "{}", conv.name());
+        for (gc, k) in (0..groups).flat_map(|g| (0..9).map(move |k| (g, k))) {
+            assert_eq!(packed[k * groups + gc], w[gc * 9 + k], "{}", conv.name());
+        }
+        let short = conv.pack(groups, 1, 1, 9, &w[1..], &mut packed);
+        assert_eq!(short, Err(ConvSymError::ShortFilter));
+        let small = conv.pack(groups, 1, 1, 9, &w, &mut packed[1..]);
+        assert_eq!(small, Err(ConvSymError::ShortFilter));
+        // A group of more than one output channel packs nothing.
+        assert_eq!(conv.pack_size(groups, 1, 2, 9), 0);
+        // The blocked layout, as `pack_blocks` writes it, for a shape every level packs.
+        let (ic, oc, ks) = (64, d.filter_output_channel_pack * 2, 9);
+        let w: Vec<i8> = (0..oc * ic * ks).map(|i| (i % 251) as i8).collect();
+        let size = conv.pack_size(1, ic, oc, ks);
+        let mut packed = vec![0i8; size];
+        assert_eq!(conv.pack(1, ic, oc, ks, &w, &mut packed), Ok(()), "{}", conv.name());
+        let mut want = vec![0i8; size];
+        pack_blocks(d, ic, oc, ks, &w, &mut want);
+        assert_eq!(packed, want, "{}", conv.name());
+        let short = conv.pack(1, ic, oc, ks, &w[1..], &mut packed);
+        assert_eq!(short, Err(ConvSymError::ShortFilter));
+        // Fewer output channels than one pack.
+        assert_eq!(conv.pack_size(1, ic, 1, ks), 0);
+    }
+}
+
+#[test]
+fn the_kernels_report_their_outputs_per_call_and_their_refusals() {
+    for conv in every_conv() {
+        let d = conv.dispatch;
+        assert_eq!(conv.kernel_output_count(), d.kernel_output_count);
+        assert_eq!(conv.depthwise_output_count(), d.depthwise_output_count);
+    }
+    let messages = [
+        ConvSymError::Shape,
+        ConvSymError::TooLarge,
+        ConvSymError::ShortInput,
+        ConvSymError::ShortFilter,
+        ConvSymError::ShortBias,
+        ConvSymError::ShortOutput,
+        ConvSymError::Unsupported,
+    ]
+    .map(|e| e.to_string());
+    assert_eq!(
+        messages,
+        [
+            "the symmetric convolution's kernels do not take this shape",
+            "the symmetric convolution's sizes do not fit the address space",
+            "the symmetric convolution's input is shorter than its shape",
+            "the symmetric convolution's filter is shorter than its shape",
+            "the symmetric convolution's bias or scale is shorter than its channels",
+            "the symmetric convolution's output is shorter than its shape",
+            "the symmetric convolution packs no filter for this shape",
+        ]
+    );
+}
+
+#[test]
+fn counts_of_zero_short_scales_and_offsets_and_misaligned_channels_are_refused() {
+    let Some(conv) = every_conv().into_iter().next() else { return };
+    let d = conv.dispatch;
+    let (ic, oc) = (d.input_channel_alignment, d.output_channel_alignment);
+    let filter = vec![0i8; super::packed_filter_len(d, ic, oc + 1, 1).unwrap()];
+    let rows = vec![0u8; ic * 2];
+    let bias = vec![0i32; oc + 1];
+    let scale = vec![1.0f32; oc + 1];
+    let base = ConvSymParams {
+        input: SymInput::Direct(&rows),
+        filter: &filter,
+        input_channels: ic,
+        output_channels: oc,
+        output_count: 2,
+        kernel_size: 1,
+        bias: &bias,
+        scale: &scale,
+        per_channel_scale: true,
+        output_zero_point: 0,
+    };
+    let mut out = vec![0u8; (oc + 1) * 2];
+    assert_eq!(conv.run(&base, &mut out), Ok(()));
+    for zero in [
+        ConvSymParams { input_channels: 0, ..base },
+        ConvSymParams { output_channels: 0, ..base },
+        ConvSymParams { kernel_size: 0, ..base },
+        ConvSymParams { output_channels: oc + 1, ..base },
+    ] {
+        assert_eq!(conv.run(&zero, &mut out), Err(ConvSymError::Shape));
+    }
+    let few_scales = ConvSymParams { scale: &scale[..oc - 1], ..base };
+    assert_eq!(conv.run(&few_scales, &mut out), Err(ConvSymError::ShortBias));
+    let offsets = [0];
+    let few_rows =
+        ConvSymParams { input: SymInput::Indirect { data: &rows, offsets: &offsets }, ..base };
+    assert_eq!(conv.run(&few_rows, &mut out), Err(ConvSymError::ShortInput));
+    // Depthwise: channels in and out differ, channels off the group alignment, a short filter.
+    let offsets = [0, 0];
+    let indirect = SymInput::Indirect { data: &rows, offsets: &offsets };
+    let channels = GROUP_ALIGN;
+    let depthwise = ConvSymParams {
+        input: indirect,
+        input_channels: channels,
+        output_channels: channels,
+        ..base
+    };
+    let mut wide = vec![0u8; channels * 4];
+    let unequal = ConvSymParams { input_channels: channels * 2, ..depthwise };
+    assert_eq!(conv.run_depthwise(&unequal, &mut wide), Err(ConvSymError::Shape));
+    let odd =
+        ConvSymParams { input_channels: channels + 1, output_channels: channels + 1, ..depthwise };
+    assert_eq!(conv.run_depthwise(&odd, &mut wide), Err(ConvSymError::Shape));
+    let short = ConvSymParams { filter: &filter[..channels - 1], ..depthwise };
+    assert_eq!(conv.run_depthwise(&short, &mut wide), Err(ConvSymError::ShortFilter));
+}
+
+#[test]
 fn a_short_slice_or_a_misaligned_shape_is_refused() {
     let Some(conv) = every_conv().into_iter().next() else { return };
     let d = conv.dispatch;
