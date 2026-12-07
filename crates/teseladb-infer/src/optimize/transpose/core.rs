@@ -45,8 +45,6 @@ pub struct Ctx<'e, 'w, 'a> {
     pub opset: i64,
     /// The check that can overrule the default estimate.
     pub cost_check: Option<CostCheckFn>,
-    /// Whether this is the run on the nodes the CPU runs, where the device handlers act.
-    pub cpu: bool,
 }
 
 /// What a handler is given, as the original's `HandlerArgs`.

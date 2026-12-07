@@ -498,14 +498,12 @@ pub fn optimize_impl(ctx: &mut Ctx<'_, '_, '_>) -> bool {
 }
 
 /// Runs the optimizer on a graph of a model of standard opset `opset`, as the original's `Optimize`: a model outside
-/// the opsets it handles is left as it is. `cpu` is the run on the nodes the CPU runs, with the device handlers and
-/// the CPU's cost check. Whether the graph changed.
-pub fn optimize(api: Api<'_, '_, '_>, opset: i64, cpu: bool) -> bool {
+/// the opsets it handles is left as it is. The run on the CPU's nodes is the same: the original's device handlers and
+/// cost check of its CPU are for operators this executor lacks (see [`super::ort`]). Whether the graph changed.
+pub fn optimize(api: Api<'_, '_, '_>, opset: i64) -> bool {
     if !(MIN_SUPPORTED_OPSET..=MAX_SUPPORTED_OPSET).contains(&opset) {
         return false;
     }
-    let cost_check =
-        if cpu { Some(super::ort::cpu_cost_check as super::core::CostCheckFn) } else { None };
-    let mut ctx = Ctx { api, opset, cost_check, cpu };
+    let mut ctx = Ctx { api, opset, cost_check: None };
     optimize_impl(&mut ctx)
 }

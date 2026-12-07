@@ -24,6 +24,7 @@ mod arg_softmax;
 mod broadcast;
 mod by_hand;
 mod cancel;
+mod cpu;
 mod graph_files;
 mod helpers;
 mod quantize;

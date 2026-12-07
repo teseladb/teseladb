@@ -204,29 +204,6 @@ fn permute_input(api: &mut Api<'_, '_, '_>, node: usize, i: usize, perm: &[i64])
     api.set_input(node, i, Some(out));
 }
 
-/// Resize: its roi, scales and sizes follow the transpose.
-pub fn handle_resize(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
-    let inputs = ctx.api.inputs(args.node);
-    let rank = to_i64(args.perm.len());
-    if ctx.opset < 11 {
-        permute_input(&mut ctx.api, args.node, 1, &args.perm_inv);
-    } else {
-        if inputs.get(1).copied().flatten().is_some() {
-            let mut double = args.perm_inv.clone();
-            double.extend(args.perm_inv.iter().map(|p| p + rank));
-            permute_input(&mut ctx.api, args.node, 1, &double);
-        }
-        for (i, input) in inputs.iter().enumerate().skip(2) {
-            if input.is_some() {
-                permute_input(&mut ctx.api, args.node, i, &args.perm_inv);
-            }
-        }
-    }
-    transpose_first_input(ctx, args.node, &args.perm_inv);
-    transpose_outputs(ctx, args.node, &args.perm);
-    true
-}
-
 /// Pad: its pads, starts then ends, follow the transpose.
 fn handle_pad(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
     let rank = args.perm.len();
