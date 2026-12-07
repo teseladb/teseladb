@@ -10,6 +10,8 @@
 #     teseladb-io, teseladb-server and teseladb-bench; 023 FR-007, FR-040): this script runs again
 #     inside a privileged container of the image of scripts/test-linux.sh, where it builds for
 #     `<arch>-unknown-linux-gnu` (023 R10) and runs the tests natively
+#   TESELADB_COVERAGE_CPUS=8-11 (with TESELADB_COV_LINUX=1) pins that container to those CPUs
+#     (`docker run --cpuset-cpus`), so a long measurement leaves the others to the rest of the work
 #
 # The crates are named by their folder (`teseladb-engine` is the engine, whose package is
 # `teseladb`). Every test binary runs, the programs with their own `main` (`harness = false`)
@@ -64,7 +66,13 @@ if [[ ${TESELADB_COV_LINUX:-0} == 1 && ${TESELADB_COV_INSIDE:-0} != 1 ]]; then
   registry=${CARGO_HOME:-$HOME/.cargo}/registry
   args=("$@")
   [[ ${#args[@]} -gt 0 ]] || args=("${LINUX_CRATES[@]}")
-  exec docker run --rm -i --privileged --init --dns 127.0.0.1 --tmpfs /full:rw,size=1m \
+  cpuset=()
+  if [[ -n ${TESELADB_COVERAGE_CPUS:-} ]]; then cpuset=(--cpuset-cpus "$TESELADB_COVERAGE_CPUS"); fi
+  # The nightly toolchain and its llvm-tools are installed once into the volume by a container that reaches the
+  # network: the run below has no DNS (its tests resolve nothing outside).
+  docker run --rm -e RUSTUP_HOME=/target/cov-rustup -v "$LINUX_VOLUME:/target" "$LINUX_IMAGE" bash -c \
+    "rustup run $TOOLCHAIN rustc -V >/dev/null 2>&1 || rustup toolchain install $TOOLCHAIN --no-self-update --profile minimal -c llvm-tools" >&2
+  exec docker run --rm -i ${cpuset[@]+"${cpuset[@]}"} --privileged --init --dns 127.0.0.1 --tmpfs /full:rw,size=1m \
     --ulimit memlock=-1 -e TESELADB_FULL_DIR=/full -e TESELADB_COV_INSIDE=1 -e TESELADB_COV_LINUX=1 \
     -e TESELADB_COV_MIN="${TESELADB_COV_MIN:-}" -e TESELADB_COV_TOOLCHAIN="$TOOLCHAIN" \
     -e TESELADB_COV_ENGINE_BACKENDS="$ENGINE_BACKENDS" -e TESELADB_COV_OUT="$out" \

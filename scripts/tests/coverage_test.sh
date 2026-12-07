@@ -253,6 +253,25 @@ fn the_derive_writes_the_function() {
 EOF
 expect "what a procedural macro runs inside the compiler is its coverage" 0 \
   "^derives +lines 100.00 % +functions 100.00 % +branches 100.00 %" derives
+# The Linux run pins its container to the CPUs of TESELADB_COVERAGE_CPUS, and to none without it: a fake `docker`
+# first on the path prints what it was asked to run.
+mkdir -p "$WORK/bin"
+printf '#!/usr/bin/env bash\necho "docker $*"\n' > "$WORK/bin/docker"
+chmod +x "$WORK/bin/docker"
+linux_run() {
+  (cd "$WORK" && PATH="$WORK/bin:$PATH" TESELADB_COV_LINUX=1 "$@" scripts/coverage.sh full 2>&1) || true
+}
+pinned=$(linux_run env TESELADB_COVERAGE_CPUS=8-11)
+unpinned=$(linux_run env -u TESELADB_COVERAGE_CPUS)
+if grep -q -- '^docker run .* --cpuset-cpus 8-11 ' <<<"$pinned" && grep -q '^docker run ' <<<"$unpinned" \
+  && ! grep -q -- '--cpuset-cpus' <<<"$unpinned"; then
+  passed=$((passed + 1))
+else
+  failed=$((failed + 1))
+  echo "FAILED: the Linux run is pinned to TESELADB_COVERAGE_CPUS and only then"
+  echo "  | pinned: $pinned"
+  echo "  | unpinned: $unpinned"
+fi
 expect "a failing test fails the run naming its binary" 1 "^coverage: tests failed: .*failing-[0-9a-f]+$" failing
 expect "the coverage of a run with a failing test is still reported" 1 "^failing +lines" failing
 
