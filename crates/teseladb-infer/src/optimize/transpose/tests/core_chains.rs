@@ -182,6 +182,17 @@ fn a_squeeze_of_the_same_axes_goes_when_nothing_else_reads_it() {
     }
 }
 
+/// A Squeeze whose output is also a graph output stays.
+#[test]
+fn a_squeeze_that_writes_a_graph_output_stays() {
+    let (mut b, _, neg) = squeeze_then_neg(OPSET, false);
+    b.output("s");
+    with_ctx(b, OPSET, BTreeMap::new(), |ctx| {
+        unsqueeze_input(ctx, neg, 0, &[0]);
+        assert_eq!(count(&ctx.api, "Squeeze"), 1);
+    });
+}
+
 /// The axes of a removed Squeeze stay while another Squeeze reads them.
 #[test]
 fn shared_axes_stay_with_their_other_reader() {

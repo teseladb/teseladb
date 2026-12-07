@@ -18,7 +18,7 @@
 //! ```
 
 use super::utils::{
-    first_child_by_type, first_output_node, first_parent_by_type, index_of_node_input, input_at,
+    first_output_node, first_parent_by_type, index_of_node_input, input_at,
     is_initializer_with_expected_value, is_supported_data_type, new_node, output_edges_count,
     output0,
 };
@@ -164,13 +164,12 @@ fn second_formula(
         return None;
     }
     nodes.push(add1);
-    // A Cast before the Pow is read by the Add as well: the common subexpression elimination made one of two.
+    // A Cast before the Pow is read by the Add as well: the common subexpression elimination made one of two. It
+    // writes the input of the Pow (the exponent is a weight), which the Add reads too: its two readers are those two.
     if let Some(cast1) = first_parent_by_type(graph, pow1, "Cast")
         && (!is_op(graph, cast1, "Cast", &CAST_VERSIONS)
             || !check_node(graph, cast1, false)
-            || output_edges_count(graph, cast1) != 2
-            || first_child_by_type(graph, cast1, "Pow") != Some(pow1)
-            || first_child_by_type(graph, cast1, "Add") != Some(add1))
+            || output_edges_count(graph, cast1) != 2)
     {
         return None;
     }

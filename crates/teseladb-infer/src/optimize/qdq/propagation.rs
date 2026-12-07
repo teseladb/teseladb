@@ -347,10 +347,9 @@ impl GraphTransformer for QdqPropagationTransformer {
     ) -> Result<bool, OptimizeError> {
         let nodes = graph.topological_order();
         let mut modified = false;
+        // The subgraphs first: their optimization removes no node of this graph.
         for &node in &nodes {
-            if graph.node(node).is_some() {
-                modified |= recurse(self, graph, weights, node, level)?;
-            }
+            modified |= recurse(self, graph, weights, node, level)?;
         }
         modified |= propagate_q_backward(graph, &nodes);
         modified |= propagate_dq_forward(graph, &nodes);

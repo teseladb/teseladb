@@ -172,10 +172,8 @@ impl GraphTransformer for WhereDummyDq {
         level: usize,
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
+        // The insertion adds nodes and removes none: every node of the order is there.
         for node in graph.topological_order() {
-            if graph.node(node).is_none() {
-                continue;
-            }
             modified |= recurse(self, graph, weights, node, level)?;
             if let Some(found) = satisfy_condition(graph, node) {
                 modified |= insert_dummy_dq(graph, weights, node, found);

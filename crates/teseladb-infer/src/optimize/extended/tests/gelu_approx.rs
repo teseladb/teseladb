@@ -64,6 +64,17 @@ fn quick_gelu_of_an_integer_alpha_is_not_fused() {
     assert_eq!(count(&graph, "Mul"), 2);
 }
 
+/// A divisor within the tolerance of the square root of two but not of its approximation is taken as well.
+#[test]
+fn gelu_fusion_takes_a_divisor_close_to_the_square_root_of_two() {
+    let (mut g, mut w) = erf_gelu_of(DataType::F32, 17);
+    let divisor = g.value_id("sqrt_two").expect("the divisor");
+    let tensor = g.initializers.iter().find(|i| i.value == divisor).expect("a weight").tensor;
+    w[tensor as usize].data = 1.414_225_f32.to_le_bytes().to_vec().into();
+    run_levels(&mut g, &mut w, &[&[&GeluFusion::new(Level::L2)]]);
+    assert_eq!(gelu_counts(&g), (1, 0, 0));
+}
+
 #[test]
 fn bias_gelu_of_double_precision_is_left_alone() {
     assert_eq!(fast_gelus(ty(DataType::F64, &[2, 4]), None), 0);

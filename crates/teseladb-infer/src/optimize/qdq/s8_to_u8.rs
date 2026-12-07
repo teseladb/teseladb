@@ -85,11 +85,8 @@ fn qdq_s8_to_u8(
         node.outputs[0] = Some(output);
         node.inputs[ZERO_POINT_ID] = Some(zp);
     }
-    if let Some(node) = graph.node_mut(dq) {
-        node.inputs[INPUT_ID] = Some(output);
-        node.inputs.resize(INPUTS_WITH_ZERO_POINT, None);
-        node.inputs[ZERO_POINT_ID] = Some(zp);
-    }
+    graph.replace_node_input(dq, INPUT_ID, output);
+    graph.replace_node_input(dq, ZERO_POINT_ID, zp);
     true
 }
 
@@ -136,13 +133,8 @@ pub(super) fn convert_s8_weight_to_u8(
             vec![SIGN_FLIP],
         ),
     };
-    if let Some(n) = graph.node_mut(node) {
-        n.inputs[weight] = Some(new_weight);
-        if n.inputs.len() <= zero_point {
-            n.inputs.resize(zero_point + 1, None);
-        }
-        n.inputs[zero_point] = Some(new_zp);
-    }
+    graph.replace_node_input(node, weight, new_weight);
+    graph.replace_node_input(node, zero_point, new_zp);
     true
 }
 

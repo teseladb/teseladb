@@ -237,3 +237,24 @@ fn matmul_integer_to_float_fusion_int8_bias_input0() {
 fn matmul_integer_to_float_fusion_int8_bias_input1() {
     assert_int8_bias_fused(graph_file!("matmul_integer_to_float_int8_bias_initializer_index0"), 0);
 }
+
+/// A `MatMulIntegerToFloat` of four inputs, no zero point of A, is not fused with its quantizer; one of five, no zero
+/// point of B, is.
+#[test]
+fn dynamic_quantize_matmul_fusion_of_four_or_five_inputs() {
+    use crate::optimize::tests::{Builder, ty};
+    for (inputs, fused) in [(4, 0), (5, 1)] {
+        let mut b = Builder::named("dynamic");
+        b.input("x", ty(DataType::F32, &[2, 3]));
+        b.input("w", ty(DataType::U8, &[3, 4]));
+        b.input("ws", ty(DataType::F32, &[]));
+        b.node_in("", 11, "dql", "DynamicQuantizeLinear", &["x"], &["q", "s", "zp"]);
+        let all = ["q", "w", "s", "ws", "zp"];
+        b.node_in(CONTRIB, 1, "mtf", "MatMulIntegerToFloat", &all[..inputs], &["y"]);
+        b.output("y");
+        let (mut g, mut w) = (b.graph, b.weights);
+        run(&[&DynamicQuantizeMatMulFusion], &mut g, &mut w);
+        assert_eq!(count_in(&g, CONTRIB, "DynamicQuantizeMatMul"), fused, "{inputs} inputs");
+        assert_eq!(count(&g, "DynamicQuantizeLinear"), 1 - fused, "{inputs} inputs");
+    }
+}
