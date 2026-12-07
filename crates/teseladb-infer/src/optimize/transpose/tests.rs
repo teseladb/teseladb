@@ -27,6 +27,7 @@ mod cancel;
 mod core_direct;
 mod cpu;
 mod graph_files;
+mod handlers_more_cases;
 mod helpers;
 mod optimize_direct;
 mod quantize;

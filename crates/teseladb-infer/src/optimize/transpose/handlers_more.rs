@@ -29,9 +29,8 @@ fn handle_squeeze(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
         let axes_input = ctx.api.inputs(args.node).get(1).copied().flatten();
         let new_axes_const = ctx.api.add_initializer_i64(&[to_i64(new_axes.len())], &new_axes);
         ctx.api.set_input(args.node, 1, Some(new_axes_const));
-        if let Some(a) = axes_input
-            && !ctx.api.has_value_consumers(a)
-        {
+        // From opset 13 the axes were read from this input: it is there.
+        if let Some(a) = axes_input.filter(|&a| !ctx.api.has_value_consumers(a)) {
             ctx.api.remove_initializer(a);
         }
     }
@@ -168,14 +167,11 @@ fn tensor_int_data(tensor: &super::api::Tensor) -> Option<Vec<i64>> {
 fn handle_slice(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
     let rank = args.perm.len();
     if ctx.opset < 10 {
-        let axes = match ctx.api.attr_ints(args.node, "axes") {
-            Some(a) => a,
-            None => {
-                let Some(starts) = ctx.api.attr_ints(args.node, "starts") else { return false };
-                (0..starts.len()).map(to_i64).collect()
-            }
-        };
-        let mut axes = axes;
+        let mut axes = ctx.api.attr_ints(args.node, "axes").unwrap_or_else(|| {
+            // Without axes there are as many as starts, which the schema requires.
+            let starts = ctx.api.attr_ints(args.node, "starts").map_or(0, |s| s.len());
+            (0..starts).map(to_i64).collect()
+        });
         if !normalize_and_validate_axes(&mut axes, rank) {
             return false;
         }
@@ -278,14 +274,8 @@ fn handle_tile(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
         if repeats.len() != args.perm.len() {
             return false;
         }
-        let Some(new_repeats) = args
-            .perm_inv
-            .iter()
-            .map(|&p| repeats.get(to_usize(p)).copied())
-            .collect::<Option<Vec<i64>>>()
-        else {
-            return false;
-        };
+        // The inverse permutation indexes each of the as many repeats once.
+        let new_repeats: Vec<i64> = args.perm_inv.iter().map(|&p| repeats[to_usize(p)]).collect();
         let new_const = api.add_initializer_i64(&[rank], &new_repeats);
         api.set_input(args.node, 1, Some(new_const));
         if !api.has_value_consumers(repeats_input) {
