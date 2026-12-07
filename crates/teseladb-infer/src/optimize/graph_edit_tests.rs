@@ -94,11 +94,38 @@ fn a_node_without_a_single_input_is_not_removed() {
     b.node_in("", 13, "none", "Identity", &[""], &["z"]);
     b.output("y");
     b.output("z");
-    let mut e = Editor::new(b.graph);
+    let e = Editor::new(b.graph);
     let (add, none) = (index(&e, "add"), index(&e, "none"));
-    assert!(!e.remove_node_and_merge(add));
-    assert!(!e.remove_node_and_merge(none));
+    assert_eq!(e.removable_node(add), None);
+    assert_eq!(e.removable_node(none), None);
     assert_eq!(e.node_count(), 2);
+}
+
+/// The token of a removable node holds how it goes: through the node before it, whose output its readers read then,
+/// or through its single input; the removal it allows cannot fail, also for a node whose output nothing reads.
+#[test]
+fn the_token_of_a_removable_node_removes_it() {
+    let mut b = Builder::named("g");
+    b.input("x", ty(DataType::F32, &[2]));
+    b.node("first", "Relu", &["x"], &["a"]);
+    b.node("second", "Relu", &["a"], &["b"]);
+    b.node("unread", "Relu", &["b"], &["u"]);
+    b.node("last", "Neg", &["b"], &["y"]);
+    b.output("y");
+    let mut e = Editor::new(b.graph);
+    let (first, second, unread) = (index(&e, "first"), index(&e, "second"), index(&e, "unread"));
+    let through_input = e.removable_node(first).expect("first");
+    let through_node = e.removable_node(second).expect("second");
+    assert_ne!(through_input, through_node);
+    assert_eq!(e.removable_node(second), Some(through_node));
+    e.remove_node_and_merge(e.removable_node(unread).expect("unread"));
+    e.remove_node_and_merge(through_node);
+    let a = e.value_id("a").expect("a");
+    assert_eq!(e.node(index(&e, "last")).expect("last").inputs[0], Some(a));
+    e.remove_node_and_merge(e.removable_node(first).expect("first"));
+    let x = e.value_id("x").expect("x");
+    assert_eq!(e.node(index(&e, "last")).expect("last").inputs[0], Some(x));
+    assert_eq!(e.node_count(), 1);
 }
 
 /// As the original's `CanRemoveNode`: a node is merged away through its one input edge, or through its one input
@@ -116,9 +143,9 @@ fn a_node_with_no_input_edge_is_removed_only_with_a_single_input() {
     let mut e = Editor::new(b.graph);
     let (clip, relu) = (index(&e, "clip"), index(&e, "relu"));
     assert!(!e.can_remove_node(clip));
-    assert!(!e.remove_node_and_merge(clip));
+    assert_eq!(e.removable_node(clip), None);
     assert!(e.can_remove_node(relu));
-    assert!(e.remove_node_and_merge(relu));
+    e.remove_node_and_merge(e.removable_node(relu).expect("removable"));
     let x = e.value_id("x").expect("x");
     assert_eq!(e.node(index(&e, "add")).expect("add").inputs[1], Some(x));
 }

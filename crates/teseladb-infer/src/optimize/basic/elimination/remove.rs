@@ -28,13 +28,12 @@ use crate::tensor::{DataType, Dim};
 
 const STANDARD: &str = teseladb_names::ONNX_DOMAIN_DEFAULT;
 
-/// The body most of these rules share: the node goes and its readers read its input.
-fn remove(graph: &mut Editor, node: usize) -> RuleEffect {
-    if graph.remove_node_and_merge(node) {
-        RuleEffect::RemovedCurrentNode
-    } else {
-        RuleEffect::None
-    }
+/// The body most of these rules share: the node goes and its readers read its input. Their conditions found it
+/// removable.
+fn remove(graph: &mut Editor, node: usize, rule: &str) -> Result<RuleEffect, OptimizeError> {
+    let removable = found(graph.removable_node(node), rule)?;
+    graph.remove_node_and_merge(removable);
+    Ok(RuleEffect::RemovedCurrentNode)
 }
 
 macro_rules! removing_rule {
@@ -64,7 +63,7 @@ macro_rules! removing_rule {
                 _: &mut Vec<Weight<'_>>,
                 node: usize,
             ) -> Result<RuleEffect, OptimizeError> {
-                Ok(remove(graph, node))
+                remove(graph, node, $name)
             }
         }
     };
@@ -106,11 +105,11 @@ impl RewriteRule for EliminateIdentity {
         _: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
+        const NAME: &str = "EliminateIdentity";
         if !graph.node_produces_graph_output(node) {
-            return Ok(remove(graph, node));
+            return remove(graph, node, NAME);
         }
         // The node before writes the graph output in place of the Identity.
-        const NAME: &str = "EliminateIdentity";
         let output = graph.found_node(node, NAME)?.outputs[0];
         let (input_node, src, _) = found(graph.input_source(node, 0), NAME)?;
         graph.remove_node(node);

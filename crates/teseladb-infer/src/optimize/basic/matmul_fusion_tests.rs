@@ -111,7 +111,9 @@ fn fuse_matmul_bn_without_batch_normalization() {
     let (g, mut w) = load_graph(graph_file!("fuse-matmul-bn-only-transpose"));
     let bn = bn_index(&g);
     let mut editor = Editor::new(g);
-    assert!(editor.remove_node_and_merge(bn));
+    // The original's `CanRemoveNode` refuses the BatchNormalization: it just goes.
+    assert_eq!(editor.removable_node(bn), None);
+    editor.remove_node(bn);
     let mut g = editor.into_graph();
     run_matmul_bn(&mut g, &mut w);
     assert_eq!(count(&g, "MatMul"), 1);

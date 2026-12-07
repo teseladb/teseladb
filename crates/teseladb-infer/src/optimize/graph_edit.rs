@@ -52,6 +52,23 @@ pub struct EdgeEndToMatch {
     pub domain: &'static str,
 }
 
+/// A node [`Editor::removable_node`] found removable, with the way its readers get their value back; only the editor
+/// makes one, so [`Editor::remove_node_and_merge`] cannot fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemovableNode {
+    index: usize,
+    merge: Merge,
+}
+
+/// Where the readers of a removed node read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Merge {
+    /// The output of the node that writes its one input.
+    Edge { src: usize, src_output: usize },
+    /// Its single input, which no node writes.
+    Value(u32),
+}
+
 /// A graph being edited.
 #[derive(Clone, Debug, Default)]
 pub struct Editor {
@@ -593,46 +610,51 @@ impl Editor {
         })
     }
 
-    /// Whether a node can be removed and its readers wired to its input, as the original's `CanRemoveNode`: one output
-    /// is read, none is a graph output, and the node has one input from a node, or a single input.
+    /// A node that can be removed and its readers wired to its input, as the original's `CanRemoveNode`: one output
+    /// is read, none is a graph output, and the node has one input from a node, or a single input. The answer is the
+    /// way [`Editor::remove_node_and_merge`] removes it.
     #[must_use]
-    pub fn can_remove_node(&self, index: usize) -> bool {
-        let Some(node) = self.node(index) else { return false };
+    pub fn removable_node(&self, index: usize) -> Option<RemovableNode> {
+        let node = self.node(index)?;
         if self.only_one_output_used(index).is_none() || self.node_produces_graph_output(index) {
-            return false;
+            return None;
         }
         let edges = self.input_edges(index);
-        let new_value = if edges.len() == 1 {
-            Some(edges[0].value)
-        } else if node.inputs.len() == 1 {
-            node.inputs[0]
+        let (merge, value) = if let [edge] = edges.as_slice() {
+            (Merge::Edge { src: edge.src, src_output: edge.src_output }, edge.value)
+        } else if let [input] = node.inputs.as_slice() {
+            let value = (*input)?;
+            (Merge::Value(value), value)
         } else {
-            None
+            return None;
         };
-        new_value.is_some_and(|v| {
-            self.can_update_implicit_input_names(&self.output_edges(index), self.value_name(v))
-        })
+        self.can_update_implicit_input_names(&self.output_edges(index), self.value_name(value))
+            .then_some(RemovableNode { index, merge })
     }
 
-    /// Removes a node and wires the readers of its read output to its input, as the original's `RemoveNode`. Call
-    /// [`Editor::can_remove_node`] first.
-    pub fn remove_node_and_merge(&mut self, index: usize) -> bool {
-        let Some(node) = self.node(index) else { return false };
-        let edges = self.input_edges(index);
-        if edges.len() == 1 {
-            let input = edges[0];
-            if let Some(first) = self.output_edges(index).first() {
-                let output = first.src_output;
-                self.replace_downstream_node_input(index, output, input.src, input.src_output);
+    /// Whether [`Editor::removable_node`] finds a node removable.
+    #[must_use]
+    pub fn can_remove_node(&self, index: usize) -> bool {
+        self.removable_node(index).is_some()
+    }
+
+    /// Removes a node [`Editor::removable_node`] found removable, with no edit of the graph since, and wires the
+    /// readers of its read output to its input, as the original's `RemoveNode`.
+    pub fn remove_node_and_merge(&mut self, node: RemovableNode) {
+        let RemovableNode { index, merge } = node;
+        match merge {
+            Merge::Edge { src, src_output } => {
+                // A node whose outputs nothing reads has no reader to wire.
+                if let Some(first) = self.output_edges(index).first() {
+                    let output = first.src_output;
+                    self.replace_downstream_node_input(index, output, src, src_output);
+                }
+                self.remove_node(index);
             }
-            return self.remove_node(index);
+            Merge::Value(value) => {
+                self.replace_node_with_initializer(index, value);
+            }
         }
-        if node.inputs.len() == 1
-            && let Some(value) = node.inputs[0]
-        {
-            return self.replace_node_with_initializer(index, value);
-        }
-        false
     }
 
     /// Whether a node can give way to the weight `name`, as the original's `CanReplaceNodeWithInitializer`.
