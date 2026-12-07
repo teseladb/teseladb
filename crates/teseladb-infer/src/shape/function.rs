@@ -340,7 +340,7 @@ impl Builder {
         }
         // The original's cumulative charge of 1.31.1, before the body is added.
         active.nodes = active.nodes.saturating_add(body.nodes.len());
-        if active.nodes > MAX_EXPANDED_NODES {
+        if active.nodes > active.limit {
             return Err(FunctionError::ExpansionLimit { op: node.op_type });
         }
         let prefix = self.generate_node_name(&format!("_inlfunc_{}", node.op_type));
@@ -431,8 +431,18 @@ pub fn body_graph(f: &FunctionText, call: &Node) -> Result<Graph, FunctionError>
 ///
 /// [`FunctionError`] for a body nested too deep, a recursive one, or one the executor cannot hold.
 pub fn expand(graph: &Graph, source: &dyn FunctionSource) -> Result<Graph, FunctionError> {
+    expand_up_to(graph, source, MAX_EXPANDED_NODES)
+}
+
+/// [`expand`] with a limit of `limit` nodes added from bodies in place of [`MAX_EXPANDED_NODES`]: the tests check the
+/// limit with a smaller one under Miri, where expanding a million nodes takes hours.
+pub(crate) fn expand_up_to(
+    graph: &Graph,
+    source: &dyn FunctionSource,
+    limit: usize,
+) -> Result<Graph, FunctionError> {
     let mut b = Builder::over(graph);
-    let mut active = Expansion::default();
+    let mut active = Expansion { chain: Vec::new(), nodes: 0, limit };
     for n in &graph.nodes {
         b.add(n.clone(), source, &mut active)?;
     }
@@ -451,11 +461,11 @@ pub fn expand_model(model: &Model) -> Result<Model, FunctionError> {
 }
 
 /// The state of one expansion: the calls being expanded, innermost last, and the nodes added from bodies so far, its
-/// subgraphs included.
-#[derive(Default)]
+/// subgraphs included, and the most it may add.
 struct Expansion {
     chain: Vec<FunctionKey>,
     nodes: usize,
+    limit: usize,
 }
 
 fn expand_subgraphs(
