@@ -158,7 +158,9 @@ mod targets {
     use crate::onnx::{Limits, NoExternalFiles, read_model};
     use crate::plan::validate::validate_model;
 
-    const CASES: u64 = 2000;
+    /// The rounds of each target; under Miri the first 30 of them, which a native run also checks (2,000 rounds did
+    /// not end in 45 minutes there).
+    const CASES: u64 = if cfg!(miri) { 30 } else { 2000 };
     /// The format's code of `f32` in a file.
     const FLOAT: i32 = 1;
     /// The repository, from the crate's folder.
