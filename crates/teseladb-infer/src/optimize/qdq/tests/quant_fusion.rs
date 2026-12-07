@@ -172,6 +172,32 @@ fn quant_fusions_of_a_graph_input() {
     }
 }
 
+/// A Relu before a Q whose zero point has two elements stays; one of single precision, a type of no quantized range,
+/// lets it go (the original compares the zero point with the lowest value only when the type has one).
+#[test]
+fn relu_quant_fusion_by_the_zero_point_of_the_q() {
+    for (dtype, data, dims, left) in
+        [(U8, vec![0, 0], vec![2], 1), (DataType::F32, 0f32.to_le_bytes().to_vec(), vec![], 0)]
+    {
+        let mut t = QdqBuilder::new(18, false);
+        let input = t.input(DataType::F32, &[1, 2, 2, 2]);
+        let out = t.intermediate();
+        t.node("Relu", &[&input], &[&out]);
+        let output = t.output();
+        t.q(&out, 0.04, Some((U8, 0.0)), &output);
+        let (mut g, mut w) = t.build();
+        let q = g.nodes.iter().find(|n| n.op_type == "QuantizeLinear").expect("the Q");
+        let zp = q.inputs[2].expect("a zero point");
+        let tensor = g.initializers.iter().find(|i| i.value == zp).expect("a weight").tensor;
+        let weight = &mut w[tensor as usize];
+        (weight.dtype, weight.data, weight.dims) = (dtype, data.into(), dims);
+        let mut rules = crate::optimize::rule::RuleBasedTransformer::new("rules");
+        rules.register(Box::new(crate::optimize::qdq::ReluQuantFusion));
+        super::run(&[&rules], &mut g, &mut w);
+        assert_eq!(count(&g, "Relu"), left, "{dtype:?}");
+    }
+}
+
 #[test]
 fn clip_quant_fusion_multiple_input_edges() {
     let mut t = QdqBuilder::new(18, false);
