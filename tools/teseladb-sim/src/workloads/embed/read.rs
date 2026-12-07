@@ -199,7 +199,12 @@ fn each_replica(w: &mut World, core: u16, f: &mut Visit<'_>) -> Result<(), Strin
         let io = &mut Io { disk: &mut c.disk, done: &mut c.lsm_done };
         for g in cluster.group_ids() {
             let Some(sm) = cluster.state_machine(g).and_then(as_range) else { continue };
-            let behind = newest.get(&g.0).is_some_and(|n| StateMachine::applied_index(sm) < *n);
+            let applied = StateMachine::applied_index(sm);
+            // So is one whose LSM holds entries past what it applied: it replays them over the
+            // data of a snapshot that reached them. Looking only at the others missed it when the
+            // replica that sent the data went down before it caught up (seed 21, plan heavy).
+            let replaying = lsm.borrow().flushed_index(g) > applied;
+            let behind = replaying || newest.get(&g.0).is_some_and(|n| applied < *n);
             // A replica waiting for a snapshot's data may have its range cleared under a state
             // machine that keeps what it applied before: a node serves nothing from it (D-067).
             let awaiting = cluster.awaited_snapshot(g).is_some();

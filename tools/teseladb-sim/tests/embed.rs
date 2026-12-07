@@ -130,6 +130,16 @@ fn the_io_a_read_runs_keeps_its_completions_for_the_node_seed_1200() {
 /// first one at each attempt, and the waiting derived writes took more blocks than the cache
 /// kept: it never ended, four ranges kept one live replica, and no write was answered after the
 /// heal. An opening goes on from the block it missed (`RangeOpening`).
+/// Seed 21 of plan `heavy`: node 0 took a snapshot at entry 461 whose data reached entry 513,
+/// where entries past 461 had retired the derived writes of old versions; its mark was still that
+/// of entry 461. The replica that sent the data went down, so node 0 was no longer behind any live
+/// replica and the oracle looked at it while it replayed. A replica whose LSM holds entries past
+/// what it applied is looked at once it caught up.
+#[test]
+fn a_replica_replaying_past_a_snapshot_is_not_looked_at_seed_21_heavy() {
+    passes(FaultPlan::Heavy, 21);
+}
+
 #[test]
 fn a_restarted_node_reopens_every_range_whatever_its_local_keys_seeds_599_1323() {
     for seed in [599, 1323] {
