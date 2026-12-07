@@ -58,6 +58,24 @@ pub fn hs_from_store(h: &teseladb_raftlog::HardState) -> HardState {
     HardState { term: h.term, vote: teseladb_types::NodeId(h.vote), commit: h.commit }
 }
 
+/// Why a group stops when its log refused `entries` with `err`: the store's reason, the entries
+/// and the log they did not follow (`log`, `None` once the store has no such group).
+pub fn refused_why(
+    err: &teseladb_raftlog::StorageError,
+    entries: &[LogEntry],
+    log: Option<&teseladb_raftlog::GroupLog>,
+) -> String {
+    let span = match (entries.first(), entries.last()) {
+        (Some(f), Some(l)) => format!("entries {} to {} of term {}", f.index, l.index, f.term),
+        _ => "no entries".to_owned(),
+    };
+    let had = log.map_or_else(
+        || "no log".to_owned(),
+        |l| format!("log to {} past snapshot {}", l.last_index(), l.snapshot_index),
+    );
+    format!("its log refused entries: {err:?} ({span}, {had})")
+}
+
 /// The log of a store group seen as a [`LogStore`].
 pub struct GroupStore<'a> {
     store: &'a CoreStore,

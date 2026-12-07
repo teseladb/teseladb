@@ -257,6 +257,28 @@ fn a_leader_snapshot_the_disk_has_no_room_for_stops_the_group() {
     assert_eq!(core.read(G, ReadMode::Lease, now), Err(OpError::Unavailable), "stopped");
 }
 
+/// 026 drivers' battery (C#, 7-12-2026): a range stopped with «its log refused entries» and
+/// nothing else, and its node's log could not tell a full disk from entries that do not follow
+/// the log. The reason the store gave goes with it, with the entries and the log they met.
+#[test]
+fn a_group_whose_log_refuses_entries_stops_saying_why() {
+    let mut c = Cluster::new(3);
+    let l = c.elect();
+    let f = c.others(l)[0];
+    // Restarted: the first write after a restart reserves a new log segment.
+    c.restart(f);
+    let recovered = GroupDesc { group: G, voters: vec![], learners: vec![] };
+    c.nodes.get_mut(&f).unwrap().core.create_group(recovered, Appender::default()).unwrap();
+    c.settle();
+    fill_disk(&mut c, f);
+    c.propose(l, b"w").unwrap();
+    c.ticks(3);
+    let stops = c.nodes.get_mut(&f).unwrap().core.take_stops();
+    let why = stops.iter().find(|(g, _)| *g == G).map(|(_, w)| w.as_str()).unwrap_or_default();
+    assert!(why.starts_with("its log refused entries: DiskFull (entries "), "{stops:?}");
+    assert!(why.contains("past snapshot"), "{why}");
+}
+
 /// A state machine that reports the state it is told to: the index it holds, whether it halted
 /// and whether the data of its snapshots is on this node.
 #[derive(Default)]

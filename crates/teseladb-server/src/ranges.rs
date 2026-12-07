@@ -402,6 +402,16 @@ pub struct Replicas {
     /// the block it missed. Started again at each attempt, an opening whose local keys took more
     /// blocks than the cache kept at once never ended (026 T375).
     openings: BTreeMap<GroupId, (Vec<u8>, Vec<u8>, RangeOpening)>,
+    /// The ranges imported here whose old core of the node still holds them, as their state read
+    /// once said: they are not read again until that core lets them go. Read again at every pass
+    /// (each step of the core), their local keys and their derived writes held tdb2's core 1 for
+    /// up to 1.7 s per step while eight of them waited (026 drivers' battery, C#, 7-12-2026): its
+    /// memtables were not flushed, every read went through more of them, and the core stopped
+    /// answering for three hours.
+    waits_old_core: BTreeSet<GroupId>,
+    /// The openings started ([`poll_opening`]), for the tests.
+    #[cfg(test)]
+    openings_started: u64,
 }
 
 /// A range born on a core for another one (007 FR-040): the range, its target core and its
@@ -557,6 +567,9 @@ impl Replicas {
             fresh_away: Vec::new(),
             embed: std::rc::Rc::default(),
             openings: BTreeMap::new(),
+            waits_old_core: BTreeSet::new(),
+            #[cfg(test)]
+            openings_started: 0,
         }
     }
 
@@ -786,7 +799,15 @@ impl Replicas {
             let others = self.hosting.0.others(d.group, self.core);
             let (g, here) = (d.group, self.core);
             if others && core.store().group(d.group).is_none() {
+                self.waits_old_core.remove(&g);
                 tell_open(&mut self.open_told, g, here, "held by another core of the node");
+                continue;
+            }
+            // Read once while its old core holds it: the state of a range imported here changes
+            // only once it runs here.
+            if !others {
+                self.waits_old_core.remove(&g);
+            } else if self.waits_old_core.contains(&g) {
                 continue;
             }
             if self.parent_uncut(core, &opened, &d.start) {
@@ -796,6 +817,10 @@ impl Replicas {
             if self.parent_away(core, &opened, d) {
                 tell_open(&mut self.open_told, g, here, "waits for its parent to open");
                 continue;
+            }
+            #[cfg(test)]
+            if !self.openings.contains_key(&g) {
+                self.openings_started += 1;
             }
             let Ok(Some(mut sm)) = poll_opening(&mut self.openings, d, lsm) else {
                 tell_open(&mut self.open_told, g, here, "waits for the disk");
@@ -826,6 +851,7 @@ impl Replicas {
             // A copy imported here starts once no other core holds the range.
             if others && sm.relocated().is_some_and(|(t, _)| t == self.core) {
                 tell_open(&mut self.open_told, g, here, "imported, waits for the old core");
+                self.waits_old_core.insert(g);
                 continue;
             }
             // Taken from the core that cut it while Group 0 gives it another one, it stops at
@@ -901,6 +927,7 @@ impl Replicas {
         }
         let (open, descs) = (&self.open, &self.descs);
         self.open_told.retain(|g, _| !open.contains(g) && descs.contains_key(g));
+        self.waits_old_core.retain(|g| !open.contains(g) && descs.contains_key(g));
         let (open, held, retired) = (&self.open, &self.held, &self.retired);
         self.openings.retain(|g, _| {
             !open.contains(g) && !held.contains(g) && !retired.contains(g) && descs.contains_key(g)
@@ -2678,6 +2705,56 @@ mod tests {
         o.r.open(&mut o.core, &mut o.host, &lsm);
         assert!(!o.r.is_open(born), "the new range waits for the range it was cut from");
         assert!(o.r.is_open(other), "a range cut from neither opens without waiting for them");
+    }
+
+    /// 026 drivers' battery (C#, 7-12-2026): eight ranges imported on tdb2's core 1 waited for
+    /// core 0 to let them go, and every step of core 1 read each one's local keys and derived
+    /// writes again, up to 1.7 s per step. The core's memtables were not flushed (108 frozen),
+    /// every read went through more of them, and the node stopped answering. A range imported
+    /// here is read once while its old core holds it, and again once that core let it go.
+    #[test]
+    fn a_range_imported_here_is_not_read_again_while_its_old_core_holds_it() {
+        let mut o = One::new();
+        let hosting = Hosting::default();
+        o.r.set_hosting(hosting.clone());
+        o.set(vec![desc(1, &[1], &[4])], &[]);
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        assert!(o.r.is_open(G));
+        // The range's state says it moved to this core, as the files of an import carry it.
+        let relocate = teseladb_range::command::Command::Relocate { core: 0, intent: 1 }.encode();
+        let zero = teseladb_hlc::Hlc { physical: 0, logical: 0 };
+        let mut moved = false;
+        for _ in 0..300 {
+            o.run(1);
+            let sm = o.core.state_machine(G).and_then(CoreSm::range).expect("open");
+            moved = sm.relocated() == Some((0, 1));
+            if moved {
+                break;
+            }
+            if o.core.status(G).is_some_and(|s| s.role == Role::Leader) {
+                let payload = relocate.clone();
+                let _ = o
+                    .core
+                    .propose_at(G, zero, o.now, |_| Ok::<_, std::convert::Infallible>(payload));
+            }
+        }
+        assert!(moved, "the range applied its `Relocate`");
+        // Its group is in this core's log, its replica is not open here, and core 1 holds it.
+        o.r.hold(G);
+        o.r.release(G);
+        hosting.add(G, 1);
+        let started = o.r.openings_started;
+        for _ in 0..5 {
+            o.run(1);
+            o.r.open(&mut o.core, &mut o.host, &lsm);
+        }
+        assert_eq!(o.r.open_told.get(&G), Some(&"imported, waits for the old core"));
+        assert_eq!(o.r.openings_started - started, 1, "its state is read once while it waits");
+        // Core 1 let it go: the range is read again, from the LSM as it is now.
+        hosting.remove(G, 1);
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        assert_eq!(o.r.openings_started - started, 2, "read again once the old core let it go");
     }
 
     /// 025 drivers' battery, run `arc2b` (2-12-2026): tdb1 ran range 28 on core 9 while its leader
