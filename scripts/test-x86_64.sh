@@ -16,6 +16,9 @@
 # `TESELADB_X86_CPUS` (a cpuset such as `8-11` or `0,2,4-5`) pins the container to those CPUs, as
 # `TESELADB_LINUX_CPUS` does for scripts/test-linux.sh, and caps CARGO_BUILD_JOBS and RUST_TEST_THREADS at the
 # set's size, so that the emulator does not take every core of a shared machine; a wrong set exits with 2.
+# The pinned data of `.tools` (`TESELADB_X86_TOOLS` names another folder, for the script's test) may be links to
+# another tree: the container also mounts what each link points to (the folder of a linked file), at its own path and
+# read-only, so that the tests find the data through the link.
 #   scripts/test-x86_64.sh [crate...] [-- test-args...]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -64,6 +67,18 @@ if [[ ${#crates[@]} -eq 0 ]]; then
 fi
 pkgs=()
 for c in "${crates[@]}"; do pkgs+=(-p "$c"); done
+linked=()
+for link in "${TESELADB_X86_TOOLS:-.tools}"/*; do
+  [[ -L $link ]] || continue
+  if [[ -d $link ]]; then
+    target=$(cd -P "$link" && pwd)
+  else
+    to=$(readlink "$link")
+    [[ $to == /* ]] || to=$(dirname "$link")/$to
+    target=$(cd -P "$(dirname "$to")" && pwd)
+  fi
+  linked+=(-v "$target:$target:ro")
+done
 
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
 docker build -q -t "$IMAGE" -f scripts/docker/x86_64-qemu.Dockerfile scripts/docker >/dev/null
@@ -84,7 +99,7 @@ while IFS= read -r run; do runs+=("$run"); done < <(
 run_lines=$(printf '%s\n' "${runs[@]}")
 docker run --rm -i -e TESELADB_EXPECT_ACCEL=crc32c,sha1,sha256,adler32 -e TESELADB_EXPECT_ROW_SUMS=sse2,avx2 \
   -e TESELADB_EXPECT_MATH_KERNELS=sse2,avx,fma3 -e TESELADB_EXPECT_QUANT_KERNELS=sse2,sse41,avx2 \
-  ${cpuset[@]+"${cpuset[@]}"} ${passed_env[@]+"${passed_env[@]}"} -v "$PWD:$PWD" -w "$PWD" \
+  ${cpuset[@]+"${cpuset[@]}"} ${passed_env[@]+"${passed_env[@]}"} ${linked[@]+"${linked[@]}"} -v "$PWD:$PWD" -w "$PWD" \
   "$IMAGE" sh -s -- "$run_lines" ${test_args[@]+"${test_args[@]}"} <<'EOF'
 fail=0
 runs=$1

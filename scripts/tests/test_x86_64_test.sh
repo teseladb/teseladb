@@ -59,7 +59,7 @@ check() {
   [[ ${1:-} == -- ]] && { shift; args=("$@"); }
   : >"$WORK/calls"
   env -u RUST_TEST_THREADS -u TESELADB_INFER_FLOAT_KERNEL -u TESELADB_INFER_QUANT_KERNEL -u TESELADB_X86_CPUS \
-    -u CARGO_BUILD_JOBS PATH="$WORK/bin:$PATH" CALLS="$WORK/calls" ${vars[@]+"${vars[@]}"} \
+    -u CARGO_BUILD_JOBS -u TESELADB_X86_TOOLS PATH="$WORK/bin:$PATH" CALLS="$WORK/calls" ${vars[@]+"${vars[@]}"} \
     "$SCRIPT" ${args[@]+"${args[@]}"} >"$WORK/out" 2>&1 || status=$?
   if [[ $status -eq $want ]] && grep -qF -- "$text" "$WORK/calls"; then
     passed=$((passed + 1))
@@ -112,6 +112,22 @@ for set in 8-x 11-8 "," "8-11," a; do
     failed=$((failed + 1)); echo "FAIL the wrong set «$set» was not refused (status $status)" >&2
   fi
 done
+# The pinned data in .tools may be links to another tree (the lanes link them): the container also mounts what each
+# link points to, at its own path and read-only, and nothing for a folder that is not a link.
+mkdir -p "$WORK/tools" "$WORK/pinned/embed" "$WORK/pinned/jars" "$WORK/tools/plain"
+ln -s "$WORK/pinned/embed" "$WORK/tools/embed"
+touch "$WORK/pinned/jars/tool.jar"
+ln -s "$WORK/pinned/jars/tool.jar" "$WORK/tools/tool.jar"
+pinned=$(cd -P "$WORK/pinned" && pwd)
+check "a linked folder of .tools is mounted" 0 "-v $pinned/embed:$pinned/embed:ro" TESELADB_X86_TOOLS="$WORK/tools" \
+  -- teseladb-infer
+check "the folder of a linked file of .tools is mounted" 0 "-v $pinned/jars:$pinned/jars:ro" \
+  TESELADB_X86_TOOLS="$WORK/tools" -- teseladb-infer
+if grep -q "/tools/plain" "$WORK/calls"; then
+  failed=$((failed + 1)); echo "FAIL a folder that is not a link was mounted" >&2
+else
+  passed=$((passed + 1))
+fi
 check "without a set there is no cpuset" 0 "cargo jobs=unset " -- teseladb-infer-math
 if grep -q 'cpuset' "$WORK/calls"; then
   failed=$((failed + 1)); echo "FAIL a cpuset without TESELADB_X86_CPUS" >&2
