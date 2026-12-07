@@ -15,7 +15,55 @@ mod fake_provider;
 
 use common::{ok, until};
 use fake_provider::*;
-use teseladb_bson::Document;
+use teseladb_bson::{Document, Value};
+
+/// 026 FR-034 (T202): an index of a provider's model embeds the first element of an array that is a text and not
+/// empty, as the reference search server 1.79.1 does; an array without one gets no vector.
+#[test]
+fn a_providers_index_embeds_the_first_text_of_an_array() {
+    let _log = NodeLog;
+    let (node, mut c, asked) = setup();
+    let r = c.run(DB, Document::new().with("create", "pets"));
+    assert!(ok(&r), "{r:?}");
+    let field = Document::new()
+        .with("type", "autoEmbed")
+        .with("path", "body")
+        .with("model", MODEL)
+        .with("modality", "text")
+        .with("numDimensions", i32::try_from(DIMS).unwrap());
+    let index = Document::new()
+        .with("name", "ae")
+        .with("type", "vectorSearch")
+        .with("definition", Document::new().with("fields", arr(vec![field])));
+    let r = c.run(
+        DB,
+        Document::new().with("createSearchIndexes", "pets").with("indexes", arr(vec![index])),
+    );
+    assert!(ok(&r), "{r:?}");
+    until("the index ready", || search(&mut c, "cat"));
+    let texts = Value::Array(vec!["cat".into(), "dog dog".into()]);
+    let numbers_first = Value::Array(vec![Value::Int32(5), "".into(), "dog".into()]);
+    let no_text = Value::Array(vec![Value::Int32(5), "".into()]);
+    let documents = vec![
+        Document::new().with("_id", 1).with("body", texts),
+        Document::new().with("_id", 2).with("body", "car"),
+        Document::new().with("_id", 3).with("body", numbers_first),
+        Document::new().with("_id", 4).with("body", no_text),
+    ];
+    let r = c.run(DB, Document::new().with("insert", "pets").with("documents", arr(documents)));
+    assert!(ok(&r), "{r:?}");
+    until("the arrays' documents by their first texts", || {
+        search(&mut c, "cat dog").filter(|ids| ids.len() == 3 && !ids.contains(&4))
+    });
+    let mut embedded = documents_asked(&asked);
+    embedded.sort();
+    assert_eq!(
+        embedded,
+        ["car", "cat", "dog"],
+        "the first text of each array, none of the array without one"
+    );
+    node.stop();
+}
 
 #[test]
 fn a_providers_index_finds_its_documents_by_the_vectors_of_derived_writes() {

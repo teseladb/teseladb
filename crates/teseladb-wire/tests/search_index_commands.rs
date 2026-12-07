@@ -1488,8 +1488,8 @@ fn create_checks_auto_embed_fields_against_the_catalog() {
                 vec![auto_embed_field("t", MODEL_STATIC_MULTILINGUAL_1).with("numDimensions", 100)],
             ),
             format!(
-                "numDimensions 100 is not a dimension of embedding model \
-                 {MODEL_STATIC_MULTILINGUAL_1}; it takes [64, {MODEL_DIMENSIONS}]"
+                "numDimensions 100 for autoEmbed path \"t\" is not supported by model \
+                 {MODEL_STATIC_MULTILINGUAL_1}. Supported values: [64, {MODEL_DIMENSIONS}]."
             ),
         ),
         (search_auto_embed("f", &not_found), format!("embedding model not found: {not_found}")),
@@ -1887,12 +1887,15 @@ fn vector_search_takes_query_text_over_an_auto_embed_field() {
     asked.push((MODEL_STATIC_MULTILINGUAL_1.to_owned(), long));
     assert_eq!(m.embedded, asked);
     let cases: Vec<(Document, &str)> = vec![
-        (text_search("v", "gato"), "v is not indexed as autoEmbed"),
+        (text_search("v", "gato"), "Path 'v' is not defined in Automated Embedding index 'ae'"),
         (
             text_search("t", "gato").with("queryVector", floats(&[1.0, 0.0, 0.0])),
             "Exactly one and only one of query and queryVector can be present",
         ),
-        (text_search("t", Document::new().with("text", "")), "\"query.text\" cannot be empty"),
+        (
+            text_search("t", Document::new().with("text", "")),
+            "'query' field cannot be empty when querying Automated Embedding index",
+        ),
     ];
     for (spec, msg) in cases {
         assert_eq!(error(&run(&mut m, spec.clone())), (8, format!("{EXECUTOR}{msg}")), "{spec:?}");

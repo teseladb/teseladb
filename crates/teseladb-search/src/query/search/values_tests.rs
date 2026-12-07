@@ -1737,10 +1737,9 @@ fn vector_search_operator_reads_query_text() {
         err(text_query("t", "gato").with("queryVector", arr(vec![1.into(), 0.into()]))),
         "Exactly one and only one of query and queryVector can be present"
     );
-    assert_eq!(
-        err(text_query("t", Document::new().with("text", ""))),
-        "\"vectorSearch.query.text\" cannot be empty"
-    );
-    assert_eq!(err(text_query("t", "")), "\"vectorSearch.query\" cannot be empty");
-    assert_eq!(err(text_query("t", 5)), "\"vectorSearch.query\" must be a string or a document");
+    // The reference search server's words, which name no path (026 T202).
+    let empty = "'query' field cannot be empty when querying Automated Embedding index";
+    assert_eq!(err(text_query("t", Document::new().with("text", ""))), empty);
+    assert_eq!(err(text_query("t", "")), empty);
+    assert_eq!(err(text_query("t", 5)), "query must be a string or document, but got INT32");
 }

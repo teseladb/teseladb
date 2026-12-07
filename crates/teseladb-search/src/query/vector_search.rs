@@ -165,26 +165,41 @@ pub(crate) fn not_embedded(path: &str) -> SearchError {
     SearchError(format!("query text of {path} is not embedded"))
 }
 
+/// The error of `$vectorSearch` with text over a path the index embeds no text of, in the words of
+/// the reference search server 1.79.1 (026 T202).
+fn not_defined_in(path: &str, index: &str) -> SearchError {
+    SearchError(format!("Path '{path}' is not defined in Automated Embedding index '{index}'"))
+}
+
+/// The reference search server 1.79.1's error of a missing or empty query text (026 T202).
+const EMPTY_QUERY_TEXT: &str =
+    "'query' field cannot be empty when querying Automated Embedding index";
+
 /// The text of `query` at `at`: the reference's documented form `{text}`, or the text itself,
-/// as the reference search server 1.79.1 also took it. Empty or blank text embeds nothing.
+/// as the reference search server 1.79.1 also took it. Empty or blank text embeds nothing. The
+/// errors of its shape are that server's own, which name no path (026 T202).
 fn query_text(v: &Value, at: &str) -> Result<String, SearchError> {
-    let (text, text_at) = match v {
-        Value::String(s) => (s, at.to_owned()),
+    let text = match v {
+        Value::String(s) => s,
         Value::Document(d) => {
             if let Some((k, _)) = d.iter().find(|(k, _)| *k != "text") {
                 return Err(SearchError(format!("\"{at}\" unrecognized field \"{k}\"")));
             }
-            let text_at = format!("{at}.text");
             match d.get("text") {
-                None => return Err(shape(&text_at, "is required")),
-                Some(Value::String(s)) => (s, text_at),
-                Some(_) => return Err(shape(&text_at, "must be a string")),
+                None => return Err(SearchError(EMPTY_QUERY_TEXT.to_owned())),
+                Some(Value::String(s)) => s,
+                Some(_) => return Err(shape("text", "must be a string")),
             }
         }
-        _ => return Err(shape(at, "must be a string or a document")),
+        other => {
+            return Err(SearchError(format!(
+                "query must be a string or document, but got {}",
+                bson_type(other)
+            )));
+        }
     };
     if text.trim().is_empty() {
-        return Err(shape(&text_at, "cannot be empty"));
+        return Err(SearchError(EMPTY_QUERY_TEXT.to_owned()));
     }
     Ok(text.clone())
 }
@@ -573,7 +588,7 @@ impl VectorQuery {
                 VectorField::AutoEmbed(a) if a.source == self.path => Some(a),
                 _ => None,
             })
-            .ok_or_else(|| not_auto_embed(&self.path))
+            .ok_or_else(|| not_defined_in(&self.path, &self.index))
     }
 
     /// Checks the query against a `vectorSearch` definition: its path is a vector field, or an

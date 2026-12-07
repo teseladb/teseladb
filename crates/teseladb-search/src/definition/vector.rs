@@ -78,6 +78,7 @@ impl VectorDefinition {
         ctx: &EmbedContext<'_>,
     ) -> Result<VectorDefinition, DefinitionError> {
         let read = VectorDefinition::read(def)?;
+        check_distinct_paths(&read.fields)?;
         Ok(VectorDefinition { fields: resolve_vector_fields(read.fields, ctx)?, ..read })
     }
 
@@ -136,6 +137,30 @@ impl VectorDefinition {
         }
         d
     }
+}
+
+/// Refuses, as the reference search server 1.79.1 does (026 T202), a definition whose automatic
+/// embedding field shares its path with another field. Checked when an index is defined only:
+/// a definition stored before is read as it is.
+fn check_distinct_paths(fields: &[VectorField]) -> Result<(), DefinitionError> {
+    fn path_of(f: &VectorField) -> Option<&str> {
+        match f {
+            VectorField::Vector { path, .. } | VectorField::Filter { path } => Some(path.as_str()),
+            VectorField::AutoEmbed(a) => Some(a.source.as_str()),
+            VectorField::Other(_) => None,
+        }
+    }
+    let shared = fields.iter().enumerate().any(|(i, f)| {
+        matches!(f, VectorField::AutoEmbed(_))
+            && fields.iter().enumerate().any(|(j, g)| i != j && path_of(g) == path_of(f))
+    });
+    if shared {
+        return Err(DefinitionError::shape(
+            "fields",
+            "Vector and filter fields should have distinct paths",
+        ));
+    }
+    Ok(())
 }
 
 impl VectorField {

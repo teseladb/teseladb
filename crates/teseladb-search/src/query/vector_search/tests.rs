@@ -226,34 +226,38 @@ fn reads_query_text_over_an_auto_embed_field() {
     assert_eq!(q.text.map(|t| t.text.len()), Some(long.len()));
 }
 
-/// 026 FR-038 (T100): the errors of `query` with text.
+/// 026 FR-038 (T100), FR-072 (T202): the errors of `query` with text, in the words of the reference search server
+/// 1.79.1 with its embedding service.
 #[test]
 fn query_text_errors() {
     let def = auto_embed_definition();
     let over_vector = VectorQuery::parse(&text_spec(|d| set(d, "path", "v"))).expect("valid");
-    assert_eq!(
-        over_vector.text_field(&def).expect_err("vector").0,
-        "v is not indexed as autoEmbed"
-    );
-    assert_eq!(over_vector.check(&def).expect_err("vector").0, "v is not indexed as autoEmbed");
+    let not_defined = "Path 'v' is not defined in Automated Embedding index 'ae'";
+    assert_eq!(over_vector.text_field(&def).expect_err("vector").0, not_defined);
+    assert_eq!(over_vector.check(&def).expect_err("vector").0, not_defined);
     let missing = VectorQuery::parse(&text_spec(|d| set(d, "path", "nope"))).expect("valid");
-    assert_eq!(missing.check(&def).expect_err("missing").0, "nope is not indexed as autoEmbed");
+    assert_eq!(
+        missing.check(&def).expect_err("missing").0,
+        "Path 'nope' is not defined in Automated Embedding index 'ae'"
+    );
     // A query vector over an `autoEmbed` field.
     let vector_over_text = VectorQuery::parse(&spec(|d| set(d, "path", "body"))).expect("valid");
     assert_eq!(vector_over_text.check(&def).expect_err("text").0, "body is not indexed as vector");
     let exactly = "Exactly one and only one of query and queryVector can be present";
     assert_eq!(err(text_spec(|d| set(d, "queryVector", floats(&[1.0])))), exactly);
+    let empty = "'query' field cannot be empty when querying Automated Embedding index";
     let cases: Vec<(Value, &str)> = vec![
-        (Document::new().with("text", "").into(), "\"query.text\" cannot be empty"),
-        (Document::new().with("text", "  \n").into(), "\"query.text\" cannot be empty"),
-        ("".into(), "\"query\" cannot be empty"),
-        (Document::new().into(), "\"query.text\" is required"),
-        (Document::new().with("text", 5).into(), "\"query.text\" must be a string"),
+        (Document::new().with("text", "").into(), empty),
+        (Document::new().with("text", "  \n").into(), empty),
+        ("".into(), empty),
+        (Document::new().into(), empty),
+        (Document::new().with("text", 5).into(), "\"text\" must be a string"),
         (
             Document::new().with("text", "a").with("x", 1).into(),
             "\"query\" unrecognized field \"x\"",
         ),
-        (Value::Int32(5), "\"query\" must be a string or a document"),
+        (Value::Int32(5), "query must be a string or document, but got INT32"),
+        (Value::Boolean(true), "query must be a string or document, but got BOOLEAN"),
     ];
     for (query, want) in cases {
         assert_eq!(err(text_spec(|d| set(d, "query", query.clone()))), want, "{query:?}");

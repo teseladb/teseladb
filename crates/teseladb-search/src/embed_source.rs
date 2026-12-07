@@ -243,9 +243,35 @@ pub fn field_parts<'d>(
     chunking: Option<&crate::definition::Chunking>,
     counter: &mut impl TokenCounter,
 ) -> Vec<(&'d str, Vec<(u32, u32)>)> {
+    parts_of(doc, path, chunking, counter, text_of)
+}
+
+/// [`field_parts`] of a field of a provider's model: without `chunking`, an array gives its first
+/// element that is a text and not empty, the text the reference search server 1.79.1 embeds for
+/// it (026 FR-034, measured in T202).
+pub fn provider_field_parts<'d>(
+    doc: &'d Document,
+    path: &str,
+    chunking: Option<&crate::definition::Chunking>,
+    counter: &mut impl TokenCounter,
+) -> Vec<(&'d str, Vec<(u32, u32)>)> {
+    let first_of_array = |value: Option<&'d Value>| match value {
+        Some(Value::Array(items)) => items.iter().find_map(|item| text_of(Some(item))),
+        other => text_of(other),
+    };
+    parts_of(doc, path, chunking, counter, first_of_array)
+}
+
+fn parts_of<'d>(
+    doc: &'d Document,
+    path: &str,
+    chunking: Option<&crate::definition::Chunking>,
+    counter: &mut impl TokenCounter,
+    whole: impl Fn(Option<&'d Value>) -> Option<&'d str>,
+) -> Vec<(&'d str, Vec<(u32, u32)>)> {
     let value = crate::query::search::value_at(doc, path);
     let Some(config) = chunking.and_then(crate::vector_indexer::chunk_config) else {
-        return vec![(text_of(value).unwrap_or_default(), Vec::new())];
+        return vec![(whole(value).unwrap_or_default(), Vec::new())];
     };
     let span = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     match (config.strategy, value) {
@@ -514,6 +540,39 @@ mod tests {
             field_parts(&doc, "missing", Some(&fixed), &mut counter),
             vec![("", Vec::new())]
         );
+    }
+
+    /// 026 FR-034 (T202): a field of a provider's model without `chunking` takes, from an array, its first element
+    /// that is a text and not empty, as the reference search server 1.79.1 embeds it; the other values as any field
+    /// does.
+    #[test]
+    fn a_provider_field_takes_the_first_text_of_an_array() {
+        let doc = Document::new()
+            .with("tags", Value::Array(vec!["gato".into(), "perro".into()]))
+            .with("numbers", Value::Array(vec![Value::Int32(3), "perro".into()]))
+            .with("blank", Value::Array(vec!["".into(), "perro".into()]))
+            .with("empty", Value::Array(Vec::new()))
+            .with("body", "pez")
+            .with("n", 5);
+        let mut counter = ThirdOfBytes;
+        let parts = |path: &str, counter: &mut ThirdOfBytes| {
+            provider_field_parts(&doc, path, None, counter)
+        };
+        assert_eq!(parts("tags", &mut counter), vec![("gato", Vec::new())]);
+        assert_eq!(parts("numbers", &mut counter), vec![("perro", Vec::new())]);
+        assert_eq!(parts("blank", &mut counter), vec![("perro", Vec::new())]);
+        assert_eq!(parts("body", &mut counter), vec![("pez", Vec::new())]);
+        for path in ["empty", "n", "missing"] {
+            assert_eq!(parts(path, &mut counter), vec![("", Vec::new())], "{path}");
+        }
+        // With `chunking` of strategy `array` each element is a text, as with any model.
+        let array = chunking(Strategy::Array, 16);
+        assert_eq!(
+            provider_field_parts(&doc, "tags", Some(&array), &mut counter),
+            vec![("gato", Vec::new()), ("perro", Vec::new())]
+        );
+        // A model of TeselaDB's catalog embeds no array without `chunking`.
+        assert_eq!(field_parts(&doc, "tags", None, &mut counter), vec![("", Vec::new())]);
     }
 
     #[test]
