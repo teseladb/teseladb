@@ -235,6 +235,24 @@ fn conv_takes_a_bias_of_the_scale_of_input_times_weight() {
     refused(&group21("Conv", &[x_wide, weight, bias], &[Out::Q(U8)]));
 }
 
+/// A node of two DQ inputs that loses its second input: no selector reads a second DQ that is not there.
+#[test]
+fn a_node_of_fewer_inputs_than_its_operator_is_no_group() {
+    for (op, b) in [("Add", In::Dq(U8, &[4])), ("Equal", In::Dq(U8, &[4]))] {
+        let out = if op == "Equal" { Out::Graph } else { Out::Q(U8) };
+        let mut g = group21(op, &[In::Dq(U8, &[4]), b], &[out]);
+        g.e.node_mut(g.node).expect("the node").inputs.pop();
+        refused(&g);
+    }
+    let conv = [In::Dq(U8, &[1, 1, 3, 3]), In::Dq(U8, &[2, 1, 1, 1])];
+    let gemm = [In::Dq(U8, &[2, 3]), In::Dq(U8, &[3, 4])];
+    for (op, ins) in [("Conv", conv), ("Gemm", gemm)] {
+        let mut g = group21(op, &ins, &[Out::Q(U8)]);
+        g.e.node_mut(g.node).expect("the node").inputs.pop();
+        refused(&g);
+    }
+}
+
 #[test]
 fn conv_types_and_flags() {
     let conv2 =

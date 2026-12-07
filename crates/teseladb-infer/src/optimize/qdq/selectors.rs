@@ -52,9 +52,10 @@ pub(super) fn is_16bit(dtype: Option<DataType>) -> bool {
 }
 
 impl Selection<'_, '_> {
-    /// The type of the value DQ node `k` reads.
+    /// The type of the value DQ node `k` reads; `None` without one, as for a node of fewer inputs than its operator
+    /// has.
     pub(super) fn dq_type(&self, k: usize) -> Option<DataType> {
-        let node = self.graph.node(self.dq[k])?;
+        let node = self.graph.node(*self.dq.get(k)?)?;
         value_dtype(self.graph, node.inputs.first().copied().flatten())
     }
 
@@ -469,7 +470,8 @@ impl Default for ConvNodeGroupSelector {
 
 impl NodeGroupSelector for ConvNodeGroupSelector {
     fn check(&self, s: &Selection<'_, '_>) -> bool {
-        if !s.check_qdq_nodes(None, false) {
+        // The input and the weight at least: a node of fewer inputs is malformed.
+        if s.dq.len() < 2 || !s.check_qdq_nodes(None, false) {
             return false;
         }
         let (input, weight) = (s.dq_type(0), s.dq_type(1));
@@ -573,7 +575,7 @@ impl GemmNodeGroupSelector {
         let input = |node: usize, k: usize| {
             s.graph.node(node).and_then(|n| n.inputs.get(k).copied().flatten())
         };
-        let (a, b) = (s.dq[0], s.dq[1]);
+        let [a, b, ..] = s.dq[..] else { return false };
         if input(a, ZERO_POINT_ID).is_none() || input(b, ZERO_POINT_ID).is_none() {
             return false;
         }

@@ -1,4 +1,5 @@
-//! Malformed copies of a graph a fusion takes, one change each, and the checks every fusion meets on them (026
+//! Malformed copies of a graph a fusion takes, one change each (a version, a reader, an attribute, a weight, an
+//! input read from elsewhere or dropped), and the checks every fusion meets on them (026
 //! FR-126, T374): a copy the fusion leaves unfused keeps every node and weight as it was, and a copy it fuses passes
 //! the graph's checks, so no node reads a value the fusion removed.
 
@@ -23,6 +24,10 @@ pub(crate) enum Mutation {
     WeightData(usize),
     /// The weight takes another shape with the same elements.
     WeightShape(usize),
+    /// Input `k` of the node reads a new graph input of the type of the value it read.
+    Detach(usize, usize),
+    /// The node loses its last input.
+    DropInput(usize),
 }
 
 /// Every mutation of a graph.
@@ -35,6 +40,14 @@ pub(crate) fn mutations(g: &Graph) -> Vec<Mutation> {
         }
         for a in 0..node.attributes.len() {
             out.push(Mutation::Attribute(n, a));
+        }
+        for (k, input) in node.inputs.iter().enumerate() {
+            if input.is_some() {
+                out.push(Mutation::Detach(n, k));
+            }
+        }
+        if !node.inputs.is_empty() {
+            out.push(Mutation::DropInput(n));
         }
     }
     for i in 0..g.initializers.len() {
@@ -131,6 +144,17 @@ pub(crate) fn apply(
                     .ok()?;
             g.values[init.value as usize].ty = Some(ValueType { dtype, shape: Some(shape) });
         }
+        Mutation::Detach(n, k) => {
+            let read = g.nodes[n].inputs[k]?;
+            let id = u32::try_from(g.values.len()).ok()?;
+            let ty = g.values[read as usize].ty.clone();
+            g.values.push(crate::model::Value { name: format!("detached_{n}_{k}"), ty });
+            g.inputs.push(id);
+            g.nodes[n].inputs[k] = Some(id);
+        }
+        Mutation::DropInput(n) => {
+            g.nodes[n].inputs.pop()?;
+        }
     }
     Some((g, w))
 }
@@ -166,7 +190,11 @@ pub(crate) fn fewer_nodes(g: &Graph) -> usize {
 /// The node a mutation changes (`usize::MAX` for a weight).
 fn mutated_node(m: Mutation) -> usize {
     match m {
-        Mutation::Version(n) | Mutation::ExtraReader(n) | Mutation::Attribute(n, _) => n,
+        Mutation::Version(n)
+        | Mutation::ExtraReader(n)
+        | Mutation::Attribute(n, _)
+        | Mutation::Detach(n, _)
+        | Mutation::DropInput(n) => n,
         Mutation::WeightData(_) | Mutation::WeightShape(_) => usize::MAX,
     }
 }
