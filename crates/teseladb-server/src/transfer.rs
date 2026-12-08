@@ -95,18 +95,13 @@ impl SegmentExchange for teseladb_wire::commands::Shared {
         Some(Box::new(move || stored.read()))
     }
 
-    /// The lock of the node's sessions is held only to copy the segments over `intervals`
-    /// (F012): their files are made without it, so that the commands and the cores that take it
-    /// meanwhile do not wait for the graphs' compaction.
+    /// The lock of the node's sessions is held only to take hold of the segments over
+    /// `intervals`, which are shared, not copied (F012, F024): their files are made without it,
+    /// so that the commands and the cores that take it meanwhile do not wait for the graphs'
+    /// compaction nor for a copy of the segments.
     fn ship_off_shard(self: Arc<Self>, intervals: Vec<(Vec<u8>, Vec<u8>)>) -> StoredRead {
         Box::new(move || {
-            let (memory, stored) = {
-                let sessions = teseladb_wire::commands::lock(&self);
-                (sessions.search.memory_over(&intervals), sessions.search.stored_over(&intervals))
-            };
-            let mut files = memory.files();
-            files.extend(stored.map_or_else(Vec::new, |s| s.read()));
-            files
+            teseladb_wire::commands::search_ops::segments_over(&self, &intervals).files()
         })
     }
 

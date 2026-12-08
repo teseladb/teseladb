@@ -99,7 +99,7 @@ pub fn search_metrics(shared: &Shared) -> SearchMetrics {
         ..SearchMetrics::default()
     };
     for built in indexes.search.built.values() {
-        if let Segments::Search(ix) = &built.indexer {
+        if let Segments::Search(ix) = &*built.indexer {
             m.segments += ix.segments() as u64;
             m.merges += ix.merges();
         }
@@ -140,6 +140,19 @@ impl Segments {
         }
     }
 
+    /// Whether the segments follow the ranges `bounds` already, in their order: [`Segments::reshape`] would leave
+    /// them as they are. No range is one segment over every key.
+    fn follows(&self, bounds: &[(Vec<u8>, Vec<u8>)]) -> bool {
+        let whole = [(Vec::new(), Vec::new())];
+        let bounds = if bounds.is_empty() { &whole[..] } else { bounds };
+        let mine: Vec<(&[u8], &[u8])> = match self {
+            Segments::Search(ix) => ix.bounds().collect(),
+            Segments::Vector(ix) => ix.bounds().collect(),
+        };
+        mine.len() == bounds.len()
+            && mine.iter().zip(bounds).all(|((a, b), (s, e))| a == s && b == e)
+    }
+
     /// Gives a `search` index the documents of its synonym collections.
     fn set_synonyms(&mut self, synonyms: &[(String, Vec<Document>)]) -> Result<(), CommandError> {
         if let Segments::Search(ix) = self {
@@ -157,6 +170,14 @@ impl Segments {
             Segments::Vector(ix) => ix.embed_models(),
         };
         names.into_iter().map(str::to_owned).collect()
+    }
+
+    /// What its embedding jobs did since [`Segments::take_tally`].
+    fn tally(&self) -> EmbedTally {
+        match self {
+            Segments::Search(ix) => ix.tally(),
+            Segments::Vector(ix) => ix.tally(),
+        }
     }
 
     /// What its embedding jobs did since the last call (026 FR-045).
@@ -297,8 +318,10 @@ pub struct Built {
     defined_ms: i64,
     /// That definition completed with its defaults.
     definition: Document,
-    /// The segments.
-    indexer: Segments,
+    /// The segments, shared with the copies a range snapshot, a backup or the segment store makes a file of
+    /// ([`ShipCopy`], F024): a copy takes them in constant time under the lock of the node's sessions, and a change
+    /// copies them first if a copy still holds them ([`Built::indexer_mut`]), without that lock.
+    indexer: Arc<Segments>,
     /// The mark every segment has applied the versions up to.
     applied: Hlc,
     /// The view the index was created on: its documents are the collection's through the
@@ -371,19 +394,94 @@ impl Built {
     /// again; those of one without automatic embedding fields carry its documents, whose graph is linked again when
     /// the file is read, so that a restart does not read every document from the ranges again (F008).
     fn shipped(&self) -> Option<Shipped> {
-        if self.view.is_some() {
+        self.ship_copy().map(|copy| copy.shipped())
+    }
+
+    /// What [`Built::shipped`] makes the files of, sharing these segments: taken in constant time, so that the lock of
+    /// the node's sessions is held only for that (F024). `None` for an index on a view.
+    fn ship_copy(&self) -> Option<ShipCopy> {
+        self.view.is_none().then(|| ShipCopy {
+            collection: self.collection,
+            version: self.version,
+            applied: self.applied,
+            indexer: Arc::clone(&self.indexer),
+        })
+    }
+
+    /// The segments, to change them: copied first while a [`ShipCopy`] still holds them, which its file then keeps as
+    /// they were.
+    fn indexer_mut(&mut self) -> &mut Segments {
+        Arc::make_mut(&mut self.indexer)
+    }
+
+    /// Gives the segments of a `search` index the documents of its synonym collections; without synonyms the segments
+    /// are not changed, so a [`ShipCopy`] that holds them is not copied for it.
+    fn set_synonyms(&mut self, synonyms: &[(String, Vec<Document>)]) -> Result<(), CommandError> {
+        if synonyms.is_empty() || matches!(*self.indexer, Segments::Vector(_)) {
+            return Ok(());
+        }
+        self.indexer_mut().set_synonyms(synonyms)
+    }
+
+    /// What the embedding jobs of these segments did since the last call (026 FR-045). Segments whose jobs did nothing
+    /// are not changed, so a [`ShipCopy`] that holds them is not copied for it.
+    fn take_tally(&mut self) -> EmbedTally {
+        if self.indexer.tally() == EmbedTally::default() {
+            return EmbedTally::default();
+        }
+        self.indexer_mut().take_tally()
+    }
+}
+
+/// What the embedding jobs of an index's segments did since the last note ([`Built::embed_note`]), for
+/// [`SearchIndexes::note_embedding`]: taken from the segments before the lock of the node's sessions, which is held
+/// only to add it.
+struct EmbedNote {
+    collection: u32,
+    index: String,
+    models: Vec<String>,
+    tally: EmbedTally,
+    passages_indexed: u64,
+    /// The lag of the segments' last update and the documents it applied.
+    lag: (u64, u64),
+}
+
+impl Built {
+    /// What the embedding jobs of these segments did since the last note; `None` without automatic embedding fields.
+    fn embed_note(&mut self) -> Option<EmbedNote> {
+        let models = self.indexer.embed_models();
+        if models.is_empty() {
             return None;
         }
-        let files = match &self.indexer {
+        Some(EmbedNote {
+            collection: self.collection,
+            index: self.name.clone(),
+            models,
+            tally: self.take_tally(),
+            passages_indexed: self.indexer.passages_indexed(),
+            lag: (self.lag_ms, self.lag_documents),
+        })
+    }
+}
+
+/// Segments of an index as a file is made of them ([`Built::ship_copy`]): those of the index, shared, at the mark they
+/// applied when taken.
+#[derive(Clone, Debug)]
+struct ShipCopy {
+    collection: u32,
+    version: u32,
+    applied: Hlc,
+    indexer: Arc<Segments>,
+}
+
+impl ShipCopy {
+    /// The segments as files covering the versions up to their mark ([`Built::shipped`]).
+    fn shipped(&self) -> Shipped {
+        let files = match &*self.indexer {
             Segments::Search(ix) => ix.dump(self.applied),
             Segments::Vector(ix) => ix.dump(self.applied),
         };
-        Some(Shipped {
-            collection: self.collection,
-            version: self.version,
-            files,
-            unfinished: false,
-        })
+        Shipped { collection: self.collection, version: self.version, files, unfinished: false }
     }
 }
 
@@ -455,8 +553,8 @@ pub struct SearchIndexes {
     /// The indexes whose build failed on this node, with the version that failed.
     failed: BTreeMap<[u8; 12], Served>,
     /// Segment files received with the SST files of the ranges or read from the node's
-    /// directory, not yet served (FR-012, FR-013).
-    received: BTreeMap<[u8; 12], Shipped>,
+    /// directory, not yet served (FR-012, FR-013); shared with the snapshots that carry them meanwhile (F024).
+    received: BTreeMap<[u8; 12], Arc<Shipped>>,
     /// Where the segments of each index are written as an immutable file (FR-012).
     store: Option<std::sync::Arc<dyn SegmentStore>>,
     /// Whether a builder of the node fills new indexes outside the commands (FR-014, T040):
@@ -498,7 +596,7 @@ pub struct SearchIndexes {
 /// An estimate of the bytes `built`'s segments take: those of a `vectorSearch` index too (026 T138), whose documents
 /// and graphs count against the node's part for segments like those of a `search` index.
 fn memory_of(built: &Built) -> u64 {
-    match &built.indexer {
+    match &*built.indexer {
         Segments::Search(ix) => ix.memory_bytes(),
         Segments::Vector(ix) => ix.memory_bytes(),
     }
@@ -704,17 +802,14 @@ impl SearchIndexes {
         self.store.as_ref().map_or(Ok(()), |store| store.remove(id)).map(|()| true)
     }
 
-    /// Adds what the embedding jobs of `built`, the segments of index `id`, did since the last time, with the lag of
-    /// its last update (026 FR-045). Segments without automatic embedding fields have nothing to add.
-    fn note_embedding(&mut self, id: [u8; 12], built: &mut Built) {
-        let models = built.indexer.embed_models();
-        if models.is_empty() {
-            return;
-        }
-        let tally = built.indexer.take_tally();
+    /// Adds `note`, what the embedding jobs of the segments of index `id` did since the last time, with the lag of
+    /// their last update (026 FR-045). Segments without automatic embedding fields have no note.
+    fn note_embedding(&mut self, id: [u8; 12], note: Option<EmbedNote>) {
+        let Some(note) = note else { return };
+        let EmbedNote { collection, index, models, tally, passages_indexed, lag } = note;
         let state = self.embedding.entry(id).or_insert_with(|| EmbedIndexState {
-            collection: built.collection,
-            index: built.name.clone(),
+            collection,
+            index,
             models: Vec::new(),
             tally: EmbedTally::default(),
             passages_indexed: 0,
@@ -723,8 +818,8 @@ impl SearchIndexes {
         });
         state.models = models;
         state.tally = state.tally.plus(tally);
-        state.passages_indexed = built.indexer.passages_indexed();
-        (state.lag_ms, state.lag_documents) = (built.lag_ms, built.lag_documents);
+        state.passages_indexed = passages_indexed;
+        (state.lag_ms, state.lag_documents) = lag;
     }
 
     /// Keeps the segments in memory within `bytes` (012 FR-013): past it, the indexes not in use
@@ -785,7 +880,7 @@ impl SearchIndexes {
     pub fn restore(&mut self, bytes: &[u8]) -> bool {
         let Ok((id, shipped)) = Shipped::decode(bytes) else { return false };
         if self.built.get(&id).is_none_or(|b| b.version < shipped.version) {
-            self.received.insert(id, shipped);
+            self.received.insert(id, Arc::new(shipped));
             match self.store {
                 None => self.from_disk.insert(id),
                 Some(_) => self.from_disk.remove(&id),
@@ -803,24 +898,26 @@ impl SearchIndexes {
         self.memory_over(intervals).files()
     }
 
-    /// The segments in memory that [`SearchIndexes::ship_over`] makes files of, copied, for the
+    /// The segments in memory that [`SearchIndexes::ship_over`] makes files of, taken for the
     /// caller to make their files without the lock of the node's sessions and off the shards
     /// (F012): making the file of a `vectorSearch` index compacts its graphs over the live
     /// passages ([`teseladb_search::segment::hnsw::Hnsw::compacted`]), seconds for a large index
     /// with many replaced documents, which on a shard stalled its reactor. The indexes are chosen
-    /// by their segments' ranges; only those over `intervals` are copied.
+    /// by their segments' ranges; only those over `intervals` are taken. They are shared, not
+    /// copied (F024): copying a `vectorSearch` index of 30,000 documents held the lock for 325 to
+    /// 1,352 ms on the nodes that sent snapshots.
     pub fn memory_over(&self, intervals: &[(Vec<u8>, Vec<u8>)]) -> InMemorySegments {
         let built = self
             .built
             .iter()
-            .filter(|(_, b)| b.view.is_none() && b.indexer.over(intervals))
-            .map(|(id, b)| (*id, b.clone()))
+            .filter(|(_, b)| b.indexer.over(intervals))
+            .filter_map(|(id, b)| Some((*id, b.ship_copy()?)))
             .collect();
         let received = self
             .received
             .iter()
             .filter(|(id, s)| !self.built.contains_key(*id) && over(intervals, &s.files))
-            .map(|(id, s)| (*id, s.clone()))
+            .map(|(id, s)| (*id, Arc::clone(s)))
             .collect();
         InMemorySegments { built, received }
     }
@@ -860,7 +957,7 @@ impl SearchIndexes {
     pub fn receive(&mut self, id: [u8; 12], shipped: Shipped) {
         self.built.remove(&id);
         self.from_disk.remove(&id);
-        self.received.insert(id, shipped);
+        self.received.insert(id, Arc::new(shipped));
     }
 }
 
@@ -888,39 +985,62 @@ impl StoredSegments {
 }
 
 /// Writes `built`, the segments of index `id`, to `store` as its file, of a build that has not ended when `unfinished`
-/// (026 FR-032): a copy of them goes to the store, which makes the file off the shards ([`SegmentStore::put_made`],
-/// F012), so the lock of the node's sessions is held only for the copy. Segments on a view have no file.
+/// (026 FR-032): the segments, shared ([`Built::ship_copy`], F024), go to the store, which makes the file off the
+/// shards ([`SegmentStore::put_made`], F012), so the lock of the node's sessions is held only to share them. Segments
+/// on a view have no file.
 fn put_file(
     store: &dyn SegmentStore,
     id: [u8; 12],
     built: &Built,
     unfinished: bool,
 ) -> Result<(), String> {
-    if built.view.is_some() {
-        return Ok(());
-    }
-    let copy = built.clone();
-    let make = move || {
-        let shipped = copy.shipped().map(|s| Shipped { unfinished, ..s });
-        shipped.map_or_else(Vec::new, |s| s.encode(&id))
-    };
+    let Some(copy) = built.ship_copy() else { return Ok(()) };
+    let make = move || Shipped { unfinished, ..copy.shipped() }.encode(&id);
     store.put_made(&id, Box::new(make))
 }
 
-/// The segments in memory over a range snapshot's intervals, copied under the lock of the node's
+/// The segment files a range snapshot or a backup over `intervals` carries (FR-013, 026 FR-035): those of the indexes
+/// in memory ([`SearchIndexes::memory_over`]) and those in the node's store ([`SearchIndexes::stored_over`]), taken
+/// under the lock of the node's sessions; [`SnapshotSegments::files`] makes them without it, off the shards (F012).
+pub fn segments_over(shared: &Shared, intervals: &[(Vec<u8>, Vec<u8>)]) -> SnapshotSegments {
+    let indexes = lock(shared);
+    SnapshotSegments {
+        memory: indexes.search.memory_over(intervals),
+        stored: indexes.search.stored_over(intervals),
+    }
+}
+
+/// The segments a range snapshot carries, as [`segments_over`] took them.
+#[derive(Clone, Debug)]
+pub struct SnapshotSegments {
+    memory: InMemorySegments,
+    stored: Option<StoredSegments>,
+}
+
+impl SnapshotSegments {
+    /// Their files: those of the segments in memory, then those read from the node's store, which may wait for the
+    /// disk.
+    pub fn files(&self) -> Vec<Vec<u8>> {
+        let mut files = self.memory.files();
+        files.extend(self.stored.as_ref().map_or_else(Vec::new, StoredSegments::read));
+        files
+    }
+}
+
+/// The segments in memory over a range snapshot's intervals, taken under the lock of the node's
 /// sessions ([`SearchIndexes::memory_over`]): [`InMemorySegments::files`] makes their files
 /// without it.
 #[derive(Clone, Debug)]
 pub struct InMemorySegments {
-    built: Vec<([u8; 12], Built)>,
-    received: Vec<([u8; 12], Shipped)>,
+    built: Vec<([u8; 12], ShipCopy)>,
+    received: Vec<([u8; 12], Arc<Shipped>)>,
 }
 
 impl InMemorySegments {
     /// The files, each as [`Shipped::encode`] makes it: those of the segments this node built,
     /// then those it received.
     pub fn files(&self) -> Vec<Vec<u8>> {
-        let built = self.built.iter().filter_map(|(id, b)| Some(b.shipped()?.encode(id)));
+        let built = self.built.iter().map(|(id, b)| b.shipped().encode(id));
         built.chain(self.received.iter().map(|(id, s)| s.encode(id))).collect()
     }
 }
@@ -1180,7 +1300,7 @@ fn index_at<B: Backend + ?Sized, R>(
         Ok(target) if search => wait_embedded(backend, &mut built, target),
         other => other.map(drop),
     };
-    let caught = caught.and_then(|()| built.indexer.set_synonyms(synonyms));
+    let caught = caught.and_then(|()| built.set_synonyms(synonyms));
     let out = caught.map(|()| f(&built.indexer, &built.stored));
     give_back(backend, shared, entry.id, built, false)?;
     out
@@ -1204,6 +1324,8 @@ pub fn build_index<B: Backend + ?Sized>(
         let unfinished = indexes.search.unfinished.remove(&entry.id);
         (unfinished, indexes.search.received.remove(&entry.id))
     };
+    // Copied only if a snapshot still carries it, without the lock.
+    let received = received.map(Arc::unwrap_or_clone);
     // A file that came after the unfinished build (a range's snapshot) is newer than it.
     let mut built = match (unfinished, received) {
         (Some(b), None) if b.version == entry.version => b,
@@ -1255,9 +1377,10 @@ impl BuildProgress {
         entry: &SearchIndexEntry,
         built: &mut Built,
     ) -> Result<(), CommandError> {
+        let note = built.embed_note();
         let mut indexes = lock(shared);
         let search = &mut indexes.search;
-        search.note_embedding(entry.id, built);
+        search.note_embedding(entry.id, note);
         if built.pending < DUMP_EVERY.max(self.written) {
             return Ok(());
         }
@@ -1341,9 +1464,10 @@ fn give_back_with(
         true => file_off_shard(off, id, built)?,
         false => (built, None),
     };
+    let note = built.embed_note();
     let mut indexes = lock(shared);
     let search = &mut indexes.search;
-    search.note_embedding(id, &mut built);
+    search.note_embedding(id, note);
     // The builder's newer version leaves the mark of a query that holds the older one.
     if search.borrowed.get(&id).is_some_and(|s| s.version == built.version) {
         search.borrowed.remove(&id);
@@ -1414,9 +1538,9 @@ fn fresh(
         version: entry.version,
         defined_ms: entry.defined_ms,
         definition,
-        indexer,
         applied,
         view,
+        indexer: Arc::new(indexer),
         stored: BTreeMap::new(),
         pending: 0,
         lag_ms: 0,
@@ -1441,7 +1565,8 @@ fn derives<B: Backend + ?Sized>(backend: &mut B, entry: &SearchIndexEntry) -> bo
 /// is `FAILED` (measured: `replication failed (action=drop): minGram must be greater than zero`).
 fn fail(shared: &Shared, entry: &SearchIndexEntry, mut built: Built, e: &CommandError) {
     // What it embedded before the failure counts too.
-    lock(shared).search.note_embedding(entry.id, &mut built);
+    let note = built.embed_note();
+    lock(shared).search.note_embedding(entry.id, note);
     if e.code != UNKNOWN_ERROR {
         // The pass ended before the build (its time ran out, a range had no leader): the next
         // one goes on from what this one applied. Its segments are whole up to their mark.
@@ -1480,7 +1605,9 @@ fn with_built<B: Backend + ?Sized, R>(
     };
     // An index written out of memory comes back from its file (012 FR-013), read without the
     // lock.
-    let received = received.or_else(|| out.and_then(|(_, store)| read_back(&*store, &entry.id)));
+    let received = received
+        .map(Arc::unwrap_or_clone)
+        .or_else(|| out.and_then(|(_, store)| read_back(&*store, &entry.id)));
     let (mut built, fresh_build) = match taken {
         Some(b) if b.version == entry.version => (b, false),
         _ => (fresh(coll, entry, received, derives(backend, entry))?, true),
@@ -1490,7 +1617,10 @@ fn with_built<B: Backend + ?Sized, R>(
         Err(e) => {
             match fresh_build {
                 true => fail(shared, entry, built, &e),
-                false => lock(shared).search.note_embedding(entry.id, &mut built),
+                false => {
+                    let note = built.embed_note();
+                    lock(shared).search.note_embedding(entry.id, note);
+                }
             }
             return Err(e);
         }
@@ -1500,7 +1630,7 @@ fn with_built<B: Backend + ?Sized, R>(
         give_back(backend, shared, entry.id, built, fresh_build)?;
         return Err(e);
     }
-    let out = built.indexer.set_synonyms(synonyms).map(|()| f(&built.indexer, &built.stored));
+    let out = built.set_synonyms(synonyms).map(|()| f(&built.indexer, &built.stored));
     give_back(backend, shared, entry.id, built, fresh_build)?;
     out
 }
@@ -1529,7 +1659,7 @@ fn catch_up_with<B: Backend + ?Sized>(
     if behind_history(built.applied, history_floor(backend)?) {
         // The ranges may have dropped the deletions after the mark: start over from a scan of
         // what they hold now (T049).
-        built.indexer = built.indexer.emptied();
+        built.indexer = Arc::new(built.indexer.emptied());
         built.applied = Hlc { physical: 0, logical: 0 };
         built.stored.clear();
     }
@@ -1611,14 +1741,14 @@ fn wait_embedded<B: Backend + ?Sized>(
             waited = Err(CommandError::new(MAX_TIME_MS_EXPIRED, "operation exceeded time limit"));
             break;
         }
-        if let Err(e) = read_derived_of(backend, index, &mut built.indexer) {
+        if let Err(e) = read_derived_of(backend, index, built.indexer_mut()) {
             waited = Err(e);
             break;
         }
     }
     // The lag of a provider's index counts from what it embedded, not from what it applied (026 FR-045): it rises
     // while the provider is down.
-    let waiting = match &built.indexer {
+    let waiting = match &*built.indexer {
         Segments::Vector(ix) => ix.waiting_versions().len(),
         Segments::Search(ix) => ix.waiting_terms().len(),
     } as u64;
@@ -1681,7 +1811,7 @@ fn embedded_through(built: &Built) -> Hlc {
 /// hold every vector up to, and the documents still without their vectors, those that wait for room under the
 /// tenant's cap or for the vectors or terms of their version. Nothing once everything is embedded.
 fn settled_lag(built: &Built, target: Hlc) -> (u64, u64) {
-    let waiting = match (&built.derived, &built.indexer) {
+    let waiting = match (&built.derived, &*built.indexer) {
         (None, _) => 0,
         (Some(_), Segments::Vector(ix)) => ix.waiting_versions().len(),
         (Some(_), Segments::Search(ix)) => ix.waiting_terms().len(),
@@ -1737,10 +1867,15 @@ fn apply_changes<B: Backend + ?Sized>(
         // The stages a search view may have read no other collection: no database is needed.
         newest = through_view(backend, "", view, newest, &mut built.stored)?;
     }
-    built.indexer.reshape(&bounds)?;
+    // Segments that already follow the ranges are not changed, nor copied while a snapshot holds them (F024).
+    if !built.indexer.follows(&bounds) {
+        built.indexer_mut().reshape(&bounds)?;
+    }
     let applied = newest.len();
     built.pending += applied;
-    if let (Some(index), Segments::Vector(ix)) = (built.derived, &mut built.indexer) {
+    if let (Some(index), Segments::Vector(_)) = (built.derived, &*built.indexer)
+        && let Segments::Vector(ix) = Arc::make_mut(&mut built.indexer)
+    {
         // The vectors of a provider's index come from the ranges' derived writes (026 FR-065), read back by version
         // for the documents that wait for them; nothing is embedded here.
         ix.set_passage_cap(backend.passage_cap(built.tenant));
@@ -1757,7 +1892,9 @@ fn apply_changes<B: Backend + ?Sized>(
     // The terms of a `search` index's sparse fields come from the ranges' derived writes (026 FR-095): each version
     // with text in one waits for them by its version; its dense fields embed here as below.
     let mut pins = std::borrow::Cow::Borrowed(built.pins.as_slice());
-    if let (Some(_), Segments::Search(ix)) = (built.derived, &mut built.indexer) {
+    if let (Some(_), Segments::Search(_)) = (built.derived, &*built.indexer)
+        && let Segments::Search(ix) = Arc::make_mut(&mut built.indexer)
+    {
         let zero = Hlc { physical: 0, logical: 0 };
         for (k, doc) in &newest {
             ix.note_version(k, marks.get(k).copied().unwrap_or(zero), doc.as_ref());
@@ -1770,7 +1907,7 @@ fn apply_changes<B: Backend + ?Sized>(
     if built.embeds && (applied > 0 || waiting > 0) {
         // The texts of its automatic embedding fields are embedded as each version is applied (026 FR-028, FR-031),
         // with the tables of the models the index pins; nothing goes to the log.
-        let indexer = &mut built.indexer;
+        let indexer = Arc::make_mut(&mut built.indexer);
         let mut batch = Some(newest);
         let embedded = backend.embed_documents(built.tenant, &pins, &mut |embedder| {
             let newest = batch.take().unwrap_or_default();
@@ -1787,10 +1924,14 @@ fn apply_changes<B: Backend + ?Sized>(
         // The documents embedded again changed the segments as much as new versions.
         let indexed_again = waiting.saturating_sub(built.indexer.held_documents());
         built.pending += usize::try_from(indexed_again).unwrap_or(usize::MAX);
-    } else {
-        built.indexer.apply(newest)?;
+    } else if !newest.is_empty() {
+        // No change leaves the segments as they are (both indexers' `apply` of nothing settles what the last change
+        // already settled), and does not copy them while a snapshot holds them (F024).
+        built.indexer_mut().apply(newest)?;
     }
-    if let (Some(index), Segments::Search(ix)) = (built.derived, &mut built.indexer) {
+    if let (Some(index), Segments::Search(_)) = (built.derived, &*built.indexer)
+        && let Segments::Search(ix) = Arc::make_mut(&mut built.indexer)
+    {
         read_terms(backend, index, ix)?;
     }
     built.applied = resolved;
@@ -2593,7 +2734,7 @@ mod tests {
             version,
             defined_ms: 0,
             definition: def.normalized(),
-            indexer: Segments::Vector(Box::new(VectorIndexer::new(def))),
+            indexer: Arc::new(Segments::Vector(Box::new(VectorIndexer::new(def)))),
             applied: Hlc { physical: 0, logical: 0 },
             view: None,
             stored: BTreeMap::new(),
@@ -2693,7 +2834,7 @@ mod tests {
     fn auto_built() -> Built {
         Built {
             name: "semantic".to_owned(),
-            indexer: Segments::Vector(Box::new(VectorIndexer::new(auto_definition()))),
+            indexer: Arc::new(Segments::Vector(Box::new(VectorIndexer::new(auto_definition())))),
             ..built(0)
         }
     }
@@ -2751,7 +2892,7 @@ mod tests {
         let shared = Shared::default();
         let id = [9; 12];
         let mut b = auto_built();
-        b.indexer.reshape(&[(b"a".to_vec(), b"c".to_vec())]).expect("reshaped");
+        b.indexer_mut().reshape(&[(b"a".to_vec(), b"c".to_vec())]).expect("reshaped");
         give_back(&shared, id, b, false).expect("given back");
         let apart = [(b"x".to_vec(), b"z".to_vec())];
         assert!(lock(&shared).search.memory_over(&apart).files().is_empty(), "no segment over it");
@@ -2760,6 +2901,90 @@ mod tests {
         let in_memory = lock(&shared).search.ship(&id).expect("built").encode(&id);
         assert_eq!(copies.files(), vec![in_memory]);
         assert_eq!(lock(&shared).search.ship_over(&across), copies.files());
+    }
+
+    /// Documents of the large index of the test of F024: copying its segments takes far longer than
+    /// [`super::super::lock_wait::NOTE_FROM_MS`].
+    const LARGE: u32 = 30_000;
+    /// Components of the vectors of that index, as in the probe's repro.
+    const DIMS: u16 = 64;
+    /// The most a snapshot may hold the lock of the node's sessions for: taking a handle to the segments costs
+    /// microseconds, and copying those of the index above held it for 68 ms on a Mac.
+    const HOLD_BOUND: std::time::Duration = std::time::Duration::from_millis(10);
+
+    /// F024: a range snapshot of a node with a large index in memory takes the lock of the node's sessions only to
+    /// take hold of the index's segments; their copy and their files are made without it. The nodes that sent
+    /// snapshots to a node that came back copied every segment under the lock and held it for 325 to 1,352 ms, and the
+    /// shards that waited for it silenced their links. The segments taken stay as they were when the index changes
+    /// afterwards.
+    #[test]
+    fn a_snapshot_takes_the_segments_of_a_large_index_without_holding_the_lock() {
+        use super::super::lock_wait::{self, LockWait};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static NOTED: std::sync::Mutex<Vec<LockWait>> = std::sync::Mutex::new(Vec::new());
+        fn note(wait: LockWait) {
+            NOTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(wait);
+        }
+        let _ = lock_wait::set(note);
+        let shared = Shared::default();
+        let id = [11; 12];
+        let field = Document::new()
+            .with("type", "vector")
+            .with("path", "v")
+            .with("numDimensions", i32::from(DIMS))
+            .with("similarity", "cosine");
+        let raw = Document::new().with("fields", Value::Array(vec![Value::Document(field)]));
+        let def = VectorDefinition::parse(&raw).expect("valid");
+        let mut b = Built {
+            definition: def.normalized(),
+            indexer: Arc::new(Segments::Vector(Box::new(VectorIndexer::new(def)))),
+            ..built(0)
+        };
+        // Vectors as the probe's repro writes them: 64 components that differ from document to document.
+        let doc = |i: u32| {
+            let component =
+                |c: u16| Value::Double(f64::from((i * 31 + u32::from(c) * 17) % 199) - 99.0);
+            let v = Value::Array((0..DIMS).map(component).collect());
+            Document::new().with("v", v).with("text", "uno dos tres cuatro cinco seis siete ocho")
+        };
+        let docs = (0..LARGE).map(|i| (i.to_be_bytes().to_vec(), Some(doc(i)))).collect();
+        b.indexer_mut().apply(docs).expect("applied");
+        give_back(&shared, id, b, false).expect("given back");
+        let before = lock(&shared).search.ship(&id).expect("built").encode(&id);
+        let all = [(Vec::new(), Vec::new())];
+
+        // Another core takes the lock over and over while the snapshot takes the segments.
+        let done = AtomicBool::new(false);
+        let (taken, held) = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    drop(lock(&shared));
+                    std::thread::yield_now();
+                }
+            });
+            let started = std::time::Instant::now();
+            let taken = segments_over(&shared, &all);
+            let held = started.elapsed();
+            done.store(true, Ordering::Relaxed);
+            (taken, held)
+        });
+        let noted: Vec<LockWait> = NOTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|w| w.waiter.file() == file!())
+            .copied()
+            .collect();
+        assert!(noted.is_empty(), "the other core waited for the lock: {noted:?}");
+        assert!(held < HOLD_BOUND, "the lock was held for {held:?}");
+
+        // The index changes after the snapshot took its segments: the snapshot's files stay those of before.
+        let mut b = take(&shared, &id).expect("free").expect("built");
+        let change = BTreeMap::from([(LARGE.to_be_bytes().to_vec(), Some(doc(LARGE)))]);
+        b.indexer_mut().apply(change).expect("applied");
+        give_back(&shared, id, b, false).expect("given back");
+        assert_eq!(taken.files(), vec![before.clone()]);
+        assert_ne!(lock(&shared).search.ship(&id).expect("built").encode(&id), before);
     }
 
     /// A store that keeps the makers of its files instead of running them, to see what runs under the lock.
@@ -2902,7 +3127,7 @@ mod tests {
     }
 
     fn embed_into(built: &mut Built, texts: &[(u8, &str)]) {
-        let Segments::Vector(ix) = &mut built.indexer else { panic!("a vector index") };
+        let Segments::Vector(ix) = built.indexer_mut() else { panic!("a vector index") };
         let docs = texts.iter().map(|(k, t)| (vec![*k], Some(Document::new().with("body", *t))));
         ix.apply_with(docs, &mut WordsSource);
     }

@@ -127,6 +127,11 @@ impl VectorIndexer {
         models
     }
 
+    /// What its jobs embedded since [`VectorIndexer::take_tally`], without starting the counts again.
+    pub fn tally(&self) -> EmbedTally {
+        self.tally
+    }
+
     /// What its jobs embedded since the last call, which starts the counts again (026 FR-045).
     pub fn take_tally(&mut self) -> EmbedTally {
         std::mem::take(&mut self.tally)
