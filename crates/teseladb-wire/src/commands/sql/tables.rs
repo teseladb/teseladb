@@ -136,7 +136,7 @@ fn vector_fields<B: Backend + ?Sized>(
         }
         // `READY` as `listSearchIndexes` shows it: the node serves the latest definition and its build did not fail.
         // The catalogue keeps the status a definition was given with, which the build does not change.
-        let served = lock(ctx.shared).search.served(&index.id);
+        let served = lock(ctx.shared).search.served_entry(&index);
         let ready = index.status == SearchIndexStatus::Ready
             || served.is_some_and(|s| s.version == index.version && s.failure.is_none());
         if let Ok(definition) = Document::from_stored(index.definition) {

@@ -1757,7 +1757,8 @@ mod tests {
             end: Vec::new(),
             bytes: vec![1],
         };
-        let file = Shipped { collection: 1, version: 1, files: vec![segment] }.encode(&id);
+        let file = Shipped { collection: 1, version: 1, files: vec![segment], unfinished: false }
+            .encode(&id);
         SegmentExchange::receive(&shared, vec![b"damaged".to_vec(), file.clone()]);
         // Received files wait for a query to serve them, and travel with the ranges meanwhile
         // (026 FR-035); a damaged one was left out.

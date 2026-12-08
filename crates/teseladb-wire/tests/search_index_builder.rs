@@ -246,6 +246,133 @@ fn an_index_written_out_of_memory_stays_ready_and_comes_back() {
     assert_eq!(m.shared.lock().unwrap().search.evicted(), 2, "b left in turn");
 }
 
+/// The statuses `$listSearchIndexes` gives for every index of `c`.
+fn statuses(m: &mut Mem) -> Vec<Value> {
+    let r = m.run(DB, Document::new().with("listSearchIndexes", "c"));
+    let Value::Array(all) = field(&r, "cursor.firstBatch") else { panic!("{r:?}") };
+    all.iter()
+        .map(|ix| match ix {
+            Value::Document(d) => d.get("status").cloned().unwrap_or(Value::Null),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+/// The documents `$vectorSearch` finds on index `vi` near the origin.
+fn nearest(m: &mut Mem) -> Document {
+    let query = Value::Array(vec![Value::Double(0.0), Value::Double(0.0)]);
+    let stage = Document::new()
+        .with("index", "vi")
+        .with("path", "v")
+        .with("queryVector", query)
+        .with("numCandidates", 10)
+        .with("limit", 10);
+    let cmd = Document::new()
+        .with("aggregate", "c")
+        .with("pipeline", arr(vec![Document::new().with("$vectorSearch", stage)]))
+        .with("cursor", Document::new());
+    m.run(DB, cmd)
+}
+
+/// A point of two dimensions.
+fn point(x: f64) -> Value {
+    Value::Array(vec![Value::Double(x), Value::Double(0.0)])
+}
+
+/// 011 FR-012 (F008 of the functional tests): an index `READY` before a restart, of either kind, is still `READY`
+/// after it and its first query answers from the segment file, caught up from the log with what was written after
+/// the file. Before, the node served no segments until the builder built the index again: the indexes showed
+/// `PENDING` or `BUILDING` and refused their queries with code 8 «while in state INITIAL_SYNC» for seconds, and a
+/// `vectorSearch` index without automatic embedding fields had no file and was built again from every document.
+#[test]
+fn an_index_ready_before_a_restart_answers_at_once_from_its_file() {
+    use teseladb_wire::commands::search_ops::SearchIndexes;
+
+    let mut m = with_builder();
+    let store = std::sync::Arc::new(MemStore::default());
+    m.shared.lock().unwrap().search.set_store(store.clone());
+    for (id, x) in [(1, 1.0), (2, 2.0)] {
+        let set = Document::new().with("$set", Document::new().with("v", point(x)));
+        let update = Document::new().with("q", Document::new().with("_id", id)).with("u", set);
+        m.run(DB, Document::new().with("update", "c").with("updates", arr(vec![update])));
+    }
+    let vector = Document::new()
+        .with("type", "vector")
+        .with("path", "v")
+        .with("numDimensions", 2)
+        .with("similarity", "euclidean");
+    let vi = Document::new()
+        .with("name", "vi")
+        .with("type", "vectorSearch")
+        .with("definition", Document::new().with("fields", arr(vec![vector])));
+    let text = Document::new().with("name", "default").with("definition", dynamic(true));
+    let cmd = Document::new().with("createSearchIndexes", "c").with("indexes", arr(vec![text, vi]));
+    assert_eq!(field(&m.run(DB, cmd), "ok"), &Value::Double(1.0));
+    assert_eq!(build(&mut m), 2);
+    assert_eq!(found(&search(&mut m, "mundo")), 2);
+    assert_eq!(found(&nearest(&mut m)), 2);
+    // A write after the build, not in the files yet.
+    let late = doc(&[("_id", 3.into()), ("t", "mundo nuevo".into()), ("v", point(3.0))]);
+    m.run(DB, Document::new().with("insert", "c").with("documents", arr(vec![late])));
+
+    // The node starts again: it reads its files back before it sets its store and its builder.
+    let files: Vec<Vec<u8>> = store.0.lock().unwrap().values().cloned().collect();
+    assert_eq!(files.len(), 2, "each index has its segment file");
+    let mut restarted = SearchIndexes::default();
+    for f in &files {
+        assert!(restarted.restore(f));
+    }
+    restarted.set_store(store.clone());
+    restarted.set_background();
+    m.shared.lock().unwrap().search = restarted;
+
+    // Before any pass of the builder, both are `READY` and answer with the write after their files.
+    assert_eq!(statuses(&mut m), vec![Value::from("READY"), Value::from("READY")]);
+    let r = search(&mut m, "mundo");
+    assert_eq!(found(&r), 3, "{r:?}");
+    let r = nearest(&mut m);
+    assert_eq!(found(&r), 3, "{r:?}");
+    // The builder builds neither again.
+    assert_eq!(build(&mut m), 0);
+    assert_eq!(found(&search(&mut m, "nuevo")), 1);
+}
+
+/// 026 FR-032: the file of a build that had not ended when the node stopped is no `READY` index after the restart.
+/// The index stays as it was, its queries are refused as in `INITIAL_SYNC`, and the builder goes on from the file.
+#[test]
+fn the_file_of_an_unfinished_build_is_built_on_after_a_restart() {
+    use teseladb_wire::commands::search_ops::{SearchIndexes, Shipped};
+
+    let mut m = with_builder();
+    let store = std::sync::Arc::new(MemStore::default());
+    m.shared.lock().unwrap().search.set_store(store.clone());
+    create(&mut m, dynamic(true));
+    assert_eq!(build(&mut m), 1);
+    // The file as a pass of the build leaves it before the build ends.
+    let (id, written) =
+        store.0.lock().unwrap().iter().next().map(|(k, v)| (*k, v.clone())).expect("a file");
+    let (_, shipped) = Shipped::decode(&written).expect("a file of the node");
+    assert!(!shipped.unfinished, "a finished build writes no mark");
+    let unfinished = Shipped { unfinished: true, ..shipped }.encode(&id);
+    assert!(Shipped::decode(&unfinished).expect("read back").1.unfinished);
+    store.0.lock().unwrap().insert(id, unfinished.clone());
+
+    let mut restarted = SearchIndexes::default();
+    assert!(restarted.restore(&unfinished));
+    restarted.set_store(store.clone());
+    restarted.set_background();
+    m.shared.lock().unwrap().search = restarted;
+    assert_eq!(statuses(&mut m), vec![Value::from("PENDING")]);
+    let refused = search(&mut m, "mundo");
+    let Some(Value::String(msg)) = refused.get("errmsg") else { panic!("{refused:?}") };
+    assert!(msg.ends_with("while in state INITIAL_SYNC"), "{msg}");
+    let read = m.change_rows;
+    assert_eq!(build(&mut m), 1);
+    assert_eq!(m.change_rows, read, "the build went on from the file's mark");
+    assert_eq!(statuses(&mut m), vec![Value::from("READY")]);
+    assert_eq!(found(&search(&mut m, "mundo")), 2);
+}
+
 /// The builder fills a new index up to the cluster's mark when it starts, as a query would read:
 /// every document written before `createSearchIndexes` is in the index it lists as `READY`, even
 /// while the ranges' resolved marks are still behind those writes (011 FR-014). Before, it stopped
