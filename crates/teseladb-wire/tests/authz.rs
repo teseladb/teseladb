@@ -526,6 +526,10 @@ fn a_node_without_its_lease_runs_no_command_without_authorization_either() {
     let r = teseladb_wire::commands::authorize::authorize(&mut c, &req, "find", &mut m, &shared);
     let e = r.expect_err("no lease, no command");
     assert_eq!(e.code.code, 13436, "{e:?}");
+    // A node that authorizes nothing names the catalog, not the users and roles (F012: the probe
+    // read «its copy of the users and roles may be behind» from a node in insecure mode).
+    assert_eq!(e.errmsg, teseladb_wire::commands::authorize::CATALOG_BEHIND);
+    assert!(!e.errmsg.contains("users and roles"), "{e:?}");
     m.lease_lost = false;
     let r = teseladb_wire::commands::authorize::authorize(&mut c, &req, "find", &mut m, &shared);
     assert_eq!(r.unwrap(), None);
