@@ -3,6 +3,8 @@
 //! proposed from its validator or a sample of its documents (FR-019).
 
 use super::*;
+use crate::commands::kinds::kind_of;
+use teseladb_meta::collection_types::CollectionKind;
 
 /// Whether a user with `privileges` may read table `name` (`find`, FR-024); every table without authorization.
 pub(super) fn may_find(privileges: Option<&[Privilege]>, name: &TableName) -> bool {
@@ -68,23 +70,17 @@ pub(super) fn table_of_statement<B: Backend + ?Sized>(
     // statement's mark takes beside the local documents (FR-064), and the backend's own reads are the union the MQL
     // reads use.
     let schema = ctx.backend.sql_schema(entry.id);
-    let kept = schema.as_ref().is_some_and(|e| e.schema.is_some());
+    let kept = is_current(schema.as_ref());
     let (vectors, vector_indexes) = vector_fields(ctx, entry.id)?;
-    if super::super::query::reads_measurements(&entry, ctx.cmd)? {
+    // A view's rows are those of its pipeline over its source (F016), and a time series' are its measurements: both
+    // are read here, at the statement's mark.
+    let is_view = matches!(kind_of(&entry)?, CollectionKind::View { .. });
+    if is_view || super::super::query::reads_measurements(&entry, ctx.cmd)? {
         pin_statement_mark(ctx.backend);
-        let mut documents = Vec::new();
-        super::super::query::for_each_doc(
-            ctx.backend,
-            (&entry, ctx.cmd),
-            &Document::new(),
-            None,
-            None,
-            concern,
-            |_, bytes| {
-                documents.push(bytes.to_vec());
-                Ok(true)
-            },
-        )?;
+        let documents = match is_view {
+            true => view_rows(ctx, &ns, None, concern)?.unwrap_or_default(),
+            false => measurements(ctx, &entry, concern)?,
+        };
         let sample: Vec<Vec<u8>> =
             if kept { Vec::new() } else { documents.iter().take(sample).cloned().collect() };
         let schema = if kept { schema } else { record_schema(ctx, &entry, schema, &sample)? };
@@ -118,6 +114,28 @@ pub(super) fn table_of_statement<B: Backend + ?Sized>(
     let fields = ctx.backend.field_numbers(entry.id);
     let data = TableData::Spans { spans, fields };
     Ok(SqlTable { name, collection: entry.id, schema, sample, vectors, vector_indexes, data })
+}
+
+/// Every measurement of time series `entry`, unpacked, as BSON.
+fn measurements<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    entry: &teseladb_meta::catalog::CollectionEntry,
+    concern: ReadConcern,
+) -> Result<Vec<Vec<u8>>, CommandError> {
+    let mut documents = Vec::new();
+    super::super::query::for_each_doc(
+        ctx.backend,
+        (entry, ctx.cmd),
+        &Document::new(),
+        None,
+        None,
+        concern,
+        |_, bytes| {
+            documents.push(bytes.to_vec());
+            Ok(true)
+        },
+    )?;
+    Ok(documents)
 }
 
 /// The vector fields of the `vectorSearch` indexes of collection `collection`: the path and the dimensions of each
@@ -176,20 +194,7 @@ pub(crate) fn record_schema<B: Backend + ?Sized>(
     sample: &[Vec<u8>],
 ) -> Result<Option<SqlSchemaEntry>, CommandError> {
     let bad = |e: teseladb_sql::schema::SchemaError| CommandError::new(BAD_VALUE, e.to_string());
-    let computed = match teseladb_sql::catalog::validator_schema(&entry.options).map_err(bad)? {
-        Some(schema) => schema,
-        None => {
-            let docs = sample
-                .iter()
-                .map(|bytes| Document::from_stored(bytes.clone()))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| {
-                    CommandError::new(BAD_VALUE, format!("a stored document is not BSON: {e:?}"))
-                })?;
-            let sampled_at = Some(ctx.backend.wall_ms());
-            teseladb_sql::schema::SqlSchema { sampled_at, ..sample_schema(&docs) }
-        }
-    };
+    let computed = computed_schema(entry, sample, ctx.backend.wall_ms())?;
     let record = teseladb_sql::catalog::record_of(&computed).map_err(bad)?;
     let expected_version = found.as_ref().map_or(0, |e| e.version);
     let request = schema_request(entry.id, expected_version);
@@ -198,8 +203,37 @@ pub(crate) fn record_schema<B: Backend + ?Sized>(
     Ok(applied.or(Some(SqlSchemaEntry { version: expected_version + 1, schema: Some(record) })))
 }
 
-/// At most `n` documents of collection `entry` as BSON, the measurements of a time series unpacked: what a schema is
-/// sampled from (FR-019).
+/// The schema of collection `entry` from `sample`, a sample of its documents taken at `now`: the sampled one, or, with
+/// a validator's `$jsonSchema`, the validator's types with `_id` and the fields it does not type from the sample (F015).
+pub(crate) fn computed_schema(
+    entry: &teseladb_meta::catalog::CollectionEntry,
+    sample: &[Vec<u8>],
+    now: u64,
+) -> Result<teseladb_sql::schema::SqlSchema, CommandError> {
+    let docs = sample
+        .iter()
+        .map(|bytes| Document::from_stored(bytes.clone()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            CommandError::new(BAD_VALUE, format!("a stored document is not BSON: {e:?}"))
+        })?;
+    let sampled = teseladb_sql::schema::SqlSchema { sampled_at: Some(now), ..sample_schema(&docs) };
+    let validated = teseladb_sql::catalog::validator_with_sample(&entry.options, &sampled)
+        .map_err(|e| CommandError::new(BAD_VALUE, e.to_string()))?;
+    Ok(validated.unwrap_or(sampled))
+}
+
+/// Whether a kept schema record is read as it is: every one but a validator's without the mark of a sample, which was
+/// taken before the validator's schema had `_id` and the fields it does not type from a sample (F015) and is computed
+/// again.
+pub(crate) fn is_current(entry: Option<&SqlSchemaEntry>) -> bool {
+    entry.and_then(|e| e.schema.as_ref()).is_some_and(|record| {
+        record.source != SqlSchemaSource::Validator || record.sampled_at.is_some()
+    })
+}
+
+/// At most `n` documents of collection `entry` as BSON, the measurements of a time series unpacked and a view read
+/// through its pipeline: what a schema is sampled from (FR-019).
 pub(crate) fn sample_of<B: Backend + ?Sized>(
     ctx: &mut Ctx<'_, B>,
     entry: &teseladb_meta::catalog::CollectionEntry,
@@ -208,6 +242,11 @@ pub(crate) fn sample_of<B: Backend + ?Sized>(
 ) -> Result<Vec<Vec<u8>>, CommandError> {
     if n == 0 {
         return Ok(Vec::new());
+    }
+    if matches!(super::super::kinds::kind_of(entry)?, CollectionKind::View { .. }) {
+        let named = ctx.backend.collections()?.into_iter().find(|(_, e)| e.id == entry.id);
+        let Some((ns, _)) = named else { return Ok(Vec::new()) };
+        return Ok(view_rows(ctx, &ns, Some(n), concern)?.unwrap_or_default());
     }
     if super::super::query::reads_measurements(entry, ctx.cmd)? {
         let mut documents = Vec::new();
@@ -232,6 +271,32 @@ pub(crate) fn sample_of<B: Backend + ?Sized>(
         .into_iter()
         .map(|(_, stored)| teseladb_keys::stored::strip(stored))
         .collect())
+}
+
+/// The documents view `ns` gives, as BSON, at most `limit` of them: its pipeline run over its source as `find` on it
+/// runs it (F016). `None` when `ns` is no view.
+fn view_rows<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    ns: &Namespace,
+    limit: Option<usize>,
+    concern: ReadConcern,
+) -> Result<Option<Vec<Vec<u8>>>, CommandError> {
+    if super::super::views::resolve(ctx.backend, ns)?.is_none() {
+        return Ok(None);
+    }
+    let stages: Vec<Document> = limit
+        .map(|n| Document::new().with("$limit", i64::try_from(n).unwrap_or(i64::MAX)))
+        .into_iter()
+        .collect();
+    let docs = super::super::aggregate::read_through_node(
+        ctx.backend,
+        ctx.shared,
+        ns,
+        (&stages, None),
+        concern,
+    )?;
+    let bytes = docs.iter().map(Document::to_bytes).collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(bytes))
 }
 
 /// The request of the proposal of a schema record for collection `collection` at `expected_version`

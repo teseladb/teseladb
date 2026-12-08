@@ -18,7 +18,7 @@ use teseladb_sql::infer::sample_schema;
 use teseladb_sql::schema::{SchemaError, Source, SqlSchema};
 
 use super::server_params::SqlParams;
-use super::sql::{record_schema, sample_of, schema_request};
+use super::sql::{is_current, record_schema, sample_of, schema_request};
 use super::{Backend, Ctx, args, lock};
 use crate::error::{
     BAD_VALUE, COMMAND_NOT_FOUND, COMMAND_NOT_SUPPORTED, CommandError, INTERNAL_ERROR,
@@ -231,16 +231,14 @@ pub fn sql_get_schema<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Docum
     let params = enabled(ctx, SQL_GET_SCHEMA)?;
     let entry = named_collection(ctx, SQL_GET_SCHEMA, ActionType::Find)?;
     let found = ctx.backend.sql_schema(entry.id);
-    let kept = found.clone().filter(|e| e.schema.is_some());
+    let kept = found.clone().filter(|e| is_current(Some(e)));
     let schema_entry = match kept {
         Some(kept) => kept,
         None => {
-            let validated = teseladb_sql::catalog::validator_schema(&entry.options)
-                .map_err(|e| bad(&e))?
-                .is_some();
+            // A validator's schema takes `_id` and the fields it does not type from a sample too (F015).
             let concern = args::read_concern(ctx.cmd, SQL_GET_SCHEMA)?;
             let n = usize::try_from(params.schema_sample_size).unwrap_or(usize::MAX);
-            let sample = if validated { Vec::new() } else { sample_of(ctx, &entry, n, concern)? };
+            let sample = sample_of(ctx, &entry, n, concern)?;
             record_schema(ctx, &entry, found, &sample)?.ok_or_else(|| {
                 CommandError::new(INTERNAL_ERROR, "the collection has no schema record")
             })?
@@ -252,7 +250,11 @@ pub fn sql_get_schema<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Docum
     let schema = schema_of(&record, schema_entry.version).map_err(|e| bad(&e))?;
     let description = match schema.source {
         Source::Declared => "declared with sqlSetSchema".to_owned(),
-        Source::Validator => "taken from the $jsonSchema of the collection's validator".to_owned(),
+        Source::Validator => {
+            "taken from the $jsonSchema of the collection's validator, with _id and the \
+                              fields it gives no bsonType sampled from the collection's documents"
+                .to_owned()
+        }
         Source::Sampled => match schema.sampled_at {
             Some(at) => {
                 format!("sampled from the collection's documents at {at} ms since the epoch")

@@ -85,8 +85,8 @@ pub use answer::{
 };
 pub use job::{open_job, run_job};
 pub use tables::{can_list, schema_request};
+pub(crate) use tables::{is_current, record_schema, sample_of};
 use tables::{may_find, table_of_statement, visible_of};
-pub(crate) use tables::{record_schema, sample_of};
 
 /// The command.
 pub const SQL: &str = "sql";
@@ -537,11 +537,9 @@ pub fn sql<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comman
         .filter_map(|t| {
             let entry = t.schema.as_ref()?;
             let record = entry.schema.as_ref()?;
-            matches!(record.source, SqlSchemaSource::Sampled).then_some((
-                t.collection,
-                entry.version,
-                record.sampled_at,
-            ))
+            // A validator's schema takes `_id` and the fields it does not type from a sample (F015).
+            matches!(record.source, SqlSchemaSource::Sampled | SqlSchemaSource::Validator)
+                .then_some((t.collection, entry.version, record.sampled_at))
         })
         .collect();
     let opened = match ctx.backend.sql_open(job) {
@@ -603,15 +601,8 @@ fn resample<B: Backend + ?Sized>(
             continue;
         }
         let Some((_, entry)) = collections.iter().find(|(_, e)| e.id == id) else { continue };
-        let documents = sample_of(ctx, entry, n, concern)?
-            .into_iter()
-            .map(Document::from_stored)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| {
-                CommandError::new(BAD_VALUE, format!("a stored document is not BSON: {e:?}"))
-            })?;
-        let schema =
-            teseladb_sql::schema::SqlSchema { sampled_at: Some(now), ..sample_schema(&documents) };
+        let sample = sample_of(ctx, entry, n, concern)?;
+        let schema = tables::computed_schema(entry, &sample, now)?;
         let record = teseladb_sql::catalog::record_of(&schema)
             .map_err(|e| CommandError::new(BAD_VALUE, e.to_string()))?;
         ctx.backend.propose_sql_schema(id, version, Some(record), schema_request(id, version))?;
