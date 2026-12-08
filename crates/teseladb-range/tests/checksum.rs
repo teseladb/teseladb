@@ -298,13 +298,13 @@ fn a_range_removed_from_its_host_answers_its_clients_and_drops_its_own_work() {
     assert!(!node.host.remove_range(G), "already gone");
     // Only the clients hear of it. The read asks another replica; the write was proposed and
     // may still be applied (a merge removes the right range while a write waits for its
-    // copies), so its client does not learn that it failed.
+    // copies), so its client does not learn that it failed. The range moved or merged, the node
+    // did not stop: the write is in doubt as after a change of leader (F025), never `Unavailable`,
+    // which tells a client that the node is shutting down.
     let mut replies = node.host.take_replies();
     replies.sort_by_key(|(id, _)| *id);
-    let mut want = vec![
-        (w, Err(RangeError::Unavailable)),
-        (r, Err(RangeError::NotLeader { hint: NodeId(0) })),
-    ];
+    let mut want =
+        vec![(w, Err(RangeError::EntryLost)), (r, Err(RangeError::NotLeader { hint: NodeId(0) }))];
     want.sort_by_key(|(id, _)| *id);
     assert_eq!(replies, want);
     assert!(node.host.take_checksum_reports().is_empty() && node.host.take_rebuilds().is_empty());

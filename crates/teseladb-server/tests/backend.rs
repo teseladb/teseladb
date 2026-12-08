@@ -208,6 +208,14 @@ fn writes_retry_what_was_not_proposed() {
         let mut b = backend(vec![Err(unknown), written(&[7])], vec![]);
         assert_eq!(b.write(backfill()), Ok(vec![7]));
     }
+    // A write in doubt after a change of leader (F025): a backfill and a retryable write go
+    // again; any other write answers 11602, never 11600, since no node is shutting down.
+    let mut b = backend(vec![Err(RangeError::EntryLost), written(&[6])], vec![]);
+    assert_eq!(b.write(backfill()), Ok(vec![6]));
+    let mut b = backend(vec![Err(RangeError::EntryLost), written(&[5])], vec![]);
+    assert_eq!(b.write(op(true)), Ok(vec![5]));
+    let mut b = backend(vec![Err(RangeError::EntryLost), written(&[4])], vec![]);
+    assert_eq!(b.write(op(false)).unwrap_err().code.code, 11602);
     let mut b = backend(vec![Err(RangeError::Mutation(MutationError("66\u{0}no".into())))], vec![]);
     assert_eq!(b.write(op(false)).unwrap_err().code.code, 66);
     let mut b = backend(vec![Ok(DataReply::Remote(RemoteReply::Rows(vec![])))], vec![]);
@@ -217,6 +225,31 @@ fn writes_retry_what_was_not_proposed() {
     // No answer at all within the deadline.
     let mut b = backend(vec![], vec![]);
     assert_eq!(b.write(op(true)).unwrap_err().code.code, 89);
+}
+
+/// F025: the parts of an index build's step go to their ranges at once; one whose outcome is
+/// unknown (a leader that handed its leadership over, a range that moved, a forward that did not
+/// answer in time) goes again, as a single backfill write does, instead of failing the build
+/// with 89 or 11600.
+#[test]
+fn the_parts_of_a_backfill_in_doubt_go_again() {
+    let part = |key: u8| {
+        let rules = teseladb_wire::commands::mutation::Rules::default();
+        let mutation = teseladb_wire::commands::mutation::DocMutation::Backfill { rules };
+        let bound = teseladb_wire::commands::mutation::Bound { mutation, keys: vec![vec![key]] };
+        WriteOp { keys: vec![vec![key]], mutation: bound.encode().unwrap(), ..op(false) }
+    };
+    for unknown in [RangeError::Timeout, RangeError::Unavailable, RangeError::EntryLost] {
+        let mut b = backend(vec![Err(unknown.clone()), written(&[2]), written(&[1])], vec![]);
+        let all = b.write_all(vec![part(1), part(2)]);
+        assert_eq!(all, vec![Ok(vec![1]), Ok(vec![2])], "{unknown:?}");
+    }
+    // A plain write's part in doubt is not sent again.
+    let plain = |key: u8| WriteOp { keys: vec![vec![key]], ..op(false) };
+    let mut b = backend(vec![Err(RangeError::EntryLost), written(&[2]), written(&[1])], vec![]);
+    let all = b.write_all(vec![plain(1), plain(2)]);
+    assert_eq!(all[0].as_ref().unwrap_err().code.code, 11602);
+    assert_eq!(all[1], Ok(vec![2]));
 }
 
 #[test]
