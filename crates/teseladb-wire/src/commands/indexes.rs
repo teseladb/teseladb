@@ -15,8 +15,9 @@ use super::names::{self, full};
 use super::{Backend, Ctx, display, index_spec};
 use crate::error::{
     BAD_VALUE, CANNOT_CREATE_INDEX, CLUSTERED_INDEX_DROP, CommandError, FAILED_TO_PARSE,
-    HASHED_FIELDS, HASHED_UNIQUE, INTERNAL_ERROR, INVALID_INDEX_SPECIFICATION_OPTION,
-    INVALID_NAMESPACE, INVALID_OPTIONS, OPERATION_FAILED, TYPE_MISMATCH,
+    HASHED_FIELDS, HASHED_UNIQUE, INDEX_ALREADY_EXISTS, INDEX_BUILD_ABORTED, INDEX_NOT_FOUND,
+    INTERNAL_ERROR, INVALID_INDEX_SPECIFICATION_OPTION, INVALID_NAMESPACE, INVALID_OPTIONS,
+    MAX_TIME_MS_EXPIRED, OPERATION_FAILED, TYPE_MISMATCH,
 };
 use teseladb_collation::{ParsedCollation, parse_collation};
 use teseladb_index::build::CommitQuorum;
@@ -85,6 +86,10 @@ pub const INDEX_OPTIONS_CONFLICT: crate::error::Code =
 /// The reference server's code of an index with the same name and another key or options.
 pub const INDEX_KEY_SPECS_CONFLICT: crate::error::Code =
     crate::error::Code { code: 86, name: "IndexKeySpecsConflict" };
+/// The message of Group 0's refusal of an index whose name another request created first: a
+/// backend answers it with `IndexAlreadyExists`, and `createIndexes` and `createSearchIndexes` look
+/// at the indexes again (F020).
+pub const INDEX_EXISTS_MESSAGE: &str = "an index with this name exists";
 
 /// The collection a command names first.
 fn named<B: Backend + ?Sized>(ctx: &Ctx<'_, B>) -> Result<Namespace, CommandError> {
@@ -546,10 +551,6 @@ fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Command
             return Err(CommandError::new(HASHED_UNIQUE, format!("{msg}{detail}")));
         }
     }
-    let all = existing(ctx.backend, &coll)?;
-    let before = usize::try_from(count(ctx.backend, &coll)?).unwrap_or(0);
-    let mut new = Vec::new();
-    // The specifications before this one in the command, as the build compares them.
     let mut asked: Vec<Existing> = Vec::new();
     for (spec, version) in specs.iter().zip(&versions) {
         let cause = match compare(spec, *version, &asked, &as_given(spec, *version)) {
@@ -562,25 +563,112 @@ fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Command
             return Err(CommandError::new(e.code, msg));
         }
         asked.push(Existing { spec: stored(spec, *version)?, entry: None });
+    }
+    let wanted = Wanted { specs: &specs, versions: &versions, asked_count, created, quorum };
+    // Another request may create the same indexes meanwhile: Group 0 refuses the second creation
+    // of a name, and the command looks again at what it finds (F020).
+    loop {
+        if let Some(reply) = create_pass(ctx, &ns, &coll, &wanted)? {
+            return Ok(reply);
+        }
+        pause_or_expire(ctx.backend)?;
+    }
+}
+
+/// What `createIndexes` asks for, checked: the specifications with their versions, how many the
+/// command gave, and what its reply shows.
+struct Wanted<'a> {
+    specs: &'a [Document],
+    versions: &'a [i32],
+    asked_count: usize,
+    created: bool,
+    quorum: index_build::Quorum,
+}
+
+/// One look of `createIndexes` at the indexes of `coll`: it builds those that are not there and
+/// waits for those another request is building. `None` when another request created one of them
+/// first, or its build of one ended without the index: the command looks again.
+fn create_pass<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    ns: &Namespace,
+    coll: &CollectionEntry,
+    wanted: &Wanted<'_>,
+) -> Result<Option<Document>, CommandError> {
+    let all = existing(ctx.backend, coll)?;
+    let before = usize::try_from(count(ctx.backend, coll)?).unwrap_or(0);
+    let mut new = Vec::new();
+    // The indexes already there, which may still be building for another request.
+    let mut there = Vec::new();
+    for (spec, version) in wanted.specs.iter().zip(wanted.versions) {
         if compare(spec, *version, &all, &requested(spec, *version))? {
             new.push((spec.clone(), *version));
+            continue;
+        }
+        // An identical index is one of the same name (`_id_` has no entry and is always ready).
+        let name = stored(spec, *version)?.get(NAME).cloned();
+        let same = all.iter().find(|e| e.spec.get(NAME) == name.as_ref());
+        if let Some(entry) = same.and_then(|e| e.entry.as_ref()) {
+            there.push(entry.name.clone());
         }
     }
-    let mut reply = Document::new().with("numIndexesBefore", before as i32);
-    if new.is_empty() {
-        reply.push("numIndexesAfter", before as i32);
-        reply.push("commitQuorum", quorum.shown);
-        reply.push("note", "all indexes already exist");
-        return Ok(with_raw_first(ctx.backend, reply.with("ok", 1.0)));
+    if !new.is_empty() {
+        match build(ctx, ns, coll, &new, wanted.quorum.asked) {
+            Err(e) if e.code == INDEX_ALREADY_EXISTS => return Ok(None),
+            other => other?,
+        }
     }
-    build(ctx, &ns, &coll, &new, quorum.asked)?;
+    if !ready(ctx.backend, coll, &there)? {
+        return Ok(None);
+    }
+    let mut reply = Document::new().with("numIndexesBefore", before as i32);
     reply.push("numIndexesAfter", (before + new.len()) as i32);
-    reply.push("createdCollectionAutomatically", created);
-    reply.push("commitQuorum", quorum.shown);
-    if new.len() < asked_count {
+    if new.is_empty() {
+        reply.push("commitQuorum", wanted.quorum.shown.clone());
+        reply.push("note", "all indexes already exist");
+        return Ok(Some(with_raw_first(ctx.backend, reply.with("ok", 1.0))));
+    }
+    reply.push("createdCollectionAutomatically", wanted.created);
+    reply.push("commitQuorum", wanted.quorum.shown.clone());
+    if new.len() < wanted.asked_count {
         reply.push("note", "index already exists");
     }
-    Ok(with_raw_first(ctx.backend, reply.with("ok", 1.0)))
+    Ok(Some(with_raw_first(ctx.backend, reply.with("ok", 1.0))))
+}
+
+/// Waits until every index of `coll` named in `names` is ready, as the reference server waits
+/// for a build in progress of the index a `createIndexes` asks for. `false` when one of them
+/// is gone meanwhile (its build failed or a drop removed it).
+fn ready<B: Backend + ?Sized>(
+    backend: &mut B,
+    coll: &CollectionEntry,
+    names: &[String],
+) -> Result<bool, CommandError> {
+    if names.is_empty() {
+        return Ok(true);
+    }
+    loop {
+        let indexes = backend.indexes(coll.id)?;
+        let mut all_ready = true;
+        for name in names {
+            match indexes.iter().find(|e| &e.name == name) {
+                None => return Ok(false),
+                Some(e) => all_ready &= e.state == IndexState::Ready,
+            }
+        }
+        if all_ready {
+            return Ok(true);
+        }
+        pause_or_expire(backend)?;
+    }
+}
+
+/// A pause of a command that waits for another request's index DDL; `MaxTimeMSExpired` once
+/// its time is over.
+fn pause_or_expire<B: Backend + ?Sized>(backend: &mut B) -> Result<(), CommandError> {
+    match backend.pause() {
+        true => Ok(()),
+        false => Err(CommandError::new(MAX_TIME_MS_EXPIRED, crate::ops::TIME_LIMIT_MESSAGE)),
+    }
 }
 
 /// Whether `spec` asks for the clustered index of `_id`: on a clustered collection it is there
@@ -684,12 +772,33 @@ fn build<B: Backend + ?Sized>(
         }
         Ok(())
     })();
-    if r.is_err() {
-        for e in &made {
-            drop_one(backend, ns, coll, e)?;
-        }
+    let Err(e) = r else { return Ok(()) };
+    for made in &made {
+        discard(backend, ns, coll, made)?;
     }
-    r
+    // Group 0 no longer knows an index of the build: another request's `dropIndexes` removed
+    // it meanwhile and stopped the build.
+    if e.code == INDEX_NOT_FOUND {
+        let (msg, _) =
+            build_failed(backend, ns, coll, "index build aborted: the index was dropped");
+        return Err(CommandError::new(INDEX_BUILD_ABORTED, msg));
+    }
+    Err(e)
+}
+
+/// Removes index `e`, as [`drop_one`] does; when another request removed it from Group 0
+/// already, its entries are erased all the same (a build may write some after that request
+/// erased its own).
+fn discard<B: Backend + ?Sized>(
+    backend: &mut B,
+    ns: &Namespace,
+    coll: &CollectionEntry,
+    e: &IndexEntry,
+) -> Result<(), CommandError> {
+    match drop_one(backend, ns, coll, e) {
+        Err(gone) if gone.code == INDEX_NOT_FOUND => erase_entries(backend, ns, coll, e),
+        other => other,
+    }
 }
 
 /// The rules of the writes of an index build or drop: the collection and `indexes`.
@@ -748,6 +857,17 @@ pub(super) fn drop_one<B: Backend + ?Sized>(
     e: &IndexEntry,
 ) -> Result<(), CommandError> {
     backend.index_write(IndexCommand::SetState { id: e.id, state: IndexState::Dropping })?;
+    erase_entries(backend, ns, coll, e)?;
+    backend.index_write(IndexCommand::Drop { id: e.id })
+}
+
+/// Erases the entries of index `e` and the guards of `prepareUnique` (009 FR-004).
+fn erase_entries<B: Backend + ?Sized>(
+    backend: &mut B,
+    ns: &Namespace,
+    coll: &CollectionEntry,
+    e: &IndexEntry,
+) -> Result<(), CommandError> {
     let rules =
         Rules { ns: full(ns), collection: coll.id, tenant: coll.tenant, ..Rules::default() };
     let mut w = Writer::internal();
@@ -772,7 +892,7 @@ pub(super) fn drop_one<B: Backend + ?Sized>(
             w.write(backend, &Bound { mutation, keys }, 0)?;
         }
     }
-    backend.index_write(IndexCommand::Drop { id: e.id })
+    Ok(())
 }
 
 /// `dropIndexes`: by name, by key, a list of names or `"*"`; a name that is not there is not an
@@ -825,8 +945,9 @@ fn drop<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, CommandEr
     if targets.iter().any(|e| e.entry.is_none()) {
         return Err(refuse_id());
     }
+    // An index another request removed meanwhile (a failed build, another drop) is dropped.
     for e in targets.into_iter().filter_map(|e| e.entry.clone()) {
-        drop_one(ctx.backend, &ns, &coll, &e)?;
+        discard(ctx.backend, &ns, &coll, &e)?;
     }
     let mut reply = Document::new().with("nIndexesWas", was);
     if matches!(&which, Value::String(s) if s == ALL) {

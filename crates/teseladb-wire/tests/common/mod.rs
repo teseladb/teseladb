@@ -391,6 +391,11 @@ pub struct Mem {
     pub on_changes: Option<NodeHook>,
     /// Runs after each catalog write with its command (another client's DDL right after it).
     pub after_catalog_write: Option<CatalogHook>,
+    /// Runs before each change of the indexes with its command (another client's index DDL that
+    /// reaches Group 0 just before it).
+    pub before_index_write: Option<IndexHook>,
+    /// Runs at each pause of a waiting command (another client's work that goes on meanwhile).
+    pub on_pause: Option<NodeHook>,
     /// The objects of the archive store: each file's `(key, stored document)` rows (025 T157).
     pub archive_files: BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>,
     /// The archive store does not answer.
@@ -630,6 +635,8 @@ impl Mem {
 pub type NodeHook = Box<dyn FnMut(&mut Mem)>;
 /// A change of the node by another client after a catalog write.
 pub type CatalogHook = Box<dyn FnMut(&mut Mem, &CatalogCommand)>;
+/// What runs before a change of the indexes, with its command.
+pub type IndexHook = Box<dyn FnMut(&mut Mem, &IndexCommand)>;
 
 /// A change of the data before a read of `[start, …)`.
 pub type ScanHook = Box<dyn FnMut(&[u8], &mut BTreeMap<Vec<u8>, Vec<u8>>)>;
@@ -1106,6 +1113,10 @@ impl Backend for Mem {
     }
 
     fn pause(&mut self) -> bool {
+        if let Some(mut hook) = self.on_pause.take() {
+            hook(self);
+            self.on_pause = Some(hook);
+        }
         if self.lease_back_on_pause {
             self.lease_lost = false;
         }
@@ -1879,11 +1890,23 @@ impl Backend for Mem {
     }
 
     fn index_write(&mut self, cmd: IndexCommand) -> Result<(), CommandError> {
+        if let Some(mut hook) = self.before_index_write.take() {
+            hook(self, &cmd);
+            self.before_index_write = Some(hook);
+        }
         self.index_log.push(cmd.clone());
         let changes = teseladb_meta::ddl_log::index_changes(&self.catalog, &self.indexes, &cmd);
         let live: Vec<u32> = self.catalog.collections.values().map(|c| c.id).collect();
         self.indexes.apply(&cmd, |c| live.contains(&c)).map(drop).map_err(|e| match e {
             CatalogError::NamespaceNotFound => CommandError::new(NAMESPACE_NOT_FOUND, "not found"),
+            // As a node's Group 0 refuses an index whose name another request created first.
+            CatalogError::IndexExists => CommandError::new(
+                teseladb_wire::error::INDEX_ALREADY_EXISTS,
+                teseladb_wire::commands::indexes::INDEX_EXISTS_MESSAGE,
+            ),
+            CatalogError::IndexNotFound => {
+                CommandError::new(teseladb_wire::error::INDEX_NOT_FOUND, "index not found")
+            }
             other => CommandError::new(INTERNAL_ERROR, format!("{other:?}")),
         })?;
         self.ddl.record_applied(self.mark(), changes, None);
