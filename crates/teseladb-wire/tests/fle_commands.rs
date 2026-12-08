@@ -250,6 +250,18 @@ fn queries_and_deletes_find_the_documents_of_an_encrypted_value() {
         (code(&r), errmsg(&r)),
         (40415, "BSON field 'distinct.encryptionInformation' is an unknown field.")
     );
+    // The argument check refuses it before the encryption step reads the filter: a malformed find
+    // payload gets the same refusal.
+    let malformed = Document::new()
+        .with("ssn", encrypted(BlobSubtype::Fle2FindEquality, &Document::new().with("x", 1)));
+    let distinct = with_information(
+        Document::new().with("distinct", "c").with("key", "_id").with("query", malformed),
+    );
+    let r = run(&mut m, DB, distinct);
+    assert_eq!(
+        (code(&r), errmsg(&r)),
+        (40415, "BSON field 'distinct.encryptionInformation' is an unknown field.")
+    );
     let pipeline = vec![
         Value::Document(Document::new().with("$match", filter.clone())),
         Value::Document(Document::new().with("$count", "n")),
