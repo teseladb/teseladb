@@ -269,7 +269,7 @@ impl FailPoint {
             return None;
         }
         let Some(Value::Array(names)) = self.data.get("failCommands") else { return None };
-        if !names.iter().any(|v| matches!(v, Value::String(n) if n == name)) {
+        if !names.iter().any(|v| matches!(v, Value::String(n) if same_command(n, name))) {
             return None;
         }
         if let Some(Value::String(want)) = self.data.get("appName")
@@ -313,6 +313,14 @@ impl FailPoint {
         self.entered = self.entered.saturating_add(1);
         Some(fault)
     }
+}
+
+/// Whether `listed`, a name of `failCommands`, is one of the names of command `name`: the reference
+/// router 9.0.4 matches every alias of a command, so `ismaster`, `isMaster` and `hello` name one
+/// command, and so do `findandmodify` and `findAndModify`.
+fn same_command(listed: &str, name: &str) -> bool {
+    let (listed, name) = (crate::concerns::canonical(listed), crate::concerns::canonical(name));
+    listed == name || (crate::hello::is_hello(listed) && crate::hello::is_hello(name))
 }
 
 /// `configureFailPoint` of [`HOLD_SEARCH_INDEXER`]: `off` lets the indexer go, any other mode holds it back.
