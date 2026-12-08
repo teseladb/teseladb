@@ -844,3 +844,34 @@ fn an_aborted_resolution_retracts_an_intent_a_later_write_buried() {
     intents_mark(n.txn(aborted(&[entry])));
     assert_eq!(versions_of(&n, entry), vec![(later, teseladb_lsm::Kind::Delete)]);
 }
+
+/// A read at a mark between a buried intent and the write above it meets the intent and names its owner; the reader's
+/// resolution of that key alone (the coordinator's `ResolveOther`) resolves it under the newer version, and the read
+/// gives the committed version. Before, that resolution left the intent, and the reader met it again until its time
+/// ran out.
+#[test]
+fn a_reader_below_a_later_write_resolves_the_buried_intent_it_meets() {
+    let mut n = Node::new();
+    let entry: &[u8] = b"\x02e";
+    let first = n.write(A, b"v1");
+    let writes = [(A, put(b"t1")), (entry, put(b"e1"))];
+    let at = intents_mark(n.txn(intents(T1, first, &writes)));
+    intents_mark(n.txn(committed(T1, at, &[A])));
+    let (now, wall) = (n.now, n.wall());
+    let m = Box::new(SetWithEntry { doc: A.to_vec(), entry: entry.to_vec() });
+    let w = WriteReq { g: G, keys: vec![A.to_vec()], m, dedup: None, wc: MAJORITY };
+    let id = n.host.mutate(&mut n.core, w, now, wall);
+    assert!(matches!(n.answer(id), Ok(Reply::Mutated { .. })));
+    let read_at = |n: &mut Node| {
+        let (now, wall) = (n.now, n.wall());
+        let id = n.host.get_at(&mut n.core, G, entry, at, now, wall);
+        n.answer(id)
+    };
+    let owner = IntentOwner { txn: T1, record_key: record_key(T1), key: entry.to_vec(), ts: at };
+    assert_eq!(read_at(&mut n), Err(RangeError::ReadIntent { owner, at }));
+    intents_mark(n.txn(committed(T1, at, &[entry])));
+    match read_at(&mut n) {
+        Ok(Reply::Value { value, .. }) => assert_eq!(value.map(|(_, v)| v), Some(b"e1".to_vec())),
+        other => panic!("not a value: {other:?}"),
+    }
+}
