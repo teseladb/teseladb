@@ -45,6 +45,10 @@ fn main() {
                 "a_restart_in_the_middle_of_a_build_resumes_it",
                 a_restart_in_the_middle_of_a_build_resumes_it,
             ),
+            (
+                "commands_on_the_build_s_core_answer_while_it_builds",
+                commands_on_the_build_s_core_answer_while_it_builds,
+            ),
         ],
         &[("one", node)],
     );
@@ -201,5 +205,143 @@ fn a_restart_in_the_middle_of_a_build_resumes_it() {
     let embedded = passages_embedded(&n, "big");
     assert!(embedded < MANY as u64, "the build went on from its file: {embedded} of {MANY}");
     assert_eq!(found(&mut c, "big", "gato").len(), 10);
+    assert!(n.stop().success());
+}
+
+/// Fewest commands of each kind the build has to answer before it ends: enough for a 99th percentile.
+#[cfg(target_os = "linux")]
+const FEWEST: usize = 200;
+/// Commands of each kind timed before the build, for the message of a failure.
+#[cfg(target_os = "linux")]
+const BEFORE: usize = 50;
+/// How much longer the last third of a build's documents may take than the first: a window costs what its own
+/// documents cost, whatever the build applied before it (026 FR-028).
+#[cfg(target_os = "linux")]
+const PACE: u32 = 2;
+/// The longest the 99th percentile of a command's answer may take while a build runs on its core. A step of the
+/// build holds the core no longer than the engine's task quota, 0.5 ms (026 FR-028, 023 FR-044), and the build runs
+/// in the background's share: a command shares the core with it and waits for none of its windows, which take one
+/// to three seconds in the test build on a shared host (before: p99 203 ms, the longest 12 s; after: 106 ms, 221 ms).
+#[cfg(target_os = "linux")]
+const ANSWER_P99: Duration = Duration::from_millis(150);
+/// The longest any command may take while a build runs on its core: below a window of the build, so that no command
+/// waits for one.
+#[cfg(target_os = "linux")]
+const ANSWER_LONGEST: Duration = Duration::from_millis(500);
+
+/// The 99th percentile of `times`.
+#[cfg(target_os = "linux")]
+fn p99(times: &mut [Duration]) -> Duration {
+    times.sort_unstable();
+    times[(times.len() * 99).div_ceil(100).saturating_sub(1)]
+}
+
+/// `$listSearchIndexes` of index `name` of `db.c`, as an aggregation.
+#[cfg(target_os = "linux")]
+fn list_stage(name: &str) -> Document {
+    let stage = Document::new().with("$listSearchIndexes", Document::new().with("name", name));
+    Document::new()
+        .with("aggregate", "c")
+        .with("pipeline", Value::Array(vec![Value::Document(stage)]))
+        .with("cursor", Document::new())
+}
+
+/// Runs `cmd` on `c`: its answer and how long it took.
+#[cfg(target_os = "linux")]
+fn timed(c: &mut Client, cmd: Document) -> (Document, Duration) {
+    let at = std::time::Instant::now();
+    let r = c.run("db", cmd);
+    (r, at.elapsed())
+}
+
+/// A `find` of the document whose `_id` is `id`, which has to be there.
+#[cfg(target_os = "linux")]
+fn find_one(c: &mut Client, id: i32) -> Duration {
+    let (r, took) =
+        timed(c, Document::new().with("find", "c").with("filter", Document::new().with("_id", id)));
+    assert_eq!(batch(&r, "firstBatch").len(), 1, "{r:?}");
+    took
+}
+
+/// 026 FR-028: while an `autoEmbed` index is built on the node's only core, `$listSearchIndexes` and a `find` answer
+/// within a few of the build's steps, each of which holds the core no longer than the engine's task quota: no command
+/// waits for a window of the build (its read of the collection, its file). And a window costs what its documents cost:
+/// the last third of the documents takes at most [`PACE`] times what the first third took, so the build does no work
+/// that grows with what it already built (lane e026-jl: windows went from 0.9 s to 12.7 s, the file's graph linked
+/// again at each write of the file).
+#[cfg(target_os = "linux")]
+fn commands_on_the_build_s_core_answer_while_it_builds() {
+    use std::time::Instant;
+    let d = common::DataDir::new("embed-answer");
+    let n = start_self("one", &[], Some(&d.0), &[]);
+    assert!(n.wait_ready(common::READY));
+    let mut c = Client::new(&n);
+    load(&mut c, &static_file());
+    let text = "gato perro ".repeat(REPEATS);
+    for chunk in (1..=MANY).collect::<Vec<_>>().chunks(1_000) {
+        let docs = chunk.iter().map(|&i| Document::new().with("_id", i).with("t", text.as_str()));
+        insert(&mut c, docs.collect());
+    }
+    let (mut quiet_lists, mut quiet_finds) = (Vec::new(), Vec::new());
+    for i in 1..=BEFORE {
+        quiet_lists.push(timed(&mut c, list_stage("big")).1);
+        quiet_finds.push(find_one(&mut c, i32::try_from(i).unwrap()));
+    }
+    let quiet = (p99(&mut quiet_lists), p99(&mut quiet_finds));
+    create(&mut c, "big", 4);
+    let (mut listings, mut finds) = (Vec::new(), Vec::new());
+    // When the build had applied some documents, a third of them, two thirds, and when it was READY, with the
+    // documents it had applied then.
+    let third = i64::from(MANY) / 3;
+    let mut marks: [Option<(Instant, i64)>; 4] = [None; 4];
+    let mut i = 0;
+    let end = Instant::now() + 4 * common::READY;
+    loop {
+        assert!(Instant::now() < end, "the build did not end: {marks:?}");
+        let (r, took) = timed(&mut c, list_stage("big"));
+        let Some(Value::Document(l)) = batch(&r, "firstBatch").into_iter().next() else {
+            panic!("{r:?}")
+        };
+        let now = Instant::now();
+        if status(&l) == "READY" {
+            marks[3] = Some((now, i64::from(MANY)));
+            break;
+        }
+        // A document of these has one passage: the passages the node embedded for the index are the documents the
+        // build applied (`lagDocuments` counts those of the builder's pass, which starts again every few seconds).
+        let applied = i64::try_from(passages_embedded(&n, "big")).expect("a count");
+        for (k, at) in [0, third, 2 * third].into_iter().enumerate() {
+            if status(&l) == "BUILDING" && applied > at && marks[k].is_none() {
+                marks[k] = Some((now, applied));
+            }
+        }
+        i = i % MANY + 1;
+        let found = find_one(&mut c, i);
+        if marks[0].is_some() {
+            listings.push(took);
+            finds.push(found);
+        }
+    }
+    let seen = (listings.len(), finds.len());
+    assert!(seen.0 >= FEWEST, "answered during the build: {seen:?}");
+    let (listing_p99, find_p99) = (p99(&mut listings), p99(&mut finds));
+    let longest = (listings.last().copied(), finds.last().copied());
+    let shown = format!(
+        "during the build: p99 of $listSearchIndexes {listing_p99:?}, of find {find_p99:?} over {seen:?}, longest \
+         {longest:?}; p99 before the build {quiet:?}"
+    );
+    assert!(listing_p99 <= ANSWER_P99 && find_p99 <= ANSWER_P99, "{shown}");
+    // The percentile alone hides a stall: a few commands that wait for a window among thousands that do not.
+    assert!(longest.0.max(longest.1).is_some_and(|l| l <= ANSWER_LONGEST), "{shown}");
+    // The time a document took, over the first third and over the last.
+    let [Some(start), Some(one), Some(two), Some(ready)] = marks else { panic!("{marks:?}") };
+    let per = |(t0, a0): (Instant, i64), (t1, a1): (Instant, i64)| {
+        (t1 - t0) / u32::try_from(a1 - a0).expect("documents applied between two marks")
+    };
+    let (first, last) = (per(start, one), per(two, ready));
+    assert!(
+        last <= PACE * first,
+        "a document of the first third of the build took {first:?}, of the last {last:?}: {marks:?}"
+    );
     assert!(n.stop().success());
 }
