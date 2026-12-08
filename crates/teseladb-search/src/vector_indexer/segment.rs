@@ -17,7 +17,7 @@ use crate::index::{DumpError, mark_name};
 use crate::query::search::value_at;
 use crate::segment::data::{DocEntry, Passage, SegmentData, VectorData};
 use crate::segment::file::{self, Segment as File};
-use crate::segment::hnsw::GraphParams;
+use crate::segment::hnsw::{GraphParams, Hnsw};
 use crate::segment::passages::{is_held, rows_of, write_held};
 
 /// A segment is built again whole once more than one node in this many is a tombstone: each
@@ -240,6 +240,7 @@ impl Segment {
         }
         data.docs = self.docs.keys().map(|key| DocEntry { key: key.clone(), ts: mark }).collect();
         write_held(self.docs.values().map(|d| d.held), &mut data);
+        let mut held = BTreeMap::new();
         for (i, f) in fields.iter().enumerate().filter(|(_, f)| f.auto.is_some()) {
             let mut rows = Vec::new();
             let mut values = Vec::new();
@@ -253,6 +254,9 @@ impl Segment {
             if rows.is_empty() {
                 continue;
             }
+            if let Some(g) = self.graph_in_file_order(i) {
+                held.insert(f.path.clone(), g);
+            }
             let (dims, similarity, quantization) = (f.dims, f.similarity, f.quantization);
             if f.params != GraphParams::default() {
                 data.graphs.insert(f.path.clone(), f.params);
@@ -261,7 +265,24 @@ impl Segment {
                 .insert(f.path.clone(), VectorData { dims, similarity, quantization, values });
             data.passages.insert(f.path.clone(), rows);
         }
-        file::build(&data)
+        file::build_with_graphs(&data, &held)
+    }
+
+    /// The graph of field `i` with its nodes numbered as the file's passages, documents in key order and each one's
+    /// passages in their order (026 FR-028, FR-035): the dump writes it instead of linking every passage again. `None`
+    /// when the graph holds nodes the file does not (tombstones, passages without a vector) or lacks some (documents
+    /// taken from another segment and not linked yet): the file's graph is then linked again.
+    fn graph_in_file_order(&self, i: usize) -> Option<Hnsw> {
+        if self.dead > 0 || self.stale || !self.carried.is_empty() {
+            return None;
+        }
+        let g = self.graphs.get(i)?;
+        let mut order = Vec::with_capacity(g.owners.len());
+        for stored in self.docs.values() {
+            let &(first, count) = stored.spans.get(i)?;
+            order.extend(first..first + count);
+        }
+        g.hnsw.renumbered(&order)
     }
 
     /// The segment of range `[start, end)` that file `bytes` written by [`Segment::dump`] holds,

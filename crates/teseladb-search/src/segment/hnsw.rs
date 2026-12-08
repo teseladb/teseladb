@@ -629,6 +629,44 @@ impl Hnsw {
         walk::rank(self, query, (entry, self.top(), ef), &keep, (rerank.rescore, walk))
     }
 
+    /// The same graph with its nodes numbered as `order` says (`order[new]` is a node's number now), which names
+    /// every node once: a segment file keeps the graph of a segment whose passages were linked in another order than
+    /// the file's, without linking them again (026 FR-028, FR-035). `None` when `order` is not such a list.
+    pub fn renumbered(&self, order: &[u32]) -> Option<Hnsw> {
+        let n = self.vectors.len();
+        if order.len() != n {
+            return None;
+        }
+        let mut new_of = vec![u32::MAX; n];
+        for (new, &old) in order.iter().enumerate() {
+            let slot = new_of.get_mut(old as usize)?;
+            if *slot != u32::MAX {
+                return None;
+            }
+            *slot = u32::try_from(new).ok()?;
+        }
+        let moved = |old: &u32| new_of[*old as usize];
+        let links = order
+            .iter()
+            .map(|&old| {
+                let levels = self.links.get(old as usize).map_or(&[][..], Vec::as_slice);
+                levels.iter().map(|l| l.iter().map(moved).collect()).collect()
+            })
+            .collect();
+        Some(Hnsw {
+            dims: self.dims,
+            m: self.m,
+            ef_construction: self.ef_construction,
+            flat: self.flat,
+            space: self.space.clone(),
+            vectors: order.iter().map(|&old| self.vectors[old as usize].clone()).collect(),
+            views: order.iter().map(|&old| self.views[old as usize].clone()).collect(),
+            links,
+            entry: self.entry.map(|e| new_of[e as usize]),
+            insertions: self.insertions,
+        })
+    }
+
     /// The section payload.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();

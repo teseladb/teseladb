@@ -659,6 +659,40 @@ fn dumped_segments_keep_the_embedded_vectors() {
     assert!(VectorIndexer::load(auto_definition(), &files).is_err());
 }
 
+/// 026 FR-028, FR-035: a dump writes the graph each segment holds, its nodes numbered as the file's passages (in key
+/// order), instead of linking every passage again. A build of an index wrote its file as it went and linked the whole
+/// graph each time on its core, which then answered no command for seconds, more with every write (lane e026-jl).
+/// With tombstones the segment's graph has nodes the file does not keep, and the file's graph is linked again.
+#[test]
+fn a_dump_writes_the_graph_its_segment_holds() {
+    use crate::segment::file::Segment as File;
+    let mut ix = VectorIndexer::new(auto_definition());
+    let mut source = FakeSource::new(64);
+    // Linked in the reverse order of their keys: the graph's order is not the file's.
+    for i in (0..60).rev() {
+        ix.apply_with([body(i, format!("texto {i} palabra{}", i % 7))], &mut source);
+    }
+    let mark = teseladb_keys::Hlc { physical: 3, logical: 1 };
+    let file_graph = |ix: &VectorIndexer| {
+        let files = ix.dump(mark);
+        let file = File::open(&files[0].bytes).expect("a segment");
+        file.vectors("body").expect("a graph").encode()
+    };
+    let s = &ix.segments[0];
+    let order: Vec<u32> = (0..60u32).rev().collect();
+    let held = s.graphs[0].hnsw.renumbered(&order).expect("a permutation");
+    assert_eq!(file_graph(&ix), held.encode());
+    // The file loads into the same index.
+    let loaded = VectorIndexer::load(auto_definition(), &ix.dump(mark)).expect("loaded");
+    let q = text_query("texto 33 palabra5");
+    assert_eq!(run(&loaded, &q), run(&ix, &q));
+    // A deletion leaves a tombstone: the file's graph is linked again over the passages it keeps.
+    ix.apply_with([(vec![7], None)], &mut source);
+    let loaded = VectorIndexer::load(auto_definition(), &ix.dump(mark)).expect("loaded");
+    assert_eq!((loaded.len(), loaded.passages_indexed()), (59, 59));
+    assert_eq!(run(&loaded, &q), run(&ix, &q));
+}
+
 /// 026 FR-047 (T091): an index without an automatic embedding field creates no job and takes no
 /// step, and indexes as it did.
 #[test]

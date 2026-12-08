@@ -108,6 +108,42 @@ fn encoding_round_trips_and_rejects_damage() {
     assert!(Hnsw::decode(&bad).is_err());
 }
 
+/// 026 FR-035: a graph numbered again keeps every node with its vector and its links, and a search finds the same
+/// documents under their new numbers; a list that does not name every node once gives none.
+#[test]
+fn a_graph_numbered_again_finds_the_same_documents() {
+    let mut data = vectors(400, 8, 21);
+    data[9] = None;
+    for q in [Quantization::None, Quantization::Scalar, Quantization::Binary, Quantization::Rabitq]
+    {
+        let g = Hnsw::build(8, Similarity::Euclidean, q, DEFAULT_M, data.clone());
+        // Old node `order[new]` becomes `new`: the odd nodes first, then the even ones, backwards.
+        let order: Vec<u32> =
+            (0..400u32).filter(|n| n % 2 == 1).chain((0..400).step_by(2).rev()).collect();
+        let r = g.renumbered(&order).expect("every node once");
+        assert_eq!(r.vectors().len(), 400);
+        for (new, &old) in order.iter().enumerate() {
+            assert_eq!(r.vectors()[new], g.vectors()[old as usize], "{q:?}");
+        }
+        let back = Hnsw::decode(&r.encode()).expect("decodes");
+        assert_eq!(back.encode(), r.encode());
+        for query in vectors(5, 8, 22).iter().flatten() {
+            let found = |h: &Hnsw, rename: &dyn Fn(u32) -> u32| -> Vec<u32> {
+                h.search(query, 80, 10, |_| true).iter().map(|s| rename(s.doc)).collect()
+            };
+            assert_eq!(found(&back, &|d| order[d as usize]), found(&g, &|d| d), "{q:?}");
+        }
+        let short: Vec<u32> = order[1..].to_vec();
+        assert!(g.renumbered(&short).is_none());
+        let mut twice = order.clone();
+        twice[0] = twice[1];
+        assert!(g.renumbered(&twice).is_none());
+        let mut outside = order.clone();
+        outside[0] = 400;
+        assert!(g.renumbered(&outside).is_none());
+    }
+}
+
 /// Pushing the documents one by one builds the graph [`Hnsw::build`] builds, one link each.
 #[test]
 fn pushing_builds_the_same_graph() {

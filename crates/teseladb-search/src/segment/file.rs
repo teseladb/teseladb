@@ -130,7 +130,14 @@ type Section = (u8, String, Vec<u8>);
 
 /// Writes `data` as a segment file.
 pub fn build(data: &SegmentData) -> Vec<u8> {
-    let (header, sections, applied, min, max) = parts(data);
+    build_with_graphs(data, &BTreeMap::new())
+}
+
+/// [`build`] with the graphs `graphs` already holds for some vector fields, by path: each one whose vectors are
+/// those of its field in `data`, node for node, goes to the file as it is, and only the others are linked (026
+/// FR-028, FR-035). Linking a field of many vectors holds its core for seconds.
+pub fn build_with_graphs(data: &SegmentData, graphs: &BTreeMap<String, Hnsw>) -> Vec<u8> {
+    let (header, sections, applied, min, max) = parts(data, graphs);
     assemble(header, &sections, applied, min, max, None)
 }
 
@@ -139,7 +146,7 @@ pub fn build(data: &SegmentData) -> Vec<u8> {
 #[cfg(test)]
 pub(crate) fn build_version_1(data: &SegmentData) -> Vec<u8> {
     assert!(data.passages.is_empty(), "version 1 has no passages");
-    let (mut header, sections, applied, min, max) = parts(data);
+    let (mut header, sections, applied, min, max) = parts(data, &BTreeMap::new());
     let at = MAGIC.len();
     header[at..at + 4].copy_from_slice(&OLDEST_VERSION.to_le_bytes());
     assemble(header, &sections, applied, min, max, None)
@@ -147,7 +154,7 @@ pub(crate) fn build_version_1(data: &SegmentData) -> Vec<u8> {
 
 /// Writes `data` as a segment file sealed with a new data key of `ring` (013 FR-015).
 pub fn build_sealed(data: &SegmentData, ring: &KeyRing) -> Result<Vec<u8>, AtRestError> {
-    let (header, sections, applied, min, max) = parts(data);
+    let (header, sections, applied, min, max) = parts(data, &BTreeMap::new());
     let (key, wrapped) = ring.new_file_key()?;
     Ok(assemble(header, &sections, applied, min, max, Some((&key, wrapped))))
 }
@@ -222,7 +229,10 @@ pub fn open_sealed(bytes: &[u8], ring: Option<&KeyRing>) -> Result<Vec<u8>, Corr
 }
 
 /// The header and the sections of `data`, with the footer's values.
-fn parts(data: &SegmentData) -> (Vec<u8>, Vec<Section>, u64, Hlc, Hlc) {
+fn parts(
+    data: &SegmentData,
+    built: &BTreeMap<String, Hnsw>,
+) -> (Vec<u8>, Vec<Section>, u64, Hlc, Hlc) {
     let n = data.docs.len();
     assert_eq!(data.stored.len(), n, "one stored entry per document");
     let mut out = Vec::new();
@@ -256,8 +266,17 @@ fn parts(data: &SegmentData) -> (Vec<u8>, Vec<Section>, u64, Hlc, Hlc) {
         assert_eq!(v.values.len(), nodes, "one vector entry per document or passage");
         let params = data.graphs.get(name).copied().unwrap_or_default();
         let space = (v.similarity, v.quantization);
-        let graph = Hnsw::build_with(v.dims, space, params, v.values.clone());
-        sections.push((Kind::Hnsw as u8, name.clone(), graph.encode()));
+        let same = |g: &&Hnsw| {
+            g.vectors() == v.values.as_slice()
+                && g.params() == params
+                && (g.dims(), g.similarity(), g.quantization()) == (v.dims, space.0, space.1)
+                && g.candidate_dims().is_none()
+        };
+        let graph = match built.get(name).filter(same) {
+            Some(g) => g.encode(),
+            None => Hnsw::build_with(v.dims, space, params, v.values.clone()).encode(),
+        };
+        sections.push((Kind::Hnsw as u8, name.clone(), graph));
     }
     for (name, rows) in &data.passages {
         assert!(data.vectors.contains_key(name), "passages with their vectors");
