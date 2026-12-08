@@ -764,5 +764,6 @@ mod options;
 pub(crate) mod passages;
 mod rabitq;
 mod recall;
+mod rekey;
 mod stored;
 mod trace;
