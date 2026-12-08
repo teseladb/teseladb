@@ -71,6 +71,7 @@ pub fn split(data: &SegmentData, at: &[u8]) -> (SegmentData, SegmentData) {
 fn part(data: &SegmentData, docs: std::ops::Range<usize>) -> SegmentData {
     let mut out = SegmentData::new(data.range, &data.index, data.analyzer_version);
     out.graphs = data.graphs.clone();
+    out.candidate_dims = data.candidate_dims.clone();
     out.applied_index = data.applied_index;
     let base = docs.start as u32;
     let inside = |doc: u32| docs.contains(&(doc as usize));

@@ -130,13 +130,17 @@ impl Segments {
         }
     }
 
-    fn reshape(&mut self, bounds: &[(Vec<u8>, Vec<u8>)]) -> Result<(), CommandError> {
+    /// Makes the segments follow the ranges `bounds`. A `vectorSearch` index gives the core back to `backend` after
+    /// each node it compacts or links (026 FR-028): a split or a merge of a range of many documents no longer holds
+    /// the core while its segments change.
+    fn reshape<B: Backend + ?Sized>(
+        &mut self,
+        bounds: &[(Vec<u8>, Vec<u8>)],
+        backend: &B,
+    ) -> Result<(), CommandError> {
         match self {
             Segments::Search(ix) => ix.reshape(bounds).map_err(index_error),
-            Segments::Vector(ix) => {
-                ix.reshape(bounds);
-                Ok(())
-            }
+            Segments::Vector(ix) => ix.reshape_stepped(bounds, &mut || backend.interrupted()),
         }
     }
 
@@ -1869,7 +1873,7 @@ fn apply_changes<B: Backend + ?Sized>(
     }
     // Segments that already follow the ranges are not changed, nor copied while a snapshot holds them (F024).
     if !built.indexer.follows(&bounds) {
-        built.indexer_mut().reshape(&bounds)?;
+        built.indexer_mut().reshape(&bounds, &*backend)?;
     }
     let applied = newest.len();
     built.pending += applied;
@@ -2892,7 +2896,8 @@ mod tests {
         let shared = Shared::default();
         let id = [9; 12];
         let mut b = auto_built();
-        b.indexer_mut().reshape(&[(b"a".to_vec(), b"c".to_vec())]).expect("reshaped");
+        let Segments::Vector(ix) = b.indexer_mut() else { panic!("a vector index") };
+        ix.reshape(&[(b"a".to_vec(), b"c".to_vec())]);
         give_back(&shared, id, b, false).expect("given back");
         let apart = [(b"x".to_vec(), b"z".to_vec())];
         assert!(lock(&shared).search.memory_over(&apart).files().is_empty(), "no segment over it");

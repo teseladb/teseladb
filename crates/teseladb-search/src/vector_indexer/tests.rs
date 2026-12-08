@@ -408,10 +408,10 @@ fn building_costs_grow_linearly_with_the_changes() {
     assert!(large as f64 <= 2.2 * small as f64, "200: {small}, 400: {large}");
 }
 
-/// Splitting and merging ranges builds the segments that take documents again: a query finds
-/// the same, and no tombstone travels.
+/// Splitting and merging ranges reshapes the segments whose range changes (`reshape.rs`): a query finds the same, and
+/// no tombstone travels.
 #[test]
-fn reshaping_builds_the_segments_that_take_documents() {
+fn reshaping_changes_the_segments_whose_range_changes() {
     let n = 300;
     let data = random_vectors(n, DIMS, 41);
     let mut ix = VectorIndexer::new(wide_definition());
@@ -427,9 +427,10 @@ fn reshaping_builds_the_segments_that_take_documents() {
     assert_eq!(run(&ix, &q), before);
     // A segment whose range stays keeps its graph and its tombstones.
     ix.apply([(key(1), None)]);
+    let kept = ix.segments[0].graphs[0].hnsw.encode();
     ix.reshape(&[(Vec::new(), key(150)), (key(150), key(200)), (key(200), Vec::new())]);
     assert_eq!((ix.segments(), dead(&ix)), (3, 1));
-    assert_eq!(ix.segments[0].graphs[0].hnsw.insertions(), ix.segments[0].nodes.len() as u64);
+    assert_eq!(ix.segments[0].graphs[0].hnsw.encode(), kept);
     let found = ids(&ix, &q);
     assert_eq!(found.len(), 10);
     assert!(!found.contains(&1));
@@ -828,12 +829,14 @@ fn a_search_within_a_span_finds_its_keys_among_those_accepted() {
 pub(crate) mod derived;
 mod flat;
 mod late;
+mod matryoshka;
 mod memory;
 mod nested;
 mod options;
 pub(crate) mod passages;
 mod rabitq;
 mod recall;
+mod reshape;
 mod settle;
 mod stored;
 mod trace;

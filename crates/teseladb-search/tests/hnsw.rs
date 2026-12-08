@@ -108,6 +108,32 @@ fn encoding_round_trips_and_rejects_damage() {
     assert!(Hnsw::decode(&bad).is_err());
 }
 
+/// 011 `segment-format.md`, 026 FR-093: the section of a graph that compares the first components of its vectors
+/// (`candidateDimensions`) keeps their number, and the graph read back compares the same ones, with every
+/// quantization; a section of a graph of every component is written as before, without it.
+#[test]
+fn the_section_keeps_the_candidate_dimensions() {
+    let data = vectors(300, 8, 31);
+    let params = GraphParams::default();
+    for q in [Quantization::None, Quantization::Scalar, Quantization::Binary, Quantization::Rabitq]
+    {
+        let space = (Similarity::Euclidean, q);
+        let g = Hnsw::build_prefixed(8, space, params, Some(3), data.clone());
+        let bytes = g.encode();
+        let back = Hnsw::decode(&bytes).expect("decodes");
+        assert_eq!(back.candidate_dims(), Some(3), "{q:?}");
+        assert_eq!(back.encode(), bytes, "{q:?}");
+        let query = [0.25; 8];
+        assert_eq!(back.search(&query, 50, 5, |_| true), g.search(&query, 50, 5, |_| true));
+        let whole = Hnsw::build_prefixed(8, space, params, None, data.clone());
+        let plain = Hnsw::build_with(8, space, params, data.clone());
+        assert_eq!(whole.encode(), plain.encode(), "{q:?}: no candidate dimensions");
+        assert_eq!(Hnsw::decode(&whole.encode()).expect("decodes").candidate_dims(), None);
+        // The count is past the flags: a section cut there is damaged.
+        assert!(Hnsw::decode(&bytes[..bytes.len() - 1]).is_err(), "{q:?}");
+    }
+}
+
 /// 026 FR-035: a graph numbered again keeps every node with its vector and its links, and a search finds the same
 /// documents under their new numbers; a list that does not name every node once gives none.
 #[test]

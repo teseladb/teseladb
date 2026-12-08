@@ -9,6 +9,7 @@ use teseladb_keys::Hlc;
 use teseladb_types::GroupId;
 
 use super::field::{Field, Graph, Owner};
+use super::reshape::Kept;
 use crate::analysis::ANALYZERS_VERSION;
 use crate::embed_source::{
     EmbedJob, EmbedTally, PassageVector, embed_counted, embed_passages, text_of,
@@ -224,22 +225,8 @@ impl Segment {
         if self.stale || !self.carried.is_empty() {
             return false;
         }
-        let mut orders: Vec<Vec<u32>> = vec![Vec::new(); self.graphs.len()];
-        let mut owners: Vec<Vec<Owner>> = vec![Vec::new(); self.graphs.len()];
-        let mut spans: Vec<Vec<(u32, u32)>> = Vec::with_capacity(self.docs.len());
-        for (node, stored) in self.docs.values().enumerate() {
-            let mut doc_spans = Vec::with_capacity(self.graphs.len());
-            for (i, g) in self.graphs.iter().enumerate() {
-                let Some(&(first, count)) = stored.spans.get(i) else { return false };
-                let Some(own) = g.owners.get(first as usize..(first + count) as usize) else {
-                    return false;
-                };
-                doc_spans.push((orders[i].len() as u32, count));
-                orders[i].extend(first..first + count);
-                owners[i].extend(own.iter().map(|o| Owner { node: node as u32, ..*o }));
-            }
-            spans.push(doc_spans);
-        }
+        let keys: Vec<Vec<u8>> = self.docs.keys().cloned().collect();
+        let Some(Kept { orders, owners, spans }) = self.kept(&keys) else { return false };
         let plans: Option<Vec<_>> =
             self.graphs.iter().zip(&orders).map(|(g, o)| g.hnsw.compaction(o)).collect();
         let Some(plans) = plans else { return false };
@@ -251,7 +238,7 @@ impl Segment {
             stored.node = node as u32;
             stored.spans = s;
         }
-        self.nodes = self.docs.keys().cloned().map(Some).collect();
+        self.nodes = keys.into_iter().map(Some).collect();
         self.dead = 0;
         true
     }
@@ -344,6 +331,9 @@ impl Segment {
             let (dims, similarity, quantization) = (f.dims, f.similarity, f.quantization);
             if f.params != GraphParams::default() {
                 data.graphs.insert(f.path.clone(), f.params);
+            }
+            if let Some(p) = f.candidate_dims() {
+                data.candidate_dims.insert(f.path.clone(), p);
             }
             data.vectors
                 .insert(f.path.clone(), VectorData { dims, similarity, quantization, values });

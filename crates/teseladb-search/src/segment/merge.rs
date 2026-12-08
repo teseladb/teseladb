@@ -79,6 +79,7 @@ pub fn merge(
     out.applied_index = inputs.iter().map(|(s, _, _)| s.applied_index).max().unwrap_or(0);
     // The graph parameters come from the definition, the same in every input (026 FR-077).
     out.graphs = inputs.iter().flat_map(|(s, _, _)| s.graphs.clone()).collect();
+    out.candidate_dims = inputs.iter().flat_map(|(s, _, _)| s.candidate_dims.clone()).collect();
     // The fields whose vectors are by passage in some input are by passage in the merged segment.
     let by_passage: Vec<&String> = {
         let mut names: Vec<&String> =

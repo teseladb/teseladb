@@ -1,4 +1,4 @@
-//! The segment file, version 2 (`segment-format.md`); version 1 is still read.
+//! The segment file, version 3 (`segment-format.md`); versions 1 and 2 are still read.
 //!
 //! - Header: the magic `TSLSEG01`, the version, the range, the analyzer version and the index
 //!   name, padded to 4 KiB.
@@ -27,6 +27,11 @@
 //! the start and end offsets in bytes of its text, four little-endian `u32`. The field's vector
 //! section (same name) has one node per passage, in that order. A version 1 segment has no such
 //! section and reads as before.
+//!
+//! Version 3 lets a vector section keep the `candidateDimensions` of its graph (flag 4 of
+//! [`Hnsw::encode`], 026 FR-028, FR-093), so that the file keeps the segment's graph and the index
+//! that reads it takes that graph. A section of version 1 or 2 has no such flag: its graph compares
+//! every component, and a field with `candidateDimensions` links it again.
 
 use std::collections::BTreeMap;
 
@@ -48,7 +53,9 @@ use crate::segment::{Corrupt, norms, varint};
 /// Magic bytes at the start of a segment.
 pub const MAGIC: &[u8; 8] = b"TSLSEG01";
 /// Format version written.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+/// The first version whose graph sections may keep `candidateDimensions` (flag 4 of [`Hnsw::encode`]).
+pub const CANDIDATE_DIMS_VERSION: u32 = 3;
 /// The oldest format version read: segments without `passages` sections.
 pub const OLDEST_VERSION: u32 = 1;
 /// Bytes of a passage in a `passages` section.
@@ -146,9 +153,16 @@ pub fn build_with_graphs(data: &SegmentData, graphs: &BTreeMap<String, Hnsw>) ->
 #[cfg(test)]
 pub(crate) fn build_version_1(data: &SegmentData) -> Vec<u8> {
     assert!(data.passages.is_empty(), "version 1 has no passages");
+    build_as_version(data, OLDEST_VERSION)
+}
+
+/// Writes `data` with `version` in its header: a segment as a node of that version wrote it, for the tests of the
+/// readers.
+#[cfg(test)]
+pub(crate) fn build_as_version(data: &SegmentData, version: u32) -> Vec<u8> {
     let (mut header, sections, applied, min, max) = parts(data, &BTreeMap::new());
     let at = MAGIC.len();
-    header[at..at + 4].copy_from_slice(&OLDEST_VERSION.to_le_bytes());
+    header[at..at + 4].copy_from_slice(&version.to_le_bytes());
     assemble(header, &sections, applied, min, max, None)
 }
 
@@ -266,15 +280,16 @@ fn parts(
         assert_eq!(v.values.len(), nodes, "one vector entry per document or passage");
         let params = data.graphs.get(name).copied().unwrap_or_default();
         let space = (v.similarity, v.quantization);
+        let prefix = data.candidate_dims.get(name).copied().filter(|&p| p > 0 && p < v.dims);
         let same = |g: &&Hnsw| {
             g.vectors() == v.values.as_slice()
                 && g.params() == params
                 && (g.dims(), g.similarity(), g.quantization()) == (v.dims, space.0, space.1)
-                && g.candidate_dims().is_none()
+                && g.candidate_dims() == prefix
         };
         let graph = match built.get(name).filter(same) {
             Some(g) => g.encode(),
-            None => Hnsw::build_with(v.dims, space, params, v.values.clone()).encode(),
+            None => Hnsw::build_prefixed(v.dims, space, params, prefix, v.values.clone()).encode(),
         };
         sections.push((Kind::Hnsw as u8, name.clone(), graph));
     }
@@ -665,8 +680,12 @@ impl<'a> Segment<'a> {
                 }
                 Kind::Hnsw => {
                     let nodes = seg.passages.get(&name).map_or(n, Vec::len);
-                    if Hnsw::decode(payload)?.vectors().len() != nodes {
+                    let g = Hnsw::decode(payload)?;
+                    if g.vectors().len() != nodes {
                         return Err(Corrupt("segment: vector count"));
+                    }
+                    if seg.version < CANDIDATE_DIMS_VERSION && g.candidate_dims().is_some() {
+                        return Err(Corrupt("segment: candidate dimensions before version 3"));
                     }
                     seg.hnsw.insert(name, payload);
                 }
@@ -761,6 +780,9 @@ impl<'a> Segment<'a> {
             let g = Hnsw::decode(payload)?;
             if g.params() != GraphParams::default() {
                 data.graphs.insert(name.clone(), g.params());
+            }
+            if let Some(p) = g.candidate_dims() {
+                data.candidate_dims.insert(name.clone(), p);
             }
             data.vectors.insert(
                 name.clone(),
