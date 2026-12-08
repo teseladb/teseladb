@@ -2931,7 +2931,12 @@ mod tests {
         fn note(wait: LockWait) {
             NOTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(wait);
         }
-        let _ = lock_wait::set(note);
+        fn now_ms() -> u64 {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        }
+        let _ = lock_wait::set(note, now_ms);
         let shared = Shared::default();
         let id = [11; 12];
         let field = Document::new()

@@ -570,6 +570,14 @@ fn note_lock_wait(wait: teseladb_wire::commands::lock_wait::LockWait) {
     });
 }
 
+/// The monotonic clock, in milliseconds since its first read, that times the waits for the lock of the node's
+/// sessions: the wire crate reads no clock of its own.
+fn lock_wait_now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// The running clients' port.
 pub struct ClientListener {
     addrs: Vec<SocketAddr>,
@@ -632,7 +640,7 @@ impl ClientListener {
         // The long steps of the search indexes (linking and compacting a graph) give the shard back between their
         // parts once the engine asks for it (F012). They never run with the lock of the node's sessions held.
         let _ = teseladb_search::pace::set(teseladb_io::engine::wait::yield_if_asked);
-        let _ = teseladb_wire::commands::lock_wait::set(note_lock_wait);
+        let _ = teseladb_wire::commands::lock_wait::set(note_lock_wait, lock_wait_now_ms);
         set_deep_stack();
         set_js_memory_room();
         teseladb_io::engine::stacks::set_stack_size(ENGINE_COMMAND_STACK);

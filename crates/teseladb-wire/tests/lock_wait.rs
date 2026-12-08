@@ -13,9 +13,16 @@ fn note(wait: LockWait) {
     NOTED.lock().unwrap().push(wait);
 }
 
+/// The process's monotonic clock in milliseconds, which the node gives the crate as the test does.
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    u64::try_from(START.get_or_init(std::time::Instant::now).elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+}
+
 #[test]
 fn a_long_wait_for_the_lock_of_the_sessions_is_noted_with_its_waiter_and_holder() {
-    assert!(lock_wait::set(note));
+    assert!(lock_wait::set(note, now_ms));
     let shared = Shared::default();
     // A short hold is not noted.
     drop(lock(&shared));

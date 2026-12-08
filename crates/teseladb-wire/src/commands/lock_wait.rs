@@ -22,16 +22,28 @@ pub struct LockWait {
     pub holder: Option<&'static Location<'static>>,
 }
 
-/// What a noted wait runs, set once for the process.
-static HOOK: OnceLock<fn(LockWait)> = OnceLock::new();
+/// What a noted wait runs and the monotonic clock, in milliseconds, that times the wait, set once for the process: this
+/// crate reads no clock of its own (constitution, principle II).
+static HOOK: OnceLock<(Note, Clock)> = OnceLock::new();
+
+/// What a noted wait runs.
+type Note = fn(LockWait);
+/// A monotonic clock in milliseconds.
+type Clock = fn() -> u64;
 
 /// Where the lock was last taken. Whoever takes the lock writes it only when nobody else is writing or reading it, so
 /// that nobody waits for it: a missed write leaves an older holder.
 static LAST_TAKEN: Mutex<Option<&'static Location<'static>>> = Mutex::new(None);
 
-/// Sets what a noted wait runs, once for the process; `false` when it was already set.
-pub fn set(hook: fn(LockWait)) -> bool {
-    HOOK.set(hook).is_ok()
+/// Sets what a noted wait runs and the monotonic clock in milliseconds that times it, once for the process; `false`
+/// when they were already set. Until then no wait is timed.
+pub fn set(hook: Note, now_ms: Clock) -> bool {
+    HOOK.set((hook, now_ms)).is_ok()
+}
+
+/// The time of the clock [`set`] gave, in milliseconds; `None` before it was set.
+pub(super) fn now_ms() -> Option<u64> {
+    HOOK.get().map(|(_, now)| now())
 }
 
 /// Notes that the lock was taken at `at`.
@@ -55,7 +67,7 @@ pub(super) fn waited(
     if waited_ms < NOTE_FROM_MS {
         return;
     }
-    if let Some(hook) = HOOK.get() {
+    if let Some((hook, _)) = HOOK.get() {
         hook(LockWait { waited_ms, waiter, holder });
     }
 }

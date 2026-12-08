@@ -1850,10 +1850,12 @@ pub fn lock(shared: &Shared) -> MutexGuard<'_, NodeSessions> {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let holder = lock_wait::last_taken();
-            let started = std::time::Instant::now();
+            let started = lock_wait::now_ms();
             let guard = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let waited = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            lock_wait::waited(waited, at, holder);
+            if let Some(started) = started {
+                let waited = lock_wait::now_ms().map_or(0, |now| now.saturating_sub(started));
+                lock_wait::waited(waited, at, holder);
+            }
             guard
         }
     };
