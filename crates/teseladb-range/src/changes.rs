@@ -11,7 +11,7 @@ use teseladb_hlc::Hlc;
 use teseladb_lsm::{Kind, Lsm, Step, TimeScan};
 
 use crate::intents::pred;
-use crate::push::ReadFault;
+use crate::push::{ReadFault, SCAN_STEP_ENTRIES};
 use crate::sm::split_value;
 
 /// A version a time scan gave: its key, its mark and its `(value type, value)`, or `None` for a
@@ -42,7 +42,13 @@ pub fn change_rows(
     interval: (&[u8], &[u8]),
     marks: (Hlc, Hlc),
 ) -> Option<Result<ChangeRows, ReadFault>> {
-    ChangeScan::new(lsm, interval, marks).step(lsm)
+    let mut scan = ChangeScan::new(lsm, interval, marks);
+    loop {
+        match scan.step(lsm) {
+            None if scan.paused() => {}
+            answer => return answer,
+        }
+    }
 }
 
 /// Bytes of versions a read answers at most ([`ChangeScan::with_budget`]): far below the 16 MiB
@@ -55,7 +61,9 @@ const ROW_OVERHEAD: usize = 24;
 /// A change stream's read of a range in progress: the time scan and what it gave so far. A block
 /// that is not in the cache stops it; the next [`ChangeScan::step`] goes on from there, so a
 /// history larger than the cache is read to the end (scanning again from the first key, each
-/// block read would push an earlier one out of the cache and the read would never end).
+/// block read would push an earlier one out of the cache and the read would never end). A step
+/// also stops once it took [`SCAN_STEP_ENTRIES`] entries of its sources ([`ChangeScan::paused`]),
+/// so the core runs its other work between two steps (023 FR-044).
 ///
 /// The answer keeps to a budget of bytes: once the versions passed it, the read gives up the
 /// highest mark it holds, and every version above it, and answers up to the mark below
@@ -72,6 +80,8 @@ pub struct ChangeScan {
     bytes: usize,
     /// Bytes of the versions above `to` still in `out`.
     stale: usize,
+    /// Whether the last step stopped at its entries ([`ChangeScan::paused`]).
+    paused: bool,
 }
 
 impl std::fmt::Debug for ChangeScan {
@@ -99,6 +109,7 @@ impl ChangeScan {
             by_mark: BTreeMap::new(),
             bytes: 0,
             stale: 0,
+            paused: false,
         }
     }
 
@@ -111,6 +122,16 @@ impl ChangeScan {
     /// passed the budget.
     pub fn to(&self) -> Hlc {
         self.to
+    }
+
+    /// The entries of its sources the read took so far ([`TimeScan::walked`]).
+    pub fn taken(&self) -> u64 {
+        self.cursor.walked()
+    }
+
+    /// Whether the last step stopped at its entries and not for a block: the read goes on at once.
+    pub fn paused(&self) -> bool {
+        self.paused
     }
 
     /// Keeps version `row` if its mark is still in the answer, then gives up the highest marks
@@ -138,10 +159,19 @@ impl ChangeScan {
     }
 
     /// The versions of the interval and its oldest pending intent; `None` while a block is being
-    /// read (the LSM's I/O brings it and the caller steps again).
+    /// read (the LSM's I/O brings it and the caller steps again) or once the step took its entries
+    /// ([`ChangeScan::paused`]: the caller steps again at once).
     pub fn step(&mut self, lsm: &RefCell<Lsm>) -> Option<Result<ChangeRows, ReadFault>> {
+        // A step takes at most its entries (023 FR-044), those it walks past below `from` among them: a read far behind
+        // its range's newest versions walks past every older one, and in one step it held the core that long.
+        let limit = self.cursor.walked() + SCAN_STEP_ENTRIES;
+        self.paused = false;
         loop {
-            match self.cursor.next(&mut lsm.borrow_mut()) {
+            let Some(step) = self.cursor.next_within(&mut lsm.borrow_mut(), limit) else {
+                self.paused = true;
+                return None;
+            };
+            match step {
                 Step::Item(i) => match i.kind {
                     Kind::Intent => {
                         let o = self.out.oldest_intent;

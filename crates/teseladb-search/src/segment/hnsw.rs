@@ -39,12 +39,14 @@ use crate::vector::bits::Signs;
 use crate::vector::rabitq::Rabitq;
 use crate::vector::{QUANTIZATIONS, Quantization, SIMILARITIES, Scored, Similarity};
 
+mod compact;
 pub mod stored;
 mod view;
 mod walk;
 
 use view::{EMPTY, Probe, View};
 
+pub use compact::Compaction;
 pub use walk::{FILTER_WALK, FilterWalk};
 
 /// The default number of neighbours per node on the upper levels.
@@ -266,6 +268,8 @@ pub struct Hnsw {
     entry: Option<u32>,
     /// Documents linked into the graph since it was made: what building it cost.
     insertions: u64,
+    /// Nodes the walks of those insertions compared with the document being linked.
+    compared: u64,
 }
 
 /// SplitMix64 of `x`.
@@ -335,6 +339,7 @@ impl Hnsw {
             views: Vec::new(),
             entry: None,
             insertions: 0,
+            compared: 0,
         };
         g.link_all();
         g
@@ -427,6 +432,14 @@ impl Hnsw {
         self.insertions
     }
 
+    /// Nodes the walks of those insertions compared with the documents being linked, and those a
+    /// [`Hnsw::compacted`] graph compared with the nodes next to the ones it dropped: the work of
+    /// building it beyond choosing the neighbours, which a document repeated many times must not make
+    /// grow with the graph (026 FR-028).
+    pub fn compared(&self) -> u64 {
+        self.compared
+    }
+
     /// The parameters it was built with.
     pub fn params(&self) -> GraphParams {
         GraphParams {
@@ -439,6 +452,11 @@ impl Hnsw {
     /// The most neighbours any node has on level 0.
     pub fn widest_node(&self) -> usize {
         self.links.iter().filter_map(|levels| levels.first().map(Vec::len)).max().unwrap_or(0)
+    }
+
+    /// The highest level of the graph, that of its entry point (0 when empty).
+    pub fn top_level(&self) -> usize {
+        self.top()
     }
 
     /// The first components its graph compares, when it compares fewer than all (026 FR-093).
@@ -503,10 +521,10 @@ impl Hnsw {
         let q = self.probe_of(doc).into_owned();
         let mut ep = vec![entry];
         for l in (level + 1..=self.top()).rev() {
-            ep = vec![self.search_layer(&q, &ep, 1, l, &|_| true)[0].1];
+            ep = vec![self.search_layer(&q, &ep, 1, l)[0].1];
         }
         for l in (0..=level.min(self.top())).rev() {
-            let found = self.search_layer(&q, &ep, self.ef_construction, l, &|_| true);
+            let found = self.search_layer(&q, &ep, self.ef_construction, l);
             let max = if l == 0 { 2 * self.m } else { self.m };
             let chosen = self.select(doc, &found, self.m);
             for &n in &chosen {
@@ -555,17 +573,13 @@ impl Hnsw {
         chosen
     }
 
-    /// Algorithm 2: the `ef` nodes nearest to `q` on level `l` from the entry points `ep`, best
-    /// first, among those `keep` accepts (the others are walked but not returned).
-    fn search_layer(
-        &self,
-        q: &Probe<'_>,
-        ep: &[u32],
-        ef: usize,
-        l: usize,
-        keep: &dyn Fn(u32) -> bool,
-    ) -> Vec<Near> {
-        walk::search_layer(self, q, (ep, ef, l), keep, FilterWalk::Prefilter)
+    /// Algorithm 2 while linking: the `ef` nodes nearest to `q` on level `l` from the entry points
+    /// `ep`, best first, counted in [`Hnsw::compared`].
+    fn search_layer(&mut self, q: &Probe<'_>, ep: &[u32], ef: usize, l: usize) -> Vec<Near> {
+        let (found, compared) =
+            walk::search_layer_counted(self, q, (ep, ef, l), &|_| true, FilterWalk::Prefilter);
+        self.compared += compared as u64;
+        found
     }
 
     /// Algorithm 5: the `limit` documents nearest to `query` among `num_candidates` candidates,
@@ -627,6 +641,16 @@ impl Hnsw {
         // With sign bits the graph only ranks coarsely: more candidates are scored again.
         let ef = walk::ef_of(num_candidates, rerank);
         walk::rank(self, query, (entry, self.top(), ef), &keep, (rerank.rescore, walk))
+    }
+
+    /// The same graph with its nodes numbered as `order` says (`order[new]` is a node's number now), which names
+    /// every node once: a segment file keeps the graph of a segment whose passages were linked in another order than
+    /// the file's, without linking them again (026 FR-028, FR-035). `None` when `order` is not such a list.
+    pub fn renumbered(&self, order: &[u32]) -> Option<Hnsw> {
+        match order.len() == self.vectors.len() {
+            true => self.compacted(order),
+            false => None,
+        }
     }
 
     /// The section payload.
@@ -731,8 +755,20 @@ impl Hnsw {
         if r.at != bytes.len() || entry.is_some_and(|e| links[e as usize].is_empty()) {
             return Err(BAD);
         }
-        let insertions = 0;
-        Ok(Hnsw { dims, m, ef_construction, flat, space, vectors, views, links, entry, insertions })
+        let (insertions, compared) = (0, 0);
+        Ok(Hnsw {
+            dims,
+            m,
+            ef_construction,
+            flat,
+            space,
+            vectors,
+            views,
+            links,
+            entry,
+            insertions,
+            compared,
+        })
     }
 }
 

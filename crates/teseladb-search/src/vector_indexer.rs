@@ -366,7 +366,7 @@ impl VectorIndexer {
         self.settle();
     }
 
-    /// Builds again the segments that took documents or have too many tombstones.
+    /// Builds again the segments that took documents and drops the tombstones of those that have too many.
     fn settle(&mut self) {
         for s in &mut self.segments {
             s.settle(&self.fields);

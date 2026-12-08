@@ -620,6 +620,53 @@ fn the_leader_gives_a_stream_its_versions_up_to_the_closed_mark() {
     }
 }
 
+/// 026 FR-028, 023 FR-044: a stream's read of a long history stops after its step of entries and says it can go on at
+/// once (`runnable`); the next turns finish it with every version. A search index's build read its window in one turn of
+/// the core, which a command on that core waited for (lane e026-jl).
+#[test]
+fn a_stream_s_long_read_stops_after_its_entries_and_goes_on_in_the_next_turns() {
+    use teseladb_range::host::ChangesReq;
+    use teseladb_range::push::SCAN_STEP_ENTRIES;
+    use teseladb_types::Nanos;
+    let mut n = Node::new();
+    let keys = 2 * SCAN_STEP_ENTRIES + 7;
+    let key = |i: u64| [b"\x01k".as_slice(), &i.to_be_bytes()].concat();
+    let marks: Vec<Hlc> = (0..keys).map(|i| n.write(&key(i), b"v")).collect();
+    // A stream reads: the leader closes marks behind its clock, above the writes.
+    let zero = Hlc { physical: 0, logical: 0 };
+    let ask =
+        ChangesReq { g: G, start: b"\x01".to_vec(), end: b"\x02".to_vec(), from: zero, at: None };
+    let first = n.host.changes(&mut n.core, ask.clone(), n.now);
+    let _ = n.answer(first);
+    for _ in 0..60 {
+        n.now = n.now + Nanos::from_millis(10);
+        n.settle();
+    }
+    let now = n.now;
+    let id = n.host.changes(&mut n.core, ask, now);
+    n.replies.extend(n.host.take_replies());
+    assert!(n.replies.iter().all(|(r, _)| *r != id), "one turn does not read the whole history");
+    assert!(n.host.runnable(), "a read that stopped at its entries goes on without waiting");
+    let mut resumed = 0;
+    let got = loop {
+        if let Some(at) = n.replies.iter().position(|(r, _)| *r == id) {
+            break n.replies.remove(at).1;
+        }
+        assert!(resumed <= keys / SCAN_STEP_ENTRIES + 1, "a step takes SCAN_STEP_ENTRIES entries");
+        n.host.resume_scans(&mut n.core, now);
+        n.replies.extend(n.host.take_replies());
+        resumed += 1;
+    };
+    assert!(!n.host.runnable());
+    match got {
+        Ok(Reply::Changes { rows, .. }) => {
+            let read: Vec<Hlc> = rows.iter().map(|r| r.ts).collect();
+            assert_eq!(read, marks, "every version once, in key order");
+        }
+        other => panic!("not changes: {other:?}"),
+    }
+}
+
 /// The record a push by read answers with.
 fn pushed_record(r: Result<Reply, RangeError>) -> teseladb_range::intents::TxnRecord {
     match r {

@@ -1520,6 +1520,9 @@ fn apply_changes<B: Backend + ?Sized>(
     let mut newest: BTreeMap<Vec<u8>, Option<Document>> = BTreeMap::new();
     let mut marks: BTreeMap<Vec<u8>, Hlc> = BTreeMap::new();
     for c in found {
+        // A window holds thousands of documents: the core runs its other work between two of them once the engine
+        // asks for it (026 FR-028, 023 FR-044).
+        backend.interrupted()?;
         let doc = match c.doc {
             Some(bytes) => Some(Document::from(RawDoc::from_bytes(&bytes)?)),
             None => None,

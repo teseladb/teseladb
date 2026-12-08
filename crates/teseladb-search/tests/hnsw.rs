@@ -1,7 +1,7 @@
 //! The HNSW graph against exact search (FR-005, FR-017): recall@10, the prefilter, the
 //! quantizations, the encoding and the checks of a malformed section.
 
-use teseladb_search::segment::hnsw::{DEFAULT_M, Hnsw};
+use teseladb_search::segment::hnsw::{DEFAULT_M, GraphParams, Hnsw};
 use teseladb_search::vector::{Quantization, Similarity, exact};
 
 /// Deterministic pseudo-random vectors (SplitMix64) with components in [-1, 1).
@@ -108,6 +108,85 @@ fn encoding_round_trips_and_rejects_damage() {
     assert!(Hnsw::decode(&bad).is_err());
 }
 
+/// 026 FR-035: a graph numbered again keeps every node with its vector and its links, and a search finds the same
+/// documents under their new numbers; a list that does not name every node once gives none.
+#[test]
+fn a_graph_numbered_again_finds_the_same_documents() {
+    let mut data = vectors(400, 8, 21);
+    data[9] = None;
+    for q in [Quantization::None, Quantization::Scalar, Quantization::Binary, Quantization::Rabitq]
+    {
+        let g = Hnsw::build(8, Similarity::Euclidean, q, DEFAULT_M, data.clone());
+        // Old node `order[new]` becomes `new`: the odd nodes first, then the even ones, backwards.
+        let order: Vec<u32> =
+            (0..400u32).filter(|n| n % 2 == 1).chain((0..400).step_by(2).rev()).collect();
+        let r = g.renumbered(&order).expect("every node once");
+        assert_eq!(r.vectors().len(), 400);
+        for (new, &old) in order.iter().enumerate() {
+            assert_eq!(r.vectors()[new], g.vectors()[old as usize], "{q:?}");
+        }
+        let back = Hnsw::decode(&r.encode()).expect("decodes");
+        assert_eq!(back.encode(), r.encode());
+        for query in vectors(5, 8, 22).iter().flatten() {
+            let found = |h: &Hnsw, rename: &dyn Fn(u32) -> u32| -> Vec<u32> {
+                h.search(query, 80, 10, |_| true).iter().map(|s| rename(s.doc)).collect()
+            };
+            assert_eq!(found(&back, &|d| order[d as usize]), found(&g, &|d| d), "{q:?}");
+        }
+        let short: Vec<u32> = order[1..].to_vec();
+        assert!(g.renumbered(&short).is_none());
+        let mut twice = order.clone();
+        twice[0] = twice[1];
+        assert!(g.renumbered(&twice).is_none());
+        let mut outside = order.clone();
+        outside[0] = 400;
+        assert!(g.renumbered(&outside).is_none());
+    }
+}
+
+/// 026 FR-028, FR-035: a graph compacted over some of its nodes keeps them, numbered as the list says, links nothing
+/// again and finds the nearest of them as a graph built over them alone does: the nodes next to a dropped one take its
+/// neighbours. Its entry point, when dropped, is a node of the highest level kept.
+#[test]
+fn a_compacted_graph_finds_what_a_graph_of_its_nodes_finds() {
+    let data = vectors(3_000, 16, 41);
+    let g = Hnsw::build(16, Similarity::Euclidean, Quantization::None, DEFAULT_M, data.clone());
+    // A fifth of the nodes dropped, a run of them among them; the others backwards.
+    let order: Vec<u32> =
+        (0..3_000u32).rev().filter(|n| n % 5 != 2 && !(1_000..1_200).contains(n)).collect();
+    let c = g.compacted(&order).expect("each node once");
+    assert_eq!(c.insertions(), g.insertions(), "nothing linked again");
+    // Each node next to a dropped one compares at most the neighbours of the dropped ones: with more than a quarter of
+    // the nodes dropped, a tenth of what building compared (243,456 against 2,467,827).
+    let compacting = c.compared() - g.compared();
+    assert!(8 * compacting <= g.compared(), "compacting {compacting}, building {}", g.compared());
+    for (new, &old) in order.iter().enumerate() {
+        assert_eq!(c.vectors()[new], data[old as usize]);
+    }
+    let back = Hnsw::decode(&c.encode()).expect("decodes");
+    assert_eq!(back.encode(), c.encode());
+    let queries = vectors(100, 16, 42);
+    let (r, alone) = (recall(&c, &queries, |_| true), {
+        let kept = order.iter().map(|&o| data[o as usize].clone()).collect();
+        let own = Hnsw::build(16, Similarity::Euclidean, Quantization::None, DEFAULT_M, kept);
+        recall(&own, &queries, |_| true)
+    });
+    assert!(
+        r >= 0.95 && r >= alone - 0.02,
+        "recall {r}, of a graph built over the kept nodes {alone}"
+    );
+    // One node kept: it is the entry point, whether it was or not.
+    for k in [0u32, 1] {
+        let one = g.compacted(&[k]).expect("one node");
+        let q = data[k as usize].clone().unwrap_or_default();
+        assert_eq!(one.search(&q, 10, 10, |_| true).iter().map(|s| s.doc).collect::<Vec<_>>(), [0]);
+    }
+    // A list that names a node twice or one the graph does not have gives none.
+    assert!(g.compacted(&[1, 2, 1]).is_none());
+    assert!(g.compacted(&[3_000]).is_none());
+    assert_eq!(g.compacted(&[]).map(|e| e.vectors().len()), Some(0));
+}
+
 /// Pushing the documents one by one builds the graph [`Hnsw::build`] builds, one link each.
 #[test]
 fn pushing_builds_the_same_graph() {
@@ -165,6 +244,54 @@ fn the_scalar_range_widens_a_few_times() {
     flat.push(Some(vec![0.5, 0.5]));
     flat.push(Some(vec![0.5, 0.5]));
     assert_eq!(flat.search(&[0.5, 0.5], 10, 10, |_| true).len(), 2);
+}
+
+/// Documents linked in [`linking_a_repeated_vector_compares_a_bounded_number_of_nodes`].
+const COPIES: usize = 20_000;
+
+/// The nodes each of `vectors` compared as it was pushed into an empty graph of `params`.
+fn compared_per_push(params: GraphParams, vectors: Vec<Option<Vec<f32>>>) -> (Hnsw, Vec<u64>) {
+    let mut g = Hnsw::build_with(8, (Similarity::Cosine, Quantization::None), params, Vec::new());
+    let mut took = Vec::with_capacity(vectors.len());
+    for v in vectors {
+        let before = g.compared();
+        g.push(v);
+        took.push(g.compared() - before);
+    }
+    (g, took)
+}
+
+/// The mean of the last tenth of `took`.
+fn late_mean(took: &[u64]) -> u64 {
+    let late = &took[took.len() * 9 / 10..];
+    late.iter().sum::<u64>() / late.len() as u64
+}
+
+/// 026 FR-028: linking a copy of a vector the graph holds many times compares a bounded number of nodes, which the
+/// size of the graph does not raise past the walk's bound, and at most three times what a distinct vector compares in
+/// a graph as large. The walk ordered nodes as near as its worst candidate by number and took every copy numbered below
+/// it as a better candidate: at 20,000 copies it compared 3,071 nodes a copy against 888 for a distinct vector (now
+/// 2,344), and left 3,336 of 6,000 copies out of the graph's reach (now 1,260). It takes a node only when strictly
+/// nearer, as algorithm 2 does. The work is counted, not timed: the insertions of 40 to 73 ms in the stall reports of a
+/// build of equal passages were the host's (the same 20,000 insertions here took 1.5 ms at most in one run and 150 ms in
+/// another on a loaded machine), not the walk's.
+#[test]
+fn linking_a_repeated_vector_compares_a_bounded_number_of_nodes() {
+    let params = GraphParams::default();
+    let (g, took) = compared_per_push(params, vec![Some(vec![0.25; 8]); COPIES]);
+    let (_, distinct) = compared_per_push(params, vectors(COPIES, 8, 31));
+    // A level walked with `ef` candidates expands at most them and its entry points, as many; each expansion
+    // compares at most the width of level 0.
+    let per_level = (2 * params.num_edge_candidates * 2 * params.max_edges) as u64;
+    let levels = g.top_level() as u64 + 1;
+    let most = took.iter().copied().max().unwrap_or(0);
+    let (late, other) = (late_mean(&took), late_mean(&distinct));
+    let shown = format!(
+        "nodes compared by a copy: {late} at the end, {most} at most; by a distinct vector {other}"
+    );
+    assert!(most <= levels * per_level, "{shown}");
+    assert!(late <= 3 * other, "{shown}");
+    assert_eq!(g.search(&[0.25; 8], 100, 10, |_| true).len(), 10);
 }
 
 /// Copies of one vector are all reachable: each node takes the copies equally near it in its own

@@ -35,6 +35,34 @@ fn by_time(
     }
 }
 
+/// [`by_time`] in calls that each take at most `entries` entries of the sources (`TimeScan::next_within`): the same
+/// rows, and no call takes more.
+fn by_time_in_steps(
+    lsm: &mut Lsm,
+    disk: &mut dyn Disk,
+    v: &View,
+    (start, end): (&[u8], &[u8]),
+    (from, to): (Hlc, Hlc),
+    entries: u64,
+) -> Vec<Row> {
+    let mut s = v.scan_time(start, end, from, to);
+    let mut out = Vec::new();
+    loop {
+        let before = s.walked();
+        let step = s.next_within(lsm, before + entries);
+        assert!(s.walked() - before <= entries, "a call took {} entries", s.walked() - before);
+        match step {
+            None => {}
+            Some(Step::Item(i)) => out.push((i.key, i.ts, i.kind, i.value.to_vec())),
+            Some(Step::Miss(_)) => {
+                lsm.run_io(disk, Nanos::ZERO);
+            }
+            Some(Step::Done) => return out,
+            Some(Step::Failed(e)) => panic!("{e}"),
+        }
+    }
+}
+
 #[test]
 fn only_the_files_that_overlap_the_interval_are_opened() {
     let cfg = LsmConfig { l0_trigger: 100, ..small() };
@@ -131,6 +159,13 @@ fn random_histories_match_the_model_by_time() {
                         model.between(b"k005", b"k030", f, t),
                         "seed {seed}, op {n}, ({from}, {to}]"
                     );
+                    // In calls of one entry or three (023 FR-044), the same rows.
+                    for entries in [1, 3] {
+                        let span = (&b"k005"[..], &b"k030"[..]);
+                        let stepped =
+                            by_time_in_steps(&mut lsm, &mut disk, &v, span, (f, t), entries);
+                        assert_eq!(stepped, rows, "seed {seed}, op {n}, {entries} a call");
+                    }
                 }
             }
         }

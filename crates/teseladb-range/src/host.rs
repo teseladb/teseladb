@@ -2257,9 +2257,18 @@ fn span_of(keys: &[Vec<u8>]) -> (&[u8], &[u8]) {
     keys.iter().fold((one, one), |(lo, hi), k| (lo.min(k.as_slice()), hi.max(k.as_slice())))
 }
 
-/// Whether `r` is a scan that stopped at its step ([`crate::push::SCAN_STEP_ENTRIES`]).
+/// Whether `r` is a scan or a change stream's read that stopped at its step ([`crate::push::SCAN_STEP_ENTRIES`]).
 fn paused_scan(r: &Req) -> bool {
-    matches!(r, Req::Get(GetReq { state: GetState::Scanning(s), .. }) if s.paused())
+    match r {
+        Req::Get(GetReq { state: GetState::Scanning(s), .. }) => s.paused(),
+        Req::Changes(f) => f.paused(),
+        Req::Get(_)
+        | Req::Mut(_)
+        | Req::Barrier(_)
+        | Req::Purge(_)
+        | Req::Round(_)
+        | Req::Fence(_) => false,
+    }
 }
 
 /// Records how long a read waited in a state it entered at `since` (012 FR-015).

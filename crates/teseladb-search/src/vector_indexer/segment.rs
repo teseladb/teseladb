@@ -1,5 +1,5 @@
 //! The segment of one range of a `vectorSearch` index: its documents, the graph of each vector
-//! field over them, the tombstones a change leaves and the rebuild that drops them, and the segment
+//! field over them, the tombstones a change leaves and the compaction that drops them, and the segment
 //! file it is written to and read back from (011 FR-013, 026 FR-035).
 
 use std::collections::BTreeMap;
@@ -17,12 +17,12 @@ use crate::index::{DumpError, mark_name};
 use crate::query::search::value_at;
 use crate::segment::data::{DocEntry, Passage, SegmentData, VectorData};
 use crate::segment::file::{self, Segment as File};
-use crate::segment::hnsw::GraphParams;
+use crate::segment::hnsw::{GraphParams, Hnsw};
 use crate::segment::passages::{is_held, rows_of, write_held};
 
-/// A segment is built again whole once more than one node in this many is a tombstone: each
-/// rebuild then follows at least a third as many changes as the documents it links, so building
-/// costs a constant number of links per change.
+/// A segment drops its tombstones from its graphs once more than one node in this many is one: each
+/// compaction then follows at least a third as many changes as the nodes it keeps, so renumbering
+/// them costs a constant per change, and it compares only the nodes next to the tombstones.
 pub(super) const TOMBSTONE_SHARE: usize = 4;
 
 /// A document of a segment: its value, its bytes for the prefilter, its node and, in each graph,
@@ -144,36 +144,116 @@ impl Segment {
     /// embedded passages come from the graphs or, for a document taken from another segment, from
     /// what it carried.
     pub(super) fn rebuild(&mut self, fields: &[Field]) {
-        let slots: Vec<Slots> = self.docs.keys().map(|k| self.embedded_of(fields, k)).collect();
-        self.carried.clear();
-        let mut vectors: Vec<Vec<Option<Vec<f32>>>> = vec![Vec::new(); fields.len()];
-        let mut owners: Vec<Vec<Owner>> = vec![Vec::new(); fields.len()];
-        let mut total = 0u64;
-        for ((node, stored), mut slot) in self.docs.values_mut().enumerate().zip(slots) {
+        let Layout { vectors, owners, docs } = self.laid_out(fields);
+        let graphs =
+            fields.iter().zip(vectors.into_iter().zip(owners)).map(|(f, (v, o))| f.graph(v, o));
+        self.take_layout(docs, graphs.collect());
+    }
+
+    /// The graph nodes of the documents in key order, each with its passages, as [`Segment::rebuild`] links them.
+    fn laid_out(&self, fields: &[Field]) -> Layout {
+        let mut layout = Layout {
+            vectors: vec![Vec::new(); fields.len()],
+            owners: vec![Vec::new(); fields.len()],
+            docs: Vec::with_capacity(self.docs.len()),
+        };
+        for (node, (key, stored)) in self.docs.iter().enumerate() {
             let node = node as u32;
-            stored.node = node;
-            stored.spans.clear();
-            stored.embedded = 0;
+            let mut slot = self.embedded_of(fields, key);
+            let (mut spans, mut embedded) = (Vec::with_capacity(fields.len()), 0);
             for (i, f) in fields.iter().enumerate() {
-                let first = vectors[i].len() as u32;
+                let (vectors, owners) = (&mut layout.vectors[i], &mut layout.owners[i]);
+                let first = vectors.len() as u32;
                 let taken = slot.get_mut(i).map(std::mem::take).unwrap_or_default();
-                stored.embedded +=
-                    push_passages(f, &stored.doc, node, taken, (&mut vectors[i], &mut owners[i]));
-                stored.spans.push((first, vectors[i].len() as u32 - first));
+                embedded += push_passages(f, &stored.doc, node, taken, (vectors, owners));
+                spans.push((first, vectors.len() as u32 - first));
             }
-            total += stored.embedded;
+            layout.docs.push((spans, embedded));
+        }
+        layout
+    }
+
+    /// Numbers the documents in key order with the spans and embedded passages of `docs` ([`Layout::docs`]), with
+    /// `graphs` over their nodes.
+    fn take_layout(&mut self, docs: Vec<(Vec<(u32, u32)>, u64)>, graphs: Vec<Graph>) {
+        self.carried.clear();
+        let mut total = 0u64;
+        for ((node, stored), (spans, embedded)) in self.docs.values_mut().enumerate().zip(docs) {
+            stored.node = node as u32;
+            stored.spans = spans;
+            stored.embedded = embedded;
+            total += embedded;
         }
         self.held = self.docs.values().filter(|d| d.held).count() as u64;
         self.stored_bytes = self.docs.iter().map(|(k, d)| stored_size(k, d)).sum();
-        self.graphs = fields
-            .iter()
-            .zip(vectors.into_iter().zip(owners))
-            .map(|(f, (v, o))| f.graph(v, o))
-            .collect();
+        self.graphs = graphs;
         self.nodes = self.docs.keys().cloned().map(Some).collect();
         self.dead = 0;
         self.stale = false;
         self.vectors = total;
+    }
+
+    /// Takes `held`, the graph of each automatic embedding field over its passages of the documents in key order (a
+    /// segment file's), when each is one [`Segment::rebuild`] could have linked: no passage is linked again (026
+    /// FR-028, FR-035). A `vector` field's graph is linked from the documents, as the file holds none. False, and
+    /// nothing changed, when the graph of an automatic embedding field with passages is missing or differs.
+    fn take_graphs(&mut self, fields: &[Field], held: Vec<Option<Hnsw>>) -> bool {
+        let Layout { vectors, owners, docs } = self.laid_out(fields);
+        // A field without passages has no graph in the file, and links none.
+        let fit = |f: &Field, g: &Option<Hnsw>, v: &[Option<Vec<f32>>]| match g {
+            Some(g) => f.auto.is_none() || f.fits(g, v),
+            None => f.auto.is_none() || v.is_empty(),
+        };
+        if !fields.iter().zip(held.iter().zip(&vectors)).all(|(f, (g, v))| fit(f, g, v)) {
+            return false;
+        }
+        let parts = fields.iter().zip(held).zip(vectors.into_iter().zip(owners));
+        let graphs = parts.map(|((f, g), (v, o))| match g.filter(|_| f.auto.is_some()) {
+            Some(hnsw) => Graph { path: f.path.clone(), hnsw, owners: o },
+            None => f.graph(v, o),
+        });
+        self.take_layout(docs, graphs.collect());
+        true
+    }
+
+    /// Drops the tombstones from the graphs, numbering the documents in key order as [`Segment::rebuild`] does: the
+    /// nodes next to a dropped one take its neighbours and no passage is linked again ([`Hnsw::compaction`], 026
+    /// FR-028), so the work grows with the tombstones and not with the segment. False, and nothing changed, when a
+    /// graph lacks a passage of a document (one taken from another segment and not linked yet).
+    fn compact(&mut self) -> bool {
+        if self.stale || !self.carried.is_empty() {
+            return false;
+        }
+        let mut orders: Vec<Vec<u32>> = vec![Vec::new(); self.graphs.len()];
+        let mut owners: Vec<Vec<Owner>> = vec![Vec::new(); self.graphs.len()];
+        let mut spans: Vec<Vec<(u32, u32)>> = Vec::with_capacity(self.docs.len());
+        for (node, stored) in self.docs.values().enumerate() {
+            let mut doc_spans = Vec::with_capacity(self.graphs.len());
+            for (i, g) in self.graphs.iter().enumerate() {
+                let Some(&(first, count)) = stored.spans.get(i) else { return false };
+                let Some(own) = g.owners.get(first as usize..(first + count) as usize) else {
+                    return false;
+                };
+                doc_spans.push((orders[i].len() as u32, count));
+                orders[i].extend(first..first + count);
+                owners[i].extend(own.iter().map(|o| Owner { node: node as u32, ..*o }));
+            }
+            spans.push(doc_spans);
+        }
+        let plans: Option<Vec<_>> =
+            self.graphs.iter().zip(&orders).map(|(g, o)| g.hnsw.compaction(o)).collect();
+        let Some(plans) = plans else { return false };
+        for ((g, plan), own) in self.graphs.iter_mut().zip(plans).zip(owners) {
+            g.hnsw.compact(plan);
+            g.owners = own;
+        }
+        for ((node, stored), s) in self.docs.values_mut().enumerate().zip(spans) {
+            stored.node = node as u32;
+            stored.spans = s;
+        }
+        self.nodes = self.docs.keys().cloned().map(Some).collect();
+        self.dead = 0;
+        true
     }
 
     /// Makes the node of `key`, if any, a tombstone, with every passage of its version.
@@ -223,9 +303,13 @@ impl Segment {
         self.docs.insert(key, stored);
     }
 
-    /// Builds the segment again when it took documents or has too many tombstones.
+    /// Builds the segment again when it took documents, and drops its tombstones from the graphs when they pass the
+    /// share of its nodes ([`Segment::compact`]).
     pub(super) fn settle(&mut self, fields: &[Field]) {
-        if self.stale || self.dead * TOMBSTONE_SHARE > self.nodes.len() {
+        if self.stale {
+            return self.rebuild(fields);
+        }
+        if self.dead * TOMBSTONE_SHARE > self.nodes.len() && !self.compact() {
             self.rebuild(fields);
         }
     }
@@ -240,6 +324,7 @@ impl Segment {
         }
         data.docs = self.docs.keys().map(|key| DocEntry { key: key.clone(), ts: mark }).collect();
         write_held(self.docs.values().map(|d| d.held), &mut data);
+        let mut held = BTreeMap::new();
         for (i, f) in fields.iter().enumerate().filter(|(_, f)| f.auto.is_some()) {
             let mut rows = Vec::new();
             let mut values = Vec::new();
@@ -253,6 +338,9 @@ impl Segment {
             if rows.is_empty() {
                 continue;
             }
+            if let Some(g) = self.graph_in_file_order(i) {
+                held.insert(f.path.clone(), g);
+            }
             let (dims, similarity, quantization) = (f.dims, f.similarity, f.quantization);
             if f.params != GraphParams::default() {
                 data.graphs.insert(f.path.clone(), f.params);
@@ -261,7 +349,26 @@ impl Segment {
                 .insert(f.path.clone(), VectorData { dims, similarity, quantization, values });
             data.passages.insert(f.path.clone(), rows);
         }
-        file::build(&data)
+        file::build_with_graphs(&data, &held)
+    }
+
+    /// The graph of field `i` over the passages of the live documents, numbered as the file's passages, documents in
+    /// key order and each one's passages in their order (026 FR-028, FR-035): the dump writes it instead of linking
+    /// every passage again. The passages of the versions deleted or replaced since they were linked (tombstones) are
+    /// dropped, and the nodes next to them take their neighbours ([`Hnsw::compacted`]). `None` when the graph lacks
+    /// passages of the file (documents taken from another segment and not linked yet): the file's graph is then linked
+    /// again; one whose passages without a vector the file leaves out is too ([`file::build_with_graphs`]).
+    fn graph_in_file_order(&self, i: usize) -> Option<Hnsw> {
+        if self.stale || !self.carried.is_empty() {
+            return None;
+        }
+        let g = self.graphs.get(i)?;
+        let mut order = Vec::with_capacity(g.owners.len());
+        for stored in self.docs.values() {
+            let &(first, count) = stored.spans.get(i)?;
+            order.extend(first..first + count);
+        }
+        g.hnsw.compacted(&order)
     }
 
     /// The segment of range `[start, end)` that file `bytes` written by [`Segment::dump`] holds,
@@ -273,7 +380,8 @@ impl Segment {
         bytes: &[u8],
     ) -> Result<Segment, DumpError> {
         crate::index::applied_of(bytes)?;
-        let data = File::open(bytes)?.to_data()?;
+        let file = File::open(bytes)?;
+        let data = file.to_data()?;
         let corrupt = |what: &'static str| DumpError::Corrupt(what);
         let mut s = Segment::new(start.to_vec(), end.to_vec(), fields);
         let mut docs = Vec::with_capacity(data.docs.len());
@@ -309,9 +417,24 @@ impl Segment {
             let stored = Stored { doc, bytes, node: 0, spans: Vec::new(), embedded: 0, held };
             s.docs.insert(key, stored);
         }
-        s.rebuild(fields);
+        // The file's graph of each automatic embedding field, when it is the one the segment would link (a graph of
+        // the first components is linked again).
+        let held = fields.iter().map(|f| f.auto.as_ref().and_then(|_| file.vectors(&f.path)));
+        if !s.take_graphs(fields, held.collect()) {
+            s.rebuild(fields);
+        }
         Ok(s)
     }
+}
+
+/// The graph nodes of a segment's documents in key order, by field, before they are linked or taken.
+struct Layout {
+    /// The vector of each node.
+    vectors: Vec<Vec<Option<Vec<f32>>>>,
+    /// What each node stands for.
+    owners: Vec<Vec<Owner>>,
+    /// Per document, its `(first, count)` of nodes in each field and its embedded passages.
+    docs: Vec<(Vec<(u32, u32)>, u64)>,
 }
 
 /// The bytes of the key and the stored bytes of a document.
