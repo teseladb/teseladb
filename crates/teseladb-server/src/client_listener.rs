@@ -550,6 +550,26 @@ fn set_switch_hooks() {
     });
 }
 
+/// Writes a wait for the lock of the node's sessions of 50 ms or more to the node's log (F012): on a shard it blocks the
+/// whole shard in the kernel, which the stall detector does not see, and the node's links can go silent. The line
+/// says how long, on which shard (none off the shards), where the waiter asked for the lock and where it was taken
+/// before, and when the wait ended (`atMs`), to line up with the peers' silent links.
+fn note_lock_wait(wait: teseladb_wire::commands::lock_wait::LockWait) {
+    let at = |l: &std::panic::Location<'_>| format!("{}:{}", l.file(), l.line());
+    let holder = wait.holder.map_or_else(|| "unknown".to_owned(), at);
+    let shard = teseladb_io::engine::wait::this_shard().map_or(-1, i64::from);
+    let at_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    crate::log::defer(crate::log::Pending {
+        id: 0,
+        msg: "a wait for the lock of the node's sessions".to_owned(),
+        attr: format!(
+            "{{\"waitedMs\":{},\"shard\":{shard},\"waiter\":{:?},\"holder\":{holder:?},\"atMs\":{at_ms}}}",
+            wait.waited_ms,
+            at(wait.waiter),
+        ),
+    });
+}
+
 /// The running clients' port.
 pub struct ClientListener {
     addrs: Vec<SocketAddr>,
@@ -612,6 +632,7 @@ impl ClientListener {
         // The long steps of the search indexes (linking and compacting a graph) give the shard back between their
         // parts once the engine asks for it (F012). They never run with the lock of the node's sessions held.
         let _ = teseladb_search::pace::set(teseladb_io::engine::wait::yield_if_asked);
+        let _ = teseladb_wire::commands::lock_wait::set(note_lock_wait);
         set_deep_stack();
         set_js_memory_room();
         teseladb_io::engine::stacks::set_stack_size(ENGINE_COMMAND_STACK);

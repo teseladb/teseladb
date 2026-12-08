@@ -68,6 +68,7 @@ pub mod js;
 pub mod kinds;
 pub mod list_catalog;
 pub mod local_db;
+pub mod lock_wait;
 pub mod maintenance;
 pub mod mapreduce;
 pub mod move_collection;
@@ -1833,9 +1834,25 @@ impl Spill {
 pub type Shared = Mutex<NodeSessions>;
 
 /// Locks the node's cursors and sessions; a command that panicked with the lock held left them
-/// consistent, since every change is one call.
+/// consistent, since every change is one call. A wait for it of [`lock_wait::NOTE_FROM_MS`] or more
+/// is noted with the caller and the last holder (F012); a lock nobody holds costs no clock read.
+#[track_caller]
 pub fn lock(shared: &Shared) -> MutexGuard<'_, NodeSessions> {
-    shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    let at = std::panic::Location::caller();
+    let guard = match shared.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let holder = lock_wait::last_taken();
+            let started = std::time::Instant::now();
+            let guard = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let waited = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            lock_wait::waited(waited, at, holder);
+            guard
+        }
+    };
+    lock_wait::taken(at);
+    guard
 }
 
 /// One command: its database, its document and where it runs.
