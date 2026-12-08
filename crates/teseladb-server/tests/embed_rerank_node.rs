@@ -11,6 +11,10 @@
 #[cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
 mod common;
+/// The static model of the level-1 tests: a `READY` model of the catalog that is not a cross encoder.
+#[cfg(target_os = "linux")]
+#[path = "common/embed.rs"]
+mod embed;
 #[cfg(target_os = "linux")]
 #[path = "common/graph_model.rs"]
 mod graph_model;
@@ -22,10 +26,6 @@ mod onnx;
 #[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
-/// The static model of the level-1 tests: a `READY` model of the catalog that is not a cross encoder.
-#[cfg(target_os = "linux")]
-#[path = "common/embed.rs"]
-mod embed;
 
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};

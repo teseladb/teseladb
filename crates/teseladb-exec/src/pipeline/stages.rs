@@ -588,6 +588,11 @@ impl Facet {
         self.facets.iter().any(|(_, p)| p.starts_with_text())
     }
 
+    /// Its pipelines.
+    pub(crate) fn pipelines(&self) -> impl Iterator<Item = &Pipeline> {
+        self.facets.iter().map(|(_, p)| p)
+    }
+
     /// [`Facet::run`] over documents with metadata, which each facet's stages see.
     pub(crate) fn run_with_meta(
         &self,
@@ -643,6 +648,11 @@ impl Lookup {
     /// Whether it joins by `localField` and `foreignField` alone, with no or an empty pipeline.
     pub(super) fn is_equality(&self) -> bool {
         self.local.is_some() && self.pipeline.as_ref().is_none_or(Pipeline::is_empty)
+    }
+
+    /// Its pipeline, if it has one.
+    pub(crate) fn sub_pipeline(&self) -> Option<&Pipeline> {
+        self.pipeline.as_ref()
     }
 
     /// Reads a `$lookup`.
@@ -989,6 +999,11 @@ pub struct UnionWith {
 }
 
 impl UnionWith {
+    /// Its pipeline.
+    pub(crate) fn sub_pipeline(&self) -> &Pipeline {
+        &self.pipeline
+    }
+
     /// Reads `"coll"` or `{coll, pipeline}`.
     pub fn parse(v: RawValue<'_>, ctx: &Ctx) -> Result<UnionWith, MqlError> {
         match v {

@@ -434,15 +434,31 @@ impl Pipeline {
         Ok(())
     }
 
-    /// The models of its `$rerank` stages, in their order: the node checks each one while the pipeline is planned,
-    /// before it reads any document (`contracts/rerank.md`, «Errores»).
+    /// The models of its `$rerank` stages, those of the pipelines of its `$facet`, `$lookup` and `$unionWith` stages
+    /// included, in their order: the node checks each one while the pipeline is planned, before it reads any document
+    /// (`contracts/rerank.md`, «Errores»).
     #[must_use]
     pub fn rerank_models(&self) -> Vec<&str> {
-        let models = self.stages.iter().filter_map(|st| match st {
-            Stage::Rerank(r) => Some(r.model()),
-            _ => None,
-        });
-        models.collect()
+        let mut models = Vec::new();
+        self.push_rerank_models(&mut models);
+        models
+    }
+
+    /// [`Pipeline::rerank_models`] into `out`.
+    fn push_rerank_models<'p>(&'p self, out: &mut Vec<&'p str>) {
+        for st in &self.stages {
+            match st {
+                Stage::Rerank(r) => out.push(r.model()),
+                Stage::Facet(f) => f.pipelines().for_each(|p| p.push_rerank_models(out)),
+                Stage::Lookup(l) => {
+                    if let Some(p) = l.sub_pipeline() {
+                        p.push_rerank_models(out);
+                    }
+                }
+                Stage::UnionWith(u) => u.sub_pipeline().push_rerank_models(out),
+                _ => {}
+            }
+        }
     }
 
     /// Whether the pipeline starts with a `$match` with `$text`.
