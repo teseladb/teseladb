@@ -8,10 +8,10 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use teseladb_bson::{Document, RawDoc, Value};
+use teseladb_bson::{Document, Limits, RawDoc, Value};
 use teseladb_server::client_listener::ClientConfig;
 use teseladb_server::node::{Node, NodeConfig};
-use teseladb_wire::msg::{HEADER_LEN, Header, OpMsg};
+use teseladb_wire::msg::{HEADER_LEN, Header, MAX_COMMAND_SIZE, OpMsg};
 
 pub const READY: Duration = Duration::from_secs(30);
 
@@ -90,7 +90,9 @@ impl Client {
         let header = Header::parse(&h);
         let mut rest = vec![0u8; header.length as usize - HEADER_LEN];
         self.s.read_exact(&mut rest).unwrap();
-        Document::from(RawDoc::from_bytes(&rest[5..]).unwrap())
+        // A reply may pass a stored document's 16 MiB by 16 KiB, as a driver accepts it: a full batch does.
+        let limits = Limits { max_size: MAX_COMMAND_SIZE, ..Limits::default() };
+        Document::from(RawDoc::from_bytes_with(&rest[5..], limits).unwrap())
     }
 }
 

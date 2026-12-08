@@ -23,6 +23,7 @@ pub mod authorize;
 pub mod authz_collections;
 pub mod authz_writes;
 pub mod balancing;
+pub mod batch_bytes;
 pub mod capped;
 pub mod catalog;
 pub mod change_stream;
