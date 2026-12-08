@@ -29,9 +29,36 @@ pub(super) struct Knn {
     /// `query` with text of the `vectorSearch` operator, over an automatic embedding field (026
     /// FR-038), for the coordinator to embed (FR-039).
     text: Option<QueryText>,
-    k: usize,
+    pub(super) k: usize,
     filter: Option<Box<Operator>>,
     pub(super) score: Score,
+    /// The last of the `k` nearest documents of every segment of the index, when the index has several (F011):
+    /// the operator keeps the documents of its segment that come before it or are it, and not its segment's `k`.
+    pub(super) cut: Option<Cut>,
+}
+
+/// A document of a `knnBeta` or `vectorSearch` operator's ranking over every segment of an index: its similarity
+/// and its key. The ranking is by similarity, best first, and by key between equal ones.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cut {
+    pub(super) score: f32,
+    pub(super) key: Vec<u8>,
+}
+
+impl Cut {
+    /// Whether the document of `key` with similarity `score` ranks before this one or is it.
+    fn admits(&self, score: f32, key: &[u8]) -> bool {
+        match score.total_cmp(&self.score) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Equal => key <= self.key.as_slice(),
+            std::cmp::Ordering::Less => false,
+        }
+    }
+
+    /// The ranking of two documents: `a` first gives `Less`.
+    pub(super) fn order(a: &Cut, b: &Cut) -> std::cmp::Ordering {
+        b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key))
+    }
 }
 
 fn number(v: &Value) -> Option<f64> {
@@ -77,7 +104,7 @@ pub(super) fn parse(index: &MemIndex, d: &Document, path: &str) -> Result<Operat
         Some(_) => return Err(shape(&at("filter"), "must be a document")),
     };
     let score = parse_score(d.get("score"), &at("score"))?;
-    Ok(Operator::Knn(Knn { path: field, vector, text: None, k, filter, score }))
+    Ok(Operator::Knn(Knn { path: field, vector, text: None, k, filter, score, cut: None }))
 }
 
 /// The `vectorSearch` operator of `$search` (measured: it finds and scores as `knnBeta` on a
@@ -148,12 +175,40 @@ impl Knn {
         self.text.as_ref()
     }
 
-    /// The `k` nearest documents of `index` with their scores times `boost`.
+    /// The `k` nearest documents of `index` with their scores times `boost`; with a [`Cut`], those of `index` among
+    /// the `k` nearest of every segment.
     pub(super) fn scores(
         &self,
         index: &MemIndex,
         boost: f32,
     ) -> Result<BTreeMap<u32, f32>, SearchError> {
+        let mut found = self.similarities(index)?;
+        match &self.cut {
+            Some(cut) => {
+                found.retain(|&(doc, s)| index.key_of(doc).is_some_and(|k| cut.admits(s, k)))
+            }
+            None => {
+                found.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                found.truncate(self.k);
+            }
+        }
+        Ok(found.into_iter().map(|(doc, s)| (doc, s * boost)).collect())
+    }
+
+    /// The `k` nearest documents of `index` in the ranking of [`Cut`], for the cut over every segment.
+    pub(super) fn nearest(&self, index: &MemIndex) -> Result<Vec<Cut>, SearchError> {
+        let mut found: Vec<Cut> = self
+            .similarities(index)?
+            .into_iter()
+            .filter_map(|(doc, score)| Some(Cut { score, key: index.key_of(doc)?.to_vec() }))
+            .collect();
+        found.sort_by(Cut::order);
+        found.truncate(self.k);
+        Ok(found)
+    }
+
+    /// The similarity of each document of `index` its `filter` selects to the query vector.
+    fn similarities(&self, index: &MemIndex) -> Result<Vec<(u32, f32)>, SearchError> {
         if self.text.is_some() && self.vector.is_empty() {
             return Err(not_embedded(&self.path));
         }
@@ -183,14 +238,11 @@ impl Knn {
             _ => best_of(index.embedded_of(doc, &self.path)?, &field.similarity, &self.vector)
                 .map(|(s, _)| s),
         };
-        let mut found: Vec<(u32, f32)> = index
+        Ok(index
             .live()
             .filter(|doc| allowed.as_ref().is_none_or(|a| a.contains_key(doc)))
             .filter_map(|doc| Some((doc, score(doc)?)))
-            .collect();
-        found.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        found.truncate(self.k);
-        Ok(found.into_iter().map(|(doc, s)| (doc, s * boost)).collect())
+            .collect())
     }
 }
 
