@@ -1493,9 +1493,11 @@ impl NodeLogic {
         // node acknowledges its index and the leader's round goes now, with what was published
         // just above. An index build makes three such changes, and at a tick of 10 ms each
         // took 16 to 33 ms.
-        if self.catalog.awaits_fence(applied, self.authz.fenced())
+        // The node asks again until its answers carry the fence it waits for (013 FR-012).
+        if let Some(index) = self.catalog.fence_wanted(applied, self.authz.fenced())
             && let Some((me, _)) = &self.me
         {
+            self.authz.want_fenced(index);
             let out = self.authz.tick(&mut self.core, *me, self.now);
             self.outbound.extend(out);
         }
@@ -1724,7 +1726,7 @@ impl NodeLogic {
                 let _ = reply.send(CatalogAnswer::Refused(refused));
             }
             CatalogReq::Security(cmd) => {
-                let fence = takes_away(&cmd);
+                let fence = changes_principals(&cmd);
                 self.catalog_change(cmd.encode(), reply);
                 if fence {
                     self.catalog.fence_last();
@@ -2353,12 +2355,17 @@ impl NodeLogic {
     }
 }
 
-/// Whether a change of users and roles may take privileges away (013 FR-012): any that changes
-/// or removes an existing user or role, so that it answers only once fenced. Creating one does not.
-fn takes_away(cmd: &Group0Command) -> bool {
+/// Whether `cmd` changes users or roles (013 FR-012), so that it answers only once fenced: every
+/// node applied it or lost its lease. One that takes privileges away must not answer while a node
+/// still authorizes with the old ones; one that makes a user, or makes it again with another
+/// password, must not answer while a node would still refuse its login. The drivers sign in through
+/// any node: the Ruby driver's runner made its user through one node and got
+/// `AuthenticationFailed` from another whose copy of Group 0 was behind (026 drivers' battery,
+/// 7-12-2026).
+fn changes_principals(cmd: &Group0Command) -> bool {
     match cmd {
-        Group0Command::Idempotent { cmd, .. } => takes_away(cmd),
-        Group0Command::Security(ops) => ops.iter().any(|op| op.expect != Expect::Absent),
+        Group0Command::Idempotent { cmd, .. } => changes_principals(cmd),
+        Group0Command::Security(ops) => !ops.is_empty(),
         _ => false,
     }
 }
@@ -3744,7 +3751,14 @@ mod tests {
         let [teseladb_bson::Value::Document(op)] = &ops[..] else { panic!("{ops:?}") };
         assert_eq!(op.get("opid"), Some(&teseladb_bson::Value::from("node2:1")));
         assert_eq!(op.get("op"), Some(&teseladb_bson::Value::from("query")));
-        // Users and roles: a user created through Group 0 is read and listed on every node.
+        // Users and roles: a user created through Group 0 is read and listed on every node. Every
+        // change of them waits for the authorization fence, which core 0 of every real node
+        // runs knowing itself; the nodes of this harness do not.
+        for id in [1, 2] {
+            if c.logic(id).me.is_none() {
+                c.logic(id).me = Some((NodeId(id), NodeAddrs::default()));
+            }
+        }
         let user_doc = |name: &str| {
             teseladb_bson::Document::new()
                 .with("_id", format!("admin.{name}"))
@@ -3774,13 +3788,7 @@ mod tests {
         c.logic(2).on_message(NodeMsg::Catalog(one(), tx), now);
         assert_eq!(rx.try_recv().unwrap(), CatalogAnswer::Principals(vec![user_doc("ana")]));
         // Removing a user takes privileges away: its answer waits for the authorization fence,
-        // proposed on the leader or forwarded to it (013 FR-012).
-        // Core 0 of every real node knows itself; the nodes of this harness do not.
-        for id in [1, 2] {
-            if c.logic(id).me.is_none() {
-                c.logic(id).me = Some((NodeId(id), NodeAddrs::default()));
-            }
-        }
+        // proposed on the leader or forwarded to it (013 FR-012), as making one does.
         let start = c.now;
         for (node, name) in [(1, "bea"), (2, "ana")] {
             if name == "bea" {

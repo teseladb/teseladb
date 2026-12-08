@@ -133,23 +133,34 @@ enum Resolved {
     User { privileges: Vec<Privilege>, roles: Vec<RoleName> },
 }
 
+/// Waits for this node's authorization lease (013 FR-012): with it, the node's copy of the users,
+/// roles and catalog holds every change the fence passed. A lease that lapsed may be on its way:
+/// on a loaded machine its renewal comes late. The wait lasts up to one lease, then the command is
+/// refused as a node cut off from Group 0 refuses it (DV-098). The refusal names the users and roles
+/// when the node authorizes (`users`), and the catalog when it does not (F012).
+pub(crate) fn await_lease<B: Backend + ?Sized>(
+    backend: &mut B,
+    users: bool,
+) -> Result<(), CommandError> {
+    let give_up = backend.now_ms().saturating_add(teseladb_auth::fence::AUTH_LEASE_MS);
+    while !backend.authorization_lease() {
+        if backend.now_ms() >= give_up || !backend.pause() {
+            let behind = if users { LEASE_LOST } else { CATALOG_BEHIND };
+            return Err(CommandError::new(NOT_PRIMARY_OR_SECONDARY, behind));
+        }
+    }
+    Ok(())
+}
+
 /// [`privileges_of`] with the user's direct roles, which [`authorize`] checks the command against.
 fn resolve<B: Backend + ?Sized>(
     conn: &Connection,
     backend: &mut B,
 ) -> Result<Resolved, CommandError> {
-    // A lease that lapsed may be on its way: on a loaded machine its renewal comes late. The
-    // command waits up to one lease for it, then refuses, as a node cut off from Group 0 does
-    // (DV-098). Also without authorization: the lease says this node's copy of the catalog holds
-    // every change the fence passed, and a node whose copy was behind wrote without a validator
+    // Also without authorization: the lease says this node's copy of the catalog holds every
+    // change the fence passed, and a node whose copy was behind wrote without a validator
     // `collMod` had set and answered on another node (007 FR-001).
-    let give_up = backend.now_ms().saturating_add(teseladb_auth::fence::AUTH_LEASE_MS);
-    while !backend.authorization_lease() {
-        if backend.now_ms() >= give_up || !backend.pause() {
-            let behind = if conn.auth.required { LEASE_LOST } else { CATALOG_BEHIND };
-            return Err(CommandError::new(NOT_PRIMARY_OR_SECONDARY, behind));
-        }
-    }
+    await_lease(backend, conn.auth.required)?;
     if !conn.auth.required {
         return Ok(Resolved::NotRequired);
     }

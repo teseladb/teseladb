@@ -14,11 +14,17 @@ pub(super) fn login_fault(e: CommandError) -> CommandError {
     }
 }
 
-/// User `name` acquired for a login: see [`acquire`] and [`login_fault`].
+/// User `name` acquired for a login: see [`acquire`] and [`login_fault`]. The login reads the
+/// node's copy of the users once the node holds its authorization lease, as a command does (013
+/// FR-012): a node whose copy was behind a user made on another node answered that user's
+/// `saslStart` with `AuthenticationFailed` (the Ruby driver's runner, 026 drivers' battery,
+/// 7-12-2026).
 pub(super) fn login_user<B: Backend + ?Sized>(
     backend: &mut B,
     name: &UserName,
 ) -> Result<Option<User>, CommandError> {
+    // A login reads the users: without the lease it names them.
+    super::super::authorize::await_lease(backend, true)?;
     acquire(backend, name).map_err(login_fault)
 }
 

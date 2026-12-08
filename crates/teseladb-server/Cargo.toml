@@ -173,6 +173,10 @@ name = "tenant_access"
 harness = false
 
 [[test]]
+name = "logins_cluster"
+harness = false
+
+[[test]]
 name = "tenant_rate_limits"
 harness = false
 

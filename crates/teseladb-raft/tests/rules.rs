@@ -148,6 +148,28 @@ fn vote_rejections_for_each_reason() {
     }
 }
 
+/// A replica created now (the half of a cut, 007 SC-002) votes without the start-up wait: it never
+/// acknowledged a leader's round, so no lease rests on it. Once it hears a leader, the lease rule
+/// holds its vote as any other's. A replica that has voted or seen a term is not new: it keeps the
+/// wait.
+#[test]
+fn a_replica_created_now_votes_at_once_until_it_hears_a_leader() {
+    let granted = |rd: &Ready| out(rd).iter().any(|m| m.ty == MessageType::VoteResp && !m.reject);
+    let mut n = One::new(1, &[1, 2, 3], &[], &[], HardState::default(), cfg);
+    n.raw.created_new();
+    assert!(granted(&n.step(vote_req(2, 1, 0, 0))), "a new replica votes at once");
+    let mut heard = One::new(1, &[1, 2, 3], &[], &[], HardState::default(), cfg);
+    heard.raw.created_new();
+    let mut beat = msg(MessageType::Heartbeat, 2, 1, 1);
+    beat.commit = 0;
+    heard.step(beat);
+    assert!(!granted(&heard.step(vote_req(3, 2, 0, 0))), "it heard leader 2: no vote for 3");
+    let hs = HardState { term: 2, vote: NodeId(0), commit: 0 };
+    let mut restarted = One::new(1, &[1, 2, 3], &[], &[1, 2], hs, cfg);
+    restarted.raw.created_new();
+    assert!(!granted(&restarted.step(vote_req(2, 3, 2, 2))), "a replica with a term waits");
+}
+
 #[test]
 fn followers_handle_old_and_duplicate_appends_and_snapshots() {
     let hs = HardState { term: 3, vote: NodeId(0), commit: 3 };

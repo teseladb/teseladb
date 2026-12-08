@@ -88,6 +88,8 @@ pub struct LeaseDriver {
     table: Option<(FenceTable, u64)>,
     fenced: u64,
     held: HeldAsks,
+    /// The index a change this node waits for needs fenced ([`LeaseDriver::want_fenced`]).
+    wanted: u64,
 }
 
 impl LeaseDriver {
@@ -109,6 +111,11 @@ impl LeaseDriver {
     /// The index up to which changes of users and roles are fenced.
     pub fn fenced(&self) -> u64 {
         self.fenced
+    }
+
+    /// A change this node waits for answers once the fence passes `index` (FR-012).
+    pub fn want_fenced(&mut self, index: u64) {
+        self.wanted = self.wanted.max(index);
     }
 
     /// Whether the node keeps a table as Group 0's leader.
@@ -161,7 +168,15 @@ impl LeaseDriver {
         // the leader holds one request of each node, and a second one would replace it before
         // its round came back.
         let ahead = applied > self.acknowledged && !self.lease.awaits_answer(now);
-        if now_ns >= self.next_ns || ahead {
+        // A change of this node waits for a fence its last answer did not carry: it asks again
+        // once that answer came, and the next one carries what the others acknowledged since.
+        // Asked again only at the next period, every `create` and `drop` taken by a node that did
+        // not lead Group 0 waited about 500 ms (lane e026-jz).
+        let chase = self.wanted > self.fenced
+            && v.applied >= self.wanted
+            && self.table.is_none()
+            && !self.lease.awaits_answer(now);
+        if now_ns >= self.next_ns || ahead || chase {
             self.next_ns = now_ns.saturating_add(self.ask_every_ns);
             let seq = self.lease.ask(now);
             self.acknowledged = applied;

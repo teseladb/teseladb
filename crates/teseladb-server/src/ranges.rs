@@ -953,6 +953,15 @@ impl Replicas {
             }
             tell_open(&mut self.open_told, g, here, "opened");
             self.open_told.remove(&g);
+            // A half born on another core of this node for this one (FR-040), cut by this node's
+            // leader of its parent, stands at once as the half that stays does (SC-002): left to
+            // the election timeout it served nothing for 150 to 250 ms after its import.
+            if let Some((parent, _)) = born
+                && core.status(parent).is_none()
+                && self.leads_by_hint(parent)
+            {
+                core.stand_born_here(g);
+            }
             if waits_data {
                 self.hosting.0.await_data(d.group);
             }
@@ -1053,6 +1062,11 @@ impl Replicas {
                 && (hosting.others(l.group, here)
                     || (!hosting.holds(l.group, here) && l.core != here))
         })
+    }
+
+    /// Whether Group 0 names this node as the leader of range `g` (its published leader).
+    fn leads_by_hint(&self, g: GroupId) -> bool {
+        self.all.iter().any(|d| d.group == g && d.leader_hint == Some(self.me))
     }
 
     /// The ranges born here from a cut that Group 0 moves to another core before they started,
