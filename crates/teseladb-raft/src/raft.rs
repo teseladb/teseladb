@@ -800,6 +800,17 @@ impl RawNode {
         }
     }
 
+    /// A replica created now, with a log that starts at the group's first entry (the half of a
+    /// cut, 007 SC-002), votes without waiting the boot's election timeout. That wait is for a
+    /// replica that restarted: before it, it may have acknowledged a leader's rounds, a lease may
+    /// rest on them, and it no longer knows. A replica that never existed acknowledged nothing,
+    /// and once it hears a leader the lease rule holds its vote as for any other.
+    pub fn created_new(&mut self) {
+        if self.term == 0 && self.vote.0 == 0 {
+            self.ticks_since_boot = self.ticks_since_boot.max(self.cfg.election_ticks_max);
+        }
+    }
+
     /// The leader this replica knows (0: none).
     #[must_use]
     pub fn leader(&self) -> NodeId {

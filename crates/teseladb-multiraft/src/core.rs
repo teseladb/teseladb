@@ -532,7 +532,20 @@ pub struct MultiRaftCore<S: StateMachine> {
     /// The term and the leader a replica knew when it was closed or handed over: opened again
     /// (here or on the core it was handed to), it starts knowing that leader.
     known_leaders: BTreeMap<GroupId, (u64, NodeId)>,
+    /// The halves of cuts this node's replica of the parent led, in the term that proposed the
+    /// cut, that stand for election until they have a leader, with the ticks they may still
+    /// stand for ([`BORN_STAND_TICKS`]).
+    born_standing: BTreeMap<GroupId, u32>,
 }
+
+/// The ticks the half of a cut stands for election again and again on the node that cut it, as
+/// long as the election timeout's lower bound (`RaftConfig::election_ticks_min`): the other
+/// replicas create the half when they apply the cut, a moment after this one, and drop the votes
+/// asked before (007 SC-002). Past it, the election timeout goes on as for any group.
+pub const BORN_STAND_TICKS: u32 = 15;
+
+/// The ticks between two stands of such a half: a vote's answer has one tick to come.
+pub const BORN_STAND_EVERY: u32 = 2;
 
 /// Leader changes a core keeps while its host does not take them: the oldest go first.
 const CORE_LEADER_CHANGES_KEPT: usize = 4096;
@@ -601,6 +614,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
             observations: Vec::new(),
             leader_changes: VecDeque::new(),
             known_leaders: BTreeMap::new(),
+            born_standing: BTreeMap::new(),
             rolled_back: Vec::new(),
             rolled_counts: (0, 0, 0),
             reassembly: Reassembly::default(),
@@ -701,7 +715,79 @@ impl<S: StateMachine> MultiRaftCore<S> {
             self.led.remove(&g);
             self.known_leaders.remove(&g);
         }
+        // The node whose replica of the parent proposed the cut, and still leads in that term,
+        // stands at once (007 SC-002): left to the election timeout, the half had no leader for
+        // 150 to 300 ms, and every operation on its keys waited for one.
+        // Each replica of the half votes at once: none of them ever acknowledged a leader of it.
+        if new && let Some(grp) = self.groups.get_mut(&g) {
+            grp.raw.created_new();
+        }
+        // Without the lease of the parent too: the stand only decides who leads first, and the
+        // read cache of FR-005 still asks `leads_cut` when the half wins.
+        let parent_leads = self.groups.get(&parent).is_some_and(|pg| pg.raw.role() == Role::Leader);
+        if new && created.is_ok() && parent_leads {
+            self.born_standing.insert(g, BORN_STAND_TICKS);
+            self.stand_born(g);
+        }
         created
+    }
+
+    /// The half of a cut `g`, just created here from files another core of the node exported
+    /// (007 FR-040), stands at once and again as one created on the parent's core does
+    /// ([`BORN_STAND_TICKS`]): the host calls it on the node whose replica of the parent leads.
+    /// A group that has a term already, or a leader, is left alone.
+    pub fn stand_born_here(&mut self, g: GroupId) {
+        let fresh = self.groups.get(&g).is_some_and(|grp| {
+            grp.raw.status(&GroupStore::new(&self.store, g)).hard_state.term == 0
+                && grp.raw.leader().0 == 0
+        });
+        if fresh {
+            self.born_standing.insert(g, BORN_STAND_TICKS);
+            self.stand_born(g);
+        }
+    }
+
+    /// Whether this core's replica of `parent` leads, with its lease, the term of entry `cut`.
+    fn leads_cut(&self, parent: GroupId, cut: u64) -> bool {
+        let (Some(pg), Some(plog)) = (self.groups.get(&parent), self.store.group(parent)) else {
+            return false;
+        };
+        let st = pg.raw.status(&GroupStore::new(&self.store, parent));
+        st.role == Role::Leader
+            && pg.raw.can_lease_read(self.now)
+            && plog.term(cut) == Some(st.hard_state.term)
+    }
+
+    /// The half of a cut `g` stands for election (see [`BORN_STAND_TICKS`]).
+    fn stand_born(&mut self, g: GroupId) {
+        let Some(grp) = self.groups.get_mut(&g) else { return };
+        grp.raw.campaign_now(&GroupStore::new(&self.store, g), &mut self.rng);
+        self.drive(g);
+    }
+
+    /// At each tick, the halves of cuts that still have no leader stand again, every
+    /// [`BORN_STAND_EVERY`] ticks, for at most [`BORN_STAND_TICKS`].
+    fn stand_born_again(&mut self) {
+        if self.born_standing.is_empty() {
+            return;
+        }
+        let mut again = Vec::new();
+        let (groups, store) = (&self.groups, &self.store);
+        self.born_standing.retain(|g, left| {
+            let Some(grp) = groups.get(g) else { return false };
+            let st = grp.raw.status(&GroupStore::new(store, *g));
+            if st.role == Role::Leader || grp.raw.leader().0 != 0 || *left == 0 {
+                return false;
+            }
+            *left -= 1;
+            if (BORN_STAND_TICKS - *left).is_multiple_of(BORN_STAND_EVERY) {
+                again.push(*g);
+            }
+            true
+        });
+        for g in again {
+            self.stand_born(g);
+        }
     }
 
     fn raft_cfg(&self) -> RaftConfig {
@@ -1257,6 +1343,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
             self.snapshot_by_age(g, now);
             self.drive(g);
         }
+        self.stand_born_again();
         self.retry_reads();
         let stale: Vec<(GroupId, NodeId)> = self
             .sending
@@ -1946,15 +2033,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
             at -= 1;
         }
         let last = log.term(at);
-        let parent_led = led.parent.is_none_or(|(p, cut)| {
-            let (Some(pg), Some(plog)) = (self.groups.get(&p), self.store.group(p)) else {
-                return false;
-            };
-            let st = pg.raw.status(&GroupStore::new(&self.store, p));
-            st.role == Role::Leader
-                && pg.raw.can_lease_read(self.now)
-                && plog.term(cut) == Some(st.hard_state.term)
-        });
+        let parent_led = led.parent.is_none_or(|(p, cut)| self.leads_cut(p, cut));
         last == Some(led.term) && parent_led
     }
 

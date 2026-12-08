@@ -67,6 +67,10 @@ fn main() {
                 "a_drop_answers_at_once_while_the_ranges_of_its_collection_are_cut_and_moved",
                 a_drop_answers_at_once_while_the_ranges_of_its_collection_are_cut_and_moved,
             ),
+            (
+                "the_first_operations_on_a_new_collection_answer_at_once",
+                the_first_operations_on_a_new_collection_answer_at_once,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -865,6 +869,115 @@ fn a_drop_answers_at_once_while_the_ranges_of_its_collection_are_cut_and_moved()
     }
     drop(clients);
     assert!(wrong.is_empty(), "{} wrong answers: {wrong:#?}", wrong.len());
+    assert!(nodes.into_iter().map(NodeProc::stop).all(|s| s.success()));
+}
+
+/// How many collections the first-operations test makes, and for how long it times the
+/// operations on each after its first write.
+#[cfg(target_os = "linux")]
+const FIRST_ROUNDS: usize = 12;
+#[cfg(target_os = "linux")]
+const FIRST_WINDOW: Duration = Duration::from_millis(1_500);
+
+/// The p99 the first operations on a new collection must keep (007 SC-002: a cut stops no
+/// write for more than 50 ms p99), and the slowest any of them may take: the Python driver's
+/// tests give a command 100 ms of socket time.
+#[cfg(target_os = "linux")]
+const FIRST_P99: Duration = Duration::from_millis(50);
+#[cfg(target_os = "linux")]
+const FIRST_MOST: Duration = Duration::from_millis(100);
+
+/// The operations a driver's test sends right after it made its collection, on any node: a
+/// count, a distinct, a find, a delete that matches nothing, a one-document insert and
+/// `listDatabases` with sizes.
+#[cfg(target_os = "linux")]
+fn first_operations(coll: &str, id: i32) -> Vec<(&'static str, &'static str, Document)> {
+    let none = Document::new().with("q", Document::new().with("_id", -1)).with("limit", 0);
+    vec![
+        ("count", "fresh", Document::new().with("count", coll)),
+        ("distinct", "fresh", Document::new().with("distinct", coll).with("key", "v")),
+        ("find", "fresh", Document::new().with("find", coll).with("filter", Document::new())),
+        (
+            "deleteMany",
+            "fresh",
+            Document::new()
+                .with("delete", coll)
+                .with("deletes", Value::Array(vec![Value::Document(none)])),
+        ),
+        (
+            "insert",
+            "fresh",
+            Document::new().with("insert", coll).with("documents", docs(id..id + 1)),
+        ),
+        (
+            "listDatabases",
+            "admin",
+            Document::new().with("listDatabases", 1).with("nameOnly", false),
+        ),
+    ]
+}
+
+/// The first operations on a small collection just made answer within the budgets of a write
+/// and a read while its ranges are cut at its partitions and moved between cores (007 FR-040,
+/// FR-011, SC-002): in the drivers' runs of 7-12-2026 they took 130 to 1 800 ms on the server
+/// (the Go driver's `listDatabases` 955 ms and `deleteMany` 1 008 ms against their `maxTimeMS`,
+/// the Python driver's retries against a socket time of 100 ms).
+#[cfg(target_os = "linux")]
+fn the_first_operations_on_a_new_collection_answer_at_once() {
+    let opts = DevOpts { nodes: 3, cores: 2, port: 0, test_commands: false };
+    let nodes = teseladb_server::dev::start(
+        std::path::Path::new(env!("CARGO_BIN_EXE_teseladb")),
+        &opts,
+        None,
+    )
+    .unwrap();
+    changes_on_every_node(&nodes);
+    // Each test of a driver drops its collection and makes it again under the same name: the
+    // dropped one's ranges merge and move while the new one's are cut and moved. No threads keep
+    // the processors busy here: a node whose process the host held up for a third of a second
+    // re-elected all its ranges (diag10 of lane e026-jz), which says nothing of the cuts.
+    let mut clients: Vec<Client> = nodes.iter().map(Client::new).collect();
+    let (mut took, mut slow) = (Vec::new(), Vec::new());
+    for round in 0..FIRST_ROUNDS {
+        let coll = format!("first{}", round % 2);
+        let coll = coll.as_str();
+        let on = round % 3;
+        prompt(&mut clients[on], Document::new().with("drop", coll));
+        // Made with `create` and then filled, as the unified runners make theirs: a collection
+        // a write makes has one partition, and nothing of it is cut.
+        prompt(&mut clients[on], Document::new().with("create", coll));
+        prompt(
+            &mut clients[on],
+            Document::new().with("insert", coll).with("documents", docs(0..5)),
+        );
+        let made = Instant::now();
+        let mut id = 1_000;
+        while made.elapsed() < FIRST_WINDOW {
+            for (k, (name, db, cmd)) in first_operations(coll, id).into_iter().enumerate() {
+                let by = (on + k) % 3;
+                let t = Instant::now();
+                let r = clients[by].run(db, cmd);
+                let d = t.elapsed();
+                assert!(ok(&r), "round {round}: {name} on node {by}: {r:?} after {d:?}");
+                took.push(d);
+                if d > FIRST_MOST {
+                    let at = made.elapsed();
+                    slow.push(format!("round {round}: {name} on node {by} {d:?}, {at:?} in"));
+                }
+                id += 1;
+            }
+        }
+    }
+    took.sort();
+    let p99 = took[took.len() * 99 / 100];
+    let (p50, most) = (took[took.len() / 2], took[took.len() - 1]);
+    drop(clients);
+    assert!(
+        p99 <= FIRST_P99 && slow.is_empty(),
+        "{} operations, p50 {p50:?}, p99 {p99:?}, most {most:?}; {} slow: {slow:#?}",
+        took.len(),
+        slow.len()
+    );
     assert!(nodes.into_iter().map(NodeProc::stop).all(|s| s.success()));
 }
 
