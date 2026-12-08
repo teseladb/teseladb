@@ -1344,9 +1344,10 @@ fn give_back_with(
     }
     search.embedded.insert(id, embedded_through(&built));
     search.built.insert(id, built);
-    // The store takes the bytes without waiting for the disk (see [`SegmentStore`]).
+    // The bytes were made off the shard above; the store takes them as any other file it is given to make
+    // ([`SegmentStore::put_made`], F012), in the order of the changes and without waiting for the disk.
     if let (Some(store), Some(file)) = (&search.store, file) {
-        store.put(&id, &file).map_err(|e| {
+        store.put_made(&id, Box::new(move || file)).map_err(|e| {
             CommandError::new(INTERNAL_ERROR, format!("cannot write a search segment: {e}"))
         })?;
     }
