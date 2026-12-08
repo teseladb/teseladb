@@ -5,7 +5,7 @@
 mod common;
 
 use common::{check_all, get, open, small, ts};
-use teseladb_lsm::{Lsm, LsmConfig};
+use teseladb_lsm::{Commit, GcTable, Kind, Lsm, LsmConfig, Step};
 use teseladb_raftlog::MemDisk;
 use teseladb_types::{GroupId, Nanos};
 
@@ -95,6 +95,136 @@ fn with_a_level_0_limit_level_0_goes_down_once_it_holds_that_many_files() {
     let view = lsm.view();
     let row = get(&mut lsm, &mut disk, &view, &key(10), ts(10, 0)).expect("a version");
     assert_eq!(row.1, ts(2, 0));
+}
+
+/// Puts one version of key `k` at mark `at` and flushes it into a file of level 0 of its own.
+fn flush_one(lsm: &mut Lsm, disk: &mut MemDisk, index: &mut u64, k: &[u8], at: u64) {
+    *index += 1;
+    lsm.put(G, *index, k, ts(at, 0), &[at as u8; 60]).unwrap();
+    lsm.flush();
+    lsm.run_io(disk, Nanos::ZERO);
+}
+
+/// F018 of the functional tests: a tier of level 0 that holds the `Retract` of an intent but not the older file of
+/// level 0 with the intent is not the bottommost compaction of those keys, even with nothing of them in the levels
+/// below. Before, the tier took itself for the last one and dropped the `Retract`: the resolved intent showed again,
+/// to reads and to the change streams, whose resolved mark stayed below it for good (a range's lag of minutes, and
+/// every search of its collection waiting for that mark).
+#[test]
+fn a_tier_keeps_the_retract_of_an_intent_in_an_older_file_of_level_0() {
+    let mut disk = MemDisk::new();
+    let cfg = cfg();
+    let mut lsm = open(&cfg, &mut disk);
+    let mut index = 0;
+    // Level 1 holds other keys only (`k…`), heavier than level 0: the flushes after join in tiers of level 0.
+    for round in 0..4 {
+        flush(&mut lsm, &mut disk, &mut index, round * 1000..(round + 1) * 1000, 1);
+    }
+    assert_eq!(lsm.metrics().level_files[0], 0);
+    // An intent at mark 10 with many other versions: a file of level 0 too large for the tiers of the small
+    // flushes after it.
+    for i in 0..400u64 {
+        index += 1;
+        lsm.put(G, index, format!("y{i:05}").as_bytes(), ts(10, 0), &[7; 60]).unwrap();
+    }
+    index += 1;
+    lsm.put_intent(G, index, b"z", ts(10, 0), b"intent").unwrap();
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    // Its transaction commits at mark 11: the `Retract` of the intent and the commit, in a small flush.
+    index += 1;
+    let commit = Commit { ts: ts(11, 0), kind: Kind::Put, value: b"committed" };
+    lsm.resolve_intent(G, index, b"z", ts(10, 0), Some(commit)).unwrap();
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    // Small flushes of keys between the two: with the one above, a tier of level 0 without the intent's file.
+    for (i, k) in [b"y99990", b"y99991", b"y99992", b"y99993"].iter().enumerate() {
+        flush_one(&mut lsm, &mut disk, &mut index, *k, 12 + i as u64);
+    }
+    let m = lsm.metrics();
+    assert!(m.compactions_total > 1, "the tier ran: {m:?}");
+    assert!(m.level_files[0] >= 2, "the intent's file stayed apart: {m:?}");
+    let view = lsm.view();
+    let row = get(&mut lsm, &mut disk, &view, b"z", ts(20, 0)).expect("a version");
+    assert_eq!((row.1, row.2), (ts(11, 0), Kind::Put), "the commit reads, not the intent");
+    let mut s = view.scan_time(b"z", b"z\0", ts(0, 0), ts(20, 0));
+    let mut kinds = Vec::new();
+    loop {
+        match s.next(&mut lsm) {
+            Step::Item(i) => kinds.push((i.ts, i.kind)),
+            Step::Miss(_) => {
+                lsm.run_io(&mut disk, Nanos::ZERO);
+            }
+            Step::Done => break,
+            Step::Failed(e) => panic!("{e}"),
+        }
+    }
+    assert_eq!(kinds, vec![(ts(11, 0), Kind::Put)], "a change stream sees no intent left");
+}
+
+/// The same tier with a deletion below the GC threshold: it keeps it, so the version it deleted in the older file of
+/// level 0 does not show again.
+#[test]
+fn a_tier_keeps_a_deletion_over_a_version_in_an_older_file_of_level_0() {
+    let mut disk = MemDisk::new();
+    let cfg = cfg();
+    let mut lsm = open(&cfg, &mut disk);
+    let mut index = 0;
+    for round in 0..4 {
+        flush(&mut lsm, &mut disk, &mut index, round * 1000..(round + 1) * 1000, 1);
+    }
+    lsm.set_gc_thresholds(GcTable::new(vec![(b"y".to_vec(), b"{".to_vec(), ts(100, 0))]));
+    for i in 0..400u64 {
+        index += 1;
+        lsm.put(G, index, format!("y{i:05}").as_bytes(), ts(10, 0), &[7; 60]).unwrap();
+    }
+    flush_one(&mut lsm, &mut disk, &mut index, b"z", 10);
+    index += 1;
+    lsm.delete(G, index, b"z", ts(11, 0)).unwrap();
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    for (i, k) in [b"y99990", b"y99991", b"y99992", b"y99993"].iter().enumerate() {
+        flush_one(&mut lsm, &mut disk, &mut index, *k, 12 + i as u64);
+    }
+    let m = lsm.metrics();
+    assert!(m.level_files[0] >= 2, "the older file stayed apart: {m:?}");
+    let view = lsm.view();
+    let row = get(&mut lsm, &mut disk, &view, b"z", ts(20, 0));
+    assert!(
+        row.as_ref().is_none_or(|r| r.2 == Kind::Delete),
+        "the deleted version shows again: {row:?}"
+    );
+}
+
+/// The same tier with a range tombstone below the GC threshold: it keeps it, so the versions it hides in the older
+/// file of level 0 do not show again.
+#[test]
+fn a_tier_keeps_a_range_tombstone_over_versions_in_an_older_file_of_level_0() {
+    let mut disk = MemDisk::new();
+    let cfg = cfg();
+    let mut lsm = open(&cfg, &mut disk);
+    let mut index = 0;
+    for round in 0..4 {
+        flush(&mut lsm, &mut disk, &mut index, round * 1000..(round + 1) * 1000, 1);
+    }
+    lsm.set_gc_thresholds(GcTable::new(vec![(b"y".to_vec(), b"{".to_vec(), ts(100, 0))]));
+    for i in 0..400u64 {
+        index += 1;
+        lsm.put(G, index, format!("y{i:05}").as_bytes(), ts(10, 0), &[7; 60]).unwrap();
+    }
+    flush_one(&mut lsm, &mut disk, &mut index, b"z", 10);
+    index += 1;
+    lsm.delete_range(G, index, b"z", b"z\0", ts(11, 0)).unwrap();
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    for (i, k) in [b"y99990", b"y99991", b"y99992", b"y99993"].iter().enumerate() {
+        flush_one(&mut lsm, &mut disk, &mut index, *k, 12 + i as u64);
+    }
+    let m = lsm.metrics();
+    assert!(m.level_files[0] >= 2, "the older file stayed apart: {m:?}");
+    let view = lsm.view();
+    let row = get(&mut lsm, &mut disk, &view, b"z", ts(20, 0));
+    assert!(row.is_none(), "the version the range tombstone hid shows again: {row:?}");
 }
 
 /// A tier is never joined above a newer file: a version written later always wins, also after

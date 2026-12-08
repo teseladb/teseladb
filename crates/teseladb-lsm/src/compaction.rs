@@ -107,7 +107,13 @@ fn plan(v: &Version, inputs: Vec<(u8, Arc<Table>)>, output_level: usize) -> Plan
     let (lo, hi) = span(&inputs);
     let files: Vec<Arc<Table>> =
         (output_level + 1..v.levels.len()).flat_map(|l| v.overlapping(l, &lo, &hi)).collect();
-    let bottommost = files.is_empty();
+    // A tier of level 0 (FR-036) writes above the older files of level 0 it leaves out, which may hold older
+    // versions of its keys: an intent whose `Retract` it holds, a version under its deletion (F018).
+    let older_in_level_0 = output_level == 0
+        && v.overlapping(0, &lo, &hi)
+            .iter()
+            .any(|t| !inputs.iter().any(|(_, i)| Arc::ptr_eq(i, t)));
+    let bottommost = files.is_empty() && !older_in_level_0;
     let below = (output_level > 0).then_some(files);
     Plan {
         inputs,
