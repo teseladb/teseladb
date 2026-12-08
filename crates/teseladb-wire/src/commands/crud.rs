@@ -33,7 +33,7 @@ use crate::concerns::{self, WriteConcernArgs, write_concern_error};
 use crate::error::{
     BAD_VALUE, CONSTANTS_ONLY_FOR_PIPELINE, CommandError, DOLLAR_PREFIXED_FIELD_NAME,
     FAILED_TO_PARSE, IDL_UNKNOWN_FIELD, INVALID_ID_FIELD, INVALID_LENGTH, MAX_TIME_MS_EXPIRED,
-    TRANSACTION_TOO_OLD, UNSATISFIABLE_WRITE_CONCERN,
+    TRANSACTION_TOO_OLD, UNRECOGNIZED_STAGE, UNSATISFIABLE_WRITE_CONCERN,
 };
 use crate::msg::command_limits;
 use crate::types::{BULK_SAFE_BOOL_TYPES, WRITE_SAFE_BOOL_TYPES, wrong_type};
@@ -1646,17 +1646,33 @@ fn statement_vars(vars: Option<&Document>, flags: &UpdateFlags) -> Option<Docume
 }
 
 /// The reference router 9.0 refuses the whole command when an update is neither a document nor a
-/// pipeline (measured).
+/// pipeline (measured), and when a pipeline names a stage it does not know (40324: the drivers'
+/// command logging tests expect such an update to fail as a command).
 fn check_updates(items: &[Value]) -> Result<(), CommandError> {
     let bad = items.iter().any(|i| {
         matches!(i, Value::Document(d) if d.get("u").is_some_and(|u| !matches!(u, Value::Document(_) | Value::Array(_))))
     });
-    match bad {
-        true => Err(CommandError::new(
+    if bad {
+        return Err(CommandError::new(
             FAILED_TO_PARSE,
             "Update argument must be either an object or an array",
+        ));
+    }
+    items.iter().try_for_each(|i| match i {
+        Value::Document(d) => d.get("u").map_or(Ok(()), refuse_unrecognized_stage),
+        _ => Ok(()),
+    })
+}
+
+/// Refuses update `u` when it is a pipeline with a stage the reference server does not know
+/// (40324), which fails the whole command.
+fn refuse_unrecognized_stage(u: &Value) -> Result<(), CommandError> {
+    match super::engines::unrecognized_update_stage(u) {
+        Some(name) => Err(CommandError::new(
+            UNRECOGNIZED_STAGE,
+            super::engines::unrecognized_stage_message(&name),
         )),
-        false => Ok(()),
+        None => Ok(()),
     }
 }
 
@@ -1877,6 +1893,10 @@ pub fn find_and_modify<B: Backend + ?Sized>(
             ));
         }
         _ => {}
+    }
+    // A stage the reference server does not know fails the command before any document is read.
+    if let Some(u) = &update {
+        refuse_unrecognized_stage(u)?;
     }
     let fields = args::doc(cmd, name, "fields")?.cloned();
     // The projection is read before anything is written (measured).

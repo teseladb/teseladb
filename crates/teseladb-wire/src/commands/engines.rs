@@ -264,13 +264,47 @@ pub(crate) fn check_update_pipeline(u: &Value, vars: Option<&Document>) -> Resul
     Ok(())
 }
 
-/// Refuses a stage of an update's pipeline other than [`UPDATE_STAGES`].
+/// `Location40324`: a stage name the reference server does not know.
+const UNRECOGNIZED_STAGE: teseladb_mql::ErrorCode = teseladb_mql::ErrorCode {
+    code: teseladb_plan::stages::UNRECOGNIZED_STAGE,
+    name: "Location40324",
+};
+
+/// The name of the first stage of `u`, an update's pipeline, that the reference server does not know: the whole
+/// command fails with 40324 before any statement runs (the drivers' command logging tests expect the command to
+/// fail), where a known stage an update does not take is the statement's write error 72.
+pub(crate) fn unrecognized_update_stage(u: &Value) -> Option<String> {
+    let Value::Array(stages) = u else { return None };
+    stages.iter().find_map(|s| match s {
+        Value::Document(d) => {
+            d.iter().next().map(|(k, _)| k).filter(|k| unrecognized(k)).map(str::to_owned)
+        }
+        _ => None,
+    })
+}
+
+/// Whether `name`, the field of a stage, is the name of no stage: the reference server parses the stage before it
+/// checks the stages an update takes.
+fn unrecognized(name: &str) -> bool {
+    !name.is_empty() && teseladb_plan::stages::stage(name).is_none()
+}
+
+/// The message of [`UNRECOGNIZED_STAGE`].
+pub(crate) fn unrecognized_stage_message(name: &str) -> String {
+    format!("Unrecognized pipeline stage name: '{name}'")
+}
+
+/// Refuses a stage of an update's pipeline other than [`UPDATE_STAGES`]: an unknown name with 40324, a known stage
+/// with 72.
 pub(crate) fn refuse_outside_update(stages: &[RawValue<'_>]) -> Result<()> {
     for s in stages {
         let name = match s {
             RawValue::Document(d) => d.iter().next().map_or("", |(k, _)| k),
             _ => "",
         };
+        if unrecognized(name) {
+            return Err(MqlError::new(UNRECOGNIZED_STAGE, unrecognized_stage_message(name)));
+        }
         if !UPDATE_STAGES.contains(&name) {
             let msg = format!("{name} is not allowed to be used within an update");
             return Err(MqlError::new(INVALID_OPTIONS, msg));
