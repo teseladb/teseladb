@@ -52,6 +52,8 @@ codes! {
     UNKNOWN_ERROR = 8, "UnknownError";
     /// A search index with the same name and another definition (011).
     INDEX_ALREADY_EXISTS = 68, "IndexAlreadyExists";
+    /// An index build another request stopped by dropping its index (009 FR-006).
+    INDEX_BUILD_ABORTED = 276, "IndexBuildAborted";
     /// A command that the reference search server refused (011: `updateSearchIndex` with a wrong
     /// definition).
     COMMAND_FAILED = 125, "CommandFailed";

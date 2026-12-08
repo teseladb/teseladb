@@ -464,6 +464,14 @@ fn check_search_quota<B: Backend + ?Sized>(
     Ok(())
 }
 
+/// The error of a search index whose name another index with another definition has.
+fn defined_otherwise(name: &str) -> CommandError {
+    let msg = format!(
+        "Index {name} already exists with a different definition. Drop it first if needed."
+    );
+    CommandError::new(INDEX_ALREADY_EXISTS, msg)
+}
+
 /// `createSearchIndexes`: every index is checked before any is created; one with the name and
 /// definition of an existing index gives that index back.
 pub fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, CommandError> {
@@ -485,18 +493,12 @@ pub fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
             |e: &SearchIndexEntry| split_definition(&e.definition).is_ok_and(|(d, _)| d == pinned);
         match existing.iter().find(|e| e.name == w.name) {
             Some(e) if same(e) => created.push((e.id, w.name)),
-            Some(_) => {
-                let msg = format!(
-                    "Index {} already exists with a different definition. Drop it first if needed.",
-                    w.name
-                );
-                return Err(CommandError::new(INDEX_ALREADY_EXISTS, msg));
-            }
-            None => new.push((w, bytes)),
+            Some(_) => return Err(defined_otherwise(&w.name)),
+            None => new.push((w, bytes, pinned)),
         }
     }
     check_search_quota(ctx, new.len())?;
-    for (w, definition) in new {
+    for (w, definition, pinned) in new {
         let id = super::new_object_id(ctx.backend, ctx.shared);
         let at_ms = i64::try_from(ctx.backend.now_ms()).unwrap_or(i64::MAX);
         let pins = w.models.clone();
@@ -509,7 +511,25 @@ pub fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
             models: w.models,
             definition,
         };
-        ctx.backend.index_write(cmd)?;
+        match ctx.backend.index_write(cmd) {
+            // Another request created an index of that name first (F020): the same index is
+            // given back, as when it was there before the command; another definition is refused.
+            Err(e) if e.code == INDEX_ALREADY_EXISTS => {
+                let now = ctx.backend.search_indexes(t.coll.id)?;
+                let theirs = now.iter().find(|e| e.name == w.name);
+                let same = |e: &SearchIndexEntry| {
+                    split_definition(&e.definition).is_ok_and(|(d, _)| d == pinned)
+                };
+                match theirs {
+                    Some(e) if same(e) => {
+                        created.push((e.id, w.name));
+                        continue;
+                    }
+                    _ => return Err(defined_otherwise(&w.name)),
+                }
+            }
+            other => other?,
+        }
         let create = (w.name.as_str(), teseladb_auth::audit_param::IndexChange::Create);
         audit_provider_index(ctx.backend, &t.ns, create, &pins)?;
         created.push((id, w.name));
