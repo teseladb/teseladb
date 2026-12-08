@@ -10,6 +10,7 @@ use teseladb_hlc::Hlc;
 use teseladb_lsm::{Lsm, LsmConfig};
 use teseladb_raftlog::MemDisk;
 use teseladb_range::changes::ChangeScan;
+use teseladb_range::push::SCAN_STEP_ENTRIES;
 use teseladb_types::{GroupId, Nanos};
 
 const G: GroupId = GroupId(7);
@@ -150,6 +151,47 @@ fn a_read_answers_its_budget_and_the_rest_comes_from_its_mark() {
     // Without a budget the whole interval comes at once, up to the mark asked.
     let (rows, to) = read_all(&lsm, &mut disk, ts(0), ts(1_000), usize::MAX);
     assert_eq!((rows.len(), to), (written.len(), ts(1_000)));
+}
+
+/// 026 FR-028, 023 FR-044: a read takes at most [`SCAN_STEP_ENTRIES`] entries of its sources in a step, those it walks
+/// past below its `from` among them, and then lets its core go: the next step goes on from there. A search index's
+/// build reads its collection a window at a time from its mark, and each read walked past every version the build had
+/// already applied in one turn of the core, which a command on that core waited for (lane e026-jl). The answer is the
+/// one a read in a single step gives.
+#[test]
+fn a_read_lets_its_core_go_after_a_step_of_entries() {
+    let mut disk = MemDisk::new();
+    let mut lsm =
+        Lsm::recover(&LsmConfig { dir: "core-00/lsm".into(), ..LsmConfig::default() }, &mut disk)
+            .expect("recovery")
+            .0;
+    let ts = |p: u64| Hlc { physical: p, logical: 0 };
+    const KEYS: u64 = 3_000;
+    const FROM: u64 = 2_000;
+    for i in 1..=KEYS {
+        let key = [&[1u8][..], &i.to_be_bytes()].concat();
+        lsm.put(G, i, &key, ts(i), &[1u8, 7]).expect("written");
+    }
+    let lsm = RefCell::new(lsm);
+    let mut scan = ChangeScan::new(&lsm, (&[1u8], &[2u8]), (ts(FROM), ts(u64::MAX)));
+    let (mut steps, mut before) = (0u64, 0u64);
+    let rows = loop {
+        let answer = scan.step(&lsm);
+        let took = scan.taken() - before;
+        assert!(took <= SCAN_STEP_ENTRIES, "a step took {took} entries");
+        before = scan.taken();
+        match answer {
+            Some(r) => break r.expect("readable").rows,
+            None => {
+                // Every key is in the memtable: the read stopped for its step, not for a block.
+                assert!(scan.paused(), "a step stopped without a block to wait for");
+                steps += 1;
+            }
+        }
+    };
+    let got: Vec<Hlc> = rows.iter().map(|r| r.ts).collect();
+    assert_eq!(got, (FROM + 1..=KEYS).map(ts).collect::<Vec<_>>());
+    assert!(steps >= KEYS / SCAN_STEP_ENTRIES, "{steps} steps for {KEYS} entries");
 }
 
 /// The versions a read gives up past its budget leave its answer once they weigh more than the budget: a mark heavier

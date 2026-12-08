@@ -75,6 +75,13 @@ pub(crate) struct FeedReq {
     scan: Option<ChangeScan>,
 }
 
+impl FeedReq {
+    /// Whether the read stopped at its entries and goes on at once ([`ChangeScan::paused`]).
+    pub(crate) fn paused(&self) -> bool {
+        self.state == FeedState::Read && self.scan.as_ref().is_some_and(ChangeScan::paused)
+    }
+}
+
 impl RangeHost {
     /// A change stream's read on this replica, which has to lead the range.
     pub fn changes<S: StateMachine + RangeState>(
@@ -234,8 +241,10 @@ impl RangeHost {
             f.scan.get_or_insert_with(|| ChangeScan::new(lsm, (&f.start, &f.end), (f.from, f.to)));
         match scan.step(lsm) {
             None => {
+                // A read that stopped at its entries moved; it goes on at the next poll (023 FR-044).
+                let paused = scan.paused();
                 self.reqs.insert(id, Req::Changes(f));
-                false
+                paused
             }
             Some(Ok(c)) => {
                 // Up to where the budget let it read.

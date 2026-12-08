@@ -30,6 +30,10 @@ pub struct TimeScan {
     /// A version whose value is still in its value file (FR-034).
     ready: Option<(Item, Box<Deferred>)>,
     finished: bool,
+    /// Entries of its sources taken so far ([`TimeScan::walked`]).
+    walked: u64,
+    /// Whether the last step stopped at the caller's limit ([`TimeScan::next_within`]).
+    stopped: bool,
 }
 
 impl std::fmt::Debug for TimeScan {
@@ -52,6 +56,8 @@ impl View {
             last: Vec::new(),
             ready: None,
             finished: false,
+            walked: 0,
+            stopped: false,
         }
     }
 }
@@ -116,6 +122,12 @@ impl TimeScan {
         cursors
     }
 
+    /// The entries of its sources the scan took so far, those it walked past among them: the versions out of
+    /// `(from, to]` it skipped and the older copies of a version (023 FR-044).
+    pub fn walked(&self) -> u64 {
+        self.walked
+    }
+
     /// Memtables and files the scan reads (known once it has started).
     pub fn sources(&self) -> usize {
         self.cursors.as_ref().map_or(0, Vec::len)
@@ -129,15 +141,22 @@ impl TimeScan {
 
     /// The next version.
     pub fn next(&mut self, lsm: &mut Lsm) -> Step {
+        self.next_within(lsm, u64::MAX).unwrap_or(Step::Done)
+    }
+
+    /// The next version, or `None` once the scan has taken `limit` entries of its sources in all ([`TimeScan::walked`])
+    /// before it found one: the versions it walks past below `from` cost as much as those it gives, and a caller that
+    /// lends its core between two calls bounds what one call takes (023 FR-044). The next call goes on from there.
+    pub fn next_within(&mut self, lsm: &mut Lsm, limit: u64) -> Option<Step> {
         lsm.reader.begin();
-        let step = self.step(lsm);
+        let step = self.step(lsm, limit);
         if !matches!(step, Step::Miss(_)) {
             lsm.reader.finish();
         }
-        step
+        (!std::mem::take(&mut self.stopped)).then_some(step)
     }
 
-    fn step(&mut self, lsm: &mut Lsm) -> Step {
+    fn step(&mut self, lsm: &mut Lsm, limit: u64) -> Step {
         if let Some(e) = &lsm.reader.failure {
             return Step::Failed(e.clone());
         }
@@ -188,6 +207,12 @@ impl TimeScan {
                 self.finished = true;
                 return Step::Done;
             };
+            if self.walked >= limit {
+                // The caller's limit, not the end: the next call goes on from this entry.
+                self.stopped = true;
+                return Step::Done;
+            }
+            self.walked += 1;
             let key = cursors[i].key().expect("has a key").to_vec();
             let (logical, ts) = entry::split(&key);
             if logical >= self.end.as_slice() {
@@ -222,7 +247,7 @@ impl TimeScan {
             if kind != Kind::Retract {
                 if let Some(d) = deferred {
                     self.ready = Some((item, d));
-                    return self.step(lsm);
+                    return self.step(lsm, limit);
                 }
                 return Step::Item(item);
             }
