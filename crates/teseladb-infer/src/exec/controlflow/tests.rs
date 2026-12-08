@@ -1083,38 +1083,51 @@ impl Cancellation for CancelAfter {
     }
 }
 
+/// Under Miri the endless Loops stop after fewer asks and nodes ([`crate::miri_sample::both`]): a thousand iterations
+/// of the body took the interpreter over six minutes, and the rule is the same at any count.
 #[test]
 fn loop_infinite_loop_termination() {
-    let cancel = CancelAfter { after: 1_000, asked: Cell::new(0) };
-    let run = Run { cancellation: &cancel, ..Run::default() };
-    let failure =
-        run_with(endless_loop_model(), &[], &endless_loop_inputs(), &run).expect_err("cancelled");
-    assert!(
-        matches!(failure, RunFailure::Run(RunError::Budget(BudgetExceeded::Cancelled))),
-        "{failure:?}"
-    );
+    for after in crate::miri_sample::both(1_000, 50) {
+        let cancel = CancelAfter { after, asked: Cell::new(0) };
+        let run = Run { cancellation: &cancel, ..Run::default() };
+        let failure = run_with(endless_loop_model(), &[], &endless_loop_inputs(), &run)
+            .expect_err("cancelled");
+        assert!(
+            matches!(failure, RunFailure::Run(RunError::Budget(BudgetExceeded::Cancelled))),
+            "{after}: {failure:?}"
+        );
+    }
 }
 
 /// The same endless Loop with no cancellation stops at the budget of nodes of its job, which counts the nodes of the
 /// body: the budget is never passed.
 #[test]
 fn an_endless_loop_exhausts_the_budget_of_nodes() {
-    let run = Run { nodes: Some(1_000), ..Run::default() };
-    let failure = run_with(endless_loop_model(), &[], &endless_loop_inputs(), &run)
-        .expect_err("out of nodes");
-    assert!(
-        matches!(
-            failure,
-            RunFailure::Run(RunError::Budget(BudgetExceeded::Nodes { budget: 1_000 }))
-        ),
-        "{failure:?}"
-    );
+    for nodes in crate::miri_sample::both(1_000, 50) {
+        let run = Run { nodes: Some(nodes), ..Run::default() };
+        let failure = run_with(endless_loop_model(), &[], &endless_loop_inputs(), &run)
+            .expect_err("out of nodes");
+        assert!(
+            matches!(
+                failure,
+                RunFailure::Run(RunError::Budget(BudgetExceeded::Nodes { budget })) if budget == nodes
+            ),
+            "{nodes}: {failure:?}"
+        );
+    }
 }
 
 /// A Loop whose carried value grows by one element each iteration until it passes the memory of the thread fails with
-/// a reservation refused, and gives back everything it held.
+/// a reservation refused, and gives back everything it held. Under Miri the thread has less memory
+/// ([`crate::miri_sample::both`]): growing to 4 KiB one element at a time took the interpreter over nine minutes.
 #[test]
 fn a_loop_that_outgrows_the_memory_of_its_thread_fails() {
+    for memory in crate::miri_sample::both(4 << 10, 512) {
+        loop_outgrows_memory(memory);
+    }
+}
+
+fn loop_outgrows_memory(memory: usize) {
     let mut b = Body::new("grow", 12);
     b.val("iter_num_in", DataType::I64, fixed(&[1]))
         .val("cond_in", DataType::Bool, fixed(&[1]))
@@ -1135,7 +1148,7 @@ fn a_loop_that_outgrows_the_memory_of_its_thread_fails() {
         input_f32(&[1], &[OUTER_NODE_ADD_VALUE_LOOP]),
     ];
     let weights = [weight_f32("one", &[1], &[1.0])];
-    let run = Run { memory: 4 << 10, ..Run::default() };
+    let run = Run { memory, ..Run::default() };
     let failure = run_with(model, &weights, &inputs, &run).expect_err("out of memory");
     match failure {
         RunFailure::Run(RunError::Kernel {

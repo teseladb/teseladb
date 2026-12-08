@@ -13,7 +13,8 @@ use teseladb_names::ONNX_DOMAIN_DEFAULT as STD;
 
 use super::bodies::{function_body, has_function, schema_body};
 use super::function::{
-    FunctionError, FunctionSource, MAX_FUNCTION_DEPTH, body_graph, expand, expand_model,
+    FunctionError, FunctionSource, MAX_EXPANDED_NODES, MAX_FUNCTION_DEPTH, body_graph, expand,
+    expand_model, expand_up_to,
 };
 use super::parser::Parser;
 use super::parser::proto::{AttrText, AttrTextValue, FunctionText};
@@ -290,15 +291,23 @@ fn fan_out_tree(levels: usize, fan_out: usize) -> Vec<String> {
 }
 
 // FunctionTest of the original's cumulative expansion limit (fix between 1.29.0 and 1.31.1, 026 T338): a tree of
-// calls within the depth limit that would expand past a million nodes is refused while it expands.
+// calls within the depth limit that would expand past a million nodes is refused while it expands. Under Miri, where
+// expanding a million nodes takes hours, the same rule with a limit of 2,000 nodes and a tree of 11,110
+// ([`crate::miri_sample::both`]: a native run checks both).
 #[test]
 fn function_expansion_past_the_node_limit_is_refused() {
     let g = main_graph(&format!("y = {TEST}.F0 (x)"));
     let small = expand(&g, &source(&fan_out_tree(3, 10))).expect("a thousand nodes expand");
     assert_eq!(small.nodes.len(), 1000);
-    let e = expand(&g, &source(&fan_out_tree(6, 10))).expect_err("past the limit");
-    assert!(matches!(e, FunctionError::ExpansionLimit { .. }), "{e}");
-    assert!(e.to_string().contains("expansion limit"), "{e}");
+    for (limit, levels) in crate::miri_sample::both((MAX_EXPANDED_NODES, 6), (2_000, 4)) {
+        let small =
+            expand_up_to(&g, &source(&fan_out_tree(3, 10)), limit).expect("under the limit");
+        assert_eq!(small.nodes.len(), 1000, "limit {limit}");
+        let e = expand_up_to(&g, &source(&fan_out_tree(levels, 10)), limit)
+            .expect_err("past the limit");
+        assert!(matches!(e, FunctionError::ExpansionLimit { .. }), "{e}");
+        assert!(e.to_string().contains("expansion limit"), "{e}");
+    }
 }
 
 #[test]

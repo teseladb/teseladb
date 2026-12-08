@@ -15,8 +15,23 @@ pub(crate) fn sample<T>(
     cases.into_iter().enumerate().filter(move |(i, _)| runs(*i, stride)).map(|(_, c)| c)
 }
 
+/// The cases of a test sized for Miri: `native` and `miri` in a native run, which so checks the Miri case too, and
+/// `miri` alone under Miri.
+pub(crate) fn both<T>(native: T, miri: T) -> Vec<T> {
+    if cfg!(miri) { vec![miri] } else { vec![native, miri] }
+}
+
 mod tests {
-    use super::{runs, sample};
+    use super::{both, runs, sample};
+
+    #[test]
+    fn a_native_run_checks_both_sizes_and_miri_its_own() {
+        if cfg!(miri) {
+            assert_eq!(both(1_000, 50), [50]);
+        } else {
+            assert_eq!(both(1_000, 50), [1_000, 50]);
+        }
+    }
 
     #[test]
     fn a_native_run_keeps_every_case_and_miri_the_first_of_each_stride() {

@@ -298,13 +298,25 @@ fn run_quant_lstm<Q: QuantType>(
 /// The original's `RunQuantLSTM(input_size, batch_size, hidden_size, per_channel)`: with and without bias and
 /// peepholes, weights as inputs and as weights of the graph, forward and bidirectional.
 fn run_quant_lstm_all<Q: QuantType>(sizes: (usize, usize, usize), per_channel: bool) {
-    for (has_bias_and_p, prepacking) in [(false, false), (false, true), (true, false), (true, true)]
+    run_quant_lstm_sample::<Q>(sizes, per_channel, 1);
+}
+
+/// [`run_quant_lstm_all`] over every `stride`-th of its eight cases under Miri
+/// ([`crate::tests::miri_sample::sample`]); natively over all of them.
+fn run_quant_lstm_sample<Q: QuantType>(
+    sizes: (usize, usize, usize),
+    per_channel: bool,
+    stride: usize,
+) {
+    let cases = [(false, false), (false, true), (true, false), (true, true)]
+        .into_iter()
+        .flat_map(|case| ["forward", "bidirectional"].map(|direction| (case, direction)));
+    for ((has_bias_and_p, prepacking), direction) in
+        crate::tests::miri_sample::sample(cases, stride)
     {
-        for direction in ["forward", "bidirectional"] {
-            let (b, p, w, r, pc) =
-                (has_bias_and_p, has_bias_and_p, prepacking, prepacking, per_channel);
-            run_quant_lstm::<Q>(sizes, b, p, w, r, pc, pc, direction).run();
-        }
+        let (b, p, w, r, pc) =
+            (has_bias_and_p, has_bias_and_p, prepacking, prepacking, per_channel);
+        run_quant_lstm::<Q>(sizes, b, p, w, r, pc, pc, direction).run();
     }
 }
 
@@ -319,10 +331,19 @@ fn small_size() {
 // DynamicQuantLSTMTest.LargeSize
 #[test]
 fn large_size() {
-    run_quant_lstm_all::<i8>((12, 3, 278), false);
-    run_quant_lstm_all::<i8>((12, 3, 278), true);
-    run_quant_lstm_all::<u8>((12, 3, 278), false);
+    // Under Miri, where the 24 runs took hours, the same size over every third case and one batch: no bias, then the
+    // packed weights both ways, then bias and packed weights forward (small_size runs every case). A native run checks
+    // both batches.
+    for batch in crate::tests::miri_sample::both(3, 1) {
+        let sizes = (12, batch, 278);
+        run_quant_lstm_sample::<i8>(sizes, false, LARGE_MIRI_STRIDE);
+        run_quant_lstm_sample::<i8>(sizes, true, LARGE_MIRI_STRIDE);
+        run_quant_lstm_sample::<u8>(sizes, false, LARGE_MIRI_STRIDE);
+    }
 }
+
+/// Every this many cases of [`large_size`] run under Miri.
+const LARGE_MIRI_STRIDE: usize = 3;
 
 // DynamicQuantLSTMTest.SharedPrepackedWeights: the sharing of pre-packed weights between sessions is the original
 // session's; here W and R are packed when the kernel is built, and the test checks that both were and that the run

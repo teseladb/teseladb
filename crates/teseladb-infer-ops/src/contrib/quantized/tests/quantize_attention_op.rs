@@ -565,19 +565,31 @@ fn test_quantized_attention_past_state<I: QuantType, W: QuantType>(
 // QAttentionTest.QAttentionPastState_u8u8
 #[test]
 fn q_attention_past_state_u8u8() {
-    test_quantized_attention_past_state::<u8, u8>(2, 5, 15, 768, 12, 64, false, false);
-    test_quantized_attention_past_state::<u8, u8>(2, 5, 15, 768, 12, 64, true, false);
-    test_quantized_attention_past_state::<u8, u8>(2, 5, 15, 768, 12, 64, false, true);
-    test_quantized_attention_past_state::<u8, u8>(2, 5, 15, 768, 12, 64, true, true);
+    for (hidden, heads, head_size) in past_state_sizes() {
+        for (constant, per_column) in [(false, false), (true, false), (false, true), (true, true)] {
+            test_quantized_attention_past_state::<u8, u8>(
+                2, 5, 15, hidden, heads, head_size, constant, per_column,
+            );
+        }
+    }
+}
+
+/// The hidden size, heads and head size of the past-state tests: the original's 768 of 12 heads of 64; under Miri,
+/// where those ran for hours, 64 of 2 heads of 32, with the same batch, sequence and past. A native run checks both.
+fn past_state_sizes() -> Vec<(usize, usize, usize)> {
+    crate::tests::miri_sample::both((768, 12, 64), (64, 2, 32))
 }
 
 // QAttentionTest.QAttentionPastState_u8s8
 #[test]
 fn q_attention_past_state_u8s8() {
-    test_quantized_attention_past_state::<u8, i8>(2, 5, 15, 768, 12, 64, false, false);
-    test_quantized_attention_past_state::<u8, i8>(2, 5, 15, 768, 12, 64, true, false);
-    test_quantized_attention_past_state::<u8, i8>(2, 5, 15, 768, 12, 64, false, true);
-    test_quantized_attention_past_state::<u8, i8>(2, 5, 15, 768, 12, 64, true, true);
+    for (hidden, heads, head_size) in past_state_sizes() {
+        for (constant, per_column) in [(false, false), (true, false), (false, true), (true, true)] {
+            test_quantized_attention_past_state::<u8, i8>(
+                2, 5, 15, hidden, heads, head_size, constant, per_column,
+            );
+        }
+    }
 }
 
 // QAttentionTest.QAttentionPrunedModel

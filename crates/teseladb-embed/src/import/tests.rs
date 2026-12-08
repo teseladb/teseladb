@@ -4,6 +4,7 @@
 //! memory bound the descriptor declares. The rejections of the contract's table are in [`rejections`].
 
 mod graph_tokenizer;
+mod listed_convert;
 pub(crate) mod onnx;
 mod rejections;
 pub(crate) mod sparse_tables;
