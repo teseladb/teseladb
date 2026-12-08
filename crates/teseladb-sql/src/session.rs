@@ -473,21 +473,75 @@ pub enum SessionKey {
     Cursor(i64),
 }
 
+/// A session of a shard: there, or taken out by the statement it runs.
+#[derive(Debug)]
+enum Slot {
+    /// Between two statements.
+    Idle(Session),
+    /// Taken out by a statement that runs ([`Sessions::take`]), with its variables as they were when it was taken.
+    Running(Vars),
+}
+
 /// The sessions of a shard, whatever entry they come from.
+///
+/// A statement takes its session out while it runs ([`Sessions::take`]) and puts it back once it answered
+/// ([`Sessions::put_back`]), so that whoever holds the sessions of the shard (a thread's own, in a cell) holds them
+/// only for those two moments: a statement that gives the core back while it runs (it waits for Group 0 or for the
+/// inference threads) leaves the other sessions of the shard free for the commands that run meanwhile.
 #[derive(Debug, Default)]
 pub struct Sessions {
-    sessions: BTreeMap<SessionKey, Session>,
+    sessions: BTreeMap<SessionKey, Slot>,
 }
 
 impl Sessions {
-    /// The session of `key`, started with `start` when it has none yet.
-    pub fn get_or_start(&mut self, key: SessionKey, start: impl FnOnce() -> Vars) -> &mut Session {
-        self.sessions.entry(key).or_insert_with(|| Session::new(start()))
+    /// The session of `key`, started with `start` when it has none yet; `None` while a statement of it runs.
+    pub fn get_or_start(
+        &mut self,
+        key: SessionKey,
+        start: impl FnOnce() -> Vars,
+    ) -> Option<&mut Session> {
+        match self.sessions.entry(key).or_insert_with(|| Slot::Idle(Session::new(start()))) {
+            Slot::Idle(session) => Some(session),
+            Slot::Running(_) => None,
+        }
     }
 
-    /// The session of `key`, if it has one.
+    /// The session of `key`, if it has one and no statement of it runs.
     pub fn get_mut(&mut self, key: &SessionKey) -> Option<&mut Session> {
-        self.sessions.get_mut(key)
+        match self.sessions.get_mut(key)? {
+            Slot::Idle(session) => Some(session),
+            Slot::Running(_) => None,
+        }
+    }
+
+    /// The variables of the session of `key`, if it has one: while a statement of it runs, as they were when the
+    /// statement took it.
+    pub fn vars(&self, key: &SessionKey) -> Option<&Vars> {
+        match self.sessions.get(key)? {
+            Slot::Idle(session) => Some(session.vars()),
+            Slot::Running(vars) => Some(vars),
+        }
+    }
+
+    /// The session of `key`, started with `start` when it has none yet, taken out for a statement to run it: its
+    /// variables stay readable ([`Sessions::vars`]) and no other statement takes it until [`Sessions::put_back`].
+    /// `None` while another statement of it runs.
+    pub fn take(&mut self, key: SessionKey, start: impl FnOnce() -> Vars) -> Option<Session> {
+        let slot = self.sessions.entry(key).or_insert_with(|| Slot::Idle(Session::new(start())));
+        let Slot::Idle(session) = slot else { return None };
+        let vars = session.vars().clone();
+        match std::mem::replace(slot, Slot::Running(vars)) {
+            Slot::Idle(session) => Some(session),
+            Slot::Running(_) => None,
+        }
+    }
+
+    /// Puts back the session of `key` a statement took ([`Sessions::take`]) once the statement answered. A session
+    /// ended while the statement ran ([`Sessions::end`]) stays ended.
+    pub fn put_back(&mut self, key: SessionKey, session: Session) {
+        if let Some(slot) = self.sessions.get_mut(&key) {
+            *slot = Slot::Idle(session);
+        }
     }
 
     /// Ends the session of `key`, with its cursors and prepared statements; whether it had one.

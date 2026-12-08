@@ -78,6 +78,10 @@ fn main() {
                 "embed_with_a_providers_model_asks_the_provider_with_the_query_key",
                 embed_with_a_providers_model_asks_the_provider_with_the_query_key,
             ),
+            (
+                "sessions_with_embed_and_without_run_at_once_on_a_node",
+                sessions_with_embed_and_without_run_at_once_on_a_node,
+            ),
         ],
         &[("node", |a| config(a.join.clone())), ("secured", |a| secured::config(a.join.clone()))],
     );
@@ -1138,6 +1142,82 @@ fn embed_gives_the_vector_of_a_static_model_of_the_node() {
     }
     let r = run_db(&mut c, &format!("SELECT embed('{m}', 'gato', 'passage')"));
     assert!(errmsg(&r).contains("the mode is 'query' or 'document'"), "{r:?}");
+    node.stop();
+}
+
+/// The clients that send statements at once in [`sessions_with_embed_and_without_run_at_once_on_a_node`].
+#[cfg(target_os = "linux")]
+const AT_ONCE: usize = 6;
+
+/// How long they send them.
+#[cfg(target_os = "linux")]
+const AT_ONCE_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The documents of the table the statements without `embed()` read.
+#[cfg(target_os = "linux")]
+const AT_ONCE_ROWS: u64 = 200;
+
+/// Probador F001: statements of several sessions run at once on a node, half of them with `embed()` (whose model the
+/// statement reads from Group 0 while it is planned, giving the core back) and half reading a table by `_id`, each
+/// command with a session of its own. The node aborted in seconds with «RefCell already borrowed»: a statement held
+/// the sessions of its shard while it waited, and the next statement of the shard read them. For 30 s every
+/// statement answers and the node keeps running.
+#[cfg(target_os = "linux")]
+fn sessions_with_embed_and_without_run_at_once_on_a_node() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+    let node = Node::start(
+        NodeConfig {
+            cores: Some(4),
+            inference: teseladb_server::node_versions::inference(&[], embed::MEMORY),
+            ..config(Vec::new())
+        },
+        DiskPlace::Memory,
+        None,
+    )
+    .expect("a node");
+    assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
+    let mut c = Client::new(&node);
+    embed::load(&mut c, &embed::static_file());
+    let docs: Vec<Document> = (0..AT_ONCE_ROWS)
+        .map(|i| Document::new().with("_id", format!("d{i}")).with("t", format!("gato {i}")))
+        .collect();
+    embed::insert(&mut c, docs);
+    let sessions = AtomicU64::new(0);
+    let answered = AtomicU64::new(0);
+    let end = Instant::now() + AT_ONCE_FOR;
+    let m = embed::MODEL;
+    let port = node.client_addrs()[0];
+    std::thread::scope(|s| {
+        for k in 0..AT_ONCE {
+            let (sessions, answered) = (&sessions, &answered);
+            s.spawn(move || {
+                let mut c = Client::new(&port);
+                let mut i = k as u64;
+                while Instant::now() < end {
+                    i += 1;
+                    let sql = match i % 2 {
+                        0 => format!("SELECT embed('{m}', 'gato {i} perro') AS e"),
+                        _ => format!("SELECT _id FROM c WHERE _id = 'd{}'", i % AT_ONCE_ROWS),
+                    };
+                    let n = sessions.fetch_add(1, Ordering::Relaxed);
+                    let id = Value::Binary { subtype: 4, bytes: n.to_le_bytes().repeat(2) };
+                    let cmd = Document::new()
+                        .with("sql", sql.as_str())
+                        .with("maxTimeMS", 60_000)
+                        .with("lsid", Document::new().with("id", id));
+                    let r = c.run("db", cmd);
+                    assert!(ok(&r), "{sql}: {r:?}");
+                    assert_eq!(batch(&r, "firstBatch").len(), 1, "{sql}: {r:?}");
+                    answered.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    assert!(answered.load(Ordering::Relaxed) > AT_ONCE as u64, "the clients sent statements");
+    let r = run_db(&mut c, "SELECT 1 AS one");
+    assert!(ok(&r), "the node still answers: {r:?}");
     node.stop();
 }
 

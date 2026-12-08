@@ -71,13 +71,7 @@ pub fn open_job(job: SqlJob, runner: &mut dyn Runner) -> Result<Opened, CommandE
         // `pg_settings` and the functions show the variables of the statement's session, as `SET` left them (FR-072,
         // FR-077); a statement without a session has the defaults.
         let vars = match &job.session {
-            Some(lsid) => {
-                let fresh = start()?;
-                SESSIONS.with(|s| {
-                    let mut s = s.borrow_mut();
-                    s.get_or_start(SessionKey::Logical(lsid.clone()), || fresh).vars().clone()
-                })
-            }
+            Some(lsid) => session_vars(lsid, start()?),
             None => start()?,
         };
         let tables = catalog_tables(visible, &vars);
@@ -113,23 +107,30 @@ pub fn open_job(job: SqlJob, runner: &mut dyn Runner) -> Result<Opened, CommandE
     // The session's variables after the statement also give the planner's options it is optimized with: the search
     // of vector indexes (026 FR-053).
     let mut config = catalog.config().clone();
+    let run = |session: &mut Session, config: &mut ConfigOptions| {
+        let answer = session.run(statement, &catalog, &job.parameters);
+        let options = session.vars().planner_options(config);
+        (answer, session.vars().time_zone().to_owned(), options)
+    };
     let (answer, time_zone, options) = match job.session {
         Some(lsid) => {
+            // The session is taken out of the shard's sessions while the statement runs: planning it may give the
+            // core back (`embed()` reads its models from Group 0), and the commands that run meanwhile read and run
+            // the other sessions of the shard (probador F001).
+            let key = SessionKey::Logical(lsid);
             let vars = start()?;
-            SESSIONS.with(|s| {
-                let mut s = s.borrow_mut();
-                let session = s.get_or_start(SessionKey::Logical(lsid), || vars);
-                let answer = session.run(statement, &catalog, &job.parameters);
-                let options = session.vars().planner_options(&mut config);
-                (answer, session.vars().time_zone().to_owned(), options)
-            })
+            let mut session =
+                SESSIONS.with_borrow_mut(|s| s.take(key.clone(), || vars)).ok_or_else(|| {
+                    CommandError::new(
+                        crate::error::CONFLICTING_OPERATION_IN_PROGRESS,
+                        "a statement of this session is running",
+                    )
+                })?;
+            let ran = run(&mut session, &mut config);
+            SESSIONS.with_borrow_mut(|s| s.put_back(key, session));
+            ran
         }
-        None => {
-            let mut session = Session::new(start()?);
-            let answer = session.run(statement, &catalog, &job.parameters);
-            let options = session.vars().planner_options(&mut config);
-            (answer, session.vars().time_zone().to_owned(), options)
-        }
+        None => run(&mut Session::new(start()?), &mut config),
     };
     let answer = answer.map_err(|e| command_error(&e))?;
     options.map_err(|e| command_error(&e))?;

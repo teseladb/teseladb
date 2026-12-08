@@ -474,19 +474,35 @@ impl Runner for PlainRunner {
 }
 
 thread_local! {
-    /// The sessions of the SQL of this shard (one per shard, FR-007), by the `lsid` of their commands.
+    /// The sessions of the SQL of this shard (one per shard, FR-007), by the `lsid` of their commands. Borrowed only
+    /// for a lookup, never while a statement runs: a statement takes its session out ([`Sessions::take`]), since
+    /// running it may give the core back to the other commands of the shard.
     static SESSIONS: RefCell<Sessions> = RefCell::new(Sessions::default());
     /// The texts of statements this thread parsed.
     static PARSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The value of variable `name` of the SQL session of `lsid` on this shard, as its statements left it; `None` for a
-/// session that has run none (its variables are still the defaults).
+/// session that has run none (its variables are still the defaults). While a statement of the session runs, as they
+/// were when it started.
 pub fn session_var(lsid: &[u8], name: &str) -> Option<String> {
-    SESSIONS.with(|s| {
-        let mut s = s.borrow_mut();
-        let session = s.get_mut(&SessionKey::Logical(lsid.to_vec()))?;
-        session.vars().get(name).map(str::to_owned)
+    SESSIONS.with_borrow(|s| {
+        let vars = s.vars(&SessionKey::Logical(lsid.to_vec()))?;
+        vars.get(name).map(str::to_owned)
+    })
+}
+
+/// The variables of the SQL session of `lsid` on this shard, started with `start` when it has none yet.
+fn session_vars(lsid: &[u8], start: Vars) -> Vars {
+    SESSIONS.with_borrow_mut(|s| {
+        let key = SessionKey::Logical(lsid.to_vec());
+        if let Some(vars) = s.vars(&key) {
+            return vars.clone();
+        }
+        let started = start.clone();
+        // A session started here has no statement running: `get_or_start` always gives it.
+        let _ = s.get_or_start(key, || started);
+        start
     })
 }
 
