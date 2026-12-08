@@ -79,6 +79,15 @@ pub struct SegmentFile {
     pub bytes: Vec<u8>,
 }
 
+/// Whether the ranges of `files` follow one another in key order without overlapping, as the segments of an index
+/// are: one after the other over the ranges of a collection, with gaps between the spans of a collection with
+/// partitions (025 FR-045), which hold keys of other collections (F018).
+pub(crate) fn in_key_order(files: &[SegmentFile]) -> bool {
+    files
+        .windows(2)
+        .all(|w| !w[0].end.is_empty() && w[0].start < w[0].end && w[0].end <= w[1].start)
+}
+
 /// The segments of one index.
 #[derive(Clone, Debug)]
 pub struct Indexer {
@@ -380,8 +389,7 @@ impl Indexer {
         if files.is_empty() {
             return Ok(Indexer::new(definition));
         }
-        let chained = files.windows(2).all(|w| w[0].end == w[1].start && !w[0].end.is_empty());
-        if !chained {
+        if !in_key_order(files) {
             return Err(DumpError::Ranges);
         }
         let mut segments = Vec::with_capacity(files.len());

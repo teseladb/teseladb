@@ -226,8 +226,7 @@ impl VectorIndexer {
         if files.is_empty() {
             return Ok(ix);
         }
-        let chained = files.windows(2).all(|w| w[0].end == w[1].start && !w[0].end.is_empty());
-        if !chained {
+        if !crate::indexer::in_key_order(files) {
             return Err(DumpError::Ranges);
         }
         let segments: Result<Vec<Segment>, DumpError> =
