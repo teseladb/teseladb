@@ -184,6 +184,12 @@ pub struct Mem {
     pub read_mark: Option<teseladb_txn::causal::ReadMark>,
     /// The mark of the last scan.
     pub scanned_at: Option<Option<Hlc>>,
+    /// Whether a command over several partitions fixes its one mark ([`Backend::fix_read_mark`],
+    /// 005 FR-044), as a node's backend does: the documents as they were then, kept in `fixed`.
+    pub fixes_marks: bool,
+    /// The mark a command fixed and the documents at it: the scans at that mark read them, and
+    /// what `on_scan_data` writes meanwhile is past the mark.
+    pub fixed: Option<(Hlc, BTreeMap<Vec<u8>, Vec<u8>>)>,
     /// A version the next scan outside a transaction meets in its uncertainty window: the scan
     /// reads again at its mark and raises the command's, as a node's backend does (008 FR-008).
     pub uncertain_scan: Option<Hlc>,
@@ -746,7 +752,18 @@ impl Mem {
         if start >= end {
             return Ok(Vec::new());
         }
-        let stored = self.stored(start.to_vec()..end.to_vec());
+        // At the mark the command fixed: the documents as they were then (005 FR-044).
+        let at_fixed = match (self.read_mark, &self.fixed) {
+            (Some(m), Some((at, docs))) if m.at == *at => Some(docs),
+            _ => None,
+        };
+        let history = |k: &Vec<u8>| self.types.get(k) == Some(&teseladb_range::HISTORY_VALUE);
+        let stored: BTreeMap<&Vec<u8>, &Vec<u8>> = match at_fixed {
+            Some(docs) => {
+                docs.range(start.to_vec()..end.to_vec()).filter(|(k, _)| !history(k)).collect()
+            }
+            None => self.stored(start.to_vec()..end.to_vec()),
+        };
         let pairs: Box<dyn Iterator<Item = (&Vec<u8>, &Vec<u8>)>> = match backward {
             true => Box::new(stored.into_iter().rev()),
             false => Box::new(stored.into_iter()),
@@ -2329,6 +2346,16 @@ impl Backend for Mem {
 
     fn read_mark(&self) -> Option<teseladb_txn::causal::ReadMark> {
         self.read_mark
+    }
+
+    fn fix_read_mark(&mut self, _spans: &[(Vec<u8>, Vec<u8>)], _concern: ReadConcern) {
+        if !self.fixes_marks || self.read_mark.is_some() {
+            return;
+        }
+        let at = self.mark();
+        self.read_mark =
+            Some(teseladb_txn::causal::ReadMark { at, learned: false, uncertain_to: None });
+        self.fixed = Some((at, self.data.clone()));
     }
 
     fn set_deadline(&mut self, at_ms: Option<u64>) {

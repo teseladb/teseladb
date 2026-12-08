@@ -289,6 +289,140 @@ fn the_marks_of_an_index_are_kept_while_the_collection_s_signal_is_the_same() {
     assert_eq!(read(&mut m), (found, trips - 1));
 }
 
+/// The accounts of the transfer test and what each holds.
+const ACCOUNTS: i32 = 40;
+const BALANCE: i32 = 100;
+/// What the transfer moves.
+const MOVED: i32 = 7;
+
+/// The collection number of `coll`'s documents, as the bytes of its keys hold it.
+fn number_of(m: &Mem, coll: &str) -> [u8; 4] {
+    let c = m.catalog.collections.iter().find_map(|(ns, c)| (ns.coll == coll).then_some(c));
+    let (start, _) = teseladb_wire::commands::query::documents_of(c.expect("the collection"));
+    start[5..9].try_into().expect("four bytes")
+}
+
+/// Creates `coll` over `parts` partitions with every account holding `balance`.
+fn accounts(m: &mut Mem, coll: &str, parts: u8, balance: i32) {
+    m.partitions = parts;
+    let r = guarded(m, doc(&[("create", s(coll))]));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    m.partitions = 1;
+    let docs: Vec<Value> =
+        (0..ACCOUNTS).map(|i| d(&[("_id", i.into()), ("bal", balance.into())])).collect();
+    let r = guarded(m, doc(&[("insert", s(coll)), ("documents", Value::Array(docs))]));
+    assert_eq!(field(&r, "n"), &Value::Int32(ACCOUNTS), "{r:?}");
+}
+
+/// Another client's transfer of [`MOVED`] between two accounts of `bank`, committed once the
+/// command read the first partition it reads and before it reads the next: from an account of
+/// that next partition to one of the partition already read. The documents after it come from
+/// `minus` and `plus`, which hold every account with [`MOVED`] less and more.
+fn transfer_between_reads(
+    bank: Vec<[u8; 4]>,
+    (minus, plus): ([u8; 4], [u8; 4]),
+) -> common::ScanHook {
+    // A key of the documents under number `n`, the start of their span (13 bytes) too.
+    let docs = |k: &[u8], n: [u8; 4]| {
+        k.len() >= 13 && k[0] == teseladb_keys::space::DATA && k[5..9] == n && k[9..13] == [0; 4]
+    };
+    let mut first: Option<[u8; 4]> = None;
+    let mut done = false;
+    // The `_id` of an account's document, its first field, an int32 (`10 _id 00 ....`); none for
+    // an index entry.
+    let id_of = |v: &[u8]| {
+        (v.len() >= 13 && v[4] == 0x10 && &v[5..9] == b"_id\0").then(|| v[9..13].to_vec())
+    };
+    Box::new(move |start, data| {
+        let Some(n) = bank.iter().copied().find(|n| docs(start, *n)) else { return };
+        let read = *first.get_or_insert(n);
+        if done || read == n {
+            return;
+        }
+        // An account under number `n`, and its document under number `to` after the transfer.
+        let one_of = |n: [u8; 4]| {
+            data.iter().find_map(|(k, v)| {
+                (docs(k, n) && k.len() > 13).then(|| id_of(v)).flatten().map(|id| (k.clone(), id))
+            })
+        };
+        let after = |id: &Vec<u8>, to: [u8; 4]| {
+            data.iter()
+                .find(|(k, v)| docs(k, to) && id_of(v).as_ref() == Some(id))
+                .map(|(_, v)| v.clone())
+        };
+        let (Some((from, from_id)), Some((to, to_id))) = (one_of(n), one_of(read)) else { return };
+        let (Some(less), Some(more)) = (after(&from_id, minus), after(&to_id, plus)) else {
+            return;
+        };
+        data.insert(from, less);
+        data.insert(to, more);
+        done = true;
+    })
+}
+
+fn number(v: &Value) -> i64 {
+    match v {
+        Value::Int32(n) => i64::from(*n),
+        Value::Int64(n) => *n,
+        Value::Double(x) => *x as i64,
+        other => panic!("not a number: {other:?}"),
+    }
+}
+
+/// 005 FR-044, F004 of the 026 tester (08-12-2026): a read command over a collection spread over
+/// partitions reads every partition at one mark, fixed at its first read. Here a transfer
+/// between accounts of two partitions commits after the command read one of them and before it
+/// reads the other. Read each at its own mark, the `$group` of the balances added up to more or
+/// less than they hold, the `find` of every account too, and a `count` of the changed accounts
+/// gave one, half a transfer; at the fixed mark each sees the accounts before the transfer.
+#[test]
+fn a_transfer_committed_between_the_reads_of_two_partitions_is_seen_whole_or_not_at_all() {
+    let mut m = Mem::new();
+    accounts(&mut m, "bank", 4, BALANCE);
+    accounts(&mut m, "minus", 1, BALANCE - MOVED);
+    accounts(&mut m, "plus", 1, BALANCE + MOVED);
+    let c = m.catalog.collections.iter().find_map(|(ns, c)| (ns.coll == "bank").then_some(c));
+    let parts = c.expect("bank").partitions().expect("its partitions");
+    let bank: Vec<[u8; 4]> = parts.numbers().map(u32::to_be_bytes).collect();
+    assert_eq!(bank.len(), 4);
+    let moved = (number_of(&m, "minus"), number_of(&m, "plus"));
+    let before = m.data.clone();
+    let total = i64::from(ACCOUNTS * BALANCE);
+    let group = d(&[("_id", Value::Null), ("s", d(&[("$sum", s("$bal"))]))]);
+    let reads = [
+        doc(&[
+            ("aggregate", s("bank")),
+            ("pipeline", Value::Array(vec![d(&[("$group", group)])])),
+            ("cursor", d(&[])),
+        ]),
+        doc(&[("find", s("bank")), ("filter", d(&[])), ("batchSize", 1000.into())]),
+        doc(&[("count", s("bank")), ("query", d(&[("bal", d(&[("$ne", BALANCE.into())]))]))]),
+    ];
+    for cmd in reads {
+        // Each read from the accounts before the transfer, which commits during it.
+        m.data = before.clone();
+        (m.read_mark, m.fixed, m.fixes_marks) = (None, None, true);
+        m.on_scan_data = Some(transfer_between_reads(bank.clone(), moved));
+        let r = guarded(&mut m, cmd.clone());
+        m.on_scan_data = None;
+        assert!(m.data != before, "{cmd:?}: no transfer committed during the read");
+        // The count, or the sum of the group or of the accounts found.
+        let sum_of = |v: &Value| match field_of(v, "s") {
+            Value::Null => number(&field_of(v, "bal")),
+            s => number(&s),
+        };
+        let seen = match r.get("n") {
+            Some(n) => number(n),
+            None => batch(&r).iter().map(sum_of).sum(),
+        };
+        let whole = match r.get("n") {
+            Some(_) => [0, 2],
+            None => [total, total],
+        };
+        assert!(whole.contains(&seen), "{cmd:?} saw half a transfer: {seen} in {r:?}");
+    }
+}
+
 #[test]
 fn a_collection_over_four_partitions_answers_as_one_over_one() {
     let mut m = Mem::new();
