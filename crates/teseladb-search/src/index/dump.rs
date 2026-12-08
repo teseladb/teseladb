@@ -12,7 +12,8 @@
 //!
 //! The vectors of the automatic embedding fields (026 FR-035) go in a `passages` section per field, a passage per
 //! document with a vector until `chunking`, beside the field's vector section, and come back on load without
-//! embedding again.
+//! embedding again. The vector section is flat (no node linked, 026 FR-028): the index scores those fields with the
+//! vectors it keeps.
 
 use std::collections::BTreeMap;
 
@@ -31,6 +32,7 @@ use crate::segment::data::{
     DocEntry, FieldData, Occurrence, Passage, PostingEntry, SegmentData, VectorData,
 };
 use crate::segment::file::{self, Segment};
+use crate::segment::hnsw::GraphParams;
 use crate::segment::passages::{is_held, write_held};
 use crate::segment::postings;
 use crate::vector_indexer::auto_space;
@@ -182,6 +184,9 @@ impl MemIndex {
             let (similarity, quantization) = auto_space(&e.field);
             let vectors = VectorData { dims: e.dims, similarity, quantization, values };
             data.vectors.insert(e.path.clone(), vectors);
+            // The index scores them with the vectors it keeps: a graph over them would hold the core while it is
+            // linked, and nobody reads it (026 FR-028).
+            data.graphs.insert(e.path.clone(), GraphParams { flat: true, ..GraphParams::default() });
             data.passages.insert(e.path, rows);
         }
     }

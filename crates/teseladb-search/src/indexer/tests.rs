@@ -417,6 +417,29 @@ fn dumped_segments_keep_the_embedded_vectors() {
     assert_eq!(source.steps(), steps);
 }
 
+/// 026 FR-028, FR-035: a `search` index scores its dense embedded fields with the vectors it keeps, not with a graph,
+/// so its dump writes their vectors as a flat section, with no node linked: linking a graph over every passage held the
+/// core for seconds at each write of the file of a large index, and nobody read the graph.
+#[test]
+fn a_dump_links_no_graph_over_the_embedded_vectors() {
+    use crate::segment::file::Segment as File;
+    let mut ix = Indexer::new(auto_definition());
+    let mut source = FakeSource::new(64);
+    let all: Vec<_> =
+        (0..64u8).map(|i| texts(i, format!("gato {i}"), format!("perro {i}"))).collect();
+    ix.apply_with(all, &mut source).expect("applied");
+    let files = ix.dump(Hlc { physical: 9, logical: 0 });
+    let file = File::open(&files[0].bytes).expect("a segment");
+    for path in ["t", "e"] {
+        let graph = file.vectors(path).expect("the field's vectors");
+        assert_eq!(graph.vectors().len(), 64, "{path}");
+        assert!(graph.params().flat, "{path}: {:?}", graph.params());
+        assert_eq!(graph.widest_node(), 0, "{path}");
+    }
+    let loaded = Indexer::load(auto_definition(), &files).expect("loaded");
+    assert_eq!(loaded.embedded_vector(&[7], "t"), Some(&want("gato 7")[..]));
+}
+
 /// 026 FR-045, FR-071: the index knows the passages it holds now, one per embedded field value until `chunking`: a new
 /// version or a deletion takes its document's away, and splitting and merging ranges keep the count.
 #[test]
