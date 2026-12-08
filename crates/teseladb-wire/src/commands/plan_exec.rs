@@ -10,7 +10,7 @@ use teseladb_index::planner_api::{CatalogIndex, IndexCatalog, IndexState};
 use teseladb_index::spec::catalog_index;
 use teseladb_keys::{
     DOCUMENT_BUCKETS, DOCUMENTS, Direction, FieldBounds, Hlc, Interval, KeyBuilder, KeyRange,
-    next_prefix,
+    next_prefix, partition::after_number,
 };
 use teseladb_meta::catalog::CollectionEntry;
 use teseladb_meta::collection_types::CollectionKind;
@@ -1891,7 +1891,12 @@ fn ordered_points<B: Backend + ?Sized>(
         };
         let mut held = false;
         for (key, value) in rows {
-            if r.start.as_slice() <= key.as_slice() && key.as_slice() < end.as_slice() {
+            // A key of a collection spread over partitions carries its partition's number, the
+            // interval the collection's own (D-186): compared under that number, a document of any
+            // partition but the first fell outside its value and the read lost it (F017 of the
+            // 026 tester: `$in`, `$lookup` and multi-document writes by `_id`).
+            let own = after_number(&key);
+            if after_number(&r.start) <= own && own < after_number(&end) {
                 let pk = key.get(head..).unwrap_or_default().to_vec();
                 let local = given_document_id(&value);
                 let at = key.clone();

@@ -110,11 +110,13 @@ pub(super) fn table_of_statement<B: Backend + ?Sized>(
             .collect(),
     };
     let schema = if kept { schema } else { record_schema(ctx, &entry, schema, &sample)? };
+    // The command's backend reads the collection's own span in each of its partitions (D-186): a span of one
+    // partition given to it is the collection's again, and the snapshot held each document once per partition.
+    if let Some(snapshot) = snapshot {
+        snapshot.read_from(ctx.backend, &[(start.clone(), end.clone())], concern)?;
+    }
     let spans = super::super::partition_spans(ctx.backend, &start, &end)
         .unwrap_or_else(|| vec![(start, end)]);
-    if let Some(snapshot) = snapshot {
-        snapshot.read_from(ctx.backend, &spans, concern)?;
-    }
     let fields = ctx.backend.field_numbers(entry.id);
     let data = TableData::Spans { spans, fields };
     Ok(SqlTable { name, collection: entry.id, schema, sample, vectors, vector_indexes, data })
