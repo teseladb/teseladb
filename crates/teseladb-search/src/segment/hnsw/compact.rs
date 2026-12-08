@@ -12,6 +12,10 @@ use super::{Hnsw, Near, tie};
 /// Marks a node left out of the compacted graph.
 const DROPPED: u32 = u32::MAX;
 
+/// Kept nodes a compaction works out between two points where it gives the core back ([`crate::pace::point`], F012):
+/// each compares at most its dropped neighbours' neighbours, so a run of them stays within a few milliseconds.
+const PACE_NODES: usize = 64;
+
 /// The links of a graph compacted over some of its nodes, worked out and not yet taken
 /// ([`Hnsw::compaction`]): a segment works out those of all its graphs before it changes any.
 #[derive(Debug)]
@@ -59,7 +63,11 @@ impl Hnsw {
         let mut compared = 0;
         let links = order
             .iter()
-            .map(|&old| {
+            .enumerate()
+            .map(|(new, &old)| {
+                if new % PACE_NODES == PACE_NODES - 1 {
+                    crate::pace::point();
+                }
                 let levels = self.links.get(old as usize).map_or(0, Vec::len);
                 (0..levels).map(|l| self.kept_links(old, l, &new_of, &mut compared)).collect()
             })
@@ -112,5 +120,41 @@ impl Hnsw {
             }
         }
         links.iter().map(|&c| new_of[c as usize]).collect()
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::pace::counted::points;
+    use crate::vector::{Quantization, Similarity};
+
+    /// `n` vectors of `dims` components from a fixed sequence.
+    fn vectors(n: usize, dims: usize) -> Vec<Option<Vec<f32>>> {
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % 2000) as f32 / 1000.0 - 1.0
+        };
+        (0..n).map(|_| Some((0..dims).map(|_| next()).collect())).collect()
+    }
+
+    /// F012: linking a graph and compacting it give the core back between their parts: a point per node linked, and
+    /// at least one per [`PACE_NODES`] nodes kept by a compaction. They took 0.2-2.7 s in one step on a shard.
+    #[test]
+    fn linking_and_compacting_a_graph_pass_points_that_give_the_core_back() {
+        let n = 2_000;
+        let before = points();
+        let g = Hnsw::build(8, Similarity::Cosine, Quantization::None, 8, vectors(n, 8));
+        assert!(points() - before >= n as u64, "a point per node linked");
+        // Half the nodes are tombstones: the kept ones next to them take their neighbours.
+        let order: Vec<u32> = (0..n as u32).filter(|i| i % 2 == 0).collect();
+        let before = points();
+        let c = g.compaction(&order).expect("a compaction");
+        assert!(c.compared > 0, "the kept nodes were compared with candidates");
+        assert!(points() - before >= (order.len() / PACE_NODES) as u64, "points while compacting");
     }
 }
