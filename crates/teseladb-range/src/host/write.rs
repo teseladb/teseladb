@@ -85,8 +85,20 @@ impl RangeHost {
             self.reply(id, Ok(r));
             return;
         }
+        // Applied after its leader handed its term over: no copy of the others is known here.
+        if !self.leads_term(m.g, m.term) {
+            self.reply(id, Err(RangeError::EntryLost));
+            return;
+        }
         p.applied = true;
         self.reqs.insert(id, Req::Mut(m));
+    }
+
+    /// Whether this host still leads range `g` in `term`. A write applied in a term that ended
+    /// waits for copies a follower never counts (F025): it is in doubt, as after a change of
+    /// leader, and its client goes to the new leader instead of waiting for its deadline.
+    fn leads_term(&self, g: GroupId, term: u64) -> bool {
+        self.ranges.get(&g).and_then(|r| r.leader.as_ref()).is_some_and(|l| l.term == term)
     }
 
     pub(super) fn step_mut<S: StateMachine + RangeState>(
@@ -335,6 +347,11 @@ impl RangeHost {
                 return true;
             }
             moved = true;
+        }
+        let p = m.state.proposal();
+        if early && p.applied && !p.replied && !self.leads_term(m.g, m.term) {
+            self.reply(id, Err(RangeError::EntryLost));
+            return true;
         }
         self.reqs.insert(id, Req::Mut(m));
         moved

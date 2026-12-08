@@ -47,6 +47,30 @@ fn w_n_waits_for_n_copies_on_disk_even_after_the_entry_is_applied() {
     assert!(matches!(c.reply(l, w3), Some(Ok(Reply::Mutated { .. }))));
 }
 
+/// F025: a write applied by its leader that waits for its copies when the leader hands its
+/// leadership over is in doubt at once (005 FR-007): a follower knows no copies of the others,
+/// and the write waited for its client's deadline, which a `createIndexes` reported as 89.
+#[test]
+fn a_write_waiting_for_its_copies_is_in_doubt_once_its_leader_hands_over() {
+    let mut c = Cluster::standard();
+    let l = c.elect();
+    let others = c.others(l);
+    let (to, slow) = (others[0], others[1]);
+    c.slow.insert(slow);
+    let w3 = c.mutate(l, KEY, 1, WriteConcern { w: W::Nodes(3), j: false });
+    c.ticks(20);
+    assert_eq!(c.reply(l, w3), None, "the third copy is not on disk yet");
+    assert!(c.nodes.get_mut(&l).unwrap().core.transfer_leader(G, to));
+    c.ticks(20);
+    assert_eq!(c.nodes[&to].core.status(G).unwrap().role, Role::Leader);
+    assert_eq!(c.reply(l, w3), Some(Err(RangeError::EntryLost)));
+    // The write was applied: the new leader reads it.
+    c.slow.clear();
+    let r = c.get(to, KEY, ReadConcern::Majority);
+    c.ticks(10);
+    assert_eq!(value(c.reply(to, r)), Some(1));
+}
+
 #[test]
 fn a_read_waits_for_a_write_proposed_below_its_mark() {
     let mut c = Cluster::standard();

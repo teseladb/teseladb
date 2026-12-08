@@ -945,7 +945,10 @@ impl ServerBackend {
                 RangeError::NotLeader { .. } | RangeError::Overloaded | RangeError::OutOfRange => {
                     true
                 }
-                RangeError::Timeout | RangeError::Unavailable => !sent || resend(),
+                // In doubt after a change of leader (F025): the same as an unknown outcome.
+                RangeError::Timeout | RangeError::Unavailable | RangeError::EntryLost => {
+                    !sent || resend()
+                }
                 // A write outside a transaction waits for the intent's owner (008 FR-002).
                 RangeError::IntentConflict(owner) if plain_write => {
                     let owner = owner.clone();
@@ -1141,10 +1144,23 @@ pub(crate) fn process_start() -> Instant {
     *START.get_or_init(Instant::now)
 }
 
+/// Whether write `op` may go again after an unknown outcome. A retryable write goes again with
+/// its statement's number, which the range answers once; an index build's backfill goes again
+/// as it is, since it writes the same entries (026 T192: a unique `createIndexes` failed on a
+/// forward that did not answer in 5 s while its range moved between cores).
+fn sends_again(op: &WriteOp) -> bool {
+    op.dedup.is_some() || sends_again_alike(&op.mutation)
+}
+
+/// Whether encoded mutation `mutation` writes the same when it goes again.
+fn sends_again_alike(mutation: &[u8]) -> bool {
+    teseladb_wire::commands::mutation::Bound::encoded_sends_again_alike(mutation)
+}
+
 /// Whether a write that ended with `e` may still be evaluated by a leader: it timed out, or its
 /// forwarded request lost its answer.
 fn unsettled(e: &RangeError) -> bool {
-    matches!(e, RangeError::Timeout | RangeError::Unavailable)
+    matches!(e, RangeError::Timeout | RangeError::Unavailable | RangeError::EntryLost)
 }
 
 /// Makes the search functions of `job` read at `mark`, the statement's, as its ranges do: their rows are those of the
@@ -1900,6 +1916,12 @@ impl Backend for ServerBackend {
                         | RangeError::IntentConflict(_)
                         | RangeError::KeyLocked,
                     )) => self.write(op),
+                    // An unknown outcome of a part that may go again, as a single write's (F025:
+                    // the parts of an index build failed it with 89 or 11600 when their leader
+                    // handed its leadership over or their range moved).
+                    Ok(Err(
+                        RangeError::Timeout | RangeError::Unavailable | RangeError::EntryLost,
+                    )) if sends_again(&op) => self.write(op),
                     Ok(Err(e)) => {
                         let e = from_range(&e, ctx);
                         // A part refused below a release cut counts as a single write's (025 FR-086).
@@ -1942,14 +1964,7 @@ impl Backend for ServerBackend {
             deadline: Some(deadline),
             prepared: prepared.clone(),
         };
-        // A retryable write goes again with its statement's number, which the range answers
-        // once; an index build's backfill goes again as it is, since it writes the same entries
-        // (026 T192: a unique `createIndexes` failed on a forward that did not answer in 5 s
-        // while its range moved between cores).
-        let resend = || {
-            dedup.is_some()
-                || teseladb_wire::commands::mutation::Bound::encoded_sends_again_alike(&mutation)
-        };
+        let resend = || dedup.is_some() || sends_again_alike(&mutation);
         let (route, reply) = match self.data_again_if(&first, (dedup.is_some(), &resend), build) {
             Ok(answer) => answer,
             Err(e) => {

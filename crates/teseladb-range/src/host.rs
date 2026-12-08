@@ -143,8 +143,8 @@ pub enum RangeError {
     Unsatisfiable,
     /// The write does not fit in one entry of 64 MiB (FR-023).
     TooLarge,
-    /// The range stopped, or left the host while a write was proposed: whether the write was
-    /// applied is unknown.
+    /// The range stopped, or left the host while a transaction's request was proposed: whether
+    /// it was applied is unknown.
     Unavailable,
     /// The read's mark is below the range's GC threshold: its versions may be gone (the reference
     /// server's `SnapshotTooOld`, 239).
@@ -180,8 +180,9 @@ pub enum RangeError {
     /// commit has locked (008 FR-022): nothing was written, and it waits for the lock, as it
     /// waits for an intent's owner.
     KeyLocked,
-    /// The leader of a barrier does not hold one of its entries with its term (FR-036): the
-    /// statement is in doubt, as after a change of leader.
+    /// The statement is in doubt after a change of leader: the leader of a barrier does not hold
+    /// one of its entries with its term (FR-036), a write applied in a term that ended waits for
+    /// copies no follower counts, or the range left the host while a write was proposed (F025).
     EntryLost,
     /// The write would take more memory on the range's core than the core has room for: it is
     /// refused before it starts (the reference server's `ExceededMemoryLimit`, 146).
@@ -1022,8 +1023,8 @@ impl RangeHost {
 
     /// Range `g` leaves this core's host (FR-014: its replica is rebuilt; 007: a merge absorbed
     /// it): its requests end with `NotLeader` and no hint, so that their clients ask again, but a
-    /// proposed write ends with `Unavailable`, since it may still be applied; what it had with the
-    /// core is forgotten. `false` if the host did not have it.
+    /// proposed write ends in doubt (`EntryLost`; a transaction's request, `Unavailable`), since it
+    /// may still be applied; what it had with the core is forgotten. `false` if the host did not have it.
     pub fn remove_range(&mut self, g: GroupId) -> bool {
         if self.ranges.remove(&g).is_none() {
             return false;
@@ -1034,6 +1035,15 @@ impl RangeHost {
             .reqs
             .iter()
             .filter_map(|(id, r)| match r {
+                // A plain write is in doubt as after a change of leader (F025): the range moved
+                // or merged, the node did not stop. A transaction's request keeps `Unavailable`,
+                // which its coordinator reads as an unknown outcome.
+                Req::Mut(MutReq {
+                    g: rg,
+                    state: MutState::Proposed(_),
+                    work: Work::Mutation(_),
+                    ..
+                }) => (*rg == g).then_some((*id, Some(RangeError::EntryLost))),
                 Req::Mut(MutReq { g: rg, state: MutState::Proposed(_), .. }) => {
                     (*rg == g).then_some((*id, Some(RangeError::Unavailable)))
                 }
