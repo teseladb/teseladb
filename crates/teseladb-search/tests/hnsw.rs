@@ -294,6 +294,41 @@ fn linking_a_repeated_vector_compares_a_bounded_number_of_nodes() {
     assert_eq!(g.search(&[0.25; 8], 100, 10, |_| true).len(), 10);
 }
 
+/// The vectors of the functional tests' collection (finding F008): `k % 7`, 1, `k % 3 - 1`, 0.5 for 30,000 documents,
+/// 21 distinct vectors, then 2,000 more on `[1, 0, 0, k % 5]`, as the updates of the test add them.
+fn clustered() -> Vec<Option<Vec<f32>>> {
+    let first = (0..30_000).map(|k| vec![(k % 7) as f32, 1.0, (k % 3) as f32 - 1.0, 0.5]);
+    let later = (0..2_000).map(|k| vec![1.0, 0.0, 0.0, (k % 5) as f32]);
+    first.chain(later).map(Some).collect()
+}
+
+/// A graph of many copies of few vectors still leads to each of them: a search for one of the vectors with as many
+/// candidates as results finds only its copies. Before, a node whose candidates held a copy of itself took no other
+/// neighbour (every other one was as near to the copy as to the node), and a copy linked once its vector had more
+/// copies than the walk's candidates saw no other vector: each vector's copies were an island. `$vectorSearch` with
+/// `numCandidates: 20` for `[1, 0, 0, 0]` gave five documents of `[1, 1, 0, 0.5]` at score 0.444 and none of the 400
+/// documents at score 1.
+#[test]
+fn a_search_reaches_the_copies_of_a_vector_held_many_times() {
+    let data = clustered();
+    let mut g = Hnsw::new(4, Similarity::Euclidean, Quantization::None, DEFAULT_M);
+    for v in data.clone() {
+        g.push(v);
+    }
+    let mut distinct: Vec<Vec<f32>> = data.iter().flatten().cloned().collect();
+    distinct.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+    distinct.dedup();
+    let mut missed = Vec::new();
+    for q in &distinct {
+        let found = g.search(q, 5, 5, |_| true);
+        let exact = found.iter().filter(|s| data[s.doc as usize].as_ref() == Some(q)).count();
+        if exact < 5 {
+            missed.push((q.clone(), exact, found.first().map(|s| s.score)));
+        }
+    }
+    assert!(missed.is_empty(), "{} of {} vectors missed: {missed:?}", missed.len(), distinct.len());
+}
+
 /// Copies of one vector are all reachable: each node takes the copies equally near it in its own
 /// order (before, every copy preferred the first ones and the later copies were never found).
 #[test]

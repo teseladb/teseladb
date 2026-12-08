@@ -33,6 +33,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use crate::segment::Corrupt;
 use crate::vector::bits::Signs;
@@ -526,7 +527,8 @@ impl Hnsw {
         for l in (0..=level.min(self.top())).rev() {
             let found = self.search_layer(&q, &ep, self.ef_construction, l);
             let max = if l == 0 { 2 * self.m } else { self.m };
-            let chosen = self.select(doc, &found, self.m);
+            let cands = self.with_twin_links(doc, &q, &found, l);
+            let chosen = self.select(doc, &cands, self.m);
             for &n in &chosen {
                 self.links[n as usize][l].push(doc);
                 if self.links[n as usize][l].len() > max {
@@ -541,6 +543,25 @@ impl Hnsw {
         }
     }
 
+    /// The candidates of `doc` (seen by the walk as `q`) on level `l`: those the walk `found` and, when the nearest
+    /// is a copy of `doc`, that copy's neighbours on the level, counted in [`Hnsw::compared`]. Once a vector has more
+    /// copies than the walk's candidates, the walk finds only copies, since it takes a node only when strictly nearer
+    /// than its worst candidate; the copy's neighbours give `doc` the other vectors that the copy leads to.
+    fn with_twin_links(&mut self, doc: u32, q: &Probe<'_>, found: &[Near], l: usize) -> Vec<Near> {
+        let Some(twin) = found.first().map(|n| n.1).filter(|&t| self.copies(doc, t)) else {
+            return found.to_vec();
+        };
+        let seen: HashSet<u32> = found.iter().map(|n| n.1).chain([doc]).collect();
+        let links = self.links[twin as usize].get(l).cloned().unwrap_or_default();
+        let around: Vec<Near> = links
+            .into_iter()
+            .filter(|n| !seen.contains(n))
+            .map(|n| Near(self.space.nearness(q, self.view(n)), n))
+            .collect();
+        self.compared += around.len() as u64;
+        found.iter().copied().chain(around).collect()
+    }
+
     /// Keeps the `max` neighbours of `n` on level `l` the heuristic chooses.
     fn shrink(&mut self, n: u32, l: usize, max: usize) {
         let q = self.probe_of(n);
@@ -553,6 +574,10 @@ impl Hnsw {
 
     /// Algorithm 4: the up to `m` candidates of `node`, nearest first, each nearer to the node
     /// than to any one already chosen, then the skipped ones nearest first until there are `m`.
+    /// A candidate exactly as near to a chosen one as to the node is skipped only when it is a copy
+    /// of the chosen one: when a copy of the node is chosen, every other candidate is as near to it
+    /// as to the node, and skipping them all left the copies of a vector held many times linked
+    /// only to each other (finding F008's `$vectorSearch`).
     fn select(&self, node: u32, cands: &[Near], m: usize) -> Vec<u32> {
         let mut sorted = cands.to_vec();
         sorted.sort_by(|a, b| b.0.total_cmp(&a.0).then(tie(node, a.1).cmp(&tie(node, b.1))));
@@ -563,14 +588,23 @@ impl Hnsw {
                 break;
             }
             let v = self.probe_of(c.1);
-            if chosen.iter().all(|&s| self.space.nearness(&v, self.view(s)) < c.0) {
-                chosen.push(c.1);
-            } else {
+            let covered = |s: u32| {
+                let near = self.space.nearness(&v, self.view(s));
+                near > c.0 || (near == c.0 && self.copies(c.1, s))
+            };
+            if chosen.iter().any(|&s| covered(s)) {
                 skipped.push(c.1);
+            } else {
+                chosen.push(c.1);
             }
         }
         chosen.extend(skipped.into_iter().take(m - chosen.len()));
         chosen
+    }
+
+    /// Whether documents `a` and `b` are the same vector as the walk compares them.
+    fn copies(&self, a: u32, b: u32) -> bool {
+        self.views[a as usize].is_some() && self.views[a as usize] == self.views[b as usize]
     }
 
     /// Algorithm 2 while linking: the `ef` nodes nearest to `q` on level `l` from the entry points
