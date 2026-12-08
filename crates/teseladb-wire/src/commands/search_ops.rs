@@ -405,6 +405,14 @@ pub trait SegmentStore: Send + Sync + std::fmt::Debug {
     /// Removes the file of index `id`; one that is not there is already removed.
     fn remove(&self, id: &[u8; 12]) -> Result<(), String>;
 
+    /// [`SegmentStore::put`] of the bytes `make` gives, which a store may make later, off the
+    /// shards, in the order of the changes, as long as `get` gives them (F012): making the file
+    /// of a `vectorSearch` index compacts its graphs, seconds for a large index, which under the
+    /// lock of the node's sessions on a shard stalled its reactor. This one makes them now.
+    fn put_made(&self, id: &[u8; 12], make: MakeFile) -> Result<(), String> {
+        self.put(id, &make())
+    }
+
     /// Replaces graph file `graph` of index `id` with `bytes`, whole or not at all, as `put` its segment file: the
     /// records of an HNSW graph kept as data of the store (026 FR-097, [`super::search_graphs`]). The graph files
     /// describe the index's segment file: a store that keeps them removes them with each `put` and `remove` of the
@@ -433,6 +441,9 @@ pub trait SegmentStore: Send + Sync + std::fmt::Debug {
         Err(NO_GRAPH_FILES.to_owned())
     }
 }
+
+/// What makes the bytes of a segment file for [`SegmentStore::put_made`].
+pub type MakeFile = Box<dyn FnOnce() -> Vec<u8> + Send>;
 
 /// The error of a [`SegmentStore`] that keeps no graph files.
 pub const NO_GRAPH_FILES: &str = "this store keeps no graph files";
@@ -821,8 +832,8 @@ impl SearchIndexes {
 
     /// Writes the segments of index `id` to the store, replacing its previous file.
     fn write_file(&self, id: &[u8; 12]) -> Result<(), String> {
-        let (Some(store), Some(shipped)) = (&self.store, self.ship(id)) else { return Ok(()) };
-        store.put(id, &shipped.encode(id))
+        let (Some(store), Some(built)) = (&self.store, self.built.get(id)) else { return Ok(()) };
+        put_file(store.as_ref(), *id, built, false)
     }
 
     /// The segment files of index `id` as this node built them, covering the versions up to
@@ -862,6 +873,26 @@ impl StoredSegments {
         };
         self.ids.iter().filter_map(carried).collect()
     }
+}
+
+/// Writes `built`, the segments of index `id`, to `store` as its file, of a build that has not ended when `unfinished`
+/// (026 FR-032): a copy of them goes to the store, which makes the file off the shards ([`SegmentStore::put_made`],
+/// F012), so the lock of the node's sessions is held only for the copy. Segments on a view have no file.
+fn put_file(
+    store: &dyn SegmentStore,
+    id: [u8; 12],
+    built: &Built,
+    unfinished: bool,
+) -> Result<(), String> {
+    if built.view.is_some() {
+        return Ok(());
+    }
+    let copy = built.clone();
+    let make = move || {
+        let shipped = copy.shipped().map(|s| Shipped { unfinished, ..s });
+        shipped.map_or_else(Vec::new, |s| s.encode(&id))
+    };
+    store.put_made(&id, Box::new(make))
 }
 
 /// The segments in memory over a range snapshot's intervals, copied under the lock of the node's
@@ -1218,10 +1249,12 @@ impl BuildProgress {
         if built.pending < DUMP_EVERY.max(self.written) {
             return Ok(());
         }
-        let (Some(store), Some(shipped)) = (&search.store, built.shipped()) else { return Ok(()) };
+        let Some(store) = &search.store else { return Ok(()) };
+        if built.view.is_some() {
+            return Ok(());
+        }
         // The build has not ended: a restart goes on from this file and the index is not `READY` yet.
-        let shipped = Shipped { unfinished: true, ..shipped };
-        store.put(&entry.id, &shipped.encode(&entry.id)).map_err(|e| {
+        put_file(store.as_ref(), entry.id, built, true).map_err(|e| {
             CommandError::new(INTERNAL_ERROR, format!("cannot write a search segment: {e}"))
         })?;
         built.pending = 0;
@@ -2606,6 +2639,60 @@ mod tests {
         let in_memory = lock(&shared).search.ship(&id).expect("built").encode(&id);
         assert_eq!(copies.files(), vec![in_memory]);
         assert_eq!(lock(&shared).search.ship_over(&across), copies.files());
+    }
+
+    /// A store that keeps the makers of its files instead of running them, to see what runs under the lock.
+    #[derive(Default)]
+    struct Deferred {
+        made_by_caller: std::sync::atomic::AtomicUsize,
+        makers: std::sync::Mutex<Vec<([u8; 12], MakeFile)>>,
+    }
+
+    impl std::fmt::Debug for Deferred {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Deferred")
+        }
+    }
+
+    impl SegmentStore for Deferred {
+        fn put(&self, _: &[u8; 12], _: &[u8]) -> Result<(), String> {
+            self.made_by_caller.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        fn put_made(&self, id: &[u8; 12], make: MakeFile) -> Result<(), String> {
+            self.makers.lock().expect("makers").push((*id, make));
+            Ok(())
+        }
+        fn get(&self, _: &[u8; 12]) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+        fn remove(&self, _: &[u8; 12]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// F012: the file of an index given back with many changed documents is made by the store, off the shards, not
+    /// under the lock of the node's sessions by the command or the builder that gave it back (their shard stalled up to
+    /// 440 ms on the compaction of its graphs); the store gets the same bytes.
+    #[test]
+    fn the_file_of_an_index_given_back_is_made_by_the_store() {
+        let shared = Shared::default();
+        let store = std::sync::Arc::new(Deferred::default());
+        lock(&shared).search.set_store(store.clone());
+        let id = [10; 12];
+        let mut b = Built { embeds: true, ..auto_built() };
+        embed_into(&mut b, &[(1, "gato negro"), (2, "perro")]);
+        give_back(&shared, id, b, true).expect("given back");
+        assert_eq!(
+            store.made_by_caller.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "made under the lock"
+        );
+        let makers = std::mem::take(&mut *store.makers.lock().expect("makers"));
+        assert_eq!(makers.len(), 1);
+        let in_memory = lock(&shared).search.ship(&id).expect("built").encode(&id);
+        let (got, make) = makers.into_iter().next().expect("one");
+        assert_eq!((got, make()), (id, in_memory));
     }
 
     /// 026 FR-035: a range snapshot taken while a query holds the segments of an index with automatic embedding
