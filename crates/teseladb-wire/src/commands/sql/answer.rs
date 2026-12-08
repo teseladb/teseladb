@@ -404,6 +404,13 @@ pub fn command_error(error: &SqlError) -> CommandError {
 /// The SQLSTATE of a column the schema does not have.
 const UNKNOWN_COLUMN_SQLSTATE: &str = "42703";
 
+/// Whether `error` is that of a fragment that found its collection's schema at a newer version than the one its
+/// statement was planned with (F013, `teseladb_sql::schema_gate`): the statement is planned again.
+pub(super) fn is_schema_changed(error: &CommandError) -> bool {
+    error.code == COMMAND_NOT_SUPPORTED
+        && error.errmsg.contains(teseladb_sql::schema_gate::PLANNED_WITH)
+}
+
 /// Whether `error` is that of a column the schema of a table does not have.
 pub(super) fn is_unknown_column(error: &CommandError) -> bool {
     error.extra.get("sqlState") == Some(&Value::from(UNKNOWN_COLUMN_SQLSTATE))

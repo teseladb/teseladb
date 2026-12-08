@@ -78,11 +78,11 @@ use crate::error::{
     FAILED_TO_PARSE, NAMESPACE_NOT_FOUND, TYPE_MISMATCH, UNAUTHORIZED,
 };
 
-use answer::is_unknown_column;
 pub use answer::{
     ARROW_BYTES, ARROW_DOCUMENT_BYTES, SqlShape, arrow_bytes, arrow_documents,
     arrow_schema_document, columns_of, command_error, rows_of, stream_schema,
 };
+use answer::{is_schema_changed, is_unknown_column};
 pub use job::{open_job, run_job};
 pub use tables::{can_list, schema_request};
 pub(crate) use tables::{is_current, record_schema, sample_of};
@@ -543,6 +543,13 @@ pub fn sql<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comman
         })
         .collect();
     let opened = match ctx.backend.sql_open(job) {
+        // The schema of a table changed after the statement was planned (F013): it is planned again, once, with the
+        // schema its node keeps now.
+        Err(e) if is_schema_changed(&e) => {
+            uses.write(ctx.backend);
+            let job = prepare(ctx, &uses)?;
+            ctx.backend.sql_open(job)
+        }
         // A column a sampled schema lacks may have come to the documents since the sample (FR-019): the schemas old
         // enough are sampled again and the statement runs once more.
         Err(e) if is_unknown_column(&e) && resample(ctx, &sampled)? => {

@@ -2,6 +2,26 @@
 //! exchanges and filters.
 
 use super::*;
+use teseladb_sql::schema_gate::{PLANNED_WITH, SchemaAt, wait_for_planned};
+
+/// The longest a fragment waits for its node to apply the schema record its statement was planned with.
+const SCHEMA_WAIT: Duration = Duration::from_secs(10);
+
+/// The pause between two reads of the node's copy of the catalogue while a fragment waits for a schema record.
+const SCHEMA_PAUSE: Duration = Duration::from_millis(2);
+
+/// How long a fragment whose statement ends at `deadline_ms` (Unix milliseconds) waits at `now_ms` for a schema record:
+/// until then, at most [`SCHEMA_WAIT`].
+fn schema_wait(deadline_ms: u64, now_ms: u64) -> Duration {
+    Duration::from_millis(deadline_ms.saturating_sub(now_ms)).min(SCHEMA_WAIT)
+}
+
+/// The clock, in Unix milliseconds.
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
 
 impl NodeHost {
     pub(super) fn new(handle: NodeHandle, post: Option<PiecePost>, node: FragmentNode) -> Self {
@@ -58,6 +78,41 @@ impl NodeHost {
         driver::leaf_batch_rows(spec.batch_rows, &self.node.params, true)
     }
 
+    /// Whether this node's copy of the catalogue keeps version `planned` of the schema of collection `id` (`collection`
+    /// as the fragment names it), the one its statement was planned with (025 FR-019, FR-023). The coordinator planned
+    /// after applying the record; this node may not have applied it yet (F013: the first statement after a rename
+    /// proposes the record of the new name), and waits for it until the statement's deadline, at most
+    /// [`SCHEMA_WAIT`].
+    fn planned_schema(
+        &mut self,
+        collection: &str,
+        id: u32,
+        planned: u64,
+        deadline_ms: u64,
+    ) -> Result<()> {
+        let until = Instant::now() + schema_wait(deadline_ms, unix_ms());
+        let at = wait_for_planned(
+            planned,
+            || self.backend.sql_schema(id).map(|schema| schema.version),
+            || {
+                if Instant::now() >= until {
+                    return false;
+                }
+                wait::sleep(SCHEMA_PAUSE);
+                true
+            },
+        );
+        match at {
+            SchemaAt::Planned => Ok(()),
+            SchemaAt::Changed => Err(not_supported(format!(
+                "the schema of {collection} is not at the version {planned} {PLANNED_WITH}"
+            ))),
+            SchemaAt::Behind => Err(not_supported(format!(
+                "this node did not apply in time the version {planned} of the schema of {collection}"
+            ))),
+        }
+    }
+
     /// Whether `user` may `find` on `ns`, with this node's users and roles.
     fn authorize(&mut self, user: &UserName, ns: &Namespace) -> Result<()> {
         let roles =
@@ -100,17 +155,10 @@ impl FragmentHost for NodeHost {
                 format!("a fragment of {} reads keys that are not its documents", ns.coll),
             ));
         }
-        if spec.scan.schema_version > 0 {
-            let kept = self
-                .backend
-                .sql_schema(entry.id)
-                .map(|schema| i64::try_from(schema.version).unwrap_or(i64::MAX));
-            if kept != Some(spec.scan.schema_version) {
-                return Err(not_supported(format!(
-                    "the schema of {} is not at the version {} the statement was planned with",
-                    spec.scan.collection, spec.scan.schema_version
-                )));
-            }
+        if let Ok(planned) = u64::try_from(spec.scan.schema_version)
+            && planned > 0
+        {
+            self.planned_schema(&spec.scan.collection, entry.id, planned, frame.deadline_ms)?;
         }
         if !frame.user.is_empty() {
             let user = UserName { user: frame.user.clone(), db: frame.auth_db.clone() };

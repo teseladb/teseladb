@@ -11,6 +11,7 @@ pub mod infer;
 pub mod introspection;
 pub mod planning;
 pub mod schema;
+pub mod schema_gate;
 pub mod session;
 pub mod source;
 pub mod statement;
