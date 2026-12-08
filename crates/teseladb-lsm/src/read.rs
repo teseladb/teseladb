@@ -79,6 +79,14 @@ pub(crate) enum Deferred {
     Based { history: Arc<Table>, data: Arc<Table>, block: usize, ikey: Vec<u8> },
 }
 
+/// What a scan's decided item waits for ([`Scan::deliver`]).
+enum Waiting {
+    /// Its value, where it is.
+    Value(Box<Deferred>),
+    /// The version of its key below this mark: its value only served the history.
+    Below(Hlc),
+}
+
 impl Deferred {
     fn id(&self) -> (u64, &[u8]) {
         match self {
@@ -768,6 +776,16 @@ fn see(
     Ok(Seen::Answer)
 }
 
+/// The mark right below `ts`, where a read goes on under a version of mark `ts` it passes over;
+/// `None` below the first mark.
+fn just_below(ts: Hlc) -> Option<Hlc> {
+    match (ts.physical, ts.logical) {
+        (0, 0) => None,
+        (p, 0) => Some(Hlc { physical: p - 1, logical: u32::MAX }),
+        (p, l) => Some(Hlc { physical: p, logical: l - 1 }),
+    }
+}
+
 fn get_in_memtable(
     m: &Memtable,
     key: &[u8],
@@ -923,6 +941,20 @@ pub(crate) fn get_once<B: Blocks>(r: &mut B, v: &Version, key: &[u8], read: Hlc)
                 match fetch(r, &d) {
                     Err(e) => return Lookup::Failed(e),
                     Ok(Err(token)) => return Lookup::Miss(token),
+                    // A delta of a history file that turns out to only serve the history is no
+                    // answer either (FR-047): the read goes on below its mark, as `see` passes
+                    // one whose value it holds.
+                    Ok(Ok(value)) if crate::serves_history(key, b.kind, &value) => {
+                        // A range tombstone above that mark and within the read still hides
+                        // what is found below it.
+                        return match just_below(b.ts).map(|below| get_once(r, v, key, below)) {
+                            Some(Lookup::Hit(f)) if hidden.is_some_and(|h| f.ts <= h) => {
+                                Lookup::NotFound
+                            }
+                            Some(found) => found,
+                            None => Lookup::NotFound,
+                        };
+                    }
                     Ok(Ok(value)) => b.value = value,
                 }
             }
@@ -1189,9 +1221,10 @@ pub struct Scan {
     /// them, with no allocation. A reader that filters its documents a batch at a time hands
     /// back a batch of them at once.
     spare: Vec<Vec<u8>>,
-    /// A decided item whose value is still in its value file (FR-034); boxed, since few scans
-    /// hold one and every scan carries the field.
-    ready: Option<Box<(Item, Box<Deferred>)>>,
+    /// A decided item whose value is still in its value file (FR-034), or one a delta of a
+    /// history file turned out to only serve the history, whose key is read again below it
+    /// (FR-035, FR-047); boxed, since few scans hold one and every scan carries the field.
+    ready: Option<Box<(Item, Waiting)>>,
     finished: bool,
     /// Data blocks passed over by their zone maps (FR-039). 32 bits, saturating, as the counts
     /// below.
@@ -1630,21 +1663,66 @@ impl Scan {
         match f.deferred {
             None => Some(item),
             Some(d) => {
-                self.ready = Some(Box::new((item, d)));
+                self.ready = Some(Box::new((item, Waiting::Value(d))));
                 None
             }
         }
     }
 
-    /// The item waiting for its value, once the value is read (FR-034).
-    fn deliver<B: Blocks>(&mut self, r: &mut B) -> Step {
-        let (item, d) = &mut **self.ready.as_mut().expect("an item waits");
-        match fetch(r, d) {
-            Err(e) => Step::Failed(e),
-            Ok(Err(token)) => Step::Miss(token),
-            Ok(Ok(value)) => {
-                item.value = value;
-                Step::Item(self.ready.take().expect("an item waits").0)
+    /// The waiting item shows nothing: it is not one of the items the scan gave, and its key's
+    /// bytes go back to it.
+    fn drop_ready(&mut self) {
+        if let Some(ready) = self.ready.take() {
+            self.items = self.items.saturating_sub(1);
+            self.recycle(ready.0.key);
+        }
+    }
+
+    /// The item waiting for its value, once the value is read (FR-034); `None` when its key
+    /// shows nothing after all: the scan goes on with the next one.
+    fn deliver<B: Blocks>(&mut self, r: &mut B) -> Option<Step> {
+        let (item, waiting) = &mut **self.ready.as_mut().expect("an item waits");
+        let below = match waiting {
+            Waiting::Value(d) => match fetch(r, d) {
+                Err(e) => return Some(Step::Failed(e)),
+                Ok(Err(token)) => return Some(Step::Miss(token)),
+                // A delta of a history file whose value only serves the history is no answer
+                // (FR-047), as `see` passes one whose value it holds: the key's version is the
+                // one below its mark (F004 of the 026 tester: the scans gave change metas as
+                // documents, which their readers refused as BSON with a broken frame).
+                Ok(Ok(value)) if crate::serves_history(&item.key, item.kind, &value) => {
+                    let Some(below) = just_below(item.ts) else {
+                        self.drop_ready();
+                        return None;
+                    };
+                    *waiting = Waiting::Below(below);
+                    below
+                }
+                Ok(Ok(value)) => {
+                    item.value = value;
+                    return Some(Step::Item(self.ready.take().expect("an item waits").0));
+                }
+            },
+            Waiting::Below(below) => *below,
+        };
+        match get_once(r, &self.version, &item.key, below) {
+            Lookup::Miss(token) => Some(Step::Miss(token)),
+            Lookup::Failed(e) => Some(Step::Failed(e)),
+            Lookup::NotFound => {
+                self.drop_ready();
+                None
+            }
+            // A range tombstone the scan knows of may hide it.
+            Lookup::Hit(f)
+                if self.tombstones.iter().any(|t| t.hides(&item.key, f.ts, self.read)) =>
+            {
+                self.drop_ready();
+                None
+            }
+            Lookup::Hit(f) => {
+                let (mut item, _) = *self.ready.take().expect("an item waits");
+                (item.ts, item.kind, item.value) = (f.ts, f.kind, f.value);
+                Some(Step::Item(item))
             }
         }
     }
@@ -1807,8 +1885,10 @@ impl Scan {
         if let Some(e) = r.failure() {
             return ColumnStep::Step(Step::Failed(e.clone()));
         }
-        if self.ready.is_some() {
-            return ColumnStep::Step(self.deliver(r));
+        if self.ready.is_some()
+            && let Some(step) = self.deliver(r)
+        {
+            return ColumnStep::Step(step);
         }
         if self.finished {
             return ColumnStep::Step(Step::Done);
@@ -1912,8 +1992,10 @@ impl Scan {
                     if let Some(item) = self.emit(st) {
                         return ColumnStep::Step(Step::Item(item));
                     }
-                    if self.ready.is_some() {
-                        return ColumnStep::Step(self.deliver(r));
+                    if self.ready.is_some()
+                        && let Some(step) = self.deliver(r)
+                    {
+                        return ColumnStep::Step(step);
                     }
                 }
                 let cursors = self.cursors.as_mut().expect("opened");
@@ -1940,11 +2022,17 @@ impl Scan {
                 let st = self.current.take();
                 let item = st.and_then(|s| self.emit(s));
                 self.finished = !self.next_span();
-                return match item {
-                    Some(item) => ColumnStep::Step(Step::Item(item)),
-                    None if self.ready.is_some() => ColumnStep::Step(self.deliver(r)),
-                    None if self.finished => ColumnStep::Step(Step::Done),
-                    None => self.step(r, prune),
+                if let Some(item) = item {
+                    return ColumnStep::Step(Step::Item(item));
+                }
+                if self.ready.is_some()
+                    && let Some(step) = self.deliver(r)
+                {
+                    return ColumnStep::Step(step);
+                }
+                return match self.finished {
+                    true => ColumnStep::Step(Step::Done),
+                    false => self.step(r, prune),
                 };
             };
             if same == Some(false) {
@@ -1952,8 +2040,10 @@ impl Scan {
                 if let Some(item) = self.emit(st) {
                     return ColumnStep::Step(Step::Item(item));
                 }
-                if self.ready.is_some() {
-                    return ColumnStep::Step(self.deliver(r));
+                if self.ready.is_some()
+                    && let Some(step) = self.deliver(r)
+                {
+                    return ColumnStep::Step(step);
                 }
                 continue;
             }

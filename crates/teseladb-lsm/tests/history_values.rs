@@ -209,6 +209,109 @@ fn a_meta_that_commits_at_the_mark_of_its_intent_stays_over_it_until_nothing_is_
     assert_eq!(metas_between(&mut lsm, &mut disk, (0, 10)), [(meta(1), 5)]);
 }
 
+/// A change meta of about the size a transaction's write leaves (014), different from the one
+/// before only in its last bytes: an old one goes to its history file as a delta against the next
+/// newer one (FR-035).
+fn big_meta(version: u64) -> Vec<u8> {
+    let mut v = vec![HISTORY_VALUE];
+    v.extend(std::iter::repeat_n(b'm', 180));
+    v.extend_from_slice(&version.to_be_bytes());
+    v
+}
+
+/// What a scan of every key at mark `at` gives, on the core's thread or on another one: keys and
+/// kinds.
+fn scan_both(lsm: &mut Lsm, disk: &mut MemDisk, at: u64) -> [Vec<(Vec<u8>, Kind)>; 2] {
+    let core = scan(lsm, disk, at).0;
+    // Read by its key, the meta is no version either.
+    let view = lsm.view();
+    let by_key = common::get(lsm, disk, &view, &meta(1), ts(at, 0));
+    assert!(by_key.is_none(), "the meta read by its key at {at}: {by_key:?}");
+    lsm.publish();
+    let shared = lsm.shared();
+    let mut s = shared.view().scan(b"d", b"e", ts(at, 0));
+    let mut outside = Vec::new();
+    loop {
+        match s.next(&shared) {
+            teseladb_lsm::SharedStep::Item(i) => outside.push((i.key, i.kind)),
+            teseladb_lsm::SharedStep::Need(need) => {
+                let all = teseladb_raftlog::Disk::read_all(disk, std::path::Path::new(&need.path));
+                let all = all.unwrap();
+                let at = usize::try_from(need.offset).unwrap();
+                let len = usize::try_from(need.len).unwrap();
+                shared.supply(&need, &all[at..at + len]).unwrap();
+            }
+            teseladb_lsm::SharedStep::Done => return [core, outside],
+            teseladb_lsm::SharedStep::Failed(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// F004 of the 026 tester (08-12-2026): a transaction over two ranges writes the meta of each
+/// document as an intent, and its resolution retracts the intent and writes the meta at the
+/// commit's mark (008 FR-005). The retraction stays in its file over what older sources hold
+/// (FR-047), and a scan that passes it wakes the history file of its key (FR-031). The metas of
+/// that key there, each a delta against the next newer one (FR-035), are no document either: the
+/// scan of documents gives none of them, on the core's thread and on another one. Before, the
+/// first one it met came out as a document, whose bytes the reader took for BSON and refused
+/// with «stored document with a broken frame».
+#[test]
+fn a_meta_under_a_retracted_intent_stays_out_of_a_scan_of_documents() {
+    meta_under_a_retracted_intent(true);
+}
+
+/// As [`a_meta_under_a_retracted_intent_stays_out_of_a_scan_of_documents`], with the old metas in
+/// the history files of the flushes alone (FR-047), which keep them as deltas too.
+#[test]
+fn a_meta_in_the_history_file_of_a_flush_stays_out_of_a_scan_of_documents() {
+    meta_under_a_retracted_intent(false);
+}
+
+fn meta_under_a_retracted_intent(compacted: bool) {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&config(), &mut disk);
+    let mut index = 0;
+    // Document 1 and its meta, written again and again, in several files, then compacted: the
+    // metas go apart to the history file, the old ones as deltas.
+    for version in 1..=40u64 {
+        index += 2;
+        lsm.put(G, index - 1, &doc(1), ts(version, 0), &[DOCUMENT_VALUE, 1]).unwrap();
+        lsm.put(G, index, &meta(1), ts(version, 0), &big_meta(version)).unwrap();
+        if version % 10 == 0 {
+            flush(&mut lsm, &mut disk);
+        }
+    }
+    if compacted {
+        compact(&mut lsm, &mut disk);
+    }
+    // A transaction writes document 1 and its meta as intents at 50 and commits at 60.
+    index += 2;
+    lsm.put_intent(G, index - 1, &doc(1), ts(50, 0), b"txn").unwrap();
+    lsm.put_intent(G, index, &meta(1), ts(50, 0), b"txn").unwrap();
+    flush(&mut lsm, &mut disk);
+    let (committed_doc, committed_meta) = ([DOCUMENT_VALUE, 2], big_meta(60));
+    let commit = |value| Some(Commit { ts: ts(60, 0), kind: Kind::Put, value });
+    index += 2;
+    lsm.resolve_intent(G, index - 1, &doc(1), ts(50, 0), commit(&committed_doc[..])).unwrap();
+    lsm.resolve_intent(G, index, &meta(1), ts(50, 0), commit(&committed_meta[..])).unwrap();
+    let one = vec![(doc(1), Kind::Put)];
+    for at in [70, 55, 45, 20] {
+        assert_eq!(
+            scan_both(&mut lsm, &mut disk, at),
+            [one.clone(), one.clone()],
+            "in the memtable, at {at}"
+        );
+    }
+    flush(&mut lsm, &mut disk);
+    for at in [70, 55, 45, 20] {
+        assert_eq!(
+            scan_both(&mut lsm, &mut disk, at),
+            [one.clone(), one.clone()],
+            "flushed, at {at}"
+        );
+    }
+}
+
 /// Under the keys of the embedder's own records ([`teseladb_lsm::RAW_KEYS`]) a value is raw
 /// bytes: one that starts with the byte of the history values is read by key and by a scan, in
 /// the memtable and once flushed and compacted, and the threshold does not free it. A range
