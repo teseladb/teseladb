@@ -3476,6 +3476,12 @@ mod tests {
         c.run_until(|_| routes.catalog().is_some());
         let own = Arc::clone(&c.logic(1).group0().unwrap().catalog);
         assert!(Arc::ptr_eq(&routes.catalog().unwrap(), &own));
+        // The record of a database answers once the authorization fence passes it (007 FR-001),
+        // which runs on core 0 of a node that knows itself, as every real node does; the nodes of
+        // this harness do not.
+        if c.logic(1).me.is_none() {
+            c.logic(1).me = Some((NodeId(1), NodeAddrs::default()));
+        }
         let (tx, rx) = channel();
         let create = CatalogReq::Write(teseladb_meta::catalog::CatalogCommand::CreateDatabase {
             db: "probe".into(),
