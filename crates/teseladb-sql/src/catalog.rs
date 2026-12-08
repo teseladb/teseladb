@@ -153,6 +153,41 @@ pub fn validator_schema(options: &[u8]) -> Result<Option<SqlSchema>, SchemaError
     SqlSchema::from_json_schema(json_schema, Source::Validator).map(Some)
 }
 
+/// The schema of a collection with a validator, from its options and `sampled`, a sample of its documents (F015):
+/// each property the `$jsonSchema` gives a `bsonType` has the validator's type; `_id` and every other field have the
+/// sample's, as in a collection without a validator. With `additionalProperties: false` the validator allows no other
+/// field, so only `_id` and the properties it names without a type come from the sample. The schema keeps the
+/// validator as its source and the sample's mark. `None` without a `$jsonSchema`.
+pub fn validator_with_sample(
+    options: &[u8],
+    sampled: &SqlSchema,
+) -> Result<Option<SqlSchema>, SchemaError> {
+    let Some(validator) = validator_schema(options)? else { return Ok(None) };
+    let bad = |_| SchemaError::BadValue("the options of the collection are not BSON".to_owned());
+    let options = Document::from_stored(options.to_vec()).map_err(bad)?;
+    let json_schema = match options.get("validator") {
+        Some(Value::Document(v)) => v.get("$jsonSchema").and_then(Value::as_document).cloned(),
+        _ => None,
+    }
+    .unwrap_or_else(Document::new);
+    let properties = json_schema.get("properties").and_then(Value::as_document);
+    let typed = |name: &str| {
+        properties
+            .and_then(|p| p.get(name))
+            .and_then(Value::as_document)
+            .is_some_and(|p| p.get("bsonType").is_some())
+    };
+    let named = |name: &str| properties.is_some_and(|p| p.get(name).is_some());
+    let closed = matches!(json_schema.get("additionalProperties"), Some(Value::Boolean(false)));
+    let from_sample = sampled.columns.iter().filter(|column| {
+        let name = column.name();
+        !typed(name) && (!closed || name == crate::schema::ID_COLUMN || named(name))
+    });
+    let mut columns = validator.columns;
+    columns.extend(from_sample.cloned());
+    Ok(Some(SqlSchema { columns, sampled_at: sampled.sampled_at, ..validator }))
+}
+
 fn source_of(source: SqlSchemaSource) -> Source {
     match source {
         SqlSchemaSource::Declared => Source::Declared,
@@ -739,6 +774,62 @@ mod tests {
         let options =
             Document::new().with("validator", Document::new().with("x", 1_i32)).to_bytes().unwrap();
         assert!(validator_schema(&options).unwrap().is_none());
+    }
+
+    /// F015: the validator types what it declares; `_id` and the rest come from the sample, and a closed validator
+    /// leaves the sample only `_id` and the names it gives no type.
+    #[test]
+    fn a_validator_takes_the_id_and_the_fields_it_does_not_type_from_the_sample() {
+        use teseladb_columns::datatypes::Field;
+        let options = |closed: bool| {
+            let properties = Document::new()
+                .with("num", Document::new().with("bsonType", "int"))
+                .with("loose", Document::new());
+            let mut json_schema = Document::new().with("properties", properties);
+            if closed {
+                json_schema.insert("additionalProperties", false);
+            }
+            let validator = Document::new().with("$jsonSchema", json_schema);
+            Document::new().with("validator", validator).to_bytes().unwrap()
+        };
+        let sampled = SqlSchema {
+            sampled_at: Some(7),
+            ..SqlSchema::new(
+                vec![
+                    Field::new("_id", DataType::Utf8, true),
+                    Field::new("num", DataType::Utf8, true),
+                    Field::new("loose", DataType::Boolean, true),
+                    Field::new("body", DataType::Utf8, true),
+                ],
+                Source::Sampled,
+            )
+        };
+        let names = |schema: &SqlSchema| -> Vec<(String, DataType)> {
+            schema.columns.iter().map(|c| (c.name().clone(), c.data_type().clone())).collect()
+        };
+        let open = validator_with_sample(&options(false), &sampled).unwrap().unwrap();
+        assert_eq!(open.source, Source::Validator);
+        assert_eq!(open.sampled_at, Some(7));
+        assert_eq!(
+            names(&open),
+            vec![
+                ("num".to_owned(), DataType::Int64),
+                ("_id".to_owned(), DataType::Utf8),
+                ("loose".to_owned(), DataType::Boolean),
+                ("body".to_owned(), DataType::Utf8),
+            ]
+        );
+        let closed = validator_with_sample(&options(true), &sampled).unwrap().unwrap();
+        assert_eq!(
+            names(&closed),
+            vec![
+                ("num".to_owned(), DataType::Int64),
+                ("_id".to_owned(), DataType::Utf8),
+                ("loose".to_owned(), DataType::Boolean),
+            ]
+        );
+        let plain = Document::new().to_bytes().unwrap();
+        assert!(validator_with_sample(&plain, &sampled).unwrap().is_none());
     }
 
     #[test]
