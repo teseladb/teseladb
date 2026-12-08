@@ -2456,6 +2456,16 @@ impl Backend for ServerBackend {
         Instant::now() < self.until()
     }
 
+    fn off_shard(&mut self, work: Box<dyn FnOnce() + Send>) {
+        // An engine thread parks while the process's threads that are not shards run it, and the shard answers
+        // its other commands meanwhile; any other thread runs it itself.
+        if !wait::in_engine_thread() {
+            return work();
+        }
+        // It fails only when `work` panicked or the engine stopped: the caller sees that its result never came.
+        let _ = wait::off_shard(work);
+    }
+
     fn txn_wait_clock(&mut self, until_ms: u64) -> bool {
         wait_clock(until_ms, self.until())
     }

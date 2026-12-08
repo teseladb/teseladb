@@ -1089,7 +1089,7 @@ fn index_at<B: Backend + ?Sized, R>(
     };
     let caught = caught.and_then(|()| built.indexer.set_synonyms(synonyms));
     let out = caught.map(|()| f(&built.indexer, &built.stored));
-    give_back(shared, entry.id, built, false)?;
+    give_back(backend, shared, entry.id, built, false)?;
     out
 }
 
@@ -1125,7 +1125,7 @@ pub fn build_index<B: Backend + ?Sized>(
         fail(shared, entry, built, &e);
         return Err(e);
     }
-    give_back(shared, entry.id, built, true)
+    give_back(backend, shared, entry.id, built, true)
 }
 
 /// Whether this node holds, with its data, a replica of a range of `coll` (026 FR-035): the builder builds the
@@ -1212,17 +1212,40 @@ fn take(shared: &Shared, id: &[u8; 12]) -> Option<Option<Built>> {
 }
 
 /// Puts `built` back as the segments of index `id`, unless a newer version was built meanwhile;
-/// writes its file when `dump` or when enough documents changed.
-fn give_back(
+/// writes its file when `dump` or when enough documents changed. The file is made off the shard
+/// ([`Backend::off_shard`]) and without the lock of the node's sessions: made on the core, the
+/// file of a search index of 30,000 documents held it for 30 ms, and writing it grows with the
+/// index (026 FR-028). Meanwhile an operation that needs the index waits for it, as for one that
+/// another operation holds.
+fn give_back<B: Backend + ?Sized>(
+    backend: &mut B,
     shared: &Shared,
     id: [u8; 12],
-    mut built: Built,
+    built: Built,
     dump: bool,
+) -> Result<(), CommandError> {
+    give_back_with(shared, (id, built, dump), &mut |work| backend.off_shard(work))
+}
+
+/// Runs work off the shard and returns once it ended ([`Backend::off_shard`]).
+type OffShard<'a> = dyn FnMut(Box<dyn FnOnce() + Send>) + 'a;
+
+/// [`give_back`] of segments `built` of index `id`, writing their file when `dump`, with `off` running the work
+/// that makes the file.
+fn give_back_with(
+    shared: &Shared,
+    (id, mut built, dump): ([u8; 12], Built, bool),
+    off: &mut OffShard<'_>,
 ) -> Result<(), CommandError> {
     let dump = dump || built.pending >= DUMP_EVERY;
     if dump {
         built.pending = 0;
     }
+    let with_store = dump && lock(shared).search.store.is_some();
+    let (mut built, file) = match with_store {
+        true => file_off_shard(off, id, built)?,
+        false => (built, None),
+    };
     let mut indexes = lock(shared);
     let search = &mut indexes.search;
     search.note_embedding(id, &mut built);
@@ -1238,14 +1261,38 @@ fn give_back(
     }
     search.embedded.insert(id, embedded_through(&built));
     search.built.insert(id, built);
-    if dump {
-        search.write_file(&id).map_err(|e| {
+    // The store takes the bytes without waiting for the disk (see [`SegmentStore`]).
+    if let (Some(store), Some(file)) = (&search.store, file) {
+        store.put(&id, &file).map_err(|e| {
             CommandError::new(INTERNAL_ERROR, format!("cannot write a search segment: {e}"))
         })?;
     }
     // Past the memory for segments, the indexes not in use go to their files (012 FR-013).
     search.evict_over_limit(&id);
     Ok(())
+}
+
+/// The file of `built`, the segments of index `id`, made by `off` off the shard, with `built` given back: `None` for
+/// segments without a file ([`Built::shipped`]). An error when the work did not end (it panicked or the engine
+/// stopped): the segments went with it, and the next pass of the builder builds the index again.
+fn file_off_shard(
+    off: &mut OffShard<'_>,
+    id: [u8; 12],
+    built: Built,
+) -> Result<(Built, Option<Vec<u8>>), CommandError> {
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let out = std::sync::Arc::clone(&slot);
+    off(Box::new(move || {
+        let file = built.shipped().map(|s| s.encode(&id));
+        *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((built, file));
+    }));
+    let made = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    made.ok_or_else(|| {
+        CommandError::new(
+            INTERNAL_ERROR,
+            "cannot write a search segment: the work that made it did not end",
+        )
+    })
 }
 
 /// New segments of `entry` on `coll`: those `received` (a file kept before a restart or shipped
@@ -1354,11 +1401,11 @@ fn with_built<B: Backend + ?Sized, R>(
     };
     // A search past its time waiting for vectors leaves the segments built (026 FR-042).
     if search && let Err(e) = wait_embedded(backend, &mut built, target) {
-        give_back(shared, entry.id, built, fresh_build)?;
+        give_back(backend, shared, entry.id, built, fresh_build)?;
         return Err(e);
     }
     let out = built.indexer.set_synonyms(synonyms).map(|()| f(&built.indexer, &built.stored));
-    give_back(shared, entry.id, built, fresh_build)?;
+    give_back(backend, shared, entry.id, built, fresh_build)?;
     out
 }
 
@@ -2351,6 +2398,17 @@ fn detail(host: u64, served: &Served, status: &str, queryable: bool) -> Document
 mod tests {
     use super::*;
     use teseladb_meta::indexes::SearchIndexStatus;
+
+    /// [`super::give_back`] with the work that makes the file run at once, as a backend without threads other than
+    /// its shard's runs it.
+    fn give_back(
+        shared: &Shared,
+        id: [u8; 12],
+        built: Built,
+        dump: bool,
+    ) -> Result<(), CommandError> {
+        give_back_with(shared, (id, built, dump), &mut |work: Box<dyn FnOnce() + Send>| work())
+    }
 
     /// A definition of the catalog that no longer parses is the reference search server's error
     /// (code 8), for both kinds of index.

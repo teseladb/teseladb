@@ -506,6 +506,12 @@ pub trait Backend {
     fn pause(&mut self) -> bool {
         self.txn_pause()
     }
+    /// Runs `work`, long work on data it owns (a search index's segments written as their file, 026 FR-028), where
+    /// it does not hold the shard's core, and returns once it ended: a node hands it to its threads that are not
+    /// shards while the shard runs its other work. Here it runs at once.
+    fn off_shard(&mut self, work: Box<dyn FnOnce() + Send>) {
+        work();
+    }
     /// The error that stops the running operation now, if any: its `maxTimeMS` passed or it was
     /// killed (006 FR-012). Work that touches no storage, such as the stages of an aggregation in
     /// memory, asks it as it goes; a backend without a running operation never stops one. A node

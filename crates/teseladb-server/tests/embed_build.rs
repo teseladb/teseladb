@@ -240,6 +240,13 @@ const ANSWER_P99: Duration = Duration::from_millis(150);
 /// waits for one.
 #[cfg(target_os = "linux")]
 const ANSWER_LONGEST: Duration = Duration::from_millis(500);
+/// The longest any command may take while an index built over [`MANY`] documents applies changes and writes its file
+/// again (026 FR-028): a window of changes costs what its own documents cost, not what the index holds, and the file
+/// is made off the shard. Measured on 8-12-2026 on two cores, 10 runs: 3.5 to 6.9 ms (before: 200 to 340 ms in each of
+/// 69 runs, when each change of a window counted every passage of the index and the file was made on the core under
+/// the sessions' lock). The bound leaves room for a loaded host.
+#[cfg(target_os = "linux")]
+const CHANGES_LONGEST: Duration = Duration::from_millis(50);
 
 /// The 99th percentile of `times`.
 #[cfg(target_os = "linux")]
@@ -406,10 +413,11 @@ fn run_ok(c: &mut Client, cmd: Document) {
 
 /// 026 FR-028: once an index embedding [`MANY`] documents is built on the node's only core, [`DELETED`] documents are
 /// deleted and [`CHANGED`] given a new text, and the index writes its file again with the changes: `$listSearchIndexes`
-/// and a `find` timed from the changes until a while after that write answer within the bounds of
-/// [`commands_on_the_build_s_core_answer_while_it_builds`]. The write linked the file's graph over every passage again
-/// on the core, under the sessions' lock: for a `vectorSearch` index because the segment had tombstones, for a `search`
-/// index always (lane e026-jt).
+/// and a `find` timed from the changes until a while after that write answer within the 99th percentile of
+/// [`commands_on_the_build_s_core_answer_while_it_builds`] and [`CHANGES_LONGEST`] at most. The write linked the file's
+/// graph over every passage again on the core, under the sessions' lock: for a `vectorSearch` index because the
+/// segment had tombstones, for a `search` index always (lane e026-jt). Then each change of a window counted every
+/// passage of the index, and the file was made on the core (lane e026-km).
 #[cfg(target_os = "linux")]
 fn commands_answer_while_a_changed_index_writes_its_file(kind: &str) {
     use std::time::Instant;
@@ -475,7 +483,7 @@ fn commands_answer_while_a_changed_index_writes_its_file(kind: &str) {
     );
     note_times(&format!("{kind} index: {shown}"));
     assert!(listing_p99 <= ANSWER_P99 && find_p99 <= ANSWER_P99, "{shown}");
-    assert!(longest.0.max(longest.1).is_some_and(|l| l <= ANSWER_LONGEST), "{shown}");
+    assert!(longest.0.max(longest.1).is_some_and(|l| l <= CHANGES_LONGEST), "{shown}");
     assert!(n.stop().success());
 }
 

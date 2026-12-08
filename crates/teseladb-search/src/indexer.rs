@@ -509,14 +509,17 @@ impl Indexer {
             if doc.is_some() && s.index.document_of(&key).is_some() {
                 continue;
             }
-            let had = s.index.embedded_count();
+            // The passages of this document alone: counting every passage of the segment for each change made a
+            // window cost its changes times what the index held (0.2 s with 30,000 passages, 026 FR-028).
+            let had = s.index.embedded_count_of(&key);
             // Whether the cap leaves values of the new version out: it waits for room.
             let mut left_out = false;
             match doc {
                 Some(d) => match s.index.put(&key, &d) {
                     Ok(()) => {
                         // The old version's vectors went with it.
-                        live = live.saturating_sub(had.saturating_sub(s.index.embedded_count()));
+                        live = live
+                            .saturating_sub(had.saturating_sub(s.index.embedded_count_of(&key)));
                         // The batch read the tokens the tenant leaves it: the document waits for a later one.
                         if !limits.has_tokens(tally.tokens) {
                             self.held.insert(key);
@@ -547,7 +550,7 @@ impl Indexer {
                 },
                 None => {
                     s.index.delete(&key);
-                    live = live.saturating_sub(had.saturating_sub(s.index.embedded_count()));
+                    live = live.saturating_sub(had.saturating_sub(s.index.embedded_count_of(&key)));
                 }
             }
             match left_out {

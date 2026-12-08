@@ -266,6 +266,13 @@ impl MemIndex {
         self.embedded.values().map(per_doc).sum()
     }
 
+    /// The embedded passages it holds of the document of `key`, of every automatic embedding field: what a change of
+    /// that document adds or takes away, counted without walking the other documents (026 FR-028).
+    pub(crate) fn embedded_count_of(&self, key: &[u8]) -> u64 {
+        let Some(id) = self.by_key.get(key) else { return 0 };
+        self.embedded.values().filter_map(|by_doc| by_doc.get(id)).map(|p| p.len() as u64).sum()
+    }
+
     /// The vector of the first passage of the automatic embedding field at `path` of the document
     /// of `key`: the vector of the whole text without `chunking`.
     pub fn embedded_vector(&self, key: &[u8], path: &str) -> Option<&[f32]> {
