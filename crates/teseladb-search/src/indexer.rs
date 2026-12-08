@@ -690,8 +690,8 @@ impl Indexer {
         search::meta_finish(first, spec, &partial)
     }
 
-    /// Where the `knnBeta` and `vectorSearch` operators of `spec` end their `k` nearest documents over every
-    /// segment (F011): each segment then keeps only its documents among those, and not its own `k` nearest.
+    /// Where the `vectorSearch` operators of `spec` end their `limit` nearest documents over every segment (F011):
+    /// each segment then keeps only its documents among those, and not its own `limit` nearest.
     fn knn_cuts(&self, spec: &Document) -> Result<search::KnnCuts, SearchError> {
         let segments: Vec<&MemIndex> = self.segments.iter().map(|s| &s.index).collect();
         search::knn_cuts(&segments, spec)

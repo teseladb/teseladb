@@ -11,8 +11,9 @@ use teseladb_bson::{Document, Value};
 use crate::index::{Fuzzy, Hit, IndexError, MemIndex};
 use crate::query::top;
 
-/// The operators the reference search server knows, in its order.
-pub const OPERATORS: [&str; 23] = [
+/// The operators the reference search server knows, in its order, without the obsolete `knnBeta` and `span`,
+/// which answer as an operator no one knows (011 FR-002, DV-014).
+pub const OPERATORS: [&str; 21] = [
     "autocomplete",
     "compound",
     "embeddedDocument",
@@ -23,7 +24,6 @@ pub const OPERATORS: [&str; 23] = [
     "hasAncestor",
     "hasRoot",
     "in",
-    "knnBeta",
     "moreLikeThis",
     "near",
     "phrase",
@@ -31,7 +31,6 @@ pub const OPERATORS: [&str; 23] = [
     "range",
     "regex",
     "search",
-    "span",
     "term",
     "text",
     "vectorSearch",
@@ -107,7 +106,7 @@ enum Operator {
     Pattern(pattern::Pattern),
     /// `equals`, `in`, `range` or `near`.
     Values(values::ValueOp),
-    /// `knnBeta`.
+    /// `vectorSearch`.
     Knn(knn::Knn),
     /// `sparse`, over an `autoEmbedSparse` field (026 FR-095).
     Sparse(sparse::Sparse),
@@ -150,8 +149,6 @@ enum Operator {
     Autocomplete(autocomplete::Autocomplete),
     /// `text` or `phrase` with `synonyms`.
     Synonyms(synonyms::Synonyms),
-    /// `span`, with its score option.
-    Span(span::Span, Score),
     Compound {
         must: Vec<Operator>,
         should: Vec<Operator>,
@@ -176,16 +173,16 @@ pub fn run_cut(index: &MemIndex, spec: &Document, cuts: &KnnCuts) -> Result<Vec<
     Ok(index.hits(scores))
 }
 
-/// Where each `knnBeta` and `vectorSearch` operator of a query, in the order of [`knn_operators`], ends its `k`
-/// nearest documents over every segment of an index (F011 of the probador): its `k`-th document there, or `None`
-/// when the segments hold no more than `k` documents for it. Each segment ranks its own documents, so without the
-/// cut every segment gave its own `k` nearest and an index of two segments (a collection over two partitions, 003
+/// Where each `vectorSearch` operator of a query, in the order of [`knn_operators`], ends its `limit`
+/// nearest documents over every segment of an index (F011 of the probador): its `limit`-th document there, or `None`
+/// when the segments hold no more than `limit` documents for it. Each segment ranks its own documents, so without
+/// the cut every segment gave its own `limit` nearest and an index of two segments (a collection over two partitions, 003
 /// FR-012) gave twice the `limit`.
 #[derive(Clone, Debug, Default)]
 pub struct KnnCuts(Vec<Option<knn::Cut>>);
 
 /// The [`KnnCuts`] of `spec` over `segments`, the segments of one index. None to apply with one segment, or when
-/// `spec` has no `knnBeta` or `vectorSearch` operator.
+/// `spec` has no `vectorSearch` operator.
 pub fn knn_cuts(segments: &[&MemIndex], spec: &Document) -> Result<KnnCuts, SearchError> {
     if segments.len() < 2 {
         return Ok(KnnCuts::default());
@@ -213,7 +210,7 @@ pub fn knn_cuts(segments: &[&MemIndex], spec: &Document) -> Result<KnnCuts, Sear
     Ok(KnnCuts(cuts))
 }
 
-/// The `knnBeta` and `vectorSearch` operators of `op`, in the order the clauses of `compound` give them.
+/// The `vectorSearch` operators of `op`, in the order the clauses of `compound` give them.
 fn knn_operators(op: &mut Operator) -> Vec<&mut knn::Knn> {
     fn walk<'o>(op: &'o mut Operator, out: &mut Vec<&'o mut knn::Knn>) {
         match op {
@@ -232,14 +229,14 @@ fn knn_operators(op: &mut Operator) -> Vec<&mut knn::Knn> {
     out
 }
 
-/// The operator of `spec` in `index`, its `knnBeta` and `vectorSearch` operators cut where `cuts` says.
+/// The operator of `spec` in `index`, its `vectorSearch` operators cut where `cuts` says.
 fn parse_cut(index: &MemIndex, spec: &Document, cuts: &KnnCuts) -> Result<Operator, SearchError> {
     let mut op = parse_root(index, spec)?;
     with_cuts(&mut op, cuts);
     Ok(op)
 }
 
-/// Puts `cuts` in the `knnBeta` and `vectorSearch` operators of `op`.
+/// Puts `cuts` in the `vectorSearch` operators of `op`.
 fn with_cuts(op: &mut Operator, cuts: &KnnCuts) {
     if cuts.0.is_empty() {
         return;
@@ -510,7 +507,6 @@ fn parse(index: &MemIndex, name: &str, v: &Value, path: &str) -> Result<Operator
         "compound" => parse_compound(index, d, path),
         "equals" => values::parse_equals(d, path),
         "term" | "search" => parse_term(index, d, path),
-        "knnBeta" => knn::parse(index, d, path),
         "vectorSearch" => knn::parse_vector_search(index, d, path),
         sparse::SPARSE => sparse::parse(index, d, path),
         "hasRoot" => match d.get("operator") {
@@ -519,7 +515,6 @@ fn parse(index: &MemIndex, name: &str, v: &Value, path: &str) -> Result<Operator
             None => Err(shape(&format!("{path}.operator"), "is required")),
         },
         "hasAncestor" => parse_has_ancestor(d, path),
-        "span" => span::parse(d, path),
         "queryString" => query_string::parse(index, d, path),
         "moreLikeThis" => more_like::parse(index, d, path),
         "embeddedDocument" => embedded::parse(d, path),
@@ -1037,10 +1032,6 @@ fn eval(index: &MemIndex, op: &Operator) -> Result<BTreeMap<u32, f32>, SearchErr
             let s = sy.scores(index, boost_of(&sy.score))?;
             rescored(index, s, &sy.score)
         }
-        Operator::Span(sp, score) => {
-            let s = sp.scores(index, boost_of(score))?;
-            rescored(index, s, score)
-        }
         Operator::Knn(k) => {
             let s = k.scores(index, boost_of(&k.score))?;
             rescored(index, s, &k.score)
@@ -1223,7 +1214,6 @@ pub use query_texts::{OperatorText, query_texts, with_query_vectors};
 mod sparse;
 pub use sparse::{SparseQuery, sparse_queries, with_query_weights};
 mod sloppy;
-mod span;
 mod synonyms;
 pub(crate) mod values;
 

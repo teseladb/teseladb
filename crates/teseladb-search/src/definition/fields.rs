@@ -10,8 +10,9 @@ use super::{
     DefinitionError, StoredSource, bool_of, int_of, join, one_of, string_of, unrecognized,
 };
 
-/// The field types a mapping may name, in the reference search server's order.
-pub const FIELD_TYPES: [&str; 15] = [
+/// The field types a mapping may name, in the reference search server's order, without the obsolete `knnVector`,
+/// which answers as a type no one knows (011 FR-006, DV-014).
+pub const FIELD_TYPES: [&str; 14] = [
     TYPE_AUTO_EMBED,
     TYPE_AUTO_EMBED_VECTOR,
     "autocomplete",
@@ -20,7 +21,6 @@ pub const FIELD_TYPES: [&str; 15] = [
     "document",
     "embeddedDocuments",
     "geo",
-    "knnVector",
     "number",
     "objectId",
     "string",
@@ -298,17 +298,11 @@ pub enum FieldMapping {
     Document(Mapping),
     /// An array of documents searched element by element.
     EmbeddedDocuments(Mapping),
-    /// A vector of the deprecated `knnBeta` operator.
-    KnnVector {
-        /// Number of dimensions.
-        dimensions: i64,
-        /// Similarity.
-        similarity: String,
-    },
     /// Vectors of the field's text, embedded by the index's model (`autoEmbed`, or its earlier
     /// form `autoEmbedVector` with the text in `sourceField`).
     AutoEmbed(AutoEmbedField),
-    /// A type the reference search server accepts and this engine keeps as given (`vector`).
+    /// A type the reference search server accepts and this engine keeps as given (`vector`, which the
+    /// `vectorSearch` operator reads).
     Other(Document),
 }
 
@@ -392,7 +386,6 @@ impl FieldMapping {
                 only(d, path, &["type", "dynamic", "fields", "storedSource"])?;
                 FieldMapping::EmbeddedDocuments(Mapping::parse(d, path, Owner::Embedded)?)
             }
-            "knnVector" => knn_vector(d, path)?,
             TYPE_AUTO_EMBED => FieldMapping::AutoEmbed(AutoEmbedField::parse(
                 d,
                 path,
@@ -424,7 +417,6 @@ impl FieldMapping {
             | FieldMapping::ObjectId
             | FieldMapping::Uuid
             | FieldMapping::Geo { .. }
-            | FieldMapping::KnnVector { .. }
             | FieldMapping::AutoEmbed(_)
             | FieldMapping::Other(_) => {}
         }
@@ -481,10 +473,6 @@ impl FieldMapping {
             }
             FieldMapping::Document(m) => typed("document", m.normalized()),
             FieldMapping::EmbeddedDocuments(m) => typed("embeddedDocuments", m.normalized()),
-            FieldMapping::KnnVector { dimensions, similarity } => Document::new()
-                .with("type", "knnVector")
-                .with("dimensions", int32(*dimensions))
-                .with("similarity", similarity.as_str()),
             FieldMapping::AutoEmbed(f) => f.normalized(),
             FieldMapping::Other(d) => d.clone(),
         }
@@ -562,17 +550,4 @@ fn autocomplete(d: &Document, path: &str) -> Result<FieldMapping, DefinitionErro
         analyzer: string_of(d, path, "analyzer")?.map(str::to_owned),
         similarity: similarity_of(d, path)?,
     })
-}
-
-fn knn_vector(d: &Document, path: &str) -> Result<FieldMapping, DefinitionError> {
-    only(d, path, &["type", "dimensions", "similarity"])?;
-    let dimensions = int_of(d, path, "dimensions")?
-        .ok_or_else(|| DefinitionError::shape(&join(path, "dimensions"), "is required"))?;
-    if !(1..=MAX_DIMENSIONS).contains(&dimensions) {
-        let what = format!("must be within bounds [1..{MAX_DIMENSIONS}]");
-        return Err(DefinitionError::shape(&join(path, "dimensions"), what));
-    }
-    let similarity = one_of(d, path, "similarity", &SIMILARITIES)?
-        .ok_or_else(|| DefinitionError::shape(&join(path, "similarity"), "is required"))?;
-    Ok(FieldMapping::KnnVector { dimensions, similarity: similarity.to_owned() })
 }

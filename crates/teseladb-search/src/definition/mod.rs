@@ -20,7 +20,7 @@ pub use auto_embed::{
     TYPE_AUTO_EMBED_SPARSE, TYPE_AUTO_EMBED_VECTOR, TYPE_TEXT, pin_dimensions,
 };
 pub use chunking::{Chunking, pin_chunker_version};
-pub use fields::{Dynamic, FieldMapping, Mapping, StringField};
+pub use fields::{Dynamic, FieldMapping, Mapping, SIMILARITIES, StringField};
 /// The names a `chunking` takes and the chunker version this binary pins, for the crates that
 /// check definitions without the chunker.
 pub use teseladb_embed::chunk::{

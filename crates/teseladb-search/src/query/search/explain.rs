@@ -170,7 +170,6 @@ fn score_of(op: &Operator) -> Option<&Score> {
         | Operator::Exists { score, .. }
         | Operator::Phrase { score, .. }
         | Operator::TermRange { score, .. }
-        | Operator::Span(_, score)
         | Operator::Scored(_, score) => score,
         Operator::Pattern(p) => p.score(),
         Operator::Values(v) => v.score(),
@@ -292,7 +291,6 @@ pub(super) fn describe(ctx: &Ctx<'_>, op: &Operator) -> Desc {
             let text = s.description(ctx.index, &|p: &str| ctx.name(p));
             if text.contains(' ') { Desc::Bool(text) } else { Desc::Term(text) }
         }
-        Operator::Span(s, _) => Desc::Other(s.description(ctx)),
         Operator::Compound { must, should, filter, must_not, minimum, .. } => {
             if must.len() + should.len() + filter.len() + must_not.len() == 1
                 && let Some(only) = must.first().or(should.first())
@@ -339,7 +337,7 @@ fn boolean(mut clauses: Vec<Desc>) -> Desc {
 /// A name for an operator whose query has no measured description.
 fn operator_name(op: &Operator) -> &'static str {
     match op {
-        Operator::Knn(_) => "knnBeta",
+        Operator::Knn(_) => "vectorSearch",
         Operator::Sparse(_) => super::sparse::SPARSE,
         Operator::Empty => "empty",
         Operator::All => "*:*",
@@ -407,8 +405,7 @@ fn without_score(op: &Operator) -> Operator {
         Operator::Text { score, .. }
         | Operator::Exists { score, .. }
         | Operator::Phrase { score, .. }
-        | Operator::TermRange { score, .. }
-        | Operator::Span(_, score) => *score = Score::Plain,
+        | Operator::TermRange { score, .. } => *score = Score::Plain,
         Operator::Synonyms(s) => s.score = Score::Plain,
         Operator::Scored(inner, _) => return (**inner).clone(),
         _ => {}
@@ -496,7 +493,6 @@ fn native(
             group(paths.len() * query.len(), units)
         }
         Operator::Synonyms(s) => s.explain(ctx.index, boost, doc, &|p: &str| ctx.name(p))?,
-        Operator::Span(s, _) => s.explain(ctx, boost, doc)?,
         Operator::Knn(_) => {
             let k = eval(ctx.index, op)?.len();
             Some(Explanation::leaf(score, format!("within top {k} docs")))

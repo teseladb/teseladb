@@ -14,7 +14,7 @@ use crate::definition::{
 const DIMS: i64 = 2;
 
 /// A `search` index with an `autoEmbed` field `t` of a model of [`DIMS`] dimensions, a nested one at `n.t` and a
-/// `knnVector` field `v`, holding documents 1, 2 and 3 with the vectors of `t` given.
+/// `vector` field `v`, holding documents 1, 2 and 3 with the vectors of `t` given.
 fn index() -> MemIndex {
     let model = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
     let auto = || {
@@ -26,8 +26,8 @@ fn index() -> MemIndex {
     let n =
         Document::new().with("type", "document").with("fields", Document::new().with("t", auto()));
     let v = Document::new()
-        .with("type", "knnVector")
-        .with("dimensions", DIMS)
+        .with("type", "vector")
+        .with("numDimensions", DIMS)
         .with("similarity", "euclidean");
     let fields = Document::new().with("t", auto()).with("n", n).with("v", v);
     let def = Document::new()

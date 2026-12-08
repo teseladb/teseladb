@@ -817,27 +817,6 @@ impl MemIndex {
         Ok(a.analyze(text).map_err(analysis)?.into_iter().map(|t| t.text).collect())
     }
 
-    /// Scores of a span query of the field at `path` (the reference search library's `SpanWeight`): the weight is
-    /// `boost` times the sum of the idf of `terms`, and `freqs` the documents' span frequencies.
-    pub(crate) fn span_scores(
-        &self,
-        path: &str,
-        terms: &[String],
-        freqs: BTreeMap<u32, f32>,
-        boost: f32,
-    ) -> BTreeMap<u32, f32> {
-        let Some(field) = self.fields.get(path) else { return BTreeMap::new() };
-        let g = self.global_of(path);
-        let n = g.map_or(field.lengths.len() as u64, |g| g.docs);
-        let idf_sum = idf_sum(
-            n,
-            terms.iter().filter_map(|t| field.postings.get(t).map(|d| field.df(t, d.len(), g))),
-        );
-        let names: Vec<&str> = terms.iter().map(String::as_str).collect();
-        let score = field.scorer(boost, idf_sum, &names, g);
-        freqs.into_iter().map(|(doc, f)| (doc, score(doc, f))).collect()
-    }
-
     /// The numbers of the documents indexed.
     pub(crate) fn live(&self) -> impl Iterator<Item = u32> + '_ {
         self.by_key.values().copied()
@@ -1384,7 +1363,7 @@ mod table;
 pub(crate) use dump::mark_name;
 pub use dump::{DumpError, applied_of};
 pub use explain::Explanation;
-pub(crate) use explain::{FreqKind, Weight, java_double, java_float};
+pub(crate) use explain::{java_double, java_float};
 pub(crate) use phrases::{MultiPhrase, PhraseAt};
 pub(crate) use synonyms::Segment as SynonymSegment;
 pub use synonyms::{EQUIVALENT, EXPLICIT};
