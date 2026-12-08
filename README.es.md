@@ -4,7 +4,8 @@
 
 TeselaDB es una base de datos documental distribuida compatible con el protocolo de MongoDB 9.0. Tus aplicaciones siguen
 usando los drivers oficiales de MongoDB, `mongosh` y las herramientas de base de datos de MongoDB, sin cambiar su código
-ni sus opciones de conexión más allá de la dirección del nodo.
+ni sus opciones de conexión más allá de la dirección del nodo. También puedes leer tus colecciones con SQL y buscar en
+tus textos por su significado con incrustaciones que calcula el propio clúster.
 
 Un solo nodo ya es una base de datos completa. Añades nodos cuando necesitas más capacidad o quieres seguir trabajando
 mientras uno de ellos está caído. TeselaDB se distribuye como un único binario para Linux y como imagen de Docker, que
@@ -17,10 +18,9 @@ La web es [teseladb.com](https://teseladb.com), con la [documentación](https://
 
 ## Inicio rápido
 
-En unos cinco minutos instalas TeselaDB, arrancas un nodo en tu máquina y abres una sesión de `mongosh` en él. Un solo
-nodo ya es una base de datos completa que guarda tus colecciones y atiende a los drivers de MongoDB.
+En unos cinco minutos instalas TeselaDB, arrancas un nodo en tu máquina y abres una sesión de `mongosh` en él.
 
-Para seguirla necesitas Linux en x86_64 o aarch64 con glibc 2.28 o posterior, con `curl` y
+Para seguirlo necesitas Linux en x86_64 o aarch64 con glibc 2.28 o posterior, con `curl` y
 [`mongosh`](https://www.mongodb.com/docs/mongodb-shell/install/). En macOS o en cualquier otro sistema, ve directamente a
 [Con Docker](#con-docker), que solo necesita Docker y `mongosh`.
 
@@ -36,7 +36,7 @@ curl -fsSL https://downloads.teseladb.com/install.sh | sh
 
 ### Paso 2. Comprueba la versión
 
-Esta orden escribe la versión que instalaste, como `teseladb 0.1.10`. Si instalaste el binario en una carpeta tuya, esa
+Esta orden escribe la versión que instalaste, como `teseladb 0.3.0`. Si instalaste el binario en una carpeta tuya, esa
 carpeta tiene que estar en tu `PATH` para que tu shell encuentre la orden.
 
 ```sh
@@ -54,8 +54,7 @@ teseladb start --dbpath ./data > teseladb.log 2>&1 &
 
 ### Paso 4. Espera a que esté listo
 
-Esta orden mira el log una vez por segundo y termina cuando el nodo escribe `ready`. En un portátil tarda uno o dos
-segundos.
+Esta orden mira el log una vez por segundo y termina cuando el nodo escribe su línea `ready`.
 
 ```sh
 until grep -q '^ready' teseladb.log; do sleep 1; done
@@ -64,21 +63,25 @@ until grep -q '^ready' teseladb.log; do sleep 1; done
 ### Lo que prepara el primer arranque
 
 En su primer arranque en una carpeta vacía, el nodo activa TLS y los usuarios, crea una autoridad de certificación para
-el clúster y una primera contraseña para el usuario `root`, y escribe las dos cosas en `./data`, donde están los dos
-ficheros que usan los pasos siguientes para conectarse. Escucha solo en `127.0.0.1`, así que ninguna otra máquina llega
-a él. La segunda tabla da los cuatro puertos en los que escucha.
+el clúster y una primera contraseña para el usuario `root`, y escribe las dos cosas en `./data`. Los pasos siguientes
+usan estos dos ficheros para conectarse.
 
 | Fichero | Qué contiene |
 | --- | --- |
 | `pki/ca.pem` | La autoridad de certificación del clúster. Los clientes la necesitan para confiar en el nodo. |
 | `root-credentials.txt` | El usuario `root` y su primera contraseña. Solo tu usuario puede leer el fichero. |
 
-| Puerto | Para qué |
-| --- | --- |
-| 27017 | Clientes y drivers, siempre con TLS |
-| 27100 | Tráfico entre nodos |
-| 27200 | Administración con `teseladb admin`, `/metrics` y `/healthz` |
-| 27080 | API REST y servidor MCP |
+El nodo escucha solo en `127.0.0.1`, así que ninguna otra máquina llega a él. Abre seis puertos, y cada uno tiene una
+opción de `teseladb start` que lo cambia. Con la opción a `0` se apagan los puertos REST, SQL y Flight SQL.
+
+| Puerto | Opción | Para qué |
+| --- | --- | --- |
+| 27017 | `--port` | Drivers, `mongosh` y las herramientas de base de datos, siempre con TLS |
+| 27100 | `--peer-listen` | Tráfico entre nodos, con TLS mutuo |
+| 27200 | `--admin-listen` | Administración con `teseladb admin`, `/metrics` y `/healthz` |
+| 27080 | `--http-port` | API REST en `/v1` y servidor MCP en `/mcp` |
+| 27300 | `--sql-port` | SQL para `psql` y las herramientas de BI, con TLS y de solo lectura |
+| 27310 | `--flight-port` | Clientes de Arrow Flight SQL, con TLS |
 
 ### Paso 5. Lee la contraseña de root
 
@@ -100,7 +103,7 @@ mongosh "mongodb://root:$ROOT_PASSWORD@127.0.0.1:27017/?tls=true&tlsCAFile=./dat
 ### Paso 7. Pruébalo
 
 En la sesión de `mongosh`, inserta dos pedidos y busca los que pasan de 20. El `find` devuelve el pedido de Ana, el único
-con un total mayor que 20.
+con un total mayor que 20. El comando `sql` lee la misma colección como una tabla.
 
 ```js
 db.orders.insertMany([
@@ -108,6 +111,7 @@ db.orders.insertMany([
   { customer: "Luis", total: 12 },
 ]);
 db.orders.find({ total: { $gt: 20 } });
+db.runCommand({ sql: "SELECT customer, total FROM orders WHERE total > $1", parameters: [20] });
 ```
 
 ### Conecta tu aplicación
@@ -126,16 +130,15 @@ que necesita y deja `root` para la administración.
 
 ### Con Docker
 
-Con Docker no necesitas el binario ni glibc, porque el nodo corre en un contenedor de la imagen `teseladb/teseladb`, y
-puedes seguir estos pasos en cualquier sistema con Docker. Cada paso ejecuta una sola orden en la misma terminal.
+Con Docker no necesitas el binario ni glibc, porque el nodo corre en un contenedor de la imagen `teseladb/teseladb`.
+Puedes seguir estos pasos en cualquier sistema con Docker, cada uno con una sola orden en la misma terminal.
 
 #### Paso 1. Arranca el contenedor
 
 Esta orden arranca un nodo en un contenedor llamado `teseladb`, guarda sus datos en el volumen `teseladb-data` y publica
-el puerto de clientes. La imagen es `teseladb/teseladb` en Docker Hub, y la misma imagen está en
-`ghcr.io/teseladb/teseladb` en GitHub. Con `-p 27017:27017` el puerto queda abierto en todas las interfaces de tu
-máquina, de modo que otras máquinas de tu red llegan al nodo, y para dejar el puerto solo en tu máquina escribes
-`-p 127.0.0.1:27017:27017` en su lugar cuando ejecutas la orden.
+el puerto de clientes. Con `-p 27017:27017` el puerto queda abierto en todas las interfaces de tu máquina, de modo que
+otras máquinas de tu red llegan al nodo. Para dejar el puerto solo en tu máquina, escribe `-p 127.0.0.1:27017:27017` en
+su lugar.
 
 ```sh
 docker run -d --name teseladb \
@@ -147,7 +150,7 @@ docker run -d --name teseladb \
 
 #### Paso 2. Espera a que esté listo
 
-Esta orden mira el log del contenedor una vez por segundo y termina cuando el nodo escribe `ready`.
+Esta orden mira el log del contenedor una vez por segundo y termina cuando el nodo escribe su línea `ready`.
 
 ```sh
 until docker logs teseladb 2>&1 | grep -q '^ready'; do sleep 1; done
@@ -181,13 +184,12 @@ mongosh "mongodb://root:$ROOT_PASSWORD@127.0.0.1:27017/?tls=true&tlsCAFile=./ca.
 
 ### Para y limpia
 
-Sal de `mongosh` con `exit` y sigue la parte que corresponde a cómo arrancaste el nodo, con el binario o con Docker.
-Las órdenes quitan todo lo que creó este inicio rápido, así que no queda nada de la prueba en tu máquina.
+Sal de `mongosh` con `exit` y sigue la parte que corresponde a cómo arrancaste el nodo. Las órdenes quitan todo lo que
+creó este inicio rápido.
 
 #### Si usaste el binario
 
-La primera orden para el nodo y la segunda borra su carpeta de datos con su log, de modo que no queda nada de esta
-prueba en tu disco.
+La primera orden para el nodo y la segunda borra su carpeta de datos y su log.
 
 ```sh
 pkill -f "teseladb start --dbpath ./data"
@@ -208,8 +210,94 @@ rm ./ca.pem
 
 Si `mongosh` no se conecta, lee `teseladb.log`, o `docker logs teseladb` si usaste Docker. El nodo escribe ahí lo que
 le falta. Si la conexión se rechaza, comprueba que la cadena tiene `tls=true` y la ruta correcta de `ca.pem`. Si el
-script de instalación dice `there is no binary for` tu sistema, TeselaDB aún no tiene binario para él. En ese sistema
-arrancas TeselaDB con Docker, como explica la sección anterior.
+script de instalación dice `there is no binary for` tu sistema, TeselaDB aún no tiene binario para él, y lo arrancas
+con Docker como explica la sección anterior.
+
+### Un clúster en tu máquina
+
+`teseladb dev` arranca en tu máquina un clúster de desarrollo de 1 a 7 nodos, cada uno en su propio proceso, para que
+pruebes lo que hace un clúster (rangos que se mueven, un nodo que se para) sin preparar varias máquinas.
+
+```sh
+teseladb dev --nodes 3
+```
+
+## SQL sobre tus colecciones
+
+Puedes leer tus colecciones con SQL sin llevarlas a otro sistema. Cada base de datos es un esquema, cada colección es
+una tabla y cada campo de primer nivel es una columna. Una sentencia nunca escribe: lee los mismos datos confirmados
+que `find` y `aggregate`, y necesita el privilegio `find` sobre cada colección que lee.
+
+Una sentencia entra por una de cinco vías, y todas comparten las sesiones, los cursores, los privilegios, el registro
+de auditoría y los límites del inquilino.
+
+| Vía | Cómo la usas |
+| --- | --- |
+| El comando `sql` | Desde cualquier driver o `mongosh`, en el puerto 27017. La respuesta es un cursor como el de `find`. |
+| `POST /v1/sql` | Desde la API REST en el puerto 27080, con la respuesta en JSON o como flujo de Arrow |
+| La herramienta `sql` | Desde un agente que usa el servidor MCP |
+| Puerto 27300 | Desde `psql` y las herramientas de BI, con usuario y contraseña comprobados con SCRAM-SHA-256 |
+| Puerto 27310 | Desde los clientes de Arrow Flight SQL |
+
+El motor de SQL corre dentro del nodo. Una sentencia se reparte entre los núcleos de un nodo y entre los nodos del
+clúster, y las ordenaciones, las uniones y las agregaciones grandes usan el disco cuando no caben en memoria. `EXPLAIN`
+y `EXPLAIN ANALYZE` muestran el plan de una sentencia. Con `--archive-url` el clúster guarda los datos antiguos como
+ficheros Parquet en un almacenamiento de objetos (S3 o una carpeta local), y SQL lee ese nivel frío junto con los datos
+de los nodos.
+
+El parámetro de clúster `sqlEnabled`, `true` por defecto, apaga SQL en todas las vías. En un clúster con algún nodo de
+una versión anterior, el comando `sql` responde `CommandNotSupported` hasta que todos los nodos ejecutan una versión que
+lo tiene.
+
+## Incrustaciones y búsqueda por significado
+
+Un campo `autoEmbed` en un índice `vectorSearch` hace que el nodo calcule el vector de un campo de texto cuando escribes
+el documento y cuando buscas con una frase. Tu aplicación guarda texto y busca con texto, sin un servicio de modelos
+aparte.
+
+```js
+db.articles.createSearchIndex("semantic", "vectorSearch", {
+  fields: [{ type: "autoEmbed", path: "body", model: "teseladb/default", modality: "text", similarity: "cosine" }],
+});
+db.articles.aggregate([
+  { $vectorSearch: { index: "semantic", path: "body", query: "cómo apago una máquina", numCandidates: 20, limit: 5 } },
+]);
+```
+
+Cada modelo pertenece a uno de cuatro niveles, que fija dónde se calcula el vector y si el texto sale del clúster.
+
+| Nivel | Modelo | Dónde se calcula el vector | El texto sale del clúster |
+| --- | --- | --- | --- |
+| 0 | Ninguno: tu aplicación trae el vector | Fuera de TeselaDB | No |
+| 1 | Un modelo estático, como `teseladb/default`, que va en el binario | Cada copia del rango, al aplicar la escritura, con los mismos bits en cualquier CPU | No |
+| 2 | Un codificador o un codificador cruzado cargado en el clúster | Los hilos de inferencia del líder del rango (`--inference-threads`) | No |
+| 3 | Un modelo de un proveedor externo | El proveedor, por HTTPS | Sí |
+
+- El nivel 1 funciona en un nodo arrancado sin opciones. Los niveles 2 y 3 calculan el vector en el líder del rango,
+  que lo replica por el log.
+- El clúster solo nombra los modelos de una lista cerrada, con nombres `teseladb/`, y comprueba con esa lista el
+  SHA-256 de cada modelo que cargas. `listEmbeddingModels` y `teseladb admin model list` muestran el catálogo, y
+  `teseladb admin model load` y `teseladb admin model drop` lo cambian. `teseladb admin embedding provider set`,
+  `show` y `clear` gestionan los proveedores de un inquilino.
+- Por defecto una búsqueda espera a que el índice haya calculado lo confirmado hasta la marca de la consulta. Con
+  `readAt: "indexed"` lee lo que el índice ya tiene, sin esperar.
+- Con `chunking`, el índice parte un campo largo en pasajes con la estrategia `fixed`, `sentence`, `structure`
+  (Markdown o HTML) o `array`. Cada documento sale una vez, y `{$meta: "vectorSearchPassage"}` da el pasaje que coincidió
+  con sus posiciones dentro del campo.
+- `$rerank` reordena los resultados con un codificador cruzado del catálogo o con un modelo de rerank de tu proveedor.
+- `POST /v1/embeddings` devuelve a tu aplicación los vectores de un modelo del catálogo, y el servidor MCP tiene las
+  herramientas `semantic-search` y `hybrid-search`.
+- `$listSearchIndexes` muestra, para cada índice `autoEmbed`, el modelo que fijó, su retraso y si alguno de sus modelos
+  manda texto fuera del clúster.
+
+SQL lee un campo vectorial como una columna `VECTOR(n)`. Tiene las funciones de distancia `vec_cosine_distance`,
+`vec_l2_distance` y `vec_inner_product`, las funciones `embed()`, `rerank()` y `chunks()`, y las funciones de tabla
+`vector_search()`, `text_search()` y `hybrid_search()`. Un `ORDER BY` por la distancia del índice con `LIMIT k` baja al
+índice vectorial de cada rango.
+
+```sql
+SELECT _id, passage_text FROM vector_search('articles', 'semantic', 'apagar una máquina', 5);
+```
 
 ## API REST y servidor MCP
 
@@ -229,7 +317,7 @@ docker cp teseladb:/data/pki/ca.pem ./ca.pem
 ### Crea una clave de API
 
 `teseladb admin` corre dentro del contenedor y escribe la clave nueva, que esta orden guarda en una variable de la shell.
-La clave tiene los roles del usuario `root`; para una aplicación, crea un usuario con solo los roles que necesita y una
+La clave tiene los roles del usuario `root`. Para una aplicación, crea un usuario con solo los roles que necesita y una
 clave para él.
 
 ```sh
@@ -238,7 +326,8 @@ export TESELADB_API_KEY=$(docker exec teseladb teseladb admin --dbpath /data api
 
 ### Llama a la API REST
 
-Cada ruta es la orden del mismo nombre. La primera llamada inserta un pedido y la segunda lo encuentra.
+Cada ruta es la orden del mismo nombre. La primera llamada inserta un pedido, la segunda lo encuentra y la tercera lee
+la colección con SQL.
 
 ```sh
 curl --cacert ca.pem -X POST https://127.0.0.1:27080/v1/databases/shop/collections/orders/insertOne \
@@ -246,15 +335,19 @@ curl --cacert ca.pem -X POST https://127.0.0.1:27080/v1/databases/shop/collectio
   -d '{"document": {"customer": "Ana", "total": 30}}'
 curl --cacert ca.pem -X POST https://127.0.0.1:27080/v1/databases/shop/collections/orders/find \
   -H "Authorization: Bearer $TESELADB_API_KEY" -H "Content-Type: application/json" -d '{"filter": {}}'
+curl --cacert ca.pem -X POST https://127.0.0.1:27080/v1/sql \
+  -H "Authorization: Bearer $TESELADB_API_KEY" -H "Content-Type: application/json" \
+  -d '{"sql": "SELECT customer, total FROM orders", "database": "shop"}'
 ```
 
 ### Conecta un agente de IA por MCP
 
 El servidor MCP tiene las herramientas de base de datos de MongoDB MCP Server, con los mismos nombres y argumentos
-(`find`, `aggregate`, `count`, `collection-schema` y el resto). Arranca en solo lectura: las herramientas que escriben
-aparecen cuando las activas con el parámetro de clúster `mcpOptions`. Un cliente MCP puede hablar con
-`https://<nodo>:27080/mcp` con la clave en `Authorization: Bearer`, o lanzar el servidor por stdio. Con Docker, esta es
-la entrada para los `mcpServers` de tu cliente, como Claude Desktop, Claude Code o Cursor; cambia `tdb_…` por tu clave.
+(`find`, `aggregate`, `count`, `collection-schema` y el resto), y además `sql`, `semantic-search` y `hybrid-search`.
+Arranca en solo lectura: las herramientas que escriben aparecen cuando las activas con el parámetro de clúster
+`mcpOptions`. Un cliente MCP puede hablar con `https://<nodo>:27080/mcp` con la clave en `Authorization: Bearer`, o
+lanzar el servidor por stdio. Con Docker, esta es la entrada para los `mcpServers` de tu cliente, como Claude Desktop,
+Claude Code o Cursor; cambia `tdb_…` por tu clave.
 
 ```json
 {
@@ -283,30 +376,59 @@ Cada archivo de Releases va con su fichero `.sha256`. Para comprobar un archivo 
 donde descargaste los dos ficheros.
 
 ```sh
-shasum -a 256 -c teseladb-0.1.10-linux-x86_64.tar.gz.sha256
+shasum -a 256 -c teseladb-0.3.0-linux-x86_64.tar.gz.sha256
 ```
 
 ## Tus clientes de MongoDB funcionan tal cual
 
 Para tu aplicación, un nodo de TeselaDB es como el router de un clúster de MongoDB con sharding. Los drivers lo
 encuentran con el mismo saludo `hello` y le mandan los mismos comandos, así que el código que escribiste para MongoDB
-funciona sin cambios. Cada comportamiento se mide contra un servidor MongoDB 9.0 real, comando a comando y código de
-error a código de error. Donde TeselaDB responde distinto, la documentación da la diferencia y su motivo en sus
+funciona sin cambios. Cada comportamiento se comprueba contra un servidor MongoDB 9.0 real, comando a comando y código
+de error a código de error. Donde TeselaDB responde distinto, la documentación da la diferencia y su motivo en sus
 [páginas de compatibilidad](https://teseladb.com/docs).
 
 ## Cómo está hecha y cómo se compara con MongoDB
 
-TeselaDB se escribió desde cero en Rust. Su motor de almacenamiento, el consenso Raft, el motor de consultas, TLS, X.509
-y BSON son código propio, hecho a partir de los estándares y las especificaciones públicas, sin nada tomado del
-servidor de MongoDB y sin bibliotecas de terceros.
+TeselaDB está escrita en Rust, sin bibliotecas de terceros y sin nada tomado del servidor de MongoDB. Su motor de
+almacenamiento, el consenso Raft, el motor de consultas, TLS, X.509 y BSON son código propio, hecho a partir de los
+estándares y las especificaciones públicas. El motor de entrada y salida por núcleo, el motor de SQL y el ejecutor de
+los modelos de nivel 2 portan el código de proyectos de código abierto cuya licencia lo permite. Cada crate que lleva
+ese código nombra su origen en un fichero `NOTICE`.
 
 Cada colección se divide en rangos de claves. Cada rango es un pequeño grupo replicado con su propio log de Raft, así
 que una escritura va al líder de su rango y se aplica cuando la mayoría de las copias de ese rango la tiene. Dentro de
-cada nodo corre un hilo en cada núcleo de la CPU, dueño de sus rangos, sin locks compartidos entre núcleos. Toda la
+cada nodo corre un hilo en cada núcleo de la CPU, dueño de sus rangos, sin cerrojos compartidos entre núcleos. Toda la
 lógica son máquinas de estados sin entrada ni salida propias, y eso permite que un simulador determinista ejecute un
 clúster entero con el código de producción, repita cualquier fallo desde su semilla y compruebe el resultado.
 
-El diseño interno se aparta de MongoDB en algunos puntos que puedes notar.
+### TeselaDB frente a MongoDB 9.0
+
+Esta es la comparación de la web, con cada función de los dos y lo que solo trae TeselaDB. Las filas van de lo que tu
+código usa a diario a lo que protege tus datos.
+
+| Área | Función | MongoDB 9.0 | TeselaDB | Descripción |
+| --- | --- | --- | --- | --- |
+| Aplicación | Drivers y mongosh | Sí | Sí | TeselaDB implementa el protocolo de MongoDB 9.0, así que solo cambias la cadena de conexión. |
+| Aplicación | Consultas y agregaciones | Sí | Sí | La batería de compatibilidad compara cada respuesta con la de un servidor MongoDB real. |
+| Aplicación | Transacciones entre nodos | Sí | Sí | Una transacción lee una sola instantánea aunque toque rangos de varios nodos. |
+| Aplicación | Índices únicos en todo el clúster | No | Sí | La unicidad vale en todo el clúster. En MongoDB, con shards, solo vale en cada shard salvo que el índice empiece por la shard key. |
+| Aplicación | Change streams | Sí | Sí | Tu código de change streams funciona sin cambios. |
+| Búsqueda e IA | `$search` sin proceso aparte | No | Sí | Los índices de búsqueda se guardan con cada rango. En MongoDB, `$search` lo sirve mongot, un proceso aparte que en Atlas se gestiona por ti. |
+| Búsqueda e IA | `$vectorSearch` sin proceso aparte | No | Sí | Como cada rango guarda su grafo HNSW, una búsqueda lee la misma instantánea que el resto de la consulta. En MongoDB, en cambio, la sirve mongot. |
+| Búsqueda e IA | Búsqueda sobre lo recién escrito | No | Sí | Una búsqueda encuentra todas las escrituras confirmadas antes de empezar. En MongoDB, el índice de búsqueda se pone al día con retraso. |
+| Búsqueda e IA | Embeddings con modelos de IA en el nodo | No | Sí | Cada nodo calcula los vectores dentro del binario al escribir y al buscar con texto. En MongoDB, `autoEmbed` los calcula con los modelos de un proveedor externo. |
+| Búsqueda e IA | `$rerank` con modelos en el nodo | No | Sí | Los modelos que reordenan resultados corren en el propio nodo, con sus hilos y su memoria. En MongoDB, `$rerank` usa los modelos de un proveedor externo. |
+| Búsqueda e IA | Servidor MCP en cada nodo | No | Sí | Arranca en solo lectura, así que sus herramientas de agregación rechazan `$out` y `$merge`. En MongoDB, en cambio, el servidor MCP es un programa aparte. |
+| SQL y API | SQL para herramientas de BI y Flight SQL | No | Sí | Cada nodo responde SQL de solo lectura a tus herramientas de BI. En MongoDB, el SQL llega por Atlas SQL o por el BI Connector. |
+| SQL y API | API REST con OpenAPI | No | Sí | Cada nodo sirve la API descrita con OpenAPI. El servidor de MongoDB no tiene API REST. |
+| Operación | Reparto sin elegir shard key | No | Sí | Cada colección se parte en rangos que se mueven solos por tamaño y por carga. En MongoDB, para repartir una colección tienes que elegir su shard key. |
+| Operación | Un solo binario en todos los nodos | No | Sí | Cualquier nodo enruta las consultas, sin mongos ni config servers que desplegar aparte. |
+| Operación | mongodump y mongorestore | Sí | Sí | Sirven para tus copias y para migrar desde MongoDB. |
+| Operación | Herramientas de replica set | Sí | Sí | Funcionan al activar el modo de replica set en el clúster. |
+| Seguridad | TLS y usuarios desde el primer arranque | No | Sí | El primer arranque crea la PKI del clúster y el usuario root. En MongoDB, TLS y usuarios se activan en la configuración. |
+| Seguridad | Cifrado en disco en todas las ediciones | No | Sí | Viene en el binario y, sin `--encryptionKeyFile`, toma la clave de la PKI del clúster. En MongoDB solo lo trae la edición Enterprise. |
+
+### Diferencias del diseño interno
 
 | | MongoDB | TeselaDB |
 | --- | --- | --- |
@@ -314,115 +436,93 @@ El diseño interno se aparta de MongoDB en algunos puntos que puedes notar.
 | Replicación | Un oplog por replica set, copiado desde el primario | Un log de Raft por rango, así que los líderes de rangos distintos pueden estar en nodos distintos |
 | Crecer | Eliges una clave de sharding y pones en marcha el balanceador | Los rangos se dividen al crecer o al tener mucha carga y se fusionan al quedarse pequeños. Sus copias y sus líderes se reparten entre los nodos por carga |
 | Lecturas con `readConcern: "local"` | Pueden devolver una escritura `w: 1` que una conmutación por error deshace después | Solo devuelven escrituras que tiene la mayoría de las copias |
-| Índices de búsqueda | Se actualizan después de la escritura, con consistencia eventual | Leen la misma instantánea que los documentos que indexan |
+| Índices de búsqueda | Se actualizan después de la escritura, con consistencia eventual | Una búsqueda lee la misma instantánea que los documentos que devuelve, y espera a que el índice llegue a ella |
 | Primer arranque | Sin TLS ni usuarios hasta que los configuras | TLS y usuarios activos desde el primer arranque |
 
-Cada nodo sirve también una API REST y un servidor MCP, con los mismos comandos y los mismos permisos que el protocolo
-de MongoDB.
+## Funciones
 
-## Funciones y hoja de ruta
+Todo lo de esta lista está en la versión 0.3.0, agrupado por la parte de la base de datos a la que pertenece. La
+[documentación](https://teseladb.com/es/docs) explica cómo usarlo.
 
-Aquí tienes el motor por dentro, capa a capa, con el estado de cada parte. «0.1.13» quiere decir que está en la
-versión que puedes descargar hoy. «Próxima versión» quiere decir que está escrito y probado y saldrá en la siguiente.
-«En curso» quiere decir que se está escribiendo ahora.
+### Documentos, consultas e índices
 
-### Ejecución y entrada/salida
-
-Un hilo por cada núcleo de la CPU es dueño de sus datos y habla con los demás por colas sin cerrojos, así que un núcleo
-nunca espera a otro y sus datos se quedan en las cachés de su CPU. El motor hace su propia entrada/salida de disco y de
-red con `io_uring`, con los ficheros abiertos con `O_DIRECT` y su propia caché de bloques, para que la caché de páginas
-de Linux no añada una segunda copia ni una pausa inesperada.
-
-| Característica | Estado |
-| --- | --- |
-| Un hilo por núcleo, sin cerrojos compartidos entre núcleos | 0.1.13 |
-| Entrada/salida propia con `io_uring`, ficheros con `O_DIRECT` y caché de bloques por núcleo | 0.1.13 |
-| Colas de disco separadas para el log y para los datos, con el log primero y un reparto del ancho de banda para el trabajo de fondo | Próxima versión |
-| Control de admisión que rechaza trabajo nuevo cuando la cola de un núcleo espera más de 5 ms; las operaciones cortas pasan antes que los recorridos largos | Próxima versión |
-| Conexiones de los clientes en anillos de `io_uring` (aceptación y lectura multishot, anillos de búferes provistos), con `SQPOLL` opcional | Próxima versión |
-| Búferes y caché de bloques en páginas grandes de 2 MiB | Próxima versión |
-| Páginas de 1 GiB para la caché de bloques, y un tope a la escritura de fondo mientras esperan lecturas de clientes | En curso |
-| Red sin pasar por el kernel con `AF_XDP` | En curso |
-
-### Durabilidad y replicación
-
-Cada rango de claves es su propio grupo de Raft, así que los líderes de rangos distintos se reparten entre los nodos y
-una escritura solo espera a las copias de su rango. Una escritura se confirma cuando la mayoría de las copias la tiene
-en disco.
-
-| Característica | Estado |
-| --- | --- |
-| Multi-Raft por rangos con lecturas con concesión | 0.1.13 |
-| Rangos que se dividen y se fusionan según su tamaño y su carga | 0.1.13 |
-| Freno gradual de escritura (−20 % / +25 %) según la deuda de compactación | 0.1.13 |
-| Ficheros enteros borrados de golpe cuando un rango deja un núcleo | 0.1.13 |
-| Un log compartido por disco para todos los núcleos, con un `fsync` por grupo de escrituras y el grupo siguiente escrito mientras se sincroniza el anterior | Próxima versión |
-| Rangos movidos entre núcleos con enlaces duros a sus ficheros, sin copiar | Próxima versión |
-| Ficheros de un rango enviados a otro nodo con `SEND_ZC`, sin copiarlos en el proceso | Próxima versión |
-
-### Motor de almacenamiento
-
-TeselaDB guarda los documentos en su propio árbol LSM. Las escrituras son secuenciales, lo que va bien a los discos
-NVMe y a las cargas de mucha ingesta. La compactación es por tamaños en los niveles de arriba, para absorber los picos,
-y por niveles abajo, para que las lecturas y el espacio en disco se mantengan bajos.
-
-| Característica | Estado |
-| --- | --- |
-| Árbol LSM con versiones MVCC y compresión de bloques (zlib por defecto) | 0.1.13 |
-| Compactación por tamaños arriba y por niveles abajo; LZ4 y zstd con un diccionario por colección | Próxima versión |
-| Bloques uno detrás de otro en el disco, sin rellenar cada uno hasta una página | Próxima versión |
-| Versiones viejas guardadas como diferencia frente a la versión siguiente | Próxima versión |
-| Valores de más de 4 KiB en ficheros de valores aparte, para que la compactación no los reescriba | Próxima versión |
-| Filtros Ribbon, un índice aprendido (PGM) y Elias-Fano sobre los bloques de cada fichero, y mapas de zonas por bloque que permiten a los recorridos saltar bloques | Próxima versión |
-| Memtable sobre un árbol radix adaptativo | Próxima versión |
-| Documentos guardados con una tabla de desplazamientos de sus campos, un diccionario de nombres de campo por colección y empaquetados según el esquema dominante de la colección | Próxima versión |
-
-### Motor de consultas
-
-Una consulta lee los campos directamente de los bytes guardados, sin construir documentos en memoria. Sus filtros se
-compilan una vez por forma de consulta a un bytecode de registros y se ejecutan sobre lotes de documentos. El
-planificador elige entre los planes candidatos como MongoDB, así que `explain` muestra las mismas formas de plan.
-
-| Característica | Estado |
-| --- | --- |
-| Planificador con caché de planes, intersección de índices y la elección de plan de MongoDB | 0.1.13 |
-| Lectura de BSON sin copias, directamente del búfer de red y de los bloques guardados | Próxima versión |
-| Máquina de bytecode de registros para filtros y `$expr`, guardada por forma de consulta, sobre lotes de 64 documentos | Próxima versión |
-| Núcleos SIMD (NEON, SSE2, AVX2) para comparaciones y `$group`, radix sort y top-k | Próxima versión |
-| Agregaciones repartidas entre los núcleos y los líderes de otros nodos; filtros y búsquedas por índice enviados al nodo que tiene los datos | Próxima versión |
-| Roaring bitmaps para `$and`, `$or` e `$in` | Próxima versión |
-| `$project` en la máquina de bytecode, el resto del planificador por coste, una copia columnar de los bloques fríos para analítica y la precarga en los recorridos de índices | En curso |
+- CRUD con todos los operadores de consulta y de actualización, validación de esquema, sesiones, cursores y escrituras
+  reintentables.
+- Transacciones distribuidas con aislamiento por instantánea entre rangos y nodos, y consistencia causal.
+- Todos los tipos de índice de MongoDB 9.0 (de un campo, compuestos, multiclave, de texto, geoespaciales, hash,
+  comodín, parciales, dispersos, TTL y únicos). Los índices son globales y consistentes con los documentos, y un índice
+  único vale para todo el clúster.
+- Un planificador de consultas con caché de planes y `explain`. El framework de agregación, con sus etapas y sus
+  expresiones, se reparte entre los núcleos y los nodos que tienen los datos.
+- Vistas, colecciones limitadas, colecciones de series temporales y colecciones agrupadas.
+- `$where`, `$function`, `$accumulator` y `mapReduce` ejecutan JavaScript en el servidor, con un intérprete propio.
+- Change streams con pre-imágenes, tokens de reanudación y un solo orden para todo el clúster.
 
 ### Búsqueda
 
-Un documento se puede buscar en cuanto su escritura se confirma, porque la búsqueda de texto completo y la vectorial
-van dentro del mismo binario y leen la misma instantánea que los documentos. Cada copia de un rango construye su propio
-índice de búsqueda a partir del mismo log replicado, así que la búsqueda sigue funcionando cuando un líder pasa a otro
-nodo.
+- `$text`, `$search`, `$searchMeta` y `$vectorSearch`, dentro del mismo binario. Los segmentos de búsqueda van por
+  rango, con puntuación BM25 para el texto y grafos HNSW para los vectores, y cada copia de un rango construye su propio
+  índice a partir del log replicado.
+- Incrustaciones calculadas en el clúster, pasajes, `$rerank` y búsqueda con texto, como explica
+  [Incrustaciones y búsqueda por significado](#incrustaciones-y-búsqueda-por-significado).
 
-| Característica | Estado |
-| --- | --- |
-| `$text`, `$search`, `$searchMeta` y `$vectorSearch` | 0.1.13 |
-| Segmentos de búsqueda inmutables por rango, diccionario de términos como transductor de estados finitos (búsqueda exacta, por prefijo, difusa y por expresión regular), BM25 con Block-Max WAND y HNSW para los vectores | 0.1.13 |
-| Descompresión SIMD de las listas de documentos, un tokenizador que no reserva memoria por término, una tabla de términos frecuentes, filtros indexados aplicados dentro de la búsqueda de los mejores resultados y resultados entregados por lotes | En curso |
+### SQL
+
+- SQL de solo lectura sobre las colecciones, por el comando `sql`, la API REST, MCP, el puerto de las herramientas de
+  BI y Arrow Flight SQL, como explica [SQL sobre tus colecciones](#sql-sobre-tus-colecciones).
+- Un nivel frío de ficheros Parquet en un almacenamiento de objetos que SQL lee con el resto de los datos.
+
+### Clúster y operación
+
+- Multi-Raft por rangos, con lecturas con concesión, rangos que se dividen y se fusionan según su tamaño y su carga, y
+  líderes y copias repartidos entre los nodos. Los nodos se unen con `--join`, y `--non-voting` añade un nodo que guarda
+  copias sin votar.
+- `teseladb admin` lista los nodos y los rangos, divide, fusiona y mueve rangos, vacía y quita nodos, rota
+  certificados y lee y cambia los parámetros del clúster.
+- Copias de seguridad consistentes de todo el clúster con `teseladb admin backup`, del momento actual o de una marca
+  anterior con `--at`, y `teseladb admin restore`.
+- Shard keys, zonas, chunks y resharding para las aplicaciones que los usan, y un modo replica set para las
+  herramientas que lo esperan, con `local.oplog.rs` y `applyOps`.
+- `/metrics` y `/healthz` en el puerto de administración.
+
+### Seguridad
+
+- TLS 1.3 propio en todos los puertos, una autoridad de certificación creada en el primer arranque y TLS mutuo entre
+  nodos.
+- Autenticación con SCRAM-SHA-256, SCRAM-SHA-1, X.509, PLAIN contra LDAP, GSSAPI con Kerberos, MONGODB-AWS y
+  MONGODB-OIDC. Usuarios y los roles integrados y propios de MongoDB.
+- Cifrado en reposo, con su clave de la PKI del clúster, de un fichero (`--encryptionKeyFile`) o de un servidor KMIP,
+  y registro de auditoría.
+- La parte del servidor de Queryable Encryption y del cifrado de campos en el cliente.
+
+### API REST y MCP
+
+- Una API REST descrita con OpenAPI 3.1 y un servidor MCP para agentes de IA, los dos por HTTPS en el puerto 27080 con
+  claves de API, certificados de cliente o tokens OIDC. Lo explica [API REST y servidor MCP](#api-rest-y-servidor-mcp).
+
+### Ejecución y almacenamiento
+
+- Un hilo por cada núcleo de la CPU es dueño de sus datos y habla con los demás por colas sin cerrojos. El motor hace
+  su propia entrada y salida de disco y de red con `io_uring`, con los ficheros abiertos con `O_DIRECT` y su propia
+  caché de bloques.
+- Los documentos viven en un árbol LSM propio, con versiones MVCC, compresión de bloques (zlib por defecto, y zstd y LZ4
+  como opciones), filtros e índices aprendidos sobre los bloques de cada fichero, y mapas de zonas que permiten a los
+  recorridos saltar bloques.
 
 ### Verificación
 
-Cada capa es una máquina de estados sin entrada/salida propia, así que el mismo código de producción corre en
-un simulador determinista que provoca particiones de red, mensajes perdidos y desordenados, escrituras a medias y
-caídas. Cualquier fallo se repite a partir de su semilla. Son herramientas de desarrollo y no van en el binario.
+Estas herramientas comprueban TeselaDB mientras se desarrolla, y ninguna va en el binario que instalas.
 
-| Herramienta | Estado |
-| --- | --- |
-| Simulador determinista con inyección de fallos y comprobador de linealizabilidad | En uso |
-| Modelos TLA+ de los protocolos del sistema, comprobados con TLC | En uso |
-| Fuzzing diferencial de consultas contra un servidor MongoDB 9.0 real | En uso |
-| Banco de carga a tasa fija con histogramas HDR hasta p99,99, en el mismo hardware que MongoDB | En uso |
+- Un simulador determinista que provoca particiones de red, mensajes perdidos y desordenados, escrituras a medias y
+  caídas, repite cualquier fallo desde su semilla y comprueba la linealizabilidad.
+- Modelos TLA+ de los protocolos del sistema, comprobados con TLC.
+- Pruebas diferenciales de las consultas contra un servidor MongoDB 9.0 real, y del SQL contra resultados de
+  referencia.
 
 ## Estructura del repositorio
 
 ```text
-crates/   las bibliotecas del workspace: lógica sin E/S, entrada y salida, y el servidor
+crates/   las bibliotecas del workspace: lógica sin E/S, entrada y salida, el motor de SQL, el ejecutor de modelos y el servidor
 tools/    herramientas de desarrollo que no van en el binario: el simulador, el benchmark y los generadores de tablas
 scripts/  puertas de calidad y scripts de publicación
 spec/tla/ modelos TLA+
