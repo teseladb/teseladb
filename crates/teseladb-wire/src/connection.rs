@@ -413,6 +413,7 @@ fn query_request(whole: &[u8]) -> Result<Request, WireError> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod work_tests {
     use super::*;
 

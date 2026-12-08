@@ -733,6 +733,43 @@ fn a_loaded_model_carries_its_functions_until_they_are_expanded() {
     assert!(write_section(&out).is_ok());
 }
 
+/// A default of a function attribute that is itself a reference is refused. The format's IR allows `ref_attr_name`
+/// only inside the function body and calls `attribute_proto` the attributes «with default values»; the original
+/// copies the default as it is into the body (`function_utils` `Specialize`) without resolving it again, so the
+/// node is left with a typed attribute without a value, read as a zero. A reference has no value to give.
+#[test]
+fn a_default_that_refers_to_another_attribute_is_refused() {
+    use crate::model::load;
+    use crate::onnx::build::{
+        FLOAT, function as function_proto, graph, model, node, opset, value_info,
+    };
+    use crate::onnx::wire::Writer;
+    use crate::onnx::{Limits, NoExternalFiles};
+
+    let mut reference = Writer::new();
+    reference.string(1, "value_float").int(20, 1).string(21, "a");
+    let mut constant = node("Constant", &[], &["c"]);
+    constant.message(5, &reference);
+    let body = [constant, node("Add", &["lx", "c"], &["ly"])];
+    let mut f = function_proto("local", "myfun", &["lx"], &["ly"], &body, &[opset("", 16)]);
+    let mut default_ref = Writer::new();
+    default_ref.string(1, "a").int(20, 1).string(21, "b");
+    f.message(11, &default_ref).message(11, &crate::onnx::build::attr_float("b", 2.0));
+    let mut call = node("myfun", &["x"], &["y"]);
+    call.string(7, "local");
+    let g =
+        graph("g", &[call], &[], &[value_info("x", FLOAT, &[3])], &[value_info("y", FLOAT, &[3])]);
+    let mut m = model(8, &[opset("", 16), opset("local", 1)], &g);
+    m.message(25, &f);
+    let file = m.finish();
+    let loaded = load(&file, &Limits::default(), &NoExternalFiles).expect("loads").model;
+    assert_eq!(ref_attr_name(&loaded.functions[0].attribute_proto[0]), Some("b"));
+    assert_eq!(
+        expand_model(&loaded).map(|_| ()),
+        Err(FunctionError::Unsupported("attribute 'a' of a function body is not supported".into()))
+    );
+}
+
 // CastLike: a schema whose body the format builds for each call, a `Cast` to the element type of `target_type`.
 
 fn typed(dtype: crate::tensor::DataType) -> Option<ValueType> {

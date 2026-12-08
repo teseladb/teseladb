@@ -112,3 +112,16 @@ fn time_series_and_clustered_collections_validate_without_an_id_index() {
     let got = (field(&r, "nIndexes"), field(&r, "keysPerIndex"), field(&r, "nrecords"));
     assert_eq!(got, (&Value::Int32(0), &Value::Document(Document::new()), &Value::Int32(1)));
 }
+
+/// A text index's entries are counted as its core holds them, not read from the ranges: the test backend's core holds
+/// none, and the index is not reported with missing entries.
+#[test]
+fn a_text_index_counts_the_entries_its_core_holds() {
+    let mut m = Mem::new();
+    ok(&mut m, r#"{"insert":"c","documents":[{"_id":1,"t":"gato negro"},{"_id":2,"t":"perro"}]}"#);
+    ok(&mut m, r#"{"createIndexes":"c","indexes":[{"key":{"t":"text"},"name":"t_text"}]}"#);
+    let r = ok(&mut m, r#"{"validate":"c"}"#);
+    let want: Vec<(String, Value)> = vec![("_id_".into(), 2.into()), ("t_text".into(), 0.into())];
+    assert_eq!(keys(&r), want);
+    assert_eq!(field(&r, "valid"), &Value::Boolean(true), "{r:?}");
+}

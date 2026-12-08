@@ -160,4 +160,5 @@ pub fn read_at_indexed<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>, indexed: &[Str
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

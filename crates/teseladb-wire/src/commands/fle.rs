@@ -1,9 +1,10 @@
 //! The server side of Queryable Encryption in the commands (017): `create` with
-//! `encryptedFields`, the filters with find payloads of `find`, `count`, `distinct`, `aggregate`,
-//! `delete`, `update` and `findAndModify`, and the writes with insert payloads, which keep the
-//! document, its `__safeContent__` tags and the ESC and ECOC entries in one transaction (FR-003).
+//! `encryptedFields`, the filters with find payloads of `find`, `count`, `aggregate`, `delete`,
+//! `update` and `findAndModify`, and the writes with insert payloads, which keep the document, its
+//! `__safeContent__` tags and the ESC and ECOC entries in one transaction (FR-003).
 //! A command is only processed when it carries `encryptionInformation`, as a reference replica set
-//! member 9.0.4 does.
+//! member 9.0.4 does. `distinct` takes no `encryptionInformation` in the reference (its IDL fields;
+//! Queryable Encryption lists no `distinct`), so its argument check refuses it before this step.
 
 use teseladb_bson::{Document, RawDoc, Value};
 use teseladb_fle::FleError;
@@ -364,7 +365,7 @@ fn check_information(name: &str, v: &Value) -> Result<(), CommandError> {
 }
 
 /// The commands whose filters carry find payloads.
-const QUERIES: [&str; 4] = ["find", "count", "distinct", "aggregate"];
+const QUERIES: [&str; 3] = ["find", "count", "aggregate"];
 
 /// The namespace a command names in its first field.
 fn target_ns<B: Backend + ?Sized>(ctx: &Ctx<'_, B>) -> Option<Namespace> {

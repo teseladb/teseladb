@@ -443,6 +443,194 @@ fn a_statement_reaches_the_node_for_its_checks_layout_clock_and_logins() {
     assert_eq!(m.sts_requests.len(), 1);
 }
 
+/// What a statement's backend answers of the node's embedding service, tenants, cluster and
+/// identities, gathered inside the transaction to be compared with the node's own answers.
+type Heard = (
+    (bool, bool, Option<u64>, Option<String>, Option<u32>),
+    (Vec<u64>, bool, usize, bool, u64, u64),
+    (bool, usize, Option<Vec<teseladb_auth::users::RoleName>>, usize, String),
+);
+
+/// A statement's backend hands the node, unchanged, what is not a read or a write of the
+/// transaction: the embedding service and its catalog (026), the tenants, the ranges and the
+/// cluster's settings, votes and compaction, and the identities outside (007, 018, 025 FR-080,
+/// 013 FR-025); a SQL statement opened outside gives no rows inside it (263).
+#[test]
+fn a_statement_reaches_the_node_for_embeddings_tenants_ranges_and_identities() {
+    use teseladb_search::definition::{AutoEmbedField, AutoEmbedForm};
+    use teseladb_search::query::vector_search::QueryText;
+    use teseladb_wire::commands::QueryToEmbed;
+    use teseladb_wire::commands::write_block::WriteGate;
+    let mut m = node();
+    m.provider_group0 = Some(Box::default());
+    let shared = std::mem::take(&mut m.shared);
+    let cmd = stmt(find(), 12, 1, true);
+    let f = fields("find", &cmd).unwrap().unwrap();
+    let mut heard: Option<Heard> = None;
+    let r = run_in_txn(&mut m, &shared, ("find", DB, &cmd), f, |b| {
+        let field = AutoEmbedField {
+            form: AutoEmbedForm::VectorAutoEmbed,
+            source: "t".to_owned(),
+            model: "m".to_owned(),
+            modality: None,
+            dimensions: None,
+            similarity: None,
+            quantization: None,
+            chunking: None,
+            graph: Default::default(),
+        };
+        let text = QueryText { text: "gato".to_owned(), model: None };
+        let ask = QueryToEmbed { tenant: 0, pins: &[], field: &field, text: &text };
+        let _ = b.embed_query(&ask);
+        let _ = b.sparse_query(&ask);
+        let rerank =
+            teseladb_exec::pipeline::rerank::RerankAsk { model: "r", query: "q", texts: &[] };
+        let _ = b.rerank(0, &rerank);
+        let _ = b.embed_documents(0, &[], &mut |_| Ok(()));
+        assert!(b.derived_vectors((b"a", b"b"), 1, &[]).is_ok());
+        assert!(b.derived_terms((b"a", b"b"), 1, &[]).is_ok());
+        let _ = b.embed_models();
+        let hint = teseladb_meta::command::Group0Command::SetLeaderHint {
+            group: teseladb_types::GroupId(1),
+            node: teseladb_types::NodeId(1),
+            term: 0,
+        };
+        let absent = teseladb_meta::embedding_models::ModelKey { name: "x".to_owned(), version: 1 };
+        let ready = teseladb_meta::embedding_models::StateChange::Ready;
+        let change = teseladb_meta::command::Group0Command::SetEmbeddingModelState {
+            model: absent,
+            change: ready,
+        };
+        assert!(b.embed_model_change(change).unwrap().is_err(), "the node knows no such model");
+        let _ = b.embed_provider_change(hint.clone());
+        let key = teseladb_meta::embedding_providers::KeyUse::Query;
+        let _ = b.seal_provider_key(0, "p", key, b"secret");
+        let _ = b.embed_copy_put(&[1; 32], 0, b"x");
+        let _ = b.embed_copy_check(&[1; 32], 1);
+        assert!(b.search_indexes(1).is_ok());
+        let _ = b.embed_catalog(0);
+        let alice = teseladb_auth::users::UserName::new("alice", "admin");
+        let _ = b.tenant_begin(0, &alice, 1, false);
+        b.tenant_end(0);
+        let zero = Hlc { physical: 0, logical: 0 };
+        let _ = b.fence(b"x", b"y", false);
+        let _ = b.changes(b"a", b"b", zero);
+        let _ = b.catalog_changes(zero);
+        let _ = b.range_changes(b"a", b"b", zero, None);
+        b.set_linearizable_on_chosen(false);
+        b.not_examined(0);
+        let _ = (b.op_client(), b.op_plan());
+        let _ = b.range_order(hint);
+        let _ = b.group0_settings_write(Vec::new());
+        let _ = b.set_host_voting("h:1", true);
+        b.log_slow_query(&Document::new());
+        b.audit_event(teseladb_auth::audit::AuditType::Authenticate, Document::new());
+        b.set_deadline(None);
+        assert!(b.wait_column_pieces_rewritten().is_ok());
+        let id = teseladb_meta::security::string_id("absent");
+        let _ = b.principal_by_id(teseladb_meta::security::Principal::ApiKey, &id);
+        assert!(b.gate_everywhere(WriteGate::default()).unwrap());
+        assert!(b.other_operations().unwrap().is_empty());
+        // A transaction's writes are its intents: no barrier to begin or to wait for.
+        assert!(!b.begin_statements());
+        let wc =
+            teseladb_range::ack::WriteConcern { w: teseladb_range::ack::W::Majority, j: false };
+        assert!(b.statement_barrier(wc).is_ok());
+        let first = (
+            b.sql_frames(),
+            b.holds_data_in(b"a", b""),
+            b.passage_cap(0),
+            b.rerank_provider(0, "r"),
+            b.tenant_named("acme").unwrap(),
+        );
+        let entries = b.route_entries().unwrap();
+        let second = (
+            b.data_nodes_in(b"a", b""),
+            b.txn_ranges().is_empty(),
+            entries.len(),
+            b.non_voting_hosts().unwrap().is_empty(),
+            b.compact().unwrap(),
+            b.compact_estimate().unwrap(),
+        );
+        let third = (
+            b.tenant_state(0).is_none() && b.tenant_name(0).is_none(),
+            b.kerberos_keys().len(),
+            b.ldap_groups("alice").unwrap(),
+            b.oidc_providers().0.len(),
+            b.aws_sts_url(),
+        );
+        let _ = b.oidc_keys("https://idp.test", false);
+        heard = Some((first, second, third));
+        None
+    });
+    assert_eq!(r, None);
+    m.shared = shared;
+    let node_answers = (
+        (
+            m.sql_frames(),
+            m.holds_data_in(b"a", b""),
+            m.passage_cap(0),
+            m.rerank_provider(0, "r"),
+            m.tenant_named("acme").unwrap(),
+        ),
+        (
+            m.data_nodes_in(b"a", b""),
+            m.txn_ranges().is_empty(),
+            m.route_entries().unwrap().len(),
+            m.non_voting_hosts().unwrap().is_empty(),
+            m.compact().unwrap(),
+            m.compact_estimate().unwrap(),
+        ),
+        (
+            m.tenant_state(0).is_none() && m.tenant_name(0).is_none(),
+            m.kerberos_keys().len(),
+            m.ldap_groups("alice").unwrap(),
+            m.oidc_providers().0.len(),
+            m.aws_sts_url(),
+        ),
+    );
+    assert_eq!(heard, Some(node_answers));
+}
+
+/// A statement reads its collection backward and by points at the transaction's mark, as the
+/// documents' BSON (003 FR-021, H-003, 017 SC-002), and a column block or a SQL cursor opened
+/// outside it gives it nothing.
+#[test]
+fn a_statement_reads_backward_and_by_points_at_the_transaction_s_mark() {
+    use teseladb_range::read::ReadConcern;
+    let mut m = node();
+    let insert = Document::new()
+        .with("insert", "c")
+        .with("documents", vec![Value::from(Document::new().with("_id", 1).with("a", 2))]);
+    assert!(ok(&m.run(DB, insert)));
+    let shared = std::mem::take(&mut m.shared);
+    let cmd = stmt(find(), 13, 1, true);
+    let f = fields("find", &cmd).unwrap().unwrap();
+    let r = run_in_txn(&mut m, &shared, ("find", DB, &cmd), f, |b| {
+        let data = teseladb_keys::space::DATA;
+        let (lo, hi) = ([data], [data + 1]);
+        let forward = b.scan(&lo, &hi, 10, ReadConcern::Local).unwrap();
+        assert_eq!(forward.len(), 1, "the document inserted before");
+        let back = b.scan_back(&lo, &hi, 10, ReadConcern::Local).unwrap();
+        assert_eq!(back, forward, "one document reads the same both ways");
+        let key = forward[0].0.clone();
+        let points = b.points(&[key.clone(), b"none".to_vec()], ReadConcern::Local).unwrap();
+        assert_eq!(points, [Some(forward[0].1.clone()), None]);
+        let at = b.cluster_mark();
+        let view = teseladb_range::push::TxnView::default();
+        let txn_back = b.txn_scan_back(&lo, &hi, 10, at, &view, None).unwrap();
+        assert_eq!(txn_back, forward);
+        let want: std::sync::Arc<[String]> = std::sync::Arc::from(vec!["a".to_owned()]);
+        let mut keep = |_: &[&[u8]]| 0u64;
+        let any = |_: &dyn teseladb_keys::zone::Zones| true;
+        let part = b.scan_columns((&lo, &hi), 10, ReadConcern::Local, (&mut keep, &any), &want);
+        assert!(part.unwrap().is_none(), "the transaction reads its own mark, not column blocks");
+        None
+    });
+    assert_eq!(r, None);
+    m.shared = shared;
+}
+
 /// A collection a transaction creates by writing takes the cluster's layout of its documents in
 /// `_id` order, as one created outside a transaction (D-153).
 #[test]

@@ -299,6 +299,50 @@ fn an_extension_option_error_is_bad_value_and_a_reference_error_is_code_8() {
     assert_eq!(refusal(&aggregate(&mut m, candidates)).0, "UnknownError");
 }
 
+/// What the native SQL asks of a vector index (026 FR-043, FR-054): the keys of the nearest
+/// documents in a span, the path a query reads and the mark the segments embedded up to; a missing
+/// index fails, and one of type `search` is no vector index.
+#[test]
+fn the_sql_reads_a_vector_index_by_keys_path_and_mark() {
+    use teseladb_meta::catalog::Namespace;
+    use teseladb_wire::commands::search_ops::{embedded_mark, vector_keys, vector_path};
+    let mut m = node(plain_docs(), Document::new().with("fields", arr(vec![vector_field()])));
+    let text_index = Document::new().with("name", "ti").with(
+        "definition",
+        Document::new().with("mappings", Document::new().with("dynamic", true)),
+    );
+    let made = m.run(
+        DB,
+        Document::new().with("createSearchIndexes", "c").with("indexes", arr(vec![text_index])),
+    );
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    // The index is built once a query reads it.
+    assert_eq!(batch(&aggregate(&mut m, search(|d| d))).len(), 2);
+    let shared = std::mem::take(&mut m.shared);
+    let ns = Namespace { db: DB.into(), coll: "c".into() };
+    let everything: (&[u8], &[u8]) = (&[], &[0xff; 8]);
+    let keys = vector_keys(&mut m, &shared, &ns, &search(|d| d), (everything, &|_| true)).unwrap();
+    assert_eq!(keys.len(), 2, "the two nearest documents");
+    let none = vector_keys(&mut m, &shared, &ns, &search(|d| d), (everything, &|_| false));
+    assert!(none.unwrap().is_empty(), "none accepted");
+    let gone = search(|d| d.with("index", "nope"));
+    let e = vector_keys(&mut m, &shared, &ns, &gone, (everything, &|_| true)).unwrap_err();
+    assert_eq!(e.errmsg, "no vector search index nope on t.c");
+    let text = search(|d| d.with("index", "ti"));
+    assert!(vector_keys(&mut m, &shared, &ns, &text, (everything, &|_| true)).is_err());
+    let bad = Document::new().with("index", "vi");
+    assert!(vector_keys(&mut m, &shared, &ns, &bad, (everything, &|_| true)).is_err());
+    assert_eq!(vector_path(&mut m, &ns, "vi", false).unwrap(), "v");
+    assert_eq!(vector_path(&mut m, &ns, "vi", true).unwrap(), "v", "no text field: the vector");
+    assert_eq!(vector_path(&mut m, &ns, "ti", false).unwrap(), "", "not a vector index");
+    let missing = Namespace { db: DB.into(), coll: "none".into() };
+    assert_eq!(vector_path(&mut m, &missing, "vi", false).unwrap(), "");
+    assert!(embedded_mark(&mut m, &shared, &ns, "vi").is_some(), "the segments this node built");
+    assert_eq!(embedded_mark(&mut m, &shared, &ns, "nope"), None);
+    assert_eq!(embedded_mark(&mut m, &shared, &missing, "vi"), None);
+    m.shared = shared;
+}
+
 #[test]
 fn return_stored_source_on_an_index_without_it_is_refused() {
     let mut m = node(plain_docs(), Document::new().with("fields", arr(vec![vector_field()])));

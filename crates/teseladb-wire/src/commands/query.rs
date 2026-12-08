@@ -2991,6 +2991,7 @@ fn planned<B: Backend + ?Sized>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::super::explain::simple_projection;
     use teseladb_bson::extjson;
@@ -3020,5 +3021,42 @@ mod tests {
         ] {
             assert!(!simple(p), "{p}");
         }
+    }
+
+    /// A block's zone maps, by field.
+    struct Zones(Vec<(&'static str, teseladb_keys::zone::Bounds<'static>)>);
+
+    impl teseladb_keys::zone::Zones for Zones {
+        fn field(&self, name: &str) -> teseladb_keys::zone::Bounds<'_> {
+            use teseladb_keys::zone::Bounds;
+            let found = self.0.iter().find(|(n, _)| *n == name).map(|(_, b)| b);
+            match found {
+                Some(Bounds::Absent) => Bounds::Absent,
+                Some(Bounds::Within { min, max }) => Bounds::Within { min, max },
+                _ => Bounds::Unknown,
+            }
+        }
+    }
+
+    fn stored(text: &str) -> super::StoredFilter {
+        let filter = extjson::parse(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+        super::StoredFilter::new(&filter, &[teseladb_keys::space::DATA], None).unwrap()
+    }
+
+    /// 025 FR-052: what a block's zone maps know of the top-level fields a filter's conjunctions and disjunctions
+    /// name; a nested path is not looked at.
+    #[test]
+    fn the_zone_knowledge_of_a_block_is_that_of_the_filter_s_top_fields() {
+        use super::ZoneKnowledge::{Absent, Known, Unknown};
+        use teseladb_keys::zone::Bounds;
+        let within = || Bounds::Within { min: b"a", max: b"z" };
+        let f = stored(r#"{"$or": [{"a": 1}, {"$and": [{"b": 2}, {"c.d": 3}]}]}"#);
+        assert_eq!(format!("{f:?}"), "StoredFilter { sent: true }");
+        assert_eq!(f.zone_knowledge(&Zones(vec![])), Unknown);
+        assert_eq!(f.zone_knowledge(&Zones(vec![("b", within())])), Known);
+        assert_eq!(f.zone_knowledge(&Zones(vec![("b", within()), ("a", Bounds::Absent)])), Absent);
+        assert_eq!(f.zone_knowledge(&Zones(vec![("c", Bounds::Absent)])), Unknown);
+        let none = stored(r#"{"c.d": 3}"#);
+        assert_eq!(none.zone_knowledge(&Zones(vec![("c", Bounds::Absent)])), Unknown);
     }
 }

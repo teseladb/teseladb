@@ -217,6 +217,57 @@ fn the_first_portion_checks_the_name_the_size_and_the_memory() {
     assert_eq!(count(&mut m, LOADS_COLL), 0);
 }
 
+/// The fields of a portion, read before anything else, and a portion of a file being loaded under another name.
+#[test]
+fn a_portion_s_fields_are_checked_with_their_messages() {
+    let f = file(3);
+    let mut m = node(&f);
+    let with = |k: &str, v: Value| {
+        let mut p = portion("acme/m", &f, sha(&f), 0, 30);
+        p.insert(k, v);
+        p
+    };
+    let without = |k: &str| {
+        let p = portion("acme/m", &f, sha(&f), 0, 30);
+        p.iter().filter(|(n, _)| *n != k).fold(Document::new(), |d, (n, v)| d.with(n, v.clone()))
+    };
+    let cases = [
+        (with(LOAD_EMBEDDING_MODEL, Value::Int32(1)), "loadEmbeddingModel takes the model's name"),
+        (without("offset"), "loadEmbeddingModel needs offset"),
+        (with("offset", Value::Int64(-1)), "loadEmbeddingModel.offset must not be negative"),
+        (with("sha256", Value::from("x")), "loadEmbeddingModel.sha256 must be binary data"),
+        (
+            with("sha256", Value::Binary { subtype: 0, bytes: vec![1; 31] }),
+            "loadEmbeddingModel.sha256 takes 32 bytes",
+        ),
+        (
+            with("data", Value::Binary { subtype: 0, bytes: vec![0; (4 << 20) + 1] }),
+            "a portion of 4194305 bytes, over 4 MiB",
+        ),
+        (
+            with("data", Value::Binary { subtype: 0, bytes: Vec::new() }),
+            "a portion has to lie inside the file of 100 bytes",
+        ),
+    ];
+    for (cmd, message) in cases {
+        let r = m.run(MODELS_DB, cmd);
+        assert_eq!(
+            (r.get("code"), r.get("errmsg")),
+            (Some(&Value::Int32(BAD_VALUE.code)), Some(&Value::from(message)))
+        );
+    }
+    let r = m.run(MODELS_DB, portion("acme/m", &f, sha(&f), 0, 30));
+    assert_eq!(int(&r, "nextOffset"), 30, "{r:?}");
+    let r = m.run(MODELS_DB, portion("acme/n", &f, sha(&f), 30, 30));
+    assert_eq!(
+        (r.get("code"), r.get("errmsg")),
+        (
+            Some(&Value::Int32(BAD_VALUE.code)),
+            Some(&Value::from("this file is being loaded as acme/m with 100 bytes"))
+        )
+    );
+}
+
 #[test]
 fn the_last_portion_checks_the_whole_file() {
     let f = file(3);
