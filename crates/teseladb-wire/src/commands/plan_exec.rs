@@ -581,7 +581,13 @@ pub(crate) struct Ran {
     /// The key of the entry after which its scan goes on, when it stopped at its read's batch
     /// ([`ReadPlan::batch`]).
     pub resume: Option<Vec<u8>>,
+    /// The documents its last scan gave, so far: one its cursor's next batch reads again under
+    /// another entry is not given twice.
+    pub given: Given,
 }
+
+/// The primary keys of the documents a scan over an index gave ([`Ran::given`]).
+pub(crate) type Given = std::collections::BTreeSet<Vec<u8>>;
 
 /// What a plan counted at the end of the trial, and its score.
 #[derive(Clone, Copy, Debug)]
@@ -1088,8 +1094,13 @@ fn run_reading<B: Backend + ?Sized>(
     read: &ReadPlan<'_>,
     access: Access,
     (budget, first): (Option<u64>, usize),
-    after: Option<&[u8]>,
+    resumed: Option<(&[u8], Given)>,
 ) -> Result<Ran, CommandError> {
+    // A cursor's next batch goes on after its entry, with the documents it gave.
+    let (after, mut prior) = match resumed {
+        Some((at, given)) => (Some(at), Some(given)),
+        None => (None, None),
+    };
     let collation = None;
     let plan_filter = |f: &Document| -> Result<teseladb_mql::Filter, CommandError> {
         let bytes = super::query::raw_bytes(f)?;
@@ -1117,6 +1128,7 @@ fn run_reading<B: Backend + ?Sized>(
         child_given: Vec::new(),
         seeks: 0,
         resume: None,
+        given: Given::new(),
     };
     let scans: Vec<IndexScan> = match &access {
         Access::Collscan => {
@@ -1206,6 +1218,16 @@ fn run_reading<B: Backend + ?Sized>(
         // A multikey scan drops the other entries of a document it gave before fetching it
         // again (`dupsDropped` of its `IXSCAN`, measured on a reference replica set member 9.0.4).
         let mut own = teseladb_index::docset::Seen::new();
+        // Another client's write between two reads of the index may move a document from an
+        // entry the scan gave to one it reads later, also in its cursor's next batch: the
+        // primary keys it gave, so that it gives each once.
+        let mut given = prior.take().unwrap_or_default();
+        // The index as a write keeps it: whether a document read after its entry still has that
+        // entry (an entry of the index of `_id` comes with its document).
+        let keeper = match index.id_index {
+            true => None,
+            false => Some(entry_keeper(coll, index)?),
+        };
         loop {
             if budget.is_some_and(|b| ran.keys >= b) {
                 ended = false;
@@ -1229,7 +1251,11 @@ fn run_reading<B: Backend + ?Sized>(
                 ran.child_past[child] += 1;
                 continue;
             };
-            if index.meta.multikey && !own.insert(&pk, local) {
+            let again = match index.meta.multikey {
+                true => !own.insert(&pk, local),
+                false => given.contains(&pk),
+            };
+            if again {
                 ran.child_dups[child] += 1;
                 fetcher.skip(&pk);
                 continue;
@@ -1244,6 +1270,8 @@ fn run_reading<B: Backend + ?Sized>(
                     continue;
                 }
             }
+            // A document read with its entry (an entry of the index of `_id`) is the entry.
+            let apart = doc.is_none();
             let (dk, found) = match doc {
                 Some((dk, bytes)) => (dk, Fetched::Doc(bytes)),
                 None => {
@@ -1270,6 +1298,19 @@ fn run_reading<B: Backend + ?Sized>(
                 }
                 (None, None) => true,
             };
+            // A document read after its entry may have changed since the index was read: one
+            // that no longer has the entry is left out, as the reference server's `FETCH` leaves
+            // out a document whose key changed while the read yielded. Its new entry, if the scan
+            // reaches it, gives it (F006 of the 026 tester: the read answered `InternalError`
+            // «a matched document matches no more», or gave a document twice).
+            let keep = keep
+                && match (&keeper, apart) {
+                    (Some(k), true) => holds_entry(k, &bytes, &pk, &at)?,
+                    _ => true,
+                };
+            if keep && !index.meta.multikey {
+                given.insert(pk.clone());
+            }
             if keep && residual.is_some() {
                 ran.child_given[child] += 1;
             }
@@ -1301,6 +1342,7 @@ fn run_reading<B: Backend + ?Sized>(
         }
         // The seeks of the entries the scan examined; a stop ends the plan's scans.
         ran.seeks += scanned.seeks();
+        ran.given = given;
         if !ended {
             break;
         }
@@ -1332,6 +1374,44 @@ fn run_reading<B: Backend + ?Sized>(
 /// of `_id`.
 pub(crate) fn in_id_order(coll: &CollectionEntry) -> Result<bool, CommandError> {
     super::catalog::in_id_order(coll)
+}
+
+/// Index `index` of `coll` as a write keeps it (009 FR-003): what [`holds_entry`] asks.
+fn entry_keeper(
+    coll: &CollectionEntry,
+    index: &PlanIndex,
+) -> Result<super::index_maintenance::Maintainer, CommandError> {
+    use super::index_maintenance::{IndexRule, Maintainer};
+    let spec = Document::from(RawDoc::from_bytes(&index.entry.spec)?);
+    let rule =
+        IndexRule { id: index.entry.id, spec, buckets: index.entry.buckets, delete_only: false };
+    let parts =
+        coll.partitions().unwrap_or_else(|_| teseladb_keys::partition::Partitions::single(coll.id));
+    // Without its prepared guards: only the entries are asked for.
+    Ok(Maintainer::new("", (coll.tenant, parts), &[rule])?.with_probes(Vec::new(), false))
+}
+
+/// Whether the stored document `bytes`, of primary key `pk`, has the index entry stored at `key`
+/// among those `keeper` gives it now: a document a write changed after the scan read the entry
+/// may have another (010 FR-001).
+fn holds_entry(
+    keeper: &super::index_maintenance::Maintainer,
+    bytes: &[u8],
+    pk: &[u8],
+    key: &[u8],
+) -> Result<bool, CommandError> {
+    let doc = teseladb_keys::stored::raw(bytes)?;
+    let pk = teseladb_keys::PrimaryKey::from_bytes(pk.to_vec());
+    let mut guard = teseladb_index::unique::UniqueGuard::default();
+    let none = |_: &[u8]| None;
+    let (puts, _) = keeper.changes(
+        None,
+        Some(doc),
+        (Some(&pk), teseladb_keys::local_id::NO_LOCAL_ID),
+        &mut guard,
+        &none,
+    )?;
+    Ok(puts.iter().any(|p| p.value_type == super::index_maintenance::INDEX_ENTRY && p.key == key))
 }
 
 /// The document an index entry with primary key `pk` names, with its key. An index entry and its
@@ -1546,15 +1626,19 @@ pub struct Resume {
     scan: IndexScan,
     index: u32,
     at: Vec<u8>,
+    /// The documents its batches gave: a write between two of them may move one to an entry
+    /// past `at`, and it is not given again.
+    given: Given,
 }
 
 /// The next documents, at most `want`, of the `find` that stopped at `resume`, in its order, and
-/// where it goes on after them; `None` once its scan reached its end. The cursor of an index
-/// dropped since its last batch ends with the error of a plan killed.
+/// where it goes on after them; `None` once its scan reached its end. The documents `resume`
+/// gave go on in the next one. The cursor of an index dropped since its last batch ends with the
+/// error of a plan killed.
 pub(crate) fn resumed<B: Backend + ?Sized>(
     backend: &mut B,
     coll: &CollectionEntry,
-    resume: &Resume,
+    resume: &mut Resume,
     (concern, vars): (ReadConcern, Option<&Document>),
     want: u64,
 ) -> Result<(Vec<Vec<u8>>, Option<Resume>), CommandError> {
@@ -1581,8 +1665,11 @@ pub(crate) fn resumed<B: Backend + ?Sized>(
     };
     let access = Access::Index(scan);
     let first = first_pull(&read, &access, None);
-    let ran = run_reading(backend, coll, &indexes, &read, access, (None, first), Some(&resume.at))?;
-    let next = ran.resume.map(|at| Resume { at, ..resume.clone() });
+    let given = Some((resume.at.as_slice(), std::mem::take(&mut resume.given)));
+    let mut ran = run_reading(backend, coll, &indexes, &read, access, (None, first), given)?;
+    let given = std::mem::take(&mut ran.given);
+    let next =
+        ran.resume.map(|at| Resume { at, given, scan: resume.scan.clone(), index: resume.index });
     Ok((ran.found.into_iter().map(|(_, d)| d).collect(), next))
 }
 
@@ -2215,7 +2302,8 @@ pub(crate) fn planned_resumable<B: Backend + ?Sized>(
     }
     let resume = match (chosen.winner.resume.take(), &chosen.winner.access) {
         (Some(at), Access::Index(s)) => {
-            Some(Resume { scan: s.clone(), index: indexes[s.index].entry.id, at })
+            let given = std::mem::take(&mut chosen.winner.given);
+            Some(Resume { scan: s.clone(), index: indexes[s.index].entry.id, at, given })
         }
         _ => None,
     };
