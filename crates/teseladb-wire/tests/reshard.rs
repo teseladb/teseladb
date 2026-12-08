@@ -1029,6 +1029,34 @@ fn a_resharding_out_of_current_op_still_runs() {
     assert_eq!(find_all(&mut m).len(), 3);
 }
 
+/// The index of `_id` of a collection with a shard key gives every document to the reads and the
+/// writes that go through it, with no resharding. Its documents were all left out once a read
+/// checked that a document fetched after its entry still had it (F006): the check rebuilt the
+/// index without the `unique` its writes keep it with (lane KV's 15 failing reshard tests).
+#[test]
+fn the_id_index_of_a_sharded_collection_gives_every_document() {
+    let mut m = sharded(&docs(6));
+    let ids = |r: &Document| -> Vec<Value> {
+        batch(r, "cursor.firstBatch").iter().map(|d| d.get("_id").cloned().unwrap()).collect()
+    };
+    let all: Vec<Value> = (0..6).map(Value::Int32).collect();
+    assert_eq!(ids(&run(&mut m, r#"{"find":"c","sort":{"_id":1}}"#)), all);
+    let r = run(&mut m, r#"{"find":"c","filter":{"_id":{"$gte":2,"$lt":4}},"sort":{"_id":-1}}"#);
+    assert_eq!(ids(&r), [Value::Int32(3), Value::Int32(2)]);
+    assert_eq!(ids(&run(&mut m, r#"{"find":"c","filter":{"_id":5}}"#)), [Value::Int32(5)]);
+    let r = run(
+        &mut m,
+        r#"{"update":"c","updates":[{"q":{"_id":{"$lt":3}},"u":{"$set":{"d":1}},"multi":true}]}"#,
+    );
+    assert_eq!(field(&r, "nModified"), &Value::Int32(3), "{r:?}");
+    let r = run(&mut m, r#"{"delete":"c","deletes":[{"q":{"_id":{"$gte":4}},"limit":0}]}"#);
+    assert_eq!(field(&r, "n"), &Value::Int32(2), "{r:?}");
+    let got = find_all(&mut m);
+    let set: Vec<Option<&Value>> = got.iter().map(|d| d.get("d")).collect();
+    let one = Some(&Value::Int32(1));
+    assert_eq!(set, [one, one, one, None], "{got:?}");
+}
+
 /// A hashed `_id` key has no index that starts with it: the copy takes one.
 #[test]
 fn a_hashed_id_key_gets_its_index() {

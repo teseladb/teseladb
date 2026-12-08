@@ -1223,8 +1223,13 @@ fn run_reading<B: Backend + ?Sized>(
         // primary keys it gave, so that it gives each once.
         let mut given = prior.take().unwrap_or_default();
         // The index as a write keeps it: whether a document read after its entry still has that
-        // entry (an entry of the index of `_id` comes with its document).
-        let keeper = match index.id_index {
+        // entry. An entry of the index of `_id` comes with its document; in a collection with a
+        // shard key, `_id` has an index of its own whose entries name a primary key that ends
+        // with that `_id` (018 FR-001), which no write changes: the document found there still
+        // has its entry. Rebuilt from the planner's definition, which lacks the `unique` the
+        // writes keep it with, that index gave entries of another form, and every document read
+        // through it was left out (reshard tests of lane KV, 08-12-2026).
+        let keeper = match index.id_index || index.entry.id == teseladb_range::capped::ID_INDEX {
             true => None,
             false => Some(entry_keeper(coll, index)?),
         };
