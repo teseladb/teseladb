@@ -166,9 +166,87 @@ enum Operator {
 
 /// The scored documents `spec` selects in `index`, best first.
 pub fn run(index: &MemIndex, spec: &Document) -> Result<Vec<Hit>, SearchError> {
-    let op = parse_root(index, spec)?;
+    run_cut(index, spec, &KnnCuts::default())
+}
+
+/// [`run`] on one segment of an index of several, with the [`KnnCuts`] of `spec` over every segment.
+pub fn run_cut(index: &MemIndex, spec: &Document, cuts: &KnnCuts) -> Result<Vec<Hit>, SearchError> {
+    let op = parse_cut(index, spec, cuts)?;
     let scores = eval(index, &op)?;
     Ok(index.hits(scores))
+}
+
+/// Where each `knnBeta` and `vectorSearch` operator of a query, in the order of [`knn_operators`], ends its `k`
+/// nearest documents over every segment of an index (F011 of the probador): its `k`-th document there, or `None`
+/// when the segments hold no more than `k` documents for it. Each segment ranks its own documents, so without the
+/// cut every segment gave its own `k` nearest and an index of two segments (a collection over two partitions, 003
+/// FR-012) gave twice the `limit`.
+#[derive(Clone, Debug, Default)]
+pub struct KnnCuts(Vec<Option<knn::Cut>>);
+
+/// The [`KnnCuts`] of `spec` over `segments`, the segments of one index. None to apply with one segment, or when
+/// `spec` has no `knnBeta` or `vectorSearch` operator.
+pub fn knn_cuts(segments: &[&MemIndex], spec: &Document) -> Result<KnnCuts, SearchError> {
+    if segments.len() < 2 {
+        return Ok(KnnCuts::default());
+    }
+    let mut ranked: Vec<(usize, Vec<knn::Cut>)> = Vec::new();
+    for index in segments {
+        let mut op = parse_root(index, spec)?;
+        let found = knn_operators(&mut op);
+        if found.is_empty() {
+            return Ok(KnnCuts::default());
+        }
+        ranked.resize_with(found.len(), || (0, Vec::new()));
+        for (knn, (k, all)) in found.into_iter().zip(&mut ranked) {
+            *k = knn.k;
+            all.extend(knn.nearest(index)?);
+        }
+    }
+    let cuts = ranked
+        .into_iter()
+        .map(|(k, mut all)| {
+            all.sort_by(knn::Cut::order);
+            (all.len() > k).then(|| all.swap_remove(k - 1))
+        })
+        .collect();
+    Ok(KnnCuts(cuts))
+}
+
+/// The `knnBeta` and `vectorSearch` operators of `op`, in the order the clauses of `compound` give them.
+fn knn_operators(op: &mut Operator) -> Vec<&mut knn::Knn> {
+    fn walk<'o>(op: &'o mut Operator, out: &mut Vec<&'o mut knn::Knn>) {
+        match op {
+            Operator::Knn(k) => out.push(k),
+            Operator::Scored(inner, _) | Operator::AllTerms(inner) => walk(inner, out),
+            Operator::Compound { must, should, filter, must_not, .. } => {
+                for o in must.iter_mut().chain(should).chain(filter).chain(must_not) {
+                    walk(o, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(op, &mut out);
+    out
+}
+
+/// The operator of `spec` in `index`, its `knnBeta` and `vectorSearch` operators cut where `cuts` says.
+fn parse_cut(index: &MemIndex, spec: &Document, cuts: &KnnCuts) -> Result<Operator, SearchError> {
+    let mut op = parse_root(index, spec)?;
+    with_cuts(&mut op, cuts);
+    Ok(op)
+}
+
+/// Puts `cuts` in the `knnBeta` and `vectorSearch` operators of `op`.
+fn with_cuts(op: &mut Operator, cuts: &KnnCuts) {
+    if cuts.0.is_empty() {
+        return;
+    }
+    for (knn, cut) in knn_operators(op).into_iter().zip(&cuts.0) {
+        knn.cut = cut.clone();
+    }
 }
 
 /// The options that read results past the best ones, so that [`run_top`] does not apply.
@@ -186,7 +264,17 @@ pub fn top_applies(spec: &Document) -> bool {
 /// `compound` that do not score are evaluated first into the roaring bitmap of the document
 /// numbers they keep, which the iterator jumps through. Any other operator is evaluated whole.
 pub fn run_top(index: &MemIndex, spec: &Document, k: usize) -> Result<Vec<Hit>, SearchError> {
-    let op = parse_root(index, spec)?;
+    run_top_cut(index, spec, k, &KnnCuts::default())
+}
+
+/// [`run_top`] on one segment of an index of several, with the [`KnnCuts`] of `spec` over every segment.
+pub fn run_top_cut(
+    index: &MemIndex,
+    spec: &Document,
+    k: usize,
+    cuts: &KnnCuts,
+) -> Result<Vec<Hit>, SearchError> {
+    let op = parse_cut(index, spec, cuts)?;
     let Some((text, keep)) = wand_shape(&op) else {
         let mut hits = index.hits(eval(index, &op)?);
         hits.truncate(k);
@@ -237,7 +325,17 @@ pub fn explain(
     spec: &Document,
     keys: &[Vec<u8>],
 ) -> Result<Vec<(Vec<u8>, crate::index::Explanation)>, SearchError> {
-    let op = parse_root(index, spec)?;
+    explain_cut(index, spec, keys, &KnnCuts::default())
+}
+
+/// [`explain`] on one segment of an index of several, with the [`KnnCuts`] of `spec` over every segment.
+pub fn explain_cut(
+    index: &MemIndex,
+    spec: &Document,
+    keys: &[Vec<u8>],
+    cuts: &KnnCuts,
+) -> Result<Vec<(Vec<u8>, crate::index::Explanation)>, SearchError> {
+    let op = parse_cut(index, spec, cuts)?;
     let ids: Vec<u32> = keys.iter().filter_map(|k| index.id_of(k)).collect();
     let mut by_id = explain::explain_all(index, &op, &ids)?;
     Ok(keys.iter().filter_map(|k| Some((k.clone(), by_id.remove(&index.id_of(k)?)?))).collect())
@@ -270,10 +368,26 @@ pub fn meta(index: &MemIndex, spec: &Document) -> Result<Document, SearchError> 
 
 /// What one segment counts for [`meta`]: the documents it selects and its facets' counts.
 pub fn meta_partial(index: &MemIndex, spec: &Document) -> Result<facet::Partial, SearchError> {
+    meta_partial_cut(index, spec, &KnnCuts::default())
+}
+
+/// [`meta_partial`] on one segment of an index of several, with the [`KnnCuts`] of `spec` over every segment.
+pub fn meta_partial_cut(
+    index: &MemIndex,
+    spec: &Document,
+    cuts: &KnnCuts,
+) -> Result<facet::Partial, SearchError> {
     count_total(spec)?;
     match collector(index, spec)? {
-        Some(c) => c.partial(index),
-        None => Ok(facet::Partial { matched: run(index, spec)?.len(), ..Default::default() }),
+        Some(mut c) => {
+            if let Some(op) = c.operator.as_deref_mut() {
+                with_cuts(op, cuts);
+            }
+            c.partial(index)
+        }
+        None => {
+            Ok(facet::Partial { matched: run_cut(index, spec, cuts)?.len(), ..Default::default() })
+        }
     }
 }
 

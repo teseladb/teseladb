@@ -620,14 +620,15 @@ impl Indexer {
         let top = limit.filter(|_| search::top_applies(spec));
         // `sort` reads the documents; without it the order is by score and key.
         let sorted = spec.get("sort").is_some();
+        let cuts = self.knn_cuts(spec)?;
         for s in &self.segments {
             let hits = match top {
-                Some(k) => search::run_top(&s.index, spec, k)?,
-                None => search::run(&s.index, spec)?,
+                Some(k) => search::run_top_cut(&s.index, spec, k, &cuts)?,
+                None => search::run_cut(&s.index, spec, &cuts)?,
             };
             let mut explained = if details {
                 let keys: Vec<Vec<u8>> = hits.iter().map(|h| h.key.clone()).collect();
-                search::explain(&s.index, spec, &keys)?.into_iter().collect()
+                search::explain_cut(&s.index, spec, &keys, &cuts)?.into_iter().collect()
             } else {
                 std::collections::BTreeMap::new()
             };
@@ -681,11 +682,19 @@ impl Indexer {
     /// each segment counting its documents and the counts added up (FR-015).
     pub fn meta(&self, spec: &Document) -> Result<Document, SearchError> {
         let mut partial = search::facet::Partial::default();
+        let cuts = self.knn_cuts(spec)?;
         for s in &self.segments {
-            partial = partial.plus(&search::meta_partial(&s.index, spec)?);
+            partial = partial.plus(&search::meta_partial_cut(&s.index, spec, &cuts)?);
         }
         let first = &self.segments[0].index;
         search::meta_finish(first, spec, &partial)
+    }
+
+    /// Where the `knnBeta` and `vectorSearch` operators of `spec` end their `k` nearest documents over every
+    /// segment (F011): each segment then keeps only its documents among those, and not its own `k` nearest.
+    fn knn_cuts(&self, spec: &Document) -> Result<search::KnnCuts, SearchError> {
+        let segments: Vec<&MemIndex> = self.segments.iter().map(|s| &s.index).collect();
+        search::knn_cuts(&segments, spec)
     }
 }
 
