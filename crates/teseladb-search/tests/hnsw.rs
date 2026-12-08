@@ -1,7 +1,7 @@
 //! The HNSW graph against exact search (FR-005, FR-017): recall@10, the prefilter, the
 //! quantizations, the encoding and the checks of a malformed section.
 
-use teseladb_search::segment::hnsw::{DEFAULT_M, Hnsw};
+use teseladb_search::segment::hnsw::{DEFAULT_M, GraphParams, Hnsw};
 use teseladb_search::vector::{Quantization, Similarity, exact};
 
 /// Deterministic pseudo-random vectors (SplitMix64) with components in [-1, 1).
@@ -201,6 +201,54 @@ fn the_scalar_range_widens_a_few_times() {
     flat.push(Some(vec![0.5, 0.5]));
     flat.push(Some(vec![0.5, 0.5]));
     assert_eq!(flat.search(&[0.5, 0.5], 10, 10, |_| true).len(), 2);
+}
+
+/// Documents linked in [`linking_a_repeated_vector_compares_a_bounded_number_of_nodes`].
+const COPIES: usize = 20_000;
+
+/// The nodes each of `vectors` compared as it was pushed into an empty graph of `params`.
+fn compared_per_push(params: GraphParams, vectors: Vec<Option<Vec<f32>>>) -> (Hnsw, Vec<u64>) {
+    let mut g = Hnsw::build_with(8, (Similarity::Cosine, Quantization::None), params, Vec::new());
+    let mut took = Vec::with_capacity(vectors.len());
+    for v in vectors {
+        let before = g.compared();
+        g.push(v);
+        took.push(g.compared() - before);
+    }
+    (g, took)
+}
+
+/// The mean of the last tenth of `took`.
+fn late_mean(took: &[u64]) -> u64 {
+    let late = &took[took.len() * 9 / 10..];
+    late.iter().sum::<u64>() / late.len() as u64
+}
+
+/// 026 FR-028: linking a copy of a vector the graph holds many times compares a bounded number of nodes, which the
+/// size of the graph does not raise past the walk's bound, and at most three times what a distinct vector compares in
+/// a graph as large. The walk ordered nodes as near as its worst candidate by number and took every copy numbered below
+/// it as a better candidate: at 20,000 copies it compared 3,071 nodes a copy against 888 for a distinct vector (now
+/// 2,344), and left 3,336 of 6,000 copies out of the graph's reach (now 1,260). It takes a node only when strictly
+/// nearer, as algorithm 2 does. The work is counted, not timed: the insertions of 40 to 73 ms in the stall reports of a
+/// build of equal passages were the host's (the same 20,000 insertions here took 1.5 ms at most in one run and 150 ms in
+/// another on a loaded machine), not the walk's.
+#[test]
+fn linking_a_repeated_vector_compares_a_bounded_number_of_nodes() {
+    let params = GraphParams::default();
+    let (g, took) = compared_per_push(params, vec![Some(vec![0.25; 8]); COPIES]);
+    let (_, distinct) = compared_per_push(params, vectors(COPIES, 8, 31));
+    // A level walked with `ef` candidates expands at most them and its entry points, as many; each expansion
+    // compares at most the width of level 0.
+    let per_level = (2 * params.num_edge_candidates * 2 * params.max_edges) as u64;
+    let levels = g.top_level() as u64 + 1;
+    let most = took.iter().copied().max().unwrap_or(0);
+    let (late, other) = (late_mean(&took), late_mean(&distinct));
+    let shown = format!(
+        "nodes compared by a copy: {late} at the end, {most} at most; by a distinct vector {other}"
+    );
+    assert!(most <= levels * per_level, "{shown}");
+    assert!(late <= 3 * other, "{shown}");
+    assert_eq!(g.search(&[0.25; 8], 100, 10, |_| true).len(), 10);
 }
 
 /// Copies of one vector are all reachable: each node takes the copies equally near it in its own

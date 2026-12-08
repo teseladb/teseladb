@@ -101,6 +101,17 @@ pub(super) fn search_layer<N: Nodes + ?Sized>(
     keep: &dyn Fn(u32) -> bool,
     walk: FilterWalk,
 ) -> Vec<Near> {
+    search_layer_counted(g, q, (ep, ef, l), keep, walk).0
+}
+
+/// [`search_layer`] with the nodes it compared with `q`.
+pub(super) fn search_layer_counted<N: Nodes + ?Sized>(
+    g: &N,
+    q: &Probe<'_>,
+    (ep, ef, l): (&[u32], usize, usize),
+    keep: &dyn Fn(u32) -> bool,
+    walk: FilterWalk,
+) -> (Vec<Near>, usize) {
     let space = g.space();
     let mut visited: HashSet<u32> = ep.iter().copied().collect();
     let mut frontier: BinaryHeap<Near> = BinaryHeap::new();
@@ -112,9 +123,14 @@ pub(super) fn search_layer<N: Nodes + ?Sized>(
             found.push(std::cmp::Reverse(near));
         }
     }
+    // The walk goes on and takes a node only for a nearness strictly better than its worst
+    // candidate's, as in algorithm 2: a node as near as the worst is no better a candidate, and
+    // ordering such ties by number walked every copy of a repeated vector the level holds (026
+    // FR-028). The candidates kept still break ties by number.
+    let farther = |a: Near, b: Near| a.0.total_cmp(&b.0).is_lt();
     while let Some(c) = frontier.pop() {
         let worst = found.peek().map(|r| r.0);
-        if found.len() >= ef && worst.is_some_and(|w| c < w) {
+        if found.len() >= ef && worst.is_some_and(|w| farther(c, w)) {
             break;
         }
         let links = g.links_of(c.1, l);
@@ -132,7 +148,7 @@ pub(super) fn search_layer<N: Nodes + ?Sized>(
             }
             let near = Near(space.nearness(q, &g.view_of(n)), n);
             let worst = found.peek().map(|r| r.0);
-            if found.len() < ef || worst.is_some_and(|w| near > w) {
+            if found.len() < ef || worst.is_some_and(|w| farther(w, near)) {
                 frontier.push(near);
                 if keep(n) {
                     found.push(std::cmp::Reverse(near));
@@ -145,7 +161,7 @@ pub(super) fn search_layer<N: Nodes + ?Sized>(
     }
     let mut out: Vec<Near> = found.into_iter().map(|r| r.0).collect();
     out.sort_by(|a, b| b.cmp(a));
-    out
+    (out, visited.len())
 }
 
 /// Algorithm 5 from `entry`, on a graph of `top` levels: the upper levels walked greedily without the filter,
