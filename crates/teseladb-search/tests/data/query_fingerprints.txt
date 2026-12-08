@@ -12,10 +12,6 @@ highlight-limits (3 hits)	e0c0da5a8f236652
 highlight-limits+details (3 hits)	c6867106f25e8601
 phrase-several (2 hits)	855cc24c2d1b3a43
 phrase-several+details (2 hits)	502f59fb21b8cf2b
-span-near (1 hits)	575b96c6e80d6eba
-span-near+details (1 hits)	7f0bbb781d208f19
-span-first (2 hits)	6f7ec54a243681d1
-span-first+details (2 hits)	365e73664a14576d
 embedded (2 hits)	142c0f749c01eba8
 embedded+details (2 hits)	14160834b052d956
 equals-token (3 hits)	45ff655f62a08005

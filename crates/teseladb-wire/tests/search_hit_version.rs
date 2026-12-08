@@ -36,7 +36,7 @@ fn corpus() -> Mem {
         &mut m,
         r#"{"createSearchIndexes": "c", "indexes": [{"name": "s", "definition":
             {"mappings": {"dynamic": false, "fields": {"text": {"type": "string"},
-            "v": {"type": "knnVector", "dimensions": 2, "similarity": "euclidean"}}}}}]}"#,
+            "v": {"type": "vector", "numDimensions": 2, "similarity": "euclidean"}}}}}]}"#,
     );
     // A first search builds the index at the mark of these writes.
     run_ok(&mut m, &search_cmd("t1q0"));

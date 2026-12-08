@@ -1,15 +1,16 @@
-//! The deprecated `knnBeta` operator (011 FR-002) over a `knnVector` field, as the reference search server 1.70.6
-//! runs it (measured 02-11-2026, `scratchpad/lane3j/m3.js`): the `k` nearest documents, exactly,
-//! among those its `filter` operator selects, scored with the field's similarity as
-//! `$vectorSearch` scores it (`1 / (1 + d²)` for `euclidean`, `(1 + x) / 2` for `cosine` and
-//! `dotProduct`).
+//! The `vectorSearch` operator of `$search` (011 FR-002, FR-005) over a `vector` field of a `search` index, or an
+//! automatic embedding field: the `limit` nearest documents, exactly, among those its `filter` operator selects,
+//! scored with the field's similarity as `$vectorSearch` scores it (`1 / (1 + d²)` for `euclidean`,
+//! `(1 + x) / 2` for `cosine` and `dotProduct`), as the reference search server 1.70.6 ran the same search through
+//! its obsolete `knnBeta` (measured 02-11-2026, `scratchpad/lane3j/m3.js`). `knnBeta` itself and the `knnVector`
+//! type do not exist here (DV-014).
 
 use std::collections::BTreeMap;
 
 use teseladb_bson::{Document, Value};
 
 use super::{Operator, Score, SearchError, parse_root, parse_score, shape, value_at};
-use crate::definition::{AutoEmbedForm, FieldMapping, Quantization};
+use crate::definition::{AutoEmbedForm, FieldMapping, Quantization, SIMILARITIES};
 use crate::embed_source::PassageVector;
 use crate::index::MemIndex;
 use crate::indexer::FoundPassage;
@@ -17,10 +18,10 @@ use crate::query::vector_search::{
     EXACTLY_ONE, QueryText, not_auto_embed, not_embedded, read_query_text,
 };
 
-/// The largest `k`.
+/// The largest `limit`.
 const MAX_K: i64 = i32::MAX as i64;
 
-/// A `knnBeta` operator.
+/// A `vectorSearch` operator.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Knn {
     path: String,
@@ -37,7 +38,7 @@ pub(super) struct Knn {
     pub(super) cut: Option<Cut>,
 }
 
-/// A document of a `knnBeta` or `vectorSearch` operator's ranking over every segment of an index: its similarity
+/// A document of a `vectorSearch` operator's ranking over every segment of an index: its similarity
 /// and its key. The ranking is by similarity, best first, and by key between equal ones.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cut {
@@ -70,8 +71,9 @@ fn number(v: &Value) -> Option<f64> {
     }
 }
 
-/// `knnBeta` with its options `d` at `path` of the query.
-pub(super) fn parse(index: &MemIndex, d: &Document, path: &str) -> Result<Operator, SearchError> {
+/// The operator with its options `d` at `path` of the query, named as the reference's obsolete `knnBeta` named
+/// them (`vector` and `k`); [`parse_vector_search`] gives them their `vectorSearch` names.
+fn parse(index: &MemIndex, d: &Document, path: &str) -> Result<Operator, SearchError> {
     const OPTIONS: [&str; 5] = ["path", "vector", "k", "filter", "score"];
     if let Some((k, _)) = d.iter().find(|(k, _)| !OPTIONS.contains(k)) {
         return Err(SearchError(format!("\"{path}\" unrecognized field \"{k}\"")));
@@ -107,9 +109,8 @@ pub(super) fn parse(index: &MemIndex, d: &Document, path: &str) -> Result<Operat
     Ok(Operator::Knn(Knn { path: field, vector, text: None, k, filter, score, cut: None }))
 }
 
-/// The `vectorSearch` operator of `$search` (measured: it finds and scores as `knnBeta` on a
-/// `knnVector` field), with `queryVector` and `limit` for `vector` and `k`; or with `query` text
-/// and its optional `model` over an `autoEmbed` or `autoEmbedVector` field (026 FR-038).
+/// The `vectorSearch` operator of `$search` with `queryVector` over a `vector` field; or with `query` text and its
+/// optional `model` over an `autoEmbed` or `autoEmbedVector` field (026 FR-038).
 pub(super) fn parse_vector_search(
     index: &MemIndex,
     d: &Document,
@@ -214,7 +215,7 @@ impl Knn {
         }
         let types = super::values::types_at(index.definition(), &self.path);
         let Some(field) = types.iter().find_map(|t| read_field(t, self.vector.len())) else {
-            return Err(SearchError(format!("{} is not indexed as knnVector", self.path)));
+            return Err(SearchError(format!("{} is not indexed as {TYPE_VECTOR}", self.path)));
         };
         if self.vector.len() as i64 != field.dimensions {
             return Err(SearchError(format!(
@@ -229,7 +230,7 @@ impl Knn {
             None => None,
         };
         let score = |doc: u32| match field.kind {
-            KNN_VECTOR => {
+            TYPE_VECTOR => {
                 let v = vector_at(index.document(doc)?, &self.path, self.vector.len())?;
                 Some(similarity_score(&field.similarity, &self.vector, &v))
             }
@@ -246,8 +247,8 @@ impl Knn {
     }
 }
 
-/// The type name of a `knnVector` field, as its errors name it.
-const KNN_VECTOR: &str = "knnVector";
+/// The type of a `vector` field of a `search` index, as its errors name it.
+const TYPE_VECTOR: &str = "vector";
 /// The type name of an automatic embedding field, as its errors name it.
 const AUTO_EMBED: &str = "autoEmbed";
 
@@ -258,15 +259,11 @@ struct ReadField {
     similarity: String,
 }
 
-/// The field `t` maps, if the operator can score it: a `knnVector` field, or an automatic embedding field. A field
+/// The field `t` maps, if the operator can score it: a `vector` field, or an automatic embedding field. A field
 /// stored without `numDimensions` has the model's, which the embedding of the query gave: `queried`.
 fn read_field(t: &FieldMapping, queried: usize) -> Option<ReadField> {
     match t {
-        FieldMapping::KnnVector { dimensions, similarity } => Some(ReadField {
-            kind: KNN_VECTOR,
-            dimensions: *dimensions,
-            similarity: similarity.clone(),
-        }),
+        FieldMapping::Other(d) => vector_field(d),
         FieldMapping::AutoEmbed(f) if f.form != AutoEmbedForm::SearchAutoEmbedSparse => {
             let quantization = f.quantization.unwrap_or(Quantization::Float);
             Some(ReadField {
@@ -277,6 +274,26 @@ fn read_field(t: &FieldMapping, queried: usize) -> Option<ReadField> {
                     .clone()
                     .unwrap_or_else(|| quantization.default_similarity().to_owned()),
             })
+        }
+        _ => None,
+    }
+}
+
+/// A `vector` field of a `search` index, which the definition keeps as given (011 FR-006): its `numDimensions` and
+/// `similarity`. None for another type, or a `vector` field without a whole number of dimensions and a similarity of
+/// `$vectorSearch`.
+fn vector_field(d: &Document) -> Option<ReadField> {
+    if d.get("type") != Some(&Value::String(TYPE_VECTOR.to_owned())) {
+        return None;
+    }
+    let dimensions = match d.get("numDimensions")? {
+        Value::Int32(n) => i64::from(*n),
+        Value::Int64(n) => *n,
+        _ => return None,
+    };
+    match d.get("similarity")? {
+        Value::String(s) if SIMILARITIES.contains(&s.as_str()) => {
+            Some(ReadField { kind: TYPE_VECTOR, dimensions, similarity: s.clone() })
         }
         _ => None,
     }

@@ -126,10 +126,6 @@ fn each_type_shows_its_defaults() {
                 .with("storedSource", true),
         ),
         (
-            ty("knnVector").with("dimensions", 3).with("similarity", "cosine"),
-            ty("knnVector").with("dimensions", 3).with("similarity", "cosine"),
-        ),
-        (
             ty("string")
                 .with("searchAnalyzer", teseladb_names::ANALYZER_SIMPLE)
                 .with("indexOptions", "docs")
@@ -213,16 +209,19 @@ fn errors_name_the_path_as_the_reference_does() {
         (
             one("t", ty("nope")),
             format!(
-                "{p}mappings.fields.t.type\" must be one of [autoEmbed, autoEmbedVector, autocomplete, boolean, date, document, embeddedDocuments, geo, knnVector, number, objectId, string, token, uuid, vector]"
+                "{p}mappings.fields.t.type\" must be one of [autoEmbed, autoEmbedVector, autocomplete, boolean, date, document, embeddedDocuments, geo, number, objectId, string, token, uuid, vector]"
+            ),
+        ),
+        // The obsolete `knnVector` answers as a type no one knows (DV-014).
+        (
+            one("t", ty("knnVector").with("dimensions", 3).with("similarity", "cosine")),
+            format!(
+                "{p}mappings.fields.t.type\" must be one of [autoEmbed, autoEmbedVector, autocomplete, boolean, date, document, embeddedDocuments, geo, number, objectId, string, token, uuid, vector]"
             ),
         ),
         (
             one("t", ty("string").with("foo", 1)),
             format!("{p}mappings.fields.t\" unrecognized field \"foo\""),
-        ),
-        (
-            one("v", ty("knnVector").with("dimensions", 0).with("similarity", "cosine")),
-            format!("{p}mappings.fields.v.dimensions\" must be within bounds [1..8192]"),
         ),
         (
             Document::new().with("mappings", Document::new().with("fields", 5)),
@@ -261,12 +260,6 @@ fn errors_name_the_path_as_the_reference_does() {
         (
             one("a", ty("autocomplete").with("minGrams", 0)),
             format!("{p}mappings.fields.a.minGrams\" must be positive"),
-        ),
-        (
-            one("v", ty("knnVector").with("dimensions", 3).with("similarity", "x")),
-            format!(
-                "{p}mappings.fields.v.similarity\" must be one of [cosine, dotProduct, euclidean]"
-            ),
         ),
         (
             Document::new()

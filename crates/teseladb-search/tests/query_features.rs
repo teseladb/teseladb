@@ -114,15 +114,6 @@ const SEARCHES: &[(&str, &str)] = &[
         r#"{"phrase": {"query": "motor car", "path": "t", "synonyms": "s", "slop": 2}}"#,
     ),
     (
-        "span-near",
-        r#"{"span": {"near": {"clauses": [{"term": {"query": "quick", "path": "t"}},
-            {"term": {"query": "dogs", "path": "t"}}], "slop": 3, "inOrder": false}}}"#,
-    ),
-    (
-        "span-first",
-        r#"{"span": {"first": {"operator": {"term": {"query": "brown", "path": "t"}}, "endPositionLte": 3}}}"#,
-    ),
-    (
         "embedded",
         r#"{"embeddedDocument": {"path": "items", "operator": {"text": {"query": "zoo", "path": "items.t"}},
             "score": {"embedded": {"aggregate": "maximum"}}}}"#,

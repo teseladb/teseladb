@@ -1,5 +1,5 @@
-//! F011 of the probador (011 FR-002, 026 FR-038): the `vectorSearch` and `knnBeta` operators of `$search` give the
-//! `limit` (`k`) nearest documents of the whole collection, also when the collection is spread over partitions
+//! F011 of the probador (011 FR-002, 026 FR-038): the `vectorSearch` operator of `$search` gives the
+//! `limit` nearest documents of the whole collection, also when the collection is spread over partitions
 //! (D-186) and its index has a segment for each. Each segment kept its own `limit` nearest and the operator joined
 //! them: a collection created with `create` on a node of two cores gave twice its `limit`.
 
@@ -42,7 +42,7 @@ fn corpus(parts: u8) -> Mem {
         &parse(
             r#"{"createSearchIndexes": "c", "indexes": [{"name": "s", "definition":
             {"mappings": {"dynamic": false, "fields": {"text": {"type": "string"},
-            "v": {"type": "knnVector", "dimensions": 2, "similarity": "euclidean"}}}}}]}"#,
+            "v": {"type": "vector", "numDimensions": 2, "similarity": "euclidean"}}}}}]}"#,
         ),
     );
     m
@@ -95,12 +95,56 @@ fn the_vector_search_operator_gives_its_limit_over_two_partitions() {
     }
 }
 
-/// `knnBeta` with its `k`, likewise.
+/// A `limit` of 3 around a vector in the middle of the collection: the 3 nearest of the whole collection, best
+/// first, and not the 3 nearest of each partition.
 #[test]
-fn the_knn_beta_operator_gives_its_k_over_two_partitions() {
+fn the_vector_search_operator_gives_its_limit_of_three_over_two_partitions() {
     let mut m = corpus(2);
-    let spec = r#"{"index": "s", "knnBeta": {"path": "v", "vector": [0.0, 0.0], "k": 3}}"#;
-    assert_eq!(ids(&answer(&mut m, "$search", spec)), [0, 1, 2]);
+    let spec = r#"{"index": "s", "vectorSearch": {"path": "v", "queryVector": [20.1, 0.0], "limit": 3,
+        "numCandidates": 30}}"#;
+    assert_eq!(ids(&answer(&mut m, "$search", spec)), [20, 21, 19]);
+}
+
+/// The error document of `cmd`, which must fail.
+fn refused(m: &mut Mem, cmd: &Document) -> (Value, Value) {
+    let r = m.run(DB, cmd.clone());
+    assert_eq!(field(&r, "ok"), &Value::Double(0.0), "{cmd:?}: {r:?}");
+    (field(&r, "code").clone(), field(&r, "errmsg").clone())
+}
+
+fn search_with(operator: &str, args: &str) -> Document {
+    parse(&format!(
+        r#"{{"aggregate": "c", "pipeline": [{{"$search": {{"index": "s", "{operator}": {args}}}}}],
+            "cursor": {{}}}}"#
+    ))
+}
+
+/// The obsolete `knnBeta` and `span` operators do not exist (011 FR-002, DV-014): `$search` answers them as it
+/// answers an operator no one knows, with the same code and message.
+#[test]
+fn the_obsolete_knn_beta_and_span_operators_answer_as_unknown_operators() {
+    let mut m = corpus(1);
+    let unknown = refused(&mut m, &search_with("nonexistent", r#"{"path": "v"}"#));
+    let knn = r#"{"path": "v", "vector": [0.0, 0.0], "k": 3}"#;
+    assert_eq!(refused(&mut m, &search_with("knnBeta", knn)), unknown);
+    let span = r#"{"term": {"path": "text", "query": "par"}}"#;
+    assert_eq!(refused(&mut m, &search_with("span", span)), unknown);
+}
+
+/// The obsolete `knnVector` field type does not exist (011 FR-006, DV-014): a `search` index with it is refused as
+/// one with a type no one knows.
+#[test]
+fn the_obsolete_knn_vector_field_type_answers_as_an_unknown_type() {
+    let mut m = corpus(1);
+    let index = |kind: &str| {
+        parse(&format!(
+            r#"{{"createSearchIndexes": "c", "indexes": [{{"name": "k", "definition":
+            {{"mappings": {{"dynamic": false, "fields":
+            {{"v": {{"type": "{kind}", "dimensions": 2, "similarity": "euclidean"}}}}}}}}}}]}}"#
+        ))
+    };
+    let unknown = refused(&mut m, &index("nonexistent"));
+    assert_eq!(refused(&mut m, &index("knnVector")), unknown);
 }
 
 /// Inside `compound`, the operator selects the `limit` nearest of the collection: a `must` with it and a `filter` on

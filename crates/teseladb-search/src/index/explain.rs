@@ -48,7 +48,7 @@ impl Explanation {
 pub(crate) enum FreqKind {
     /// A term's occurrences.
     Term,
-    /// A phrase's or span's matches.
+    /// A phrase's matches.
     Phrase,
     /// The occurrences of the terms of a `Synonym` query.
     Synonym,
@@ -215,26 +215,6 @@ impl MemIndex {
         Some(field.explain_weight(&weight, doc, freq, g))
     }
 
-    /// The explanation of `weight` on the field `key` for `doc` matched `freq` times.
-    pub(crate) fn explain_weight(
-        &self,
-        key: &str,
-        weight: &Weight<'_>,
-        doc: u32,
-        freq: f32,
-    ) -> Option<Explanation> {
-        let field = self.fields.get(key)?;
-        Some(field.explain_weight(weight, doc, freq, self.global_of(key)))
-    }
-
-    /// The number of documents with `term` in the field `key` (of the whole index when this
-    /// one is a segment of it).
-    pub(crate) fn doc_freq(&self, key: &str, term: &str) -> u64 {
-        let Some(field) = self.fields.get(key) else { return 0 };
-        let local = field.postings.get(term).map_or(0, |d| d.len());
-        field.df(term, local, self.global_of(key))
-    }
-
     /// The query terms of `text` for the field at `path`, one per position (the terms of a
     /// position that holds several are left out).
     pub(crate) fn single_terms(&self, path: &str, text: &str) -> Vec<String> {
@@ -263,7 +243,7 @@ fn explain_boolean(weight: &Weight<'_>) -> Explanation {
     )
 }
 
-/// The similarity a weight's explanation names: the reference search library's wrapper for a phrase or span.
+/// The similarity a weight's explanation names: the reference search library's wrapper for a phrase.
 fn similarity_name(weight: &Weight<'_>, own: &'static str) -> &'static str {
     match weight.kind {
         FreqKind::Phrase => "SimilarityWrapper",
