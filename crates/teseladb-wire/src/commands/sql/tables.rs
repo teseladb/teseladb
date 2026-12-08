@@ -147,18 +147,15 @@ fn vector_fields<B: Backend + ?Sized>(
     ctx: &mut Ctx<'_, B>,
     collection: u32,
 ) -> Result<(Vec<(String, i32)>, Vec<VectorIndex>), CommandError> {
-    use teseladb_meta::indexes::{SearchIndexKind, SearchIndexStatus};
+    use teseladb_meta::indexes::SearchIndexKind;
     let mut dimensions = Vec::new();
     let mut searches = Vec::new();
     for index in ctx.backend.search_indexes(collection)? {
         if index.kind != SearchIndexKind::VectorSearch {
             continue;
         }
-        // `READY` as `listSearchIndexes` shows it: the node serves the latest definition and its build did not fail.
-        // The catalogue keeps the status a definition was given with, which the build does not change.
-        let served = lock(ctx.shared).search.served_entry(&index);
-        let ready = index.status == SearchIndexStatus::Ready
-            || served.is_some_and(|s| s.version == index.version && s.failure.is_none());
+        // Only an index `READY` here is chosen; a range that cannot query it when the statement runs ranks exactly.
+        let ready = super::super::search_ops::is_ready(ctx.shared, &index);
         if let Ok(definition) = Document::from_stored(index.definition) {
             dimensions.extend(teseladb_sql::schema::index_vector_dimensions(&definition));
             if ready {

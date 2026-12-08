@@ -8,13 +8,17 @@
 //! `k` nearest by the exact distance, the order the coordinator merges the ranges in. With fewer than `k` rows with a
 //! distance it completes them with rows of the range without one that meet the prefilter, read at the same mark in the
 //! order of their keys, as the exact order puts them last (`NULLS LAST`): the plan does not change the result.
+//!
+//! An index the node can no longer query when the fragment runs (dropped after the statement chose it, or not `READY`
+//! on this node) is not searched: the fragment reads its range whole and keeps the `k` nearest by the exact distance,
+//! the same rows (F019).
 
 use teseladb_columns::array::{Array, AsArray};
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_sqlexec::fragment::VectorSearchSpec;
 use teseladb_sqlexec::fragment_expr::physical_of;
 use teseladb_sqlexec::physical_expr::PhysicalExpr;
-use teseladb_sqlexec::vector_search::{VectorIndexReader, ranked, without_distance};
+use teseladb_sqlexec::vector_search::{VectorIndexReader, nearest, ranked, without_distance};
 use teseladb_wire::commands::search_ops;
 
 use super::*;
@@ -136,8 +140,19 @@ impl VectorIndexReader for NodeVectorReader<'_> {
             None => true,
         };
         let mut backend = self.backend();
-        let keys = search_ops::vector_keys(&mut backend, self.shared, &ns, &query, (span, &accept))
-            .map_err(from_command)?;
+        let range = (span, &accept as &dyn Fn(&[u8]) -> bool);
+        let searched =
+            search_ops::vector_keys_if_ready(&mut backend, self.shared, &ns, &query, range)
+                .map_err(from_command)?;
+        // The index the statement chose is gone or not `READY` on this node: the range is ranked by the exact
+        // distance, which gives the same rows (F019).
+        let Some(keys) = searched else {
+            let filler =
+                Filler { schema: &schema, prefilter: prefilter.as_ref(), distance: &distance };
+            let rows = filler.whole(&mut backend, span, &table)?;
+            let found = nearest(&rows, &schema, prefilter.as_ref(), &distance, k)?;
+            return Ok(Box::new(BatchSource::new(schema, found)));
+        };
         VECTOR_SEARCHES.fetch_add(1, Ordering::Relaxed);
         let rows = Self::read_at_mark(&mut backend, &keys, &schema, &table)?;
         let mut found = ranked(&rows, &schema, prefilter.as_ref(), &distance, k)?;
@@ -176,31 +191,62 @@ impl Filler<'_> {
         let mut out = Vec::new();
         let mut left = wanted;
         while left > 0 && from.as_slice() < end {
-            let step =
-                backend.scan(&from, end, FILL_STEP, ReadConcern::Local).map_err(from_command)?;
-            let Some((last, _)) = step.last() else { break };
-            from = last.clone();
-            from.push(0);
-            let mut decoder = BatchDecoder::new(Rc::clone(self.schema), None);
-            for (_, document) in &step {
-                decoder.push_row(document).map_err(|e| SqlError::Execution(e.to_string()))?;
-            }
-            let batch = decoder.finish().map_err(|e| SqlError::Execution(e.to_string()))?;
-            let (database, collection) = table;
-            teseladb_wire::commands::sql::scan::count_mismatches(
-                database,
-                collection,
-                decoder.mismatches(),
-            );
+            let Some((batch, full)) = self.step(backend, &mut from, end, table)? else { break };
             let rows =
                 without_distance(&[batch], self.schema, self.prefilter, self.distance, left)?;
             left -= rows.iter().map(RecordBatch::num_rows).sum::<usize>();
             out.extend(rows);
-            if step.len() < FILL_STEP {
+            if !full {
                 break;
             }
         }
         Ok(out)
+    }
+
+    /// Every document of the keys `span`, read by `backend`: what the exact ranking of a range reads.
+    fn whole(
+        &self,
+        backend: &mut ServerBackend,
+        span: (&[u8], &[u8]),
+        table: &(String, String),
+    ) -> Result<Vec<RecordBatch>> {
+        let (mut from, end) = (span.0.to_vec(), span.1);
+        let mut out = Vec::new();
+        while from.as_slice() < end {
+            let Some((batch, full)) = self.step(backend, &mut from, end, table)? else { break };
+            out.push(batch);
+            if !full {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The next documents from `from` up to `end`, at most [`FILL_STEP`], as one batch, with whether the step was full;
+    /// `from` moves past them. `None` when there are no more.
+    fn step(
+        &self,
+        backend: &mut ServerBackend,
+        from: &mut Vec<u8>,
+        end: &[u8],
+        table: &(String, String),
+    ) -> Result<Option<(RecordBatch, bool)>> {
+        let step = backend.scan(from, end, FILL_STEP, ReadConcern::Local).map_err(from_command)?;
+        let Some((last, _)) = step.last() else { return Ok(None) };
+        *from = last.clone();
+        from.push(0);
+        let mut decoder = BatchDecoder::new(Rc::clone(self.schema), None);
+        for (_, document) in &step {
+            decoder.push_row(document).map_err(|e| SqlError::Execution(e.to_string()))?;
+        }
+        let batch = decoder.finish().map_err(|e| SqlError::Execution(e.to_string()))?;
+        let (database, collection) = table;
+        teseladb_wire::commands::sql::scan::count_mismatches(
+            database,
+            collection,
+            decoder.mismatches(),
+        );
+        Ok(Some((batch, step.len() == FILL_STEP)))
     }
 }
 

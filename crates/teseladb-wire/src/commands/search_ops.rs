@@ -22,7 +22,7 @@ use teseladb_changestream::changes::{Versioned, changes};
 use teseladb_exec::pipeline::search::Scored;
 use teseladb_hlc::Hlc;
 use teseladb_meta::catalog::{CollectionEntry, Namespace};
-use teseladb_meta::indexes::{SearchIndexEntry, SearchIndexKind};
+use teseladb_meta::indexes::{SearchIndexEntry, SearchIndexKind, SearchIndexStatus};
 use teseladb_range::read::ReadConcern;
 use teseladb_search::definition::{AutoEmbedField, Definition, StoredSource, VectorDefinition};
 pub use teseladb_search::embed_source::EmbedTally;
@@ -2204,6 +2204,57 @@ pub fn vector_keys<B: Backend + ?Sized>(
     Ok(found.into_iter().map(|f| f.key).collect())
 }
 
+/// Whether this node can query search index `entry` now: it serves the latest definition and its build did not fail,
+/// as `listSearchIndexes` shows `READY`. The catalogue keeps the status a definition was given with, which the build
+/// does not change. The rule by which a SQL statement chooses a vector index, and by which a range searches it (026
+/// FR-053).
+pub fn is_ready(shared: &Shared, entry: &SearchIndexEntry) -> bool {
+    let served = lock(shared).search.served_entry(entry);
+    entry.status == SearchIndexStatus::Ready
+        || served.is_some_and(|s| s.version == entry.version && s.failure.is_none())
+}
+
+/// The keys [`vector_keys`] gives for a range of a SQL statement, or `None` when this node cannot query the index the
+/// statement chose: dropped since, or not `READY` here (another index of the same name, still building, or a node
+/// that has not built it). The range is then ranked by the exact distance, which gives the same rows (026 FR-053,
+/// F019): a statement never fails because of an index it did not name.
+///
+/// # Errors
+///
+/// What [`vector_keys`] fails with on an index that is still `READY` after the failure.
+pub fn vector_keys_if_ready<B: Backend + ?Sized>(
+    backend: &mut B,
+    shared: &Shared,
+    ns: &Namespace,
+    spec: &Document,
+    range: (KeySpan<'_>, &dyn Fn(&[u8]) -> bool),
+) -> Result<Option<Vec<Vec<u8>>>, CommandError> {
+    let query = VectorQuery::parse(spec).map_err(vector_query_error)?;
+    if !ready_vector_index(backend, shared, ns, &query.index)? {
+        return Ok(None);
+    }
+    match vector_keys(backend, shared, ns, spec, range) {
+        Ok(keys) => Ok(Some(keys)),
+        // Dropped, or another index of its name, between the look above and the search.
+        Err(e) => match ready_vector_index(backend, shared, ns, &query.index)? {
+            true => Err(e),
+            false => Ok(None),
+        },
+    }
+}
+
+/// Whether `ns` has a `vectorSearch` index `name` this node can query now ([`is_ready`]).
+fn ready_vector_index<B: Backend + ?Sized>(
+    backend: &mut B,
+    shared: &Shared,
+    ns: &Namespace,
+    name: &str,
+) -> Result<bool, CommandError> {
+    let Some(coll) = backend.collection(ns)? else { return Ok(false) };
+    let entry = backend.search_indexes(coll.id)?.into_iter().find(|e| e.name == name);
+    Ok(entry.is_some_and(|e| e.kind == SearchIndexKind::VectorSearch && is_ready(shared, &e)))
+}
+
 /// The path a query of `vectorSearch` index `index` of `ns` reads: with `text`, the source of its first `autoEmbed`
 /// field, or its first `vector` field when it has none; without, its first `vector` field (026 FR-054). Empty for a
 /// missing collection or index, or one of type `search`: the query then finds nothing or fails as `$vectorSearch`.
@@ -2493,7 +2544,6 @@ fn detail(host: u64, served: &Served, status: &str, queryable: bool) -> Document
 #[cfg(test)]
 mod tests {
     use super::*;
-    use teseladb_meta::indexes::SearchIndexStatus;
 
     /// [`super::give_back`] with the work that makes the file run at once, as a backend without threads other than
     /// its shard's runs it.
