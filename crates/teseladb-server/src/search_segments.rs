@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use teseladb_io::engine::wait;
-use teseladb_wire::commands::search_ops::{SearchIndexes, SegmentStore};
+use teseladb_wire::commands::search_ops::{MakeFile, SearchIndexes, SegmentStore};
 
 /// Directory of the segment files, under the data directory.
 pub const DIRECTORY: &str = "search";
@@ -60,8 +60,61 @@ fn segment(id: Id) -> File {
 enum Change {
     /// Its file is to hold these bytes.
     Put(Arc<[u8]>),
+    /// Its file is to hold the bytes this makes, off the shards (F012).
+    Made(Arc<Made>),
     /// Its file is to go.
     Remove,
+}
+
+/// The bytes of a file that the store makes ([`SegmentStore::put_made`], F012): once, by the
+/// writer or by the first read that needs them before the writer, never on a shard. Making the
+/// file of a `vectorSearch` index compacts its graphs, seconds for a large index.
+struct Made {
+    make: Mutex<Option<MakeFile>>,
+    bytes: std::sync::OnceLock<Arc<[u8]>>,
+}
+
+impl Made {
+    fn new(make: MakeFile) -> Made {
+        Made { make: Mutex::new(Some(make)), bytes: std::sync::OnceLock::new() }
+    }
+
+    /// The bytes, made now if nobody made them yet; a caller that comes while another makes them
+    /// waits for those.
+    fn bytes(&self) -> Arc<[u8]> {
+        let made = self.bytes.get_or_init(|| {
+            let make = self.make.lock().unwrap_or_else(PoisonError::into_inner).take();
+            make.map_or_else(|| Arc::from(&[][..]), |make| Arc::from(make()))
+        });
+        Arc::clone(made)
+    }
+}
+
+impl std::fmt::Debug for Made {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Made").field("made", &self.bytes.get().map(|b| b.len())).finish()
+    }
+}
+
+/// Two makers are the same change only when they are the same one.
+impl PartialEq for Made {
+    fn eq(&self, other: &Made) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for Made {}
+
+/// The bytes `change` gives a read, made off the shards for a change the store makes: `None` for
+/// a removal.
+fn bytes_of(change: Change) -> Result<Option<Arc<[u8]>>, String> {
+    match change {
+        Change::Put(bytes) => Ok(Some(bytes)),
+        Change::Made(made) => wait::off_shard(move || made.bytes())
+            .map(Some)
+            .map_err(|e| format!("cannot make a search segment: {e}")),
+        Change::Remove => Ok(None),
+    }
 }
 
 /// The changes not on disk yet, in their order: the writer takes them one at a time.
@@ -91,7 +144,7 @@ impl Pending {
             let put: Vec<File> = self
                 .newest
                 .range(graphs)
-                .filter(|(_, (_, c))| matches!(c, Change::Put(_)))
+                .filter(|(_, (_, c))| !matches!(c, Change::Remove))
                 .map(|(f, _)| *f)
                 .collect();
             for graph in put {
@@ -108,12 +161,9 @@ impl Pending {
         self.queue.push_back((self.last, file));
     }
 
-    /// What `get` gives of index `id` from memory: `Some` while a change of it is not on disk.
-    fn newest(&self, id: &File) -> Option<Option<Vec<u8>>> {
-        self.newest.get(id).map(|(_, c)| match c {
-            Change::Put(b) => Some(b.to_vec()),
-            Change::Remove => None,
-        })
+    /// The change of `file` that a read takes from memory: `Some` while one is not on disk.
+    fn newest(&self, file: &File) -> Option<Change> {
+        self.newest.get(file).map(|(_, c)| c.clone())
     }
 
     /// The next change to write, oldest first, past those replaced; `None` (and the writer
@@ -239,13 +289,16 @@ fn write_change(dir: &Path, id: &File, change: &Change) -> Result<(), String> {
 
 /// Writes `change` to the file at `path` in `dir`.
 fn write_file_change(dir: &Path, path: &Path, change: &Change) -> std::io::Result<()> {
+    let write = |bytes: &[u8]| {
+        let tmp = path.with_extension(WRITING_EXT);
+        teseladb_io::files::write_whole(&tmp, bytes)
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .and_then(|()| teseladb_io::files::sync_dir(dir))
+    };
     match change {
-        Change::Put(bytes) => {
-            let tmp = path.with_extension(WRITING_EXT);
-            teseladb_io::files::write_whole(&tmp, bytes)
-                .and_then(|()| std::fs::rename(&tmp, path))
-                .and_then(|()| teseladb_io::files::sync_dir(dir))
-        }
+        Change::Put(bytes) => write(bytes),
+        // The writer runs off the shards: it makes the bytes here.
+        Change::Made(made) => write(&made.bytes()),
         Change::Remove => match std::fs::remove_file(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             r => r.and_then(|()| teseladb_io::files::sync_dir(dir)),
@@ -313,8 +366,9 @@ impl SegmentStore for SegmentDir {
 
     fn get(&self, id: &Id) -> Result<Option<Vec<u8>>, String> {
         let id = &segment(*id);
-        if let Some(newest) = locked(&self.pending).newest(id) {
-            return Ok(newest);
+        let newest = locked(&self.pending).newest(id);
+        if let Some(change) = newest {
+            return bytes_of(change).map(|b| b.map(|b| b.to_vec()));
         }
         let path = file_of(&self.dir, id);
         let shown = path.display().to_string();
@@ -324,6 +378,11 @@ impl SegmentStore for SegmentDir {
             Err(e) => Err(e),
         });
         read.and_then(|r| r).map_err(|e| format!("{shown}: {e}"))
+    }
+
+    fn put_made(&self, id: &Id, make: MakeFile) -> Result<(), String> {
+        self.change(&segment(*id), Change::Made(Arc::new(Made::new(make))));
+        Ok(())
     }
 
     fn remove(&self, id: &Id) -> Result<(), String> {
@@ -345,11 +404,9 @@ impl SegmentStore for SegmentDir {
     ) -> Result<Option<Vec<u8>>, String> {
         let file = File { id: *id, graph: Some(graph) };
         // A change not on disk yet is read from memory, without copying the rest of the file.
-        let newest = locked(&self.pending).newest.get(&file).map(|(_, c)| c.clone());
-        match newest {
-            Some(Change::Put(bytes)) => return range_of(&bytes, offset, len).map(Some),
-            Some(Change::Remove) => return Ok(None),
-            None => {}
+        let newest = locked(&self.pending).newest(&file);
+        if let Some(change) = newest {
+            return bytes_of(change)?.map(|b| range_of(&b, offset, len)).transpose();
         }
         let path = file_of(&self.dir, &file);
         let shown = path.display().to_string();
@@ -414,6 +471,55 @@ mod tests {
 
     fn put(b: &[u8]) -> Change {
         Change::Put(Arc::from(b))
+    }
+
+    /// What a read of `file` takes from the changes in memory: `Some` while one is not on disk.
+    fn read_of(p: &Pending, file: &File) -> Option<Option<Vec<u8>>> {
+        p.newest(file).map(|c| bytes_of(c).expect("bytes").map(|b| b.to_vec()))
+    }
+
+    /// F012: the file of a segment the store makes is made by its writer, off the shards, in the order of the
+    /// changes; a read that comes first makes it, once.
+    #[test]
+    fn a_file_the_store_makes_is_made_once_by_the_writer_or_the_first_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let data = scratch("made");
+        let dir = data.join(DIRECTORY);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SegmentDir::at(dir.clone());
+        let id = [4u8; 12];
+        let made = Arc::new(AtomicUsize::new(0));
+        let maker = |bytes: &'static [u8]| -> MakeFile {
+            let made = Arc::clone(&made);
+            Box::new(move || {
+                made.fetch_add(1, Ordering::Relaxed);
+                bytes.to_vec()
+            })
+        };
+        store.put_made(&id, maker(b"first")).expect("put");
+        let file = file_of(&dir, &segment(id));
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"first",
+            "a thread that is not a shard writes it at once"
+        );
+        assert_eq!(
+            (store.get(&id).unwrap(), made.load(Ordering::Relaxed)),
+            (Some(b"first".to_vec()), 1)
+        );
+        // A read before the writer makes it once; the writer writes those bytes.
+        let mut p = Pending::default();
+        let a = segment(id);
+        p.record(a, Change::Made(Arc::new(Made::new(maker(b"second")))));
+        assert_eq!(read_of(&p, &a), Some(Some(b"second".to_vec())));
+        assert_eq!(read_of(&p, &a), Some(Some(b"second".to_vec())));
+        let (_, _, change) = p.next().expect("the change");
+        write_change(&dir, &a, &change).expect("written");
+        assert_eq!(
+            (std::fs::read(&file).unwrap(), made.load(Ordering::Relaxed)),
+            (b"second".to_vec(), 2)
+        );
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]
@@ -484,12 +590,12 @@ mod tests {
         assert!(!p.record(a, put(b"a2")));
         assert!(!p.record(b, Change::Remove));
         // Reads see the newest change of each index.
-        assert_eq!(p.newest(&a), Some(Some(b"a2".to_vec())));
-        assert_eq!(p.newest(&b), Some(None));
+        assert_eq!(read_of(&p, &a), Some(Some(b"a2".to_vec())));
+        assert_eq!(read_of(&p, &b), Some(None));
         // a1 and b1 were replaced: the writer goes to a2, then to b's removal.
         assert_eq!(p.next(), Some((3, a, put(b"a2"))));
         p.done(3, &a, true);
-        assert_eq!(p.newest(&a), None, "on disk: reads go to the file");
+        assert_eq!(read_of(&p, &a), None, "on disk: reads go to the file");
         // A change that comes while the writer writes another is written after it.
         assert!(!p.record(a, put(b"a3")));
         assert_eq!(p.next(), Some((4, b, Change::Remove)));
@@ -497,7 +603,7 @@ mod tests {
         assert_eq!(p.next(), Some((5, a, put(b"a3"))));
         // A failure leaves it in memory.
         p.done(5, &a, false);
-        assert_eq!((p.failed, p.newest(&a)), (1, Some(Some(b"a3".to_vec()))));
+        assert_eq!((p.failed, read_of(&p, &a)), (1, Some(Some(b"a3".to_vec()))));
         assert_eq!(p.next(), None);
         assert!(!p.writing, "the writer stopped");
         assert!(p.record(b, put(b"b2")), "and the next change starts it again");
@@ -512,7 +618,7 @@ mod tests {
         // While the writer writes it, a newer one comes; the older one ending keeps the newer.
         p.record(a, put(b"new"));
         p.done(n, &a, true);
-        assert_eq!(p.newest(&a), Some(Some(b"new".to_vec())));
+        assert_eq!(read_of(&p, &a), Some(Some(b"new".to_vec())));
     }
 
     /// 026 FR-097: a graph file of an index is written as its segment file and read by ranges; a restart leaves it.
@@ -658,8 +764,8 @@ mod tests {
         p.record(graph(id, 2), put(b"graph"));
         p.record(graph(other, 2), put(b"other"));
         p.record(segment(id), put(b"segment"));
-        assert_eq!(p.newest(&graph(id, 2)), Some(None), "removed with its segment file");
-        assert_eq!(p.newest(&graph(other, 2)), Some(Some(b"other".to_vec())));
+        assert_eq!(read_of(&p, &graph(id, 2)), Some(None), "removed with its segment file");
+        assert_eq!(read_of(&p, &graph(other, 2)), Some(Some(b"other".to_vec())));
         let mut order = Vec::new();
         while let Some((n, file, change)) = p.next() {
             order.push((file, change));

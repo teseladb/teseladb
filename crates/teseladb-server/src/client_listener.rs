@@ -609,6 +609,9 @@ impl ClientListener {
         use crate::diag::Diag;
 
         set_switch_hooks();
+        // The long steps of the search indexes (linking and compacting a graph) give the shard back between their
+        // parts once the engine asks for it (F012). They never run with the lock of the node's sessions held.
+        let _ = teseladb_search::pace::set(teseladb_io::engine::wait::yield_if_asked);
         set_deep_stack();
         set_js_memory_room();
         teseladb_io::engine::stacks::set_stack_size(ENGINE_COMMAND_STACK);

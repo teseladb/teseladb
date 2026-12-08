@@ -509,6 +509,9 @@ impl Hnsw {
 
     /// Algorithm 1: inserts `doc`.
     fn insert(&mut self, doc: u32) {
+        // Linking a whole segment takes seconds for a large one: its core runs its other tasks between two nodes
+        // (F012).
+        crate::pace::point();
         self.insertions += 1;
         if self.flat {
             return;

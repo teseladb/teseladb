@@ -128,6 +128,9 @@ pub struct MemIndex {
     /// Each document as the index holds it, shared with the hits a query took of it: a hit keeps the version it
     /// matched after the index applies a newer one (011 FR-031, F009 and F010 of the probador).
     docs: Vec<Option<Arc<Document>>>,
+    /// The bytes of the documents written as BSON, kept as they come and go: [`MemIndex::memory_bytes`] serialized
+    /// every document of the index each time, which held a core 0.2 s for a large index (F012).
+    doc_bytes: usize,
     by_key: BTreeMap<Vec<u8>, u32>,
     fields: BTreeMap<String, TextField>,
     /// The statistics of the whole index when this one is a segment of it: its scores then use
@@ -220,6 +223,7 @@ impl MemIndex {
             definition,
             keys: Vec::new(),
             docs: Vec::new(),
+            doc_bytes: 0,
             by_key: BTreeMap::new(),
             fields: BTreeMap::new(),
             global: None,
@@ -342,6 +346,7 @@ impl MemIndex {
         self.delete(key);
         let id = u32::try_from(self.keys.len()).unwrap_or(u32::MAX);
         self.keys.push(Some(key.to_vec()));
+        self.doc_bytes += doc.encoded_len();
         self.docs.push(Some(Arc::new(doc.clone())));
         self.by_key.insert(key.to_vec(), id);
         let mut texts: Vec<Collected> = Vec::new();
@@ -585,7 +590,9 @@ impl MemIndex {
         let Some(id) = self.by_key.remove(key) else { return };
         // `by_key` only holds ids of `keys` and `docs`.
         self.keys[id as usize] = None;
-        self.docs[id as usize] = None;
+        if let Some(gone) = self.docs[id as usize].take() {
+            self.doc_bytes = self.doc_bytes.saturating_sub(gone.encoded_len());
+        }
         for field in self.fields.values_mut() {
             field.lengths.remove(&id);
             field.tokens.remove(&id);
@@ -779,8 +786,7 @@ impl MemIndex {
     /// An estimate of the bytes the index takes: its documents (as BSON), per field each term
     /// and its positions, and the embedded vectors.
     pub(crate) fn memory_bytes(&self) -> u64 {
-        let docs: usize =
-            self.docs.iter().flatten().map(|d| d.to_bytes().map_or(0, |b| b.len())).sum();
+        let docs = self.doc_bytes;
         let postings: usize = self
             .fields
             .iter()

@@ -27,6 +27,9 @@ const WITH_PASSWORD: [&str; 2] = ["createUser", "updateUser"];
 /// The answer of a node without an authorization lease: drivers take the code as a node that is
 /// recovering and send the command to another (D-073).
 pub const LEASE_LOST: &str = "node is recovering: its copy of the users and roles may be behind and it authorizes nothing until it catches up";
+/// The same answer of a node that does not authorize (`--insecure`), whose lease covers its copy of
+/// the catalog (007 FR-001): there are no users or roles to be behind on.
+pub const CATALOG_BEHIND: &str = "node is recovering: its copy of the catalog may be behind and it runs no command until it catches up";
 /// The field the reference server hides.
 const PASSWORD_FIELD: &str = "pwd";
 
@@ -143,7 +146,8 @@ fn resolve<B: Backend + ?Sized>(
     let give_up = backend.now_ms().saturating_add(teseladb_auth::fence::AUTH_LEASE_MS);
     while !backend.authorization_lease() {
         if backend.now_ms() >= give_up || !backend.pause() {
-            return Err(CommandError::new(NOT_PRIMARY_OR_SECONDARY, LEASE_LOST));
+            let behind = if conn.auth.required { LEASE_LOST } else { CATALOG_BEHIND };
+            return Err(CommandError::new(NOT_PRIMARY_OR_SECONDARY, behind));
         }
     }
     if !conn.auth.required {

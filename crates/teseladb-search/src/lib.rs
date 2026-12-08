@@ -32,6 +32,7 @@ pub mod definition;
 pub mod embed_source;
 pub mod index;
 pub mod indexer;
+pub mod pace;
 pub mod query;
 pub mod segment;
 pub mod text_index;

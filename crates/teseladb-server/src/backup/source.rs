@@ -42,7 +42,7 @@ use teseladb_types::{GroupId, Nanos, NodeId};
 use super::{BACKUP_END, BACKUP_START};
 use crate::coresm::CoreSm;
 use crate::data_wire::{RemoteReply, RemoteReq};
-use crate::transfer::{EXPORT_IDLE, SegmentExchange};
+use crate::transfer::{EXPORT_IDLE, Reading, SegmentExchange, StoredRead, read_off_shard};
 
 /// The last bytes of a segment file in a backup, which tell it from an SST file.
 pub const SEGMENT_TRAILER: [u8; 8] = *b"TSBKSEG1";
@@ -136,6 +136,21 @@ struct Export {
     /// The segment files of the search indexes over the interval, as the backup carries them,
     /// after the SST files.
     segments: Vec<Vec<u8>>,
+    /// Those segment files while they are made off the shard (F012: making them can take
+    /// seconds): they go to `segments` once made, and the export is not ready before.
+    making: Option<Reading>,
+}
+
+impl Export {
+    /// Whether the segment files are made, moving them to `segments` when they just were.
+    fn segments_made(&mut self) -> bool {
+        let Some(making) = &self.making else { return true };
+        let made = making.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let Some(files) = made else { return false };
+        self.segments = files.iter().map(|f| backup_segment(f)).collect();
+        self.making = None;
+        true
+    }
 }
 
 enum Restore {
@@ -193,6 +208,9 @@ pub struct Backups {
     replies: Vec<(u64, Answer)>,
     /// The node's search indexes; without them a backup carries no segment files.
     segments: Option<Arc<dyn SegmentExchange>>,
+    /// How the making of segment files leaves the shard: [`read_off_shard`]; a test holds it back
+    /// to see what runs on the core.
+    off_shard: fn(StoredRead) -> Reading,
 }
 
 fn not_ready() -> Answer {
@@ -229,6 +247,7 @@ impl Backups {
             inflight: VecDeque::new(),
             replies: Vec::new(),
             segments: None,
+            off_shard: read_off_shard,
         }
     }
 
@@ -322,11 +341,15 @@ impl Backups {
                 touched: now,
                 tails: Vec::new(),
                 segments: Vec::new(),
+                making: None,
             };
             self.exports.insert(key, export);
             return Some(not_ready());
         };
         export.touched = now;
+        if matches!(export.state, ExportState::Ready(_)) && !export.segments_made() {
+            return Some(not_ready());
+        }
         match &export.state {
             ExportState::Failed(e) => {
                 let e = e.clone();
@@ -500,12 +523,13 @@ impl Backups {
             all.into_iter().map(|(f, _)| (self.file_id(), f)).collect();
         let e = self.exports.get_mut(&key).expect("found above");
         // The segment files of the search indexes over the interval as they are now, at or past
-        // the backup's mark: a restore serves each from the mark it covers (011 FR-012).
-        let shipped = self
+        // the backup's mark: a restore serves each from the mark it covers (011 FR-012). They are
+        // made off the shard (F012), those of the indexes in memory and those in the node's files.
+        let interval = vec![e.interval.clone()];
+        e.making = self
             .segments
             .as_ref()
-            .map_or_else(Vec::new, |s| s.ship(std::slice::from_ref(&e.interval)));
-        e.segments = shipped.iter().map(|f| backup_segment(f)).collect();
+            .map(|s| (self.off_shard)(Arc::clone(s).ship_off_shard(interval)));
         for (fid, f) in &ids {
             let op = IoOp::Open { file: *fid, path: f.path.clone() };
             self.ops.push_back((op, Tag::Open(key, e.serial)));
@@ -875,6 +899,34 @@ mod tests {
         assert_eq!(sizes.len(), 1);
     }
 
+    /// F012: the segment files of a backup are made off the shard, as those of a range snapshot;
+    /// the export answers "not ready" until they are made.
+    #[test]
+    fn the_segment_files_of_a_backup_are_made_off_the_shard() {
+        use crate::transfer::held::{hold, run_held};
+        let (mut core, mut host, _lsm, _disk) = world();
+        let segs = Arc::new(Segs { gives: vec![b"vectors".to_vec()], ..Segs::default() });
+        let mut b = Backups::new("b".into(), 1).with_segments(segs.clone());
+        b.off_shard = hold;
+        let key = (DATA_RANGE, AT);
+        b.exports.insert(key, export(exporting(9)));
+        assert!(b.on_exported(9, Vec::new()).is_ok());
+        assert!(segs.asked.lock().unwrap().is_empty(), "no segment file made on the core");
+        let mut fetch = || b.fetch(&mut core, &mut host, 1, key, (0, 0), interval(), NOW);
+        assert_eq!(fetch(), Some(not_ready()), "not made yet");
+        run_held();
+        let shipped = backup_segment(b"vectors");
+        let sizes = vec![shipped.len() as u64];
+        let piece = Some(Ok(RemoteReply::Piece { ready: true, sizes, data: shipped }));
+        assert_eq!(fetch(), piece);
+        assert_eq!(*segs.asked.lock().unwrap(), vec![vec![(vec![1], vec![3])]]);
+    }
+
+    /// The interval of the backups of these tests, without derived writes.
+    fn interval() -> (Interval, Vec<(u64, Interval)>) {
+        ((vec![1], vec![3]), Vec::new())
+    }
+
     #[test]
     fn an_export_carries_the_derived_writes_of_each_index_after_the_intervals_files() {
         let (mut core, mut host, lsm, _disk) = world();
@@ -1156,6 +1208,7 @@ mod tests {
             touched: Nanos::ZERO,
             tails: Vec::new(),
             segments: Vec::new(),
+            making: None,
         }
     }
 
