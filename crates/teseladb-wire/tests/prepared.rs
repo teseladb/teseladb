@@ -55,6 +55,25 @@ fn two() -> Vec<Version> {
     ])
 }
 
+/// Only an index build's backfill goes to its range again as it is when a send's outcome is unknown; the metrics
+/// name each way a write was evaluated.
+#[test]
+fn only_a_backfill_is_sent_again_alike() {
+    let labels: Vec<&str> = EvaluatedBy::ALL.iter().map(|w| w.label()).collect();
+    assert_eq!(labels, ["prepared", "again", "core"]);
+    let b = insert(vec![Document::new().with("_id", 1)], Rules::default());
+    assert!(!b.sends_again_alike());
+    assert!(!Bound::encoded_sends_again_alike(&b.encode().unwrap()));
+    assert!(!Bound::encoded_sends_again_alike(b"not a write"));
+    assert!(!Sent::new(b.encode().unwrap(), None).purges());
+    let backfill =
+        Bound { mutation: DocMutation::Backfill { rules: Rules::default() }, keys: b.keys };
+    assert!(backfill.sends_again_alike());
+    assert!(Bound::encoded_sends_again_alike(&backfill.encode().unwrap()));
+    let again = b.mutation.encode_with_attempt(3).unwrap();
+    assert_ne!(again, b.mutation.encode().unwrap(), "the attempt is in the encoding");
+}
+
 #[test]
 fn a_prepared_evaluation_is_what_the_range_computes_and_spares_it_the_mutation() {
     let b = update(Document::new().with("$inc", Document::new().with("n", 1)), Rules::default());
