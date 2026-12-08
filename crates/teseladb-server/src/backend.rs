@@ -2921,6 +2921,10 @@ impl Backend for ServerBackend {
         Ok(crate::embed_models::check_part(self.h.data_dir.as_deref(), self.h.node.0, sha, total))
     }
 
+    fn release_index_reads(&mut self) {
+        self.release_pins();
+    }
+
     fn index_write(&mut self, cmd: IndexCommand) -> Result<(), CommandError> {
         // The change waits until no operation that read the indexes before it runs: this one
         // writes nothing more with what it read (an index build names its own indexes).

@@ -1102,6 +1102,10 @@ impl Backend for Mem {
         self.open_index_reads = 0;
     }
 
+    fn release_index_reads(&mut self) {
+        self.open_index_reads = 0;
+    }
+
     fn fence(&mut self, start: &[u8], end: &[u8], on: bool) -> Result<Hlc, CommandError> {
         let span = (start.to_vec(), end.to_vec());
         self.fences.retain(|f| *f != span);
@@ -1894,6 +1898,8 @@ impl Backend for Mem {
             hook(self, &cmd);
             self.before_index_write = Some(hook);
         }
+        // A node's change of the indexes lets go of those its operation read (009 FR-006).
+        self.open_index_reads = 0;
         self.index_log.push(cmd.clone());
         let changes = teseladb_meta::ddl_log::index_changes(&self.catalog, &self.indexes, &cmd);
         let live: Vec<u32> = self.catalog.collections.values().map(|c| c.id).collect();

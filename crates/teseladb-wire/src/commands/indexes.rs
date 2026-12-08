@@ -663,8 +663,10 @@ fn ready<B: Backend + ?Sized>(
 }
 
 /// A pause of a command that waits for another request's index DDL; `MaxTimeMSExpired` once
-/// its time is over.
+/// its time is over. The command holds none of the indexes it read while it waits: the other
+/// request's next change of the indexes waits for those, and its build would never end (F020).
 fn pause_or_expire<B: Backend + ?Sized>(backend: &mut B) -> Result<(), CommandError> {
+    backend.release_index_reads();
     match backend.pause() {
         true => Ok(()),
         false => Err(CommandError::new(MAX_TIME_MS_EXPIRED, crate::ops::TIME_LIMIT_MESSAGE)),

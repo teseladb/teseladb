@@ -507,6 +507,11 @@ pub trait Backend {
     fn pause(&mut self) -> bool {
         self.txn_pause()
     }
+    /// Lets go of the indexes the running operation read ([`Backend::indexes`]), which a node pins until the
+    /// operation ends or changes them (009 FR-006): a command that waits for another request's index build holds
+    /// none while it waits, or that build's next change of the indexes waits for it and neither ends (F020). The
+    /// command reads the indexes again before it writes with them. Nothing by default.
+    fn release_index_reads(&mut self) {}
     /// Runs `work`, long work on data it owns (a search index's segments written as their file, 026 FR-028), where
     /// it does not hold the shard's core, and returns once it ended: a node hands it to its threads that are not
     /// shards while the shard runs its other work. Here it runs at once.

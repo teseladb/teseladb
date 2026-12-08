@@ -75,9 +75,19 @@ fn other_creates_first(m: &mut Mem, change: impl Fn(IndexCommand) -> IndexComman
     }));
 }
 
-/// The other request's build ends at the next pause: ready, or failed (`false`), its index gone.
+/// Whether another request's change of the indexes can reach Group 0 now: a node's change waits until no running
+/// operation holds indexes it read (009 FR-006), so a command that waits with its reads held keeps it out for good.
+fn others_may_change_indexes(m: &Mem) -> bool {
+    m.open_index_reads == 0
+}
+
+/// The other request's build ends at the first pause where it may change the indexes: ready, or failed (`false`),
+/// its index gone.
 fn other_ends_at_pause(m: &mut Mem, ready: bool) {
     m.on_pause = Some(Box::new(move |m| {
+        if !others_may_change_indexes(m) {
+            return;
+        }
         let building = m
             .indexes
             .indexes
@@ -117,7 +127,7 @@ fn a_create_that_finds_the_same_index_building_answers_once_it_is_ready() {
         if m.indexes.indexes[&id].state == IndexState::Building {
             seen_building += 1;
         }
-        if seen_building == 2 {
+        if seen_building >= 2 && others_may_change_indexes(m) {
             let ready = IndexCommand::SetState { id, state: IndexState::Ready };
             m.indexes.apply(&ready, |_| true).expect("ready");
         }

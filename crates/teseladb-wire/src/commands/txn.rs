@@ -2206,6 +2206,10 @@ impl Backend for TxnBackend<'_> {
         self.inner.txn_pause()
     }
 
+    fn release_index_reads(&mut self) {
+        self.inner.release_index_reads();
+    }
+
     fn txn_wait_clock(&mut self, until_ms: u64) -> bool {
         self.inner.txn_wait_clock(until_ms)
     }

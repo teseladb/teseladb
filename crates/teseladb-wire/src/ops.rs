@@ -1124,6 +1124,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.check().is_ok() && self.inner.txn_pause()
     }
 
+    fn release_index_reads(&mut self) {
+        self.inner.release_index_reads();
+    }
+
     fn interrupted(&self) -> Result<(), CommandError> {
         self.check()?;
         // The node hears it too: there the shard gets its other tasks (005 FR-035).
