@@ -603,6 +603,12 @@ impl Indexer {
         self.segments.iter().find_map(|s| s.index.document_of(key))
     }
 
+    /// The document of `key` as the index has it now, shared: a hit keeps the version the query matched while the
+    /// index applies newer ones, until a stage reads it (FR-031).
+    pub fn held_document_of(&self, key: &[u8]) -> Option<std::sync::Arc<Document>> {
+        self.segments.iter().find_map(|s| s.index.held_document_of(key))
+    }
+
     /// [`Indexer::search`] without the documents, which [`Indexer::document_of`] reads when a
     /// stage asks for them (FR-031). With `limit`, and a `spec` whose first documents are its
     /// best ([`search::top_applies`]), only the first `limit`: each segment gives its best

@@ -230,7 +230,7 @@ impl MemIndex {
             let raw = RawDoc::from_bytes(bytes)
                 .map_err(|_| DumpError::Corrupt("segment: stored document"))?;
             index.keys.push(Some(entry.key.clone()));
-            index.docs.push(Some(Document::from(raw)));
+            index.docs.push(Some(std::sync::Arc::new(Document::from(raw))));
             index.by_key.insert(entry.key.clone(), id as u32);
         }
         for (path, field) in &data.fields {

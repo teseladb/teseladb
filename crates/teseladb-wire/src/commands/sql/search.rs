@@ -105,7 +105,7 @@ impl<B: Backend> SqlSearch<B> {
         let mut ranked =
             search_ops::ranked(&mut self.backend, &self.shared, ns, stage, Some(limit))?;
         let n = ranked.metas.len().min(limit);
-        let docs = search_ops::documents(&mut self.backend, &self.shared, &mut ranked, 0, n)?;
+        let docs = search_ops::documents(&mut ranked, 0, n);
         let metas = ranked.metas.into_iter().take(n);
         Ok(docs.into_iter().zip(metas).map(|(doc, meta)| Scored { doc, meta }).collect())
     }

@@ -581,14 +581,13 @@ impl<B: Backend + ?Sized> Env for WireEnv<'_, B> {
         spec: &Document,
     ) -> Result<Vec<teseladb_exec::pipeline::search::Scored>, MqlError> {
         let Some((shared, ns)) = &self.node else { return Ok(Vec::new()) };
-        let mut backend = self.backend.borrow_mut();
         let Some(mut r) = self.planned(stage, spec, None) else {
+            let mut backend = self.backend.borrow_mut();
             return super::search_ops::source(&mut **backend, shared, ns, stage, spec)
                 .map_err(to_mql);
         };
         let n = r.metas.len();
-        let docs = super::search_ops::documents(&mut **backend, shared, &mut r, 0, n);
-        let docs = docs.map_err(to_mql)?;
+        let docs = super::search_ops::documents(&mut r, 0, n);
         let found = docs.into_iter().zip(r.metas);
         Ok(found.map(|(doc, meta)| teseladb_exec::pipeline::search::Scored { doc, meta }).collect())
     }
@@ -683,11 +682,8 @@ impl<B: Backend + ?Sized> Env for WireEnv<'_, B> {
         };
         let metas = std::mem::take(&mut ranked.metas);
         // The documents are read when a stage asks for them, from the index as the query saw it.
-        let load = move |from: usize, to: usize| {
-            let mut backend = self.backend.borrow_mut();
-            super::search_ops::documents(&mut **backend, shared, &mut ranked, from, to)
-                .map_err(to_mql)
-        };
+        let load =
+            move |from: usize, to: usize| Ok(super::search_ops::documents(&mut ranked, from, to));
         Ok(teseladb_exec::pipeline::search::Lazy::new(metas, Box::new(load)))
     }
 

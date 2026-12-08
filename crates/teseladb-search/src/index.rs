@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use teseladb_bson::{Document, Value};
 
@@ -124,7 +125,9 @@ fn analyzer_of<'a>(
 pub struct MemIndex {
     definition: Definition,
     keys: Vec<Option<Vec<u8>>>,
-    docs: Vec<Option<Document>>,
+    /// Each document as the index holds it, shared with the hits a query took of it: a hit keeps the version it
+    /// matched after the index applies a newer one (011 FR-031, F009 and F010 of the probador).
+    docs: Vec<Option<Arc<Document>>>,
     by_key: BTreeMap<Vec<u8>, u32>,
     fields: BTreeMap<String, TextField>,
     /// The statistics of the whole index when this one is a segment of it: its scores then use
@@ -332,7 +335,7 @@ impl MemIndex {
         self.delete(key);
         let id = u32::try_from(self.keys.len()).unwrap_or(u32::MAX);
         self.keys.push(Some(key.to_vec()));
-        self.docs.push(Some(doc.clone()));
+        self.docs.push(Some(Arc::new(doc.clone())));
         self.by_key.insert(key.to_vec(), id);
         let mut texts: Vec<Collected> = Vec::new();
         let mapping = self.definition.mappings.clone();
@@ -847,7 +850,7 @@ impl MemIndex {
 
     /// The document of number `id`.
     pub fn document(&self, id: u32) -> Option<&Document> {
-        self.docs.get(id as usize)?.as_ref()
+        self.docs.get(id as usize)?.as_deref()
     }
 
     /// The keys and documents indexed, in key order.
@@ -884,6 +887,12 @@ impl MemIndex {
     /// The document of `key`.
     pub fn document_of(&self, key: &[u8]) -> Option<&Document> {
         self.document(*self.by_key.get(key)?)
+    }
+
+    /// The document of `key` as the index holds it now, shared: it stays that version whatever the index applies
+    /// after (011 FR-031).
+    pub fn held_document_of(&self, key: &[u8]) -> Option<Arc<Document>> {
+        self.docs.get(*self.by_key.get(key)? as usize)?.clone()
     }
 
     /// The scored documents, best first (equal scores by key).

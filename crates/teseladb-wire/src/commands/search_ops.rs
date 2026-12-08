@@ -14,6 +14,7 @@
 //! server's message with code 8.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use teseladb_bson::{Document, RawDoc, Value};
@@ -23,7 +24,7 @@ use teseladb_hlc::Hlc;
 use teseladb_meta::catalog::{CollectionEntry, Namespace};
 use teseladb_meta::indexes::{SearchIndexEntry, SearchIndexKind};
 use teseladb_range::read::ReadConcern;
-use teseladb_search::definition::{AutoEmbedField, Definition, VectorDefinition};
+use teseladb_search::definition::{AutoEmbedField, Definition, StoredSource, VectorDefinition};
 pub use teseladb_search::embed_source::EmbedTally;
 use teseladb_search::embed_source::{EmbedJob, EmbedSource, Progress};
 use teseladb_search::index::MemIndex;
@@ -1676,7 +1677,7 @@ pub fn source<B: Backend + ?Sized>(
 ) -> Result<Vec<Scored>, CommandError> {
     let mut r = ranked(backend, shared, ns, (stage, spec), None)?;
     let n = r.metas.len();
-    let docs = documents(backend, shared, &mut r, 0, n)?;
+    let docs = documents(&mut r, 0, n);
     Ok(docs.into_iter().zip(r.metas).map(|(doc, meta)| Scored { doc, meta }).collect())
 }
 
@@ -1692,21 +1693,18 @@ pub struct Ranked {
 enum Reads {
     /// Read already.
     Read(Vec<Option<Document>>),
-    /// The documents of `keys` in index `entry` of `coll`.
+    /// Held from the index, read when a stage asks for them.
     Index(Box<IndexReads>),
 }
 
-/// What reads the documents of a `$search` from its index.
+/// The documents of the results of a `$search`, as the index held them when it matched them (011 FR-031): shared
+/// with the index, so that nothing is copied until a stage reads them, and the version each result matched whatever
+/// the index applies in between. Reading them again from the index later gave a document deleted since as `{}` and
+/// a document changed since in its new version, which the query did not match (F009 and F010 of the probador).
 struct IndexReads {
-    keys: Vec<Vec<u8>>,
-    ns: Namespace,
-    coll: CollectionEntry,
-    entry: SearchIndexEntry,
-    synonyms: Vec<(String, Vec<Document>)>,
-    /// The query runs on a view: the documents are the index's.
-    on_view: bool,
-    /// `returnStoredSource: true`.
-    stored_source: bool,
+    docs: Vec<Option<Arc<Document>>>,
+    /// The index's `storedSource`, with `returnStoredSource: true`.
+    projection: Option<StoredSource>,
 }
 
 impl Ranked {
@@ -1734,38 +1732,29 @@ pub fn ranked<B: Backend + ?Sized>(
     out
 }
 
-/// The documents of results `from..to` of `r`, each read once: from the index, as the
-/// collection was when the index read it, or as the index keeps it on a view; projected by the
-/// index's `storedSource` with `returnStoredSource: true`.
-pub fn documents<B: Backend + ?Sized>(
-    backend: &mut B,
-    shared: &Shared,
-    r: &mut Ranked,
-    from: usize,
-    to: usize,
-) -> Result<Vec<Document>, CommandError> {
-    let reads = match &mut r.reads {
+/// The documents of results `from..to` of `r`, each read once, as the index held them when it matched them: as the
+/// collection was when the index read it, or as the index keeps it on a view; projected by the index's
+/// `storedSource` with `returnStoredSource: true`.
+#[must_use]
+pub fn documents(r: &mut Ranked, from: usize, to: usize) -> Vec<Document> {
+    match &mut r.reads {
         Reads::Read(docs) => {
-            return Ok(docs[from..to].iter_mut().map(|d| d.take().unwrap_or_default()).collect());
+            docs[from..to].iter_mut().map(|d| d.take().unwrap_or_default()).collect()
         }
-        Reads::Index(reads) => reads,
-    };
-    let IndexReads { keys, ns, coll, entry, synonyms, on_view, stored_source } = &**reads;
-    let keys = &keys[from..to];
-    let read = with_index(backend, shared, ns, coll, entry, synonyms, |ix, stored| {
-        let Segments::Search(ix) = ix else { return Vec::new() };
-        keys.iter()
-            .map(|k| {
-                let kept = (!*on_view).then(|| stored.get(k)).flatten();
-                let doc = kept.or_else(|| ix.document_of(k)).cloned().unwrap_or_default();
-                match stored_source {
-                    true => ix.definition().stored_source.project(&doc),
-                    false => doc,
-                }
-            })
-            .collect()
-    })?;
-    Ok(read)
+        Reads::Index(reads) => {
+            let IndexReads { docs, projection } = &mut **reads;
+            docs[from..to]
+                .iter_mut()
+                .map(|d| {
+                    let doc = d.take().map(Arc::unwrap_or_clone).unwrap_or_default();
+                    match projection {
+                        Some(p) => p.project(&doc),
+                        None => doc,
+                    }
+                })
+                .collect()
+        }
+    }
 }
 
 /// What [`ranked`] answers.
@@ -1805,38 +1794,32 @@ fn answer<B: Backend + ?Sized>(
     let embedded = embedded_spec(backend, shared, &entry, spec)?;
     let spec = embedded.as_ref().unwrap_or(spec);
     let synonyms = synonym_documents(backend, ns, &entry)?;
-    let found =
-        with_index(backend, shared, ns, &coll, &entry, &synonyms, |ix, _| match (ix, meta_only) {
+    let on_view = view.is_some();
+    let stored_source = matches!(spec.get("returnStoredSource"), Some(Value::Boolean(true)));
+    let found = with_index(backend, shared, ns, &coll, &entry, &synonyms, |ix, stored| {
+        match (ix, meta_only) {
             (Segments::Search(ix), true) => ix.meta(spec).map(|d| Ranked::read(vec![plain(d)])),
-            (Segments::Search(ix), false) => ix
-                .rank(spec, limit)
-                .map(|mut found| {
-                    // The text of a passage is read from the document (026 FR-041), which
-                    // `rank` leaves out.
-                    for f in found.iter_mut().filter(|f| f.passage.is_some()) {
-                        f.doc = ix.document_of(&f.key).cloned().unwrap_or_default();
-                    }
-                    let keys = found.iter().map(|f| f.key.clone()).collect();
-                    let metas = scored(found, SEARCH_SCORE).into_iter().map(|s| s.meta).collect();
-                    (metas, keys)
-                })
-                .map(|(metas, keys)| Ranked {
-                    metas,
-                    reads: Reads::Index(Box::new(IndexReads {
-                        keys,
-                        ns: ns.clone(),
-                        coll: coll.clone(),
-                        entry: entry.clone(),
-                        synonyms: synonyms.clone(),
-                        on_view: view.is_some(),
-                        stored_source: matches!(
-                            spec.get("returnStoredSource"),
-                            Some(Value::Boolean(true))
-                        ),
-                    })),
-                }),
+            (Segments::Search(ix), false) => ix.rank(spec, limit).map(|mut found| {
+                // The text of a passage is read from the document (026 FR-041), which
+                // `rank` leaves out.
+                for f in found.iter_mut().filter(|f| f.passage.is_some()) {
+                    f.doc = ix.document_of(&f.key).cloned().unwrap_or_default();
+                }
+                // Each result's document is held as the index has it now, the version the query matched.
+                let docs = found
+                    .iter()
+                    .map(|f| match (!on_view).then(|| stored.get(&f.key)).flatten() {
+                        Some(kept) => Some(Arc::new(kept.clone())),
+                        None => ix.held_document_of(&f.key),
+                    })
+                    .collect();
+                let projection = stored_source.then(|| ix.definition().stored_source.clone());
+                let metas = scored(found, SEARCH_SCORE).into_iter().map(|s| s.meta).collect();
+                Ranked { metas, reads: Reads::Index(Box::new(IndexReads { docs, projection })) }
+            }),
             (Segments::Vector(_), _) => Err(vector_search::not_search(&name)),
-        })?;
+        }
+    })?;
     found.map_err(|e| query_error(e.0))
 }
 
