@@ -2233,6 +2233,7 @@ fn detail(host: u64, served: &Served, status: &str, queryable: bool) -> Document
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_meta::indexes::SearchIndexStatus;

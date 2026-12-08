@@ -420,6 +420,7 @@ pub fn next_free(buckets: &[Stored]) -> u32 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

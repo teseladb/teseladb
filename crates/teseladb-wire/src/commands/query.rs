@@ -2992,6 +2992,7 @@ fn planned<B: Backend + ?Sized>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::super::explain::simple_projection;
     use teseladb_bson::extjson;

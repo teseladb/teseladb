@@ -934,6 +934,7 @@ pub fn stage<B: Backend + ?Sized>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

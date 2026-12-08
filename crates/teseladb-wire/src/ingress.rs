@@ -302,6 +302,7 @@ fn bypass(v: &Value) -> Result<Vec<String>, CommandError> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 
