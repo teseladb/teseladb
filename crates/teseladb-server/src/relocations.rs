@@ -570,6 +570,7 @@ impl Relocations {
         self.send_read(core, host, replicas);
         self.retire(core, replicas);
         self.lead(core, replicas, now);
+        replicas.set_arriving(self.inbound.keys().copied());
     }
 
     /// A replica that applied `Relocate` to another core and goes on applying exports the range
@@ -1007,7 +1008,11 @@ impl Relocations {
         msg: RelocateMsg,
     ) {
         match msg {
-            RelocateMsg::Handover(h) => self.handover(core, lsm, h),
+            RelocateMsg::Handover(h) => {
+                self.handover(core, lsm, h);
+                // Its copy waits for its import, whatever the node's table of cores says.
+                replicas.set_arriving(self.inbound.keys().copied());
+            }
             RelocateMsg::Imported { group } => match self.out.remove(&group) {
                 // Born here for that core: nothing of it runs here, and what this core holds of
                 // it goes once Group 0 has it there.
@@ -2452,6 +2457,80 @@ mod tests {
         assert!(!n.cores[0].holds(UPPER), "dropped on core 0");
         assert!(n.cores[1].holds(UPPER));
         assert_eq!(n.handed, [1, 0]);
+    }
+
+    /// 026 drivers' battery (rust, r2, tdb3, 7-12-2026, range 163): the leader on another node
+    /// completed the half's move in Group 0 while core 1 of this node still wrote its files. Core
+    /// 0 found the keys of its cut in its LSM, no core of the node holding the half, and took it
+    /// back and started it; core 1 imported it at once, core 0 handed its copy over a second time,
+    /// and the copy that started on core 1 stopped («its snapshot could not be saved»). The half
+    /// is handed over once, never starts on core 0, and starts on core 1.
+    #[test]
+    fn a_half_whose_move_ends_in_group_0_before_its_target_core_took_it_is_handed_over_once() {
+        let mut n = cut_for_core_one();
+        let arriving = |n: &Node| n.cores[1].rel.inbound.contains_key(&HALF);
+        for _ in 0..3_000 {
+            if arriving(&n) {
+                break;
+            }
+            n.lead_turn();
+        }
+        assert!(arriving(&n), "core 1 takes the files");
+        // The move ends in Group 0: the descriptor names core 1, no intent is left.
+        n.set_ranges(&Ranges { descs: cut_descs(1), ..Ranges::default() });
+        let led = |n: &Node| {
+            let c1 = &n.cores[1];
+            c1.r.is_open(HALF) && c1.core.status(HALF).is_some_and(|s| s.role == Role::Leader)
+        };
+        for _ in 0..3_000 {
+            assert!(n.cores[0].core.store().group(HALF).is_none(), "it never starts on core 0");
+            assert!(n.cores[1].core.take_stops().is_empty(), "no range stops on core 1");
+            if led(&n) && !n.hosting.holds(HALF, 0) {
+                break;
+            }
+            n.lead_turn();
+        }
+        assert!(led(&n), "core 1 leads the half");
+        assert_eq!(n.handed, [1, 0], "its files were handed over once");
+        assert!(n.cores[1].holds(UPPER), "with its data");
+        for _ in 0..50 {
+            n.lead_turn();
+        }
+        assert!(!n.cores[0].holds(UPPER), "dropped on core 0");
+        assert!(n.cores[1].holds(UPPER));
+    }
+
+    /// The other half of range 163's stop on tdb3: core 1 opened its copy at 20.715 while its
+    /// import was not durable yet («imported» at 22.259), no other core of the node listing the
+    /// range, and the copy stopped at once («its snapshot could not be saved»). The target core
+    /// opens nothing of a range whose hand-over it is still taking, whatever the node's table of
+    /// cores says.
+    #[test]
+    fn the_target_core_opens_no_copy_of_a_range_whose_import_is_not_durable() {
+        let mut n = Node::new();
+        n.set(&BTreeMap::from([(G, (1, 7))]));
+        let importing =
+            |n: &Node| matches!(n.cores[1].rel.inbound.get(&G), Some(In::Importing { .. }));
+        for _ in 0..3_000 {
+            if importing(&n) {
+                break;
+            }
+            n.cores[1].slow_log = n.cores[1].rel.inbound.contains_key(&G);
+            n.turn(&mut [Fault::None; 2]);
+        }
+        assert!(importing(&n), "core 1 writes the range to its log");
+        n.cores[1].slow_log = true;
+        // The node's table lists core 1 from an earlier import of the range (the born one on
+        // tdb3) and no longer core 0.
+        n.hosting.add(G, 1);
+        n.hosting.remove(G, 0);
+        for _ in 0..20 {
+            n.turn(&mut [Fault::None; 2]);
+            assert!(!n.cores[1].r.is_open(G), "opened before its import is durable");
+        }
+        n.cores[1].slow_log = false;
+        n.run_until(|n| n.leads(1), &mut [Fault::None; 2]);
+        assert!(n.cores[1].core.take_stops().is_empty(), "its copy runs");
     }
 
     /// A node that stops while core 1 ingests the half's files, before it started the half,
