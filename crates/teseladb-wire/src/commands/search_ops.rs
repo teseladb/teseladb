@@ -471,6 +471,8 @@ pub struct SearchIndexes {
     /// The collections of whose ranges this node held none with its data at the builder's last look, since when
     /// (milliseconds of the backend's clock).
     unheld: BTreeMap<u32, u64>,
+    /// The index at which the builder's last pass stopped: the next pass starts after it (F018).
+    pass_stopped_at: Option<[u8; 12]>,
 }
 
 /// An estimate of the bytes `built`'s segments take: those of a `vectorSearch` index too (026 T138), whose documents
@@ -593,6 +595,16 @@ impl SearchIndexes {
     /// Whether a builder fills new indexes outside the commands.
     pub fn has_builder(&self) -> bool {
         self.background
+    }
+
+    /// The index at which the builder's last pass stopped, if it stopped (F018).
+    pub fn pass_stopped_at(&self) -> Option<[u8; 12]> {
+        self.pass_stopped_at
+    }
+
+    /// Notes where the builder's pass stopped: `None` for a pass that went through every index.
+    pub fn note_pass_stopped(&mut self, at: Option<[u8; 12]>) {
+        self.pass_stopped_at = at;
     }
 
     /// Whether this node told Group 0 that it built version `version` of index `id` (026 FR-033).
