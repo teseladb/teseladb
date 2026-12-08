@@ -238,15 +238,19 @@ pub fn purge<B: Backend + ?Sized>(
         unlogged: true,
         ..Default::default()
     };
+    // One pass, each part read after the last key of the one before, as the documents' purge
+    // (`catalog::purge`).
+    let mut from = start;
     loop {
-        let rows =
-            backend.scan(&start, &end, super::crud::MODIFY_CHUNK_KEYS, ReadConcern::Local)?;
-        if rows.is_empty() {
-            return Ok(());
-        }
+        let rows = backend.scan(&from, &end, super::crud::MODIFY_CHUNK_KEYS, ReadConcern::Local)?;
+        let Some((last, _)) = rows.last() else { return Ok(()) };
+        from = last.iter().copied().chain([0]).collect();
         let keys = rows.into_iter().map(|(k, _)| k).collect();
         let mutation = DocMutation::Erase { rules: rules.clone() };
-        w.write(backend, &Bound { mutation, keys }, 0)?;
+        let written = w.write(backend, &Bound { mutation, keys }, 0)?;
+        if let Some(refused) = written.errors.into_iter().next() {
+            return Err(refused.error);
+        }
     }
 }
 

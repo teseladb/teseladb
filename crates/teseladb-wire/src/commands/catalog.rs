@@ -543,15 +543,18 @@ pub fn purge<B: Backend + ?Sized>(
     let mut w = Writer::internal();
     let rules = Rules { ns: full(ns), unlogged: true, ..Rules::default() };
     // The documents under every number of the collection (D-186): it is no longer in the
-    // catalog that spreads a read over its partitions.
+    // catalog that spreads a read over its partitions. One pass, each part read after the last
+    // key of the one before: every node applied the drop before it answered (007 FR-001), so no
+    // write adds a document behind the pass. Read again from the first key after each part, a
+    // document the deletes did not remove was read and deleted again without end (in the Rust
+    // driver's runs, the same three documents about ten times a second for 189 s).
     for number in super::crud::partitions_of(c)?.numbers() {
-        let (start, end) = documents_of(&CollectionEntry { id: number, ..c.clone() });
+        let (mut from, end) = documents_of(&CollectionEntry { id: number, ..c.clone() });
         loop {
             let rows =
-                backend.scan(&start, &end, super::crud::MODIFY_CHUNK_KEYS, ReadConcern::Local)?;
-            if rows.is_empty() {
-                break;
-            }
+                backend.scan(&from, &end, super::crud::MODIFY_CHUNK_KEYS, ReadConcern::Local)?;
+            let Some((last, _)) = rows.last() else { break };
+            from = last.iter().copied().chain([0]).collect();
             let keys: Vec<Vec<u8>> = rows.into_iter().map(|(k, _)| k).collect();
             let mutation = DocMutation::Delete {
                 filter: Document::new(),
@@ -559,7 +562,12 @@ pub fn purge<B: Backend + ?Sized>(
                 image: Image::None,
                 rules: rules.clone(),
             };
-            w.write(backend, &Bound { mutation, keys }, 0)?;
+            // A delete the range refused answers with its error, as the command's: the pass does
+            // not go on past documents it left.
+            let written = w.write(backend, &Bound { mutation, keys }, 0)?;
+            if let Some(refused) = written.errors.into_iter().next() {
+                return Err(refused.error);
+            }
         }
     }
     super::capped::purge(backend, ns, c)?;
