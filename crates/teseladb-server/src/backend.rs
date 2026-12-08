@@ -2933,12 +2933,6 @@ impl Backend for ServerBackend {
             Err(Group0Error::IndexNotFound) => {
                 Err(CommandError::new(INDEX_NOT_FOUND, "index not found"))
             }
-            // Another request created an index of that name first: the command looks again at
-            // the indexes it finds (F020).
-            Err(Group0Error::IndexExists) => Err(CommandError::new(
-                teseladb_wire::error::INDEX_ALREADY_EXISTS,
-                teseladb_wire::commands::indexes::INDEX_EXISTS_MESSAGE,
-            )),
             Err(e) => Err(CommandError::new(INTERNAL_ERROR, format!("{e:?}"))),
         }
     }
