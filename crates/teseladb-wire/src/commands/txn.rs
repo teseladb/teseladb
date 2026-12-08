@@ -1039,7 +1039,10 @@ fn commit_reply(backend: &mut dyn Backend, cmd: &Document) -> Document {
     let ok = Document::new().with("ok", 1.0);
     let Some(Value::Document(wc)) = cmd.get(WRITE_CONCERN) else { return ok };
     let Some(w) = wc.get("w").and_then(crate::types::number) else { return ok };
-    let voters = backend.voters(&[], &[u8::MAX; 8]).unwrap_or(usize::MAX);
+    // The data spaces, where the ranges are: no range holds a key below them, so a span from the
+    // empty key had no voters to count and a node waited for them until the deadline.
+    let (start, end) = ([teseladb_keys::space::DATA], [teseladb_keys::space::META]);
+    let Ok(voters) = backend.voters(&start, &end) else { return ok };
     if w <= voters as f64 {
         return ok;
     }

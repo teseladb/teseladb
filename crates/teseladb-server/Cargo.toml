@@ -260,6 +260,10 @@ name = "transactions"
 harness = false
 
 [[test]]
+name = "driver_semantics"
+harness = false
+
+[[test]]
 name = "work_on_leaders"
 harness = false
 
