@@ -160,6 +160,7 @@ impl ClientConfig {
         s.params.tls_outgoing = self.tls_outgoing;
         s.params.transaction_lifetime_secs = self.transaction_lifetime_secs;
         s.params.max_concurrent_transactions = self.max_concurrent_transactions;
+        s.mechanisms.clone_from(&self.mechanisms);
         for setting in &self.ingress {
             s.ingress.set(setting.clone());
         }

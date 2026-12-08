@@ -876,8 +876,11 @@ fn server_parameters_are_read_and_set_as_the_reference_router_does() {
     assert_eq!(
         names,
         [
+            // The ones the drivers' test runners read (006 FR-017).
+            "acceptApiVersion2",
             "auditAuthorizationSuccess",
             "authSchemaVersion",
+            "authenticationMechanisms",
             "clientCursorMonitorFrequencySecs",
             "clusterAuthMode",
             "cursorTimeoutMillis",
@@ -898,6 +901,7 @@ fn server_parameters_are_read_and_set_as_the_reference_router_does() {
             "ocspStaplingRefreshPeriodSecs",
             "ocspValidationRefreshPeriodSecs",
             "redactClientLogData",
+            "requireApiVersion",
             // TeselaDB's own, of its native SQL (025 FR-094).
             "sqlBatchRows",
             "sqlEnabled",

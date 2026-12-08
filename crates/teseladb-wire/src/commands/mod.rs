@@ -1683,6 +1683,8 @@ pub struct NodeSessions {
     /// The node's failed password attempts, by address and by user, shared by the drivers' port, the BI port and
     /// Flight SQL (013, 025 FR-071): its own lock, so that a login never waits for this one.
     pub failed_logins: std::sync::Arc<Mutex<teseladb_auth::throttle::FailedLogins>>,
+    /// `authenticationMechanisms` as the start gave it; empty, the reference server's default.
+    pub mechanisms: Vec<teseladb_auth::sasl::SaslMechanism>,
 }
 
 /// What a node puts after the seconds of each ObjectId it makes (ObjectId specification): five
@@ -1730,6 +1732,7 @@ impl NodeSessions {
             spill: Spill::default(),
             ingress: crate::ingress::Limiter::default(),
             failed_logins: std::sync::Arc::default(),
+            mechanisms: Vec::new(),
             status: status::StatusCounters::default(),
             hot: std::sync::Arc::default(),
             audit: None,
