@@ -52,7 +52,9 @@ pub(crate) fn numbers_for<B: Backend + ?Sized>(
 fn names_of(m: &DocMutation) -> BTreeSet<Vec<u8>> {
     let mut out = BTreeSet::new();
     match m {
-        DocMutation::Insert { docs, .. } => docs.iter().for_each(|d| doc_names(d, &mut out)),
+        DocMutation::Insert { docs, .. } | DocMutation::Rekey { docs, .. } => {
+            docs.iter().for_each(|d| doc_names(d, &mut out))
+        }
         DocMutation::Update { update, upsert, .. } => {
             if let Value::Document(u) = update {
                 update_names(u, &mut out);

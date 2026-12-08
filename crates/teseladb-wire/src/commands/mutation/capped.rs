@@ -121,7 +121,7 @@ pub(super) fn eval(
             let r = read(keys, rules, lookup)?;
             change(&r, m, ts, checker, lookup)
         }
-        DocMutation::Backfill { .. } | DocMutation::Erase { .. } => {
+        DocMutation::Backfill { .. } | DocMutation::Erase { .. } | DocMutation::Rekey { .. } => {
             Err(internal("not a capped write"))
         }
     }

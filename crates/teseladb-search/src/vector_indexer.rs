@@ -299,6 +299,8 @@ impl VectorIndexer {
         limits: Limits,
     ) {
         let Limits { budget, cap, .. } = limits;
+        // The documents that only changed their key keep their passages and nodes (018 FR-001).
+        let changes = self.follow_moves(changes.into_iter().collect());
         let fields = std::mem::take(&mut self.fields);
         // One list of passages per field, reused for every document; none without a job.
         let mut embedded: Slots =
@@ -350,6 +352,7 @@ impl VectorIndexer {
 
 mod held;
 mod nested;
+mod rekey;
 mod reshape;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]

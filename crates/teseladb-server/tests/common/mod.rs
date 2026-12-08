@@ -64,8 +64,13 @@ impl ClientPort for teseladb_server::procs::NodeProc {
 
 impl Client {
     pub fn new(node: &impl ClientPort) -> Client {
+        Client::waiting(node, Duration::from_secs(40))
+    }
+
+    /// A client of `node` that waits up to `wait` for each reply.
+    pub fn waiting(node: &impl ClientPort, wait: Duration) -> Client {
         let s = TcpStream::connect(node.client_port()).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
+        s.set_read_timeout(Some(wait)).unwrap();
         Client { s, next: 1 }
     }
 

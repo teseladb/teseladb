@@ -1188,7 +1188,8 @@ fn log_validation<B: Backend + ?Sized>(
         | DocMutation::Update { rules, .. }
         | DocMutation::Delete { rules, .. }
         | DocMutation::Backfill { rules }
-        | DocMutation::Erase { rules } => rules.ns.as_str(),
+        | DocMutation::Erase { rules }
+        | DocMutation::Rekey { rules, .. } => rules.ns.as_str(),
     };
     for line in &r.warnings {
         let id = match line.get(super::mutation::LOG_ID_FIELD) {
