@@ -386,6 +386,11 @@ impl AuthLeaseDriver {
         self.driver.fenced()
     }
 
+    /// A change of this node waits for the fence to pass `index` ([`LeaseDriver::want_fenced`]).
+    pub fn want_fenced(&mut self, index: u64) {
+        self.driver.want_fenced(index);
+    }
+
     /// A tick of core 0 of node `me` ([`LeaseDriver::tick`]). Returns what to send.
     pub fn tick<S: StateMachine + Group0Holder>(
         &mut self,
@@ -699,6 +704,33 @@ mod tests {
         }
         let now = c.now;
         assert!(c.nodes.values().all(|n| n.driver.holds(now)), "every node keeps its lease");
+    }
+
+    /// A node that is not Group 0's leader and waits for the fence of a change it asked for (a
+    /// `create` or a `drop` taken by that node, 007 FR-001) learns that the fence passed a few
+    /// ticks after the leader does: it asks again as soon as its answer came without it. It
+    /// learnt the leader's fence only from its grants, and once its copy had applied the change it
+    /// asked again only at the next period: every `create` and `drop` a driver sent to a node that
+    /// did not lead Group 0 took 514 to 533 ms (lane e026-jz, fresh_cluster).
+    #[test]
+    fn a_node_that_waits_for_a_fence_learns_it_passed_without_waiting_for_the_period() {
+        const FEW: u32 = 12;
+        let mut c = Cluster::new();
+        c.steps(300);
+        let l = c.leader();
+        let f = *c.nodes.keys().find(|&&n| n != l).unwrap();
+        for round in 0..5 {
+            c.steps(7 + round);
+            let index = c.commit() + 1;
+            c.change();
+            c.nodes.get_mut(&f).unwrap().driver.want_fenced(index);
+            let mut took = 0;
+            while c.nodes[&f].driver.fenced() < index {
+                c.step();
+                took += 1;
+                assert!(took <= FEW, "change {round}: node {f:?} waited more than {FEW} ticks");
+            }
+        }
     }
 
     #[test]
