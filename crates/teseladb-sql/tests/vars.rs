@@ -250,14 +250,17 @@ fn every_entry_keeps_its_sessions_with_their_cursors_and_variables() {
     let mut sessions = Sessions::default();
     let keys = [SessionKey::Logical(vec![7; 16]), SessionKey::Connection(3), SessionKey::Cursor(9)];
     for (n, key) in keys.iter().enumerate() {
-        let session = sessions.get_or_start(key.clone(), Vars::default);
+        let session =
+            sessions.get_or_start(key.clone(), Vars::default).expect("no statement runs it");
         session.vars_mut().set("application_name", &format!("tool {n}")).unwrap();
         session.open_cursor(Cursor::new(100 + n as i64, rows(0, 0).schema(), vec![rows(0, 4)]));
     }
     assert_eq!(sessions.len(), 3);
     for (n, key) in keys.iter().enumerate() {
         // The next statement of the same entry finds its session as it left it.
-        let session = sessions.get_or_start(key.clone(), || panic!("already started"));
+        let session = sessions
+            .get_or_start(key.clone(), || panic!("already started"))
+            .expect("no statement runs it");
         assert_eq!(session.vars().get("application_name"), Some(format!("tool {n}").as_str()));
         let (batches, done) = session.get_more(100 + n as i64, 2).expect("its cursor");
         assert_eq!(batches[0].num_rows(), 2);
@@ -267,4 +270,34 @@ fn every_entry_keeps_its_sessions_with_their_cursors_and_variables() {
     assert!(!sessions.end(&keys[1]));
     assert!(sessions.get_mut(&keys[1]).is_none());
     assert_eq!(sessions.len(), 2);
+}
+
+/// A statement takes its session out while it runs (probador F001): the session's variables read as they were, no
+/// other statement takes it, and it comes back with what the statement left in it.
+#[test]
+fn a_statement_takes_its_session_out_while_it_runs() {
+    let mut sessions = Sessions::default();
+    let key = SessionKey::Logical(vec![5; 16]);
+    sessions
+        .get_or_start(key.clone(), Vars::default)
+        .expect("no statement runs it")
+        .vars_mut()
+        .set("application_name", "before")
+        .unwrap();
+    let mut running = sessions.take(key.clone(), || panic!("already started")).expect("idle");
+    running.vars_mut().set("application_name", "during").unwrap();
+    assert_eq!(sessions.vars(&key).and_then(|v| v.get("application_name")), Some("before"));
+    assert!(sessions.take(key.clone(), Vars::default).is_none(), "one statement at a time");
+    assert!(sessions.get_or_start(key.clone(), Vars::default).is_none());
+    assert!(sessions.get_mut(&key).is_none());
+    assert_eq!(sessions.len(), 1);
+    sessions.put_back(key.clone(), running);
+    assert_eq!(sessions.vars(&key).and_then(|v| v.get("application_name")), Some("during"));
+    assert!(sessions.get_mut(&key).is_some());
+    // A session ended while its statement ran stays ended.
+    let running = sessions.take(key.clone(), Vars::default).expect("idle");
+    assert!(sessions.end(&key));
+    sessions.put_back(key.clone(), running);
+    assert!(sessions.vars(&key).is_none());
+    assert!(sessions.is_empty());
 }
