@@ -30,6 +30,7 @@ use teseladb_meta::collection_types::CollectionKind;
 use teseladb_meta::ddl_log::{DdlChange, DdlRecord};
 use teseladb_range::read::ReadConcern;
 
+use super::batch_bytes::BatchBytes;
 use super::change_stream_ddl::Watch;
 use super::query::{QueryCursor, documents_of, keep};
 use super::{Backend, Ctx, kinds, names};
@@ -368,7 +369,7 @@ pub fn more<B: Backend + ?Sized>(
     let mut out = Vec::new();
     let mut last = None;
     // The bytes of the batch, across every read of the ranges this `getMore` makes.
-    let mut bytes = 0usize;
+    let mut bytes = BatchBytes::new();
     loop {
         let mut failure = None;
         if stream.shard_left == 0 && stream.failed.is_some() {
@@ -392,13 +393,13 @@ pub fn more<B: Backend + ?Sized>(
         }
         while batch.is_none_or(|b| out.len() < b) && stream.shard_left > 0 {
             let Some((token, doc)) = stream.pending.pop_front() else { break };
-            let n = teseladb_changestream::split_large::size(&doc).unwrap_or(usize::MAX);
-            if bytes + n > super::query::MAX_BATCH_BYTES && !out.is_empty() {
+            let n = event_bytes(&doc);
+            if !bytes.fits(n) {
                 stream.pending.push_front((token, doc));
                 break;
             }
             stream.shard_left -= 1;
-            bytes += n;
+            bytes = bytes.with(n);
             out.push(doc);
             last = Some(token);
         }
@@ -475,18 +476,16 @@ fn fill<B: Backend + ?Sized>(
             break;
         }
     }
-    // The batch: the events that fit in 16 MiB, at least one.
-    let mut bytes = 0usize;
-    let mut n = 0;
+    // The batch: the events that fit in 16 MiB of a reply's batch, at least one.
+    let mut bytes = BatchBytes::new();
     for (_, d) in &stream.pending {
         let size = event_bytes(d);
-        if n > 0 && bytes.saturating_add(size) > super::query::MAX_BATCH_BYTES {
+        if !bytes.fits(size) {
             break;
         }
-        bytes = bytes.saturating_add(size);
-        n += 1;
+        bytes = bytes.with(size);
     }
-    stream.shard_left = n;
+    stream.shard_left = bytes.docs();
     Ok(())
 }
 

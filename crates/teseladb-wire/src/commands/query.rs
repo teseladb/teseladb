@@ -27,7 +27,6 @@ use super::mutation::from_mql;
 use super::names::{self, full};
 use super::sort::{SortKey, SortSpec};
 use super::{Backend, Ctx, lock, session_text};
-use crate::MAX_BSON_OBJECT_SIZE;
 use crate::error::{
     BAD_VALUE, CURSOR_NOT_FOUND, CURSOR_NOT_IN_SESSION, CURSOR_OTHER_SESSION,
     CURSOR_SESSION_REQUIRED, CommandError, QUERY_EXCEEDED_MEMORY_LIMIT, UNAUTHORIZED,
@@ -48,8 +47,8 @@ pub const DISTINCT: &str = "distinct";
 
 /// Documents in a first batch without `batchSize`.
 pub const DEFAULT_FIRST_BATCH: usize = 101;
-/// Largest batch, in bytes (`maxBsonObjectSize`).
-pub const MAX_BATCH_BYTES: usize = MAX_BSON_OBJECT_SIZE as usize;
+use super::batch_bytes::BatchBytes;
+pub use super::batch_bytes::MAX_BATCH_BYTES;
 /// Most memory a sort uses without `allowDiskUse`.
 pub const SORT_MEMORY_LIMIT: usize = 100 * 1024 * 1024;
 /// Documents read from the range at a time, at most.
@@ -809,7 +808,7 @@ impl QueryCursor {
             (None, None) => None,
         };
         let mut out = Vec::new();
-        let mut bytes = 0usize;
+        let mut bytes = BatchBytes::new();
         loop {
             if want.is_some_and(|w| out.len() >= w) {
                 return Ok(self.finish(out, false));
@@ -817,12 +816,12 @@ impl QueryCursor {
             match self.buffered.pop_front() {
                 Some(d) => {
                     let n = d.encoded_len();
-                    if bytes + n > MAX_BATCH_BYTES && !out.is_empty() {
+                    if !bytes.fits(n) {
                         self.buffered.push_front(d);
                         return Ok(self.finish(out, false));
                     }
                     self.held = self.held.saturating_sub(n);
-                    bytes += n;
+                    bytes = bytes.with(n);
                     out.push(if self.return_key { returned_key(d) } else { d });
                     if let Some(t) = &mut self.tail {
                         t.took();
