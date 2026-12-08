@@ -131,9 +131,9 @@ fn a_split_at_a_key_gives_each_half_its_passages() {
 }
 
 #[test]
-fn a_new_segment_is_written_with_version_2() {
+fn a_new_segment_is_written_with_version_3() {
     let bytes = file::build(&segment(&[("a", 1)]));
-    assert_eq!(VERSION, 2);
+    assert_eq!(VERSION, 3);
     assert_eq!(Segment::open(&bytes).expect("valid").version, VERSION);
 }
 

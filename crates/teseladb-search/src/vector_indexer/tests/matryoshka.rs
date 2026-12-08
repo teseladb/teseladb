@@ -99,17 +99,24 @@ fn a_field_with_candidate_dimensions_keeps_its_graph_through_the_file() {
     }
 }
 
-/// 011 `segment-format.md`, 026 FR-093: a file written before the graph section kept `candidateDimensions` (its
-/// graph compares every component) still loads; the index links the field's graph again with the first dimensions its
-/// definition gives, and finds what the index that wrote it finds.
+/// 011 `segment-format.md`, 026 FR-093: a file of version 2, written before the graph section kept
+/// `candidateDimensions` (its graph compares every component), still loads; the index links the field's graph again
+/// with the first dimensions its definition gives, and finds what the index that wrote it finds. A version 2 file
+/// whose section says it keeps them is damaged.
 #[test]
 fn a_file_without_candidate_dimensions_in_its_section_still_loads() {
     let ix = indexed();
     let files = ix.dump(MARK);
     let mut data = File::open(&files[0].bytes).expect("a segment").to_data().expect("its data");
+    assert_eq!(data.candidate_dims.get("body"), Some(&SHORT));
+    // A segment of version 2 keeps no candidateDimensions: one that says it does is damaged.
+    let before = file::CANDIDATE_DIMS_VERSION - 1;
+    assert!(File::open(&file::build_as_version(&data, before)).is_err());
     data.candidate_dims.clear();
-    let old = file::build(&data);
-    let section = File::open(&old).expect("a segment").vectors("body").expect("a graph");
+    let old = file::build_as_version(&data, before);
+    let opened = File::open(&old).expect("a segment of version 2");
+    assert_eq!(opened.version, before);
+    let section = opened.vectors("body").expect("a graph");
     assert_eq!(section.candidate_dims(), None, "a section as written before");
     let old_files = vec![crate::indexer::SegmentFile { bytes: old, ..files[0].clone() }];
     let loaded = VectorIndexer::load(definition(), &old_files).expect("loaded");
