@@ -284,10 +284,15 @@ impl<'m, 'w> SequentialExecutor<'m, 'w> {
             }
         }
         let shapes: Vec<TensorShape> = job.inputs.iter().map(|t| *t.shape()).collect();
+        let available = job.arena.available();
         let frame_plan = job
             .plans
             .get_or_plan(&shapes, || plan_memory(graph, &self.root.plan, &shapes))
-            .map_err(RunError::Plan)?;
+            .map_err(|e| match e {
+                // A value whose bytes pass the address space with the sizes of the batch is a batch that does not fit.
+                PlanError::Overflow { .. } => RunError::Memory { needed: usize::MAX, available },
+                e => RunError::Plan(e),
+            })?;
         let needed = frame_plan.pattern().peak_size();
         job.arena
             .fits(needed)

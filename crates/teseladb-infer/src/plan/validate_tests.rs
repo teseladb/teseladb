@@ -208,6 +208,35 @@ fn a_kept_shape_the_inference_contradicts_is_refused() {
     names(&e, "[ShapeInferenceError]");
 }
 
+/// Found by the 24-hour fuzzing of the executor (026 T376, seed 14429336851498781420): a kept shape may fix a dimension
+/// the inference names, and the inference keeps the fixed one. A fixed size whose bytes pass the address space then
+/// passed the load check, and every run of the model failed in its plan of memory.
+#[test]
+fn a_kept_shape_whose_fixed_dimensions_pass_the_address_space_is_refused() {
+    let past = usize::MAX / 2;
+    for (v, name) in [(IDS_F, "ids_f"), (OUT, OUTPUT)] {
+        let mut m = model();
+        let dims = vec![Dim::Param("batch".into()), Dim::Value(past)];
+        m.graph.values[v as usize] = typed(name, DataType::F32, dims);
+        if v == IDS_F {
+            m.graph.values[OUT as usize] =
+                typed(OUTPUT, DataType::F32, vec![Dim::Param("batch".into()), Dim::Value(past)]);
+        }
+        let e = refused(&m);
+        assert!(matches!(&e, LoadError::ValueBytes { value } if value == name), "{e:?}");
+        names(&e, name);
+    }
+}
+
+/// The largest fixed size that fits passes: the batch's dimensions are bounded at run time by the memory of the job.
+#[test]
+fn a_kept_shape_whose_fixed_dimensions_fit_the_address_space_passes() {
+    let mut m = model();
+    let dims = vec![Dim::Param("batch".into()), Dim::Value(isize::MAX as usize / 4)];
+    m.graph.values[OUT as usize] = typed(OUTPUT, DataType::F32, dims);
+    assert_eq!(load(&m, &INTERFACE).expect("the file passes"), m);
+}
+
 #[test]
 fn a_kept_type_less_than_the_inference_gives_is_refused() {
     let mut m = model();

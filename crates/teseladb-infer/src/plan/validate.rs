@@ -13,7 +13,7 @@
 //!    to one type, as the original's graph resolution checks them (`Graph::InferAndVerifyTypeMatch`). The set of
 //!    operators the descriptor declares is the binary's or older, and not older than the graph needs.
 //! 3. The inference of types and shapes redone over the whole graph, from the types the file keeps: it must accept
-//!    them and add nothing to them.
+//!    them and add nothing to them. The fixed dimensions of each value take no more bytes than one allocation can.
 //! 4. The inputs and the output against the descriptor: every input of the graph is a token input the descriptor
 //!    names, of `i64` or `i32` and rank 2; the only output is the one it names, of `f32` and a rank of its kind of
 //!    output.
@@ -33,6 +33,9 @@ use crate::tensor::{DataType, Dim};
 
 /// The rank of a token tensor: batch by tokens.
 const TOKEN_RANK: usize = 2;
+
+/// The most bytes one allocation can take.
+const MOST_VALUE_BYTES: usize = isize::MAX as usize;
 
 /// What the descriptor of a model says of its graph (`contracts/encoder.md`, «Parámetros del ejecutor `graph`»).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +144,11 @@ pub enum LoadError {
         /// What the inference gives.
         inferred: String,
     },
+    /// A value whose fixed dimensions take more bytes than the address space holds.
+    ValueBytes {
+        /// The value.
+        value: String,
+    },
     /// An input of the graph the descriptor does not name.
     UnnamedInput {
         /// The input.
@@ -225,6 +233,9 @@ impl fmt::Display for LoadError {
             LoadError::StoredType { value, stored, inferred } => {
                 write!(f, "value '{value}' is kept as {stored} and the inference gives {inferred}")
             }
+            LoadError::ValueBytes { value } => {
+                write!(f, "value '{value}' has fixed dimensions whose bytes pass the address space")
+            }
             LoadError::UnnamedInput { name } => {
                 write!(f, "graph input '{name}' is not one the descriptor names")
             }
@@ -268,8 +279,31 @@ pub fn validate_model(
     check_nodes(&model, &model.graph)?;
     let inferred = infer_model(&model, weights).map_err(LoadError::Inference)?;
     check_stored_types(&model.graph, &inferred.graph)?;
+    check_value_bytes(&model.graph)?;
     check_interface(&model.graph, interface)?;
     Ok(model)
+}
+
+/// Each value of each graph has fixed dimensions whose bytes fit in the address space. A kept shape may fix a
+/// dimension the inference names, and the inference keeps the fixed one; a value whose fixed sizes alone pass the
+/// largest allocation would fail the plan of memory of every run.
+fn check_value_bytes(graph: &Graph) -> Result<(), LoadError> {
+    for v in &graph.values {
+        let Some(ValueType { dtype, shape: Some(shape) }) = &v.ty else { continue };
+        let fixed = shape.dims().iter().try_fold(dtype.size(), |acc, d| match d {
+            Dim::Value(size) => acc.checked_mul(*size),
+            Dim::Param(_) | Dim::Unknown => Some(acc),
+        });
+        if fixed.is_none_or(|bytes| bytes > MOST_VALUE_BYTES) {
+            return Err(LoadError::ValueBytes { value: v.name.clone() });
+        }
+    }
+    for node in &graph.nodes {
+        for sub in node.subgraphs() {
+            check_value_bytes(sub)?;
+        }
+    }
+    Ok(())
 }
 
 /// Each tensor of the table has the bytes its type and dimensions take.
