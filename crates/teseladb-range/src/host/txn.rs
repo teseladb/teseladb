@@ -234,17 +234,54 @@ pub struct TxnReq {
     pub wc: WriteConcern,
 }
 
-/// Versions of a key a resolution reads: the intent and the one below it.
-const RESOLVE_DEPTH: usize = 2;
+/// Versions of an aborted transaction's key a resolution reads at most while it looks for the intent under newer
+/// versions ([`ResolveDepth`]).
+const BURIED_VERSIONS: usize = 64;
 
-/// The newest `n` versions of `key`, newest first, deletions and intents included (a retracted
-/// intent does not show): `None` while a block is being read.
-fn newest_versions(lsm: &RefCell<Lsm>, key: &[u8], n: usize) -> Option<Result<Vec<Item>, ()>> {
+/// How far down a key's versions a request reads, newest first.
+#[derive(Clone, Copy, Debug)]
+enum ResolveDepth {
+    /// The newest `n` versions.
+    Newest(usize),
+    /// A resolution's: down to the intent and the version below it (FR-005). A plain write may have gone over the
+    /// intent: it reads only the documents it writes, and the index entries and change descriptions of a document
+    /// can hold intents of a transaction that a writer resolved on the document alone (F018). Those newer versions
+    /// are above a committed transaction's mark, so the read stops at the first version at or below it that is no
+    /// intent; an aborted transaction has no mark, and the read stops after [`BURIED_VERSIONS`].
+    ToIntent { commit_ts: Option<Hlc> },
+}
+
+impl ResolveDepth {
+    /// Whether the read stops once it holds `found`.
+    fn done(self, found: &[Item]) -> bool {
+        match self {
+            ResolveDepth::Newest(n) => found.len() >= n,
+            ResolveDepth::ToIntent { commit_ts } => {
+                let Some(last) = found.last() else { return false };
+                let intent = found.iter().position(|i| i.kind == Kind::Intent);
+                match (intent, commit_ts) {
+                    // The intent and the version below it.
+                    (Some(p), _) => found.len() > p + 1,
+                    (None, Some(ts)) => last.ts <= ts,
+                    (None, None) => found.len() >= BURIED_VERSIONS,
+                }
+            }
+        }
+    }
+}
+
+/// The newest versions of `key` down to `depth`, newest first, deletions and intents included (a retracted intent
+/// does not show): `None` while a block is being read.
+fn newest_versions(
+    lsm: &RefCell<Lsm>,
+    key: &[u8],
+    depth: ResolveDepth,
+) -> Option<Result<Vec<Item>, ()>> {
     let view = lsm.borrow().view();
     let end = [key, &[0]].concat();
     let mut scan = view.scan_time(key, &end, ZERO, NEWEST);
-    let mut found = Vec::with_capacity(n);
-    while found.len() < n {
+    let mut found = Vec::new();
+    while !depth.done(&found) {
         let step = scan.next(&mut lsm.borrow_mut());
         match step {
             Step::Item(i) => found.push(i),
@@ -330,13 +367,18 @@ fn resolutions(
     let (mut read, mut current, mut puts, mut deletes) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (key, v) in keys.iter().zip(versions) {
-        let Some(newest) = v.first().filter(|i| i.kind == Kind::Intent) else { continue };
-        let intent = Intent::decode(&newest.value).map_err(|_| RangeError::Unavailable)?;
+        // The intent, under the versions a plain write left over it if any ([`ResolveDepth::ToIntent`]).
+        let Some(at) = v.iter().position(|i| i.kind == Kind::Intent) else { continue };
+        let intent_version = &v[at];
+        let intent = Intent::decode(&intent_version.value).map_err(|_| RangeError::Unavailable)?;
         if intent.txn != txn {
             continue;
         }
         let commit = (status == TxnStatus::Committed).then_some(intent.op);
-        if let Some(op) = &commit {
+        // Under a newer version, the commit changes no document nor byte a read sees: the newer version replaced
+        // what the intent's key held, and its write counted that change.
+        let buried = at > 0;
+        if let Some(op) = commit.as_ref().filter(|_| !buried) {
             let new = match op {
                 IntentOp::Put { value_type, value } => live_size_of(key, *value_type, value),
                 IntentOp::Delete => 0,
@@ -355,7 +397,7 @@ fn resolutions(
                 IntentOp::Delete => deletes.push(key.clone()),
             }
         }
-        out.push(Resolution { key: key.clone(), intent_ts: newest.ts, commit });
+        out.push(Resolution { key: key.clone(), intent_ts: intent_version.ts, commit });
     }
     let docs = crate::doc_count::doc_delta(&read, &current, (&puts, &deletes), sized);
     Ok((out, delta, docs))
@@ -560,8 +602,10 @@ impl RangeHost {
             }
         }
         let depth = match *m.work {
-            TxnOp::ResolveIntents { .. } => RESOLVE_DEPTH,
-            _ => 1,
+            TxnOp::ResolveIntents { status, commit_ts, .. } => ResolveDepth::ToIntent {
+                commit_ts: (status == TxnStatus::Committed).then_some(commit_ts),
+            },
+            _ => ResolveDepth::Newest(1),
         };
         // Every key is read in one pass: the blocks missing from the cache are all asked for
         // together, and the request waits once for them (H-051 of the native tests: one block at

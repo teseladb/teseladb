@@ -735,3 +735,112 @@ fn a_write_that_waits_for_latches_too_long_names_the_request_that_holds_them() {
     n.settle();
     assert!(n.host.idle());
 }
+
+/// Writes a document's value and an entry of one of its indexes, as an update that moves the entry: the write reads
+/// the document only, so an intent on the entry does not stop it.
+struct SetWithEntry {
+    doc: Vec<u8>,
+    entry: Vec<u8>,
+}
+
+impl teseladb_range::host::Mutation for SetWithEntry {
+    fn eval(
+        &self,
+        _: &[Option<(u8, &[u8])>],
+        _: Hlc,
+    ) -> Result<teseladb_range::mutate::Outcome, teseladb_range::host::MutationError> {
+        Ok(teseladb_range::mutate::Outcome {
+            puts: vec![teseladb_range::command::Put {
+                key: self.doc.clone(),
+                value_type: DOC,
+                value: b"plain".to_vec(),
+            }],
+            deletes: vec![self.entry.clone()],
+            change: vec![],
+            result: vec![],
+        })
+    }
+}
+
+/// The kinds and marks of every version of `key`, newest first, as a change stream reads them.
+fn versions_of(n: &Node, key: &[u8]) -> Vec<(Hlc, teseladb_lsm::Kind)> {
+    let lsm = n.host.lsm();
+    let view = lsm.borrow().view();
+    let end = [key, &[0]].concat();
+    let mut scan = view.scan_time(key, &end, Hlc { physical: 0, logical: 0 }, far());
+    let mut out = Vec::new();
+    loop {
+        match scan.next(&mut lsm.borrow_mut()) {
+            teseladb_lsm::Step::Item(i) => out.push((i.ts, i.kind)),
+            teseladb_lsm::Step::Done => return out,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// F018 of the functional tests: a transaction commits at its intents' mark, and a writer that met its intent on a
+/// document resolves that key alone (the coordinator's `ResolveOther`) and writes the document and an index entry
+/// over another of the transaction's intents, which it does not read. The transaction's own resolution comes after:
+/// it finds that intent under the writer's version and resolves it all the same. Before, it resolved only an intent
+/// that was the newest version of its key, left this one for good, and the change streams and search indexes of the
+/// range stayed below its mark (a lag of minutes with nothing written).
+#[test]
+fn a_resolution_resolves_an_intent_a_later_write_buried() {
+    let mut n = Node::new();
+    let entry: &[u8] = b"\x02e";
+    let first = n.write(A, b"v1");
+    let at = intents_mark(n.txn(intents(T1, first, &[(A, put(b"t1")), (entry, IntentOp::Delete)])));
+    // The writer that met the intent on the document resolves it, committed at the intents' mark.
+    intents_mark(n.txn(committed(T1, at, &[A])));
+    let (now, wall) = (n.now, n.wall());
+    let m = Box::new(SetWithEntry { doc: A.to_vec(), entry: entry.to_vec() });
+    let w = WriteReq { g: G, keys: vec![A.to_vec()], m, dedup: None, wc: MAJORITY };
+    let id = n.host.mutate(&mut n.core, w, now, wall);
+    let later = match n.answer(id) {
+        Ok(Reply::Mutated { ts, .. }) => ts,
+        other => panic!("not written: {other:?}"),
+    };
+    assert_eq!(
+        versions_of(&n, entry),
+        vec![(later, teseladb_lsm::Kind::Delete), (at, teseladb_lsm::Kind::Intent)],
+        "the intent lies under the writer's deletion"
+    );
+    // The transaction's resolution of its other key.
+    intents_mark(n.txn(committed(T1, at, &[entry])));
+    let kinds: Vec<teseladb_lsm::Kind> =
+        versions_of(&n, entry).into_iter().map(|(_, k)| k).collect();
+    assert!(!kinds.contains(&teseladb_lsm::Kind::Intent), "the intent stays: {kinds:?}");
+    assert_eq!(
+        versions_of(&n, entry),
+        vec![(later, teseladb_lsm::Kind::Delete), (at, teseladb_lsm::Kind::Delete)],
+        "the commit stands over the intent, under the later write"
+    );
+    assert_eq!(n.get(A), Some(b"plain".to_vec()));
+}
+
+/// The same with a transaction a writer aborted (an abandoned one it pushed): its resolution, without a commit mark,
+/// finds the intent under the writer's version and retracts it.
+#[test]
+fn an_aborted_resolution_retracts_an_intent_a_later_write_buried() {
+    let mut n = Node::new();
+    let entry: &[u8] = b"\x02e";
+    let first = n.write(A, b"v1");
+    intents_mark(n.txn(intents(T1, first, &[(A, put(b"t1")), (entry, IntentOp::Delete)])));
+    let aborted = |keys: &[&[u8]]| TxnOp::ResolveIntents {
+        txn: T1,
+        status: TxnStatus::Aborted,
+        commit_ts: Hlc { physical: 0, logical: 0 },
+        keys: keys.iter().map(|k| k.to_vec()).collect(),
+    };
+    intents_mark(n.txn(aborted(&[A])));
+    let (now, wall) = (n.now, n.wall());
+    let m = Box::new(SetWithEntry { doc: A.to_vec(), entry: entry.to_vec() });
+    let w = WriteReq { g: G, keys: vec![A.to_vec()], m, dedup: None, wc: MAJORITY };
+    let id = n.host.mutate(&mut n.core, w, now, wall);
+    let later = match n.answer(id) {
+        Ok(Reply::Mutated { ts, .. }) => ts,
+        other => panic!("not written: {other:?}"),
+    };
+    intents_mark(n.txn(aborted(&[entry])));
+    assert_eq!(versions_of(&n, entry), vec![(later, teseladb_lsm::Kind::Delete)]);
+}
