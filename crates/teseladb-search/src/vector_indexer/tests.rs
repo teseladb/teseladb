@@ -825,6 +825,33 @@ fn a_search_within_a_span_finds_its_keys_among_those_accepted() {
     assert_eq!(keys, [3, 4, 2]);
 }
 
+/// F018 of the functional tests: the segments of a collection with partitions follow the spans of each partition,
+/// with keys of other collections between them (025 FR-045), and their file reads back as written, vectors and
+/// graphs included. Before, a read back asked the segments to chain end to start and refused the file: the node took
+/// the index for one it had never built and embedded every document again from the start each time it read it back
+/// (an index written out of memory, a restart), and its lag never came down.
+#[test]
+fn segments_over_spans_with_gaps_read_back_whole() {
+    let mut ix = VectorIndexer::new(auto_definition());
+    let mut source = FakeSource::new(64);
+    ix.reshape(&[(vec![0], vec![20]), (vec![30], vec![50])]);
+    let keys = (0..20).chain(30..50);
+    ix.apply_with(keys.map(|i| body(i, format!("texto {i} palabra{}", i % 7))), &mut source);
+    let steps = source.steps();
+    let mark = teseladb_keys::Hlc { physical: 3, logical: 1 };
+    let files = ix.dump(mark);
+    assert_eq!(files.len(), 2);
+    let loaded = VectorIndexer::load(auto_definition(), &files).expect("loaded");
+    assert_eq!((loaded.len(), loaded.passages_indexed()), (ix.len(), ix.passages_indexed()));
+    let q = text_query("texto 33 palabra5");
+    assert_eq!(run(&loaded, &q), run(&ix, &q));
+    assert_eq!(source.steps(), steps, "nothing embedded again");
+    // Spans that overlap still make no index.
+    let mut overlapping = files.clone();
+    overlapping[1].start = vec![10];
+    assert!(VectorIndexer::load(auto_definition(), &overlapping).is_err());
+}
+
 pub(crate) mod derived;
 mod flat;
 mod late;

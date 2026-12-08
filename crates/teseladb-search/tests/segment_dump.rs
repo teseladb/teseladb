@@ -105,6 +105,30 @@ fn a_dumped_index_reads_back_whole() {
     }
 }
 
+/// F018 of the functional tests: the segments of a collection with partitions follow the spans of each partition,
+/// with keys of other collections between them (025 FR-045). Their file reads back as written. Before, a read
+/// back asked the segments to chain end to start and refused the file: the node took the index for one it had never
+/// built and embedded every document again from the start each time it read it back from its file (an index written
+/// out of memory, a restart).
+#[test]
+fn segments_over_spans_with_gaps_read_back_whole() {
+    let mut ix = Indexer::new(definition());
+    let spans = vec![(vec![0], vec![3]), (vec![4], vec![7])];
+    ix.reshape(&spans).expect("reshaped");
+    ix.apply([0, 1, 2, 4, 5, 6].into_iter().map(|i| (vec![i as u8], Some(doc(i)))))
+        .expect("indexed");
+    let files = ix.dump(MARK);
+    assert_eq!(files.len(), 2);
+    let back = Indexer::load(definition(), &files).expect("read back");
+    assert_eq!(back.contents(), ix.contents());
+    let spec = query("text", "t", "gato perro");
+    assert_eq!(scores(&back.search(&spec).unwrap()), scores(&ix.search(&spec).unwrap()));
+    // Spans that overlap still make no index.
+    let mut overlapping = files.clone();
+    overlapping[1].start = vec![2];
+    assert_eq!(Indexer::load(definition(), &overlapping).err(), Some(DumpError::Ranges));
+}
+
 #[test]
 fn a_loaded_index_keeps_indexing() {
     let mut a = filled();
