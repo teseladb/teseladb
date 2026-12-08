@@ -67,6 +67,10 @@ fn main() {
                 "a_drop_answers_at_once_while_the_ranges_of_its_collection_are_cut_and_moved",
                 a_drop_answers_at_once_while_the_ranges_of_its_collection_are_cut_and_moved,
             ),
+            (
+                "a_dropped_collection_keeps_no_document_once_its_drop_answered",
+                a_dropped_collection_keeps_no_document_once_its_drop_answered,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -865,6 +869,87 @@ fn a_drop_answers_at_once_while_the_ranges_of_its_collection_are_cut_and_moved()
     }
     drop(clients);
     assert!(wrong.is_empty(), "{} wrong answers: {wrong:#?}", wrong.len());
+    assert!(nodes.into_iter().map(NodeProc::stop).all(|s| s.success()));
+}
+
+/// How many times the purge test makes, fills, reads and drops its collection.
+#[cfg(target_os = "linux")]
+const PURGE_ROUNDS: usize = 96;
+
+/// The step of the pause between a collection's documents and its drop.
+#[cfg(target_os = "linux")]
+const PURGE_STEP: Duration = Duration::from_millis(300);
+
+/// The node log line of a purge that found documents of its dropped collection after its pass.
+#[cfg(target_os = "linux")]
+const KEPT: &str = "a dropped collection kept documents after its purge";
+
+/// The purge of a dropped collection leaves none of its documents (007 FR-042): the Rust driver's
+/// retryable-reads tests drop their collection, make it again, insert three documents with a
+/// retryable write, read them and drop it, each command on whichever node the pool picks; in one
+/// run the purge found the same three documents of a dropped collection again and again for 189 s
+/// (range just cut at the collection's second partition), its deletes answered and removing none.
+#[cfg(target_os = "linux")]
+fn a_dropped_collection_keeps_no_document_once_its_drop_answered() {
+    let opts = DevOpts { nodes: 3, cores: 2, port: 0, test_commands: false };
+    let nodes = teseladb_server::dev::start(
+        std::path::Path::new(env!("CARGO_BIN_EXE_teseladb")),
+        &opts,
+        None,
+    )
+    .unwrap();
+    changes_on_every_node(&nodes);
+    let _load = Load::start();
+    let admin_at = nodes[0].admin_addr().expect("an administration port").to_string();
+    let mut clients: Vec<Client> = nodes.iter().map(Client::new).collect();
+    let three = || {
+        let doc = |id: i32| Value::Document(Document::new().with("_id", id).with("x", id * 11));
+        Value::Array(vec![doc(1), doc(2), doc(3)])
+    };
+    let (mut wrong, mut kept) = (Vec::new(), Vec::new());
+    for round in 0..PURGE_ROUNDS {
+        let at = |k: usize| (round + k) % 3;
+        let lsid = Document::new().with(
+            "id",
+            Value::Binary { subtype: 4, bytes: vec![u8::try_from(round % 251).unwrap(); 16] },
+        );
+        prompt(&mut clients[at(0)], Document::new().with("drop", "rr"));
+        prompt(&mut clients[at(1)], Document::new().with("create", "rr"));
+        let insert = Document::new()
+            .with("insert", "rr")
+            .with("documents", three())
+            .with("lsid", lsid)
+            .with("txnNumber", 1i64)
+            .with("writeConcern", Document::new().with("w", "majority"));
+        prompt(&mut clients[at(2)], insert);
+        let distinct = Document::new().with("distinct", "rr").with("key", "x");
+        prompt(&mut clients[at(0)], distinct);
+        // The range of the collection's keys is cut at its second partition a moment after it is
+        // made (9 s in the driver's run on a loaded machine): the drop lands before, during and
+        // after that cut.
+        std::thread::sleep(PURGE_STEP * u32::try_from(round % 8).unwrap());
+        // In the driver's run ranges changed cores around it all the time.
+        if round % 2 == 0 {
+            for (g, core) in range_cores(&admin_at) {
+                if g > 0 {
+                    relocate(&admin_at, g, 1 - core);
+                }
+            }
+        }
+        let t = Instant::now();
+        let r = clients[at(1)].run("fresh", Document::new().with("drop", "rr"));
+        if !ok(&r) || t.elapsed() > PROMPT {
+            wrong.push(format!("round {round}: drop: {r:?} after {:?}", t.elapsed()));
+        }
+        // The log keeps its last lines only: each round looks at it.
+        for l in logged_lines(&nodes).into_iter().filter(|l| l.contains(KEPT)) {
+            if !kept.contains(&l) {
+                kept.push(l);
+            }
+        }
+    }
+    drop(clients);
+    assert!(wrong.is_empty() && kept.is_empty(), "{wrong:#?} {kept:#?}");
     assert!(nodes.into_iter().map(NodeProc::stop).all(|s| s.success()));
 }
 

@@ -533,6 +533,97 @@ fn same_options(
     Err(CommandError::new(NAMESPACE_EXISTS, msg))
 }
 
+/// Passes a purge makes over one number of a dropped collection before it gives up on the
+/// documents its deletes leave.
+const PURGE_PASSES: usize = 3;
+
+/// The node log line of a purge that found documents of its dropped collection after a pass.
+pub const PURGE_LEFT: &str = "a dropped collection kept documents after its purge";
+
+/// Deletes the documents of `span`, number `number` of a dropped collection, in passes of one read
+/// of each key; after a pass that deleted something, a read of the span from its first key finds
+/// nothing (007 FR-042). What it finds goes to the node's log, with the versions a read of those
+/// keys gives, and the next pass deletes it again; past [`PURGE_PASSES`] the drop fails naming the
+/// number, instead of answering with documents no read reaches any more.
+fn purge_number<B: Backend + ?Sized>(
+    backend: &mut B,
+    (w, rules): (&mut Writer, &Rules),
+    number: u32,
+    span: &(Vec<u8>, Vec<u8>),
+) -> Result<(), CommandError> {
+    for pass in 1..=PURGE_PASSES {
+        if !delete_pass(backend, (w, rules), span)? {
+            return Ok(());
+        }
+        let left =
+            backend.scan(&span.0, &span.1, super::crud::MODIFY_CHUNK_KEYS, ReadConcern::Local)?;
+        if left.is_empty() {
+            return Ok(());
+        }
+        note_left(backend, number, pass, &left);
+    }
+    let msg = format!(
+        "documents of collection number {number} stayed after {PURGE_PASSES} passes of the purge of its drop"
+    );
+    Err(CommandError::new(crate::error::INTERNAL_ERROR, msg))
+}
+
+/// One pass of the purge over `span`: each part read after the last key of the one before and
+/// deleted; whether it read a document.
+fn delete_pass<B: Backend + ?Sized>(
+    backend: &mut B,
+    (w, rules): (&mut Writer, &Rules),
+    (start, end): &(Vec<u8>, Vec<u8>),
+) -> Result<bool, CommandError> {
+    let (mut from, mut read) = (start.clone(), false);
+    loop {
+        let rows = backend.scan(&from, end, super::crud::MODIFY_CHUNK_KEYS, ReadConcern::Local)?;
+        let Some((last, _)) = rows.last() else { return Ok(read) };
+        read = true;
+        from = last.iter().copied().chain([0]).collect();
+        let keys: Vec<Vec<u8>> = rows.into_iter().map(|(k, _)| k).collect();
+        let mutation = DocMutation::Delete {
+            filter: Document::new(),
+            multi: true,
+            image: Image::None,
+            rules: rules.clone(),
+        };
+        // A delete the range refused answers with its error, as the command's: the pass does not
+        // go on past documents it left.
+        let written = w.write(backend, &Bound { mutation, keys }, 0)?;
+        if let Some(refused) = written.errors.into_iter().next() {
+            return Err(refused.error);
+        }
+    }
+}
+
+/// Writes to the node's log the documents `left` that pass `pass` of a purge of number `number`
+/// left, with their versions as a read of their keys gives them now.
+fn note_left<B: Backend + ?Sized>(
+    backend: &mut B,
+    number: u32,
+    pass: usize,
+    left: &[(Vec<u8>, Vec<u8>)],
+) {
+    let keys: Vec<Vec<u8>> = left.iter().map(|(k, _)| k.clone()).collect();
+    let hex: Vec<String> =
+        keys.iter().map(|k| k.iter().map(|b| format!("{b:02x}")).collect()).collect();
+    let versions = match backend.read_versions(&keys) {
+        Ok((ts, found)) => {
+            let found: Vec<_> =
+                found.iter().map(|v| v.as_ref().map(|(t, b)| (*t, b.len()))).collect();
+            format!("at {ts:?}: {found:?}")
+        }
+        Err(e) => e.errmsg,
+    };
+    let attr = Document::new()
+        .with("number", i64::from(number))
+        .with("pass", i64::try_from(pass).unwrap_or(i64::MAX))
+        .with("keys", format!("{hex:?}"))
+        .with("versions", versions);
+    backend.log_warning(0, PURGE_LEFT, &attr);
+}
+
 /// Deletes the documents of dropped collection `c`, then tells Group 0 (`Purged`).
 pub fn purge<B: Backend + ?Sized>(
     backend: &mut B,
@@ -547,28 +638,11 @@ pub fn purge<B: Backend + ?Sized>(
     // key of the one before: every node applied the drop before it answered (007 FR-001), so no
     // write adds a document behind the pass. Read again from the first key after each part, a
     // document the deletes did not remove was read and deleted again without end (in the Rust
-    // driver's runs, the same three documents about ten times a second for 189 s).
+    // driver's runs, the same three documents about ten times a second for 189 s). A read from
+    // the first key after the pass checks that nothing was left ([`purge_number`]).
     for number in super::crud::partitions_of(c)?.numbers() {
-        let (mut from, end) = documents_of(&CollectionEntry { id: number, ..c.clone() });
-        loop {
-            let rows =
-                backend.scan(&from, &end, super::crud::MODIFY_CHUNK_KEYS, ReadConcern::Local)?;
-            let Some((last, _)) = rows.last() else { break };
-            from = last.iter().copied().chain([0]).collect();
-            let keys: Vec<Vec<u8>> = rows.into_iter().map(|(k, _)| k).collect();
-            let mutation = DocMutation::Delete {
-                filter: Document::new(),
-                multi: true,
-                image: Image::None,
-                rules: rules.clone(),
-            };
-            // A delete the range refused answers with its error, as the command's: the pass does
-            // not go on past documents it left.
-            let written = w.write(backend, &Bound { mutation, keys }, 0)?;
-            if let Some(refused) = written.errors.into_iter().next() {
-                return Err(refused.error);
-            }
-        }
+        let span = documents_of(&CollectionEntry { id: number, ..c.clone() });
+        purge_number(backend, (&mut w, &rules), number, &span)?;
     }
     super::capped::purge(backend, ns, c)?;
     backend.catalog_write(CatalogCommand::Purged { id: c.id })?;

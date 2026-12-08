@@ -391,8 +391,12 @@ fn a_drop_goes_over_each_key_of_its_collection_once() {
         }
     }));
     let r = guarded(&mut m, doc(&[("drop", s("once"))]));
-    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
     assert!(scans.get() <= PURGE_SCANS, "{} scans", scans.get());
+    // A document the deletes leave is no document a dropped collection may keep (007 FR-042):
+    // the drop says so instead of answering with it left where nothing reaches it.
+    assert_eq!(field(&r, "ok"), &Value::Double(0.0), "{r:?}");
+    let msg = format!("{:?}", r.get("errmsg"));
+    assert!(msg.contains("stayed after"), "{r:?}");
 }
 
 #[test]
