@@ -356,20 +356,24 @@ impl Built {
         }
     }
 
-    /// These segments as files covering the versions up to their mark (FR-012): `None` for an
-    /// index on a view, and for a `vectorSearch` index without automatic embedding fields, which a
-    /// replica builds from the documents. Those of a `vectorSearch` index carry their embedded
-    /// vectors (026 FR-035), which nobody embeds again.
+    /// These segments as files covering the versions up to their mark (FR-012), of a finished build: `None` for an
+    /// index on a view. Those of a `vectorSearch` index carry their embedded vectors (026 FR-035), which nobody embeds
+    /// again; those of one without automatic embedding fields carry its documents, whose graph is linked again when
+    /// the file is read, so that a restart does not read every document from the ranges again (F008).
     fn shipped(&self) -> Option<Shipped> {
         if self.view.is_some() {
             return None;
         }
         let files = match &self.indexer {
             Segments::Search(ix) => ix.dump(self.applied),
-            Segments::Vector(ix) if self.embeds => ix.dump(self.applied),
-            Segments::Vector(_) => return None,
+            Segments::Vector(ix) => ix.dump(self.applied),
         };
-        Some(Shipped { collection: self.collection, version: self.version, files })
+        Some(Shipped {
+            collection: self.collection,
+            version: self.version,
+            files,
+            unfinished: false,
+        })
     }
 }
 
@@ -478,10 +482,9 @@ fn memory_of(built: &Built) -> u64 {
 }
 
 /// Whether `built`'s segments can leave memory for their file (012 FR-013): those with a file to come back from,
-/// which [`Built::shipped`] writes. An index on a view, and a `vectorSearch` index without automatic embedding fields,
-/// which a replica builds from the documents, stay.
+/// which [`Built::shipped`] writes. An index on a view stays.
 fn can_write_out(built: &Built) -> bool {
-    built.view.is_none() && (matches!(built.indexer, Segments::Search(_)) || built.embeds)
+    built.view.is_none()
 }
 
 /// The segment files of a `search` index as one node sends them to a new replica with the SST
@@ -495,6 +498,10 @@ pub struct Shipped {
     pub version: u32,
     /// The segments, in key order.
     pub files: Vec<SegmentFile>,
+    /// Whether they are those of a build that has not ended (026 FR-032): a node that starts with such a file goes on
+    /// building from its mark, and the index is not `READY` until the build ends. The file of a finished build, as
+    /// every file written before this mark existed, has no such byte.
+    pub unfinished: bool,
 }
 
 /// What `statusDetail` says of an index this node built: the version it serves, when it was
@@ -522,6 +529,43 @@ impl SearchIndexes {
             .or_else(|| self.borrowed.get(id).cloned())
             .or_else(|| self.out.get(id).cloned())
             .or_else(|| self.failed.get(id).cloned())
+    }
+
+    /// What this node serves of `entry`, a search index of the catalog, once a file read from its directory at start
+    /// is taken ([`SearchIndexes::adopt`]).
+    pub fn served_entry(&mut self, entry: &SearchIndexEntry) -> Option<Served> {
+        self.adopt(entry);
+        self.served(&entry.id)
+    }
+
+    /// Takes the file of `entry` that this node read from its directory at start as the segments of an index written
+    /// out of memory (FR-012, 012 FR-013), when it holds a finished build of the definition version the catalog gives:
+    /// the index is `READY` at once, the builder does not build it again, and the first operation that needs it reads
+    /// the file back and applies what the ranges wrote after its mark. Before, the node served nothing until the
+    /// builder had built the index again, and its queries were refused for seconds after every restart (F008). The
+    /// file of a build that had not ended stays for the builder, which goes on from it (026 FR-032).
+    fn adopt(&mut self, entry: &SearchIndexEntry) {
+        let id = entry.id;
+        let finished =
+            self.received.get(&id).is_some_and(|s| !s.unfinished && s.version == entry.version);
+        let served_here = self.built.contains_key(&id)
+            || self.borrowed.contains_key(&id)
+            || self.out.contains_key(&id);
+        if !finished || served_here || self.store.is_none() || !self.from_disk.contains(&id) {
+            return;
+        }
+        // A definition the node cannot read leaves the file to the builder, which fails the index with the reason.
+        let Ok((_, definition, _)) = definition_of(entry) else { return };
+        self.received.remove(&id);
+        self.from_disk.remove(&id);
+        let served = Served {
+            version: entry.version,
+            defined_ms: entry.defined_ms,
+            definition,
+            pins: entry.models.clone(),
+            failure: None,
+        };
+        self.out.insert(id, served);
     }
 
     /// Whether the segments of index `id` are in memory (not written out to keep within the
@@ -758,9 +802,8 @@ impl SearchIndexes {
     }
 
     /// The segment files of index `id` as this node built them, covering the versions up to
-    /// the mark it applied (FR-012): `None` for an index it has not built, one on a view or a
-    /// `vectorSearch` index without automatic embedding fields, which a replica builds from the
-    /// documents (see [`Built::shipped`]).
+    /// the mark it applied (FR-012): `None` for an index it has not built or one on a view (see
+    /// [`Built::shipped`]).
     pub fn ship(&self, id: &[u8; 12]) -> Option<Shipped> {
         self.built.get(id)?.shipped()
     }
@@ -814,6 +857,9 @@ impl Shipped {
         for f in &self.files {
             e.bytes(&f.start).bytes(&f.end).bytes(&f.bytes);
         }
+        if self.unfinished {
+            e.u8(UNFINISHED_BUILD);
+        }
         e.finish()
     }
 
@@ -830,10 +876,17 @@ impl Shipped {
             let (start, end) = (d.bytes()?.to_vec(), d.bytes()?.to_vec());
             files.push(SegmentFile { start, end, bytes: d.bytes()?.to_vec() });
         }
+        let unfinished = d.remaining() > 0;
+        if unfinished && d.u8()? != UNFINISHED_BUILD {
+            return Err(teseladb_types::DecodeError::InvalidValue { offset: d.position() - 1 });
+        }
         d.finish()?;
-        Ok((id, Shipped { collection, version, files }))
+        Ok((id, Shipped { collection, version, files, unfinished }))
     }
 }
+
+/// The byte after the segments of the file of a build that has not ended ([`Shipped::unfinished`]).
+const UNFINISHED_BUILD: u8 = 1;
 
 /// The segments of `entry` that arrived with the SST files, when they serve its
 /// version and other analyzers did not make them, with the mark they cover.
@@ -996,6 +1049,8 @@ fn index_at<B: Backend + ?Sized, R>(
     if !lock(shared).search.background {
         return with_built(backend, shared, read, synonyms, f);
     }
+    // A file the node kept before a restart serves at once, caught up below (F008).
+    lock(shared).search.adopt(entry);
     let mut built = match borrow(backend, shared, &entry.id)? {
         Some(b) => b,
         None => {
@@ -1113,6 +1168,8 @@ impl BuildProgress {
             return Ok(());
         }
         let (Some(store), Some(shipped)) = (&search.store, built.shipped()) else { return Ok(()) };
+        // The build has not ended: a restart goes on from this file and the index is not `READY` yet.
+        let shipped = Shipped { unfinished: true, ..shipped };
         store.put(&entry.id, &shipped.encode(&entry.id)).map_err(|e| {
             CommandError::new(INTERNAL_ERROR, format!("cannot write a search segment: {e}"))
         })?;
@@ -2543,7 +2600,7 @@ mod tests {
         let shared = Shared::default();
         let files = std::sync::Arc::new(Files::default());
         let (read_at_start, snapshot, built_here) = ([1; 12], [2; 12], [3; 12]);
-        let shipped = Shipped { collection: 1, version: 0, files: Vec::new() };
+        let shipped = Shipped { collection: 1, version: 0, files: Vec::new(), unfinished: false };
         assert!(lock(&shared).search.restore(&shipped.encode(&read_at_start)));
         files.put(&read_at_start, &shipped.encode(&read_at_start)).expect("on disk");
         lock(&shared).search.set_store(files.clone());

@@ -72,6 +72,12 @@ harness = false
 name = "embed_build"
 harness = false
 
+# Its own `main`: search indexes of the three kinds answer at once after a restart of their node, killed or stopped
+# (011 FR-012, finding F008).
+[[test]]
+name = "search_restart"
+harness = false
+
 # Its own `main`: an `autoEmbed` index without `numDimensions` takes the model's on a node in a process of its own.
 [[test]]
 name = "embed_dimensions"

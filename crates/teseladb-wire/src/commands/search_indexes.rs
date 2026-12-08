@@ -593,7 +593,7 @@ pub fn build_pending<B: Backend + ?Sized>(
         release_left(backend, shared, &coll, &entries)?;
         let mut held = None;
         for e in entries {
-            if lock(shared).search.served(&e.id).is_some_and(|s| s.version == e.version) {
+            if lock(shared).search.served_entry(&e).is_some_and(|s| s.version == e.version) {
                 // Built before a restart, or a report that failed: told again until Group 0 has it.
                 replaced(backend, shared, &coll, &e)?;
                 // An index that embeds keeps embedding the versions written after its build, also when no query
@@ -827,8 +827,8 @@ pub fn listed<B: Backend + ?Sized>(
         .into_iter()
         .map(|e| {
             let (served, building) = {
-                let indexes = lock(shared);
-                (indexes.search.served(&e.id), indexes.search.building(&e.id))
+                let mut indexes = lock(shared);
+                (indexes.search.served_entry(e), indexes.search.building(&e.id))
             };
             let embedding = models
                 .as_ref()

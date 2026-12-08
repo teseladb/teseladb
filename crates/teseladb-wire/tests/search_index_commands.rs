@@ -2024,15 +2024,30 @@ fn the_segments_of_an_auto_embed_index_carry_their_vectors() {
     lock(&m.shared).search = fresh;
     assert_eq!(batch(&agg(&mut m, "c".into(), pipeline)), before);
     assert_eq!(m.embed_documents_asked.len(), asked, "the vectors came with the files");
-    // A `vectorSearch` index without automatic embedding fields is built from the documents.
+    // A `vectorSearch` index without automatic embedding fields has its file too, with its documents (F008): a node
+    // that takes it links the graph again from them and serves the same answer.
+    insert(
+        &mut m,
+        vec![doc(&[
+            ("_id", 14.into()),
+            ("v", Value::Array(vec![Value::Double(1.0), Value::Double(0.0)])),
+        ])],
+    );
     let vector = Document::new()
         .with("type", "vector")
         .with("path", "v")
         .with("numDimensions", 2)
         .with("similarity", "euclidean");
     let plain = id_bytes(&id_of(&create(&mut m, "c", vec![vector_index("ve", vec![vector])]), 0));
-    batch(&search(&mut m, "c", "$vectorSearch", vector_query("ve", &[1.0, 0.0])));
-    assert!(lock(&m.shared).search.ship(&plain).is_none());
+    let near = || vector_query("ve", &[1.0, 0.0]);
+    let first = batch(&search(&mut m, "c", "$vectorSearch", near()));
+    assert_eq!(first.len(), 1, "{first:?}");
+    let file =
+        lock(&m.shared).search.ship(&plain).expect("the index ships its documents").encode(&plain);
+    let mut again = SearchIndexes::default();
+    assert!(again.restore(&file));
+    lock(&m.shared).search = again;
+    assert_eq!(batch(&search(&mut m, "c", "$vectorSearch", near())), first);
 }
 
 /// The segment files a snapshot over every key takes from the search indexes of `shared`: those in memory and those

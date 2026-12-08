@@ -409,7 +409,7 @@ mod tests {
     }
 
     fn shipped() -> Shipped {
-        Shipped { collection: 7, version: 2, files: Vec::new() }
+        Shipped { collection: 7, version: 2, files: Vec::new(), unfinished: false }
     }
 
     fn put(b: &[u8]) -> Change {
