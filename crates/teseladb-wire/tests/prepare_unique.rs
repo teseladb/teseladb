@@ -459,6 +459,18 @@ fn the_duplicates_of_an_index_with_buckets_are_found_after_its_bucket() {
     assert_eq!(r.get("violations"), Some(&violations(vec![vec![1, 2], vec![3, 4]])));
 }
 
+/// Documents with the same value whose `_id`s fall in different buckets are one group: the entries
+/// of one value are not next to each other in the index, one run of them in each bucket.
+#[test]
+fn the_duplicates_of_one_value_in_several_buckets_are_one_group() {
+    let mut m = Mem::new();
+    insert(&mut m, (1..=8).map(|id| one(id, "b", 1)).collect());
+    create(&mut m, index("b").with("teselaBuckets", 8).with("prepareUnique", true));
+    let r = coll_mod(&mut m, named("b_1").with("unique", true));
+    assert_eq!(error(&r), (359, CANNOT_CONVERT.into()), "{r:?}");
+    assert_eq!(r.get("violations"), Some(&violations(vec![(1..=8).collect()])));
+}
+
 /// The guard keys of collection 1's index `id`: where a write keeps the versions of its values.
 fn guard_range(m: &Mem, id: u32) -> Vec<u8> {
     let coll = m.catalog.collections.values().next().map(|c| c.id).unwrap_or(0);

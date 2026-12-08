@@ -526,3 +526,28 @@ fn validate_finds_nothing_wrong_in_a_collection_over_four_partitions() {
     assert_eq!(field(&r, "valid"), &Value::from(true), "{r:?}");
     assert_eq!(field(&r, "nrecords"), &Value::Int32(3000), "{r:?}");
 }
+
+/// The conversion of a prepared index to `unique` in a collection over four partitions (009 FR-004, the
+/// `modifyCollection-errorResponse` test of the drivers): the documents that share a value are in different
+/// partitions, and their entries under different collection numbers are still one group. Before, the groups
+/// compared the entries with their collection number, found none, and the unique build answered 11000.
+#[test]
+fn the_conversion_lists_the_duplicates_of_every_partition() {
+    let mut m = Mem::new();
+    fill_with(&mut m, "spread", 4, 40);
+    let by_v = d(&[("keyPattern", d(&[("v", 1.into())])), ("prepareUnique", true.into())]);
+    let r = guarded(&mut m, doc(&[("collMod", s("spread")), ("index", by_v)]));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    let to_unique = d(&[("keyPattern", d(&[("v", 1.into())])), ("unique", true.into())]);
+    let r = guarded(&mut m, doc(&[("collMod", s("spread")), ("index", to_unique)]));
+    assert_eq!(field(&r, "code"), &Value::Int32(359), "{r:?}");
+    // `v` is `_id % 17`: 17 groups of `_id`s, in the order of the values, each in `_id` order.
+    let groups: Vec<Value> = (0..17)
+        .map(|v: i32| {
+            let ids = (0..40).filter(|i| i % 17 == v).map(Value::Int32).collect();
+            d(&[("ids", Value::Array(ids))])
+        })
+        .filter(|g| matches!(field_of(g, "ids"), Value::Array(ids) if ids.len() > 1))
+        .collect();
+    assert_eq!(field(&r, "violations"), &Value::Array(groups), "{r:?}");
+}
