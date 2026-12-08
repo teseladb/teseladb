@@ -49,6 +49,14 @@ fn main() {
                 "commands_on_the_build_s_core_answer_while_it_builds",
                 commands_on_the_build_s_core_answer_while_it_builds,
             ),
+            (
+                "commands_answer_while_a_changed_vector_index_writes_its_file",
+                commands_answer_while_a_changed_vector_index_writes_its_file,
+            ),
+            (
+                "commands_answer_while_a_changed_search_index_writes_its_file",
+                commands_answer_while_a_changed_search_index_writes_its_file,
+            ),
         ],
         &[("one", node)],
     );
@@ -344,4 +352,134 @@ fn commands_on_the_build_s_core_answer_while_it_builds() {
         "a document of the first third of the build took {first:?}, of the last {last:?}: {marks:?}"
     );
     assert!(n.stop().success());
+}
+
+/// Documents deleted and documents given a new text after the build in
+/// [`commands_answer_while_a_changed_index_writes_its_file`]: more than the changes after which the index writes its
+/// file again (1,024), fewer than the share of tombstones after which a segment is built again (a quarter).
+#[cfg(target_os = "linux")]
+const DELETED: i32 = 1_500;
+#[cfg(target_os = "linux")]
+const CHANGED: i32 = 500;
+
+/// When the newest segment file under the data directory `dir` was last written.
+#[cfg(target_os = "linux")]
+fn newest_file(dir: &std::path::Path) -> Option<std::time::SystemTime> {
+    let entries = std::fs::read_dir(dir.join("search")).ok()?;
+    let files = entries.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "seg"));
+    files.filter_map(|e| e.metadata().ok()?.modified().ok()).max()
+}
+
+/// A `search` index named `name` over `t` whose field embeds its value with [`MODEL`] in 4 dimensions.
+#[cfg(target_os = "linux")]
+fn create_search(c: &mut Client, name: &str) {
+    let field = Document::new()
+        .with("type", "autoEmbed")
+        .with("model", MODEL)
+        .with("modality", "text")
+        .with("numDimensions", 4);
+    let mappings =
+        Document::new().with("dynamic", false).with("fields", Document::new().with("t", field));
+    let spec = Document::new()
+        .with("name", name)
+        .with("type", "search")
+        .with("definition", Document::new().with("mappings", mappings));
+    let r = c.run(
+        "db",
+        Document::new()
+            .with("createSearchIndexes", "c")
+            .with("indexes", Value::Array(vec![Value::Document(spec)])),
+    );
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+}
+
+/// Runs `cmd` on `db` and checks that it succeeded.
+#[cfg(target_os = "linux")]
+fn run_ok(c: &mut Client, cmd: Document) {
+    let r = c.run("db", cmd);
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+}
+
+/// 026 FR-028: once an index embedding [`MANY`] documents is built on the node's only core, [`DELETED`] documents are
+/// deleted and [`CHANGED`] given a new text, and the index writes its file again with the changes: `$listSearchIndexes`
+/// and a `find` timed from the changes until a while after that write answer within the bounds of
+/// [`commands_on_the_build_s_core_answer_while_it_builds`]. The write linked the file's graph over every passage again
+/// on the core, under the sessions' lock: for a `vectorSearch` index because the segment had tombstones, for a `search`
+/// index always (lane e026-jt).
+#[cfg(target_os = "linux")]
+fn commands_answer_while_a_changed_index_writes_its_file(kind: &str) {
+    use std::time::Instant;
+    let d = common::DataDir::new(&format!("embed-changed-{kind}"));
+    let n = start_self("one", &[], Some(&d.0), &[]);
+    assert!(n.wait_ready(common::READY));
+    let mut c = Client::new(&n);
+    load(&mut c, &static_file());
+    let text = "gato perro ".repeat(REPEATS);
+    for chunk in (1..=MANY).collect::<Vec<_>>().chunks(1_000) {
+        let docs = chunk.iter().map(|&i| Document::new().with("_id", i).with("t", text.as_str()));
+        insert(&mut c, docs.collect());
+    }
+    match kind {
+        "search" => create_search(&mut c, "big"),
+        _ => create(&mut c, "big", 4),
+    }
+    let end = Instant::now() + 4 * common::READY;
+    until("the index READY with its file", || {
+        assert!(Instant::now() < end, "the build did not end");
+        (index_ready(&mut c, "big") && newest_file(&d.0).is_some()).then_some(())
+    });
+    let built = newest_file(&d.0);
+    let deleted = Document::new().with("_id", Document::new().with("$lte", DELETED));
+    let delete = Document::new().with("q", deleted).with("limit", 0);
+    let changed = Document::new()
+        .with("_id", Document::new().with("$gt", DELETED).with("$lte", DELETED + CHANGED));
+    let new_text = Document::new().with("$set", Document::new().with("t", "perro gato raton"));
+    let update = Document::new().with("q", changed).with("u", new_text).with("multi", true);
+    run_ok(
+        &mut c,
+        Document::new()
+            .with("delete", "c")
+            .with("deletes", Value::Array(vec![Value::Document(delete)])),
+    );
+    run_ok(
+        &mut c,
+        Document::new()
+            .with("update", "c")
+            .with("updates", Value::Array(vec![Value::Document(update)])),
+    );
+    // Until a while after the index wrote its file again.
+    let (mut listings, mut finds) = (Vec::new(), Vec::new());
+    let mut written: Option<Instant> = None;
+    let mut i = DELETED + CHANGED;
+    loop {
+        assert!(Instant::now() < end, "the index did not write its file again: {built:?}");
+        listings.push(timed(&mut c, list_stage("big")).1);
+        i = (i - DELETED - CHANGED) % (MANY - DELETED - CHANGED) + DELETED + CHANGED + 1;
+        finds.push(find_one(&mut c, i));
+        match written {
+            Some(at) if at.elapsed() > Duration::from_secs(2) => break,
+            Some(_) => {}
+            None => written = (newest_file(&d.0) > built).then(Instant::now),
+        }
+    }
+    let seen = (listings.len(), finds.len());
+    let (listing_p99, find_p99) = (p99(&mut listings), p99(&mut finds));
+    let longest = (listings.last().copied(), finds.last().copied());
+    let shown = format!(
+        "after the changes: p99 of $listSearchIndexes {listing_p99:?}, of find {find_p99:?} over {seen:?}, longest \
+         {longest:?}"
+    );
+    assert!(listing_p99 <= ANSWER_P99 && find_p99 <= ANSWER_P99, "{shown}");
+    assert!(longest.0.max(longest.1).is_some_and(|l| l <= ANSWER_LONGEST), "{shown}");
+    assert!(n.stop().success());
+}
+
+#[cfg(target_os = "linux")]
+fn commands_answer_while_a_changed_vector_index_writes_its_file() {
+    commands_answer_while_a_changed_index_writes_its_file("vector");
+}
+
+#[cfg(target_os = "linux")]
+fn commands_answer_while_a_changed_search_index_writes_its_file() {
+    commands_answer_while_a_changed_index_writes_its_file("search");
 }
