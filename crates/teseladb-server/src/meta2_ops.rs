@@ -143,56 +143,69 @@ impl Meta2Ops {
     /// The duties of this core's leaders: the seed of a `Meta2` range and its `Meta2Seeded`, its
     /// replicas following Group 0's, and on Group 0's leader the cluster facts and the handoff.
     pub fn step(&mut self, core: &mut MultiRaftCore<CoreSm>, now: Nanos) -> Vec<Send> {
-        let Some(g0) = group0(core).cloned() else { return Vec::new() };
         let mut out = Vec::new();
-        let voters = core.conf(GROUP0).map(|c| c.voters.clone()).unwrap_or_default();
-        if let Some(m1) = &g0.meta1 {
-            for r in &m1.ranges {
-                if leads(core, r.group) {
-                    self.lead(core, (&g0, &voters), r.group, now, &mut out);
+        let mut changes = Vec::new();
+        // Group 0's state is read where it is, and the configuration changes are proposed after:
+        // a copy of it at each step, its catalog's history included, held core 0 of tdb2 for up
+        // to a second per step once the C# suite had made thousands of collections (026 drivers'
+        // battery, 7-12-2026).
+        {
+            let core: &MultiRaftCore<CoreSm> = core;
+            let Some(g0) = group0(core) else { return out };
+            let voters = core.conf(GROUP0).map(|c| c.voters.clone()).unwrap_or_default();
+            if let Some(m1) = &g0.meta1 {
+                for r in &m1.ranges {
+                    if leads(core, r.group) {
+                        let change = self.lead(core, (g0, &voters), r.group, now, &mut out);
+                        changes.extend(change.map(|cc| (r.group, cc)));
+                    }
                 }
             }
+            if leads(core, GROUP0) {
+                self.facts(core, g0, now, &mut out);
+                self.handoff(g0, &voters, now, &mut out);
+            }
         }
-        if leads(core, GROUP0) {
-            self.facts(core, &g0, now, &mut out);
-            self.handoff(&g0, &voters, now, &mut out);
+        for (g, cc) in changes {
+            // A refused change (one already in flight) is proposed again later.
+            let _ = core.propose_conf_change(g, cc, now);
         }
         out
     }
 
-    /// The duties of the leader of `Meta2` range `g`.
+    /// The duties of the leader of `Meta2` range `g`; the configuration change it proposes.
     fn lead(
         &mut self,
-        core: &mut MultiRaftCore<CoreSm>,
+        core: &MultiRaftCore<CoreSm>,
         (g0, voters): (&Group0Sm, &[NodeId]),
         g: GroupId,
         now: Nanos,
         out: &mut Vec<Send>,
-    ) {
-        let Some(sm) = core.state_machine(g).and_then(CoreSm::meta2) else { return };
+    ) -> Option<ConfChange> {
+        let sm = core.state_machine(g).and_then(CoreSm::meta2)?;
         let seeded_here = sm.seeded;
         let recorded = g0.meta1.as_ref().is_some_and(|m| m.seeded.contains(&g));
         if !seeded_here {
             if let Some(born) = Meta2Sm::seed(g0, g).filter(|_| self.may(g, Duty::Seed, now)) {
                 out.push(Send::Meta2(g, Meta2Sm::seed_command(&born)));
             }
-            return;
+            return None;
         }
         if !recorded && self.may(g, Duty::Seeded, now) {
             out.push(Send::Group0(Group0Command::Meta2Seeded { group: g }));
         }
-        self.follow(core, (g0, voters), g, now);
+        self.follow(core, (g0, voters), g, now)
     }
 
     /// One change that brings the replicas of `Meta2` range `g` closer to Group 0's.
     fn follow(
         &mut self,
-        core: &mut MultiRaftCore<CoreSm>,
+        core: &MultiRaftCore<CoreSm>,
         (g0, voters): (&Group0Sm, &[NodeId]),
         g: GroupId,
         now: Nanos,
-    ) {
-        let Some(conf) = core.conf(g).cloned() else { return };
+    ) -> Option<ConfChange> {
+        let conf = core.conf(g)?;
         let want = members(g0, voters);
         let has = |n: &NodeId| conf.voters.contains(n) || conf.learners.contains(n);
         let change = want
@@ -210,10 +223,7 @@ impl Meta2Ops {
                 let extra = conf.voters.iter().chain(&conf.learners).find(|n| !wanted(n));
                 extra.map(|n| ConfChange { kind: ConfChangeKind::Remove, node: *n })
             });
-        if let Some(cc) = change.filter(|_| self.may(g, Duty::Conf, now)) {
-            // A refused change (one already in flight) is proposed again later.
-            let _ = core.propose_conf_change(g, cc, now);
-        }
+        change.filter(|_| self.may(g, Duty::Conf, now))
     }
 
     /// Group 0's leader hands every seeded `Meta2` range the cluster facts when they changed.
@@ -396,7 +406,7 @@ mod tests {
             9,
             &Group0Command::SetNodeState { node: NodeId(3), state: NodeState::Removed },
         );
-        let mut core = core_with(sm.clone(), Some(born));
+        let core = core_with(sm.clone(), Some(born));
         let mut ops = Meta2Ops::default();
         let now = Nanos::from_secs(1);
         // A removed node is no member.
@@ -405,9 +415,11 @@ mod tests {
             vec![(NodeId(1), ReplicaRole::Voter), (NodeId(2), ReplicaRole::Learner)]
         );
         // Node 2 learns but Group 0 makes it a voter: it is promoted; later an unknown one goes.
-        ops.follow(&mut core, (&sm, &[NodeId(1), NodeId(2)]), m2, now);
-        ops.follow(&mut core, (&sm, &[NodeId(1), NodeId(2)]), m2, now);
-        ops.follow(&mut core, (&sm, &[NodeId(1)]), GroupId(99), now);
+        let promote = ops.follow(&core, (&sm, &[NodeId(1), NodeId(2)]), m2, now);
+        let promoted = ConfChange { kind: ConfChangeKind::PromoteLearner, node: NodeId(2) };
+        assert_eq!(promote, Some(promoted));
+        assert_eq!(ops.follow(&core, (&sm, &[NodeId(1), NodeId(2)]), m2, now), None, "RETRY");
+        assert_eq!(ops.follow(&core, (&sm, &[NodeId(1)]), GroupId(99), now), None, "no group");
         let mut out = Vec::new();
         ops.facts(&core, &sm, now, &mut out);
         assert!(
@@ -418,13 +430,13 @@ mod tests {
         assert_eq!(out.len(), 1, "not again before RETRY");
         // A leader whose replica is not seeded proposes the seed, once per RETRY.
         let (sm, m2) = handed();
-        let mut core = core_with(sm.clone(), Some(Meta2Sm::new(m2)));
+        let core = core_with(sm.clone(), Some(Meta2Sm::new(m2)));
         let mut out = Vec::new();
-        ops.lead(&mut core, (&sm, &[NodeId(1)]), m2, now, &mut out);
-        ops.lead(&mut core, (&sm, &[NodeId(1)]), m2, now, &mut out);
+        assert_eq!(ops.lead(&core, (&sm, &[NodeId(1)]), m2, now, &mut out), None, "no change");
+        ops.lead(&core, (&sm, &[NodeId(1)]), m2, now, &mut out);
         assert!(matches!(out[..], [Send::Meta2(_, Meta2Command::Seed(_))]), "{out:?}");
         // A group that is no Meta2 range has no duty.
-        ops.lead(&mut core, (&sm, &[NodeId(1)]), GROUP0, now, &mut out);
+        ops.lead(&core, (&sm, &[NodeId(1)]), GROUP0, now, &mut out);
         assert_eq!(out.len(), 1);
         // A Group 0 that handed over already proposes no handoff.
         ops.handoff(&sm, &[NodeId(1)], now, &mut out);

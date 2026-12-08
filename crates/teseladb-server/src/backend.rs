@@ -870,6 +870,8 @@ impl ServerBackend {
         let mut pinned: Option<(Hlc, TxnView)> = None;
         // The range and generation that refused the key as outside it, how often in a row, and since when.
         let mut refused: Option<OutOfRangeRun> = None;
+        // The range and generation found ahead of the table, once a run of refusals reached its bound.
+        let mut ahead: Option<(teseladb_types::GroupId, u64)> = None;
         // A `primaryPreferred` read tries the range's leader first (007 FR-013).
         let mut leader_first = leader_first::LeaderFirst::new(self.read_pref.as_ref());
         loop {
@@ -977,8 +979,14 @@ impl ServerBackend {
                 log_out_of_range(&run, key);
                 // A range with a cut Group 0 has not completed refuses the keys past it until this node's copy
                 // completes the cut: the table is behind, so the request waits for it up to its deadline (007 FR-007).
+                // A range that applied a cut this node's table does not have yet refuses the key the table still
+                // gives it: the table is behind, and the request waits for it up to its deadline too. Asked once per
+                // run, only when the bound is reached.
                 if run.exhausted(Instant::now()) && !self.h.routes.cut_pending(at.0) {
-                    return Err(run.error(key));
+                    if ahead != Some(at) && !self.range_ahead_of_table(at, key) {
+                        return Err(run.error(key));
+                    }
+                    ahead = Some(at);
                 }
                 refused = Some(run);
             }
@@ -1719,6 +1727,13 @@ impl Backend for ServerBackend {
             CatalogCommand::Create { ns, .. } => teseladb_meta::tenants::split_db(&ns.db).0,
             _ => teseladb_meta::tenants::DEFAULT_TENANT,
         };
+        // A change every node applies before it answers waits for the fence, which this
+        // operation's own reads of the indexes would hold back (a `bulkWrite` that wrote into one
+        // collection and makes the next one): what it wrote with them is sent, as for a change of
+        // the indexes.
+        if cmd.waits_for_every_node() {
+            self.release_pins();
+        }
         let entry = self.catalog_change(CatalogReq::Write(cmd))?;
         Ok(entry.map(|c| CollectionEntry { tenant, ..c }))
     }

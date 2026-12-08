@@ -32,6 +32,40 @@ fn create(n: Namespace, uuid: u8, if_absent: bool) -> CatalogCommand {
     CatalogCommand::Create { ns: n, uuid: [uuid; 16], options: vec![5, 0, 0, 0, 0], if_absent }
 }
 
+/// The changes of which collection a name gives, and of its options, answer once every node applied them (007
+/// FR-001): the drivers send the next command to any node, which reads the name with its own copy. The changes
+/// that only the node that made them reads (the purge's end, the dictionary of field names, the archive and SQL
+/// records) answer once Group 0 applied them.
+#[test]
+fn changes_of_names_and_options_wait_for_every_node() {
+    let a = ns("d", "a");
+    let waits = [
+        create(a.clone(), 1, false),
+        create(a.clone(), 1, true),
+        CatalogCommand::Drop { ns: a.clone() },
+        CatalogCommand::Rename {
+            from: a.clone(),
+            to: ns("d", "b"),
+            drop_target: true,
+            uuid: [2; 16],
+        },
+        CatalogCommand::Modify { ns: a.clone(), options: Vec::new(), description: Vec::new() },
+        CatalogCommand::DropDatabase { db: "d".into() },
+        CatalogCommand::CreateDatabase { db: "d".into() },
+    ];
+    for c in &waits {
+        assert!(c.waits_for_every_node(), "{c:?}");
+    }
+    let alone = [
+        CatalogCommand::Purged { id: 1 },
+        CatalogCommand::AddFieldNames { collection: 1, dictionary: 1, names: Vec::new() },
+        CatalogCommand::SetSqlSchema { collection: 1, expected_version: 0, schema: None },
+    ];
+    for c in &alone {
+        assert!(!c.waits_for_every_node(), "{c:?}");
+    }
+}
+
 #[test]
 fn collections_get_identifiers_that_are_never_reused() {
     let mut sm = cluster();

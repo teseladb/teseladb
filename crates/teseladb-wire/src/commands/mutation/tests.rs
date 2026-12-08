@@ -84,3 +84,30 @@ fn only_the_purge_of_a_dropped_collection_passes_a_release_cut() {
     assert!(!delete(false, Document::new()).purges(), "a client's delete of every document");
     assert!(!delete(true, Document::new().with("a", 1)).purges(), "a filtered internal delete");
 }
+
+/// The purge of a dropped collection goes to its range again when a send's outcome is unknown, as a backfill does:
+/// deleting again what is left of a dropped collection leaves the same. Sent once, a `drop` failed with «the range
+/// did not answer in time» when the leader of one of the collection's ranges stopped answering, though the range had
+/// a new leader within the command's deadline. A client's delete goes again only as a retryable write.
+#[test]
+fn the_purge_of_a_dropped_collection_goes_again_when_its_send_is_in_doubt() {
+    use super::{Bound, DocMutation, Image, Rules};
+    let delete = |unlogged: bool, filter: Document| Bound {
+        mutation: DocMutation::Delete {
+            filter,
+            multi: true,
+            image: Image::None,
+            rules: Rules { unlogged, ..Rules::default() },
+        },
+        keys: vec![b"k".to_vec()],
+    };
+    let erase = Bound {
+        mutation: DocMutation::Erase { rules: Rules { unlogged: true, ..Rules::default() } },
+        keys: vec![b"k".to_vec()],
+    };
+
+    assert!(delete(true, Document::new()).sends_again_alike(), "drop's purge");
+    assert!(erase.sends_again_alike(), "a capped collection's purge");
+    assert!(!delete(false, Document::new()).sends_again_alike(), "a client's delete");
+    assert!(!delete(true, Document::new().with("a", 1)).sends_again_alike(), "a filtered delete");
+}

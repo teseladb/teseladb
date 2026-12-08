@@ -68,8 +68,15 @@ fn cores_with_ops(
                 rx.drain_into(&mut inbox);
                 for m in inbox.drain(..) {
                     match m {
-                        CoreInput::App(NodeMsg::Data(_, reply)) if core == 1 => {
-                            if let Some(a) = data.lock().unwrap().pop_front() {
+                        // A replica's state comes from the next state of the script, any other
+                        // request's answer from the next other answer.
+                        CoreInput::App(NodeMsg::Data(req, reply)) if core == 1 => {
+                            let status = matches!(req, DataReq::Status(_));
+                            let mut script = data.lock().unwrap();
+                            let next = script
+                                .iter()
+                                .position(|a| matches!(a, Ok(DataReply::Status(_))) == status);
+                            if let Some(a) = next.and_then(|i| script.remove(i)) {
                                 let _ = reply.send(a);
                             }
                         }
@@ -295,6 +302,60 @@ fn a_range_whose_cut_is_pending_is_asked_again_past_the_bound_of_its_refusals() 
     let began = std::time::Instant::now();
     assert_eq!(b.scan(&[1], &[1, 9], 10, ReadConcern::Local), Ok(rows));
     assert!(began.elapsed() > OUT_OF_RANGE_WAIT, "{refusals} refusals took {:?}", began.elapsed());
+}
+
+/// 026 drivers' battery (scala, r1b, 7-12-2026): a node's routing table was behind its ranges; range 175 had applied
+/// a cut the table did not have yet, and rightly refused a key past it, while the table named 175 unchanged with no
+/// cut in progress: after [`OUT_OF_RANGE_WAIT`] the `$merge` ended with `StaleConfig` (13388). A range whose replica
+/// on this node no longer holds the key the table gives it is ahead of the table: the request waits for the table,
+/// up to its own deadline.
+#[test]
+fn a_range_ahead_of_a_stale_table_is_asked_again_past_the_bound_of_its_refusals() {
+    use teseladb_server::backend::{OUT_OF_RANGE_MOST, OUT_OF_RANGE_WAIT};
+    use teseladb_server::data::DataStatus;
+    let rows = vec![(vec![1, 6], vec![2])];
+    let refusals = usize::try_from(OUT_OF_RANGE_MOST).unwrap() + 20;
+    let mut script: VecDeque<_> = (0..refusals).map(|_| Err(RangeError::OutOfRange)).collect();
+    script.push_back(Ok(DataReply::Remote(RemoteReply::Rows(rows.clone()))));
+    // This node's replica of range 1 applied a cut at [1, 5]: it holds [1], [1, 5) and no longer [1, 6].
+    let ahead = DataStatus {
+        role: Some(teseladb_raft::Role::Leader),
+        bounds: (vec![1], vec![1, 5]),
+        ..DataStatus::default()
+    };
+    script.extend((0..5).map(|_| Ok(DataReply::Status(ahead.clone()))));
+    let h = cores(
+        Arc::new(Mutex::new(script)),
+        Arc::default(),
+        Arc::new(Mutex::new(vec![true, false].into())),
+    );
+    // The table still names range 1 over [1], [2), with no cut recorded.
+    let mut b = ServerBackend::new(h, 7).with_deadline(Duration::from_secs(30));
+    let began = std::time::Instant::now();
+    assert_eq!(b.scan(&[1, 6], &[1, 9], 10, ReadConcern::Local), Ok(rows));
+    assert!(began.elapsed() > OUT_OF_RANGE_WAIT, "{refusals} refusals took {:?}", began.elapsed());
+}
+
+/// The other side: a replica that still holds the key it refuses is not ahead of the table, and the request ends at
+/// the bound of its refusals as before.
+#[test]
+fn a_range_that_refuses_a_key_it_holds_still_ends_the_request_at_the_bound() {
+    use teseladb_server::backend::{OUT_OF_RANGE_MOST, OUT_OF_RANGE_WAIT};
+    use teseladb_server::data::DataStatus;
+    let refusals = usize::try_from(OUT_OF_RANGE_MOST).unwrap() + 20;
+    let mut script: VecDeque<_> = (0..refusals).map(|_| Err(RangeError::OutOfRange)).collect();
+    let same = DataStatus { bounds: (vec![1], vec![2]), ..DataStatus::default() };
+    script.extend((0..5).map(|_| Ok(DataReply::Status(same.clone()))));
+    let h = cores(
+        Arc::new(Mutex::new(script)),
+        Arc::default(),
+        Arc::new(Mutex::new(vec![true, false].into())),
+    );
+    let mut b = ServerBackend::new(h, 7).with_deadline(Duration::from_secs(30));
+    let began = std::time::Instant::now();
+    let e = b.scan(&[1, 6], &[1, 9], 10, ReadConcern::Local).unwrap_err();
+    assert_eq!(e.code.code, 13_388, "{e:?}");
+    assert!(began.elapsed() < OUT_OF_RANGE_WAIT + Duration::from_secs(2), "{:?}", began.elapsed());
 }
 
 #[test]

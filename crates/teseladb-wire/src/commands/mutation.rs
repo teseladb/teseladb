@@ -1283,10 +1283,12 @@ impl Bound {
 
     /// Whether the write may go to its range again when the outcome of a send is unknown (a
     /// forward or a leader that did not answer in time): an index build's backfill, which writes
-    /// the entries of its documents as they stand, and writes the same ones again. Any other write
-    /// goes again only with its statement's number (a retryable write).
+    /// the entries of its documents as they stand, and writes the same ones again; and the purge of
+    /// a dropped collection, which deletes again what is left of it. Any other write goes again
+    /// only with its statement's number (a retryable write).
     pub fn sends_again_alike(&self) -> bool {
-        matches!(self.mutation, DocMutation::Backfill { .. })
+        use teseladb_range::host::Mutation;
+        matches!(self.mutation, DocMutation::Backfill { .. }) || self.purges()
     }
 
     /// [`Bound::sends_again_alike`] of an encoded write; `false` for bytes that are not one.

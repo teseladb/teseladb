@@ -1741,12 +1741,13 @@ impl NodeLogic {
                 let refused = teseladb_meta::group0::Group0Error::NotEveryNodeRunsIt;
                 let _ = reply.send(CatalogAnswer::Refused(refused));
             }
-            // A change of a collection's options (its validator, its limits) answers once every
-            // node applied it, as a change of the indexes (009 FR-006): the drivers send the next
-            // write to any node, and one whose copy was behind wrote without the new validator
-            // (the PHP driver's `findOneAndUpdate-errorResponse`, 007 FR-001).
+            // A change of which collection a name gives, or of a collection's options, answers once
+            // every node applied it, as a change of the indexes (009 FR-006): the drivers send the
+            // next command to any node, and one whose copy was behind wrote without the new
+            // validator (the PHP driver's `findOneAndUpdate-errorResponse`), listed no collection
+            // just made and wrote into one just dropped (007 FR-001).
             CatalogReq::Write(cmd) => {
-                let fence = matches!(cmd, teseladb_meta::catalog::CatalogCommand::Modify { .. });
+                let fence = cmd.waits_for_every_node();
                 self.catalog_change(CatalogOps::payload(cmd), reply);
                 if fence {
                     self.catalog.fence_last();
@@ -3475,6 +3476,12 @@ mod tests {
         c.run_until(|_| routes.catalog().is_some());
         let own = Arc::clone(&c.logic(1).group0().unwrap().catalog);
         assert!(Arc::ptr_eq(&routes.catalog().unwrap(), &own));
+        // The record of a database answers once the authorization fence passes it (007 FR-001),
+        // which runs on core 0 of a node that knows itself, as every real node does; the nodes of
+        // this harness do not.
+        if c.logic(1).me.is_none() {
+            c.logic(1).me = Some((NodeId(1), NodeAddrs::default()));
+        }
         let (tx, rx) = channel();
         let create = CatalogReq::Write(teseladb_meta::catalog::CatalogCommand::CreateDatabase {
             db: "probe".into(),

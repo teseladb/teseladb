@@ -27,7 +27,7 @@ use crate::frame::{
 };
 use crate::lease_clock::{own_minimum, read_cache_minimum};
 use crate::log_store::{
-    GroupStore, decode_conf, encode_conf, hs_from_store, hs_to_store, to_store,
+    GroupStore, decode_conf, encode_conf, hs_from_store, hs_to_store, refused_why, to_store,
 };
 use crate::state_machine::{ApplyCtx, StateMachine};
 use crate::terms::TermRuns;
@@ -2282,11 +2282,17 @@ impl<S: StateMachine> MultiRaftCore<S> {
             self.nothing_to_persist(g, number, after);
         } else if !entries.is_empty() || hs.is_some() {
             grp.unwritten_hs = None;
-            let Ok(t) = self.store.append_raft(g, &entries, hs, Durability::Strict) else {
+            let t = match self.store.append_raft(g, &entries, hs, Durability::Strict) {
+                Ok(t) => t,
                 // Disk full or store stopped: nothing is persisted or answered, and the group
-                // stops before an answer that depends on these entries can leave.
-                self.stop(g, "its log refused entries".to_owned());
-                return false;
+                // stops before an answer that depends on these entries can leave. The reason
+                // goes with it: the drivers' battery saw a range stop so (C#, 7-12-2026) with
+                // nothing in the node's log to tell a full disk from entries that do not follow.
+                Err(e) => {
+                    let why = refused_why(&e, &entries, self.store.group(g));
+                    self.stop(g, why);
+                    return false;
+                }
             };
             let grp = self.groups.get_mut(&g).expect("group");
             let log = self.store.group(g).expect("group");

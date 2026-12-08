@@ -822,6 +822,14 @@ impl RangeSm {
         try_read_local_raw(lsm, &end_key(range)).ok().flatten().map(|v| v.is_some())
     }
 
+    /// Whether the LSM holds the local key a split's cut writes for the range it gives (the key
+    /// [`RangeSm::from_split`] opens from), read alone: `None` while it needs a block that is not
+    /// in memory (the read is queued). A caller that only asks whether a cut wrote the range
+    /// reads one key, not the whole state and the derived writes an opening reads.
+    pub fn cut_wrote(lsm: &RefCell<Lsm>, range: GroupId) -> Option<bool> {
+        try_read_local_raw(lsm, &local_key(range, PARENT)).ok().flatten().map(|v| v.is_some())
+    }
+
     /// Whether the range was born from a split, as this replica opened it: the data its parent
     /// left in the LSM is not in its own log.
     pub fn from_split(&self) -> bool {

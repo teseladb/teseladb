@@ -349,6 +349,56 @@ fn a_dropped_collection_over_four_partitions_leaves_no_key_in_any() {
     assert_eq!(left(&m), 0, "keys of the dropped collection left");
 }
 
+/// The scans of the dropped collection's documents a drop may make: one pass over 3,000 documents in parts of
+/// 1,000, with room to spare.
+const PURGE_SCANS: usize = 40;
+
+/// A drop's purge goes over each key of the dropped collection once (006, 007 FR-001): it scanned again from the
+/// first key after each part it deleted, and in the Rust driver's runs a node scanned the same three documents of a
+/// dropped collection about ten times a second for 189 s, and another drop answered after 4,058 s. Here a document
+/// comes back under the purge after each of its scans, as a write the purge's deletes do not remove; the drop still
+/// answers after one pass.
+#[test]
+fn a_drop_goes_over_each_key_of_its_collection_once() {
+    let mut m = Mem::new();
+    fill(&mut m, "once", 1);
+    let c = m
+        .catalog
+        .collections
+        .iter()
+        .find_map(|(ns, c)| (ns.coll == "once").then(|| c.clone()))
+        .expect("the collection");
+    let (start, end) = teseladb_wire::commands::query::documents_of(&c);
+    let first: Vec<(Vec<u8>, Vec<u8>)> = m
+        .data
+        .range(start.clone()..end.clone())
+        .take(1)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let scans = std::rc::Rc::new(std::cell::Cell::new(0_usize));
+    let counted = scans.clone();
+    m.on_scan_data = Some(Box::new(move |from, data| {
+        if from < start.as_slice() || from >= end.as_slice() {
+            return;
+        }
+        counted.set(counted.get() + 1);
+        assert!(
+            counted.get() <= PURGE_SCANS,
+            "the purge scanned the dropped collection again and again"
+        );
+        for (k, v) in &first {
+            data.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }));
+    let r = guarded(&mut m, doc(&[("drop", s("once"))]));
+    assert!(scans.get() <= PURGE_SCANS, "{} scans", scans.get());
+    // A document the deletes leave is no document a dropped collection may keep (007 FR-042):
+    // the drop says so instead of answering with it left where nothing reaches it.
+    assert_eq!(field(&r, "ok"), &Value::Double(0.0), "{r:?}");
+    let msg = format!("{:?}", r.get("errmsg"));
+    assert!(msg.contains("stayed after"), "{r:?}");
+}
+
 #[test]
 fn a_retryable_unordered_insert_with_indexes_goes_to_its_partitions_at_once_and_once() {
     // A driver's insert_many is a retryable write, and the load's collections have indexes: such

@@ -208,10 +208,23 @@ impl Cluster {
         self.nodes.keys().copied().filter(|&o| o != n).collect()
     }
 
+    /// Cuts `n` off by losing every frame to and from it, as a partition that closes no
+    /// connection does: its followers hold it alive until 500 ms without its frames (005 FR-042).
     pub fn isolate(&mut self, n: NodeId) {
         for o in self.others(n) {
             self.cut.insert((n, o));
             self.cut.insert((o, n));
+        }
+    }
+
+    /// Cuts `n` off by dropping its connections: every frame is lost and each side's core is told
+    /// the link went down, as the embedder tells it. Its followers stand after the election
+    /// timeout, with no 500 ms of silence first (005 FR-042).
+    pub fn drop_links(&mut self, n: NodeId) {
+        self.isolate(n);
+        for o in self.others(n) {
+            self.nodes.get_mut(&n).unwrap().core.report_unreachable(o);
+            self.nodes.get_mut(&o).unwrap().core.report_unreachable(n);
         }
     }
 
@@ -353,8 +366,14 @@ impl Cluster {
 }
 
 /// Ticks after cluster time jumps (`wall_ahead`): the clock rule keeps a node out of margin for a
-/// while after its wall clock jumps, and a leader proposes nothing meanwhile.
+/// while after its wall clock jumps, and a leader proposes nothing meanwhile. A leader out of
+/// margin hands its leadership over and, when no voter takes it, steps down (005 FR-006, FR-042):
+/// a jump may end in a new term. [`Cluster::pass`] moves time on under the same leader.
 pub const JUMP_TICKS: u32 = 200;
+
+/// Wall-clock milliseconds each tick of [`Cluster::pass`] adds on top of the tick's own: below the
+/// 125 ms of the clock rule (`MAX_CLOCK_OFFSET_MS`), so no node takes it for a jump.
+pub const PASS_MS_PER_TICK: u64 = 100;
 
 impl Cluster {
     /// Settles the cluster and lets every host follow its state machines
@@ -378,6 +397,19 @@ impl Cluster {
         for _ in 0..n {
             self.ticks(1);
             self.follow();
+        }
+    }
+
+    /// Moves cluster time on by `ms` without a jump: every wall clock gains at most
+    /// [`PASS_MS_PER_TICK`] per tick on top of the tick, so the clock rule keeps each node in
+    /// margin and the leader leads throughout, following the state machines after each tick.
+    pub fn pass(&mut self, ms: u64) {
+        let mut left = ms;
+        while left > 0 {
+            let step = left.min(PASS_MS_PER_TICK);
+            self.wall_ahead += step;
+            left -= step;
+            self.ticks_following(1);
         }
     }
 }
