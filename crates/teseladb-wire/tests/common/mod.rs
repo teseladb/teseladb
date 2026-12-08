@@ -326,6 +326,11 @@ pub struct Mem {
     /// With `Some(n)`, a statement opened for a cursor gives its rows `n` at a time as the cursor asks, as a node's
     /// statement does ([`ScriptedRows`]); without, it runs whole (025 T229).
     pub sql_stream_rows: Option<usize>,
+    /// With `true`, the next statement opened finds its first table's schema record taken away after it was planned,
+    /// and fails as a fragment that finds a newer version does (F013); the flag goes back to `false`.
+    pub sql_schema_changes_at_open: bool,
+    /// The schema versions of the tables of each statement opened, in order.
+    pub sql_open_versions: Vec<Vec<u64>>,
     /// What the cursors asked of their statements, in order.
     pub sql_asks: std::sync::Arc<std::sync::Mutex<Vec<teseladb_wire::commands::sql::SqlWant>>>,
     /// The statements opened for a cursor that ended (their handle dropped).
@@ -1449,6 +1454,28 @@ impl Backend for Mem {
             Opened, PlainRunner, SqlOpened, SqlRows, SqlShape, SqlWant, arrow_schema_document,
             open_job,
         };
+        self.sql_open_versions
+            .push(job.tables.iter().map(|t| t.schema.as_ref().map_or(0, |s| s.version)).collect());
+        if std::mem::take(&mut self.sql_schema_changes_at_open)
+            && let Some(table) = job.tables.first()
+        {
+            let version = table.schema.as_ref().map_or(0, |s| s.version);
+            let take_away = teseladb_meta::catalog::CatalogCommand::SetSqlSchema {
+                collection: table.collection,
+                expected_version: version,
+                schema: None,
+            };
+            self.index += 1;
+            self.catalog.apply(self.index, &take_away).expect("the record taken away");
+            return Err(CommandError::new(
+                teseladb_wire::error::COMMAND_NOT_SUPPORTED,
+                format!(
+                    "the schema of {} is not at the version {version} {}",
+                    table.name.namespace(),
+                    teseladb_sql::schema_gate::PLANNED_WITH
+                ),
+            ));
+        }
         let Some(rows) = self.sql_stream_rows else {
             return self.sql_run(job).map(SqlOpened::Whole);
         };

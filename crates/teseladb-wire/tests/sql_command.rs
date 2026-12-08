@@ -297,6 +297,21 @@ fn a_statement_over_a_collection_without_schema_records_the_sampled_one_once() {
 }
 
 #[test]
+fn a_statement_after_a_rename_whose_schema_changes_before_it_runs_plans_again_once() {
+    // F013: the first statement on the new name proposes its record and is planned with version 1; the record changes
+    // before its fragments run, and they find a newer version.
+    let mut m = with_orders();
+    ok(&mut m, r#"{"collMod":"orders","validator":{"n":{"$gte":0}}}"#);
+    let r = m.run("admin", json(r#"{"renameCollection":"shop.orders","to":"shop.orders2"}"#));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    m.sql_schema_changes_at_open = true;
+    let r = ok(&mut m, r#"{"sql":"SELECT count(*) AS n FROM orders2"}"#);
+    assert_eq!(batch(cursor(&r), "firstBatch"), vec![&doc(&[("n", Value::Int64(5))])]);
+    // Planned at version 1, then again at version 3: the record taken away (2) and proposed once more.
+    assert_eq!(m.sql_open_versions, vec![vec![1], vec![3]]);
+}
+
+#[test]
 fn distinct_on_keeps_the_first_row_of_each_key_in_the_order_given() {
     let mut m = with_orders();
     let r = ok(
