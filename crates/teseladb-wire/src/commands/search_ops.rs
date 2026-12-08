@@ -167,6 +167,15 @@ impl Segments {
         }
     }
 
+    /// Whether a segment has keys in one of `intervals`, from the segments' ranges alone: what
+    /// [`Built::shipped`] would make a file over, without making it.
+    fn over(&self, intervals: &[(Vec<u8>, Vec<u8>)]) -> bool {
+        match self {
+            Segments::Search(ix) => overlaps(intervals, ix.bounds()),
+            Segments::Vector(ix) => overlaps(intervals, ix.bounds()),
+        }
+    }
+
     /// The documents the segments hold.
     fn len(&self) -> usize {
         match self {
@@ -768,15 +777,29 @@ impl SearchIndexes {
     /// one of the intervals. An empty end has no bound. The files of the indexes not in memory
     /// come from the store ([`SearchIndexes::stored_over`]).
     pub fn ship_over(&self, intervals: &[(Vec<u8>, Vec<u8>)]) -> Vec<Vec<u8>> {
-        let built = self.built.iter().filter_map(|(id, b)| Some((id, b.shipped()?)));
-        let mut files: Vec<Vec<u8>> =
-            built.filter(|(_, s)| over(intervals, &s.files)).map(|(id, s)| s.encode(id)).collect();
+        self.memory_over(intervals).files()
+    }
+
+    /// The segments in memory that [`SearchIndexes::ship_over`] makes files of, copied, for the
+    /// caller to make their files without the lock of the node's sessions and off the shards
+    /// (F012): making the file of a `vectorSearch` index compacts its graphs over the live
+    /// passages ([`teseladb_search::segment::hnsw::Hnsw::compacted`]), seconds for a large index
+    /// with many replaced documents, which on a shard stalled its reactor. The indexes are chosen
+    /// by their segments' ranges; only those over `intervals` are copied.
+    pub fn memory_over(&self, intervals: &[(Vec<u8>, Vec<u8>)]) -> InMemorySegments {
+        let built = self
+            .built
+            .iter()
+            .filter(|(_, b)| b.view.is_none() && b.indexer.over(intervals))
+            .map(|(id, b)| (*id, b.clone()))
+            .collect();
         let received = self
             .received
             .iter()
-            .filter(|(id, s)| !self.built.contains_key(*id) && over(intervals, &s.files));
-        files.extend(received.map(|(id, s)| s.encode(id)));
-        files
+            .filter(|(id, s)| !self.built.contains_key(*id) && over(intervals, &s.files))
+            .map(|(id, s)| (*id, s.clone()))
+            .collect();
+        InMemorySegments { built, received }
     }
 
     /// The segment files a snapshot of a range over `intervals` takes from the node's store (026
@@ -841,11 +864,38 @@ impl StoredSegments {
     }
 }
 
+/// The segments in memory over a range snapshot's intervals, copied under the lock of the node's
+/// sessions ([`SearchIndexes::memory_over`]): [`InMemorySegments::files`] makes their files
+/// without it.
+#[derive(Clone, Debug)]
+pub struct InMemorySegments {
+    built: Vec<([u8; 12], Built)>,
+    received: Vec<([u8; 12], Shipped)>,
+}
+
+impl InMemorySegments {
+    /// The files, each as [`Shipped::encode`] makes it: those of the segments this node built,
+    /// then those it received.
+    pub fn files(&self) -> Vec<Vec<u8>> {
+        let built = self.built.iter().filter_map(|(id, b)| Some(b.shipped()?.encode(id)));
+        built.chain(self.received.iter().map(|(id, s)| s.encode(id))).collect()
+    }
+}
+
 /// Whether one of `files` has keys in one of `intervals`; an empty end has no bound.
 fn over(intervals: &[(Vec<u8>, Vec<u8>)], files: &[SegmentFile]) -> bool {
-    files.iter().any(|f| {
+    overlaps(intervals, files.iter().map(|f| (f.start.as_slice(), f.end.as_slice())))
+}
+
+/// Whether one of the ranges `[start, end)` of `bounds` has keys in one of `intervals`; an empty
+/// end has no bound.
+fn overlaps<'a>(
+    intervals: &[(Vec<u8>, Vec<u8>)],
+    mut bounds: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+) -> bool {
+    bounds.any(|(from, to)| {
         intervals.iter().any(|(start, end)| {
-            (f.end.is_empty() || *start < f.end) && (end.is_empty() || f.start < *end)
+            (to.is_empty() || start.as_slice() < to) && (end.is_empty() || from < end.as_slice())
         })
     })
 }
@@ -2538,6 +2588,24 @@ mod tests {
             self.0.lock().expect("files").remove(id);
             Ok(())
         }
+    }
+
+    /// F012: the segments a range snapshot carries are chosen by their ranges and copied, without making their files
+    /// under the lock; the copies make the same files as the segments in memory.
+    #[test]
+    fn the_segments_over_a_snapshot_are_chosen_by_their_ranges_and_copied() {
+        let shared = Shared::default();
+        let id = [9; 12];
+        let mut b = auto_built();
+        b.indexer.reshape(&[(b"a".to_vec(), b"c".to_vec())]).expect("reshaped");
+        give_back(&shared, id, b, false).expect("given back");
+        let apart = [(b"x".to_vec(), b"z".to_vec())];
+        assert!(lock(&shared).search.memory_over(&apart).files().is_empty(), "no segment over it");
+        let across = [(b"b".to_vec(), b"x".to_vec())];
+        let copies = lock(&shared).search.memory_over(&across);
+        let in_memory = lock(&shared).search.ship(&id).expect("built").encode(&id);
+        assert_eq!(copies.files(), vec![in_memory]);
+        assert_eq!(lock(&shared).search.ship_over(&across), copies.files());
     }
 
     /// 026 FR-035: a range snapshot taken while a query holds the segments of an index with automatic embedding

@@ -149,6 +149,12 @@ impl VectorIndexer {
         self.segments.len()
     }
 
+    /// Each segment's range `[start, end)`, in key order, as [`VectorIndexer::dump`] names its
+    /// files; an empty end has no bound.
+    pub fn bounds(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        self.segments.iter().map(|s| (s.start.as_slice(), s.end.as_slice()))
+    }
+
     /// Number of documents kept.
     pub fn len(&self) -> usize {
         self.segments.iter().map(|s| s.docs.len()).sum()

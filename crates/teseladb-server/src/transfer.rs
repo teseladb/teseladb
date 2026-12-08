@@ -18,9 +18,10 @@
 //!   A piece it cannot read goes as "not ready".
 //!
 //! - The segment files of the search indexes over the range (011 FR-013) travel behind the SST
-//!   files, as `teseladb_range::snapshot` bundles them: the source takes them from its node when
-//!   the export starts and holds them in memory with the bundle's last file; the replica hands
-//!   them to its node once the SST files are ingested.
+//!   files, as `teseladb_range::snapshot` bundles them: the source has its node make them off the
+//!   shard when the export starts (F012: making them can take seconds) and holds them in memory
+//!   with the bundle's last file; the replica hands them to its node once the SST files are
+//!   ingested.
 //!
 //! An answer "not ready", an error or a deadline sends the replica to the next source after
 //! [`FETCH_RETRY`]: a replica that waits for data does not vote, so it never waits for a leader.
@@ -56,7 +57,7 @@ const NEWEST: Hlc = Hlc { physical: u64::MAX, logical: u32::MAX };
 
 /// Where a core takes the segment files of the search indexes for a range snapshot and gives
 /// those it received (011 FR-013): the node's search indexes.
-pub trait SegmentExchange: Send + Sync {
+pub trait SegmentExchange: Send + Sync + 'static {
     /// The segment files in memory of the indexes with a segment over `intervals`.
     fn ship(&self, intervals: &[(Vec<u8>, Vec<u8>)]) -> Vec<Vec<u8>>;
     /// Those of the indexes whose segments are not in memory (written out, or held by a query),
@@ -65,6 +66,17 @@ pub trait SegmentExchange: Send + Sync {
     fn ship_stored(&self, intervals: &[(Vec<u8>, Vec<u8>)]) -> Option<StoredRead> {
         let _ = intervals;
         None
+    }
+    /// Every segment file over `intervals`, those in memory ([`SegmentExchange::ship`]) and then
+    /// those in the node's files ([`SegmentExchange::ship_stored`]), as a read the caller runs off
+    /// the shards: making the files of the indexes in memory compacts their graphs, seconds for a
+    /// large `vectorSearch` index, which on a shard stalled its reactor (F012).
+    fn ship_off_shard(self: Arc<Self>, intervals: Vec<(Vec<u8>, Vec<u8>)>) -> StoredRead {
+        Box::new(move || {
+            let mut files = self.ship(&intervals);
+            files.extend(self.ship_stored(&intervals).map_or_else(Vec::new, |read| read()));
+            files
+        })
     }
     /// Takes the segment files of an ingested snapshot.
     fn receive(&self, files: Vec<Vec<u8>>);
@@ -81,6 +93,21 @@ impl SegmentExchange for teseladb_wire::commands::Shared {
     fn ship_stored(&self, intervals: &[(Vec<u8>, Vec<u8>)]) -> Option<StoredRead> {
         let stored = teseladb_wire::commands::lock(self).search.stored_over(intervals)?;
         Some(Box::new(move || stored.read()))
+    }
+
+    /// The lock of the node's sessions is held only to copy the segments over `intervals`
+    /// (F012): their files are made without it, so that the commands and the cores that take it
+    /// meanwhile do not wait for the graphs' compaction.
+    fn ship_off_shard(self: Arc<Self>, intervals: Vec<(Vec<u8>, Vec<u8>)>) -> StoredRead {
+        Box::new(move || {
+            let (memory, stored) = {
+                let sessions = teseladb_wire::commands::lock(&self);
+                (sessions.search.memory_over(&intervals), sessions.search.stored_over(&intervals))
+            };
+            let mut files = memory.files();
+            files.extend(stored.map_or_else(Vec::new, |s| s.read()));
+            files
+        })
     }
 
     fn receive(&self, files: Vec<Vec<u8>>) {
@@ -199,8 +226,8 @@ struct Source {
     /// The range's flushed index each export of an interval started at
     /// ([`Transfers::on_export_started`]).
     reached: Vec<u64>,
-    /// The segment files of the indexes not in memory, being read from the node's disk off the
-    /// shard (026 FR-035): they join the tail once read.
+    /// The segment files, those of the indexes in memory and those read from the node's disk
+    /// (026 FR-035), being made off the shard (F012): they join the tail once made.
     reading: Option<Reading>,
     /// Once the export is written: its number of SST files and the last entry it states, for the
     /// bundle's last file, which closes the tail after the files being read.
@@ -208,7 +235,7 @@ struct Source {
 }
 
 /// Segment files being read off the shard: `None` until read.
-type Reading = Arc<std::sync::Mutex<Option<Vec<Vec<u8>>>>>;
+pub(crate) type Reading = Arc<std::sync::Mutex<Option<Vec<Vec<u8>>>>>;
 
 impl Source {
     /// Whether the tail is whole: the segment files read from disk joined it and, once the
@@ -229,7 +256,7 @@ impl Source {
 }
 
 /// Starts `read` off the shard; what it gives waits in the returned slot.
-fn read_off_shard(read: StoredRead) -> Reading {
+pub(crate) fn read_off_shard(read: StoredRead) -> Reading {
     let slot: Reading = Arc::default();
     let filled = Arc::clone(&slot);
     teseladb_io::engine::wait::spawn_off_shard(move || {
@@ -275,6 +302,9 @@ pub struct Transfers {
     /// Answers to requests another core of the node received: `(that core, (asker, request),
     /// answer)`, for that core to send.
     relayed: Vec<(u16, (NodeId, u64), Bytes)>,
+    /// How a read of segment files leaves the shard: [`read_off_shard`]; a test holds the reads
+    /// back to see what runs on the core.
+    off_shard: fn(StoredRead) -> Reading,
 }
 
 fn not_ready() -> Bytes {
@@ -306,6 +336,7 @@ impl Transfers {
             files_out: Vec::new(),
             stated: false,
             relayed: Vec::new(),
+            off_shard: read_off_shard,
         }
     }
 
@@ -704,18 +735,21 @@ impl Transfers {
                     .collect();
                 let state = SourceState::Exporting { pending, files: Vec::new() };
                 let serial = self.serial();
-                let tail = self.segments.as_ref().map_or_else(Vec::new, |s| s.ship(&intervals));
-                // The segments of the indexes not in memory come from their files (026 FR-035).
-                let stored = self.segments.as_ref().and_then(|s| s.ship_stored(&intervals));
+                // The segment files, those in memory and those of the indexes not in memory
+                // (026 FR-035), are made off the shard (F012) and join the tail once made.
+                let reading = self
+                    .segments
+                    .as_ref()
+                    .map(|s| (self.off_shard)(Arc::clone(s).ship_off_shard(intervals.to_vec())));
                 let source = Source {
                     serial,
                     group: f.group,
                     state,
-                    tail,
+                    tail: Vec::new(),
                     touched: now,
                     stated: f.stated,
                     reached: Vec::new(),
-                    reading: stored.map(read_off_shard),
+                    reading,
                     closing: None,
                 };
                 self.sources.insert(key, source);
@@ -1143,6 +1177,35 @@ fn covers_another(core: &MultiRaftCore<CoreSm>, group: GroupId, end: &[u8]) -> b
 /// Asks `from` for a piece of a snapshot.
 fn fetch(core: &mut MultiRaftCore<CoreSm>, f: Fetch, from: NodeId, now: Nanos) -> OpId {
     core.forward(from, Bytes::from_vec(Request::Fetch(f).encode()), now)
+}
+
+/// Reads that a test holds back instead of running them off the shard, to see what runs on the
+/// core (F012).
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+pub(crate) mod held {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    use super::{Reading, StoredRead};
+
+    thread_local! {
+        static HELD: RefCell<Vec<(StoredRead, Reading)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Holds `read` back until [`run_held`].
+    pub(crate) fn hold(read: StoredRead) -> Reading {
+        let slot: Reading = Arc::default();
+        HELD.with(|h| h.borrow_mut().push((read, Arc::clone(&slot))));
+        slot
+    }
+
+    /// Runs the reads held back, as the threads off the shard would.
+    pub(crate) fn run_held() {
+        for (read, slot) in HELD.with(|h| std::mem::take(&mut *h.borrow_mut())) {
+            *slot.lock().unwrap() = Some(read());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1745,6 +1808,49 @@ mod tests {
         assert!(src.left_dirs().is_empty() && dst.left_dirs().is_empty());
     }
 
+    use super::held::{hold, run_held};
+
+    /// F012: making the segment files of the indexes in memory compacts their HNSW graphs, seconds
+    /// for a large `vectorSearch` index, which on the core stalled its reactor past the links'
+    /// silence limit in a cluster. The core only starts it off the shard and answers "not ready"
+    /// meanwhile; the files travel once made.
+    #[test]
+    fn the_segment_files_in_memory_are_made_off_the_shard() {
+        let mut src = side(1, 3);
+        let gives = vec![vec![5u8; 3]];
+        let stored = vec![vec![8u8; 2]];
+        let theirs =
+            Arc::new(Segs { gives: gives.clone(), stored: stored.clone(), ..Segs::default() });
+        with_segs(&mut src, &theirs);
+        src.t.off_shard = hold;
+        let lsm = src.lsm.clone();
+        let fetch = |src: &mut Side, req: u64, file: u32| {
+            let f = Fetch { group: G, index: 3, file, offset: 0, stated: false };
+            src.t.on_fetch(&mut src.core, &mut lsm.borrow_mut(), (NodeId(2), req), f, Nanos::ZERO);
+            src.io(Nanos::ZERO);
+            src.core.drain_actions().send.into_iter().rev().find_map(|(_, f)| match f {
+                PeerFrame::ForwardResp { body, .. } => FetchReply::decode(&body).ok(),
+                _ => None,
+            })
+        };
+        assert_eq!(fetch(&mut src, 1, 0), Some(FetchReply::NotReady));
+        assert!(theirs.asked.lock().unwrap().is_empty(), "no segment file made on the core");
+        // The export of the SST files is written meanwhile; the tail is not whole yet.
+        for req in 2..6 {
+            assert_eq!(fetch(&mut src, req, 0), Some(FetchReply::NotReady), "not made yet");
+        }
+        run_held();
+        assert_eq!(theirs.asked.lock().unwrap().len(), 1, "made off the shard");
+        let Some(FetchReply::Chunk(c)) = fetch(&mut src, 6, 0) else { panic!("a piece") };
+        // The SST files, the segment files (in memory first, then from disk) and the bundle's
+        // last file.
+        assert!(c.files >= 3, "{c:?}");
+        let Some(FetchReply::Chunk(m)) = fetch(&mut src, 7, c.files - 3) else { panic!() };
+        assert_eq!(m.data, gives[0]);
+        let Some(FetchReply::Chunk(d)) = fetch(&mut src, 8, c.files - 2) else { panic!() };
+        assert_eq!(d.data, stored[0]);
+    }
+
     #[test]
     fn the_node_search_indexes_give_and_take_segment_files() {
         use teseladb_wire::commands::search_ops::Shipped;
@@ -1762,8 +1868,11 @@ mod tests {
         SegmentExchange::receive(&shared, vec![b"damaged".to_vec(), file.clone()]);
         // Received files wait for a query to serve them, and travel with the ranges meanwhile
         // (026 FR-035); a damaged one was left out.
-        assert_eq!(SegmentExchange::ship(&shared, &all), vec![file]);
+        assert_eq!(SegmentExchange::ship(&shared, &all), vec![file.clone()]);
         assert!(SegmentExchange::ship_stored(&shared, &all).is_none(), "no store");
+        // Made off the shard, they are the same files (F012).
+        let shared = Arc::new(shared);
+        assert_eq!(Arc::clone(&shared).ship_off_shard(all.to_vec())(), vec![file]);
     }
 
     #[test]
