@@ -239,6 +239,29 @@ impl CatalogCommand {
                 | CatalogCommand::ArchiveManifestRemove { .. }
         )
     }
+
+    /// Whether the change answers only once every node applied it or lost its authorization lease
+    /// (007 FR-001, 013 FR-012): a change of which collection a name gives (made, dropped, renamed,
+    /// a database made or dropped) or of a collection's options. The drivers send the next command
+    /// to any node, which reads the name with its own copy of Group 0; answered as soon as the node
+    /// that took it applied it, a node whose copy was behind listed no collection just made and
+    /// wrote into a collection just dropped. The others are read only by the node that made them.
+    pub fn waits_for_every_node(&self) -> bool {
+        match self {
+            CatalogCommand::Create { .. }
+            | CatalogCommand::Drop { .. }
+            | CatalogCommand::Rename { .. }
+            | CatalogCommand::Modify { .. }
+            | CatalogCommand::DropDatabase { .. }
+            | CatalogCommand::CreateDatabase { .. } => true,
+            CatalogCommand::Purged { .. }
+            | CatalogCommand::AddFieldNames { .. }
+            | CatalogCommand::SetArchiveRule { .. }
+            | CatalogCommand::ArchiveManifestAdd { .. }
+            | CatalogCommand::ArchiveManifestRemove { .. }
+            | CatalogCommand::SetSqlSchema { .. } => false,
+        }
+    }
 }
 
 const CREATE: u8 = 0;

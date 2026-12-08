@@ -1727,6 +1727,13 @@ impl Backend for ServerBackend {
             CatalogCommand::Create { ns, .. } => teseladb_meta::tenants::split_db(&ns.db).0,
             _ => teseladb_meta::tenants::DEFAULT_TENANT,
         };
+        // A change every node applies before it answers waits for the fence, which this
+        // operation's own reads of the indexes would hold back (a `bulkWrite` that wrote into one
+        // collection and makes the next one): what it wrote with them is sent, as for a change of
+        // the indexes.
+        if cmd.waits_for_every_node() {
+            self.release_pins();
+        }
         let entry = self.catalog_change(CatalogReq::Write(cmd))?;
         Ok(entry.map(|c| CollectionEntry { tenant, ..c }))
     }

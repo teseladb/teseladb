@@ -59,6 +59,14 @@ fn main() {
                 "the_chunks_of_a_file_deleted_right_after_they_were_written_are_gone",
                 the_chunks_of_a_file_deleted_right_after_they_were_written_are_gone,
             ),
+            (
+                "a_collection_made_or_dropped_on_one_node_is_so_for_the_next_command_on_another",
+                a_collection_made_or_dropped_on_one_node_is_so_for_the_next_command_on_another,
+            ),
+            (
+                "a_drop_answers_at_once_while_the_ranges_of_its_collection_are_cut_and_moved",
+                a_drop_answers_at_once_while_the_ranges_of_its_collection_are_cut_and_moved,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -712,6 +720,151 @@ fn the_chunks_of_a_file_deleted_right_after_they_were_written_are_gone() {
     }
     drop(clients);
     assert!(left.is_empty(), "{} files kept chunks: {left:?}", left.len());
+    assert!(nodes.into_iter().map(NodeProc::stop).all(|s| s.success()));
+}
+
+/// The documents of `coll` as node `c` finds them: their `x`.
+#[cfg(target_os = "linux")]
+fn xs_of(c: &mut Client, coll: &str) -> Vec<Value> {
+    let r = c.run("fresh", Document::new().with("find", coll).with("filter", Document::new()));
+    assert!(ok(&r), "find {coll}: {r:?}");
+    batch(&r, "firstBatch")
+        .into_iter()
+        .filter_map(|d| match d {
+            Value::Document(d) => d.get("x").cloned(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How many times a collection is dropped, made again and made new on one node and used on another.
+#[cfg(target_os = "linux")]
+const NAME_ROUNDS: usize = 6;
+
+/// A collection dropped and made again on one node, and one made new there, are so for the next
+/// command on any other (007 FR-001): the drivers send the command after a `drop` or a `create` to
+/// whichever node their pool picks. A node whose copy of Group 0 was behind still wrote into the
+/// dropped collection, so the document went with it (the Swift driver's first `insertOne` after the
+/// runner's drop failed with E11000), and listed no collection just made (the Go driver's
+/// `listCollections` right after `create` gave none). The node that takes the next command is held
+/// stopped while the change is made, so its copy is behind when the command reaches it.
+#[cfg(target_os = "linux")]
+fn a_collection_made_or_dropped_on_one_node_is_so_for_the_next_command_on_another() {
+    let opts = DevOpts { nodes: 3, cores: 2, port: 0, test_commands: false };
+    let nodes = teseladb_server::dev::start(
+        std::path::Path::new(env!("CARGO_BIN_EXE_teseladb")),
+        &opts,
+        None,
+    )
+    .unwrap();
+    changes_on_every_node(&nodes);
+    let mut clients: Vec<Client> = nodes.iter().map(Client::new).collect();
+    let one = |x: &str| {
+        let doc = Document::new().with("_id", 1).with("x", x);
+        Value::Array(vec![Value::Document(doc)])
+    };
+    let mut wrong = Vec::new();
+    for round in 0..NAME_ROUNDS {
+        let (on, then) = (round % 3, (round + 1) % 3);
+        prompt(&mut clients[on], Document::new().with("drop", "again"));
+        let insert = Document::new().with("insert", "again").with("documents", one("old"));
+        prompt(&mut clients[on], insert);
+        // The other node knows the collection and its document before the drop.
+        until("the document on the other node", || {
+            (xs_of(&mut clients[then], "again") == vec![Value::from("old")]).then_some(())
+        });
+        signal(&nodes[then], "STOP");
+        let t = Instant::now();
+        let r = clients[on].run("fresh", Document::new().with("drop", "again"));
+        assert!(ok(&r), "round {round}: drop: {r:?} after {:?}", t.elapsed());
+        let insert = Document::new().with("insert", "again").with("documents", one("new"));
+        clients[then].send("fresh", insert);
+        signal(&nodes[then], "CONT");
+        let r = clients[then].receive();
+        if !ok(&r) || r.get("n") != Some(&Value::from(1)) || r.get("writeErrors").is_some() {
+            wrong.push(format!("round {round}: insert on node {then} after the drop: {r:?}"));
+        }
+        let found = xs_of(&mut clients[on], "again");
+        if found != vec![Value::from("new")] {
+            wrong.push(format!("round {round}: node {on} found {found:?} after the drop"));
+        }
+        // A collection made new on one node is listed by the next command on another.
+        let made = format!("made{round}");
+        signal(&nodes[then], "STOP");
+        let t = Instant::now();
+        let r = clients[on].run("fresh", Document::new().with("create", made.as_str()));
+        assert!(ok(&r), "round {round}: create: {r:?} after {:?}", t.elapsed());
+        let filter = Document::new().with("name", made.as_str());
+        clients[then]
+            .send("fresh", Document::new().with("listCollections", 1).with("filter", filter));
+        signal(&nodes[then], "CONT");
+        let r = clients[then].receive();
+        if !ok(&r) || batch(&r, "firstBatch").len() != 1 {
+            wrong.push(format!("round {round}: node {then} listed {r:?} right after the create"));
+        }
+    }
+    drop(clients);
+    assert!(wrong.is_empty(), "{} wrong answers: {wrong:#?}", wrong.len());
+    assert!(nodes.into_iter().map(NodeProc::stop).all(|s| s.success()));
+}
+
+/// How many collections the drop test makes and drops while their ranges change.
+#[cfg(target_os = "linux")]
+const DROP_ROUNDS: usize = 12;
+
+/// A drop answers well inside a command's deadline while the ranges of its collection are cut at its
+/// partitions and moved between cores (007 FR-011, FR-040), and the collection made again under the
+/// same name holds only its new documents: in the Rust driver's runs a `drop` of a collection made a
+/// moment before answered after 189 s, 303 s and 4 058 s, and the C driver's after 306 s.
+#[cfg(target_os = "linux")]
+fn a_drop_answers_at_once_while_the_ranges_of_its_collection_are_cut_and_moved() {
+    let opts = DevOpts { nodes: 3, cores: 2, port: 0, test_commands: false };
+    let nodes = teseladb_server::dev::start(
+        std::path::Path::new(env!("CARGO_BIN_EXE_teseladb")),
+        &opts,
+        None,
+    )
+    .unwrap();
+    changes_on_every_node(&nodes);
+    let _load = Load::start();
+    let at = nodes[0].admin_addr().expect("an administration port").to_string();
+    let mut clients: Vec<Client> = nodes.iter().map(Client::new).collect();
+    let mut wrong = Vec::new();
+    for round in 0..DROP_ROUNDS {
+        let coll = format!("d{}", round % 4);
+        let coll = coll.as_str();
+        let (on, by) = (round % 3, (round + 1) % 3);
+        prompt(
+            &mut clients[on],
+            Document::new().with("insert", coll).with("documents", docs(0..30)),
+        );
+        prompt(
+            &mut clients[on],
+            Document::new().with("createIndexes", coll).with("indexes", index("v")),
+        );
+        // The collection's ranges are cut at its partitions as it is born; they move now as well.
+        for (g, core) in range_cores(&at) {
+            if g > 0 {
+                relocate(&at, g, 1 - core);
+            }
+        }
+        let t = Instant::now();
+        let r = clients[by].run("fresh", Document::new().with("drop", coll));
+        if !ok(&r) || t.elapsed() > PROMPT {
+            wrong.push(format!("round {round}: drop on node {by}: {r:?} after {:?}", t.elapsed()));
+        }
+        prompt(
+            &mut clients[on],
+            Document::new().with("insert", coll).with("documents", docs(100..103)),
+        );
+        let r = clients[by].run("fresh", Document::new().with("count", coll));
+        if r.get("n") != Some(&Value::from(3)) {
+            wrong.push(format!("round {round}: node {by} counted {r:?} after the drop"));
+        }
+        prompt(&mut clients[by], Document::new().with("drop", coll));
+    }
+    drop(clients);
+    assert!(wrong.is_empty(), "{} wrong answers: {wrong:#?}", wrong.len());
     assert!(nodes.into_iter().map(NodeProc::stop).all(|s| s.success()));
 }
 
