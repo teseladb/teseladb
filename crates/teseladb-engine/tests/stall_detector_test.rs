@@ -20,11 +20,18 @@ mod not_debug {
     use teseladb::engine::core::future::{ExceptionPtr, Promise, RuntimeError, make_ready_future};
     use teseladb::engine::core::internal::stall_detector::ClockType as CpuStallDetectorClock;
     use teseladb::engine::core::loop_::parallel_for_each;
+    use teseladb::engine::core::memory;
     use teseladb::engine::core::preempt::need_preempt;
-    use teseladb::engine::core::reactor::{Milliseconds, ReactorTest, engine, yield_};
+    use teseladb::engine::core::reactor::{
+        Milliseconds, ReactorTest, create_scheduling_group, destroy_scheduling_group, engine,
+        print_with_backtrace, yield_,
+    };
+    use teseladb::engine::core::scheduling::current_scheduling_group;
+    use teseladb::engine::core::sstring::Sstring;
     use teseladb::engine::core::thread::Thread;
     use teseladb::engine::core::thread::async_ as thread_async;
     use teseladb::engine::core::thread_cputime_clock::ThreadCputimeDuration;
+    use teseladb::engine::core::with_scheduling_group::with_scheduling_group;
     use teseladb::engine::util::log::Logger;
     use teseladb::{engine_test_case, log_info};
 
@@ -225,6 +232,54 @@ mod not_debug {
             // doing 128K mmaps
             test_spin_with_body("kernel", &|| mmap_populate(128 * 1024));
             Ok(())
+        })
+    });
+
+    /// Runs `body` on a thread of a new scheduling group named `name`, of 15 bytes or more: one
+    /// past what a `Sstring` keeps inline, so a copy of the name is a `malloc`. Each test names
+    /// its own group (a group registers metrics under its name).
+    fn in_long_named_group(name: &'static str, body: fn()) -> Result<(), ExceptionPtr> {
+        assert!(name.len() >= 15);
+        let sg = create_scheduling_group(Sstring::from(name), Sstring::new(), 100.0).get()?;
+        with_scheduling_group(sg, move || {
+            thread_async(move || -> Result<(), ExceptionPtr> {
+                assert_eq!(current_scheduling_group().name().as_str(), name);
+                body();
+                Ok(())
+            })
+        })
+        .get()?;
+        destroy_scheduling_group(sg).get()
+    }
+
+    // The report of a stall runs in the detector's signal handler, which may interrupt the
+    // allocator in the middle of a free (a pool's list and count kept in registers while it
+    // trims them): an allocation there corrupts the pool, and a span's count of objects in use
+    // later wraps below zero (the node aborted in `SmallPool::trim_free_list`). The report
+    // names the scheduling group, and a copy of a name longer than 14 bytes allocates.
+    engine_test_case!(the_backtrace_of_a_report_allocates_nothing_in_a_group_with_a_long_name, {
+        thread_async(move || {
+            in_long_named_group("report-background", || {
+                let before = memory::stats().mallocs();
+                print_with_backtrace("The report of a stall", true, false);
+                let after = memory::stats().mallocs();
+                assert_eq!(after - before, 0, "allocations made by the report");
+            })
+        })
+    });
+
+    engine_test_case!(a_stall_reported_in_a_group_with_a_long_name_allocates_nothing, {
+        thread_async(move || {
+            // The name of the node's disk group, where the node aborted.
+            in_long_named_group("disk-background", || {
+                // The real report (no test function), every 10 ms of the spin below.
+                let _tsds = TemporaryStallDetectorSettings::new(Duration::from_millis(10), None);
+                spin_some_cooperatively(Duration::from_millis(1), &nothing);
+                let before = memory::stats().mallocs();
+                spin(Duration::from_millis(100), &nothing);
+                let after = memory::stats().mallocs();
+                assert_eq!(after - before, 0, "allocations made by the stall reports");
+            })
         })
     });
 

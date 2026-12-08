@@ -2688,7 +2688,9 @@ fn print_with_backtrace_buf(buf: &mut BacktraceBuffer, oneline: bool) {
         buf.append_decimal(crate::engine::core::shard_id::this_shard_id() as u64);
 
         buf.append(", in scheduling group ");
-        buf.append(current_scheduling_group().name().as_str());
+        // Borrowed, not copied: this runs in the stall detector's and the crash handlers'
+        // signal handlers, which must not allocate (see `SchedulingGroup::with_name`).
+        current_scheduling_group().with_name(|name| buf.append(name));
     }
 
     if !oneline {
@@ -9977,6 +9979,22 @@ impl SchedulingGroup {
                 engine_logger(),
                 "scheduling group without task queue",
             ),
+        }
+    }
+
+    /// Calls `f` with the group's name, borrowed from its task queue, or with the empty name
+    /// when the group has no queue. It allocates nothing, so the reports made in a signal
+    /// handler use it: a copy of a name longer than 14 bytes is a `malloc`, and the handler
+    /// may interrupt the allocator in the middle of a free.
+    pub(crate) fn with_name<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        // SAFETY: on this shard's reactor thread; the reactor is reached for this read only (see
+        // `engine()`).
+        let tq = unsafe { (*engine())._task_queues[self.id as usize].as_ref().map(|n| n.as_ptr()) };
+        match tq {
+            // SAFETY: the queue is live while its node is, and `f` only reads the name, which no
+            // code of this thread changes meanwhile.
+            Some(tq) => f(unsafe { (*tq)._name.as_str() }),
+            None => f(""),
         }
     }
 
