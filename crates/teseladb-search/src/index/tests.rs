@@ -36,6 +36,28 @@ fn text(idx: &MemIndex, q: &str, paths: &[&str], boost: f32) -> Vec<(u8, f64)> {
     scores(idx.text(&[q.to_owned()], &paths, boost).expect("scored"))
 }
 
+/// The bytes of the live documents written as BSON, counted again from them.
+fn recounted(idx: &MemIndex) -> usize {
+    idx.docs.iter().flatten().map(|d| d.to_bytes().expect("bytes").len()).sum()
+}
+
+/// F012: the index keeps the bytes of its documents as they come and go, instead of serializing every one of them
+/// each time its memory is estimated (0.2 s on a core for a large index); the count is the recount's.
+#[test]
+fn the_bytes_of_the_documents_are_counted_as_they_come_and_go() {
+    let mut idx = index();
+    assert_eq!(idx.doc_bytes, recounted(&idx));
+    idx.put(&[1], &Document::new().with("_id", 1).with("t", "a much longer text than before"))
+        .expect("replaced");
+    idx.delete(&[2]);
+    idx.delete(&[2]);
+    assert_eq!(idx.doc_bytes, recounted(&idx));
+    let mark = teseladb_keys::Hlc { physical: 7, logical: 0 };
+    let loaded = MemIndex::load(idx.definition.clone(), &idx.dump(mark)).expect("loaded");
+    assert_eq!(loaded.doc_bytes, recounted(&loaded));
+    assert_eq!(loaded.doc_bytes, idx.doc_bytes);
+}
+
 #[test]
 fn single_terms_score_as_the_reference() {
     let idx = index();
