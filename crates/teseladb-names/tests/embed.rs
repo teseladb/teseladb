@@ -64,6 +64,10 @@ fn the_default_is_an_alias_with_the_prefix_and_outside_the_list() {
     assert_eq!(MODEL_DEFAULT, format!("{MODEL_PREFIX}default"));
     assert!(!CATALOG_MODELS.contains(&MODEL_DEFAULT));
     assert_eq!(parts(MODEL_DEFAULT), None);
+    assert_eq!(teseladb_names::catalog_model_name(MODEL_DEFAULT), MODEL_STATIC_MULTILINGUAL_1);
+    for name in CATALOG_MODELS.iter().chain(&["acme/own-model"]) {
+        assert_eq!(teseladb_names::catalog_model_name(name), *name);
+    }
 }
 
 #[test]

@@ -406,11 +406,7 @@ impl AutoEmbedField {
     /// static model.
     #[must_use]
     pub fn catalog_name(&self) -> &str {
-        if self.model == teseladb_names::MODEL_DEFAULT {
-            teseladb_names::MODEL_STATIC_MULTILINGUAL_1
-        } else {
-            self.model.as_str()
-        }
+        teseladb_names::catalog_model_name(&self.model)
     }
 
     /// The dimensions asked for, or the model's: one of the model's own, its Matryoshka ones, or

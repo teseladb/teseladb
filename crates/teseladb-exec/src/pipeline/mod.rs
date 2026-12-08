@@ -434,6 +434,17 @@ impl Pipeline {
         Ok(())
     }
 
+    /// The models of its `$rerank` stages, in their order: the node checks each one while the pipeline is planned,
+    /// before it reads any document (`contracts/rerank.md`, «Errores»).
+    #[must_use]
+    pub fn rerank_models(&self) -> Vec<&str> {
+        let models = self.stages.iter().filter_map(|st| match st {
+            Stage::Rerank(r) => Some(r.model()),
+            _ => None,
+        });
+        models.collect()
+    }
+
     /// Whether the pipeline starts with a `$match` with `$text`.
     pub(crate) fn starts_with_text(&self) -> bool {
         matches!(self.stages.first(), Some(Stage::Text(_)))

@@ -42,6 +42,15 @@ fn node(inference_threads: bool) -> Mem {
             ModelState::Registering,
         ),
         model(teseladb_names::MODEL_ENCODER_EN_1, ModelKind::Embedding, ModelState::Ready),
+        // The static model the default alias names, as the catalog lists it.
+        CatalogModel {
+            level: ModelLevel::Static,
+            ..model(
+                teseladb_names::MODEL_STATIC_MULTILINGUAL_1,
+                ModelKind::Embedding,
+                ModelState::Ready,
+            )
+        },
     ];
     m.embed_catalog.inference_threads = inference_threads;
     let holder = extjson::parse(&format!(r#"{{"d":{DOCS}}}"#)).expect("documents");
@@ -93,8 +102,10 @@ fn rerank(num_docs: usize) -> String {
 fn rerank_answers_as_the_contract() {
     let mut m = node(true);
     let mut wrong = Vec::new();
-    // `@CROSS@`, `@REGISTERING@` and `@EMBEDDING@` stand for the three models of the catalog.
+    // `@CROSS@`, `@REGISTERING@` and `@EMBEDDING@` stand for three models of the catalog, `@DEFAULT@` for the alias
+    // of its static model (F003: a model of the catalog that is not a cross encoder, under its alias).
     let file = include_str!("aggregate/rerank.out")
+        .replace("@DEFAULT@", teseladb_names::MODEL_DEFAULT)
         .replace("@CROSS@", CROSS)
         .replace("@REGISTERING@", teseladb_names::MODEL_CROSS_ENCODER_MULTILINGUAL_1)
         .replace("@EMBEDDING@", teseladb_names::MODEL_ENCODER_EN_1);

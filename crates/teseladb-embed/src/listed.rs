@@ -167,11 +167,7 @@ pub type ReadFile<'r> = dyn FnMut(&str) -> Result<Vec<u8>, String> + 'r;
 /// The row named `name` in `rows`; the alias of the default model names the row it stands for.
 #[must_use]
 pub fn find<'l>(name: &str, rows: &'l [ListedModel]) -> Option<&'l ListedModel> {
-    let name = if name == teseladb_names::MODEL_DEFAULT {
-        teseladb_names::MODEL_STATIC_MULTILINGUAL_1
-    } else {
-        name
-    };
+    let name = teseladb_names::catalog_model_name(name);
     rows.iter().find(|r| r.name == name)
 }
 

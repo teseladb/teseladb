@@ -22,6 +22,10 @@ mod onnx;
 #[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
+/// The static model of the level-1 tests: a `READY` model of the catalog that is not a cross encoder.
+#[cfg(target_os = "linux")]
+#[path = "common/embed.rs"]
+mod embed;
 
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
@@ -44,7 +48,7 @@ use teseladb_wire::commands::embedding_models::{
 };
 
 #[cfg(target_os = "linux")]
-use teseladb_wire::error::EMBEDDING_MODEL_NOT_FOUND;
+use teseladb_wire::error::{EMBEDDING_MODEL_KIND_MISMATCH, EMBEDDING_MODEL_NOT_FOUND};
 
 #[cfg(target_os = "linux")]
 use common::Client;
@@ -62,6 +66,10 @@ fn main() {
             (
                 "sql_rerank_scores_each_row_with_the_cross_encoder",
                 sql_rerank_scores_each_row_with_the_cross_encoder,
+            ),
+            (
+                "rerank_checks_its_model_before_reading_documents",
+                rerank_checks_its_model_before_reading_documents,
             ),
         ],
         &[("two", |a| config(a, 2))],
@@ -267,5 +275,59 @@ fn sql_rerank_scores_each_row_with_the_cross_encoder() {
     // A model neither the catalog nor a provider of the tenant has.
     let r = run_sql(&mut c, "SELECT rerank('acme/none', 'hola', 'perro') AS s");
     assert_eq!(r.get("code"), Some(&Value::Int32(EMBEDDING_MODEL_NOT_FOUND.code)), "{r:?}");
+    // F003: a `READY` model of the catalog that is not a cross encoder. The binary of the tests carries no table of the
+    // default model, so its alias names no model here: the unit tests of `embed_rerank` resolve the alias.
+    embed::load(&mut c, &embed::static_file());
+    let other = embed::MODEL;
+    let r = run_sql(&mut c, &format!("SELECT rerank('{other}', 'hola', 'perro') AS s"));
+    assert_eq!(r.get("code"), Some(&Value::Int32(EMBEDDING_MODEL_KIND_MISMATCH.code)), "{r:?}");
+    // The model is checked when the statement is planned: a statement over no row refuses it too.
+    for (model, code) in
+        [(other, EMBEDDING_MODEL_KIND_MISMATCH), ("acme/none", EMBEDDING_MODEL_NOT_FOUND)]
+    {
+        let sql = format!("SELECT rerank('{model}', 'hola', t) AS s FROM c WHERE _id < 0");
+        let r = run_sql(&mut c, &sql);
+        assert_eq!(r.get("code"), Some(&Value::Int32(code.code)), "{model}: {r:?}");
+    }
+    node.stop();
+}
+
+/// F003: `$rerank` checks its model when the pipeline is planned, before it reads any document: a static model of the
+/// catalog (not a cross encoder) and a model the tenant does not have are refused also when no document has text in
+/// `path`, or when no document reaches the stage.
+#[cfg(target_os = "linux")]
+fn rerank_checks_its_model_before_reading_documents() {
+    let (node, mut c) = setup();
+    embed::load(&mut c, &embed::static_file());
+    let other = embed::MODEL;
+    let cases = [
+        (other, "none", EMBEDDING_MODEL_KIND_MISMATCH),
+        (other, "t", EMBEDDING_MODEL_KIND_MISMATCH),
+        ("acme/none", "none", EMBEDDING_MODEL_NOT_FOUND),
+    ];
+    for (model, path, code) in cases {
+        for first in [Document::new(), Document::new().with("_id", -1)] {
+            let stage = Document::new().with(
+                "$rerank",
+                Document::new()
+                    .with("query", Document::new().with("text", QUERY))
+                    .with("path", path)
+                    .with("numDocsToRerank", 10)
+                    .with("model", model),
+            );
+            let matched = Document::new().with("$match", first.clone());
+            let pipeline = Value::Array(vec![Value::Document(matched), Value::Document(stage)]);
+            let r = c.run(
+                "db",
+                Document::new()
+                    .with("aggregate", "c")
+                    .with("pipeline", pipeline)
+                    .with("cursor", Document::new())
+                    .with("maxTimeMS", 60_000),
+            );
+            let shown = format!("{model} over {path} after {first:?}: {r:?}");
+            assert_eq!(r.get("code"), Some(&Value::Int32(code.code)), "{shown}");
+        }
+    }
     node.stop();
 }

@@ -49,10 +49,7 @@ impl NodePassages {
 impl PassageModels for NodePassages {
     fn model(&mut self, name: Option<&str>) -> PlanResult<&mut dyn PassageModel> {
         let name = name.unwrap_or(teseladb_names::MODEL_DEFAULT);
-        let shown = match name {
-            teseladb_names::MODEL_DEFAULT => teseladb_names::MODEL_STATIC_MULTILINGUAL_1,
-            other => other,
-        };
+        let shown = teseladb_names::catalog_model_name(name);
         if !self.resolved.contains_key(shown) {
             if self.models.is_none() {
                 self.models = Some((self.catalog)().map_err(from_command)?);

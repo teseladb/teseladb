@@ -22,7 +22,9 @@ use crate::error::{
 /// `EmbeddingModelNotFound`, `EmbeddingModelKindMismatch`, `EmbeddingModelNotReady` or
 /// `EmbeddingInferenceUnavailable`, in that order (`contracts/rerank.md`, «Errores»).
 pub(crate) fn check_model(catalog: &EmbedCatalog, model: &str) -> Result<(), CommandError> {
-    let Some(entry) = catalog.models.iter().find(|m| m.name == model) else {
+    // The default model's alias names a model of the catalog, listed under its own name (F003).
+    let listed = teseladb_names::catalog_model_name(model);
+    let Some(entry) = catalog.models.iter().find(|m| m.name == listed) else {
         return Err(CommandError::new(
             EMBEDDING_MODEL_NOT_FOUND,
             format!("rerank model not found: {model}"),
@@ -54,6 +56,24 @@ pub(crate) fn check_model(catalog: &EmbedCatalog, model: &str) -> Result<(), Com
     Ok(())
 }
 
+/// The checks of a `$rerank` with `model` over database `db` on `backend`'s tenant: [`check_model`] against its
+/// catalog, then [`check_embed`] with the caller's privileges.
+///
+/// # Errors
+///
+/// Those of [`check_model`] and [`check_embed`], and the catalog's when it cannot be read.
+pub(crate) fn check_stage<B: super::Backend + ?Sized>(
+    backend: &mut B,
+    db: &str,
+    model: &str,
+) -> Result<(), CommandError> {
+    let tenant = backend.tenant();
+    let catalog = backend.embed_catalog(tenant)?;
+    check_model(&catalog, model)?;
+    let privileges = backend.privileges();
+    check_embed(&catalog, model, privileges.as_deref(), db)
+}
+
 /// Checks that a caller with `privileges` (`None`: a node without authorization) may send texts to `model` from
 /// database `db`: a model of the tenant's provider needs the `embed` action on the database besides the privileges of
 /// `aggregate` (`contracts/rerank.md`, «Privilegios»); a model of the catalog needs nothing more.
@@ -67,8 +87,9 @@ pub(crate) fn check_embed(
     privileges: Option<&[teseladb_auth::privileges::Privilege]>,
     db: &str,
 ) -> Result<(), CommandError> {
+    let listed = teseladb_names::catalog_model_name(model);
     let provider =
-        catalog.models.iter().any(|m| m.name == model && m.level == ModelLevel::Provider);
+        catalog.models.iter().any(|m| m.name == listed && m.level == ModelLevel::Provider);
     let target = teseladb_auth::authz::Target::database(db);
     let embed = teseladb_auth::actions::ActionType::Embed;
     if !provider || privileges.is_none_or(|p| teseladb_auth::authz::allows(p, &target, embed)) {
@@ -142,6 +163,37 @@ mod tests {
         assert_eq!(shown.get("documentsScored"), Some(&Value::Int64(7)));
         assert_eq!(shown.get("millis"), Some(&Value::Int64(7)));
         assert_eq!(Scored::default().explained("x").get("model"), Some(&Value::from("x")));
+    }
+
+    /// F003 (`contracts/rerank.md`, «Errores»): the default model's alias names the static model of the catalog, which
+    /// is not a cross encoder, so `$rerank` with it is a kind mismatch; a name the catalog lacks is not found.
+    #[test]
+    fn the_default_alias_is_a_model_of_another_kind() {
+        use teseladb_search::definition::CatalogModel;
+        let catalog = EmbedCatalog {
+            models: vec![CatalogModel {
+                name: teseladb_names::MODEL_STATIC_MULTILINGUAL_1.to_owned(),
+                level: ModelLevel::Static,
+                kind: ModelKind::Embedding,
+                state: ModelState::Ready,
+                dimensions: 256,
+                matryoshka_dimensions: Vec::new(),
+                max_tokens: Some(512),
+                normalized: true,
+            }],
+            provider_configured: false,
+            inference_threads: true,
+            pins: Vec::new(),
+        };
+        let code = |name: &str| check_model(&catalog, name).map_err(|e| e.code);
+        assert_eq!(code(teseladb_names::MODEL_DEFAULT), Err(EMBEDDING_MODEL_KIND_MISMATCH));
+        assert_eq!(
+            code(teseladb_names::MODEL_STATIC_MULTILINGUAL_1),
+            Err(EMBEDDING_MODEL_KIND_MISMATCH)
+        );
+        assert_eq!(code("acme/none"), Err(EMBEDDING_MODEL_NOT_FOUND));
+        let alias = check_model(&catalog, teseladb_names::MODEL_DEFAULT).unwrap_err();
+        assert!(alias.errmsg.contains(teseladb_names::MODEL_DEFAULT), "{}", alias.errmsg);
     }
 
     /// 026 T327 (`contracts/rerank.md`, «Privilegios»): a provider's rerank model needs the `embed` action on the

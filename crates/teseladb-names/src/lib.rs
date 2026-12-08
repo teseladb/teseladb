@@ -269,6 +269,16 @@ pub const MODEL_PREFIX: &str = "teseladb/";
 /// The alias of the default embedding model, today [`MODEL_STATIC_MULTILINGUAL_1`].
 pub const MODEL_DEFAULT: &str = "teseladb/default";
 
+/// The name the catalog lists the model `asked` under: [`MODEL_DEFAULT`] names [`MODEL_STATIC_MULTILINGUAL_1`], any
+/// other name is its own.
+#[must_use]
+pub fn catalog_model_name(asked: &str) -> &str {
+    match asked {
+        MODEL_DEFAULT => MODEL_STATIC_MULTILINGUAL_1,
+        other => other,
+    }
+}
+
 /// The static multilingual model the binary carries (tier 1).
 pub const MODEL_STATIC_MULTILINGUAL_1: &str = "teseladb/static-multilingual-1";
 

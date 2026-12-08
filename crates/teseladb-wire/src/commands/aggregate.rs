@@ -485,11 +485,7 @@ impl<B: Backend + ?Sized> Env for WireEnv<'_, B> {
         let provider = match known {
             Some(provider) => provider,
             None => {
-                let catalog = backend.embed_catalog(tenant).map_err(to_mql)?;
-                super::rerank::check_model(&catalog, ask.model).map_err(to_mql)?;
-                let privileges = backend.privileges();
-                super::rerank::check_embed(&catalog, ask.model, privileges.as_deref(), self.db)
-                    .map_err(to_mql)?;
+                super::rerank::check_stage(&mut **backend, self.db, ask.model).map_err(to_mql)?;
                 let provider = backend.rerank_provider(tenant, ask.model);
                 self.reranked.borrow_mut().push((ask.model.to_owned(), provider.clone()));
                 provider
@@ -1130,6 +1126,10 @@ pub(crate) fn aggregate_from<B: Backend + ?Sized>(
         return Err(text_not_first());
     }
     check_joined_views(ctx.backend, ctx.db, &stages)?;
+    // The model of each `$rerank` is checked before any document is read, also when none has text to score (F003).
+    for model in pipeline.rerank_models() {
+        super::rerank::check_stage(&mut *ctx.backend, ctx.db, model)?;
+    }
     super::out_merge::check_databases(ctx.backend, ctx.db, pipeline.write(), on_collection)?;
     if on_collection && ctx.backend.collection(&ns)?.is_some() {
         pipeline.check_collection_plan().map_err(from_mql)?;

@@ -70,29 +70,25 @@ pub struct Scored {
 ///
 /// # Errors
 ///
-/// `EmbeddingModelNotFound` for a name the catalog does not have, `EmbeddingModelNotReady` when no version is `READY`,
-/// `EmbeddingModelKindMismatch` for a model that is not a cross encoder of the inference threads.
+/// `EmbeddingModelNotFound` for a name the catalog does not have (the default model's alias names the model it stands
+/// for), `EmbeddingModelKindMismatch` for a model that is not a cross encoder of the inference threads,
+/// `EmbeddingModelNotReady` when no version is `READY`: in the order of the stage's check of the tenant's catalog
+/// (`contracts/rerank.md`, «Errores»).
 pub fn catalog_entry<'m>(
     models: &'m EmbeddingModels,
     name: &str,
 ) -> Result<&'m ModelEntry, CommandError> {
-    let versions = || models.models.values().filter(|e| e.name == name);
+    let listed = teseladb_names::catalog_model_name(name);
+    let versions = || models.models.values().filter(|e| e.name == listed);
     let Some(newest) = versions().max_by_key(|e| e.version) else {
         return Err(CommandError::new(
             EMBEDDING_MODEL_NOT_FOUND,
             format!("rerank model not found: {name}"),
         ));
     };
-    let entry = versions()
-        .filter(|e| e.state == ModelState::Ready)
-        .max_by_key(|e| e.version)
-        .ok_or_else(|| {
-            CommandError::new(
-                EMBEDDING_MODEL_NOT_READY,
-                format!("rerank model not ready: {name} is {}", newest.state.name()),
-            )
-        })?;
-    if entry.kind != ModelKind::CrossEncoder || entry.level != ModelLevel::Encoder {
+    let ready = versions().filter(|e| e.state == ModelState::Ready).max_by_key(|e| e.version);
+    let shown = ready.unwrap_or(newest);
+    if shown.kind != ModelKind::CrossEncoder || shown.level != ModelLevel::Encoder {
         return Err(CommandError::new(
             EMBEDDING_MODEL_KIND_MISMATCH,
             format!(
@@ -102,7 +98,12 @@ pub fn catalog_entry<'m>(
             ),
         ));
     }
-    Ok(entry)
+    ready.ok_or_else(|| {
+        CommandError::new(
+            EMBEDDING_MODEL_NOT_READY,
+            format!("rerank model not ready: {name} is {}", newest.state.name()),
+        )
+    })
 }
 
 /// The cross encoder of `entry` as this node holds it: the model its keeper prepared and the tokenizer its file
@@ -356,4 +357,91 @@ fn scored(answer: JobAnswer, limits: &Limits, model: &str) -> Result<Scored, Com
         }
     }
     Ok(Scored { scores, tokens })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use teseladb_meta::embedding_models::{
+        EmbeddingModels, ModelEntry, ModelKind, ModelLevel, ModelSource, ModelState,
+    };
+    use teseladb_wire::error::{
+        EMBEDDING_MODEL_KIND_MISMATCH, EMBEDDING_MODEL_NOT_FOUND, EMBEDDING_MODEL_NOT_READY,
+    };
+
+    use super::catalog_entry;
+
+    const STATIC: &str = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
+    const CROSS: &str = teseladb_names::MODEL_CROSS_ENCODER_EN_1;
+
+    fn entry(name: &str, level: ModelLevel, kind: ModelKind, state: ModelState) -> ModelEntry {
+        ModelEntry {
+            name: name.to_owned(),
+            version: 1,
+            level,
+            kind,
+            executor: "static".to_owned(),
+            architecture: Vec::new(),
+            sha256: [u8::try_from(name.len()).unwrap_or(0); 32],
+            dimensions: 256,
+            matryoshka_dimensions: Vec::new(),
+            tokenizer: 0,
+            tokenizer_version: 1,
+            max_tokens: 512,
+            pooling: 1,
+            normalize: true,
+            query_prefix: String::new(),
+            document_prefix: String::new(),
+            license: "MIT".to_owned(),
+            origin: "origin@1".to_owned(),
+            source: ModelSource::Builtin,
+            state,
+            pinned_by: BTreeMap::new(),
+            memory_bytes: 0,
+            operator_set: 0,
+        }
+    }
+
+    fn catalog(entries: &[ModelEntry]) -> EmbeddingModels {
+        let mut models = EmbeddingModels::default();
+        for e in entries {
+            models.models.insert(e.key(), e.clone());
+        }
+        models
+    }
+
+    /// F003 (`contracts/rerank.md`, «Errores»): `rerank()` and the node's `$rerank` resolve the default model's alias to
+    /// the static model of the catalog, a model of another kind; the kind is answered before the state, as the
+    /// stage's check of the tenant's catalog answers.
+    #[test]
+    fn a_model_of_the_catalog_of_another_kind_is_a_kind_mismatch() {
+        let models = catalog(&[
+            entry(STATIC, ModelLevel::Static, ModelKind::Embedding, ModelState::Ready),
+            entry(CROSS, ModelLevel::Encoder, ModelKind::CrossEncoder, ModelState::Ready),
+            entry(
+                "acme/embedder",
+                ModelLevel::Encoder,
+                ModelKind::Embedding,
+                ModelState::Registering,
+            ),
+        ]);
+        let code =
+            |name: &str| catalog_entry(&models, name).map(|e| e.name.clone()).map_err(|e| e.code);
+        assert_eq!(code(teseladb_names::MODEL_DEFAULT), Err(EMBEDDING_MODEL_KIND_MISMATCH));
+        assert_eq!(code(STATIC), Err(EMBEDDING_MODEL_KIND_MISMATCH));
+        assert_eq!(code("acme/embedder"), Err(EMBEDDING_MODEL_KIND_MISMATCH));
+        assert_eq!(code("acme/none"), Err(EMBEDDING_MODEL_NOT_FOUND));
+        assert_eq!(code(CROSS), Ok(CROSS.to_owned()));
+        let registering = catalog(&[entry(
+            CROSS,
+            ModelLevel::Encoder,
+            ModelKind::CrossEncoder,
+            ModelState::Registering,
+        )]);
+        assert_eq!(
+            catalog_entry(&registering, CROSS).map(|_| ()).map_err(|e| e.code),
+            Err(EMBEDDING_MODEL_NOT_READY)
+        );
+    }
 }
