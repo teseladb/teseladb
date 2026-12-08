@@ -457,6 +457,10 @@ fn command<B: Backend + ?Sized>(
             let at = (name, req.db.as_str(), &req.command);
             let mark = txn_concern::causal_mark(&mut **backend, at, rc, in_txn)?;
             backend.set_read_mark(mark);
+            // A read outside a transaction without a mark of its own reads the ranges of a
+            // collection at one mark, which it fixes at its first read over several (005 FR-044).
+            backend
+                .set_fixes_marks(!in_txn && mark.is_none() && fixes_one_mark(name, &req.command));
             mark
         }
         None => None,
@@ -608,6 +612,18 @@ fn tenant_grows(name: &str, cmd: &Document) -> bool {
             _ => false,
         },
         other => TENANT_WRITES.contains(&other),
+    }
+}
+
+/// Whether command `cmd` named `name` reads the ranges of a collection at one mark (005 FR-044):
+/// `find`, `getMore`, `count`, `distinct` and an `aggregate` that writes nothing. A write reads
+/// each range at its own mark, as before.
+fn fixes_one_mark(name: &str, cmd: &Document) -> bool {
+    use crate::commands::query::{COUNT, DISTINCT, FIND, GET_MORE};
+    match canonical(name) {
+        FIND | GET_MORE | COUNT | DISTINCT => true,
+        crate::commands::aggregate::AGGREGATE => !tenant_grows(name, cmd),
+        _ => false,
     }
 }
 

@@ -209,6 +209,13 @@ pub struct ServerBackend {
     /// its ranges ([`ServerBackend::set_view_reads_at_mark`]): only the fragments of SQL
     /// statements set it (025 FR-023).
     view_at_mark: bool,
+    /// Whether the running command fixed `read_mark` itself, reading several ranges (005
+    /// FR-044, [`ServerBackend::fix_command_mark`]): the next command's mark clears it.
+    fixed_mark: bool,
+    /// Whether the running command fixes one mark once it reads several ranges (005 FR-044): a
+    /// read command outside a transaction without a mark of its own
+    /// ([`teseladb_wire::commands::Backend::set_fixes_marks`]).
+    fixes_marks: bool,
     /// Whether a scan at `read_mark` reads the replica of this node ([`ServerBackend::set_replica_reads_at_mark`]),
     /// and whether the leader may serve it when that replica cannot: only the fragments of a SQL statement with a read
     /// preference other than `primary` set it (025 T074b).
@@ -287,6 +294,8 @@ impl ServerBackend {
             selection: None,
             read_mark: None,
             view_at_mark: false,
+            fixed_mark: false,
+            fixes_marks: false,
             replica_at_mark: None,
             linearizable_on_chosen: false,
             committed: Hlc { physical: 0, logical: 0 },
@@ -1235,6 +1244,16 @@ impl Drop for ServerBackend {
     }
 }
 
+/// The commands over several ranges whose one mark the views of those ranges serve (005
+/// FR-044): the others read at the clock through the cores.
+static FIXED_AT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The commands over several ranges, outside a transaction, that read them all at the closed
+/// mark of their views since the node started, instead of at the clock through the cores.
+pub fn commands_fixed_at_views() -> u64 {
+    FIXED_AT_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The parts of scans at a fixed mark the views of their ranges served (025 FR-023).
 static VIEW_READS_AT_MARK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1265,17 +1284,76 @@ impl ServerBackend {
     }
 
     /// The mark this backend's scans read at through the views of their ranges, when they may
-    /// (a SQL fragment's, [`ServerBackend::set_view_reads_at_mark`]): one without a window of
+    /// (a SQL fragment's, [`ServerBackend::set_view_reads_at_mark`], or the one a command over
+    /// several ranges fixed, [`ServerBackend::fix_command_mark`]): one without a window of
     /// uncertainty, on the leaders, not on this node's replica. `None`: the scans read as
     /// [`ServerBackend::scan_stored`] says.
     fn view_mark(&self) -> Option<Hlc> {
         let mark = self.read_mark?;
         let primary = self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
-        let served = self.view_at_mark
+        let served = (self.view_at_mark || self.fixed_mark)
             && primary
             && mark.uncertain_to.is_none()
             && self.replica_at_mark.is_none();
         served.then_some(mark.at)
+    }
+
+    /// The one mark the rest of the running command reads at, now that it reads `spans`, the
+    /// partitions of a collection in ranges of their own (005 FR-044): as a SQL statement takes
+    /// it (025 FR-023), the lowest closed mark of the ranges' views when no view lacks an
+    /// answered write below it nor the session's last commit, else the node's clock, which the
+    /// cores serve. Read each at the mark of its own range, the partitions showed one side of a
+    /// transaction across them (F004 of the 026 tester). A command that reads at a mark of its
+    /// own already, with a read preference, or `linearizable`, keeps its reads, and so does a
+    /// write or a command inside a transaction ([`ServerBackend::fixes_marks`]).
+    pub(crate) fn fix_command_mark(&mut self, spans: &[(Vec<u8>, Vec<u8>)], concern: ReadConcern) {
+        let plain =
+            matches!(concern, ReadConcern::Local | ReadConcern::Majority | ReadConcern::Available);
+        if !self.fixes_marks || !plain || !self.plain_reads() || self.linearizable_on_chosen {
+            return;
+        }
+        let mut ranges: Option<Vec<(teseladb_types::GroupId, usize)>> = Some(Vec::new());
+        for (start, end) in spans {
+            let mut from = start.clone();
+            while from < *end {
+                let Some(e) = self.h.routes.lookup(&from) else {
+                    ranges = None;
+                    break;
+                };
+                if let Some(r) = ranges.as_mut() {
+                    r.push((e.group, usize::from(e.core)));
+                }
+                if e.end.is_empty() || e.end >= *end {
+                    break;
+                }
+                from = e.end;
+            }
+        }
+        let now = self.cluster_mark();
+        let views = ranges.and_then(|r| self.statement_view_marks(&r));
+        let committed = self.last_commit().unwrap_or(Hlc { physical: 0, logical: 0 });
+        let at = crate::sql::mark::closed_statement_mark(now, committed, views);
+        if at != now {
+            FIXED_AT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.read_mark =
+            Some(teseladb_txn::causal::ReadMark { at, learned: false, uncertain_to: None });
+        self.fixed_mark = true;
+    }
+
+    /// [`ServerBackend::fix_command_mark`] for a read of `[start, end)` that goes past the end of
+    /// the range of `start`: a collection of one partition split in several ranges (005 FR-044).
+    /// A command that fixes no mark, or fixed one already, looks at no route.
+    fn fix_mark_over(&mut self, (start, end): (&[u8], &[u8]), concern: ReadConcern) {
+        if !self.fixes_marks || self.read_mark.is_some() {
+            return;
+        }
+        let crosses = self
+            .range_end_of(start)
+            .is_some_and(|range_end| !range_end.is_empty() && range_end.as_slice() < end);
+        if crosses {
+            self.fix_command_mark(&[(start.to_vec(), end.to_vec())], concern);
+        }
     }
 
     /// The documents of `[start, end)` at `mark`, at most `limit`, range by range: from the
@@ -1408,6 +1486,8 @@ impl ServerBackend {
         limit: usize,
         concern: ReadConcern,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
+        // A read over several ranges fixes the command's one mark first (005 FR-044).
+        self.fix_mark_over((start, end), concern);
         // At the command's mark: on the leaders, which serve it once their clock gets there.
         if let Some(mark) = self.read_mark {
             // A SQL fragment placed on a replica reads it at the statement's mark (025 T074b).
@@ -1415,7 +1495,7 @@ impl ServerBackend {
                 return self.scan_replica_at((start, end, limit), mark.at, leader_ok);
             }
             let primary = self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
-            if self.view_at_mark && primary && mark.uncertain_to.is_none() {
+            if (self.view_at_mark || self.fixed_mark) && primary && mark.uncertain_to.is_none() {
                 return self.scan_at_from_views((start, end, limit), mark, concern);
             }
             return self.scan_at((start, end, limit), mark, false);
@@ -1460,6 +1540,7 @@ impl ServerBackend {
         concern: ReadConcern,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
         // As `scan`, from the last key down (H-003).
+        self.fix_mark_over((start, end), concern);
         if let Some(mark) = self.read_mark {
             return self.scan_at((start, end, limit), mark, true);
         }
@@ -1948,6 +2029,8 @@ impl Backend for ServerBackend {
             let range = (start, end);
             return teseladb_wire::commands::matching_by_scan(self, range, examine, concern, keep);
         }
+        // A read over several ranges fixes the command's one mark first (005 FR-044).
+        self.fix_mark_over((start, end), concern);
         // On this thread when the range's view serves it, for a read at the latest mark on the
         // leaders (005 FR-028, FR-031): the filter runs on the stored bytes (010 FR-027).
         let primary = self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
@@ -2026,6 +2109,8 @@ impl Backend for ServerBackend {
         if self.any_released([span.0])? {
             return Ok(None);
         }
+        // A collection split in several ranges folds them at the command's one mark (005 FR-044).
+        self.fix_mark_over(span, concern);
         Ok(self.scatter_together(span, program, concern))
     }
 
@@ -3494,11 +3579,23 @@ impl Backend for ServerBackend {
     }
 
     fn set_read_mark(&mut self, at: Option<teseladb_txn::causal::ReadMark>) {
+        // A mark the node fixed itself (no reply gives it and it has no window of uncertainty:
+        // a command's over several ranges, which its cursor keeps for its `getMore`s, 005 FR-044)
+        // is read from the views that applied it; the next command's mark ends it.
+        self.fixed_mark = at.is_some_and(|m| !m.learned && m.uncertain_to.is_none());
         self.read_mark = at;
     }
 
     fn read_mark(&self) -> Option<teseladb_txn::causal::ReadMark> {
         self.read_mark
+    }
+
+    fn fix_read_mark(&mut self, spans: &[(Vec<u8>, Vec<u8>)], concern: ReadConcern) {
+        self.fix_command_mark(spans, concern);
+    }
+
+    fn set_fixes_marks(&mut self, on: bool) {
+        self.fixes_marks = on;
     }
 
     fn set_deadline(&mut self, at_ms: Option<u64>) {

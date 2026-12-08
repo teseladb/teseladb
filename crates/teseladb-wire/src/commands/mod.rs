@@ -1404,6 +1404,15 @@ pub trait Backend {
     fn set_read_mark(&mut self, at: Option<teseladb_txn::causal::ReadMark>);
     /// The mark [`Backend::set_read_mark`] set last.
     fn read_mark(&self) -> Option<teseladb_txn::causal::ReadMark>;
+    /// The command reads `spans`, the partitions of a collection, under `concern`: from now on
+    /// it reads every range at one mark, chosen as a SQL statement's (005 FR-044, 025 FR-023),
+    /// when it is a read outside a transaction without a mark of its own
+    /// ([`Backend::set_fixes_marks`]). A backend whose reads are all at one mark ignores it.
+    fn fix_read_mark(&mut self, _spans: &[(Vec<u8>, Vec<u8>)], _concern: ReadConcern) {}
+    /// Whether the command about to run fixes one mark for its reads over several ranges
+    /// ([`Backend::fix_read_mark`]): a read command outside a transaction without a mark of its
+    /// own. A write keeps reading each range at its own mark.
+    fn set_fixes_marks(&mut self, _on: bool) {}
     /// Cluster time in milliseconds.
     fn now_ms(&self) -> u64;
     /// The node's wall clock in milliseconds, which no mark heard from another node raises: the

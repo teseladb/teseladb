@@ -181,6 +181,13 @@ impl ServerBackend {
         program: &Arc<Program>,
         concern: ReadConcern,
     ) -> Option<Scattered> {
+        if self.fixed_mark {
+            let mut pending = Vec::new();
+            for (s, e) in spans {
+                pending.extend(self.parts_of(s, e)?);
+            }
+            return self.fold_at_fixed_mark(pending, program, concern);
+        }
         if !self.plain_reads() {
             return None;
         }
@@ -288,6 +295,10 @@ impl ServerBackend {
         program: &Arc<Program>,
         concern: ReadConcern,
     ) -> Option<Scattered> {
+        if self.fixed_mark {
+            let pending = self.parts_of(start, end)?;
+            return self.fold_at_fixed_mark(pending, program, concern);
+        }
         if !self.plain_reads() {
             return None;
         }
@@ -305,7 +316,7 @@ impl ServerBackend {
         let folded = match in_pieces {
             true => Some((Vec::new(), 0, pending)),
             // The ranges this node leads first, on this thread from their views.
-            false => self.fold_outside(pending, program, concern),
+            false => self.fold_outside(pending, program, (concern, None)),
         };
         let Some((mut parts, mut examined, rest)) = folded else {
             note_fallback(Fallback::Fold);
@@ -337,11 +348,35 @@ impl ServerBackend {
     /// behind its parts, and the parts do not wait for a turn of a busy core. Gives the
     /// partial groups of the parts read, the documents examined and the parts left, from the
     /// first whose view did not serve it, for their cores; `None` when the program declines.
-    fn fold_outside(
+    /// The fold of `pending` for a command that fixed its mark over several ranges (005 FR-044):
+    /// every part on this thread, from its range's view at that mark. `None`, and the command
+    /// reads the documents at the mark and runs the pipeline itself, when a view does not serve
+    /// a part or the program declines: a fold thread or a core would read at a mark of its own.
+    fn fold_at_fixed_mark(
         &mut self,
         pending: Vec<Part>,
         program: &Arc<Program>,
         concern: ReadConcern,
+    ) -> Option<Scattered> {
+        let at = self.view_mark()?;
+        if pending.is_empty() {
+            return None;
+        }
+        let (parts, examined, rest) = self.fold_outside(pending, program, (concern, Some(at)))?;
+        if !rest.is_empty() {
+            note_fallback(Fallback::Fold);
+            return None;
+        }
+        SCATTERED.fetch_add(1, Ordering::Relaxed);
+        Some(Scattered { parts, examined })
+    }
+
+    /// `at`: the views are read at that mark (one the command fixed, 005 FR-044).
+    fn fold_outside(
+        &mut self,
+        pending: Vec<Part>,
+        program: &Arc<Program>,
+        (concern, at): (ReadConcern, Option<teseladb_hlc::Hlc>),
     ) -> Option<(Vec<PartialGroups>, usize, Vec<Part>)> {
         let mut groups = Vec::new();
         let mut examined = 0usize;
@@ -355,7 +390,7 @@ impl ServerBackend {
                 let read = match leads_here(&self.h.views, &p) {
                     true => {
                         let program = (program.as_ref(), &filter, want.as_ref());
-                        self.fold_part_outside(span, program, concern, OUTSIDE_PART)?
+                        self.fold_part_outside(span, program, (concern, at), OUTSIDE_PART)?
                     }
                     false => None,
                 };
@@ -430,7 +465,8 @@ impl ServerBackend {
                 Some(most) => part_under_cap(Some(most.saturating_sub(examined)), SPAN_PART),
                 None => OUTSIDE_PART,
             };
-            let (found, n, next) = self.fold_part_outside(span, program, ask.concern, part)??;
+            let read = (ask.concern, None);
+            let (found, n, next) = self.fold_part_outside(span, program, read, part)??;
             POOLED.fetch_add(1, Ordering::Relaxed);
             groups.push(Arc::new(found));
             examined += n;
@@ -557,7 +593,7 @@ impl ServerBackend {
         &mut self,
         span: (&[u8], &[u8]),
         (program, filter, want): (&Program, &RowFilter, Option<&Arc<[String]>>),
-        concern: ReadConcern,
+        (concern, at): (ReadConcern, Option<teseladb_hlc::Hlc>),
         examine: usize,
     ) -> Option<Option<(PartialGroups, usize, Option<Vec<u8>>)>> {
         self.yield_between_reads();
@@ -569,7 +605,7 @@ impl ServerBackend {
                 .scan_pieces_outside(
                     span,
                     examine,
-                    (concern, None),
+                    (concern, at),
                     (&mut keep, &prune),
                     want.clone(),
                 )
@@ -578,7 +614,7 @@ impl ServerBackend {
                     (program.run_inputs(&inputs), r.examined, r.next)
                 }),
             None => self
-                .scan_matching_outside(span, examine, (concern, None), (&mut keep, &prune))
+                .scan_matching_outside(span, examine, (concern, at), (&mut keep, &prune))
                 .map(|m| (program.run(&m.rows), m.examined, m.next)),
         };
         let Some((found, examined, next)) = read else { return Some(None) };

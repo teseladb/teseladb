@@ -615,6 +615,23 @@ impl<'a, B: Backend + ?Sized> Guarded<'a, B> {
         crate::commands::partition_spans(&mut *self.inner, start, end)
     }
 
+    /// [`Guarded::partition_spans`] for a read under `concern`: a command that reads several
+    /// partitions, each in a range of its own, reads them all at one mark from then on (005
+    /// FR-044). Read one after the other at the marks of their ranges, a `$group` over accounts
+    /// moved in transactions across partitions saw one side of a transfer (F004 of the 026
+    /// tester: sums of 4,987 or 5,046 where 5,000 was right).
+    fn partition_spans_read(
+        &mut self,
+        (start, end): (&[u8], &[u8]),
+        concern: ReadConcern,
+    ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        let spans = self.partition_spans(start, end)?;
+        if spans.len() > 1 {
+            self.inner.fix_read_mark(&spans, concern);
+        }
+        Some(spans)
+    }
+
     /// [`Backend::scan`] or [`Backend::scan_back`] of a collection spread over partitions: each
     /// partition read in one trip, their rows merged in the index's order (D-186). `None` when
     /// `[start, end)` is not such a collection's.
@@ -625,7 +642,7 @@ impl<'a, B: Backend + ?Sized> Guarded<'a, B> {
         backward: bool,
         concern: ReadConcern,
     ) -> Result<Option<crate::commands::Rows>, CommandError> {
-        let Some(spans) = self.partition_spans(start, end) else { return Ok(None) };
+        let Some(spans) = self.partition_spans_read((start, end), concern) else { return Ok(None) };
         let spans: Vec<crate::commands::Span> = spans
             .into_iter()
             .map(|(start, end)| crate::commands::Span { start, end, limit, backward })
@@ -1095,6 +1112,14 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.read_mark()
     }
 
+    fn fix_read_mark(&mut self, spans: &[(Vec<u8>, Vec<u8>)], concern: ReadConcern) {
+        self.inner.fix_read_mark(spans, concern);
+    }
+
+    fn set_fixes_marks(&mut self, on: bool) {
+        self.inner.set_fixes_marks(on);
+    }
+
     fn txn_pause(&mut self) -> bool {
         self.check().is_ok() && self.inner.txn_pause()
     }
@@ -1547,7 +1572,7 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         limit: usize,
         concern: ReadConcern,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
-        let Some(spans) = self.partition_spans(start, end) else {
+        let Some(spans) = self.partition_spans_read((start, end), concern) else {
             return self.scan(start, end, limit, concern);
         };
         use teseladb_keys::partition::{after_number, merge};
@@ -1591,7 +1616,7 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         // A collection spread over partitions: each examines its share where it is stored, and
         // what they accepted merges in order up to the first key where one of them stopped
         // (D-186). The next read goes on from that key in every partition.
-        if let Some(spans) = self.partition_spans(start, end) {
+        if let Some(spans) = self.partition_spans_read((start, end), concern) {
             use teseladb_keys::partition::after_number;
             let per = examine.div_ceil(spans.len()).max(1);
             let mut parts = Vec::with_capacity(spans.len());
@@ -1652,7 +1677,7 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         // A collection spread over partitions: each partition folds its documents where they
         // are stored, and their partial groups join the others' (D-186). One that declines sends
         // the caller to read the documents and run the pipeline itself.
-        if let Some(spans) = self.partition_spans(span.0, span.1) {
+        if let Some(spans) = self.partition_spans_read(span, concern) {
             let found = self.call(|b| b.scatter_groups_spans(&spans, program, concern))?;
             self.check()?;
             if let Some(s) = &found {
@@ -1715,7 +1740,7 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         // holds beside their documents.
         let mut parts = Vec::new();
         for (start, end) in spans {
-            match self.partition_spans(start, end) {
+            match self.partition_spans_read((start, end), concern) {
                 Some(found) if !found.is_empty() => parts.extend(found),
                 _ => return Ok(crate::commands::RunsFold::Declined),
             }
@@ -1836,7 +1861,8 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         let mut sent = Vec::new();
         let mut groups = Vec::new();
         for span in spans {
-            let parts = self.partition_spans(&span.start, &span.end).unwrap_or_default();
+            let parts =
+                self.partition_spans_read((&span.start, &span.end), concern).unwrap_or_default();
             if parts.is_empty() {
                 groups.push(1);
                 sent.push(span.clone());
