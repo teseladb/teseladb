@@ -22,16 +22,63 @@ pub struct Compaction {
     compared: u64,
 }
 
+/// A [`Compaction`] worked out one node at a time ([`Hnsw::compaction_run`]): a split of a segment's range compacts
+/// each half's graph in steps, and the core runs its other work between two of them (026 FR-028). The graph it was
+/// started on must not change until it is finished.
+#[derive(Debug)]
+pub struct CompactionRun {
+    order: Vec<u32>,
+    new_of: Vec<u32>,
+    links: Vec<Vec<Vec<u32>>>,
+    compared: u64,
+}
+
+impl CompactionRun {
+    /// Whether every node of the order has its links.
+    pub fn done(&self) -> bool {
+        self.links.len() == self.order.len()
+    }
+
+    /// Works out the links of the next node of the order in `g`, the graph the run was started on.
+    pub fn step(&mut self, g: &Hnsw) {
+        let Some(&old) = self.order.get(self.links.len()) else { return };
+        let levels = g.links.get(old as usize).map_or(0, Vec::len);
+        let node = (0..levels).map(|l| g.kept_links(old, l, &self.new_of, &mut self.compared));
+        self.links.push(node.collect());
+    }
+
+    /// The compaction, once the nodes left are worked out too; the entry point, when left out, is the kept node of the
+    /// highest level.
+    pub fn finish(mut self, g: &Hnsw) -> Compaction {
+        while !self.done() {
+            self.step(g);
+        }
+        let links = self.links;
+        let entry = match g.entry.map(|e| self.new_of[e as usize]) {
+            Some(e) if e != DROPPED => Some(e),
+            _ => (0..links.len())
+                .filter(|&n| !links[n].is_empty())
+                .max_by_key(|&n| (links[n].len(), std::cmp::Reverse(n)))
+                .map(|n| n as u32),
+        };
+        Compaction { order: self.order, links, entry, compared: self.compared }
+    }
+}
+
 impl Hnsw {
     /// The graph over the nodes `order` names, each at most once, numbered as it lists them (`order[new]` is a node's
     /// number now). Each kept node that had a left-out node as a neighbour on a level fills the places left with the
     /// nearest of that node's own kept neighbours on the level; the entry point, when left out, is the kept node of the
     /// highest level. `None` when `order` names a node twice or one the graph does not have.
     pub fn compacted(&self, order: &[u32]) -> Option<Hnsw> {
-        let c = self.compaction(order)?;
+        Some(self.compacted_by(self.compaction(order)?))
+    }
+
+    /// The graph of `c`, worked out over this graph, which stays as it is: the kept vectors are copied.
+    pub fn compacted_by(&self, c: Compaction) -> Hnsw {
         let vectors = c.order.iter().map(|&old| self.vectors[old as usize].clone()).collect();
         let views = c.order.iter().map(|&old| self.views[old as usize].clone()).collect();
-        Some(Hnsw {
+        Hnsw {
             dims: self.dims,
             m: self.m,
             ef_construction: self.ef_construction,
@@ -43,11 +90,16 @@ impl Hnsw {
             entry: c.entry,
             insertions: self.insertions,
             compared: self.compared + c.compared,
-        })
+        }
     }
 
     /// The links of [`Hnsw::compacted`] over `order`, which [`Hnsw::compact`] takes without copying the vectors.
     pub fn compaction(&self, order: &[u32]) -> Option<Compaction> {
+        Some(self.compaction_run(order)?.finish(self))
+    }
+
+    /// [`Hnsw::compaction`] over `order` to work out one node at a time; `None` as [`Hnsw::compacted`] gives.
+    pub fn compaction_run(&self, order: &[u32]) -> Option<CompactionRun> {
         let mut new_of = vec![DROPPED; self.vectors.len()];
         for (new, &old) in order.iter().enumerate() {
             let slot = new_of.get_mut(old as usize)?;
@@ -56,22 +108,8 @@ impl Hnsw {
             }
             *slot = u32::try_from(new).ok().filter(|&n| n != DROPPED)?;
         }
-        let mut compared = 0;
-        let links = order
-            .iter()
-            .map(|&old| {
-                let levels = self.links.get(old as usize).map_or(0, Vec::len);
-                (0..levels).map(|l| self.kept_links(old, l, &new_of, &mut compared)).collect()
-            })
-            .collect::<Vec<Vec<Vec<u32>>>>();
-        let entry = match self.entry.map(|e| new_of[e as usize]) {
-            Some(e) if e != DROPPED => Some(e),
-            _ => (0..links.len())
-                .filter(|&n| !links[n].is_empty())
-                .max_by_key(|&n| (links[n].len(), std::cmp::Reverse(n)))
-                .map(|n| n as u32),
-        };
-        Some(Compaction { order: order.to_vec(), links, entry, compared })
+        let links = Vec::with_capacity(order.len());
+        Some(CompactionRun { order: order.to_vec(), new_of, links, compared: 0 })
     }
 
     /// Becomes the graph of `c`, worked out over this graph: [`Hnsw::compacted`] in place, moving the kept vectors

@@ -2,8 +2,9 @@
 //! FR-017): each segment keeps its range's documents and, for each vector field of the
 //! definition, an HNSW graph of their vectors (T031). A change links the new versions into the
 //! graphs and leaves the old ones as tombstones, which a query walks but never returns; a segment
-//! whose tombstones pass a share of its nodes, or that takes documents from another range when
-//! ranges split or merge, is built again whole in key order. A query searches every segment's graph (or scores every vector with `exact`), keeps the
+//! whose tombstones pass a share of its nodes drops them from its graphs, and when ranges split or
+//! merge a new range takes the graphs of the segment that held most of its documents and links the
+//! others into them ([`VectorIndexer::reshape`]). A query searches every segment's graph (or scores every vector with `exact`), keeps the
 //! documents the prefilter accepts and gives the `limit` best of all segments, with the scores
 //! the reference search server gives (`crate::vector`).
 //!
@@ -157,44 +158,6 @@ impl VectorIndexer {
     /// Whether no document is kept.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// Makes the segments follow the ranges `bounds` as [`crate::indexer::Indexer::reshape`]
-    /// does: a segment whose range stays keeps its graphs, and one that takes documents of
-    /// another range is built again.
-    pub fn reshape(&mut self, bounds: &[(Vec<u8>, Vec<u8>)]) {
-        let whole = [(Vec::new(), Vec::new())];
-        let bounds = if bounds.is_empty() { &whole[..] } else { bounds };
-        let mut old = std::mem::take(&mut self.segments);
-        let mut moved = Vec::new();
-        let fields = &self.fields;
-        old.retain_mut(|s| {
-            let stays = bounds.iter().any(|(a, b)| *a == s.start && *b == s.end);
-            if !stays {
-                let slots: Vec<Slots> = s.docs.keys().map(|k| s.embedded_of(fields, k)).collect();
-                s.carried.clear();
-                let docs = std::mem::take(&mut s.docs);
-                let docs = docs.into_iter().zip(slots);
-                moved.extend(docs.map(|((key, stored), slots)| (key, stored, slots)));
-            }
-            stays
-        });
-        for (start, end) in bounds {
-            match old.iter().position(|s| (&s.start, &s.end) == (start, end)) {
-                Some(i) => self.segments.push(old.swap_remove(i)),
-                None => self.segments.push(Segment::new(start.clone(), end.clone(), &self.fields)),
-            }
-        }
-        for (key, stored, slots) in moved {
-            if let Some(s) = self.segment_of(&key) {
-                if !slots.is_empty() {
-                    s.carried.insert(key.clone(), slots);
-                }
-                s.docs.insert(key, stored);
-                s.stale = true;
-            }
-        }
-        self.settle();
     }
 
     /// The vector of field `path` of the document of `key`, as the segment keeps it: the
@@ -376,6 +339,7 @@ impl VectorIndexer {
 
 mod held;
 mod nested;
+mod reshape;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 pub(crate) mod tests;

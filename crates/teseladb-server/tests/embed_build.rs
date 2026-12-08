@@ -61,6 +61,10 @@ fn main() {
                 "commands_answer_while_a_vector_index_drops_its_tombstones",
                 commands_answer_while_a_vector_index_drops_its_tombstones,
             ),
+            (
+                "commands_answer_while_a_vector_index_follows_a_split_and_a_merge",
+                commands_answer_while_a_vector_index_follows_a_split_and_a_merge,
+            ),
         ],
         &[("one", node)],
     );
@@ -562,6 +566,108 @@ fn commands_answer_while_a_vector_index_drops_its_tombstones() {
     assert!(listing_p99 <= ANSWER_P99 && find_p99 <= ANSWER_P99, "{shown}");
     assert!(longest.0.max(longest.1).is_some_and(|l| l <= ANSWER_LONGEST), "{shown}");
     assert_eq!(found(&mut c, "big", "gato").len(), 10, "the index finds the documents kept");
+    assert!(n.stop().success());
+}
+
+/// The ranges of `db.c`, as `config.chunks` lists them.
+#[cfg(target_os = "linux")]
+fn chunks(c: &mut Client) -> usize {
+    let r = c.run("config", Document::new().with("find", "chunks").with("batchSize", 100));
+    batch(&r, "firstBatch").len()
+}
+
+/// Runs `cmd` on `admin` until it answers `ok` (a range still splitting or merging answers
+/// `ConflictingOperationInProgress`, which a client tries again).
+#[cfg(target_os = "linux")]
+fn admin(c: &mut Client, cmd: &Document) {
+    until("the command", || common::ok(&c.run("admin", cmd.clone())).then_some(()));
+}
+
+/// How long the commands are timed after the ranges change: several passes of the builder (every 250 ms), the first
+/// of which reshapes the segments.
+#[cfg(target_os = "linux")]
+const AFTER_RESHAPE: Duration = Duration::from_secs(4);
+
+/// Times `$listSearchIndexes` and a `find` on `c` until `ranges` ranges are listed and [`AFTER_RESHAPE`] after, into
+/// `listings` and `finds`.
+#[cfg(target_os = "linux")]
+fn timed_until_reshaped(
+    c: &mut Client,
+    ranges: usize,
+    (listings, finds): (&mut Vec<Duration>, &mut Vec<Duration>),
+) {
+    use std::time::Instant;
+    let end = Instant::now() + common::READY;
+    let mut seen: Option<Instant> = None;
+    let mut i = 0;
+    loop {
+        assert!(Instant::now() < end, "the ranges did not change");
+        listings.push(timed(c, list_stage("big")).1);
+        i = i % MANY + 1;
+        finds.push(find_one(c, i));
+        match seen {
+            Some(at) if at.elapsed() > AFTER_RESHAPE => return,
+            Some(_) => {}
+            None => seen = (chunks(c) == ranges).then(Instant::now),
+        }
+    }
+}
+
+/// 026 FR-028: once an index embedding [`MANY`] documents is built on the node's only core, its range splits in two and
+/// the halves merge again: `$listSearchIndexes` and a `find`, timed from each change of the ranges until a while after
+/// the builder reshaped the segments, answer within the bounds of [`commands_on_the_build_s_core_answer_while_it_builds`],
+/// and the index still finds the documents without embedding them again. The segments that took documents were built again whole there, every passage
+/// linked on the core (lane e026-jw); now a half keeps its nodes of the graph and the merge links the smaller segment
+/// into the larger one, giving the core back after each node.
+#[cfg(target_os = "linux")]
+fn commands_answer_while_a_vector_index_follows_a_split_and_a_merge() {
+    use std::time::Instant;
+    let d = common::DataDir::new("embed-reshape");
+    let n = start_self("one", &[], Some(&d.0), &[]);
+    assert!(n.wait_ready(common::READY));
+    let mut c = Client::new(&n);
+    load(&mut c, &static_file());
+    // Sharded while empty, then filled.
+    run_ok(&mut c, Document::new().with("create", "c"));
+    let key = Document::new().with("_id", 1);
+    admin(&mut c, &Document::new().with("shardCollection", "db.c").with("key", key));
+    let one = until("the collection's range", || Some(chunks(&mut c)).filter(|n| *n > 0));
+    let text = "gato perro ".repeat(REPEATS);
+    for chunk in (1..=MANY).collect::<Vec<_>>().chunks(1_000) {
+        let docs = chunk.iter().map(|&i| Document::new().with("_id", i).with("t", text.as_str()));
+        insert(&mut c, docs.collect());
+    }
+    create(&mut c, "big", 4);
+    let end = Instant::now() + 4 * common::READY;
+    until("the index READY", || {
+        assert!(Instant::now() < end, "the build did not end");
+        index_ready(&mut c, "big").then_some(())
+    });
+    // Every text is the same: the ten found are ties, in no order to compare.
+    assert_eq!(found(&mut c, "big", "gato").len(), 10);
+    let embedded = passages_embedded(&n, "big");
+    let (mut listings, mut finds) = (Vec::new(), Vec::new());
+    let middle = Document::new().with("_id", MANY / 2);
+    admin(&mut c, &Document::new().with("split", "db.c").with("middle", middle));
+    timed_until_reshaped(&mut c, one + 1, (&mut listings, &mut finds));
+    assert_eq!(found(&mut c, "big", "gato").len(), 10, "the halves find the documents");
+    let bounds = Value::Array(vec![
+        Value::Document(Document::new().with("_id", Value::MinKey)),
+        Value::Document(Document::new().with("_id", Value::MaxKey)),
+    ]);
+    admin(&mut c, &Document::new().with("mergeChunks", "db.c").with("bounds", bounds));
+    timed_until_reshaped(&mut c, one, (&mut listings, &mut finds));
+    assert_eq!(found(&mut c, "big", "gato").len(), 10, "the joined range finds the documents");
+    assert_eq!(passages_embedded(&n, "big"), embedded, "nothing embedded again");
+    let seen = (listings.len(), finds.len());
+    let (listing_p99, find_p99) = (p99(&mut listings), p99(&mut finds));
+    let longest = (listings.last().copied(), finds.last().copied());
+    let shown = format!(
+        "through a split and a merge: p99 of $listSearchIndexes {listing_p99:?}, of find {find_p99:?} over \
+         {seen:?}, longest {longest:?}"
+    );
+    assert!(listing_p99 <= ANSWER_P99 && find_p99 <= ANSWER_P99, "{shown}");
+    assert!(longest.0.max(longest.1).is_some_and(|l| l <= ANSWER_LONGEST), "{shown}");
     assert!(n.stop().success());
 }
 

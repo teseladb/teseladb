@@ -129,13 +129,17 @@ impl Segments {
         }
     }
 
-    fn reshape(&mut self, bounds: &[(Vec<u8>, Vec<u8>)]) -> Result<(), CommandError> {
+    /// Makes the segments follow the ranges `bounds`. A `vectorSearch` index gives the core back to `backend` after
+    /// each node it compacts or links (026 FR-028): a split or a merge of a range of many documents no longer holds
+    /// the core while its segments change.
+    fn reshape<B: Backend + ?Sized>(
+        &mut self,
+        bounds: &[(Vec<u8>, Vec<u8>)],
+        backend: &B,
+    ) -> Result<(), CommandError> {
         match self {
             Segments::Search(ix) => ix.reshape(bounds).map_err(index_error),
-            Segments::Vector(ix) => {
-                ix.reshape(bounds);
-                Ok(())
-            }
+            Segments::Vector(ix) => ix.reshape_stepped(bounds, &mut || backend.interrupted()),
         }
     }
 
@@ -1536,7 +1540,7 @@ fn apply_changes<B: Backend + ?Sized>(
         // The stages a search view may have read no other collection: no database is needed.
         newest = through_view(backend, "", view, newest, &mut built.stored)?;
     }
-    built.indexer.reshape(&bounds)?;
+    built.indexer.reshape(&bounds, &*backend)?;
     let applied = newest.len();
     built.pending += applied;
     if let (Some(index), Segments::Vector(ix)) = (built.derived, &mut built.indexer) {
