@@ -161,7 +161,9 @@ fn a_pass_that_runs_out_of_time_keeps_what_it_built() {
     let shared = std::mem::take(&mut m.shared);
     let r = build_pending(&mut m, &shared);
     m.shared = shared;
-    assert!(r.is_err(), "{r:?}");
+    // The node logs why the pass stopped, with the index (F018).
+    let err = r.expect_err("the pass ran out of time");
+    assert!(err.errmsg.starts_with("search index default of t.c: "), "{}", err.errmsg);
     let read = m.change_rows;
     assert!(read >= 2, "the pass read both documents: {read}");
     m.changes_lag = 0;
