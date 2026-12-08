@@ -662,7 +662,7 @@ fn dumped_segments_keep_the_embedded_vectors() {
 /// 026 FR-028, FR-035: a dump writes the graph each segment holds, its nodes numbered as the file's passages (in key
 /// order), instead of linking every passage again. A build of an index wrote its file as it went and linked the whole
 /// graph each time on its core, which then answered no command for seconds, more with every write (lane e026-jl).
-/// With tombstones the segment's graph has nodes the file does not keep, and the file's graph is linked again.
+/// With tombstones the file keeps the graph without their nodes ([`a_dump_drops_the_tombstones_from_the_graph`]).
 #[test]
 fn a_dump_writes_the_graph_its_segment_holds() {
     use crate::segment::file::Segment as File;
@@ -686,11 +686,47 @@ fn a_dump_writes_the_graph_its_segment_holds() {
     let loaded = VectorIndexer::load(auto_definition(), &ix.dump(mark)).expect("loaded");
     let q = text_query("texto 33 palabra5");
     assert_eq!(run(&loaded, &q), run(&ix, &q));
-    // A deletion leaves a tombstone: the file's graph is linked again over the passages it keeps.
+    // A deletion leaves a tombstone, which the file leaves out.
     ix.apply_with([(vec![7], None)], &mut source);
     let loaded = VectorIndexer::load(auto_definition(), &ix.dump(mark)).expect("loaded");
     assert_eq!((loaded.len(), loaded.passages_indexed()), (59, 59));
     assert_eq!(run(&loaded, &q), run(&ix, &q));
+}
+
+/// 026 FR-028, FR-035: after updates and deletions the dump writes the segment's graph without the nodes of the
+/// versions they left behind, each node next to one of them taking its neighbours, and links nothing: the file's graph
+/// is the segment's, compacted. Before, a segment with a tombstone linked the file's graph over every passage again,
+/// on the core and under the sessions' lock, at each write of the file after 1,024 changes.
+#[test]
+fn a_dump_drops_the_tombstones_from_the_graph() {
+    use crate::segment::file::Segment as File;
+    let mut ix = VectorIndexer::new(auto_definition());
+    let mut source = FakeSource::new(64);
+    // Linked in the reverse order of their keys: node 59 - k is the document of key k.
+    for i in (0..60).rev() {
+        ix.apply_with([body(i, format!("texto {i} palabra{}", i % 7))], &mut source);
+    }
+    // Key 7 deleted, keys 9 and 20 replaced: nodes 52, 50 and 39 are tombstones, 60 and 61 the new versions.
+    ix.apply_with([(vec![7], None)], &mut source);
+    ix.apply_with([body(9, "texto nuevo nueve"), body(20, "texto nuevo veinte")], &mut source);
+    let s = &ix.segments[0];
+    assert_eq!(s.dead, 3, "tombstones, below the share that builds the segment again");
+    let node = |k: u32| match k {
+        9 => 60,
+        20 => 61,
+        k => 59 - k,
+    };
+    let order: Vec<u32> = (0..60u32).filter(|&k| k != 7).map(node).collect();
+    let held = s.graphs[0].hnsw.compacted(&order).expect("live nodes once each");
+    let mark = teseladb_keys::Hlc { physical: 3, logical: 1 };
+    let files = ix.dump(mark);
+    let file = File::open(&files[0].bytes).expect("a segment");
+    assert_eq!(file.vectors("body").expect("a graph").encode(), held.encode());
+    let loaded = VectorIndexer::load(auto_definition(), &files).expect("loaded");
+    assert_eq!((loaded.len(), loaded.passages_indexed()), (59, 59));
+    for text in ["texto 33 palabra5", "texto nuevo nueve", "texto 8 palabra1"] {
+        assert_eq!(run(&loaded, &text_query(text)), run(&ix, &text_query(text)), "{text}");
+    }
 }
 
 /// 026 FR-047 (T091): an index without an automatic embedding field creates no job and takes no

@@ -144,6 +144,49 @@ fn a_graph_numbered_again_finds_the_same_documents() {
     }
 }
 
+/// 026 FR-028, FR-035: a graph compacted over some of its nodes keeps them, numbered as the list says, links nothing
+/// again and finds the nearest of them as a graph built over them alone does: the nodes next to a dropped one take its
+/// neighbours. Its entry point, when dropped, is a node of the highest level kept.
+#[test]
+fn a_compacted_graph_finds_what_a_graph_of_its_nodes_finds() {
+    let data = vectors(3_000, 16, 41);
+    let g = Hnsw::build(16, Similarity::Euclidean, Quantization::None, DEFAULT_M, data.clone());
+    // A fifth of the nodes dropped, a run of them among them; the others backwards.
+    let order: Vec<u32> =
+        (0..3_000u32).rev().filter(|n| n % 5 != 2 && !(1_000..1_200).contains(n)).collect();
+    let c = g.compacted(&order).expect("each node once");
+    assert_eq!(c.insertions(), g.insertions(), "nothing linked again");
+    // Each node next to a dropped one compares at most the neighbours of the dropped ones: with more than a quarter of
+    // the nodes dropped, a tenth of what building compared (243,456 against 2,467,827).
+    let compacting = c.compared() - g.compared();
+    assert!(8 * compacting <= g.compared(), "compacting {compacting}, building {}", g.compared());
+    for (new, &old) in order.iter().enumerate() {
+        assert_eq!(c.vectors()[new], data[old as usize]);
+    }
+    let back = Hnsw::decode(&c.encode()).expect("decodes");
+    assert_eq!(back.encode(), c.encode());
+    let queries = vectors(100, 16, 42);
+    let (r, alone) = (recall(&c, &queries, |_| true), {
+        let kept = order.iter().map(|&o| data[o as usize].clone()).collect();
+        let own = Hnsw::build(16, Similarity::Euclidean, Quantization::None, DEFAULT_M, kept);
+        recall(&own, &queries, |_| true)
+    });
+    assert!(
+        r >= 0.95 && r >= alone - 0.02,
+        "recall {r}, of a graph built over the kept nodes {alone}"
+    );
+    // One node kept: it is the entry point, whether it was or not.
+    for k in [0u32, 1] {
+        let one = g.compacted(&[k]).expect("one node");
+        let q = data[k as usize].clone().unwrap_or_default();
+        assert_eq!(one.search(&q, 10, 10, |_| true).iter().map(|s| s.doc).collect::<Vec<_>>(), [0]);
+    }
+    // A list that names a node twice or one the graph does not have gives none.
+    assert!(g.compacted(&[1, 2, 1]).is_none());
+    assert!(g.compacted(&[3_000]).is_none());
+    assert_eq!(g.compacted(&[]).map(|e| e.vectors().len()), Some(0));
+}
+
 /// Pushing the documents one by one builds the graph [`Hnsw::build`] builds, one link each.
 #[test]
 fn pushing_builds_the_same_graph() {

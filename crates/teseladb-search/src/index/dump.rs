@@ -186,7 +186,8 @@ impl MemIndex {
             data.vectors.insert(e.path.clone(), vectors);
             // The index scores them with the vectors it keeps: a graph over them would hold the core while it is
             // linked, and nobody reads it (026 FR-028).
-            data.graphs.insert(e.path.clone(), GraphParams { flat: true, ..GraphParams::default() });
+            data.graphs
+                .insert(e.path.clone(), GraphParams { flat: true, ..GraphParams::default() });
             data.passages.insert(e.path, rows);
         }
     }

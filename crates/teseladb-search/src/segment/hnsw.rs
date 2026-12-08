@@ -39,6 +39,7 @@ use crate::vector::bits::Signs;
 use crate::vector::rabitq::Rabitq;
 use crate::vector::{QUANTIZATIONS, Quantization, SIMILARITIES, Scored, Similarity};
 
+mod compact;
 pub mod stored;
 mod view;
 mod walk;
@@ -430,7 +431,8 @@ impl Hnsw {
         self.insertions
     }
 
-    /// Nodes the walks of those insertions compared with the documents being linked: the work of
+    /// Nodes the walks of those insertions compared with the documents being linked, and those a
+    /// [`Hnsw::compacted`] graph compared with the nodes next to the ones it dropped: the work of
     /// building it beyond choosing the neighbours, which a document repeated many times must not make
     /// grow with the graph (026 FR-028).
     pub fn compared(&self) -> u64 {
@@ -644,39 +646,10 @@ impl Hnsw {
     /// every node once: a segment file keeps the graph of a segment whose passages were linked in another order than
     /// the file's, without linking them again (026 FR-028, FR-035). `None` when `order` is not such a list.
     pub fn renumbered(&self, order: &[u32]) -> Option<Hnsw> {
-        let n = self.vectors.len();
-        if order.len() != n {
-            return None;
+        match order.len() == self.vectors.len() {
+            true => self.compacted(order),
+            false => None,
         }
-        let mut new_of = vec![u32::MAX; n];
-        for (new, &old) in order.iter().enumerate() {
-            let slot = new_of.get_mut(old as usize)?;
-            if *slot != u32::MAX {
-                return None;
-            }
-            *slot = u32::try_from(new).ok()?;
-        }
-        let moved = |old: &u32| new_of[*old as usize];
-        let links = order
-            .iter()
-            .map(|&old| {
-                let levels = self.links.get(old as usize).map_or(&[][..], Vec::as_slice);
-                levels.iter().map(|l| l.iter().map(moved).collect()).collect()
-            })
-            .collect();
-        Some(Hnsw {
-            dims: self.dims,
-            m: self.m,
-            ef_construction: self.ef_construction,
-            flat: self.flat,
-            space: self.space.clone(),
-            vectors: order.iter().map(|&old| self.vectors[old as usize].clone()).collect(),
-            views: order.iter().map(|&old| self.views[old as usize].clone()).collect(),
-            links,
-            entry: self.entry.map(|e| new_of[e as usize]),
-            insertions: self.insertions,
-            compared: self.compared,
-        })
     }
 
     /// The section payload.

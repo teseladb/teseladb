@@ -268,12 +268,14 @@ impl Segment {
         file::build_with_graphs(&data, &held)
     }
 
-    /// The graph of field `i` with its nodes numbered as the file's passages, documents in key order and each one's
-    /// passages in their order (026 FR-028, FR-035): the dump writes it instead of linking every passage again. `None`
-    /// when the graph holds nodes the file does not (tombstones, passages without a vector) or lacks some (documents
-    /// taken from another segment and not linked yet): the file's graph is then linked again.
+    /// The graph of field `i` over the passages of the live documents, numbered as the file's passages, documents in
+    /// key order and each one's passages in their order (026 FR-028, FR-035): the dump writes it instead of linking
+    /// every passage again. The passages of the versions deleted or replaced since they were linked (tombstones) are
+    /// dropped, and the nodes next to them take their neighbours ([`Hnsw::compacted`]). `None` when the graph lacks
+    /// passages of the file (documents taken from another segment and not linked yet): the file's graph is then linked
+    /// again; one whose passages without a vector the file leaves out is too ([`file::build_with_graphs`]).
     fn graph_in_file_order(&self, i: usize) -> Option<Hnsw> {
-        if self.dead > 0 || self.stale || !self.carried.is_empty() {
+        if self.stale || !self.carried.is_empty() {
             return None;
         }
         let g = self.graphs.get(i)?;
@@ -282,7 +284,7 @@ impl Segment {
             let &(first, count) = stored.spans.get(i)?;
             order.extend(first..first + count);
         }
-        g.hnsw.renumbered(&order)
+        g.hnsw.compacted(&order)
     }
 
     /// The segment of range `[start, end)` that file `bytes` written by [`Segment::dump`] holds,
