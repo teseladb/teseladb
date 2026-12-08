@@ -174,6 +174,41 @@ fn a_pass_that_runs_out_of_time_keeps_what_it_built() {
     assert_eq!(found(&search(&mut m, "mundo")), 2);
 }
 
+/// F018: a pass that stops at an index starts the next pass after it, so an index whose catch-up takes every pass
+/// does not leave the indexes after it without a turn. Before, each pass started again at the first index, which
+/// took the pass's time again, and the lag of the others stayed where it was for good.
+#[test]
+fn the_next_pass_starts_after_the_index_that_stopped_the_last_one() {
+    let mut m = with_builder();
+    m.now += 1_000;
+    let spec = |name: &str| Document::new().with("name", name).with("definition", dynamic(true));
+    let cmd = Document::new()
+        .with("createSearchIndexes", "c")
+        .with("indexes", arr(vec![spec("a"), spec("b")]));
+    m.run(DB, cmd);
+    // The ranges resolve just below what each pass asks, and a pass has no time to wait: the first index it takes
+    // stops it.
+    m.changes_lag = 1_000;
+    let pass = |m: &mut Mem| {
+        m.pauses_left = 0;
+        let shared = std::mem::take(&mut m.shared);
+        let r = build_pending(m, &shared);
+        m.shared = shared;
+        r.expect_err("the pass ran out of time")
+    };
+    let first = pass(&mut m);
+    assert!(first.errmsg.starts_with("search index a of t.c: "), "{}", first.errmsg);
+    let read = m.change_rows;
+    let second = pass(&mut m);
+    assert!(second.errmsg.starts_with("search index b of t.c: "), "{}", second.errmsg);
+    assert!(m.change_rows >= read + 2, "b read both documents in its turn");
+    let third = pass(&mut m);
+    assert!(third.errmsg.starts_with("search index a of t.c: "), "{}", third.errmsg);
+    m.changes_lag = 0;
+    m.pauses_left = 100;
+    assert_eq!(build(&mut m), 2);
+}
+
 /// A custom analyzer with `nGram` `minGram: 0` fails when it first analyzes a text (measured:
 /// `FAILED`); the builder leaves it so and does not try it again.
 #[test]

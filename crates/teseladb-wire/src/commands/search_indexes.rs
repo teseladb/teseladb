@@ -603,46 +603,78 @@ fn build<B: Backend + ?Sized>(
 /// index that fails is left `FAILED` and the pass goes on. The indexes of a collection of which
 /// this node holds no range with its data wait (026 FR-035, [`search_ops::holds_collection`]), and the node lets go of
 /// what it kept of them once it no longer holds any ([`release_left`]).
+///
+/// A pass that stops at an index (its time out, a range without a leader) is taken up by the next one after that index
+/// and goes round to it: an index whose catch-up takes a whole pass no longer leaves the ones after it without a turn
+/// (F018).
 pub fn build_pending<B: Backend + ?Sized>(
     backend: &mut B,
     shared: &Shared,
 ) -> Result<usize, CommandError> {
-    let mut built = 0;
+    let mut colls = Vec::new();
+    let mut order = Vec::new();
     for (ns, coll) in backend.collections()? {
         let entries = backend.search_indexes(coll.id)?;
         release_left(backend, shared, &coll, &entries)?;
-        let mut held = None;
-        for e in entries {
-            if lock(shared).search.served_entry(&e).is_some_and(|s| s.version == e.version) {
-                // Built before a restart, or a report that failed: told again until Group 0 has it.
-                replaced(backend, shared, &coll, &e)?;
-                // An index that embeds keeps embedding the versions written after its build, also when no query
-                // reads it, so that its lag goes down to nothing (026 FR-031, FR-045).
-                if !e.models.is_empty()
-                    && *held.get_or_insert_with(|| search_ops::holds_collection(backend, &coll))
-                {
-                    match search_ops::bring_up(backend, shared, &ns, &coll, &e) {
-                        Ok(()) => {}
-                        Err(err) if err.code == UNKNOWN_ERROR => {}
-                        Err(err) => return Err(of_index(err, &ns, &e)),
-                    }
-                }
-                continue;
-            }
-            if !*held.get_or_insert_with(|| search_ops::holds_collection(backend, &coll)) {
-                break;
-            }
-            match search_ops::build_index(backend, shared, &coll, &e) {
-                Ok(()) => {
-                    built += 1;
-                    replaced(backend, shared, &coll, &e)?;
-                }
-                Err(err) if err.code == UNKNOWN_ERROR => {}
-                Err(err) => return Err(of_index(err, &ns, &e)),
+        order.extend(entries.into_iter().map(|e| (colls.len(), e)));
+        colls.push((ns, coll));
+    }
+    let stopped = lock(shared).search.pass_stopped_at();
+    let after =
+        stopped.and_then(|id| order.iter().position(|(_, e)| e.id == id)).map_or(0, |i| i + 1);
+    order.rotate_left(after);
+    let mut held: Vec<Option<bool>> = vec![None; colls.len()];
+    let mut built = 0;
+    for (c, e) in order {
+        let (ns, coll) = &colls[c];
+        match build_one(backend, shared, (ns, coll), &e, &mut held[c]) {
+            Ok(one) => built += one,
+            Err(err) => {
+                lock(shared).search.note_pass_stopped(Some(e.id));
+                return Err(of_index(err, ns, &e));
             }
         }
     }
+    lock(shared).search.note_pass_stopped(None);
     Ok(built)
+}
+
+/// The builder's turn of index `e` of `coll` (see [`build_pending`]): 1 when it built it. `held` keeps whether this
+/// node holds a range of the collection with its data, asked once per pass.
+fn build_one<B: Backend + ?Sized>(
+    backend: &mut B,
+    shared: &Shared,
+    (ns, coll): (&Namespace, &CollectionEntry),
+    e: &SearchIndexEntry,
+    held: &mut Option<bool>,
+) -> Result<usize, CommandError> {
+    if lock(shared).search.served_entry(e).is_some_and(|s| s.version == e.version) {
+        // Built before a restart, or a report that failed: told again until Group 0 has it.
+        replaced(backend, shared, coll, e)?;
+        // An index that embeds keeps embedding the versions written after its build, also when no query reads it, so
+        // that its lag goes down to nothing (026 FR-031, FR-045).
+        if !e.models.is_empty()
+            && *held.get_or_insert_with(|| search_ops::holds_collection(backend, coll))
+        {
+            match search_ops::bring_up(backend, shared, ns, coll, e) {
+                Ok(()) => {}
+                Err(err) if err.code == UNKNOWN_ERROR => {}
+                Err(err) => return Err(err),
+            }
+        }
+        return Ok(0);
+    }
+    if !*held.get_or_insert_with(|| search_ops::holds_collection(backend, coll)) {
+        return Ok(0);
+    }
+    match search_ops::build_index(backend, shared, coll, e) {
+        Ok(()) => {
+            replaced(backend, shared, coll, e)?;
+            Ok(1)
+        }
+        Err(err) if err.code == UNKNOWN_ERROR => Ok(0),
+        Err(err) => Err(err),
+    }
 }
 
 /// `err`, which stopped the builder's pass at index `e` of `ns`, naming the index: the node logs why a pass stops (the
