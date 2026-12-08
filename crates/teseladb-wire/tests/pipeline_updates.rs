@@ -136,3 +136,35 @@ fn the_large_updates_of_cs_split_large() {
     let names: Vec<&str> = fields.iter().map(|(k, _)| k).collect();
     assert_eq!(names, ["u"]);
 }
+
+/// A stage name the reference server does not know fails the whole command with 40324 before any statement runs,
+/// also when no document matches (the operation-id logging test of the drivers' command logging specification
+/// expects «Command failed»); a known stage an update does not take stays the statement's write error 72.
+#[test]
+fn an_unknown_stage_fails_the_whole_update() {
+    let mut m = Mem::new();
+    let unknown = Value::Array(vec![Value::Document(doc(&[("$invalidOperator", true.into())]))]);
+    let one = doc(&[("q", Value::Document(doc(&[("x", 1.into())])))]).with("u", unknown.clone());
+    let r = m.run(DB, Document::new().with("update", COLL).with("updates", arr(vec![one])));
+    assert_eq!(r.get("ok"), Some(&Value::Double(0.0)), "{r:?}");
+    assert_eq!(field(&r, "code"), &Value::Int32(40_324), "{r:?}");
+    assert_eq!(
+        field(&r, "errmsg"),
+        &Value::from("Unrecognized pipeline stage name: '$invalidOperator'"),
+        "{r:?}"
+    );
+    let r = m.run(
+        DB,
+        Document::new()
+            .with("findAndModify", COLL)
+            .with("query", doc(&[("x", 1.into())]))
+            .with("update", unknown),
+    );
+    assert_eq!(field(&r, "code"), &Value::Int32(40_324), "{r:?}");
+    let not_taken =
+        Value::Array(vec![Value::Document(doc(&[("$match", Value::Document(Document::new()))]))]);
+    let one = doc(&[("q", Value::Document(doc(&[("x", 1.into())])))]).with("u", not_taken);
+    let r = m.run(DB, Document::new().with("update", COLL).with("updates", arr(vec![one])));
+    ok(&r);
+    assert_eq!(field(&r, "writeErrors.0.code"), &Value::Int32(72), "{r:?}");
+}

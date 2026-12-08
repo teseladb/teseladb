@@ -76,6 +76,16 @@ const CREATED: &[(&str, &str)] = &[
         r#"{"timeseries":{"timeField":"t"}}"#,
         r#"{"timeseries":{"timeField":"t","granularity":"seconds","bucketMaxSpanSeconds":3600,"fixedBucketing":true}}"#,
     ),
+    // A driver that always sends `capped` (CreateCollectionOperation of one of them) sends `false` with a time
+    // series: only a true `capped` is refused with it.
+    (
+        r#"{"timeseries":{"timeField":"t"},"capped":false}"#,
+        r#"{"timeseries":{"timeField":"t","granularity":"seconds","bucketMaxSpanSeconds":3600,"fixedBucketing":true}}"#,
+    ),
+    (
+        r#"{"capped":0,"timeseries":{"timeField":"t"}}"#,
+        r#"{"timeseries":{"timeField":"t","granularity":"seconds","bucketMaxSpanSeconds":3600,"fixedBucketing":true}}"#,
+    ),
     (
         r#"{"timeseries":{"timeField":"t","metaField":"m","granularity":"hours"}}"#,
         r#"{"timeseries":{"timeField":"t","metaField":"m","granularity":"hours","bucketMaxSpanSeconds":2592000,"fixedBucketing":true}}"#,

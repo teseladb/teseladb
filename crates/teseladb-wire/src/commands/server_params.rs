@@ -115,6 +115,15 @@ pub const SQL_SHARES_DEFAULT: i64 = 100;
 pub const SQL_SCHEMA_SAMPLE_SIZE: &str = "sqlSchemaSampleSize";
 /// Its default.
 pub const SQL_SCHEMA_SAMPLE_DEFAULT: i64 = 1_000;
+/// `authenticationMechanisms`: the mechanisms the node takes, set at startup (013 FR-025). The
+/// drivers' test runners read it for the requirements of a test.
+pub const AUTHENTICATION_MECHANISMS: &str = "authenticationMechanisms";
+/// `requireApiVersion`: whether every command must carry `apiVersion`. TeselaDB does not ask for
+/// it (006 FR-035): always `false`.
+pub const REQUIRE_API_VERSION: &str = "requireApiVersion";
+/// `acceptApiVersion2`: whether the test version 2 of the Stable API is taken. TeselaDB takes only
+/// version 1: always `false`.
+pub const ACCEPT_API_VERSION_2: &str = "acceptApiVersion2";
 /// `getParameter: "*"`.
 const ALL: &str = "*";
 
@@ -324,9 +333,11 @@ impl Default for ServerParams {
 
 /// The parameters TeselaDB has, in name order: name, settable at runtime, settable at startup
 /// with `--setParameter` (`redactClientLogData` starts with its own option, measured).
-const KNOWN: [(&str, bool, bool); 34] = [
+const KNOWN: [(&str, bool, bool); 37] = [
+    (ACCEPT_API_VERSION_2, false, false),
     (AUDIT_AUTHORIZATION_SUCCESS, true, true),
     (AUTH_SCHEMA_VERSION, false, false),
+    (AUTHENTICATION_MECHANISMS, false, true),
     (CLIENT_CURSOR_MONITOR_FREQUENCY_SECS, true, true),
     (CLUSTER_AUTH_MODE, true, false),
     (CURSOR_TIMEOUT_MILLIS, true, true),
@@ -347,6 +358,7 @@ const KNOWN: [(&str, bool, bool); 34] = [
     (OCSP_STAPLING_REFRESH_PERIOD_SECS, false, true),
     (OCSP_VALIDATION_REFRESH_PERIOD_SECS, false, true),
     (REDACT_CLIENT_LOG_DATA, true, false),
+    (REQUIRE_API_VERSION, false, false),
     (SQL_BATCH_ROWS, true, true),
     (SQL_ENABLED, true, true),
     (SQL_EXCHANGE_CREDIT_BYTES, true, true),
@@ -378,6 +390,8 @@ fn value_of(name: &str, s: &NodeSessions) -> Value {
             None => s.params.audit_authorization_success,
         }),
         AUTH_SCHEMA_VERSION => Value::Int32(super::authz_collections::AUTH_SCHEMA_VERSION),
+        AUTHENTICATION_MECHANISMS => mechanisms_value(&s.mechanisms),
+        REQUIRE_API_VERSION | ACCEPT_API_VERSION_2 => Value::Boolean(false),
         CLIENT_CURSOR_MONITOR_FREQUENCY_SECS => Value::Int32(clamp_i32(s.params.monitor_ms / 1000)),
         CLUSTER_AUTH_MODE => Value::from(s.params.cluster_auth_mode.name()),
         CURSOR_TIMEOUT_MILLIS => Value::Int64(s.params.cursor_timeout_ms),
@@ -425,6 +439,25 @@ fn value_of(name: &str, s: &NodeSessions) -> Value {
             i64::try_from(s.sessions.timeout_ms() / 60_000).unwrap_or(i64::MAX),
         )),
     }
+}
+
+/// `authenticationMechanisms` as `getParameter` gives it: the mechanisms the start named, in its
+/// order, or the default ones by name.
+fn mechanisms_value(configured: &[teseladb_auth::sasl::SaslMechanism]) -> Value {
+    use teseladb_auth::sasl::SaslMechanism;
+    let names: Vec<&str> = match configured {
+        [] => {
+            let mut v: Vec<&str> = SaslMechanism::ALL
+                .into_iter()
+                .filter(|m| m.enabled())
+                .map(SaslMechanism::name)
+                .collect();
+            v.sort_unstable();
+            v
+        }
+        some => some.iter().map(|m| m.name()).collect(),
+    };
+    Value::Array(names.into_iter().map(Value::from).collect())
 }
 
 /// A rate as `getParameter` gives it: an integral one as an `int` (measured).

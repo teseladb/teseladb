@@ -364,6 +364,54 @@ fn a_write_concern_error_carries_the_labels_the_test_named() {
     assert_eq!(field(&r, "errorLabels"), &Value::Array(vec![s("RetryableWriteError")]));
 }
 
+/// A name in `failCommands` fails the command under any of its names, as the reference router 9.0.4
+/// matches the command's aliases: `ismaster` fails the `isMaster` handshake of a driver and `hello`,
+/// `isMaster` fails `ismaster`, `findandmodify` fails `findAndModify` (026 D9: the drivers'
+/// server-selection logging and SDAM tests list `["hello", "ismaster"]`).
+#[test]
+fn a_listed_name_fails_every_alias_of_its_command() {
+    let mut m = node(true);
+    let mut c = Connection::new(1);
+    let close = |names: &[&str]| {
+        let names = Value::Array(names.iter().map(|n| s(n)).collect());
+        configure(s("alwaysOn"), d(&[("failCommands", names), ("closeConnection", true.into())]))
+    };
+    let one = |n: &str| doc(&[(n, 1.into())]);
+    run(&mut m, &mut c, "admin", close(&["hello", "ismaster"]));
+    for name in ["isMaster", "ismaster", "hello"] {
+        assert_eq!(act(&mut m, &mut c, "admin", one(name)), Action::Close, "{name}");
+    }
+    run(&mut m, &mut c, "admin", close(&["isMaster"]));
+    for name in ["hello", "ismaster"] {
+        assert_eq!(act(&mut m, &mut c, "admin", one(name)), Action::Close, "{name}");
+    }
+    run(&mut m, &mut c, "admin", close(&["findandmodify"]));
+    let fam = doc(&[("findAndModify", s("c")), ("query", d(&[])), ("remove", true.into())]);
+    assert_eq!(act(&mut m, &mut c, "db", fam), Action::Close);
+    // Another command stays untouched.
+    assert_eq!(field(&run(&mut m, &mut c, "admin", ping()), "ok"), &Value::Double(1.0));
+}
+
+/// A `saslContinue` the failpoint names closes the connection before the command reads its
+/// conversation (026 D9: the command-logging test «network error in response to saslContinue is
+/// not redacted» sends one with `conversationId: 0` and waits for a network error).
+#[test]
+fn a_sasl_continue_the_failpoint_names_closes_the_connection() {
+    let mut m = node(true);
+    let mut c = Connection::new(1);
+    let data = d(&[
+        ("failCommands", Value::Array(vec![s("saslContinue")])),
+        ("closeConnection", true.into()),
+    ]);
+    run(&mut m, &mut c, "admin", configure(d(&[("times", 1.into())]), data));
+    let sasl = doc(&[
+        ("saslContinue", 1.into()),
+        ("conversationId", 0.into()),
+        ("payload", s("ZmFrZXNhc2xwYXlsb2Fk")),
+    ]);
+    assert_eq!(act(&mut m, &mut c, "logging-redaction-tests", sasl), Action::Close);
+}
+
 /// `failGetMoreAfterCursorCheckout` fails the next `getMore` once its cursor was taken, which
 /// kills it, as the reference router 9.0.4 relays it (measured on 05-11-2026).
 #[test]

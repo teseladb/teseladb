@@ -316,10 +316,10 @@ fn cannot_convert(groups: Vec<Vec<Value>>) -> CommandError {
 }
 
 /// The groups of documents whose entries in index `entry` have the same values, in the order of
-/// the values (past the bucket, D-008), each with its `_id`s in their order (the reference router
-/// 9.0.4 lists them in the order the documents were inserted; DV). The entries are read in order:
-/// the values end where the primary key starts. Then the documents give the `_id`s of the primary
-/// keys found.
+/// the values (past the bucket, D-008), each with its `_id`s in the order of their primary keys
+/// (the reference router 9.0.4 lists them in the order the documents were inserted; DV). The
+/// values of an entry end where its primary key starts; the entries of one value may be in several
+/// buckets and partitions. Then the documents give the `_id`s of the primary keys found.
 pub(super) fn violations<B: Backend + ?Sized>(
     backend: &mut B,
     coll: &CollectionEntry,
@@ -335,7 +335,9 @@ pub(super) fn violations<B: Backend + ?Sized>(
     let end = KeyBuilder::index_prefix(coll.tenant, coll.id, entry.id + 1).as_bytes().to_vec();
     let head = start.len() + usize::from(def.buckets > 0);
     let malformed = || CommandError::new(INTERNAL_ERROR, "an index entry that does not decode");
-    let mut groups: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+    // By the values past the collection number and the bucket: the entries of one value are in
+    // every bucket and, in a collection over partitions, under each partition's number (D-186).
+    let mut by_values: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
     let mut from = start;
     loop {
         let rows = backend.scan(&from, &end, MODIFY_CHUNK_KEYS, ReadConcern::Local)?;
@@ -343,23 +345,27 @@ pub(super) fn violations<B: Backend + ?Sized>(
         from = [last.as_slice(), &[0]].concat();
         for (key, _) in rows {
             let rest = key.get(head..).ok_or_else(malformed)?;
-            let cut = head + values_len(rest, &dirs).map_err(|_| malformed())?;
-            let (values, pk) = key.split_at(cut);
+            let cut = values_len(rest, &dirs).map_err(|_| malformed())?;
+            let (values, pk) = rest.split_at(cut);
             // Keys are distinct: under the same values each one is another document.
-            match groups.last_mut() {
-                Some((v, pks)) if v.as_slice() == values => pks.push(pk.to_vec()),
-                _ => groups.push((values.to_vec(), vec![pk.to_vec()])),
-            }
+            by_values.entry(values.to_vec()).or_default().push(pk.to_vec());
         }
     }
-    groups.retain(|(_, pks)| pks.len() > 1);
-    // In the values' order, as an index without buckets would read them.
-    groups.sort_by(|(a, _), (b, _)| a.get(head..).cmp(&b.get(head..)));
+    // In the values' order, as an index without buckets would read them, each group in the
+    // order of its primary keys.
+    let groups: Vec<Vec<Vec<u8>>> = by_values
+        .into_values()
+        .filter(|pks| pks.len() > 1)
+        .map(|mut pks| {
+            pks.sort_unstable();
+            pks
+        })
+        .collect();
     if groups.is_empty() {
         return Ok(Vec::new());
     }
     let mut ids: BTreeMap<Vec<u8>, Value> =
-        groups.iter().flat_map(|(_, pks)| pks.iter().map(|p| (p.clone(), Value::Null))).collect();
+        groups.iter().flat_map(|pks| pks.iter().map(|p| (p.clone(), Value::Null))).collect();
     let (mut from, end) = documents_of(coll);
     loop {
         let rows = backend.scan(&from, &end, MODIFY_CHUNK_KEYS, ReadConcern::Local)?;
@@ -376,7 +382,7 @@ pub(super) fn violations<B: Backend + ?Sized>(
     }
     Ok(groups
         .into_iter()
-        .map(|(_, pks)| pks.iter().filter_map(|p| ids.get(p).cloned()).collect())
+        .map(|pks| pks.iter().filter_map(|p| ids.get(p).cloned()).collect())
         .collect())
 }
 

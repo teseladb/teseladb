@@ -763,9 +763,14 @@ fn the_model_subcommands_load_list_and_drop_by_portions() {
     let (code, _, err) = admin(&at, &["model", "drop", "acme/none"]);
     assert_eq!(code, 1);
     assert!(err.contains("acme/none"), "{err}");
-    // A name the binary's closed list does not convert: refused before anything is read or sent.
-    let (code, _, err) =
-        admin(&at, &["model", "load", teseladb_names::MODEL_SPARSE_EN_1, "--from", "/originals"]);
+    // A name of the list's prefix the binary does not convert (every row converts since 026 T304 and T305): refused
+    // before anything is read or sent.
+    let unlisted = format!("{}none-1", teseladb_names::MODEL_PREFIX);
+    assert!(
+        teseladb_server::admin_model_import::CLOSED_LIST.iter().all(|r| r.name != unlisted),
+        "{unlisted} is a row"
+    );
+    let (code, _, err) = admin(&at, &["model", "load", &unlisted, "--from", "/originals"]);
     assert_eq!(code, 1);
     assert!(err.contains("closed list"), "{err}");
     // A model of the list without its originals in the folder: the missing file is named and nothing is sent.
