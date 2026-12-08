@@ -362,10 +362,16 @@ import re
 import sys
 
 out, root, minimum, crates = sys.argv[1], sys.argv[2] + "/", sys.argv[3], sys.argv[4:]
-exports = [
-    json.load(open(os.path.join(f"{out}/export", name)))["data"][0]
-    for name in sorted(os.listdir(f"{out}/export"))
-]
+
+
+def exports():
+    """Each export in turn: a crate with many test binaries leaves tens of GiB of them, which do not fit in memory
+    at once."""
+    for name in sorted(os.listdir(f"{out}/export")):
+        with open(os.path.join(f"{out}/export", name)) as f:
+            yield json.load(f)["data"][0]
+
+
 crate_of_path = re.compile(r"(?:crates|tools)/([^/]+)/src/")
 
 
@@ -410,7 +416,7 @@ def line_counts(segments):
 
 
 stats = {c: {"lines": {}, "functions": {}, "branches": {}} for c in crates}
-for data in exports:
+for data in exports():
     for f in data["files"]:
         c = crate_of(f["filename"])
         if c is None:
