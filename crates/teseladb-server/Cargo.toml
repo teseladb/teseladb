@@ -100,6 +100,11 @@ harness = false
 name = "embed_split"
 harness = false
 
+# Its own `main`: `shardCollection` of a filled collection, with and without a vector index (018 FR-001).
+[[test]]
+name = "shard_filled"
+harness = false
+
 [[test]]
 name = "embed_backup"
 harness = false

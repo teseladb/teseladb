@@ -305,7 +305,7 @@ pub fn shard_collection<B: Backend + ?Sized>(
     })?;
     let after = ctx.backend.collection(&ns)?.ok_or_else(no_collection)?;
     if !empty {
-        if let Err(e) = rekey(ctx.backend, &ns, &c, &after) {
+        if let Err(e) = super::shard_rekey::rekey(ctx.backend, &ns, &c, &after) {
             // The collection goes back to its options without the shard key.
             ctx.backend.catalog_write(CatalogCommand::Modify {
                 ns: ns.clone(),
@@ -323,91 +323,6 @@ pub fn shard_collection<B: Backend + ?Sized>(
     // The zones' intervals given before take the shard key's keys (018 FR-003).
     super::zones::rekey(ctx.backend, &ns, &after)?;
     Ok(sharded_reply(&ns))
-}
-
-/// Keys again by the shard key the documents `before` kept by their `_id` (018 FR-001): each
-/// one leaves its key and its index entries, written without the shard key, and goes in again
-/// with them as `after` keeps them, its `_id` in the `_id_` index. A write that fails puts the
-/// documents moved so far back where they were.
-fn rekey<B: Backend + ?Sized>(
-    backend: &mut B,
-    ns: &Namespace,
-    before: &CollectionEntry,
-    after: &CollectionEntry,
-) -> Result<(), CommandError> {
-    use super::crud::{index_rules, rules_of};
-    // No change stream or oplog sees the move, the search indexes do: the documents stay what
-    // they were at new keys.
-    let old = super::mutation::Rules {
-        rekeys: true,
-        ..rules_of(ns, before, true, None, index_rules(backend, before)?)?
-    };
-    let new = super::mutation::Rules {
-        rekeys: true,
-        ..rules_of(ns, after, true, None, index_rules(backend, after)?)?
-    };
-    let (start, end) = super::query::documents_of(before);
-    let mut rows = Vec::new();
-    let mut next = start;
-    loop {
-        let chunk = backend.scan(
-            &next,
-            &end,
-            super::query::SCAN_CHUNK,
-            teseladb_range::read::ReadConcern::Local,
-        )?;
-        let short = chunk.len() < super::query::SCAN_CHUNK;
-        if let Some((k, _)) = chunk.last() {
-            next = [k.as_slice(), &[0]].concat();
-        }
-        rows.extend(chunk);
-        if short {
-            break;
-        }
-    }
-    // Every new key first: a document whose shard key cannot be keyed moves nothing.
-    let key = shard_key_of(after)?.map(|k| k.key).unwrap_or_default();
-    let mut moves = Vec::new();
-    for (from, bytes) in rows {
-        let doc = Document::from(RawDoc::from_bytes(&bytes)?);
-        moves.push((from, document_key(after, &key, &doc)?, doc));
-    }
-    let mut moved: Vec<(Vec<u8>, Vec<u8>, Document)> = Vec::new();
-    for (from, to, doc) in moves {
-        if let Err(e) = move_document(backend, (&old, &from), (&new, &to), &doc) {
-            // The document itself may have left its key: it goes back with the others.
-            moved.push((from, to, doc));
-            for (from, to, doc) in moved.into_iter().rev() {
-                move_document(backend, (&new, &to), (&old, &from), &doc)?;
-            }
-            return Err(e);
-        }
-        moved.push((from, to, doc));
-    }
-    Ok(())
-}
-
-/// Moves `doc` from key `from` (written with rules `old`) to key `to` (with rules `new`); a
-/// document already gone from `from`, or already at `to`, is left as it is.
-fn move_document<B: Backend + ?Sized>(
-    backend: &mut B,
-    (old, from): (&super::mutation::Rules, &[u8]),
-    (new, to): (&super::mutation::Rules, &[u8]),
-    doc: &Document,
-) -> Result<(), CommandError> {
-    use super::crud::Writer;
-    use super::mutation::{Bound, DocMutation, Image};
-    let mut w = Writer::internal();
-    let id = doc.get("_id").cloned().unwrap_or(Value::Null);
-    let filter = Document::new().with("_id", id);
-    let gone = DocMutation::Delete { filter, multi: false, image: Image::None, rules: old.clone() };
-    w.write(backend, &Bound { mutation: gone, keys: vec![from.to_vec()] }, 0)?;
-    let back = DocMutation::Insert { docs: vec![doc.clone()], ordered: true, rules: new.clone() };
-    let r = w.write(backend, &Bound { mutation: back, keys: vec![to.to_vec()] }, 0)?;
-    match r.errors.into_iter().next() {
-        Some(e) if e.error.code != crate::error::DUPLICATE_KEY => Err(e.error),
-        _ => Ok(()),
-    }
 }
 
 /// The collection `shardCollection` works on was dropped meanwhile by another client.

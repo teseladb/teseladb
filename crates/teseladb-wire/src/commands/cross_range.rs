@@ -192,16 +192,21 @@ pub fn intent_writes(outcome: Outcome) -> Vec<(Vec<u8>, IntentOp)> {
     // A transaction's writes keep no local identifiers (009 FR-023): no leader numbers them.
     let mut puts = outcome.puts;
     teseladb_range::local_ids::settle(&mut puts);
-    let mut writes: Vec<(Vec<u8>, IntentOp)> = Vec::new();
-    for p in puts {
-        writes.retain(|(k, _)| k != &p.key);
-        writes.push((p.key, IntentOp::Put { value_type: p.value_type, value: p.value }));
+    // A later write of a key replaces the earlier one and goes after the others; the place of
+    // each key's write is kept, so that a write of many keys costs one look each.
+    let mut writes: Vec<Option<(Vec<u8>, IntentOp)>> = Vec::new();
+    let mut at: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
+    let ops = puts
+        .into_iter()
+        .map(|p| (p.key, IntentOp::Put { value_type: p.value_type, value: p.value }))
+        .chain(outcome.deletes.into_iter().map(|k| (k, IntentOp::Delete)));
+    for (key, op) in ops {
+        if let Some(earlier) = at.insert(key.clone(), writes.len()) {
+            writes[earlier] = None;
+        }
+        writes.push(Some((key, op)));
     }
-    for k in outcome.deletes {
-        writes.retain(|(w, _)| w != &k);
-        writes.push((k, IntentOp::Delete));
-    }
-    writes
+    writes.into_iter().flatten().collect()
 }
 
 /// Removes the results of retryable statements older than the retry records of 005

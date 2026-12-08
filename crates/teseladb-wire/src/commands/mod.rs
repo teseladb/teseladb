@@ -106,6 +106,7 @@ pub mod search_recall;
 pub mod server_params;
 pub mod session;
 pub mod shard_key_analysis;
+mod shard_rekey;
 pub mod sharding;
 pub mod shards;
 pub mod sort;

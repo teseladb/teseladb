@@ -26,6 +26,8 @@ use super::index_maintenance::{self, IndexRule, Maintainer};
 use teseladb_range::capped::CappedLimits;
 
 pub(crate) mod capped;
+mod rekey;
+use rekey::rekey;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests;
@@ -48,6 +50,7 @@ mod f {
     pub const NS: &str = "ns";
     pub const DOCS: &str = "docs";
     pub const ORDERED: &str = "ordered";
+    pub const OLD_RULES: &str = "old";
     pub const FILTER: &str = "filter";
     pub const UPDATE: &str = "u";
     pub const ARRAY_FILTERS: &str = "arrayFilters";
@@ -108,6 +111,7 @@ const UPDATE: i32 = 1;
 const DELETE: i32 = 2;
 const BACKFILL: i32 = 3;
 const ERASE: i32 = 4;
+const REKEY: i32 = 5;
 
 /// Which document a `findAndModify` returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +271,19 @@ pub enum DocMutation {
     /// dropped (009).
     Erase {
         /// The collection, for the messages.
+        rules: Rules,
+    },
+    /// Moves `docs` to new keys in one write (`shardCollection` of a collection with documents,
+    /// 018 FR-001): the keys are the new key of each document, then its old key, in the order of
+    /// `docs`. Each document leaves its old key with the entries `old` keeps, and goes in at the
+    /// new one with those of `rules`, as an unordered insert that sees the old ones gone; one
+    /// already gone from its old key or already at its new one is left as it is.
+    Rekey {
+        /// The documents, `_id` first.
+        docs: Vec<Document>,
+        /// The rules the documents were written with at their old keys.
+        old: Rules,
+        /// The rules at their new keys.
         rules: Rules,
     },
 }
@@ -650,6 +667,14 @@ impl DocMutation {
                 d.push(f::KIND, ERASE);
                 rules_doc(rules, &mut d, send);
             }
+            DocMutation::Rekey { docs, old, rules } => {
+                d.push(f::KIND, REKEY);
+                d.push(f::DOCS, docs.iter().cloned().map(Value::Document).collect::<Vec<_>>());
+                let mut o = Document::new();
+                rules_doc(old, &mut o, Send::default());
+                d.push(f::OLD_RULES, o);
+                rules_doc(rules, &mut d, send);
+            }
         }
         Ok(d.to_bytes_with(MUTATION_LIMITS)?)
     }
@@ -662,16 +687,24 @@ impl DocMutation {
         let filter = || get_doc(&d, f::FILTER).ok_or_else(bad);
         let multi = get_bool(&d, f::MULTI);
         let image = Image::from_code(get_i32(&d, f::IMAGE));
+        let docs_of = |a: teseladb_bson::RawArray<'_>| {
+            a.iter()
+                .map(|v| match v {
+                    RawValue::Document(x) => Ok(Document::from(x)),
+                    _ => Err(bad()),
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
         match (d.get(f::KIND), d.get(f::DOCS)) {
-            (Some(RawValue::Int32(INSERT)), Some(RawValue::Array(a))) => {
-                let docs = a
-                    .iter()
-                    .map(|v| match v {
-                        RawValue::Document(x) => Ok(Document::from(x)),
-                        _ => Err(bad()),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(DocMutation::Insert { docs, ordered: get_bool(&d, f::ORDERED), rules })
+            (Some(RawValue::Int32(INSERT)), Some(RawValue::Array(a))) => Ok(DocMutation::Insert {
+                docs: docs_of(a)?,
+                ordered: get_bool(&d, f::ORDERED),
+                rules,
+            }),
+            (Some(RawValue::Int32(REKEY)), Some(RawValue::Array(a))) => {
+                let Some(RawValue::Document(o)) = d.get(f::OLD_RULES) else { return Err(bad()) };
+                let old = read_rules(&Fields::of(o))?;
+                Ok(DocMutation::Rekey { docs: docs_of(a)?, old, rules })
             }
             (Some(RawValue::Int32(UPDATE)), _) => {
                 let update = d.get(f::UPDATE).map(Value::from).ok_or_else(bad)?;
@@ -1268,7 +1301,8 @@ impl Bound {
             | DocMutation::Update { rules, .. }
             | DocMutation::Delete { rules, .. }
             | DocMutation::Backfill { rules }
-            | DocMutation::Erase { rules } => rules,
+            | DocMutation::Erase { rules }
+            | DocMutation::Rekey { rules, .. } => rules,
         }
     }
 
@@ -1314,7 +1348,8 @@ impl Bound {
             | DocMutation::Update { rules, .. }
             | DocMutation::Delete { rules, .. }
             | DocMutation::Backfill { rules }
-            | DocMutation::Erase { rules } => rules.retry = Some(retry),
+            | DocMutation::Erase { rules }
+            | DocMutation::Rekey { rules, .. } => rules.retry = Some(retry),
         }
         Bound { mutation, keys: self.keys.clone() }
     }
@@ -1339,7 +1374,8 @@ impl Bound {
             | DocMutation::Update { rules, .. }
             | DocMutation::Delete { rules, .. }
             | DocMutation::Backfill { rules }
-            | DocMutation::Erase { rules } => rules.probes = probes,
+            | DocMutation::Erase { rules }
+            | DocMutation::Rekey { rules, .. } => rules.probes = probes,
         }
         Bound { mutation, keys: self.keys.clone() }
     }
@@ -1347,10 +1383,11 @@ impl Bound {
     /// The distinct keys the range latches, in first-seen order: the write's, then those of its
     /// probes.
     pub fn latch_keys(&self) -> Vec<Vec<u8>> {
-        let mut out: Vec<Vec<u8>> = Vec::new();
+        let mut out: Vec<Vec<u8>> = Vec::with_capacity(self.keys.len());
+        let mut seen: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
         let probed = index_maintenance::probe_keys(&self.rules().probes);
         for k in self.keys.iter().chain(&probed) {
-            if !out.contains(k) {
+            if seen.insert(k.as_slice()) {
                 out.push(k.clone());
             }
         }
@@ -1502,6 +1539,9 @@ impl Bound {
                 modify(&self.keys, &self.mutation, mark, checker, &lookup)
             }
             DocMutation::Backfill { .. } => backfill(&self.keys, checker, &lookup),
+            DocMutation::Rekey { docs, old, rules } => {
+                rekey(&self.keys, docs, (old, rules), mark, checker, &lookup)
+            }
             DocMutation::Erase { .. } => {
                 let gone: Vec<Vec<u8>> =
                     self.keys.iter().filter(|k| lookup(k).is_some()).cloned().collect();
@@ -1950,7 +1990,10 @@ fn modify(
     let (filter, multi, image, rules) = match m {
         DocMutation::Update { filter, multi, image, rules, .. }
         | DocMutation::Delete { filter, multi, image, rules } => (filter, *multi, *image, rules),
-        DocMutation::Insert { .. } | DocMutation::Backfill { .. } | DocMutation::Erase { .. } => {
+        DocMutation::Insert { .. }
+        | DocMutation::Backfill { .. }
+        | DocMutation::Erase { .. }
+        | DocMutation::Rekey { .. } => {
             return Err(CommandError::new(INTERNAL_ERROR, "not a modify"));
         }
     };
@@ -1974,7 +2017,8 @@ fn modify(
         DocMutation::Insert { .. }
         | DocMutation::Delete { .. }
         | DocMutation::Backfill { .. }
-        | DocMutation::Erase { .. } => None,
+        | DocMutation::Erase { .. }
+        | DocMutation::Rekey { .. } => None,
     };
     // `$currentDate` writes the time of the write, which is its mark.
     if mark.is_none() && update.as_ref().is_some_and(Update::reads_now) {
@@ -1990,7 +2034,8 @@ fn modify(
         | DocMutation::Update { .. }
         | DocMutation::Delete { .. }
         | DocMutation::Backfill { .. }
-        | DocMutation::Erase { .. } => None,
+        | DocMutation::Erase { .. }
+        | DocMutation::Rekey { .. } => None,
     };
     let candidates = if upsert.is_some() { &keys[..keys.len().saturating_sub(1)] } else { keys };
     for key in candidates {

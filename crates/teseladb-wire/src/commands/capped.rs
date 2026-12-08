@@ -150,7 +150,8 @@ pub fn in_transaction(bound: &Bound) -> CommandError {
         DocMutation::Insert { .. }
         | DocMutation::Update { .. }
         | DocMutation::Backfill { .. }
-        | DocMutation::Erase { .. } => CommandError::new(
+        | DocMutation::Erase { .. }
+        | DocMutation::Rekey { .. } => CommandError::new(
             OPERATION_NOT_SUPPORTED_IN_TRANSACTION,
             format!(
                 "Collection '{ns}' is a capped collection. Writes in transactions are not allowed on capped collections."
@@ -176,7 +177,7 @@ fn laid_out(bound: &Bound, collection: u32, oldest: Vec<Vec<u8>>) -> Result<Boun
         DocMutation::Insert { rules, .. }
         | DocMutation::Update { rules, .. }
         | DocMutation::Delete { rules, .. } => rules,
-        DocMutation::Backfill { .. } | DocMutation::Erase { .. } => {
+        DocMutation::Backfill { .. } | DocMutation::Erase { .. } | DocMutation::Rekey { .. } => {
             return Err(CommandError::new(INTERNAL_ERROR, "not a capped write"));
         }
     };
