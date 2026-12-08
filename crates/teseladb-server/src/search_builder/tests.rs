@@ -19,7 +19,9 @@ use teseladb_search::segment::manifest::ModelPin;
 use teseladb_wire::commands::DocumentEmbedder;
 use teseladb_wire::error::{CommandError, EMBEDDING_MODEL_NOT_READY};
 
-use super::{DocumentJob, TenantBudget, embed_calls, manifest_pin, with_embedder};
+use super::{
+    DocumentJob, STOP_LOG_EVERY, StopLog, TenantBudget, embed_calls, manifest_pin, with_embedder,
+};
 use crate::embed_models::LoadedStatic;
 
 pub(crate) const NAME: &str = "acme/static";
@@ -287,4 +289,18 @@ fn the_manifest_records_the_catalogs_pin() {
         manifest_pin(&p),
         ModelPin { name: NAME.to_owned(), version: 1, sha256: Some(p.sha256) }
     );
+}
+
+/// F018: the builder logs why a pass stops, a new reason at once and the same one every 30 s while it lasts, and
+/// again at once after a pass that ended.
+#[test]
+fn the_builder_logs_why_a_pass_stops_without_flooding_the_log() {
+    let t0 = std::time::Instant::now();
+    let mut stops = StopLog::default();
+    assert!(stops.should_log("search index a of d.c: time out", t0));
+    assert!(!stops.should_log("search index a of d.c: time out", t0 + STOP_LOG_EVERY / 2));
+    assert!(stops.should_log("search index b of d.c: time out", t0 + STOP_LOG_EVERY / 2));
+    assert!(stops.should_log("search index b of d.c: time out", t0 + STOP_LOG_EVERY * 2));
+    stops.passed();
+    assert!(stops.should_log("search index b of d.c: time out", t0 + STOP_LOG_EVERY * 2));
 }

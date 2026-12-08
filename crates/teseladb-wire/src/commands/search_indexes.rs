@@ -604,7 +604,7 @@ pub fn build_pending<B: Backend + ?Sized>(
                     match search_ops::bring_up(backend, shared, &ns, &coll, &e) {
                         Ok(()) => {}
                         Err(err) if err.code == UNKNOWN_ERROR => {}
-                        Err(err) => return Err(err),
+                        Err(err) => return Err(of_index(err, &ns, &e)),
                     }
                 }
                 continue;
@@ -618,11 +618,18 @@ pub fn build_pending<B: Backend + ?Sized>(
                     replaced(backend, shared, &coll, &e)?;
                 }
                 Err(err) if err.code == UNKNOWN_ERROR => {}
-                Err(err) => return Err(err),
+                Err(err) => return Err(of_index(err, &ns, &e)),
             }
         }
     }
     Ok(built)
+}
+
+/// `err`, which stopped the builder's pass at index `e` of `ns`, naming the index: the node logs why a pass stops (the
+/// lag of the indexes after it in the pass stays where it was meanwhile, F018).
+fn of_index(err: CommandError, ns: &Namespace, e: &SearchIndexEntry) -> CommandError {
+    let errmsg = format!("search index {} of {}.{}: {}", e.name, ns.db, ns.coll, err.errmsg);
+    CommandError { errmsg, ..err }
 }
 
 /// After this node built a new definition of `e` over one it replaces, tells Group 0, with the nodes that serve the

@@ -365,12 +365,52 @@ pub fn spawn(backend: ServerBackend, shared: Arc<Shared>, shard: u32) -> Option<
     spawn_background(shard, Box::new(move |stop: &TaskStop| run(backend, &shared, stop)))
 }
 
+/// How often the builder logs the same reason a pass stopped while it keeps stopping there.
+pub const STOP_LOG_EVERY: Duration = Duration::from_secs(30);
+
+/// What the builder last logged of a pass that stopped, and when.
+#[derive(Debug, Default)]
+pub struct StopLog {
+    last: Option<(String, std::time::Instant)>,
+}
+
+impl StopLog {
+    /// Whether a pass that stopped with `errmsg` at `now` is logged: a new reason at once, the same one every
+    /// [`STOP_LOG_EVERY`]. The indexes after the one that stops it are not brought up in that pass (F018).
+    pub fn should_log(&mut self, errmsg: &str, now: std::time::Instant) -> bool {
+        let due = match &self.last {
+            Some((m, at)) => m != errmsg || now.duration_since(*at) >= STOP_LOG_EVERY,
+            None => true,
+        };
+        if due {
+            self.last = Some((errmsg.to_owned(), now));
+        }
+        due
+    }
+
+    /// A pass that ended: the next stop is logged at once.
+    pub fn passed(&mut self) {
+        self.last = None;
+    }
+}
+
 fn run(mut backend: ServerBackend, shared: &Shared, stop: &TaskStop) {
+    let mut stops = StopLog::default();
     while !stop.stopped() {
         let limit = u64::try_from(PASS_LIMIT.as_millis()).unwrap_or(u64::MAX);
         backend.set_deadline(Some(backend.now_micros() / 1000 + limit));
-        // A pass that fails (no leader for a range, its time out) goes again at the next one.
-        let _ = build_pending(&mut backend, shared);
+        // A pass that fails (no leader for a range, its time out) goes again at the next one; the node logs why.
+        match build_pending(&mut backend, shared) {
+            Ok(_) => stops.passed(),
+            Err(e) if stops.should_log(&e.errmsg, std::time::Instant::now()) => {
+                crate::log::defer_failure(
+                    crate::log::Level::Warn,
+                    "a pass of the search index builder stopped",
+                    &e.errmsg,
+                );
+            }
+            Err(_) => {}
+        }
         backend.set_deadline(None);
         // Its reads of the indexes no longer hold back their changes (009 FR-006).
         backend.end_operation();
