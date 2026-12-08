@@ -85,19 +85,16 @@ fn a_document_of_other_dimensions_keeps_no_code_with_rabitq_and_its_own_signs_wi
 fn the_codes_of_a_graph_on_the_first_dimensions_are_not_kept_in_the_section() {
     let data = vectors(200, 64, 54);
     let params = teseladb_search::segment::hnsw::GraphParams::default();
-    let prefixed = Hnsw::build_prefixed(
-        64,
-        (Similarity::Euclidean, Quantization::Binary),
-        params,
-        Some(32),
-        data,
-    );
-    // Its codes are of 32 dimensions: the section keeps none, and the graph read back, which compares all 64,
-    // writes its own.
+    let space = (Similarity::Euclidean, Quantization::Binary);
+    let prefixed = Hnsw::build_prefixed(64, space, params, Some(32), data.clone());
+    // Its codes are of 32 dimensions: the section keeps their number and no code, and the graph read back compares
+    // the same 32 and writes the same section (026 FR-093).
     let bytes = prefixed.encode();
     let back = Hnsw::decode(&bytes).expect("decode");
-    let codes = code_bytes(Quantization::Binary, 200, 64) + 1;
-    assert_eq!(back.encode().len(), bytes.len() + codes);
+    assert_eq!(back.candidate_dims(), Some(32));
+    assert_eq!(back.encode(), bytes);
+    let query = vectors(1, 64, 55).remove(0).unwrap_or_default();
+    assert_eq!(back.search(&query, 40, 5, |_| true), prefixed.search(&query, 40, 5, |_| true));
 }
 
 #[test]

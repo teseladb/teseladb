@@ -153,14 +153,21 @@ impl Field {
         self.options.candidate_dimensions.and_then(|n| usize::try_from(n).ok())
     }
 
+    /// The first components its graph compares, when fewer than all (026 FR-093): what the segment file keeps with
+    /// the graph.
+    pub(super) fn candidate_dims(&self) -> Option<usize> {
+        self.prefix().filter(|&p| p > 0 && p < self.dims)
+    }
+
     /// Whether `g` is a graph [`Field::graph`] could have built over `vectors`: the same vectors, dimensions,
-    /// similarity, quantization and parameters, so that a segment takes it instead of linking them again.
+    /// similarity, quantization, parameters and `candidateDimensions`, so that a segment takes it instead of linking
+    /// them again.
     pub(super) fn fits(&self, g: &Hnsw, vectors: &[Option<Vec<f32>>]) -> bool {
         g.vectors() == vectors
             && g.params() == self.params
             && (g.dims(), g.similarity(), g.quantization())
                 == (self.dims, self.similarity, self.quantization)
-            && g.candidate_dims() == self.prefix().filter(|&p| p > 0 && p < self.dims)
+            && g.candidate_dims() == self.candidate_dims()
     }
 }
 

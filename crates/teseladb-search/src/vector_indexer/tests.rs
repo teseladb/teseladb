@@ -828,6 +828,7 @@ fn a_search_within_a_span_finds_its_keys_among_those_accepted() {
 pub(crate) mod derived;
 mod flat;
 mod late;
+mod matryoshka;
 mod memory;
 mod nested;
 mod options;

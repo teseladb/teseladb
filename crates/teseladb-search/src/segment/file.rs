@@ -266,15 +266,16 @@ fn parts(
         assert_eq!(v.values.len(), nodes, "one vector entry per document or passage");
         let params = data.graphs.get(name).copied().unwrap_or_default();
         let space = (v.similarity, v.quantization);
+        let prefix = data.candidate_dims.get(name).copied().filter(|&p| p > 0 && p < v.dims);
         let same = |g: &&Hnsw| {
             g.vectors() == v.values.as_slice()
                 && g.params() == params
                 && (g.dims(), g.similarity(), g.quantization()) == (v.dims, space.0, space.1)
-                && g.candidate_dims().is_none()
+                && g.candidate_dims() == prefix
         };
         let graph = match built.get(name).filter(same) {
             Some(g) => g.encode(),
-            None => Hnsw::build_with(v.dims, space, params, v.values.clone()).encode(),
+            None => Hnsw::build_prefixed(v.dims, space, params, prefix, v.values.clone()).encode(),
         };
         sections.push((Kind::Hnsw as u8, name.clone(), graph));
     }
@@ -761,6 +762,9 @@ impl<'a> Segment<'a> {
             let g = Hnsw::decode(payload)?;
             if g.params() != GraphParams::default() {
                 data.graphs.insert(name.clone(), g.params());
+            }
+            if let Some(p) = g.candidate_dims() {
+                data.candidate_dims.insert(name.clone(), p);
             }
             data.vectors.insert(
                 name.clone(),

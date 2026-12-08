@@ -692,9 +692,13 @@ impl Hnsw {
         let ef = u16::try_from(self.ef_construction).unwrap_or(u16::MAX);
         out.extend_from_slice(&ef.to_le_bytes());
         let codes = view::codes_in_section(&self.space);
-        let flags = u8::from(self.flat) | u8::from(codes) << 1;
+        let prefix = self.space.prefix;
+        let flags = u8::from(self.flat) | u8::from(codes) << 1 | u8::from(prefix.is_some()) << 2;
         if flags != 0 {
             out.push(flags);
+        }
+        if let Some(p) = prefix {
+            out.extend_from_slice(&(p as u32).to_le_bytes());
         }
         if codes {
             self.views.iter().for_each(|v| view::encode(v.as_ref(), &mut out));
@@ -705,7 +709,7 @@ impl Hnsw {
     /// Reads a section payload written by [`Hnsw::encode`].
     pub fn decode(bytes: &[u8]) -> Result<Hnsw, Corrupt> {
         let mut r = Reader { bytes, at: 0 };
-        let (dims, space, m) = read_head(&mut r)?;
+        let (dims, mut space, m) = read_head(&mut r)?;
         let docs = r.u32()? as usize;
         let mut vectors: Vec<Option<Vec<f32>>> = Vec::with_capacity(docs.min(bytes.len()));
         for _ in 0..docs {
@@ -737,13 +741,22 @@ impl Hnsw {
             true => DEFAULT_EF_CONSTRUCTION,
             false => usize::from(r.u16()?),
         };
-        // Then a byte of flags, when any is set: 1 for a flat field, 2 when the codes of the views follow.
-        // The byte is only written with a flag set.
+        // Then a byte of flags, when any is set: 1 for a flat field, 2 when the codes of the views follow, 4 when the
+        // graph compares the first components of each vector, whose number (`candidateDimensions`, 026 FR-093)
+        // follows as a `u32`. The byte is only written with a flag set: a section written before flag 4 reads as a
+        // graph of every component.
         let flags = match r.at < bytes.len() {
-            true => Some(r.u8()?).filter(|f| (1..=3).contains(f)).ok_or(BAD)?,
+            true => Some(r.u8()?).filter(|f| (1..=7).contains(f)).ok_or(BAD)?,
             false => 0,
         };
         let (flat, codes) = (flags & 1 == 1, flags & 2 == 2);
+        if flags & 4 == 4 {
+            let p = r.u32()? as usize;
+            space.prefix = Some(p).filter(|&p| p > 0 && p < dims);
+            if space.prefix.is_none() {
+                return Err(BAD);
+            }
+        }
         let views = match codes {
             true if view::codes_in_section(&space) => vectors
                 .iter()
@@ -772,9 +785,8 @@ impl Hnsw {
     }
 }
 
-/// The header of a section, up to its documents: the dimensions, how the graph compares vectors and M. The section
-/// keeps no `candidateDimensions`: the index of the field builds its graph again from the vectors with the
-/// definition's (026 FR-093).
+/// The header of a section, up to its documents: the dimensions, how the graph compares vectors and M. The
+/// `candidateDimensions` of the graph (026 FR-093) come after the links, with the flags ([`Hnsw::decode`]).
 fn read_head(r: &mut Reader<'_>) -> Result<(usize, Space, usize), Corrupt> {
     let dims = r.u32()? as usize;
     let similarity = SIMILARITIES.get(usize::from(r.u8()?)).ok_or(BAD)?.0;

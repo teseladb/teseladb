@@ -345,6 +345,9 @@ impl Segment {
             if f.params != GraphParams::default() {
                 data.graphs.insert(f.path.clone(), f.params);
             }
+            if let Some(p) = f.candidate_dims() {
+                data.candidate_dims.insert(f.path.clone(), p);
+            }
             data.vectors
                 .insert(f.path.clone(), VectorData { dims, similarity, quantization, values });
             data.passages.insert(f.path.clone(), rows);
