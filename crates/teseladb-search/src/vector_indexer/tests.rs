@@ -834,5 +834,6 @@ mod options;
 pub(crate) mod passages;
 mod rabitq;
 mod recall;
+mod settle;
 mod stored;
 mod trace;

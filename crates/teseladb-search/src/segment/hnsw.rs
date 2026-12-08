@@ -46,6 +46,7 @@ mod walk;
 
 use view::{EMPTY, Probe, View};
 
+pub use compact::Compaction;
 pub use walk::{FILTER_WALK, FilterWalk};
 
 /// The default number of neighbours per node on the upper levels.

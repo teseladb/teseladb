@@ -57,6 +57,10 @@ fn main() {
                 "commands_answer_while_a_changed_search_index_writes_its_file",
                 commands_answer_while_a_changed_search_index_writes_its_file,
             ),
+            (
+                "commands_answer_while_a_vector_index_drops_its_tombstones",
+                commands_answer_while_a_vector_index_drops_its_tombstones,
+            ),
         ],
         &[("one", node)],
     );
@@ -471,6 +475,93 @@ fn commands_answer_while_a_changed_index_writes_its_file(kind: &str) {
     );
     assert!(listing_p99 <= ANSWER_P99 && find_p99 <= ANSWER_P99, "{shown}");
     assert!(longest.0.max(longest.1).is_some_and(|l| l <= ANSWER_LONGEST), "{shown}");
+    assert!(n.stop().success());
+}
+
+/// In [`commands_answer_while_a_vector_index_drops_its_tombstones`] the documents whose `_id` is a multiple of this are
+/// deleted, spread over every range of the collection: with those given a new text, the tombstones pass a quarter of
+/// the nodes of each segment.
+#[cfg(target_os = "linux")]
+const DROPPED_ONE_IN: i32 = 3;
+/// And those whose `_id` leaves 1 divided by this are given a new text: [`CHANGED`] of them.
+#[cfg(target_os = "linux")]
+const CHANGED_ONE_IN: i32 = MANY / CHANGED;
+
+/// 026 FR-028: once an index embedding [`MANY`] documents is built on the node's only core, a third of them are deleted
+/// and [`CHANGED`] given a new text, so that the tombstones pass a quarter of each segment's nodes while the changes
+/// are applied: `$listSearchIndexes` and a `find` timed from the changes until a while after the new texts are
+/// embedded answer within the bounds of [`commands_on_the_build_s_core_answer_while_it_builds`]. The segments were
+/// built again whole there, every passage linked on the core (lane e026-jw); they now drop the tombstones from their
+/// graphs and compare only the nodes next to them.
+#[cfg(target_os = "linux")]
+fn commands_answer_while_a_vector_index_drops_its_tombstones() {
+    use std::time::Instant;
+    let d = common::DataDir::new("embed-tombstones");
+    let n = start_self("one", &[], Some(&d.0), &[]);
+    assert!(n.wait_ready(common::READY));
+    let mut c = Client::new(&n);
+    load(&mut c, &static_file());
+    let text = "gato perro ".repeat(REPEATS);
+    for chunk in (1..=MANY).collect::<Vec<_>>().chunks(1_000) {
+        let docs = chunk.iter().map(|&i| Document::new().with("_id", i).with("t", text.as_str()));
+        insert(&mut c, docs.collect());
+    }
+    create(&mut c, "big", 4);
+    let end = Instant::now() + 4 * common::READY;
+    until("the index READY", || {
+        assert!(Instant::now() < end, "the build did not end");
+        index_ready(&mut c, "big").then_some(())
+    });
+    let built = passages_embedded(&n, "big");
+    let modulo = |by: i32, rest: i32| {
+        let pair = Value::Array(vec![Value::Int32(by), Value::Int32(rest)]);
+        Document::new().with("_id", Document::new().with("$mod", pair))
+    };
+    let delete = Document::new().with("q", modulo(DROPPED_ONE_IN, 0)).with("limit", 0);
+    // 60 * k + 1 is never a multiple of 3: no document is both deleted and changed.
+    let changed = modulo(CHANGED_ONE_IN, 1);
+    let new_text = Document::new().with("$set", Document::new().with("t", "perro gato raton"));
+    let update = Document::new().with("q", changed).with("u", new_text).with("multi", true);
+    run_ok(
+        &mut c,
+        Document::new()
+            .with("delete", "c")
+            .with("deletes", Value::Array(vec![Value::Document(delete)])),
+    );
+    run_ok(
+        &mut c,
+        Document::new()
+            .with("update", "c")
+            .with("updates", Value::Array(vec![Value::Document(update)])),
+    );
+    // Until a while after the index embedded the new texts, applied after the deletions.
+    let (mut listings, mut finds) = (Vec::new(), Vec::new());
+    let mut applied: Option<Instant> = None;
+    // The documents neither deleted nor changed: 2, 5, 8…
+    let mut kept = (1..=MANY).filter(|i| i % DROPPED_ONE_IN == 2).cycle();
+    loop {
+        assert!(Instant::now() < end, "the index did not apply the changes: {built} passages");
+        listings.push(timed(&mut c, list_stage("big")).1);
+        finds.push(find_one(&mut c, kept.next().expect("endless")));
+        match applied {
+            Some(at) if at.elapsed() > Duration::from_secs(2) => break,
+            Some(_) => {}
+            None => {
+                let now = passages_embedded(&n, "big");
+                applied = (now >= built + CHANGED as u64).then(Instant::now);
+            }
+        }
+    }
+    let seen = (listings.len(), finds.len());
+    let (listing_p99, find_p99) = (p99(&mut listings), p99(&mut finds));
+    let longest = (listings.last().copied(), finds.last().copied());
+    let shown = format!(
+        "after the changes: p99 of $listSearchIndexes {listing_p99:?}, of find {find_p99:?} over {seen:?}, longest \
+         {longest:?}"
+    );
+    assert!(listing_p99 <= ANSWER_P99 && find_p99 <= ANSWER_P99, "{shown}");
+    assert!(longest.0.max(longest.1).is_some_and(|l| l <= ANSWER_LONGEST), "{shown}");
+    assert_eq!(found(&mut c, "big", "gato").len(), 10, "the index finds the documents kept");
     assert!(n.stop().success());
 }
 
