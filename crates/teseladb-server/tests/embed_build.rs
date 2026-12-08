@@ -473,9 +473,24 @@ fn commands_answer_while_a_changed_index_writes_its_file(kind: &str) {
         "after the changes: p99 of $listSearchIndexes {listing_p99:?}, of find {find_p99:?} over {seen:?}, longest \
          {longest:?}"
     );
+    note_times(&format!("{kind} index: {shown}"));
     assert!(listing_p99 <= ANSWER_P99 && find_p99 <= ANSWER_P99, "{shown}");
     assert!(longest.0.max(longest.1).is_some_and(|l| l <= ANSWER_LONGEST), "{shown}");
     assert!(n.stop().success());
+}
+
+/// Appends `line` to the file `TESELADB_TEST_TIMES` names, when it is set: the times of every run, also of one that
+/// passes, whose output the Linux runner does not show, so that runs in a row can be compared.
+#[cfg(target_os = "linux")]
+fn note_times(line: &str) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("TESELADB_TEST_TIMES") else { return };
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap_or_else(|e| panic!("cannot open {path:?}: {e}"));
+    writeln!(file, "{line}").unwrap_or_else(|e| panic!("cannot write {path:?}: {e}"));
 }
 
 /// In [`commands_answer_while_a_vector_index_drops_its_tombstones`] the documents whose `_id` is a multiple of this are
