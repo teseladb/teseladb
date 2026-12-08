@@ -177,42 +177,43 @@ fn a_read_at_a_mark_reaches_it_without_the_closed_marks() {
     assert!(matches!(r, Some(Err(RangeError::NotLeader { .. }))), "{r:?}");
 }
 
-/// A leader that sent `TimeoutNow` for a transfer that never finished serves no lease reads for
-/// the rest of its term, so it closes no mark through its lease: it writes each one in the log,
-/// and a stream's read still moves on (the simulator's `search`, seed 986, heavy plan: the
-/// transfer went to a node whose core was damaged, and no search was answered).
+/// A leader that sent `TimeoutNow` for a transfer that never finished serves no lease reads from
+/// then on, and once the transfer's time is over it steps down instead of leading on (005 FR-042,
+/// D-240): the group elects again and a stream's read still moves on (the simulator's `search`,
+/// seed 986, heavy plan: the transfer went to a node whose core was damaged, and no search was
+/// answered). Before D-240 the old leader led on without lease reads for the rest of its term.
 #[test]
-fn a_leader_without_lease_reads_still_resolves_reads_through_the_log() {
+fn a_leader_whose_hand_over_never_ends_leaves_reads_moving_on() {
     let mut c = Cluster::standard();
     let l = c.elect();
     let f = c.others(l)[0];
     for _ in 0..50 {
         c.ticks(1);
     }
+    let w = c.mutate(l, KEY, 1, MAJORITY);
+    c.settle();
+    let Some(Ok(Reply::Mutated { ts, .. })) = c.reply(l, w) else { panic!("not written") };
+    let term = c.nodes[&l].core.status(G).unwrap().hard_state.term;
     // The transfer's `TimeoutNow` is lost with the link between the leader and its target.
     c.cut.insert((l, f));
     c.cut.insert((f, l));
     assert!(c.nodes.get_mut(&l).unwrap().core.transfer_leader(G, f), "a transfer starts");
-    for _ in 0..200 {
-        c.ticks(1);
-    }
-    assert_eq!(c.nodes[&l].core.status(G).unwrap().role, Role::Leader, "still leading");
     let mark = Hlc { physical: 1, logical: 0 };
     assert!(!c.nodes.get_mut(&l).unwrap().core.set_closed(G, mark), "no lease reads");
-    let w = c.mutate(l, KEY, 1, MAJORITY);
-    c.settle();
-    let Some(Ok(Reply::Mutated { ts, .. })) = c.reply(l, w) else { panic!("not written") };
     let zero = Hlc { physical: 0, logical: 0 };
-    let mut reached = false;
-    // Within a second, well before the log is written every five seconds with a lease.
+    let mut answered = None;
+    // Within a second: the transfer's election timeout, an election and the closed marks.
     for _ in 0..100 {
         c.ticks(1);
-        if feed(&mut c, l, zero).is_some_and(|to| to >= ts) {
-            reached = true;
+        let Some(n) = c.leader() else { continue };
+        if feed(&mut c, n, zero).is_some_and(|to| to >= ts) {
+            answered = Some(n);
             break;
         }
     }
-    assert!(reached, "the read never passed the write at {ts:?}");
+    let n = answered.unwrap_or_else(|| panic!("the read never passed the write at {ts:?}"));
+    let st = c.nodes[&n].core.status(G).unwrap();
+    assert!(st.hard_state.term > term, "answered in the old term {term} by {n:?}: {st:?}");
 }
 
 /// A change stream's read only goes to the leader of the range that holds its whole interval:

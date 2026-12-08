@@ -17,8 +17,11 @@ use teseladb_range::host::{ChangesReq, ReqId};
 const AHEAD_MS: u64 = 450;
 
 /// The leader of a cluster where `KEY` holds 1 gets a read at a mark ahead of its clock (sent by
-/// `send`) while it holds its lease, and is cut off right after; the others elect a leader that
-/// writes 2. The old leader, its read, the mark and the new write's mark.
+/// `send`) while it holds its lease, and its links drop right after; the others elect a leader
+/// that writes 2. The old leader, its read, the mark and the new write's mark. Its links drop
+/// rather than losing frames: then the others stand after the election timeout (005 FR-042), and
+/// the new leader's write falls below a mark at most 500 ms ahead of the old leader's clock. After
+/// a partition that loses frames they first wait 500 ms of silence, and the write lands above it.
 fn deposed_with_a_read_ahead(
     send: impl FnOnce(&mut Cluster, NodeId, Hlc) -> ReqId,
 ) -> (Cluster, NodeId, ReqId, Hlc, Hlc) {
@@ -30,7 +33,7 @@ fn deposed_with_a_read_ahead(
     let mark = Hlc { physical: c.wall_of(l) + AHEAD_MS, logical: 0 };
     let read = send(&mut c, l, mark);
     c.settle();
-    c.isolate(l);
+    c.drop_links(l);
     let mut n = None;
     for _ in 0..1_000 {
         c.ticks(1);
@@ -146,9 +149,10 @@ fn a_read_whose_clock_steps_back_after_the_confirmation_waits_and_confirms_again
 #[test]
 fn a_read_whose_leader_lost_its_term_before_the_clock_reached_the_mark_is_refused() {
     let (mut c, l, read, mark) = read_ahead();
-    // The leader is cut off, the others elect one, and the old one learns of it once the links
-    // come back, all before its clock reaches the mark.
-    c.isolate(l);
+    // The leader's links drop, the others elect one, and the old one learns of it once the links
+    // come back, all before its clock reaches the mark (with links that only lose frames, the
+    // others' 500 ms of silence first takes the clock past it, 005 FR-042).
+    c.drop_links(l);
     let mut n = None;
     for _ in 0..1_000 {
         c.ticks(1);

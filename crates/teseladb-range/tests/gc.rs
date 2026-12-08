@@ -125,20 +125,33 @@ fn the_leader_raises_the_threshold_on_every_replica_and_the_lsm_drops_old_versio
 
 #[test]
 fn the_threshold_goes_up_every_round_also_under_a_new_leader() {
+    // Cluster time passes without a jump: a jump puts every node out of margin, and a leader that
+    // hands over to no one steps down (005 FR-006, FR-042), so the next term's leader would
+    // propose a round at once.
     let mut c = cluster();
     let l = c.elect();
-    c.wall_ahead = 10 * GC_EVERY_MS;
-    c.ticks_following(JUMP_TICKS);
-    let first = gc_threshold(&c, l);
-    assert!(first.physical > 0, "a new leader proposes the threshold at once");
+    let term = c.nodes[&l].core.status(G).unwrap().hard_state.term;
+    c.pass(10 * GC_EVERY_MS);
+    let raised = gc_threshold(&c, l);
+    assert!(raised.physical > 0, "a new leader proposes the threshold at once");
+    // Right after a round: time passes until the next one raises the threshold.
+    let mut first = raised;
+    for _ in 0..GC_EVERY_MS / PASS_MS_PER_TICK + 1 {
+        c.pass(PASS_MS_PER_TICK);
+        first = gc_threshold(&c, l);
+        if first != raised {
+            break;
+        }
+    }
+    assert!(first > raised, "a round within {GC_EVERY_MS} ms");
     // Before the next round nothing changes.
-    c.wall_ahead += GC_EVERY_MS / 2;
-    c.ticks_following(JUMP_TICKS);
+    c.pass(GC_EVERY_MS / 2);
     assert_eq!(gc_threshold(&c, l), first);
-    c.wall_ahead += GC_EVERY_MS;
-    c.ticks_following(JUMP_TICKS);
+    c.pass(GC_EVERY_MS);
     let second = gc_threshold(&c, l);
     assert!(second > first, "the next round raises it");
+    let st = c.nodes[&l].core.status(G).unwrap();
+    assert_eq!((st.role, st.hard_state.term), (Role::Leader, term), "one leader throughout");
     // Another leader takes over and goes on.
     c.isolate(l);
     let mut next = l;
@@ -150,8 +163,7 @@ fn the_threshold_goes_up_every_round_also_under_a_new_leader() {
         }
     }
     assert_ne!(next, l, "the majority elects another leader");
-    c.wall_ahead += GC_EVERY_MS;
-    c.ticks_following(JUMP_TICKS);
+    c.pass(GC_EVERY_MS);
     assert!(gc_threshold(&c, next) > second, "the new leader raises it too");
 }
 

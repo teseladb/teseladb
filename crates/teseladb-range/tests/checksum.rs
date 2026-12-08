@@ -133,20 +133,23 @@ fn a_report_goes_through_its_frame() {
 
 #[test]
 fn equal_replicas_report_the_same_sum_every_ten_minutes() {
+    // Cluster time passes without a jump: after one every node is out of margin, the leader that
+    // hands over to no one steps down (005 FR-006, FR-042), and the next term's leader counts its
+    // ten minutes from its own start.
     let (mut c, l) = with_documents();
-    c.wall_ahead = CHECKSUM_EVERY_MS / 2;
-    c.ticks_following(JUMP_TICKS);
+    let term = c.nodes[&l].core.status(G).unwrap().hard_state.term;
+    c.pass(CHECKSUM_EVERY_MS / 2);
     assert_eq!(c.route_checksums(), vec![], "no checksum before its time");
-    c.wall_ahead = CHECKSUM_EVERY_MS + CHECKSUM_EVERY_MS / 2;
-    c.ticks_following(JUMP_TICKS);
+    c.pass(CHECKSUM_EVERY_MS);
+    let st = c.nodes[&l].core.status(G).unwrap();
+    assert_eq!((st.role, st.hard_state.term), (Role::Leader, term), "one leader throughout");
     let reports = c.route_checksums();
     assert_eq!(reports.len(), 3, "one per replica: {reports:?}");
     assert!(reports.iter().all(|r| r.sum.is_some() && r.sum == reports[0].sum));
     assert!(reports.iter().all(|r| r.index == reports[0].index && r.at == reports[0].at));
     assert_eq!(c.nodes.get_mut(&l).unwrap().host.take_rebuilds(), vec![]);
     // The next round comes ten minutes later, with a sum of its own entry.
-    c.wall_ahead += CHECKSUM_EVERY_MS;
-    c.ticks_following(JUMP_TICKS);
+    c.pass(CHECKSUM_EVERY_MS);
     let next = c.route_checksums();
     assert_eq!(next.len(), 3);
     assert!(next[0].index > reports[0].index);
