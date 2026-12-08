@@ -242,8 +242,13 @@ pub fn check(ns: &Namespace, o: &Document, now_secs: i64) -> Result<Asked, Comma
     if view_on.as_deref() == Some("") {
         return Err(bad("'viewOn' cannot be empty"));
     }
+    // A false `capped` is no capped collection: a driver that always sends the field sends it with a time series.
+    let refused_with_timeseries = |f: &str| match o.get(f) {
+        Some(v) if f == CAPPED => crate::types::truthy(v) == Some(true),
+        v => v.is_some(),
+    };
     if timeseries.is_some()
-        && let Some(other) = NOT_WITH_TIMESERIES.iter().find(|f| o.get(f).is_some())
+        && let Some(other) = NOT_WITH_TIMESERIES.iter().find(|f| refused_with_timeseries(f))
     {
         return Err(invalid(format!("{}: 'timeseries' is not allowed with '{other}'", full(ns))));
     }
