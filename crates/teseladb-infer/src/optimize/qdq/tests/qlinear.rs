@@ -364,6 +364,23 @@ fn gemm_no_qgemm_fusion_with_high_rank_scale_zp() {
     }
 }
 
+/// A DQ whose zero point is an input of no name: the QLinear node that replaces the group reads the zero point of
+/// zero the action adds in its place.
+#[test]
+fn a_dq_of_a_zero_point_of_no_name_gets_one_of_zero() {
+    let mut t = QdqBuilder::new(21, false);
+    let x = t.input(U8, &[4]);
+    let scale = t.scalar(F32, 0.5);
+    let (dq, sigmoid, y) = (t.intermediate(), t.intermediate(), t.output());
+    t.node(DQ_OP_NAME, &[&x, &scale, ""], &[&dq]);
+    t.node("Sigmoid", &[&dq], &[&sigmoid]);
+    t.q(&sigmoid, 0.5, Some((U8, 0.0)), &y);
+    let g = with_selector_actions(t, false);
+    let qlinear = g.nodes.iter().find(|n| n.op_type == "QLinearSigmoid").expect("a QLinearSigmoid");
+    let zp = qlinear.inputs[2].expect("a zero point of x");
+    assert!(g.values[zp as usize].name.starts_with("init_optional_zero_point_uint8"));
+}
+
 /// A Gemm whose B is quantized by blocks: a scale and zero point of rank 2, which QGemm does not take.
 fn high_rank_gemm() -> QdqBuilder {
     let mut t = QdqBuilder::new(21, false);

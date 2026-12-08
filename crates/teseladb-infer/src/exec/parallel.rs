@@ -113,8 +113,9 @@ pub fn num_threads(total: usize, cost: &TensorOpCost, max_threads: usize) -> usi
 /// as large as it gets, up to twice that, while the blocks divide over the threads as evenly.
 fn parallel_for_block(total: usize, cost: &TensorOpCost, threads: usize) -> usize {
     let per_unit = cost.total(1) / TASK_SIZE_CYCLES;
-    // A unit of no cost needs every unit in one block to pay; the cast saturates.
-    let paying = if per_unit > 0.0 { (1.0 / per_unit) as usize } else { usize::MAX };
+    // The units that pay a block; the cast saturates, so a unit of no cost (which [`blocks`] never splits) would need
+    // every unit.
+    let paying = (1.0 / per_unit) as usize;
     let spread = total.div_ceil(MAX_OVERSHARDING_FACTOR * threads);
     let mut block = total.min(spread.max(paying)).max(1);
     let max_block = total.min(2 * block);
@@ -243,11 +244,8 @@ pub fn try_simple_parallel_for<C: Send, E: Send>(
             .iter_mut()
             .enumerate()
             .map(|(i, (item, result))| {
-                move || {
-                    if let Some(item) = item.take() {
-                        *result = f(i, item);
-                    }
-                }
+                // Each task runs once, so its item is there.
+                move || *result = item.take().map_or(Ok(()), |item| f(i, item))
             })
             .collect();
         let mut refs: Vec<&mut (dyn FnMut() + Send)> =

@@ -15,6 +15,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::OptimizeError;
 use crate::model::{Graph, Initializer, Node, Value, ValueType, Weight};
 use crate::onnx::normalize_domain;
 use crate::schema::resolve;
@@ -51,6 +52,23 @@ pub struct EdgeEndToMatch {
     pub domain: &'static str,
 }
 
+/// A node [`Editor::removable_node`] found removable, with the way its readers get their value back; only the editor
+/// makes one, so [`Editor::remove_node_and_merge`] cannot fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemovableNode {
+    index: usize,
+    merge: Merge,
+}
+
+/// Where the readers of a removed node read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Merge {
+    /// The output of the node that writes its one input.
+    Edge { src: usize, src_output: usize },
+    /// Its single input, which no node writes.
+    Value(u32),
+}
+
 /// A graph being edited.
 #[derive(Clone, Debug, Default)]
 pub struct Editor {
@@ -71,21 +89,22 @@ pub struct Editor {
 /// The names the nodes of `g` and of its subgraphs read and `g` does not write, in the order they are first read.
 fn outer_reads(g: &Graph) -> Vec<String> {
     let mut defined: BTreeSet<&str> = BTreeSet::new();
-    let name = |id: u32| g.value(id).map_or("", |v| v.name.as_str());
-    defined.extend(g.inputs.iter().map(|&v| name(v)));
-    defined.extend(g.initializers.iter().map(|i| name(i.value)));
+    // A value id the graph does not hold has no name, and is neither written nor read.
+    let name = |&id: &u32| g.value(id).map(|v| v.name.as_str());
+    defined.extend(g.inputs.iter().filter_map(name));
+    defined.extend(g.initializers.iter().filter_map(|i| name(&i.value)));
     for node in &g.nodes {
-        defined.extend(node.outputs.iter().flatten().map(|&v| name(v)));
+        defined.extend(node.outputs.iter().flatten().filter_map(name));
     }
     let mut reads: Vec<String> = Vec::new();
     let mut push = |n: &str| {
-        if !n.is_empty() && !defined.contains(n) && !reads.iter().any(|r| r == n) {
+        if !defined.contains(n) && !reads.iter().any(|r| r == n) {
             reads.push(n.to_string());
         }
     };
     for node in &g.nodes {
-        for &v in node.inputs.iter().flatten() {
-            push(name(v));
+        for n in node.inputs.iter().flatten().filter_map(name) {
+            push(n);
         }
         for sub in node.subgraphs() {
             for n in outer_reads(sub) {
@@ -246,10 +265,24 @@ impl Editor {
         self.nodes.get_mut(index).and_then(Option::as_mut)
     }
 
+    /// Changes the node of an index with `edit`, as the original's `graph.GetNode(index)->...` on a node an optimizer
+    /// found; an index with no node, removed or never added, is left as it is. The one place that tells the two apart,
+    /// so the optimizers edit the nodes they matched without an `Option` of their own.
+    pub fn edit_node(&mut self, index: usize, edit: impl FnOnce(&mut Node)) {
+        if let Some(node) = self.node_mut(index) {
+            edit(node);
+        }
+    }
+
     /// The indices of the nodes, in the order they were added.
     #[must_use]
     pub fn node_indices(&self) -> Vec<usize> {
         (0..self.nodes.len()).filter(|&i| self.nodes[i].is_some()).collect()
+    }
+
+    /// The nodes with their indices, in the order they were added.
+    pub fn indexed_nodes(&self) -> impl Iterator<Item = (usize, &Node)> {
+        self.nodes.iter().enumerate().filter_map(|(i, n)| n.as_ref().map(|n| (i, n)))
     }
 
     /// How many nodes the graph has.
@@ -385,8 +418,7 @@ impl Editor {
 
     fn edges_of(&self, src: usize, src_output: usize, value: u32) -> Vec<Edge> {
         let mut edges = Vec::new();
-        for dst in self.node_indices() {
-            let Some(node) = self.node(dst) else { continue };
+        for (dst, node) in self.indexed_nodes() {
             for (j, input) in node.inputs.iter().enumerate() {
                 if *input == Some(value) {
                     edges.push(Edge { src, src_output, dst, dst_input: j, value });
@@ -422,6 +454,43 @@ impl Editor {
     #[must_use]
     pub fn input_node(&self, index: usize, input: usize) -> Option<usize> {
         self.input_edges(index).iter().find(|e| e.dst_input == input).map(|e| e.src)
+    }
+
+    /// Node `index`, which `transformer` found in the graph before; an error of the transformer when it is gone.
+    ///
+    /// # Errors
+    ///
+    /// [`OptimizeError`] when the graph has no node `index`.
+    pub fn found_node(&self, index: usize, transformer: &str) -> Result<&Node, OptimizeError> {
+        found(self.node(index), transformer)
+    }
+
+    /// The node that writes input `input` of a node, with its index and the output it writes it at, if one does.
+    #[must_use]
+    pub fn input_source(&self, index: usize, input: usize) -> Option<(usize, usize, &Node)> {
+        let edge = self.input_edges(index).into_iter().find(|e| e.dst_input == input)?;
+        self.node(edge.src).map(|n| (edge.src, edge.src_output, n))
+    }
+
+    /// Node `index` when it is operator `op` of `domain` with a schema of one of `versions`.
+    #[must_use]
+    pub fn op_node(&self, index: usize, op: &str, versions: &[i64], domain: &str) -> Option<&Node> {
+        self.node(index).filter(|n| is_supported_optype_version_and_domain(n, op, versions, domain))
+    }
+
+    /// The node that writes input `input` of a node, with its index, if one does.
+    #[must_use]
+    pub fn input_node_ref(&self, index: usize, input: usize) -> Option<(usize, &Node)> {
+        let src = self.input_node(index, input)?;
+        self.node(src).map(|n| (src, n))
+    }
+
+    /// The node that alone reads a node, with its index, when exactly one edge leaves the node.
+    #[must_use]
+    pub fn single_reader(&self, index: usize) -> Option<(usize, &Node)> {
+        let edges = self.output_edges(index);
+        let [edge] = edges.as_slice() else { return None };
+        self.node(edge.dst).map(|n| (edge.dst, n))
     }
 
     /// Whether a value is an input of the graph.
@@ -541,63 +610,72 @@ impl Editor {
     }
 
     fn can_update_implicit_input_names(&self, edges: &[Edge], new_name: &str) -> bool {
+        // The edges of a graph reach nodes it holds.
         edges.iter().all(|e| {
-            let Some(dst) = self.node(e.dst) else { return true };
-            e.dst_input < dst.inputs.len()
-                || can_update_implicit_input_name(dst, self.value_name(e.value), new_name)
+            self.node(e.dst).is_none_or(|dst| {
+                e.dst_input < dst.inputs.len()
+                    || can_update_implicit_input_name(dst, self.value_name(e.value), new_name)
+            })
         })
     }
 
-    /// Whether a node can be removed and its readers wired to its input, as the original's `CanRemoveNode`: one output
-    /// is read, none is a graph output, and the node has one input from a node, or a single input.
+    /// A node that can be removed and its readers wired to its input, as the original's `CanRemoveNode`: one output
+    /// is read, none is a graph output, and the node has one input from a node, or a single input. The answer is the
+    /// way [`Editor::remove_node_and_merge`] removes it.
+    #[must_use]
+    pub fn removable_node(&self, index: usize) -> Option<RemovableNode> {
+        let node = self.node(index)?;
+        if self.only_one_output_used(index).is_none() || self.node_produces_graph_output(index) {
+            return None;
+        }
+        let edges = self.input_edges(index);
+        let (merge, value) = if let [edge] = edges.as_slice() {
+            (Merge::Edge { src: edge.src, src_output: edge.src_output }, edge.value)
+        } else if let [input] = node.inputs.as_slice() {
+            let value = (*input)?;
+            (Merge::Value(value), value)
+        } else {
+            return None;
+        };
+        self.can_update_implicit_input_names(&self.output_edges(index), self.value_name(value))
+            .then_some(RemovableNode { index, merge })
+    }
+
+    /// Whether [`Editor::removable_node`] finds a node removable.
     #[must_use]
     pub fn can_remove_node(&self, index: usize) -> bool {
-        let Some(node) = self.node(index) else { return false };
-        if self.only_one_output_used(index).is_none() || self.node_produces_graph_output(index) {
-            return false;
-        }
-        let edges = self.input_edges(index);
-        let new_value = if edges.len() == 1 {
-            Some(edges[0].value)
-        } else if node.inputs.len() == 1 {
-            node.inputs[0]
-        } else {
-            None
-        };
-        new_value.is_some_and(|v| {
-            self.can_update_implicit_input_names(&self.output_edges(index), self.value_name(v))
-        })
+        self.removable_node(index).is_some()
     }
 
-    /// Removes a node and wires the readers of its read output to its input, as the original's `RemoveNode`. Call
-    /// [`Editor::can_remove_node`] first.
-    pub fn remove_node_and_merge(&mut self, index: usize) -> bool {
-        let Some(node) = self.node(index) else { return false };
-        let edges = self.input_edges(index);
-        if edges.len() == 1 {
-            let input = edges[0];
-            if let Some(first) = self.output_edges(index).first() {
-                let output = first.src_output;
-                self.replace_downstream_node_input(index, output, input.src, input.src_output);
+    /// Removes a node [`Editor::removable_node`] found removable, with no edit of the graph since, and wires the
+    /// readers of its read output to its input, as the original's `RemoveNode`.
+    pub fn remove_node_and_merge(&mut self, node: RemovableNode) {
+        let RemovableNode { index, merge } = node;
+        match merge {
+            Merge::Edge { src, src_output } => {
+                // A node whose outputs nothing reads has no reader to wire.
+                if let Some(first) = self.output_edges(index).first() {
+                    let output = first.src_output;
+                    self.replace_downstream_node_input(index, output, src, src_output);
+                }
+                self.remove_node(index);
             }
-            return self.remove_node(index);
+            Merge::Value(value) => {
+                self.replace_node_with_initializer(index, value);
+            }
         }
-        if node.inputs.len() == 1
-            && let Some(value) = node.inputs[0]
-        {
-            return self.replace_node_with_initializer(index, value);
-        }
-        false
     }
 
     /// Whether a node can give way to the weight `name`, as the original's `CanReplaceNodeWithInitializer`.
     #[must_use]
     pub fn can_replace_node_with_initializer(&self, index: usize, name: &str) -> bool {
-        let Some(Some(output)) = self.only_one_output_used(index) else { return false };
-        let Some(node) = self.node(index) else { return false };
+        let (Some(Some(output)), Some(node)) = (self.only_one_output_used(index), self.node(index))
+        else {
+            return false;
+        };
         let changing = node.outputs[output].is_none_or(|v| self.value_name(v) != name);
-        let graph_outputs = self.node_outputs_in_graph_outputs(index).len();
-        if graph_outputs > 1 || (graph_outputs == 1 && changing) {
+        // A node with two outputs of the graph has no single output in use, refused above.
+        if changing && self.node_produces_graph_output(index) {
             return false;
         }
         !changing || self.can_update_implicit_input_names(&self.output_edges(index), name)
@@ -617,12 +695,13 @@ impl Editor {
         let new_name = self.value_name(value).to_string();
         for e in edges {
             let old_name = self.value_name(e.value).to_string();
-            let Some(dst) = self.node_mut(e.dst) else { continue };
-            if e.dst_input < dst.inputs.len() {
-                dst.inputs[e.dst_input] = Some(value);
-            } else {
-                update_implicit_input_name(dst, &old_name, &new_name);
-            }
+            self.edit_node(e.dst, |dst| {
+                if e.dst_input < dst.inputs.len() {
+                    dst.inputs[e.dst_input] = Some(value);
+                } else {
+                    update_implicit_input_name(dst, &old_name, &new_name);
+                }
+            });
         }
     }
 
@@ -646,21 +725,19 @@ impl Editor {
 
     /// Input `input` of a node reads `value`; missing optional inputs before it stay missing.
     pub fn replace_node_input(&mut self, index: usize, input: usize, value: u32) {
-        if let Some(node) = self.node_mut(index) {
+        self.edit_node(index, |node| {
             if node.inputs.len() <= input {
                 node.inputs.resize(input + 1, None);
             }
             node.inputs[input] = Some(value);
-        }
+        });
     }
 
     /// The first node takes the outputs of the second, which goes away, as the original's `FinalizeNodeFusion`.
     pub fn finalize_node_fusion(&mut self, first: usize, second: usize) {
         let outputs = self.node(second).map(|n| n.outputs.clone()).unwrap_or_default();
         self.remove_node(second);
-        if let Some(node) = self.node_mut(first) {
-            node.outputs = outputs;
-        }
+        self.edit_node(first, |node| node.outputs = outputs);
     }
 
     /// Whether [`Editor::finalize_fusion`] may take `nodes`: only their last one's outputs may have readers outside them.
@@ -680,9 +757,7 @@ impl Editor {
         for &n in nodes {
             self.remove_node(n);
         }
-        if let Some(node) = self.node_mut(end) {
-            node.outputs = outputs;
-        }
+        self.edit_node(end, |node| node.outputs = outputs);
     }
 
     /// The nodes of a path of edges from a node, one per step, each step matched by exactly one edge, as the
@@ -697,28 +772,55 @@ impl Editor {
         let mut current = index;
         let mut path = Vec::with_capacity(edges_to_match.len());
         for step in edges_to_match {
-            let edges =
-                if is_input_edge { self.input_edges(current) } else { self.output_edges(current) };
-            let mut found = None;
-            for e in edges {
-                let other = if is_input_edge { e.src } else { e.dst };
-                let node = self.node(other)?;
-                if e.src_output == step.src_arg_index
-                    && e.dst_input == step.dst_arg_index
-                    && node.op_type == step.op_type
-                    && matches_op_since_version(node, step.versions)
-                    && matches_op_set_domain(node, step.domain)
-                {
-                    if found.is_some() {
-                        return None;
-                    }
-                    found = Some(other);
-                }
-            }
-            current = found?;
+            current = self.find_step(current, is_input_edge, step)?;
             path.push(current);
         }
         Some(path)
+    }
+
+    /// [`Self::find_path`] of a path of a known length, as an array of its nodes.
+    #[must_use]
+    pub fn find_path_of<const N: usize>(
+        &self,
+        index: usize,
+        is_input_edge: bool,
+        edges_to_match: &[EdgeEndToMatch; N],
+    ) -> Option<[usize; N]> {
+        let mut current = index;
+        let mut path = [0; N];
+        for (slot, step) in path.iter_mut().zip(edges_to_match) {
+            current = self.find_step(current, is_input_edge, step)?;
+            *slot = current;
+        }
+        Some(path)
+    }
+
+    /// The one node a step of [`Self::find_path`] reaches from `current`.
+    fn find_step(
+        &self,
+        current: usize,
+        is_input_edge: bool,
+        step: &EdgeEndToMatch,
+    ) -> Option<usize> {
+        let edges =
+            if is_input_edge { self.input_edges(current) } else { self.output_edges(current) };
+        let mut found = None;
+        for e in edges {
+            let other = if is_input_edge { e.src } else { e.dst };
+            let node = self.node(other)?;
+            if e.src_output == step.src_arg_index
+                && e.dst_input == step.dst_arg_index
+                && node.op_type == step.op_type
+                && matches_op_since_version(node, step.versions)
+                && matches_op_set_domain(node, step.domain)
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(other);
+            }
+        }
+        found
     }
 
     /// The order the nodes run in: each after the nodes that write what it reads, the first added first otherwise.
@@ -731,7 +833,8 @@ impl Editor {
                 writer.insert(v, i);
             }
         }
-        let mut pending: BTreeMap<usize, usize> = BTreeMap::new();
+        // The writers each live node waits for, by node index.
+        let mut pending: Vec<usize> = vec![0; self.nodes.len()];
         let mut readers: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for &i in &live {
             let mut deps: BTreeSet<usize> = BTreeSet::new();
@@ -743,22 +846,20 @@ impl Editor {
                     deps.insert(w);
                 }
             }
-            pending.insert(i, deps.len());
+            pending[i] = deps.len();
             for d in deps {
                 readers.entry(d).or_default().push(i);
             }
         }
         let mut ready: BTreeSet<usize> =
-            pending.iter().filter(|&(_, &n)| n == 0).map(|(&i, _)| i).collect();
+            live.iter().copied().filter(|&i| pending[i] == 0).collect();
         let mut order = Vec::with_capacity(live.len());
         while let Some(i) = ready.pop_first() {
             order.push(i);
             for &r in readers.get(&i).map_or(&[][..], Vec::as_slice) {
-                if let Some(n) = pending.get_mut(&r) {
-                    *n -= 1;
-                    if *n == 0 {
-                        ready.insert(r);
-                    }
+                pending[r] -= 1;
+                if pending[r] == 0 {
+                    ready.insert(r);
                 }
             }
         }
@@ -801,18 +902,6 @@ pub fn is_supported_optype_version_and_domain(
     node.op_type == op_type
         && matches_op_set_domain(node, domain)
         && matches_op_since_version(node, versions)
-}
-
-/// The output of a node that writes a value of a name, as the original's `GetNodeOutputIndexFromOutputName`.
-#[must_use]
-pub fn output_index(node: &Node, value: u32) -> Option<usize> {
-    node.outputs.iter().position(|o| *o == Some(value))
-}
-
-/// The input of a node that reads a value, as the original's `GetNodeInputIndexFromInputName`.
-#[must_use]
-pub fn input_index(node: &Node, value: u32) -> Option<usize> {
-    node.inputs.iter().position(|o| *o == Some(value))
 }
 
 /// The standard operators whose result is not a function of their inputs.
@@ -887,6 +976,16 @@ pub fn weight_i64s(weight: &Weight<'_>) -> Option<Vec<i64>> {
     }
 }
 
+/// Something `transformer` found in the graph before (a node, its input, an edge); an error of the transformer when
+/// it is gone.
+///
+/// # Errors
+///
+/// [`OptimizeError`] when `value` is `None`.
+pub fn found<T>(value: Option<T>, transformer: &str) -> Result<T, OptimizeError> {
+    value.ok_or_else(|| OptimizeError::new(transformer, "the node it found is gone"))
+}
+
 /// The elements of a numeric weight as `f64`.
 #[must_use]
 pub fn weight_f64s(weight: &Weight<'_>) -> Vec<f64> {
@@ -912,3 +1011,8 @@ pub fn weight_f64s(weight: &Weight<'_>) -> Vec<f64> {
     }
     out
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+#[path = "graph_edit_tests.rs"]
+mod tests;

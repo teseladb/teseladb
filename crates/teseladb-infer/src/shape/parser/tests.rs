@@ -5,9 +5,11 @@
 //! runs the format's checker over a parsed model; the executor's checker works on the models it reads, so those
 //! tests check the parse.
 
-use super::proto::{DimText, TypeText, code};
+use super::proto::{AttrTextValue, DimText, TypeText, code};
 use super::{ParseResult, Parser};
 use crate::schema::AttrType;
+
+mod cases;
 
 /// Parses all of `text` with `f`, as the original's `Parse` helper: the parse succeeds and nothing is left.
 fn parse<'t, T>(text: &'t str, f: impl FnOnce(&mut Parser<'t>) -> ParseResult<T>) -> T {
@@ -104,23 +106,23 @@ fn tensor_proto_test() {
 #[test]
 fn attribute_test() {
     let a = parse("x = 2", Parser::parse_attribute);
-    assert_eq!((a.name.as_str(), a.ty, a.i), ("x", Some(AttrType::Int), 2));
+    assert_eq!((a.name.as_str(), a.value), ("x", AttrTextValue::Int(2)));
     let a = parse("x = 0.625", Parser::parse_attribute);
-    assert_eq!((a.ty, a.f), (Some(AttrType::Float), 0.625));
+    assert_eq!(a.value, AttrTextValue::Float(0.625));
     let a = parse("x = [2, 4, 6]", Parser::parse_attribute);
-    assert_eq!((a.ty, a.ints.len()), (Some(AttrType::Ints), 3));
+    assert_eq!(a.value, AttrTextValue::Ints(vec![2, 4, 6]));
     let a = parse("x = [0.125, 0.625]", Parser::parse_attribute);
-    assert_eq!((a.ty, a.floats.len()), (Some(AttrType::Floats), 2));
+    assert_eq!(a.value, AttrTextValue::Floats(vec![0.125, 0.625]));
     let a = parse("x = float[3] {2.1, 4.1, 6.1}", Parser::parse_attribute);
-    assert_eq!(a.ty, Some(AttrType::Tensor));
+    assert_eq!(a.value.ty(), Some(AttrType::Tensor));
     let a = parse("x = \"astring\"", Parser::parse_attribute);
-    assert_eq!((a.name.as_str(), a.ty, a.s.as_str()), ("x", Some(AttrType::String), "astring"));
+    assert_eq!((a.name.as_str(), a.value), ("x", AttrTextValue::String("astring".into())));
     let a = parse(r#"x = ["abc", "def"]"#, Parser::parse_attribute);
-    assert_eq!(a.ty, Some(AttrType::Strings));
+    assert_eq!(a.value, AttrTextValue::Strings(vec!["abc".into(), "def".into()]));
     let a = parse("x : ints = @xyz", Parser::parse_attribute);
-    assert_eq!((a.ref_attr_name.as_deref(), a.ty), (Some("xyz"), Some(AttrType::Ints)));
+    assert_eq!(a.value, AttrTextValue::Ref { name: "xyz".into(), ty: Some(AttrType::Ints) });
     let a = parse("x : ints = []", Parser::parse_attribute);
-    assert_eq!((a.ty, a.ints.len()), (Some(AttrType::Ints), 0));
+    assert_eq!(a.value, AttrTextValue::Ints(vec![]));
     let a = parse(
         r"
     body = somegraph (float[N] y, float[N] z) => (float[N] w)
@@ -131,11 +133,40 @@ fn attribute_test() {
 ",
         Parser::parse_attribute,
     );
-    assert_eq!(a.ty, Some(AttrType::Graph));
-    assert_eq!(a.g.map(|g| g.nodes.len()), Some(2));
+    assert!(matches!(a.value, AttrTextValue::Graph(g) if g.nodes.len() == 2));
     let a = parse("type = float[3]", Parser::parse_attribute);
-    assert_eq!(a.ty, Some(AttrType::TypeProto));
-    assert!(matches!(a.tp, Some(TypeText::Tensor { elem: code::FLOAT, .. })));
+    assert!(matches!(
+        a.value,
+        AttrTextValue::TypeProto(TypeText::Tensor { elem: code::FLOAT, .. })
+    ));
+}
+
+/// The first element of a list sets the type of the rest, an integer read as a float where floats are expected; a
+/// list of graphs or tensors keeps no elements, and a reference keeps the type annotated, if any.
+#[test]
+fn list_attributes_keep_the_elements_of_their_type() {
+    let a = parse("x = [2.5, 1]", Parser::parse_attribute);
+    assert_eq!(a.value, AttrTextValue::Floats(vec![2.5, 1.0]));
+    fails("x = [1, 2.5]", Parser::parse_attribute);
+    let a = parse("x : floats = [1, 2]", Parser::parse_attribute);
+    assert_eq!(a.value, AttrTextValue::Floats(vec![1.0, 2.0]));
+    let a = parse("x : tensors = [float[1] {1}]", Parser::parse_attribute);
+    assert_eq!(a.value, AttrTextValue::Unkept(Some(AttrType::Tensors)));
+    let a = parse("x = [@y]", Parser::parse_attribute);
+    assert_eq!(a.value, AttrTextValue::Unkept(None));
+    let a = parse("x = @y", Parser::parse_attribute);
+    assert_eq!(a.value, AttrTextValue::Ref { name: "y".into(), ty: None });
+    fails("x : int = 2.5", Parser::parse_attribute);
+}
+
+/// Numbers the text does not write as numbers are refused: a leading point, a word longer than `infinity`, an
+/// exponent with no digits, in a float and in a tensor of doubles.
+#[test]
+fn malformed_numbers_are_refused() {
+    fails("x : float = .5", Parser::parse_attribute);
+    fails("x : float = infinityinfinity", Parser::parse_attribute);
+    fails("x : float = 1e", Parser::parse_attribute);
+    fails("x = double[1] {1e}", Parser::parse_attribute);
 }
 
 #[test]
@@ -496,8 +527,14 @@ doc_string: "function foo"
     );
     let f = &m.functions[0];
     assert_eq!(f.attribute, ["gamma"]);
-    assert_eq!((f.attribute_proto[0].name.as_str(), f.attribute_proto[0].f), ("alpha", 4.0));
-    assert_eq!(f.nodes[0].attributes[0].ref_attr_name.as_deref(), Some("alpha"));
+    assert_eq!(
+        (f.attribute_proto[0].name.as_str(), &f.attribute_proto[0].value),
+        ("alpha", &AttrTextValue::Float(4.0))
+    );
+    assert!(matches!(
+        &f.nodes[0].attributes[0].value,
+        AttrTextValue::Ref { name, .. } if name == "alpha"
+    ));
 }
 
 #[test]

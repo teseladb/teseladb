@@ -168,8 +168,7 @@ fn if_13(ctx: Ctx<'_, '_, '_>) -> Res {
 }
 
 /// Sets the element type of an output from a subgraph's, checking it against the one it has.
-fn elem_with_validation(ctx: Ctx<'_, '_, '_>, from: Option<&TypeInfo>, o: usize) -> Res {
-    let from = from.ok_or_else(|| fail_type("Input type was null"))?;
+fn elem_with_validation(ctx: Ctx<'_, '_, '_>, from: &TypeInfo, o: usize) -> Res {
     let elem = from
         .elem
         .ok_or_else(|| fail_type("Element type of tensor or sparse tensor input was unknown"))?;
@@ -217,15 +216,14 @@ fn loop_(ctx: Ctx<'_, '_, '_>) -> Res {
         )));
     }
     for i in 0..num_outputs {
-        let out = outputs[i + 1].as_ref();
-        if out.is_none() {
+        let Some(out) = outputs[i + 1].as_ref() else {
             return Err(fail_type(format!(
                 "Loop 'body' subgraph outputs should all be tensors or sequences or optionals, but output {i} was 0"
             )));
-        }
+        };
         elem_with_validation(ctx, out, i)?;
         if i >= state_vars
-            && let Some(shape) = out.and_then(|t| t.shape.as_ref())
+            && let Some(shape) = out.shape.as_ref()
         {
             let mut with_iterations = vec![Dim::Unknown];
             with_iterations.extend(shape.iter().cloned());

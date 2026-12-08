@@ -3,7 +3,7 @@
 //! The unsqueeze elimination (026 FR-126), from the original's: an Unsqueeze of a constant weight, with its axes in an
 //! attribute, gives way to a copy of the weight with the new dimensions.
 
-use crate::model::Weight;
+use crate::model::{Node, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::Editor;
 use crate::optimize::rule::{RewriteRule, RuleEffect};
@@ -21,10 +21,8 @@ impl RewriteRule for UnsqueezeElimination {
         &["Unsqueeze"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
-        graph
-            .constant_value(graph.node(node).and_then(|n| n.inputs.first().copied()).flatten())
-            .is_some()
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], _: usize, n: &Node) -> bool {
+        graph.constant_value(n.inputs.first().copied().flatten()).is_some()
     }
 
     fn apply(
@@ -34,9 +32,14 @@ impl RewriteRule for UnsqueezeElimination {
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
         let invalid = |message: String| OptimizeError::new("UnsqueezeElimination", &message);
-        let n = graph.node(node).ok_or_else(|| invalid("no node".into()))?;
-        let input = n.inputs.first().copied().flatten();
-        let tensor = graph.constant_value(input).ok_or_else(|| invalid("no constant".into()))?;
+        // The condition found the node and its constant input.
+        let (n, input, tensor) = graph
+            .node(node)
+            .and_then(|n| {
+                let input = n.inputs.first().copied().flatten();
+                Some((n, input, graph.constant_value(input)?))
+            })
+            .ok_or(invalid("no constant input".into()))?;
         let input_name = input.map(|v| graph.value_name(v)).unwrap_or_default();
         let new_name = graph.generate_value_name(&format!("UnsqueezeElimination_{input_name}"));
         if !graph.can_replace_node_with_initializer(node, &new_name) {
@@ -47,7 +50,7 @@ impl RewriteRule for UnsqueezeElimination {
             return Ok(RuleEffect::None);
         };
         let label = n.label().to_string();
-        let weight = weights.get(tensor as usize).ok_or_else(|| invalid("no weight".into()))?;
+        let weight = weights.get(tensor as usize).ok_or(invalid("no weight".into()))?;
         let output_rank = i64::try_from(axes.len() + weight.dims.len()).unwrap_or(i64::MAX);
         for axis in &mut axes {
             if *axis < -output_rank || *axis >= output_rank {

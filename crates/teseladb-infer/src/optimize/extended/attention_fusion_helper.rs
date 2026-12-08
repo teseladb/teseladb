@@ -15,8 +15,7 @@ use super::utils::{
 use crate::model::{AttrValue, Attribute, ValueType, Weight};
 use crate::onnx::CONTRIB_OPSET;
 use crate::optimize::graph_edit::{
-    EdgeEndToMatch, Editor, is_attribute_with_expected_value,
-    is_supported_optype_version_and_domain, weight_f64s,
+    EdgeEndToMatch, Editor, is_attribute_with_expected_value, weight_f64s,
 };
 use crate::tensor::{DataType, Dim, SymbolicShape};
 
@@ -58,9 +57,7 @@ pub(super) const fn step(
 
 /// Whether a node is operator `op` of the standard domain of one of `versions`.
 pub(super) fn is_op(graph: &Editor, node: usize, op: &str, versions: &[i64]) -> bool {
-    graph
-        .node(node)
-        .is_some_and(|n| is_supported_optype_version_and_domain(n, op, versions, DOMAIN))
+    graph.op_node(node, op, versions, DOMAIN).is_some()
 }
 
 /// Whether a node writes no graph output and has `n` edges out.
@@ -97,11 +94,11 @@ fn check_slice_parameters(
     input_indices: &[usize],
     expected: &[i64],
 ) -> bool {
-    let Some(&last) = input_indices.last() else { return false };
-    if input_count(graph, slice) <= last {
-        return false;
-    }
+    let count = input_count(graph, slice);
     input_indices.iter().zip(expected).all(|(&i, &e)| {
+        if i >= count {
+            return false;
+        }
         let input = input_at(graph, slice, i);
         if e >= INT_MAX {
             tensor_from_initializer(graph, weights, input)
@@ -137,7 +134,6 @@ pub(super) fn match_gemm_subgraph(
         step(0, 0, "Slice", SLICE),
         step(0, 0, "Shape", SHAPE),
     ];
-    let path = graph.find_path(node_after_gemm_reshape, true, &parent_path)?;
     let [
         reshape_after_gemm,
         gemm,
@@ -147,10 +143,7 @@ pub(super) fn match_gemm_subgraph(
         squeeze,
         slice,
         shape_before_slice,
-    ] = path[..]
-    else {
-        return None;
-    };
+    ] = graph.find_path_of(node_after_gemm_reshape, true, &parent_path)?;
     if !graph.node(shape_before_slice).is_some_and(is_full_shape_node) {
         return None;
     }
@@ -244,7 +237,7 @@ pub(super) fn match_gemm_subgraph(
 }
 
 /// The original's `ValidateGemmInitializer`: the constant weights of a `Gemm` of `hidden_size` columns, or three times
-/// as many before the split of q, k and v.
+/// as many before the split of q, k and v. The bias is a weight: [`match_gemm_subgraph`] found the `Gemm` with it.
 pub(super) fn validate_gemm_initializer(
     graph: &Editor,
     gemm: usize,
@@ -254,8 +247,7 @@ pub(super) fn validate_gemm_initializer(
     let bias = input_at(graph, gemm, 2);
     let weights = input_at(graph, gemm, 1);
     let bias_length = if is_before_split { 3 } else { 1 } * hidden_size;
-    is_initializer(graph, bias)
-        && validate_shape(graph, bias, &[bias_length])
+    validate_shape(graph, bias, &[bias_length])
         && is_initializer(graph, weights)
         && validate_shape(graph, weights, &[hidden_size, bias_length])
 }
@@ -338,10 +330,8 @@ pub(super) fn match_unidir_mask_subgraph(
         step(0, 0, "Slice", SLICE_10),
         step(0, 0, "Shape", SHAPE),
     ];
-    let p = graph.find_path(where_node, true, &path1)?;
-    let [cast, last_slice, mask_slice, unsqueeze1, sub, squeeze1, slice1, shape1] = p[..] else {
-        return None;
-    };
+    let [cast, last_slice, mask_slice, unsqueeze1, sub, squeeze1, slice1, shape1] =
+        graph.find_path_of(where_node, true, &path1)?;
     let shared = |a: usize, b: usize| if use_shared_node { a } else { b };
     let ones = [where_node, cast, last_slice, mask_slice, unsqueeze1, sub, slice1];
     if !ones.iter().all(|&n| edges_out(graph, n, 1))
@@ -542,8 +532,8 @@ pub(super) fn match_input_mask_subgraph_distil_bert(
         step(0, 0, "Reshape", &[1, 5, 13]),
         step(0, 0, "Equal", &[1, 7, 11, 13]),
     ];
-    let p = graph.find_path(qkv_matmul, true, &mask_path)?;
-    let [softmax, where_node, expand, reshape, equal] = p[..] else { return None };
+    let [softmax, where_node, expand, reshape, equal] =
+        graph.find_path_of(qkv_matmul, true, &mask_path)?;
     if ![softmax, where_node, expand, reshape, equal].iter().all(|&n| edges_out(graph, n, 1))
         || !graph.node(softmax).is_some_and(|n| is_attribute_with_expected_value(n, "axis", 3))
         || !is_initializer_with_expected_value(
@@ -594,8 +584,8 @@ pub(super) fn match_input_mask_subgraph_distil_bert(
         return None;
     }
     let root = input_at(graph, shape_1, 0);
+    // A node without outputs has no output 0 for the root to be.
     if root != input_at(graph, shape_2, 0)
-        || graph.node(layer_norm).is_none_or(|n| n.outputs.is_empty())
         || root != output0(graph, layer_norm)
         || input_count(graph, concat) != 4
     {
@@ -706,16 +696,14 @@ fn check_distil_bert_reshape_shape(
     reshape: usize,
     hidden_size: i64,
 ) -> Option<usize> {
-    let concat = graph.input_node(reshape, 1)?;
-    if graph.node(concat).is_none_or(|n| n.op_type != "Concat") || input_count(graph, concat) != 3 {
-        return None;
-    }
-    let p = graph.find_path(
+    let [concat, record] = graph.find_path_of(
         reshape,
         true,
         &[step(0, 1, "Concat", CONCAT), step(0, 0, "Unsqueeze", UNSQUEEZE)],
     )?;
-    let record = p[1];
+    if input_count(graph, concat) != 3 {
+        return None;
+    }
     let value = |i: usize| tensor_from_initializer(graph, weights, input_at(graph, concat, i));
     (value(1)? == [-1] && value(2)? == [hidden_size]).then_some(record)
 }
@@ -744,13 +732,13 @@ pub(super) struct PathVNodes {
 }
 
 /// The original's `CheckNodesInPathV`: the shapes of the reshapes of v and of the output and the permutations of path
-/// v. `num_heads` and `head_size` are those known so far: 0 when unknown, a `head_size` below 0 asks for a reshape
-/// of v whose last size is -1.
+/// v. `head_size` is 0 when unknown, and below 0 asks for a reshape of v whose last size is -1. The original also
+/// takes the number of heads known so far and compares it with the head size when both are above 0; every caller of
+/// it, as here, knows neither, so that check is left out.
 pub(super) fn check_nodes_in_path_v(
     graph: &Editor,
     weights: &[Weight<'_>],
     nodes: &PathVNodes,
-    num_heads: i64,
     head_size: i64,
     hidden_size: i64,
 ) -> Option<PathV> {
@@ -759,10 +747,6 @@ pub(super) fn check_nodes_in_path_v(
         || !swaps_middle_two(graph, transpose)
         || !swaps_middle_two(graph, v_transpose)
     {
-        return None;
-    }
-    // The original compares the head size with the product of the heads and the head size here.
-    if num_heads > 0 && head_size > 0 && head_size != num_heads * head_size {
         return None;
     }
     let v_shape = tensor_from_initializer(graph, weights, input_at(graph, v_reshape, 1))?;
@@ -846,11 +830,9 @@ pub(super) fn check_nodes_in_path_k(
     if !only_internal(graph, k_reshape) || !only_internal(graph, k_transpose) {
         return false;
     }
-    let Some(perm) = graph.node(k_transpose).and_then(|n| ints_attribute(n, "perm")) else {
-        return false;
-    };
     let expected: [i64; 4] = if transpose_optimized_pattern { [0, 2, 1, 3] } else { [0, 2, 3, 1] };
-    perm == expected && reshapes_to_heads(graph, weights, k_reshape, num_heads, head_size)
+    has_ints(graph, k_transpose, "perm", &expected)
+        && reshapes_to_heads(graph, weights, k_reshape, num_heads, head_size)
 }
 
 /// The original's `CastMaskToInt32`: a `Cast` of the mask to 32-bit integers; its output.
@@ -940,7 +922,7 @@ fn match_gpt_attention(
     }
     let path_v = PathVNodes { reshape, transpose, qkv_matmul, v_transpose, v_reshape };
     let PathV { num_heads, head_size, .. } =
-        check_nodes_in_path_v(graph, weights, &path_v, 0, -1, hidden_size)?;
+        check_nodes_in_path_v(graph, weights, &path_v, -1, hidden_size)?;
     if !edges_out(graph, v_split, 3) {
         return None;
     }

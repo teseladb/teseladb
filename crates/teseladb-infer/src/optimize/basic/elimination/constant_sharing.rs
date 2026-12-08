@@ -52,25 +52,21 @@ impl GraphTransformer for ConstantSharing {
         _: usize,
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
-        let candidates: Vec<u32> = graph
+        // The constant weights (no graph input may replace them) that are no graph output, with their tensors.
+        let candidates: Vec<(u32, &Weight<'_>)> = graph
             .initializers
             .iter()
             .map(|i| i.value)
-            .filter(|&v| {
-                let name = graph.value_name(v);
-                graph.constant_initializer(name, true).is_some()
-                    && !graph.is_graph_output(v)
-                    && !self.excluded.contains(name)
+            .filter(|&v| !graph.is_graph_output(v) && !self.excluded.contains(graph.value_name(v)))
+            .filter_map(|v| {
+                let tensor = graph.constant_initializer(graph.value_name(v), true)?;
+                Some((v, weights.get(tensor as usize)?))
             })
             .collect();
         // The shared weight of each type, rank, element count and bytes.
         let mut shared: BTreeMap<(i32, usize, usize, Vec<usize>, Vec<u8>), u32> = BTreeMap::new();
-        for value in candidates {
+        for (value, weight) in candidates {
             let Some(elements) = allowed_to_share(graph, value) else { continue };
-            let Some(tensor) = graph.constant_initializer(graph.value_name(value), true) else {
-                continue;
-            };
-            let Some(weight) = weights.get(tensor as usize) else { continue };
             if !matches!(
                 weight.dtype,
                 DataType::F32 | DataType::F64 | DataType::I32 | DataType::I64
@@ -101,8 +97,9 @@ impl GraphTransformer for ConstantSharing {
                 }
                 Some(&target) => {
                     for c in consumers {
-                        let Some(node) = graph.node_mut(c) else { continue };
-                        for input in &mut node.inputs {
+                        // A consumer is a node of the graph.
+                        let inputs = graph.node_mut(c).map(|n| &mut n.inputs);
+                        for input in inputs.into_iter().flatten() {
                             if *input == Some(value) {
                                 *input = Some(target);
                             }

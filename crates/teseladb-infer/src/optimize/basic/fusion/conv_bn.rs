@@ -5,9 +5,9 @@
 //! by `s` and the bias becomes `(bias - mean) * s + B`, or `B - mean * s` when the Conv has none. A normalization that
 //! writes one of its optional outputs is not fused.
 
-use super::conv_add::{constant_input, conv_then, set_weight_input};
+use super::conv_add::{constant_input, conv_bias, conv_then, set_weight_input};
 use super::float_weight::FloatWeight;
-use crate::model::{AttrValue, Weight};
+use crate::model::{AttrValue, Node, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::Editor;
 use crate::optimize::rule::{RewriteRule, RuleEffect};
@@ -43,6 +43,42 @@ pub(super) fn epsilon(graph: &Editor, bn: usize) -> Option<f32> {
     }
 }
 
+/// What the fusion reads of a Conv and the normalization after it.
+struct ConvAndBn<'w, 'd> {
+    /// The normalization.
+    bn: usize,
+    /// Its epsilon.
+    eps: f32,
+    /// Its scale, B, mean and var.
+    bn_weights: [FloatWeight; 4],
+    /// The name of its B.
+    b_name: String,
+    /// The Conv's weight.
+    w: &'w Weight<'d>,
+}
+
+/// The normalization after Conv `node` and the Conv's weight; `None` when the epsilon is not a float or the weights
+/// do not fit [`bn_weights`].
+fn bn_after<'w, 'd>(
+    graph: &Editor,
+    weights: &'w [Weight<'d>],
+    node: usize,
+) -> Option<ConvAndBn<'w, 'd>> {
+    let bn = graph.output_edges(node).first()?.dst;
+    Some(ConvAndBn {
+        bn,
+        eps: epsilon(graph, bn)?,
+        bn_weights: bn_weights(graph, weights, bn)?,
+        b_name: constant_input(graph, weights, bn, 2)?.name.clone(),
+        w: constant_input(graph, weights, node, 1)?,
+    })
+}
+
+/// The normalization `bn` keeps its first output alone, the only one it writes.
+pub(super) fn truncate_outputs(graph: &mut Editor, bn: usize) {
+    graph.node_mut(bn).into_iter().for_each(|n| n.outputs.truncate(1));
+}
+
 impl RewriteRule for ConvBNFusion {
     fn name(&self) -> &str {
         "ConvBNFusion"
@@ -52,7 +88,7 @@ impl RewriteRule for ConvBNFusion {
         &["Conv"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, _: &Node) -> bool {
         let Some(bn) = conv_then(graph, node, "BatchNormalization", &BN_VERSIONS, &[1, 2, 3, 4])
         else {
             return false;
@@ -66,42 +102,33 @@ impl RewriteRule for ConvBNFusion {
         weights: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        let Some(bn) = graph.output_edges(node).first().map(|e| e.dst) else {
+        let Some(ConvAndBn {
+            bn,
+            eps,
+            bn_weights: [mut scale, mut bn_b, mut mean, mut var],
+            b_name,
+            w,
+        }) = bn_after(graph, weights, node)
+        else {
             return Ok(RuleEffect::None);
         };
-        let Some(eps) = epsilon(graph, bn) else { return Ok(RuleEffect::None) };
-        let Some([mut scale, mut bn_b, mut mean, mut var]) = bn_weights(graph, weights, bn) else {
-            return Ok(RuleEffect::None);
-        };
-        let Some(w) = constant_input(graph, weights, node, 1) else { return Ok(RuleEffect::None) };
         let Some(mut conv_w) = FloatWeight::of(w) else { return Ok(RuleEffect::None) };
         if conv_w.dtype != scale.dtype || conv_w.dims.len() <= 2 || conv_w.dims[0] != scale.dims[0]
         {
             return Ok(RuleEffect::None);
         }
         let w_base = format!("ConvBnFusion_W_{}", w.name);
-        let b_name =
-            constant_input(graph, weights, bn, 2).map(|b| b.name.clone()).unwrap_or_default();
         let b_base = format!("ConvBnFusion_BN_B_{b_name}");
-        let has_bias = graph.node(node).is_some_and(|n| n.inputs.len() == 3);
-        let mut conv_b = None;
-        if has_bias {
-            let bias = constant_input(graph, weights, node, 2).and_then(FloatWeight::of);
-            match bias {
-                Some(b) if b.dims.len() == 1 && b.dims == bn_b.dims && b.dtype == bn_b.dtype => {
-                    conv_b = Some(b);
-                }
-                _ => return Ok(RuleEffect::None),
-            }
-        }
+        let Ok(conv_b) = conv_bias(graph, weights, node, bn_b.dtype, bn_b.dims[0]) else {
+            return Ok(RuleEffect::None);
+        };
         var.add_scalar(f64::from(eps));
         var.sqrt();
         scale.div(&var);
-        if !conv_w.scale_by_axis(&scale, 1) {
-            return Ok(RuleEffect::None);
-        }
+        // The scalers fit the filters: of their type, one per output channel.
+        let _fits = conv_w.scale_by_axis(&scale, 1);
         let bias = match conv_b {
-            Some(mut b) => {
+            Some((mut b, _)) => {
                 b.sub(&mean);
                 b.mul(&scale);
                 b.add(&bn_b);
@@ -115,9 +142,7 @@ impl RewriteRule for ConvBNFusion {
         };
         set_weight_input(graph, weights, node, 1, &w_base, &conv_w);
         set_weight_input(graph, weights, node, 2, &b_base, &bias);
-        if let Some(n) = graph.node_mut(bn) {
-            n.outputs.truncate(1);
-        }
+        truncate_outputs(graph, bn);
         graph.finalize_node_fusion(node, bn);
         Ok(RuleEffect::ModifiedRestOfGraph)
     }

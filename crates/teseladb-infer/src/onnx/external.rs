@@ -162,7 +162,6 @@ impl<'a> ExternalInfo<'a> {
             location: self.location.to_string(),
             refusal,
         })?;
-        let file_len = file.len() as u64;
         let out_of_bounds = || OnnxError::ExternalOutOfBounds {
             tensor: tensor.to_string(),
             location: self.location.to_string(),
@@ -170,17 +169,19 @@ impl<'a> ExternalInfo<'a> {
             length: self.length.unwrap_or(0),
             file_len: file.len(),
         };
-        if self.offset > file_len {
-            return Err(out_of_bounds());
-        }
-        let length = self.length.unwrap_or(file_len - self.offset);
-        let end =
-            self.offset.checked_add(length).filter(|&e| e <= file_len).ok_or_else(out_of_bounds)?;
-        // Both ends are within the file, so they fit in a usize.
-        let (start, end) = (
-            usize::try_from(self.offset).map_err(|_| out_of_bounds())?,
-            usize::try_from(end).map_err(|_| out_of_bounds())?,
-        );
+        // Both ends within the file, counted in the file's own sizes: a number that does not fit is past its end.
+        let start = usize::try_from(self.offset)
+            .ok()
+            .filter(|&s| s <= file.len())
+            .ok_or_else(out_of_bounds)?;
+        let end = match self.length {
+            Some(length) => usize::try_from(length)
+                .ok()
+                .and_then(|l| start.checked_add(l))
+                .filter(|&e| e <= file.len())
+                .ok_or_else(out_of_bounds)?,
+            None => file.len(),
+        };
         Ok(&file[start..end])
     }
 }

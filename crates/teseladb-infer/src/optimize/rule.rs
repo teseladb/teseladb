@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use super::OptimizeError;
 use super::graph_edit::Editor;
-use crate::model::{AttrValue, Graph, Weight};
+use crate::model::{AttrValue, Graph, Node, Weight};
 use crate::shape::add_default_attributes;
 
 /// What a rule did to the graph.
@@ -41,8 +41,14 @@ pub trait RewriteRule {
     /// The operators the rule runs on; none for every operator.
     fn target_op_types(&self) -> &[&str];
 
-    /// Whether the rule applies to node `node`.
-    fn satisfy_condition(&self, graph: &Editor, weights: &[Weight<'_>], node: usize) -> bool;
+    /// Whether the rule applies to node `node`, which is `n`.
+    fn satisfy_condition(
+        &self,
+        graph: &Editor,
+        weights: &[Weight<'_>],
+        node: usize,
+        n: &Node,
+    ) -> bool;
 
     /// The rewrite of node `node`.
     ///
@@ -56,7 +62,8 @@ pub trait RewriteRule {
         node: usize,
     ) -> Result<RuleEffect, OptimizeError>;
 
-    /// The body when the condition holds, as the original's `CheckConditionAndApply`.
+    /// The body when the condition holds, as the original's `CheckConditionAndApply`; nothing on a node an earlier
+    /// rule removed.
     ///
     /// # Errors
     ///
@@ -67,7 +74,8 @@ pub trait RewriteRule {
         weights: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        if self.satisfy_condition(graph, weights, node) {
+        let Some(n) = graph.node(node) else { return Ok(RuleEffect::None) };
+        if self.satisfy_condition(graph, weights, node, n) {
             self.apply(graph, weights, node)
         } else {
             Ok(RuleEffect::None)

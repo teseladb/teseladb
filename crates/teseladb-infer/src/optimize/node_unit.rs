@@ -107,17 +107,6 @@ pub fn is_qdq_pair_supported(
         && weight_f64s(q_scale).first() == weight_f64s(dq_scale).first()
 }
 
-/// Whether the DQ node `dq` followed by the Q node `q` converts between two types of zero point with the same type of
-/// scale, as the original's `IsDQQConversion`.
-#[must_use]
-pub fn is_dq_q_conversion(graph: &Editor, weights: &[Weight<'_>], dq: usize, q: usize) -> bool {
-    let (Some(q), Some(dq)) = (graph.node(q), graph.node(dq)) else { return false };
-    let Some([q_scale, q_zp, dq_scale, dq_zp]) = qdq_constants(graph, weights, q, dq) else {
-        return false;
-    };
-    dq_zp.dtype != q_zp.dtype && dq_scale.dtype == q_scale.dtype
-}
-
 /// Whether a Q or DQ node has a constant scalar scale and, if it has a zero point, a constant scalar one; and whether
 /// it has one.
 #[must_use]
@@ -280,18 +269,17 @@ fn group_io(graph: &Editor, node: usize, io_nodes: &[usize], is_input: bool) -> 
     let defs = if is_input { &target.inputs } else { &target.outputs };
     let mut io: Vec<NodeUnitIoDef> = defs.iter().map(|&v| plain(v)).collect();
     let edges = if is_input { graph.input_edges(node) } else { graph.output_edges(node) };
-    for e in edges {
+    // An edge joins two nodes of the graph, at an input or output the node has.
+    let ends = edges.into_iter().filter_map(|e| {
         let other = if is_input { e.src } else { e.dst };
-        if !io_nodes.contains(&other) {
-            continue;
-        }
-        let Some(q) = graph.node(other) else { continue };
         let slot = if is_input { e.dst_input } else { e.src_output };
+        io_nodes.contains(&other).then_some(())?;
+        Some((slot, graph.node(other)?))
+    });
+    for (slot, q) in ends {
         let value = if is_input { q.inputs.first() } else { q.outputs.first() }.copied().flatten();
-        let zero_point = if q.inputs.len() == TOTAL_COUNT { q.inputs[ZERO_POINT_ID] } else { None };
-        if let Some(def) = io.get_mut(slot) {
-            *def = quantized(value, q.inputs.get(SCALE_ID).copied().flatten(), zero_point, axis(q));
-        }
+        let zero_point = q.inputs.get(ZERO_POINT_ID).copied().flatten();
+        io[slot] = quantized(value, q.inputs.get(SCALE_ID).copied().flatten(), zero_point, axis(q));
     }
     io
 }
@@ -440,18 +428,6 @@ impl NodeUnit {
     #[must_use]
     pub fn target(&self) -> usize {
         self.target
-    }
-
-    /// The DQ nodes.
-    #[must_use]
-    pub fn dq_nodes(&self) -> &[usize] {
-        &self.dq_nodes
-    }
-
-    /// The Q nodes.
-    #[must_use]
-    pub fn q_nodes(&self) -> &[usize] {
-        &self.q_nodes
     }
 
     /// The redundant Clip, if there is one.

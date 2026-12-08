@@ -115,22 +115,10 @@ impl NodesToOptimize {
         self.variadic_input
     }
 
-    /// Whether the last output is variadic.
-    #[must_use]
-    pub fn has_variadic_output(&self) -> bool {
-        self.variadic_output
-    }
-
     /// How many nodes feed the variadic input.
     #[must_use]
     pub fn num_variadic_inputs(&self) -> usize {
         self.num_variadic_inputs
-    }
-
-    /// How many nodes read the variadic output.
-    #[must_use]
-    pub fn num_variadic_outputs(&self) -> usize {
-        self.num_variadic_outputs
     }
 
     fn num_input_entries(&self) -> usize {
@@ -139,12 +127,6 @@ impl NodesToOptimize {
 
     fn get(&self, index: usize) -> Option<usize> {
         self.nodes.get(index).copied().flatten()
-    }
-
-    /// The node that feeds input `index`.
-    #[must_use]
-    pub fn input(&self, index: usize) -> Option<usize> {
-        self.get(index)
     }
 
     /// The target.
@@ -414,20 +396,6 @@ pub trait Action {
     ) -> Result<(), OptimizeError>;
 }
 
-/// Several actions, one after the other.
-pub struct MultiAction(pub Vec<Box<dyn Action>>);
-
-impl Action for MultiAction {
-    fn run(
-        &self,
-        graph: &mut Editor,
-        weights: &mut Vec<Weight<'_>>,
-        selected: &NodesToOptimize,
-    ) -> Result<(), OptimizeError> {
-        self.0.iter().try_for_each(|a| a.run(graph, weights, selected))
-    }
-}
-
 /// Removes the nodes of the group that only nodes of the group read; the target too, unless `preserve_target`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RemoveNodes {
@@ -529,31 +497,18 @@ pub trait ReplaceWithNew {
     }
 }
 
-/// A replacement of a fixed operator, attributes and moves.
+/// A replacement of a fixed operator and moves, with the attributes of the target alone.
 pub struct ReplaceWithNewFixed {
     domain: String,
     op_type: String,
     moves: Vec<NodeAndMoveInfo>,
-    extra: Vec<Attribute>,
 }
 
 impl ReplaceWithNewFixed {
     /// The replacement by `op_type` of `domain`, with `moves`.
     #[must_use]
     pub fn new(domain: &str, op_type: &str, moves: Vec<NodeAndMoveInfo>) -> ReplaceWithNewFixed {
-        ReplaceWithNewFixed {
-            domain: domain.to_string(),
-            op_type: op_type.to_string(),
-            moves,
-            extra: Vec::new(),
-        }
-    }
-
-    /// The same with attributes besides those of the target.
-    #[must_use]
-    pub fn with_attributes(mut self, extra: Vec<Attribute>) -> ReplaceWithNewFixed {
-        self.extra = extra;
-        self
+        ReplaceWithNewFixed { domain: domain.to_string(), op_type: op_type.to_string(), moves }
     }
 }
 
@@ -565,7 +520,7 @@ impl ReplaceWithNew for ReplaceWithNewFixed {
         self.domain.clone()
     }
     fn extra_attributes(&self, _: &Editor, _: &NodesToOptimize) -> Vec<Attribute> {
-        self.extra.clone()
+        Vec::new()
     }
     fn value_moves(&self, _: &Editor, _: &NodesToOptimize) -> Vec<NodeAndMoveInfo> {
         self.moves.clone()
@@ -641,7 +596,7 @@ pub struct Entry {
     /// Operator, domain and versions.
     pub ops_and_versions: Vec<(String, String, Vec<i64>)>,
     /// The selector.
-    pub selector: Option<Box<dyn NodeSelector>>,
+    pub selector: Box<dyn NodeSelector>,
     /// The action.
     pub action: Box<dyn Action>,
 }
@@ -669,17 +624,7 @@ impl SelectorActionRegistry {
                     ((*op).to_string(), normalize_domain(domain).to_string(), versions.to_vec())
                 })
                 .collect(),
-            selector: Some(selector),
-            action,
-        });
-    }
-
-    /// Adds an action with no selector.
-    pub fn register_action(&mut self, name: &str, action: Box<dyn Action>) {
-        self.entries.push(Entry {
-            name: name.to_string(),
-            ops_and_versions: Vec::new(),
-            selector: None,
+            selector,
             action,
         });
     }
@@ -724,7 +669,6 @@ impl SelectorActionTransformer {
         let version = since_version(node);
         let domain = normalize_domain(&node.domain);
         for entry in self.registry.look_up_by_op_type_and_domain(&node.op_type, domain) {
-            let Some(selector) = &entry.selector else { continue };
             let versions = entry
                 .ops_and_versions
                 .iter()
@@ -734,7 +678,7 @@ impl SelectorActionTransformer {
             if !versions.is_empty() && !version.is_some_and(|v| versions.contains(&v)) {
                 continue;
             }
-            let Some(selection) = selector.select(graph, weights, index) else { continue };
+            let Some(selection) = entry.selector.select(graph, weights, index) else { continue };
             entry.action.run(graph, weights, &selection)?;
             return Ok(true);
         }
@@ -754,10 +698,8 @@ impl GraphTransformer for SelectorActionTransformer {
         level: usize,
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
+        // A node an earlier action removed is skipped by both steps.
         for index in graph.topological_order() {
-            if graph.node(index).is_none() {
-                continue;
-            }
             modified |= recurse(self, graph, weights, index, level)?;
             modified |= self.match_and_process(graph, weights, index)?;
         }

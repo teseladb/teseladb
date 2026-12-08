@@ -32,9 +32,7 @@ use super::utils::{
 };
 use crate::model::{AttrValue, Attribute, Node, Weight};
 use crate::optimize::OptimizeError;
-use crate::optimize::graph_edit::{
-    Editor, is_supported_optype_version_and_domain, weight_f64s, weight_i64s,
-};
+use crate::optimize::graph_edit::{Editor, weight_f64s, weight_i64s};
 use crate::optimize::rule::{GraphTransformer, recurse};
 use crate::tensor::{DataType, Dim};
 
@@ -52,9 +50,7 @@ const REDUCE_MEAN_VERSIONS: [i64; 4] = [1, 11, 13, 18];
 const POW_VERSIONS: [i64; 4] = [7, 12, 13, 15];
 
 fn is_op(graph: &Editor, node: usize, op: &str, versions: &[i64]) -> bool {
-    graph
-        .node(node)
-        .is_some_and(|n| is_supported_optype_version_and_domain(n, op, versions, DOMAIN))
+    graph.op_node(node, op, versions, DOMAIN).is_some()
 }
 
 /// Whether the first `first_n` inputs of a node (all of them for `None`) are of the supported types.
@@ -86,8 +82,7 @@ fn check_axes_on_reduce_mean(axes: &mut Vec<i64>, rank: Option<i64>) -> bool {
 }
 
 /// The axes of a `ReduceMean`: its attribute, or its constant second input.
-fn reduce_mean_axes(graph: &Editor, weights: &[Weight<'_>], node: usize) -> Vec<i64> {
-    let Some(n) = graph.node(node) else { return Vec::new() };
+fn reduce_mean_axes(graph: &Editor, weights: &[Weight<'_>], n: &Node) -> Vec<i64> {
     if let Some(a) = n.attribute("axes") {
         return match &a.value {
             AttrValue::Ints(v) => v.clone(),
@@ -212,8 +207,8 @@ fn match_layer_norm(
     reduce_mean: usize,
 ) -> Option<LayerNormMatch> {
     let edges = output_edges_count(graph, reduce_mean);
-    if !is_op(graph, reduce_mean, "ReduceMean", &REDUCE_MEAN_VERSIONS)
-        || (edges != 1 && edges != 2)
+    let mean_node = graph.op_node(reduce_mean, "ReduceMean", &REDUCE_MEAN_VERSIONS, DOMAIN)?;
+    if (edges != 1 && edges != 2)
         || graph.node_produces_graph_output(reduce_mean)
         || !is_supported_data_type(graph, reduce_mean, Some(1))
     {
@@ -261,10 +256,8 @@ fn match_layer_norm(
     }
     let mut div = first_child_by_type(graph, cast1.unwrap_or(sub), "Div");
     if let Some(dup) = sub_dup {
-        if !is_op(graph, dup, "Sub", &BINARY_VERSIONS)
-            || !graph.check_output_edges(sub, 1)
-            || !is_supported_data_type(graph, dup, None)
-        {
+        // The duplicate reads the input and the mean as the first Sub, whose types and single reader are checked.
+        if !is_op(graph, dup, "Sub", &BINARY_VERSIONS) {
             return None;
         }
         nodes.push(dup);
@@ -297,8 +290,8 @@ fn match_layer_norm(
     }
     nodes.push(add2);
     let reduce_mean2 = first_parent_by_type(graph, add2, "ReduceMean")?;
-    if !is_op(graph, reduce_mean2, "ReduceMean", &REDUCE_MEAN_VERSIONS)
-        || !graph.check_output_edges(reduce_mean2, 1)
+    let mean2_node = graph.op_node(reduce_mean2, "ReduceMean", &REDUCE_MEAN_VERSIONS, DOMAIN)?;
+    if !graph.check_output_edges(reduce_mean2, 1)
         || !is_supported_data_type(graph, reduce_mean2, Some(1))
     {
         return None;
@@ -350,8 +343,8 @@ fn match_layer_norm(
         return None;
     }
     nodes.push(last_add);
-    let mut axes = reduce_mean_axes(graph, weights, reduce_mean);
-    let mut axes2 = reduce_mean_axes(graph, weights, reduce_mean2);
+    let mut axes = reduce_mean_axes(graph, weights, mean_node);
+    let mut axes2 = reduce_mean_axes(graph, weights, mean2_node);
     if axes.is_empty() || axes2.is_empty() {
         return None;
     }
@@ -475,9 +468,6 @@ fn remove_dead_bottom_up(graph: &mut Editor, node: usize) {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SimplifiedLayerNormFusion;
 
-/// Whether the device of the nodes takes input and scale of different types: never on the CPU.
-const SKIP_DEVICE_CHECK: bool = false;
-
 /// A match of the root mean square normalization.
 struct SimplifiedMatch {
     nodes: Vec<usize>,
@@ -487,12 +477,7 @@ struct SimplifiedMatch {
     mul: usize,
 }
 
-fn match_simplified(
-    graph: &Editor,
-    weights: &[Weight<'_>],
-    pow: usize,
-    skip_device_check: bool,
-) -> Option<SimplifiedMatch> {
+fn match_simplified(graph: &Editor, weights: &[Weight<'_>], pow: usize) -> Option<SimplifiedMatch> {
     if !is_op(graph, pow, "Pow", &POW_VERSIONS)
         || !graph.check_output_edges(pow, 1)
         || !is_supported_data_type(graph, pow, Some(1))
@@ -502,8 +487,8 @@ fn match_simplified(
     }
     let mut nodes = vec![pow];
     let reduce_mean = first_child_by_type(graph, pow, "ReduceMean")?;
-    if !is_op(graph, reduce_mean, "ReduceMean", &REDUCE_MEAN_VERSIONS)
-        || !graph.check_output_edges(reduce_mean, 1)
+    let mean_node = graph.op_node(reduce_mean, "ReduceMean", &REDUCE_MEAN_VERSIONS, DOMAIN)?;
+    if !graph.check_output_edges(reduce_mean, 1)
         || !is_supported_data_type(graph, reduce_mean, Some(1))
     {
         return None;
@@ -518,11 +503,11 @@ fn match_simplified(
     }
     nodes.push(add);
     let mean = output0(graph, reduce_mean);
-    let add_inputs = &graph.node(add)?.inputs;
-    let epsilon_input = match add_inputs.as_slice() {
-        [a, b, ..] if *a == mean => *b,
-        [a, b, ..] if *b == mean => *a,
-        _ => return None,
+    // The Add reads the mean: the epsilon is its other input.
+    let epsilon_input = if input_at(graph, add, 0) == mean {
+        input_at(graph, add, 1)
+    } else {
+        input_at(graph, add, 0)
     };
     let sqrt = first_child_by_type(graph, add, "Sqrt")?;
     if !is_op(graph, sqrt, "Sqrt", &[6, 13])
@@ -544,31 +529,14 @@ fn match_simplified(
     if x.is_none() || input_at(graph, div, 0) != x {
         return None;
     }
-    // The CPU has the normalization of input and scale of single precision alone: a Cast before or after the
-    // subgraph fuses only when the device check is skipped.
-    let mut leading_cast = None;
-    if skip_device_check
-        && let Some(c) = graph.input_node(pow, 0)
-        && is_op(graph, c, "Cast", &CAST_VERSIONS)
-        && graph.check_output_edges(c, 2)
-    {
-        nodes.insert(0, c);
-        leading_cast = Some(c);
-    }
-    let mut next = first_output_node(graph, div)?;
-    if is_op(graph, next, "Cast", &CAST_VERSIONS) && graph.check_output_edges(next, 1) {
-        if !skip_device_check {
-            return None;
-        }
-        nodes.push(next);
-        next = first_output_node(graph, next)?;
-    }
-    let mul = next;
+    // The CPU has the normalization of input and scale of the same type alone: a Cast before the subgraph stays
+    // outside it, and one between the Div and the Mul stops the match.
+    let mul = first_output_node(graph, div)?;
     if !is_op(graph, mul, "Mul", &BINARY_VERSIONS) || !is_supported_data_type(graph, mul, None) {
         return None;
     }
     nodes.push(mul);
-    let mut axes = reduce_mean_axes(graph, weights, reduce_mean);
+    let mut axes = reduce_mean_axes(graph, weights, mean_node);
     if axes.is_empty()
         || !check_axes_on_reduce_mean(&mut axes, rank_of(graph, input_at(graph, reduce_mean, 0)))
     {
@@ -579,12 +547,8 @@ fn match_simplified(
     }
     // The scale has one dimension.
     let scale = input_of_rank(graph, mul, 1)?;
-    let x_input = match leading_cast {
-        Some(c) => input_at(graph, c, 0),
-        None => x,
-    };
     let epsilon = epsilon_of(graph, weights, epsilon_input);
-    Some(SimplifiedMatch { nodes, inputs: vec![x_input, scale], epsilon, axis: axes[0], mul })
+    Some(SimplifiedMatch { nodes, inputs: vec![x, scale], epsilon, axis: axes[0], mul })
 }
 
 impl GraphTransformer for SimplifiedLayerNormFusion {
@@ -604,7 +568,7 @@ impl GraphTransformer for SimplifiedLayerNormFusion {
                 continue;
             }
             modified |= recurse(self, graph, weights, index, level)?;
-            let Some(m) = match_simplified(graph, weights, index, SKIP_DEVICE_CHECK)
+            let Some(m) = match_simplified(graph, weights, index)
                 .filter(|m| graph.can_finalize_fusion(&m.nodes))
             else {
                 continue;

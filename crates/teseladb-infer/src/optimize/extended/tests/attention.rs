@@ -9,7 +9,9 @@
 use super::*;
 use crate::optimize::extended::AttentionFusion;
 
+mod edits;
 mod graphs;
+mod packed_edits;
 
 fn run_attention_fusion(g: &mut Graph, w: &mut Vec<Weight<'static>>) {
     run_levels(g, w, &[&[&AttentionFusion]]);
@@ -200,6 +202,70 @@ fn attention_fusion_gpt_with_past_no_mask_test() {
     check_gpt_attention(graphs::gpt2_past_one_layer(), None);
 }
 
+/// The node that writes a value.
+fn writer(g: &Graph, value: Option<u32>) -> usize {
+    g.nodes.iter().position(|n| n.outputs.contains(&value)).expect("a writer")
+}
+
+/// The nodes that read the first output of node `n`.
+fn readers(g: &Graph, n: usize) -> Vec<usize> {
+    let out = g.nodes[n].outputs[0];
+    (0..g.nodes.len()).filter(|&r| g.nodes[r].inputs.contains(&out)).collect()
+}
+
+/// The GPT attention with past as the transpose optimizer leaves it, as the original's `FuseGptAttention` reads it:
+/// the transposes of the past and present k go, the reshaped k is transposed with `(0, 2, 1, 3)` and q·k reads a
+/// `Transpose` `(0, 1, 3, 2)` of the concatenation.
+fn transpose_optimized_gpt_past() -> (Graph, Vec<Weight<'static>>) {
+    let (mut g, w) = graphs::gpt2_past_one_layer();
+    let div = g.nodes.iter().position(|n| n.op_type == "Div").expect("the Div of q·k");
+    let qk = writer(&g, g.nodes[div].inputs[0]);
+    let k_concat = writer(&g, g.nodes[qk].inputs[1]);
+    let past_transpose = writer(&g, g.nodes[k_concat].inputs[0]);
+    let k_transpose = writer(&g, g.nodes[k_concat].inputs[1]);
+    let present_transpose = readers(&g, k_concat)
+        .into_iter()
+        .find(|&r| g.nodes[r].op_type == "Transpose")
+        .expect("the Transpose of the present k");
+    let unsqueeze = readers(&g, present_transpose)[0];
+    g.nodes[k_concat].inputs[0] = g.nodes[past_transpose].inputs[0];
+    g.nodes[unsqueeze].inputs[0] = g.nodes[k_concat].outputs[0];
+    let perm = |v: Vec<i64>| {
+        vec![crate::model::Attribute { name: "perm".to_string(), value: AttrValue::Ints(v) }]
+    };
+    g.nodes[k_transpose].attributes = perm(vec![0, 2, 1, 3]);
+    let swapped = u32::try_from(g.values.len()).expect("a value id");
+    g.values.push(crate::model::Value { name: "k_swapped".to_string(), ty: None });
+    let mut transpose = g.nodes[past_transpose].clone();
+    transpose.name = "k_swap".to_string();
+    transpose.inputs = vec![g.nodes[k_concat].outputs[0]];
+    transpose.outputs = vec![Some(swapped)];
+    transpose.attributes = perm(vec![0, 1, 3, 2]);
+    g.nodes[qk].inputs[1] = Some(swapped);
+    let (low, high) =
+        (past_transpose.min(present_transpose), past_transpose.max(present_transpose));
+    g.nodes.remove(high);
+    g.nodes.remove(low);
+    g.nodes.push(transpose);
+    (crate::optimize::graph_edit::Editor::new(g).into_graph(), w)
+}
+
+#[test]
+fn attention_fusion_gpt_with_past_transpose_optimized_test() {
+    let (g0, w0) = transpose_optimized_gpt_past();
+    let (mut g, mut w) = (g0.clone(), w0.clone());
+    run_attention_fusion(&mut g, &mut w);
+    assert_eq!(count(&g, &contrib("Attention")), 1);
+    assert_eq!(count(&g, "Transpose"), 0);
+    // A swap of the concatenation by other axes is not the moved transpose.
+    let mut g1 = g0;
+    let swap = g1.nodes.iter().position(|n| n.name == "k_swap").expect("the swap");
+    g1.nodes[swap].attributes[0].value = AttrValue::Ints(vec![0, 2, 1, 3]);
+    let mut w1 = w0;
+    run_attention_fusion(&mut g1, &mut w1);
+    assert_eq!(count(&g1, &contrib("Attention")), 0);
+}
+
 #[test]
 fn attention_fusion_gpt_test() {
     check_gpt_attention(graphs::gpt2_one_layer(), None);
@@ -223,6 +289,8 @@ enum Projection {
     MatMulAdd,
     /// A `Gemm` between two `Reshape` nodes.
     GemmWithReshapes,
+    /// A `Gemm` that reads the `Reshape` of the attention to two dimensions, and a `Reshape` after it.
+    Gemm,
 }
 
 /// The sizes of the original's built packed attention.
@@ -292,6 +360,8 @@ fn build_packed_attention(
     b.f32_weight("scale", &[], &[scale]);
     if runtime_projection_shape {
         b.input("reshape2_shape", ty(DataType::I64, &[3]));
+    } else if projection == Projection::Gemm {
+        ints(&mut b, "reshape2_shape", &[64, hi]);
     } else {
         ints(&mut b, "reshape2_shape", &[1, 64, hi]);
     }
@@ -320,7 +390,9 @@ fn build_packed_attention(
     typed_f32(&mut b, "v_squeeze_out", &[1, n, t, s]);
     typed_f32(&mut b, "attn_out", &[1, n, t, s]);
     typed_f32(&mut b, "transpose3_out", &[1, t, n, s]);
-    if !runtime_projection_shape {
+    if projection == Projection::Gemm {
+        typed_f32(&mut b, "reshape2_out", &[t, h]);
+    } else if !runtime_projection_shape {
         typed_f32(&mut b, "reshape2_out", &[1, t, h]);
     }
     typed_f32(&mut b, "proj_gemm_input_out", &[t, h]);
@@ -386,6 +458,21 @@ fn build_packed_attention(
             if non_default_gemm_attributes {
                 b.attribute(g, "transB", AttrValue::Int(1));
             }
+            let ro = b.node(
+                "proj_gemm_output",
+                "Reshape",
+                &["proj_gemm_out", "proj_gemm_output_shape"],
+                &["proj_linear_out"],
+            );
+            allowzero(&mut b, ro);
+        }
+        Projection::Gemm => {
+            b.node(
+                "proj_gemm",
+                "Gemm",
+                &["reshape2_out", "proj_weight", "proj_bias"],
+                &["proj_gemm_out"],
+            );
             let ro = b.node(
                 "proj_gemm_output",
                 "Reshape",
@@ -480,6 +567,11 @@ fn attention_fusion_mobile_clip_mha_current_opset_test() {
 #[test]
 fn attention_fusion_mobile_clip_mha_projection_gemm_test() {
     check_packed_attention(Projection::GemmWithReshapes, 14);
+}
+
+#[test]
+fn attention_fusion_mobile_clip_mha_projection_plain_gemm_test() {
+    check_packed_attention(Projection::Gemm, 14);
 }
 
 /// The counts of the original's checks of a graph left unfused: operator, count.
@@ -587,6 +679,40 @@ fn attention_fusion_mobile_clip_mha_projection_gemm_non_default_attributes_test(
     );
     let gemm = g.nodes.iter().find(|n| n.op_type == "Gemm").expect("a Gemm");
     assert_eq!(gemm.attribute("transB").and_then(crate::model::Attribute::as_int), Some(1));
+}
+
+/// A weight of a `MatMul` of the BERT attention changed to `f64`, or cut to half its bytes: the q, k and v weights
+/// cannot be merged, so the attention stays; the output projection's does not take part.
+#[test]
+fn attention_fusion_refuses_projection_weights_it_cannot_merge() {
+    type Change = fn(&mut Weight<'static>);
+    let to_f64: Change = |weight| weight.dtype = DataType::F64;
+    let halve: Change = |weight| {
+        let half = weight.data.len() / 2;
+        weight.data = weight.data[..half].to_vec().into();
+    };
+    for change in [to_f64, halve] {
+        let tensors = {
+            let (g, _) = load_graph(graph_file!("fusion/attention_int32_mask"));
+            let weight_of = |n: &crate::model::Node| {
+                let v = n.inputs.get(1).copied().flatten()?;
+                g.initializers.iter().find(|i| i.value == v).map(|i| i.tensor as usize)
+            };
+            g.nodes
+                .iter()
+                .filter(|n| n.op_type == "MatMul")
+                .filter_map(weight_of)
+                .collect::<Vec<_>>()
+        };
+        let mut refused = 0;
+        for &tensor in &tensors {
+            let (mut g, mut w) = load_graph(graph_file!("fusion/attention_int32_mask"));
+            change(&mut w[tensor]);
+            run_attention_fusion(&mut g, &mut w);
+            refused += usize::from(count(&g, &contrib("Attention")) == 0);
+        }
+        assert_eq!(refused, 3, "{tensors:?}");
+    }
 }
 
 #[test]

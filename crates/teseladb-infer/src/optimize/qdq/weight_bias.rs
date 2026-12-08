@@ -39,21 +39,24 @@ fn quantization_parameter(data: &[f32]) -> (f32, i8) {
 
 /// Whether the only reader of the output of a node is a Q node, through Relu or Clip nodes with one reader each, as the
 /// original's `IsNoBranchPathToQuantizeLinear`.
-fn is_no_branch_path_to_quantize_linear(graph: &Editor, node: usize) -> bool {
-    let mut current = node;
+fn is_no_branch_path_to_quantize_linear(graph: &Editor, node: &Node) -> bool {
+    let mut n = node;
     loop {
-        let Some(n) = graph.node(current) else { return false };
-        let [Some(output)] = n.outputs[..] else { return false };
-        let consumers = graph.consumers(output);
-        let [consumer] = consumers[..] else { return false };
-        let Some(c) = graph.node(consumer) else { return false };
+        // Conv, ConvTranspose, Gemm, Relu and Clip have one output.
+        let output = n.outputs.first().copied().flatten();
+        let consumers: Vec<&Node> = output
+            .map_or_else(Vec::new, |o| graph.consumers(o))
+            .into_iter()
+            .filter_map(|c| graph.node(c))
+            .collect();
+        let [c] = consumers[..] else { return false };
         if c.op_type == Q_OP_NAME {
             return true;
         }
         if c.op_type != "Relu" && c.op_type != "Clip" {
             return false;
         }
-        current = consumer;
+        n = c;
     }
 }
 
@@ -77,12 +80,10 @@ fn int_attribute(node: &Node, name: &str) -> Option<i64> {
 }
 
 /// Whether a per-channel weight scale of the DQ node `dq` fits the node: one scale for each element of the bias,
-/// no blocks, and the axis of the output channels (0 for Conv, 1 for ConvTranspose, 1 or 0 for Gemm by `transB`).
+/// and the axis of the output channels (0 for Conv, 1 for ConvTranspose, 1 or 0 for Gemm by `transB`). A scale by
+/// blocks has the rank of the weight, two or more, so the first check refuses it.
 fn per_channel_fits(graph: &Editor, node: &Node, dq: &Node, scale: u32, bias_size: i64) -> bool {
     if known_dims(graph, scale).is_none_or(|d| d.len() != 1 || d[0] == 0 || d[0] != bias_size) {
-        return false;
-    }
-    if int_attribute(dq, "block_size").is_some_and(|b| b != 0) {
         return false;
     }
     let mut axis = 1;
@@ -209,9 +210,14 @@ fn quantize_bias(
 
 /// Quantizes the weight and bias of one node; whether it changed the graph.
 fn apply_to_node(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, index: usize) -> bool {
-    let Some(node) = graph.node(index).cloned() else { return false };
-    if !matches!(node.op_type.as_str(), "Conv" | "ConvTranspose" | "Gemm") || node.inputs.len() < 2
-    {
+    let Some(node) = graph
+        .node(index)
+        .filter(|n| matches!(n.op_type.as_str(), "Conv" | "ConvTranspose" | "Gemm"))
+        .cloned()
+    else {
+        return false;
+    };
+    if node.inputs.len() < 2 {
         return false;
     }
     let producer_of = |input: usize| {
@@ -223,24 +229,24 @@ fn apply_to_node(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, index: usize
     let Some((_, dq_0)) = producer_of(0).filter(|(_, p)| p.op_type == DQ_OP_NAME) else {
         return false;
     };
-    let Some(input_scale) = dq_0.inputs.get(SCALE_ID).copied().flatten() else { return false };
-    if !graph.value(input_scale).is_some_and(is_scalar)
-        || !is_no_branch_path_to_quantize_linear(graph, index)
-    {
+    let input_scale = dq_0.inputs.get(SCALE_ID).copied().flatten();
+    let Some(input_scale) = input_scale.filter(|&s| graph.value(s).is_some_and(is_scalar)) else {
+        return false;
+    };
+    if !is_no_branch_path_to_quantize_linear(graph, &node) {
         return false;
     }
     let dq_1 = producer_of(1).filter(|(_, p)| p.op_type == DQ_OP_NAME).map(|(_, p)| p);
     let mut weight_tensor = None;
     if dq_1.is_none() {
-        let Some(weight) = node.inputs[1] else { return false };
-        let tensor =
-            graph.initializer_tensor(weight).or_else(|| graph.constant_value(Some(weight)));
-        match tensor {
-            Some(t) if weights.get(t as usize).is_some_and(|w| w.dtype == DataType::F32) => {
-                weight_tensor = Some(t)
-            }
-            _ => return false,
+        // A weight of single precision in a weight of the graph or a constant.
+        let tensor = node.inputs[1]
+            .and_then(|w| graph.initializer_tensor(w).or_else(|| graph.constant_value(Some(w))))
+            .filter(|&t| weights.get(t as usize).is_some_and(|w| w.dtype == DataType::F32));
+        if tensor.is_none() {
+            return false;
         }
+        weight_tensor = tensor;
     }
     let bias = node.inputs.get(2).copied().flatten();
     let mut bias_size = -1;
@@ -256,19 +262,19 @@ fn apply_to_node(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, index: usize
         return false;
     }
     let mut per_channel = false;
-    if let Some(dq_1) = &dq_1 {
-        let Some(scale) = dq_1.inputs.get(SCALE_ID).copied().flatten() else { return false };
-        if !graph.value(scale).is_some_and(is_scalar) {
-            per_channel = true;
-            if !per_channel_fits(graph, &node, dq_1, scale, bias_size) {
-                return false;
-            }
+    // A DQ node has a scale: the schema requires it.
+    let dq_1_scale =
+        dq_1.as_ref().and_then(|d| Some((d, d.inputs.get(SCALE_ID).copied().flatten()?)));
+    if let Some((dq_1, scale)) = dq_1_scale.filter(|&(_, s)| !graph.value(s).is_some_and(is_scalar))
+    {
+        per_channel = true;
+        if !per_channel_fits(graph, &node, dq_1, scale, bias_size) {
+            return false;
         }
     }
-    let weight_scale = match (&dq_1, weight_tensor) {
-        (Some(dq_1), _) => dq_1.inputs.get(SCALE_ID).copied().flatten(),
-        (None, Some(tensor)) => quantize_weight(graph, weights, index, tensor),
-        (None, None) => None,
+    let weight_scale = match dq_1_scale {
+        Some((_, scale)) => Some(scale),
+        None => weight_tensor.and_then(|t| quantize_weight(graph, weights, index, t)),
     };
     let Some(weight_scale) = weight_scale else { return false };
     if bias_size != -1 {
@@ -289,10 +295,8 @@ impl GraphTransformer for WeightBiasQuantization {
         level: usize,
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
+        // A quantization adds nodes and removes none, so every node of the order is still there.
         for node in graph.topological_order() {
-            if graph.node(node).is_none() {
-                continue;
-            }
             modified |= recurse(self, graph, weights, node, level)?;
             modified |= apply_to_node(graph, weights, node);
         }

@@ -30,6 +30,9 @@ pub(crate) mod subgraph;
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+mod graph_tests;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +55,8 @@ const CONTRIB_OPSET: i64 = 1;
 /// The operator of a Constant node and the attribute of its value.
 const CONSTANT: &str = "Constant";
 const CONSTANT_VALUE: &str = "value";
+/// The index a reference to a tensor outside the table keeps in the quantized model's table.
+const OUTSIDE_TABLE: u32 = u32::MAX;
 
 /// The 8-bit type of the weights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -396,7 +401,8 @@ fn constant_tensor(node: &QNode) -> Option<u32> {
     }
 }
 
-/// The index in the new table of a tensor of the old one, copied there the first time.
+/// The index in the new table of a tensor of the old one, copied there the first time. An index outside the old table
+/// stays outside the new one ([`OUTSIDE_TABLE`]): it does not take the place of the next tensor copied.
 fn remap_tensor<'a>(
     old: u32,
     remap: &mut BTreeMap<u32, u32>,
@@ -406,10 +412,11 @@ fn remap_tensor<'a>(
     if let Some(&new) = remap.get(&old) {
         return new;
     }
-    let new = u32::try_from(table.len()).unwrap_or(u32::MAX);
-    if let Some(w) = weights.get(old as usize) {
-        table.push(w.clone());
-    }
+    let Some(w) = weights.get(old as usize) else {
+        return OUTSIDE_TABLE;
+    };
+    let new = u32::try_from(table.len()).unwrap_or(OUTSIDE_TABLE);
+    table.push(w.clone());
     remap.insert(old, new);
     new
 }

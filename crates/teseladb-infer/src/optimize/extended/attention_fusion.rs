@@ -105,10 +105,7 @@ fn validate_add_bias_initializer_either_input(
 /// The original's `ValidateProjectionGemmInitializer`: a `Gemm` of `alpha` and `beta` 1, no transposition and
 /// constant weights of `hidden_size` by `hidden_size` and of `hidden_size`.
 fn validate_projection_gemm_initializer(graph: &Editor, gemm: usize, hidden_size: i64) -> bool {
-    let Some(node) = graph.node(gemm) else { return false };
-    if node.inputs.len() < 3 {
-        return false;
-    }
+    let Some(node) = graph.node(gemm).filter(|n| n.inputs.len() >= 3) else { return false };
     let float_is_one = |name: &str| match node.attribute(name).map(|a| &a.value) {
         Some(AttrValue::Float(v)) => (v - 1.0).abs() <= GEMM_SCALE_TOLERANCE,
         _ => true,
@@ -156,8 +153,8 @@ fn qkv_reshape_info(
         return None;
     }
     let hidden_size = num_heads.checked_mul(head_size)?;
-    // The packed weight is `hidden_size` by 3 × `hidden_size`.
-    (hidden_size > 0 && hidden_size <= i64::MAX / 3).then_some((num_heads, head_size, hidden_size))
+    // The packed weight is `hidden_size` by 3 × `hidden_size`; both factors are positive, so the product is.
+    (hidden_size <= i64::MAX / 3).then_some((num_heads, head_size, hidden_size))
 }
 
 /// The bytes of 64-bit integers.
@@ -165,13 +162,10 @@ fn i64_bytes(values: &[i64]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// A type of fixed sizes.
-fn fixed_type(dtype: DataType, dims: &[i64]) -> Option<ValueType> {
-    let dims = dims
-        .iter()
-        .map(|&d| usize::try_from(d).ok().map(Dim::Value))
-        .collect::<Option<Vec<_>>>()?;
-    Some(ValueType { dtype, shape: SymbolicShape::new(dims).ok() })
+/// A type of the sizes `dims`, which are known and not negative.
+fn fixed_type(dtype: DataType, dims: &[i64]) -> ValueType {
+    let dims = dims.iter().map(|&d| usize::try_from(d).map_or(Dim::Unknown, Dim::Value)).collect();
+    ValueType { dtype, shape: SymbolicShape::new(dims).ok() }
 }
 
 /// The projection a fused packed attention writes through: what it reads and writes.
@@ -191,31 +185,25 @@ fn create_normalized_projection_gemm(
     projection_input: u32,
     projection: &Projection,
 ) -> bool {
-    let Some(input_dims) = value_dims(graph, projection.original_input) else { return false };
-    let Some(input_shape) = known_dims(graph, projection.original_input, input_dims.len()) else {
+    let input = projection.original_input;
+    let Some((input_shape, dtype)) = value_dims(graph, input)
+        .and_then(|d| known_dims(graph, input, d.len()))
+        .zip(value_dtype(graph, input))
+    else {
         return false;
     };
     let Some(&[k, n]) = known_dims(graph, projection.weight, 2).as_deref() else { return false };
-    let Some((&last, leading)) = input_shape.split_last() else { return false };
-    if leading.is_empty() {
+    // The input has a last dimension and at least one before it.
+    let Some((&last, leading)) = input_shape.split_last().filter(|(_, l)| !l.is_empty()) else {
         return false;
-    }
+    };
     let m: i64 = leading.iter().product();
     if m <= 0 || last != k || known_dims(graph, projection.bias, 1).as_deref() != Some(&[n]) {
         return false;
     }
-    let Some(dtype) = value_dtype(graph, projection.original_input) else { return false };
-    let (Some(gemm_input_type), Some(gemm_output_type)) =
-        (fixed_type(dtype, &[m, k]), fixed_type(dtype, &[m, n]))
-    else {
-        return false;
-    };
-    let mut output_shape = input_shape.clone();
-    if let Some(l) = output_shape.last_mut() {
-        *l = n;
-    }
-    let gemm_input = graph.add_value("proj_gemm_input", Some(gemm_input_type));
-    let gemm_output = graph.add_value("proj_gemm_output", Some(gemm_output_type));
+    let output_shape: Vec<i64> = leading.iter().copied().chain([n]).collect();
+    let gemm_input = graph.add_value("proj_gemm_input", Some(fixed_type(dtype, &[m, k])));
+    let gemm_output = graph.add_value("proj_gemm_output", Some(fixed_type(dtype, &[m, n])));
     let input_shape_arg = graph.add_initializer(
         weights,
         "proj_gemm_input_shape",
@@ -365,9 +353,10 @@ fn match_packed_attention(
     {
         return None;
     }
+    // The Squeeze's output has a value: the Mul reads it.
     let q_out = output0(graph, q_squeeze);
     let (a, b) = (input_at(graph, q_scale_mul, 0), input_at(graph, q_scale_mul, 1));
-    let scale_input = match (a.is_some() && a == q_out, b.is_some() && b == q_out) {
+    let scale_input = match (a == q_out, b == q_out) {
         (true, false) => b,
         (false, true) => a,
         _ => return None,
@@ -686,16 +675,15 @@ struct QkContext<'m> {
     mask_filter_value: f32,
 }
 
-/// The original's `FuseSubGraphQKImpl`: from the `MatMul` of q and k and the `Div` found by `pivot_path`, the paths of q
+/// The original's `FuseSubGraphQKImpl`: from the `MatMul` of q and k and the `Div` of the pivot path `[first, last]`, the paths of q
 /// and k back to the `LayerNormalization`; then the merged weights and the `Attention` node. The nodes to remove.
 fn fuse_sub_graph_qk_impl(
     graph: &mut Editor,
     weights: &mut Vec<Weight<'_>>,
     ctx: &QkContext<'_>,
-    pivot_path: &[usize],
+    [first, last]: [usize; 2],
     mask_int32_map: &mut BTreeMap<u32, u32>,
 ) -> Option<Vec<usize>> {
-    let &[first, last] = pivot_path else { return None };
     let op = |n: usize| graph.node(n).map(|n| n.op_type.clone()).unwrap_or_default();
     let qk_div = if op(first) == "Div" { first } else { last };
     let qk_matmul = if op(last) == "MatMul" { last } else { first };
@@ -708,8 +696,8 @@ fn fuse_sub_graph_qk_impl(
             step(0, 0, "LayerNormalization", LAYER_NORM),
         ]
     };
-    let q = graph.find_path(last, true, &branch(0))?;
-    let [q_transpose, q_reshape, q_add, q_matmul, q_root] = q[..] else { return None };
+    let [q_transpose, q_reshape, q_add, q_matmul, q_root] =
+        graph.find_path_of(last, true, &branch(0))?;
     let hidden = ctx.hidden_size;
     // The projections of q and k go into the fused node: no other node may read them.
     if q_root != ctx.layer_norm
@@ -729,8 +717,8 @@ fn fuse_sub_graph_qk_impl(
     {
         return None;
     }
-    let k = graph.find_path(qk_matmul, true, &branch(1))?;
-    let [k_transpose, k_reshape, k_add, k_matmul, k_root] = k[..] else { return None };
+    let [k_transpose, k_reshape, k_add, k_matmul, k_root] =
+        graph.find_path_of(qk_matmul, true, &branch(1))?;
     if k_root != ctx.layer_norm
         || !only_internal(graph, k_matmul)
         || !only_internal(graph, k_add)
@@ -809,14 +797,14 @@ fn fuse_sub_graph_qk(
 ) -> bool {
     let Some(mask) = &mask_nodes.mask else { return false };
     let path = [step(0, 0, "Div", BINARY), step(0, 0, "MatMul", MATMUL)];
-    let Some(pivot) = graph.find_path(mask.add, true, &path) else { return false };
+    let Some(pivot) = graph.find_path_of(mask.add, true, &path) else { return false };
     // The product of q and k and its scaling go into the fused node: the scaling is read by the mask's `Add` only, the
     // product by the scaling only.
     if !edges_out(graph, pivot[0], 1) || !edges_out(graph, pivot[1], 1) {
         return false;
     }
     let Some(mut nodes_to_remove) =
-        fuse_sub_graph_qk_impl(graph, weights, ctx, &pivot, mask_int32_map)
+        fuse_sub_graph_qk_impl(graph, weights, ctx, pivot, mask_int32_map)
     else {
         return false;
     };
@@ -837,14 +825,16 @@ fn fuse_sub_graph_qk_distil_bert(
     mask_int32_map: &mut BTreeMap<u32, u32>,
 ) -> bool {
     let path = [step(0, 2, "MatMul", MATMUL), step(0, 0, "Div", BINARY)];
-    let Some(pivot) = graph.find_path(mask_nodes.where_node, true, &path) else { return false };
+    let Some(pivot) = graph.find_path_of(mask_nodes.where_node, true, &path) else {
+        return false;
+    };
     // The product of q and k goes into the fused node, read by the mask's `Where` and the `Shape` of its expansion; its
     // scaling is read by the product only.
     if !edges_out(graph, pivot[0], 2) || !edges_out(graph, pivot[1], 1) {
         return false;
     }
     let Some(mut nodes_to_remove) =
-        fuse_sub_graph_qk_impl(graph, weights, ctx, &pivot, mask_int32_map)
+        fuse_sub_graph_qk_impl(graph, weights, ctx, pivot, mask_int32_map)
     else {
         return false;
     };
@@ -882,19 +872,20 @@ fn fuse_sub_graph(
         step(0, 0, "MatMul", MATMUL),
         step(0, 0, "LayerNormalization", LAYER_NORM),
     ];
-    let Some(p) = graph.find_path(add_after_layer_norm, true, &parent_path) else { return false };
-    let [
-        add,
-        matmul,
-        reshape,
-        transpose,
-        qkv_matmul,
-        v_transpose,
-        v_reshape,
-        v_add,
-        v_matmul,
-        v_root,
-    ] = p[..]
+    let Some(
+        [
+            add,
+            matmul,
+            reshape,
+            transpose,
+            qkv_matmul,
+            v_transpose,
+            v_reshape,
+            v_add,
+            v_matmul,
+            v_root,
+        ],
+    ) = graph.find_path_of(add_after_layer_norm, true, &parent_path)
     else {
         return false;
     };
@@ -903,7 +894,7 @@ fn fuse_sub_graph(
     }
     let path_v = PathVNodes { reshape, transpose, qkv_matmul, v_transpose, v_reshape };
     let Some(PathV { num_heads, head_size, record_node_idx }) =
-        check_nodes_in_path_v(graph, weights, &path_v, 0, 0, hidden_size)
+        check_nodes_in_path_v(graph, weights, &path_v, 0, hidden_size)
     else {
         return false;
     };

@@ -58,18 +58,16 @@ fn conv_pool_nhwc(
     x: usize,
     w: usize,
 ) -> Res {
-    let original = ctx.inputs.get(x).cloned().flatten();
-    if let Some(Some(t)) = ctx.inputs.get_mut(x)
-        && let Some(s) = &mut t.shape
+    // Input `x` is there: the callers propagate or read its element type first.
+    let original = ctx.inputs[x].clone();
+    if let Some(s) = ctx.inputs[x].as_mut().and_then(|t| t.shape.as_mut())
         && s.len() >= 3
     {
         let c = s.remove(s.len() - 1);
         s.insert(1, c);
     }
     let result = conv_pool_shape(ctx, use_dilation, require_kernel, x, w);
-    if let Some(slot) = ctx.inputs.get_mut(x) {
-        *slot = original;
-    }
+    ctx.inputs[x] = original;
     result?;
     if let Some(s) = &mut ctx.output(0).shape
         && s.len() >= 3
@@ -100,11 +98,8 @@ fn qlinear_global_average_pool(ctx: Ctx<'_, '_, '_>) -> Res {
 }
 
 fn qlinear_average_pool(ctx: Ctx<'_, '_, '_>) -> Res {
+    let x = Some(ctx.input_elem(0)?);
     ctx.propagate_elem(0, 0)?;
-    let x = ctx
-        .input_type(0)
-        .map(|t| t.elem)
-        .ok_or_else(|| fail_type("inputs are expected to have tensor type."))?;
     scalar_quant_param(ctx, 1, Some(DataType::F32))?;
     scalar_quant_param(ctx, 2, x)?;
     scalar_quant_param(ctx, 3, Some(DataType::F32))?;

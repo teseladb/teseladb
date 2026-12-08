@@ -4,9 +4,11 @@
 //! minimum, so the Relu goes, and a minimum below zero, or none, becomes zero to do what the Relu did.
 
 use super::STANDARD;
-use crate::model::{AttrValue, Attribute, Weight};
+use crate::model::{AttrValue, Attribute, Node, Weight};
 use crate::optimize::OptimizeError;
-use crate::optimize::graph_edit::{Editor, is_supported_optype_version_and_domain, weight_f64s};
+use crate::optimize::graph_edit::{
+    Editor, found, is_supported_optype_version_and_domain, weight_f64s,
+};
 use crate::optimize::rule::{RewriteRule, RuleEffect};
 use crate::tensor::DataType;
 
@@ -60,18 +62,18 @@ impl RewriteRule for FuseReluClip {
         &["Relu"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
-        let Some(relu) = graph.node(node) else { return false };
-        let edges = graph.output_edges(node);
-        if !is_supported_optype_version_and_domain(relu, "Relu", &RELU_VERSIONS, STANDARD)
-            || edges.len() != 1
-        {
-            return false;
-        }
-        let is_clip = graph.node(edges[0].dst).is_some_and(|n| {
-            is_supported_optype_version_and_domain(n, "Clip", &CLIP_VERSIONS, STANDARD)
-        });
-        is_clip && graph.can_remove_node(node)
+    fn satisfy_condition(
+        &self,
+        graph: &Editor,
+        _: &[Weight<'_>],
+        node: usize,
+        relu: &Node,
+    ) -> bool {
+        is_supported_optype_version_and_domain(relu, "Relu", &RELU_VERSIONS, STANDARD)
+            && graph.single_reader(node).is_some_and(|(_, n)| {
+                is_supported_optype_version_and_domain(n, "Clip", &CLIP_VERSIONS, STANDARD)
+            })
+            && graph.can_remove_node(node)
     }
 
     fn apply(
@@ -80,32 +82,31 @@ impl RewriteRule for FuseReluClip {
         weights: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        let Some(&edge) = graph.output_edges(node).first() else { return Ok(RuleEffect::None) };
-        let clip = edge.dst;
-        let Some(change) = new_min(graph, weights, clip) else { return Ok(RuleEffect::None) };
-        let relu_name = graph.node(node).map(|n| n.name.clone()).unwrap_or_default();
-        if !graph.remove_node_and_merge(node) {
+        let Some((clip, change)) = graph
+            .single_reader(node)
+            .and_then(|(clip, _)| Some((clip, new_min(graph, weights, clip)?)))
+        else {
             return Ok(RuleEffect::None);
-        }
+        };
+        let relu_name = graph.node(node).map(|n| n.name.clone()).unwrap_or_default();
+        // The condition found the Relu removable.
+        let removable = found(graph.removable_node(node), self.name())?;
+        graph.remove_node_and_merge(removable);
         match change {
             NewMin::Keep => {}
             NewMin::Attribute => {
-                if let Some(n) = graph.node_mut(clip) {
+                graph.edit_node(clip, |n| {
                     n.attributes.retain(|a| a.name != "min");
                     n.attributes
                         .push(Attribute { name: "min".to_string(), value: AttrValue::Float(0.0) });
-                }
+                });
             }
             NewMin::Input(dtype) => {
                 let base = format!("FuseReluClip_{relu_name}_min_zero_constant");
                 let zero =
                     graph.add_initializer(weights, &base, dtype, Vec::new(), vec![0; dtype.size()]);
-                if let Some(n) = graph.node_mut(clip) {
-                    if n.inputs.len() < 2 {
-                        n.inputs.resize(2, None);
-                    }
-                    n.inputs[1] = Some(zero);
-                }
+                // A Clip of one input gets a second.
+                graph.replace_node_input(clip, 1, zero);
             }
         }
         Ok(RuleEffect::RemovedCurrentNode)

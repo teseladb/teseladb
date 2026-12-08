@@ -98,24 +98,14 @@ struct QdqParams {
 }
 
 /// Puts a Q node after the source of the edges and a DQ node before each destination, as the original's
-/// `InsertQDQPairs`. The edges leave the same value.
+/// `InsertQDQPairs`. `first` is the first of `edges`; the edges leave the same value, the first output of one node or
+/// a graph input or weight (the original's checks of both are errors that its callers, as these, never reach).
 fn insert_qdq_pairs(
     graph: &mut Editor,
+    first: &ExtendedEdge,
     edges: &[ExtendedEdge],
     params: &QdqParams,
-) -> Result<(), OptimizeError> {
-    let Some(first) = edges.first() else {
-        return Err(OptimizeError::new(
-            TRANSFORMER_NAME,
-            "Expected at least one edge into which to insert QDQ pair.",
-        ));
-    };
-    if edges.iter().any(|e| e.value != first.value || (first.src.is_none() && e.dst.is_none())) {
-        return Err(OptimizeError::new(
-            TRANSFORMER_NAME,
-            "QDQ insertion edges do not leave one value",
-        ));
-    }
+) {
     let base = first.value;
     let base_name = graph.value_name(base).to_string();
     let base_ty = graph.value(base).and_then(|v| v.ty.clone());
@@ -177,7 +167,6 @@ fn insert_qdq_pairs(
             graph.replace_node_input(dst, input, post_dq);
         }
     }
-    Ok(())
 }
 
 /// Whether a value is a graph input or a weight of the graph, as the original's `IsInputsIncludingInitializers`.
@@ -242,32 +231,31 @@ fn dq_data_is_constant(graph: &Editor, dq: &Node) -> bool {
     })
 }
 
-/// The scale and the zero point of a Q or DQ node.
-fn scale_and_zero_point(node: &Node, zero_point_exists: bool) -> Option<(u32, Option<u32>)> {
+/// The scale and the zero point of a Q or DQ node, when they are constant scalars.
+fn constant_scale_and_zero_point(
+    graph: &Editor,
+    index: usize,
+    node: &Node,
+) -> Option<(u32, Option<u32>)> {
+    let zero_point_exists = q_or_dq_has_constant_scalar_scale_and_zero_point(graph, index)?;
+    // The check found the constant scale: the input is there.
     let scale = node.inputs.get(SCALE_ID).copied().flatten()?;
     let zero_point =
-        if zero_point_exists { node.inputs.get(ZERO_POINT_ID).copied().flatten() } else { None };
+        node.inputs.get(ZERO_POINT_ID).copied().flatten().filter(|_| zero_point_exists);
     Some((scale, zero_point))
 }
 
 /// Copies each DQ node forward over the nodes after it, group of edges by group of edges, as the original's
 /// `PropagateDQForward`.
-fn propagate_dq_forward(graph: &mut Editor, nodes: &[usize]) -> Result<bool, OptimizeError> {
+fn propagate_dq_forward(graph: &mut Editor, nodes: &[usize]) -> bool {
     let mut modified = false;
     for &index in nodes {
-        let Some(dq) = graph.node(index).cloned() else { continue };
-        if !match_dq_node(&dq) || !graph.check_output_edges(index, 1) {
+        // Every node of the order is there: the transformer only adds nodes.
+        let Some(dq) = graph.node(index).filter(|n| match_dq_node(n)).cloned() else { continue };
+        if !graph.check_output_edges(index, 1) || dq_data_is_constant(graph, &dq) {
             continue;
         }
-        let Some(zero_point_exists) =
-            q_or_dq_has_constant_scalar_scale_and_zero_point(graph, index)
-        else {
-            continue;
-        };
-        if dq_data_is_constant(graph, &dq) {
-            continue;
-        }
-        let Some((scale, zero_point)) = scale_and_zero_point(&dq, zero_point_exists) else {
+        let Some((scale, zero_point)) = constant_scale_and_zero_point(graph, index, &dq) else {
             continue;
         };
         let after_dq = next_edges(graph, index);
@@ -286,20 +274,18 @@ fn propagate_dq_forward(graph: &mut Editor, nodes: &[usize]) -> Result<bool, Opt
         };
         let mut groups = VecDeque::from([next_propagation_edges(graph, &after_dq[0])]);
         while let Some(group) = groups.pop_front() {
-            if group.is_empty()
-                || any_edge_ends_in_q(graph, &group)
-                || any_edge_is_implicit(graph, &group)
-            {
+            let Some(first) = group.first() else { continue };
+            if any_edge_ends_in_q(graph, &group) || any_edge_is_implicit(graph, &group) {
                 continue;
             }
-            insert_qdq_pairs(graph, &group, &params)?;
+            insert_qdq_pairs(graph, first, &group, &params);
             modified = true;
             for edge in &group {
                 groups.push_back(next_propagation_edges(graph, edge));
             }
         }
     }
-    Ok(modified)
+    modified
 }
 
 /// Whether one of the edges ends in a Q node; the original leaves those groups alone to keep things simple.
@@ -316,19 +302,11 @@ fn any_edge_is_implicit(graph: &Editor, edges: &[ExtendedEdge]) -> bool {
 }
 
 /// Copies each Q node backward over the nodes before it, edge by edge, as the original's `PropagateQBackward`.
-fn propagate_q_backward(graph: &mut Editor, nodes: &[usize]) -> Result<bool, OptimizeError> {
+fn propagate_q_backward(graph: &mut Editor, nodes: &[usize]) -> bool {
     let mut modified = false;
     for &index in nodes {
-        let Some(q) = graph.node(index).cloned() else { continue };
-        if !match_q_node(&q) {
-            continue;
-        }
-        let Some(zero_point_exists) =
-            q_or_dq_has_constant_scalar_scale_and_zero_point(graph, index)
-        else {
-            continue;
-        };
-        let Some((scale, zero_point)) = scale_and_zero_point(&q, zero_point_exists) else {
+        let Some(q) = graph.node(index).filter(|n| match_q_node(n)).cloned() else { continue };
+        let Some((scale, zero_point)) = constant_scale_and_zero_point(graph, index, &q) else {
             continue;
         };
         let Some(before_q) = previous_edge(graph, index) else { continue };
@@ -348,12 +326,12 @@ fn propagate_q_backward(graph: &mut Editor, nodes: &[usize]) -> Result<bool, Opt
             if edge.src.and_then(|(s, _)| graph.node(s)).is_some_and(match_dq_node) {
                 break;
             }
-            insert_qdq_pairs(graph, &[edge], &params)?;
+            insert_qdq_pairs(graph, &edge, &[edge], &params);
             modified = true;
             current = previous_propagation_edge(graph, &edge);
         }
     }
-    Ok(modified)
+    modified
 }
 
 impl GraphTransformer for QdqPropagationTransformer {
@@ -369,13 +347,12 @@ impl GraphTransformer for QdqPropagationTransformer {
     ) -> Result<bool, OptimizeError> {
         let nodes = graph.topological_order();
         let mut modified = false;
+        // The subgraphs first: their optimization removes no node of this graph.
         for &node in &nodes {
-            if graph.node(node).is_some() {
-                modified |= recurse(self, graph, weights, node, level)?;
-            }
+            modified |= recurse(self, graph, weights, node, level)?;
         }
-        modified |= propagate_q_backward(graph, &nodes)?;
-        modified |= propagate_dq_forward(graph, &nodes)?;
+        modified |= propagate_q_backward(graph, &nodes);
+        modified |= propagate_dq_forward(graph, &nodes);
         Ok(modified)
     }
 }

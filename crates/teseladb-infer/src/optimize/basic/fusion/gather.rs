@@ -12,7 +12,6 @@
 use std::collections::BTreeMap;
 
 use super::STANDARD;
-use super::utils::dims;
 use crate::model::{AttrValue, Attribute, Node, ValueType, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::{
@@ -172,15 +171,14 @@ fn candidates(graph: &Editor) -> Vec<u32> {
     values.extend(
         graph.initializers.iter().map(|i| i.value).filter(|&v| graph.consumers(v).len() > 1),
     );
-    for index in graph.topological_order() {
-        let Some(node) = graph.node(index) else { continue };
+    let nodes = graph.topological_order().into_iter().filter_map(|i| Some((i, graph.node(i)?)));
+    for (index, node) in nodes {
         if node.op_type == "Shape" || node.outputs.len() > 1 || graph.output_edges(index).len() <= 1
         {
             continue;
         }
-        if let Some(out) = node.outputs.first().copied().flatten() {
-            values.push(out);
-        }
+        // A node with readers has its output.
+        values.extend(node.outputs.first().copied().flatten());
     }
     values
 }
@@ -188,21 +186,23 @@ fn candidates(graph: &Editor) -> Vec<u32> {
 impl GatherSliceToSplitFusion {
     /// The Split of the readers of `value`, when they split it.
     fn fuse(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, value: u32) -> bool {
-        let Some(shape) = dims(graph, Some(value)).map(<[Dim]>::to_vec) else { return false };
+        let typed = graph.value(value).and_then(|v| v.ty.as_ref());
+        let Some((dtype, shape)) =
+            typed.and_then(|t| Some((t.dtype, t.shape.as_ref()?.dims().to_vec())))
+        else {
+            return false;
+        };
         let rank = i64::try_from(shape.len()).unwrap_or(i64::MAX);
-        let readers: Vec<usize> = graph
+        let readers: Vec<(usize, &Node)> = graph
             .consumers(value)
             .into_iter()
-            .filter(|&c| {
-                graph.node(c).is_some_and(|n| {
-                    input(n, 0) == Some(value) && matches!(n.op_type.as_str(), "Gather" | "Slice")
-                })
+            .filter_map(|c| Some((c, graph.node(c)?)))
+            .filter(|(_, n)| {
+                input(n, 0) == Some(value) && matches!(n.op_type.as_str(), "Gather" | "Slice")
             })
             .collect();
-        if readers.len() < 2 {
-            return false;
-        }
-        let Some(first) = graph.node(readers[0]).cloned() else { return false };
+        let [(_, first), _, ..] = readers.as_slice() else { return false };
+        let first = (*first).clone();
         let Some(axis) = first_axis(graph, weights, &first, rank) else { return false };
         let Some(Dim::Value(size)) = usize::try_from(axis).ok().and_then(|a| shape.get(a)) else {
             return false;
@@ -211,8 +211,7 @@ impl GatherSliceToSplitFusion {
         let mut consumed = vec![false; usize::try_from(size).unwrap_or(0)];
         let mut parts: BTreeMap<i64, Part> = BTreeMap::new();
         let ctx = Axis { graph, weights, rank, axis, size };
-        for &reader in &readers {
-            let Some(node) = graph.node(reader) else { return false };
+        for &(_, node) in &readers {
             let Some((start, part)) =
                 ctx.gather(node, &mut consumed).or_else(|| ctx.slice(node, &mut consumed))
             else {
@@ -223,9 +222,7 @@ impl GatherSliceToSplitFusion {
         if consumed.contains(&false) {
             return false;
         }
-        let Some(dtype) = graph.value(value).and_then(|v| v.ty.as_ref()).map(|t| t.dtype) else {
-            return false;
-        };
+        let readers: Vec<usize> = readers.into_iter().map(|(i, _)| i).collect();
         let axis_usize = usize::try_from(axis).unwrap_or(0);
         let mut outputs = Vec::with_capacity(parts.len());
         let mut lengths = Vec::with_capacity(parts.len());
@@ -294,9 +291,7 @@ impl GraphTransformer for GatherSliceToSplitFusion {
         }
         let mut modified = false;
         for index in graph.topological_order() {
-            if graph.node(index).is_some() {
-                modified |= recurse(self, graph, weights, index, level)?;
-            }
+            modified |= recurse(self, graph, weights, index, level)?;
         }
         for value in candidates(graph) {
             modified |= Self::fuse(graph, weights, value);
@@ -311,15 +306,17 @@ pub struct GatherToSliceFusion;
 
 impl GatherToSliceFusion {
     fn fuse(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, range_index: usize) -> bool {
-        let Some(range) = graph.node(range_index).cloned() else { return false };
-        let edges = graph.output_edges(range_index);
-        if !is_supported_optype_version_and_domain(&range, "Range", &[11, 27], STANDARD)
-            || edges.len() != 1
-            || graph.node_produces_graph_output(range_index)
-        {
+        let Some(range) = graph.op_node(range_index, "Range", &[11, 27], STANDARD).cloned() else {
+            return false;
+        };
+        if graph.node_produces_graph_output(range_index) {
             return false;
         }
-        let Some(gather) = graph.node(edges[0].dst).cloned() else { return false };
+        let Some((gather_index, gather)) =
+            graph.single_reader(range_index).map(|(i, n)| (i, n.clone()))
+        else {
+            return false;
+        };
         let range_out = range.outputs.first().copied().flatten();
         if !is_supported_optype_version_and_domain(&gather, "Gather", &[1, 11, 13], STANDARD)
             || input(&gather, 1) != range_out
@@ -394,7 +391,7 @@ impl GatherToSliceFusion {
         };
         graph.add_node(slice);
         graph.remove_node(range_index);
-        graph.remove_node(edges[0].dst);
+        graph.remove_node(gather_index);
         true
     }
 }

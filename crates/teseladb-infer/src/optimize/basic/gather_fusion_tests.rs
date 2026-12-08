@@ -256,6 +256,185 @@ fn gather_slice_to_split_fusion_out_of_range_axis() {
     assert_eq!((count(&g, "Gather"), count(&g, "Split")), (2, 0));
 }
 
+const SMALL_OPSET: i64 = 14;
+
+/// A graph input `data` of `[2, 2]` whose readers `readers` adds; every reader's output is a graph output.
+fn split_case(readers: impl FnOnce(&mut Builder)) -> (Graph, Vec<Weight<'static>>) {
+    let mut b = Builder::named("split_case");
+    b.input("data", ty(DataType::F32, &[2, 2]));
+    readers(&mut b);
+    infer(b, SMALL_OPSET)
+}
+
+fn gather_out(b: &mut Builder, data: &str, index: &str, output: &str, axis: i64) {
+    gather(b, SMALL_OPSET, data, index, output, axis);
+    b.output(output);
+}
+
+fn slice_out(b: &mut Builder, output: &str, starts: i64, ends: i64, axis: i64, step: Option<i64>) {
+    let steps = step.map(|s| [s]);
+    slice(
+        b,
+        SMALL_OPSET,
+        output,
+        ("data", &[starts], &[ends], &[axis], steps.as_ref().map(|s| &s[..])),
+    );
+    b.output(output);
+}
+
+#[test]
+fn gather_slice_to_split_fusion_takes_negative_indices() {
+    let (mut g, mut w) = split_case(|b| {
+        int64(b, "i0", &[], &[-2]);
+        int64(b, "i1", &[], &[-1]);
+        gather_out(b, "data", "i0", "g0", 1);
+        gather_out(b, "data", "i1", "g1", 1);
+    });
+    run(&GatherSliceToSplitFusion, &mut g, &mut w);
+    assert_eq!(split_ops(&g), [0, 1, 2]);
+    split_axis_is(&g, &w, 1);
+}
+
+#[test]
+fn gather_slice_to_split_fusion_refuses_gathers_it_cannot_split() {
+    let cases: [(&str, fn(&mut Builder)); 4] = [
+        ("one index twice", |b| {
+            int64(b, "i0", &[], &[0]);
+            int64(b, "i1", &[], &[0]);
+        }),
+        ("an index of int32", |b| {
+            int64(b, "i0", &[], &[0]);
+            b.weight("i1", DataType::I32, &[], 1i32.to_le_bytes().to_vec());
+        }),
+        ("an index of two elements", |b| {
+            int64(b, "i0", &[], &[0]);
+            int64(b, "i1", &[2], &[1, 1]);
+        }),
+        ("an index of rank 2", |b| {
+            int64(b, "i0", &[], &[0]);
+            int64(b, "i1", &[1, 1], &[1]);
+        }),
+    ];
+    for (case, indices) in cases {
+        let (g, w) = split_case(|b| {
+            indices(b);
+            gather_out(b, "data", "i0", "g0", 1);
+            gather_out(b, "data", "i1", "g1", 1);
+        });
+        assert_eq!(count(&g, "Gather"), 2, "{case}");
+        does_not_split(g, w);
+    }
+}
+
+#[test]
+fn gather_slice_to_split_fusion_refuses_slices_it_cannot_split() {
+    let cases: [(&str, fn(&mut Builder)); 3] = [
+        ("a slice of another axis", |b| slice_out(b, "s", 1, 2, 0, None)),
+        ("an empty slice", |b| slice_out(b, "s", 1, 1, 1, None)),
+        ("a step of 2", |b| slice_out(b, "s", 1, 2, 1, Some(2))),
+    ];
+    for (case, add_slice) in cases {
+        let (g, w) = split_case(|b| {
+            int64(b, "i0", &[], &[0]);
+            gather_out(b, "data", "i0", "g0", 1);
+            add_slice(b);
+        });
+        assert_eq!(count(&g, "Slice"), 1, "{case}");
+        does_not_split(g, w);
+    }
+}
+
+/// A first Slice with no axes input has no axis to split along.
+#[test]
+fn gather_slice_to_split_fusion_refuses_a_first_slice_without_axes() {
+    let (g, w) = split_case(|b| {
+        int64(b, "starts", &[1], &[0]);
+        int64(b, "ends", &[1], &[1]);
+        b.node_in("", SMALL_OPSET, "s", "Slice", &["data", "starts", "ends"], &["s"]);
+        b.output("s");
+        int64(b, "i1", &[], &[1]);
+        gather_out(b, "data", "i1", "g1", 0);
+    });
+    does_not_split(g, w);
+}
+
+/// The output of a Shape and a value of no known shape are no candidates.
+#[test]
+fn gather_slice_to_split_fusion_skips_shapes_and_untyped_values() {
+    let (g, w) = split_case(|b| {
+        b.node_in("", SMALL_OPSET, "shape", "Shape", &["data"], &["shape_out"]);
+        int64(b, "i0", &[], &[0]);
+        int64(b, "i1", &[], &[1]);
+        gather_out(b, "shape_out", "i0", "g0", 0);
+        gather_out(b, "shape_out", "i1", "g1", 0);
+    });
+    does_not_split(g, w);
+    let (g, w) = split_case(|b| {
+        b.input("u", crate::model::ValueType { dtype: DataType::F32, shape: None });
+        int64(b, "i0", &[], &[0]);
+        int64(b, "i1", &[], &[1]);
+        gather_out(b, "u", "i0", "g0", 0);
+        gather_out(b, "u", "i1", "g1", 0);
+    });
+    does_not_split(g, w);
+}
+
+/// A Range and its readers `readers` adds, on a graph input `data` of `[8]`.
+fn range_case(readers: impl FnOnce(&mut Builder)) -> (Graph, Vec<Weight<'static>>) {
+    let mut b = Builder::named("range_case");
+    b.input("data", ty(DataType::F32, &[8]));
+    for (name, v) in [("start", 0i64), ("limit", 8), ("delta", 1)] {
+        int64(&mut b, name, &[], &[v]);
+    }
+    b.node_in("", SMALL_OPSET, "range", "Range", &["start", "limit", "delta"], &["range_out"]);
+    readers(&mut b);
+    infer(b, SMALL_OPSET)
+}
+
+fn does_not_slice(mut g: Graph, mut w: Vec<Weight<'static>>, case: &str) {
+    run(&GatherToSliceFusion, &mut g, &mut w);
+    assert_eq!((count(&g, "Range"), count(&g, "Slice")), (1, 0), "{case}");
+}
+
+#[test]
+fn gather_to_slice_fusion_refuses_other_readers() {
+    let cases: [(&str, fn(&mut Builder)); 3] = [
+        ("two Gathers", |b| {
+            gather_out(b, "data", "range_out", "g0", 0);
+            gather_out(b, "data", "range_out", "g1", 0);
+        }),
+        ("a Cast", |b| {
+            let c = b.node_in("", SMALL_OPSET, "cast", "Cast", &["range_out"], &["c"]);
+            b.attribute(c, "to", AttrValue::Int(i64::from(DataType::F32.format_code())));
+            b.output("c");
+        }),
+        ("the Range as the data", |b| {
+            int64(b, "i0", &[], &[0]);
+            gather_out(b, "range_out", "i0", "g0", 0);
+        }),
+    ];
+    for (case, readers) in cases {
+        let (g, w) = range_case(readers);
+        does_not_slice(g, w, case);
+    }
+}
+
+#[test]
+fn gather_to_slice_fusion_refuses_a_range_of_four_inputs() {
+    let (mut g, w) = range_case(|b| gather_out(b, "data", "range_out", "g0", 0));
+    let range = g.nodes.iter_mut().find(|n| n.op_type == "Range").expect("the Range");
+    range.inputs.push(None);
+    does_not_slice(g, w, "four inputs");
+}
+
+#[test]
+fn gather_to_slice_fusion_refuses_an_untyped_range() {
+    let (mut g, w) = range_case(|b| gather_out(b, "data", "range_out", "g0", 0));
+    let id = g.value_id("range_out").expect("the Range's output");
+    g.values[id as usize].ty = None;
+    does_not_slice(g, w, "untyped");
+}
+
 /// `Range(0, 8, 1) -> Gather(axis 2)` of `[8, 8, 8, 8]`, the Range of `dtype`.
 fn range_gather(opset: i64, dtype: DataType) -> (Graph, Vec<Weight<'static>>) {
     let mut b = Builder::named("range_gather");

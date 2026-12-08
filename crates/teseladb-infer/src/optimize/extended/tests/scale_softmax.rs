@@ -171,6 +171,50 @@ fn bias_softmax_fusion_test_opset13_invalid_axis() {
     assert_eq!(count(&g, &contrib("BiasSoftmax")), 0);
 }
 
+/// An `Add` of inputs of `(dtype, dims)` and a `Softmax` of `opset` and `axis`, the types given and not inferred.
+fn typed_add_softmax(
+    opset: i64,
+    dtype: DataType,
+    s1: &[usize],
+    s2: &[usize],
+    axis: Option<i64>,
+) -> (Graph, Vec<Weight<'static>>) {
+    let mut b = Builder::named("bias_softmax");
+    b.input("input", ty(dtype, s1));
+    b.input("bias", ty(dtype, s2));
+    b.node_in("", opset, "add", "Add", &["input", "bias"], &["add_out"]);
+    let softmax = b.node_in("", opset, "softmax", "Softmax", &["add_out"], &["output"]);
+    if let Some(axis) = axis {
+        b.attribute(softmax, "axis", AttrValue::Int(axis));
+    }
+    b.output("output");
+    (b.graph, b.weights)
+}
+
+#[test]
+fn bias_softmax_fusion_of_types_axes_and_shapes_it_cannot_align() {
+    let f32 = DataType::F32;
+    let no_fusion = [
+        typed_add_softmax(11, DataType::I32, &[2, 4], &[2, 4], None),
+        typed_add_softmax(11, f32, &[2, 4], &[2, 4], Some(5)),
+        typed_add_softmax(11, f32, &[4], &[2, 3, 4], Some(1)),
+        typed_add_softmax(13, f32, &[3, 4], &[2, 1, 4], None),
+    ];
+    for graph in no_fusion {
+        check_no_fusion(&run_bias_softmax(graph, BiasSoftmaxFusion::for_gpu()));
+    }
+    // The default axis of opset 11 is 1.
+    check_fusion_occurs(typed_add_softmax(11, f32, &[2, 4], &[2, 4], None), 1, true);
+    // The bias first: the shorter shape.
+    let g = run_bias_softmax(
+        typed_add_softmax(13, f32, &[4], &[2, 4], None),
+        BiasSoftmaxFusion::for_gpu(),
+    );
+    assert_eq!(count(&g, &contrib("BiasSoftmax")), 1);
+    let fused = g.nodes.iter().find(|n| n.op_type == "BiasSoftmax").expect("the fused node");
+    assert_eq!(g.values[fused.inputs[0].expect("an input") as usize].name, "bias");
+}
+
 /// The scale of `matmul_scale_gen.py`.
 const SCALE_VALUE: f32 = 3.0;
 /// Its opset.
@@ -411,6 +455,28 @@ fn matmul_scale_fusion_double_type() {
     assert_eq!(count(&g, "Mul"), 0);
     assert_eq!(count(&g, "MatMul"), 0);
     assert_eq!(count(&g, &contrib("FusedMatMul")), 1);
+}
+
+/// An excluded divisor, and a scale whose weight holds bytes, are not taken.
+#[test]
+fn matmul_scale_fusion_refuses_an_excluded_divisor_and_a_scale_of_bytes() {
+    let mut b = Builder::named("MatMulScaleTest");
+    b.input("input_0", shape(DataType::F32, &["2", "M", "K"]));
+    b.input("input_1", shape(DataType::F32, &["2", "K", "N"]));
+    b.f32_weight("divisor", &[], &[SCALE_VALUE]);
+    scale_node(&mut b, "scale input_0", "Div", &["input_0", "divisor"], "scaled_input_0");
+    b.node_in("", SCALE_OPSET, "MatMul", "MatMul", &["scaled_input_0", "input_1"], &["output"]);
+    b.output("output");
+    let graph = infer(b, SCALE_OPSET);
+    let (before, g) = run_scale(graph, &MatMulScaleFusion::excluding(&["divisor"]));
+    assert_eq!(op_counts(&g), before);
+    let (g, mut w) = matmul_scale_typed(DataType::F32, SCALE_VALUE.to_le_bytes().to_vec(), 13);
+    let scale = g.value_id("scale").expect("the scale");
+    let tensor = g.initializers.iter().find(|i| i.value == scale).expect("a weight").tensor;
+    w[tensor as usize].dtype = DataType::U8;
+    w[tensor as usize].data = vec![2].into();
+    let (before, g) = run_scale((g, w), &MatMulScaleFusion::default());
+    assert_eq!(op_counts(&g), before);
 }
 
 #[test]

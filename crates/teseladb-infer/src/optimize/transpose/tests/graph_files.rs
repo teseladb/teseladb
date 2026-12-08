@@ -66,7 +66,7 @@ impl Loaded {
         let mut editor = Editor::new(std::mem::take(&mut self.graph));
         let modified = {
             let api = Api::new(&mut editor, &mut self.weights, opset);
-            let mut ctx = Ctx { api, opset, cost_check, cpu: false };
+            let mut ctx = Ctx { api, opset, cost_check };
             optimize_impl(&mut ctx)
         };
         self.graph = editor.into_graph();

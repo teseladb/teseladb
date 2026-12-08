@@ -172,6 +172,62 @@ fn dynamic_quantize_matmul_b_per_column_nd() {
     }
 }
 
+/// `DynamicQuantizeLinear -> MatMulInteger -> Cast -> Mul(a_scale * b_scale) -> Add(bias)` of an input `[2, 3]` and a
+/// weight `[3, 4]`; the MatMulInteger reads the zero point and the Mul the scale of `other_zp` and `other_scale` when
+/// given (the quantizer's then go to an Identity each), and the bias is of `bias` dimensions. Both fusions; the
+/// fused nodes and the Add nodes left.
+fn dynamic_chain(bias: &[usize], other_scale: bool, other_zp: bool) -> (usize, usize, usize) {
+    let mut t = QdqBuilder::new(12, false);
+    let x = t.input(DataType::F32, &[2, 3]);
+    let weight = half_range_i8(&mut t, &[3, 4]);
+    let (quantized, scale, zp) = (t.intermediate(), t.intermediate(), t.intermediate());
+    t.node("DynamicQuantizeLinear", &[&x], &[&quantized, &scale, &zp]);
+    let read = |t: &mut QdqBuilder, own: String, other: bool, dtype: DataType| {
+        if !other {
+            return own;
+        }
+        let kept = t.output();
+        t.node("Identity", &[&own], &[&kept]);
+        t.input(dtype, &[])
+    };
+    let a_scale = read(&mut t, scale, other_scale, DataType::F32);
+    let a_zp = read(&mut t, zp, other_zp, DataType::U8);
+    let (product, cast, scales, mul) =
+        (t.intermediate(), t.intermediate(), t.intermediate(), t.intermediate());
+    t.node("MatMulInteger", &[&quantized, &weight, &a_zp], &[&product]);
+    let node = t.node("Cast", &[&product], &[&cast]);
+    t.attribute(node, "to", AttrValue::Int(i64::from(DataType::F32.format_code())));
+    let b_scale = t.scalar(DataType::F32, 0.5);
+    t.node("Mul", &[&a_scale, &b_scale], &[&scales]);
+    t.node("Mul", &[&scales, &cast], &[&mul]);
+    let n: usize = bias.iter().product();
+    let bias = t.initializer(DataType::F32, bias, &vec![0.25; n]);
+    let output = t.output();
+    t.node("Add", &[&mul, &bias], &[&output]);
+    let (mut g, mut w) = t.build();
+    run(&[&MatMulIntegerToFloatFusion, &DynamicQuantizeMatMulFusion], &mut g, &mut w);
+    (
+        count_in(&g, CONTRIB, "MatMulIntegerToFloat"),
+        count_in(&g, CONTRIB, "DynamicQuantizeMatMul"),
+        count(&g, "Add"),
+    )
+}
+
+#[test]
+fn matmul_integer_to_float_fusion_takes_a_bias_of_one_row_only() {
+    assert_eq!(dynamic_chain(&[4], false, false), (0, 1, 0));
+    assert_eq!(dynamic_chain(&[1, 4], false, false), (0, 1, 0));
+    // A scalar bias and a bias of one column stay an Add.
+    assert_eq!(dynamic_chain(&[], false, false), (0, 1, 1));
+    assert_eq!(dynamic_chain(&[1], false, false), (0, 1, 1));
+}
+
+#[test]
+fn dynamic_quantize_matmul_fusion_needs_the_quantizer_scale_and_zero_point() {
+    assert_eq!(dynamic_chain(&[4], true, false), (1, 0, 0));
+    assert_eq!(dynamic_chain(&[4], false, true), (1, 0, 0));
+}
+
 #[test]
 fn matmul_integer_to_float_fusion_int8_bias_input0() {
     assert_int8_bias_fused(graph_file!("matmul_integer_to_float_int8_bias_initializer_index1"), 1);
@@ -180,4 +236,25 @@ fn matmul_integer_to_float_fusion_int8_bias_input0() {
 #[test]
 fn matmul_integer_to_float_fusion_int8_bias_input1() {
     assert_int8_bias_fused(graph_file!("matmul_integer_to_float_int8_bias_initializer_index0"), 0);
+}
+
+/// A `MatMulIntegerToFloat` of four inputs, no zero point of A, is not fused with its quantizer; one of five, no zero
+/// point of B, is.
+#[test]
+fn dynamic_quantize_matmul_fusion_of_four_or_five_inputs() {
+    use crate::optimize::tests::{Builder, ty};
+    for (inputs, fused) in [(4, 0), (5, 1)] {
+        let mut b = Builder::named("dynamic");
+        b.input("x", ty(DataType::F32, &[2, 3]));
+        b.input("w", ty(DataType::U8, &[3, 4]));
+        b.input("ws", ty(DataType::F32, &[]));
+        b.node_in("", 11, "dql", "DynamicQuantizeLinear", &["x"], &["q", "s", "zp"]);
+        let all = ["q", "w", "s", "ws", "zp"];
+        b.node_in(CONTRIB, 1, "mtf", "MatMulIntegerToFloat", &all[..inputs], &["y"]);
+        b.output("y");
+        let (mut g, mut w) = (b.graph, b.weights);
+        run(&[&DynamicQuantizeMatMulFusion], &mut g, &mut w);
+        assert_eq!(count_in(&g, CONTRIB, "DynamicQuantizeMatMul"), fused, "{inputs} inputs");
+        assert_eq!(count(&g, "DynamicQuantizeLinear"), 1 - fused, "{inputs} inputs");
+    }
 }

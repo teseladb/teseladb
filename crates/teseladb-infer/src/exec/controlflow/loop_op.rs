@@ -112,7 +112,7 @@ impl Loop {
         ctx: &mut KernelContext<'_>,
         body: &Graph,
         held: &mut Held,
-    ) -> Result<i64, KernelError> {
+    ) -> Result<(), KernelError> {
         let max_trip_count = scalar_input::<i64>(ctx, 0, "M")?.unwrap_or(i64::MAX);
         let mut condition = scalar_input::<bool>(ctx, 1, "cond")?.unwrap_or(true);
         let mut iteration: i64 = 0;
@@ -159,16 +159,17 @@ impl Loop {
             condition = next_condition?;
             iteration += 1;
         }
-        Ok(iteration)
+        Ok(())
     }
 
-    /// Scan output `index` (among the scan outputs) from its per-iteration values, one after the other.
+    /// Scan output `index` (among the scan outputs) from its per-iteration values, `first` and the rest of `values`
+    /// (which starts with it), one after the other.
     fn concatenate(
         ctx: &mut KernelContext<'_>,
         output: usize,
+        first: &Tensor<'static>,
         values: &[Tensor<'static>],
     ) -> Result<(), KernelError> {
-        let Some(first) = values.first() else { return Ok(()) };
         let per_iteration = *first.shape();
         let mut dims = vec![values.len()];
         dims.extend_from_slice(per_iteration.dims());
@@ -187,12 +188,12 @@ impl Loop {
         Ok(())
     }
 
-    /// The outputs once the iterations ended.
+    /// The outputs once the iterations ended. Each iteration gave one value to every scan output, so a scan output
+    /// without values is that of a Loop that ran no iteration.
     fn finish(
         &self,
         ctx: &mut KernelContext<'_>,
         body: &Graph,
-        iterations: i64,
         held: &mut Held,
     ) -> Result<(), KernelError> {
         let carried = match held.carried.take() {
@@ -218,12 +219,15 @@ impl Loop {
         for (j, values) in scans.into_iter().enumerate() {
             let output = self.carried + j;
             if result.is_ok() {
-                result = if iterations == 0 {
-                    let mut dims = vec![0];
-                    dims.extend(declared_dims(body, body.outputs[output + 1]).unwrap_or_default());
-                    shape(&dims).and_then(|s| ctx.required_output(output, s).map(|_| ()))
-                } else {
-                    Loop::concatenate(ctx, output, &values)
+                result = match values.first() {
+                    Some(first) => Loop::concatenate(ctx, output, first, &values),
+                    None => {
+                        let mut dims = vec![0];
+                        dims.extend(
+                            declared_dims(body, body.outputs[output + 1]).unwrap_or_default(),
+                        );
+                        shape(&dims).and_then(|s| ctx.required_output(output, s).map(|_| ()))
+                    }
                 };
             }
             release_all(values, ctx.memory());
@@ -237,9 +241,8 @@ impl OpKernel for Loop {
         let body = subgraph(ctx.node(), BODY)?;
         let scans = ctx.output_count().saturating_sub(self.carried);
         let mut held = Held { carried: None, scans: (0..scans).map(|_| Vec::new()).collect() };
-        let result = self
-            .iterate(ctx, body, &mut held)
-            .and_then(|iterations| self.finish(ctx, body, iterations, &mut held));
+        let result =
+            self.iterate(ctx, body, &mut held).and_then(|()| self.finish(ctx, body, &mut held));
         held.release(ctx.memory());
         result
     }

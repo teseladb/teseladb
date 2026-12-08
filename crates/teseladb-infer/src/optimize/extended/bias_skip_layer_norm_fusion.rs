@@ -133,23 +133,16 @@ impl GraphTransformer for BiasSkipLayerNormFusion {
         level: usize,
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
+        // A node a fusion removed is skipped by both steps.
         for sln in graph.topological_order() {
-            if graph.node(sln).is_none() {
-                continue;
-            }
             modified |= recurse(self, graph, weights, sln, level)?;
-            let Some(node) = graph.node(sln) else { continue };
-            if !is_supported_optype_version_and_domain(
-                node,
-                "SkipLayerNormalization",
-                &[1],
-                CONTRIB,
-            ) || node.inputs.len() != INPUTS_WITHOUT_BIAS
-            {
+            let Some(node) = graph.node(sln).filter(|n| {
+                is_supported_optype_version_and_domain(n, "SkipLayerNormalization", &[1], CONTRIB)
+                    && n.inputs.len() == INPUTS_WITHOUT_BIAS
+            }) else {
                 continue;
-            }
+            };
             let Some(m) = find_bias_add(graph, weights, sln) else { continue };
-            let Some(node) = graph.node(sln) else { continue };
             let mut inputs = node.inputs.clone();
             inputs.push(input_at(graph, m.add, m.bias_input));
             inputs[m.sln_input] = input_at(graph, m.add, 1 - m.bias_input);

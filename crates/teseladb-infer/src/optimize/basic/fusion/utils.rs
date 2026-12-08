@@ -21,12 +21,6 @@ pub(super) fn known_size(graph: &Editor, value: Option<u32>) -> Option<usize> {
     })
 }
 
-/// Whether a value has `rank` dimensions, all of a known size, as the original's `IsShapeKnownOnAllDims`.
-pub(super) fn is_shape_known_on_all_dims(graph: &Editor, value: Option<u32>, rank: usize) -> bool {
-    dims(graph, value)
-        .is_some_and(|d| d.len() == rank && d.iter().all(|x| matches!(x, Dim::Value(_))))
-}
-
 /// Whether two shapes have the same rank, at least one dimension and the same known size on each, as the original's
 /// `CompareShape`.
 pub(super) fn compare_shape(a: &[Dim], b: &[Dim]) -> bool {

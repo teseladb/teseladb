@@ -49,6 +49,28 @@ fn qdq_pair_of_different_zero_points_stays() {
     assert!(!run(&[&QdqS8ToU8Transformer { weights_to_u8: false }], &mut g, &mut w));
 }
 
+/// A Q and a DQ of `i8` zero points of `q_zp` and `dq_zp` values, per axis when there are several.
+fn qdq_pair_of_zero_points(q_zp: &[f64], dq_zp: &[f64]) -> bool {
+    let mut t = QdqBuilder::new(13, false);
+    let input = t.input(DataType::F32, &[2, 2]);
+    let (q, output) = (t.intermediate(), t.output());
+    let q_scale = t.initializer(DataType::F32, &[q_zp.len()], &vec![0.5; q_zp.len()]);
+    let q_zero_point = t.initializer(DataType::I8, &[q_zp.len()], q_zp);
+    t.node(Q_OP_NAME, &[&input, &q_scale, &q_zero_point], &[&q]);
+    let dq_scale = t.initializer(DataType::F32, &[dq_zp.len()], &vec![0.5; dq_zp.len()]);
+    let dq_zero_point = t.initializer(DataType::I8, &[dq_zp.len()], dq_zp);
+    t.node(DQ_OP_NAME, &[&q, &dq_scale, &dq_zero_point], &[&output]);
+    let (mut g, mut w) = t.build();
+    run(&[&QdqS8ToU8Transformer { weights_to_u8: false }], &mut g, &mut w)
+}
+
+#[test]
+fn qdq_pair_of_zero_points_per_axis_stays() {
+    assert!(!qdq_pair_of_zero_points(&[1.0, 1.0], &[1.0, 1.0]));
+    assert!(!qdq_pair_of_zero_points(&[1.0], &[1.0, 1.0]));
+    assert!(qdq_pair_of_zero_points(&[1.0], &[1.0]));
+}
+
 /// The original's `RunQDQOmittedDQZeroPointTest`: a Q of zero point 0 and a DQ without one, left out or as an empty
 /// input; both take one shared `u8` zero point of 128.
 fn qdq_omitted_dq_zero_point(use_explicit_empty_input: bool) {

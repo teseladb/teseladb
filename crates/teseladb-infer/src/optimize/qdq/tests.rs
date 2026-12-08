@@ -14,6 +14,7 @@ mod drop;
 mod ensure_unique_dq;
 mod final_cleanup;
 mod fused_weights;
+mod groups;
 mod level2_matmul;
 mod level2_rules;
 mod malformed;
@@ -23,6 +24,9 @@ mod qlinear;
 mod qlinear_ops;
 mod quant_fusion;
 mod s8_to_u8;
+mod selector_checks;
+mod selector_kinds;
+mod selector_params;
 mod selectors;
 mod weight_bias;
 mod where_dummy_dq;
@@ -367,7 +371,21 @@ pub(super) struct Options {
 
 /// The optimizers of quantization of the original's level 1, after the unique DQ nodes the session ensures before
 /// the levels, in its order; then `extra`, as the original's tester registers a transformer at the level it checks.
+/// Every one-change copy of the graph runs them first and must still pass the graph's checks (FR-126, T374).
 pub(super) fn level1(
+    graph: &mut Graph,
+    weights: &mut Vec<Weight<'_>>,
+    options: Options,
+    extra: &[&dyn GraphTransformer],
+) {
+    crate::optimize::mutation_tests::sweep_mutations(graph, weights, &|g, w| {
+        level1_once(g, w, options, extra);
+    });
+    level1_once(graph, weights, options, extra);
+}
+
+/// One run of [`level1`] over the graph.
+fn level1_once(
     graph: &mut Graph,
     weights: &mut Vec<Weight<'_>>,
     options: Options,
@@ -409,8 +427,17 @@ pub(super) fn with_selector_actions(t: QdqBuilder, int8: bool) -> Graph {
 /// its order: the rules that fuse a Clip or a Relu into the Q after it, the turn of signed 8-bit pairs into unsigned
 /// ones and the selectors and actions, the fusions of the integer matrix products and the final cleanup of DQ and Q
 /// pairs.
+/// Every one-change copy of the graph runs them first and must still pass the graph's checks (FR-126, T374).
 pub(super) fn level2(graph: &mut Graph, weights: &mut Vec<Weight<'_>>, options: Options) {
-    level1(graph, weights, options, &[]);
+    crate::optimize::mutation_tests::sweep_mutations(graph, weights, &|g, w| {
+        level2_once(g, w, options);
+    });
+    level2_once(graph, weights, options);
+}
+
+/// One run of [`level2`] over the graph.
+fn level2_once(graph: &mut Graph, weights: &mut Vec<Weight<'_>>, options: Options) {
+    level1_once(graph, weights, options, &[]);
     let mut rules = RuleBasedTransformer::new("Level2_RuleBasedTransformer");
     rules.register(Box::new(ClipQuantFusion));
     rules.register(Box::new(ReluQuantFusion));

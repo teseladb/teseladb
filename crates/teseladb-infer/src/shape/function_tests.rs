@@ -16,12 +16,22 @@ use super::function::{
     FunctionError, FunctionSource, MAX_FUNCTION_DEPTH, body_graph, expand, expand_model,
 };
 use super::parser::Parser;
-use super::parser::proto::FunctionText;
+use super::parser::proto::{AttrText, AttrTextValue, FunctionText};
 use crate::model::section::write_section;
 use crate::model::{
     AttrValue, Attribute, Graph, GraphError, Model, Node, Opset, TensorValue, ValueType,
 };
 use crate::schema::{self, OpSchema};
+
+mod calls;
+
+/// The function's attribute a body attribute refers to, if it is a reference.
+fn ref_attr_name(a: &AttrText) -> Option<&str> {
+    match &a.value {
+        AttrTextValue::Ref { name, .. } => Some(name),
+        _ => None,
+    }
+}
 
 fn op(name: &str, since: i64) -> &'static OpSchema {
     schema::registry::all()
@@ -99,7 +109,7 @@ fn the_body_of_an_opset_is_the_newest_not_newer_than_it() {
     let at13 = function_body(mvn, Some(13)).expect("a body at 13");
     assert_eq!(at13.opset_import[0].version, 13);
     assert_eq!(at13.nodes[2].op_type, "ReduceMean");
-    assert_eq!(at13.nodes[2].attributes[0].ref_attr_name.as_deref(), Some("axes"));
+    assert_eq!(ref_attr_name(&at13.nodes[2].attributes[0]), Some("axes"));
     let newest = function_body(mvn, None).expect("the newest body");
     assert_eq!(newest.opset_import[0].version, 18);
     assert_eq!(newest.nodes[3].inputs, ["X", "axes"]);
@@ -120,15 +130,13 @@ fn a_body_older_than_the_opset_needs_the_same_schemas_at_both() {
 fn the_function_lists_the_schema_attributes_and_keeps_their_references() {
     let selu = function_body(op("Selu", 22), None).expect("a body");
     assert_eq!(selu.attribute, ["alpha", "gamma"]);
-    let refs: Vec<&str> = selu
-        .nodes
-        .iter()
-        .flat_map(|n| &n.attributes)
-        .filter_map(|a| a.ref_attr_name.as_deref())
-        .collect();
+    let refs: Vec<&str> =
+        selu.nodes.iter().flat_map(|n| &n.attributes).filter_map(ref_attr_name).collect();
     assert_eq!(refs, ["alpha", "gamma"]);
     let range = function_body(op("Range", 11), None).expect("a body");
-    let body = range.nodes[8].attributes[0].g.as_ref().expect("the loop body");
+    let AttrTextValue::Graph(body) = &range.nodes[8].attributes[0].value else {
+        panic!("the loop body")
+    };
     assert_eq!(body.inputs.len(), 3);
 }
 
@@ -714,8 +722,8 @@ fn a_loaded_model_carries_its_functions_until_they_are_expanded() {
         (f.domain.as_str(), f.name.as_str(), f.overload.as_str()),
         ("local", "myfun", "plus")
     );
-    assert_eq!(f.attribute_proto[0].f, 1.0);
-    assert_eq!(f.nodes[0].attributes[0].ref_attr_name.as_deref(), Some("a"));
+    assert_eq!(f.attribute_proto[0].value, AttrTextValue::Float(1.0));
+    assert_eq!(ref_attr_name(&f.nodes[0].attributes[0]), Some("a"));
     assert_eq!(loaded.graph.nodes[0].overload, "plus");
     assert_eq!(write_section(&loaded), Err(GraphError::FunctionsNotExpanded { count: 1 }));
     let out = expand_model(&loaded).expect("expands");
@@ -766,8 +774,11 @@ fn cast_like_resolves_and_builds_a_cast_to_the_target_type() {
         (cast.op_type.as_str(), cast.inputs.as_slice()),
         ("Cast", &["input".to_string()][..])
     );
-    assert_eq!((cast.attributes[0].name.as_str(), cast.attributes[0].i), ("to", 7));
-    assert_eq!(cast.attributes[1].ref_attr_name.as_deref(), Some("saturate"));
+    assert_eq!(
+        (cast.attributes[0].name.as_str(), &cast.attributes[0].value),
+        ("to", &AttrTextValue::Int(7))
+    );
+    assert_eq!(ref_attr_name(&cast.attributes[1]), Some("saturate"));
     let s15 = schema::schema("CastLike", 15, STD).expect("15").schema;
     let f = context_body(s15, Some(15), &BuildContext::new(&call, &types)).expect("a body");
     assert_eq!(f.nodes[0].attributes.len(), 1, "no saturate at 15");
@@ -855,6 +866,38 @@ fn a_builder_serves_later_opsets_with_the_opset_requested() {
     assert_eq!(at21.opset_import[0].version, 21);
 }
 
+/// A Gelu of another approximation than `tanh` builds the `Erf` form; a normalization whose `stash_type` its builder
+/// does not take has no body, one of bfloat16 has; a schema of another domain has no builder.
+#[test]
+fn builders_read_their_attributes_and_refuse_a_stash_type_they_do_not_take() {
+    use super::builders::has_context_function;
+    use crate::tensor::DataType;
+    let call = |op: &str, version, attributes: Vec<Attribute>| Node {
+        op_type: op.into(),
+        version,
+        inputs: vec![Some(0), Some(1)],
+        outputs: vec![Some(2)],
+        attributes,
+        ..call_of_nothing()
+    };
+    let string = |name: &str, v: &str| Attribute {
+        name: name.into(),
+        value: AttrValue::String(v.as_bytes().to_vec()),
+    };
+    let int = |name: &str, v: i64| Attribute { name: name.into(), value: AttrValue::Int(v) };
+    let types = [typed(DataType::F32), typed(DataType::F32)];
+    let gelu = schema_body(&call("Gelu", 20, vec![string("approximate", "none")]), &types)
+        .expect("a body");
+    assert!(gelu.nodes.iter().any(|n| n.op_type == "Erf"), "the Erf form");
+    let layer = |stash| call("LayerNormalization", 17, vec![int("stash_type", stash)]);
+    assert!(schema_body(&layer(16), &types).is_some(), "bfloat16");
+    assert!(schema_body(&layer(7), &types).is_none(), "int64");
+    let rms = call("RMSNormalization", 23, vec![int("stash_type", 7)]);
+    assert!(schema_body(&rms, &types).is_none(), "int64");
+    let contrib = schema::schema("Gelu", 1, teseladb_names::ONNX_DOMAIN_CONTRIB).expect("in scope");
+    assert!(!has_context_function(contrib.schema));
+}
+
 // The bodies the pinned format gives fixed calls (compat `embed/reference/onnx/function_bodies.py`): each one is
 // compared with the body built here, node by node.
 
@@ -907,21 +950,18 @@ fn unknown_shape(rank: usize) -> crate::tensor::SymbolicShape {
     SymbolicShape::new(vec![Dim::Unknown; rank]).expect("a shape")
 }
 
-/// A node with each attribute keeping only the field of its type. The reference is printed and read back, and the
-/// format's parser keeps the integer of `alpha: float = 1` beside its float (`OnnxParser::Parse` of an attribute),
-/// a field no reader of a float attribute looks at; the printer writes floats with six significant digits, so floats
-/// are compared at that precision.
+/// A node with its floats at six significant digits: the reference is printed and read back, and the printer writes
+/// floats with six significant digits, so floats are compared at that precision.
 fn by_type(n: &super::parser::proto::NodeText) -> super::parser::proto::NodeText {
-    use crate::schema::AttrType;
     let six = |v: f32| format!("{v:.5e}").parse::<f32>().expect("a float");
     let mut n = n.clone();
     for a in &mut n.attributes {
-        if a.ty == Some(AttrType::Float) {
-            a.i = 0;
-        }
-        a.f = six(a.f);
-        if let Some(t) = a.t.as_mut() {
-            t.float_data = t.float_data.iter().map(|&v| six(v)).collect();
+        match &mut a.value {
+            AttrTextValue::Float(f) => *f = six(*f),
+            AttrTextValue::Tensor(t) => {
+                t.float_data = t.float_data.iter().map(|&v| six(v)).collect();
+            }
+            _ => {}
         }
     }
     n

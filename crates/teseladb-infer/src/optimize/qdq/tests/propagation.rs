@@ -277,6 +277,21 @@ fn qdq_propagation_q_no_parent() {
     }
 }
 
+/// The Transpose before the Q reads a weight: the pair goes between the weight and the Transpose.
+#[test]
+fn qdq_propagation_q_backward_to_a_weight() {
+    let build = |t: &mut QdqBuilder| {
+        let weight = t.initializer(DataType::F32, &[1, 2, 2, 1], &[0.5, 0.25, 0.125, 1.0]);
+        let output = t.output();
+        let transpose_output = t.intermediate();
+        transpose(t, &weight, &transpose_output, &[0, 2, 3, 1]);
+        t.q(&transpose_output, 0.0035, Some((U8, 135.0)), &output);
+    };
+    let (q, dq) = qdq_keys(false);
+    let g = level1_of(build, 12, false);
+    assert_eq!(op_types_in_order(&g), vec![q.clone(), dq, "Transpose".to_string(), q]);
+}
+
 #[test]
 fn qdq_propagation_dq_no_children() {
     for contrib in [false, true] {

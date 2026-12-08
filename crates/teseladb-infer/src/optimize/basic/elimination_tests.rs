@@ -146,6 +146,11 @@ fn rules(rule: Box<dyn RewriteRule>) -> RuleBasedTransformer {
 }
 
 fn run(transformers: &[&dyn GraphTransformer], graph: &mut Graph, weights: &mut Vec<Weight<'_>>) {
+    // Every copy of the graph with one change ([`crate::optimize::mutation_tests`]) is rewritten, or refused with an
+    // error, into a graph that still passes its checks.
+    crate::optimize::mutation_tests::sweep_mutations(graph, weights, &|g, w| {
+        let _refused = apply_transformers(transformers, g, w, STEPS);
+    });
     apply_transformers(transformers, graph, weights, STEPS).expect("the transformers apply");
     let model = Model { opsets: Vec::new(), graph: graph.clone(), functions: Vec::new() };
     check_model(&model, weights.len(), &GraphLimits::default())
@@ -827,6 +832,36 @@ fn cse(graph: &mut Graph, weights: &mut Vec<Weight<'_>>) {
         .expect("the transformer applies");
 }
 
+/// Two ConstantOfShape nodes of the same shape: merged when their values are the same tensor of one element, kept
+/// for another value, another type, or a tensor of more elements (026 T374).
+#[test]
+fn cse_compares_tensor_attributes_of_one_element() {
+    use crate::model::TensorValue;
+    let tensor = |dtype: DataType, dims: &[usize], data: &[u8]| {
+        AttrValue::Tensor(TensorValue::Inline { dtype, dims: dims.to_vec(), data: data.to_vec() })
+    };
+    let one = tensor(DataType::F32, &[1], &1f32.to_le_bytes());
+    let cases = [
+        (one.clone(), 1),
+        (tensor(DataType::F32, &[1], &2f32.to_le_bytes()), 2),
+        (tensor(DataType::I32, &[1], &1i32.to_le_bytes()), 2),
+        (tensor(DataType::F32, &[2], &[1f32.to_le_bytes(), 1f32.to_le_bytes()].concat()), 2),
+    ];
+    for (other, left) in cases {
+        let mut b = Builder::named("constant_of_shape");
+        b.input("shape", ty(DataType::I64, &[2]));
+        let first = b.node("first", "ConstantOfShape", &["shape"], &["a"]);
+        b.attribute(first, "value", one.clone());
+        let second = b.node("second", "ConstantOfShape", &["shape"], &["b"]);
+        b.attribute(second, "value", other.clone());
+        b.node("sum", "Sum", &["a", "b"], &["y"]);
+        b.output("y");
+        let (mut g, mut w) = (b.graph, b.weights);
+        cse(&mut g, &mut w);
+        assert_eq!(count(&g, "ConstantOfShape"), left, "{other:?}");
+    }
+}
+
 #[test]
 fn cse_graph_output() {
     let (mut g, mut w) = load_graph(graph_file!("cse_graph_output"));
@@ -920,4 +955,25 @@ fn cse_simple_test() {
     assert_eq!(count(&g, "MatMul"), 1);
     assert_eq!(count(&g, "Add"), 2);
     assert_eq!(count(&g, "Relu"), 1);
+}
+
+/// The original's identity elimination keeps an Identity after its `YieldOp`, of its training graphs; the graph
+/// runtime contract leaves that operator out and a graph with it is refused before the optimizer sees it.
+#[test]
+fn a_graph_with_a_yield_op_is_refused_before_the_optimizer() {
+    let mut b = Builder::named("yield");
+    b.input("x", ty(DataType::F32, &[2]));
+    b.node_in(teseladb_names::ONNX_DOMAIN_CONTRIB, 1, "yield", "YieldOp", &["x"], &["y"]);
+    b.node("identity", "Identity", &["y"], &["z"]);
+    b.output("z");
+    let model = Model {
+        opsets: vec![
+            Opset { domain: String::new(), version: 17 },
+            Opset { domain: teseladb_names::ONNX_DOMAIN_CONTRIB.into(), version: 1 },
+        ],
+        graph: b.graph,
+        functions: Vec::new(),
+    };
+    let refused = infer_model(&model, &b.weights).expect_err("refused");
+    assert_eq!(refused.op_type, "YieldOp", "{refused:?}");
 }

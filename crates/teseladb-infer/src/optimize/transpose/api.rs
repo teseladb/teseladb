@@ -171,6 +171,12 @@ impl<'e, 'w, 'a> Api<'e, 'w, 'a> {
         self.node(n).inputs.clone()
     }
 
+    /// Input `k` of a node; `None` for one it does not read, as a malformed node of fewer inputs than its operator.
+    #[must_use]
+    pub fn input(&self, n: usize, k: usize) -> Option<u32> {
+        self.node(n).inputs.get(k).copied().flatten()
+    }
+
     /// The outputs of a node; `None` for one it does not write.
     #[must_use]
     pub fn outputs(&self, n: usize) -> Vec<Option<u32>> {
@@ -199,15 +205,6 @@ impl<'e, 'w, 'a> Api<'e, 'w, 'a> {
     #[must_use]
     pub fn attr_int_or(&self, n: usize, name: &str, default: i64) -> i64 {
         self.attr_int(n, name).unwrap_or(default)
-    }
-
-    /// A string attribute of a node.
-    #[must_use]
-    pub fn attr_string(&self, n: usize, name: &str) -> Option<String> {
-        self.node(n)
-            .attribute(name)
-            .and_then(Attribute::as_string)
-            .map(|s| String::from_utf8_lossy(s).into_owned())
     }
 
     /// An attribute of integers of a node.
@@ -309,11 +306,14 @@ impl<'e, 'w, 'a> Api<'e, 'w, 'a> {
         self.set_dims(value, dims);
     }
 
-    /// The shape of a value becomes its dimensions in the order of `perm`.
+    /// The shape of a value becomes its dimensions in the order of `perm`. A shape of another rank than `perm` is stale
+    /// (its node changed after the types were inferred): the shape becomes unknown.
     pub fn permute_dims(&mut self, value: u32, perm: &[i64]) {
         let Some(dims) = self.dims(value) else { return };
-        let new = perm.iter().map(|&p| dims[index(p)].clone()).collect();
-        self.set_dims(value, Some(new));
+        let new = (dims.len() == perm.len())
+            .then(|| perm.iter().map(|&p| dims.get(index(p)).cloned()).collect::<Option<Vec<_>>>())
+            .flatten();
+        self.set_dims(value, new);
     }
 
     /// The shape of a value gets a dimension of 1 at each of `axes`, positive and of the new rank.
@@ -442,18 +442,6 @@ impl<'e, 'w, 'a> Api<'e, 'w, 'a> {
         self.create_node(name, op, inputs, outputs, domain)
     }
 
-    /// Adds a copy of a node, of operator `op` of `domain`, reading its inputs and with its attributes; its index.
-    pub fn copy_node(&mut self, source: usize, op: &str, domain: &str) -> usize {
-        let src = self.node(source).clone();
-        let n = self.create_node(&src.name, op, &src.inputs, src.outputs.len(), domain);
-        let node = self.node_mut(n);
-        node.attributes = src.attributes;
-        if normalize_domain(domain) == normalize_domain(&src.domain) {
-            node.version = src.version;
-        }
-        n
-    }
-
     /// Removes a node nothing reads.
     pub fn remove_node(&mut self, n: usize) {
         self.editor.remove_node(n);
@@ -488,20 +476,20 @@ impl<'e, 'w, 'a> Api<'e, 'w, 'a> {
         )
     }
 
-    /// Output `src_idx` of `src` becomes output `dst_idx` of `dst`, with its readers; `src` gets a new value there.
-    pub fn move_output(&mut self, src: usize, src_idx: usize, dst: usize, dst_idx: usize) {
+    /// Output `src_idx` of `src` becomes output `dst_idx` of `dst`, with its readers; `src` gets a new value there, which
+    /// is returned.
+    pub fn move_output(&mut self, src: usize, src_idx: usize, dst: usize, dst_idx: usize) -> u32 {
         let value = self.node(src).outputs[src_idx];
         self.node_mut(dst).outputs[dst_idx] = value;
         let base = self.node(src).name.clone();
         let fresh = self.editor.add_value(&base, None);
         self.node_mut(src).outputs[src_idx] = Some(fresh);
+        fresh
     }
 
     /// `dst` takes the type and shape of `src`, when `src` has one.
     pub fn copy_value_info(&mut self, src: u32, dst: u32) {
         let Some(ty) = self.value_ref(src).and_then(|v| v.ty.clone()) else { return };
-        if let Some(v) = self.editor.values.get_mut(dst as usize) {
-            v.ty = Some(ty);
-        }
+        self.editor.values[dst as usize].ty = Some(ty);
     }
 }

@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use super::OptimizeError;
-use super::graph_edit::{Editor, is_scalar};
+use super::graph_edit::{Editor, is_scalar, since_version};
 use super::node_unit::{NodeGroup, NodeUnit, NodeUnitType, is_qdq_pair_supported};
 use super::rule::{
     GraphTransformer, RewriteRule, RuleBasedTransformer, RuleEffect, apply_transformer,
@@ -26,6 +26,8 @@ use crate::model::{
     AttrValue, Attribute, Graph, Initializer, Model, Node, Value, ValueType, Weight,
 };
 use crate::tensor::{DataType, Dim, SymbolicShape};
+
+mod selector_moves;
 
 /// Builds a graph by hand, as the original's tests build theirs with `Graph::AddNode`.
 #[derive(Default)]
@@ -229,7 +231,7 @@ fn update_subgraph_when_removing_node(nested: bool) {
     let graph = removal_graph(true, nested);
     let mut editor = Editor::new(graph);
     assert!(editor.can_remove_node(1));
-    assert!(editor.remove_node_and_merge(1));
+    editor.remove_node_and_merge(editor.removable_node(1).expect("removable"));
     let graph = editor.into_graph();
     let if_node = node_named(&graph, "if");
     let first_output = name_of(&graph, node_named(&graph, "id_0").outputs[0]).to_string();
@@ -284,7 +286,7 @@ fn multi_edge_removal_nodes() {
     assert_eq!(editor.input_edges(2).len(), 1);
     assert_eq!(editor.output_edges(2).len(), 2);
 
-    assert!(editor.remove_node_and_merge(2));
+    editor.remove_node_and_merge(editor.removable_node(2).expect("removable"));
     assert_eq!(editor.node_count(), 4);
     assert_eq!(editor.output_edges(0).len(), 3);
     for i in [3, 4] {
@@ -296,7 +298,7 @@ fn multi_edge_removal_nodes() {
         );
     }
 
-    assert!(editor.remove_node_and_merge(0));
+    editor.remove_node_and_merge(editor.removable_node(0).expect("removable"));
     assert_eq!(editor.node_count(), 3);
     for i in [1, 3, 4] {
         let input = editor.node(i).expect("the node").inputs[0].expect("an input");
@@ -321,10 +323,10 @@ fn multi_output_remove_node() {
     // Both outputs of do_0 are read downstream.
     assert!(!editor.can_remove_node(0));
     assert!(editor.can_remove_node(1));
-    assert!(editor.remove_node_and_merge(1));
+    editor.remove_node_and_merge(editor.removable_node(1).expect("removable"));
     assert!(!editor.is_output_used(0, 0));
     assert!(editor.can_remove_node(0));
-    assert!(editor.remove_node_and_merge(0));
+    editor.remove_node_and_merge(editor.removable_node(0).expect("removable"));
     assert_checks(&editor.into_graph(), &[]);
 }
 
@@ -507,7 +509,7 @@ impl RewriteRule for DummyRewriteRule {
         self.targets
     }
 
-    fn satisfy_condition(&self, _: &Editor, _: &[Weight<'_>], _: usize) -> bool {
+    fn satisfy_condition(&self, _: &Editor, _: &[Weight<'_>], _: usize, _: &Node) -> bool {
         true
     }
 
@@ -534,7 +536,7 @@ impl RewriteRule for RemoveIdentity {
         &["Identity"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, _: &Node) -> bool {
         graph.can_remove_node(node)
     }
 
@@ -544,12 +546,108 @@ impl RewriteRule for RemoveIdentity {
         _: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        Ok(if graph.remove_node_and_merge(node) {
-            RuleEffect::RemovedCurrentNode
-        } else {
-            RuleEffect::None
+        Ok(match graph.removable_node(node) {
+            Some(removable) => {
+                graph.remove_node_and_merge(removable);
+                RuleEffect::RemovedCurrentNode
+            }
+            None => RuleEffect::None,
         })
     }
+}
+
+/// Removes every Identity it can but says it changed the rest of the graph, so the rules after it still run.
+struct RemoveIdentityQuietly;
+
+impl RewriteRule for RemoveIdentityQuietly {
+    fn name(&self) -> &str {
+        "RemoveIdentityQuietly"
+    }
+
+    fn target_op_types(&self) -> &[&str] {
+        &["Identity"]
+    }
+
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, _: &Node) -> bool {
+        graph.can_remove_node(node)
+    }
+
+    fn apply(
+        &self,
+        graph: &mut Editor,
+        _: &mut Vec<Weight<'_>>,
+        node: usize,
+    ) -> Result<RuleEffect, OptimizeError> {
+        if let Some(removable) = graph.removable_node(node) {
+            graph.remove_node_and_merge(removable);
+        }
+        Ok(RuleEffect::ModifiedRestOfGraph)
+    }
+}
+
+#[test]
+fn editor_finds_nodes_with_their_indices() {
+    let editor = Editor::new(identity_chain().graph);
+    let index_of = |op: &str| {
+        editor.node_indices().into_iter().find(|&i| editor.node(i).is_some_and(|n| n.op_type == op))
+    };
+    let (abs, neg) = (index_of("Abs").expect("abs"), index_of("Neg").expect("neg"));
+    let version = since_version(editor.node(abs).expect("abs")).expect("resolves");
+    assert!(editor.op_node(abs, "Abs", &[version], "").is_some());
+    assert!(editor.op_node(abs, "Abs", &[], "").is_none());
+    assert!(editor.op_node(abs, "Neg", &[version], "").is_none());
+    assert!(editor.op_node(usize::MAX, "Abs", &[version], "").is_none());
+    let (reader, node) = editor.single_reader(abs).expect("one reader");
+    assert_eq!(node.op_type, "Identity");
+    assert_eq!(editor.input_node_ref(reader, 0).map(|(i, _)| i), Some(abs));
+    assert!(editor.single_reader(neg).is_none());
+    assert!(editor.input_node_ref(abs, 0).is_none());
+    assert_eq!(editor.found_node(abs, "t").ok().map(|n| n.op_type.as_str()), Some("Abs"));
+    let gone = editor.found_node(usize::MAX, "t").expect_err("no such node");
+    assert!(gone.to_string().contains("gone"), "{gone}");
+}
+
+/// A node removed, or an index no node had, is no node to the Editor: its edits leave the graph as it was and its
+/// questions answer no.
+#[test]
+fn editor_takes_a_removed_node_as_none() {
+    let mut editor = Editor::new(identity_chain().graph);
+    let ids: Vec<usize> = editor.indexed_nodes().map(|(i, _)| i).collect();
+    let (abs, id0, neg) = (ids[0], ids[1], ids[3]);
+    assert!(editor.remove_node(id0));
+    let before = editor.indexed_nodes().count();
+    for gone in [id0, usize::MAX] {
+        assert!(editor.input_edges(gone).is_empty());
+        assert!(!editor.can_remove_node(gone));
+        assert_eq!(editor.removable_node(gone), None);
+        assert!(!editor.can_replace_node_with_initializer(gone, "w"));
+        editor.replace_node_input(gone, 0, 0);
+        editor.finalize_node_fusion(gone, gone);
+        editor.finalize_fusion(&[gone], gone);
+        editor.edit_node(gone, |_| panic!("no node to edit"));
+    }
+    let mut edited = false;
+    editor.edit_node(abs, |_| edited = true);
+    assert!(edited);
+    assert_eq!(editor.indexed_nodes().count(), before);
+    assert!(editor.node(abs).is_some() && editor.node(neg).is_some());
+}
+
+#[test]
+fn rule_after_one_that_removed_the_node_does_not_run() {
+    let b = identity_chain();
+    let later = DummyRewriteRule::new("Later", &["Identity"]);
+    let later_count = Rc::clone(&later.invoked);
+    let mut editor = Editor::new(b.graph);
+    let mut weights = b.weights;
+    let mut transformer = RuleBasedTransformer::new("t");
+    transformer.register(Box::new(RemoveIdentityQuietly));
+    transformer.register(Box::new(later));
+    assert!(transformer.apply_impl(&mut editor, &mut weights, 0).expect("applies"));
+    assert_eq!(later_count.get(), 0);
+    let graph = editor.into_graph();
+    let ops: Vec<&str> = graph.nodes.iter().map(|n| n.op_type.as_str()).collect();
+    assert_eq!(ops, ["Abs", "Neg"]);
 }
 
 fn identity_chain() -> Builder {
@@ -783,6 +881,149 @@ fn node_group_refuses_a_quantized_output_that_is_a_graph_output() {
     let editor = Editor::new(b.graph);
     let group = NodeGroup { dq_nodes: vec![0], q_nodes: vec![2], target: 1, redundant_clip: None };
     assert!(NodeUnit::group(&editor, &group).is_err());
+}
+
+/// The name of a value of a unit and of its scale.
+type IoName = (String, Option<String>);
+
+/// The value names of the inputs or outputs of a unit and of their scales.
+fn unit_io_names(editor: &Editor, io: &[super::node_unit::NodeUnitIoDef]) -> Vec<IoName> {
+    let name = |v: u32| editor.value(v).expect("a value").name.clone();
+    io.iter()
+        .map(|d| {
+            (d.value.map(name).unwrap_or_default(), d.quant_param.as_ref().map(|q| name(q.scale)))
+        })
+        .collect()
+}
+
+fn io(value: &str, scale: Option<&str>) -> IoName {
+    (value.to_string(), scale.map(str::to_string))
+}
+
+/// A unit of a QLinear operator alone carries the scales of its inputs and output: one input for a unary operator,
+/// two and the plain bias for a binary one, one per group of three for the variadic one.
+#[test]
+fn node_unit_of_a_single_qlinear_node() {
+    let cases: [(&str, &[&str], Vec<IoName>); 4] = [
+        ("QLinearSigmoid", &["x", "xs", "xz", "ys", "yz"], vec![io("x", Some("xs"))]),
+        (
+            "QLinearConv",
+            &["x", "xs", "xz", "w", "ws", "wz", "ys", "yz", "b"],
+            vec![io("x", Some("xs")), io("w", Some("ws")), io("b", None)],
+        ),
+        (
+            "QLinearMatMul",
+            &["x", "xs", "xz", "w", "ws", "wz", "ys", "yz"],
+            vec![io("x", Some("xs")), io("w", Some("ws"))],
+        ),
+        (
+            "QLinearConcat",
+            &["ys", "yz", "x", "xs", "xz", "w", "ws", "wz"],
+            vec![io("x", Some("xs")), io("w", Some("ws"))],
+        ),
+    ];
+    for (op, inputs, expected) in cases {
+        let mut b = Builder::named("qlinear");
+        b.node("n", op, inputs, &["y"]);
+        b.output("y");
+        let editor = Editor::new(b.graph);
+        let unit = NodeUnit::single(&editor, 0);
+        assert_eq!(unit_io_names(&editor, unit.inputs()), expected, "{op}");
+        assert_eq!(unit_io_names(&editor, unit.outputs()), vec![io("y", Some("ys"))], "{op}");
+    }
+}
+
+/// A Q node of a scale of the given shape and value, with or without its scale input.
+fn q_with_scale(dims: &[usize], scale: f32, with_scale: bool) -> (Editor, Vec<Weight<'static>>) {
+    let mut b = Builder::named("q");
+    b.input("x", ty(DataType::F32, &[4]));
+    let values = vec![scale; dims.iter().product()];
+    b.f32_weight("scale", dims, &values);
+    let inputs: &[&str] = if with_scale { &["x", "scale"] } else { &["x"] };
+    b.node("q", "QuantizeLinear", inputs, &["y"]);
+    b.output("y");
+    (Editor::new(b.graph), b.weights)
+}
+
+#[test]
+fn only_a_positive_constant_scalar_scale_is_one() {
+    use super::node_unit::is_q_or_dq_scale_positive_constant_scalar as positive;
+    let (g, w) = q_with_scale(&[], 0.5, true);
+    assert!(positive(&g, &w, 0));
+    for (dims, scale, with_scale) in
+        [(&[][..], -0.5, true), (&[2][..], 0.5, true), (&[][..], 0.5, false)]
+    {
+        let (g, w) = q_with_scale(dims, scale, with_scale);
+        assert!(!positive(&g, &w, 0), "{dims:?} {scale} {with_scale}");
+    }
+}
+
+/// DQ -> Relu -> Clip -> Q, with the edits `edit` makes to the builder before the graph is made.
+fn qdq_relu_clip(edit: impl Fn(&mut Builder)) -> Editor {
+    let mut b = Builder::named("qdq_clip");
+    b.input("x", ty(DataType::U8, &[4]));
+    b.f32_weight("scale", &[], &[0.5]);
+    b.u8_weight("zp", 128);
+    b.node("dq", "DequantizeLinear", &["x", "scale", "zp"], &["dq_out"]);
+    b.node("relu", "Relu", &["dq_out"], &["relu_out"]);
+    b.node("clip", "Clip", &["relu_out"], &["clip_out"]);
+    b.node("q", "QuantizeLinear", &["clip_out", "scale", "zp"], &["y"]);
+    b.output("y");
+    edit(&mut b);
+    Editor::new(b.graph)
+}
+
+/// A group with a redundant Clip needs the target read by the Clip alone, the Clip read by the one Q node alone and
+/// neither a graph output.
+#[test]
+fn node_group_with_a_redundant_clip() {
+    let group = |q_nodes: Vec<usize>, clip: usize| NodeGroup {
+        dq_nodes: vec![0],
+        q_nodes,
+        target: 1,
+        redundant_clip: Some(clip),
+    };
+    let editor = qdq_relu_clip(|_| {});
+    let unit = NodeUnit::group(&editor, &group(vec![3], 2)).expect("a group");
+    assert_eq!(unit_io_names(&editor, unit.outputs()), vec![io("y", Some("scale"))]);
+    assert!(NodeUnit::group(&editor, &group(vec![], 2)).is_err(), "no Q node");
+    assert!(
+        NodeUnit::group(&editor, &group(vec![3], 3)).is_err(),
+        "the target is not read by the Clip"
+    );
+    let refused = [
+        qdq_relu_clip(|b| {
+            b.node("other", "Neg", &["relu_out"], &["z"]);
+            b.output("z");
+        }),
+        qdq_relu_clip(|b| b.output("clip_out")),
+        qdq_relu_clip(|b| {
+            b.node("other", "Neg", &["clip_out"], &["z"]);
+            b.output("z");
+        }),
+    ];
+    for (k, editor) in refused.iter().enumerate() {
+        assert!(NodeUnit::group(editor, &group(vec![3], 2)).is_err(), "case {k}");
+    }
+}
+
+#[test]
+fn node_group_of_a_dq_read_by_another_node_or_an_output_read_by_two_q_nodes() {
+    let b = qdq_relu(128, false);
+    let editor = Editor::new(b.graph);
+    let group = NodeGroup { dq_nodes: vec![0], q_nodes: vec![], target: 2, redundant_clip: None };
+    assert!(NodeUnit::group(&editor, &group).is_err());
+    // A group without the DQ node keeps the plain input that the DQ node writes.
+    let group = NodeGroup { dq_nodes: vec![], q_nodes: vec![2], target: 1, redundant_clip: None };
+    let unit = NodeUnit::group(&editor, &group).expect("a group");
+    assert_eq!(unit_io_names(&editor, unit.inputs()), vec![io("dq_out", None)]);
+    let mut b = qdq_relu(128, false);
+    b.node("q2", "QuantizeLinear", &["relu_out", "scale", "q_zp"], &["y2"]);
+    b.output("y2");
+    let editor = Editor::new(b.graph);
+    let group =
+        NodeGroup { dq_nodes: vec![0], q_nodes: vec![2, 3], target: 1, redundant_clip: None };
+    assert!(NodeUnit::group(&editor, &group).is_ok());
 }
 
 /// Selects DQ -> Relu -> Q around a Relu.

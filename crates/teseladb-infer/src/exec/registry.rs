@@ -42,7 +42,6 @@ pub struct KernelDef {
     since_end: i64,
     type_constraints: Vec<(&'static str, Vec<DataType>)>,
     may_inplace: Vec<(usize, usize)>,
-    alias: Vec<(usize, usize)>,
 }
 
 impl KernelDef {
@@ -57,7 +56,6 @@ impl KernelDef {
                 since_end: OPEN_END,
                 type_constraints: Vec::new(),
                 may_inplace: Vec::new(),
-                alias: Vec::new(),
             },
         }
     }
@@ -80,36 +78,15 @@ impl KernelDef {
         (self.since_start, self.since_end)
     }
 
-    /// The element types of each type constraint the kernel declares.
-    #[must_use]
-    pub fn type_constraints(&self) -> &[(&'static str, Vec<DataType>)] {
-        &self.type_constraints
-    }
-
     /// The element types of type constraint `name`, if the kernel declares it.
     #[must_use]
     pub fn type_constraint(&self, name: &str) -> Option<&[DataType]> {
         self.type_constraints.iter().find(|(n, _)| *n == name).map(|(_, t)| t.as_slice())
     }
 
-    /// Pairs (input, output) where the output may reuse the input's buffer.
-    #[must_use]
-    pub fn may_inplace(&self) -> &[(usize, usize)] {
-        &self.may_inplace
-    }
-
-    /// Pairs (input, output) where the output is the input itself.
-    #[must_use]
-    pub fn alias(&self) -> &[(usize, usize)] {
-        &self.alias
-    }
-
-    /// Whether `other` is registered for the same operator, versions and types, so that the two cannot be told apart.
-    #[must_use]
-    pub fn is_conflict(&self, other: &KernelDef) -> bool {
-        if self.op_name != other.op_name || self.domain != other.domain {
-            return false;
-        }
+    /// Whether `other`, a kernel of the same domain and operator (the registry compares only those), is registered
+    /// for the same versions and types, so that the two cannot be told apart.
+    fn is_conflict(&self, other: &KernelDef) -> bool {
         // An open range is taken, as the original does, to hold its first version only: a later version of the schema
         // is not known to be one the kernel computes.
         let (start, end) = (self.since_start, self.conservative_end());
@@ -127,10 +104,8 @@ impl KernelDef {
         if types_apart {
             return false;
         }
-        // Same operator, versions and types: they still differ if one reuses an input or aliases one where the other
-        // does not.
+        // Same operator, versions and types: they still differ if one reuses an input where the other does not.
         pairs_within(&self.may_inplace, &other.may_inplace)
-            && pairs_within(&self.alias, &other.alias)
     }
 
     fn conservative_end(&self) -> i64 {
@@ -193,13 +168,6 @@ impl KernelDefBuilder {
         self
     }
 
-    /// Output `output` is input `input` itself.
-    #[must_use]
-    pub fn alias(mut self, input: usize, output: usize) -> KernelDefBuilder {
-        self.def.alias.push((input, output));
-        self
-    }
-
     /// The definition.
     #[must_use]
     pub fn build(self) -> KernelDef {
@@ -252,20 +220,6 @@ impl KernelCreateInfo {
         constants: &[(u32, &Tensor<'_>)],
     ) -> Result<Box<dyn OpKernel>, KernelError> {
         (self.create)(&KernelInfo::new(node, graph, &self.def).with_constant_inputs(constants))
-    }
-
-    /// Builds the kernel of `node` of `graph` for the math kernels of `cpu`.
-    ///
-    /// # Errors
-    ///
-    /// The [`KernelError`] of a node the kernel refuses.
-    pub fn create_for(
-        &self,
-        node: &Node,
-        graph: &Graph,
-        cpu: CpuTarget,
-    ) -> Result<Box<dyn OpKernel>, KernelError> {
-        (self.create)(&KernelInfo::new(node, graph, &self.def).with_cpu(cpu))
     }
 
     /// Builds the kernel of `node` of `graph` for the math kernels of `cpu`, which sees `constants`, the graph's

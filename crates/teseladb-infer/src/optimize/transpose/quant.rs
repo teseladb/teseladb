@@ -212,14 +212,16 @@ pub fn can_transpose_input_with_qdq(
 pub struct DqToLookPast {
     /// The node.
     pub dq: usize,
+    /// Its output, the value it was found by.
+    out: u32,
     info: QuantizationInfo,
 }
 
 impl DqToLookPast {
-    /// A DequantizeLinear node and its quantization.
+    /// A DequantizeLinear node, the output it writes and its quantization.
     #[must_use]
-    pub fn new(dq: usize, info: QuantizationInfo) -> DqToLookPast {
-        DqToLookPast { dq, info }
+    pub fn new(dq: usize, out: u32, info: QuantizationInfo) -> DqToLookPast {
+        DqToLookPast { dq, out, info }
     }
 
     /// Input 0 of the node becomes missing.
@@ -235,13 +237,13 @@ impl DqToLookPast {
     /// Input 0 of the node.
     #[must_use]
     pub fn input0(&self, api: &Api<'_, '_, '_>) -> Option<u32> {
-        api.inputs(self.dq)[0]
+        api.input(self.dq, 0)
     }
 
     /// The output of the node.
     #[must_use]
-    pub fn output(&self, api: &Api<'_, '_, '_>) -> Option<u32> {
-        api.outputs(self.dq)[0]
+    pub fn output(&self) -> u32 {
+        self.out
     }
 
     /// Whether [`Self::set_transposed_input`] can take `perm_inv`: its axis, if per axis, indexes it.
@@ -255,7 +257,7 @@ impl DqToLookPast {
     pub fn set_transposed_input(
         &mut self,
         api: &mut Api<'_, '_, '_>,
-        new_input: u32,
+        new_input: Option<u32>,
         perm_inv: &[i64],
     ) {
         if self.info.mode == QuantizationMode::PerAxis {
@@ -264,11 +266,12 @@ impl DqToLookPast {
         self.set_updated_input(api, new_input);
     }
 
-    /// The node reads `new_input`, the unsqueezed input; its axis and output shape follow.
+    /// The node reads `new_input`, the unsqueezed input (missing when the Squeeze it replaces read nothing); its axis
+    /// and output shape follow.
     pub fn set_unsqueezed_input(
         &mut self,
         api: &mut Api<'_, '_, '_>,
-        new_input: u32,
+        new_input: Option<u32>,
         positive_axes: &[i64],
     ) {
         if self.info.mode == QuantizationMode::PerAxis {
@@ -277,13 +280,11 @@ impl DqToLookPast {
         self.set_updated_input(api, new_input);
     }
 
-    fn set_updated_input(&self, api: &mut Api<'_, '_, '_>, new_input: u32) {
-        api.set_input(self.dq, 0, Some(new_input));
+    fn set_updated_input(&self, api: &mut Api<'_, '_, '_>, new_input: Option<u32>) {
+        api.set_input(self.dq, 0, new_input);
         api.set_attr_int(self.dq, "axis", self.info.norm_axis);
-        let shape = api.shape(new_input);
-        if let Some(out) = self.output(api) {
-            api.set_shape(out, shape.as_deref());
-        }
+        let shape = new_input.and_then(|v| api.shape(v));
+        api.set_shape(self.out, shape.as_deref());
     }
 }
 
@@ -295,14 +296,15 @@ pub fn dq_with_const_input_and_single_consumer(
     value: Option<u32>,
 ) -> Option<DqToLookPast> {
     let dq = dq_producing(api, value)?;
-    let dq_input = api.inputs(dq)[0];
-    api.get_constant(dq_input)?;
+    let dq_input = api.input(dq, 0)?;
+    api.get_constant(Some(dq_input))?;
     let info = quantization_info(api, dq).filter(|i| i.mode.is_supported())?;
-    if !api.value_consumers(dq_input?).comprehensive {
+    // A weight a subgraph reads, or that is a graph output, stays as it is.
+    if !api.value_consumers(dq_input).comprehensive {
         return None;
     }
     output_single_consumer(api, dq, 0)?;
-    Some(DqToLookPast { dq, info })
+    Some(DqToLookPast { dq, out: value?, info })
 }
 
 /// Whether QuantizeLinear can write elements of a type.
@@ -332,6 +334,7 @@ pub fn make_qdq_node_unit(api: &mut Api<'_, '_, '_>, dq: usize) -> bool {
     let Some(next) = output_single_consumer(api, dq, 0) else { return false };
     let dq_domain = api.domain(dq).to_string();
     let dq_inputs = api.inputs(dq);
+    let Some(dq_in) = dq_inputs.first().copied().flatten() else { return false };
     let scale = dq_inputs.get(1).copied().flatten();
     let zero_point = (dq_inputs.len() > 2).then(|| dq_inputs[2]);
     let Some(info) = quantization_info(api, dq).filter(|i| i.mode.is_supported()) else {
@@ -350,7 +353,7 @@ pub fn make_qdq_node_unit(api: &mut Api<'_, '_, '_>, dq: usize) -> bool {
     }
     let mut output_dtype = None;
     if zero_point.is_none()
-        && let Some(dtype) = dq_inputs[0].and_then(|v| api.dtype(v))
+        && let Some(dtype) = api.dtype(dq_in)
         && dtype != DataType::U8
     {
         let opset = api.opset(&dq_domain);
@@ -369,22 +372,19 @@ pub fn make_qdq_node_unit(api: &mut Api<'_, '_, '_>, dq: usize) -> bool {
         saturate: api.attr_int(dq, "saturate"),
     };
     let new_q = make_quantize_op(api, &dq_domain, &inputs, attrs);
-    let Some(q_out) = api.outputs(new_q)[0] else { return false };
-    if let Some(dq_in) = dq_inputs[0] {
-        api.copy_value_info(dq_in, q_out);
-    }
+    // The nodes added have their one output.
+    let q_out = api.first_output(new_q);
+    api.copy_value_info(dq_in, q_out);
     api.set_shape(q_out, next_output_shape.as_deref());
     inputs[0] = Some(q_out);
     let block_size = api.attr_int(dq, "block_size");
     let new_dq = make_dequantize_op(api, &dq_domain, &inputs, Some(axis), block_size);
-    let Some(new_dq_out) = api.outputs(new_dq)[0] else { return false };
+    let new_dq_out = api.first_output(new_dq);
     api.copy_value_info(next_output, new_dq_out);
-    api.move_output(next, 0, new_dq, 0);
-    let Some(new_next_output) = api.outputs(next)[0] else { return false };
+    let new_next_output = api.move_output(next, 0, new_dq, 0);
     api.set_input(new_q, 0, Some(new_next_output));
-    if let Some(out) = api.outputs(new_dq)[0] {
-        api.copy_value_info(out, new_next_output);
-    }
+    // The DequantizeLinear now writes the old output of `next`.
+    api.copy_value_info(next_output, new_next_output);
     true
 }
 
@@ -420,7 +420,7 @@ fn zero_points_match(api: &Api<'_, '_, '_>, dq_zp: Option<u32>, q_zp: Option<u32
 #[must_use]
 pub fn check_qdq_node_pair_match(api: &Api<'_, '_, '_>, dq: usize, q: usize) -> bool {
     if api.domain(dq) == api.domain(q) {
-        let t1 = api.inputs(dq)[0].and_then(|v| api.dtype(v));
+        let t1 = api.input(dq, 0).and_then(|v| api.dtype(v));
         let t2 = api.outputs(q)[0].and_then(|v| api.dtype(v));
         if t1.is_none() || t1 != t2 {
             return false;

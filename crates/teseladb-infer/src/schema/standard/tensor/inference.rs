@@ -153,10 +153,8 @@ fn non_zero(ctx: Ctx<'_, '_, '_>) -> Res {
     Ok(())
 }
 
+/// `OneHot`: the schema's check of the node gives it its three inputs.
 fn one_hot(ctx: Ctx<'_, '_, '_>) -> Res {
-    if ctx.num_inputs() != 3 {
-        return Err(fail_type("OneHot node must have three inputs."));
-    }
     let mut depth = None;
     if ctx.has_input_shape(1) {
         let depth_shape = ctx.input_shape(1)?.to_vec();
@@ -201,14 +199,13 @@ fn one_hot(ctx: Ctx<'_, '_, '_>) -> Res {
 }
 
 /// The output of `Pad` for pads of every axis in order: a padded dimension of a number grows by its pads, an unknown
-/// one keeps itself where the pads add up to zero.
-fn padded(shape: &[Dim], axes: &[usize], pads: &[i64], keep_names: bool) -> Vec<Dim> {
+/// one keeps itself where the pads add up to zero. A named dimension of an axis not padded becomes unknown.
+fn padded(shape: &[Dim], axes: &[usize], pads: &[i64]) -> Vec<Dim> {
     let n = axes.len();
     let mut out: Vec<Dim> = shape
         .iter()
         .map(|d| match d {
             Dim::Value(_) => d.clone(),
-            _ if keep_names => d.clone(),
             _ => Dim::Unknown,
         })
         .collect();
@@ -234,7 +231,7 @@ fn pad_2(ctx: Ctx<'_, '_, '_>) -> Res {
         return Err(fail("Attribute pads has incorrect length"));
     }
     let axes: Vec<usize> = (0..shape.len()).collect();
-    ctx.set_shape(0, padded(&shape, &axes, &pads, false));
+    ctx.set_shape(0, padded(&shape, &axes, &pads));
     Ok(())
 }
 
@@ -266,7 +263,7 @@ fn pad_11(ctx: Ctx<'_, '_, '_>) -> Res {
         return Err(fail("Pads has incorrect number of values"));
     }
     let axes: Vec<usize> = (0..shape.len()).collect();
-    ctx.set_shape(0, padded(&shape, &axes, &pads, false));
+    ctx.set_shape(0, padded(&shape, &axes, &pads));
     Ok(())
 }
 
@@ -299,7 +296,7 @@ fn pad_18(ctx: Ctx<'_, '_, '_>) -> Res {
             pads.len()
         )));
     }
-    ctx.set_shape(0, padded(&shape, &axes, &pads, false));
+    ctx.set_shape(0, padded(&shape, &axes, &pads));
     Ok(())
 }
 
@@ -318,21 +315,15 @@ fn reverse_sequence(ctx: Ctx<'_, '_, '_>) -> Res {
     Ok(())
 }
 
-/// Unifies dimension `index` of input `i`, when its shape is known, into `dim`.
+/// Unifies dimension `index` of input `i`, when its shape is known, into `dim`. Every caller checks the input's
+/// rank before (BatchNormalization, TensorScatter), so a known shape has the dimension.
 pub(crate) fn unify_input_dim(
     ctx: &InferenceContext<'_, '_>,
     i: usize,
     index: usize,
     dim: &mut Dim,
 ) -> Res {
-    let Some(shape) = ctx.optional_input_shape(i) else { return Ok(()) };
-    let Some(d) = shape.get(index) else {
-        return Err(fail(format!(
-            "Input {i} expected to have rank >{index} but has rank {} in {}.",
-            shape.len(),
-            ctx.display_name()
-        )));
-    };
+    let Some(d) = ctx.optional_input_shape(i).and_then(|s| s.get(index)) else { return Ok(()) };
     symbolic::unify_dim(d, dim)
 }
 
@@ -521,12 +512,8 @@ struct SliceInputs {
 }
 
 /// The common start of `Slice` from 10: `None` when an input it needs has no data, and then the output has the
-/// input's rank with every size unknown.
+/// input's rank with every size unknown. The schema's check of the node gives it three to five inputs.
 fn slice_inputs(ctx: Ctx<'_, '_, '_>) -> Result<Option<SliceInputs>, InferenceFailure> {
-    let n = ctx.num_inputs();
-    if !(3..=5).contains(&n) {
-        return Err(fail_type("Slice op must have either three, four or five inputs."));
-    }
     ctx.propagate_elem(0, 0)?;
     if !ctx.has_n_input_shapes(1) {
         return Ok(None);
@@ -718,7 +705,8 @@ fn check_split(ctx: &InferenceContext<'_, '_>, split: &[i64], total: i64) -> Res
 
 fn even_split(ctx: &InferenceContext<'_, '_>, total: i64) -> Result<Vec<i64>, InferenceFailure> {
     let n = i64::try_from(ctx.num_outputs()).unwrap_or(i64::MAX);
-    if n == 0 || total % n != 0 {
+    // The schema gives `Split` one output at least; a remainder of `None` would be zero outputs.
+    if total.checked_rem(n) != Some(0) {
         return Err(fail("The input is not evenly splittable"));
     }
     Ok(vec![total / n; ctx.num_outputs()])
@@ -1202,9 +1190,9 @@ fn concat_axis(ctx: &InferenceContext<'_, '_>) -> Result<i64, InferenceFailure> 
 }
 
 fn concat_4(ctx: Ctx<'_, '_, '_>) -> Res {
+    // Input 0 is there once its type propagates.
     ctx.propagate_elem(0, 0)?;
-    let n = ctx.num_inputs();
-    if n < 1 || !ctx.has_n_input_shapes(n) {
+    if !ctx.has_n_input_shapes(ctx.num_inputs()) {
         return Ok(());
     }
     let shapes = all_input_shapes(ctx).unwrap_or_default();
@@ -1222,9 +1210,10 @@ fn concat_4(ctx: Ctx<'_, '_, '_>) -> Res {
 }
 
 fn concat_11(ctx: Ctx<'_, '_, '_>) -> Res {
+    // Input 0 is there once its type propagates.
     ctx.propagate_elem(0, 0)?;
     let n = ctx.num_inputs();
-    if n < 1 || !ctx.has_n_input_shapes(n) {
+    if !ctx.has_n_input_shapes(n) {
         return Ok(());
     }
     let shapes = all_input_shapes(ctx).unwrap_or_default();

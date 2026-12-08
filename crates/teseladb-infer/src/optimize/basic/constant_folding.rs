@@ -68,6 +68,8 @@ impl FoldKernels for KernelRegistry {
 /// The bytes the outputs of one folded node may take by default: 1 GiB, as the original's.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1 << 30;
 
+/// The name of the transformer, in its errors.
+const NAME: &str = "ConstantFolding";
 const SHAPE: &str = "Shape";
 const IF: &str = "If";
 const UNIQUE: &str = "Unique";
@@ -140,12 +142,11 @@ impl<'k> ConstantFolding<'k> {
             .collect()
     }
 
-    /// Whether node `index` can be folded, its inputs taken as constants when `skip_inputs_check`.
-    fn can_fold(&self, graph: &Editor, index: usize, skip_inputs_check: bool) -> bool {
+    /// Whether node `index` is of a kind that can be folded once its inputs are constants: deterministic and
+    /// without subgraphs.
+    fn can_fold(graph: &Editor, index: usize) -> bool {
         graph.node(index).is_some_and(|n| {
-            is_operation_deterministic(&n.domain, &n.op_type)
-                && n.subgraphs().next().is_none()
-                && (skip_inputs_check || self.constant_inputs(graph, index).is_some())
+            is_operation_deterministic(&n.domain, &n.op_type) && n.subgraphs().next().is_none()
         })
     }
 
@@ -156,15 +157,16 @@ impl<'k> ConstantFolding<'k> {
             let edges = graph.output_edges(i);
             (edges.len() == 1 && !graph.node_produces_graph_output(i)).then(|| edges[0].dst)
         };
-        let Some(x) = single(index) else { return false };
-        let Some(node_x) = graph.node(x) else { return false };
+        let Some((x, node_x)) = single(index).and_then(|x| Some((x, graph.node(x)?))) else {
+            return false;
+        };
         if node_x.inputs.len() != 1 || node_x.outputs.len() != 1 {
             return false;
         }
         let Some(q) = single(x) else { return false };
         graph.node(q).is_some_and(|n| n.op_type == QUANTIZE_LINEAR)
-            && self.can_fold(graph, x, true)
-            && self.can_fold(graph, q, true)
+            && Self::can_fold(graph, x)
+            && Self::can_fold(graph, q)
     }
 
     /// Whether the outputs of node `index` fit in the limit, as worked out before it runs.
@@ -183,7 +185,7 @@ impl<'k> ConstantFolding<'k> {
         index: usize,
         tensors: &[Option<u32>],
     ) -> Result<bool, OptimizeError> {
-        let Some(node) = graph.node(index) else { return Ok(false) };
+        let node = graph.found_node(index, NAME)?;
         let (mini, mini_node) = node_graph(graph, node);
         let mut inputs: Vec<Option<Tensor<'static>>> = Vec::with_capacity(tensors.len());
         for &t in tensors {
@@ -244,10 +246,7 @@ impl<'k> ConstantFolding<'k> {
     /// Counts one folded node against the node budget of the job, when there is one.
     fn count_node(&self) -> Result<(), OptimizeError> {
         match self.budget {
-            Some(budget) => budget
-                .borrow_mut()
-                .before_node()
-                .map_err(|e| OptimizeError::new("ConstantFolding", &e.to_string())),
+            Some(budget) => budget.borrow_mut().before_node().map_err(folding_error),
             None => Ok(()),
         }
     }
@@ -260,7 +259,7 @@ impl<'k> ConstantFolding<'k> {
         weights: &mut Vec<Weight<'_>>,
         index: usize,
     ) -> Result<bool, OptimizeError> {
-        let Some(node) = graph.node(index) else { return Ok(false) };
+        let node = graph.found_node(index, NAME)?;
         let int = |name: &str| match node.attribute(name).map(|a| &a.value) {
             Some(AttrValue::Int(v)) => Some(*v),
             _ => None,
@@ -295,7 +294,7 @@ fn update_shape_inference(
     weights: &[Weight<'_>],
     index: usize,
 ) -> Result<(), OptimizeError> {
-    let Some(node) = graph.node(index) else { return Ok(()) };
+    let node = graph.found_node(index, NAME)?;
     let (mut mini, mini_node) = node_graph(graph, node);
     for (&v, &m) in node.inputs.iter().zip(&mini_node.inputs) {
         let (Some(v), Some(m)) = (v, m) else { continue };
@@ -306,18 +305,17 @@ fn update_shape_inference(
             mini.initializers.push(crate::model::Initializer { value: m, tensor });
         }
     }
+    // `node_graph` gives each output of the node a value of the mini graph.
     for m in mini_node.outputs.iter().flatten() {
-        if let Some(value) = mini.values.get_mut(*m as usize) {
-            value.ty = None;
-        }
+        mini.values[*m as usize].ty = None;
     }
-    let inferred = infer_graph(&mini, weights)
-        .map_err(|e| OptimizeError::new("ConstantFolding", &e.to_string()))?;
+    let inferred = infer_graph(&mini, weights).map_err(folding_error)?;
     let outputs: Vec<(u32, u32)> =
         node.outputs.iter().zip(&mini_node.outputs).filter_map(|(&v, &m)| Some((v?, m?))).collect();
     for (v, m) in outputs {
-        let ty = inferred.value(m).and_then(|x| x.ty.clone());
-        if let (Some(ty), Some(value)) = (ty, graph.values.get_mut(v as usize)) {
+        // `v` is an output of a node of the graph, so a value of it.
+        if let Some(ty) = inferred.value(m).and_then(|x| x.ty.clone()) {
+            let value = &mut graph.values[v as usize];
             let shape = match value.ty.as_ref().and_then(|t| t.shape.as_ref()) {
                 Some(existing) => merge_shape_info(ty.shape.as_ref(), existing),
                 None => ty.shape,
@@ -403,24 +401,26 @@ macro_rules! by_type {
     };
 }
 
+/// An error of the folding: a budget it runs out of, a type the inference refuses or a tensor it cannot build.
+fn folding_error(e: impl std::fmt::Display) -> OptimizeError {
+    OptimizeError::new(NAME, &e.to_string())
+}
+
 fn decode<T: Element>(shape: TensorShape, data: &[u8]) -> Result<Tensor<'static>, OptimizeError> {
     let size = T::DATA_TYPE.size();
     let values: Vec<T> = data.chunks_exact(size).map(T::read_le).collect();
     let mut unbounded = JobMemory::new(usize::MAX);
-    Tensor::from_vec(shape, values, &mut unbounded)
-        .map_err(|e| OptimizeError::new("ConstantFolding", &e.to_string()))
+    Tensor::from_vec(shape, values, &mut unbounded).map_err(folding_error)
 }
 
 /// The tensor of a weight, its elements copied out of the file's bytes.
 fn weight_tensor(w: &Weight<'_>) -> Result<Tensor<'static>, OptimizeError> {
-    let shape = TensorShape::new(&w.dims)
-        .map_err(|e| OptimizeError::new("ConstantFolding", &e.to_string()))?;
+    let shape = TensorShape::new(&w.dims).map_err(folding_error)?;
     by_type!(w.dtype, decode, shape, &w.data)
 }
 
 fn encode<T: Element>(t: &Tensor<'_>) -> Result<Vec<u8>, OptimizeError> {
-    let values =
-        t.as_slice::<T>().map_err(|e| OptimizeError::new("ConstantFolding", &e.to_string()))?;
+    let values = t.as_slice::<T>().map_err(folding_error)?;
     let size = T::DATA_TYPE.size();
     let mut out = vec![0u8; values.len() * size];
     for (v, chunk) in values.iter().zip(out.chunks_exact_mut(size)) {
@@ -440,9 +440,8 @@ fn set_weight_bytes(
 ) {
     let name = graph.value_name(value).to_string();
     let shape = SymbolicShape::new(dims.iter().map(|&d| Dim::Value(d)).collect()).ok();
-    if let Some(v) = graph.values.get_mut(value as usize) {
-        v.ty = Some(ValueType { dtype, shape });
-    }
+    // `value` is an output of a node of the graph.
+    graph.values[value as usize].ty = Some(ValueType { dtype, shape });
     let tensor = u32::try_from(weights.len()).unwrap_or(u32::MAX);
     weights.push(Weight { name, dtype, dims, data: data.into() });
     graph.initializers.push(crate::model::Initializer { value, tensor });
@@ -569,21 +568,23 @@ fn fold_if_node(
     weights: &[Weight<'_>],
     index: usize,
 ) -> Result<bool, OptimizeError> {
-    let Some(node) = graph.node(index) else { return Ok(false) };
+    let node = graph.found_node(index, NAME)?;
     let Some(tensor) = graph.constant_value(node.inputs.first().copied().flatten()) else {
         return Ok(false);
     };
-    let Some(weight) = weights.get(tensor as usize) else { return Ok(false) };
-    if weight.dims.iter().product::<usize>() != 1 || weight.data.is_empty() {
+    let weight = weights.get(tensor as usize);
+    let Some(&first) =
+        weight.filter(|w| w.dims.iter().product::<usize>() == 1).and_then(|w| w.data.first())
+    else {
         return Err(OptimizeError::new(
             "ConstantFolding",
             &format!(
                 "If node condition initializer: '{}' is expected to have a single boolean element",
-                weight.name
+                weight.map_or("", |w| w.name.as_str())
             ),
         ));
-    }
-    Ok(inline_if_subgraph(graph, index, weight.data[0] != 0))
+    };
+    Ok(inline_if_subgraph(graph, index, first != 0))
 }
 
 impl GraphTransformer for ConstantFolding<'_> {
@@ -599,10 +600,16 @@ impl GraphTransformer for ConstantFolding<'_> {
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
         let mut have_updated_nodes = false;
-        for index in graph.topological_order() {
-            let Some(node) = graph.node(index) else { continue };
-            let op_type = node.op_type.clone();
-            let has_subgraph = node.subgraphs().next().is_some();
+        // A fold removes its node and nodes above it alone, so the nodes after it in the order are all still there.
+        let order: Vec<(usize, String, bool)> = graph
+            .topological_order()
+            .into_iter()
+            .filter_map(|index| {
+                let node = graph.node(index)?;
+                Some((index, node.op_type.clone(), node.subgraphs().next().is_some()))
+            })
+            .collect();
+        for (index, op_type, has_subgraph) in order {
             modified |= recurse(self, graph, weights, index, level)?;
             // A fold may let inference tell more of the nodes after it; control flow nodes are left as they are.
             if have_updated_nodes && !has_subgraph {
@@ -613,9 +620,10 @@ impl GraphTransformer for ConstantFolding<'_> {
             } else if op_type == SHAPE {
                 self.fold_shape_node(graph, weights, index)?
             } else {
-                if !self.can_fold(graph, index, false) {
+                if !Self::can_fold(graph, index) {
                     continue;
                 }
+                let Some(tensors) = self.constant_inputs(graph, index) else { continue };
                 if self.skip_dequantize_linear
                     && op_type == DEQUANTIZE_LINEAR
                     && !self.can_fold_qdq_node_unit(graph, index)
@@ -625,7 +633,6 @@ impl GraphTransformer for ConstantFolding<'_> {
                 if !self.fits(graph, weights, index) {
                     continue;
                 }
-                let Some(tensors) = self.constant_inputs(graph, index) else { continue };
                 self.fold_node(graph, weights, index, &tensors)?
             };
             modified |= folded;

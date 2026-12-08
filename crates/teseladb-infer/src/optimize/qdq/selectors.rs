@@ -12,8 +12,8 @@
 //! `import/runtime-ops.tsv`), so a value of one never reaches a selector and those flags have nothing to check. The
 //! selector of a DQ before a MatMul that becomes a MatMulNBits is out with that operator (`import/runtime-files.tsv`).
 
-use super::util::{constant_input, value_dtype};
-use crate::model::{Attribute, Weight};
+use super::util::{constant_input, q_type_without_zero_point, value_dtype};
+use crate::model::{Attribute, Node, Weight};
 use crate::optimize::extended::utils::clip_constant_min_max;
 use crate::optimize::graph_edit::{Editor, weight_f64s};
 use crate::optimize::node_unit::{
@@ -52,9 +52,10 @@ pub(super) fn is_16bit(dtype: Option<DataType>) -> bool {
 }
 
 impl Selection<'_, '_> {
-    /// The type of the value DQ node `k` reads.
+    /// The type of the value DQ node `k` reads; `None` without one, as for a node of fewer inputs than its operator
+    /// has.
     pub(super) fn dq_type(&self, k: usize) -> Option<DataType> {
-        let node = self.graph.node(self.dq[k])?;
+        let node = self.graph.node(*self.dq.get(k)?)?;
         value_dtype(self.graph, node.inputs.first().copied().flatten())
     }
 
@@ -116,8 +117,9 @@ impl Selection<'_, '_> {
 fn find_parents_by_type(graph: &Editor, node: usize, op: &str) -> Vec<usize> {
     let count = graph.node(node).map_or(0, |n| n.inputs.len());
     let mut parents = vec![None; count];
+    // An edge into the node is at one of its inputs.
     for e in graph.input_edges(node) {
-        if e.dst_input < count && graph.node(e.src).is_some_and(|n| n.op_type == op) {
+        if graph.node(e.src).is_some_and(|n| n.op_type == op) {
             parents[e.dst_input] = Some(e.src);
         }
     }
@@ -160,13 +162,8 @@ fn q_scalar_scale_zp(
         return None;
     }
     let scale = *weight_f64s(scale).first()? as f32;
-    if node.inputs.len() != 3 || node.inputs[ZERO_POINT_ID].is_none() {
-        let code = node.attribute("output_dtype").and_then(Attribute::as_int);
-        let dtype = match code {
-            Some(code) => DataType::from_format_code(i32::try_from(code).ok()?).ok()?,
-            None => DataType::U8,
-        };
-        return Some((scale, 0, dtype));
+    if node.inputs.get(ZERO_POINT_ID).copied().flatten().is_none() {
+        return Some((scale, 0, q_type_without_zero_point(node)?));
     }
     let zp = constant_input(graph, weights, node, ZERO_POINT_ID)?;
     if !zp.dims.is_empty() {
@@ -259,9 +256,9 @@ impl Default for DropQdqNodeGroupSelector {
     }
 }
 
-/// Whether a Resize keeps the values it reads: mode `nearest` and no coordinate mode `tf_crop_and_resize`.
-fn resize_copies_values(graph: &Editor, node: usize) -> bool {
-    let Some(n) = graph.node(node) else { return false };
+/// Whether a node keeps the values it reads: any node but a Resize, and a Resize of mode `nearest` and no coordinate
+/// mode `tf_crop_and_resize`.
+fn copies_values(n: &Node) -> bool {
     if n.op_type != "Resize" {
         return true;
     }
@@ -279,7 +276,7 @@ impl NodeGroupSelector for DropQdqNodeGroupSelector {
         if input != s.q_type(0) || (!self.allow_16bit && is_16bit(input)) {
             return false;
         }
-        if !resize_copies_values(s.graph, s.node) {
+        if !s.graph.node(s.node).is_some_and(copies_values) {
             return false;
         }
         if !self.allow_nonpositive_scale
@@ -445,10 +442,12 @@ fn check_conv_bias_scale(s: &Selection<'_, '_>) -> bool {
 /// Whether the zero point of the bias of a Conv is missing or a constant `i32` of zeros, as the original's
 /// `CheckConvBiasZeroPoint`.
 fn check_conv_bias_zero_point(s: &Selection<'_, '_>) -> bool {
-    let Some(node) = s.graph.node(s.dq[2]) else { return false };
-    if node.inputs.get(ZERO_POINT_ID).copied().flatten().is_none() {
+    // The bias's DequantizeLinear, when it has a zero point.
+    let Some(node) =
+        s.graph.node(s.dq[2]).filter(|n| n.inputs.get(ZERO_POINT_ID).copied().flatten().is_some())
+    else {
         return true;
-    }
+    };
     let Some(zp) = constant_input(s.graph, s.weights, node, ZERO_POINT_ID) else { return false };
     if zp.dtype != DataType::I32 {
         return false;
@@ -474,7 +473,8 @@ impl Default for ConvNodeGroupSelector {
 
 impl NodeGroupSelector for ConvNodeGroupSelector {
     fn check(&self, s: &Selection<'_, '_>) -> bool {
-        if !s.check_qdq_nodes(None, false) {
+        // The input and the weight at least: a node of fewer inputs is malformed.
+        if s.dq.len() < 2 || !s.check_qdq_nodes(None, false) {
             return false;
         }
         let (input, weight) = (s.dq_type(0), s.dq_type(1));
@@ -578,7 +578,7 @@ impl GemmNodeGroupSelector {
         let input = |node: usize, k: usize| {
             s.graph.node(node).and_then(|n| n.inputs.get(k).copied().flatten())
         };
-        let (a, b) = (s.dq[0], s.dq[1]);
+        let [a, b, ..] = s.dq[..] else { return false };
         if input(a, ZERO_POINT_ID).is_none() || input(b, ZERO_POINT_ID).is_none() {
             return false;
         }
@@ -622,11 +622,10 @@ impl NodeGroupSelector for GemmNodeGroupSelector {
         if a == Some(DataType::I8) && a != b {
             return false;
         }
-        if let Some(&q) = s.q.first() {
+        if let Some(qn) = s.q.first().and_then(|&q| s.graph.node(q)) {
             if a != s.q_type(0) {
                 return false;
             }
-            let Some(qn) = s.graph.node(q) else { return false };
             let y = |k: usize| qn.inputs.get(k).copied().flatten();
             if !is_scalar_or_1d_with_size_one_or_n(s.graph, y(SCALE_ID), None)
                 || (qn.inputs.len() > 2

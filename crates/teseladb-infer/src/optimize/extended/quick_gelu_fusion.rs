@@ -21,9 +21,10 @@ const DOMAIN: &str = teseladb_names::ONNX_DOMAIN_DEFAULT;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct QuickGeluFusion;
 
-/// A match: the nodes to fuse, the input of the `QuickGelu` and its `alpha`.
+/// A match: the nodes to fuse, the last `Mul` among them, the input of the `QuickGelu` and its `alpha`.
 struct Match {
     nodes: Vec<usize>,
+    mul: usize,
     input: Option<u32>,
     alpha: f32,
 }
@@ -86,7 +87,7 @@ fn match_at(graph: &Editor, weights: &[Weight<'_>], index: usize) -> Option<Matc
     if graph.value(input?)?.ty.as_ref()?.dtype != DataType::F32 {
         return None;
     }
-    Some(Match { nodes, input, alpha })
+    Some(Match { nodes, mul, input, alpha })
 }
 
 impl GraphTransformer for QuickGeluFusion {
@@ -107,8 +108,7 @@ impl GraphTransformer for QuickGeluFusion {
             }
             modified |= recurse(self, graph, weights, index, level)?;
             let Some(m) = match_at(graph, weights, index) else { continue };
-            let Some(&mul) = m.nodes.last() else { continue };
-            let base = graph.node(mul).map(|n| format!("{}/QuickGeluFusion/", n.name));
+            let base = graph.node(m.mul).map(|n| format!("{}/QuickGeluFusion/", n.name));
             let name = graph.generate_node_name(&base.unwrap_or_default());
             let contrib = teseladb_names::ONNX_DOMAIN_CONTRIB;
             let mut node = new_node(name, contrib, CONTRIB_OPSET, "QuickGelu", vec![m.input]);

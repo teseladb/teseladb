@@ -127,10 +127,8 @@ impl GraphTransformer for MatMulScaleFusion {
         level: usize,
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
+        // A node an earlier fusion removed is skipped by both steps.
         for index in graph.topological_order() {
-            if graph.node(index).is_none() {
-                continue;
-            }
             modified |= recurse(self, graph, weights, index, level)?;
             modified |= self.process_node(graph, weights, index);
         }
@@ -161,7 +159,6 @@ impl MatMulScaleFusion {
         if inputs.is_empty() && outputs.is_empty() {
             return false;
         }
-        let Some(node) = graph.node(index) else { return false };
         let mut attributes = if fused_matmul { node.attributes.clone() } else { Vec::new() };
         let alpha = match attributes.iter().find(|a| a.name == "alpha").map(|a| &a.value) {
             Some(AttrValue::Float(a)) => *a,
@@ -175,12 +172,13 @@ impl MatMulScaleFusion {
             fused_inputs[m.matmul_input] = input_at(graph, m.node, m.unscaled_input);
         }
         let mut fused_outputs = node.outputs.clone();
+        // A scale after the MatMul reads its output and writes its first one: `output_merges` found it so.
         for m in &outputs {
-            if let Some(scaled) = graph.node(m.node).and_then(|n| n.outputs.first().copied()) {
-                fused_outputs[m.matmul_input] = scaled;
-            }
+            fused_outputs[m.matmul_input] =
+                graph.node(m.node).and_then(|n| n.outputs.first().copied()).flatten();
         }
-        let name = graph.generate_node_name(&format!("{}/MatMulScaleFusion/", node.name));
+        let base = format!("{}/MatMulScaleFusion/", node.name);
+        let name = graph.generate_node_name(&base);
         let mut fused = new_node(name, CONTRIB, CONTRIB_OPSET, "FusedMatMul", fused_inputs);
         fused.attributes = attributes;
         graph.remove_node(index);

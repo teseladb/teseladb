@@ -29,9 +29,8 @@ fn handle_squeeze(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
         let axes_input = ctx.api.inputs(args.node).get(1).copied().flatten();
         let new_axes_const = ctx.api.add_initializer_i64(&[to_i64(new_axes.len())], &new_axes);
         ctx.api.set_input(args.node, 1, Some(new_axes_const));
-        if let Some(a) = axes_input
-            && !ctx.api.has_value_consumers(a)
-        {
+        // From opset 13 the axes were read from this input: it is there.
+        if let Some(a) = axes_input.filter(|&a| !ctx.api.has_value_consumers(a)) {
             ctx.api.remove_initializer(a);
         }
     }
@@ -145,15 +144,22 @@ fn add_int_initializer_matching_dtype(
     values: &[i64],
     dtype: Option<DataType>,
 ) -> Option<u32> {
-    let shape = [to_i64(values.len())];
     match dtype? {
-        DataType::I32 => {
-            let narrow: Vec<i32> =
-                values.iter().map(|&v| i32::try_from(v).unwrap_or(i32::MAX)).collect();
-            Some(api.add_initializer_i32(&shape, &narrow))
-        }
-        DataType::I64 => Some(api.add_initializer_i64(&shape, values)),
+        DataType::I32 => Some(add_int_initializer(api, values, true)),
+        DataType::I64 => Some(add_int_initializer(api, values, false)),
         _ => None,
+    }
+}
+
+/// A weight of `values` of 32-bit integers when `narrow`, of 64-bit ones otherwise.
+fn add_int_initializer(api: &mut Api<'_, '_, '_>, values: &[i64], narrow: bool) -> u32 {
+    let shape = [to_i64(values.len())];
+    if narrow {
+        let narrow: Vec<i32> =
+            values.iter().map(|&v| i32::try_from(v).unwrap_or(i32::MAX)).collect();
+        api.add_initializer_i32(&shape, &narrow)
+    } else {
+        api.add_initializer_i64(&shape, values)
     }
 }
 
@@ -168,14 +174,11 @@ fn tensor_int_data(tensor: &super::api::Tensor) -> Option<Vec<i64>> {
 fn handle_slice(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
     let rank = args.perm.len();
     if ctx.opset < 10 {
-        let axes = match ctx.api.attr_ints(args.node, "axes") {
-            Some(a) => a,
-            None => {
-                let Some(starts) = ctx.api.attr_ints(args.node, "starts") else { return false };
-                (0..starts.len()).map(to_i64).collect()
-            }
-        };
-        let mut axes = axes;
+        let mut axes = ctx.api.attr_ints(args.node, "axes").unwrap_or_else(|| {
+            // Without axes there are as many as starts, which the schema requires.
+            let starts = ctx.api.attr_ints(args.node, "starts").map_or(0, |s| s.len());
+            (0..starts).map(to_i64).collect()
+        });
         if !normalize_and_validate_axes(&mut axes, rank) {
             return false;
         }
@@ -192,14 +195,11 @@ fn handle_slice(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
             let Some(starts) = inputs.get(1).copied().flatten() else { return false };
             let dtype = ctx.api.dtype(starts);
             let Some(shape) = ctx.api.shape(starts) else { return false };
-            if !matches!(dtype, Some(DataType::I32 | DataType::I64))
-                || shape.len() != 1
-                || shape[0] < 0
-                || to_usize(shape[0]) > rank
-            {
+            if shape.len() != 1 || shape[0] < 0 || to_usize(shape[0]) > rank {
                 return false;
             }
             let new_axes: Vec<i64> = args.perm[..to_usize(shape[0])].to_vec();
+            // Starts of other types than 32-bit or 64-bit integers are refused.
             let Some(new_axes_const) =
                 add_int_initializer_matching_dtype(&mut ctx.api, &new_axes, dtype)
             else {
@@ -216,11 +216,9 @@ fn handle_slice(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
             }
             // The order stays: it lines up with the starts, ends and steps.
             let new_axes = axes_for_transposed_input(&axes, &args.perm);
-            let Some(new_axes_const) =
-                add_int_initializer_matching_dtype(&mut ctx.api, &new_axes, Some(dtype))
-            else {
-                return false;
-            };
+            // `tensor_int_data` read 32-bit or 64-bit integers.
+            let new_axes_const =
+                add_int_initializer(&mut ctx.api, &new_axes, dtype == DataType::I32);
             ctx.api.set_input(args.node, 3, Some(new_axes_const));
             if !ctx.api.has_value_consumers(axes_input) {
                 ctx.api.remove_initializer(axes_input);
@@ -278,14 +276,8 @@ fn handle_tile(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
         if repeats.len() != args.perm.len() {
             return false;
         }
-        let Some(new_repeats) = args
-            .perm_inv
-            .iter()
-            .map(|&p| repeats.get(to_usize(p)).copied())
-            .collect::<Option<Vec<i64>>>()
-        else {
-            return false;
-        };
+        // The inverse permutation indexes each of the as many repeats once.
+        let new_repeats: Vec<i64> = args.perm_inv.iter().map(|&p| repeats[to_usize(p)]).collect();
         let new_const = api.add_initializer_i64(&[rank], &new_repeats);
         api.set_input(args.node, 1, Some(new_const));
         if !api.has_value_consumers(repeats_input) {

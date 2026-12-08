@@ -9,40 +9,57 @@ use super::util::{
 };
 use crate::tensor::DataType;
 
-/// Removes a transpose and the node after it, a transpose or a reshape, whose effects cancel.
+/// Removes a transpose and the node after it, a transpose or a reshape, whose effects cancel. A second node that
+/// writes nothing goes as well.
 fn remove_canceling_transpose_nodes(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) {
     let api = &mut ctx.api;
-    let Some(transpose_input) = api.inputs(args.transpose)[0] else { return };
-    let Some(node_output) = api.outputs(args.node)[0] else { return };
+    // The first transpose reads its input: the handler's caller found its `perm` with `perm_attr_if_valid`.
+    if let (Some(transpose_input), Some(node_output)) =
+        (api.input(args.transpose, 0), api.outputs(args.node)[0])
+    {
+        redirect_readers(api, args.node, node_output, transpose_input);
+    }
+    api.remove_node(args.node);
+    remove_transpose_if_unread(api, args.transpose);
+}
+
+/// The readers of `node_output`, the output of the second of two canceling nodes, read `transpose_input`, the input of
+/// the first.
+fn redirect_readers(
+    api: &mut super::api::Api<'_, '_, '_>,
+    node: usize,
+    node_output: u32,
+    transpose_input: u32,
+) {
     let consumers = api.value_consumers(node_output);
     if consumers.comprehensive {
         replace_value_references(api, &consumers.nodes, node_output, transpose_input);
-    } else {
-        // The output of the second node must keep its name, a graph output most often: move it to the node that
-        // writes the input of the first transpose.
-        let input_consumers = api.value_consumers(transpose_input);
-        let input_node = api.producer(Some(transpose_input));
-        if let Some(p) = input_node
-            && input_consumers.comprehensive
-        {
-            api.set_input(args.node, 0, None);
-            replace_value_references(api, &input_consumers.nodes, transpose_input, node_output);
-            let outputs = api.outputs(p);
-            let i =
-                outputs.iter().position(|o| *o == Some(transpose_input)).unwrap_or(outputs.len());
-            api.move_output(args.node, 0, p, i);
-        } else {
-            // Both values must stay, graph outputs both: an Identity between them.
-            let identity = api.add_node("Identity", "Identity", &[None], 1, "");
-            api.move_output(args.node, 0, identity, 0);
-            api.set_input(identity, 0, Some(transpose_input));
-        }
+        return;
     }
-    api.remove_node(args.node);
-    if let Some(out) = api.outputs(args.transpose)[0]
-        && !api.has_value_consumers(out)
+    // The output of the second node must keep its name, a graph output most often: move it to the node that writes
+    // the input of the first transpose.
+    let input_consumers = api.value_consumers(transpose_input);
+    let input_node = api.producer(Some(transpose_input));
+    if let Some(p) = input_node
+        && input_consumers.comprehensive
     {
-        api.remove_node(args.transpose);
+        api.set_input(node, 0, None);
+        replace_value_references(api, &input_consumers.nodes, transpose_input, node_output);
+        let outputs = api.outputs(p);
+        let i = outputs.iter().position(|o| *o == Some(transpose_input)).unwrap_or(outputs.len());
+        api.move_output(node, 0, p, i);
+    } else {
+        // Both values must stay, graph outputs both: an Identity between them.
+        let identity = api.add_node("Identity", "Identity", &[None], 1, "");
+        api.move_output(node, 0, identity, 0);
+        api.set_input(identity, 0, Some(transpose_input));
+    }
+}
+
+/// Removes the first transpose when nothing reads its output any more; a transpose has its output.
+fn remove_transpose_if_unread(api: &mut super::api::Api<'_, '_, '_>, transpose: usize) {
+    if api.outputs(transpose)[0].is_some_and(|out| !api.has_value_consumers(out)) {
+        api.remove_node(transpose);
     }
 }
 
@@ -55,7 +72,7 @@ fn handle_transpose_impl(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs, node_per
     }
     let new_perm = compose_perm(&args.perm, node_perm);
     let api = &mut ctx.api;
-    let transpose_input = api.inputs(args.transpose)[0];
+    let transpose_input = api.input(args.transpose, 0);
     let target = if api.op_type(args.node) == "Reshape" {
         let new_node = api.add_node("Transpose", "Transpose", &[transpose_input], 1, "");
         api.move_output(args.node, 0, new_node, 0);
@@ -66,11 +83,7 @@ fn handle_transpose_impl(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs, node_per
         args.node
     };
     api.set_attr_ints(target, "perm", &new_perm);
-    if let Some(out) = api.outputs(args.transpose)[0]
-        && !api.has_value_consumers(out)
-    {
-        api.remove_node(args.transpose);
-    }
+    remove_transpose_if_unread(api, args.transpose);
     true
 }
 
@@ -92,7 +105,7 @@ pub const TRANSPOSE_HANDLER: HandlerInfo = HandlerInfo {
 
 /// The shape a Reshape writes from a fixed input shape: -1 inferred, 0 copied from the input unless `allow_zero`;
 /// `None` when the ranks differ or the sizes do not match.
-fn finalize_reshape_shape(
+pub(super) fn finalize_reshape_shape(
     input_shape: &[i64],
     requested: &[i64],
     allow_zero: bool,
@@ -133,7 +146,7 @@ fn finalize_reshape_shape(
 /// A Reshape that keeps the dimensions other than 1 in order and size is a transpose: handled as one.
 fn handle_reshape_as_transpose(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) -> bool {
     let api = &ctx.api;
-    let Some(input_shape) = api.inputs(args.transpose)[0].and_then(|v| api.shape(v)) else {
+    let Some(input_shape) = api.input(args.transpose, 0).and_then(|v| api.shape(v)) else {
         return false;
     };
     let Some(transposed) = api.outputs(args.transpose)[0].and_then(|v| api.shape(v)) else {
@@ -173,7 +186,7 @@ fn handle_reshape_as_transpose(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) ->
 
 /// The groups of consecutive dimensions of `requested` whose products are the dimensions of `transposed`, one per
 /// dimension and every dimension used; `None` when there is no such split.
-fn split_groups(transposed: &[i64], requested: &[i64]) -> Option<Vec<(usize, usize)>> {
+pub(super) fn split_groups(transposed: &[i64], requested: &[i64]) -> Option<Vec<(usize, usize)>> {
     let mut groups = Vec::with_capacity(transposed.len());
     let mut cursor = 0;
     for &target in transposed {
@@ -202,8 +215,11 @@ fn split_groups(transposed: &[i64], requested: &[i64]) -> Option<Vec<(usize, usi
 /// Transpose.
 fn handle_reshape_split(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) -> bool {
     let api = &mut ctx.api;
-    let Some(transpose_input) = api.inputs(args.transpose)[0] else { return false };
-    let Some(input_shape) = api.shape(transpose_input).filter(|s| s.iter().all(|&d| d >= 0)) else {
+    // The transpose reads its input: the handler's caller found its `perm` with `perm_attr_if_valid`.
+    let transpose_input = api.input(args.transpose, 0);
+    let Some(input_shape) =
+        transpose_input.and_then(|v| api.shape(v)).filter(|s| s.iter().all(|&d| d >= 0))
+    else {
         return false;
     };
     let rank = args.perm.len();
@@ -235,7 +251,7 @@ fn handle_reshape_split(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) -> bool {
         }
     }
     let new_shape_value = api.add_initializer_i64(&[to_i64(new_shape.len())], &new_shape);
-    api.set_input(args.node, 0, Some(transpose_input));
+    api.set_input(args.node, 0, transpose_input);
     api.set_input(args.node, 1, Some(new_shape_value));
     if !api.has_value_consumers(old_shape) {
         api.remove_initializer(old_shape);
@@ -244,11 +260,7 @@ fn handle_reshape_split(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) -> bool {
         let inv = invert_perm(&new_perm);
         transpose_output(api, args.node, 0, &new_perm, &inv);
     }
-    if let Some(out) = api.outputs(args.transpose)[0]
-        && !api.has_value_consumers(out)
-    {
-        api.remove_node(args.transpose);
-    }
+    remove_transpose_if_unread(api, args.transpose);
     true
 }
 

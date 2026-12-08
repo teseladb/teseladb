@@ -18,14 +18,14 @@
 //! ```
 
 use super::utils::{
-    first_child_by_type, first_output_node, first_parent_by_type, index_of_node_input, input_at,
+    first_output_node, first_parent_by_type, index_of_node_input, input_at,
     is_initializer_with_expected_value, is_supported_data_type, new_node, output_edges_count,
     output0,
 };
 use crate::model::Weight;
 use crate::onnx::CONTRIB_OPSET;
 use crate::optimize::OptimizeError;
-use crate::optimize::graph_edit::{Editor, is_supported_optype_version_and_domain};
+use crate::optimize::graph_edit::Editor;
 use crate::optimize::rule::{GraphTransformer, recurse};
 use crate::tensor::DataType;
 
@@ -60,9 +60,7 @@ fn check_node(graph: &Editor, node: usize, require_single_output: bool) -> bool 
 }
 
 fn is_op(graph: &Editor, node: usize, op: &str, versions: &[i64]) -> bool {
-    graph
-        .node(node)
-        .is_some_and(|n| is_supported_optype_version_and_domain(n, op, versions, DOMAIN))
+    graph.op_node(node, op, versions, DOMAIN).is_some()
 }
 
 /// The index of the other input of a node of exactly two inputs than input `at`, as the original's `OtherInputIndex`.
@@ -166,13 +164,12 @@ fn second_formula(
         return None;
     }
     nodes.push(add1);
-    // A Cast before the Pow is read by the Add as well: the common subexpression elimination made one of two.
+    // A Cast before the Pow is read by the Add as well: the common subexpression elimination made one of two. It
+    // writes the input of the Pow (the exponent is a weight), which the Add reads too: its two readers are those two.
     if let Some(cast1) = first_parent_by_type(graph, pow1, "Cast")
         && (!is_op(graph, cast1, "Cast", &CAST_VERSIONS)
             || !check_node(graph, cast1, false)
-            || output_edges_count(graph, cast1) != 2
-            || first_child_by_type(graph, cast1, "Pow") != Some(pow1)
-            || first_child_by_type(graph, cast1, "Add") != Some(add1))
+            || output_edges_count(graph, cast1) != 2)
     {
         return None;
     }

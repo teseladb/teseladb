@@ -23,7 +23,7 @@ pub(super) fn inference(name: &str, since: i64) -> Option<InferenceFn> {
         ("Softmax" | "LogSoftmax" | "Hardmax", 1) => first_input,
         ("Softmax" | "LogSoftmax" | "Hardmax", 11) => softmax_11,
         ("Softmax" | "LogSoftmax" | "Hardmax", _) => softmax_13,
-        ("Gemm", 6) => gemm_6,
+        // The schemas start at version 7: the original's version 6 is below the executor's lowest opset.
         ("Gemm", 7 | 9 | 11) => gemm_7,
         ("Gemm", _) => gemm_13,
         ("MatMul", _) => matmul,
@@ -123,21 +123,6 @@ fn softmax_13(ctx: Ctx<'_, '_, '_>) -> Res {
 
 fn trans(ctx: &InferenceContext<'_, '_>, name: &str) -> bool {
     ctx.attribute(name).and_then(|a| a.as_int()).is_some_and(|v| v != 0)
-}
-
-fn gemm_6(ctx: Ctx<'_, '_, '_>) -> Res {
-    ctx.propagate_elem(0, 0)?;
-    let (ta, tb) = (trans(ctx, "transA"), trans(ctx, "transB"));
-    if ctx.has_n_input_shapes(2) {
-        ctx.check_input_rank(0, 2)?;
-        ctx.check_input_rank(1, 2)?;
-        let a = ctx.input_shape(0)?[usize::from(ta)].clone();
-        let b = ctx.input_shape(1)?[usize::from(!tb)].clone();
-        ctx.set_shape(0, vec![a, b]);
-    } else if ctx.has_input_shape(2) && ctx.attr_int("broadcast", 0) == 0 {
-        ctx.propagate_shape(2, 0);
-    }
-    Ok(())
 }
 
 fn gemm_7(ctx: Ctx<'_, '_, '_>) -> Res {
@@ -366,8 +351,9 @@ fn einsum(ctx: Ctx<'_, '_, '_>) -> Res {
     if equation.is_empty() {
         return Ok(());
     }
+    // The schema takes one input at least.
     let n = ctx.num_inputs();
-    if n < 1 || !ctx.has_n_input_shapes(n) {
+    if !ctx.has_n_input_shapes(n) {
         return Ok(());
     }
     let shapes: Vec<Vec<Dim>> =

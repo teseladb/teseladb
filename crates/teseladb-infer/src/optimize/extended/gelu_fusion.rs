@@ -65,10 +65,8 @@ impl GeluFusion {
 }
 
 fn is_op(graph: &Editor, node: usize, op: &str) -> bool {
-    graph.node(node).is_some_and(|n| {
-        is_supported_optype_version_and_domain(n, op, &[7, 13, 14], DOMAIN)
-            && is_supported_data_type(graph, node, &SUPPORTED_TYPES)
-    })
+    graph.op_node(node, op, &[7, 13, 14], DOMAIN).is_some()
+        && is_supported_data_type(graph, node, &SUPPORTED_TYPES)
 }
 
 /// The nodes of a match: the `Div` first, the node whose output the `Gelu` takes last.

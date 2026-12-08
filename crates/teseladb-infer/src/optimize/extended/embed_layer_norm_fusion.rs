@@ -237,14 +237,14 @@ fn match_position_embedding_subgraphs_from_gather(
 }
 
 /// The original's `MatchPositionEmbeddingSubgraph`: the `Gather` of the position embedding that input 1 of the `Add`
-/// reads, with constant positions `0, 1, …` for each batch or a subgraph that builds them. The nodes to remove and
-/// the position embedding.
+/// reads, with constant positions `0, 1, …` for each batch or a subgraph that builds them. The `Gather`, from which
+/// the nodes of the positions are removed, and the position embedding.
 fn match_position_embedding_subgraph(
     graph: &Editor,
     weights: &[Weight<'_>],
     add_node: usize,
     input_ids: Option<u32>,
-) -> Option<(Vec<usize>, Option<u32>)> {
+) -> Option<(usize, Option<u32>)> {
     let position_gather_node = graph.find_path(add_node, true, &[step(0, 1, "Gather", GATHER)])?[0];
     if !edges_out(graph, position_gather_node, 1) {
         return None;
@@ -280,7 +280,7 @@ fn match_position_embedding_subgraph(
     ) {
         return None;
     }
-    Some((vec![position_gather_node], position_embedding))
+    Some((position_gather_node, position_embedding))
 }
 
 /// The original's `ExtractEmbedding`: the position embedding of one batch of a constant of `batch` by `sequence` by
@@ -317,31 +317,31 @@ fn extract_embedding(
 fn create_embed_layer_norm_node(
     graph: &mut Editor,
     input_ids: u32,
-    segment: Option<(u32, Option<u32>)>,
+    segment: Option<(u32, u32)>,
     word_embedding: Option<u32>,
     position_embedding: Option<u32>,
     layer_norm: usize,
 ) {
     let input_ids = cast_to_int32(graph, input_ids);
     let (segment_ids, segment_embedding) = match segment {
-        Some((ids, embedding)) if embedding.is_some() => {
-            (Some(cast_to_int32(graph, ids)), embedding)
-        }
-        _ => (None, None),
+        Some((ids, embedding)) => (Some(cast_to_int32(graph, ids)), Some(embedding)),
+        None => (None, None),
     };
-    let Some(ln) = graph.node(layer_norm) else { return };
-    let epsilon = ln.attribute("epsilon").cloned().unwrap_or(Attribute {
-        name: "epsilon".to_string(),
-        value: AttrValue::Float(DEFAULT_EMBED_LAYER_NORM_EPSILON),
-    });
+    // The caller found the normalization in the graph.
+    let epsilon = graph.node(layer_norm).and_then(|ln| ln.attribute("epsilon").cloned()).unwrap_or(
+        Attribute {
+            name: "epsilon".to_string(),
+            value: AttrValue::Float(DEFAULT_EMBED_LAYER_NORM_EPSILON),
+        },
+    );
     let inputs = vec![
         Some(input_ids),
         segment_ids,
         word_embedding,
         position_embedding,
         segment_embedding,
-        ln.inputs.get(1).copied().flatten(),
-        ln.inputs.get(2).copied().flatten(),
+        input_at(graph, layer_norm, 1),
+        input_at(graph, layer_norm, 2),
     ];
     let output = output0(graph, layer_norm);
     let mask_index = graph.add_value("mask_index", None);
@@ -425,31 +425,31 @@ fn fuse_sub_graph(
     }
     let input_ids = input_at(graph, word_gather, 1);
     let add_input = input_at(graph, add_node, 1);
-    let (nodes_to_remove, position_embedding) = if graph.constant_value(add_input).is_some() {
+    let (position_gather, position_embedding) = if graph.constant_value(add_input).is_some() {
         let position = folded_position_embedding(graph, weights, add_input, input_ids, hidden_size);
         *modified |= position.is_some();
-        (Vec::new(), position)
+        (None, position)
     } else {
         match match_position_embedding_subgraph(graph, weights, add_node, input_ids) {
-            Some(found) => found,
+            Some((gather, embedding)) => (Some(gather), embedding),
             None => return false,
         }
     };
-    if position_embedding.is_none()
-        || embedding_width(graph, position_embedding) != Some(hidden_size)
-    {
+    // An embedding of no value has no width.
+    if embedding_width(graph, position_embedding) != Some(hidden_size) {
         return false;
     }
+    let ids_of = |v: Option<u32>| v.filter(|&v| check_input(graph, Some(v)));
     let segment_ids = input_at(graph, segment_gather, 1);
-    if !check_input(graph, input_ids)
-        || !check_input(graph, segment_ids)
-        || tensor_shape(graph, input_ids) != tensor_shape(graph, segment_ids)
+    let (Some(ids), Some(segment)) = (ids_of(input_ids), ids_of(segment_ids)) else {
+        return false;
+    };
+    if tensor_shape(graph, input_ids) != tensor_shape(graph, segment_ids)
         || !first_dim_is(graph, input_at(graph, layer_norm, 1), hidden_size)
         || !first_dim_is(graph, input_at(graph, layer_norm, 2), hidden_size)
     {
         return false;
     }
-    let (Some(ids), Some(segment)) = (input_ids, segment_ids) else { return false };
     let taken = [word_gather, segment_gather, add_node, layer_norm_add, layer_norm];
     if !graph.reads_stay_inside(&taken, &[output0(graph, layer_norm)]) {
         return false;
@@ -457,13 +457,13 @@ fn fuse_sub_graph(
     create_embed_layer_norm_node(
         graph,
         ids,
-        Some((segment, segment_embedding)),
+        segment_embedding.map(|embedding| (segment, embedding)),
         word_embedding,
         position_embedding,
         layer_norm,
     );
-    if let Some(&first) = nodes_to_remove.first() {
-        remove_nodes_with_one_output_bottom_up(graph, first);
+    if let Some(gather) = position_gather {
+        remove_nodes_with_one_output_bottom_up(graph, gather);
     }
     for n in taken {
         graph.remove_node(n);
@@ -489,28 +489,25 @@ fn fuse_sub_graph_distil_bert(
     let word_embedding = input_at(graph, word_gather, 0);
     let Some(hidden_size) = embedding_width(graph, word_embedding) else { return false };
     let input_ids = input_at(graph, word_gather, 1);
-    let Some((nodes_to_remove, position_embedding)) =
+    let Some((position_gather, position_embedding)) =
         match_position_embedding_subgraph(graph, weights, add_node, input_ids)
     else {
         return false;
     };
-    if position_embedding.is_none()
-        || embedding_width(graph, position_embedding) != Some(hidden_size)
-        || !check_input(graph, input_ids)
+    let Some(ids) = input_ids.filter(|&v| check_input(graph, Some(v))) else { return false };
+    // An embedding of no value has no width.
+    if embedding_width(graph, position_embedding) != Some(hidden_size)
         || !first_dim_is(graph, input_at(graph, layer_norm, 1), hidden_size)
         || !first_dim_is(graph, input_at(graph, layer_norm, 2), hidden_size)
     {
         return false;
     }
-    let Some(ids) = input_ids else { return false };
     let taken = [word_gather, add_node, layer_norm];
     if !graph.reads_stay_inside(&taken, &[output0(graph, layer_norm)]) {
         return false;
     }
     create_embed_layer_norm_node(graph, ids, None, word_embedding, position_embedding, layer_norm);
-    if let Some(&first) = nodes_to_remove.first() {
-        remove_nodes_with_one_output_bottom_up(graph, first);
-    }
+    remove_nodes_with_one_output_bottom_up(graph, position_gather);
     for n in taken {
         graph.remove_node(n);
     }
@@ -537,10 +534,9 @@ impl GraphTransformer for EmbedLayerNormFusion {
         level: usize,
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
+        // A fusion removes the normalization it is on and nodes before it: every node of the order is there when its
+        // turn comes.
         for layer_norm in graph.topological_order() {
-            if graph.node(layer_norm).is_none() {
-                continue;
-            }
             modified |= recurse(self, graph, weights, layer_norm, level)?;
             if !is_op(graph, layer_norm, "LayerNormalization", LAYER_NORM) {
                 continue;

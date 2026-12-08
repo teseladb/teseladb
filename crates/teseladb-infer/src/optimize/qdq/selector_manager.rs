@@ -145,8 +145,9 @@ impl SelectorManager {
     #[must_use]
     pub fn qdq_selections(&self, graph: &Editor, weights: &[Weight<'_>]) -> Vec<NodeGroup> {
         let mut selections = Vec::new();
-        for index in graph.topological_order() {
-            let Some(node) = graph.node(index) else { continue };
+        // The graph is read, not changed: every node of the order is there.
+        let nodes = graph.topological_order().into_iter().filter_map(|i| Some((i, graph.node(i)?)));
+        for (index, node) in nodes {
             let domain = normalize_domain(&node.domain);
             if !domain.is_empty() && domain != teseladb_names::ONNX_DOMAIN_CONTRIB {
                 continue;

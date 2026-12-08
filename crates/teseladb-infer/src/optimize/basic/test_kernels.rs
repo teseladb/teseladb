@@ -287,6 +287,11 @@ fn transpose(stand: &Stand, ctx: &mut KernelContext<'_>) -> Result<(), KernelErr
             .collect::<Result<_, _>>()?,
         None => (0..rank).rev().collect(),
     };
+    let mut sorted = perm.clone();
+    sorted.sort_unstable();
+    if sorted != (0..rank).collect::<Vec<_>>() {
+        return Err(invalid("perm"));
+    }
     let out: Vec<usize> = perm.iter().map(|&a| dims[a]).collect();
     let in_strides = strides(&dims);
     let out_strides = strides(&out);

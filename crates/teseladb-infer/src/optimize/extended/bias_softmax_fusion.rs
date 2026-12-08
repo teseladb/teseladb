@@ -133,8 +133,9 @@ fn select_input_and_bias(graph: &Editor, add: usize, softmax: usize) -> Option<A
         pos1 -= 1;
         pos2 -= 1;
     }
-    let lhs_is_input =
-        pos1 > pos2 || (pos1 == pos2 && (pos1 < 0 || !at(&s1, pos1).is_some_and(|d| is(&d, 1))));
+    // Equal positions come from shapes of one rank, which differ at that position (the inner broadcast above took
+    // those that do not): it is at or past 0.
+    let lhs_is_input = pos1 > pos2 || (pos1 == pos2 && !at(&s1, pos1).is_some_and(|d| is(&d, 1)));
     let (mask, last) = if lhs_is_input { (&s2, pos2) } else { (&s1, pos1) };
     let mut i = last;
     while i >= 0 {

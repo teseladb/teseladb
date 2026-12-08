@@ -124,6 +124,81 @@ fn relu_quant_fusion_level2_only() {
 }
 
 #[test]
+fn relu_quant_fusion_keeps_a_relu_the_graph_returns() {
+    let mut t = QdqBuilder::new(18, false);
+    let input = t.input(DataType::I8, &[1, 2, 2, 2]);
+    let output = t.output();
+    let dq_output = t.intermediate();
+    t.dq(&input, 1.0, Some((I8, -128.0)), &dq_output);
+    let relu_output = t.intermediate();
+    t.node("Relu", &[&dq_output], &[&relu_output]);
+    let q_output = t.intermediate();
+    t.q(&relu_output, 1.0, Some((I8, -128.0)), &q_output);
+    t.dq(&q_output, 1.0, Some((I8, -128.0)), &output);
+    let (mut g, mut w) = t.build();
+    let relu = g.nodes.iter().find(|n| n.op_type == "Relu").expect("the Relu");
+    let returned = relu.outputs[0].expect("an output");
+    g.outputs.push(returned);
+    let mut rules = crate::optimize::rule::RuleBasedTransformer::new("rules");
+    rules.register(Box::new(crate::optimize::qdq::ReluQuantFusion));
+    super::run(&[&rules], &mut g, &mut w);
+    // The Relu writes a graph output: it stays, and the graph passes its checks.
+    assert_eq!(count(&g, "Relu"), 1);
+}
+
+/// A Clip of constant bounds or a Relu that reads a graph input, before a Q that covers its range. The Relu goes: the Q
+/// reads the graph input. The Clip has no input edge and three inputs, which the editor's merge does not take: it
+/// stays, and the rule reports no change.
+#[test]
+fn quant_fusions_of_a_graph_input() {
+    for (op, left) in [("Clip", 1), ("Relu", 0)] {
+        let mut t = QdqBuilder::new(18, false);
+        let input = t.input(DataType::F32, &[1, 2, 2, 2]);
+        let out = t.intermediate();
+        if op == "Clip" {
+            let (lo, hi) = (t.scalar(DataType::F32, 0.0), t.scalar(DataType::F32, 6.0));
+            t.node("Clip", &[&input, &lo, &hi], &[&out]);
+        } else {
+            t.node("Relu", &[&input], &[&out]);
+        }
+        let output = t.output();
+        t.q(&out, 0.04, Some((U8, 0.0)), &output);
+        let (mut g, mut w) = t.build();
+        let mut rules = crate::optimize::rule::RuleBasedTransformer::new("rules");
+        rules.register(Box::new(crate::optimize::qdq::ClipQuantFusion));
+        rules.register(Box::new(crate::optimize::qdq::ReluQuantFusion));
+        super::run(&[&rules], &mut g, &mut w);
+        assert_eq!(count(&g, op), left, "{op}");
+    }
+}
+
+/// A Relu before a Q whose zero point has two elements stays; one of single precision, a type of no quantized range,
+/// lets it go (the original compares the zero point with the lowest value only when the type has one).
+#[test]
+fn relu_quant_fusion_by_the_zero_point_of_the_q() {
+    for (dtype, data, dims, left) in
+        [(U8, vec![0, 0], vec![2], 1), (DataType::F32, 0f32.to_le_bytes().to_vec(), vec![], 0)]
+    {
+        let mut t = QdqBuilder::new(18, false);
+        let input = t.input(DataType::F32, &[1, 2, 2, 2]);
+        let out = t.intermediate();
+        t.node("Relu", &[&input], &[&out]);
+        let output = t.output();
+        t.q(&out, 0.04, Some((U8, 0.0)), &output);
+        let (mut g, mut w) = t.build();
+        let q = g.nodes.iter().find(|n| n.op_type == "QuantizeLinear").expect("the Q");
+        let zp = q.inputs[2].expect("a zero point");
+        let tensor = g.initializers.iter().find(|i| i.value == zp).expect("a weight").tensor;
+        let weight = &mut w[tensor as usize];
+        (weight.dtype, weight.data, weight.dims) = (dtype, data.into(), dims);
+        let mut rules = crate::optimize::rule::RuleBasedTransformer::new("rules");
+        rules.register(Box::new(crate::optimize::qdq::ReluQuantFusion));
+        super::run(&[&rules], &mut g, &mut w);
+        assert_eq!(count(&g, "Relu"), left, "{dtype:?}");
+    }
+}
+
+#[test]
 fn clip_quant_fusion_multiple_input_edges() {
     let mut t = QdqBuilder::new(18, false);
     let input = t.input(DataType::U8, &[1, 2, 2, 2]);

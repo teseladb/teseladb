@@ -375,12 +375,6 @@ pub fn ints_attribute(node: &Node, name: &str) -> Option<Vec<i64>> {
     }
 }
 
-/// Whether an attribute of integers is `expected`, as the original's `IsAttributeWithExpectedValues`.
-#[must_use]
-pub fn is_attribute_with_expected_values(node: &Node, name: &str, expected: &[i64]) -> bool {
-    ints_attribute(node, name).is_some_and(|v| v == expected)
-}
-
 /// Whether a `Shape` gives every dimension, as the original's `IsFullShapeNode`: no `start` but 0 and no `end` but
 /// the largest integer.
 #[must_use]

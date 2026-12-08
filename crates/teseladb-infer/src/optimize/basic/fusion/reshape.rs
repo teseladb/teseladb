@@ -10,7 +10,7 @@
 //! Squeeze and Unsqueeze nodes after it when the output shape of the last one is known.
 
 use super::STANDARD;
-use super::utils::{compare_shape, dims, is_shape_known_on_all_dims, known_size, same_dim};
+use super::utils::{compare_shape, dims, known_size, same_dim};
 use crate::model::{Initializer, Node, ValueType, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::extended::utils::{
@@ -74,29 +74,26 @@ fn is_one_element_input(graph: &Editor, node: usize, index: usize) -> bool {
 }
 
 /// The DistilBert pattern of the original's `Match_Linear_Subgraph_1`: the Reshape after `concat` reads
-/// `root -> MatMul(hidden x hidden) -> Add(hidden)`.
+/// `root -> MatMul(hidden x hidden) -> Add(hidden)`. The caller has checked that the Concat has one edge out, to the
+/// Reshape whose shape it computes.
 fn match_linear_subgraph_1(graph: &Editor, concat: usize, root: usize) -> bool {
-    if !graph.check_output_edges(concat, 1) {
-        return false;
-    }
-    let Some(reshape) = graph.output_edges(concat).first().map(|e| e.dst) else { return false };
-    if graph.node(reshape).is_none_or(|n| n.op_type != "Reshape") {
-        return false;
-    }
+    graph.output_edges(concat).first().is_some_and(|e| reads_linear_subgraph(graph, e.dst, root))
+}
+
+/// Whether `reshape` reads `root -> MatMul(hidden x hidden) -> Add(hidden)`.
+fn reads_linear_subgraph(graph: &Editor, reshape: usize, root: usize) -> bool {
     let path = [step(0, "Add", BINARY_VERSIONS), step(0, "MatMul", &[1, 9, 13])];
     let Some(found) = graph.find_path(reshape, true, &path) else { return false };
     let (add, matmul) = (found[0], found[1]);
     if graph.input_node(matmul, 0).is_some_and(|p| p != root) {
         return false;
     }
-    let Some(add_b) = input(graph, add, 1) else { return false };
-    if !is_initializer(graph, Some(add_b)) || !is_shape_known_on_all_dims(graph, Some(add_b), 1) {
+    let add_b = input(graph, add, 1);
+    if !is_initializer(graph, add_b) {
         return false;
     }
-    let Some(Dim::Value(hidden)) = dims(graph, Some(add_b)).and_then(|d| d.first()) else {
-        return false;
-    };
-    let hidden = i64::try_from(*hidden).unwrap_or(-1);
+    let Some(&[Dim::Value(hidden)]) = dims(graph, add_b) else { return false };
+    let hidden = i64::try_from(hidden).unwrap_or(-1);
     validate_shape(graph, input(graph, matmul, 1), &[hidden, hidden])
 }
 
@@ -108,7 +105,7 @@ fn match_shape(
     concat: usize,
     shape: usize,
     root: Option<u32>,
-    gather_index: i64,
+    gather_index: usize,
 ) -> bool {
     let shape_input = input(graph, shape, 0);
     if shape_input == root {
@@ -117,8 +114,7 @@ fn match_shape(
     let pool = root.and_then(|r| graph.producer(r)).and_then(|(p, _)| graph.node(p));
     if let Some(pool) = pool
         && pool.op_type == "GlobalAveragePool"
-        && pool.inputs.first().copied().flatten().is_some()
-        && pool.inputs.first().copied().flatten() == shape_input
+        && pool.inputs.first().copied().flatten().is_some_and(|v| Some(v) == shape_input)
         && gather_index == 0
     {
         return true;
@@ -130,11 +126,8 @@ fn match_shape(
         if !a.is_empty() && a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_dim(x, y)) {
             return true;
         }
-        if let Ok(i) = usize::try_from(gather_index)
-            && i < a.len()
-            && i < b.len()
-            && same_dim(&a[i], &b[i])
-        {
+        let i = gather_index;
+        if i < a.len() && i < b.len() && same_dim(&a[i], &b[i]) {
             return true;
         }
     }
@@ -172,7 +165,7 @@ fn match_one_element_output_subgraph_1(
     }
     let expected = i64::try_from(gather_index).unwrap_or(-1);
     is_initialized_with_expected_int(graph, weights, input(graph, gather, 1), expected)
-        && match_shape(graph, concat, shape, root, expected)
+        && match_shape(graph, concat, shape, root, gather_index)
 }
 
 /// Whether input `index` of `node` is `root -> Shape -> Slice -> Squeeze` with a Slice of one element, as the
@@ -192,10 +185,10 @@ fn match_one_element_output_subgraph_2(
     ];
     let Some(found) = graph.find_path(node, true, &path) else { return false };
     let (slice, shape) = (found[1], found[2]);
-    if input(graph, shape, 0) != root {
+    // The Shape reads the Reshape's input.
+    let Some(slice_node) = graph.node(slice).filter(|_| input(graph, shape, 0) == root) else {
         return false;
-    }
-    let Some(slice_node) = graph.node(slice) else { return false };
+    };
     let (starts, ends) = if graph.input_edges(slice).len() >= SLICE_INPUT_EDGES_WITH_INPUTS {
         (
             tensor_from_initializer(graph, weights, input(graph, slice, 1)).unwrap_or_default(),
@@ -296,16 +289,21 @@ fn fused_shape(
 impl ReshapeFusion {
     /// The fusion of the subgraph that computes the shape, as the original's `Fuse_Subgraph`.
     fn fuse_subgraph(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, reshape: usize) -> bool {
-        let Some(concat) = graph.input_node(reshape, 1) else { return false };
-        let Some(shape) = fused_shape(graph, weights, reshape, concat) else { return false };
-        let Some(out) = graph.node(concat).and_then(|n| n.outputs.first().copied().flatten())
-        else {
-            return false;
-        };
+        Self::try_fuse_subgraph(graph, weights, reshape).is_some()
+    }
+
+    /// [`Self::fuse_subgraph`]; `None` when it does not apply.
+    fn try_fuse_subgraph(
+        graph: &mut Editor,
+        weights: &mut Vec<Weight<'_>>,
+        reshape: usize,
+    ) -> Option<()> {
+        // The Concat writes the shape the Reshape reads.
+        let out = input(graph, reshape, 1)?;
+        let concat = graph.input_node(reshape, 1)?;
+        let shape = fused_shape(graph, weights, reshape, concat)?;
         let name = graph.value_name(out).to_string();
-        if !graph.can_replace_node_with_initializer(concat, &name) {
-            return false;
-        }
+        graph.can_replace_node_with_initializer(concat, &name).then_some(())?;
         // The weight takes the name of the Concat's output, which the Reshape already reads.
         let tensor = u32::try_from(weights.len()).unwrap_or(u32::MAX);
         let data = shape.iter().flat_map(|d| d.to_le_bytes()).collect();
@@ -316,17 +314,15 @@ impl ReshapeFusion {
             data: std::borrow::Cow::Owned(data),
         });
         graph.initializers.push(Initializer { value: out, tensor });
-        if let Some(v) = graph.values.get_mut(out as usize) {
-            let dims = SymbolicShape::new(vec![Dim::Value(shape.len())]).ok();
-            v.ty = Some(ValueType { dtype: DataType::I64, shape: dims });
-        }
+        let dims = SymbolicShape::new(vec![Dim::Value(shape.len())]).ok();
+        graph.values[out as usize].ty = Some(ValueType { dtype: DataType::I64, shape: dims });
         let parents = graph.node(concat).map_or(0, |n| n.inputs.len());
         for i in 0..parents {
             if let Some(parent) = graph.input_node(concat, i) {
                 remove_nodes_with_one_output_bottom_up(graph, parent);
             }
         }
-        graph.replace_node_with_initializer(concat, out)
+        graph.replace_node_with_initializer(concat, out).then_some(())
     }
 
     /// The merge of a Reshape with the Reshape, Squeeze and Unsqueeze nodes after it into one Reshape to the known
@@ -336,33 +332,26 @@ impl ReshapeFusion {
         weights: &mut Vec<Weight<'_>>,
         reshape: usize,
     ) -> bool {
+        Self::try_fuse_contiguous_reshapes(graph, weights, reshape).is_some()
+    }
+
+    /// [`Self::fuse_contiguous_reshapes`]; `None` when it does not apply.
+    fn try_fuse_contiguous_reshapes(
+        graph: &mut Editor,
+        weights: &mut Vec<Weight<'_>>,
+        reshape: usize,
+    ) -> Option<()> {
         let mut chain = vec![reshape];
         let mut shape: Vec<usize> = Vec::new();
-        loop {
-            let current = chain[chain.len() - 1];
-            let edges = graph.output_edges(current);
-            if graph.node_produces_graph_output(current) || edges.len() != 1 {
-                break;
-            }
-            let next = edges[0].dst;
-            let Some(next_node) = graph.node(next) else { break };
-            if !matches!(next_node.op_type.as_str(), "Reshape" | "Squeeze" | "Unsqueeze") {
-                break;
-            }
-            // A Reshape that keeps zeros cannot be merged into the first one, which does not.
-            if next_node.op_type == "Reshape" && allows_zero(next_node) {
-                break;
-            }
-            let out = next_node.outputs.first().copied().flatten();
-            let Some(known) = dims(graph, out).and_then(known_dims) else { break };
+        while let Some((next, known)) = next_in_chain(graph, chain[chain.len() - 1]) {
             shape = known;
             chain.push(next);
         }
         // A 0 in the merged shape would copy a dimension of the input: the original stops there.
         if chain.len() < 2 || shape.contains(&0) {
-            return false;
+            return None;
         }
-        let Some(first) = graph.node(reshape).cloned() else { return false };
+        let first = graph.node(reshape)?.clone();
         let shape_name = graph.generate_node_name(&format!("{}_new_shape", first.name));
         let bytes = shape.iter().flat_map(|&d| (d as i64).to_le_bytes()).collect();
         let shape_value =
@@ -386,8 +375,29 @@ impl ReshapeFusion {
         {
             remove_nodes_with_one_output_bottom_up(graph, producer);
         }
-        true
+        Some(())
     }
+}
+
+/// The node after `current` in a chain of reshapes to merge, with the known shape it writes: the only reader of
+/// `current`, which writes no graph output, when it is a Squeeze, an Unsqueeze or a Reshape that keeps no zeros.
+fn next_in_chain(graph: &Editor, current: usize) -> Option<(usize, Vec<usize>)> {
+    let edges = graph.output_edges(current);
+    if graph.node_produces_graph_output(current) || edges.len() != 1 {
+        return None;
+    }
+    let next = edges[0].dst;
+    let next_node = graph.node(next)?;
+    // A Reshape that keeps zeros cannot be merged into the first one, which does not.
+    let mergeable = match next_node.op_type.as_str() {
+        "Reshape" => !allows_zero(next_node),
+        "Squeeze" | "Unsqueeze" => true,
+        _ => false,
+    };
+    mergeable.then_some(())?;
+    let out = next_node.outputs.first().copied().flatten();
+    let known = dims(graph, out).and_then(known_dims)?;
+    Some((next, known))
 }
 
 fn allows_zero(node: &Node) -> bool {
@@ -416,14 +426,16 @@ impl GraphTransformer for ReshapeFusion {
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
         for index in graph.topological_order() {
-            if graph.node(index).is_none() {
-                continue;
-            }
-            modified |= recurse(self, graph, weights, index, level)?;
             let Some(node) = graph.node(index) else { continue };
-            if !is_supported_optype_version_and_domain(node, "Reshape", &RESHAPE_VERSIONS, STANDARD)
-                || allows_zero(node)
-            {
+            // The recursion into the node's subgraphs leaves its operator and attributes as they are.
+            let is_reshape = is_supported_optype_version_and_domain(
+                node,
+                "Reshape",
+                &RESHAPE_VERSIONS,
+                STANDARD,
+            ) && !allows_zero(node);
+            modified |= recurse(self, graph, weights, index, level)?;
+            if !is_reshape {
                 continue;
             }
             if Self::fuse_subgraph(graph, weights, index)

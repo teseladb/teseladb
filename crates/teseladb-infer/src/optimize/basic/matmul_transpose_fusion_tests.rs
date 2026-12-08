@@ -10,8 +10,10 @@
 use super::elimination_tests::{count, load_graph, load_single};
 use super::fusion::MatmulTransposeFusion;
 use crate::model::check::{GraphLimits, check_model};
-use crate::model::{Attribute, Graph, Model, Node, Weight};
+use crate::model::{AttrValue, Attribute, Graph, Model, Node, ValueType, Weight};
 use crate::optimize::rule::apply_transformers;
+use crate::optimize::tests::{Builder, ty};
+use crate::tensor::DataType;
 
 macro_rules! graph_file {
     ($name:literal) => {
@@ -163,4 +165,97 @@ fn transpose_matmul_fusion_same_input_gh_issue_24341() {
     let before = (ops(&g), count(&g, "Cast"));
     run(&mut g, &mut w);
     assert_eq!((ops(&g), count(&g, "Cast")), before);
+}
+
+/// A float value of `dims`, or of unknown shape.
+fn float(dims: Option<&[usize]>) -> ValueType {
+    match dims {
+        Some(dims) => ty(DataType::F32, dims),
+        None => ValueType { dtype: DataType::F32, shape: None },
+    }
+}
+
+/// A side of a built MatMul: a graph input of `ty` (or of no type), transposed by `perm` when given (the Transpose's
+/// output of type `out`).
+struct Side<'a> {
+    ty: Option<ValueType>,
+    perm: Option<&'a [i64]>,
+    out: Option<ValueType>,
+}
+
+fn side<'a>(input: Option<&[usize]>, perm: Option<&'a [i64]>, out: Option<&[usize]>) -> Side<'a> {
+    Side { ty: Some(float(input)), perm, out: Some(float(out)) }
+}
+
+fn add_side(b: &mut Builder, name: &str, s: &Side<'_>) -> String {
+    match &s.ty {
+        Some(t) => b.input(name, t.clone()),
+        None => {
+            let id = b.value(name);
+            b.graph.inputs.push(id);
+            id
+        }
+    };
+    let Some(perm) = s.perm else { return name.to_string() };
+    let out = format!("{name}_t");
+    match &s.out {
+        Some(t) => b.typed(&out, t.clone()),
+        None => b.value(&out),
+    };
+    let node = b.node_in("", 13, &format!("{name}_transpose"), "Transpose", &[name], &[&out]);
+    b.attribute(node, "perm", AttrValue::Ints(perm.to_vec()));
+    out
+}
+
+/// `op` of the two sides, fused; the counts of Transpose, MatMul and FusedMatMul nodes, and the graph.
+fn matmul_of(op: &str, a: &Side<'_>, b_side: &Side<'_>) -> ([usize; 3], Graph) {
+    let mut b = Builder::named("matmul_transpose");
+    let left = add_side(&mut b, "a", a);
+    let right = add_side(&mut b, "b", b_side);
+    let (domain, version) = if op == "MatMul" { ("", 13) } else { (CONTRIB, 1) };
+    b.node_in(domain, version, "matmul", op, &[&left, &right], &["y"]);
+    b.output("y");
+    let (mut g, mut w) = (b.graph, b.weights);
+    run(&mut g, &mut w);
+    (ops(&g), g)
+}
+
+const CONTRIB: &str = teseladb_names::ONNX_DOMAIN_CONTRIB;
+
+/// Transposes the fusion does not take: of one dimension, of the batch dimensions out of order, and a right side
+/// of no type.
+#[test]
+fn transpose_matmul_no_fusion_of_a_transpose_it_cannot_fold() {
+    let plain = side(Some(&[3, 2]), None, None);
+    let one = side(Some(&[3]), Some(&[0]), Some(&[3]));
+    assert_eq!(matmul_of("MatMul", &one, &plain).0, [1, 1, 0]);
+    let shuffled = side(Some(&[2, 3, 4, 5]), Some(&[2, 0, 1, 3]), Some(&[4, 2, 3, 5]));
+    let four = side(Some(&[4, 2, 5, 6]), None, None);
+    assert_eq!(matmul_of("MatMul", &shuffled, &four).0, [1, 1, 0]);
+    let left = side(Some(&[2, 3]), Some(&[1, 0]), Some(&[3, 2]));
+    let untyped = Side { ty: None, perm: None, out: None };
+    assert_eq!(matmul_of("MatMul", &left, &untyped).0, [1, 1, 0]);
+    assert_eq!(matmul_of("MatMul", &left, &plain).0, [0, 0, 1]);
+}
+
+/// A Transpose of the batch dimensions folds only when both inputs have a known rank.
+#[test]
+fn transpose_matmul_no_batch_fusion_of_an_unknown_rank() {
+    let batch = side(Some(&[2, 3, 4]), Some(&[1, 0, 2]), Some(&[3, 2, 4]));
+    let unranked = side(None, None, None);
+    assert_eq!(matmul_of("MatMul", &unranked, &batch).0, [1, 1, 0]);
+    assert_eq!(matmul_of("MatMul", &batch, &unranked).0, [1, 1, 0]);
+    let ranked = side(Some(&[3, 4, 2]), None, None);
+    assert_eq!(matmul_of("MatMul", &batch, &ranked).0, [0, 0, 1]);
+}
+
+/// A FusedMatMul of no alpha keeps the default one once a Transpose folds into it.
+#[test]
+fn transpose_fused_matmul_of_no_alpha() {
+    let left = side(Some(&[2, 3]), Some(&[1, 0]), Some(&[3, 2]));
+    let (counts, g) = matmul_of("FusedMatMul", &left, &side(Some(&[2, 4]), None, None));
+    assert_eq!(counts, [0, 0, 1]);
+    let alpha = fused_node(&g).attribute("alpha").and_then(Attribute::as_float);
+    assert_eq!(alpha, Some(1.0));
+    assert_eq!(int(fused_node(&g), "transA"), 1);
 }

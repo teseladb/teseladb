@@ -174,6 +174,46 @@ fn pad_fusion_rejects_negative_pads() {
     pad_conv_not_fused(18, &[0, 0, 1, 1, 0, 0, -1, 1], None);
 }
 
+/// A padding of the batch or channel dimension, at the start or the end, stays a Pad.
+#[test]
+fn pad_fusion_rejects_pads_of_batch_or_channels() {
+    for pads in [
+        [1, 0, 0, 0, 0, 0, 0, 0],
+        [0, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 1, 0, 0, 0],
+        [0, 0, 0, 0, 0, 1, 0, 0],
+    ] {
+        pad_conv_not_fused(18, &pads, None);
+    }
+}
+
+/// A Cast after the Pad read by two nodes, or writing a graph output, keeps the Pad.
+#[test]
+fn pad_fusion_through_a_cast_read_twice_or_returned() {
+    const OPSET: i64 = 18;
+    for returned in [false, true] {
+        let mut b = Builder::named("pad_cast_twice");
+        b.input("data", ty(DataType::F64, &[1, 1, 2, 2]));
+        b.f32_weight("weight", &[1, 1, 1, 1], &[1.0]);
+        let pads = [0i64, 0, 1, 1, 0, 0, 1, 1];
+        b.weight("pads", DataType::I64, &[8], pads.iter().flat_map(|v| v.to_le_bytes()).collect());
+        b.node_in("", OPSET, "pad", "Pad", &["data", "pads"], &["pad_out"]);
+        let cast = b.node_in("", OPSET, "cast", "Cast", &["pad_out"], &["cast_out"]);
+        b.attribute(cast, "to", AttrValue::Int(i64::from(DataType::F32.format_code())));
+        b.node_in("", OPSET, "conv", "Conv", &["cast_out", "weight"], &["conv_out"]);
+        b.output("conv_out");
+        if returned {
+            b.output("cast_out");
+        } else {
+            b.node_in("", OPSET, "relu", "Relu", &["cast_out"], &["relu_out"]);
+            b.output("relu_out");
+        }
+        let (mut g, mut w) = infer(b, OPSET);
+        run_pad_fusion(&mut g, &mut w);
+        assert_eq!(count(&g, "Pad"), 1, "returned {returned}");
+    }
+}
+
 #[test]
 fn pad_fusion_rejects_mismatched_child_pads_rank() {
     pad_conv_not_fused(18, &[0, 0, 1, 1, 0, 0, 1, 1], Some(&[0, 0, 0, 0, 0, 0]));
@@ -245,6 +285,77 @@ fn pad_fusion_keeps_a_pad_as_large_as_the_pool_kernel() {
         let expected = if fused { (0, 1) } else { (1, 1) };
         assert_eq!((count(&g, "Pad"), count(&g, "AveragePool")), expected, "pad {pad}");
     }
+}
+
+/// A Pad of opset 18 before `op` (with `attrs`, and outputs `outputs`), built without inferred types; the counts of
+/// Pad nodes and `op` nodes once fused, and the graph.
+fn pad_before(
+    op: &str,
+    pad_inputs: &[&str],
+    outputs: &[&str],
+    attrs: &[(&str, AttrValue)],
+) -> ((usize, usize), Graph) {
+    const OPSET: i64 = 18;
+    let mut b = Builder::named("pad_before");
+    b.input("data", ty(DataType::F32, &[1, 1, 4, 4]));
+    b.f32_weight("weight", &[1, 1, 1, 1], &[1.0]);
+    let pads = [0i64, 0, 1, 1, 0, 0, 1, 1];
+    b.weight("pads", DataType::I64, &[8], pads.iter().flat_map(|v| v.to_le_bytes()).collect());
+    b.f32_weight("value", &[], &[0.0]);
+    b.weight(
+        "axes",
+        DataType::I64,
+        &[4],
+        [0i64, 1, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect(),
+    );
+    b.node_in("", OPSET, "pad", "Pad", pad_inputs, &["pad_out"]);
+    let inputs: &[&str] = if op == "Conv" { &["pad_out", "weight"] } else { &["pad_out"] };
+    let node = b.node_in("", OPSET, "child", op, inputs, outputs);
+    for (name, value) in attrs {
+        b.attribute(node, name, value.clone());
+    }
+    for out in outputs {
+        b.output(out);
+    }
+    let (mut g, mut w) = (b.graph, b.weights);
+    run_pad_fusion(&mut g, &mut w);
+    ((count(&g, "Pad"), count(&g, op)), g)
+}
+
+/// A Pad of four inputs, a Conv of two outputs and an AveragePool of no kernel or of a kernel of another rank keep
+/// the Pad; the same Conv of one output takes it.
+#[test]
+fn pad_fusion_keeps_the_pad_before_a_node_it_does_not_fit() {
+    let pad = ["data", "pads"];
+    assert_eq!(pad_before("Conv", &pad, &["y"], &[]).0, (0, 1));
+    assert_eq!(pad_before("Conv", &["data", "pads", "value", "axes"], &["y"], &[]).0, (1, 1));
+    assert_eq!(pad_before("Conv", &pad, &["y", "z"], &[]).0, (1, 1));
+    assert_eq!(pad_before("AveragePool", &pad, &["y"], &[]).0, (1, 1));
+    let kernel_1d = [("kernel_shape", AttrValue::Ints(vec![3]))];
+    assert_eq!(pad_before("AveragePool", &pad, &["y"], &kernel_1d).0, (1, 1));
+    let kernel_2d = [("kernel_shape", AttrValue::Ints(vec![3, 3]))];
+    assert_eq!(pad_before("AveragePool", &pad, &["y"], &kernel_2d).0, (0, 1));
+}
+
+/// A Cast of an output of no known type, between the Pad and the Conv: the fusion leaves the output untyped.
+#[test]
+fn pad_fusion_through_a_cast_of_an_untyped_output() {
+    const OPSET: i64 = 18;
+    let mut b = Builder::named("pad_cast_untyped");
+    b.input("data", ty(DataType::F64, &[1, 1, 2, 2]));
+    b.f32_weight("weight", &[1, 1, 1, 1], &[1.0]);
+    let pads = [0i64, 0, 1, 1, 0, 0, 1, 1];
+    b.weight("pads", DataType::I64, &[8], pads.iter().flat_map(|v| v.to_le_bytes()).collect());
+    b.node_in("", OPSET, "pad", "Pad", &["data", "pads"], &["pad_out"]);
+    let cast = b.node_in("", OPSET, "cast", "Cast", &["pad_out"], &["cast_out"]);
+    b.attribute(cast, "to", AttrValue::Int(i64::from(DataType::F32.format_code())));
+    b.node_in("", OPSET, "conv", "Conv", &["cast_out", "weight"], &["conv_out"]);
+    b.output("conv_out");
+    let (mut g, mut w) = (b.graph, b.weights);
+    run_pad_fusion(&mut g, &mut w);
+    assert_eq!((count(&g, "Pad"), count(&g, "Cast")), (0, 1));
+    let cast_out = g.value(g.value_id("cast_out").expect("cast_out")).expect("its value");
+    assert_eq!(cast_out.ty, None);
 }
 
 /// A Pad whose constant value is not zero stays.

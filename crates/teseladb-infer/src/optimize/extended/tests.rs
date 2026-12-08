@@ -40,10 +40,13 @@ macro_rules! graph_file {
 mod activation;
 mod attention;
 mod embed_layer_norm;
+mod gelu_approx;
 mod layer_norm_built;
+mod level_one;
 mod malformed;
 mod scale_softmax;
 mod skip_layer_norm;
+mod utils_cases;
 
 /// The element of half precision of `bits` in single precision.
 fn half_to_f32(bits: u16) -> f32 {
@@ -185,11 +188,17 @@ fn count(graph: &Graph, key: &str) -> usize {
 }
 
 /// Runs the transformers of each level in turn, as the original's manager applies its levels, and checks the graph.
+/// Every one-change copy of the graph runs them first and must still pass the graph's checks (FR-126, T374).
 fn run_levels(
     graph: &mut Graph,
     weights: &mut Vec<Weight<'_>>,
     levels: &[&[&dyn GraphTransformer]],
 ) {
+    crate::optimize::mutation_tests::sweep_mutations(graph, weights, &|g, w| {
+        for transformers in levels {
+            apply_transformers(transformers, g, w, STEPS).expect("the transformers apply");
+        }
+    });
     for transformers in levels {
         apply_transformers(transformers, graph, weights, STEPS).expect("the transformers apply");
     }

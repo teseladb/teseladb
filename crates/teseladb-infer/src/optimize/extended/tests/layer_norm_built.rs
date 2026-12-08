@@ -321,6 +321,183 @@ fn layer_norm_fusion_zero_element_epsilon() {
     assert_eq!(epsilons(&g, "LayerNormalization"), [DEFAULT_EPSILON]);
 }
 
+/// A layer normalization at opset 17 of the given input type, `ReduceMean` axes, scale and bias.
+struct LayerNormCase {
+    input: ValueType,
+    dtype: DataType,
+    axes: Vec<i64>,
+    scale: Vec<usize>,
+    bias: Vec<usize>,
+    /// Whether the `Pow` reads a second `Sub` of the input that the `Div` does not read.
+    pow_of_other_sub: bool,
+}
+
+impl LayerNormCase {
+    fn f32(dims: &[usize]) -> LayerNormCase {
+        let hidden = dims.last().copied().unwrap_or(1);
+        LayerNormCase {
+            input: ty(DataType::F32, dims),
+            dtype: DataType::F32,
+            axes: vec![-1],
+            scale: vec![hidden],
+            bias: vec![hidden],
+            pow_of_other_sub: false,
+        }
+    }
+
+    fn values(&self, dims: &[usize], value: f32) -> Vec<u8> {
+        let n: usize = dims.iter().product();
+        match self.dtype {
+            DataType::F64 => (0..n).flat_map(|_| f64::from(value).to_le_bytes()).collect(),
+            _ => (0..n).flat_map(|_| value.to_le_bytes()).collect(),
+        }
+    }
+
+    fn build(&self) -> Graph {
+        let opset = SIMPLIFIED_OPSET;
+        let mut b = Builder::named("layer_norm_case");
+        b.input("x", self.input.clone());
+        b.weight("scale", self.dtype, &self.scale, self.values(&self.scale, 1.0));
+        b.weight("bias", self.dtype, &self.bias, self.values(&self.bias, 0.0));
+        b.weight("two", self.dtype, &[], self.values(&[], 2.0));
+        b.weight("eps", self.dtype, &[], self.values(&[], 1e-3));
+        let rm = op(&mut b, opset, "mean", "ReduceMean", &["x"], &["mean_out"]);
+        b.attribute(rm, "axes", AttrValue::Ints(self.axes.clone()));
+        op(&mut b, opset, "sub", "Sub", &["x", "mean_out"], &["sub_out"]);
+        let pow_input = if self.pow_of_other_sub {
+            op(&mut b, opset, "sub_other", "Sub", &["x", "two"], &["other_out"]);
+            "other_out"
+        } else {
+            "sub_out"
+        };
+        op(&mut b, opset, "pow", "Pow", &[pow_input, "two"], &["pow_out"]);
+        let rm2 = op(&mut b, opset, "var", "ReduceMean", &["pow_out"], &["var_out"]);
+        b.attribute(rm2, "axes", AttrValue::Ints(self.axes.clone()));
+        op(&mut b, opset, "add_eps", "Add", &["var_out", "eps"], &["add_eps_out"]);
+        op(&mut b, opset, "sqrt", "Sqrt", &["add_eps_out"], &["sqrt_out"]);
+        op(&mut b, opset, "div", "Div", &["sub_out", "sqrt_out"], &["div_out"]);
+        op(&mut b, opset, "mul", "Mul", &["div_out", "scale"], &["mul_out"]);
+        op(&mut b, opset, "add", "Add", &["mul_out", "bias"], &["y"]);
+        b.output("y");
+        let (mut g, mut w) = infer(b, opset);
+        run_levels(&mut g, &mut w, &[&[&LayerNormFusion::new(Level::L1)]]);
+        g
+    }
+}
+
+#[test]
+fn layer_norm_fusion_fuses_the_plain_case() {
+    let g = LayerNormCase::f32(&[2, 4]).build();
+    assert_eq!(count(&g, "LayerNormalization"), 1);
+    assert_eq!(epsilons(&g, "LayerNormalization"), [1e-3]);
+}
+
+#[test]
+fn layer_norm_fusion_needs_the_rank_for_positive_axes() {
+    let mut known = LayerNormCase::f32(&[2, 4]);
+    known.axes = vec![1];
+    assert_eq!(count(&known.build(), "LayerNormalization"), 1);
+    let mut unknown = LayerNormCase::f32(&[2, 4]);
+    unknown.input = ValueType { dtype: DataType::F32, shape: None };
+    unknown.axes = vec![1];
+    assert_eq!(count(&unknown.build(), "LayerNormalization"), 0);
+}
+
+#[test]
+fn layer_norm_fusion_of_double_precision_stashes_double_and_takes_the_default_epsilon() {
+    let mut case = LayerNormCase::f32(&[2, 4]);
+    case.input = ty(DataType::F64, &[2, 4]);
+    case.dtype = DataType::F64;
+    let g = case.build();
+    assert_eq!(count(&g, "LayerNormalization"), 1);
+    // The epsilon of double precision is not read: the original reads one of single precision alone.
+    assert_eq!(epsilons(&g, "LayerNormalization"), [DEFAULT_EPSILON]);
+    let node = g.nodes.iter().find(|n| n.op_type == "LayerNormalization").expect("the fused node");
+    let stash = node.attribute("stash_type").map(|a| &a.value);
+    assert_eq!(stash, Some(&AttrValue::Int(i64::from(DataType::F64.format_code()))));
+}
+
+#[test]
+fn layer_norm_fusion_refuses_a_pow_of_another_sub() {
+    let mut case = LayerNormCase::f32(&[2, 4]);
+    case.pow_of_other_sub = true;
+    let g = case.build();
+    assert_eq!(count(&g, "LayerNormalization"), 0);
+    assert_eq!(count(&g, "Sub"), 2);
+}
+
+#[test]
+fn layer_norm_fusion_refuses_scale_and_bias_of_different_sizes() {
+    let mut case = LayerNormCase::f32(&[2, 4]);
+    case.bias = vec![1];
+    let g = case.build();
+    assert_eq!(count(&g, "LayerNormalization"), 0);
+    assert_eq!(count(&g, "ReduceMean"), 2);
+}
+
+/// A root mean square subgraph on `x` of `dims` at opset 17: `axes` of the `ReduceMean` (none: no attribute), the
+/// numerator of the `Div`, and a `Relu` that writes the input when `produced`.
+fn simplified_case(
+    dims: &[usize],
+    axes: Option<Vec<i64>>,
+    numerator: &str,
+    produced: bool,
+) -> Graph {
+    let opset = SIMPLIFIED_OPSET;
+    let hidden = dims.last().copied().unwrap_or(1);
+    let mut b = Builder::named("simplified_case");
+    let source = if produced { "raw" } else { "x" };
+    b.input(source, ty(DataType::F32, dims));
+    b.input("other", ty(DataType::F32, dims));
+    if produced {
+        op(&mut b, opset, "relu", "Relu", &["raw"], &["x"]);
+    }
+    b.f32_weight("two", &[], &[2.0]);
+    b.f32_weight("eps", &[], &[1e-3]);
+    b.f32_weight("scale", &[hidden], &vec![1.0; hidden]);
+    op(&mut b, opset, "pow", "Pow", &["x", "two"], &["pow_out"]);
+    let rm = op(&mut b, opset, "mean", "ReduceMean", &["pow_out"], &["mean_out"]);
+    if let Some(axes) = axes {
+        b.attribute(rm, "axes", AttrValue::Ints(axes));
+    }
+    op(&mut b, opset, "add", "Add", &["mean_out", "eps"], &["add_out"]);
+    op(&mut b, opset, "sqrt", "Sqrt", &["add_out"], &["sqrt_out"]);
+    op(&mut b, opset, "div", "Div", &[numerator, "sqrt_out"], &["div_out"]);
+    op(&mut b, opset, "mul", "Mul", &["div_out", "scale"], &["y"]);
+    b.output("y");
+    run_simplified_graph(b)
+}
+
+fn run_simplified_graph(b: Builder) -> Graph {
+    let (mut g, mut w) = infer(b, SIMPLIFIED_OPSET);
+    run_levels(&mut g, &mut w, &[&[&SimplifiedLayerNormFusion]]);
+    g
+}
+
+#[test]
+fn simplified_layer_norm_fusion_keeps_the_producer_of_its_input() {
+    let g = simplified_case(&[2, 4], Some(vec![-1]), "x", true);
+    assert_eq!(count(&g, "SimplifiedLayerNormalization"), 1);
+    assert_eq!(count(&g, "Relu"), 1);
+    assert_eq!(epsilons(&g, "SimplifiedLayerNormalization"), [1e-3]);
+}
+
+#[test]
+fn simplified_layer_norm_fusion_refuses_another_numerator() {
+    let g = simplified_case(&[2, 4], Some(vec![-1]), "other", false);
+    assert_eq!(count(&g, "SimplifiedLayerNormalization"), 0);
+    assert_eq!(count(&g, "Pow"), 1);
+}
+
+#[test]
+fn simplified_layer_norm_fusion_refuses_no_axes_and_several_axes() {
+    for (dims, axes) in [(vec![2, 4], None), (vec![2, 3, 4], Some(vec![-2, -1]))] {
+        let g = simplified_case(&dims, axes.clone(), "x", false);
+        assert_eq!(count(&g, "SimplifiedLayerNormalization"), 0, "{axes:?}");
+        assert_eq!(count(&g, "Pow"), 1, "{axes:?}");
+    }
+}
+
 #[test]
 fn simplified_layer_norm_fusion_zero_element_epsilon() {
     let mut b = zero_element_epsilon_graph("SimplifiedLayerNormFusion_ZeroElem");

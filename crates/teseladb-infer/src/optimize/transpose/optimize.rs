@@ -229,16 +229,16 @@ pub fn process_transpose(
 /// DQ -> Q -> node becomes node, and parent -> DQ -> Q -> graph output becomes parent -> graph output.
 fn try_remove_empty_dq_q(ctx: &mut Ctx<'_, '_, '_>, q: usize) -> bool {
     let api = &mut ctx.api;
-    let Some(dq) = api.producer(api.inputs(q)[0]).filter(|&n| api.op_type(n) == "DequantizeLinear")
+    let Some(dq) = api.producer(api.input(q, 0)).filter(|&n| api.op_type(n) == "DequantizeLinear")
     else {
         return false;
     };
+    let Some(q_output) = api.outputs(q)[0] else { return false };
     if output_single_consumer(api, dq, 0).is_none() || !check_qdq_node_pair_match(api, dq, q) {
         return false;
     }
-    let Some(q_output) = api.outputs(q)[0] else { return false };
     let q_consumers = api.value_consumers(q_output);
-    let dq_input = api.inputs(dq)[0];
+    let dq_input = api.input(dq, 0);
     if q_consumers.comprehensive && q_consumers.nodes.len() == 1 {
         let consumer = q_consumers.nodes[0];
         let inputs = api.inputs(consumer);
@@ -275,7 +275,7 @@ fn try_remove_empty_dq_q(ctx: &mut Ctx<'_, '_, '_>, q: usize) -> bool {
 fn try_fix_transpose_missing_q(ctx: &mut Ctx<'_, '_, '_>, transpose: usize) -> bool {
     let api = &mut ctx.api;
     let Some(dq) =
-        api.producer(api.inputs(transpose)[0]).filter(|&n| api.op_type(n) == "DequantizeLinear")
+        api.producer(api.input(transpose, 0)).filter(|&n| api.op_type(n) == "DequantizeLinear")
     else {
         return false;
     };
@@ -293,8 +293,7 @@ fn try_fix_transpose_missing_q(ctx: &mut Ctx<'_, '_, '_>, transpose: usize) -> b
 /// with the scale and zero point of the Q.
 fn try_fix_transpose_missing_dq(ctx: &mut Ctx<'_, '_, '_>, transpose: usize) -> bool {
     let api = &mut ctx.api;
-    let Some(input) = api.inputs(transpose)[0] else { return false };
-    let Some(output) = api.outputs(transpose)[0] else { return false };
+    let Some(input) = api.input(transpose, 0) else { return false };
     let Some(q) =
         output_single_consumer(api, transpose, 0).filter(|&n| api.op_type(n) == "QuantizeLinear")
     else {
@@ -304,11 +303,8 @@ fn try_fix_transpose_missing_dq(ctx: &mut Ctx<'_, '_, '_>, transpose: usize) -> 
     if api.op_type(prev) == "DequantizeLinear" {
         return false;
     }
-    let out_consumers = api.value_consumers(output);
-    if !out_consumers.comprehensive
-        || out_consumers.nodes.len() != 1
-        || api.value_consumers(input).nodes.len() != 1
-    {
+    // The Q alone reads the output (`output_single_consumer`); the Transpose must be the input's one reader.
+    if api.value_consumers(input).nodes.len() != 1 {
         return false;
     }
     let q_domain = api.domain(q).to_string();
@@ -349,12 +345,9 @@ fn try_fix_transpose_missing_dq(ctx: &mut Ctx<'_, '_, '_>, transpose: usize) -> 
     api.copy_value_info(input, new_dq_out);
     let prev_outputs = api.outputs(prev);
     let index = prev_outputs.iter().position(|o| *o == Some(input)).unwrap_or(0);
-    api.move_output(prev, index, new_dq, 0);
-    let new_prev_out = api.outputs(prev)[index];
-    api.set_input(new_q, 0, new_prev_out);
-    if let Some(v) = new_prev_out {
-        api.copy_value_info(new_dq_out, v);
-    }
+    let new_prev_out = api.move_output(prev, index, new_dq, 0);
+    api.set_input(new_q, 0, Some(new_prev_out));
+    api.copy_value_info(new_dq_out, new_prev_out);
     true
 }
 
@@ -385,7 +378,7 @@ pub fn try_constant_fold_node(ctx: &mut Ctx<'_, '_, '_>, node: usize) -> bool {
     if op != "Transpose" && op != "Squeeze" {
         return false;
     }
-    let Some(input) = api.inputs(node)[0] else { return false };
+    let Some(input) = api.input(node, 0) else { return false };
     let Some(constant) = api.get_local_constant(Some(input)) else { return false };
     let Some(output) = api.outputs(node)[0] else { return false };
     let consumers = api.value_consumers(output);
@@ -433,7 +426,7 @@ fn outputs_leading_to_transpose(ctx: &Ctx<'_, '_, '_>, nodes: &[usize]) -> BTree
     let mut leading = BTreeSet::new();
     for &node in nodes.iter().rev() {
         if api.is_op(node, "Transpose", "") {
-            if let Some(v) = api.inputs(node)[0] {
+            if let Some(v) = api.input(node, 0) {
                 leading.insert(v);
             }
             continue;
@@ -489,8 +482,9 @@ pub fn optimize_impl(ctx: &mut Ctx<'_, '_, '_>) -> bool {
     if !have_dq {
         return changed;
     }
+    // A fold removes only the node it folds: every node of the list is still there when reached.
     for node in ctx.api.nodes() {
-        if ctx.api.editor.node(node).is_some() && try_constant_fold_node(ctx, node) {
+        if try_constant_fold_node(ctx, node) {
             changed = true;
         }
     }
@@ -498,14 +492,12 @@ pub fn optimize_impl(ctx: &mut Ctx<'_, '_, '_>) -> bool {
 }
 
 /// Runs the optimizer on a graph of a model of standard opset `opset`, as the original's `Optimize`: a model outside
-/// the opsets it handles is left as it is. `cpu` is the run on the nodes the CPU runs, with the device handlers and
-/// the CPU's cost check. Whether the graph changed.
-pub fn optimize(api: Api<'_, '_, '_>, opset: i64, cpu: bool) -> bool {
+/// the opsets it handles is left as it is. The run on the CPU's nodes is the same: the original's device handlers and
+/// cost check of its CPU are for operators this executor lacks (see [`super::ort`]). Whether the graph changed.
+pub fn optimize(api: Api<'_, '_, '_>, opset: i64) -> bool {
     if !(MIN_SUPPORTED_OPSET..=MAX_SUPPORTED_OPSET).contains(&opset) {
         return false;
     }
-    let cost_check =
-        if cpu { Some(super::ort::cpu_cost_check as super::core::CostCheckFn) } else { None };
-    let mut ctx = Ctx { api, opset, cost_check, cpu };
+    let mut ctx = Ctx { api, opset, cost_check: None };
     optimize_impl(&mut ctx)
 }

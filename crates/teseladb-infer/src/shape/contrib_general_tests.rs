@@ -259,6 +259,46 @@ fn range_counts_its_constant_elements() {
     );
 }
 
+/// The refusals the other tests leave: an operand without a type, a second operand of rank 0, indices of rank 0, pads
+/// of another element type and a range of a type the operator does not count.
+#[test]
+fn contrib_general_operators_refuse_untyped_scalar_and_mistyped_inputs() {
+    let typed_message = "[TypeInferenceError] inputs are expected to have tensor type and output type should not \
+                         be null.";
+    let integer16 = |first_typed: bool| {
+        let node = OneNode::new(MS, "MatMulInteger16");
+        if first_typed {
+            node.input("a", DataType::I16, &[2, 3]).untyped("b")
+        } else {
+            node.untyped("a").input("b", DataType::I16, &[3, 4])
+        }
+    };
+    assert_eq!(refusal(&integer16(false)), typed_message);
+    assert_eq!(refusal(&integer16(true)), typed_message);
+    assert_eq!(
+        refusal(&fused_matmul(&[4, 5], &[])),
+        "[ShapeInferenceError] Input tensors of wrong rank (0)."
+    );
+    assert_eq!(
+        refusal(&OneNode::new(MS, "GatherND").input("data", F32, &[2]).input("indices", I64, &[])),
+        "[ShapeInferenceError] both data and indices tensor need to have rank larger than zero."
+    );
+    let pads = OneNode::new(MS, "Pad").input("x", F32, &[2, 3]).weight(
+        "pads",
+        I32,
+        &[4],
+        [0i32, 1, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect(),
+    );
+    assert!(refusal(&pads).contains("of type int64"), "{}", refusal(&pads));
+    let bytes = OneNode::new(MS, "Range").weight("start", DataType::U8, &[], vec![0]).weight(
+        "limit",
+        DataType::U8,
+        &[],
+        vec![4],
+    );
+    assert!(refusal(&bytes).contains("Unsupported type") || refusal(&bytes).contains("uint8"));
+}
+
 /// A normalization the original registers in the standard domain at version 1, which opsets 7 to 16 hold.
 fn norm(op: &'static str) -> OneNode {
     OneNode::new("", op).version(7)

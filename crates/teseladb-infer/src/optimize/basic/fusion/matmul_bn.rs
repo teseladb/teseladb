@@ -8,7 +8,7 @@
 
 use super::STANDARD;
 use super::conv_add::constant_input;
-use super::conv_bn::{bn_weights, epsilon};
+use super::conv_bn::{bn_weights, epsilon, truncate_outputs};
 use super::float_weight::FloatWeight;
 use crate::model::{Node, Weight};
 use crate::optimize::OptimizeError;
@@ -27,33 +27,29 @@ const GEMM_RANK: usize = 2;
 pub struct MatmulBNFusion;
 
 /// Whether a node of the path between the MatMul and the normalization may stay there, as the original's
-/// `NodeIsIgnorable`: a Reshape or a Transpose read by one node.
-fn node_is_ignorable(graph: &Editor, node: usize) -> bool {
-    let Some(n) = graph.node(node) else { return false };
-    graph.output_edges(node).len() == 1
-        && (is_supported_optype_version_and_domain(n, "Reshape", &RESHAPE_VERSIONS, STANDARD)
-            || is_supported_optype_version_and_domain(
-                n,
-                "Transpose",
-                &TRANSPOSE_VERSIONS,
-                STANDARD,
-            ))
+/// `NodeIsIgnorable`: a Reshape or a Transpose, which [`match_path`] passes when one node alone reads it.
+fn node_is_ignorable(n: &Node) -> bool {
+    is_supported_optype_version_and_domain(n, "Reshape", &RESHAPE_VERSIONS, STANDARD)
+        || is_supported_optype_version_and_domain(n, "Transpose", &TRANSPOSE_VERSIONS, STANDARD)
 }
 
 /// The normalization at the end of the path from node `start`, as the original's `MatchPath`.
-fn match_path(graph: &Editor, start: usize) -> Option<usize> {
-    let mut current = start;
-    while node_is_ignorable(graph, current) {
-        current = graph.output_edges(current).first()?.dst;
+fn match_path(graph: &Editor, start: usize) -> Option<(usize, &Node)> {
+    let mut current = (start, graph.node(start)?);
+    while node_is_ignorable(current.1)
+        && let Some(next) = graph.single_reader(current.0)
+    {
+        current = next;
     }
-    let node = graph.node(current)?;
-    is_supported_optype_version_and_domain(node, "BatchNormalization", &BN_VERSIONS, STANDARD)
+    is_supported_optype_version_and_domain(current.1, "BatchNormalization", &BN_VERSIONS, STANDARD)
         .then_some(current)
 }
 
-/// The normalization the MatMul `node` leads to.
-fn batch_norm_of(graph: &Editor, node: usize) -> Option<usize> {
-    match_path(graph, graph.output_edges(node).first()?.dst)
+/// The first reader of the MatMul `node` and the normalization it leads to.
+fn batch_norm_of(graph: &Editor, node: usize) -> Option<(usize, usize, &Node)> {
+    let child = graph.output_edges(node).first()?.dst;
+    let (bn, n) = match_path(graph, child)?;
+    Some((child, bn, n))
 }
 
 fn rank(graph: &Editor, value: Option<u32>) -> Option<usize> {
@@ -70,16 +66,20 @@ impl RewriteRule for MatmulBNFusion {
         &["MatMul"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
-        let Some(matmul) = graph.node(node) else { return false };
+    fn satisfy_condition(
+        &self,
+        graph: &Editor,
+        _: &[Weight<'_>],
+        node: usize,
+        matmul: &Node,
+    ) -> bool {
         if !is_supported_optype_version_and_domain(matmul, "MatMul", &MATMUL_VERSIONS, STANDARD)
             || graph.output_edges(node).len() != 1
             || graph.node_produces_graph_output(node)
         {
             return false;
         }
-        let Some(bn_index) = batch_norm_of(graph, node) else { return false };
-        let Some(bn) = graph.node(bn_index) else { return false };
+        let Some((_, _, bn)) = batch_norm_of(graph, node) else { return false };
         let constant =
             |n: &Node, k: usize| graph.constant_value(n.inputs.get(k).copied().flatten());
         if constant(matmul, 1).is_none() || (1..=4).any(|k| constant(bn, k).is_none()) {
@@ -98,20 +98,21 @@ impl RewriteRule for MatmulBNFusion {
         weights: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        let Some(child) = graph.output_edges(node).first().map(|e| e.dst) else {
+        // The normalization's epsilon is a float, its weights fit [`bn_weights`], and the MatMul's B is a weight of
+        // floating point of two dimensions, one column per value of the normalization.
+        let found = batch_norm_of(graph, node).and_then(|(child, bn, _)| {
+            let eps = epsilon(graph, bn)?;
+            let bn_ws = bn_weights(graph, weights, bn)?;
+            let b = constant_input(graph, weights, node, 1)?;
+            let matmul_b = FloatWeight::of(b)
+                .filter(|m| m.dims.len() == GEMM_RANK && m.dims[1] == bn_ws[0].dims[0])?;
+            Some((child, bn, eps, bn_ws, b.name.clone(), matmul_b))
+        });
+        let Some((child, bn, eps, [mut scale, mut bias, mut mean, mut var], b_name, mut matmul_b)) =
+            found
+        else {
             return Ok(RuleEffect::None);
         };
-        let Some(bn) = match_path(graph, child) else { return Ok(RuleEffect::None) };
-        let Some(eps) = epsilon(graph, bn) else { return Ok(RuleEffect::None) };
-        let Some([mut scale, mut bias, mut mean, mut var]) = bn_weights(graph, weights, bn) else {
-            return Ok(RuleEffect::None);
-        };
-        let Some(b) = constant_input(graph, weights, node, 1) else { return Ok(RuleEffect::None) };
-        let b_name = b.name.clone();
-        let Some(mut matmul_b) = FloatWeight::of(b) else { return Ok(RuleEffect::None) };
-        if matmul_b.dims.len() != GEMM_RANK || scale.dims[0] != matmul_b.dims[1] {
-            return Ok(RuleEffect::None);
-        }
         var.add_scalar(f64::from(eps));
         var.sqrt();
         scale.div(&var);
@@ -120,14 +121,10 @@ impl RewriteRule for MatmulBNFusion {
         }
         mean.mul(&scale);
         bias.sub(&mean);
-        let Some(matmul) = graph.node(node).cloned() else { return Ok(RuleEffect::None) };
+        // The condition found the MatMul.
+        let matmul = graph.found_node(node, "MatmulBNFusion")?.clone();
         // The node before the normalization takes its output: the Gemm, or the last Reshape or Transpose.
-        let path_end = if child == bn {
-            None
-        } else {
-            let Some(end) = graph.input_node(bn, 0) else { return Ok(RuleEffect::None) };
-            Some(end)
-        };
+        let path_end = graph.input_node(bn, 0).filter(|_| child != bn);
         let new_b = graph.generate_value_name(&format!("MatMulBnFusion_GemmB_{b_name}"));
         let new_b = graph.add_initializer(
             weights,
@@ -148,9 +145,7 @@ impl RewriteRule for MatmulBNFusion {
         };
         let gemm = graph.add_node(gemm);
         graph.remove_node(node);
-        if let Some(n) = graph.node_mut(bn) {
-            n.outputs.truncate(1);
-        }
+        truncate_outputs(graph, bn);
         graph.finalize_node_fusion(path_end.unwrap_or(gemm), bn);
         Ok(RuleEffect::RemovedCurrentNode)
     }

@@ -28,6 +28,8 @@ use crate::optimize::tests::{Builder, ty};
 use crate::shape::infer::infer_model;
 use crate::tensor::DataType;
 
+mod cases;
+
 macro_rules! graph_file {
     ($name:literal) => {
         include_bytes!(concat!("testdata/", $name, ".onnx"))
@@ -38,6 +40,11 @@ macro_rules! graph_file {
 const STEPS: usize = 5;
 
 fn run(transformers: &[&dyn GraphTransformer], graph: &mut Graph, weights: &mut Vec<Weight<'_>>) {
+    // Every copy of the graph with one change ([`crate::optimize::mutation_tests`]) is folded, or refused with an
+    // error, into a graph that still passes its checks.
+    crate::optimize::mutation_tests::sweep_mutations(graph, weights, &|g, w| {
+        let _refused = apply_transformers(transformers, g, w, STEPS);
+    });
     apply_transformers(transformers, graph, weights, STEPS).expect("the transformers apply");
 }
 
@@ -605,6 +612,23 @@ fn constant_folding_infers_again_after_a_fold() {
     assert_eq!(weight_of(&g, &w, "dims").and_then(weight_i64s), Some(vec![2, 3]));
 }
 
+/// The Shape of an Add that reads the same Relu twice folds; the removal of the nodes above it, which nothing else
+/// reads, meets the Relu once for each input and removes it once.
+#[test]
+fn constant_folding_removes_a_node_read_twice_above_a_folded_shape() {
+    let mut b = Builder::named("twice");
+    b.input("x", ty(DataType::F32, &[2, 3]));
+    b.node("relu", "Relu", &["x"], &["r"]);
+    b.node("add", "Add", &["r", "r"], &["sum"]);
+    b.node("shape_of", "Shape", &["sum"], &["dims"]);
+    b.output("dims");
+    let (mut g, mut w) = infer(b, 13);
+    let kernels = registry();
+    fold(&kernels, &mut g, &mut w);
+    assert!(g.nodes.is_empty(), "{:?}", g.nodes.iter().map(|n| &n.op_type).collect::<Vec<_>>());
+    assert_eq!(weight_of(&g, &w, "dims").and_then(weight_i64s), Some(vec![2, 3]));
+}
+
 /// The inference redone after a fold disagrees with the declared rank of the Reshape's output (two sizes in its shape
 /// input, three declared): as the original's `MergeShapeInfo` when the inference is not strict, the session option's
 /// default, the declared shape gives way to the union of both, which of another rank has no shape, and folding goes on.
@@ -635,4 +659,24 @@ fn cse_merge_constants() {
     assert_eq!(g.initializers.len(), 1);
     let ops: Vec<&str> = g.nodes.iter().map(|n| n.op_type.as_str()).collect();
     assert_eq!(ops, ["Add", "Add"]);
+}
+
+/// Two `EPContext` nodes of the same inputs stay both: the elimination leaves them out, as the original does, while it
+/// merges two equal Relu nodes beside them.
+#[test]
+fn cse_leaves_ep_context_nodes() {
+    let mut b = Builder::named("ep");
+    b.input("x", ty(DataType::F32, &[2]));
+    b.node_in(teseladb_names::ONNX_DOMAIN_CONTRIB, 1, "ep0", "EPContext", &["x"], &["e0"]);
+    b.node_in(teseladb_names::ONNX_DOMAIN_CONTRIB, 1, "ep1", "EPContext", &["x"], &["e1"]);
+    b.node("relu0", "Relu", &["x"], &["r0"]);
+    b.node("relu1", "Relu", &["x"], &["r1"]);
+    b.node("add", "Add", &["r0", "r1"], &["sum"]);
+    for out in ["e0", "e1", "sum"] {
+        b.output(out);
+    }
+    let (mut g, mut w) = (b.graph, b.weights);
+    apply_transformer(&CommonSubexpressionElimination, &mut g, &mut w).expect("it applies");
+    let ops: Vec<&str> = g.nodes.iter().map(|n| n.op_type.as_str()).collect();
+    assert_eq!(ops, ["EPContext", "EPContext", "Relu", "Add"]);
 }

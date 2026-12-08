@@ -132,6 +132,118 @@ fn weight_bias_quantization_non_negative_axis_with_unknown_weight_shape() {
     assert_eq!(count(&g, "QLinearConv"), 0);
 }
 
+/// `DQ(input) -> Conv(weight, bias) -> activation -> Q` of a float weight of `values` and an input DQ of the scale
+/// `input_scale` (`None`: a scalar); the Q and DQ nodes after the transformer.
+fn float_weight(
+    values: &[f64],
+    activation: Option<&str>,
+    input_scale: Option<&[f64]>,
+) -> (usize, usize) {
+    let mut t = QdqBuilder::new(20, false);
+    let input = t.input(U8, &[1, 2, 4, 4]);
+    let weight = t.initializer(DataType::F32, &[2, 2, 1, 1], values);
+    let (input_dq, conv_out, output) = (t.intermediate(), t.intermediate(), t.output());
+    match input_scale {
+        None => {
+            t.dq(&input, 0.1, Some((U8, 0.0)), &input_dq);
+        }
+        Some(scales) => {
+            let s = t.initializer(DataType::F32, &[scales.len()], scales);
+            let z = t.initializer(U8, &[scales.len()], &vec![0.0; scales.len()]);
+            let dq = t.node(DQ_OP_NAME, &[&input, &s, &z], &[&input_dq]);
+            t.attribute(dq, "axis", AttrValue::Int(1));
+        }
+    }
+    t.node("Conv", &[&input_dq, &weight], &[&conv_out]);
+    let q_input = match activation {
+        Some(op) => {
+            let out = t.intermediate();
+            t.node(op, &[&conv_out], &[&out]);
+            out
+        }
+        None => conv_out,
+    };
+    t.q(&q_input, 0.2, Some((U8, 0.0)), &output);
+    q_and_dq(&transform(t))
+}
+
+#[test]
+fn weight_bias_quantization_of_a_float_weight_through_clip_or_of_zeros() {
+    // A weight of zeros has a range of one point: its scale is 1.
+    assert_eq!(float_weight(&[0.0; 4], None, None), (2, 2));
+    assert_eq!(float_weight(&[0.5, -0.5, 0.25, 1.0], Some("Clip"), None), (2, 2));
+    // A Sigmoid between the node and the Q is no path of Relu and Clip nodes.
+    assert_eq!(float_weight(&[0.5, -0.5, 0.25, 1.0], Some("Sigmoid"), None), (1, 1));
+    // An input quantized per channel has no scale of its own.
+    assert_eq!(float_weight(&[0.5, -0.5, 0.25, 1.0], None, Some(&[0.1, 0.2])), (1, 1));
+}
+
+/// The scale of a per-channel weight DQ: a weight of the given values, or a graph input of a symbolic or unknown shape.
+enum Scale {
+    Weight(usize),
+    Symbolic,
+    Unknown,
+}
+
+/// `DQ(input) -> op(DQ(weight), bias of 2) -> Q` with a per-channel weight DQ of `scale` and `axis`; the weight a graph
+/// input of no shape when `unknown_weight`. Whether the bias got its DQ node.
+fn per_channel(op: &str, scale: Scale, axis: Option<i64>, unknown_weight: bool) -> bool {
+    let mut t = QdqBuilder::new(20, false);
+    let input = t.input(U8, &[1, 2, 4, 4]);
+    let weight = if unknown_weight {
+        let w = t.input(U8, &[1]);
+        let id = t.b.graph.value_id(&w).expect("the weight");
+        t.b.graph.values[id as usize].ty = Some(crate::model::ValueType { dtype: U8, shape: None });
+        w
+    } else {
+        t.initializer(U8, &[2, 2, 1, 1], &[1.0, 2.0, 3.0, 4.0])
+    };
+    let bias = t.initializer(DataType::F32, &[2], &[0.1, -0.1]);
+    let (input_dq, weight_dq, out, output) =
+        (t.intermediate(), t.intermediate(), t.intermediate(), t.output());
+    t.dq(&input, 0.1, Some((U8, 0.0)), &input_dq);
+    let scale = match scale {
+        Scale::Weight(n) => t.initializer(DataType::F32, &[n], &vec![0.05; n]),
+        Scale::Symbolic | Scale::Unknown => {
+            let s = t.input(DataType::F32, &[2]);
+            let id = t.b.graph.value_id(&s).expect("the scale");
+            let shape = matches!(scale, Scale::Symbolic).then(|| {
+                crate::tensor::SymbolicShape::new(vec![crate::tensor::Dim::Param("c".into())])
+                    .expect("a shape")
+            });
+            t.b.graph.values[id as usize].ty =
+                Some(crate::model::ValueType { dtype: DataType::F32, shape });
+            s
+        }
+    };
+    let dq = t.node(DQ_OP_NAME, &[&weight, &scale], &[&weight_dq]);
+    if let Some(axis) = axis {
+        t.attribute(dq, "axis", AttrValue::Int(axis));
+    }
+    t.node(op, &[&input_dq, &weight_dq, &bias], &[&out]);
+    t.q(&out, 0.2, Some((U8, 0.0)), &output);
+    // The DQ nodes of the input and the weight.
+    let before = 2;
+    let g = transform(t);
+    q_and_dq(&g).1 > before
+}
+
+#[test]
+fn weight_bias_quantization_per_channel_scales_that_fit() {
+    assert!(per_channel("ConvTranspose", Scale::Weight(2), None, false));
+    assert!(per_channel("Conv", Scale::Weight(2), Some(0), false));
+    assert!(per_channel("Conv", Scale::Weight(2), Some(-4), false));
+    assert!(!per_channel("Conv", Scale::Weight(2), None, false));
+}
+
+#[test]
+fn weight_bias_quantization_per_channel_scales_that_do_not_fit() {
+    assert!(!per_channel("Conv", Scale::Weight(4), Some(0), false));
+    assert!(!per_channel("Conv", Scale::Symbolic, Some(0), false));
+    assert!(!per_channel("Conv", Scale::Unknown, Some(0), false));
+    assert!(!per_channel("Conv", Scale::Weight(2), Some(-4), true));
+}
+
 #[test]
 fn weight_bias_quantization_gemm_handle_negative_dq_axis() {
     for contrib in [false, true] {

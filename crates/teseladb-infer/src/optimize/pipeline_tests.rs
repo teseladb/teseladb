@@ -155,6 +155,45 @@ fn generate_graph_transformers() {
     assert_eq!(filtered.len(), all.len() - 1);
 }
 
+/// The session's switches: no Q/DQ optimizers and no double Q/DQ remover, the Gelu approximation, and every rule
+/// left out, which leaves the levels without their transformers of rules.
+#[test]
+fn the_switches_of_the_session_add_and_remove_their_transformers() {
+    let kernels = registry();
+    let options = PipelineOptions {
+        disable_quant_qdq: true,
+        disable_double_qdq_remover: true,
+        enable_gelu_approximation: true,
+        disabled: LEVEL1_RULES.iter().chain(LEVEL2_RULES).map(|n| (*n).to_string()).collect(),
+        ..PipelineOptions::default()
+    };
+    let names = |level| {
+        transformers(level, &options, &kernels)
+            .iter()
+            .map(|t| t.name().to_string())
+            .collect::<Vec<_>>()
+    };
+    let level1 = names(TransformerLevel::Level1);
+    let left_out = [
+        "Level1_RuleBasedTransformer",
+        "DoubleQDQPairsRemover",
+        "QDQPropagationTransformer",
+        "WeightBiasQuantization",
+        "EnsureUniqueDQForNodeUnit",
+        "WhereDummyDq",
+    ];
+    let expected: Vec<&str> = LEVEL1.iter().copied().filter(|n| !left_out.contains(n)).collect();
+    assert_eq!(level1, expected);
+    let level2 = names(TransformerLevel::Level2);
+    assert!(
+        !level2
+            .iter()
+            .any(|n| n == "Level2_RuleBasedTransformer" || n == "QDQSelectorActionTransformer")
+    );
+    assert!(level2.iter().any(|n| n == "GeluApproximation"));
+    assert_eq!(level2.len(), LEVEL2.len() - 1);
+}
+
 // GraphTransformationTests.RegisterDuplicateTransformerNameFailsPerLevel
 #[test]
 fn register_duplicate_transformer_name_fails_per_level() {

@@ -1,7 +1,7 @@
 //! What the optimizers of quantization share: the constant weights of a node's inputs, the scalars of their
 //! elements, the range of a type of quantization and the new nodes of the standard domain.
 
-use crate::model::{Node, Weight};
+use crate::model::{Attribute, Node, Weight};
 use crate::optimize::extended::utils::constant_weight;
 use crate::optimize::graph_edit::Editor;
 use crate::tensor::DataType;
@@ -14,6 +14,15 @@ pub(super) fn constant_input<'w, 'a>(
     input: usize,
 ) -> Option<&'w Weight<'a>> {
     constant_weight(graph, weights, node.inputs.get(input).copied().flatten())
+}
+
+/// The type a Q node without a zero point quantizes to: that of its `output_dtype`, or `u8` without one or with 0,
+/// the default that shape inference writes on each Q node from opset 21.
+pub(super) fn q_type_without_zero_point(node: &Node) -> Option<DataType> {
+    match node.attribute("output_dtype").and_then(Attribute::as_int).unwrap_or(0) {
+        0 => Some(DataType::U8),
+        code => DataType::from_format_code(i32::try_from(code).ok()?).ok(),
+    }
 }
 
 /// How many elements a weight has.

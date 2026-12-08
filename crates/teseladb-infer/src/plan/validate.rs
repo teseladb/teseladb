@@ -393,11 +393,11 @@ fn check_value_types(graph: &Graph, node: &Node, schema: &OpSchema) -> Result<()
     let mut bound: Vec<(&str, DataType)> = Vec::new();
     let sides = [(&node.inputs, schema.inputs), (&node.outputs, schema.outputs)];
     for (values, formal) in sides {
-        let Some(last) = formal.len().checked_sub(1) else { continue };
-        for (k, id) in values.iter().enumerate() {
+        // The values past the parameters are those of the last, variadic one (the count was checked first).
+        let params = formal.iter().chain(formal.last().into_iter().cycle());
+        for (id, param) in values.iter().zip(params) {
             let Some(value) = id.and_then(|id| graph.value(id)) else { continue };
             let Some(ty) = &value.ty else { continue };
-            let param = &formal[k.min(last)];
             let allowed = schema.allowed_types(param);
             if !allowed.iter().any(|t| DataType::from_type_string(t) == Some(ty.dtype)) {
                 return Err(LoadError::ValueType {

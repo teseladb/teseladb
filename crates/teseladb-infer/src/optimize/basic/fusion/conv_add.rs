@@ -6,7 +6,7 @@
 
 use super::STANDARD;
 use super::float_weight::FloatWeight;
-use crate::model::Weight;
+use crate::model::{Node, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::{Editor, is_supported_optype_version_and_domain};
 use crate::optimize::rule::{RewriteRule, RuleEffect};
@@ -67,6 +67,35 @@ pub(super) fn constant_input<'w, 'd>(
     weights.get(tensor as usize)
 }
 
+/// The node after Conv `node` (the one [`conv_then`] found), the Conv's weight and that node's constant input 1, when
+/// both are of one type and the Conv's weight has more than two dimensions.
+pub(super) fn conv_and_next_weights<'w, 'd>(
+    graph: &Editor,
+    weights: &'w [Weight<'d>],
+    node: usize,
+) -> Option<(usize, &'w Weight<'d>, &'w Weight<'d>)> {
+    let next = graph.output_edges(node).first()?.dst;
+    let w = constant_input(graph, weights, node, 1)?;
+    let b = constant_input(graph, weights, next, 1)?;
+    (w.dtype == b.dtype && w.dims.len() > 2).then_some((next, w, b))
+}
+
+/// The bias of Conv `node` as a weight of floating point of `dtype` and one value per output channel: `Ok(None)` when
+/// the Conv has none, `Err(())` when its bias is not such a weight.
+pub(super) fn conv_bias(
+    graph: &Editor,
+    weights: &[Weight<'_>],
+    node: usize,
+    dtype: crate::tensor::DataType,
+    channels: usize,
+) -> Result<Option<(FloatWeight, String)>, ()> {
+    let Some(bias) = constant_input(graph, weights, node, 2) else { return Ok(None) };
+    FloatWeight::of(bias)
+        .filter(|b| b.dtype == dtype && b.dims == [channels])
+        .map(|b| Some((b, bias.name.clone())))
+        .ok_or(())
+}
+
 /// The axis along which a constant of `dims` broadcasts over the output channels of a Conv of weight `w_dims`: 1 for
 /// `1xCx1x1`, 0 for `Cx1x1`; `None` when it does not.
 pub(super) fn channel_axis(dims: &[usize], w_dims: &[usize]) -> Option<usize> {
@@ -106,7 +135,7 @@ impl RewriteRule for ConvAddFusion {
         &["Conv"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, _: &Node) -> bool {
         conv_then(graph, node, "Add", &ELEMENTWISE_VERSIONS, &[1]).is_some()
     }
 
@@ -116,42 +145,27 @@ impl RewriteRule for ConvAddFusion {
         weights: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        let Some(add) = graph.output_edges(node).first().map(|e| e.dst) else {
-            return Ok(RuleEffect::None);
-        };
-        let (Some(w), Some(b)) =
-            (constant_input(graph, weights, node, 1), constant_input(graph, weights, add, 1))
+        let Some((add, w, b)) = conv_and_next_weights(graph, weights, node)
+            .filter(|(_, w, b)| channel_axis(&b.dims, &w.dims).is_some())
         else {
             return Ok(RuleEffect::None);
         };
-        if FloatWeight::of(w).is_none() || w.dtype != b.dtype || w.dims.len() <= 2 {
-            return Ok(RuleEffect::None);
-        }
-        if channel_axis(&b.dims, &w.dims).is_none() {
-            return Ok(RuleEffect::None);
-        }
         let Some(mut add_b) = FloatWeight::of(b) else { return Ok(RuleEffect::None) };
         let add_b_name = b.name.clone();
         let channels = w.dims[0];
-        let has_bias = graph.node(node).is_some_and(|n| n.inputs.len() == 3);
-        if has_bias {
-            let Some(conv_b) = constant_input(graph, weights, node, 2) else {
-                return Ok(RuleEffect::None);
-            };
-            if conv_b.dtype != b.dtype || conv_b.dims.len() != 1 || conv_b.dims[0] != channels {
-                return Ok(RuleEffect::None);
+        // The Add's constant holds one value per output channel (`channel_axis`), as the bias.
+        match conv_bias(graph, weights, node, add_b.dtype, channels) {
+            Err(()) => return Ok(RuleEffect::None),
+            Ok(Some((mut sum, name))) => {
+                sum.add(&add_b);
+                let base = format!("ConvAddFusion_B_{name}");
+                set_weight_input(graph, weights, node, 2, &base, &sum);
             }
-            let Some(mut sum) = FloatWeight::of(conv_b) else { return Ok(RuleEffect::None) };
-            if sum.size() != add_b.size() {
-                return Ok(RuleEffect::None);
+            Ok(None) => {
+                add_b.dims = vec![channels];
+                let base = format!("ConvAddFusion_Add_B_{add_b_name}");
+                set_weight_input(graph, weights, node, 2, &base, &add_b);
             }
-            sum.add(&add_b);
-            let base = format!("ConvAddFusion_B_{}", conv_b.name);
-            set_weight_input(graph, weights, node, 2, &base, &sum);
-        } else {
-            add_b.dims = vec![channels];
-            let base = format!("ConvAddFusion_Add_B_{add_b_name}");
-            set_weight_input(graph, weights, node, 2, &base, &add_b);
         }
         graph.finalize_node_fusion(node, add);
         Ok(RuleEffect::ModifiedRestOfGraph)

@@ -202,6 +202,42 @@ fn skip_layer_norm_fusion_3d_gamma_no_fusion() {
     assert_eq!(count(&g, &contrib("SkipLayerNormalization")), 0);
 }
 
+/// The number of `SkipLayerNormalization` after the fusion of `b` at opset 17, its types inferred when `infer_types`.
+fn skip_layer_norms(b: Builder, infer_types: bool) -> usize {
+    let (mut g, mut w) = if infer_types { infer(b, 17) } else { (b.graph, b.weights) };
+    apply_transformers(&[&SkipLayerNormFusion], &mut g, &mut w, STEPS).expect("it applies");
+    count(&g, &contrib("SkipLayerNormalization"))
+}
+
+/// Sums of inputs of two dimensions, or of three and two, are not fused.
+#[test]
+fn skip_layer_norm_fusion_needs_two_inputs_of_three_dimensions() {
+    let gamma = [1.0, 2.0, 3.0, 4.0];
+    let b = add_layer_norm(17, &[2, 4], &[4], &gamma, &gamma);
+    assert_eq!(skip_layer_norms(b, true), 0, "two dimensions");
+    let mut b = add_layer_norm(17, &[2, 3, 4], &[4], &gamma, &gamma);
+    let skip = b.graph.value_id("skip").expect("the skip");
+    b.graph.values[skip as usize].ty = Some(ty(DataType::F32, &[3, 4]));
+    assert_eq!(skip_layer_norms(b, true), 0, "three and two dimensions");
+}
+
+/// A bias sum whose other input has no shape is not taken (format 1, the types given by hand).
+#[test]
+fn skip_layer_norm_fusion_refuses_a_bias_sum_of_an_input_of_no_shape() {
+    let gamma = [1.0, 2.0, 3.0, 4.0];
+    let mut b = add_layer_norm(17, &[2, 3, 4], &[4], &gamma, &gamma);
+    b.input("x", ValueType { dtype: DataType::F32, shape: None });
+    b.f32_weight("bias", &[4], &gamma);
+    b.node_in("", 17, "add2", "Add", &["x", "bias"], &["add2_out"]);
+    b.typed("add2_out", ty(DataType::F32, &[2, 3, 4]));
+    b.typed("add_out", ty(DataType::F32, &[2, 3, 4]));
+    let add = b.graph.nodes.iter().position(|n| n.name == "add").expect("the Add");
+    b.graph.nodes[add].inputs[0] = b.graph.value_id("add2_out");
+    let b = sorted(b);
+    // Format 3 still takes the first sum alone.
+    assert_eq!(skip_layer_norms(b, false), 1);
+}
+
 /// The name of an input of a node.
 fn input_name(g: &Graph, node: &crate::model::Node, i: usize) -> String {
     node.inputs[i].and_then(|v| g.value(v)).map(|v| v.name.clone()).expect("an input")
@@ -361,6 +397,22 @@ fn check_bias_not_fused(g: &Graph) {
     assert_eq!(count(g, &contrib("SkipLayerNormalization")), 1);
     let sln = g.nodes.iter().find(|n| n.op_type == "SkipLayerNormalization").expect("the node");
     assert_eq!(sln.inputs.len(), 4);
+}
+
+/// A bias of no recorded type takes its size from its weight; gamma and beta of a size not fixed leave the hidden size
+/// to the last dimension of the MatMul's output.
+#[test]
+fn bias_skip_layer_norm_fusion_sizes_from_the_weight_and_the_matmul() {
+    let (mut g, w) = bias_skip_layer_norm(BiasAdd::Input0, &[4], &BIAS, false, false);
+    let bias = g.value_id("bias").expect("the bias");
+    g.values[bias as usize].ty = None;
+    for name in ["gamma", "beta"] {
+        let id = g.value_id(name).expect("the value");
+        let free = SymbolicShape::new(vec![Dim::Param("hidden".to_string())]).expect("a shape");
+        g.values[id as usize].ty = Some(ValueType { dtype: DataType::F32, shape: Some(free) });
+    }
+    let g = run_bias((g, w));
+    check_bias_fused(&g, 0, "MatMul");
 }
 
 #[test]

@@ -142,6 +142,12 @@ impl<'a> PreparedGraphRef<'a> {
         self.kernels.kernels.get(index).map(AsRef::as_ref)
     }
 
+    /// The kernel of node `index` of the graph this one was prepared for, which has one kernel per node: the executor
+    /// takes `index` from that graph's nodes, as it takes the node itself.
+    pub(crate) fn node_kernel(&self, index: usize) -> &'a dyn OpKernel {
+        self.kernels.kernels[index].as_ref()
+    }
+
     /// The prepared subgraphs of node `index`, in the order of its attributes.
     pub fn subgraphs(&self, index: usize) -> impl Iterator<Item = PreparedGraphRef<'a>> {
         self.kernels

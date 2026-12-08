@@ -6,8 +6,10 @@
 //! same type, DQ1 and Q2 go and Q1 feeds every DQ2. When the two pairs have different scales or zero points, Q1 and
 //! every DQ2 take the scale and zero point of the range both pairs cover.
 
-use super::util::{constant_input, element_bytes, element_count, first_f32, quant_range};
-use crate::model::{Attribute, Weight};
+use super::util::{
+    constant_input, element_bytes, element_count, first_f32, q_type_without_zero_point, quant_range,
+};
+use crate::model::{Node, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::Editor;
 use crate::optimize::node_unit::{
@@ -23,11 +25,7 @@ pub struct DoubleQdqPairsRemover;
 fn q_zero_point_type(graph: &Editor, weights: &[Weight<'_>], q: usize) -> Option<DataType> {
     let node = graph.node(q)?;
     if node.inputs.get(ZERO_POINT_ID).copied().flatten().is_none() {
-        let code = node.attribute("output_dtype").and_then(Attribute::as_int);
-        return match code {
-            Some(code) => DataType::from_format_code(i32::try_from(code).ok()?).ok(),
-            None => Some(DataType::U8),
-        };
+        return q_type_without_zero_point(node);
     }
     constant_input(graph, weights, node, ZERO_POINT_ID).map(|w| w.dtype)
 }
@@ -37,11 +35,10 @@ fn q_zero_point_type(graph: &Editor, weights: &[Weight<'_>], q: usize) -> Option
 fn new_zero_point_and_scale(
     graph: &Editor,
     weights: &[Weight<'_>],
-    node1: usize,
-    node2: usize,
+    n1: &Node,
+    n2: &Node,
 ) -> Result<Option<(f32, f32)>, ()> {
-    let (Some(n1), Some(n2)) = (graph.node(node1), graph.node(node2)) else { return Err(()) };
-    let input = |n: &crate::model::Node, i: usize| n.inputs.get(i).copied().flatten();
+    let input = |n: &Node, i: usize| n.inputs.get(i).copied().flatten();
     if input(n1, SCALE_ID) == input(n2, SCALE_ID)
         && input(n1, ZERO_POINT_ID) == input(n2, ZERO_POINT_ID)
     {
@@ -50,7 +47,8 @@ fn new_zero_point_and_scale(
     let get = |n, i| constant_input(graph, weights, n, i).ok_or(());
     let (zp1, zp2) = (get(n1, ZERO_POINT_ID)?, get(n2, ZERO_POINT_ID)?);
     let (s1, s2) = (get(n1, SCALE_ID)?, get(n2, SCALE_ID)?);
-    if zp1.dtype != zp2.dtype || s1.dtype != DataType::F32 || s2.dtype != DataType::F32 {
+    // The zero points are of one type: that of Q1's, which DQ1 shares and Q2's matches.
+    if s1.dtype != DataType::F32 || s2.dtype != DataType::F32 {
         return Err(());
     }
     if [zp1, zp2, s1, s2].iter().any(|w| element_count(w) != 1) {
@@ -72,19 +70,34 @@ fn new_zero_point_and_scale(
     Ok(Some((new_scale, new_zero_point)))
 }
 
+/// The weight input `index` of a node reads: its name, type and shape.
+type OldInput = (usize, usize, String, DataType, Vec<usize>);
+
+/// The scale and zero point weights of `nodes`, which each reads as a constant (Q1 and every DQ2 are paired with a
+/// node of constant scale and zero point).
+fn constant_parameters(
+    graph: &Editor,
+    weights: &[Weight<'_>],
+    nodes: impl Iterator<Item = usize>,
+) -> Vec<OldInput> {
+    nodes
+        .flat_map(|node| [(node, SCALE_ID), (node, ZERO_POINT_ID)])
+        .filter_map(|(node, index)| {
+            let old = constant_input(graph, weights, graph.node(node)?, index)?;
+            Some((node, index, old.name.clone(), old.dtype, old.dims.clone()))
+        })
+        .collect()
+}
+
 /// Input `index` of a node reads a new weight of one element `value`, of the type and shape of the weight it read,
 /// as the original's `ApplyNewInputValue`.
 fn apply_new_input_value(
     graph: &mut Editor,
     weights: &mut Vec<Weight<'_>>,
-    node: usize,
-    index: usize,
+    (node, index, old_name, dtype, dims): OldInput,
     value: f32,
 ) {
-    let Some(n) = graph.node(node) else { return };
-    let Some(old) = constant_input(graph, weights, n, index) else { return };
-    let (dtype, dims) = (old.dtype, old.dims.clone());
-    let name = format!("DoubleQDQRemoved_{}", old.name);
+    let name = format!("DoubleQDQRemoved_{old_name}");
     let new = graph.add_initializer(weights, &name, dtype, dims, element_bytes(dtype, value));
     graph.replace_node_input(node, index, new);
 }
@@ -100,20 +113,28 @@ fn try_reduce_double_qdq_sequence(
     if !op_is(graph, q1, Q_OP_NAME) || q1_edges.len() != 1 || graph.node_produces_graph_output(q1) {
         return false;
     }
-    let dq1 = q1_edges[0].dst;
+    let (dq1, q1_output) = (q1_edges[0].dst, q1_edges[0].value);
     let dq1_edges = graph.output_edges(dq1);
-    if !op_is(graph, dq1, DQ_OP_NAME)
-        || graph.input_edges(dq1).len() != 1
+    let Some(dq1_node) = graph.node(dq1).filter(|n| n.op_type == DQ_OP_NAME).cloned() else {
+        return false;
+    };
+    if graph.input_edges(dq1).len() != 1
         || dq1_edges.len() != 1
         || graph.node_produces_graph_output(dq1)
-        || !is_qdq_pair_supported(graph, weights, q1, dq1, true)
     {
         return false;
     }
-    let Some(q1_type) = q_zero_point_type(graph, weights, q1) else { return false };
+    // A supported pair has a constant zero point, so it has a type.
+    let Some(q1_type) = q_zero_point_type(graph, weights, q1)
+        .filter(|_| is_qdq_pair_supported(graph, weights, q1, dq1, true))
+    else {
+        return false;
+    };
     let q2 = dq1_edges[0].dst;
-    if !op_is(graph, q2, Q_OP_NAME)
-        || graph.node_produces_graph_output(q2)
+    let Some(q2_node) = graph.node(q2).filter(|n| n.op_type == Q_OP_NAME).cloned() else {
+        return false;
+    };
+    if graph.node_produces_graph_output(q2)
         || q_zero_point_type(graph, weights, q2) != Some(q1_type)
     {
         return false;
@@ -130,19 +151,17 @@ fn try_reduce_double_qdq_sequence(
     if dq2s.is_empty() || quant_range(q1_type).is_none() {
         return false;
     }
-    match new_zero_point_and_scale(graph, weights, dq1, q2) {
+    match new_zero_point_and_scale(graph, weights, &dq1_node, &q2_node) {
         Err(()) => return false,
         Ok(None) => {}
         Ok(Some((scale, zero_point))) => {
-            for node in std::iter::once(q1).chain(dq2s.iter().copied()) {
-                apply_new_input_value(graph, weights, node, SCALE_ID, scale);
-                apply_new_input_value(graph, weights, node, ZERO_POINT_ID, zero_point);
+            let nodes = std::iter::once(q1).chain(dq2s.iter().copied());
+            for old in constant_parameters(graph, weights, nodes) {
+                let value = if old.1 == SCALE_ID { scale } else { zero_point };
+                apply_new_input_value(graph, weights, old, value);
             }
         }
     }
-    let Some(q1_output) = graph.node(q1).and_then(|n| n.outputs.first().copied().flatten()) else {
-        return false;
-    };
     for dq2 in dq2s {
         graph.replace_node_input(dq2, 0, q1_output);
     }

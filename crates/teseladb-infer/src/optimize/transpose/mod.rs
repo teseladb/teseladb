@@ -35,8 +35,8 @@ use crate::onnx::normalize_domain;
 /// The transformer of the transpose optimizer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransposeOptimizer {
-    /// Whether it runs on the nodes the CPU runs, with the handlers and cost check of the CPU; the original's
-    /// instance of level 1 runs before nodes are assigned and has them off.
+    /// Whether it is the run on the nodes the CPU runs, as the original's instance of level 2; it changes the name
+    /// alone, since the original's handlers and cost check of its CPU are for operators this executor lacks.
     pub cpu: bool,
     /// The version of the standard domain the model imports, which the original reads from the model
     /// (`ApiGraph::Opset("")`): a graph of contributed nodes alone still has it. `None` takes the highest version of
@@ -94,7 +94,7 @@ impl GraphTransformer for TransposeOptimizer {
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
         if let Some(opset) = self.opset.or_else(|| standard_opset(graph)) {
-            modified = optimize::optimize(api::Api::new(graph, weights, opset), opset, self.cpu);
+            modified = optimize::optimize(api::Api::new(graph, weights, opset), opset);
         }
         for node in graph.topological_order() {
             modified |= recurse(self, graph, weights, node, level)?;

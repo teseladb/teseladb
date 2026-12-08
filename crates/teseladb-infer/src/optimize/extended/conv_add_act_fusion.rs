@@ -43,8 +43,8 @@ fn same_nchw(a: &[Dim], b: &[Dim]) -> bool {
         })
 }
 
-/// The convolution that writes an input of the `Add`, as the original's `SelectProducerConv`: a `Conv` or
-/// `NhwcFusedConv` with a bias, no activation and one reader.
+/// The convolution that writes an input of the `Add`, as the original's `SelectProducerConv`: a `Conv` with a bias,
+/// no activation and one reader. The original's `NhwcFusedConv` of channels last has no schema nor kernel here.
 fn select_producer_conv(graph: &Editor, add: usize) -> Option<usize> {
     let node = graph.node(add)?;
     if node.inputs.len() != 2 {
@@ -57,11 +57,11 @@ fn select_producer_conv(graph: &Editor, add: usize) -> Option<usize> {
     }
     for e in graph.input_edges(add) {
         let producer = graph.node(e.src)?;
-        let fusable = (producer.op_type == "Conv" || producer.op_type == "NhwcFusedConv")
-            && producer.inputs.len() < 4
+        let fusable = producer.op_type == "Conv"
+            && producer.inputs.len() == 3
             && producer.attribute("activation").is_none()
             && output_edges_count(graph, e.src) == 1;
-        if fusable && producer.inputs.len() >= 3 {
+        if fusable {
             return Some(e.src);
         }
     }
@@ -107,19 +107,10 @@ fn selected_activation(graph: &Editor, selected: &NodesToOptimize) -> Option<usi
 }
 
 impl ReplaceWithNew for FuseConvAddActivationAction {
-    fn op_type(&self, graph: &Editor, selected: &NodesToOptimize) -> String {
-        let Some(target) = graph.node(selected.target()) else { return String::new() };
-        let channels_last = matches!(
-            target.attribute("channels_last").map(|a| &a.value),
-            Some(crate::model::AttrValue::Int(v)) if *v != 0
-        );
-        if channels_last {
-            "NhwcFusedConv".to_string()
-        } else if target.op_type == "Conv" {
-            "FusedConv".to_string()
-        } else {
-            target.op_type.clone()
-        }
+    /// Always `FusedConv`: the original's `NhwcFusedConv` for a `channels_last` convolution has no kernel here, so a
+    /// stray `channels_last` attribute must not select it.
+    fn op_type(&self, _: &Editor, _: &NodesToOptimize) -> String {
+        "FusedConv".to_string()
     }
 
     fn domain(&self, _: &Editor, _: &NodesToOptimize) -> String {
@@ -179,7 +170,7 @@ impl Default for ConvAddActivationFusion {
         let mut registry = SelectorActionRegistry::default();
         registry.register(
             "ConvAddAct",
-            &[("Conv", DOMAIN, &[1, 11, 22]), ("NhwcFusedConv", CONTRIB, &[1, 11, 22])],
+            &[("Conv", DOMAIN, &[1, 11, 22])],
             Box::new(ConvAddActivationSelector),
             Box::new(Replace(FuseConvAddActivationAction)),
         );

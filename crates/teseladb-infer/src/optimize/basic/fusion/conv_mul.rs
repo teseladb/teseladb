@@ -4,9 +4,11 @@
 //! original's `ConvMulFusion`. The constant is a scalar or broadcasts along the Conv's output channels; it scales the
 //! filters of each output channel and the bias.
 
-use super::conv_add::{channel_axis, constant_input, conv_then, set_weight_input};
+use super::conv_add::{
+    channel_axis, conv_and_next_weights, conv_bias, conv_then, set_weight_input,
+};
 use super::float_weight::FloatWeight;
-use crate::model::Weight;
+use crate::model::{Node, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::Editor;
 use crate::optimize::rule::{RewriteRule, RuleEffect};
@@ -27,7 +29,7 @@ impl RewriteRule for ConvMulFusion {
         &["Conv"]
     }
 
-    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
+    fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize, _: &Node) -> bool {
         conv_then(graph, node, "Mul", &MUL_VERSIONS, &[1]).is_some()
     }
 
@@ -37,20 +39,13 @@ impl RewriteRule for ConvMulFusion {
         weights: &mut Vec<Weight<'_>>,
         node: usize,
     ) -> Result<RuleEffect, OptimizeError> {
-        let Some(mul) = graph.output_edges(node).first().map(|e| e.dst) else {
+        let Some((mul, w, b)) = conv_and_next_weights(graph, weights, node) else {
             return Ok(RuleEffect::None);
         };
-        let (Some(w), Some(b)) =
-            (constant_input(graph, weights, node, 1), constant_input(graph, weights, mul, 1))
-        else {
-            return Ok(RuleEffect::None);
-        };
+        // Both weights are of one type: of floating point both, or neither.
         let (Some(mut conv_w), Some(mul_b)) = (FloatWeight::of(w), FloatWeight::of(b)) else {
             return Ok(RuleEffect::None);
         };
-        if w.dtype != b.dtype || w.dims.len() <= 2 {
-            return Ok(RuleEffect::None);
-        }
         if !b.dims.is_empty() && channel_axis(&b.dims, &w.dims).is_none() {
             return Ok(RuleEffect::None);
         }
@@ -58,21 +53,12 @@ impl RewriteRule for ConvMulFusion {
         let b_base = format!("ConvMulFusion_Mul_B_{}", b.name);
         let scalar = b.dims.is_empty();
         let channels = w.dims[0];
-        let has_bias = graph.node(node).is_some_and(|n| n.inputs.len() == 3);
-        let mut conv_b = None;
-        if has_bias {
-            let Some(bias) = constant_input(graph, weights, node, 2) else {
-                return Ok(RuleEffect::None);
-            };
-            if bias.dtype != b.dtype || bias.dims.len() != 1 || bias.dims[0] != channels {
-                return Ok(RuleEffect::None);
-            }
-            conv_b = FloatWeight::of(bias);
-        }
-        if !conv_w.scale_by_axis(&mul_b, 1) {
+        let Ok(mut conv_b) = conv_bias(graph, weights, node, mul_b.dtype, channels) else {
             return Ok(RuleEffect::None);
-        }
-        if let Some(bias) = conv_b.as_mut() {
+        };
+        // The scalers fit the filters: one value, or one per output channel (`channel_axis`), of their type.
+        let _fits = conv_w.scale_by_axis(&mul_b, 1);
+        if let Some((bias, _)) = conv_b.as_mut() {
             if scalar {
                 bias.scale_by_axis(&mul_b, 0);
             } else {
@@ -80,7 +66,7 @@ impl RewriteRule for ConvMulFusion {
             }
         }
         set_weight_input(graph, weights, node, 1, &w_base, &conv_w);
-        if let Some(bias) = conv_b {
+        if let Some((bias, _)) = conv_b {
             set_weight_input(graph, weights, node, 2, &b_base, &bias);
         }
         graph.finalize_node_fusion(node, mul);

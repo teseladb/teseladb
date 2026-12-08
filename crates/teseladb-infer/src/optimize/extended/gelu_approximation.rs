@@ -40,17 +40,18 @@ fn check_input_shape(graph: &Editor, node: usize) -> bool {
     matches!(value_dims(graph, b).as_deref(), Some([_, Dim::Value(n)]) if *n == bias_length)
 }
 
-fn is_candidate(graph: &Editor, index: usize) -> bool {
-    let Some(node) = graph.node(index) else { return false };
-    if is_supported_optype_version_and_domain(node, "BiasGelu", &[1], CONTRIB) {
-        return is_supported_data_type(graph, index, &SUPPORTED_TYPES)
-            && check_input_shape(graph, index);
-    }
-    if is_supported_optype_version_and_domain(node, "Gelu", &[1], CONTRIB) {
-        return is_supported_data_type(graph, index, &SUPPORTED_TYPES)
-            && value_dims(graph, input_at(graph, index, 0)).is_some_and(|d| !d.is_empty());
-    }
-    false
+/// The node at `index` when it is a Gelu or BiasGelu the approximation takes.
+fn candidate(graph: &Editor, index: usize) -> Option<Node> {
+    let node = graph.node(index)?;
+    let fits = if is_supported_optype_version_and_domain(node, "BiasGelu", &[1], CONTRIB) {
+        is_supported_data_type(graph, index, &SUPPORTED_TYPES) && check_input_shape(graph, index)
+    } else if is_supported_optype_version_and_domain(node, "Gelu", &[1], CONTRIB) {
+        is_supported_data_type(graph, index, &SUPPORTED_TYPES)
+            && value_dims(graph, input_at(graph, index, 0)).is_some_and(|d| !d.is_empty())
+    } else {
+        false
+    };
+    fits.then(|| node.clone())
 }
 
 impl GraphTransformer for GeluApproximation {
@@ -65,15 +66,10 @@ impl GraphTransformer for GeluApproximation {
         level: usize,
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
+        // A node is replaced in place of itself alone: every node of the order is there when its turn comes.
         for index in graph.topological_order() {
-            if graph.node(index).is_none() {
-                continue;
-            }
             modified |= recurse(self, graph, weights, index, level)?;
-            if !is_candidate(graph, index) {
-                continue;
-            }
-            let Some(old) = graph.node(index).cloned() else { continue };
+            let Some(old) = candidate(graph, index) else { continue };
             let name = graph.generate_node_name("FastGelu");
             graph.remove_node(index);
             graph.add_node(Node {

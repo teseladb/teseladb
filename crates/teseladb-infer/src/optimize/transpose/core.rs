@@ -45,8 +45,6 @@ pub struct Ctx<'e, 'w, 'a> {
     pub opset: i64,
     /// The check that can overrule the default estimate.
     pub cost_check: Option<CostCheckFn>,
-    /// Whether this is the run on the nodes the CPU runs, where the device handlers act.
-    pub cpu: bool,
 }
 
 /// What a handler is given, as the original's `HandlerArgs`.
@@ -125,7 +123,7 @@ pub fn unsqueeze_input(ctx: &mut Ctx<'_, '_, '_>, node: usize, i: usize, axes: &
         let new_shape = unsqueeze_shape(&constant.shape, axes);
         api.reshape_initializer(value_to_modify, &new_shape);
         if let Some(dq) = &mut dq_to_look_past {
-            dq.set_unsqueezed_input(api, value_to_modify, axes);
+            dq.set_unsqueezed_input(api, Some(value_to_modify), axes);
         }
         api.set_input(node, i, Some(input));
         return;
@@ -137,8 +135,8 @@ pub fn unsqueeze_input(ctx: &mut Ctx<'_, '_, '_>, node: usize, i: usize, axes: &
         && api.op_type(p) == "DequantizeLinear"
         && let Some(info) = quantization_info(api, p).filter(|q| q.mode.is_supported())
     {
-        dq_to_look_past = Some(DqToLookPast::new(p, info));
-        let dq_input = api.inputs(p)[0];
+        dq_to_look_past = Some(DqToLookPast::new(p, input, info));
+        let dq_input = api.input(p, 0);
         inp_node = api.producer(dq_input);
         consumers = dq_input.map(|v| api.value_consumers(v)).unwrap_or_default();
     }
@@ -149,11 +147,8 @@ pub fn unsqueeze_input(ctx: &mut Ctx<'_, '_, '_>, node: usize, i: usize, axes: &
         let squeeze_axes = read_from_attr_or_input(api, p, "axes", 1, 13);
         if squeeze_axes.as_deref() == Some(axes) {
             if let Some(dq) = &mut dq_to_look_past {
-                if let Some(pre) = p_inputs[0] {
-                    dq.set_unsqueezed_input(api, pre, axes);
-                }
-                let out = dq.output(api);
-                api.set_input(node, i, out);
+                dq.set_unsqueezed_input(api, p_inputs[0], axes);
+                api.set_input(node, i, Some(dq.output()));
             } else {
                 api.set_input(node, i, p_inputs[0]);
             }
@@ -161,8 +156,8 @@ pub fn unsqueeze_input(ctx: &mut Ctx<'_, '_, '_>, node: usize, i: usize, axes: &
                 && consumers.nodes.len() == usize::from(dq_to_look_past.is_some())
             {
                 api.remove_node(p);
-                if opset >= 13
-                    && let Some(axes_value) = p_inputs.get(1).copied().flatten()
+                // Before opset 13 the axes are an attribute and the Squeeze has no second input.
+                if let Some(axes_value) = p_inputs.get(1).copied().flatten()
                     && !api.has_value_consumers(axes_value)
                 {
                     api.remove_initializer(axes_value);
@@ -286,7 +281,7 @@ pub fn transpose_input(
                 }
                 api.transpose_initializer(to_modify, perm);
                 if let Some(dq) = &mut dq_to_look_past {
-                    dq.set_transposed_input(api, to_modify, perm_inv);
+                    dq.set_transposed_input(api, Some(to_modify), perm_inv);
                     reconnect_dq = None;
                 }
             }
@@ -310,8 +305,8 @@ pub fn transpose_input(
                     || is_axis_in_range_for_perm(q.norm_axis, perm_inv))
         })
     {
-        dq_to_look_past = Some(DqToLookPast::new(p, info));
-        let dq_input = api.inputs(p)[0];
+        dq_to_look_past = Some(DqToLookPast::new(p, input, info));
+        let dq_input = api.input(p, 0);
         inp_node = api.producer(dq_input);
         consumers = dq_input.map(|v| api.value_consumers(v)).unwrap_or_default();
     }
@@ -320,14 +315,12 @@ pub fn transpose_input(
         && let Some(perm2) = perm_attr_if_valid(api, p)
         && perm2.len() == perm.len()
     {
-        let pre_transpose = api.inputs(p)[0];
+        let pre_transpose = api.input(p, 0);
         if perm2 == perm_inv {
+            // `perm_attr_if_valid` found the Transpose's input: `pre_transpose` is there.
             if let Some(dq) = &mut dq_to_look_past {
-                if let Some(pre) = pre_transpose {
-                    dq.set_transposed_input(api, pre, perm_inv);
-                }
-                let out = dq.output(api);
-                api.set_input(node, i, out);
+                dq.set_transposed_input(api, pre_transpose, perm_inv);
+                api.set_input(node, i, Some(dq.output()));
             } else {
                 api.set_input(node, i, pre_transpose);
             }
@@ -429,14 +422,11 @@ pub fn transpose_output(
     perm_inv: &[i64],
 ) -> Option<u32> {
     let transpose = make_transpose(api, None, perm);
-    api.move_output(node, i, transpose, 0);
-    let new_output = api.outputs(node)[i];
-    api.set_input(transpose, 0, new_output);
+    let new_output = api.move_output(node, i, transpose, 0);
+    api.set_input(transpose, 0, Some(new_output));
     let old_output = api.first_output(transpose);
-    if let Some(new) = new_output {
-        api.copy_value_info(old_output, new);
-        api.permute_dims(new, perm_inv);
-    }
+    api.copy_value_info(old_output, new_output);
+    api.permute_dims(new_output, perm_inv);
     Some(old_output)
 }
 
@@ -485,10 +475,10 @@ fn estimate_transpose_value_cost(api: &Api<'_, '_, '_>, value: u32, perm_inv: &[
     }
     if let Some(mut producer) = api.producer(Some(value)) {
         if api.op_type(producer) == "DequantizeLinear"
-            && let Some(dq_input_node) = api.producer(api.inputs(producer)[0])
+            && let Some(dq_input_node) = api.producer(api.input(producer, 0))
         {
             if api.op_type(dq_input_node) == "Squeeze" {
-                if let Some(s) = api.producer(api.inputs(dq_input_node)[0])
+                if let Some(s) = api.producer(api.input(dq_input_node, 0))
                     && api.op_type(s) == "Transpose"
                 {
                     producer = s;

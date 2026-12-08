@@ -61,26 +61,16 @@ impl AttentionPatternCache {
             return false;
         };
         let edges = graph.output_edges(parent);
-        let mut ln_add = None;
-        let (mut adds, mut matmuls, mut shapes) = (0, 0, 0);
-        for e in &edges {
-            match graph.node(e.dst).map(|n| n.op_type.as_str()) {
-                Some("Add") => {
-                    ln_add = Some(e.dst);
-                    adds += 1;
-                }
-                Some("MatMul") => matmuls += 1,
-                Some("Shape") => shapes += 1,
-                _ => {}
-            }
-        }
-        if adds != 1
-            || matmuls != ATTENTION_MATMULS
+        let readers: Vec<&Node> = edges.iter().filter_map(|e| graph.node(e.dst)).collect();
+        let count = |op: &str| readers.iter().filter(|n| n.op_type == op).count();
+        let adds: Vec<&Node> = readers.iter().copied().filter(|n| n.op_type == "Add").collect();
+        let (matmuls, shapes) = (count("MatMul"), count("Shape"));
+        let [ln_add] = adds[..] else { return false };
+        if matmuls != ATTENTION_MATMULS
             || edges.len().checked_sub(ATTENTION_NON_SHAPE_READERS) != Some(shapes)
         {
             return false;
         }
-        let Some(ln_add) = ln_add.and_then(|a| graph.node(a)) else { return false };
         let ln_out = ln.outputs.first().copied().flatten();
         let index = if ln_add.inputs.first().copied().flatten() == ln_out { 1 } else { 0 };
         let attn_add = ln_add
@@ -123,13 +113,15 @@ fn known_dims(dims: &[Dim]) -> Option<Vec<usize>> {
 struct Fusion {
     matmul: usize,
     add: usize,
+    matmul_node: Node,
+    add_node: Node,
     bias_index: usize,
     reshape: Option<Reshape>,
 }
 
-/// The shape of the first input and the sizes M, K and N of the product.
+/// The shape of the output (that of the first input with N last) and the sizes M, K and N of the product.
 struct Reshape {
-    a_dims: Vec<usize>,
+    out_dims: Vec<usize>,
     m: usize,
     k: usize,
     n: usize,
@@ -178,8 +170,11 @@ impl MatMulAddFusion {
             }
             let a_dims = known_dims(&a_shape)?;
             let (k, n) = (known(&b_shape[0])?, known(dim_n)?);
-            let m = a_dims[..a_dims.len().saturating_sub(1)].iter().product();
-            reshape = Some(Reshape { a_dims, m, k, n });
+            // A first input of rank 0 is no product.
+            let (_, lead) = a_dims.split_last()?;
+            let mut out_dims = lead.to_vec();
+            out_dims.push(n);
+            reshape = Some(Reshape { out_dims, m: lead.iter().product(), k, n });
         }
         let matmul_out = matmul.outputs.first().copied().flatten();
         let bias_index = usize::from(add.inputs.first().copied().flatten() == matmul_out);
@@ -192,15 +187,18 @@ impl MatMulAddFusion {
             }
             _ => false,
         };
-        valid.then_some(Fusion { matmul: node, add: add_index, bias_index, reshape })
+        valid.then(|| Fusion {
+            matmul: node,
+            add: add_index,
+            matmul_node: matmul.clone(),
+            add_node: add.clone(),
+            bias_index,
+            reshape,
+        })
     }
 
-    fn apply_fusion(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, fusion: &Fusion) {
-        let (Some(matmul), Some(add)) =
-            (graph.node(fusion.matmul).cloned(), graph.node(fusion.add).cloned())
-        else {
-            return;
-        };
+    fn apply_fusion(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, fusion: Fusion) {
+        let (matmul, add) = (fusion.matmul_node, fusion.add_node);
         let mut gemm_inputs = matmul.inputs.clone();
         gemm_inputs.push(add.inputs.get(fusion.bias_index).copied().flatten());
         let mut gemm_outputs = add.outputs.clone();
@@ -210,12 +208,8 @@ impl MatMulAddFusion {
             let reshape = ReshapeNode { matmul: &matmul, dtype, m: r.m };
             let input = reshape.add(graph, weights, true, a, &[r.m, r.k], r.k);
             gemm_inputs[0] = Some(input);
-            let mut out_dims = r.a_dims.clone();
-            if let Some(last) = out_dims.last_mut() {
-                *last = r.n;
-            }
             let out = gemm_outputs.first().copied().flatten();
-            let output = reshape.add(graph, weights, false, out, &out_dims, r.n);
+            let output = reshape.add(graph, weights, false, out, &r.out_dims, r.n);
             gemm_outputs = vec![Some(output)];
         }
         let gemm = Node {
@@ -296,7 +290,7 @@ impl GraphTransformer for MatMulAddFusion {
             }
             modified |= recurse(self, graph, weights, index, level)?;
             if let Some(fusion) = self.fusion(graph, index, &mut cache) {
-                Self::apply_fusion(graph, weights, &fusion);
+                Self::apply_fusion(graph, weights, fusion);
                 modified = true;
             }
         }

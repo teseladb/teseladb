@@ -4,7 +4,7 @@
 // Origin: a413c91af6c6982cc45a73f798fcad7b1936874793fbfa5677e4be120d88dffb
 //! The inference functions of the family `generator`, from its schemas of the format, version by version.
 
-use crate::model::{AttrValue, TensorValue};
+use crate::model::{AttrValue, Attribute, TensorValue};
 use crate::shape::symbolic::{self, fail, fail_type};
 use crate::shape::{
     DataPropagationFn, InferenceContext, InferenceFailure, InferenceFn, ShapeValue,
@@ -44,41 +44,47 @@ pub(super) fn data_propagation(_name: &str, _since: i64) -> Option<DataPropagati
 }
 
 fn constant(ctx: Ctx<'_, '_, '_>) -> Res {
-    let given: Vec<&str> =
-        CONSTANT_VALUES.iter().copied().filter(|n| ctx.attribute(n).is_some()).collect();
-    if given.len() != 1 {
+    let given: Vec<&Attribute> = CONSTANT_VALUES.iter().filter_map(|n| ctx.attribute(n)).collect();
+    let [attr] = given[..] else {
         return Err(fail(
             "One and only one of the attributes 'value', 'value_*' or 'sparse_value' must be specified for a \
              Constant node.",
         ));
-    }
-    let value = &ctx.attribute(given[0]).map(|a| a.value.clone());
-    match value {
-        Some(AttrValue::Tensor(TensorValue::Inline { dtype, dims, .. })) => {
+    };
+    match &attr.value {
+        AttrValue::Tensor(TensorValue::Inline { dtype, dims, .. }) => {
             ctx.set_elem(0, *dtype)?;
             ctx.set_shape(0, dims.iter().map(|&d| Dim::Value(d)).collect());
         }
-        Some(AttrValue::Int(_)) => {
+        AttrValue::Int(_) => {
             ctx.set_elem(0, DataType::I64)?;
             ctx.set_shape(0, Vec::new());
         }
-        Some(AttrValue::Ints(v)) => {
+        AttrValue::Ints(v) => {
             ctx.set_elem(0, DataType::I64)?;
             ctx.set_shape(0, vec![Dim::Value(v.len())]);
         }
-        Some(AttrValue::Float(_)) => {
+        AttrValue::Float(_) => {
             ctx.set_elem(0, DataType::F32)?;
             ctx.set_shape(0, Vec::new());
         }
-        Some(AttrValue::Floats(v)) => {
+        AttrValue::Floats(v) => {
             ctx.set_elem(0, DataType::F32)?;
             ctx.set_shape(0, vec![Dim::Value(v.len())]);
         }
-        Some(AttrValue::Tensor(TensorValue::Table(_))) | None => {}
-        Some(_) => {
+        // A tensor kept in the model's table gives the output its type and sizes, as one held in the attribute.
+        AttrValue::Tensor(TensorValue::Table(index)) => {
+            if attr.name == "value"
+                && let Some((dtype, dims)) = ctx.table_tensor(*index)
+            {
+                ctx.set_elem(0, dtype)?;
+                ctx.set_shape(0, dims.into_iter().map(Dim::Value).collect());
+            }
+        }
+        _ => {
             return Err(fail(format!(
                 "Attribute '{}' expect a value the executor takes.",
-                given[0]
+                attr.name
             )));
         }
     }
