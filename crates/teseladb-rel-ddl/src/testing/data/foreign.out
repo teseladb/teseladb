@@ -1,0 +1,182 @@
+> create table pk (a int4 primary key, b int4 unique, c text);
+> create table fk (x int4, y int4);
+> insert into pk values (1, 10, 'a'), (2, 20, 'b');
+> insert into fk values (1, 10), (null, 20);
+> alter table fk add foreign key (x) references pk;
+> insert into fk values (3, null);
+ERROR:  insert or update on table "fk" violates foreign key constraint "fk_x_fkey"
+DETAIL:  Key (x)=(3) is not present in table "pk".
+> alter table fk add constraint fk_b foreign key (y) references pk (b) on delete cascade on update set null deferrable;
+> alter table fk add constraint fk_bad foreign key (x) references pk (c);
+ERROR:  there is no unique constraint matching given keys for referenced table "pk"
+> alter table fk add constraint fk_bad foreign key (x, y) references pk;
+ERROR:  number of referencing and referenced columns for foreign key disagree
+> alter table fk add constraint fk_bad foreign key (nope) references pk;
+ERROR:  column "nope" referenced in foreign key constraint does not exist
+> alter table fk add constraint fk_bad foreign key (x) references nope;
+ERROR:  relation "nope" does not exist
+> \rel fk
+rel r|p|heap|2|0|t
+col x|integer||l|0|p|||||0|
+col y|integer||l|0|p|||||0|
+con fk_b|f|lvend|0|2|
+con fk_x_fkey|f|lven|0|1|
+dep constraint fk_b on table fk -> column b of table pk n
+dep constraint fk_b on table fk -> column y of table fk a
+dep constraint fk_b on table fk -> index pk_b_key n
+dep constraint fk_x_fkey on table fk -> column a of table pk n
+dep constraint fk_x_fkey on table fk -> column x of table fk a
+dep constraint fk_x_fkey on table fk -> index pk_pkey n
+dep table fk -> schema lane n
+> \rel pk
+rel r|p|heap|3|0|t
+col a|integer||nl|0|p|||||0|
+col b|integer||l|0|p|||||0|
+col c|text|default|l|0|x|||||0|
+con pk_a_not_null|n|lve|0|1|
+con pk_b_key|u|lven|0|2|
+con pk_pkey|p|lven|0|1|
+ind pk_b_key|i|btree|uivr|2|1|int4_ops|-|0|||b integer
+ind pk_pkey|i|btree|upivr|1|1|int4_ops|-|0|||a integer
+dep constraint pk_a_not_null on table pk -> column a of table pk a
+dep constraint pk_b_key on table pk -> column b of table pk a
+dep constraint pk_pkey on table pk -> column a of table pk a
+dep index pk_b_key -> constraint pk_b_key on table pk i
+dep index pk_pkey -> constraint pk_pkey on table pk i
+dep table pk -> schema lane n
+> \trg fk
+trg fk_b|"RI_FKey_check_ins"|5|d|O|pk
+trg fk_b|"RI_FKey_check_upd"|17|d|O|pk
+trg fk_x_fkey|"RI_FKey_check_ins"|5||O|pk
+trg fk_x_fkey|"RI_FKey_check_upd"|17||O|pk
+> \trg pk
+trg fk_b|"RI_FKey_cascade_del"|9||O|fk
+trg fk_b|"RI_FKey_setnull_upd"|17||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_del"|9||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_upd"|17||O|fk
+> alter table fk drop constraint fk_x_fkey;
+> insert into fk values (7, null);
+> alter table fk add foreign key (x) references pk;
+ERROR:  insert or update on table "fk" violates foreign key constraint "fk_x_fkey"
+DETAIL:  Key (x)=(7) is not present in table "pk".
+> alter table fk add foreign key (x) references pk not valid;
+> alter table fk validate constraint fk_x_fkey;
+ERROR:  insert or update on table "fk" violates foreign key constraint "fk_x_fkey"
+DETAIL:  Key (x)=(7) is not present in table "pk".
+> delete from fk where x = 7;
+> alter table fk validate constraint fk_x_fkey;
+> create table r1 (a int4 references pk on delete restrict on update restrict deferrable initially deferred);
+> \trg pk
+trg fk_b|"RI_FKey_cascade_del"|9||O|fk
+trg fk_b|"RI_FKey_setnull_upd"|17||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_del"|9||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_upd"|17||O|fk
+trg r1_a_fkey|"RI_FKey_restrict_del"|9||O|r1
+trg r1_a_fkey|"RI_FKey_restrict_upd"|17||O|r1
+> drop table r1;
+> create table r2 (a int4 references pk on delete cascade on update cascade deferrable initially deferred);
+> \trg pk
+trg fk_b|"RI_FKey_cascade_del"|9||O|fk
+trg fk_b|"RI_FKey_setnull_upd"|17||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_del"|9||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_upd"|17||O|fk
+trg r2_a_fkey|"RI_FKey_cascade_del"|9||O|r2
+trg r2_a_fkey|"RI_FKey_cascade_upd"|17||O|r2
+> drop table r2;
+> create table r3 (a int4 references pk on delete set null on update set null deferrable initially deferred);
+> \trg pk
+trg fk_b|"RI_FKey_cascade_del"|9||O|fk
+trg fk_b|"RI_FKey_setnull_upd"|17||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_del"|9||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_upd"|17||O|fk
+trg r3_a_fkey|"RI_FKey_setnull_del"|9||O|r3
+trg r3_a_fkey|"RI_FKey_setnull_upd"|17||O|r3
+> drop table r3;
+> create table r4 (a int4 default 1 references pk on delete set default on update set default deferrable initially deferred);
+> \trg pk
+trg fk_b|"RI_FKey_cascade_del"|9||O|fk
+trg fk_b|"RI_FKey_setnull_upd"|17||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_del"|9||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_upd"|17||O|fk
+trg r4_a_fkey|"RI_FKey_setdefault_del"|9||O|r4
+trg r4_a_fkey|"RI_FKey_setdefault_upd"|17||O|r4
+> drop table r4;
+> create table r5 (a int4 references pk on delete no action on update cascade deferrable initially deferred);
+> \trg pk
+trg fk_b|"RI_FKey_cascade_del"|9||O|fk
+trg fk_b|"RI_FKey_setnull_upd"|17||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_del"|9||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_upd"|17||O|fk
+trg r5_a_fkey|"RI_FKey_cascade_upd"|17||O|r5
+trg r5_a_fkey|"RI_FKey_noaction_del"|9|di|O|r5
+> alter table r5 alter constraint r5_a_fkey not deferrable;
+> \trg pk
+trg fk_b|"RI_FKey_cascade_del"|9||O|fk
+trg fk_b|"RI_FKey_setnull_upd"|17||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_del"|9||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_upd"|17||O|fk
+trg r5_a_fkey|"RI_FKey_cascade_upd"|17||O|r5
+trg r5_a_fkey|"RI_FKey_noaction_del"|9||O|r5
+> \trg r5
+trg r5_a_fkey|"RI_FKey_check_ins"|5||O|pk
+trg r5_a_fkey|"RI_FKey_check_upd"|17||O|pk
+> alter table r5 alter constraint r5_a_fkey deferrable initially deferred;
+> \trg pk
+trg fk_b|"RI_FKey_cascade_del"|9||O|fk
+trg fk_b|"RI_FKey_setnull_upd"|17||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_del"|9||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_upd"|17||O|fk
+trg r5_a_fkey|"RI_FKey_cascade_upd"|17||O|r5
+trg r5_a_fkey|"RI_FKey_noaction_del"|9|di|O|r5
+> \trg r5
+trg r5_a_fkey|"RI_FKey_check_ins"|5|di|O|pk
+trg r5_a_fkey|"RI_FKey_check_upd"|17|di|O|pk
+> alter table r5 alter constraint r5_a_fkey not enforced;
+> \trg pk
+trg fk_b|"RI_FKey_cascade_del"|9||O|fk
+trg fk_b|"RI_FKey_setnull_upd"|17||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_del"|9||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_upd"|17||O|fk
+> \rel r5
+rel r|p|heap|1|0|t
+col a|integer||l|0|p|||||0|
+con r5_a_fkey|f|lndi|0|1|
+dep constraint r5_a_fkey on table r5 -> column a of table pk n
+dep constraint r5_a_fkey on table r5 -> column a of table r5 a
+dep constraint r5_a_fkey on table r5 -> index pk_pkey n
+dep table r5 -> schema lane n
+> insert into r5 values (99);
+> alter table r5 alter constraint r5_a_fkey enforced;
+ERROR:  insert or update on table "r5" violates foreign key constraint "r5_a_fkey"
+DETAIL:  Key (a)=(99) is not present in table "pk".
+> delete from r5;
+> alter table r5 alter constraint r5_a_fkey enforced;
+> \trg pk
+trg fk_b|"RI_FKey_cascade_del"|9||O|fk
+trg fk_b|"RI_FKey_setnull_upd"|17||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_del"|9||O|fk
+trg fk_x_fkey|"RI_FKey_noaction_upd"|17||O|fk
+trg r5_a_fkey|"RI_FKey_cascade_upd"|17||O|r5
+trg r5_a_fkey|"RI_FKey_noaction_del"|9|di|O|r5
+> \rel r5
+rel r|p|heap|1|0|t
+col a|integer||l|0|p|||||0|
+con r5_a_fkey|f|lvendi|0|1|
+dep constraint r5_a_fkey on table r5 -> column a of table pk n
+dep constraint r5_a_fkey on table r5 -> column a of table r5 a
+dep constraint r5_a_fkey on table r5 -> index pk_pkey n
+dep table r5 -> schema lane n
+> alter table pk drop column a;
+ERROR:  cannot drop column a of table pk because other objects depend on it
+DETAIL:  constraint fk_x_fkey on table fk depends on column a of table pk
+constraint r5_a_fkey on table r5 depends on column a of table pk
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> alter table pk alter column a type int8;
+> \rel r5
+rel r|p|heap|1|0|t
+col a|integer||l|0|p|||||0|
+con r5_a_fkey|f|lvendi|0|1|
+dep constraint r5_a_fkey on table r5 -> column a of table pk n
+dep constraint r5_a_fkey on table r5 -> column a of table r5 a
+dep constraint r5_a_fkey on table r5 -> index pk_pkey n
+dep table r5 -> schema lane n

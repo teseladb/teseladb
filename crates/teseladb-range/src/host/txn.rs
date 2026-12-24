@@ -28,6 +28,17 @@ pub fn intent_checks() -> u64 {
     INTENT_CHECKS.load(Ordering::Relaxed)
 }
 
+/// Drops from `pending`, the transactional entries a leader proposed with the index and the mark each took, those
+/// the range applied up to `applied_index` (005 FR-044): the first left is the oldest a view published now lacks.
+pub(super) fn forget_applied(
+    pending: &mut std::collections::VecDeque<(u64, Hlc)>,
+    applied_index: u64,
+) {
+    while pending.front().is_some_and(|(index, _)| *index <= applied_index) {
+        pending.pop_front();
+    }
+}
+
 /// What a transaction asks of one range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TxnOp {
@@ -159,6 +170,8 @@ pub enum TxnOp {
         /// The transaction.
         txn: TxnId,
     },
+    /// A request of the rows of SQL (033, contract `range-commands-sql.md`).
+    Rows(Box<crate::rows::RowOp>),
     /// Removes the record of `txn` if it is final, has no intervals left (every intent resolved,
     /// [`RecordOp::Resolved`]) and its last activity is below `before` (008 record GC); a record
     /// that is still needed is refused with [`RangeError::WriteConflict`].
@@ -205,6 +218,7 @@ impl TxnOp {
             | TxnOp::UnlockKeys { keys, .. } => keys.clone(),
             TxnOp::FindIntents { start, .. } => vec![start.clone()],
             TxnOp::DecideOnePhase { at, .. } => vec![at.clone()],
+            TxnOp::Rows(op) => op.keys(),
         }
     }
 
@@ -234,13 +248,24 @@ pub struct TxnReq {
     pub wc: WriteConcern,
 }
 
+/// What came of proposing an entry: the core's operation, its mark and its answer, or why there is none.
+pub(super) type Entered = Result<(OpId, Hlc, Reply), NotEntered>;
+
+/// Why an entry was not proposed.
+pub(super) enum NotEntered {
+    /// By what the replica holds, which goes out only while it leads (005 FR-009).
+    Held(Box<RangeError>),
+    /// By the core.
+    Core(Box<RangeError>),
+}
+
 /// Versions of an aborted transaction's key a resolution reads at most while it looks for the intent under newer
 /// versions ([`ResolveDepth`]).
 const BURIED_VERSIONS: usize = 64;
 
 /// How far down a key's versions a request reads, newest first.
 #[derive(Clone, Copy, Debug)]
-enum ResolveDepth {
+pub(super) enum ResolveDepth {
     /// The newest `n` versions.
     Newest(usize),
     /// A resolution's: down to the intent and the version below it (FR-005). A plain write may have gone over the
@@ -272,7 +297,7 @@ impl ResolveDepth {
 
 /// The newest versions of `key` down to `depth`, newest first, deletions and intents included (a retracted intent
 /// does not show): `None` while a block is being read.
-fn newest_versions(
+pub(super) fn newest_versions(
     lsm: &RefCell<Lsm>,
     key: &[u8],
     depth: ResolveDepth,
@@ -331,12 +356,12 @@ fn record_error(e: RecordError) -> RangeError {
 }
 
 /// The stored record among a key's versions: its newest version, if it is a value.
-fn stored_record(versions: &[Item]) -> Option<&[u8]> {
+pub(super) fn stored_record(versions: &[Item]) -> Option<&[u8]> {
     versions.first().filter(|i| i.kind == Kind::Put).map(|i| &i.value[..])
 }
 
 /// Live bytes of a stored version (type and value), or 0 for a deletion.
-fn stored_size(key: &[u8], version: Option<&Item>) -> i64 {
+pub(super) fn stored_size(key: &[u8], version: Option<&Item>) -> i64 {
     version
         .filter(|v| v.kind == Kind::Put)
         .and_then(|v| v.value.split_first())
@@ -505,6 +530,7 @@ fn evaluate_txn(
         | TxnOp::PushByRead { .. }
         | TxnOp::CheckIntents { .. }
         | TxnOp::LockKeys { .. }
+        | TxnOp::Rows(_)
         | TxnOp::UnlockKeys { .. } => {
             unreachable!("answered without a proposal (`step_txn`)")
         }
@@ -563,6 +589,9 @@ impl RangeHost {
         (latch, moved): (LatchId, bool),
         now: Nanos,
     ) -> bool {
+        if matches!(*m.work, TxnOp::Rows(_)) {
+            return self.step_rows(core, id, m, (latch, moved), now);
+        }
         // The decision a one-phase commit of a client transaction left, or the refusal a recovery
         // left before it (FR-022): answered as it is, without a new entry. A session that has a
         // newer `txnNumber` in the range no longer commits this one.
@@ -753,7 +782,7 @@ impl RangeHost {
         &mut self,
         core: &mut MultiRaftCore<S>,
         id: ReqId,
-        mut m: MutReq<Box<TxnOp>>,
+        m: MutReq<Box<TxnOp>>,
         latch: LatchId,
         versions: &[Vec<Item>],
         now: Nanos,
@@ -789,9 +818,7 @@ impl RangeHost {
         if let TxnOp::ResolveIntents { commit_ts, .. } = **op {
             floor = floor.max(commit_ts);
         }
-        let mut record = None;
-        let keys = &m.keys;
-        let deadline = m.deadline;
+        let (keys, deadline, ack) = (&m.keys, m.deadline, m.ack);
         let build = |ts: Hlc| {
             // Past its deadline the request is not evaluated (009 FR-006).
             if deadline.is_some_and(|d| ts.physical > d) {
@@ -799,43 +826,79 @@ impl RangeHost {
             }
             let (command, after) =
                 evaluate_txn(op, keys, versions, (ts, read_floor), counted_resolutions)?;
-            record = after;
+            let reply = match after {
+                Some(record) => Reply::Record(record),
+                // The commit is refused from this entry on.
+                None if deciding => Reply::Batch(Vec::new()),
+                // Intents that answer once applied say so (FR-021, D-192): their transaction
+                // commits without asking for them again.
+                None if matches!(**op, TxnOp::PutIntents { settled: true, .. })
+                    && ack == AckWhen::Applied =>
+                {
+                    Reply::IntentsApplied { ts }
+                }
+                None => Reply::Intents { ts },
+            };
+            Ok((command, reply))
+        };
+        let outcome = self.propose_entry(core, (m.g, latch), floor, now, build);
+        self.proposed_entry(core, id, m, latch, outcome, now)
+    }
+
+    /// Proposes on the leader of range `g`, above `floor`, the command `build` gives for the mark of the entry, and
+    /// its answer. A failure of `build` answers what the replica holds.
+    pub(super) fn propose_entry<S: StateMachine>(
+        &mut self,
+        core: &mut MultiRaftCore<S>,
+        (g, latch): (GroupId, LatchId),
+        floor: Hlc,
+        now: Nanos,
+        mut build: impl FnMut(Hlc) -> Result<(Command, Reply), RangeError>,
+    ) -> Entered {
+        let l = self.ranges.get_mut(&g).and_then(|r| r.leader.as_mut()).expect("latched");
+        let mut reply = None;
+        let build = |ts: Hlc| {
+            let (command, answer) = build(ts)?;
+            reply = Some(answer);
             Ok(command.encode())
         };
+        // Counted before it takes its mark: a view that saw the count without it lacks no transactional entry at
+        // or below a mark the clock gave before (005 FR-044, `RangeView::holds_transactions_at`).
+        l.txn_proposed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // `propose_at` gives a mark above the floor.
-        let outcome = match core.propose_at(m.g, floor, now, build) {
+        match core.propose_at(g, floor, now, build) {
             Ok((op_id, ts)) => {
                 l.latches.set_mark(latch, ts);
-                Ok((op_id, ts))
+                // Pending until the range applies it: the views published meanwhile lack it.
+                let applied = core.state_machine(g).map_or(0, StateMachine::applied_index);
+                forget_applied(&mut l.txn_pending, applied);
+                l.txn_pending.push_back((core.last_index(g).unwrap_or(u64::MAX), ts));
+                Ok((op_id, ts, reply.expect("a command was built with its answer")))
             }
             Err(ProposeAt::Build(e)) => {
                 l.latches.release(latch);
-                Err((e, true))
+                Err(NotEntered::Held(Box::new(e)))
             }
             Err(ProposeAt::Op(e)) => {
                 l.latches.release(latch);
-                Err((op_error(e), false))
+                Err(NotEntered::Core(Box::new(op_error(e))))
             }
-        };
+        }
+    }
+
+    /// Leaves a request waiting for its entry, or for the leadership to be confirmed when it was refused.
+    pub(super) fn proposed_entry<S: StateMachine>(
+        &mut self,
+        core: &mut MultiRaftCore<S>,
+        id: ReqId,
+        mut m: MutReq<Box<TxnOp>>,
+        latch: LatchId,
+        outcome: Entered,
+        now: Nanos,
+    ) -> bool {
         match outcome {
-            Ok((op_id, ts)) => {
+            Ok((op_id, ts, reply)) => {
                 let index = core.status(m.g).map_or(0, |st| st.last_index);
-                let reply = match deciding {
-                    // The commit is refused from this entry on.
-                    true => Reply::Batch(Vec::new()),
-                    false => {
-                        // Intents that answer once applied say so (FR-021, D-192): their
-                        // transaction commits without asking for them again.
-                        let applied = matches!(**op, TxnOp::PutIntents { settled: true, .. })
-                            && m.ack == AckWhen::Applied;
-                        let intents = match applied {
-                            true => Reply::IntentsApplied { ts },
-                            false => Reply::Intents { ts },
-                        };
-                        record.map_or(intents, Reply::Record)
-                    }
-                };
-                let reply = Some(Box::new(reply));
                 let p = Proposal {
                     latch,
                     ts,
@@ -846,22 +909,22 @@ impl RangeHost {
                     replied: false,
                     applied: false,
                     proposed_at: self.now,
-                    reply,
+                    reply: Some(Box::new(reply)),
                 };
                 m.state = MutState::Proposed(p);
                 self.ops.insert(op_id, id);
                 self.reqs.insert(id, Req::Mut(m.into()));
             }
             // What the replica holds goes out only while it leads (005 FR-009).
-            Err((e, true)) => match core.read(m.g, ReadMode::Lease, now) {
+            Err(NotEntered::Held(e)) => match core.read(m.g, ReadMode::Lease, now) {
                 Ok(op_id) => {
-                    m.state = MutState::Confirm(e);
+                    m.state = MutState::Confirm(*e);
                     self.ops.insert(op_id, id);
                     self.reqs.insert(id, Req::Mut(m.into()));
                 }
                 Err(oe) => self.reply(id, Err(op_error(oe))),
             },
-            Err((e, false)) => self.reply(id, Err(e)),
+            Err(NotEntered::Core(e)) => self.reply(id, Err(*e)),
         }
         true
     }
@@ -880,8 +943,9 @@ impl RangeHost {
         now: Nanos,
     ) -> bool {
         // The cache keeps only reads at marks the leader's clock reached, which the next leader's
-        // cache starts above (005 FR-005): a mark ahead of the wall clock goes again later.
-        let mark = match at.physical <= self.wall_ms {
+        // cache starts above (005 FR-005): a mark ahead of the wall clock that the node's clock
+        // did not reach goes again later (`RangeHost::clock_at`).
+        let mark = match at.physical <= self.wall_ms || core.clock_reached(at, now) {
             true => {
                 self.clock.0.update(at);
                 core.read_mark(now)

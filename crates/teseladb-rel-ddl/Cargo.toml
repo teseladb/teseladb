@@ -1,0 +1,27 @@
+[package]
+name = "teseladb-rel-ddl"
+version = "0.1.0"
+description = "The commands that define objects (031)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-names.workspace = true
+teseladb-rel-core.workspace = true
+teseladb-rel-nodes.workspace = true
+teseladb-rel-catalog.workspace = true
+teseladb-rel-types.workspace = true
+teseladb-rel-data.workspace = true
+teseladb-rel-parse.workspace = true
+teseladb-rel-plan.workspace = true
+teseladb-rel-lang.workspace = true
+teseladb-sqlwire = { path = "../teseladb-sqlwire" }
+
+[dev-dependencies]
+teseladb-rel-exec.workspace = true
+teseladb-rel-testkit.workspace = true

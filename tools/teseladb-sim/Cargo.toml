@@ -42,3 +42,10 @@ teseladb-columns = { path = "../../crates/teseladb-columns" }
 teseladb-sql = { path = "../../crates/teseladb-sql" }
 teseladb-sqlexec = { path = "../../crates/teseladb-sqlexec" }
 teseladb-sqlplan = { path = "../../crates/teseladb-sqlplan" }
+teseladb-rel-catalog = { workspace = true }
+teseladb-rel-core = { workspace = true }
+teseladb-rel-session = { workspace = true }
+teseladb-rel-store = { workspace = true }
+teseladb-rel-testkit = { workspace = true }
+teseladb-rel-txn = { workspace = true }
+teseladb-sqlwire = { path = "../../crates/teseladb-sqlwire" }

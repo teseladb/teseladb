@@ -1,0 +1,575 @@
+CREATE TEXT SEARCH DICTIONARY ispell (
+                        Template=ispell,
+                        DictFile=ispell_sample,
+                        AffFile=ispell_sample
+);
+%=
+%%
+SELECT ts_lexize('ispell', 'skies');
+%=
+{sky}
+%%
+SELECT ts_lexize('ispell', 'bookings');
+%=
+{booking,book}
+%%
+SELECT ts_lexize('ispell', 'booking');
+%=
+{booking,book}
+%%
+SELECT ts_lexize('ispell', 'foot');
+%=
+{foot}
+%%
+SELECT ts_lexize('ispell', 'foots');
+%=
+{foot}
+%%
+SELECT ts_lexize('ispell', 'rebookings');
+%=
+{booking,book}
+%%
+SELECT ts_lexize('ispell', 'rebooking');
+%=
+{booking,book}
+%%
+SELECT ts_lexize('ispell', 'rebook');
+%=
+<null>
+%%
+SELECT ts_lexize('ispell', 'unbookings');
+%=
+{book}
+%%
+SELECT ts_lexize('ispell', 'unbooking');
+%=
+{book}
+%%
+SELECT ts_lexize('ispell', 'unbook');
+%=
+{book}
+%%
+SELECT ts_lexize('ispell', 'footklubber');
+%=
+{foot,klubber}
+%%
+SELECT ts_lexize('ispell', 'footballklubber');
+%=
+{footballklubber,foot,ball,klubber,football,klubber}
+%%
+SELECT ts_lexize('ispell', 'ballyklubber');
+%=
+{ball,klubber}
+%%
+SELECT ts_lexize('ispell', 'footballyklubber');
+%=
+{foot,ball,klubber}
+%%
+CREATE TEXT SEARCH DICTIONARY hunspell (
+                        Template=ispell,
+                        DictFile=ispell_sample,
+                        AffFile=hunspell_sample
+);
+%=
+%%
+SELECT ts_lexize('hunspell', 'skies');
+%=
+{sky}
+%%
+SELECT ts_lexize('hunspell', 'bookings');
+%=
+{booking,book}
+%%
+SELECT ts_lexize('hunspell', 'booking');
+%=
+{booking,book}
+%%
+SELECT ts_lexize('hunspell', 'foot');
+%=
+{foot}
+%%
+SELECT ts_lexize('hunspell', 'foots');
+%=
+{foot}
+%%
+SELECT ts_lexize('hunspell', 'rebookings');
+%=
+{booking,book}
+%%
+SELECT ts_lexize('hunspell', 'rebooking');
+%=
+{booking,book}
+%%
+SELECT ts_lexize('hunspell', 'rebook');
+%=
+<null>
+%%
+SELECT ts_lexize('hunspell', 'unbookings');
+%=
+{book}
+%%
+SELECT ts_lexize('hunspell', 'unbooking');
+%=
+{book}
+%%
+SELECT ts_lexize('hunspell', 'unbook');
+%=
+{book}
+%%
+SELECT ts_lexize('hunspell', 'footklubber');
+%=
+{foot,klubber}
+%%
+SELECT ts_lexize('hunspell', 'footballklubber');
+%=
+{footballklubber,foot,ball,klubber,football,klubber}
+%%
+SELECT ts_lexize('hunspell', 'ballyklubber');
+%=
+{ball,klubber}
+%%
+SELECT ts_lexize('hunspell', 'footballyklubber');
+%=
+{foot,ball,klubber}
+%%
+CREATE TEXT SEARCH DICTIONARY hunspell_long (
+                        Template=ispell,
+                        DictFile=hunspell_sample_long,
+                        AffFile=hunspell_sample_long
+);
+%=
+%%
+SELECT ts_lexize('hunspell_long', 'skies');
+%=
+{sky}
+%%
+SELECT ts_lexize('hunspell_long', 'bookings');
+%=
+{booking,book}
+%%
+SELECT ts_lexize('hunspell_long', 'booking');
+%=
+{booking,book}
+%%
+SELECT ts_lexize('hunspell_long', 'foot');
+%=
+{foot}
+%%
+SELECT ts_lexize('hunspell_long', 'foots');
+%=
+{foot}
+%%
+SELECT ts_lexize('hunspell_long', 'rebookings');
+%=
+{booking,book}
+%%
+SELECT ts_lexize('hunspell_long', 'rebooking');
+%=
+{booking,book}
+%%
+SELECT ts_lexize('hunspell_long', 'rebook');
+%=
+<null>
+%%
+SELECT ts_lexize('hunspell_long', 'unbookings');
+%=
+{book}
+%%
+SELECT ts_lexize('hunspell_long', 'unbooking');
+%=
+{book}
+%%
+SELECT ts_lexize('hunspell_long', 'unbook');
+%=
+{book}
+%%
+SELECT ts_lexize('hunspell_long', 'booked');
+%=
+{book}
+%%
+SELECT ts_lexize('hunspell_long', 'footklubber');
+%=
+{foot,klubber}
+%%
+SELECT ts_lexize('hunspell_long', 'footballklubber');
+%=
+{footballklubber,foot,ball,klubber,football,klubber}
+%%
+SELECT ts_lexize('hunspell_long', 'ballyklubber');
+%=
+{ball,klubber}
+%%
+SELECT ts_lexize('hunspell_long', 'ballsklubber');
+%=
+{ball,klubber}
+%%
+SELECT ts_lexize('hunspell_long', 'footballyklubber');
+%=
+{foot,ball,klubber}
+%%
+SELECT ts_lexize('hunspell_long', 'ex-machina');
+%=
+{ex-,machina}
+%%
+CREATE TEXT SEARCH DICTIONARY hunspell_num (
+                        Template=ispell,
+                        DictFile=hunspell_sample_num,
+                        AffFile=hunspell_sample_num
+);
+%=
+%%
+SELECT ts_lexize('hunspell_num', 'skies');
+%=
+{sky}
+%%
+SELECT ts_lexize('hunspell_num', 'sk');
+%=
+{sky}
+%%
+SELECT ts_lexize('hunspell_num', 'bookings');
+%=
+{booking,book}
+%%
+SELECT ts_lexize('hunspell_num', 'booking');
+%=
+{booking,book}
+%%
+SELECT ts_lexize('hunspell_num', 'foot');
+%=
+{foot}
+%%
+SELECT ts_lexize('hunspell_num', 'foots');
+%=
+{foot}
+%%
+SELECT ts_lexize('hunspell_num', 'rebookings');
+%=
+{booking,book}
+%%
+SELECT ts_lexize('hunspell_num', 'rebooking');
+%=
+{booking,book}
+%%
+SELECT ts_lexize('hunspell_num', 'rebook');
+%=
+<null>
+%%
+SELECT ts_lexize('hunspell_num', 'unbookings');
+%=
+{book}
+%%
+SELECT ts_lexize('hunspell_num', 'unbooking');
+%=
+{book}
+%%
+SELECT ts_lexize('hunspell_num', 'unbook');
+%=
+{book}
+%%
+SELECT ts_lexize('hunspell_num', 'booked');
+%=
+{book}
+%%
+SELECT ts_lexize('hunspell_num', 'footklubber');
+%=
+{foot,klubber}
+%%
+SELECT ts_lexize('hunspell_num', 'footballklubber');
+%=
+{footballklubber,foot,ball,klubber,football,klubber}
+%%
+SELECT ts_lexize('hunspell_num', 'ballyklubber');
+%=
+{ball,klubber}
+%%
+SELECT ts_lexize('hunspell_num', 'footballyklubber');
+%=
+{foot,ball,klubber}
+%%
+CREATE TEXT SEARCH DICTIONARY hunspell_err (
+						Template=ispell,
+						DictFile=ispell_sample,
+						AffFile=hunspell_sample_long
+);
+%=
+!F0000 invalid affix alias "GJUS"
+%%
+CREATE TEXT SEARCH DICTIONARY hunspell_err (
+						Template=ispell,
+						DictFile=ispell_sample,
+						AffFile=hunspell_sample_num
+);
+%=
+!F0000 invalid affix flag "SZ\"
+%%
+CREATE TEXT SEARCH DICTIONARY hunspell_invalid_1 (
+						Template=ispell,
+						DictFile=hunspell_sample_long,
+						AffFile=ispell_sample
+);
+%=
+%%
+CREATE TEXT SEARCH DICTIONARY hunspell_invalid_2 (
+						Template=ispell,
+						DictFile=hunspell_sample_long,
+						AffFile=hunspell_sample_num
+);
+%=
+%%
+CREATE TEXT SEARCH DICTIONARY hunspell_invalid_3 (
+						Template=ispell,
+						DictFile=hunspell_sample_num,
+						AffFile=ispell_sample
+);
+%=
+%%
+CREATE TEXT SEARCH DICTIONARY hunspell_err (
+						Template=ispell,
+						DictFile=hunspell_sample_num,
+						AffFile=hunspell_sample_long
+);
+%=
+!F0000 invalid affix alias "302,301,202,303"
+%%
+CREATE TEXT SEARCH DICTIONARY synonym (
+						Template=synonym,
+						Synonyms=synonym_sample
+);
+%=
+%%
+SELECT ts_lexize('synonym', '{PRODUCT_MIXED}');
+%=
+{pgsql}
+%%
+SELECT ts_lexize('synonym', 'Gogle');
+%=
+{googl}
+%%
+SELECT ts_lexize('synonym', 'indices');
+%=
+{index}
+%%
+SELECT dictinitoption FROM pg_ts_dict WHERE dictname = 'synonym';
+%=
+synonyms = 'synonym_sample'
+%%
+ALTER TEXT SEARCH DICTIONARY synonym (CaseSensitive = 1);
+%=
+%%
+SELECT ts_lexize('synonym', '{PRODUCT_MIXED}');
+%=
+<null>
+%%
+SELECT dictinitoption FROM pg_ts_dict WHERE dictname = 'synonym';
+%=
+synonyms = 'synonym_sample', casesensitive = 1
+%%
+ALTER TEXT SEARCH DICTIONARY synonym (CaseSensitive = 2);
+%=
+!42601 casesensitive requires a Boolean value
+%%
+ALTER TEXT SEARCH DICTIONARY synonym (CaseSensitive = off);
+%=
+%%
+SELECT ts_lexize('synonym', '{PRODUCT_MIXED}');
+%=
+{pgsql}
+%%
+SELECT dictinitoption FROM pg_ts_dict WHERE dictname = 'synonym';
+%=
+synonyms = 'synonym_sample', casesensitive = 'off'
+%%
+CREATE TEXT SEARCH DICTIONARY thesaurus (
+                        Template=thesaurus,
+						DictFile=thesaurus_sample,
+						Dictionary=english_stem
+);
+%=
+%%
+SELECT ts_lexize('thesaurus', 'one');
+%=
+{1}
+%%
+CREATE TEXT SEARCH CONFIGURATION ispell_tst (
+						COPY=english
+);
+%=
+%%
+ALTER TEXT SEARCH CONFIGURATION ispell_tst ALTER MAPPING FOR
+	word, numword, asciiword, hword, numhword, asciihword, hword_part, hword_numpart, hword_asciipart
+	WITH ispell, english_stem;
+%=
+%%
+SELECT to_tsvector('ispell_tst', 'Booking the skies after rebookings for footballklubber from a foot');
+%=
+'ball':7 'book':1,5 'booking':1,5 'foot':7,10 'football':7 'footballklubber':7 'klubber':7 'sky':3
+%%
+SELECT to_tsquery('ispell_tst', 'footballklubber');
+%=
+'footballklubber' | 'foot' & 'ball' & 'klubber' | 'football' & 'klubber'
+%%
+SELECT to_tsquery('ispell_tst', 'footballyklubber:b & rebookings:A & sky');
+%=
+'foot':B & 'ball':B & 'klubber':B & ( 'booking':A | 'book':A ) & 'sky'
+%%
+CREATE TEXT SEARCH CONFIGURATION hunspell_tst (
+						COPY=ispell_tst
+);
+%=
+%%
+ALTER TEXT SEARCH CONFIGURATION hunspell_tst ALTER MAPPING
+	REPLACE ispell WITH hunspell;
+%=
+%%
+SELECT to_tsvector('hunspell_tst', 'Booking the skies after rebookings for footballklubber from a foot');
+%=
+'ball':7 'book':1,5 'booking':1,5 'foot':7,10 'football':7 'footballklubber':7 'klubber':7 'sky':3
+%%
+SELECT to_tsquery('hunspell_tst', 'footballklubber');
+%=
+'footballklubber' | 'foot' & 'ball' & 'klubber' | 'football' & 'klubber'
+%%
+SELECT to_tsquery('hunspell_tst', 'footballyklubber:b & rebookings:A & sky');
+%=
+'foot':B & 'ball':B & 'klubber':B & ( 'booking':A | 'book':A ) & 'sky'
+%%
+SELECT to_tsquery('hunspell_tst', 'footballyklubber:b <-> sky');
+%=
+( 'foot':B & 'ball':B & 'klubber':B ) <-> 'sky'
+%%
+SELECT phraseto_tsquery('hunspell_tst', 'footballyklubber sky');
+%=
+( 'foot' & 'ball' & 'klubber' ) <-> 'sky'
+%%
+ALTER TEXT SEARCH CONFIGURATION hunspell_tst ALTER MAPPING
+	REPLACE hunspell WITH hunspell_long;
+%=
+%%
+SELECT to_tsvector('hunspell_tst', 'Booking the skies after rebookings for footballklubber from a foot');
+%=
+'ball':7 'book':1,5 'booking':1,5 'foot':7,10 'football':7 'footballklubber':7 'klubber':7 'sky':3
+%%
+SELECT to_tsquery('hunspell_tst', 'footballklubber');
+%=
+'footballklubber' | 'foot' & 'ball' & 'klubber' | 'football' & 'klubber'
+%%
+SELECT to_tsquery('hunspell_tst', 'footballyklubber:b & rebookings:A & sky');
+%=
+'foot':B & 'ball':B & 'klubber':B & ( 'booking':A | 'book':A ) & 'sky'
+%%
+ALTER TEXT SEARCH CONFIGURATION hunspell_tst ALTER MAPPING
+	REPLACE hunspell_long WITH hunspell_num;
+%=
+%%
+SELECT to_tsvector('hunspell_tst', 'Booking the skies after rebookings for footballklubber from a foot');
+%=
+'ball':7 'book':1,5 'booking':1,5 'foot':7,10 'football':7 'footballklubber':7 'klubber':7 'sky':3
+%%
+SELECT to_tsquery('hunspell_tst', 'footballklubber');
+%=
+'footballklubber' | 'foot' & 'ball' & 'klubber' | 'football' & 'klubber'
+%%
+SELECT to_tsquery('hunspell_tst', 'footballyklubber:b & rebookings:A & sky');
+%=
+'foot':B & 'ball':B & 'klubber':B & ( 'booking':A | 'book':A ) & 'sky'
+%%
+CREATE TEXT SEARCH CONFIGURATION synonym_tst (
+						COPY=english
+);
+%=
+%%
+ALTER TEXT SEARCH CONFIGURATION synonym_tst ALTER MAPPING FOR
+	asciiword, hword_asciipart, asciihword
+	WITH synonym, english_stem;
+%=
+%%
+SELECT to_tsvector('synonym_tst', '{PRODUCT_SHORT}ql is often called as {PRODUCT_LOWER} or pgsql and pronounced as postgre');
+%=
+'call':4 'often':3 'pgsql':1,6,8,12 'pronounc':10
+%%
+SELECT to_tsvector('synonym_tst', 'Most common mistake is to write Gogle instead of Google');
+%=
+'common':2 'googl':7,10 'instead':8 'mistak':3 'write':6
+%%
+SELECT to_tsvector('synonym_tst', 'Indexes or indices - Which is right plural form of index?');
+%=
+'form':8 'index':1,3,10 'plural':7 'right':6
+%%
+SELECT to_tsquery('synonym_tst', 'Index & indices');
+%=
+'index' & 'index':*
+%%
+CREATE TEXT SEARCH CONFIGURATION thesaurus_tst (
+						COPY=synonym_tst
+);
+%=
+%%
+ALTER TEXT SEARCH CONFIGURATION thesaurus_tst ALTER MAPPING FOR
+	asciiword, hword_asciipart, asciihword
+	WITH synonym, thesaurus, english_stem;
+%=
+%%
+SELECT to_tsvector('thesaurus_tst', 'one {PRODUCT_LOWER} one two one two three one');
+%=
+'1':1,5 '12':3 '123':4 'pgsql':2
+%%
+SELECT to_tsvector('thesaurus_tst', 'Supernovae star is very new star and usually called supernovae (abbreviation SN)');
+%=
+'abbrevi':10 'call':8 'new':4 'sn':1,9,11 'star':5 'usual':7
+%%
+SELECT to_tsvector('thesaurus_tst', 'Booking tickets is looking like a booking a tickets');
+%=
+'card':3,10 'invit':2,9 'like':6 'look':5 'order':1,8
+%%
+CREATE TEXT SEARCH DICTIONARY tsdict_case
+(
+	Template = ispell,
+	"DictFile" = ispell_sample,
+	"AffFile" = ispell_sample
+);
+%=
+!22023 unrecognized Ispell parameter: "DictFile"
+%%
+CREATE TEXT SEARCH CONFIGURATION dummy_tst (COPY=english);
+%=
+%%
+ALTER TEXT SEARCH CONFIGURATION dummy_tst
+  ALTER MAPPING FOR word, word WITH ispell;
+%=
+%%
+ALTER TEXT SEARCH CONFIGURATION dummy_tst
+  DROP MAPPING FOR not_a_token, not_a_token;
+%=
+!22023 token type "not_a_token" does not exist
+%%
+ALTER TEXT SEARCH CONFIGURATION dummy_tst
+  DROP MAPPING IF EXISTS FOR not_a_token, not_a_token;
+%=
+!22023 token type "not_a_token" does not exist
+%%
+ALTER TEXT SEARCH CONFIGURATION dummy_tst
+  DROP MAPPING FOR word, word;
+%=
+%%
+ALTER TEXT SEARCH CONFIGURATION dummy_tst
+  DROP MAPPING FOR word;
+%=
+!42704 mapping for token type "word" does not exist
+%%
+ALTER TEXT SEARCH CONFIGURATION dummy_tst
+  DROP MAPPING IF EXISTS FOR word, word;
+%=
+NOTICE mapping for token type "word" does not exist, skipping
+%%
+ALTER TEXT SEARCH CONFIGURATION dummy_tst
+  ADD MAPPING FOR word, word WITH ispell;
+%=
+%%
+ALTER TEXT SEARCH CONFIGURATION dummy_tst
+  ADD MAPPING FOR not_a_token WITH ispell;
+%=
+!22023 token type "not_a_token" does not exist
+%%
+DROP TEXT SEARCH CONFIGURATION dummy_tst;
+%=
+%%

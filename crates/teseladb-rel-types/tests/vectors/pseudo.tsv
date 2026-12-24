@@ -1,0 +1,19 @@
+now	851450245319526
+any_in	2276	2275		!0A000 cannot accept a value of type any	
+anyarray_in	2277	2275		!0A000 cannot accept a value of type anyarray	
+anycompatible_in	5077	2275		!0A000 cannot accept a value of type anycompatible	1
+anycompatiblearray_in	5078	2275		!0A000 cannot accept a value of type anycompatiblearray	
+anycompatiblenonarray_in	5079	2275		!0A000 cannot accept a value of type anycompatiblenonarray	a
+anyelement_in	2283	2275		!0A000 cannot accept a value of type anyelement	1
+anyenum_in	3500	2275		!0A000 cannot accept a value of type anyenum	1
+anynonarray_in	2776	2275		!0A000 cannot accept a value of type anynonarray	a
+cstring_in	2275	2275		=	
+event_trigger_in	3838	2275		!0A000 cannot accept a value of type event_trigger	a
+fdw_handler_in	3115	2275		!0A000 cannot accept a value of type fdw_handler	a
+index_am_handler_in	325	2275		!0A000 cannot accept a value of type index_am_handler	
+language_handler_in	2280	2275		!0A000 cannot accept a value of type language_handler	1
+pg_ddl_command_in	32	2275		!0A000 cannot accept a value of type pg_ddl_command	
+table_am_handler_in	269	2275		!0A000 cannot accept a value of type table_am_handler	a
+trigger_in	2279	2275		!0A000 cannot accept a value of type trigger	
+tsm_handler_in	3310	2275		!0A000 cannot accept a value of type tsm_handler	a
+void_in	2278	2275		=	1

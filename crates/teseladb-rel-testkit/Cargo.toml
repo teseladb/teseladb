@@ -1,0 +1,17 @@
+[package]
+name = "teseladb-rel-testkit"
+version = "0.1.0"
+description = "A session in memory for the tests of the relational layer."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-types.workspace = true
+teseladb-names.workspace = true
+teseladb-rel-core.workspace = true
+teseladb-rel-nodes.workspace = true

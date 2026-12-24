@@ -86,7 +86,7 @@ fn rows(r: Result<Reply, RangeError>) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 fn knowing(txn: TxnId, k: Known) -> TxnView {
-    TxnView { own: None, known: BTreeMap::from([(txn, k)]) }
+    TxnView { own: None, known: BTreeMap::from([(txn, k)]), ..TxnView::default() }
 }
 
 #[test]
@@ -157,11 +157,11 @@ fn aborted_intents_are_skipped_and_own_intents_are_read() {
     assert_eq!(value(n.read(A, Some(read_at), knowing(T1, Known::Aborted))), Some(b"old".to_vec()));
     assert_eq!(value(n.read(C, Some(read_at), knowing(T1, Known::Aborted))), None);
     // The transaction itself, reading at its read mark below its intents, sees them.
-    let own = TxnView { own: Some(T1), known: BTreeMap::new() };
+    let own = TxnView { own: Some(T1), known: BTreeMap::new(), ..TxnView::default() };
     assert_eq!(value(n.read(A, Some(old), own.clone())), None, "its own deletion");
     assert_eq!(value(n.read(C, Some(old), own.clone())), Some(b"c".to_vec()));
     // Another transaction's own view does not cover it.
-    let other = TxnView { own: Some(T2), known: BTreeMap::new() };
+    let other = TxnView { own: Some(T2), known: BTreeMap::new(), ..TxnView::default() };
     assert!(matches!(n.read(C, Some(read_at), other), Err(RangeError::ReadIntent { .. })));
 }
 
@@ -192,6 +192,7 @@ fn scans_apply_the_same_rules_key_by_key() {
     let view = TxnView {
         own: None,
         known: BTreeMap::from([(T1, Known::Committed(at)), (T2, Known::Pushed)]),
+        ..TxnView::default()
     };
     let got = rows(n.scan_view(read_at, 10, view.clone()));
     let want = [(A, b"a0"), (B, b"b1"), (C, b"c1"), (D, b"d0")];
@@ -208,19 +209,23 @@ fn scans_apply_the_same_rules_key_by_key() {
         matches!(r, Err(RangeError::ReadIntent { owner: IntentOwner { txn: T2, .. }, .. }));
     assert!(stopped, "{r:?}");
     // Transaction 1, at a mark above its intents, finds them in the scan itself.
-    let own = TxnView { own: Some(T1), known: BTreeMap::from([(T2, Known::Pushed)]) };
+    let own = TxnView {
+        own: Some(T1),
+        known: BTreeMap::from([(T2, Known::Pushed)]),
+        ..TxnView::default()
+    };
     let got = rows(n.scan_view(read_at, 10, own.clone()));
     assert_eq!(got, want);
     assert_eq!(rows(n.scan_back(read_at, 10, own)), back(&want));
     // At its read mark, below its intents, transaction 1 reads them merged with what the scan finds: before a key
     // of the scan, on one, and after the last.
-    let own = TxnView { own: Some(T1), known: BTreeMap::new() };
+    let own = TxnView { own: Some(T1), known: BTreeMap::new(), ..TxnView::default() };
     assert_eq!(rows(n.scan_view(old, 10, own.clone())), want);
     assert_eq!(rows(n.scan_back(old, 10, own.clone())), back(&want));
     let only_b = rows(n.scan_view(old, 2, own));
     assert_eq!(only_b, want[..2]);
     // Transaction 2 reads its own deletion and, below its intents, T1's are above it: unseen.
-    let own = TxnView { own: Some(T2), known: BTreeMap::new() };
+    let own = TxnView { own: Some(T2), known: BTreeMap::new(), ..TxnView::default() };
     let got = rows(n.scan_view(old, 10, own.clone()));
     let want: Vec<_> =
         [(A, b"a0"), (B, b"b0")].iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
@@ -324,7 +329,7 @@ fn a_version_in_the_uncertainty_window_stops_the_read() {
         writes: vec![(C.to_vec(), put(b"mine"))],
         settled: false,
     }));
-    let own = TxnView { own: Some(T1), known: BTreeMap::new() };
+    let own = TxnView { own: Some(T1), known: BTreeMap::new(), ..TxnView::default() };
     let spec = ReadSpec {
         g: G,
         key: C.to_vec(),
@@ -473,7 +478,7 @@ fn history_versions_are_neither_rows_nor_live_data() {
     let history = [B, &[0][..]].concat();
     let op = IntentOp::Put { value_type: teseladb_range::HISTORY_VALUE, value: vec![1; 4] };
     let mark = intents_mark(n.txn(intents(T1, at, &[(B, put(b"bb")), (&history, op)])));
-    let own = TxnView { own: Some(T1), known: BTreeMap::new() };
+    let own = TxnView { own: Some(T1), known: BTreeMap::new(), ..TxnView::default() };
     let got = rows(n.scan_view(at, 10, own));
     assert_eq!(got, vec![(A.to_vec(), b"a0".to_vec()), (B.to_vec(), b"bb".to_vec())]);
     // The reaper finds the history intent too, so that it resolves it with the document's.

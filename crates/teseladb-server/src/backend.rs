@@ -5,7 +5,7 @@
 //! other connections (023 FR-018); a request the range did not take (no leader yet, overloaded) is tried again until
 //! [`REQUEST_DEADLINE`], and a write that may have been proposed only if it is retryable.
 
-mod across;
+pub(crate) mod across;
 pub mod archive;
 mod barrier;
 mod embed;
@@ -212,6 +212,12 @@ pub struct ServerBackend {
     /// Whether the running command fixed `read_mark` itself, reading several ranges (005
     /// FR-044, [`ServerBackend::fix_command_mark`]): the next command's mark clears it.
     fixed_mark: bool,
+    /// Whether `read_mark` is the running command's own, taken from the node's clock for all its ranges (005
+    /// FR-044): no other command reads at it, so a view serves it above its closed mark once it holds every
+    /// transactional entry at or below it ([`teseladb_range::view::At::command`]), and its aggregations fold
+    /// where those of a command without a mark do. A mark its cursor kept for a `getMore` is not: the views
+    /// serve it up to their closed marks, which have passed it by then.
+    own_mark: bool,
     /// Whether the running command fixes one mark once it reads several ranges (005 FR-044): a
     /// read command outside a transaction without a mark of its own
     /// ([`teseladb_wire::commands::Backend::set_fixes_marks`]).
@@ -295,6 +301,7 @@ impl ServerBackend {
             read_mark: None,
             view_at_mark: false,
             fixed_mark: false,
+            own_mark: false,
             fixes_marks: false,
             replica_at_mark: None,
             linearizable_on_chosen: false,
@@ -507,6 +514,7 @@ impl ServerBackend {
                     | RemoteReply::Intents { .. }
                     | RemoteReply::IntentsApplied { .. }
                     | RemoteReply::Record(_)
+                    | RemoteReply::SqlRows(_)
                     | RemoteReply::Piece { .. }
                     | RemoteReply::Restored { .. }
                     | RemoteReply::Changes { .. }
@@ -516,6 +524,9 @@ impl ServerBackend {
                     | RemoteReply::DocCount { .. }
                     | RemoteReply::DocTally { .. }
                     | RemoteReply::Pushed(_)
+                    | RemoteReply::Pieces(_)
+                    | RemoteReply::RowsWorked(_)
+                    | RemoteReply::RowsChanged(_)
                     | RemoteReply::Settled
                     | RemoteReply::Looked(_),
                 ) => {
@@ -895,7 +906,10 @@ impl ServerBackend {
                     group = Some(g);
                     asked_of = Some((g, entry.generation));
                     let req = intent_wait::pin(build(&entry, deadline), pinned.as_ref());
-                    let writes = matches!(req, RemoteReq::Write { .. } | RemoteReq::Txn { .. });
+                    let writes = matches!(
+                        req,
+                        RemoteReq::Write { .. } | RemoteReq::Txn { .. } | RemoteReq::TxnSoon { .. }
+                    );
                     plain_write = matches!(req, RemoteReq::Write { .. });
                     let (request, leader) =
                         leader_first.route(&entry, req, |scan| self.on_followers(&entry, scan));
@@ -1260,14 +1274,25 @@ impl Drop for ServerBackend {
     }
 }
 
-/// The commands over several ranges whose one mark the views of those ranges serve (005
-/// FR-044): the others read at the clock through the cores.
-static FIXED_AT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The commands over several ranges every one of whose views served their mark when they took
+/// it (005 FR-044).
+static MARKS_ON_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The commands over several ranges, outside a transaction, that read them all at the closed
-/// mark of their views since the node started, instead of at the clock through the cores.
-pub fn commands_fixed_at_views() -> u64 {
-    FIXED_AT_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
+/// The commands over several ranges, outside a transaction, whose one mark the views of all their
+/// ranges served when they took it, since the node started.
+pub fn commands_marked_on_views() -> u64 {
+    MARKS_ON_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The commands over several ranges with a range whose view did not serve their mark when they
+/// took it (005 FR-044): the reads of that range go to its core, at the mark.
+static MARKS_ON_CORES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The commands over several ranges, outside a transaction, with a range whose view did not serve
+/// their mark when they took it, since the node started: it lacked a transactional entry at or
+/// below the mark or a write answered before, or the range had no view on this node.
+pub fn commands_marked_on_cores() -> u64 {
+    MARKS_ON_CORES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The parts of scans at a fixed mark the views of their ranges served (025 FR-023).
@@ -1315,13 +1340,26 @@ impl ServerBackend {
     }
 
     /// The one mark the rest of the running command reads at, now that it reads `spans`, the
-    /// partitions of a collection in ranges of their own (005 FR-044): as a SQL statement takes
-    /// it (025 FR-023), the lowest closed mark of the ranges' views when no view lacks an
-    /// answered write below it nor the session's last commit, else the node's clock, which the
-    /// cores serve. Read each at the mark of its own range, the partitions showed one side of a
-    /// transaction across them (F004 of the 026 tester). A command that reads at a mark of its
-    /// own already, with a read preference, or `linearizable`, keeps its reads, and so does a
-    /// write or a command inside a transaction ([`ServerBackend::fixes_marks`]).
+    /// partitions of a collection in ranges of their own (005 FR-044): the last mark the node's
+    /// clock gave, at or above the session's last commit. Read each at the mark of its own range,
+    /// the partitions showed one side of a transaction across them (F004 of the 026 tester).
+    ///
+    /// The mark is the clock's and not the lowest closed mark of the ranges' views, as a SQL
+    /// statement's is (025 FR-023): a range with a write in flight closes at what it applied,
+    /// below a write another range applied meanwhile, so under a steady flow of writes the views
+    /// have no closed mark in common, and every read of the command went to the cores, its
+    /// aggregations out of their folds and each of its documents to a scan of its own. The
+    /// one-node load of 0.3.0 did a third of the operations of the version before it (002, series
+    /// s31). What the command must not read is one side of a transaction, and only a
+    /// transactional entry in flight can show it: a write outside a transaction that is in
+    /// flight had no answer when the command began. So each read asks the view of its range
+    /// whether it holds every transactional entry at or below the mark
+    /// ([`teseladb_range::view::At::command`]) and the writes answered before the read; a read
+    /// its view does not serve goes to the range's core, at the mark, as one without a mark does.
+    ///
+    /// A command that reads at a mark of its own already, with a read preference, or
+    /// `linearizable`, keeps its reads, and so does a write or a command inside a transaction
+    /// ([`ServerBackend::fixes_marks`]).
     pub(crate) fn fix_command_mark(&mut self, spans: &[(Vec<u8>, Vec<u8>)], concern: ReadConcern) {
         let plain =
             matches!(concern, ReadConcern::Local | ReadConcern::Majority | ReadConcern::Available);
@@ -1345,16 +1383,29 @@ impl ServerBackend {
                 from = e.end;
             }
         }
-        let now = self.cluster_mark();
-        let views = ranges.and_then(|r| self.statement_view_marks(&r));
-        let committed = self.last_commit().unwrap_or(Hlc { physical: 0, logical: 0 });
-        let at = crate::sql::mark::closed_statement_mark(now, committed, views);
-        if at != now {
-            FIXED_AT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        // The session's last commit is at or below the mark, and every mark the clock gives from now on above it.
+        self.h.clock.0.update(self.committed);
+        let at = self.cluster_mark();
+        // Each read asks its view again; here they are only counted.
+        let served = ranges.is_some_and(|r| self.views_hold_command(&r, at) == Some(true));
+        let counter = if served { &MARKS_ON_VIEWS } else { &MARKS_ON_CORES };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.read_mark =
             Some(teseladb_txn::causal::ReadMark { at, learned: false, uncertain_to: None });
         self.fixed_mark = true;
+        self.own_mark = true;
+    }
+
+    /// The command's own mark as a view reads it, when the command has one
+    /// ([`ServerBackend::own_mark`]); else `mark` as a statement's.
+    pub(super) fn at_of(&self, mark: Hlc) -> teseladb_range::view::At {
+        teseladb_range::view::At { mark, command: self.own_mark }
+    }
+
+    /// The mark the parts of the running command's aggregations are folded at away from this thread: its own
+    /// mark, which the views serve where the folds run (005 FR-044). `None` for a command without one.
+    pub(super) fn own_at(&self) -> Option<Hlc> {
+        self.view_mark().filter(|_| self.own_mark)
     }
 
     /// [`ServerBackend::fix_command_mark`] for a read of `[start, end)` that goes past the end of
@@ -1609,8 +1660,19 @@ impl ServerBackend {
         // the files its filters rule out (H-013).
         let primary = self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
         if self.read_mark.is_some() || !primary {
+            // A mark the command fixed over several ranges is one their views serve (005 FR-044):
+            // each key is a point read on its view at that mark. As a scan of its own, each
+            // document opened every source of its range (one-node load of 0.3.0: 236 million
+            // scans a run where the version before opened 2.7).
+            let fixed = self.view_mark();
             let mut out = Vec::with_capacity(keys.len());
             for k in keys {
+                if let Some(at) = fixed
+                    && let Some(value) = self.read_outside_at(k, concern, at)
+                {
+                    out.push(value);
+                    continue;
+                }
                 let rows = self.scan(k, &[k.as_slice(), &[0]].concat(), 1, concern)?;
                 out.push(rows.into_iter().next().map(|(_, v)| v));
             }
@@ -1992,6 +2054,7 @@ impl Backend for ServerBackend {
             | RemoteReply::Intents { .. }
             | RemoteReply::IntentsApplied { .. }
             | RemoteReply::Record(_)
+            | RemoteReply::SqlRows(_)
             | RemoteReply::Piece { .. }
             | RemoteReply::Restored { .. }
             | RemoteReply::Changes { .. }
@@ -2001,6 +2064,9 @@ impl Backend for ServerBackend {
             | RemoteReply::DocCount { .. }
             | RemoteReply::DocTally { .. }
             | RemoteReply::Pushed(_)
+            | RemoteReply::Pieces(_)
+            | RemoteReply::RowsWorked(_)
+            | RemoteReply::RowsChanged(_)
             | RemoteReply::Settled
             | RemoteReply::Looked(_) => {
                 Err(CommandError::new(INTERNAL_ERROR, "a write answered with no result"))
@@ -3618,6 +3684,7 @@ impl Backend for ServerBackend {
         // a command's over several ranges, which its cursor keeps for its `getMore`s, 005 FR-044)
         // is read from the views that applied it; the next command's mark ends it.
         self.fixed_mark = at.is_some_and(|m| !m.learned && m.uncertain_to.is_none());
+        self.own_mark = false;
         self.read_mark = at;
     }
 

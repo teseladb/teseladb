@@ -14,7 +14,7 @@ use std::sync::Arc;
 use teseladb_raftlog::IoOp;
 use teseladb_types::{Bytes, GroupId};
 
-use crate::config::LsmConfig;
+use crate::config::{KnownRows, LsmConfig};
 use crate::entry::{self, Kind};
 use crate::manifest::{self, Edit, FileMeta};
 use crate::memtable::Memtable;
@@ -79,9 +79,14 @@ fn new_writer(
     TableWriter::new(format.0, format.1).sealed(ring)
 }
 
-/// `w`, writing the column pieces of 025 FR-058 in `pieces`.
-pub(crate) fn with_pieces(w: TableWriter, pieces: teseladb_keys::columns::Pieces) -> TableWriter {
-    w.with_column_pieces(pieces)
+/// `w`, writing the column pieces of 025 FR-058 in `pieces`, and the columns of the rows that `kinds` knows (032
+/// FR-013) when they are one of them.
+pub(crate) fn with_pieces(
+    w: TableWriter,
+    pieces: teseladb_keys::columns::Pieces,
+    kinds: Option<&KnownRows>,
+) -> TableWriter {
+    w.with_column_pieces(pieces, kinds)
 }
 
 /// `w`, keeping the data blocks it writes for the block cache when `keep` (FR-048).
@@ -360,7 +365,7 @@ impl FlushJob {
             dir: cfg.dir.clone(),
             chunk: cfg.io_chunk_bytes,
             writer: has_data.then(|| {
-                let w = with_pieces(new_writer(&format), cfg.column_pieces);
+                let w = with_pieces(new_writer(&format), cfg.column_pieces, cfg.row_kinds.as_ref());
                 keeping(packing(w, cfg.pack_documents), cfg.keep_written)
             }),
             format,

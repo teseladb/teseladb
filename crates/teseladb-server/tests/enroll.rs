@@ -118,6 +118,8 @@ fn args(data: &Path, log: &Path, join: &str, token: &str) -> Vec<String> {
         "0",
         "--sql-port",
         "0",
+        "--bi-port",
+        "0",
         "--flight-port",
         "0",
         "--cores",

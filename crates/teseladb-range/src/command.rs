@@ -57,10 +57,25 @@ pub const KIND_FENCE: u16 = 16;
 /// [`KIND_RESOLVE_INTENTS_SIZED`] and [`KIND_ADJUST_SIZED`], 6 [`KIND_FREEZE`], [`KIND_RELEASE`]
 /// and [`KIND_MERGE_ARCHIVE`], 7 no command but the snapshots that carry exact counts
 /// ([`FORMAT_SNAPSHOT_COUNTS`]), 8 no command but the data of a snapshot that states the last
-/// entry it holds ([`FORMAT_STATED_INDEX`]), 9 [`KIND_DERIVED_WRITE`]. A node records it in Group
+/// entry it holds ([`FORMAT_STATED_INDEX`]), 9 [`KIND_DERIVED_WRITE`], 10 the rows of SQL ([`FORMAT_ROWS`]). A node records it in Group
 /// 0 (FR-027), and a leader writes a command of a format only once every node that is not removed
 /// records it.
-pub const FORMAT: u8 = 9;
+pub const FORMAT: u8 = 10;
+/// The format of the rows of SQL (033, contract `range-commands-sql.md`): their commands, their intents and the records
+/// of their transactions. A leader takes no [`crate::rows::RowOp`] before every node reads it.
+pub const FORMAT_ROWS: u8 = 10;
+/// `kind` of a [`Command::Rows`] that locks.
+pub const KIND_LOCK_ROWS: u16 = 33;
+/// `kind` of a [`Command::Rows`] that takes locks and values away.
+pub const KIND_RELEASE_LOCKS: u16 = 34;
+/// `kind` of a [`Command::Rows`] that writes values with their order.
+pub const KIND_PUT_ROWS: u16 = 35;
+/// `kind` of a [`Command::EndTxn`] whose record has the orders its transaction undid.
+pub const KIND_END_ROWS: u16 = 36;
+/// `kind` of a [`Command::EndTxn`] whose record is of a prepared transaction.
+pub const KIND_PREPARE_TXN: u16 = 37;
+/// `kind` of [`Command::SequenceReserve`].
+pub const KIND_SEQUENCE_RESERVE: u16 = 38;
 /// The format of [`KIND_DERIVED_WRITE`] (026 FR-065, `contracts/derived-writes.md`).
 pub const FORMAT_DERIVED: u8 = 9;
 /// `kind` of [`Command::DerivedWrite`] (026 FR-065 to FR-070).
@@ -270,9 +285,36 @@ pub struct Resolution {
     pub commit: Option<IntentOp>,
 }
 
+/// What a [`Command::Rows`] does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowsKind {
+    /// Locks.
+    Lock,
+    /// Takes locks and values away.
+    Release,
+    /// Writes values.
+    Put,
+}
+
 /// A command of a range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    /// The intents of rows of SQL as the leader worked them out (033 FR-004, FR-009).
+    Rows {
+        /// What it does.
+        kind: RowsKind,
+        /// The change of each key.
+        changes: Vec<crate::rows::Change>,
+        /// Change of the range's live bytes (D-068).
+        live_delta: i64,
+    },
+    /// Moves the numbers of a sequence kept in the log (033 FR-014).
+    SequenceReserve {
+        /// Its key.
+        key: Vec<u8>,
+        /// Its state ([`crate::rows::sequence::encode`]).
+        state: Vec<u8>,
+    },
     /// Nothing; a new leader proposes it.
     Noop,
     /// Versions at the entry's mark, deletions and the idempotence record.
@@ -536,7 +578,15 @@ impl Command {
             }
             Command::Merge { .. } => KIND_MERGE,
             Command::PutIntents { .. } => KIND_PUT_INTENTS,
-            Command::EndTxn { .. } => KIND_END_TXN,
+            Command::EndTxn { record } => match &record.sql {
+                None => KIND_END_TXN,
+                Some(sql) if sql.prepared.is_some() => KIND_PREPARE_TXN,
+                Some(_) => KIND_END_ROWS,
+            },
+            Command::Rows { kind: RowsKind::Lock, .. } => KIND_LOCK_ROWS,
+            Command::Rows { kind: RowsKind::Release, .. } => KIND_RELEASE_LOCKS,
+            Command::Rows { kind: RowsKind::Put, .. } => KIND_PUT_ROWS,
+            Command::SequenceReserve { .. } => KIND_SEQUENCE_RESERVE,
             Command::ResolveIntents { docs: Some(d), .. } if sized(d) => KIND_RESOLVE_INTENTS_SIZED,
             Command::ResolveIntents { docs: Some(_), .. } => KIND_RESOLVE_INTENTS_COUNTED,
             Command::ResolveIntents { docs: None, .. } => KIND_RESOLVE_INTENTS,
@@ -566,6 +616,12 @@ impl Command {
                 FORMAT_ARCHIVE
             }
             KIND_DERIVED_WRITE | KIND_MERGE_DERIVED | KIND_EMBED_BACKFILL => FORMAT_DERIVED,
+            KIND_LOCK_ROWS
+            | KIND_RELEASE_LOCKS
+            | KIND_PUT_ROWS
+            | KIND_END_ROWS
+            | KIND_PREPARE_TXN
+            | KIND_SEQUENCE_RESERVE => FORMAT_ROWS,
             _ => 0,
         }
     }

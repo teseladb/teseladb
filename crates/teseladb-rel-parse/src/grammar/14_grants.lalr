@@ -1,0 +1,603 @@
+// GRANT, indexes.
+
+%type <Node> GrantStmt
+GrantStmt
+    : GRANT privileges ON privilege_target TO grantee_list opt_grant_grant_option opt_granted_by
+        {
+            let target = need($4)?;
+            Some(
+                GrantStmt {
+                    is_grant: true,
+                    privileges: $2,
+                    targtype: target.targtype,
+                    objtype: target.objtype,
+                    objects: target.objs,
+                    grantees: $6,
+                    grant_option: $7,
+                    grantor: $8,
+                    ..GrantStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> RevokeStmt
+RevokeStmt
+    : REVOKE privileges ON privilege_target FROM grantee_list opt_granted_by opt_drop_behavior
+        {
+            let target = need($4)?;
+            Some(
+                GrantStmt {
+                    privileges: $2,
+                    targtype: target.targtype,
+                    objtype: target.objtype,
+                    objects: target.objs,
+                    grantees: $6,
+                    grantor: $7,
+                    behavior: $8,
+                    ..GrantStmt::default()
+                }
+                .into(),
+            )
+        }
+    | REVOKE GRANT OPTION FOR privileges ON privilege_target FROM grantee_list opt_granted_by opt_drop_behavior
+        {
+            let target = need($7)?;
+            Some(
+                GrantStmt {
+                    grant_option: true,
+                    privileges: $5,
+                    targtype: target.targtype,
+                    objtype: target.objtype,
+                    objects: target.objs,
+                    grantees: $9,
+                    grantor: $10,
+                    behavior: $11,
+                    ..GrantStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <List> privileges
+privileges
+    : privilege_list { $1 }
+    | ALL { Vec::new() }
+    | ALL PRIVILEGES { Vec::new() }
+    | ALL '(' columnList ')' { vec![AccessPriv { cols: $3, ..AccessPriv::default() }.into()] }
+    | ALL PRIVILEGES '(' columnList ')' { vec![AccessPriv { cols: $4, ..AccessPriv::default() }.into()] }
+    ;
+
+%type <List> privilege_list
+privilege_list
+    : privilege { vec![elem($1)] }
+    | privilege_list ',' privilege { append($1, elem($3)) }
+    ;
+
+%type <AccessPriv> privilege
+privilege
+    : SELECT opt_column_list { Some(Box::new(AccessPriv { priv_name: Some($1.to_owned()), cols: $2 })) }
+    | REFERENCES opt_column_list { Some(Box::new(AccessPriv { priv_name: Some($1.to_owned()), cols: $2 })) }
+    | CREATE opt_column_list { Some(Box::new(AccessPriv { priv_name: Some($1.to_owned()), cols: $2 })) }
+    | ALTER SYSTEM_P
+        {
+            Some(Box::new(AccessPriv {
+                priv_name: Some("alter system".to_owned()),
+                ..AccessPriv::default()
+            }))
+        }
+    | ColId opt_column_list { Some(Box::new(AccessPriv { priv_name: $1, cols: $2 })) }
+    ;
+
+%type <List> parameter_name_list
+parameter_name_list
+    : parameter_name { vec![string($1)] }
+    | parameter_name_list ',' parameter_name { append($1, string($3)) }
+    ;
+
+%type <Str> parameter_name
+parameter_name
+    : ColId { $1 }
+    | parameter_name '.' ColId { Some(format!("{}.{}", text(&$1), text(&$3))) }
+    ;
+
+%type <PrivTarget> privilege_target
+privilege_target
+    : qualified_name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetObject,
+                objtype: ObjectType::ObjectTable,
+                objs: $1,
+            }))
+        }
+    | TABLE qualified_name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetObject,
+                objtype: ObjectType::ObjectTable,
+                objs: $2,
+            }))
+        }
+    | SEQUENCE qualified_name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetObject,
+                objtype: ObjectType::ObjectSequence,
+                objs: $2,
+            }))
+        }
+    | FOREIGN DATA_P WRAPPER name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetObject,
+                objtype: ObjectType::ObjectFdw,
+                objs: $4,
+            }))
+        }
+    | FOREIGN SERVER name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetObject,
+                objtype: ObjectType::ObjectForeignServer,
+                objs: $3,
+            }))
+        }
+    | FUNCTION function_with_argtypes_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetObject,
+                objtype: ObjectType::ObjectFunction,
+                objs: $2,
+            }))
+        }
+    | PROCEDURE function_with_argtypes_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetObject,
+                objtype: ObjectType::ObjectProcedure,
+                objs: $2,
+            }))
+        }
+    | ROUTINE function_with_argtypes_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetObject,
+                objtype: ObjectType::ObjectRoutine,
+                objs: $2,
+            }))
+        }
+    | DATABASE name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetObject,
+                objtype: ObjectType::ObjectDatabase,
+                objs: $2,
+            }))
+        }
+    | DOMAIN_P any_name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetObject,
+                objtype: ObjectType::ObjectDomain,
+                objs: $2,
+            }))
+        }
+    | LANGUAGE name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetObject,
+                objtype: ObjectType::ObjectLanguage,
+                objs: $2,
+            }))
+        }
+    | LARGE_P OBJECT_P NumericOnly_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetObject,
+                objtype: ObjectType::ObjectLargeobject,
+                objs: $3,
+            }))
+        }
+    | PARAMETER parameter_name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetObject,
+                objtype: ObjectType::ObjectParameterAcl,
+                objs: $2,
+            }))
+        }
+    | SCHEMA name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetObject,
+                objtype: ObjectType::ObjectSchema,
+                objs: $2,
+            }))
+        }
+    | TABLESPACE name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetObject,
+                objtype: ObjectType::ObjectTablespace,
+                objs: $2,
+            }))
+        }
+    | TYPE_P any_name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetObject,
+                objtype: ObjectType::ObjectType,
+                objs: $2,
+            }))
+        }
+    | ALL TABLES IN_P SCHEMA name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetAllInSchema,
+                objtype: ObjectType::ObjectTable,
+                objs: $5,
+            }))
+        }
+    | ALL SEQUENCES IN_P SCHEMA name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetAllInSchema,
+                objtype: ObjectType::ObjectSequence,
+                objs: $5,
+            }))
+        }
+    | ALL FUNCTIONS IN_P SCHEMA name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetAllInSchema,
+                objtype: ObjectType::ObjectFunction,
+                objs: $5,
+            }))
+        }
+    | ALL PROCEDURES IN_P SCHEMA name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetAllInSchema,
+                objtype: ObjectType::ObjectProcedure,
+                objs: $5,
+            }))
+        }
+    | ALL ROUTINES IN_P SCHEMA name_list
+        {
+            Some(Box::new(PrivTarget {
+                targtype: GrantTargetType::AclTargetAllInSchema,
+                objtype: ObjectType::ObjectRoutine,
+                objs: $5,
+            }))
+        }
+    ;
+
+%type <List> grantee_list
+grantee_list
+    : grantee { vec![elem($1)] }
+    | grantee_list ',' grantee { append($1, elem($3)) }
+    ;
+
+%type <RoleSpec> grantee
+grantee
+    : RoleSpec { $1 }
+    | GROUP_P RoleSpec { $2 }
+    ;
+
+%type <Bool> opt_grant_grant_option
+opt_grant_grant_option
+    : WITH GRANT OPTION { true }
+    | %empty { false }
+    ;
+
+%type <Node> GrantRoleStmt
+GrantRoleStmt
+    : GRANT privilege_list TO role_list opt_granted_by
+        {
+            Some(
+                GrantRoleStmt {
+                    is_grant: true,
+                    granted_roles: $2,
+                    grantee_roles: $4,
+                    grantor: $5,
+                    ..GrantRoleStmt::default()
+                }
+                .into(),
+            )
+        }
+    | GRANT privilege_list TO role_list WITH grant_role_opt_list opt_granted_by
+        {
+            Some(
+                GrantRoleStmt {
+                    is_grant: true,
+                    granted_roles: $2,
+                    grantee_roles: $4,
+                    opt: $6,
+                    grantor: $7,
+                    ..GrantRoleStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> RevokeRoleStmt
+RevokeRoleStmt
+    : REVOKE privilege_list FROM role_list opt_granted_by opt_drop_behavior
+        {
+            Some(
+                GrantRoleStmt {
+                    granted_roles: $2,
+                    grantee_roles: $4,
+                    grantor: $5,
+                    behavior: $6,
+                    ..GrantRoleStmt::default()
+                }
+                .into(),
+            )
+        }
+    | REVOKE ColId OPTION FOR privilege_list FROM role_list opt_granted_by opt_drop_behavior
+        {
+            let mut n = GrantRoleStmt::default();
+            let opt = def_elem($2, Some(Node::Boolean(false)), @2);
+            n.is_grant = false;
+            n.opt = vec![opt.into()];
+            n.granted_roles = $5;
+            n.grantee_roles = $7;
+            n.grantor = $8;
+            n.behavior = $9;
+            Some(n.into())
+        }
+    ;
+
+%type <List> grant_role_opt_list
+grant_role_opt_list
+    : grant_role_opt_list ',' grant_role_opt { append($1, elem($3)) }
+    | grant_role_opt { vec![elem($1)] }
+    ;
+
+%type <DefElem> grant_role_opt
+grant_role_opt
+    : ColLabel grant_role_opt_value { Some(Box::new(def_elem($1, $2, @1))) }
+    ;
+
+%type <Node> grant_role_opt_value
+grant_role_opt_value
+    : OPTION { Some(Node::Boolean(true)) }
+    | TRUE_P { Some(Node::Boolean(true)) }
+    | FALSE_P { Some(Node::Boolean(false)) }
+    ;
+
+%type <RoleSpec> opt_granted_by
+opt_granted_by
+    : GRANTED BY RoleSpec { $3 }
+    | %empty { None }
+    ;
+
+%type <Node> AlterDefaultPrivilegesStmt
+AlterDefaultPrivilegesStmt
+    : ALTER DEFAULT PRIVILEGES DefACLOptionList DefACLAction
+        { Some(AlterDefaultPrivilegesStmt { options: $4, action: cast_opt($5)? }.into()) }
+    ;
+
+%type <List> DefACLOptionList
+DefACLOptionList
+    : DefACLOptionList DefACLOption { append($1, elem($2)) }
+    | %empty { Vec::new() }
+    ;
+
+%type <DefElem> DefACLOption
+DefACLOption
+    : IN_P SCHEMA name_list { Some(Box::new(def_elem("schemas", list_node($3), @1))) }
+    | FOR ROLE role_list { Some(Box::new(def_elem("roles", list_node($3), @1))) }
+    | FOR USER role_list { Some(Box::new(def_elem("roles", list_node($3), @1))) }
+    ;
+
+%type <Node> DefACLAction
+DefACLAction
+    : GRANT privileges ON defacl_privilege_target TO grantee_list opt_grant_grant_option
+        {
+            Some(
+                GrantStmt {
+                    is_grant: true,
+                    privileges: $2,
+                    targtype: GrantTargetType::AclTargetDefaults,
+                    objtype: enum_of($4)?,
+                    grantees: $6,
+                    grant_option: $7,
+                    ..GrantStmt::default()
+                }
+                .into(),
+            )
+        }
+    | REVOKE privileges ON defacl_privilege_target FROM grantee_list opt_drop_behavior
+        {
+            Some(
+                GrantStmt {
+                    privileges: $2,
+                    targtype: GrantTargetType::AclTargetDefaults,
+                    objtype: enum_of($4)?,
+                    grantees: $6,
+                    behavior: $7,
+                    ..GrantStmt::default()
+                }
+                .into(),
+            )
+        }
+    | REVOKE GRANT OPTION FOR privileges ON defacl_privilege_target FROM grantee_list opt_drop_behavior
+        {
+            Some(
+                GrantStmt {
+                    grant_option: true,
+                    privileges: $5,
+                    targtype: GrantTargetType::AclTargetDefaults,
+                    objtype: enum_of($7)?,
+                    grantees: $9,
+                    behavior: $10,
+                    ..GrantStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Int> defacl_privilege_target
+defacl_privilege_target
+    : TABLES { ObjectType::ObjectTable as i32 }
+    | FUNCTIONS { ObjectType::ObjectFunction as i32 }
+    | ROUTINES { ObjectType::ObjectFunction as i32 }
+    | SEQUENCES { ObjectType::ObjectSequence as i32 }
+    | TYPES_P { ObjectType::ObjectType as i32 }
+    | SCHEMAS { ObjectType::ObjectSchema as i32 }
+    | LARGE_P OBJECTS_P { ObjectType::ObjectLargeobject as i32 }
+    ;
+
+%type <Node> IndexStmt
+IndexStmt
+    : CREATE opt_unique INDEX opt_concurrently opt_single_name ON relation_expr access_method_clause '('
+        index_params ')' opt_include opt_unique_null_treatment opt_reloptions OptTableSpace where_clause
+        {
+            Some(
+                IndexStmt {
+                    unique: $2,
+                    concurrent: $4,
+                    idxname: $5,
+                    relation: $7,
+                    access_method: $8,
+                    index_params: $10,
+                    index_including_params: $12,
+                    nulls_not_distinct: !$13,
+                    options: $14,
+                    table_space: $15,
+                    where_clause: $16,
+                    ..IndexStmt::default()
+                }
+                .into(),
+            )
+        }
+    | CREATE opt_unique INDEX opt_concurrently IF_P NOT EXISTS name ON relation_expr access_method_clause '('
+        index_params ')' opt_include opt_unique_null_treatment opt_reloptions OptTableSpace where_clause
+        {
+            Some(
+                IndexStmt {
+                    unique: $2,
+                    concurrent: $4,
+                    idxname: $8,
+                    relation: $10,
+                    access_method: $11,
+                    index_params: $13,
+                    index_including_params: $15,
+                    nulls_not_distinct: !$16,
+                    options: $17,
+                    table_space: $18,
+                    where_clause: $19,
+                    if_not_exists: true,
+                    ..IndexStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Bool> opt_unique
+opt_unique
+    : UNIQUE { true }
+    | %empty { false }
+    ;
+
+%type <Str> access_method_clause
+access_method_clause
+    : USING name { $2 }
+    | %empty { Some(DEFAULT_INDEX_TYPE.to_owned()) }
+    ;
+
+%type <List> index_params
+index_params
+    : index_elem { vec![elem($1)] }
+    | index_params ',' index_elem { append($1, elem($3)) }
+    ;
+
+%type <IndexElem> index_elem_options
+index_elem_options
+    : opt_collate opt_qualified_name opt_asc_desc opt_nulls_order
+        {
+            Some(Box::new(IndexElem {
+                collation: $1,
+                opclass: $2,
+                ordering: enum_of($3)?,
+                nulls_ordering: enum_of($4)?,
+                ..IndexElem::default()
+            }))
+        }
+    | opt_collate any_name reloptions opt_asc_desc opt_nulls_order
+        {
+            Some(Box::new(IndexElem {
+                collation: $1,
+                opclass: $2,
+                opclassopts: $3,
+                ordering: enum_of($4)?,
+                nulls_ordering: enum_of($5)?,
+                ..IndexElem::default()
+            }))
+        }
+    ;
+
+%type <IndexElem> index_elem
+index_elem
+    : ColId index_elem_options
+        {
+            let mut vv = need($2)?;
+            vv.name = $1;
+            vv.location = @1;
+            Some(vv)
+        }
+    | func_expr_windowless index_elem_options
+        {
+            let mut vv = need($2)?;
+            vv.expr = $1;
+            vv.location = @1;
+            Some(vv)
+        }
+    | '(' a_expr ')' index_elem_options
+        {
+            let mut vv = need($4)?;
+            vv.expr = $2;
+            vv.location = @1;
+            Some(vv)
+        }
+    ;
+
+%type <List> opt_include
+opt_include
+    : INCLUDE '(' index_including_params ')' { $3 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> index_including_params
+index_including_params
+    : index_elem { vec![elem($1)] }
+    | index_including_params ',' index_elem { append($1, elem($3)) }
+    ;
+
+%type <List> opt_collate
+opt_collate
+    : COLLATE any_name { $2 }
+    | %empty { Vec::new() }
+    ;
+
+%type <Int> opt_asc_desc
+opt_asc_desc
+    : ASC { SortByDir::SortbyAsc as i32 }
+    | DESC { SortByDir::SortbyDesc as i32 }
+    | %empty { SortByDir::SortbyDefault as i32 }
+    ;
+
+%type <Int> opt_nulls_order
+opt_nulls_order
+    : NULLS_LA FIRST_P { SortByNulls::SortbyNullsFirst as i32 }
+    | NULLS_LA LAST_P { SortByNulls::SortbyNullsLast as i32 }
+    | %empty { SortByNulls::SortbyNullsDefault as i32 }
+    ;

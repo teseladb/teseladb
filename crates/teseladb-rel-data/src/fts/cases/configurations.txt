@@ -1,0 +1,56 @@
+SELECT to_tsvector('ispell_tst', 'Booking the skies after rebookings for footballklubber from a foot');
+>'ball':7 'book':1,5 'booking':1,5 'foot':7,10 'football':7 'footballklubber':7 'klubber':7 'sky':3
+%%
+SELECT to_tsquery('ispell_tst', 'footballklubber');
+>'footballklubber' | 'foot' & 'ball' & 'klubber' | 'football' & 'klubber'
+%%
+SELECT to_tsquery('ispell_tst', 'footballyklubber:b & rebookings:A & sky');
+>'foot':B & 'ball':B & 'klubber':B & ( 'booking':A | 'book':A ) & 'sky'
+%%
+SELECT to_tsvector('hunspell_tst', 'Booking the skies after rebookings for footballklubber from a foot');
+>'ball':7 'book':1,5 'booking':1,5 'foot':7,10 'football':7 'footballklubber':7 'klubber':7 'sky':3
+%%
+SELECT to_tsquery('hunspell_tst', 'footballklubber');
+>'footballklubber' | 'foot' & 'ball' & 'klubber' | 'football' & 'klubber'
+%%
+SELECT to_tsquery('hunspell_tst', 'footballyklubber:b & rebookings:A & sky');
+>'foot':B & 'ball':B & 'klubber':B & ( 'booking':A | 'book':A ) & 'sky'
+%%
+SELECT to_tsquery('hunspell_tst', 'footballyklubber:b <-> sky');
+>( 'foot':B & 'ball':B & 'klubber':B ) <-> 'sky'
+%%
+SELECT phraseto_tsquery('hunspell_tst', 'footballyklubber sky');
+>( 'foot' & 'ball' & 'klubber' ) <-> 'sky'
+%%
+SELECT to_tsvector('hunspell_tst', 'Booking the skies after rebookings for footballklubber from a foot');
+>'ball':7 'book':1,5 'booking':1,5 'foot':7,10 'football':7 'footballklubber':7 'klubber':7 'sky':3
+%%
+SELECT to_tsquery('hunspell_tst', 'footballklubber');
+>'footballklubber' | 'foot' & 'ball' & 'klubber' | 'football' & 'klubber'
+%%
+SELECT to_tsquery('hunspell_tst', 'footballyklubber:b & rebookings:A & sky');
+>'foot':B & 'ball':B & 'klubber':B & ( 'booking':A | 'book':A ) & 'sky'
+%%
+SELECT to_tsvector('hunspell_tst', 'Booking the skies after rebookings for footballklubber from a foot');
+>'ball':7 'book':1,5 'booking':1,5 'foot':7,10 'football':7 'footballklubber':7 'klubber':7 'sky':3
+%%
+SELECT to_tsquery('hunspell_tst', 'footballklubber');
+>'footballklubber' | 'foot' & 'ball' & 'klubber' | 'football' & 'klubber'
+%%
+SELECT to_tsquery('hunspell_tst', 'footballyklubber:b & rebookings:A & sky');
+>'foot':B & 'ball':B & 'klubber':B & ( 'booking':A | 'book':A ) & 'sky'
+%%
+SELECT to_tsvector('synonym_tst', 'Most common mistake is to write Gogle instead of Google');
+>'common':2 'googl':7,10 'instead':8 'mistak':3 'write':6
+%%
+SELECT to_tsvector('synonym_tst', 'Indexes or indices - Which is right plural form of index?');
+>'form':8 'index':1,3,10 'plural':7 'right':6
+%%
+SELECT to_tsquery('synonym_tst', 'Index & indices');
+>'index' & 'index':*
+%%
+SELECT to_tsvector('thesaurus_tst', 'Supernovae star is very new star and usually called supernovae (abbreviation SN)');
+>'abbrevi':10 'call':8 'new':4 'sn':1,9,11 'star':5 'usual':7
+%%
+SELECT to_tsvector('thesaurus_tst', 'Booking tickets is looking like a booking a tickets');
+>'card':3,10 'invit':2,9 'like':6 'look':5 'order':1,8

@@ -8,7 +8,9 @@
 mod common;
 
 use common::*;
-use teseladb_range::host::MergeSource;
+use teseladb_range::changed::ChangedPage;
+use teseladb_range::host::{MergeSource, ReadSpec, RowsScan};
+use teseladb_range::push::TxnView;
 use teseladb_range::sm::RangeState;
 
 const AT: &[u8] = b"\x01m";
@@ -51,11 +53,8 @@ fn until(c: &mut Cluster, mut ok: impl FnMut(&Cluster) -> bool) {
     panic!("never happened");
 }
 
-/// Two neighbours `[START, AT)` and `[AT, END)` from a split, each with a leader, and the mark of
-/// statement 20, applied in the right one.
-fn neighbours() -> (Cluster, NodeId, NodeId, Hlc) {
-    let mut c = Cluster::standard();
-    let l = c.elect();
+/// Splits the range of leader `l` in `[START, AT)` and `[AT, END)`, and gives the leader of the right one.
+fn cut(c: &mut Cluster, l: NodeId) -> NodeId {
     assert!(c.nodes.get_mut(&l).unwrap().host.split(G, AT, RIGHT));
     c.follow();
     let at_index = c.nodes[&l].core.status(G).unwrap().applied;
@@ -67,10 +66,18 @@ fn neighbours() -> (Cluster, NodeId, NodeId, Hlc) {
         node.core.create_group(desc, sm).unwrap();
         node.host.add_born_range(RIGHT, AT.to_vec(), END.to_vec(), G, at_index);
     }
-    until(&mut c, |c| {
+    until(c, |c| {
         leader_of(c, RIGHT).is_some_and(|n| c.nodes[&n].core.status(RIGHT).unwrap().applied >= 2)
     });
-    let r = leader_of(&c, RIGHT).unwrap();
+    leader_of(c, RIGHT).unwrap()
+}
+
+/// Two neighbours `[START, AT)` and `[AT, END)` from a split, each with a leader, and the mark of
+/// statement 20, applied in the right one.
+fn neighbours() -> (Cluster, NodeId, NodeId, Hlc) {
+    let mut c = Cluster::standard();
+    let l = c.elect();
+    let r = cut(&mut c, l);
     let w = write_on(&mut c, r, RIGHT, b"\x01q", 1, 20);
     c.follow();
     let ts = mutated_ts(c.reply(r, w));
@@ -296,4 +303,106 @@ fn a_merge_is_given_up_while_its_absorption_reads_the_right_range() {
         let sm = node.core.state_machine(G).unwrap();
         assert_eq!((sm.end(), sm.absorbed()), (Some(AT), None));
     }
+}
+
+type Kept = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// Brings the kept values of an interval up to date with what changed since a mark, a key at a time, and gives the mark for
+/// the next time.
+fn refresh(
+    c: &mut Cluster,
+    (n, g): (NodeId, GroupId),
+    (start, end): (&[u8], &[u8]),
+    since: Hlc,
+    kept: &mut Kept,
+) -> Hlc {
+    let at = Hlc { physical: c.wall_of(n), logical: 0 };
+    let (mut from, mut upto) = (start.to_vec(), at);
+    loop {
+        let spec = ReadSpec {
+            g,
+            key: from.clone(),
+            scan: Some((end.to_vec(), 1)),
+            backward: false,
+            at: Some(at),
+            concern: ReadConcern::Majority,
+            view: TxnView::default(),
+            uncertain_to: None,
+        };
+        let (now, wall) = (c.now, c.wall_of(n));
+        let node = c.nodes.get_mut(&n).unwrap();
+        let how = RowsScan::Changed { since: since.into() };
+        let id = node.host.scan_rows(&mut node.core, (spec, how), now, wall);
+        until(c, |c| c.reply(n, id).is_some());
+        let page: ChangedPage = match c.reply(n, id) {
+            Some(Ok(Reply::Changed(Some(page)))) => page,
+            other => panic!("{other:?}"),
+        };
+        for row in page.rows {
+            match row.value {
+                Some(value) => kept.insert(row.key, value),
+                None => kept.remove(&row.key),
+            };
+        }
+        upto = upto.min(page.upto);
+        match page.next {
+            Some(next) => from = next,
+            None => return upto,
+        }
+    }
+}
+
+/// 032 `Kv::changes`: whoever kept a range goes on from its mark in the two that came of it, and then in the one that
+/// absorbed the other.
+#[test]
+fn what_changed_is_found_across_a_split_and_a_merge() {
+    let mut c = Cluster::standard();
+    let l = c.elect();
+    let write = |c: &mut Cluster, n, g, key: &[u8], v, stmt| {
+        let id = write_on(c, n, g, key, v, stmt);
+        c.follow();
+        mutated_ts(c.reply(n, id));
+        // A leader writes some time above its clock when it begins.
+        c.ticks_following(30);
+    };
+    write(&mut c, l, G, b"\x01b", 1, 1);
+    write(&mut c, l, G, b"\x01q", 2, 2);
+    let (mut kept, zero) = (Kept::new(), Hlc::default());
+    let first = refresh(&mut c, (l, G), (START, END), zero, &mut kept);
+    assert_eq!(kept.len(), 2);
+    let r = cut(&mut c, l);
+    write(&mut c, l, G, b"\x01c", 3, 3);
+    write(&mut c, r, RIGHT, b"\x01q", 4, 4);
+    let mut news = Kept::new();
+    let left = refresh(&mut c, (l, G), (START, AT), first, &mut news);
+    let right = refresh(&mut c, (r, RIGHT), (AT, END), first, &mut news);
+    // Only what changed since came.
+    assert_eq!(news.keys().map(Vec::as_slice).collect::<Vec<_>>(), [b"\x01c", b"\x01q"]);
+    kept.extend(news);
+    write(&mut c, r, RIGHT, b"\x01r", 5, 5);
+    freeze(&mut c, r);
+    let sm = c.nodes[&l].core.state_machine(RIGHT).unwrap();
+    let source = MergeSource {
+        right: RIGHT,
+        merge: MERGE,
+        end: sm.bounds().1.to_vec(),
+        gc: sm.gc_threshold(),
+        mark: sm.last_mark(),
+        live: sm.live_bytes(),
+        fences: vec![],
+        archive: teseladb_range::archive::Archive::default(),
+        embed: teseladb_range::command::AbsorbedEmbed::default(),
+    };
+    assert!(c.nodes.get_mut(&l).unwrap().host.absorb(G, source));
+    until(&mut c, |c| {
+        c.nodes
+            .values()
+            .all(|n| n.core.state_machine(G).unwrap().absorbed() == Some((RIGHT, MERGE)))
+    });
+    write(&mut c, l, G, b"\x01s", 6, 6);
+    refresh(&mut c, (l, G), (START, END), left.min(right), &mut kept);
+    let mut whole = Kept::new();
+    refresh(&mut c, (l, G), (START, END), zero, &mut whole);
+    assert_eq!(whole.len(), 5);
+    assert_eq!(kept, whole);
 }

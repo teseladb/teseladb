@@ -2,7 +2,9 @@
 //! (incompatible order, G0, G1a, G1b, G1c, G-SI, and the real-time ones) and histories snapshot
 //! isolation allows.
 
-use teseladb_sim::checkers::snapshot_isolation::{MicroOp, Outcome, RealTime, Txn, check};
+use teseladb_sim::checkers::snapshot_isolation::{
+    Level, MicroOp, Outcome, RealTime, Txn, check, check_levels,
+};
 
 fn append(key: &str, value: i64) -> MicroOp {
     MicroOp::Append { key: key.to_owned(), value }
@@ -197,4 +199,57 @@ fn values_nobody_appended_and_transactions_of_unknown_end_add_no_edges() {
         timed(6, vec![read("z", &[1])], 20, 30),
     ];
     assert_eq!(anomaly(&history), "none");
+}
+
+fn found_with(levels: &[Level], history: &[Txn], kind: &str) {
+    let result = check_levels(history, |t| levels[t.id as usize - 1]);
+    let a = result.map_or_else(|v| format!("{v:?}"), |()| "none".to_owned());
+    assert!(a.contains(kind), "{levels:?}: expected {kind}, got {a}");
+}
+
+#[test]
+fn each_level_forbids_its_own_anomalies() {
+    use Level::{Serial, Snapshot, Statement};
+    let skew = [
+        txn(1, vec![read("x", &[]), read("y", &[]), append("x", 1)]),
+        txn(2, vec![read("x", &[]), read("y", &[]), append("y", 1)]),
+        txn(3, vec![read("x", &[1]), read("y", &[1])]),
+    ];
+    found_with(&[Serial, Serial, Serial], &skew, "G2");
+    found_with(&[Snapshot, Serial, Serial], &skew, "none");
+    found_with(&[Serial, Statement, Serial], &skew, "none");
+    // What one of another level wrote in between hides nothing: the first misses what the third did.
+    let hidden = [
+        txn(1, vec![read("x", &[]), read("y", &[]), append("y", 1)]),
+        txn(2, vec![append("x", 1)]),
+        txn(3, vec![read("x", &[1]), read("y", &[]), append("x", 2)]),
+        txn(4, vec![read("x", &[1, 2]), read("y", &[1])]),
+    ];
+    found_with(&[Serial, Statement, Serial, Serial], &hidden, "G2");
+    // The first one sees the second half of what the other did.
+    let torn = [
+        txn(1, vec![read("x", &[]), read("y", &[1])]),
+        txn(2, vec![append("x", 1), append("y", 1)]),
+        txn(3, vec![read("x", &[1])]),
+    ];
+    found_with(&[Snapshot, Statement, Statement], &torn, "G-SI");
+    found_with(&[Statement, Serial, Serial], &torn, "none");
+    let dirty = [
+        Txn { outcome: Outcome::Aborted, ..txn(1, vec![append("x", 1)]) },
+        txn(2, vec![read("x", &[1])]),
+    ];
+    found_with(&[Statement, Statement], &dirty, "G1a");
+}
+
+#[test]
+fn an_append_acknowledged_before_is_not_missed() {
+    const MS: u64 = 1_000_000;
+    let history = |began: u64| {
+        [timed(1, vec![append("x", 1)], 0, MS), timed(2, vec![read("x", &[])], began, began + MS)]
+    };
+    let (soon, late) = (history(100 * MS), history(300 * MS));
+    found_with(&[Level::Statement, Level::Statement], &late, "lost append");
+    found_with(&[Level::Statement, Level::Statement], &soon, "none");
+    let missed = check_levels(&soon, |_| Level::Snapshot);
+    assert!(missed.is_err(), "{missed:?}");
 }

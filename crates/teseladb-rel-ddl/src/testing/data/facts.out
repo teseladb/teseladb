@@ -1,0 +1,188 @@
+> create table ft (a int primary key, b text, c point, d int[], e int4range, r text);
+> create index i_bt on ft (a desc, b nulls first) include (d);
+> create index i_hash on ft using hash (a);
+> create index i_gist on ft using gist (c, e) include (a);
+> create index i_gin on ft using gin (d);
+> create index i_spg on ft using spgist (e) include (a);
+> create index i_spp on ft using spgist (c);
+> create index i_brin on ft using brin (a);
+> select p, pg_index_has_property('i_bt'::regclass, p) bt, pg_index_has_property('i_hash'::regclass, p) hash, pg_index_has_property('i_gist'::regclass, p) gist, pg_index_has_property('i_gin'::regclass, p) gin, pg_index_has_property('i_spg'::regclass, p) spg, pg_index_has_property('i_brin'::regclass, p) brin from unnest(array['clusterable','INDEX_scan','bitmap_scan','backward_scan','bogus','asc','can_order']) p;
+clusterable|t|f|t|f|f|f
+INDEX_scan|t|t|t|f|t|f
+bitmap_scan|t|t|t|t|t|t
+backward_scan|t|t|f|f|f|f
+bogus||||||
+asc||||||
+can_order||||||
+> select p, pg_index_column_has_property('i_bt'::regclass, 1, p) bt1, pg_index_column_has_property('i_bt'::regclass, 2, p) bt2, pg_index_column_has_property('i_bt'::regclass, 3, p) bt3, pg_index_column_has_property('i_hash'::regclass, 1, p) hash, pg_index_column_has_property('i_gist'::regclass, 1, p) gist1, pg_index_column_has_property('i_gist'::regclass, 2, p) gist2, pg_index_column_has_property('i_gist'::regclass, 3, p) gist3 from unnest(array['asc','desc','nulls_first','nulls_last','orderable','distance_orderable','returnable','search_array','search_nulls','bogus','clusterable']) p;
+asc|f|t||f|f|f|
+desc|t|f||f|f|f|
+nulls_first|t|t||f|f|f|
+nulls_last|f|f||f|f|f|
+orderable|t|t|f|f|f|f|f
+distance_orderable|f|f|f|f|t|f|
+returnable|t|t|t|f|t|t|
+search_array|t|t||f|f|f|
+search_nulls|t|t||f|t|t|
+bogus|||||||
+clusterable|||||||
+> select p, pg_index_column_has_property('i_gin'::regclass, 1, p) gin, pg_index_column_has_property('i_spg'::regclass, 2, p) spg2, pg_index_column_has_property('i_brin'::regclass, 1, p) brin from unnest(array['asc','desc','nulls_first','nulls_last','orderable','distance_orderable','returnable','search_array','search_nulls']) p;
+asc|f||f
+desc|f||f
+nulls_first|f||f
+nulls_last|f||f
+orderable|f|f|f
+distance_orderable|f||f
+returnable|f|t|f
+search_array|f||f
+search_nulls|f||t
+> select p, pg_index_column_has_property('i_spg'::regclass, 1, p) spg, pg_index_column_has_property('i_spp'::regclass, 1, p) spp from unnest(array['asc','desc','nulls_first','nulls_last','orderable','distance_orderable','search_array','search_nulls']) p;
+asc|f|f
+desc|f|f
+nulls_first|f|f
+nulls_last|f|f
+orderable|f|f
+distance_orderable|f|t
+search_array|f|f
+search_nulls|t|t
+> select pg_index_column_has_property('i_bt'::regclass, 0, 'asc') is null, pg_index_column_has_property('i_bt'::regclass, 4, 'asc') is null, pg_index_column_has_property('ft'::regclass, 1, 'asc') is null, pg_index_has_property('ft'::regclass, 'clusterable') is null, pg_index_has_property(1, 'clusterable') is null, pg_indexam_has_property(2, 'can_order') is null;
+t|t|t|t|t|t
+> select amname, p, pg_indexam_has_property(a.oid, p) from pg_am a, unnest(array['can_order','can_unique','can_multi_col','can_exclude','can_include','bogus','asc']) p where amname in ('btree','hash','gist','gin','spgist','brin','heap') order by amname collate "C", p collate "C";
+brin|asc|
+brin|bogus|
+brin|can_exclude|f
+brin|can_include|f
+brin|can_multi_col|t
+brin|can_order|f
+brin|can_unique|f
+btree|asc|
+btree|bogus|
+btree|can_exclude|t
+btree|can_include|t
+btree|can_multi_col|t
+btree|can_order|t
+btree|can_unique|t
+gin|asc|
+gin|bogus|
+gin|can_exclude|f
+gin|can_include|f
+gin|can_multi_col|t
+gin|can_order|f
+gin|can_unique|f
+gist|asc|
+gist|bogus|
+gist|can_exclude|t
+gist|can_include|t
+gist|can_multi_col|t
+gist|can_order|f
+gist|can_unique|f
+hash|asc|
+hash|bogus|
+hash|can_exclude|t
+hash|can_include|f
+hash|can_multi_col|f
+hash|can_order|f
+hash|can_unique|f
+heap|asc|
+heap|bogus|
+heap|can_exclude|
+heap|can_include|
+heap|can_multi_col|
+heap|can_order|
+heap|can_unique|
+spgist|asc|
+spgist|bogus|
+spgist|can_exclude|t
+spgist|can_include|t
+spgist|can_multi_col|f
+spgist|can_order|f
+spgist|can_unique|f
+> select amname, n, pg_indexam_progress_phasename(a.oid, n) from pg_am a, generate_series(0, 6) n where amname in ('btree', 'hash') order by amname collate "C", n;
+btree|0|
+btree|1|initializing
+btree|2|scanning table
+btree|3|sorting live tuples
+btree|4|sorting dead tuples
+btree|5|loading tuples in tree
+btree|6|
+hash|0|
+hash|1|
+hash|2|
+hash|3|
+hash|4|
+hash|5|
+hash|6|
+> create domain d1 as int;
+> create domain d2 as d1;
+> select pg_basetype('d2'::regtype), pg_basetype('d1'::regtype), pg_basetype('int4'::regtype), pg_basetype(1) is null;
+integer|integer|integer|t
+> create view v1 as select a, b, a + 1 as n from ft;
+> create view v2 as select distinct a from ft;
+> create view v3 as select n, b from v1;
+> select relname, pg_relation_is_updatable(oid, false), pg_relation_is_updatable(oid, true) from pg_class where relname in ('ft', 'v1', 'v2', 'v3', 'i_bt') and relnamespace = 'lane'::regnamespace order by 1;
+ft|28|28
+i_bt|0|0
+v1|28|28
+v2|0|0
+v3|28|28
+> select pg_column_is_updatable('v1'::regclass, '1'::int2, false), pg_column_is_updatable('v1'::regclass, '3'::int2, false), pg_column_is_updatable('v2'::regclass, '1'::int2, false), pg_column_is_updatable('v3'::regclass, '1'::int2, false), pg_column_is_updatable('v3'::regclass, '2'::int2, false), pg_column_is_updatable('ft'::regclass, '0'::int2, false), pg_column_is_updatable('ft'::regclass, '-1'::int2, true), pg_column_is_updatable('ft'::regclass, '2'::int2, true);
+t|f|f|f|t|f|f|t
+> select pg_relation_is_updatable(1, true);
+0
+> select pg_get_replica_identity_index('ft'::regclass)::regclass;
+ft_pkey
+> alter table ft replica identity full;
+> select pg_get_replica_identity_index('ft'::regclass) is null;
+t
+> select pg_get_replica_identity_index(1);
+ERROR:  could not open relation with OID 1
+> select * from pg_options_to_table(array['a=1', 'b', 'c=x=y', 'd=']);
+a|1
+b|
+c|x=y
+d|
+> select * from pg_options_to_table(null);
+> select count(*), count(distinct fktable), sum(cardinality(fkcols)), count(*) filter (where is_array), count(*) filter (where is_opt) from pg_get_catalog_foreign_keys();
+226|61|234|19|85
+> select fktable, fkcols, pktable, pkcols, is_array, is_opt from pg_get_catalog_foreign_keys() where fktable = 'pg_index'::regclass or fktable = 'pg_constraint'::regclass;
+pg_constraint|{connamespace}|pg_namespace|{oid}|f|f
+pg_constraint|{conrelid}|pg_class|{oid}|f|t
+pg_constraint|{contypid}|pg_type|{oid}|f|t
+pg_constraint|{conindid}|pg_class|{oid}|f|t
+pg_constraint|{conparentid}|pg_constraint|{oid}|f|t
+pg_constraint|{confrelid}|pg_class|{oid}|f|t
+pg_constraint|{conpfeqop}|pg_operator|{oid}|t|f
+pg_constraint|{conppeqop}|pg_operator|{oid}|t|f
+pg_constraint|{conffeqop}|pg_operator|{oid}|t|f
+pg_constraint|{conexclop}|pg_operator|{oid}|t|f
+pg_constraint|{conrelid,conkey}|pg_attribute|{attrelid,attnum}|t|t
+pg_constraint|{confrelid,confkey}|pg_attribute|{attrelid,attnum}|t|f
+pg_index|{indexrelid}|pg_class|{oid}|f|f
+pg_index|{indrelid}|pg_class|{oid}|f|f
+pg_index|{indcollation}|pg_collation|{oid}|t|t
+pg_index|{indclass}|pg_opclass|{oid}|t|f
+pg_index|{indrelid,indkey}|pg_attribute|{attrelid,attnum}|t|t
+> select pg_nextoid('pg_type'::regclass, 'oid', 'pg_type_oid_index'::regclass) > 0;
+t
+> select pg_nextoid('ft'::regclass, 'a', 'ft_pkey'::regclass);
+ERROR:  pg_nextoid() can only be used on system catalogs
+> select pg_nextoid('pg_type'::regclass, 'oid', 'pg_class_oid_index'::regclass);
+ERROR:  index "pg_class_oid_index" does not belong to table "pg_type"
+> select pg_nextoid('pg_type'::regclass, 'nope', 'pg_type_oid_index'::regclass);
+ERROR:  column "nope" of relation "pg_type" does not exist
+> select pg_nextoid('pg_type'::regclass, 'typname', 'pg_type_oid_index'::regclass);
+ERROR:  column "typname" is not of type oid
+> select pg_nextoid('pg_type'::regclass, 'typnamespace', 'pg_type_oid_index'::regclass);
+ERROR:  index "pg_type_oid_index" is not the index for column "typnamespace"
+> select binary_upgrade_set_next_pg_type_oid(1);
+ERROR:  function can only be called when server is in binary upgrade mode
+> select binary_upgrade_set_record_init_privs(true);
+ERROR:  function can only be called when server is in binary upgrade mode
+> select binary_upgrade_set_missing_value('ft'::regclass, 'a', '1');
+ERROR:  function can only be called when server is in binary upgrade mode
+> \role f_r
+> \as f_r
+> select pg_nextoid('pg_type'::regclass, 'oid', 'pg_type_oid_index'::regclass);
+ERROR:  must be superuser to call pg_nextoid()
+> select pg_stop_making_pinned_objects();
+ERROR:  must be superuser to call pg_stop_making_pinned_objects()

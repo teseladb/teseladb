@@ -1,0 +1,1689 @@
+SELECT JSON_EXISTS(NULL::jsonb, '$');
+%=
+<null>
+%%
+SELECT JSON_EXISTS(jsonb '[]', '$');
+%=
+t
+%%
+SELECT JSON_EXISTS(JSON_OBJECT(RETURNING jsonb), '$');
+%=
+t
+%%
+SELECT JSON_EXISTS(jsonb '1', '$');
+%=
+t
+%%
+SELECT JSON_EXISTS(jsonb 'null', '$');
+%=
+t
+%%
+SELECT JSON_EXISTS(jsonb '[]', '$');
+%=
+t
+%%
+SELECT JSON_EXISTS(jsonb '1', '$.a');
+%=
+f
+%%
+SELECT JSON_EXISTS(jsonb '1', 'strict $.a');
+%=
+f
+%%
+SELECT JSON_EXISTS(jsonb '1', 'strict $.a' ERROR ON ERROR);
+%=
+!2203A jsonpath member accessor can only be applied to an object
+%%
+SELECT JSON_EXISTS(jsonb 'null', '$.a');
+%=
+f
+%%
+SELECT JSON_EXISTS(jsonb '[]', '$.a');
+%=
+f
+%%
+SELECT JSON_EXISTS(jsonb '[1, "aaa", {"a": 1}]', 'strict $.a');
+%=
+f
+%%
+SELECT JSON_EXISTS(jsonb '[1, "aaa", {"a": 1}]', 'lax $.a');
+%=
+t
+%%
+SELECT JSON_EXISTS(jsonb '{}', '$.a');
+%=
+f
+%%
+SELECT JSON_EXISTS(jsonb '{"b": 1, "a": 2}', '$.a');
+%=
+t
+%%
+SELECT JSON_EXISTS(jsonb '1', '$.a.b');
+%=
+f
+%%
+SELECT JSON_EXISTS(jsonb '{"a": {"b": 1}}', '$.a.b');
+%=
+t
+%%
+SELECT JSON_EXISTS(jsonb '{"a": 1, "b": 2}', '$.a.b');
+%=
+f
+%%
+SELECT JSON_EXISTS(jsonb '{"a": 1, "b": 2}', '$.* ? (@ > $x)' PASSING 1 AS x);
+%=
+t
+%%
+SELECT JSON_EXISTS(jsonb '{"a": 1, "b": 2}', '$.* ? (@ > $x)' PASSING '1' AS x);
+%=
+f
+%%
+SELECT JSON_EXISTS(jsonb '{"a": 1, "b": 2}', '$.* ? (@ > $x && @ < $y)' PASSING 0 AS x, 2 AS y);
+%=
+t
+%%
+SELECT JSON_EXISTS(jsonb '{"a": 1, "b": 2}', '$.* ? (@ > $x && @ < $y)' PASSING 0 AS x, 1 AS y);
+%=
+f
+%%
+SELECT JSON_EXISTS(jsonb '1', '$ > 2');
+%=
+t
+%%
+SELECT JSON_EXISTS(jsonb '1', '$.a > 2' ERROR ON ERROR);
+%=
+t
+%%
+SELECT JSON_VALUE(NULL::jsonb, '$');
+%=
+<null>
+%%
+SELECT JSON_VALUE(jsonb 'null', '$');
+%=
+<null>
+%%
+SELECT JSON_VALUE(jsonb 'null', '$' RETURNING int);
+%=
+<null>
+%%
+SELECT JSON_VALUE(jsonb 'true', '$');
+%=
+t
+%%
+SELECT JSON_VALUE(jsonb 'true', '$' RETURNING bool);
+%=
+t
+%%
+SELECT JSON_VALUE(jsonb '123', '$');
+%=
+123
+%%
+SELECT JSON_VALUE(jsonb '123', '$' RETURNING int) + 234;
+%=
+357
+%%
+SELECT JSON_VALUE(jsonb '123', '$' RETURNING text);
+%=
+123
+%%
+SELECT JSON_VALUE(jsonb '123', '$' RETURNING bytea ERROR ON ERROR);
+%=
+\x313233
+%%
+SELECT JSON_VALUE(jsonb '1.23', '$');
+%=
+1.23
+%%
+SELECT JSON_VALUE(jsonb '1.23', '$' RETURNING int);
+%=
+<null>
+%%
+SELECT JSON_VALUE(jsonb '"1.23"', '$' RETURNING numeric);
+%=
+1.23
+%%
+SELECT JSON_VALUE(jsonb '"1.23"', '$' RETURNING int ERROR ON ERROR);
+%=
+!22P02 invalid input syntax for type integer: "1.23"
+%%
+SELECT JSON_VALUE(jsonb '"aaa"', '$');
+%=
+aaa
+%%
+SELECT JSON_VALUE(jsonb '"aaa"', '$' RETURNING text);
+%=
+aaa
+%%
+SELECT JSON_VALUE(jsonb '"aaa"', '$' RETURNING char(5));
+%=
+aaa  
+%%
+SELECT JSON_VALUE(jsonb '"aaa"', '$' RETURNING char(2) ERROR ON ERROR);
+%=
+!22001 value too long for type character(2)
+%%
+SELECT JSON_VALUE(jsonb '"aaa"', '$' RETURNING char(2));
+%=
+<null>
+%%
+SELECT JSON_VALUE(jsonb '"aaa"', '$' RETURNING char(3) ERROR ON ERROR);
+%=
+aaa
+%%
+SELECT JSON_VALUE(jsonb '"aaa"', '$' RETURNING json);
+%=
+"aaa"
+%%
+SELECT JSON_VALUE(jsonb '"aaa"', '$' RETURNING jsonb);
+%=
+"aaa"
+%%
+SELECT JSON_VALUE(jsonb '"aaa"', '$' RETURNING json ERROR ON ERROR);
+%=
+"aaa"
+%%
+SELECT JSON_VALUE(jsonb '"aaa"', '$' RETURNING jsonb ERROR ON ERROR);
+%=
+"aaa"
+%%
+SELECT JSON_VALUE(jsonb '"\"aaa\""', '$' RETURNING json);
+%=
+"\"aaa\""
+%%
+SELECT JSON_VALUE(jsonb '"\"aaa\""', '$' RETURNING jsonb);
+%=
+"\"aaa\""
+%%
+SELECT JSON_VALUE(jsonb '"aaa"', '$' RETURNING int);
+%=
+<null>
+%%
+SELECT JSON_VALUE(jsonb '"aaa"', '$' RETURNING int ERROR ON ERROR);
+%=
+!22P02 invalid input syntax for type integer: "aaa"
+%%
+SELECT JSON_VALUE(jsonb '"aaa"', '$' RETURNING int DEFAULT 111 ON ERROR);
+%=
+111
+%%
+SELECT JSON_VALUE(jsonb '"123"', '$' RETURNING int) + 234;
+%=
+357
+%%
+SELECT JSON_VALUE(jsonb '"2017-02-20"', '$' RETURNING date) + 9;
+%=
+03-01-2017
+%%
+CREATE DOMAIN sqljsonb_int_not_null AS int NOT NULL;
+%=
+%%
+SELECT JSON_VALUE(jsonb 'null', '$' RETURNING sqljsonb_int_not_null);
+%=
+!42804 could not coerce ON ERROR expression (NULL) to the RETURNING type
+detail domain sqljsonb_int_not_null does not allow null values
+%%
+SELECT JSON_VALUE(jsonb 'null', '$' RETURNING sqljsonb_int_not_null ERROR ON ERROR);
+%=
+!23502 domain sqljsonb_int_not_null does not allow null values
+SCHEMA NAME:  public
+DATATYPE NAME:  sqljsonb_int_not_null
+%%
+SELECT JSON_VALUE(jsonb 'null', '$' RETURNING sqljsonb_int_not_null DEFAULT 2 ON EMPTY ERROR ON ERROR);
+%=
+!23502 domain sqljsonb_int_not_null does not allow null values
+SCHEMA NAME:  public
+DATATYPE NAME:  sqljsonb_int_not_null
+%%
+SELECT JSON_VALUE(jsonb '1',  '$.a' RETURNING sqljsonb_int_not_null DEFAULT 2 ON EMPTY ERROR ON ERROR);
+%=
+2
+%%
+SELECT JSON_VALUE(jsonb '1',  '$.a' RETURNING sqljsonb_int_not_null DEFAULT NULL ON EMPTY ERROR ON ERROR);
+%=
+!23502 domain sqljsonb_int_not_null does not allow null values
+SCHEMA NAME:  public
+DATATYPE NAME:  sqljsonb_int_not_null
+%%
+CREATE TYPE rainbow AS ENUM ('red', 'orange', 'yellow', 'green', 'blue', 'purple');
+%=
+%%
+CREATE DOMAIN rgb AS rainbow CHECK (VALUE IN ('red', 'green', 'blue'));
+%=
+%%
+SELECT JSON_VALUE('"purple"'::jsonb, 'lax $[*]' RETURNING rgb);
+%=
+<null>
+%%
+SELECT JSON_VALUE('"purple"'::jsonb, 'lax $[*]' RETURNING rgb ERROR ON ERROR);
+%=
+!23514 value for domain rgb violates check constraint "rgb_check"
+SCHEMA NAME:  public
+DATATYPE NAME:  rgb
+CONSTRAINT NAME:  rgb_check
+%%
+SELECT x IS NULL AS is_null,
+       json_value(x, 'strict $.a' RETURNING sqljsonb_int_not_null DEFAULT 1 ON ERROR) AS jv
+FROM (VALUES ('1'::jsonb), (NULL), ('1'::jsonb)) v(x);
+%=
+f|1
+t|1
+f|1
+%%
+SELECT JSON_VALUE(jsonb '[]', '$');
+%=
+<null>
+%%
+SELECT JSON_VALUE(jsonb '[]', '$' ERROR ON ERROR);
+%=
+!2203F JSON path expression in JSON_VALUE must return single scalar item
+%%
+SELECT JSON_VALUE(jsonb '{}', '$');
+%=
+<null>
+%%
+SELECT JSON_VALUE(jsonb '{}', '$' ERROR ON ERROR);
+%=
+!2203F JSON path expression in JSON_VALUE must return single scalar item
+%%
+SELECT JSON_VALUE(jsonb '1', '$.a');
+%=
+<null>
+%%
+SELECT JSON_VALUE(jsonb '1', 'strict $.a' ERROR ON ERROR);
+%=
+!2203A jsonpath member accessor can only be applied to an object
+%%
+SELECT JSON_VALUE(jsonb '1', 'strict $.a' DEFAULT 'error' ON ERROR);
+%=
+error
+%%
+SELECT JSON_VALUE(jsonb '1', 'lax $.a' ERROR ON ERROR);
+%=
+<null>
+%%
+SELECT JSON_VALUE(jsonb '1', 'lax $.a' ERROR ON EMPTY ERROR ON ERROR);
+%=
+!22035 no SQL/JSON item found for specified path
+%%
+SELECT JSON_VALUE(jsonb '1', 'strict $.*' DEFAULT 2 ON ERROR);
+%=
+2
+%%
+SELECT JSON_VALUE(jsonb '1', 'lax $.a' DEFAULT 2 ON ERROR);
+%=
+<null>
+%%
+SELECT JSON_VALUE(jsonb '1', 'lax $.a' DEFAULT '2' ON EMPTY);
+%=
+2
+%%
+SELECT JSON_VALUE(jsonb '1', 'lax $.a' NULL ON EMPTY DEFAULT '2' ON ERROR);
+%=
+<null>
+%%
+SELECT JSON_VALUE(jsonb '1', 'lax $.a' DEFAULT '2' ON EMPTY DEFAULT '3' ON ERROR);
+%=
+2
+%%
+SELECT JSON_VALUE(jsonb '1', 'lax $.a' ERROR ON EMPTY DEFAULT '3' ON ERROR);
+%=
+!22035 no SQL/JSON item found for specified path
+%%
+SELECT JSON_VALUE(jsonb '[1,2]', '$[*]' ERROR ON ERROR);
+%=
+!22034 JSON path expression in JSON_VALUE must return single scalar item
+%%
+SELECT JSON_VALUE(jsonb '[1,2]', '$[*]' DEFAULT '0' ON ERROR);
+%=
+0
+%%
+SELECT JSON_VALUE(jsonb '[" "]', '$[*]' RETURNING int ERROR ON ERROR);
+%=
+!22P02 invalid input syntax for type integer: " "
+%%
+SELECT JSON_VALUE(jsonb '[" "]', '$[*]' RETURNING int DEFAULT 2 + 3 ON ERROR);
+%=
+5
+%%
+SELECT JSON_VALUE(jsonb '["1"]', '$[*]' RETURNING int DEFAULT 2 + 3 ON ERROR);
+%=
+1
+%%
+SELECT JSON_VALUE(jsonb '["1"]', '$[*]' RETURNING int FORMAT JSON);
+%=
+!42601 cannot specify FORMAT JSON in RETURNING clause of JSON_VALUE()
+%%
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING numeric(4,1) DEFAULT 99999.999 ON EMPTY);
+%=
+!22003 numeric field overflow
+detail A field with precision 4, scale 1 must round to an absolute value less than 10^3.
+%%
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING varchar(3) DEFAULT 'toolong'::varchar(10) ON EMPTY);
+%=
+!22001 value too long for type character varying(3)
+%%
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING numeric(4,1) DEFAULT NULL::numeric ON EMPTY);
+%=
+<null>
+%%
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING bit(3) DEFAULT b'10101' ON EMPTY);
+%=
+!22026 bit string length 5 does not match type bit(3)
+%%
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING numeric(4,1) DEFAULT abs(NULL::numeric) ON EMPTY);
+%=
+<null>
+%%
+SELECT JSON_VALUE(jsonb '["1"]', '$[*]' RETURNING record);
+%=
+!0A000 returning pseudo-types is not supported in SQL/JSON functions
+%%
+SELECT
+	x,
+	JSON_VALUE(
+		jsonb '{"a": 1, "b": 2}',
+		'$.* ? (@ > $x)' PASSING x AS x
+		RETURNING int
+		DEFAULT -1 ON EMPTY
+		DEFAULT -2 ON ERROR
+	) y
+FROM
+	generate_series(0, 2) x;
+%=
+0|-2
+1|2
+2|-1
+%%
+SELECT x IS NULL AS is_null,
+       json_value(x, '$.a' RETURNING int DEFAULT 42 ON EMPTY) AS jv
+FROM (VALUES ('{}'), (NULL), ('{}')) v(x);
+%=
+f|42
+t|<null>
+f|42
+%%
+SELECT x IS NULL AS is_null,
+       json_value(x, 'strict $.a' RETURNING int DEFAULT 42 ON ERROR) AS jv
+FROM (VALUES ('1'), (NULL), ('1')) v(x);
+%=
+f|42
+t|<null>
+f|42
+%%
+SELECT p IS NULL AS is_null,
+       json_value('{}', p RETURNING int DEFAULT 42 ON EMPTY) AS jv
+FROM (VALUES ('$.a'::jsonpath), (NULL), ('$.a'::jsonpath)) v(p);
+%=
+f|42
+t|<null>
+f|42
+%%
+SELECT x IS NULL AS is_null,
+       json_query(x, '$.a' DEFAULT '"empty"' ON EMPTY) AS jq
+FROM (VALUES ('{}'::jsonb), (NULL), ('{}'::jsonb)) v(x);
+%=
+f|"empty"
+t|<null>
+f|"empty"
+%%
+SELECT x IS NULL AS is_null,
+       json_exists(x, 'strict $.a' TRUE ON ERROR) AS je
+FROM (VALUES ('1'::jsonb), (NULL), ('1'::jsonb)) v(x);
+%=
+f|t
+t|<null>
+f|t
+%%
+SELECT x IS NULL AS is_null,
+       json_exists(x, 'strict $.a') AS je
+FROM (VALUES ('1'::jsonb), (NULL), ('1'::jsonb)) v(x);
+%=
+f|f
+t|<null>
+f|f
+%%
+SELECT JSON_VALUE(jsonb 'null', '$a' PASSING point ' (1, 2 )' AS a);
+%=
+(1,2)
+%%
+SELECT JSON_VALUE(jsonb 'null', '$a' PASSING point ' (1, 2 )' AS a RETURNING point);
+%=
+(1,2)
+%%
+SELECT JSON_VALUE(jsonb 'null', '$a' PASSING point ' (1, 2 )' AS a RETURNING point ERROR ON ERROR);
+%=
+(1,2)
+%%
+SELECT JSON_VALUE(jsonb 'null', '$ts' PASSING timestamptz '2018-02-21 12:34:56 +10' AS ts);
+%=
+Tue Feb 20 18:34:56 2018 PST
+%%
+SELECT JSON_VALUE(jsonb 'null', '$ts' PASSING timestamptz '2018-02-21 12:34:56 +10' AS ts RETURNING timestamptz);
+%=
+Tue Feb 20 18:34:56 2018 PST
+%%
+SELECT JSON_VALUE(jsonb 'null', '$ts' PASSING timestamptz '2018-02-21 12:34:56 +10' AS ts RETURNING timestamp);
+%=
+Tue Feb 20 18:34:56 2018
+%%
+SELECT JSON_VALUE(jsonb 'null', '$ts' PASSING date '2018-02-21 12:34:56 +10' AS ts RETURNING date);
+%=
+02-21-2018
+%%
+SELECT JSON_VALUE(jsonb 'null', '$ts' PASSING time '2018-02-21 12:34:56 +10' AS ts RETURNING time);
+%=
+12:34:56
+%%
+SELECT JSON_VALUE(jsonb 'null', '$ts' PASSING timetz '2018-02-21 12:34:56 +10' AS ts RETURNING timetz);
+%=
+12:34:56+10
+%%
+SELECT JSON_VALUE(jsonb 'null', '$ts' PASSING timestamp '2018-02-21 12:34:56 +10' AS ts RETURNING timestamp);
+%=
+Wed Feb 21 12:34:56 2018
+%%
+SELECT JSON_VALUE(jsonb 'null', '$ts' PASSING timestamptz '2018-02-21 12:34:56 +10' AS ts RETURNING json);
+%=
+"2018-02-21T02:34:56+00:00"
+%%
+SELECT JSON_VALUE(jsonb 'null', '$ts' PASSING timestamptz '2018-02-21 12:34:56 +10' AS ts RETURNING jsonb);
+%=
+"2018-02-21T02:34:56+00:00"
+%%
+select json_value('{"a": 1.234}', '$.a' returning int error on error);
+%=
+!22P02 invalid input syntax for type integer: "1.234"
+%%
+select json_value('{"a": "1.234"}', '$.a' returning int error on error);
+%=
+!22P02 invalid input syntax for type integer: "1.234"
+%%
+SELECT JSON_VALUE(NULL::jsonb, '$');
+%=
+<null>
+%%
+SELECT
+	JSON_QUERY(js, '$') AS "unspec",
+	JSON_QUERY(js, '$' WITHOUT WRAPPER) AS "without",
+	JSON_QUERY(js, '$' WITH CONDITIONAL WRAPPER) AS "with cond",
+	JSON_QUERY(js, '$' WITH UNCONDITIONAL ARRAY WRAPPER) AS "with uncond",
+	JSON_QUERY(js, '$' WITH ARRAY WRAPPER) AS "with"
+FROM
+	(VALUES
+		(jsonb 'null'),
+		('12.3'),
+		('true'),
+		('"aaa"'),
+		('[1, null, "2"]'),
+		('{"a": 1, "b": [2]}')
+	) foo(js);
+%=
+null|null|null|[null]|[null]
+12.3|12.3|12.3|[12.3]|[12.3]
+true|true|true|[true]|[true]
+"aaa"|"aaa"|"aaa"|["aaa"]|["aaa"]
+[1, null, "2"]|[1, null, "2"]|[1, null, "2"]|[[1, null, "2"]]|[[1, null, "2"]]
+{"a": 1, "b": [2]}|{"a": 1, "b": [2]}|{"a": 1, "b": [2]}|[{"a": 1, "b": [2]}]|[{"a": 1, "b": [2]}]
+%%
+SELECT
+	JSON_QUERY(js, 'strict $[*]') AS "unspec",
+	JSON_QUERY(js, 'strict $[*]' WITHOUT WRAPPER) AS "without",
+	JSON_QUERY(js, 'strict $[*]' WITH CONDITIONAL WRAPPER) AS "with cond",
+	JSON_QUERY(js, 'strict $[*]' WITH UNCONDITIONAL ARRAY WRAPPER) AS "with uncond",
+	JSON_QUERY(js, 'strict $[*]' WITH ARRAY WRAPPER) AS "with"
+FROM
+	(VALUES
+		(jsonb '1'),
+		('[]'),
+		('[null]'),
+		('[12.3]'),
+		('[true]'),
+		('["aaa"]'),
+		('[[1, 2, 3]]'),
+		('[{"a": 1, "b": [2]}]'),
+		('[1, "2", null, [3]]')
+	) foo(js);
+%=
+<null>|<null>|<null>|<null>|<null>
+<null>|<null>|<null>|<null>|<null>
+null|null|null|[null]|[null]
+12.3|12.3|12.3|[12.3]|[12.3]
+true|true|true|[true]|[true]
+"aaa"|"aaa"|"aaa"|["aaa"]|["aaa"]
+[1, 2, 3]|[1, 2, 3]|[1, 2, 3]|[[1, 2, 3]]|[[1, 2, 3]]
+{"a": 1, "b": [2]}|{"a": 1, "b": [2]}|{"a": 1, "b": [2]}|[{"a": 1, "b": [2]}]|[{"a": 1, "b": [2]}]
+<null>|<null>|[1, "2", null, [3]]|[1, "2", null, [3]]|[1, "2", null, [3]]
+%%
+SELECT JSON_QUERY(jsonb '"aaa"', '$' RETURNING text);
+%=
+"aaa"
+%%
+SELECT JSON_QUERY(jsonb '"aaa"', '$' RETURNING text KEEP QUOTES);
+%=
+"aaa"
+%%
+SELECT JSON_QUERY(jsonb '"aaa"', '$' RETURNING text KEEP QUOTES ON SCALAR STRING);
+%=
+"aaa"
+%%
+SELECT JSON_QUERY(jsonb '"aaa"', '$' RETURNING text OMIT QUOTES);
+%=
+aaa
+%%
+SELECT JSON_QUERY(jsonb '"aaa"', '$' RETURNING text OMIT QUOTES ON SCALAR STRING);
+%=
+aaa
+%%
+SELECT JSON_QUERY(jsonb '"aaa"', '$' OMIT QUOTES ERROR ON ERROR);
+%=
+!22P02 invalid input syntax for type json
+detail Token "aaa" is invalid.
+%%
+SELECT JSON_QUERY(jsonb '"aaa"', '$' RETURNING json OMIT QUOTES ERROR ON ERROR);
+%=
+!22P02 invalid input syntax for type json
+detail Token "aaa" is invalid.
+%%
+SELECT JSON_QUERY(jsonb '"aaa"', '$' RETURNING bytea FORMAT JSON OMIT QUOTES ERROR ON ERROR);
+%=
+\x616161
+%%
+SELECT JSON_QUERY(jsonb '"aaa"', '$' RETURNING char(3) ERROR ON ERROR);
+%=
+!22001 value too long for type character(3)
+%%
+SELECT JSON_QUERY(jsonb '"aaa"', '$' RETURNING char(3));
+%=
+<null>
+%%
+SELECT JSON_QUERY(jsonb '"aaa"', '$' RETURNING char(3) OMIT QUOTES ERROR ON ERROR);
+%=
+aaa
+%%
+SELECT JSON_QUERY(jsonb '"aaa"', '$.a' RETURNING char(2) OMIT QUOTES DEFAULT 'bb' ON EMPTY);
+%=
+bb
+%%
+SELECT JSON_QUERY(jsonb '"aaa"', '$.a' RETURNING char(2) OMIT QUOTES DEFAULT '"bb"'::jsonb ON EMPTY);
+%=
+bb
+%%
+SELECT JSON_QUERY(jsonb '[1]', '$' WITH WRAPPER OMIT QUOTES);
+%=
+!42601 SQL/JSON QUOTES behavior must not be specified when WITH WRAPPER is used
+%%
+SELECT JSON_QUERY(jsonb '[1]', '$' WITH CONDITIONAL WRAPPER OMIT QUOTES);
+%=
+!42601 SQL/JSON QUOTES behavior must not be specified when WITH WRAPPER is used
+%%
+SELECT JSON_QUERY(jsonb '["1"]', '$[*]' WITH CONDITIONAL WRAPPER KEEP QUOTES);
+%=
+"1"
+%%
+SELECT JSON_QUERY(jsonb '["1"]', '$[*]' WITH UNCONDITIONAL WRAPPER KEEP QUOTES);
+%=
+["1"]
+%%
+SELECT JSON_QUERY(jsonb '["1"]', '$[*]' WITH WRAPPER KEEP QUOTES);
+%=
+["1"]
+%%
+SELECT JSON_QUERY(jsonb '["1"]', '$[*]' WITHOUT WRAPPER OMIT QUOTES);
+%=
+1
+%%
+SELECT JSON_QUERY(jsonb '["1"]', '$[*]' WITHOUT WRAPPER KEEP QUOTES);
+%=
+"1"
+%%
+SELECT JSON_QUERY(jsonb'{"rec": "{1,2,3}"}', '$.rec' returning int[] omit quotes);
+%=
+{1,2,3}
+%%
+SELECT JSON_QUERY(jsonb'{"rec": "{1,2,3}"}', '$.rec' returning int[] keep quotes);
+%=
+<null>
+%%
+SELECT JSON_QUERY(jsonb'{"rec": "{1,2,3}"}', '$.rec' returning int[] keep quotes error on error);
+%=
+!22P02 expected JSON array
+%%
+SELECT JSON_QUERY(jsonb'{"rec": "[1,2]"}', '$.rec' returning int4range omit quotes);
+%=
+[1,3)
+%%
+SELECT JSON_QUERY(jsonb'{"rec": "[1,2]"}', '$.rec' returning int4range keep quotes);
+%=
+<null>
+%%
+SELECT JSON_QUERY(jsonb'{"rec": "[1,2]"}', '$.rec' 	returning int4range keep quotes error on error);
+%=
+!22P02 malformed range literal: ""[1,2]""
+detail Missing left parenthesis or bracket.
+%%
+CREATE DOMAIN qf_char_domain AS char(1);
+%=
+%%
+CREATE DOMAIN qf_jsonb_domain AS jsonb;
+%=
+%%
+SELECT JSON_QUERY(jsonb '"1"', '$' RETURNING qf_char_domain OMIT QUOTES ERROR ON ERROR);
+%=
+1
+%%
+SELECT JSON_QUERY(jsonb '"1"', '$' RETURNING qf_jsonb_domain OMIT QUOTES ERROR ON ERROR);
+%=
+1
+%%
+DROP DOMAIN qf_char_domain, qf_jsonb_domain;
+%=
+%%
+SELECT JSON_QUERY(jsonb '[]', '$[*]');
+%=
+<null>
+%%
+SELECT JSON_QUERY(jsonb '[]', '$[*]' NULL ON EMPTY);
+%=
+<null>
+%%
+SELECT JSON_QUERY(jsonb '[]', '$[*]' EMPTY ON EMPTY);
+%=
+[]
+%%
+SELECT JSON_QUERY(jsonb '[]', '$[*]' EMPTY ARRAY ON EMPTY);
+%=
+[]
+%%
+SELECT JSON_QUERY(jsonb '[]', '$[*]' EMPTY OBJECT ON EMPTY);
+%=
+{}
+%%
+SELECT JSON_QUERY(jsonb '[]', '$[*]' ERROR ON EMPTY);
+%=
+!22035 no SQL/JSON item found for specified path
+%%
+SELECT JSON_QUERY(jsonb '[]', '$[*]' DEFAULT '"empty"' ON EMPTY);
+%=
+"empty"
+%%
+SELECT JSON_QUERY(jsonb '[]', '$[*]' ERROR ON EMPTY NULL ON ERROR);
+%=
+!22035 no SQL/JSON item found for specified path
+%%
+SELECT JSON_QUERY(jsonb '[]', '$[*]' ERROR ON EMPTY EMPTY ARRAY ON ERROR);
+%=
+!22035 no SQL/JSON item found for specified path
+%%
+SELECT JSON_QUERY(jsonb '[]', '$[*]' ERROR ON EMPTY EMPTY OBJECT ON ERROR);
+%=
+!22035 no SQL/JSON item found for specified path
+%%
+SELECT JSON_QUERY(jsonb '[]', '$[*]' ERROR ON EMPTY ERROR ON ERROR);
+%=
+!22035 no SQL/JSON item found for specified path
+%%
+SELECT JSON_QUERY(jsonb '[]', '$[*]' ERROR ON ERROR);
+%=
+<null>
+%%
+SELECT JSON_QUERY(jsonb '[1,2]', '$[*]' ERROR ON ERROR);
+%=
+!22034 JSON path expression in JSON_QUERY must return single item when no wrapper is requested
+hint Use the WITH WRAPPER clause to wrap SQL/JSON items into an array.
+%%
+SELECT JSON_QUERY(jsonb '[1,2]', '$[*]' DEFAULT '"empty"' ON ERROR);
+%=
+"empty"
+%%
+SELECT JSON_QUERY(jsonb '[1,2]', '$' RETURNING json);
+%=
+[1, 2]
+%%
+SELECT JSON_QUERY(jsonb '[1,2]', '$' RETURNING json FORMAT JSON);
+%=
+[1, 2]
+%%
+SELECT JSON_QUERY(jsonb '[1,2]', '$' RETURNING jsonb);
+%=
+[1, 2]
+%%
+SELECT JSON_QUERY(jsonb '[1,2]', '$' RETURNING jsonb FORMAT JSON);
+%=
+[1, 2]
+%%
+SELECT JSON_QUERY(jsonb '[1,2]', '$' RETURNING text);
+%=
+[1, 2]
+%%
+SELECT JSON_QUERY(jsonb '[1,2]', '$' RETURNING char(10));
+%=
+[1, 2]    
+%%
+SELECT JSON_QUERY(jsonb '[1,2]', '$' RETURNING text FORMAT JSON);
+%=
+[1, 2]
+%%
+SELECT JSON_QUERY(jsonb '[1,2]', '$' RETURNING bytea);
+%=
+\x5b312c20325d
+%%
+SELECT JSON_QUERY(jsonb '[1,2]', '$' RETURNING bytea FORMAT JSON);
+%=
+\x5b312c20325d
+%%
+SELECT JSON_QUERY(jsonb '[1,2]', '$[*]' RETURNING bytea EMPTY OBJECT ON ERROR);
+%=
+\x7b7d
+%%
+SELECT JSON_QUERY(jsonb '[1,2]', '$[*]' RETURNING bytea FORMAT JSON EMPTY OBJECT ON ERROR);
+%=
+\x7b7d
+%%
+SELECT JSON_QUERY(jsonb '[1,2]', '$[*]' RETURNING json EMPTY OBJECT ON ERROR);
+%=
+{}
+%%
+SELECT JSON_QUERY(jsonb '[1,2]', '$[*]' RETURNING jsonb EMPTY OBJECT ON ERROR);
+%=
+{}
+%%
+SELECT JSON_QUERY(jsonb '[3,4]', '$[*]' RETURNING bigint[] EMPTY OBJECT ON ERROR);
+%=
+!42804 could not coerce ON ERROR expression (EMPTY OBJECT) to the RETURNING type
+detail expected JSON array
+%%
+SELECT JSON_QUERY(jsonb '"[3,4]"', '$[*]' RETURNING bigint[] EMPTY OBJECT ON ERROR);
+%=
+!42804 could not coerce ON ERROR expression (EMPTY OBJECT) to the RETURNING type
+detail expected JSON array
+%%
+SELECT JSON_QUERY(jsonb '"123.1"', '$' RETURNING int2 error on error);
+%=
+!22P02 invalid input syntax for type smallint: ""123.1""
+%%
+SELECT JSON_QUERY(jsonb '"123.1"', '$' RETURNING int4 error on error);
+%=
+!22P02 invalid input syntax for type integer: ""123.1""
+%%
+SELECT JSON_QUERY(jsonb '"123.1"', '$' RETURNING int8 error on error);
+%=
+!22P02 invalid input syntax for type bigint: ""123.1""
+%%
+SELECT JSON_QUERY(jsonb '"123.1"', '$' RETURNING bool error on error);
+%=
+!22P02 invalid input syntax for type boolean: ""123.1""
+%%
+SELECT JSON_QUERY(jsonb '"123.1"', '$' RETURNING numeric error on error);
+%=
+!22P02 invalid input syntax for type numeric: ""123.1""
+%%
+SELECT JSON_QUERY(jsonb '"123.1"', '$' RETURNING real error on error);
+%=
+!22P02 invalid input syntax for type real: ""123.1""
+%%
+SELECT JSON_QUERY(jsonb '"123.1"', '$' RETURNING float8 error on error);
+%=
+!22P02 invalid input syntax for type double precision: ""123.1""
+%%
+SELECT JSON_QUERY(jsonb '"123.1"', '$' RETURNING int2 omit quotes error on error);
+%=
+!22P02 invalid input syntax for type smallint: "123.1"
+%%
+SELECT JSON_QUERY(jsonb '"123.1"', '$' RETURNING float8 omit quotes error on error);
+%=
+123.1
+%%
+SELECT JSON_QUERY(jsonb '[3,4]', '$[*]' RETURNING anyarray EMPTY OBJECT ON ERROR);
+%=
+!0A000 returning pseudo-types is not supported in SQL/JSON functions
+%%
+SELECT
+	x, y,
+	JSON_QUERY(
+		jsonb '[1,2,3,4,5,null]',
+		'$[*] ? (@ >= $x && @ <= $y)'
+		PASSING x AS x, y AS y
+		WITH CONDITIONAL WRAPPER
+		EMPTY ARRAY ON EMPTY
+	) list
+FROM
+	generate_series(0, 4) x,
+	generate_series(0, 4) y;
+%=
+0|0|[]
+0|1|1
+0|2|[1, 2]
+0|3|[1, 2, 3]
+0|4|[1, 2, 3, 4]
+1|0|[]
+1|1|1
+1|2|[1, 2]
+1|3|[1, 2, 3]
+1|4|[1, 2, 3, 4]
+2|0|[]
+2|1|[]
+2|2|2
+2|3|[2, 3]
+2|4|[2, 3, 4]
+3|0|[]
+3|1|[]
+3|2|[]
+3|3|3
+3|4|[3, 4]
+4|0|[]
+4|1|[]
+4|2|[]
+4|3|[]
+4|4|4
+%%
+CREATE TYPE comp_abc AS (a text, b int, c timestamp);
+%=
+%%
+SELECT JSON_QUERY(jsonb'{"rec": "(abc,42,01.02.2003)"}', '$.rec' returning comp_abc omit quotes);
+%=
+(abc,42,"Thu Jan 02 00:00:00 2003")
+%%
+SELECT JSON_QUERY(jsonb'{"rec": "(abc,42,01.02.2003)"}', '$.rec' returning comp_abc keep quotes);
+%=
+<null>
+%%
+SELECT JSON_QUERY(jsonb'{"rec": "(abc,42,01.02.2003)"}', '$.rec' returning comp_abc keep quotes error on error);
+%=
+!22023 cannot call populate_composite on a scalar
+%%
+DROP TYPE comp_abc;
+%=
+%%
+CREATE TYPE sqljsonb_rec AS (a int, t text, js json, jb jsonb, jsa json[]);
+%=
+%%
+CREATE TYPE sqljsonb_reca AS (reca sqljsonb_rec[]);
+%=
+%%
+SELECT JSON_QUERY(jsonb '[{"a": 1, "b": "foo", "t": "aaa", "js": [1, "2", {}], "jb": {"x": [1, "2", {}]}},  {"a": 2}]', '$[0]' RETURNING sqljsonb_rec);
+%=
+(1,aaa,"[1, ""2"", {}]","{""x"": [1, ""2"", {}]}",)
+%%
+SELECT JSON_QUERY(jsonb '[{"a": "a", "b": "foo", "t": "aaa", "js": [1, "2", {}], "jb": {"x": [1, "2", {}]}},  {"a": 2}]', '$[0]' RETURNING sqljsonb_rec ERROR ON ERROR);
+%=
+!22P02 invalid input syntax for type integer: "a"
+%%
+SELECT JSON_QUERY(jsonb '[{"a": "a", "b": "foo", "t": "aaa", "js": [1, "2", {}], "jb": {"x": [1, "2", {}]}},  {"a": 2}]', '$[0]' RETURNING sqljsonb_rec);
+%=
+<null>
+%%
+SELECT * FROM unnest((JSON_QUERY(jsonb '{"jsa":  [{"a": 1, "b": ["foo"]}, {"a": 2, "c": {}}, 123]}', '$' RETURNING sqljsonb_rec)).jsa);
+%=
+{"a": 1, "b": ["foo"]}
+{"a": 2, "c": {}}
+123
+%%
+SELECT * FROM unnest((JSON_QUERY(jsonb '{"reca": [{"a": 1, "t": ["foo", []]}, {"a": 2, "jb": [{}, true]}]}', '$' RETURNING sqljsonb_reca)).reca);
+%=
+1|["foo", []]|<null>|<null>|<null>
+2|<null>|<null>|[{}, true]|<null>
+%%
+SELECT JSON_QUERY(jsonb '[{"a": 1, "b": "foo", "t": "aaa", "js": [1, "2", {}], "jb": {"x": [1, "2", {}]}},  {"a": 2}]', '$[0]' RETURNING jsonpath);
+%=
+<null>
+%%
+SELECT JSON_QUERY(jsonb '[{"a": 1, "b": "foo", "t": "aaa", "js": [1, "2", {}], "jb": {"x": [1, "2", {}]}},  {"a": 2}]', '$[0]' RETURNING jsonpath ERROR ON ERROR);
+%=
+!42601 syntax error at or near "{" of jsonpath input
+%%
+SELECT JSON_QUERY(jsonb '[1,2,null,"3"]', '$[*]' RETURNING int[] WITH WRAPPER);
+%=
+{1,2,NULL,3}
+%%
+SELECT JSON_QUERY(jsonb '[1,2,null,"a"]', '$[*]' RETURNING int[] WITH WRAPPER ERROR ON ERROR);
+%=
+!22P02 invalid input syntax for type integer: "a"
+%%
+SELECT JSON_QUERY(jsonb '[1,2,null,"a"]', '$[*]' RETURNING int[] WITH WRAPPER);
+%=
+<null>
+%%
+SELECT * FROM unnest(JSON_QUERY(jsonb '[{"a": 1, "t": ["foo", []]}, {"a": 2, "jb": [{}, true]}]', '$' RETURNING sqljsonb_rec[]));
+%=
+1|["foo", []]|<null>|<null>|<null>
+2|<null>|<null>|[{}, true]|<null>
+%%
+SELECT JSON_QUERY(jsonb '{"a": 1}', '$.a' RETURNING sqljsonb_int_not_null);
+%=
+1
+%%
+SELECT JSON_QUERY(jsonb '{"a": 1}', '$.b' RETURNING sqljsonb_int_not_null);
+%=
+!42804 could not coerce ON EMPTY expression (NULL) to the RETURNING type
+detail domain sqljsonb_int_not_null does not allow null values
+%%
+SELECT JSON_QUERY(jsonb '{"a": 1}', '$.b' RETURNING sqljsonb_int_not_null ERROR ON EMPTY ERROR ON ERROR);
+%=
+!22035 no SQL/JSON item found for specified path
+%%
+SELECT JSON_QUERY(jsonb 'null', '$ts' PASSING timestamptz '2018-02-21 12:34:56 +10' AS ts);
+%=
+"2018-02-21T02:34:56+00:00"
+%%
+SELECT JSON_QUERY(jsonb 'null', '$ts' PASSING timestamptz '2018-02-21 12:34:56 +10' AS ts RETURNING json);
+%=
+"2018-02-21T02:34:56+00:00"
+%%
+SELECT JSON_QUERY(jsonb 'null', '$ts' PASSING timestamptz '2018-02-21 12:34:56 +10' AS ts RETURNING jsonb);
+%=
+"2018-02-21T02:34:56+00:00"
+%%
+CREATE TABLE test_jsonb_constraints (
+	js text,
+	i int,
+	x jsonb DEFAULT JSON_QUERY(jsonb '[1,2]', '$[*]' WITH WRAPPER)
+	CONSTRAINT test_jsonb_constraint1
+		CHECK (js IS JSON)
+	CONSTRAINT test_jsonb_constraint2
+		CHECK (JSON_EXISTS(js::jsonb, '$.a' PASSING i + 5 AS int, i::text AS "TXT", array[1,2,3] as arr))
+	CONSTRAINT test_jsonb_constraint3
+		CHECK (JSON_VALUE(js::jsonb, '$.a' RETURNING int DEFAULT '12' ON EMPTY ERROR ON ERROR) > i)
+	CONSTRAINT test_jsonb_constraint4
+		CHECK (JSON_QUERY(js::jsonb, '$.a' WITH CONDITIONAL WRAPPER EMPTY OBJECT ON ERROR) = jsonb '[10]')
+	CONSTRAINT test_jsonb_constraint5
+		CHECK (JSON_QUERY(js::jsonb, '$.a' RETURNING char(5) OMIT QUOTES EMPTY ARRAY ON EMPTY) >  'a' COLLATE "C")
+);
+%=
+%%
+SELECT check_clause
+FROM information_schema.check_constraints
+WHERE constraint_name LIKE 'test_jsonb_constraint%'
+ORDER BY 1;
+%=
+(JSON_QUERY((js)::jsonb, '$."a"' RETURNING character(5) WITHOUT WRAPPER OMIT QUOTES EMPTY ARRAY ON EMPTY) > ('a'::bpchar COLLATE "C"))
+(JSON_QUERY((js)::jsonb, '$."a"' RETURNING jsonb WITH CONDITIONAL WRAPPER KEEP QUOTES EMPTY OBJECT ON ERROR) = '[10]'::jsonb)
+(JSON_VALUE((js)::jsonb, '$."a"' RETURNING integer DEFAULT 12 ON EMPTY ERROR ON ERROR) > i)
+(js IS JSON)
+JSON_EXISTS((js)::jsonb, '$."a"' PASSING (i + 5) AS "int", (i)::text AS "TXT", ARRAY[1, 2, 3] AS arr)
+%%
+SELECT pg_get_expr(adbin, adrelid)
+FROM pg_attrdef
+WHERE adrelid = 'test_jsonb_constraints'::regclass
+ORDER BY 1;
+%=
+JSON_QUERY('[1, 2]'::jsonb, '$[*]' RETURNING jsonb WITH UNCONDITIONAL WRAPPER KEEP QUOTES)
+%%
+INSERT INTO test_jsonb_constraints VALUES ('', 1);
+%=
+!23514 new row for relation "test_jsonb_constraints" violates check constraint "test_jsonb_constraint1"
+detail Failing row contains (, 1, [1, 2]).
+SCHEMA NAME:  public
+TABLE NAME:  test_jsonb_constraints
+CONSTRAINT NAME:  test_jsonb_constraint1
+%%
+INSERT INTO test_jsonb_constraints VALUES ('1', 1);
+%=
+!23514 new row for relation "test_jsonb_constraints" violates check constraint "test_jsonb_constraint2"
+detail Failing row contains (1, 1, [1, 2]).
+SCHEMA NAME:  public
+TABLE NAME:  test_jsonb_constraints
+CONSTRAINT NAME:  test_jsonb_constraint2
+%%
+INSERT INTO test_jsonb_constraints VALUES ('[]');
+%=
+!23514 new row for relation "test_jsonb_constraints" violates check constraint "test_jsonb_constraint2"
+detail Failing row contains ([], null, [1, 2]).
+SCHEMA NAME:  public
+TABLE NAME:  test_jsonb_constraints
+CONSTRAINT NAME:  test_jsonb_constraint2
+%%
+INSERT INTO test_jsonb_constraints VALUES ('{"b": 1}', 1);
+%=
+!23514 new row for relation "test_jsonb_constraints" violates check constraint "test_jsonb_constraint2"
+detail Failing row contains ({"b": 1}, 1, [1, 2]).
+SCHEMA NAME:  public
+TABLE NAME:  test_jsonb_constraints
+CONSTRAINT NAME:  test_jsonb_constraint2
+%%
+INSERT INTO test_jsonb_constraints VALUES ('{"a": 1}', 1);
+%=
+!23514 new row for relation "test_jsonb_constraints" violates check constraint "test_jsonb_constraint3"
+detail Failing row contains ({"a": 1}, 1, [1, 2]).
+SCHEMA NAME:  public
+TABLE NAME:  test_jsonb_constraints
+CONSTRAINT NAME:  test_jsonb_constraint3
+%%
+INSERT INTO test_jsonb_constraints VALUES ('{"a": 10}', 1);
+%=
+!23514 new row for relation "test_jsonb_constraints" violates check constraint "test_jsonb_constraint4"
+detail Failing row contains ({"a": 10}, 1, [1, 2]).
+SCHEMA NAME:  public
+TABLE NAME:  test_jsonb_constraints
+CONSTRAINT NAME:  test_jsonb_constraint4
+%%
+DROP TABLE test_jsonb_constraints;
+%=
+%%
+CREATE TABLE test_jsonb_mutability(js jsonb, b int);
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$'));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a[0]'));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.time()'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.date()'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.time_tz()'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.timestamp()'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.timestamp_tz()'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.date() < $.time_tz())'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.date() < $.time())'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.time() < $.time())'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.time() < $.time_tz())'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.timestamp() < $.timestamp_tz())'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.timestamp_tz() < $.timestamp_tz())'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.time() < $.datetime("HH:MI TZH"))'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.date() < $.datetime("HH:MI TZH"))'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.timestamp() < $.datetime("HH:MI TZH"))'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.timestamp() < $.datetime("HH:MI"))'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.timestamp_tz() < $.datetime("HH:MI TZH"))'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.timestamp_tz() < $.datetime("HH:MI"))'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.date() < $x' PASSING '12:34'::timetz AS x));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.date() < $x' PASSING '1234'::int AS x));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.timestamp(2) < $.timestamp(3))'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.datetime()'));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@ < $.datetime())'));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.datetime() < $.datetime())'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.datetime() < $.datetime("HH:MI TZH"))'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.datetime("HH:MI TZH") < $.datetime("HH:MI TZH"))'));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.datetime("HH:MI") < $.datetime("YY-MM-DD HH:MI"))'));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.a ? (@.datetime("HH:MI TZH") < $.datetime("YY-MM-DD HH:MI"))'));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.datetime("HH:MI TZH") < $x' PASSING '12:34'::timetz AS x));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.datetime("HH:MI TZH") < $y' PASSING '12:34'::timetz AS x));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.datetime() < $x' PASSING '12:34'::timetz AS x));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.datetime() < $x' PASSING '1234'::int AS x));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.datetime() ? (@ == $x)' PASSING '12:34'::time AS x));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.datetime("YY-MM-DD") ? (@ == $x)' PASSING '2020-07-14'::date AS x));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$[1, $.a ? (@.datetime() == $x)]' PASSING '12:34'::time AS x));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$[1, 0 to $.a ? (@.datetime() == $x)]' PASSING '12:34'::time AS x));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$[1, $.a ? (@.datetime("HH:MI") == $x)]' PASSING '12:34'::time AS x));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_VALUE(js, '$' DEFAULT random()::int ON ERROR));
+%=
+!42P17 functions in index expression must be marked IMMUTABLE
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.rtrim()'));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.ltrim()'));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.btrim()'));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.lower()'));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.upper()'));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.initcap()'));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.replace("hello", "bye")'));
+%=
+%%
+CREATE INDEX ON test_jsonb_mutability (JSON_QUERY(js, '$.split_part(",", 2)'));
+%=
+%%
+CREATE OR REPLACE FUNCTION ret_setint() RETURNS SETOF integer AS
+$$
+BEGIN
+    RETURN QUERY EXECUTE 'select 1 union all select 1';
+END;
+$$
+LANGUAGE plpgsql IMMUTABLE;
+%=
+%%
+SELECT JSON_QUERY(js, '$'  RETURNING int DEFAULT ret_setint() ON ERROR) FROM test_jsonb_mutability;
+%=
+!42804 DEFAULT expression must not return a set
+%%
+SELECT JSON_QUERY(js, '$'  RETURNING int DEFAULT b + 1 ON ERROR) FROM test_jsonb_mutability;
+%=
+!42804 DEFAULT expression must not contain column references
+%%
+SELECT JSON_QUERY(js, '$'  RETURNING int DEFAULT sum(1) over() ON ERROR) FROM test_jsonb_mutability;
+%=
+!42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+%%
+SELECT JSON_QUERY(js, '$'  RETURNING int DEFAULT (SELECT 1) ON ERROR) FROM test_jsonb_mutability;
+%=
+!42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+%%
+DROP TABLE test_jsonb_mutability;
+%=
+%%
+DROP FUNCTION ret_setint;
+%=
+%%
+CREATE DOMAIN queryfuncs_test_domain AS text CHECK (value <> 'foo');
+%=
+%%
+SELECT JSON_VALUE(jsonb '{"d1": "H"}', '$.a2' RETURNING queryfuncs_test_domain DEFAULT 'foo'::queryfuncs_test_domain ON EMPTY);
+%=
+!42804 could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
+detail value for domain queryfuncs_test_domain violates check constraint "queryfuncs_test_domain_check"
+%%
+SELECT JSON_VALUE(jsonb '{"d1": "H"}', '$.a2' RETURNING queryfuncs_test_domain DEFAULT 'foo1'::queryfuncs_test_domain ON EMPTY);
+%=
+foo1
+%%
+SELECT JSON_VALUE(jsonb '{"d1": "H"}', '$.a2' RETURNING queryfuncs_test_domain DEFAULT '"foo1"'::jsonb::text ON EMPTY);
+%=
+"foo1"
+%%
+SELECT JSON_VALUE(jsonb '{"d1": "foo"}', '$.a2' RETURNING queryfuncs_test_domain DEFAULT 'foo1'::queryfuncs_test_domain ON EMPTY);
+%=
+foo1
+%%
+SELECT JSON_QUERY('"a"', '$.a'  RETURNING int DEFAULT (SELECT '"1"')::jsonb ON ERROR);
+%=
+!42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+%%
+SELECT JSON_QUERY('"a"', '$.a' RETURNING queryfuncs_test_domain DEFAULT (select '"1"')::queryfuncs_test_domain ON ERROR);
+%=
+!42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+%%
+SELECT JSON_QUERY('"a"', '$.a'  RETURNING int DEFAULT (SELECT 1)::oid::int ON ERROR);
+%=
+!42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+%%
+SELECT JSON_QUERY('"a"', '$.a'  RETURNING int[] DEFAULT (SELECT '{1}')::oid[]::int[] ON ERROR);
+%=
+!42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+%%
+SELECT JSON_QUERY('"a"', '$.a'  RETURNING int[] DEFAULT (SELECT '{1}')::text COLLATE "C" ON ERROR);
+%=
+!42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+%%
+CREATE TABLE someparent (a int);
+%=
+%%
+CREATE TABLE somechild () INHERITS (someparent);
+%=
+%%
+SELECT JSON_QUERY('"a"', '$.a'  RETURNING someparent DEFAULT (SELECT '(1)')::somechild::someparent ON ERROR);
+%=
+!42804 can only specify a constant, non-aggregate function, or operator expression for DEFAULT
+%%
+DROP DOMAIN queryfuncs_test_domain;
+%=
+%%
+DROP TABLE someparent, somechild;
+%=
+%%
+SELECT JSON_EXISTS(jsonb '{"a": 123}', '$' || '.' || 'a');
+%=
+t
+%%
+SELECT JSON_VALUE(jsonb '{"a": 123}', '$' || '.' || 'a');
+%=
+123
+%%
+SELECT JSON_VALUE(jsonb '{"a": 123}', '$' || '.' || 'b' DEFAULT 'foo' ON EMPTY);
+%=
+foo
+%%
+SELECT JSON_QUERY(jsonb '{"a": 123}', '$' || '.' || 'a');
+%=
+123
+%%
+SELECT JSON_QUERY(jsonb '{"a": 123}', '$' || '.' || 'a' WITH WRAPPER);
+%=
+[123]
+%%
+SELECT JSON_QUERY(jsonb '{"a": 123}', ('$' || '.' || 'a' || NULL)::date WITH WRAPPER);
+%=
+!42804 JSON path expression must be of type jsonpath, not of type date
+%%
+SELECT JSON_QUERY(jsonb '{"a": 123}', 'error' || ' ' || 'error');
+%=
+!42601 syntax error at or near " " of jsonpath input
+%%
+SELECT JSON_EXISTS(json '{"a": 123}', '$' || '.' || 'a');
+%=
+t
+%%
+SELECT JSON_QUERY(NULL FORMAT JSON, '$');
+%=
+<null>
+%%
+CREATE TEMP TABLE jsonpaths (path) AS SELECT '$';
+%=
+%%
+SELECT json_value('"aaa"', path RETURNING json) FROM jsonpaths;
+%=
+"aaa"
+%%
+SELECT json_value('"aaa"', jsonpaths RETURNING json) FROM jsonpaths;
+%=
+!42804 JSON path expression must be of type jsonpath, not of type jsonpaths
+%%
+SELECT JSON_QUERY(jsonb 'null', '$xyz' PASSING 1 AS xy);
+%=
+!42704 could not find jsonpath variable "xyz"
+%%
+SELECT JSON_QUERY(jsonb 'null', '$xy' PASSING 1 AS xyz);
+%=
+!42704 could not find jsonpath variable "xy"
+%%
+SELECT JSON_QUERY(jsonb 'null', '$xyz' PASSING 1 AS xyz);
+%=
+1
+%%
+SELECT JSON_QUERY(jsonb 'null', '$Xyz' PASSING 1 AS Xyz);
+%=
+!42704 could not find jsonpath variable "Xyz"
+%%
+SELECT JSON_QUERY(jsonb 'null', '$Xyz' PASSING 1 AS "Xyz");
+%=
+1
+%%
+SELECT JSON_QUERY(jsonb 'null', '$"Xyz"' PASSING 1 AS "Xyz");
+%=
+1
+%%
+CREATE TABLE test_passing_toast (t text);
+%=
+%%
+ALTER TABLE test_passing_toast ALTER COLUMN t SET STORAGE EXTENDED;
+%=
+%%
+INSERT INTO test_passing_toast(t)
+  SELECT repeat(string_agg(to_char(g.i, 'FM0000'), ''), 50)
+  FROM generate_series(1, 500) g(i);
+%=
+%%
+ALTER TABLE test_passing_toast ALTER COLUMN t SET STORAGE EXTERNAL;
+%=
+%%
+INSERT INTO test_passing_toast(t)
+  SELECT repeat(string_agg(to_char(g.i, 'FM0000'), ''), 50)
+  FROM generate_series(1, 500) g(i);
+%=
+%%
+SELECT count(*) AS toasted_chunks
+  FROM test_passing_toast WHERE pg_column_toast_chunk_id(t) IS NOT NULL;
+%=
+2
+%%
+SELECT JSON_VALUE(jsonb 'null', '$a' PASSING t AS a) = t AS ok
+  FROM test_passing_toast;
+%=
+t
+t
+%%
+DROP TABLE test_passing_toast;
+%=
+%%
+CREATE DOMAIN queryfuncs_text AS text;
+%=
+%%
+CREATE DOMAIN queryfuncs_char3 AS char(3);
+%=
+%%
+SELECT JSON_EXISTS(jsonb '["abc"]', '$[*] ? (@ == $c)' PASSING 'abc'::char(3) AS c);
+%=
+t
+%%
+SELECT JSON_QUERY(jsonb 'null', '$c' PASSING 'ab'::char(3) AS c),
+       to_jsonb('ab'::char(3));
+%=
+"ab "|"ab "
+%%
+SELECT JSON_VALUE(jsonb 'null', '$c' PASSING 'abc'::name AS c);
+%=
+abc
+%%
+SELECT JSON_QUERY(jsonb 'null', '$c' PASSING 'abc'::queryfuncs_text AS c);
+%=
+"abc"
+%%
+SELECT JSON_QUERY(jsonb 'null', '$c' PASSING 'ab'::queryfuncs_char3 AS c);
+%=
+"ab "
+%%
+SELECT * FROM JSON_TABLE(jsonb '[1]', '$[*]' PASSING 'abc'::char(3) AS c
+  COLUMNS (v text PATH '$c'));
+%=
+abc
+%%
+DROP DOMAIN queryfuncs_text;
+%=
+%%
+DROP DOMAIN queryfuncs_char3;
+%=
+%%
+CREATE TYPE queryfuncs_str;
+%=
+%%
+CREATE FUNCTION queryfuncs_str_in(cstring) RETURNS queryfuncs_str
+  AS 'textin' LANGUAGE internal IMMUTABLE STRICT;
+%=
+NOTICE return type queryfuncs_str is only a shell
+%%
+CREATE FUNCTION queryfuncs_str_out(queryfuncs_str) RETURNS cstring
+  AS 'textout' LANGUAGE internal IMMUTABLE STRICT;
+%=
+NOTICE argument type queryfuncs_str is only a shell
+%%
+CREATE TYPE queryfuncs_str (INPUT = queryfuncs_str_in, OUTPUT = queryfuncs_str_out,
+  LIKE = text, CATEGORY = 'S');
+%=
+%%
+SELECT JSON_QUERY(jsonb 'null', '$c' PASSING 'abc'::queryfuncs_str AS c);
+%=
+"abc"
+%%
+DROP TYPE queryfuncs_str CASCADE;
+%=
+NOTICE drop cascades to 2 other objects
+detail drop cascades to function queryfuncs_str_in(cstring)
+drop cascades to function queryfuncs_str_out(queryfuncs_str)
+%%
+SELECT JSON_EXISTS(jsonb '1', '$' DEFAULT 1 ON ERROR);
+%=
+!42601 invalid ON ERROR behavior
+detail Only ERROR, TRUE, FALSE, or UNKNOWN is allowed in ON ERROR for JSON_EXISTS().
+%%
+SELECT JSON_VALUE(jsonb '1', '$' EMPTY ON ERROR);
+%=
+!42601 invalid ON ERROR behavior
+detail Only ERROR, NULL, or DEFAULT expression is allowed in ON ERROR for JSON_VALUE().
+%%
+SELECT JSON_QUERY(jsonb '1', '$' TRUE ON ERROR);
+%=
+!42601 invalid ON ERROR behavior
+detail Only ERROR, NULL, EMPTY ARRAY, EMPTY OBJECT, or DEFAULT expression is allowed in ON ERROR for JSON_QUERY().
+%%
+SELECT JSON_VALUE('"a"', '$' RETURNING sqljsonb_int_not_null DEFAULT NULL ON ERROR);
+%=
+!42804 could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
+detail domain sqljsonb_int_not_null does not allow null values
+%%
+SELECT JSON_VALUE('"a"', '$' RETURNING int DEFAULT (NULL::sqljsonb_int_not_null + 0) ON ERROR);
+%=
+!42804 could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
+detail domain sqljsonb_int_not_null does not allow null values
+%%
+SELECT JSON_QUERY('"a"', '$' RETURNING int DEFAULT (NULL::sqljsonb_int_not_null + 0) ON ERROR);
+%=
+!42804 could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
+detail domain sqljsonb_int_not_null does not allow null values
+%%
+SELECT JSON_VALUE('"a"', '$' RETURNING int DEFAULT (('a' || (random() * 0)::int)::int + 0) ON ERROR);
+%=
+!42804 could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
+detail invalid input syntax for type integer: "a0"
+%%
+SELECT JSON_QUERY('"a"', '$' RETURNING int DEFAULT (('a' || (random() * 0)::int)::int + 0) ON ERROR);
+%=
+!42804 could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
+detail invalid input syntax for type integer: "a0"
+%%
+SELECT JSON_VALUE(jsonb '{"a": 1}', '$' RETURNING sqljsonb_int_not_null DEFAULT concat('y') ON ERROR);
+%=
+!42804 could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
+detail invalid input syntax for type integer: "y"
+%%
+CREATE DOMAIN queryfuncs_int AS int CHECK (1 / coalesce(VALUE, 0) = 0);
+%=
+%%
+SELECT JSON_VALUE(jsonb '"x"', '$' RETURNING int DEFAULT 11 ON ERROR);
+%=
+11
+%%
+SELECT JSON_QUERY(jsonb '["x"]', '$' RETURNING int[] DEFAULT '{11}' ON ERROR);
+%=
+{11}
+%%
+SELECT JSON_VALUE(jsonb '"x"', '$' RETURNING queryfuncs_int DEFAULT 11 ON ERROR);
+%=
+11
+%%
+SELECT JSON_QUERY(jsonb '["x"]', '$' RETURNING queryfuncs_int[] DEFAULT '{11}' ON ERROR);
+%=
+{11}
+%%
+CREATE TYPE compcoalesce AS (a int, b queryfuncs_int);
+%=
+%%
+SELECT JSON_QUERY(jsonb '{"a": "x"}', '$' RETURNING compcoalesce);
+%=
+<null>
+%%
+SELECT JSON_QUERY(jsonb '{"a": 1, "b": 11}', '$' RETURNING compcoalesce);
+%=
+(1,11)
+%%
+SELECT JSON_QUERY(jsonb '{"a": 1, "b": "B"}', '$' RETURNING compcoalesce);
+%=
+<null>
+%%
+SELECT JSON_QUERY(jsonb '{"a": 1, "b": 0}', '$' RETURNING compcoalesce);
+%=
+!22012 division by zero
+%%
+DROP TYPE compcoalesce;
+%=
+%%
+DROP DOMAIN queryfuncs_int;
+%=
+%%
+CREATE DOMAIN queryfuncs_char2 AS char(2);
+%=
+%%
+CREATE DOMAIN queryfuncs_char2_chk AS char(2) CHECK (VALUE NOT IN ('12'));
+%=
+%%
+SELECT JSON_QUERY(jsonb '123', '$' RETURNING queryfuncs_char2 ERROR ON ERROR);
+%=
+!22001 value too long for type character(2)
+%%
+SELECT JSON_QUERY(jsonb '123', '$' RETURNING queryfuncs_char2 DEFAULT '1' ON ERROR);
+%=
+1 
+%%
+SELECT JSON_QUERY(jsonb '123', '$' RETURNING queryfuncs_char2_chk ERROR ON ERROR);
+%=
+!22001 value too long for type character(2)
+%%
+SELECT JSON_QUERY(jsonb '123', '$' RETURNING queryfuncs_char2_chk DEFAULT '1' ON ERROR);
+%=
+1 
+%%
+SELECT JSON_VALUE(jsonb '123', '$' RETURNING queryfuncs_char2 ERROR ON ERROR);
+%=
+!22001 value too long for type character(2)
+%%
+SELECT JSON_VALUE(jsonb '123', '$' RETURNING queryfuncs_char2 DEFAULT 1 ON ERROR);
+%=
+1 
+%%
+SELECT JSON_VALUE(jsonb '123', '$' RETURNING queryfuncs_char2_chk ERROR ON ERROR);
+%=
+!22001 value too long for type character(2)
+%%
+SELECT JSON_VALUE(jsonb '123', '$' RETURNING queryfuncs_char2_chk DEFAULT 1 ON ERROR);
+%=
+1 
+%%
+DROP DOMAIN queryfuncs_char2, queryfuncs_char2_chk;
+%=
+%%
+CREATE DOMAIN queryfuncs_d_varbit3 AS varbit(3) CHECK (VALUE <> '01');
+%=
+%%
+SELECT JSON_VALUE(jsonb '1234', '$' RETURNING queryfuncs_d_varbit3  DEFAULT '111111' ON ERROR);
+%=
+!22001 bit string too long for type bit varying(3)
+%%
+SELECT JSON_VALUE(jsonb '1234', '$' RETURNING queryfuncs_d_varbit3  DEFAULT '010' ON ERROR);
+%=
+010
+%%
+SELECT JSON_VALUE(jsonb '1234', '$' RETURNING queryfuncs_d_varbit3  DEFAULT '01' ON ERROR);
+%=
+!42804 could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
+detail value for domain queryfuncs_d_varbit3 violates check constraint "queryfuncs_d_varbit3_check"
+%%
+SELECT JSON_VALUE(jsonb '"111"', '$'  RETURNING bit(2) ERROR ON ERROR);
+%=
+!22026 bit string length 3 does not match type bit(2)
+%%
+SELECT JSON_VALUE(jsonb '1234', '$' RETURNING bit(3)  DEFAULT 1 ON ERROR);
+%=
+!42846 cannot cast behavior expression of type integer to bit
+hint You will need to explicitly cast the expression to type bit.
+%%
+SELECT JSON_VALUE(jsonb '1234', '$' RETURNING bit(3)  DEFAULT 1::bit(3) ON ERROR);
+%=
+001
+%%
+SELECT JSON_VALUE(jsonb '"111"', '$.a'  RETURNING bit(3) DEFAULT '1111' ON EMPTY);
+%=
+!22026 bit string length 4 does not match type bit(3)
+%%
+DROP DOMAIN queryfuncs_d_varbit3;
+%=
+%%
+SELECT JSON_VALUE('null', '$' RETURNING jsonb), JSON_VALUE('123', '$' RETURNING jsonb);
+%=
+<null>|123
+%%
+SELECT JSON_VALUE(x, '$' RETURNING jsonb) FROM (VALUES ('1'::jsonb), ('null'), ('2')) v(x);
+%=
+1
+<null>
+2
+%%
+SELECT JSON_VALUE(x, '$' RETURNING json) FROM (VALUES ('1'::json), ('null'), ('2')) v(x);
+%=
+1
+<null>
+2
+%%
+SELECT JSON_VALUE(x, '$.a' RETURNING jsonb) FROM (VALUES ('{"a": 1}'::jsonb), ('{}'), ('{"a": 2}')) v(x);
+%=
+1
+<null>
+2
+%%
+SELECT JSON_VALUE(x, 'strict $.a' RETURNING jsonb) FROM (VALUES ('{"a": 1}'::jsonb), ('[]'), ('{"a": 2}')) v(x);
+%=
+1
+<null>
+2
+%%
+SELECT JSON_VALUE(x, '$' RETURNING jsonb) FROM (VALUES ('1'::jsonb), (NULL), ('2')) v(x);
+%=
+1
+<null>
+2
+%%

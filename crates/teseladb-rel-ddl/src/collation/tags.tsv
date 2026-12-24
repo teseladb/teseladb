@@ -1,0 +1,138 @@
+	und
+und	und
+root	und
+en	en
+en_US	en-US
+en-US	en-US
+EN_us	en-US
+en_US.UTF-8	en-US
+en_US.utf8	en-US
+en_US_POSIX	en-US-u-va-posix
+C	!ERROR:  could not convert locale name "C" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+POSIX	!ERROR:  ICU locale "posix" has unknown language "posix"
+c	!ERROR:  could not convert locale name "c" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+de@collation=phonebook	de-u-co-phonebk
+de-u-co-phonebk	de-u-co-phonebk
+de_DE@euro	!ERROR:  could not convert locale name "de_DE@euro" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+@colStrength=primary;colCaseLevel=yes	und-u-kc-ks-level1
+@colStrength=secondary	und-u-ks-level2
+@colNumeric=yes	und-u-kn
+@colNumeric=lower	!ERROR:  could not open collator for locale "und-u-kn-lower": U_ILLEGAL_ARGUMENT_ERROR
+@colBackwards=yes	und-u-kb
+@colCaseFirst=lower	und-u-kf-lower
+@colCaseFirst=upper	und-u-kf-upper
+@colAlternate=shifted	und-u-ka-shifted
+@colNormalization=yes	und-u-kk
+en-u-ks-level1	en-u-ks-level1
+und-u-kf-upper	und-u-kf-upper
+und-u-ks-level2	und-u-ks-level2
+en-u-kn-true	en-u-kn
+en-u-kn	en-u-kn
+en-u-kn-false	en-u-kn-false
+en-u-kb-true	en-u-kb
+sr_Latn_RS	sr-Latn-RS
+sr-latn-rs	sr-Latn-RS
+zh_Hant_TW	zh-Hant-TW
+zh_TW	zh-TW
+zh-Hans-u-co-pinyin	zh-Hans-u-co-pinyin
+zh_CN@collation=stroke	zh-CN-u-co-stroke
+nonsense	!ERROR:  ICU locale "nonsense" has unknown language "nonsense"
+nonsense-nowhere	!ERROR:  ICU locale "nonsense-nowhere" has unknown language "nonsense"
+nonsense_nowhere	!ERROR:  ICU locale "nonsense-nowhere" has unknown language "nonsense"
+@nonsense=yes	!ERROR:  could not convert locale name "@nonsense=yes" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+@colStrength=primary;nonsense=yes	!ERROR:  could not convert locale name "@colStrength=primary;nonsense=yes" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+@colStrength=bogus	!ERROR:  could not open collator for locale "und-u-ks-bogus": U_ILLEGAL_ARGUMENT_ERROR
+en-u-ks-bogus	!ERROR:  could not open collator for locale "en-u-ks-bogus": U_ILLEGAL_ARGUMENT_ERROR
+en-u-zz-abc	en-u-zz-abc
+en-x-icu	en-x-icu
+x-icu	und-x-icu
+de-1996	de-1996
+de_DE_1901	de-DE-1901
+sl_rozaj_biske	sl-biske-rozaj
+ca_ES_VALENCIA	ca-ES-valencia
+es-419	es-419
+es_419	es-419
+es__TRADITIONAL	!ERROR:  could not convert locale name "es__TRADITIONAL" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+es@collation=traditional	es-u-co-trad
+en@colReorder=grek-latn	en-u-kr-grek-latn
+en-u-kr-grek-latn	en-u-kr-grek-latn
+en-u-kv-space	en-u-kv-space
+@kv=space	und-u-kv-space
+@co=phonebk	und-u-co-phonebk
+en_US_	en-US
+en__POSIX	en-u-va-posix
+i-klingon	!ERROR:  ICU locale "tlh" has unknown language "tlh"
+iw_IL	he-IL
+he	he
+in_ID	id-ID
+ji	yi
+no	no
+nb	nb
+nn_NO	nn-NO
+no_NO_NY	!ERROR:  could not convert locale name "no_NO_NY" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+sh	!ERROR:  ICU locale "sh" has unknown language "sh"
+tl	!ERROR:  ICU locale "tl" has unknown language "tl"
+mo	ro
+a	!ERROR:  could not convert locale name "a" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+ab	!ERROR:  ICU locale "ab" has unknown language "ab"
+abc	!ERROR:  ICU locale "abc" has unknown language "abc"
+abcd	!ERROR:  ICU locale "abcd" has unknown language "abcd"
+abcde	!ERROR:  ICU locale "abcde" has unknown language "abcde"
+12	!ERROR:  could not convert locale name "12" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+en-12	!ERROR:  could not convert locale name "en-12" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+en-US-u-co-search	en-US-u-co-search
+en-u-attr-ks-level1	en-u-attr-ks-level1
+en-u-ks-level1-kn-true	en-u-kn-ks-level1
+en-u-kn-true-ks-level1	en-u-kn-ks-level1
+en-u-ks-level1-ks-level2	en-u-ks-level1
+en-t-de	en-t-de
+en-t-de-t0-und	en-t-de-t0-und
+en-a-foo	en-a-foo
+en-US-x-foo-bar	en-US-x-foo-bar
+en@x=foo	en-x-foo
+en@currency=EUR	en-u-cu-eur
+en@calendar=gregorian;collation=standard	en-u-ca-gregory-co-standard
+en-u-ca-gregory-co-standard	en-u-ca-gregory-co-standard
+en@numbers=latn	en-u-nu-latn
+  en	!ERROR:  could not convert locale name "  en" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+en us	!ERROR:  could not convert locale name "en us" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+en@	en
+en@collation	!ERROR:  could not convert locale name "en@collation" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+en@collation=	!ERROR:  could not convert locale name "en@collation=" to language tag: U_INVALID_FORMAT_ERROR
+en;	!ERROR:  could not convert locale name "en;" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+@	und
+_US	und-US
+__POSIX	und-u-va-posix
+und_US	und-US
+root@colStrength=primary	root-u-ks-level1
+und-u-co-emoji	und-u-co-emoji
+en-u-co-eor	en-u-co-eor
+zz	!ERROR:  ICU locale "zz" has unknown language "zz"
+zz_ZZ	!ERROR:  ICU locale "zz-ZZ" has unknown language "zz"
+en_ZZ	en-ZZ
+xx	!ERROR:  ICU locale "xx" has unknown language "xx"
+qaa	!ERROR:  ICU locale "qaa" has unknown language "qaa"
+art-lojban	!ERROR:  ICU locale "jbo" has unknown language "jbo"
+cel-gaulish	!ERROR:  ICU locale "cel-gaulish" has unknown language "cel"
+zh-min-nan	!ERROR:  ICU locale "nan" has unknown language "nan"
+en-GB-oed	!ERROR:  could not convert locale name "en-GB-oed" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+sgn-BE-FR	!ERROR:  could not convert locale name "sgn-BE-FR" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+zh-cmn-Hans	!ERROR:  could not convert locale name "zh-cmn-Hans" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+cmn	!ERROR:  ICU locale "cmn" has unknown language "cmn"
+yue	yue
+hak-CN	!ERROR:  ICU locale "hak-CN" has unknown language "hak"
+aaa	!ERROR:  ICU locale "aaa" has unknown language "aaa"
+en-US-US	!ERROR:  could not convert locale name "en-US-US" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+en-Latn-Latn	!ERROR:  could not convert locale name "en-Latn-Latn" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+und-u-kf-false	und-u-kf-false
+und-u-kk-true	und-u-kk
+und-u-kc-true-ks-level1	und-u-kc-ks-level1
+@colStrength=1	!ERROR:  could not convert locale name "@colStrength=1" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+@colStrength=tertiary	und-u-ks-level3
+@colStrength=quaternary	und-u-ks-level4
+@colStrength=identical	und-u-ks-identic
+@colAlternate=non-ignorable	und-u-ka-noignore
+@colHiraganaQuaternary=yes	!ERROR:  could not open collator for locale "und-u-kh": U_UNSUPPORTED_ERROR
+@timezone=utc	und-u-tz-utc
+en_US@hours=h12;ls=strict	en-US-u-hc-h12-ls-strict
+DE-DE-U-CO-PHONEBK	de-DE-u-co-phonebk

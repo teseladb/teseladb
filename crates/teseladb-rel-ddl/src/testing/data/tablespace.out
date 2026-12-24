@@ -1,0 +1,117 @@
+> create role lane030_r;
+> create role lane030_c createdb;
+> create tablespace lane030_s location '';
+ERROR:  tablespace location must be an absolute path
+> create tablespace lane030_s location 'relative';
+ERROR:  tablespace location must be an absolute path
+> create tablespace lane030_s location '/a''b';
+ERROR:  tablespace location cannot contain single quotes
+> create tablespace pg_mine location '/tmp/a';
+ERROR:  unacceptable tablespace name "pg_mine"
+DETAIL:  The prefix "pg_" is reserved for system tablespaces.
+> create tablespace pg_default location '/tmp/a';
+ERROR:  unacceptable tablespace name "pg_default"
+DETAIL:  The prefix "pg_" is reserved for system tablespaces.
+> create tablespace lane030_s location '/tmp/a' with (nonsense = 1);
+ERROR:  unrecognized parameter "nonsense"
+> create tablespace lane030_s location '/tmp/a' with (random_page_cost = 'x');
+ERROR:  invalid value for floating point option "random_page_cost": x
+> \as lane030_r
+> create tablespace lane030_s location '';
+ERROR:  permission denied to create tablespace "lane030_s"
+HINT:  Must be superuser to create a tablespace.
+> drop tablespace pg_default;
+ERROR:  must be owner of tablespace pg_default
+> alter tablespace pg_default rename to other;
+ERROR:  permission denied for tablespace pg_default
+> alter tablespace pg_default set (seq_page_cost = 1);
+ERROR:  must be owner of tablespace pg_default
+> \as
+> set allow_in_place_tablespaces = on;
+> create tablespace lane030_s owner lane030_r location '' with (random_page_cost = 1.5);
+> create tablespace lane030_s location '';
+ERROR:  tablespace "lane030_s" already exists
+> create tablespace lane030_t location '';
+> drop role lane030_r;
+ERROR:  role "lane030_r" cannot be dropped because some objects depend on it
+DETAIL:  owner of tablespace lane030_s
+> \spc lane030_s
+spc lane030_s|lane030_r|random_page_cost=1.5
+> alter tablespace lane030_s set (seq_page_cost = 2, random_page_cost = 3);
+> \spc lane030_s
+spc lane030_s|lane030_r|seq_page_cost=2,random_page_cost=3
+> alter tablespace lane030_s reset (random_page_cost, seq_page_cost);
+> \spc lane030_s
+spc lane030_s|lane030_r
+> alter tablespace lane030_s set (nonsense = 3);
+ERROR:  unrecognized parameter "nonsense"
+> alter tablespace lane030_s reset (seq_page_cost = 3);
+ERROR:  RESET must not include values for parameters
+> alter tablespace lane030_s rename to pg_other;
+ERROR:  unacceptable tablespace name "pg_other"
+DETAIL:  The prefix "pg_" is reserved for system tablespaces.
+> alter tablespace lane030_s rename to lane030_t;
+ERROR:  tablespace "lane030_t" already exists
+> alter tablespace lane030_s rename to lane030_u;
+> alter tablespace lane030_s set (seq_page_cost = 2);
+ERROR:  tablespace "lane030_s" does not exist
+> alter tablespace lane030_u owner to lane030_c;
+> \spc lane030_u
+spc lane030_u|lane030_c
+> alter tablespace lane030_u rename to lane030_s;
+> drop tablespace pg_default;
+ERROR:  permission denied for tablespace pg_default
+> drop tablespace nospace;
+ERROR:  tablespace "nospace" does not exist
+> drop tablespace if exists nospace;
+NOTICE:  tablespace "nospace" does not exist, skipping
+> create schema lane030;
+> create table lane030.a (i int primary key, t text) tablespace lane030_s;
+> create table lane030.p (i int) partition by list (i) tablespace lane030_s;
+> create table lane030.b (i int);
+> create index b_i on lane030.b (i) tablespace lane030_s;
+> drop tablespace lane030_s;
+ERROR:  tablespace "lane030_s" cannot be dropped because some objects depend on it
+DETAIL:  tablespace for table lane030.p
+> alter table all in tablespace nospace set tablespace pg_default;
+ERROR:  tablespace "nospace" does not exist
+> alter table all in tablespace lane030_s set tablespace nospace;
+ERROR:  tablespace "nospace" does not exist
+> alter table all in tablespace lane030_s set tablespace pg_global;
+ERROR:  cannot move relations in to or out of pg_global tablespace
+> alter table all in tablespace lane030_s set tablespace lane030_s;
+> alter table all in tablespace lane030_s owned by lane030_r set tablespace lane030_t;
+NOTICE:  no matching relations in tablespace "lane030_s" found
+> alter materialized view all in tablespace lane030_s set tablespace lane030_t;
+NOTICE:  no matching relations in tablespace "lane030_s" found
+> alter table all in tablespace lane030_s set tablespace lane030_t nowait;
+> \in lane030.a
+in lane030_t
+> \in lane030.p
+in lane030_t
+> \in lane030.a_pkey
+in -
+> \in lane030.b_i
+in lane030_s
+> \as lane030_r
+> alter table all in tablespace lane030_s set tablespace lane030_t;
+ERROR:  permission denied for tablespace lane030_t
+> alter index all in tablespace lane030_s set tablespace pg_default;
+ERROR:  must be owner of index b_i
+> \as
+> alter index all in tablespace lane030_s set tablespace pg_default;
+> \in lane030.b_i
+in -
+> drop tablespace lane030_s;
+> drop tablespace lane030_t;
+ERROR:  tablespace "lane030_t" cannot be dropped because some objects depend on it
+DETAIL:  tablespace for table lane030.p
+> alter table lane030.p set tablespace pg_default;
+> alter table all in tablespace lane030_t owned by current_user set tablespace pg_default;
+> drop schema lane030 cascade;
+NOTICE:  drop cascades to 3 other objects
+DETAIL:  drop cascades to table lane030.a
+drop cascades to table lane030.p
+drop cascades to table lane030.b
+> drop tablespace lane030_t;
+> drop role lane030_r, lane030_c;

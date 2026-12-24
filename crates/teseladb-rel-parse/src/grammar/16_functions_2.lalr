@@ -1,0 +1,78 @@
+// Functions, procedures, casts and REINDEX.
+
+%type <Node> ReindexStmt
+ReindexStmt
+    : REINDEX opt_utility_option_list reindex_target_relation opt_concurrently qualified_name
+        {
+            let mut n = ReindexStmt {
+                kind: enum_of($3)?,
+                relation: $5,
+                params: $2,
+                ..ReindexStmt::default()
+            };
+            if $4 {
+                n.params = append(n.params, def_elem("concurrently", None, @4).into());
+            }
+            Some(n.into())
+        }
+    | REINDEX opt_utility_option_list SCHEMA opt_concurrently name
+        {
+            let mut n = ReindexStmt {
+                kind: ReindexObjectType::ReindexObjectSchema,
+                name: $5,
+                params: $2,
+                ..ReindexStmt::default()
+            };
+            if $4 {
+                n.params = append(n.params, def_elem("concurrently", None, @4).into());
+            }
+            Some(n.into())
+        }
+    | REINDEX opt_utility_option_list reindex_target_all opt_concurrently opt_single_name
+        {
+            let mut n = ReindexStmt {
+                kind: enum_of($3)?,
+                name: $5,
+                params: $2,
+                ..ReindexStmt::default()
+            };
+            if $4 {
+                n.params = append(n.params, def_elem("concurrently", None, @4).into());
+            }
+            Some(n.into())
+        }
+    ;
+
+%type <Int> reindex_target_relation
+reindex_target_relation
+    : INDEX { ReindexObjectType::ReindexObjectIndex as i32 }
+    | TABLE { ReindexObjectType::ReindexObjectTable as i32 }
+    ;
+
+%type <Int> reindex_target_all
+reindex_target_all
+    : SYSTEM_P { ReindexObjectType::ReindexObjectSystem as i32 }
+    | DATABASE { ReindexObjectType::ReindexObjectDatabase as i32 }
+    ;
+
+%type <Node> AlterTblSpcStmt
+AlterTblSpcStmt
+    : ALTER TABLESPACE name SET reloptions
+        {
+            Some(
+                AlterTableSpaceOptionsStmt {
+                    tablespacename: $3,
+                    options: $5,
+                    ..AlterTableSpaceOptionsStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TABLESPACE name RESET reloptions
+        {
+            Some(
+                AlterTableSpaceOptionsStmt { tablespacename: $3, options: $5, is_reset: true }
+                    .into(),
+            )
+        }
+    ;

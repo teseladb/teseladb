@@ -1,0 +1,623 @@
+-- case
+function f(a int) returns int
+begin
+  return a + 1;
+end
+call select * from f(1)
+=> ROW	2
+call select * from f(null)
+=> ROW	<null>
+-- case
+function f(a int) returns text
+begin
+  return a;
+end
+call select * from f(7)
+=> ROW	7
+-- case
+function f(a text) returns int
+begin
+  return a;
+end
+call select * from f('12')
+=> ROW	12
+call select * from f('abc')
+=> ERROR	22P02	invalid input syntax for type integer: "abc"			PL/pgSQL function f(text) while casting return value to function's return type							
+-- case
+function f() returns int
+begin
+  return 'abc';
+end
+call select * from f()
+=> ERROR	22P02	invalid input syntax for type integer: "abc"			PL/pgSQL function f() while casting return value to function's return type							
+-- case
+function f(a int) returns int
+begin
+  if a > 0 then return 1; end if;
+end
+call select * from f(1)
+=> ROW	1
+call select * from f(0)
+=> ERROR	2F005	control reached end of function without RETURN			PL/pgSQL function f(integer)							
+-- case
+function f() returns void
+begin
+  raise notice 'x';
+end
+call select * from f()
+=> NOTICE	00000	x			PL/pgSQL function f() line 3 at RAISE							
+=> ROW	
+-- case
+function f() returns void
+begin
+  return;
+end
+call select * from f()
+=> ROW	
+-- case
+function f(a int, out b int, out c text) returns record
+begin
+  b := a * 2;
+  c := 'x' || a;
+end
+call select * from f(4)
+=> ROW	8	x4
+-- case
+function f(a int, out b int) returns int
+begin
+  b := a * 2;
+  return;
+end
+call select * from f(4)
+=> ROW	8
+-- case
+function f(inout a int, inout b text) returns record
+begin
+  a := a + 1;
+end
+call select * from f(4, 'q')
+=> ROW	5	q
+-- case
+function f(n int) returns setof int
+begin
+  for i in 1..n loop
+    return next i;
+  end loop;
+  return;
+end
+call select * from f(3)
+=> ROW	1
+=> ROW	2
+=> ROW	3
+call select * from f(0)
+-- case
+function f() returns setof text
+begin
+  return next 1;
+  return next 'b';
+  return next null;
+end
+call select * from f()
+=> ROW	1
+=> ROW	b
+=> ROW	<null>
+-- case
+function f() returns setof int
+begin
+  return next 'abc';
+end
+call select * from f()
+=> ERROR	22P02	invalid input syntax for type integer: "abc"			PL/pgSQL function f() line 3 at RETURN NEXT							
+-- case
+function f() returns setof int
+declare n int;
+begin
+  return query values (1), (2);
+  get diagnostics n = row_count;
+  raise notice '% %', n, found;
+  return query select 3 where false;
+  raise notice '%', found;
+  return query execute 'select $1' using 5;
+end
+call select * from f()
+=> NOTICE	00000	2 t			PL/pgSQL function f() line 6 at RAISE							
+=> NOTICE	00000	f			PL/pgSQL function f() line 8 at RAISE							
+=> ROW	1
+=> ROW	2
+=> ROW	5
+-- case
+function f() returns setof int
+begin
+  return query select 'a'::text;
+end
+call select * from f()
+=> ERROR	42804	structure of query does not match function result type	Returned type text does not match expected type integer in column "" (position 1).		SQL statement "select 'a'::text"\nPL/pgSQL function f() line 3 at RETURN QUERY							
+-- case
+function f() returns setof int
+begin
+  return query select 1, 2;
+end
+call select * from f()
+=> ERROR	42804	structure of query does not match function result type	Number of returned columns (2) does not match expected column count (1).		SQL statement "select 1, 2"\nPL/pgSQL function f() line 3 at RETURN QUERY							
+-- case
+function f() returns setof int
+begin
+  return query execute 'select ''a''::text';
+end
+call select * from f()
+=> ERROR	42804	structure of query does not match function result type	Returned type text does not match expected type integer in column "" (position 1).		SQL statement "select 'a'::text"\nPL/pgSQL function f() line 3 at RETURN QUERY							
+-- case
+function f() returns setof int
+begin
+  return query execute '';
+end
+call select * from f()
+=> ERROR	42601	empty query does not return tuples			PL/pgSQL function f() line 3 at RETURN QUERY							
+-- case
+function f(n int, out a int, out b text) returns setof record
+begin
+  for i in 1..n loop
+    a := i;
+    b := 'v' || i;
+    return next;
+  end loop;
+  return query select 10, 'q'::text;
+  return query select 10, 20;
+end
+call select * from f(2)
+=> ERROR	42804	structure of query does not match function result type	Returned type integer does not match expected type text in column "b" (position 2).		SQL statement "select 10, 20"\nPL/pgSQL function f(integer) line 9 at RETURN QUERY							
+-- case
+function f() returns setof record
+declare r record;
+begin
+  return next row(1, 'a'::text);
+  r := row(2, 'b'::text);
+  return next r;
+  return query select 3, 'c'::text;
+end
+call select * from f() as t(a int, b text)
+=> ROW	1	a
+=> ROW	2	b
+=> ROW	3	c
+call select * from f() as t(a int, b int)
+=> ERROR	42804	returned record type does not match expected record type	Returned type text does not match expected type integer in column "b" (position 2).		PL/pgSQL function f() line 4 at RETURN NEXT							
+call select * from f() as t(a int)
+=> ERROR	42804	returned record type does not match expected record type	Number of returned columns (2) does not match expected column count (1).		PL/pgSQL function f() line 4 at RETURN NEXT							
+-- case
+function f() returns setof record
+declare r record;
+begin
+  r := row(2);
+  return next r;
+end
+call select * from f() as t(a int, b text)
+=> ERROR	42804	wrong record type supplied in RETURN NEXT	Number of returned columns (1) does not match expected column count (2).		PL/pgSQL function f() line 5 at RETURN NEXT							
+-- case
+function f() returns setof record
+declare r record;
+begin
+  return next r;
+end
+call select * from f() as t(a int, b text)
+=> ERROR	55000	record "r" is not assigned yet	The tuple structure of a not-yet-assigned record is indeterminate.		PL/pgSQL function f() line 4 at RETURN NEXT							
+-- case
+function f() returns record
+begin
+  return row(1, 'a'::text);
+end
+call select * from f() as t(a int, b text)
+=> ROW	1	a
+call select * from f() as t(a int, b int)
+=> ERROR	42804	returned record type does not match expected record type	Returned type text does not match expected type integer in column "b" (position 2).		PL/pgSQL function f() while casting return value to function's return type							
+call select * from f() as t(a int)
+=> ERROR	42804	returned record type does not match expected record type	Number of returned columns (2) does not match expected column count (1).		PL/pgSQL function f() while casting return value to function's return type							
+call select f()
+=> ROW	(1,a)
+-- case
+function f() returns record
+begin
+  return 1;
+end
+call select * from f() as t(a int)
+=> ERROR	42804	cannot return non-composite value from function returning composite type			PL/pgSQL function f() line 3 at RETURN							
+-- case
+function f() returns record
+declare r record;
+begin
+  return r;
+end
+call select * from f() as t(a int, b text)
+=> ROW	<null>	<null>
+-- case
+function f() returns record
+begin
+  return null;
+end
+call select * from f() as t(a int, b text)
+=> ROW	<null>	<null>
+-- case
+function f() returns record
+declare x int := 1;
+begin
+  return x;
+end
+call select * from f() as t(a int, b text)
+=> ERROR	42804	cannot return non-composite value from function returning composite type			PL/pgSQL function f() line 4 at RETURN							
+-- case
+table tt(a int, b text)
+function f(x int) returns tt
+declare r tt;
+begin
+  r.a := x;
+  r.b := x + 1;
+  return r;
+end
+call select * from f(1)
+=> ROW	1	2
+-- case
+table tt(a int, b text)
+function f(x int) returns tt
+declare r record;
+begin
+  if x = 1 then
+    r := row(x, 'z'::text);
+  elsif x = 2 then
+    r := row(x);
+  else
+    r := row(x, 3);
+  end if;
+  return r;
+end
+call select * from f(1)
+=> ROW	1	z
+call select * from f(2)
+=> ERROR	42804	returned record type does not match expected record type	Number of returned columns (1) does not match expected column count (2).		PL/pgSQL function f(integer) while casting return value to function's return type							
+call select * from f(3)
+=> ERROR	42804	returned record type does not match expected record type	Returned type integer does not match expected type text in column "b" (position 2).		PL/pgSQL function f(integer) while casting return value to function's return type							
+-- case
+table tt(a int, b text)
+function f() returns setof tt
+declare r tt;
+begin
+  for r in values (1, 'a'), (2, 'b') loop
+    return next r;
+  end loop;
+  r := row(3, 4);
+  return next r;
+  r := null;
+  return next r;
+  return next row(5, 'e'::text)::tt;
+end
+call select * from f()
+=> ROW	1	a
+=> ROW	2	b
+=> ROW	3	4
+=> ROW	<null>	<null>
+=> ROW	5	e
+-- case
+table tt(a int, b text)
+function f() returns void
+declare r tt;
+begin
+  raise notice '% %', r, r.a;
+  r.a := 5;
+  raise notice '%', r;
+  select 1, 2, 3 into r;
+  raise notice '%', r;
+  select 1 into r;
+  raise notice '%', r;
+  r := 'x';
+end
+call select * from f()
+=> NOTICE	00000	<NULL> <NULL>			PL/pgSQL function f() line 4 at RAISE							
+=> NOTICE	00000	(5,)			PL/pgSQL function f() line 6 at RAISE							
+=> NOTICE	00000	(1,2)			PL/pgSQL function f() line 8 at RAISE							
+=> NOTICE	00000	(1,)			PL/pgSQL function f() line 10 at RAISE							
+=> ERROR	22P02	malformed record literal: "x"	Missing left parenthesis.		PL/pgSQL function f() line 11 at assignment						6	r := 'x'
+-- case
+table tt(a int, b text)
+function f(r tt) returns int
+begin
+  raise notice '%', r;
+  return r.a;
+end
+call select * from f(row(1, 'a')::tt)
+=> NOTICE	00000	(1,a)			PL/pgSQL function f(tt) line 3 at RAISE							
+=> ROW	1
+call select * from f(null)
+=> NOTICE	00000	<NULL>			PL/pgSQL function f(tt) line 3 at RAISE							
+=> ROW	<null>
+-- case
+function f(a int) returns int
+begin
+  if a = 0 then
+    return 1 / a;
+  end if;
+  return f(a - 1);
+end
+call select * from f(2)
+=> ERROR	22012	division by zero			PL/pgSQL function f(integer) line 4 at RETURN\nPL/pgSQL expression "f(a - 1)"\nPL/pgSQL function f(integer) line 6 at RETURN\nPL/pgSQL function f(integer) line 6 at RETURN							
+-- case
+function g(a int) returns int
+declare c text;
+begin
+  get diagnostics c = pg_context;
+  raise notice '%', c;
+  raise warning 'here';
+  return a;
+end
+function f() returns int
+declare x int;
+begin
+  x := g(1);
+  perform g(2);
+  select g(3) into x;
+  return g(4);
+end
+call select * from f()
+=> NOTICE	00000	PL/pgSQL function g(integer) line 4 at GET DIAGNOSTICS\nPL/pgSQL function f() line 4 at assignment			PL/pgSQL function g(integer) line 5 at RAISE\nPL/pgSQL function f() line 4 at assignment							
+=> WARNING	01000	here			PL/pgSQL function g(integer) line 6 at RAISE\nPL/pgSQL function f() line 4 at assignment							
+=> NOTICE	00000	PL/pgSQL function g(integer) line 4 at GET DIAGNOSTICS\nSQL statement "SELECT g(2)"\nPL/pgSQL function f() line 5 at PERFORM			PL/pgSQL function g(integer) line 5 at RAISE\nSQL statement "SELECT g(2)"\nPL/pgSQL function f() line 5 at PERFORM							
+=> WARNING	01000	here			PL/pgSQL function g(integer) line 6 at RAISE\nSQL statement "SELECT g(2)"\nPL/pgSQL function f() line 5 at PERFORM							
+=> NOTICE	00000	PL/pgSQL function g(integer) line 4 at GET DIAGNOSTICS\nSQL statement "select g(3)"\nPL/pgSQL function f() line 6 at SQL statement			PL/pgSQL function g(integer) line 5 at RAISE\nSQL statement "select g(3)"\nPL/pgSQL function f() line 6 at SQL statement							
+=> WARNING	01000	here			PL/pgSQL function g(integer) line 6 at RAISE\nSQL statement "select g(3)"\nPL/pgSQL function f() line 6 at SQL statement							
+=> NOTICE	00000	PL/pgSQL function g(integer) line 4 at GET DIAGNOSTICS\nPL/pgSQL function f() line 7 at RETURN			PL/pgSQL function g(integer) line 5 at RAISE\nPL/pgSQL function f() line 7 at RETURN							
+=> WARNING	01000	here			PL/pgSQL function g(integer) line 6 at RAISE\nPL/pgSQL function f() line 7 at RETURN							
+=> ROW	4
+-- case
+function g() returns int
+begin
+  raise exception 'inner' using hint = 'h';
+end
+function f() returns int
+declare c text;
+begin
+  begin
+    perform g();
+  exception when raise_exception then
+    get stacked diagnostics c = pg_exception_context;
+    raise notice '%', c;
+  end;
+  begin
+    return g();
+  exception when others then
+    get stacked diagnostics c = pg_exception_context;
+    raise notice '%', c;
+    raise;
+  end;
+end
+call select * from f()
+=> NOTICE	00000	PL/pgSQL function g() line 3 at RAISE\nSQL statement "SELECT g()"\nPL/pgSQL function f() line 5 at PERFORM			PL/pgSQL function f() line 8 at RAISE							
+=> NOTICE	00000	PL/pgSQL function g() line 3 at RAISE\nPL/pgSQL function f() line 11 at RETURN			PL/pgSQL function f() line 14 at RAISE							
+=> ERROR	P0001	inner		h	PL/pgSQL function g() line 3 at RAISE\nPL/pgSQL function f() line 11 at RETURN							
+-- case
+function f(a int) returns int
+declare b int := 1 / a; c int := 2;
+begin
+  return b;
+exception when division_by_zero then
+  return -1;
+end
+call select * from f(1)
+=> ROW	1
+call select * from f(0)
+=> ERROR	22012	division by zero			PL/pgSQL function f(integer) line 2 during statement block local variable initialization							
+-- case
+function f(a int) returns int
+begin
+  begin
+    return 1 / a;
+  exception when division_by_zero then
+    return -1;
+  end;
+end
+call select * from f(1)
+=> ROW	1
+call select * from f(0)
+=> ROW	-1
+-- case
+function f(a anyelement) returns anyelement
+declare b a%type; c alias for $1;
+begin
+  b := a;
+  raise notice '%', c;
+  return b;
+end
+call select * from f(1)
+=> NOTICE	00000	1			PL/pgSQL function f(anyelement) line 5 at RAISE							
+=> ROW	1
+call select * from f('x'::text)
+=> NOTICE	00000	x			PL/pgSQL function f(anyelement) line 5 at RAISE							
+=> ROW	x
+-- case
+function f(a anyelement, out b anyelement, out c anyarray) returns record
+begin
+  b := a;
+  c := array[a, a];
+end
+call select * from f(1)
+=> ROW	1	{1,1}
+call select * from f('x'::text)
+=> ROW	x	{x,x}
+-- case
+procedure p(a int, inout b int, inout c text)
+begin
+  raise notice '% % %', a, b, c;
+  b := a + b;
+  c := 'done';
+end
+block
+declare x int := 1; y text;
+begin
+  call p(5, x, y);
+  raise notice '% %', x, y;
+end
+=> NOTICE	00000	5 1 <NULL>			PL/pgSQL function p(integer,integer,text) line 3 at RAISE\nSQL statement "call p(5, x, y)"\nPL/pgSQL function inline_code_block line 4 at CALL							
+=> NOTICE	00000	6 done			PL/pgSQL function inline_code_block line 5 at RAISE							
+block
+declare x int := 1; y text;
+begin
+  call p(5, 1, y);
+end
+=> ERROR	42601	procedure parameter "b" is an output parameter but corresponding argument is not writable			PL/pgSQL function inline_code_block line 4 at CALL							
+block
+declare x int := 1; r record;
+begin
+  r := row(1, 'a'::text);
+  call p(5, x, r.f2);
+  raise notice '% %', x, r;
+end
+=> NOTICE	00000	5 1 a			PL/pgSQL function p(integer,integer,text) line 3 at RAISE\nSQL statement "call p(5, x, r.f2)"\nPL/pgSQL function inline_code_block line 5 at CALL							
+=> NOTICE	00000	6 (1,done)			PL/pgSQL function inline_code_block line 6 at RAISE							
+block
+declare x constant int := 1; y text;
+begin
+  call p(5, x, y);
+end
+=> ERROR	22005	variable "x" is declared CONSTANT			PL/pgSQL function inline_code_block line 4 at CALL							
+-- case
+procedure p(a int)
+begin
+  commit;
+  raise notice 'a %', a;
+  rollback;
+  commit and chain;
+end
+function f() returns int
+begin
+  call p(1);
+  return 1;
+end
+block
+begin
+  call p(1);
+end
+=> NOTICE	00000	a 1			PL/pgSQL function p(integer) line 4 at RAISE\nSQL statement "call p(1)"\nPL/pgSQL function inline_code_block line 3 at CALL							
+block
+begin
+  begin
+    call p(2);
+  end;
+end
+=> NOTICE	00000	a 2			PL/pgSQL function p(integer) line 4 at RAISE\nSQL statement "call p(2)"\nPL/pgSQL function inline_code_block line 4 at CALL							
+block
+begin
+  call p(3);
+exception when others then
+  raise notice '% %', sqlstate, sqlerrm;
+end
+=> NOTICE	00000	2D000 invalid transaction termination			PL/pgSQL function inline_code_block line 5 at RAISE							
+call select * from f()
+=> ERROR	2D000	invalid transaction termination			PL/pgSQL function p(integer) line 3 at COMMIT\nSQL statement "call p(1)"\nPL/pgSQL function f() line 3 at CALL							
+-- case
+procedure p()
+begin
+  return;
+end
+block
+begin
+  call p();
+end
+-- case
+function f() returns void
+begin
+  commit;
+end
+block
+begin
+  perform f();
+end
+=> ERROR	2D000	invalid transaction termination			PL/pgSQL function f() line 3 at COMMIT\nSQL statement "SELECT f()"\nPL/pgSQL function inline_code_block line 3 at PERFORM							
+-- case
+function f(a int) returns int
+begin
+  a := a + 1;
+  $1 := $1 * 2;
+  return f.a;
+end
+call select * from f(4)
+=> ROW	10
+-- case
+function f(a int[]) returns int[]
+declare s int := 0; x int;
+begin
+  foreach x in array a loop s := s + x; end loop;
+  return array[s, null];
+end
+call select * from f(array[1, 2, 3])
+=> ROW	{6,NULL}
+-- case
+function f() returns setof int
+begin
+  return next 1;
+  return next 1/0;
+end
+call select * from f()
+=> ERROR	22012	division by zero			PL/pgSQL expression "1/0"\nPL/pgSQL function f() line 4 at RETURN NEXT							
+-- case
+function g(a int) returns int
+begin return 1/(a-1); end
+block
+declare x int; c text;
+begin
+  for i in 1..3 loop
+    begin
+      x := g(1);
+    exception when others then
+      get stacked diagnostics c = pg_exception_context;
+      raise notice '%', c;
+    end;
+  end loop;
+end
+=> NOTICE	00000	PL/pgSQL function g(integer) line 2 at RETURN\nPL/pgSQL function inline_code_block line 6 at assignment			PL/pgSQL function inline_code_block line 9 at RAISE							
+=> NOTICE	00000	PL/pgSQL expression "1/(a-1)"\nPL/pgSQL function g(integer) line 2 at RETURN\nPL/pgSQL assignment "x := g(1)"\nPL/pgSQL function inline_code_block line 6 at assignment			PL/pgSQL function inline_code_block line 9 at RAISE							
+=> NOTICE	00000	PL/pgSQL expression "1/(a-1)"\nPL/pgSQL function g(integer) line 2 at RETURN\nPL/pgSQL assignment "x := g(1)"\nPL/pgSQL function inline_code_block line 6 at assignment			PL/pgSQL function inline_code_block line 9 at RAISE							
+-- case
+function f() returns setof int
+begin
+  return query select 10 into no_such_table;
+end
+function g() returns setof int
+begin
+  return query execute 'select 10 into no_such_table';
+end
+function h() returns setof int
+begin
+  return query execute 'commit';
+end
+function i() returns setof int
+begin
+  return query execute 'copy t from stdin';
+end
+function j() returns setof int
+begin
+  return query insert into t values (1);
+end
+table t(a int)
+call select * from f()
+=> ERROR	42601	SELECT INTO query does not return tuples			SQL statement "select 10 into no_such_table"\nPL/pgSQL function f() line 3 at RETURN QUERY							
+call select * from g()
+=> ERROR	42601	SELECT INTO query does not return tuples			SQL statement "select 10 into no_such_table"\nPL/pgSQL function g() line 3 at RETURN QUERY							
+call select * from h()
+=> ERROR	42601	COMMIT query does not return tuples			SQL statement "commit"\nPL/pgSQL function h() line 3 at RETURN QUERY							
+call select * from i()
+=> ERROR	42601	COPY query does not return tuples			SQL statement "copy t from stdin"\nPL/pgSQL function i() line 3 at RETURN QUERY							
+call select * from j()
+=> ERROR	42601	INSERT query does not return tuples			SQL statement "insert into t values (1)"\nPL/pgSQL function j() line 3 at RETURN QUERY							
+-- case
+function f(q text) returns int
+declare r record;
+begin
+  execute q into r;
+  return r.a + 1;
+end
+call select * from f('select 1 as a')
+=> ROW	2
+call select * from f('select 2::bigint as a')
+=> ERROR	42804	type of parameter 4 (bigint) does not match that when preparing the plan (integer)			PL/pgSQL function f(text) line 5 at RETURN							
+function g() returns int
+begin
+  return 1;
+end
+call select * from f('select 2::bigint as a')
+=> ERROR	42804	type of parameter 4 (bigint) does not match that when preparing the plan (integer)			PL/pgSQL function f(text) line 5 at RETURN							

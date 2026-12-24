@@ -1,0 +1,337 @@
+// Extended statistics, CREATE TABLE AS, materialized views, sequences and languages.
+
+%type <Node> CreateStatsStmt
+CreateStatsStmt
+    : CREATE STATISTICS opt_qualified_name opt_name_list ON stats_params FROM from_list
+        {
+            Some(
+                CreateStatsStmt {
+                    defnames: $3,
+                    stat_types: $4,
+                    exprs: $6,
+                    relations: $8,
+                    ..CreateStatsStmt::default()
+                }
+                .into(),
+            )
+        }
+    | CREATE STATISTICS IF_P NOT EXISTS any_name opt_name_list ON stats_params FROM from_list
+        {
+            Some(
+                CreateStatsStmt {
+                    defnames: $6,
+                    stat_types: $7,
+                    exprs: $9,
+                    relations: $11,
+                    if_not_exists: true,
+                    ..CreateStatsStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <List> stats_params
+stats_params
+    : stats_param { vec![elem($1)] }
+    | stats_params ',' stats_param { append($1, elem($3)) }
+    ;
+
+%type <StatsElem> stats_param
+stats_param
+    : ColId { Some(Box::new(StatsElem { name: $1, ..StatsElem::default() })) }
+    | func_expr_windowless { Some(Box::new(StatsElem { expr: $1, ..StatsElem::default() })) }
+    | '(' a_expr ')' { Some(Box::new(StatsElem { expr: $2, ..StatsElem::default() })) }
+    ;
+
+%type <Node> AlterStatsStmt
+AlterStatsStmt
+    : ALTER STATISTICS any_name SET STATISTICS set_statistics_value
+        {
+            Some(
+                AlterStatsStmt { defnames: $3, stxstattarget: $6, ..AlterStatsStmt::default() }
+                    .into(),
+            )
+        }
+    | ALTER STATISTICS IF_P EXISTS any_name SET STATISTICS set_statistics_value
+        { Some(AlterStatsStmt { defnames: $5, missing_ok: true, stxstattarget: $8 }.into()) }
+    ;
+
+%type <Node> CreateAsStmt
+CreateAsStmt
+    : CREATE OptTemp TABLE create_as_target AS SelectStmt opt_with_data
+        {
+            let mut n = need($4)?;
+            need_mut(&mut n.rel)?.relpersistence = $2 as u8;
+            n.skip_data = !$7;
+            let ctas = CreateTableAsStmt {
+                query: $6,
+                into: Some(n),
+                objtype: ObjectType::ObjectTable,
+                ..CreateTableAsStmt::default()
+            };
+            Some(ctas.into())
+        }
+    | CREATE OptTemp TABLE IF_P NOT EXISTS create_as_target AS SelectStmt opt_with_data
+        {
+            let mut n = need($7)?;
+            need_mut(&mut n.rel)?.relpersistence = $2 as u8;
+            n.skip_data = !$10;
+            let ctas = CreateTableAsStmt {
+                query: $9,
+                into: Some(n),
+                objtype: ObjectType::ObjectTable,
+                if_not_exists: true,
+                ..CreateTableAsStmt::default()
+            };
+            Some(ctas.into())
+        }
+    ;
+
+%type <IntoClause> create_as_target
+create_as_target
+    : qualified_name opt_column_list table_access_method_clause OptWith OnCommitOption OptTableSpace
+        {
+            Some(Box::new(IntoClause {
+                rel: $1,
+                col_names: $2,
+                access_method: $3,
+                options: $4,
+                on_commit: $5,
+                table_space_name: $6,
+                ..IntoClause::default()
+            }))
+        }
+    ;
+
+%type <Bool> opt_with_data
+opt_with_data
+    : WITH DATA_P { true }
+    | WITH NO DATA_P { false }
+    | %empty { true }
+    ;
+
+%type <Node> CreateMatViewStmt
+CreateMatViewStmt
+    : CREATE OptNoLog MATERIALIZED VIEW create_mv_target AS SelectStmt opt_with_data
+        {
+            let mut n = need($5)?;
+            need_mut(&mut n.rel)?.relpersistence = $2 as u8;
+            n.skip_data = !$8;
+            let ctas = CreateTableAsStmt {
+                query: $7,
+                into: Some(n),
+                objtype: ObjectType::ObjectMatview,
+                ..CreateTableAsStmt::default()
+            };
+            Some(ctas.into())
+        }
+    | CREATE OptNoLog MATERIALIZED VIEW IF_P NOT EXISTS create_mv_target AS SelectStmt opt_with_data
+        {
+            let mut n = need($8)?;
+            need_mut(&mut n.rel)?.relpersistence = $2 as u8;
+            n.skip_data = !$11;
+            let ctas = CreateTableAsStmt {
+                query: $10,
+                into: Some(n),
+                objtype: ObjectType::ObjectMatview,
+                if_not_exists: true,
+                ..CreateTableAsStmt::default()
+            };
+            Some(ctas.into())
+        }
+    ;
+
+%type <IntoClause> create_mv_target
+create_mv_target
+    : qualified_name opt_column_list table_access_method_clause opt_reloptions OptTableSpace
+        {
+            Some(Box::new(IntoClause {
+                rel: $1,
+                col_names: $2,
+                access_method: $3,
+                options: $4,
+                on_commit: OnCommitAction::OncommitNoop,
+                table_space_name: $5,
+                ..IntoClause::default()
+            }))
+        }
+    ;
+
+%type <Int> OptNoLog
+OptNoLog
+    : UNLOGGED { i32::from(RELPERSISTENCE_UNLOGGED) }
+    | %empty { i32::from(RELPERSISTENCE_PERMANENT) }
+    ;
+
+%type <Node> RefreshMatViewStmt
+RefreshMatViewStmt
+    : REFRESH MATERIALIZED VIEW opt_concurrently qualified_name opt_with_data
+        { Some(RefreshMatViewStmt { concurrent: $4, relation: $5, skip_data: !$6 }.into()) }
+    ;
+
+%type <Node> CreateSeqStmt
+CreateSeqStmt
+    : CREATE OptTemp SEQUENCE qualified_name OptSeqOptList
+        {
+            let mut n4 = need($4)?;
+            let mut n = CreateSeqStmt::default();
+            n4.relpersistence = $2 as u8;
+            n.sequence = Some(n4);
+            n.options = $5;
+            n.owner_id = Oid::INVALID;
+            n.if_not_exists = false;
+            Some(n.into())
+        }
+    | CREATE OptTemp SEQUENCE IF_P NOT EXISTS qualified_name OptSeqOptList
+        {
+            let mut n7 = need($7)?;
+            let mut n = CreateSeqStmt::default();
+            n7.relpersistence = $2 as u8;
+            n.sequence = Some(n7);
+            n.options = $8;
+            n.owner_id = Oid::INVALID;
+            n.if_not_exists = true;
+            Some(n.into())
+        }
+    ;
+
+%type <Node> AlterSeqStmt
+AlterSeqStmt
+    : ALTER SEQUENCE qualified_name SeqOptList
+        { Some(AlterSeqStmt { sequence: $3, options: $4, ..AlterSeqStmt::default() }.into()) }
+    | ALTER SEQUENCE IF_P EXISTS qualified_name SeqOptList
+        {
+            Some(
+                AlterSeqStmt {
+                    sequence: $5,
+                    options: $6,
+                    missing_ok: true,
+                    ..AlterSeqStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <List> OptSeqOptList
+OptSeqOptList
+    : SeqOptList { $1 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> OptParenthesizedSeqOptList
+OptParenthesizedSeqOptList
+    : '(' SeqOptList ')' { $2 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> SeqOptList
+SeqOptList
+    : SeqOptElem { vec![elem($1)] }
+    | SeqOptList SeqOptElem { append($1, elem($2)) }
+    ;
+
+%type <DefElem> SeqOptElem
+SeqOptElem
+    : AS SimpleTypename { Some(Box::new(def_elem("as", $2.map(|n| (*n).into()), @1))) }
+    | CACHE NumericOnly { Some(Box::new(def_elem("cache", $2, @1))) }
+    | CYCLE { Some(Box::new(def_elem("cycle", Some(Node::Boolean(true)), @1))) }
+    | NO CYCLE { Some(Box::new(def_elem("cycle", Some(Node::Boolean(false)), @1))) }
+    | INCREMENT opt_by NumericOnly { Some(Box::new(def_elem("increment", $3, @1))) }
+    | LOGGED { Some(Box::new(def_elem("logged", None, @1))) }
+    | MAXVALUE NumericOnly { Some(Box::new(def_elem("maxvalue", $2, @1))) }
+    | MINVALUE NumericOnly { Some(Box::new(def_elem("minvalue", $2, @1))) }
+    | NO MAXVALUE { Some(Box::new(def_elem("maxvalue", None, @1))) }
+    | NO MINVALUE { Some(Box::new(def_elem("minvalue", None, @1))) }
+    | OWNED BY any_name { Some(Box::new(def_elem("owned_by", list_node($3), @1))) }
+    | SEQUENCE NAME_P any_name { Some(Box::new(def_elem("sequence_name", list_node($3), @1))) }
+    | START opt_with NumericOnly { Some(Box::new(def_elem("start", $3, @1))) }
+    | RESTART { Some(Box::new(def_elem("restart", None, @1))) }
+    | RESTART opt_with NumericOnly { Some(Box::new(def_elem("restart", $3, @1))) }
+    | UNLOGGED { Some(Box::new(def_elem("unlogged", None, @1))) }
+    ;
+
+opt_by
+    : BY
+    | %empty
+    ;
+
+%type <Node> NumericOnly
+NumericOnly
+    : FCONST { Some(float($1)) }
+    | '+' FCONST { Some(float($2)) }
+    | '-' FCONST { Some(float(negate_float($2))) }
+    | SignedIconst { Some(Node::Integer($1)) }
+    ;
+
+%type <List> NumericOnly_list
+NumericOnly_list
+    : NumericOnly { vec![$1.unwrap_or_default()] }
+    | NumericOnly_list ',' NumericOnly { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <Node> CreatePLangStmt
+CreatePLangStmt
+    : CREATE opt_or_replace opt_trusted opt_procedural LANGUAGE name
+        {
+            Some(
+                CreateExtensionStmt {
+                    if_not_exists: $2,
+                    extname: $6,
+                    ..CreateExtensionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | CREATE opt_or_replace opt_trusted opt_procedural LANGUAGE name HANDLER handler_name opt_inline_handler
+        opt_validator
+        {
+            Some(
+                CreatePLangStmt {
+                    replace: $2,
+                    plname: $6,
+                    plhandler: $8,
+                    plinline: $9,
+                    plvalidator: $10,
+                    pltrusted: $3,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Bool> opt_trusted
+opt_trusted
+    : TRUSTED { true }
+    | %empty { false }
+    ;
+
+%type <List> handler_name
+handler_name
+    : name { vec![string($1)] }
+    | name attrs { lcons(string($1), $2) }
+    ;
+
+%type <List> opt_inline_handler
+opt_inline_handler
+    : INLINE_P handler_name { $2 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> validator_clause
+validator_clause
+    : VALIDATOR handler_name { $2 }
+    | NO VALIDATOR { Vec::new() }
+    ;
+
+%type <List> opt_validator
+opt_validator
+    : validator_clause { $1 }
+    | %empty { Vec::new() }
+    ;
+
+opt_procedural
+    : PROCEDURAL
+    | %empty
+    ;

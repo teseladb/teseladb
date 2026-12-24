@@ -1228,6 +1228,7 @@ mod tests {
             commit_ts: ts(commit),
             heartbeat_ts: ts(1),
             spans: vec![],
+            sql: None,
         }
     }
 
@@ -1285,6 +1286,7 @@ mod tests {
             TxnOp::FindIntents { .. }
             | TxnOp::ForgetRecord { .. }
             | TxnOp::ReadRecord { .. }
+            | TxnOp::Rows(_)
             | TxnOp::PushByRead { .. } => {
                 panic!("only the reaper sends {:?}", r.op)
             }

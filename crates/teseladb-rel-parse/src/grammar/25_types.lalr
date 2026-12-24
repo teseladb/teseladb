@@ -1,0 +1,419 @@
+// The types.
+
+%type <TypeName> Typename
+Typename
+    : SimpleTypename opt_array_bounds
+        {
+            let mut vv = need($1)?;
+            vv.array_bounds = $2;
+            Some(vv)
+        }
+    | SETOF SimpleTypename opt_array_bounds
+        {
+            let mut vv = need($2)?;
+            vv.array_bounds = $3;
+            vv.setof = true;
+            Some(vv)
+        }
+    | SimpleTypename ARRAY '[' Iconst ']'
+        {
+            let mut vv = need($1)?;
+            vv.array_bounds = vec![Node::Integer($4)];
+            Some(vv)
+        }
+    | SETOF SimpleTypename ARRAY '[' Iconst ']'
+        {
+            let mut vv = need($2)?;
+            vv.array_bounds = vec![Node::Integer($5)];
+            vv.setof = true;
+            Some(vv)
+        }
+    | SimpleTypename ARRAY
+        {
+            let mut vv = need($1)?;
+            vv.array_bounds = vec![Node::Integer(-1)];
+            Some(vv)
+        }
+    | SETOF SimpleTypename ARRAY
+        {
+            let mut vv = need($2)?;
+            vv.array_bounds = vec![Node::Integer(-1)];
+            vv.setof = true;
+            Some(vv)
+        }
+    ;
+
+%type <List> opt_array_bounds
+opt_array_bounds
+    : opt_array_bounds '[' ']' { append($1, Node::Integer(-1)) }
+    | opt_array_bounds '[' Iconst ']' { append($1, Node::Integer($3)) }
+    | %empty { Vec::new() }
+    ;
+
+%type <TypeName> SimpleTypename
+SimpleTypename
+    : GenericType { $1 }
+    | Numeric { $1 }
+    | Bit { $1 }
+    | Character { $1 }
+    | ConstDatetime { $1 }
+    | ConstInterval opt_interval
+        {
+            let mut vv = need($1)?;
+            vv.typmods = $2;
+            Some(vv)
+        }
+    | ConstInterval '(' Iconst ')'
+        {
+            let mut vv = need($1)?;
+            vv.typmods = vec![
+                int_const(INTERVAL_FULL_RANGE, -1).unwrap_or_default(),
+                int_const($3, @3).unwrap_or_default(),
+            ];
+            Some(vv)
+        }
+    | JsonType { $1 }
+    ;
+
+%type <TypeName> ConstTypename
+ConstTypename
+    : Numeric { $1 }
+    | ConstBit { $1 }
+    | ConstCharacter { $1 }
+    | ConstDatetime { $1 }
+    | JsonType { $1 }
+    ;
+
+%type <TypeName> GenericType
+GenericType
+    : type_function_name opt_type_modifiers
+        {
+            let mut vv = type_name($1);
+            vv.typmods = $2;
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    | type_function_name attrs opt_type_modifiers
+        {
+            let mut vv = type_name_from_list(lcons(string($1), $2));
+            vv.typmods = $3;
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    ;
+
+%type <List> opt_type_modifiers
+opt_type_modifiers
+    : '(' expr_list ')' { $2 }
+    | %empty { Vec::new() }
+    ;
+
+%type <TypeName> Numeric
+Numeric
+    : INT_P
+        {
+            let mut vv = system_type_name("int4");
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    | INTEGER
+        {
+            let mut vv = system_type_name("int4");
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    | SMALLINT
+        {
+            let mut vv = system_type_name("int2");
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    | BIGINT
+        {
+            let mut vv = system_type_name("int8");
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    | REAL
+        {
+            let mut vv = system_type_name("float4");
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    | FLOAT_P opt_float
+        {
+            let mut vv = need($2)?;
+            vv.location = @1;
+            Some(vv)
+        }
+    | DOUBLE_P PRECISION
+        {
+            let mut vv = system_type_name("float8");
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    | DECIMAL_P opt_type_modifiers
+        {
+            let mut vv = system_type_name("numeric");
+            vv.typmods = $2;
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    | DEC opt_type_modifiers
+        {
+            let mut vv = system_type_name("numeric");
+            vv.typmods = $2;
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    | NUMERIC opt_type_modifiers
+        {
+            let mut vv = system_type_name("numeric");
+            vv.typmods = $2;
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    | BOOLEAN_P
+        {
+            let mut vv = system_type_name("bool");
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    ;
+
+%type <TypeName> opt_float
+opt_float
+    : '(' Iconst ')'
+        {
+            if $2 < 1 {
+                return Err(p.error(
+                    states::INVALID_PARAMETER_VALUE,
+                    "precision for type float must be at least 1 bit",
+                    @2,
+                ));
+            } else if $2 <= 24 {
+                Some(Box::new(system_type_name("float4")))
+            } else if $2 <= 53 {
+                Some(Box::new(system_type_name("float8")))
+            } else {
+                return Err(p.error(
+                    states::INVALID_PARAMETER_VALUE,
+                    "precision for type float must be less than 54 bits",
+                    @2,
+                ));
+            }
+        }
+    | %empty { Some(Box::new(system_type_name("float8"))) }
+    ;
+
+%type <TypeName> Bit
+Bit
+    : BitWithLength { $1 }
+    | BitWithoutLength { $1 }
+    ;
+
+%type <TypeName> ConstBit
+ConstBit
+    : BitWithLength { $1 }
+    | BitWithoutLength
+        {
+            let mut vv = need($1)?;
+            vv.typmods = Vec::new();
+            Some(vv)
+        }
+    ;
+
+%type <TypeName> BitWithLength
+BitWithLength
+    : BIT opt_varying '(' expr_list ')'
+        {
+            let typname = if $2 { Some("varbit".to_owned()) } else { Some("bit".to_owned()) };
+            let mut vv = system_type_name(typname);
+            vv.typmods = $4;
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    ;
+
+%type <TypeName> BitWithoutLength
+BitWithoutLength
+    : BIT opt_varying
+        {
+            let mut t = system_type_name(if $2 { "varbit" } else { "bit" });
+            if !$2 {
+                t.typmods = vec![elem_of(int_const(1, -1))];
+            }
+            t.location = @1;
+            Some(Box::new(t))
+        }
+    ;
+
+%type <TypeName> Character
+Character
+    : CharacterWithLength { $1 }
+    | CharacterWithoutLength { $1 }
+    ;
+
+%type <TypeName> ConstCharacter
+ConstCharacter
+    : CharacterWithLength { $1 }
+    | CharacterWithoutLength
+        {
+            let mut vv = need($1)?;
+            vv.typmods = Vec::new();
+            Some(vv)
+        }
+    ;
+
+%type <TypeName> CharacterWithLength
+CharacterWithLength
+    : character '(' Iconst ')'
+        {
+            let mut vv = system_type_name($1);
+            vv.typmods = vec![int_const($3, @3).unwrap_or_default()];
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    ;
+
+%type <TypeName> CharacterWithoutLength
+CharacterWithoutLength
+    : character
+        {
+            let mut vv = system_type_name($1.clone());
+            if $1.as_deref() == Some("bpchar") {
+                vv.typmods = vec![int_const(1, -1).unwrap_or_default()];
+            }
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    ;
+
+%type <Str> character
+character
+    : CHARACTER opt_varying { if $2 { Some("varchar".to_owned()) } else { Some("bpchar".to_owned()) } }
+    | CHAR_P opt_varying { if $2 { Some("varchar".to_owned()) } else { Some("bpchar".to_owned()) } }
+    | VARCHAR { Some("varchar".to_owned()) }
+    | NATIONAL CHARACTER opt_varying { if $3 { Some("varchar".to_owned()) } else { Some("bpchar".to_owned()) } }
+    | NATIONAL CHAR_P opt_varying { if $3 { Some("varchar".to_owned()) } else { Some("bpchar".to_owned()) } }
+    | NCHAR opt_varying { if $2 { Some("varchar".to_owned()) } else { Some("bpchar".to_owned()) } }
+    ;
+
+%type <Bool> opt_varying
+opt_varying
+    : VARYING { true }
+    | %empty { false }
+    ;
+
+%type <TypeName> ConstDatetime
+ConstDatetime
+    : TIMESTAMP '(' Iconst ')' opt_timezone
+        {
+            let mut t = system_type_name(if $5 { "timestamptz" } else { "timestamp" });
+            t.typmods = vec![elem_of(int_const($3, @3))];
+            t.location = @1;
+            Some(Box::new(t))
+        }
+    | TIMESTAMP opt_timezone
+        {
+            let mut t = system_type_name(if $2 { "timestamptz" } else { "timestamp" });
+            t.location = @1;
+            Some(Box::new(t))
+        }
+    | TIME '(' Iconst ')' opt_timezone
+        {
+            let mut t = system_type_name(if $5 { "timetz" } else { "time" });
+            t.typmods = vec![elem_of(int_const($3, @3))];
+            t.location = @1;
+            Some(Box::new(t))
+        }
+    | TIME opt_timezone
+        {
+            let mut t = system_type_name(if $2 { "timetz" } else { "time" });
+            t.location = @1;
+            Some(Box::new(t))
+        }
+    ;
+
+%type <TypeName> ConstInterval
+ConstInterval
+    : INTERVAL
+        {
+            let mut vv = system_type_name("interval");
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    ;
+
+%type <Bool> opt_timezone
+opt_timezone
+    : WITH_LA TIME ZONE { true }
+    | WITHOUT_LA TIME ZONE { false }
+    | %empty { false }
+    ;
+
+%type <List> opt_interval
+opt_interval
+    : YEAR_P { vec![int_const(interval_mask(YEAR), @1).unwrap_or_default()] }
+    | MONTH_P { vec![int_const(interval_mask(MONTH), @1).unwrap_or_default()] }
+    | DAY_P { vec![int_const(interval_mask(DAY), @1).unwrap_or_default()] }
+    | HOUR_P { vec![int_const(interval_mask(HOUR), @1).unwrap_or_default()] }
+    | MINUTE_P { vec![int_const(interval_mask(MINUTE), @1).unwrap_or_default()] }
+    | interval_second { $1 }
+    | YEAR_P TO MONTH_P { vec![int_const(interval_mask(YEAR) | interval_mask(MONTH), @1).unwrap_or_default()] }
+    | DAY_P TO HOUR_P { vec![int_const(interval_mask(DAY) | interval_mask(HOUR), @1).unwrap_or_default()] }
+    | DAY_P TO MINUTE_P
+        {
+            vec![
+                int_const(interval_mask(DAY) | interval_mask(HOUR) | interval_mask(MINUTE), @1)
+                    .unwrap_or_default(),
+            ]
+        }
+    | DAY_P TO interval_second
+        {
+            with_first(
+                $3,
+                int_const(
+                    interval_mask(DAY)
+                        | interval_mask(HOUR)
+                        | interval_mask(MINUTE)
+                        | interval_mask(SECOND),
+                    @1,
+                ),
+            )
+        }
+    | HOUR_P TO MINUTE_P
+        { vec![int_const(interval_mask(HOUR) | interval_mask(MINUTE), @1).unwrap_or_default()] }
+    | HOUR_P TO interval_second
+        {
+            with_first(
+                $3,
+                int_const(interval_mask(HOUR) | interval_mask(MINUTE) | interval_mask(SECOND), @1),
+            )
+        }
+    | MINUTE_P TO interval_second
+        { with_first($3, int_const(interval_mask(MINUTE) | interval_mask(SECOND), @1)) }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> interval_second
+interval_second
+    : SECOND_P { vec![int_const(interval_mask(SECOND), @1).unwrap_or_default()] }
+    | SECOND_P '(' Iconst ')'
+        {
+            vec![
+                int_const(interval_mask(SECOND), @1).unwrap_or_default(),
+                int_const($3, @3).unwrap_or_default(),
+            ]
+        }
+    ;
+
+%type <TypeName> JsonType
+JsonType
+    : JSON
+        {
+            let mut vv = system_type_name("json");
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    ;

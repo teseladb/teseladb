@@ -28,9 +28,16 @@ IO_CRATES=(teseladb-io teseladb-sys teseladb-server teseladb-engine)
 # official files and write their tables, and the battery's comparator reads the runners' output files
 # (constitution, principle II); the simulator is logic except these files (artifacts, histories
 # and child processes); the upgrade check drives Docker and talks to the nodes it starts (025 FR-056);
+# the parser generator reads the grammar and writes its tables (028 FR-002);
+# the node of the battery serves a socket (032 T015);
 # the embedding list's generator reads the pinned originals and writes the list and the default model (026 T060).
-IO_TOOLS=(teseladb-bench teseladb-unicodegen teseladb-tzgen teseladb-upgrade teseladb-embedgen)
-SIM_IO_FILES=(tools/teseladb-sim/src/main.rs tools/teseladb-sim/src/cli.rs)
+IO_TOOLS=(teseladb-bench teseladb-unicodegen teseladb-tzgen teseladb-upgrade teseladb-embedgen
+  teseladb-lalrgen teseladb-rel-node)
+# A session of the relational layer has a thread of its own there, and one thread runs at a time (027 FR-013).
+SIM_IO_FILES=(tools/teseladb-sim/src/main.rs tools/teseladb-sim/src/cli.rs tools/teseladb-sim/src/sql_session.rs)
+# Files of the crates only tests link (check_test_crates_not_linked) that read the clock and the environment: how long
+# a fuzzing runs and with which seed (027 FR-020).
+TEST_IO_FILES=(crates/teseladb-rel-testkit/src/fuzz.rs)
 # Crates whose code runs on a core's thread for each operation (012 FR-008): no lock shared between
 # threads there.
 # Cryptography runs on every authenticated or encrypted operation (D-090), and Raft and its log on
@@ -44,11 +51,15 @@ HOT_CRATES=(teseladb-sys teseladb-io teseladb-devlog teseladb-multiraft teseladb
 # IO_CRATES) on the hot path. Outside their tests they share nothing between threads and start no thread: a job's
 # deadline, its cancellation and its split over the inference threads come in through traits the server implements.
 EMBED_CRATES=(teseladb-embed teseladb-infer teseladb-infer-ops teseladb-infer-math)
+# The crates of the relational layer (027 FR-019): the same rules.
+REL_CRATES=(teseladb-rel-core teseladb-rel-nodes teseladb-rel-parse teseladb-rel-types teseladb-rel-data teseladb-rel-catalog
+  teseladb-rel-ddl teseladb-rel-store teseladb-rel-txn teseladb-rel-plan teseladb-rel-exec teseladb-rel-session
+  teseladb-rel-lang teseladb-rel-admin teseladb-rel-search teseladb-rel-ext teseladb-rel-testkit)
 # The crates of the native SQL (025 FR-006, FR-007): logic with no I/O (none is in IO_CRATES), whose plans, batches
 # and buffers live in one shard. Outside their tests they share nothing between threads.
 # With them goes the derive of the analyser's traversal, which runs at build time (D-199).
 SQL_CRATES=(teseladb-sqlparse teseladb-sqlplan teseladb-columns teseladb-sqlfn teseladb-sqlexec teseladb-parquet
-  teseladb-objstore teseladb-sql teseladb-sqlwire teseladb-sqlparse-derive)
+  teseladb-objstore teseladb-sql teseladb-sqlwire teseladb-sqlparse-derive "${REL_CRATES[@]}")
 # Crates that may use unsafe code: system calls and CPU intrinsics, and the engine (023, D2), whose
 # reactor, allocator and I/O talk to the kernel and manage memory directly.
 # The columns of the native SQL are a system crate too (025 FR-010): buffers and compute kernels, under Miri in the
@@ -243,7 +254,9 @@ check_logic_crates() {
     contains "$name" "${IO_CRATES[@]}" && continue
     [[ -f $dir/Cargo.toml ]] && depends_on_io "$name" "$dir/Cargo.toml"
     sources=()
-    while IFS= read -r file; do sources+=("$file"); done < <(rust_sources "${dir%/}/src")
+    while IFS= read -r file; do
+      contains "$file" "${TEST_IO_FILES[@]}" || sources+=("$file")
+    done < <(rust_sources "${dir%/}/src")
     while IFS= read -r hit; do
       finding "$hit (forbidden I/O in a logic crate)"
     done < <(forbidden_io ${sources[@]+"${sources[@]}"})
@@ -277,20 +290,22 @@ check_engine_has_no_git() {
   )
 }
 
-# The test state machine is never linked into the binary (001 FR-008): only tools and dev
-# dependencies may use it.
-check_testkv_not_linked() {
-  local manifest name
+# The test state machine (001 FR-008) and the session in memory of the relational layer (027 FR-016) are never linked
+# into the binary: only tools and dev dependencies may use them.
+check_test_crates_not_linked() {
+  local manifest name crate
   for manifest in crates/*/Cargo.toml; do
     [[ -f $manifest ]] || continue
     name=$(basename "$(dirname "$manifest")")
-    if awk '
-      /^\[/ { section = $0 }
-      section ~ /^\[(target\..*\.)?dependencies\]$/ && /^[[:space:]]*teseladb-testkv[[:space:]]*=/ { found = 1 }
-      END { exit !found }
-    ' "$manifest"; then
-      finding "$name depends on teseladb-testkv (only dev-dependencies and tools may)"
-    fi
+    for crate in teseladb-testkv teseladb-rel-testkit; do
+      if awk -v crate="$crate" '
+        /^\[/ { section = $0 }
+        section ~ /^\[(target\..*\.)?dependencies\]$/ && $0 ~ "^[[:space:]]*" crate "(\\.workspace)?[[:space:]]*=" { found = 1 }
+        END { exit !found }
+      ' "$manifest"; then
+        finding "$name depends on $crate (only dev-dependencies and tools may)"
+      fi
+    done
   done
 }
 
@@ -542,7 +557,7 @@ check_lock
 check_logic_crates
 check_tools
 check_engine_has_no_git
-check_testkv_not_linked
+check_test_crates_not_linked
 check_unsafe_forbidden
 check_hot_path_locks
 check_shard_local "a crate of the native SQL" "${SQL_CRATES[@]}"

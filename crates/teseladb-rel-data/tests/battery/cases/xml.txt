@@ -1,0 +1,1581 @@
+CREATE TABLE xmltest (
+    id int,
+    data xml
+);
+%=
+%%
+INSERT INTO xmltest VALUES (1, '<value>one</value>');
+%=
+%%
+INSERT INTO xmltest VALUES (2, '<value>two</value>');
+%=
+%%
+INSERT INTO xmltest VALUES (3, '<value>three</wrong>  ');
+%=
+!2200N invalid XML content
+detail line 1: Opening and ending tag mismatch: value line 1 and wrong
+<value>three</wrong>  
+                    ^
+%%
+SELECT * FROM xmltest;
+%=
+1|<value>one</value>
+2|<value>two</value>
+%%
+SELECT pg_input_is_valid('<value>one</value>', 'xml');
+%=
+t
+%%
+SELECT pg_input_is_valid('<value>one</', 'xml');
+%=
+f
+%%
+SELECT message FROM pg_input_error_info('<value>one</', 'xml');
+%=
+invalid XML content
+%%
+SELECT pg_input_is_valid('<?xml version="1.0" standalone="y"?><foo/>', 'xml');
+%=
+f
+%%
+SELECT message FROM pg_input_error_info('<?xml version="1.0" standalone="y"?><foo/>', 'xml');
+%=
+invalid XML content: invalid XML declaration
+%%
+SELECT xmlcomment('test');
+%=
+<!--test-->
+%%
+SELECT xmlcomment('-test');
+%=
+<!---test-->
+%%
+SELECT xmlcomment('test-');
+%=
+!2200S invalid XML comment
+%%
+SELECT xmlcomment('--test');
+%=
+!2200S invalid XML comment
+%%
+SELECT xmlcomment('te st');
+%=
+<!--te st-->
+%%
+SELECT xmlconcat(xmlcomment('hello'),
+                 xmlelement(NAME qux, 'foo'),
+                 xmlcomment('world'));
+%=
+<!--hello--><qux>foo</qux><!--world-->
+%%
+SELECT xmlconcat('hello', 'you');
+%=
+helloyou
+%%
+SELECT xmlconcat(1, 2);
+%=
+!42804 argument of XMLCONCAT must be type xml, not type integer
+%%
+SELECT xmlconcat('bad', '<wrong></syntax>  ');
+%=
+!2200N invalid XML content
+detail line 1: Opening and ending tag mismatch: wrong line 1 and syntax
+<wrong></syntax>  
+                ^
+%%
+SELECT xmlconcat('<foo/>', NULL, '<?xml version="1.1" standalone="no"?><bar/>');
+%=
+<foo/><bar/>
+%%
+SELECT xmlconcat('<?xml version="1.1"?><foo/>', NULL, '<?xml version="1.1" standalone="no"?><bar/>');
+%=
+<?xml version="1.1"?><foo/><bar/>
+%%
+SELECT xmlconcat(NULL);
+%=
+<null>
+%%
+SELECT xmlconcat(NULL, NULL);
+%=
+<null>
+%%
+SELECT xmlelement(name element,
+                  xmlattributes (1 as one, 'deuce' as two),
+                  'content');
+%=
+<element one="1" two="deuce">content</element>
+%%
+SELECT xmlelement(name element,
+                  xmlattributes ('unnamed and wrong'));
+%=
+!42601 unnamed XML attribute value must be a column reference
+%%
+SELECT xmlelement(name element, xmlelement(name nested, 'stuff'));
+%=
+<element><nested>stuff</nested></element>
+%%
+SELECT xmlelement(name employee, xmlforest(name, age, salary as pay)) FROM emp;
+%=
+!42P01 relation "emp" does not exist
+%%
+SELECT xmlelement(name duplicate, xmlattributes(1 as a, 2 as b, 3 as a));
+%=
+!42601 XML attribute name "a" appears more than once
+%%
+SELECT xmlelement(name num, 37);
+%=
+<num>37</num>
+%%
+SELECT xmlelement(name foo, text 'bar');
+%=
+<foo>bar</foo>
+%%
+SELECT xmlelement(name foo, xml 'bar');
+%=
+<foo>bar</foo>
+%%
+SELECT xmlelement(name foo, text 'b<a/>r');
+%=
+<foo>b&lt;a/&gt;r</foo>
+%%
+SELECT xmlelement(name foo, xml 'b<a/>r');
+%=
+<foo>b<a/>r</foo>
+%%
+SELECT xmlelement(name foo, array[1, 2, 3]);
+%=
+<foo><element>1</element><element>2</element><element>3</element></foo>
+%%
+SET xmlbinary TO base64;
+%=
+%%
+SELECT xmlelement(name foo, bytea 'bar');
+%=
+<foo>YmFy</foo>
+%%
+SET xmlbinary TO hex;
+%=
+%%
+SELECT xmlelement(name foo, bytea 'bar');
+%=
+<foo>626172</foo>
+%%
+SELECT xmlelement(name foo, xmlattributes(true as bar));
+%=
+<foo bar="true"/>
+%%
+SELECT xmlelement(name foo, xmlattributes('2009-04-09 00:24:37'::timestamp as bar));
+%=
+<foo bar="2009-04-09T00:24:37"/>
+%%
+SELECT xmlelement(name foo, xmlattributes('infinity'::timestamp as bar));
+%=
+!22008 timestamp out of range
+detail XML does not support infinite timestamp values.
+%%
+SELECT xmlelement(name foo, xmlattributes('<>&"''' as funny, xml 'b<a/>r' as funnier));
+%=
+<foo funny="&lt;&gt;&amp;&quot;'" funnier="b&lt;a/&gt;r"/>
+%%
+SELECT xmlparse(content '');
+%=
+
+%%
+SELECT xmlparse(content '  ');
+%=
+  
+%%
+SELECT xmlparse(content 'abc');
+%=
+abc
+%%
+SELECT xmlparse(content '<abc>x</abc>');
+%=
+<abc>x</abc>
+%%
+SELECT xmlparse(content '<invalidentity>&</invalidentity>');
+%=
+!2200N invalid XML content
+detail line 1: xmlParseEntityRef: no name
+<invalidentity>&</invalidentity>
+                ^
+%%
+SELECT xmlparse(content '<undefinedentity>&idontexist;</undefinedentity>');
+%=
+!2200N invalid XML content
+detail line 1: Entity 'idontexist' not defined
+<undefinedentity>&idontexist;</undefinedentity>
+                             ^
+%%
+SELECT xmlparse(content '<invalidns xmlns=''&lt;''/>');
+%=
+<invalidns xmlns='&lt;'/>
+%%
+SELECT xmlparse(content '<relativens xmlns=''relative''/>');
+%=
+<relativens xmlns='relative'/>
+%%
+SELECT xmlparse(content '<twoerrors>&idontexist;</unbalanced>  ');
+%=
+!2200N invalid XML content
+detail line 1: Entity 'idontexist' not defined
+<twoerrors>&idontexist;</unbalanced>  
+                       ^
+line 1: Opening and ending tag mismatch: twoerrors line 1 and unbalanced
+<twoerrors>&idontexist;</unbalanced>  
+                                    ^
+%%
+SELECT xmlparse(content '<nosuchprefix:tag/>');
+%=
+<nosuchprefix:tag/>
+%%
+SELECT xmlparse(document '!');
+%=
+!2200M invalid XML document
+detail line 1: Start tag expected, '<' not found
+!
+^
+%%
+SELECT xmlparse(document 'abc');
+%=
+!2200M invalid XML document
+detail line 1: Start tag expected, '<' not found
+abc
+^
+%%
+SELECT xmlparse(document '<abc>x</abc>');
+%=
+<abc>x</abc>
+%%
+SELECT xmlparse(document '<invalidentity>&</abc>  ');
+%=
+!2200M invalid XML document
+detail line 1: xmlParseEntityRef: no name
+<invalidentity>&</abc>  
+                ^
+line 1: Opening and ending tag mismatch: invalidentity line 1 and abc
+<invalidentity>&</abc>  
+                      ^
+%%
+SELECT xmlparse(document '<undefinedentity>&idontexist;</abc>  ');
+%=
+!2200M invalid XML document
+detail line 1: Entity 'idontexist' not defined
+<undefinedentity>&idontexist;</abc>  
+                             ^
+line 1: Opening and ending tag mismatch: undefinedentity line 1 and abc
+<undefinedentity>&idontexist;</abc>  
+                                   ^
+%%
+SELECT xmlparse(document '<invalidns xmlns=''&lt;''/>');
+%=
+<invalidns xmlns='&lt;'/>
+%%
+SELECT xmlparse(document '<relativens xmlns=''relative''/>');
+%=
+<relativens xmlns='relative'/>
+%%
+SELECT xmlparse(document '<twoerrors>&idontexist;</unbalanced>  ');
+%=
+!2200M invalid XML document
+detail line 1: Entity 'idontexist' not defined
+<twoerrors>&idontexist;</unbalanced>  
+                       ^
+line 1: Opening and ending tag mismatch: twoerrors line 1 and unbalanced
+<twoerrors>&idontexist;</unbalanced>  
+                                    ^
+%%
+SELECT xmlparse(document '<nosuchprefix:tag/>');
+%=
+<nosuchprefix:tag/>
+%%
+SELECT xmlpi(name foo);
+%=
+<?foo?>
+%%
+SELECT xmlpi(name xml);
+%=
+!2200T invalid XML processing instruction
+detail XML processing instruction target name cannot be "xml".
+%%
+SELECT xmlpi(name xmlstuff);
+%=
+<?xmlstuff?>
+%%
+SELECT xmlpi(name foo, 'bar');
+%=
+<?foo bar?>
+%%
+SELECT xmlpi(name foo, 'in?>valid');
+%=
+!2200T invalid XML processing instruction
+detail XML processing instruction cannot contain "?>".
+%%
+SELECT xmlpi(name foo, null);
+%=
+<null>
+%%
+SELECT xmlpi(name xml, null);
+%=
+!2200T invalid XML processing instruction
+detail XML processing instruction target name cannot be "xml".
+%%
+SELECT xmlpi(name xmlstuff, null);
+%=
+<null>
+%%
+SELECT xmlpi(name "xml-stylesheet", 'href="mystyle.css" type="text/css"');
+%=
+<?xml-stylesheet href="mystyle.css" type="text/css"?>
+%%
+SELECT xmlpi(name foo, '   bar');
+%=
+<?foo bar?>
+%%
+SELECT xmlroot(xml '<foo/>', version no value, standalone no value);
+%=
+<foo/>
+%%
+SELECT xmlroot(xml '<foo/>', version '2.0');
+%=
+<?xml version="2.0"?><foo/>
+%%
+SELECT xmlroot(xml '<foo/>', version no value, standalone yes);
+%=
+<?xml version="1.0" standalone="yes"?><foo/>
+%%
+SELECT xmlroot(xml '<?xml version="1.1"?><foo/>', version no value, standalone yes);
+%=
+<?xml version="1.0" standalone="yes"?><foo/>
+%%
+SELECT xmlroot(xmlroot(xml '<foo/>', version '1.0'), version '1.1', standalone no);
+%=
+<?xml version="1.1" standalone="no"?><foo/>
+%%
+SELECT xmlroot('<?xml version="1.1" standalone="yes"?><foo/>', version no value, standalone no);
+%=
+<?xml version="1.0" standalone="no"?><foo/>
+%%
+SELECT xmlroot('<?xml version="1.1" standalone="yes"?><foo/>', version no value, standalone no value);
+%=
+<foo/>
+%%
+SELECT xmlroot('<?xml version="1.1" standalone="yes"?><foo/>', version no value);
+%=
+<?xml version="1.0" standalone="yes"?><foo/>
+%%
+SELECT xmlroot (
+  xmlelement (
+    name gazonk,
+    xmlattributes (
+      'val' AS name,
+      1 + 1 AS num
+    ),
+    xmlelement (
+      NAME qux,
+      'foo'
+    )
+  ),
+  version '1.0',
+  standalone yes
+);
+%=
+<?xml version="1.0" standalone="yes"?><gazonk name="val" num="2"><qux>foo</qux></gazonk>
+%%
+SELECT xmlserialize(content data as character varying(20)) FROM xmltest;
+%=
+<value>one</value>
+<value>two</value>
+%%
+SELECT xmlserialize(content 'good' as char(10));
+%=
+good      
+%%
+SELECT xmlserialize(document 'bad' as text);
+%=
+!2200L not an XML document
+%%
+SELECT xmlserialize(DOCUMENT '<foo><bar><val x="y">42</val></bar></foo>' AS text INDENT);
+%=
+<foo>
+  <bar>
+    <val x="y">42</val>
+  </bar>
+</foo>
+%%
+SELECT xmlserialize(CONTENT  '<foo><bar><val x="y">42</val></bar></foo>' AS text INDENT);
+%=
+<foo>
+  <bar>
+    <val x="y">42</val>
+  </bar>
+</foo>
+%%
+SELECT xmlserialize(DOCUMENT '<foo><bar><val x="y">42</val></bar></foo>' AS text NO INDENT);
+%=
+<foo><bar><val x="y">42</val></bar></foo>
+%%
+SELECT xmlserialize(CONTENT  '<foo><bar><val x="y">42</val></bar></foo>' AS text NO INDENT);
+%=
+<foo><bar><val x="y">42</val></bar></foo>
+%%
+SELECT xmlserialize(DOCUMENT '<foo>73</foo><bar><val x="y">42</val></bar>' AS text INDENT);
+%=
+!2200L not an XML document
+%%
+SELECT xmlserialize(CONTENT  '<foo>73</foo><bar><val x="y">42</val></bar>' AS text INDENT);
+%=
+<foo>73</foo>
+<bar>
+  <val x="y">42</val>
+</bar>
+%%
+SELECT xmlserialize(DOCUMENT 'text node<foo>73</foo>text node<bar><val x="y">42</val></bar>' AS text INDENT);
+%=
+!2200L not an XML document
+%%
+SELECT xmlserialize(CONTENT  'text node<foo>73</foo>text node<bar><val x="y">42</val></bar>' AS text INDENT);
+%=
+text node
+<foo>73</foo>text node
+<bar>
+  <val x="y">42</val>
+</bar>
+%%
+SELECT xmlserialize(DOCUMENT '<foo><bar><val x="y">42</val><val x="y">text node<val>73</val></val></bar></foo>' AS text INDENT);
+%=
+<foo>
+  <bar>
+    <val x="y">42</val>
+    <val x="y">text node<val>73</val></val>
+  </bar>
+</foo>
+%%
+SELECT xmlserialize(CONTENT  '<foo><bar><val x="y">42</val><val x="y">text node<val>73</val></val></bar></foo>' AS text INDENT);
+%=
+<foo>
+  <bar>
+    <val x="y">42</val>
+    <val x="y">text node<val>73</val></val>
+  </bar>
+</foo>
+%%
+SELECT xmlserialize(DOCUMENT '' AS text INDENT);
+%=
+!2200L not an XML document
+%%
+SELECT xmlserialize(CONTENT  '' AS text INDENT);
+%=
+
+%%
+SELECT xmlserialize(DOCUMENT '  ' AS text INDENT);
+%=
+!2200L not an XML document
+%%
+SELECT xmlserialize(CONTENT  '  ' AS text INDENT);
+%=
+  
+%%
+SELECT xmlserialize(DOCUMENT NULL AS text INDENT);
+%=
+<null>
+%%
+SELECT xmlserialize(CONTENT  NULL AS text INDENT);
+%=
+<null>
+%%
+SELECT xmlserialize(DOCUMENT '<?xml version="1.0" encoding="UTF-8"?><foo><bar><val>73</val></bar></foo>' AS text INDENT);
+%=
+<?xml version="1.0" encoding="UTF-8"?>
+<foo>
+  <bar>
+    <val>73</val>
+  </bar>
+</foo>
+%%
+SELECT xmlserialize(CONTENT  '<?xml version="1.0" encoding="UTF-8"?><foo><bar><val>73</val></bar></foo>' AS text INDENT);
+%=
+<foo>
+  <bar>
+    <val>73</val>
+  </bar>
+</foo>
+%%
+SELECT xmlserialize(DOCUMENT '<!DOCTYPE a><a/>' AS text INDENT);
+%=
+<!DOCTYPE a>
+<a/>
+%%
+SELECT xmlserialize(CONTENT  '<!DOCTYPE a><a/>' AS text INDENT);
+%=
+<!DOCTYPE a>
+<a/>
+
+%%
+SELECT xmlserialize(DOCUMENT '<foo><bar></bar></foo>' AS text INDENT);
+%=
+<foo>
+  <bar/>
+</foo>
+%%
+SELECT xmlserialize(CONTENT  '<foo><bar></bar></foo>' AS text INDENT);
+%=
+<foo>
+  <bar/>
+</foo>
+%%
+SELECT xmlserialize(DOCUMENT '<foo><bar><val x="y">42</val></bar></foo>' AS text) = xmlserialize(DOCUMENT '<foo><bar><val x="y">42</val></bar></foo>' AS text NO INDENT);
+%=
+t
+%%
+SELECT xmlserialize(CONTENT  '<foo><bar><val x="y">42</val></bar></foo>' AS text) = xmlserialize(CONTENT '<foo><bar><val x="y">42</val></bar></foo>' AS text NO INDENT);
+%=
+t
+%%
+SELECT xmlserialize(DOCUMENT '<foo>   <bar></bar>    </foo>' AS text INDENT);
+%=
+<foo>
+  <bar/>
+</foo>
+%%
+SELECT xmlserialize(CONTENT  'text node<foo>    <bar></bar>   </foo>' AS text INDENT);
+%=
+text node
+<foo>
+  <bar/>
+</foo>
+%%
+SELECT xml '<foo>bar</foo>' IS DOCUMENT;
+%=
+t
+%%
+SELECT xml '<foo>bar</foo><bar>foo</bar>' IS DOCUMENT;
+%=
+f
+%%
+SELECT xml '<abc/>' IS NOT DOCUMENT;
+%=
+f
+%%
+SELECT xml 'abc' IS NOT DOCUMENT;
+%=
+t
+%%
+SELECT '<>' IS NOT DOCUMENT;
+%=
+!2200N invalid XML content
+detail line 1: StartTag: invalid element name
+<>
+ ^
+%%
+SELECT CASE WHEN ('2019-12-16T00:00:00.000'::xml) IS DOCUMENT
+    THEN (xpath('/*/text()', '2019-12-16T00:00:00.000'::xml))[1]
+    ELSE '2019-12-16T00:00:00.000'::xml
+END;
+%=
+2019-12-16T00:00:00.000
+%%
+SELECT xmlagg(data) FROM xmltest;
+%=
+<value>one</value><value>two</value>
+%%
+SELECT xmlagg(data) FROM xmltest WHERE id > 10;
+%=
+<null>
+%%
+SELECT xmlelement(name employees, xmlagg(xmlelement(name name, name))) FROM emp;
+%=
+!42P01 relation "emp" does not exist
+%%
+SELECT xmlpi(name ":::_xml_abc135.%-&_");
+%=
+<?_x003A_::_x005F_xml_abc135._x0025_-_x0026__?>
+%%
+SELECT xmlpi(name "123");
+%=
+<?_x0031_23?>
+%%
+PREPARE foo (xml) AS SELECT xmlconcat('<foo/>', $1);
+%=
+%%
+SET XML OPTION DOCUMENT;
+%=
+%%
+EXECUTE foo ('<bar/>');
+%=
+<foo/><bar/>
+%%
+EXECUTE foo ('bad');
+%=
+!2200M invalid XML document
+detail line 1: Start tag expected, '<' not found
+bad
+^
+%%
+SELECT xml '<!DOCTYPE a><a/><b/>';
+%=
+!2200M invalid XML document
+detail line 1: Extra content at the end of the document
+<!DOCTYPE a><a/><b/>
+                ^
+%%
+SET XML OPTION CONTENT;
+%=
+%%
+EXECUTE foo ('<bar/>');
+%=
+<foo/><bar/>
+%%
+EXECUTE foo ('good');
+%=
+<foo/>good
+%%
+SELECT xml '<!-- in SQL:2006+ a doc is content too--> <?y z?> <!DOCTYPE a><a/>';
+%=
+<!-- in SQL:2006+ a doc is content too--> <?y z?> <!DOCTYPE a><a/>
+%%
+SELECT xml '<?xml version="1.0"?> <!-- hi--> <!DOCTYPE a><a/>';
+%=
+ <!-- hi--> <!DOCTYPE a><a/>
+%%
+SELECT xml '<!DOCTYPE a><a/>';
+%=
+<!DOCTYPE a><a/>
+%%
+SELECT xml '<!-- hi--> oops <!DOCTYPE a><a/>';
+%=
+!2200N invalid XML content
+detail line 1: StartTag: invalid element name
+<!-- hi--> oops <!DOCTYPE a><a/>
+                 ^
+%%
+SELECT xml '<!-- hi--> <oops/> <!DOCTYPE a><a/>';
+%=
+!2200N invalid XML content
+detail line 1: StartTag: invalid element name
+<!-- hi--> <oops/> <!DOCTYPE a><a/>
+                    ^
+%%
+SELECT xml '<!DOCTYPE a><a/><b/>';
+%=
+!2200N invalid XML content
+detail line 1: Extra content at the end of the document
+<!DOCTYPE a><a/><b/>
+                ^
+%%
+CREATE VIEW xmlview1 AS SELECT xmlcomment('test');
+%=
+%%
+CREATE VIEW xmlview2 AS SELECT xmlconcat('hello', 'you');
+%=
+%%
+CREATE VIEW xmlview3 AS SELECT xmlelement(name element, xmlattributes (1 as ":one:", 'deuce' as two), 'content&');
+%=
+%%
+CREATE VIEW xmlview4 AS SELECT xmlelement(name employee, xmlforest(name, age, salary as pay)) FROM emp;
+%=
+!42P01 relation "emp" does not exist
+%%
+CREATE VIEW xmlview5 AS SELECT xmlparse(content '<abc>x</abc>');
+%=
+%%
+CREATE VIEW xmlview6 AS SELECT xmlpi(name foo, 'bar');
+%=
+%%
+CREATE VIEW xmlview7 AS SELECT xmlroot(xml '<foo/>', version no value, standalone yes);
+%=
+%%
+CREATE VIEW xmlview8 AS SELECT xmlserialize(content 'good' as char(10));
+%=
+%%
+CREATE VIEW xmlview9 AS SELECT xmlserialize(content 'good' as text);
+%=
+%%
+CREATE VIEW xmlview10 AS SELECT xmlserialize(document '<foo><bar>42</bar></foo>' AS text indent);
+%=
+%%
+CREATE VIEW xmlview11 AS SELECT xmlserialize(document '<foo><bar>42</bar></foo>' AS character varying no indent);
+%=
+%%
+SELECT table_name, view_definition FROM information_schema.views
+  WHERE table_name LIKE 'xmlview%' ORDER BY 1;
+%=
+xmlview1| SELECT xmlcomment('test'::text) AS xmlcomment;
+xmlview10| SELECT XMLSERIALIZE(DOCUMENT '<foo><bar>42</bar></foo>'::xml AS text INDENT) AS "xmlserialize";
+xmlview11| SELECT (XMLSERIALIZE(DOCUMENT '<foo><bar>42</bar></foo>'::xml AS character varying NO INDENT))::character varying AS "xmlserialize";
+xmlview2| SELECT XMLCONCAT('hello'::xml, 'you'::xml) AS "xmlconcat";
+xmlview3| SELECT XMLELEMENT(NAME element, XMLATTRIBUTES(1 AS ":one:", 'deuce' AS two), 'content&') AS "xmlelement";
+xmlview5| SELECT XMLPARSE(CONTENT '<abc>x</abc>'::text STRIP WHITESPACE) AS "xmlparse";
+xmlview6| SELECT XMLPI(NAME foo, 'bar'::text) AS "xmlpi";
+xmlview7| SELECT XMLROOT('<foo/>'::xml, VERSION NO VALUE, STANDALONE YES) AS "xmlroot";
+xmlview8| SELECT (XMLSERIALIZE(CONTENT 'good'::xml AS character(10) NO INDENT))::character(10) AS "xmlserialize";
+xmlview9| SELECT XMLSERIALIZE(CONTENT 'good'::xml AS text NO INDENT) AS "xmlserialize";
+%%
+SELECT xpath('/value', data) FROM xmltest;
+%=
+{<value>one</value>}
+{<value>two</value>}
+%%
+SELECT xpath(NULL, NULL) IS NULL FROM xmltest;
+%=
+t
+t
+%%
+SELECT xpath('', '<!-- error -->');
+%=
+!10608 empty XPath expression
+%%
+SELECT xpath('//text()', '<local:data xmlns:local="http://127.0.0.1"><local:piece id="1">number one</local:piece><local:piece id="2" /></local:data>');
+%=
+{"number one"}
+%%
+SELECT xpath('//loc:piece/@id', '<local:data xmlns:local="http://127.0.0.1"><local:piece id="1">number one</local:piece><local:piece id="2" /></local:data>', ARRAY[ARRAY['loc', 'http://127.0.0.1']]);
+%=
+{1,2}
+%%
+SELECT xpath('//loc:piece', '<local:data xmlns:local="http://127.0.0.1"><local:piece id="1">number one</local:piece><local:piece id="2" /></local:data>', ARRAY[ARRAY['loc', 'http://127.0.0.1']]);
+%=
+{"<local:piece xmlns:local=\"http://127.0.0.1\" id=\"1\">number one</local:piece>","<local:piece xmlns:local=\"http://127.0.0.1\" id=\"2\"/>"}
+%%
+SELECT xpath('//loc:piece', '<local:data xmlns:local="http://127.0.0.1" xmlns="http://127.0.0.2"><local:piece id="1"><internal>number one</internal><internal2/></local:piece><local:piece id="2" /></local:data>', ARRAY[ARRAY['loc', 'http://127.0.0.1']]);
+%=
+{"<local:piece xmlns:local=\"http://127.0.0.1\" xmlns=\"http://127.0.0.2\" id=\"1\"><internal>number one</internal><internal2/></local:piece>","<local:piece xmlns:local=\"http://127.0.0.1\" id=\"2\"/>"}
+%%
+SELECT xpath('//b', '<a>one <b>two</b> three <b>etc</b></a>');
+%=
+{<b>two</b>,<b>etc</b>}
+%%
+SELECT xpath('//text()', '<root>&lt;</root>');
+%=
+{&lt;}
+%%
+SELECT xpath('//@value', '<root value="&lt;"/>');
+%=
+{&lt;}
+%%
+SELECT xpath('''<<invalid>>''', '<root/>');
+%=
+{&lt;&lt;invalid&gt;&gt;}
+%%
+SELECT xpath('count(//*)', '<root><sub/><sub/></root>');
+%=
+{3}
+%%
+SELECT xpath('count(//*)=0', '<root><sub/><sub/></root>');
+%=
+{false}
+%%
+SELECT xpath('count(//*)=3', '<root><sub/><sub/></root>');
+%=
+{true}
+%%
+SELECT xpath('name(/*)', '<root><sub/><sub/></root>');
+%=
+{root}
+%%
+SELECT xpath('/nosuchtag', '<root/>');
+%=
+{}
+%%
+SELECT xpath('root', '<root/>');
+%=
+{<root/>}
+%%
+SELECT xpath('//namespace::foo', '<root xmlns:foo="http://127.0.0.1"/>');
+%=
+{http://127.0.0.1}
+%%
+DO $$
+DECLARE
+  xml_declaration text := '<?xml version="1.0" encoding="ISO-8859-1"?>';
+  degree_symbol text;
+  res xml[];
+BEGIN
+  -- Per the documentation, except when the server encoding is UTF8, xpath()
+  -- may not work on non-ASCII data.  The untranslatable_character and
+  -- undefined_function traps below, currently dead code, will become relevant
+  -- if we remove this limitation.
+  IF current_setting('server_encoding') <> 'UTF8' THEN
+    RAISE LOG 'skip: encoding % unsupported for xpath',
+      current_setting('server_encoding');
+    RETURN;
+  END IF;
+
+  degree_symbol := convert_from('\xc2b0', 'UTF8');
+  res := xpath('text()', (xml_declaration ||
+    '<x>' || degree_symbol || '</x>')::xml);
+  IF degree_symbol <> res[1]::text THEN
+    RAISE 'expected % (%), got % (%)',
+      degree_symbol, convert_to(degree_symbol, 'UTF8'),
+      res[1], convert_to(res[1]::text, 'UTF8');
+  END IF;
+EXCEPTION
+  -- character with byte sequence 0xc2 0xb0 in encoding "UTF8" has no equivalent in encoding "LATIN8"
+  WHEN undefined_function
+  -- unsupported XML feature
+  OR feature_not_supported THEN
+    RAISE LOG 'skip: %', SQLERRM;
+END
+$$;
+%=
+%%
+SELECT xmlexists('//town[text() = ''Toronto'']' PASSING BY REF '<towns><town>Bidford-on-Avon</town><town>Cwmbran</town><town>Bristol</town></towns>');
+%=
+f
+%%
+SELECT xmlexists('//town[text() = ''Cwmbran'']' PASSING BY REF '<towns><town>Bidford-on-Avon</town><town>Cwmbran</town><town>Bristol</town></towns>');
+%=
+t
+%%
+SELECT xmlexists('count(/nosuchtag)' PASSING BY REF '<root/>');
+%=
+t
+%%
+SELECT xpath_exists('//town[text() = ''Toronto'']','<towns><town>Bidford-on-Avon</town><town>Cwmbran</town><town>Bristol</town></towns>'::xml);
+%=
+f
+%%
+SELECT xpath_exists('//town[text() = ''Cwmbran'']','<towns><town>Bidford-on-Avon</town><town>Cwmbran</town><town>Bristol</town></towns>'::xml);
+%=
+t
+%%
+SELECT xpath_exists('count(/nosuchtag)', '<root/>'::xml);
+%=
+t
+%%
+INSERT INTO xmltest VALUES (4, '<menu><beers><name>Budvar</name><cost>free</cost><name>Carling</name><cost>lots</cost></beers></menu>'::xml);
+%=
+%%
+INSERT INTO xmltest VALUES (5, '<menu><beers><name>Molson</name><cost>free</cost><name>Carling</name><cost>lots</cost></beers></menu>'::xml);
+%=
+%%
+INSERT INTO xmltest VALUES (6, '<myns:menu xmlns:myns="http://myns.com"><myns:beers><myns:name>Budvar</myns:name><myns:cost>free</myns:cost><myns:name>Carling</myns:name><myns:cost>lots</myns:cost></myns:beers></myns:menu>'::xml);
+%=
+%%
+INSERT INTO xmltest VALUES (7, '<myns:menu xmlns:myns="http://myns.com"><myns:beers><myns:name>Molson</myns:name><myns:cost>free</myns:cost><myns:name>Carling</myns:name><myns:cost>lots</myns:cost></myns:beers></myns:menu>'::xml);
+%=
+%%
+SELECT COUNT(id) FROM xmltest WHERE xmlexists('/menu/beer' PASSING data);
+%=
+0
+%%
+SELECT COUNT(id) FROM xmltest WHERE xmlexists('/menu/beer' PASSING BY REF data BY REF);
+%=
+0
+%%
+SELECT COUNT(id) FROM xmltest WHERE xmlexists('/menu/beers' PASSING BY REF data);
+%=
+2
+%%
+SELECT COUNT(id) FROM xmltest WHERE xmlexists('/menu/beers/name[text() = ''Molson'']' PASSING BY REF data);
+%=
+1
+%%
+SELECT COUNT(id) FROM xmltest WHERE xpath_exists('/menu/beer',data);
+%=
+0
+%%
+SELECT COUNT(id) FROM xmltest WHERE xpath_exists('/menu/beers',data);
+%=
+2
+%%
+SELECT COUNT(id) FROM xmltest WHERE xpath_exists('/menu/beers/name[text() = ''Molson'']',data);
+%=
+1
+%%
+SELECT COUNT(id) FROM xmltest WHERE xpath_exists('/myns:menu/myns:beer',data,ARRAY[ARRAY['myns','http://myns.com']]);
+%=
+0
+%%
+SELECT COUNT(id) FROM xmltest WHERE xpath_exists('/myns:menu/myns:beers',data,ARRAY[ARRAY['myns','http://myns.com']]);
+%=
+2
+%%
+SELECT COUNT(id) FROM xmltest WHERE xpath_exists('/myns:menu/myns:beers/myns:name[text() = ''Molson'']',data,ARRAY[ARRAY['myns','http://myns.com']]);
+%=
+1
+%%
+CREATE TABLE query ( expr TEXT );
+%=
+%%
+INSERT INTO query VALUES ('/menu/beers/cost[text() = ''lots'']');
+%=
+%%
+SELECT COUNT(id) FROM xmltest, query WHERE xmlexists(expr PASSING BY REF data);
+%=
+2
+%%
+SELECT xml_is_well_formed_document('<foo>bar</foo>');
+%=
+t
+%%
+SELECT xml_is_well_formed_document('abc');
+%=
+f
+%%
+SELECT xml_is_well_formed_content('<foo>bar</foo>');
+%=
+t
+%%
+SELECT xml_is_well_formed_content('abc');
+%=
+t
+%%
+SET xmloption TO DOCUMENT;
+%=
+%%
+SELECT xml_is_well_formed('abc');
+%=
+f
+%%
+SELECT xml_is_well_formed('<>');
+%=
+f
+%%
+SELECT xml_is_well_formed('<abc/>');
+%=
+t
+%%
+SELECT xml_is_well_formed('<foo>bar</foo>');
+%=
+t
+%%
+SELECT xml_is_well_formed('<foo>bar</foo');
+%=
+f
+%%
+SELECT xml_is_well_formed('<foo><bar>baz</foo>');
+%=
+f
+%%
+SELECT xml_is_well_formed('<local:data xmlns:local="http://127.0.0.1"><local:piece id="1">number one</local:piece><local:piece id="2" /></local:data>');
+%=
+t
+%%
+SELECT xml_is_well_formed('<pg:foo xmlns:pg="http://{PRODUCT_LOWER}ql.org/stuff">bar</my:foo>');
+%=
+f
+%%
+SELECT xml_is_well_formed('<pg:foo xmlns:pg="http://{PRODUCT_LOWER}ql.org/stuff">bar</pg:foo>');
+%=
+t
+%%
+SELECT xml_is_well_formed('<invalidentity>&</abc>');
+%=
+f
+%%
+SELECT xml_is_well_formed('<undefinedentity>&idontexist;</abc>');
+%=
+f
+%%
+SELECT xml_is_well_formed('<invalidns xmlns=''&lt;''/>');
+%=
+t
+%%
+SELECT xml_is_well_formed('<relativens xmlns=''relative''/>');
+%=
+t
+%%
+SELECT xml_is_well_formed('<twoerrors>&idontexist;</unbalanced>');
+%=
+f
+%%
+SET xmloption TO CONTENT;
+%=
+%%
+SELECT xml_is_well_formed('abc');
+%=
+t
+%%
+SELECT xpath('/*', '<invalidns xmlns=''&lt;''/>');
+%=
+!2200M could not parse XML document
+detail line 1: xmlns: '<' is not a valid URI
+<invalidns xmlns='&lt;'/>
+                       ^
+%%
+SELECT xpath('/*', '<nosuchprefix:tag/>');
+%=
+!2200M could not parse XML document
+detail line 1: Namespace prefix nosuchprefix on tag is not defined
+<nosuchprefix:tag/>
+                 ^
+%%
+SELECT xpath('/*', '<relativens xmlns=''relative''/>');
+%=
+WARNING line 1: xmlns: URI relative is not absolute
+<relativens xmlns='relative'/>
+                            ^
+{"<relativens xmlns=\"relative\"/>"}
+%%
+SELECT XMLPARSE(DOCUMENT '<!DOCTYPE foo [<!ENTITY c SYSTEM "/etc/passwd">]><foo>&c;</foo>');
+%=
+<!DOCTYPE foo [<!ENTITY c SYSTEM "/etc/passwd">]><foo>&c;</foo>
+%%
+SELECT XMLPARSE(DOCUMENT '<!DOCTYPE foo [<!ENTITY c SYSTEM "/etc/no.such.file">]><foo>&c;</foo>');
+%=
+<!DOCTYPE foo [<!ENTITY c SYSTEM "/etc/no.such.file">]><foo>&c;</foo>
+%%
+SELECT XMLPARSE(DOCUMENT '<!DOCTYPE chapter PUBLIC "-//OASIS//DTD DocBook XML V4.1.2//EN" "http://www.oasis-open.org/docbook/xml/4.1.2/docbookx.dtd"><chapter>&nbsp;</chapter>');
+%=
+<!DOCTYPE chapter PUBLIC "-//OASIS//DTD DocBook XML V4.1.2//EN" "http://www.oasis-open.org/docbook/xml/4.1.2/docbookx.dtd"><chapter>&nbsp;</chapter>
+%%
+CREATE TABLE xmldata(data xml);
+%=
+%%
+INSERT INTO xmldata VALUES('<ROWS>
+<ROW id="1">
+  <COUNTRY_ID>AU</COUNTRY_ID>
+  <COUNTRY_NAME>Australia</COUNTRY_NAME>
+  <REGION_ID>3</REGION_ID>
+</ROW>
+<ROW id="2">
+  <COUNTRY_ID>CN</COUNTRY_ID>
+  <COUNTRY_NAME>China</COUNTRY_NAME>
+  <REGION_ID>3</REGION_ID>
+</ROW>
+<ROW id="3">
+  <COUNTRY_ID>HK</COUNTRY_ID>
+  <COUNTRY_NAME>HongKong</COUNTRY_NAME>
+  <REGION_ID>3</REGION_ID>
+</ROW>
+<ROW id="4">
+  <COUNTRY_ID>IN</COUNTRY_ID>
+  <COUNTRY_NAME>India</COUNTRY_NAME>
+  <REGION_ID>3</REGION_ID>
+</ROW>
+<ROW id="5">
+  <COUNTRY_ID>JP</COUNTRY_ID>
+  <COUNTRY_NAME>Japan</COUNTRY_NAME>
+  <REGION_ID>3</REGION_ID><PREMIER_NAME>Sinzo Abe</PREMIER_NAME>
+</ROW>
+<ROW id="6">
+  <COUNTRY_ID>SG</COUNTRY_ID>
+  <COUNTRY_NAME>Singapore</COUNTRY_NAME>
+  <REGION_ID>3</REGION_ID><SIZE unit="km">791</SIZE>
+</ROW>
+</ROWS>');
+%=
+%%
+SELECT  xmltable.*
+   FROM (SELECT data FROM xmldata) x,
+        LATERAL XMLTABLE('/ROWS/ROW'
+                         PASSING data
+                         COLUMNS id int PATH '@id',
+                                  _id FOR ORDINALITY,
+                                  country_name text PATH 'COUNTRY_NAME/text()' NOT NULL,
+                                  country_id text PATH 'COUNTRY_ID',
+                                  region_id int PATH 'REGION_ID',
+                                  size float PATH 'SIZE',
+                                  unit text PATH 'SIZE/@unit',
+                                  premier_name text PATH 'PREMIER_NAME' DEFAULT 'not specified');
+%=
+1|1|Australia|AU|3|<null>|<null>|not specified
+2|2|China|CN|3|<null>|<null>|not specified
+3|3|HongKong|HK|3|<null>|<null>|not specified
+4|4|India|IN|3|<null>|<null>|not specified
+5|5|Japan|JP|3|<null>|<null>|Sinzo Abe
+6|6|Singapore|SG|3|791|km|not specified
+%%
+CREATE VIEW xmltableview1 AS SELECT  xmltable.*
+   FROM (SELECT data FROM xmldata) x,
+        LATERAL XMLTABLE('/ROWS/ROW'
+                         PASSING data
+                         COLUMNS id int PATH '@id',
+                                  _id FOR ORDINALITY,
+                                  country_name text PATH 'COUNTRY_NAME/text()' NOT NULL,
+                                  country_id text PATH 'COUNTRY_ID',
+                                  region_id int PATH 'REGION_ID',
+                                  size float PATH 'SIZE',
+                                  unit text PATH 'SIZE/@unit',
+                                  premier_name text PATH 'PREMIER_NAME' DEFAULT 'not specified');
+%=
+%%
+SELECT * FROM xmltableview1;
+%=
+1|1|Australia|AU|3|<null>|<null>|not specified
+2|2|China|CN|3|<null>|<null>|not specified
+3|3|HongKong|HK|3|<null>|<null>|not specified
+4|4|India|IN|3|<null>|<null>|not specified
+5|5|Japan|JP|3|<null>|<null>|Sinzo Abe
+6|6|Singapore|SG|3|791|km|not specified
+CREATE OR REPLACE VIEW public.xmltableview1 AS
+ SELECT "xmltable".id,
+    "xmltable"._id,
+    "xmltable".country_name,
+    "xmltable".country_id,
+    "xmltable".region_id,
+    "xmltable".size,
+    "xmltable".unit,
+    "xmltable".premier_name
+   FROM ( SELECT xmldata.data
+           FROM xmldata) x,
+    LATERAL XMLTABLE(('/ROWS/ROW'::text) PASSING (x.data) COLUMNS id integer PATH ('@id'::text), _id FOR ORDINALITY, country_name text PATH ('COUNTRY_NAME/text()'::text) NOT NULL, country_id text PATH ('COUNTRY_ID'::text), region_id integer PATH ('REGION_ID'::text), size double precision PATH ('SIZE'::text), unit text PATH ('SIZE/@unit'::text), premier_name text DEFAULT ('not specified'::text) PATH ('PREMIER_NAME'::text))
+%%
+EXPLAIN (COSTS OFF) SELECT * FROM xmltableview1;
+%=
+Nested Loop
+  ->  Seq Scan on xmldata
+  ->  Table Function Scan on "xmltable"
+%%
+EXPLAIN (COSTS OFF, VERBOSE) SELECT * FROM xmltableview1;
+%=
+Nested Loop
+  Output: "xmltable".id, "xmltable"._id, "xmltable".country_name, "xmltable".country_id, "xmltable".region_id, "xmltable".size, "xmltable".unit, "xmltable".premier_name
+  ->  Seq Scan on public.xmldata
+        Output: xmldata.data
+  ->  Table Function Scan on "xmltable"
+        Output: "xmltable".id, "xmltable"._id, "xmltable".country_name, "xmltable".country_id, "xmltable".region_id, "xmltable".size, "xmltable".unit, "xmltable".premier_name
+        Table Function Call: XMLTABLE(('/ROWS/ROW'::text) PASSING (xmldata.data) COLUMNS id integer PATH ('@id'::text), _id FOR ORDINALITY, country_name text PATH ('COUNTRY_NAME/text()'::text) NOT NULL, country_id text PATH ('COUNTRY_ID'::text), region_id integer PATH ('REGION_ID'::text), size double precision PATH ('SIZE'::text), unit text PATH ('SIZE/@unit'::text), premier_name text DEFAULT ('not specified'::text) PATH ('PREMIER_NAME'::text))
+%%
+SELECT * FROM XMLTABLE (ROW () PASSING null COLUMNS v1 timestamp) AS f (v1, v2);
+%=
+!42P10 XMLTABLE function has 1 columns available but 2 columns specified
+%%
+SELECT * FROM XMLTABLE (ROW () PASSING null COLUMNS v1 timestamp __pg__is_not_null 1) AS f (v1);
+%=
+!42601 option name "__pg__is_not_null" cannot be used in XMLTABLE
+%%
+SELECT * FROM XMLTABLE(XMLNAMESPACES('http://x.y' AS zz),
+                      '/zz:rows/zz:row'
+                      PASSING '<rows xmlns="http://x.y"><row><a>10</a></row></rows>'
+                      COLUMNS a int PATH 'zz:a');
+%=
+10
+%%
+CREATE VIEW xmltableview2 AS SELECT * FROM XMLTABLE(XMLNAMESPACES('http://x.y' AS "Zz"),
+                      '/Zz:rows/Zz:row'
+                      PASSING '<rows xmlns="http://x.y"><row><a>10</a></row></rows>'
+                      COLUMNS a int PATH 'Zz:a');
+%=
+%%
+SELECT * FROM xmltableview2;
+%=
+10
+CREATE OR REPLACE VIEW public.xmltableview2 AS
+ SELECT a
+   FROM XMLTABLE(XMLNAMESPACES ('http://x.y'::text AS "Zz"), ('/Zz:rows/Zz:row'::text) PASSING ('<rows xmlns="http://x.y"><row><a>10</a></row></rows>'::xml) COLUMNS a integer PATH ('Zz:a'::text))
+%%
+SELECT * FROM XMLTABLE(XMLNAMESPACES(DEFAULT 'http://x.y'),
+                      '/rows/row'
+                      PASSING '<rows xmlns="http://x.y"><row><a>10</a></row></rows>'
+                      COLUMNS a int PATH 'a');
+%=
+!0A000 DEFAULT namespace is not supported
+%%
+SELECT * FROM XMLTABLE('.'
+                       PASSING '<foo/>'
+                       COLUMNS a text PATH 'foo/namespace::node()');
+%=
+http://www.w3.org/XML/1998/namespace
+%%
+PREPARE pp AS
+SELECT  xmltable.*
+   FROM (SELECT data FROM xmldata) x,
+        LATERAL XMLTABLE('/ROWS/ROW'
+                         PASSING data
+                         COLUMNS id int PATH '@id',
+                                  _id FOR ORDINALITY,
+                                  country_name text PATH 'COUNTRY_NAME' NOT NULL,
+                                  country_id text PATH 'COUNTRY_ID',
+                                  region_id int PATH 'REGION_ID',
+                                  size float PATH 'SIZE',
+                                  unit text PATH 'SIZE/@unit',
+                                  premier_name text PATH 'PREMIER_NAME' DEFAULT 'not specified');
+%=
+%%
+EXECUTE pp;
+%=
+1|1|Australia|AU|3|<null>|<null>|not specified
+2|2|China|CN|3|<null>|<null>|not specified
+3|3|HongKong|HK|3|<null>|<null>|not specified
+4|4|India|IN|3|<null>|<null>|not specified
+5|5|Japan|JP|3|<null>|<null>|Sinzo Abe
+6|6|Singapore|SG|3|791|km|not specified
+%%
+SELECT xmltable.* FROM xmldata, LATERAL xmltable('/ROWS/ROW[COUNTRY_NAME="Japan" or COUNTRY_NAME="India"]' PASSING data COLUMNS "COUNTRY_NAME" text, "REGION_ID" int);
+%=
+India|3
+Japan|3
+%%
+SELECT xmltable.* FROM xmldata, LATERAL xmltable('/ROWS/ROW[COUNTRY_NAME="Japan" or COUNTRY_NAME="India"]' PASSING data COLUMNS id FOR ORDINALITY, "COUNTRY_NAME" text, "REGION_ID" int);
+%=
+1|India|3
+2|Japan|3
+%%
+SELECT xmltable.* FROM xmldata, LATERAL xmltable('/ROWS/ROW[COUNTRY_NAME="Japan" or COUNTRY_NAME="India"]' PASSING data COLUMNS id int PATH '@id', "COUNTRY_NAME" text, "REGION_ID" int);
+%=
+4|India|3
+5|Japan|3
+%%
+SELECT xmltable.* FROM xmldata, LATERAL xmltable('/ROWS/ROW[COUNTRY_NAME="Japan" or COUNTRY_NAME="India"]' PASSING data COLUMNS id int PATH '@id');
+%=
+4
+5
+%%
+SELECT xmltable.* FROM xmldata, LATERAL xmltable('/ROWS/ROW[COUNTRY_NAME="Japan" or COUNTRY_NAME="India"]' PASSING data COLUMNS id FOR ORDINALITY);
+%=
+1
+2
+%%
+SELECT xmltable.* FROM xmldata, LATERAL xmltable('/ROWS/ROW[COUNTRY_NAME="Japan" or COUNTRY_NAME="India"]' PASSING data COLUMNS id int PATH '@id', "COUNTRY_NAME" text, "REGION_ID" int, rawdata xml PATH '.');
+%=
+4|India|3|<ROW id="4">
+  <COUNTRY_ID>IN</COUNTRY_ID>
+  <COUNTRY_NAME>India</COUNTRY_NAME>
+  <REGION_ID>3</REGION_ID>
+</ROW>
+5|Japan|3|<ROW id="5">
+  <COUNTRY_ID>JP</COUNTRY_ID>
+  <COUNTRY_NAME>Japan</COUNTRY_NAME>
+  <REGION_ID>3</REGION_ID><PREMIER_NAME>Sinzo Abe</PREMIER_NAME>
+</ROW>
+%%
+SELECT xmltable.* FROM xmldata, LATERAL xmltable('/ROWS/ROW[COUNTRY_NAME="Japan" or COUNTRY_NAME="India"]' PASSING data COLUMNS id int PATH '@id', "COUNTRY_NAME" text, "REGION_ID" int, rawdata xml PATH './*');
+%=
+4|India|3|<COUNTRY_ID>IN</COUNTRY_ID><COUNTRY_NAME>India</COUNTRY_NAME><REGION_ID>3</REGION_ID>
+5|Japan|3|<COUNTRY_ID>JP</COUNTRY_ID><COUNTRY_NAME>Japan</COUNTRY_NAME><REGION_ID>3</REGION_ID><PREMIER_NAME>Sinzo Abe</PREMIER_NAME>
+%%
+SELECT * FROM xmltable('/root' passing '<root><element>a1a<!-- aaaa -->a2a<?aaaaa?> <!--z-->  bbbb<x>xxx</x>cccc</element></root>' COLUMNS element text);
+%=
+a1aa2a   bbbbxxxcccc
+%%
+SELECT * FROM xmltable('/root' passing '<root><element>a1a<!-- aaaa -->a2a<?aaaaa?> <!--z-->  bbbb<x>xxx</x>cccc</element></root>' COLUMNS element text PATH 'element/text()');
+%=
+!21000 more than one value returned by column XPath expression
+%%
+select * from xmltable('d/r' passing '<d><r><c><![CDATA[<hello> &"<>!<a>foo</a>]]></c></r><r><c>2</c></r></d>' columns c text);
+%=
+<hello> &"<>!<a>foo</a>
+2
+%%
+SELECT * FROM xmltable('/x/a' PASSING '<x><a><ent>&apos;</ent></a><a><ent>&quot;</ent></a><a><ent>&amp;</ent></a><a><ent>&lt;</ent></a><a><ent>&gt;</ent></a></x>' COLUMNS ent text);
+%=
+'
+"
+&
+<
+>
+%%
+SELECT * FROM xmltable('/x/a' PASSING '<x><a><ent>&apos;</ent></a><a><ent>&quot;</ent></a><a><ent>&amp;</ent></a><a><ent>&lt;</ent></a><a><ent>&gt;</ent></a></x>' COLUMNS ent xml);
+%=
+<ent>'</ent>
+<ent>"</ent>
+<ent>&amp;</ent>
+<ent>&lt;</ent>
+<ent>&gt;</ent>
+%%
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT  xmltable.*
+   FROM (SELECT data FROM xmldata) x,
+        LATERAL XMLTABLE('/ROWS/ROW'
+                         PASSING data
+                         COLUMNS id int PATH '@id',
+                                  _id FOR ORDINALITY,
+                                  country_name text PATH 'COUNTRY_NAME' NOT NULL,
+                                  country_id text PATH 'COUNTRY_ID',
+                                  region_id int PATH 'REGION_ID',
+                                  size float PATH 'SIZE',
+                                  unit text PATH 'SIZE/@unit',
+                                  premier_name text PATH 'PREMIER_NAME' DEFAULT 'not specified');
+%=
+Nested Loop
+  Output: "xmltable".id, "xmltable"._id, "xmltable".country_name, "xmltable".country_id, "xmltable".region_id, "xmltable".size, "xmltable".unit, "xmltable".premier_name
+  ->  Seq Scan on public.xmldata
+        Output: xmldata.data
+  ->  Table Function Scan on "xmltable"
+        Output: "xmltable".id, "xmltable"._id, "xmltable".country_name, "xmltable".country_id, "xmltable".region_id, "xmltable".size, "xmltable".unit, "xmltable".premier_name
+        Table Function Call: XMLTABLE(('/ROWS/ROW'::text) PASSING (xmldata.data) COLUMNS id integer PATH ('@id'::text), _id FOR ORDINALITY, country_name text PATH ('COUNTRY_NAME'::text) NOT NULL, country_id text PATH ('COUNTRY_ID'::text), region_id integer PATH ('REGION_ID'::text), size double precision PATH ('SIZE'::text), unit text PATH ('SIZE/@unit'::text), premier_name text DEFAULT ('not specified'::text) PATH ('PREMIER_NAME'::text))
+%%
+SELECT xmltable.* FROM xmldata, LATERAL xmltable('/ROWS/ROW[COUNTRY_NAME="Japan" or COUNTRY_NAME="India"]' PASSING data COLUMNS "COUNTRY_NAME" text, "REGION_ID" int) WHERE "COUNTRY_NAME" = 'Japan';
+%=
+Japan|3
+%%
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT f.* FROM xmldata, LATERAL xmltable('/ROWS/ROW[COUNTRY_NAME="Japan" or COUNTRY_NAME="India"]' PASSING data COLUMNS "COUNTRY_NAME" text, "REGION_ID" int) AS f WHERE "COUNTRY_NAME" = 'Japan';
+%=
+Nested Loop
+  Output: f."COUNTRY_NAME", f."REGION_ID"
+  ->  Seq Scan on public.xmldata
+        Output: xmldata.data
+  ->  Table Function Scan on "xmltable" f
+        Output: f."COUNTRY_NAME", f."REGION_ID"
+        Table Function Call: XMLTABLE(('/ROWS/ROW[COUNTRY_NAME="Japan" or COUNTRY_NAME="India"]'::text) PASSING (xmldata.data) COLUMNS "COUNTRY_NAME" text, "REGION_ID" integer)
+        Filter: (f."COUNTRY_NAME" = 'Japan'::text)
+%%
+EXPLAIN (VERBOSE, FORMAT JSON, COSTS OFF)
+SELECT f.* FROM xmldata, LATERAL xmltable('/ROWS/ROW[COUNTRY_NAME="Japan" or COUNTRY_NAME="India"]' PASSING data COLUMNS "COUNTRY_NAME" text, "REGION_ID" int) AS f WHERE "COUNTRY_NAME" = 'Japan';
+%=
+[
+  {
+    "Plan": {
+      "Node Type": "Nested Loop",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Join Type": "Inner",
+      "Disabled": false,
+      "Output": ["f.\"COUNTRY_NAME\"", "f.\"REGION_ID\""],
+      "Inner Unique": false,
+      "Plans": [
+        {
+          "Node Type": "Seq Scan",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Relation Name": "xmldata",
+          "Schema": "public",
+          "Alias": "xmldata",
+          "Disabled": false,
+          "Output": ["xmldata.data"]
+        },
+        {
+          "Node Type": "Table Function Scan",
+          "Parent Relationship": "Inner",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Table Function Name": "xmltable",
+          "Alias": "f",
+          "Disabled": false,
+          "Output": ["f.\"COUNTRY_NAME\"", "f.\"REGION_ID\""],
+          "Table Function Call": "XMLTABLE(('/ROWS/ROW[COUNTRY_NAME=\"Japan\" or COUNTRY_NAME=\"India\"]'::text) PASSING (xmldata.data) COLUMNS \"COUNTRY_NAME\" text, \"REGION_ID\" integer)",
+          "Filter": "(f.\"COUNTRY_NAME\" = 'Japan'::text)"
+        }
+      ]
+    }
+  }
+]
+%%
+INSERT INTO xmldata VALUES('<ROWS>
+<ROW id="10">
+  <COUNTRY_ID>CZ</COUNTRY_ID>
+  <COUNTRY_NAME>Czech Republic</COUNTRY_NAME>
+  <REGION_ID>2</REGION_ID><PREMIER_NAME>Milos Zeman</PREMIER_NAME>
+</ROW>
+<ROW id="11">
+  <COUNTRY_ID>DE</COUNTRY_ID>
+  <COUNTRY_NAME>Germany</COUNTRY_NAME>
+  <REGION_ID>2</REGION_ID>
+</ROW>
+<ROW id="12">
+  <COUNTRY_ID>FR</COUNTRY_ID>
+  <COUNTRY_NAME>France</COUNTRY_NAME>
+  <REGION_ID>2</REGION_ID>
+</ROW>
+</ROWS>');
+%=
+%%
+INSERT INTO xmldata VALUES('<ROWS>
+<ROW id="20">
+  <COUNTRY_ID>EG</COUNTRY_ID>
+  <COUNTRY_NAME>Egypt</COUNTRY_NAME>
+  <REGION_ID>1</REGION_ID>
+</ROW>
+<ROW id="21">
+  <COUNTRY_ID>SD</COUNTRY_ID>
+  <COUNTRY_NAME>Sudan</COUNTRY_NAME>
+  <REGION_ID>1</REGION_ID>
+</ROW>
+</ROWS>');
+%=
+%%
+SELECT  xmltable.*
+   FROM (SELECT data FROM xmldata) x,
+        LATERAL XMLTABLE('/ROWS/ROW'
+                         PASSING data
+                         COLUMNS id int PATH '@id',
+                                  _id FOR ORDINALITY,
+                                  country_name text PATH 'COUNTRY_NAME' NOT NULL,
+                                  country_id text PATH 'COUNTRY_ID',
+                                  region_id int PATH 'REGION_ID',
+                                  size float PATH 'SIZE',
+                                  unit text PATH 'SIZE/@unit',
+                                  premier_name text PATH 'PREMIER_NAME' DEFAULT 'not specified');
+%=
+1|1|Australia|AU|3|<null>|<null>|not specified
+2|2|China|CN|3|<null>|<null>|not specified
+3|3|HongKong|HK|3|<null>|<null>|not specified
+4|4|India|IN|3|<null>|<null>|not specified
+5|5|Japan|JP|3|<null>|<null>|Sinzo Abe
+6|6|Singapore|SG|3|791|km|not specified
+10|1|Czech Republic|CZ|2|<null>|<null>|Milos Zeman
+11|2|Germany|DE|2|<null>|<null>|not specified
+12|3|France|FR|2|<null>|<null>|not specified
+20|1|Egypt|EG|1|<null>|<null>|not specified
+21|2|Sudan|SD|1|<null>|<null>|not specified
+%%
+SELECT  xmltable.*
+   FROM (SELECT data FROM xmldata) x,
+        LATERAL XMLTABLE('/ROWS/ROW'
+                         PASSING data
+                         COLUMNS id int PATH '@id',
+                                  _id FOR ORDINALITY,
+                                  country_name text PATH 'COUNTRY_NAME' NOT NULL,
+                                  country_id text PATH 'COUNTRY_ID',
+                                  region_id int PATH 'REGION_ID',
+                                  size float PATH 'SIZE',
+                                  unit text PATH 'SIZE/@unit',
+                                  premier_name text PATH 'PREMIER_NAME' DEFAULT 'not specified')
+  WHERE region_id = 2;
+%=
+10|1|Czech Republic|CZ|2|<null>|<null>|Milos Zeman
+11|2|Germany|DE|2|<null>|<null>|not specified
+12|3|France|FR|2|<null>|<null>|not specified
+%%
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT  xmltable.*
+   FROM (SELECT data FROM xmldata) x,
+        LATERAL XMLTABLE('/ROWS/ROW'
+                         PASSING data
+                         COLUMNS id int PATH '@id',
+                                  _id FOR ORDINALITY,
+                                  country_name text PATH 'COUNTRY_NAME' NOT NULL,
+                                  country_id text PATH 'COUNTRY_ID',
+                                  region_id int PATH 'REGION_ID',
+                                  size float PATH 'SIZE',
+                                  unit text PATH 'SIZE/@unit',
+                                  premier_name text PATH 'PREMIER_NAME' DEFAULT 'not specified')
+  WHERE region_id = 2;
+%=
+Nested Loop
+  Output: "xmltable".id, "xmltable"._id, "xmltable".country_name, "xmltable".country_id, "xmltable".region_id, "xmltable".size, "xmltable".unit, "xmltable".premier_name
+  ->  Seq Scan on public.xmldata
+        Output: xmldata.data
+  ->  Table Function Scan on "xmltable"
+        Output: "xmltable".id, "xmltable"._id, "xmltable".country_name, "xmltable".country_id, "xmltable".region_id, "xmltable".size, "xmltable".unit, "xmltable".premier_name
+        Table Function Call: XMLTABLE(('/ROWS/ROW'::text) PASSING (xmldata.data) COLUMNS id integer PATH ('@id'::text), _id FOR ORDINALITY, country_name text PATH ('COUNTRY_NAME'::text) NOT NULL, country_id text PATH ('COUNTRY_ID'::text), region_id integer PATH ('REGION_ID'::text), size double precision PATH ('SIZE'::text), unit text PATH ('SIZE/@unit'::text), premier_name text DEFAULT ('not specified'::text) PATH ('PREMIER_NAME'::text))
+        Filter: ("xmltable".region_id = 2)
+%%
+SELECT  xmltable.*
+   FROM (SELECT data FROM xmldata) x,
+        LATERAL XMLTABLE('/ROWS/ROW'
+                         PASSING data
+                         COLUMNS id int PATH '@id',
+                                  _id FOR ORDINALITY,
+                                  country_name text PATH 'COUNTRY_NAME' NOT NULL,
+                                  country_id text PATH 'COUNTRY_ID',
+                                  region_id int PATH 'REGION_ID',
+                                  size float PATH 'SIZE' NOT NULL,
+                                  unit text PATH 'SIZE/@unit',
+                                  premier_name text PATH 'PREMIER_NAME' DEFAULT 'not specified');
+%=
+!22004 null is not allowed in column "size"
+%%
+WITH
+   x AS (SELECT proname, proowner, procost::numeric, pronargs,
+                array_to_string(proargnames,',') as proargnames,
+                case when proargtypes <> '' then array_to_string(proargtypes::oid[],',') end as proargtypes
+           FROM pg_proc WHERE proname = 'f_leak'),
+   y AS (SELECT xmlelement(name proc,
+                           xmlforest(proname, proowner,
+                                     procost, pronargs,
+                                     proargnames, proargtypes)) as proc
+           FROM x),
+   z AS (SELECT xmltable.*
+           FROM y,
+                LATERAL xmltable('/proc' PASSING proc
+                                 COLUMNS proname name,
+                                         proowner oid,
+                                         procost float,
+                                         pronargs int,
+                                         proargnames text,
+                                         proargtypes text))
+   SELECT * FROM z
+   EXCEPT SELECT * FROM x;
+%=
+%%
+WITH
+   x AS (SELECT proname, proowner, procost::numeric, pronargs,
+                array_to_string(proargnames,',') as proargnames,
+                case when proargtypes <> '' then array_to_string(proargtypes::oid[],',') end as proargtypes
+           FROM pg_proc),
+   y AS (SELECT xmlelement(name data,
+                           xmlagg(xmlelement(name proc,
+                                             xmlforest(proname, proowner, procost,
+                                                       pronargs, proargnames, proargtypes)))) as doc
+           FROM x),
+   z AS (SELECT xmltable.*
+           FROM y,
+                LATERAL xmltable('/data/proc' PASSING doc
+                                 COLUMNS proname name,
+                                         proowner oid,
+                                         procost float,
+                                         pronargs int,
+                                         proargnames text,
+                                         proargtypes text))
+   SELECT * FROM z
+   EXCEPT SELECT * FROM x;
+%=
+%%
+CREATE TABLE xmltest2(x xml, _path text);
+%=
+%%
+INSERT INTO xmltest2 VALUES('<d><r><ac>1</ac></r></d>', 'A');
+%=
+%%
+INSERT INTO xmltest2 VALUES('<d><r><bc>2</bc></r></d>', 'B');
+%=
+%%
+INSERT INTO xmltest2 VALUES('<d><r><cc>3</cc></r></d>', 'C');
+%=
+%%
+INSERT INTO xmltest2 VALUES('<d><r><dc>2</dc></r></d>', 'D');
+%=
+%%
+SELECT xmltable.* FROM xmltest2, LATERAL xmltable('/d/r' PASSING x COLUMNS a int PATH '' || lower(_path) || 'c');
+%=
+1
+2
+3
+2
+%%
+SELECT xmltable.* FROM xmltest2, LATERAL xmltable(('/d/r/' || lower(_path) || 'c') PASSING x COLUMNS a int PATH '.');
+%=
+1
+2
+3
+2
+%%
+SELECT xmltable.* FROM xmltest2, LATERAL xmltable(('/d/r/' || lower(_path) || 'c') PASSING x COLUMNS a int PATH 'x' DEFAULT ascii(_path) - 54);
+%=
+11
+12
+13
+14
+%%
+SELECT * FROM XMLTABLE('*' PASSING '<a>a</a>' COLUMNS a xml PATH '.', b text PATH '.', c text PATH '"hi"', d boolean PATH '. = "a"', e integer PATH 'string-length(.)');
+%=
+<a>a</a>|a|hi|t|1
+%%
+SELECT * FROM XMLTABLE('*' PASSING '<e>pre<!--c1--><?pi arg?><![CDATA[&ent1]]><n2>&amp;deep</n2>post</e>' COLUMNS x xml PATH '/e/n2', y xml PATH '/');
+%=
+<n2>&amp;deep</n2>|<e>pre<!--c1--><?pi arg?><![CDATA[&ent1]]><n2>&amp;deep</n2>post</e>
+
+%%
+SELECT * FROM XMLTABLE('.' PASSING XMLELEMENT(NAME a) columns a varchar(20) PATH '"<foo/>"', b xml PATH '"<foo/>"');
+%=
+<foo/>|&lt;foo/&gt;
+%%
+SELECT xmltext(NULL);
+%=
+<null>
+%%
+SELECT xmltext('');
+%=
+
+%%
+SELECT xmltext('  ');
+%=
+  
+%%
+SELECT xmltext('foo `$_-+?=*^%!|/\()[]{}');
+%=
+foo `$_-+?=*^%!|/\()[]{}
+%%
+SELECT xmltext('foo & <"bar">');
+%=
+foo &amp; &lt;&quot;bar&quot;&gt;
+%%
+SELECT xmltext('x'|| '<P>73</P>'::xml || .42 || true || 'j'::char);
+%=
+x&lt;P&gt;73&lt;/P&gt;0.42truej
+%%

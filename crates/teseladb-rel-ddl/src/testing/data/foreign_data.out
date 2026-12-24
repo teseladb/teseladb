@@ -1,0 +1,303 @@
+> create foreign data wrapper foo;
+> create foreign data wrapper foo;
+ERROR:  foreign-data wrapper "foo" already exists
+> create foreign data wrapper bad options (one '1', one '2');
+ERROR:  option "one" provided more than once
+> create foreign data wrapper bad options ("a=b" '1');
+ERROR:  invalid option name "a=b": must not contain "="
+> create foreign data wrapper bad validator nothing;
+ERROR:  function nothing(text[], oid) does not exist
+> create foreign data wrapper bad validator bar.nothing;
+ERROR:  schema "bar" does not exist
+> create foreign data wrapper bad handler pg_catalog.pg_backend_pid;
+ERROR:  function pg_catalog.pg_backend_pid must return type fdw_handler
+> create foreign data wrapper bad handler nothing;
+ERROR:  function nothing() does not exist
+> create foreign data wrapper bad connection nothing;
+ERROR:  function nothing(oid, oid, internal) does not exist
+> create foreign data wrapper bad validator VALIDATOR no validator;
+ERROR:  conflicting or redundant options
+> create foreign data wrapper bad validator VALIDATOR options (host 'x');
+ERROR:  invalid option "host"
+HINT:  There are no valid options in this context.
+> create foreign data wrapper net validator VALIDATOR;
+> create foreign data wrapper opts options (testing '1', another '2');
+> select fdwname, fdwhandler, fdwvalidator::regproc, fdwconnection, fdwacl, fdwoptions from pg_foreign_data_wrapper order by fdwname;
+foo|0|-|0||
+net|0|VALIDATOR|0||
+opts|0|-|0||{testing=1,another=2}
+> alter foreign data wrapper nothing options (a '1');
+ERROR:  foreign-data wrapper "nothing" does not exist
+> alter foreign data wrapper opts options (add testing '3');
+ERROR:  option "testing" provided more than once
+> alter foreign data wrapper opts options (set nothing '3');
+ERROR:  option "nothing" not found
+> alter foreign data wrapper opts options (drop nothing);
+ERROR:  option "nothing" not found
+> alter foreign data wrapper opts options (set testing '3', drop another, add more '4', set more '5');
+> alter foreign data wrapper opts validator VALIDATOR;
+WARNING:  changing the foreign-data wrapper validator can cause the options for dependent objects to become invalid
+> alter foreign data wrapper opts options (add more2 '1');
+ERROR:  invalid option "testing"
+HINT:  There are no valid options in this context.
+> alter foreign data wrapper opts no validator options (drop more);
+> alter foreign data wrapper opts no handler;
+WARNING:  changing the foreign-data wrapper handler can change behavior of existing foreign tables
+> alter foreign data wrapper opts no connection;
+> select fdwname, fdwvalidator::regproc, fdwoptions from pg_foreign_data_wrapper order by fdwname;
+foo|-|
+net|VALIDATOR|
+opts|-|{testing=3}
+> create server one foreign data wrapper nothing;
+ERROR:  foreign-data wrapper "nothing" does not exist
+> create server one foreign data wrapper foo;
+> create server one foreign data wrapper foo;
+ERROR:  server "one" already exists
+> create server if not exists one foreign data wrapper foo;
+NOTICE:  server "one" already exists, skipping
+> create server two type 'oracle' version '15.0' foreign data wrapper foo options (host 'a', dbname 'b');
+> create server three foreign data wrapper net options (foo '1');
+ERROR:  invalid option "foo"
+> create server three foreign data wrapper net options (hos '1');
+ERROR:  invalid option "hos"
+HINT:  Perhaps you meant the option "host".
+> create server three foreign data wrapper net options (host 'localhost', dbname 's8db');
+> select srvname, srvtype, srvversion, srvacl, srvoptions from pg_foreign_server order by srvname;
+one||||
+three||||{host=localhost,dbname=s8db}
+two|oracle|15.0||{host=a,dbname=b}
+> alter server nothing options (a 'b');
+ERROR:  server "nothing" does not exist
+> alter server one version '1.0' options (servername 's1');
+> alter server one version null options (drop servername);
+> alter server two options (set host 'c', drop dbname);
+> alter server three options (foo '1');
+ERROR:  invalid option "foo"
+> alter server three options (connect_timeout '30', set dbname 'db1', drop host);
+> select srvname, srvtype, srvversion, srvoptions from pg_foreign_server order by srvname;
+one|||
+three|||{dbname=db1,connect_timeout=30}
+two|oracle|15.0|{host=c}
+> create user mapping for nobody_here server one;
+ERROR:  role "nobody_here" does not exist
+> create user mapping for current_user server nothing;
+ERROR:  server "nothing" does not exist
+> create user mapping for current_user server one;
+> create user mapping for current_user server two options (user 'x', password 'secret');
+> create user mapping for public server one options ("this mapping" 'is public');
+> create user mapping for public server one;
+ERROR:  user mapping for "public" already exists for server "one"
+> create user mapping if not exists for public server one;
+NOTICE:  user mapping for "public" already exists for server "one", skipping
+> create user mapping for user server three options (username 'x');
+ERROR:  invalid option "username"
+HINT:  Perhaps you meant the option "user".
+> create user mapping for user server three options (user 'x');
+> alter user mapping for public server two options (a 'b');
+ERROR:  user mapping for "public" does not exist for server "two"
+> alter user mapping for public server one options (drop "this mapping", other 'y');
+> alter user mapping for user server three options (username 'x');
+ERROR:  invalid option "username"
+HINT:  Perhaps you meant the option "user".
+> alter user mapping for nobody_here server one options (a 'b');
+ERROR:  role "nobody_here" does not exist
+> alter user mapping for user server nothing options (a 'b');
+ERROR:  server "nothing" does not exist
+> select s.srvname, m.umuser = 0, m.umoptions from pg_user_mapping m join pg_foreign_server s on s.oid = m.umserver order by s.srvname, m.umuser;
+one|t|{other=y}
+one|f|
+three|f|{user=x}
+two|f|{user=x,password=secret}
+> create foreign table ft1 ();
+ERROR:  syntax error at or near ";"
+> create foreign table ft1 (a int) server nothing;
+ERROR:  server "nothing" does not exist
+> create foreign table ft1 (a int options ("param 1" 'val1') not null, b text options (param2 'val2', param3 'val3') check (b <> ''), c date default '2020-01-01', check (a > 0)) server one options (delimiter ',', quote '"', "be quoted" 'value');
+> create foreign table ft1 (a int) server one;
+ERROR:  relation "ft1" already exists
+> create foreign table if not exists ft1 (a int) server one;
+NOTICE:  relation "ft1" already exists, skipping
+> create foreign table bad (a int) server three options (host 'x');
+ERROR:  invalid option "host"
+HINT:  There are no valid options in this context.
+> create foreign table bad (a int primary key) server one;
+ERROR:  primary key constraints are not supported on foreign tables
+> create foreign table bad (a int references ft1 (a)) server one;
+ERROR:  foreign key constraints are not supported on foreign tables
+> create foreign table bad (a int, unique (a)) server one;
+ERROR:  unique constraints are not supported on foreign tables
+> select ftoptions from pg_foreign_table where ftrelid = 'ft1'::regclass;
+{"delimiter=,","quote=\"","be quoted=value"}
+> select attname, attnotnull, attfdwoptions from pg_attribute where attrelid = 'ft1'::regclass and attnum > 0 order by attnum;
+a|t|{"param 1=val1"}
+b|f|{param2=val2,param3=val3}
+c|f|
+> create index on ft1 (a);
+ERROR:  cannot create index on relation "ft1"
+DETAIL:  This operation is not supported for foreign tables.
+> alter foreign table ft1 options (drop delimiter, set quote '~', add escape '@');
+> alter foreign table ft1 options (drop delimiter);
+ERROR:  option "delimiter" not found
+> alter foreign table ft1 alter column a options (add n '1', set "param 1" 'v2'), alter column b options (drop param2);
+> alter foreign table ft1 add column d int options (p 'q');
+> alter table ft1 alter column c options (x 'y');
+> select ftoptions from pg_foreign_table where ftrelid = 'ft1'::regclass;
+{quote=~,"be quoted=value",escape=@}
+> select attname, attfdwoptions from pg_attribute where attrelid = 'ft1'::regclass and attnum > 0 order by attnum;
+a|{"param 1=v2",n=1}
+b|{param3=val3}
+c|{x=y}
+d|{p=q}
+> create table plain (a int);
+> alter table plain options (a 'b');
+ERROR:  ALTER action OPTIONS cannot be performed on relation "plain"
+DETAIL:  This operation is not supported for tables.
+> alter foreign table plain add column b int;
+ERROR:  "plain" is not a foreign table
+> create table parent (a int, b text) partition by range (a);
+> create foreign table part1 partition of parent for values from (0) to (10) server one;
+> create foreign table part2 partition of parent for values from (0) to (5) server one;
+ERROR:  partition "part2" would overlap partition "part1"
+> create table plain_like (like ft1);
+> create foreign table kid () inherits (plain) server two;
+> import foreign schema s1 from server nothing into lane;
+ERROR:  server "nothing" does not exist
+> import foreign schema s1 from server one into nowhere;
+ERROR:  schema "nowhere" does not exist
+> import foreign schema s1 from server one into lane;
+ERROR:  foreign-data wrapper "foo" has no handler
+> \role lane_user
+> \role lane_other
+> \as lane_user
+> create foreign data wrapper bad;
+ERROR:  permission denied to create foreign-data wrapper "bad"
+HINT:  Must be superuser to create a foreign-data wrapper.
+> alter foreign data wrapper foo options (a 'b');
+ERROR:  permission denied to alter foreign-data wrapper "foo"
+HINT:  Must be superuser to alter a foreign-data wrapper.
+> alter foreign data wrapper foo owner to lane_user;
+ERROR:  permission denied to change owner of foreign-data wrapper "foo"
+HINT:  Must be superuser to change owner of a foreign-data wrapper.
+> create server mine foreign data wrapper foo;
+ERROR:  permission denied for foreign-data wrapper foo
+> alter server one version '2';
+ERROR:  must be owner of foreign server one
+> alter server one owner to lane_user;
+ERROR:  must be owner of foreign server one
+> create user mapping for lane_user server one;
+ERROR:  permission denied for foreign server one
+> create user mapping for public server one;
+ERROR:  must be owner of foreign server one
+> alter user mapping for public server one options (a 'b');
+ERROR:  must be owner of foreign server one
+> drop user mapping for public server one;
+ERROR:  must be owner of foreign server one
+> import foreign schema s1 from server one into lane;
+ERROR:  permission denied for foreign server one
+> \as
+> grant usage on foreign data wrapper foo to lane_user;
+> grant usage on foreign server one to lane_user;
+> \as lane_user
+> create server mine foreign data wrapper foo;
+> create user mapping for lane_user server one options (user 'me');
+> alter user mapping for lane_user server one options (set user 'you');
+> alter user mapping for lane_other server one options (set user 'you');
+ERROR:  user mapping for "lane_other" does not exist for server "one"
+> create user mapping for lane_other server one;
+ERROR:  must be owner of foreign server one
+> create user mapping for lane_other server mine;
+> drop user mapping for lane_other server mine;
+> drop user mapping for lane_user server one;
+> drop user mapping for lane_user server one;
+ERROR:  user mapping for "lane_user" does not exist for server "one"
+> drop user mapping if exists for lane_user server one;
+NOTICE:  user mapping for "lane_user" does not exist for server "one", skipping
+> drop user mapping if exists for nobody_here server one;
+NOTICE:  role "nobody_here" does not exist, skipping
+> drop user mapping for nobody_here server one;
+ERROR:  role "nobody_here" does not exist
+> drop user mapping for lane_user server nothing;
+ERROR:  server "nothing" does not exist
+> drop user mapping if exists for lane_user server nothing;
+NOTICE:  server "nothing" does not exist, skipping
+> alter server mine owner to lane_other;
+ERROR:  must be able to SET ROLE "lane_other"
+> alter server mine rename to mine2;
+> \as
+> alter foreign data wrapper foo owner to lane_user;
+ERROR:  permission denied to change owner of foreign-data wrapper "foo"
+HINT:  The owner of a foreign-data wrapper must be a superuser.
+> alter server mine2 owner to lane_other;
+> alter server one owner to lane_other;
+> alter server nothing owner to lane_other;
+ERROR:  server "nothing" does not exist
+> alter foreign data wrapper nothing owner to lane_other;
+ERROR:  foreign-data wrapper "nothing" does not exist
+> alter foreign data wrapper foo rename to foo2;
+> alter foreign data wrapper foo2 rename to net;
+ERROR:  foreign-data wrapper "net" already exists
+> alter server one rename to two;
+ERROR:  server "two" already exists
+> select srvname, srvowner::regrole, srvacl from pg_foreign_server where srvname in ('one', 'mine2') order by srvname;
+mine2|lane_other|
+one|lane_other|{lane_other=U/lane_other,lane_user=U/lane_other}
+> drop server one;
+ERROR:  cannot drop server one because other objects depend on it
+DETAIL:  user mapping for super on server one depends on server one
+user mapping for public on server one depends on server one
+foreign table ft1 depends on server one
+foreign table part1 depends on server one
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> drop foreign data wrapper foo2;
+ERROR:  cannot drop foreign-data wrapper foo2 because other objects depend on it
+DETAIL:  server one depends on foreign-data wrapper foo2
+user mapping for super on server one depends on server one
+user mapping for public on server one depends on server one
+foreign table ft1 depends on server one
+foreign table part1 depends on server one
+server two depends on foreign-data wrapper foo2
+user mapping for super on server two depends on server two
+foreign table kid depends on server two
+server mine2 depends on foreign-data wrapper foo2
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> drop foreign table ft1;
+> drop table part1;
+ERROR:  "part1" is not a table
+HINT:  Use DROP FOREIGN TABLE to remove a foreign table.
+> drop foreign table plain;
+ERROR:  "plain" is not a foreign table
+HINT:  Use DROP TABLE to remove a table.
+> drop server one cascade;
+NOTICE:  drop cascades to 3 other objects
+DETAIL:  drop cascades to user mapping for super on server one
+drop cascades to user mapping for public on server one
+drop cascades to foreign table part1
+> drop foreign data wrapper foo2 cascade;
+NOTICE:  drop cascades to 4 other objects
+DETAIL:  drop cascades to server two
+drop cascades to user mapping for super on server two
+drop cascades to foreign table kid
+drop cascades to server mine2
+> drop foreign data wrapper nothing;
+ERROR:  foreign-data wrapper "nothing" does not exist
+> drop foreign data wrapper if exists nothing;
+NOTICE:  foreign-data wrapper "nothing" does not exist, skipping
+> drop server if exists nothing;
+NOTICE:  server "nothing" does not exist, skipping
+> drop foreign data wrapper opts, net restrict;
+ERROR:  cannot drop desired object(s) because other objects depend on them
+DETAIL:  server three depends on foreign-data wrapper net
+user mapping for super on server three depends on server three
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> drop foreign data wrapper opts, net cascade;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to server three
+drop cascades to user mapping for super on server three
+> select count(*) from pg_foreign_server;
+0
+> select count(*) from pg_user_mapping;
+0
+> select count(*) from pg_foreign_table;
+0
+> select count(*) from pg_depend where classid = 'pg_foreign_server'::regclass;
+0

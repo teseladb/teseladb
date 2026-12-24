@@ -1,0 +1,302 @@
+SELECT ts_headline('english', '
+Day after day, day after day,
+  We stuck, nor breath nor motion,
+As idle as a painted Ship
+  Upon a painted Ocean.
+Water, water, every where
+  And all the boards did shrink;
+Water, water, every where,
+  Nor any drop to drink.
+S. T. Coleridge (1772-1834)
+', to_tsquery('english', 'paint&water'));
+><b>painted</b> Ocean.
+><b>Water</b>, <b>water</b>, every where
+>  And all the boards did shrink;
+><b>Water</b>, <b>water</b>, every
+%%
+SELECT ts_headline('english', '
+Day after day, day after day,
+  We stuck, nor breath nor motion,
+As idle as a painted Ship
+  Upon a painted Ocean.
+Water, water, every where
+  And all the boards did shrink;
+Water, water, every where,
+  Nor any drop to drink.
+S. T. Coleridge (1772-1834)
+', to_tsquery('english', 'breath&motion&water'));
+><b>breath</b> nor <b>motion</b>,
+>As idle as a painted Ship
+>  Upon a painted Ocean.
+><b>Water</b>, <b>water</b>
+%%
+SELECT ts_headline('english', '
+Day after day, day after day,
+  We stuck, nor breath nor motion,
+As idle as a painted Ship
+  Upon a painted Ocean.
+Water, water, every where
+  And all the boards did shrink;
+Water, water, every where,
+  Nor any drop to drink.
+S. T. Coleridge (1772-1834)
+', to_tsquery('english', 'ocean'));
+><b>Ocean</b>.
+>Water, water, every where
+>  And all the boards did shrink;
+>Water, water, every where
+%%
+SELECT ts_headline('english', '
+Day after day, day after day,
+  We stuck, nor breath nor motion,
+As idle as a painted Ship
+  Upon a painted Ocean.
+Water, water, every where
+  And all the boards did shrink;
+Water, water, every where,
+  Nor any drop to drink.
+S. T. Coleridge (1772-1834)
+', to_tsquery('english', 'day & drink'));
+><b>day</b>,
+>  We stuck, nor breath nor motion,
+>As idle as a painted Ship
+>  Upon a painted Ocean.
+>Water, water, every where
+>  And all the boards did shrink;
+>Water, water, every where,
+>  Nor any drop
+%%
+SELECT ts_headline('english', '
+Day after day, day after day,
+  We stuck, nor breath nor motion,
+As idle as a painted Ship
+  Upon a painted Ocean.
+Water, water, every where
+  And all the boards did shrink;
+Water, water, every where,
+  Nor any drop to drink.
+S. T. Coleridge (1772-1834)
+', to_tsquery('english', 'day | drink'));
+><b>Day</b> after <b>day</b>, <b>day</b> after <b>day</b>,
+>  We stuck, nor breath nor motion,
+>As idle as a painted
+%%
+SELECT ts_headline('english', '
+Day after day, day after day,
+  We stuck, nor breath nor motion,
+As idle as a painted Ship
+  Upon a painted Ocean.
+Water, water, every where
+  And all the boards did shrink;
+Water, water, every where,
+  Nor any drop to drink.
+S. T. Coleridge (1772-1834)
+', to_tsquery('english', 'day | !drink'));
+><b>Day</b> after <b>day</b>, <b>day</b> after <b>day</b>,
+>  We stuck, nor breath nor motion,
+>As idle as a painted
+%%
+SELECT ts_headline('english', '
+Day after day, day after day,
+  We stuck, nor breath nor motion,
+As idle as a painted Ship
+  Upon a painted Ocean.
+Water, water, every where
+  And all the boards did shrink;
+Water, water, every where,
+  Nor any drop to drink.
+S. T. Coleridge (1772-1834)
+', to_tsquery('english', 'painted <-> Ship & drink'));
+><b>painted</b> <b>Ship</b>
+>  Upon a <b>painted</b> Ocean.
+>Water, water, every where
+>  And all the boards did shrink;
+>Water, water, every where,
+>  Nor any drop to <b>drink</b>
+%%
+SELECT ts_headline('english', '
+Day after day, day after day,
+  We stuck, nor breath nor motion,
+As idle as a painted Ship
+  Upon a painted Ocean.
+Water, water, every where
+  And all the boards did shrink;
+Water, water, every where,
+  Nor any drop to drink.
+S. T. Coleridge (1772-1834)
+', to_tsquery('english', 'painted <-> Ship | drink'));
+><b>painted</b> <b>Ship</b>
+>  Upon a <b>painted</b> Ocean.
+>Water, water, every where
+>  And all the boards did shrink
+%%
+SELECT ts_headline('english', '
+Day after day, day after day,
+  We stuck, nor breath nor motion,
+As idle as a painted Ship
+  Upon a painted Ocean.
+Water, water, every where
+  And all the boards did shrink;
+Water, water, every where,
+  Nor any drop to drink.
+S. T. Coleridge (1772-1834)
+', to_tsquery('english', 'painted <-> Ship | !drink'));
+><b>painted</b> <b>Ship</b>
+>  Upon a <b>painted</b> Ocean.
+>Water, water, every where
+>  And all the boards did shrink
+%%
+SELECT ts_headline('english', '
+Day after day, day after day,
+  We stuck, nor breath nor motion,
+As idle as a painted Ship
+  Upon a painted Ocean.
+Water, water, every where
+  And all the boards did shrink;
+Water, water, every where,
+  Nor any drop to drink.
+S. T. Coleridge (1772-1834)
+', phraseto_tsquery('english', 'painted Ocean'));
+><b>painted</b> <b>Ocean</b>.
+>Water, water, every where
+>  And all the boards did shrink;
+>Water, water, every
+%%
+SELECT ts_headline('english', '
+Day after day, day after day,
+  We stuck, nor breath nor motion,
+As idle as a painted Ship
+  Upon a painted Ocean.
+Water, water, every where
+  And all the boards did shrink;
+Water, water, every where,
+  Nor any drop to drink.
+S. T. Coleridge (1772-1834)
+', phraseto_tsquery('english', 'idle as a painted Ship'));
+><b>idle</b> as a <b>painted</b> <b>Ship</b>
+>  Upon a <b>painted</b> Ocean.
+>Water, water, every where
+>  And all the boards
+%%
+SELECT ts_headline('english',
+'Lorem ipsum urna.  Nullam nullam ullamcorper urna.',
+to_tsquery('english','Lorem') && phraseto_tsquery('english','ullamcorper urna'),
+'MaxWords=100, MinWords=1');
+><b>Lorem</b> ipsum <b>urna</b>.  Nullam nullam <b>ullamcorper</b> <b>urna</b>
+%%
+SELECT ts_headline('english',
+'Lorem ipsum urna.  Nullam nullam ullamcorper urna.',
+phraseto_tsquery('english','ullamcorper urna'),
+'MaxWords=100, MinWords=5');
+><b>urna</b>.  Nullam nullam <b>ullamcorper</b> <b>urna</b>.
+%%
+SELECT ts_headline('simple', '1 2 3 1 3'::text, '1 <-> 3', 'MaxWords=2, MinWords=1');
+><b>1</b> <b>3</b>
+%%
+SELECT ts_headline('simple', '1 2 3 1 3'::text, '1 & 3', 'MaxWords=4, MinWords=1');
+><b>1</b> 2 <b>3</b>
+%%
+SELECT ts_headline('simple', '1 2 3 1 3'::text, '1 <-> 3', 'MaxWords=4, MinWords=1');
+><b>1</b> <b>3</b>
+%%
+SELECT ts_headline('english', '
+Day after day, day after day,
+  We stuck, nor breath nor motion,
+As idle as a painted Ship
+  Upon a painted Ocean.
+Water, water, every where
+  And all the boards did shrink;
+Water, water, every where,
+  Nor any drop to drink.
+S. T. Coleridge (1772-1834)
+', to_tsquery('english', 'ocean'), 'MaxFragments=1');
+>after day,
+>  We stuck, nor breath nor motion,
+>As idle as a painted Ship
+>  Upon a painted <b>Ocean</b>.
+>Water, water, every where
+>  And all the boards did shrink;
+>Water, water, every where,
+>  Nor any drop
+%%
+SELECT ts_headline('english', '
+Day after day, day after day,
+  We stuck, nor breath nor motion,
+As idle as a painted Ship
+  Upon a painted Ocean.
+Water, water, every where
+  And all the boards did shrink;
+Water, water, every where,
+  Nor any drop to drink.
+S. T. Coleridge (1772-1834)
+', to_tsquery('english', 'Coleridge & stuck'), 'MaxFragments=2');
+>after day, day after day,
+>  We <b>stuck</b>, nor breath nor motion,
+>As idle as a painted Ship
+>  Upon a painted Ocean.
+>Water, water, every where
+>  And all the boards did shrink;
+>Water, water, every where ... drop to drink.
+>S. T. <b>Coleridge</b>
+%%
+SELECT ts_headline('english', '
+Day after day, day after day,
+  We stuck, nor breath nor motion,
+As idle as a painted Ship
+  Upon a painted Ocean.
+Water, water, every where
+  And all the boards did shrink;
+Water, water, every where,
+  Nor any drop to drink.
+S. T. Coleridge (1772-1834)
+', to_tsquery('english', 'ocean & seahorse'), 'MaxFragments=1');
+>
+>Day after day, day after day,
+>  We stuck, nor breath nor motion,
+>As idle as
+%%
+SELECT ts_headline('english', '
+Day after day, day after day,
+  We stuck, nor breath nor motion,
+As idle as a painted Ship
+  Upon a painted Ocean.
+Water, water, every where
+  And all the boards did shrink;
+Water, water, every where,
+  Nor any drop to drink.
+S. T. Coleridge (1772-1834)
+', to_tsquery('english', 'Coleridge & stuck'), 'MaxFragments=2,FragmentDelimiter=***');
+>after day, day after day,
+>  We <b>stuck</b>, nor breath nor motion,
+>As idle as a painted Ship
+>  Upon a painted Ocean.
+>Water, water, every where
+>  And all the boards did shrink;
+>Water, water, every where***drop to drink.
+>S. T. <b>Coleridge</b>
+%%
+SELECT ts_headline('english',
+'Lorem ipsum urna.  Nullam nullam ullamcorper urna.',
+to_tsquery('english','Lorem') && phraseto_tsquery('english','ullamcorper urna'),
+'MaxFragments=100, MaxWords=100, MinWords=1');
+><b>Lorem</b> ipsum <b>urna</b>.  Nullam nullam <b>ullamcorper</b> <b>urna</b>
+%%
+SELECT ts_headline('english',
+'', to_tsquery('english', ''));
+>
+%%
+SELECT ts_headline('english',
+'foo bar', to_tsquery('english', ''));
+>foo bar
+%%
+SELECT ts_headline('english', 'foo barbar', to_tsquery('english', 'foo'),
+  'StartSel=' || repeat('x', 32768));
+!value for "StartSel" is too long
+%%
+SELECT ts_headline('english', 'foo barbar', to_tsquery('english', 'foo'),
+  'StopSel=' || repeat('x', 32768));
+!value for "StopSel" is too long
+%%
+SELECT ts_headline('english', 'foo barbar', to_tsquery('english', 'foo'),
+  'FragmentDelimiter=' || repeat('x', 32768));
+!value for "FragmentDelimiter" is too long

@@ -1,0 +1,65 @@
+	22P02 | invalid input syntax for cube | syntax error at end of input
+ 	22P02 | invalid input syntax for cube | syntax error at end of input
+1	(1)
+-1	(-1)
++1	(1)
+1.	(1)
+.5	(0.5)
+.	22P02 | invalid input syntax for cube | syntax error at or near "."
+1.5.2	22P02 | invalid input syntax for cube | syntax error at or near ".2"
+1e5	(100000)
+1e	22P02 | invalid input syntax for cube | syntax error at or near "e"
+1e+	22P02 | invalid input syntax for cube | syntax error at or near "e"
+1E-7	(1e-07)
+1e700	22003 | "1e700" is out of range for type double precision
+1e-700	22003 | "1e-700" is out of range for type double precision
+inf	(Infinity)
+-Infinity	(-Infinity)
++iNf	(Infinity)
+infin	22P02 | invalid input syntax for cube | syntax error at or near "i"
+NaN	(NaN)
+-nan	22P02 | invalid input syntax for cube | syntax error at or near "-"
+nan5	22P02 | invalid input syntax for cube | syntax error at or near "5"
+1,2	(1, 2)
+1 , 2	(1, 2)
+1,	22P02 | invalid input syntax for cube | syntax error at end of input
+,1	22P02 | invalid input syntax for cube | syntax error at or near ","
+1 2	22P02 | invalid input syntax for cube | syntax error at or near "2"
+()	()
+(),()	()
+[(),()]	()
+[()]	22P02 | invalid input syntax for cube | syntax error at or near "]"
+(1)	(1)
+(1	22P02 | invalid input syntax for cube | syntax error at end of input
+1)	22P02 | invalid input syntax for cube | syntax error at or near ")"
+(1,2),(3,4)	(1, 2),(3, 4)
+[(1,2),(3,4)]	(1, 2),(3, 4)
+[(1,2),(3,4)	22P02 | invalid input syntax for cube | syntax error at end of input
+[1,2]	22P02 | invalid input syntax for cube | syntax error at or near "1"
+[(1),2]	22P02 | invalid input syntax for cube | syntax error at or near "2"
+((1),(2))	22P02 | invalid input syntax for cube | syntax error at or near "("
+(1),(1)	(1)
+(1),2	22P02 | invalid input syntax for cube | syntax error at or near "2"
+1,(2)	22P02 | invalid input syntax for cube | syntax error at or near "("
+(1,2),(3)	22P02 | invalid input syntax for cube | Different point dimensions in (1,2) and (3).
+[(1,2),( 3 )]x	22P02 | invalid input syntax for cube | Different point dimensions in (1,2) and (3).
+(1),(2),(3)	22P02 | invalid input syntax for cube | syntax error at or near ","
+(1),	22P02 | invalid input syntax for cube | syntax error at end of input
+(1)x	22P02 | invalid input syntax for cube | syntax error at or near "x"
+(1e700)x	22003 | "1e700" is out of range for type double precision
+(1e700),(1,2)	22P02 | invalid input syntax for cube | Different point dimensions in (1e700) and (1,2).
+(nan),(nan)	(NaN),(NaN)
+(0),(-0)	(0)
+(1,2),(1,2	22P02 | invalid input syntax for cube | syntax error at end of input
+abc	22P02 | invalid input syntax for cube | syntax error at or near "a"
+1;2	22P02 | invalid input syntax for cube | syntax error at or near ";"
+0x10	22P02 | invalid input syntax for cube | syntax error at or near "x"
+--1	22P02 | invalid input syntax for cube | syntax error at or near "-"
+(1,2)(3,4)	22P02 | invalid input syntax for cube | syntax error at or near "("
+[(1),(2)]]	22P02 | invalid input syntax for cube | syntax error at or near "]"
+1a	22P02 | invalid input syntax for cube | syntax error at or near "a"
+(0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)	(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+(0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)x	22P02 | invalid input syntax for cube | A cube cannot have more than 100 dimensions.
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 1	22P02 | invalid input syntax for cube | A cube cannot have more than 100 dimensions.
+(0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),(1)	22P02 | invalid input syntax for cube | Different point dimensions in (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0) and (1).
+(1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),(1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)	22P02 | invalid input syntax for cube | A cube cannot have more than 100 dimensions.

@@ -135,6 +135,7 @@ mod tests {
             commit_ts: commit,
             heartbeat_ts: ts(1, 0),
             spans: vec![],
+            sql: None,
         }
     }
 

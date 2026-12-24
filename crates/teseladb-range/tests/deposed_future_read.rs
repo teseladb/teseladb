@@ -117,6 +117,41 @@ fn read_indexes(c: &Cluster, n: NodeId) -> u64 {
     c.nodes[&n].core.read_counts(G).expect("the range's group").1
 }
 
+/// 005 FR-032: the leader's clock went to the start of its term's read cache as it won the
+/// term, 250 ms above its wall clock (FR-005), and its writes take their marks there. A read at
+/// one of those marks, which the node's clock reached, is served as a read without a mark is:
+/// it does not wait a quarter of a second for the wall clock. Its leadership is confirmed with a
+/// round of its own, sent after the clock reached the mark: the frames of that round carry the
+/// clock to the voters, and the read cache of whoever leads next starts above it.
+#[test]
+fn a_read_at_a_mark_the_node_s_clock_reached_does_not_wait_for_the_wall_clock() {
+    let mut c = Cluster::standard();
+    let l = c.elect();
+    let w = c.mutate(l, KEY, 1, MAJORITY);
+    c.settle();
+    let Some(Ok(Reply::Mutated { ts, .. })) = c.reply(l, w) else { panic!("not written") };
+    let (now, wall) = (c.now, c.wall_of(l));
+    assert!(ts.physical > wall, "the write's mark {ts:?} is ahead of the wall clock {wall}");
+    let before = read_indexes(&c, l);
+    let node = c.nodes.get_mut(&l).unwrap();
+    let read = node.host.get_at(&mut node.core, G, KEY, ts, now, wall);
+    c.settle();
+    match c.reply(l, read) {
+        Some(Ok(Reply::Value { ts: at, value: Some((_, v)) })) => {
+            assert_eq!((at, v.as_slice()), (ts, &[1][..]));
+        }
+        other => panic!("not read at {ts:?} with the wall clock at {wall}: {other:?}"),
+    }
+    assert_eq!(read_indexes(&c, l), before + 1, "a round of its own confirmed the leadership");
+    // A mark above the node's clock still waits for the wall clock: no round carried it.
+    let above = Hlc { physical: ts.physical + 50, logical: 0 };
+    let (now, wall) = (c.now, c.wall_of(l));
+    let node = c.nodes.get_mut(&l).unwrap();
+    let read = node.host.get_at(&mut node.core, G, KEY, above, now, wall);
+    c.settle();
+    assert_eq!(c.reply(l, read), None, "a mark above the node's clock waits for the wall clock");
+}
+
 #[test]
 fn a_read_whose_clock_steps_back_after_the_confirmation_waits_and_confirms_again() {
     let (mut c, l, read, mark) = read_ahead();

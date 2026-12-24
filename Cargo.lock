@@ -293,6 +293,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "teseladb-lalrgen"
+version = "0.1.0"
+
+[[package]]
 name = "teseladb-lsm"
 version = "0.1.0"
 dependencies = [
@@ -433,6 +437,316 @@ dependencies = [
 ]
 
 [[package]]
+name = "teseladb-rel-admin"
+version = "0.1.0"
+dependencies = [
+ "teseladb-names",
+ "teseladb-rel-catalog",
+ "teseladb-rel-core",
+ "teseladb-rel-testkit",
+ "teseladb-rel-types",
+]
+
+[[package]]
+name = "teseladb-rel-catalog"
+version = "0.1.0"
+dependencies = [
+ "teseladb-names",
+ "teseladb-rel-core",
+ "teseladb-rel-nodes",
+ "teseladb-rel-testkit",
+]
+
+[[package]]
+name = "teseladb-rel-core"
+version = "0.1.0"
+dependencies = [
+ "teseladb-columns",
+ "teseladb-types",
+]
+
+[[package]]
+name = "teseladb-rel-data"
+version = "0.1.0"
+dependencies = [
+ "teseladb-names",
+ "teseladb-rel-catalog",
+ "teseladb-rel-core",
+ "teseladb-rel-exec",
+ "teseladb-rel-lang",
+ "teseladb-rel-nodes",
+ "teseladb-rel-parse",
+ "teseladb-rel-plan",
+ "teseladb-rel-testkit",
+ "teseladb-rel-txn",
+ "teseladb-rel-types",
+]
+
+[[package]]
+name = "teseladb-rel-ddl"
+version = "0.1.0"
+dependencies = [
+ "teseladb-names",
+ "teseladb-rel-catalog",
+ "teseladb-rel-core",
+ "teseladb-rel-data",
+ "teseladb-rel-exec",
+ "teseladb-rel-lang",
+ "teseladb-rel-nodes",
+ "teseladb-rel-parse",
+ "teseladb-rel-plan",
+ "teseladb-rel-testkit",
+ "teseladb-rel-types",
+ "teseladb-sqlwire",
+]
+
+[[package]]
+name = "teseladb-rel-exec"
+version = "0.1.0"
+dependencies = [
+ "teseladb-columns",
+ "teseladb-names",
+ "teseladb-rel-catalog",
+ "teseladb-rel-core",
+ "teseladb-rel-data",
+ "teseladb-rel-nodes",
+ "teseladb-rel-testkit",
+ "teseladb-rel-types",
+ "teseladb-sqlexec",
+ "teseladb-sqlfn",
+ "teseladb-sqlplan",
+]
+
+[[package]]
+name = "teseladb-rel-ext"
+version = "0.1.0"
+dependencies = [
+ "teseladb-crypto",
+ "teseladb-deflate",
+ "teseladb-hash",
+ "teseladb-names",
+ "teseladb-rel-catalog",
+ "teseladb-rel-core",
+ "teseladb-rel-data",
+ "teseladb-rel-exec",
+ "teseladb-rel-nodes",
+ "teseladb-rel-parse",
+ "teseladb-rel-plan",
+ "teseladb-rel-search",
+ "teseladb-rel-session",
+ "teseladb-rel-testkit",
+ "teseladb-rel-types",
+ "teseladb-search",
+ "teseladb-types",
+]
+
+[[package]]
+name = "teseladb-rel-lang"
+version = "0.1.0"
+dependencies = [
+ "teseladb-names",
+ "teseladb-rel-catalog",
+ "teseladb-rel-core",
+ "teseladb-rel-nodes",
+ "teseladb-rel-parse",
+ "teseladb-rel-plan",
+ "teseladb-rel-testkit",
+ "teseladb-rel-types",
+]
+
+[[package]]
+name = "teseladb-rel-node"
+version = "0.1.0"
+dependencies = [
+ "teseladb-hlc",
+ "teseladb-keys",
+ "teseladb-lsm",
+ "teseladb-multiraft",
+ "teseladb-names",
+ "teseladb-raftlog",
+ "teseladb-range",
+ "teseladb-rel-catalog",
+ "teseladb-rel-core",
+ "teseladb-rel-regress",
+ "teseladb-rel-session",
+ "teseladb-rel-store",
+ "teseladb-rel-testkit",
+ "teseladb-rel-txn",
+ "teseladb-sqlwire",
+ "teseladb-types",
+]
+
+[[package]]
+name = "teseladb-rel-nodes"
+version = "0.1.0"
+dependencies = [
+ "teseladb-rel-core",
+ "teseladb-rel-testkit",
+ "teseladb-rel-types",
+]
+
+[[package]]
+name = "teseladb-rel-parse"
+version = "0.1.0"
+dependencies = [
+ "teseladb-names",
+ "teseladb-rel-catalog",
+ "teseladb-rel-core",
+ "teseladb-rel-data",
+ "teseladb-rel-nodes",
+ "teseladb-rel-plan",
+ "teseladb-rel-testkit",
+ "teseladb-rel-types",
+]
+
+[[package]]
+name = "teseladb-rel-plan"
+version = "0.1.0"
+dependencies = [
+ "teseladb-names",
+ "teseladb-rel-catalog",
+ "teseladb-rel-core",
+ "teseladb-rel-data",
+ "teseladb-rel-exec",
+ "teseladb-rel-ext",
+ "teseladb-rel-lang",
+ "teseladb-rel-nodes",
+ "teseladb-rel-parse",
+ "teseladb-rel-store",
+ "teseladb-rel-testkit",
+ "teseladb-rel-types",
+]
+
+[[package]]
+name = "teseladb-rel-regress"
+version = "0.1.0"
+dependencies = [
+ "teseladb-rel-catalog",
+ "teseladb-rel-core",
+ "teseladb-rel-store",
+ "teseladb-rel-types",
+]
+
+[[package]]
+name = "teseladb-rel-search"
+version = "0.1.0"
+dependencies = [
+ "teseladb-bson",
+ "teseladb-names",
+ "teseladb-rel-catalog",
+ "teseladb-rel-core",
+ "teseladb-rel-data",
+ "teseladb-rel-testkit",
+ "teseladb-rel-types",
+ "teseladb-search",
+]
+
+[[package]]
+name = "teseladb-rel-session"
+version = "0.1.0"
+dependencies = [
+ "teseladb-hlc",
+ "teseladb-keys",
+ "teseladb-lsm",
+ "teseladb-multiraft",
+ "teseladb-names",
+ "teseladb-raftlog",
+ "teseladb-range",
+ "teseladb-rel-admin",
+ "teseladb-rel-catalog",
+ "teseladb-rel-core",
+ "teseladb-rel-data",
+ "teseladb-rel-ddl",
+ "teseladb-rel-exec",
+ "teseladb-rel-ext",
+ "teseladb-rel-lang",
+ "teseladb-rel-nodes",
+ "teseladb-rel-parse",
+ "teseladb-rel-plan",
+ "teseladb-rel-store",
+ "teseladb-rel-testkit",
+ "teseladb-rel-txn",
+ "teseladb-rel-types",
+ "teseladb-sqlwire",
+ "teseladb-tls",
+ "teseladb-types",
+ "teseladb-x509",
+]
+
+[[package]]
+name = "teseladb-rel-store"
+version = "0.1.0"
+dependencies = [
+ "teseladb-collation",
+ "teseladb-keys",
+ "teseladb-lsm",
+ "teseladb-lz4",
+ "teseladb-names",
+ "teseladb-range",
+ "teseladb-rel-catalog",
+ "teseladb-rel-core",
+ "teseladb-rel-data",
+ "teseladb-rel-ddl",
+ "teseladb-rel-nodes",
+ "teseladb-rel-parse",
+ "teseladb-rel-testkit",
+ "teseladb-rel-types",
+ "teseladb-types",
+]
+
+[[package]]
+name = "teseladb-rel-testkit"
+version = "0.1.0"
+dependencies = [
+ "teseladb-names",
+ "teseladb-rel-core",
+ "teseladb-rel-nodes",
+ "teseladb-types",
+]
+
+[[package]]
+name = "teseladb-rel-txn"
+version = "0.1.0"
+dependencies = [
+ "teseladb-hlc",
+ "teseladb-keys",
+ "teseladb-lsm",
+ "teseladb-multiraft",
+ "teseladb-names",
+ "teseladb-raftlog",
+ "teseladb-range",
+ "teseladb-rel-core",
+ "teseladb-rel-nodes",
+ "teseladb-rel-parse",
+ "teseladb-rel-store",
+ "teseladb-rel-testkit",
+ "teseladb-rel-types",
+ "teseladb-txn",
+ "teseladb-types",
+]
+
+[[package]]
+name = "teseladb-rel-types"
+version = "0.1.0"
+dependencies = [
+ "teseladb-collation",
+ "teseladb-crypto",
+ "teseladb-hash",
+ "teseladb-names",
+ "teseladb-rel-catalog",
+ "teseladb-rel-core",
+ "teseladb-rel-data",
+ "teseladb-rel-exec",
+ "teseladb-rel-lang",
+ "teseladb-rel-nodes",
+ "teseladb-rel-parse",
+ "teseladb-rel-plan",
+ "teseladb-rel-testkit",
+ "teseladb-rel-txn",
+ "teseladb-tz",
+]
+
+[[package]]
 name = "teseladb-rest"
 version = "0.1.0"
 dependencies = [
@@ -505,6 +819,14 @@ dependencies = [
  "teseladb-raft",
  "teseladb-raftlog",
  "teseladb-range",
+ "teseladb-rel-catalog",
+ "teseladb-rel-core",
+ "teseladb-rel-nodes",
+ "teseladb-rel-search",
+ "teseladb-rel-session",
+ "teseladb-rel-store",
+ "teseladb-rel-testkit",
+ "teseladb-rel-txn",
  "teseladb-rest",
  "teseladb-router",
  "teseladb-search",
@@ -556,10 +878,17 @@ dependencies = [
  "teseladb-raft",
  "teseladb-raftlog",
  "teseladb-range",
+ "teseladb-rel-catalog",
+ "teseladb-rel-core",
+ "teseladb-rel-session",
+ "teseladb-rel-store",
+ "teseladb-rel-testkit",
+ "teseladb-rel-txn",
  "teseladb-search",
  "teseladb-sql",
  "teseladb-sqlexec",
  "teseladb-sqlplan",
+ "teseladb-sqlwire",
  "teseladb-testkv",
  "teseladb-txn",
  "teseladb-types",
@@ -662,7 +991,11 @@ dependencies = [
  "teseladb-crypto",
  "teseladb-http",
  "teseladb-names",
+ "teseladb-rel-core",
+ "teseladb-rel-testkit",
  "teseladb-sqltest",
+ "teseladb-tls",
+ "teseladb-x509",
 ]
 
 [[package]]

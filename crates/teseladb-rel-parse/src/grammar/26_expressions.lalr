@@ -1,0 +1,617 @@
+// The operators.
+
+%type <Node> a_expr
+a_expr
+    : c_expr { $1 }
+    | a_expr TYPECAST Typename { type_cast($1, $3, @2) }
+    | a_expr COLLATE any_name { Some(CollateClause { arg: $1, collname: $3, location: @2 }.into()) }
+    | a_expr AT TIME ZONE a_expr %prec AT
+        {
+            Some(
+                func_call(
+                    system_func_name("timezone"),
+                    vec![$5.unwrap_or_default(), $1.unwrap_or_default()],
+                    CoercionForm::CoerceSqlSyntax,
+                    @2,
+                )
+                .into(),
+            )
+        }
+    | a_expr AT LOCAL %prec AT
+        {
+            Some(
+                func_call(
+                    system_func_name("timezone"),
+                    vec![$1.unwrap_or_default()],
+                    CoercionForm::CoerceSqlSyntax,
+                    -1,
+                )
+                .into(),
+            )
+        }
+    | '+' a_expr %prec UMINUS { Some(simple_a_expr(A_Expr_Kind::AexprOp, "+", None, $2, @1).into()) }
+    | '-' a_expr %prec UMINUS { do_negate($2, @1) }
+    | a_expr '+' a_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "+", $1, $3, @2).into()) }
+    | a_expr '-' a_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "-", $1, $3, @2).into()) }
+    | a_expr '*' a_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "*", $1, $3, @2).into()) }
+    | a_expr '/' a_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "/", $1, $3, @2).into()) }
+    | a_expr '%' a_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "%", $1, $3, @2).into()) }
+    | a_expr '^' a_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "^", $1, $3, @2).into()) }
+    | a_expr '<' a_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "<", $1, $3, @2).into()) }
+    | a_expr '>' a_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, ">", $1, $3, @2).into()) }
+    | a_expr '=' a_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "=", $1, $3, @2).into()) }
+    | a_expr LESS_EQUALS a_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "<=", $1, $3, @2).into()) }
+    | a_expr GREATER_EQUALS a_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, ">=", $1, $3, @2).into()) }
+    | a_expr NOT_EQUALS a_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "<>", $1, $3, @2).into()) }
+    | a_expr qual_Op a_expr %prec Op { Some(a_expr(A_Expr_Kind::AexprOp, $2, $1, $3, @2).into()) }
+    | qual_Op a_expr %prec Op { Some(a_expr(A_Expr_Kind::AexprOp, $1, None, $2, @1).into()) }
+    | a_expr AND a_expr %flat { and_expr($1, $3, @2) }
+    | a_expr OR a_expr %flat { or_expr($1, $3, @2) }
+    | NOT a_expr { not_expr($2, @1) }
+    | NOT_LA a_expr %prec NOT { not_expr($2, @1) }
+    | a_expr LIKE a_expr { Some(simple_a_expr(A_Expr_Kind::AexprLike, "~~", $1, $3, @2).into()) }
+    | a_expr LIKE a_expr ESCAPE a_expr %prec LIKE
+        {
+            let n = func_call(
+                system_func_name("like_escape"),
+                vec![$3.unwrap_or_default(), $5.unwrap_or_default()],
+                CoercionForm::CoerceExplicitCall,
+                @2,
+            );
+            Some(simple_a_expr(A_Expr_Kind::AexprLike, "~~", $1, Some(n.into()), @2).into())
+        }
+    | a_expr NOT_LA LIKE a_expr %prec NOT_LA
+        { Some(simple_a_expr(A_Expr_Kind::AexprLike, "!~~", $1, $4, @2).into()) }
+    | a_expr NOT_LA LIKE a_expr ESCAPE a_expr %prec NOT_LA
+        {
+            let n = func_call(
+                system_func_name("like_escape"),
+                vec![$4.unwrap_or_default(), $6.unwrap_or_default()],
+                CoercionForm::CoerceExplicitCall,
+                @2,
+            );
+            Some(simple_a_expr(A_Expr_Kind::AexprLike, "!~~", $1, Some(n.into()), @2).into())
+        }
+    | a_expr ILIKE a_expr { Some(simple_a_expr(A_Expr_Kind::AexprIlike, "~~*", $1, $3, @2).into()) }
+    | a_expr ILIKE a_expr ESCAPE a_expr %prec ILIKE
+        {
+            let n = func_call(
+                system_func_name("like_escape"),
+                vec![$3.unwrap_or_default(), $5.unwrap_or_default()],
+                CoercionForm::CoerceExplicitCall,
+                @2,
+            );
+            Some(simple_a_expr(A_Expr_Kind::AexprIlike, "~~*", $1, Some(n.into()), @2).into())
+        }
+    | a_expr NOT_LA ILIKE a_expr %prec NOT_LA
+        { Some(simple_a_expr(A_Expr_Kind::AexprIlike, "!~~*", $1, $4, @2).into()) }
+    | a_expr NOT_LA ILIKE a_expr ESCAPE a_expr %prec NOT_LA
+        {
+            let n = func_call(
+                system_func_name("like_escape"),
+                vec![$4.unwrap_or_default(), $6.unwrap_or_default()],
+                CoercionForm::CoerceExplicitCall,
+                @2,
+            );
+            Some(simple_a_expr(A_Expr_Kind::AexprIlike, "!~~*", $1, Some(n.into()), @2).into())
+        }
+    | a_expr SIMILAR TO a_expr %prec SIMILAR
+        {
+            let n = func_call(
+                system_func_name("similar_to_escape"),
+                vec![$4.unwrap_or_default()],
+                CoercionForm::CoerceExplicitCall,
+                @2,
+            );
+            Some(simple_a_expr(A_Expr_Kind::AexprSimilar, "~", $1, Some(n.into()), @2).into())
+        }
+    | a_expr SIMILAR TO a_expr ESCAPE a_expr %prec SIMILAR
+        {
+            let n = func_call(
+                system_func_name("similar_to_escape"),
+                vec![$4.unwrap_or_default(), $6.unwrap_or_default()],
+                CoercionForm::CoerceExplicitCall,
+                @2,
+            );
+            Some(simple_a_expr(A_Expr_Kind::AexprSimilar, "~", $1, Some(n.into()), @2).into())
+        }
+    | a_expr NOT_LA SIMILAR TO a_expr %prec NOT_LA
+        {
+            let n = func_call(
+                system_func_name("similar_to_escape"),
+                vec![$5.unwrap_or_default()],
+                CoercionForm::CoerceExplicitCall,
+                @2,
+            );
+            Some(simple_a_expr(A_Expr_Kind::AexprSimilar, "!~", $1, Some(n.into()), @2).into())
+        }
+    | a_expr NOT_LA SIMILAR TO a_expr ESCAPE a_expr %prec NOT_LA
+        {
+            let n = func_call(
+                system_func_name("similar_to_escape"),
+                vec![$5.unwrap_or_default(), $7.unwrap_or_default()],
+                CoercionForm::CoerceExplicitCall,
+                @2,
+            );
+            Some(simple_a_expr(A_Expr_Kind::AexprSimilar, "!~", $1, Some(n.into()), @2).into())
+        }
+    | a_expr IS NULL_P %prec IS
+        {
+            Some(
+                NullTest {
+                    arg: $1,
+                    nulltesttype: NullTestType::IsNull,
+                    location: @2,
+                    ..NullTest::default()
+                }
+                .into(),
+            )
+        }
+    | a_expr ISNULL
+        {
+            Some(
+                NullTest {
+                    arg: $1,
+                    nulltesttype: NullTestType::IsNull,
+                    location: @2,
+                    ..NullTest::default()
+                }
+                .into(),
+            )
+        }
+    | a_expr IS NOT NULL_P %prec IS
+        {
+            Some(
+                NullTest {
+                    arg: $1,
+                    nulltesttype: NullTestType::IsNotNull,
+                    location: @2,
+                    ..NullTest::default()
+                }
+                .into(),
+            )
+        }
+    | a_expr NOTNULL
+        {
+            Some(
+                NullTest {
+                    arg: $1,
+                    nulltesttype: NullTestType::IsNotNull,
+                    location: @2,
+                    ..NullTest::default()
+                }
+                .into(),
+            )
+        }
+    | row OVERLAPS row
+        {
+            if $1.len() != 2 {
+                return Err(p.error(
+                    states::SYNTAX_ERROR,
+                    "wrong number of parameters on left side of OVERLAPS expression",
+                    @1,
+                ));
+            }
+            if $3.len() != 2 {
+                return Err(p.error(
+                    states::SYNTAX_ERROR,
+                    "wrong number of parameters on right side of OVERLAPS expression",
+                    @3,
+                ));
+            }
+            Some(
+                func_call(
+                    system_func_name("overlaps"),
+                    concat($1, $3),
+                    CoercionForm::CoerceSqlSyntax,
+                    @2,
+                )
+                .into(),
+            )
+        }
+    | a_expr IS TRUE_P %prec IS
+        { Some(BooleanTest { arg: $1, booltesttype: BoolTestType::IsTrue, location: @2 }.into()) }
+    | a_expr IS NOT TRUE_P %prec IS
+        {
+            Some(
+                BooleanTest { arg: $1, booltesttype: BoolTestType::IsNotTrue, location: @2 }.into(),
+            )
+        }
+    | a_expr IS FALSE_P %prec IS
+        { Some(BooleanTest { arg: $1, booltesttype: BoolTestType::IsFalse, location: @2 }.into()) }
+    | a_expr IS NOT FALSE_P %prec IS
+        {
+            Some(
+                BooleanTest { arg: $1, booltesttype: BoolTestType::IsNotFalse, location: @2 }
+                    .into(),
+            )
+        }
+    | a_expr IS UNKNOWN %prec IS
+        {
+            Some(
+                BooleanTest { arg: $1, booltesttype: BoolTestType::IsUnknown, location: @2 }.into(),
+            )
+        }
+    | a_expr IS NOT UNKNOWN %prec IS
+        {
+            Some(
+                BooleanTest { arg: $1, booltesttype: BoolTestType::IsNotUnknown, location: @2 }
+                    .into(),
+            )
+        }
+    | a_expr IS DISTINCT FROM a_expr %prec IS
+        { Some(simple_a_expr(A_Expr_Kind::AexprDistinct, "=", $1, $5, @2).into()) }
+    | a_expr IS NOT DISTINCT FROM a_expr %prec IS
+        { Some(simple_a_expr(A_Expr_Kind::AexprNotDistinct, "=", $1, $6, @2).into()) }
+    | a_expr BETWEEN opt_asymmetric b_expr AND a_expr %prec BETWEEN
+        {
+            Some(
+                simple_a_expr(
+                    A_Expr_Kind::AexprBetween,
+                    "BETWEEN",
+                    $1,
+                    list_node(vec![$4.unwrap_or_default(), $6.unwrap_or_default()]),
+                    @2,
+                )
+                .into(),
+            )
+        }
+    | a_expr NOT_LA BETWEEN opt_asymmetric b_expr AND a_expr %prec NOT_LA
+        {
+            Some(
+                simple_a_expr(
+                    A_Expr_Kind::AexprNotBetween,
+                    "NOT BETWEEN",
+                    $1,
+                    list_node(vec![$5.unwrap_or_default(), $7.unwrap_or_default()]),
+                    @2,
+                )
+                .into(),
+            )
+        }
+    | a_expr BETWEEN SYMMETRIC b_expr AND a_expr %prec BETWEEN
+        {
+            Some(
+                simple_a_expr(
+                    A_Expr_Kind::AexprBetweenSym,
+                    "BETWEEN SYMMETRIC",
+                    $1,
+                    list_node(vec![$4.unwrap_or_default(), $6.unwrap_or_default()]),
+                    @2,
+                )
+                .into(),
+            )
+        }
+    | a_expr NOT_LA BETWEEN SYMMETRIC b_expr AND a_expr %prec NOT_LA
+        {
+            Some(
+                simple_a_expr(
+                    A_Expr_Kind::AexprNotBetweenSym,
+                    "NOT BETWEEN SYMMETRIC",
+                    $1,
+                    list_node(vec![$5.unwrap_or_default(), $7.unwrap_or_default()]),
+                    @2,
+                )
+                .into(),
+            )
+        }
+    | a_expr IN_P select_with_parens
+        {
+            Some(
+                SubLink {
+                    subselect: $3,
+                    sub_link_type: SubLinkType::AnySublink,
+                    sub_link_id: 0,
+                    testexpr: $1,
+                    location: @2,
+                    ..SubLink::default()
+                }
+                .into(),
+            )
+        }
+    | a_expr IN_P '(' expr_list ')'
+        {
+            let mut n = simple_a_expr(A_Expr_Kind::AexprIn, "=", $1, list_node($4), @2);
+            n.rexpr_list_start = @3;
+            n.rexpr_list_end = @5;
+            Some(n.into())
+        }
+    | a_expr NOT_LA IN_P select_with_parens %prec NOT_LA
+        {
+            not_expr(
+                Some(
+                    SubLink {
+                        subselect: $4,
+                        sub_link_type: SubLinkType::AnySublink,
+                        sub_link_id: 0,
+                        testexpr: $1,
+                        location: @2,
+                        ..SubLink::default()
+                    }
+                    .into(),
+                ),
+                @2,
+            )
+        }
+    | a_expr NOT_LA IN_P '(' expr_list ')'
+        {
+            let mut n = simple_a_expr(A_Expr_Kind::AexprIn, "<>", $1, list_node($5), @2);
+            n.rexpr_list_start = @4;
+            n.rexpr_list_end = @6;
+            Some(n.into())
+        }
+    | a_expr subquery_Op sub_type select_with_parens %prec Op
+        {
+            Some(
+                SubLink {
+                    sub_link_type: enum_of($3)?,
+                    sub_link_id: 0,
+                    testexpr: $1,
+                    oper_name: $2,
+                    subselect: $4,
+                    location: @2,
+                }
+                .into(),
+            )
+        }
+    | a_expr subquery_Op sub_type '(' a_expr ')' %prec Op
+        {
+            if enum_of::<SubLinkType>($3)? == SubLinkType::AnySublink {
+                Some(
+                    a_expr(A_Expr_Kind::AexprOpAny, $2.clone(), $1.clone(), $5.clone(), @2)
+                        .into(),
+                )
+            } else {
+                Some(a_expr(A_Expr_Kind::AexprOpAll, $2, $1, $5, @2).into())
+            }
+        }
+    | UNIQUE opt_unique_null_treatment select_with_parens
+        {
+            return Err(p.error(
+                states::FEATURE_NOT_SUPPORTED,
+                "UNIQUE predicate is not yet implemented",
+                @1,
+            ));
+        }
+    | a_expr IS DOCUMENT_P %prec IS
+        { xml_expr(XmlExprOp::IsDocument, None, Vec::new(), vec![$1.unwrap_or_default()], @2) }
+    | a_expr IS NOT DOCUMENT_P %prec IS
+        {
+            not_expr(
+                xml_expr(XmlExprOp::IsDocument, None, Vec::new(), vec![$1.unwrap_or_default()], @2),
+                @2,
+            )
+        }
+    | a_expr IS NORMALIZED %prec IS
+        {
+            Some(
+                func_call(
+                    system_func_name("is_normalized"),
+                    vec![$1.unwrap_or_default()],
+                    CoercionForm::CoerceSqlSyntax,
+                    @2,
+                )
+                .into(),
+            )
+        }
+    | a_expr IS unicode_normal_form NORMALIZED %prec IS
+        {
+            Some(
+                func_call(
+                    system_func_name("is_normalized"),
+                    vec![$1.unwrap_or_default(), string_const($3, @3).unwrap_or_default()],
+                    CoercionForm::CoerceSqlSyntax,
+                    @2,
+                )
+                .into(),
+            )
+        }
+    | a_expr IS NOT NORMALIZED %prec IS
+        {
+            not_expr(
+                Some(
+                    func_call(
+                        system_func_name("is_normalized"),
+                        vec![$1.unwrap_or_default()],
+                        CoercionForm::CoerceSqlSyntax,
+                        @2,
+                    )
+                    .into(),
+                ),
+                @2,
+            )
+        }
+    | a_expr IS NOT unicode_normal_form NORMALIZED %prec IS
+        {
+            not_expr(
+                Some(
+                    func_call(
+                        system_func_name("is_normalized"),
+                        vec![$1.unwrap_or_default(), string_const($4, @4).unwrap_or_default()],
+                        CoercionForm::CoerceSqlSyntax,
+                        @2,
+                    )
+                    .into(),
+                ),
+                @2,
+            )
+        }
+    | a_expr IS json_predicate_type_constraint json_key_uniqueness_constraint_opt %prec IS
+        {
+            let format = json_format(JsonFormatType::JsFormatDefault, JsonEncoding::JsEncDefault, -1);
+            json_is_predicate(
+                $1,
+                Some(Box::new(format)),
+                enum_of($3)?,
+                $4,
+                Oid::INVALID,
+                @1,
+            )
+        }
+    | a_expr IS NOT json_predicate_type_constraint json_key_uniqueness_constraint_opt %prec IS
+        {
+            let format = json_format(JsonFormatType::JsFormatDefault, JsonEncoding::JsEncDefault, -1);
+            not_expr(
+                json_is_predicate(
+                    $1,
+                    Some(Box::new(format)),
+                    enum_of($4)?,
+                    $5,
+                    Oid::INVALID,
+                    @1,
+                ),
+                @1,
+            )
+        }
+    | DEFAULT { Some(SetToDefault { location: @1, ..SetToDefault::default() }.into()) }
+    ;
+
+%type <Node> b_expr
+b_expr
+    : c_expr { $1 }
+    | b_expr TYPECAST Typename { type_cast($1, $3, @2) }
+    | '+' b_expr %prec UMINUS { Some(simple_a_expr(A_Expr_Kind::AexprOp, "+", None, $2, @1).into()) }
+    | '-' b_expr %prec UMINUS { do_negate($2, @1) }
+    | b_expr '+' b_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "+", $1, $3, @2).into()) }
+    | b_expr '-' b_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "-", $1, $3, @2).into()) }
+    | b_expr '*' b_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "*", $1, $3, @2).into()) }
+    | b_expr '/' b_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "/", $1, $3, @2).into()) }
+    | b_expr '%' b_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "%", $1, $3, @2).into()) }
+    | b_expr '^' b_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "^", $1, $3, @2).into()) }
+    | b_expr '<' b_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "<", $1, $3, @2).into()) }
+    | b_expr '>' b_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, ">", $1, $3, @2).into()) }
+    | b_expr '=' b_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "=", $1, $3, @2).into()) }
+    | b_expr LESS_EQUALS b_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "<=", $1, $3, @2).into()) }
+    | b_expr GREATER_EQUALS b_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, ">=", $1, $3, @2).into()) }
+    | b_expr NOT_EQUALS b_expr { Some(simple_a_expr(A_Expr_Kind::AexprOp, "<>", $1, $3, @2).into()) }
+    | b_expr qual_Op b_expr %prec Op { Some(a_expr(A_Expr_Kind::AexprOp, $2, $1, $3, @2).into()) }
+    | qual_Op b_expr %prec Op { Some(a_expr(A_Expr_Kind::AexprOp, $1, None, $2, @1).into()) }
+    | b_expr IS DISTINCT FROM b_expr %prec IS
+        { Some(simple_a_expr(A_Expr_Kind::AexprDistinct, "=", $1, $5, @2).into()) }
+    | b_expr IS NOT DISTINCT FROM b_expr %prec IS
+        { Some(simple_a_expr(A_Expr_Kind::AexprNotDistinct, "=", $1, $6, @2).into()) }
+    | b_expr IS DOCUMENT_P %prec IS
+        { xml_expr(XmlExprOp::IsDocument, None, Vec::new(), vec![$1.unwrap_or_default()], @2) }
+    | b_expr IS NOT DOCUMENT_P %prec IS
+        {
+            not_expr(
+                xml_expr(XmlExprOp::IsDocument, None, Vec::new(), vec![$1.unwrap_or_default()], @2),
+                @2,
+            )
+        }
+    ;
+
+%type <Node> c_expr
+c_expr
+    : columnref { $1 }
+    | AexprConst { $1 }
+    | PARAM opt_indirection
+        {
+            let param = ParamRef { number: $1, location: @1 };
+            if !$2.is_empty() {
+                let n =
+                    A_Indirection { arg: Some(param.into()), indirection: p.check_indirection($2)? };
+                Some(n.into())
+            } else {
+                Some(param.into())
+            }
+        }
+    | '(' a_expr ')' opt_indirection
+        {
+            if !$4.is_empty() {
+                let n = A_Indirection { arg: $2.clone(), indirection: p.check_indirection($4)? };
+                Some(n.into())
+            } else {
+                $2
+            }
+        }
+    | case_expr { $1 }
+    | func_expr { $1 }
+    | select_with_parens %prec UMINUS
+        {
+            Some(
+                SubLink {
+                    sub_link_type: SubLinkType::ExprSublink,
+                    sub_link_id: 0,
+                    subselect: $1,
+                    location: @1,
+                    ..SubLink::default()
+                }
+                .into(),
+            )
+        }
+    | select_with_parens indirection
+        {
+            let mut n = SubLink::default();
+            let mut a = A_Indirection::default();
+            n.sub_link_type = SubLinkType::ExprSublink;
+            n.sub_link_id = 0;
+            n.testexpr = None;
+            n.oper_name = Vec::new();
+            n.subselect = $1;
+            n.location = @1;
+            a.arg = Some(n.into());
+            a.indirection = p.check_indirection($2)?;
+            Some(a.into())
+        }
+    | EXISTS select_with_parens
+        {
+            Some(
+                SubLink {
+                    sub_link_type: SubLinkType::ExistsSublink,
+                    sub_link_id: 0,
+                    subselect: $2,
+                    location: @1,
+                    ..SubLink::default()
+                }
+                .into(),
+            )
+        }
+    | ARRAY select_with_parens
+        {
+            Some(
+                SubLink {
+                    sub_link_type: SubLinkType::ArraySublink,
+                    sub_link_id: 0,
+                    subselect: $2,
+                    location: @1,
+                    ..SubLink::default()
+                }
+                .into(),
+            )
+        }
+    | ARRAY array_expr
+        {
+            let mut n = cast::<A_ArrayExpr>($2)?;
+            n.location = @1;
+            Some(n.into())
+        }
+    | explicit_row
+        {
+            Some(
+                RowExpr {
+                    args: $1,
+                    row_typeid: Oid::INVALID,
+                    row_format: CoercionForm::CoerceExplicitCall,
+                    location: @1,
+                    ..RowExpr::default()
+                }
+                .into(),
+            )
+        }
+    | implicit_row
+        {
+            Some(
+                RowExpr {
+                    args: $1,
+                    row_typeid: Oid::INVALID,
+                    row_format: CoercionForm::CoerceImplicitCast,
+                    location: @1,
+                    ..RowExpr::default()
+                }
+                .into(),
+            )
+        }
+    | GROUPING '(' expr_list ')'
+        { Some(GroupingFunc { args: $3, location: @1, ..GroupingFunc::default() }.into()) }
+    ;

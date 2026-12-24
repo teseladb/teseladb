@@ -204,6 +204,16 @@ pub fn stated_index(sm: &Group0Sm) -> bool {
         .all(|v| version_of(v, RANGE) >= teseladb_range::command::FORMAT_STATED_INDEX)
 }
 
+/// Whether every node that is not removed reads the rows of SQL (033): until then nobody creates the range of the
+/// relational space. A node that recorded nothing yet runs this binary.
+pub fn sql_rows(sm: &Group0Sm) -> bool {
+    sm.nodes
+        .values()
+        .filter(|n| n.state != NodeState::Removed)
+        .filter_map(|n| sm.settings.get(&key(n.id)))
+        .all(|v| version_of(v, RANGE) >= teseladb_range::command::FORMAT_ROWS)
+}
+
 /// Whether a range's leader may ask for a split that names the core its new half is born on
 /// (`SplitRangeTo`, 007 FR-040): every node that is not removed reads Group 0's format 28,
 /// which brought the entry (FR-027; a node of the version before stops applying Group 0 at an
@@ -727,6 +737,22 @@ mod tests {
         sm.settings.insert(key(NodeId(1)), ours());
         sm.settings.insert(key(NodeId(2)), format_6);
         assert!(snapshot_counts(&sm), "a removed node does not count");
+    }
+
+    #[test]
+    fn the_rows_of_sql_wait_until_every_node_reads_them() {
+        use NodeState::{Active, Removed};
+        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        assert!(sql_rows(&sm), "nodes that recorded nothing run this binary");
+        sm.settings.insert(key(NodeId(1)), ours());
+        assert!(sql_rows(&sm));
+        let format = i64::from(teseladb_range::command::FORMAT_DERIVED);
+        let older = Document::new().with(FCV, "9.0").with(RANGE, format).to_bytes().unwrap();
+        sm.settings.insert(key(NodeId(2)), older.clone());
+        assert!(!sql_rows(&sm));
+        let mut gone = with_nodes(&[(1, Active, None), (2, Removed, None)]);
+        gone.settings.insert(key(NodeId(2)), older);
+        assert!(sql_rows(&gone), "a removed node does not count");
     }
 
     #[test]

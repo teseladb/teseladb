@@ -61,19 +61,28 @@ impl Node {
     }
 
     fn with_lsm_and_clock(lcfg: LsmConfig, clock: NodeClock) -> Node {
+        Node::of_span(lcfg, clock, (START, END))
+    }
+
+    /// A node whose range goes over other keys.
+    pub fn over(lcfg: LsmConfig, span: (&[u8], &[u8])) -> Node {
+        Node::of_span(lcfg, NodeClock::for_node(NodeId(1)), span)
+    }
+
+    fn of_span(lcfg: LsmConfig, clock: NodeClock, (start, end): (&[u8], &[u8])) -> Node {
         let mut disk = MemDisk::new();
         let store = CoreStore::recover(&StorageConfig::default(), 0, &mut disk).unwrap().0;
         let cfg = CoreConfig { clock: clock.clone(), ..CoreConfig::new(NodeId(1), 0) };
         let mut core = MultiRaftCore::new(cfg, store, 1);
         let lsm = Rc::new(RefCell::new(Lsm::recover(&lcfg, &mut disk).unwrap().0));
         let mut sm =
-            RangeSm::open(G, START.to_vec(), END.to_vec(), lsm.clone(), &mut disk).unwrap();
+            RangeSm::open(G, start.to_vec(), end.to_vec(), lsm.clone(), &mut disk).unwrap();
         // The range runs on core 0, as the server tells each range its core.
         sm.set_core(0);
         let desc = GroupDesc { group: G, voters: vec![NodeId(1)], learners: vec![] };
         core.create_group(desc, sm).unwrap();
         let mut host = RangeHost::new(lsm, clock);
-        host.add_range(G, START.to_vec(), END.to_vec());
+        host.add_range(G, start.to_vec(), end.to_vec());
         let mut n = Node { disk, core, host, now: Nanos::ZERO, replies: vec![] };
         n.settle();
         n

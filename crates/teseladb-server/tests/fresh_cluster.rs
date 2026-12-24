@@ -75,6 +75,10 @@ fn main() {
                 "the_first_operations_on_a_new_collection_answer_at_once",
                 the_first_operations_on_a_new_collection_answer_at_once,
             ),
+            (
+                "the_reads_of_a_command_keep_their_fast_paths_on_ranges_other_nodes_lead",
+                the_reads_of_a_command_keep_their_fast_paths_on_ranges_other_nodes_lead,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -1067,5 +1071,156 @@ fn the_first_operations_on_a_new_collection_answer_at_once() {
 }
 
 /// The tests run on Linux only (D-177): elsewhere the program does nothing.
+/// The documents of the collection whose reads are counted: `c` is one of [`COST_OWNERS`] values
+/// and `n` counts within it.
+#[cfg(target_os = "linux")]
+const COST_DOCUMENTS: i32 = 1_200;
+#[cfg(target_os = "linux")]
+const COST_OWNERS: i32 = 6;
+/// The documents a find by the index returns.
+#[cfg(target_os = "linux")]
+const COST_FOUND: i32 = 30;
+/// The rounds each node's client reads: a find by the index, an aggregation by it and one that
+/// scans.
+#[cfg(target_os = "linux")]
+const COST_ROUNDS: i32 = 20;
+
+/// The reads this node's cores served at a mark as a transaction's, one request for each key or
+/// part.
+#[cfg(target_os = "linux")]
+const READS_AS_A_TRANSACTION: &str = "teseladb_core_reads_total{kind=\"txn\"}";
+/// Those reads a command makes at most, on average: the spans of an index in the ranges of other
+/// nodes, six a command. With a read for each document of those ranges there were 33.
+#[cfg(target_os = "linux")]
+const READS_AS_A_TRANSACTION_A_COMMAND: f64 = 10.0;
+#[cfg(target_os = "linux")]
+const LEFT_FOLDS: &str = "teseladb_pushed_fallbacks_total{work=\"fold\"}";
+#[cfg(target_os = "linux")]
+const RAN_FOR_OTHERS: &str = "teseladb_pushed_ran_for_other_nodes_total";
+
+/// The value of the sample `name`, with its labels, in the `/metrics` of every node, added up; a
+/// sample a node has not given yet counts nothing.
+#[cfg(target_os = "linux")]
+fn counted(nodes: &[NodeProc], name: &str) -> f64 {
+    nodes
+        .iter()
+        .map(|n| {
+            let at = n.admin_addr().expect("an administration port").to_string();
+            let method = teseladb_server::admin_http::Method::Get;
+            let (_, body) = teseladb_server::admin_http::request(&at, method, "/metrics", b"")
+                .expect("the node's metrics");
+            String::from_utf8_lossy(&body)
+                .lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse::<f64>().ok())
+                .unwrap_or(0.0)
+        })
+        .sum()
+}
+
+/// 005 FR-044 on several nodes: the reads of a command at its one mark keep their fast paths on
+/// the ranges another node leads. The node that runs the command sends each leader the keys of
+/// an index scan's documents in batches and the parts of a fold as work, with the command's
+/// mark; it did so only without a mark. With one, each document was a read of its own on the
+/// other node's core, as a transaction's, and an aggregation left its fold: on three nodes
+/// `control_agg` took 620 ms of median where the reference with three members took 6.55 (002,
+/// pass `k2`: 14 million of those reads in 300 s, 6,900 folds left).
+#[cfg(target_os = "linux")]
+fn the_reads_of_a_command_keep_their_fast_paths_on_ranges_other_nodes_lead() {
+    let opts = DevOpts { nodes: 3, cores: 2, port: 0, test_commands: false };
+    let nodes = teseladb_server::dev::start(
+        std::path::Path::new(env!("CARGO_BIN_EXE_teseladb")),
+        &opts,
+        None,
+    )
+    .unwrap();
+    changes_on_every_node(&nodes);
+    let mut clients: Vec<Client> = nodes.iter().map(Client::new).collect();
+    // Created before its first insert: its documents are spread over partitions (D-186).
+    prompt(&mut clients[0], Document::new().with("create", "cost"));
+    let document = |i: i32| {
+        let (c, n) = (i % COST_OWNERS, i / COST_OWNERS);
+        Value::Document(Document::new().with("_id", i).with("c", c).with("n", n).with("v", 1))
+    };
+    for from in (0..COST_DOCUMENTS).step_by(200) {
+        let batch: Vec<Value> = (from..from + 200).map(document).collect();
+        let insert = Document::new().with("insert", "cost").with("documents", Value::Array(batch));
+        prompt(&mut clients[0], insert);
+    }
+    let key = Document::new().with("c", 1).with("n", 1);
+    let by_owner =
+        Value::Array(vec![Value::Document(Document::new().with("key", key).with("name", "c_n"))]);
+    prompt(
+        &mut clients[0],
+        Document::new().with("createIndexes", "cost").with("indexes", by_owner),
+    );
+
+    let of_owner = |c: i32, from: i32| {
+        let n = Document::new().with("$gte", from).with("$lt", from + COST_FOUND);
+        Document::new().with("c", c).with("n", n)
+    };
+    let aggregate = |pipeline: Vec<Document>| {
+        let pipeline = Value::Array(pipeline.into_iter().map(Value::Document).collect());
+        Document::new()
+            .with("aggregate", "cost")
+            .with("pipeline", pipeline)
+            .with("cursor", Document::new())
+    };
+    let txn = counted(&nodes, READS_AS_A_TRANSACTION);
+    let left = counted(&nodes, LEFT_FOLDS);
+    let for_others = counted(&nodes, RAN_FOR_OTHERS);
+    // A range is led by one node: from each of the three, two read it on another node.
+    for (on, c) in clients.iter_mut().enumerate() {
+        for round in 0..COST_ROUNDS {
+            let (owner, from) =
+                (round % COST_OWNERS, (round * 7) % (COST_DOCUMENTS / COST_OWNERS - COST_FOUND));
+            let find = Document::new().with("find", "cost").with("filter", of_owner(owner, from));
+            let found = prompt_on(c, "fresh", find);
+            assert_eq!(
+                batch(&found, "firstBatch").len(),
+                COST_FOUND as usize,
+                "node {on}, round {round}"
+            );
+            let sum =
+                Document::new().with("_id", "$c").with("v", Document::new().with("$sum", "$v"));
+            let by_index = aggregate(vec![
+                Document::new().with("$match", of_owner(owner, from)),
+                Document::new().with("$group", sum),
+            ]);
+            let summed = batch(&prompt_on(c, "fresh", by_index), "firstBatch");
+            let expected = Document::new().with("_id", owner).with("v", COST_FOUND);
+            assert_eq!(summed, vec![Value::Document(expected)], "node {on}, round {round}");
+            // And one that reads every document of the collection: `v` has no index.
+            let count =
+                Document::new().with("_id", Value::Null).with("n", Document::new().with("$sum", 1));
+            let by_scan = aggregate(vec![
+                Document::new().with("$match", Document::new().with("v", 1)),
+                Document::new().with("$group", count),
+            ]);
+            let all = batch(&prompt_on(c, "fresh", by_scan), "firstBatch");
+            let expected = Document::new().with("_id", Value::Null).with("n", COST_DOCUMENTS);
+            assert_eq!(all, vec![Value::Document(expected)], "node {on}, round {round}");
+        }
+    }
+    drop(clients);
+    let commands = f64::from(3 * 3 * COST_ROUNDS);
+    let for_others = counted(&nodes, RAN_FOR_OTHERS) - for_others;
+    let left = counted(&nodes, LEFT_FOLDS) - left;
+    let txn = counted(&nodes, READS_AS_A_TRANSACTION) - txn;
+    let paths = format!(
+        "{commands} commands: {for_others} parts and batches run for other nodes, {left} folds \
+         left, {txn} reads through the cores as a transaction's"
+    );
+    assert!(for_others > 0.0, "no node ran a part or a batch for another: {paths}");
+    assert!(left.abs() < f64::EPSILON, "aggregations left their fold: {paths}");
+    // A document of a range another node leads comes in a batch of its leader's, and a fold's
+    // part as work for it: a command reads as a transaction does only the spans of an index in
+    // the ranges of other nodes, a few to a command.
+    assert!(
+        txn <= READS_AS_A_TRANSACTION_A_COMMAND * commands,
+        "a read for each document: {paths}"
+    );
+    assert!(nodes.into_iter().map(NodeProc::stop).all(|s| s.success()));
+}
+
 #[cfg(not(target_os = "linux"))]
 fn main() {}

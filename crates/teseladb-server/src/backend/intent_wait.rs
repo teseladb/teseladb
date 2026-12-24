@@ -74,13 +74,16 @@ pub(super) fn pin(req: RemoteReq, pinned: Option<&(Hlc, TxnView)>) -> RemoteReq 
             RemoteReq::ReadWith { key, scan, backward, at, concern, view, uncertain_to }
         }
         other @ (RemoteReq::Write { .. }
+        | RemoteReq::ScanRows(_)
         | RemoteReq::Txn { .. }
+        | RemoteReq::TxnSoon { .. }
         | RemoteReq::BackupFetch { .. }
         | RemoteReq::RestorePiece { .. }
         | RemoteReq::RestoreIngest { .. }
         | RemoteReq::Changes { .. }
         | RemoteReq::Fence { .. }
         | RemoteReq::Live
+        | RemoteReq::Cuts { .. }
         | RemoteReq::Derived { .. }
         | RemoteReq::DerivedBytes { .. }
         | RemoteReq::Archive { .. }
@@ -194,7 +197,10 @@ mod tests {
 
     #[test]
     fn a_read_that_met_intents_goes_again_at_its_mark_with_what_it_learned() {
-        let learned = (ts(7), TxnView { own: None, known: [(TxnId(2), Known::Pushed)].into() });
+        let learned = (
+            ts(7),
+            TxnView { own: None, known: [(TxnId(2), Known::Pushed)].into(), ..TxnView::default() },
+        );
         let scan = RemoteReq::Scan {
             start: vec![1],
             end: vec![2],
@@ -251,7 +257,11 @@ mod tests {
             }
         );
         // A read of a transaction keeps its own and adds what it learned.
-        let own = TxnView { own: Some(TxnId(1)), known: [(TxnId(3), Known::Aborted)].into() };
+        let own = TxnView {
+            own: Some(TxnId(1)),
+            known: [(TxnId(3), Known::Aborted)].into(),
+            ..TxnView::default()
+        };
         let read = RemoteReq::ReadWith {
             key: vec![1],
             scan: None,

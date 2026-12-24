@@ -21,6 +21,23 @@ teseladb-tz = { path = "crates/teseladb-tz" }
 teseladb-raft = { path = "crates/teseladb-raft" }
 teseladb-raftlog = { path = "crates/teseladb-raftlog" }
 teseladb-names = { path = "crates/teseladb-names" }
+teseladb-rel-admin = { path = "crates/teseladb-rel-admin" }
+teseladb-rel-catalog = { path = "crates/teseladb-rel-catalog" }
+teseladb-rel-core = { path = "crates/teseladb-rel-core" }
+teseladb-rel-data = { path = "crates/teseladb-rel-data" }
+teseladb-rel-ddl = { path = "crates/teseladb-rel-ddl" }
+teseladb-rel-exec = { path = "crates/teseladb-rel-exec" }
+teseladb-rel-ext = { path = "crates/teseladb-rel-ext" }
+teseladb-rel-lang = { path = "crates/teseladb-rel-lang" }
+teseladb-rel-nodes = { path = "crates/teseladb-rel-nodes" }
+teseladb-rel-parse = { path = "crates/teseladb-rel-parse" }
+teseladb-rel-plan = { path = "crates/teseladb-rel-plan" }
+teseladb-rel-search = { path = "crates/teseladb-rel-search" }
+teseladb-rel-session = { path = "crates/teseladb-rel-session" }
+teseladb-rel-store = { path = "crates/teseladb-rel-store" }
+teseladb-rel-testkit = { path = "crates/teseladb-rel-testkit" }
+teseladb-rel-txn = { path = "crates/teseladb-rel-txn" }
+teseladb-rel-types = { path = "crates/teseladb-rel-types" }
 
 [workspace.package]
 edition = "2024"

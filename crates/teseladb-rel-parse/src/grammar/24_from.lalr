@@ -1,0 +1,624 @@
+// FROM and WHERE.
+
+%type <List> from_clause
+from_clause
+    : FROM from_list { $2 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> from_list
+from_list
+    : table_ref { vec![$1.unwrap_or_default()] }
+    | from_list ',' table_ref { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <Node> table_ref
+table_ref
+    : relation_expr opt_alias_clause
+        {
+            let mut n = need($1)?;
+            n.alias = $2;
+            Some((*n).into())
+        }
+    | relation_expr opt_alias_clause tablesample_clause
+        {
+            let mut n1 = need($1)?;
+            let mut n = cast::<RangeTableSample>($3)?;
+            n1.alias = $2;
+            n.relation = Some((*n1).into());
+            Some(n.into())
+        }
+    | func_table func_alias_clause
+        {
+            let mut n = cast::<RangeFunction>($1)?;
+            n.alias = cast_opt(first(&$2))?;
+            n.coldeflist = node_list(nth(&$2, 1));
+            Some(n.into())
+        }
+    | LATERAL_P func_table func_alias_clause
+        {
+            let mut n = cast::<RangeFunction>($2)?;
+            n.lateral = true;
+            n.alias = cast_opt(first(&$3))?;
+            n.coldeflist = node_list(nth(&$3, 1));
+            Some(n.into())
+        }
+    | xmltable opt_alias_clause
+        {
+            let mut n = cast::<RangeTableFunc>($1)?;
+            n.alias = $2;
+            Some(n.into())
+        }
+    | LATERAL_P xmltable opt_alias_clause
+        {
+            let mut n = cast::<RangeTableFunc>($2)?;
+            n.lateral = true;
+            n.alias = $3;
+            Some(n.into())
+        }
+    | select_with_parens opt_alias_clause
+        { Some(RangeSubselect { subquery: $1, alias: $2, ..RangeSubselect::default() }.into()) }
+    | LATERAL_P select_with_parens opt_alias_clause
+        { Some(RangeSubselect { lateral: true, subquery: $2, alias: $3 }.into()) }
+    | joined_table { $1.map(|n| (*n).into()) }
+    | '(' joined_table ')' alias_clause
+        {
+            let mut n = need($2)?;
+            n.alias = $4;
+            Some((*n).into())
+        }
+    | json_table opt_alias_clause
+        {
+            let mut jt = cast::<JsonTable>($1)?;
+            jt.alias = $2;
+            Some(jt.into())
+        }
+    | LATERAL_P json_table opt_alias_clause
+        {
+            let mut jt = cast::<JsonTable>($2)?;
+            jt.alias = $3;
+            jt.lateral = true;
+            Some(jt.into())
+        }
+    ;
+
+%type <JoinExpr> joined_table
+joined_table
+    : '(' joined_table ')' { $2 }
+    | table_ref CROSS JOIN table_ref
+        {
+            Some(Box::new(JoinExpr {
+                jointype: JoinType::JoinInner,
+                larg: $1,
+                rarg: $4,
+                ..JoinExpr::default()
+            }))
+        }
+    | table_ref join_type JOIN table_ref join_qual { Some(Box::new(join_expr($2, $1, $4, $5)?)) }
+    | table_ref JOIN table_ref join_qual { Some(Box::new(join_expr(JoinType::JoinInner, $1, $3, $4)?)) }
+    | table_ref NATURAL join_type JOIN table_ref
+        {
+            Some(Box::new(JoinExpr {
+                jointype: $3,
+                is_natural: true,
+                larg: $1,
+                rarg: $5,
+                ..JoinExpr::default()
+            }))
+        }
+    | table_ref NATURAL JOIN table_ref
+        {
+            Some(Box::new(JoinExpr {
+                jointype: JoinType::JoinInner,
+                is_natural: true,
+                larg: $1,
+                rarg: $4,
+                ..JoinExpr::default()
+            }))
+        }
+    ;
+
+%type <Alias> alias_clause
+alias_clause
+    : AS ColId '(' name_list ')' { Some(Box::new(Alias { aliasname: $2, colnames: $4 })) }
+    | AS ColId { Some(Box::new(Alias { aliasname: $2, ..Alias::default() })) }
+    | ColId '(' name_list ')' { Some(Box::new(Alias { aliasname: $1, colnames: $3 })) }
+    | ColId { Some(Box::new(Alias { aliasname: $1, ..Alias::default() })) }
+    ;
+
+%type <Alias> opt_alias_clause
+opt_alias_clause
+    : alias_clause { $1 }
+    | %empty { None }
+    ;
+
+%type <Alias> opt_alias_clause_for_join_using
+opt_alias_clause_for_join_using
+    : AS ColId { Some(Box::new(Alias { aliasname: $2, ..Alias::default() })) }
+    | %empty { None }
+    ;
+
+%type <List> func_alias_clause
+func_alias_clause
+    : alias_clause { vec![elem($1), Node::Null] }
+    | AS '(' TableFuncElementList ')' { vec![Node::Null, Node::List($3)] }
+    | AS ColId '(' TableFuncElementList ')'
+        { vec![Alias { aliasname: $2, ..Alias::default() }.into(), Node::List($4)] }
+    | ColId '(' TableFuncElementList ')'
+        { vec![Alias { aliasname: $1, ..Alias::default() }.into(), Node::List($3)] }
+    | %empty { vec![Node::Null, Node::Null] }
+    ;
+
+%type <JoinType> join_type
+join_type
+    : FULL opt_outer { JoinType::JoinFull }
+    | LEFT opt_outer { JoinType::JoinLeft }
+    | RIGHT opt_outer { JoinType::JoinRight }
+    | INNER_P { JoinType::JoinInner }
+    ;
+
+opt_outer
+    : OUTER_P
+    | %empty
+    ;
+
+%type <Node> join_qual
+join_qual
+    : USING '(' name_list ')' opt_alias_clause_for_join_using { list_node(vec![Node::List($3), elem($5)]) }
+    | ON a_expr { $2 }
+    ;
+
+%type <RangeVar> relation_expr
+relation_expr
+    : qualified_name
+        {
+            let mut vv = need($1)?;
+            vv.inh = true;
+            vv.alias = None;
+            Some(vv)
+        }
+    | extended_relation_expr { $1 }
+    ;
+
+%type <RangeVar> extended_relation_expr
+extended_relation_expr
+    : qualified_name '*'
+        {
+            let mut vv = need($1)?;
+            vv.inh = true;
+            vv.alias = None;
+            Some(vv)
+        }
+    | ONLY qualified_name
+        {
+            let mut vv = need($2)?;
+            vv.inh = false;
+            vv.alias = None;
+            Some(vv)
+        }
+    | ONLY '(' qualified_name ')'
+        {
+            let mut vv = need($3)?;
+            vv.inh = false;
+            vv.alias = None;
+            Some(vv)
+        }
+    ;
+
+%type <List> relation_expr_list
+relation_expr_list
+    : relation_expr { vec![elem($1)] }
+    | relation_expr_list ',' relation_expr { append($1, elem($3)) }
+    ;
+
+%type <RangeVar> relation_expr_opt_alias
+relation_expr_opt_alias
+    : relation_expr %prec UMINUS { $1 }
+    | relation_expr ColId
+        {
+            let mut n = need($1)?;
+            let alias = Alias { aliasname: $2, ..Alias::default() };
+            n.alias = Some(Box::new(alias));
+            Some(n)
+        }
+    | relation_expr AS ColId
+        {
+            let mut n = need($1)?;
+            let alias = Alias { aliasname: $3, ..Alias::default() };
+            n.alias = Some(Box::new(alias));
+            Some(n)
+        }
+    ;
+
+%type <Node> tablesample_clause
+tablesample_clause
+    : TABLESAMPLE func_name '(' expr_list ')' opt_repeatable_clause
+        {
+            Some(
+                RangeTableSample {
+                    method: $2,
+                    args: $4,
+                    repeatable: $6,
+                    location: @2,
+                    ..RangeTableSample::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> opt_repeatable_clause
+opt_repeatable_clause
+    : REPEATABLE '(' a_expr ')' { $3 }
+    | %empty { None }
+    ;
+
+%type <Node> func_table
+func_table
+    : func_expr_windowless opt_ordinality
+        {
+            Some(
+                RangeFunction {
+                    ordinality: $2,
+                    functions: vec![Node::List(vec![$1.unwrap_or_default(), Node::Null])],
+                    ..RangeFunction::default()
+                }
+                .into(),
+            )
+        }
+    | ROWS FROM '(' rowsfrom_list ')' opt_ordinality
+        {
+            Some(
+                RangeFunction {
+                    ordinality: $6,
+                    is_rowsfrom: true,
+                    functions: $4,
+                    ..RangeFunction::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <List> rowsfrom_item
+rowsfrom_item
+    : func_expr_windowless opt_col_def_list { vec![$1.unwrap_or_default(), Node::List($2)] }
+    ;
+
+%type <List> rowsfrom_list
+rowsfrom_list
+    : rowsfrom_item { vec![Node::List($1)] }
+    | rowsfrom_list ',' rowsfrom_item { append($1, Node::List($3)) }
+    ;
+
+%type <List> opt_col_def_list
+opt_col_def_list
+    : AS '(' TableFuncElementList ')' { $3 }
+    | %empty { Vec::new() }
+    ;
+
+%type <Bool> opt_ordinality
+opt_ordinality
+    : WITH_LA ORDINALITY { true }
+    | %empty { false }
+    ;
+
+%type <Node> where_clause
+where_clause
+    : WHERE a_expr { $2 }
+    | %empty { None }
+    ;
+
+%type <Node> where_or_current_clause
+where_or_current_clause
+    : WHERE a_expr { $2 }
+    | WHERE CURRENT_P OF cursor_name
+        { Some(CurrentOfExpr { cursor_name: $4, cursor_param: 0, ..CurrentOfExpr::default() }.into()) }
+    | %empty { None }
+    ;
+
+%type <List> OptTableFuncElementList
+OptTableFuncElementList
+    : TableFuncElementList { $1 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> TableFuncElementList
+TableFuncElementList
+    : TableFuncElement { vec![$1.unwrap_or_default()] }
+    | TableFuncElementList ',' TableFuncElement { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <Node> TableFuncElement
+TableFuncElement
+    : ColId Typename opt_collate_clause
+        {
+            Some(
+                ColumnDef {
+                    colname: $1,
+                    type_name: $2,
+                    inhcount: 0,
+                    is_local: true,
+                    storage: 0,
+                    coll_clause: cast_opt($3)?,
+                    coll_oid: Oid::INVALID,
+                    location: @1,
+                    ..ColumnDef::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> xmltable
+xmltable
+    : XMLTABLE '(' c_expr xmlexists_argument COLUMNS xmltable_column_list ')'
+        {
+            Some(
+                RangeTableFunc {
+                    rowexpr: $3,
+                    docexpr: $4,
+                    columns: $6,
+                    location: @1,
+                    ..RangeTableFunc::default()
+                }
+                .into(),
+            )
+        }
+    | XMLTABLE '(' XMLNAMESPACES '(' xml_namespace_list ')' ',' c_expr xmlexists_argument COLUMNS
+        xmltable_column_list ')'
+        {
+            Some(
+                RangeTableFunc {
+                    rowexpr: $8,
+                    docexpr: $9,
+                    columns: $11,
+                    namespaces: $5,
+                    location: @1,
+                    ..RangeTableFunc::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <List> xmltable_column_list
+xmltable_column_list
+    : xmltable_column_el { vec![$1.unwrap_or_default()] }
+    | xmltable_column_list ',' xmltable_column_el { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <Node> xmltable_column_el
+xmltable_column_el
+    : ColId Typename
+        {
+            Some(
+                RangeTableFuncCol {
+                    colname: $1,
+                    type_name: $2,
+                    location: @1,
+                    ..RangeTableFuncCol::default()
+                }
+                .into(),
+            )
+        }
+    | ColId Typename xmltable_column_option_list { Some(p.xmltable_column($1, $2, $3, @1)?.into()) }
+    | ColId FOR ORDINALITY
+        {
+            Some(
+                RangeTableFuncCol {
+                    colname: $1,
+                    for_ordinality: true,
+                    location: @1,
+                    ..RangeTableFuncCol::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <List> xmltable_column_option_list
+xmltable_column_option_list
+    : xmltable_column_option_el { vec![elem($1)] }
+    | xmltable_column_option_list xmltable_column_option_el { append($1, elem($2)) }
+    ;
+
+%type <DefElem> xmltable_column_option_el
+xmltable_column_option_el
+    : IDENT b_expr
+        {
+            if $1.as_deref() == Some("__pg__is_not_null") {
+                return Err(p.error(
+                    states::SYNTAX_ERROR,
+                    format!("option name \"{}\" cannot be used in XMLTABLE", text(&$1)),
+                    @1,
+                ));
+            }
+            Some(Box::new(def_elem($1, $2, @1)))
+        }
+    | DEFAULT b_expr { Some(Box::new(def_elem("default", $2, @1))) }
+    | NOT NULL_P { Some(Box::new(def_elem("__pg__is_not_null", Some(Node::Boolean(true)), @1))) }
+    | NULL_P { Some(Box::new(def_elem("__pg__is_not_null", Some(Node::Boolean(false)), @1))) }
+    | PATH b_expr { Some(Box::new(def_elem("path", $2, @1))) }
+    ;
+
+%type <List> xml_namespace_list
+xml_namespace_list
+    : xml_namespace_el { vec![elem($1)] }
+    | xml_namespace_list ',' xml_namespace_el { append($1, elem($3)) }
+    ;
+
+%type <ResTarget> xml_namespace_el
+xml_namespace_el
+    : b_expr AS ColLabel
+        {
+            Some(Box::new(ResTarget {
+                name: $3,
+                val: $1,
+                location: @1,
+                ..ResTarget::default()
+            }))
+        }
+    | DEFAULT b_expr { Some(Box::new(ResTarget { val: $2, location: @1, ..ResTarget::default() })) }
+    ;
+
+%type <Node> json_table
+json_table
+    : JSON_TABLE '(' json_value_expr ',' a_expr json_table_path_name_opt json_passing_clause_opt COLUMNS '('
+        json_table_column_definition_list ')' json_on_error_clause_opt ')'
+        {
+            let path = match $5 {
+                Some(Node::A_Const(c)) if matches!(c.val, Node::String(_)) => str_val(&Some(c.val))?,
+                _ => {
+                    return Err(p.error(
+                        states::FEATURE_NOT_SUPPORTED,
+                        "only string constants are supported in JSON_TABLE path specification",
+                        @5,
+                    ));
+                }
+            };
+            Some(
+                JsonTable {
+                    context_item: cast_opt($3)?,
+                    pathspec: Some(Box::new(json_table_path_spec(Some(path), $6, @5, @6))),
+                    passing: $7,
+                    columns: $10,
+                    on_error: cast_opt($12)?,
+                    location: @1,
+                    ..JsonTable::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Str> json_table_path_name_opt
+json_table_path_name_opt
+    : AS name { $2 }
+    | %empty { None }
+    ;
+
+%type <List> json_table_column_definition_list
+json_table_column_definition_list
+    : json_table_column_definition { vec![$1.unwrap_or_default()] }
+    | json_table_column_definition_list ',' json_table_column_definition { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <Node> json_table_column_definition
+json_table_column_definition
+    : ColId FOR ORDINALITY
+        {
+            Some(
+                JsonTableColumn {
+                    coltype: JsonTableColumnType::JtcForOrdinality,
+                    name: $1,
+                    location: @1,
+                    ..JsonTableColumn::default()
+                }
+                .into(),
+            )
+        }
+    | ColId Typename json_table_column_path_clause_opt json_wrapper_behavior json_quotes_clause_opt
+        json_behavior_clause_opt
+        {
+            Some(
+                JsonTableColumn {
+                    coltype: JsonTableColumnType::JtcRegular,
+                    name: $1,
+                    type_name: $2,
+                    format: Some(Box::new(json_format(
+                        JsonFormatType::JsFormatDefault,
+                        JsonEncoding::JsEncDefault,
+                        -1,
+                    ))),
+                    pathspec: cast_opt($3)?,
+                    wrapper: enum_of($4)?,
+                    quotes: enum_of($5)?,
+                    on_empty: cast_opt(first(&$6))?,
+                    on_error: cast_opt(nth(&$6, 1))?,
+                    location: @1,
+                    ..JsonTableColumn::default()
+                }
+                .into(),
+            )
+        }
+    | ColId Typename json_format_clause json_table_column_path_clause_opt json_wrapper_behavior
+        json_quotes_clause_opt json_behavior_clause_opt
+        {
+            Some(
+                JsonTableColumn {
+                    coltype: JsonTableColumnType::JtcFormatted,
+                    name: $1,
+                    type_name: $2,
+                    format: cast_opt($3)?,
+                    pathspec: cast_opt($4)?,
+                    wrapper: enum_of($5)?,
+                    quotes: enum_of($6)?,
+                    on_empty: cast_opt(first(&$7))?,
+                    on_error: cast_opt(nth(&$7, 1))?,
+                    location: @1,
+                    ..JsonTableColumn::default()
+                }
+                .into(),
+            )
+        }
+    | ColId Typename EXISTS json_table_column_path_clause_opt json_on_error_clause_opt
+        {
+            Some(
+                JsonTableColumn {
+                    coltype: JsonTableColumnType::JtcExists,
+                    name: $1,
+                    type_name: $2,
+                    format: Some(Box::new(json_format(
+                        JsonFormatType::JsFormatDefault,
+                        JsonEncoding::JsEncDefault,
+                        -1,
+                    ))),
+                    wrapper: JsonWrapper::JswNone,
+                    quotes: JsonQuotes::JsQuotesUnspec,
+                    pathspec: cast_opt($4)?,
+                    on_error: cast_opt($5)?,
+                    location: @1,
+                    ..JsonTableColumn::default()
+                }
+                .into(),
+            )
+        }
+    | NESTED path_opt Sconst COLUMNS '(' json_table_column_definition_list ')'
+        {
+            Some(
+                JsonTableColumn {
+                    coltype: JsonTableColumnType::JtcNested,
+                    pathspec: Some(Box::new(json_table_path_spec($3, None, @3, -1))),
+                    columns: $6,
+                    location: @1,
+                    ..JsonTableColumn::default()
+                }
+                .into(),
+            )
+        }
+    | NESTED path_opt Sconst AS name COLUMNS '(' json_table_column_definition_list ')'
+        {
+            Some(
+                JsonTableColumn {
+                    coltype: JsonTableColumnType::JtcNested,
+                    pathspec: Some(Box::new(json_table_path_spec($3, $5, @3, @5))),
+                    columns: $8,
+                    location: @1,
+                    ..JsonTableColumn::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+path_opt
+    : PATH
+    | %empty
+    ;
+
+%type <Node> json_table_column_path_clause_opt
+json_table_column_path_clause_opt
+    : PATH Sconst { Some(json_table_path_spec($2, None, @2, -1).into()) }
+    | %empty { None }
+    ;

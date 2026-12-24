@@ -31,13 +31,19 @@
 (* SingleJumps turns the jumps of one node on or off: the two kinds of fault are checked with       *)
 (* separate configurations, so that each finishes in minutes, and MaxJumps bounds the jumps of      *)
 (* either kind in a behaviour.                                                                      *)
+(* A read at a mark another gave, above the holder's wall clock, is served without waiting for it  *)
+(* only at a mark the holder's clock reached, after a round that carries that clock (ReadAt, 005     *)
+(* FR-032): checked in HlcLease.given.cfg.                                                          *)
 (* Invariants: no two versions share a mark, and a read served at t keeps seeing the same version: *)
 (* no version appears later at or below t.                                                         *)
 EXTENDS Integers, FiniteSets, Sequences
 
 CONSTANTS N, MaxTime, LeaseTicks, MaxWrites, MaxReads, Window, Back, SingleJumps, MaxJumps,
-          OwnLease  \* who takes the lease at the tick after its own clock: "previous", the node
+          OwnLease, \* who takes the lease at the tick after its own clock: "previous", the node
                     \* that held it last (FR-005); "nobody"; or "anyone", which is unsafe
+          Given     \* the reads at a mark another gave, above the holder's wall clock, that are
+                    \* served without waiting for it (FR-032): "none"; "reached", those at a mark
+                    \* the holder's clock reached; or "ahead", also above it, which is unsafe
 
 Node == 1..N
 
@@ -179,6 +185,31 @@ Read ==
           /\ hlc' = [hlc EXCEPT ![holder] = t]
     /\ UNCHANGED <<now, off, aside, peak, holder, leaseEnd, carried, last, versions, writes, lost, jumps>>
 
+\* A read at a mark another gave (the one mark of a command, a transaction's, a client's), above the
+\* holder's wall clock, served without waiting for that clock to reach it (005 FR-032). With Given =
+\* "reached", at a mark the holder's clock reached: it is at or below the mark of a read served now,
+\* and its leadership is confirmed with a round of its own, sent once the clock is there, which
+\* carries that clock to the voters as a round of the lease does (Renew; a read at a mark is
+\* linearizable in the code, `RangeHost::clock_at` and `MultiRaftCore::clock_reached`). The cache
+\* rises to the mark. With Given = "ahead" the mark may also be up to 4 ticks (500 ms, what a node
+\* waits for a mark) above the holder's clock, which takes it under the lease alone: no round
+\* carried it, and the next holder's cache starts below it (seed 1069 of special-collections).
+ReadAt ==
+    /\ Given /= "none"
+    /\ holder /= 0 /\ now <= leaseEnd /\ InMargin(holder)
+    /\ Cardinality(reads) < MaxReads
+    /\ LET n == holder
+           top == IF Given = "ahead" THEN hlc[n][1] + 4 ELSE hlc[n][1]
+       IN \E k \in (Phys(n) + 1)..top, m \in 0..N :
+            LET t == <<k, m>>
+                reached == ~Less(hlc[n], t)
+            IN /\ Given = "ahead" \/ reached
+               /\ reads' = reads \cup {<<t, Seen(t)>>}
+               /\ floor' = Max2(floor, t)
+               /\ hlc' = [hlc EXCEPT ![n] = Max2(hlc[n], t)]
+               /\ carried' = IF reached THEN Max2(carried, hlc[n]) ELSE carried
+    /\ UNCHANGED <<now, off, aside, peak, holder, leaseEnd, last, versions, writes, lost, jumps>>
+
 \* A node's wall clock jumps 3 ticks (400 ms) while every other clock is in time.
 Jump(n) ==
     /\ SingleJumps
@@ -209,7 +240,8 @@ Resync(n) ==
     /\ aside' = [aside EXCEPT ![n] = now + Window]
     /\ UNCHANGED <<now, peak, hlc, holder, leaseEnd, floor, carried, last, versions, reads, writes, lost, jumps>>
 
-Next == Tick \/ Write \/ Read \/ Renew \/ MajorityBack \/ \E n \in Node : Acquire(n) \/ Jump(n) \/ Resync(n)
+Next == Tick \/ Write \/ Read \/ ReadAt \/ Renew \/ MajorityBack
+        \/ \E n \in Node : Acquire(n) \/ Jump(n) \/ Resync(n)
 
 Spec == Init /\ [][Next]_vars
 

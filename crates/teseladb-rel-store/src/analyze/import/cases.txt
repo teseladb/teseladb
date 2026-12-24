@@ -1,0 +1,390 @@
+> pg_restore_relation_stats	schemaname:text:public	relname:text:t	version:integer:180000	relpages:integer:17	reltuples:real:400	relallvisible:integer:4	relallfrozen:integer:2
+= true
+> pg_restore_relation_stats	schemaname:text:public	relname:text:t	reltuples:real:-2	relpages:integer:18
+WARNING 22023: argument "reltuples" must not be less than -1.0
+= false
+> pg_restore_relation_stats	schemaname:text:public	relname:text:t	reltuples:real:NaN
+WARNING 22023: argument "reltuples" must be a finite value
+= false
+> pg_restore_relation_stats	schemaname:text:public	relname:text:t	reltuples:real:Infinity
+WARNING 22023: argument "reltuples" must be a finite value
+= false
+> pg_restore_relation_stats	schemaname:text:public	relname:text:t	RelPages:integer:19	nope:integer:1	relallvisible:text:4
+WARNING 01000: unrecognized argument name: "nope"
+WARNING 01000: argument "relallvisible" has type text, expected type integer
+= false
+> pg_restore_relation_stats	schemaname:text:public	relname:text:t	relpages:integer:(null)
+= true
+> pg_restore_relation_stats	schemaname:text:public	relname:text:missing
+ERROR 42P01: relation "public.missing" does not exist
+> pg_restore_relation_stats	schemaname:text:public	relname:text:w
+ERROR 42809: cannot modify statistics for relation "w"
+DETAIL This operation is not supported for views.
+> pg_restore_relation_stats	schemaname:text:public	relname:text:t_i	relpages:integer:3
+= true
+> pg_restore_relation_stats	schemaname:text:(null)	relname:text:t
+ERROR 22023: argument "schemaname" must not be null
+> pg_restore_relation_stats	schemaname:text:public
+ERROR 22023: argument "relname" must not be null
+> pg_restore_relation_stats	schemaname:text:missing	relname:text:t
+ERROR 3F000: schema "missing" does not exist
+> pg_restore_relation_stats	schemaname:text:pg_catalog	relname:text:pg_database
+ERROR 0A000: cannot modify statistics for shared relation
+> show
+rel|t|19|400|4|2
+rel|t_i|3|0|0|0
+> pg_clear_relation_stats	:text:public	:text:t
+= 
+> pg_clear_relation_stats	:text:(null)	:text:t
+ERROR 22023: argument "schemaname" must not be null
+> show
+rel|t|0|-1|0|0
+rel|t_i|3|0|0|0
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	null_frac:real:0.1	avg_width:integer:4	n_distinct:real:-0.5
+= true
+> show
+rel|t|0|-1|0|0
+rel|t_i|3|0|0|0
+t|1|0|0.1|4|-0.5|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:missing	inherited:boolean:f	null_frac:real:0.1
+ERROR 42703: column "missing" of relation "t" does not exist
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:ctid	inherited:boolean:f	null_frac:real:0.1
+ERROR 0A000: cannot modify statistics on system column "ctid"
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:(null)	null_frac:real:0.1
+ERROR 22023: argument "inherited" must not be null
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	inherited:boolean:f
+ERROR 22023: must specify either "attname" or "attnum"
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	attnum:smallint:1	inherited:boolean:f
+ERROR 22023: cannot specify both "attname" and "attnum"
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attnum:smallint:9	inherited:boolean:f
+ERROR 42703: column 9 of relation "t" does not exist
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attnum:smallint:-1	inherited:boolean:f
+ERROR 0A000: cannot modify statistics on system column "ctid"
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attnum:smallint:6	inherited:boolean:t	null_frac:real:0.25
+= true
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	most_common_vals:text:{2,1,3}	most_common_freqs:real[]:{0.3,0.25,0.05}
+= true
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	most_common_vals:text:{2,1,3}	most_common_freqs:real[]:{0.3,0.25}
+WARNING 22023: could not parse "most_common_vals": incorrect number of elements (same as "most_common_freqs" required)
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	most_common_vals:text:{2,1,3}	most_common_freqs:real[]:{}
+WARNING 22023: argument "most_common_freqs" must be a non-empty one-dimensional array
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	most_common_vals:text:{2,1,3}	most_common_freqs:real[]:{0.1,NULL,0.2}
+WARNING 22023: argument "most_common_freqs" array must not contain null values
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	most_common_vals:text:{2,one,3}	most_common_freqs:real[]:{0.3,0.25,0.05}
+WARNING 22P02: invalid input syntax for type integer: "one"
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	most_common_vals:text:{2,NULL,3}	most_common_freqs:real[]:{0.3,0.25,0.05}
+WARNING 22023: "most_common_vals" array must not contain null values
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	most_common_vals:text:{{1,2}}	most_common_freqs:real[]:{0.3,0.25}
+WARNING 22023: "most_common_vals" must be a one-dimensional array
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	most_common_vals:text:{2,1	most_common_freqs:real[]:{0.3,0.25}
+WARNING 22P02: malformed array literal: "{2,1"
+DETAIL Unexpected end of input.
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	most_common_vals:text:{1}
+WARNING 22023: argument "most_common_freqs" must be specified when argument "most_common_vals" is specified
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	most_common_freqs:real[]:{0.1}
+WARNING 22023: argument "most_common_vals" must be specified when argument "most_common_freqs" is specified
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	most_common_vals:real[]:{1}	null_frac:double precision:0.5
+WARNING 01000: argument "most_common_vals" has type real[], expected type text
+WARNING 01000: argument "null_frac" has type double precision, expected type real
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	histogram_bounds:text:{1,2,3,4}
+= true
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	histogram_bounds:text:{}
+WARNING 22023: "histogram_bounds" must be a one-dimensional array
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	histogram_bounds:text:{1,NULL}
+WARNING 22023: "histogram_bounds" array must not contain null values
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	correlation:real:0.75
+= true
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	most_common_elems:text:{1}	most_common_elem_freqs:real[]:{0.3}	correlation:real:0.5
+WARNING 01000: could not determine element type of column "id"
+DETAIL Cannot set STATISTIC_KIND_MCELEM or STATISTIC_KIND_DECHIST.
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	range_bounds_histogram:text:{"[1,2)"}
+WARNING 22023: column "id" is not a range type
+DETAIL Cannot set STATISTIC_KIND_RANGE_LENGTH_HISTOGRAM or STATISTIC_KIND_BOUNDS_HISTOGRAM.
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:id	inherited:boolean:f	range_length_histogram:text:{1,2}
+WARNING 22023: argument "range_empty_frac" must be specified when argument "range_length_histogram" is specified
+= false
+> show
+rel|t|0|-1|0|0
+rel|t_i|3|0|0|0
+t|1|0|0.1|4|-0.5|1|2|3|0|0|96|97|97|0|0|0|0|0|0|0|{0.3,0.25,0.05}|-|{0.5}|-|-|{2,1,3}|{1,2,3,4}|-|-|-
+t|6|1|0.25|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:tags	inherited:boolean:f	most_common_elems:text:{one,two}	most_common_elem_freqs:real[]:{0.3,0.2,0.2,0.3,0}	elem_count_histogram:real[]:{1,1,2,3,1.5}
+= true
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:tags	inherited:boolean:f	most_common_elems:text:{}	most_common_elem_freqs:real[]:{0.3}
+= true
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:tags	inherited:boolean:f	most_common_elems:text:{{a}}	most_common_elem_freqs:real[]:{0.3}
+WARNING 22023: "most_common_elems" must be an empty or one-dimensional array
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:tags	inherited:boolean:f	elem_count_histogram:real[]:{1,NULL}
+WARNING 22023: argument "elem_count_histogram" array must not contain null values
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:p	inherited:boolean:f	histogram_bounds:text:{"(1,2)"}	correlation:real:1
+WARNING 22023: could not determine less-than operator for column "p"
+DETAIL Cannot set STATISTIC_KIND_HISTOGRAM or STATISTIC_KIND_CORRELATION.
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:r	inherited:boolean:f	range_length_histogram:text:{399,499,Infinity}	range_empty_frac:real:0.5	range_bounds_histogram:text:{"[-1,1)","[0,4)","[1,4)","[1,100)"}
+= true
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:m	inherited:boolean:f	range_length_histogram:text:{}	range_empty_frac:real:0.25	range_bounds_histogram:text:{"[-1,1)","[0,4)"}
+= true
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:m	inherited:boolean:f	range_empty_frac:real:0.25	range_bounds_histogram:text:{"[3,1)"}
+WARNING 22023: argument "range_length_histogram" must be specified when argument "range_empty_frac" is specified
+WARNING 22000: range lower bound must be less than or equal to range upper bound
+= false
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t	attname:text:name	inherited:boolean:f	most_common_vals:text:{b,a}	most_common_freqs:real[]:{0.3,0.2}	histogram_bounds:text:{c,d}
+= true
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t_i	attname:text:expr	inherited:boolean:f	most_common_vals:text:{2,1}	most_common_freqs:real[]:{0.3,0.2}
+= true
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t_i	attname:text:name	inherited:boolean:f	null_frac:real:0.5
+= true
+> pg_restore_attribute_stats	schemaname:text:public	relname:text:t_i	attname:text:expr1	inherited:boolean:f	most_common_vals:text:{bz,az}	most_common_freqs:real[]:{0.3,0.2}	correlation:real:0.5
+= true
+> show
+rel|t|0|-1|0|0
+rel|t_i|3|0|0|0
+t|1|0|0.1|4|-0.5|1|2|3|0|0|96|97|97|0|0|0|0|0|0|0|{0.3,0.25,0.05}|-|{0.5}|-|-|{2,1,3}|{1,2,3,4}|-|-|-
+t|2|0|0|0|0|4|5|0|0|0|98|98|0|0|0|100|100|0|0|0|{0.3}|{1,1,2,3,1.5}|-|-|-|{}|-|-|-|-
+t|3|0|0|0|0|7|6|0|0|0|0|672|0|0|0|0|0|0|0|0|-|{0.5}|-|-|-|{"[-1,1)","[0,4)","[1,4)","[1,100)"}|{399,499,Infinity}|-|-|-
+t|4|0|0|0|0|7|6|0|0|0|0|672|0|0|0|0|0|0|0|0|-|{0.25}|-|-|-|{"[-1,1)","[0,4)"}|{}|-|-|-
+t|5|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+t|6|0|0|0|0|1|2|0|0|0|98|664|0|0|0|950|950|0|0|0|{0.3,0.2}|-|-|-|-|{b,a}|{c,d}|-|-|-
+t|6|1|0.25|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+t_i|1|0|0|0|0|1|0|0|0|0|96|0|0|0|0|0|0|0|0|0|{0.3,0.2}|-|-|-|-|{2,1}|-|-|-|-
+t_i|2|0|0.5|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+t_i|3|0|0|0|0|1|3|0|0|0|98|664|0|0|0|950|950|0|0|0|{0.3,0.2}|{0.5}|-|-|-|{bz,az}|-|-|-|-
+> pg_clear_attribute_stats	:text:public	:text:t	:text:id	:boolean:f
+= 
+> pg_clear_attribute_stats	:text:public	:text:t	:text:id	:boolean:f
+= 
+> pg_clear_attribute_stats	:text:public	:text:t	:text:ctid	:boolean:f
+ERROR 0A000: cannot clear statistics on system column "ctid"
+> pg_clear_attribute_stats	:text:public	:text:t	:text:nope	:boolean:f
+ERROR 42703: column "nope" of relation "t" does not exist
+> pg_clear_attribute_stats	:text:public	:text:t	:text:(null)	:boolean:f
+ERROR 22023: argument "attname" must not be null
+> show
+rel|t|0|-1|0|0
+rel|t_i|3|0|0|0
+t|2|0|0|0|0|4|5|0|0|0|98|98|0|0|0|100|100|0|0|0|{0.3}|{1,1,2,3,1.5}|-|-|-|{}|-|-|-|-
+t|3|0|0|0|0|7|6|0|0|0|0|672|0|0|0|0|0|0|0|0|-|{0.5}|-|-|-|{"[-1,1)","[0,4)","[1,4)","[1,100)"}|{399,499,Infinity}|-|-|-
+t|4|0|0|0|0|7|6|0|0|0|0|672|0|0|0|0|0|0|0|0|-|{0.25}|-|-|-|{"[-1,1)","[0,4)"}|{}|-|-|-
+t|5|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+t|6|0|0|0|0|1|2|0|0|0|98|664|0|0|0|950|950|0|0|0|{0.3,0.2}|-|-|-|-|{b,a}|{c,d}|-|-|-
+t|6|1|0.25|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+t_i|1|0|0|0|0|1|0|0|0|0|96|0|0|0|0|0|0|0|0|0|{0.3,0.2}|-|-|-|-|{2,1}|-|-|-|-
+t_i|2|0|0.5|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+t_i|3|0|0|0|0|1|3|0|0|0|98|664|0|0|0|950|950|0|0|0|{0.3,0.2}|{0.5}|-|-|-|{bz,az}|-|-|-|-
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	n_distinct:pg_ndistinct:[{"attributes" : [1,6], "ndistinct" : 4}, {"attributes" : [1,6,-1], "ndistinct" : 4}]
+= true
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	n_distinct:pg_ndistinct:[{"attributes" : [1,3], "ndistinct" : 4}]
+WARNING 22P02: could not validate "pg_ndistinct" object: invalid attribute number 3 found
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	n_distinct:pg_ndistinct:[{"attributes" : [1,-3], "ndistinct" : 4}]
+WARNING 22P02: could not validate "pg_ndistinct" object: invalid attribute number -3 found
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	dependencies:pg_dependencies:[{"attributes": [1], "dependency": 6, "degree": 1.000000},{"attributes": [6], "dependency": -2, "degree": 0.5}]
+= true
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	dependencies:pg_dependencies:[{"attributes": [6], "dependency": 5, "degree": 1.000000}]
+WARNING 22P02: could not validate "pg_dependencies" object: invalid attribute number 5 found
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s3	inherited:boolean:f	n_distinct:pg_ndistinct:[{"attributes" : [1,6], "ndistinct" : 4}]
+WARNING 22023: cannot specify parameter "n_distinct"
+HINT Extended statistics object "public.s3" does not support statistics of this type.
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s2	inherited:boolean:f	dependencies:pg_dependencies:[{"attributes": [1], "dependency": 6, "degree": 1.000000}]
+WARNING 22023: cannot specify parameter "dependencies"
+HINT Extended statistics object "public.s2" does not support statistics of this type.
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s2	inherited:boolean:f	most_common_vals:text[]:{{1,a}}	most_common_freqs:double precision[]:{0.5}	most_common_base_freqs:double precision[]:{0.25}
+WARNING 22023: cannot specify parameters "most_common_vals", "most_common_freqs", or "most_common_base_freqs"
+HINT Extended statistics object "public.s2" does not support statistics of this type.
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s2	inherited:boolean:f	exprs:jsonb:[]
+WARNING 22023: cannot specify parameter "exprs"
+HINT Extended statistics object "public.s2" does not support statistics of this type.
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s9	inherited:boolean:f
+WARNING 42704: could not find extended statistics object "public.s9"
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:nope	statistics_name:text:s1	inherited:boolean:f
+WARNING 42704: could not find schema "nope"
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:other	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f
+WARNING 22023: could not restore extended statistics object "public.s1": incorrect relation "public.other" specified
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:(null)
+ERROR 22023: argument "inherited" must not be null
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:(null)	inherited:boolean:f
+ERROR 22023: argument "statistics_name" must not be null
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s3	inherited:boolean:f	most_common_vals:text[]:{{2,b},{1,NULL},{NULL,a}}	most_common_freqs:double precision[]:{0.5,0.25,0.125}	most_common_base_freqs:double precision[]:{0.25,0.125,0.0625}
+= true
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s3	inherited:boolean:f	most_common_vals:text[]:{{2,b},{1,NULL}}	most_common_freqs:double precision[]:{0.5,0.25,0.1}	most_common_base_freqs:double precision[]:{0.25,0.125}
+WARNING 22023: could not parse array "most_common_freqs": incorrect number of elements (same as "most_common_vals" required)
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s3	inherited:boolean:f	most_common_vals:text[]:{{2,b},{1,NULL}}	most_common_freqs:double precision[]:{0.5,NULL}	most_common_base_freqs:double precision[]:{0.25,0.125}
+WARNING 22023: could not parse array "most_common_freqs": NULL value found
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s3	inherited:boolean:f	most_common_vals:text[]:{{2,b},{1,NULL}}	most_common_freqs:double precision[]:{0.5,0.25}	most_common_base_freqs:double precision[]:{{0.25,0.125}}
+WARNING 22023: could not parse array "most_common_base_freqs": incorrect number of dimensions (1 required)
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s3	inherited:boolean:f	most_common_vals:text[]:{{2},{1}}	most_common_freqs:double precision[]:{0.5,0.25}	most_common_base_freqs:double precision[]:{0.25,0.125}
+WARNING 22023: could not parse array "most_common_vals": found 1 attributes but expected 2
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s3	inherited:boolean:f	most_common_vals:text[]:{2,1}	most_common_freqs:double precision[]:{0.5,0.25}	most_common_base_freqs:double precision[]:{0.25,0.125}
+WARNING 22023: could not parse array "most_common_vals": incorrect number of dimensions (2 required)
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s3	inherited:boolean:f	most_common_vals:text[]:{{x,b},{1,NULL}}	most_common_freqs:double precision[]:{0.5,0.25}	most_common_base_freqs:double precision[]:{0.25,0.125}
+WARNING 22023: could not parse MCV element "x": incorrect value
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s3	inherited:boolean:f	most_common_vals:text[]:{{1,a}}
+WARNING 22023: could not use "most_common_vals", "most_common_freqs", and "most_common_base_freqs": missing one or more parameters
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	most_common_vals:text[]:{{2,b,3,NULL}}	most_common_freqs:double precision[]:{0.5}	most_common_base_freqs:double precision[]:{0.25}
+= true
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:5
+WARNING 22023: could not parse "exprs": incorrect number of elements (2 required)
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:{}
+WARNING 22023: could not parse "exprs": root-level array required
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[]
+WARNING 22023: could not parse "exprs": incorrect number of elements (2 required)
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[null]
+WARNING 22023: could not parse "exprs": incorrect number of elements (2 required)
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[null,null]
+= true
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[null,3]
+WARNING 22023: could not parse "exprs": invalid element in expression -2
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[null,[1]]
+WARNING 22023: could not parse "exprs": invalid element in expression -2
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[{"null_frac": 0.5}, null]
+WARNING 22023: could not parse "exprs": invalid element in expression -1
+HINT Value of element "null_frac" must be a null or a string.
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[{"nope": "0.5"}, {"n_distinct": "x"}]
+WARNING 22023: could not import element in expression -1: invalid key name
+WARNING 22P02: invalid input syntax for type real: "x"
+HINT Element "n_distinct" in expression -2 could not be parsed.
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[{"null_frac": "x"}, null]
+WARNING 22P02: invalid input syntax for type real: "x"
+HINT Element "null_frac" in expression -1 could not be parsed.
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[{"avg_width": "1.5"}, null]
+WARNING 22P02: invalid input syntax for type integer: "1.5"
+HINT Element "avg_width" in expression -1 could not be parsed.
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[{"correlation": "1e99"}, null]
+WARNING 22003: "1e99" is out of range for type real
+HINT Element "correlation" in expression -1 could not be parsed.
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[{"most_common_vals": "{1}"}, {"most_common_elems": "{a}"}]
+WARNING 22023: could not parse "exprs": invalid element in expression -1
+HINT "most_common_vals" and "most_common_freqs" must be both either strings or nulls.
+WARNING 22023: could not parse "exprs": invalid element in expression -2
+HINT "most_common_elems" and "most_common_elem_freqs" must be both either strings or nulls.
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[{"range_empty_frac": "0"}, {"range_bounds_histogram": "{\"[1,2)\"}"}]
+WARNING 22023: could not parse "exprs": invalid element in expression -1
+HINT "range_length_histogram" and "range_empty_frac" must be both either strings or nulls.
+WARNING 22023: could not parse "exprs": invalid data in expression -2
+HINT "range_length_histogram", "range_empty_frac", and "range_bounds_histogram" can only be set for a range type.
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[{"elem_count_histogram": "{1}"}, null]
+WARNING 22023: could not parse "exprs": invalid element type in expression -1
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[{"most_common_vals": "{1,2}", "most_common_freqs": "{0.5}"}, null]
+WARNING 22023: could not parse "most_common_vals": incorrect number of elements (same as "most_common_freqs" required)
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[{"most_common_vals": "{1,NULL}", "most_common_freqs": "{{0.5}}"}, null]
+WARNING 22023: could not import element "most_common_vals" in expression -1: null value found
+WARNING 22023: could not import element "most_common_freqs" in expression -1: must be a one-dimensional array
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[{"most_common_vals": "{x}", "most_common_freqs": "{y}"}, null]
+WARNING 22P02: invalid input syntax for type integer: "x"
+HINT Element "most_common_vals" in expression -1 could not be parsed.
+WARNING 22P02: invalid input syntax for type real: "y"
+HINT Element "most_common_freqs" in expression -1 could not be parsed.
+= false
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[{"histogram_bounds": "{}"}, {"most_common_elems": "{{a}}", "most_common_elem_freqs": "{}"}]
+WARNING 22023: could not import element "histogram_bounds" in expression -1: must be a one-dimensional array
+WARNING 22023: could not import element "most_common_elems" in expression -2: must be an empty or one-dimensional array
+WARNING 22023: could not import element "most_common_elem_freqs" in expression -2: must be a one-dimensional array
+= false
+> show
+rel|t|0|-1|0|0
+rel|t_i|3|0|0|0
+t|2|0|0|0|0|4|5|0|0|0|98|98|0|0|0|100|100|0|0|0|{0.3}|{1,1,2,3,1.5}|-|-|-|{}|-|-|-|-
+t|3|0|0|0|0|7|6|0|0|0|0|672|0|0|0|0|0|0|0|0|-|{0.5}|-|-|-|{"[-1,1)","[0,4)","[1,4)","[1,100)"}|{399,499,Infinity}|-|-|-
+t|4|0|0|0|0|7|6|0|0|0|0|672|0|0|0|0|0|0|0|0|-|{0.25}|-|-|-|{"[-1,1)","[0,4)"}|{}|-|-|-
+t|5|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+t|6|0|0|0|0|1|2|0|0|0|98|664|0|0|0|950|950|0|0|0|{0.3,0.2}|-|-|-|-|{b,a}|{c,d}|-|-|-
+t|6|1|0.25|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+t_i|1|0|0|0|0|1|0|0|0|0|96|0|0|0|0|0|0|0|0|0|{0.3,0.2}|-|-|-|-|{2,1}|-|-|-|-
+t_i|2|0|0.5|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+t_i|3|0|0|0|0|1|3|0|0|0|98|664|0|0|0|950|950|0|0|0|{0.3,0.2}|{0.5}|-|-|-|{bz,az}|-|-|-|-
+ext|s1|[{"attributes": [1, 6], "ndistinct": 4}, {"attributes": [1, 6, -1], "ndistinct": 4}]|[{"attributes": [1], "dependency": 6, "degree": 1.000000}, {"attributes": [6], "dependency": -2, "degree": 0.500000}]|\xc251a6e101000000010000000400170000001900000017000000f10300000100000004000000000000000400000001000000010000000500000008000000ffffffff000000000100000004000000000000000400000001000000000000000000000000000000ffffffff000000000200000001000000620300000000000001000000000000e03f000000000000d03f0000000000000000
+ext|s2|-|-|-
+ext|s3|-|-|\xc251a6e10100000003000000020017000000190000000200000008000000000000000400000001000000020000000a00000010000000ffffffff000000000100000002000000010000006101000000620000000000000000e03f000000000000d03f010001000001000000000000d03f000000000000c03f000000000100000000000000c03f000000000000b03f00000000
+expr|s1|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-
+expr|s1|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-
+> pg_restore_extended_stats	schemaname:text:public	relname:text:t	statistics_schemaname:text:public	statistics_name:text:s1	inherited:boolean:f	exprs:jsonb:[{"null_frac": "0.5", "avg_width": "4", "n_distinct": "-0.25", "most_common_vals": "{1,2}", "most_common_freqs": "{0.5,0.25}", "histogram_bounds": "{3,4}", "correlation": "0.5"}, {"avg_width": "30", "histogram_bounds": "{\"{a}\",\"{b}\"}", "most_common_elems": "{a,b}", "most_common_elem_freqs": "{0.5,0.25,0.1}", "elem_count_histogram": "{1,2}"}]
+= true
+> show
+rel|t|0|-1|0|0
+rel|t_i|3|0|0|0
+t|2|0|0|0|0|4|5|0|0|0|98|98|0|0|0|100|100|0|0|0|{0.3}|{1,1,2,3,1.5}|-|-|-|{}|-|-|-|-
+t|3|0|0|0|0|7|6|0|0|0|0|672|0|0|0|0|0|0|0|0|-|{0.5}|-|-|-|{"[-1,1)","[0,4)","[1,4)","[1,100)"}|{399,499,Infinity}|-|-|-
+t|4|0|0|0|0|7|6|0|0|0|0|672|0|0|0|0|0|0|0|0|-|{0.25}|-|-|-|{"[-1,1)","[0,4)"}|{}|-|-|-
+t|5|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+t|6|0|0|0|0|1|2|0|0|0|98|664|0|0|0|950|950|0|0|0|{0.3,0.2}|-|-|-|-|{b,a}|{c,d}|-|-|-
+t|6|1|0.25|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+t_i|1|0|0|0|0|1|0|0|0|0|96|0|0|0|0|0|0|0|0|0|{0.3,0.2}|-|-|-|-|{2,1}|-|-|-|-
+t_i|2|0|0.5|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+t_i|3|0|0|0|0|1|3|0|0|0|98|664|0|0|0|950|950|0|0|0|{0.3,0.2}|{0.5}|-|-|-|{bz,az}|-|-|-|-
+ext|s1|[{"attributes": [1, 6], "ndistinct": 4}, {"attributes": [1, 6, -1], "ndistinct": 4}]|[{"attributes": [1], "dependency": 6, "degree": 1.000000}, {"attributes": [6], "dependency": -2, "degree": 0.500000}]|\xc251a6e101000000010000000400170000001900000017000000f10300000100000004000000000000000400000001000000010000000500000008000000ffffffff000000000100000004000000000000000400000001000000000000000000000000000000ffffffff000000000200000001000000620300000000000001000000000000e03f000000000000d03f0000000000000000
+ext|s2|-|-|-
+ext|s3|-|-|\xc251a6e10100000003000000020017000000190000000200000008000000000000000400000001000000020000000a00000010000000ffffffff000000000100000002000000010000006101000000620000000000000000e03f000000000000d03f010001000001000000000000d03f000000000000c03f000000000100000000000000c03f000000000000b03f00000000
+expr|s1|0|0|0.5|4|-0.25|1|2|3|0|0|96|97|97|0|0|0|0|0|0|0|{0.5,0.25}|-|{0.5}|-|-|{1,2}|{3,4}|-|-|-
+expr|s1|0|0|0|30|0|2|4|5|0|0|1072|98|98|0|0|100|100|100|0|0|-|{0.5,0.25,0.1}|{1,2}|-|-|{"{a}","{b}"}|{a,b}|-|-|-
+> pg_clear_extended_stats	:text:public	:text:t	:text:public	:text:s1	:boolean:f
+= 
+> pg_clear_extended_stats	:text:public	:text:other	:text:public	:text:s3	:boolean:f
+WARNING 22023: could not clear extended statistics object "public.s3": incorrect relation "public.other" specified
+= 
+> pg_clear_extended_stats	:text:public	:text:t	:text:public	:text:s9	:boolean:f
+WARNING 42704: could not find extended statistics object "public.s9"
+= 
+> pg_clear_extended_stats	:text:public	:text:t	:text:public	:text:(null)	:boolean:f
+ERROR 22023: argument "statistics_name" must not be null
+> show
+rel|t|0|-1|0|0
+rel|t_i|3|0|0|0
+t|2|0|0|0|0|4|5|0|0|0|98|98|0|0|0|100|100|0|0|0|{0.3}|{1,1,2,3,1.5}|-|-|-|{}|-|-|-|-
+t|3|0|0|0|0|7|6|0|0|0|0|672|0|0|0|0|0|0|0|0|-|{0.5}|-|-|-|{"[-1,1)","[0,4)","[1,4)","[1,100)"}|{399,499,Infinity}|-|-|-
+t|4|0|0|0|0|7|6|0|0|0|0|672|0|0|0|0|0|0|0|0|-|{0.25}|-|-|-|{"[-1,1)","[0,4)"}|{}|-|-|-
+t|5|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+t|6|0|0|0|0|1|2|0|0|0|98|664|0|0|0|950|950|0|0|0|{0.3,0.2}|-|-|-|-|{b,a}|{c,d}|-|-|-
+t|6|1|0.25|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+t_i|1|0|0|0|0|1|0|0|0|0|96|0|0|0|0|0|0|0|0|0|{0.3,0.2}|-|-|-|-|{2,1}|-|-|-|-
+t_i|2|0|0.5|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|-|-|-|-|-|-|-|-
+t_i|3|0|0|0|0|1|3|0|0|0|98|664|0|0|0|950|950|0|0|0|{0.3,0.2}|{0.5}|-|-|-|{bz,az}|-|-|-|-
+ext|s2|-|-|-
+ext|s3|-|-|\xc251a6e10100000003000000020017000000190000000200000008000000000000000400000001000000020000000a00000010000000ffffffff000000000100000002000000010000006101000000620000000000000000e03f000000000000d03f010001000001000000000000d03f000000000000c03f000000000100000000000000c03f000000000000b03f00000000

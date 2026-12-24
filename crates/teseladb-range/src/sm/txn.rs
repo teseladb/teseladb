@@ -13,7 +13,7 @@ use crate::intents::{Intent, IntentOp, TxnId, TxnRecord, TxnStatus, record_key};
 impl RangeSm {
     /// Fails the entry if a key is outside the range. A transaction's entry that reaches a range
     /// frozen for a merge is refused before it gets here (`RangeOutput::MergeFrozen`).
-    fn check_txn_keys<'k>(
+    pub(super) fn check_txn_keys<'k>(
         &self,
         keys: impl IntoIterator<Item = &'k [u8]>,
         ctx: &ApplyCtx,
@@ -31,7 +31,7 @@ impl RangeSm {
     /// collection's live documents the leader computed, if it did, and `intents`, the change of
     /// the intents not resolved yet on keys of documents (007 FR-039), which goes in its own
     /// eight-byte local key.
-    fn write_txn_entry(
+    pub(super) fn write_txn_entry(
         &mut self,
         versions: Vec<VersionWrite<'_>>,
         (live, docs): (Option<u64>, Option<&[(crate::doc_count::Coll, crate::doc_count::Change)]>),
@@ -116,7 +116,10 @@ impl RangeSm {
         self.check_txn_keys(intents.iter().map(|i| i.key.as_slice()), ctx)?;
         let payloads: Vec<Vec<u8>> = intents
             .iter()
-            .map(|i| Intent { txn, record_key: record_key.to_vec(), op: i.op.clone() }.encode())
+            .map(|i| {
+                let (record_key, op) = (record_key.to_vec(), i.op.clone());
+                Intent { txn, record_key, op, rows: None }.encode()
+            })
             .collect();
         let mut versions = Vec::with_capacity(intents.len() * 2 + 1);
         for (i, payload) in intents.iter().zip(&payloads) {

@@ -1,0 +1,406 @@
+//! A thread with the services of a core, which serves one connection after another.
+
+use std::cell::{Cell, RefCell};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, TcpStream};
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
+
+use teseladb_rel_catalog::bootstrap::{Initial, initial};
+use teseladb_rel_core::server_file::ServerPrograms;
+use teseladb_rel_core::{Env, FnTable, Oid, Session, Severity, SqlError, SqlResult};
+use teseladb_rel_session::channel::{self, Channel, Moment, Port, Stop};
+use teseladb_rel_session::dispatch::{self, Flow};
+use teseladb_rel_session::node::{Answer, Ask, Peers};
+use teseladb_rel_session::notify;
+use teseladb_rel_session::start::{Client, Login, Progress};
+use teseladb_rel_session::wiring::{self, Core, Place};
+use teseladb_rel_txn::deadlock::SessionView;
+use teseladb_rel_txn::port::Cluster;
+use teseladb_rel_txn::service::Txns;
+use teseladb_sqlwire::rel::PROTOCOL_3_0;
+use teseladb_sqlwire::rel::cancel::{BackendId, CancelKey, LONG_KEY};
+use teseladb_sqlwire::rel::frame::{Frames, Message};
+use teseladb_sqlwire::rel::start::{Start, Startup, Step};
+
+use super::files;
+use super::peers::{Bell, Crew, House, Rope, Told, lock};
+use super::remote::{Line, Remote, Still, Watch};
+
+/// Where the keys of the ranges in memory begin.
+const ROOT: &[u8] = b"\x01";
+/// The seconds from 1970 to 2000.
+const EPOCH: u64 = 946_684_800;
+/// The stack of a thread, and what a session is told that it has of it.
+pub const STACK: usize = 80 << 20;
+const DEPTH: usize = 64 << 20;
+/// How long a session waits for its client before it looks whether there is something else for it.
+const PAUSE: Duration = Duration::from_millis(5);
+/// Every how many milliseconds a core renews its leases, and a session says that its transaction goes on.
+const RENEWS: u64 = 1_000;
+const BEATS: u64 = 500;
+
+thread_local! {
+    /// The address the stack of the thread starts at.
+    static STACK_START: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The services of a thread.
+pub struct Desk {
+    core: Core,
+    /// The functions of a server and those of the library of the regression tests.
+    functions: Rc<FnTable>,
+    crew: Crew,
+    line: Line,
+    told: Told,
+    renewed: Cell<u64>,
+    /// Whether it is looking after them now: what it asks for waits too.
+    looking: Cell<bool>,
+}
+
+impl Desk {
+    /// The services of the core of a number.
+    pub fn new(line: Line, crew: Crew, number: u64, initial: &Initial) -> Rc<Desk> {
+        let here = 0u8;
+        STACK_START.set(std::ptr::from_ref(&here).addr());
+        let place = Place {
+            cluster: Rc::new(line.seat(Rc::new(Still))),
+            peers: Rc::new(crew.clone()),
+            holder: 1 << 16 | number,
+            root: [ROOT, b"~"].concat(),
+            files: files::FILES,
+            programs: ServerPrograms::default(),
+        };
+        let core = Core::new(place, initial).expect("the services");
+        let mut functions = wiring::functions();
+        teseladb_rel_regress::register(&mut functions);
+        let told = Told::default();
+        lock(&crew.cores).push(told.clone());
+        let renewed = Cell::new(line.wall());
+        Rc::new(Desk {
+            core,
+            functions: Rc::new(functions),
+            crew,
+            line,
+            told,
+            renewed,
+            looking: Cell::new(false),
+        })
+    }
+
+    fn wire(self: &Rc<Self>, stream: Option<TcpStream>, backend: i32, bell: Arc<Bell>) -> Wire {
+        Wire {
+            desk: self.clone(),
+            stream: RefCell::new(stream),
+            frames: RefCell::default(),
+            backend,
+            random: Cell::new(0x9e37_79b9_7f4a_7c15 ^ u64::from(backend.unsigned_abs())),
+            bell,
+            channel: RefCell::default(),
+        }
+    }
+
+    /// Makes the catalogs.
+    pub fn found(self: &Rc<Self>, initial: &Initial) {
+        let port = Rc::new(self.wire(None, 1, Arc::default()));
+        let cluster = Rc::new(self.line.seat(Rc::new(Still)));
+        self.core.found(initial, cluster, port).expect("the catalogs");
+    }
+
+    /// What a core does from time to time and when the schema of a database is about to change.
+    fn look_after(self: &Rc<Self>) {
+        if self.looking.replace(true) {
+            return;
+        }
+        self.look();
+        self.looking.set(false);
+    }
+
+    fn look(self: &Rc<Self>) {
+        let told = std::mem::take(&mut *lock(&self.told));
+        let renews = self.line.wall() >= self.renewed.get() + RENEWS;
+        if told.is_empty() && !renews {
+            return;
+        }
+        self.renewed.set(self.line.wall());
+        let port = Rc::new(self.wire(None, 1, Arc::default()));
+        let (mut s, _) = self.core.session(Rc::new(self.line.seat(Rc::new(Still))), port);
+        let leases = self.core.leases();
+        let mut done: SqlResult<()> = told.iter().try_for_each(|d: &Oid| leases.told(&mut s, *d));
+        if renews {
+            done = done.and_then(|()| leases.renew(&mut s));
+        }
+        if let Err(e) = done {
+            eprintln!("the leases: {e:?}");
+        }
+    }
+
+    /// A connection from its first byte to its last.
+    fn serve(self: &Rc<Self>, stream: TcpStream) {
+        stream.set_nonblocking(false).expect("a socket that waits");
+        stream.set_nodelay(true).expect("a socket that sends at once");
+        stream.set_read_timeout(Some(PAUSE)).expect("a socket that waits a little");
+        let bell = Arc::new(Bell::default());
+        let rope = Rope(bell.clone());
+        let backend = lock(&self.crew.sessions).enter(PROTOCOL_3_0, [7; LONG_KEY], rope).backend.0;
+        let wire = Rc::new(self.wire(Some(stream), backend, bell));
+        if let Some(startup) = wire.started() {
+            let remote = Rc::new(self.line.seat(wire.clone()));
+            let number = remote.session();
+            remote.job(move |c| c.view(number, |v| v.pid = backend));
+            self.converse(&wire, remote, startup);
+        }
+        lock(&self.crew.sessions).leave(backend);
+    }
+
+    fn converse(self: &Rc<Self>, wire: &Rc<Wire>, remote: Rc<Remote>, startup: Startup) {
+        let (session, txns) = self.core.session(remote, wire.clone());
+        let mut session = session.with_functions(self.functions.clone());
+        let s = &mut session;
+        let channel = channel::of(s).expect("the client");
+        wire.channel.replace(Rc::downgrade(&channel));
+        let key = CancelKey::new(BackendId(wire.backend), startup.protocol, [7; LONG_KEY]);
+        let address = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let client = Client { address, ..Client::default() };
+        let ended = match Login::new(startup, key).begin(s, &House, client) {
+            Ok(Progress::Ready) => wire.talk(s, &txns),
+            Ok(Progress::Wait) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = ended {
+            // The client may be gone.
+            let _ = channel.error(s, &e).and_then(|()| channel.flush(s));
+        }
+        // Nothing stops what it undoes.
+        wire.channel.replace(Weak::new());
+        if let Err(e) = dispatch::end(s) {
+            eprintln!("{e:?}");
+        }
+    }
+}
+
+/// What the thread has used of its stack.
+#[inline(never)]
+fn stack_used() -> usize {
+    let here = 0u8;
+    STACK_START.get().abs_diff(std::ptr::from_ref(std::hint::black_box(&here)).addr())
+}
+
+/// A connection.
+struct Wire {
+    desk: Rc<Desk>,
+    stream: RefCell<Option<TcpStream>>,
+    frames: RefCell<Frames>,
+    backend: i32,
+    random: Cell<u64>,
+    bell: Arc<Bell>,
+    channel: RefCell<Weak<Channel>>,
+}
+
+/// What came of reading.
+enum Came {
+    More,
+    Nothing,
+    Gone,
+}
+
+impl Wire {
+    /// Reads what there is, waiting a little.
+    fn fill(&self) -> Came {
+        let mut bytes = [0; 1 << 16];
+        let read = match self.stream.borrow_mut().as_mut() {
+            Some(stream) => stream.read(&mut bytes),
+            None => return Came::Gone,
+        };
+        match read {
+            Ok(0) => Came::Gone,
+            Ok(n) => {
+                self.frames.borrow_mut().push(&bytes[..n]);
+                Came::More
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                self.desk.look_after();
+                Came::Nothing
+            }
+            Err(_) => Came::Gone,
+        }
+    }
+
+    fn put(&self, bytes: &[u8]) {
+        // A client that is gone is found out when it is read.
+        if let Some(stream) = self.stream.borrow_mut().as_mut() {
+            let _ = stream.write_all(bytes);
+        }
+    }
+
+    fn started(&self) -> Option<Startup> {
+        let mut start = Start::new(false);
+        loop {
+            let mut out = Vec::new();
+            let step = start.receive(&mut self.frames.borrow_mut(), &mut out);
+            self.put(&out);
+            match step {
+                Ok(Step::Started(startup)) => return Some(*startup),
+                Ok(Step::Wait) if !matches!(self.fill(), Came::Gone) => {}
+                Ok(Step::Cancel(key)) => {
+                    self.desk.crew.tell(&Ask::Cancel(key));
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Serves the messages of the client until it goes. Meanwhile its transaction goes on.
+    fn talk(&self, s: &mut Session, txns: &Txns) -> SqlResult<()> {
+        let mut beat = self.desk.line.wall();
+        let mut idle = self.idle(s);
+        loop {
+            let message = self.frames.borrow_mut().read()?;
+            if let Some(message) = message {
+                channel::of(s)?.forget_cancel();
+                if matches!(dispatch::handle(s, &message), Flow::End) {
+                    return Ok(());
+                }
+                idle = self.idle(s);
+                continue;
+            }
+            if matches!(self.fill(), Came::Gone) {
+                return Ok(());
+            }
+            if *lock(&self.bell.stop) == Stop::Terminate {
+                channel::of(s)?.check()?;
+            }
+            if std::mem::take(&mut *lock(&self.bell.called)) {
+                let fatal = |e| SqlError { severity: Severity::Fatal, ..e };
+                notify::deliver_now(s).map_err(fatal)?;
+            }
+            let wall = self.desk.line.wall();
+            if wall >= beat + BEATS {
+                beat = wall;
+                // Whoever undid it leaves it told: the next statement fails.
+                let _ = txns.beat(s);
+            }
+            if idle.as_ref().is_some_and(|(at, _)| self.now() >= *at) {
+                return idle.map_or(Ok(()), |(_, e)| Err(e));
+            }
+        }
+    }
+
+    /// Until when the session may wait for its client, and why no longer.
+    fn idle(&self, s: &mut Session) -> Option<(i64, SqlError)> {
+        dispatch::idle_limit(s).map(|(micros, e)| (self.now() + micros, e))
+    }
+}
+
+impl Watch for Wire {
+    fn check(&self) -> SqlResult<()> {
+        self.turn();
+        let channel = self.channel.borrow().upgrade();
+        channel.map_or(Ok(()), |c| c.check())
+    }
+    fn told(&self) -> Vec<SessionView> {
+        match lock(&self.desk.crew.sessions).answer(&Ask::Waits, 0) {
+            Answer::Waits(views) => views,
+            other => panic!("unexpected answer {other:?}"),
+        }
+    }
+}
+
+impl Port for Wire {
+    fn backend(&self) -> i32 {
+        self.backend
+    }
+    fn send(&self, bytes: &mut Vec<u8>) -> SqlResult<()> {
+        self.put(bytes);
+        bytes.clear();
+        Ok(())
+    }
+    fn receive(&self) -> SqlResult<Option<Message>> {
+        loop {
+            if let Some(message) = self.frames.borrow_mut().read()? {
+                return Ok(Some(message));
+            }
+            match self.fill() {
+                Came::Gone => return Ok(None),
+                Came::More => {}
+                Came::Nothing => Watch::check(self)?,
+            }
+        }
+    }
+    fn now(&self) -> i64 {
+        // The clock of the ranges, so that nothing that a session promises in time runs out before it is its time.
+        (self.desk.line.wall().saturating_sub(EPOCH * 1_000) * 1_000).cast_signed()
+    }
+    fn random(&self) -> u64 {
+        let mut x = self.random.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.random.set(x);
+        x
+    }
+    fn sleep(&self, micros: u64) {
+        std::thread::sleep(Duration::from_micros(micros.min(1_000)));
+    }
+    fn turn(&self) {
+        // A statement can wait for longer than a lease lasts.
+        self.desk.look_after();
+        let why = std::mem::take(&mut *lock(&self.bell.stop));
+        if why != Stop::No
+            && let Some(channel) = self.channel.borrow().upgrade()
+        {
+            channel.stop(why);
+        }
+    }
+    fn stack_left(&self) -> usize {
+        DEPTH.saturating_sub(stack_used())
+    }
+    fn stack_used(&self) -> Option<usize> {
+        Some(stack_used())
+    }
+    fn log(&self, message: &SqlError) {
+        eprintln!("{message:?}");
+    }
+    fn settings(&self, _: Moment) -> Vec<(String, String)> {
+        // The regression tests of the reference prepare transactions.
+        vec![("max_prepared_transactions".to_owned(), "10".to_owned())]
+    }
+    fn settings_version(&self) -> u64 {
+        0
+    }
+    fn alter_system(&self, _: Option<&str>, _: Option<&str>) -> SqlResult<()> {
+        Ok(())
+    }
+}
+
+/// A thread that serves the connections it is given, one after another.
+pub fn work(
+    line: Line,
+    crew: Crew,
+    number: u64,
+    streams: &Receiver<TcpStream>,
+    busy: &AtomicBool,
+    ready: impl FnOnce(),
+) {
+    let initial = initial().expect("the catalogs");
+    let desk = Desk::new(line, crew, number, &initial);
+    if number == 0 {
+        desk.found(&initial);
+    }
+    drop(initial);
+    ready();
+    loop {
+        match streams.recv_timeout(PAUSE) {
+            Ok(stream) => {
+                desk.serve(stream);
+                busy.store(false, Ordering::Release);
+            }
+            Err(RecvTimeoutError::Timeout) => desk.look_after(),
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}

@@ -1,0 +1,368 @@
+select row(array[1,2])::record, row(array[1,2])::record *<= row(array[1,2])::record, row(array[1,2])::record *<> row(array[1,2])::record, row(array[1,2])::record *>= row(array[1,2])::record, row(array[1,2])::record <> row(array[1,2])::record;
+>("{1,2}")|t|f|t|f
+%%
+select row(1, true, 'b c'::text)::record, row(1, true, 'b c'::text)::record < row(1, true, 'b c'::text)::record, row(1, true, 'b c'::text)::record <= row(1, true, 'b c'::text)::record, row(1, true, 'b c'::text)::record *>= row(1, true, 'b c'::text)::record, row(1, true, 'b c'::text)::record *< row(1, true, 'b c'::text)::record;
+>(1,t,"b c")|f|t|t|f
+%%
+select row(null::int4, 1)::record, row(null::int4, 1)::record = row(2, array[1,2])::record, row(null::int4, 1)::record > row(2, array[1,2])::record, row(null::int4, 1)::record *<> row(2, array[1,2])::record, row(null::int4, 1)::record *= row(2, array[1,2])::record;
+>(,1)|f|t|t|f
+%%
+select row(3000000000, 'x,"y\'::text, 'x,"y\'::text)::record, row(3000000000, 'x,"y\'::text, 'x,"y\'::text)::record <= row(3000000000, 'x,"y\'::text, 'x,"y\'::text)::record, row(3000000000, 'x,"y\'::text, 'x,"y\'::text)::record > row(3000000000, 'x,"y\'::text, 'x,"y\'::text)::record, row(3000000000, 'x,"y\'::text, 'x,"y\'::text)::record *= row(3000000000, 'x,"y\'::text, 'x,"y\'::text)::record, row(3000000000, 'x,"y\'::text, 'x,"y\'::text)::record *> row(3000000000, 'x,"y\'::text, 'x,"y\'::text)::record;
+>(3000000000,"x,""y\\","x,""y\\")|t|f|t|f
+%%
+select row(1.5, 'x,"y\'::text)::record, row(1.5, 'x,"y\'::text)::record <= row(1.5, 'x,"y\'::text)::record, row(1.5, 'x,"y\'::text)::record >= row(1.5, 'x,"y\'::text)::record, row(1.5, 'x,"y\'::text)::record = row(1.5, 'x,"y\'::text)::record, row(1.5, 'x,"y\'::text)::record > row(1.5, 'x,"y\'::text)::record;
+>(1.5,"x,""y\\")|t|t|t|f
+%%
+select row(row(1,null), null::int4, null)::record, row(row(1,null), null::int4, null)::record *> row('', null::int4, null, 1)::record, row(row(1,null), null::int4, null)::record *<> row('', null::int4, null, 1)::record, row(row(1,null), null::int4, null)::record <> row('', null::int4, null, 1)::record, row(row(1,null), null::int4, null)::record >= row('', null::int4, null, 1)::record;
+!cannot compare dissimilar column types record and unknown at record column 1
+%%
+select row('x,"y\'::text)::record, row('x,"y\'::text)::record *= row('x,"y\'::text)::record, row('x,"y\'::text)::record <> row('x,"y\'::text)::record, row('x,"y\'::text)::record = row('x,"y\'::text)::record, row('x,"y\'::text)::record *<= row('x,"y\'::text)::record;
+>("x,""y\\")|t|f|t|t
+%%
+select row(null::int4, array[1,2])::record, row(null::int4, array[1,2])::record > row(null::int4, 'b c'::text)::record, row(null::int4, array[1,2])::record = row(null::int4, 'b c'::text)::record, row(null::int4, array[1,2])::record <> row(null::int4, 'b c'::text)::record, row(null::int4, array[1,2])::record *<= row(null::int4, 'b c'::text)::record;
+!cannot compare dissimilar column types integer[] and text at record column 2
+%%
+select row(1.5, 1, 'a'::text)::record, row(1.5, 1, 'a'::text)::record >= row(1.5, 1, 'a'::text)::record, row(1.5, 1, 'a'::text)::record *>= row(1.5, 1, 'a'::text)::record, row(1.5, 1, 'a'::text)::record < row(1.5, 1, 'a'::text)::record, row(1.5, 1, 'a'::text)::record *= row(1.5, 1, 'a'::text)::record;
+>(1.5,1,a)|t|t|f|t
+%%
+select row(true, 1.5)::record, row(true, 1.5)::record *< row(true, row(1,null))::record, row(true, 1.5)::record > row(true, row(1,null))::record, row(true, 1.5)::record *= row(true, row(1,null))::record, row(true, 1.5)::record <= row(true, row(1,null))::record;
+!cannot compare dissimilar column types numeric and record at record column 2
+%%
+select row('x,"y\', 'b c')::record, row('x,"y\', 'b c')::record *= row('x,"y\', 'b c', 1)::record, row('x,"y\', 'b c')::record *<= row('x,"y\', 'b c', 1)::record, row('x,"y\', 'b c')::record >= row('x,"y\', 'b c', 1)::record, row('x,"y\', 'b c')::record = row('x,"y\', 'b c', 1)::record;
+!cannot compare record types with different numbers of columns
+%%
+select row(array[1,2], array[1,2])::record, row(array[1,2], array[1,2])::record >= row(array[1,2], array[1,2])::record, row(array[1,2], array[1,2])::record *<= row(array[1,2], array[1,2])::record, row(array[1,2], array[1,2])::record > row(array[1,2], array[1,2])::record, row(array[1,2], array[1,2])::record *<> row(array[1,2], array[1,2])::record;
+>("{1,2}","{1,2}")|t|t|f|f
+%%
+select row(array[1,2])::record, row(array[1,2])::record >= row(array[1,2])::record, row(array[1,2])::record > row(array[1,2])::record, row(array[1,2])::record *<> row(array[1,2])::record, row(array[1,2])::record *> row(array[1,2])::record;
+>("{1,2}")|t|f|f|f
+%%
+select row(array[1,2], ''::text, null)::record, row(array[1,2], ''::text, null)::record > row(array[1,2], ''::text, null)::record, row(array[1,2], ''::text, null)::record *= row(array[1,2], ''::text, null)::record, row(array[1,2], ''::text, null)::record <> row(array[1,2], ''::text, null)::record, row(array[1,2], ''::text, null)::record = row(array[1,2], ''::text, null)::record;
+!could not identify a comparison function for type unknown
+%%
+select row(row(1,null), null::int4, null)::record, row(row(1,null), null::int4, null)::record *= row(row(1,null), null::int4, null)::record, row(row(1,null), null::int4, null)::record *> row(row(1,null), null::int4, null)::record, row(row(1,null), null::int4, null)::record <> row(row(1,null), null::int4, null)::record, row(row(1,null), null::int4, null)::record *<= row(row(1,null), null::int4, null)::record;
+!could not identify an equality operator for type unknown
+%%
+select row('', '', row(1,null))::record, row('', '', row(1,null))::record <> row(true, '', row(1,null))::record, row('', '', row(1,null))::record = row(true, '', row(1,null))::record, row('', '', row(1,null))::record *< row(true, '', row(1,null))::record, row('', '', row(1,null))::record <= row(true, '', row(1,null))::record;
+!cannot compare dissimilar column types unknown and boolean at record column 1
+%%
+select row(3000000000, array[1,2])::record, row(3000000000, array[1,2])::record *> row(3000000000, array[1,2])::record, row(3000000000, array[1,2])::record <> row(3000000000, array[1,2])::record, row(3000000000, array[1,2])::record *<= row(3000000000, array[1,2])::record, row(3000000000, array[1,2])::record >= row(3000000000, array[1,2])::record;
+>(3000000000,"{1,2}")|f|f|t|t
+%%
+select row(null, 'x,"y\'::text, 'b c'::text)::record, row(null, 'x,"y\'::text, 'b c'::text)::record = row(null, 'x,"y\'::text, 'b c'::text)::record, row(null, 'x,"y\'::text, 'b c'::text)::record *= row(null, 'x,"y\'::text, 'b c'::text)::record, row(null, 'x,"y\'::text, 'b c'::text)::record < row(null, 'x,"y\'::text, 'b c'::text)::record, row(null, 'x,"y\'::text, 'b c'::text)::record <= row(null, 'x,"y\'::text, 'b c'::text)::record;
+!could not identify an equality operator for type unknown
+%%
+select row(true)::record, row(true)::record *>= row(true)::record, row(true)::record <= row(true)::record, row(true)::record = row(true)::record, row(true)::record *<> row(true)::record;
+>(t)|t|t|t|f
+%%
+select row(null::int4, 1.5, 'b c'::text)::record, row(null::int4, 1.5, 'b c'::text)::record = row(null::int4, 1.5, 'b c'::text)::record, row(null::int4, 1.5, 'b c'::text)::record *< row(null::int4, 1.5, 'b c'::text)::record, row(null::int4, 1.5, 'b c'::text)::record <= row(null::int4, 1.5, 'b c'::text)::record, row(null::int4, 1.5, 'b c'::text)::record *= row(null::int4, 1.5, 'b c'::text)::record;
+>(,1.5,"b c")|t|f|t|t
+%%
+select row(1, 1, true)::record, row(1, 1, true)::record = row(2, 1, true)::record, row(1, 1, true)::record *<= row(2, 1, true)::record, row(1, 1, true)::record <> row(2, 1, true)::record, row(1, 1, true)::record >= row(2, 1, true)::record;
+>(1,1,t)|f|t|t|f
+%%
+select row('b c'::text)::record, row('b c'::text)::record = row('b c'::text)::record, row('b c'::text)::record >= row('b c'::text)::record, row('b c'::text)::record <= row('b c'::text)::record, row('b c'::text)::record *<= row('b c'::text)::record;
+>("b c")|t|t|t|t
+%%
+select row(1.5)::record, row(1.5)::record > row(2)::record, row(1.5)::record < row(2)::record, row(1.5)::record = row(2)::record, row(1.5)::record *<> row(2)::record;
+!cannot compare dissimilar column types numeric and integer at record column 1
+%%
+select row(array[1,2], 'x,"y\'::text, 1)::record, row(array[1,2], 'x,"y\'::text, 1)::record = row(array[1,2], 'x,"y\'::text, 1)::record, row(array[1,2], 'x,"y\'::text, 1)::record *>= row(array[1,2], 'x,"y\'::text, 1)::record, row(array[1,2], 'x,"y\'::text, 1)::record < row(array[1,2], 'x,"y\'::text, 1)::record, row(array[1,2], 'x,"y\'::text, 1)::record *> row(array[1,2], 'x,"y\'::text, 1)::record;
+>("{1,2}","x,""y\\",1)|t|t|f|f
+%%
+select row(1)::record, row(1)::record *>= row(1)::record, row(1)::record <> row(1)::record, row(1)::record *< row(1)::record, row(1)::record *<= row(1)::record;
+>(1)|t|f|f|t
+%%
+select row('', null)::record, row('', null)::record *<= row('', null)::record, row('', null)::record > row('', null)::record, row('', null)::record >= row('', null)::record, row('', null)::record *> row('', null)::record;
+!unexpected attlen: -2
+%%
+select row(''::text)::record, row(''::text)::record = row(''::text)::record, row(''::text)::record *= row(''::text)::record, row(''::text)::record <> row(''::text)::record, row(''::text)::record < row(''::text)::record;
+>("")|t|t|f|f
+%%
+select row(''::text)::record, row(''::text)::record *< row(''::text)::record, row(''::text)::record *= row(''::text)::record, row(''::text)::record = row(''::text)::record, row(''::text)::record *> row(''::text)::record;
+>("")|f|t|t|f
+%%
+select row(''::text)::record, row(''::text)::record *>= row(''::text)::record, row(''::text)::record *= row(''::text)::record, row(''::text)::record *<> row(''::text)::record, row(''::text)::record = row(''::text)::record;
+>("")|t|t|f|t
+%%
+select row('a'::text)::record, row('a'::text)::record <> row('a'::text)::record, row('a'::text)::record *= row('a'::text)::record, row('a'::text)::record <= row('a'::text)::record, row('a'::text)::record *> row('a'::text)::record;
+>(a)|f|t|t|f
+%%
+select row(1)::record, row(1)::record *>= row(2)::record, row(1)::record <> row(2)::record, row(1)::record *< row(2)::record, row(1)::record *= row(2)::record;
+>(1)|f|t|t|f
+%%
+select row(2, null::int4, ''::text)::record, row(2, null::int4, ''::text)::record < row(2, null::int4, ''::text, 1)::record, row(2, null::int4, ''::text)::record <= row(2, null::int4, ''::text, 1)::record, row(2, null::int4, ''::text)::record *= row(2, null::int4, ''::text, 1)::record, row(2, null::int4, ''::text)::record = row(2, null::int4, ''::text, 1)::record;
+!cannot compare record types with different numbers of columns
+%%
+select row(2, array[1,2], 2)::record, row(2, array[1,2], 2)::record *<> row('x,"y\'::text, ''::text, 2)::record, row(2, array[1,2], 2)::record > row('x,"y\'::text, ''::text, 2)::record, row(2, array[1,2], 2)::record *<= row('x,"y\'::text, ''::text, 2)::record, row(2, array[1,2], 2)::record *> row('x,"y\'::text, ''::text, 2)::record;
+!cannot compare dissimilar column types integer and text at record column 1
+%%
+select row(1)::record, row(1)::record *>= row(array[1,2])::record, row(1)::record <> row(array[1,2])::record, row(1)::record *< row(array[1,2])::record, row(1)::record = row(array[1,2])::record;
+!cannot compare dissimilar column types integer and integer[] at record column 1
+%%
+select row(''::text, array[1,2], null)::record, row(''::text, array[1,2], null)::record >= row('a'::text, array[1,2], null)::record, row(''::text, array[1,2], null)::record *< row('a'::text, array[1,2], null)::record, row(''::text, array[1,2], null)::record *= row('a'::text, array[1,2], null)::record, row(''::text, array[1,2], null)::record <> row('a'::text, array[1,2], null)::record;
+>("","{1,2}",)|f|t|f|t
+%%
+select row(1.5, 'a')::record, row(1.5, 'a')::record *<= row('x,"y\', 'a')::record, row(1.5, 'a')::record *> row('x,"y\', 'a')::record, row(1.5, 'a')::record *< row('x,"y\', 'a')::record, row(1.5, 'a')::record *<> row('x,"y\', 'a')::record;
+!cannot compare dissimilar column types numeric and unknown at record column 1
+%%
+select row(row(1,null))::record, row(row(1,null))::record < row(row(1,null))::record, row(row(1,null))::record <> row(row(1,null))::record, row(row(1,null))::record *<> row(row(1,null))::record, row(row(1,null))::record *<= row(row(1,null))::record;
+!could not identify a comparison function for type unknown
+%%
+select row(1.5, true, array[1,2])::record, row(1.5, true, array[1,2])::record >= row(null, true, array[1,2])::record, row(1.5, true, array[1,2])::record <= row(null, true, array[1,2])::record, row(1.5, true, array[1,2])::record *< row(null, true, array[1,2])::record, row(1.5, true, array[1,2])::record > row(null, true, array[1,2])::record;
+!cannot compare dissimilar column types numeric and unknown at record column 1
+%%
+select row(null::int4, 'x,"y\'::text, array[1,2])::record, row(null::int4, 'x,"y\'::text, array[1,2])::record <= row(null::int4, 'b c'::text, array[1,2])::record, row(null::int4, 'x,"y\'::text, array[1,2])::record < row(null::int4, 'b c'::text, array[1,2])::record, row(null::int4, 'x,"y\'::text, array[1,2])::record *<= row(null::int4, 'b c'::text, array[1,2])::record, row(null::int4, 'x,"y\'::text, array[1,2])::record >= row(null::int4, 'b c'::text, array[1,2])::record;
+>(,"x,""y\\","{1,2}")|f|f|f|t
+%%
+select row(''::text)::record, row(''::text)::record *= row(''::text)::record, row(''::text)::record *<> row(''::text)::record, row(''::text)::record *<= row(''::text)::record, row(''::text)::record <= row(''::text)::record;
+>("")|t|f|t|t
+%%
+select row(array[1,2], row(1,null))::record, row(array[1,2], row(1,null))::record *= row(array[1,2], row(1,null))::record, row(array[1,2], row(1,null))::record = row(array[1,2], row(1,null))::record, row(array[1,2], row(1,null))::record *<> row(array[1,2], row(1,null))::record, row(array[1,2], row(1,null))::record <= row(array[1,2], row(1,null))::record;
+!could not identify an equality operator for type unknown
+%%
+select row(row(1,null))::record, row(row(1,null))::record > row(row(1,null))::record, row(row(1,null))::record <= row(row(1,null))::record, row(row(1,null))::record *> row(row(1,null))::record, row(row(1,null))::record *>= row(row(1,null))::record;
+!could not identify a comparison function for type unknown
+%%
+select row(null)::record, row(null)::record > row(row(1,null))::record, row(null)::record < row(row(1,null))::record, row(null)::record = row(row(1,null))::record, row(null)::record >= row(row(1,null))::record;
+!cannot compare dissimilar column types unknown and record at record column 1
+%%
+select row('x,"y\'::text)::record, row('x,"y\'::text)::record <> row('x,"y\'::text)::record, row('x,"y\'::text)::record *>= row('x,"y\'::text)::record, row('x,"y\'::text)::record > row('x,"y\'::text)::record, row('x,"y\'::text)::record *<= row('x,"y\'::text)::record;
+>("x,""y\\")|f|t|f|t
+%%
+select row(''::text)::record, row(''::text)::record >= row(''::text)::record, row(''::text)::record = row(''::text)::record, row(''::text)::record *> row(''::text)::record, row(''::text)::record *>= row(''::text)::record;
+>("")|t|t|f|t
+%%
+select row('x,"y\', 'x,"y\')::record, row('x,"y\', 'x,"y\')::record *<> row('x,"y\', 'x,"y\')::record, row('x,"y\', 'x,"y\')::record *= row('x,"y\', 'x,"y\')::record, row('x,"y\', 'x,"y\')::record < row('x,"y\', 'x,"y\')::record, row('x,"y\', 'x,"y\')::record *< row('x,"y\', 'x,"y\')::record;
+!could not identify a comparison function for type unknown
+%%
+select row(2, 'b c'::text)::record, row(2, 'b c'::text)::record *< row(2, 'b c'::text)::record, row(2, 'b c'::text)::record > row(2, 'b c'::text)::record, row(2, 'b c'::text)::record <> row(2, 'b c'::text)::record, row(2, 'b c'::text)::record *>= row(2, 'b c'::text)::record;
+>(2,"b c")|f|f|f|t
+%%
+select row(''::text, row(1,null), 3000000000)::record, row(''::text, row(1,null), 3000000000)::record >= row(''::text, row(1,null), 3000000000)::record, row(''::text, row(1,null), 3000000000)::record *> row(''::text, row(1,null), 3000000000)::record, row(''::text, row(1,null), 3000000000)::record *<= row(''::text, row(1,null), 3000000000)::record, row(''::text, row(1,null), 3000000000)::record *< row(''::text, row(1,null), 3000000000)::record;
+!could not identify a comparison function for type unknown
+%%
+select row(2, row(1,null), true)::record, row(2, row(1,null), true)::record *>= row(2, row(1,null), true)::record, row(2, row(1,null), true)::record < row(2, row(1,null), true)::record, row(2, row(1,null), true)::record *> row(2, row(1,null), true)::record, row(2, row(1,null), true)::record *<= row(2, row(1,null), true)::record;
+!could not identify a comparison function for type unknown
+%%
+select row(row(1,null), true)::record, row(row(1,null), true)::record *> row(row(1,null), true)::record, row(row(1,null), true)::record *<= row(row(1,null), true)::record, row(row(1,null), true)::record *= row(row(1,null), true)::record, row(row(1,null), true)::record *< row(row(1,null), true)::record;
+>("(1,)",t)|f|t|t|f
+%%
+select row(row(1,null), null)::record, row(row(1,null), null)::record <> row(row(1,null), null)::record, row(row(1,null), null)::record *>= row(row(1,null), null)::record, row(row(1,null), null)::record < row(row(1,null), null)::record, row(row(1,null), null)::record *< row(row(1,null), null)::record;
+!could not identify an equality operator for type unknown
+%%
+select row(array[1,2], null::int4, 'x,"y\'::text)::record, row(array[1,2], null::int4, 'x,"y\'::text)::record = row(array[1,2], null::int4, 'x,"y\'::text)::record, row(array[1,2], null::int4, 'x,"y\'::text)::record *<> row(array[1,2], null::int4, 'x,"y\'::text)::record, row(array[1,2], null::int4, 'x,"y\'::text)::record *< row(array[1,2], null::int4, 'x,"y\'::text)::record, row(array[1,2], null::int4, 'x,"y\'::text)::record > row(array[1,2], null::int4, 'x,"y\'::text)::record;
+>("{1,2}",,"x,""y\\")|t|f|f|f
+%%
+select row(null::int4)::record, row(null::int4)::record *<> row(null::int4)::record, row(null::int4)::record *< row(null::int4)::record, row(null::int4)::record <> row(null::int4)::record, row(null::int4)::record >= row(null::int4)::record;
+>()|f|f|f|t
+%%
+select row(2, null)::record, row(2, null)::record *>= row(2, null)::record, row(2, null)::record <> row(2, null)::record, row(2, null)::record < row(2, null)::record, row(2, null)::record <= row(2, null)::record;
+!could not identify an equality operator for type unknown
+%%
+select row('x,"y\'::text, row(1,null), null::int4)::record, row('x,"y\'::text, row(1,null), null::int4)::record < row('x,"y\'::text, null, 3000000000)::record, row('x,"y\'::text, row(1,null), null::int4)::record *<= row('x,"y\'::text, null, 3000000000)::record, row('x,"y\'::text, row(1,null), null::int4)::record *>= row('x,"y\'::text, null, 3000000000)::record, row('x,"y\'::text, row(1,null), null::int4)::record <= row('x,"y\'::text, null, 3000000000)::record;
+!cannot compare dissimilar column types record and unknown at record column 2
+%%
+select row('', 3000000000)::record, row('', 3000000000)::record *= row('', 3000000000)::record, row('', 3000000000)::record >= row('', 3000000000)::record, row('', 3000000000)::record *< row('', 3000000000)::record, row('', 3000000000)::record > row('', 3000000000)::record;
+!could not identify a comparison function for type unknown
+%%
+select row(true, 1.5, row(1,null))::record, row(true, 1.5, row(1,null))::record <> row(true, 1.5, row(1,null))::record, row(true, 1.5, row(1,null))::record *> row(true, 1.5, row(1,null))::record, row(true, 1.5, row(1,null))::record <= row(true, 1.5, row(1,null))::record, row(true, 1.5, row(1,null))::record *<> row(true, 1.5, row(1,null))::record;
+!could not identify an equality operator for type unknown
+%%
+select row(1.5)::record, row(1.5)::record <= row('a'::text)::record, row(1.5)::record = row('a'::text)::record, row(1.5)::record *< row('a'::text)::record, row(1.5)::record *<> row('a'::text)::record;
+!cannot compare dissimilar column types numeric and text at record column 1
+%%
+select row(array[1,2])::record, row(array[1,2])::record < row(array[1,2])::record, row(array[1,2])::record *>= row(array[1,2])::record, row(array[1,2])::record *<> row(array[1,2])::record, row(array[1,2])::record <> row(array[1,2])::record;
+>("{1,2}")|f|t|f|f
+%%
+select row(1, 1, ''::text)::record, row(1, 1, ''::text)::record >= row(1.5, 1, ''::text)::record, row(1, 1, ''::text)::record *>= row(1.5, 1, ''::text)::record, row(1, 1, ''::text)::record < row(1.5, 1, ''::text)::record, row(1, 1, ''::text)::record <> row(1.5, 1, ''::text)::record;
+!cannot compare dissimilar column types integer and numeric at record column 1
+%%
+select row(3000000000, 1, null::int4)::record, row(3000000000, 1, null::int4)::record <= row(3000000000, 3000000000, null::int4)::record, row(3000000000, 1, null::int4)::record *<> row(3000000000, 3000000000, null::int4)::record, row(3000000000, 1, null::int4)::record >= row(3000000000, 3000000000, null::int4)::record, row(3000000000, 1, null::int4)::record <> row(3000000000, 3000000000, null::int4)::record;
+!cannot compare dissimilar column types integer and bigint at record column 2
+%%
+select row('x,"y\'::text)::record, row('x,"y\'::text)::record < row('x,"y\'::text)::record, row('x,"y\'::text)::record *= row('x,"y\'::text)::record, row('x,"y\'::text)::record *<> row('x,"y\'::text)::record, row('x,"y\'::text)::record *<= row('x,"y\'::text)::record;
+>("x,""y\\")|f|t|f|t
+%%
+select row(2, 1.5, 'x,"y\'::text)::record, row(2, 1.5, 'x,"y\'::text)::record *>= row(2, 1.5, 'x,"y\'::text)::record, row(2, 1.5, 'x,"y\'::text)::record *= row(2, 1.5, 'x,"y\'::text)::record, row(2, 1.5, 'x,"y\'::text)::record *<> row(2, 1.5, 'x,"y\'::text)::record, row(2, 1.5, 'x,"y\'::text)::record < row(2, 1.5, 'x,"y\'::text)::record;
+>(2,1.5,"x,""y\\")|t|t|f|f
+%%
+select row(1, null::int4)::record, row(1, null::int4)::record <= row(1, null::int4)::record, row(1, null::int4)::record = row(1, null::int4)::record, row(1, null::int4)::record *>= row(1, null::int4)::record, row(1, null::int4)::record > row(1, null::int4)::record;
+>(1,)|t|t|t|f
+%%
+select row(null, true)::record, row(null, true)::record *<= row(null, true, 1)::record, row(null, true)::record *= row(null, true, 1)::record, row(null, true)::record *< row(null, true, 1)::record, row(null, true)::record < row(null, true, 1)::record;
+!cannot compare record types with different numbers of columns
+%%
+select row(1, null, 2)::record, row(1, null, 2)::record = row(2, null, 1)::record, row(1, null, 2)::record *>= row(2, null, 1)::record, row(1, null, 2)::record <= row(2, null, 1)::record, row(1, null, 2)::record *= row(2, null, 1)::record;
+>(1,,2)|f|f|t|f
+%%
+select row('x,"y\'::text)::record, row('x,"y\'::text)::record <= row('x,"y\'::text)::record, row('x,"y\'::text)::record *>= row('x,"y\'::text)::record, row('x,"y\'::text)::record <> row('x,"y\'::text)::record, row('x,"y\'::text)::record *= row('x,"y\'::text)::record;
+>("x,""y\\")|t|t|f|t
+%%
+select row('a'::text, null)::record, row('a'::text, null)::record *<= row('a'::text, null)::record, row('a'::text, null)::record = row('a'::text, null)::record, row('a'::text, null)::record > row('a'::text, null)::record, row('a'::text, null)::record *>= row('a'::text, null)::record;
+!could not identify an equality operator for type unknown
+%%
+select row(3000000000, 'b c'::text)::record, row(3000000000, 'b c'::text)::record >= row(3000000000, 'b c'::text, 1)::record, row(3000000000, 'b c'::text)::record *> row(3000000000, 'b c'::text, 1)::record, row(3000000000, 'b c'::text)::record *>= row(3000000000, 'b c'::text, 1)::record, row(3000000000, 'b c'::text)::record *<= row(3000000000, 'b c'::text, 1)::record;
+!cannot compare record types with different numbers of columns
+%%
+select row(1)::record, row(1)::record *> row(2)::record, row(1)::record <> row(2)::record, row(1)::record = row(2)::record, row(1)::record < row(2)::record;
+>(1)|f|t|f|t
+%%
+select row(1, true, 1)::record, row(1, true, 1)::record *<> row(1, true, 1)::record, row(1, true, 1)::record >= row(1, true, 1)::record, row(1, true, 1)::record *>= row(1, true, 1)::record, row(1, true, 1)::record *> row(1, true, 1)::record;
+>(1,t,1)|f|t|t|f
+%%
+select row(1, 'x,"y\'::text, 'b c'::text)::record, row(1, 'x,"y\'::text, 'b c'::text)::record <> row(2, 'x,"y\'::text, 'b c'::text)::record, row(1, 'x,"y\'::text, 'b c'::text)::record *< row(2, 'x,"y\'::text, 'b c'::text)::record, row(1, 'x,"y\'::text, 'b c'::text)::record *= row(2, 'x,"y\'::text, 'b c'::text)::record, row(1, 'x,"y\'::text, 'b c'::text)::record *> row(2, 'x,"y\'::text, 'b c'::text)::record;
+>(1,"x,""y\\","b c")|t|t|f|f
+%%
+select row(1.5, row(1,null))::record, row(1.5, row(1,null))::record *< row('x,"y\'::text, row(1,null))::record, row(1.5, row(1,null))::record >= row('x,"y\'::text, row(1,null))::record, row(1.5, row(1,null))::record < row('x,"y\'::text, row(1,null))::record, row(1.5, row(1,null))::record *> row('x,"y\'::text, row(1,null))::record;
+!cannot compare dissimilar column types numeric and text at record column 1
+%%
+select row(true, 'a'::text)::record, row(true, 'a'::text)::record *< row(true, 'b'::text)::record, row(true, 'a'::text)::record *<= row(true, 'b'::text)::record, row(true, 'a'::text)::record *= row(true, 'b'::text)::record, row(true, 'a'::text)::record *<> row(true, 'b'::text)::record;
+>(t,a)|t|t|f|t
+%%
+select row(null)::record, row(null)::record *<> row(null)::record, row(null)::record <> row(null)::record, row(null)::record *> row(null)::record, row(null)::record >= row(null)::record;
+!could not identify an equality operator for type unknown
+%%
+select row(array[1,2])::record, row(array[1,2])::record = row(row(1,null))::record, row(array[1,2])::record *<> row(row(1,null))::record, row(array[1,2])::record *> row(row(1,null))::record, row(array[1,2])::record >= row(row(1,null))::record;
+!cannot compare dissimilar column types integer[] and record at record column 1
+%%
+select row(1, 2)::record, row(1, 2)::record <> row(1, 1)::record, row(1, 2)::record *<> row(1, 1)::record, row(1, 2)::record *>= row(1, 1)::record, row(1, 2)::record <= row(1, 1)::record;
+>(1,2)|t|t|t|f
+%%
+select row(null::int4)::record, row(null::int4)::record *> row(null::int4)::record, row(null::int4)::record < row(null::int4)::record, row(null::int4)::record *<= row(null::int4)::record, row(null::int4)::record = row(null::int4)::record;
+>()|f|f|t|t
+%%
+select row('a'::text)::record, row('a'::text)::record *< row('a'::text)::record, row('a'::text)::record *>= row('a'::text)::record, row('a'::text)::record *= row('a'::text)::record, row('a'::text)::record *> row('a'::text)::record;
+>(a)|f|t|t|f
+%%
+select row(''::text, 3000000000, 1.5)::record, row(''::text, 3000000000, 1.5)::record <> row(true, 1, 1.5)::record, row(''::text, 3000000000, 1.5)::record <= row(true, 1, 1.5)::record, row(''::text, 3000000000, 1.5)::record > row(true, 1, 1.5)::record, row(''::text, 3000000000, 1.5)::record *>= row(true, 1, 1.5)::record;
+!cannot compare dissimilar column types text and boolean at record column 1
+%%
+select row(true)::record, row(true)::record *> row(true)::record, row(true)::record *<= row(true)::record, row(true)::record <> row(true)::record, row(true)::record *<> row(true)::record;
+>(t)|f|t|f|f
+%%
+select row(null::int4, ''::text, 'x,"y\'::text)::record, row(null::int4, ''::text, 'x,"y\'::text)::record *< row(true, ''::text, 'x,"y\'::text)::record, row(null::int4, ''::text, 'x,"y\'::text)::record = row(true, ''::text, 'x,"y\'::text)::record, row(null::int4, ''::text, 'x,"y\'::text)::record *<> row(true, ''::text, 'x,"y\'::text)::record, row(null::int4, ''::text, 'x,"y\'::text)::record > row(true, ''::text, 'x,"y\'::text)::record;
+!cannot compare dissimilar column types integer and boolean at record column 1
+%%
+select row(row(1,null), 2, ''::text)::record, row(row(1,null), 2, ''::text)::record *>= row(row(1,null), 2, ''::text)::record, row(row(1,null), 2, ''::text)::record >= row(row(1,null), 2, ''::text)::record, row(row(1,null), 2, ''::text)::record *= row(row(1,null), 2, ''::text)::record, row(row(1,null), 2, ''::text)::record <> row(row(1,null), 2, ''::text)::record;
+!could not identify a comparison function for type unknown
+%%
+select row(1.5, 'a'::text, 'a'::text)::record, row(1.5, 'a'::text, 'a'::text)::record <= row(1.5, ''::text, 'a'::text)::record, row(1.5, 'a'::text, 'a'::text)::record >= row(1.5, ''::text, 'a'::text)::record, row(1.5, 'a'::text, 'a'::text)::record < row(1.5, ''::text, 'a'::text)::record, row(1.5, 'a'::text, 'a'::text)::record *>= row(1.5, ''::text, 'a'::text)::record;
+>(1.5,a,a)|f|t|f|t
+%%
+select row('a'::text, null::int4, array[1,2])::record, row('a'::text, null::int4, array[1,2])::record *= row('a'::text, null::int4, array[1,2])::record, row('a'::text, null::int4, array[1,2])::record *<> row('a'::text, null::int4, array[1,2])::record, row('a'::text, null::int4, array[1,2])::record *<= row('a'::text, null::int4, array[1,2])::record, row('a'::text, null::int4, array[1,2])::record = row('a'::text, null::int4, array[1,2])::record;
+>(a,,"{1,2}")|t|f|t|t
+%%
+select row(1, null)::record, row(1, null)::record *> row(1, null)::record, row(1, null)::record *<> row(1, null)::record, row(1, null)::record = row(1, null)::record, row(1, null)::record <= row(1, null)::record;
+!could not identify an equality operator for type unknown
+%%
+select row('a'::text, 'b c'::text, true)::record, row('a'::text, 'b c'::text, true)::record *<> row('a'::text, 'b c'::text, true)::record, row('a'::text, 'b c'::text, true)::record > row('a'::text, 'b c'::text, true)::record, row('a'::text, 'b c'::text, true)::record *= row('a'::text, 'b c'::text, true)::record, row('a'::text, 'b c'::text, true)::record *>= row('a'::text, 'b c'::text, true)::record;
+>(a,"b c",t)|f|f|t|t
+%%
+select row('a'::text)::record, row('a'::text)::record *>= row('a'::text)::record, row('a'::text)::record > row('a'::text)::record, row('a'::text)::record *= row('a'::text)::record, row('a'::text)::record >= row('a'::text)::record;
+>(a)|t|f|t|t
+%%
+select row('x,"y\'::text)::record, row('x,"y\'::text)::record *< row('x,"y\'::text)::record, row('x,"y\'::text)::record *>= row('x,"y\'::text)::record, row('x,"y\'::text)::record <= row('x,"y\'::text)::record, row('x,"y\'::text)::record >= row('x,"y\'::text)::record;
+>("x,""y\\")|f|t|t|t
+%%
+select row('b c'::text, 1)::record, row('b c'::text, 1)::record *< row('b c'::text, 2)::record, row('b c'::text, 1)::record = row('b c'::text, 2)::record, row('b c'::text, 1)::record *> row('b c'::text, 2)::record, row('b c'::text, 1)::record < row('b c'::text, 2)::record;
+>("b c",1)|t|f|f|t
+%%
+select row(1.5, null, 1.5)::record, row(1.5, null, 1.5)::record >= row(1.5, 1, 1.5)::record, row(1.5, null, 1.5)::record *< row(1.5, 1, 1.5)::record, row(1.5, null, 1.5)::record = row(1.5, 1, 1.5)::record, row(1.5, null, 1.5)::record *<> row(1.5, 1, 1.5)::record;
+!cannot compare dissimilar column types unknown and integer at record column 2
+%%
+select row('a'::text)::record, row('a'::text)::record >= row('a'::text)::record, row('a'::text)::record = row('a'::text)::record, row('a'::text)::record *<= row('a'::text)::record, row('a'::text)::record *< row('a'::text)::record;
+>(a)|t|t|t|f
+%%
+select row(true)::record, row(true)::record *<> row(true)::record, row(true)::record *= row(true)::record, row(true)::record > row(true)::record, row(true)::record >= row(true)::record;
+>(t)|f|t|f|t
+%%
+select row(1)::record, row(1)::record *> row(1)::record, row(1)::record < row(1)::record, row(1)::record *<= row(1)::record, row(1)::record <= row(1)::record;
+>(1)|f|f|t|t
+%%
+select row(null::int4)::record, row(null::int4)::record >= row(null::int4)::record, row(null::int4)::record *< row(null::int4)::record, row(null::int4)::record < row(null::int4)::record, row(null::int4)::record > row(null::int4)::record;
+>()|t|f|f|f
+%%
+select row(null)::record, row(null)::record = row(null)::record, row(null)::record *<> row(null)::record, row(null)::record *> row(null)::record, row(null)::record *< row(null)::record;
+!could not identify an equality operator for type unknown
+%%
+select row(3000000000, array[1,2], 1.5)::record, row(3000000000, array[1,2], 1.5)::record *> row(3000000000, array[1,2], 1.5)::record, row(3000000000, array[1,2], 1.5)::record < row(3000000000, array[1,2], 1.5)::record, row(3000000000, array[1,2], 1.5)::record *< row(3000000000, array[1,2], 1.5)::record, row(3000000000, array[1,2], 1.5)::record <> row(3000000000, array[1,2], 1.5)::record;
+>(3000000000,"{1,2}",1.5)|f|f|f|f
+%%
+select row(3000000000, ''::text)::record, row(3000000000, ''::text)::record > row(3000000000, ''::text)::record, row(3000000000, ''::text)::record *< row(3000000000, ''::text)::record, row(3000000000, ''::text)::record < row(3000000000, ''::text)::record, row(3000000000, ''::text)::record >= row(3000000000, ''::text)::record;
+>(3000000000,"")|f|f|f|t
+%%
+select row(1.5)::record, row(1.5)::record <= row(1.5)::record, row(1.5)::record *<> row(1.5)::record, row(1.5)::record *<= row(1.5)::record, row(1.5)::record > row(1.5)::record;
+>(1.5)|t|f|t|f
+%%
+select row(''::text)::record, row(''::text)::record *<> row(''::text)::record, row(''::text)::record < row(''::text)::record, row(''::text)::record > row(''::text)::record, row(''::text)::record *<= row(''::text)::record;
+>("")|f|f|f|t
+%%
+select row('x,"y\')::record, row('x,"y\')::record *> row('')::record, row('x,"y\')::record *<> row('')::record, row('x,"y\')::record <= row('')::record, row('x,"y\')::record > row('')::record;
+!unexpected attlen: -2
+%%
+select row(null, row(1,null))::record, row(null, row(1,null))::record = row(null, ''::text)::record, row(null, row(1,null))::record >= row(null, ''::text)::record, row(null, row(1,null))::record *> row(null, ''::text)::record, row(null, row(1,null))::record *= row(null, ''::text)::record;
+!could not identify an equality operator for type unknown
+%%
+select row('b c'::text, 1, null)::record, row('b c'::text, 1, null)::record *>= row('b c'::text, 1, true)::record, row('b c'::text, 1, null)::record <> row('b c'::text, 1, true)::record, row('b c'::text, 1, null)::record *< row('b c'::text, 1, true)::record, row('b c'::text, 1, null)::record *> row('b c'::text, 1, true)::record;
+!cannot compare dissimilar column types unknown and boolean at record column 3
+%%
+select row(row(1,null), 2, row(1,null))::record, row(row(1,null), 2, row(1,null))::record *<> row(row(1,null), null::int4, row(1,null))::record, row(row(1,null), 2, row(1,null))::record > row(row(1,null), null::int4, row(1,null))::record, row(row(1,null), 2, row(1,null))::record *> row(row(1,null), null::int4, row(1,null))::record, row(row(1,null), 2, row(1,null))::record *< row(row(1,null), null::int4, row(1,null))::record;
+!could not identify a comparison function for type unknown
+%%
+select row(1, null, 'a'::text)::record, row(1, null, 'a'::text)::record *>= row(1, null, 'a'::text)::record, row(1, null, 'a'::text)::record *<> row(1, null, 'a'::text)::record, row(1, null, 'a'::text)::record *= row(1, null, 'a'::text)::record, row(1, null, 'a'::text)::record = row(1, null, 'a'::text)::record;
+!could not identify an equality operator for type unknown
+%%
+select row('x,"y\')::record, row('x,"y\')::record < row('x,"y\')::record, row('x,"y\')::record > row('x,"y\')::record, row('x,"y\')::record <= row('x,"y\')::record, row('x,"y\')::record *>= row('x,"y\')::record;
+!could not identify a comparison function for type unknown
+%%
+select row(1)::record, row(1)::record <= row(1)::record, row(1)::record *= row(1)::record, row(1)::record <> row(1)::record, row(1)::record *> row(1)::record;
+>(1)|t|t|f|f
+%%
+select row(null, 1)::record, row(null, 1)::record < row(null, 1)::record, row(null, 1)::record *= row(null, 1)::record, row(null, 1)::record >= row(null, 1)::record, row(null, 1)::record <> row(null, 1)::record;
+!could not identify a comparison function for type unknown
+%%
+select row(1)::record, row(1)::record >= row(2)::record, row(1)::record *< row(2)::record, row(1)::record *<> row(2)::record, row(1)::record <> row(2)::record;
+>(1)|f|t|t|t
+%%
+select row(''::text, true, 1)::record, row(''::text, true, 1)::record *<> row(''::text, true, 1)::record, row(''::text, true, 1)::record < row(''::text, true, 1)::record, row(''::text, true, 1)::record *< row(''::text, true, 1)::record, row(''::text, true, 1)::record *>= row(''::text, true, 1)::record;
+>("",t,1)|f|f|f|t
+%%
+select row('a', 3000000000)::record, row('a', 3000000000)::record < row('a', null::int4)::record, row('a', 3000000000)::record >= row('a', null::int4)::record, row('a', 3000000000)::record > row('a', null::int4)::record, row('a', 3000000000)::record <= row('a', null::int4)::record;
+!could not identify a comparison function for type unknown
+%%
+select row(1)::record, row(1)::record < row(2)::record, row(1)::record <> row(2)::record, row(1)::record *<= row(2)::record, row(1)::record = row(2)::record;
+>(1)|t|t|t|f
+%%
+select row(2)::record, row(2)::record > row(1)::record, row(2)::record <> row(1)::record, row(2)::record *<> row(1)::record, row(2)::record *< row(1)::record;
+>(2)|t|t|t|f
+%%
+select row(true, ''::text, null)::record, row(true, ''::text, null)::record *> row(true, ''::text, null)::record, row(true, ''::text, null)::record >= row(true, ''::text, null)::record, row(true, ''::text, null)::record *<= row(true, ''::text, null)::record, row(true, ''::text, null)::record *>= row(true, ''::text, null)::record;
+!could not identify a comparison function for type unknown
+%%
+select row(array[1,2], 3000000000, null::int4)::record, row(array[1,2], 3000000000, null::int4)::record *< row(array[1,2], 3000000000, 'b c'::text)::record, row(array[1,2], 3000000000, null::int4)::record <= row(array[1,2], 3000000000, 'b c'::text)::record, row(array[1,2], 3000000000, null::int4)::record >= row(array[1,2], 3000000000, 'b c'::text)::record, row(array[1,2], 3000000000, null::int4)::record *> row(array[1,2], 3000000000, 'b c'::text)::record;
+!cannot compare dissimilar column types integer and text at record column 3
+%%
+select row('x,"y\', 'b c')::record, row('x,"y\', 'b c')::record < row('x,"y\', 'b c')::record, row('x,"y\', 'b c')::record *<= row('x,"y\', 'b c')::record, row('x,"y\', 'b c')::record *< row('x,"y\', 'b c')::record, row('x,"y\', 'b c')::record *> row('x,"y\', 'b c')::record;
+!could not identify a comparison function for type unknown
+%%
+select row(array[1,2], 1)::record, row(array[1,2], 1)::record > row(array[1,2], 1)::record, row(array[1,2], 1)::record = row(array[1,2], 1)::record, row(array[1,2], 1)::record <= row(array[1,2], 1)::record, row(array[1,2], 1)::record *= row(array[1,2], 1)::record;
+>("{1,2}",1)|f|t|t|t
+%%
+select row('a'::text, 2)::record, row('a'::text, 2)::record <> row('a'::text, 2)::record, row('a'::text, 2)::record *= row('a'::text, 2)::record, row('a'::text, 2)::record *> row('a'::text, 2)::record, row('a'::text, 2)::record *< row('a'::text, 2)::record;
+>(a,2)|f|t|f|f
+%%
+select row(1, 'b c'::text)::record, row(1, 'b c'::text)::record *> row(1, 'b c'::text)::record, row(1, 'b c'::text)::record *>= row(1, 'b c'::text)::record, row(1, 'b c'::text)::record <> row(1, 'b c'::text)::record, row(1, 'b c'::text)::record *<> row(1, 'b c'::text)::record;
+>(1,"b c")|f|t|f|f
+%%
+select row(''::text)::record, row(''::text)::record *<= row(''::text)::record, row(''::text)::record = row(''::text)::record, row(''::text)::record < row(''::text)::record, row(''::text)::record <> row(''::text)::record;
+>("")|t|t|f|f
+%%
+select row();
+>()
+%%
+select '(1,2)'::text::record;
+!input of anonymous composite types is not implemented
+%%
+select row(1,2)::record = row(1,'a'::text::text)::record;
+!cannot compare dissimilar column types integer and text at record column 2

@@ -89,6 +89,14 @@ fn node_config(
             addrs: vec![SocketAddr::from((LOOPBACK, sql_port(o.port, DEFAULT_SQL_PORT, k)))],
             tls: None,
         }),
+        rel: Some(crate::rel::RelPortConfig {
+            addrs: vec![SocketAddr::from((
+                LOOPBACK,
+                sql_port(o.port, crate::rel::DEFAULT_PORT, k),
+            ))],
+            tls: None,
+            access: crate::rel::Access { insecure: true, ..crate::rel::Access::default() },
+        }),
         flight: Some(crate::sql::flight::FlightPortConfig {
             addrs: vec![SocketAddr::from((LOOPBACK, sql_port(o.port, DEFAULT_FLIGHT_PORT, k)))],
             tls: None,
@@ -295,12 +303,15 @@ mod tests {
         let cfg = node_config(&o, None, Vec::new(), 2, at);
         let sql = cfg.sql.expect("the port of the BI tools");
         assert_eq!(sql.addrs, vec![SocketAddr::from((LOOPBACK, 27_302))]);
+        let rel = cfg.rel.expect("the port of the SQL sessions");
+        assert_eq!(rel.addrs, vec![SocketAddr::from((LOOPBACK, 5_434))]);
         assert!(sql.tls.is_none(), "a dev cluster runs without TLS");
         let flight = cfg.flight.expect("the port of Flight SQL");
         assert_eq!(flight.addrs, vec![SocketAddr::from((LOOPBACK, 27_312))]);
         let chosen = DevOpts { port: 0, ..o };
         let cfg = node_config(&chosen, None, Vec::new(), 2, SocketAddr::from((LOOPBACK, 0)));
         assert_eq!(cfg.sql.expect("open").addrs[0].port(), 0);
+        assert_eq!(cfg.rel.expect("open").addrs[0].port(), 0);
         assert_eq!(cfg.flight.expect("open").addrs[0].port(), 0);
     }
 }

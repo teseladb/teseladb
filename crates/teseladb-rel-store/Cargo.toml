@@ -1,0 +1,30 @@
+[package]
+name = "teseladb-rel-store"
+version = "0.1.0"
+description = "The rows of the tables and their indexes on the ranges (032)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-keys = { path = "../teseladb-keys" }
+teseladb-collation = { path = "../teseladb-collation" }
+teseladb-lsm = { path = "../teseladb-lsm" }
+teseladb-lz4.workspace = true
+teseladb-range = { path = "../teseladb-range" }
+teseladb-names.workspace = true
+teseladb-rel-catalog.workspace = true
+teseladb-rel-core.workspace = true
+teseladb-rel-ddl.workspace = true
+teseladb-rel-nodes.workspace = true
+teseladb-rel-data.workspace = true
+teseladb-rel-types.workspace = true
+
+[dev-dependencies]
+teseladb-types = { path = "../teseladb-types" }
+teseladb-rel-testkit.workspace = true
+teseladb-rel-parse.workspace = true

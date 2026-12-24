@@ -441,6 +441,14 @@ teseladb-tz = { workspace = true }
 teseladb-columns = { path = "../teseladb-columns" }
 teseladb-objstore = { path = "../teseladb-objstore" }
 teseladb-parquet = { path = "../teseladb-parquet" }
+# The relational SQL (027): the session of a client and the services it runs over.
+teseladb-rel-catalog = { workspace = true }
+teseladb-rel-core = { workspace = true }
+teseladb-rel-nodes = { workspace = true }
+teseladb-rel-search = { workspace = true }
+teseladb-rel-session = { workspace = true }
+teseladb-rel-store = { workspace = true }
+teseladb-rel-txn = { workspace = true }
 teseladb-sql = { path = "../teseladb-sql" }
 teseladb-sqlexec = { path = "../teseladb-sqlexec" }
 teseladb-sqlwire = { path = "../teseladb-sqlwire" }
@@ -449,5 +457,6 @@ teseladb-sqlplan = { path = "../teseladb-sqlplan" }
 teseladb-search = { path = "../teseladb-search" }
 
 [dev-dependencies]
+teseladb-rel-testkit = { workspace = true }
 teseladb-session = { path = "../teseladb-session" }
 teseladb-sqltest = { path = "../teseladb-sqltest" }

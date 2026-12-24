@@ -1,0 +1,94 @@
+> create table t (a int, b varchar(5), c text collate "C");
+> create view v as select a, b, c from t;
+> \rel v
+rel v|p||3|0|r
+col a|integer||l|0|p|||||0|
+col b|character varying(5)|default|l|0|x|||||0|
+col c|text|C|l|0|x|||||0|
+dep view v -> schema lane n
+> create view v as select a from t;
+ERROR:  relation "v" already exists
+> create or replace view v as select a from t;
+ERROR:  cannot drop columns from view
+> create or replace view v as select a, b as x, c from t;
+ERROR:  cannot change name of view column "b" to "x"
+HINT:  Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead.
+> create or replace view v as select a, c as b, c from t;
+ERROR:  cannot change data type of view column "b" from character varying(5) to text
+> create or replace view v as select a, b, b as c from t;
+ERROR:  cannot change data type of view column "c" from text to character varying(5)
+> create or replace view v as select a, b, c collate "POSIX" as c from t;
+ERROR:  cannot change collation of view column "c" from "C" to "POSIX"
+> create or replace view v with (security_barrier) as select a, b, c, a + 1 as d, c as e from t;
+> \rel v
+rel v|p||security_barrier=true|5|0|r
+col a|integer||l|0|p|||||0|
+col b|character varying(5)|default|l|0|x|||||0|
+col c|text|C|l|0|x|||||0|
+col d|integer||l|0|p|||||0|
+col e|text|C|l|0|x|||||0|
+dep view v -> schema lane n
+> create or replace view t as select a from t;
+ERROR:  "t" is not a view
+> create view w (x, y) as select a, b, c from t;
+> \rel w
+rel v|p||3|0|r
+col x|integer||l|0|p|||||0|
+col y|character varying(5)|default|l|0|x|||||0|
+col c|text|C|l|0|x|||||0|
+dep view w -> schema lane n
+> create view e (x, y, z) as select a, b from t;
+ERROR:  CREATE VIEW specifies more column names than columns
+> create view e as select a, a from t;
+ERROR:  column "a" specified more than once
+> create unlogged view e as select a from t;
+ERROR:  views cannot be unlogged because they do not have storage
+> create view e with (nope) as select a from t;
+ERROR:  unrecognized parameter "nope"
+> create view e with (check_option = nope) as select a from t;
+ERROR:  invalid value for enum option "check_option": nope
+DETAIL:  Valid values are "local" and "cascaded".
+> create view e with (check_option = local) as select a from t;
+> create view f as select a from t with cascaded check option;
+> \rel e
+rel v|p||check_option=local|1|0|r
+col a|integer||l|0|p|||||0|
+dep view e -> schema lane n
+> \rel f
+rel v|p||check_option=cascaded|1|0|r
+col a|integer||l|0|p|||||0|
+dep view f -> schema lane n
+> create temp table tt (a int);
+> create view vt as select a from tt;
+NOTICE:  view "vt" will be a temporary view
+DETAIL:  It depends on temporary table tt.
+> \rel vt
+rel v|t||1|0|r
+col a|integer||l|0|p|||||0|
+dep view vt -> schema pg_temp_N n
+> create temp view vt2 as select a from t;
+> create or replace temp view vt2 as select a, b from t;
+> create view lane.x as select a from tt;
+NOTICE:  view "x" will be a temporary view
+DETAIL:  It depends on temporary table tt.
+ERROR:  cannot create temporary relation in non-temporary schema
+> drop table t;
+ERROR:  cannot drop table t because other objects depend on it
+DETAIL:  view v depends on table t
+view w depends on table t
+view e depends on table t
+view f depends on table t
+view vt2 depends on table t
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> drop table v;
+ERROR:  "v" is not a table
+HINT:  Use DROP VIEW to remove a view.
+> drop view v;
+> drop view v;
+ERROR:  view "v" does not exist
+> drop table t cascade;
+NOTICE:  drop cascades to 4 other objects
+DETAIL:  drop cascades to view w
+drop cascades to view e
+drop cascades to view f
+drop cascades to view vt2

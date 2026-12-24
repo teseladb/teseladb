@@ -1,0 +1,267 @@
+SET client_encoding TO UTF8;
+%=
+%%
+CREATE COLLATION regress_builtin_c (
+  provider = builtin, locale = 'C');
+%=
+%%
+SELECT LOWER(U&'\00C1' COLLATE regress_builtin_c) = U&'\00C1';
+%=
+t
+%%
+SELECT UPPER(U&'\00E1' COLLATE regress_builtin_c) = U&'\00E1';
+%=
+t
+%%
+SELECT U&'\00C1\00E1' !~ '[[:alpha:]]' COLLATE regress_builtin_c;
+%=
+t
+%%
+DROP COLLATION regress_builtin_c;
+%=
+%%
+SELECT 'café' ILIKE 'caf_' COLLATE "C";
+%=
+t
+%%
+CREATE COLLATION regress_pg_c_utf8 (
+  provider = builtin, locale = 'C_UTF8');
+%=
+!42809 invalid locale name "C_UTF8" for builtin provider
+%%
+CREATE COLLATION regress_pg_c_utf8 (
+  provider = builtin, locale = 'C.UTF8');
+%=
+%%
+DROP COLLATION regress_pg_c_utf8;
+%=
+%%
+CREATE COLLATION regress_pg_c_utf8 (
+  provider = builtin, locale = 'C.UTF-8');
+%=
+%%
+CREATE TABLE test_pg_c_utf8 (
+  t TEXT COLLATE PG_C_UTF8
+);
+%=
+%%
+INSERT INTO test_pg_c_utf8 VALUES
+  ('abc DEF 123abc'),
+  ('ábc sßs ßss DÉF'),
+  ('ǄxxǄ ǆxxǅ ǅxxǆ'),
+  (U&'Λλ 1a \FF11a'),
+  ('ȺȺȺ'),
+  ('ⱥⱥⱥ'),
+  ('ⱥȺ');
+%=
+%%
+SELECT
+    t, lower(t), initcap(t), upper(t),
+    length(convert_to(t, 'UTF8')) AS t_bytes,
+    length(convert_to(lower(t), 'UTF8')) AS lower_t_bytes,
+    length(convert_to(initcap(t), 'UTF8')) AS initcap_t_bytes,
+    length(convert_to(upper(t), 'UTF8')) AS upper_t_bytes
+  FROM test_pg_c_utf8;
+%=
+abc DEF 123abc|abc def 123abc|Abc Def 123abc|ABC DEF 123ABC|14|14|14|14
+ábc sßs ßss DÉF|ábc sßs ßss déf|Ábc Sßs ßss Déf|ÁBC SßS ßSS DÉF|19|19|19|19
+ǄxxǄ ǆxxǅ ǅxxǆ|ǆxxǆ ǆxxǆ ǆxxǆ|Ǆxxǆ Ǆxxǆ Ǆxxǆ|ǄXXǄ ǄXXǄ ǄXXǄ|20|20|20|20
+Λλ 1a １a|λλ 1a １a|Λλ 1a １A|ΛΛ 1A １A|12|12|12|12
+ȺȺȺ|ⱥⱥⱥ|Ⱥⱥⱥ|ȺȺȺ|6|9|8|6
+ⱥⱥⱥ|ⱥⱥⱥ|Ⱥⱥⱥ|ȺȺȺ|9|9|8|6
+ⱥȺ|ⱥⱥ|Ⱥⱥ|ȺȺ|5|6|5|4
+%%
+DROP TABLE test_pg_c_utf8;
+%=
+%%
+SELECT lower('ΑΣ' COLLATE PG_C_UTF8);
+%=
+ασ
+%%
+SELECT lower('ΑͺΣͺ' COLLATE PG_C_UTF8);
+%=
+αͺσͺ
+%%
+SELECT lower('Α΄Σ΄' COLLATE PG_C_UTF8);
+%=
+α΄σ΄
+%%
+SELECT 'xyz' ~ '[[:alnum:]]' COLLATE PG_C_UTF8;
+%=
+t
+%%
+SELECT 'xyz' !~ '[[:upper:]]' COLLATE PG_C_UTF8;
+%=
+t
+%%
+SELECT '@' !~ '[[:alnum:]]' COLLATE PG_C_UTF8;
+%=
+t
+%%
+SELECT '=' ~ '[[:punct:]]' COLLATE PG_C_UTF8;
+%=
+t
+%%
+SELECT 'a8a' ~ '[[:digit:]]' COLLATE PG_C_UTF8;
+%=
+t
+%%
+SELECT '൧' !~ '\d' COLLATE PG_C_UTF8;
+%=
+t
+%%
+SELECT 'xYz' ~* 'XyZ' COLLATE PG_C_UTF8;
+%=
+t
+%%
+SELECT 'xAb' ~* '[W-Y]' COLLATE PG_C_UTF8;
+%=
+t
+%%
+SELECT 'xAb' !~* '[c-d]' COLLATE PG_C_UTF8;
+%=
+t
+%%
+SELECT 'Δ' ~* '[γ-λ]' COLLATE PG_C_UTF8;
+%=
+t
+%%
+SELECT 'δ' ~* '[Γ-Λ]' COLLATE PG_C_UTF8;
+%=
+t
+%%
+select casefold('AbCd 123 #$% ıiIİ ẞ ß Ǆǅǆ Σσς' collate PG_C_UTF8);
+%=
+abcd 123 #$% ıiiİ ß ß ǆǆǆ σσσ
+%%
+CREATE COLLATION regress_pg_unicode_fast (
+  provider = builtin, locale = 'unicode');
+%=
+!42809 invalid locale name "unicode" for builtin provider
+%%
+CREATE COLLATION regress_pg_unicode_fast (
+  provider = builtin, locale = 'PG_UNICODE_FAST');
+%=
+%%
+CREATE TABLE test_pg_unicode_fast (
+  t TEXT COLLATE PG_UNICODE_FAST
+);
+%=
+%%
+INSERT INTO test_pg_unicode_fast VALUES
+  ('abc DEF 123abc'),
+  ('ábc sßs ßss DÉF'),
+  ('ǄxxǄ ǆxxǅ ǅxxǆ'),
+  (U&'Λλ 1a \FF11a'),
+  ('ȺȺȺ'),
+  ('ⱥⱥⱥ'),
+  ('ⱥȺ');
+%=
+%%
+SELECT
+    t, lower(t), initcap(t), upper(t),
+    length(convert_to(t, 'UTF8')) AS t_bytes,
+    length(convert_to(lower(t), 'UTF8')) AS lower_t_bytes,
+    length(convert_to(initcap(t), 'UTF8')) AS initcap_t_bytes,
+    length(convert_to(upper(t), 'UTF8')) AS upper_t_bytes
+  FROM test_pg_unicode_fast;
+%=
+abc DEF 123abc|abc def 123abc|Abc Def 123abc|ABC DEF 123ABC|14|14|14|14
+ábc sßs ßss DÉF|ábc sßs ßss déf|Ábc Sßs Ssss Déf|ÁBC SSSS SSSS DÉF|19|19|19|19
+ǄxxǄ ǆxxǅ ǅxxǆ|ǆxxǆ ǆxxǆ ǆxxǆ|ǅxxǆ ǅxxǆ ǅxxǆ|ǄXXǄ ǄXXǄ ǄXXǄ|20|20|20|20
+Λλ 1a １a|λλ 1a １a|Λλ 1a １a|ΛΛ 1A １A|12|12|12|12
+ȺȺȺ|ⱥⱥⱥ|Ⱥⱥⱥ|ȺȺȺ|6|9|8|6
+ⱥⱥⱥ|ⱥⱥⱥ|Ⱥⱥⱥ|ȺȺȺ|9|9|8|6
+ⱥȺ|ⱥⱥ|Ⱥⱥ|ȺȺ|5|6|5|4
+%%
+DROP TABLE test_pg_unicode_fast;
+%=
+%%
+SELECT lower('ΑΣ' COLLATE PG_UNICODE_FAST);
+%=
+ας
+%%
+SELECT lower('ΑΣ0' COLLATE PG_UNICODE_FAST);
+%=
+ας0
+%%
+SELECT lower('ἈΣ̓' COLLATE PG_UNICODE_FAST);
+%=
+ἀς̓
+%%
+SELECT lower('ᾼΣͅ' COLLATE PG_UNICODE_FAST);
+%=
+ᾳςͅ
+%%
+SELECT lower('Σ' COLLATE PG_UNICODE_FAST);
+%=
+σ
+%%
+SELECT lower('0Σ' COLLATE PG_UNICODE_FAST);
+%=
+0σ
+%%
+SELECT lower('ΑΣΑ' COLLATE PG_UNICODE_FAST);
+%=
+ασα
+%%
+SELECT lower('ἈΣ̓Α' COLLATE PG_UNICODE_FAST);
+%=
+ἀσ̓α
+%%
+SELECT lower('ᾼΣͅΑ' COLLATE PG_UNICODE_FAST);
+%=
+ᾳσͅα
+%%
+SELECT lower(U&'\0300\03A3' COLLATE PG_UNICODE_FAST);
+%=
+̀σ
+%%
+SELECT 'xyz' ~ '[[:alnum:]]' COLLATE PG_UNICODE_FAST;
+%=
+t
+%%
+SELECT 'xyz' !~ '[[:upper:]]' COLLATE PG_UNICODE_FAST;
+%=
+t
+%%
+SELECT '@' !~ '[[:alnum:]]' COLLATE PG_UNICODE_FAST;
+%=
+t
+%%
+SELECT '=' !~ '[[:punct:]]' COLLATE PG_UNICODE_FAST;
+%=
+t
+%%
+SELECT 'a8a' ~ '[[:digit:]]' COLLATE PG_UNICODE_FAST;
+%=
+t
+%%
+SELECT '൧' ~ '\d' COLLATE PG_UNICODE_FAST;
+%=
+t
+%%
+SELECT 'xYz' ~* 'XyZ' COLLATE PG_UNICODE_FAST;
+%=
+t
+%%
+SELECT 'xAb' ~* '[W-Y]' COLLATE PG_UNICODE_FAST;
+%=
+t
+%%
+SELECT 'xAb' !~* '[c-d]' COLLATE PG_UNICODE_FAST;
+%=
+t
+%%
+SELECT 'Δ' ~* '[γ-λ]' COLLATE PG_UNICODE_FAST;
+%=
+t
+%%
+SELECT 'δ' ~* '[Γ-Λ]' COLLATE PG_UNICODE_FAST;
+%=
+t
+%%
+select casefold('AbCd 123 #$% ıiIİ ẞ ß Ǆǅǆ Σσς' collate PG_UNICODE_FAST);
+%=
+abcd 123 #$% ıiii̇ ss ss ǆǆǆ σσσ
+%%

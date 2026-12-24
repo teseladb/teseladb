@@ -1,0 +1,267 @@
+// Operator classes, DROP, COMMENT and FETCH.
+
+%type <Str> opt_provider
+opt_provider
+    : FOR NonReservedWord_or_Sconst { $2 }
+    | %empty { None }
+    ;
+
+%type <Str> security_label
+security_label
+    : Sconst { $1 }
+    | NULL_P { None }
+    ;
+
+%type <Node> FetchStmt
+FetchStmt
+    : FETCH fetch_args
+        {
+            let mut n = cast::<FetchStmt>($2)?;
+            n.ismove = false;
+            Some(n.into())
+        }
+    | MOVE fetch_args
+        {
+            let mut n = cast::<FetchStmt>($2)?;
+            n.ismove = true;
+            Some(n.into())
+        }
+    ;
+
+%type <Node> fetch_args
+fetch_args
+    : cursor_name
+        {
+            Some(
+                FetchStmt {
+                    portalname: $1,
+                    direction: FetchDirection::FetchForward,
+                    how_many: 1,
+                    location: -1,
+                    direction_keyword: FetchDirectionKeywords::FetchKeywordNone,
+                    ..FetchStmt::default()
+                }
+                .into(),
+            )
+        }
+    | from_in cursor_name
+        {
+            Some(
+                FetchStmt {
+                    portalname: $2,
+                    direction: FetchDirection::FetchForward,
+                    how_many: 1,
+                    location: -1,
+                    direction_keyword: FetchDirectionKeywords::FetchKeywordNone,
+                    ..FetchStmt::default()
+                }
+                .into(),
+            )
+        }
+    | SignedIconst opt_from_in cursor_name
+        {
+            Some(
+                FetchStmt {
+                    portalname: $3,
+                    direction: FetchDirection::FetchForward,
+                    how_many: i64::from($1),
+                    location: @1,
+                    direction_keyword: FetchDirectionKeywords::FetchKeywordNone,
+                    ..FetchStmt::default()
+                }
+                .into(),
+            )
+        }
+    | NEXT opt_from_in cursor_name
+        {
+            Some(
+                FetchStmt {
+                    portalname: $3,
+                    direction: FetchDirection::FetchForward,
+                    how_many: 1,
+                    location: -1,
+                    direction_keyword: FetchDirectionKeywords::FetchKeywordNext,
+                    ..FetchStmt::default()
+                }
+                .into(),
+            )
+        }
+    | PRIOR opt_from_in cursor_name
+        {
+            Some(
+                FetchStmt {
+                    portalname: $3,
+                    direction: FetchDirection::FetchBackward,
+                    how_many: 1,
+                    location: -1,
+                    direction_keyword: FetchDirectionKeywords::FetchKeywordPrior,
+                    ..FetchStmt::default()
+                }
+                .into(),
+            )
+        }
+    | FIRST_P opt_from_in cursor_name
+        {
+            Some(
+                FetchStmt {
+                    portalname: $3,
+                    direction: FetchDirection::FetchAbsolute,
+                    how_many: 1,
+                    location: -1,
+                    direction_keyword: FetchDirectionKeywords::FetchKeywordFirst,
+                    ..FetchStmt::default()
+                }
+                .into(),
+            )
+        }
+    | LAST_P opt_from_in cursor_name
+        {
+            Some(
+                FetchStmt {
+                    portalname: $3,
+                    direction: FetchDirection::FetchAbsolute,
+                    how_many: -1,
+                    location: -1,
+                    direction_keyword: FetchDirectionKeywords::FetchKeywordLast,
+                    ..FetchStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ABSOLUTE_P SignedIconst opt_from_in cursor_name
+        {
+            Some(
+                FetchStmt {
+                    portalname: $4,
+                    direction: FetchDirection::FetchAbsolute,
+                    how_many: i64::from($2),
+                    location: @2,
+                    direction_keyword: FetchDirectionKeywords::FetchKeywordAbsolute,
+                    ..FetchStmt::default()
+                }
+                .into(),
+            )
+        }
+    | RELATIVE_P SignedIconst opt_from_in cursor_name
+        {
+            Some(
+                FetchStmt {
+                    portalname: $4,
+                    direction: FetchDirection::FetchRelative,
+                    how_many: i64::from($2),
+                    location: @2,
+                    direction_keyword: FetchDirectionKeywords::FetchKeywordRelative,
+                    ..FetchStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALL opt_from_in cursor_name
+        {
+            Some(
+                FetchStmt {
+                    portalname: $3,
+                    direction: FetchDirection::FetchForward,
+                    how_many: FETCH_ALL,
+                    location: -1,
+                    direction_keyword: FetchDirectionKeywords::FetchKeywordAll,
+                    ..FetchStmt::default()
+                }
+                .into(),
+            )
+        }
+    | FORWARD opt_from_in cursor_name
+        {
+            Some(
+                FetchStmt {
+                    portalname: $3,
+                    direction: FetchDirection::FetchForward,
+                    how_many: 1,
+                    location: -1,
+                    direction_keyword: FetchDirectionKeywords::FetchKeywordForward,
+                    ..FetchStmt::default()
+                }
+                .into(),
+            )
+        }
+    | FORWARD SignedIconst opt_from_in cursor_name
+        {
+            Some(
+                FetchStmt {
+                    portalname: $4,
+                    direction: FetchDirection::FetchForward,
+                    how_many: i64::from($2),
+                    location: @2,
+                    direction_keyword: FetchDirectionKeywords::FetchKeywordForward,
+                    ..FetchStmt::default()
+                }
+                .into(),
+            )
+        }
+    | FORWARD ALL opt_from_in cursor_name
+        {
+            Some(
+                FetchStmt {
+                    portalname: $4,
+                    direction: FetchDirection::FetchForward,
+                    how_many: FETCH_ALL,
+                    location: -1,
+                    direction_keyword: FetchDirectionKeywords::FetchKeywordForwardAll,
+                    ..FetchStmt::default()
+                }
+                .into(),
+            )
+        }
+    | BACKWARD opt_from_in cursor_name
+        {
+            Some(
+                FetchStmt {
+                    portalname: $3,
+                    direction: FetchDirection::FetchBackward,
+                    how_many: 1,
+                    location: -1,
+                    direction_keyword: FetchDirectionKeywords::FetchKeywordBackward,
+                    ..FetchStmt::default()
+                }
+                .into(),
+            )
+        }
+    | BACKWARD SignedIconst opt_from_in cursor_name
+        {
+            Some(
+                FetchStmt {
+                    portalname: $4,
+                    direction: FetchDirection::FetchBackward,
+                    how_many: i64::from($2),
+                    location: @2,
+                    direction_keyword: FetchDirectionKeywords::FetchKeywordBackward,
+                    ..FetchStmt::default()
+                }
+                .into(),
+            )
+        }
+    | BACKWARD ALL opt_from_in cursor_name
+        {
+            Some(
+                FetchStmt {
+                    portalname: $4,
+                    direction: FetchDirection::FetchBackward,
+                    how_many: FETCH_ALL,
+                    location: -1,
+                    direction_keyword: FetchDirectionKeywords::FetchKeywordBackwardAll,
+                    ..FetchStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+from_in
+    : FROM
+    | IN_P
+    ;
+
+opt_from_in
+    : from_in
+    | %empty
+    ;

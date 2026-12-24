@@ -1,0 +1,163 @@
+// The statements of a text.
+
+%type <Node> zone_value
+zone_value
+    : Sconst { string_const($1, @1) }
+    | IDENT { string_const($1, @1) }
+    | ConstInterval Sconst opt_interval
+        {
+            let mut t = need($1)?;
+            if let Some(n) = first(&$3)
+                && (int_val(&Some(n))? & !(interval_mask(HOUR) | interval_mask(MINUTE))) != 0
+            {
+                return Err(p.error(
+                    states::SYNTAX_ERROR,
+                    "time zone interval must be HOUR or HOUR TO MINUTE",
+                    @3,
+                ));
+            }
+            t.typmods = $3;
+            string_const_cast($2, @2, Some(t))
+        }
+    | ConstInterval '(' Iconst ')' Sconst
+        {
+            let mut t = need($1)?;
+            t.typmods = vec![
+                int_const(INTERVAL_FULL_RANGE, -1).unwrap_or_default(),
+                int_const($3, @3).unwrap_or_default(),
+            ];
+            string_const_cast($5, @5, Some(t))
+        }
+    | NumericOnly { a_const($1, @1) }
+    | DEFAULT { None }
+    | LOCAL { None }
+    ;
+
+%type <Str> opt_encoding
+opt_encoding
+    : Sconst { $1 }
+    | DEFAULT { None }
+    | %empty { None }
+    ;
+
+%type <Str> NonReservedWord_or_Sconst
+NonReservedWord_or_Sconst
+    : NonReservedWord { $1 }
+    | Sconst { $1 }
+    ;
+
+%type <Node> VariableResetStmt
+VariableResetStmt
+    : RESET reset_rest { $2.map(|n| (*n).into()) }
+    ;
+
+%type <VariableSetStmt> reset_rest
+reset_rest
+    : generic_reset { $1 }
+    | TIME ZONE
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarReset,
+                name: Some("timezone".to_owned()),
+                location: -1,
+                ..VariableSetStmt::default()
+            }))
+        }
+    | TRANSACTION ISOLATION LEVEL
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarReset,
+                name: Some("transaction_isolation".to_owned()),
+                location: -1,
+                ..VariableSetStmt::default()
+            }))
+        }
+    | SESSION AUTHORIZATION
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarReset,
+                name: Some("session_authorization".to_owned()),
+                location: -1,
+                ..VariableSetStmt::default()
+            }))
+        }
+    ;
+
+%type <VariableSetStmt> generic_reset
+generic_reset
+    : var_name
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarReset,
+                name: $1,
+                location: -1,
+                ..VariableSetStmt::default()
+            }))
+        }
+    | ALL
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarResetAll,
+                location: -1,
+                ..VariableSetStmt::default()
+            }))
+        }
+    ;
+
+%type <VariableSetStmt> SetResetClause
+SetResetClause
+    : SET set_rest { $2 }
+    | VariableResetStmt { cast_opt($1)? }
+    ;
+
+%type <VariableSetStmt> FunctionSetResetClause
+FunctionSetResetClause
+    : SET set_rest_more { $2 }
+    | VariableResetStmt { cast_opt($1)? }
+    ;
+
+%type <Node> VariableShowStmt
+VariableShowStmt
+    : SHOW var_name { Some(VariableShowStmt { name: $2 }.into()) }
+    | SHOW TIME ZONE { Some(VariableShowStmt { name: Some("timezone".to_owned()) }.into()) }
+    | SHOW TRANSACTION ISOLATION LEVEL
+        { Some(VariableShowStmt { name: Some("transaction_isolation".to_owned()) }.into()) }
+    | SHOW SESSION AUTHORIZATION
+        { Some(VariableShowStmt { name: Some("session_authorization".to_owned()) }.into()) }
+    | SHOW ALL { Some(VariableShowStmt { name: Some("all".to_owned()) }.into()) }
+    ;
+
+%type <Node> ConstraintsSetStmt
+ConstraintsSetStmt
+    : SET CONSTRAINTS constraints_set_list constraints_set_mode
+        { Some(ConstraintsSetStmt { constraints: $3, deferred: $4 }.into()) }
+    ;
+
+%type <List> constraints_set_list
+constraints_set_list
+    : ALL { Vec::new() }
+    | qualified_name_list { $1 }
+    ;
+
+%type <Bool> constraints_set_mode
+constraints_set_mode
+    : DEFERRED { true }
+    | IMMEDIATE { false }
+    ;
+
+%type <Node> CheckPointStmt
+CheckPointStmt
+    : CHECKPOINT opt_utility_option_list
+        {
+            Some(CheckPointStmt { options: $2 }.into())
+        }
+    ;
+
+%type <Node> DiscardStmt
+DiscardStmt
+    : DISCARD ALL { Some(DiscardStmt { target: DiscardMode::DiscardAll }.into()) }
+    | DISCARD TEMP { Some(DiscardStmt { target: DiscardMode::DiscardTemp }.into()) }
+    | DISCARD TEMPORARY { Some(DiscardStmt { target: DiscardMode::DiscardTemp }.into()) }
+    | DISCARD PLANS { Some(DiscardStmt { target: DiscardMode::DiscardPlans }.into()) }
+    | DISCARD SEQUENCES { Some(DiscardStmt { target: DiscardMode::DiscardSequences }.into()) }
+    ;

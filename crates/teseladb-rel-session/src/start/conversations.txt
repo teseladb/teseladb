@@ -1,0 +1,128 @@
+a role that may
+> user=lane036_user database=lane036
+< R 0
+< S IntervalStyle {product}
+< S search_path "$user", public
+< S is_superuser off
+< S standard_conforming_strings on
+< S session_authorization lane036_user
+< S client_encoding UTF8
+< S server_version 19.0
+< S server_encoding UTF8
+< S in_hot_standby off
+< S integer_datetimes on
+< S TimeZone Europe/Madrid
+< S application_name 
+< S default_transaction_read_only off
+< S scram_iterations 4096
+< S DateStyle ISO, MDY
+< K 4
+< Z I
+
+a role that is not there
+> user=lane036_gone database=lane036
+< R 0
+< E FATAL 28000 role "lane036_gone" does not exist
+closed
+
+a role that may not
+> user=lane036_nologin database=lane036
+< R 0
+< E FATAL 28000 role "lane036_nologin" is not permitted to log in
+closed
+
+a role with no more places
+> user=lane036_none database=lane036
+< R 0
+< E FATAL 53300 too many connections for role "lane036_none"
+closed
+
+a database that is not there
+> user=lane036_user database=lane036_gone
+< R 0
+< E FATAL 3D000 database "lane036_gone" does not exist
+closed
+
+a database that takes nobody
+> user=lane036_user database=lane036_closed
+< R 0
+< E FATAL 55000 database "lane036_closed" is not currently accepting connections
+closed
+
+a database that takes nobody, a superuser
+> user=ref database=lane036_closed
+< R 0
+< E FATAL 55000 database "lane036_closed" is not currently accepting connections
+closed
+
+a database with no more places
+> user=lane036_user database=lane036_full
+< R 0
+< E FATAL 53300 too many connections for database "lane036_full"
+closed
+
+a database of others
+> user=lane036_user database=lane036_private
+< R 0
+< E FATAL 42501 permission denied for database "lane036_private" | User does not have CONNECT privilege.
+closed
+
+a variable that is not there
+> user=lane036_user database=lane036 nothing=1
+< R 0
+< E FATAL 42704 unrecognized configuration parameter "nothing"
+closed
+
+a variable of a superuser
+> user=lane036_user database=lane036 log_statement=all
+< R 0
+< E FATAL 42501 permission denied to set parameter "log_statement"
+closed
+
+a variable of the client
+> user=lane036_user database=lane036 application_name=a b DateStyle=german
+< R 0
+< S IntervalStyle {product}
+< S search_path "$user", public
+< S is_superuser off
+< S standard_conforming_strings on
+< S session_authorization lane036_user
+< S client_encoding UTF8
+< S server_version 19.0
+< S server_encoding UTF8
+< S in_hot_standby off
+< S integer_datetimes on
+< S TimeZone Europe/Madrid
+< S application_name a b
+< S default_transaction_read_only off
+< S scram_iterations 4096
+< S DateStyle German, DMY
+< K 4
+< Z I
+
+the options before the variables
+> user=lane036_user database=lane036 options=-c TimeZone=UTC -c application_name=one application_name=two
+< R 0
+< S IntervalStyle {product}
+< S search_path "$user", public
+< S is_superuser off
+< S standard_conforming_strings on
+< S session_authorization lane036_user
+< S client_encoding UTF8
+< S server_version 19.0
+< S server_encoding UTF8
+< S in_hot_standby off
+< S integer_datetimes on
+< S TimeZone UTC
+< S application_name two
+< S default_transaction_read_only off
+< S scram_iterations 4096
+< S DateStyle ISO, MDY
+< K 4
+< Z I
+
+replication without the right
+> user=lane036_user database=lane036 replication=database
+< R 0
+< E FATAL 42501 permission denied to start WAL sender | Only roles with the REPLICATION attribute may start a WAL sender process.
+closed

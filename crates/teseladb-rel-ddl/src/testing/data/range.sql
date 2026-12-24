@@ -1,0 +1,75 @@
+-- CREATE TYPE AS RANGE: its names, its options, its functions and what goes with it.
+create type floats as range (subtype = float8, subtype_diff = float8mi);
+select t.typname, t.typtype, t.typcategory, t.typalign, t.typstorage, t.typlen, a.typname from pg_type t join pg_type a on a.oid = t.typarray where t.typnamespace = 'lane'::regnamespace and t.typname like 'float%' order by t.typname;
+select r.rngtypid::regtype, r.rngsubtype::regtype, r.rngmultitypid::regtype, r.rngcollation, r.rngcanonical, r.rngsubdiff, r.rngconstruct2::regprocedure, r.rngconstruct3::regprocedure, r.rngmltconstruct0::regprocedure, r.rngmltconstruct1::regprocedure, r.rngmltconstruct2::regprocedure from pg_range r where r.rngtypid = 'floats'::regtype;
+select proname, pronargs, prosrc, proisstrict, provolatile, proparallel, proargmodes, provariadic::regtype, proowner = 10 from pg_proc where pronamespace = 'lane'::regnamespace order by prosrc;
+select castcontext, castmethod, castfunc::regprocedure from pg_cast where castsource = 'floats'::regtype;
+select * from (select pg_describe_object(classid, objid, objsubid) as one, pg_describe_object(refclassid, refobjid, refobjsubid) as other, deptype from pg_depend where refobjid in ('floats'::regtype, 'floats_multirange'::regtype) or objid in ('floats'::regtype, 'floats_multirange'::regtype)) d order by one collate "C", other collate "C", deptype;
+select floats(1.5, 3), floats(1, 2, '[]'), floats_multirange(floats(1, 2), floats(4, 5)), floats(1, 2)::floats_multirange, '[1,2)'::floats;
+create type floats as range (subtype = float8);
+create type nothing as range (collation = "C");
+create type nothing as range (subtype = float8, subtype = int4);
+create type nothing as range (subtype = float8, wrong = 3);
+create type nothing as range (subtype = nothere);
+create type nothing as range (subtype = anyelement);
+create type nothing as range (subtype = float8, subtype_opclass = nothere);
+create type nothing as range (subtype = float8, subtype_opclass = text_ops);
+create type nothing as range (subtype = point);
+create type nothing as range (subtype = float8, collation = "C");
+create type nothing as range (subtype = text, collation = nothere);
+create type nothing as range (subtype = float8, subtype_diff = nothere);
+create type nothing as range (subtype = float8, subtype_diff = float8lt);
+create type nothing as range (subtype = float8, canonical = nothere);
+create type nothing as range (subtype = float8, subtype_opclass = float8_ops, subtype_opclass = float8_ops);
+create type nothing as range (subtype = float8, multirange_type_name = a, multirange_type_name = b);
+create type texts as range (subtype = text, collation = "C");
+select rngcollation::regcollation from pg_range where rngtypid = 'texts'::regtype;
+create type plain_texts as range (subtype = text, subtype_opclass = text_pattern_ops);
+select rngcollation::regcollation, opcname from pg_range join pg_opclass o on o.oid = rngsubopc where rngtypid = 'plain_texts'::regtype;
+create type names_arange as range (subtype = name);
+select rngmultitypid::regtype from pg_range where rngtypid = 'names_arange'::regtype;
+create type clash_multirange as (a int);
+create type clash as range (subtype = int4);
+create type clash as range (subtype = int4, multirange_type_name = clashes);
+select 'clash'::regtype, rngmultitypid::regtype from pg_range where rngtypid = 'clash'::regtype;
+create type floats_two as range (subtype = float8, multirange_type_name = floats);
+create type pairs as range (subtype = float8, multirange_type_name = _floats);
+select t.typname, a.typname from pg_type t join pg_type a on a.oid = t.typarray where t.typname in ('floats', '_floats') order by 1;
+create type whole;
+create function whole_canonical(whole) returns whole language internal immutable strict as 'int4range_canonical';
+create function whole_volatile(whole) returns whole language internal volatile strict as 'int4range_canonical';
+create function whole_other(whole) returns int language internal immutable strict as 'int4in';
+create type whole as range (subtype = int4, canonical = whole_other);
+create type whole as range (subtype = int4, canonical = whole_volatile);
+create type whole as range (subtype = int4, canonical = whole_canonical, subtype_diff = int4range_subdiff);
+select '[1,3]'::whole, whole(1, 5, '(]'), rngcanonical, rngsubdiff from pg_range where rngtypid = 'whole'::regtype;
+create type unsteady as range (subtype = float8, subtype_diff = lane.minus);
+create function lane.minus(float8, float8) returns float8 language internal volatile strict as 'float8mi';
+create type unsteady as range (subtype = float8, subtype_diff = lane.minus);
+\role ranger
+\as ranger
+create type mine as range (subtype = int4);
+\as
+grant usage, create on schema lane to ranger;
+revoke execute on function whole_canonical(whole) from public;
+create type secret as (a int, b int);
+revoke usage on type secret from public;
+create function steps(float8, float8) returns float8 language internal immutable strict as 'float8mi';
+revoke execute on function steps(float8, float8) from public;
+\as ranger
+create type mine as range (subtype = secret);
+create type mine as range (subtype = float8, subtype_diff = steps);
+create type mine as range (subtype = int4);
+select typowner::regrole, typacl from pg_type where typname like 'mine%' order by typname;
+\as
+create type secrets as range (subtype = secret);
+select secrets('(1,2)', '(1,3)');
+alter type floats rename to doubles;
+select rngtypid::regtype, rngmultitypid::regtype from pg_range where rngsubtype = 'float8'::regtype and rngtypid::regtype::text like 'd%';
+drop function floats(float8, float8);
+drop type floats_multirange;
+drop type secret;
+drop type secret cascade;
+drop type doubles;
+select count(*) from pg_range where rngtypid::regtype::text in ('doubles', 'floats', 'secrets');
+select count(*) from pg_proc where pronamespace = 'lane'::regnamespace and proname in ('floats', 'floats_multirange', 'secrets');

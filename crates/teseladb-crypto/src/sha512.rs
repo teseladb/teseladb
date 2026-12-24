@@ -197,6 +197,36 @@ impl Engine {
     }
 }
 
+/// SHA-512/t (FIPS 180-4, section 5.3.6): the initial value is the digest of the name by SHA-512 with its own altered.
+fn truncated(name: &[u8], data: &[u8]) -> [u8; 64] {
+    let mut maker = Engine::new(H512.map(|word| word ^ 0xa5a5_a5a5_a5a5_a5a5));
+    maker.update(name);
+    let made = maker.finalize();
+    let mut state = [0u64; 8];
+    for (word, bytes) in state.iter_mut().zip(made.as_chunks::<8>().0) {
+        *word = u64::from_be_bytes(*bytes);
+    }
+    let mut engine = Engine::new(state);
+    engine.update(data);
+    engine.finalize()
+}
+
+/// The SHA-512/224 digest of `data`.
+#[must_use]
+pub fn sha512_224(data: &[u8]) -> [u8; 28] {
+    let mut out = [0u8; 28];
+    out.copy_from_slice(&truncated(b"SHA-512/224", data)[..28]);
+    out
+}
+
+/// The SHA-512/256 digest of `data`.
+#[must_use]
+pub fn sha512_256(data: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&truncated(b"SHA-512/256", data)[..32]);
+    out
+}
+
 /// Incremental SHA-512.
 #[derive(Clone, Debug)]
 pub struct Sha512(Engine);

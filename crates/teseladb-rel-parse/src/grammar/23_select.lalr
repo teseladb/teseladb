@@ -1,0 +1,662 @@
+// SELECT.
+
+%type <Node> DeclareCursorStmt
+DeclareCursorStmt
+    : DECLARE cursor_name cursor_options CURSOR opt_hold FOR SelectStmt
+        {
+            Some(
+                DeclareCursorStmt {
+                    portalname: $2,
+                    options: $3 | $5 | CURSOR_OPT_FAST_PLAN,
+                    query: $7,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Str> cursor_name
+cursor_name
+    : name { $1 }
+    ;
+
+%type <Int> cursor_options
+cursor_options
+    : %empty { 0 }
+    | cursor_options NO SCROLL { $1 | CURSOR_OPT_NO_SCROLL }
+    | cursor_options SCROLL { $1 | CURSOR_OPT_SCROLL }
+    | cursor_options BINARY { $1 | CURSOR_OPT_BINARY }
+    | cursor_options ASENSITIVE { $1 | CURSOR_OPT_ASENSITIVE }
+    | cursor_options INSENSITIVE { $1 | CURSOR_OPT_INSENSITIVE }
+    ;
+
+%type <Int> opt_hold
+opt_hold
+    : %empty { 0 }
+    | WITH HOLD { CURSOR_OPT_HOLD }
+    | WITHOUT HOLD { 0 }
+    ;
+
+%type <Node> SelectStmt
+SelectStmt
+    : select_no_parens %prec UMINUS
+    | select_with_parens %prec UMINUS
+    ;
+
+%type <Node> select_with_parens
+select_with_parens
+    : '(' select_no_parens ')' { $2 }
+    | '(' select_with_parens ')' { $2 }
+    ;
+
+%type <Node> select_no_parens
+select_no_parens
+    : simple_select { $1 }
+    | select_clause sort_clause { p.insert_select_options($1, $2, Vec::new(), None, None)? }
+    | select_clause opt_sort_clause for_locking_clause opt_select_limit
+        { p.insert_select_options($1, $2, $3, $4, None)? }
+    | select_clause opt_sort_clause select_limit opt_for_locking_clause
+        { p.insert_select_options($1, $2, $4, $3, None)? }
+    | with_clause select_clause { p.insert_select_options($2, Vec::new(), Vec::new(), None, $1)? }
+    | with_clause select_clause sort_clause { p.insert_select_options($2, $3, Vec::new(), None, $1)? }
+    | with_clause select_clause opt_sort_clause for_locking_clause opt_select_limit
+        { p.insert_select_options($2, $3, $4, $5, $1)? }
+    | with_clause select_clause opt_sort_clause select_limit opt_for_locking_clause
+        { p.insert_select_options($2, $3, $5, $4, $1)? }
+    ;
+
+%type <Node> select_clause
+select_clause
+    : simple_select { $1 }
+    | select_with_parens { $1 }
+    ;
+
+%type <Node> simple_select
+simple_select
+    : SELECT opt_all_clause opt_target_list into_clause from_clause where_clause group_clause having_clause
+        window_clause
+        {
+            let group = need($7)?;
+            Some(
+                SelectStmt {
+                    target_list: $3,
+                    into_clause: $4,
+                    from_clause: $5,
+                    where_clause: $6,
+                    group_clause: group.list,
+                    group_distinct: group.distinct,
+                    having_clause: $8,
+                    window_clause: $9,
+                    ..SelectStmt::default()
+                }
+                .into(),
+            )
+        }
+    | SELECT distinct_clause target_list into_clause from_clause where_clause group_clause having_clause
+        window_clause
+        {
+            let group = need($7)?;
+            Some(
+                SelectStmt {
+                    distinct_clause: $2,
+                    target_list: $3,
+                    into_clause: $4,
+                    from_clause: $5,
+                    where_clause: $6,
+                    group_clause: group.list,
+                    group_distinct: group.distinct,
+                    having_clause: $8,
+                    window_clause: $9,
+                    ..SelectStmt::default()
+                }
+                .into(),
+            )
+        }
+    | values_clause { $1 }
+    | TABLE relation_expr
+        {
+            let mut cr = ColumnRef::default();
+            let mut rt = ResTarget::default();
+            let mut n = SelectStmt::default();
+            cr.fields = vec![A_Star::default().into()];
+            cr.location = -1;
+            rt.name = None;
+            rt.indirection = Vec::new();
+            rt.val = Some(cr.into());
+            rt.location = -1;
+            n.target_list = vec![rt.into()];
+            n.from_clause = vec![elem($2)];
+            Some(n.into())
+        }
+    | select_clause UNION set_quantifier select_clause
+        { set_op(SetOperation::SetopUnion, $3 == SetQuantifier::SetQuantifierAll, $1, $4)? }
+    | select_clause INTERSECT set_quantifier select_clause
+        { set_op(SetOperation::SetopIntersect, $3 == SetQuantifier::SetQuantifierAll, $1, $4)? }
+    | select_clause EXCEPT set_quantifier select_clause
+        { set_op(SetOperation::SetopExcept, $3 == SetQuantifier::SetQuantifierAll, $1, $4)? }
+    ;
+
+%type <WithClause> with_clause
+with_clause
+    : WITH cte_list { Some(Box::new(WithClause { ctes: $2, location: @1, ..WithClause::default() })) }
+    | WITH_LA cte_list { Some(Box::new(WithClause { ctes: $2, location: @1, ..WithClause::default() })) }
+    | WITH RECURSIVE cte_list { Some(Box::new(WithClause { ctes: $3, recursive: true, location: @1 })) }
+    ;
+
+%type <List> cte_list
+cte_list
+    : common_table_expr { vec![$1.unwrap_or_default()] }
+    | cte_list ',' common_table_expr { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <Node> common_table_expr
+common_table_expr
+    : name opt_name_list AS opt_materialized '(' PreparableStmt ')' opt_search_clause opt_cycle_clause
+        {
+            Some(
+                CommonTableExpr {
+                    ctename: $1,
+                    aliascolnames: $2,
+                    ctematerialized: enum_of($4)?,
+                    ctequery: $6,
+                    search_clause: cast_opt($8)?,
+                    cycle_clause: cast_opt($9)?,
+                    location: @1,
+                    ..CommonTableExpr::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Int> opt_materialized
+opt_materialized
+    : MATERIALIZED { CTEMaterialize::CTEMaterializeAlways as i32 }
+    | NOT MATERIALIZED { CTEMaterialize::CTEMaterializeNever as i32 }
+    | %empty { CTEMaterialize::CTEMaterializeDefault as i32 }
+    ;
+
+%type <Node> opt_search_clause
+opt_search_clause
+    : SEARCH DEPTH FIRST_P BY columnList SET ColId
+        {
+            Some(
+                CTESearchClause {
+                    search_col_list: $5,
+                    search_seq_column: $7,
+                    location: @1,
+                    ..CTESearchClause::default()
+                }
+                .into(),
+            )
+        }
+    | SEARCH BREADTH FIRST_P BY columnList SET ColId
+        {
+            Some(
+                CTESearchClause {
+                    search_col_list: $5,
+                    search_breadth_first: true,
+                    search_seq_column: $7,
+                    location: @1,
+                }
+                .into(),
+            )
+        }
+    | %empty { None }
+    ;
+
+%type <Node> opt_cycle_clause
+opt_cycle_clause
+    : CYCLE columnList SET ColId TO AexprConst DEFAULT AexprConst USING ColId
+        {
+            Some(
+                CTECycleClause {
+                    cycle_col_list: $2,
+                    cycle_mark_column: $4,
+                    cycle_mark_value: $6,
+                    cycle_mark_default: $8,
+                    cycle_path_column: $10,
+                    location: @1,
+                    ..CTECycleClause::default()
+                }
+                .into(),
+            )
+        }
+    | CYCLE columnList SET ColId USING ColId
+        {
+            Some(
+                CTECycleClause {
+                    cycle_col_list: $2,
+                    cycle_mark_column: $4,
+                    cycle_mark_value: bool_const(true, -1),
+                    cycle_mark_default: bool_const(false, -1),
+                    cycle_path_column: $6,
+                    location: @1,
+                    ..CTECycleClause::default()
+                }
+                .into(),
+            )
+        }
+    | %empty { None }
+    ;
+
+%type <WithClause> opt_with_clause
+opt_with_clause
+    : with_clause { $1 }
+    | %empty { None }
+    ;
+
+%type <IntoClause> into_clause
+into_clause
+    : INTO OptTempTableName
+        {
+            Some(Box::new(IntoClause {
+                rel: $2,
+                on_commit: OnCommitAction::OncommitNoop,
+                ..IntoClause::default()
+            }))
+        }
+    | %empty { None }
+    ;
+
+%type <RangeVar> OptTempTableName
+OptTempTableName
+    : TEMPORARY opt_table qualified_name
+        {
+            let mut vv = need($3)?;
+            vv.relpersistence = RELPERSISTENCE_TEMP;
+            Some(vv)
+        }
+    | TEMP opt_table qualified_name
+        {
+            let mut vv = need($3)?;
+            vv.relpersistence = RELPERSISTENCE_TEMP;
+            Some(vv)
+        }
+    | LOCAL TEMPORARY opt_table qualified_name
+        {
+            let mut vv = need($4)?;
+            vv.relpersistence = RELPERSISTENCE_TEMP;
+            Some(vv)
+        }
+    | LOCAL TEMP opt_table qualified_name
+        {
+            let mut vv = need($4)?;
+            vv.relpersistence = RELPERSISTENCE_TEMP;
+            Some(vv)
+        }
+    | GLOBAL TEMPORARY opt_table qualified_name
+        {
+            p.notice(
+                Severity::Warning,
+                states::WARNING,
+                "GLOBAL is deprecated in temporary table creation",
+                @1,
+            );
+            let mut vv = need($4)?;
+            vv.relpersistence = RELPERSISTENCE_TEMP;
+            Some(vv)
+        }
+    | GLOBAL TEMP opt_table qualified_name
+        {
+            p.notice(
+                Severity::Warning,
+                states::WARNING,
+                "GLOBAL is deprecated in temporary table creation",
+                @1,
+            );
+            let mut vv = need($4)?;
+            vv.relpersistence = RELPERSISTENCE_TEMP;
+            Some(vv)
+        }
+    | UNLOGGED opt_table qualified_name
+        {
+            let mut vv = need($3)?;
+            vv.relpersistence = RELPERSISTENCE_UNLOGGED;
+            Some(vv)
+        }
+    | TABLE qualified_name
+        {
+            let mut vv = need($2)?;
+            vv.relpersistence = RELPERSISTENCE_PERMANENT;
+            Some(vv)
+        }
+    | qualified_name
+        {
+            let mut vv = need($1)?;
+            vv.relpersistence = RELPERSISTENCE_PERMANENT;
+            Some(vv)
+        }
+    ;
+
+opt_table
+    : TABLE
+    | %empty
+    ;
+
+%type <SetQuantifier> set_quantifier
+set_quantifier
+    : ALL { SetQuantifier::SetQuantifierAll }
+    | DISTINCT { SetQuantifier::SetQuantifierDistinct }
+    | %empty { SetQuantifier::SetQuantifierDefault }
+    ;
+
+%type <List> distinct_clause
+distinct_clause
+    : DISTINCT { vec![Node::Null] }
+    | DISTINCT ON '(' expr_list ')' { $4 }
+    ;
+
+opt_all_clause
+    : ALL
+    | %empty
+    ;
+
+%type <List> opt_distinct_clause
+opt_distinct_clause
+    : distinct_clause { $1 }
+    | opt_all_clause { Vec::new() }
+    ;
+
+%type <List> opt_sort_clause
+opt_sort_clause
+    : sort_clause { $1 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> sort_clause
+sort_clause
+    : ORDER BY sortby_list { $3 }
+    ;
+
+%type <List> sortby_list
+sortby_list
+    : sortby { vec![elem($1)] }
+    | sortby_list ',' sortby { append($1, elem($3)) }
+    ;
+
+%type <SortBy> sortby
+sortby
+    : a_expr USING qual_all_Op opt_nulls_order
+        {
+            Some(Box::new(SortBy {
+                node: $1,
+                sortby_dir: SortByDir::SortbyUsing,
+                sortby_nulls: enum_of($4)?,
+                use_op: $3,
+                location: @3,
+            }))
+        }
+    | a_expr opt_asc_desc opt_nulls_order
+        {
+            Some(Box::new(SortBy {
+                node: $1,
+                sortby_dir: enum_of($2)?,
+                sortby_nulls: enum_of($3)?,
+                location: -1,
+                ..SortBy::default()
+            }))
+        }
+    ;
+
+%type <SelectLimit> select_limit
+select_limit
+    : limit_clause offset_clause
+        {
+            let mut vv = need($1)?;
+            vv.limit_offset = $2;
+            vv.offset_loc = @2;
+            Some(vv)
+        }
+    | offset_clause limit_clause
+        {
+            let mut vv = need($2)?;
+            vv.limit_offset = $1;
+            vv.offset_loc = @1;
+            Some(vv)
+        }
+    | limit_clause { $1 }
+    | offset_clause
+        {
+            Some(Box::new(SelectLimit {
+                limit_offset: $1,
+                limit_option: LimitOption::LimitOptionCount,
+                offset_loc: @1,
+                count_loc: -1,
+                option_loc: -1,
+                ..SelectLimit::default()
+            }))
+        }
+    ;
+
+%type <SelectLimit> opt_select_limit
+opt_select_limit
+    : select_limit { $1 }
+    | %empty { None }
+    ;
+
+%type <SelectLimit> limit_clause
+limit_clause
+    : LIMIT select_limit_value
+        {
+            Some(Box::new(SelectLimit {
+                limit_count: $2,
+                limit_option: LimitOption::LimitOptionCount,
+                offset_loc: -1,
+                count_loc: @1,
+                option_loc: -1,
+                ..SelectLimit::default()
+            }))
+        }
+    | LIMIT select_limit_value ',' select_offset_value
+        {
+            return Err(p
+                .error(states::SYNTAX_ERROR, "LIMIT #,# syntax is not supported", @1)
+                .hint("Use separate LIMIT and OFFSET clauses."));
+        }
+    | FETCH first_or_next select_fetch_first_value row_or_rows ONLY
+        {
+            Some(Box::new(SelectLimit {
+                limit_count: $3,
+                limit_option: LimitOption::LimitOptionCount,
+                offset_loc: -1,
+                count_loc: @1,
+                option_loc: -1,
+                ..SelectLimit::default()
+            }))
+        }
+    | FETCH first_or_next select_fetch_first_value row_or_rows WITH TIES
+        {
+            Some(Box::new(SelectLimit {
+                limit_count: $3,
+                limit_option: LimitOption::LimitOptionWithTies,
+                offset_loc: -1,
+                count_loc: @1,
+                option_loc: @5,
+                ..SelectLimit::default()
+            }))
+        }
+    | FETCH first_or_next row_or_rows ONLY
+        {
+            Some(Box::new(SelectLimit {
+                limit_count: int_const(1, -1),
+                limit_option: LimitOption::LimitOptionCount,
+                offset_loc: -1,
+                count_loc: @1,
+                option_loc: -1,
+                ..SelectLimit::default()
+            }))
+        }
+    | FETCH first_or_next row_or_rows WITH TIES
+        {
+            Some(Box::new(SelectLimit {
+                limit_count: int_const(1, -1),
+                limit_option: LimitOption::LimitOptionWithTies,
+                offset_loc: -1,
+                count_loc: @1,
+                option_loc: @4,
+                ..SelectLimit::default()
+            }))
+        }
+    ;
+
+%type <Node> offset_clause
+offset_clause
+    : OFFSET select_offset_value { $2 }
+    | OFFSET select_fetch_first_value row_or_rows { $2 }
+    ;
+
+%type <Node> select_limit_value
+select_limit_value
+    : a_expr { $1 }
+    | ALL { null_const(@1) }
+    ;
+
+%type <Node> select_offset_value
+select_offset_value
+    : a_expr { $1 }
+    ;
+
+%type <Node> select_fetch_first_value
+select_fetch_first_value
+    : c_expr { $1 }
+    | '+' I_or_F_const { Some(simple_a_expr(A_Expr_Kind::AexprOp, "+", None, $2, @1).into()) }
+    | '-' I_or_F_const { do_negate($2, @1) }
+    ;
+
+%type <Node> I_or_F_const
+I_or_F_const
+    : Iconst { int_const($1, @1) }
+    | FCONST { float_const($1, @1) }
+    ;
+
+%type <Int> row_or_rows
+row_or_rows
+    : ROW { 0 }
+    | ROWS { 0 }
+    ;
+
+%type <Int> first_or_next
+first_or_next
+    : FIRST_P { 0 }
+    | NEXT { 0 }
+    ;
+
+%type <GroupClause> group_clause
+group_clause
+    : GROUP_P BY set_quantifier group_by_list
+        {
+            Some(Box::new(GroupClause {
+                distinct: $3 == SetQuantifier::SetQuantifierDistinct,
+                list: $4,
+            }))
+        }
+    | %empty { Some(Box::new(GroupClause::default())) }
+    ;
+
+%type <List> group_by_list
+group_by_list
+    : group_by_item { vec![$1.unwrap_or_default()] }
+    | group_by_list ',' group_by_item { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <Node> group_by_item
+group_by_item
+    : a_expr { $1 }
+    | empty_grouping_set { $1 }
+    | cube_clause { $1 }
+    | rollup_clause { $1 }
+    | grouping_sets_clause { $1 }
+    ;
+
+%type <Node> empty_grouping_set
+empty_grouping_set
+    : '(' ')' { Some(grouping_set(GroupingSetKind::GroupingSetEmpty, Vec::new(), @1).into()) }
+    ;
+
+%type <Node> rollup_clause
+rollup_clause
+    : ROLLUP '(' expr_list ')' { Some(grouping_set(GroupingSetKind::GroupingSetRollup, $3, @1).into()) }
+    ;
+
+%type <Node> cube_clause
+cube_clause
+    : CUBE '(' expr_list ')' { Some(grouping_set(GroupingSetKind::GroupingSetCube, $3, @1).into()) }
+    ;
+
+%type <Node> grouping_sets_clause
+grouping_sets_clause
+    : GROUPING SETS '(' group_by_list ')'
+        { Some(grouping_set(GroupingSetKind::GroupingSetSets, $4, @1).into()) }
+    ;
+
+%type <Node> having_clause
+having_clause
+    : HAVING a_expr { $2 }
+    | %empty { None }
+    ;
+
+%type <List> for_locking_clause
+for_locking_clause
+    : for_locking_items { $1 }
+    | FOR READ ONLY { Vec::new() }
+    ;
+
+%type <List> opt_for_locking_clause
+opt_for_locking_clause
+    : for_locking_clause { $1 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> for_locking_items
+for_locking_items
+    : for_locking_item { vec![$1.unwrap_or_default()] }
+    | for_locking_items for_locking_item { append($1, $2.unwrap_or_default()) }
+    ;
+
+%type <Node> for_locking_item
+for_locking_item
+    : for_locking_strength locked_rels_list opt_nowait_or_skip
+        {
+            Some(
+                LockingClause {
+                    locked_rels: $2,
+                    strength: enum_of($1)?,
+                    wait_policy: enum_of($3)?,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Int> for_locking_strength
+for_locking_strength
+    : FOR UPDATE { LockClauseStrength::LcsForupdate as i32 }
+    | FOR NO KEY UPDATE { LockClauseStrength::LcsFornokeyupdate as i32 }
+    | FOR SHARE { LockClauseStrength::LcsForshare as i32 }
+    | FOR KEY SHARE { LockClauseStrength::LcsForkeyshare as i32 }
+    ;
+
+%type <Int> opt_for_locking_strength
+opt_for_locking_strength
+    : for_locking_strength { $1 }
+    | %empty { LockClauseStrength::LcsNone as i32 }
+    ;
+
+%type <List> locked_rels_list
+locked_rels_list
+    : OF qualified_name_list { $2 }
+    | %empty { Vec::new() }
+    ;
+
+%type <Node> values_clause
+values_clause
+    : VALUES '(' expr_list ')'
+        { Some(SelectStmt { values_lists: vec![Node::List($3)], ..SelectStmt::default() }.into()) }
+    | values_clause ',' '(' expr_list ')'
+        {
+            let mut n = cast::<SelectStmt>($1)?;
+            n.values_lists = append(n.values_lists, Node::List($4));
+            Some(n.into())
+        }
+    ;

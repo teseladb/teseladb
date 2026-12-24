@@ -1,0 +1,479 @@
+-- int
+begin return 1; end
+=> ok
+-- int
+
+declare a int := 1; b text; c constant int not null default 3;
+begin
+  a := a + c;
+  return a;
+end
+=> ok
+-- int
+begin
+    Johnny Yuma;
+end
+=> 42601	11	syntax error at or near "Johnny"		
+-- int
+declare
+  x int;
+begin
+  return ;
+end
+=> 42601	33	missing expression at or near ";"		
+-- void
+begin
+    return 5;
+end
+=> 42804	18	RETURN cannot have a parameter in function returning void		
+-- procedure
+begin return 5; end
+=> 42601	14	RETURN cannot have a parameter in a procedure		
+-- setof int
+begin return 5; end
+=> 42804	14	RETURN cannot have a parameter in function returning set	Use RETURN NEXT or RETURN QUERY.	
+-- out
+begin
+  return i+1;
+end
+=> 42804	16	RETURN cannot have a parameter in function with OUT parameters		
+-- out
+begin return next 1; end
+=> 42804	7	cannot use RETURN NEXT in a non-SETOF function		
+-- int
+begin return next 1; end
+=> 42804	7	cannot use RETURN NEXT in a non-SETOF function		
+-- int
+begin return query select 1; end
+=> 42804	7	cannot use RETURN QUERY in a non-SETOF function		
+-- void
+begin x := 1; end
+=> 42601	7	"x" is not a known variable		
+-- void
+begin x.y := 1; end
+=> 42601	7	"x.y" is not a known variable		
+-- void
+begin x[1] := 1; end
+=> 42601	7	"x" is not a known variable		
+-- void
+declare x constant int := 1; begin x := 2; end
+=> 22005	36	variable "x" is declared CONSTANT		
+-- void
+declare x constant record := row(1); begin x.a := 2; end
+=> 22005	44	variable "x" is declared CONSTANT		
+-- void
+declare x int not null; begin end
+=> 22004	15	variable "x" must have a default value, since it's declared NOT NULL		
+-- void
+declare x int; x text; begin end
+=> 42601	16	duplicate declaration at or near "x"		
+-- void
+declare x; begin end
+=> 42601	10	missing data type declaration at or near ";"		
+-- void
+declare x int(; begin end
+=> 42601	14	syntax error at or near "("		invalid type name "int("
+-- void
+declare x int collate "C"; begin end
+=> 42804	15	collations are not supported by type integer		
+-- void
+declare x nosuch; begin end
+=> 42704	11	type "nosuch" does not exist		
+-- void
+declare x nosuch%type; begin end
+=> 42704	0	variable "nosuch" does not exist		compilation of PL/pgSQL function "f" near line 1
+-- void
+declare x pg_class.nosuch%type; begin end
+=> 42703	0	column "nosuch" of relation "pg_class" does not exist		compilation of PL/pgSQL function "f" near line 1
+-- void
+declare x nosuch%rowtype; begin end
+=> 42P01	0	relation "nosuch" does not exist		compilation of PL/pgSQL function "f" near line 1
+-- void
+declare x int; y x%type; z x%type[]; w x%type array[3]; v pg_class%rowtype; begin end
+=> ok
+-- void
+declare x int; y x%type[a]; begin end
+=> 42601	25	syntax error, expected "]" at or near "a"		
+-- void
+declare x int; y alias for x; z alias for nosuch; begin end
+=> 42704	43	variable "nosuch" does not exist		
+-- void
+declare <<a>> x int; begin end
+=> 42601	9	block label must be placed before DECLARE, not after		
+-- void
+declare x anyelement; begin end
+=> 0A000	0	variable "x" has pseudo-type anyelement		compilation of PL/pgSQL function "f" near line 1
+-- void
+declare x int := ; begin end
+=> 42601	18	missing expression at or near ";"		
+-- void
+declare x int := 1 begin end
+=> 42601	26	syntax error at or near "end"		
+-- void
+<<a>> begin end b
+=> 42601	17	end label "b" differs from block's label "a"		
+-- void
+begin end b
+=> 42601	11	end label "b" specified for unlabeled block		
+-- void
+<<a>> begin <<b>> loop exit a; end loop c; end a
+=> 42601	41	end label "c" differs from block's label "b"		
+-- void
+<<a>> begin <<b>> loop exit a when true; continue b; end loop b; end a;
+=> ok
+-- void
+begin exit; end
+=> 42601	7	EXIT cannot be used outside a loop, unless it has a label		
+-- void
+begin continue; end
+=> 42601	7	CONTINUE cannot be used outside a loop		
+-- void
+begin exit x; end
+=> 42601	12	there is no label "x" attached to any block or loop enclosing this statement		
+-- void
+<<a>> begin continue a; end
+=> 42601	22	block label "a" cannot be used in CONTINUE		
+-- void
+begin loop null; end loop end
+=> 42601	27	syntax error at or near "end"		
+-- void
+begin loop null; end; end
+=> 42601	21	syntax error at or near ";"		
+-- void
+begin if true then null; end if end
+=> 42601	33	syntax error at or near "end"		
+-- void
+begin if true null; end if; end
+=> 42601	19	missing "THEN" at end of SQL expression		
+-- void
+begin if then null; end if; end
+=> 42601	10	missing expression at or near "then"		
+-- void
+begin if true then null; elsif false then null; elseif null then null; else null; end if; end
+=> ok
+-- void
+begin case 1 when 1 then null; when 2, 3 then null; else null; end case; end
+=> ok
+-- void
+begin case when true then null; end case; end
+=> ok
+-- void
+begin case 1 else null; end case; end
+=> 42601	23	missing "WHEN" at end of SQL expression		
+-- void
+begin while true loop null; end loop; end
+=> ok
+-- void
+begin while loop null; end loop; end
+=> 42601	13	missing expression at or near "loop"		
+-- void
+begin for i in 1..3 loop null; end loop; end
+=> ok
+-- void
+begin for i in reverse 3..1 by 2 loop null; end loop; end
+=> ok
+-- void
+begin for i in reverse select 1 loop null; end loop; end
+=> 42601	16	cannot specify REVERSE in query FOR loop		
+-- void
+begin for i in select 1 loop null; end loop; end
+=> 42601	11	loop variable of loop over rows must be a record variable or list of scalar variables		
+-- void
+begin for i in execute 'x' loop null; end loop; end
+=> 42804	11	loop variable of loop over rows must be a record variable or list of scalar variables		
+-- void
+declare i int; j int; begin for i, j in select 1, 2 loop null; end loop; end
+=> ok
+-- void
+declare i int; j int; begin for i, j in 1..2 loop null; end loop; end
+=> 42601	33	integer FOR loop must have only one target variable		
+-- void
+declare i int; begin for i, j in select 1, 2 loop null; end loop; end
+=> 42601	29	"j" is not a known variable		
+-- void
+declare i int; begin for j, i in select 1, 2 loop null; end loop; end
+=> 42601	26	"j" is not a known variable		
+-- void
+declare r record; c refcursor; begin
+  for r in c loop null; end loop; end
+=> 42601	49	cursor FOR loop must use a bound cursor variable		
+-- void
+declare i int; j int; c cursor for select 1; begin for i, j in c loop null; end loop; end
+=> 42601	56	cursor FOR loop must have only one target variable		
+-- void
+declare c cursor for select 1; begin for r in c loop r.a := 1; end loop; end
+=> ok
+-- void
+declare c cursor (a int) for select a; begin for r in c loop null; end loop; end
+=> 42601	57	cursor "c" has arguments		
+-- void
+declare c cursor for select 1; begin for r in c(1) loop null; end loop; end
+=> 42601	48	cursor "c" has no arguments		
+-- void
+declare c cursor (a int, b int) for select a; begin
+ open c(1); end
+=> 42601	62	not enough arguments for cursor "c"		
+-- void
+declare c cursor (a int, b int) for select a; begin
+ open c(1, 2, 3); end
+=> 42601	65	too many arguments for cursor "c"		
+-- void
+declare c cursor (a int, b int) for select a; begin
+ open c(b := 20, 21); end
+=> 42601	70	value for parameter "b" of cursor "c" specified more than once		
+-- void
+declare c cursor (a int, b int) for select a; begin
+ open c(20, a := 21); end
+=> 42601	65	value for parameter "a" of cursor "c" specified more than once		
+-- void
+declare c cursor (a int, b int) for select a; begin
+ open c(b := 77, b => 42); end
+=> 42601	70	value for parameter "b" of cursor "c" specified more than once		
+-- void
+declare c cursor (a int, b int) for select a; begin
+ open c(z := 77, b => 42); end
+=> 42601	61	cursor "c" has no argument named "z"		
+-- void
+declare c cursor (a int, b int) for select a; begin
+ open c(b => 77, a := 42); end
+=> ok
+-- void
+declare c scroll cursor for select 1; d no scroll cursor is select 1; begin open c; end
+=> ok
+-- void
+declare c scroll int; begin end
+=> 42601	18	syntax error at or near "int"		
+-- void
+declare c refcursor; begin open c; end
+=> 42601	34	syntax error, expected "FOR" at or near ";"		
+-- void
+declare c refcursor; begin open c for select 1; open c scroll for execute 'x' using 1, 2; end
+=> ok
+-- void
+declare c refcursor; begin open c no scroll for select 1; close c; end
+=> ok
+-- void
+declare c int; begin open c for select 1; end
+=> 42804	27	variable "c" must be of type cursor or refcursor		
+-- void
+declare c record; begin open c for select 1; end
+=> 42804	30	cursor variable must be a simple variable		
+-- void
+begin open c for select 1; end
+=> 42601	12	"c" is not a known variable		
+-- void
+declare c refcursor; x int; begin fetch c into x; fetch all from c into x; end
+=> 0A000	51	FETCH statement cannot return multiple rows		
+-- void
+declare c refcursor; x int; begin fetch forward 2 from c into x; end
+=> 0A000	35	FETCH statement cannot return multiple rows		
+-- void
+declare c refcursor; x int; begin fetch 2 from c into x; end
+=> 0A000	35	FETCH statement cannot return multiple rows		
+-- void
+declare c refcursor; x int; begin fetch next c into x; end
+=> 42601	46	expected FROM or IN at or near "c"		
+-- void
+declare c refcursor; x int; begin fetch absolute 3 in c into x; fetch relative -1 from c into x; end
+=> ok
+-- void
+declare c refcursor; x int; begin fetch prior from c into x; fetch first in c into x; fetch last from c into x; end
+=> ok
+-- void
+declare c refcursor; begin move all in c; move backward all from c; move forward from c; move 3 in c; end
+=> ok
+-- void
+declare c refcursor; begin move c into x; end
+=> 42601	35	syntax error at or near "into"		
+-- void
+declare c refcursor; begin fetch c; end
+=> 42601	35	syntax error at or near ";"		
+-- void
+begin raise notice 'a % b', 1; end
+=> ok
+-- void
+begin raise notice 'a % b %%'; end
+=> 42601	0	too few parameters specified for RAISE		compilation of PL/pgSQL function "f" near line 1
+-- void
+begin raise notice 'a b', 1; end
+=> 42601	0	too many parameters specified for RAISE		compilation of PL/pgSQL function "f" near line 1
+-- void
+begin raise; raise division_by_zero; raise sqlstate '1234F'; raise using errcode = 'x', message := 'y'; end
+=> ok
+-- void
+begin raise nosuch_condition; end
+=> 42704	0	unrecognized exception condition "nosuch_condition"		compilation of PL/pgSQL function "f" near line 1
+-- void
+begin raise sqlstate 'abc'; end
+=> 42601	22	invalid SQLSTATE code at or near "'abc'"		
+-- void
+begin raise notice 'a' using nosuch = 1; end
+=> 42601	30	unrecognized RAISE statement option at or near "nosuch"		
+-- void
+begin raise notice 'a' using hint 1; end
+=> 42601	35	syntax error, expected "=" at or near "1"		
+-- void
+begin raise notice 'a' hint; end
+=> 42601	24	syntax error at or near "hint"		
+-- void
+begin assert true; assert 1 = 2, 'x'; end
+=> ok
+-- void
+begin assert ; end
+=> 42601	14	missing expression at or near ";"		
+-- void
+declare x int; begin get diagnostics x = row_count; get current diagnostics x := pg_routine_oid; end
+=> ok
+-- void
+declare x int; begin get stacked diagnostics x = row_count; end
+=> 42601	22	diagnostics item ROW_COUNT is not allowed in GET STACKED DIAGNOSTICS		
+-- void
+declare x int; begin get diagnostics x = message_text; end
+=> 42601	22	diagnostics item MESSAGE_TEXT is not allowed in GET CURRENT DIAGNOSTICS		
+-- void
+declare x int; begin get diagnostics x = nosuch; end
+=> 42601	42	unrecognized GET DIAGNOSTICS item at or near "nosuch"		
+-- void
+declare x int; begin get diagnostics y = row_count; end
+=> 42601	38	"y" is not a known variable		
+-- void
+declare x record; begin
+  get diagnostics x = row_count; end
+=> 42601	43	"x" is not a scalar variable		
+-- void
+declare x int[]; begin get diagnostics x[1] = row_count; end
+=> 42601	40	"x" is not a scalar variable		
+-- void
+declare x int; begin select 1 into x; select into strict x 1; insert into t values (1); end
+=> ok
+-- void
+declare x int; begin select 1 into x into x; end
+=> 42601	38	INTO specified more than once at or near "into"		
+-- void
+declare x int; begin select 1 into y; end
+=> 42601	36	"y" is not a known variable		
+-- void
+declare x int; r record; begin select 1 into x, r; end
+=> 42601	49	"r" is not a scalar variable		
+-- void
+declare x int; r record; begin select 1 into r, x; end
+=> 42601	47	record variable cannot be part of multiple-item INTO list		
+-- void
+declare x constant int := 1; begin select 1 into x; end
+=> 22005	50	variable "x" is declared CONSTANT		
+-- void
+begin select 1
+=> 42601	15	unexpected end of function definition at end of input		
+-- void
+begin select (1; end
+=> 42601	21	unexpected end of function definition at end of input		
+-- void
+begin select 1); end
+=> 42601	15	syntax error at or near ")"		
+-- void
+begin execute 'x' into; end
+=> 42601	23	syntax error at or near ";"		
+-- void
+declare x int; begin execute 'x' into x using 1, 2; execute 'x' using 1 into strict x; execute 'x'; end
+=> ok
+-- void
+declare x int; begin execute 'x' into x into x; end
+=> 42601	41	syntax error at or near "into"		
+-- void
+begin execute 'x' using 1 using 2; end
+=> 42601	33	syntax error at or near "2"		
+-- void
+begin execute ; end
+=> 42601	15	missing expression at or near ";"		
+-- void
+begin perform 1; perform a b c d; end
+=> 42601	30	syntax error at or near "c"		
+-- void
+begin perform ; end
+=> ok
+-- void
+begin commit; rollback; commit and chain; rollback and no chain; end
+=> ok
+-- void
+begin commit and; end
+=> 42601	17	syntax error at or near ";"		
+-- void
+begin call p(1); do $$begin end$$; end
+=> ok
+-- void
+begin null; exception when others then null; when division_by_zero or sqlstate '22012' then null; end
+=> ok
+-- void
+begin null; exception when nosuch then null; end
+=> 42704	0	unrecognized exception condition "nosuch"		compilation of PL/pgSQL function "f" near line 1
+-- void
+begin null; exception when sqlstate '1' then null; end
+=> 42601	37	invalid SQLSTATE code at or near "'1'"		
+-- void
+begin null; exception end
+=> 42601	23	syntax error at or near "end"		
+-- void
+begin null; exception when others then sqlstate := 'x'; end
+=> 22005	40	variable "sqlstate" is declared CONSTANT		
+-- void
+begin null
+=> 42601	11	syntax error at end of input		
+-- void
+begin end end
+=> 42601	11	syntax error at or near "end"		
+-- void
+begin end; end
+=> 42601	12	syntax error at or near "end"		
+-- void
+
+=> 42601	1	syntax error at end of input		
+-- void
+#variable_conflict use_column
+begin end
+=> ok
+-- void
+#variable_conflict nosuch
+begin end
+=> 42601	20	syntax error at or near "nosuch"		
+-- void
+#print_strict_params on
+begin end
+=> ok
+-- void
+#print_strict_params maybe
+begin end
+=> XX000	0	unrecognized print_strict_params option maybe		compilation of PL/pgSQL function "f" near line 1
+-- void
+#nosuch
+begin end
+=> 42601	2	syntax error at or near "nosuch"		
+-- void
+begin create function f() returns int begin atomic select 1; select case when true then 1 end; end; end
+=> ok
+-- void
+declare a int[]; r record; begin a[1] := 2; a[1:2] := '{}'; r.a.b := 1; r.a[1] := 2; end
+=> ok
+-- void
+declare r record; begin r.a := 1 r.b; end
+=> 42601	35	syntax error at or near "."		
+-- void
+begin foreach x in array '{}' loop null; end loop; end
+=> 42601	15	loop variable of FOREACH must be a known variable or list of variables		
+-- void
+declare x int; begin foreach x slice 1 in array '{}'::int[] loop null; end loop; end
+=> ok
+-- void
+declare x int; begin foreach x slice y in array '{}'::int[] loop null; end loop; end
+=> 42601	38	syntax error at or near "y"		
+-- void
+declare x int; begin foreach x in '{}' loop null; end loop; end
+=> 42601	35	syntax error at or near "'{}'"		
+-- void
+begin 'x'; end
+=> 42601	7	syntax error at or near "'x'"		
+-- void
+begin raise notice 'x
+=> 42601	20	unterminated quoted string at or near "'x"		
+-- void
+begin /* x
+=> 42601	7	unterminated /* comment at or near "/* x"		

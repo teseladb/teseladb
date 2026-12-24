@@ -1,0 +1,11 @@
+[package]
+name = "teseladb-lalrgen"
+version = "0.1.0"
+description = "Writes the tables and the actions of an LALR(1) parser from a grammar (028 FR-002)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

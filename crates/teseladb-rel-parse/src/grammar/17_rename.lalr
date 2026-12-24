@@ -1,0 +1,714 @@
+// RENAME.
+
+%type <Node> RenameStmt
+RenameStmt
+    : ALTER AGGREGATE aggregate_with_argtypes RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectAggregate,
+                    object: $3.map(|n| (*n).into()),
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER COLLATION any_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectCollation,
+                    object: list_node($3),
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER CONVERSION_P any_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectConversion,
+                    object: list_node($3),
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER DATABASE name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectDatabase,
+                    subname: $3,
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER DOMAIN_P any_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectDomain,
+                    object: list_node($3),
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER DOMAIN_P any_name RENAME CONSTRAINT name TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectDomconstraint,
+                    object: list_node($3),
+                    subname: $6,
+                    newname: $8,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER FOREIGN DATA_P WRAPPER name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectFdw,
+                    object: Some(string($5)),
+                    newname: $8,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER FUNCTION function_with_argtypes RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectFunction,
+                    object: $3.map(|n| (*n).into()),
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER GROUP_P RoleId RENAME TO RoleId
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectRole,
+                    subname: $3,
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER opt_procedural LANGUAGE name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectLanguage,
+                    object: Some(string($4)),
+                    newname: $7,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER OPERATOR CLASS any_name USING name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectOpclass,
+                    object: list_node(lcons(string($6), $4)),
+                    newname: $9,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER OPERATOR FAMILY any_name USING name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectOpfamily,
+                    object: list_node(lcons(string($6), $4)),
+                    newname: $9,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER POLICY name ON qualified_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectPolicy,
+                    relation: $5,
+                    subname: $3,
+                    newname: $8,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER POLICY IF_P EXISTS name ON qualified_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectPolicy,
+                    relation: $7,
+                    subname: $5,
+                    newname: $10,
+                    missing_ok: true,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER PROCEDURE function_with_argtypes RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectProcedure,
+                    object: $3.map(|n| (*n).into()),
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER PUBLICATION name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectPublication,
+                    object: Some(string($3)),
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER ROUTINE function_with_argtypes RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectRoutine,
+                    object: $3.map(|n| (*n).into()),
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SCHEMA name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectSchema,
+                    subname: $3,
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SERVER name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectForeignServer,
+                    object: Some(string($3)),
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SUBSCRIPTION name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectSubscription,
+                    object: Some(string($3)),
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TABLE relation_expr RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectTable,
+                    relation: $3,
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TABLE IF_P EXISTS relation_expr RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectTable,
+                    relation: $5,
+                    newname: $8,
+                    missing_ok: true,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SEQUENCE qualified_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectSequence,
+                    relation: $3,
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SEQUENCE IF_P EXISTS qualified_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectSequence,
+                    relation: $5,
+                    newname: $8,
+                    missing_ok: true,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER VIEW qualified_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectView,
+                    relation: $3,
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER VIEW IF_P EXISTS qualified_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectView,
+                    relation: $5,
+                    newname: $8,
+                    missing_ok: true,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER MATERIALIZED VIEW qualified_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectMatview,
+                    relation: $4,
+                    newname: $7,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER MATERIALIZED VIEW IF_P EXISTS qualified_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectMatview,
+                    relation: $6,
+                    newname: $9,
+                    missing_ok: true,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER INDEX qualified_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectIndex,
+                    relation: $3,
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER INDEX IF_P EXISTS qualified_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectIndex,
+                    relation: $5,
+                    newname: $8,
+                    missing_ok: true,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER FOREIGN TABLE relation_expr RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectForeignTable,
+                    relation: $4,
+                    newname: $7,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER FOREIGN TABLE IF_P EXISTS relation_expr RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectForeignTable,
+                    relation: $6,
+                    newname: $9,
+                    missing_ok: true,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TABLE relation_expr RENAME opt_column name TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectColumn,
+                    relation_type: ObjectType::ObjectTable,
+                    relation: $3,
+                    subname: $6,
+                    newname: $8,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TABLE IF_P EXISTS relation_expr RENAME opt_column name TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectColumn,
+                    relation_type: ObjectType::ObjectTable,
+                    relation: $5,
+                    subname: $8,
+                    newname: $10,
+                    missing_ok: true,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER VIEW qualified_name RENAME opt_column name TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectColumn,
+                    relation_type: ObjectType::ObjectView,
+                    relation: $3,
+                    subname: $6,
+                    newname: $8,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER VIEW IF_P EXISTS qualified_name RENAME opt_column name TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectColumn,
+                    relation_type: ObjectType::ObjectView,
+                    relation: $5,
+                    subname: $8,
+                    newname: $10,
+                    missing_ok: true,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER MATERIALIZED VIEW qualified_name RENAME opt_column name TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectColumn,
+                    relation_type: ObjectType::ObjectMatview,
+                    relation: $4,
+                    subname: $7,
+                    newname: $9,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER MATERIALIZED VIEW IF_P EXISTS qualified_name RENAME opt_column name TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectColumn,
+                    relation_type: ObjectType::ObjectMatview,
+                    relation: $6,
+                    subname: $9,
+                    newname: $11,
+                    missing_ok: true,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TABLE relation_expr RENAME CONSTRAINT name TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectTabconstraint,
+                    relation: $3,
+                    subname: $6,
+                    newname: $8,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TABLE IF_P EXISTS relation_expr RENAME CONSTRAINT name TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectTabconstraint,
+                    relation: $5,
+                    subname: $8,
+                    newname: $10,
+                    missing_ok: true,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER FOREIGN TABLE relation_expr RENAME opt_column name TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectColumn,
+                    relation_type: ObjectType::ObjectForeignTable,
+                    relation: $4,
+                    subname: $7,
+                    newname: $9,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER FOREIGN TABLE IF_P EXISTS relation_expr RENAME opt_column name TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectColumn,
+                    relation_type: ObjectType::ObjectForeignTable,
+                    relation: $6,
+                    subname: $9,
+                    newname: $11,
+                    missing_ok: true,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER RULE name ON qualified_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectRule,
+                    relation: $5,
+                    subname: $3,
+                    newname: $8,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TRIGGER name ON qualified_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectTrigger,
+                    relation: $5,
+                    subname: $3,
+                    newname: $8,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER EVENT TRIGGER name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectEventTrigger,
+                    object: Some(string($4)),
+                    newname: $7,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER ROLE RoleId RENAME TO RoleId
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectRole,
+                    subname: $3,
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER USER RoleId RENAME TO RoleId
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectRole,
+                    subname: $3,
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TABLESPACE name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectTablespace,
+                    subname: $3,
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER STATISTICS any_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectStatisticExt,
+                    object: list_node($3),
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TEXT_P SEARCH PARSER any_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectTsparser,
+                    object: list_node($5),
+                    newname: $8,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TEXT_P SEARCH DICTIONARY any_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectTsdictionary,
+                    object: list_node($5),
+                    newname: $8,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TEXT_P SEARCH TEMPLATE any_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectTstemplate,
+                    object: list_node($5),
+                    newname: $8,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TEXT_P SEARCH CONFIGURATION any_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectTsconfiguration,
+                    object: list_node($5),
+                    newname: $8,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TYPE_P any_name RENAME TO name
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectType,
+                    object: list_node($3),
+                    newname: $6,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TYPE_P any_name RENAME ATTRIBUTE name TO name opt_drop_behavior
+        {
+            Some(
+                RenameStmt {
+                    rename_type: ObjectType::ObjectAttribute,
+                    relation_type: ObjectType::ObjectType,
+                    relation: Some(Box::new(p.range_var_from_any_name($3, @3)?)),
+                    subname: $6,
+                    newname: $8,
+                    behavior: $9,
+                    ..RenameStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+opt_column
+    : COLUMN
+    | %empty
+    ;
+
+%type <Int> opt_set_data
+opt_set_data
+    : SET DATA_P { 1 }
+    | %empty { 0 }
+    ;

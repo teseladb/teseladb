@@ -1,0 +1,863 @@
+-- 
+declare a int := 0;
+begin
+  perform 1/a;
+end
+=> ERROR	22012	division by zero			SQL statement "SELECT 1/a"\nPL/pgSQL function inline_code_block line 4 at PERFORM							
+-- 
+declare a int := 0; b int;
+begin
+  select 1/a into b;
+end
+=> ERROR	22012	division by zero			SQL statement "select 1/a"\nPL/pgSQL function inline_code_block line 4 at SQL statement							
+-- 
+declare a int := 0; b int;
+begin
+  b := 1/a;
+end
+=> ERROR	22012	division by zero			PL/pgSQL function inline_code_block line 4 at assignment							
+-- 
+declare
+  a int := 0;
+  b int := 1/a;
+begin
+end
+=> ERROR	22012	division by zero			PL/pgSQL function inline_code_block line 4 during statement block local variable initialization							
+-- 
+declare c refcursor;
+begin
+  open c for execute 'values (1),(2),(3)';
+  raise notice '%', c is null;
+  close c;
+  close c;
+end
+=> NOTICE	00000	f			PL/pgSQL function inline_code_block line 5 at RAISE							
+=> ERROR	34000	cursor "<unnamed portal 1>" does not exist			PL/pgSQL function inline_code_block line 7 at CLOSE							
+-- 
+declare c refcursor;
+begin
+  close c;
+end
+=> ERROR	22004	cursor variable "c" is null			PL/pgSQL function inline_code_block line 4 at CLOSE							
+-- 
+declare c refcursor := 'x';
+begin
+  fetch c into c;
+end
+=> ERROR	34000	cursor "x" does not exist			PL/pgSQL function inline_code_block line 4 at FETCH							
+-- 
+declare c refcursor := 'x';
+begin
+  open c for select 1;
+  raise notice '%', c;
+  open c for select 1;
+end
+=> NOTICE	00000	x			PL/pgSQL function inline_code_block line 5 at RAISE							
+=> ERROR	42P03	cursor "x" already in use			PL/pgSQL function inline_code_block line 6 at OPEN							
+-- 
+declare a int := 0; r record;
+begin
+  for r in select 1/a loop end loop;
+end
+=> ERROR	22012	division by zero			SQL statement "select 1/a"\nPL/pgSQL function inline_code_block line 4 at FOR over SELECT rows							
+-- 
+declare a int := 0; b int;
+begin
+  if 1/a > 0 then b := 1; end if;
+end
+=> ERROR	22012	division by zero			PL/pgSQL function inline_code_block line 4 at IF							
+-- 
+declare a int;
+begin
+  execute '' into a;
+end
+=> ERROR	42601	INTO used with a command that cannot return data			PL/pgSQL function inline_code_block line 4 at EXECUTE							
+-- 
+declare a text; b text;
+begin
+  begin
+    perform 1/0;
+  exception when others then
+    get stacked diagnostics a = pg_exception_context, b = returned_sqlstate;
+    raise notice '% | %', a, b;
+    raise;
+  end;
+end
+=> NOTICE	00000	SQL statement "SELECT 1/0"\nPL/pgSQL function inline_code_block line 5 at PERFORM | 22012			PL/pgSQL function inline_code_block line 8 at RAISE							
+=> ERROR	22012	division by zero			SQL statement "SELECT 1/0"\nPL/pgSQL function inline_code_block line 5 at PERFORM							
+-- 
+declare a text;
+begin
+  get diagnostics a = pg_context;
+  raise notice '%', a;
+end
+=> NOTICE	00000	PL/pgSQL function inline_code_block line 4 at GET DIAGNOSTICS			PL/pgSQL function inline_code_block line 5 at RAISE							
+-- 
+begin
+  begin
+    raise exception 'custom %', 1 using errcode = '22012', detail = 'd', hint = 'h',
+      column = 'c', constraint = 'k', datatype = 'dt', table = 't', schema = 's';
+  exception when division_by_zero then
+    raise notice '% % %', sqlstate, sqlerrm, 'x';
+    raise;
+  end;
+end
+=> NOTICE	00000	22012 custom 1 x			PL/pgSQL function inline_code_block line 7 at RAISE							
+=> ERROR	22012	custom 1	d	h	PL/pgSQL function inline_code_block line 4 at RAISE	c	k	dt	t	s		
+-- 
+declare a text; b text; c text; d text; e text; f text; g text; h text;
+begin
+  raise exception 'custom %', 1 using errcode = '22012', detail = 'd', hint = 'h',
+      column = 'c', constraint = 'k', datatype = 'dt', table = 't', schema = 's';
+exception when others then
+  get stacked diagnostics a = message_text, b = pg_exception_detail, c = pg_exception_hint,
+    d = column_name, e = constraint_name, f = pg_datatype_name, g = table_name, h = schema_name;
+  raise notice '% % % % % % % %', a, b, c, d, e, f, g, h;
+end
+=> NOTICE	00000	custom 1 d h c k dt t s			PL/pgSQL function inline_code_block line 9 at RAISE							
+-- 
+declare a text;
+begin
+  raise exception 'x';
+exception when others then
+  get stacked diagnostics a = pg_exception_detail;
+  raise notice '[%]', a;
+end
+=> NOTICE	00000	[]			PL/pgSQL function inline_code_block line 7 at RAISE							
+-- 
+declare a text;
+begin
+  get stacked diagnostics a = message_text;
+end
+=> ERROR	0Z002	GET STACKED DIAGNOSTICS cannot be used outside an exception handler			PL/pgSQL function inline_code_block line 4 at GET STACKED DIAGNOSTICS							
+-- 
+begin
+  raise;
+end
+=> ERROR	0Z002	RAISE without parameters cannot be used outside an exception handler			PL/pgSQL function inline_code_block line 3 at RAISE							
+-- 
+begin
+  raise division_by_zero;
+end
+=> ERROR	22012	division_by_zero			PL/pgSQL function inline_code_block line 3 at RAISE							
+-- 
+begin
+  raise sqlstate '1234F';
+end
+=> ERROR	1234F	1234F			PL/pgSQL function inline_code_block line 3 at RAISE							
+-- 
+begin
+  raise unique_violation using message = 'mine';
+end
+=> ERROR	23505	mine			PL/pgSQL function inline_code_block line 3 at RAISE							
+-- 
+begin
+  raise 'a' using message = 'b';
+end
+=> ERROR	42601	RAISE option already specified: MESSAGE			PL/pgSQL function inline_code_block line 3 at RAISE							
+-- 
+begin
+  raise division_by_zero using errcode = '22000';
+end
+=> ERROR	42601	RAISE option already specified: ERRCODE			PL/pgSQL function inline_code_block line 3 at RAISE							
+-- 
+begin
+  raise exception 'a' using detail = 'b', detail = 'c';
+end
+=> ERROR	42601	RAISE option already specified: DETAIL			PL/pgSQL function inline_code_block line 3 at RAISE							
+-- 
+begin
+  raise exception 'a' using detail = null;
+end
+=> ERROR	22004	RAISE statement option cannot be null			PL/pgSQL function inline_code_block line 3 at RAISE							
+-- 
+begin
+  raise exception using errcode = 'nosuch';
+end
+=> ERROR	42704	unrecognized exception condition "nosuch"			PL/pgSQL function inline_code_block line 3 at RAISE							
+-- 
+begin
+  raise exception 'a' using errcode = 'unique_violation';
+end
+=> ERROR	23505	a			PL/pgSQL function inline_code_block line 3 at RAISE							
+-- 
+begin
+  raise notice using message = 'only', hint = 'hh';
+end
+=> NOTICE	00000	only		hh	PL/pgSQL function inline_code_block line 3 at RAISE							
+-- 
+begin
+  raise warning 'w';
+  raise info 'i';
+  raise log 'l';
+  raise debug 'd';
+  raise notice 'n %% %', null::int;
+end
+=> WARNING	01000	w			PL/pgSQL function inline_code_block line 3 at RAISE							
+=> INFO	00000	i			PL/pgSQL function inline_code_block line 4 at RAISE							
+=> NOTICE	00000	n % <NULL>			PL/pgSQL function inline_code_block line 7 at RAISE							
+-- 
+begin
+  raise notice '%', 1/0;
+end
+=> ERROR	22012	division by zero			PL/pgSQL expression "1/0"\nPL/pgSQL function inline_code_block line 3 at RAISE							
+-- 
+declare v int := 1;
+begin
+  begin
+    v := 2;
+    perform 1/0;
+  exception when division_by_zero then
+    raise notice 'caught %', v;
+  end;
+  raise notice 'after % %', v, found;
+end
+=> NOTICE	00000	caught 2			PL/pgSQL function inline_code_block line 8 at RAISE							
+=> NOTICE	00000	after 2 f			PL/pgSQL function inline_code_block line 10 at RAISE							
+-- 
+begin
+  begin
+    perform 1/0;
+  exception when unique_violation then
+    raise notice 'no';
+  end;
+end
+=> ERROR	22012	division by zero			SQL statement "SELECT 1/0"\nPL/pgSQL function inline_code_block line 4 at PERFORM							
+-- 
+begin
+  begin
+    perform 1/0;
+  exception when data_exception then
+    raise notice 'class % %', sqlstate, sqlerrm;
+  end;
+end
+=> NOTICE	00000	class 22012 division by zero			PL/pgSQL function inline_code_block line 6 at RAISE							
+-- 
+begin
+  begin
+    perform 1/0;
+  exception when others then
+    perform 2/0;
+  end;
+end
+=> ERROR	22012	division by zero			SQL statement "SELECT 2/0"\nPL/pgSQL function inline_code_block line 6 at PERFORM							
+-- 
+begin
+  assert 1 = 2;
+exception when others then
+  raise notice 'no';
+end
+=> ERROR	P0004	assertion failed			PL/pgSQL function inline_code_block line 3 at ASSERT							
+-- 
+begin
+  assert 1 = 2, 'message';
+exception when assert_failure then
+  raise notice '% %', sqlstate, sqlerrm;
+end
+=> NOTICE	00000	P0004 message			PL/pgSQL function inline_code_block line 5 at RAISE							
+-- plpgsql.check_asserts=off
+begin
+  assert 1/0 = 2;
+  raise notice 'went on';
+end
+=> NOTICE	00000	went on			PL/pgSQL function inline_code_block line 4 at RAISE							
+-- 
+begin
+  assert null::bool, null::text;
+end
+=> ERROR	P0004	assertion failed			PL/pgSQL function inline_code_block line 3 at ASSERT							
+-- 
+begin
+  for i in 1..3 loop
+    raise notice '%', i;
+  end loop;
+  raise notice '%', found;
+  for i in reverse 10..1 by 4 loop
+    raise notice '%', i;
+  end loop;
+  for i in 3..1 loop
+    raise notice 'never';
+  end loop;
+  raise notice '%', found;
+end
+=> NOTICE	00000	1			PL/pgSQL function inline_code_block line 4 at RAISE							
+=> NOTICE	00000	2			PL/pgSQL function inline_code_block line 4 at RAISE							
+=> NOTICE	00000	3			PL/pgSQL function inline_code_block line 4 at RAISE							
+=> NOTICE	00000	t			PL/pgSQL function inline_code_block line 6 at RAISE							
+=> NOTICE	00000	10			PL/pgSQL function inline_code_block line 8 at RAISE							
+=> NOTICE	00000	6			PL/pgSQL function inline_code_block line 8 at RAISE							
+=> NOTICE	00000	2			PL/pgSQL function inline_code_block line 8 at RAISE							
+=> NOTICE	00000	f			PL/pgSQL function inline_code_block line 13 at RAISE							
+-- 
+begin
+  for i in 2147483646..2147483647 loop
+    raise notice '%', i;
+  end loop;
+end
+=> NOTICE	00000	2147483646			PL/pgSQL function inline_code_block line 4 at RAISE							
+=> NOTICE	00000	2147483647			PL/pgSQL function inline_code_block line 4 at RAISE							
+-- 
+begin
+  for i in 1..3 by 0 loop null; end loop;
+end
+=> ERROR	22023	BY value of FOR loop must be greater than zero			PL/pgSQL function inline_code_block line 3 at FOR with integer loop variable							
+-- 
+begin
+  for i in null..3 loop null; end loop;
+end
+=> ERROR	22004	lower bound of FOR loop cannot be null			PL/pgSQL function inline_code_block line 3 at FOR with integer loop variable							
+-- 
+begin
+  for i in 1..null loop null; end loop;
+end
+=> ERROR	22004	upper bound of FOR loop cannot be null			PL/pgSQL function inline_code_block line 3 at FOR with integer loop variable							
+-- 
+begin
+  for i in 1..2 by null loop null; end loop;
+end
+=> ERROR	22004	BY value of FOR loop cannot be null			PL/pgSQL function inline_code_block line 3 at FOR with integer loop variable							
+-- 
+begin
+  for i in 1..'x' loop null; end loop;
+end
+=> ERROR	22P02	invalid input syntax for type integer: "x"			PL/pgSQL function inline_code_block line 3 at FOR with integer loop variable							
+-- 
+declare i int := 0;
+begin
+  <<outer>>
+  loop
+    i := i + 1;
+    <<inner>>
+    loop
+      exit outer when i > 3;
+      continue outer when i = 2;
+      exit;
+    end loop;
+    raise notice '%', i;
+  end loop;
+  raise notice 'end %', i;
+end
+=> NOTICE	00000	1			PL/pgSQL function inline_code_block line 13 at RAISE							
+=> NOTICE	00000	3			PL/pgSQL function inline_code_block line 13 at RAISE							
+=> NOTICE	00000	end 4			PL/pgSQL function inline_code_block line 15 at RAISE							
+-- 
+declare i int := 0;
+begin
+  while i < 3 loop
+    i := i + 1;
+    continue when i = 2;
+    raise notice '%', i;
+  end loop;
+  <<b>>
+  begin
+    exit b;
+    raise notice 'never';
+  end;
+  begin
+    <<c>>
+    begin
+      exit c when true;
+    end;
+    raise notice 'here';
+  end;
+end
+=> NOTICE	00000	1			PL/pgSQL function inline_code_block line 7 at RAISE							
+=> NOTICE	00000	3			PL/pgSQL function inline_code_block line 7 at RAISE							
+=> NOTICE	00000	here			PL/pgSQL function inline_code_block line 19 at RAISE							
+-- 
+begin
+  case 3
+    when 1 then raise notice 'one';
+    when 2, 3 then raise notice 'two or three';
+    else raise notice 'other';
+  end case;
+  case when 1 = 2 then null; else raise notice 'else'; end case;
+  case 'a' when 'a' then raise notice 'text'; end case;
+end
+=> NOTICE	00000	two or three			PL/pgSQL function inline_code_block line 5 at RAISE							
+=> NOTICE	00000	else			PL/pgSQL function inline_code_block line 8 at RAISE							
+=> NOTICE	00000	text			PL/pgSQL function inline_code_block line 9 at RAISE							
+-- 
+begin
+  case 5 when 1 then null; end case;
+end
+=> ERROR	20000	case not found		CASE statement is missing ELSE part.	PL/pgSQL function inline_code_block line 3 at CASE							
+-- 
+begin
+  case when false then null; end case;
+end
+=> ERROR	20000	case not found		CASE statement is missing ELSE part.	PL/pgSQL function inline_code_block line 3 at CASE							
+-- 
+declare x int; y int;
+begin
+  select 1, 2 into x, y;
+  raise notice '% %', x, y;
+  select 1 into x, y;
+  raise notice '% %', x, y;
+  select 1, 2, 3 into x, y;
+  raise notice '% % %', x, y, found;
+  select 1 where false into x;
+  raise notice '% %', x, found;
+end
+=> NOTICE	00000	1 2			PL/pgSQL function inline_code_block line 5 at RAISE							
+=> NOTICE	00000	1 <NULL>			PL/pgSQL function inline_code_block line 7 at RAISE							
+=> NOTICE	00000	1 2 t			PL/pgSQL function inline_code_block line 9 at RAISE							
+=> NOTICE	00000	<NULL> f			PL/pgSQL function inline_code_block line 11 at RAISE							
+-- 
+declare x int;
+begin
+  select 1 where false into strict x;
+end
+=> ERROR	P0002	query returned no rows			PL/pgSQL function inline_code_block line 4 at SQL statement							
+-- 
+declare x int;
+begin
+  values (1), (2) into strict x;
+end
+=> ERROR	P0003	query returned more than one row		Make sure the query returns a single row, or use LIMIT 1.	PL/pgSQL function inline_code_block line 4 at SQL statement							
+-- 
+declare x int;
+begin
+  values (1), (2) into x;
+  raise notice '%', x;
+  execute 'values (3), (4)' into x;
+  raise notice '%', x;
+  execute 'values (3), (4)' into strict x;
+end
+=> NOTICE	00000	1			PL/pgSQL function inline_code_block line 5 at RAISE							
+=> NOTICE	00000	3			PL/pgSQL function inline_code_block line 7 at RAISE							
+=> ERROR	P0003	query returned more than one row			PL/pgSQL function inline_code_block line 8 at EXECUTE							
+-- 
+declare x int;
+begin
+  execute 'select 1 where false' into strict x;
+end
+=> ERROR	P0002	query returned no rows			PL/pgSQL function inline_code_block line 4 at EXECUTE							
+-- 
+#print_strict_params on
+declare x int; p1 int := 2; p3 text := 'it''s'; n int;
+begin
+  select 1 where p1 = 3 and p3 = 'a' and n = 1 into strict x;
+end
+=> ERROR	P0002	query returned no rows	parameters: p1 = '2', p3 = 'it''s', n = NULL		PL/pgSQL function inline_code_block line 5 at SQL statement							
+-- 
+#print_strict_params on
+declare x int;
+begin
+  execute 'select 1 where $1 = 3 and $2 = ''b''' into strict x using 2, 'it''s';
+end
+=> ERROR	P0002	query returned no rows	parameters: $1 = '2', $2 = 'it''s'		PL/pgSQL function inline_code_block line 5 at EXECUTE							
+-- 
+#print_strict_params on
+declare x int;
+begin
+  select 1 where false into strict x;
+end
+=> ERROR	P0002	query returned no rows			PL/pgSQL function inline_code_block line 5 at SQL statement							
+-- plpgsql.extra_errors=all
+declare x int; y int;
+begin
+  select 1, 2 into x, y;
+  select 1 into x, y;
+end
+=> ERROR	42804	number of source and target fields in assignment does not match	strict_multi_assignment check of extra_errors is active.	Make sure the query returns the exact list of columns.	PL/pgSQL function inline_code_block line 5 at SQL statement							
+-- plpgsql.extra_warnings=all
+declare x int; y int;
+begin
+  select 1 into x, y;
+  select 1, 2, 3 into x, y;
+  values (1, 2), (3, 4) into x, y;
+  raise notice '% %', x, y;
+end
+=> WARNING	42804	number of source and target fields in assignment does not match	strict_multi_assignment check of extra_warnings is active.	Make sure the query returns the exact list of columns.	PL/pgSQL function inline_code_block line 4 at SQL statement							
+=> WARNING	42804	number of source and target fields in assignment does not match	strict_multi_assignment check of extra_warnings is active.	Make sure the query returns the exact list of columns.	PL/pgSQL function inline_code_block line 5 at SQL statement							
+=> WARNING	P0003	query returned more than one row		Make sure the query returns a single row, or use LIMIT 1.	PL/pgSQL function inline_code_block line 6 at SQL statement							
+=> NOTICE	00000	1 2			PL/pgSQL function inline_code_block line 7 at RAISE							
+-- plpgsql.extra_errors=too_many_rows
+declare x int; y int;
+begin
+  values (1, 2), (3, 4) into x, y;
+end
+=> ERROR	P0003	query returned more than one row		Make sure the query returns a single row, or use LIMIT 1.	PL/pgSQL function inline_code_block line 4 at SQL statement							
+-- 
+begin
+  select 1;
+end
+=> ERROR	42601	query has no destination for result data		If you want to discard the results of a SELECT, use PERFORM instead.	PL/pgSQL function inline_code_block line 3 at SQL statement							
+-- 
+begin
+  values (1);
+end
+=> ERROR	42601	query has no destination for result data		If you want to discard the results of a SELECT, use PERFORM instead.	PL/pgSQL function inline_code_block line 3 at SQL statement							
+-- 
+declare r record;
+begin
+  raise notice '%', r;
+  r := row(1, 'a'::text);
+  raise notice '% % %', r, r.f1, r.f2;
+  r.f1 := 7;
+  raise notice '%', r;
+  select 3 as a, 'x' as b into r;
+  raise notice '% %', r.a, r;
+  r := null;
+  raise notice '%', r;
+end
+=> NOTICE	00000	<NULL>			PL/pgSQL function inline_code_block line 4 at RAISE							
+=> NOTICE	00000	(1,a) 1 a			PL/pgSQL function inline_code_block line 6 at RAISE							
+=> NOTICE	00000	(7,a)			PL/pgSQL function inline_code_block line 8 at RAISE							
+=> NOTICE	00000	3 (3,x)			PL/pgSQL function inline_code_block line 10 at RAISE							
+=> NOTICE	00000	<NULL>			PL/pgSQL function inline_code_block line 12 at RAISE							
+-- 
+declare r record;
+begin
+  raise notice '%', r.a;
+end
+=> ERROR	55000	record "r" is not assigned yet	The tuple structure of a not-yet-assigned record is indeterminate.		PL/pgSQL expression "r.a"\nPL/pgSQL function inline_code_block line 4 at RAISE							
+-- 
+declare r record;
+begin
+  r.a := 1;
+end
+=> ERROR	55000	record "r" is not assigned yet	The tuple structure of a not-yet-assigned record is indeterminate.		PL/pgSQL assignment "r.a := 1"\nPL/pgSQL function inline_code_block line 4 at assignment							
+-- 
+declare r record;
+begin
+  select 1 as a into r;
+  raise notice '%', r.b;
+end
+=> ERROR	42703	record "r" has no field "b"			PL/pgSQL expression "r.b"\nPL/pgSQL function inline_code_block line 5 at RAISE							
+-- 
+declare r record;
+begin
+  select 1 as a into r;
+  r.b := 2;
+end
+=> ERROR	42703	record "r" has no field "b"			PL/pgSQL assignment "r.b := 2"\nPL/pgSQL function inline_code_block line 5 at assignment							
+-- 
+declare r record;
+begin
+  r := 1;
+end
+=> ERROR	0A000	input of anonymous composite types is not implemented			PL/pgSQL function inline_code_block line 4 at assignment							
+-- 
+declare r record; x int; y text;
+begin
+  for r in values (1, 'a'), (2, 'b') loop
+    raise notice '% %', r.column1, r.column2;
+  end loop;
+  raise notice '% %', found, r;
+  for x, y in execute 'values (1, ''c''), (2, ''d'')' loop
+    raise notice '% %', x, y;
+    exit when x = 1;
+  end loop;
+  for r in select 1 as a where false loop null; end loop;
+  raise notice '% %', found, r;
+end
+=> NOTICE	00000	1 a			PL/pgSQL function inline_code_block line 5 at RAISE							
+=> NOTICE	00000	2 b			PL/pgSQL function inline_code_block line 5 at RAISE							
+=> NOTICE	00000	t (2,b)			PL/pgSQL function inline_code_block line 7 at RAISE							
+=> NOTICE	00000	1 c			PL/pgSQL function inline_code_block line 9 at RAISE							
+=> NOTICE	00000	f ()			PL/pgSQL function inline_code_block line 13 at RAISE							
+-- 
+declare r record;
+begin
+  for r in execute null loop null; end loop;
+end
+=> ERROR	22004	query string argument of EXECUTE is null			PL/pgSQL function inline_code_block line 4 at FOR over EXECUTE statement							
+-- 
+begin
+  execute null;
+end
+=> ERROR	22004	query string argument of EXECUTE is null			PL/pgSQL function inline_code_block line 3 at EXECUTE							
+-- 
+declare c cursor (a int, b int) for select a + b as s; x int;
+begin
+  open c(1, 2);
+  fetch c into x;
+  raise notice '% %', x, found;
+  fetch c into x;
+  raise notice '% %', x, found;
+  close c;
+  open c(b := 10, a := 20);
+  fetch c into x;
+  raise notice '%', x;
+  close c;
+  for r in c(3, 4) loop
+    raise notice '%', r.s;
+  end loop;
+end
+=> NOTICE	00000	3 t			PL/pgSQL function inline_code_block line 6 at RAISE							
+=> NOTICE	00000	<NULL> f			PL/pgSQL function inline_code_block line 8 at RAISE							
+=> NOTICE	00000	30			PL/pgSQL function inline_code_block line 12 at RAISE							
+=> NOTICE	00000	7			PL/pgSQL function inline_code_block line 15 at RAISE							
+-- 
+declare c scroll cursor for values (1), (2), (3), (4), (5); x int; n int;
+begin
+  open c;
+  fetch last from c into x; raise notice '%', x;
+  fetch prior from c into x; raise notice '%', x;
+  fetch first from c into x; raise notice '%', x;
+  fetch relative 2 from c into x; raise notice '%', x;
+  fetch absolute 2 from c into x; raise notice '%', x;
+  fetch absolute -1 from c into x; raise notice '%', x;
+  move backward 2 from c; get diagnostics n = row_count; raise notice '% %', n, found;
+  fetch c into x; raise notice '%', x;
+  move forward all in c; get diagnostics n = row_count; raise notice '% %', n, found;
+  fetch c into x; raise notice '% %', x, found;
+  fetch absolute null from c into x;
+end
+=> NOTICE	00000	5			PL/pgSQL function inline_code_block line 5 at RAISE							
+=> NOTICE	00000	4			PL/pgSQL function inline_code_block line 6 at RAISE							
+=> NOTICE	00000	1			PL/pgSQL function inline_code_block line 7 at RAISE							
+=> NOTICE	00000	3			PL/pgSQL function inline_code_block line 8 at RAISE							
+=> NOTICE	00000	2			PL/pgSQL function inline_code_block line 9 at RAISE							
+=> NOTICE	00000	5			PL/pgSQL function inline_code_block line 10 at RAISE							
+=> NOTICE	00000	2 t			PL/pgSQL function inline_code_block line 11 at RAISE							
+=> NOTICE	00000	4			PL/pgSQL function inline_code_block line 12 at RAISE							
+=> NOTICE	00000	1 t			PL/pgSQL function inline_code_block line 13 at RAISE							
+=> NOTICE	00000	<NULL> f			PL/pgSQL function inline_code_block line 14 at RAISE							
+=> ERROR	22004	relative or absolute cursor position is null			PL/pgSQL function inline_code_block line 15 at FETCH							
+-- 
+declare c no scroll cursor for values (1), (2); x int;
+begin
+  open c;
+  move 2 in c;
+  fetch backward from c into x;
+end
+=> ERROR	55000	cursor can only scan forward		Declare it with SCROLL option to enable backward scan.	PL/pgSQL function inline_code_block line 6 at FETCH							
+-- 
+declare x int; a int[] := array[1, 2, 3];
+begin
+  foreach x in array a loop
+    raise notice '%', x;
+  end loop;
+  raise notice '%', found;
+end
+=> NOTICE	00000	1			PL/pgSQL function inline_code_block line 5 at RAISE							
+=> NOTICE	00000	2			PL/pgSQL function inline_code_block line 5 at RAISE							
+=> NOTICE	00000	3			PL/pgSQL function inline_code_block line 5 at RAISE							
+=> NOTICE	00000	t			PL/pgSQL function inline_code_block line 7 at RAISE							
+-- 
+declare x int[]; a int[] := array[1, 2, 3];
+begin
+  foreach x slice 1 in array a loop
+    raise notice '%', x;
+  end loop;
+end
+=> NOTICE	00000	{1,2,3}			PL/pgSQL function inline_code_block line 5 at RAISE							
+-- 
+declare x int[]; a int[] := array[1, 2, 3];
+begin
+  foreach x slice 2 in array a loop null; end loop;
+end
+=> ERROR	2202E	slice dimension (2) is out of the valid range 0..1			PL/pgSQL function inline_code_block line 4 at FOREACH over array							
+-- 
+declare x int; a int[] := array[1, 2, 3];
+begin
+  foreach x slice 1 in array a loop null; end loop;
+end
+=> ERROR	42804	FOREACH ... SLICE loop variable must be of an array type			PL/pgSQL function inline_code_block line 4 at FOREACH over array							
+-- 
+declare x int[]; a int[] := array[1, 2, 3];
+begin
+  foreach x in array a loop null; end loop;
+end
+=> ERROR	42804	FOREACH loop variable must not be of an array type			PL/pgSQL function inline_code_block line 4 at FOREACH over array							
+-- 
+declare x int;
+begin
+  foreach x in array 5 loop null; end loop;
+end
+=> ERROR	42804	FOREACH expression must yield an array, not type integer			PL/pgSQL function inline_code_block line 4 at FOREACH over array							
+-- 
+declare x int;
+begin
+  foreach x in array null::int[] loop null; end loop;
+end
+=> ERROR	22004	FOREACH expression must not be null			PL/pgSQL function inline_code_block line 4 at FOREACH over array							
+-- 
+declare x int not null := 1;
+begin
+  x := null;
+end
+=> ERROR	22004	null value cannot be assigned to variable "x" declared NOT NULL			PL/pgSQL function inline_code_block line 4 at assignment							
+-- 
+declare x int not null := null;
+begin
+end
+=> ERROR	22004	null value cannot be assigned to variable "x" declared NOT NULL			PL/pgSQL function inline_code_block line 2 during statement block local variable initialization							
+-- 
+declare r record not null := row(1);
+begin
+  r := null;
+end
+=> ERROR	22004	null value cannot be assigned to variable "r" declared NOT NULL			PL/pgSQL function inline_code_block line 4 at assignment							
+-- 
+declare x int;
+begin
+  x := 'abc';
+end
+=> ERROR	22P02	invalid input syntax for type integer: "abc"			PL/pgSQL function inline_code_block line 4 at assignment						6	x := 'abc'
+-- 
+declare x int; t text := 'abc';
+begin
+  x := t;
+end
+=> ERROR	22P02	invalid input syntax for type integer: "abc"			PL/pgSQL function inline_code_block line 4 at assignment							
+-- 
+declare x int; t text := '12'; b bool;
+begin
+  x := t;
+  raise notice '%', x + 1;
+  t := x;
+  b := 'true'::text;
+  raise notice '% %', t, b;
+end
+=> NOTICE	00000	13			PL/pgSQL function inline_code_block line 5 at RAISE							
+=> NOTICE	00000	12 t			PL/pgSQL function inline_code_block line 8 at RAISE							
+-- 
+declare x int := 5;
+begin
+  declare x int := x + 1;
+  begin
+    raise notice '%', x;
+  end;
+  raise notice '%', x;
+end
+=> NOTICE	00000	6			PL/pgSQL function inline_code_block line 6 at RAISE							
+=> NOTICE	00000	5			PL/pgSQL function inline_code_block line 8 at RAISE							
+-- 
+<<o>>
+declare x int := 5; r record;
+begin
+  r := row(1);
+  <<i>>
+  declare x int := 7;
+  begin
+    raise notice '% % % %', x, o.x, i.x, o.r.f1;
+    o.x := 9;
+  end;
+  raise notice '% %', x, inline_code_block.found;
+end
+=> NOTICE	00000	7 5 7 1			PL/pgSQL function inline_code_block line 9 at RAISE							
+=> NOTICE	00000	9 f			PL/pgSQL function inline_code_block line 12 at RAISE							
+-- 
+begin
+  raise notice '%', nosuch;
+end
+=> ERROR	42703	column "nosuch" does not exist			PL/pgSQL function inline_code_block line 3 at RAISE						1	nosuch
+-- 
+begin
+  perform nosuch;
+end
+=> ERROR	42703	column "nosuch" does not exist			PL/pgSQL function inline_code_block line 3 at PERFORM						8	SELECT nosuch
+-- 
+declare x int;
+begin
+  x := nosuch + 1;
+end
+=> ERROR	42703	column "nosuch" does not exist			PL/pgSQL function inline_code_block line 4 at assignment						6	x := nosuch + 1
+-- 
+declare n int;
+begin
+  perform 1;
+  get diagnostics n = row_count;
+  raise notice '% %', n, found;
+  perform 1 where false;
+  get diagnostics n = row_count;
+  raise notice '% %', n, found;
+  execute 'values (1), (2)';
+  get diagnostics n = row_count;
+  raise notice '% %', n, found;
+  get diagnostics n = pg_routine_oid;
+  raise notice '%', n;
+end
+=> NOTICE	00000	1 t			PL/pgSQL function inline_code_block line 6 at RAISE							
+=> NOTICE	00000	0 f			PL/pgSQL function inline_code_block line 9 at RAISE							
+=> NOTICE	00000	2 f			PL/pgSQL function inline_code_block line 12 at RAISE							
+=> NOTICE	00000	0			PL/pgSQL function inline_code_block line 14 at RAISE							
+-- 
+begin
+  execute 'values (1)' using 1/0;
+end
+=> ERROR	22012	division by zero			PL/pgSQL expression "1/0"\nPL/pgSQL function inline_code_block line 3 at EXECUTE							
+-- 
+declare x int;
+begin
+  execute 'select $1 + $2' into x using 1, 2;
+  raise notice '%', x;
+  execute 'select $3' into x using 1, 2;
+end
+=> NOTICE	00000	3			PL/pgSQL function inline_code_block line 5 at RAISE							
+=> ERROR	42P02	there is no parameter $3			PL/pgSQL function inline_code_block line 6 at EXECUTE						8	select $3
+-- 
+begin
+  commit;
+end
+-- 
+begin
+  begin
+    commit;
+  exception when others then
+    raise notice '% %', sqlstate, sqlerrm;
+  end;
+end
+=> NOTICE	00000	2D000 cannot commit while a subtransaction is active			PL/pgSQL function inline_code_block line 6 at RAISE							
+-- 
+begin
+  begin
+    rollback;
+  exception when others then
+    raise notice '% %', sqlstate, sqlerrm;
+  end;
+end
+=> NOTICE	00000	2D000 cannot roll back while a subtransaction is active			PL/pgSQL function inline_code_block line 6 at RAISE							
+-- 
+begin
+  if null then raise notice 'a'; elsif 1 = 1 then raise notice 'b'; else raise notice 'c'; end if;
+  if null then raise notice 'a'; else raise notice 'c'; end if;
+  if 'maybe' then null; end if;
+end
+=> NOTICE	00000	b			PL/pgSQL function inline_code_block line 3 at RAISE							
+=> NOTICE	00000	c			PL/pgSQL function inline_code_block line 4 at RAISE							
+=> ERROR	22P02	invalid input syntax for type boolean: "maybe"			PL/pgSQL function inline_code_block line 5 at IF							
+-- 
+declare a text;
+begin
+  begin
+    raise notice 'in';
+    begin
+      perform 1/0;
+    exception when unique_violation then null;
+    end;
+  exception when others then
+    get stacked diagnostics a = pg_exception_context;
+    raise notice '%', a;
+    begin
+      raise exception 'second';
+    exception when others then
+      raise notice '%', sqlerrm;
+    end;
+    raise notice '%', sqlerrm;
+  end;
+end
+=> NOTICE	00000	in			PL/pgSQL function inline_code_block line 5 at RAISE							
+=> NOTICE	00000	SQL statement "SELECT 1/0"\nPL/pgSQL function inline_code_block line 7 at PERFORM			PL/pgSQL function inline_code_block line 12 at RAISE							
+=> NOTICE	00000	second			PL/pgSQL function inline_code_block line 16 at RAISE							
+=> NOTICE	00000	division by zero			PL/pgSQL function inline_code_block line 18 at RAISE							
+-- 
+begin
+  return;
+  raise notice 'never';
+end
+-- 
+declare r record; s record;
+begin
+  r := row(1, 'a');
+  s := r;
+  r.f1 := 2;
+  raise notice '% %', r, s;
+  raise notice '%', r = null;
+end
+=> NOTICE	00000	(2,a) (1,a)			PL/pgSQL function inline_code_block line 7 at RAISE							
+=> NOTICE	00000	<NULL>			PL/pgSQL function inline_code_block line 8 at RAISE							

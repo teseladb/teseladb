@@ -74,6 +74,7 @@ impl RangeHost {
             }
             Ok(None) => {}
         }
+        self.wake_rows(&m);
         // Applied: `w: "majority"` answers now; `w: 1` and `w: <n>` once their copies are on disk.
         let reached = m.ack == AckWhen::Applied
             || core.status(m.g).is_some_and(|st| acked(m.ack, index, &st, true));
@@ -123,6 +124,11 @@ impl RangeHost {
                 self.reply(id, Err(RangeError::NotLeader { hint }));
                 return true;
             };
+            // One that waits for a row sleeps until the row changes (033 FR-004).
+            if l.rows.asleep(id, now) {
+                self.reqs.insert(id, Req::Mut(m));
+                return false;
+            }
             if !l.caught_up(core, m.g) {
                 self.reqs.insert(id, Req::Mut(m));
                 return false;
@@ -131,7 +137,10 @@ impl RangeHost {
             // the resolution of a decided transaction's intents still goes through.
             let fenced_work = match &m.work {
                 Work::Mutation(_) => true,
-                Work::Txn(op) => matches!(**op, TxnOp::PutIntents { .. } | TxnOp::OnePhase { .. }),
+                Work::Txn(op) => match &**op {
+                    TxnOp::Rows(op) => matches!(**op, crate::rows::RowOp::Write { .. }),
+                    op => matches!(op, TxnOp::PutIntents { .. } | TxnOp::OnePhase { .. }),
+                },
             };
             if fenced_work && RangeHost::fence_holds(l, core, m.g, &m.keys) {
                 self.reply(id, Err(RangeError::Fenced));

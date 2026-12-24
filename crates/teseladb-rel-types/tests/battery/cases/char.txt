@@ -1,0 +1,155 @@
+SELECT char 'c' = char 'c' AS true;
+%=
+t
+%%
+CREATE TEMP TABLE CHAR_TBL(f1 char);
+%=
+%%
+INSERT INTO CHAR_TBL (f1) VALUES ('a');
+%=
+%%
+INSERT INTO CHAR_TBL (f1) VALUES ('A');
+%=
+%%
+INSERT INTO CHAR_TBL (f1) VALUES ('1');
+%=
+%%
+INSERT INTO CHAR_TBL (f1) VALUES (2);
+%=
+%%
+INSERT INTO CHAR_TBL (f1) VALUES ('3');
+%=
+%%
+INSERT INTO CHAR_TBL (f1) VALUES ('');
+%=
+%%
+INSERT INTO CHAR_TBL (f1) VALUES ('cd');
+%=
+!22001 value too long for type character(1)
+%%
+INSERT INTO CHAR_TBL (f1) VALUES ('c     ');
+%=
+%%
+SELECT * FROM CHAR_TBL;
+%=
+a
+A
+1
+2
+3
+ 
+c
+%%
+SELECT c.*
+   FROM CHAR_TBL c
+   WHERE c.f1 <> 'a';
+%=
+A
+1
+2
+3
+ 
+c
+%%
+SELECT c.*
+   FROM CHAR_TBL c
+   WHERE c.f1 = 'a';
+%=
+a
+%%
+SELECT c.*
+   FROM CHAR_TBL c
+   WHERE c.f1 < 'a';
+%=
+A
+1
+2
+3
+ 
+%%
+SELECT c.*
+   FROM CHAR_TBL c
+   WHERE c.f1 <= 'a';
+%=
+a
+A
+1
+2
+3
+ 
+%%
+SELECT c.*
+   FROM CHAR_TBL c
+   WHERE c.f1 > 'a';
+%=
+c
+%%
+SELECT c.*
+   FROM CHAR_TBL c
+   WHERE c.f1 >= 'a';
+%=
+a
+c
+%%
+DROP TABLE CHAR_TBL;
+%=
+%%
+INSERT INTO CHAR_TBL (f1) VALUES ('abcde');
+%=
+!22001 value too long for type character(4)
+%%
+SELECT * FROM CHAR_TBL;
+%=
+a   
+ab  
+abcd
+abcd
+%%
+SELECT pg_input_is_valid('abcd  ', 'char(4)');
+%=
+t
+%%
+SELECT pg_input_is_valid('abcde', 'char(4)');
+%=
+f
+%%
+SELECT * FROM pg_input_error_info('abcde', 'char(4)');
+%=
+value too long for type character(4)|<null>|<null>|22001
+%%
+SELECT 'a'::"char";
+%=
+a
+%%
+SELECT '\101'::"char";
+%=
+A
+%%
+SELECT '\377'::"char";
+%=
+\377
+%%
+SELECT 'a'::"char"::text;
+%=
+a
+%%
+SELECT '\377'::"char"::text;
+%=
+\377
+%%
+SELECT '\000'::"char"::text;
+%=
+
+%%
+SELECT 'a'::text::"char";
+%=
+a
+%%
+SELECT '\377'::text::"char";
+%=
+\377
+%%
+SELECT ''::text::"char";
+%=
+
+%%

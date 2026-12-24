@@ -826,6 +826,7 @@ fn a_transaction_over_two_ranges_commits_and_resolves_its_intents() {
             commit_ts: commit,
             heartbeat_ts: ts(1),
             spans: vec![],
+            sql: None,
         })))
     };
     let intents = || Ok(DataReply::Remote(RemoteReply::Intents { ts: ts(3) }));
@@ -918,6 +919,7 @@ fn record(status: teseladb_range::intents::TxnStatus) -> Result<DataReply, Range
         commit_ts: ts,
         heartbeat_ts: ts,
         spans: vec![],
+        sql: None,
     })))
 }
 
@@ -1459,6 +1461,7 @@ fn a_committed_mark_moves_the_clock_of_the_node() {
         commit_ts: ahead,
         heartbeat_ts: ahead,
         spans: vec![],
+        sql: None,
     })));
     let mut b = backend(vec![committed], vec![]);
     assert!(b.cluster_mark() < ahead);

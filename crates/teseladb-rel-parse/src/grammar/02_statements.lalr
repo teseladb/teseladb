@@ -1,0 +1,768 @@
+// The statements of a text.
+
+%type <List> parse_toplevel
+parse_toplevel
+    : stmtmulti { $1 }
+    | MODE_TYPE_NAME Typename { vec![elem($2)] }
+    | MODE_PLPGSQL_EXPR PLpgSQL_Expr { vec![raw_stmt($2, @2).into()] }
+    | MODE_PLPGSQL_ASSIGN1 PLAssignStmt
+        {
+            let mut n = cast::<PLAssignStmt>($2)?;
+            n.nnames = 1;
+            vec![raw_stmt(Some(n.into()), @2).into()]
+        }
+    | MODE_PLPGSQL_ASSIGN2 PLAssignStmt
+        {
+            let mut n = cast::<PLAssignStmt>($2)?;
+            n.nnames = 2;
+            vec![raw_stmt(Some(n.into()), @2).into()]
+        }
+    | MODE_PLPGSQL_ASSIGN3 PLAssignStmt
+        {
+            let mut n = cast::<PLAssignStmt>($2)?;
+            n.nnames = 3;
+            vec![raw_stmt(Some(n.into()), @2).into()]
+        }
+    ;
+
+%type <List> stmtmulti
+stmtmulti
+    : stmtmulti ';' toplevel_stmt
+        {
+            let mut list = $1;
+            if let Some(last) = list.last_mut() {
+                end_raw_stmt(last, @2);
+            }
+            if $3.is_some() {
+                list.push(raw_stmt($3, @3).into());
+            }
+            list
+        }
+    | toplevel_stmt { if $1.is_some() { vec![raw_stmt($1, @1).into()] } else { Vec::new() } }
+    ;
+
+%type <Node> toplevel_stmt
+toplevel_stmt
+    : stmt
+    | TransactionStmtLegacy
+    ;
+
+%type <Node> stmt
+stmt
+    : AlterEventTrigStmt
+    | AlterCollationStmt
+    | AlterDatabaseStmt
+    | AlterDatabaseSetStmt
+    | AlterDefaultPrivilegesStmt
+    | AlterDomainStmt
+    | AlterEnumStmt
+    | AlterExtensionStmt
+    | AlterExtensionContentsStmt
+    | AlterFdwStmt
+    | AlterForeignServerStmt
+    | AlterFunctionStmt
+    | AlterGroupStmt
+    | AlterObjectDependsStmt
+    | AlterObjectSchemaStmt
+    | AlterOwnerStmt
+    | AlterOperatorStmt
+    | AlterTypeStmt
+    | AlterPolicyStmt
+    | AlterSeqStmt
+    | AlterSystemStmt
+    | AlterTableStmt
+    | AlterTblSpcStmt
+    | AlterCompositeTypeStmt
+    | AlterPublicationStmt
+    | AlterRoleSetStmt
+    | AlterRoleStmt
+    | AlterSubscriptionStmt
+    | AlterStatsStmt
+    | AlterTSConfigurationStmt
+    | AlterTSDictionaryStmt
+    | AlterUserMappingStmt
+    | AnalyzeStmt
+    | CallStmt
+    | CheckPointStmt
+    | ClosePortalStmt
+    | CommentStmt
+    | ConstraintsSetStmt
+    | CopyStmt
+    | CreateAmStmt
+    | CreateAsStmt
+    | CreateAssertionStmt
+    | CreateCastStmt
+    | CreateConversionStmt
+    | CreateDomainStmt
+    | CreateExtensionStmt
+    | CreateFdwStmt
+    | CreateForeignServerStmt
+    | CreateForeignTableStmt
+    | CreateFunctionStmt
+    | CreateGroupStmt
+    | CreateMatViewStmt
+    | CreateOpClassStmt
+    | CreateOpFamilyStmt
+    | CreatePublicationStmt
+    | AlterOpFamilyStmt
+    | CreatePolicyStmt
+    | CreatePLangStmt
+    | CreateSchemaStmt
+    | CreateSeqStmt
+    | CreateStmt
+    | CreateSubscriptionStmt
+    | CreateStatsStmt
+    | CreateTableSpaceStmt
+    | CreateTransformStmt
+    | CreateTrigStmt
+    | CreateEventTrigStmt
+    | CreateRoleStmt
+    | CreateUserStmt
+    | CreateUserMappingStmt
+    | CreatedbStmt
+    | DeallocateStmt
+    | DeclareCursorStmt
+    | DefineStmt
+    | DeleteStmt
+    | DiscardStmt
+    | DoStmt
+    | DropCastStmt
+    | DropOpClassStmt
+    | DropOpFamilyStmt
+    | DropOwnedStmt
+    | DropStmt
+    | DropSubscriptionStmt
+    | DropTableSpaceStmt
+    | DropTransformStmt
+    | DropRoleStmt
+    | DropUserMappingStmt
+    | DropdbStmt
+    | ExecuteStmt
+    | ExplainStmt
+    | FetchStmt
+    | GrantStmt
+    | GrantRoleStmt
+    | ImportForeignSchemaStmt
+    | IndexStmt
+    | InsertStmt
+    | ListenStmt
+    | RefreshMatViewStmt
+    | LoadStmt
+    | LockStmt
+    | MergeStmt
+    | NotifyStmt
+    | PrepareStmt
+    | ReassignOwnedStmt
+    | ReindexStmt
+    | RemoveAggrStmt
+    | RemoveFuncStmt
+    | RemoveOperStmt
+    | RenameStmt
+    | RepackStmt
+    | RevokeStmt
+    | RevokeRoleStmt
+    | RuleStmt
+    | SecLabelStmt
+    | SelectStmt
+    | TransactionStmt
+    | TruncateStmt
+    | UnlistenStmt
+    | UpdateStmt
+    | VacuumStmt
+    | VariableResetStmt
+    | VariableSetStmt
+    | VariableShowStmt
+    | ViewStmt
+    | WaitStmt
+    | %empty { None }
+    ;
+
+%type <Str> opt_single_name
+opt_single_name
+    : ColId { $1 }
+    | %empty { None }
+    ;
+
+%type <List> opt_qualified_name
+opt_qualified_name
+    : any_name { $1 }
+    | %empty { Vec::new() }
+    ;
+
+%type <Bool> opt_concurrently
+opt_concurrently
+    : CONCURRENTLY { true }
+    | %empty { false }
+    ;
+
+%type <Bool> opt_usingindex
+opt_usingindex
+    : USING INDEX { true }
+    | %empty { false }
+    ;
+
+%type <DropBehavior> opt_drop_behavior
+opt_drop_behavior
+    : CASCADE { DropBehavior::DropCascade }
+    | RESTRICT { DropBehavior::DropRestrict }
+    | %empty { DropBehavior::DropRestrict }
+    ;
+
+%type <List> opt_utility_option_list
+opt_utility_option_list
+    : '(' utility_option_list ')' { $2 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> utility_option_list
+utility_option_list
+    : utility_option_elem { vec![elem($1)] }
+    | utility_option_list ',' utility_option_elem { append($1, elem($3)) }
+    ;
+
+%type <DefElem> utility_option_elem
+utility_option_elem
+    : utility_option_name utility_option_arg { Some(Box::new(def_elem($1, $2, @1))) }
+    ;
+
+%type <Str> utility_option_name
+utility_option_name
+    : NonReservedWord { $1 }
+    | analyze_keyword { Some("analyze".to_owned()) }
+    | FORMAT_LA { Some("format".to_owned()) }
+    ;
+
+%type <Node> utility_option_arg
+utility_option_arg
+    : opt_boolean_or_string { Some(string($1)) }
+    | NumericOnly { $1 }
+    | %empty { None }
+    ;
+
+%type <Node> CallStmt
+CallStmt
+    : CALL func_application
+        {
+            Some(
+                CallStmt { funccall: cast_opt($2)?, ..CallStmt::default() }
+                    .into(),
+            )
+        }
+    ;
+
+%type <Node> CreateRoleStmt
+CreateRoleStmt
+    : CREATE ROLE RoleId opt_with OptRoleList
+        {
+            Some(
+                CreateRoleStmt { stmt_type: RoleStmtType::RolestmtRole, role: $3, options: $5 }
+                    .into(),
+            )
+        }
+    ;
+
+opt_with
+    : WITH
+    | WITH_LA
+    | %empty
+    ;
+
+%type <List> OptRoleList
+OptRoleList
+    : OptRoleList CreateOptRoleElem { append($1, elem($2)) }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> AlterOptRoleList
+AlterOptRoleList
+    : AlterOptRoleList AlterOptRoleElem { append($1, elem($2)) }
+    | %empty { Vec::new() }
+    ;
+
+%type <DefElem> AlterOptRoleElem
+AlterOptRoleElem
+    : PASSWORD Sconst { Some(Box::new(def_elem("password", Some(string($2)), @1))) }
+    | PASSWORD NULL_P { Some(Box::new(def_elem("password", None, @1))) }
+    | ENCRYPTED PASSWORD Sconst { Some(Box::new(def_elem("password", Some(string($3)), @1))) }
+    | UNENCRYPTED PASSWORD Sconst
+        {
+            return Err(p
+                .error(states::FEATURE_NOT_SUPPORTED, "UNENCRYPTED PASSWORD is no longer supported", @1)
+                .hint("Remove UNENCRYPTED to store the password in encrypted form instead."));
+        }
+    | INHERIT { Some(Box::new(def_elem("inherit", Some(Node::Boolean(true)), @1))) }
+    | CONNECTION LIMIT SignedIconst { Some(Box::new(def_elem("connectionlimit", Some(Node::Integer($3)), @1))) }
+    | VALID UNTIL Sconst { Some(Box::new(def_elem("validUntil", Some(string($3)), @1))) }
+    | USER role_list { Some(Box::new(def_elem("rolemembers", list_node($2), @1))) }
+    | IDENT
+        {
+            if $1.as_deref() == Some("superuser") {
+                Some(Box::new(def_elem("superuser", Some(Node::Boolean(true)), @1)))
+            } else if $1.as_deref() == Some("nosuperuser") {
+                Some(Box::new(def_elem("superuser", Some(Node::Boolean(false)), @1)))
+            } else if $1.as_deref() == Some("createrole") {
+                Some(Box::new(def_elem("createrole", Some(Node::Boolean(true)), @1)))
+            } else if $1.as_deref() == Some("nocreaterole") {
+                Some(Box::new(def_elem("createrole", Some(Node::Boolean(false)), @1)))
+            } else if $1.as_deref() == Some("replication") {
+                Some(Box::new(def_elem("isreplication", Some(Node::Boolean(true)), @1)))
+            } else if $1.as_deref() == Some("noreplication") {
+                Some(Box::new(def_elem("isreplication", Some(Node::Boolean(false)), @1)))
+            } else if $1.as_deref() == Some("createdb") {
+                Some(Box::new(def_elem("createdb", Some(Node::Boolean(true)), @1)))
+            } else if $1.as_deref() == Some("nocreatedb") {
+                Some(Box::new(def_elem("createdb", Some(Node::Boolean(false)), @1)))
+            } else if $1.as_deref() == Some("login") {
+                Some(Box::new(def_elem("canlogin", Some(Node::Boolean(true)), @1)))
+            } else if $1.as_deref() == Some("nologin") {
+                Some(Box::new(def_elem("canlogin", Some(Node::Boolean(false)), @1)))
+            } else if $1.as_deref() == Some("bypassrls") {
+                Some(Box::new(def_elem("bypassrls", Some(Node::Boolean(true)), @1)))
+            } else if $1.as_deref() == Some("nobypassrls") {
+                Some(Box::new(def_elem("bypassrls", Some(Node::Boolean(false)), @1)))
+            } else if $1.as_deref() == Some("noinherit") {
+                Some(Box::new(def_elem("inherit", Some(Node::Boolean(false)), @1)))
+            } else {
+                return Err(p.error(
+                    states::SYNTAX_ERROR,
+                    format!("unrecognized role option \"{}\"", text(&$1)),
+                    @1,
+                ));
+            }
+        }
+    ;
+
+%type <DefElem> CreateOptRoleElem
+CreateOptRoleElem
+    : AlterOptRoleElem { $1 }
+    | SYSID Iconst { Some(Box::new(def_elem("sysid", Some(Node::Integer($2)), @1))) }
+    | ADMIN role_list { Some(Box::new(def_elem("adminmembers", list_node($2), @1))) }
+    | ROLE role_list { Some(Box::new(def_elem("rolemembers", list_node($2), @1))) }
+    | IN_P ROLE role_list { Some(Box::new(def_elem("addroleto", list_node($3), @1))) }
+    | IN_P GROUP_P role_list { Some(Box::new(def_elem("addroleto", list_node($3), @1))) }
+    ;
+
+%type <Node> CreateUserStmt
+CreateUserStmt
+    : CREATE USER RoleId opt_with OptRoleList
+        {
+            Some(
+                CreateRoleStmt { stmt_type: RoleStmtType::RolestmtUser, role: $3, options: $5 }
+                    .into(),
+            )
+        }
+    ;
+
+%type <Node> AlterRoleStmt
+AlterRoleStmt
+    : ALTER ROLE RoleSpec opt_with AlterOptRoleList
+        { Some(AlterRoleStmt { role: $3, action: 1, options: $5 }.into()) }
+    | ALTER USER RoleSpec opt_with AlterOptRoleList
+        { Some(AlterRoleStmt { role: $3, action: 1, options: $5 }.into()) }
+    ;
+
+%type <Str> opt_in_database
+opt_in_database
+    : %empty { None }
+    | IN_P DATABASE name { $3 }
+    ;
+
+%type <Node> AlterRoleSetStmt
+AlterRoleSetStmt
+    : ALTER ROLE RoleSpec opt_in_database SetResetClause
+        { Some(AlterRoleSetStmt { role: $3, database: $4, setstmt: $5 }.into()) }
+    | ALTER ROLE ALL opt_in_database SetResetClause
+        {
+            Some(
+                AlterRoleSetStmt { database: $4, setstmt: $5, ..AlterRoleSetStmt::default() }
+                    .into(),
+            )
+        }
+    | ALTER USER RoleSpec opt_in_database SetResetClause
+        { Some(AlterRoleSetStmt { role: $3, database: $4, setstmt: $5 }.into()) }
+    | ALTER USER ALL opt_in_database SetResetClause
+        {
+            Some(
+                AlterRoleSetStmt { database: $4, setstmt: $5, ..AlterRoleSetStmt::default() }
+                    .into(),
+            )
+        }
+    ;
+
+%type <Node> DropRoleStmt
+DropRoleStmt
+    : DROP ROLE role_list { Some(DropRoleStmt { roles: $3, ..DropRoleStmt::default() }.into()) }
+    | DROP ROLE IF_P EXISTS role_list { Some(DropRoleStmt { missing_ok: true, roles: $5 }.into()) }
+    | DROP USER role_list { Some(DropRoleStmt { roles: $3, ..DropRoleStmt::default() }.into()) }
+    | DROP USER IF_P EXISTS role_list { Some(DropRoleStmt { roles: $5, missing_ok: true }.into()) }
+    | DROP GROUP_P role_list { Some(DropRoleStmt { roles: $3, ..DropRoleStmt::default() }.into()) }
+    | DROP GROUP_P IF_P EXISTS role_list { Some(DropRoleStmt { missing_ok: true, roles: $5 }.into()) }
+    ;
+
+%type <Node> CreateGroupStmt
+CreateGroupStmt
+    : CREATE GROUP_P RoleId opt_with OptRoleList
+        {
+            Some(
+                CreateRoleStmt { stmt_type: RoleStmtType::RolestmtGroup, role: $3, options: $5 }
+                    .into(),
+            )
+        }
+    ;
+
+%type <Node> AlterGroupStmt
+AlterGroupStmt
+    : ALTER GROUP_P RoleSpec add_drop USER role_list
+        {
+            Some(
+                AlterRoleStmt {
+                    role: $3,
+                    action: $4,
+                    options: vec![def_elem("rolemembers", list_node($6), @6).into()],
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Int> add_drop
+add_drop
+    : ADD_P { 1 }
+    | DROP { -1 }
+    ;
+
+%type <Node> CreateSchemaStmt
+CreateSchemaStmt
+    : CREATE SCHEMA opt_single_name AUTHORIZATION RoleSpec OptSchemaEltList
+        {
+            Some(
+                CreateSchemaStmt {
+                    schemaname: $3,
+                    authrole: $5,
+                    schema_elts: $6,
+                    ..CreateSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | CREATE SCHEMA ColId OptSchemaEltList
+        {
+            Some(
+                CreateSchemaStmt { schemaname: $3, schema_elts: $4, ..CreateSchemaStmt::default() }
+                    .into(),
+            )
+        }
+    | CREATE SCHEMA IF_P NOT EXISTS opt_single_name AUTHORIZATION RoleSpec OptSchemaEltList
+        {
+            let mut n =
+                CreateSchemaStmt { schemaname: $6, authrole: $8, ..CreateSchemaStmt::default() };
+            if !$9.is_empty() {
+                return Err(p.error(
+                    states::FEATURE_NOT_SUPPORTED,
+                    "CREATE SCHEMA IF NOT EXISTS cannot include schema elements",
+                    @9,
+                ));
+            }
+            n.schema_elts = $9;
+            n.if_not_exists = true;
+            Some(n.into())
+        }
+    | CREATE SCHEMA IF_P NOT EXISTS ColId OptSchemaEltList
+        {
+            let mut n = CreateSchemaStmt { schemaname: $6, ..CreateSchemaStmt::default() };
+            if !$7.is_empty() {
+                return Err(p.error(
+                    states::FEATURE_NOT_SUPPORTED,
+                    "CREATE SCHEMA IF NOT EXISTS cannot include schema elements",
+                    @7,
+                ));
+            }
+            n.schema_elts = $7;
+            n.if_not_exists = true;
+            Some(n.into())
+        }
+    ;
+
+%type <List> OptSchemaEltList
+OptSchemaEltList
+    : OptSchemaEltList schema_stmt { append($1, $2.unwrap_or_default()) }
+    | %empty { Vec::new() }
+    ;
+
+%type <Node> schema_stmt
+schema_stmt
+    : CreateStmt
+    | IndexStmt
+    | CreateSeqStmt
+    | CreateTrigStmt
+    | GrantStmt
+    | ViewStmt
+    ;
+
+%type <Node> VariableSetStmt
+VariableSetStmt
+    : SET set_rest
+        {
+            let mut n = need($2)?;
+            n.is_local = false;
+            Some((*n).into())
+        }
+    | SET LOCAL set_rest
+        {
+            let mut n = need($3)?;
+            n.is_local = true;
+            Some((*n).into())
+        }
+    | SET SESSION set_rest
+        {
+            let mut n = need($3)?;
+            n.is_local = false;
+            Some((*n).into())
+        }
+    ;
+
+%type <VariableSetStmt> set_rest
+set_rest
+    : TRANSACTION transaction_mode_list
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarSetMulti,
+                name: Some("TRANSACTION".to_owned()),
+                args: $2,
+                jumble_args: true,
+                location: -1,
+                ..VariableSetStmt::default()
+            }))
+        }
+    | SESSION CHARACTERISTICS AS TRANSACTION transaction_mode_list
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarSetMulti,
+                name: Some("SESSION CHARACTERISTICS".to_owned()),
+                args: $5,
+                jumble_args: true,
+                location: -1,
+                ..VariableSetStmt::default()
+            }))
+        }
+    | set_rest_more
+    ;
+
+%type <VariableSetStmt> generic_set
+generic_set
+    : var_name TO var_list
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarSetValue,
+                name: $1,
+                args: $3,
+                location: @3,
+                ..VariableSetStmt::default()
+            }))
+        }
+    | var_name '=' var_list
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarSetValue,
+                name: $1,
+                args: $3,
+                location: @3,
+                ..VariableSetStmt::default()
+            }))
+        }
+    | var_name TO NULL_P
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarSetValue,
+                name: $1,
+                args: vec![null_const(@3).unwrap_or_default()],
+                location: @3,
+                ..VariableSetStmt::default()
+            }))
+        }
+    | var_name '=' NULL_P
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarSetValue,
+                name: $1,
+                args: vec![null_const(@3).unwrap_or_default()],
+                location: @3,
+                ..VariableSetStmt::default()
+            }))
+        }
+    | var_name TO DEFAULT
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarSetDefault,
+                name: $1,
+                location: -1,
+                ..VariableSetStmt::default()
+            }))
+        }
+    | var_name '=' DEFAULT
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarSetDefault,
+                name: $1,
+                location: -1,
+                ..VariableSetStmt::default()
+            }))
+        }
+    ;
+
+%type <VariableSetStmt> set_rest_more
+set_rest_more
+    : generic_set { $1 }
+    | var_name FROM CURRENT_P
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarSetCurrent,
+                name: $1,
+                location: -1,
+                ..VariableSetStmt::default()
+            }))
+        }
+    | TIME ZONE zone_value
+        {
+            let mut n = VariableSetStmt {
+                kind: VariableSetKind::VarSetValue,
+                name: Some("timezone".to_owned()),
+                location: -1,
+                jumble_args: true,
+                ..VariableSetStmt::default()
+            };
+            if $3.is_some() {
+                n.args = vec![$3.clone().unwrap_or_default()];
+            } else {
+                n.kind = VariableSetKind::VarSetDefault;
+            }
+            Some(Box::new(n))
+        }
+    | CATALOG_P Sconst
+        {
+            return Err(p.error(
+                states::FEATURE_NOT_SUPPORTED,
+                "current database cannot be changed",
+                @2,
+            ));
+        }
+    | SCHEMA Sconst
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarSetValue,
+                name: Some("search_path".to_owned()),
+                args: vec![string_const($2, @2).unwrap_or_default()],
+                location: @2,
+                ..VariableSetStmt::default()
+            }))
+        }
+    | NAMES opt_encoding
+        {
+            let mut n = VariableSetStmt {
+                kind: VariableSetKind::VarSetValue,
+                name: Some("client_encoding".to_owned()),
+                location: @2,
+                ..VariableSetStmt::default()
+            };
+            if $2.is_some() {
+                n.args = vec![string_const($2.clone(), @2).unwrap_or_default()];
+            } else {
+                n.kind = VariableSetKind::VarSetDefault;
+            }
+            Some(Box::new(n))
+        }
+    | ROLE NonReservedWord_or_Sconst
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarSetValue,
+                name: Some("role".to_owned()),
+                args: vec![string_const($2, @2).unwrap_or_default()],
+                location: @2,
+                ..VariableSetStmt::default()
+            }))
+        }
+    | SESSION AUTHORIZATION NonReservedWord_or_Sconst
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarSetValue,
+                name: Some("session_authorization".to_owned()),
+                args: vec![string_const($3, @3).unwrap_or_default()],
+                location: @3,
+                ..VariableSetStmt::default()
+            }))
+        }
+    | SESSION AUTHORIZATION DEFAULT
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarSetDefault,
+                name: Some("session_authorization".to_owned()),
+                location: -1,
+                ..VariableSetStmt::default()
+            }))
+        }
+    | XML_P OPTION document_or_content
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarSetValue,
+                name: Some("xmloption".to_owned()),
+                args: vec![
+                    string_const(
+                        if enum_of::<XmlOptionType>($3)? == XmlOptionType::XmloptionDocument {
+                            "DOCUMENT"
+                        } else {
+                            "CONTENT"
+                        },
+                        @3,
+                    )
+                    .unwrap_or_default(),
+                ],
+                jumble_args: true,
+                location: -1,
+                ..VariableSetStmt::default()
+            }))
+        }
+    | TRANSACTION SNAPSHOT Sconst
+        {
+            Some(Box::new(VariableSetStmt {
+                kind: VariableSetKind::VarSetMulti,
+                name: Some("TRANSACTION SNAPSHOT".to_owned()),
+                args: vec![string_const($3, @3).unwrap_or_default()],
+                location: @3,
+                ..VariableSetStmt::default()
+            }))
+        }
+    ;
+
+%type <Str> var_name
+var_name
+    : ColId { $1 }
+    | var_name '.' ColId { Some(format!("{}.{}", text(&$1), text(&$3))) }
+    ;
+
+%type <List> var_list
+var_list
+    : var_value { vec![$1.unwrap_or_default()] }
+    | var_list ',' var_value { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <Node> var_value
+var_value
+    : opt_boolean_or_string { string_const($1, @1) }
+    | NumericOnly { a_const($1, @1) }
+    ;
+
+%type <Str> iso_level
+iso_level
+    : READ UNCOMMITTED { Some("read uncommitted".to_owned()) }
+    | READ COMMITTED { Some("read committed".to_owned()) }
+    | REPEATABLE READ { Some("repeatable read".to_owned()) }
+    | SERIALIZABLE { Some("serializable".to_owned()) }
+    ;
+
+%type <Str> opt_boolean_or_string
+opt_boolean_or_string
+    : TRUE_P { Some("true".to_owned()) }
+    | FALSE_P { Some("false".to_owned()) }
+    | ON { Some("on".to_owned()) }
+    | NonReservedWord_or_Sconst { $1 }
+    ;

@@ -97,6 +97,8 @@ const RUNS: u8 = 64;
 /// Not a flag of a block: the bit of [`Pieces::bits`] for plain buffers, which a block marks by the tag of their
 /// fields.
 const TYPED: u8 = 128;
+/// Bit of the rows of SQL among the pieces of a file.
+const ROWS: u8 = 32;
 
 const WITHOUT: u8 = 0;
 const WITH: u8 = 1;
@@ -137,6 +139,9 @@ pub struct Pieces {
     /// The values of a field that are all of one fixed width, or all texts, as plain buffers (010 FR-033). Not one
     /// of FR-058's: [`Pieces::ALL`] leaves it out.
     pub typed: bool,
+    /// The rows of SQL with the type of each column (032 FR-013), whose blocks are not of documents. Not one of
+    /// FR-058's: [`Pieces::ALL`] leaves it out.
+    pub rows: bool,
 }
 
 impl Pieces {
@@ -148,6 +153,7 @@ impl Pieces {
         bounds: false,
         runs: false,
         typed: false,
+        rows: false,
     };
     /// Every piece of 025 FR-058.
     pub const ALL: Pieces = Pieces { nested: true, dictionary: true, wide: true, ..Pieces::NONE };
@@ -160,6 +166,7 @@ impl Pieces {
         bounds: true,
         runs: true,
         typed: true,
+        rows: true,
     };
 
     /// The pieces on in both `self` and `other`.
@@ -172,11 +179,12 @@ impl Pieces {
             bounds: self.bounds && other.bounds,
             runs: self.runs && other.runs,
             typed: self.typed && other.typed,
+            rows: self.rows && other.rows,
         }
     }
 
     /// One bit for each piece on: 2 nested paths, 4 wide blocks, 8 dictionaries, 16 bounds,
-    /// 64 runs, 128 plain buffers.
+    /// 32 rows of SQL, 64 runs, 128 plain buffers.
     #[must_use]
     pub fn bits(self) -> u8 {
         (u8::from(self.nested) * NESTED)
@@ -185,18 +193,20 @@ impl Pieces {
             | (u8::from(self.bounds) * BOUNDS)
             | (u8::from(self.runs) * RUNS)
             | (u8::from(self.typed) * TYPED)
+            | (u8::from(self.rows) * ROWS)
     }
 
     /// The pieces of [`Pieces::bits`] `bits`; `None` when a bit is no piece's.
     #[must_use]
     pub fn from_bits(bits: u8) -> Option<Pieces> {
-        (bits & !(NESTED | WIDE | DICT | BOUNDS | RUNS | TYPED) == 0).then_some(Pieces {
+        (bits & !(NESTED | WIDE | DICT | BOUNDS | RUNS | TYPED | ROWS) == 0).then_some(Pieces {
             nested: bits & NESTED != 0,
             dictionary: bits & DICT != 0,
             wide: bits & WIDE != 0,
             bounds: bits & BOUNDS != 0,
             runs: bits & RUNS != 0,
             typed: bits & TYPED != 0,
+            rows: bits & ROWS != 0,
         })
     }
 
@@ -216,6 +226,7 @@ impl Pieces {
             bounds: self.bounds || other.bounds,
             runs: self.runs || other.runs,
             typed: self.typed || other.typed,
+            rows: self.rows || other.rows,
         }
     }
 }
@@ -596,6 +607,7 @@ impl ColumnsBuilder {
             // A file's, not a block's: whoever joins the blocks marks it.
             runs: false,
             typed: false,
+            rows: false,
         };
         let mut out = Vec::new();
         put_varint(&mut out, self.docs as u64);

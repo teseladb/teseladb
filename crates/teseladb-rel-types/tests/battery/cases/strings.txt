@@ -1,0 +1,2440 @@
+SELECT 'first line'
+' - next line'
+	' - third line'
+	AS "Three lines to one";
+%=
+first line - next line - third line
+%%
+SELECT 'first line'
+' - next line' /* this comment is not allowed here */
+' - third line'
+	AS "Illegal comment within continuation";
+%=
+!42601 syntax error at or near "' - third line'"
+%%
+SELECT U&'d\0061t\+000061' AS U&"d\0061t\+000061";
+%=
+data
+%%
+SELECT U&'d!0061t\+000061' UESCAPE '!' AS U&"d*0061t\+000061" UESCAPE '*';
+%=
+dat\+000061
+%%
+SELECT U&'a\\b' AS "a\b";
+%=
+a\b
+%%
+SELECT U&' \' UESCAPE '!' AS "tricky";
+%=
+ \
+%%
+SELECT 'tricky' AS U&"\" UESCAPE '!';
+%=
+tricky
+%%
+SELECT U&'wrong: \061';
+%=
+!42601 invalid Unicode escape
+hint Unicode escapes must be \XXXX or \+XXXXXX.
+%%
+SELECT U&'wrong: \+0061';
+%=
+!42601 invalid Unicode escape
+hint Unicode escapes must be \XXXX or \+XXXXXX.
+%%
+SELECT U&'wrong: +0061' UESCAPE +;
+%=
+!42601 UESCAPE must be followed by a simple string literal at or near "+"
+%%
+SELECT U&'wrong: +0061' UESCAPE '+';
+%=
+!42601 invalid Unicode escape character at or near "'+'"
+%%
+SELECT U&'wrong: \db99';
+%=
+!42601 invalid Unicode surrogate pair
+%%
+SELECT U&'wrong: \db99xy';
+%=
+!42601 invalid Unicode surrogate pair
+%%
+SELECT U&'wrong: \db99\\';
+%=
+!42601 invalid Unicode surrogate pair
+%%
+SELECT U&'wrong: \db99\0061';
+%=
+!42601 invalid Unicode surrogate pair
+%%
+SELECT U&'wrong: \+00db99\+000061';
+%=
+!42601 invalid Unicode surrogate pair
+%%
+SELECT U&'wrong: \+2FFFFF';
+%=
+!42601 invalid Unicode escape value
+%%
+SELECT E'd\u0061t\U00000061' AS "data";
+%=
+data
+%%
+SELECT E'a\\b' AS "a\b";
+%=
+a\b
+%%
+SELECT E'wrong: \u061';
+%=
+!22025 invalid Unicode escape
+hint Unicode escapes must be \uXXXX or \UXXXXXXXX.
+%%
+SELECT E'wrong: \U0061';
+%=
+!22025 invalid Unicode escape
+hint Unicode escapes must be \uXXXX or \UXXXXXXXX.
+%%
+SELECT E'wrong: \udb99';
+%=
+!42601 invalid Unicode surrogate pair at or near "'"
+%%
+SELECT E'wrong: \udb99xy';
+%=
+!42601 invalid Unicode surrogate pair at or near "x"
+%%
+SELECT E'wrong: \udb99\\';
+%=
+!42601 invalid Unicode surrogate pair at or near "\"
+%%
+SELECT E'wrong: \udb99\u0061';
+%=
+!42601 invalid Unicode surrogate pair at or near "\u0061"
+%%
+SELECT E'wrong: \U0000db99\U00000061';
+%=
+!42601 invalid Unicode surrogate pair at or near "\U00000061"
+%%
+SELECT E'wrong: \U002FFFFF';
+%=
+!42601 invalid Unicode escape value at or near "\U002FFFFF"
+%%
+SET standard_conforming_strings TO off;
+%=
+!0A000 non-standard string literals are not supported
+%%
+SET standard_conforming_strings TO on;
+%=
+%%
+RESET standard_conforming_strings;
+%=
+%%
+SET bytea_output TO hex;
+%=
+%%
+SELECT E'\\xDeAdBeEf'::bytea;
+%=
+\xdeadbeef
+%%
+SELECT E'\\x De Ad Be Ef '::bytea;
+%=
+\xdeadbeef
+%%
+SELECT E'\\xDeAdBeE'::bytea;
+%=
+!22023 invalid hexadecimal data: odd number of digits
+%%
+SELECT E'\\xDeAdBeEx'::bytea;
+%=
+!22023 invalid hexadecimal digit: "x"
+%%
+SELECT E'\\xDe00BeEf'::bytea;
+%=
+\xde00beef
+%%
+SELECT E'DeAdBeEf'::bytea;
+%=
+\x4465416442654566
+%%
+SELECT E'De\\000dBeEf'::bytea;
+%=
+\x4465006442654566
+%%
+SELECT E'De\123dBeEf'::bytea;
+%=
+\x4465536442654566
+%%
+SELECT E'De\\123dBeEf'::bytea;
+%=
+\x4465536442654566
+%%
+SELECT E'De\\678dBeEf'::bytea;
+%=
+!22P02 invalid input syntax for type bytea
+%%
+SELECT E'DeAd\\\\BeEf'::bytea;
+%=
+\x446541645c42654566
+%%
+SELECT reverse(''::bytea);
+%=
+\x
+%%
+SELECT reverse('\xaa'::bytea);
+%=
+\xaa
+%%
+SELECT reverse('\xabcd'::bytea);
+%=
+\xcdab
+%%
+SELECT ('\x' || repeat(' ', 32))::bytea;
+%=
+\x
+%%
+SELECT ('\x' || repeat('!', 32))::bytea;
+%=
+!22023 invalid hexadecimal digit: "!"
+%%
+SELECT ('\x' || repeat('/', 34))::bytea;
+%=
+!22023 invalid hexadecimal digit: "/"
+%%
+SELECT ('\x' || repeat('0', 34))::bytea;
+%=
+\x0000000000000000000000000000000000
+%%
+SELECT ('\x' || repeat('9', 32))::bytea;
+%=
+\x99999999999999999999999999999999
+%%
+SELECT ('\x' || repeat(':', 32))::bytea;
+%=
+!22023 invalid hexadecimal digit: ":"
+%%
+SELECT ('\x' || repeat('@', 34))::bytea;
+%=
+!22023 invalid hexadecimal digit: "@"
+%%
+SELECT ('\x' || repeat('A', 34))::bytea;
+%=
+\xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+%%
+SELECT ('\x' || repeat('F', 32))::bytea;
+%=
+\xffffffffffffffffffffffffffffffff
+%%
+SELECT ('\x' || repeat('G', 32))::bytea;
+%=
+!22023 invalid hexadecimal digit: "G"
+%%
+SELECT ('\x' || repeat('`', 34))::bytea;
+%=
+!22023 invalid hexadecimal digit: "`"
+%%
+SELECT ('\x' || repeat('a', 34))::bytea;
+%=
+\xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+%%
+SELECT ('\x' || repeat('f', 32))::bytea;
+%=
+\xffffffffffffffffffffffffffffffff
+%%
+SELECT ('\x' || repeat('g', 32))::bytea;
+%=
+!22023 invalid hexadecimal digit: "g"
+%%
+SELECT ('\x' || repeat('~', 34))::bytea;
+%=
+!22023 invalid hexadecimal digit: "~"
+%%
+SET bytea_output TO escape;
+%=
+%%
+SELECT E'\\xDeAdBeEf'::bytea;
+%=
+\336\255\276\357
+%%
+SELECT E'\\x De Ad Be Ef '::bytea;
+%=
+\336\255\276\357
+%%
+SELECT E'\\xDe00BeEf'::bytea;
+%=
+\336\000\276\357
+%%
+SELECT E'DeAdBeEf'::bytea;
+%=
+DeAdBeEf
+%%
+SELECT E'De\\000dBeEf'::bytea;
+%=
+De\000dBeEf
+%%
+SELECT E'De\\123dBeEf'::bytea;
+%=
+DeSdBeEf
+%%
+SELECT E'DeAd\\\\BeEf'::bytea;
+%=
+DeAd\\BeEf
+%%
+SELECT pg_input_is_valid(E'\\xDeAdBeE', 'bytea');
+%=
+f
+%%
+SELECT * FROM pg_input_error_info(E'\\xDeAdBeE', 'bytea');
+%=
+invalid hexadecimal data: odd number of digits|<null>|<null>|22023
+%%
+SELECT * FROM pg_input_error_info(E'\\xDeAdBeEx', 'bytea');
+%=
+invalid hexadecimal digit: "x"|<null>|<null>|22023
+%%
+SELECT * FROM pg_input_error_info(E'foo\\99bar', 'bytea');
+%=
+invalid input syntax for type bytea|<null>|<null>|22P02
+%%
+SELECT CAST(f1 AS text) AS "text(char)" FROM CHAR_TBL;
+%=
+a
+ab
+abcd
+abcd
+%%
+SELECT CAST(f1 AS text) AS "text(varchar)" FROM VARCHAR_TBL;
+%=
+a
+ab
+abcd
+abcd
+%%
+SELECT CAST(name 'namefield' AS text) AS "text(name)";
+%=
+namefield
+%%
+SELECT CAST(f1 AS char(10)) AS "char(text)" FROM TEXT_TBL;
+%=
+doh!      
+hi de ho n
+%%
+SELECT CAST(f1 AS char(20)) AS "char(text)" FROM TEXT_TBL;
+%=
+doh!                
+hi de ho neighbor   
+%%
+SELECT CAST(f1 AS char(10)) AS "char(varchar)" FROM VARCHAR_TBL;
+%=
+a         
+ab        
+abcd      
+abcd      
+%%
+SELECT CAST(name 'namefield' AS char(10)) AS "char(name)";
+%=
+namefield 
+%%
+SELECT CAST(f1 AS varchar) AS "varchar(text)" FROM TEXT_TBL;
+%=
+doh!
+hi de ho neighbor
+%%
+SELECT CAST(f1 AS varchar) AS "varchar(char)" FROM CHAR_TBL;
+%=
+a
+ab
+abcd
+abcd
+%%
+SELECT CAST(name 'namefield' AS varchar) AS "varchar(name)";
+%=
+namefield
+%%
+SELECT TRIM(BOTH FROM '  bunch o blanks  ') = 'bunch o blanks' AS "bunch o blanks";
+%=
+t
+%%
+SELECT TRIM(LEADING FROM '  bunch o blanks  ') = 'bunch o blanks  ' AS "bunch o blanks  ";
+%=
+t
+%%
+SELECT TRIM(TRAILING FROM '  bunch o blanks  ') = '  bunch o blanks' AS "  bunch o blanks";
+%=
+t
+%%
+SELECT TRIM(BOTH 'x' FROM 'xxxxxsome Xsxxxxx') = 'some Xs' AS "some Xs";
+%=
+t
+%%
+SELECT SUBSTRING('1234567890' FROM 3) = '34567890' AS "34567890";
+%=
+t
+%%
+SELECT SUBSTRING('1234567890' FROM 4 FOR 3) = '456' AS "456";
+%=
+t
+%%
+SELECT SUBSTRING('string' FROM 2 FOR 2147483646) AS "tring";
+%=
+tring
+%%
+SELECT SUBSTRING('string' FROM -10 FOR 2147483646) AS "string";
+%=
+string
+%%
+SELECT SUBSTRING('string' FROM -10 FOR -2147483646) AS "error";
+%=
+!22011 negative substring length not allowed
+%%
+SELECT SUBSTRING('abcdefg' SIMILAR 'a#"(b_d)#"%' ESCAPE '#') AS "bcd";
+%=
+bcd
+%%
+SELECT SUBSTRING('abcdefg' FROM 'a#"(b_d)#"%' FOR '#') AS "bcd";
+%=
+bcd
+%%
+SELECT SUBSTRING('abcdefg' SIMILAR '#"(b_d)#"%' ESCAPE '#') IS NULL AS "True";
+%=
+t
+%%
+SELECT SUBSTRING('abcdefg' SIMILAR '%' ESCAPE NULL) IS NULL AS "True";
+%=
+t
+%%
+SELECT SUBSTRING(NULL SIMILAR '%' ESCAPE '#') IS NULL AS "True";
+%=
+t
+%%
+SELECT SUBSTRING('abcdefg' SIMILAR NULL ESCAPE '#') IS NULL AS "True";
+%=
+t
+%%
+SELECT SUBSTRING('abcdefg' SIMILAR 'a#"%#"g' ESCAPE '#') AS "bcdef";
+%=
+bcdef
+%%
+SELECT SUBSTRING('abcdefg' SIMILAR 'a*#"%#"g*' ESCAPE '#') AS "abcdefg";
+%=
+abcdefg
+%%
+SELECT SUBSTRING('abcdefg' SIMILAR 'a|b#"%#"g' ESCAPE '#') AS "bcdef";
+%=
+bcdef
+%%
+SELECT SUBSTRING('abcdefg' SIMILAR 'a#"%#"x|g' ESCAPE '#') AS "bcdef";
+%=
+bcdef
+%%
+SELECT SUBSTRING('abcdefg' SIMILAR 'a#"%|ab#"g' ESCAPE '#') AS "bcdef";
+%=
+bcdef
+%%
+SELECT SUBSTRING('abcdefg' SIMILAR 'a*#"%#"g*#"x' ESCAPE '#') AS "error";
+%=
+!2200C SQL regular expression may not contain more than two escape-double-quote separators
+%%
+SELECT SUBSTRING('abcdefg' SIMILAR 'a#"%g' ESCAPE '#') AS "bcdefg";
+%=
+bcdefg
+%%
+SELECT SUBSTRING('abcdefg' SIMILAR 'a%g' ESCAPE '#') AS "abcdefg";
+%=
+abcdefg
+%%
+SELECT SUBSTRING('abcdefg' FROM 'c.e') AS "cde";
+%=
+cde
+%%
+SELECT SUBSTRING('abcdefg' FROM 'b(.*)f') AS "cde";
+%=
+cde
+%%
+SELECT SUBSTRING('foo' FROM 'foo(bar)?') IS NULL AS t;
+%=
+t
+%%
+SELECT 'abcdefg' SIMILAR TO '_bcd%' AS true;
+%=
+t
+%%
+SELECT 'abcdefg' SIMILAR TO 'bcd%' AS false;
+%=
+f
+%%
+SELECT 'abcdefg' SIMILAR TO '_bcd#%' ESCAPE '#' AS false;
+%=
+f
+%%
+SELECT 'abcd%' SIMILAR TO '_bcd#%' ESCAPE '#' AS true;
+%=
+t
+%%
+SELECT 'abcdefg' SIMILAR TO '_bcd\%' AS false;
+%=
+f
+%%
+SELECT 'abcd\efg' SIMILAR TO '_bcd\%' ESCAPE '' AS true;
+%=
+t
+%%
+SELECT 'abcdefg' SIMILAR TO '_bcd%' ESCAPE NULL AS null;
+%=
+<null>
+%%
+SELECT 'abcdefg' SIMILAR TO '_bcd#%' ESCAPE '##' AS error;
+%=
+!22025 invalid escape string
+hint Escape string must be empty or one character.
+%%
+EXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '_[_[:alpha:]_]_';
+%=
+Seq Scan on text_tbl
+  Filter: (f1 ~ '^(?:.[_[:alpha:]_].)$'::text)
+%%
+EXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '%[%[:alnum:]%]%';
+%=
+Seq Scan on text_tbl
+  Filter: (f1 ~ '^(?:.*[%[:alnum:]%].*)$'::text)
+%%
+EXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '.[.[:alnum:].].';
+%=
+Seq Scan on text_tbl
+  Filter: (f1 ~ '^(?:\.[.[:alnum:].]\.)$'::text)
+%%
+EXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '$[$[:alnum:]$]$';
+%=
+Seq Scan on text_tbl
+  Filter: (f1 ~ '^(?:\$[$[:alnum:]$]\$)$'::text)
+%%
+EXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '()[([:alnum:](]()';
+%=
+Seq Scan on text_tbl
+  Filter: (f1 ~ '^(?:(?:)[([:alnum:](](?:))$'::text)
+%%
+EXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '^[^[:alnum:]^[^^][[^^]][\^][[\^]]\^]^';
+%=
+Seq Scan on text_tbl
+  Filter: (f1 ~ '^(?:\^[^[:alnum:]^[^^][[^^]][\^][[\^]]\^]\^)$'::text)
+%%
+EXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '[]%][^]%][^%]%';
+%=
+Seq Scan on text_tbl
+  Filter: (f1 ~ '^(?:[]%][^]%][^%].*)$'::text)
+%%
+EXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '[^^]^';
+%=
+Seq Scan on text_tbl
+  Filter: (f1 ~ '^(?:[^^]\^)$'::text)
+%%
+EXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '[|a]%' ESCAPE '|';
+%=
+Seq Scan on text_tbl
+  Filter: (f1 ~ '^(?:[\a].*)$'::text)
+%%
+SELECT regexp_replace('1112223333', E'(\\d{3})(\\d{3})(\\d{4})', E'(\\1) \\2-\\3');
+%=
+(111) 222-3333
+%%
+SELECT regexp_replace('foobarrbazz', E'(.)\\1', E'X\\&Y', 'g');
+%=
+fXooYbaXrrYbaXzzY
+%%
+SELECT regexp_replace('foobarrbazz', E'(.)\\1', E'X\\\\Y', 'g');
+%=
+fX\YbaX\YbaX\Y
+%%
+SELECT regexp_replace('foobarrbazz', E'(.)\\1', E'X\\Y\\1Z\\');
+%=
+fX\YoZ\barrbazz
+%%
+SELECT regexp_replace('AAA   BBB   CCC   ', E'\\s+', ' ', 'g');
+%=
+AAA BBB CCC 
+%%
+SELECT regexp_replace('AAA', '^|$', 'Z', 'g');
+%=
+ZAAAZ
+%%
+SELECT regexp_replace('AAA aaa', 'A+', 'Z', 'gi');
+%=
+Z Z
+%%
+SELECT regexp_replace('AAA aaa', 'A+', 'Z', 'z');
+%=
+!22023 invalid regular expression option: "z"
+%%
+SELECT regexp_replace('A {PRODUCT} function', 'A|e|i|o|u', 'X', 1);
+%=
+X {PRODUCT} function
+%%
+SELECT regexp_replace('A {PRODUCT} function', 'A|e|i|o|u', 'X', 1, 2);
+%=
+A PXstgreSQL function
+%%
+SELECT regexp_replace('A {PRODUCT} function', 'a|e|i|o|u', 'X', 1, 0, 'i');
+%=
+X PXstgrXSQL fXnctXXn
+%%
+SELECT regexp_replace('A {PRODUCT} function', 'a|e|i|o|u', 'X', 1, 1, 'i');
+%=
+X {PRODUCT} function
+%%
+SELECT regexp_replace('A {PRODUCT} function', 'a|e|i|o|u', 'X', 1, 2, 'i');
+%=
+A PXstgreSQL function
+%%
+SELECT regexp_replace('A {PRODUCT} function', 'a|e|i|o|u', 'X', 1, 3, 'i');
+%=
+A PostgrXSQL function
+%%
+SELECT regexp_replace('A {PRODUCT} function', 'a|e|i|o|u', 'X', 1, 9, 'i');
+%=
+A {PRODUCT} function
+%%
+SELECT regexp_replace('A {PRODUCT} function', 'A|e|i|o|u', 'X', 7, 0, 'i');
+%=
+A PostgrXSQL fXnctXXn
+%%
+SELECT regexp_replace('A {PRODUCT} function', 'a|e|i|o|u', 'X', 1, 1, 'g');
+%=
+A PXstgreSQL function
+%%
+SELECT regexp_replace('A {PRODUCT} function', 'a|e|i|o|u', 'X', -1, 0, 'i');
+%=
+!22023 invalid value for parameter "start": -1
+%%
+SELECT regexp_replace('A {PRODUCT} function', 'a|e|i|o|u', 'X', 1, -1, 'i');
+%=
+!22023 invalid value for parameter "n": -1
+%%
+SELECT regexp_replace('A {PRODUCT} function', 'a|e|i|o|u', 'X', '1');
+%=
+!22023 invalid regular expression option: "1"
+hint If you meant to use regexp_replace() with a start parameter, cast the fourth argument to integer explicitly.
+%%
+SELECT regexp_count('123123123123123', '(12)3');
+%=
+5
+%%
+SELECT regexp_count('123123123123', '123', 1);
+%=
+4
+%%
+SELECT regexp_count('123123123123', '123', 3);
+%=
+3
+%%
+SELECT regexp_count('123123123123', '123', 33);
+%=
+0
+%%
+SELECT regexp_count('ABCABCABCABC', 'Abc', 1, '');
+%=
+0
+%%
+SELECT regexp_count('ABCABCABCABC', 'Abc', 1, 'i');
+%=
+4
+%%
+SELECT regexp_count('123123123123', '123', 0);
+%=
+!22023 invalid value for parameter "start": 0
+%%
+SELECT regexp_count('123123123123', '123', -3);
+%=
+!22023 invalid value for parameter "start": -3
+%%
+SELECT regexp_like('Steven', '^Ste(v|ph)en$');
+%=
+t
+%%
+SELECT regexp_like('a'||CHR(10)||'d', 'a.d', 'n');
+%=
+f
+%%
+SELECT regexp_like('a'||CHR(10)||'d', 'a.d', 's');
+%=
+t
+%%
+SELECT regexp_like('abc', ' a . c ', 'x');
+%=
+t
+%%
+SELECT regexp_like('abc', 'a.c', 'g');
+%=
+!22023 regexp_like() does not support the "global" option
+%%
+SELECT regexp_instr('abcdefghi', 'd.f');
+%=
+4
+%%
+SELECT regexp_instr('abcdefghi', 'd.q');
+%=
+0
+%%
+SELECT regexp_instr('abcabcabc', 'a.c');
+%=
+1
+%%
+SELECT regexp_instr('abcabcabc', 'a.c', 2);
+%=
+4
+%%
+SELECT regexp_instr('abcabcabc', 'a.c', 1, 3);
+%=
+7
+%%
+SELECT regexp_instr('abcabcabc', 'a.c', 1, 4);
+%=
+0
+%%
+SELECT regexp_instr('abcabcabc', 'A.C', 1, 2, 0, 'i');
+%=
+4
+%%
+SELECT regexp_instr('1234567890', '(123)(4(56)(78))', 1, 1, 0, 'i', 0);
+%=
+1
+%%
+SELECT regexp_instr('1234567890', '(123)(4(56)(78))', 1, 1, 0, 'i', 1);
+%=
+1
+%%
+SELECT regexp_instr('1234567890', '(123)(4(56)(78))', 1, 1, 0, 'i', 2);
+%=
+4
+%%
+SELECT regexp_instr('1234567890', '(123)(4(56)(78))', 1, 1, 0, 'i', 3);
+%=
+5
+%%
+SELECT regexp_instr('1234567890', '(123)(4(56)(78))', 1, 1, 0, 'i', 4);
+%=
+7
+%%
+SELECT regexp_instr('1234567890', '(123)(4(56)(78))', 1, 1, 0, 'i', 5);
+%=
+0
+%%
+SELECT regexp_instr('1234567890', '(123)(4(56)(78))', 1, 1, 1, 'i', 0);
+%=
+9
+%%
+SELECT regexp_instr('1234567890', '(123)(4(56)(78))', 1, 1, 1, 'i', 1);
+%=
+4
+%%
+SELECT regexp_instr('1234567890', '(123)(4(56)(78))', 1, 1, 1, 'i', 2);
+%=
+9
+%%
+SELECT regexp_instr('1234567890', '(123)(4(56)(78))', 1, 1, 1, 'i', 3);
+%=
+7
+%%
+SELECT regexp_instr('1234567890', '(123)(4(56)(78))', 1, 1, 1, 'i', 4);
+%=
+9
+%%
+SELECT regexp_instr('1234567890', '(123)(4(56)(78))', 1, 1, 1, 'i', 5);
+%=
+0
+%%
+SELECT regexp_instr('foo', 'foo(bar)?', 1, 1, 0, '', 1);
+%=
+0
+%%
+SELECT regexp_instr('abcabcabc', 'a.c', 0, 1);
+%=
+!22023 invalid value for parameter "start": 0
+%%
+SELECT regexp_instr('abcabcabc', 'a.c', 1, 0);
+%=
+!22023 invalid value for parameter "n": 0
+%%
+SELECT regexp_instr('abcabcabc', 'a.c', 1, 1, -1);
+%=
+!22023 invalid value for parameter "endoption": -1
+%%
+SELECT regexp_instr('abcabcabc', 'a.c', 1, 1, 2);
+%=
+!22023 invalid value for parameter "endoption": 2
+%%
+SELECT regexp_instr('abcabcabc', 'a.c', 1, 1, 0, 'g');
+%=
+!22023 regexp_instr() does not support the "global" option
+%%
+SELECT regexp_instr('abcabcabc', 'a.c', 1, 1, 0, '', -1);
+%=
+!22023 invalid value for parameter "subexpr": -1
+%%
+SELECT regexp_substr('abcdefghi', 'd.f');
+%=
+def
+%%
+SELECT regexp_substr('abcdefghi', 'd.q') IS NULL AS t;
+%=
+t
+%%
+SELECT regexp_substr('abcabcabc', 'a.c');
+%=
+abc
+%%
+SELECT regexp_substr('abcabcabc', 'a.c', 2);
+%=
+abc
+%%
+SELECT regexp_substr('abcabcabc', 'a.c', 1, 3);
+%=
+abc
+%%
+SELECT regexp_substr('abcabcabc', 'a.c', 1, 4) IS NULL AS t;
+%=
+t
+%%
+SELECT regexp_substr('abcabcabc', 'A.C', 1, 2, 'i');
+%=
+abc
+%%
+SELECT regexp_substr('1234567890', '(123)(4(56)(78))', 1, 1, 'i', 0);
+%=
+12345678
+%%
+SELECT regexp_substr('1234567890', '(123)(4(56)(78))', 1, 1, 'i', 1);
+%=
+123
+%%
+SELECT regexp_substr('1234567890', '(123)(4(56)(78))', 1, 1, 'i', 2);
+%=
+45678
+%%
+SELECT regexp_substr('1234567890', '(123)(4(56)(78))', 1, 1, 'i', 3);
+%=
+56
+%%
+SELECT regexp_substr('1234567890', '(123)(4(56)(78))', 1, 1, 'i', 4);
+%=
+78
+%%
+SELECT regexp_substr('1234567890', '(123)(4(56)(78))', 1, 1, 'i', 5) IS NULL AS t;
+%=
+t
+%%
+SELECT regexp_substr('foo', 'foo(bar)?', 1, 1, '', 1) IS NULL AS t;
+%=
+t
+%%
+SELECT regexp_substr('abcabcabc', 'a.c', 0, 1);
+%=
+!22023 invalid value for parameter "start": 0
+%%
+SELECT regexp_substr('abcabcabc', 'a.c', 1, 0);
+%=
+!22023 invalid value for parameter "n": 0
+%%
+SELECT regexp_substr('abcabcabc', 'a.c', 1, 1, 'g');
+%=
+!22023 regexp_substr() does not support the "global" option
+%%
+SELECT regexp_substr('abcabcabc', 'a.c', 1, 1, '', -1);
+%=
+!22023 invalid value for parameter "subexpr": -1
+%%
+SELECT regexp_matches('foobarbequebaz', $re$(bar)(beque)$re$);
+%=
+{bar,beque}
+%%
+SELECT regexp_matches('foObARbEqUEbAz', $re$(bar)(beque)$re$, 'i');
+%=
+{bAR,bEqUE}
+%%
+SELECT regexp_matches('foobarbequebazilbarfbonk', $re$(b[^b]+)(b[^b]+)$re$, 'g');
+%=
+{bar,beque}
+{bazil,barf}
+%%
+SELECT regexp_matches('foobarbequebaz', $re$(bar)(.*)(beque)$re$);
+%=
+{bar,"",beque}
+%%
+SELECT regexp_matches('foobarbequebaz', $re$(bar)(.+)(beque)$re$);
+%=
+%%
+SELECT regexp_matches('foobarbequebaz', $re$(bar)(.+)?(beque)$re$);
+%=
+{bar,NULL,beque}
+%%
+SELECT regexp_matches('foobarbequebaz', $re$barbeque$re$);
+%=
+{barbeque}
+%%
+SELECT regexp_matches('foo' || chr(10) || 'bar' || chr(10) || 'bequq' || chr(10) || 'baz', '^', 'mg');
+%=
+{""}
+{""}
+{""}
+{""}
+%%
+SELECT regexp_matches('foo' || chr(10) || 'bar' || chr(10) || 'bequq' || chr(10) || 'baz', '$', 'mg');
+%=
+{""}
+{""}
+{""}
+{""}
+%%
+SELECT regexp_matches('1' || chr(10) || '2' || chr(10) || '3' || chr(10) || '4' || chr(10), '^.?', 'mg');
+%=
+{1}
+{2}
+{3}
+{4}
+{""}
+%%
+SELECT regexp_matches(chr(10) || '1' || chr(10) || '2' || chr(10) || '3' || chr(10) || '4' || chr(10), '.?$', 'mg');
+%=
+{""}
+{1}
+{""}
+{2}
+{""}
+{3}
+{""}
+{4}
+{""}
+{""}
+%%
+SELECT regexp_matches(chr(10) || '1' || chr(10) || '2' || chr(10) || '3' || chr(10) || '4', '.?$', 'mg');
+%=
+{""}
+{1}
+{""}
+{2}
+{""}
+{3}
+{""}
+{4}
+{""}
+%%
+SELECT regexp_matches('foobarbequebaz', $re$(bar)(beque)$re$, 'gz');
+%=
+!22023 invalid regular expression option: "z"
+%%
+SELECT regexp_matches('foobarbequebaz', $re$(barbeque$re$);
+%=
+!2201B invalid regular expression: parentheses () not balanced
+%%
+SELECT regexp_matches('foobarbequebaz', $re$(bar)(beque){2,1}$re$);
+%=
+!2201B invalid regular expression: invalid repetition count(s)
+%%
+SELECT foo, length(foo) FROM regexp_split_to_table('the quick brown fox jumps over the lazy dog', $re$\s+$re$) AS foo;
+%=
+the|3
+quick|5
+brown|5
+fox|3
+jumps|5
+over|4
+the|3
+lazy|4
+dog|3
+%%
+SELECT regexp_split_to_array('the quick brown fox jumps over the lazy dog', $re$\s+$re$);
+%=
+{the,quick,brown,fox,jumps,over,the,lazy,dog}
+%%
+SELECT foo, length(foo) FROM regexp_split_to_table('the quick brown fox jumps over the lazy dog', $re$\s*$re$) AS foo;
+%=
+t|1
+h|1
+e|1
+q|1
+u|1
+i|1
+c|1
+k|1
+b|1
+r|1
+o|1
+w|1
+n|1
+f|1
+o|1
+x|1
+j|1
+u|1
+m|1
+p|1
+s|1
+o|1
+v|1
+e|1
+r|1
+t|1
+h|1
+e|1
+l|1
+a|1
+z|1
+y|1
+d|1
+o|1
+g|1
+%%
+SELECT regexp_split_to_array('the quick brown fox jumps over the lazy dog', $re$\s*$re$);
+%=
+{t,h,e,q,u,i,c,k,b,r,o,w,n,f,o,x,j,u,m,p,s,o,v,e,r,t,h,e,l,a,z,y,d,o,g}
+%%
+SELECT foo, length(foo) FROM regexp_split_to_table('the quick brown fox jumps over the lazy dog', '') AS foo;
+%=
+t|1
+h|1
+e|1
+ |1
+q|1
+u|1
+i|1
+c|1
+k|1
+ |1
+b|1
+r|1
+o|1
+w|1
+n|1
+ |1
+f|1
+o|1
+x|1
+ |1
+j|1
+u|1
+m|1
+p|1
+s|1
+ |1
+o|1
+v|1
+e|1
+r|1
+ |1
+t|1
+h|1
+e|1
+ |1
+l|1
+a|1
+z|1
+y|1
+ |1
+d|1
+o|1
+g|1
+%%
+SELECT regexp_split_to_array('the quick brown fox jumps over the lazy dog', '');
+%=
+{t,h,e," ",q,u,i,c,k," ",b,r,o,w,n," ",f,o,x," ",j,u,m,p,s," ",o,v,e,r," ",t,h,e," ",l,a,z,y," ",d,o,g}
+%%
+SELECT foo, length(foo) FROM regexp_split_to_table('thE QUick bROWn FOx jUMPs ovEr The lazy dOG', 'e', 'i') AS foo;
+%=
+th|2
+ QUick bROWn FOx jUMPs ov|25
+r Th|4
+ lazy dOG|9
+%%
+SELECT regexp_split_to_array('thE QUick bROWn FOx jUMPs ovEr The lazy dOG', 'e', 'i');
+%=
+{th," QUick bROWn FOx jUMPs ov","r Th"," lazy dOG"}
+%%
+SELECT foo, length(foo) FROM regexp_split_to_table('the quick brown fox jumps over the lazy dog', 'nomatch') AS foo;
+%=
+the quick brown fox jumps over the lazy dog|43
+%%
+SELECT regexp_split_to_array('the quick brown fox jumps over the lazy dog', 'nomatch');
+%=
+{"the quick brown fox jumps over the lazy dog"}
+%%
+SELECT regexp_split_to_array('123456','1');
+%=
+{"",23456}
+%%
+SELECT regexp_split_to_array('123456','6');
+%=
+{12345,""}
+%%
+SELECT regexp_split_to_array('123456','.');
+%=
+{"","","","","","",""}
+%%
+SELECT regexp_split_to_array('123456','');
+%=
+{1,2,3,4,5,6}
+%%
+SELECT regexp_split_to_array('123456','(?:)');
+%=
+{1,2,3,4,5,6}
+%%
+SELECT regexp_split_to_array('1','');
+%=
+{1}
+%%
+SELECT foo, length(foo) FROM regexp_split_to_table('thE QUick bROWn FOx jUMPs ovEr The lazy dOG', 'e', 'zippy') AS foo;
+%=
+!22023 invalid regular expression option: "z"
+%%
+SELECT regexp_split_to_array('thE QUick bROWn FOx jUMPs ovEr The lazy dOG', 'e', 'iz');
+%=
+!22023 invalid regular expression option: "z"
+%%
+SELECT foo, length(foo) FROM regexp_split_to_table('thE QUick bROWn FOx jUMPs ovEr The lazy dOG', 'e', 'g') AS foo;
+%=
+!22023 regexp_split_to_table() does not support the "global" option
+%%
+SELECT regexp_split_to_array('thE QUick bROWn FOx jUMPs ovEr The lazy dOG', 'e', 'g');
+%=
+!22023 regexp_split_to_array() does not support the "global" option
+%%
+SELECT POSITION('4' IN '1234567890') = '4' AS "4";
+%=
+t
+%%
+SELECT POSITION('5' IN '1234567890') = '5' AS "5";
+%=
+t
+%%
+SELECT POSITION('\x11'::bytea IN ''::bytea) = 0 AS "0";
+%=
+t
+%%
+SELECT POSITION('\x33'::bytea IN '\x1122'::bytea) = 0 AS "0";
+%=
+t
+%%
+SELECT POSITION(''::bytea IN '\x1122'::bytea) = 1 AS "1";
+%=
+t
+%%
+SELECT POSITION('\x22'::bytea IN '\x1122'::bytea) = 2 AS "2";
+%=
+t
+%%
+SELECT POSITION('\x5678'::bytea IN '\x1234567890'::bytea) = 3 AS "3";
+%=
+t
+%%
+SELECT OVERLAY('abcdef' PLACING '45' FROM 4) AS "abc45f";
+%=
+abc45f
+%%
+SELECT OVERLAY('yabadoo' PLACING 'daba' FROM 5) AS "yabadaba";
+%=
+yabadaba
+%%
+SELECT OVERLAY('yabadoo' PLACING 'daba' FROM 5 FOR 0) AS "yabadabadoo";
+%=
+yabadabadoo
+%%
+SELECT OVERLAY('babosa' PLACING 'ubb' FROM 2 FOR 4) AS "bubba";
+%=
+bubba
+%%
+SELECT 'hawkeye' LIKE 'h%' AS "true";
+%=
+t
+%%
+SELECT 'hawkeye' NOT LIKE 'h%' AS "false";
+%=
+f
+%%
+SELECT 'hawkeye' LIKE 'H%' AS "false";
+%=
+f
+%%
+SELECT 'hawkeye' NOT LIKE 'H%' AS "true";
+%=
+t
+%%
+SELECT 'hawkeye' LIKE 'indio%' AS "false";
+%=
+f
+%%
+SELECT 'hawkeye' NOT LIKE 'indio%' AS "true";
+%=
+t
+%%
+SELECT 'hawkeye' LIKE 'h%eye' AS "true";
+%=
+t
+%%
+SELECT 'hawkeye' NOT LIKE 'h%eye' AS "false";
+%=
+f
+%%
+SELECT 'indio' LIKE '_ndio' AS "true";
+%=
+t
+%%
+SELECT 'indio' NOT LIKE '_ndio' AS "false";
+%=
+f
+%%
+SELECT 'indio' LIKE 'in__o' AS "true";
+%=
+t
+%%
+SELECT 'indio' NOT LIKE 'in__o' AS "false";
+%=
+f
+%%
+SELECT 'indio' LIKE 'in_o' AS "false";
+%=
+f
+%%
+SELECT 'indio' NOT LIKE 'in_o' AS "true";
+%=
+t
+%%
+SELECT 'abc'::name LIKE '_b_' AS "true";
+%=
+t
+%%
+SELECT 'abc'::name NOT LIKE '_b_' AS "false";
+%=
+f
+%%
+SELECT 'abc'::bytea LIKE '_b_'::bytea AS "true";
+%=
+t
+%%
+SELECT 'abc'::bytea NOT LIKE '_b_'::bytea AS "false";
+%=
+f
+%%
+SELECT 'hawkeye' LIKE 'h%' ESCAPE '#' AS "true";
+%=
+t
+%%
+SELECT 'hawkeye' NOT LIKE 'h%' ESCAPE '#' AS "false";
+%=
+f
+%%
+SELECT 'indio' LIKE 'ind_o' ESCAPE '$' AS "true";
+%=
+t
+%%
+SELECT 'indio' NOT LIKE 'ind_o' ESCAPE '$' AS "false";
+%=
+f
+%%
+SELECT 'h%' LIKE 'h#%' ESCAPE '#' AS "true";
+%=
+t
+%%
+SELECT 'h%' NOT LIKE 'h#%' ESCAPE '#' AS "false";
+%=
+f
+%%
+SELECT 'h%wkeye' LIKE 'h#%' ESCAPE '#' AS "false";
+%=
+f
+%%
+SELECT 'h%wkeye' NOT LIKE 'h#%' ESCAPE '#' AS "true";
+%=
+t
+%%
+SELECT 'h%wkeye' LIKE 'h#%%' ESCAPE '#' AS "true";
+%=
+t
+%%
+SELECT 'h%wkeye' NOT LIKE 'h#%%' ESCAPE '#' AS "false";
+%=
+f
+%%
+SELECT 'h%awkeye' LIKE 'h#%a%k%e' ESCAPE '#' AS "true";
+%=
+t
+%%
+SELECT 'h%awkeye' NOT LIKE 'h#%a%k%e' ESCAPE '#' AS "false";
+%=
+f
+%%
+SELECT 'indio' LIKE '_ndio' ESCAPE '$' AS "true";
+%=
+t
+%%
+SELECT 'indio' NOT LIKE '_ndio' ESCAPE '$' AS "false";
+%=
+f
+%%
+SELECT 'i_dio' LIKE 'i$_d_o' ESCAPE '$' AS "true";
+%=
+t
+%%
+SELECT 'i_dio' NOT LIKE 'i$_d_o' ESCAPE '$' AS "false";
+%=
+f
+%%
+SELECT 'i_dio' LIKE 'i$_nd_o' ESCAPE '$' AS "false";
+%=
+f
+%%
+SELECT 'i_dio' NOT LIKE 'i$_nd_o' ESCAPE '$' AS "true";
+%=
+t
+%%
+SELECT 'i_dio' LIKE 'i$_d%o' ESCAPE '$' AS "true";
+%=
+t
+%%
+SELECT 'i_dio' NOT LIKE 'i$_d%o' ESCAPE '$' AS "false";
+%=
+f
+%%
+SELECT 'a_c'::bytea LIKE 'a$__'::bytea ESCAPE '$'::bytea AS "true";
+%=
+t
+%%
+SELECT 'a_c'::bytea NOT LIKE 'a$__'::bytea ESCAPE '$'::bytea AS "false";
+%=
+f
+%%
+SELECT 'maca' LIKE 'm%aca' ESCAPE '%' AS "true";
+%=
+t
+%%
+SELECT 'maca' NOT LIKE 'm%aca' ESCAPE '%' AS "false";
+%=
+f
+%%
+SELECT 'ma%a' LIKE 'm%a%%a' ESCAPE '%' AS "true";
+%=
+t
+%%
+SELECT 'ma%a' NOT LIKE 'm%a%%a' ESCAPE '%' AS "false";
+%=
+f
+%%
+SELECT 'bear' LIKE 'b_ear' ESCAPE '_' AS "true";
+%=
+t
+%%
+SELECT 'bear' NOT LIKE 'b_ear' ESCAPE '_' AS "false";
+%=
+f
+%%
+SELECT 'be_r' LIKE 'b_e__r' ESCAPE '_' AS "true";
+%=
+t
+%%
+SELECT 'be_r' NOT LIKE 'b_e__r' ESCAPE '_' AS "false";
+%=
+f
+%%
+SELECT 'be_r' LIKE '__e__r' ESCAPE '_' AS "false";
+%=
+f
+%%
+SELECT 'be_r' NOT LIKE '__e__r' ESCAPE '_' AS "true";
+%=
+t
+%%
+SELECT 'hawkeye' ILIKE 'h%' AS "true";
+%=
+t
+%%
+SELECT 'hawkeye' NOT ILIKE 'h%' AS "false";
+%=
+f
+%%
+SELECT 'hawkeye' ILIKE 'H%' AS "true";
+%=
+t
+%%
+SELECT 'hawkeye' NOT ILIKE 'H%' AS "false";
+%=
+f
+%%
+SELECT 'hawkeye' ILIKE 'H%Eye' AS "true";
+%=
+t
+%%
+SELECT 'hawkeye' NOT ILIKE 'H%Eye' AS "false";
+%=
+f
+%%
+SELECT 'Hawkeye' ILIKE 'h%' AS "true";
+%=
+t
+%%
+SELECT 'Hawkeye' NOT ILIKE 'h%' AS "false";
+%=
+f
+%%
+SELECT 'ABC'::name ILIKE '_b_' AS "true";
+%=
+t
+%%
+SELECT 'ABC'::name NOT ILIKE '_b_' AS "false";
+%=
+f
+%%
+SELECT 'foo' LIKE '_%' as t, 'f' LIKE '_%' as t, '' LIKE '_%' as f;
+%=
+t|t|f
+%%
+SELECT 'foo' LIKE '%_' as t, 'f' LIKE '%_' as t, '' LIKE '%_' as f;
+%=
+t|t|f
+%%
+SELECT 'foo' LIKE '__%' as t, 'foo' LIKE '___%' as t, 'foo' LIKE '____%' as f;
+%=
+t|t|f
+%%
+SELECT 'foo' LIKE '%__' as t, 'foo' LIKE '%___' as t, 'foo' LIKE '%____' as f;
+%=
+t|t|f
+%%
+SELECT 'jack' LIKE '%____%' AS t;
+%=
+t
+%%
+CREATE TABLE texttest (a text PRIMARY KEY, b int);
+%=
+%%
+SELECT * FROM texttest WHERE a LIKE '%1%';
+%=
+%%
+CREATE TABLE byteatest (a bytea PRIMARY KEY, b int);
+%=
+%%
+SELECT * FROM byteatest WHERE a LIKE '%1%';
+%=
+%%
+DROP TABLE texttest, byteatest;
+%=
+%%
+SELECT 'unknown' || ' and unknown' AS "Concat unknown types";
+%=
+unknown and unknown
+%%
+SELECT text 'text' || ' and unknown' AS "Concat text to unknown type";
+%=
+text and unknown
+%%
+SELECT char(20) 'characters' || ' and text' AS "Concat char to unknown type";
+%=
+characters and text
+%%
+SELECT text 'text' || char(20) ' and characters' AS "Concat text to char";
+%=
+text and characters
+%%
+SELECT text 'text' || varchar ' and varchar' AS "Concat text to varchar";
+%=
+text and varchar
+%%
+CREATE TABLE toasttest(f1 text);
+%=
+%%
+insert into toasttest values(repeat('1234567890',10000));
+%=
+%%
+insert into toasttest values(repeat('1234567890',10000));
+%=
+%%
+alter table toasttest alter column f1 set storage external;
+%=
+%%
+insert into toasttest values(repeat('1234567890',10000));
+%=
+%%
+insert into toasttest values(repeat('1234567890',10000));
+%=
+%%
+SELECT substr(f1, -1, 5) from toasttest;
+%=
+123
+123
+123
+123
+%%
+SELECT substr(f1, 5, -1) from toasttest;
+%=
+!22011 negative substring length not allowed
+%%
+SELECT substr(f1, 99995) from toasttest;
+%=
+567890
+567890
+567890
+567890
+%%
+SELECT substr(f1, 99995, 10) from toasttest;
+%=
+567890
+567890
+567890
+567890
+%%
+TRUNCATE TABLE toasttest;
+%=
+%%
+INSERT INTO toasttest values (repeat('1234567890',300));
+%=
+%%
+INSERT INTO toasttest values (repeat('1234567890',300));
+%=
+%%
+INSERT INTO toasttest values (repeat('1234567890',300));
+%=
+%%
+INSERT INTO toasttest values (repeat('1234567890',300));
+%=
+%%
+SELECT pg_relation_size(reltoastrelid) = 0 AS is_empty
+  FROM pg_class where relname = 'toasttest';
+%=
+f
+%%
+TRUNCATE TABLE toasttest;
+%=
+%%
+ALTER TABLE toasttest set (toast_tuple_target = 4080);
+%=
+%%
+INSERT INTO toasttest values (repeat('1234567890',300));
+%=
+%%
+INSERT INTO toasttest values (repeat('1234567890',300));
+%=
+%%
+INSERT INTO toasttest values (repeat('1234567890',300));
+%=
+%%
+INSERT INTO toasttest values (repeat('1234567890',300));
+%=
+%%
+SELECT pg_relation_size(reltoastrelid) = 0 AS is_empty
+  FROM pg_class where relname = 'toasttest';
+%=
+t
+%%
+DROP TABLE toasttest;
+%=
+%%
+CREATE TABLE toasttest(f1 bytea);
+%=
+%%
+insert into toasttest values(decode(repeat('1234567890',10000),'escape'));
+%=
+%%
+insert into toasttest values(decode(repeat('1234567890',10000),'escape'));
+%=
+%%
+alter table toasttest alter column f1 set storage external;
+%=
+%%
+insert into toasttest values(decode(repeat('1234567890',10000),'escape'));
+%=
+%%
+insert into toasttest values(decode(repeat('1234567890',10000),'escape'));
+%=
+%%
+SELECT substr(f1, -1, 5) from toasttest;
+%=
+123
+123
+123
+123
+%%
+SELECT substr(f1, 5, -1) from toasttest;
+%=
+!22011 negative substring length not allowed
+%%
+SELECT substr(f1, 99995) from toasttest;
+%=
+567890
+567890
+567890
+567890
+%%
+SELECT substr(f1, 99995, 10) from toasttest;
+%=
+567890
+567890
+567890
+567890
+%%
+DROP TABLE toasttest;
+%=
+%%
+CREATE TABLE toasttest (c char(4096));
+%=
+%%
+INSERT INTO toasttest VALUES('x');
+%=
+%%
+SELECT length(c), c::text FROM toasttest;
+%=
+1|x
+%%
+SELECT c FROM toasttest;
+%=
+x                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               
+%%
+DROP TABLE toasttest;
+%=
+%%
+CREATE TABLE toasttest (f1 text, f2 text);
+%=
+%%
+ALTER TABLE toasttest SET (toast_tuple_target = 128);
+%=
+%%
+ALTER TABLE toasttest ALTER COLUMN f1 SET STORAGE EXTERNAL;
+%=
+%%
+ALTER TABLE toasttest ALTER COLUMN f2 SET STORAGE EXTERNAL;
+%=
+%%
+INSERT INTO toasttest values(repeat('1234', 1000), repeat('5678', 30));
+%=
+%%
+SELECT substr(f1, 5, 10) AS f1_data, substr(f2, 5, 10) AS f2_data
+  FROM toasttest;
+%=
+1234123412|5678567856
+%%
+SELECT pg_column_compression(f1) AS f1_comp, pg_column_compression(f2) AS f2_comp
+  FROM toasttest;
+%=
+<null>|<null>
+%%
+TRUNCATE toasttest;
+%=
+%%
+SET default_toast_compression = 'pglz';
+%=
+%%
+ALTER TABLE toasttest ALTER COLUMN f1 SET STORAGE MAIN;
+%=
+%%
+ALTER TABLE toasttest ALTER COLUMN f2 SET STORAGE MAIN;
+%=
+%%
+INSERT INTO toasttest values(repeat('1234', 1024), repeat('5678', 1024));
+%=
+%%
+SELECT substr(f1, 5, 10) AS f1_data, substr(f2, 5, 10) AS f2_data
+  FROM toasttest;
+%=
+1234123412|5678567856
+%%
+SELECT pg_column_compression(f1) AS f1_comp, pg_column_compression(f2) AS f2_comp
+  FROM toasttest;
+%=
+pglz|pglz
+%%
+TRUNCATE toasttest;
+%=
+%%
+ALTER TABLE toasttest ALTER COLUMN f1 SET STORAGE EXTENDED;
+%=
+%%
+ALTER TABLE toasttest ALTER COLUMN f2 SET STORAGE EXTENDED;
+%=
+%%
+INSERT INTO toasttest values(repeat('1234', 10240), NULL);
+%=
+%%
+SELECT substr(f1, 5, 10) AS f1_data, substr(f2, 5, 10) AS f2_data
+  FROM toasttest;
+%=
+1234123412|<null>
+%%
+SELECT pg_column_compression(f1) AS f1_comp, pg_column_compression(f2) AS f2_comp
+  FROM toasttest;
+%=
+pglz|<null>
+%%
+RESET default_toast_compression;
+%=
+%%
+DROP TABLE toasttest;
+%=
+%%
+SELECT length('abcdef') AS "length_6";
+%=
+6
+%%
+SELECT strpos('abcdef', 'cd') AS "pos_3";
+%=
+3
+%%
+SELECT strpos('abcdef', 'xy') AS "pos_0";
+%=
+0
+%%
+SELECT strpos('abcdef', '') AS "pos_1";
+%=
+1
+%%
+SELECT strpos('', 'xy') AS "pos_0";
+%=
+0
+%%
+SELECT strpos('', '') AS "pos_1";
+%=
+1
+%%
+SELECT replace('abcdef', 'de', '45') AS "abc45f";
+%=
+abc45f
+%%
+SELECT replace('yabadabadoo', 'ba', '123') AS "ya123da123doo";
+%=
+ya123da123doo
+%%
+SELECT replace('yabadoo', 'bad', '') AS "yaoo";
+%=
+yaoo
+%%
+select split_part('','@',1) AS "empty string";
+%=
+
+%%
+select split_part('','@',-1) AS "empty string";
+%=
+
+%%
+select split_part('joeuser@mydatabase','',1) AS "joeuser@mydatabase";
+%=
+joeuser@mydatabase
+%%
+select split_part('joeuser@mydatabase','',2) AS "empty string";
+%=
+
+%%
+select split_part('joeuser@mydatabase','',-1) AS "joeuser@mydatabase";
+%=
+joeuser@mydatabase
+%%
+select split_part('joeuser@mydatabase','',-2) AS "empty string";
+%=
+
+%%
+select split_part('joeuser@mydatabase','@',0) AS "an error";
+%=
+!22023 field position must not be zero
+%%
+select split_part('joeuser@mydatabase','@@',1) AS "joeuser@mydatabase";
+%=
+joeuser@mydatabase
+%%
+select split_part('joeuser@mydatabase','@@',2) AS "empty string";
+%=
+
+%%
+select split_part('joeuser@mydatabase','@',1) AS "joeuser";
+%=
+joeuser
+%%
+select split_part('joeuser@mydatabase','@',2) AS "mydatabase";
+%=
+mydatabase
+%%
+select split_part('joeuser@mydatabase','@',3) AS "empty string";
+%=
+
+%%
+select split_part('@joeuser@mydatabase@','@',2) AS "joeuser";
+%=
+joeuser
+%%
+select split_part('joeuser@mydatabase','@',-1) AS "mydatabase";
+%=
+mydatabase
+%%
+select split_part('joeuser@mydatabase','@',-2) AS "joeuser";
+%=
+joeuser
+%%
+select split_part('joeuser@mydatabase','@',-3) AS "empty string";
+%=
+
+%%
+select split_part('@joeuser@mydatabase@','@',-2) AS "mydatabase";
+%=
+mydatabase
+%%
+select to_bin(-1234) AS "11111111111111111111101100101110";
+%=
+11111111111111111111101100101110
+%%
+select to_bin(-1234::bigint);
+%=
+1111111111111111111111111111111111111111111111111111101100101110
+%%
+select to_bin(256*256*256 - 1) AS "111111111111111111111111";
+%=
+111111111111111111111111
+%%
+select to_bin(256::bigint*256::bigint*256::bigint*256::bigint - 1) AS "11111111111111111111111111111111";
+%=
+11111111111111111111111111111111
+%%
+select to_oct(-1234) AS "37777775456";
+%=
+37777775456
+%%
+select to_oct(-1234::bigint) AS "1777777777777777775456";
+%=
+1777777777777777775456
+%%
+select to_oct(256*256*256 - 1) AS "77777777";
+%=
+77777777
+%%
+select to_oct(256::bigint*256::bigint*256::bigint*256::bigint - 1) AS "37777777777";
+%=
+37777777777
+%%
+select to_hex(-1234) AS "fffffb2e";
+%=
+fffffb2e
+%%
+select to_hex(-1234::bigint) AS "fffffffffffffb2e";
+%=
+fffffffffffffb2e
+%%
+select to_hex(256*256*256 - 1) AS "ffffff";
+%=
+ffffff
+%%
+select to_hex(256::bigint*256::bigint*256::bigint*256::bigint - 1) AS "ffffffff";
+%=
+ffffffff
+%%
+SET bytea_output TO hex;
+%=
+%%
+SELECT sha224('');
+%=
+\xd14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f
+%%
+SELECT sha224('The quick brown fox jumps over the lazy dog.');
+%=
+\x619cba8e8e05826e9b8c519c0a5c68f4fb653e8a3d8aa04bb2c8cd4c
+%%
+SELECT sha256('');
+%=
+\xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+%%
+SELECT sha256('The quick brown fox jumps over the lazy dog.');
+%=
+\xef537f25c895bfa782526529a9b63d97aa631564d5d789c2b765448c8635fb6c
+%%
+SELECT sha384('');
+%=
+\x38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b
+%%
+SELECT sha384('The quick brown fox jumps over the lazy dog.');
+%=
+\xed892481d8272ca6df370bf706e4d7bc1b5739fa2177aae6c50e946678718fc67a7af2819a021c2fc34e91bdb63409d7
+%%
+SELECT sha512('');
+%=
+\xcf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e
+%%
+SELECT sha512('The quick brown fox jumps over the lazy dog.');
+%=
+\x91ea1245f20d46ae9a037a989f54f1f790f0a47607eeb8a14d12890cea77a1bbc6c7ed9cf205e67b7f2b8fd4c7dfd3a7a8617e45f3c463d481c7e586c39ac1ed
+%%
+SELECT crc32('');
+%=
+0
+%%
+SELECT crc32('The quick brown fox jumps over the lazy dog.');
+%=
+1368401385
+%%
+SELECT crc32c('');
+%=
+0
+%%
+SELECT crc32c('The quick brown fox jumps over the lazy dog.');
+%=
+419469235
+%%
+SELECT crc32c(repeat('A', 127)::bytea);
+%=
+291820082
+%%
+SELECT crc32c(repeat('A', 128)::bytea);
+%=
+816091258
+%%
+SELECT crc32c(repeat('A', 129)::bytea);
+%=
+4213642571
+%%
+SELECT crc32c(repeat('A', 800)::bytea);
+%=
+3134039419
+%%
+SELECT encode('\x1234567890abcdef00', 'hex');
+%=
+1234567890abcdef00
+%%
+SELECT decode('1234567890abcdef00', 'hex');
+%=
+\x1234567890abcdef00
+%%
+SELECT encode(('\x' || repeat('1234567890abcdef0001', 7))::bytea, 'base64');
+%=
+EjRWeJCrze8AARI0VniQq83vAAESNFZ4kKvN7wABEjRWeJCrze8AARI0VniQq83vAAESNFZ4kKvN
+7wABEjRWeJCrze8AAQ==
+%%
+SELECT decode(encode(('\x' || repeat('1234567890abcdef0001', 7))::bytea,
+                     'base64'), 'base64');
+%=
+\x1234567890abcdef00011234567890abcdef00011234567890abcdef00011234567890abcdef00011234567890abcdef00011234567890abcdef00011234567890abcdef0001
+%%
+SELECT encode('\x1234567890abcdef00', 'escape');
+%=
+4Vx\220\253\315\357\000
+%%
+SELECT decode(encode('\x1234567890abcdef00', 'escape'), 'escape');
+%=
+\x1234567890abcdef00
+%%
+SELECT encode('\x01'::bytea, 'invalid');
+%=
+!22023 unrecognized encoding: "invalid"
+hint Valid encodings are "base32hex", "base64", "base64url", "escape", and "hex".
+%%
+SELECT decode('00', 'invalid');
+%=
+!22023 unrecognized encoding: "invalid"
+hint Valid encodings are "base32hex", "base64", "base64url", "escape", and "hex".
+%%
+SET bytea_output TO hex;
+%=
+%%
+SELECT encode('', 'base32hex');
+%=
+
+%%
+SELECT encode('\x11', 'base32hex');
+%=
+24======
+%%
+SELECT encode('\x1122', 'base32hex');
+%=
+24H0====
+%%
+SELECT encode('\x112233', 'base32hex');
+%=
+24H36===
+%%
+SELECT encode('\x11223344', 'base32hex');
+%=
+24H36H0=
+%%
+SELECT encode('\x1122334455', 'base32hex');
+%=
+24H36H2L
+%%
+SELECT encode('\x112233445566', 'base32hex');
+%=
+24H36H2LCO======
+%%
+SELECT decode('', 'base32hex');
+%=
+\x
+%%
+SELECT decode('24======', 'base32hex');
+%=
+\x11
+%%
+SELECT decode('24H0====', 'base32hex');
+%=
+\x1122
+%%
+SELECT decode('24H36===', 'base32hex');
+%=
+\x112233
+%%
+SELECT decode('24H36H0=', 'base32hex');
+%=
+\x11223344
+%%
+SELECT decode('24H36H2L', 'base32hex');
+%=
+\x1122334455
+%%
+SELECT decode('24H36H2LCO======', 'base32hex');
+%=
+\x112233445566
+%%
+SELECT decode('24h36h2lco', 'base32hex');
+%=
+\x112233445566
+%%
+SELECT decode('24', 'base32hex');
+%=
+\x11
+%%
+SELECT decode('24H', 'base32hex');
+%=
+\x11
+%%
+SELECT decode('24H36', 'base32hex');
+%=
+\x112233
+%%
+SELECT decode('24H36H0', 'base32hex');
+%=
+\x11223344
+%%
+SELECT decode('2', 'base32hex');
+%=
+\x
+%%
+SELECT decode('11=', 'base32hex');
+%=
+\x08
+%%
+SELECT decode('2=', 'base32hex');
+%=
+!22023 unexpected "=" while decoding base32hex sequence
+%%
+SELECT decode('=', 'base32hex');
+%=
+!22023 unexpected "=" while decoding base32hex sequence
+%%
+SELECT decode('W', 'base32hex');
+%=
+!22023 invalid symbol "W" found while decoding base32hex sequence
+%%
+SELECT decode('24H36H0=24', 'base32hex');
+%=
+!22023 invalid symbol "2" found while decoding base32hex sequence
+%%
+DO $$
+DECLARE
+  v1 uuid;
+  v2 uuid;
+BEGIN
+  FOR i IN 1..10 LOOP
+    v1 := gen_random_uuid();
+    v2 := decode(encode(v1::bytea, 'base32hex'), 'base32hex')::uuid;
+
+    IF v1 != v2 THEN
+      RAISE EXCEPTION 'base32hex encoding round-trip failed, expected % got %', v1, v2;
+    END IF;
+  END LOOP;
+  RAISE NOTICE 'OK';
+END;
+$$;
+%=
+NOTICE OK
+%%
+SELECT encode('\x69b73eff', 'base64url');
+%=
+abc-_w
+%%
+SELECT decode('abc-_w', 'base64url');
+%=
+\x69b73eff
+%%
+SELECT decode(encode('\x1234567890abcdef00', 'base64url'), 'base64url');
+%=
+\x1234567890abcdef00
+%%
+SELECT encode('', 'base64url');
+%=
+
+%%
+SELECT decode('', 'base64url');
+%=
+\x
+%%
+SELECT encode('\x01', 'base64url');
+%=
+AQ
+%%
+SELECT decode('AQ', 'base64url');
+%=
+\x01
+%%
+SELECT decode('AQ', 'base64');
+%=
+!22023 invalid base64 end sequence
+hint Input data is missing padding, is truncated, or is otherwise corrupted.
+%%
+SELECT encode('\x0102'::bytea, 'base64url');
+%=
+AQI
+%%
+SELECT decode('AQI', 'base64url');
+%=
+\x0102
+%%
+SELECT encode('\x010203'::bytea, 'base64url');
+%=
+AQID
+%%
+SELECT decode('AQID', 'base64url');
+%=
+\x010203
+%%
+SELECT encode('\xdeadbeef'::bytea, 'base64url');
+%=
+3q2-7w
+%%
+SELECT decode('3q2-7w', 'base64url');
+%=
+\xdeadbeef
+%%
+SELECT encode(decode(encode(E'\\x', 'base64url'), 'base64url'), 'base64url');
+%=
+
+%%
+SELECT encode(decode(encode(E'\\x00', 'base64url'), 'base64url'), 'base64url');
+%=
+AA
+%%
+SELECT encode(decode(encode(E'\\x0001', 'base64url'), 'base64url'), 'base64url');
+%=
+AAE
+%%
+SELECT encode(decode(encode(E'\\x000102', 'base64url'), 'base64url'), 'base64url');
+%=
+AAEC
+%%
+SELECT encode(decode(encode(E'\\x00010203', 'base64url'), 'base64url'), 'base64url');
+%=
+AAECAw
+%%
+SELECT decode('QQ@=', 'base64url');
+%=
+!22023 invalid symbol "@" found while decoding base64url sequence
+%%
+SELECT decode('QQ', 'base64url');
+%=
+\x41
+%%
+SELECT decode('QQI', 'base64url');
+%=
+\x4102
+%%
+SELECT decode('QQIDQ', 'base64url');
+%=
+!22023 invalid base64url end sequence
+hint Input data is missing padding, is truncated, or is otherwise corrupted.
+%%
+SELECT decode('=QQQ', 'base64url');
+%=
+!22023 unexpected "=" while decoding base64url sequence
+%%
+SELECT decode('abc-_w==', 'base64url');
+%=
+\x69b73eff
+%%
+SELECT get_bit('\x1234567890abcdef00'::bytea, 43);
+%=
+1
+%%
+SELECT get_bit('\x1234567890abcdef00'::bytea, 99);
+%=
+!2202E index 99 out of valid range, 0..71
+%%
+SELECT set_bit('\x1234567890abcdef00'::bytea, 43, 0);
+%=
+\x1234567890a3cdef00
+%%
+SELECT set_bit('\x1234567890abcdef00'::bytea, 99, 0);
+%=
+!2202E index 99 out of valid range, 0..71
+%%
+SELECT get_byte('\x1234567890abcdef00'::bytea, 3);
+%=
+120
+%%
+SELECT get_byte('\x1234567890abcdef00'::bytea, 99);
+%=
+!2202E index 99 out of valid range, 0..8
+%%
+SELECT set_byte('\x1234567890abcdef00'::bytea, 7, 11);
+%=
+\x1234567890abcd0b00
+%%
+SELECT set_byte('\x1234567890abcdef00'::bytea, 99, 11);
+%=
+!2202E index 99 out of valid range, 0..8
+%%
+SELECT 0x1234::int2::bytea AS "\x1234", (-0x1234)::int2::bytea AS "\xedcc";
+%=
+\x1234|\xedcc
+%%
+SELECT 0x12345678::int4::bytea AS "\x12345678", (-0x12345678)::int4::bytea AS "\xedcba988";
+%=
+\x12345678|\xedcba988
+%%
+SELECT 0x1122334455667788::int8::bytea AS "\x1122334455667788",
+       (-0x1122334455667788)::int8::bytea AS "\xeeddccbbaa998878";
+%=
+\x1122334455667788|\xeeddccbbaa998878
+%%
+SELECT ''::bytea::int2 AS "0";
+%=
+0
+%%
+SELECT '\x12'::bytea::int2 AS "18";
+%=
+18
+%%
+SELECT '\x1234'::bytea::int2 AS "4460";
+%=
+4660
+%%
+SELECT '\x123456'::bytea::int2;
+%=
+!22003 smallint out of range
+%%
+SELECT ''::bytea::int4 AS "0";
+%=
+0
+%%
+SELECT '\x12'::bytea::int4 AS "18";
+%=
+18
+%%
+SELECT '\x12345678'::bytea::int4 AS "305419896";
+%=
+305419896
+%%
+SELECT '\x123456789A'::bytea::int4;
+%=
+!22003 integer out of range
+%%
+SELECT ''::bytea::int8 AS "0";
+%=
+0
+%%
+SELECT '\x12'::bytea::int8 AS "18";
+%=
+18
+%%
+SELECT '\x1122334455667788'::bytea::int8 AS "1234605616436508552";
+%=
+1234605616436508552
+%%
+SELECT '\x112233445566778899'::bytea::int8;
+%=
+!22003 bigint out of range
+%%
+SELECT '\x8000'::bytea::int2 AS "-32768", '\x7FFF'::bytea::int2 AS "32767";
+%=
+-32768|32767
+%%
+SELECT '\x80000000'::bytea::int4 AS "-2147483648", '\x7FFFFFFF'::bytea::int4 AS "2147483647";
+%=
+-2147483648|2147483647
+%%
+SELECT '\x8000000000000000'::bytea::int8 AS "-9223372036854775808",
+       '\x7FFFFFFFFFFFFFFF'::bytea::int8 AS "9223372036854775807";
+%=
+-9223372036854775808|9223372036854775807
+%%
+SET bytea_output TO escape;
+%=
+%%
+SELECT initcap('hi THOMAS');
+%=
+Hi Thomas
+%%
+SELECT lpad('hi', 5, 'xy');
+%=
+xyxhi
+%%
+SELECT lpad('hi', 5);
+%=
+   hi
+%%
+SELECT lpad('hi', -5, 'xy');
+%=
+
+%%
+SELECT lpad('hello', 2);
+%=
+he
+%%
+SELECT lpad('hi', 5, '');
+%=
+hi
+%%
+SELECT rpad('hi', 5, 'xy');
+%=
+hixyx
+%%
+SELECT rpad('hi', 5);
+%=
+hi   
+%%
+SELECT rpad('hi', -5, 'xy');
+%=
+
+%%
+SELECT rpad('hello', 2);
+%=
+he
+%%
+SELECT rpad('hi', 5, '');
+%=
+hi
+%%
+SELECT ltrim('zzzytrim', 'xyz');
+%=
+trim
+%%
+SELECT translate('', '14', 'ax');
+%=
+
+%%
+SELECT translate('12345', '14', 'ax');
+%=
+a23x5
+%%
+SELECT translate('12345', '134', 'a');
+%=
+a25
+%%
+SELECT ascii('x');
+%=
+120
+%%
+SELECT ascii('');
+%=
+0
+%%
+SELECT chr(65);
+%=
+A
+%%
+SELECT chr(0);
+%=
+!54000 null character not permitted
+%%
+SELECT repeat('Pg', 4);
+%=
+PgPgPgPg
+%%
+SELECT repeat('Pg', -4);
+%=
+
+%%
+SELECT SUBSTRING('1234567890'::bytea FROM 3) "34567890";
+%=
+34567890
+%%
+SELECT SUBSTRING('1234567890'::bytea FROM 4 FOR 3) AS "456";
+%=
+456
+%%
+SELECT SUBSTRING('string'::bytea FROM 2 FOR 2147483646) AS "tring";
+%=
+tring
+%%
+SELECT SUBSTRING('string'::bytea FROM -10 FOR 2147483646) AS "string";
+%=
+string
+%%
+SELECT SUBSTRING('string'::bytea FROM -10 FOR -2147483646) AS "error";
+%=
+!22011 negative substring length not allowed
+%%
+SELECT trim(E'\\000'::bytea from E'\\000Tom\\000'::bytea);
+%=
+Tom
+%%
+SELECT trim(leading E'\\000'::bytea from E'\\000Tom\\000'::bytea);
+%=
+Tom\000
+%%
+SELECT trim(trailing E'\\000'::bytea from E'\\000Tom\\000'::bytea);
+%=
+\000Tom
+%%
+SELECT btrim(E'\\000trim\\000'::bytea, E'\\000'::bytea);
+%=
+trim
+%%
+SELECT btrim(''::bytea, E'\\000'::bytea);
+%=
+
+%%
+SELECT btrim(E'\\000trim\\000'::bytea, ''::bytea);
+%=
+\000trim\000
+%%
+SELECT encode(overlay(E'Th\\000omas'::bytea placing E'Th\\001omas'::bytea from 2),'escape');
+%=
+TThomas
+%%
+SELECT encode(overlay(E'Th\\000omas'::bytea placing E'\\002\\003'::bytea from 8),'escape');
+%=
+Th\000omas
+%%
+SELECT encode(overlay(E'Th\\000omas'::bytea placing E'\\002\\003'::bytea from 5 for 3),'escape');
+%=
+Th\000o
+%%
+SELECT bit_count('\x1234567890'::bytea);
+%=
+15
+%%
+SELECT unistr('\0064at\+0000610');
+%=
+data0
+%%
+SELECT unistr('d\u0061t\U000000610');
+%=
+data0
+%%
+SELECT unistr('a\\b');
+%=
+a\b
+%%
+SELECT unistr('wrong: \db99');
+%=
+!42601 invalid Unicode surrogate pair
+%%
+SELECT unistr('wrong: \db99\0061');
+%=
+!42601 invalid Unicode surrogate pair
+%%
+SELECT unistr('wrong: \+00db99\+000061');
+%=
+!42601 invalid Unicode surrogate pair
+%%
+SELECT unistr('wrong: \+2FFFFF');
+%=
+!22023 invalid Unicode code point: 2FFFFF
+%%
+SELECT unistr('wrong: \udb99\u0061');
+%=
+!42601 invalid Unicode surrogate pair
+%%
+SELECT unistr('wrong: \U0000db99\U00000061');
+%=
+!42601 invalid Unicode surrogate pair
+%%
+SELECT unistr('wrong: \U002FFFFF');
+%=
+!22023 invalid Unicode code point: 2FFFFF
+%%
+SELECT unistr('wrong: \xyz');
+%=
+!42601 invalid Unicode escape
+hint Unicode escapes must be \XXXX, \+XXXXXX, \uXXXX, or \UXXXXXXXX.
+%%

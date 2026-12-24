@@ -39,6 +39,17 @@ pub struct TxnView {
     pub own: Option<TxnId>,
     /// The transactions it learned about.
     pub known: BTreeMap<TxnId, Known>,
+    /// What a reader of the rows of SQL knows besides.
+    pub rows: RowView,
+}
+
+/// What a reader of the rows of SQL knows of the orders of the transactions (033 FR-009, FR-010).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowView {
+    /// It sees what its own transaction wrote below this order; all of it without one.
+    pub below: Option<u32>,
+    /// The orders that transactions undid, its own among them.
+    pub undone: BTreeMap<TxnId, crate::rows::Undone>,
 }
 
 /// What a read does with an intent it met at or below its mark.
@@ -78,7 +89,11 @@ impl TxnView {
         (read_ts, uncertain_to): (Hlc, Option<Hlc>),
     ) -> Decision {
         if self.own == Some(intent.txn) {
-            return Decision::Value(intent.op);
+            return self.op_of(intent).map_or(Decision::Below(at), Decision::Value);
+        }
+        // A row that is only locked is as it was.
+        if intent.txn == crate::rows::NOBODY && intent.rows.is_some() {
+            return Decision::Below(at);
         }
         // Faulty variant (008 T024): a reader takes an intent it knows nothing about for one of an
         // aborted transaction and reads below it without pushing, missing a commit at or below
@@ -88,7 +103,9 @@ impl TxnView {
             return Decision::Below(at);
         }
         match self.known.get(&intent.txn) {
-            Some(Known::Committed(c)) if *c <= read_ts => Decision::Value(intent.op),
+            Some(Known::Committed(c)) if *c <= read_ts => {
+                self.op_of(intent).map_or(Decision::Below(at), Decision::Value)
+            }
             Some(Known::Committed(c)) if uncertain_to.is_some_and(|u| *c <= u) => {
                 Decision::Uncertain(*c)
             }
@@ -100,6 +117,16 @@ impl TxnView {
                 ts: at,
             }),
         }
+    }
+}
+
+impl TxnView {
+    /// What an intent of a transaction this reader sees gives it: `None` for the version below it.
+    fn op_of(&self, intent: Intent) -> Option<IntentOp> {
+        let Some(rows) = &intent.rows else { return Some(intent.op) };
+        let undone = self.rows.undone.get(&intent.txn).map_or(&[][..], Vec::as_slice);
+        let below = self.rows.below.filter(|_| self.own == Some(intent.txn));
+        rows.value(below, undone).cloned()
     }
 }
 
@@ -157,7 +184,11 @@ pub fn read_visible(
         // Its own intent, at whatever mark it was written.
         match lookup(lsm, key, NEWEST)? {
             Ok(Some(f)) if f.kind == Kind::Intent => match Intent::decode(&f.value) {
-                Ok(i) if i.txn == own => return Some(Ok(op_value(i.op))),
+                Ok(i) if i.txn == own => {
+                    if let Some(op) = view.op_of(i) {
+                        return Some(Ok(op_value(op)));
+                    }
+                }
                 Ok(_) => {}
                 Err(_) => return Some(Err(ReadFault::Unavailable)),
             },
@@ -311,7 +342,7 @@ pub fn intent_keys(
     while keys.len() < limit {
         match scan.next(&mut lsm.borrow_mut()) {
             Step::Item(i) if i.kind == Kind::Intent => match Intent::decode(&i.value) {
-                Ok(intent) if intent.txn == txn && keys.last() != Some(&i.key) => keys.push(i.key),
+                Ok(intent) if intent.is_of(txn) && keys.last() != Some(&i.key) => keys.push(i.key),
                 Ok(_) => {}
                 Err(_) => return Some(Err(ReadFault::Unavailable)),
             },
@@ -493,9 +524,9 @@ impl ScanState {
 
     /// The scan giving the documents `keep` rules out as documents passed over
     /// ([`Piece::Passed`]), which it does not copy (010 FR-027). For a scan in key order read
-    /// with [`ScanState::step_pieces`]; one from the last key down stays as it was.
+    /// with [`ScanState::step_pieces`]; one from the last key down, or with intents of its own, stays as it was.
     pub fn with_keep(self, keep: RowKeep) -> ScanState {
-        match self.backward {
+        match self.backward || self.own.is_some() {
             true => self,
             false => ScanState { keep: Some(keep), ..self },
         }
@@ -519,6 +550,18 @@ impl ScanState {
         match self.main {
             MainScan::Forward(s) if self.own.is_none() => {
                 let main = MainScan::Forward(Box::new(s.with_columns(want)));
+                ScanState { main, columnar: true, ..self }
+            }
+            main => ScanState { main, ..self },
+        }
+    }
+
+    /// The scan taking the data blocks it may as the rows of SQL of their column blocks (032 FR-013), as
+    /// [`ScanState::with_columns`] does those of documents.
+    pub fn with_rows(self) -> ScanState {
+        match self.main {
+            MainScan::Forward(s) if self.own.is_none() => {
+                let main = MainScan::Forward(Box::new(s.with_rows()));
                 ScanState { main, columnar: true, ..self }
             }
             main => ScanState { main, ..self },
@@ -581,7 +624,7 @@ impl ScanState {
 
     /// Fills the next own intent, if the reader has a transaction: the next in key order, or for
     /// a backward scan the last one not taken, once all of them are read.
-    fn fill_own(&mut self, lsm: &RefCell<Lsm>) -> Option<Result<(), ReadFault>> {
+    fn fill_own(&mut self, lsm: &RefCell<Lsm>, view: &TxnView) -> Option<Result<(), ReadFault>> {
         let backward = self.backward;
         let Some(o) = self.own.as_mut() else { return Some(Ok(())) };
         while (backward || o.next.is_none()) && !o.done {
@@ -589,7 +632,8 @@ impl ScanState {
             match step {
                 Step::Item(i) if i.kind == Kind::Intent => match Intent::decode(&i.value) {
                     Ok(intent) if intent.txn == o.txn => {
-                        let found = (i.key, op_value(intent.op));
+                        let Some(op) = view.op_of(intent) else { continue };
+                        let found = (i.key, op_value(op));
                         match backward {
                             true => o.rest.push(found),
                             false => o.next = Some(found),
@@ -612,13 +656,17 @@ impl ScanState {
 
     /// [`ScanState::step`] for a scan [`ScanState::with_columns`]: its rows and batches until
     /// they hold `limit` documents or the interval ends, or `None` while a block is being read. A
-    /// batch counts all its documents.
+    /// batch counts all its documents. A scan with intents of its own gives rows alone, with what they wrote.
     pub fn step_pieces(
         &mut self,
         lsm: &RefCell<Lsm>,
         view: &TxnView,
         limit: usize,
     ) -> Option<Result<Vec<Piece>, ReadFault>> {
+        if self.own.is_some() {
+            let rows = self.step(lsm, view, limit)?;
+            return Some(rows.map(|rows| rows.into_iter().map(Piece::Row).collect()));
+        }
         self.paused = false;
         let (begun, mut rounds) = (self.main.took(), 0);
         while self.piece_docs < limit {
@@ -685,7 +733,7 @@ impl ScanState {
                 self.count();
                 return Some(Err(e));
             }
-            if let Err(e) = self.fill_own(lsm)? {
+            if let Err(e) = self.fill_own(lsm, view)? {
                 self.count();
                 return Some(Err(e));
             }
@@ -758,7 +806,8 @@ impl Window {
             match step {
                 Step::Item(i) => {
                     let own = i.kind == Kind::Intent
-                        && Intent::decode(&i.value).is_ok_and(|x| Some(x.txn) == self.own);
+                        && Intent::decode(&i.value)
+                            .is_ok_and(|x| Some(x.txn) == self.own || x.txn == crate::rows::NOBODY);
                     if !own {
                         self.max = Some(self.max.map_or(i.ts, |m| m.max(i.ts)));
                     }

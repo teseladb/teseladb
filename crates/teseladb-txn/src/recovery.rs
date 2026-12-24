@@ -240,6 +240,7 @@ mod tests {
             commit_ts,
             heartbeat_ts: ZERO,
             spans: Vec::new(),
+            sql: None,
         }
     }
 

@@ -1,0 +1,79 @@
+client backend	relation	bulkread	11101110
+client backend	relation	bulkwrite	11111110
+client backend	relation	init	11111101
+client backend	relation	normal	11111101
+client backend	relation	vacuum	11111110
+client backend	temp relation	normal	11011100
+client backend	wal	init	01000001
+client backend	wal	normal	11000001
+autovacuum launcher	relation	bulkread	11101110
+autovacuum launcher	relation	init	11111101
+autovacuum launcher	relation	normal	11111101
+autovacuum launcher	wal	init	01000001
+autovacuum launcher	wal	normal	01000001
+autovacuum worker	relation	bulkread	11101110
+autovacuum worker	relation	init	11111101
+autovacuum worker	relation	normal	11111101
+autovacuum worker	relation	vacuum	11111110
+autovacuum worker	wal	init	01000001
+autovacuum worker	wal	normal	01000001
+background worker	relation	bulkread	11101110
+background worker	relation	bulkwrite	11111110
+background worker	relation	init	11111101
+background worker	relation	normal	11111101
+background worker	relation	vacuum	11111110
+background worker	temp relation	normal	11011100
+background worker	wal	init	01000001
+background worker	wal	normal	11000001
+walsender	relation	bulkread	11101110
+walsender	relation	bulkwrite	11111110
+walsender	relation	init	11111101
+walsender	relation	normal	11111101
+walsender	relation	vacuum	11111110
+walsender	temp relation	normal	11011100
+walsender	wal	init	01000001
+walsender	wal	normal	11000001
+slotsync worker	relation	bulkread	11101110
+slotsync worker	relation	bulkwrite	11111110
+slotsync worker	relation	init	11111101
+slotsync worker	relation	normal	11111101
+slotsync worker	relation	vacuum	11111110
+slotsync worker	temp relation	normal	11011100
+slotsync worker	wal	init	01000001
+slotsync worker	wal	normal	11000001
+standalone backend	relation	bulkread	11101110
+standalone backend	relation	bulkwrite	11111110
+standalone backend	relation	init	11111101
+standalone backend	relation	normal	11111101
+standalone backend	relation	vacuum	11111110
+standalone backend	wal	init	01000001
+standalone backend	wal	normal	11000001
+background writer	relation	init	01100001
+background writer	relation	normal	01100001
+background writer	wal	init	01000001
+background writer	wal	normal	01000001
+checkpointer	relation	init	01100001
+checkpointer	relation	normal	01100001
+checkpointer	wal	init	01000001
+checkpointer	wal	normal	11000001
+io worker	relation	bulkread	11101110
+io worker	relation	bulkwrite	11111110
+io worker	relation	init	11111101
+io worker	relation	normal	11111101
+io worker	relation	vacuum	11111110
+io worker	temp relation	normal	11011100
+io worker	wal	init	01000001
+io worker	wal	normal	11000001
+startup	relation	bulkread	11101110
+startup	relation	bulkwrite	11111110
+startup	relation	init	11111101
+startup	relation	normal	11111101
+startup	relation	vacuum	11111110
+startup	wal	init	01000001
+startup	wal	normal	11000001
+walreceiver	wal	init	01000001
+walreceiver	wal	normal	01000001
+walsummarizer	wal	init	01000001
+walsummarizer	wal	normal	11000001
+walwriter	wal	init	01000001
+walwriter	wal	normal	01000001

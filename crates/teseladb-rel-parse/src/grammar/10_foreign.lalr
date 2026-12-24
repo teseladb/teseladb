@@ -1,0 +1,708 @@
+// Tablespaces, extensions, foreign data and row security.
+
+%type <Node> CreateTableSpaceStmt
+CreateTableSpaceStmt
+    : CREATE TABLESPACE name OptTableSpaceOwner LOCATION Sconst opt_reloptions
+        {
+            Some(
+                CreateTableSpaceStmt {
+                    tablespacename: $3,
+                    owner: $4,
+                    location: $6,
+                    options: $7,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <RoleSpec> OptTableSpaceOwner
+OptTableSpaceOwner
+    : OWNER RoleSpec { $2 }
+    | %empty { None }
+    ;
+
+%type <Node> DropTableSpaceStmt
+DropTableSpaceStmt
+    : DROP TABLESPACE name
+        { Some(DropTableSpaceStmt { tablespacename: $3, ..DropTableSpaceStmt::default() }.into()) }
+    | DROP TABLESPACE IF_P EXISTS name
+        { Some(DropTableSpaceStmt { tablespacename: $5, missing_ok: true }.into()) }
+    ;
+
+%type <Node> CreateExtensionStmt
+CreateExtensionStmt
+    : CREATE EXTENSION name opt_with create_extension_opt_list
+        {
+            Some(
+                CreateExtensionStmt { extname: $3, options: $5, ..CreateExtensionStmt::default() }
+                    .into(),
+            )
+        }
+    | CREATE EXTENSION IF_P NOT EXISTS name opt_with create_extension_opt_list
+        { Some(CreateExtensionStmt { extname: $6, if_not_exists: true, options: $8 }.into()) }
+    ;
+
+%type <List> create_extension_opt_list
+create_extension_opt_list
+    : create_extension_opt_list create_extension_opt_item { append($1, elem($2)) }
+    | %empty { Vec::new() }
+    ;
+
+%type <DefElem> create_extension_opt_item
+create_extension_opt_item
+    : SCHEMA name { Some(Box::new(def_elem("schema", Some(string($2)), @1))) }
+    | VERSION_P NonReservedWord_or_Sconst { Some(Box::new(def_elem("new_version", Some(string($2)), @1))) }
+    | FROM NonReservedWord_or_Sconst
+        {
+            return Err(p.error(
+                states::FEATURE_NOT_SUPPORTED,
+                "CREATE EXTENSION ... FROM is no longer supported",
+                @1,
+            ));
+        }
+    | CASCADE { Some(Box::new(def_elem("cascade", Some(Node::Boolean(true)), @1))) }
+    ;
+
+%type <Node> AlterExtensionStmt
+AlterExtensionStmt
+    : ALTER EXTENSION name UPDATE alter_extension_opt_list
+        { Some(AlterExtensionStmt { extname: $3, options: $5 }.into()) }
+    ;
+
+%type <List> alter_extension_opt_list
+alter_extension_opt_list
+    : alter_extension_opt_list alter_extension_opt_item { append($1, elem($2)) }
+    | %empty { Vec::new() }
+    ;
+
+%type <DefElem> alter_extension_opt_item
+alter_extension_opt_item
+    : TO NonReservedWord_or_Sconst { Some(Box::new(def_elem("new_version", Some(string($2)), @1))) }
+    ;
+
+%type <Node> AlterExtensionContentsStmt
+AlterExtensionContentsStmt
+    : ALTER EXTENSION name add_drop object_type_name name
+        {
+            Some(
+                AlterExtensionContentsStmt {
+                    extname: $3,
+                    action: $4,
+                    objtype: $5,
+                    object: Some(string($6)),
+                }
+                .into(),
+            )
+        }
+    | ALTER EXTENSION name add_drop object_type_any_name any_name
+        {
+            Some(
+                AlterExtensionContentsStmt {
+                    extname: $3,
+                    action: $4,
+                    objtype: $5,
+                    object: list_node($6),
+                }
+                .into(),
+            )
+        }
+    | ALTER EXTENSION name add_drop AGGREGATE aggregate_with_argtypes
+        {
+            Some(
+                AlterExtensionContentsStmt {
+                    extname: $3,
+                    action: $4,
+                    objtype: ObjectType::ObjectAggregate,
+                    object: $6.map(|n| (*n).into()),
+                }
+                .into(),
+            )
+        }
+    | ALTER EXTENSION name add_drop CAST '(' Typename AS Typename ')'
+        {
+            Some(
+                AlterExtensionContentsStmt {
+                    extname: $3,
+                    action: $4,
+                    objtype: ObjectType::ObjectCast,
+                    object: list_node(vec![elem($7), elem($9)]),
+                }
+                .into(),
+            )
+        }
+    | ALTER EXTENSION name add_drop DOMAIN_P Typename
+        {
+            Some(
+                AlterExtensionContentsStmt {
+                    extname: $3,
+                    action: $4,
+                    objtype: ObjectType::ObjectDomain,
+                    object: $6.map(|n| (*n).into()),
+                }
+                .into(),
+            )
+        }
+    | ALTER EXTENSION name add_drop FUNCTION function_with_argtypes
+        {
+            Some(
+                AlterExtensionContentsStmt {
+                    extname: $3,
+                    action: $4,
+                    objtype: ObjectType::ObjectFunction,
+                    object: $6.map(|n| (*n).into()),
+                }
+                .into(),
+            )
+        }
+    | ALTER EXTENSION name add_drop OPERATOR operator_with_argtypes
+        {
+            Some(
+                AlterExtensionContentsStmt {
+                    extname: $3,
+                    action: $4,
+                    objtype: ObjectType::ObjectOperator,
+                    object: $6.map(|n| (*n).into()),
+                }
+                .into(),
+            )
+        }
+    | ALTER EXTENSION name add_drop OPERATOR CLASS any_name USING name
+        {
+            Some(
+                AlterExtensionContentsStmt {
+                    extname: $3,
+                    action: $4,
+                    objtype: ObjectType::ObjectOpclass,
+                    object: list_node(lcons(string($9), $7)),
+                }
+                .into(),
+            )
+        }
+    | ALTER EXTENSION name add_drop OPERATOR FAMILY any_name USING name
+        {
+            Some(
+                AlterExtensionContentsStmt {
+                    extname: $3,
+                    action: $4,
+                    objtype: ObjectType::ObjectOpfamily,
+                    object: list_node(lcons(string($9), $7)),
+                }
+                .into(),
+            )
+        }
+    | ALTER EXTENSION name add_drop PROCEDURE function_with_argtypes
+        {
+            Some(
+                AlterExtensionContentsStmt {
+                    extname: $3,
+                    action: $4,
+                    objtype: ObjectType::ObjectProcedure,
+                    object: $6.map(|n| (*n).into()),
+                }
+                .into(),
+            )
+        }
+    | ALTER EXTENSION name add_drop ROUTINE function_with_argtypes
+        {
+            Some(
+                AlterExtensionContentsStmt {
+                    extname: $3,
+                    action: $4,
+                    objtype: ObjectType::ObjectRoutine,
+                    object: $6.map(|n| (*n).into()),
+                }
+                .into(),
+            )
+        }
+    | ALTER EXTENSION name add_drop TRANSFORM FOR Typename LANGUAGE name
+        {
+            Some(
+                AlterExtensionContentsStmt {
+                    extname: $3,
+                    action: $4,
+                    objtype: ObjectType::ObjectTransform,
+                    object: list_node(vec![elem($7), string($9)]),
+                }
+                .into(),
+            )
+        }
+    | ALTER EXTENSION name add_drop TYPE_P Typename
+        {
+            Some(
+                AlterExtensionContentsStmt {
+                    extname: $3,
+                    action: $4,
+                    objtype: ObjectType::ObjectType,
+                    object: $6.map(|n| (*n).into()),
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> CreateFdwStmt
+CreateFdwStmt
+    : CREATE FOREIGN DATA_P WRAPPER name opt_fdw_options create_generic_options
+        { Some(CreateFdwStmt { fdwname: $5, func_options: $6, options: $7 }.into()) }
+    ;
+
+%type <DefElem> fdw_option
+fdw_option
+    : HANDLER handler_name { Some(Box::new(def_elem("handler", list_node($2), @1))) }
+    | NO HANDLER { Some(Box::new(def_elem("handler", None, @1))) }
+    | VALIDATOR handler_name { Some(Box::new(def_elem("validator", list_node($2), @1))) }
+    | NO VALIDATOR { Some(Box::new(def_elem("validator", None, @1))) }
+    | CONNECTION handler_name { Some(Box::new(def_elem("connection", list_node($2), @1))) }
+    | NO CONNECTION { Some(Box::new(def_elem("connection", None, @1))) }
+    ;
+
+%type <List> fdw_options
+fdw_options
+    : fdw_option { vec![elem($1)] }
+    | fdw_options fdw_option { append($1, elem($2)) }
+    ;
+
+%type <List> opt_fdw_options
+opt_fdw_options
+    : fdw_options { $1 }
+    | %empty { Vec::new() }
+    ;
+
+%type <Node> AlterFdwStmt
+AlterFdwStmt
+    : ALTER FOREIGN DATA_P WRAPPER name opt_fdw_options alter_generic_options
+        { Some(AlterFdwStmt { fdwname: $5, func_options: $6, options: $7 }.into()) }
+    | ALTER FOREIGN DATA_P WRAPPER name fdw_options
+        { Some(AlterFdwStmt { fdwname: $5, func_options: $6, ..AlterFdwStmt::default() }.into()) }
+    ;
+
+%type <List> create_generic_options
+create_generic_options
+    : OPTIONS '(' generic_option_list ')' { $3 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> generic_option_list
+generic_option_list
+    : generic_option_elem { vec![elem($1)] }
+    | generic_option_list ',' generic_option_elem { append($1, elem($3)) }
+    ;
+
+%type <List> alter_generic_options
+alter_generic_options
+    : OPTIONS '(' alter_generic_option_list ')' { $3 }
+    ;
+
+%type <List> alter_generic_option_list
+alter_generic_option_list
+    : alter_generic_option_elem { vec![elem($1)] }
+    | alter_generic_option_list ',' alter_generic_option_elem { append($1, elem($3)) }
+    ;
+
+%type <DefElem> alter_generic_option_elem
+alter_generic_option_elem
+    : generic_option_elem { $1 }
+    | SET generic_option_elem
+        {
+            let mut vv = need($2)?;
+            vv.defaction = DefElemAction::DefelemSet;
+            Some(vv)
+        }
+    | ADD_P generic_option_elem
+        {
+            let mut vv = need($2)?;
+            vv.defaction = DefElemAction::DefelemAdd;
+            Some(vv)
+        }
+    | DROP generic_option_name
+        { Some(Box::new(def_elem_extended(None, $2, None, DefElemAction::DefelemDrop, @2))) }
+    ;
+
+%type <DefElem> generic_option_elem
+generic_option_elem
+    : generic_option_name generic_option_arg { Some(Box::new(def_elem($1, $2, @1))) }
+    ;
+
+%type <Str> generic_option_name
+generic_option_name
+    : ColLabel { $1 }
+    ;
+
+%type <Node> generic_option_arg
+generic_option_arg
+    : Sconst { Some(string($1)) }
+    ;
+
+%type <Node> CreateForeignServerStmt
+CreateForeignServerStmt
+    : CREATE SERVER name opt_type opt_foreign_server_version FOREIGN DATA_P WRAPPER name create_generic_options
+        {
+            Some(
+                CreateForeignServerStmt {
+                    servername: $3,
+                    servertype: $4,
+                    version: $5,
+                    fdwname: $9,
+                    options: $10,
+                    ..CreateForeignServerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | CREATE SERVER IF_P NOT EXISTS name opt_type opt_foreign_server_version FOREIGN DATA_P WRAPPER name
+        create_generic_options
+        {
+            Some(
+                CreateForeignServerStmt {
+                    servername: $6,
+                    servertype: $7,
+                    version: $8,
+                    fdwname: $12,
+                    options: $13,
+                    if_not_exists: true,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Str> opt_type
+opt_type
+    : TYPE_P Sconst { $2 }
+    | %empty { None }
+    ;
+
+%type <Str> foreign_server_version
+foreign_server_version
+    : VERSION_P Sconst { $2 }
+    | VERSION_P NULL_P { None }
+    ;
+
+%type <Str> opt_foreign_server_version
+opt_foreign_server_version
+    : foreign_server_version { $1 }
+    | %empty { None }
+    ;
+
+%type <Node> AlterForeignServerStmt
+AlterForeignServerStmt
+    : ALTER SERVER name foreign_server_version alter_generic_options
+        {
+            Some(
+                AlterForeignServerStmt {
+                    servername: $3,
+                    version: $4,
+                    options: $5,
+                    has_version: true,
+                }
+                .into(),
+            )
+        }
+    | ALTER SERVER name foreign_server_version
+        {
+            Some(
+                AlterForeignServerStmt {
+                    servername: $3,
+                    version: $4,
+                    has_version: true,
+                    ..AlterForeignServerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SERVER name alter_generic_options
+        {
+            Some(
+                AlterForeignServerStmt {
+                    servername: $3,
+                    options: $4,
+                    ..AlterForeignServerStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> CreateForeignTableStmt
+CreateForeignTableStmt
+    : CREATE FOREIGN TABLE qualified_name '(' OptTableElementList ')' OptInherit SERVER name
+        create_generic_options
+        {
+            let mut n4 = need($4)?;
+            let mut n = CreateForeignTableStmt::default();
+            n4.relpersistence = RELPERSISTENCE_PERMANENT;
+            n.base.relation = Some(n4);
+            n.base.table_elts = $6;
+            n.base.inh_relations = $8;
+            n.base.of_typename = None;
+            n.base.constraints = Vec::new();
+            n.base.options = Vec::new();
+            n.base.oncommit = OnCommitAction::OncommitNoop;
+            n.base.tablespacename = None;
+            n.base.if_not_exists = false;
+            n.servername = $10;
+            n.options = $11;
+            Some(n.into())
+        }
+    | CREATE FOREIGN TABLE IF_P NOT EXISTS qualified_name '(' OptTableElementList ')' OptInherit SERVER name
+        create_generic_options
+        {
+            let mut n7 = need($7)?;
+            let mut n = CreateForeignTableStmt::default();
+            n7.relpersistence = RELPERSISTENCE_PERMANENT;
+            n.base.relation = Some(n7);
+            n.base.table_elts = $9;
+            n.base.inh_relations = $11;
+            n.base.of_typename = None;
+            n.base.constraints = Vec::new();
+            n.base.options = Vec::new();
+            n.base.oncommit = OnCommitAction::OncommitNoop;
+            n.base.tablespacename = None;
+            n.base.if_not_exists = true;
+            n.servername = $13;
+            n.options = $14;
+            Some(n.into())
+        }
+    | CREATE FOREIGN TABLE qualified_name PARTITION OF qualified_name OptTypedTableElementList
+        PartitionBoundSpec SERVER name create_generic_options
+        {
+            let mut n4 = need($4)?;
+            let mut n = CreateForeignTableStmt::default();
+            n4.relpersistence = RELPERSISTENCE_PERMANENT;
+            n.base.relation = Some(n4);
+            n.base.inh_relations = vec![elem($7)];
+            n.base.table_elts = $8;
+            n.base.partbound = $9;
+            n.base.of_typename = None;
+            n.base.constraints = Vec::new();
+            n.base.options = Vec::new();
+            n.base.oncommit = OnCommitAction::OncommitNoop;
+            n.base.tablespacename = None;
+            n.base.if_not_exists = false;
+            n.servername = $11;
+            n.options = $12;
+            Some(n.into())
+        }
+    | CREATE FOREIGN TABLE IF_P NOT EXISTS qualified_name PARTITION OF qualified_name OptTypedTableElementList
+        PartitionBoundSpec SERVER name create_generic_options
+        {
+            let mut n7 = need($7)?;
+            let mut n = CreateForeignTableStmt::default();
+            n7.relpersistence = RELPERSISTENCE_PERMANENT;
+            n.base.relation = Some(n7);
+            n.base.inh_relations = vec![elem($10)];
+            n.base.table_elts = $11;
+            n.base.partbound = $12;
+            n.base.of_typename = None;
+            n.base.constraints = Vec::new();
+            n.base.options = Vec::new();
+            n.base.oncommit = OnCommitAction::OncommitNoop;
+            n.base.tablespacename = None;
+            n.base.if_not_exists = true;
+            n.servername = $14;
+            n.options = $15;
+            Some(n.into())
+        }
+    ;
+
+%type <Node> ImportForeignSchemaStmt
+ImportForeignSchemaStmt
+    : IMPORT_P FOREIGN SCHEMA name import_qualification FROM SERVER name INTO name create_generic_options
+        {
+            let qual = need($5)?;
+            Some(
+                ImportForeignSchemaStmt {
+                    server_name: $8,
+                    remote_schema: $4,
+                    local_schema: $10,
+                    list_type: qual.type_,
+                    table_list: qual.table_names,
+                    options: $11,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Int> import_qualification_type
+import_qualification_type
+    : LIMIT TO { ImportForeignSchemaType::FdwImportSchemaLimitTo as i32 }
+    | EXCEPT { ImportForeignSchemaType::FdwImportSchemaExcept as i32 }
+    ;
+
+%type <ImportQual> import_qualification
+import_qualification
+    : import_qualification_type '(' relation_expr_list ')'
+        { Some(Box::new(ImportQual { type_: enum_of($1)?, table_names: $3 })) }
+    | %empty
+        {
+            Some(Box::new(ImportQual {
+                type_: ImportForeignSchemaType::FdwImportSchemaAll,
+                ..ImportQual::default()
+            }))
+        }
+    ;
+
+%type <Node> CreateUserMappingStmt
+CreateUserMappingStmt
+    : CREATE USER MAPPING FOR auth_ident SERVER name create_generic_options
+        {
+            Some(
+                CreateUserMappingStmt {
+                    user: $5,
+                    servername: $7,
+                    options: $8,
+                    ..CreateUserMappingStmt::default()
+                }
+                .into(),
+            )
+        }
+    | CREATE USER MAPPING IF_P NOT EXISTS FOR auth_ident SERVER name create_generic_options
+        {
+            Some(
+                CreateUserMappingStmt {
+                    user: $8,
+                    servername: $10,
+                    options: $11,
+                    if_not_exists: true,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <RoleSpec> auth_ident
+auth_ident
+    : RoleSpec { $1 }
+    | USER { Some(Box::new(role_spec(RoleSpecType::RolespecCurrentUser, @1))) }
+    ;
+
+%type <Node> DropUserMappingStmt
+DropUserMappingStmt
+    : DROP USER MAPPING FOR auth_ident SERVER name
+        {
+            Some(
+                DropUserMappingStmt { user: $5, servername: $7, ..DropUserMappingStmt::default() }
+                    .into(),
+            )
+        }
+    | DROP USER MAPPING IF_P EXISTS FOR auth_ident SERVER name
+        { Some(DropUserMappingStmt { user: $7, servername: $9, missing_ok: true }.into()) }
+    ;
+
+%type <Node> AlterUserMappingStmt
+AlterUserMappingStmt
+    : ALTER USER MAPPING FOR auth_ident SERVER name alter_generic_options
+        { Some(AlterUserMappingStmt { user: $5, servername: $7, options: $8 }.into()) }
+    ;
+
+%type <Node> CreatePolicyStmt
+CreatePolicyStmt
+    : CREATE POLICY name ON qualified_name RowSecurityDefaultPermissive RowSecurityDefaultForCmd
+        RowSecurityDefaultToRole RowSecurityOptionalExpr RowSecurityOptionalWithCheck
+        {
+            Some(
+                CreatePolicyStmt {
+                    policy_name: $3,
+                    table: $5,
+                    permissive: $6,
+                    cmd_name: $7,
+                    roles: $8,
+                    qual: $9,
+                    with_check: $10,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> AlterPolicyStmt
+AlterPolicyStmt
+    : ALTER POLICY name ON qualified_name RowSecurityOptionalToRole RowSecurityOptionalExpr
+        RowSecurityOptionalWithCheck
+        {
+            Some(
+                AlterPolicyStmt {
+                    policy_name: $3,
+                    table: $5,
+                    roles: $6,
+                    qual: $7,
+                    with_check: $8,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> RowSecurityOptionalExpr
+RowSecurityOptionalExpr
+    : USING '(' a_expr ')' { $3 }
+    | %empty { None }
+    ;
+
+%type <Node> RowSecurityOptionalWithCheck
+RowSecurityOptionalWithCheck
+    : WITH CHECK '(' a_expr ')' { $4 }
+    | %empty { None }
+    ;
+
+%type <List> RowSecurityDefaultToRole
+RowSecurityDefaultToRole
+    : TO role_list { $2 }
+    | %empty { vec![role_spec(RoleSpecType::RolespecPublic, -1).into()] }
+    ;
+
+%type <List> RowSecurityOptionalToRole
+RowSecurityOptionalToRole
+    : TO role_list { $2 }
+    | %empty { Vec::new() }
+    ;
+
+%type <Bool> RowSecurityDefaultPermissive
+RowSecurityDefaultPermissive
+    : AS IDENT
+        {
+            if $2.as_deref() == Some("permissive") {
+                true
+            } else if $2.as_deref() == Some("restrictive") {
+                false
+            } else {
+                return Err(p
+                    .error(
+                        states::SYNTAX_ERROR,
+                        format!("unrecognized row security option \"{}\"", text(&$2)),
+                        @2,
+                    )
+                    .hint("Only PERMISSIVE or RESTRICTIVE policies are supported currently."));
+            }
+        }
+    | %empty { true }
+    ;
+
+%type <Str> RowSecurityDefaultForCmd
+RowSecurityDefaultForCmd
+    : FOR row_security_cmd { $2 }
+    | %empty { Some("all".to_owned()) }
+    ;
+
+%type <Str> row_security_cmd
+row_security_cmd
+    : ALL { Some("all".to_owned()) }
+    | SELECT { Some("select".to_owned()) }
+    | INSERT { Some("insert".to_owned()) }
+    | UPDATE { Some("update".to_owned()) }
+    | DELETE_P { Some("delete".to_owned()) }
+    ;
+
+%type <Node> CreateAmStmt
+CreateAmStmt
+    : CREATE ACCESS METHOD name TYPE_P am_type HANDLER handler_name
+        { Some(CreateAmStmt { amname: $4, handler_name: $8, amtype: $6 }.into()) }
+    ;
+
+%type <Chr> am_type
+am_type
+    : INDEX { AMTYPE_INDEX }
+    | TABLE { AMTYPE_TABLE }
+    ;

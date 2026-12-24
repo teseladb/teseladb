@@ -1,0 +1,663 @@
+select xpath('string(/)','<!--x--><?y z?><a>b<!--c--><?d e?><![CDATA[f]]></a><!--g-->')
+>{bf}
+%%
+select xpath('//text()','<a>b<![CDATA[f<]]>c</a>')
+>{b,<![CDATA[f<]]>,c}
+%%
+select xpath('//namespace::*','<a xmlns="u" xmlns:p="v"><b xmlns="" xmlns:q="w"/></a>')
+~line 1: xmlns: URI u is not absolute
+~<a xmlns="u" xmlns:p="v"><b xmlns="" xmlns:q="w"/></a>
+~            ^
+>{http://www.w3.org/XML/1998/namespace,v,u,http://www.w3.org/XML/1998/namespace,v,w,""}
+%%
+select xpath('id("b a")','<!DOCTYPE a [<!ATTLIST b i ID #IMPLIED>]><a><b i="a"/><b i="b"/><b xml:id="c"/><b i="a">2</b></a>')
+!could not parse XML document DETAIL: line 1: element b: ID a already defined
+!PE a [<!ATTLIST b i ID #IMPLIED>]><a><b i="a"/><b i="b"/><b xml:id="c"/><b i="a"
+!                                                                               ^
+%%
+select xpath('id("c")|id("zz")','<!DOCTYPE a [<!ATTLIST b i ID #IMPLIED>]><a><b i="a"/><b i="b"/><b xml:id="c"/></a>')
+>{"<b xml:id=\"c\"/>"}
+%%
+select xpath('//a','<!DOCTYPE a [<!ENTITY e "x<b/>y">]><a>1&e;2</a>')
+>{<a>1&e;2</a>}
+%%
+select xpath('string(//a)','<!DOCTYPE a [<!ENTITY e "x<b/>y">]><a>1&e;2</a>')
+>{1xy2}
+%%
+select xpath('//b','<!DOCTYPE a [<!ENTITY e "x<b/>y">]><a>1&e;2</a>')
+>{}
+%%
+select xpath('//node()','<!DOCTYPE a [<!ENTITY e "x<b/>y">]><a>1&e;2</a>')
+>{<a>1&e;2</a>,1,2}
+%%
+select xpath('//@z','<!DOCTYPE a [<!ENTITY e "x">]><a z="1&e;2"/>')
+>{1x2}
+%%
+select xpath('/x:a','<a xmlns="u"/>', array[array['x','u'],array['x','v']])
+~line 1: xmlns: URI u is not absolute
+~<a xmlns="u"/>
+~            ^
+>{}
+%%
+select xpath('/x:a','<a xmlns="u"/>', array[array['','u']])
+~line 1: xmlns: URI u is not absolute
+~<a xmlns="u"/>
+~            ^
+!could not register XML namespace with name "" and URI "u"
+%%
+select xpath('/x:a','<a xmlns="u"/>', array[array['x','']])
+~line 1: xmlns: URI u is not absolute
+~<a xmlns="u"/>
+~            ^
+>{}
+%%
+select xpath('/xml:a','<xml:a/>', array[array['xml','q']])
+>{<xml:a/>}
+%%
+select xpath('/x:a','<a xmlns="u"/>', array[array['x',null]])
+~line 1: xmlns: URI u is not absolute
+~<a xmlns="u"/>
+~            ^
+!neither namespace name nor URI may be null
+%%
+select xpath('/x:a','<a xmlns="u"/>', array['x','y'])
+!invalid array for XML namespace mapping DETAIL: The array must be two-dimensional with length of the second axis equal to 2.
+%%
+select xpath('','<a/>')
+!empty XPath expression
+%%
+select xpath('/a','<a')
+!invalid XML content DETAIL: line 1: Couldn't find end of Start Tag a line 1
+!<a
+!  ^
+%%
+select xpath('/a',xml '<a/><b/>')
+!could not parse XML document DETAIL: line 1: Extra content at the end of the document
+!<a/><b/>
+!    ^
+%%
+select xpath('/a',xml '<z:a/>')
+!could not parse XML document DETAIL: line 1: Namespace prefix z on a is not defined
+!<z:a/>
+!    ^
+%%
+select xpath(repeat('(',499)||'1'||repeat(')',499),'<a/>')
+>{1}
+%%
+select xpath(repeat('(',500)||'1'||repeat(')',500),'<a/>')
+!invalid XPath expression DETAIL: Recursion limit exceeded
+%%
+select xpath('1'||repeat('+1',4900),'<a/>')
+>{4901}
+%%
+select xpath('1'||repeat('+1',5100),'<a/>')
+!could not create XPath object DETAIL: Recursion limit exceeded
+%%
+select xpath(repeat('/a',4900),'<a/>')
+>{}
+%%
+select xpath(repeat('/a',5100),'<a/>')
+>{}
+%%
+select xpath(repeat('/a',2400),'<a/>')
+>{}
+%%
+select xpath(repeat('/a',2600),'<a/>')
+>{}
+%%
+select xpath('1'||repeat('=1',5100),'<a/>')
+!could not create XPath object DETAIL: Recursion limit exceeded
+%%
+select xpath('/a'||repeat('[1]',5100),'<a/>')
+!could not create XPath object DETAIL: Recursion limit exceeded
+%%
+select xpath('/a'||repeat('|/a',5100),'<a/>')
+>{<a/>}
+%%
+select xpath(repeat('-',9001)||'1','<a/>')
+>{-1}
+%%
+select xpath('/a[1][@b="c"]/text()', '<a b="c">é&amp;</a>'), xpath('/a','<a>é&#xe9;</a>')
+>{é&amp;}|{<a>éé</a>}
+%%
+select xmltext('a<b>"c''&d'||chr(13)||chr(9)||'é')
+>a&lt;b&gt;&quot;c'&amp;d&#13;	é
+%%
+select xpath_exists('1=2','<a/>'), xmlexists('//b' passing '<a/>'), xpath('1','<a/>'::xml, '{}')
+>t|f|{1}
+%%
+select xpath('/a', '<a><b xml:id="c"/><b xml:id="c"/></a>'::xml)
+!could not parse XML document DETAIL: line 1: element b: ID c already defined
+!<a><b xml:id="c"/><b xml:id="c"/></a>
+!                               ^
+%%
+select xpath('/a', '<a><b xml:id="c d"/></a>'::xml)
+!could not parse XML document DETAIL: line 1: xml:id : attribute value c d is not an NCName
+!<a><b xml:id="c d"/></a>
+!                  ^
+%%
+select xpath('/a', '<a><b xml:id="1"/></a>'::xml)
+!could not parse XML document DETAIL: line 1: xml:id : attribute value 1 is not an NCName
+!<a><b xml:id="1"/></a>
+!                ^
+%%
+select xpath('id("c")', '<a><b xml:id=" c "/></a>'::xml)
+>{}
+%%
+select xpath('id("c")', '<!DOCTYPE a [<!ATTLIST b i ID #IMPLIED>]><a><b i=" c "/><b xml:id="c" z="2"/></a>'::xml)
+!could not parse XML document DETAIL: line 1: element b: ID c already defined
+!<!DOCTYPE a [<!ATTLIST b i ID #IMPLIED>]><a><b i=" c "/><b xml:id="c" z="2"/></a
+!                                                                           ^
+%%
+select xpath('/a', '<!DOCTYPE a [<!ATTLIST b i ID #IMPLIED>]><a><b i="c" z="2">x</b></a>'::xml), xpath('id("1 2")', '<!DOCTYPE a [<!ATTLIST b i ID #IMPLIED>]><a><b i="1 2" z="2">x</b></a>'::xml)
+>{"<a><b i=\"c\" z=\"2\">x</b></a>"}|{}
+%%
+select xpath('id("c")', '<!DOCTYPE a [<!ATTLIST b i ID #IMPLIED j ID #IMPLIED>]><a><b i="c" j="d"/></a>'::xml)
+!could not parse XML document DETAIL: line 1: Element b has too may ID attributes defined : j
+!<!DOCTYPE a [<!ATTLIST b i ID #IMPLIED j ID #IMPLIED>]><a><b i="c" j="d"/></a>
+!                                                    ^
+%%
+select xpath('id("c")', '<!DOCTYPE a [<!ATTLIST p:b p:i ID #IMPLIED>]><a xmlns:p="urn:p"><p:b p:i="c"/></a>'::xml)
+>{"<p:b xmlns:p=\"urn:p\" p:i=\"c\"/>"}
+%%
+select xpath('//.','<a>1<b/></a>')
+>{"<a>1<b/></a>
+>",<a>1<b/></a>,1,<b/>}
+%%
+select xpath('.//.','<a>1<b/></a>')
+>{<a>1<b/></a>,1,<b/>}
+%%
+select xpath('.//.[1=1]','<a>1<b/></a>')
+!invalid XPath expression DETAIL: Invalid expression
+%%
+select xpath('/.','<a>1<b/></a>')
+>{"<a>1<b/></a>
+>"}
+%%
+select xpath('/a/.','<a>1<b/></a>')
+>{<a>1<b/></a>}
+%%
+select xpath('/a//.','<a>1<b/></a>')
+>{<a>1<b/></a>,1,<b/>}
+%%
+select xpath('a//.','<a>1<b/><b><c/></b></a>')
+>{<a>1<b/><b><c/></b></a>,1,<b/>,<b><c/></b>,<c/>}
+%%
+select xpath('a//.[1]','<a>1<b/><b><c/></b></a>')
+!invalid XPath expression DETAIL: Invalid expression
+%%
+select xpath('(a//.)','<a>1<b/><b><c/></b></a>')
+>{<a>1<b/><b><c/></b></a>,1,<b/>,<b><c/></b>,<c/>}
+%%
+select xpath('.//./b','<a>1<b/></a>')
+>{<b/>}
+%%
+select xpath('//./a','<a>1<b/></a>')
+>{<a>1<b/></a>}
+%%
+select xpath('.//a','<a>1<b/></a>')
+>{<a>1<b/></a>}
+%%
+select xpath('a|.','<a>1<b/></a>')
+>{"<a>1<b/></a>
+>",<a>1<b/></a>}
+%%
+select xpath('b|/a/b|//b','<a>1<b/></a>')
+>{<b/>}
+%%
+select xpath('/','<a>1<b/></a>')
+>{"<a>1<b/></a>
+>"}
+%%
+select xpath('/|/a','<a>1<b/></a>')
+>{"<a>1<b/></a>
+>",<a>1<b/></a>}
+%%
+select xpath('/|.','<a>1<b/></a>')
+>{"<a>1<b/></a>
+>"}
+%%
+select xpath('*/*','<a>1<b/><c/></a>')
+>{<b/>,<c/>}
+%%
+select xpath('*//*','<a>1<b><c/></b><c/></a>')
+>{<b><c/></b>,<c/>,<c/>}
+%%
+select xpath('//*//*','<a>1<b><c/></b><c/></a>')
+>{<b><c/></b>,<c/>,<c/>}
+%%
+select xpath('./*/./*','<a>1<b><c/></b><c/></a>')
+>{<b><c/></b>,<c/>}
+%%
+select xpath('/a/','<a>1<b/></a>')
+!invalid XPath expression DETAIL: Invalid expression
+%%
+select xpath('a|','<a>1<b/></a>')
+>{<a>1<b/></a>}
+%%
+select xpath('a b','<a>1<b/></a>')
+!invalid XPath expression DETAIL: Invalid expression
+%%
+select xpath(' a ','<a>1<b/></a>')
+>{<a>1<b/></a>}
+%%
+select xpath(' a / b | c','<a>1<b/></a>')
+>{<b/>}
+%%
+select xpath(' a/b/..','<a>1<b/></a>')
+>{<a>1<b/></a>}
+%%
+select xpath('a/text','<a><text>1</text></a>')
+>{<text>1</text>}
+%%
+select xpath(repeat('/a[1]',1700),'<a/>')
+>{}
+%%
+select xpath(repeat('/a[1]',2600),'<a/>')
+>{}
+%%
+select xpath(repeat('/a[1]',4900),'<a/>')
+>{}
+%%
+select xpath(repeat('/a',4990)||'[1]','<a/>')
+>{}
+%%
+select xpath(repeat('/a',5010)||'[1]','<a/>')
+!could not create XPath object DETAIL: Recursion limit exceeded
+%%
+select xpath(repeat('/a[1]',4990),'<a/>')
+>{}
+%%
+select xpath(repeat('/a[1]',5010),'<a/>')
+!could not create XPath object DETAIL: Recursion limit exceeded
+%%
+select xpath('/a'||repeat('[1]',4990),'<a/>')
+>{<a/>}
+%%
+select xpath('/a'||repeat('[1]',5010),'<a/>')
+!could not create XPath object DETAIL: Recursion limit exceeded
+%%
+select xpath('/a[1]'||repeat('|/a',4990),'<a/>')
+>{<a/>}
+%%
+select xpath('/a[1]'||repeat('|/a',5010),'<a/>')
+!could not create XPath object DETAIL: Recursion limit exceeded
+%%
+select xpath('concat("a"'||repeat(',"b"',4990)||')','<a/>') is null
+>f
+%%
+select xpath('concat("a"'||repeat(',"b"',5010)||')','<a/>') is null
+!could not create XPath object DETAIL: Recursion limit exceeded
+%%
+select xpath(repeat('//a',2490)||'[1]','<a/>')
+>{}
+%%
+select xpath(repeat('//a',2520)||'[1]','<a/>')
+>{}
+%%
+select xpath(repeat('//a',5010)||'[1]','<a/>')
+!could not create XPath object DETAIL: Recursion limit exceeded
+%%
+select xpath('count('||repeat('-',9001)||'1)','<a/>')
+!could not create XPath object DETAIL: Invalid type
+%%
+select xpath('1'||repeat('+1',4994),'<a/>')
+>{4995}
+%%
+select xpath('1'||repeat('+1',4996),'<a/>')
+>{4997}
+%%
+select xpath('1'||repeat('+1',4998),'<a/>')
+>{4999}
+%%
+select xpath('1'||repeat('+1',5000),'<a/>')
+!could not create XPath object DETAIL: Recursion limit exceeded
+%%
+select xmlelement(name a, xmlattributes(E'é"<>&\n\t\r''' as b, 1 as "c d"), E'é<>&\r"')
+><a b="&#xE9;&quot;&lt;&gt;&amp;&#10;&#9;&#13;'" c_x0020_d="1">é&lt;&gt;&amp;&#x0d;"</a>
+%%
+select xmlelement(name a, (repeat('abc',19))::bytea), xmlelement(name a, (repeat('abc',18))::bytea), xmlelement(name a, ''::bytea)
+><a>YWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJj
+>YWJj</a>|<a>YWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJjYWJj</a>|<a></a>
+%%
+set xmlbinary=hex; select xmlelement(name a, 'abc\\xff'::bytea), xmlelement(name a, xmlattributes('abz'::bytea as b))
+><a>6162635C786666</a>|<a b="61627A"/>
+%%
+select xmlelement(name a, array[1,null,2]), xmlelement(name a, array[[true,false]]), xmlelement(name a, xmlattributes(array['<'] as b)), xmlelement(name a, array[xml '<b/>'])
+><a><element>1</element><element>2</element></a>|<a><element>true</element><element>false</element></a>|<a b="&lt;element&gt;&amp;lt;&lt;/element&gt;"/>|<a><element><b/></element></a>
+%%
+select xmlelement(name a, date '0044-03-15 BC'), xmlelement(name a, timestamp '2001-02-03 04:05:06.7'), xmlelement(name a, timestamptz '2001-02-03 04:05:06.75+00'), xmlelement(name a, date '12001-02-03')
+><a>0044-03-15 BC</a>|<a>2001-02-03T04:05:06.7</a>|<a>2001-02-03T04:05:06.75+00:00</a>|<a>12001-02-03</a>
+%%
+select xmlelement(name a, timestamp '0044-03-15 04:00 BC')
+><a>0044-03-15T04:00:00 BC</a>
+%%
+select xmlelement(name a, date 'infinity')
+!date out of range DETAIL: XML does not support infinite date values.
+%%
+select xmlelement(name a, timestamptz '-infinity')
+!timestamp out of range DETAIL: XML does not support infinite timestamp values.
+%%
+select xmlelement(name a, ''), xmlelement(name a, null), xmlelement(name a, xmlattributes(null as b)), xmlelement(name a, xmlattributes('' as b))
+><a></a>|<a/>|<a/>|<a b=""/>
+%%
+select xmlelement(name a, xml '<?xml version="1.0"?><b/>'), xmlelement(name a, '{"a":"<"}'::jsonb), xmlelement(name a, row(1,'<'))
+><a><b/></a>|<a>{"a": "&lt;"}</a>|<a>(1,&lt;)</a>
+%%
+select xmlforest('a<b' as x, null as y, true as "é", 1.50 as "xml")
+><x>a&lt;b</x><é>true</é><xml>1.50</xml>
+%%
+select xmlforest(null as x) is null, xmlconcat(null,null) is null, xmlpi(name foo, null) is null, xmlroot(null, version '1.0') is null
+>t|t|t|t
+%%
+select xmlpi(name foo), xmlpi(name foo, '   bar '), xmlpi(name foo, ''), xmlpi(name ":::_xml_abc135.%-&_"), xmlpi(name "xml-stylesheet", 'a')
+><?foo?>|<?foo bar ?>|<?foo ?>|<?_x003A_::_x005F_xml_abc135._x0025_-_x0026__?>|<?xml-stylesheet a?>
+%%
+select xmlpi(name xml, null)
+!invalid XML processing instruction DETAIL: XML processing instruction target name cannot be "xml".
+%%
+select xmlpi(name "XmL", null)
+!invalid XML processing instruction DETAIL: XML processing instruction target name cannot be "XmL".
+%%
+select xmlpi(name foo, 'a?>b')
+!invalid XML processing instruction DETAIL: XML processing instruction cannot contain "?>".
+%%
+select xmlroot('<a/>', version no value), xmlroot('<a/>', version '1.1'), xmlroot('<a/>', version '1.0', standalone no), xmlroot('<?xml version="1.0" standalone="yes"?><a/>', version no value, standalone no value), xmlroot('<?xml version="1.1" encoding="UTF-8" standalone="yes"?><a/>', version no value), xmlroot(E'<?xml version="1.1"?>\n<a/>', version no value)
+><a/>|<?xml version="1.1"?><a/>|<?xml version="1.0" standalone="no"?><a/>|<a/>|<?xml version="1.0" standalone="yes"?><a/>|<a/>
+%%
+select xmlroot('<a/>', version '2"0')
+~could not parse XML declaration in stored value DETAIL: Parsing XML declaration: '?>' expected.
+><?xml version="2"0"?><a/>
+%%
+select xmlconcat('<?xml version="1.1"?><a/>','<?xml version="1.1" standalone="no"?><b/>'), xmlconcat('<?xml version="1.0" standalone="yes"?><a/>','<?xml version="1.1" standalone="no"?><b/>'), xmlconcat('a',null,'b'), xmlconcat('<?xml version="1.1" standalone="yes"?><a/>')
+><?xml version="1.1"?><a/><b/>|<?xml version="1.0" standalone="no"?><a/><b/>|ab|<?xml version="1.1" standalone="yes"?><a/>
+%%
+select xmlparse(document '  <a/>'), xmlparse(document '<?xml version="1.0"?><a/> '), xmlparse(content ''), xmlparse(content 'a<b/>c' preserve whitespace)
+>  <a/>|<a/> ||a<b/>c
+%%
+select xmlparse(document 'abc')
+!invalid XML document DETAIL: line 1: Start tag expected, '<' not found
+!abc
+!^
+%%
+select xmlparse(document '')
+!invalid XML document DETAIL: line 1: switching encoding : no input
+!
+!^
+!line 1: Document is empty
+!
+!^
+%%
+select xmlparse(content '<?xml version="1.0" standalone="maybe"?><a/>')
+!invalid XML content: invalid XML declaration DETAIL: standalone accepts only 'yes' or 'no'.
+%%
+select xmlparse(content '<?xml?><a/>')
+!invalid XML content: invalid XML declaration DETAIL: Space required.
+%%
+select xmlparse(content '<?xml version="1.0" encoding=foo?><a/>')
+!invalid XML content: invalid XML declaration DETAIL: Missing encoding in text declaration.
+%%
+select xmlparse(content '<?xml version="1.0"encoding="foo"?><a/>')
+!invalid XML content: invalid XML declaration DETAIL: Space required.
+%%
+select xmlparse(content '<?xml version="1.0" encoding="é"?><a/>')
+!invalid XML content: invalid XML declaration DETAIL: Invalid character value.
+%%
+select xmlparse(content '<?xml version="1.0" encoding="foo"?><a/>')
+><a/>
+%%
+select xmlparse(document '<?xml version="1.0" encoding="foo"?><a/>')
+!invalid XML document DETAIL: line 1: Unsupported encoding foo
+!<?xml version="1.0" encoding="foo"?><a/>
+!                                  ^
+%%
+select xmlparse(content '<?xml version="1.0" encoding="utf-8" foo ?><a/>')
+!invalid XML content: invalid XML declaration DETAIL: Parsing XML declaration: '?>' expected.
+%%
+select xmlserialize(document '<a>b</a>' as text), xmlserialize(content 'a<b>' as text)
+!invalid XML content DETAIL: line 1: Premature end of data in tag b line 1
+!a<b>
+!    ^
+%%
+select xmlserialize(document 'bad' as text)
+!not an XML document
+%%
+select xmlserialize(document '<a><b>1</b><c><d/></c>é</a>' as text indent), xmlserialize(document E'<?xml version="1.0"?>\n<!--x--><a><b x="é">1</b><c><d/></c></a><!--y-->' as text indent)
+><a><b>1</b><c><d/></c>&#xE9;</a>|<?xml version="1.0" encoding="UTF-8"?>
+><!--x-->
+><a>
+>  <b x="é">1</b>
+>  <c>
+>    <d/>
+>  </c>
+></a>
+><!--y-->
+%%
+select xmlserialize(content 'a<b><c/></b><d/>e' as text indent), xmlserialize(content '' as text indent) = '', xmlserialize(content '  <a>  <b/> </a> <c/>' as text indent), xmlserialize(content '<!DOCTYPE a><a><b/></a>' as text indent)
+>a
+><b>
+>  <c/>
+></b>
+><d/>e|t|<a>
+>  <b/>
+></a>
+><c/>|<!DOCTYPE a>
+><a>
+>  <b/>
+></a>
+>
+%%
+select xml '<a/>' is document, xml 'a' is document, xml '' is document, xml '<a/><b/>' is document
+>t|f|f|f
+%%
+select xmlvalidate('<a/>','b')
+!xmlvalidate is not implemented
+%%
+select xmlcomment('a-'), 1
+!invalid XML comment
+%%
+select xmlcomment('a--b')
+!invalid XML comment
+%%
+select xmlcomment(''), xmlcomment('-a'), xmlcomment('<é>')
+><!---->|<!---a-->|<!--<é>-->
+%%
+set xmloption=document; select 'a'::xml
+!invalid XML document DETAIL: line 1: Start tag expected, '<' not found
+!a
+!^
+%%
+set xmloption=document; select xml_is_well_formed('a'), xml_is_well_formed('<a/>')
+>f|t
+%%
+select xml_is_well_formed('a'), xml_is_well_formed_document('a'), xml_is_well_formed_content('a'), xml_is_well_formed('<a:b/>'), xml_is_well_formed('<a')
+>t|f|t|t|f
+%%
+set client_encoding=latin1; select xml_send('<?xml version="1.0" encoding="UTF-8"?><a/>'::xml), xml_send('<a/>')
+>\x3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d224c4154494e31223f3e3c612f3e|\x3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d224c4154494e31223f3e3c612f3e
+%%
+select xml_send('<?xml version="1.0" encoding="latin1"?><a/>'::xml), xml_send(E'<?xml version="1.0"?>\n\n<a/>')
+>\x3c612f3e|\x0a3c612f3e
+%%
+select xmltext('') , 'x'::text::xml, xml '<a/>'::text
+>|x|<a/>
+%%
+select xmlelement(name a, xmlattributes('x' as "é", '1' as "xmlns")), xmlelement(name "a:b"), xmlelement(name "a b.c")
+><a é="x" xmlns="1"/>|<a:b/>|<a_x0020_b.c/>
+%%
+select encode(convert_to(xmlelement(name a, (repeat('abc',19))::bytea)::text,'utf8'),'hex')
+>3c613e59574a6a59574a6a59574a6a59574a6a59574a6a59574a6a59574a6a59574a6a59574a6a59574a6a59574a6a59574a6a59574a6a59574a6a59574a6a59574a6a59574a6a59574a6a0d0a59574a6a3c2f613e
+%%
+select xpath('/a', xml '')
+!could not parse XML document DETAIL: line 1: Document is empty
+!
+!^
+%%
+select xpath('/a', xml ' ')
+!could not parse XML document DETAIL: line 1: Start tag expected, '<' not found
+! 
+! ^
+%%
+select xmlparse(document ' ')
+!invalid XML document DETAIL: line 1: Start tag expected, '<' not found
+! 
+! ^
+%%
+select * from xmltable('/a' passing xml '' columns b text)
+!could not parse XML document DETAIL: line 1: Document is empty
+!
+!^
+%%
+select * from xmltable('' passing xml '<a/>' columns b text)
+!row path filter must not be empty string
+%%
+select * from xmltable('/a' passing xml '<a/>' columns b text path '')
+!column path filter must not be empty string
+%%
+select * from xmltable('/a[' passing xml '<a/>' columns b text path '1[')
+!invalid XPath expression DETAIL: Invalid expression
+%%
+select * from xmltable('/a' passing xml '<a/>' columns b text path '1[')
+!invalid XPath expression DETAIL: Invalid expression
+%%
+select * from xmltable('/b' passing xml '<a/>' columns b text path 'z:a')
+%%
+select * from xmltable('/a' passing xml '<a/>' columns b text path 'z:a')
+!could not create XPath object DETAIL: Undefined namespace prefix
+%%
+select * from xmltable('1' passing xml '<a/>' columns b text path '.')
+%%
+select * from xmltable('foo()' passing xml '<a/>' columns b text path '.')
+!could not create XPath object DETAIL: Unregistered function
+%%
+select * from xmltable(xmlnamespaces('u' as x), '/x:a' passing xml '<a xmlns="u"/>' columns b xml path '.')
+~line 1: xmlns: URI u is not absolute
+~<a xmlns="u"/>
+~            ^
+><a xmlns="u"/>
+%%
+select * from xmltable(xmlnamespaces(default 'u'), '/a' passing xml '<a xmlns="u"/>' columns b xml path '.')
+~line 1: xmlns: URI u is not absolute
+~<a xmlns="u"/>
+~            ^
+!DEFAULT namespace is not supported
+%%
+select * from xmltable('/r/a' passing xml '<r><a b="&lt;1">x&amp;y<c>z</c></a><a b="2"/><a b="3"><c/></a></r>' columns o for ordinality, b text path '@b', bx xml path '@b', t text path 'text()', c text path 'c', cx xml path 'c', s xml path 'string(.)', st text path 'string(.)', n int path 'count(c)', nx xml path '1 div 3', bo text path 'c=1', bn int path 'not(c)', bx2 xml path 'true()', w xml path '.', "É" text, z text path 'position()' default 'q' ) 
+!could not create XPath object DETAIL: Invalid context position
+%%
+select * from xmltable('/r/a' passing xml '<r><a b="&lt;1">x&amp;y<c>z</c></a><a b="2"/><a b="3"><c/></a></r>' columns o for ordinality, b text path '@b', bx xml path '@b', t text path 'text()', c text path 'c', cx xml path 'c', s xml path 'string(.)', st text path 'string(.)', n int path 'count(c)', nx xml path '1 div 3', bo text path 'c=1', bn int path 'not(c)', bx2 xml path 'true()', w xml path '.', "É" text)
+>1|<1|&lt;1|x&y|z|<c>z</c>|x&amp;yz|x&yz|1|0.333333333333333|false|0|true|<a b="&lt;1">x&amp;y<c>z</c></a>|
+>2|2|2||||||0|0.333333333333333|false|1|true|<a b="2"/>|
+>3|3|3|||<c/>|||1|0.333333333333333|false|0|true|<a b="3"><c/></a>|
+%%
+select * from xmltable('/r/a' passing xml '<r><a><c/><c/></a></r>' columns c text path 'c')
+!more than one value returned by column XPath expression
+%%
+select * from xmltable('/r' passing xml '<r>' columns c text path 'c')
+!invalid XML content DETAIL: line 1: Premature end of data in tag r line 1
+!<r>
+!   ^
+%%
+select * from xmltable('/r' passing xml '<r xmlns="u"/>' columns c text path 'c')
+~line 1: xmlns: URI u is not absolute
+~<r xmlns="u"/>
+~            ^
+%%
+select * from xmltable('/a' passing xml '<?xml version="1.1" encoding="latin1"?><a>é</a>' columns c xml path '.', d xml path '/', e text path 'c' default 'x')
+~line 1: Unsupported version '1.1'
+~<?xml version="1.1"?><a>é</a>
+~                   ^
+><a>é</a>|<?xml version="1.1"?>
+><a>é</a>
+>|x
+%%
+select (xpath('/','<a>é</a>'))[1]::text, (xpath('/','<?xml version="1.1" standalone="yes"?><a/>'))[1]::text
+><?xml version="1.0" encoding="UTF-8"?>
+><a>é</a>
+>|<?xml version="1.0" encoding="UTF-8"?>
+><a/>
+>
+%%
+select c::text from xmltable('/a' passing xml '<?xml version="1.1" encoding="latin1" standalone="yes"?><a b="é">é</a>' columns c xml path '/')
+~line 1: Unsupported version '1.1'
+~<?xml version="1.1" standalone="yes"?><a b="é">é</a>
+~                   ^
+><?xml version="1.1" encoding="UTF-8" standalone="yes"?>
+><a b="é">é</a>
+>
+%%
+select c::text from xmltable('/a' passing xml '<?xml version="1.0" standalone="no"?><!--é--><a b="é">é</a>' columns c xml path '/')
+><?xml version="1.0" encoding="UTF-8" standalone="no"?>
+><!--é-->
+><a b="é">é</a>
+>
+%%
+select (xpath('/','<!DOCTYPE a [<!ENTITY e "é">]><!--c--><a>&e;</a>'))[1]::text
+><?xml version="1.0" encoding="UTF-8"?>
+><!DOCTYPE a [
+><!ENTITY e "é">
+>]>
+><!--c-->
+><a>&e;</a>
+>
+%%
+select (xpath('/.','<a>&#13;&#233;</a>'))[1]::text, (xpath('//comment()','<a><!--é--></a>'))[1]::text
+><?xml version="1.0" encoding="UTF-8"?>
+><a>&#13;é</a>
+>|<!--é-->
+%%
+select xmlserialize(document '<a>x<![CDATA[y]]> </a>' as text indent)||'|'
+><a>x<![CDATA[y]]> </a>|
+%%
+select xmlserialize(document '<a><![CDATA[y]]> </a>' as text indent)||'|'
+><a><![CDATA[y]]></a>|
+%%
+select xmlserialize(document '<a><![CDATA[y]]> <b/> </a>' as text indent)||'|'
+><a><![CDATA[y]]><b/></a>|
+%%
+select xmlserialize(document '<a><b/><![CDATA[y]]> </a>' as text indent)||'|'
+><a><b/><![CDATA[y]]></a>|
+%%
+select xmlserialize(document '<a><b/><![CDATA[ ]]> </a>' as text indent)||'|'
+><a><b/><![CDATA[ ]]></a>|
+%%
+select xmlserialize(document '<a><b/>x<b/> </a>' as text indent)||'|'
+><a><b/>x<b/></a>|
+%%
+select xmlserialize(document '<a><b/><![CDATA[y]]> <c/> </a>' as text indent)||'|'
+><a><b/><![CDATA[y]]><c/></a>|
+%%
+select xmlserialize(document '<a><b/> <![CDATA[y]]>x <c/> </a>' as text indent)||'|'
+><a><b/><![CDATA[y]]>x <c/></a>|
+%%
+select xmlserialize(document '<a><b/><![CDATA[y]]>z </a>' as text indent)||'|'
+><a><b/><![CDATA[y]]>z </a>|
+%%
+select xmlserialize(content ' <![CDATA[y]]> <b/> x <c/> ' as text indent)||'|'
+><![CDATA[y]]>
+><b/> x 
+><c/> |
+%%
+select xmlserialize(content ' x <c/> ' as text indent)||'|'
+> x 
+><c/> |
+%%
+select xmlserialize(content '  ' as text indent)||'|'
+>  |
+%%
+select xmlserialize(content ' <c/> <!--a--> <?p?> <d/>' as text indent)||'|'
+><c/>
+><!--a-->
+><?p?>
+><d/>|
+%%
+select xmlserialize(content ' &#32; <c/> &#32; <d/> &lt; <d/>' as text indent)||'|'
+>   
+><c/>   
+><d/> &lt; 
+><d/>|
+%%
+select xpath('id("c")', '<!DOCTYPE a [<!ATTLIST b i ID #IMPLIED>]><a><b i="c" xml:id="c"/></a>'::xml)
+!could not parse XML document DETAIL: line 1: element b: ID c already defined
+!<!DOCTYPE a [<!ATTLIST b i ID #IMPLIED>]><a><b i="c" xml:id="c"/></a>
+!                                                               ^

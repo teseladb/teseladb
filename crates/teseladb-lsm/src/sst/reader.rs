@@ -17,6 +17,7 @@ use super::meta::{FOOTER, Footer, Handle, Props};
 use super::pgm::{self, Pgm};
 use super::zone::ZoneMap;
 use super::{ALIGN, Bad, align_down, align_up, get_varint, separator};
+use crate::columns::typed::{RowsView, is_rows};
 use crate::entry;
 
 /// An open SST.
@@ -447,10 +448,15 @@ impl Table {
         let key = self.key.as_deref().map(|k| (k, h.offset));
         if i >= COLUMN_SLOT {
             let payload = unframe_with(&read.slice(skip..end), key, None)?;
-            let view = teseladb_keys::columns::ColumnsView::parse(&payload).map_err(|_| Bad)?;
+            let docs_held = match is_rows(&payload) {
+                true => RowsView::parse(&payload).ok_or(Bad)?.rows(),
+                false => {
+                    teseladb_keys::columns::ColumnsView::parse(&payload).map_err(|_| Bad)?.docs()
+                }
+            };
             // A run holds the documents the directory says its data blocks have: a scan takes
             // those of each data block by where the directory says they are.
-            if self.column_docs(i - COLUMN_SLOT).is_some_and(|docs| docs != view.docs()) {
+            if self.column_docs(i - COLUMN_SLOT).is_some_and(|docs| docs != docs_held) {
                 return Err(Bad);
             }
             return Ok(payload);

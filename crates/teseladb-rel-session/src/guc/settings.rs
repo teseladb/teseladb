@@ -1,0 +1,189 @@
+//! Translated from the functions over arrays of utils/misc/guc.c, from `ApplySetting` of catalog/pg_db_role_setting.c and
+//! from `process_settings` of utils/init/postinit.c of the reference (see NOTICE): the variables kept in the catalogs.
+
+use teseladb_rel_core::array::Array;
+use teseladb_rel_core::ids::{pg_db_role_setting, pg_type};
+use teseladb_rel_core::{Datum, Oid, Session, Severity, SqlError, SqlResult, states};
+use teseladb_rel_nodes::hooks::Settings;
+use teseladb_rel_nodes::{VariableSetKind, VariableSetStmt};
+
+use super::state::{self, Action, Change, begin_level, end_level, set};
+use super::table::{Context, Source, flag};
+use super::{check, show, statement};
+
+/// The operations for the crates that keep variables.
+pub(super) const SETTINGS: Settings =
+    Settings { value, add, remove, reset, enter, leave: |s, nest| end_level(s, true, nest) };
+
+/// The value of a `SET` that is kept.
+pub(super) fn value(s: &mut Session, command: &VariableSetStmt) -> SqlResult<Option<String>> {
+    let name = command.name.as_deref().unwrap_or_default();
+    match command.kind {
+        VariableSetKind::VarSetValue => statement::flatten(s, name, &command.args),
+        VariableSetKind::VarSetCurrent => Ok(Some(show::by_name(s, name)?.1)),
+        _ => Ok(None),
+    }
+}
+
+/// The context of what the role in use sets.
+fn context(s: &mut Session) -> SqlResult<Context> {
+    let user = s.user;
+    Ok(if check::is_superuser(s, user)? { Context::Suset } else { Context::Userset })
+}
+
+/// Checks a variable of an array. `false` for one the role cannot set, when that is no error.
+fn check_item(s: &mut Session, name: &str, value: Option<&str>, skips: bool) -> SqlResult<bool> {
+    // One that no longer exists can always be taken out.
+    let resets_custom = value.is_none() && state::is_custom_name(name);
+    let found = match state::find(s, name) {
+        Some(v) => Some(v),
+        None if resets_custom => None,
+        None => match state::find_or_make(s, name) {
+            Ok(v) => Some(v),
+            Err(_) if skips => return Ok(false),
+            Err(e) => return Err(e),
+        },
+    };
+    let from = context(s)?;
+    let user = s.user;
+    let refused = |s: &mut Session| {
+        if from == Context::Suset { Ok(()) } else { check::may_set(s, name, user) }
+    };
+    let Some(v) = found.filter(|v| !v.has(flag::CUSTOM)) else {
+        return match refused(s) {
+            Err(_) if skips => Ok(false),
+            other => other.map(|()| true),
+        };
+    };
+    let may = match v.context {
+        Context::Userset => true,
+        Context::Suset => refused(s).is_ok(),
+        _ => false,
+    };
+    if !may && skips {
+        return Ok(false);
+    }
+    let action = Action::Set;
+    set(s, Change { name, value, context: from, source: Source::Test, action }, false)?;
+    Ok(true)
+}
+
+fn items(s: &mut Session, array: Option<&Datum>) -> SqlResult<Vec<String>> {
+    let Some(array) = array else { return Ok(Vec::new()) };
+    let layout = s.type_info(pg_type::TEXTOID)?.layout;
+    let values = Array::from_datum(array, layout)?.values;
+    values.iter().flatten().map(|v| Ok(v.as_str()?.to_owned())).collect()
+}
+
+fn array(s: &mut Session, items: Vec<String>) -> SqlResult<Option<Datum>> {
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let layout = s.type_info(pg_type::TEXTOID)?.layout;
+    let values = items.into_iter().map(|i| Some(Datum::text(i))).collect();
+    Array::vector(pg_type::TEXTOID, values).to_datum(layout).map(Some)
+}
+
+/// The name of the table for a name a client gave.
+fn known_name(s: &mut Session, name: &str) -> String {
+    state::find(s, name).map_or_else(|| name.to_owned(), |v| v.name.into_owned())
+}
+
+fn is_of(item: &str, name: &str) -> bool {
+    item.strip_prefix(name).is_some_and(|rest| rest.starts_with('='))
+}
+
+fn add(s: &mut Session, old: Option<&Datum>, name: &str, value: &str) -> SqlResult<Datum> {
+    check_item(s, name, Some(value), false)?;
+    let name = known_name(s, name);
+    let mut items = items(s, old)?;
+    let new = format!("{name}={value}");
+    match items.iter_mut().find(|i| is_of(i, &name)) {
+        Some(item) => *item = new,
+        None => items.push(new),
+    }
+    array(s, items)?.ok_or_else(|| SqlError::internal("a setting was lost"))
+}
+
+fn remove(s: &mut Session, old: Option<&Datum>, name: &str) -> SqlResult<Option<Datum>> {
+    check_item(s, name, None, false)?;
+    let name = known_name(s, name);
+    let mut items = items(s, old)?;
+    items.retain(|i| !is_of(i, &name));
+    array(s, items)
+}
+
+fn reset(s: &mut Session, old: Option<&Datum>) -> SqlResult<Option<Datum>> {
+    if context(s)? == Context::Suset {
+        return Ok(None);
+    }
+    let mut left = Vec::new();
+    for item in items(s, old)? {
+        let name = item.split('=').next().unwrap_or_default();
+        if !check_item(s, name, None, true)? {
+            left.push(item);
+        }
+    }
+    array(s, left)
+}
+
+/// The names and the values of an array.
+fn pairs(s: &mut Session, array: &Datum) -> SqlResult<Vec<(String, String)>> {
+    let mut pairs = Vec::new();
+    for item in items(s, Some(array))? {
+        match item.split_once('=') {
+            Some((name, value)) => pairs.push((name.replace('-', "_"), value.to_owned())),
+            None => {
+                let message = format!("could not parse setting for parameter \"{item}\"");
+                s.notice(SqlError::message(Severity::Warning, states::SYNTAX_ERROR, message));
+            }
+        }
+    }
+    Ok(pairs)
+}
+
+fn enter(s: &mut Session, settings: &Datum) -> SqlResult<usize> {
+    let pairs = pairs(s, settings)?;
+    let nest = begin_level(s);
+    for (name, value) in &pairs {
+        let (value, context) = (Some(&**value), context(s)?);
+        let (source, action) = (Source::Session, Action::Save);
+        set(s, Change { name, value, context, source, action }, true)?;
+    }
+    Ok(nest)
+}
+
+/// Sets a variable that nobody asked for now: what is wrong with it is a notice of some severity.
+pub(super) fn set_or_tell(s: &mut Session, change: Change<'_>, severity: Severity) {
+    if let Err(e) = set(s, change, true) {
+        s.notice(SqlError { severity, ..e });
+    }
+}
+
+/// Sets the variables `ALTER ROLE … SET` and `ALTER DATABASE … SET` left for a session that starts.
+pub fn apply(s: &mut Session) -> SqlResult<()> {
+    let (database, role, any) = (s.database, s.session_user, Oid::INVALID);
+    // The closest ones go first: the others do not change what they set.
+    let kinds = [
+        (database, role, Source::DatabaseUser),
+        (any, role, Source::User),
+        (database, any, Source::Database),
+        (any, any, Source::Global),
+    ];
+    for (database, role, source) in kinds {
+        let filter = [
+            (pg_db_role_setting::SETDATABASE, database.into()),
+            (pg_db_role_setting::SETROLE, role.into()),
+        ];
+        let rows = s.catalog().scan(s, pg_db_role_setting::DB_ROLE_SETTING_RELATION_ID, &filter)?;
+        for row in rows {
+            let Some(settings) = row.get(pg_db_role_setting::SETCONFIG) else { continue };
+            for (name, value) in pairs(s, settings)? {
+                let (value, context, action) = (Some(&*value), Context::Suset, Action::Set);
+                let change = Change { name: &name, value, context, source, action };
+                set_or_tell(s, change, Severity::Warning);
+            }
+        }
+    }
+    Ok(())
+}

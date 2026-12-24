@@ -1,0 +1,2471 @@
+jsonb_ops	@>	jsonb	["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]	29
+jsonb_ops	@>	jsonb	[{"foo": "x y", "T": 0}]	0
+jsonb_ops	@>	jsonb	"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	26
+jsonb_ops	@>	jsonb	[{"foo": [["b", "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"], 100]}]	0
+jsonb_ops	@>	jsonb	{"x y": "a", "T": {"año": {"foo": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}}}	0
+jsonb_ops	@>	jsonb	[[false], 100, {"": "a"}]	0
+jsonb_ops	@>	jsonb	[1, ["bar", "1", "año"]]	0
+jsonb_ops	@>	jsonb	{"c": "a"}	3
+jsonb_ops	@>	jsonb	[true, [true, "x y", "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]]	0
+jsonb_ops	@>	jsonb	"bar"	49
+jsonb_ops	@>	jsonb	[[], true]	35
+jsonb_ops	@>	jsonb	{"": "foo"}	4
+jsonb_ops	@>	jsonb	[[]]	260
+jsonb_ops	@>	jsonb	"foo"	49
+jsonb_ops	@>	jsonb	{"x y": "foo", "año": -1}	0
+jsonb_ops	@>	jsonb	{"foo": {"año": {"a": "a", "foo": ["a"]}, "x y": ["c", "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", {"a": -1, "x y": -2}]}, "": ["x y"]}	0
+jsonb_ops	@>	jsonb	{"1": {"c": 2, "bar": "a"}}	0
+jsonb_ops	@>	jsonb	[[100]]	17
+jsonb_ops	@>	jsonb	[]	260
+jsonb_ops	@>	jsonb	"1"	53
+jsonb_ops	@>	jsonb	["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]	26
+jsonb_ops	@>	jsonb	[[[-2, 0], "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]]	0
+jsonb_ops	@>	jsonb	3	18
+jsonb_ops	@>	jsonb	[1]	17
+jsonb_ops	@>	jsonb	{"a": 2, "": {"bar": ["x y"]}}	0
+jsonb_ops	@>	jsonb	{"": [0, "c"]}	4
+jsonb_ops	@>	jsonb	[{"a": 100, "foo": ["c"], "T": "año"}, {}]	0
+jsonb_ops	@>	jsonb	{"T": 3, "c": [{"a": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"}, 1.5]}	0
+jsonb_ops	@>	jsonb	[null]	30
+jsonb_ops	@>	jsonb	{"": 100, "a": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}	2
+jsonb_ops	@>	jsonb	1	17
+jsonb_ops	@>	jsonb	[2, {"": "", "foo": [100, -2]}]	0
+jsonb_ops	@>	jsonb	[["foo", "b", -2], "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", {"a": 12345678901234567890, "año": 1, "foo": "c"}]	0
+jsonb_ops	@>	jsonb	[{"c": [0]}]	4
+jsonb_ops	@>	jsonb	{"bar": {"T": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "foo": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "": 0}}	0
+jsonb_ops	@>	jsonb	[["T", 1.5]]	7
+jsonb_ops	@>	jsonb	{"1": "b"}	3
+jsonb_ops	@>	jsonb	{"c": {}, "T": 12345678901234567890}	2
+jsonb_ops	@>	jsonb	[{"T": {"1": [0, 1, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"], "bar": {}}}, []]	0
+jsonb_ops	@>	jsonb	{"T": {"bar": []}}	14
+jsonb_ops	@>	jsonb	"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	26
+jsonb_ops	@>	jsonb	{"c": -1, "T": {}}	0
+jsonb_ops	@>	jsonb	[{"foo": {"T": ""}, "": {"a": "foo"}}, "1"]	1
+jsonb_ops	@>	jsonb	1.5	23
+jsonb_ops	@>	jsonb	["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]	26
+jsonb_ops	@>	jsonb	{"foo": {}}	49
+jsonb_ops	@>	jsonb	{"foo": {"a": 1.5}}	3
+jsonb_ops	@>	jsonb	{"x y": [[true, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]]}	0
+jsonb_ops	@>	jsonb	{}	260
+jsonb_ops	@>	jsonb	1.5	23
+jsonb_ops	@>	jsonb	{"bar": {}, "b": [{"foo": 1.5}, {"c": "c", "a": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}, ["T"]], "a": [{"a": null, "c": "1", "foo": "foo"}, 1.5, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]}	0
+jsonb_ops	@>	jsonb	{}	260
+jsonb_ops	@>	jsonb	{"b": []}	61
+jsonb_ops	@>	jsonb	[{"T": [[true, true]], "": {"T": [-0.25]}, "b": 100000.0}]	1
+jsonb_ops	@>	jsonb	{"x y": [{"bar": 100000.0, "x y": -2}], "bar": ["año", -2]}	0
+jsonb_ops	@>	jsonb	{"b": {"c": {}, "bar": []}}	9
+jsonb_ops	@>	jsonb	{"c": "1", "": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", "a", {"bar": {}, "c": [-0.25]}], "foo": {"a": 1.5, "": true, "T": null}}	0
+jsonb_ops	@>	jsonb	[{"x y": "bar", "T": -2, "a": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}]	0
+jsonb_ops	@>	jsonb	{"bar": [[1, 1.5], {"T": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}]}	0
+jsonb_ops	@>	jsonb	{"b": [[false], {"T": [true]}], "c": [{"": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", 1.5], "c": {"T": null}}], "1": {}}	0
+jsonb_ops	@>	jsonb	[]	260
+jsonb_ops	@>	jsonb	{"T": "b"}	1
+jsonb_ops	@>	jsonb	{"b": [""]}	25
+jsonb_ops	@>	jsonb	{"a": null}	10
+jsonb_ops	@>	jsonb	{"1": true}	13
+jsonb_ops	@>	jsonb	{}	260
+jsonb_ops	@>	jsonb	[["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "1", true]]	1
+jsonb_ops	@>	jsonb	1	17
+jsonb_ops	@>	jsonb	[{}, -0.25]	17
+jsonb_ops	@>	jsonb	{"c": null}	9
+jsonb_ops	@>	jsonb	true	35
+jsonb_ops	@>	jsonb	0	11
+jsonb_ops	@>	jsonb	{}	260
+jsonb_ops	@>	jsonb	[[{"1": 100000.0}, {"x y": -1}], null]	0
+jsonb_ops	@>	jsonb	[]	260
+jsonb_ops	@>	jsonb	{"x y": {"foo": -1, "año": 1.5}}	0
+jsonb_ops	@>	jsonb	[]	260
+jsonb_ops	@>	jsonb	"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	29
+jsonb_ops	@>	jsonb	"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	26
+jsonb_ops	@>	jsonb	{"c": true, "bar": {"foo": {"b": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "foo": 2}, "bar": true}}	0
+jsonb_ops	@>	jsonb	[false]	38
+jsonb_ops	@>	jsonb	{}	260
+jsonb_ops	@>	jsonb	{"a": ["a", [["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", "b"], [-2]]], "1": {"b": [[null, 1.5, 0], []], "foo": true}}	0
+jsonb_ops	@>	jsonb	{}	260
+jsonb_ops	@>	jsonb	["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]	29
+jsonb_ops	@>	jsonb	0	11
+jsonb_ops	@>	jsonb	{"a": "a"}	0
+jsonb_ops	@>	jsonb	3	18
+jsonb_ops	@>	jsonb	[{"c": 1.5, "T": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", 1, 1.5]]}, {}]	0
+jsonb_ops	@>	jsonb	{"": "a"}	0
+jsonb_ops	@>	jsonb	{"b": {}}	61
+jsonb_ops	@>	jsonb	{"foo": [1, 1.5]}	1
+jsonb_ops	@>	jsonb	""	68
+jsonb_ops	@>	jsonb	{"": [], "bar": {}}	19
+jsonb_ops	@>	jsonb	3	18
+jsonb_ops	@>	jsonb	"b"	61
+jsonb_ops	@>	jsonb	"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	26
+jsonb_ops	@>	jsonb	{}	260
+jsonb_ops	@>	jsonb	{"a": {}}	59
+jsonb_ops	@>	jsonb	["año", 3, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]	1
+jsonb_ops	@>	jsonb	{"foo": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]}	9
+jsonb_ops	@>	jsonb	{"x y": 1.5}	8
+jsonb_ops	@>	jsonb	"bar"	49
+jsonb_ops	@>	jsonb	[{"bar": -0.25, "a": [["T", "a", true]]}, {"x y": 0, "": [true], "año": false}, {"año": "", "1": {"c": [-1, "año"]}}]	0
+jsonb_ops	@>	jsonb	{"a": ["b", "T"], "foo": 1.5, "": []}	0
+jsonb_ops	@>	jsonb	[12345678901234567890, null]	2
+jsonb_ops	@>	jsonb	[100]	17
+jsonb_ops	@>	jsonb	null	30
+jsonb_ops	@>	jsonb	{"T": [{"foo": -1, "c": "1", "a": null}, null], "1": {"b": [true], "a": []}}	0
+jsonb_ops	@>	jsonb	[[{"año": ["a"], "foo": {"año": 1.5}, "c": {"T": "x y"}}, {"c": "x y", "a": {"c": false, "": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}}], "b"]	0
+jsonb_ops	@>	jsonb	{"a": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"}	8
+jsonb_ops	@>	jsonb	-1	10
+jsonb_ops	@>	jsonb	[false, {"c": ["x y", 100000.0]}]	0
+jsonb_ops	@>	jsonb	{}	260
+jsonb_ops	@>	jsonb	[12345678901234567890, 100000.0, ""]	0
+jsonb_ops	@>	jsonb	"x y"	52
+jsonb_ops	@>	jsonb	{"bar": []}	49
+jsonb_ops	@>	jsonb	{"b": {}, "a": {"a": {"año": "foo", "a": null}}, "c": {"bar": ["", -1], "1": 3}}	0
+jsonb_ops	@>	jsonb	[[{"b": 1.5}, 100]]	1
+jsonb_ops	@>	jsonb	[[[{"foo": 100}], {"c": [null, "b"]}], [{"T": "b"}]]	0
+jsonb_ops	?	text	a	59
+jsonb_ops	?	text	b	61
+jsonb_ops	?	text	c	53
+jsonb_ops	?	text	foo	49
+jsonb_ops	?	text	bar	49
+jsonb_ops	?	text	año	58
+jsonb_ops	?	text	x y	52
+jsonb_ops	?	text		68
+jsonb_ops	?	text	T	39
+jsonb_ops	?	text	1	53
+jsonb_ops	?	text	long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a	26
+jsonb_ops	?	text	nothing	0
+jsonb_ops	?|	text[]	{"foo"}	49
+jsonb_ops	?|	text[]	{"1","a","T"}	111
+jsonb_ops	?|	text[]	{"bar"}	49
+jsonb_ops	?|	text[]	{"a"}	59
+jsonb_ops	?|	text[]	{"año"}	58
+jsonb_ops	?|	text[]	{"x y"}	52
+jsonb_ops	?|	text[]	{NULL,"c","año"}	93
+jsonb_ops	?|	text[]	{}	0
+jsonb_ops	?|	text[]	{}	0
+jsonb_ops	?|	text[]	{}	0
+jsonb_ops	?|	text[]	{"a","foo",NULL}	90
+jsonb_ops	?|	text[]	{"b"}	61
+jsonb_ops	?|	text[]	{"año","foo"}	86
+jsonb_ops	?|	text[]	{"","T","foo"}	109
+jsonb_ops	?|	text[]	{}	0
+jsonb_ops	?|	text[]	{}	0
+jsonb_ops	?|	text[]	{"x y","bar"}	88
+jsonb_ops	?|	text[]	{"año",NULL,"c"}	93
+jsonb_ops	?|	text[]	{}	0
+jsonb_ops	?|	text[]	{"año"}	58
+jsonb_ops	?&	text[]	{"x y","",NULL}	27
+jsonb_ops	?&	text[]	{"1"}	53
+jsonb_ops	?&	text[]	{"1","foo"}	20
+jsonb_ops	?&	text[]	{"1","1"}	53
+jsonb_ops	?&	text[]	{"a"}	59
+jsonb_ops	?&	text[]	{"T","b"}	18
+jsonb_ops	?&	text[]	{"T","bar"}	14
+jsonb_ops	?&	text[]	{"bar"}	49
+jsonb_ops	?&	text[]	{"a","c","c"}	19
+jsonb_ops	?&	text[]	{"año",""}	27
+jsonb_ops	?&	text[]	{"foo"}	49
+jsonb_ops	?&	text[]	{""}	68
+jsonb_ops	?&	text[]	{"T"}	39
+jsonb_ops	?&	text[]	{"bar","1"}	16
+jsonb_ops	?&	text[]	{}	260
+jsonb_ops	?&	text[]	{"b"}	61
+jsonb_ops	?&	text[]	{""}	68
+jsonb_ops	?&	text[]	{}	260
+jsonb_ops	?&	text[]	{"x y"}	52
+jsonb_ops	?&	text[]	{"c","a","1"}	8
+jsonb_ops	@?	jsonpath	$.**{1}[0]	260
+jsonb_ops	@?	jsonpath	strict $."" ?((((@.*[*][0] == "foo") || (exists(@."a".size().*))) || (($."x y"[0]."" == 1) && (exists($.size())))) || (12345678901234567890 == $))	260
+jsonb_ops	@?	jsonpath	strict $."x y".**	260
+jsonb_ops	@?	jsonpath	$."año".size() ?((@[0][0].**{1} == false) || ($.** == "bar"))	260
+jsonb_ops	@?	jsonpath	strict $[0] ?(@."1"[*][*] == null)	10
+jsonb_ops	@?	jsonpath	strict $."1"."foo"	260
+jsonb_ops	@?	jsonpath	$[0].size()."b"	260
+jsonb_ops	@?	jsonpath	strict $.**[0]	260
+jsonb_ops	@?	jsonpath	$[*]	260
+jsonb_ops	@?	jsonpath	strict $	260
+jsonb_ops	@?	jsonpath	$."T".**{1} ?(@.**.** == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a")	10
+jsonb_ops	@?	jsonpath	$.*."c".""	260
+jsonb_ops	@?	jsonpath	strict $[*]	260
+jsonb_ops	@?	jsonpath	$.*.**.**{1}	260
+jsonb_ops	@?	jsonpath	$[*] ?(($.size().** == "bar") && (!($[*] != 1.5)))	260
+jsonb_ops	@?	jsonpath	strict $[0]	260
+jsonb_ops	@?	jsonpath	$[*] ?("a" == @)[*][*]	62
+jsonb_ops	@?	jsonpath	strict $	260
+jsonb_ops	@?	jsonpath	$	260
+jsonb_ops	@?	jsonpath	$.**	260
+jsonb_ops	@?	jsonpath	strict $.**."x y"."año"	260
+jsonb_ops	@?	jsonpath	$.** ?((@.size()[0][0] == 100) || (!($."bar".**[*] == 12345678901234567890)))	260
+jsonb_ops	@?	jsonpath	strict $	260
+jsonb_ops	@?	jsonpath	strict $.size()	260
+jsonb_ops	@?	jsonpath	$[0]."1".*	260
+jsonb_ops	@?	jsonpath	$."bar" ?(exists($))	260
+jsonb_ops	@?	jsonpath	strict $	260
+jsonb_ops	@?	jsonpath	$."b" ?(@ == "1").**	17
+jsonb_ops	@?	jsonpath	$[*].size().*	260
+jsonb_ops	@?	jsonpath	strict $[0].**{1}[0] ?(((exists($.**.size())) || (@."T"[0].**{1} == 12345678901234567890)) || ("a" < $."bar".*))	260
+jsonb_ops	@?	jsonpath	$[0]."" ?(!(exists($)))	260
+jsonb_ops	@?	jsonpath	$.** ?(@."bar"[*].** == true)	12
+jsonb_ops	@?	jsonpath	$."bar"."1".* ?(@ != "")	260
+jsonb_ops	@?	jsonpath	strict $."foo".**	260
+jsonb_ops	@?	jsonpath	strict $."T"[*]	260
+jsonb_ops	@?	jsonpath	strict $."x y" ?(($ == 1) && ($[*].**.size() == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a")).* ?(true == $)."b"	2
+jsonb_ops	@?	jsonpath	$[*].*.**	260
+jsonb_ops	@?	jsonpath	strict $.size()."c"[*] ?((!(@ < 100)) || ($."1".* == "bar"))	260
+jsonb_ops	@?	jsonpath	strict $[*]	260
+jsonb_ops	@?	jsonpath	$.*."a" ?(($."bar" != "") || ((exists(@[*].**)) || (null == $."foo")))	260
+jsonb_ops	@?	jsonpath	$.size()	260
+jsonb_ops	@?	jsonpath	$.*."T"	260
+jsonb_ops	@?	jsonpath	$.** ?($ != "x y")	260
+jsonb_ops	@?	jsonpath	$.**{1}	260
+jsonb_ops	@?	jsonpath	$[*][*]	260
+jsonb_ops	@?	jsonpath	strict $	260
+jsonb_ops	@?	jsonpath	$.*[*].size() ?((@ < "") && (!(($[0].** != 0) || ("año" != $))))	260
+jsonb_ops	@?	jsonpath	strict $[*][*]	260
+jsonb_ops	@?	jsonpath	$[0]	260
+jsonb_ops	@?	jsonpath	$.size().**."bar"	260
+jsonb_ops	@?	jsonpath	$.** ?($ == "x y")."a"	62
+jsonb_ops	@?	jsonpath	$."bar" ?(((exists(@."b".size())) || (@.*[0] != "")) && (((exists($)) || (exists($[*][*]."c"))) && ("T" == $)))	41
+jsonb_ops	@?	jsonpath	$."b"."bar".size()	260
+jsonb_ops	@?	jsonpath	$.*.**	260
+jsonb_ops	@?	jsonpath	strict $.**{1}	260
+jsonb_ops	@?	jsonpath	$.** ?(@ < 1).**.** ?("1" < $.**{1}."c" ?(@ < "")[0] ?(@.**.** < 1))	260
+jsonb_ops	@?	jsonpath	$[*].**	260
+jsonb_ops	@?	jsonpath	strict $.**{1}.size() ?(exists(@.* ?($."a".**{1}.** == 1)))	260
+jsonb_ops	@?	jsonpath	$.*.* ?((exists($[*][*])) || (exists($)))	260
+jsonb_ops	@?	jsonpath	$.* ?(exists($))."b" ?($.size().* ?((($ == true) || (exists($.*.**))) && (!(exists(@[0].size()."x y")))) != "bar")	260
+jsonb_ops	@?	jsonpath	strict $[*] ?($.* < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b")	260
+jsonb_ops	@?	jsonpath	$.size()	260
+jsonb_ops	@?	jsonpath	strict $.**.*	260
+jsonb_ops	@?	jsonpath	$	260
+jsonb_ops	@?	jsonpath	$.**	260
+jsonb_ops	@?	jsonpath	$	260
+jsonb_ops	@?	jsonpath	$[0] ?((@[*] == 100000.0) && (exists(@)))	12
+jsonb_ops	@?	jsonpath	$.**	260
+jsonb_ops	@?	jsonpath	strict $[*].**{1}.*	260
+jsonb_ops	@?	jsonpath	$."c".**."a"	260
+jsonb_ops	@?	jsonpath	$."bar"[*].**	260
+jsonb_ops	@?	jsonpath	$.*.size()	260
+jsonb_ops	@?	jsonpath	strict $[0] ?($[*] == null).** ?($[*].* < "foo")."T"	30
+jsonb_ops	@?	jsonpath	$[0]."c".**	260
+jsonb_ops	@?	jsonpath	$.**{1}.size()	260
+jsonb_ops	@?	jsonpath	strict $.size()[0]	260
+jsonb_ops	@?	jsonpath	$	260
+jsonb_ops	@?	jsonpath	$.**{1}	260
+jsonb_ops	@?	jsonpath	$.**{1} ?(exists($."bar".size() ?(@.*[*].* != "c")))[*][0]	260
+jsonb_ops	@?	jsonpath	strict $.*	260
+jsonb_ops	@?	jsonpath	$."b".**.* ?((!("" == $)) && (1.5 != @))	260
+jsonb_ops	@?	jsonpath	strict $	260
+jsonb_ops	@?	jsonpath	$."foo" ?("c" == @.** ?(!((exists($."x y".size())) && ($.**{1}.**{1} == "x y"))).**{1})."x y" ?(12345678901234567890 == $."año".*.size())."foo"	21
+jsonb_ops	@?	jsonpath	$[*]	260
+jsonb_ops	@?	jsonpath	$.**	260
+jsonb_ops	@?	jsonpath	$.**.*	260
+jsonb_ops	@?	jsonpath	$	260
+jsonb_ops	@?	jsonpath	strict $.**	260
+jsonb_ops	@?	jsonpath	$."x y"	260
+jsonb_ops	@?	jsonpath	$."año"."bar"	260
+jsonb_ops	@?	jsonpath	strict $.**{1} ?(!(@ == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a")).size()	260
+jsonb_ops	@?	jsonpath	$[*] ?(($[*].* != "x y") || (($."T" == null) || ((exists($)) && ($[*] == null))))."T" ?(!($."a" == 1))[0]	260
+jsonb_ops	@?	jsonpath	$."".**{1}	260
+jsonb_ops	@?	jsonpath	$	260
+jsonb_ops	@?	jsonpath	$."" ?((@.**.size() == null) && (@.**{1} != "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"))	260
+jsonb_ops	@?	jsonpath	strict $."" ?(!(exists(@)))."año"	260
+jsonb_ops	@?	jsonpath	$.**{1} ?($[*]."año" ?(($ == "") && (exists(@."foo".*.*)))."1" ?($[0].**{1}[0] != 2) == "x y")	6
+jsonb_ops	@?	jsonpath	$.*.size().**	260
+jsonb_ops	@?	jsonpath	$."c".*[*]	260
+jsonb_ops	@?	jsonpath	$	260
+jsonb_ops	@?	jsonpath	strict $.*.**{1}	260
+jsonb_ops	@?	jsonpath	strict $."" ?((!((exists(@.size().**{1})) && (@.**{1}[0][0] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"))) && (($ < "año") && (exists($.**{1}.size()))))[*] ?($."c"."b".* == 100)	3
+jsonb_ops	@?	jsonpath	$.size() ?($."T" == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b")	260
+jsonb_ops	@?	jsonpath	$.**	260
+jsonb_ops	@?	jsonpath	strict $[0].**{1}.** ?((!($.* == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b")) && (((exists($.size())) && ($ == 3)) && (exists($))))	18
+jsonb_ops	@?	jsonpath	$[*]	260
+jsonb_ops	@?	jsonpath	$.size().**[*]	260
+jsonb_ops	@?	jsonpath	$.**.*	260
+jsonb_ops	@?	jsonpath	$.**.**{1}	260
+jsonb_ops	@?	jsonpath	$.size()	260
+jsonb_ops	@?	jsonpath	$."c".**	260
+jsonb_ops	@?	jsonpath	$."a"	260
+jsonb_ops	@?	jsonpath	$.**{1}	260
+jsonb_ops	@?	jsonpath	$	260
+jsonb_ops	@?	jsonpath	$	260
+jsonb_ops	@?	jsonpath	$	260
+jsonb_ops	@?	jsonpath	$."b" ?(exists($))	260
+jsonb_ops	@?	jsonpath	strict $	260
+jsonb_ops	@?	jsonpath	$."1"	260
+jsonb_ops	@?	jsonpath	strict $	260
+jsonb_ops	@?	jsonpath	$	260
+jsonb_ops	@?	jsonpath	$."c"."año".** ?($ < 1)	260
+jsonb_ops	@?	jsonpath	$.**{1}	260
+jsonb_ops	@?	jsonpath	strict $	260
+jsonb_ops	@?	jsonpath	$.size().** ?(null != @.** ?($ == false))	260
+jsonb_ops	@?	jsonpath	strict $."x y" ?($.**.size() == false).*.**{1}	260
+jsonb_ops	@?	jsonpath	$[*][0][*]	260
+jsonb_ops	@?	jsonpath	$."a"	260
+jsonb_ops	@?	jsonpath	strict $.*.*	260
+jsonb_ops	@?	jsonpath	$.**{1}."x y"	260
+jsonb_ops	@?	jsonpath	$."a".size() ?(exists($))	260
+jsonb_ops	@?	jsonpath	$	260
+jsonb_ops	@?	jsonpath	$	260
+jsonb_ops	@?	jsonpath	$.**{1}	260
+jsonb_ops	@?	jsonpath	$[*] ?(!((!(exists(@."T"))) || ((exists($)) || (exists(@."foo"."x y"."año")))))[*]	260
+jsonb_ops	@?	jsonpath	$.size()	260
+jsonb_ops	@?	jsonpath	$.**[*] ?($."".**{1} == null).*	13
+jsonb_ops	@?	jsonpath	$."c"	260
+jsonb_ops	@?	jsonpath	strict $."a" ?(($[*]."b".size() == 100) || ($.**{1}[*][0] == "a"))."foo".*	260
+jsonb_ops	@?	jsonpath	$[0].**{1}.*	260
+jsonb_ops	@?	jsonpath	$	260
+jsonb_ops	@?	jsonpath	$.**{1}.*	260
+jsonb_ops	@?	jsonpath	strict $."año".**{1} ?((exists(@."a")) || (@[0] == "foo"))	260
+jsonb_ops	@?	jsonpath	strict $.size()[*][0]	260
+jsonb_ops	@?	jsonpath	$."x y"."T"	260
+jsonb_ops	@?	jsonpath	$.** ?((!(@.*.*[0] != false)) || ($.**."" == 1))[*].* ?("b" == $.size() ?(@ == "año").**{1} ?($.size()[*].* == ""))	260
+jsonb_ops	@?	jsonpath	$.**	260
+jsonb_ops	@?	jsonpath	$[*] ?("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" == @)	44
+jsonb_ops	@?	jsonpath	strict $.**{1}."x y".**	260
+jsonb_ops	@?	jsonpath	$.""[*]	260
+jsonb_ops	@@	jsonpath	strict $."T"[0].* == true	11
+jsonb_ops	@@	jsonpath	$ == false	38
+jsonb_ops	@@	jsonpath	$ == "T"	41
+jsonb_ops	@@	jsonpath	strict "año" == $.size()	260
+jsonb_ops	@@	jsonpath	exists($[*])	260
+jsonb_ops	@@	jsonpath	exists($.*[*] ?((($ == 100) || ($ == "x y")) || ("T" == $."x y".**)))	72
+jsonb_ops	@@	jsonpath	strict ($.size().*.size() ?($ < "1") == "a") || ($ < "foo")	260
+jsonb_ops	@@	jsonpath	$[*] != 1.5	260
+jsonb_ops	@@	jsonpath	strict (((exists($.**{1}.**{1})) && (exists($))) || (exists($.*.**{1}))) && ((!((3 == $[*]) || ($ != "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"))) && (!($.**{1} < "1")))	260
+jsonb_ops	@@	jsonpath	true == $[*]."1" ?((!($."bar".**{1}.**{1} == "a")) && (exists($."bar")))."b"	6
+jsonb_ops	@@	jsonpath	$ != 1	260
+jsonb_ops	@@	jsonpath	$[*] ?(($."T".size() == "año") || (!(12345678901234567890 != $))).* ?(!(!(!(exists($)))))[*] == 12345678901234567890	19
+jsonb_ops	@@	jsonpath	(($.size() == 1.5) && (1 == $[0][*][0])) && ($ != 100000.0)	17
+jsonb_ops	@@	jsonpath	strict $ != "T"	260
+jsonb_ops	@@	jsonpath	strict 1.5 < $[0] ?($ != "año").**{1}.size()	260
+jsonb_ops	@@	jsonpath	!(!($ == 100000.0))	12
+jsonb_ops	@@	jsonpath	$ == 0	11
+jsonb_ops	@@	jsonpath	$."foo"[*]."T" != false	260
+jsonb_ops	@@	jsonpath	exists($[*].*.size() ?($ == 3))	260
+jsonb_ops	@@	jsonpath	$.**{1} ?(("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b" < $) || ("bar" == $.*.*[*])) != "bar"	260
+jsonb_ops	@@	jsonpath	$ < 1	260
+jsonb_ops	@@	jsonpath	$ == 1	17
+jsonb_ops	@@	jsonpath	strict ($.* ?((($.size() == "b") && (exists($."año"."bar".*))) && ((exists($."b")) && (exists($[0])))).""."foo" == 1.5) && (($ == 2) || (!((exists($."")) || ($.**."bar".size() == 1))))	4
+jsonb_ops	@@	jsonpath	strict $.size()."b"[*] == 12345678901234567890	260
+jsonb_ops	@@	jsonpath	strict (exists($)) && ($."año" != 1)	260
+jsonb_ops	@@	jsonpath	strict $."x y"[0] < "T"	260
+jsonb_ops	@@	jsonpath	(exists($.* ?($."x y".**[*] == 3).** ?($."" == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"))) && ($ == "b")	0
+jsonb_ops	@@	jsonpath	(exists($."b" ?($.**{1}.*."bar" < "").size())) || (exists($[0] ?(!($.**."x y".** == "a")).**{1}."x y" ?(exists($."bar".size()))))	260
+jsonb_ops	@@	jsonpath	(true == $[*]) || (100000.0 == $.**{1}."b" ?(((100 == $) || (exists($.size().**{1}))) || (!(exists($."año".size().**)))))	38
+jsonb_ops	@@	jsonpath	$.**{1}.* == true	35
+jsonb_ops	@@	jsonpath	!($[0].**{1} == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a")	260
+jsonb_ops	@@	jsonpath	strict ($.** == "a") || ($."bar".**{1}[*] == "a")	62
+jsonb_ops	@@	jsonpath	strict (($.**{1} != "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") && ($[0][0] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b")) && ((($."c" == 100000.0) && ($.** == null)) || ($.*[*] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"))	29
+jsonb_ops	@@	jsonpath	strict $[*] ?($.*[*] == true) == 1.5	6
+jsonb_ops	@@	jsonpath	$.size()[*] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	260
+jsonb_ops	@@	jsonpath	$.size()."a" ?(($."c" == "año") && ($.** != "bar")) == "foo"	260
+jsonb_ops	@@	jsonpath	strict $[0] != "x y"	260
+jsonb_ops	@@	jsonpath	!($.**{1} ?(($[0] == true) && (($[0] == true) && ($.**{1}[*].** == ""))).**{1}[0] ?(exists($.**[*][0])) == null)	260
+jsonb_ops	@@	jsonpath	strict "x y" == $.** ?($ == "1")."año".size()	53
+jsonb_ops	@@	jsonpath	$[*] ?($."año" ?(($ == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") || ($.* < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b")) == false)[*].** ?($ < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") == 3	3
+jsonb_ops	@@	jsonpath	(($.size().**{1}."bar" == 12345678901234567890) && ($.**{1}[0] == 2)) || ($."a" ?(($.**{1}.**{1}.** != null) || (($."1"[0]."año" == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b") || ($[*][*] != false))).size() == false)	260
+jsonb_ops	@@	jsonpath	($.** ?($."x y"."bar" < false)[*] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") && (!((($."x y" == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") && (exists($))) || ($."x y" == 12345678901234567890)))	44
+jsonb_ops	@@	jsonpath	$[0].size() < 3	260
+jsonb_ops	@@	jsonpath	strict ($."" ?($.size()[0][*] != "año") == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") && ((exists($)) || (exists($)))	12
+jsonb_ops	@@	jsonpath	strict exists($.*."foo" ?(($.**{1} == 0) || ($ != "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"))[*] ?(($ == 1) && ($.*[*] != "bar")))	17
+jsonb_ops	@@	jsonpath	exists($.**{1}[*])	260
+jsonb_ops	@@	jsonpath	$.**[*].**{1} ?(!(($.**{1}[*] == "T") || ($ == 2))) == true	35
+jsonb_ops	@@	jsonpath	("año" != $.**{1} ?((!($[*].* == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b")) || (($ == 1) && ($[0].*."bar" == true))).**) || ($ < "foo")	260
+jsonb_ops	@@	jsonpath	((("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b" == $) || ($[*].**{1} < "año")) && ($.** == "foo")) && (!($."" < "b"))	53
+jsonb_ops	@@	jsonpath	strict !($[0].** == null)	260
+jsonb_ops	@@	jsonpath	"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" == $."año" ?($.*.**{1} ?(!($.**[*] != "")) == null).*	2
+jsonb_ops	@@	jsonpath	($.**{1} == 1) && (1 == $)	17
+jsonb_ops	@@	jsonpath	strict "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b" == $.size().size().* ?(((!($.**{1} == "")) || ($."b" == 2)) && ((0 != $.**.*) && ($ == 12345678901234567890)))	260
+jsonb_ops	@@	jsonpath	$[*].**{1}[*] == 0	11
+jsonb_ops	@@	jsonpath	exists($)	260
+jsonb_ops	@@	jsonpath	!(!($.size().size().** == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"))	260
+jsonb_ops	@@	jsonpath	2 == $[*]."a"	4
+jsonb_ops	@@	jsonpath	($.size().* ?($."".size()[*] == "año") == true) || (!(($."a"."".** == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") || ($.**{1}.** != null)))	260
+jsonb_ops	@@	jsonpath	$."x y"[*] == 1	6
+jsonb_ops	@@	jsonpath	strict !($."bar" ?(((exists($.**{1}.**{1})) || ($[0][0].**{1} == "1")) || ((exists($."1")) || (exists($)))) == true)	260
+jsonb_ops	@@	jsonpath	$ < true	260
+jsonb_ops	@@	jsonpath	!($.* != null)	260
+jsonb_ops	@@	jsonpath	strict !($."c" != 0)	260
+jsonb_ops	@@	jsonpath	!($.** ?(exists($.**{1})) != 1.5)	260
+jsonb_ops	@@	jsonpath	$ == null	30
+jsonb_ops	@@	jsonpath	strict $.* ?("bar" == $."año" ?(!((exists($[*])) && ($ == "a")))) != "bar"	260
+jsonb_ops	@@	jsonpath	strict $[*].** ?($.**.*.* == "c") == "x y"	8
+jsonb_ops	@@	jsonpath	$.* ?((!((exists($."bar".**[0])) || (exists($.*."c"[0])))) && ($."a" != true))."bar"."a" == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	2
+jsonb_ops	@@	jsonpath	exists($)	260
+jsonb_ops	@@	jsonpath	$."c"."c" == "a"	22
+jsonb_ops	@@	jsonpath	strict $.*."bar".size() ?($."a" == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b") == 1.5	260
+jsonb_ops	@@	jsonpath	$ < "b"	260
+jsonb_ops	@@	jsonpath	($.size() < 100) || ($ == "")	260
+jsonb_ops	@@	jsonpath	strict !(!($.**{1}.* == 1))	17
+jsonb_ops	@@	jsonpath	!(($ < 12345678901234567890) || (!((exists($.**[*])) || ($.*."b" == 100000.0))))	260
+jsonb_ops	@@	jsonpath	$.** != "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	260
+jsonb_ops	@@	jsonpath	!((2 == $."c".size()) || (exists($."año")))	260
+jsonb_ops	@@	jsonpath	strict $.**{1}.size() < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	260
+jsonb_ops	@@	jsonpath	$.**{1}.** == "x y"	62
+jsonb_ops	@@	jsonpath	exists($[0])	260
+jsonb_ops	@@	jsonpath	strict $.** == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	50
+jsonb_ops	@@	jsonpath	($ < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") && (!($[*].size()."x y" == null))	260
+jsonb_ops	@@	jsonpath	$[*] ?($[0] ?(exists($.size().size().size()))[*] < 0)."bar" ?(($ != 1) && ($.* == 2))[0] == ""	1
+jsonb_ops	@@	jsonpath	exists($[*][0].*)	260
+jsonb_ops	@@	jsonpath	strict $.** ?(!(($ == "") && ($.** == true))).*."bar" < "foo"	260
+jsonb_ops	@@	jsonpath	(((!(exists($[*].**{1}."c"))) && (($."1".*[*] != 1) && (exists($)))) || ($[0] == "T")) && ((($.size().**{1} == 100) || ($.**.size() < false)) && ((exists($.**{1}."c".**{1})) || ($.size()."c" == "x y")))	260
+jsonb_ops	@@	jsonpath	(!((($.**{1}."b".size() != "foo") || ("año" != $."bar".**)) || (($ < null) || (exists($[0].**{1}[*]))))) && (!($."c".**{1} == true))	260
+jsonb_ops	@@	jsonpath	strict "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" < $."b"[0] ?(exists($.*.size().size() ?(true == $[*].size())))[*] ?($."a".**{1} != 1.5)	260
+jsonb_ops	@@	jsonpath	strict $.**{1}.**.** == 100	17
+jsonb_ops	@@	jsonpath	!($."año"[*] == null)	260
+jsonb_ops	@@	jsonpath	((($.*.** == 1) || (!($."foo" != 2))) || (((exists($."x y"."bar".**{1})) || ($[*].**[0] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a")) && ($ < 1.5))) || (!($ == "año"))	260
+jsonb_ops	@@	jsonpath	(!(exists($.**{1}."foo"))) || (($.size().** == 1.5) || ($[0].**{1} == "b"))	260
+jsonb_ops	@@	jsonpath	strict $ == 1	17
+jsonb_ops	@@	jsonpath	"T" == $.size() ?($.*."foo" == "bar")	260
+jsonb_ops	@@	jsonpath	(exists($[*][*])) && ($.**[*] == "1")	57
+jsonb_ops	@@	jsonpath	$.size()[*].* < 0	260
+jsonb_ops	@@	jsonpath	(null != $.**."x y"."año") && ($.** == "a")	62
+jsonb_ops	@@	jsonpath	strict $.**{1} ?(($.*.* < 3) || ($ == ""))."b" == 0	4
+jsonb_ops	@@	jsonpath	$ < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	260
+jsonb_ops	@@	jsonpath	strict $.** ?("x y" == $."año"[0]).** == 12345678901234567890	3
+jsonb_ops	@@	jsonpath	2 == $."año"	8
+jsonb_ops	@@	jsonpath	strict $ == 0	11
+jsonb_ops	@@	jsonpath	strict (!(($[0][0].** == 1.5) && ("foo" == $))) || ($.**{1} ?((exists($[*].size())) || (($.*[*].size() == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b") || (exists($[*].**{1}.**)))).**{1}."año" != 2)	260
+jsonb_ops	@@	jsonpath	($.**.* == 1) && (exists($.**{1}."c".""))	17
+jsonb_ops	@@	jsonpath	(!($[0]."b"[0] == "")) || ($.**{1}[0]."b" == null)	260
+jsonb_ops	@@	jsonpath	$.** ?($.* == false) != "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	260
+jsonb_ops	@@	jsonpath	("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" == $."año") && (exists($."x y"))	13
+jsonb_ops	@@	jsonpath	strict $[*] == "bar"	49
+jsonb_ops	@@	jsonpath	$.*[*] ?($.**{1}.**{1}.** ?(($."c".* == 1) && (($."b" == "a") && ($ == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"))) == false) == "T"	0
+jsonb_ops	@@	jsonpath	$[0] ?(($.size() == true) || (100000.0 < $."x y"[*].*))[*]."c" == 0	4
+jsonb_ops	@@	jsonpath	exists($.size())	260
+jsonb_ops	@@	jsonpath	"c" == $	61
+jsonb_ops	@@	jsonpath	"año" == $	58
+jsonb_ops	@@	jsonpath	strict $.**.*."foo" < "c"	260
+jsonb_ops	@@	jsonpath	!(($."x y" != 100) && (!($.size() == 1.5)))	260
+jsonb_ops	@@	jsonpath	$[0].** == 1	17
+jsonb_ops	@@	jsonpath	$.size() ?($ < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b").** ?(exists($.* ?(exists($.*.size()[0])))) < ""	260
+jsonb_ops	@@	jsonpath	strict exists($)	260
+jsonb_ops	@@	jsonpath	$.*[*] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	44
+jsonb_ops	@@	jsonpath	$.size() < 0	260
+jsonb_ops	@@	jsonpath	$[*] == true	35
+jsonb_ops	@@	jsonpath	strict ($."c" == true) && ("año" != $."c")	15
+jsonb_ops	@@	jsonpath	("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" == $[0] ?($[*]."a".**{1} < "año")."bar"[0]) && ((($ < "x y") && (!(exists($."T".**.size())))) || ($.**{1}.size().* != 100000.0))	10
+jsonb_ops	@@	jsonpath	strict $[*] == "b"	61
+jsonb_ops	@@	jsonpath	strict exists($.**[*] ?(exists($.**{1}."1")))	260
+jsonb_ops	@@	jsonpath	exists($[0] ?((((exists($)) && ($."c".size()."b" == true)) && ("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" == $."c".**)) || ($ != "foo")))	260
+jsonb_ops	@@	jsonpath	(!(exists($.size().**{1}.*))) && (((!($.**."b".** == "T")) || ($.**{1}.size() == "1")) || ($.* != 3))	260
+jsonb_ops	@@	jsonpath	$[*][*] ?(($ == "b") && ($ == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"))[0] == null	1
+jsonb_ops	@@	jsonpath	strict $."bar" ?($.size() ?($.**{1}.**{1} == true).size() == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") < "bar"	260
+jsonb_ops	@@	jsonpath	$.* < "T"	260
+jsonb_ops	@@	jsonpath	strict ($.**.**.* == "b") && ($ == 100000.0)	0
+jsonb_ops	@@	jsonpath	(exists($."bar"."a" ?((($.*.* == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") || ($."bar".*[*] != 3)) && ($.**.size() == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b")))) && ("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b" == $)	50
+jsonb_ops	@@	jsonpath	strict $."T"."b" == 1.5	4
+jsonb_ops	@@	jsonpath	$ == null	30
+jsonb_ops	@@	jsonpath	$.**{1}."bar".* == null	14
+jsonb_ops	@@	jsonpath	($ == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b") && (!($.** != false))	50
+jsonb_ops	@@	jsonpath	!(((($."1" < 1) || (exists($))) && (exists($[*].**{1}))) || (exists($."b")))	260
+jsonb_ops	@@	jsonpath	$[*].size() == true	260
+jsonb_ops	@@	jsonpath	$."1" == false	11
+jsonb_ops	@@	jsonpath	$."" ?(true == $[*] ?(false == $.size())."T" ?(!((exists($.**.**{1}.**)) || (exists($.*.**{1}.**))))).** == "b"	2
+jsonb_ops	@@	jsonpath	(("año" == $.**{1}) && (($.*.* == 0) && ($.**[*] == "foo"))) || ("bar" == $)	61
+jsonb_ops	@@	jsonpath	((exists($."año"."bar".**{1})) || ("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b" == $)) || (!($.**{1}.**."año" == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"))	260
+jsonb_ops	@@	jsonpath	strict $[*] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	29
+jsonb_ops	@@	jsonpath	strict ($."a"[*] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b") && (((!(exists($))) && ((exists($[0][0])) || (exists($."T"."b")))) || ("año" == $.size()[0]."año"))	13
+jsonb_ops	@@	jsonpath	strict ($.**{1} ?(exists($."bar".size())) < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b") && ($ == 1)	17
+jsonb_ops	@@	jsonpath	strict (exists($."T"."b".**)) && (!($.*.** == 2))	260
+jsonb_ops	@@	jsonpath	exists($."a"[0][0])	260
+jsonb_ops	@@	jsonpath	strict (($.**{1}[*]."T" != 3) || ($."año"."" == "1")) && (exists($[*]."foo"."T" ?($.size().**{1}.**{1} == "bar")))	260
+jsonb_ops	@@	jsonpath	$."x y".** == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	19
+jsonb_ops	@@	jsonpath	((($.**[*] != "1") || (($[*][*] < 100000.0) || ("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" == $.**))) || (($ == 1) && ($.**{1}.**{1} != "bar"))) || ($."T".*.* ?($.*."a" == 1) == 1)	260
+jsonb_ops	@@	jsonpath	!($."bar".size() ?($[*].**{1}[*] != 1) == 1.5)	260
+jsonb_ops	@@	jsonpath	!((((exists($)) || (exists($.size()."bar".size()))) && ($.**.size().**{1} == "b")) || (true == $."x y"))	260
+jsonb_ops	@@	jsonpath	exists($.**.**{1}.**{1} ?($."b"."x y" == false))	7
+jsonb_ops	@@	jsonpath	strict ($.size() != null) || ($.""[*] ?(($.**.size().** != 100) && ($."año".**{1} == true))[0] ?($.size()[*] != 100000.0) == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b")	260
+jsonb_ops	@@	jsonpath	$.*[*] ?($.*."bar" ?(($[*]."b"."" != "bar") && ($."año".**."a" < "b")).size() == null) < 100	260
+jsonb_ops	@@	jsonpath	strict exists($)	260
+jsonb_ops	@@	jsonpath	(exists($[*])) && (($."1" == "") || (($."b".**{1}.* == 12345678901234567890) || (exists($))))	260
+jsonb_ops	@@	jsonpath	strict exists($.*.""[0] ?(exists($."x y".**.**{1})))	260
+jsonb_ops	@@	jsonpath	strict ((exists($.**{1}."c"."1")) || (($.**{1}."c" == false) && ($ == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"))) && ($.**{1}.size() == null)	260
+jsonb_ops	@@	jsonpath	$."1" != "foo"	260
+jsonb_ops	@@	jsonpath	$[*][*] != null	260
+jsonb_ops	@@	jsonpath	$[0]."a" == 1	5
+jsonb_ops	@@	jsonpath	$."foo".**{1}[0] != false	260
+jsonb_ops	@@	jsonpath	$.**.size() ?($[*] ?(((exists($."T".**)) && ($."c".size() < 1.5)) && ("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b" == $)) == "1")."" < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	260
+jsonb_ops	@@	jsonpath	($."año" ?($.**."año"[0] == "")."" == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") && (($.**.size() == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") || (true == $.**."año"[0]))	5
+jsonb_ops	@@	jsonpath	strict (((exists($.**{1}.size().**)) && (exists($.**{1}))) && ($.**.size()."año" == 1.5)) && ((100000.0 != $."a".**) && (!($ == 3)))	260
+jsonb_ops	@@	jsonpath	(((exists($)) && ($."c".**."1" != 1)) || ($.*.**{1} < "bar")) || ($.**{1} ?($."T".**[0] == "c").**{1} != "b")	260
+jsonb_ops	@@	jsonpath	"x y" < $."".*.""	260
+jsonb_ops	@@	jsonpath	$."bar" < 1.5	260
+jsonb_ops	@@	jsonpath	$.**."T".size() != null	260
+jsonb_ops	@@	jsonpath	$.**{1}.size() ?($."x y" == 100) < "x y"	260
+jsonb_ops	@@	jsonpath	3 != $	260
+jsonb_ops	@@	jsonpath	$."bar" ?($ == true)[0].**{1} == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	8
+jsonb_ops	@@	jsonpath	$ == "c"	61
+jsonb_ops	@@	jsonpath	strict !(exists($.*))	260
+jsonb_ops	@@	jsonpath	"" == $[*][*]."c"	24
+jsonb_ops	@@	jsonpath	strict ((null < $) && (exists($.**.**{1}))) || (($ == "x y") || (!((exists($."b"."a"."foo")) && ($ == "bar"))))	260
+jsonb_ops	@@	jsonpath	strict $.**{1} ?(true == $) != "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	260
+jsonb_ops	@@	jsonpath	$[*] ?(!(($ == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") && ("foo" != $))).*.* == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	50
+jsonb_ops	@@	jsonpath	$[*][0] ?(($.size() < "b") && ($.** == "")) == false	15
+jsonb_ops	@@	jsonpath	$.size() < 12345678901234567890	260
+jsonb_ops	@@	jsonpath	(exists($.*."1".*)) && ($ == true)	35
+jsonb_ops	@@	jsonpath	($ == 1) || ($ != 1)	260
+jsonb_ops	@@	jsonpath	($ == "1") && (($ == false) || ("b" != $.**{1}))	57
+jsonb_ops	@@	jsonpath	!(exists($))	260
+jsonb_ops	@@	jsonpath	$.**[*]."x y" < 100000.0	260
+jsonb_ops	@@	jsonpath	($.size() ?($.** == "1").* ?(exists($.*)) != false) || ((("x y" < $."") && ($.size() == true)) && (!($.**{1}.""."año" == 1.5)))	260
+jsonb_ops	@@	jsonpath	strict exists($)	260
+jsonb_ops	@@	jsonpath	exists($.* ?(!(exists($))))	260
+jsonb_ops	@@	jsonpath	$."1".** == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	16
+jsonb_ops	@@	jsonpath	strict $.**{1} != false	260
+jsonb_ops	@@	jsonpath	$.**{1}.** == ""	71
+jsonb_ops	@@	jsonpath	strict ($[*].**[*] == 1) || ("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" == $."bar")	22
+jsonb_ops	@@	jsonpath	strict "" != $	260
+jsonb_ops	@@	jsonpath	"c" == $[*] ?(false == $[*])[*].**{1}	15
+jsonb_ops	@@	jsonpath	((exists($.**.**{1}.**{1})) && (((exists($)) && ($ < "a")) || (!(exists($."a"[0]))))) || ($ == "a")	260
+jsonb_ops	@@	jsonpath	strict "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" < $.**.size()."x y"	260
+jsonb_ops	@@	jsonpath	($.**."T" < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b") || ($."1".*.**{1} == "x y")	260
+jsonb_ops	@@	jsonpath	((exists($."año")) && ($.**{1}.**[*] == 1.5)) && ($[0]."x y".**{1} == 100)	1
+jsonb_ops	@@	jsonpath	$[0] == 100	17
+jsonb_path_ops	@>	jsonb	["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]	9
+jsonb_path_ops	@>	jsonb	[{"foo": "x y", "T": 0}]	0
+jsonb_path_ops	@>	jsonb	"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	10
+jsonb_path_ops	@>	jsonb	[{"foo": [["b", "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"], 100]}]	0
+jsonb_path_ops	@>	jsonb	{"x y": "a", "T": {"año": {"foo": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}}}	0
+jsonb_path_ops	@>	jsonb	[[false], 100, {"": "a"}]	0
+jsonb_path_ops	@>	jsonb	[1, ["bar", "1", "año"]]	0
+jsonb_path_ops	@>	jsonb	{"c": "a"}	1
+jsonb_path_ops	@>	jsonb	[true, [true, "x y", "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]]	0
+jsonb_path_ops	@>	jsonb	"bar"	3
+jsonb_path_ops	@>	jsonb	[[], true]	7
+jsonb_path_ops	@>	jsonb	{"": "foo"}	1
+jsonb_path_ops	@>	jsonb	[[]]	260
+jsonb_path_ops	@>	jsonb	"foo"	2
+jsonb_path_ops	@>	jsonb	{"x y": "foo", "año": -1}	0
+jsonb_path_ops	@>	jsonb	{"foo": {"año": {"a": "a", "foo": ["a"]}, "x y": ["c", "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", {"a": -1, "x y": -2}]}, "": ["x y"]}	0
+jsonb_path_ops	@>	jsonb	{"1": {"c": 2, "bar": "a"}}	0
+jsonb_path_ops	@>	jsonb	[[100]]	3
+jsonb_path_ops	@>	jsonb	[]	260
+jsonb_path_ops	@>	jsonb	"1"	2
+jsonb_path_ops	@>	jsonb	["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]	10
+jsonb_path_ops	@>	jsonb	[[[-2, 0], "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]]	0
+jsonb_path_ops	@>	jsonb	3	4
+jsonb_path_ops	@>	jsonb	[1]	6
+jsonb_path_ops	@>	jsonb	{"a": 2, "": {"bar": ["x y"]}}	0
+jsonb_path_ops	@>	jsonb	{"": [0, "c"]}	0
+jsonb_path_ops	@>	jsonb	[{"a": 100, "foo": ["c"], "T": "año"}, {}]	0
+jsonb_path_ops	@>	jsonb	{"T": 3, "c": [{"a": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"}, 1.5]}	0
+jsonb_path_ops	@>	jsonb	[null]	7
+jsonb_path_ops	@>	jsonb	{"": 100, "a": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}	0
+jsonb_path_ops	@>	jsonb	1	6
+jsonb_path_ops	@>	jsonb	[2, {"": "", "foo": [100, -2]}]	0
+jsonb_path_ops	@>	jsonb	[["foo", "b", -2], "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", {"a": 12345678901234567890, "año": 1, "foo": "c"}]	0
+jsonb_path_ops	@>	jsonb	[{"c": [0]}]	1
+jsonb_path_ops	@>	jsonb	{"bar": {"T": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "foo": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "": 0}}	0
+jsonb_path_ops	@>	jsonb	[["T", 1.5]]	0
+jsonb_path_ops	@>	jsonb	{"1": "b"}	1
+jsonb_path_ops	@>	jsonb	{"c": {}, "T": 12345678901234567890}	2
+jsonb_path_ops	@>	jsonb	[{"T": {"1": [0, 1, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"], "bar": {}}}, []]	0
+jsonb_path_ops	@>	jsonb	{"T": {"bar": []}}	260
+jsonb_path_ops	@>	jsonb	"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	10
+jsonb_path_ops	@>	jsonb	{"c": -1, "T": {}}	1
+jsonb_path_ops	@>	jsonb	[{"foo": {"T": ""}, "": {"a": "foo"}}, "1"]	0
+jsonb_path_ops	@>	jsonb	1.5	3
+jsonb_path_ops	@>	jsonb	["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]	10
+jsonb_path_ops	@>	jsonb	{"foo": {}}	260
+jsonb_path_ops	@>	jsonb	{"foo": {"a": 1.5}}	0
+jsonb_path_ops	@>	jsonb	{"x y": [[true, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]]}	0
+jsonb_path_ops	@>	jsonb	{}	260
+jsonb_path_ops	@>	jsonb	1.5	3
+jsonb_path_ops	@>	jsonb	{"bar": {}, "b": [{"foo": 1.5}, {"c": "c", "a": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}, ["T"]], "a": [{"a": null, "c": "1", "foo": "foo"}, 1.5, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]}	0
+jsonb_path_ops	@>	jsonb	{}	260
+jsonb_path_ops	@>	jsonb	{"b": []}	260
+jsonb_path_ops	@>	jsonb	[{"T": [[true, true]], "": {"T": [-0.25]}, "b": 100000.0}]	0
+jsonb_path_ops	@>	jsonb	{"x y": [{"bar": 100000.0, "x y": -2}], "bar": ["año", -2]}	0
+jsonb_path_ops	@>	jsonb	{"b": {"c": {}, "bar": []}}	260
+jsonb_path_ops	@>	jsonb	{"c": "1", "": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", "a", {"bar": {}, "c": [-0.25]}], "foo": {"a": 1.5, "": true, "T": null}}	0
+jsonb_path_ops	@>	jsonb	[{"x y": "bar", "T": -2, "a": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}]	0
+jsonb_path_ops	@>	jsonb	{"bar": [[1, 1.5], {"T": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}]}	0
+jsonb_path_ops	@>	jsonb	{"b": [[false], {"T": [true]}], "c": [{"": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", 1.5], "c": {"T": null}}], "1": {}}	0
+jsonb_path_ops	@>	jsonb	[]	260
+jsonb_path_ops	@>	jsonb	{"T": "b"}	1
+jsonb_path_ops	@>	jsonb	{"b": [""]}	1
+jsonb_path_ops	@>	jsonb	{"a": null}	2
+jsonb_path_ops	@>	jsonb	{"1": true}	2
+jsonb_path_ops	@>	jsonb	{}	260
+jsonb_path_ops	@>	jsonb	[["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "1", true]]	0
+jsonb_path_ops	@>	jsonb	1	6
+jsonb_path_ops	@>	jsonb	[{}, -0.25]	2
+jsonb_path_ops	@>	jsonb	{"c": null}	1
+jsonb_path_ops	@>	jsonb	true	7
+jsonb_path_ops	@>	jsonb	0	1
+jsonb_path_ops	@>	jsonb	{}	260
+jsonb_path_ops	@>	jsonb	[[{"1": 100000.0}, {"x y": -1}], null]	0
+jsonb_path_ops	@>	jsonb	[]	260
+jsonb_path_ops	@>	jsonb	{"x y": {"foo": -1, "año": 1.5}}	0
+jsonb_path_ops	@>	jsonb	[]	260
+jsonb_path_ops	@>	jsonb	"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	9
+jsonb_path_ops	@>	jsonb	"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	10
+jsonb_path_ops	@>	jsonb	{"c": true, "bar": {"foo": {"b": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "foo": 2}, "bar": true}}	0
+jsonb_path_ops	@>	jsonb	[false]	8
+jsonb_path_ops	@>	jsonb	{}	260
+jsonb_path_ops	@>	jsonb	{"a": ["a", [["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", "b"], [-2]]], "1": {"b": [[null, 1.5, 0], []], "foo": true}}	0
+jsonb_path_ops	@>	jsonb	{}	260
+jsonb_path_ops	@>	jsonb	["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]	9
+jsonb_path_ops	@>	jsonb	0	1
+jsonb_path_ops	@>	jsonb	{"a": "a"}	2
+jsonb_path_ops	@>	jsonb	3	4
+jsonb_path_ops	@>	jsonb	[{"c": 1.5, "T": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", 1, 1.5]]}, {}]	0
+jsonb_path_ops	@>	jsonb	{"": "a"}	0
+jsonb_path_ops	@>	jsonb	{"b": {}}	260
+jsonb_path_ops	@>	jsonb	{"foo": [1, 1.5]}	0
+jsonb_path_ops	@>	jsonb	""	2
+jsonb_path_ops	@>	jsonb	{"": [], "bar": {}}	260
+jsonb_path_ops	@>	jsonb	3	4
+jsonb_path_ops	@>	jsonb	"b"	6
+jsonb_path_ops	@>	jsonb	"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	10
+jsonb_path_ops	@>	jsonb	{}	260
+jsonb_path_ops	@>	jsonb	{"a": {}}	260
+jsonb_path_ops	@>	jsonb	["año", 3, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]	0
+jsonb_path_ops	@>	jsonb	{"foo": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]}	4
+jsonb_path_ops	@>	jsonb	{"x y": 1.5}	2
+jsonb_path_ops	@>	jsonb	"bar"	3
+jsonb_path_ops	@>	jsonb	[{"bar": -0.25, "a": [["T", "a", true]]}, {"x y": 0, "": [true], "año": false}, {"año": "", "1": {"c": [-1, "año"]}}]	0
+jsonb_path_ops	@>	jsonb	{"a": ["b", "T"], "foo": 1.5, "": []}	0
+jsonb_path_ops	@>	jsonb	[12345678901234567890, null]	0
+jsonb_path_ops	@>	jsonb	[100]	3
+jsonb_path_ops	@>	jsonb	null	7
+jsonb_path_ops	@>	jsonb	{"T": [{"foo": -1, "c": "1", "a": null}, null], "1": {"b": [true], "a": []}}	0
+jsonb_path_ops	@>	jsonb	[[{"año": ["a"], "foo": {"año": 1.5}, "c": {"T": "x y"}}, {"c": "x y", "a": {"c": false, "": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}}], "b"]	0
+jsonb_path_ops	@>	jsonb	{"a": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"}	3
+jsonb_path_ops	@>	jsonb	-1	6
+jsonb_path_ops	@>	jsonb	[false, {"c": ["x y", 100000.0]}]	0
+jsonb_path_ops	@>	jsonb	{}	260
+jsonb_path_ops	@>	jsonb	[12345678901234567890, 100000.0, ""]	0
+jsonb_path_ops	@>	jsonb	"x y"	4
+jsonb_path_ops	@>	jsonb	{"bar": []}	260
+jsonb_path_ops	@>	jsonb	{"b": {}, "a": {"a": {"año": "foo", "a": null}}, "c": {"bar": ["", -1], "1": 3}}	0
+jsonb_path_ops	@>	jsonb	[[{"b": 1.5}, 100]]	0
+jsonb_path_ops	@>	jsonb	[[[{"foo": 100}], {"c": [null, "b"]}], [{"T": "b"}]]	0
+jsonb_path_ops	@?	jsonpath	$.**{1}[0]	260
+jsonb_path_ops	@?	jsonpath	strict $."" ?((((@.*[*][0] == "foo") || (exists(@."a".size().*))) || (($."x y"[0]."" == 1) && (exists($.size())))) || (12345678901234567890 == $))	260
+jsonb_path_ops	@?	jsonpath	strict $."x y".**	260
+jsonb_path_ops	@?	jsonpath	$."año".size() ?((@[0][0].**{1} == false) || ($.** == "bar"))	260
+jsonb_path_ops	@?	jsonpath	strict $[0] ?(@."1"[*][*] == null)	0
+jsonb_path_ops	@?	jsonpath	strict $."1"."foo"	260
+jsonb_path_ops	@?	jsonpath	$[0].size()."b"	260
+jsonb_path_ops	@?	jsonpath	strict $.**[0]	260
+jsonb_path_ops	@?	jsonpath	$[*]	260
+jsonb_path_ops	@?	jsonpath	strict $	260
+jsonb_path_ops	@?	jsonpath	$."T".**{1} ?(@.**.** == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a")	260
+jsonb_path_ops	@?	jsonpath	$.*."c".""	260
+jsonb_path_ops	@?	jsonpath	strict $[*]	260
+jsonb_path_ops	@?	jsonpath	$.*.**.**{1}	260
+jsonb_path_ops	@?	jsonpath	$[*] ?(($.size().** == "bar") && (!($[*] != 1.5)))	260
+jsonb_path_ops	@?	jsonpath	strict $[0]	260
+jsonb_path_ops	@?	jsonpath	$[*] ?("a" == @)[*][*]	2
+jsonb_path_ops	@?	jsonpath	strict $	260
+jsonb_path_ops	@?	jsonpath	$	260
+jsonb_path_ops	@?	jsonpath	$.**	260
+jsonb_path_ops	@?	jsonpath	strict $.**."x y"."año"	260
+jsonb_path_ops	@?	jsonpath	$.** ?((@.size()[0][0] == 100) || (!($."bar".**[*] == 12345678901234567890)))	260
+jsonb_path_ops	@?	jsonpath	strict $	260
+jsonb_path_ops	@?	jsonpath	strict $.size()	260
+jsonb_path_ops	@?	jsonpath	$[0]."1".*	260
+jsonb_path_ops	@?	jsonpath	$."bar" ?(exists($))	260
+jsonb_path_ops	@?	jsonpath	strict $	260
+jsonb_path_ops	@?	jsonpath	$."b" ?(@ == "1").**	0
+jsonb_path_ops	@?	jsonpath	$[*].size().*	260
+jsonb_path_ops	@?	jsonpath	strict $[0].**{1}[0] ?(((exists($.**.size())) || (@."T"[0].**{1} == 12345678901234567890)) || ("a" < $."bar".*))	260
+jsonb_path_ops	@?	jsonpath	$[0]."" ?(!(exists($)))	260
+jsonb_path_ops	@?	jsonpath	$.** ?(@."bar"[*].** == true)	260
+jsonb_path_ops	@?	jsonpath	$."bar"."1".* ?(@ != "")	260
+jsonb_path_ops	@?	jsonpath	strict $."foo".**	260
+jsonb_path_ops	@?	jsonpath	strict $."T"[*]	260
+jsonb_path_ops	@?	jsonpath	strict $."x y" ?(($ == 1) && ($[*].**.size() == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a")).* ?(true == $)."b"	6
+jsonb_path_ops	@?	jsonpath	$[*].*.**	260
+jsonb_path_ops	@?	jsonpath	strict $.size()."c"[*] ?((!(@ < 100)) || ($."1".* == "bar"))	260
+jsonb_path_ops	@?	jsonpath	strict $[*]	260
+jsonb_path_ops	@?	jsonpath	$.*."a" ?(($."bar" != "") || ((exists(@[*].**)) || (null == $."foo")))	260
+jsonb_path_ops	@?	jsonpath	$.size()	260
+jsonb_path_ops	@?	jsonpath	$.*."T"	260
+jsonb_path_ops	@?	jsonpath	$.** ?($ != "x y")	260
+jsonb_path_ops	@?	jsonpath	$.**{1}	260
+jsonb_path_ops	@?	jsonpath	$[*][*]	260
+jsonb_path_ops	@?	jsonpath	strict $	260
+jsonb_path_ops	@?	jsonpath	$.*[*].size() ?((@ < "") && (!(($[0].** != 0) || ("año" != $))))	260
+jsonb_path_ops	@?	jsonpath	strict $[*][*]	260
+jsonb_path_ops	@?	jsonpath	$[0]	260
+jsonb_path_ops	@?	jsonpath	$.size().**."bar"	260
+jsonb_path_ops	@?	jsonpath	$.** ?($ == "x y")."a"	260
+jsonb_path_ops	@?	jsonpath	$."bar" ?(((exists(@."b".size())) || (@.*[0] != "")) && (((exists($)) || (exists($[*][*]."c"))) && ("T" == $)))	0
+jsonb_path_ops	@?	jsonpath	$."b"."bar".size()	260
+jsonb_path_ops	@?	jsonpath	$.*.**	260
+jsonb_path_ops	@?	jsonpath	strict $.**{1}	260
+jsonb_path_ops	@?	jsonpath	$.** ?(@ < 1).**.** ?("1" < $.**{1}."c" ?(@ < "")[0] ?(@.**.** < 1))	260
+jsonb_path_ops	@?	jsonpath	$[*].**	260
+jsonb_path_ops	@?	jsonpath	strict $.**{1}.size() ?(exists(@.* ?($."a".**{1}.** == 1)))	260
+jsonb_path_ops	@?	jsonpath	$.*.* ?((exists($[*][*])) || (exists($)))	260
+jsonb_path_ops	@?	jsonpath	$.* ?(exists($))."b" ?($.size().* ?((($ == true) || (exists($.*.**))) && (!(exists(@[0].size()."x y")))) != "bar")	260
+jsonb_path_ops	@?	jsonpath	strict $[*] ?($.* < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b")	260
+jsonb_path_ops	@?	jsonpath	$.size()	260
+jsonb_path_ops	@?	jsonpath	strict $.**.*	260
+jsonb_path_ops	@?	jsonpath	$	260
+jsonb_path_ops	@?	jsonpath	$.**	260
+jsonb_path_ops	@?	jsonpath	$	260
+jsonb_path_ops	@?	jsonpath	$[0] ?((@[*] == 100000.0) && (exists(@)))	4
+jsonb_path_ops	@?	jsonpath	$.**	260
+jsonb_path_ops	@?	jsonpath	strict $[*].**{1}.*	260
+jsonb_path_ops	@?	jsonpath	$."c".**."a"	260
+jsonb_path_ops	@?	jsonpath	$."bar"[*].**	260
+jsonb_path_ops	@?	jsonpath	$.*.size()	260
+jsonb_path_ops	@?	jsonpath	strict $[0] ?($[*] == null).** ?($[*].* < "foo")."T"	7
+jsonb_path_ops	@?	jsonpath	$[0]."c".**	260
+jsonb_path_ops	@?	jsonpath	$.**{1}.size()	260
+jsonb_path_ops	@?	jsonpath	strict $.size()[0]	260
+jsonb_path_ops	@?	jsonpath	$	260
+jsonb_path_ops	@?	jsonpath	$.**{1}	260
+jsonb_path_ops	@?	jsonpath	$.**{1} ?(exists($."bar".size() ?(@.*[*].* != "c")))[*][0]	260
+jsonb_path_ops	@?	jsonpath	strict $.*	260
+jsonb_path_ops	@?	jsonpath	$."b".**.* ?((!("" == $)) && (1.5 != @))	260
+jsonb_path_ops	@?	jsonpath	strict $	260
+jsonb_path_ops	@?	jsonpath	$."foo" ?("c" == @.** ?(!((exists($."x y".size())) && ($.**{1}.**{1} == "x y"))).**{1})."x y" ?(12345678901234567890 == $."año".*.size())."foo"	260
+jsonb_path_ops	@?	jsonpath	$[*]	260
+jsonb_path_ops	@?	jsonpath	$.**	260
+jsonb_path_ops	@?	jsonpath	$.**.*	260
+jsonb_path_ops	@?	jsonpath	$	260
+jsonb_path_ops	@?	jsonpath	strict $.**	260
+jsonb_path_ops	@?	jsonpath	$."x y"	260
+jsonb_path_ops	@?	jsonpath	$."año"."bar"	260
+jsonb_path_ops	@?	jsonpath	strict $.**{1} ?(!(@ == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a")).size()	260
+jsonb_path_ops	@?	jsonpath	$[*] ?(($[*].* != "x y") || (($."T" == null) || ((exists($)) && ($[*] == null))))."T" ?(!($."a" == 1))[0]	260
+jsonb_path_ops	@?	jsonpath	$."".**{1}	260
+jsonb_path_ops	@?	jsonpath	$	260
+jsonb_path_ops	@?	jsonpath	$."" ?((@.**.size() == null) && (@.**{1} != "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"))	260
+jsonb_path_ops	@?	jsonpath	strict $."" ?(!(exists(@)))."año"	260
+jsonb_path_ops	@?	jsonpath	$.**{1} ?($[*]."año" ?(($ == "") && (exists(@."foo".*.*)))."1" ?($[0].**{1}[0] != 2) == "x y")	260
+jsonb_path_ops	@?	jsonpath	$.*.size().**	260
+jsonb_path_ops	@?	jsonpath	$."c".*[*]	260
+jsonb_path_ops	@?	jsonpath	$	260
+jsonb_path_ops	@?	jsonpath	strict $.*.**{1}	260
+jsonb_path_ops	@?	jsonpath	strict $."" ?((!((exists(@.size().**{1})) && (@.**{1}[0][0] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"))) && (($ < "año") && (exists($.**{1}.size()))))[*] ?($."c"."b".* == 100)	260
+jsonb_path_ops	@?	jsonpath	$.size() ?($."T" == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b")	260
+jsonb_path_ops	@?	jsonpath	$.**	260
+jsonb_path_ops	@?	jsonpath	strict $[0].**{1}.** ?((!($.* == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b")) && (((exists($.size())) && ($ == 3)) && (exists($))))	260
+jsonb_path_ops	@?	jsonpath	$[*]	260
+jsonb_path_ops	@?	jsonpath	$.size().**[*]	260
+jsonb_path_ops	@?	jsonpath	$.**.*	260
+jsonb_path_ops	@?	jsonpath	$.**.**{1}	260
+jsonb_path_ops	@?	jsonpath	$.size()	260
+jsonb_path_ops	@?	jsonpath	$."c".**	260
+jsonb_path_ops	@?	jsonpath	$."a"	260
+jsonb_path_ops	@?	jsonpath	$.**{1}	260
+jsonb_path_ops	@?	jsonpath	$	260
+jsonb_path_ops	@?	jsonpath	$	260
+jsonb_path_ops	@?	jsonpath	$	260
+jsonb_path_ops	@?	jsonpath	$."b" ?(exists($))	260
+jsonb_path_ops	@?	jsonpath	strict $	260
+jsonb_path_ops	@?	jsonpath	$."1"	260
+jsonb_path_ops	@?	jsonpath	strict $	260
+jsonb_path_ops	@?	jsonpath	$	260
+jsonb_path_ops	@?	jsonpath	$."c"."año".** ?($ < 1)	260
+jsonb_path_ops	@?	jsonpath	$.**{1}	260
+jsonb_path_ops	@?	jsonpath	strict $	260
+jsonb_path_ops	@?	jsonpath	$.size().** ?(null != @.** ?($ == false))	260
+jsonb_path_ops	@?	jsonpath	strict $."x y" ?($.**.size() == false).*.**{1}	260
+jsonb_path_ops	@?	jsonpath	$[*][0][*]	260
+jsonb_path_ops	@?	jsonpath	$."a"	260
+jsonb_path_ops	@?	jsonpath	strict $.*.*	260
+jsonb_path_ops	@?	jsonpath	$.**{1}."x y"	260
+jsonb_path_ops	@?	jsonpath	$."a".size() ?(exists($))	260
+jsonb_path_ops	@?	jsonpath	$	260
+jsonb_path_ops	@?	jsonpath	$	260
+jsonb_path_ops	@?	jsonpath	$.**{1}	260
+jsonb_path_ops	@?	jsonpath	$[*] ?(!((!(exists(@."T"))) || ((exists($)) || (exists(@."foo"."x y"."año")))))[*]	260
+jsonb_path_ops	@?	jsonpath	$.size()	260
+jsonb_path_ops	@?	jsonpath	$.**[*] ?($."".**{1} == null).*	260
+jsonb_path_ops	@?	jsonpath	$."c"	260
+jsonb_path_ops	@?	jsonpath	strict $."a" ?(($[*]."b".size() == 100) || ($.**{1}[*][0] == "a"))."foo".*	260
+jsonb_path_ops	@?	jsonpath	$[0].**{1}.*	260
+jsonb_path_ops	@?	jsonpath	$	260
+jsonb_path_ops	@?	jsonpath	$.**{1}.*	260
+jsonb_path_ops	@?	jsonpath	strict $."año".**{1} ?((exists(@."a")) || (@[0] == "foo"))	260
+jsonb_path_ops	@?	jsonpath	strict $.size()[*][0]	260
+jsonb_path_ops	@?	jsonpath	$."x y"."T"	260
+jsonb_path_ops	@?	jsonpath	$.** ?((!(@.*.*[0] != false)) || ($.**."" == 1))[*].* ?("b" == $.size() ?(@ == "año").**{1} ?($.size()[*].* == ""))	260
+jsonb_path_ops	@?	jsonpath	$.**	260
+jsonb_path_ops	@?	jsonpath	$[*] ?("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" == @)	10
+jsonb_path_ops	@?	jsonpath	strict $.**{1}."x y".**	260
+jsonb_path_ops	@?	jsonpath	$.""[*]	260
+jsonb_path_ops	@@	jsonpath	strict $."T"[0].* == true	260
+jsonb_path_ops	@@	jsonpath	$ == false	8
+jsonb_path_ops	@@	jsonpath	$ == "T"	0
+jsonb_path_ops	@@	jsonpath	strict "año" == $.size()	260
+jsonb_path_ops	@@	jsonpath	exists($[*])	260
+jsonb_path_ops	@@	jsonpath	exists($.*[*] ?((($ == 100) || ($ == "x y")) || ("T" == $."x y".**)))	260
+jsonb_path_ops	@@	jsonpath	strict ($.size().*.size() ?($ < "1") == "a") || ($ < "foo")	260
+jsonb_path_ops	@@	jsonpath	$[*] != 1.5	260
+jsonb_path_ops	@@	jsonpath	strict (((exists($.**{1}.**{1})) && (exists($))) || (exists($.*.**{1}))) && ((!((3 == $[*]) || ($ != "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"))) && (!($.**{1} < "1")))	260
+jsonb_path_ops	@@	jsonpath	true == $[*]."1" ?((!($."bar".**{1}.**{1} == "a")) && (exists($."bar")))."b"	0
+jsonb_path_ops	@@	jsonpath	$ != 1	260
+jsonb_path_ops	@@	jsonpath	$[*] ?(($."T".size() == "año") || (!(12345678901234567890 != $))).* ?(!(!(!(exists($)))))[*] == 12345678901234567890	260
+jsonb_path_ops	@@	jsonpath	(($.size() == 1.5) && (1 == $[0][*][0])) && ($ != 100000.0)	6
+jsonb_path_ops	@@	jsonpath	strict $ != "T"	260
+jsonb_path_ops	@@	jsonpath	strict 1.5 < $[0] ?($ != "año").**{1}.size()	260
+jsonb_path_ops	@@	jsonpath	!(!($ == 100000.0))	4
+jsonb_path_ops	@@	jsonpath	$ == 0	1
+jsonb_path_ops	@@	jsonpath	$."foo"[*]."T" != false	260
+jsonb_path_ops	@@	jsonpath	exists($[*].*.size() ?($ == 3))	260
+jsonb_path_ops	@@	jsonpath	$.**{1} ?(("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b" < $) || ("bar" == $.*.*[*])) != "bar"	260
+jsonb_path_ops	@@	jsonpath	$ < 1	260
+jsonb_path_ops	@@	jsonpath	$ == 1	6
+jsonb_path_ops	@@	jsonpath	strict ($.* ?((($.size() == "b") && (exists($."año"."bar".*))) && ((exists($."b")) && (exists($[0])))).""."foo" == 1.5) && (($ == 2) || (!((exists($."")) || ($.**."bar".size() == 1))))	260
+jsonb_path_ops	@@	jsonpath	strict $.size()."b"[*] == 12345678901234567890	260
+jsonb_path_ops	@@	jsonpath	strict (exists($)) && ($."año" != 1)	260
+jsonb_path_ops	@@	jsonpath	strict $."x y"[0] < "T"	260
+jsonb_path_ops	@@	jsonpath	(exists($.* ?($."x y".**[*] == 3).** ?($."" == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"))) && ($ == "b")	6
+jsonb_path_ops	@@	jsonpath	(exists($."b" ?($.**{1}.*."bar" < "").size())) || (exists($[0] ?(!($.**."x y".** == "a")).**{1}."x y" ?(exists($."bar".size()))))	260
+jsonb_path_ops	@@	jsonpath	(true == $[*]) || (100000.0 == $.**{1}."b" ?(((100 == $) || (exists($.size().**{1}))) || (!(exists($."año".size().**)))))	260
+jsonb_path_ops	@@	jsonpath	$.**{1}.* == true	260
+jsonb_path_ops	@@	jsonpath	!($[0].**{1} == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a")	260
+jsonb_path_ops	@@	jsonpath	strict ($.** == "a") || ($."bar".**{1}[*] == "a")	260
+jsonb_path_ops	@@	jsonpath	strict (($.**{1} != "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") && ($[0][0] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b")) && ((($."c" == 100000.0) && ($.** == null)) || ($.*[*] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"))	9
+jsonb_path_ops	@@	jsonpath	strict $[*] ?($.*[*] == true) == 1.5	3
+jsonb_path_ops	@@	jsonpath	$.size()[*] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	260
+jsonb_path_ops	@@	jsonpath	$.size()."a" ?(($."c" == "año") && ($.** != "bar")) == "foo"	260
+jsonb_path_ops	@@	jsonpath	strict $[0] != "x y"	260
+jsonb_path_ops	@@	jsonpath	!($.**{1} ?(($[0] == true) && (($[0] == true) && ($.**{1}[*].** == ""))).**{1}[0] ?(exists($.**[*][0])) == null)	260
+jsonb_path_ops	@@	jsonpath	strict "x y" == $.** ?($ == "1")."año".size()	260
+jsonb_path_ops	@@	jsonpath	$[*] ?($."año" ?(($ == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") || ($.* < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b")) == false)[*].** ?($ < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") == 3	4
+jsonb_path_ops	@@	jsonpath	(($.size().**{1}."bar" == 12345678901234567890) && ($.**{1}[0] == 2)) || ($."a" ?(($.**{1}.**{1}.** != null) || (($."1"[0]."año" == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b") || ($[*][*] != false))).size() == false)	260
+jsonb_path_ops	@@	jsonpath	($.** ?($."x y"."bar" < false)[*] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") && (!((($."x y" == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") && (exists($))) || ($."x y" == 12345678901234567890)))	260
+jsonb_path_ops	@@	jsonpath	$[0].size() < 3	260
+jsonb_path_ops	@@	jsonpath	strict ($."" ?($.size()[0][*] != "año") == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") && ((exists($)) || (exists($)))	3
+jsonb_path_ops	@@	jsonpath	strict exists($.*."foo" ?(($.**{1} == 0) || ($ != "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"))[*] ?(($ == 1) && ($.*[*] != "bar")))	260
+jsonb_path_ops	@@	jsonpath	exists($.**{1}[*])	260
+jsonb_path_ops	@@	jsonpath	$.**[*].**{1} ?(!(($.**{1}[*] == "T") || ($ == 2))) == true	260
+jsonb_path_ops	@@	jsonpath	("año" != $.**{1} ?((!($[*].* == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b")) || (($ == 1) && ($[0].*."bar" == true))).**) || ($ < "foo")	260
+jsonb_path_ops	@@	jsonpath	((("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b" == $) || ($[*].**{1} < "año")) && ($.** == "foo")) && (!($."" < "b"))	260
+jsonb_path_ops	@@	jsonpath	strict !($[0].** == null)	260
+jsonb_path_ops	@@	jsonpath	"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" == $."año" ?($.*.**{1} ?(!($.**[*] != "")) == null).*	260
+jsonb_path_ops	@@	jsonpath	($.**{1} == 1) && (1 == $)	6
+jsonb_path_ops	@@	jsonpath	strict "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b" == $.size().size().* ?(((!($.**{1} == "")) || ($."b" == 2)) && ((0 != $.**.*) && ($ == 12345678901234567890)))	260
+jsonb_path_ops	@@	jsonpath	$[*].**{1}[*] == 0	260
+jsonb_path_ops	@@	jsonpath	exists($)	260
+jsonb_path_ops	@@	jsonpath	!(!($.size().size().** == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"))	260
+jsonb_path_ops	@@	jsonpath	2 == $[*]."a"	3
+jsonb_path_ops	@@	jsonpath	($.size().* ?($."".size()[*] == "año") == true) || (!(($."a"."".** == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") || ($.**{1}.** != null)))	260
+jsonb_path_ops	@@	jsonpath	$."x y"[*] == 1	0
+jsonb_path_ops	@@	jsonpath	strict !($."bar" ?(((exists($.**{1}.**{1})) || ($[0][0].**{1} == "1")) || ((exists($."1")) || (exists($)))) == true)	260
+jsonb_path_ops	@@	jsonpath	$ < true	260
+jsonb_path_ops	@@	jsonpath	!($.* != null)	260
+jsonb_path_ops	@@	jsonpath	strict !($."c" != 0)	260
+jsonb_path_ops	@@	jsonpath	!($.** ?(exists($.**{1})) != 1.5)	260
+jsonb_path_ops	@@	jsonpath	$ == null	7
+jsonb_path_ops	@@	jsonpath	strict $.* ?("bar" == $."año" ?(!((exists($[*])) && ($ == "a")))) != "bar"	260
+jsonb_path_ops	@@	jsonpath	strict $[*].** ?($.**.*.* == "c") == "x y"	260
+jsonb_path_ops	@@	jsonpath	$.* ?((!((exists($."bar".**[0])) || (exists($.*."c"[0])))) && ($."a" != true))."bar"."a" == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	260
+jsonb_path_ops	@@	jsonpath	exists($)	260
+jsonb_path_ops	@@	jsonpath	$."c"."c" == "a"	0
+jsonb_path_ops	@@	jsonpath	strict $.*."bar".size() ?($."a" == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b") == 1.5	260
+jsonb_path_ops	@@	jsonpath	$ < "b"	260
+jsonb_path_ops	@@	jsonpath	($.size() < 100) || ($ == "")	260
+jsonb_path_ops	@@	jsonpath	strict !(!($.**{1}.* == 1))	260
+jsonb_path_ops	@@	jsonpath	!(($ < 12345678901234567890) || (!((exists($.**[*])) || ($.*."b" == 100000.0))))	260
+jsonb_path_ops	@@	jsonpath	$.** != "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	260
+jsonb_path_ops	@@	jsonpath	!((2 == $."c".size()) || (exists($."año")))	260
+jsonb_path_ops	@@	jsonpath	strict $.**{1}.size() < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	260
+jsonb_path_ops	@@	jsonpath	$.**{1}.** == "x y"	260
+jsonb_path_ops	@@	jsonpath	exists($[0])	260
+jsonb_path_ops	@@	jsonpath	strict $.** == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	260
+jsonb_path_ops	@@	jsonpath	($ < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") && (!($[*].size()."x y" == null))	260
+jsonb_path_ops	@@	jsonpath	$[*] ?($[0] ?(exists($.size().size().size()))[*] < 0)."bar" ?(($ != 1) && ($.* == 2))[0] == ""	0
+jsonb_path_ops	@@	jsonpath	exists($[*][0].*)	260
+jsonb_path_ops	@@	jsonpath	strict $.** ?(!(($ == "") && ($.** == true))).*."bar" < "foo"	260
+jsonb_path_ops	@@	jsonpath	(((!(exists($[*].**{1}."c"))) && (($."1".*[*] != 1) && (exists($)))) || ($[0] == "T")) && ((($.size().**{1} == 100) || ($.**.size() < false)) && ((exists($.**{1}."c".**{1})) || ($.size()."c" == "x y")))	260
+jsonb_path_ops	@@	jsonpath	(!((($.**{1}."b".size() != "foo") || ("año" != $."bar".**)) || (($ < null) || (exists($[0].**{1}[*]))))) && (!($."c".**{1} == true))	260
+jsonb_path_ops	@@	jsonpath	strict "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" < $."b"[0] ?(exists($.*.size().size() ?(true == $[*].size())))[*] ?($."a".**{1} != 1.5)	260
+jsonb_path_ops	@@	jsonpath	strict $.**{1}.**.** == 100	260
+jsonb_path_ops	@@	jsonpath	!($."año"[*] == null)	260
+jsonb_path_ops	@@	jsonpath	((($.*.** == 1) || (!($."foo" != 2))) || (((exists($."x y"."bar".**{1})) || ($[*].**[0] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a")) && ($ < 1.5))) || (!($ == "año"))	260
+jsonb_path_ops	@@	jsonpath	(!(exists($.**{1}."foo"))) || (($.size().** == 1.5) || ($[0].**{1} == "b"))	260
+jsonb_path_ops	@@	jsonpath	strict $ == 1	6
+jsonb_path_ops	@@	jsonpath	"T" == $.size() ?($.*."foo" == "bar")	260
+jsonb_path_ops	@@	jsonpath	(exists($[*][*])) && ($.**[*] == "1")	260
+jsonb_path_ops	@@	jsonpath	$.size()[*].* < 0	260
+jsonb_path_ops	@@	jsonpath	(null != $.**."x y"."año") && ($.** == "a")	260
+jsonb_path_ops	@@	jsonpath	strict $.**{1} ?(($.*.* < 3) || ($ == ""))."b" == 0	260
+jsonb_path_ops	@@	jsonpath	$ < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	260
+jsonb_path_ops	@@	jsonpath	strict $.** ?("x y" == $."año"[0]).** == 12345678901234567890	260
+jsonb_path_ops	@@	jsonpath	2 == $."año"	1
+jsonb_path_ops	@@	jsonpath	strict $ == 0	1
+jsonb_path_ops	@@	jsonpath	strict (!(($[0][0].** == 1.5) && ("foo" == $))) || ($.**{1} ?((exists($[*].size())) || (($.*[*].size() == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b") || (exists($[*].**{1}.**)))).**{1}."año" != 2)	260
+jsonb_path_ops	@@	jsonpath	($.**.* == 1) && (exists($.**{1}."c".""))	260
+jsonb_path_ops	@@	jsonpath	(!($[0]."b"[0] == "")) || ($.**{1}[0]."b" == null)	260
+jsonb_path_ops	@@	jsonpath	$.** ?($.* == false) != "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	260
+jsonb_path_ops	@@	jsonpath	("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" == $."año") && (exists($."x y"))	1
+jsonb_path_ops	@@	jsonpath	strict $[*] == "bar"	3
+jsonb_path_ops	@@	jsonpath	$.*[*] ?($.**{1}.**{1}.** ?(($."c".* == 1) && (($."b" == "a") && ($ == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"))) == false) == "T"	260
+jsonb_path_ops	@@	jsonpath	$[0] ?(($.size() == true) || (100000.0 < $."x y"[*].*))[*]."c" == 0	1
+jsonb_path_ops	@@	jsonpath	exists($.size())	260
+jsonb_path_ops	@@	jsonpath	"c" == $	2
+jsonb_path_ops	@@	jsonpath	"año" == $	4
+jsonb_path_ops	@@	jsonpath	strict $.**.*."foo" < "c"	260
+jsonb_path_ops	@@	jsonpath	!(($."x y" != 100) && (!($.size() == 1.5)))	260
+jsonb_path_ops	@@	jsonpath	$[0].** == 1	260
+jsonb_path_ops	@@	jsonpath	$.size() ?($ < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b").** ?(exists($.* ?(exists($.*.size()[0])))) < ""	260
+jsonb_path_ops	@@	jsonpath	strict exists($)	260
+jsonb_path_ops	@@	jsonpath	$.*[*] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	260
+jsonb_path_ops	@@	jsonpath	$.size() < 0	260
+jsonb_path_ops	@@	jsonpath	$[*] == true	7
+jsonb_path_ops	@@	jsonpath	strict ($."c" == true) && ("año" != $."c")	1
+jsonb_path_ops	@@	jsonpath	("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" == $[0] ?($[*]."a".**{1} < "año")."bar"[0]) && ((($ < "x y") && (!(exists($."T".**.size())))) || ($.**{1}.size().* != 100000.0))	1
+jsonb_path_ops	@@	jsonpath	strict $[*] == "b"	6
+jsonb_path_ops	@@	jsonpath	strict exists($.**[*] ?(exists($.**{1}."1")))	260
+jsonb_path_ops	@@	jsonpath	exists($[0] ?((((exists($)) && ($."c".size()."b" == true)) && ("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" == $."c".**)) || ($ != "foo")))	260
+jsonb_path_ops	@@	jsonpath	(!(exists($.size().**{1}.*))) && (((!($.**."b".** == "T")) || ($.**{1}.size() == "1")) || ($.* != 3))	260
+jsonb_path_ops	@@	jsonpath	$[*][*] ?(($ == "b") && ($ == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"))[0] == null	0
+jsonb_path_ops	@@	jsonpath	strict $."bar" ?($.size() ?($.**{1}.**{1} == true).size() == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") < "bar"	260
+jsonb_path_ops	@@	jsonpath	$.* < "T"	260
+jsonb_path_ops	@@	jsonpath	strict ($.**.**.* == "b") && ($ == 100000.0)	4
+jsonb_path_ops	@@	jsonpath	(exists($."bar"."a" ?((($.*.* == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") || ($."bar".*[*] != 3)) && ($.**.size() == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b")))) && ("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b" == $)	9
+jsonb_path_ops	@@	jsonpath	strict $."T"."b" == 1.5	0
+jsonb_path_ops	@@	jsonpath	$ == null	7
+jsonb_path_ops	@@	jsonpath	$.**{1}."bar".* == null	260
+jsonb_path_ops	@@	jsonpath	($ == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b") && (!($.** != false))	9
+jsonb_path_ops	@@	jsonpath	!(((($."1" < 1) || (exists($))) && (exists($[*].**{1}))) || (exists($."b")))	260
+jsonb_path_ops	@@	jsonpath	$[*].size() == true	260
+jsonb_path_ops	@@	jsonpath	$."1" == false	0
+jsonb_path_ops	@@	jsonpath	$."" ?(true == $[*] ?(false == $.size())."T" ?(!((exists($.**.**{1}.**)) || (exists($.*.**{1}.**))))).** == "b"	0
+jsonb_path_ops	@@	jsonpath	(("año" == $.**{1}) && (($.*.* == 0) && ($.**[*] == "foo"))) || ("bar" == $)	260
+jsonb_path_ops	@@	jsonpath	((exists($."año"."bar".**{1})) || ("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b" == $)) || (!($.**{1}.**."año" == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"))	260
+jsonb_path_ops	@@	jsonpath	strict $[*] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	9
+jsonb_path_ops	@@	jsonpath	strict ($."a"[*] == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b") && (((!(exists($))) && ((exists($[0][0])) || (exists($."T"."b")))) || ("año" == $.size()[0]."año"))	2
+jsonb_path_ops	@@	jsonpath	strict ($.**{1} ?(exists($."bar".size())) < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b") && ($ == 1)	6
+jsonb_path_ops	@@	jsonpath	strict (exists($."T"."b".**)) && (!($.*.** == 2))	260
+jsonb_path_ops	@@	jsonpath	exists($."a"[0][0])	260
+jsonb_path_ops	@@	jsonpath	strict (($.**{1}[*]."T" != 3) || ($."año"."" == "1")) && (exists($[*]."foo"."T" ?($.size().**{1}.**{1} == "bar")))	260
+jsonb_path_ops	@@	jsonpath	$."x y".** == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	260
+jsonb_path_ops	@@	jsonpath	((($.**[*] != "1") || (($[*][*] < 100000.0) || ("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" == $.**))) || (($ == 1) && ($.**{1}.**{1} != "bar"))) || ($."T".*.* ?($.*."a" == 1) == 1)	260
+jsonb_path_ops	@@	jsonpath	!($."bar".size() ?($[*].**{1}[*] != 1) == 1.5)	260
+jsonb_path_ops	@@	jsonpath	!((((exists($)) || (exists($.size()."bar".size()))) && ($.**.size().**{1} == "b")) || (true == $."x y"))	260
+jsonb_path_ops	@@	jsonpath	exists($.**.**{1}.**{1} ?($."b"."x y" == false))	260
+jsonb_path_ops	@@	jsonpath	strict ($.size() != null) || ($.""[*] ?(($.**.size().** != 100) && ($."año".**{1} == true))[0] ?($.size()[*] != 100000.0) == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b")	260
+jsonb_path_ops	@@	jsonpath	$.*[*] ?($.*."bar" ?(($[*]."b"."" != "bar") && ($."año".**."a" < "b")).size() == null) < 100	260
+jsonb_path_ops	@@	jsonpath	strict exists($)	260
+jsonb_path_ops	@@	jsonpath	(exists($[*])) && (($."1" == "") || (($."b".**{1}.* == 12345678901234567890) || (exists($))))	260
+jsonb_path_ops	@@	jsonpath	strict exists($.*.""[0] ?(exists($."x y".**.**{1})))	260
+jsonb_path_ops	@@	jsonpath	strict ((exists($.**{1}."c"."1")) || (($.**{1}."c" == false) && ($ == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"))) && ($.**{1}.size() == null)	260
+jsonb_path_ops	@@	jsonpath	$."1" != "foo"	260
+jsonb_path_ops	@@	jsonpath	$[*][*] != null	260
+jsonb_path_ops	@@	jsonpath	$[0]."a" == 1	2
+jsonb_path_ops	@@	jsonpath	$."foo".**{1}[0] != false	260
+jsonb_path_ops	@@	jsonpath	$.**.size() ?($[*] ?(((exists($."T".**)) && ($."c".size() < 1.5)) && ("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b" == $)) == "1")."" < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	260
+jsonb_path_ops	@@	jsonpath	($."año" ?($.**."año"[0] == "")."" == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") && (($.**.size() == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") || (true == $.**."año"[0]))	0
+jsonb_path_ops	@@	jsonpath	strict (((exists($.**{1}.size().**)) && (exists($.**{1}))) && ($.**.size()."año" == 1.5)) && ((100000.0 != $."a".**) && (!($ == 3)))	260
+jsonb_path_ops	@@	jsonpath	(((exists($)) && ($."c".**."1" != 1)) || ($.*.**{1} < "bar")) || ($.**{1} ?($."T".**[0] == "c").**{1} != "b")	260
+jsonb_path_ops	@@	jsonpath	"x y" < $."".*.""	260
+jsonb_path_ops	@@	jsonpath	$."bar" < 1.5	260
+jsonb_path_ops	@@	jsonpath	$.**."T".size() != null	260
+jsonb_path_ops	@@	jsonpath	$.**{1}.size() ?($."x y" == 100) < "x y"	260
+jsonb_path_ops	@@	jsonpath	3 != $	260
+jsonb_path_ops	@@	jsonpath	$."bar" ?($ == true)[0].**{1} == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	7
+jsonb_path_ops	@@	jsonpath	$ == "c"	2
+jsonb_path_ops	@@	jsonpath	strict !(exists($.*))	260
+jsonb_path_ops	@@	jsonpath	"" == $[*][*]."c"	0
+jsonb_path_ops	@@	jsonpath	strict ((null < $) && (exists($.**.**{1}))) || (($ == "x y") || (!((exists($."b"."a"."foo")) && ($ == "bar"))))	260
+jsonb_path_ops	@@	jsonpath	strict $.**{1} ?(true == $) != "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"	260
+jsonb_path_ops	@@	jsonpath	$[*] ?(!(($ == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a") && ("foo" != $))).*.* == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	260
+jsonb_path_ops	@@	jsonpath	$[*][0] ?(($.size() < "b") && ($.** == "")) == false	8
+jsonb_path_ops	@@	jsonpath	$.size() < 12345678901234567890	260
+jsonb_path_ops	@@	jsonpath	(exists($.*."1".*)) && ($ == true)	7
+jsonb_path_ops	@@	jsonpath	($ == 1) || ($ != 1)	260
+jsonb_path_ops	@@	jsonpath	($ == "1") && (($ == false) || ("b" != $.**{1}))	2
+jsonb_path_ops	@@	jsonpath	!(exists($))	260
+jsonb_path_ops	@@	jsonpath	$.**[*]."x y" < 100000.0	260
+jsonb_path_ops	@@	jsonpath	($.size() ?($.** == "1").* ?(exists($.*)) != false) || ((("x y" < $."") && ($.size() == true)) && (!($.**{1}.""."año" == 1.5)))	260
+jsonb_path_ops	@@	jsonpath	strict exists($)	260
+jsonb_path_ops	@@	jsonpath	exists($.* ?(!(exists($))))	260
+jsonb_path_ops	@@	jsonpath	$."1".** == "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"	260
+jsonb_path_ops	@@	jsonpath	strict $.**{1} != false	260
+jsonb_path_ops	@@	jsonpath	$.**{1}.** == ""	260
+jsonb_path_ops	@@	jsonpath	strict ($[*].**[*] == 1) || ("long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" == $."bar")	260
+jsonb_path_ops	@@	jsonpath	strict "" != $	260
+jsonb_path_ops	@@	jsonpath	"c" == $[*] ?(false == $[*])[*].**{1}	8
+jsonb_path_ops	@@	jsonpath	((exists($.**.**{1}.**{1})) && (((exists($)) && ($ < "a")) || (!(exists($."a"[0]))))) || ($ == "a")	260
+jsonb_path_ops	@@	jsonpath	strict "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a" < $.**.size()."x y"	260
+jsonb_path_ops	@@	jsonpath	($.**."T" < "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b") || ($."1".*.**{1} == "x y")	260
+jsonb_path_ops	@@	jsonpath	((exists($."año")) && ($.**{1}.**[*] == 1.5)) && ($[0]."x y".**{1} == 100)	260
+jsonb_path_ops	@@	jsonpath	$[0] == 100	3
+gin	@@	tsquery	'w35'	13
+gin	@@	tsquery	'treehouse':A <2> ( 'tree' | 'w30' )	14
+gin	@@	tsquery	'dog':A	44
+gin	@@	tsquery	'w41'	4
+gin	@@	tsquery	'w5':*	113
+gin	@@	tsquery	'w34':A | 'w45':*	40
+gin	@@	tsquery	!'w36':*AB	177
+gin	@@	tsquery	( 'cat' & 'cat':*AB ) <-> 'w40':A & 'w1' | !'w12'	174
+gin	@@	tsquery	'w25' | 'sky' <2> 'w24':A <2> ( 'bird' | 'w39' ) <2> 'w39':*	6
+gin	@@	tsquery	'w42':A | 'treehouse':*	50
+gin	@@	tsquery	'fish'	43
+gin	@@	tsquery	'doge'	51
+gin	@@	tsquery	!( 'w46' | 'fish':*AB | 'w7':A & 'w28' | 'w41' | 'treehouse':A )	164
+gin	@@	tsquery	!( 'z' <2> ( 'w23':* <2> 'w21':A ) ) | ( 'bird':* & 'bird' | 'bird':A ) & 'fish':* & 'cat':* <2> 'doge'	177
+gin	@@	tsquery	'w6'	11
+gin	@@	tsquery	'w45' & 'treehouse'	2
+gin	@@	tsquery	( 'z' & 'cat' ) <-> 'w8':A | 'w39':A	4
+gin	@@	tsquery	'w5'	9
+gin	@@	tsquery	'w39':A	3
+gin	@@	tsquery	'w16':* <2> 'bird':A	13
+gin	@@	tsquery	!'sky'	136
+gin	@@	tsquery	'doge':*AB <-> ( ( ( 'catalog' | 'w10' ) & 'ñandú' <2> 'w16' ) <2> 'treehouse':*AB )	1
+gin	@@	tsquery	'w35'	13
+gin	@@	tsquery	( 'doge':A <2> 'w42':A | 'w12' <2> 'w44' <-> ( 'fishy' <-> 'w7' ) ) <2> 'w9'	1
+gin	@@	tsquery	'bird':*AB	38
+gin	@@	tsquery	'sky'	41
+gin	@@	tsquery	'w1':*	98
+gin	@@	tsquery	'doge' <-> ( 'w32' & 'bird':*AB ) <2> ( 'w26':*AB | 'fish' ) <2> ( !'w16':* & !( 'w1':*AB | 'bird' ) )	0
+gin	@@	tsquery	'z':*AB <-> ( 'w4':A & 'w27' & !'w29':A ) & 'sky' & 'w11':A & !( 'z' & 'fishy' )	0
+gin	@@	tsquery	'bird':*	38
+gin	@@	tsquery	( 'catalog' <2> 'w25' <2> !'catalog':* | ( 'w16' & 'catalog' ) <-> 'w7':A ) <-> ( ( 'fish':*AB | 'catalog' ) <-> ( 'w9' <2> ( 'dog' | 'w18':*AB ) ) )	1
+gin	@@	tsquery	( 'z':A | 'bird':* <-> 'w14' <-> 'w9' ) <-> 'w25':A	3
+gin	@@	tsquery	( 'w5' <-> 'z':*AB | 'w5':* ) & 'w21'	3
+gin	@@	tsquery	'ñandú':A	37
+gin	@@	tsquery	'w22':*AB	34
+gin	@@	tsquery	'doge'	51
+gin	@@	tsquery	'w36':A <-> ( 'w22':A <-> 'w36':* <-> ( 'w5' & 'bird' ) & 'treehouse':A )	0
+gin	@@	tsquery	'w14':A	6
+gin	@@	tsquery	'w45':A	7
+gin	@@	tsquery	'fish':*AB	72
+gin	@@	tsquery	'cat' & !( !'w1':* & 'w22':A )	43
+gin	@@	tsquery	'ñandú':A	37
+gin	@@	tsquery	'w18'	4
+gin	@@	tsquery	( 'w14':*AB & 'w22' ) <-> ( ( !'w44':* | 'w22':A ) <2> ( 'w12' <-> 'tree' <-> ( 'w16':A <2> 'z':*AB ) ) )	0
+gin	@@	tsquery	( 'w33':*AB & 'fish':A & 'w27' | 'dog' ) <-> 'z':A	11
+gin	@@	tsquery	!( 'w42' & 'w5':A )	177
+gin	@@	tsquery	'fish':*AB	72
+gin	@@	tsquery	( 'ñandú':*AB & 'w9':* | !'w31' | !'dog' ) <-> ( 'w12':*AB & 'tree':A & !'bird' & 'tree' )	8
+gin	@@	tsquery	'sky'	41
+gin	@@	tsquery	( 'w22' & 'tree' <2> 'doge' ) <-> ( 'doge' | 'w17':A ) <-> 'w21':*AB	0
+gin	@@	tsquery	'dog'	44
+gin	@@	tsquery	'w17':A	5
+gin	@@	tsquery	!'w47':*	134
+gin	@@	tsquery	'fish':*	72
+gin	@@	tsquery	'sky':*AB <2> 'z':*AB <-> ( 'w16' & 'w40' ) <-> 'w10':A <-> ( 'w32' | 'w44' )	0
+gin	@@	tsquery	!'treehouse':*AB	177
+gin	@@	tsquery	'w14':A	6
+gin	@@	tsquery	'w17'	5
+gin	@@	tsquery	'sky'	41
+gin	@@	tsquery	'w1' & 'w0':*	2
+gin	@@	tsquery	'z'	47
+gin	@@	tsquery	'w24' & 'fishy':A	2
+gin	@@	tsquery	( 'w10':A | 'ñandú' <-> !'w27':* ) <2> 'tree'	5
+gin	@@	tsquery	'w45':*AB <2> ( 'w44' <2> 'w16':* <-> ( 'sky':A | 'fishy':*AB ) | 'doge':* | 'w41':* <-> 'w19':A )	18
+gin	@@	tsquery	( 'z' | 'w41' | 'sky' | !( 'cat':A | 'w26':A ) ) & 'w13':*AB	33
+gin	@@	tsquery	'w40' <2> ( 'fishy':* <2> 'doge' <2> 'w16' ) <2> 'w42'	0
+gin	@@	tsquery	'w1':A	9
+gin	@@	tsquery	!'sky':*AB	177
+gin	@@	tsquery	'doge':A & 'cat' | 'bird':A	46
+gin	@@	tsquery	'w0'	7
+gin	@@	tsquery	!( 'ñandú' <2> 'w26':*AB ) | 'catalog' <2> 'tree':A | 'w28' | 'sky':A <2> 'treehouse':A & 'ñandú' <-> 'w38'	177
+gin	@@	tsquery	( 'doge' <2> 'w42' & 'w7' ) <-> 'fishy' | !'w43':*AB	177
+gin	@@	tsquery	'dog'	44
+gin	@@	tsquery	'ñandú' & 'w5'	3
+gin	@@	tsquery	'catalog':*	43
+gin	@@	tsquery	( 'cat' | 'w7' & 'w21' ) <2> !( 'w11':*AB | 'w34':* ) & !'w27':*	30
+gin	@@	tsquery	'w47':*	43
+gin	@@	tsquery	!( ( 'w25':* & 'w28' <-> 'w42' ) <-> 'w43':*AB )	177
+gin	@@	tsquery	( 'w34' | 'w47' ) & 'cat':* <2> ( 'w19':A <-> 'fish' ) <2> !'w30'	1
+gin	@@	tsquery	'fish'	43
+gin	@@	tsquery	'w2'	9
+gin	@@	tsquery	'w5'	9
+gin	@@	tsquery	!'w11' <-> 'catalog':*AB	43
+gin	@@	tsquery	'doge':*AB & 'dog'	10
+gin	@@	tsquery	'w42':*	34
+gin	@@	tsquery	'treehouse' | 'w47':*	75
+gin	@@	tsquery	'doge':*AB | 'w26' <-> 'w28':A & 'ñandú':*	51
+gin	@@	tsquery	'w20'	5
+gin	@@	tsquery	'sky'	41
+gin	@@	tsquery	( 'z' <-> !'w41':* | 'w39':* | 'w14':*AB | 'w34' ) & 'w8'	8
+gin	@@	tsquery	( 'doge' | 'w7' ) <2> !( 'w40':* <-> 'w31' ) <-> ( 'w37':*AB <-> ( 'w1' <2> 'cat':A & 'w29' ) )	1
+gin	@@	tsquery	!'w28'	174
+gin	@@	tsquery	'w10' & 'w0' & !'catalog' & ( 'w32' | !'w8' )	0
+gin	@@	tsquery	( 'w33' & 'fish':*AB ) <2> ( ( 'treehouse' & 'treehouse':* ) <-> 'z':*AB & 'w44':*AB <-> 'w45':A )	0
+gin	@@	tsquery	'w18'	4
+gin	@@	tsquery	'w23' & !!'w11':* <-> 'sky'	2
+gin	@@	tsquery	'dog':* & ( 'w6':*AB | 'w30':A )	26
+gin	@@	tsquery	( 'fish':* | 'sky':* ) <-> ( 'w37':A <-> 'catalog' ) <-> !'w5':*AB & !( 'w19' <2> ( 'fishy':A <-> 'w38' ) )	2
+gin	@@	tsquery	!( 'w0':* & 'bird' ) & 'w3':*AB & 'ñandú':*	21
+gin	@@	tsquery	'w43':*AB <2> 'w0':*	6
+gin	@@	tsquery	( 'w16' | 'w13' <2> 'fishy' <-> !'w43':*AB ) <-> 'w13':*AB	5
+gin	@@	tsquery	'fish'	43
+gin	@@	tsquery	'catalog':*AB & ( 'w3':* | 'w9' <-> 'z' ) & 'w7':A	2
+gin	@@	tsquery	'catalog':A & !( 'w37' <-> 'cat' ) & 'w32':* <-> 'w11' <-> 'fish' <-> 'catalog':A	3
+gin	@@	tsquery	!( 'w40' <-> ( 'catalog':A | 'w47':A ) | !'w16' & 'sky' <-> 'sky':* )	177
+gin	@@	tsquery	!'sky'	136
+gin	@@	tsquery	'w17':A	5
+gin	@@	tsquery	!( 'w5':*AB <-> !( 'z':A <-> 'w28':A ) )	177
+gin	@@	tsquery	( 'w0':*AB & 'w26' | !'w41' ) & 'w38':A | 'w2':*AB	112
+gin	@@	tsquery	'w16' & !( 'w32':* | 'cat':*AB ) <-> 'w11'	1
+gin	@@	tsquery	'w34':A & 'w23' & 'sky' & 'tree'	0
+gin	@@	tsquery	( 'sky':* <2> ( 'treehouse':*AB <2> 'ñandú':* ) | 'w4':* ) & 'cat' <-> ( 'w38':* & 'w21' )	2
+gin	@@	tsquery	'w20' <-> 'dog' & 'w46':*AB & !( 'w21':* <-> 'w6' ) <-> ( 'tree':*AB <-> !'w27' )	0
+gin	@@	tsquery	( 'w11' <2> 'cat' | 'w6' | 'w19' ) <2> ( ( 'catalog':* <2> 'w2':A | 'dog' | 'w2' ) <2> ( 'w4' <2> 'fish' <-> 'w9':A ) )	0
+gin	@@	tsquery	'w0' <2> ( 'doge' | 'w12' | ( 'fish' & 'w1':A ) <-> 'dog':* )	3
+gin	@@	tsquery	'doge'	51
+gin	@@	tsquery	'doge':*AB	51
+gin	@@	tsquery	!( 'w42' <2> !'fish' ) <-> 'tree':*	68
+gin	@@	tsquery	'bird':A | !'w45' <-> ( 'w7' <2> 'w42' ) <-> 'w24':*AB	38
+gin	@@	tsquery	'w26' <2> ( ( 'w24' | 'w7' ) <-> !'w11':A & ( 'tree':A <2> 'w31':A | 'catalog':*AB | 'ñandú' ) )	1
+gin	@@	tsquery	'w35':A & ( 'treehouse' | 'sky' ) <2> ( 'w28':* <-> 'ñandú':*AB ) & !( 'w14':*AB & 'tree' )	0
+gin	@@	tsquery	'z':*	47
+gin	@@	tsquery	'bird'	38
+gin	@@	tsquery	'ñandú':A	37
+gin	@@	tsquery	'bird' <-> ( !'w33' & 'w22' <2> 'w30':* ) & 'ñandú'	1
+gin	@@	tsquery	!( 'w38':*AB <2> 'w1' ) <2> ( 'w31' & ( 'ñandú':*AB | 'w17':A ) ) <2> 'bird'	0
+gin	@@	tsquery	'dog':*	85
+gin	@@	tsquery	'dog'	44
+gin	@@	tsquery	!!( 'w9' | 'dog' | 'w8' )	49
+gin	@@	tsquery	'w16':A	5
+gin	@@	tsquery	( 'cat':A | 'doge':A ) <-> 'w47':*AB	27
+gin	@@	tsquery	!( ( 'w43' & 'bird':* ) <2> ( 'w21':* <2> 'w5' ) ) & !'sky' <2> 'w2'	9
+gin	@@	tsquery	'treehouse':* & !'treehouse' & 'treehouse' & ( !!'w42' | 'w20':*AB <-> 'z' <2> !'treehouse' )	0
+gin	@@	tsquery	'w34'	8
+gin	@@	tsquery	'tree' <-> 'ñandú':*AB	4
+gin	@@	tsquery	'w0' <2> 'w42' <-> ( ( 'w11':A | 'bird' ) <2> !'z':*AB ) | !!( 'doge' <2> 'w21' )	3
+gin	@@	tsquery	'w21'	3
+gin	@@	tsquery	'w4':A	6
+gin	@@	tsquery	'bird':*AB	38
+gin	@@	tsquery	'w36':*	37
+gin	@@	tsquery	'w4' <2> 'catalog'	2
+gin	@@	tsquery	'w47':A	10
+gin	@@	tsquery	'fish':*AB	72
+gin	@@	tsquery	!( ( 'w38' | 'w4':*AB ) & 'w0':A ) | 'w39':*AB	177
+gin	@@	tsquery	'tree':A	32
+gin	@@	tsquery	'w28'	3
+gin	@@	tsquery	'w4':*AB	114
+gin	@@	tsquery	!'fishy' <-> ( ( 'w29' & 'bird':*AB <-> 'w19' ) <-> ( 'w44' <-> 'w7' ) )	0
+gin	@@	tsquery	!'catalog' <2> 'w12':A <-> 'w21' & ( 'w43':* <2> 'w26':A & 'w29':A | 'w10' & 'w47':*AB & 'bird' <2> 'fish' )	0
+gin	@@	tsquery	'w42':A	7
+gist1	@@	tsquery	'w35'	26
+gist1	@@	tsquery	'treehouse':A <2> ( 'tree' | 'w30' )	29
+gist1	@@	tsquery	'dog':A	55
+gist1	@@	tsquery	'w41'	21
+gist1	@@	tsquery	'w5':*	177
+gist1	@@	tsquery	'w34':A | 'w45':*	177
+gist1	@@	tsquery	!'w36':*AB	177
+gist1	@@	tsquery	( 'cat' & 'cat':*AB ) <-> 'w40':A & 'w1' | !'w12'	177
+gist1	@@	tsquery	'w25' | 'sky' <2> 'w24':A <2> ( 'bird' | 'w39' ) <2> 'w39':*	23
+gist1	@@	tsquery	'w42':A | 'treehouse':*	177
+gist1	@@	tsquery	'fish'	54
+gist1	@@	tsquery	'doge'	60
+gist1	@@	tsquery	!( 'w46' | 'fish':*AB | 'w7':A & 'w28' | 'w41' | 'treehouse':A )	177
+gist1	@@	tsquery	!( 'z' <2> ( 'w23':* <2> 'w21':A ) ) | ( 'bird':* & 'bird' | 'bird':A ) & 'fish':* & 'cat':* <2> 'doge'	177
+gist1	@@	tsquery	'w6'	22
+gist1	@@	tsquery	'w45' & 'treehouse'	21
+gist1	@@	tsquery	( 'z' & 'cat' ) <-> 'w8':A | 'w39':A	20
+gist1	@@	tsquery	'w5'	24
+gist1	@@	tsquery	'w39':A	20
+gist1	@@	tsquery	'w16':* <2> 'bird':A	48
+gist1	@@	tsquery	!'sky'	177
+gist1	@@	tsquery	'doge':*AB <-> ( ( ( 'catalog' | 'w10' ) & 'ñandú' <2> 'w16' ) <2> 'treehouse':*AB )	20
+gist1	@@	tsquery	'w35'	26
+gist1	@@	tsquery	( 'doge':A <2> 'w42':A | 'w12' <2> 'w44' <-> ( 'fishy' <-> 'w7' ) ) <2> 'w9'	20
+gist1	@@	tsquery	'bird':*AB	177
+gist1	@@	tsquery	'sky'	54
+gist1	@@	tsquery	'w1':*	177
+gist1	@@	tsquery	'doge' <-> ( 'w32' & 'bird':*AB ) <2> ( 'w26':*AB | 'fish' ) <2> ( !'w16':* & !( 'w1':*AB | 'bird' ) )	21
+gist1	@@	tsquery	'z':*AB <-> ( 'w4':A & 'w27' & !'w29':A ) & 'sky' & 'w11':A & !( 'z' & 'fishy' )	20
+gist1	@@	tsquery	'bird':*	177
+gist1	@@	tsquery	( 'catalog' <2> 'w25' <2> !'catalog':* | ( 'w16' & 'catalog' ) <-> 'w7':A ) <-> ( ( 'fish':*AB | 'catalog' ) <-> ( 'w9' <2> ( 'dog' | 'w18':*AB ) ) )	20
+gist1	@@	tsquery	( 'z':A | 'bird':* <-> 'w14' <-> 'w9' ) <-> 'w25':A	21
+gist1	@@	tsquery	( 'w5' <-> 'z':*AB | 'w5':* ) & 'w21'	20
+gist1	@@	tsquery	'ñandú':A	53
+gist1	@@	tsquery	'w22':*AB	177
+gist1	@@	tsquery	'doge'	60
+gist1	@@	tsquery	'w36':A <-> ( 'w22':A <-> 'w36':* <-> ( 'w5' & 'bird' ) & 'treehouse':A )	20
+gist1	@@	tsquery	'w14':A	20
+gist1	@@	tsquery	'w45':A	23
+gist1	@@	tsquery	'fish':*AB	177
+gist1	@@	tsquery	'cat' & !( !'w1':* & 'w22':A )	54
+gist1	@@	tsquery	'ñandú':A	53
+gist1	@@	tsquery	'w18'	20
+gist1	@@	tsquery	( 'w14':*AB & 'w22' ) <-> ( ( !'w44':* | 'w22':A ) <2> ( 'w12' <-> 'tree' <-> ( 'w16':A <2> 'z':*AB ) ) )	20
+gist1	@@	tsquery	( 'w33':*AB & 'fish':A & 'w27' | 'dog' ) <-> 'z':A	27
+gist1	@@	tsquery	!( 'w42' & 'w5':A )	177
+gist1	@@	tsquery	'fish':*AB	177
+gist1	@@	tsquery	( 'ñandú':*AB & 'w9':* | !'w31' | !'dog' ) <-> ( 'w12':*AB & 'tree':A & !'bird' & 'tree' )	46
+gist1	@@	tsquery	'sky'	54
+gist1	@@	tsquery	( 'w22' & 'tree' <2> 'doge' ) <-> ( 'doge' | 'w17':A ) <-> 'w21':*AB	20
+gist1	@@	tsquery	'dog'	55
+gist1	@@	tsquery	'w17':A	20
+gist1	@@	tsquery	!'w47':*	177
+gist1	@@	tsquery	'fish':*	177
+gist1	@@	tsquery	'sky':*AB <2> 'z':*AB <-> ( 'w16' & 'w40' ) <-> 'w10':A <-> ( 'w32' | 'w44' )	20
+gist1	@@	tsquery	!'treehouse':*AB	177
+gist1	@@	tsquery	'w14':A	20
+gist1	@@	tsquery	'w17'	20
+gist1	@@	tsquery	'sky'	54
+gist1	@@	tsquery	'w1' & 'w0':*	23
+gist1	@@	tsquery	'z'	57
+gist1	@@	tsquery	'w24' & 'fishy':A	20
+gist1	@@	tsquery	( 'w10':A | 'ñandú' <-> !'w27':* ) <2> 'tree'	22
+gist1	@@	tsquery	'w45':*AB <2> ( 'w44' <2> 'w16':* <-> ( 'sky':A | 'fishy':*AB ) | 'doge':* | 'w41':* <-> 'w19':A )	177
+gist1	@@	tsquery	( 'z' | 'w41' | 'sky' | !( 'cat':A | 'w26':A ) ) & 'w13':*AB	177
+gist1	@@	tsquery	'w40' <2> ( 'fishy':* <2> 'doge' <2> 'w16' ) <2> 'w42'	20
+gist1	@@	tsquery	'w1':A	23
+gist1	@@	tsquery	!'sky':*AB	177
+gist1	@@	tsquery	'doge':A & 'cat' | 'bird':A	54
+gist1	@@	tsquery	'w0'	21
+gist1	@@	tsquery	!( 'ñandú' <2> 'w26':*AB ) | 'catalog' <2> 'tree':A | 'w28' | 'sky':A <2> 'treehouse':A & 'ñandú' <-> 'w38'	177
+gist1	@@	tsquery	( 'doge' <2> 'w42' & 'w7' ) <-> 'fishy' | !'w43':*AB	177
+gist1	@@	tsquery	'dog'	55
+gist1	@@	tsquery	'ñandú' & 'w5'	20
+gist1	@@	tsquery	'catalog':*	177
+gist1	@@	tsquery	( 'cat' | 'w7' & 'w21' ) <2> !( 'w11':*AB | 'w34':* ) & !'w27':*	54
+gist1	@@	tsquery	'w47':*	177
+gist1	@@	tsquery	!( ( 'w25':* & 'w28' <-> 'w42' ) <-> 'w43':*AB )	177
+gist1	@@	tsquery	( 'w34' | 'w47' ) & 'cat':* <2> ( 'w19':A <-> 'fish' ) <2> !'w30'	20
+gist1	@@	tsquery	'fish'	54
+gist1	@@	tsquery	'w2'	22
+gist1	@@	tsquery	'w5'	24
+gist1	@@	tsquery	!'w11' <-> 'catalog':*AB	177
+gist1	@@	tsquery	'doge':*AB & 'dog'	55
+gist1	@@	tsquery	'w42':*	177
+gist1	@@	tsquery	'treehouse' | 'w47':*	177
+gist1	@@	tsquery	'doge':*AB | 'w26' <-> 'w28':A & 'ñandú':*	177
+gist1	@@	tsquery	'w20'	21
+gist1	@@	tsquery	'sky'	54
+gist1	@@	tsquery	( 'z' <-> !'w41':* | 'w39':* | 'w14':*AB | 'w34' ) & 'w8'	21
+gist1	@@	tsquery	( 'doge' | 'w7' ) <2> !( 'w40':* <-> 'w31' ) <-> ( 'w37':*AB <-> ( 'w1' <2> 'cat':A & 'w29' ) )	20
+gist1	@@	tsquery	!'w28'	177
+gist1	@@	tsquery	'w10' & 'w0' & !'catalog' & ( 'w32' | !'w8' )	20
+gist1	@@	tsquery	( 'w33' & 'fish':*AB ) <2> ( ( 'treehouse' & 'treehouse':* ) <-> 'z':*AB & 'w44':*AB <-> 'w45':A )	20
+gist1	@@	tsquery	'w18'	20
+gist1	@@	tsquery	'w23' & !!'w11':* <-> 'sky'	21
+gist1	@@	tsquery	'dog':* & ( 'w6':*AB | 'w30':A )	177
+gist1	@@	tsquery	( 'fish':* | 'sky':* ) <-> ( 'w37':A <-> 'catalog' ) <-> !'w5':*AB & !( 'w19' <2> ( 'fishy':A <-> 'w38' ) )	21
+gist1	@@	tsquery	!( 'w0':* & 'bird' ) & 'w3':*AB & 'ñandú':*	177
+gist1	@@	tsquery	'w43':*AB <2> 'w0':*	177
+gist1	@@	tsquery	( 'w16' | 'w13' <2> 'fishy' <-> !'w43':*AB ) <-> 'w13':*AB	21
+gist1	@@	tsquery	'fish'	54
+gist1	@@	tsquery	'catalog':*AB & ( 'w3':* | 'w9' <-> 'z' ) & 'w7':A	23
+gist1	@@	tsquery	'catalog':A & !( 'w37' <-> 'cat' ) & 'w32':* <-> 'w11' <-> 'fish' <-> 'catalog':A	20
+gist1	@@	tsquery	!( 'w40' <-> ( 'catalog':A | 'w47':A ) | !'w16' & 'sky' <-> 'sky':* )	177
+gist1	@@	tsquery	!'sky'	177
+gist1	@@	tsquery	'w17':A	20
+gist1	@@	tsquery	!( 'w5':*AB <-> !( 'z':A <-> 'w28':A ) )	177
+gist1	@@	tsquery	( 'w0':*AB & 'w26' | !'w41' ) & 'w38':A | 'w2':*AB	177
+gist1	@@	tsquery	'w16' & !( 'w32':* | 'cat':*AB ) <-> 'w11'	20
+gist1	@@	tsquery	'w34':A & 'w23' & 'sky' & 'tree'	20
+gist1	@@	tsquery	( 'sky':* <2> ( 'treehouse':*AB <2> 'ñandú':* ) | 'w4':* ) & 'cat' <-> ( 'w38':* & 'w21' )	20
+gist1	@@	tsquery	'w20' <-> 'dog' & 'w46':*AB & !( 'w21':* <-> 'w6' ) <-> ( 'tree':*AB <-> !'w27' )	20
+gist1	@@	tsquery	( 'w11' <2> 'cat' | 'w6' | 'w19' ) <2> ( ( 'catalog':* <2> 'w2':A | 'dog' | 'w2' ) <2> ( 'w4' <2> 'fish' <-> 'w9':A ) )	20
+gist1	@@	tsquery	'w0' <2> ( 'doge' | 'w12' | ( 'fish' & 'w1':A ) <-> 'dog':* )	20
+gist1	@@	tsquery	'doge'	60
+gist1	@@	tsquery	'doge':*AB	177
+gist1	@@	tsquery	!( 'w42' <2> !'fish' ) <-> 'tree':*	177
+gist1	@@	tsquery	'bird':A | !'w45' <-> ( 'w7' <2> 'w42' ) <-> 'w24':*AB	48
+gist1	@@	tsquery	'w26' <2> ( ( 'w24' | 'w7' ) <-> !'w11':A & ( 'tree':A <2> 'w31':A | 'catalog':*AB | 'ñandú' ) )	20
+gist1	@@	tsquery	'w35':A & ( 'treehouse' | 'sky' ) <2> ( 'w28':* <-> 'ñandú':*AB ) & !( 'w14':*AB & 'tree' )	24
+gist1	@@	tsquery	'z':*	177
+gist1	@@	tsquery	'bird'	48
+gist1	@@	tsquery	'ñandú':A	53
+gist1	@@	tsquery	'bird' <-> ( !'w33' & 'w22' <2> 'w30':* ) & 'ñandú'	20
+gist1	@@	tsquery	!( 'w38':*AB <2> 'w1' ) <2> ( 'w31' & ( 'ñandú':*AB | 'w17':A ) ) <2> 'bird'	21
+gist1	@@	tsquery	'dog':*	177
+gist1	@@	tsquery	'dog'	55
+gist1	@@	tsquery	!!( 'w9' | 'dog' | 'w8' )	56
+gist1	@@	tsquery	'w16':A	21
+gist1	@@	tsquery	( 'cat':A | 'doge':A ) <-> 'w47':*AB	88
+gist1	@@	tsquery	!( ( 'w43' & 'bird':* ) <2> ( 'w21':* <2> 'w5' ) ) & !'sky' <2> 'w2'	22
+gist1	@@	tsquery	'treehouse':* & !'treehouse' & 'treehouse' & ( !!'w42' | 'w20':*AB <-> 'z' <2> !'treehouse' )	29
+gist1	@@	tsquery	'w34'	24
+gist1	@@	tsquery	'tree' <-> 'ñandú':*AB	46
+gist1	@@	tsquery	'w0' <2> 'w42' <-> ( ( 'w11':A | 'bird' ) <2> !'z':*AB ) | !!( 'doge' <2> 'w21' )	20
+gist1	@@	tsquery	'w21'	20
+gist1	@@	tsquery	'w4':A	20
+gist1	@@	tsquery	'bird':*AB	177
+gist1	@@	tsquery	'w36':*	177
+gist1	@@	tsquery	'w4' <2> 'catalog'	20
+gist1	@@	tsquery	'w47':A	23
+gist1	@@	tsquery	'fish':*AB	177
+gist1	@@	tsquery	!( ( 'w38' | 'w4':*AB ) & 'w0':A ) | 'w39':*AB	177
+gist1	@@	tsquery	'tree':A	46
+gist1	@@	tsquery	'w28'	20
+gist1	@@	tsquery	'w4':*AB	177
+gist1	@@	tsquery	!'fishy' <-> ( ( 'w29' & 'bird':*AB <-> 'w19' ) <-> ( 'w44' <-> 'w7' ) )	20
+gist1	@@	tsquery	!'catalog' <2> 'w12':A <-> 'w21' & ( 'w43':* <2> 'w26':A & 'w29':A | 'w10' & 'w47':*AB & 'bird' <2> 'fish' )	20
+gist1	@@	tsquery	'w42':A	23
+gist20	@@	tsquery	'w35'	20
+gist20	@@	tsquery	'treehouse':A <2> ( 'tree' | 'w30' )	18
+gist20	@@	tsquery	'dog':A	52
+gist20	@@	tsquery	'w41'	8
+gist20	@@	tsquery	'w5':*	177
+gist20	@@	tsquery	'w34':A | 'w45':*	177
+gist20	@@	tsquery	!'w36':*AB	177
+gist20	@@	tsquery	( 'cat' & 'cat':*AB ) <-> 'w40':A & 'w1' | !'w12'	177
+gist20	@@	tsquery	'w25' | 'sky' <2> 'w24':A <2> ( 'bird' | 'w39' ) <2> 'w39':*	19
+gist20	@@	tsquery	'w42':A | 'treehouse':*	177
+gist20	@@	tsquery	'fish'	52
+gist20	@@	tsquery	'doge'	55
+gist20	@@	tsquery	!( 'w46' | 'fish':*AB | 'w7':A & 'w28' | 'w41' | 'treehouse':A )	177
+gist20	@@	tsquery	!( 'z' <2> ( 'w23':* <2> 'w21':A ) ) | ( 'bird':* & 'bird' | 'bird':A ) & 'fish':* & 'cat':* <2> 'doge'	177
+gist20	@@	tsquery	'w6'	17
+gist20	@@	tsquery	'w45' & 'treehouse'	6
+gist20	@@	tsquery	( 'z' & 'cat' ) <-> 'w8':A | 'w39':A	14
+gist20	@@	tsquery	'w5'	17
+gist20	@@	tsquery	'w39':A	10
+gist20	@@	tsquery	'w16':* <2> 'bird':A	44
+gist20	@@	tsquery	!'sky'	177
+gist20	@@	tsquery	'doge':*AB <-> ( ( ( 'catalog' | 'w10' ) & 'ñandú' <2> 'w16' ) <2> 'treehouse':*AB )	9
+gist20	@@	tsquery	'w35'	20
+gist20	@@	tsquery	( 'doge':A <2> 'w42':A | 'w12' <2> 'w44' <-> ( 'fishy' <-> 'w7' ) ) <2> 'w9'	4
+gist20	@@	tsquery	'bird':*AB	177
+gist20	@@	tsquery	'sky'	47
+gist20	@@	tsquery	'w1':*	177
+gist20	@@	tsquery	'doge' <-> ( 'w32' & 'bird':*AB ) <2> ( 'w26':*AB | 'fish' ) <2> ( !'w16':* & !( 'w1':*AB | 'bird' ) )	10
+gist20	@@	tsquery	'z':*AB <-> ( 'w4':A & 'w27' & !'w29':A ) & 'sky' & 'w11':A & !( 'z' & 'fishy' )	4
+gist20	@@	tsquery	'bird':*	177
+gist20	@@	tsquery	( 'catalog' <2> 'w25' <2> !'catalog':* | ( 'w16' & 'catalog' ) <-> 'w7':A ) <-> ( ( 'fish':*AB | 'catalog' ) <-> ( 'w9' <2> ( 'dog' | 'w18':*AB ) ) )	7
+gist20	@@	tsquery	( 'z':A | 'bird':* <-> 'w14' <-> 'w9' ) <-> 'w25':A	12
+gist20	@@	tsquery	( 'w5' <-> 'z':*AB | 'w5':* ) & 'w21'	12
+gist20	@@	tsquery	'ñandú':A	44
+gist20	@@	tsquery	'w22':*AB	177
+gist20	@@	tsquery	'doge'	55
+gist20	@@	tsquery	'w36':A <-> ( 'w22':A <-> 'w36':* <-> ( 'w5' & 'bird' ) & 'treehouse':A )	5
+gist20	@@	tsquery	'w14':A	20
+gist20	@@	tsquery	'w45':A	15
+gist20	@@	tsquery	'fish':*AB	177
+gist20	@@	tsquery	'cat' & !( !'w1':* & 'w22':A )	49
+gist20	@@	tsquery	'ñandú':A	44
+gist20	@@	tsquery	'w18'	15
+gist20	@@	tsquery	( 'w14':*AB & 'w22' ) <-> ( ( !'w44':* | 'w22':A ) <2> ( 'w12' <-> 'tree' <-> ( 'w16':A <2> 'z':*AB ) ) )	5
+gist20	@@	tsquery	( 'w33':*AB & 'fish':A & 'w27' | 'dog' ) <-> 'z':A	19
+gist20	@@	tsquery	!( 'w42' & 'w5':A )	177
+gist20	@@	tsquery	'fish':*AB	177
+gist20	@@	tsquery	( 'ñandú':*AB & 'w9':* | !'w31' | !'dog' ) <-> ( 'w12':*AB & 'tree':A & !'bird' & 'tree' )	41
+gist20	@@	tsquery	'sky'	47
+gist20	@@	tsquery	( 'w22' & 'tree' <2> 'doge' ) <-> ( 'doge' | 'w17':A ) <-> 'w21':*AB	10
+gist20	@@	tsquery	'dog'	52
+gist20	@@	tsquery	'w17':A	18
+gist20	@@	tsquery	!'w47':*	177
+gist20	@@	tsquery	'fish':*	177
+gist20	@@	tsquery	'sky':*AB <2> 'z':*AB <-> ( 'w16' & 'w40' ) <-> 'w10':A <-> ( 'w32' | 'w44' )	9
+gist20	@@	tsquery	!'treehouse':*AB	177
+gist20	@@	tsquery	'w14':A	20
+gist20	@@	tsquery	'w17'	18
+gist20	@@	tsquery	'sky'	47
+gist20	@@	tsquery	'w1' & 'w0':*	14
+gist20	@@	tsquery	'z'	50
+gist20	@@	tsquery	'w24' & 'fishy':A	9
+gist20	@@	tsquery	( 'w10':A | 'ñandú' <-> !'w27':* ) <2> 'tree'	16
+gist20	@@	tsquery	'w45':*AB <2> ( 'w44' <2> 'w16':* <-> ( 'sky':A | 'fishy':*AB ) | 'doge':* | 'w41':* <-> 'w19':A )	177
+gist20	@@	tsquery	( 'z' | 'w41' | 'sky' | !( 'cat':A | 'w26':A ) ) & 'w13':*AB	177
+gist20	@@	tsquery	'w40' <2> ( 'fishy':* <2> 'doge' <2> 'w16' ) <2> 'w42'	8
+gist20	@@	tsquery	'w1':A	14
+gist20	@@	tsquery	!'sky':*AB	177
+gist20	@@	tsquery	'doge':A & 'cat' | 'bird':A	52
+gist20	@@	tsquery	'w0'	13
+gist20	@@	tsquery	!( 'ñandú' <2> 'w26':*AB ) | 'catalog' <2> 'tree':A | 'w28' | 'sky':A <2> 'treehouse':A & 'ñandú' <-> 'w38'	177
+gist20	@@	tsquery	( 'doge' <2> 'w42' & 'w7' ) <-> 'fishy' | !'w43':*AB	177
+gist20	@@	tsquery	'dog'	52
+gist20	@@	tsquery	'ñandú' & 'w5'	7
+gist20	@@	tsquery	'catalog':*	177
+gist20	@@	tsquery	( 'cat' | 'w7' & 'w21' ) <2> !( 'w11':*AB | 'w34':* ) & !'w27':*	49
+gist20	@@	tsquery	'w47':*	177
+gist20	@@	tsquery	!( ( 'w25':* & 'w28' <-> 'w42' ) <-> 'w43':*AB )	177
+gist20	@@	tsquery	( 'w34' | 'w47' ) & 'cat':* <2> ( 'w19':A <-> 'fish' ) <2> !'w30'	6
+gist20	@@	tsquery	'fish'	52
+gist20	@@	tsquery	'w2'	21
+gist20	@@	tsquery	'w5'	17
+gist20	@@	tsquery	!'w11' <-> 'catalog':*AB	177
+gist20	@@	tsquery	'doge':*AB & 'dog'	52
+gist20	@@	tsquery	'w42':*	177
+gist20	@@	tsquery	'treehouse' | 'w47':*	177
+gist20	@@	tsquery	'doge':*AB | 'w26' <-> 'w28':A & 'ñandú':*	177
+gist20	@@	tsquery	'w20'	17
+gist20	@@	tsquery	'sky'	47
+gist20	@@	tsquery	( 'z' <-> !'w41':* | 'w39':* | 'w14':*AB | 'w34' ) & 'w8'	15
+gist20	@@	tsquery	( 'doge' | 'w7' ) <2> !( 'w40':* <-> 'w31' ) <-> ( 'w37':*AB <-> ( 'w1' <2> 'cat':A & 'w29' ) )	6
+gist20	@@	tsquery	!'w28'	177
+gist20	@@	tsquery	'w10' & 'w0' & !'catalog' & ( 'w32' | !'w8' )	7
+gist20	@@	tsquery	( 'w33' & 'fish':*AB ) <2> ( ( 'treehouse' & 'treehouse':* ) <-> 'z':*AB & 'w44':*AB <-> 'w45':A )	3
+gist20	@@	tsquery	'w18'	15
+gist20	@@	tsquery	'w23' & !!'w11':* <-> 'sky'	12
+gist20	@@	tsquery	'dog':* & ( 'w6':*AB | 'w30':A )	177
+gist20	@@	tsquery	( 'fish':* | 'sky':* ) <-> ( 'w37':A <-> 'catalog' ) <-> !'w5':*AB & !( 'w19' <2> ( 'fishy':A <-> 'w38' ) )	19
+gist20	@@	tsquery	!( 'w0':* & 'bird' ) & 'w3':*AB & 'ñandú':*	177
+gist20	@@	tsquery	'w43':*AB <2> 'w0':*	177
+gist20	@@	tsquery	( 'w16' | 'w13' <2> 'fishy' <-> !'w43':*AB ) <-> 'w13':*AB	21
+gist20	@@	tsquery	'fish'	52
+gist20	@@	tsquery	'catalog':*AB & ( 'w3':* | 'w9' <-> 'z' ) & 'w7':A	14
+gist20	@@	tsquery	'catalog':A & !( 'w37' <-> 'cat' ) & 'w32':* <-> 'w11' <-> 'fish' <-> 'catalog':A	13
+gist20	@@	tsquery	!( 'w40' <-> ( 'catalog':A | 'w47':A ) | !'w16' & 'sky' <-> 'sky':* )	177
+gist20	@@	tsquery	!'sky'	177
+gist20	@@	tsquery	'w17':A	18
+gist20	@@	tsquery	!( 'w5':*AB <-> !( 'z':A <-> 'w28':A ) )	177
+gist20	@@	tsquery	( 'w0':*AB & 'w26' | !'w41' ) & 'w38':A | 'w2':*AB	177
+gist20	@@	tsquery	'w16' & !( 'w32':* | 'cat':*AB ) <-> 'w11'	15
+gist20	@@	tsquery	'w34':A & 'w23' & 'sky' & 'tree'	6
+gist20	@@	tsquery	( 'sky':* <2> ( 'treehouse':*AB <2> 'ñandú':* ) | 'w4':* ) & 'cat' <-> ( 'w38':* & 'w21' )	11
+gist20	@@	tsquery	'w20' <-> 'dog' & 'w46':*AB & !( 'w21':* <-> 'w6' ) <-> ( 'tree':*AB <-> !'w27' )	13
+gist20	@@	tsquery	( 'w11' <2> 'cat' | 'w6' | 'w19' ) <2> ( ( 'catalog':* <2> 'w2':A | 'dog' | 'w2' ) <2> ( 'w4' <2> 'fish' <-> 'w9':A ) )	5
+gist20	@@	tsquery	'w0' <2> ( 'doge' | 'w12' | ( 'fish' & 'w1':A ) <-> 'dog':* )	12
+gist20	@@	tsquery	'doge'	55
+gist20	@@	tsquery	'doge':*AB	177
+gist20	@@	tsquery	!( 'w42' <2> !'fish' ) <-> 'tree':*	177
+gist20	@@	tsquery	'bird':A | !'w45' <-> ( 'w7' <2> 'w42' ) <-> 'w24':*AB	46
+gist20	@@	tsquery	'w26' <2> ( ( 'w24' | 'w7' ) <-> !'w11':A & ( 'tree':A <2> 'w31':A | 'catalog':*AB | 'ñandú' ) )	8
+gist20	@@	tsquery	'w35':A & ( 'treehouse' | 'sky' ) <2> ( 'w28':* <-> 'ñandú':*AB ) & !( 'w14':*AB & 'tree' )	17
+gist20	@@	tsquery	'z':*	177
+gist20	@@	tsquery	'bird'	44
+gist20	@@	tsquery	'ñandú':A	44
+gist20	@@	tsquery	'bird' <-> ( !'w33' & 'w22' <2> 'w30':* ) & 'ñandú'	8
+gist20	@@	tsquery	!( 'w38':*AB <2> 'w1' ) <2> ( 'w31' & ( 'ñandú':*AB | 'w17':A ) ) <2> 'bird'	9
+gist20	@@	tsquery	'dog':*	177
+gist20	@@	tsquery	'dog'	52
+gist20	@@	tsquery	!!( 'w9' | 'dog' | 'w8' )	56
+gist20	@@	tsquery	'w16':A	19
+gist20	@@	tsquery	( 'cat':A | 'doge':A ) <-> 'w47':*AB	87
+gist20	@@	tsquery	!( ( 'w43' & 'bird':* ) <2> ( 'w21':* <2> 'w5' ) ) & !'sky' <2> 'w2'	21
+gist20	@@	tsquery	'treehouse':* & !'treehouse' & 'treehouse' & ( !!'w42' | 'w20':*AB <-> 'z' <2> !'treehouse' )	20
+gist20	@@	tsquery	'w34'	20
+gist20	@@	tsquery	'tree' <-> 'ñandú':*AB	41
+gist20	@@	tsquery	'w0' <2> 'w42' <-> ( ( 'w11':A | 'bird' ) <2> !'z':*AB ) | !!( 'doge' <2> 'w21' )	16
+gist20	@@	tsquery	'w21'	12
+gist20	@@	tsquery	'w4':A	16
+gist20	@@	tsquery	'bird':*AB	177
+gist20	@@	tsquery	'w36':*	177
+gist20	@@	tsquery	'w4' <2> 'catalog'	15
+gist20	@@	tsquery	'w47':A	17
+gist20	@@	tsquery	'fish':*AB	177
+gist20	@@	tsquery	!( ( 'w38' | 'w4':*AB ) & 'w0':A ) | 'w39':*AB	177
+gist20	@@	tsquery	'tree':A	41
+gist20	@@	tsquery	'w28'	15
+gist20	@@	tsquery	'w4':*AB	177
+gist20	@@	tsquery	!'fishy' <-> ( ( 'w29' & 'bird':*AB <-> 'w19' ) <-> ( 'w44' <-> 'w7' ) )	3
+gist20	@@	tsquery	!'catalog' <2> 'w12':A <-> 'w21' & ( 'w43':* <2> 'w26':A & 'w29':A | 'w10' & 'w47':*AB & 'bird' <2> 'fish' )	8
+gist20	@@	tsquery	'w42':A	17
+gist124	@@	tsquery	'w35'	13
+gist124	@@	tsquery	'treehouse':A <2> ( 'tree' | 'w30' )	15
+gist124	@@	tsquery	'dog':A	44
+gist124	@@	tsquery	'w41'	13
+gist124	@@	tsquery	'w5':*	177
+gist124	@@	tsquery	'w34':A | 'w45':*	177
+gist124	@@	tsquery	!'w36':*AB	177
+gist124	@@	tsquery	( 'cat' & 'cat':*AB ) <-> 'w40':A & 'w1' | !'w12'	177
+gist124	@@	tsquery	'w25' | 'sky' <2> 'w24':A <2> ( 'bird' | 'w39' ) <2> 'w39':*	9
+gist124	@@	tsquery	'w42':A | 'treehouse':*	177
+gist124	@@	tsquery	'fish'	47
+gist124	@@	tsquery	'doge'	51
+gist124	@@	tsquery	!( 'w46' | 'fish':*AB | 'w7':A & 'w28' | 'w41' | 'treehouse':A )	177
+gist124	@@	tsquery	!( 'z' <2> ( 'w23':* <2> 'w21':A ) ) | ( 'bird':* & 'bird' | 'bird':A ) & 'fish':* & 'cat':* <2> 'doge'	177
+gist124	@@	tsquery	'w6'	13
+gist124	@@	tsquery	'w45' & 'treehouse'	5
+gist124	@@	tsquery	( 'z' & 'cat' ) <-> 'w8':A | 'w39':A	11
+gist124	@@	tsquery	'w5'	12
+gist124	@@	tsquery	'w39':A	10
+gist124	@@	tsquery	'w16':* <2> 'bird':A	38
+gist124	@@	tsquery	!'sky'	177
+gist124	@@	tsquery	'doge':*AB <-> ( ( ( 'catalog' | 'w10' ) & 'ñandú' <2> 'w16' ) <2> 'treehouse':*AB )	1
+gist124	@@	tsquery	'w35'	13
+gist124	@@	tsquery	( 'doge':A <2> 'w42':A | 'w12' <2> 'w44' <-> ( 'fishy' <-> 'w7' ) ) <2> 'w9'	2
+gist124	@@	tsquery	'bird':*AB	177
+gist124	@@	tsquery	'sky'	46
+gist124	@@	tsquery	'w1':*	177
+gist124	@@	tsquery	'doge' <-> ( 'w32' & 'bird':*AB ) <2> ( 'w26':*AB | 'fish' ) <2> ( !'w16':* & !( 'w1':*AB | 'bird' ) )	5
+gist124	@@	tsquery	'z':*AB <-> ( 'w4':A & 'w27' & !'w29':A ) & 'sky' & 'w11':A & !( 'z' & 'fishy' )	0
+gist124	@@	tsquery	'bird':*	177
+gist124	@@	tsquery	( 'catalog' <2> 'w25' <2> !'catalog':* | ( 'w16' & 'catalog' ) <-> 'w7':A ) <-> ( ( 'fish':*AB | 'catalog' ) <-> ( 'w9' <2> ( 'dog' | 'w18':*AB ) ) )	1
+gist124	@@	tsquery	( 'z':A | 'bird':* <-> 'w14' <-> 'w9' ) <-> 'w25':A	5
+gist124	@@	tsquery	( 'w5' <-> 'z':*AB | 'w5':* ) & 'w21'	12
+gist124	@@	tsquery	'ñandú':A	37
+gist124	@@	tsquery	'w22':*AB	177
+gist124	@@	tsquery	'doge'	51
+gist124	@@	tsquery	'w36':A <-> ( 'w22':A <-> 'w36':* <-> ( 'w5' & 'bird' ) & 'treehouse':A )	1
+gist124	@@	tsquery	'w14':A	10
+gist124	@@	tsquery	'w45':A	12
+gist124	@@	tsquery	'fish':*AB	177
+gist124	@@	tsquery	'cat' & !( !'w1':* & 'w22':A )	43
+gist124	@@	tsquery	'ñandú':A	37
+gist124	@@	tsquery	'w18'	7
+gist124	@@	tsquery	( 'w14':*AB & 'w22' ) <-> ( ( !'w44':* | 'w22':A ) <2> ( 'w12' <-> 'tree' <-> ( 'w16':A <2> 'z':*AB ) ) )	0
+gist124	@@	tsquery	( 'w33':*AB & 'fish':A & 'w27' | 'dog' ) <-> 'z':A	14
+gist124	@@	tsquery	!( 'w42' & 'w5':A )	177
+gist124	@@	tsquery	'fish':*AB	177
+gist124	@@	tsquery	( 'ñandú':*AB & 'w9':* | !'w31' | !'dog' ) <-> ( 'w12':*AB & 'tree':A & !'bird' & 'tree' )	32
+gist124	@@	tsquery	'sky'	46
+gist124	@@	tsquery	( 'w22' & 'tree' <2> 'doge' ) <-> ( 'doge' | 'w17':A ) <-> 'w21':*AB	1
+gist124	@@	tsquery	'dog'	44
+gist124	@@	tsquery	'w17':A	5
+gist124	@@	tsquery	!'w47':*	177
+gist124	@@	tsquery	'fish':*	177
+gist124	@@	tsquery	'sky':*AB <2> 'z':*AB <-> ( 'w16' & 'w40' ) <-> 'w10':A <-> ( 'w32' | 'w44' )	0
+gist124	@@	tsquery	!'treehouse':*AB	177
+gist124	@@	tsquery	'w14':A	10
+gist124	@@	tsquery	'w17'	5
+gist124	@@	tsquery	'sky'	46
+gist124	@@	tsquery	'w1' & 'w0':*	18
+gist124	@@	tsquery	'z'	50
+gist124	@@	tsquery	'w24' & 'fishy':A	5
+gist124	@@	tsquery	( 'w10':A | 'ñandú' <-> !'w27':* ) <2> 'tree'	6
+gist124	@@	tsquery	'w45':*AB <2> ( 'w44' <2> 'w16':* <-> ( 'sky':A | 'fishy':*AB ) | 'doge':* | 'w41':* <-> 'w19':A )	177
+gist124	@@	tsquery	( 'z' | 'w41' | 'sky' | !( 'cat':A | 'w26':A ) ) & 'w13':*AB	177
+gist124	@@	tsquery	'w40' <2> ( 'fishy':* <2> 'doge' <2> 'w16' ) <2> 'w42'	1
+gist124	@@	tsquery	'w1':A	18
+gist124	@@	tsquery	!'sky':*AB	177
+gist124	@@	tsquery	'doge':A & 'cat' | 'bird':A	46
+gist124	@@	tsquery	'w0'	7
+gist124	@@	tsquery	!( 'ñandú' <2> 'w26':*AB ) | 'catalog' <2> 'tree':A | 'w28' | 'sky':A <2> 'treehouse':A & 'ñandú' <-> 'w38'	177
+gist124	@@	tsquery	( 'doge' <2> 'w42' & 'w7' ) <-> 'fishy' | !'w43':*AB	177
+gist124	@@	tsquery	'dog'	44
+gist124	@@	tsquery	'ñandú' & 'w5'	3
+gist124	@@	tsquery	'catalog':*	177
+gist124	@@	tsquery	( 'cat' | 'w7' & 'w21' ) <2> !( 'w11':*AB | 'w34':* ) & !'w27':*	45
+gist124	@@	tsquery	'w47':*	177
+gist124	@@	tsquery	!( ( 'w25':* & 'w28' <-> 'w42' ) <-> 'w43':*AB )	177
+gist124	@@	tsquery	( 'w34' | 'w47' ) & 'cat':* <2> ( 'w19':A <-> 'fish' ) <2> !'w30'	1
+gist124	@@	tsquery	'fish'	47
+gist124	@@	tsquery	'w2'	9
+gist124	@@	tsquery	'w5'	12
+gist124	@@	tsquery	!'w11' <-> 'catalog':*AB	177
+gist124	@@	tsquery	'doge':*AB & 'dog'	44
+gist124	@@	tsquery	'w42':*	177
+gist124	@@	tsquery	'treehouse' | 'w47':*	177
+gist124	@@	tsquery	'doge':*AB | 'w26' <-> 'w28':A & 'ñandú':*	177
+gist124	@@	tsquery	'w20'	5
+gist124	@@	tsquery	'sky'	46
+gist124	@@	tsquery	( 'z' <-> !'w41':* | 'w39':* | 'w14':*AB | 'w34' ) & 'w8'	9
+gist124	@@	tsquery	( 'doge' | 'w7' ) <2> !( 'w40':* <-> 'w31' ) <-> ( 'w37':*AB <-> ( 'w1' <2> 'cat':A & 'w29' ) )	3
+gist124	@@	tsquery	!'w28'	177
+gist124	@@	tsquery	'w10' & 'w0' & !'catalog' & ( 'w32' | !'w8' )	3
+gist124	@@	tsquery	( 'w33' & 'fish':*AB ) <2> ( ( 'treehouse' & 'treehouse':* ) <-> 'z':*AB & 'w44':*AB <-> 'w45':A )	3
+gist124	@@	tsquery	'w18'	7
+gist124	@@	tsquery	'w23' & !!'w11':* <-> 'sky'	9
+gist124	@@	tsquery	'dog':* & ( 'w6':*AB | 'w30':A )	177
+gist124	@@	tsquery	( 'fish':* | 'sky':* ) <-> ( 'w37':A <-> 'catalog' ) <-> !'w5':*AB & !( 'w19' <2> ( 'fishy':A <-> 'w38' ) )	9
+gist124	@@	tsquery	!( 'w0':* & 'bird' ) & 'w3':*AB & 'ñandú':*	177
+gist124	@@	tsquery	'w43':*AB <2> 'w0':*	177
+gist124	@@	tsquery	( 'w16' | 'w13' <2> 'fishy' <-> !'w43':*AB ) <-> 'w13':*AB	7
+gist124	@@	tsquery	'fish'	47
+gist124	@@	tsquery	'catalog':*AB & ( 'w3':* | 'w9' <-> 'z' ) & 'w7':A	11
+gist124	@@	tsquery	'catalog':A & !( 'w37' <-> 'cat' ) & 'w32':* <-> 'w11' <-> 'fish' <-> 'catalog':A	3
+gist124	@@	tsquery	!( 'w40' <-> ( 'catalog':A | 'w47':A ) | !'w16' & 'sky' <-> 'sky':* )	177
+gist124	@@	tsquery	!'sky'	177
+gist124	@@	tsquery	'w17':A	5
+gist124	@@	tsquery	!( 'w5':*AB <-> !( 'z':A <-> 'w28':A ) )	177
+gist124	@@	tsquery	( 'w0':*AB & 'w26' | !'w41' ) & 'w38':A | 'w2':*AB	177
+gist124	@@	tsquery	'w16' & !( 'w32':* | 'cat':*AB ) <-> 'w11'	1
+gist124	@@	tsquery	'w34':A & 'w23' & 'sky' & 'tree'	0
+gist124	@@	tsquery	( 'sky':* <2> ( 'treehouse':*AB <2> 'ñandú':* ) | 'w4':* ) & 'cat' <-> ( 'w38':* & 'w21' )	6
+gist124	@@	tsquery	'w20' <-> 'dog' & 'w46':*AB & !( 'w21':* <-> 'w6' ) <-> ( 'tree':*AB <-> !'w27' )	0
+gist124	@@	tsquery	( 'w11' <2> 'cat' | 'w6' | 'w19' ) <2> ( ( 'catalog':* <2> 'w2':A | 'dog' | 'w2' ) <2> ( 'w4' <2> 'fish' <-> 'w9':A ) )	0
+gist124	@@	tsquery	'w0' <2> ( 'doge' | 'w12' | ( 'fish' & 'w1':A ) <-> 'dog':* )	6
+gist124	@@	tsquery	'doge'	51
+gist124	@@	tsquery	'doge':*AB	177
+gist124	@@	tsquery	!( 'w42' <2> !'fish' ) <-> 'tree':*	177
+gist124	@@	tsquery	'bird':A | !'w45' <-> ( 'w7' <2> 'w42' ) <-> 'w24':*AB	39
+gist124	@@	tsquery	'w26' <2> ( ( 'w24' | 'w7' ) <-> !'w11':A & ( 'tree':A <2> 'w31':A | 'catalog':*AB | 'ñandú' ) )	4
+gist124	@@	tsquery	'w35':A & ( 'treehouse' | 'sky' ) <2> ( 'w28':* <-> 'ñandú':*AB ) & !( 'w14':*AB & 'tree' )	9
+gist124	@@	tsquery	'z':*	177
+gist124	@@	tsquery	'bird'	38
+gist124	@@	tsquery	'ñandú':A	37
+gist124	@@	tsquery	'bird' <-> ( !'w33' & 'w22' <2> 'w30':* ) & 'ñandú'	2
+gist124	@@	tsquery	!( 'w38':*AB <2> 'w1' ) <2> ( 'w31' & ( 'ñandú':*AB | 'w17':A ) ) <2> 'bird'	3
+gist124	@@	tsquery	'dog':*	177
+gist124	@@	tsquery	'dog'	44
+gist124	@@	tsquery	!!( 'w9' | 'dog' | 'w8' )	49
+gist124	@@	tsquery	'w16':A	5
+gist124	@@	tsquery	( 'cat':A | 'doge':A ) <-> 'w47':*AB	84
+gist124	@@	tsquery	!( ( 'w43' & 'bird':* ) <2> ( 'w21':* <2> 'w5' ) ) & !'sky' <2> 'w2'	9
+gist124	@@	tsquery	'treehouse':* & !'treehouse' & 'treehouse' & ( !!'w42' | 'w20':*AB <-> 'z' <2> !'treehouse' )	15
+gist124	@@	tsquery	'w34'	8
+gist124	@@	tsquery	'tree' <-> 'ñandú':*AB	32
+gist124	@@	tsquery	'w0' <2> 'w42' <-> ( ( 'w11':A | 'bird' ) <2> !'z':*AB ) | !!( 'doge' <2> 'w21' )	8
+gist124	@@	tsquery	'w21'	12
+gist124	@@	tsquery	'w4':A	6
+gist124	@@	tsquery	'bird':*AB	177
+gist124	@@	tsquery	'w36':*	177
+gist124	@@	tsquery	'w4' <2> 'catalog'	2
+gist124	@@	tsquery	'w47':A	10
+gist124	@@	tsquery	'fish':*AB	177
+gist124	@@	tsquery	!( ( 'w38' | 'w4':*AB ) & 'w0':A ) | 'w39':*AB	177
+gist124	@@	tsquery	'tree':A	32
+gist124	@@	tsquery	'w28'	6
+gist124	@@	tsquery	'w4':*AB	177
+gist124	@@	tsquery	!'fishy' <-> ( ( 'w29' & 'bird':*AB <-> 'w19' ) <-> ( 'w44' <-> 'w7' ) )	0
+gist124	@@	tsquery	!'catalog' <2> 'w12':A <-> 'w21' & ( 'w43':* <2> 'w26':A & 'w29':A | 'w10' & 'w47':*AB & 'bird' <2> 'fish' )	0
+gist124	@@	tsquery	'w42':A	12
+tsquery	@>	tsquery	'w35'	13
+tsquery	<@	tsquery	'w35'	5
+tsquery	@>	tsquery	'treehouse':A <2> ( 'tree' | 'w30' )	1
+tsquery	<@	tsquery	'treehouse':A <2> ( 'tree' | 'w30' )	7
+tsquery	@>	tsquery	'dog':A	14
+tsquery	<@	tsquery	'dog':A	5
+tsquery	@>	tsquery	'w41'	6
+tsquery	<@	tsquery	'w41'	1
+tsquery	@>	tsquery	'w5':*	13
+tsquery	<@	tsquery	'w5':*	5
+tsquery	@>	tsquery	'w34':A | 'w45':*	3
+tsquery	<@	tsquery	'w34':A | 'w45':*	7
+tsquery	@>	tsquery	!'w36':*AB	7
+tsquery	<@	tsquery	!'w36':*AB	3
+tsquery	@>	tsquery	( 'cat' & 'cat':*AB ) <-> 'w40':A & 'w1' | !'w12'	1
+tsquery	<@	tsquery	( 'cat' & 'cat':*AB ) <-> 'w40':A & 'w1' | !'w12'	6
+tsquery	@>	tsquery	'w25' | 'sky' <2> 'w24':A <2> ( 'bird' | 'w39' ) <2> 'w39':*	1
+tsquery	<@	tsquery	'w25' | 'sky' <2> 'w24':A <2> ( 'bird' | 'w39' ) <2> 'w39':*	13
+tsquery	@>	tsquery	'w42':A | 'treehouse':*	2
+tsquery	<@	tsquery	'w42':A | 'treehouse':*	4
+tsquery	@>	tsquery	'fish'	25
+tsquery	<@	tsquery	'fish'	10
+tsquery	@>	tsquery	'doge'	21
+tsquery	<@	tsquery	'doge'	4
+tsquery	@>	tsquery	!( 'w46' | 'fish':*AB | 'w7':A & 'w28' | 'w41' | 'treehouse':A )	1
+tsquery	<@	tsquery	!( 'w46' | 'fish':*AB | 'w7':A & 'w28' | 'w41' | 'treehouse':A )	19
+tsquery	@>	tsquery	!( 'z' <2> ( 'w23':* <2> 'w21':A ) ) | ( 'bird':* & 'bird' | 'bird':A ) & 'fish':* & 'cat':* <2> 'doge'	1
+tsquery	<@	tsquery	!( 'z' <2> ( 'w23':* <2> 'w21':A ) ) | ( 'bird':* & 'bird' | 'bird':A ) & 'fish':* & 'cat':* <2> 'doge'	27
+tsquery	@>	tsquery	'w6'	7
+tsquery	<@	tsquery	'w6'	3
+tsquery	@>	tsquery	'w45' & 'treehouse'	3
+tsquery	<@	tsquery	'w45' & 'treehouse'	5
+tsquery	@>	tsquery	( 'z' & 'cat' ) <-> 'w8':A | 'w39':A	1
+tsquery	<@	tsquery	( 'z' & 'cat' ) <-> 'w8':A | 'w39':A	7
+tsquery	@>	tsquery	'w5'	13
+tsquery	<@	tsquery	'w5'	5
+tsquery	@>	tsquery	'w39':A	12
+tsquery	<@	tsquery	'w39':A	1
+tsquery	@>	tsquery	'w16':* <2> 'bird':A	2
+tsquery	<@	tsquery	'w16':* <2> 'bird':A	6
+tsquery	@>	tsquery	!'sky'	21
+tsquery	<@	tsquery	!'sky'	7
+tsquery	@>	tsquery	'doge':*AB <-> ( ( ( 'catalog' | 'w10' ) & 'ñandú' <2> 'w16' ) <2> 'treehouse':*AB )	1
+tsquery	<@	tsquery	'doge':*AB <-> ( ( ( 'catalog' | 'w10' ) & 'ñandú' <2> 'w16' ) <2> 'treehouse':*AB )	12
+tsquery	@>	tsquery	'w35'	13
+tsquery	<@	tsquery	'w35'	5
+tsquery	@>	tsquery	( 'doge':A <2> 'w42':A | 'w12' <2> 'w44' <-> ( 'fishy' <-> 'w7' ) ) <2> 'w9'	1
+tsquery	<@	tsquery	( 'doge':A <2> 'w42':A | 'w12' <2> 'w44' <-> ( 'fishy' <-> 'w7' ) ) <2> 'w9'	10
+tsquery	@>	tsquery	'bird':*AB	20
+tsquery	<@	tsquery	'bird':*AB	4
+tsquery	@>	tsquery	'sky'	21
+tsquery	<@	tsquery	'sky'	7
+tsquery	@>	tsquery	'w1':*	22
+tsquery	<@	tsquery	'w1':*	3
+tsquery	@>	tsquery	'doge' <-> ( 'w32' & 'bird':*AB ) <2> ( 'w26':*AB | 'fish' ) <2> ( !'w16':* & !( 'w1':*AB | 'bird' ) )	1
+tsquery	<@	tsquery	'doge' <-> ( 'w32' & 'bird':*AB ) <2> ( 'w26':*AB | 'fish' ) <2> ( !'w16':* & !( 'w1':*AB | 'bird' ) )	25
+tsquery	@>	tsquery	'z':*AB <-> ( 'w4':A & 'w27' & !'w29':A ) & 'sky' & 'w11':A & !( 'z' & 'fishy' )	1
+tsquery	<@	tsquery	'z':*AB <-> ( 'w4':A & 'w27' & !'w29':A ) & 'sky' & 'w11':A & !( 'z' & 'fishy' )	17
+tsquery	@>	tsquery	'bird':*	20
+tsquery	<@	tsquery	'bird':*	4
+tsquery	@>	tsquery	( 'catalog' <2> 'w25' <2> !'catalog':* | ( 'w16' & 'catalog' ) <-> 'w7':A ) <-> ( ( 'fish':*AB | 'catalog' ) <-> ( 'w9' <2> ( 'dog' | 'w18':*AB ) ) )	1
+tsquery	<@	tsquery	( 'catalog' <2> 'w25' <2> !'catalog':* | ( 'w16' & 'catalog' ) <-> 'w7':A ) <-> ( ( 'fish':*AB | 'catalog' ) <-> ( 'w9' <2> ( 'dog' | 'w18':*AB ) ) )	22
+tsquery	@>	tsquery	( 'z':A | 'bird':* <-> 'w14' <-> 'w9' ) <-> 'w25':A	1
+tsquery	<@	tsquery	( 'z':A | 'bird':* <-> 'w14' <-> 'w9' ) <-> 'w25':A	11
+tsquery	@>	tsquery	( 'w5' <-> 'z':*AB | 'w5':* ) & 'w21'	1
+tsquery	<@	tsquery	( 'w5' <-> 'z':*AB | 'w5':* ) & 'w21'	11
+tsquery	@>	tsquery	'ñandú':A	16
+tsquery	<@	tsquery	'ñandú':A	3
+tsquery	@>	tsquery	'w22':*AB	6
+tsquery	<@	tsquery	'w22':*AB	1
+tsquery	@>	tsquery	'doge'	21
+tsquery	<@	tsquery	'doge'	4
+tsquery	@>	tsquery	'w36':A <-> ( 'w22':A <-> 'w36':* <-> ( 'w5' & 'bird' ) & 'treehouse':A )	1
+tsquery	<@	tsquery	'w36':A <-> ( 'w22':A <-> 'w36':* <-> ( 'w5' & 'bird' ) & 'treehouse':A )	15
+tsquery	@>	tsquery	'w14':A	15
+tsquery	<@	tsquery	'w14':A	2
+tsquery	@>	tsquery	'w45':A	22
+tsquery	<@	tsquery	'w45':A	3
+tsquery	@>	tsquery	'fish':*AB	25
+tsquery	<@	tsquery	'fish':*AB	10
+tsquery	@>	tsquery	'cat' & !( !'w1':* & 'w22':A )	1
+tsquery	<@	tsquery	'cat' & !( !'w1':* & 'w22':A )	7
+tsquery	@>	tsquery	'ñandú':A	16
+tsquery	<@	tsquery	'ñandú':A	3
+tsquery	@>	tsquery	'w18'	17
+tsquery	<@	tsquery	'w18'	2
+tsquery	@>	tsquery	( 'w14':*AB & 'w22' ) <-> ( ( !'w44':* | 'w22':A ) <2> ( 'w12' <-> 'tree' <-> ( 'w16':A <2> 'z':*AB ) ) )	1
+tsquery	<@	tsquery	( 'w14':*AB & 'w22' ) <-> ( ( !'w44':* | 'w22':A ) <2> ( 'w12' <-> 'tree' <-> ( 'w16':A <2> 'z':*AB ) ) )	11
+tsquery	@>	tsquery	( 'w33':*AB & 'fish':A & 'w27' | 'dog' ) <-> 'z':A	1
+tsquery	<@	tsquery	( 'w33':*AB & 'fish':A & 'w27' | 'dog' ) <-> 'z':A	19
+tsquery	@>	tsquery	!( 'w42' & 'w5':A )	1
+tsquery	<@	tsquery	!( 'w42' & 'w5':A )	8
+tsquery	@>	tsquery	'fish':*AB	25
+tsquery	<@	tsquery	'fish':*AB	10
+tsquery	@>	tsquery	( 'ñandú':*AB & 'w9':* | !'w31' | !'dog' ) <-> ( 'w12':*AB & 'tree':A & !'bird' & 'tree' )	1
+tsquery	<@	tsquery	( 'ñandú':*AB & 'w9':* | !'w31' | !'dog' ) <-> ( 'w12':*AB & 'tree':A & !'bird' & 'tree' )	18
+tsquery	@>	tsquery	'sky'	21
+tsquery	<@	tsquery	'sky'	7
+tsquery	@>	tsquery	( 'w22' & 'tree' <2> 'doge' ) <-> ( 'doge' | 'w17':A ) <-> 'w21':*AB	1
+tsquery	<@	tsquery	( 'w22' & 'tree' <2> 'doge' ) <-> ( 'doge' | 'w17':A ) <-> 'w21':*AB	21
+tsquery	@>	tsquery	'dog'	14
+tsquery	<@	tsquery	'dog'	5
+tsquery	@>	tsquery	'w17':A	25
+tsquery	<@	tsquery	'w17':A	10
+tsquery	@>	tsquery	!'w47':*	8
+tsquery	<@	tsquery	!'w47':*	3
+tsquery	@>	tsquery	'fish':*	25
+tsquery	<@	tsquery	'fish':*	10
+tsquery	@>	tsquery	'sky':*AB <2> 'z':*AB <-> ( 'w16' & 'w40' ) <-> 'w10':A <-> ( 'w32' | 'w44' )	1
+tsquery	<@	tsquery	'sky':*AB <2> 'z':*AB <-> ( 'w16' & 'w40' ) <-> 'w10':A <-> ( 'w32' | 'w44' )	13
+tsquery	@>	tsquery	!'treehouse':*AB	13
+tsquery	<@	tsquery	!'treehouse':*AB	1
+tsquery	@>	tsquery	'w14':A	15
+tsquery	<@	tsquery	'w14':A	2
+tsquery	@>	tsquery	'w17'	25
+tsquery	<@	tsquery	'w17'	10
+tsquery	@>	tsquery	'sky'	21
+tsquery	<@	tsquery	'sky'	7
+tsquery	@>	tsquery	'w1' & 'w0':*	3
+tsquery	<@	tsquery	'w1' & 'w0':*	5
+int4range	<<	int4range	(,-39)	0
+int4range	<<	int4multirange	{[-13,-12)}	70
+int4range	&<	int4range	[27,37)	146
+int4range	&<	int4multirange	{[18,48),[-19,-9)}	161
+int4range	&&	int4range	[59,60)	35
+int4range	&&	int4multirange	{[-4,1)}	49
+int4range	&>	int4range	[47,77)	12
+int4range	&>	int4multirange	{[16,18),(,6),[20,21)}	209
+int4range	>>	int4range	[-28,-26)	126
+int4range	>>	int4multirange	{[13,43),[-37,-36)}	16
+int4range	-|-	int4range	[-22,-21)	2
+int4range	-|-	int4multirange	{}	0
+int4range	@>	int4range	(,-50)	29
+int4range	@>	int4multirange	{[-15,-14)}	39
+int4range	<@	int4range	[54,84)	16
+int4range	<@	int4multirange	{[-14,-12)}	14
+int4range	=	int4range	[15,18)	1
+int4range	@>	int4	-48	34
+int4range	<<	int4range	[14,44)	116
+int4range	<<	int4multirange	{(,27),[7,8),[9,19)}	0
+int4range	&<	int4range	[25,55)	170
+int4range	&<	int4multirange	{}	0
+int4range	&&	int4range	(,33)	177
+int4range	&&	int4multirange	{}	0
+int4range	&>	int4range	[-4,-3)	84
+int4range	&>	int4multirange	{(,-17)}	209
+int4range	>>	int4range	[53,83)	0
+int4range	>>	int4multirange	{}	0
+int4range	-|-	int4range	[22,23)	1
+int4range	-|-	int4multirange	{[-6,-1)}	2
+int4range	@>	int4range	[-16,-13)	37
+int4range	@>	int4multirange	{[32,33)}	35
+int4range	<@	int4range	[20,21)	11
+int4range	<@	int4multirange	{}	11
+int4range	=	int4range	(,)	15
+int4range	@>	int4	-60	29
+int4range	<<	int4range	[-53,-51)	5
+int4range	<<	int4multirange	{[37,67)}	146
+int4range	&<	int4range	[13,23)	130
+int4range	&<	int4multirange	{[-30,-28),[25,26)}	136
+int4range	&&	int4range	[1,6)	49
+int4range	&&	int4multirange	{[36,41)}	44
+int4range	&>	int4range	[-42,-41)	156
+int4range	&>	int4multirange	{[-29,-26)}	132
+int4range	>>	int4range	[57,60)	2
+int4range	>>	int4multirange	{}	0
+int4range	-|-	int4range	[1,6)	9
+int4range	-|-	int4multirange	{[-24,-21)}	2
+int4range	@>	int4range	[2,4)	40
+int4range	@>	int4multirange	{[-19,11)}	26
+int4range	<@	int4range	[-53,-52)	12
+int4range	<@	int4multirange	{[29,30)}	11
+int4range	=	int4range	[-20,10)	1
+int4range	@>	int4	35	37
+int4range	<<	int4range	empty	0
+int4range	<<	int4multirange	{}	0
+int4range	&<	int4range	[-42,-41)	23
+int4range	&<	int4multirange	{[-7,-5)}	82
+int4range	&&	int4range	[-28,-25)	40
+int4range	&&	int4multirange	{}	0
+int4range	&>	int4range	[-34,-24)	142
+int4range	&>	int4multirange	{}	0
+int4range	>>	int4range	[-31,-1)	80
+int4range	>>	int4multirange	{(,-18),[9,11),[-11,-1)}	55
+int4range	-|-	int4range	[-37,-27)	1
+int4range	-|-	int4multirange	{[-29,-28)}	5
+int4range	@>	int4range	[-32,-22)	28
+int4range	@>	int4multirange	{[-11,),[1,4),[-18,-16)}	18
+int4range	<@	int4range	[-20,-18)	14
+int4range	<@	int4multirange	{[-4,6),[18,21),(,38)}	160
+int4range	=	int4range	[6,9)	1
+int4range	@>	int4	27	36
+int4range	<<	int4range	[48,78)	161
+int4range	<<	int4multirange	{(,6)}	0
+int4range	&<	int4range	[38,39)	150
+int4range	&<	int4multirange	{}	0
+int4range	&&	int4range	(,8)	150
+int4range	&&	int4multirange	{[14,17),(,-2)}	145
+int4range	&>	int4range	[-60,-57)	180
+int4range	&>	int4multirange	{}	0
+int4range	>>	int4range	empty	0
+int4range	>>	int4multirange	{}	0
+int4range	-|-	int4range	[17,47)	2
+int4range	-|-	int4multirange	{[-10,-9)}	3
+int4range	@>	int4range	[37,40)	36
+int4range	@>	int4multirange	{[15,20)}	38
+int4range	<@	int4range	[-41,-40)	12
+int4range	<@	int4multirange	{}	11
+int4range	=	int4range	(,)	15
+int4range	@>	int4	51	37
+int4range	<<	int4range	[49,54)	161
+int4range	<<	int4multirange	{[-19,11),[-7,23),[-7,23)}	58
+int4range	&<	int4range	[-19,-18)	61
+int4range	&<	int4multirange	{[-5,)}	209
+int4range	&&	int4range	(,-30)	75
+int4range	&&	int4multirange	{[-29,)}	167
+int4range	&>	int4range	[43,46)	16
+int4range	&>	int4multirange	{}	0
+int4range	>>	int4range	[30,32)	32
+int4range	>>	int4multirange	{[-4,-2)}	82
+int4range	-|-	int4range	(,)	0
+int4range	-|-	int4multirange	{[-38,)}	1
+int4range	@>	int4range	empty	220
+int4range	@>	int4multirange	{[24,54),[-22,)}	17
+int4range	<@	int4range	[-48,-43)	13
+int4range	<@	int4multirange	{[-27,-25)}	12
+int4range	=	int4range	(,18)	1
+int4range	@>	int4	59	35
+int4range	<<	int4range	empty	0
+int4range	<<	int4multirange	{(,-29)}	0
+int4range	&<	int4range	[-38,-28)	45
+int4range	&<	int4multirange	{[3,6),(,-17)}	101
+int4range	&&	int4range	empty	0
+int4range	&&	int4multirange	{[0,2)}	41
+int4range	&>	int4range	[-4,)	84
+int4range	&>	int4multirange	{[36,41),[-25,-23),[4,9)}	124
+int4range	>>	int4range	[-42,-40)	152
+int4range	>>	int4multirange	{(,18)}	44
+int4range	-|-	int4range	[-32,-30)	2
+int4range	-|-	int4multirange	{}	0
+int4range	@>	int4range	[22,24)	43
+int4range	@>	int4multirange	{[39,41)}	37
+int4range	<@	int4range	[29,39)	18
+int4range	<@	int4multirange	{[-17,13)}	52
+int4range	=	int4range	[18,28)	1
+int4range	@>	int4	-10	42
+int4range	<<	int4range	[20,21)	127
+int4range	<<	int4multirange	{[-9,-7),[-40,-38),[-25,5)}	26
+int4range	&<	int4range	empty	0
+int4range	&<	int4multirange	{[11,14),[4,5)}	116
+int4range	&&	int4range	[-45,-40)	42
+int4range	&&	int4multirange	{[8,11)}	49
+int4range	&>	int4range	[57,58)	3
+int4range	&>	int4multirange	{[20,50),[2,5),[25,30)}	78
+int4range	>>	int4range	[42,47)	12
+int4range	>>	int4multirange	{[-18,-13),(,-20),[4,14)}	52
+int4range	-|-	int4range	[39,40)	1
+int4range	-|-	int4multirange	{[-23,7),[34,39),[-11,-10)}	3
+int4range	@>	int4range	[53,56)	33
+int4range	@>	int4multirange	{[1,31)}	25
+int4range	<@	int4range	[-47,-37)	22
+int4range	<@	int4multirange	{[26,27),[-1,4),[-15,)}	115
+int4range	=	int4range	[-40,-39)	1
+int4range	@>	int4	48	39
+int4range	<<	int4range	[43,53)	156
+int4range	<<	int4multirange	{}	0
+int4range	&<	int4range	[-1,4)	95
+int4range	&<	int4multirange	{[2,3)}	95
+int4range	&&	int4range	[46,76)	50
+int4range	&&	int4multirange	{}	0
+int4range	&>	int4range	(,)	209
+int4range	&>	int4multirange	{[12,13),[-31,-26),(,12)}	209
+int4range	>>	int4range	[55,58)	3
+int4range	>>	int4multirange	{}	0
+int4range	-|-	int4range	[-15,-5)	3
+int4range	-|-	int4multirange	{}	0
+int4range	@>	int4range	[-2,8)	34
+int4range	@>	int4multirange	{(,22)}	22
+int4range	<@	int4range	[0,30)	46
+int4range	<@	int4multirange	{[-12,-2),[-31,-26)}	23
+int4range	=	int4range	(,)	15
+int4range	@>	int4	26	38
+int4range	<<	int4range	(,)	0
+int4range	<<	int4multirange	{(,-21),[-35,-32)}	0
+int4range	&<	int4range	[-36,-6)	80
+int4range	&<	int4multirange	{[7,10),(,10)}	111
+int4range	&&	int4range	[17,20)	47
+int4range	&&	int4multirange	{[14,19)}	51
+int4range	&>	int4range	[56,66)	4
+int4range	&>	int4multirange	{[14,44)}	52
+int4range	>>	int4range	[58,)	0
+int4range	>>	int4multirange	{[-5,5),[26,29),[-8,)}	0
+int4range	-|-	int4range	(,34)	0
+int4range	-|-	int4multirange	{[-19,-9),[30,40)}	3
+int4range	@>	int4range	[-1,2)	38
+int4range	@>	int4multirange	{[-8,-3),[1,4)}	32
+int4range	<@	int4range	[31,32)	11
+int4range	<@	int4multirange	{(,-13),[-3,2)}	83
+int4range	=	int4range	[-38,-36)	2
+int4range	@>	int4	-16	40
+int4range	<<	int4range	empty	0
+int4range	<<	int4multirange	{[15,18),[-35,-34),[22,)}	32
+int4range	&<	int4range	[15,16)	120
+int4range	&<	int4multirange	{[-31,-1),[31,61)}	172
+int4range	&&	int4range	(,)	209
+int4range	&&	int4multirange	{[20,23)}	46
+int4range	&>	int4range	[-49,-48)	162
+int4range	&>	int4multirange	{(,11)}	209
+int4range	>>	int4range	empty	0
+int4range	>>	int4multirange	{[36,46),[-11,-8)}	13
+int4range	-|-	int4range	[44,)	1
+int4range	-|-	int4multirange	{[-16,-15),(,32)}	0
+int4range	@>	int4range	(,)	15
+int4range	@>	int4multirange	{}	220
+int4range	<@	int4range	(,)	220
+int4range	<@	int4multirange	{[20,23),(,-26)}	60
+int4range	=	int4range	[-14,-13)	2
+int4range	@>	int4	-20	41
+int4range	<<	int4range	[-18,-13)	61
+int4range	<<	int4multirange	{(,-23),[31,36),(,-20)}	0
+int4range	&<	int4range	[14,44)	157
+int4range	&<	int4multirange	{[-17,-12),[16,17),(,-6)}	121
+int4range	&&	int4range	[-20,-15)	50
+int4range	&&	int4multirange	{}	0
+int4range	&>	int4range	[11,16)	55
+int4range	&>	int4multirange	{[-18,12),[-12,-2)}	112
+int4range	>>	int4range	[20,)	0
+int4range	>>	int4multirange	{(,12),[26,56)}	4
+int4range	-|-	int4range	[-18,-13)	8
+int4range	-|-	int4multirange	{[18,21),[1,11),[-17,)}	1
+int4range	@>	int4range	[-20,-18)	38
+int4range	@>	int4multirange	{[-36,-35)}	34
+int4range	<@	int4range	[-37,-34)	11
+int4range	<@	int4multirange	{[-33,-31)}	14
+int4range	=	int4range	[-6,-1)	1
+int4range	@>	int4	-5	43
+int4range	<<	int4range	(,)	0
+int4range	<<	int4multirange	{[21,23)}	128
+int4range	&<	int4range	[17,22)	129
+int4range	&<	int4multirange	{}	0
+int4range	&&	int4range	empty	0
+int4range	&&	int4multirange	{[-6,-1)}	49
+int4range	&>	int4range	[8,18)	59
+int4range	&>	int4multirange	{[-10,-9)}	92
+int4range	>>	int4range	[22,23)	36
+int4range	>>	int4multirange	{[-22,8),[-9,-7),[37,40)}	20
+int4range	-|-	int4range	empty	0
+int4range	-|-	int4multirange	{[-39,-38),[-32,-30),[6,)}	2
+int4range	@>	int4range	[-16,-14)	37
+int4range	@>	int4multirange	{[-32,-29)}	32
+int4range	<@	int4range	[-54,-53)	11
+int4range	<@	int4multirange	{[27,),[25,30),[36,38)}	47
+int4range	=	int4range	[-32,-31)	1
+int4range	@>	int4	-26	37
+int4range	<<	int4range	empty	0
+int4range	<<	int4multirange	{[38,48)}	149
+int4range	&<	int4range	[-46,-41)	23
+int4range	&<	int4multirange	{[30,60),[35,37),[0,2)}	172
+int4range	&&	int4range	[-18,-15)	44
+int4range	&&	int4multirange	{[-2,28),[5,10)}	87
+int4range	&>	int4range	(,79)	209
+int4range	&>	int4multirange	{[-16,-11),[25,30)}	106
+int4range	>>	int4range	[-40,-35)	144
+int4range	>>	int4multirange	{[-21,),[26,28)}	0
+int4range	-|-	int4range	[-51,-50)	4
+int4range	-|-	int4multirange	{[-3,-1)}	4
+int4range	@>	int4range	empty	220
+int4range	@>	int4multirange	{[-21,-16)}	34
+int4range	<@	int4range	[-14,-12)	14
+int4range	<@	int4multirange	{[-18,-17),[7,8)}	12
+int4range	=	int4range	[-45,-43)	1
+int4range	@>	int4	-48	34
+int4range	=	int4range	empty	11
+numrange	<<	numrange	(,53.25]	0
+numrange	<<	nummultirange	{[-30,-25)}	36
+numrange	&<	numrange	[-24,6]	84
+numrange	&<	nummultirange	{[-7,3),[16,26),[-20,-17)}	120
+numrange	&&	numrange	[-51.25,-21.5)	83
+numrange	&&	nummultirange	{[38,)}	64
+numrange	&>	numrange	(39,69.5)	34
+numrange	&>	nummultirange	{[-8,-6),[29,39),[-12,-11)}	100
+numrange	>>	numrange	(,1.25)	89
+numrange	>>	nummultirange	{[28,58)}	5
+numrange	-|-	numrange	empty	0
+numrange	-|-	nummultirange	{[37,47),[5,8)}	1
+numrange	@>	numrange	(3.5,8)	32
+numrange	@>	nummultirange	{[28,33),[22,24)}	24
+numrange	<@	numrange	(-55.5,-52.25)	17
+numrange	<@	nummultirange	{}	17
+numrange	=	numrange	empty	17
+numrange	@>	numeric	39	30
+numrange	<<	numrange	(44.5,49.25)	145
+numrange	<<	nummultirange	{}	0
+numrange	&<	numrange	[54.25,64.25)	164
+numrange	&<	nummultirange	{[6,16),[27,37),[-8,)}	203
+numrange	&&	numrange	(,)	203
+numrange	&&	nummultirange	{[-23,-20)}	43
+numrange	&>	numrange	(-20.5,-17.25)	112
+numrange	&>	nummultirange	{[-12,18),[-14,-12),[-17,13)}	107
+numrange	>>	numrange	[55,57.5]	5
+numrange	>>	nummultirange	{(,-16),[-34,-24),[-29,1)}	89
+numrange	-|-	numrange	[41,43.5)	2
+numrange	-|-	nummultirange	{[0,3)}	1
+numrange	@>	numrange	(36.5,37.5]	29
+numrange	@>	nummultirange	{[-30,-27),[-7,)}	16
+numrange	<@	numrange	empty	17
+numrange	<@	nummultirange	{}	17
+numrange	=	numrange	[43,)	1
+numrange	@>	numeric	-31	41
+numrange	<<	numrange	(-24,-19.25]	47
+numrange	<<	nummultirange	{[40,50)}	141
+numrange	&<	numrange	(-1.5,0)	76
+numrange	&<	nummultirange	{[27,30)}	127
+numrange	&&	numrange	(26,36.5]	48
+numrange	&&	nummultirange	{[-13,-10),[-10,-7),[-33,-32)}	51
+numrange	&>	numrange	(-17.5,-15]	109
+numrange	&>	nummultirange	{[9,)}	75
+numrange	>>	numrange	empty	0
+numrange	>>	nummultirange	{[27,57)}	5
+numrange	-|-	numrange	(,)	0
+numrange	-|-	nummultirange	{[1,4),[20,22),[37,47)}	2
+numrange	@>	numrange	(-29.25,-19.5]	29
+numrange	@>	nummultirange	{[33,63),[18,48)}	22
+numrange	<@	numrange	[35.25,45.5)	24
+numrange	<@	nummultirange	{}	17
+numrange	=	numrange	(-23,-20.5]	1
+numrange	@>	numeric	40	30
+numrange	<<	numrange	(17.25,19.25)	108
+numrange	<<	nummultirange	{[-18,12)}	58
+numrange	&<	numrange	(11,16)	104
+numrange	&<	nummultirange	{}	0
+numrange	&&	numrange	(-50,-45.25]	36
+numrange	&&	nummultirange	{[-10,),(,40),[-28,2)}	203
+numrange	&>	numrange	(5,6)	79
+numrange	&>	nummultirange	{}	0
+numrange	>>	numrange	[35.5,)	0
+numrange	>>	nummultirange	{}	0
+numrange	-|-	numrange	[-22.25,-17.25]	2
+numrange	-|-	nummultirange	{[-31,-21)}	0
+numrange	@>	numrange	(-12.25,)	18
+numrange	@>	nummultirange	{[7,12),[-26,-25)}	22
+numrange	<@	numrange	empty	17
+numrange	<@	nummultirange	{[-32,-31)}	17
+numrange	=	numrange	(13,16]	1
+numrange	@>	numeric	42	29
+numrange	<<	numrange	[-2,8.5)	76
+numrange	<<	nummultirange	{[25,35)}	118
+numrange	&<	numrange	[-39.5,-9.25)	66
+numrange	&<	nummultirange	{[-9,1)}	77
+numrange	&&	numrange	[-42.5,)	181
+numrange	&&	nummultirange	{}	0
+numrange	&>	numrange	[-12,-9.25]	100
+numrange	&>	nummultirange	{[30,60),[27,29),[35,38)}	44
+numrange	>>	numrange	(,)	0
+numrange	>>	nummultirange	{[20,25)}	49
+numrange	-|-	numrange	(45.5,46.5]	0
+numrange	-|-	nummultirange	{}	0
+numrange	@>	numrange	empty	220
+numrange	@>	nummultirange	{[37,47)}	27
+numrange	<@	numrange	[-49,-46)	21
+numrange	<@	nummultirange	{[-32,-22),[-6,4),[-36,)}	156
+numrange	=	numrange	[-19,-18.25]	1
+numrange	@>	numeric	-11	38
+numrange	<<	numrange	[-22,-12.25)	52
+numrange	<<	nummultirange	{}	0
+numrange	&<	numrange	(-21.5,-18.25]	58
+numrange	&<	nummultirange	{[31,32),[-40,-39)}	132
+numrange	&&	numrange	[-32.25,-22.25)	56
+numrange	&&	nummultirange	{[5,8),[26,)}	100
+numrange	&>	numrange	empty	0
+numrange	&>	nummultirange	{[-26,-23),[1,31)}	122
+numrange	>>	numrange	[34.25,37.25)	35
+numrange	>>	nummultirange	{[-33,-32)}	131
+numrange	-|-	numrange	[-55,-54)	0
+numrange	-|-	nummultirange	{[36,)}	0
+numrange	@>	numrange	[-26.25,-16.5]	29
+numrange	@>	nummultirange	{}	220
+numrange	<@	numrange	(-36,-26)	24
+numrange	<@	nummultirange	{[25,55)}	42
+numrange	=	numrange	[8.25,18.25)	1
+numrange	@>	numeric	48	37
+numrange	<<	numrange	[-51,-46.25]	8
+numrange	<<	nummultirange	{[15,18)}	103
+numrange	&<	numrange	(17,18.25]	110
+numrange	&<	nummultirange	{[-12,18),[-1,29)}	126
+numrange	&&	numrange	[41.5,44.5)	32
+numrange	&&	nummultirange	{[-26,)}	160
+numrange	&>	numrange	(43,53.5)	30
+numrange	&>	nummultirange	{}	0
+numrange	>>	numrange	empty	0
+numrange	>>	nummultirange	{(,8),[6,36),[-6,)}	0
+numrange	-|-	numrange	(-5,-3.25]	0
+numrange	-|-	nummultirange	{[21,51),[-3,-2)}	2
+numrange	@>	numrange	(-41.5,-40.25)	27
+numrange	@>	nummultirange	{[-11,19)}	21
+numrange	<@	numrange	(,-15.25)	78
+numrange	<@	nummultirange	{[-39,-9)}	47
+numrange	=	numrange	[45.5,46.25)	1
+numrange	@>	numeric	-38	33
+numrange	<<	numrange	(1,6]	77
+numrange	<<	nummultirange	{[-21,-19),[-38,-28),[14,17)}	29
+numrange	&<	numrange	(6,7]	86
+numrange	&<	nummultirange	{(,39)}	139
+numrange	&&	numrange	empty	0
+numrange	&&	nummultirange	{[-38,-36),[4,14),[12,15)}	69
+numrange	&>	numrange	empty	0
+numrange	&>	nummultirange	{[11,16),[-25,-20)}	121
+numrange	>>	numrange	[33.5,35]	37
+numrange	>>	nummultirange	{[-35,-34)}	135
+numrange	-|-	numrange	(29.5,39)	0
+numrange	-|-	nummultirange	{[16,)}	0
+numrange	@>	numrange	(13.5,14.25]	32
+numrange	@>	nummultirange	{(,8)}	16
+numrange	<@	numrange	[-49,-48.25)	17
+numrange	<@	nummultirange	{[27,),[11,14)}	61
+numrange	=	numrange	[54,57.5]	1
+numrange	@>	numeric	53	44
+numrange	<<	numrange	(-51.5,-21.25)	8
+numrange	<<	nummultirange	{[-6,-4)}	70
+numrange	&<	numrange	[29.25,59.5)	159
+numrange	&<	nummultirange	{(,18)}	108
+numrange	&&	numrange	empty	0
+numrange	&&	nummultirange	{[20,25)}	44
+numrange	&>	numrange	(2.25,7]	87
+numrange	&>	nummultirange	{(,15),[25,35)}	203
+numrange	>>	numrange	[23,25.5)	49
+numrange	>>	nummultirange	{[-31,-28),[-32,-30)}	125
+numrange	-|-	numrange	[36.25,39.5]	1
+numrange	-|-	nummultirange	{[-33,-32)}	1
+numrange	@>	numrange	(-11.5,19.25)	21
+numrange	@>	nummultirange	{}	220
+numrange	<@	numrange	[-47.5,-44.25)	20
+numrange	<@	nummultirange	{[-31,-21)}	23
+numrange	=	numrange	[-8.25,-6.5)	1
+numrange	@>	numeric	7	40
+numrange	<<	numrange	[-20.25,-17.25]	55
+numrange	<<	nummultirange	{[2,)}	79
+numrange	&<	numrange	[-23,-20.5]	54
+numrange	&<	nummultirange	{[-7,3)}	79
+numrange	&&	numrange	(30,33.5)	39
+numrange	&&	nummultirange	{}	0
+numrange	&>	numrange	[-32.5,-30.25]	134
+numrange	&>	nummultirange	{[17,22)}	63
+numrange	>>	numrange	(42.5,44.5]	27
+numrange	>>	nummultirange	{[20,25),[6,36),[-37,-36)}	35
+numrange	-|-	numrange	(-10.5,)	0
+numrange	-|-	nummultirange	{[5,)}	0
+numrange	@>	numrange	(-26.5,-21.5)	32
+numrange	@>	nummultirange	{}	220
+numrange	<@	numrange	[50,55]	21
+numrange	<@	nummultirange	{(,23),[0,),[-3,-1)}	220
+numrange	=	numrange	[-25.5,-23.25]	1
+numrange	@>	numeric	33	33
+numrange	<<	numrange	(50.5,60]	148
+numrange	<<	nummultirange	{[39,41),[12,15)}	94
+numrange	&<	numrange	empty	0
+numrange	&<	nummultirange	{}	0
+numrange	&&	numrange	empty	0
+numrange	&&	nummultirange	{[28,),[12,15)}	95
+numrange	&>	numrange	(-8.25,)	99
+numrange	&>	nummultirange	{[-36,-34),[-12,18),[-3,0)}	139
+numrange	>>	numrange	(-24.25,6)	78
+numrange	>>	nummultirange	{[-24,-23),[18,20),[3,13)}	60
+numrange	-|-	numrange	[20,22.25]	0
+numrange	-|-	nummultirange	{[2,7)}	0
+numrange	@>	numrange	(35.25,40.5)	28
+numrange	@>	nummultirange	{[-21,9),[30,33),[7,17)}	19
+numrange	<@	numrange	(33.5,34.25)	17
+numrange	<@	nummultirange	{}	17
+numrange	=	numrange	[-58,-56.25]	1
+numrange	@>	numeric	18	34
+numrange	<<	numrange	[-1.25,1.5]	76
+numrange	<<	nummultirange	{[27,30),[25,55),[35,40)}	118
+numrange	&<	numrange	(-44.25,-42)	24
+numrange	&<	nummultirange	{[8,11)}	94
+numrange	&&	numrange	[-32,-2.25)	74
+numrange	&&	nummultirange	{[-8,-3),[35,65)}	86
+numrange	&>	numrange	[-3,2.5]	96
+numrange	&>	nummultirange	{[-14,-9)}	103
+numrange	>>	numrange	[-39.5,-34)	135
+numrange	>>	nummultirange	{[14,15),[9,10),(,9)}	66
+numrange	-|-	numrange	(,48.5]	0
+numrange	-|-	nummultirange	{}	0
+numrange	@>	numrange	(39,42.5]	28
+numrange	@>	nummultirange	{[-3,-1),[-14,-13)}	30
+numrange	<@	numrange	[31,36.25]	21
+numrange	<@	nummultirange	{[32,34),[-28,-25),[17,47)}	47
+numrange	=	numrange	[8.25,18.25)	1
+numrange	@>	numeric	-11	38
+numrange	<<	numrange	[32.5,34]	132
+numrange	<<	nummultirange	{[-11,19),[34,37)}	65
+numrange	&<	numrange	[-54.5,-49.25)	11
+numrange	&<	nummultirange	{[-24,6),[13,18),[-11,-9)}	108
+numrange	&&	numrange	(-53,-23.25]	82
+numrange	&&	nummultirange	{(,-30)}	76
+numrange	&>	numrange	(22,23.5)	54
+numrange	&>	nummultirange	{[-14,-4)}	103
+numrange	>>	numrange	(49.25,79]	0
+numrange	>>	nummultirange	{[15,17)}	63
+numrange	-|-	numrange	(38,40.5]	0
+numrange	-|-	nummultirange	{}	0
+numrange	@>	numrange	[1,11]	28
+numrange	@>	nummultirange	{}	220
+numrange	<@	numrange	(,-1.5)	93
+numrange	<@	nummultirange	{}	17
+numrange	=	numrange	(-34.25,-4.5)	1
+numrange	@>	numeric	8	36
+numrange	<<	numrange	[-25.5,-23)	43
+numrange	<<	nummultirange	{[-31,-26)}	34
+numrange	&<	numrange	empty	0
+numrange	&<	nummultirange	{}	0
+numrange	&&	numrange	[32.5,33.5]	34
+numrange	&&	nummultirange	{}	0
+numrange	&>	numrange	(32.5,62]	37
+numrange	&>	nummultirange	{[-10,-8),[20,21)}	100
+numrange	>>	numrange	(,)	0
+numrange	>>	nummultirange	{}	0
+numrange	-|-	numrange	(,58.5)	0
+numrange	-|-	nummultirange	{(,-6)}	0
+numrange	@>	numrange	[36,46]	27
+numrange	@>	nummultirange	{[-28,-18)}	29
+numrange	<@	numrange	[-17,)	124
+numrange	<@	nummultirange	{}	17
+numrange	=	numrange	(-4,26.5]	1
+numrange	@>	numeric	-40	33
+numrange	=	numrange	empty	17
+int4multirange	<<	int4range	empty	0
+int4multirange	<<	int4multirange	{[3,8),(,25)}	0
+int4multirange	&<	int4range	[43,48)	133
+int4multirange	&<	int4multirange	{[6,36)}	112
+int4multirange	&&	int4range	[-27,-17)	79
+int4multirange	&&	int4multirange	{[-16,-15)}	79
+int4multirange	&>	int4range	[-5,)	51
+int4multirange	&>	int4multirange	{}	0
+int4multirange	>>	int4range	[-3,)	0
+int4multirange	>>	int4multirange	{}	0
+int4multirange	-|-	int4range	[-20,-19)	3
+int4multirange	-|-	int4multirange	{}	0
+int4multirange	@>	int4range	[-39,-37)	30
+int4multirange	@>	int4multirange	{[-3,7),[-21,-19)}	50
+int4multirange	<@	int4range	[-48,-18)	62
+int4multirange	<@	int4multirange	{}	50
+int4multirange	=	int4multirange	{[-13,17)}	1
+int4multirange	@>	int4	-14	82
+int4multirange	<<	int4range	(,-50)	0
+int4multirange	<<	int4multirange	{[-13,-11),[-31,-21)}	6
+int4multirange	&<	int4range	[29,39)	117
+int4multirange	&<	int4multirange	{[35,45),[-25,-24)}	131
+int4multirange	&&	int4range	[24,29)	71
+int4multirange	&&	int4multirange	{[-40,-37)}	34
+int4multirange	&>	int4range	[0,30)	45
+int4multirange	&>	int4multirange	{[22,27),[-14,-13),[13,15)}	73
+int4multirange	>>	int4range	empty	0
+int4multirange	>>	int4multirange	{[-9,1),[-10,),[-14,-9)}	0
+int4multirange	-|-	int4range	(,14)	0
+int4multirange	-|-	int4multirange	{[30,40),[-1,0)}	1
+int4multirange	@>	int4range	[37,38)	53
+int4multirange	@>	int4multirange	{[-18,-15)}	72
+int4multirange	<@	int4range	[26,56)	58
+int4multirange	<@	int4multirange	{[5,)}	84
+int4multirange	=	int4multirange	{}	50
+int4multirange	@>	int4	-55	26
+int4multirange	<<	int4range	(,)	0
+int4multirange	<<	int4multirange	{[-22,-17)}	11
+int4multirange	&<	int4range	(,8)	55
+int4multirange	&<	int4multirange	{[23,33),[-28,2)}	105
+int4multirange	&&	int4range	[6,36)	117
+int4multirange	&&	int4multirange	{[-11,-8),[-7,-4),[13,43)}	134
+int4multirange	&>	int4range	[-54,-53)	144
+int4multirange	&>	int4multirange	{[-12,-10),[-1,4)}	67
+int4multirange	>>	int4range	[-16,-11)	66
+int4multirange	>>	int4multirange	{[6,8)}	28
+int4multirange	-|-	int4range	[1,11)	4
+int4multirange	-|-	int4multirange	{}	0
+int4multirange	@>	int4range	[-28,)	9
+int4multirange	@>	int4multirange	{[10,15),[11,14),[16,46)}	32
+int4multirange	<@	int4range	[37,38)	50
+int4multirange	<@	int4multirange	{[33,35),(,35)}	162
+int4multirange	=	int4multirange	{[26,)}	1
+int4multirange	@>	int4	-38	33
+int4multirange	<<	int4range	(,)	0
+int4multirange	<<	int4multirange	{[36,38)}	112
+int4multirange	&<	int4range	[53,54)	137
+int4multirange	&<	int4multirange	{[-26,-16)}	15
+int4multirange	&&	int4range	[40,45)	50
+int4multirange	&&	int4multirange	{[-25,-24)}	63
+int4multirange	&>	int4range	[26,36)	12
+int4multirange	&>	int4multirange	{[-31,-1)}	119
+int4multirange	>>	int4range	empty	0
+int4multirange	>>	int4multirange	{}	0
+int4multirange	-|-	int4range	[-36,-34)	4
+int4multirange	-|-	int4multirange	{[5,15),[17,20),[37,39)}	0
+int4multirange	@>	int4range	[-52,-47)	26
+int4multirange	@>	int4multirange	{[-7,23)}	54
+int4multirange	<@	int4range	[-14,-13)	50
+int4multirange	<@	int4multirange	{[-40,-35)}	51
+int4multirange	=	int4multirange	{[22,27)}	1
+int4multirange	@>	int4	1	89
+int4multirange	<<	int4range	[44,54)	129
+int4multirange	<<	int4multirange	{[25,35),(,-30),[-20,-15)}	0
+int4multirange	&<	int4range	[9,39)	117
+int4multirange	&<	int4multirange	{[-4,1)}	40
+int4multirange	&&	int4range	[23,)	82
+int4multirange	&&	int4multirange	{(,28),[-2,-1),[33,)}	170
+int4multirange	&>	int4range	[-25,-23)	104
+int4multirange	&>	int4multirange	{[21,31)}	13
+int4multirange	>>	int4range	(,)	0
+int4multirange	>>	int4multirange	{[-31,-26),[21,26),[6,36)}	3
+int4multirange	-|-	int4range	[-11,-8)	10
+int4multirange	-|-	int4multirange	{(,21)}	0
+int4multirange	@>	int4range	[-29,-24)	52
+int4multirange	@>	int4multirange	{}	220
+int4multirange	<@	int4range	empty	50
+int4multirange	<@	int4multirange	{}	50
+int4multirange	=	int4multirange	{[3,17),[22,23)}	1
+int4multirange	@>	int4	-24	63
+int4multirange	<<	int4range	[-35,-30)	1
+int4multirange	<<	int4multirange	{[-35,-32)}	1
+int4multirange	&<	int4range	[-17,-16)	15
+int4multirange	&<	int4multirange	{[-33,-32)}	5
+int4multirange	&&	int4range	[44,54)	41
+int4multirange	&&	int4multirange	{[-37,-32)}	48
+int4multirange	&>	int4range	[-36,-6)	134
+int4multirange	&>	int4multirange	{}	0
+int4multirange	>>	int4range	[-37,-35)	130
+int4multirange	>>	int4multirange	{[-14,-9)}	58
+int4multirange	-|-	int4range	[52,55)	1
+int4multirange	-|-	int4multirange	{[8,)}	3
+int4multirange	@>	int4range	[-35,-30)	38
+int4multirange	@>	int4multirange	{}	220
+int4multirange	<@	int4range	[-3,27)	74
+int4multirange	<@	int4multirange	{[-23,7),[-35,-33),[-15,-12)}	75
+int4multirange	=	int4multirange	{}	50
+int4multirange	@>	int4	27	68
+int4multirange	<<	int4range	[-36,-34)	1
+int4multirange	<<	int4multirange	{[5,35),[-33,-30)}	4
+int4multirange	&<	int4range	(,)	170
+int4multirange	&<	int4multirange	{[-40,-35)}	1
+int4multirange	&&	int4range	[3,33)	118
+int4multirange	&&	int4multirange	{[-11,-9)}	88
+int4multirange	&>	int4range	[-32,-30)	121
+int4multirange	&>	int4multirange	{}	0
+int4multirange	>>	int4range	[29,31)	8
+int4multirange	>>	int4multirange	{[-36,-26),[-3,7)}	30
+int4multirange	-|-	int4range	(,)	0
+int4multirange	-|-	int4multirange	{[-9,-4),[19,29)}	1
+int4multirange	@>	int4range	[-28,-27)	56
+int4multirange	@>	int4multirange	{[32,42)}	45
+int4multirange	<@	int4range	[1,31)	72
+int4multirange	<@	int4multirange	{}	50
+int4multirange	=	int4multirange	{}	50
+int4multirange	@>	int4	-35	42
+int4multirange	<<	int4range	[-14,16)	17
+int4multirange	<<	int4multirange	{[-35,),[-24,-19),[-30,-29)}	1
+int4multirange	&<	int4range	[42,47)	132
+int4multirange	&<	int4multirange	{[4,7),[6,36),[5,7)}	112
+int4multirange	&&	int4range	[-33,-31)	47
+int4multirange	&&	int4multirange	{[-9,)}	144
+int4multirange	&>	int4range	[6,11)	33
+int4multirange	&>	int4multirange	{}	0
+int4multirange	>>	int4range	[-51,-21)	93
+int4multirange	>>	int4multirange	{[12,14),[1,11),[-39,-38)}	17
+int4multirange	-|-	int4range	[-40,-38)	3
+int4multirange	-|-	int4multirange	{[27,32)}	4
+int4multirange	@>	int4range	[32,42)	45
+int4multirange	@>	int4multirange	{[33,36),[16,21)}	48
+int4multirange	<@	int4range	[27,29)	50
+int4multirange	<@	int4multirange	{[-5,-4)}	50
+int4multirange	=	int4multirange	{[-23,-10),[22,27)}	1
+int4multirange	@>	int4	-35	42
+int4multirange	<<	int4range	(,)	0
+int4multirange	<<	int4multirange	{[-23,-21)}	10
+int4multirange	&<	int4range	[33,63)	138
+int4multirange	&<	int4multirange	{[39,49),[33,34),[-4,6)}	134
+int4multirange	&&	int4range	(,29)	159
+int4multirange	&&	int4multirange	{}	0
+int4multirange	&>	int4range	[28,58)	11
+int4multirange	&>	int4multirange	{[9,12)}	27
+int4multirange	>>	int4range	[8,11)	23
+int4multirange	>>	int4multirange	{(,23)}	12
+int4multirange	-|-	int4range	empty	0
+int4multirange	-|-	int4multirange	{(,63)}	0
+int4multirange	@>	int4range	empty	220
+int4multirange	@>	int4multirange	{[-17,-7),[18,28)}	39
+int4multirange	<@	int4range	[42,43)	50
+int4multirange	<@	int4multirange	{[-38,-33),[-39,-36)}	52
+int4multirange	=	int4multirange	{}	50
+int4multirange	@>	int4	-8	89
+int4multirange	<<	int4range	[14,)	70
+int4multirange	<<	int4multirange	{[-29,1),[-22,-17),[-33,-32)}	4
+int4multirange	&<	int4range	(,)	170
+int4multirange	&<	int4multirange	{[-1,0),[39,41)}	123
+int4multirange	&&	int4range	[56,58)	33
+int4multirange	&&	int4multirange	{[-33,-31),[-12,-2),[-10,20)}	145
+int4multirange	&>	int4range	[36,46)	3
+int4multirange	&>	int4multirange	{}	0
+int4multirange	>>	int4range	(,29)	11
+int4multirange	>>	int4multirange	{[30,31),[-7,-2)}	8
+int4multirange	-|-	int4range	[54,57)	0
+int4multirange	-|-	int4multirange	{}	0
+int4multirange	@>	int4range	[-1,4)	80
+int4multirange	@>	int4multirange	{[37,39),[8,9),[-9,1)}	32
+int4multirange	<@	int4range	[-2,3)	54
+int4multirange	<@	int4multirange	{[30,)}	60
+int4multirange	=	int4multirange	{[-34,-31)}	1
+int4multirange	@>	int4	-33	45
+int4multirange	<<	int4range	[46,56)	132
+int4multirange	<<	int4multirange	{[-24,-14)}	9
+int4multirange	&<	int4range	[51,53)	137
+int4multirange	&<	int4multirange	{[36,66)}	138
+int4multirange	&&	int4range	[-31,-28)	54
+int4multirange	&&	int4multirange	{[-40,-30),[-1,9)}	122
+int4multirange	&>	int4range	[11,14)	23
+int4multirange	&>	int4multirange	{[7,9),[8,11),[12,15)}	30
+int4multirange	>>	int4range	[35,36)	3
+int4multirange	>>	int4multirange	{(,-7),[26,28)}	11
+int4multirange	-|-	int4range	[-16,14)	1
+int4multirange	-|-	int4multirange	{[-15,-13)}	4
+int4multirange	@>	int4range	[-49,-48)	26
+int4multirange	@>	int4multirange	{[19,29),[-4,-1)}	51
+int4multirange	<@	int4range	[5,6)	50
+int4multirange	<@	int4multirange	{[-12,-7),[31,32),[2,32)}	71
+int4multirange	=	int4multirange	{(,29)}	1
+int4multirange	@>	int4	-43	26
+int4multirange	<<	int4range	[-50,-47)	0
+int4multirange	<<	int4multirange	{[-28,-26),(,42),[31,)}	0
+int4multirange	&<	int4range	[-42,-32)	5
+int4multirange	&<	int4multirange	{[32,42),[-9,-7),[-23,-20)}	126
+int4multirange	&&	int4range	[13,16)	89
+int4multirange	&&	int4multirange	{[16,46)}	96
+int4multirange	&>	int4range	[20,25)	13
+int4multirange	&>	int4multirange	{[-32,-22),[32,33),[14,17)}	121
+int4multirange	>>	int4range	(,)	0
+int4multirange	>>	int4multirange	{[0,1),[-18,),[-15,)}	0
+int4multirange	-|-	int4range	[-11,-9)	4
+int4multirange	-|-	int4multirange	{[6,11),[-10,),[34,44)}	2
+int4multirange	@>	int4range	(,)	2
+int4multirange	@>	int4multirange	{}	220
+int4multirange	<@	int4range	[-60,-50)	50
+int4multirange	<@	int4multirange	{[-38,-28),[4,5)}	55
+int4multirange	=	int4multirange	{[-20,-10)}	1
+int4multirange	@>	int4	9	87
+int4multirange	<<	int4range	[-2,28)	38
+int4multirange	<<	int4multirange	{}	0
+int4multirange	&<	int4range	[-46,-36)	1
+int4multirange	&<	int4multirange	{[-33,-28)}	7
+int4multirange	&&	int4range	[58,)	32
+int4multirange	&&	int4multirange	{[15,)}	97
+int4multirange	&>	int4range	[-18,-17)	85
+int4multirange	&>	int4multirange	{[-14,-13),[14,15)}	73
+int4multirange	>>	int4range	[13,18)	14
+int4multirange	>>	int4multirange	{[5,7)}	30
+int4multirange	-|-	int4range	[11,14)	3
+int4multirange	-|-	int4multirange	{[-6,-1),[-28,-27)}	3
+int4multirange	@>	int4range	(,-53)	26
+int4multirange	@>	int4multirange	{}	220
+int4multirange	<@	int4range	[58,60)	50
+int4multirange	<@	int4multirange	{[-17,-16),[22,23)}	51
+int4multirange	=	int4multirange	{[-35,-34)}	1
+int4multirange	@>	int4	11	87
+int4multirange	<<	int4range	(,-26)	0
+int4multirange	<<	int4multirange	{[-7,)}	33
+int4multirange	&<	int4range	(,40)	120
+int4multirange	&<	int4multirange	{}	0
+int4multirange	&&	int4range	(,)	170
+int4multirange	&&	int4multirange	{[-27,-22),[14,24),[4,7)}	126
+int4multirange	&>	int4range	[-4,-3)	51
+int4multirange	&>	int4multirange	{[7,9),[9,12),[29,32)}	30
+int4multirange	>>	int4range	(,59)	0
+int4multirange	>>	int4multirange	{[36,46),[27,29),(,33)}	0
+int4multirange	-|-	int4range	[-24,-21)	4
+int4multirange	-|-	int4multirange	{[5,8),[-8,-5)}	4
+int4multirange	@>	int4range	[-20,)	14
+int4multirange	@>	int4multirange	{[38,68)}	32
+int4multirange	<@	int4range	[-40,-35)	51
+int4multirange	<@	int4multirange	{[-23,7)}	74
+int4multirange	=	int4multirange	{[-36,-35),[8,38)}	1
+int4multirange	@>	int4	-23	65
+int4multirange	=	int4multirange	{}	50

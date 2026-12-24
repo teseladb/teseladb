@@ -7,7 +7,7 @@ use std::sync::Arc;
 use teseladb_crypto::rand::HmacDrbg;
 use teseladb_x509::{Certificate, VerifyOptions, verify_chain};
 
-use crate::config::{ClientConfig, ServerConfig, Version};
+use crate::config::{ClientConfig, ServerConfig, Verify, Version};
 use crate::keyschedule::{KeySchedule, Secret, TrafficKeys, next_traffic_secret};
 use crate::kx::Ephemeral;
 use crate::msgs::{self, hs};
@@ -561,10 +561,17 @@ impl Connection {
             .map(|e| Certificate::from_der(&e.der))
             .collect::<Result<_, _>>()
             .map_err(|_| Error::Local(Alert::BadCertificate))?;
-        let trust = match &self.role {
-            Role::Client(c) => &c.trust,
-            Role::Server(s) => &s.trust,
+        let (trust, verify) = match &self.role {
+            Role::Client(c) => (&c.trust, c.verify),
+            Role::Server(s) => (&s.trust, Verify::Chain),
         };
+        if verify == Verify::Nothing {
+            if certs.is_empty() {
+                return Err(Error::Local(Alert::DecodeError));
+            }
+            self.peer_chain = certs;
+            return Ok(());
+        }
         let opts = VerifyOptions {
             purpose,
             crls: &trust.crls,
@@ -578,7 +585,7 @@ impl Connection {
             anchors.extend(pinned.cloned());
         }
         verify_chain(leaf, rest, &anchors, &opts).map_err(Error::Certificate)?;
-        if let (Role::Client(_), Some(name)) = (&self.role, &self.server_name) {
+        if let (Verify::Full, Some(name)) = (verify, &self.server_name) {
             teseladb_x509::verify_hostname(leaf, name).map_err(Error::Certificate)?;
         }
         self.peer_chain = certs;

@@ -1,0 +1,32 @@
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b "x&c;"><!ENTITY c "y&#38;&lt;">]><a f=''&b;''>&b;</a>')
+!invalid XML document DETAIL: line 1: xmlParseStringEntityRef: no name
+!<!DOCTYPE a [<!ENTITY b "x&c;"><!ENTITY c "y&#38;&lt;">]><a f='&b;'>&b;</a>
+!                                                                  ^
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY b "x&c;"><!ENTITY c "y&#38;&lt;">]><a f=''&b;''>&b;</a>'::text::xml)
+!invalid XML content DETAIL: line 1: xmlParseStringEntityRef: no name
+!<!DOCTYPE a [<!ENTITY b "x&c;"><!ENTITY c "y&#38;&lt;">]><a f='&b;'>&b;</a>
+!                                                                  ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY b "x&c;"><!ENTITY c "y&#38;&lt;">]><a f=''&b;''>&b;</a>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: xmlParseStringEntityRef: no name
+!<!DOCTYPE a [<!ENTITY b "x&c;"><!ENTITY c "y&#38;&lt;">]><a f='&b;'>&b;</a>
+!                                                                  ^
+%%
+select xpath('/','<!DOCTYPE a [<!ELEMENT a (b|c)*><!ELEMENT b (#PCDATA|a)*><!ELEMENT c EMPTY><!ELEMENT d ANY><!ELEMENT e (a,b?,(c|d)+)>]><a> <b> </b> </a>'::text::xml)
+>{"<!DOCTYPE a [
+><!ELEMENT a (b | c)*>
+><!ELEMENT b (#PCDATA | a)*>
+><!ELEMENT c EMPTY>
+><!ELEMENT d ANY>
+><!ELEMENT e (a , b? , (c | d)+)>
+>]>
+><a> <b> </b> </a>
+>"}
+%%
+select xmlserialize(document '<?xml version="1.0" encoding="UTF-16"?><a>é</a>'::text::xml as text indent)
+><?xml version="1.0" encoding="UTF-16"?>
+><a>é</a>
+%%
+select xpath('id(//c)','<!DOCTYPE a [<!ATTLIST b i ID #IMPLIED>]><a><b i="a"/><b i="b"/><c>a</c><c> b  a</c></a>')
+>{"<b i=\"a\"/>","<b i=\"b\"/>"}

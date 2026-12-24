@@ -1,0 +1,65 @@
+create table t (a int4, b text);
+insert into t values (1, 'one'), (2, 'two');
+alter table t add column c int4;
+alter table t add column d int4 default 7;
+alter table t add column e int4 not null default 3 check (e > 2);
+alter table t add column b int4;
+alter table t add column if not exists b int4;
+alter table t add column f int4 not null;
+alter table t add column xmin int4;
+alter table t add column g unknown_type;
+\rel t
+select * from t;
+alter table t alter column a set not null;
+alter table t alter column c set not null;
+alter table t alter column nope set not null;
+alter table t alter column ctid set not null;
+alter table t alter column a drop not null;
+alter table t alter column a drop not null;
+alter table t alter column c set default 5;
+insert into t values (9, null, 5, 7, 3);
+alter table t alter column c drop default;
+alter table t alter column nope drop default;
+select * from t;
+alter table t drop column d;
+alter table t drop column d;
+alter table t drop column if exists d;
+alter table t drop column ctid;
+\rel t
+select * from t;
+alter table t add constraint pos check (a > 0);
+alter table t add constraint small check (a < 5);
+alter table t add constraint small check (a < 5) not valid;
+insert into t values (10, null, null, 3);
+alter table t validate constraint small;
+alter table t validate constraint nope;
+alter table t validate constraint pos;
+alter table t add constraint pos check (a > 1);
+alter table t add check (a > 0 and c is null) not valid;
+alter table t drop constraint nope;
+alter table t drop constraint if exists nope;
+alter table t drop constraint pos;
+\rel t
+alter table t add primary key (a);
+alter table t add primary key (b);
+alter table t alter column a drop not null;
+alter table t add unique (e);
+alter table t add unique (b, a);
+create unique index t_two on t (b);
+alter table t add constraint t_named unique using index t_two;
+\rel t
+create table ty (a int4 primary key, b text default '3', c varchar(5) check (length(c) < 5), g int4 generated always as (a * 2) stored);
+insert into ty values (1, '10', 'ab'), (2, '20', 'cd');
+create index ty_b on ty (b);
+alter table ty alter column b type int4;
+alter table ty alter column b type int4 using b::int4;
+alter table ty alter column b drop default;
+alter table ty alter column b type int4 using b::int4;
+alter table ty alter column a type int8;
+alter table ty alter column c type varchar(10);
+alter table ty alter column c type varchar(1);
+alter table ty alter column g type int8 using a;
+alter table ty alter column nope type int4;
+alter table ty alter column a type nope;
+\rel ty
+select * from ty;

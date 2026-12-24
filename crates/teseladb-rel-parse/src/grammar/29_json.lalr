@@ -1,0 +1,204 @@
+// The clauses of SQL/JSON.
+
+%type <List> json_passing_clause_opt
+json_passing_clause_opt
+    : PASSING json_arguments { $2 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> json_arguments
+json_arguments
+    : json_argument { vec![$1.unwrap_or_default()] }
+    | json_arguments ',' json_argument { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <Node> json_argument
+json_argument
+    : json_value_expr AS ColLabel { Some(JsonArgument { val: cast_opt($1)?, name: $3 }.into()) }
+    ;
+
+%type <Int> json_wrapper_behavior
+json_wrapper_behavior
+    : WITHOUT WRAPPER { JsonWrapper::JswNone as i32 }
+    | WITHOUT ARRAY WRAPPER { JsonWrapper::JswNone as i32 }
+    | WITH WRAPPER { JsonWrapper::JswUnconditional as i32 }
+    | WITH ARRAY WRAPPER { JsonWrapper::JswUnconditional as i32 }
+    | WITH CONDITIONAL ARRAY WRAPPER { JsonWrapper::JswConditional as i32 }
+    | WITH UNCONDITIONAL ARRAY WRAPPER { JsonWrapper::JswUnconditional as i32 }
+    | WITH CONDITIONAL WRAPPER { JsonWrapper::JswConditional as i32 }
+    | WITH UNCONDITIONAL WRAPPER { JsonWrapper::JswUnconditional as i32 }
+    | %empty { JsonWrapper::JswUnspec as i32 }
+    ;
+
+%type <Node> json_behavior
+json_behavior
+    : DEFAULT a_expr { Some(json_behavior(JsonBehaviorType::JsonBehaviorDefault, $2, @1).into()) }
+    | json_behavior_type { Some(json_behavior(enum_of($1)?, None, @1).into()) }
+    ;
+
+%type <Int> json_behavior_type
+json_behavior_type
+    : ERROR_P { JsonBehaviorType::JsonBehaviorError as i32 }
+    | NULL_P { JsonBehaviorType::JsonBehaviorNull as i32 }
+    | TRUE_P { JsonBehaviorType::JsonBehaviorTrue as i32 }
+    | FALSE_P { JsonBehaviorType::JsonBehaviorFalse as i32 }
+    | UNKNOWN { JsonBehaviorType::JsonBehaviorUnknown as i32 }
+    | EMPTY_P ARRAY { JsonBehaviorType::JsonBehaviorEmptyArray as i32 }
+    | EMPTY_P OBJECT_P { JsonBehaviorType::JsonBehaviorEmptyObject as i32 }
+    | EMPTY_P { JsonBehaviorType::JsonBehaviorEmptyArray as i32 }
+    ;
+
+%type <List> json_behavior_clause_opt
+json_behavior_clause_opt
+    : json_behavior ON EMPTY_P { vec![$1.unwrap_or_default(), Node::Null] }
+    | json_behavior ON ERROR_P { vec![Node::Null, $1.unwrap_or_default()] }
+    | json_behavior ON EMPTY_P json_behavior ON ERROR_P { vec![$1.unwrap_or_default(), $4.unwrap_or_default()] }
+    | %empty { vec![Node::Null, Node::Null] }
+    ;
+
+%type <Node> json_on_error_clause_opt
+json_on_error_clause_opt
+    : json_behavior ON ERROR_P { $1 }
+    | %empty { None }
+    ;
+
+%type <Node> json_value_expr
+json_value_expr
+    : a_expr json_format_clause_opt
+        { Some(json_value_expr($1, None, cast_opt($2)?).into()) }
+    ;
+
+%type <Node> json_format_clause
+json_format_clause
+    : FORMAT_LA JSON ENCODING name
+        {
+            let encoding = match text(&$4).to_ascii_lowercase().as_str() {
+                "utf8" => JsonEncoding::JsEncUtf8,
+                "utf16" => JsonEncoding::JsEncUtf16,
+                "utf32" => JsonEncoding::JsEncUtf32,
+                _ => {
+                    return Err(p.error(
+                        states::INVALID_PARAMETER_VALUE,
+                        format!("unrecognized JSON encoding: {}", text(&$4)),
+                        @4,
+                    ));
+                }
+            };
+            Some(json_format(JsonFormatType::JsFormatJson, encoding, @1).into())
+        }
+    | FORMAT_LA JSON { Some(json_format(JsonFormatType::JsFormatJson, JsonEncoding::JsEncDefault, @1).into()) }
+    ;
+
+%type <Node> json_format_clause_opt
+json_format_clause_opt
+    : json_format_clause { $1 }
+    | %empty { Some(json_format(JsonFormatType::JsFormatDefault, JsonEncoding::JsEncDefault, -1).into()) }
+    ;
+
+%type <Int> json_quotes_clause_opt
+json_quotes_clause_opt
+    : KEEP QUOTES ON SCALAR STRING_P { JsonQuotes::JsQuotesKeep as i32 }
+    | KEEP QUOTES { JsonQuotes::JsQuotesKeep as i32 }
+    | OMIT QUOTES ON SCALAR STRING_P { JsonQuotes::JsQuotesOmit as i32 }
+    | OMIT QUOTES { JsonQuotes::JsQuotesOmit as i32 }
+    | %empty { JsonQuotes::JsQuotesUnspec as i32 }
+    ;
+
+%type <Node> json_returning_clause_opt
+json_returning_clause_opt
+    : RETURNING Typename json_format_clause_opt
+        {
+            let mut n =
+                JsonOutput { type_name: $2, returning: Some(Box::new(JsonReturning::default())) };
+            need_mut(&mut n.returning)?.format = cast_opt($3)?;
+            Some(n.into())
+        }
+    | %empty { None }
+    ;
+
+%type <Int> json_predicate_type_constraint
+json_predicate_type_constraint
+    : JSON %prec UNBOUNDED { JsonValueType::JsTypeAny as i32 }
+    | JSON VALUE_P { JsonValueType::JsTypeAny as i32 }
+    | JSON ARRAY { JsonValueType::JsTypeArray as i32 }
+    | JSON OBJECT_P { JsonValueType::JsTypeObject as i32 }
+    | JSON SCALAR { JsonValueType::JsTypeScalar as i32 }
+    ;
+
+%type <Bool> json_key_uniqueness_constraint_opt
+json_key_uniqueness_constraint_opt
+    : WITH UNIQUE KEYS { true }
+    | WITH UNIQUE %prec UNBOUNDED { true }
+    | WITHOUT UNIQUE KEYS { false }
+    | WITHOUT UNIQUE %prec UNBOUNDED { false }
+    | %empty %prec UNBOUNDED { false }
+    ;
+
+%type <List> json_name_and_value_list
+json_name_and_value_list
+    : json_name_and_value { vec![$1.unwrap_or_default()] }
+    | json_name_and_value_list ',' json_name_and_value { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <Node> json_name_and_value
+json_name_and_value
+    : c_expr VALUE_P json_value_expr { json_key_value($1, $3)? }
+    | a_expr ':' json_value_expr { json_key_value($1, $3)? }
+    ;
+
+%type <Bool> json_object_constructor_null_clause_opt
+json_object_constructor_null_clause_opt
+    : NULL_P ON NULL_P { false }
+    | ABSENT ON NULL_P { true }
+    | %empty { false }
+    ;
+
+%type <Bool> json_array_constructor_null_clause_opt
+json_array_constructor_null_clause_opt
+    : NULL_P ON NULL_P { false }
+    | ABSENT ON NULL_P { true }
+    | %empty { true }
+    ;
+
+%type <List> json_value_expr_list
+json_value_expr_list
+    : json_value_expr { vec![$1.unwrap_or_default()] }
+    | json_value_expr_list ',' json_value_expr { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <Node> json_aggregate_func
+json_aggregate_func
+    : JSON_OBJECTAGG '(' json_name_and_value json_object_constructor_null_clause_opt
+        json_key_uniqueness_constraint_opt json_returning_clause_opt ')'
+        {
+            let mut n = JsonObjectAgg {
+                arg: cast_opt($3)?,
+                absent_on_null: $4,
+                unique: $5,
+                constructor: Some(Box::new(JsonAggConstructor::default())),
+            };
+            need_mut(&mut n.constructor)?.output = cast_opt($6)?;
+            need_mut(&mut n.constructor)?.agg_order = Vec::new();
+            need_mut(&mut n.constructor)?.location = @1;
+            Some(n.into())
+        }
+    | JSON_ARRAYAGG '(' json_value_expr json_array_aggregate_order_by_clause_opt
+        json_array_constructor_null_clause_opt json_returning_clause_opt ')'
+        {
+            let mut n = JsonArrayAgg {
+                arg: cast_opt($3)?,
+                absent_on_null: $5,
+                constructor: Some(Box::new(JsonAggConstructor::default())),
+            };
+            need_mut(&mut n.constructor)?.agg_order = $4;
+            need_mut(&mut n.constructor)?.output = cast_opt($6)?;
+            need_mut(&mut n.constructor)?.location = @1;
+            Some(n.into())
+        }
+    ;
+
+%type <List> json_array_aggregate_order_by_clause_opt
+json_array_aggregate_order_by_clause_opt
+    : ORDER BY sortby_list { $3 }
+    | %empty { Vec::new() }
+    ;

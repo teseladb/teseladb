@@ -1,0 +1,523 @@
+select '{{1,2,3},{4,5,6},{7,8,9}}'::int[];
+>{{1,2,3},{4,5,6},{7,8,9}}
+%%
+select ('{{1,2,3},{4,5,6},{7,8,9}}'::int[])[1:2][2];
+>{{1,2},{4,5}}
+%%
+select '[0:2][0:2]={{1,2,3},{4,5,6},{7,8,9}}'::int[];
+>[0:2][0:2]={{1,2,3},{4,5,6},{7,8,9}}
+%%
+select ('[0:2][0:2]={{1,2,3},{4,5,6},{7,8,9}}'::int[])[1:2][2];
+>{{5,6},{8,9}}
+%%
+SELECT ('{}'::int[])[1][2][3][4][5][6][7];
+!number of array dimensions (7) exceeds the maximum allowed (6)
+%%
+SELECT ('{{{1},{2},{3}},{{4},{5},{6}}}'::int[])[1][NULL][1];
+>
+%%
+SELECT ('{{{1},{2},{3}},{{4},{5},{6}}}'::int[])[1][NULL:1][1];
+>
+%%
+SELECT ('{{{1},{2},{3}},{{4},{5},{6}}}'::int[])[1][1:NULL][1];
+>
+%%
+SELECT ARRAY[[[[[['hello'],['world']]]]]];
+>{{{{{{hello},{world}}}}}}
+%%
+SELECT ARRAY[ARRAY['hello'],ARRAY['world']];
+>{{hello},{world}}
+%%
+SELECT '{1,null,3}'::int[];
+>{1,NULL,3}
+%%
+SELECT ARRAY[1,NULL,3];
+>{1,NULL,3}
+%%
+SELECT array_append(array[42], 6) AS "{42,6}";
+>{42,6}
+%%
+SELECT array_prepend(6, array[42]) AS "{6,42}";
+>{6,42}
+%%
+SELECT array_cat(ARRAY[1,2], ARRAY[3,4]) AS "{1,2,3,4}";
+>{1,2,3,4}
+%%
+SELECT array_cat(ARRAY[1,2], ARRAY[[3,4],[5,6]]) AS "{{1,2},{3,4},{5,6}}";
+>{{1,2},{3,4},{5,6}}
+%%
+SELECT array_cat(ARRAY[[3,4],[5,6]], ARRAY[1,2]) AS "{{3,4},{5,6},{1,2}}";
+>{{3,4},{5,6},{1,2}}
+%%
+SELECT array_position(ARRAY[1,2,3,4,5], 4);
+>4
+%%
+SELECT array_position(ARRAY[5,3,4,2,1], 4);
+>3
+%%
+SELECT array_position(ARRAY[[1,2],[3,4]], 3);
+!searching for elements in multidimensional arrays is not supported
+%%
+SELECT array_position(ARRAY['sun','mon','tue','wed','thu','fri','sat'], 'mon');
+>2
+%%
+SELECT array_position(ARRAY['sun','mon','tue','wed','thu','fri','sat'], 'sat');
+>7
+%%
+SELECT array_position(ARRAY['sun','mon','tue','wed','thu','fri','sat'], NULL);
+>
+%%
+SELECT array_position(ARRAY['sun','mon','tue','wed','thu',NULL,'fri','sat'], NULL);
+>6
+%%
+SELECT array_position(ARRAY['sun','mon','tue','wed','thu',NULL,'fri','sat'], 'sat');
+>8
+%%
+SELECT array_positions(NULL, 10);
+>
+%%
+SELECT array_positions(NULL, NULL::int);
+>
+%%
+SELECT array_positions(ARRAY[1,2,3,4,5,6,1,2,3,4,5,6], 4);
+>{4,10}
+%%
+SELECT array_positions(ARRAY[[1,2],[3,4]], 4);
+!searching for elements in multidimensional arrays is not supported
+%%
+SELECT array_positions(ARRAY[1,2,3,4,5,6,1,2,3,4,5,6], NULL);
+>{}
+%%
+SELECT array_positions(ARRAY[1,2,3,NULL,5,6,1,2,3,NULL,5,6], NULL);
+>{4,10}
+%%
+SELECT array_position('[2:4]={1,2,3}'::int[], 1);
+>2
+%%
+SELECT array_positions('[2:4]={1,2,3}'::int[], 1);
+>{2}
+%%
+SELECT NOT ARRAY[1.1,1.2,1.3] = ARRAY[1.1,1.2,1.3] AS "FALSE";
+>f
+%%
+SELECT ARRAY[1,2] || 3 AS "{1,2,3}";
+>{1,2,3}
+%%
+SELECT 0 || ARRAY[1,2] AS "{0,1,2}";
+>{0,1,2}
+%%
+SELECT 0 || ARRAY[1,2] || 3 AS "{0,1,2,3}";
+>{0,1,2,3}
+%%
+SELECT ARRAY[1,2,3]::text[]::int[]::float8[] AS "{1,2,3}";
+>{1,2,3}
+%%
+SELECT ARRAY[['a','bc'],['def','hijk']]::text[]::varchar[] AS "{{a,bc},{def,hijk}}";
+>{{a,bc},{def,hijk}}
+%%
+SELECT CAST(ARRAY[[[[[['a','bb','ccc']]]]]] as text[]) as "{{{{{{a,bb,ccc}}}}}}";
+>{{{{{{a,bb,ccc}}}}}}
+%%
+SELECT NULL::text[]::int[] AS "NULL";
+>
+%%
+select '{{1,{2}},{2,3}}'::text[];
+!malformed array literal: "{{1,{2}},{2,3}}" DETAIL: Multidimensional arrays must have sub-arrays with matching dimensions.
+%%
+select E'{{1,2},\\{2,3}}'::text[];
+!malformed array literal: "{{1,2},\{2,3}}" DETAIL: Multidimensional arrays must have sub-arrays with matching dimensions.
+%%
+select '{"a"b}'::text[];
+!malformed array literal: "{"a"b}" DETAIL: Incorrectly quoted array element.
+%%
+select '{a"b"}'::text[];
+!malformed array literal: "{a"b"}" DETAIL: Incorrectly quoted array element.
+%%
+select '{"a""b"}'::text[];
+!malformed array literal: "{"a""b"}" DETAIL: Incorrectly quoted array element.
+%%
+select '{{"1 2" x},{3}}'::text[];
+!malformed array literal: "{{"1 2" x},{3}}" DETAIL: Incorrectly quoted array element.
+%%
+select '{{"1 2"} x,{3}}'::text[];
+!malformed array literal: "{{"1 2"} x,{3}}" DETAIL: Unexpected array element.
+%%
+select '{}}'::text[];
+!malformed array literal: "{}}" DETAIL: Junk after closing right brace.
+%%
+select '{ }}'::text[];
+!malformed array literal: "{ }}" DETAIL: Junk after closing right brace.
+%%
+select '}{'::text[];
+!malformed array literal: "}{" DETAIL: Array value must start with "{" or dimension information.
+%%
+select '{foo{}}'::text[];
+!malformed array literal: "{foo{}}" DETAIL: Unexpected "{" character.
+%%
+select '{"foo"{}}'::text[];
+!malformed array literal: "{"foo"{}}" DETAIL: Unexpected "{" character.
+%%
+select '{foo,,bar}'::text[];
+!malformed array literal: "{foo,,bar}" DETAIL: Unexpected "," character.
+%%
+select '{{1},{{2}}}'::text[];
+!malformed array literal: "{{1},{{2}}}" DETAIL: Multidimensional arrays must have sub-arrays with matching dimensions.
+%%
+select '{{{1}},{2}}'::text[];
+!malformed array literal: "{{{1}},{2}}" DETAIL: Multidimensional arrays must have sub-arrays with matching dimensions.
+%%
+select '{{},{{}}}'::text[];
+!malformed array literal: "{{},{{}}}" DETAIL: Multidimensional arrays must have sub-arrays with matching dimensions.
+%%
+select '{{{}},{}}'::text[];
+!malformed array literal: "{{{}},{}}" DETAIL: Multidimensional arrays must have sub-arrays with matching dimensions.
+%%
+select '{{1},{}}'::text[];
+!malformed array literal: "{{1},{}}" DETAIL: Multidimensional arrays must have sub-arrays with matching dimensions.
+%%
+select '{{},{1}}'::text[];
+!malformed array literal: "{{},{1}}" DETAIL: Multidimensional arrays must have sub-arrays with matching dimensions.
+%%
+select '[1:0]={}'::int[];
+!upper bound cannot be less than lower bound
+%%
+select '[2147483646:2147483647]={1,2}'::int[];
+!array upper bound is too large: 2147483647
+%%
+select '[1:-1]={}'::int[];
+!upper bound cannot be less than lower bound
+%%
+select '[2]={1}'::int[];
+!malformed array literal: "[2]={1}" DETAIL: Specified array dimensions do not match array contents.
+%%
+select '[1:]={1}'::int[];
+!malformed array literal: "[1:]={1}" DETAIL: Missing array dimension value.
+%%
+select '[:1]={1}'::int[];
+!malformed array literal: "[:1]={1}" DETAIL: "[" must introduce explicitly-specified array dimensions.
+%%
+select array[];
+!cannot determine type of empty array HINT: Explicitly cast to the desired type, for example ARRAY[]::integer[].
+%%
+select '{{1,},{1},}'::text[];
+!malformed array literal: "{{1,},{1},}" DETAIL: Unexpected "}" character.
+%%
+select '{{1,},{1}}'::text[];
+!malformed array literal: "{{1,},{1}}" DETAIL: Unexpected "}" character.
+%%
+select '{{1,}}'::text[];
+!malformed array literal: "{{1,}}" DETAIL: Unexpected "}" character.
+%%
+select '{1,}'::text[];
+!malformed array literal: "{1,}" DETAIL: Unexpected "}" character.
+%%
+select '[21474836488:21474836489]={1,2}'::int[];
+!array bound is out of integer range
+%%
+select '[-2147483649:-2147483648]={1,2}'::int[];
+!array bound is out of integer range
+%%
+select '{}'::text[];
+>{}
+%%
+select '{{},{}}'::text[];
+>{}
+%%
+select '{{{1,2,3,4},{2,3,4,5}},{{3,4,5,6},{4,5,6,7}}}'::text[];
+>{{{1,2,3,4},{2,3,4,5}},{{3,4,5,6},{4,5,6,7}}}
+%%
+select '{null,n\ull,"null"}'::text[];
+>{NULL,"null","null"}
+%%
+select '{ ab\c , "ab\"c" }'::text[];
+>{abc,"ab\"c"}
+%%
+select '{ { "," } , { 3 } }'::text[];
+>{{","},{3}}
+%%
+select '  {   {  "  0 second  "   ,  0 second  }   }'::text[];
+>{{"  0 second  ","0 second"}}
+%%
+select array[]::text[];
+>{}
+%%
+select '[2]={1,7}'::int[];
+>{1,7}
+%%
+select '[0:1]={1.1,2.2}'::float8[];
+>[0:1]={1.1,2.2}
+%%
+select '[2147483646:2147483646]={1}'::int[];
+>[2147483646:2147483646]={1}
+%%
+select '[-2147483648:-2147483647]={1,2}'::int[];
+>[-2147483648:-2147483647]={1,2}
+%%
+select array_fill(null::integer, array[3,3],array[2,2]);
+>[2:4][2:4]={{NULL,NULL,NULL},{NULL,NULL,NULL},{NULL,NULL,NULL}}
+%%
+select array_fill(null::integer, array[3,3]);
+>{{NULL,NULL,NULL},{NULL,NULL,NULL},{NULL,NULL,NULL}}
+%%
+select array_fill(null::text, array[3,3],array[2,2]);
+>[2:4][2:4]={{NULL,NULL,NULL},{NULL,NULL,NULL},{NULL,NULL,NULL}}
+%%
+select array_fill(null::text, array[3,3]);
+>{{NULL,NULL,NULL},{NULL,NULL,NULL},{NULL,NULL,NULL}}
+%%
+select array_fill(7, array[3,3],array[2,2]);
+>[2:4][2:4]={{7,7,7},{7,7,7},{7,7,7}}
+%%
+select array_fill(7, array[3,3]);
+>{{7,7,7},{7,7,7},{7,7,7}}
+%%
+select array_fill('juhu'::text, array[3,3],array[2,2]);
+>[2:4][2:4]={{juhu,juhu,juhu},{juhu,juhu,juhu},{juhu,juhu,juhu}}
+%%
+select array_fill('juhu'::text, array[3,3]);
+>{{juhu,juhu,juhu},{juhu,juhu,juhu},{juhu,juhu,juhu}}
+%%
+select array_fill(1, null, array[2,2]);
+!dimension array or low bound array cannot be null
+%%
+select array_fill(1, array[2,2], null);
+!dimension array or low bound array cannot be null
+%%
+select array_fill(1, array[2,2], '{}');
+!wrong number of array subscripts DETAIL: Low bound array has different size than dimensions array.
+%%
+select array_fill(1, array[3,3], array[1,1,1]);
+!wrong number of array subscripts DETAIL: Low bound array has different size than dimensions array.
+%%
+select array_fill(1, array[1,2,null]);
+!dimension values cannot be null
+%%
+select array_fill(1, array[[1,2],[3,4]]);
+!wrong number of array subscripts DETAIL: Dimension array must be one dimensional.
+%%
+select array_length(array[1,2,3], 1);
+>3
+%%
+select array_length(array[[1,2,3], [4,5,6]], 0);
+>
+%%
+select array_length(array[[1,2,3], [4,5,6]], 1);
+>2
+%%
+select array_length(array[[1,2,3], [4,5,6]], 2);
+>3
+%%
+select array_length(array[[1,2,3], [4,5,6]], 3);
+>
+%%
+select cardinality(NULL::int[]);
+>
+%%
+select cardinality('{}'::int[]);
+>0
+%%
+select cardinality(array[1,2,3]);
+>3
+%%
+select cardinality('[2:4]={5,6,7}'::int[]);
+>3
+%%
+select cardinality('{{1,2}}'::int[]);
+>2
+%%
+select cardinality('{{1,2},{3,4},{5,6}}'::int[]);
+>6
+%%
+select cardinality('{{{1,9},{5,6}},{{2,3},{3,4}}}'::int[]);
+>8
+%%
+select unnest(array[1,2,3]);
+>1
+>2
+>3
+%%
+select * from unnest(array[1,2,3]);
+>1
+>2
+>3
+%%
+select unnest(array[1,2,3,4.5]::float8[]);
+>1
+>2
+>3
+>4.5
+%%
+select unnest(array[1,2,3,4.5]::numeric[]);
+>1
+>2
+>3
+>4.5
+%%
+select unnest(array[1,2,3,null,4,null,null,5,6]);
+>1
+>2
+>3
+>
+>4
+>
+>
+>5
+>6
+%%
+select unnest(array[1,2,3,null,4,null,null,5,6]::text[]);
+>1
+>2
+>3
+>
+>4
+>
+>
+>5
+>6
+%%
+select array_remove(array[1,2,2,3], 2);
+>{1,3}
+%%
+select array_remove(array[1,2,2,3], 5);
+>{1,2,2,3}
+%%
+select array_remove(array[1,NULL,NULL,3], NULL);
+>{1,3}
+%%
+select array_remove(array['A','CC','D','C','RR'], 'RR');
+>{A,CC,D,C}
+%%
+select array_remove(array[1.0, 2.1, 3.3], 1);
+>{2.1,3.3}
+%%
+select array_remove('{{1,2,2},{1,4,3}}', 2);
+!removing elements from multidimensional arrays is not supported
+%%
+select array_remove(array['X','X','X'], 'X') = '{}';
+>t
+%%
+select array_replace(array[1,2,5,4],5,3);
+>{1,2,3,4}
+%%
+select array_replace(array[1,2,5,4],5,NULL);
+>{1,2,NULL,4}
+%%
+select array_replace(array[1,2,NULL,4,NULL],NULL,5);
+>{1,2,5,4,5}
+%%
+select array_replace(array['A','B','DD','B'],'B','CC');
+>{A,CC,DD,CC}
+%%
+select array_replace(array[1,NULL,3],NULL,NULL);
+>{1,NULL,3}
+%%
+select array_replace(array['AB',NULL,'CDE'],NULL,'12');
+>{AB,12,CDE}
+%%
+SELECT width_bucket(5, ARRAY[3]);
+>1
+%%
+SELECT width_bucket(5, '{}');
+>0
+%%
+SELECT width_bucket(5, ARRAY[3, 4, NULL]);
+!thresholds array must not contain NULLs
+%%
+SELECT width_bucket(5, ARRAY[ARRAY[1, 2], ARRAY[3, 4]]);
+!thresholds must be one-dimensional array
+%%
+SELECT trim_array(ARRAY[1, 2, 3], -1);
+!number of elements to trim must be between 0 and 3
+%%
+SELECT trim_array(ARRAY[1, 2, 3], 10);
+!number of elements to trim must be between 0 and 3
+%%
+SELECT trim_array(ARRAY[]::int[], 1);
+!number of elements to trim must be between 0 and 0
+%%
+SELECT array_shuffle('{1,2,3,4,5,6}'::int[]) <@ '{1,2,3,4,5,6}';
+>t
+%%
+SELECT array_shuffle('{1,2,3,4,5,6}'::int[]) @> '{1,2,3,4,5,6}';
+>t
+%%
+SELECT array_dims(array_shuffle('[-1:2][2:3]={{1,2},{3,NULL},{5,6},{7,8}}'::int[]));
+>[-1:2][2:3]
+%%
+SELECT array_dims(array_shuffle('{{{1,2},{3,NULL}},{{5,6},{7,8}},{{9,10},{11,12}}}'::int[]));
+>[1:3][1:2][1:2]
+%%
+SELECT array_sample('{1,2,3,4,5,6}'::int[], 3) <@ '{1,2,3,4,5,6}';
+>t
+%%
+SELECT array_length(array_sample('{1,2,3,4,5,6}'::int[], 3), 1);
+>3
+%%
+SELECT array_dims(array_sample('[-1:2][2:3]={{1,2},{3,NULL},{5,6},{7,8}}'::int[], 3));
+>[1:3][2:3]
+%%
+SELECT array_dims(array_sample('{{{1,2},{3,NULL}},{{5,6},{7,8}},{{9,10},{11,12}}}'::int[], 2));
+>[1:2][1:2][1:2]
+%%
+SELECT array_sample('{1,2,3,4,5,6}'::int[], -1);
+!sample size must be between 0 and 6
+%%
+SELECT array_sample('{1,2,3,4,5,6}'::int[], 7);
+!sample size must be between 0 and 6
+%%
+SELECT array_reverse('{}'::int[]);
+>{}
+%%
+SELECT array_reverse('{1}'::int[]);
+>{1}
+%%
+SELECT array_reverse('{1,2}'::int[]);
+>{2,1}
+%%
+SELECT array_reverse('{1,2,3,NULL,4,5,6}'::int[]);
+>{6,5,4,NULL,3,2,1}
+%%
+SELECT array_reverse('{{1,2},{3,4},{5,6},{7,8}}'::int[]);
+>{{7,8},{5,6},{3,4},{1,2}}
+%%
+SELECT array_sort('{}'::int[]);
+>{}
+%%
+SELECT array_sort('{1}'::int[]);
+>{1}
+%%
+SELECT array_sort('{1,3,5,2,4,6}'::int[]);
+>{1,2,3,4,5,6}
+%%
+SELECT array_sort('{1.1,3.3,5.5,2.2,4.4,6.6}'::numeric[]);
+>{1.1,2.2,3.3,4.4,5.5,6.6}
+%%
+SELECT array_sort('{1.1,3.3,5.5,2.2,null,4.4,6.6}'::float8[], true);
+>{NULL,6.6,5.5,4.4,3.3,2.2,1.1}
+%%
+SELECT array_sort('{1.1,3.3,5.5,2.2,null,4.4,6.6}'::float8[], false);
+>{1.1,2.2,3.3,4.4,5.5,6.6,NULL}
+%%
+SELECT array_sort('{1.1,3.3,5.5,2.2,null,4.4,6.6}'::float8[], true, true);
+>{NULL,6.6,5.5,4.4,3.3,2.2,1.1}
+%%
+SELECT array_sort('{1.1,3.3,5.5,2.2,null,4.4,6.6}'::float8[], true, false);
+>{6.6,5.5,4.4,3.3,2.2,1.1,NULL}
+%%
+SELECT array_sort('{1.1,3.3,5.5,2.2,null,4.4,6.6}'::float8[], false, true);
+>{NULL,1.1,2.2,3.3,4.4,5.5,6.6}
+%%
+SELECT array_sort('{1.1,3.3,5.5,2.2,null,4.4,6.6}'::float8[], false, false);
+>{1.1,2.2,3.3,4.4,5.5,6.6,NULL}
+%%
+SELECT array_sort('{{1}}'::int[]);
+>{{1}}
+%%
+SELECT array_sort(ARRAY[[2,4],[2,1],[6,5]]);
+>{{2,1},{2,4},{6,5}}
+%%
+SELECT * FROM pg_input_error_info('{1,zed}', 'integer[]');
+>invalid input syntax for type integer: "zed" |        |      | 22P02
+%%
+SELECT array_sort('{{"1 2","3 4"}, {"1 -2","-1 4"}}'::int2vector[]);
+>{{"1 -2","-1 4"},{"1 2","3 4"}}

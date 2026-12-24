@@ -1,0 +1,2394 @@
+select xpath('/','<a:b:c/>'::text::xml)
+!could not parse XML document DETAIL: line 1: Failed to parse QName 'a:b:'
+!<a:b:c/>
+!    ^
+!line 1: Namespace prefix a on b:c is not defined
+!<a:b:c/>
+!      ^
+%%
+select xpath('/','<:a/>'::text::xml)
+!could not parse XML document DETAIL: line 1: Failed to parse QName ':a'
+!<:a/>
+!   ^
+%%
+select xpath('/','<a:/>'::text::xml)
+!could not parse XML document DETAIL: line 1: Failed to parse QName 'a:'
+!<a:/>
+!   ^
+%%
+select xpath('/','<a xmlns:b=''''/>'::text::xml)
+!could not parse XML document DETAIL: line 1: xmlns:b: Empty XML namespace is not allowed
+!<a xmlns:b=''/>
+!             ^
+%%
+select xpath('/','<a xmlns:xml=''x''/>'::text::xml)
+!could not parse XML document DETAIL: line 1: xml namespace prefix mapped to wrong URI
+!<a xmlns:xml='x'/>
+!                ^
+%%
+select xpath('/','<a xmlns:xmlns=''x''/>'::text::xml)
+!could not parse XML document DETAIL: line 1: redefinition of the xmlns prefix is forbidden
+!<a xmlns:xmlns='x'/>
+!                  ^
+%%
+select xpath('/','<a xmlns=''http://www.w3.org/2000/xmlns/''/>'::text::xml)
+!could not parse XML document DETAIL: line 1: reuse of the xmlns namespace name is forbidden
+!<a xmlns='http://www.w3.org/2000/xmlns/'/>
+!                                        ^
+%%
+select xpath('/','<a xmlns=''http://www.w3.org/XML/1998/namespace''/>'::text::xml)
+!could not parse XML document DETAIL: line 1: xml namespace URI cannot be the default namespace
+!<a xmlns='http://www.w3.org/XML/1998/namespace'/>
+!                                               ^
+%%
+select xpath('/','<a xmlns:b=''http://www.w3.org/XML/1998/namespace''/>'::text::xml)
+!could not parse XML document DETAIL: line 1: xml namespace URI mapped to wrong prefix
+!<a xmlns:b='http://www.w3.org/XML/1998/namespace'/>
+!                                                 ^
+%%
+select xpath('/','<a xmlns:b=''rel''/>'::text::xml)
+>{"<a xmlns:b=\"rel\"/>
+>"}
+%%
+select xpath('/','<a xmlns:b=''a b''/>'::text::xml)
+!could not parse XML document DETAIL: line 1: xmlns:b: 'a b' is not a valid URI
+!<a xmlns:b='a b'/>
+!                ^
+%%
+select xpath('/','<a xmlns:b=''http://a b''/>'::text::xml)
+!could not parse XML document DETAIL: line 1: xmlns:b: 'http://a b' is not a valid URI
+!<a xmlns:b='http://a b'/>
+!                       ^
+%%
+select xpath('/','<a xmlns=''%''/>'::text::xml)
+!could not parse XML document DETAIL: line 1: xmlns: '%' is not a valid URI
+!<a xmlns='%'/>
+!            ^
+%%
+select xpath('/','<a p:b=''1''/>'::text::xml)
+!could not parse XML document DETAIL: line 1: Namespace prefix p for b on a is not defined
+!<a p:b='1'/>
+!          ^
+%%
+select xpath('/','<a xmlns:p=''u'' xmlns:q=''u'' p:b=''1'' q:b=''2''/>'::text::xml)
+!could not parse XML document DETAIL: line 1: Namespaced Attribute b in 'u' redefined
+!<a xmlns:p='u' xmlns:q='u' p:b='1' q:b='2'/>
+!                                          ^
+%%
+select xpath('/','<a xmlns=''u:a'' xmlns=''u:b''/>'::text::xml)
+!invalid XML content DETAIL: line 1: Attribute xmlns redefined
+!<a xmlns='u:a' xmlns='u:b'/>
+!                          ^
+%%
+select xpath('/','<a xmlns:p=''u:a'' xmlns:p=''u:b''/>'::text::xml)
+!invalid XML content DETAIL: line 1: Attribute xmlns:p redefined
+!<a xmlns:p='u:a' xmlns:p='u:b'/>
+!                              ^
+%%
+select xpath('/','<?a:b c?><a/>'::text::xml)
+!could not parse XML document DETAIL: line 1: colons are forbidden from PI names 'a:b'
+!<?a:b c?><a/>
+!     ^
+%%
+select xpath('/','<a b=''1'' b=''2''/>'::text::xml)
+!invalid XML content DETAIL: line 1: Attribute b redefined
+!<a b='1' b='2'/>
+!              ^
+%%
+select xpath('/','<a xml:lang=''x'' xml:space=''bad''/>'::text::xml)
+~line 1: Invalid value "bad" for xml:space : "default" or "preserve" expected
+~<a xml:lang='x' xml:space='bad'/>
+~                               ^
+~line 1: Invalid value "bad" for xml:space : "default" or "preserve" expected
+~<a xml:lang='x' xml:space='bad'/>
+~                               ^
+>{"<a xml:lang=\"x\" xml:space=\"bad\"/>
+>"}
+%%
+select xpath('/','<a xml:space=''preserve''> <b/></a>'::text::xml)
+>{"<a xml:space=\"preserve\"> <b/></a>
+>"}
+%%
+select xpath('/','<a 1:b=''2''/>'::text::xml)
+!invalid XML content DETAIL: line 1: error parsing attribute name
+!<a 1:b='2'/>
+!   ^
+!line 1: attributes construct error
+!<a 1:b='2'/>
+!   ^
+!line 1: Couldn't find end of Start Tag a line 1
+!<a 1:b='2'/>
+!   ^
+%%
+select xpath('/','<a b:1=''2''/>'::text::xml)
+!could not parse XML document DETAIL: line 1: Failed to parse QName 'b:'
+!<a b:1='2'/>
+!     ^
+%%
+select xpath('/','<a:1/>'::text::xml)
+!could not parse XML document DETAIL: line 1: Failed to parse QName 'a:'
+!<a:1/>
+!   ^
+%%
+select xpath('/','<1/>'::text::xml)
+!invalid XML content DETAIL: line 1: StartTag: invalid element name
+!<1/>
+! ^
+%%
+select xpath('/','<a xmlns:p=''u:v''><p:b p:c=''&quot;&#9;&#10;&#13;é&lt;>''>é&amp;&gt;&#13;"	</p:b></a>'::text::xml)
+>{"<a xmlns:p=\"u:v\"><p:b p:c=\"&quot;&#9;&#10;&#13;é&lt;&gt;\">é&amp;&gt;&#13;\"	</p:b></a>
+>"}
+%%
+select xpath('/','<a b='' x	y
+z ''/>'::text::xml)
+>{"<a b=\" x y z \"/>
+>"}
+%%
+select xpath('/','<a><![CDATA[x<]]>y</a>'::text::xml)
+>{"<a><![CDATA[x<]]>y</a>
+>"}
+%%
+select xpath('/','<a>&lt;<!--c--><?p i?></a>'::text::xml)
+>{"<a>&lt;<!--c--><?p i?></a>
+>"}
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b "c">]><a>&b;</a>')
+><!DOCTYPE a [<!ENTITY b "c">]><a>&b;</a>
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY b "c">]><a>&b;</a>'::text::xml)
+>{"<!DOCTYPE a [
+><!ENTITY b \"c\">
+>]>
+><a>&b;</a>
+>"}
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY b "c">]><a>&b;</a>'::text::xml as text indent)
+><!DOCTYPE a [
+><!ENTITY b "c">
+>]>
+><a>c</a>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b "<c>d</c>e">]><a f=''&b;''>&b;</a>')
+!invalid XML document DETAIL: line 1: '<' in entity 'b' is not allowed in attributes values
+!<!DOCTYPE a [<!ENTITY b "<c>d</c>e">]><a f='&b;'>&b;</a>
+!                                               ^
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY b "<c>d</c>e">]><a f=''&b;''>&b;</a>'::text::xml)
+!invalid XML content DETAIL: line 1: '<' in entity 'b' is not allowed in attributes values
+!<!DOCTYPE a [<!ENTITY b "<c>d</c>e">]><a f='&b;'>&b;</a>
+!                                               ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY b "<c>d</c>e">]><a f=''&b;''>&b;</a>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: '<' in entity 'b' is not allowed in attributes values
+!<!DOCTYPE a [<!ENTITY b "<c>d</c>e">]><a f='&b;'>&b;</a>
+!                                               ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b "<c>d</c>e">]><a>1&b;2&b;</a>')
+><!DOCTYPE a [<!ENTITY b "<c>d</c>e">]><a>1&b;2&b;</a>
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY b "<c>d</c>e">]><a>1&b;2&b;</a>'::text::xml)
+>{"<!DOCTYPE a [
+><!ENTITY b \"<c>d</c>e\">
+>]>
+><a>1&b;2&b;</a>
+>"}
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY b "<c>d</c>e">]><a>1&b;2&b;</a>'::text::xml as text indent)
+><!DOCTYPE a [
+><!ENTITY b "<c>d</c>e">
+>]>
+><a>1<c>d</c>e2<c>d</c>e</a>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b "&c;"><!ENTITY c "&b;">]><a>&b;</a>')
+!invalid XML document DETAIL: line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!<!DOCTYPE a [<!ENTITY b "&c;"><!ENTITY c "&b;">]><a>&b;</a>
+!                                                       ^
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY b "&c;"><!ENTITY c "&b;">]><a>&b;</a>'::text::xml)
+!invalid XML content DETAIL: line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!<!DOCTYPE a [<!ENTITY b "&c;"><!ENTITY c "&b;">]><a>&b;</a>
+!                                                       ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY b "&c;"><!ENTITY c "&b;">]><a>&b;</a>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!&b;
+!   ^
+!line 1: Detected an entity reference loop
+!&c;
+!   ^
+!line 1: Detected an entity reference loop
+!<!DOCTYPE a [<!ENTITY b "&c;"><!ENTITY c "&b;">]><a>&b;</a>
+!                                                       ^
+%%
+select xmlparse(document '<!DOCTYPE a SYSTEM "x"><a>&b;</a>')
+><!DOCTYPE a SYSTEM "x"><a>&b;</a>
+%%
+select xpath('/','<!DOCTYPE a SYSTEM "x"><a>&b;</a>'::text::xml)
+>{"<!DOCTYPE a SYSTEM \"x\">
+><a>&b;</a>
+>"}
+%%
+select xmlserialize(document '<!DOCTYPE a SYSTEM "x"><a>&b;</a>'::text::xml as text indent)
+><!DOCTYPE a SYSTEM "x">
+><a>&b;</a>
+%%
+select xmlparse(document '<!DOCTYPE a PUBLIC "p" "x"><a>&b;</a>')
+><!DOCTYPE a PUBLIC "p" "x"><a>&b;</a>
+%%
+select xpath('/','<!DOCTYPE a PUBLIC "p" "x"><a>&b;</a>'::text::xml)
+>{"<!DOCTYPE a PUBLIC \"p\" \"x\">
+><a>&b;</a>
+>"}
+%%
+select xmlserialize(document '<!DOCTYPE a PUBLIC "p" "x"><a>&b;</a>'::text::xml as text indent)
+><!DOCTYPE a PUBLIC "p" "x">
+><a>&b;</a>
+%%
+select xmlparse(document '<!DOCTYPE a SYSTEM "x" [<!ENTITY b SYSTEM "y">]><a>&b;</a>')
+><!DOCTYPE a SYSTEM "x" [<!ENTITY b SYSTEM "y">]><a>&b;</a>
+%%
+select xpath('/','<!DOCTYPE a SYSTEM "x" [<!ENTITY b SYSTEM "y">]><a>&b;</a>'::text::xml)
+>{"<!DOCTYPE a SYSTEM \"x\" [
+><!ENTITY b SYSTEM \"y\">
+>]>
+><a>&b;</a>
+>"}
+%%
+select xmlserialize(document '<!DOCTYPE a SYSTEM "x" [<!ENTITY b SYSTEM "y">]><a>&b;</a>'::text::xml as text indent)
+><!DOCTYPE a SYSTEM "x" [
+><!ENTITY b SYSTEM "y">
+>]>
+><a/>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b SYSTEM "y">]><a c=''&b;''>&b;</a>')
+!invalid XML document DETAIL: line 1: Attribute references external entity 'b'
+!<!DOCTYPE a [<!ENTITY b SYSTEM "y">]><a c='&b;'>&b;</a>
+!                                              ^
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY b SYSTEM "y">]><a c=''&b;''>&b;</a>'::text::xml)
+!invalid XML content DETAIL: line 1: Attribute references external entity 'b'
+!<!DOCTYPE a [<!ENTITY b SYSTEM "y">]><a c='&b;'>&b;</a>
+!                                              ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY b SYSTEM "y">]><a c=''&b;''>&b;</a>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: Attribute references external entity 'b'
+!<!DOCTYPE a [<!ENTITY b SYSTEM "y">]><a c='&b;'>&b;</a>
+!                                              ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b SYSTEM "y" NDATA z><!NOTATION z SYSTEM "w">]><a c=''&b;''>&b;</a>')
+!invalid XML document DETAIL: line 1: Entity reference to unparsed entity b
+!<!DOCTYPE a [<!ENTITY b SYSTEM "y" NDATA z><!NOTATION z SYSTEM "w">]><a c='&b;'>
+!                                                                              ^
+!line 1: Entity reference to unparsed entity b
+!OCTYPE a [<!ENTITY b SYSTEM "y" NDATA z><!NOTATION z SYSTEM "w">]><a c='&b;'>&b;
+!                                                                               ^
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY b SYSTEM "y" NDATA z><!NOTATION z SYSTEM "w">]><a c=''&b;''>&b;</a>'::text::xml)
+!invalid XML content DETAIL: line 1: Entity reference to unparsed entity b
+!<!DOCTYPE a [<!ENTITY b SYSTEM "y" NDATA z><!NOTATION z SYSTEM "w">]><a c='&b;'>
+!                                                                              ^
+!line 1: Entity reference to unparsed entity b
+!OCTYPE a [<!ENTITY b SYSTEM "y" NDATA z><!NOTATION z SYSTEM "w">]><a c='&b;'>&b;
+!                                                                               ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY b SYSTEM "y" NDATA z><!NOTATION z SYSTEM "w">]><a c=''&b;''>&b;</a>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: Entity reference to unparsed entity b
+!<!DOCTYPE a [<!ENTITY b SYSTEM "y" NDATA z><!NOTATION z SYSTEM "w">]><a c='&b;'>
+!                                                                              ^
+!line 1: Entity reference to unparsed entity b
+!OCTYPE a [<!ENTITY b SYSTEM "y" NDATA z><!NOTATION z SYSTEM "w">]><a c='&b;'>&b;
+!                                                                               ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ELEMENT a (b|c)*><!ELEMENT b (#PCDATA|a)*><!ELEMENT c EMPTY><!ELEMENT d ANY><!ELEMENT e (a,b?,(c|d)+)>]><a> <b> </b> </a>')
+><!DOCTYPE a [<!ELEMENT a (b|c)*><!ELEMENT b (#PCDATA|a)*><!ELEMENT c EMPTY><!ELEMENT d ANY><!ELEMENT e (a,b?,(c|d)+)>]><a> <b> </b> </a>
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ELEMENT a (b|c)*><!ELEMENT b (#PCDATA|a)*><!ELEMENT c EMPTY><!ELEMENT d ANY><!ELEMENT e (a,b?,(c|d)+)>]><a> <b> </b> </a>'::text::xml as text indent)
+><!DOCTYPE a [
+><!ELEMENT a (b | c)*>
+><!ELEMENT b (#PCDATA | a)*>
+><!ELEMENT c EMPTY>
+><!ELEMENT d ANY>
+><!ELEMENT e (a , b? , (c | d)+)>
+>]>
+><a>
+>  <b> </b>
+></a>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b CDATA ''x'' c (y|z) ''z'' d ID #IMPLIED e NMTOKENS #REQUIRED f CDATA #FIXED ''g''>]><a d='' q '' e='' r  s ''/>')
+><!DOCTYPE a [<!ATTLIST a b CDATA 'x' c (y|z) 'z' d ID #IMPLIED e NMTOKENS #REQUIRED f CDATA #FIXED 'g'>]><a d=' q ' e=' r  s '/>
+%%
+select xpath('/','<!DOCTYPE a [<!ATTLIST a b CDATA ''x'' c (y|z) ''z'' d ID #IMPLIED e NMTOKENS #REQUIRED f CDATA #FIXED ''g''>]><a d='' q '' e='' r  s ''/>'::text::xml)
+>{"<!DOCTYPE a [
+><!ATTLIST a b CDATA \"x\">
+><!ATTLIST a c (y | z) \"z\">
+><!ATTLIST a d ID #IMPLIED>
+><!ATTLIST a e NMTOKENS #REQUIRED>
+><!ATTLIST a f CDATA #FIXED \"g\">
+>]>
+><a d=\"q\" e=\"r s\"/>
+>"}
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ATTLIST a b CDATA ''x'' c (y|z) ''z'' d ID #IMPLIED e NMTOKENS #REQUIRED f CDATA #FIXED ''g''>]><a d='' q '' e='' r  s ''/>'::text::xml as text indent)
+><!DOCTYPE a [
+><!ATTLIST a b CDATA "x">
+><!ATTLIST a c (y | z) "z">
+><!ATTLIST a d ID #IMPLIED>
+><!ATTLIST a e NMTOKENS #REQUIRED>
+><!ATTLIST a f CDATA #FIXED "g">
+>]>
+><a d="q" e="r s" b="x" c="z" f="g"/>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a xmlns CDATA ''u:x'' xmlns:p CDATA ''u:p'' p:c CDATA ''z''>]><a/>')
+><!DOCTYPE a [<!ATTLIST a xmlns CDATA 'u:x' xmlns:p CDATA 'u:p' p:c CDATA 'z'>]><a/>
+%%
+select xpath('/','<!DOCTYPE a [<!ATTLIST a xmlns CDATA ''u:x'' xmlns:p CDATA ''u:p'' p:c CDATA ''z''>]><a/>'::text::xml)
+>{"<!DOCTYPE a [
+><!ATTLIST a xmlns CDATA \"u:x\">
+><!ATTLIST a xmlns:p CDATA \"u:p\">
+><!ATTLIST a p:c CDATA \"z\">
+>]>
+><a xmlns=\"u:x\" xmlns:p=\"u:p\"/>
+>"}
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ATTLIST a xmlns CDATA ''u:x'' xmlns:p CDATA ''u:p'' p:c CDATA ''z''>]><a/>'::text::xml as text indent)
+><!DOCTYPE a [
+><!ATTLIST a xmlns CDATA "u:x">
+><!ATTLIST a xmlns:p CDATA "u:p">
+><!ATTLIST a p:c CDATA "z">
+>]>
+><a xmlns="u:x" xmlns:p="u:p" p:c="z"/>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY % p "<!ENTITY b ''c''>">%p;]><a>&b;</a>')
+><!DOCTYPE a [<!ENTITY % p "<!ENTITY b 'c'>">%p;]><a>&b;</a>
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY % p "<!ENTITY b ''c''>">%p;]><a>&b;</a>'::text::xml)
+>{"<!DOCTYPE a [
+><!ENTITY % p \"<!ENTITY b 'c'>\">
+><!ENTITY b \"c\">
+>]>
+><a>&b;</a>
+>"}
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY % p "<!ENTITY b ''c''>">%p;]><a>&b;</a>'::text::xml as text indent)
+><!DOCTYPE a [
+><!ENTITY % p "<!ENTITY b 'c'>">
+><!ENTITY b "c">
+>]>
+><a>c</a>
+%%
+select xmlparse(document '<!DOCTYPE a [%p;]><a>&b;</a>')
+!invalid XML document DETAIL: line 1: PEReference: %p; not found
+!<!DOCTYPE a [%p;]><a>&b;</a>
+!                ^
+%%
+select xpath('/','<!DOCTYPE a [%p;]><a>&b;</a>'::text::xml)
+!invalid XML content DETAIL: line 1: PEReference: %p; not found
+!<!DOCTYPE a [%p;]><a>&b;</a>
+!                ^
+%%
+select xmlserialize(document '<!DOCTYPE a [%p;]><a>&b;</a>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: PEReference: %p; not found
+!<!DOCTYPE a [%p;]><a>&b;</a>
+!                ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!-- c --><?p i?>]><a/>')
+><!DOCTYPE a [<!-- c --><?p i?>]><a/>
+%%
+select xpath('/','<!DOCTYPE a [<!-- c --><?p i?>]><a/>'::text::xml)
+>{"<!DOCTYPE a>
+><a/>
+>"}
+%%
+select xmlserialize(document '<!DOCTYPE a [<!-- c --><?p i?>]><a/>'::text::xml as text indent)
+><!DOCTYPE a>
+><a/>
+%%
+select xmlparse(document '<!DOCTYPE a [<!FOO>]><a/>')
+!invalid XML document DETAIL: line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!FOO>]><a/>
+!             ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!FOO>]><a/>
+!             ^
+!line 1: StartTag: invalid element name
+!<!DOCTYPE a [<!FOO>]><a/>
+!              ^
+!line 1: Extra content at the end of the document
+!<!DOCTYPE a [<!FOO>]><a/>
+!              ^
+%%
+select xpath('/','<!DOCTYPE a [<!FOO>]><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!FOO>]><a/>
+!             ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!FOO>]><a/>
+!             ^
+!line 1: StartTag: invalid element name
+!<!DOCTYPE a [<!FOO>]><a/>
+!              ^
+!line 1: Extra content at the end of the document
+!<!DOCTYPE a [<!FOO>]><a/>
+!              ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!FOO>]><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!FOO>]><a/>
+!             ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!FOO>]><a/>
+!             ^
+!line 1: StartTag: invalid element name
+!<!DOCTYPE a [<!FOO>]><a/>
+!              ^
+!line 1: Extra content at the end of the document
+!<!DOCTYPE a [<!FOO>]><a/>
+!              ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b>]><a/>')
+!invalid XML document DETAIL: line 1: Space required after the entity name
+!<!DOCTYPE a [<!ENTITY b>]><a/>
+!                       ^
+!line 1: Entity value required
+!<!DOCTYPE a [<!ENTITY b>]><a/>
+!                       ^
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY b>]><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: Space required after the entity name
+!<!DOCTYPE a [<!ENTITY b>]><a/>
+!                       ^
+!line 1: Entity value required
+!<!DOCTYPE a [<!ENTITY b>]><a/>
+!                       ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY b>]><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: Space required after the entity name
+!<!DOCTYPE a [<!ENTITY b>]><a/>
+!                       ^
+!line 1: Entity value required
+!<!DOCTYPE a [<!ENTITY b>]><a/>
+!                       ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b ''c'' x>]><a/>')
+!invalid XML document DETAIL: line 1: xmlParseEntityDecl: entity b not terminated
+!<!DOCTYPE a [<!ENTITY b 'c' x>]><a/>
+!                            ^
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY b ''c'' x>]><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: xmlParseEntityDecl: entity b not terminated
+!<!DOCTYPE a [<!ENTITY b 'c' x>]><a/>
+!                            ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY b ''c'' x>]><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: xmlParseEntityDecl: entity b not terminated
+!<!DOCTYPE a [<!ENTITY b 'c' x>]><a/>
+!                            ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b ''c''><!ENTITY b ''d''>]><a>&b;</a>')
+><!DOCTYPE a [<!ENTITY b 'c'><!ENTITY b 'd'>]><a>&b;</a>
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY b ''c''><!ENTITY b ''d''>]><a>&b;</a>'::text::xml)
+>{"<!DOCTYPE a [
+><!ENTITY b \"c\">
+>]>
+><a>&b;</a>
+>"}
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY b ''c''><!ENTITY b ''d''>]><a>&b;</a>'::text::xml as text indent)
+><!DOCTYPE a [
+><!ENTITY b "c">
+>]>
+><a>c</a>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ELEMENT>]><a/>')
+!invalid XML document DETAIL: line 1: Space required after 'ELEMENT'
+!<!DOCTYPE a [<!ELEMENT>]><a/>
+!                      ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT>]><a/>
+!                      ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT>]><a/>
+!                       ^
+%%
+select xpath('/','<!DOCTYPE a [<!ELEMENT>]><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: Space required after 'ELEMENT'
+!<!DOCTYPE a [<!ELEMENT>]><a/>
+!                      ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT>]><a/>
+!                      ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT>]><a/>
+!                       ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ELEMENT>]><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: Space required after 'ELEMENT'
+!<!DOCTYPE a [<!ELEMENT>]><a/>
+!                      ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT>]><a/>
+!                      ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT>]><a/>
+!                       ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ELEMENT a>]><a/>')
+!invalid XML document DETAIL: line 1: Space required after the element name
+!<!DOCTYPE a [<!ELEMENT a>]><a/>
+!                        ^
+!line 1: xmlParseElementDecl: 'EMPTY', 'ANY' or '(' expected
+!<!DOCTYPE a [<!ELEMENT a>]><a/>
+!                        ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT a>]><a/>
+!                        ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT a>]><a/>
+!                         ^
+%%
+select xpath('/','<!DOCTYPE a [<!ELEMENT a>]><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: Space required after the element name
+!<!DOCTYPE a [<!ELEMENT a>]><a/>
+!                        ^
+!line 1: xmlParseElementDecl: 'EMPTY', 'ANY' or '(' expected
+!<!DOCTYPE a [<!ELEMENT a>]><a/>
+!                        ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT a>]><a/>
+!                        ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT a>]><a/>
+!                         ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ELEMENT a>]><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: Space required after the element name
+!<!DOCTYPE a [<!ELEMENT a>]><a/>
+!                        ^
+!line 1: xmlParseElementDecl: 'EMPTY', 'ANY' or '(' expected
+!<!DOCTYPE a [<!ELEMENT a>]><a/>
+!                        ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT a>]><a/>
+!                        ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT a>]><a/>
+!                         ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ELEMENT a (b>]><a/>')
+!invalid XML document DETAIL: line 1: ContentDecl : ',' '|' or ')' expected
+!<!DOCTYPE a [<!ELEMENT a (b>]><a/>
+!                           ^
+%%
+select xpath('/','<!DOCTYPE a [<!ELEMENT a (b>]><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: ContentDecl : ',' '|' or ')' expected
+!<!DOCTYPE a [<!ELEMENT a (b>]><a/>
+!                           ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ELEMENT a (b>]><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: ContentDecl : ',' '|' or ')' expected
+!<!DOCTYPE a [<!ELEMENT a (b>]><a/>
+!                           ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>')
+!invalid XML document DETAIL: line 1: xmlParseElementChildrenContentDecl : ',' expected
+!<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>
+!                             ^
+!line 1: expected '>'
+!<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>
+!                             ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>
+!                             ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>
+!                             ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>
+!                             ^
+%%
+select xpath('/','<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: xmlParseElementChildrenContentDecl : ',' expected
+!<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>
+!                             ^
+!line 1: expected '>'
+!<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>
+!                             ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>
+!                             ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>
+!                             ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>
+!                             ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: xmlParseElementChildrenContentDecl : ',' expected
+!<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>
+!                             ^
+!line 1: expected '>'
+!<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>
+!                             ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>
+!                             ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>
+!                             ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>
+!                             ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b>]><a/>')
+!invalid XML document DETAIL: line 1: Space required after the attribute name
+!<!DOCTYPE a [<!ATTLIST a b>]><a/>
+!                          ^
+%%
+select xpath('/','<!DOCTYPE a [<!ATTLIST a b>]><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: Space required after the attribute name
+!<!DOCTYPE a [<!ATTLIST a b>]><a/>
+!                          ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ATTLIST a b>]><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: Space required after the attribute name
+!<!DOCTYPE a [<!ATTLIST a b>]><a/>
+!                          ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b CDATA>]><a/>')
+!invalid XML document DETAIL: line 1: Space required after the attribute type
+!<!DOCTYPE a [<!ATTLIST a b CDATA>]><a/>
+!                                ^
+%%
+select xpath('/','<!DOCTYPE a [<!ATTLIST a b CDATA>]><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: Space required after the attribute type
+!<!DOCTYPE a [<!ATTLIST a b CDATA>]><a/>
+!                                ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ATTLIST a b CDATA>]><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: Space required after the attribute type
+!<!DOCTYPE a [<!ATTLIST a b CDATA>]><a/>
+!                                ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>')
+!invalid XML document DETAIL: line 1: AttValue: " or ' expected
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+!line 1: Attribute default value declaration error
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+!line 1: Space required after the attribute default value
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+%%
+select xpath('/','<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: AttValue: " or ' expected
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+!line 1: Attribute default value declaration error
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+!line 1: Space required after the attribute default value
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: AttValue: " or ' expected
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+!line 1: Attribute default value declaration error
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+!line 1: Space required after the attribute default value
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ATTLIST a b CDATA x>]><a/>
+!                                 ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!NOTATION z>]><a/>')
+!invalid XML document DETAIL: line 1: Space required after the NOTATION name'
+!<!DOCTYPE a [<!NOTATION z>]><a/>
+!                         ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!NOTATION z>]><a/>
+!                         ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!NOTATION z>]><a/>
+!                          ^
+%%
+select xpath('/','<!DOCTYPE a [<!NOTATION z>]><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: Space required after the NOTATION name'
+!<!DOCTYPE a [<!NOTATION z>]><a/>
+!                         ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!NOTATION z>]><a/>
+!                         ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!NOTATION z>]><a/>
+!                          ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!NOTATION z>]><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: Space required after the NOTATION name'
+!<!DOCTYPE a [<!NOTATION z>]><a/>
+!                         ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!NOTATION z>]><a/>
+!                         ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!NOTATION z>]><a/>
+!                          ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!NOTATION z PUBLIC "w">]><a/>')
+><!DOCTYPE a [<!NOTATION z PUBLIC "w">]><a/>
+%%
+select xpath('/','<!DOCTYPE a [<!NOTATION z PUBLIC "w">]><a/>'::text::xml)
+>{"<!DOCTYPE a [
+><!NOTATION z PUBLIC \"w\" >
+>]>
+><a/>
+>"}
+%%
+select xmlserialize(document '<!DOCTYPE a [<!NOTATION z PUBLIC "w">]><a/>'::text::xml as text indent)
+><!DOCTYPE a [
+><!NOTATION z PUBLIC "w" >
+>]>
+><a/>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ELEMENT a (#PCDATA)>')
+!invalid XML document DETAIL: line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA)>
+!                                   ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA)>
+!                                   ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA)>
+!                                   ^
+%%
+select xpath('/','<!DOCTYPE a [<!ELEMENT a (#PCDATA)>'::text::xml)
+!invalid XML content DETAIL: line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA)>
+!                                   ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA)>
+!                                   ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA)>
+!                                   ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ELEMENT a (#PCDATA)>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA)>
+!                                   ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA)>
+!                                   ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA)>
+!                                   ^
+%%
+select xmlparse(document '<!DOCTYPE a [ x ]><a/>')
+!invalid XML document DETAIL: line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [ x ]><a/>
+!              ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [ x ]><a/>
+!              ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [ x ]><a/>
+!              ^
+%%
+select xpath('/','<!DOCTYPE a [ x ]><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [ x ]><a/>
+!              ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [ x ]><a/>
+!              ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [ x ]><a/>
+!              ^
+%%
+select xmlserialize(document '<!DOCTYPE a [ x ]><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [ x ]><a/>
+!              ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [ x ]><a/>
+!              ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [ x ]><a/>
+!              ^
+%%
+select xmlparse(document '<!DOCTYPE a x><a/>')
+!invalid XML document DETAIL: line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a x><a/>
+!            ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a x><a/>
+!             ^
+%%
+select xpath('/','<!DOCTYPE a x><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a x><a/>
+!            ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a x><a/>
+!             ^
+%%
+select xmlserialize(document '<!DOCTYPE a x><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a x><a/>
+!            ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a x><a/>
+!             ^
+%%
+select xmlparse(document '<!DOCTYPE><a/>')
+!invalid XML document DETAIL: line 1: xmlParseDocTypeDecl : no DOCTYPE name !
+!<!DOCTYPE><a/>
+!         ^
+%%
+select xpath('/','<!DOCTYPE><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: xmlParseDocTypeDecl : no DOCTYPE name !
+!<!DOCTYPE><a/>
+!         ^
+%%
+select xmlserialize(document '<!DOCTYPE><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: xmlParseDocTypeDecl : no DOCTYPE name !
+!<!DOCTYPE><a/>
+!         ^
+%%
+select xmlparse(document '<!DOCTYPE a><!DOCTYPE a><a/>')
+!invalid XML document DETAIL: line 1: StartTag: invalid element name
+!<!DOCTYPE a><!DOCTYPE a><a/>
+!             ^
+!line 1: Extra content at the end of the document
+!<!DOCTYPE a><!DOCTYPE a><a/>
+!             ^
+%%
+select xpath('/','<!DOCTYPE a><!DOCTYPE a><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: StartTag: invalid element name
+!<!DOCTYPE a><!DOCTYPE a><a/>
+!             ^
+!line 1: Extra content at the end of the document
+!<!DOCTYPE a><!DOCTYPE a><a/>
+!             ^
+%%
+select xmlserialize(document '<!DOCTYPE a><!DOCTYPE a><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: StartTag: invalid element name
+!<!DOCTYPE a><!DOCTYPE a><a/>
+!             ^
+!line 1: Extra content at the end of the document
+!<!DOCTYPE a><!DOCTYPE a><a/>
+!             ^
+%%
+select xmlparse(document '<!DOCTYPE a SYSTEM><a/>')
+!invalid XML document DETAIL: line 1: Space required after 'SYSTEM'
+!<!DOCTYPE a SYSTEM><a/>
+!                  ^
+!line 1: SystemLiteral " or ' expected
+!<!DOCTYPE a SYSTEM><a/>
+!                  ^
+!line 1: SYSTEM or PUBLIC, the URI is missing
+!<!DOCTYPE a SYSTEM><a/>
+!                  ^
+%%
+select xpath('/','<!DOCTYPE a SYSTEM><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: Space required after 'SYSTEM'
+!<!DOCTYPE a SYSTEM><a/>
+!                  ^
+!line 1: SystemLiteral " or ' expected
+!<!DOCTYPE a SYSTEM><a/>
+!                  ^
+!line 1: SYSTEM or PUBLIC, the URI is missing
+!<!DOCTYPE a SYSTEM><a/>
+!                  ^
+%%
+select xmlserialize(document '<!DOCTYPE a SYSTEM><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: Space required after 'SYSTEM'
+!<!DOCTYPE a SYSTEM><a/>
+!                  ^
+!line 1: SystemLiteral " or ' expected
+!<!DOCTYPE a SYSTEM><a/>
+!                  ^
+!line 1: SYSTEM or PUBLIC, the URI is missing
+!<!DOCTYPE a SYSTEM><a/>
+!                  ^
+%%
+select xmlparse(document '<!DOCTYPE a PUBLIC "x"><a/>')
+!invalid XML document DETAIL: line 1: Space required after the Public Identifier
+!<!DOCTYPE a PUBLIC "x"><a/>
+!                      ^
+!line 1: SystemLiteral " or ' expected
+!<!DOCTYPE a PUBLIC "x"><a/>
+!                      ^
+!line 1: SYSTEM or PUBLIC, the URI is missing
+!<!DOCTYPE a PUBLIC "x"><a/>
+!                      ^
+%%
+select xpath('/','<!DOCTYPE a PUBLIC "x"><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: Space required after the Public Identifier
+!<!DOCTYPE a PUBLIC "x"><a/>
+!                      ^
+!line 1: SystemLiteral " or ' expected
+!<!DOCTYPE a PUBLIC "x"><a/>
+!                      ^
+!line 1: SYSTEM or PUBLIC, the URI is missing
+!<!DOCTYPE a PUBLIC "x"><a/>
+!                      ^
+%%
+select xmlserialize(document '<!DOCTYPE a PUBLIC "x"><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: Space required after the Public Identifier
+!<!DOCTYPE a PUBLIC "x"><a/>
+!                      ^
+!line 1: SystemLiteral " or ' expected
+!<!DOCTYPE a PUBLIC "x"><a/>
+!                      ^
+!line 1: SYSTEM or PUBLIC, the URI is missing
+!<!DOCTYPE a PUBLIC "x"><a/>
+!                      ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b "<c>">]><a>&b;</a>')
+!invalid XML document DETAIL: line 1: Premature end of data in tag c line 1
+!<c>
+!   ^
+!line 1: Entity 'b' failed to parse
+!<!DOCTYPE a [<!ENTITY b "<c>">]><a>&b;</a>
+!                                      ^
+%%
+select xmlparse(content '<!DOCTYPE a [<!ENTITY b "<c>">]><a>&b;</a>')
+!invalid XML content DETAIL: line 1: Premature end of data in tag c line 1
+!<c>
+!   ^
+!line 1: Entity 'b' failed to parse
+!<!DOCTYPE a [<!ENTITY b "<c>">]><a>&b;</a>
+!                                      ^
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY b "<c>">]><a>&b;</a>'::text::xml)
+!invalid XML content DETAIL: line 1: Premature end of data in tag c line 1
+!<c>
+!   ^
+!line 1: Entity 'b' failed to parse
+!<!DOCTYPE a [<!ENTITY b "<c>">]><a>&b;</a>
+!                                      ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY b "<c>">]><a>&b;</a>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: Premature end of data in tag c line 1
+!<c>
+!   ^
+!line 1: Entity 'b' failed to parse
+!<!DOCTYPE a [<!ENTITY b "<c>">]><a>&b;</a>
+!                                      ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b "</c>">]><a>&b;</a>')
+!invalid XML document DETAIL: line 1: chunk is not well balanced
+!</c>
+!^
+!line 1: Entity 'b' failed to parse
+!<!DOCTYPE a [<!ENTITY b "</c>">]><a>&b;</a>
+!                                       ^
+%%
+select xmlparse(content '<!DOCTYPE a [<!ENTITY b "</c>">]><a>&b;</a>')
+!invalid XML content DETAIL: line 1: chunk is not well balanced
+!</c>
+!^
+!line 1: Entity 'b' failed to parse
+!<!DOCTYPE a [<!ENTITY b "</c>">]><a>&b;</a>
+!                                       ^
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY b "</c>">]><a>&b;</a>'::text::xml)
+!invalid XML content DETAIL: line 1: chunk is not well balanced
+!</c>
+!^
+!line 1: Entity 'b' failed to parse
+!<!DOCTYPE a [<!ENTITY b "</c>">]><a>&b;</a>
+!                                       ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY b "</c>">]><a>&b;</a>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: chunk is not well balanced
+!</c>
+!^
+!line 1: Entity 'b' failed to parse
+!<!DOCTYPE a [<!ENTITY b "</c>">]><a>&b;</a>
+!                                       ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b "<c/>&#38;d;">]><a>&b;</a>')
+!invalid XML document DETAIL: line 1: Entity 'd' not defined
+!<c/>&d;
+!       ^
+!line 1: Entity 'b' failed to parse
+!<!DOCTYPE a [<!ENTITY b "<c/>&#38;d;">]><a>&b;</a>
+!                                              ^
+%%
+select xmlparse(content '<!DOCTYPE a [<!ENTITY b "<c/>&#38;d;">]><a>&b;</a>')
+!invalid XML content DETAIL: line 1: Entity 'd' not defined
+!<c/>&d;
+!       ^
+!line 1: Entity 'b' failed to parse
+!<!DOCTYPE a [<!ENTITY b "<c/>&#38;d;">]><a>&b;</a>
+!                                              ^
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY b "<c/>&#38;d;">]><a>&b;</a>'::text::xml)
+!invalid XML content DETAIL: line 1: Entity 'd' not defined
+!<c/>&d;
+!       ^
+!line 1: Entity 'b' failed to parse
+!<!DOCTYPE a [<!ENTITY b "<c/>&#38;d;">]><a>&b;</a>
+!                                              ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY b "<c/>&#38;d;">]><a>&b;</a>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: Entity 'd' not defined
+!<c/>&d;
+!       ^
+!line 1: Entity 'b' failed to parse
+!<!DOCTYPE a [<!ENTITY b "<c/>&#38;d;">]><a>&b;</a>
+!                                              ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b "<p:c/>">]><a>&b;</a>')
+><!DOCTYPE a [<!ENTITY b "<p:c/>">]><a>&b;</a>
+%%
+select xmlparse(content '<!DOCTYPE a [<!ENTITY b "<p:c/>">]><a>&b;</a>')
+><!DOCTYPE a [<!ENTITY b "<p:c/>">]><a>&b;</a>
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY b "<p:c/>">]><a>&b;</a>'::text::xml)
+!could not parse XML document DETAIL: line 1: Namespace prefix p on c is not defined
+!<p:c/>
+!    ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY b "<p:c/>">]><a>&b;</a>'::text::xml as text indent)
+><!DOCTYPE a [
+><!ENTITY b "<p:c/>">
+>]>
+><a>
+>  <p:c/>
+></a>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b "<p:c/>">]><a xmlns:p=''u:v''>&b;&b;</a>')
+><!DOCTYPE a [<!ENTITY b "<p:c/>">]><a xmlns:p='u:v'>&b;&b;</a>
+%%
+select xmlparse(content '<!DOCTYPE a [<!ENTITY b "<p:c/>">]><a xmlns:p=''u:v''>&b;&b;</a>')
+><!DOCTYPE a [<!ENTITY b "<p:c/>">]><a xmlns:p='u:v'>&b;&b;</a>
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY b "<p:c/>">]><a xmlns:p=''u:v''>&b;&b;</a>'::text::xml)
+~line 1: Namespace prefix p was not found
+~<p:c/>
+~    ^
+>{"<!DOCTYPE a [
+><!ENTITY b \"<p:c/>\">
+>]>
+><a xmlns:p=\"u:v\">&b;&b;</a>
+>"}
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY b "<p:c/>">]><a xmlns:p=''u:v''>&b;&b;</a>'::text::xml as text indent)
+><!DOCTYPE a [
+><!ENTITY b "<p:c/>">
+>]>
+><a xmlns:p="u:v">
+>  <c/>
+>  <c/>
+></a>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b "x&b;">]><a c=''&b;''/>')
+!invalid XML document DETAIL: line 1: Detected an entity reference loop
+!<!DOCTYPE a [<!ENTITY b "x&b;">]><a c='&b;'/>
+!                                          ^
+%%
+select xmlparse(content '<!DOCTYPE a [<!ENTITY b "x&b;">]><a c=''&b;''/>')
+!invalid XML content DETAIL: line 1: Detected an entity reference loop
+!<!DOCTYPE a [<!ENTITY b "x&b;">]><a c='&b;'/>
+!                                          ^
+%%
+select xpath('/','<!DOCTYPE a [<!ENTITY b "x&b;">]><a c=''&b;''/>'::text::xml)
+!invalid XML content DETAIL: line 1: Detected an entity reference loop
+!<!DOCTYPE a [<!ENTITY b "x&b;">]><a c='&b;'/>
+!                                          ^
+%%
+select xmlserialize(document '<!DOCTYPE a [<!ENTITY b "x&b;">]><a c=''&b;''/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: Detected an entity reference loop
+!<!DOCTYPE a [<!ENTITY b "x&b;">]><a c='&b;'/>
+!                                          ^
+%%
+select xmlparse(document '<?xml version="1.0" encoding="latin1"?><a>é</a>')
+><a>é</a>
+%%
+select xmlparse(content '<?xml version="1.0" encoding="latin1"?><a>é</a>')
+><a>é</a>
+%%
+select xpath('/','<?xml version="1.0" encoding="latin1"?><a>é</a>'::text::xml)
+>{"<a>é</a>
+>"}
+%%
+select xmlserialize(document '<?xml version="1.0" encoding="latin1"?><a>é</a>'::text::xml as text indent)
+><?xml version="1.0" encoding="UTF-8"?>
+><a>é</a>
+%%
+select xmlparse(document '<?xml version="1.0" encoding="UTF-16"?><a>é</a>')
+><a>é</a>
+%%
+select xmlparse(content '<?xml version="1.0" encoding="UTF-16"?><a>é</a>')
+><a>é</a>
+%%
+select xpath('/','<?xml version="1.0" encoding="UTF-16"?><a>é</a>'::text::xml)
+>{"<a>é</a>
+>"}
+%%
+select xmlparse(document '<?xml version="1.0" encoding="foo"?><a>é</a>')
+!invalid XML document DETAIL: line 1: Unsupported encoding foo
+!<?xml version="1.0" encoding="foo"?><a>é</a>
+!                                  ^
+%%
+select xmlparse(content '<?xml version="1.0" encoding="foo"?><a>é</a>')
+><a>é</a>
+%%
+select xpath('/','<?xml version="1.0" encoding="foo"?><a>é</a>'::text::xml)
+>{"<a>é</a>
+>"}
+%%
+select xmlserialize(document '<?xml version="1.0" encoding="foo"?><a>é</a>'::text::xml as text indent)
+!not an XML document
+%%
+select xmlparse(document '<?xml version="1.0" encoding=""?><a/>')
+!invalid XML document DETAIL: line 1: Invalid XML encoding name
+!<?xml version="1.0" encoding=""?><a/>
+!                              ^
+%%
+select xmlparse(content '<?xml version="1.0" encoding=""?><a/>')
+><a/>
+%%
+select xpath('/','<?xml version="1.0" encoding=""?><a/>'::text::xml)
+>{"<a/>
+>"}
+%%
+select xmlserialize(document '<?xml version="1.0" encoding=""?><a/>'::text::xml as text indent)
+!not an XML document
+%%
+select xmlparse(document '<?xml version="1.0" encoding="utf-8" standalone="no"?><a b=''é''>é&#13;>"</a>')
+><?xml version="1.0" standalone="no"?><a b='é'>é&#13;>"</a>
+%%
+select xmlparse(content '<?xml version="1.0" encoding="utf-8" standalone="no"?><a b=''é''>é&#13;>"</a>')
+><?xml version="1.0" standalone="no"?><a b='é'>é&#13;>"</a>
+%%
+select xpath('/','<?xml version="1.0" encoding="utf-8" standalone="no"?><a b=''é''>é&#13;>"</a>'::text::xml)
+>{"<a b=\"é\">é&#13;&gt;\"</a>
+>"}
+%%
+select xmlserialize(document '<?xml version="1.0" encoding="utf-8" standalone="no"?><a b=''é''>é&#13;>"</a>'::text::xml as text indent)
+><?xml version="1.0" encoding="utf-8" standalone="no"?>
+><a b="é">é&#13;&gt;"</a>
+%%
+select xmlparse(document '<?xml version="1.0" standalone="yes"?><a>&b;</a>')
+!invalid XML document DETAIL: line 1: Entity 'b' not defined
+!<?xml version="1.0" standalone="yes"?><a>&b;</a>
+!                                            ^
+%%
+select xmlparse(content '<?xml version="1.0" standalone="yes"?><a>&b;</a>')
+!invalid XML content DETAIL: line 1: Entity 'b' not defined
+!<a>&b;</a>
+!      ^
+%%
+select xpath('/','<?xml version="1.0" standalone="yes"?><a>&b;</a>'::text::xml)
+!invalid XML content DETAIL: line 1: Entity 'b' not defined
+!<a>&b;</a>
+!      ^
+%%
+select xmlserialize(document '<?xml version="1.0" standalone="yes"?><a>&b;</a>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: Entity 'b' not defined
+!<a>&b;</a>
+!      ^
+%%
+select xmlparse(document '<?xml version="1.0" standalone="maybe"?><a/>')
+!invalid XML document DETAIL: line 1: standalone accepts only 'yes' or 'no'
+!<?xml version="1.0" standalone="maybe"?><a/>
+!                                ^
+!line 1: String not closed expecting " or '
+!<?xml version="1.0" standalone="maybe"?><a/>
+!                                ^
+!line 1: parsing XML declaration: '?>' expected
+!<?xml version="1.0" standalone="maybe"?><a/>
+!                                ^
+%%
+select xmlparse(content '<?xml version="1.0" standalone="maybe"?><a/>')
+!invalid XML content: invalid XML declaration DETAIL: standalone accepts only 'yes' or 'no'.
+%%
+select xpath('/','<?xml version="1.0" standalone="maybe"?><a/>'::text::xml)
+!invalid XML content: invalid XML declaration DETAIL: standalone accepts only 'yes' or 'no'.
+%%
+select xmlserialize(document '<?xml version="1.0" standalone="maybe"?><a/>'::text::xml as text indent)
+!invalid XML content: invalid XML declaration DETAIL: standalone accepts only 'yes' or 'no'.
+%%
+select xmlparse(document '<?xml version="2.0"?><a/>')
+!invalid XML document DETAIL: line 1: Unsupported version '2.0'
+!<?xml version="2.0"?><a/>
+!                   ^
+%%
+select xmlparse(content '<?xml version="2.0"?><a/>')
+><?xml version="2.0"?><a/>
+%%
+select xpath('/','<?xml version="2.0"?><a/>'::text::xml)
+>{"<a/>
+>"}
+%%
+select xmlserialize(document '<?xml version="2.0"?><a/>'::text::xml as text indent)
+!not an XML document
+%%
+select xmlparse(document '<?xml version="1.1"?><a/>')
+~line 1: Unsupported version '1.1'
+~<?xml version="1.1"?><a/>
+~                   ^
+><?xml version="1.1"?><a/>
+%%
+select xmlparse(content '<?xml version="1.1"?><a/>')
+><?xml version="1.1"?><a/>
+%%
+select xpath('/','<?xml version="1.1"?><a/>'::text::xml)
+>{"<a/>
+>"}
+%%
+select xmlserialize(document '<?xml version="1.1"?><a/>'::text::xml as text indent)
+~line 1: Unsupported version '1.1'
+~<?xml version="1.1"?><a/>
+~                   ^
+><?xml version="1.1" encoding="UTF-8"?>
+><a/>
+%%
+select xmlparse(document '<?xml version="x"?><a/>')
+!invalid XML document DETAIL: line 1: String not closed expecting " or '
+!<?xml version="x"?><a/>
+!               ^
+!line 1: Malformed declaration expecting version
+!<?xml version="x"?><a/>
+!               ^
+!line 1: Blank needed here
+!<?xml version="x"?><a/>
+!               ^
+!line 1: parsing XML declaration: '?>' expected
+!<?xml version="x"?><a/>
+!               ^
+%%
+select xmlparse(content '<?xml version="x"?><a/>')
+><?xml version="x"?><a/>
+%%
+select xpath('/','<?xml version="x"?><a/>'::text::xml)
+>{"<a/>
+>"}
+%%
+select xmlserialize(document '<?xml version="x"?><a/>'::text::xml as text indent)
+!not an XML document
+%%
+select xmlparse(document '<?xml version=1.0?><a/>')
+!invalid XML document DETAIL: line 1: String not started expecting ' or "
+!<?xml version=1.0?><a/>
+!              ^
+!line 1: Malformed declaration expecting version
+!<?xml version=1.0?><a/>
+!              ^
+!line 1: Blank needed here
+!<?xml version=1.0?><a/>
+!              ^
+!line 1: parsing XML declaration: '?>' expected
+!<?xml version=1.0?><a/>
+!              ^
+%%
+select xmlparse(content '<?xml version=1.0?><a/>')
+!invalid XML content: invalid XML declaration DETAIL: Malformed declaration: missing version.
+%%
+select xpath('/','<?xml version=1.0?><a/>'::text::xml)
+!invalid XML content: invalid XML declaration DETAIL: Malformed declaration: missing version.
+%%
+select xmlserialize(document '<?xml version=1.0?><a/>'::text::xml as text indent)
+!invalid XML content: invalid XML declaration DETAIL: Malformed declaration: missing version.
+%%
+select xmlparse(document '<?xml version ?><a/>')
+!invalid XML document DETAIL: line 1: expected '='
+!<?xml version ?><a/>
+!              ^
+!line 1: Malformed declaration expecting version
+!<?xml version ?><a/>
+!              ^
+%%
+select xmlparse(content '<?xml version ?><a/>')
+!invalid XML content: invalid XML declaration DETAIL: Malformed declaration: missing version.
+%%
+select xpath('/','<?xml version ?><a/>'::text::xml)
+!invalid XML content: invalid XML declaration DETAIL: Malformed declaration: missing version.
+%%
+select xmlserialize(document '<?xml version ?><a/>'::text::xml as text indent)
+!invalid XML content: invalid XML declaration DETAIL: Malformed declaration: missing version.
+%%
+select xmlparse(document '<?xml encoding="utf-8"?><a/>')
+!invalid XML document DETAIL: line 1: Malformed declaration expecting version
+!<?xml encoding="utf-8"?><a/>
+!      ^
+!line 1: Blank needed here
+!<?xml encoding="utf-8"?><a/>
+!      ^
+%%
+select xmlparse(content '<?xml encoding="utf-8"?><a/>')
+!invalid XML content: invalid XML declaration DETAIL: Malformed declaration: missing version.
+%%
+select xpath('/','<?xml encoding="utf-8"?><a/>'::text::xml)
+!invalid XML content: invalid XML declaration DETAIL: Malformed declaration: missing version.
+%%
+select xmlserialize(document '<?xml encoding="utf-8"?><a/>'::text::xml as text indent)
+!invalid XML content: invalid XML declaration DETAIL: Malformed declaration: missing version.
+%%
+select xmlparse(document '<?xml version="1.0"encoding="utf-8"?><a/>')
+!invalid XML document DETAIL: line 1: Blank needed here
+!<?xml version="1.0"encoding="utf-8"?><a/>
+!                   ^
+%%
+select xmlparse(content '<?xml version="1.0"encoding="utf-8"?><a/>')
+!invalid XML content: invalid XML declaration DETAIL: Space required.
+%%
+select xpath('/','<?xml version="1.0"encoding="utf-8"?><a/>'::text::xml)
+!invalid XML content: invalid XML declaration DETAIL: Space required.
+%%
+select xmlserialize(document '<?xml version="1.0"encoding="utf-8"?><a/>'::text::xml as text indent)
+!invalid XML content: invalid XML declaration DETAIL: Space required.
+%%
+select xmlparse(document '<?xml version="1.0" foo="x"?><a/>')
+!invalid XML document DETAIL: line 1: parsing XML declaration: '?>' expected
+!<?xml version="1.0" foo="x"?><a/>
+!                    ^
+%%
+select xmlparse(content '<?xml version="1.0" foo="x"?><a/>')
+!invalid XML content: invalid XML declaration DETAIL: Parsing XML declaration: '?>' expected.
+%%
+select xpath('/','<?xml version="1.0" foo="x"?><a/>'::text::xml)
+!invalid XML content: invalid XML declaration DETAIL: Parsing XML declaration: '?>' expected.
+%%
+select xmlserialize(document '<?xml version="1.0" foo="x"?><a/>'::text::xml as text indent)
+!invalid XML content: invalid XML declaration DETAIL: Parsing XML declaration: '?>' expected.
+%%
+select xmlparse(document '<?xml version="1.0"><a/>')
+!invalid XML document DETAIL: line 1: Blank needed here
+!<?xml version="1.0"><a/>
+!                   ^
+!line 1: parsing XML declaration: '?>' expected
+!<?xml version="1.0"><a/>
+!                   ^
+%%
+select xmlparse(content '<?xml version="1.0"><a/>')
+!invalid XML content: invalid XML declaration DETAIL: Parsing XML declaration: '?>' expected.
+%%
+select xpath('/','<?xml version="1.0"><a/>'::text::xml)
+!invalid XML content: invalid XML declaration DETAIL: Parsing XML declaration: '?>' expected.
+%%
+select xmlserialize(document '<?xml version="1.0"><a/>'::text::xml as text indent)
+!invalid XML content: invalid XML declaration DETAIL: Parsing XML declaration: '?>' expected.
+%%
+select xmlparse(document '<?xml version="1.0')
+!invalid XML document DETAIL: line 1: String not closed expecting " or '
+!<?xml version="1.0
+!                  ^
+!line 1: Blank needed here
+!<?xml version="1.0
+!                  ^
+!line 1: parsing XML declaration: '?>' expected
+!<?xml version="1.0
+!                  ^
+!line 1: Start tag expected, '<' not found
+!<?xml version="1.0
+!                  ^
+%%
+select xmlparse(content '<?xml version="1.0')
+!invalid XML content: invalid XML declaration DETAIL: Malformed declaration: missing version.
+%%
+select xpath('/','<?xml version="1.0'::text::xml)
+!invalid XML content: invalid XML declaration DETAIL: Malformed declaration: missing version.
+%%
+select xmlserialize(document '<?xml version="1.0'::text::xml as text indent)
+!invalid XML content: invalid XML declaration DETAIL: Malformed declaration: missing version.
+%%
+select xmlparse(document ' <?xml version="1.0"?><a/>')
+!invalid XML document DETAIL: line 1: XML declaration allowed only at the start of the document
+! <?xml version="1.0"?><a/>
+!      ^
+%%
+select xmlparse(content ' <?xml version="1.0"?><a/>')
+!invalid XML content DETAIL: line 1: XML declaration allowed only at the start of the document
+! <?xml version="1.0"?><a/>
+!      ^
+%%
+select xpath('/',' <?xml version="1.0"?><a/>'::text::xml)
+!invalid XML content DETAIL: line 1: XML declaration allowed only at the start of the document
+! <?xml version="1.0"?><a/>
+!      ^
+%%
+select xmlserialize(document ' <?xml version="1.0"?><a/>'::text::xml as text indent)
+!invalid XML content DETAIL: line 1: XML declaration allowed only at the start of the document
+! <?xml version="1.0"?><a/>
+!      ^
+%%
+select xmlparse(document '﻿<a/>')
+!invalid XML document DETAIL: line 1: Start tag expected, '<' not found
+!﻿<a/>
+!^
+%%
+select xmlparse(content '﻿<a/>')
+>﻿<a/>
+%%
+select xpath('/','﻿<a/>'::text::xml)
+>{"<a/>
+>"}
+%%
+select xmlserialize(document '﻿<a/>'::text::xml as text indent)
+!not an XML document
+%%
+select xmlparse(document '<a>
+<b></b>
+
+</b></a>')
+!invalid XML document DETAIL: line 4: Opening and ending tag mismatch: a line 1 and b
+!</b></a>
+!    ^
+!line 4: Extra content at the end of the document
+!</b></a>
+!    ^
+%%
+select xmlparse(content '<a>
+<b></b>
+
+</b></a>')
+!invalid XML content DETAIL: line 4: Opening and ending tag mismatch: a line 1 and b
+!</b></a>
+!    ^
+%%
+select xpath('/','<a>
+<b></b>
+
+</b></a>'::text::xml)
+!invalid XML content DETAIL: line 4: Opening and ending tag mismatch: a line 1 and b
+!</b></a>
+!    ^
+%%
+select xmlserialize(document '<a>
+<b></b>
+
+</b></a>'::text::xml as text indent)
+!invalid XML content DETAIL: line 4: Opening and ending tag mismatch: a line 1 and b
+!</b></a>
+!    ^
+%%
+select xmlparse(document '
+
+<a>
+<b
+')
+!invalid XML document DETAIL: line 5: Couldn't find end of Start Tag b line 4
+!
+!^
+!line 5: Premature end of data in tag a line 3
+!
+!^
+%%
+select xmlparse(content '
+
+<a>
+<b
+')
+!invalid XML content DETAIL: line 5: Couldn't find end of Start Tag b line 4
+!
+!^
+!line 5: Premature end of data in tag a line 3
+!
+!^
+%%
+select xpath('/','
+
+<a>
+<b
+'::text::xml)
+!invalid XML content DETAIL: line 5: Couldn't find end of Start Tag b line 4
+!
+!^
+!line 5: Premature end of data in tag a line 3
+!
+!^
+%%
+select xmlserialize(document '
+
+<a>
+<b
+'::text::xml as text indent)
+!invalid XML content DETAIL: line 5: Couldn't find end of Start Tag b line 4
+!
+!^
+!line 5: Premature end of data in tag a line 3
+!
+!^
+%%
+select xmlparse(document '  <a/>  ')
+>  <a/>  
+%%
+select xmlparse(content '  <a/>  ')
+>  <a/>  
+%%
+select xpath('/','  <a/>  '::text::xml)
+>{"<a/>
+>"}
+%%
+select xmlserialize(document '  <a/>  '::text::xml as text indent)
+><a/>
+%%
+select xmlparse(document '<a><b/>  <!--c-->  <?p?> <![CDATA[ ]]> </a>')
+><a><b/>  <!--c-->  <?p?> <![CDATA[ ]]> </a>
+%%
+select xmlparse(content '<a><b/>  <!--c-->  <?p?> <![CDATA[ ]]> </a>')
+><a><b/>  <!--c-->  <?p?> <![CDATA[ ]]> </a>
+%%
+select xpath('/','<a><b/>  <!--c-->  <?p?> <![CDATA[ ]]> </a>'::text::xml)
+>{"<a><b/>  <!--c-->  <?p?> <![CDATA[ ]]> </a>
+>"}
+%%
+select xmlserialize(document '<a><b/>  <!--c-->  <?p?> <![CDATA[ ]]> </a>'::text::xml as text indent)
+><a><b/><!--c--><?p?><![CDATA[ ]]></a>
+%%
+select xmlparse(document '<a> <b/> x <b/> <c> <d/> </c> </a>')
+><a> <b/> x <b/> <c> <d/> </c> </a>
+%%
+select xmlparse(content '<a> <b/> x <b/> <c> <d/> </c> </a>')
+><a> <b/> x <b/> <c> <d/> </c> </a>
+%%
+select xpath('/','<a> <b/> x <b/> <c> <d/> </c> </a>'::text::xml)
+>{"<a> <b/> x <b/> <c> <d/> </c> </a>
+>"}
+%%
+select xmlserialize(document '<a> <b/> x <b/> <c> <d/> </c> </a>'::text::xml as text indent)
+><a><b/> x <b/> <c><d/></c> </a>
+%%
+select xmlparse(document '<a>x <b/> <c/> </a>')
+><a>x <b/> <c/> </a>
+%%
+select xmlparse(content '<a>x <b/> <c/> </a>')
+><a>x <b/> <c/> </a>
+%%
+select xpath('/','<a>x <b/> <c/> </a>'::text::xml)
+>{"<a>x <b/> <c/> </a>
+>"}
+%%
+select xmlserialize(document '<a>x <b/> <c/> </a>'::text::xml as text indent)
+><a>x <b/> <c/> </a>
+%%
+select xmlparse(document '<a><b/>&#32;<c/></a>')
+><a><b/>&#32;<c/></a>
+%%
+select xmlparse(content '<a><b/>&#32;<c/></a>')
+><a><b/>&#32;<c/></a>
+%%
+select xpath('/','<a><b/>&#32;<c/></a>'::text::xml)
+>{"<a><b/> <c/></a>
+>"}
+%%
+select xmlserialize(document '<a><b/>&#32;<c/></a>'::text::xml as text indent)
+><a><b/> <c/></a>
+%%
+select xmlparse(document '<a xml:space=''preserve''> <b/> <c xml:space=''default''> <d/> </c></a>')
+><a xml:space='preserve'> <b/> <c xml:space='default'> <d/> </c></a>
+%%
+select xmlparse(content '<a xml:space=''preserve''> <b/> <c xml:space=''default''> <d/> </c></a>')
+><a xml:space='preserve'> <b/> <c xml:space='default'> <d/> </c></a>
+%%
+select xpath('/','<a xml:space=''preserve''> <b/> <c xml:space=''default''> <d/> </c></a>'::text::xml)
+>{"<a xml:space=\"preserve\"> <b/> <c xml:space=\"default\"> <d/> </c></a>
+>"}
+%%
+select xmlserialize(document '<a xml:space=''preserve''> <b/> <c xml:space=''default''> <d/> </c></a>'::text::xml as text indent)
+><a xml:space="preserve"> <b/> <c xml:space="default"><d/></c></a>
+%%
+select xmlparse(document '<a><b><c/><!--x--><?y z?></b><b> </b><b>x<c><d/></c></b></a>')
+><a><b><c/><!--x--><?y z?></b><b> </b><b>x<c><d/></c></b></a>
+%%
+select xmlparse(content '<a><b><c/><!--x--><?y z?></b><b> </b><b>x<c><d/></c></b></a>')
+><a><b><c/><!--x--><?y z?></b><b> </b><b>x<c><d/></c></b></a>
+%%
+select xpath('/','<a><b><c/><!--x--><?y z?></b><b> </b><b>x<c><d/></c></b></a>'::text::xml)
+>{"<a><b><c/><!--x--><?y z?></b><b> </b><b>x<c><d/></c></b></a>
+>"}
+%%
+select xmlserialize(document '<a><b><c/><!--x--><?y z?></b><b> </b><b>x<c><d/></c></b></a>'::text::xml as text indent)
+><a>
+>  <b>
+>    <c/>
+>    <!--x-->
+>    <?y z?>
+>  </b>
+>  <b> </b>
+>  <b>x<c><d/></c></b>
+></a>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b "a%c;d">]><a/>')
+!invalid XML document DETAIL: line 1: PEReferences forbidden in internal subset
+!<!DOCTYPE a [<!ENTITY b "a%c;d">]><a/>
+!                               ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b "a%d">]><a/>')
+!invalid XML document DETAIL: line 1: EntityValue: '%' forbidden except for entities references
+!<!DOCTYPE a [<!ENTITY b "a%d">]><a/>
+!                             ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b "a&d">]><a/>')
+!invalid XML document DETAIL: line 1: EntityValue: '&' forbidden except for entities references
+!<!DOCTYPE a [<!ENTITY b "a&d">]><a/>
+!                             ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b "a&#x0;">]><a/>')
+!invalid XML document DETAIL: line 1: xmlParseStringCharRef: invalid xmlChar value 0
+!<!DOCTYPE a [<!ENTITY b "a&#x0;">]><a/>
+!                                ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY % c "x"><!ENTITY b "a%c;d">]><a/>')
+!invalid XML document DETAIL: line 1: PEReferences forbidden in internal subset
+!<!DOCTYPE a [<!ENTITY % c "x"><!ENTITY b "a%c;d">]><a/>
+!                                                ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b "a]><a/>')
+!invalid XML document DETAIL: line 1: EntityValue: " or ' expected
+!<!DOCTYPE a [<!ENTITY b "a]><a/>
+!                                ^
+!line 1: xmlParseEntityDecl: entity b not terminated
+!<!DOCTYPE a [<!ENTITY b "a]><a/>
+!                                ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b:c "a">]><a/>')
+><!DOCTYPE a [<!ENTITY b:c "a">]><a/>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY "a">]><a/>')
+!invalid XML document DETAIL: line 1: xmlParseEntityDecl: no name
+!<!DOCTYPE a [<!ENTITY "a">]><a/>
+!                      ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ENTITY "a">]><a/>
+!                      ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ENTITY "a">]><a/>
+!                      ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ENTITY "a">]><a/>
+!                      ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITYb "a">]><a/>')
+!invalid XML document DETAIL: line 1: Space required after '<!ENTITY'
+!<!DOCTYPE a [<!ENTITYb "a">]><a/>
+!                     ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY % b>]><a/>')
+!invalid XML document DETAIL: line 1: Space required after the entity name
+!<!DOCTYPE a [<!ENTITY % b>]><a/>
+!                         ^
+!line 1: Entity value required
+!<!DOCTYPE a [<!ENTITY % b>]><a/>
+!                         ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY %b "x">]><a/>')
+!invalid XML document DETAIL: line 1: Space required after '%%'
+!<!DOCTYPE a [<!ENTITY %b "x">]><a/>
+!                       ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b SYSTEM "a b">]><a/>')
+!invalid XML document DETAIL: line 1: Invalid URI: a b
+!<!DOCTYPE a [<!ENTITY b SYSTEM "a b">]><a/>
+!                                    ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b SYSTEM "a#b">]><a/>')
+!invalid XML document DETAIL: line 1: Fragment not allowed
+!<!DOCTYPE a [<!ENTITY b SYSTEM "a#b">]><a/>
+!                                    ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b SYSTEM "a">]><a>&b;</a>')
+><!DOCTYPE a [<!ENTITY b SYSTEM "a">]><a>&b;</a>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b SYSTEM "a"NDATA c>]><a/>')
+!invalid XML document DETAIL: line 1: Space required before 'NDATA'
+!<!DOCTYPE a [<!ENTITY b SYSTEM "a"NDATA c>]><a/>
+!                                  ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b SYSTEM "a" NDATA>]><a/>')
+!invalid XML document DETAIL: line 1: Space required after 'NDATA'
+!<!DOCTYPE a [<!ENTITY b SYSTEM "a" NDATA>]><a/>
+!                                        ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b SYSTEM "a" NDATA c>]><a/>')
+><!DOCTYPE a [<!ENTITY b SYSTEM "a" NDATA c>]><a/>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b SYSTEM a>]><a/>')
+!invalid XML document DETAIL: line 1: SystemLiteral " or ' expected
+!<!DOCTYPE a [<!ENTITY b SYSTEM a>]><a/>
+!                               ^
+!line 1: SYSTEM or PUBLIC, the URI is missing
+!<!DOCTYPE a [<!ENTITY b SYSTEM a>]><a/>
+!                               ^
+!line 1: Entity value required
+!<!DOCTYPE a [<!ENTITY b SYSTEM a>]><a/>
+!                               ^
+!line 1: Space required before 'NDATA'
+!<!DOCTYPE a [<!ENTITY b SYSTEM a>]><a/>
+!                               ^
+!line 1: xmlParseEntityDecl: entity b not terminated
+!<!DOCTYPE a [<!ENTITY b SYSTEM a>]><a/>
+!                               ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b SYSTEM "a>]><a/>')
+!invalid XML document DETAIL: line 1: Unfinished System or Public ID " or ' expected
+!<!DOCTYPE a [<!ENTITY b SYSTEM "a>]><a/>
+!                                        ^
+!line 1: Invalid URI: a>]><a/>
+!<!DOCTYPE a [<!ENTITY b SYSTEM "a>]><a/>
+!                                        ^
+!line 1: Space required before 'NDATA'
+!<!DOCTYPE a [<!ENTITY b SYSTEM "a>]><a/>
+!                                        ^
+!line 1: xmlParseEntityDecl: entity b not terminated
+!<!DOCTYPE a [<!ENTITY b SYSTEM "a>]><a/>
+!                                        ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b PUBLIC "{" "a">]><a/>')
+!invalid XML document DETAIL: line 1: Unfinished System or Public ID " or ' expected
+!<!DOCTYPE a [<!ENTITY b PUBLIC "{" "a">]><a/>
+!                                ^
+!line 1: Space required after the Public Identifier
+!<!DOCTYPE a [<!ENTITY b PUBLIC "{" "a">]><a/>
+!                                ^
+!line 1: SystemLiteral " or ' expected
+!<!DOCTYPE a [<!ENTITY b PUBLIC "{" "a">]><a/>
+!                                ^
+!line 1: SYSTEM or PUBLIC, the URI is missing
+!<!DOCTYPE a [<!ENTITY b PUBLIC "{" "a">]><a/>
+!                                ^
+!line 1: Space required before 'NDATA'
+!<!DOCTYPE a [<!ENTITY b PUBLIC "{" "a">]><a/>
+!                                ^
+!line 1: xmlParseEntityDecl: entity b not terminated
+!<!DOCTYPE a [<!ENTITY b PUBLIC "{" "a">]><a/>
+!                                ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY b PUBLIC "a">]><a/>')
+!invalid XML document DETAIL: line 1: Space required after the Public Identifier
+!<!DOCTYPE a [<!ENTITY b PUBLIC "a">]><a/>
+!                                  ^
+!line 1: SystemLiteral " or ' expected
+!<!DOCTYPE a [<!ENTITY b PUBLIC "a">]><a/>
+!                                  ^
+!line 1: SYSTEM or PUBLIC, the URI is missing
+!<!DOCTYPE a [<!ENTITY b PUBLIC "a">]><a/>
+!                                  ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY lt "x">]><a>&lt;</a>')
+><!DOCTYPE a [<!ENTITY lt "x">]><a>&lt;</a>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY lt "&#38;#60;">]><a>&lt;</a>')
+><!DOCTYPE a [<!ENTITY lt "&#38;#60;">]><a>&lt;</a>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b (c|c) "d">]><a/>')
+><!DOCTYPE a [<!ATTLIST a b (c|c) "d">]><a/>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b (c d) "d">]><a/>')
+!invalid XML document DETAIL: line 1: ')' required to finish ATTLIST enumeration
+!<!DOCTYPE a [<!ATTLIST a b (c d) "d">]><a/>
+!                              ^
+!line 1: Space required after the attribute type
+!<!DOCTYPE a [<!ATTLIST a b (c d) "d">]><a/>
+!                              ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ATTLIST a b (c d) "d">]><a/>
+!                              ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ATTLIST a b (c d) "d">]><a/>
+!                              ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ATTLIST a b (c d) "d">]><a/>
+!                              ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b () "d">]><a/>')
+!invalid XML document DETAIL: line 1: NmToken expected in ATTLIST enumeration
+!<!DOCTYPE a [<!ATTLIST a b () "d">]><a/>
+!                            ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ATTLIST a b () "d">]><a/>
+!                            ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ATTLIST a b () "d">]><a/>
+!                            ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ATTLIST a b () "d">]><a/>
+!                            ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b NOTATION (c) #IMPLIED>]><a/>')
+><!DOCTYPE a [<!ATTLIST a b NOTATION (c) #IMPLIED>]><a/>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b NOTATION(c) #IMPLIED>]><a/>')
+!invalid XML document DETAIL: line 1: Space required after 'NOTATION'
+!<!DOCTYPE a [<!ATTLIST a b NOTATION(c) #IMPLIED>]><a/>
+!                                   ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ATTLIST a b NOTATION(c) #IMPLIED>]><a/>
+!                                   ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ATTLIST a b NOTATION(c) #IMPLIED>]><a/>
+!                                   ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ATTLIST a b NOTATION(c) #IMPLIED>]><a/>
+!                                   ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b FOO #IMPLIED>]><a/>')
+!invalid XML document DETAIL: line 1: '(' required to start ATTLIST enumeration
+!<!DOCTYPE a [<!ATTLIST a b FOO #IMPLIED>]><a/>
+!                           ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ATTLIST a b FOO #IMPLIED>]><a/>
+!                           ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ATTLIST a b FOO #IMPLIED>]><a/>
+!                           ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ATTLIST a b FOO #IMPLIED>]><a/>
+!                           ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b CDATA #IMPLIED c CDATA #IMPLIED>]><a/>')
+><!DOCTYPE a [<!ATTLIST a b CDATA #IMPLIED c CDATA #IMPLIED>]><a/>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b CDATA #IMPLIED c>]><a/>')
+!invalid XML document DETAIL: line 1: Space required after the attribute name
+!<!DOCTYPE a [<!ATTLIST a b CDATA #IMPLIED c>]><a/>
+!                                           ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a>]><a/>')
+><!DOCTYPE a [<!ATTLIST a>]><a/>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST>]><a/>')
+!invalid XML document DETAIL: line 1: Space required after '<!ATTLIST'
+!<!DOCTYPE a [<!ATTLIST>]><a/>
+!                      ^
+!line 1: ATTLIST: no name for Element
+!<!DOCTYPE a [<!ATTLIST>]><a/>
+!                      ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ATTLIST>]><a/>
+!                      ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ATTLIST>]><a/>
+!                       ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b CDATA #FIXED"x">]><a/>')
+!invalid XML document DETAIL: line 1: Space required after '#FIXED'
+!<!DOCTYPE a [<!ATTLIST a b CDATA #FIXED"x">]><a/>
+!                                       ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b CDATA "<">]><a/>')
+!invalid XML document DETAIL: line 1: Unescaped '<' not allowed in attributes values
+!<!DOCTYPE a [<!ATTLIST a b CDATA "<">]><a/>
+!                                  ^
+!line 1: Space required after the attribute default value
+!<!DOCTYPE a [<!ATTLIST a b CDATA "<">]><a/>
+!                                  ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ATTLIST a b CDATA "<">]><a/>
+!                                  ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ATTLIST a b CDATA "<">]><a/>
+!                                  ^
+!line 1: StartTag: invalid element name
+!<!DOCTYPE a [<!ATTLIST a b CDATA "<">]><a/>
+!                                   ^
+!line 1: Extra content at the end of the document
+!<!DOCTYPE a [<!ATTLIST a b CDATA "<">]><a/>
+!                                   ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b CDATA "&c;">]><a/>')
+!invalid XML document DETAIL: line 1: Entity 'c' not defined
+!<!DOCTYPE a [<!ATTLIST a b CDATA "&c;">]><a/>
+!                                     ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b ID "x">]><a/>')
+><!DOCTYPE a [<!ATTLIST a b ID "x">]><a/>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ATTLIST a b ID #IMPLIED c ID #IMPLIED>]><a/>')
+><!DOCTYPE a [<!ATTLIST a b ID #IMPLIED c ID #IMPLIED>]><a/>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ELEMENT a (b)><!ELEMENT a (c)>]><a/>')
+><!DOCTYPE a [<!ELEMENT a (b)><!ELEMENT a (c)>]><a/>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ELEMENT a (#PCDATA|b)>]><a/>')
+!invalid XML document DETAIL: line 1: MixedContentDecl : '|' or ')*' expected
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA|b)>]><a/>
+!                                   ^
+!line 1: expected '>'
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA|b)>]><a/>
+!                                   ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA|b)>]><a/>
+!                                   ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA|b)>]><a/>
+!                                   ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA|b)>]><a/>
+!                                   ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ELEMENT a (#PCDATA,b)*>]><a/>')
+!invalid XML document DETAIL: line 1: MixedContentDecl : '|' or ')*' expected
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA,b)*>]><a/>
+!                                 ^
+!line 1: expected '>'
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA,b)*>]><a/>
+!                                 ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA,b)*>]><a/>
+!                                 ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA,b)*>]><a/>
+!                                 ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT a (#PCDATA,b)*>]><a/>
+!                                 ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ELEMENT a ()>]><a/>')
+!invalid XML document DETAIL: line 1: ContentDecl : Name or '(' expected
+!<!DOCTYPE a [<!ELEMENT a ()>]><a/>
+!                          ^
+!line 1: expected '>'
+!<!DOCTYPE a [<!ELEMENT a ()>]><a/>
+!                          ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT a ()>]><a/>
+!                          ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ELEMENT a ()>]><a/>
+!                          ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT a ()>]><a/>
+!                          ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ELEMENT a (b))>]><a/>')
+!invalid XML document DETAIL: line 1: expected '>'
+!<!DOCTYPE a [<!ELEMENT a (b))>]><a/>
+!                            ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT a (b))>]><a/>
+!                            ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ELEMENT a (b))>]><a/>
+!                            ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT a (b))>]><a/>
+!                            ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ELEMENT a EMPTY x>]><a/>')
+!invalid XML document DETAIL: line 1: expected '>'
+!<!DOCTYPE a [<!ELEMENT a EMPTY x>]><a/>
+!                               ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT a EMPTY x>]><a/>
+!                               ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ELEMENT a EMPTY x>]><a/>
+!                               ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT a EMPTY x>]><a/>
+!                               ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ELEMENT a ((b,c)|d?)+>]><a/>')
+><!DOCTYPE a [<!ELEMENT a ((b,c)|d?)+>]><a/>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ELEMENT a (b,)>]><a/>')
+!invalid XML document DETAIL: line 1: ContentDecl : Name or '(' expected
+!<!DOCTYPE a [<!ELEMENT a (b,)>]><a/>
+!                            ^
+!line 1: expected '>'
+!<!DOCTYPE a [<!ELEMENT a (b,)>]><a/>
+!                            ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT a (b,)>]><a/>
+!                            ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ELEMENT a (b,)>]><a/>
+!                            ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT a (b,)>]><a/>
+!                            ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!NOTATION b SYSTEM "x" y>]><a/>')
+!invalid XML document DETAIL: line 1: '>' required to close NOTATION declaration
+!<!DOCTYPE a [<!NOTATION b SYSTEM "x" y>]><a/>
+!                                     ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!NOTATION b SYSTEM "x" y>]><a/>
+!                                     ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!NOTATION b SYSTEM "x" y>]><a/>
+!                                     ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!NOTATION b SYSTEM "x" y>]><a/>
+!                                     ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!NOTATION b:c SYSTEM "x">]><a/>')
+><!DOCTYPE a [<!NOTATION b:c SYSTEM "x">]><a/>
+%%
+select xmlparse(document '<!DOCTYPE a [<!NOTATION b FOO "x">]><a/>')
+!invalid XML document DETAIL: line 1: '>' required to close NOTATION declaration
+!<!DOCTYPE a [<!NOTATION b FOO "x">]><a/>
+!                          ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!NOTATION b FOO "x">]><a/>
+!                          ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!NOTATION b FOO "x">]><a/>
+!                          ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!NOTATION b FOO "x">]><a/>
+!                          ^
+%%
+select xmlparse(document '<!DOCTYPE a [<?xml version="1.0"?>]><a/>')
+!invalid XML document DETAIL: line 1: XML declaration allowed only at the start of the document
+!<!DOCTYPE a [<?xml version="1.0"?>]><a/>
+!                  ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!-- x]><a/>')
+!invalid XML document DETAIL: line 1: Comment not terminated
+!<!DOCTYPE a [<!-- x]><a/>
+!                         ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!-- x]><a/>
+!                         ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!-- x]><a/>
+!                         ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!-- x]><a/>
+!                         ^
+%%
+select xmlparse(document '<!DOCTYPE a [%b]><a/>')
+!invalid XML document DETAIL: line 1: PEReference: expecting ';'
+!<!DOCTYPE a [%b]><a/>
+!               ^
+%%
+select xmlparse(document '<!DOCTYPE a [% b;]><a/>')
+!invalid XML document DETAIL: line 1: PEReference: no name
+!<!DOCTYPE a [% b;]><a/>
+!              ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [% b;]><a/>
+!               ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [% b;]><a/>
+!               ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [% b;]><a/>
+!               ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ELEMENT % b;>]><a/>')
+!invalid XML document DETAIL: line 1: xmlParseElementDecl: no name for Element
+!<!DOCTYPE a [<!ELEMENT % b;>]><a/>
+!                       ^
+!line 1: PEReference: no name
+!<!DOCTYPE a [<!ELEMENT % b;>]><a/>
+!                        ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ELEMENT % b;>]><a/>
+!                         ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<!ELEMENT % b;>]><a/>
+!                         ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ELEMENT % b;>]><a/>
+!                         ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY % b "(c)"><!ELEMENT a %b;>]><a/>')
+!invalid XML document DETAIL: line 1: PEReference: forbidden within markup decl in internal subset
+!<!DOCTYPE a [<!ENTITY % b "(c)"><!ELEMENT a %b;>]><a/>
+!                                            ^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!(c)
+!^
+!line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<!ENTITY % b "(c)"><!ELEMENT a %b;>]><a/>
+!                                               ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [<!ENTITY % b "(c)"><!ELEMENT a %b;>]><a/>
+!                                                ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY % b SYSTEM "x">%b;<!ENTITY c "d">]><a>&c;&d;</a>')
+><!DOCTYPE a [<!ENTITY % b SYSTEM "x">%b;<!ENTITY c "d">]><a>&c;&d;</a>
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY % b "<!ENTITY c ">%b; "d">]><a>&c;</a>')
+!invalid XML document DETAIL: line 1: Entity declaration doesn't start and stop in the same entity
+!<!DOCTYPE a [<!ENTITY % b "<!ENTITY c ">%b; "d">]><a>&c;</a>
+!                                               ^
+%%
+select xmlparse(document '<!DOCTYPE a [<!ENTITY % b "<!FOO>">%b;]><a/>')
+!invalid XML document DETAIL: line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!FOO>
+!^
+%%
+select xmlparse(document '<!DOCTYPE a [<![INCLUDE[<!ENTITY c "d">]]>]><a/>')
+!invalid XML document DETAIL: line 1: internal error: xmlParseInternalSubset: error detected in Markup declaration
+!<!DOCTYPE a [<![INCLUDE[<!ENTITY c "d">]]>]><a/>
+!             ^
+!line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [<![INCLUDE[<!ENTITY c "d">]]>]><a/>
+!             ^
+!line 1: StartTag: invalid element name
+!<!DOCTYPE a [<![INCLUDE[<!ENTITY c "d">]]>]><a/>
+!              ^
+!line 1: Extra content at the end of the document
+!<!DOCTYPE a [<![INCLUDE[<!ENTITY c "d">]]>]><a/>
+!              ^
+%%
+select xmlparse(document '<!DOCTYPE a[]><a/>')
+><!DOCTYPE a[]><a/>
+%%
+select xmlparse(document '<!DOCTYPE a [] ><a/>')
+><!DOCTYPE a [] ><a/>
+%%
+select xmlparse(document '<!DOCTYPE a [ ]x><a/>')
+!invalid XML document DETAIL: line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a [ ]x><a/>
+!               ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a [ ]x><a/>
+!               ^
+%%
+select xmlparse(document '<!DOCTYPEa><a/>')
+><!DOCTYPEa><a/>
+%%
+select xmlparse(document '<!DOCTYPE a:b><a/>')
+><!DOCTYPE a:b><a/>
+%%
+select xmlparse(document '<!DOCTYPE a SYSTEM "x"y><a/>')
+!invalid XML document DETAIL: line 1: DOCTYPE improperly terminated
+!<!DOCTYPE a SYSTEM "x"y><a/>
+!                      ^
+!line 1: Start tag expected, '<' not found
+!<!DOCTYPE a SYSTEM "x"y><a/>
+!                       ^
+%%
+select xmlparse(document '<!DOCTYPE a SYSTEM ''x'' ><a/>')
+><!DOCTYPE a SYSTEM 'x' ><a/>
+%%
+select xmlparse(document '<!doctype a><a/>')
+!invalid XML document DETAIL: line 1: StartTag: invalid element name
+!<!doctype a><a/>
+! ^
+!line 1: Extra content at the end of the document
+!<!doctype a><a/>
+! ^
+%%
+select xmlparse(document '<!DOCTYPE a><a>&b;</a>')
+!invalid XML document DETAIL: line 1: Entity 'b' not defined
+!<!DOCTYPE a><a>&b;</a>
+!                  ^
+%%
+select xmlparse(document '<!DOCTYPE a><a c=''&b;''/>')
+!invalid XML document DETAIL: line 1: Entity 'b' not defined
+!<!DOCTYPE a><a c='&b;'/>
+!                     ^
+%%
+select xmlparse(document '<!DOCTYPE a SYSTEM "x"><a c=''&b;''/>')
+><!DOCTYPE a SYSTEM "x"><a c='&b;'/>
+%%
+select xmlparse(document '<a xml:id=''1''/>')
+><a xml:id='1'/>
+%%
+select xmlparse(document '<a xml:id='' b ''/>')
+><a xml:id=' b '/>

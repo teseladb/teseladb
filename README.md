@@ -79,7 +79,8 @@ The node listens on `127.0.0.1` only, so no other machine can reach it. It opens
 | 27100 | `--peer-listen` | Traffic between nodes, with mutual TLS |
 | 27200 | `--admin-listen` | Administration with `teseladb admin`, `/metrics` and `/healthz` |
 | 27080 | `--http-port` | REST API at `/v1` and MCP server at `/mcp` |
-| 27300 | `--sql-port` | SQL for `psql` and BI tools, over TLS and read only |
+| 5432 | `--sql-port` | SQL sessions, from `psql` and any driver of its protocol |
+| 27300 | `--bi-port` | SQL over the collections for BI tools, over TLS and read only |
 | 27310 | `--flight-port` | Arrow Flight SQL clients, over TLS |
 
 ### Step 5. Read the root password

@@ -29,6 +29,8 @@ use teseladb_keys::{Hlc, VERSION_LEN, space};
 
 use super::meta::Handle;
 use super::{Bad, get_varint, put_varint};
+use crate::columns::typed::RowsBuilder;
+use crate::config::KnownRows;
 use crate::entry::{self, Kind};
 use crate::{DOCUMENT_VALUE, HISTORY_VALUE};
 
@@ -56,6 +58,8 @@ pub(crate) enum Written {
 #[derive(Debug, Default)]
 struct Open {
     builder: ColumnsBuilder,
+    /// The rows of the block, when they are of a table of SQL instead of documents.
+    rows: Option<RowsBuilder>,
     /// The logical key of its last version.
     last: Option<Vec<u8>>,
     max_ts: Option<Hlc>,
@@ -63,7 +67,13 @@ struct Open {
 
 impl Open {
     fn with_pieces(pieces: Pieces) -> Open {
-        Open { builder: ColumnsBuilder::with_pieces(pieces), last: None, max_ts: None }
+        Open { builder: ColumnsBuilder::with_pieces(pieces), ..Open::default() }
+    }
+
+    /// Counts the version of a key.
+    fn keep(&mut self, logical: &[u8], ts: Hlc) {
+        self.last = Some(logical.to_vec());
+        self.max_ts = Some(self.max_ts.map_or(ts, |m| m.max(ts)));
     }
 }
 
@@ -71,6 +81,8 @@ impl Open {
 #[derive(Debug, Default)]
 pub(crate) struct ColumnWriter {
     pieces: Pieces,
+    /// Who knows the columns of the rows of SQL.
+    kinds: Option<KnownRows>,
     open: Open,
     /// Each ended data block's column block, if it has one.
     blocks: Vec<Option<Ended>>,
@@ -79,20 +91,39 @@ pub(crate) struct ColumnWriter {
 }
 
 impl ColumnWriter {
-    /// A writer whose blocks may use `pieces` (025 FR-058).
-    pub(crate) fn with_pieces(pieces: Pieces) -> ColumnWriter {
-        ColumnWriter { pieces, open: Open::with_pieces(pieces), ..ColumnWriter::default() }
+    /// A writer whose blocks may use `pieces` (025 FR-058), and have the rows of SQL that `kinds` knows when they are
+    /// one of them.
+    pub(crate) fn with_pieces(pieces: Pieces, kinds: Option<&KnownRows>) -> ColumnWriter {
+        let kinds = kinds.filter(|_| pieces.rows).cloned();
+        ColumnWriter { pieces, kinds, open: Open::with_pieces(pieces), ..ColumnWriter::default() }
+    }
+
+    /// Counts a row of SQL of the open block; whether it is one the block takes.
+    fn add_row(&mut self, logical: &[u8], value: &[u8]) -> bool {
+        let Some(kinds) = &self.kinds else { return false };
+        if self.open.last.is_none() {
+            self.open.rows = teseladb_keys::rel::split(logical).and_then(|(table, part, _)| {
+                Some(RowsBuilder::new(table, part, kinds.0.kinds(table, part)?))
+            });
+        }
+        self.open.rows.as_mut().is_some_and(|rows| rows.add(logical, value))
     }
 
     /// Counts a version of the open block.
     pub(crate) fn add(&mut self, ikey: &[u8], kind: Kind, value: &[u8]) {
-        let o = &mut self.open;
+        let o = &self.open;
         if o.builder.is_spoiled() {
             return;
         }
         let (logical, ts) = entry::split(ikey);
         let again = o.last.as_deref() == Some(logical);
         let fresh = kind == Kind::Put && !again && space::in_documents(logical);
+        let is_row = kind == Kind::Put && !again && value.first() == Some(&DOCUMENT_VALUE);
+        if is_row && !fresh && self.add_row(logical, &value[1..]) {
+            self.open.keep(logical, ts);
+            return;
+        }
+        let o = &mut self.open;
         match value.first() {
             // A version that only serves the history (014) is no document: no scan's reader
             // gives it, so the block's columns leave it out.
@@ -109,8 +140,12 @@ impl ColumnWriter {
                 return;
             }
         }
-        o.last = Some(logical.to_vec());
-        o.max_ts = Some(o.max_ts.map_or(ts, |m| m.max(ts)));
+        // The block had rows of a table before its documents.
+        if o.rows.is_some() {
+            o.builder.spoil();
+            return;
+        }
+        o.keep(logical, ts);
     }
 
     /// The open block cannot have columns: a version whose value is elsewhere.
@@ -121,6 +156,13 @@ impl ColumnWriter {
     /// Ends the open block.
     pub(crate) fn end_block(&mut self) {
         let open = std::mem::replace(&mut self.open, Open::with_pieces(self.pieces));
+        if let Some(rows) = open.rows.filter(|_| !open.builder.is_spoiled()) {
+            self.used.rows = true;
+            let ended = rows.finish().zip(open.max_ts);
+            let docs = rows.rows();
+            self.blocks.push(ended.map(|(payload, max_ts)| Ended { payload, max_ts, docs }));
+            return;
+        }
         let docs = open.builder.docs();
         let block =
             open.builder.finish_with_pieces().zip(open.max_ts).map(|((payload, used), max_ts)| {
@@ -346,7 +388,7 @@ mod tests {
         let mut zero = with.clone();
         *zero.last_mut().unwrap() = 0;
         assert!(decode_directory(&zero, 1, (0, 100)).is_err(), "a byte of no piece");
-        *zero.last_mut().unwrap() = 0x20;
+        *zero.last_mut().unwrap() = 0x01;
         assert!(decode_directory(&zero, 1, (0, 100)).is_err(), "a bit of no piece");
         *zero.last_mut().unwrap() = 0x40;
         assert!(decode_directory(&zero, 1, (0, 100)).is_err(), "runs in a file written without");
@@ -408,7 +450,7 @@ mod tests {
 
     #[test]
     fn the_writer_counts_the_pieces_its_blocks_use() {
-        let mut w = ColumnWriter::with_pieces(Pieces::ALL);
+        let mut w = ColumnWriter::with_pieces(Pieces::ALL, None);
         w.add(&ikey(1, 9), Kind::Put, &doc(1));
         w.end_block();
         let nested = Document::new().with("o", Document::new().with("a", 1));

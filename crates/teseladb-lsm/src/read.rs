@@ -79,14 +79,6 @@ pub(crate) enum Deferred {
     Based { history: Arc<Table>, data: Arc<Table>, block: usize, ikey: Vec<u8> },
 }
 
-/// What a scan's decided item waits for ([`Scan::deliver`]).
-enum Waiting {
-    /// Its value, where it is.
-    Value(Box<Deferred>),
-    /// The version of its key below this mark: its value only served the history.
-    Below(Hlc),
-}
-
 impl Deferred {
     fn id(&self) -> (u64, &[u8]) {
         match self {
@@ -776,16 +768,6 @@ fn see(
     Ok(Seen::Answer)
 }
 
-/// The mark right below `ts`, where a read goes on under a version of mark `ts` it passes over;
-/// `None` below the first mark.
-fn just_below(ts: Hlc) -> Option<Hlc> {
-    match (ts.physical, ts.logical) {
-        (0, 0) => None,
-        (p, 0) => Some(Hlc { physical: p - 1, logical: u32::MAX }),
-        (p, l) => Some(Hlc { physical: p, logical: l - 1 }),
-    }
-}
-
 fn get_in_memtable(
     m: &Memtable,
     key: &[u8],
@@ -942,18 +924,14 @@ pub(crate) fn get_once<B: Blocks>(r: &mut B, v: &Version, key: &[u8], read: Hlc)
                     Err(e) => return Lookup::Failed(e),
                     Ok(Err(token)) => return Lookup::Miss(token),
                     // A delta of a history file that turns out to only serve the history is no
-                    // answer either (FR-047): the read goes on below its mark, as `see` passes
-                    // one whose value it holds.
+                    // answer either (FR-047), and its key shows nothing: a key that holds a
+                    // version of history holds no other a read by key gives, so the read does
+                    // not go on below it. Read again below each mark, the old metas of a
+                    // document written thousands of times took a read through all of them, each
+                    // a delta to apply from the newest (FR-035): a third of the reactors' time
+                    // in the one-node load of 0.3.0 without its fixed marks (002, pass xnf2).
                     Ok(Ok(value)) if crate::serves_history(key, b.kind, &value) => {
-                        // A range tombstone above that mark and within the read still hides
-                        // what is found below it.
-                        return match just_below(b.ts).map(|below| get_once(r, v, key, below)) {
-                            Some(Lookup::Hit(f)) if hidden.is_some_and(|h| f.ts <= h) => {
-                                Lookup::NotFound
-                            }
-                            Some(found) => found,
-                            None => Lookup::NotFound,
-                        };
+                        return Lookup::NotFound;
                     }
                     Ok(Ok(value)) => b.value = value,
                 }
@@ -1221,10 +1199,9 @@ pub struct Scan {
     /// them, with no allocation. A reader that filters its documents a batch at a time hands
     /// back a batch of them at once.
     spare: Vec<Vec<u8>>,
-    /// A decided item whose value is still in its value file (FR-034), or one a delta of a
-    /// history file turned out to only serve the history, whose key is read again below it
-    /// (FR-035, FR-047); boxed, since few scans hold one and every scan carries the field.
-    ready: Option<Box<(Item, Waiting)>>,
+    /// A decided item whose value is still in its value file (FR-034); boxed, since few scans
+    /// hold one and every scan carries the field.
+    ready: Option<Box<(Item, Box<Deferred>)>>,
     finished: bool,
     /// Data blocks passed over by their zone maps (FR-039). 32 bits, saturating, as the counts
     /// below.
@@ -1234,7 +1211,7 @@ pub struct Scan {
     passed: u32,
     /// The top-level fields whose columns the scan takes in place of whole data blocks (010
     /// FR-033), when it takes any.
-    want: Option<Arc<[String]>>,
+    want: Option<columnar::Want>,
     /// Entries the scan took from its sources and items it gave: its read amplification, added
     /// to the process's totals ([`scan_totals`]) when it ends. 32 bits each, saturating: a
     /// wider pair made `Scan` too large beside a backward scan in the enums that hold either.
@@ -1663,7 +1640,7 @@ impl Scan {
         match f.deferred {
             None => Some(item),
             Some(d) => {
-                self.ready = Some(Box::new((item, Waiting::Value(d))));
+                self.ready = Some(Box::new((item, d)));
                 None
             }
         }
@@ -1681,48 +1658,23 @@ impl Scan {
     /// The item waiting for its value, once the value is read (FR-034); `None` when its key
     /// shows nothing after all: the scan goes on with the next one.
     fn deliver<B: Blocks>(&mut self, r: &mut B) -> Option<Step> {
-        let (item, waiting) = &mut **self.ready.as_mut().expect("an item waits");
-        let below = match waiting {
-            Waiting::Value(d) => match fetch(r, d) {
-                Err(e) => return Some(Step::Failed(e)),
-                Ok(Err(token)) => return Some(Step::Miss(token)),
-                // A delta of a history file whose value only serves the history is no answer
-                // (FR-047), as `see` passes one whose value it holds: the key's version is the
-                // one below its mark (F004 of the 026 tester: the scans gave change metas as
-                // documents, which their readers refused as BSON with a broken frame).
-                Ok(Ok(value)) if crate::serves_history(&item.key, item.kind, &value) => {
-                    let Some(below) = just_below(item.ts) else {
-                        self.drop_ready();
-                        return None;
-                    };
-                    *waiting = Waiting::Below(below);
-                    below
-                }
-                Ok(Ok(value)) => {
-                    item.value = value;
-                    return Some(Step::Item(self.ready.take().expect("an item waits").0));
-                }
-            },
-            Waiting::Below(below) => *below,
-        };
-        match get_once(r, &self.version, &item.key, below) {
-            Lookup::Miss(token) => Some(Step::Miss(token)),
-            Lookup::Failed(e) => Some(Step::Failed(e)),
-            Lookup::NotFound => {
+        let (item, d) = &mut **self.ready.as_mut().expect("an item waits");
+        match fetch(r, d) {
+            Err(e) => Some(Step::Failed(e)),
+            Ok(Err(token)) => Some(Step::Miss(token)),
+            // A delta of a history file whose value only serves the history is no answer
+            // (FR-047), as `see` passes one whose value it holds (F004 of the 026 tester: the
+            // scans gave change metas as documents, which their readers refused as BSON with
+            // a broken frame), and its key shows nothing: a key that holds a version of
+            // history holds no other a scan in key order gives, so the scan does not read it
+            // again below that mark ([`get_once`]).
+            Ok(Ok(value)) if crate::serves_history(&item.key, item.kind, &value) => {
                 self.drop_ready();
                 None
             }
-            // A range tombstone the scan knows of may hide it.
-            Lookup::Hit(f)
-                if self.tombstones.iter().any(|t| t.hides(&item.key, f.ts, self.read)) =>
-            {
-                self.drop_ready();
-                None
-            }
-            Lookup::Hit(f) => {
-                let (mut item, _) = *self.ready.take().expect("an item waits");
-                (item.ts, item.kind, item.value) = (f.ts, f.kind, f.value);
-                Some(Step::Item(item))
+            Ok(Ok(value)) => {
+                item.value = value;
+                Some(Step::Item(self.ready.take().expect("an item waits").0))
             }
         }
     }
@@ -1742,7 +1694,15 @@ impl Scan {
     /// top-level fields `want` (010 FR-033): [`Scan::next_columns`] gives those batches in key
     /// order among the other documents.
     pub fn with_columns(mut self, want: Arc<[String]>) -> Scan {
-        self.want = Some(want);
+        self.want = Some(columnar::Want::Fields(want));
+        self
+    }
+
+    /// The scan taking each data block it may as the rows of SQL of its column block, with the type of each column (032
+    /// FR-013): [`Scan::next_columns`] gives those batches, which [`crate::Columns::rows`] opens, in key order among the
+    /// other rows.
+    pub fn with_rows(mut self) -> Scan {
+        self.want = Some(columnar::Want::Rows);
         self
     }
 
@@ -1847,7 +1807,7 @@ impl Scan {
         let (held_newer, held_rest) = self.held.split_at(at);
         let held_older = &held_rest[1..];
         let skipped = &mut self.skipped;
-        let want = self.want.as_deref();
+        let want = self.want.as_ref();
         let read = self.read;
         let ask = columnar::Ask { read, end: &self.end, tombstones: &self.tombstones };
         let mut choose = |table: &Table, i: usize, target: Option<&[u8]>| {

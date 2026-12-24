@@ -38,7 +38,7 @@ pub struct Registry {
 
 impl Registry {
     /// The workloads of 001 (`storage`, `testkv`), 004 (`lsm`, `lsm-ingest`), 005 (`range-docs`), 007
-    /// (`multirange`, `splits`, `split-merge`, `follower-reads`, `outside-reads`, `relocate`, `meta2`, `merge-refreeze`, `merge-restart`), 008 (`txn-append`), 009 (`indexes`), 013 (`authz-fence`) and 015 (`special-collections`), in the order `--workload all` runs them, and no
+    /// (`multirange`, `splits`, `split-merge`, `follower-reads`, `outside-reads`, `relocate`, `meta2`, `merge-refreeze`, `merge-restart`), 008 (`txn-append`), 033 (`rel-txn`), 032 (`online-ddl`), 009 (`indexes`), 013 (`authz-fence`) and 015 (`special-collections`), in the order `--workload all` runs them, and no
     /// extra checkers: the generic ones live in the workloads and the world.
     pub fn builtin() -> Registry {
         let mut r = Registry::default();
@@ -57,6 +57,10 @@ impl Registry {
         r.register_workload("meta2", Meta2Workload::boxed).expect("a new name");
         r.register_workload("txn-bank", Bank::boxed).expect("a new name");
         r.register_workload("txn-append", Append::boxed).expect("a new name");
+        r.register_workload("rel-txn", crate::workloads::rel_txn::RelTxn::boxed)
+            .expect("a new name");
+        r.register_workload("online-ddl", crate::workloads::online_ddl::OnlineDdl::boxed)
+            .expect("a new name");
         r.register_workload("indexes", Indexes::boxed).expect("a new name");
         r.register_workload("special-collections", SpecialCollections::boxed).expect("a new name");
         r.register_workload("queries", Queries::boxed).expect("a new name");

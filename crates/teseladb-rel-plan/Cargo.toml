@@ -1,0 +1,27 @@
+[package]
+name = "teseladb-rel-plan"
+version = "0.1.0"
+description = "The planner (034)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-names.workspace = true
+teseladb-rel-catalog.workspace = true
+teseladb-rel-core.workspace = true
+teseladb-rel-data.workspace = true
+teseladb-rel-exec.workspace = true
+teseladb-rel-nodes.workspace = true
+teseladb-rel-parse.workspace = true
+teseladb-rel-types.workspace = true
+
+[dev-dependencies]
+teseladb-rel-ext.workspace = true
+teseladb-rel-lang.workspace = true
+teseladb-rel-store.workspace = true
+teseladb-rel-testkit.workspace = true

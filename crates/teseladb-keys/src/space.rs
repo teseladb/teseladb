@@ -13,6 +13,7 @@
 //!   document key · version · ordinal`, past the data, and per index in the order of the
 //!   documents' keys, so that a range's documents `[start, end)` have their derived writes in
 //!   [`derived_span`] and a split cuts both at the same key.
+//! - `06` relational tables and their indexes (032, [`crate::rel`]).
 
 use teseladb_bson::{Collator, RawValue};
 
@@ -36,6 +37,8 @@ pub const SYSTEM: u8 = 0x03;
 pub const META: u8 = 0x04;
 /// Derived writes of the search indexes (026 FR-066).
 pub const DERIVED: u8 = 0x05;
+/// Relational tables and their indexes (032).
+pub const RELATIONAL: u8 = 0x06;
 
 /// Bytes of a derived write's key before its document's key: the space and the index.
 const DERIVED_PREFIX: usize = 9;

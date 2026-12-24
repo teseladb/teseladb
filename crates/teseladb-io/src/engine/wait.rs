@@ -111,6 +111,18 @@ pub(crate) use rt::Parking;
 #[cfg(target_os = "linux")]
 pub(crate) use rt::get_saved;
 
+/// The same for the code of other crates that waits as if it blocked (027 FR-013): the shard runs other things meanwhile.
+///
+/// # Errors
+///
+/// That of the future.
+#[cfg(target_os = "linux")]
+pub fn get<T: 'static>(
+    f: teseladb::engine::core::future::Future<T>,
+) -> Result<T, teseladb::engine::core::future::ExceptionPtr> {
+    rt::get_saved(f)
+}
+
 /// Registers the running engine thread to park; it parks with [`finish_park`] or gives up with
 /// [`cancel_park`]. Only in an engine thread.
 pub(crate) fn begin_park() -> Parking {

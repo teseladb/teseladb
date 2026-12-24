@@ -57,6 +57,7 @@ mod tests {
             commit_ts: ts,
             heartbeat_ts: ts,
             spans: vec![],
+            sql: None,
         }
     }
 

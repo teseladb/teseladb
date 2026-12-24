@@ -25,7 +25,7 @@ use teseladb_keys::Hlc;
 use teseladb_raftlog::{IoErrno, IoOp};
 use teseladb_types::Bytes;
 
-use crate::config::LsmConfig;
+use crate::config::{KnownRows, LsmConfig};
 use crate::dict::Training;
 use crate::entry::{self, Kind, RangeTombstone};
 use crate::error::LsmError;
@@ -588,6 +588,8 @@ pub(crate) struct CompactJob {
     pack: bool,
     /// The column pieces of 025 FR-058 its outputs write.
     pieces: teseladb_keys::columns::Pieces,
+    /// Who knows the columns of the rows of SQL (032 FR-013).
+    row_kinds: Option<KnownRows>,
     /// Whether its outputs keep the blocks they write for the block cache
     /// ([`LsmConfig::keep_written`]).
     keeps: bool,
@@ -675,6 +677,7 @@ impl CompactJob {
             codec: cfg.codec,
             pack: cfg.pack_documents,
             pieces: cfg.column_pieces,
+            row_kinds: cfg.row_kinds.clone(),
             keeps: cfg.keep_written,
             training: None,
             track: None,
@@ -841,7 +844,10 @@ impl CompactJob {
     fn writer(&self) -> TableWriter {
         let ring = self.encryption.as_ref().map(|e| &*e.0);
         let w = TableWriter::new(self.block_bytes, self.codec);
-        let w = crate::jobs::packing(crate::jobs::with_pieces(w, self.pieces), self.pack);
+        let w = crate::jobs::packing(
+            crate::jobs::with_pieces(w, self.pieces, self.row_kinds.as_ref()),
+            self.pack,
+        );
         let w = match &self.training {
             Some(t) => w.with_dicts(t.current.clone()),
             None => w,

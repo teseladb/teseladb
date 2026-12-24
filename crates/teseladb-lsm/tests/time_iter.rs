@@ -63,6 +63,52 @@ fn by_time_in_steps(
     }
 }
 
+/// The newest version of each key, leaving out the older ones as soon as it is given, and the entries it took and from how many
+/// sources.
+fn newest(lsm: &mut Lsm, disk: &mut dyn Disk, v: &View) -> (Vec<Row>, (u64, usize)) {
+    let mut s = v.scan_time(b"", b"z", ts(0, 0), ts(u64::MAX, 0));
+    let mut out = Vec::new();
+    loop {
+        match s.next(lsm) {
+            Step::Item(i) => {
+                out.push((i.key, i.ts, i.kind, i.value.to_vec()));
+                s.skip_older();
+            }
+            Step::Miss(_) => {
+                lsm.run_io(disk, Nanos::ZERO);
+            }
+            Step::Done => return (out, (s.walked(), s.sources())),
+            Step::Failed(e) => panic!("{e}"),
+        }
+    }
+}
+
+#[test]
+fn the_older_versions_of_a_key_are_left_out_without_walking_them() {
+    let cfg = LsmConfig { l0_trigger: 100, ..small() };
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&cfg, &mut disk);
+    let mut index = 0;
+    // In files with their history, and the last ones in memory.
+    for round in 0..4u64 {
+        for i in 0..500u64 {
+            index += 1;
+            let key = format!("k{}", i % 5);
+            lsm.put(G, index, key.as_bytes(), ts(index, 0), &index.to_be_bytes()).unwrap();
+        }
+        if round < 3 {
+            lsm.flush();
+            lsm.run_io(&mut disk, Nanos::ZERO);
+        }
+    }
+    let v = lsm.view();
+    let (rows, (walked, sources)) = newest(&mut lsm, &mut disk, &v);
+    let times: Vec<_> = rows.iter().map(|r| r.1).collect();
+    assert_eq!(times, (1996..=2000).map(|t| ts(t, 0)).collect::<Vec<_>>());
+    // For each key, one entry given and one for each source in which others are left.
+    assert!(walked <= 5 * (sources as u64 + 1), "{walked} entries of {sources} sources");
+}
+
 #[test]
 fn only_the_files_that_overlap_the_interval_are_opened() {
     let cfg = LsmConfig { l0_trigger: 100, ..small() };
@@ -151,6 +197,10 @@ fn random_histories_match_the_model_by_time() {
             apply(&op, &mut lsm, &mut model, &mut disk, &mut index);
             if n % 250 == 0 {
                 let v = lsm.view();
+                let (f, t) = (ts(0, 0), ts(u64::MAX, 0));
+                let mut rows = by_time(&mut lsm, &mut disk, &v, b"", b"z", f, t).0;
+                rows.dedup_by(|a, b| a.0 == b.0);
+                assert_eq!(newest(&mut lsm, &mut disk, &v).0, rows, "seed {seed}, op {n}");
                 for (from, to) in [(0, 50), (100, 400), (300, 2000), (0, u64::MAX)] {
                     let (f, t) = (ts(from, u32::MAX), ts(to, 0));
                     let (rows, _) = by_time(&mut lsm, &mut disk, &v, b"k005", b"k030", f, t);

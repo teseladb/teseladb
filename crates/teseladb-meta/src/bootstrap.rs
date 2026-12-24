@@ -33,6 +33,27 @@ pub fn create_data_range(founder: NodeId) -> Group0Command {
     }
 }
 
+/// First key of the relational space (032), which has its own first range.
+pub const SQL_START: [u8; 1] = [space::RELATIONAL];
+
+/// First key past the relational space.
+pub const SQL_END: [u8; 1] = [space::RELATIONAL + 1];
+
+/// Whether the data range exists and no range holds the relational space yet: Group 0's leader has to propose
+/// [`create_sql_range`] once every node reads the rows of SQL. A cluster of a version before gets it so too.
+pub fn needs_sql_range(sm: &Group0Sm) -> bool {
+    sm.bootstrapped() && !needs_data_range(sm) && sm.range_for(&SQL_START).is_none()
+}
+
+/// The `CreateRange` of the relational space, with `node` as its only replica: the balancer adds the others.
+pub fn create_sql_range(node: NodeId) -> Group0Command {
+    Group0Command::CreateRange {
+        start: SQL_START.to_vec(),
+        end: SQL_END.to_vec(),
+        replicas: vec![node],
+    }
+}
+
 /// Whether the cluster exists and no range holds the data space yet: the founder has to propose
 /// [`create_data_range`].
 pub fn needs_data_range(sm: &Group0Sm) -> bool {
@@ -100,6 +121,21 @@ mod tests {
         // Applied twice (a founder that proposed it again after a restart), it changes nothing.
         assert!(matches!(sm.apply_command(3, &cmd), Group0Result::Err(_)));
         assert_eq!(sm.ranges.len(), 1);
+    }
+
+    #[test]
+    fn the_relational_space_gets_a_range_after_the_data() {
+        assert!(!needs_sql_range(&Group0Sm::default()), "no cluster, no range");
+        let mut sm = founded();
+        assert!(!needs_sql_range(&sm), "the data range is the first one");
+        sm.apply_command(2, &create_data_range(NodeId(1)));
+        assert!(needs_sql_range(&sm));
+        let made = sm.apply_command(3, &create_sql_range(NodeId(1)));
+        assert_eq!(made, Group0Result::Range(GroupId(2)));
+        assert!(!needs_sql_range(&sm));
+        let r = sm.range_for(&[space::RELATIONAL, 0, 9]).expect("created");
+        assert_eq!((r.group, r.voters()), (GroupId(2), vec![NodeId(1)]));
+        assert!(!r.contains(&[space::DERIVED, 9]) && !r.contains(&[space::RELATIONAL + 1]));
     }
 
     #[test]

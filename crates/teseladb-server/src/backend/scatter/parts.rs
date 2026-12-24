@@ -14,15 +14,19 @@ pub(super) fn core_part(left: Option<usize>) -> u32 {
 
 /// What the core of range `group`, which this node leads, is asked: to fold the span from
 /// `start` to `end` with the program, at most `left` documents of it, going on with the
-/// range's parts itself and answering once (010 FR-034).
+/// range's parts itself and answering once (010 FR-034); at the mark `at` when its command took
+/// one for all its ranges (005 FR-044).
 pub(super) fn folds_on_core(
     group: teseladb_types::GroupId,
     (start, end): (Vec<u8>, Vec<u8>),
     (program, left): (Arc<Program>, Option<usize>),
-    concern: ReadConcern,
+    (concern, at): (ReadConcern, Option<teseladb_hlc::Hlc>),
 ) -> DataReq {
     let scan = RemoteReq::Scan { start, end, limit: core_part(left), concern, backward: false };
-    DataReq::Folds(group, scan, Fold(program, left))
+    match at {
+        Some(at) => DataReq::FoldsAt(group, scan, Fold(program, left), at),
+        None => DataReq::Folds(group, scan, Fold(program, left)),
+    }
 }
 
 /// How long the coordinator waits for the oldest part in flight before it looks at the others

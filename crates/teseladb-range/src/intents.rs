@@ -15,6 +15,8 @@ pub const ABANDONED_AFTER_MS: u64 = 5_000;
 const ZERO: Hlc = Hlc { physical: 0, logical: 0 };
 /// Format of an encoded record, so that a later one can be told apart.
 const RECORD_FORMAT: u8 = 1;
+/// Format of the record of a transaction of SQL (033), which goes on after the intervals of the first one.
+const SQL_RECORD_FORMAT: u8 = 2;
 
 /// A transaction: 16 random bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -93,6 +95,8 @@ pub struct TxnRecord {
     pub heartbeat_ts: Hlc,
     /// Intervals of keys with its intents, `[start, end)`.
     pub spans: Vec<(Vec<u8>, Vec<u8>)>,
+    /// What the transactions of SQL have besides (033).
+    pub sql: Option<Box<crate::rows::record::SqlRecord>>,
 }
 
 fn put_hlc(e: &mut Encoder, ts: Hlc) {
@@ -112,7 +116,8 @@ impl TxnRecord {
     }
 
     pub(crate) fn encode_into(&self, e: &mut Encoder) {
-        e.u8(RECORD_FORMAT).u128(self.txn.0).u128(self.lsid).i64(self.txn_number);
+        let format = if self.sql.is_some() { SQL_RECORD_FORMAT } else { RECORD_FORMAT };
+        e.u8(format).u128(self.txn.0).u128(self.lsid).i64(self.txn_number);
         e.u8(self.status.code());
         for ts in [self.read_ts, self.min_commit_ts, self.commit_ts, self.heartbeat_ts] {
             put_hlc(e, ts);
@@ -121,12 +126,17 @@ impl TxnRecord {
         for (start, end) in &self.spans {
             e.bytes(start).bytes(end);
         }
+        if let Some(sql) = &self.sql {
+            sql.encode_into(e);
+        }
     }
 
     /// Decodes a record from a row of a scan, whose value lacks the first byte of the stored
-    /// record: the format, which the row takes for the value's type.
+    /// record: the format, which the row takes for the value's type. The record of a transaction of
+    /// SQL goes on after the end of the first format, which does not decode it.
     pub fn decode_row(value: &[u8]) -> Result<TxnRecord, DecodeError> {
-        TxnRecord::decode(&[&[RECORD_FORMAT][..], value].concat())
+        let with = |format: u8| TxnRecord::decode(&[&[format][..], value].concat());
+        with(RECORD_FORMAT).or_else(|e| with(SQL_RECORD_FORMAT).map_err(|_| e))
     }
 
     /// Decodes a record written by [`TxnRecord::encode`].
@@ -139,7 +149,8 @@ impl TxnRecord {
 
     pub(crate) fn decode_from(d: &mut Decoder<'_>) -> Result<TxnRecord, DecodeError> {
         let at = d.position();
-        if d.u8()? != RECORD_FORMAT {
+        let format = d.u8()?;
+        if format != RECORD_FORMAT && format != SQL_RECORD_FORMAT {
             return Err(DecodeError::InvalidValue { offset: at });
         }
         let (txn, lsid, txn_number) = (TxnId(d.u128()?), d.u128()?, d.i64()?);
@@ -153,6 +164,10 @@ impl TxnRecord {
         for _ in 0..n {
             spans.push((d.bytes()?.to_vec(), d.bytes()?.to_vec()));
         }
+        let sql = match format {
+            SQL_RECORD_FORMAT => Some(Box::new(crate::rows::record::SqlRecord::decode_from(d)?)),
+            _ => None,
+        };
         Ok(TxnRecord {
             txn,
             lsid,
@@ -163,12 +178,15 @@ impl TxnRecord {
             commit_ts,
             heartbeat_ts,
             spans,
+            sql,
         })
     }
 
-    /// Whether a pending record had no heartbeat for [`ABANDONED_AFTER_MS`] at `now`.
+    /// Whether a pending record had no heartbeat for [`ABANDONED_AFTER_MS`] at `now`. A prepared transaction has no
+    /// session to send them and waits for its end (033 FR-011).
     pub fn abandoned_at(&self, now: Hlc) -> bool {
         self.status == TxnStatus::Pending
+            && !self.sql.as_ref().is_some_and(|s| s.prepared.is_some())
             && self.heartbeat_ts.physical.saturating_add(ABANDONED_AFTER_MS) < now.physical
     }
 }
@@ -191,6 +209,8 @@ pub enum IntentOp {
 const OP_PUT: u8 = 1;
 /// Code of [`IntentOp::Delete`].
 const OP_DELETE: u8 = 2;
+/// In the place of the operation of an intent, that of a row of SQL (033).
+const OP_ROWS: u8 = 3;
 
 pub(crate) fn put_op(e: &mut Encoder, op: &IntentOp) {
     match op {
@@ -221,6 +241,9 @@ pub struct Intent {
     pub record_key: Vec<u8>,
     /// What it writes.
     pub op: IntentOp,
+    /// What the intent of a row of SQL carries besides (033): its values with their orders, the last of which is `op`,
+    /// and the locks of the row.
+    pub rows: Option<crate::rows::RowIntent>,
 }
 
 impl Intent {
@@ -228,7 +251,13 @@ impl Intent {
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Encoder::new();
         e.u128(self.txn.0).bytes(&self.record_key);
-        put_op(&mut e, &self.op);
+        match &self.rows {
+            None => put_op(&mut e, &self.op),
+            Some(rows) => {
+                e.u8(OP_ROWS);
+                rows.encode_into(&mut e);
+            }
+        }
         e.finish()
     }
 
@@ -236,9 +265,25 @@ impl Intent {
     pub fn decode(payload: &[u8]) -> Result<Intent, DecodeError> {
         let mut d = Decoder::new(payload);
         let (txn, record_key) = (TxnId(d.u128()?), d.bytes()?.to_vec());
+        if payload.get(d.position()) == Some(&OP_ROWS) {
+            d.u8()?;
+            let rows = crate::rows::RowIntent::decode_from(&mut d)?;
+            d.finish()?;
+            let op = rows.values.last().map_or(IntentOp::Delete, |(_, op)| op.clone());
+            return Ok(Intent { txn, record_key, op, rows: Some(rows) });
+        }
         let op = get_op(&mut d)?;
         d.finish()?;
-        Ok(Intent { txn, record_key, op })
+        Ok(Intent { txn, record_key, op, rows: None })
+    }
+
+    /// Whether it is, or holds a lock, of a transaction.
+    #[must_use]
+    pub fn is_of(&self, txn: TxnId) -> bool {
+        match &self.rows {
+            None => self.txn == txn,
+            Some(rows) => rows.holds(self.txn, txn),
+        }
     }
 }
 
@@ -355,7 +400,7 @@ fn decode_current(stored: Option<&[u8]>) -> Result<Option<TxnRecord>, RecordErro
     stored.map(TxnRecord::decode).transpose().map_err(|_| RecordError::Corrupt)
 }
 
-fn fresh(txn: TxnId, status: TxnStatus, at: Hlc) -> TxnRecord {
+pub(crate) fn fresh(txn: TxnId, status: TxnStatus, at: Hlc) -> TxnRecord {
     TxnRecord {
         txn,
         lsid: 0,
@@ -366,6 +411,7 @@ fn fresh(txn: TxnId, status: TxnStatus, at: Hlc) -> TxnRecord {
         commit_ts: ZERO,
         heartbeat_ts: at,
         spans: Vec::new(),
+        sql: None,
     }
 }
 

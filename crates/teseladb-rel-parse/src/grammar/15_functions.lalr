@@ -1,0 +1,740 @@
+// Functions, procedures, casts and REINDEX.
+
+%type <Node> CreateFunctionStmt
+CreateFunctionStmt
+    : CREATE opt_or_replace FUNCTION func_name func_args_with_defaults RETURNS func_return
+        opt_createfunc_opt_list opt_routine_body
+        {
+            Some(
+                CreateFunctionStmt {
+                    replace: $2,
+                    funcname: $4,
+                    parameters: $5,
+                    return_type: $7,
+                    options: $8,
+                    sql_body: $9,
+                    ..CreateFunctionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | CREATE opt_or_replace FUNCTION func_name func_args_with_defaults RETURNS TABLE '(' table_func_column_list
+        ')' opt_createfunc_opt_list opt_routine_body
+        {
+            let mut n = CreateFunctionStmt {
+                replace: $2,
+                funcname: $4,
+                parameters: p.merge_table_func_parameters($5, $9.clone())?,
+                return_type: Some(Box::new(table_func_type_name(&$9))),
+                ..CreateFunctionStmt::default()
+            };
+            need_mut(&mut n.return_type)?.location = @7;
+            n.options = $11;
+            n.sql_body = $12;
+            Some(n.into())
+        }
+    | CREATE opt_or_replace FUNCTION func_name func_args_with_defaults opt_createfunc_opt_list opt_routine_body
+        {
+            Some(
+                CreateFunctionStmt {
+                    replace: $2,
+                    funcname: $4,
+                    parameters: $5,
+                    options: $6,
+                    sql_body: $7,
+                    ..CreateFunctionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | CREATE opt_or_replace PROCEDURE func_name func_args_with_defaults opt_createfunc_opt_list opt_routine_body
+        {
+            Some(
+                CreateFunctionStmt {
+                    is_procedure: true,
+                    replace: $2,
+                    funcname: $4,
+                    parameters: $5,
+                    options: $6,
+                    sql_body: $7,
+                    ..CreateFunctionStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Bool> opt_or_replace
+opt_or_replace
+    : OR REPLACE { true }
+    | %empty { false }
+    ;
+
+%type <List> func_args
+func_args
+    : '(' func_args_list ')' { $2 }
+    | '(' ')' { Vec::new() }
+    ;
+
+%type <List> func_args_list
+func_args_list
+    : func_arg { vec![elem($1)] }
+    | func_args_list ',' func_arg { append($1, elem($3)) }
+    ;
+
+%type <List> function_with_argtypes_list
+function_with_argtypes_list
+    : function_with_argtypes { vec![elem($1)] }
+    | function_with_argtypes_list ',' function_with_argtypes { append($1, elem($3)) }
+    ;
+
+%type <ObjectWithArgs> function_with_argtypes
+function_with_argtypes
+    : func_name func_args
+        {
+            Some(Box::new(ObjectWithArgs {
+                objname: $1,
+                objargs: extract_arg_types($2.clone()),
+                objfuncargs: $2,
+                ..ObjectWithArgs::default()
+            }))
+        }
+    | type_func_name_keyword
+        {
+            Some(Box::new(ObjectWithArgs {
+                objname: vec![string(Some($1.to_owned()))],
+                args_unspecified: true,
+                ..ObjectWithArgs::default()
+            }))
+        }
+    | ColId
+        {
+            Some(Box::new(ObjectWithArgs {
+                objname: vec![string($1)],
+                args_unspecified: true,
+                ..ObjectWithArgs::default()
+            }))
+        }
+    | ColId indirection
+        {
+            Some(Box::new(ObjectWithArgs {
+                objname: p.check_func_name(lcons(string($1), $2))?,
+                args_unspecified: true,
+                ..ObjectWithArgs::default()
+            }))
+        }
+    ;
+
+%type <List> func_args_with_defaults
+func_args_with_defaults
+    : '(' func_args_with_defaults_list ')' { $2 }
+    | '(' ')' { Vec::new() }
+    ;
+
+%type <List> func_args_with_defaults_list
+func_args_with_defaults_list
+    : func_arg_with_default { vec![elem($1)] }
+    | func_args_with_defaults_list ',' func_arg_with_default { append($1, elem($3)) }
+    ;
+
+%type <FunctionParameter> func_arg
+func_arg
+    : arg_class param_name func_type
+        {
+            Some(Box::new(FunctionParameter {
+                name: $2,
+                arg_type: $3,
+                mode: $1,
+                location: @1,
+                ..FunctionParameter::default()
+            }))
+        }
+    | param_name arg_class func_type
+        {
+            Some(Box::new(FunctionParameter {
+                name: $1,
+                arg_type: $3,
+                mode: $2,
+                location: @1,
+                ..FunctionParameter::default()
+            }))
+        }
+    | param_name func_type
+        {
+            Some(Box::new(FunctionParameter {
+                name: $1,
+                arg_type: $2,
+                mode: FunctionParameterMode::FuncParamDefault,
+                location: @1,
+                ..FunctionParameter::default()
+            }))
+        }
+    | arg_class func_type
+        {
+            Some(Box::new(FunctionParameter {
+                arg_type: $2,
+                mode: $1,
+                location: @1,
+                ..FunctionParameter::default()
+            }))
+        }
+    | func_type
+        {
+            Some(Box::new(FunctionParameter {
+                arg_type: $1,
+                mode: FunctionParameterMode::FuncParamDefault,
+                location: @1,
+                ..FunctionParameter::default()
+            }))
+        }
+    ;
+
+%type <FunctionParameterMode> arg_class
+arg_class
+    : IN_P { FunctionParameterMode::FuncParamIn }
+    | OUT_P { FunctionParameterMode::FuncParamOut }
+    | INOUT { FunctionParameterMode::FuncParamInout }
+    | IN_P OUT_P { FunctionParameterMode::FuncParamInout }
+    | VARIADIC { FunctionParameterMode::FuncParamVariadic }
+    ;
+
+%type <Str> param_name
+param_name
+    : type_function_name
+    ;
+
+%type <TypeName> func_return
+func_return
+    : func_type { $1 }
+    ;
+
+%type <TypeName> func_type
+func_type
+    : Typename { $1 }
+    | type_function_name attrs '%' TYPE_P
+        {
+            let mut vv = type_name_from_list(lcons(string($1), $2));
+            vv.pct_type = true;
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    | SETOF type_function_name attrs '%' TYPE_P
+        {
+            let mut vv = type_name_from_list(lcons(string($2), $3));
+            vv.pct_type = true;
+            vv.setof = true;
+            vv.location = @2;
+            Some(Box::new(vv))
+        }
+    ;
+
+%type <FunctionParameter> func_arg_with_default
+func_arg_with_default
+    : func_arg { $1 }
+    | func_arg DEFAULT a_expr
+        {
+            let mut vv = need($1)?;
+            vv.defexpr = $3;
+            Some(vv)
+        }
+    | func_arg '=' a_expr
+        {
+            let mut vv = need($1)?;
+            vv.defexpr = $3;
+            Some(vv)
+        }
+    ;
+
+%type <FunctionParameter> aggr_arg
+aggr_arg
+    : func_arg
+        {
+            let arg = need($1)?;
+            if !(arg.mode == FunctionParameterMode::FuncParamDefault
+                || arg.mode == FunctionParameterMode::FuncParamIn
+                || arg.mode == FunctionParameterMode::FuncParamVariadic)
+            {
+                return Err(p.error(
+                    states::FEATURE_NOT_SUPPORTED,
+                    "aggregates cannot have output arguments",
+                    @1,
+                ));
+            }
+            Some(arg)
+        }
+    ;
+
+%type <List> aggr_args
+aggr_args
+    : '(' '*' ')' { vec![Node::Null, Node::Integer(-1)] }
+    | '(' aggr_args_list ')' { vec![Node::List($2), Node::Integer(-1)] }
+    | '(' ORDER BY aggr_args_list ')' { vec![Node::List($4), Node::Integer(0)] }
+    | '(' aggr_args_list ORDER BY aggr_args_list ')' { p.ordered_set_args($2, $5)? }
+    ;
+
+%type <List> aggr_args_list
+aggr_args_list
+    : aggr_arg { vec![elem($1)] }
+    | aggr_args_list ',' aggr_arg { append($1, elem($3)) }
+    ;
+
+%type <ObjectWithArgs> aggregate_with_argtypes
+aggregate_with_argtypes
+    : func_name aggr_args
+        {
+            Some(Box::new(ObjectWithArgs {
+                objname: $1,
+                objargs: extract_aggr_arg_types($2.clone()),
+                objfuncargs: node_list(first(&$2)),
+                ..ObjectWithArgs::default()
+            }))
+        }
+    ;
+
+%type <List> aggregate_with_argtypes_list
+aggregate_with_argtypes_list
+    : aggregate_with_argtypes { vec![elem($1)] }
+    | aggregate_with_argtypes_list ',' aggregate_with_argtypes { append($1, elem($3)) }
+    ;
+
+%type <List> opt_createfunc_opt_list
+opt_createfunc_opt_list
+    : createfunc_opt_list
+    | %empty { Vec::new() }
+    ;
+
+%type <List> createfunc_opt_list
+createfunc_opt_list
+    : createfunc_opt_item { vec![elem($1)] }
+    | createfunc_opt_list createfunc_opt_item { append($1, elem($2)) }
+    ;
+
+%type <DefElem> common_func_opt_item
+common_func_opt_item
+    : CALLED ON NULL_P INPUT_P { Some(Box::new(def_elem("strict", Some(Node::Boolean(false)), @1))) }
+    | RETURNS NULL_P ON NULL_P INPUT_P { Some(Box::new(def_elem("strict", Some(Node::Boolean(true)), @1))) }
+    | STRICT_P { Some(Box::new(def_elem("strict", Some(Node::Boolean(true)), @1))) }
+    | IMMUTABLE { Some(Box::new(def_elem("volatility", Some(Node::string("immutable")), @1))) }
+    | STABLE { Some(Box::new(def_elem("volatility", Some(Node::string("stable")), @1))) }
+    | VOLATILE { Some(Box::new(def_elem("volatility", Some(Node::string("volatile")), @1))) }
+    | EXTERNAL SECURITY DEFINER { Some(Box::new(def_elem("security", Some(Node::Boolean(true)), @1))) }
+    | EXTERNAL SECURITY INVOKER { Some(Box::new(def_elem("security", Some(Node::Boolean(false)), @1))) }
+    | SECURITY DEFINER { Some(Box::new(def_elem("security", Some(Node::Boolean(true)), @1))) }
+    | SECURITY INVOKER { Some(Box::new(def_elem("security", Some(Node::Boolean(false)), @1))) }
+    | LEAKPROOF { Some(Box::new(def_elem("leakproof", Some(Node::Boolean(true)), @1))) }
+    | NOT LEAKPROOF { Some(Box::new(def_elem("leakproof", Some(Node::Boolean(false)), @1))) }
+    | COST NumericOnly { Some(Box::new(def_elem("cost", $2, @1))) }
+    | ROWS NumericOnly { Some(Box::new(def_elem("rows", $2, @1))) }
+    | SUPPORT any_name { Some(Box::new(def_elem("support", list_node($2), @1))) }
+    | FunctionSetResetClause { Some(Box::new(def_elem("set", $1.map(|n| (*n).into()), @1))) }
+    | PARALLEL ColId { Some(Box::new(def_elem("parallel", Some(string($2)), @1))) }
+    ;
+
+%type <DefElem> createfunc_opt_item
+createfunc_opt_item
+    : AS func_as { Some(Box::new(def_elem("as", list_node($2), @1))) }
+    | LANGUAGE NonReservedWord_or_Sconst { Some(Box::new(def_elem("language", Some(string($2)), @1))) }
+    | TRANSFORM transform_type_list { Some(Box::new(def_elem("transform", list_node($2), @1))) }
+    | WINDOW { Some(Box::new(def_elem("window", Some(Node::Boolean(true)), @1))) }
+    | common_func_opt_item { $1 }
+    ;
+
+%type <List> func_as
+func_as
+    : Sconst { vec![string($1)] }
+    | Sconst ',' Sconst { vec![string($1), string($3)] }
+    ;
+
+%type <Node> ReturnStmt
+ReturnStmt
+    : RETURN a_expr { Some(ReturnStmt { returnval: $2 }.into()) }
+    ;
+
+%type <Node> opt_routine_body
+opt_routine_body
+    : ReturnStmt { $1 }
+    | BEGIN_P ATOMIC routine_body_stmt_list END_P { list_node(vec![Node::List($3)]) }
+    | %empty { None }
+    ;
+
+%type <List> routine_body_stmt_list
+routine_body_stmt_list
+    : routine_body_stmt_list routine_body_stmt ';'
+        { if $2.is_some() { append($1.clone(), $2.unwrap_or_default()) } else { $1 } }
+    | %empty { Vec::new() }
+    ;
+
+%type <Node> routine_body_stmt
+routine_body_stmt
+    : stmt
+    | ReturnStmt
+    ;
+
+%type <List> transform_type_list
+transform_type_list
+    : FOR TYPE_P Typename { vec![elem($3)] }
+    | transform_type_list ',' FOR TYPE_P Typename { append($1, elem($5)) }
+    ;
+
+%type <List> opt_definition
+opt_definition
+    : WITH definition { $2 }
+    | %empty { Vec::new() }
+    ;
+
+%type <FunctionParameter> table_func_column
+table_func_column
+    : param_name func_type
+        {
+            Some(Box::new(FunctionParameter {
+                name: $1,
+                arg_type: $2,
+                mode: FunctionParameterMode::FuncParamTable,
+                location: @1,
+                ..FunctionParameter::default()
+            }))
+        }
+    ;
+
+%type <List> table_func_column_list
+table_func_column_list
+    : table_func_column { vec![elem($1)] }
+    | table_func_column_list ',' table_func_column { append($1, elem($3)) }
+    ;
+
+%type <Node> AlterFunctionStmt
+AlterFunctionStmt
+    : ALTER FUNCTION function_with_argtypes alterfunc_opt_list opt_restrict
+        {
+            Some(
+                AlterFunctionStmt { objtype: ObjectType::ObjectFunction, func: $3, actions: $4 }
+                    .into(),
+            )
+        }
+    | ALTER PROCEDURE function_with_argtypes alterfunc_opt_list opt_restrict
+        {
+            Some(
+                AlterFunctionStmt { objtype: ObjectType::ObjectProcedure, func: $3, actions: $4 }
+                    .into(),
+            )
+        }
+    | ALTER ROUTINE function_with_argtypes alterfunc_opt_list opt_restrict
+        {
+            Some(
+                AlterFunctionStmt { objtype: ObjectType::ObjectRoutine, func: $3, actions: $4 }
+                    .into(),
+            )
+        }
+    ;
+
+%type <List> alterfunc_opt_list
+alterfunc_opt_list
+    : common_func_opt_item { vec![elem($1)] }
+    | alterfunc_opt_list common_func_opt_item { append($1, elem($2)) }
+    ;
+
+opt_restrict
+    : RESTRICT
+    | %empty
+    ;
+
+%type <Node> RemoveFuncStmt
+RemoveFuncStmt
+    : DROP FUNCTION function_with_argtypes_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectFunction,
+                    objects: $3,
+                    behavior: $4,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP FUNCTION IF_P EXISTS function_with_argtypes_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectFunction,
+                    objects: $5,
+                    behavior: $6,
+                    missing_ok: true,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP PROCEDURE function_with_argtypes_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectProcedure,
+                    objects: $3,
+                    behavior: $4,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP PROCEDURE IF_P EXISTS function_with_argtypes_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectProcedure,
+                    objects: $5,
+                    behavior: $6,
+                    missing_ok: true,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP ROUTINE function_with_argtypes_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectRoutine,
+                    objects: $3,
+                    behavior: $4,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP ROUTINE IF_P EXISTS function_with_argtypes_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectRoutine,
+                    objects: $5,
+                    behavior: $6,
+                    missing_ok: true,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> RemoveAggrStmt
+RemoveAggrStmt
+    : DROP AGGREGATE aggregate_with_argtypes_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectAggregate,
+                    objects: $3,
+                    behavior: $4,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP AGGREGATE IF_P EXISTS aggregate_with_argtypes_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectAggregate,
+                    objects: $5,
+                    behavior: $6,
+                    missing_ok: true,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> RemoveOperStmt
+RemoveOperStmt
+    : DROP OPERATOR operator_with_argtypes_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectOperator,
+                    objects: $3,
+                    behavior: $4,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP OPERATOR IF_P EXISTS operator_with_argtypes_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectOperator,
+                    objects: $5,
+                    behavior: $6,
+                    missing_ok: true,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <List> oper_argtypes
+oper_argtypes
+    : '(' Typename ')'
+        {
+            return Err(p
+                .error(states::SYNTAX_ERROR, "missing argument", @3)
+                .hint("Use NONE to denote the missing argument of a unary operator."));
+        }
+    | '(' Typename ',' Typename ')' { vec![elem($2), elem($4)] }
+    | '(' NONE ',' Typename ')' { vec![Node::Null, elem($4)] }
+    | '(' Typename ',' NONE ')' { vec![elem($2), Node::Null] }
+    ;
+
+%type <List> any_operator
+any_operator
+    : all_Op { vec![string($1)] }
+    | ColId '.' any_operator { lcons(string($1), $3) }
+    ;
+
+%type <List> operator_with_argtypes_list
+operator_with_argtypes_list
+    : operator_with_argtypes { vec![elem($1)] }
+    | operator_with_argtypes_list ',' operator_with_argtypes { append($1, elem($3)) }
+    ;
+
+%type <ObjectWithArgs> operator_with_argtypes
+operator_with_argtypes
+    : any_operator oper_argtypes
+        { Some(Box::new(ObjectWithArgs { objname: $1, objargs: $2, ..ObjectWithArgs::default() })) }
+    ;
+
+%type <Node> DoStmt
+DoStmt
+    : DO dostmt_opt_list { Some(DoStmt { args: $2 }.into()) }
+    ;
+
+%type <List> dostmt_opt_list
+dostmt_opt_list
+    : dostmt_opt_item { vec![elem($1)] }
+    | dostmt_opt_list dostmt_opt_item { append($1, elem($2)) }
+    ;
+
+%type <DefElem> dostmt_opt_item
+dostmt_opt_item
+    : Sconst { Some(Box::new(def_elem("as", Some(string($1)), @1))) }
+    | LANGUAGE NonReservedWord_or_Sconst { Some(Box::new(def_elem("language", Some(string($2)), @1))) }
+    ;
+
+%type <Node> CreateCastStmt
+CreateCastStmt
+    : CREATE CAST '(' Typename AS Typename ')' WITH FUNCTION function_with_argtypes cast_context
+        {
+            Some(
+                CreateCastStmt {
+                    sourcetype: $4,
+                    targettype: $6,
+                    func: $10,
+                    context: enum_of($11)?,
+                    ..CreateCastStmt::default()
+                }
+                .into(),
+            )
+        }
+    | CREATE CAST '(' Typename AS Typename ')' WITHOUT FUNCTION cast_context
+        {
+            Some(
+                CreateCastStmt {
+                    sourcetype: $4,
+                    targettype: $6,
+                    context: enum_of($10)?,
+                    ..CreateCastStmt::default()
+                }
+                .into(),
+            )
+        }
+    | CREATE CAST '(' Typename AS Typename ')' WITH INOUT cast_context
+        {
+            Some(
+                CreateCastStmt {
+                    sourcetype: $4,
+                    targettype: $6,
+                    context: enum_of($10)?,
+                    inout: true,
+                    ..CreateCastStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Int> cast_context
+cast_context
+    : AS IMPLICIT_P { CoercionContext::CoercionImplicit as i32 }
+    | AS ASSIGNMENT { CoercionContext::CoercionAssignment as i32 }
+    | %empty { CoercionContext::CoercionExplicit as i32 }
+    ;
+
+%type <Node> DropCastStmt
+DropCastStmt
+    : DROP CAST opt_if_exists '(' Typename AS Typename ')' opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectCast,
+                    objects: vec![Node::List(vec![elem($5), elem($7)])],
+                    behavior: $9,
+                    missing_ok: $3,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Bool> opt_if_exists
+opt_if_exists
+    : IF_P EXISTS { true }
+    | %empty { false }
+    ;
+
+%type <Node> CreateTransformStmt
+CreateTransformStmt
+    : CREATE opt_or_replace TRANSFORM FOR Typename LANGUAGE name '(' transform_element_list ')'
+        {
+            Some(
+                CreateTransformStmt {
+                    replace: $2,
+                    type_name: $5,
+                    lang: $7,
+                    fromsql: cast_opt(first(&$9))?,
+                    tosql: cast_opt(nth(&$9, 1))?,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <List> transform_element_list
+transform_element_list
+    : FROM SQL_P WITH FUNCTION function_with_argtypes ',' TO SQL_P WITH FUNCTION function_with_argtypes
+        { vec![elem($5), elem($11)] }
+    | TO SQL_P WITH FUNCTION function_with_argtypes ',' FROM SQL_P WITH FUNCTION function_with_argtypes
+        { vec![elem($11), elem($5)] }
+    | FROM SQL_P WITH FUNCTION function_with_argtypes { vec![elem($5), Node::Null] }
+    | TO SQL_P WITH FUNCTION function_with_argtypes { vec![Node::Null, elem($5)] }
+    ;
+
+%type <Node> DropTransformStmt
+DropTransformStmt
+    : DROP TRANSFORM opt_if_exists FOR Typename LANGUAGE name opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectTransform,
+                    objects: vec![Node::List(vec![elem($5), string($7)])],
+                    behavior: $8,
+                    missing_ok: $3,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;

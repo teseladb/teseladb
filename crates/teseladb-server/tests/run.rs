@@ -59,6 +59,8 @@ fn start_args<'a>(data: &'a Path, extra: &[&'a str]) -> Vec<&'a str> {
         "0",
         "--sql-port",
         "0",
+        "--bi-port",
+        "0",
         "--flight-port",
         "0",
     ];

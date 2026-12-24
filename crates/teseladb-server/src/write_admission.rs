@@ -10,6 +10,7 @@
 use teseladb_range::host::RangeError;
 use teseladb_range::host::TxnOp;
 use teseladb_range::intents::IntentOp;
+use teseladb_range::rows::RowOp;
 
 use crate::data_wire::RemoteReq;
 
@@ -30,19 +31,28 @@ pub fn write_bytes(r: &RemoteReq) -> Option<u64> {
         RemoteReq::Txn {
             op: TxnOp::PutIntents { writes, .. } | TxnOp::OnePhase { writes, .. },
             ..
-        } => Some(
-            writes
-                .iter()
-                .map(|(k, op)| {
-                    len(k)
-                        + match op {
-                            IntentOp::Put { value, .. } => len(value),
-                            IntentOp::Delete => 0,
-                        }
-                })
-                .sum(),
-        ),
+        }
+        | RemoteReq::TxnSoon {
+            op: TxnOp::PutIntents { writes, .. } | TxnOp::OnePhase { writes, .. },
+            ..
+        } => Some(writes.iter().map(|(k, op)| len(k) + op_bytes(op)).sum()),
+        // Its locks and what the key had before count as the values of a write do: in the factor.
+        RemoteReq::Txn { op: TxnOp::Rows(op), .. }
+        | RemoteReq::TxnSoon { op: TxnOp::Rows(op), .. } => match &**op {
+            RowOp::Write { writes, .. } => {
+                Some(writes.iter().map(|w| len(&w.key) + op_bytes(&w.op)).sum())
+            }
+            _ => None,
+        },
         _ => None,
+    }
+}
+
+/// The bytes a write leaves in a key.
+fn op_bytes(op: &IntentOp) -> u64 {
+    match op {
+        IntentOp::Put { value, .. } => value.len() as u64,
+        IntentOp::Delete => 0,
     }
 }
 
@@ -102,6 +112,24 @@ mod tests {
             session: None,
         };
         assert_eq!(write_bytes(&RemoteReq::Txn { op, deadline: None }), Some(5));
+        let write = |op| teseladb_range::rows::RowWrite {
+            key: vec![1; 5],
+            op,
+            expect: teseladb_range::rows::Expect::Any,
+            mode: teseladb_range::rows::LockMode::Update,
+        };
+        let by = teseladb_range::rows::Writer {
+            txn: TxnId(1),
+            order: 0,
+            undone: Vec::new(),
+            keep: Vec::new(),
+        };
+        let put = IntentOp::Put { value_type: 1, value: vec![0; 7] };
+        let writes = vec![write(put), write(IntentOp::Delete)];
+        let op = TxnOp::Rows(Box::new(RowOp::Write { by, writes }));
+        let soon = RemoteReq::TxnSoon { op: op.clone(), deadline: None };
+        assert_eq!(write_bytes(&soon), Some(17));
+        assert_eq!(write_bytes(&RemoteReq::Txn { op, deadline: None }), Some(17));
         let w = RemoteReq::Write {
             keys: vec![vec![0; 4], vec![0; 6]],
             mutation: vec![0; 100],

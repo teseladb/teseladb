@@ -1,0 +1,107 @@
+// Transactions, views, databases, domains and maintenance.
+
+%type <Node> AnalyzeStmt
+AnalyzeStmt
+    : analyze_keyword opt_utility_option_list opt_vacuum_relation_list
+        { Some(VacuumStmt { options: $2, rels: $3, ..VacuumStmt::default() }.into()) }
+    | analyze_keyword VERBOSE opt_vacuum_relation_list
+        {
+            Some(
+                VacuumStmt {
+                    options: vec![def_elem("verbose", None, @2).into()],
+                    rels: $3,
+                    ..VacuumStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+analyze_keyword
+    : ANALYZE
+    | ANALYSE
+    ;
+
+%type <Bool> opt_analyze
+opt_analyze
+    : analyze_keyword { true }
+    | %empty { false }
+    ;
+
+%type <Bool> opt_verbose
+opt_verbose
+    : VERBOSE { true }
+    | %empty { false }
+    ;
+
+%type <Bool> opt_full
+opt_full
+    : FULL { true }
+    | %empty { false }
+    ;
+
+%type <Bool> opt_freeze
+opt_freeze
+    : FREEZE { true }
+    | %empty { false }
+    ;
+
+%type <List> opt_name_list
+opt_name_list
+    : '(' name_list ')' { $2 }
+    | %empty { Vec::new() }
+    ;
+
+%type <Node> vacuum_relation
+vacuum_relation
+    : relation_expr opt_name_list { Some(vacuum_relation($1, Oid::INVALID, $2).into()) }
+    ;
+
+%type <List> vacuum_relation_list
+vacuum_relation_list
+    : vacuum_relation { vec![$1.unwrap_or_default()] }
+    | vacuum_relation_list ',' vacuum_relation { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <List> opt_vacuum_relation_list
+opt_vacuum_relation_list
+    : vacuum_relation_list { $1 }
+    | %empty { Vec::new() }
+    ;
+
+%type <Node> ExplainStmt
+ExplainStmt
+    : EXPLAIN ExplainableStmt { Some(ExplainStmt { query: $2, ..ExplainStmt::default() }.into()) }
+    | EXPLAIN analyze_keyword opt_verbose ExplainableStmt
+        {
+            let mut n =
+                ExplainStmt { query: $4, options: vec![def_elem("analyze", None, @2).into()] };
+            if $3 {
+                n.options = append(n.options, def_elem("verbose", None, @3).into());
+            }
+            Some(n.into())
+        }
+    | EXPLAIN VERBOSE ExplainableStmt
+        {
+            Some(
+                ExplainStmt { query: $3, options: vec![def_elem("verbose", None, @2).into()] }
+                    .into(),
+            )
+        }
+    | EXPLAIN '(' utility_option_list ')' ExplainableStmt
+        { Some(ExplainStmt { query: $5, options: $3 }.into()) }
+    ;
+
+%type <Node> ExplainableStmt
+ExplainableStmt
+    : SelectStmt
+    | InsertStmt
+    | UpdateStmt
+    | DeleteStmt
+    | MergeStmt
+    | DeclareCursorStmt
+    | CreateAsStmt
+    | CreateMatViewStmt
+    | RefreshMatViewStmt
+    | ExecuteStmt
+    ;

@@ -1,0 +1,514 @@
+// PREPARE, INSERT, UPDATE, DELETE and MERGE.
+
+%type <Node> PrepareStmt
+PrepareStmt
+    : PREPARE name prep_type_clause AS PreparableStmt
+        { Some(PrepareStmt { name: $2, argtypes: $3, query: $5 }.into()) }
+    ;
+
+%type <List> prep_type_clause
+prep_type_clause
+    : '(' type_list ')' { $2 }
+    | %empty { Vec::new() }
+    ;
+
+%type <Node> PreparableStmt
+PreparableStmt
+    : SelectStmt
+    | InsertStmt
+    | UpdateStmt
+    | DeleteStmt
+    | MergeStmt
+    ;
+
+%type <Node> ExecuteStmt
+ExecuteStmt
+    : EXECUTE name execute_param_clause { Some(ExecuteStmt { name: $2, params: $3 }.into()) }
+    | CREATE OptTemp TABLE create_as_target AS EXECUTE name execute_param_clause opt_with_data
+        {
+            let mut n4 = need($4)?;
+            need_mut(&mut n4.rel)?.relpersistence = $2 as u8;
+            n4.skip_data = !$9;
+            let mut ctas = CreateTableAsStmt::default();
+            let n = ExecuteStmt { name: $7, params: $8 };
+            ctas.query = Some(n.into());
+            ctas.into = Some(n4);
+            ctas.objtype = ObjectType::ObjectTable;
+            ctas.is_select_into = false;
+            ctas.if_not_exists = false;
+            Some(ctas.into())
+        }
+    | CREATE OptTemp TABLE IF_P NOT EXISTS create_as_target AS EXECUTE name execute_param_clause opt_with_data
+        {
+            let mut n7 = need($7)?;
+            need_mut(&mut n7.rel)?.relpersistence = $2 as u8;
+            n7.skip_data = !$12;
+            let mut ctas = CreateTableAsStmt::default();
+            let n = ExecuteStmt { name: $10, params: $11 };
+            ctas.query = Some(n.into());
+            ctas.into = Some(n7);
+            ctas.objtype = ObjectType::ObjectTable;
+            ctas.is_select_into = false;
+            ctas.if_not_exists = true;
+            Some(ctas.into())
+        }
+    ;
+
+%type <List> execute_param_clause
+execute_param_clause
+    : '(' expr_list ')' { $2 }
+    | %empty { Vec::new() }
+    ;
+
+%type <Node> DeallocateStmt
+DeallocateStmt
+    : DEALLOCATE name { Some(DeallocateStmt { name: $2, location: @2, ..DeallocateStmt::default() }.into()) }
+    | DEALLOCATE PREPARE name
+        { Some(DeallocateStmt { name: $3, location: @3, ..DeallocateStmt::default() }.into()) }
+    | DEALLOCATE ALL { Some(DeallocateStmt { isall: true, location: -1, ..DeallocateStmt::default() }.into()) }
+    | DEALLOCATE PREPARE ALL
+        { Some(DeallocateStmt { isall: true, location: -1, ..DeallocateStmt::default() }.into()) }
+    ;
+
+%type <Node> InsertStmt
+InsertStmt
+    : opt_with_clause INSERT INTO insert_target insert_rest opt_on_conflict returning_clause
+        {
+            let mut n = need($5)?;
+            n.relation = $4;
+            n.on_conflict_clause = $6;
+            n.returning_clause = $7;
+            n.with_clause = $1;
+            Some((*n).into())
+        }
+    ;
+
+%type <RangeVar> insert_target
+insert_target
+    : qualified_name { $1 }
+    | qualified_name AS ColId
+        {
+            let mut n = need($1)?;
+            n.alias = Some(Box::new(alias($3, Vec::new())));
+            Some(n)
+        }
+    ;
+
+%type <InsertStmt> insert_rest
+insert_rest
+    : SelectStmt { Some(Box::new(InsertStmt { select_stmt: $1, ..InsertStmt::default() })) }
+    | OVERRIDING override_kind VALUE_P SelectStmt
+        {
+            Some(Box::new(InsertStmt {
+                override_: enum_of($2)?,
+                select_stmt: $4,
+                ..InsertStmt::default()
+            }))
+        }
+    | '(' insert_column_list ')' SelectStmt
+        { Some(Box::new(InsertStmt { cols: $2, select_stmt: $4, ..InsertStmt::default() })) }
+    | '(' insert_column_list ')' OVERRIDING override_kind VALUE_P SelectStmt
+        {
+            Some(Box::new(InsertStmt {
+                cols: $2,
+                override_: enum_of($5)?,
+                select_stmt: $7,
+                ..InsertStmt::default()
+            }))
+        }
+    | DEFAULT VALUES { Some(Box::new(InsertStmt::default())) }
+    ;
+
+%type <Int> override_kind
+override_kind
+    : USER { OverridingKind::OverridingUserValue as i32 }
+    | SYSTEM_P { OverridingKind::OverridingSystemValue as i32 }
+    ;
+
+%type <List> insert_column_list
+insert_column_list
+    : insert_column_item { vec![elem($1)] }
+    | insert_column_list ',' insert_column_item { append($1, elem($3)) }
+    ;
+
+%type <ResTarget> insert_column_item
+insert_column_item
+    : ColId opt_indirection
+        {
+            Some(Box::new(ResTarget {
+                name: $1,
+                indirection: p.check_indirection($2)?,
+                location: @1,
+                ..ResTarget::default()
+            }))
+        }
+    ;
+
+%type <OnConflictClause> opt_on_conflict
+opt_on_conflict
+    : ON CONFLICT opt_conf_expr DO SELECT opt_for_locking_strength where_clause
+        {
+            Some(Box::new(OnConflictClause {
+                action: OnConflictAction::OnconflictSelect,
+                infer: $3,
+                lock_strength: enum_of($6)?,
+                where_clause: $7,
+                location: @1,
+                ..OnConflictClause::default()
+            }))
+        }
+    | ON CONFLICT opt_conf_expr DO UPDATE SET set_clause_list where_clause
+        {
+            Some(Box::new(OnConflictClause {
+                action: OnConflictAction::OnconflictUpdate,
+                infer: $3,
+                target_list: $7,
+                lock_strength: LockClauseStrength::LcsNone,
+                where_clause: $8,
+                location: @1,
+            }))
+        }
+    | ON CONFLICT opt_conf_expr DO NOTHING
+        {
+            Some(Box::new(OnConflictClause {
+                action: OnConflictAction::OnconflictNothing,
+                infer: $3,
+                lock_strength: LockClauseStrength::LcsNone,
+                location: @1,
+                ..OnConflictClause::default()
+            }))
+        }
+    | %empty { None }
+    ;
+
+%type <InferClause> opt_conf_expr
+opt_conf_expr
+    : '(' index_params ')' where_clause
+        {
+            Some(Box::new(InferClause {
+                index_elems: $2,
+                where_clause: $4,
+                location: @1,
+                ..InferClause::default()
+            }))
+        }
+    | ON CONSTRAINT name { Some(Box::new(InferClause { conname: $3, location: @1, ..InferClause::default() })) }
+    | %empty { None }
+    ;
+
+%type <ReturningClause> returning_clause
+returning_clause
+    : RETURNING returning_with_clause target_list { Some(Box::new(ReturningClause { options: $2, exprs: $3 })) }
+    | %empty { None }
+    ;
+
+%type <List> returning_with_clause
+returning_with_clause
+    : WITH '(' returning_options ')' { $3 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> returning_options
+returning_options
+    : returning_option { vec![$1.unwrap_or_default()] }
+    | returning_options ',' returning_option { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <Node> returning_option
+returning_option
+    : returning_option_kind AS ColId { Some(ReturningOption { option: $1, value: $3, location: @1 }.into()) }
+    ;
+
+%type <ReturningOptionKind> returning_option_kind
+returning_option_kind
+    : OLD { ReturningOptionKind::ReturningOptionOld }
+    | NEW { ReturningOptionKind::ReturningOptionNew }
+    ;
+
+%type <Node> DeleteStmt
+DeleteStmt
+    : opt_with_clause DELETE_P FROM relation_expr_opt_alias using_clause where_or_current_clause
+        returning_clause
+        {
+            Some(
+                DeleteStmt {
+                    relation: $4,
+                    using_clause: $5,
+                    where_clause: $6,
+                    returning_clause: $7,
+                    with_clause: $1,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <List> using_clause
+using_clause
+    : USING from_list { $2 }
+    | %empty { Vec::new() }
+    ;
+
+%type <Node> LockStmt
+LockStmt
+    : LOCK_P opt_table relation_expr_list opt_lock opt_nowait
+        { Some(LockStmt { relations: $3, mode: $4, nowait: $5 }.into()) }
+    ;
+
+%type <Int> opt_lock
+opt_lock
+    : IN_P lock_type MODE { $2 }
+    | %empty { ACCESS_EXCLUSIVE_LOCK }
+    ;
+
+%type <Int> lock_type
+lock_type
+    : ACCESS SHARE { ACCESS_SHARE_LOCK }
+    | ROW SHARE { ROW_SHARE_LOCK }
+    | ROW EXCLUSIVE { ROW_EXCLUSIVE_LOCK }
+    | SHARE UPDATE EXCLUSIVE { SHARE_UPDATE_EXCLUSIVE_LOCK }
+    | SHARE { SHARE_LOCK }
+    | SHARE ROW EXCLUSIVE { SHARE_ROW_EXCLUSIVE_LOCK }
+    | EXCLUSIVE { EXCLUSIVE_LOCK }
+    | ACCESS EXCLUSIVE { ACCESS_EXCLUSIVE_LOCK }
+    ;
+
+%type <Bool> opt_nowait
+opt_nowait
+    : NOWAIT { true }
+    | %empty { false }
+    ;
+
+%type <Int> opt_nowait_or_skip
+opt_nowait_or_skip
+    : NOWAIT { LockWaitPolicy::LockWaitError as i32 }
+    | SKIP LOCKED { LockWaitPolicy::LockWaitSkip as i32 }
+    | %empty { LockWaitPolicy::LockWaitBlock as i32 }
+    ;
+
+%type <Node> UpdateStmt
+UpdateStmt
+    : opt_with_clause UPDATE relation_expr_opt_alias SET set_clause_list from_clause where_or_current_clause
+        returning_clause
+        {
+            Some(
+                UpdateStmt {
+                    relation: $3,
+                    target_list: $5,
+                    from_clause: $6,
+                    where_clause: $7,
+                    returning_clause: $8,
+                    with_clause: $1,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <List> set_clause_list
+set_clause_list
+    : set_clause { $1 }
+    | set_clause_list ',' set_clause { concat($1, $3) }
+    ;
+
+%type <List> set_clause
+set_clause
+    : set_target '=' a_expr
+        {
+            let mut n = need($1)?;
+            n.val = $3;
+            vec![(*n).into()]
+        }
+    | '(' set_target_list ')' '=' a_expr { multi_assign($2, &$5)? }
+    ;
+
+%type <ResTarget> set_target
+set_target
+    : ColId opt_indirection
+        {
+            Some(Box::new(ResTarget {
+                name: $1,
+                indirection: p.check_indirection($2)?,
+                location: @1,
+                ..ResTarget::default()
+            }))
+        }
+    ;
+
+%type <List> set_target_list
+set_target_list
+    : set_target { vec![elem($1)] }
+    | set_target_list ',' set_target { append($1, elem($3)) }
+    ;
+
+%type <Node> MergeStmt
+MergeStmt
+    : opt_with_clause MERGE INTO relation_expr_opt_alias USING table_ref ON a_expr merge_when_list
+        returning_clause
+        {
+            Some(
+                MergeStmt {
+                    with_clause: $1,
+                    relation: $4,
+                    source_relation: $6,
+                    join_condition: $8,
+                    merge_when_clauses: $9,
+                    returning_clause: $10,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <List> merge_when_list
+merge_when_list
+    : merge_when_clause { vec![$1.unwrap_or_default()] }
+    | merge_when_list merge_when_clause { append($1, $2.unwrap_or_default()) }
+    ;
+
+%type <Node> merge_when_clause
+merge_when_clause
+    : merge_when_tgt_matched opt_merge_when_condition THEN merge_update
+        {
+            let mut n = need($4)?;
+            n.match_kind = $1;
+            n.condition = $2;
+            Some((*n).into())
+        }
+    | merge_when_tgt_matched opt_merge_when_condition THEN merge_delete
+        {
+            let mut n = need($4)?;
+            n.match_kind = $1;
+            n.condition = $2;
+            Some((*n).into())
+        }
+    | merge_when_tgt_not_matched opt_merge_when_condition THEN merge_insert
+        {
+            let mut n = need($4)?;
+            n.match_kind = $1;
+            n.condition = $2;
+            Some((*n).into())
+        }
+    | merge_when_tgt_matched opt_merge_when_condition THEN DO NOTHING
+        {
+            Some(
+                MergeWhenClause {
+                    match_kind: $1,
+                    command_type: CmdType::CmdNothing,
+                    condition: $2,
+                    ..MergeWhenClause::default()
+                }
+                .into(),
+            )
+        }
+    | merge_when_tgt_not_matched opt_merge_when_condition THEN DO NOTHING
+        {
+            Some(
+                MergeWhenClause {
+                    match_kind: $1,
+                    command_type: CmdType::CmdNothing,
+                    condition: $2,
+                    ..MergeWhenClause::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <MergeMatchKind> merge_when_tgt_matched
+merge_when_tgt_matched
+    : WHEN MATCHED { MergeMatchKind::MergeWhenMatched }
+    | WHEN NOT MATCHED BY SOURCE { MergeMatchKind::MergeWhenNotMatchedBySource }
+    ;
+
+%type <MergeMatchKind> merge_when_tgt_not_matched
+merge_when_tgt_not_matched
+    : WHEN NOT MATCHED { MergeMatchKind::MergeWhenNotMatchedByTarget }
+    | WHEN NOT MATCHED BY TARGET { MergeMatchKind::MergeWhenNotMatchedByTarget }
+    ;
+
+%type <Node> opt_merge_when_condition
+opt_merge_when_condition
+    : AND a_expr { $2 }
+    | %empty { None }
+    ;
+
+%type <MergeWhenClause> merge_update
+merge_update
+    : UPDATE SET set_clause_list
+        {
+            Some(Box::new(MergeWhenClause {
+                command_type: CmdType::CmdUpdate,
+                override_: OverridingKind::OverridingNotSet,
+                target_list: $3,
+                ..MergeWhenClause::default()
+            }))
+        }
+    ;
+
+%type <MergeWhenClause> merge_delete
+merge_delete
+    : DELETE_P
+        {
+            Some(Box::new(MergeWhenClause {
+                command_type: CmdType::CmdDelete,
+                override_: OverridingKind::OverridingNotSet,
+                ..MergeWhenClause::default()
+            }))
+        }
+    ;
+
+%type <MergeWhenClause> merge_insert
+merge_insert
+    : INSERT merge_values_clause
+        {
+            Some(Box::new(MergeWhenClause {
+                command_type: CmdType::CmdInsert,
+                override_: OverridingKind::OverridingNotSet,
+                values: $2,
+                ..MergeWhenClause::default()
+            }))
+        }
+    | INSERT OVERRIDING override_kind VALUE_P merge_values_clause
+        {
+            Some(Box::new(MergeWhenClause {
+                command_type: CmdType::CmdInsert,
+                override_: enum_of($3)?,
+                values: $5,
+                ..MergeWhenClause::default()
+            }))
+        }
+    | INSERT '(' insert_column_list ')' merge_values_clause
+        {
+            Some(Box::new(MergeWhenClause {
+                command_type: CmdType::CmdInsert,
+                override_: OverridingKind::OverridingNotSet,
+                target_list: $3,
+                values: $5,
+                ..MergeWhenClause::default()
+            }))
+        }
+    | INSERT '(' insert_column_list ')' OVERRIDING override_kind VALUE_P merge_values_clause
+        {
+            Some(Box::new(MergeWhenClause {
+                command_type: CmdType::CmdInsert,
+                override_: enum_of($6)?,
+                target_list: $3,
+                values: $8,
+                ..MergeWhenClause::default()
+            }))
+        }
+    | INSERT DEFAULT VALUES
+        {
+            Some(Box::new(MergeWhenClause {
+                command_type: CmdType::CmdInsert,
+                override_: OverridingKind::OverridingNotSet,
+                ..MergeWhenClause::default()
+            }))
+        }
+    ;
+
+%type <List> merge_values_clause
+merge_values_clause
+    : VALUES '(' expr_list ')' { $3 }
+    ;

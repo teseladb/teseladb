@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use teseladb::engine::core::coroutine::make_coroutine;
 use teseladb::engine::core::future::{ExceptionPtr, Future};
 use teseladb::engine::core::memory;
+use teseladb::engine::core::scheduling::SchedulingGroup;
 use teseladb::engine::core::thread::{Thread, ThreadAttributes};
 use teseladb_sys::deep_stack::OwnStack;
 
@@ -44,16 +45,42 @@ pub const STACKS_SHARE: usize = 8;
 /// The most idle engine threads a shard keeps; past them one that ends its work ends.
 pub const MAX_IDLE: usize = 64;
 
-static STACK: AtomicUsize = AtomicUsize::new(DEFAULT_STACK);
+/// The stack a message of a SQL session runs on unless the process sets another (027 FR-015).
+pub const DEFAULT_SESSION_STACK: usize = 512 << 10;
+
+/// What the engine threads of a pool run. Each kind has its own pool, so that the statements that wait for a lock do
+/// not leave the commands without threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// The commands of the clients and the work of the node.
+    Commands,
+    /// The messages of the SQL sessions.
+    Sessions,
+}
+
+const KINDS: usize = 2;
+
+static STACK: [AtomicUsize; KINDS] =
+    [AtomicUsize::new(DEFAULT_STACK), AtomicUsize::new(DEFAULT_SESSION_STACK)];
 
 /// Sets the stack the jobs of the engine threads made from now on run on.
 pub fn set_stack_size(bytes: usize) {
-    STACK.store(bytes.max(64 << 10), Ordering::Relaxed);
+    set_stack_size_of(Kind::Commands, bytes);
+}
+
+/// The same for a kind.
+pub fn set_stack_size_of(kind: Kind, bytes: usize) {
+    STACK[kind as usize].store(bytes.max(64 << 10), Ordering::Relaxed);
 }
 
 /// The stack the jobs of the engine threads made from now on run on.
 pub fn stack_size() -> usize {
-    STACK.load(Ordering::Relaxed)
+    stack_size_of(Kind::Commands)
+}
+
+/// The same for a kind.
+pub fn stack_size_of(kind: Kind) -> usize {
+    STACK[kind as usize].load(Ordering::Relaxed)
 }
 
 /// Runs `f` on a stack of its own of [`stack_size`] bytes with a guard below
@@ -81,6 +108,7 @@ struct Done {
 
 /// One engine thread of the pool, with the stack its jobs run on.
 struct Worker {
+    kind: Kind,
     job: RefCell<Option<(Job, Rc<Done>)>>,
     wake: Wake,
     quit: Cell<bool>,
@@ -97,17 +125,31 @@ struct Pool {
 }
 
 thread_local! {
-    static POOL: RefCell<Pool> = RefCell::new(Pool::default());
+    static POOLS: RefCell<[Pool; KINDS]> = RefCell::new(Default::default());
+}
+
+/// Does something with the pool of a kind on this shard.
+fn with_pool<T>(kind: Kind, f: impl FnOnce(&mut Pool) -> T) -> T {
+    POOLS.with(|p| f(&mut p.borrow_mut()[kind as usize]))
 }
 
 /// The most engine threads this shard runs at once: those whose stacks fit in
 /// 1/[`STACKS_SHARE`] of its memory (no bound where the engine's memory is not counted).
 pub fn most_threads_here() -> usize {
+    most_threads_of(Kind::Commands)
+}
+
+/// The same for a kind. The stacks of the sessions count whole: a statement that waits keeps the pages it touched.
+pub fn most_threads_of(kind: Kind) -> usize {
     let total = memory::stats().total_memory();
     if total == 0 {
         return usize::MAX;
     }
-    (total / STACKS_SHARE / (ENGINE_STACK + THREAD_OVERHEAD)).max(1)
+    let own = match kind {
+        Kind::Commands => 0,
+        Kind::Sessions => stack_size_of(kind),
+    };
+    (total / STACKS_SHARE / (ENGINE_STACK + THREAD_OVERHEAD + own)).max(1)
 }
 
 /// Parks the running engine thread until `w` is woken.
@@ -160,8 +202,7 @@ fn serve(w: &Rc<Worker>) {
         };
         run_job(w, job, &done);
         drop(done);
-        let next = POOL.with(|p| {
-            let mut p = p.borrow_mut();
+        let next = with_pool(w.kind, |p| {
             if let Some(waiting) = p.waiting.pop_front() {
                 return Next::Run(waiting);
             }
@@ -181,18 +222,23 @@ fn serve(w: &Rc<Worker>) {
 }
 
 /// Starts a pool thread with its first job; on failure the job comes back with the error.
-fn spawn(job: Job, done: Rc<Done>) -> Result<(), (io::Error, Job, Rc<Done>)> {
-    let Some(stack) = OwnStack::new(stack_size()) else {
+fn spawn(
+    (kind, sched_group): (Kind, Option<SchedulingGroup>),
+    job: Job,
+    done: Rc<Done>,
+) -> Result<(), (io::Error, Job, Rc<Done>)> {
+    let Some(stack) = OwnStack::new(stack_size_of(kind)) else {
         let e = io::Error::new(io::ErrorKind::OutOfMemory, "no address space for a job's stack");
         return Err((e, job, done));
     };
     let w = Rc::new(Worker {
+        kind,
         job: RefCell::new(Some((job, done))),
         wake: Wake::default(),
         quit: Cell::new(false),
         stack,
     });
-    let attr = ThreadAttributes { sched_group: None, stack_size: ENGINE_STACK };
+    let attr = ThreadAttributes { sched_group, stack_size: ENGINE_STACK };
     let runs = Rc::clone(&w);
     let made = Thread::with_attributes(attr, move || {
         serve(&runs);
@@ -221,27 +267,25 @@ fn spawn(job: Job, done: Rc<Done>) -> Result<(), (io::Error, Job, Rc<Done>)> {
 
 /// Hands `job` to an idle engine thread, a new one, or the queue of those that wait for one.
 /// Fails only when no engine thread of the shard runs and none can be made.
-fn start(job: Job, done: Rc<Done>) -> io::Result<()> {
-    if let Some(w) = POOL.with(|p| p.borrow_mut().idle.pop()) {
+fn start(kind: Kind, group: Option<SchedulingGroup>, job: Job, done: Rc<Done>) -> io::Result<()> {
+    if let Some(w) = with_pool(kind, |p| p.idle.pop()) {
         *w.job.borrow_mut() = Some((job, done));
         w.wake.wake();
         return Ok(());
     }
-    let full = POOL.with(|p| {
-        let mut p = p.borrow_mut();
-        if p.threads >= most_threads_here() {
+    let full = with_pool(kind, |p| {
+        if p.threads >= most_threads_of(kind) {
             return true;
         }
         p.threads += 1;
         false
     });
     if full {
-        POOL.with(|p| p.borrow_mut().waiting.push_back((job, done)));
+        with_pool(kind, |p| p.waiting.push_back((job, done)));
         return Ok(());
     }
-    let Err((e, job, done)) = spawn(job, done) else { return Ok(()) };
-    POOL.with(|p| {
-        let mut p = p.borrow_mut();
+    let Err((e, job, done)) = spawn((kind, group), job, done) else { return Ok(()) };
+    with_pool(kind, |p| {
         p.threads -= 1;
         if p.threads == 0 {
             return Err(e);
@@ -256,8 +300,14 @@ fn start(job: Job, done: Rc<Done>) -> io::Result<()> {
 /// when it panicked or no engine thread could run it (none runs on the shard and none could be
 /// made). A job that finds the shard's threads at their bound waits for one.
 pub fn run(job: Box<dyn FnOnce()>) -> Future<()> {
+    run_of(Kind::Commands, None, job)
+}
+
+/// The same in a thread of a kind, whose threads are of a scheduling group: the same one for all of a pool, or that of
+/// whoever makes each one.
+pub fn run_of(kind: Kind, group: Option<SchedulingGroup>, job: Box<dyn FnOnce()>) -> Future<()> {
     let done = Rc::new(Done::default());
-    let started = start(job, Rc::clone(&done));
+    let started = start(kind, group, job, Rc::clone(&done));
     make_coroutine(async move {
         started.map_err(ExceptionPtr::from)?;
         while !done.finished.get() {
@@ -272,21 +322,32 @@ pub fn run(job: Box<dyn FnOnce()>) -> Future<()> {
 
 /// The engine threads of this shard, idle or running.
 pub fn threads_here() -> usize {
-    POOL.with(|p| p.borrow().threads)
+    threads_of(Kind::Commands)
+}
+
+/// The same of a kind.
+pub fn threads_of(kind: Kind) -> usize {
+    with_pool(kind, |p| p.threads)
 }
 
 /// The jobs of this shard waiting for an engine thread.
 pub fn waiting_here() -> usize {
-    POOL.with(|p| p.borrow().waiting.len())
+    waiting_of(Kind::Commands)
+}
+
+/// The same of a kind.
+pub fn waiting_of(kind: Kind) -> usize {
+    with_pool(kind, |p| p.waiting.len())
 }
 
 /// Ends the idle engine threads of this shard (the shard stops serving clients); those running
 /// end when their job and those waiting do.
 pub fn close_here() {
-    let idle = POOL.with(|p| std::mem::take(&mut p.borrow_mut().idle));
-    for w in idle {
-        w.quit.set(true);
-        POOL.with(|p| p.borrow_mut().threads -= 1);
-        w.wake.wake();
+    for kind in [Kind::Commands, Kind::Sessions] {
+        for w in with_pool(kind, |p| std::mem::take(&mut p.idle)) {
+            w.quit.set(true);
+            with_pool(kind, |p| p.threads -= 1);
+            w.wake.wake();
+        }
     }
 }

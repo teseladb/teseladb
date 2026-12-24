@@ -1,0 +1,179 @@
+> create type rainbow as enum ('red', 'orange', 'yellow', 'green', 'blue', 'purple');
+> create type rainbow as enum ('red');
+ERROR:  type "rainbow" already exists
+> create type twice as enum ('a', 'b', 'a');
+ERROR:  enum label "a" used more than once
+> create type long as enum ('abcsahsjahajsnajsnajsajsjasnajsnajsnjansjansjanjsnajsnajsnajsnajsnaj');
+ERROR:  invalid enum label "abcsahsjahajsnajsnajsajsjasnajsnajsnjansjansjanjsnajsnajsnajsnajsnaj"
+DETAIL:  Labels must be 63 bytes or less.
+> create type nothing as enum ();
+> select enumlabel, enumsortorder, oid::int8 % 2 from pg_enum where enumtypid = 'rainbow'::regtype order by enumsortorder;
+red|1|0
+orange|2|0
+yellow|3|0
+green|4|0
+blue|5|0
+purple|6|0
+> select typname, typlen, typbyval, typtype, typcategory, typalign, typstorage, typinput, typoutput, typelem::regtype from pg_type where typname in ('rainbow', '_rainbow') order by typname;
+_rainbow|-1|f|b|A|i|x|array_in|array_out|rainbow
+rainbow|4|t|e|E|i|p|enum_in|enum_out|-
+> alter type rainbow add value 'red';
+ERROR:  enum label "red" already exists
+> alter type rainbow add value if not exists 'red';
+NOTICE:  enum label "red" already exists, skipping
+> alter type rainbow add value 'plum' after 'red';
+> alter type rainbow add value 'x' before 'nope';
+ERROR:  "nope" is not an existing enum label
+> alter type rainbow add value 'infra' before 'red';
+> alter type rainbow add value 'white';
+> select enumlabel, enumsortorder from pg_enum where enumtypid = 'rainbow'::regtype order by enumsortorder;
+infra|0
+red|1
+plum|1.5
+orange|2
+yellow|3
+green|4
+blue|5
+purple|6
+white|7
+> alter type rainbow rename value 'red' to 'crimson';
+> alter type rainbow rename value 'red' to 'other';
+ERROR:  "red" is not an existing enum label
+> alter type rainbow rename value 'blue' to 'green';
+ERROR:  enum label "green" already exists
+> alter type rainbow add value 'abcsahsjahajsnajsnajsajsjasnajsnajsnjansjansjanjsnajsnajsnajsnajsnaj';
+ERROR:  invalid enum label "abcsahsjahajsnajsnajsajsjasnajsnajsnjansjansjanjsnajsnajsnajsnajsnaj"
+DETAIL:  Labels must be 63 bytes or less.
+> create type insenum as enum ('L1', 'L2');
+> alter type insenum add value 'i1' before 'L2';
+> alter type insenum add value 'i2' before 'L2';
+> alter type insenum add value 'i3' before 'L2';
+> alter type insenum add value 'i4' before 'L2';
+> alter type insenum add value 'i5' before 'L2';
+> alter type insenum add value 'i6' before 'L2';
+> alter type insenum add value 'i7' before 'L2';
+> alter type insenum add value 'i8' before 'L2';
+> alter type insenum add value 'i9' before 'L2';
+> alter type insenum add value 'i10' before 'L2';
+> alter type insenum add value 'i11' before 'L2';
+> alter type insenum add value 'i12' before 'L2';
+> alter type insenum add value 'i13' before 'L2';
+> alter type insenum add value 'i14' before 'L2';
+> alter type insenum add value 'i15' before 'L2';
+> alter type insenum add value 'i16' before 'L2';
+> alter type insenum add value 'i17' before 'L2';
+> alter type insenum add value 'i18' before 'L2';
+> alter type insenum add value 'i19' before 'L2';
+> alter type insenum add value 'i20' before 'L2';
+> alter type insenum add value 'i21' before 'L2';
+> alter type insenum add value 'i22' before 'L2';
+> alter type insenum add value 'i23' before 'L2';
+> alter type insenum add value 'i24' before 'L2';
+> alter type insenum add value 'i25' before 'L2';
+> select enumlabel, enumsortorder from pg_enum where enumtypid = 'insenum'::regtype order by enumsortorder;
+L1|1
+i1|2
+i2|3
+i3|4
+i4|5
+i5|6
+i6|7
+i7|8
+i8|9
+i9|10
+i10|11
+i11|12
+i12|13
+i13|14
+i14|15
+i15|16
+i16|17
+i17|18
+i18|19
+i19|20
+i20|21
+i21|22
+i22|23
+i23|24
+i24|24.5
+i25|24.75
+L2|25
+> create type pair as (x int, y text collate "C");
+> create type pair as (x int);
+ERROR:  type "pair" already exists
+> create type pair3 as (x int, x int);
+ERROR:  column "x" specified more than once
+> create type none as ();
+> \rel pair
+rel c|p||2|0|
+col x|integer||l|0|p|||||0|
+col y|text|C|l|0|x|||||0|
+dep composite type pair -> type pair i
+> alter type pair add value 'x';
+ERROR:  pair is not an enum
+> alter type int4 add value 'x';
+ERROR:  integer is not an enum
+> alter type pair set (storage = plain);
+ERROR:  cannot change type's storage to PLAIN
+> alter type rainbow set (storage = plain);
+ERROR:  rainbow is not a base type
+> drop type pair;
+> drop type rainbow;
+> select count(*) from pg_enum where enumtypid not in (select oid from pg_type);
+0
+> create type shell;
+> create type shell;
+ERROR:  type "shell" already exists
+> select typisdefined, typtype, typinput from pg_type where typname = 'shell';
+f|p|shell_in
+> create type later (input = int4in, output = int4out);
+ERROR:  type "later" does not exist
+HINT:  Create the type as a shell type, then create its I/O functions, then do a full CREATE TYPE.
+> create type shell (input = int4in);
+ERROR:  type output function must be specified
+> create type shell (output = int4out);
+ERROR:  type input function must be specified
+> create type shell (input = int4in, output = int4out, typmod_out = int4out);
+ERROR:  type modifier output function is useless without a type modifier input function
+> create type shell (input = nope, output = int4out);
+ERROR:  function nope(cstring) does not exist
+> create type shell (input = int4in, output = int4out);
+ERROR:  type input function int4in must return type shell
+> create type shell (input = int4in, output = int4out, input = int4in);
+ERROR:  conflicting or redundant options
+> create type shell (input = int4in, output = int4out, alignment = wide);
+ERROR:  alignment "wide" not recognized
+> create type shell (input = int4in, output = int4out, storage = wide);
+ERROR:  storage "wide" not recognized
+> create type shell (input = int4in, output = int4out, category = 'ñ');
+ERROR:  invalid type category "ñ": must be simple ASCII
+> create type shell (input = int4in, output = int4out, element = anyelement);
+ERROR:  array element type cannot be anyelement
+> create type shell (input = int4in, output = int4out, like = nope);
+ERROR:  type "nope" does not exist
+> create type shell (input = int4in, output = int4out, internallength = 'x');
+ERROR:  invalid argument for internallength: "x"
+> create type shell (nope = 1, input = int4in);
+WARNING:  type attribute "nope" not recognized
+ERROR:  type output function must be specified
+> create type _shell2 as enum ('a');
+> create type shell2 as enum ('b');
+> select typname, typelem::regtype from pg_type where typname like '%shell2' order by typname;
+__shell2|_shell2
+_shell2|-
+shell2|-
+> create type _shell2 as (a int);
+ERROR:  type "_shell2" already exists
+> create type __shell2 as (a int);
+> alter type int4 set (nope = 1);
+ERROR:  type attribute "nope" not recognized
+> alter type int4 set (input = int4in);
+ERROR:  type attribute "input" cannot be changed
+> alter type int4 set (storage = external);
+ERROR:  fixed-size types must have storage PLAIN
+> alter type text set (storage = plain);
+ERROR:  cannot change type's storage to PLAIN
+> alter type text set (send = int4send);
+ERROR:  function int4send(text) does not exist
+> alter type _int4 set (storage = main);
+ERROR:  integer[] is not a base type

@@ -83,9 +83,18 @@ pub struct StartOpts {
     /// Addresses of the HTTP port (`--http-bind`, comma separated, `teseladb.http.bind`); those of
     /// `--bind_ip` without it.
     pub http_bind: String,
-    /// Port of the BI tools (`--sql-port`, `teseladb.sql.port`; 025 FR-070); 0 closes it.
+    /// Port of the SQL sessions (`--sql-port`, `teseladb.sql.port`; 036 FR-012); 0 closes it.
     pub sql_port: u16,
-    /// Addresses of the ports of the BI tools and of Flight SQL (`--sql-bind`, comma separated,
+    /// The rules of who may come in by it (`--sql-hba-file`, `teseladb.sql.hbaFile`; 036 FR-002).
+    pub sql_hba_file: Option<PathBuf>,
+    /// The file with the password the first role gets when the cluster is made (`--sql-password-file`,
+    /// `teseladb.sql.passwordFile`); without it, the one of the root user of the node.
+    pub sql_password_file: Option<PathBuf>,
+    /// Port of the BI tools (`--bi-port`, `teseladb.bi.port`; 025 FR-070); 0 closes it.
+    pub bi_port: u16,
+    /// The stack of a message of a SQL session (`--sql-stack-size`, 027 FR-015).
+    pub sql_stack_size: usize,
+    /// Addresses of the ports of the SQL, of the BI tools and of Flight SQL (`--sql-bind`, comma separated,
     /// `teseladb.sql.bind`); those of `--bind_ip` without it.
     pub sql_bind: String,
     /// Port of Flight SQL (`--flight-port`, `teseladb.flight.port`; 025 FR-076); 0 closes it.
@@ -221,8 +230,8 @@ impl Default for EmbedOpts {
 }
 
 /// A size option: its name, its default and its limits, in bytes.
-struct SizeOption {
-    name: &'static str,
+pub(crate) struct SizeOption {
+    pub(crate) name: &'static str,
     default: u64,
     min: u64,
     max: u64,
@@ -435,8 +444,21 @@ pub const BLOCK_COMPRESSOR: &str = teseladb_names::OPTION_BLOCK_COMPRESSOR;
 pub const HTTP_BIND: &str = "http-bind";
 /// `--non-voting` (025 FR-080).
 pub const NON_VOTING: &str = "non-voting";
-/// `--sql-port` (025 FR-070).
+/// `--sql-stack-size`: the stack a message of a SQL session runs on (027 FR-015).
+pub(crate) const SQL_STACK_SIZE: SizeOption = SizeOption {
+    name: "sql-stack-size",
+    default: crate::sql_thread::DEFAULT_STACK as u64,
+    min: crate::sql_thread::STACK_SIZES.0 as u64,
+    max: crate::sql_thread::STACK_SIZES.1 as u64,
+};
+/// `--sql-port` (036 FR-012).
 pub const SQL_PORT: &str = "sql-port";
+/// `--sql-hba-file` (036 FR-002).
+pub const SQL_HBA_FILE: &str = "sql-hba-file";
+/// `--sql-password-file` (036 FR-002).
+pub const SQL_PASSWORD_FILE: &str = "sql-password-file";
+/// `--bi-port` (025 FR-070).
+pub const BI_PORT: &str = "bi-port";
 /// `--sql-bind` (025 FR-070).
 pub const SQL_BIND: &str = "sql-bind";
 /// `--flight-port` (025 FR-076).
@@ -669,6 +691,10 @@ const START: &[Spec] = &[
     (HTTP_PORT, VALUE),
     (HTTP_BIND, VALUE),
     (SQL_PORT, VALUE),
+    (SQL_HBA_FILE, VALUE),
+    (SQL_PASSWORD_FILE, VALUE),
+    (BI_PORT, VALUE),
+    (SQL_STACK_SIZE.name, VALUE),
     (SQL_BIND, VALUE),
     (FLIGHT_PORT, VALUE),
     ("join", VALUE),
@@ -1439,8 +1465,12 @@ fn start(o: &Opts) -> Result<StartOpts, CliError> {
         admin_listen,
         http_port: o.range(HTTP_PORT, crate::http_listener::DEFAULT_HTTP_PORT, 0, u16::MAX)?,
         http_bind,
-        sql_port: o.range(SQL_PORT, crate::sql::listener::DEFAULT_SQL_PORT, 0, u16::MAX)?,
+        sql_port: o.range(SQL_PORT, crate::rel::DEFAULT_PORT, 0, u16::MAX)?,
+        sql_hba_file: o.path(SQL_HBA_FILE),
+        sql_password_file: o.path(SQL_PASSWORD_FILE),
+        bi_port: o.range(BI_PORT, crate::sql::listener::DEFAULT_SQL_PORT, 0, u16::MAX)?,
         sql_bind,
+        sql_stack_size: size_option(o, &SQL_STACK_SIZE)? as usize,
         flight_port: o.range(FLIGHT_PORT, crate::sql::flight::DEFAULT_FLIGHT_PORT, 0, u16::MAX)?,
         join: o.list("join"),
         tags: tags(&o.list("tags"))?,
@@ -1609,7 +1639,9 @@ usage:
                  [--idle-poll-us <µs>]
                  [--${name:OPTION_BLOCK_COMPRESSOR} none|zlib|zstd|lz4]
                  [--bind_ip <addr>] [--port <n>] [--http-bind <addr>,...] [--http-port <n>]
-                 [--sql-bind <addr>,...] [--sql-port <n>] [--flight-port <n>]
+                 [--sql-bind <addr>,...] [--sql-port <n>] [--sql-hba-file <file>]
+                 [--sql-password-file <file>] [--bi-port <n>] [--flight-port <n>]
+                 [--sql-stack-size <bytes[K|M|G|T]>]
                  [--peer-listen <ip:port>] [--advertise <ip|host>] [--admin-listen <ip:port>]
                  [--join <ip:port>,...] [--tags <key=value>,...] [--non-voting]
                  [--enroll-token <token>] [--bootstrap-dir <dir>]

@@ -1,0 +1,259 @@
+//! What the transactions ask of the cluster (033 FR-016). The server gives it over its router and its cores (036), and the
+//! tests over ranges in memory. A method that waits does so inside.
+
+use std::rc::Rc;
+
+use teseladb_hlc::Hlc;
+use teseladb_range::changed::{ChangedPage, Since};
+use teseladb_range::changes::Versioned;
+use teseladb_range::host::{RangeError, Reply, TxnOp};
+use teseladb_range::push::{Piece, TxnView};
+use teseladb_range::pushdown::{self, Program, Room};
+use teseladb_rel_core::error::{SqlError, SqlResult};
+use teseladb_rel_store::index::derived::Derived;
+
+use crate::deadlock::{SessionView, Wait};
+use crate::locks::Object;
+use crate::locks::node::{Blocked, NodeAsk, Owner};
+use crate::snapshot::Exported;
+use crate::xid::snapshot::PgSnapshot;
+
+/// A request for the range of a key. Its keys are all of that range as the sender knew it: one that a split cut answers
+/// [`RangeError::OutOfRange`] and the sender cuts it again.
+#[derive(Clone, Debug)]
+pub struct Ask {
+    /// The key that says which range.
+    pub at: Vec<u8>,
+    /// The request.
+    pub op: TxnOp,
+}
+
+/// A read of keys at a mark.
+#[derive(Clone, Debug)]
+pub struct Read {
+    /// The mark.
+    pub ts: Hlc,
+    /// Up to where a version found above the mark may be from before the read began; `None` for a mark that is not of
+    /// now.
+    pub uncertain_to: Option<Hlc>,
+    /// What the reader knows of the transactions.
+    pub view: TxnView,
+}
+
+/// Some rows of an interval, and where to go on when there are more: a scan backward goes on below that key.
+pub type Page = (Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>);
+
+/// The rows of an interval, those of whole blocks by their columns, and where to go on when there are more.
+pub type Pieces = (Vec<Piece>, Option<Vec<u8>>);
+
+/// What is sent once a request is answered.
+pub type Then = Box<dyn FnOnce(Result<Reply, RangeError>) -> Vec<Ask> + Send>;
+
+/// What an interval holds and where.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    /// The node that leads each of its ranges, in the order of the keys.
+    pub leaders: Vec<u64>,
+    /// About how many keys.
+    pub keys: u64,
+    /// Their bytes in the disks, of one copy.
+    pub bytes: u64,
+}
+
+/// The part of an interval that a range has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    /// Its first key.
+    pub start: Vec<u8>,
+    /// Where it ends.
+    pub end: Vec<u8>,
+    /// How many pieces of about a block it has, one at least.
+    pub pieces: u64,
+}
+
+/// What was committed in an interval between two marks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct History {
+    /// The versions above the first mark, in the order of the keys and, those of a key, from the newest: none is above
+    /// `resolved`.
+    pub rows: Vec<Versioned>,
+    /// Up to where nothing more can come: at most the last mark, and less while a transaction that may still commit
+    /// below it has not ended, or when there was too much for one answer.
+    pub resolved: Hlc,
+}
+
+impl History {
+    /// That of an interval with nothing read yet, up to a mark.
+    #[must_use]
+    pub fn new(to: Hlc) -> History {
+        History { rows: Vec::new(), resolved: to }
+    }
+
+    /// Adds what a range said: the versions up to a mark, and the mark of its oldest transaction in course.
+    pub fn add(&mut self, rows: Vec<Versioned>, to: Hlc, oldest_intent: Option<Hlc>) {
+        self.rows.extend(rows);
+        let open = oldest_intent.map_or(to, |mark| to.min(before(mark)));
+        self.resolved = self.resolved.min(open);
+    }
+
+    /// Leaves out what may be half there, once every range said its part.
+    #[must_use]
+    pub fn whole(mut self, from: Hlc) -> History {
+        self.resolved = self.resolved.max(from);
+        let resolved = self.resolved;
+        self.rows.retain(|row| row.ts <= resolved);
+        self
+    }
+}
+
+/// The last mark below another.
+#[must_use]
+pub fn before(mark: Hlc) -> Hlc {
+    match (mark.logical.checked_sub(1), mark.physical.checked_sub(1)) {
+        (Some(logical), _) => Hlc { logical, ..mark },
+        (None, Some(physical)) => Hlc { physical, logical: u32::MAX },
+        (None, None) => mark,
+    }
+}
+
+/// The cluster, as a session sees it.
+///
+/// Every node keeps a [`crate::locks::node::NodeLocks`]. One that starts gives no lock until it has the strong ones of
+/// another ([`crate::locks::node::NodeLocks::strong`]), and what a session that is gone had is taken away. A node that does
+/// not answer counts as one without locks only when its permission to use the catalog has run out (031).
+pub trait Cluster {
+    /// The clock of the node.
+    fn now(&self) -> Hlc;
+    /// How far above a mark of now a write may be from before it, in milliseconds: 0 while every mark of the cluster comes
+    /// from one clock (008 FR-008).
+    fn uncertain_ms(&self) -> u64;
+    /// The highest clock of all the nodes, asked now: every commit that was answered before is below it. `None` when it
+    /// cannot be known, because a node does not answer or nobody asks them.
+    fn highest_clock(&self) -> SqlResult<Option<Hlc>> {
+        Ok(None)
+    }
+    /// Waits until the wall clock of the node gets to a mark: only then may a commit at it be answered, so that whoever
+    /// begins later sees it (008 FR-008).
+    fn reach(&self, at: Hlc) -> SqlResult<()>;
+    /// The end of the range that holds a key, by the routes of the node; empty for the last one.
+    fn range_end(&self, key: &[u8]) -> SqlResult<Vec<u8>>;
+    /// Forgets the routes of a key: a range answered that it is not there.
+    fn forget_route(&self, key: &[u8]);
+    /// Sends requests at once and waits for the answer of each by a majority, in its place. It looks for the leader by itself.
+    ///
+    /// # Errors
+    ///
+    /// The statement was cancelled while it waited. What was sent may take effect.
+    fn send(&self, asks: Vec<Ask>) -> SqlResult<Vec<Result<Reply, RangeError>>>;
+    /// Sends a request that is answered once its leader has it in its log, before others do (`w: 1` without `j`): what it did
+    /// may be lost with the leader (`synchronous_commit = off`).
+    fn send_soon(&self, ask: Ask) -> SqlResult<Result<Reply, RangeError>>;
+    /// Sends a request that is answered by a majority, without anyone waiting, and then what its answer asks for. It may be
+    /// lost.
+    fn post_after(&self, ask: Ask, then: Then);
+    /// Sends requests nobody waits for. They may be lost.
+    fn post(&self, asks: Vec<Ask>);
+    /// The values of some keys of one range.
+    fn get(
+        &self,
+        keys: &[Vec<u8>],
+        read: &Read,
+    ) -> SqlResult<Result<Vec<Option<Vec<u8>>>, RangeError>>;
+    /// Rows of an interval of one range, at most `limit`, from its end when `backward`.
+    fn scan(
+        &self,
+        span: (&[u8], &[u8]),
+        read: &Read,
+        limit: usize,
+        backward: bool,
+    ) -> SqlResult<Result<Page, RangeError>>;
+    /// The rows of an interval of one range in the order of their keys, about `limit`, those the range has by columns in
+    /// whole blocks (032 FR-013). `None` when it only gives them one by one.
+    fn scan_rows_columns(
+        &self,
+        span: (&[u8], &[u8]),
+        read: &Read,
+        limit: usize,
+    ) -> SqlResult<Option<Result<Pieces, RangeError>>>;
+    /// What a program makes of the rows of an interval of one range, where they are (032 FR-008). `None` when it cannot be
+    /// asked: whoever wants it reads the rows.
+    fn pushdown(
+        &self,
+        span: (&[u8], &[u8]),
+        read: &Read,
+        program: &Program,
+        room: Room,
+    ) -> SqlResult<Option<Result<pushdown::Page, RangeError>>>;
+    /// The keys of an interval of one range that changed since a mark, about `limit`, all of them since the first mark (032
+    /// `Kv::changes`). `None` when the range no longer has the history from it on, or it is above the mark of the read.
+    fn changed_rows(
+        &self,
+        span: (&[u8], &[u8]),
+        read: &Read,
+        since: Since,
+        limit: usize,
+    ) -> SqlResult<Result<Option<ChangedPage>, RangeError>>;
+    /// The rows of the indexes of a search that the sessions of the core share (038 FR-004); `None` where they share none.
+    fn derived(&self) -> Option<Rc<Derived>> {
+        None
+    }
+    /// Removes an interval that nobody reads any more, with its history and outside any transaction.
+    fn clear(&self, span: (&[u8], &[u8])) -> SqlResult<()>;
+    /// What an interval holds and where.
+    fn held(&self, span: (&[u8], &[u8])) -> SqlResult<Held>;
+    /// Cuts an interval in the parts that each range has, in order, with how many pieces of about a block each one has.
+    fn pieces(&self, (start, end): (&[u8], &[u8])) -> SqlResult<Vec<Part>> {
+        Ok(vec![Part { start: start.to_vec(), end: end.to_vec(), pieces: 1 }])
+    }
+    /// Where some pieces of a part are, by their places in it, which go up. One that is no longer there is left out.
+    fn piece_spans(&self, part: &Part, _places: &[u64]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(vec![(part.start.clone(), part.end.clone())])
+    }
+    /// The number of a transaction that begins to write. The session can run a short one in the middle of another: in
+    /// [`Cluster::sessions`] it goes on with the number of the first, by which others find that it is in their way.
+    fn assign_xid(&self) -> SqlResult<u64>;
+    /// The transaction of a number ended at a mark.
+    fn end_xid(&self, xid: u64, at: Hlc);
+    /// The transaction of a number committed at a mark. A node keeps the one with the highest mark for
+    /// [`Cluster::last_commit`].
+    fn committed(&self, _xid: u64, _at: Hlc) {}
+    /// The versions of the keys of an interval that were committed above a mark and up to another, for the logical
+    /// replication.
+    fn history(&self, _span: (&[u8], &[u8]), _from: Hlc, _to: Hlc) -> SqlResult<History> {
+        Err(SqlError::unsupported("the history of the changes"))
+    }
+    /// The transaction that committed last in any of the nodes since they started, with its mark.
+    fn last_commit(&self) -> SqlResult<Option<(u64, Hlc)>> {
+        Err(SqlError::unsupported("the last transaction that committed"))
+    }
+    /// The transaction of a number is prepared: it goes on without its session, whose number it is no more. It ends with
+    /// [`Cluster::end_xid`], from any node, and one that starts takes those there are from
+    /// [`crate::prepared::list`].
+    fn leave_xid(&self, xid: u64);
+    /// Which transactions had ended at a mark, by all the nodes.
+    fn running_at(&self, at: Hlc) -> SqlResult<PgSnapshot>;
+    /// The first number no core has reserved: those from it on are of the future.
+    fn next_xid(&self) -> SqlResult<u64>;
+    /// Keeps a snapshot for others until [`Cluster::forget_export`] or until the session ends, and gives its name, which
+    /// no other has: three numbers with hyphens, the first two of eight digits in hexadecimal, as `00000003-0000001B-1`.
+    fn export(&self, snapshot: Exported) -> SqlResult<String>;
+    /// Forgets a snapshot: its transaction ended.
+    fn forget_export(&self, name: &str);
+    /// The snapshot of a name, of any node.
+    fn exported(&self, name: &str) -> SqlResult<Option<Exported>>;
+    /// The number of the session, which no other of the cluster has or had.
+    fn session(&self) -> u64;
+    /// Asks this node, or every one, for a lock and gives those in its way in any of them.
+    fn lock(&self, ask: NodeAsk, everywhere: bool) -> SqlResult<Vec<Blocked>>;
+    /// Releases locks in this node, or in every one. Nobody waits for it, and it is never lost.
+    fn unlock(&self, ask: NodeAsk, everywhere: bool);
+    /// Every lock that the nodes have: what, who and how.
+    fn locks(&self) -> SqlResult<Vec<(Object, Owner, u8)>>;
+    /// Says what the session waits for; `None` when it no longer does. Whoever calls [`Cluster::sessions`] from then on
+    /// sees it.
+    fn waiting(&self, wait: Option<Wait>);
+    /// The sessions of all the nodes.
+    fn sessions(&self) -> SqlResult<Vec<SessionView>>;
+    /// Sleeps at most some milliseconds; fails if the statement was cancelled or its time is over.
+    fn sleep_ms(&self, ms: u64) -> SqlResult<()>;
+}

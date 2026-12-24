@@ -1,0 +1,202 @@
+utf8	utf8	66006f	66	006f	invalid byte sequence for encoding "UTF8": 0x00
+utf8	utf8	af		af	invalid byte sequence for encoding "UTF8": 0xaf
+utf8	utf8	c5		c5	invalid byte sequence for encoding "UTF8": 0xc5
+utf8	utf8	c080		c080	invalid byte sequence for encoding "UTF8": 0xc0 0x80
+utf8	utf8	c1bf		c1bf	invalid byte sequence for encoding "UTF8": 0xc1 0xbf
+utf8	utf8	c280	c280		
+utf8	utf8	dfbf	dfbf		
+utf8	utf8	e9af		e9af	invalid byte sequence for encoding "UTF8": 0xe9 0xaf
+utf8	utf8	e08080		e08080	invalid byte sequence for encoding "UTF8": 0xe0 0x80 0x80
+utf8	utf8	e09fbf		e09fbf	invalid byte sequence for encoding "UTF8": 0xe0 0x9f 0xbf
+utf8	utf8	e0a080	e0a080		
+utf8	utf8	ed9fbf	ed9fbf		
+utf8	utf8	eda080		eda080	invalid byte sequence for encoding "UTF8": 0xed 0xa0 0x80
+utf8	utf8	edbfbf		edbfbf	invalid byte sequence for encoding "UTF8": 0xed 0xbf 0xbf
+utf8	utf8	ee8080	ee8080		
+utf8	utf8	efbfbf	efbfbf		
+utf8	utf8	f1afbf		f1afbf	invalid byte sequence for encoding "UTF8": 0xf1 0xaf 0xbf
+utf8	utf8	f0808080		f0808080	invalid byte sequence for encoding "UTF8": 0xf0 0x80 0x80 0x80
+utf8	utf8	f08fbfbf		f08fbfbf	invalid byte sequence for encoding "UTF8": 0xf0 0x8f 0xbf 0xbf
+utf8	utf8	f0908080	f0908080		
+utf8	utf8	f48fbfbf	f48fbfbf		
+utf8	utf8	f4908080		f4908080	invalid byte sequence for encoding "UTF8": 0xf4 0x90 0x80 0x80
+utf8	utf8	fa9a9a8a8a		fa9a9a8a8a	invalid byte sequence for encoding "UTF8": 0xfa
+utf8	utf8	666f6f	666f6f		
+utf8	utf8	c3a4c3b6	c3a4c3b6		
+utf8	utf8	d184d0bed0be	d184d0bed0be		
+utf8	utf8	666f6fe8b1a1	666f6fe8b1a1		
+utf8	utf8	e382abe3829a	e382abe3829a		
+utf8	utf8	e382ab	e382ab		
+utf8	utf8	e382abe382	e382ab	e382	invalid byte sequence for encoding "UTF8": 0xe3 0x82
+utf8	utf8	ecbd94eb81bceba6ac	ecbd94eb81bceba6ac		
+utf8	utf8	666f6fefa8aa	666f6fefa8aa		
+utf8	utf8	66e8b1ff6f6f	66	e8b1ff6f6f	invalid byte sequence for encoding "UTF8": 0xe8 0xb1 0xff
+utf8	utf8	66006f	66	006f	invalid byte sequence for encoding "UTF8": 0x00
+utf8	utf8	666f6fe8b100	666f6f	e8b100	invalid byte sequence for encoding "UTF8": 0xe8 0xb1 0x00
+utf8	utf8	666f6fe8b1	666f6f	e8b1	invalid byte sequence for encoding "UTF8": 0xe8 0xb1
+utf8	euc_jis_2004	666f6f	666f6f		
+utf8	euc_jis_2004	c3a4c3b6	a9daa9ec		
+utf8	euc_jis_2004	d184d0bed0be	a7e6a7e0a7e0		
+utf8	euc_jis_2004	666f6fe8b1a1	666f6fbedd		
+utf8	euc_jis_2004	e382abe3829a	a5f7		
+utf8	euc_jis_2004	e382ab	a5ab		
+utf8	euc_jis_2004	e382abe382		e382abe382	invalid byte sequence for encoding "UTF8": 0xe3 0x82
+utf8	euc_jis_2004	ecbd94eb81bceba6ac		ecbd94eb81bceba6ac	character with byte sequence 0xec 0xbd 0x94 in encoding "UTF8" has no equivalent in encoding "EUC_JIS_2004"
+utf8	euc_jis_2004	666f6fefa8aa	666f6f	efa8aa	character with byte sequence 0xef 0xa8 0xaa in encoding "UTF8" has no equivalent in encoding "EUC_JIS_2004"
+utf8	euc_jis_2004	66e8b1ff6f6f	66	e8b1ff6f6f	invalid byte sequence for encoding "UTF8": 0xe8 0xb1 0xff
+utf8	euc_jis_2004	66006f	66	006f	invalid byte sequence for encoding "UTF8": 0x00
+utf8	euc_jis_2004	666f6fe8b100	666f6f	e8b100	invalid byte sequence for encoding "UTF8": 0xe8 0xb1 0x00
+utf8	euc_jis_2004	666f6fe8b1	666f6f	e8b1	invalid byte sequence for encoding "UTF8": 0xe8 0xb1
+utf8	latin1	666f6f	666f6f		
+utf8	latin1	c3a4c3b6	e4f6		
+utf8	latin1	d184d0bed0be		d184d0bed0be	character with byte sequence 0xd1 0x84 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+utf8	latin1	666f6fe8b1a1	666f6f	e8b1a1	character with byte sequence 0xe8 0xb1 0xa1 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+utf8	latin1	e382abe3829a		e382abe3829a	character with byte sequence 0xe3 0x82 0xab in encoding "UTF8" has no equivalent in encoding "LATIN1"
+utf8	latin1	e382ab		e382ab	character with byte sequence 0xe3 0x82 0xab in encoding "UTF8" has no equivalent in encoding "LATIN1"
+utf8	latin1	e382abe382		e382abe382	character with byte sequence 0xe3 0x82 0xab in encoding "UTF8" has no equivalent in encoding "LATIN1"
+utf8	latin1	ecbd94eb81bceba6ac		ecbd94eb81bceba6ac	character with byte sequence 0xec 0xbd 0x94 in encoding "UTF8" has no equivalent in encoding "LATIN1"
+utf8	latin1	666f6fefa8aa	666f6f	efa8aa	character with byte sequence 0xef 0xa8 0xaa in encoding "UTF8" has no equivalent in encoding "LATIN1"
+utf8	latin1	66e8b1ff6f6f	66	e8b1ff6f6f	invalid byte sequence for encoding "UTF8": 0xe8 0xb1 0xff
+utf8	latin1	66006f	66	006f	invalid byte sequence for encoding "UTF8": 0x00
+utf8	latin1	666f6fe8b100	666f6f	e8b100	invalid byte sequence for encoding "UTF8": 0xe8 0xb1 0x00
+utf8	latin1	666f6fe8b1	666f6f	e8b1	invalid byte sequence for encoding "UTF8": 0xe8 0xb1
+utf8	latin2	666f6f	666f6f		
+utf8	latin2	c3a4c3b6	e4f6		
+utf8	latin2	d184d0bed0be		d184d0bed0be	character with byte sequence 0xd1 0x84 in encoding "UTF8" has no equivalent in encoding "LATIN2"
+utf8	latin2	666f6fe8b1a1	666f6f	e8b1a1	character with byte sequence 0xe8 0xb1 0xa1 in encoding "UTF8" has no equivalent in encoding "LATIN2"
+utf8	latin2	e382abe3829a		e382abe3829a	character with byte sequence 0xe3 0x82 0xab in encoding "UTF8" has no equivalent in encoding "LATIN2"
+utf8	latin2	e382ab		e382ab	character with byte sequence 0xe3 0x82 0xab in encoding "UTF8" has no equivalent in encoding "LATIN2"
+utf8	latin2	e382abe382		e382abe382	character with byte sequence 0xe3 0x82 0xab in encoding "UTF8" has no equivalent in encoding "LATIN2"
+utf8	latin2	ecbd94eb81bceba6ac		ecbd94eb81bceba6ac	character with byte sequence 0xec 0xbd 0x94 in encoding "UTF8" has no equivalent in encoding "LATIN2"
+utf8	latin2	666f6fefa8aa	666f6f	efa8aa	character with byte sequence 0xef 0xa8 0xaa in encoding "UTF8" has no equivalent in encoding "LATIN2"
+utf8	latin2	66e8b1ff6f6f	66	e8b1ff6f6f	invalid byte sequence for encoding "UTF8": 0xe8 0xb1 0xff
+utf8	latin2	66006f	66	006f	invalid byte sequence for encoding "UTF8": 0x00
+utf8	latin2	666f6fe8b100	666f6f	e8b100	invalid byte sequence for encoding "UTF8": 0xe8 0xb1 0x00
+utf8	latin2	666f6fe8b1	666f6f	e8b1	invalid byte sequence for encoding "UTF8": 0xe8 0xb1
+utf8	latin5	666f6f	666f6f		
+utf8	latin5	c3a4c3b6	e4f6		
+utf8	latin5	d184d0bed0be		d184d0bed0be	character with byte sequence 0xd1 0x84 in encoding "UTF8" has no equivalent in encoding "LATIN5"
+utf8	latin5	666f6fe8b1a1	666f6f	e8b1a1	character with byte sequence 0xe8 0xb1 0xa1 in encoding "UTF8" has no equivalent in encoding "LATIN5"
+utf8	latin5	e382abe3829a		e382abe3829a	character with byte sequence 0xe3 0x82 0xab in encoding "UTF8" has no equivalent in encoding "LATIN5"
+utf8	latin5	e382ab		e382ab	character with byte sequence 0xe3 0x82 0xab in encoding "UTF8" has no equivalent in encoding "LATIN5"
+utf8	latin5	e382abe382		e382abe382	character with byte sequence 0xe3 0x82 0xab in encoding "UTF8" has no equivalent in encoding "LATIN5"
+utf8	latin5	ecbd94eb81bceba6ac		ecbd94eb81bceba6ac	character with byte sequence 0xec 0xbd 0x94 in encoding "UTF8" has no equivalent in encoding "LATIN5"
+utf8	latin5	666f6fefa8aa	666f6f	efa8aa	character with byte sequence 0xef 0xa8 0xaa in encoding "UTF8" has no equivalent in encoding "LATIN5"
+utf8	latin5	66e8b1ff6f6f	66	e8b1ff6f6f	invalid byte sequence for encoding "UTF8": 0xe8 0xb1 0xff
+utf8	latin5	66006f	66	006f	invalid byte sequence for encoding "UTF8": 0x00
+utf8	latin5	666f6fe8b100	666f6f	e8b100	invalid byte sequence for encoding "UTF8": 0xe8 0xb1 0x00
+utf8	latin5	666f6fe8b1	666f6f	e8b1	invalid byte sequence for encoding "UTF8": 0xe8 0xb1
+utf8	koi8r	666f6f	666f6f		
+utf8	koi8r	c3a4c3b6		c3a4c3b6	character with byte sequence 0xc3 0xa4 in encoding "UTF8" has no equivalent in encoding "KOI8R"
+utf8	koi8r	d184d0bed0be	c6cfcf		
+utf8	koi8r	666f6fe8b1a1	666f6f	e8b1a1	character with byte sequence 0xe8 0xb1 0xa1 in encoding "UTF8" has no equivalent in encoding "KOI8R"
+utf8	koi8r	e382abe3829a		e382abe3829a	character with byte sequence 0xe3 0x82 0xab in encoding "UTF8" has no equivalent in encoding "KOI8R"
+utf8	koi8r	e382ab		e382ab	character with byte sequence 0xe3 0x82 0xab in encoding "UTF8" has no equivalent in encoding "KOI8R"
+utf8	koi8r	e382abe382		e382abe382	character with byte sequence 0xe3 0x82 0xab in encoding "UTF8" has no equivalent in encoding "KOI8R"
+utf8	koi8r	ecbd94eb81bceba6ac		ecbd94eb81bceba6ac	character with byte sequence 0xec 0xbd 0x94 in encoding "UTF8" has no equivalent in encoding "KOI8R"
+utf8	koi8r	666f6fefa8aa	666f6f	efa8aa	character with byte sequence 0xef 0xa8 0xaa in encoding "UTF8" has no equivalent in encoding "KOI8R"
+utf8	koi8r	66e8b1ff6f6f	66	e8b1ff6f6f	invalid byte sequence for encoding "UTF8": 0xe8 0xb1 0xff
+utf8	koi8r	66006f	66	006f	invalid byte sequence for encoding "UTF8": 0x00
+utf8	koi8r	666f6fe8b100	666f6f	e8b100	invalid byte sequence for encoding "UTF8": 0xe8 0xb1 0x00
+utf8	koi8r	666f6fe8b1	666f6f	e8b1	invalid byte sequence for encoding "UTF8": 0xe8 0xb1
+utf8	gb18030	666f6f	666f6f		
+utf8	gb18030	c3a4c3b6	81308a3181308b32		
+utf8	gb18030	d184d0bed0be	a7e6a7e0a7e0		
+utf8	gb18030	666f6fe8b1a1	666f6fcff3		
+utf8	gb18030	e382abe3829a	a5ab8139a732		
+utf8	gb18030	e382ab	a5ab		
+utf8	gb18030	e382abe382	a5ab	e382	invalid byte sequence for encoding "UTF8": 0xe3 0x82
+utf8	gb18030	ecbd94eb81bceba6ac	8334e5398238c4338330b335		
+utf8	gb18030	666f6fefa8aa	666f6f84309c38		
+utf8	gb18030	66e8b1ff6f6f	66	e8b1ff6f6f	invalid byte sequence for encoding "UTF8": 0xe8 0xb1 0xff
+utf8	gb18030	66006f	66	006f	invalid byte sequence for encoding "UTF8": 0x00
+utf8	gb18030	666f6fe8b100	666f6f	e8b100	invalid byte sequence for encoding "UTF8": 0xe8 0xb1 0x00
+utf8	gb18030	666f6fe8b1	666f6f	e8b1	invalid byte sequence for encoding "UTF8": 0xe8 0xb1
+euc_jis_2004	euc_jis_2004	666f6f	666f6f		
+euc_jis_2004	euc_jis_2004	666f6fbedd	666f6fbedd		
+euc_jis_2004	euc_jis_2004	a5f7	a5f7		
+euc_jis_2004	euc_jis_2004	beddbe	bedd	be	invalid byte sequence for encoding "EUC_JIS_2004": 0xbe
+euc_jis_2004	euc_jis_2004	666f6f00bedd	666f6f	00bedd	invalid byte sequence for encoding "EUC_JIS_2004": 0x00
+euc_jis_2004	euc_jis_2004	666f6fbe00dd	666f6f	be00dd	invalid byte sequence for encoding "EUC_JIS_2004": 0xbe 0x00
+euc_jis_2004	euc_jis_2004	666f6fbedd00	666f6fbedd	00	invalid byte sequence for encoding "EUC_JIS_2004": 0x00
+euc_jis_2004	euc_jis_2004	be04		be04	invalid byte sequence for encoding "EUC_JIS_2004": 0xbe 0x04
+euc_jis_2004	utf8	666f6f	666f6f		
+euc_jis_2004	utf8	666f6fbedd	666f6fe8b1a1		
+euc_jis_2004	utf8	a5f7	e382abe3829a		
+euc_jis_2004	utf8	beddbe	e8b1a1	be	invalid byte sequence for encoding "EUC_JIS_2004": 0xbe
+euc_jis_2004	utf8	666f6f00bedd	666f6f	00bedd	invalid byte sequence for encoding "EUC_JIS_2004": 0x00
+euc_jis_2004	utf8	666f6fbe00dd	666f6f	be00dd	invalid byte sequence for encoding "EUC_JIS_2004": 0xbe 0x00
+euc_jis_2004	utf8	666f6fbedd00	666f6fe8b1a1	00	invalid byte sequence for encoding "EUC_JIS_2004": 0x00
+euc_jis_2004	utf8	be04		be04	invalid byte sequence for encoding "EUC_JIS_2004": 0xbe 0x04
+shiftjis2004	shiftjis2004	666f6f	666f6f		
+shiftjis2004	shiftjis2004	666f6f8fdb	666f6f8fdb		
+shiftjis2004	shiftjis2004	666f6f81c0	666f6f81c0		
+shiftjis2004	shiftjis2004	666f6f82f5	666f6f82f5		
+shiftjis2004	shiftjis2004	666f6f8fdb8f	666f6f8fdb	8f	invalid byte sequence for encoding "SHIFT_JIS_2004": 0x8f
+shiftjis2004	shiftjis2004	666f6f820a	666f6f	820a	invalid byte sequence for encoding "SHIFT_JIS_2004": 0x82 0x0a
+shiftjis2004	shiftjis2004	666f6f008fdb	666f6f	008fdb	invalid byte sequence for encoding "SHIFT_JIS_2004": 0x00
+shiftjis2004	shiftjis2004	666f6f8f00db	666f6f	8f00db	invalid byte sequence for encoding "SHIFT_JIS_2004": 0x8f 0x00
+shiftjis2004	shiftjis2004	666f6f8fdb00	666f6f8fdb	00	invalid byte sequence for encoding "SHIFT_JIS_2004": 0x00
+shiftjis2004	utf8	666f6f	666f6f		
+shiftjis2004	utf8	666f6f8fdb	666f6fe8b1a1		
+shiftjis2004	utf8	666f6f81c0	666f6fe28a84		
+shiftjis2004	utf8	666f6f82f5	666f6fe3818be3829a		
+shiftjis2004	utf8	666f6f8fdb8f	666f6fe8b1a1	8f	invalid byte sequence for encoding "SHIFT_JIS_2004": 0x8f
+shiftjis2004	utf8	666f6f820a	666f6f	820a	invalid byte sequence for encoding "SHIFT_JIS_2004": 0x82 0x0a
+shiftjis2004	utf8	666f6f008fdb	666f6f	008fdb	invalid byte sequence for encoding "SHIFT_JIS_2004": 0x00
+shiftjis2004	utf8	666f6f8f00db	666f6f	8f00db	invalid byte sequence for encoding "SHIFT_JIS_2004": 0x8f 0x00
+shiftjis2004	utf8	666f6f8fdb00	666f6fe8b1a1	00	invalid byte sequence for encoding "SHIFT_JIS_2004": 0x00
+shiftjis2004	euc_jis_2004	666f6f	666f6f		
+shiftjis2004	euc_jis_2004	666f6f8fdb	666f6fbedd		
+shiftjis2004	euc_jis_2004	666f6f81c0	666f6fa2c2		
+shiftjis2004	euc_jis_2004	666f6f82f5	666f6fa4f7		
+shiftjis2004	euc_jis_2004	666f6f8fdb8f	666f6fbedd	8f	invalid byte sequence for encoding "SHIFT_JIS_2004": 0x8f
+shiftjis2004	euc_jis_2004	666f6f820a	666f6f	820a	invalid byte sequence for encoding "SHIFT_JIS_2004": 0x82 0x0a
+shiftjis2004	euc_jis_2004	666f6f008fdb	666f6f	008fdb	invalid byte sequence for encoding "SHIFT_JIS_2004": 0x00
+shiftjis2004	euc_jis_2004	666f6f8f00db	666f6f	8f00db	invalid byte sequence for encoding "SHIFT_JIS_2004": 0x8f 0x00
+shiftjis2004	euc_jis_2004	666f6f8fdb00	666f6fbedd	00	invalid byte sequence for encoding "SHIFT_JIS_2004": 0x00
+gb18030	gb18030	666f6f	666f6f		
+gb18030	gb18030	666f6fcff3	666f6fcff3		
+gb18030	gb18030	666f6f8431a530	666f6f8431a530		
+gb18030	gb18030	666f6f84309c38	666f6f84309c38		
+gb18030	gb18030	a6d9	a6d9		
+gb18030	gb18030	666f6f84309c	666f6f	84309c	invalid byte sequence for encoding "GB18030": 0x84 0x30 0x9c
+gb18030	gb18030	666f6f84309c0a	666f6f	84309c0a	invalid byte sequence for encoding "GB18030": 0x84 0x30 0x9c 0x0a
+gb18030	gb18030	666f6f84	666f6f	84	invalid byte sequence for encoding "GB18030": 0x84
+gb18030	gb18030	666f6f84309c3800	666f6f84309c38	00	invalid byte sequence for encoding "GB18030": 0x00
+gb18030	gb18030	666f6f84309c0038	666f6f	84309c0038	invalid byte sequence for encoding "GB18030": 0x84 0x30 0x9c 0x00
+gb18030	utf8	666f6f	666f6f		
+gb18030	utf8	666f6fcff3	666f6fe8b1a1		
+gb18030	utf8	666f6f8431a530	666f6f	8431a530	character with byte sequence 0x84 0x31 0xa5 0x30 in encoding "GB18030" has no equivalent in encoding "UTF8"
+gb18030	utf8	666f6f84309c38	666f6fefa8aa		
+gb18030	utf8	a6d9	efb890		
+gb18030	utf8	666f6f84309c	666f6f	84309c	invalid byte sequence for encoding "GB18030": 0x84 0x30 0x9c
+gb18030	utf8	666f6f84309c0a	666f6f	84309c0a	invalid byte sequence for encoding "GB18030": 0x84 0x30 0x9c 0x0a
+gb18030	utf8	666f6f84	666f6f	84	invalid byte sequence for encoding "GB18030": 0x84
+gb18030	utf8	666f6f84309c3800	666f6fefa8aa	00	invalid byte sequence for encoding "GB18030": 0x00
+gb18030	utf8	666f6f84309c0038	666f6f	84309c0038	invalid byte sequence for encoding "GB18030": 0x84 0x30 0x9c 0x00
+iso8859-5	iso8859-5	666f6f	666f6f		
+iso8859-5	iso8859-5	e4dede	e4dede		
+iso8859-5	iso8859-5	00		00	invalid byte sequence for encoding "ISO_8859_5": 0x00
+iso8859-5	iso8859-5	e400dede	e4	00dede	invalid byte sequence for encoding "ISO_8859_5": 0x00
+iso8859-5	iso8859-5	e4dede00	e4dede	00	invalid byte sequence for encoding "ISO_8859_5": 0x00
+iso8859-5	utf8	666f6f	666f6f		
+iso8859-5	utf8	e4dede	d184d0bed0be		
+iso8859-5	utf8	00		00	invalid byte sequence for encoding "ISO_8859_5": 0x00
+iso8859-5	utf8	e400dede	d184	00dede	invalid byte sequence for encoding "ISO_8859_5": 0x00
+iso8859-5	utf8	e4dede00	d184d0bed0be	00	invalid byte sequence for encoding "ISO_8859_5": 0x00
+iso8859-5	koi8r	666f6f	666f6f		
+iso8859-5	koi8r	e4dede	c6cfcf		
+iso8859-5	koi8r	00		00	invalid byte sequence for encoding "ISO_8859_5": 0x00
+iso8859-5	koi8r	e400dede	c6	00dede	invalid byte sequence for encoding "ISO_8859_5": 0x00
+iso8859-5	koi8r	e4dede00	c6cfcf	00	invalid byte sequence for encoding "ISO_8859_5": 0x00
+big5	big5	666f6f	666f6f		
+big5	big5	666f6fb648	666f6fb648		
+big5	big5	666f6fa27f	666f6fa27f		
+big5	big5	666f6fb60048	666f6f	b60048	invalid byte sequence for encoding "BIG5": 0xb6 0x00
+big5	big5	666f6fb64800	666f6fb648	00	invalid byte sequence for encoding "BIG5": 0x00
+big5	utf8	666f6f	666f6f		
+big5	utf8	666f6fb648	666f6fe8b1a1		
+big5	utf8	666f6fa27f	666f6f	a27f	character with byte sequence 0xa2 0x7f in encoding "BIG5" has no equivalent in encoding "UTF8"
+big5	utf8	666f6fb60048	666f6f	b60048	invalid byte sequence for encoding "BIG5": 0xb6 0x00
+big5	utf8	666f6fb64800	666f6fe8b1a1	00	invalid byte sequence for encoding "BIG5": 0x00

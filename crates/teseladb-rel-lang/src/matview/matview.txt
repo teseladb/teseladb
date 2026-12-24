@@ -1,0 +1,356 @@
+-- case
+create table t (a int, b text, c varchar(5), d int)
+insert into t values (1, 'x', 'y', 15), (2, 'z', null, 2), (null, null, null, null)
+create table t1 as select a, b from t
+=> TAG	SELECT 3
+create table t2 (n, m) as select a + 1, c from t where a > 1
+=> TAG	SELECT 1
+create table t3 as select 1 as one, 'two' as two
+=> TAG	SELECT 1
+create table t4 as select * from t with no data
+=> TAG	CREATE TABLE AS
+create table t5 (n) as select a, b from t with no data
+=> TAG	CREATE TABLE AS
+create table t6 (n, m, o) as select a, b from t with no data
+=> ERROR	42601	too many column names were specified
+create table t6 (n, m, o) as select a, b from t
+=> ERROR	42601	too many column names were specified
+create table t1 as select a from t
+=> ERROR	42P07	relation "t1" already exists
+create table if not exists t1 as select a from t
+=> NOTICE	42P07	relation "t1" already exists, skipping
+=> TAG	CREATE TABLE AS
+create table if not exists t1 as select a from t with no data
+=> NOTICE	42P07	relation "t1" already exists, skipping
+=> TAG	CREATE TABLE AS
+select a, d into t7 from t
+=> TAG	SELECT 3
+select a, d into t7 from t
+=> ERROR	42P07	relation "t7" already exists
+create materialized view m1 as select a, b, c, d from t
+=> TAG	SELECT 3
+create materialized view m2 (x) as select a, b from t with no data
+=> TAG	CREATE MATERIALIZED VIEW
+create materialized view m2 as select a from t
+=> ERROR	42P07	relation "m2" already exists
+create materialized view if not exists m2 as select a from t
+=> NOTICE	42P07	relation "m2" already exists, skipping
+=> TAG	CREATE MATERIALIZED VIEW
+create materialized view m3 (x, y) as select a from t
+=> ERROR	42601	too many column names were specified
+create materialized view m3 (x, y) as select a from t with no data
+=> ERROR	42601	too many column names were specified
+create materialized view m3 as select 7 as n
+=> TAG	SELECT 1
+\made
+=> ROW	m1	m	t	a	int4	-1
+=> ROW	m1	m	t	b	text	-1	default
+=> ROW	m1	m	t	c	varchar	9	default
+=> ROW	m1	m	t	d	int4	-1
+=> ROW	m2	m	f	b	text	-1	default
+=> ROW	m2	m	f	x	int4	-1
+=> ROW	m3	m	t	n	int4	-1
+=> ROW	t	r	t	a	int4	-1
+=> ROW	t	r	t	b	text	-1	default
+=> ROW	t	r	t	c	varchar	9	default
+=> ROW	t	r	t	d	int4	-1
+=> ROW	t1	r	t	a	int4	-1
+=> ROW	t1	r	t	b	text	-1	default
+=> ROW	t2	r	t	m	varchar	9	default
+=> ROW	t2	r	t	n	int4	-1
+=> ROW	t3	r	t	one	int4	-1
+=> ROW	t3	r	t	two	text	-1	default
+=> ROW	t4	r	t	a	int4	-1
+=> ROW	t4	r	t	b	text	-1	default
+=> ROW	t4	r	t	c	varchar	9	default
+=> ROW	t4	r	t	d	int4	-1
+=> ROW	t5	r	t	b	text	-1	default
+=> ROW	t5	r	t	n	int4	-1
+=> ROW	t7	r	t	a	int4	-1
+=> ROW	t7	r	t	d	int4	-1
+\rows t1
+=> ROW	1	x
+=> ROW	2	z
+=> ROW	<null>	<null>
+\rows t2
+=> ROW	3	<null>
+\rows t3
+=> ROW	1	two
+\rows t7
+=> ROW	1	15
+=> ROW	2	2
+=> ROW	<null>	<null>
+\rows m1
+=> ROW	1	x	y	15
+=> ROW	2	z	<null>	2
+=> ROW	<null>	<null>	<null>	<null>
+\rows m3
+=> ROW	7
+insert into t values (3, 'w', 'v', 9)
+refresh materialized view m1
+=> TAG	REFRESH MATERIALIZED VIEW
+\rows m1
+=> ROW	1	x	y	15
+=> ROW	2	z	<null>	2
+=> ROW	3	w	v	9
+=> ROW	<null>	<null>	<null>	<null>
+refresh materialized view m1 with no data
+=> TAG	REFRESH MATERIALIZED VIEW
+\made
+=> ROW	m1	m	f	a	int4	-1
+=> ROW	m1	m	f	b	text	-1	default
+=> ROW	m1	m	f	c	varchar	9	default
+=> ROW	m1	m	f	d	int4	-1
+=> ROW	m2	m	f	b	text	-1	default
+=> ROW	m2	m	f	x	int4	-1
+=> ROW	m3	m	t	n	int4	-1
+=> ROW	t	r	t	a	int4	-1
+=> ROW	t	r	t	b	text	-1	default
+=> ROW	t	r	t	c	varchar	9	default
+=> ROW	t	r	t	d	int4	-1
+=> ROW	t1	r	t	a	int4	-1
+=> ROW	t1	r	t	b	text	-1	default
+=> ROW	t2	r	t	m	varchar	9	default
+=> ROW	t2	r	t	n	int4	-1
+=> ROW	t3	r	t	one	int4	-1
+=> ROW	t3	r	t	two	text	-1	default
+=> ROW	t4	r	t	a	int4	-1
+=> ROW	t4	r	t	b	text	-1	default
+=> ROW	t4	r	t	c	varchar	9	default
+=> ROW	t4	r	t	d	int4	-1
+=> ROW	t5	r	t	b	text	-1	default
+=> ROW	t5	r	t	n	int4	-1
+=> ROW	t7	r	t	a	int4	-1
+=> ROW	t7	r	t	d	int4	-1
+refresh materialized view m1
+=> TAG	REFRESH MATERIALIZED VIEW
+refresh materialized view m2
+=> TAG	REFRESH MATERIALIZED VIEW
+refresh materialized view m1 with data
+=> TAG	REFRESH MATERIALIZED VIEW
+\made
+=> ROW	m1	m	t	a	int4	-1
+=> ROW	m1	m	t	b	text	-1	default
+=> ROW	m1	m	t	c	varchar	9	default
+=> ROW	m1	m	t	d	int4	-1
+=> ROW	m2	m	t	b	text	-1	default
+=> ROW	m2	m	t	x	int4	-1
+=> ROW	m3	m	t	n	int4	-1
+=> ROW	t	r	t	a	int4	-1
+=> ROW	t	r	t	b	text	-1	default
+=> ROW	t	r	t	c	varchar	9	default
+=> ROW	t	r	t	d	int4	-1
+=> ROW	t1	r	t	a	int4	-1
+=> ROW	t1	r	t	b	text	-1	default
+=> ROW	t2	r	t	m	varchar	9	default
+=> ROW	t2	r	t	n	int4	-1
+=> ROW	t3	r	t	one	int4	-1
+=> ROW	t3	r	t	two	text	-1	default
+=> ROW	t4	r	t	a	int4	-1
+=> ROW	t4	r	t	b	text	-1	default
+=> ROW	t4	r	t	c	varchar	9	default
+=> ROW	t4	r	t	d	int4	-1
+=> ROW	t5	r	t	b	text	-1	default
+=> ROW	t5	r	t	n	int4	-1
+=> ROW	t7	r	t	a	int4	-1
+=> ROW	t7	r	t	d	int4	-1
+\rows m1
+=> ROW	1	x	y	15
+=> ROW	2	z	<null>	2
+=> ROW	3	w	v	9
+=> ROW	<null>	<null>	<null>	<null>
+\rows m2
+=> ROW	1	x
+=> ROW	2	z
+=> ROW	3	w
+=> ROW	<null>	<null>
+-- case
+create table t (a text collate "C", b text collate "POSIX", n int)
+create table t1 as select a || b as ab from t
+=> ERROR	42P22	no collation was derived for column "ab" with collatable type text		Use the COLLATE clause to set the collation explicitly.
+create table t1 as select a || b as ab from t with no data
+=> ERROR	42P22	no collation was derived for column "ab" with collatable type text		Use the COLLATE clause to set the collation explicitly.
+create materialized view m1 as select n, a || b as ab from t
+=> ERROR	42P22	no collation was derived for column "ab" with collatable type text		Use the COLLATE clause to set the collation explicitly.
+create materialized view m1 (x, y) as select n, a || b as ab from t
+=> ERROR	42P22	no collation was derived for column "y" with collatable type text		Use the COLLATE clause to set the collation explicitly.
+create materialized view m1 as select a || 'x' as ab, b, n from t
+=> TAG	SELECT 0
+\made
+=> ROW	m1	m	t	ab	text	-1	C
+=> ROW	m1	m	t	b	text	-1	POSIX
+=> ROW	m1	m	t	n	int4	-1
+=> ROW	t	r	t	a	text	-1	C
+=> ROW	t	r	t	b	text	-1	POSIX
+=> ROW	t	r	t	n	int4	-1
+-- case
+create table t (a int primary key, b text)
+create index ti on t (b)
+create materialized view m1 as select a, b from t with no data
+=> TAG	CREATE MATERIALIZED VIEW
+create materialized view m2 as select a, b from t
+=> TAG	SELECT 0
+refresh materialized view nothing
+=> ERROR	42P01	relation "nothing" does not exist
+refresh materialized view t
+=> ERROR	0A000	"t" is not a materialized view
+refresh materialized view ti
+=> ERROR	42809	"ti" is not a table or materialized view
+refresh materialized view concurrently m1
+=> ERROR	0A000	CONCURRENTLY cannot be used when the materialized view is not populated
+refresh materialized view concurrently m1 with no data
+=> ERROR	0A000	CONCURRENTLY cannot be used when the materialized view is not populated
+refresh materialized view concurrently m2 with no data
+=> ERROR	42601	REFRESH options CONCURRENTLY and WITH NO DATA cannot be used together
+refresh materialized view concurrently t
+=> ERROR	0A000	"t" is not a materialized view
+refresh materialized view concurrently m2
+=> ERROR	55000	cannot refresh materialized view "public.m2" concurrently		Create a unique index with no WHERE clause on one or more columns of the materialized view.
+create index mi1 on m2 (a)
+refresh materialized view concurrently m2
+=> ERROR	55000	cannot refresh materialized view "public.m2" concurrently		Create a unique index with no WHERE clause on one or more columns of the materialized view.
+create unique index mi2 on m2 (a) where a > 1
+refresh materialized view concurrently m2
+=> ERROR	55000	cannot refresh materialized view "public.m2" concurrently		Create a unique index with no WHERE clause on one or more columns of the materialized view.
+create role alice37
+create role bob37 superuser
+set role alice37
+refresh materialized view m2
+=> ERROR	42501	permission denied for materialized view m2
+refresh materialized view t
+=> ERROR	42501	permission denied for table t
+set role bob37
+refresh materialized view m2
+=> TAG	REFRESH MATERIALIZED VIEW
+set role ref
+refresh materialized view m2
+=> TAG	REFRESH MATERIALIZED VIEW
+-- case
+create table t (a int, b text, "C c" varchar(9), d int)
+insert into t values (1, 'one', 'x', 1), (2, 'two', null, 2), (3, null, 'z', 3)
+create materialized view "M" as select * from t
+=> TAG	SELECT 3
+create unique index i1 on "M" (a)
+refresh materialized view concurrently "M"
+=> TAG	REFRESH MATERIALIZED VIEW
+\texts
+=> ROW	SELECT newdata.*::temp.new FROM temp.new newdata WHERE newdata.* IS NOT NULL AND EXISTS (SELECT 1 FROM temp.new newdata2 WHERE newdata2.* IS NOT NULL AND newdata2.* OPERATOR(pg_catalog.*=) newdata.* AND newdata2.ctid OPERATOR(pg_catalog.<>) newdata.ctid)
+=> ROW	INSERT INTO temp.new_2 SELECT mv.ctid AS tid, newdata.*::temp.new AS newdata FROM public."M" mv FULL JOIN temp.new newdata ON (newdata.a OPERATOR(pg_catalog.=) mv.a AND newdata.* OPERATOR(pg_catalog.*=) mv.*) WHERE newdata.* IS NULL OR mv.* IS NULL ORDER BY tid
+=> ROW	DELETE FROM public."M" mv WHERE ctid OPERATOR(pg_catalog.=) ANY (SELECT diff.tid FROM temp.new_2 diff WHERE diff.tid IS NOT NULL AND diff.newdata IS NULL)
+=> ROW	INSERT INTO public."M" SELECT (diff.newdata).* FROM temp.new_2 diff WHERE tid IS NULL
+\rows "M"
+=> ROW	1	one	x	1
+=> ROW	2	two	<null>	2
+=> ROW	3	<null>	z	3
+insert into t values (4, 'four', null, null)
+delete from t where a = 1
+refresh materialized view concurrently "M"
+=> TAG	REFRESH MATERIALIZED VIEW
+\rows "M"
+=> ROW	2	two	<null>	2
+=> ROW	3	<null>	z	3
+=> ROW	4	four	<null>	<null>
+create unique index i2 on "M" (b, a)
+create unique index i3 on "M" ("C c", b)
+create unique index i4 on "M" (d) where d > 100
+refresh materialized view concurrently "M"
+=> TAG	REFRESH MATERIALIZED VIEW
+\texts
+=> ROW	SELECT newdata.*::temp.new FROM temp.new newdata WHERE newdata.* IS NOT NULL AND EXISTS (SELECT 1 FROM temp.new newdata2 WHERE newdata2.* IS NOT NULL AND newdata2.* OPERATOR(pg_catalog.*=) newdata.* AND newdata2.ctid OPERATOR(pg_catalog.<>) newdata.ctid)
+=> ROW	INSERT INTO temp.new_2 SELECT mv.ctid AS tid, newdata.*::temp.new AS newdata FROM public."M" mv FULL JOIN temp.new newdata ON (newdata.a OPERATOR(pg_catalog.=) mv.a AND newdata.b OPERATOR(pg_catalog.=) mv.b AND newdata."C c"::pg_catalog.text OPERATOR(pg_catalog.=) mv."C c"::pg_catalog.text AND newdata.* OPERATOR(pg_catalog.*=) mv.*) WHERE newdata.* IS NULL OR mv.* IS NULL ORDER BY tid
+=> ROW	DELETE FROM public."M" mv WHERE ctid OPERATOR(pg_catalog.=) ANY (SELECT diff.tid FROM temp.new_2 diff WHERE diff.tid IS NOT NULL AND diff.newdata IS NULL)
+=> ROW	INSERT INTO public."M" SELECT (diff.newdata).* FROM temp.new_2 diff WHERE tid IS NULL
+\rows "M"
+=> ROW	2	two	<null>	2
+=> ROW	3	<null>	z	3
+=> ROW	4	four	<null>	<null>
+insert into t values (null, 'n', 'n', 5)
+refresh materialized view "M"
+=> TAG	REFRESH MATERIALIZED VIEW
+\rows "M"
+=> ROW	2	two	<null>	2
+=> ROW	3	<null>	z	3
+=> ROW	4	four	<null>	<null>
+=> ROW	<null>	n	n	5
+refresh materialized view "M" with no data
+=> TAG	REFRESH MATERIALIZED VIEW
+\rows t
+=> ROW	2	two	<null>	2
+=> ROW	3	<null>	z	3
+=> ROW	4	four	<null>	<null>
+=> ROW	<null>	n	n	5
+-- case
+create table t (a int, b int)
+insert into t values (1, 10)
+create materialized view m as select * from t
+=> TAG	SELECT 1
+create unique index i on m (a)
+insert into t values (null, 3), (null, 3)
+refresh materialized view concurrently m
+=> TAG	REFRESH MATERIALIZED VIEW
+\rows m
+=> ROW	1	10
+=> ROW	<null>	3
+=> ROW	<null>	3
+refresh materialized view concurrently m
+=> TAG	REFRESH MATERIALIZED VIEW
+\rows m
+=> ROW	1	10
+=> ROW	<null>	3
+=> ROW	<null>	3
+insert into t values (1, 10)
+refresh materialized view concurrently m
+=> ERROR	21000	new data for materialized view "m" contains duplicate rows without any null columns	Row: (1,10)
+\rows m
+=> ROW	1	10
+=> ROW	<null>	3
+=> ROW	<null>	3
+\made
+=> ROW	m	m	t	a	int4	-1
+=> ROW	m	m	t	b	int4	-1
+=> ROW	t	r	t	a	int4	-1
+=> ROW	t	r	t	b	int4	-1
+-- case
+create function tell() returns event_trigger language plpgsql as 'begin raise notice ''% %'', tg_event, tg_tag; end'
+create function tell_commands() returns event_trigger language plpgsql as 'declare r record; begin for r in select * from pg_event_trigger_ddl_commands() loop raise notice ''did %|%|%|%|%'', r.command_tag, r.object_type, r.schema_name, r.object_identity, r.in_extension; end loop; end'
+create table t (a int, b text)
+create event trigger e1 on ddl_command_start execute function tell()
+create event trigger e2 on ddl_command_end execute function tell_commands()
+create table t1 as select a from t
+=> NOTICE	00000	ddl_command_start CREATE TABLE AS
+=> NOTICE	00000	did CREATE TABLE AS|table|public|public.t1|f
+=> TAG	SELECT 0
+create table if not exists t1 as select a from t
+=> NOTICE	00000	ddl_command_start CREATE TABLE AS
+=> NOTICE	42P07	relation "t1" already exists, skipping
+=> TAG	CREATE TABLE AS
+select a into t2 from t
+=> NOTICE	00000	ddl_command_start SELECT INTO
+=> NOTICE	00000	did SELECT INTO|table|public|public.t2|f
+=> TAG	SELECT 0
+create materialized view m as select a from t
+=> NOTICE	00000	ddl_command_start CREATE MATERIALIZED VIEW
+=> NOTICE	00000	did CREATE MATERIALIZED VIEW|materialized view|public|public.m|f
+=> TAG	SELECT 0
+create materialized view if not exists m as select a from t
+=> NOTICE	00000	ddl_command_start CREATE MATERIALIZED VIEW
+=> NOTICE	42P07	relation "m" already exists, skipping
+=> TAG	CREATE MATERIALIZED VIEW
+create materialized view m2 as select a from t with no data
+=> NOTICE	00000	ddl_command_start CREATE MATERIALIZED VIEW
+=> NOTICE	00000	did CREATE MATERIALIZED VIEW|materialized view|public|public.m2|f
+=> TAG	CREATE MATERIALIZED VIEW
+create unique index i on m (a)
+=> NOTICE	00000	ddl_command_start CREATE INDEX
+=> NOTICE	00000	did CREATE INDEX|index|public|public.i|f
+refresh materialized view m
+=> NOTICE	00000	ddl_command_start REFRESH MATERIALIZED VIEW
+=> NOTICE	00000	did REFRESH MATERIALIZED VIEW|materialized view|public|public.m|f
+=> TAG	REFRESH MATERIALIZED VIEW
+refresh materialized view concurrently m
+=> NOTICE	00000	ddl_command_start REFRESH MATERIALIZED VIEW
+=> NOTICE	00000	ddl_command_start CREATE TABLE
+=> NOTICE	00000	ddl_command_start ALTER TABLE
+=> NOTICE	00000	ddl_command_start DROP TABLE
+=> NOTICE	00000	did REFRESH MATERIALIZED VIEW|materialized view|public|public.m|f
+=> TAG	REFRESH MATERIALIZED VIEW

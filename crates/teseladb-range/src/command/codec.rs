@@ -274,6 +274,13 @@ impl Command {
                 }
             }
             Command::EndTxn { record } | Command::PushTxn { record } => record.encode_into(&mut e),
+            Command::Rows { kind: _, changes, live_delta } => {
+                crate::rows::put_changes(&mut e, changes);
+                e.var(zigzag(*live_delta));
+            }
+            Command::SequenceReserve { key, state } => {
+                e.bytes(key).bytes(state);
+            }
             Command::ResolveIntents { txn, status, commit_ts, resolutions, live_delta, docs } => {
                 e.u128(txn.0).u8(status.code());
                 put_hlc(&mut e, *commit_ts);
@@ -447,7 +454,21 @@ impl Command {
                 }
                 Command::PutIntents { txn, record_key, intents }
             }
-            KIND_END_TXN => Command::EndTxn { record: TxnRecord::decode_from(&mut d)? },
+            KIND_LOCK_ROWS | KIND_RELEASE_LOCKS | KIND_PUT_ROWS => Command::Rows {
+                kind: match kind {
+                    KIND_LOCK_ROWS => RowsKind::Lock,
+                    KIND_RELEASE_LOCKS => RowsKind::Release,
+                    _ => RowsKind::Put,
+                },
+                changes: crate::rows::get_changes(&mut d)?,
+                live_delta: unzigzag(d.var()?),
+            },
+            KIND_SEQUENCE_RESERVE => {
+                Command::SequenceReserve { key: d.bytes()?.to_vec(), state: d.bytes()?.to_vec() }
+            }
+            KIND_END_TXN | KIND_END_ROWS | KIND_PREPARE_TXN => {
+                Command::EndTxn { record: TxnRecord::decode_from(&mut d)? }
+            }
             KIND_PUSH_TXN => Command::PushTxn { record: TxnRecord::decode_from(&mut d)? },
             KIND_RESOLVE_INTENTS | KIND_RESOLVE_INTENTS_COUNTED | KIND_RESOLVE_INTENTS_SIZED => {
                 let txn = TxnId(d.u128()?);

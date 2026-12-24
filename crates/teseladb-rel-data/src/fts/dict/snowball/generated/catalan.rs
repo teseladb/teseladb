@@ -1,0 +1,834 @@
+//! The stemmer `catalan`. Written by `scripts/gen-rel-snowball.py` from backend/snowball/libstemmer of the reference (see
+//! NOTICE).
+
+use super::super::word::{Among, Stem, Word};
+
+static A_0: &[Among] = &[
+    Among("", 0, 7, 0),
+    Among("\u{b7}", -1, 6, 0),
+    Among("à", -2, 1, 0),
+    Among("á", -3, 1, 0),
+    Among("è", -4, 2, 0),
+    Among("é", -5, 2, 0),
+    Among("ì", -6, 3, 0),
+    Among("í", -7, 3, 0),
+    Among("ï", -8, 3, 0),
+    Among("ò", -9, 4, 0),
+    Among("ó", -10, 4, 0),
+    Among("ú", -11, 5, 0),
+    Among("ü", -12, 5, 0),
+];
+static A_1: &[Among] = &[
+    Among("la", 0, 1, 0),
+    Among("-la", -1, 1, 0),
+    Among("sela", -2, 1, 0),
+    Among("le", 0, 1, 0),
+    Among("me", 0, 1, 0),
+    Among("-me", -1, 1, 0),
+    Among("se", 0, 1, 0),
+    Among("-te", 0, 1, 0),
+    Among("hi", 0, 1, 0),
+    Among("'hi", -1, 1, 0),
+    Among("li", 0, 1, 0),
+    Among("-li", -1, 1, 0),
+    Among("'l", 0, 1, 0),
+    Among("'m", 0, 1, 0),
+    Among("-m", 0, 1, 0),
+    Among("'n", 0, 1, 0),
+    Among("-n", 0, 1, 0),
+    Among("ho", 0, 1, 0),
+    Among("'ho", -1, 1, 0),
+    Among("lo", 0, 1, 0),
+    Among("selo", -1, 1, 0),
+    Among("'s", 0, 1, 0),
+    Among("las", 0, 1, 0),
+    Among("selas", -1, 1, 0),
+    Among("les", 0, 1, 0),
+    Among("-les", -1, 1, 0),
+    Among("'ls", 0, 1, 0),
+    Among("-ls", 0, 1, 0),
+    Among("'ns", 0, 1, 0),
+    Among("-ns", 0, 1, 0),
+    Among("ens", 0, 1, 0),
+    Among("los", 0, 1, 0),
+    Among("selos", -1, 1, 0),
+    Among("nos", 0, 1, 0),
+    Among("-nos", -1, 1, 0),
+    Among("vos", 0, 1, 0),
+    Among("us", 0, 1, 0),
+    Among("-us", -1, 1, 0),
+    Among("'t", 0, 1, 0),
+];
+static A_2: &[Among] = &[
+    Among("ica", 0, 4, 0),
+    Among("lógica", -1, 3, 0),
+    Among("enca", 0, 1, 0),
+    Among("ada", 0, 2, 0),
+    Among("ancia", 0, 1, 0),
+    Among("encia", 0, 1, 0),
+    Among("ència", 0, 1, 0),
+    Among("ícia", 0, 1, 0),
+    Among("logia", 0, 3, 0),
+    Among("inia", 0, 1, 0),
+    Among("íinia", -1, 1, 0),
+    Among("eria", 0, 1, 0),
+    Among("ària", 0, 1, 0),
+    Among("atòria", 0, 1, 0),
+    Among("alla", 0, 1, 0),
+    Among("ella", 0, 1, 0),
+    Among("ívola", 0, 1, 0),
+    Among("ima", 0, 1, 0),
+    Among("íssima", -1, 1, 0),
+    Among("quíssima", -1, 5, 0),
+    Among("ana", 0, 1, 0),
+    Among("ina", 0, 1, 0),
+    Among("era", 0, 1, 0),
+    Among("sfera", -1, 1, 0),
+    Among("ora", 0, 1, 0),
+    Among("dora", -1, 1, 0),
+    Among("adora", -1, 1, 0),
+    Among("adura", 0, 1, 0),
+    Among("esa", 0, 1, 0),
+    Among("osa", 0, 1, 0),
+    Among("assa", 0, 1, 0),
+    Among("essa", 0, 1, 0),
+    Among("issa", 0, 1, 0),
+    Among("eta", 0, 1, 0),
+    Among("ita", 0, 1, 0),
+    Among("ota", 0, 1, 0),
+    Among("ista", 0, 1, 0),
+    Among("ialista", -1, 1, 0),
+    Among("ionista", -2, 1, 0),
+    Among("iva", 0, 1, 0),
+    Among("ativa", -1, 1, 0),
+    Among("nça", 0, 1, 0),
+    Among("logía", 0, 3, 0),
+    Among("ic", 0, 4, 0),
+    Among("ístic", -1, 1, 0),
+    Among("enc", 0, 1, 0),
+    Among("esc", 0, 1, 0),
+    Among("ud", 0, 1, 0),
+    Among("atge", 0, 1, 0),
+    Among("ble", 0, 1, 0),
+    Among("able", -1, 1, 0),
+    Among("ible", -2, 1, 0),
+    Among("isme", 0, 1, 0),
+    Among("ialisme", -1, 1, 0),
+    Among("ionisme", -2, 1, 0),
+    Among("ivisme", -3, 1, 0),
+    Among("aire", 0, 1, 0),
+    Among("icte", 0, 1, 0),
+    Among("iste", 0, 1, 0),
+    Among("ici", 0, 1, 0),
+    Among("íci", 0, 1, 0),
+    Among("logi", 0, 3, 0),
+    Among("ari", 0, 1, 0),
+    Among("tori", 0, 1, 0),
+    Among("al", 0, 1, 0),
+    Among("il", 0, 1, 0),
+    Among("all", 0, 1, 0),
+    Among("ell", 0, 1, 0),
+    Among("ívol", 0, 1, 0),
+    Among("isam", 0, 1, 0),
+    Among("issem", 0, 1, 0),
+    Among("ìssem", 0, 1, 0),
+    Among("íssem", 0, 1, 0),
+    Among("íssim", 0, 1, 0),
+    Among("quíssim", -1, 5, 0),
+    Among("amen", 0, 1, 0),
+    Among("ìssin", 0, 1, 0),
+    Among("ar", 0, 1, 0),
+    Among("ificar", -1, 1, 0),
+    Among("egar", -2, 1, 0),
+    Among("ejar", -3, 1, 0),
+    Among("itar", -4, 1, 0),
+    Among("itzar", -5, 1, 0),
+    Among("fer", 0, 1, 0),
+    Among("or", 0, 1, 0),
+    Among("dor", -1, 1, 0),
+    Among("dur", 0, 1, 0),
+    Among("doras", 0, 1, 0),
+    Among("ics", 0, 4, 0),
+    Among("lógics", -1, 3, 0),
+    Among("uds", 0, 1, 0),
+    Among("nces", 0, 1, 0),
+    Among("ades", 0, 2, 0),
+    Among("ancies", 0, 1, 0),
+    Among("encies", 0, 1, 0),
+    Among("ències", 0, 1, 0),
+    Among("ícies", 0, 1, 0),
+    Among("logies", 0, 3, 0),
+    Among("inies", 0, 1, 0),
+    Among("ínies", 0, 1, 0),
+    Among("eries", 0, 1, 0),
+    Among("àries", 0, 1, 0),
+    Among("atòries", 0, 1, 0),
+    Among("bles", 0, 1, 0),
+    Among("ables", -1, 1, 0),
+    Among("ibles", -2, 1, 0),
+    Among("imes", 0, 1, 0),
+    Among("íssimes", -1, 1, 0),
+    Among("quíssimes", -1, 5, 0),
+    Among("formes", 0, 1, 0),
+    Among("ismes", 0, 1, 0),
+    Among("ialismes", -1, 1, 0),
+    Among("ines", 0, 1, 0),
+    Among("eres", 0, 1, 0),
+    Among("ores", 0, 1, 0),
+    Among("dores", -1, 1, 0),
+    Among("idores", -1, 1, 0),
+    Among("dures", 0, 1, 0),
+    Among("eses", 0, 1, 0),
+    Among("oses", 0, 1, 0),
+    Among("asses", 0, 1, 0),
+    Among("ictes", 0, 1, 0),
+    Among("ites", 0, 1, 0),
+    Among("otes", 0, 1, 0),
+    Among("istes", 0, 1, 0),
+    Among("ialistes", -1, 1, 0),
+    Among("ionistes", -2, 1, 0),
+    Among("iques", 0, 4, 0),
+    Among("lógiques", -1, 3, 0),
+    Among("ives", 0, 1, 0),
+    Among("atives", -1, 1, 0),
+    Among("logíes", 0, 3, 0),
+    Among("allengües", 0, 1, 0),
+    Among("icis", 0, 1, 0),
+    Among("ícis", 0, 1, 0),
+    Among("logis", 0, 3, 0),
+    Among("aris", 0, 1, 0),
+    Among("toris", 0, 1, 0),
+    Among("ls", 0, 1, 0),
+    Among("als", -1, 1, 0),
+    Among("ells", -2, 1, 0),
+    Among("ims", 0, 1, 0),
+    Among("íssims", -1, 1, 0),
+    Among("quíssims", -1, 5, 0),
+    Among("ions", 0, 1, 0),
+    Among("cions", -1, 1, 0),
+    Among("acions", -1, 2, 0),
+    Among("esos", 0, 1, 0),
+    Among("osos", 0, 1, 0),
+    Among("assos", 0, 1, 0),
+    Among("issos", 0, 1, 0),
+    Among("ers", 0, 1, 0),
+    Among("ors", 0, 1, 0),
+    Among("dors", -1, 1, 0),
+    Among("adors", -1, 1, 0),
+    Among("idors", -2, 1, 0),
+    Among("ats", 0, 1, 0),
+    Among("itats", -1, 1, 0),
+    Among("bilitats", -1, 1, 0),
+    Among("ivitats", -2, 1, 0),
+    Among("ativitats", -1, 1, 0),
+    Among("ïtats", -5, 1, 0),
+    Among("ets", 0, 1, 0),
+    Among("ants", 0, 1, 0),
+    Among("ents", 0, 1, 0),
+    Among("ments", -1, 1, 0),
+    Among("aments", -1, 1, 0),
+    Among("ots", 0, 1, 0),
+    Among("uts", 0, 1, 0),
+    Among("ius", 0, 1, 0),
+    Among("trius", -1, 1, 0),
+    Among("atius", -2, 1, 0),
+    Among("ès", 0, 1, 0),
+    Among("és", 0, 1, 0),
+    Among("ís", 0, 1, 0),
+    Among("dís", -1, 1, 0),
+    Among("ós", 0, 1, 0),
+    Among("itat", 0, 1, 0),
+    Among("bilitat", -1, 1, 0),
+    Among("ivitat", -2, 1, 0),
+    Among("ativitat", -1, 1, 0),
+    Among("ïtat", 0, 1, 0),
+    Among("et", 0, 1, 0),
+    Among("ant", 0, 1, 0),
+    Among("ent", 0, 1, 0),
+    Among("ient", -1, 1, 0),
+    Among("ment", -2, 1, 0),
+    Among("ament", -1, 1, 0),
+    Among("isament", -1, 1, 0),
+    Among("ot", 0, 1, 0),
+    Among("isseu", 0, 1, 0),
+    Among("ìsseu", 0, 1, 0),
+    Among("ísseu", 0, 1, 0),
+    Among("triu", 0, 1, 0),
+    Among("íssiu", 0, 1, 0),
+    Among("atiu", 0, 1, 0),
+    Among("ó", 0, 1, 0),
+    Among("ió", -1, 1, 0),
+    Among("ció", -1, 1, 0),
+    Among("ació", -1, 1, 0),
+];
+static A_3: &[Among] = &[
+    Among("aba", 0, 1, 0),
+    Among("esca", 0, 1, 0),
+    Among("isca", 0, 1, 0),
+    Among("ïsca", 0, 1, 0),
+    Among("ada", 0, 1, 0),
+    Among("ida", 0, 1, 0),
+    Among("uda", 0, 1, 0),
+    Among("ïda", 0, 1, 0),
+    Among("ia", 0, 1, 0),
+    Among("aria", -1, 1, 0),
+    Among("iria", -2, 1, 0),
+    Among("ara", 0, 1, 0),
+    Among("iera", 0, 1, 0),
+    Among("ira", 0, 1, 0),
+    Among("adora", 0, 1, 0),
+    Among("ïra", 0, 1, 0),
+    Among("ava", 0, 1, 0),
+    Among("ixa", 0, 1, 0),
+    Among("itza", 0, 1, 0),
+    Among("ía", 0, 1, 0),
+    Among("aría", -1, 1, 0),
+    Among("ería", -2, 1, 0),
+    Among("iría", -3, 1, 0),
+    Among("ïa", 0, 1, 0),
+    Among("isc", 0, 1, 0),
+    Among("ïsc", 0, 1, 0),
+    Among("ad", 0, 1, 0),
+    Among("ed", 0, 1, 0),
+    Among("id", 0, 1, 0),
+    Among("ie", 0, 1, 0),
+    Among("re", 0, 1, 0),
+    Among("dre", -1, 1, 0),
+    Among("ase", 0, 1, 0),
+    Among("iese", 0, 1, 0),
+    Among("aste", 0, 1, 0),
+    Among("iste", 0, 1, 0),
+    Among("ii", 0, 1, 0),
+    Among("ini", 0, 1, 0),
+    Among("esqui", 0, 1, 0),
+    Among("eixi", 0, 1, 0),
+    Among("itzi", 0, 1, 0),
+    Among("am", 0, 1, 0),
+    Among("em", 0, 1, 0),
+    Among("arem", -1, 1, 0),
+    Among("irem", -2, 1, 0),
+    Among("àrem", -3, 1, 0),
+    Among("írem", -4, 1, 0),
+    Among("àssem", -5, 1, 0),
+    Among("éssem", -6, 1, 0),
+    Among("iguem", -7, 1, 0),
+    Among("ïguem", -8, 1, 0),
+    Among("avem", -9, 1, 0),
+    Among("àvem", -10, 1, 0),
+    Among("ávem", -11, 1, 0),
+    Among("irìem", -12, 1, 0),
+    Among("íem", -13, 1, 0),
+    Among("aríem", -1, 1, 0),
+    Among("iríem", -2, 1, 0),
+    Among("assim", 0, 1, 0),
+    Among("essim", 0, 1, 0),
+    Among("issim", 0, 1, 0),
+    Among("àssim", 0, 1, 0),
+    Among("èssim", 0, 1, 0),
+    Among("éssim", 0, 1, 0),
+    Among("íssim", 0, 1, 0),
+    Among("ïm", 0, 1, 0),
+    Among("an", 0, 1, 0),
+    Among("aban", -1, 1, 0),
+    Among("arian", -2, 1, 0),
+    Among("aran", -3, 1, 0),
+    Among("ieran", -4, 1, 0),
+    Among("iran", -5, 1, 0),
+    Among("ían", -6, 1, 0),
+    Among("arían", -1, 1, 0),
+    Among("erían", -2, 1, 0),
+    Among("irían", -3, 1, 0),
+    Among("en", 0, 1, 0),
+    Among("ien", -1, 1, 0),
+    Among("arien", -1, 1, 0),
+    Among("irien", -2, 1, 0),
+    Among("aren", -4, 1, 0),
+    Among("eren", -5, 1, 0),
+    Among("iren", -6, 1, 0),
+    Among("àren", -7, 1, 0),
+    Among("ïren", -8, 1, 0),
+    Among("asen", -9, 1, 0),
+    Among("iesen", -10, 1, 0),
+    Among("assen", -11, 1, 0),
+    Among("essen", -12, 1, 0),
+    Among("issen", -13, 1, 0),
+    Among("éssen", -14, 1, 0),
+    Among("ïssen", -15, 1, 0),
+    Among("esquen", -16, 1, 0),
+    Among("isquen", -17, 1, 0),
+    Among("ïsquen", -18, 1, 0),
+    Among("aven", -19, 1, 0),
+    Among("ixen", -20, 1, 0),
+    Among("eixen", -1, 1, 0),
+    Among("ïxen", -22, 1, 0),
+    Among("ïen", -23, 1, 0),
+    Among("in", 0, 1, 0),
+    Among("inin", -1, 1, 0),
+    Among("sin", -2, 1, 0),
+    Among("isin", -1, 1, 0),
+    Among("assin", -2, 1, 0),
+    Among("essin", -3, 1, 0),
+    Among("issin", -4, 1, 0),
+    Among("ïssin", -5, 1, 0),
+    Among("esquin", -8, 1, 0),
+    Among("eixin", -9, 1, 0),
+    Among("aron", 0, 1, 0),
+    Among("ieron", 0, 1, 0),
+    Among("arán", 0, 1, 0),
+    Among("erán", 0, 1, 0),
+    Among("irán", 0, 1, 0),
+    Among("iïn", 0, 1, 0),
+    Among("ado", 0, 1, 0),
+    Among("ido", 0, 1, 0),
+    Among("ando", 0, 2, 0),
+    Among("iendo", 0, 1, 0),
+    Among("io", 0, 1, 0),
+    Among("ixo", 0, 1, 0),
+    Among("eixo", -1, 1, 0),
+    Among("ïxo", 0, 1, 0),
+    Among("itzo", 0, 1, 0),
+    Among("ar", 0, 1, 0),
+    Among("tzar", -1, 1, 0),
+    Among("er", 0, 1, 0),
+    Among("eixer", -1, 1, 0),
+    Among("ir", 0, 1, 0),
+    Among("ador", 0, 1, 0),
+    Among("as", 0, 1, 0),
+    Among("abas", -1, 1, 0),
+    Among("adas", -2, 1, 0),
+    Among("idas", -3, 1, 0),
+    Among("aras", -4, 1, 0),
+    Among("ieras", -5, 1, 0),
+    Among("ías", -6, 1, 0),
+    Among("arías", -1, 1, 0),
+    Among("erías", -2, 1, 0),
+    Among("irías", -3, 1, 0),
+    Among("ids", 0, 1, 0),
+    Among("es", 0, 1, 0),
+    Among("ades", -1, 1, 0),
+    Among("ides", -2, 1, 0),
+    Among("udes", -3, 1, 0),
+    Among("ïdes", -4, 1, 0),
+    Among("atges", -5, 1, 0),
+    Among("ies", -6, 1, 0),
+    Among("aries", -1, 1, 0),
+    Among("iries", -2, 1, 0),
+    Among("ares", -9, 1, 0),
+    Among("ires", -10, 1, 0),
+    Among("adores", -11, 1, 0),
+    Among("ïres", -12, 1, 0),
+    Among("ases", -13, 1, 0),
+    Among("ieses", -14, 1, 0),
+    Among("asses", -15, 1, 0),
+    Among("esses", -16, 1, 0),
+    Among("isses", -17, 1, 0),
+    Among("ïsses", -18, 1, 0),
+    Among("ques", -19, 1, 0),
+    Among("esques", -1, 1, 0),
+    Among("ïsques", -2, 1, 0),
+    Among("aves", -22, 1, 0),
+    Among("ixes", -23, 1, 0),
+    Among("eixes", -1, 1, 0),
+    Among("ïxes", -25, 1, 0),
+    Among("ïes", -26, 1, 0),
+    Among("abais", 0, 1, 0),
+    Among("arais", 0, 1, 0),
+    Among("ierais", 0, 1, 0),
+    Among("íais", 0, 1, 0),
+    Among("aríais", -1, 1, 0),
+    Among("eríais", -2, 1, 0),
+    Among("iríais", -3, 1, 0),
+    Among("aseis", 0, 1, 0),
+    Among("ieseis", 0, 1, 0),
+    Among("asteis", 0, 1, 0),
+    Among("isteis", 0, 1, 0),
+    Among("inis", 0, 1, 0),
+    Among("sis", 0, 1, 0),
+    Among("isis", -1, 1, 0),
+    Among("assis", -2, 1, 0),
+    Among("essis", -3, 1, 0),
+    Among("issis", -4, 1, 0),
+    Among("ïssis", -5, 1, 0),
+    Among("esquis", 0, 1, 0),
+    Among("eixis", 0, 1, 0),
+    Among("itzis", 0, 1, 0),
+    Among("áis", 0, 1, 0),
+    Among("aréis", 0, 1, 0),
+    Among("eréis", 0, 1, 0),
+    Among("iréis", 0, 1, 0),
+    Among("ams", 0, 1, 0),
+    Among("ados", 0, 1, 0),
+    Among("idos", 0, 1, 0),
+    Among("amos", 0, 1, 0),
+    Among("ábamos", -1, 1, 0),
+    Among("áramos", -2, 1, 0),
+    Among("iéramos", -3, 1, 0),
+    Among("íamos", -4, 1, 0),
+    Among("aríamos", -1, 1, 0),
+    Among("eríamos", -2, 1, 0),
+    Among("iríamos", -3, 1, 0),
+    Among("aremos", 0, 1, 0),
+    Among("eremos", 0, 1, 0),
+    Among("iremos", 0, 1, 0),
+    Among("ásemos", 0, 1, 0),
+    Among("iésemos", 0, 1, 0),
+    Among("imos", 0, 1, 0),
+    Among("adors", 0, 1, 0),
+    Among("ass", 0, 1, 0),
+    Among("erass", -1, 1, 0),
+    Among("ess", 0, 1, 0),
+    Among("ats", 0, 1, 0),
+    Among("its", 0, 1, 0),
+    Among("ents", 0, 1, 0),
+    Among("às", 0, 1, 0),
+    Among("aràs", -1, 1, 0),
+    Among("iràs", -2, 1, 0),
+    Among("arás", 0, 1, 0),
+    Among("erás", 0, 1, 0),
+    Among("irás", 0, 1, 0),
+    Among("és", 0, 1, 0),
+    Among("arés", -1, 1, 0),
+    Among("ís", 0, 1, 0),
+    Among("iïs", 0, 1, 0),
+    Among("at", 0, 1, 0),
+    Among("it", 0, 1, 0),
+    Among("ant", 0, 1, 0),
+    Among("ent", 0, 1, 0),
+    Among("int", 0, 1, 0),
+    Among("ut", 0, 1, 0),
+    Among("ït", 0, 1, 0),
+    Among("au", 0, 1, 0),
+    Among("erau", -1, 1, 0),
+    Among("ieu", 0, 1, 0),
+    Among("ineu", 0, 1, 0),
+    Among("areu", 0, 1, 0),
+    Among("ireu", 0, 1, 0),
+    Among("àreu", 0, 1, 0),
+    Among("íreu", 0, 1, 0),
+    Among("asseu", 0, 1, 0),
+    Among("esseu", 0, 1, 0),
+    Among("eresseu", -1, 1, 0),
+    Among("àsseu", 0, 1, 0),
+    Among("ésseu", 0, 1, 0),
+    Among("igueu", 0, 1, 0),
+    Among("ïgueu", 0, 1, 0),
+    Among("àveu", 0, 1, 0),
+    Among("áveu", 0, 1, 0),
+    Among("itzeu", 0, 1, 0),
+    Among("ìeu", 0, 1, 0),
+    Among("irìeu", -1, 1, 0),
+    Among("íeu", 0, 1, 0),
+    Among("aríeu", -1, 1, 0),
+    Among("iríeu", -2, 1, 0),
+    Among("assiu", 0, 1, 0),
+    Among("issiu", 0, 1, 0),
+    Among("àssiu", 0, 1, 0),
+    Among("èssiu", 0, 1, 0),
+    Among("éssiu", 0, 1, 0),
+    Among("íssiu", 0, 1, 0),
+    Among("ïu", 0, 1, 0),
+    Among("ix", 0, 1, 0),
+    Among("eix", -1, 1, 0),
+    Among("ïx", 0, 1, 0),
+    Among("itz", 0, 1, 0),
+    Among("ià", 0, 1, 0),
+    Among("arà", 0, 1, 0),
+    Among("irà", 0, 1, 0),
+    Among("itzà", 0, 1, 0),
+    Among("ará", 0, 1, 0),
+    Among("erá", 0, 1, 0),
+    Among("irá", 0, 1, 0),
+    Among("irè", 0, 1, 0),
+    Among("aré", 0, 1, 0),
+    Among("eré", 0, 1, 0),
+    Among("iré", 0, 1, 0),
+    Among("í", 0, 1, 0),
+    Among("iï", 0, 1, 0),
+    Among("ió", 0, 1, 0),
+];
+static A_4: &[Among] = &[
+    Among("a", 0, 1, 0),
+    Among("e", 0, 1, 0),
+    Among("i", 0, 1, 0),
+    Among("ïn", 0, 1, 0),
+    Among("o", 0, 1, 0),
+    Among("ir", 0, 1, 0),
+    Among("s", 0, 1, 0),
+    Among("is", -1, 1, 0),
+    Among("os", -2, 1, 0),
+    Among("ïs", -3, 1, 0),
+    Among("it", 0, 1, 0),
+    Among("eu", 0, 1, 0),
+    Among("iu", 0, 1, 0),
+    Among("iqu", 0, 2, 0),
+    Among("itz", 0, 1, 0),
+    Among("à", 0, 1, 0),
+    Among("á", 0, 1, 0),
+    Among("é", 0, 1, 0),
+    Among("ì", 0, 1, 0),
+    Among("í", 0, 1, 0),
+    Among("ï", 0, 1, 0),
+    Among("ó", 0, 1, 0),
+];
+static G_V: &[u8] = &[17, 65, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 129, 81, 6, 10];
+
+#[derive(Default)]
+struct Local {
+    i_p2: i32,
+    i_p1: i32,
+}
+
+fn r_mark_regions(z: &mut Word, l: &mut Local) -> Stem {
+    l.i_p1 = z.l;
+    l.i_p2 = z.l;
+    {
+        let v_1 = z.c;
+        'lab0: {
+            {
+                let ret = z.outside(G_V, 97, 252, true);
+                if ret < 0 {
+                    break 'lab0;
+                }
+                z.c += ret;
+            }
+            {
+                let ret = z.inside(G_V, 97, 252, true);
+                if ret < 0 {
+                    break 'lab0;
+                }
+                z.c += ret;
+            }
+            l.i_p1 = z.c;
+            {
+                let ret = z.outside(G_V, 97, 252, true);
+                if ret < 0 {
+                    break 'lab0;
+                }
+                z.c += ret;
+            }
+            {
+                let ret = z.inside(G_V, 97, 252, true);
+                if ret < 0 {
+                    break 'lab0;
+                }
+                z.c += ret;
+            }
+            l.i_p2 = z.c;
+        }
+        z.c = v_1;
+    }
+    Ok(true)
+}
+
+fn r_cleaning(z: &mut Word) -> Stem {
+    let mut among_var;
+    'loop1: loop {
+        let v_1 = z.c;
+        z.bra = z.c;
+        if z.c + 1 >= z.l
+            || z.at(z.c + 1) >> 5 != 5
+            || ((344765187 >> (z.at(z.c + 1) & 0x1f)) & 1) == 0
+        {
+            among_var = 7;
+        } else {
+            among_var = z.among(A_0);
+        }
+        z.ket = z.c;
+        'lab0: {
+            match among_var {
+                1 => {
+                    z.replace("a")?;
+                }
+                2 => {
+                    z.replace("e")?;
+                }
+                3 => {
+                    z.replace("i")?;
+                }
+                4 => {
+                    z.replace("o")?;
+                }
+                5 => {
+                    z.replace("u")?;
+                }
+                6 => {
+                    z.replace(".")?;
+                }
+                7 => {
+                    let ret = z.skip(1);
+                    if ret < 0 {
+                        break 'lab0;
+                    }
+                    z.c = ret;
+                }
+                _ => {}
+            }
+            continue 'loop1;
+        }
+        z.c = v_1;
+        break 'loop1;
+    }
+    Ok(true)
+}
+
+fn r_r1(z: &mut Word, l: &mut Local) -> Stem {
+    Ok(l.i_p1 <= z.c)
+}
+
+fn r_r2(z: &mut Word, l: &mut Local) -> Stem {
+    Ok(l.i_p2 <= z.c)
+}
+
+fn r_attached_pronoun(z: &mut Word, l: &mut Local) -> Stem {
+    z.ket = z.c;
+    if z.c - 1 <= z.lb || z.at(z.c - 1) >> 5 != 3 || ((1634850 >> (z.at(z.c - 1) & 0x1f)) & 1) == 0
+    {
+        return Ok(false);
+    }
+    if z.among_back(A_1) == 0 {
+        return Ok(false);
+    }
+    z.bra = z.c;
+    if !r_r1(z, l)? {
+        return Ok(false);
+    }
+    z.delete()?;
+    Ok(true)
+}
+
+fn r_standard_suffix(z: &mut Word, l: &mut Local) -> Stem {
+    z.ket = z.c;
+    let among_var = z.among_back(A_2);
+    if among_var == 0 {
+        return Ok(false);
+    }
+    z.bra = z.c;
+    match among_var {
+        1 => {
+            if !r_r1(z, l)? {
+                return Ok(false);
+            }
+            z.delete()?;
+        }
+        2 => {
+            if !r_r2(z, l)? {
+                return Ok(false);
+            }
+            z.delete()?;
+        }
+        3 => {
+            if !r_r2(z, l)? {
+                return Ok(false);
+            }
+            z.replace("log")?;
+        }
+        4 => {
+            if !r_r2(z, l)? {
+                return Ok(false);
+            }
+            z.replace("ic")?;
+        }
+        5 => {
+            if !r_r1(z, l)? {
+                return Ok(false);
+            }
+            z.replace("c")?;
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+fn r_verb_suffix(z: &mut Word, l: &mut Local) -> Stem {
+    z.ket = z.c;
+    let among_var = z.among_back(A_3);
+    if among_var == 0 {
+        return Ok(false);
+    }
+    z.bra = z.c;
+    match among_var {
+        1 => {
+            if !r_r1(z, l)? {
+                return Ok(false);
+            }
+            z.delete()?;
+        }
+        2 => {
+            if !r_r2(z, l)? {
+                return Ok(false);
+            }
+            z.delete()?;
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+fn r_residual_suffix(z: &mut Word, l: &mut Local) -> Stem {
+    z.ket = z.c;
+    let among_var = z.among_back(A_4);
+    if among_var == 0 {
+        return Ok(false);
+    }
+    z.bra = z.c;
+    match among_var {
+        1 => {
+            if !r_r1(z, l)? {
+                return Ok(false);
+            }
+            z.delete()?;
+        }
+        2 => {
+            if !r_r1(z, l)? {
+                return Ok(false);
+            }
+            z.replace("ic")?;
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+/// Leaves the stem in the word.
+pub fn stem(z: &mut Word) -> Stem {
+    let l = &mut Local::default();
+    r_mark_regions(z, l)?;
+    z.lb = z.c;
+    z.c = z.l;
+    {
+        let v_1 = z.l - z.c;
+        r_attached_pronoun(z, l)?;
+        z.c = z.l - v_1;
+    }
+    {
+        let v_2 = z.l - z.c;
+        'lab0: {
+            'once1: {
+                let v_3 = z.l - z.c;
+                'lab1: {
+                    if !r_standard_suffix(z, l)? {
+                        break 'lab1;
+                    }
+                    break 'once1;
+                }
+                z.c = z.l - v_3;
+                if !r_verb_suffix(z, l)? {
+                    break 'lab0;
+                }
+            }
+        }
+        z.c = z.l - v_2;
+    }
+    {
+        let v_4 = z.l - z.c;
+        r_residual_suffix(z, l)?;
+        z.c = z.l - v_4;
+    }
+    z.c = z.lb;
+    {
+        let v_5 = z.c;
+        r_cleaning(z)?;
+        z.c = v_5;
+    }
+    Ok(true)
+}

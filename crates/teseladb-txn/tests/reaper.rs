@@ -37,6 +37,7 @@ fn record(txn: u128, spans: Vec<(Vec<u8>, Vec<u8>)>) -> TxnRecord {
         commit_ts: zero,
         heartbeat_ts: zero,
         spans,
+        sql: None,
     }
 }
 

@@ -107,6 +107,7 @@ pub mod procs;
 pub mod published;
 pub mod pushed;
 pub mod ranges;
+pub mod rel;
 pub mod relocations;
 pub mod removals;
 pub mod replica_port;
@@ -115,6 +116,7 @@ mod rest_embed;
 pub mod rest_executor;
 pub mod rollback;
 pub mod routes;
+pub mod rows_wire;
 pub mod search_builder;
 pub mod search_segments;
 pub mod sessions_ops;
@@ -135,6 +137,7 @@ pub mod sql_passages;
 pub mod sql_released;
 pub mod sql_rerank;
 pub mod sql_stage;
+pub mod sql_thread;
 pub mod sts_client;
 pub mod tenant_limits;
 pub mod tenant_reading;
@@ -304,6 +307,7 @@ pub fn node_config(o: &StartOpts) -> NodeConfig {
         http: http_config(o),
         http_advertise: http_advertise(&o.http_bind, o.http_port),
         sql: sql_config(o),
+        rel: rel_config(o),
         flight: flight_config(o),
         join: o.join.clone(),
         client: Some(client_config(o)),
@@ -383,12 +387,27 @@ fn bind_addrs(bind: &str, port: u16) -> Vec<std::net::SocketAddr> {
         .collect()
 }
 
-/// The port of the BI tools of `teseladb start` (025 FR-070): each address of `--sql-bind` with `--sql-port`, without
+/// The port of the BI tools of `teseladb start` (025 FR-070): each address of `--sql-bind` with `--bi-port`, without
 /// TLS until [`secure`] gives it the clients' port's; `None` with port 0.
 pub fn sql_config(o: &StartOpts) -> Option<crate::sql::listener::SqlPortConfig> {
-    (o.sql_port != 0).then(|| crate::sql::listener::SqlPortConfig {
+    (o.bi_port != 0).then(|| crate::sql::listener::SqlPortConfig {
+        addrs: bind_addrs(&o.sql_bind, o.bi_port),
+        tls: None,
+    })
+}
+
+/// The port of the SQL sessions of `teseladb start` (036 FR-012): each address of `--sql-bind` with `--sql-port`,
+/// without TLS until [`secure`] gives it the clients' port's; `None` with port 0.
+pub fn rel_config(o: &StartOpts) -> Option<rel::RelPortConfig> {
+    (o.sql_port != 0).then(|| rel::RelPortConfig {
         addrs: bind_addrs(&o.sql_bind, o.sql_port),
         tls: None,
+        access: rel::Access {
+            rules_file: o.sql_hba_file.clone(),
+            password_file: o.sql_password_file.clone(),
+            insecure: o.insecure,
+            password: None,
+        },
     })
 }
 
@@ -718,6 +737,7 @@ pub fn start(
     };
     let kmip_key = kmip.as_ref().map(|m| &m.key);
     let mut cfg = node_config(o);
+    sql_thread::set_stack_size(o.sql_stack_size);
     // The cache of embedded queries of each core (026 FR-040).
     embed_query::set_capacity(o.embed.query_cache_bytes_per_core);
     // The networks and the mode of the connections to the embedding providers (026 FR-063).
@@ -981,6 +1001,10 @@ fn secure(
     // The ports of the SQL speak TLS as the clients' port does (025 FR-070, FR-076): Flight SQL is gRPC over HTTP/2.
     if let Some(s) = cfg.sql.as_mut() {
         s.tls = Some(tls.clone());
+    }
+    if let Some(r) = cfg.rel.as_mut() {
+        r.tls = Some(tls.clone());
+        r.access.password = pki::root_password(&o.dbpath).map_err(|e| e.to_string())?;
     }
     if let Some(f) = cfg.flight.as_mut() {
         f.tls = Some(tls.with_alpn(&[b"h2".to_vec()]));

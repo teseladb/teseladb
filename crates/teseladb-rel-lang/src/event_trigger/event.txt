@@ -1,0 +1,203 @@
+-- case
+create function tell() returns event_trigger language plpgsql as 'begin raise notice ''% %'', tg_event, tg_tag; end'
+create function no() returns trigger language plpgsql as 'begin return new; end'
+create role alice37
+create role bob37 superuser
+set role alice37
+create event trigger e1 on ddl_command_start execute function tell()
+=> ERROR	42501	permission denied to create event trigger "e1"		Must be superuser to create an event trigger.
+set role ref
+create event trigger e1 on ddl_command_start execute function no()
+=> ERROR	42P17	function no must return type event_trigger
+create event trigger e1 on ddl_command_start execute function nothing()
+=> ERROR	42883	function nothing() does not exist
+create event trigger e1 on sunrise execute function tell()
+=> ERROR	42601	unrecognized event name "sunrise"
+create event trigger e1 on ddl_command_start when food in ('sandwich') execute function tell()
+=> ERROR	42601	unrecognized filter variable "food"
+create event trigger e1 on ddl_command_start when tag in ('sandwich') execute function tell()
+=> ERROR	42601	filter value "sandwich" not recognized for filter variable "tag"
+create event trigger e1 on ddl_command_start when tag in ('create table', 'create skunkcabbage') execute function tell()
+=> ERROR	42601	filter value "create skunkcabbage" not recognized for filter variable "tag"
+create event trigger e1 on ddl_command_start when tag in ('DROP EVENT TRIGGER') execute function tell()
+=> ERROR	0A000	event triggers are not supported for DROP EVENT TRIGGER
+create event trigger e1 on ddl_command_end when tag in ('CREATE ROLE') execute function tell()
+=> ERROR	0A000	event triggers are not supported for CREATE ROLE
+create event trigger e1 on sql_drop when tag in ('Create Database') execute function tell()
+=> ERROR	0A000	event triggers are not supported for Create Database
+create event trigger e1 on ddl_command_start when tag in ('create table') and tag in ('CREATE FUNCTION') execute function tell()
+=> ERROR	42601	filter variable "tag" specified more than once
+create event trigger e1 on table_rewrite when tag in ('create table') execute function tell()
+=> ERROR	0A000	event triggers are not supported for create table
+create event trigger e1 on table_rewrite when tag in ('sandwich') execute function tell()
+=> ERROR	0A000	event triggers are not supported for sandwich
+create event trigger e1 on login when tag in ('create table') execute function tell()
+=> ERROR	0A000	tag filtering is not supported for login event triggers
+create event trigger e1 on ddl_command_start execute function tell()
+create event trigger e1 on ddl_command_end execute function tell()
+=> ERROR	42710	event trigger "e1" already exists
+create event trigger e2 on ddl_command_end when tag in ('create table', 'Alter Table') execute function tell()
+create event trigger e3 on table_rewrite when tag in ('alter table') execute function tell()
+\events
+=> ROW	e1	ddl_command_start	O		tell
+=> ROW	e2	ddl_command_end	O	CREATE TABLE,ALTER TABLE	tell
+=> ROW	e3	table_rewrite	O	ALTER TABLE	tell
+\depends
+=> ROW	event trigger e1	function tell()	n
+=> ROW	event trigger e2	function tell()	n
+=> ROW	event trigger e3	function tell()	n
+alter event trigger e9 disable
+=> ERROR	42704	event trigger "e9" does not exist
+alter event trigger e2 disable
+alter event trigger e3 enable replica
+alter event trigger e1 enable always
+\events
+=> ROW	e1	ddl_command_start	A		tell
+=> ROW	e2	ddl_command_end	D	CREATE TABLE,ALTER TABLE	tell
+=> ROW	e3	table_rewrite	R	ALTER TABLE	tell
+set role alice37
+alter event trigger e2 enable
+=> ERROR	42501	must be owner of event trigger e2
+alter event trigger e2 owner to alice37
+=> ERROR	42501	must be owner of event trigger e2
+set role ref
+alter event trigger e2 owner to alice37
+=> ERROR	42501	permission denied to change owner of event trigger "e2"		The owner of an event trigger must be a superuser.
+alter event trigger e9 owner to bob37
+=> ERROR	42704	event trigger "e9" does not exist
+alter event trigger e2 owner to nobody37
+=> ERROR	42704	role "nobody37" does not exist
+alter event trigger e2 owner to bob37
+\roles
+=> ROW	pg_event_trigger	event trigger e2	bob37	o
+drop event trigger e9
+=> ERROR	42704	event trigger "e9" does not exist
+drop event trigger e2
+\events
+=> ROW	e1	ddl_command_start	A		tell
+=> ROW	e3	table_rewrite	R	ALTER TABLE	tell
+\roles
+\depends
+=> ROW	event trigger e1	function tell()	n
+=> ROW	event trigger e3	function tell()	n
+-- case
+create function tell() returns event_trigger language plpgsql as 'begin raise notice ''% %'', tg_event, tg_tag; end'
+create function no() returns trigger language plpgsql as 'begin return new; end'
+create event trigger b on ddl_command_start execute function tell()
+create event trigger a on ddl_command_end execute function tell()
+create event trigger c on ddl_command_start when tag in ('create trigger') execute function tell()
+create event trigger d on sql_drop execute function tell()
+create table t (a int)
+=> NOTICE	00000	ddl_command_start CREATE TABLE
+=> NOTICE	00000	ddl_command_end CREATE TABLE
+create trigger r before insert on t for each row execute function no()
+=> NOTICE	00000	ddl_command_start CREATE TRIGGER
+=> NOTICE	00000	ddl_command_start CREATE TRIGGER
+=> NOTICE	00000	ddl_command_end CREATE TRIGGER
+alter trigger r on t rename to r2
+=> NOTICE	00000	ddl_command_start ALTER TRIGGER
+=> NOTICE	00000	ddl_command_end ALTER TRIGGER
+alter trigger r on t rename to r3
+=> NOTICE	00000	ddl_command_start ALTER TRIGGER
+=> ERROR	42704	trigger "r" for table "t" does not exist
+alter table t disable trigger r2
+=> NOTICE	00000	ddl_command_start ALTER TABLE
+=> NOTICE	00000	ddl_command_end ALTER TABLE
+drop trigger r2 on t
+=> NOTICE	00000	ddl_command_start DROP TRIGGER
+=> NOTICE	00000	sql_drop DROP TRIGGER
+=> NOTICE	00000	ddl_command_end DROP TRIGGER
+create role alice37
+alter event trigger b disable
+create table u (a int)
+=> NOTICE	00000	ddl_command_end CREATE TABLE
+alter event trigger b enable replica
+create table v (a int)
+=> NOTICE	00000	ddl_command_end CREATE TABLE
+set session_replication_role = 'replica'
+create table w (a int)
+=> NOTICE	00000	ddl_command_start CREATE TABLE
+alter event trigger a enable always
+create table x (a int)
+=> NOTICE	00000	ddl_command_start CREATE TABLE
+=> NOTICE	00000	ddl_command_end CREATE TABLE
+set session_replication_role = 'origin'
+set event_triggers = 'off'
+create table y (a int)
+set event_triggers = 'on'
+drop table t, u
+=> NOTICE	00000	sql_drop DROP TABLE
+=> NOTICE	00000	ddl_command_end DROP TABLE
+drop event trigger b
+drop event trigger a
+drop event trigger d
+create table z (a int)
+drop table z
+-- case
+create function tell_commands() returns event_trigger language plpgsql as 'declare r record; begin for r in select * from pg_event_trigger_ddl_commands() loop raise notice ''did %|%|%|%|%'', r.command_tag, r.object_type, r.schema_name, r.object_identity, r.in_extension; end loop; end'
+create function tell_dropped() returns event_trigger language plpgsql as 'declare r record; begin for r in select * from pg_event_trigger_dropped_objects() loop if r.object_type in (''table'', ''trigger'', ''function'', ''policy'') then raise notice ''gone %|%|%|%|%|%|%|%|%'', r.original, r.normal, r.is_temporary, r.object_type, r.schema_name, r.object_name, r.object_identity, r.address_names, r.address_args; end if; end loop; end'
+create function no() returns trigger language plpgsql as 'begin return new; end'
+create event trigger e on ddl_command_end execute function tell_commands()
+create event trigger d on sql_drop execute function tell_dropped()
+create table t (a int)
+=> NOTICE	00000	did CREATE TABLE|table|public|public.t|f
+create table "T u" (a int)
+=> NOTICE	00000	did CREATE TABLE|table|public|public."T u"|f
+create trigger r before insert on t for each row execute function no()
+=> NOTICE	00000	did CREATE TRIGGER|trigger|<NULL>|r on public.t|f
+create trigger r2 before insert on t for each row execute function no()
+=> NOTICE	00000	did CREATE TRIGGER|trigger|<NULL>|r2 on public.t|f
+alter table t disable trigger r
+=> NOTICE	00000	did ALTER TABLE|table|public|public.t|f
+alter trigger r on t rename to "R"
+=> NOTICE	00000	did ALTER TRIGGER|trigger|<NULL>|"R" on public.t|f
+create table p (a int) partition by list (a)
+=> NOTICE	00000	did CREATE TABLE|table|public|public.p|f
+create table p1 partition of p for values in (1)
+=> NOTICE	00000	did CREATE TABLE|table|public|public.p1|f
+create table p2 (a int)
+=> NOTICE	00000	did CREATE TABLE|table|public|public.p2|f
+alter table p attach partition p2 for values in (2)
+=> NOTICE	00000	did ALTER TABLE|table|public|public.p|f
+alter table p detach partition p2
+=> NOTICE	00000	did ALTER TABLE|table|public|public.p|f
+drop trigger r2 on t
+=> NOTICE	00000	gone t|f|f|trigger|public|<NULL>|r2 on public.t|{public,t,r2}|{}
+drop table t
+=> NOTICE	00000	gone t|f|f|table|public|t|public.t|{public,t}|{}
+=> NOTICE	00000	gone f|f|f|trigger|public|<NULL>|"R" on public.t|{public,t,R}|{}
+drop table p
+=> NOTICE	00000	gone t|f|f|table|public|p|public.p|{public,p}|{}
+=> NOTICE	00000	gone f|f|f|table|public|p1|public.p1|{public,p1}|{}
+\call pg_event_trigger_ddl_commands()
+=> ERROR	39P03	pg_event_trigger_ddl_commands() can only be called in an event trigger function
+\call pg_event_trigger_dropped_objects()
+=> ERROR	39P03	pg_event_trigger_dropped_objects() can only be called in a sql_drop event trigger function
+\call pg_event_trigger_table_rewrite_oid()
+=> ERROR	39P03	pg_event_trigger_table_rewrite_oid() can only be called in a table_rewrite event trigger function
+\call pg_event_trigger_table_rewrite_reason()
+=> ERROR	39P03	pg_event_trigger_table_rewrite_reason() can only be called in a table_rewrite event trigger function
+-- case
+create function tell_dropped() returns event_trigger language plpgsql as 'declare r record; begin for r in select * from pg_event_trigger_dropped_objects() loop raise notice ''gone''; end loop; end'
+create function tell_commands() returns event_trigger language plpgsql as 'declare r record; begin for r in select * from pg_event_trigger_ddl_commands() loop raise notice ''did''; end loop; end'
+create function refuse() returns event_trigger language plpgsql as 'begin raise exception ''% is not allowed'', tg_tag; end'
+create table t (a int)
+create event trigger e on ddl_command_end execute function tell_dropped()
+drop table t
+=> ERROR	39P03	pg_event_trigger_dropped_objects() can only be called in a sql_drop event trigger function
+drop event trigger e
+create event trigger e on ddl_command_start execute function tell_commands()
+drop table t
+=> ERROR	39P03	pg_event_trigger_ddl_commands() can only be called in an event trigger function
+drop event trigger e
+create event trigger e on sql_drop execute function refuse()
+drop table t
+=> ERROR	P0001	DROP TABLE is not allowed
+create table u (a int)
+drop event trigger e
+create event trigger e on ddl_command_start when tag in ('create table') execute function refuse()
+create table v (a int)
+=> ERROR	P0001	CREATE TABLE is not allowed
+drop table u
+drop event trigger e
+drop table t

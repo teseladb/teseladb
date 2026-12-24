@@ -1,0 +1,172 @@
+> create extension "a--b";
+ERROR:  invalid extension name: "a--b"
+DETAIL:  Extension names must not contain "--".
+> create extension unversioned;
+ERROR:  version to install must be specified
+> create extension unversioned version '7';
+ERROR:  extension "unversioned" has no installation script nor update path for version "7"
+> create extension unversioned version '-';
+ERROR:  invalid extension version name: "-"
+DETAIL:  Version names must not begin or end with "-".
+> create extension one schema nope;
+ERROR:  schema "nope" does not exist
+> create extension two;
+ERROR:  required extension "one" is not installed
+HINT:  Use CREATE EXTENSION ... CASCADE to install required extensions too.
+> create extension two cascade;
+NOTICE:  installing required extension "one"
+> select extname, extversion, extrelocatable, extnamespace::regnamespace, extowner = (select oid from pg_authid where rolname = current_user) from pg_extension where extname in ('one', 'two') order by extname;
+one|1.1|t|lane|t
+two|1|f|lane|t
+> select description from pg_description where classoid = 'pg_extension'::regclass and objoid = (select oid from pg_extension where extname = 'one');
+the first one
+> select pg_describe_object(classid, objid, objsubid), deptype from pg_depend where refclassid = 'pg_extension'::regclass and refobjid in (select oid from pg_extension where extname in ('one', 'two')) order by 1;
+extension two|n
+sequence numbers|e
+table kept|e
+table two_t|e
+type kept|e
+type kept[]|e
+type pair|e
+type pair[]|e
+type seen|e
+type seen[]|e
+type two_t|e
+type two_t[]|e
+type two_v|e
+type two_v[]|e
+view seen|e
+view two_v|e
+> select extconfig[1]::regclass, extcondition[1], extconfig[2]::regclass, extcondition[2] from pg_extension where extname = 'one';
+kept|where a > 1|numbers|
+> select a, b, c from kept;
+1|x|
+> create extension one;
+ERROR:  extension "one" already exists
+> create extension if not exists one;
+NOTICE:  extension "one" already exists, skipping
+> create extension one version '1.1' schema a schema b;
+ERROR:  extension "one" already exists
+> drop table kept;
+ERROR:  cannot drop table kept because extension one requires it
+HINT:  You can drop extension one instead.
+> drop view two_v;
+ERROR:  cannot drop view two_v because extension two requires it
+HINT:  You can drop extension two instead.
+> drop extension one;
+ERROR:  cannot drop extension one because other objects depend on it
+DETAIL:  extension two depends on extension one
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> alter extension one update;
+NOTICE:  version "1.1" of extension "one" is already installed
+> alter extension one update to '1.0';
+ERROR:  extension "one" has no update path from version "1.1" to version "1.0"
+> alter extension one update to '1.2';
+> select extversion from pg_extension where extname = 'one';
+1.2
+> select to_regclass('seen');
+
+> alter extension nope update;
+ERROR:  extension "nope" does not exist
+> create table mine (a int unique);
+> create type pair2 as (x int);
+> alter extension one add table mine;
+> alter extension one add table mine;
+ERROR:  table mine is already a member of extension "one"
+> alter extension one add type pair2;
+> alter extension one drop table kept;
+> alter extension two drop table mine;
+ERROR:  table mine is not a member of extension "two"
+> alter extension one add schema lane;
+ERROR:  cannot add schema "lane" to extension "one" because the schema contains the extension
+> alter extension one add index mine_a_key;
+ERROR:  cannot add an object of this type to an extension
+> select extconfig[1]::regclass, extconfig[2] is null, extcondition[1], extcondition[2] is null from pg_extension where extname = 'one';
+numbers|t||t
+> select pg_describe_object(classid, objid, objsubid), deptype from pg_depend where refclassid = 'pg_extension'::regclass and refobjid in (select oid from pg_extension where extname = 'one') order by 1;
+extension two|n
+sequence numbers|e
+table mine|e
+type mine|e
+type mine[]|e
+type pair|e
+type pair2|e
+type pair2[]|e
+type pair[]|e
+> create schema away;
+> alter extension one set schema away;
+ERROR:  cannot SET SCHEMA of extension "one" because other extensions prevent it
+DETAIL:  Extension "two" requests no relocation of extension "one".
+> alter extension two set schema away;
+ERROR:  extension "two" does not support SET SCHEMA
+> drop extension two;
+> alter extension one set schema nope;
+ERROR:  schema "nope" does not exist
+> alter extension one set schema away;
+> select extnamespace::regnamespace from pg_extension where extname = 'one';
+away
+> \rel away.mine
+rel r|p|heap|1|0|
+col a|integer||l|0|p|||||0|
+con mine_a_key|u|lven|0|1|
+ind mine_a_key|i|btree|uivr|1|1|int4_ops|-|0|||a integer
+dep constraint mine_a_key on table away.mine -> column a of table away.mine a
+dep index away.mine_a_key -> constraint mine_a_key on table away.mine i
+dep table away.mine -> extension one e
+dep table away.mine -> schema away n
+> alter extension one set schema away;
+> alter view two_v depends on extension one;
+ERROR:  syntax error at or near "depends"
+> create view loose as select 1 as a;
+> create extension three schema lane;
+ERROR:  extension "three" must be installed in schema "fixed"
+> create extension three;
+> select extnamespace::regnamespace from pg_extension where extname = 'three';
+fixed
+> alter extension three set schema lane;
+ERROR:  extension "three" does not support SET SCHEMA
+> drop schema fixed;
+ERROR:  cannot drop schema fixed because other objects depend on it
+DETAIL:  extension three depends on schema fixed
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> drop extension three;
+> drop extension three;
+ERROR:  extension "three" does not exist
+> drop extension if exists three;
+NOTICE:  extension "three" does not exist, skipping
+> create extension loop_a;
+ERROR:  required extension "loop_b" is not installed
+HINT:  Use CREATE EXTENSION ... CASCADE to install required extensions too.
+> create extension loop_a cascade;
+NOTICE:  installing required extension "loop_b"
+ERROR:  cyclic dependency detected between extensions "loop_a" and "loop_b"
+> create extension broken;
+ERROR:  relation "fine" already exists
+> create extension broken version '2';
+ERROR:  transaction control statements are not allowed within an extension script
+> create extension broken version '3';
+ERROR:  extension "one" already exists
+> create table taken (a int);
+> create extension broken version '4';
+ERROR:  table taken is not a member of extension "broken"
+DETAIL:  An extension may only use CREATE ... IF NOT EXISTS to skip object creation if the conflicting object is one that it already owns.
+> select to_regclass('fine');
+
+> drop extension one cascade;
+> select to_regclass('away.mine');
+
+> select name, version, superuser, trusted, relocatable, schema, requires[1], comment from pg_available_extension_versions() where name in ('one', 'two', 'three') order by name, version;
+one|1.0|t|t|t|||the first one
+one|1.1|t|t|t|||the first one
+one|1.2|t|t|t|||the first one
+three|1|f|f|f|fixed||
+two|1|t|f|f||one|
+> select * from pg_extension_update_paths('one') order by 1, 2;
+1.0|1.1|1.0--1.1
+1.0|1.2|1.0--1.1--1.2
+1.1|1.0|
+1.1|1.2|1.1--1.2
+1.2|1.0|
+1.2|1.1|
+> select pg_extension_config_dump('taken', '');
+ERROR:  pg_extension_config_dump() can only be called from an SQL script executed by CREATE EXTENSION

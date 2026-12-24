@@ -1,0 +1,3591 @@
+//! The stemmer `serbian`. Written by `scripts/gen-rel-snowball.py` from backend/snowball/libstemmer of the reference (see
+//! NOTICE).
+
+use super::super::word::{Among, Stem, Word};
+
+static A_0: &[Among] = &[
+    Among("а", 0, 1, 0),
+    Among("б", 0, 2, 0),
+    Among("в", 0, 3, 0),
+    Among("г", 0, 4, 0),
+    Among("д", 0, 5, 0),
+    Among("е", 0, 7, 0),
+    Among("ж", 0, 8, 0),
+    Among("з", 0, 9, 0),
+    Among("и", 0, 10, 0),
+    Among("к", 0, 12, 0),
+    Among("л", 0, 13, 0),
+    Among("м", 0, 15, 0),
+    Among("н", 0, 16, 0),
+    Among("о", 0, 18, 0),
+    Among("п", 0, 19, 0),
+    Among("р", 0, 20, 0),
+    Among("с", 0, 21, 0),
+    Among("т", 0, 22, 0),
+    Among("у", 0, 24, 0),
+    Among("ф", 0, 25, 0),
+    Among("х", 0, 26, 0),
+    Among("ц", 0, 27, 0),
+    Among("ч", 0, 28, 0),
+    Among("ш", 0, 30, 0),
+    Among("ђ", 0, 6, 0),
+    Among("ј", 0, 11, 0),
+    Among("љ", 0, 14, 0),
+    Among("њ", 0, 17, 0),
+    Among("ћ", 0, 23, 0),
+    Among("џ", 0, 29, 0),
+];
+static A_1: &[Among] = &[
+    Among("daba", 0, 73, 0),
+    Among("ajaca", 0, 12, 0),
+    Among("ejaca", 0, 14, 0),
+    Among("ljaca", 0, 13, 0),
+    Among("njaca", 0, 85, 0),
+    Among("ojaca", 0, 15, 0),
+    Among("alaca", 0, 82, 0),
+    Among("elaca", 0, 83, 0),
+    Among("olaca", 0, 84, 0),
+    Among("maca", 0, 75, 0),
+    Among("naca", 0, 76, 0),
+    Among("raca", 0, 81, 0),
+    Among("saca", 0, 80, 0),
+    Among("vaca", 0, 79, 0),
+    Among("šaca", 0, 18, 0),
+    Among("aoca", 0, 82, 0),
+    Among("acaka", 0, 55, 0),
+    Among("ajaka", 0, 16, 0),
+    Among("ojaka", 0, 17, 0),
+    Among("anaka", 0, 78, 0),
+    Among("ataka", 0, 58, 0),
+    Among("etaka", 0, 59, 0),
+    Among("itaka", 0, 60, 0),
+    Among("otaka", 0, 61, 0),
+    Among("utaka", 0, 62, 0),
+    Among("ačaka", 0, 54, 0),
+    Among("esama", 0, 67, 0),
+    Among("izama", 0, 87, 0),
+    Among("jacima", 0, 5, 0),
+    Among("nicima", 0, 23, 0),
+    Among("ticima", 0, 24, 0),
+    Among("teticima", -1, 21, 0),
+    Among("zicima", 0, 25, 0),
+    Among("atcima", 0, 58, 0),
+    Among("utcima", 0, 62, 0),
+    Among("čcima", 0, 74, 0),
+    Among("pesima", 0, 2, 0),
+    Among("inzima", 0, 19, 0),
+    Among("lozima", 0, 1, 0),
+    Among("metara", 0, 68, 0),
+    Among("centara", 0, 69, 0),
+    Among("istara", 0, 70, 0),
+    Among("ekata", 0, 86, 0),
+    Among("anata", 0, 53, 0),
+    Among("nstava", 0, 22, 0),
+    Among("kustava", 0, 29, 0),
+    Among("ajac", 0, 12, 0),
+    Among("ejac", 0, 14, 0),
+    Among("ljac", 0, 13, 0),
+    Among("njac", 0, 85, 0),
+    Among("anjac", -1, 11, 0),
+    Among("ojac", 0, 15, 0),
+    Among("alac", 0, 82, 0),
+    Among("elac", 0, 83, 0),
+    Among("olac", 0, 84, 0),
+    Among("mac", 0, 75, 0),
+    Among("nac", 0, 76, 0),
+    Among("rac", 0, 81, 0),
+    Among("sac", 0, 80, 0),
+    Among("vac", 0, 79, 0),
+    Among("šac", 0, 18, 0),
+    Among("jebe", 0, 88, 0),
+    Among("olce", 0, 84, 0),
+    Among("kuse", 0, 27, 0),
+    Among("rave", 0, 42, 0),
+    Among("save", 0, 52, 0),
+    Among("šave", 0, 51, 0),
+    Among("baci", 0, 89, 0),
+    Among("jaci", 0, 5, 0),
+    Among("tvenici", 0, 20, 0),
+    Among("snici", 0, 26, 0),
+    Among("tetici", 0, 21, 0),
+    Among("bojci", 0, 4, 0),
+    Among("vojci", 0, 3, 0),
+    Among("ojsci", 0, 66, 0),
+    Among("atci", 0, 58, 0),
+    Among("itci", 0, 60, 0),
+    Among("utci", 0, 62, 0),
+    Among("čci", 0, 74, 0),
+    Among("pesi", 0, 2, 0),
+    Among("inzi", 0, 19, 0),
+    Among("lozi", 0, 1, 0),
+    Among("acak", 0, 55, 0),
+    Among("usak", 0, 57, 0),
+    Among("atak", 0, 58, 0),
+    Among("etak", 0, 59, 0),
+    Among("itak", 0, 60, 0),
+    Among("otak", 0, 61, 0),
+    Among("utak", 0, 62, 0),
+    Among("ačak", 0, 54, 0),
+    Among("ušak", 0, 56, 0),
+    Among("izam", 0, 87, 0),
+    Among("tican", 0, 65, 0),
+    Among("cajan", 0, 7, 0),
+    Among("čajan", 0, 6, 0),
+    Among("voljan", 0, 77, 0),
+    Among("eskan", 0, 63, 0),
+    Among("alan", 0, 40, 0),
+    Among("bilan", 0, 33, 0),
+    Among("gilan", 0, 37, 0),
+    Among("nilan", 0, 39, 0),
+    Among("rilan", 0, 38, 0),
+    Among("silan", 0, 36, 0),
+    Among("tilan", 0, 34, 0),
+    Among("avilan", 0, 35, 0),
+    Among("laran", 0, 9, 0),
+    Among("eran", 0, 8, 0),
+    Among("asan", 0, 91, 0),
+    Among("esan", 0, 10, 0),
+    Among("dusan", 0, 31, 0),
+    Among("kusan", 0, 28, 0),
+    Among("atan", 0, 47, 0),
+    Among("pletan", 0, 50, 0),
+    Among("tetan", 0, 49, 0),
+    Among("antan", 0, 32, 0),
+    Among("pravan", 0, 44, 0),
+    Among("stavan", 0, 43, 0),
+    Among("sivan", 0, 46, 0),
+    Among("tivan", 0, 45, 0),
+    Among("ozan", 0, 41, 0),
+    Among("tičan", 0, 64, 0),
+    Among("ašan", 0, 90, 0),
+    Among("dušan", 0, 30, 0),
+    Among("metar", 0, 68, 0),
+    Among("centar", 0, 69, 0),
+    Among("istar", 0, 70, 0),
+    Among("ekat", 0, 86, 0),
+    Among("enat", 0, 48, 0),
+    Among("oscu", 0, 72, 0),
+    Among("ošću", 0, 71, 0),
+];
+static A_2: &[Among] = &[
+    Among("aca", 0, 124, 0),
+    Among("eca", 0, 125, 0),
+    Among("uca", 0, 126, 0),
+    Among("ga", 0, 20, 0),
+    Among("acega", -1, 124, 0),
+    Among("ecega", -2, 125, 0),
+    Among("ucega", -3, 126, 0),
+    Among("anjijega", -4, 84, 0),
+    Among("enjijega", -5, 85, 0),
+    Among("snjijega", -6, 122, 0),
+    Among("šnjijega", -7, 86, 0),
+    Among("kijega", -8, 95, 0),
+    Among("skijega", -1, 1, 0),
+    Among("škijega", -2, 2, 0),
+    Among("elijega", -11, 83, 0),
+    Among("nijega", -12, 13, 0),
+    Among("osijega", -13, 123, 0),
+    Among("atijega", -14, 120, 0),
+    Among("evitijega", -15, 92, 0),
+    Among("ovitijega", -16, 93, 0),
+    Among("astijega", -17, 94, 0),
+    Among("avijega", -18, 77, 0),
+    Among("evijega", -19, 78, 0),
+    Among("ivijega", -20, 79, 0),
+    Among("ovijega", -21, 80, 0),
+    Among("ošijega", -22, 91, 0),
+    Among("anjega", -23, 84, 0),
+    Among("enjega", -24, 85, 0),
+    Among("snjega", -25, 122, 0),
+    Among("šnjega", -26, 86, 0),
+    Among("kega", -27, 95, 0),
+    Among("skega", -1, 1, 0),
+    Among("škega", -2, 2, 0),
+    Among("elega", -30, 83, 0),
+    Among("nega", -31, 13, 0),
+    Among("anega", -1, 10, 0),
+    Among("enega", -2, 87, 0),
+    Among("snega", -3, 159, 0),
+    Among("šnega", -4, 88, 0),
+    Among("osega", -36, 123, 0),
+    Among("atega", -37, 120, 0),
+    Among("evitega", -38, 92, 0),
+    Among("ovitega", -39, 93, 0),
+    Among("astega", -40, 94, 0),
+    Among("avega", -41, 77, 0),
+    Among("evega", -42, 78, 0),
+    Among("ivega", -43, 79, 0),
+    Among("ovega", -44, 80, 0),
+    Among("aćega", -45, 14, 0),
+    Among("ećega", -46, 15, 0),
+    Among("ućega", -47, 16, 0),
+    Among("ošega", -48, 91, 0),
+    Among("acoga", -49, 124, 0),
+    Among("ecoga", -50, 125, 0),
+    Among("ucoga", -51, 126, 0),
+    Among("anjoga", -52, 84, 0),
+    Among("enjoga", -53, 85, 0),
+    Among("snjoga", -54, 122, 0),
+    Among("šnjoga", -55, 86, 0),
+    Among("koga", -56, 95, 0),
+    Among("skoga", -1, 1, 0),
+    Among("škoga", -2, 2, 0),
+    Among("loga", -59, 19, 0),
+    Among("eloga", -1, 83, 0),
+    Among("noga", -61, 13, 0),
+    Among("cinoga", -1, 137, 0),
+    Among("činoga", -2, 89, 0),
+    Among("osoga", -64, 123, 0),
+    Among("atoga", -65, 120, 0),
+    Among("evitoga", -66, 92, 0),
+    Among("ovitoga", -67, 93, 0),
+    Among("astoga", -68, 94, 0),
+    Among("avoga", -69, 77, 0),
+    Among("evoga", -70, 78, 0),
+    Among("ivoga", -71, 79, 0),
+    Among("ovoga", -72, 80, 0),
+    Among("aćoga", -73, 14, 0),
+    Among("ećoga", -74, 15, 0),
+    Among("ućoga", -75, 16, 0),
+    Among("ošoga", -76, 91, 0),
+    Among("uga", -77, 18, 0),
+    Among("aja", 0, 109, 0),
+    Among("caja", -1, 26, 0),
+    Among("laja", -2, 30, 0),
+    Among("raja", -3, 31, 0),
+    Among("ćaja", -4, 28, 0),
+    Among("čaja", -5, 27, 0),
+    Among("đaja", -6, 29, 0),
+    Among("bija", 0, 32, 0),
+    Among("cija", 0, 33, 0),
+    Among("dija", 0, 34, 0),
+    Among("fija", 0, 40, 0),
+    Among("gija", 0, 39, 0),
+    Among("anjija", 0, 84, 0),
+    Among("enjija", 0, 85, 0),
+    Among("snjija", 0, 122, 0),
+    Among("šnjija", 0, 86, 0),
+    Among("kija", 0, 95, 0),
+    Among("skija", -1, 1, 0),
+    Among("škija", -2, 2, 0),
+    Among("lija", 0, 24, 0),
+    Among("elija", -1, 83, 0),
+    Among("mija", 0, 37, 0),
+    Among("nija", 0, 13, 0),
+    Among("ganija", -1, 9, 0),
+    Among("manija", -2, 6, 0),
+    Among("panija", -3, 7, 0),
+    Among("ranija", -4, 8, 0),
+    Among("tanija", -5, 5, 0),
+    Among("pija", 0, 41, 0),
+    Among("rija", 0, 42, 0),
+    Among("rarija", -1, 21, 0),
+    Among("sija", 0, 23, 0),
+    Among("osija", -1, 123, 0),
+    Among("tija", 0, 44, 0),
+    Among("atija", -1, 120, 0),
+    Among("evitija", -2, 92, 0),
+    Among("ovitija", -3, 93, 0),
+    Among("otija", -4, 22, 0),
+    Among("astija", -5, 94, 0),
+    Among("avija", 0, 77, 0),
+    Among("evija", 0, 78, 0),
+    Among("ivija", 0, 79, 0),
+    Among("ovija", 0, 80, 0),
+    Among("zija", 0, 45, 0),
+    Among("ošija", 0, 91, 0),
+    Among("žija", 0, 38, 0),
+    Among("anja", 0, 84, 0),
+    Among("enja", 0, 85, 0),
+    Among("snja", 0, 122, 0),
+    Among("šnja", 0, 86, 0),
+    Among("ka", 0, 95, 0),
+    Among("ska", -1, 1, 0),
+    Among("ška", -2, 2, 0),
+    Among("ala", 0, 104, 0),
+    Among("acala", -1, 128, 0),
+    Among("astajala", -2, 106, 0),
+    Among("istajala", -3, 107, 0),
+    Among("ostajala", -4, 108, 0),
+    Among("ijala", -5, 47, 0),
+    Among("injala", -6, 114, 0),
+    Among("nala", -7, 46, 0),
+    Among("irala", -8, 100, 0),
+    Among("urala", -9, 105, 0),
+    Among("tala", -10, 113, 0),
+    Among("astala", -1, 110, 0),
+    Among("istala", -2, 111, 0),
+    Among("ostala", -3, 112, 0),
+    Among("avala", -14, 97, 0),
+    Among("evala", -15, 96, 0),
+    Among("ivala", -16, 98, 0),
+    Among("ovala", -17, 76, 0),
+    Among("uvala", -18, 99, 0),
+    Among("ačala", -19, 102, 0),
+    Among("ela", 0, 83, 0),
+    Among("ila", 0, 116, 0),
+    Among("acila", -1, 124, 0),
+    Among("lucila", -2, 121, 0),
+    Among("nila", -3, 103, 0),
+    Among("astanila", -1, 110, 0),
+    Among("istanila", -2, 111, 0),
+    Among("ostanila", -3, 112, 0),
+    Among("rosila", -7, 127, 0),
+    Among("jetila", -8, 118, 0),
+    Among("ozila", -9, 48, 0),
+    Among("ačila", -10, 101, 0),
+    Among("lučila", -11, 117, 0),
+    Among("rošila", -12, 90, 0),
+    Among("ola", 0, 50, 0),
+    Among("asla", 0, 115, 0),
+    Among("nula", 0, 13, 0),
+    Among("gama", 0, 20, 0),
+    Among("logama", -1, 19, 0),
+    Among("ugama", -2, 18, 0),
+    Among("ajama", 0, 109, 0),
+    Among("cajama", -1, 26, 0),
+    Among("lajama", -2, 30, 0),
+    Among("rajama", -3, 31, 0),
+    Among("ćajama", -4, 28, 0),
+    Among("čajama", -5, 27, 0),
+    Among("đajama", -6, 29, 0),
+    Among("bijama", 0, 32, 0),
+    Among("cijama", 0, 33, 0),
+    Among("dijama", 0, 34, 0),
+    Among("fijama", 0, 40, 0),
+    Among("gijama", 0, 39, 0),
+    Among("lijama", 0, 35, 0),
+    Among("mijama", 0, 37, 0),
+    Among("nijama", 0, 36, 0),
+    Among("ganijama", -1, 9, 0),
+    Among("manijama", -2, 6, 0),
+    Among("panijama", -3, 7, 0),
+    Among("ranijama", -4, 8, 0),
+    Among("tanijama", -5, 5, 0),
+    Among("pijama", 0, 41, 0),
+    Among("rijama", 0, 42, 0),
+    Among("sijama", 0, 43, 0),
+    Among("tijama", 0, 44, 0),
+    Among("zijama", 0, 45, 0),
+    Among("žijama", 0, 38, 0),
+    Among("alama", 0, 104, 0),
+    Among("ijalama", -1, 47, 0),
+    Among("nalama", -2, 46, 0),
+    Among("elama", 0, 119, 0),
+    Among("ilama", 0, 116, 0),
+    Among("ramama", 0, 52, 0),
+    Among("lemama", 0, 51, 0),
+    Among("inama", 0, 11, 0),
+    Among("cinama", -1, 137, 0),
+    Among("činama", -2, 89, 0),
+    Among("rama", 0, 52, 0),
+    Among("arama", -1, 53, 0),
+    Among("drama", -2, 54, 0),
+    Among("erama", -3, 55, 0),
+    Among("orama", -4, 56, 0),
+    Among("basama", 0, 135, 0),
+    Among("gasama", 0, 131, 0),
+    Among("jasama", 0, 129, 0),
+    Among("kasama", 0, 133, 0),
+    Among("nasama", 0, 132, 0),
+    Among("tasama", 0, 130, 0),
+    Among("vasama", 0, 134, 0),
+    Among("esama", 0, 152, 0),
+    Among("isama", 0, 154, 0),
+    Among("etama", 0, 70, 0),
+    Among("estama", 0, 71, 0),
+    Among("istama", 0, 72, 0),
+    Among("kstama", 0, 73, 0),
+    Among("ostama", 0, 74, 0),
+    Among("avama", 0, 77, 0),
+    Among("evama", 0, 78, 0),
+    Among("ivama", 0, 79, 0),
+    Among("bašama", 0, 63, 0),
+    Among("gašama", 0, 64, 0),
+    Among("jašama", 0, 61, 0),
+    Among("kašama", 0, 62, 0),
+    Among("našama", 0, 60, 0),
+    Among("tašama", 0, 59, 0),
+    Among("vašama", 0, 65, 0),
+    Among("ešama", 0, 66, 0),
+    Among("išama", 0, 67, 0),
+    Among("lema", 0, 51, 0),
+    Among("acima", 0, 124, 0),
+    Among("ecima", 0, 125, 0),
+    Among("ucima", 0, 126, 0),
+    Among("ajima", 0, 109, 0),
+    Among("cajima", -1, 26, 0),
+    Among("lajima", -2, 30, 0),
+    Among("rajima", -3, 31, 0),
+    Among("ćajima", -4, 28, 0),
+    Among("čajima", -5, 27, 0),
+    Among("đajima", -6, 29, 0),
+    Among("bijima", 0, 32, 0),
+    Among("cijima", 0, 33, 0),
+    Among("dijima", 0, 34, 0),
+    Among("fijima", 0, 40, 0),
+    Among("gijima", 0, 39, 0),
+    Among("anjijima", 0, 84, 0),
+    Among("enjijima", 0, 85, 0),
+    Among("snjijima", 0, 122, 0),
+    Among("šnjijima", 0, 86, 0),
+    Among("kijima", 0, 95, 0),
+    Among("skijima", -1, 1, 0),
+    Among("škijima", -2, 2, 0),
+    Among("lijima", 0, 35, 0),
+    Among("elijima", -1, 83, 0),
+    Among("mijima", 0, 37, 0),
+    Among("nijima", 0, 13, 0),
+    Among("ganijima", -1, 9, 0),
+    Among("manijima", -2, 6, 0),
+    Among("panijima", -3, 7, 0),
+    Among("ranijima", -4, 8, 0),
+    Among("tanijima", -5, 5, 0),
+    Among("pijima", 0, 41, 0),
+    Among("rijima", 0, 42, 0),
+    Among("sijima", 0, 43, 0),
+    Among("osijima", -1, 123, 0),
+    Among("tijima", 0, 44, 0),
+    Among("atijima", -1, 120, 0),
+    Among("evitijima", -2, 92, 0),
+    Among("ovitijima", -3, 93, 0),
+    Among("astijima", -4, 94, 0),
+    Among("avijima", 0, 77, 0),
+    Among("evijima", 0, 78, 0),
+    Among("ivijima", 0, 79, 0),
+    Among("ovijima", 0, 80, 0),
+    Among("zijima", 0, 45, 0),
+    Among("ošijima", 0, 91, 0),
+    Among("žijima", 0, 38, 0),
+    Among("anjima", 0, 84, 0),
+    Among("enjima", 0, 85, 0),
+    Among("snjima", 0, 122, 0),
+    Among("šnjima", 0, 86, 0),
+    Among("kima", 0, 95, 0),
+    Among("skima", -1, 1, 0),
+    Among("škima", -2, 2, 0),
+    Among("alima", 0, 104, 0),
+    Among("ijalima", -1, 47, 0),
+    Among("nalima", -2, 46, 0),
+    Among("elima", 0, 83, 0),
+    Among("ilima", 0, 116, 0),
+    Among("ozilima", -1, 48, 0),
+    Among("olima", 0, 50, 0),
+    Among("lemima", 0, 51, 0),
+    Among("nima", 0, 13, 0),
+    Among("anima", -1, 10, 0),
+    Among("inima", -2, 11, 0),
+    Among("cinima", -1, 137, 0),
+    Among("činima", -2, 89, 0),
+    Among("onima", -5, 12, 0),
+    Among("arima", 0, 53, 0),
+    Among("drima", 0, 54, 0),
+    Among("erima", 0, 55, 0),
+    Among("orima", 0, 56, 0),
+    Among("basima", 0, 135, 0),
+    Among("gasima", 0, 131, 0),
+    Among("jasima", 0, 129, 0),
+    Among("kasima", 0, 133, 0),
+    Among("nasima", 0, 132, 0),
+    Among("tasima", 0, 130, 0),
+    Among("vasima", 0, 134, 0),
+    Among("esima", 0, 57, 0),
+    Among("isima", 0, 58, 0),
+    Among("osima", 0, 123, 0),
+    Among("atima", 0, 120, 0),
+    Among("ikatima", -1, 68, 0),
+    Among("latima", -2, 69, 0),
+    Among("etima", 0, 70, 0),
+    Among("evitima", 0, 92, 0),
+    Among("ovitima", 0, 93, 0),
+    Among("astima", 0, 94, 0),
+    Among("estima", 0, 71, 0),
+    Among("istima", 0, 72, 0),
+    Among("kstima", 0, 73, 0),
+    Among("ostima", 0, 74, 0),
+    Among("ištima", 0, 75, 0),
+    Among("avima", 0, 77, 0),
+    Among("evima", 0, 78, 0),
+    Among("ajevima", -1, 109, 0),
+    Among("cajevima", -1, 26, 0),
+    Among("lajevima", -2, 30, 0),
+    Among("rajevima", -3, 31, 0),
+    Among("ćajevima", -4, 28, 0),
+    Among("čajevima", -5, 27, 0),
+    Among("đajevima", -6, 29, 0),
+    Among("ivima", 0, 79, 0),
+    Among("ovima", 0, 80, 0),
+    Among("govima", -1, 20, 0),
+    Among("ugovima", -1, 17, 0),
+    Among("lovima", -3, 82, 0),
+    Among("olovima", -1, 49, 0),
+    Among("movima", -5, 81, 0),
+    Among("onovima", -6, 12, 0),
+    Among("stvima", 0, 3, 0),
+    Among("štvima", 0, 4, 0),
+    Among("aćima", 0, 14, 0),
+    Among("ećima", 0, 15, 0),
+    Among("ućima", 0, 16, 0),
+    Among("bašima", 0, 63, 0),
+    Among("gašima", 0, 64, 0),
+    Among("jašima", 0, 61, 0),
+    Among("kašima", 0, 62, 0),
+    Among("našima", 0, 60, 0),
+    Among("tašima", 0, 59, 0),
+    Among("vašima", 0, 65, 0),
+    Among("ešima", 0, 66, 0),
+    Among("išima", 0, 67, 0),
+    Among("ošima", 0, 91, 0),
+    Among("na", 0, 13, 0),
+    Among("ana", -1, 10, 0),
+    Among("acana", -1, 128, 0),
+    Among("urana", -2, 105, 0),
+    Among("tana", -3, 113, 0),
+    Among("avana", -4, 97, 0),
+    Among("evana", -5, 96, 0),
+    Among("ivana", -6, 98, 0),
+    Among("uvana", -7, 99, 0),
+    Among("ačana", -8, 102, 0),
+    Among("acena", -10, 124, 0),
+    Among("\u{6c}ucena", -11, 121, 0),
+    Among("ačena", -12, 101, 0),
+    Among("lučena", -13, 117, 0),
+    Among("ina", -14, 11, 0),
+    Among("cina", -1, 137, 0),
+    Among("anina", -2, 10, 0),
+    Among("čina", -3, 89, 0),
+    Among("ona", -18, 12, 0),
+    Among("ara", 0, 53, 0),
+    Among("dra", 0, 54, 0),
+    Among("era", 0, 55, 0),
+    Among("ora", 0, 56, 0),
+    Among("basa", 0, 135, 0),
+    Among("gasa", 0, 131, 0),
+    Among("jasa", 0, 129, 0),
+    Among("kasa", 0, 133, 0),
+    Among("nasa", 0, 132, 0),
+    Among("tasa", 0, 130, 0),
+    Among("vasa", 0, 134, 0),
+    Among("esa", 0, 57, 0),
+    Among("isa", 0, 58, 0),
+    Among("osa", 0, 123, 0),
+    Among("ata", 0, 120, 0),
+    Among("ikata", -1, 68, 0),
+    Among("lata", -2, 69, 0),
+    Among("eta", 0, 70, 0),
+    Among("evita", 0, 92, 0),
+    Among("ovita", 0, 93, 0),
+    Among("asta", 0, 94, 0),
+    Among("esta", 0, 71, 0),
+    Among("ista", 0, 72, 0),
+    Among("ksta", 0, 73, 0),
+    Among("osta", 0, 74, 0),
+    Among("nuta", 0, 13, 0),
+    Among("išta", 0, 75, 0),
+    Among("ava", 0, 77, 0),
+    Among("eva", 0, 78, 0),
+    Among("ajeva", -1, 109, 0),
+    Among("cajeva", -1, 26, 0),
+    Among("lajeva", -2, 30, 0),
+    Among("rajeva", -3, 31, 0),
+    Among("ćajeva", -4, 28, 0),
+    Among("čajeva", -5, 27, 0),
+    Among("đajeva", -6, 29, 0),
+    Among("iva", 0, 79, 0),
+    Among("ova", 0, 80, 0),
+    Among("gova", -1, 20, 0),
+    Among("ugova", -1, 17, 0),
+    Among("lova", -3, 82, 0),
+    Among("olova", -1, 49, 0),
+    Among("mova", -5, 81, 0),
+    Among("onova", -6, 12, 0),
+    Among("stva", 0, 3, 0),
+    Among("štva", 0, 4, 0),
+    Among("aća", 0, 14, 0),
+    Among("eća", 0, 15, 0),
+    Among("uća", 0, 16, 0),
+    Among("baša", 0, 63, 0),
+    Among("gaša", 0, 64, 0),
+    Among("jaša", 0, 61, 0),
+    Among("kaša", 0, 62, 0),
+    Among("naša", 0, 60, 0),
+    Among("taša", 0, 59, 0),
+    Among("vaša", 0, 65, 0),
+    Among("eša", 0, 66, 0),
+    Among("iša", 0, 67, 0),
+    Among("oša", 0, 91, 0),
+    Among("ace", 0, 124, 0),
+    Among("ece", 0, 125, 0),
+    Among("uce", 0, 126, 0),
+    Among("luce", -1, 121, 0),
+    Among("astade", 0, 110, 0),
+    Among("istade", 0, 111, 0),
+    Among("ostade", 0, 112, 0),
+    Among("ge", 0, 20, 0),
+    Among("loge", -1, 19, 0),
+    Among("uge", -2, 18, 0),
+    Among("aje", 0, 104, 0),
+    Among("caje", -1, 26, 0),
+    Among("laje", -2, 30, 0),
+    Among("raje", -3, 31, 0),
+    Among("astaje", -4, 106, 0),
+    Among("istaje", -5, 107, 0),
+    Among("ostaje", -6, 108, 0),
+    Among("ćaje", -7, 28, 0),
+    Among("čaje", -8, 27, 0),
+    Among("đaje", -9, 29, 0),
+    Among("ije", 0, 116, 0),
+    Among("bije", -1, 32, 0),
+    Among("cije", -2, 33, 0),
+    Among("dije", -3, 34, 0),
+    Among("fije", -4, 40, 0),
+    Among("gije", -5, 39, 0),
+    Among("anjije", -6, 84, 0),
+    Among("enjije", -7, 85, 0),
+    Among("snjije", -8, 122, 0),
+    Among("šnjije", -9, 86, 0),
+    Among("kije", -10, 95, 0),
+    Among("skije", -1, 1, 0),
+    Among("škije", -2, 2, 0),
+    Among("lije", -13, 35, 0),
+    Among("elije", -1, 83, 0),
+    Among("mije", -15, 37, 0),
+    Among("nije", -16, 13, 0),
+    Among("ganije", -1, 9, 0),
+    Among("manije", -2, 6, 0),
+    Among("panije", -3, 7, 0),
+    Among("ranije", -4, 8, 0),
+    Among("tanije", -5, 5, 0),
+    Among("pije", -22, 41, 0),
+    Among("rije", -23, 42, 0),
+    Among("sije", -24, 43, 0),
+    Among("osije", -1, 123, 0),
+    Among("tije", -26, 44, 0),
+    Among("atije", -1, 120, 0),
+    Among("evitije", -2, 92, 0),
+    Among("ovitije", -3, 93, 0),
+    Among("astije", -4, 94, 0),
+    Among("avije", -31, 77, 0),
+    Among("evije", -32, 78, 0),
+    Among("ivije", -33, 79, 0),
+    Among("ovije", -34, 80, 0),
+    Among("zije", -35, 45, 0),
+    Among("ošije", -36, 91, 0),
+    Among("žije", -37, 38, 0),
+    Among("anje", 0, 84, 0),
+    Among("enje", 0, 85, 0),
+    Among("snje", 0, 122, 0),
+    Among("šnje", 0, 86, 0),
+    Among("uje", 0, 25, 0),
+    Among("lucuje", -1, 121, 0),
+    Among("iruje", -2, 100, 0),
+    Among("lučuje", -3, 117, 0),
+    Among("ke", 0, 95, 0),
+    Among("ske", -1, 1, 0),
+    Among("ške", -2, 2, 0),
+    Among("ale", 0, 104, 0),
+    Among("acale", -1, 128, 0),
+    Among("astajale", -2, 106, 0),
+    Among("istajale", -3, 107, 0),
+    Among("ostajale", -4, 108, 0),
+    Among("ijale", -5, 47, 0),
+    Among("injale", -6, 114, 0),
+    Among("nale", -7, 46, 0),
+    Among("irale", -8, 100, 0),
+    Among("urale", -9, 105, 0),
+    Among("tale", -10, 113, 0),
+    Among("astale", -1, 110, 0),
+    Among("istale", -2, 111, 0),
+    Among("ostale", -3, 112, 0),
+    Among("avale", -14, 97, 0),
+    Among("evale", -15, 96, 0),
+    Among("ivale", -16, 98, 0),
+    Among("ovale", -17, 76, 0),
+    Among("uvale", -18, 99, 0),
+    Among("ačale", -19, 102, 0),
+    Among("ele", 0, 83, 0),
+    Among("ile", 0, 116, 0),
+    Among("acile", -1, 124, 0),
+    Among("lucile", -2, 121, 0),
+    Among("nile", -3, 103, 0),
+    Among("rosile", -4, 127, 0),
+    Among("jetile", -5, 118, 0),
+    Among("ozile", -6, 48, 0),
+    Among("ačile", -7, 101, 0),
+    Among("lučile", -8, 117, 0),
+    Among("rošile", -9, 90, 0),
+    Among("ole", 0, 50, 0),
+    Among("asle", 0, 115, 0),
+    Among("nule", 0, 13, 0),
+    Among("rame", 0, 52, 0),
+    Among("leme", 0, 51, 0),
+    Among("acome", 0, 124, 0),
+    Among("ecome", 0, 125, 0),
+    Among("ucome", 0, 126, 0),
+    Among("anjome", 0, 84, 0),
+    Among("enjome", 0, 85, 0),
+    Among("snjome", 0, 122, 0),
+    Among("šnjome", 0, 86, 0),
+    Among("kome", 0, 95, 0),
+    Among("skome", -1, 1, 0),
+    Among("škome", -2, 2, 0),
+    Among("elome", 0, 83, 0),
+    Among("nome", 0, 13, 0),
+    Among("cinome", -1, 137, 0),
+    Among("činome", -2, 89, 0),
+    Among("osome", 0, 123, 0),
+    Among("atome", 0, 120, 0),
+    Among("evitome", 0, 92, 0),
+    Among("ovitome", 0, 93, 0),
+    Among("astome", 0, 94, 0),
+    Among("avome", 0, 77, 0),
+    Among("evome", 0, 78, 0),
+    Among("ivome", 0, 79, 0),
+    Among("ovome", 0, 80, 0),
+    Among("aćome", 0, 14, 0),
+    Among("ećome", 0, 15, 0),
+    Among("ućome", 0, 16, 0),
+    Among("ošome", 0, 91, 0),
+    Among("ne", 0, 13, 0),
+    Among("ane", -1, 10, 0),
+    Among("acane", -1, 128, 0),
+    Among("urane", -2, 105, 0),
+    Among("tane", -3, 113, 0),
+    Among("astane", -1, 110, 0),
+    Among("istane", -2, 111, 0),
+    Among("ostane", -3, 112, 0),
+    Among("avane", -7, 97, 0),
+    Among("evane", -8, 96, 0),
+    Among("ivane", -9, 98, 0),
+    Among("uvane", -10, 99, 0),
+    Among("ačane", -11, 102, 0),
+    Among("acene", -13, 124, 0),
+    Among("\u{6c}ucene", -14, 121, 0),
+    Among("ačene", -15, 101, 0),
+    Among("lučene", -16, 117, 0),
+    Among("ine", -17, 11, 0),
+    Among("cine", -1, 137, 0),
+    Among("anine", -2, 10, 0),
+    Among("čine", -3, 89, 0),
+    Among("one", -21, 12, 0),
+    Among("are", 0, 53, 0),
+    Among("dre", 0, 54, 0),
+    Among("ere", 0, 55, 0),
+    Among("ore", 0, 56, 0),
+    Among("ase", 0, 161, 0),
+    Among("base", -1, 135, 0),
+    Among("acase", -2, 128, 0),
+    Among("gase", -3, 131, 0),
+    Among("jase", -4, 129, 0),
+    Among("astajase", -1, 138, 0),
+    Among("istajase", -2, 139, 0),
+    Among("ostajase", -3, 140, 0),
+    Among("injase", -4, 150, 0),
+    Among("kase", -9, 133, 0),
+    Among("nase", -10, 132, 0),
+    Among("irase", -11, 155, 0),
+    Among("urase", -12, 156, 0),
+    Among("tase", -13, 130, 0),
+    Among("vase", -14, 134, 0),
+    Among("avase", -1, 144, 0),
+    Among("evase", -2, 145, 0),
+    Among("ivase", -3, 146, 0),
+    Among("ovase", -4, 148, 0),
+    Among("uvase", -5, 147, 0),
+    Among("ese", 0, 57, 0),
+    Among("ise", 0, 58, 0),
+    Among("acise", -1, 124, 0),
+    Among("lucise", -2, 121, 0),
+    Among("rosise", -3, 127, 0),
+    Among("jetise", -4, 149, 0),
+    Among("ose", 0, 123, 0),
+    Among("astadose", -1, 141, 0),
+    Among("istadose", -2, 142, 0),
+    Among("ostadose", -3, 143, 0),
+    Among("ate", 0, 104, 0),
+    Among("acate", -1, 128, 0),
+    Among("ikate", -2, 68, 0),
+    Among("late", -3, 69, 0),
+    Among("irate", -4, 100, 0),
+    Among("urate", -5, 105, 0),
+    Among("tate", -6, 113, 0),
+    Among("avate", -7, 97, 0),
+    Among("evate", -8, 96, 0),
+    Among("ivate", -9, 98, 0),
+    Among("uvate", -10, 99, 0),
+    Among("ačate", -11, 102, 0),
+    Among("ete", 0, 70, 0),
+    Among("astadete", -1, 110, 0),
+    Among("istadete", -2, 111, 0),
+    Among("ostadete", -3, 112, 0),
+    Among("astajete", -4, 106, 0),
+    Among("istajete", -5, 107, 0),
+    Among("ostajete", -6, 108, 0),
+    Among("ijete", -7, 116, 0),
+    Among("injete", -8, 114, 0),
+    Among("ujete", -9, 25, 0),
+    Among("lucujete", -1, 121, 0),
+    Among("irujete", -2, 100, 0),
+    Among("lučujete", -3, 117, 0),
+    Among("nete", -13, 13, 0),
+    Among("astanete", -1, 110, 0),
+    Among("istanete", -2, 111, 0),
+    Among("ostanete", -3, 112, 0),
+    Among("astete", -17, 115, 0),
+    Among("ite", 0, 116, 0),
+    Among("acite", -1, 124, 0),
+    Among("lucite", -2, 121, 0),
+    Among("nite", -3, 13, 0),
+    Among("astanite", -1, 110, 0),
+    Among("istanite", -2, 111, 0),
+    Among("ostanite", -3, 112, 0),
+    Among("rosite", -7, 127, 0),
+    Among("jetite", -8, 118, 0),
+    Among("astite", -9, 115, 0),
+    Among("evite", -10, 92, 0),
+    Among("ovite", -11, 93, 0),
+    Among("ačite", -12, 101, 0),
+    Among("lučite", -13, 117, 0),
+    Among("rošite", -14, 90, 0),
+    Among("ajte", 0, 104, 0),
+    Among("urajte", -1, 105, 0),
+    Among("tajte", -2, 113, 0),
+    Among("astajte", -1, 106, 0),
+    Among("istajte", -2, 107, 0),
+    Among("ostajte", -3, 108, 0),
+    Among("avajte", -6, 97, 0),
+    Among("evajte", -7, 96, 0),
+    Among("ivajte", -8, 98, 0),
+    Among("uvajte", -9, 99, 0),
+    Among("ijte", 0, 116, 0),
+    Among("lucujte", 0, 121, 0),
+    Among("irujte", 0, 100, 0),
+    Among("lučujte", 0, 117, 0),
+    Among("aste", 0, 94, 0),
+    Among("acaste", -1, 128, 0),
+    Among("astajaste", -2, 106, 0),
+    Among("istajaste", -3, 107, 0),
+    Among("ostajaste", -4, 108, 0),
+    Among("injaste", -5, 114, 0),
+    Among("iraste", -6, 100, 0),
+    Among("uraste", -7, 105, 0),
+    Among("taste", -8, 113, 0),
+    Among("avaste", -9, 97, 0),
+    Among("evaste", -10, 96, 0),
+    Among("ivaste", -11, 98, 0),
+    Among("ovaste", -12, 76, 0),
+    Among("uvaste", -13, 99, 0),
+    Among("ačaste", -14, 102, 0),
+    Among("este", 0, 71, 0),
+    Among("iste", 0, 72, 0),
+    Among("aciste", -1, 124, 0),
+    Among("luciste", -2, 121, 0),
+    Among("niste", -3, 103, 0),
+    Among("rosiste", -4, 127, 0),
+    Among("jetiste", -5, 118, 0),
+    Among("ačiste", -6, 101, 0),
+    Among("lučiste", -7, 117, 0),
+    Among("rošiste", -8, 90, 0),
+    Among("kste", 0, 73, 0),
+    Among("oste", 0, 74, 0),
+    Among("astadoste", -1, 110, 0),
+    Among("istadoste", -2, 111, 0),
+    Among("ostadoste", -3, 112, 0),
+    Among("nuste", 0, 13, 0),
+    Among("ište", 0, 75, 0),
+    Among("ave", 0, 77, 0),
+    Among("eve", 0, 78, 0),
+    Among("ajeve", -1, 109, 0),
+    Among("cajeve", -1, 26, 0),
+    Among("lajeve", -2, 30, 0),
+    Among("rajeve", -3, 31, 0),
+    Among("ćajeve", -4, 28, 0),
+    Among("čajeve", -5, 27, 0),
+    Among("đajeve", -6, 29, 0),
+    Among("ive", 0, 79, 0),
+    Among("ove", 0, 80, 0),
+    Among("gove", -1, 20, 0),
+    Among("ugove", -1, 17, 0),
+    Among("love", -3, 82, 0),
+    Among("olove", -1, 49, 0),
+    Among("move", -5, 81, 0),
+    Among("onove", -6, 12, 0),
+    Among("aće", 0, 14, 0),
+    Among("eće", 0, 15, 0),
+    Among("uće", 0, 16, 0),
+    Among("ače", 0, 101, 0),
+    Among("luče", 0, 117, 0),
+    Among("aše", 0, 104, 0),
+    Among("baše", -1, 63, 0),
+    Among("gaše", -2, 64, 0),
+    Among("jaše", -3, 61, 0),
+    Among("astajaše", -1, 106, 0),
+    Among("istajaše", -2, 107, 0),
+    Among("ostajaše", -3, 108, 0),
+    Among("injaše", -4, 114, 0),
+    Among("kaše", -8, 62, 0),
+    Among("naše", -9, 60, 0),
+    Among("iraše", -10, 100, 0),
+    Among("uraše", -11, 105, 0),
+    Among("taše", -12, 59, 0),
+    Among("vaše", -13, 65, 0),
+    Among("avaše", -1, 97, 0),
+    Among("evaše", -2, 96, 0),
+    Among("ivaše", -3, 98, 0),
+    Among("ovaše", -4, 76, 0),
+    Among("uvaše", -5, 99, 0),
+    Among("ačaše", -19, 102, 0),
+    Among("eše", 0, 66, 0),
+    Among("iše", 0, 67, 0),
+    Among("jetiše", -1, 118, 0),
+    Among("ačiše", -2, 101, 0),
+    Among("lučiše", -3, 117, 0),
+    Among("rošiše", -4, 90, 0),
+    Among("oše", 0, 91, 0),
+    Among("astadoše", -1, 110, 0),
+    Among("istadoše", -2, 111, 0),
+    Among("ostadoše", -3, 112, 0),
+    Among("aceg", 0, 124, 0),
+    Among("eceg", 0, 125, 0),
+    Among("uceg", 0, 126, 0),
+    Among("anjijeg", 0, 84, 0),
+    Among("enjijeg", 0, 85, 0),
+    Among("snjijeg", 0, 122, 0),
+    Among("šnjijeg", 0, 86, 0),
+    Among("kijeg", 0, 95, 0),
+    Among("skijeg", -1, 1, 0),
+    Among("škijeg", -2, 2, 0),
+    Among("elijeg", 0, 83, 0),
+    Among("nijeg", 0, 13, 0),
+    Among("osijeg", 0, 123, 0),
+    Among("atijeg", 0, 120, 0),
+    Among("evitijeg", 0, 92, 0),
+    Among("ovitijeg", 0, 93, 0),
+    Among("astijeg", 0, 94, 0),
+    Among("avijeg", 0, 77, 0),
+    Among("evijeg", 0, 78, 0),
+    Among("ivijeg", 0, 79, 0),
+    Among("ovijeg", 0, 80, 0),
+    Among("ošijeg", 0, 91, 0),
+    Among("anjeg", 0, 84, 0),
+    Among("enjeg", 0, 85, 0),
+    Among("snjeg", 0, 122, 0),
+    Among("šnjeg", 0, 86, 0),
+    Among("keg", 0, 95, 0),
+    Among("eleg", 0, 83, 0),
+    Among("neg", 0, 13, 0),
+    Among("aneg", -1, 10, 0),
+    Among("eneg", -2, 87, 0),
+    Among("sneg", -3, 159, 0),
+    Among("šneg", -4, 88, 0),
+    Among("oseg", 0, 123, 0),
+    Among("ateg", 0, 120, 0),
+    Among("aveg", 0, 77, 0),
+    Among("eveg", 0, 78, 0),
+    Among("iveg", 0, 79, 0),
+    Among("oveg", 0, 80, 0),
+    Among("aćeg", 0, 14, 0),
+    Among("ećeg", 0, 15, 0),
+    Among("ućeg", 0, 16, 0),
+    Among("ošeg", 0, 91, 0),
+    Among("acog", 0, 124, 0),
+    Among("ecog", 0, 125, 0),
+    Among("ucog", 0, 126, 0),
+    Among("anjog", 0, 84, 0),
+    Among("enjog", 0, 85, 0),
+    Among("snjog", 0, 122, 0),
+    Among("šnjog", 0, 86, 0),
+    Among("kog", 0, 95, 0),
+    Among("skog", -1, 1, 0),
+    Among("škog", -2, 2, 0),
+    Among("elog", 0, 83, 0),
+    Among("nog", 0, 13, 0),
+    Among("cinog", -1, 137, 0),
+    Among("činog", -2, 89, 0),
+    Among("osog", 0, 123, 0),
+    Among("atog", 0, 120, 0),
+    Among("evitog", 0, 92, 0),
+    Among("ovitog", 0, 93, 0),
+    Among("astog", 0, 94, 0),
+    Among("avog", 0, 77, 0),
+    Among("evog", 0, 78, 0),
+    Among("ivog", 0, 79, 0),
+    Among("ovog", 0, 80, 0),
+    Among("aćog", 0, 14, 0),
+    Among("ećog", 0, 15, 0),
+    Among("ućog", 0, 16, 0),
+    Among("ošog", 0, 91, 0),
+    Among("ah", 0, 104, 0),
+    Among("acah", -1, 128, 0),
+    Among("astajah", -2, 106, 0),
+    Among("istajah", -3, 107, 0),
+    Among("ostajah", -4, 108, 0),
+    Among("injah", -5, 114, 0),
+    Among("irah", -6, 100, 0),
+    Among("urah", -7, 105, 0),
+    Among("tah", -8, 113, 0),
+    Among("avah", -9, 97, 0),
+    Among("evah", -10, 96, 0),
+    Among("ivah", -11, 98, 0),
+    Among("ovah", -12, 76, 0),
+    Among("uvah", -13, 99, 0),
+    Among("ačah", -14, 102, 0),
+    Among("ih", 0, 116, 0),
+    Among("acih", -1, 124, 0),
+    Among("ecih", -2, 125, 0),
+    Among("ucih", -3, 126, 0),
+    Among("lucih", -1, 121, 0),
+    Among("anjijih", -5, 84, 0),
+    Among("enjijih", -6, 85, 0),
+    Among("snjijih", -7, 122, 0),
+    Among("šnjijih", -8, 86, 0),
+    Among("kijih", -9, 95, 0),
+    Among("skijih", -1, 1, 0),
+    Among("škijih", -2, 2, 0),
+    Among("elijih", -12, 83, 0),
+    Among("nijih", -13, 13, 0),
+    Among("osijih", -14, 123, 0),
+    Among("atijih", -15, 120, 0),
+    Among("evitijih", -16, 92, 0),
+    Among("ovitijih", -17, 93, 0),
+    Among("astijih", -18, 94, 0),
+    Among("avijih", -19, 77, 0),
+    Among("evijih", -20, 78, 0),
+    Among("ivijih", -21, 79, 0),
+    Among("ovijih", -22, 80, 0),
+    Among("ošijih", -23, 91, 0),
+    Among("anjih", -24, 84, 0),
+    Among("enjih", -25, 85, 0),
+    Among("snjih", -26, 122, 0),
+    Among("šnjih", -27, 86, 0),
+    Among("kih", -28, 95, 0),
+    Among("skih", -1, 1, 0),
+    Among("ških", -2, 2, 0),
+    Among("elih", -31, 83, 0),
+    Among("nih", -32, 13, 0),
+    Among("cinih", -1, 137, 0),
+    Among("činih", -2, 89, 0),
+    Among("osih", -35, 123, 0),
+    Among("rosih", -1, 127, 0),
+    Among("atih", -37, 120, 0),
+    Among("jetih", -38, 118, 0),
+    Among("evitih", -39, 92, 0),
+    Among("ovitih", -40, 93, 0),
+    Among("astih", -41, 94, 0),
+    Among("avih", -42, 77, 0),
+    Among("evih", -43, 78, 0),
+    Among("ivih", -44, 79, 0),
+    Among("ovih", -45, 80, 0),
+    Among("aćih", -46, 14, 0),
+    Among("ećih", -47, 15, 0),
+    Among("ućih", -48, 16, 0),
+    Among("ačih", -49, 101, 0),
+    Among("lučih", -50, 117, 0),
+    Among("oših", -51, 91, 0),
+    Among("roših", -1, 90, 0),
+    Among("astadoh", 0, 110, 0),
+    Among("istadoh", 0, 111, 0),
+    Among("ostadoh", 0, 112, 0),
+    Among("acuh", 0, 124, 0),
+    Among("ecuh", 0, 125, 0),
+    Among("ucuh", 0, 126, 0),
+    Among("aćuh", 0, 14, 0),
+    Among("ećuh", 0, 15, 0),
+    Among("ućuh", 0, 16, 0),
+    Among("aci", 0, 124, 0),
+    Among("aceci", 0, 124, 0),
+    Among("ieci", 0, 162, 0),
+    Among("ajuci", 0, 161, 0),
+    Among("irajuci", -1, 155, 0),
+    Among("urajuci", -2, 156, 0),
+    Among("astajuci", -3, 138, 0),
+    Among("istajuci", -4, 139, 0),
+    Among("ostajuci", -5, 140, 0),
+    Among("avajuci", -6, 144, 0),
+    Among("evajuci", -7, 145, 0),
+    Among("ivajuci", -8, 146, 0),
+    Among("uvajuci", -9, 147, 0),
+    Among("ujuci", 0, 157, 0),
+    Among("lucujuci", -1, 121, 0),
+    Among("irujuci", -2, 155, 0),
+    Among("luci", 0, 121, 0),
+    Among("nuci", 0, 164, 0),
+    Among("etuci", 0, 153, 0),
+    Among("astuci", 0, 136, 0),
+    Among("gi", 0, 20, 0),
+    Among("ugi", -1, 18, 0),
+    Among("aji", 0, 109, 0),
+    Among("caji", -1, 26, 0),
+    Among("laji", -2, 30, 0),
+    Among("raji", -3, 31, 0),
+    Among("ćaji", -4, 28, 0),
+    Among("čaji", -5, 27, 0),
+    Among("đaji", -6, 29, 0),
+    Among("biji", 0, 32, 0),
+    Among("ciji", 0, 33, 0),
+    Among("diji", 0, 34, 0),
+    Among("fiji", 0, 40, 0),
+    Among("giji", 0, 39, 0),
+    Among("anjiji", 0, 84, 0),
+    Among("enjiji", 0, 85, 0),
+    Among("snjiji", 0, 122, 0),
+    Among("šnjiji", 0, 86, 0),
+    Among("kiji", 0, 95, 0),
+    Among("skiji", -1, 1, 0),
+    Among("škiji", -2, 2, 0),
+    Among("liji", 0, 35, 0),
+    Among("eliji", -1, 83, 0),
+    Among("miji", 0, 37, 0),
+    Among("niji", 0, 13, 0),
+    Among("ganiji", -1, 9, 0),
+    Among("maniji", -2, 6, 0),
+    Among("paniji", -3, 7, 0),
+    Among("raniji", -4, 8, 0),
+    Among("taniji", -5, 5, 0),
+    Among("piji", 0, 41, 0),
+    Among("riji", 0, 42, 0),
+    Among("siji", 0, 43, 0),
+    Among("osiji", -1, 123, 0),
+    Among("tiji", 0, 44, 0),
+    Among("atiji", -1, 120, 0),
+    Among("evitiji", -2, 92, 0),
+    Among("ovitiji", -3, 93, 0),
+    Among("astiji", -4, 94, 0),
+    Among("aviji", 0, 77, 0),
+    Among("eviji", 0, 78, 0),
+    Among("iviji", 0, 79, 0),
+    Among("oviji", 0, 80, 0),
+    Among("ziji", 0, 45, 0),
+    Among("ošiji", 0, 91, 0),
+    Among("žiji", 0, 38, 0),
+    Among("anji", 0, 84, 0),
+    Among("enji", 0, 85, 0),
+    Among("snji", 0, 122, 0),
+    Among("šnji", 0, 86, 0),
+    Among("ki", 0, 95, 0),
+    Among("ski", -1, 1, 0),
+    Among("ški", -2, 2, 0),
+    Among("ali", 0, 104, 0),
+    Among("acali", -1, 128, 0),
+    Among("astajali", -2, 106, 0),
+    Among("istajali", -3, 107, 0),
+    Among("ostajali", -4, 108, 0),
+    Among("ijali", -5, 47, 0),
+    Among("injali", -6, 114, 0),
+    Among("nali", -7, 46, 0),
+    Among("irali", -8, 100, 0),
+    Among("urali", -9, 105, 0),
+    Among("tali", -10, 113, 0),
+    Among("astali", -1, 110, 0),
+    Among("istali", -2, 111, 0),
+    Among("ostali", -3, 112, 0),
+    Among("avali", -14, 97, 0),
+    Among("evali", -15, 96, 0),
+    Among("ivali", -16, 98, 0),
+    Among("ovali", -17, 76, 0),
+    Among("uvali", -18, 99, 0),
+    Among("ačali", -19, 102, 0),
+    Among("eli", 0, 83, 0),
+    Among("ili", 0, 116, 0),
+    Among("acili", -1, 124, 0),
+    Among("lucili", -2, 121, 0),
+    Among("nili", -3, 103, 0),
+    Among("rosili", -4, 127, 0),
+    Among("jetili", -5, 118, 0),
+    Among("ozili", -6, 48, 0),
+    Among("ačili", -7, 101, 0),
+    Among("lučili", -8, 117, 0),
+    Among("rošili", -9, 90, 0),
+    Among("oli", 0, 50, 0),
+    Among("asli", 0, 115, 0),
+    Among("nuli", 0, 13, 0),
+    Among("rami", 0, 52, 0),
+    Among("lemi", 0, 51, 0),
+    Among("ni", 0, 13, 0),
+    Among("ani", -1, 10, 0),
+    Among("acani", -1, 128, 0),
+    Among("urani", -2, 105, 0),
+    Among("tani", -3, 113, 0),
+    Among("avani", -4, 97, 0),
+    Among("evani", -5, 96, 0),
+    Among("ivani", -6, 98, 0),
+    Among("uvani", -7, 99, 0),
+    Among("ačani", -8, 102, 0),
+    Among("aceni", -10, 124, 0),
+    Among("\u{6c}uceni", -11, 121, 0),
+    Among("ačeni", -12, 101, 0),
+    Among("lučeni", -13, 117, 0),
+    Among("ini", -14, 11, 0),
+    Among("cini", -1, 137, 0),
+    Among("čini", -2, 89, 0),
+    Among("oni", -17, 12, 0),
+    Among("ari", 0, 53, 0),
+    Among("dri", 0, 54, 0),
+    Among("eri", 0, 55, 0),
+    Among("ori", 0, 56, 0),
+    Among("basi", 0, 135, 0),
+    Among("gasi", 0, 131, 0),
+    Among("jasi", 0, 129, 0),
+    Among("kasi", 0, 133, 0),
+    Among("nasi", 0, 132, 0),
+    Among("tasi", 0, 130, 0),
+    Among("vasi", 0, 134, 0),
+    Among("esi", 0, 152, 0),
+    Among("isi", 0, 154, 0),
+    Among("osi", 0, 123, 0),
+    Among("avsi", 0, 161, 0),
+    Among("acavsi", -1, 128, 0),
+    Among("iravsi", -2, 155, 0),
+    Among("tavsi", -3, 160, 0),
+    Among("etavsi", -1, 153, 0),
+    Among("astavsi", -2, 141, 0),
+    Among("istavsi", -3, 142, 0),
+    Among("ostavsi", -4, 143, 0),
+    Among("ivsi", 0, 162, 0),
+    Among("nivsi", -1, 158, 0),
+    Among("rosivsi", -2, 127, 0),
+    Among("nuvsi", 0, 164, 0),
+    Among("ati", 0, 104, 0),
+    Among("acati", -1, 128, 0),
+    Among("astajati", -2, 106, 0),
+    Among("istajati", -3, 107, 0),
+    Among("ostajati", -4, 108, 0),
+    Among("injati", -5, 114, 0),
+    Among("ikati", -6, 68, 0),
+    Among("lati", -7, 69, 0),
+    Among("irati", -8, 100, 0),
+    Among("urati", -9, 105, 0),
+    Among("tati", -10, 113, 0),
+    Among("astati", -1, 110, 0),
+    Among("istati", -2, 111, 0),
+    Among("ostati", -3, 112, 0),
+    Among("avati", -14, 97, 0),
+    Among("evati", -15, 96, 0),
+    Among("ivati", -16, 98, 0),
+    Among("ovati", -17, 76, 0),
+    Among("uvati", -18, 99, 0),
+    Among("ačati", -19, 102, 0),
+    Among("eti", 0, 70, 0),
+    Among("iti", 0, 116, 0),
+    Among("aciti", -1, 124, 0),
+    Among("luciti", -2, 121, 0),
+    Among("niti", -3, 103, 0),
+    Among("rositi", -4, 127, 0),
+    Among("jetiti", -5, 118, 0),
+    Among("eviti", -6, 92, 0),
+    Among("oviti", -7, 93, 0),
+    Among("ačiti", -8, 101, 0),
+    Among("lučiti", -9, 117, 0),
+    Among("rošiti", -10, 90, 0),
+    Among("asti", 0, 94, 0),
+    Among("esti", 0, 71, 0),
+    Among("isti", 0, 72, 0),
+    Among("ksti", 0, 73, 0),
+    Among("osti", 0, 74, 0),
+    Among("nuti", 0, 13, 0),
+    Among("avi", 0, 77, 0),
+    Among("evi", 0, 78, 0),
+    Among("ajevi", -1, 109, 0),
+    Among("cajevi", -1, 26, 0),
+    Among("lajevi", -2, 30, 0),
+    Among("rajevi", -3, 31, 0),
+    Among("ćajevi", -4, 28, 0),
+    Among("čajevi", -5, 27, 0),
+    Among("đajevi", -6, 29, 0),
+    Among("ivi", 0, 79, 0),
+    Among("ovi", 0, 80, 0),
+    Among("govi", -1, 20, 0),
+    Among("ugovi", -1, 17, 0),
+    Among("lovi", -3, 82, 0),
+    Among("olovi", -1, 49, 0),
+    Among("movi", -5, 81, 0),
+    Among("onovi", -6, 12, 0),
+    Among("ieći", 0, 116, 0),
+    Among("ačeći", 0, 101, 0),
+    Among("ajući", 0, 104, 0),
+    Among("irajući", -1, 100, 0),
+    Among("urajući", -2, 105, 0),
+    Among("astajući", -3, 106, 0),
+    Among("istajući", -4, 107, 0),
+    Among("ostajući", -5, 108, 0),
+    Among("avajući", -6, 97, 0),
+    Among("evajući", -7, 96, 0),
+    Among("ivajući", -8, 98, 0),
+    Among("uvajući", -9, 99, 0),
+    Among("ujući", 0, 25, 0),
+    Among("irujući", -1, 100, 0),
+    Among("lučujući", -2, 117, 0),
+    Among("nući", 0, 13, 0),
+    Among("etući", 0, 70, 0),
+    Among("astući", 0, 115, 0),
+    Among("ači", 0, 101, 0),
+    Among("luči", 0, 117, 0),
+    Among("baši", 0, 63, 0),
+    Among("gaši", 0, 64, 0),
+    Among("jaši", 0, 61, 0),
+    Among("kaši", 0, 62, 0),
+    Among("naši", 0, 60, 0),
+    Among("taši", 0, 59, 0),
+    Among("vaši", 0, 65, 0),
+    Among("eši", 0, 66, 0),
+    Among("iši", 0, 67, 0),
+    Among("oši", 0, 91, 0),
+    Among("avši", 0, 104, 0),
+    Among("iravši", -1, 100, 0),
+    Among("tavši", -2, 113, 0),
+    Among("etavši", -1, 70, 0),
+    Among("astavši", -2, 110, 0),
+    Among("istavši", -3, 111, 0),
+    Among("ostavši", -4, 112, 0),
+    Among("ačavši", -7, 102, 0),
+    Among("ivši", 0, 116, 0),
+    Among("nivši", -1, 103, 0),
+    Among("rošivši", -2, 90, 0),
+    Among("nuvši", 0, 13, 0),
+    Among("aj", 0, 104, 0),
+    Among("uraj", -1, 105, 0),
+    Among("taj", -2, 113, 0),
+    Among("avaj", -3, 97, 0),
+    Among("evaj", -4, 96, 0),
+    Among("ivaj", -5, 98, 0),
+    Among("uvaj", -6, 99, 0),
+    Among("ij", 0, 116, 0),
+    Among("acoj", 0, 124, 0),
+    Among("ecoj", 0, 125, 0),
+    Among("ucoj", 0, 126, 0),
+    Among("anjijoj", 0, 84, 0),
+    Among("enjijoj", 0, 85, 0),
+    Among("snjijoj", 0, 122, 0),
+    Among("šnjijoj", 0, 86, 0),
+    Among("kijoj", 0, 95, 0),
+    Among("skijoj", -1, 1, 0),
+    Among("škijoj", -2, 2, 0),
+    Among("elijoj", 0, 83, 0),
+    Among("nijoj", 0, 13, 0),
+    Among("osijoj", 0, 123, 0),
+    Among("evitijoj", 0, 92, 0),
+    Among("ovitijoj", 0, 93, 0),
+    Among("astijoj", 0, 94, 0),
+    Among("avijoj", 0, 77, 0),
+    Among("evijoj", 0, 78, 0),
+    Among("ivijoj", 0, 79, 0),
+    Among("ovijoj", 0, 80, 0),
+    Among("ošijoj", 0, 91, 0),
+    Among("anjoj", 0, 84, 0),
+    Among("enjoj", 0, 85, 0),
+    Among("snjoj", 0, 122, 0),
+    Among("šnjoj", 0, 86, 0),
+    Among("koj", 0, 95, 0),
+    Among("skoj", -1, 1, 0),
+    Among("škoj", -2, 2, 0),
+    Among("aloj", 0, 104, 0),
+    Among("eloj", 0, 83, 0),
+    Among("noj", 0, 13, 0),
+    Among("cinoj", -1, 137, 0),
+    Among("činoj", -2, 89, 0),
+    Among("osoj", 0, 123, 0),
+    Among("atoj", 0, 120, 0),
+    Among("evitoj", 0, 92, 0),
+    Among("ovitoj", 0, 93, 0),
+    Among("astoj", 0, 94, 0),
+    Among("avoj", 0, 77, 0),
+    Among("evoj", 0, 78, 0),
+    Among("ivoj", 0, 79, 0),
+    Among("ovoj", 0, 80, 0),
+    Among("aćoj", 0, 14, 0),
+    Among("ećoj", 0, 15, 0),
+    Among("ućoj", 0, 16, 0),
+    Among("ošoj", 0, 91, 0),
+    Among("lucuj", 0, 121, 0),
+    Among("iruj", 0, 100, 0),
+    Among("lučuj", 0, 117, 0),
+    Among("al", 0, 104, 0),
+    Among("iral", -1, 100, 0),
+    Among("ural", -2, 105, 0),
+    Among("el", 0, 119, 0),
+    Among("il", 0, 116, 0),
+    Among("am", 0, 104, 0),
+    Among("acam", -1, 128, 0),
+    Among("iram", -2, 100, 0),
+    Among("uram", -3, 105, 0),
+    Among("tam", -4, 113, 0),
+    Among("avam", -5, 97, 0),
+    Among("evam", -6, 96, 0),
+    Among("ivam", -7, 98, 0),
+    Among("uvam", -8, 99, 0),
+    Among("ačam", -9, 102, 0),
+    Among("em", 0, 119, 0),
+    Among("acem", -1, 124, 0),
+    Among("ecem", -2, 125, 0),
+    Among("ucem", -3, 126, 0),
+    Among("astadem", -4, 110, 0),
+    Among("istadem", -5, 111, 0),
+    Among("ostadem", -6, 112, 0),
+    Among("ajem", -7, 104, 0),
+    Among("cajem", -1, 26, 0),
+    Among("lajem", -2, 30, 0),
+    Among("rajem", -3, 31, 0),
+    Among("astajem", -4, 106, 0),
+    Among("istajem", -5, 107, 0),
+    Among("ostajem", -6, 108, 0),
+    Among("ćajem", -7, 28, 0),
+    Among("čajem", -8, 27, 0),
+    Among("đajem", -9, 29, 0),
+    Among("ijem", -17, 116, 0),
+    Among("anjijem", -1, 84, 0),
+    Among("enjijem", -2, 85, 0),
+    Among("snjijem", -3, 123, 0),
+    Among("šnjijem", -4, 86, 0),
+    Among("kijem", -5, 95, 0),
+    Among("skijem", -1, 1, 0),
+    Among("škijem", -2, 2, 0),
+    Among("lijem", -8, 24, 0),
+    Among("elijem", -1, 83, 0),
+    Among("nijem", -10, 13, 0),
+    Among("rarijem", -11, 21, 0),
+    Among("sijem", -12, 23, 0),
+    Among("osijem", -1, 123, 0),
+    Among("atijem", -14, 120, 0),
+    Among("evitijem", -15, 92, 0),
+    Among("ovitijem", -16, 93, 0),
+    Among("otijem", -17, 22, 0),
+    Among("astijem", -18, 94, 0),
+    Among("avijem", -19, 77, 0),
+    Among("evijem", -20, 78, 0),
+    Among("ivijem", -21, 79, 0),
+    Among("ovijem", -22, 80, 0),
+    Among("ošijem", -23, 91, 0),
+    Among("anjem", -41, 84, 0),
+    Among("enjem", -42, 85, 0),
+    Among("injem", -43, 114, 0),
+    Among("snjem", -44, 122, 0),
+    Among("šnjem", -45, 86, 0),
+    Among("ujem", -46, 25, 0),
+    Among("lucujem", -1, 121, 0),
+    Among("irujem", -2, 100, 0),
+    Among("lučujem", -3, 117, 0),
+    Among("kem", -50, 95, 0),
+    Among("skem", -1, 1, 0),
+    Among("škem", -2, 2, 0),
+    Among("elem", -53, 83, 0),
+    Among("nem", -54, 13, 0),
+    Among("anem", -1, 10, 0),
+    Among("astanem", -1, 110, 0),
+    Among("istanem", -2, 111, 0),
+    Among("ostanem", -3, 112, 0),
+    Among("enem", -5, 87, 0),
+    Among("snem", -6, 159, 0),
+    Among("šnem", -7, 88, 0),
+    Among("basem", -62, 135, 0),
+    Among("gasem", -63, 131, 0),
+    Among("jasem", -64, 129, 0),
+    Among("kasem", -65, 133, 0),
+    Among("nasem", -66, 132, 0),
+    Among("tasem", -67, 130, 0),
+    Among("vasem", -68, 134, 0),
+    Among("esem", -69, 152, 0),
+    Among("isem", -70, 154, 0),
+    Among("osem", -71, 123, 0),
+    Among("atem", -72, 120, 0),
+    Among("etem", -73, 70, 0),
+    Among("evitem", -74, 92, 0),
+    Among("ovitem", -75, 93, 0),
+    Among("astem", -76, 94, 0),
+    Among("istem", -77, 151, 0),
+    Among("ištem", -78, 75, 0),
+    Among("avem", -79, 77, 0),
+    Among("evem", -80, 78, 0),
+    Among("ivem", -81, 79, 0),
+    Among("aćem", -82, 14, 0),
+    Among("ećem", -83, 15, 0),
+    Among("ućem", -84, 16, 0),
+    Among("bašem", -85, 63, 0),
+    Among("gašem", -86, 64, 0),
+    Among("jašem", -87, 61, 0),
+    Among("kašem", -88, 62, 0),
+    Among("našem", -89, 60, 0),
+    Among("tašem", -90, 59, 0),
+    Among("vašem", -91, 65, 0),
+    Among("ešem", -92, 66, 0),
+    Among("išem", -93, 67, 0),
+    Among("ošem", -94, 91, 0),
+    Among("im", 0, 116, 0),
+    Among("acim", -1, 124, 0),
+    Among("ecim", -2, 125, 0),
+    Among("ucim", -3, 126, 0),
+    Among("lucim", -1, 121, 0),
+    Among("anjijim", -5, 84, 0),
+    Among("enjijim", -6, 85, 0),
+    Among("snjijim", -7, 122, 0),
+    Among("šnjijim", -8, 86, 0),
+    Among("kijim", -9, 95, 0),
+    Among("skijim", -1, 1, 0),
+    Among("škijim", -2, 2, 0),
+    Among("elijim", -12, 83, 0),
+    Among("nijim", -13, 13, 0),
+    Among("osijim", -14, 123, 0),
+    Among("atijim", -15, 120, 0),
+    Among("evitijim", -16, 92, 0),
+    Among("ovitijim", -17, 93, 0),
+    Among("astijim", -18, 94, 0),
+    Among("avijim", -19, 77, 0),
+    Among("evijim", -20, 78, 0),
+    Among("ivijim", -21, 79, 0),
+    Among("ovijim", -22, 80, 0),
+    Among("ošijim", -23, 91, 0),
+    Among("anjim", -24, 84, 0),
+    Among("enjim", -25, 85, 0),
+    Among("snjim", -26, 122, 0),
+    Among("šnjim", -27, 86, 0),
+    Among("kim", -28, 95, 0),
+    Among("skim", -1, 1, 0),
+    Among("škim", -2, 2, 0),
+    Among("elim", -31, 83, 0),
+    Among("nim", -32, 13, 0),
+    Among("cinim", -1, 137, 0),
+    Among("činim", -2, 89, 0),
+    Among("osim", -35, 123, 0),
+    Among("rosim", -1, 127, 0),
+    Among("atim", -37, 120, 0),
+    Among("jetim", -38, 118, 0),
+    Among("evitim", -39, 92, 0),
+    Among("ovitim", -40, 93, 0),
+    Among("astim", -41, 94, 0),
+    Among("avim", -42, 77, 0),
+    Among("evim", -43, 78, 0),
+    Among("ivim", -44, 79, 0),
+    Among("ovim", -45, 80, 0),
+    Among("aćim", -46, 14, 0),
+    Among("ećim", -47, 15, 0),
+    Among("ućim", -48, 16, 0),
+    Among("ačim", -49, 101, 0),
+    Among("lučim", -50, 117, 0),
+    Among("ošim", -51, 91, 0),
+    Among("rošim", -1, 90, 0),
+    Among("acom", 0, 124, 0),
+    Among("ecom", 0, 125, 0),
+    Among("ucom", 0, 126, 0),
+    Among("gom", 0, 20, 0),
+    Among("logom", -1, 19, 0),
+    Among("ugom", -2, 18, 0),
+    Among("bijom", 0, 32, 0),
+    Among("cijom", 0, 33, 0),
+    Among("dijom", 0, 34, 0),
+    Among("fijom", 0, 40, 0),
+    Among("gijom", 0, 39, 0),
+    Among("lijom", 0, 35, 0),
+    Among("mijom", 0, 37, 0),
+    Among("nijom", 0, 36, 0),
+    Among("ganijom", -1, 9, 0),
+    Among("manijom", -2, 6, 0),
+    Among("panijom", -3, 7, 0),
+    Among("ranijom", -4, 8, 0),
+    Among("tanijom", -5, 5, 0),
+    Among("pijom", 0, 41, 0),
+    Among("rijom", 0, 42, 0),
+    Among("sijom", 0, 43, 0),
+    Among("tijom", 0, 44, 0),
+    Among("zijom", 0, 45, 0),
+    Among("žijom", 0, 38, 0),
+    Among("anjom", 0, 84, 0),
+    Among("enjom", 0, 85, 0),
+    Among("snjom", 0, 122, 0),
+    Among("šnjom", 0, 86, 0),
+    Among("kom", 0, 95, 0),
+    Among("skom", -1, 1, 0),
+    Among("škom", -2, 2, 0),
+    Among("alom", 0, 104, 0),
+    Among("ijalom", -1, 47, 0),
+    Among("nalom", -2, 46, 0),
+    Among("elom", 0, 83, 0),
+    Among("ilom", 0, 116, 0),
+    Among("ozilom", -1, 48, 0),
+    Among("olom", 0, 50, 0),
+    Among("ramom", 0, 52, 0),
+    Among("lemom", 0, 51, 0),
+    Among("nom", 0, 13, 0),
+    Among("anom", -1, 10, 0),
+    Among("inom", -2, 11, 0),
+    Among("cinom", -1, 137, 0),
+    Among("aninom", -2, 10, 0),
+    Among("činom", -3, 89, 0),
+    Among("onom", -6, 12, 0),
+    Among("arom", 0, 53, 0),
+    Among("drom", 0, 54, 0),
+    Among("erom", 0, 55, 0),
+    Among("orom", 0, 56, 0),
+    Among("basom", 0, 135, 0),
+    Among("gasom", 0, 131, 0),
+    Among("jasom", 0, 129, 0),
+    Among("kasom", 0, 133, 0),
+    Among("nasom", 0, 132, 0),
+    Among("tasom", 0, 130, 0),
+    Among("vasom", 0, 134, 0),
+    Among("esom", 0, 57, 0),
+    Among("isom", 0, 58, 0),
+    Among("osom", 0, 123, 0),
+    Among("atom", 0, 120, 0),
+    Among("ikatom", -1, 68, 0),
+    Among("latom", -2, 69, 0),
+    Among("etom", 0, 70, 0),
+    Among("evitom", 0, 92, 0),
+    Among("ovitom", 0, 93, 0),
+    Among("astom", 0, 94, 0),
+    Among("estom", 0, 71, 0),
+    Among("istom", 0, 72, 0),
+    Among("kstom", 0, 73, 0),
+    Among("ostom", 0, 74, 0),
+    Among("avom", 0, 77, 0),
+    Among("evom", 0, 78, 0),
+    Among("ivom", 0, 79, 0),
+    Among("ovom", 0, 80, 0),
+    Among("lovom", -1, 82, 0),
+    Among("movom", -2, 81, 0),
+    Among("stvom", 0, 3, 0),
+    Among("štvom", 0, 4, 0),
+    Among("aćom", 0, 14, 0),
+    Among("ećom", 0, 15, 0),
+    Among("ućom", 0, 16, 0),
+    Among("bašom", 0, 63, 0),
+    Among("gašom", 0, 64, 0),
+    Among("jašom", 0, 61, 0),
+    Among("kašom", 0, 62, 0),
+    Among("našom", 0, 60, 0),
+    Among("tašom", 0, 59, 0),
+    Among("vašom", 0, 65, 0),
+    Among("ešom", 0, 66, 0),
+    Among("išom", 0, 67, 0),
+    Among("ošom", 0, 91, 0),
+    Among("an", 0, 104, 0),
+    Among("acan", -1, 128, 0),
+    Among("iran", -2, 100, 0),
+    Among("uran", -3, 105, 0),
+    Among("tan", -4, 113, 0),
+    Among("avan", -5, 97, 0),
+    Among("evan", -6, 96, 0),
+    Among("ivan", -7, 98, 0),
+    Among("uvan", -8, 99, 0),
+    Among("ačan", -9, 102, 0),
+    Among("acen", 0, 124, 0),
+    Among("\u{6c}ucen", 0, 121, 0),
+    Among("ačen", 0, 101, 0),
+    Among("lučen", 0, 117, 0),
+    Among("anin", 0, 10, 0),
+    Among("ao", 0, 104, 0),
+    Among("acao", -1, 128, 0),
+    Among("astajao", -2, 106, 0),
+    Among("istajao", -3, 107, 0),
+    Among("ostajao", -4, 108, 0),
+    Among("injao", -5, 114, 0),
+    Among("irao", -6, 100, 0),
+    Among("urao", -7, 105, 0),
+    Among("tao", -8, 113, 0),
+    Among("astao", -1, 110, 0),
+    Among("istao", -2, 111, 0),
+    Among("ostao", -3, 112, 0),
+    Among("avao", -12, 97, 0),
+    Among("evao", -13, 96, 0),
+    Among("ivao", -14, 98, 0),
+    Among("ovao", -15, 76, 0),
+    Among("uvao", -16, 99, 0),
+    Among("ačao", -17, 102, 0),
+    Among("go", 0, 20, 0),
+    Among("ugo", -1, 18, 0),
+    Among("io", 0, 116, 0),
+    Among("acio", -1, 124, 0),
+    Among("lucio", -2, 121, 0),
+    Among("lio", -3, 24, 0),
+    Among("nio", -4, 103, 0),
+    Among("rario", -5, 21, 0),
+    Among("sio", -6, 23, 0),
+    Among("rosio", -1, 127, 0),
+    Among("jetio", -8, 118, 0),
+    Among("otio", -9, 22, 0),
+    Among("ačio", -10, 101, 0),
+    Among("lučio", -11, 117, 0),
+    Among("rošio", -12, 90, 0),
+    Among("bijo", 0, 32, 0),
+    Among("cijo", 0, 33, 0),
+    Among("dijo", 0, 34, 0),
+    Among("fijo", 0, 40, 0),
+    Among("gijo", 0, 39, 0),
+    Among("lijo", 0, 35, 0),
+    Among("mijo", 0, 37, 0),
+    Among("nijo", 0, 36, 0),
+    Among("pijo", 0, 41, 0),
+    Among("rijo", 0, 42, 0),
+    Among("sijo", 0, 43, 0),
+    Among("tijo", 0, 44, 0),
+    Among("zijo", 0, 45, 0),
+    Among("žijo", 0, 38, 0),
+    Among("anjo", 0, 84, 0),
+    Among("enjo", 0, 85, 0),
+    Among("snjo", 0, 122, 0),
+    Among("šnjo", 0, 86, 0),
+    Among("ko", 0, 95, 0),
+    Among("sko", -1, 1, 0),
+    Among("ško", -2, 2, 0),
+    Among("alo", 0, 104, 0),
+    Among("acalo", -1, 128, 0),
+    Among("astajalo", -2, 106, 0),
+    Among("istajalo", -3, 107, 0),
+    Among("ostajalo", -4, 108, 0),
+    Among("ijalo", -5, 47, 0),
+    Among("injalo", -6, 114, 0),
+    Among("nalo", -7, 46, 0),
+    Among("iralo", -8, 100, 0),
+    Among("uralo", -9, 105, 0),
+    Among("talo", -10, 113, 0),
+    Among("astalo", -1, 110, 0),
+    Among("istalo", -2, 111, 0),
+    Among("ostalo", -3, 112, 0),
+    Among("avalo", -14, 97, 0),
+    Among("evalo", -15, 96, 0),
+    Among("ivalo", -16, 98, 0),
+    Among("ovalo", -17, 76, 0),
+    Among("uvalo", -18, 99, 0),
+    Among("ačalo", -19, 102, 0),
+    Among("elo", 0, 83, 0),
+    Among("ilo", 0, 116, 0),
+    Among("acilo", -1, 124, 0),
+    Among("lucilo", -2, 121, 0),
+    Among("nilo", -3, 103, 0),
+    Among("rosilo", -4, 127, 0),
+    Among("jetilo", -5, 118, 0),
+    Among("ačilo", -6, 101, 0),
+    Among("lučilo", -7, 117, 0),
+    Among("rošilo", -8, 90, 0),
+    Among("aslo", 0, 115, 0),
+    Among("nulo", 0, 13, 0),
+    Among("amo", 0, 104, 0),
+    Among("acamo", -1, 128, 0),
+    Among("ramo", -2, 52, 0),
+    Among("iramo", -1, 100, 0),
+    Among("uramo", -2, 105, 0),
+    Among("tamo", -5, 113, 0),
+    Among("avamo", -6, 97, 0),
+    Among("evamo", -7, 96, 0),
+    Among("ivamo", -8, 98, 0),
+    Among("uvamo", -9, 99, 0),
+    Among("ačamo", -10, 102, 0),
+    Among("emo", 0, 119, 0),
+    Among("astademo", -1, 110, 0),
+    Among("istademo", -2, 111, 0),
+    Among("ostademo", -3, 112, 0),
+    Among("astajemo", -4, 106, 0),
+    Among("istajemo", -5, 107, 0),
+    Among("ostajemo", -6, 108, 0),
+    Among("ijemo", -7, 116, 0),
+    Among("injemo", -8, 114, 0),
+    Among("ujemo", -9, 25, 0),
+    Among("lucujemo", -1, 121, 0),
+    Among("irujemo", -2, 100, 0),
+    Among("lučujemo", -3, 117, 0),
+    Among("lemo", -13, 51, 0),
+    Among("nemo", -14, 13, 0),
+    Among("astanemo", -1, 110, 0),
+    Among("istanemo", -2, 111, 0),
+    Among("ostanemo", -3, 112, 0),
+    Among("etemo", -18, 70, 0),
+    Among("astemo", -19, 115, 0),
+    Among("imo", 0, 116, 0),
+    Among("acimo", -1, 124, 0),
+    Among("lucimo", -2, 121, 0),
+    Among("nimo", -3, 13, 0),
+    Among("astanimo", -1, 110, 0),
+    Among("istanimo", -2, 111, 0),
+    Among("ostanimo", -3, 112, 0),
+    Among("rosimo", -7, 127, 0),
+    Among("etimo", -8, 70, 0),
+    Among("jetimo", -1, 118, 0),
+    Among("astimo", -10, 115, 0),
+    Among("ačimo", -11, 101, 0),
+    Among("lučimo", -12, 117, 0),
+    Among("rošimo", -13, 90, 0),
+    Among("ajmo", 0, 104, 0),
+    Among("urajmo", -1, 105, 0),
+    Among("tajmo", -2, 113, 0),
+    Among("astajmo", -1, 106, 0),
+    Among("istajmo", -2, 107, 0),
+    Among("ostajmo", -3, 108, 0),
+    Among("avajmo", -6, 97, 0),
+    Among("evajmo", -7, 96, 0),
+    Among("ivajmo", -8, 98, 0),
+    Among("uvajmo", -9, 99, 0),
+    Among("ijmo", 0, 116, 0),
+    Among("ujmo", 0, 25, 0),
+    Among("lucujmo", -1, 121, 0),
+    Among("irujmo", -2, 100, 0),
+    Among("lučujmo", -3, 117, 0),
+    Among("asmo", 0, 104, 0),
+    Among("acasmo", -1, 128, 0),
+    Among("astajasmo", -2, 106, 0),
+    Among("istajasmo", -3, 107, 0),
+    Among("ostajasmo", -4, 108, 0),
+    Among("injasmo", -5, 114, 0),
+    Among("irasmo", -6, 100, 0),
+    Among("urasmo", -7, 105, 0),
+    Among("tasmo", -8, 113, 0),
+    Among("avasmo", -9, 97, 0),
+    Among("evasmo", -10, 96, 0),
+    Among("ivasmo", -11, 98, 0),
+    Among("ovasmo", -12, 76, 0),
+    Among("uvasmo", -13, 99, 0),
+    Among("ačasmo", -14, 102, 0),
+    Among("ismo", 0, 116, 0),
+    Among("acismo", -1, 124, 0),
+    Among("lucismo", -2, 121, 0),
+    Among("nismo", -3, 103, 0),
+    Among("rosismo", -4, 127, 0),
+    Among("jetismo", -5, 118, 0),
+    Among("ačismo", -6, 101, 0),
+    Among("lučismo", -7, 117, 0),
+    Among("rošismo", -8, 90, 0),
+    Among("astadosmo", 0, 110, 0),
+    Among("istadosmo", 0, 111, 0),
+    Among("ostadosmo", 0, 112, 0),
+    Among("nusmo", 0, 13, 0),
+    Among("no", 0, 13, 0),
+    Among("ano", -1, 104, 0),
+    Among("acano", -1, 128, 0),
+    Among("urano", -2, 105, 0),
+    Among("tano", -3, 113, 0),
+    Among("avano", -4, 97, 0),
+    Among("evano", -5, 96, 0),
+    Among("ivano", -6, 98, 0),
+    Among("uvano", -7, 99, 0),
+    Among("ačano", -8, 102, 0),
+    Among("aceno", -10, 124, 0),
+    Among("\u{6c}uceno", -11, 121, 0),
+    Among("ačeno", -12, 101, 0),
+    Among("lučeno", -13, 117, 0),
+    Among("ino", -14, 11, 0),
+    Among("cino", -1, 137, 0),
+    Among("čino", -2, 89, 0),
+    Among("ato", 0, 120, 0),
+    Among("ikato", -1, 68, 0),
+    Among("lato", -2, 69, 0),
+    Among("eto", 0, 70, 0),
+    Among("evito", 0, 92, 0),
+    Among("ovito", 0, 93, 0),
+    Among("asto", 0, 94, 0),
+    Among("esto", 0, 71, 0),
+    Among("isto", 0, 72, 0),
+    Among("ksto", 0, 73, 0),
+    Among("osto", 0, 74, 0),
+    Among("nuto", 0, 13, 0),
+    Among("nuo", 0, 13, 0),
+    Among("avo", 0, 77, 0),
+    Among("evo", 0, 78, 0),
+    Among("ivo", 0, 79, 0),
+    Among("ovo", 0, 80, 0),
+    Among("stvo", 0, 3, 0),
+    Among("štvo", 0, 4, 0),
+    Among("as", 0, 161, 0),
+    Among("acas", -1, 128, 0),
+    Among("iras", -2, 155, 0),
+    Among("uras", -3, 156, 0),
+    Among("tas", -4, 160, 0),
+    Among("avas", -5, 144, 0),
+    Among("evas", -6, 145, 0),
+    Among("ivas", -7, 146, 0),
+    Among("uvas", -8, 147, 0),
+    Among("es", 0, 163, 0),
+    Among("astades", -1, 141, 0),
+    Among("istades", -2, 142, 0),
+    Among("ostades", -3, 143, 0),
+    Among("astajes", -4, 138, 0),
+    Among("istajes", -5, 139, 0),
+    Among("ostajes", -6, 140, 0),
+    Among("ijes", -7, 162, 0),
+    Among("injes", -8, 150, 0),
+    Among("ujes", -9, 157, 0),
+    Among("lucujes", -1, 121, 0),
+    Among("irujes", -2, 155, 0),
+    Among("nes", -12, 164, 0),
+    Among("astanes", -1, 141, 0),
+    Among("istanes", -2, 142, 0),
+    Among("ostanes", -3, 143, 0),
+    Among("etes", -16, 153, 0),
+    Among("astes", -17, 136, 0),
+    Among("is", 0, 162, 0),
+    Among("acis", -1, 124, 0),
+    Among("lucis", -2, 121, 0),
+    Among("nis", -3, 158, 0),
+    Among("rosis", -4, 127, 0),
+    Among("jetis", -5, 149, 0),
+    Among("at", 0, 104, 0),
+    Among("acat", -1, 128, 0),
+    Among("astajat", -2, 106, 0),
+    Among("istajat", -3, 107, 0),
+    Among("ostajat", -4, 108, 0),
+    Among("injat", -5, 114, 0),
+    Among("irat", -6, 100, 0),
+    Among("urat", -7, 105, 0),
+    Among("tat", -8, 113, 0),
+    Among("astat", -1, 110, 0),
+    Among("istat", -2, 111, 0),
+    Among("ostat", -3, 112, 0),
+    Among("avat", -12, 97, 0),
+    Among("evat", -13, 96, 0),
+    Among("ivat", -14, 98, 0),
+    Among("irivat", -1, 100, 0),
+    Among("ovat", -16, 76, 0),
+    Among("uvat", -17, 99, 0),
+    Among("ačat", -18, 102, 0),
+    Among("it", 0, 116, 0),
+    Among("acit", -1, 124, 0),
+    Among("lucit", -2, 121, 0),
+    Among("rosit", -3, 127, 0),
+    Among("jetit", -4, 118, 0),
+    Among("ačit", -5, 101, 0),
+    Among("lučit", -6, 117, 0),
+    Among("rošit", -7, 90, 0),
+    Among("nut", 0, 13, 0),
+    Among("astadu", 0, 110, 0),
+    Among("istadu", 0, 111, 0),
+    Among("ostadu", 0, 112, 0),
+    Among("gu", 0, 20, 0),
+    Among("logu", -1, 19, 0),
+    Among("ugu", -2, 18, 0),
+    Among("ahu", 0, 104, 0),
+    Among("acahu", -1, 128, 0),
+    Among("astajahu", -2, 106, 0),
+    Among("istajahu", -3, 107, 0),
+    Among("ostajahu", -4, 108, 0),
+    Among("injahu", -5, 114, 0),
+    Among("irahu", -6, 100, 0),
+    Among("urahu", -7, 105, 0),
+    Among("avahu", -8, 97, 0),
+    Among("evahu", -9, 96, 0),
+    Among("ivahu", -10, 98, 0),
+    Among("ovahu", -11, 76, 0),
+    Among("uvahu", -12, 99, 0),
+    Among("ačahu", -13, 102, 0),
+    Among("aju", 0, 104, 0),
+    Among("caju", -1, 26, 0),
+    Among("acaju", -1, 128, 0),
+    Among("laju", -3, 30, 0),
+    Among("raju", -4, 31, 0),
+    Among("iraju", -1, 100, 0),
+    Among("uraju", -2, 105, 0),
+    Among("taju", -7, 113, 0),
+    Among("astaju", -1, 106, 0),
+    Among("istaju", -2, 107, 0),
+    Among("ostaju", -3, 108, 0),
+    Among("avaju", -11, 97, 0),
+    Among("evaju", -12, 96, 0),
+    Among("ivaju", -13, 98, 0),
+    Among("uvaju", -14, 99, 0),
+    Among("ćaju", -15, 28, 0),
+    Among("čaju", -16, 27, 0),
+    Among("ačaju", -1, 102, 0),
+    Among("đaju", -18, 29, 0),
+    Among("iju", 0, 116, 0),
+    Among("biju", -1, 32, 0),
+    Among("ciju", -2, 33, 0),
+    Among("diju", -3, 34, 0),
+    Among("fiju", -4, 40, 0),
+    Among("giju", -5, 39, 0),
+    Among("anjiju", -6, 84, 0),
+    Among("enjiju", -7, 85, 0),
+    Among("snjiju", -8, 122, 0),
+    Among("šnjiju", -9, 86, 0),
+    Among("kiju", -10, 95, 0),
+    Among("liju", -11, 24, 0),
+    Among("eliju", -1, 83, 0),
+    Among("miju", -13, 37, 0),
+    Among("niju", -14, 13, 0),
+    Among("ganiju", -1, 9, 0),
+    Among("maniju", -2, 6, 0),
+    Among("paniju", -3, 7, 0),
+    Among("raniju", -4, 8, 0),
+    Among("taniju", -5, 5, 0),
+    Among("piju", -20, 41, 0),
+    Among("riju", -21, 42, 0),
+    Among("rariju", -1, 21, 0),
+    Among("siju", -23, 23, 0),
+    Among("osiju", -1, 123, 0),
+    Among("tiju", -25, 44, 0),
+    Among("atiju", -1, 120, 0),
+    Among("otiju", -2, 22, 0),
+    Among("aviju", -28, 77, 0),
+    Among("eviju", -29, 78, 0),
+    Among("iviju", -30, 79, 0),
+    Among("oviju", -31, 80, 0),
+    Among("ziju", -32, 45, 0),
+    Among("ošiju", -33, 91, 0),
+    Among("žiju", -34, 38, 0),
+    Among("anju", 0, 84, 0),
+    Among("enju", 0, 85, 0),
+    Among("snju", 0, 122, 0),
+    Among("šnju", 0, 86, 0),
+    Among("uju", 0, 25, 0),
+    Among("lucuju", -1, 121, 0),
+    Among("iruju", -2, 100, 0),
+    Among("lučuju", -3, 117, 0),
+    Among("ku", 0, 95, 0),
+    Among("sku", -1, 1, 0),
+    Among("šku", -2, 2, 0),
+    Among("alu", 0, 104, 0),
+    Among("ijalu", -1, 47, 0),
+    Among("nalu", -2, 46, 0),
+    Among("elu", 0, 83, 0),
+    Among("ilu", 0, 116, 0),
+    Among("ozilu", -1, 48, 0),
+    Among("olu", 0, 50, 0),
+    Among("ramu", 0, 52, 0),
+    Among("acemu", 0, 124, 0),
+    Among("ecemu", 0, 125, 0),
+    Among("ucemu", 0, 126, 0),
+    Among("anjijemu", 0, 84, 0),
+    Among("enjijemu", 0, 85, 0),
+    Among("snjijemu", 0, 122, 0),
+    Among("šnjijemu", 0, 86, 0),
+    Among("kijemu", 0, 95, 0),
+    Among("skijemu", -1, 1, 0),
+    Among("škijemu", -2, 2, 0),
+    Among("elijemu", 0, 83, 0),
+    Among("nijemu", 0, 13, 0),
+    Among("osijemu", 0, 123, 0),
+    Among("atijemu", 0, 120, 0),
+    Among("evitijemu", 0, 92, 0),
+    Among("ovitijemu", 0, 93, 0),
+    Among("astijemu", 0, 94, 0),
+    Among("avijemu", 0, 77, 0),
+    Among("evijemu", 0, 78, 0),
+    Among("ivijemu", 0, 79, 0),
+    Among("ovijemu", 0, 80, 0),
+    Among("ošijemu", 0, 91, 0),
+    Among("anjemu", 0, 84, 0),
+    Among("enjemu", 0, 85, 0),
+    Among("snjemu", 0, 122, 0),
+    Among("šnjemu", 0, 86, 0),
+    Among("kemu", 0, 95, 0),
+    Among("skemu", -1, 1, 0),
+    Among("škemu", -2, 2, 0),
+    Among("lemu", 0, 51, 0),
+    Among("elemu", -1, 83, 0),
+    Among("nemu", 0, 13, 0),
+    Among("anemu", -1, 10, 0),
+    Among("enemu", -2, 87, 0),
+    Among("snemu", -3, 159, 0),
+    Among("šnemu", -4, 88, 0),
+    Among("osemu", 0, 123, 0),
+    Among("atemu", 0, 120, 0),
+    Among("evitemu", 0, 92, 0),
+    Among("ovitemu", 0, 93, 0),
+    Among("astemu", 0, 94, 0),
+    Among("avemu", 0, 77, 0),
+    Among("evemu", 0, 78, 0),
+    Among("ivemu", 0, 79, 0),
+    Among("ovemu", 0, 80, 0),
+    Among("aćemu", 0, 14, 0),
+    Among("ećemu", 0, 15, 0),
+    Among("ućemu", 0, 16, 0),
+    Among("ošemu", 0, 91, 0),
+    Among("acomu", 0, 124, 0),
+    Among("ecomu", 0, 125, 0),
+    Among("ucomu", 0, 126, 0),
+    Among("anjomu", 0, 84, 0),
+    Among("enjomu", 0, 85, 0),
+    Among("snjomu", 0, 122, 0),
+    Among("šnjomu", 0, 86, 0),
+    Among("komu", 0, 95, 0),
+    Among("skomu", -1, 1, 0),
+    Among("škomu", -2, 2, 0),
+    Among("elomu", 0, 83, 0),
+    Among("nomu", 0, 13, 0),
+    Among("cinomu", -1, 137, 0),
+    Among("činomu", -2, 89, 0),
+    Among("osomu", 0, 123, 0),
+    Among("atomu", 0, 120, 0),
+    Among("evitomu", 0, 92, 0),
+    Among("ovitomu", 0, 93, 0),
+    Among("astomu", 0, 94, 0),
+    Among("avomu", 0, 77, 0),
+    Among("evomu", 0, 78, 0),
+    Among("ivomu", 0, 79, 0),
+    Among("ovomu", 0, 80, 0),
+    Among("aćomu", 0, 14, 0),
+    Among("ećomu", 0, 15, 0),
+    Among("ućomu", 0, 16, 0),
+    Among("ošomu", 0, 91, 0),
+    Among("nu", 0, 13, 0),
+    Among("anu", -1, 10, 0),
+    Among("astanu", -1, 110, 0),
+    Among("istanu", -2, 111, 0),
+    Among("ostanu", -3, 112, 0),
+    Among("inu", -5, 11, 0),
+    Among("cinu", -1, 137, 0),
+    Among("aninu", -2, 10, 0),
+    Among("činu", -3, 89, 0),
+    Among("onu", -9, 12, 0),
+    Among("aru", 0, 53, 0),
+    Among("dru", 0, 54, 0),
+    Among("eru", 0, 55, 0),
+    Among("oru", 0, 56, 0),
+    Among("basu", 0, 135, 0),
+    Among("gasu", 0, 131, 0),
+    Among("jasu", 0, 129, 0),
+    Among("kasu", 0, 133, 0),
+    Among("nasu", 0, 132, 0),
+    Among("tasu", 0, 130, 0),
+    Among("vasu", 0, 134, 0),
+    Among("esu", 0, 57, 0),
+    Among("isu", 0, 58, 0),
+    Among("osu", 0, 123, 0),
+    Among("atu", 0, 120, 0),
+    Among("ikatu", -1, 68, 0),
+    Among("latu", -2, 69, 0),
+    Among("etu", 0, 70, 0),
+    Among("evitu", 0, 92, 0),
+    Among("ovitu", 0, 93, 0),
+    Among("astu", 0, 94, 0),
+    Among("estu", 0, 71, 0),
+    Among("istu", 0, 72, 0),
+    Among("kstu", 0, 73, 0),
+    Among("ostu", 0, 74, 0),
+    Among("ištu", 0, 75, 0),
+    Among("avu", 0, 77, 0),
+    Among("evu", 0, 78, 0),
+    Among("ivu", 0, 79, 0),
+    Among("ovu", 0, 80, 0),
+    Among("lovu", -1, 82, 0),
+    Among("movu", -2, 81, 0),
+    Among("stvu", 0, 3, 0),
+    Among("štvu", 0, 4, 0),
+    Among("bašu", 0, 63, 0),
+    Among("gašu", 0, 64, 0),
+    Among("jašu", 0, 61, 0),
+    Among("kašu", 0, 62, 0),
+    Among("našu", 0, 60, 0),
+    Among("tašu", 0, 59, 0),
+    Among("vašu", 0, 65, 0),
+    Among("ešu", 0, 66, 0),
+    Among("išu", 0, 67, 0),
+    Among("ošu", 0, 91, 0),
+    Among("avav", 0, 97, 0),
+    Among("evav", 0, 96, 0),
+    Among("ivav", 0, 98, 0),
+    Among("uvav", 0, 99, 0),
+    Among("kov", 0, 95, 0),
+    Among("aš", 0, 104, 0),
+    Among("iraš", -1, 100, 0),
+    Among("uraš", -2, 105, 0),
+    Among("taš", -3, 113, 0),
+    Among("avaš", -4, 97, 0),
+    Among("evaš", -5, 96, 0),
+    Among("ivaš", -6, 98, 0),
+    Among("uvaš", -7, 99, 0),
+    Among("ačaš", -8, 102, 0),
+    Among("eš", 0, 119, 0),
+    Among("astadeš", -1, 110, 0),
+    Among("istadeš", -2, 111, 0),
+    Among("ostadeš", -3, 112, 0),
+    Among("astaješ", -4, 106, 0),
+    Among("istaješ", -5, 107, 0),
+    Among("ostaješ", -6, 108, 0),
+    Among("iješ", -7, 116, 0),
+    Among("inješ", -8, 114, 0),
+    Among("uješ", -9, 25, 0),
+    Among("iruješ", -1, 100, 0),
+    Among("lučuješ", -2, 117, 0),
+    Among("neš", -12, 13, 0),
+    Among("astaneš", -1, 110, 0),
+    Among("istaneš", -2, 111, 0),
+    Among("ostaneš", -3, 112, 0),
+    Among("eteš", -16, 70, 0),
+    Among("asteš", -17, 115, 0),
+    Among("iš", 0, 116, 0),
+    Among("niš", -1, 103, 0),
+    Among("jetiš", -2, 118, 0),
+    Among("ačiš", -3, 101, 0),
+    Among("lučiš", -4, 117, 0),
+    Among("rošiš", -5, 90, 0),
+];
+static A_3: &[Among] = &[
+    Among("a", 0, 1, 0),
+    Among("oga", -1, 1, 0),
+    Among("ama", -2, 1, 0),
+    Among("ima", -3, 1, 0),
+    Among("ena", -4, 1, 0),
+    Among("e", 0, 1, 0),
+    Among("og", 0, 1, 0),
+    Among("anog", -1, 1, 0),
+    Among("enog", -2, 1, 0),
+    Among("anih", 0, 1, 0),
+    Among("enih", 0, 1, 0),
+    Among("i", 0, 1, 0),
+    Among("ani", -1, 1, 0),
+    Among("eni", -2, 1, 0),
+    Among("anoj", 0, 1, 0),
+    Among("enoj", 0, 1, 0),
+    Among("anim", 0, 1, 0),
+    Among("enim", 0, 1, 0),
+    Among("om", 0, 1, 0),
+    Among("enom", -1, 1, 0),
+    Among("o", 0, 1, 0),
+    Among("ano", -1, 1, 0),
+    Among("eno", -2, 1, 0),
+    Among("ost", 0, 1, 0),
+    Among("u", 0, 1, 0),
+    Among("enu", -1, 1, 0),
+];
+static G_V: &[u8] = &[17, 65, 16];
+static G_SA: &[u8] = &[65, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 128];
+static G_CA: &[u8] = &[
+    119, 95, 23, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 136, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 128, 0, 0, 0, 16,
+];
+static G_RG: &[u8] = &[1];
+
+#[derive(Default)]
+struct Local {
+    i_p1: i32,
+    b_no_diacritics: bool,
+}
+
+fn r_cyr_to_lat(z: &mut Word) -> Stem {
+    let mut among_var;
+    {
+        let v_1 = z.c;
+        'loop1: loop {
+            let v_2 = z.c;
+            'lab1: {
+                'loop2: loop {
+                    let v_3 = z.c;
+                    z.bra = z.c;
+                    among_var = z.among(A_0);
+                    'lab2: {
+                        if among_var == 0 {
+                            break 'lab2;
+                        }
+                        z.ket = z.c;
+                        match among_var {
+                            1 => {
+                                z.replace("a")?;
+                            }
+                            2 => {
+                                z.replace("b")?;
+                            }
+                            3 => {
+                                z.replace("v")?;
+                            }
+                            4 => {
+                                z.replace("g")?;
+                            }
+                            5 => {
+                                z.replace("d")?;
+                            }
+                            6 => {
+                                z.replace("đ")?;
+                            }
+                            7 => {
+                                z.replace("e")?;
+                            }
+                            8 => {
+                                z.replace("ž")?;
+                            }
+                            9 => {
+                                z.replace("z")?;
+                            }
+                            10 => {
+                                z.replace("i")?;
+                            }
+                            11 => {
+                                z.replace("j")?;
+                            }
+                            12 => {
+                                z.replace("k")?;
+                            }
+                            13 => {
+                                z.replace("l")?;
+                            }
+                            14 => {
+                                z.replace("lj")?;
+                            }
+                            15 => {
+                                z.replace("m")?;
+                            }
+                            16 => {
+                                z.replace("n")?;
+                            }
+                            17 => {
+                                z.replace("nj")?;
+                            }
+                            18 => {
+                                z.replace("o")?;
+                            }
+                            19 => {
+                                z.replace("p")?;
+                            }
+                            20 => {
+                                z.replace("r")?;
+                            }
+                            21 => {
+                                z.replace("s")?;
+                            }
+                            22 => {
+                                z.replace("t")?;
+                            }
+                            23 => {
+                                z.replace("ć")?;
+                            }
+                            24 => {
+                                z.replace("u")?;
+                            }
+                            25 => {
+                                z.replace("f")?;
+                            }
+                            26 => {
+                                z.replace("h")?;
+                            }
+                            27 => {
+                                z.replace("c")?;
+                            }
+                            28 => {
+                                z.replace("č")?;
+                            }
+                            29 => {
+                                z.replace("dž")?;
+                            }
+                            30 => {
+                                z.replace("š")?;
+                            }
+                            _ => {}
+                        }
+                        z.c = v_3;
+                        break 'loop2;
+                    }
+                    z.c = v_3;
+                    {
+                        let ret = z.skip(1);
+                        if ret < 0 {
+                            break 'lab1;
+                        }
+                        z.c = ret;
+                    }
+                }
+                continue 'loop1;
+            }
+            z.c = v_2;
+            break 'loop1;
+        }
+        z.c = v_1;
+    }
+    Ok(true)
+}
+
+fn r_prelude(z: &mut Word) -> Stem {
+    {
+        let v_1 = z.c;
+        'loop1: loop {
+            let v_2 = z.c;
+            'lab1: {
+                'loop2: loop {
+                    let v_3 = z.c;
+                    'lab2: {
+                        if z.inside(G_CA, 98, 382, false) != 0 {
+                            break 'lab2;
+                        }
+                        z.bra = z.c;
+                        if !z.starts("ije") {
+                            break 'lab2;
+                        }
+                        z.ket = z.c;
+                        if z.inside(G_CA, 98, 382, false) != 0 {
+                            break 'lab2;
+                        }
+                        z.replace("e")?;
+                        z.c = v_3;
+                        break 'loop2;
+                    }
+                    z.c = v_3;
+                    {
+                        let ret = z.skip(1);
+                        if ret < 0 {
+                            break 'lab1;
+                        }
+                        z.c = ret;
+                    }
+                }
+                continue 'loop1;
+            }
+            z.c = v_2;
+            break 'loop1;
+        }
+        z.c = v_1;
+    }
+    {
+        let v_4 = z.c;
+        'loop3: loop {
+            let v_5 = z.c;
+            'lab4: {
+                'loop4: loop {
+                    let v_6 = z.c;
+                    'lab5: {
+                        if z.inside(G_CA, 98, 382, false) != 0 {
+                            break 'lab5;
+                        }
+                        z.bra = z.c;
+                        if !z.starts("je") {
+                            break 'lab5;
+                        }
+                        z.ket = z.c;
+                        if z.inside(G_CA, 98, 382, false) != 0 {
+                            break 'lab5;
+                        }
+                        z.replace("e")?;
+                        z.c = v_6;
+                        break 'loop4;
+                    }
+                    z.c = v_6;
+                    {
+                        let ret = z.skip(1);
+                        if ret < 0 {
+                            break 'lab4;
+                        }
+                        z.c = ret;
+                    }
+                }
+                continue 'loop3;
+            }
+            z.c = v_5;
+            break 'loop3;
+        }
+        z.c = v_4;
+    }
+    {
+        let v_7 = z.c;
+        'loop5: loop {
+            let v_8 = z.c;
+            'lab7: {
+                'loop6: loop {
+                    let v_9 = z.c;
+                    z.bra = z.c;
+                    'lab8: {
+                        if !z.starts("dj") {
+                            break 'lab8;
+                        }
+                        z.ket = z.c;
+                        z.replace("đ")?;
+                        z.c = v_9;
+                        break 'loop6;
+                    }
+                    z.c = v_9;
+                    {
+                        let ret = z.skip(1);
+                        if ret < 0 {
+                            break 'lab7;
+                        }
+                        z.c = ret;
+                    }
+                }
+                continue 'loop5;
+            }
+            z.c = v_8;
+            break 'loop5;
+        }
+        z.c = v_7;
+    }
+    Ok(true)
+}
+
+fn r_mark_regions(z: &mut Word, l: &mut Local) -> Stem {
+    l.b_no_diacritics = true;
+    {
+        let v_1 = z.c;
+        'lab0: {
+            {
+                let ret = z.outside(G_SA, 263, 382, true);
+                if ret < 0 {
+                    break 'lab0;
+                }
+                z.c += ret;
+            }
+            l.b_no_diacritics = false;
+        }
+        z.c = v_1;
+    }
+    l.i_p1 = z.l;
+    {
+        let v_2 = z.c;
+        'lab1: {
+            {
+                let ret = z.outside(G_V, 97, 117, true);
+                if ret < 0 {
+                    break 'lab1;
+                }
+                z.c += ret;
+            }
+            l.i_p1 = z.c;
+            if l.i_p1 >= 2 {
+                break 'lab1;
+            }
+            {
+                let ret = z.inside(G_V, 97, 117, true);
+                if ret < 0 {
+                    break 'lab1;
+                }
+                z.c += ret;
+            }
+            l.i_p1 = z.c;
+        }
+        z.c = v_2;
+    }
+    {
+        let v_3 = z.c;
+        'lab2: {
+            'loop1: loop {
+                'lab3: {
+                    if z.c == z.l || z.at(z.c) != b'r' {
+                        break 'lab3;
+                    }
+                    z.c += 1;
+                    break 'loop1;
+                }
+                {
+                    let ret = z.skip(1);
+                    if ret < 0 {
+                        break 'lab2;
+                    }
+                    z.c = ret;
+                }
+            }
+            'once2: {
+                let v_4 = z.c;
+                'lab4: {
+                    if z.c < 2 {
+                        break 'lab4;
+                    }
+                    break 'once2;
+                }
+                z.c = v_4;
+                {
+                    let ret = z.inside(G_RG, 114, 114, true);
+                    if ret < 0 {
+                        break 'lab2;
+                    }
+                    z.c += ret;
+                }
+            }
+            if (l.i_p1 - z.c) <= 1 {
+                break 'lab2;
+            }
+            l.i_p1 = z.c;
+        }
+        z.c = v_3;
+    }
+    Ok(true)
+}
+
+fn r_r1(z: &mut Word, l: &mut Local) -> Stem {
+    Ok(l.i_p1 <= z.c)
+}
+
+fn r_step_1(z: &mut Word, l: &mut Local) -> Stem {
+    z.ket = z.c;
+    if z.c - 2 <= z.lb || z.at(z.c - 1) >> 5 != 3 || ((3435050 >> (z.at(z.c - 1) & 0x1f)) & 1) == 0
+    {
+        return Ok(false);
+    }
+    let among_var = z.among_back(A_1);
+    if among_var == 0 {
+        return Ok(false);
+    }
+    z.bra = z.c;
+    match among_var {
+        1 => {
+            z.replace("loga")?;
+        }
+        2 => {
+            z.replace("peh")?;
+        }
+        3 => {
+            z.replace("vojka")?;
+        }
+        4 => {
+            z.replace("bojka")?;
+        }
+        5 => {
+            z.replace("jak")?;
+        }
+        6 => {
+            z.replace("čajni")?;
+        }
+        7 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("cajni")?;
+        }
+        8 => {
+            z.replace("erni")?;
+        }
+        9 => {
+            z.replace("larni")?;
+        }
+        10 => {
+            z.replace("esni")?;
+        }
+        11 => {
+            z.replace("anjca")?;
+        }
+        12 => {
+            z.replace("ajca")?;
+        }
+        13 => {
+            z.replace("ljca")?;
+        }
+        14 => {
+            z.replace("ejca")?;
+        }
+        15 => {
+            z.replace("ojca")?;
+        }
+        16 => {
+            z.replace("ajka")?;
+        }
+        17 => {
+            z.replace("ojka")?;
+        }
+        18 => {
+            z.replace("šca")?;
+        }
+        19 => {
+            z.replace("ing")?;
+        }
+        20 => {
+            z.replace("tvenik")?;
+        }
+        21 => {
+            z.replace("tetika")?;
+        }
+        22 => {
+            z.replace("nstva")?;
+        }
+        23 => {
+            z.replace("nik")?;
+        }
+        24 => {
+            z.replace("tik")?;
+        }
+        25 => {
+            z.replace("zik")?;
+        }
+        26 => {
+            z.replace("snik")?;
+        }
+        27 => {
+            z.replace("kusi")?;
+        }
+        28 => {
+            z.replace("kusni")?;
+        }
+        29 => {
+            z.replace("kustva")?;
+        }
+        30 => {
+            z.replace("dušni")?;
+        }
+        31 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("dusni")?;
+        }
+        32 => {
+            z.replace("antni")?;
+        }
+        33 => {
+            z.replace("bilni")?;
+        }
+        34 => {
+            z.replace("tilni")?;
+        }
+        35 => {
+            z.replace("avilni")?;
+        }
+        36 => {
+            z.replace("silni")?;
+        }
+        37 => {
+            z.replace("gilni")?;
+        }
+        38 => {
+            z.replace("rilni")?;
+        }
+        39 => {
+            z.replace("nilni")?;
+        }
+        40 => {
+            z.replace("alni")?;
+        }
+        41 => {
+            z.replace("ozni")?;
+        }
+        42 => {
+            z.replace("ravi")?;
+        }
+        43 => {
+            z.replace("stavni")?;
+        }
+        44 => {
+            z.replace("pravni")?;
+        }
+        45 => {
+            z.replace("tivni")?;
+        }
+        46 => {
+            z.replace("sivni")?;
+        }
+        47 => {
+            z.replace("atni")?;
+        }
+        48 => {
+            z.replace("enta")?;
+        }
+        49 => {
+            z.replace("tetni")?;
+        }
+        50 => {
+            z.replace("pletni")?;
+        }
+        51 => {
+            z.replace("šavi")?;
+        }
+        52 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("savi")?;
+        }
+        53 => {
+            z.replace("anta")?;
+        }
+        54 => {
+            z.replace("ačka")?;
+        }
+        55 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("acka")?;
+        }
+        56 => {
+            z.replace("uška")?;
+        }
+        57 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("uska")?;
+        }
+        58 => {
+            z.replace("atka")?;
+        }
+        59 => {
+            z.replace("etka")?;
+        }
+        60 => {
+            z.replace("itka")?;
+        }
+        61 => {
+            z.replace("otka")?;
+        }
+        62 => {
+            z.replace("utka")?;
+        }
+        63 => {
+            z.replace("eskna")?;
+        }
+        64 => {
+            z.replace("tični")?;
+        }
+        65 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("ticni")?;
+        }
+        66 => {
+            z.replace("ojska")?;
+        }
+        67 => {
+            z.replace("esma")?;
+        }
+        68 => {
+            z.replace("metra")?;
+        }
+        69 => {
+            z.replace("centra")?;
+        }
+        70 => {
+            z.replace("istra")?;
+        }
+        71 => {
+            z.replace("osti")?;
+        }
+        72 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("osti")?;
+        }
+        73 => {
+            z.replace("dba")?;
+        }
+        74 => {
+            z.replace("čka")?;
+        }
+        75 => {
+            z.replace("mca")?;
+        }
+        76 => {
+            z.replace("nca")?;
+        }
+        77 => {
+            z.replace("voljni")?;
+        }
+        78 => {
+            z.replace("anki")?;
+        }
+        79 => {
+            z.replace("vca")?;
+        }
+        80 => {
+            z.replace("sca")?;
+        }
+        81 => {
+            z.replace("rca")?;
+        }
+        82 => {
+            z.replace("alca")?;
+        }
+        83 => {
+            z.replace("elca")?;
+        }
+        84 => {
+            z.replace("olca")?;
+        }
+        85 => {
+            z.replace("njca")?;
+        }
+        86 => {
+            z.replace("ekta")?;
+        }
+        87 => {
+            z.replace("izma")?;
+        }
+        88 => {
+            z.replace("jebi")?;
+        }
+        89 => {
+            z.replace("baci")?;
+        }
+        90 => {
+            z.replace("ašni")?;
+        }
+        91 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("asni")?;
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+fn r_step_2(z: &mut Word, l: &mut Local) -> Stem {
+    z.ket = z.c;
+    let among_var = z.among_back(A_2);
+    if among_var == 0 {
+        return Ok(false);
+    }
+    z.bra = z.c;
+    if !r_r1(z, l)? {
+        return Ok(false);
+    }
+    match among_var {
+        1 => {
+            z.replace("sk")?;
+        }
+        2 => {
+            z.replace("šk")?;
+        }
+        3 => {
+            z.replace("stv")?;
+        }
+        4 => {
+            z.replace("štv")?;
+        }
+        5 => {
+            z.replace("tanij")?;
+        }
+        6 => {
+            z.replace("manij")?;
+        }
+        7 => {
+            z.replace("panij")?;
+        }
+        8 => {
+            z.replace("ranij")?;
+        }
+        9 => {
+            z.replace("ganij")?;
+        }
+        10 => {
+            z.replace("an")?;
+        }
+        11 => {
+            z.replace("in")?;
+        }
+        12 => {
+            z.replace("on")?;
+        }
+        13 => {
+            z.replace("n")?;
+        }
+        14 => {
+            z.replace("ać")?;
+        }
+        15 => {
+            z.replace("eć")?;
+        }
+        16 => {
+            z.replace("uć")?;
+        }
+        17 => {
+            z.replace("ugov")?;
+        }
+        18 => {
+            z.replace("ug")?;
+        }
+        19 => {
+            z.replace("log")?;
+        }
+        20 => {
+            z.replace("g")?;
+        }
+        21 => {
+            z.replace("rari")?;
+        }
+        22 => {
+            z.replace("oti")?;
+        }
+        23 => {
+            z.replace("si")?;
+        }
+        24 => {
+            z.replace("li")?;
+        }
+        25 => {
+            z.replace("uj")?;
+        }
+        26 => {
+            z.replace("caj")?;
+        }
+        27 => {
+            z.replace("čaj")?;
+        }
+        28 => {
+            z.replace("ćaj")?;
+        }
+        29 => {
+            z.replace("đaj")?;
+        }
+        30 => {
+            z.replace("laj")?;
+        }
+        31 => {
+            z.replace("raj")?;
+        }
+        32 => {
+            z.replace("bij")?;
+        }
+        33 => {
+            z.replace("cij")?;
+        }
+        34 => {
+            z.replace("dij")?;
+        }
+        35 => {
+            z.replace("lij")?;
+        }
+        36 => {
+            z.replace("nij")?;
+        }
+        37 => {
+            z.replace("mij")?;
+        }
+        38 => {
+            z.replace("žij")?;
+        }
+        39 => {
+            z.replace("gij")?;
+        }
+        40 => {
+            z.replace("fij")?;
+        }
+        41 => {
+            z.replace("pij")?;
+        }
+        42 => {
+            z.replace("rij")?;
+        }
+        43 => {
+            z.replace("sij")?;
+        }
+        44 => {
+            z.replace("tij")?;
+        }
+        45 => {
+            z.replace("zij")?;
+        }
+        46 => {
+            z.replace("nal")?;
+        }
+        47 => {
+            z.replace("ijal")?;
+        }
+        48 => {
+            z.replace("ozil")?;
+        }
+        49 => {
+            z.replace("olov")?;
+        }
+        50 => {
+            z.replace("ol")?;
+        }
+        51 => {
+            z.replace("lem")?;
+        }
+        52 => {
+            z.replace("ram")?;
+        }
+        53 => {
+            z.replace("ar")?;
+        }
+        54 => {
+            z.replace("dr")?;
+        }
+        55 => {
+            z.replace("er")?;
+        }
+        56 => {
+            z.replace("or")?;
+        }
+        57 => {
+            z.replace("es")?;
+        }
+        58 => {
+            z.replace("is")?;
+        }
+        59 => {
+            z.replace("taš")?;
+        }
+        60 => {
+            z.replace("naš")?;
+        }
+        61 => {
+            z.replace("jaš")?;
+        }
+        62 => {
+            z.replace("kaš")?;
+        }
+        63 => {
+            z.replace("baš")?;
+        }
+        64 => {
+            z.replace("gaš")?;
+        }
+        65 => {
+            z.replace("vaš")?;
+        }
+        66 => {
+            z.replace("eš")?;
+        }
+        67 => {
+            z.replace("iš")?;
+        }
+        68 => {
+            z.replace("ikat")?;
+        }
+        69 => {
+            z.replace("lat")?;
+        }
+        70 => {
+            z.replace("et")?;
+        }
+        71 => {
+            z.replace("est")?;
+        }
+        72 => {
+            z.replace("ist")?;
+        }
+        73 => {
+            z.replace("kst")?;
+        }
+        74 => {
+            z.replace("ost")?;
+        }
+        75 => {
+            z.replace("išt")?;
+        }
+        76 => {
+            z.replace("ova")?;
+        }
+        77 => {
+            z.replace("av")?;
+        }
+        78 => {
+            z.replace("ev")?;
+        }
+        79 => {
+            z.replace("iv")?;
+        }
+        80 => {
+            z.replace("ov")?;
+        }
+        81 => {
+            z.replace("mov")?;
+        }
+        82 => {
+            z.replace("lov")?;
+        }
+        83 => {
+            z.replace("el")?;
+        }
+        84 => {
+            z.replace("anj")?;
+        }
+        85 => {
+            z.replace("enj")?;
+        }
+        86 => {
+            z.replace("šnj")?;
+        }
+        87 => {
+            z.replace("en")?;
+        }
+        88 => {
+            z.replace("šn")?;
+        }
+        89 => {
+            z.replace("čin")?;
+        }
+        90 => {
+            z.replace("roši")?;
+        }
+        91 => {
+            z.replace("oš")?;
+        }
+        92 => {
+            z.replace("evit")?;
+        }
+        93 => {
+            z.replace("ovit")?;
+        }
+        94 => {
+            z.replace("ast")?;
+        }
+        95 => {
+            z.replace("k")?;
+        }
+        96 => {
+            z.replace("eva")?;
+        }
+        97 => {
+            z.replace("ava")?;
+        }
+        98 => {
+            z.replace("iva")?;
+        }
+        99 => {
+            z.replace("uva")?;
+        }
+        100 => {
+            z.replace("ir")?;
+        }
+        101 => {
+            z.replace("ač")?;
+        }
+        102 => {
+            z.replace("ača")?;
+        }
+        103 => {
+            z.replace("ni")?;
+        }
+        104 => {
+            z.replace("a")?;
+        }
+        105 => {
+            z.replace("ur")?;
+        }
+        106 => {
+            z.replace("astaj")?;
+        }
+        107 => {
+            z.replace("istaj")?;
+        }
+        108 => {
+            z.replace("ostaj")?;
+        }
+        109 => {
+            z.replace("aj")?;
+        }
+        110 => {
+            z.replace("asta")?;
+        }
+        111 => {
+            z.replace("ista")?;
+        }
+        112 => {
+            z.replace("osta")?;
+        }
+        113 => {
+            z.replace("ta")?;
+        }
+        114 => {
+            z.replace("inj")?;
+        }
+        115 => {
+            z.replace("as")?;
+        }
+        116 => {
+            z.replace("i")?;
+        }
+        117 => {
+            z.replace("luč")?;
+        }
+        118 => {
+            z.replace("jeti")?;
+        }
+        119 => {
+            z.replace("e")?;
+        }
+        120 => {
+            z.replace("at")?;
+        }
+        121 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("luc")?;
+        }
+        122 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("snj")?;
+        }
+        123 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("os")?;
+        }
+        124 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("ac")?;
+        }
+        125 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("ec")?;
+        }
+        126 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("uc")?;
+        }
+        127 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("rosi")?;
+        }
+        128 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("aca")?;
+        }
+        129 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("jas")?;
+        }
+        130 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("tas")?;
+        }
+        131 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("gas")?;
+        }
+        132 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("nas")?;
+        }
+        133 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("kas")?;
+        }
+        134 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("vas")?;
+        }
+        135 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("bas")?;
+        }
+        136 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("as")?;
+        }
+        137 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("cin")?;
+        }
+        138 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("astaj")?;
+        }
+        139 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("istaj")?;
+        }
+        140 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("ostaj")?;
+        }
+        141 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("asta")?;
+        }
+        142 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("ista")?;
+        }
+        143 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("osta")?;
+        }
+        144 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("ava")?;
+        }
+        145 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("eva")?;
+        }
+        146 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("iva")?;
+        }
+        147 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("uva")?;
+        }
+        148 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("ova")?;
+        }
+        149 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("jeti")?;
+        }
+        150 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("inj")?;
+        }
+        151 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("ist")?;
+        }
+        152 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("es")?;
+        }
+        153 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("et")?;
+        }
+        154 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("is")?;
+        }
+        155 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("ir")?;
+        }
+        156 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("ur")?;
+        }
+        157 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("uj")?;
+        }
+        158 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("ni")?;
+        }
+        159 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("sn")?;
+        }
+        160 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("ta")?;
+        }
+        161 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("a")?;
+        }
+        162 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("i")?;
+        }
+        163 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("e")?;
+        }
+        164 => {
+            if !l.b_no_diacritics {
+                return Ok(false);
+            }
+            z.replace("n")?;
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+fn r_step_3(z: &mut Word, l: &mut Local) -> Stem {
+    z.ket = z.c;
+    if z.c <= z.lb || z.at(z.c - 1) >> 5 != 3 || ((3188642 >> (z.at(z.c - 1) & 0x1f)) & 1) == 0 {
+        return Ok(false);
+    }
+    if z.among_back(A_3) == 0 {
+        return Ok(false);
+    }
+    z.bra = z.c;
+    if !r_r1(z, l)? {
+        return Ok(false);
+    }
+    z.replace("")?;
+    Ok(true)
+}
+
+/// Leaves the stem in the word.
+pub fn stem(z: &mut Word) -> Stem {
+    let l = &mut Local::default();
+    r_cyr_to_lat(z)?;
+    r_prelude(z)?;
+    r_mark_regions(z, l)?;
+    z.lb = z.c;
+    z.c = z.l;
+    {
+        let v_1 = z.l - z.c;
+        r_step_1(z, l)?;
+        z.c = z.l - v_1;
+    }
+    {
+        let v_2 = z.l - z.c;
+        'lab0: {
+            'once1: {
+                let v_3 = z.l - z.c;
+                'lab1: {
+                    if !r_step_2(z, l)? {
+                        break 'lab1;
+                    }
+                    break 'once1;
+                }
+                z.c = z.l - v_3;
+                if !r_step_3(z, l)? {
+                    break 'lab0;
+                }
+            }
+        }
+        z.c = z.l - v_2;
+    }
+    z.c = z.lb;
+    Ok(true)
+}

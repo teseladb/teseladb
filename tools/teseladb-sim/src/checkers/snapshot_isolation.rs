@@ -21,6 +21,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use teseladb_txn::uncertainty::UNCERTAINTY_MS;
+
 use crate::checkers::Violation;
 
 /// The name of the checker in its violations.
@@ -95,7 +97,7 @@ pub fn check(history: &[Txn]) -> Result<(), Violation> {
     let orders = version_orders(history)?;
     let writers = writers(history);
     check_aborted_and_intermediate_reads(history, &writers)?;
-    let mut edges = dependencies(history, &orders, &writers);
+    let mut edges = dependencies(history, &orders, &writers, may_count);
     if let Some(c) = cycle_of(history.len(), &edges, &[Dep::Ww]) {
         return Err(anomaly("G0", history, &c));
     }
@@ -105,7 +107,7 @@ pub fn check(history: &[Txn]) -> Result<(), Violation> {
     if let Some(c) = si_cycle(history.len(), &edges) {
         return Err(anomaly("G-SI", history, &c));
     }
-    edges.extend(realtime_order(history));
+    edges.extend(realtime_order(history, may_count));
     if let Some(c) = cycle_of(history.len(), &edges, &[Dep::Ww, Dep::Wr, Dep::Rt]) {
         return Err(anomaly("G1c-realtime", history, &c));
     }
@@ -115,14 +117,88 @@ pub fn check(history: &[Txn]) -> Result<(), Violation> {
     Ok(())
 }
 
-/// The `rt` edges: from each committed transaction with an acknowledgement to each one with times
+/// The level a transaction of SQL asked for (033 FR-001, FR-002, FR-003).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// READ COMMITTED: each statement reads at a mark of its own.
+    Statement,
+    /// REPEATABLE READ: snapshot isolation.
+    Snapshot,
+    /// SERIALIZABLE.
+    Serial,
+}
+
+/// Checks a history of transactions of several levels: each one gets what it asked for, also from the others. Those of
+/// READ COMMITTED give no `rw` edges, those of SERIALIZABLE close no cycle at all among themselves (the reference promises
+/// nothing of a cycle with one of another level in it), and nobody misses an append that was acknowledged before it began.
+///
+/// # Errors
+///
+/// The first anomaly found.
+pub fn check_levels(history: &[Txn], level: impl Fn(&Txn) -> Level) -> Result<(), Violation> {
+    let orders = version_orders(history)?;
+    let writers = writers(history);
+    check_aborted_and_intermediate_reads(history, &writers)?;
+    let mut edges = dependencies(history, &orders, &writers, may_count);
+    edges.extend(realtime_order(history, may_count));
+    edges.retain(|(a, _, k)| *k != Dep::Rw || level(&history[*a]) != Level::Statement);
+    let serial = |t: &Txn| may_count(t) && level(t) == Level::Serial;
+    let mut among_serial = dependencies(history, &orders, &writers, serial);
+    among_serial.extend(realtime_order(history, serial));
+    let all = [Dep::Ww, Dep::Wr, Dep::Rt, Dep::Rw];
+    for (kind, kinds) in [("G0", &all[..1]), ("G1c", &all[..2]), ("G1c-realtime", &all[..3])] {
+        if let Some(c) = cycle_of(history.len(), &edges, kinds) {
+            return Err(anomaly(kind, history, &c));
+        }
+    }
+    if let Some(c) = si_cycle(history.len(), &edges) {
+        return Err(anomaly("G-SI", history, &c));
+    }
+    if let Some(c) = cycle_of(history.len(), &among_serial, &all) {
+        return Err(anomaly("G2", history, &c));
+    }
+    lost_appends(history, level)
+}
+
+/// An append acknowledged before a transaction began is in what that transaction reads. A statement of READ COMMITTED that
+/// already read something keeps its mark, so it may miss what another node committed within the uncertainty window (033,
+/// DP-008).
+fn lost_appends(history: &[Txn], level: impl Fn(&Txn) -> Level) -> Result<(), Violation> {
+    let committed = || history.iter().filter(|t| t.outcome == Outcome::Committed);
+    for reader in committed() {
+        let Some(times) = reader.realtime else { continue };
+        let window = match level(reader) {
+            Level::Statement => UNCERTAINTY_MS * 1_000_000,
+            Level::Snapshot | Level::Serial => 0,
+        };
+        for writer in committed() {
+            let before = |at: u64| at.saturating_add(window) < times.began;
+            if !writer.realtime.and_then(|r| r.acked).is_some_and(before) {
+                continue;
+            }
+            for op in &writer.ops {
+                let MicroOp::Append { key: of, value } = op else { continue };
+                let misses = |op: &MicroOp| matches!(op, MicroOp::Read { key, list } if key == of && !list.contains(value));
+                if reader.ops.iter().any(misses) {
+                    let (r, w) = (reader.id, writer.id);
+                    let detail =
+                        format!("lost append: transaction {r} misses {value} of {w} in {of}");
+                    return Err(Violation::safety(NAME, detail));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `rt` edges between the transactions that `counts` takes: from each committed transaction with an acknowledgement to each one with times
 /// that may count and began after it. Only the edges no chain of others implies: from `a` to `b`
 /// when no transaction acknowledged before `b` began also began after `a` was acknowledged.
-fn realtime_order(history: &[Txn]) -> Edges {
+fn realtime_order(history: &[Txn], counts: impl Fn(&Txn) -> bool) -> Edges {
     let mut acked: Vec<(u64, u64, usize)> = history
         .iter()
         .enumerate()
-        .filter(|(_, t)| t.outcome == Outcome::Committed)
+        .filter(|(_, t)| t.outcome == Outcome::Committed && counts(t))
         .filter_map(|(i, t)| t.realtime.and_then(|r| r.acked.map(|a| (a, r.began, i))))
         .collect();
     acked.sort_unstable();
@@ -135,7 +211,7 @@ fn realtime_order(history: &[Txn]) -> Edges {
         })
         .collect();
     let mut edges = Edges::new();
-    for (b, t) in history.iter().enumerate().filter(|(_, t)| may_count(t)) {
+    for (b, t) in history.iter().enumerate().filter(|(_, t)| counts(t)) {
         let Some(r) = t.realtime else { continue };
         let before = acked.partition_point(|&(a, _, _)| a < r.began);
         let Some(&floor) = before.checked_sub(1).and_then(|n| latest_begin.get(n)) else {
@@ -248,41 +324,40 @@ fn check_aborted_and_intermediate_reads(
     Ok(())
 }
 
-/// The `ww`, `wr` and `rw` edges between transactions that may count.
+/// The `ww`, `wr` and `rw` edges between the transactions that `counts` takes: the versions of the others are as if they
+/// were part of the next one.
 fn dependencies(
     history: &[Txn],
     orders: &BTreeMap<&str, &[i64]>,
     writers: &BTreeMap<(&str, i64), (usize, bool)>,
+    counts: impl Fn(&Txn) -> bool,
 ) -> Edges {
     let mut edges = Edges::new();
-    let writer = |key: &str, v: i64| writers.get(&(key, v)).map(|x| x.0);
+    let writer =
+        |key: &str, v: &i64| writers.get(&(key, *v)).map(|x| x.0).filter(|w| counts(&history[*w]));
     for (key, order) in orders {
-        for pair in order.windows(2) {
-            if let (Some(a), Some(b)) = (writer(key, pair[0]), writer(key, pair[1]))
-                && a != b
-            {
-                edges.insert((a, b, Dep::Ww));
-            }
+        let of: Vec<usize> = order.iter().filter_map(|v| writer(key, v)).collect();
+        for pair in of.windows(2).filter(|p| p[0] != p[1]) {
+            edges.insert((pair[0], pair[1], Dep::Ww));
         }
     }
-    for (i, t) in history.iter().enumerate().filter(|(_, t)| may_count(t)) {
+    for (i, t) in history.iter().enumerate().filter(|(_, t)| counts(t)) {
         for op in &t.ops {
             let MicroOp::Read { key, list } = op else { continue };
             let order = orders.get(key.as_str()).copied().unwrap_or(&[]);
-            if let Some(w) = list.last().and_then(|v| writer(key, *v))
+            if let Some(w) = list.iter().rev().find_map(|v| writer(key, v))
                 && w != i
             {
                 edges.insert((w, i, Dep::Wr));
             }
             // The next version after what the read saw: its writer comes after the reader.
-            if let Some(w) = order.get(list.len()).and_then(|v| writer(key, *v))
+            if let Some(w) = order.iter().skip(list.len()).find_map(|v| writer(key, v))
                 && w != i
             {
                 edges.insert((i, w, Dep::Rw));
             }
         }
     }
-    edges.retain(|(a, b, _)| may_count(&history[*a]) && may_count(&history[*b]));
     edges
 }
 

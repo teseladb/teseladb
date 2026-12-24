@@ -1,0 +1,964 @@
+SELECT '""'::json;
+>""
+%%
+SELECT $$''$$::json;
+!invalid input syntax for type json DETAIL: Token "'" is invalid.
+%%
+SELECT '"abc"'::json;
+>"abc"
+%%
+SELECT '"abc'::json;
+!invalid input syntax for type json DETAIL: Token ""abc" is invalid.
+%%
+SELECT '"abc
+def"'::json;
+!invalid input syntax for type json DETAIL: Character with value 0x0a must be escaped.
+%%
+SELECT '"\n\"\\"'::json;
+>"\n\"\\"
+%%
+SELECT '"\v"'::json;
+!invalid input syntax for type json DETAIL: Escape sequence "\v" is invalid.
+%%
+SELECT '1'::json;
+>1
+%%
+SELECT '0'::json;
+>0
+%%
+SELECT '01'::json;
+!invalid input syntax for type json DETAIL: Token "01" is invalid.
+%%
+SELECT '0.1'::json;
+>0.1
+%%
+SELECT '9223372036854775808'::json;	-- OK, even though it's too large for int8
+>9223372036854775808
+%%
+SELECT '1e100'::json;
+>1e100
+%%
+SELECT '1.3e100'::json;
+>1.3e100
+%%
+SELECT '1f2'::json;
+!invalid input syntax for type json DETAIL: Token "1f2" is invalid.
+%%
+SELECT '0.x1'::json;
+!invalid input syntax for type json DETAIL: Token "0.x1" is invalid.
+%%
+SELECT '1.3ex100'::json;
+!invalid input syntax for type json DETAIL: Token "1.3ex100" is invalid.
+%%
+SELECT '[]'::json;
+>[]
+%%
+SELECT '[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]'::json;
+>[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]
+%%
+SELECT '[1,2]'::json;
+>[1,2]
+%%
+SELECT '[1,2,]'::json;
+!invalid input syntax for type json DETAIL: Expected JSON value, but found "]".
+%%
+SELECT '[1,2'::json;
+!invalid input syntax for type json DETAIL: The input string ended unexpectedly.
+%%
+SELECT '[1,[2]'::json;
+!invalid input syntax for type json DETAIL: The input string ended unexpectedly.
+%%
+SELECT '{}'::json;
+>{}
+%%
+SELECT '{"abc"}'::json;
+!invalid input syntax for type json DETAIL: Expected ":", but found "}".
+%%
+SELECT '{"abc":1}'::json;
+>{"abc":1}
+%%
+SELECT '{1:"abc"}'::json;
+!invalid input syntax for type json DETAIL: Expected string or "}", but found "1".
+%%
+SELECT '{"abc",1}'::json;
+!invalid input syntax for type json DETAIL: Expected ":", but found ",".
+%%
+SELECT '{"abc"=1}'::json;
+!invalid input syntax for type json DETAIL: Token "=" is invalid.
+%%
+SELECT '{"abc"::1}'::json;
+!invalid input syntax for type json DETAIL: Expected JSON value, but found ":".
+%%
+SELECT '{"abc":1,"def":2,"ghi":[3,4],"hij":{"klm":5,"nop":[6]}}'::json;
+>{"abc":1,"def":2,"ghi":[3,4],"hij":{"klm":5,"nop":[6]}}
+%%
+SELECT '{"abc":1:2}'::json;
+!invalid input syntax for type json DETAIL: Expected "," or "}", but found ":".
+%%
+SELECT '{"abc":1,3}'::json;
+!invalid input syntax for type json DETAIL: Expected string, but found "3".
+%%
+SELECT 'true'::json;
+>true
+%%
+SELECT 'false'::json;
+>false
+%%
+SELECT 'null'::json;
+>null
+%%
+SELECT ' true '::json;
+>true
+%%
+SELECT 'true false'::json;
+!invalid input syntax for type json DETAIL: Expected end of input, but found "false".
+%%
+SELECT 'true, false'::json;
+!invalid input syntax for type json DETAIL: Expected end of input, but found ",".
+%%
+SELECT 'truf'::json;
+!invalid input syntax for type json DETAIL: Token "truf" is invalid.
+%%
+SELECT 'trues'::json;
+!invalid input syntax for type json DETAIL: Token "trues" is invalid.
+%%
+SELECT ''::json;
+!invalid input syntax for type json DETAIL: The input string ended unexpectedly.
+%%
+SELECT '    '::json;
+!invalid input syntax for type json DETAIL: The input string ended unexpectedly.
+%%
+SELECT '{
+		"one": 1,
+		"two":,"two",
+		"three":
+		true}'::json;
+!invalid input syntax for type json DETAIL: Expected JSON value, but found ",".
+%%
+SELECT '{
+		"one": 1,
+		"two":"two",
+		"averyveryveryveryveryveryveryveryveryverylongfieldname":}'::json;
+!invalid input syntax for type json DETAIL: Expected JSON value, but found "}".
+%%
+select pg_input_is_valid('{"a":true}', 'json');
+>t
+%%
+select pg_input_is_valid('{"a":true', 'json');
+>f
+%%
+select * from pg_input_error_info('{"a":true', 'json');
+>invalid input syntax for type json | The input string ended unexpectedly. |      | 22P02
+%%
+SELECT array_to_json('{{1,5},{99,100}}'::int[]);
+>[[1,5],[99,100]]
+%%
+SELECT row_to_json(row(1,'foo'));
+>{"f1":1,"f2":"foo"}
+%%
+select to_json(date '2014-05-28');
+>"2014-05-28"
+%%
+select to_json(date 'Infinity');
+>"infinity"
+%%
+select to_json(date '-Infinity');
+>"-infinity"
+%%
+select '{"a": [{"b": "c"}, {"b": "cc"}]}'::json -> null::text;
+>
+%%
+select '{"a": [{"b": "c"}, {"b": "cc"}]}'::json -> null::int;
+>
+%%
+select '{"a": [{"b": "c"}, {"b": "cc"}]}'::json -> 1;
+>
+%%
+select '{"a": [{"b": "c"}, {"b": "cc"}]}'::json -> -1;
+>
+%%
+select '{"a": [{"b": "c"}, {"b": "cc"}]}'::json -> 'z';
+>
+%%
+select '{"a": [{"b": "c"}, {"b": "cc"}]}'::json -> '';
+>
+%%
+select '[{"b": "c"}, {"b": "cc"}]'::json -> 1;
+>{"b": "cc"}
+%%
+select '[{"b": "c"}, {"b": "cc"}]'::json -> 3;
+>
+%%
+select '[{"b": "c"}, {"b": "cc"}]'::json -> 'z';
+>
+%%
+select '{"a": "c", "b": null}'::json -> 'b';
+>null
+%%
+select '"foo"'::json -> 1;
+>
+%%
+select '"foo"'::json -> 'z';
+>
+%%
+select '{"a": [{"b": "c"}, {"b": "cc"}]}'::json ->> null::text;
+>
+%%
+select '{"a": [{"b": "c"}, {"b": "cc"}]}'::json ->> null::int;
+>
+%%
+select '{"a": [{"b": "c"}, {"b": "cc"}]}'::json ->> 1;
+>
+%%
+select '{"a": [{"b": "c"}, {"b": "cc"}]}'::json ->> 'z';
+>
+%%
+select '{"a": [{"b": "c"}, {"b": "cc"}]}'::json ->> '';
+>
+%%
+select '[{"b": "c"}, {"b": "cc"}]'::json ->> 1;
+>{"b": "cc"}
+%%
+select '[{"b": "c"}, {"b": "cc"}]'::json ->> 3;
+>
+%%
+select '[{"b": "c"}, {"b": "cc"}]'::json ->> 'z';
+>
+%%
+select '{"a": "c", "b": null}'::json ->> 'b';
+>
+%%
+select '"foo"'::json ->> 1;
+>
+%%
+select '"foo"'::json ->> 'z';
+>
+%%
+SELECT json_array_length('[1,2,3,{"f1":1,"f2":[5,6]},4]');
+>5
+%%
+SELECT json_array_length('[]');
+>0
+%%
+SELECT json_array_length('{"f1":1,"f2":[5,6]}');
+!cannot get array length of a non-array
+%%
+SELECT json_array_length('4');
+!cannot get array length of a scalar
+%%
+select json_each('{"f1":[1,2,3],"f2":{"f3":1},"f4":null}');
+>(f1,"[1,2,3]")
+>(f2,"{""f3"":1}")
+>(f4,null)
+%%
+select * from json_each('{"f1":[1,2,3],"f2":{"f3":1},"f4":null,"f5":99,"f6":"stringy"}') q;
+>f1  | [1,2,3]
+>f2  | {"f3":1}
+>f4  | null
+>f5  | 99
+>f6  | "stringy"
+%%
+select json_each_text('{"f1":[1,2,3],"f2":{"f3":1},"f4":null,"f5":"null"}');
+>(f1,"[1,2,3]")
+>(f2,"{""f3"":1}")
+>(f4,)
+>(f5,null)
+%%
+select * from json_each_text('{"f1":[1,2,3],"f2":{"f3":1},"f4":null,"f5":99,"f6":"stringy"}') q;
+>f1  | [1,2,3]
+>f2  | {"f3":1}
+>f4  |
+>f5  | 99
+>f6  | stringy
+%%
+select json_extract_path('{"f2":{"f3":1},"f4":{"f5":99,"f6":"stringy"}}','f4','f6');
+>"stringy"
+%%
+select json_extract_path('{"f2":{"f3":1},"f4":{"f5":99,"f6":"stringy"}}','f2');
+>{"f3":1}
+%%
+select json_extract_path('{"f2":["f3",1],"f4":{"f5":99,"f6":"stringy"}}','f2',0::text);
+>"f3"
+%%
+select json_extract_path('{"f2":["f3",1],"f4":{"f5":99,"f6":"stringy"}}','f2',1::text);
+>1
+%%
+select json_extract_path_text('{"f2":{"f3":1},"f4":{"f5":99,"f6":"stringy"}}','f4','f6');
+>stringy
+%%
+select json_extract_path_text('{"f2":{"f3":1},"f4":{"f5":99,"f6":"stringy"}}','f2');
+>{"f3":1}
+%%
+select json_extract_path_text('{"f2":["f3",1],"f4":{"f5":99,"f6":"stringy"}}','f2',0::text);
+>f3
+%%
+select json_extract_path_text('{"f2":["f3",1],"f4":{"f5":99,"f6":"stringy"}}','f2',1::text);
+>1
+%%
+select json_extract_path('{"f2":{"f3":1},"f4":{"f5":null,"f6":"stringy"}}','f4','f5') is null as expect_false;
+>f
+%%
+select json_extract_path_text('{"f2":{"f3":1},"f4":{"f5":null,"f6":"stringy"}}','f4','f5') is null as expect_true;
+>t
+%%
+select json_extract_path('{"f2":{"f3":1},"f4":[0,1,2,null]}','f4','3') is null as expect_false;
+>f
+%%
+select json_extract_path_text('{"f2":{"f3":1},"f4":[0,1,2,null]}','f4','3') is null as expect_true;
+>t
+%%
+select '{"f2":{"f3":1},"f4":{"f5":99,"f6":"stringy"}}'::json#>array['f4','f6'];
+>"stringy"
+%%
+select '{"f2":{"f3":1},"f4":{"f5":99,"f6":"stringy"}}'::json#>array['f2'];
+>{"f3":1}
+%%
+select '{"f2":["f3",1],"f4":{"f5":99,"f6":"stringy"}}'::json#>array['f2','0'];
+>"f3"
+%%
+select '{"f2":["f3",1],"f4":{"f5":99,"f6":"stringy"}}'::json#>array['f2','1'];
+>1
+%%
+select '{"f2":{"f3":1},"f4":{"f5":99,"f6":"stringy"}}'::json#>>array['f4','f6'];
+>stringy
+%%
+select '{"f2":{"f3":1},"f4":{"f5":99,"f6":"stringy"}}'::json#>>array['f2'];
+>{"f3":1}
+%%
+select '{"f2":["f3",1],"f4":{"f5":99,"f6":"stringy"}}'::json#>>array['f2','0'];
+>f3
+%%
+select '{"f2":["f3",1],"f4":{"f5":99,"f6":"stringy"}}'::json#>>array['f2','1'];
+>1
+%%
+select '{"a": {"b":{"c": "foo"}}}'::json #> '{}';
+>{"a": {"b":{"c": "foo"}}}
+%%
+select '[1,2,3]'::json #> '{}';
+>[1,2,3]
+%%
+select '"foo"'::json #> '{}';
+>"foo"
+%%
+select '42'::json #> '{}';
+>42
+%%
+select 'null'::json #> '{}';
+>null
+%%
+select '{"a": {"b":{"c": "foo"}}}'::json #> array['a'];
+>{"b":{"c": "foo"}}
+%%
+select '{"a": {"b":{"c": "foo"}}}'::json #> array['a', null];
+>
+%%
+select '{"a": {"b":{"c": "foo"}}}'::json #> array['a', ''];
+>
+%%
+select '{"a": {"b":{"c": "foo"}}}'::json #> array['a','b'];
+>{"c": "foo"}
+%%
+select '{"a": {"b":{"c": "foo"}}}'::json #> array['a','b','c'];
+>"foo"
+%%
+select '{"a": {"b":{"c": "foo"}}}'::json #> array['a','b','c','d'];
+>
+%%
+select '{"a": {"b":{"c": "foo"}}}'::json #> array['a','z','c'];
+>
+%%
+select '{"a": [{"b": "c"}, {"b": "cc"}]}'::json #> array['a','1','b'];
+>"cc"
+%%
+select '{"a": [{"b": "c"}, {"b": "cc"}]}'::json #> array['a','z','b'];
+>
+%%
+select '[{"b": "c"}, {"b": "cc"}]'::json #> array['1','b'];
+>"cc"
+%%
+select '[{"b": "c"}, {"b": "cc"}]'::json #> array['z','b'];
+>
+%%
+select '[{"b": "c"}, {"b": null}]'::json #> array['1','b'];
+>null
+%%
+select '"foo"'::json #> array['z'];
+>
+%%
+select '42'::json #> array['f2'];
+>
+%%
+select '42'::json #> array['0'];
+>
+%%
+select '{"a": {"b":{"c": "foo"}}}'::json #>> '{}';
+>{"a": {"b":{"c": "foo"}}}
+%%
+select '[1,2,3]'::json #>> '{}';
+>[1,2,3]
+%%
+select '"foo"'::json #>> '{}';
+>foo
+%%
+select '42'::json #>> '{}';
+>42
+%%
+select 'null'::json #>> '{}';
+>
+%%
+select '{"a": {"b":{"c": "foo"}}}'::json #>> array['a'];
+>{"b":{"c": "foo"}}
+%%
+select '{"a": {"b":{"c": "foo"}}}'::json #>> array['a', null];
+>
+%%
+select '{"a": {"b":{"c": "foo"}}}'::json #>> array['a', ''];
+>
+%%
+select '{"a": {"b":{"c": "foo"}}}'::json #>> array['a','b'];
+>{"c": "foo"}
+%%
+select '{"a": {"b":{"c": "foo"}}}'::json #>> array['a','b','c'];
+>foo
+%%
+select '{"a": {"b":{"c": "foo"}}}'::json #>> array['a','b','c','d'];
+>
+%%
+select '{"a": {"b":{"c": "foo"}}}'::json #>> array['a','z','c'];
+>
+%%
+select '{"a": [{"b": "c"}, {"b": "cc"}]}'::json #>> array['a','1','b'];
+>cc
+%%
+select '{"a": [{"b": "c"}, {"b": "cc"}]}'::json #>> array['a','z','b'];
+>
+%%
+select '[{"b": "c"}, {"b": "cc"}]'::json #>> array['1','b'];
+>cc
+%%
+select '[{"b": "c"}, {"b": "cc"}]'::json #>> array['z','b'];
+>
+%%
+select '[{"b": "c"}, {"b": null}]'::json #>> array['1','b'];
+>
+%%
+select '"foo"'::json #>> array['z'];
+>
+%%
+select '42'::json #>> array['f2'];
+>
+%%
+select '42'::json #>> array['0'];
+>
+%%
+select json_array_elements('[1,true,[1,[2,3]],null,{"f1":1,"f2":[7,8,9]},false,"stringy"]');
+>1
+>true
+>[1,[2,3]]
+>null
+>{"f1":1,"f2":[7,8,9]}
+>false
+>"stringy"
+%%
+select * from json_array_elements('[1,true,[1,[2,3]],null,{"f1":1,"f2":[7,8,9]},false,"stringy"]') q;
+>1
+>true
+>[1,[2,3]]
+>null
+>{"f1":1,"f2":[7,8,9]}
+>false
+>"stringy"
+%%
+select json_array_elements_text('[1,true,[1,[2,3]],null,{"f1":1,"f2":[7,8,9]},false,"stringy"]');
+>1
+>true
+>[1,[2,3]]
+>
+>{"f1":1,"f2":[7,8,9]}
+>false
+>stringy
+%%
+select * from json_array_elements_text('[1,true,[1,[2,3]],null,{"f1":1,"f2":[7,8,9]},false,"stringy"]') q;
+>1
+>true
+>[1,[2,3]]
+>
+>{"f1":1,"f2":[7,8,9]}
+>false
+>stringy
+%%
+select * from json_populate_record(null::jpop,'{"a":"blurfl","x":43.2}') q;
+>blurfl |   |
+%%
+select * from json_populate_record(null::jpop,'{"a":"blurfl","x":43.2}') q;
+>blurfl |   |
+%%
+select * from json_populate_record(null::jpop,'{"a":[100,200,false],"x":43.2}') q;
+>[100,200,false] |   |
+%%
+SELECT i FROM json_populate_record(NULL::jsrec_i_not_null, '{"x": 43.2}') q;
+!domain js_int_not_null does not allow null values
+%%
+SELECT i FROM json_populate_record(NULL::jsrec_i_not_null, '{"i": null}') q;
+!domain js_int_not_null does not allow null values
+%%
+SELECT i FROM json_populate_record(NULL::jsrec_i_not_null, '{"i": 12345}') q;
+>12345
+%%
+SELECT ia FROM json_populate_record(NULL::jsrec, '{"ia": null}') q;
+>
+%%
+SELECT ia FROM json_populate_record(NULL::jsrec, '{"ia": 123}') q;
+!expected JSON array HINT: See the value of key "ia".
+%%
+SELECT ia FROM json_populate_record(NULL::jsrec, '{"ia": [1, "2", null, 4]}') q;
+>{1,2,NULL,4}
+%%
+SELECT ia FROM json_populate_record(NULL::jsrec, '{"ia": [[1, 2], [3, 4]]}') q;
+>{{1,2},{3,4}}
+%%
+SELECT ia FROM json_populate_record(NULL::jsrec, '{"ia": [[1], 2]}') q;
+!expected JSON array HINT: See the array element [1] of key "ia".
+%%
+SELECT ia FROM json_populate_record(NULL::jsrec, '{"ia": [[1], [2, 3]]}') q;
+!malformed JSON array DETAIL: Multidimensional arrays must have sub-arrays with matching dimensions.
+%%
+SELECT ia FROM json_populate_record(NULL::jsrec, '{"ia": "{1,2,3}"}') q;
+>{1,2,3}
+%%
+SELECT ia1 FROM json_populate_record(NULL::jsrec, '{"ia1": null}') q;
+>
+%%
+SELECT ia1 FROM json_populate_record(NULL::jsrec, '{"ia1": 123}') q;
+!expected JSON array HINT: See the value of key "ia1".
+%%
+SELECT ia1 FROM json_populate_record(NULL::jsrec, '{"ia1": [1, "2", null, 4]}') q;
+>{1,2,NULL,4}
+%%
+SELECT ia1 FROM json_populate_record(NULL::jsrec, '{"ia1": [[1, 2, 3]]}') q;
+>{{1,2,3}}
+%%
+SELECT ia1d FROM json_populate_record(NULL::jsrec, '{"ia1d": null}') q;
+>
+%%
+SELECT ia1d FROM json_populate_record(NULL::jsrec, '{"ia1d": 123}') q;
+!expected JSON array HINT: See the value of key "ia1d".
+%%
+SELECT ia1d FROM json_populate_record(NULL::jsrec, '{"ia1d": [1, "2", null, 4]}') q;
+!value for domain js_int_array_1d violates check constraint "js_int_array_1d_check"
+%%
+SELECT ia1d FROM json_populate_record(NULL::jsrec, '{"ia1d": [1, "2", null]}') q;
+>{1,2,NULL}
+%%
+SELECT ia2 FROM json_populate_record(NULL::jsrec, '{"ia2": [1, "2", null, 4]}') q;
+>{1,2,NULL,4}
+%%
+SELECT ia2 FROM json_populate_record(NULL::jsrec, '{"ia2": [[1, 2], [null, 4]]}') q;
+>{{1,2},{NULL,4}}
+%%
+SELECT ia2 FROM json_populate_record(NULL::jsrec, '{"ia2": [[], []]}') q;
+>{}
+%%
+SELECT ia2 FROM json_populate_record(NULL::jsrec, '{"ia2": [[1, 2], [3]]}') q;
+!malformed JSON array DETAIL: Multidimensional arrays must have sub-arrays with matching dimensions.
+%%
+SELECT ia2 FROM json_populate_record(NULL::jsrec, '{"ia2": [[1, 2], 3, 4]}') q;
+!expected JSON array HINT: See the array element [1] of key "ia2".
+%%
+SELECT ia2d FROM json_populate_record(NULL::jsrec, '{"ia2d": [[1, "2"], [null, 4]]}') q;
+!value for domain js_int_array_2d violates check constraint "js_int_array_2d_check"
+%%
+SELECT ia2d FROM json_populate_record(NULL::jsrec, '{"ia2d": [[1, "2", 3], [null, 5, 6]]}') q;
+>{{1,2,3},{NULL,5,6}}
+%%
+SELECT ia3 FROM json_populate_record(NULL::jsrec, '{"ia3": [1, "2", null, 4]}') q;
+>{1,2,NULL,4}
+%%
+SELECT ia3 FROM json_populate_record(NULL::jsrec, '{"ia3": [[1, 2], [null, 4]]}') q;
+>{{1,2},{NULL,4}}
+%%
+SELECT ia3 FROM json_populate_record(NULL::jsrec, '{"ia3": [ [[], []], [[], []], [[], []] ]}') q;
+>{}
+%%
+SELECT ia3 FROM json_populate_record(NULL::jsrec, '{"ia3": [ [[1, 2]], [[3, 4]] ]}') q;
+>{{{1,2}},{{3,4}}}
+%%
+SELECT ia3 FROM json_populate_record(NULL::jsrec, '{"ia3": [ [[1, 2], [3, 4]], [[5, 6], [7, 8]] ]}') q;
+>{{{1,2},{3,4}},{{5,6},{7,8}}}
+%%
+SELECT ia3 FROM json_populate_record(NULL::jsrec, '{"ia3": [ [[1, 2], [3, 4]], [[5, 6], [7, 8], [9, 10]] ]}') q;
+!malformed JSON array DETAIL: Multidimensional arrays must have sub-arrays with matching dimensions.
+%%
+SELECT ta FROM json_populate_record(NULL::jsrec, '{"ta": null}') q;
+>
+%%
+SELECT ta FROM json_populate_record(NULL::jsrec, '{"ta": 123}') q;
+!expected JSON array HINT: See the value of key "ta".
+%%
+SELECT ta FROM json_populate_record(NULL::jsrec, '{"ta": [1, "2", null, 4]}') q;
+>{1,2,NULL,4}
+%%
+SELECT ta FROM json_populate_record(NULL::jsrec, '{"ta": [[1, 2, 3], {"k": "v"}]}') q;
+!expected JSON array HINT: See the array element [1] of key "ta".
+%%
+SELECT c FROM json_populate_record(NULL::jsrec, '{"c": null}') q;
+>
+%%
+SELECT c FROM json_populate_record(NULL::jsrec, '{"c": "aaa"}') q;
+>aaa
+%%
+SELECT c FROM json_populate_record(NULL::jsrec, '{"c": "aaaaaaaaaa"}') q;
+>aaaaaaaaaa
+%%
+SELECT c FROM json_populate_record(NULL::jsrec, '{"c": "aaaaaaaaaaaaa"}') q;
+!value too long for type character(10)
+%%
+SELECT ca FROM json_populate_record(NULL::jsrec, '{"ca": null}') q;
+>
+%%
+SELECT ca FROM json_populate_record(NULL::jsrec, '{"ca": 123}') q;
+!expected JSON array HINT: See the value of key "ca".
+%%
+SELECT ca FROM json_populate_record(NULL::jsrec, '{"ca": [1, "2", null, 4]}') q;
+>{"1         ","2         ",NULL,"4         "}
+%%
+SELECT ca FROM json_populate_record(NULL::jsrec, '{"ca": ["aaaaaaaaaaaaaaaa"]}') q;
+!value too long for type character(10)
+%%
+SELECT ca FROM json_populate_record(NULL::jsrec, '{"ca": [[1, 2, 3], {"k": "v"}]}') q;
+!expected JSON array HINT: See the array element [1] of key "ca".
+%%
+SELECT js FROM json_populate_record(NULL::jsrec, '{"js": null}') q;
+>
+%%
+SELECT js FROM json_populate_record(NULL::jsrec, '{"js": true}') q;
+>true
+%%
+SELECT js FROM json_populate_record(NULL::jsrec, '{"js": 123.45}') q;
+>123.45
+%%
+SELECT js FROM json_populate_record(NULL::jsrec, '{"js": "123.45"}') q;
+>"123.45"
+%%
+SELECT js FROM json_populate_record(NULL::jsrec, '{"js": "abc"}') q;
+>"abc"
+%%
+SELECT js FROM json_populate_record(NULL::jsrec, '{"js": [123, "123", null, {"key": "value"}]}') q;
+>[123, "123", null, {"key": "value"}]
+%%
+SELECT js FROM json_populate_record(NULL::jsrec, '{"js": {"a": "bbb", "b": null, "c": 123.45}}') q;
+>{"a": "bbb", "b": null, "c": 123.45}
+%%
+SELECT jsb FROM json_populate_record(NULL::jsrec, '{"jsb": null}') q;
+>
+%%
+SELECT jsb FROM json_populate_record(NULL::jsrec, '{"jsb": true}') q;
+>true
+%%
+SELECT jsb FROM json_populate_record(NULL::jsrec, '{"jsb": 123.45}') q;
+>123.45
+%%
+SELECT jsb FROM json_populate_record(NULL::jsrec, '{"jsb": "123.45"}') q;
+>"123.45"
+%%
+SELECT jsb FROM json_populate_record(NULL::jsrec, '{"jsb": "abc"}') q;
+>"abc"
+%%
+SELECT jsb FROM json_populate_record(NULL::jsrec, '{"jsb": [123, "123", null, {"key": "value"}]}') q;
+>[123, "123", null, {"key": "value"}]
+%%
+SELECT jsb FROM json_populate_record(NULL::jsrec, '{"jsb": {"a": "bbb", "b": null, "c": 123.45}}') q;
+>{"a": "bbb", "b": null, "c": 123.45}
+%%
+SELECT jsa FROM json_populate_record(NULL::jsrec, '{"jsa": null}') q;
+>
+%%
+SELECT jsa FROM json_populate_record(NULL::jsrec, '{"jsa": 123}') q;
+!expected JSON array HINT: See the value of key "jsa".
+%%
+SELECT jsa FROM json_populate_record(NULL::jsrec, '{"jsa": [1, "2", null, 4]}') q;
+>{1,"\"2\"",NULL,4}
+%%
+SELECT jsa FROM json_populate_record(NULL::jsrec, '{"jsa": ["aaa", null, [1, 2, "3", {}], { "k" : "v" }]}') q;
+>{"\"aaa\"",NULL,"[1, 2, \"3\", {}]","{ \"k\" : \"v\" }"}
+%%
+SELECT rec FROM json_populate_record(NULL::jsrec, '{"rec": 123}') q;
+!cannot call populate_composite on a scalar
+%%
+SELECT rec FROM json_populate_record(NULL::jsrec, '{"rec": [1, 2]}') q;
+!cannot call populate_composite on an array
+%%
+SELECT reca FROM json_populate_record(NULL::jsrec, '{"reca": 123}') q;
+!expected JSON array HINT: See the value of key "reca".
+%%
+SELECT reca FROM json_populate_record(NULL::jsrec, '{"reca": [1, 2]}') q;
+!cannot call populate_composite on a scalar
+%%
+SELECT json_populate_record(null::record, '{"x": 0, "y": 1}');
+!could not determine row type for result of json_populate_record HINT: Provide a non-null record argument, or call the function in the FROM clause using a column definition list.
+%%
+SELECT json_populate_record(row(1,2), '{"f1": 0, "f2": 1}');
+>(0,1)
+%%
+SELECT * FROM
+  json_populate_record(null::record, '{"x": 776}') AS (x int, y int);
+>776 |
+%%
+select * from json_populate_recordset(null::jpop2, '[{"a":2,"c":3,"b":{"z":4},"d":6}]') q;
+>2 | {"z":4} | 3 | 6
+%%
+SELECT json_populate_recordset(null::record, '[{"x": 0, "y": 1}]');
+!could not determine row type for result of json_populate_recordset HINT: Provide a non-null record argument, or call the function in the FROM clause using a column definition list.
+%%
+SELECT json_populate_recordset(row(1,2), '[{"f1": 0, "f2": 1}]');
+>(0,1)
+%%
+SELECT * FROM
+  json_populate_recordset(null::record, '[{"x": 776}]') AS (x int, y int);
+>776 |
+%%
+SELECT json_populate_recordset(row(1,2), '[]');
+
+%%
+SELECT * FROM json_populate_recordset(NULL::jpop,'[]') q;
+
+%%
+SELECT * FROM
+  json_populate_recordset(null::record, '[]') AS (x int, y int);
+
+%%
+SELECT json_build_array('a',1,'b',1.2,'c',true,'d',null,'e',json '{"x": 3, "y": [1,2,3]}');
+>["a", 1, "b", 1.2, "c", true, "d", null, "e", {"x": 3, "y": [1,2,3]}]
+%%
+SELECT json_build_array('a', NULL);
+>["a", null]
+%%
+SELECT json_build_array(VARIADIC NULL::text[]);
+>
+%%
+SELECT json_build_array(VARIADIC '{}'::text[]);
+>[]
+%%
+SELECT json_build_array(VARIADIC '{a,b,c}'::text[]);
+>["a", "b", "c"]
+%%
+SELECT json_build_array(VARIADIC ARRAY['a', NULL]::text[]);
+>["a", null]
+%%
+SELECT json_build_array(VARIADIC '{1,2,3,4}'::text[]);
+>["1", "2", "3", "4"]
+%%
+SELECT json_build_array(VARIADIC '{1,2,3,4}'::int[]);
+>[1, 2, 3, 4]
+%%
+SELECT json_build_array(VARIADIC '{{1,4},{2,5},{3,6}}'::int[][]);
+>[1, 4, 2, 5, 3, 6]
+%%
+SELECT json_build_object('a',1,'b',1.2,'c',true,'d',null,'e',json '{"x": 3, "y": [1,2,3]}');
+>{"a" : 1, "b" : 1.2, "c" : true, "d" : null, "e" : {"x": 3, "y": [1,2,3]}}
+%%
+SELECT json_build_object('{a,b,c}'::text[]);
+!argument list must have even number of elements HINT: The arguments of json_build_object() must consist of alternating keys and values.
+%%
+SELECT json_build_object('{a,b,c}'::text[], '{d,e,f}'::text[]);
+!key value must be scalar, not array, composite, or json
+%%
+SELECT json_build_object('a', 'b', 'c');
+!argument list must have even number of elements HINT: The arguments of json_build_object() must consist of alternating keys and values.
+%%
+SELECT json_build_object(NULL, 'a');
+!null value not allowed for object key
+%%
+SELECT json_build_object('a', NULL);
+>{"a" : null}
+%%
+SELECT json_build_object(VARIADIC NULL::text[]);
+>
+%%
+SELECT json_build_object(VARIADIC '{}'::text[]);
+>{}
+%%
+SELECT json_build_object(VARIADIC '{a,b,c}'::text[]);
+!argument list must have even number of elements HINT: The arguments of json_build_object() must consist of alternating keys and values.
+%%
+SELECT json_build_object(VARIADIC ARRAY['a', NULL]::text[]);
+>{"a" : null}
+%%
+SELECT json_build_object(VARIADIC ARRAY[NULL, 'a']::text[]);
+!null value not allowed for object key
+%%
+SELECT json_build_object(VARIADIC '{1,2,3,4}'::text[]);
+>{"1" : "2", "3" : "4"}
+%%
+SELECT json_build_object(VARIADIC '{1,2,3,4}'::int[]);
+>{"1" : 2, "3" : 4}
+%%
+SELECT json_build_object(VARIADIC '{{1,4},{2,5},{3,6}}'::int[][]);
+>{"1" : 4, "2" : 5, "3" : 6}
+%%
+SELECT json_build_array();
+>[]
+%%
+SELECT json_build_object();
+>{}
+%%
+SELECT json_build_object(1,2);
+>{"1" : 2}
+%%
+SELECT json_build_object(null,2);
+!null value not allowed for object key
+%%
+SELECT json_build_object(json '{"a":1,"b":2}', 3);
+!key value must be scalar, not array, composite, or json
+%%
+SELECT json_build_object('{1,2,3}'::int[], 3);
+!key value must be scalar, not array, composite, or json
+%%
+SELECT json_object('{}');
+>{}
+%%
+SELECT json_object('{}', '{}');
+>{}
+%%
+SELECT json_object('{a,1,b,2,3,NULL,"d e f","a b c"}');
+>{"a" : "1", "b" : "2", "3" : null, "d e f" : "a b c"}
+%%
+SELECT json_object('{{a,1},{b,2},{3,NULL},{"d e f","a b c"}}');
+>{"a" : "1", "b" : "2", "3" : null, "d e f" : "a b c"}
+%%
+SELECT json_object('{a,b,c}');
+!array must have even number of elements
+%%
+SELECT json_object('{{a},{b}}');
+!array must have two columns
+%%
+SELECT json_object('{{a,b,c},{b,c,d}}');
+!array must have two columns
+%%
+SELECT json_object('{{{a,b},{c,d}},{{b,c},{d,e}}}');
+!wrong number of array subscripts
+%%
+select json_object('{a,b,c,"d e f"}','{1,2,3,"a b c"}');
+>{"a" : "1", "b" : "2", "c" : "3", "d e f" : "a b c"}
+%%
+SELECT json_object('{{a,1},{b,2},{3,NULL},{"d e f","a b c"}}', '{{a,1},{b,2},{3,NULL},{"d e f","a b c"}}');
+!wrong number of array subscripts
+%%
+select json_object('{a,b,c,"d e f",g}','{1,2,3,"a b c"}');
+!mismatched array dimensions
+%%
+select json_object('{a,b,c,"d e f"}','{1,2,3,"a b c",g}');
+!mismatched array dimensions
+%%
+select json_object('{a,b,NULL,"d e f"}','{1,2,3,"a b c"}');
+!null value not allowed for object key
+%%
+select json_object('{a,b,"","d e f"}','{1,2,3,"a b c"}');
+>{"a" : "1", "b" : "2", "" : "3", "d e f" : "a b c"}
+%%
+select * from json_to_record('{"a":1,"b":"foo","c":"bar"}')
+    as x(a int, b text, d text);
+>1 | foo |
+%%
+select * from json_to_recordset('[{"a":1,"b":"foo","d":false},{"a":2,"b":"bar","c":true}]')
+    as x(a int, b text, c boolean);
+>1 | foo |
+>2 | bar | t
+%%
+select * from json_to_recordset('[{"a":1,"b":{"d":"foo"},"c":true},{"a":2,"c":false,"b":{"d":"bar"}}]')
+    as x(a int, b json, c boolean);
+>1 | {"d":"foo"} | t
+>2 | {"d":"bar"} | f
+%%
+select * from json_to_record('{"ia": null}') as x(ia _int4);
+>
+%%
+select * from json_to_record('{"ia": 123}') as x(ia _int4);
+!expected JSON array HINT: See the value of key "ia".
+%%
+select * from json_to_record('{"ia": [1, "2", null, 4]}') as x(ia _int4);
+>{1,2,NULL,4}
+%%
+select * from json_to_record('{"ia": [[1, 2], [3, 4]]}') as x(ia _int4);
+>{{1,2},{3,4}}
+%%
+select * from json_to_record('{"ia": [[1], 2]}') as x(ia _int4);
+!expected JSON array HINT: See the array element [1] of key "ia".
+%%
+select * from json_to_record('{"ia": [[1], [2, 3]]}') as x(ia _int4);
+!malformed JSON array DETAIL: Multidimensional arrays must have sub-arrays with matching dimensions.
+%%
+select * from json_to_record('{"ia2": [1, 2, 3]}') as x(ia2 int[][]);
+>{1,2,3}
+%%
+select * from json_to_record('{"ia2": [[1, 2], [3, 4]]}') as x(ia2 int4[][]);
+>{{1,2},{3,4}}
+%%
+select * from json_to_record('{"ia2": [[[1], [2], [3]]]}') as x(ia2 int4[][]);
+>{{{1},{2},{3}}}
+%%
+select * from json_to_record('{"out": {"key": 1}}') as x(out json);
+>{"key": 1}
+%%
+select * from json_to_record('{"out": [{"key": 1}]}') as x(out json);
+>[{"key": 1}]
+%%
+select * from json_to_record('{"out": "{\"key\": 1}"}') as x(out json);
+>"{\"key\": 1}"
+%%
+select * from json_to_record('{"out": {"key": 1}}') as x(out jsonb);
+>{"key": 1}
+%%
+select * from json_to_record('{"out": [{"key": 1}]}') as x(out jsonb);
+>[{"key": 1}]
+%%
+select * from json_to_record('{"out": "{\"key\": 1}"}') as x(out jsonb);
+>"{\"key\": 1}"
+%%
+select json_strip_nulls(null);
+>
+%%
+select json_strip_nulls('1');
+>1
+%%
+select json_strip_nulls('"a string"');
+>"a string"
+%%
+select json_strip_nulls('null');
+>null
+%%
+select json_strip_nulls('[1,2,null,3,4]');
+>[1,2,null,3,4]
+%%
+select json_strip_nulls('{"a":1,"b":null,"c":[2,null,3],"d":{"e":4,"f":null}}');
+>{"a":1,"c":[2,null,3],"d":{"e":4}}
+%%
+select json_strip_nulls('[1,{"a":1,"b":null,"c":2},3]');
+>[1,{"a":1,"c":2},3]
+%%
+select json_strip_nulls('{"a": {"b": null, "c": null}, "d": {} }');
+>{"a":{},"d":{}}
+%%
+select json_strip_nulls(null, true);
+>
+%%
+select json_strip_nulls('1', true);
+>1
+%%
+select json_strip_nulls('"a string"', true);
+>"a string"
+%%
+select json_strip_nulls('null', true);
+>null
+%%
+select json_strip_nulls('[1,2,null,3,4]', true);
+>[1,2,3,4]
+%%
+select json_strip_nulls('{"a":1,"b":null,"c":[2,null,3],"d":{"e":4,"f":null}}', true);
+>{"a":1,"c":[2,3],"d":{"e":4}}
+%%
+select json_strip_nulls('[1,{"a":1,"b":null,"c":2},3]', true);
+>[1,{"a":1,"c":2},3]
+%%
+select json_strip_nulls('{"a": {"b": null, "c": null}, "d": {} }', true);
+>{"a":{},"d":{}}

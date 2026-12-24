@@ -1,0 +1,876 @@
+-- case
+create table a (x int, y text, z numeric, w int not null) partition by list (x)
+create table b (x int, y text, z numeric, w int not null) partition by range (x, y collate "C", (z + 1))
+create table c (x int, y text) partition by hash (x, y)
+create table e1 (x int) partition by list (x, x)
+=> ERROR	42P17	cannot use "list" partition strategy with more than one column
+create table e2 (x int) partition by range (nope)
+=> ERROR	42703	column "nope" named in partition key does not exist			45
+create table e3 (x int) partition by range (ctid)
+=> ERROR	42P17	cannot use system column "ctid" in partition key			45
+create table e4 (x int, g int generated always as (x + 1) stored) partition by range (g)
+=> ERROR	42P17	cannot use generated column in partition key	Column "g" is a generated column.		87
+create table e5 (x int, g int generated always as (x + 1) stored) partition by range ((g + 1))
+=> ERROR	42P17	cannot use generated column in partition key	Column "g" is a generated column.		87
+create table e6 (x int) partition by range ((random()))
+=> ERROR	42P17	functions in partition key expression must be marked IMMUTABLE
+create table e7 (x int) partition by range ((42))
+=> ERROR	42P17	cannot use constant expression as partition key
+create table e8 (x int) partition by range ((tableoid::int))
+=> ERROR	42P17	partition key expressions cannot contain system column references
+create table e9 (x int, y point) partition by range (y)
+=> ERROR	42704	data type point has no default operator class for access method "btree"		You must specify a btree operator class or define a default btree operator class for the data type.
+create table e10 (x int, y point) partition by hash (y)
+=> ERROR	42704	data type point has no default operator class for access method "hash"		You must specify a hash operator class or define a default hash operator class for the data type.
+create table e11 (x int) partition by range (x text_ops)
+=> ERROR	42804	operator class "text_ops" does not accept data type integer
+create table e12 (x int) partition by range (x nope_ops)
+=> ERROR	42704	operator class "nope_ops" does not exist for access method "btree"
+create table e13 (x int) partition by range (x collate "C")
+=> ERROR	42804	collations are not supported by type integer
+create table e14 (x int) partition by range (x nowhere.int4_ops)
+=> ERROR	3F000	schema "nowhere" does not exist
+create table e15 (x int) partition by list (('unknown'))
+=> ERROR	42P16	partition key column 1 has pseudo-type unknown
+create table e16 (x text) partition by range ((x collate "C"))
+create table e17 (x int, y text) partition by range (x int4_ops, y text_pattern_ops)
+create table e18 (x int) partition by magic (x)
+=> ERROR	22023	unrecognized partitioning strategy "magic"			39
+create table e19 (a int) partition by range (a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a)
+=> ERROR	54011	cannot partition using more than 32 columns
+\keys
+=> ROW	a	l	1	1	1978	0
+=> ROW	b	r	3	1 2 0	1978 3126 3125	0 950 0	({OPEXPR :opno 1758 :opfuncid 1724 :opresulttype 1700 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 1 :varattno 3 :vartype 1700 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 1 :varattnosyn 3 :location -1} {FUNCEXPR :funcid 1740 :funcresulttype 1700 :funcretset false :funcvariadic false :funcformat 2 :funccollid 0 :inputcollid 0 :args ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1}) :location -1})
+=> ROW	c	h	2	1 2	10020 10037	0 100
+=> ROW	e16	r	1	1	3126	950
+=> ROW	e17	r	2	1 2	1978 4217	0 100
+\depends
+=> ROW	column x of table a	table a	i
+=> ROW	column x of table b	table b	i
+=> ROW	column x of table c	table c	i
+=> ROW	column x of table e16	table e16	i
+=> ROW	column x of table e17	table e17	i
+=> ROW	column y of table b	table b	i
+=> ROW	column y of table c	table c	i
+=> ROW	column y of table e17	table e17	i
+=> ROW	column z of table b	table b	i
+-- case
+create table p (x int, y text) partition by list (x)
+create table p1 partition of p for values in (1, 2, null)
+create table p2 partition of p for values in (3, '4', 5 - 1)
+create table f1 partition of p for values in (2)
+=> ERROR	42P17	partition "f1" would overlap partition "p1"			47
+create table f2 partition of p for values in (null)
+=> ERROR	42P17	partition "f2" would overlap partition "p1"			47
+create table f3 partition of p for values in ('a')
+=> ERROR	22P02	invalid input syntax for type integer: "a"			47
+create table f4 partition of p for values in (6, 6)
+create table f5 partition of p for values from (1) to (2)
+=> ERROR	42P16	invalid bound specification for a list partition			43
+create table f6 partition of p for values with (modulus 10, remainder 1)
+=> ERROR	42P16	invalid bound specification for a list partition			43
+create table f7 partition of p for values in ('1'::text)
+=> ERROR	42804	specified value cannot be cast to type integer for column "x"			47
+create table f8 partition of p for values in (1.5)
+=> ERROR	42P17	partition "f8" would overlap partition "p1"			47
+create table pd partition of p default
+create table pd2 partition of p default
+=> ERROR	42P17	partition "pd2" conflicts with existing default partition "pd"			33
+create table f9 partition of p1 for values in (1)
+=> ERROR	42P17	"p1" is not partitioned
+insert into pd values (77, 'a')
+create table f10 partition of p for values in (77)
+=> ERROR	23514	updated partition constraint for default partition "pd" would be violated by some row				public	pd
+create table p3 partition of p for values in (78)
+\tree
+=> ROW	f4	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:6}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	p	p	f		t	f		pd
+=> ROW	p1	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:2} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue <>}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	p2	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:3} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:4}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	p3	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:78}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	pd	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default true :modulus 0 :remainder 0 :listdatums () :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+\columns
+=> ROW	f4	1	x	f	f	1
+=> ROW	f4	2	y	f	f	1
+=> ROW	p	1	x	f	t	0
+=> ROW	p	2	y	f	t	0
+=> ROW	p1	1	x	f	f	1
+=> ROW	p1	2	y	f	f	1
+=> ROW	p2	1	x	f	f	1
+=> ROW	p2	2	y	f	f	1
+=> ROW	p3	1	x	f	f	1
+=> ROW	p3	2	y	f	f	1
+=> ROW	pd	1	x	f	f	1
+=> ROW	pd	2	y	f	f	1
+\depends
+=> ROW	column x of table p	table p	i
+=> ROW	table f4	table p	a
+=> ROW	table p1	table p	a
+=> ROW	table p2	table p	a
+=> ROW	table p3	table p	a
+=> ROW	table pd	table p	a
+\call pg_partition_tree('p'::regclass)
+=> ROW	p	<null>	f	0
+=> ROW	p1	p	t	1
+=> ROW	p2	p	t	1
+=> ROW	f4	p	t	1
+=> ROW	pd	p	t	1
+=> ROW	p3	p	t	1
+\call pg_partition_tree('p1'::regclass)
+=> ROW	p1	p	t	0
+\call pg_partition_root('p1'::regclass)
+=> ROW	p
+\call pg_partition_ancestors('p1'::regclass)
+=> ROW	p1
+=> ROW	p
+create table plain (x int)
+\call pg_partition_tree('plain'::regclass)
+\call pg_partition_root('plain'::regclass)
+=> ROW	<null>
+\call pg_partition_ancestors('plain'::regclass)
+-- case
+create table tl (x text) partition by list (x)
+create table t1 partition of tl for values in ('a', 'b')
+create table t2 partition of tl for values in ('b' collate "C")
+=> ERROR	42P17	partition "t2" would overlap partition "t1"			48
+create table t3 partition of tl for values in ('a' collate "C")
+=> ERROR	42P17	partition "t3" would overlap partition "t1"			48
+create table t4 partition of tl for values in (1)
+create table bl (x bool) partition by list (x)
+create table b1 partition of bl for values in (true)
+create table b2 partition of bl for values in ('unknown')
+=> ERROR	22P02	invalid input syntax for type boolean: "unknown"			48
+create table b3 partition of bl for values in ('false')
+create table b4 partition of bl for values in ('f')
+=> ERROR	42P17	partition "b4" would overlap partition "b3"			48
+\tree
+=> ROW	b1	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 16 :consttypmod -1 :constcollid 0 :constlen 1 :constbyval true :location -1 :constvalue bool:true}) :lowerdatums () :upperdatums () :location -1}	f	f	bl:1
+=> ROW	b3	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 16 :consttypmod -1 :constcollid 0 :constlen 1 :constbyval true :location -1 :constvalue bool:false}) :lowerdatums () :upperdatums () :location -1}	f	f	bl:1
+=> ROW	bl	p	f		t	f
+=> ROW	t1	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:61} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:62}) :lowerdatums () :upperdatums () :location -1}	f	f	tl:1
+=> ROW	t4	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:31}) :lowerdatums () :upperdatums () :location -1}	f	f	tl:1
+=> ROW	tl	p	f		t	f
+-- case
+create table r (x int, y int) partition by range (x)
+create table r1 partition of r for values from (1) to (10)
+create table r2 partition of r for values from (10) to (20)
+create table r3 partition of r for values from (minvalue) to (1)
+create table r4 partition of r for values from (30) to (maxvalue)
+create table g1 partition of r for values from (5) to (6)
+=> ERROR	42P17	partition "g1" would overlap partition "r1"			49
+create table g2 partition of r for values from (15) to (25)
+=> ERROR	42P17	partition "g2" would overlap partition "r2"			49
+create table g3 partition of r for values from (40) to (50)
+=> ERROR	42P17	partition "g3" would overlap partition "r4"			49
+create table g4 partition of r for values from (22) to (22)
+=> ERROR	42P17	empty range bound specified for partition "g4"	Specified lower bound (22) is greater than or equal to upper bound (22).		49
+create table g5 partition of r for values from (23) to (22)
+=> ERROR	42P17	empty range bound specified for partition "g5"	Specified lower bound (23) is greater than or equal to upper bound (22).		49
+create table g6 partition of r for values from (null) to (22)
+=> ERROR	42P17	cannot specify NULL in range bound
+create table g7 partition of r for values from (1, 2) to (22)
+=> ERROR	42P16	FROM must specify exactly one value per partitioning column
+create table g8 partition of r for values from (1) to (22, 3)
+=> ERROR	42P16	TO must specify exactly one value per partitioning column
+create table g9 partition of r for values in (1)
+=> ERROR	42P16	invalid bound specification for a range partition			43
+create table g10 partition of r for values from (0) to (100)
+=> ERROR	42P17	partition "g10" would overlap partition "r3"			50
+create table g11 partition of r for values from ('a') to (100)
+=> ERROR	22P02	invalid input syntax for type integer: "a"			50
+create table rd partition of r default
+insert into rd values (21, 1)
+create table g12 partition of r for values from (20) to (22)
+=> ERROR	23514	updated partition constraint for default partition "rd" would be violated by some row				public	rd
+create table g13 partition of r for values from (22) to (30)
+\tree
+=> ROW	g13	r	t	{PARTITIONBOUNDSPEC :strategy 114 :is_default false :modulus 0 :remainder 0 :listdatums () :lowerdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:22} :location -1}) :upperdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:30} :location -1}) :location -1}	f	f	r:1
+=> ROW	r	p	f		t	f		rd
+=> ROW	r1	r	t	{PARTITIONBOUNDSPEC :strategy 114 :is_default false :modulus 0 :remainder 0 :listdatums () :lowerdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1} :location -1}) :upperdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:10} :location -1}) :location -1}	f	f	r:1
+=> ROW	r2	r	t	{PARTITIONBOUNDSPEC :strategy 114 :is_default false :modulus 0 :remainder 0 :listdatums () :lowerdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:10} :location -1}) :upperdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:20} :location -1}) :location -1}	f	f	r:1
+=> ROW	r3	r	t	{PARTITIONBOUNDSPEC :strategy 114 :is_default false :modulus 0 :remainder 0 :listdatums () :lowerdatums ({PARTITIONRANGEDATUM :kind -1 :value <> :location -1}) :upperdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1} :location -1}) :location -1}	f	f	r:1
+=> ROW	r4	r	t	{PARTITIONBOUNDSPEC :strategy 114 :is_default false :modulus 0 :remainder 0 :listdatums () :lowerdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:30} :location -1}) :upperdatums ({PARTITIONRANGEDATUM :kind 1 :value <> :location -1}) :location -1}	f	f	r:1
+=> ROW	rd	r	t	{PARTITIONBOUNDSPEC :strategy 114 :is_default true :modulus 0 :remainder 0 :listdatums () :lowerdatums () :upperdatums () :location -1}	f	f	r:1
+-- case
+create table m (x int, y text, z int) partition by range (x, y, z)
+create table m1 partition of m for values from (minvalue, minvalue, minvalue) to (1, 'a', 5)
+create table m2 partition of m for values from (1, 'a', 5) to (1, 'b', maxvalue)
+create table m3 partition of m for values from (1, 'b', maxvalue) to (2, minvalue, minvalue)
+create table m4 partition of m for values from (1, 'b', maxvalue) to (3, minvalue, minvalue)
+=> ERROR	42P17	partition "m4" would overlap partition "m3"			49
+create table h1 partition of m for values from (1, minvalue, 5) to (9, 'a', 1)
+=> ERROR	42804	every bound following MINVALUE must also be MINVALUE			62
+create table h2 partition of m for values from (1, maxvalue, 5) to (9, 'a', 1)
+=> ERROR	42804	every bound following MAXVALUE must also be MAXVALUE			62
+create table h3 partition of m for values from (5, maxvalue, minvalue) to (9, 'a', 1)
+=> ERROR	42804	every bound following MAXVALUE must also be MAXVALUE			62
+create table h4 partition of m for values from (0, 'z', 1) to (1, 'a', 1)
+=> ERROR	42P17	partition "h4" would overlap partition "m1"			49
+create table h5 partition of m for values from (1, 'a', 9) to (1, 'a', 10)
+=> ERROR	42P17	partition "h5" would overlap partition "m2"			52
+\tree
+=> ROW	m	p	f		t	f
+=> ROW	m1	r	t	{PARTITIONBOUNDSPEC :strategy 114 :is_default false :modulus 0 :remainder 0 :listdatums () :lowerdatums ({PARTITIONRANGEDATUM :kind -1 :value <> :location -1} {PARTITIONRANGEDATUM :kind -1 :value <> :location -1} {PARTITIONRANGEDATUM :kind -1 :value <> :location -1}) :upperdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1} :location -1} {PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:61} :location -1} {PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:5} :location -1}) :location -1}	f	f	m:1
+=> ROW	m2	r	t	{PARTITIONBOUNDSPEC :strategy 114 :is_default false :modulus 0 :remainder 0 :listdatums () :lowerdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1} :location -1} {PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:61} :location -1} {PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:5} :location -1}) :upperdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1} :location -1} {PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:62} :location -1} {PARTITIONRANGEDATUM :kind 1 :value <> :location -1}) :location -1}	f	f	m:1
+=> ROW	m3	r	t	{PARTITIONBOUNDSPEC :strategy 114 :is_default false :modulus 0 :remainder 0 :listdatums () :lowerdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1} :location -1} {PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:62} :location -1} {PARTITIONRANGEDATUM :kind 1 :value <> :location -1}) :upperdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:2} :location -1} {PARTITIONRANGEDATUM :kind -1 :value <> :location -1} {PARTITIONRANGEDATUM :kind -1 :value <> :location -1}) :location -1}	f	f	m:1
+-- case
+create table h (x int, y text) partition by hash (x, y)
+create table h1 partition of h for values with (modulus 4, remainder 0)
+create table h2 partition of h for values with (modulus 8, remainder 1)
+create table h3 partition of h for values with (modulus 8, remainder 5)
+create table k1 partition of h for values with (modulus 0, remainder 0)
+=> ERROR	42P16	modulus for hash partition must be an integer value greater than zero
+create table k2 partition of h for values with (modulus 4, remainder 4)
+=> ERROR	42P16	remainder for hash partition must be less than modulus
+create table k3 partition of h for values with (modulus -1, remainder 0)
+=> ERROR	42601	syntax error at or near "-"			57
+create table k4 partition of h for values with (modulus 4, remainder -1)
+=> ERROR	42601	syntax error at or near "-"			70
+create table k5 partition of h for values with (modulus 4, remainder 1)
+=> ERROR	42P17	partition "k5" would overlap partition "h2"			43
+create table k6 partition of h for values with (modulus 12, remainder 2)
+=> ERROR	42P17	every hash partition modulus must be a factor of the next larger modulus	The new modulus 12 is not divisible by 8, the modulus of existing partition "h3".
+create table k7 partition of h for values with (modulus 16, remainder 4)
+=> ERROR	42P17	partition "k7" would overlap partition "h1"			43
+create table k8 partition of h for values with (modulus 6, remainder 2)
+=> ERROR	42P17	every hash partition modulus must be a factor of the next larger modulus	The new modulus 6 is not divisible by 4, the modulus of existing partition "h1".
+create table k9 partition of h for values with (modulus 200, remainder 3)
+create table k10 partition of h default
+=> ERROR	42P16	a hash-partitioned table may not have a default partition
+create table k11 partition of h for values in (1)
+=> ERROR	42P16	invalid bound specification for a hash partition			44
+create table k12 partition of h for values from (1) to (2)
+=> ERROR	42P16	invalid bound specification for a hash partition			44
+create table k13 partition of h for values with (modulus 16, remainder 2)
+=> ERROR	42P17	every hash partition modulus must be a factor of the next larger modulus	The new modulus 16 is not a factor of 200, the modulus of existing partition "k9".
+create table k14 partition of h for values with (modulus 2, remainder 1)
+=> ERROR	42P17	partition "k14" would overlap partition "h2"			44
+create table k15 partition of h for values with (modulus 2)
+=> ERROR	42601	remainder for hash partition must be specified			44
+create table k16 partition of h for values with (modulus 2, modulus 4, remainder 1)
+=> ERROR	42710	modulus for hash partition provided more than once			61
+create table k17 partition of h for values with (nope 2, remainder 1)
+=> ERROR	42601	unrecognized hash partition bound specification "nope"			50
+\tree
+=> ROW	h	p	f		t	f
+=> ROW	h1	r	t	{PARTITIONBOUNDSPEC :strategy 104 :is_default false :modulus 4 :remainder 0 :listdatums () :lowerdatums () :upperdatums () :location -1}	f	f	h:1
+=> ROW	h2	r	t	{PARTITIONBOUNDSPEC :strategy 104 :is_default false :modulus 8 :remainder 1 :listdatums () :lowerdatums () :upperdatums () :location -1}	f	f	h:1
+=> ROW	h3	r	t	{PARTITIONBOUNDSPEC :strategy 104 :is_default false :modulus 8 :remainder 5 :listdatums () :lowerdatums () :upperdatums () :location -1}	f	f	h:1
+=> ROW	k9	r	t	{PARTITIONBOUNDSPEC :strategy 104 :is_default false :modulus 200 :remainder 3 :listdatums () :lowerdatums () :upperdatums () :location -1}	f	f	h:1
+create table notp (x int)
+create table k18 partition of notp for values in (1)
+=> ERROR	42P17	"notp" is not partitioned
+\call satisfies_hash_partition('h'::regclass, 4, 0, 1, 'a'::text)
+=> ROW	f
+\call satisfies_hash_partition('h'::regclass, 4, 1, 1, 'a'::text)
+=> ROW	t
+\call satisfies_hash_partition('h'::regclass, 4, 2, 1, 'a'::text)
+=> ROW	f
+\call satisfies_hash_partition('h'::regclass, 4, 3, 1, 'a'::text)
+=> ROW	f
+\call satisfies_hash_partition('h'::regclass, 4, 3, null::int, null::text)
+=> ROW	f
+\call satisfies_hash_partition('h'::regclass, 4, 0, null::int, null::text)
+=> ROW	t
+\call satisfies_hash_partition('notp'::regclass, 4, 0, 1)
+=> ERROR	22023	"notp" is not a hash partitioned table
+\call satisfies_hash_partition(0::oid, 4, 0, 1)
+=> ERROR	XX000	could not open relation with OID 0
+\call satisfies_hash_partition('h'::regclass, 0, 0, 1, 'a'::text)
+=> ERROR	22023	modulus for hash partition must be an integer value greater than zero
+\call satisfies_hash_partition('h'::regclass, 4, -1, 1, 'a'::text)
+=> ERROR	22023	remainder for hash partition must be an integer value greater than or equal to zero
+\call satisfies_hash_partition('h'::regclass, 4, 4, 1, 'a'::text)
+=> ERROR	22023	remainder for hash partition must be less than modulus
+\call satisfies_hash_partition('h'::regclass, 4, 0, 1)
+=> ERROR	22023	number of partitioning columns (2) does not match number of partition keys provided (1)
+\call satisfies_hash_partition('h'::regclass, 4, 0, 1, 2)
+=> ERROR	22023	column 2 of the partition key has type text, but supplied value is of type integer
+\call satisfies_hash_partition('h'::regclass, null, 0, 1, 'a'::text)
+=> ROW	f
+create table hi (x int, y int) partition by hash (x, y)
+\call satisfies_hash_partition('hi'::regclass, 3, 0, 1, 2)
+=> ROW	f
+\call satisfies_hash_partition('hi'::regclass, 3, 1, 1, 2)
+=> ROW	t
+\call satisfies_hash_partition('hi'::regclass, 3, 2, 1, 2)
+=> ROW	f
+-- case
+create table p (x int not null, y text, constraint cx check (x > 0)) partition by list (x)
+create table a1 (x int not null, y text, constraint cx check (x > 0))
+insert into a1 values (1, 'a'), (2, 'b')
+alter table p attach partition a1 for values in (1)
+=> ERROR	23514	partition constraint of relation "a1" is violated by some row				public	a1
+alter table p attach partition a1 for values in (1, 2)
+alter table p attach partition a1 for values in (3)
+=> ERROR	42809	"a1" is already a partition
+create table a2 (y text, x int not null, constraint cx check (x > 0))
+alter table p attach partition a2 for values in (2)
+=> ERROR	42P17	partition "a2" would overlap partition "a1"			50
+alter table p attach partition a2 for values in (3)
+create table a3 (x int not null, y int, constraint cx check (x > 0))
+alter table p attach partition a3 for values in (4)
+=> ERROR	42804	child table "a3" has different type for column "y"
+create table a4 (x int not null, constraint cx check (x > 0))
+alter table p attach partition a4 for values in (4)
+=> ERROR	42804	child table is missing column "y"
+create table a5 (x int not null, y text, z int, constraint cx check (x > 0))
+alter table p attach partition a5 for values in (4)
+=> ERROR	42804	table "a5" contains column "z" not found in parent "p"	The new partition may contain only the columns present in parent.
+create table a6 (x int, y text, constraint cx check (x > 0))
+alter table p attach partition a6 for values in (4)
+=> ERROR	42804	column "x" in child table "a6" must be marked NOT NULL
+create table a7 (x int not null, y text)
+alter table p attach partition a7 for values in (4)
+=> ERROR	42804	child table is missing constraint "cx"
+create table a8 (x int not null, y text, constraint cx check (x > 1))
+alter table p attach partition a8 for values in (4)
+=> ERROR	42804	child table "a8" has different definition for check constraint "cx"
+create table a9 (x int not null, y text collate "C", constraint cx check (x > 0))
+alter table p attach partition a9 for values in (4)
+=> ERROR	42P21	child table "a9" has different collation for column "y"
+create table a10 (x int not null, y varchar(5), constraint cx check (x > 0))
+alter table p attach partition a10 for values in (4)
+=> ERROR	42804	child table "a10" has different type for column "y"
+create table base (x int not null, y text, constraint cx check (x > 0))
+create table kid () inherits (base)
+alter table p attach partition kid for values in (4)
+=> ERROR	42809	cannot attach inheritance child as partition
+alter table p attach partition base for values in (4)
+=> ERROR	42809	cannot attach inheritance parent as partition
+alter table p attach partition p for values in (4)
+=> ERROR	42P07	circular inheritance not allowed	"p" is already a child of "p".
+alter table a1 attach partition a2 for values in (4)
+=> ERROR	42809	ALTER action ATTACH PARTITION cannot be performed on relation "a1"	This operation is not supported for tables.
+alter table p attach partition nope for values in (4)
+=> ERROR	42P01	relation "nope" does not exist
+create table ad (x int not null, y text, constraint cx check (x > 0))
+insert into ad values (3, 'a')
+alter table p attach partition ad default
+=> ERROR	23514	partition constraint of relation "ad" is violated by some row				public	ad
+create table ad2 (x int not null, y text, constraint cx check (x > 0))
+insert into ad2 values (30, 'a')
+alter table p attach partition ad2 default
+create table a11 (x int not null, y text, constraint cx check (x > 0))
+alter table p attach partition a11 for values in (30)
+=> ERROR	23514	updated partition constraint for default partition "ad2" would be violated by some row				public	ad2
+alter table p attach partition a11 for values in (31)
+\tree
+=> ROW	a1	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:2}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	a10	r	f		f	f
+=> ROW	a11	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:31}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	a2	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:3}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	a3	r	f		f	f
+=> ROW	a4	r	f		f	f
+=> ROW	a5	r	f		f	f
+=> ROW	a6	r	f		f	f
+=> ROW	a7	r	f		f	f
+=> ROW	a8	r	f		f	f
+=> ROW	a9	r	f		f	f
+=> ROW	ad	r	f		f	f
+=> ROW	ad2	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default true :modulus 0 :remainder 0 :listdatums () :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	base	r	f		t	f
+=> ROW	kid	r	f		f	f	base:1
+=> ROW	p	p	f		t	f		ad2
+\columns
+=> ROW	a1	1	x	t	f	1
+=> ROW	a1	2	y	f	f	1
+=> ROW	a10	1	x	t	t	0
+=> ROW	a10	2	y	f	t	0
+=> ROW	a11	1	x	t	f	1
+=> ROW	a11	2	y	f	f	1
+=> ROW	a2	1	y	f	f	1
+=> ROW	a2	2	x	t	f	1
+=> ROW	a3	1	x	t	t	0
+=> ROW	a3	2	y	f	t	0
+=> ROW	a4	1	x	t	t	0
+=> ROW	a5	1	x	t	t	0
+=> ROW	a5	2	y	f	t	0
+=> ROW	a5	3	z	f	t	0
+=> ROW	a6	1	x	f	t	0
+=> ROW	a6	2	y	f	t	0
+=> ROW	a7	1	x	t	t	0
+=> ROW	a7	2	y	f	t	0
+=> ROW	a8	1	x	t	t	0
+=> ROW	a8	2	y	f	t	0
+=> ROW	a9	1	x	t	t	0
+=> ROW	a9	2	y	f	t	0
+=> ROW	ad	1	x	t	t	0
+=> ROW	ad	2	y	f	t	0
+=> ROW	ad2	1	x	t	f	1
+=> ROW	ad2	2	y	f	f	1
+=> ROW	base	1	x	t	t	0
+=> ROW	base	2	y	f	t	0
+=> ROW	kid	1	x	t	f	1
+=> ROW	kid	2	y	f	f	1
+=> ROW	p	1	x	t	t	0
+=> ROW	p	2	y	f	t	0
+\constraints
+=> ROW	a1	a1_x_not_null	n	1	f	1	f			f	f
+=> ROW	a1	cx	c	1	f	1	f			f	f
+=> ROW	a10	a10_x_not_null	n	1	t	0	f			f	f
+=> ROW	a10	cx	c	1	t	0	f			f	f
+=> ROW	a11	a11_x_not_null	n	1	f	1	f			f	f
+=> ROW	a11	cx	c	1	f	1	f			f	f
+=> ROW	a2	a2_x_not_null	n	2	f	1	f			f	f
+=> ROW	a2	cx	c	2	f	1	f			f	f
+=> ROW	a3	a3_x_not_null	n	1	t	0	f			f	f
+=> ROW	a3	cx	c	1	t	0	f			f	f
+=> ROW	a4	a4_x_not_null	n	1	t	0	f			f	f
+=> ROW	a4	cx	c	1	t	0	f			f	f
+=> ROW	a5	a5_x_not_null	n	1	t	0	f			f	f
+=> ROW	a5	cx	c	1	t	0	f			f	f
+=> ROW	a6	cx	c	1	t	0	f			f	f
+=> ROW	a7	a7_x_not_null	n	1	t	0	f			f	f
+=> ROW	a8	a8_x_not_null	n	1	t	0	f			f	f
+=> ROW	a8	cx	c	1	t	0	f			f	f
+=> ROW	a9	a9_x_not_null	n	1	t	0	f			f	f
+=> ROW	a9	cx	c	1	t	0	f			f	f
+=> ROW	ad	ad_x_not_null	n	1	t	0	f			f	f
+=> ROW	ad	cx	c	1	t	0	f			f	f
+=> ROW	ad2	ad2_x_not_null	n	1	f	1	f			f	f
+=> ROW	ad2	cx	c	1	f	1	f			f	f
+=> ROW	base	base_x_not_null	n	1	t	0	f			f	f
+=> ROW	base	cx	c	1	t	0	f			f	f
+=> ROW	kid	base_x_not_null	n	1	f	1	f			f	f
+=> ROW	kid	cx	c	1	f	1	f			f	f
+=> ROW	p	cx	c	1	t	0	f			f	f
+=> ROW	p	p_x_not_null	n	1	t	0	f			f	f
+\depends
+=> ROW	column x of table p	table p	i
+=> ROW	table a1	table p	a
+=> ROW	table a11	table p	a
+=> ROW	table a2	table p	a
+=> ROW	table ad2	table p	a
+=> ROW	table kid	table base	n
+alter table p detach partition a1
+alter table p detach partition a1
+=> ERROR	42P01	relation "a1" is not a partition of relation "p"
+alter table p detach partition ad2
+alter table p detach partition nope
+=> ERROR	42P01	relation "nope" does not exist
+\tree
+=> ROW	a1	r	f		f	f
+=> ROW	a10	r	f		f	f
+=> ROW	a11	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:31}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	a2	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:3}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	a3	r	f		f	f
+=> ROW	a4	r	f		f	f
+=> ROW	a5	r	f		f	f
+=> ROW	a6	r	f		f	f
+=> ROW	a7	r	f		f	f
+=> ROW	a8	r	f		f	f
+=> ROW	a9	r	f		f	f
+=> ROW	ad	r	f		f	f
+=> ROW	ad2	r	f		f	f
+=> ROW	base	r	f		t	f
+=> ROW	kid	r	f		f	f	base:1
+=> ROW	p	p	f		t	f
+\columns
+=> ROW	a1	1	x	t	t	0
+=> ROW	a1	2	y	f	t	0
+=> ROW	a10	1	x	t	t	0
+=> ROW	a10	2	y	f	t	0
+=> ROW	a11	1	x	t	f	1
+=> ROW	a11	2	y	f	f	1
+=> ROW	a2	1	y	f	f	1
+=> ROW	a2	2	x	t	f	1
+=> ROW	a3	1	x	t	t	0
+=> ROW	a3	2	y	f	t	0
+=> ROW	a4	1	x	t	t	0
+=> ROW	a5	1	x	t	t	0
+=> ROW	a5	2	y	f	t	0
+=> ROW	a5	3	z	f	t	0
+=> ROW	a6	1	x	f	t	0
+=> ROW	a6	2	y	f	t	0
+=> ROW	a7	1	x	t	t	0
+=> ROW	a7	2	y	f	t	0
+=> ROW	a8	1	x	t	t	0
+=> ROW	a8	2	y	f	t	0
+=> ROW	a9	1	x	t	t	0
+=> ROW	a9	2	y	f	t	0
+=> ROW	ad	1	x	t	t	0
+=> ROW	ad	2	y	f	t	0
+=> ROW	ad2	1	x	t	t	0
+=> ROW	ad2	2	y	f	t	0
+=> ROW	base	1	x	t	t	0
+=> ROW	base	2	y	f	t	0
+=> ROW	kid	1	x	t	f	1
+=> ROW	kid	2	y	f	f	1
+=> ROW	p	1	x	t	t	0
+=> ROW	p	2	y	f	t	0
+\constraints
+=> ROW	a1	a1_x_not_null	n	1	t	0	f			f	f
+=> ROW	a1	cx	c	1	t	0	f			f	f
+=> ROW	a10	a10_x_not_null	n	1	t	0	f			f	f
+=> ROW	a10	cx	c	1	t	0	f			f	f
+=> ROW	a11	a11_x_not_null	n	1	f	1	f			f	f
+=> ROW	a11	cx	c	1	f	1	f			f	f
+=> ROW	a2	a2_x_not_null	n	2	f	1	f			f	f
+=> ROW	a2	cx	c	2	f	1	f			f	f
+=> ROW	a3	a3_x_not_null	n	1	t	0	f			f	f
+=> ROW	a3	cx	c	1	t	0	f			f	f
+=> ROW	a4	a4_x_not_null	n	1	t	0	f			f	f
+=> ROW	a4	cx	c	1	t	0	f			f	f
+=> ROW	a5	a5_x_not_null	n	1	t	0	f			f	f
+=> ROW	a5	cx	c	1	t	0	f			f	f
+=> ROW	a6	cx	c	1	t	0	f			f	f
+=> ROW	a7	a7_x_not_null	n	1	t	0	f			f	f
+=> ROW	a8	a8_x_not_null	n	1	t	0	f			f	f
+=> ROW	a8	cx	c	1	t	0	f			f	f
+=> ROW	a9	a9_x_not_null	n	1	t	0	f			f	f
+=> ROW	a9	cx	c	1	t	0	f			f	f
+=> ROW	ad	ad_x_not_null	n	1	t	0	f			f	f
+=> ROW	ad	cx	c	1	t	0	f			f	f
+=> ROW	ad2	ad2_x_not_null	n	1	t	0	f			f	f
+=> ROW	ad2	cx	c	1	t	0	f			f	f
+=> ROW	base	base_x_not_null	n	1	t	0	f			f	f
+=> ROW	base	cx	c	1	t	0	f			f	f
+=> ROW	kid	base_x_not_null	n	1	f	1	f			f	f
+=> ROW	kid	cx	c	1	f	1	f			f	f
+=> ROW	p	cx	c	1	t	0	f			f	f
+=> ROW	p	p_x_not_null	n	1	t	0	f			f	f
+\depends
+=> ROW	column x of table p	table p	i
+=> ROW	table a11	table p	a
+=> ROW	table a2	table p	a
+=> ROW	table kid	table base	n
+-- case
+create table p (x int, y int) partition by range (x)
+create table q (y int, x int) partition by list (y)
+create table q1 partition of q for values in (1)
+create table q2 partition of q for values in (2)
+insert into q1 values (1, 5)
+insert into q2 values (2, 50)
+alter table p attach partition q for values from (0) to (10)
+=> ERROR	23514	partition constraint of relation "q2" is violated by some row				public	q2
+alter table p attach partition q for values from (0) to (100)
+alter table q attach partition p for values in (7)
+=> ERROR	42P07	circular inheritance not allowed	"q" is already a child of "p".
+\tree
+=> ROW	p	p	f		t	f
+=> ROW	q	p	t	{PARTITIONBOUNDSPEC :strategy 114 :is_default false :modulus 0 :remainder 0 :listdatums () :lowerdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:0} :location -1}) :upperdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:100} :location -1}) :location -1}	t	f	p:1
+=> ROW	q1	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :lowerdatums () :upperdatums () :location -1}	f	f	q:1
+=> ROW	q2	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:2}) :lowerdatums () :upperdatums () :location -1}	f	f	q:1
+\call pg_partition_tree('p'::regclass)
+=> ROW	p	<null>	f	0
+=> ROW	q	p	f	1
+=> ROW	q1	q	t	2
+=> ROW	q2	q	t	2
+\call pg_partition_tree('q'::regclass)
+=> ROW	q	p	f	0
+=> ROW	q1	q	t	1
+=> ROW	q2	q	t	1
+\call pg_partition_root('q2'::regclass)
+=> ROW	p
+\call pg_partition_ancestors('q2'::regclass)
+=> ROW	q2
+=> ROW	q
+=> ROW	p
+alter table p detach partition q
+\tree
+=> ROW	p	p	f		t	f
+=> ROW	q	p	f		t	f
+=> ROW	q1	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :lowerdatums () :upperdatums () :location -1}	f	f	q:1
+=> ROW	q2	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:2}) :lowerdatums () :upperdatums () :location -1}	f	f	q:1
+alter table p detach partition q1
+=> ERROR	42P01	relation "q1" is not a partition of relation "p"
+-- case
+create table p (x int, y int) partition by list (x)
+create table p1 partition of p for values in (1)
+create table pd partition of p default
+alter table p detach partition p1 concurrently
+=> ERROR	55000	cannot detach partitions concurrently when a default partition exists
+alter table p detach partition p1 finalize
+=> ERROR	55000	cannot complete detaching partition "p1"	There's no pending concurrent detach.
+alter table p detach partition nope finalize
+=> ERROR	42P01	relation "nope" does not exist
+-- case
+create table p (x int not null, y text, primary key (x)) partition by list (x)
+create index p_y on p (y)
+create table p1 partition of p for values in (1)
+create table p2 (x int not null, y text)
+create index p2_other on p2 (y)
+alter table p attach partition p2 for values in (2)
+create table p3 (y text, x int primary key)
+alter table p attach partition p3 for values in (3)
+\tree
+=> ROW	p	p	f		t	f
+=> ROW	p1	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	p1_pkey	i	t		f	f	p_pkey:1		t
+=> ROW	p1_y_idx	i	t		f	f	p_y:1		t
+=> ROW	p2	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:2}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	p2_other	i	t		f	f	p_y:1		t
+=> ROW	p2_pkey	i	t		f	f	p_pkey:1		t
+=> ROW	p3	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:3}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	p3_pkey	i	t		f	f	p_pkey:1		t
+=> ROW	p3_y_idx	i	t		f	f	p_y:1		t
+=> ROW	p_pkey	I	f		t	f			t
+=> ROW	p_y	I	f		t	f			t
+\constraints
+=> ROW	p	p_pkey	p	1	t	0	t		p_pkey	f	f
+=> ROW	p	p_x_not_null	n	1	t	0	f			f	f
+=> ROW	p1	p1_pkey	p	1	f	1	f	p	p1_pkey	f	f
+=> ROW	p1	p_x_not_null	n	1	f	1	f			f	f
+=> ROW	p2	p2_pkey	p	1	f	1	f	p	p2_pkey	f	f
+=> ROW	p2	p2_x_not_null	n	1	f	1	f			f	f
+=> ROW	p3	p3_pkey	p	2	f	1	t	p	p3_pkey	f	f
+=> ROW	p3	p3_x_not_null	n	2	f	1	f			f	f
+\depends
+=> ROW	column x of table p	table p	i
+=> ROW	constraint p1_pkey on table p1	constraint p_pkey on table p	P
+=> ROW	constraint p1_pkey on table p1	table p1	S
+=> ROW	constraint p2_pkey on table p2	constraint p_pkey on table p	P
+=> ROW	constraint p2_pkey on table p2	table p2	S
+=> ROW	constraint p3_pkey on table p3	constraint p_pkey on table p	P
+=> ROW	constraint p3_pkey on table p3	table p3	S
+=> ROW	index p1_pkey	index p_pkey	P
+=> ROW	index p1_pkey	table p1	S
+=> ROW	index p1_y_idx	index p_y	P
+=> ROW	index p1_y_idx	table p1	S
+=> ROW	index p2_other	index p_y	P
+=> ROW	index p2_other	table p2	S
+=> ROW	index p2_pkey	index p_pkey	P
+=> ROW	index p2_pkey	table p2	S
+=> ROW	index p3_pkey	index p_pkey	P
+=> ROW	index p3_pkey	table p3	S
+=> ROW	index p3_y_idx	index p_y	P
+=> ROW	index p3_y_idx	table p3	S
+=> ROW	table p1	table p	a
+=> ROW	table p2	table p	a
+=> ROW	table p3	table p	a
+alter table p detach partition p2
+\tree
+=> ROW	p	p	f		t	f
+=> ROW	p1	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	p1_pkey	i	t		f	f	p_pkey:1		t
+=> ROW	p1_y_idx	i	t		f	f	p_y:1		t
+=> ROW	p2	r	f		f	f
+=> ROW	p2_other	i	f		f	f			t
+=> ROW	p2_pkey	i	f		f	f			t
+=> ROW	p3	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:3}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	p3_pkey	i	t		f	f	p_pkey:1		t
+=> ROW	p3_y_idx	i	t		f	f	p_y:1		t
+=> ROW	p_pkey	I	f		t	f			t
+=> ROW	p_y	I	f		t	f			t
+\constraints
+=> ROW	p	p_pkey	p	1	t	0	t		p_pkey	f	f
+=> ROW	p	p_x_not_null	n	1	t	0	f			f	f
+=> ROW	p1	p1_pkey	p	1	f	1	f	p	p1_pkey	f	f
+=> ROW	p1	p_x_not_null	n	1	f	1	f			f	f
+=> ROW	p2	p2_pkey	p	1	t	0	f		p2_pkey	f	f
+=> ROW	p2	p2_x_not_null	n	1	t	0	f			f	f
+=> ROW	p3	p3_pkey	p	2	f	1	t	p	p3_pkey	f	f
+=> ROW	p3	p3_x_not_null	n	2	f	1	f			f	f
+\depends
+=> ROW	column x of table p	table p	i
+=> ROW	constraint p1_pkey on table p1	constraint p_pkey on table p	P
+=> ROW	constraint p1_pkey on table p1	table p1	S
+=> ROW	constraint p3_pkey on table p3	constraint p_pkey on table p	P
+=> ROW	constraint p3_pkey on table p3	table p3	S
+=> ROW	index p1_pkey	index p_pkey	P
+=> ROW	index p1_pkey	table p1	S
+=> ROW	index p1_y_idx	index p_y	P
+=> ROW	index p1_y_idx	table p1	S
+=> ROW	index p3_pkey	index p_pkey	P
+=> ROW	index p3_pkey	table p3	S
+=> ROW	index p3_y_idx	index p_y	P
+=> ROW	index p3_y_idx	table p3	S
+=> ROW	table p1	table p	a
+=> ROW	table p3	table p	a
+-- case
+create table p (x int not null, y text) partition by list (x)
+create table p1 partition of p for values in (1)
+create table p2 partition of p for values in (2)
+create index i on only p (y)
+create index i1 on p1 (y)
+create index i1b on p1 (y)
+create index i2 on p2 (y)
+create index i2x on p2 (x)
+\tree
+=> ROW	i	I	f		f	f			f
+=> ROW	i1	i	f		f	f			t
+=> ROW	i1b	i	f		f	f			t
+=> ROW	i2	i	f		f	f			t
+=> ROW	i2x	i	f		f	f			t
+=> ROW	p	p	f		t	f
+=> ROW	p1	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	p2	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:2}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+alter index i attach partition i1
+alter index i attach partition i1
+alter index i attach partition i1b
+=> ERROR	55000	cannot attach index "i1b" as a partition of index "i"	Another index "i1" is already attached for partition "p1".
+alter index i attach partition i2x
+=> ERROR	42P17	cannot attach index "i2x" as a partition of index "i"	The index definitions do not match.
+alter index i attach partition nope
+=> ERROR	42P01	relation "nope" does not exist
+\tree
+=> ROW	i	I	f		t	f			f
+=> ROW	i1	i	t		f	f	i:1		t
+=> ROW	i1b	i	f		f	f			t
+=> ROW	i2	i	f		f	f			t
+=> ROW	i2x	i	f		f	f			t
+=> ROW	p	p	f		t	f
+=> ROW	p1	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	p2	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:2}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+alter index i1 attach partition i2
+=> ERROR	42809	ALTER action ATTACH PARTITION cannot be performed on relation "i1"	This operation is not supported for indexes.
+alter index i attach partition i2
+\tree
+=> ROW	i	I	f		t	f			t
+=> ROW	i1	i	t		f	f	i:1		t
+=> ROW	i1b	i	f		f	f			t
+=> ROW	i2	i	t		f	f	i:1		t
+=> ROW	i2x	i	f		f	f			t
+=> ROW	p	p	f		t	f
+=> ROW	p1	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+=> ROW	p2	r	t	{PARTITIONBOUNDSPEC :strategy 108 :is_default false :modulus 0 :remainder 0 :listdatums ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:2}) :lowerdatums () :upperdatums () :location -1}	f	f	p:1
+\depends
+=> ROW	column x of table p	table p	i
+=> ROW	index i1	index i	P
+=> ROW	index i1	table p1	S
+=> ROW	index i2	index i	P
+=> ROW	index i2	table p2	S
+=> ROW	table p1	table p	a
+=> ROW	table p2	table p	a
+create table o (x int not null, y text)
+create index oi on o (y)
+alter index i attach partition oi
+=> ERROR	55000	cannot attach index "oi" as a partition of index "i"	Index "oi" is not an index on any partition of table "p".
+create unique index u on only p (x)
+create unique index u1 on p1 (x)
+create index u2 on p2 (x)
+alter index u attach partition u1
+alter index u attach partition u2
+=> ERROR	42P17	cannot attach index "u2" as a partition of index "u"	The index definitions do not match.
+-- case
+create table b (x int not null, y text, constraint cx check (x > 0))
+create table c () inherits (b)
+create table d (z int) inherits (b)
+create table e (x int not null, y text, z int, constraint cx check (x > 0))
+alter table e inherit b
+alter table e inherit b
+=> ERROR	42P07	relation "b" would be inherited from more than once
+alter table e inherit d
+alter table b inherit e
+=> ERROR	42P07	circular inheritance not allowed	"e" is already a child of "b".
+alter table b inherit b
+=> ERROR	42P07	circular inheritance not allowed	"b" is already a child of "b".
+\tree
+=> ROW	b	r	f		t	f
+=> ROW	c	r	f		f	f	b:1
+=> ROW	d	r	f		t	f	b:1
+=> ROW	e	r	f		f	f	b:1,d:2
+\columns
+=> ROW	b	1	x	t	t	0
+=> ROW	b	2	y	f	t	0
+=> ROW	c	1	x	t	f	1
+=> ROW	c	2	y	f	f	1
+=> ROW	d	1	x	t	f	1
+=> ROW	d	2	y	f	f	1
+=> ROW	d	3	z	f	t	0
+=> ROW	e	1	x	t	t	2
+=> ROW	e	2	y	f	t	2
+=> ROW	e	3	z	f	t	1
+\constraints
+=> ROW	b	b_x_not_null	n	1	t	0	f			f	f
+=> ROW	b	cx	c	1	t	0	f			f	f
+=> ROW	c	b_x_not_null	n	1	f	1	f			f	f
+=> ROW	c	cx	c	1	f	1	f			f	f
+=> ROW	d	b_x_not_null	n	1	f	1	f			f	f
+=> ROW	d	cx	c	1	f	1	f			f	f
+=> ROW	e	cx	c	1	t	2	f			f	f
+=> ROW	e	e_x_not_null	n	1	t	2	f			f	f
+\depends
+=> ROW	table c	table b	n
+=> ROW	table d	table b	n
+=> ROW	table e	table b	n
+=> ROW	table e	table d	n
+create table f (x int not null, y text)
+alter table f inherit b
+=> ERROR	42804	child table is missing constraint "cx"
+create table g (x int not null, constraint cx check (x > 0))
+alter table g inherit b
+=> ERROR	42804	child table is missing column "y"
+create table h (x int, y text, constraint cx check (x > 0))
+alter table h inherit b
+=> ERROR	42804	column "x" in child table "h" must be marked NOT NULL
+create table i (x bigint not null, y text, constraint cx check (x > 0))
+alter table i inherit b
+=> ERROR	42804	child table "i" has different type for column "x"
+alter table e no inherit d
+alter table e no inherit d
+=> ERROR	42P01	relation "d" is not a parent of relation "e"
+alter table e no inherit b
+alter table e no inherit nope
+=> ERROR	42P01	relation "nope" does not exist
+\tree
+=> ROW	b	r	f		t	f
+=> ROW	c	r	f		f	f	b:1
+=> ROW	d	r	f		t	f	b:1
+=> ROW	e	r	f		f	f
+=> ROW	f	r	f		f	f
+=> ROW	g	r	f		f	f
+=> ROW	h	r	f		f	f
+=> ROW	i	r	f		f	f
+\columns
+=> ROW	b	1	x	t	t	0
+=> ROW	b	2	y	f	t	0
+=> ROW	c	1	x	t	f	1
+=> ROW	c	2	y	f	f	1
+=> ROW	d	1	x	t	f	1
+=> ROW	d	2	y	f	f	1
+=> ROW	d	3	z	f	t	0
+=> ROW	e	1	x	t	t	0
+=> ROW	e	2	y	f	t	0
+=> ROW	e	3	z	f	t	0
+=> ROW	f	1	x	t	t	0
+=> ROW	f	2	y	f	t	0
+=> ROW	g	1	x	t	t	0
+=> ROW	h	1	x	f	t	0
+=> ROW	h	2	y	f	t	0
+=> ROW	i	1	x	t	t	0
+=> ROW	i	2	y	f	t	0
+\constraints
+=> ROW	b	b_x_not_null	n	1	t	0	f			f	f
+=> ROW	b	cx	c	1	t	0	f			f	f
+=> ROW	c	b_x_not_null	n	1	f	1	f			f	f
+=> ROW	c	cx	c	1	f	1	f			f	f
+=> ROW	d	b_x_not_null	n	1	f	1	f			f	f
+=> ROW	d	cx	c	1	f	1	f			f	f
+=> ROW	e	cx	c	1	t	0	f			f	f
+=> ROW	e	e_x_not_null	n	1	t	0	f			f	f
+=> ROW	f	f_x_not_null	n	1	t	0	f			f	f
+=> ROW	g	cx	c	1	t	0	f			f	f
+=> ROW	g	g_x_not_null	n	1	t	0	f			f	f
+=> ROW	h	cx	c	1	t	0	f			f	f
+=> ROW	i	cx	c	1	t	0	f			f	f
+=> ROW	i	i_x_not_null	n	1	t	0	f			f	f
+\depends
+=> ROW	table c	table b	n
+=> ROW	table d	table b	n
+create table p (x int not null, y text) partition by list (x)
+alter table e inherit p
+=> ERROR	42809	cannot inherit from partitioned table "p"
+alter table p inherit e
+=> ERROR	42809	ALTER action INHERIT cannot be performed on relation "p"	This operation is not supported for partitioned tables.
+create table p1 partition of p for values in (1)
+alter table p1 inherit b
+=> ERROR	42809	cannot change inheritance of a partition
+alter table p1 no inherit p
+=> ERROR	42809	cannot change inheritance of a partition
+create table only_no (x int not null, y text, constraint cx check (x > 0) no inherit)
+alter table only_no inherit b
+=> ERROR	42P17	constraint "cx" conflicts with non-inherited constraint on child table "only_no"
+-- case
+create role alice37
+create table t (x int) partition by list (x)
+create table u (x int)
+set role alice37
+alter table t attach partition u for values in (1)
+=> ERROR	42501	must be owner of table t
+alter table u inherit t
+=> ERROR	42501	must be owner of table u
+create table mine (x int) partition by list (x)
+alter table mine attach partition u for values in (1)
+=> ERROR	42501	must be owner of table u

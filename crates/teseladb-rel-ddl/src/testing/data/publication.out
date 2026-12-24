@@ -1,0 +1,272 @@
+> CREATE PUBLICATION testpub_default;
+> CREATE PUBLICATION testpub_ins_trunct WITH (publish = insert);
+> ALTER PUBLICATION testpub_default SET (publish = update);
+> CREATE PUBLICATION testpub_xxx WITH (foo);
+ERROR:  unrecognized publication parameter: "foo"
+> CREATE PUBLICATION testpub_xxx WITH (publish = 'cluster, vacuum');
+ERROR:  unrecognized value for publication option "publish": "cluster"
+> CREATE PUBLICATION testpub_xxx WITH (publish_via_partition_root = 'true', publish_via_partition_root = '0');
+ERROR:  conflicting or redundant options
+> CREATE PUBLICATION testpub_xxx WITH (publish_generated_columns = stored, publish_generated_columns = none);
+ERROR:  conflicting or redundant options
+> CREATE PUBLICATION testpub_xxx WITH (publish_generated_columns = foo);
+ERROR:  invalid value for publication parameter "publish_generated_columns": "foo"
+DETAIL:  Valid values are "none" and "stored".
+> CREATE PUBLICATION testpub_xxx WITH (publish_generated_columns);
+ERROR:  invalid value for publication parameter "publish_generated_columns": ""
+DETAIL:  Valid values are "none" and "stored".
+> ALTER PUBLICATION testpub_default SET (publish = 'insert, update, delete');
+> CREATE SCHEMA pub_test;
+> CREATE TABLE testpub_tbl1 (id serial primary key, data text);
+> CREATE TABLE pub_test.testpub_nopk (foo int, bar int);
+> CREATE VIEW testpub_view AS SELECT 1;
+> CREATE TABLE testpub_parted (a int) PARTITION BY LIST (a);
+> CREATE PUBLICATION testpub_foralltables FOR ALL TABLES WITH (publish = 'insert');
+> ALTER PUBLICATION testpub_foralltables SET (publish = 'insert, update');
+> CREATE TABLE testpub_tbl2 (id serial primary key, data text);
+> ALTER PUBLICATION testpub_foralltables ADD TABLE testpub_tbl2;
+ERROR:  publication "testpub_foralltables" is defined as FOR ALL TABLES
+DETAIL:  Tables or sequences cannot be added to or dropped from FOR ALL TABLES publications.
+> ALTER PUBLICATION testpub_foralltables DROP TABLE testpub_tbl2;
+ERROR:  publication "testpub_foralltables" is defined as FOR ALL TABLES
+DETAIL:  Tables or sequences cannot be added to or dropped from FOR ALL TABLES publications.
+> ALTER PUBLICATION testpub_foralltables SET TABLE pub_test.testpub_nopk;
+ERROR:  publication "testpub_foralltables" is defined as FOR ALL TABLES
+DETAIL:  Tables or sequences cannot be added to or dropped from FOR ALL TABLES publications.
+> ALTER PUBLICATION testpub_foralltables ADD TABLES IN SCHEMA pub_test;
+ERROR:  publication "testpub_foralltables" is defined as FOR ALL TABLES
+DETAIL:  Schemas cannot be added to or dropped from FOR ALL TABLES publications.
+> ALTER PUBLICATION testpub_foralltables DROP TABLES IN SCHEMA pub_test;
+ERROR:  publication "testpub_foralltables" is defined as FOR ALL TABLES
+DETAIL:  Schemas cannot be added to or dropped from FOR ALL TABLES publications.
+> ALTER PUBLICATION testpub_foralltables SET TABLES IN SCHEMA pub_test;
+ERROR:  publication "testpub_foralltables" is defined as FOR ALL TABLES
+DETAIL:  Schemas cannot be added to or dropped from FOR ALL TABLES publications.
+> CREATE PUBLICATION testpub_fortable FOR TABLE testpub_tbl1;
+> ALTER PUBLICATION testpub_fortable ADD TABLES IN SCHEMA pub_test;
+> \pub testpub_fortable
+pub testpub_fortable|iudt|n
+rel testpub_tbl1||
+sch pub_test
+> ALTER PUBLICATION testpub_fortable DROP TABLES IN SCHEMA pub_test;
+> \pub testpub_fortable
+pub testpub_fortable|iudt|n
+rel testpub_tbl1||
+> ALTER PUBLICATION testpub_fortable SET TABLES IN SCHEMA pub_test;
+> \pub testpub_fortable
+pub testpub_fortable|iudt|n
+sch pub_test
+> CREATE PUBLICATION testpub_forschema FOR TABLES IN SCHEMA pub_test;
+> CREATE PUBLICATION testpub_for_tbl_schema FOR TABLES IN SCHEMA pub_test, TABLE pub_test.testpub_nopk;
+> \pub testpub_for_tbl_schema
+pub testpub_for_tbl_schema|iudt|n
+rel testpub_nopk||
+sch pub_test
+> CREATE PUBLICATION testpub_parsertst FOR TABLE pub_test.testpub_nopk, CURRENT_SCHEMA;
+ERROR:  invalid table name
+> CREATE PUBLICATION testpub_parsertst FOR TABLES IN SCHEMA foo, test.foo;
+ERROR:  invalid schema name
+> ALTER PUBLICATION testpub_forschema ADD TABLE pub_test.testpub_nopk;
+> \pub testpub_forschema
+pub testpub_forschema|iudt|n
+rel testpub_nopk||
+sch pub_test
+> ALTER PUBLICATION testpub_forschema DROP TABLE pub_test.testpub_nopk;
+> \pub testpub_forschema
+pub testpub_forschema|iudt|n
+sch pub_test
+> ALTER PUBLICATION testpub_forschema DROP TABLE pub_test.testpub_nopk;
+ERROR:  relation "testpub_nopk" is not part of the publication
+> ALTER PUBLICATION testpub_forschema SET TABLE pub_test.testpub_nopk;
+> \pub testpub_forschema
+pub testpub_forschema|iudt|n
+rel testpub_nopk||
+> SELECT pubname, puballtables FROM pg_publication WHERE pubname = 'testpub_foralltables';
+testpub_foralltables|t
+> \pub testpub_foralltables
+pub testpub_foralltables|aiu|n
+> CREATE TABLE testpub_tbl3 (id serial primary key, data text);
+> CREATE PUBLICATION testpub_foralltables_excepttable FOR ALL TABLES EXCEPT (TABLE testpub_tbl1, testpub_tbl2, TABLE testpub_tbl3);
+> \pub testpub_foralltables_excepttable
+pub testpub_foralltables_excepttable|aiudt|n
+rel testpub_tbl1|e|
+rel testpub_tbl2|e|
+rel testpub_tbl3|e|
+> CREATE PUBLICATION testpub_foralltables_excepttable1 FOR ALL TABLES EXCEPT (TABLE testpub_tbl1);
+> \pub testpub_foralltables_excepttable1
+pub testpub_foralltables_excepttable1|aiudt|n
+rel testpub_tbl1|e|
+> SELECT (pg_identify_object('pg_publication_rel'::regclass, pr.oid, 0)).*
+> FROM pg_publication_rel pr
+> JOIN pg_publication p ON p.oid = pr.prpubid
+> JOIN pg_class c ON c.oid = pr.prrelid
+> WHERE p.pubname = 'testpub_foralltables_excepttable1'
+>   AND c.relname = 'testpub_tbl1';
+publication excluded relation|||lane.testpub_tbl1 excluded from publication testpub_foralltables_excepttable1
+> CREATE PUBLICATION testpub_describe FOR TABLE testpub_tbl1;
+> SELECT p.pubname,
+>        pg_describe_object('pg_publication_rel'::regclass, pr.oid, 0) AS description,
+>        pr.prexcept
+> FROM pg_publication_rel pr
+> JOIN pg_publication p ON p.oid = pr.prpubid
+> WHERE p.pubname IN ('testpub_describe', 'testpub_foralltables_excepttable1')
+> ORDER BY p.pubname;
+testpub_describe|publication of table testpub_tbl1 in publication testpub_describe|f
+testpub_foralltables_excepttable1|exclusion of table testpub_tbl1 from publication testpub_foralltables_excepttable1|t
+> DROP PUBLICATION testpub_describe;
+> CREATE PUBLICATION testpub_foralltables_excepttable2 FOR ALL TABLES EXCEPT (testpub_tbl1, testpub_tbl2);
+ERROR:  syntax error at or near "testpub_tbl1"
+> CREATE TABLE testpub_exc_unlogged_tbl (a int);
+> CREATE PUBLICATION testpub_exc_unlogged FOR ALL TABLES EXCEPT (TABLE testpub_exc_unlogged_tbl);
+> ALTER TABLE testpub_exc_unlogged_tbl SET UNLOGGED;
+ERROR:  cannot change table "testpub_exc_unlogged_tbl" to unlogged because it is referenced by a publication
+DETAIL:  Unlogged relations cannot be published or excluded via an EXCEPT clause.
+HINT:  Drop the table from the publication, or remove it from the publication's EXCEPT clause, first.
+> DROP PUBLICATION testpub_exc_unlogged;
+> DROP TABLE testpub_exc_unlogged_tbl;
+> ALTER PUBLICATION testpub_foralltables_excepttable SET ALL TABLES EXCEPT (TABLE testpub_tbl2);
+> \pub testpub_foralltables_excepttable
+pub testpub_foralltables_excepttable|aiudt|n
+rel testpub_tbl2|e|
+> ALTER PUBLICATION testpub_foralltables_excepttable SET ALL TABLES EXCEPT (TABLE testpub_tbl1, testpub_tbl2, TABLE testpub_tbl3);
+> \pub testpub_foralltables_excepttable
+pub testpub_foralltables_excepttable|aiudt|n
+rel testpub_tbl1|e|
+rel testpub_tbl2|e|
+rel testpub_tbl3|e|
+> ALTER PUBLICATION testpub_foralltables_excepttable SET ALL TABLES;
+> \pub testpub_foralltables_excepttable
+pub testpub_foralltables_excepttable|aiudt|n
+> CREATE PUBLICATION testpub_forall_tbls_seqs;
+> ALTER PUBLICATION testpub_forall_tbls_seqs SET ALL TABLES, ALL SEQUENCES;
+> \pub testpub_forall_tbls_seqs
+pub testpub_forall_tbls_seqs|asiudt|n
+> ALTER PUBLICATION testpub_forall_tbls_seqs SET ALL TABLES;
+> \pub testpub_forall_tbls_seqs
+pub testpub_forall_tbls_seqs|aiudt|n
+> ALTER PUBLICATION testpub_forall_tbls_seqs SET ALL SEQUENCES;
+> \pub testpub_forall_tbls_seqs
+pub testpub_forall_tbls_seqs|siudt|n
+> ALTER PUBLICATION testpub_fortable SET ALL TABLES EXCEPT (TABLE testpub_tbl1);
+ERROR:  publication "testpub_fortable" does not support ALL TABLES operations
+DETAIL:  This operation requires the publication to be defined as FOR ALL TABLES/SEQUENCES or to be empty.
+> ALTER PUBLICATION testpub_fortable SET ALL TABLES;
+ERROR:  publication "testpub_fortable" does not support ALL TABLES operations
+DETAIL:  This operation requires the publication to be defined as FOR ALL TABLES/SEQUENCES or to be empty.
+> ALTER PUBLICATION testpub_fortable SET ALL SEQUENCES;
+ERROR:  publication "testpub_fortable" does not support ALL SEQUENCES operations
+DETAIL:  This operation requires the publication to be defined as FOR ALL TABLES/SEQUENCES or to be empty.
+> ALTER PUBLICATION testpub_forschema SET ALL TABLES EXCEPT (TABLE pub_test.testpub_nopk);
+ERROR:  publication "testpub_forschema" does not support ALL TABLES operations
+DETAIL:  This operation requires the publication to be defined as FOR ALL TABLES/SEQUENCES or to be empty.
+> ALTER PUBLICATION testpub_forschema SET ALL TABLES;
+ERROR:  publication "testpub_forschema" does not support ALL TABLES operations
+DETAIL:  This operation requires the publication to be defined as FOR ALL TABLES/SEQUENCES or to be empty.
+> ALTER PUBLICATION testpub_forschema SET ALL SEQUENCES;
+ERROR:  publication "testpub_forschema" does not support ALL SEQUENCES operations
+DETAIL:  This operation requires the publication to be defined as FOR ALL TABLES/SEQUENCES or to be empty.
+> DROP TABLE testpub_tbl2, testpub_tbl3;
+> DROP PUBLICATION testpub_foralltables, testpub_fortable, testpub_forschema, testpub_for_tbl_schema;
+> DROP PUBLICATION testpub_forall_tbls_seqs, testpub_foralltables_excepttable, testpub_foralltables_excepttable1;
+> CREATE TABLE testpub_tbl_parent (a int);
+> CREATE TABLE testpub_tbl_child (b text) INHERITS (testpub_tbl_parent);
+> CREATE PUBLICATION testpub3 FOR TABLE testpub_tbl_parent;
+> \pub testpub3
+pub testpub3|iudt|n
+rel testpub_tbl_child||
+rel testpub_tbl_parent||
+> CREATE PUBLICATION testpub4 FOR TABLE ONLY testpub_tbl_parent;
+> \pub testpub4
+pub testpub4|iudt|n
+rel testpub_tbl_parent||
+> CREATE PUBLICATION testpub5 FOR ALL TABLES EXCEPT (TABLE testpub_tbl_parent);
+> \pub testpub5
+pub testpub5|aiudt|n
+rel testpub_tbl_child|e|
+rel testpub_tbl_parent|e|
+> CREATE PUBLICATION testpub6 FOR ALL TABLES EXCEPT (TABLE testpub_tbl_parent *);
+> \pub testpub6
+pub testpub6|aiudt|n
+rel testpub_tbl_child|e|
+rel testpub_tbl_parent|e|
+> CREATE PUBLICATION testpub7 FOR ALL TABLES EXCEPT (TABLE ONLY testpub_tbl_parent);
+> \pub testpub7
+pub testpub7|aiudt|n
+rel testpub_tbl_parent|e|
+> DROP TABLE testpub_tbl_parent, testpub_tbl_child;
+> DROP PUBLICATION testpub3, testpub4, testpub5, testpub6, testpub7;
+> CREATE TABLE testpub_root(a int) PARTITION BY RANGE(a);
+> CREATE TABLE testpub_part1 PARTITION OF testpub_root FOR VALUES FROM (0) TO (100);
+> CREATE PUBLICATION testpub8 FOR ALL TABLES EXCEPT (TABLE testpub_root);
+> \pub testpub8
+pub testpub8|aiudt|n
+rel testpub_root|e|
+> CREATE PUBLICATION testpub9 FOR ALL TABLES EXCEPT (TABLE testpub_part1);
+ERROR:  cannot specify relation "lane.testpub_part1" in the publication EXCEPT clause
+DETAIL:  This operation is not supported for individual partitions.
+> CREATE TABLE "testpub Part2" PARTITION OF testpub_root FOR VALUES FROM (100) TO (200);
+> CREATE PUBLICATION testpub9 FOR ALL TABLES EXCEPT (TABLE "testpub Part2");
+ERROR:  cannot specify relation "lane.testpub Part2" in the publication EXCEPT clause
+DETAIL:  This operation is not supported for individual partitions.
+> CREATE TABLE tab_main (a int) PARTITION BY RANGE(a);
+> ALTER TABLE tab_main ATTACH PARTITION testpub_root FOR VALUES FROM (0) TO (200);
+ERROR:  cannot attach table "testpub_root" as partition because it is referenced in publication "testpub8" EXCEPT clause
+DETAIL:  The publication EXCEPT clause cannot contain tables that are partitions.
+HINT:  Change the publication's EXCEPT clause using ALTER PUBLICATION ... SET ALL TABLES.
+> DROP TABLE testpub_root, testpub_part1, "testpub Part2", tab_main;
+> DROP PUBLICATION testpub8;
+> CREATE SEQUENCE regress_pub_seq0;
+> CREATE SEQUENCE pub_test.regress_pub_seq1;
+> CREATE PUBLICATION regress_pub_forallsequences1 FOR ALL SEQUENCES;
+> SELECT pubname, puballtables, puballsequences FROM pg_publication WHERE pubname = 'regress_pub_forallsequences1';
+regress_pub_forallsequences1|f|t
+> \pub regress_pub_forallsequences1
+pub regress_pub_forallsequences1|siudt|n
+> CREATE PUBLICATION regress_pub_forallsequences2 FOR ALL SEQUENCES;
+> CREATE PUBLICATION regress_pub_for_allsequences_alltables FOR ALL SEQUENCES, ALL TABLES;
+> ALTER PUBLICATION regress_pub_for_allsequences_alltables SET (publish = 'insert');
+NOTICE:  publication parameters are not applicable to sequence synchronization and will be ignored for sequences
+> ALTER PUBLICATION regress_pub_for_allsequences_alltables SET (publish_generated_columns = 'stored');
+NOTICE:  publication parameters are not applicable to sequence synchronization and will be ignored for sequences
+> SELECT pubname, puballtables, puballsequences FROM pg_publication WHERE pubname = 'regress_pub_for_allsequences_alltables';
+regress_pub_for_allsequences_alltables|t|t
+> \pub regress_pub_for_allsequences_alltables
+pub regress_pub_for_allsequences_alltables|asi|s
+> DROP SEQUENCE regress_pub_seq0, pub_test.regress_pub_seq1;
+> DROP PUBLICATION regress_pub_forallsequences1;
+> DROP PUBLICATION regress_pub_forallsequences2;
+> DROP PUBLICATION regress_pub_for_allsequences_alltables;
+> CREATE PUBLICATION regress_pub_for_allsequences_alltables FOR ALL SEQUENCES, ALL TABLES, ALL TABLES;
+ERROR:  invalid publication object list
+DETAIL:  ALL TABLES can be specified only once.
+> CREATE PUBLICATION regress_pub_for_allsequences_alltables FOR ALL SEQUENCES, ALL TABLES, ALL SEQUENCES;
+ERROR:  invalid publication object list
+DETAIL:  ALL SEQUENCES can be specified only once.
+> CREATE PUBLICATION testpub_forparted;
+> CREATE PUBLICATION testpub_forparted1;
+> CREATE TABLE testpub_parted1 (LIKE testpub_parted);
+> CREATE TABLE testpub_parted2 (LIKE testpub_parted);
+> ALTER PUBLICATION testpub_forparted1 SET (publish='insert');
+> ALTER TABLE testpub_parted ATTACH PARTITION testpub_parted1 FOR VALUES IN (1);
+> ALTER TABLE testpub_parted ATTACH PARTITION testpub_parted2 FOR VALUES IN (2);
+> \upd testpub_parted1
+> ALTER PUBLICATION testpub_forparted ADD TABLE testpub_parted;
+> \pub testpub_forparted
+pub testpub_forparted|iudt|n
+rel testpub_parted||
+> \upd testpub_parted1
+ERROR:  cannot update table "testpub_parted1" because it does not have a replica identity and publishes updates
+HINT:  To enable updating the table, set REPLICA IDENTITY using ALTER TABLE.
+> ALTER TABLE testpub_parted DETACH PARTITION testpub_parted1;
+> \upd testpub_parted1
+> ALTER PUBLICATION testpub_forparted SET (publish_via_partition_root = true);
+> \pub testpub_forparted
+pub testpub_forparted|iudtr|n
+rel testpub_parted||
+> \upd testpub_parted2
+ERROR:  cannot update table "testpub_parted2" because it does not have a replica identity and publishes updates
+HINT:  To enable updating the table, set REPLICA IDENTITY using ALTER TABLE.
+> ALTER PUBLICATION testpub_forparted DROP TABLE testpub_parted;
+> \upd testpub_parted2
+> DROP TABLE testpub_parted1, testpub_parted2;
+> DROP PUBLICATION testpub_forparted, testpub_forparted1;

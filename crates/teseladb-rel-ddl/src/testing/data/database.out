@@ -1,0 +1,210 @@
+> create role lane030_r;
+> create role lane030_c createdb;
+> create database lane030_x with location '/tmp' owner nobody;
+WARNING:  LOCATION is not supported anymore
+HINT:  Consider using tablespaces instead.
+ERROR:  role "nobody" does not exist
+> create database lane030_x owner = lane030_r owner = lane030_c;
+ERROR:  conflicting or redundant options
+> create database lane030_x nonsense = 1;
+ERROR:  option "nonsense" not recognized
+> create database lane030_x oid = 3000;
+ERROR:  OIDs less than 16384 are reserved for system objects
+> create database lane030_x encoding = 77;
+ERROR:  77 is not a valid encoding code
+> create database lane030_x encoding = 'sjis';
+ERROR:  sjis is not a valid encoding name
+> create database lane030_x encoding = 'nope';
+ERROR:  nope is not a valid encoding name
+> create database lane030_x locale_provider = 'other';
+ERROR:  unrecognized locale provider: other
+> create database lane030_x connection limit = -2;
+ERROR:  invalid connection limit: -2
+> create database lane030_x allow_connections = 'perhaps';
+ERROR:  allow_connections requires a Boolean value
+> create database lane030_x template = 'nowhere';
+ERROR:  template database "nowhere" does not exist
+> create database lane030_x template = 'template0' strategy = 'magic';
+ERROR:  invalid create database strategy "magic"
+HINT:  Valid strategies are "wal_log" and "file_copy".
+> create database lane030_x encoding = 'latin1';
+ERROR:  encoding "LATIN1" does not match locale "C.UTF-8"
+DETAIL:  The chosen LC_CTYPE setting requires encoding "UTF8".
+> create database lane030_x encoding = 'latin1' lc_collate 'C' lc_ctype 'C';
+ERROR:  encoding "LATIN1" does not match locale "C.UTF-8"
+> create database lane030_x lc_collate 'xx_YY';
+ERROR:  invalid LC_COLLATE locale name: "xx_YY"
+HINT:  If the locale name is specific to the builtin provider, use BUILTIN_LOCALE.
+> create database lane030_x lc_ctype 'xx_YY';
+ERROR:  invalid LC_CTYPE locale name: "xx_YY"
+HINT:  If the locale name is specific to the builtin provider, use BUILTIN_LOCALE.
+> create database lane030_x locale_provider libc template template0 lc_ctype 'nosuch';
+ERROR:  invalid LC_CTYPE locale name: "nosuch"
+> create database lane030_x locale_provider icu template template0 lc_collate 'nosuch';
+ERROR:  invalid LC_COLLATE locale name: "nosuch"
+HINT:  If the locale name is specific to the ICU provider, use ICU_LOCALE.
+> create database lane030_x lc_collate 'es_ES.ISO8859-1';
+ERROR:  encoding "UTF8" does not match locale "es_ES.ISO8859-1"
+DETAIL:  The chosen LC_COLLATE setting requires encoding "LATIN1".
+> create database lane030_x lc_ctype 'es_ES.ISO8859-1';
+ERROR:  encoding "UTF8" does not match locale "es_ES.ISO8859-1"
+DETAIL:  The chosen LC_CTYPE setting requires encoding "LATIN1".
+> create database lane030_x lc_collate 'es_ES.UTF-8';
+ERROR:  new collation (es_ES.UTF-8) is incompatible with the collation of the template database (C.UTF-8)
+HINT:  Use the same collation as in the template database, or use template0 as template.
+> create database lane030_x lc_ctype 'C';
+ERROR:  new LC_CTYPE (C) is incompatible with the LC_CTYPE of the template database (C.UTF-8)
+HINT:  Use the same LC_CTYPE as in the template database, or use template0 as template.
+> create database lane030_x icu_locale 'en';
+ERROR:  ICU locale cannot be specified unless locale provider is ICU
+> create database lane030_x icu_rules '&a < b';
+ERROR:  ICU rules cannot be specified unless locale provider is ICU
+> create database lane030_x locale_provider libc template template0 builtin_locale 'C';
+ERROR:  BUILTIN_LOCALE cannot be specified unless locale provider is builtin
+> create database lane030_x locale_provider libc;
+ERROR:  new locale provider (libc) does not match locale provider of the template database (builtin)
+HINT:  Use the same locale provider as in the template database, or use template0 as template.
+> create database lane030_x locale_provider icu template template0 icu_locale 'x1' lc_collate 'C' lc_ctype 'C';
+WARNING:  could not convert locale name "x1" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+WARNING:  ICU locale "x1" has unknown language "x1"
+HINT:  To disable ICU locale validation, set the parameter "icu_validation_level" to "disabled".
+> drop database lane030_x;
+> create database lane030_x locale_provider icu template template0 icu_locale 'nonsense';
+WARNING:  ICU locale "nonsense" has unknown language "nonsense"
+HINT:  To disable ICU locale validation, set the parameter "icu_validation_level" to "disabled".
+> drop database if exists lane030_x;
+> create database lane030_x locale_provider builtin template template0 locale 'en_US';
+ERROR:  invalid locale name "en_US" for builtin provider
+> create database lane030_x locale_provider builtin template template0 builtin_locale 'nope';
+ERROR:  invalid locale name "nope" for builtin provider
+> create database lane030_x tablespace nospace;
+ERROR:  tablespace "nospace" does not exist
+> create database lane030_x tablespace pg_global;
+ERROR:  pg_global cannot be used as default tablespace
+> create database template1;
+ERROR:  database "template1" already exists
+> create database lane030_x oid = 5;
+ERROR:  OIDs less than 16384 are reserved for system objects
+> \as lane030_r
+> create database lane030_x;
+ERROR:  permission denied to create database
+> drop database template1;
+ERROR:  must be owner of database template1
+> alter database template1 is_template false;
+ERROR:  must be owner of database template1
+> alter database template1 refresh collation version;
+ERROR:  must be owner of database template1
+> alter database template1 set work_mem = 100;
+ERROR:  must be owner of database template1
+> alter database template1 owner to lane030_r;
+ERROR:  must be owner of database template1
+> alter database template1 rename to other;
+ERROR:  must be owner of database template1
+> \as lane030_c
+> create database lane030_x owner lane030_r;
+ERROR:  must be able to SET ROLE "lane030_r"
+> create database lane030_x tablespace pg_default;
+ERROR:  permission denied for tablespace pg_default
+> create database lane030_x;
+> \db lane030_x
+db lane030_x|lane030_c|6|b|c|-1|pg_default|C.UTF-8|C.UTF-8|C.UTF-8||1
+> alter database lane030_x owner to lane030_r;
+ERROR:  must be able to SET ROLE "lane030_r"
+> alter database lane030_x rename to lane030_y;
+> create database lane030_x template lane030_y;
+> \as lane030_r
+> create database lane030_z template lane030_y;
+ERROR:  permission denied to create database
+> \as
+> drop database lane030_x;
+> alter database lane030_y owner to lane030_r;
+> \db lane030_y
+db lane030_y|lane030_r|6|b|c|-1|pg_default|C.UTF-8|C.UTF-8|C.UTF-8||1
+> \as lane030_r
+> alter database lane030_y rename to lane030_z;
+ERROR:  permission denied to rename database
+> \as
+> alter database lane030_y with is_template true allow_connections false connection limit 5;
+> \db lane030_y
+db lane030_y|lane030_r|6|b|t|5|pg_default|C.UTF-8|C.UTF-8|C.UTF-8||1
+> drop database lane030_y;
+ERROR:  cannot drop a template database
+> alter database lane030_y is_template;
+ERROR:  syntax error at or near ";"
+> alter database lane030_y connection limit -5;
+ERROR:  invalid connection limit: -5
+> alter database lane030_y connection limit 5 connection limit 6;
+ERROR:  conflicting or redundant options
+> alter database lane030_y with nonsense 1;
+ERROR:  option "nonsense" not recognized
+> alter database lane030_y with tablespace pg_default connection limit 3;
+ERROR:  option "tablespace" cannot be specified with other options
+> alter database lane030_y tablespace nospace;
+ERROR:  tablespace "nospace" does not exist
+> alter database lane030_y set tablespace pg_global;
+ERROR:  pg_global cannot be used as default tablespace
+> alter database lane030_y set tablespace pg_default;
+> alter database lane030_y refresh collation version;
+NOTICE:  version has not changed
+> alter database lane030_y set work_mem = '1MB';
+> alter database lane030_y reset work_mem;
+> alter database lane030_y rename to template0;
+ERROR:  database "template0" already exists
+> drop role lane030_r;
+ERROR:  role "lane030_r" cannot be dropped because some objects depend on it
+DETAIL:  owner of database lane030_y
+> drop database lane030_y with (force);
+ERROR:  cannot drop a template database
+> drop database lane030_y with (nonsense);
+ERROR:  syntax error at or near "nonsense"
+> drop database if exists lane030_y;
+ERROR:  cannot drop a template database
+> alter database lane030_y is_template false;
+> drop database lane030_y;
+> drop database if exists lane030_y;
+NOTICE:  database "lane030_y" does not exist, skipping
+> create database lane030_x template template0 locale_provider icu locale 'en_US' icu_rules '&a < b';
+NOTICE:  using standard form "en-US" for ICU locale "en_US"
+> \db lane030_x
+db lane030_x|super|6|i|c|-1|pg_default|en_US|en_US|en-US|&a < b|
+> create database lane030_y template lane030_x icu_rules '&a < c';
+ERROR:  new ICU collation rules (&a < c) are incompatible with the ICU collation rules of the template database (&a < b)
+HINT:  Use the same ICU collation rules as in the template database, or use template0 as template.
+> create database lane030_y template lane030_x icu_locale 'de';
+ERROR:  new ICU locale (de) is incompatible with the ICU locale of the template database (en-US)
+HINT:  Use the same ICU locale as in the template database, or use template0 as template.
+> drop database lane030_x;
+> create database lane030_x template template0 locale_provider libc locale 'es_ES.UTF-8' oid = 900000 allow_connections false is_template true;
+> \db lane030_x
+db lane030_x|super|6|c|t|-1|pg_default|es_ES.UTF-8|es_ES.UTF-8|||
+> alter database lane030_x refresh collation version;
+NOTICE:  version has not changed
+> alter database lane030_x is_template false;
+> drop database lane030_x;
+> create database lane030_x template template0 lc_collate '' collation_version '7';
+> \db lane030_x
+db lane030_x|super|6|b|c|-1|pg_default|C.UTF-8|C.UTF-8|C.UTF-8||7
+> create database lane030_y template lane030_x;
+ERROR:  template database "lane030_x" has a collation version mismatch
+DETAIL:  The template database was created using collation version 7, but the operating system provides version 1.
+HINT:  Rebuild all objects in the template database that use the default collation and run ALTER DATABASE lane030_x REFRESH COLLATION VERSION, or build PRODUCT with the right library version.
+> alter database lane030_x refresh collation version;
+NOTICE:  changing version from 7 to 1
+> \db lane030_x
+db lane030_x|super|6|b|c|-1|pg_default|C.UTF-8|C.UTF-8|C.UTF-8||1
+> drop database lane030_x;
+> alter database nowhere is_template false;
+ERROR:  database "nowhere" does not exist
+> alter database nowhere refresh collation version;
+ERROR:  database "nowhere" does not exist
+> alter database nowhere set work_mem = 100;
+ERROR:  database "nowhere" does not exist
+> alter database nowhere owner to lane030_r;
+ERROR:  database "nowhere" does not exist
+> alter database nowhere rename to other;
+ERROR:  database "nowhere" does not exist
+> alter database nowhere set tablespace pg_default;
+ERROR:  database "nowhere" does not exist
+> drop database nowhere;
+ERROR:  database "nowhere" does not exist
+> drop role lane030_r, lane030_c;

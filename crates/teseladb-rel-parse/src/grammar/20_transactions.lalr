@@ -1,0 +1,764 @@
+// Transactions, views, databases, domains and maintenance.
+
+%type <Node> NotifyStmt
+NotifyStmt
+    : NOTIFY ColId notify_payload { Some(NotifyStmt { conditionname: $2, payload: $3 }.into()) }
+    ;
+
+%type <Str> notify_payload
+notify_payload
+    : ',' Sconst { $2 }
+    | %empty { None }
+    ;
+
+%type <Node> ListenStmt
+ListenStmt
+    : LISTEN ColId { Some(ListenStmt { conditionname: $2 }.into()) }
+    ;
+
+%type <Node> UnlistenStmt
+UnlistenStmt
+    : UNLISTEN ColId { Some(UnlistenStmt { conditionname: $2 }.into()) }
+    | UNLISTEN '*' { Some(UnlistenStmt::default().into()) }
+    ;
+
+%type <Node> TransactionStmt
+TransactionStmt
+    : ABORT_P opt_transaction opt_transaction_chain
+        {
+            Some(
+                TransactionStmt {
+                    kind: TransactionStmtKind::TransStmtRollback,
+                    chain: $3,
+                    location: -1,
+                    ..TransactionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | START TRANSACTION transaction_mode_list_or_empty
+        {
+            Some(
+                TransactionStmt {
+                    kind: TransactionStmtKind::TransStmtStart,
+                    options: $3,
+                    location: -1,
+                    ..TransactionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | COMMIT opt_transaction opt_transaction_chain
+        {
+            Some(
+                TransactionStmt {
+                    kind: TransactionStmtKind::TransStmtCommit,
+                    chain: $3,
+                    location: -1,
+                    ..TransactionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ROLLBACK opt_transaction opt_transaction_chain
+        {
+            Some(
+                TransactionStmt {
+                    kind: TransactionStmtKind::TransStmtRollback,
+                    chain: $3,
+                    location: -1,
+                    ..TransactionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | SAVEPOINT ColId
+        {
+            Some(
+                TransactionStmt {
+                    kind: TransactionStmtKind::TransStmtSavepoint,
+                    savepoint_name: $2,
+                    location: @2,
+                    ..TransactionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | RELEASE SAVEPOINT ColId
+        {
+            Some(
+                TransactionStmt {
+                    kind: TransactionStmtKind::TransStmtRelease,
+                    savepoint_name: $3,
+                    location: @3,
+                    ..TransactionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | RELEASE ColId
+        {
+            Some(
+                TransactionStmt {
+                    kind: TransactionStmtKind::TransStmtRelease,
+                    savepoint_name: $2,
+                    location: @2,
+                    ..TransactionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ROLLBACK opt_transaction TO SAVEPOINT ColId
+        {
+            Some(
+                TransactionStmt {
+                    kind: TransactionStmtKind::TransStmtRollbackTo,
+                    savepoint_name: $5,
+                    location: @5,
+                    ..TransactionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ROLLBACK opt_transaction TO ColId
+        {
+            Some(
+                TransactionStmt {
+                    kind: TransactionStmtKind::TransStmtRollbackTo,
+                    savepoint_name: $4,
+                    location: @4,
+                    ..TransactionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | PREPARE TRANSACTION Sconst
+        {
+            Some(
+                TransactionStmt {
+                    kind: TransactionStmtKind::TransStmtPrepare,
+                    gid: $3,
+                    location: @3,
+                    ..TransactionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | COMMIT PREPARED Sconst
+        {
+            Some(
+                TransactionStmt {
+                    kind: TransactionStmtKind::TransStmtCommitPrepared,
+                    gid: $3,
+                    location: @3,
+                    ..TransactionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ROLLBACK PREPARED Sconst
+        {
+            Some(
+                TransactionStmt {
+                    kind: TransactionStmtKind::TransStmtRollbackPrepared,
+                    gid: $3,
+                    location: @3,
+                    ..TransactionStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> TransactionStmtLegacy
+TransactionStmtLegacy
+    : BEGIN_P opt_transaction transaction_mode_list_or_empty
+        {
+            Some(
+                TransactionStmt {
+                    kind: TransactionStmtKind::TransStmtBegin,
+                    options: $3,
+                    location: -1,
+                    ..TransactionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | END_P opt_transaction opt_transaction_chain
+        {
+            Some(
+                TransactionStmt {
+                    kind: TransactionStmtKind::TransStmtCommit,
+                    chain: $3,
+                    location: -1,
+                    ..TransactionStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+opt_transaction
+    : WORK
+    | TRANSACTION
+    | %empty
+    ;
+
+%type <DefElem> transaction_mode_item
+transaction_mode_item
+    : ISOLATION LEVEL iso_level { Some(Box::new(def_elem("transaction_isolation", string_const($3, @3), @1))) }
+    | READ ONLY { Some(Box::new(def_elem("transaction_read_only", int_const(1, @1), @1))) }
+    | READ WRITE { Some(Box::new(def_elem("transaction_read_only", int_const(0, @1), @1))) }
+    | DEFERRABLE { Some(Box::new(def_elem("transaction_deferrable", int_const(1, @1), @1))) }
+    | NOT DEFERRABLE { Some(Box::new(def_elem("transaction_deferrable", int_const(0, @1), @1))) }
+    ;
+
+%type <List> transaction_mode_list
+transaction_mode_list
+    : transaction_mode_item { vec![elem($1)] }
+    | transaction_mode_list ',' transaction_mode_item { append($1, elem($3)) }
+    | transaction_mode_list transaction_mode_item { append($1, elem($2)) }
+    ;
+
+%type <List> transaction_mode_list_or_empty
+transaction_mode_list_or_empty
+    : transaction_mode_list
+    | %empty { Vec::new() }
+    ;
+
+%type <Bool> opt_transaction_chain
+opt_transaction_chain
+    : AND CHAIN { true }
+    | AND NO CHAIN { false }
+    | %empty { false }
+    ;
+
+%type <Node> ViewStmt
+ViewStmt
+    : CREATE OptTemp VIEW qualified_name opt_column_list opt_reloptions AS SelectStmt opt_check_option
+        {
+            let mut n = ViewStmt { view: $4, ..ViewStmt::default() };
+            need_mut(&mut n.view)?.relpersistence = $2 as u8;
+            n.aliases = $5;
+            n.query = $8;
+            n.replace = false;
+            n.options = $6;
+            n.with_check_option = enum_of($9)?;
+            Some(n.into())
+        }
+    | CREATE OR REPLACE OptTemp VIEW qualified_name opt_column_list opt_reloptions AS SelectStmt
+        opt_check_option
+        {
+            let mut n = ViewStmt { view: $6, ..ViewStmt::default() };
+            need_mut(&mut n.view)?.relpersistence = $4 as u8;
+            n.aliases = $7;
+            n.query = $10;
+            n.replace = true;
+            n.options = $8;
+            n.with_check_option = enum_of($11)?;
+            Some(n.into())
+        }
+    | CREATE OptTemp RECURSIVE VIEW qualified_name '(' columnList ')' opt_reloptions AS SelectStmt
+        opt_check_option
+        {
+            let mut n = ViewStmt { view: $5, ..ViewStmt::default() };
+            need_mut(&mut n.view)?.relpersistence = $2 as u8;
+            n.aliases = $7;
+            n.query = recursive_view_select(need_mut(&mut n.view)?.relname.clone(), n.aliases.clone(), $11);
+            n.replace = false;
+            n.options = $9;
+            n.with_check_option = enum_of($12)?;
+            if n.with_check_option != ViewCheckOption::NoCheckOption {
+                return Err(p.error(
+                    states::FEATURE_NOT_SUPPORTED,
+                    "WITH CHECK OPTION not supported on recursive views",
+                    @12,
+                ));
+            }
+            Some(n.into())
+        }
+    | CREATE OR REPLACE OptTemp RECURSIVE VIEW qualified_name '(' columnList ')' opt_reloptions AS SelectStmt
+        opt_check_option
+        {
+            let mut n = ViewStmt { view: $7, ..ViewStmt::default() };
+            need_mut(&mut n.view)?.relpersistence = $4 as u8;
+            n.aliases = $9;
+            n.query = recursive_view_select(need_mut(&mut n.view)?.relname.clone(), n.aliases.clone(), $13);
+            n.replace = true;
+            n.options = $11;
+            n.with_check_option = enum_of($14)?;
+            if n.with_check_option != ViewCheckOption::NoCheckOption {
+                return Err(p.error(
+                    states::FEATURE_NOT_SUPPORTED,
+                    "WITH CHECK OPTION not supported on recursive views",
+                    @14,
+                ));
+            }
+            Some(n.into())
+        }
+    ;
+
+%type <Int> opt_check_option
+opt_check_option
+    : WITH CHECK OPTION { ViewCheckOption::CascadedCheckOption as i32 }
+    | WITH CASCADED CHECK OPTION { ViewCheckOption::CascadedCheckOption as i32 }
+    | WITH LOCAL CHECK OPTION { ViewCheckOption::LocalCheckOption as i32 }
+    | %empty { ViewCheckOption::NoCheckOption as i32 }
+    ;
+
+%type <Node> LoadStmt
+LoadStmt
+    : LOAD file_name { Some(LoadStmt { filename: $2 }.into()) }
+    ;
+
+%type <Node> CreatedbStmt
+CreatedbStmt
+    : CREATE DATABASE name opt_with createdb_opt_list { Some(CreatedbStmt { dbname: $3, options: $5 }.into()) }
+    ;
+
+%type <List> createdb_opt_list
+createdb_opt_list
+    : createdb_opt_items { $1 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> createdb_opt_items
+createdb_opt_items
+    : createdb_opt_item { vec![elem($1)] }
+    | createdb_opt_items createdb_opt_item { append($1, elem($2)) }
+    ;
+
+%type <DefElem> createdb_opt_item
+createdb_opt_item
+    : createdb_opt_name opt_equal NumericOnly { Some(Box::new(def_elem($1, $3, @1))) }
+    | createdb_opt_name opt_equal opt_boolean_or_string { Some(Box::new(def_elem($1, Some(string($3)), @1))) }
+    | createdb_opt_name opt_equal DEFAULT { Some(Box::new(def_elem($1, None, @1))) }
+    ;
+
+%type <Str> createdb_opt_name
+createdb_opt_name
+    : IDENT { $1 }
+    | CONNECTION LIMIT { Some("connection_limit".to_owned()) }
+    | ENCODING { Some($1.to_owned()) }
+    | LOCATION { Some($1.to_owned()) }
+    | OWNER { Some($1.to_owned()) }
+    | TABLESPACE { Some($1.to_owned()) }
+    | TEMPLATE { Some($1.to_owned()) }
+    ;
+
+opt_equal
+    : '='
+    | %empty
+    ;
+
+%type <Node> AlterDatabaseStmt
+AlterDatabaseStmt
+    : ALTER DATABASE name WITH createdb_opt_list { Some(AlterDatabaseStmt { dbname: $3, options: $5 }.into()) }
+    | ALTER DATABASE name createdb_opt_list { Some(AlterDatabaseStmt { dbname: $3, options: $4 }.into()) }
+    | ALTER DATABASE name SET TABLESPACE name
+        {
+            Some(
+                AlterDatabaseStmt {
+                    dbname: $3,
+                    options: vec![def_elem("tablespace", Some(string($6)), @6).into()],
+                }
+                .into(),
+            )
+        }
+    | ALTER DATABASE name REFRESH COLLATION VERSION_P
+        { Some(AlterDatabaseRefreshCollStmt { dbname: $3 }.into()) }
+    ;
+
+%type <Node> AlterDatabaseSetStmt
+AlterDatabaseSetStmt
+    : ALTER DATABASE name SetResetClause { Some(AlterDatabaseSetStmt { dbname: $3, setstmt: $4 }.into()) }
+    ;
+
+%type <Node> DropdbStmt
+DropdbStmt
+    : DROP DATABASE name { Some(DropdbStmt { dbname: $3, ..DropdbStmt::default() }.into()) }
+    | DROP DATABASE IF_P EXISTS name
+        { Some(DropdbStmt { dbname: $5, missing_ok: true, ..DropdbStmt::default() }.into()) }
+    | DROP DATABASE name opt_with '(' drop_option_list ')'
+        { Some(DropdbStmt { dbname: $3, options: $6, ..DropdbStmt::default() }.into()) }
+    | DROP DATABASE IF_P EXISTS name opt_with '(' drop_option_list ')'
+        { Some(DropdbStmt { dbname: $5, missing_ok: true, options: $8 }.into()) }
+    ;
+
+%type <List> drop_option_list
+drop_option_list
+    : drop_option { vec![elem($1)] }
+    | drop_option_list ',' drop_option { append($1, elem($3)) }
+    ;
+
+%type <DefElem> drop_option
+drop_option
+    : FORCE { Some(Box::new(def_elem("force", None, @1))) }
+    ;
+
+%type <Node> AlterCollationStmt
+AlterCollationStmt
+    : ALTER COLLATION any_name REFRESH VERSION_P { Some(AlterCollationStmt { collname: $3 }.into()) }
+    ;
+
+%type <Node> AlterSystemStmt
+AlterSystemStmt
+    : ALTER SYSTEM_P SET generic_set { Some(AlterSystemStmt { setstmt: $4 }.into()) }
+    | ALTER SYSTEM_P RESET generic_reset { Some(AlterSystemStmt { setstmt: $4 }.into()) }
+    ;
+
+%type <Node> CreateDomainStmt
+CreateDomainStmt
+    : CREATE DOMAIN_P any_name opt_as Typename ColQualList
+        {
+            let (constraints, coll_clause) = p.split_col_qual_list($6)?;
+            Some(
+                CreateDomainStmt { domainname: $3, type_name: $5, constraints, coll_clause }.into(),
+            )
+        }
+    ;
+
+%type <Node> AlterDomainStmt
+AlterDomainStmt
+    : ALTER DOMAIN_P any_name alter_column_default
+        {
+            Some(
+                AlterDomainStmt {
+                    subtype: AlterDomainType::AdAlterDefault,
+                    type_name: $3,
+                    def: $4,
+                    ..AlterDomainStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER DOMAIN_P any_name DROP NOT NULL_P
+        {
+            Some(
+                AlterDomainStmt {
+                    subtype: AlterDomainType::AdDropNotNull,
+                    type_name: $3,
+                    ..AlterDomainStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER DOMAIN_P any_name SET NOT NULL_P
+        {
+            Some(
+                AlterDomainStmt {
+                    subtype: AlterDomainType::AdSetNotNull,
+                    type_name: $3,
+                    ..AlterDomainStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER DOMAIN_P any_name ADD_P DomainConstraint
+        {
+            Some(
+                AlterDomainStmt {
+                    subtype: AlterDomainType::AdAddConstraint,
+                    type_name: $3,
+                    def: $5,
+                    ..AlterDomainStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER DOMAIN_P any_name DROP CONSTRAINT name opt_drop_behavior
+        {
+            Some(
+                AlterDomainStmt {
+                    subtype: AlterDomainType::AdDropConstraint,
+                    type_name: $3,
+                    name: $6,
+                    behavior: $7,
+                    ..AlterDomainStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER DOMAIN_P any_name DROP CONSTRAINT IF_P EXISTS name opt_drop_behavior
+        {
+            Some(
+                AlterDomainStmt {
+                    subtype: AlterDomainType::AdDropConstraint,
+                    type_name: $3,
+                    name: $8,
+                    behavior: $9,
+                    missing_ok: true,
+                    ..AlterDomainStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER DOMAIN_P any_name VALIDATE CONSTRAINT name
+        {
+            Some(
+                AlterDomainStmt {
+                    subtype: AlterDomainType::AdValidateConstraint,
+                    type_name: $3,
+                    name: $6,
+                    ..AlterDomainStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+opt_as
+    : AS
+    | %empty
+    ;
+
+%type <Node> AlterTSDictionaryStmt
+AlterTSDictionaryStmt
+    : ALTER TEXT_P SEARCH DICTIONARY any_name definition
+        { Some(AlterTSDictionaryStmt { dictname: $5, options: $6 }.into()) }
+    ;
+
+%type <Node> AlterTSConfigurationStmt
+AlterTSConfigurationStmt
+    : ALTER TEXT_P SEARCH CONFIGURATION any_name ADD_P MAPPING FOR name_list any_with any_name_list
+        {
+            Some(
+                AlterTSConfigurationStmt {
+                    kind: AlterTSConfigType::AlterTsconfigAddMapping,
+                    cfgname: $5,
+                    tokentype: $9,
+                    dicts: $11,
+                    ..AlterTSConfigurationStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TEXT_P SEARCH CONFIGURATION any_name ALTER MAPPING FOR name_list any_with any_name_list
+        {
+            Some(
+                AlterTSConfigurationStmt {
+                    kind: AlterTSConfigType::AlterTsconfigAlterMappingForToken,
+                    cfgname: $5,
+                    tokentype: $9,
+                    dicts: $11,
+                    override_: true,
+                    ..AlterTSConfigurationStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TEXT_P SEARCH CONFIGURATION any_name ALTER MAPPING REPLACE any_name any_with any_name
+        {
+            Some(
+                AlterTSConfigurationStmt {
+                    kind: AlterTSConfigType::AlterTsconfigReplaceDict,
+                    cfgname: $5,
+                    dicts: vec![Node::List($9), Node::List($11)],
+                    replace: true,
+                    ..AlterTSConfigurationStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TEXT_P SEARCH CONFIGURATION any_name ALTER MAPPING FOR name_list REPLACE any_name any_with any_name
+        {
+            Some(
+                AlterTSConfigurationStmt {
+                    kind: AlterTSConfigType::AlterTsconfigReplaceDictForToken,
+                    cfgname: $5,
+                    tokentype: $9,
+                    dicts: vec![Node::List($11), Node::List($13)],
+                    replace: true,
+                    ..AlterTSConfigurationStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TEXT_P SEARCH CONFIGURATION any_name DROP MAPPING FOR name_list
+        {
+            Some(
+                AlterTSConfigurationStmt {
+                    kind: AlterTSConfigType::AlterTsconfigDropMapping,
+                    cfgname: $5,
+                    tokentype: $9,
+                    ..AlterTSConfigurationStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TEXT_P SEARCH CONFIGURATION any_name DROP MAPPING IF_P EXISTS FOR name_list
+        {
+            Some(
+                AlterTSConfigurationStmt {
+                    kind: AlterTSConfigType::AlterTsconfigDropMapping,
+                    cfgname: $5,
+                    tokentype: $11,
+                    missing_ok: true,
+                    ..AlterTSConfigurationStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+any_with
+    : WITH
+    | WITH_LA
+    ;
+
+%type <Node> CreateConversionStmt
+CreateConversionStmt
+    : CREATE opt_default CONVERSION_P any_name FOR Sconst TO Sconst FROM any_name
+        {
+            Some(
+                CreateConversionStmt {
+                    conversion_name: $4,
+                    for_encoding_name: $6,
+                    to_encoding_name: $8,
+                    func_name: $10,
+                    def: $2,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> RepackStmt
+RepackStmt
+    : REPACK opt_utility_option_list qualified_name opt_name_list USING INDEX name
+        {
+            Some(
+                RepackStmt {
+                    command: RepackCommand::RepackCommandRepack,
+                    relation: Some(Box::new(vacuum_relation($3, Oid::INVALID, $4))),
+                    indexname: $7,
+                    usingindex: true,
+                    params: $2,
+                }
+                .into(),
+            )
+        }
+    | REPACK opt_utility_option_list qualified_name opt_name_list opt_usingindex
+        {
+            Some(
+                RepackStmt {
+                    command: RepackCommand::RepackCommandRepack,
+                    relation: Some(Box::new(vacuum_relation($3, Oid::INVALID, $4))),
+                    usingindex: $5,
+                    params: $2,
+                    ..RepackStmt::default()
+                }
+                .into(),
+            )
+        }
+    | REPACK opt_utility_option_list opt_usingindex
+        {
+            Some(
+                RepackStmt {
+                    command: RepackCommand::RepackCommandRepack,
+                    usingindex: $3,
+                    params: $2,
+                    ..RepackStmt::default()
+                }
+                .into(),
+            )
+        }
+    | CLUSTER '(' utility_option_list ')' qualified_name cluster_index_specification
+        {
+            let mut n = RepackStmt {
+                command: RepackCommand::RepackCommandCluster,
+                relation: Some(Box::new(VacuumRelation::default())),
+                ..RepackStmt::default()
+            };
+            need_mut(&mut n.relation)?.relation = $5;
+            n.indexname = $6;
+            n.usingindex = true;
+            n.params = $3;
+            Some(n.into())
+        }
+    | CLUSTER opt_utility_option_list
+        {
+            Some(
+                RepackStmt {
+                    command: RepackCommand::RepackCommandCluster,
+                    usingindex: true,
+                    params: $2,
+                    ..RepackStmt::default()
+                }
+                .into(),
+            )
+        }
+    | CLUSTER opt_verbose qualified_name cluster_index_specification
+        {
+            let mut n = RepackStmt {
+                command: RepackCommand::RepackCommandCluster,
+                relation: Some(Box::new(VacuumRelation::default())),
+                ..RepackStmt::default()
+            };
+            need_mut(&mut n.relation)?.relation = $3;
+            n.indexname = $4;
+            n.usingindex = true;
+            if $2 {
+                n.params = vec![def_elem("verbose", None, @2).into()];
+            }
+            Some(n.into())
+        }
+    | CLUSTER VERBOSE
+        {
+            Some(
+                RepackStmt {
+                    command: RepackCommand::RepackCommandCluster,
+                    usingindex: true,
+                    params: vec![def_elem("verbose", None, @2).into()],
+                    ..RepackStmt::default()
+                }
+                .into(),
+            )
+        }
+    | CLUSTER opt_verbose name ON qualified_name
+        {
+            let mut n = RepackStmt {
+                command: RepackCommand::RepackCommandCluster,
+                relation: Some(Box::new(VacuumRelation::default())),
+                ..RepackStmt::default()
+            };
+            need_mut(&mut n.relation)?.relation = $5;
+            n.indexname = $3;
+            n.usingindex = true;
+            if $2 {
+                n.params = vec![def_elem("verbose", None, @2).into()];
+            }
+            Some(n.into())
+        }
+    ;
+
+%type <Str> cluster_index_specification
+cluster_index_specification
+    : USING name { $2 }
+    | %empty { None }
+    ;
+
+%type <Node> VacuumStmt
+VacuumStmt
+    : VACUUM opt_full opt_freeze opt_verbose opt_analyze opt_vacuum_relation_list
+        {
+            let mut n = VacuumStmt::default();
+            if $2 {
+                n.options = append(n.options, def_elem("full", None, @2).into());
+            }
+            if $3 {
+                n.options = append(n.options, def_elem("freeze", None, @3).into());
+            }
+            if $4 {
+                n.options = append(n.options, def_elem("verbose", None, @4).into());
+            }
+            if $5 {
+                n.options = append(n.options, def_elem("analyze", None, @5).into());
+            }
+            n.rels = $6;
+            n.is_vacuumcmd = true;
+            Some(n.into())
+        }
+    | VACUUM '(' utility_option_list ')' opt_vacuum_relation_list
+        { Some(VacuumStmt { options: $3, rels: $5, is_vacuumcmd: true }.into()) }
+    ;

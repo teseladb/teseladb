@@ -1,0 +1,1344 @@
+select '(9,]'::int8range = '(,8)'::int8range, '(9,]'::int8range <> '(,8)'::int8range, '(9,]'::int8range < '(,8)'::int8range, '(9,]'::int8range <= '(,8)'::int8range, '(9,]'::int8range > '(,8)'::int8range, '(9,]'::int8range >= '(,8)'::int8range, '(9,]'::int8range @> '(,8)'::int8range, '(9,]'::int8range <@ '(,8)'::int8range, '(9,]'::int8range && '(,8)'::int8range, '(9,]'::int8range << '(,8)'::int8range, '(9,]'::int8range >> '(,8)'::int8range, '(9,]'::int8range &< '(,8)'::int8range, '(9,]'::int8range &> '(,8)'::int8range, '(9,]'::int8range -|- '(,8)'::int8range, range_merge('(9,]'::int8range, '(,8)'::int8range), '(9,]'::int8range * '(,8)'::int8range;
+>f|t|f|f|t|t|f|f|f|f|t|f|t|f|(,)|empty
+%%
+select '(9,]'::int8range - '(,8)'::int8range;
+>[10,)
+%%
+select lower('(9,]'::int8range), upper('(9,]'::int8range), isempty('(9,]'::int8range), lower_inc('(9,]'::int8range), upper_inc('(9,]'::int8range), lower_inf('(9,]'::int8range), upper_inf('(9,]'::int8range), '(9,]'::int8range;
+>10||f|t|f|f|t|[10,)
+%%
+select range_minus_multi('(9,]'::int8range, '(,8)'::int8range);
+>[10,)
+%%
+select '(9,]'::int8range @> 1::int8, 1::int8 <@ '(9,]'::int8range;
+>f|f
+%%
+select '[4,9)'::int4range = '(2,4]'::int4range, '[4,9)'::int4range <> '(2,4]'::int4range, '[4,9)'::int4range < '(2,4]'::int4range, '[4,9)'::int4range <= '(2,4]'::int4range, '[4,9)'::int4range > '(2,4]'::int4range, '[4,9)'::int4range >= '(2,4]'::int4range, '[4,9)'::int4range @> '(2,4]'::int4range, '[4,9)'::int4range <@ '(2,4]'::int4range, '[4,9)'::int4range && '(2,4]'::int4range, '[4,9)'::int4range << '(2,4]'::int4range, '[4,9)'::int4range >> '(2,4]'::int4range, '[4,9)'::int4range &< '(2,4]'::int4range, '[4,9)'::int4range &> '(2,4]'::int4range, '[4,9)'::int4range -|- '(2,4]'::int4range, range_merge('[4,9)'::int4range, '(2,4]'::int4range), '[4,9)'::int4range * '(2,4]'::int4range;
+>f|t|f|f|t|t|f|f|t|f|f|f|t|f|[3,9)|[4,5)
+%%
+select '[4,9)'::int4range + '(2,4]'::int4range;
+>[3,9)
+%%
+select '[4,9)'::int4range - '(2,4]'::int4range;
+>[5,9)
+%%
+select '[4,9)'::int4range @> 0, 0 <@ '[4,9)'::int4range;
+>f|f
+%%
+select '(2,5]'::int4range = 'empty'::int4range, '(2,5]'::int4range <> 'empty'::int4range, '(2,5]'::int4range < 'empty'::int4range, '(2,5]'::int4range <= 'empty'::int4range, '(2,5]'::int4range > 'empty'::int4range, '(2,5]'::int4range >= 'empty'::int4range, '(2,5]'::int4range @> 'empty'::int4range, '(2,5]'::int4range <@ 'empty'::int4range, '(2,5]'::int4range && 'empty'::int4range, '(2,5]'::int4range << 'empty'::int4range, '(2,5]'::int4range >> 'empty'::int4range, '(2,5]'::int4range &< 'empty'::int4range, '(2,5]'::int4range &> 'empty'::int4range, '(2,5]'::int4range -|- 'empty'::int4range, range_merge('(2,5]'::int4range, 'empty'::int4range), '(2,5]'::int4range * 'empty'::int4range;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|[3,6)|empty
+%%
+select '(2,5]'::int4range - 'empty'::int4range;
+>[3,6)
+%%
+select '(2,5]'::int4range @> 1, 1 <@ '(2,5]'::int4range;
+>f|f
+%%
+select '[2000-01-03,2000-01-05]'::daterange = '(2000-01-07,2000-01-09)'::daterange, '[2000-01-03,2000-01-05]'::daterange <> '(2000-01-07,2000-01-09)'::daterange, '[2000-01-03,2000-01-05]'::daterange < '(2000-01-07,2000-01-09)'::daterange, '[2000-01-03,2000-01-05]'::daterange <= '(2000-01-07,2000-01-09)'::daterange, '[2000-01-03,2000-01-05]'::daterange > '(2000-01-07,2000-01-09)'::daterange, '[2000-01-03,2000-01-05]'::daterange >= '(2000-01-07,2000-01-09)'::daterange, '[2000-01-03,2000-01-05]'::daterange @> '(2000-01-07,2000-01-09)'::daterange, '[2000-01-03,2000-01-05]'::daterange <@ '(2000-01-07,2000-01-09)'::daterange, '[2000-01-03,2000-01-05]'::daterange && '(2000-01-07,2000-01-09)'::daterange, '[2000-01-03,2000-01-05]'::daterange << '(2000-01-07,2000-01-09)'::daterange, '[2000-01-03,2000-01-05]'::daterange >> '(2000-01-07,2000-01-09)'::daterange, '[2000-01-03,2000-01-05]'::daterange &< '(2000-01-07,2000-01-09)'::daterange, '[2000-01-03,2000-01-05]'::daterange &> '(2000-01-07,2000-01-09)'::daterange, '[2000-01-03,2000-01-05]'::daterange -|- '(2000-01-07,2000-01-09)'::daterange, range_merge('[2000-01-03,2000-01-05]'::daterange, '(2000-01-07,2000-01-09)'::daterange), '[2000-01-03,2000-01-05]'::daterange * '(2000-01-07,2000-01-09)'::daterange;
+>f|t|t|t|f|f|f|f|f|t|f|t|f|f|[2000-01-03,2000-01-09)|empty
+%%
+select '[2000-01-03,2000-01-05]'::daterange + '(2000-01-07,2000-01-09)'::daterange;
+!result of range union would not be contiguous
+%%
+select '[2000-01-03,2000-01-05]'::daterange - '(2000-01-07,2000-01-09)'::daterange;
+>[2000-01-03,2000-01-06)
+%%
+select lower('[2000-01-03,2000-01-05]'::daterange), upper('[2000-01-03,2000-01-05]'::daterange), isempty('[2000-01-03,2000-01-05]'::daterange), lower_inc('[2000-01-03,2000-01-05]'::daterange), upper_inc('[2000-01-03,2000-01-05]'::daterange), lower_inf('[2000-01-03,2000-01-05]'::daterange), upper_inf('[2000-01-03,2000-01-05]'::daterange), '[2000-01-03,2000-01-05]'::daterange;
+>2000-01-03|2000-01-06|f|t|f|f|f|[2000-01-03,2000-01-06)
+%%
+select range_minus_multi('[2000-01-03,2000-01-05]'::daterange, '(2000-01-07,2000-01-09)'::daterange);
+>[2000-01-03,2000-01-06)
+%%
+select '[2000-01-03,2000-01-05]'::daterange @> '2000-01-03'::date, '2000-01-03'::date <@ '[2000-01-03,2000-01-05]'::daterange;
+>t|t
+%%
+select '[0,8)'::int4range = '(7,8)'::int4range, '[0,8)'::int4range <> '(7,8)'::int4range, '[0,8)'::int4range < '(7,8)'::int4range, '[0,8)'::int4range <= '(7,8)'::int4range, '[0,8)'::int4range > '(7,8)'::int4range, '[0,8)'::int4range >= '(7,8)'::int4range, '[0,8)'::int4range @> '(7,8)'::int4range, '[0,8)'::int4range <@ '(7,8)'::int4range, '[0,8)'::int4range && '(7,8)'::int4range, '[0,8)'::int4range << '(7,8)'::int4range, '[0,8)'::int4range >> '(7,8)'::int4range, '[0,8)'::int4range &< '(7,8)'::int4range, '[0,8)'::int4range &> '(7,8)'::int4range, '[0,8)'::int4range -|- '(7,8)'::int4range, range_merge('[0,8)'::int4range, '(7,8)'::int4range), '[0,8)'::int4range * '(7,8)'::int4range;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|[0,8)|empty
+%%
+select '[0,8)'::int4range - '(7,8)'::int4range;
+>[0,8)
+%%
+select '[0,8)'::int4range @> 7, 7 <@ '[0,8)'::int4range;
+>t|t
+%%
+select '[2000-01-04,2000-01-06)'::daterange = '[2000-01-02,2000-01-04)'::daterange, '[2000-01-04,2000-01-06)'::daterange <> '[2000-01-02,2000-01-04)'::daterange, '[2000-01-04,2000-01-06)'::daterange < '[2000-01-02,2000-01-04)'::daterange, '[2000-01-04,2000-01-06)'::daterange <= '[2000-01-02,2000-01-04)'::daterange, '[2000-01-04,2000-01-06)'::daterange > '[2000-01-02,2000-01-04)'::daterange, '[2000-01-04,2000-01-06)'::daterange >= '[2000-01-02,2000-01-04)'::daterange, '[2000-01-04,2000-01-06)'::daterange @> '[2000-01-02,2000-01-04)'::daterange, '[2000-01-04,2000-01-06)'::daterange <@ '[2000-01-02,2000-01-04)'::daterange, '[2000-01-04,2000-01-06)'::daterange && '[2000-01-02,2000-01-04)'::daterange, '[2000-01-04,2000-01-06)'::daterange << '[2000-01-02,2000-01-04)'::daterange, '[2000-01-04,2000-01-06)'::daterange >> '[2000-01-02,2000-01-04)'::daterange, '[2000-01-04,2000-01-06)'::daterange &< '[2000-01-02,2000-01-04)'::daterange, '[2000-01-04,2000-01-06)'::daterange &> '[2000-01-02,2000-01-04)'::daterange, '[2000-01-04,2000-01-06)'::daterange -|- '[2000-01-02,2000-01-04)'::daterange, range_merge('[2000-01-04,2000-01-06)'::daterange, '[2000-01-02,2000-01-04)'::daterange), '[2000-01-04,2000-01-06)'::daterange * '[2000-01-02,2000-01-04)'::daterange;
+>f|t|f|f|t|t|f|f|f|f|t|f|t|t|[2000-01-02,2000-01-06)|empty
+%%
+select '[2000-01-04,2000-01-06)'::daterange + '[2000-01-02,2000-01-04)'::daterange;
+>[2000-01-02,2000-01-06)
+%%
+select '[2000-01-04,2000-01-06)'::daterange - '[2000-01-02,2000-01-04)'::daterange;
+>[2000-01-04,2000-01-06)
+%%
+select '[2000-01-04,2000-01-06)'::daterange @> '2000-01-08'::date, '2000-01-08'::date <@ '[2000-01-04,2000-01-06)'::daterange;
+>f|f
+%%
+select '[1,7]'::int4range = '(1,6]'::int4range, '[1,7]'::int4range <> '(1,6]'::int4range, '[1,7]'::int4range < '(1,6]'::int4range, '[1,7]'::int4range <= '(1,6]'::int4range, '[1,7]'::int4range > '(1,6]'::int4range, '[1,7]'::int4range >= '(1,6]'::int4range, '[1,7]'::int4range @> '(1,6]'::int4range, '[1,7]'::int4range <@ '(1,6]'::int4range, '[1,7]'::int4range && '(1,6]'::int4range, '[1,7]'::int4range << '(1,6]'::int4range, '[1,7]'::int4range >> '(1,6]'::int4range, '[1,7]'::int4range &< '(1,6]'::int4range, '[1,7]'::int4range &> '(1,6]'::int4range, '[1,7]'::int4range -|- '(1,6]'::int4range, range_merge('[1,7]'::int4range, '(1,6]'::int4range), '[1,7]'::int4range * '(1,6]'::int4range;
+>f|t|t|t|f|f|t|f|t|f|f|f|f|f|[1,8)|[2,7)
+%%
+select '[1,7]'::int4range - '(1,6]'::int4range;
+!result of range difference would not be contiguous
+%%
+select lower('[1,7]'::int4range), upper('[1,7]'::int4range), isempty('[1,7]'::int4range), lower_inc('[1,7]'::int4range), upper_inc('[1,7]'::int4range), lower_inf('[1,7]'::int4range), upper_inf('[1,7]'::int4range), '[1,7]'::int4range;
+>1|8|f|t|f|f|f|[1,8)
+%%
+select range_minus_multi('[1,7]'::int4range, '(1,6]'::int4range);
+>[1,2)
+>[7,8)
+%%
+select '[1,7]'::int4range @> 9, 9 <@ '[1,7]'::int4range;
+>f|f
+%%
+select '[2,9]'::int8range = '[5,9)'::int8range, '[2,9]'::int8range <> '[5,9)'::int8range, '[2,9]'::int8range < '[5,9)'::int8range, '[2,9]'::int8range <= '[5,9)'::int8range, '[2,9]'::int8range > '[5,9)'::int8range, '[2,9]'::int8range >= '[5,9)'::int8range, '[2,9]'::int8range @> '[5,9)'::int8range, '[2,9]'::int8range <@ '[5,9)'::int8range, '[2,9]'::int8range && '[5,9)'::int8range, '[2,9]'::int8range << '[5,9)'::int8range, '[2,9]'::int8range >> '[5,9)'::int8range, '[2,9]'::int8range &< '[5,9)'::int8range, '[2,9]'::int8range &> '[5,9)'::int8range, '[2,9]'::int8range -|- '[5,9)'::int8range, range_merge('[2,9]'::int8range, '[5,9)'::int8range), '[2,9]'::int8range * '[5,9)'::int8range;
+>f|t|t|t|f|f|t|f|t|f|f|f|f|f|[2,10)|[5,9)
+%%
+select '[2,9]'::int8range + '[5,9)'::int8range;
+>[2,10)
+%%
+select '[2,9]'::int8range - '[5,9)'::int8range;
+!result of range difference would not be contiguous
+%%
+select '[2,9]'::int8range @> 6::int8, 6::int8 <@ '[2,9]'::int8range;
+>t|t
+%%
+select '[2000-01-02,2000-01-05)'::daterange = '[2000-01-01,2000-01-02]'::daterange, '[2000-01-02,2000-01-05)'::daterange <> '[2000-01-01,2000-01-02]'::daterange, '[2000-01-02,2000-01-05)'::daterange < '[2000-01-01,2000-01-02]'::daterange, '[2000-01-02,2000-01-05)'::daterange <= '[2000-01-01,2000-01-02]'::daterange, '[2000-01-02,2000-01-05)'::daterange > '[2000-01-01,2000-01-02]'::daterange, '[2000-01-02,2000-01-05)'::daterange >= '[2000-01-01,2000-01-02]'::daterange, '[2000-01-02,2000-01-05)'::daterange @> '[2000-01-01,2000-01-02]'::daterange, '[2000-01-02,2000-01-05)'::daterange <@ '[2000-01-01,2000-01-02]'::daterange, '[2000-01-02,2000-01-05)'::daterange && '[2000-01-01,2000-01-02]'::daterange, '[2000-01-02,2000-01-05)'::daterange << '[2000-01-01,2000-01-02]'::daterange, '[2000-01-02,2000-01-05)'::daterange >> '[2000-01-01,2000-01-02]'::daterange, '[2000-01-02,2000-01-05)'::daterange &< '[2000-01-01,2000-01-02]'::daterange, '[2000-01-02,2000-01-05)'::daterange &> '[2000-01-01,2000-01-02]'::daterange, '[2000-01-02,2000-01-05)'::daterange -|- '[2000-01-01,2000-01-02]'::daterange, range_merge('[2000-01-02,2000-01-05)'::daterange, '[2000-01-01,2000-01-02]'::daterange), '[2000-01-02,2000-01-05)'::daterange * '[2000-01-01,2000-01-02]'::daterange;
+>f|t|f|f|t|t|f|f|t|f|f|f|t|f|[2000-01-01,2000-01-05)|[2000-01-02,2000-01-03)
+%%
+select '[2000-01-02,2000-01-05)'::daterange - '[2000-01-01,2000-01-02]'::daterange;
+>[2000-01-03,2000-01-05)
+%%
+select '[2000-01-02,2000-01-05)'::daterange @> '2000-01-05'::date, '2000-01-05'::date <@ '[2000-01-02,2000-01-05)'::daterange;
+>f|f
+%%
+select '(1,2)'::int4range = '[2,)'::int4range, '(1,2)'::int4range <> '[2,)'::int4range, '(1,2)'::int4range < '[2,)'::int4range, '(1,2)'::int4range <= '[2,)'::int4range, '(1,2)'::int4range > '[2,)'::int4range, '(1,2)'::int4range >= '[2,)'::int4range, '(1,2)'::int4range @> '[2,)'::int4range, '(1,2)'::int4range <@ '[2,)'::int4range, '(1,2)'::int4range && '[2,)'::int4range, '(1,2)'::int4range << '[2,)'::int4range, '(1,2)'::int4range >> '[2,)'::int4range, '(1,2)'::int4range &< '[2,)'::int4range, '(1,2)'::int4range &> '[2,)'::int4range, '(1,2)'::int4range -|- '[2,)'::int4range, range_merge('(1,2)'::int4range, '[2,)'::int4range), '(1,2)'::int4range * '[2,)'::int4range;
+>f|t|t|t|f|f|f|t|f|f|f|f|f|f|[2,)|empty
+%%
+select '(1,2)'::int4range + '[2,)'::int4range;
+>[2,)
+%%
+select '(1,2)'::int4range - '[2,)'::int4range;
+>empty
+%%
+select lower('(1,2)'::int4range), upper('(1,2)'::int4range), isempty('(1,2)'::int4range), lower_inc('(1,2)'::int4range), upper_inc('(1,2)'::int4range), lower_inf('(1,2)'::int4range), upper_inf('(1,2)'::int4range), '(1,2)'::int4range;
+>||t|f|f|f|f|empty
+%%
+select range_minus_multi('(1,2)'::int4range, '[2,)'::int4range);
+%%
+select '(1,2)'::int4range @> 2, 2 <@ '(1,2)'::int4range;
+>f|f
+%%
+select '[0,6)'::numrange = '(,2.5]'::numrange, '[0,6)'::numrange <> '(,2.5]'::numrange, '[0,6)'::numrange < '(,2.5]'::numrange, '[0,6)'::numrange <= '(,2.5]'::numrange, '[0,6)'::numrange > '(,2.5]'::numrange, '[0,6)'::numrange >= '(,2.5]'::numrange, '[0,6)'::numrange @> '(,2.5]'::numrange, '[0,6)'::numrange <@ '(,2.5]'::numrange, '[0,6)'::numrange && '(,2.5]'::numrange, '[0,6)'::numrange << '(,2.5]'::numrange, '[0,6)'::numrange >> '(,2.5]'::numrange, '[0,6)'::numrange &< '(,2.5]'::numrange, '[0,6)'::numrange &> '(,2.5]'::numrange, '[0,6)'::numrange -|- '(,2.5]'::numrange, range_merge('[0,6)'::numrange, '(,2.5]'::numrange), '[0,6)'::numrange * '(,2.5]'::numrange;
+>f|t|f|f|t|t|f|f|t|f|f|f|t|f|(,6)|[0,2.5]
+%%
+select '[0,6)'::numrange - '(,2.5]'::numrange;
+>(2.5,6)
+%%
+select '[0,6)'::numrange @> 5.5, 5.5 <@ '[0,6)'::numrange;
+>t|t
+%%
+select 'empty'::daterange = '(2000-01-08,2000-01-10)'::daterange, 'empty'::daterange <> '(2000-01-08,2000-01-10)'::daterange, 'empty'::daterange < '(2000-01-08,2000-01-10)'::daterange, 'empty'::daterange <= '(2000-01-08,2000-01-10)'::daterange, 'empty'::daterange > '(2000-01-08,2000-01-10)'::daterange, 'empty'::daterange >= '(2000-01-08,2000-01-10)'::daterange, 'empty'::daterange @> '(2000-01-08,2000-01-10)'::daterange, 'empty'::daterange <@ '(2000-01-08,2000-01-10)'::daterange, 'empty'::daterange && '(2000-01-08,2000-01-10)'::daterange, 'empty'::daterange << '(2000-01-08,2000-01-10)'::daterange, 'empty'::daterange >> '(2000-01-08,2000-01-10)'::daterange, 'empty'::daterange &< '(2000-01-08,2000-01-10)'::daterange, 'empty'::daterange &> '(2000-01-08,2000-01-10)'::daterange, 'empty'::daterange -|- '(2000-01-08,2000-01-10)'::daterange, range_merge('empty'::daterange, '(2000-01-08,2000-01-10)'::daterange), 'empty'::daterange * '(2000-01-08,2000-01-10)'::daterange;
+>f|t|t|t|f|f|f|t|f|f|f|f|f|f|[2000-01-09,2000-01-10)|empty
+%%
+select 'empty'::daterange + '(2000-01-08,2000-01-10)'::daterange;
+>[2000-01-09,2000-01-10)
+%%
+select 'empty'::daterange - '(2000-01-08,2000-01-10)'::daterange;
+>empty
+%%
+select 'empty'::daterange @> '2000-01-09'::date, '2000-01-09'::date <@ 'empty'::daterange;
+>f|f
+%%
+select '[0,)'::numrange = '[7,9]'::numrange, '[0,)'::numrange <> '[7,9]'::numrange, '[0,)'::numrange < '[7,9]'::numrange, '[0,)'::numrange <= '[7,9]'::numrange, '[0,)'::numrange > '[7,9]'::numrange, '[0,)'::numrange >= '[7,9]'::numrange, '[0,)'::numrange @> '[7,9]'::numrange, '[0,)'::numrange <@ '[7,9]'::numrange, '[0,)'::numrange && '[7,9]'::numrange, '[0,)'::numrange << '[7,9]'::numrange, '[0,)'::numrange >> '[7,9]'::numrange, '[0,)'::numrange &< '[7,9]'::numrange, '[0,)'::numrange &> '[7,9]'::numrange, '[0,)'::numrange -|- '[7,9]'::numrange, range_merge('[0,)'::numrange, '[7,9]'::numrange), '[0,)'::numrange * '[7,9]'::numrange;
+>f|t|t|t|f|f|t|f|t|f|f|f|f|f|[0,)|[7,9]
+%%
+select '[0,)'::numrange - '[7,9]'::numrange;
+!result of range difference would not be contiguous
+%%
+select lower('[0,)'::numrange), upper('[0,)'::numrange), isempty('[0,)'::numrange), lower_inc('[0,)'::numrange), upper_inc('[0,)'::numrange), lower_inf('[0,)'::numrange), upper_inf('[0,)'::numrange), '[0,)'::numrange;
+>0||f|t|f|f|t|[0,)
+%%
+select range_minus_multi('[0,)'::numrange, '[7,9]'::numrange);
+>[0,7)
+>(9,)
+%%
+select '[0,)'::numrange @> 8.5, 8.5 <@ '[0,)'::numrange;
+>t|t
+%%
+select 'empty'::int4range = 'empty'::int4range, 'empty'::int4range <> 'empty'::int4range, 'empty'::int4range < 'empty'::int4range, 'empty'::int4range <= 'empty'::int4range, 'empty'::int4range > 'empty'::int4range, 'empty'::int4range >= 'empty'::int4range, 'empty'::int4range @> 'empty'::int4range, 'empty'::int4range <@ 'empty'::int4range, 'empty'::int4range && 'empty'::int4range, 'empty'::int4range << 'empty'::int4range, 'empty'::int4range >> 'empty'::int4range, 'empty'::int4range &< 'empty'::int4range, 'empty'::int4range &> 'empty'::int4range, 'empty'::int4range -|- 'empty'::int4range, range_merge('empty'::int4range, 'empty'::int4range), 'empty'::int4range * 'empty'::int4range;
+>t|f|f|t|f|t|t|t|f|f|f|f|f|f|empty|empty
+%%
+select 'empty'::int4range + 'empty'::int4range;
+>empty
+%%
+select 'empty'::int4range - 'empty'::int4range;
+>empty
+%%
+select 'empty'::int4range @> 8, 8 <@ 'empty'::int4range;
+>f|f
+%%
+select '(1,2)'::int4range = '[0,3)'::int4range, '(1,2)'::int4range <> '[0,3)'::int4range, '(1,2)'::int4range < '[0,3)'::int4range, '(1,2)'::int4range <= '[0,3)'::int4range, '(1,2)'::int4range > '[0,3)'::int4range, '(1,2)'::int4range >= '[0,3)'::int4range, '(1,2)'::int4range @> '[0,3)'::int4range, '(1,2)'::int4range <@ '[0,3)'::int4range, '(1,2)'::int4range && '[0,3)'::int4range, '(1,2)'::int4range << '[0,3)'::int4range, '(1,2)'::int4range >> '[0,3)'::int4range, '(1,2)'::int4range &< '[0,3)'::int4range, '(1,2)'::int4range &> '[0,3)'::int4range, '(1,2)'::int4range -|- '[0,3)'::int4range, range_merge('(1,2)'::int4range, '[0,3)'::int4range), '(1,2)'::int4range * '[0,3)'::int4range;
+>f|t|t|t|f|f|f|t|f|f|f|f|f|f|[0,3)|empty
+%%
+select '(1,2)'::int4range - '[0,3)'::int4range;
+>empty
+%%
+select '(1,2)'::int4range @> 9, 9 <@ '(1,2)'::int4range;
+>f|f
+%%
+select '[3,6]'::int4range = '(3,7]'::int4range, '[3,6]'::int4range <> '(3,7]'::int4range, '[3,6]'::int4range < '(3,7]'::int4range, '[3,6]'::int4range <= '(3,7]'::int4range, '[3,6]'::int4range > '(3,7]'::int4range, '[3,6]'::int4range >= '(3,7]'::int4range, '[3,6]'::int4range @> '(3,7]'::int4range, '[3,6]'::int4range <@ '(3,7]'::int4range, '[3,6]'::int4range && '(3,7]'::int4range, '[3,6]'::int4range << '(3,7]'::int4range, '[3,6]'::int4range >> '(3,7]'::int4range, '[3,6]'::int4range &< '(3,7]'::int4range, '[3,6]'::int4range &> '(3,7]'::int4range, '[3,6]'::int4range -|- '(3,7]'::int4range, range_merge('[3,6]'::int4range, '(3,7]'::int4range), '[3,6]'::int4range * '(3,7]'::int4range;
+>f|t|t|t|f|f|f|f|t|f|f|t|f|f|[3,8)|[4,7)
+%%
+select '[3,6]'::int4range + '(3,7]'::int4range;
+>[3,8)
+%%
+select '[3,6]'::int4range - '(3,7]'::int4range;
+>[3,4)
+%%
+select lower('[3,6]'::int4range), upper('[3,6]'::int4range), isempty('[3,6]'::int4range), lower_inc('[3,6]'::int4range), upper_inc('[3,6]'::int4range), lower_inf('[3,6]'::int4range), upper_inf('[3,6]'::int4range), '[3,6]'::int4range;
+>3|7|f|t|f|f|f|[3,7)
+%%
+select range_minus_multi('[3,6]'::int4range, '(3,7]'::int4range);
+>[3,4)
+%%
+select '[3,6]'::int4range @> 7, 7 <@ '[3,6]'::int4range;
+>f|f
+%%
+select '[4,6]'::int4range = '(1,2)'::int4range, '[4,6]'::int4range <> '(1,2)'::int4range, '[4,6]'::int4range < '(1,2)'::int4range, '[4,6]'::int4range <= '(1,2)'::int4range, '[4,6]'::int4range > '(1,2)'::int4range, '[4,6]'::int4range >= '(1,2)'::int4range, '[4,6]'::int4range @> '(1,2)'::int4range, '[4,6]'::int4range <@ '(1,2)'::int4range, '[4,6]'::int4range && '(1,2)'::int4range, '[4,6]'::int4range << '(1,2)'::int4range, '[4,6]'::int4range >> '(1,2)'::int4range, '[4,6]'::int4range &< '(1,2)'::int4range, '[4,6]'::int4range &> '(1,2)'::int4range, '[4,6]'::int4range -|- '(1,2)'::int4range, range_merge('[4,6]'::int4range, '(1,2)'::int4range), '[4,6]'::int4range * '(1,2)'::int4range;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|[4,7)|empty
+%%
+select '[4,6]'::int4range - '(1,2)'::int4range;
+>[4,7)
+%%
+select '[4,6]'::int4range @> 2, 2 <@ '[4,6]'::int4range;
+>f|f
+%%
+select '(2000-01-05,2000-01-08)'::daterange = '(2000-01-01,2000-01-07]'::daterange, '(2000-01-05,2000-01-08)'::daterange <> '(2000-01-01,2000-01-07]'::daterange, '(2000-01-05,2000-01-08)'::daterange < '(2000-01-01,2000-01-07]'::daterange, '(2000-01-05,2000-01-08)'::daterange <= '(2000-01-01,2000-01-07]'::daterange, '(2000-01-05,2000-01-08)'::daterange > '(2000-01-01,2000-01-07]'::daterange, '(2000-01-05,2000-01-08)'::daterange >= '(2000-01-01,2000-01-07]'::daterange, '(2000-01-05,2000-01-08)'::daterange @> '(2000-01-01,2000-01-07]'::daterange, '(2000-01-05,2000-01-08)'::daterange <@ '(2000-01-01,2000-01-07]'::daterange, '(2000-01-05,2000-01-08)'::daterange && '(2000-01-01,2000-01-07]'::daterange, '(2000-01-05,2000-01-08)'::daterange << '(2000-01-01,2000-01-07]'::daterange, '(2000-01-05,2000-01-08)'::daterange >> '(2000-01-01,2000-01-07]'::daterange, '(2000-01-05,2000-01-08)'::daterange &< '(2000-01-01,2000-01-07]'::daterange, '(2000-01-05,2000-01-08)'::daterange &> '(2000-01-01,2000-01-07]'::daterange, '(2000-01-05,2000-01-08)'::daterange -|- '(2000-01-01,2000-01-07]'::daterange, range_merge('(2000-01-05,2000-01-08)'::daterange, '(2000-01-01,2000-01-07]'::daterange), '(2000-01-05,2000-01-08)'::daterange * '(2000-01-01,2000-01-07]'::daterange;
+>f|t|f|f|t|t|f|t|t|f|f|t|t|f|[2000-01-02,2000-01-08)|[2000-01-06,2000-01-08)
+%%
+select '(2000-01-05,2000-01-08)'::daterange + '(2000-01-01,2000-01-07]'::daterange;
+>[2000-01-02,2000-01-08)
+%%
+select '(2000-01-05,2000-01-08)'::daterange - '(2000-01-01,2000-01-07]'::daterange;
+>empty
+%%
+select '(2000-01-05,2000-01-08)'::daterange @> '2000-01-02'::date, '2000-01-02'::date <@ '(2000-01-05,2000-01-08)'::daterange;
+>f|f
+%%
+select '(2000-01-07,2000-01-08)'::daterange = '(2000-01-05,2000-01-07)'::daterange, '(2000-01-07,2000-01-08)'::daterange <> '(2000-01-05,2000-01-07)'::daterange, '(2000-01-07,2000-01-08)'::daterange < '(2000-01-05,2000-01-07)'::daterange, '(2000-01-07,2000-01-08)'::daterange <= '(2000-01-05,2000-01-07)'::daterange, '(2000-01-07,2000-01-08)'::daterange > '(2000-01-05,2000-01-07)'::daterange, '(2000-01-07,2000-01-08)'::daterange >= '(2000-01-05,2000-01-07)'::daterange, '(2000-01-07,2000-01-08)'::daterange @> '(2000-01-05,2000-01-07)'::daterange, '(2000-01-07,2000-01-08)'::daterange <@ '(2000-01-05,2000-01-07)'::daterange, '(2000-01-07,2000-01-08)'::daterange && '(2000-01-05,2000-01-07)'::daterange, '(2000-01-07,2000-01-08)'::daterange << '(2000-01-05,2000-01-07)'::daterange, '(2000-01-07,2000-01-08)'::daterange >> '(2000-01-05,2000-01-07)'::daterange, '(2000-01-07,2000-01-08)'::daterange &< '(2000-01-05,2000-01-07)'::daterange, '(2000-01-07,2000-01-08)'::daterange &> '(2000-01-05,2000-01-07)'::daterange, '(2000-01-07,2000-01-08)'::daterange -|- '(2000-01-05,2000-01-07)'::daterange, range_merge('(2000-01-07,2000-01-08)'::daterange, '(2000-01-05,2000-01-07)'::daterange), '(2000-01-07,2000-01-08)'::daterange * '(2000-01-05,2000-01-07)'::daterange;
+>f|t|t|t|f|f|f|t|f|f|f|f|f|f|[2000-01-06,2000-01-07)|empty
+%%
+select '(2000-01-07,2000-01-08)'::daterange - '(2000-01-05,2000-01-07)'::daterange;
+>empty
+%%
+select lower('(2000-01-07,2000-01-08)'::daterange), upper('(2000-01-07,2000-01-08)'::daterange), isempty('(2000-01-07,2000-01-08)'::daterange), lower_inc('(2000-01-07,2000-01-08)'::daterange), upper_inc('(2000-01-07,2000-01-08)'::daterange), lower_inf('(2000-01-07,2000-01-08)'::daterange), upper_inf('(2000-01-07,2000-01-08)'::daterange), '(2000-01-07,2000-01-08)'::daterange;
+>||t|f|f|f|f|empty
+%%
+select range_minus_multi('(2000-01-07,2000-01-08)'::daterange, '(2000-01-05,2000-01-07)'::daterange);
+%%
+select '(2000-01-07,2000-01-08)'::daterange @> '2000-01-08'::date, '2000-01-08'::date <@ '(2000-01-07,2000-01-08)'::daterange;
+>f|f
+%%
+select '(2,]'::int4range = '(5,6)'::int4range, '(2,]'::int4range <> '(5,6)'::int4range, '(2,]'::int4range < '(5,6)'::int4range, '(2,]'::int4range <= '(5,6)'::int4range, '(2,]'::int4range > '(5,6)'::int4range, '(2,]'::int4range >= '(5,6)'::int4range, '(2,]'::int4range @> '(5,6)'::int4range, '(2,]'::int4range <@ '(5,6)'::int4range, '(2,]'::int4range && '(5,6)'::int4range, '(2,]'::int4range << '(5,6)'::int4range, '(2,]'::int4range >> '(5,6)'::int4range, '(2,]'::int4range &< '(5,6)'::int4range, '(2,]'::int4range &> '(5,6)'::int4range, '(2,]'::int4range -|- '(5,6)'::int4range, range_merge('(2,]'::int4range, '(5,6)'::int4range), '(2,]'::int4range * '(5,6)'::int4range;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|[3,)|empty
+%%
+select '(2,]'::int4range + '(5,6)'::int4range;
+>[3,)
+%%
+select '(2,]'::int4range - '(5,6)'::int4range;
+>[3,)
+%%
+select '(2,]'::int4range @> 1, 1 <@ '(2,]'::int4range;
+>f|f
+%%
+select '(,3)'::int4range = '[3,5)'::int4range, '(,3)'::int4range <> '[3,5)'::int4range, '(,3)'::int4range < '[3,5)'::int4range, '(,3)'::int4range <= '[3,5)'::int4range, '(,3)'::int4range > '[3,5)'::int4range, '(,3)'::int4range >= '[3,5)'::int4range, '(,3)'::int4range @> '[3,5)'::int4range, '(,3)'::int4range <@ '[3,5)'::int4range, '(,3)'::int4range && '[3,5)'::int4range, '(,3)'::int4range << '[3,5)'::int4range, '(,3)'::int4range >> '[3,5)'::int4range, '(,3)'::int4range &< '[3,5)'::int4range, '(,3)'::int4range &> '[3,5)'::int4range, '(,3)'::int4range -|- '[3,5)'::int4range, range_merge('(,3)'::int4range, '[3,5)'::int4range), '(,3)'::int4range * '[3,5)'::int4range;
+>f|t|t|t|f|f|f|f|f|t|f|t|f|t|(,5)|empty
+%%
+select '(,3)'::int4range - '[3,5)'::int4range;
+>(,3)
+%%
+select '(,3)'::int4range @> 3, 3 <@ '(,3)'::int4range;
+>f|f
+%%
+select '[1,4)'::numrange = '[6,6)'::numrange, '[1,4)'::numrange <> '[6,6)'::numrange, '[1,4)'::numrange < '[6,6)'::numrange, '[1,4)'::numrange <= '[6,6)'::numrange, '[1,4)'::numrange > '[6,6)'::numrange, '[1,4)'::numrange >= '[6,6)'::numrange, '[1,4)'::numrange @> '[6,6)'::numrange, '[1,4)'::numrange <@ '[6,6)'::numrange, '[1,4)'::numrange && '[6,6)'::numrange, '[1,4)'::numrange << '[6,6)'::numrange, '[1,4)'::numrange >> '[6,6)'::numrange, '[1,4)'::numrange &< '[6,6)'::numrange, '[1,4)'::numrange &> '[6,6)'::numrange, '[1,4)'::numrange -|- '[6,6)'::numrange, range_merge('[1,4)'::numrange, '[6,6)'::numrange), '[1,4)'::numrange * '[6,6)'::numrange;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|[1,4)|empty
+%%
+select '[1,4)'::numrange + '[6,6)'::numrange;
+>[1,4)
+%%
+select '[1,4)'::numrange - '[6,6)'::numrange;
+>[1,4)
+%%
+select lower('[1,4)'::numrange), upper('[1,4)'::numrange), isempty('[1,4)'::numrange), lower_inc('[1,4)'::numrange), upper_inc('[1,4)'::numrange), lower_inf('[1,4)'::numrange), upper_inf('[1,4)'::numrange), '[1,4)'::numrange;
+>1|4|f|t|f|f|f|[1,4)
+%%
+select range_minus_multi('[1,4)'::numrange, '[6,6)'::numrange);
+>[1,4)
+%%
+select '[1,4)'::numrange @> 8.5, 8.5 <@ '[1,4)'::numrange;
+>f|f
+%%
+select '(,4)'::int4range = '(1,2)'::int4range, '(,4)'::int4range <> '(1,2)'::int4range, '(,4)'::int4range < '(1,2)'::int4range, '(,4)'::int4range <= '(1,2)'::int4range, '(,4)'::int4range > '(1,2)'::int4range, '(,4)'::int4range >= '(1,2)'::int4range, '(,4)'::int4range @> '(1,2)'::int4range, '(,4)'::int4range <@ '(1,2)'::int4range, '(,4)'::int4range && '(1,2)'::int4range, '(,4)'::int4range << '(1,2)'::int4range, '(,4)'::int4range >> '(1,2)'::int4range, '(,4)'::int4range &< '(1,2)'::int4range, '(,4)'::int4range &> '(1,2)'::int4range, '(,4)'::int4range -|- '(1,2)'::int4range, range_merge('(,4)'::int4range, '(1,2)'::int4range), '(,4)'::int4range * '(1,2)'::int4range;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|(,4)|empty
+%%
+select '(,4)'::int4range - '(1,2)'::int4range;
+>(,4)
+%%
+select '(,4)'::int4range @> 4, 4 <@ '(,4)'::int4range;
+>f|f
+%%
+select '[2000-01-03,2000-01-08)'::daterange = '[2000-01-04,2000-01-06]'::daterange, '[2000-01-03,2000-01-08)'::daterange <> '[2000-01-04,2000-01-06]'::daterange, '[2000-01-03,2000-01-08)'::daterange < '[2000-01-04,2000-01-06]'::daterange, '[2000-01-03,2000-01-08)'::daterange <= '[2000-01-04,2000-01-06]'::daterange, '[2000-01-03,2000-01-08)'::daterange > '[2000-01-04,2000-01-06]'::daterange, '[2000-01-03,2000-01-08)'::daterange >= '[2000-01-04,2000-01-06]'::daterange, '[2000-01-03,2000-01-08)'::daterange @> '[2000-01-04,2000-01-06]'::daterange, '[2000-01-03,2000-01-08)'::daterange <@ '[2000-01-04,2000-01-06]'::daterange, '[2000-01-03,2000-01-08)'::daterange && '[2000-01-04,2000-01-06]'::daterange, '[2000-01-03,2000-01-08)'::daterange << '[2000-01-04,2000-01-06]'::daterange, '[2000-01-03,2000-01-08)'::daterange >> '[2000-01-04,2000-01-06]'::daterange, '[2000-01-03,2000-01-08)'::daterange &< '[2000-01-04,2000-01-06]'::daterange, '[2000-01-03,2000-01-08)'::daterange &> '[2000-01-04,2000-01-06]'::daterange, '[2000-01-03,2000-01-08)'::daterange -|- '[2000-01-04,2000-01-06]'::daterange, range_merge('[2000-01-03,2000-01-08)'::daterange, '[2000-01-04,2000-01-06]'::daterange), '[2000-01-03,2000-01-08)'::daterange * '[2000-01-04,2000-01-06]'::daterange;
+>f|t|t|t|f|f|t|f|t|f|f|f|f|f|[2000-01-03,2000-01-08)|[2000-01-04,2000-01-07)
+%%
+select '[2000-01-03,2000-01-08)'::daterange + '[2000-01-04,2000-01-06]'::daterange;
+>[2000-01-03,2000-01-08)
+%%
+select '[2000-01-03,2000-01-08)'::daterange - '[2000-01-04,2000-01-06]'::daterange;
+!result of range difference would not be contiguous
+%%
+select '[2000-01-03,2000-01-08)'::daterange @> '2000-01-01'::date, '2000-01-01'::date <@ '[2000-01-03,2000-01-08)'::daterange;
+>f|f
+%%
+select '(2000-01-02,2000-01-06]'::daterange = '(2000-01-02,2000-01-03)'::daterange, '(2000-01-02,2000-01-06]'::daterange <> '(2000-01-02,2000-01-03)'::daterange, '(2000-01-02,2000-01-06]'::daterange < '(2000-01-02,2000-01-03)'::daterange, '(2000-01-02,2000-01-06]'::daterange <= '(2000-01-02,2000-01-03)'::daterange, '(2000-01-02,2000-01-06]'::daterange > '(2000-01-02,2000-01-03)'::daterange, '(2000-01-02,2000-01-06]'::daterange >= '(2000-01-02,2000-01-03)'::daterange, '(2000-01-02,2000-01-06]'::daterange @> '(2000-01-02,2000-01-03)'::daterange, '(2000-01-02,2000-01-06]'::daterange <@ '(2000-01-02,2000-01-03)'::daterange, '(2000-01-02,2000-01-06]'::daterange && '(2000-01-02,2000-01-03)'::daterange, '(2000-01-02,2000-01-06]'::daterange << '(2000-01-02,2000-01-03)'::daterange, '(2000-01-02,2000-01-06]'::daterange >> '(2000-01-02,2000-01-03)'::daterange, '(2000-01-02,2000-01-06]'::daterange &< '(2000-01-02,2000-01-03)'::daterange, '(2000-01-02,2000-01-06]'::daterange &> '(2000-01-02,2000-01-03)'::daterange, '(2000-01-02,2000-01-06]'::daterange -|- '(2000-01-02,2000-01-03)'::daterange, range_merge('(2000-01-02,2000-01-06]'::daterange, '(2000-01-02,2000-01-03)'::daterange), '(2000-01-02,2000-01-06]'::daterange * '(2000-01-02,2000-01-03)'::daterange;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|[2000-01-03,2000-01-07)|empty
+%%
+select '(2000-01-02,2000-01-06]'::daterange - '(2000-01-02,2000-01-03)'::daterange;
+>[2000-01-03,2000-01-07)
+%%
+select lower('(2000-01-02,2000-01-06]'::daterange), upper('(2000-01-02,2000-01-06]'::daterange), isempty('(2000-01-02,2000-01-06]'::daterange), lower_inc('(2000-01-02,2000-01-06]'::daterange), upper_inc('(2000-01-02,2000-01-06]'::daterange), lower_inf('(2000-01-02,2000-01-06]'::daterange), upper_inf('(2000-01-02,2000-01-06]'::daterange), '(2000-01-02,2000-01-06]'::daterange;
+>2000-01-03|2000-01-07|f|t|f|f|f|[2000-01-03,2000-01-07)
+%%
+select range_minus_multi('(2000-01-02,2000-01-06]'::daterange, '(2000-01-02,2000-01-03)'::daterange);
+>[2000-01-03,2000-01-07)
+%%
+select '(2000-01-02,2000-01-06]'::daterange @> '2000-01-01'::date, '2000-01-01'::date <@ '(2000-01-02,2000-01-06]'::daterange;
+>f|f
+%%
+select '[0,3]'::int4range = '[6,9)'::int4range, '[0,3]'::int4range <> '[6,9)'::int4range, '[0,3]'::int4range < '[6,9)'::int4range, '[0,3]'::int4range <= '[6,9)'::int4range, '[0,3]'::int4range > '[6,9)'::int4range, '[0,3]'::int4range >= '[6,9)'::int4range, '[0,3]'::int4range @> '[6,9)'::int4range, '[0,3]'::int4range <@ '[6,9)'::int4range, '[0,3]'::int4range && '[6,9)'::int4range, '[0,3]'::int4range << '[6,9)'::int4range, '[0,3]'::int4range >> '[6,9)'::int4range, '[0,3]'::int4range &< '[6,9)'::int4range, '[0,3]'::int4range &> '[6,9)'::int4range, '[0,3]'::int4range -|- '[6,9)'::int4range, range_merge('[0,3]'::int4range, '[6,9)'::int4range), '[0,3]'::int4range * '[6,9)'::int4range;
+>f|t|t|t|f|f|f|f|f|t|f|t|f|f|[0,9)|empty
+%%
+select '[0,3]'::int4range + '[6,9)'::int4range;
+!result of range union would not be contiguous
+%%
+select '[0,3]'::int4range - '[6,9)'::int4range;
+>[0,4)
+%%
+select '[0,3]'::int4range @> 2, 2 <@ '[0,3]'::int4range;
+>t|t
+%%
+select 'empty'::numrange = '[0,4)'::numrange, 'empty'::numrange <> '[0,4)'::numrange, 'empty'::numrange < '[0,4)'::numrange, 'empty'::numrange <= '[0,4)'::numrange, 'empty'::numrange > '[0,4)'::numrange, 'empty'::numrange >= '[0,4)'::numrange, 'empty'::numrange @> '[0,4)'::numrange, 'empty'::numrange <@ '[0,4)'::numrange, 'empty'::numrange && '[0,4)'::numrange, 'empty'::numrange << '[0,4)'::numrange, 'empty'::numrange >> '[0,4)'::numrange, 'empty'::numrange &< '[0,4)'::numrange, 'empty'::numrange &> '[0,4)'::numrange, 'empty'::numrange -|- '[0,4)'::numrange, range_merge('empty'::numrange, '[0,4)'::numrange), 'empty'::numrange * '[0,4)'::numrange;
+>f|t|t|t|f|f|f|t|f|f|f|f|f|f|[0,4)|empty
+%%
+select 'empty'::numrange - '[0,4)'::numrange;
+>empty
+%%
+select 'empty'::numrange @> 5.5, 5.5 <@ 'empty'::numrange;
+>f|f
+%%
+select '[1,2)'::int4range = 'empty'::int4range, '[1,2)'::int4range <> 'empty'::int4range, '[1,2)'::int4range < 'empty'::int4range, '[1,2)'::int4range <= 'empty'::int4range, '[1,2)'::int4range > 'empty'::int4range, '[1,2)'::int4range >= 'empty'::int4range, '[1,2)'::int4range @> 'empty'::int4range, '[1,2)'::int4range <@ 'empty'::int4range, '[1,2)'::int4range && 'empty'::int4range, '[1,2)'::int4range << 'empty'::int4range, '[1,2)'::int4range >> 'empty'::int4range, '[1,2)'::int4range &< 'empty'::int4range, '[1,2)'::int4range &> 'empty'::int4range, '[1,2)'::int4range -|- 'empty'::int4range, range_merge('[1,2)'::int4range, 'empty'::int4range), '[1,2)'::int4range * 'empty'::int4range;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|[1,2)|empty
+%%
+select '[1,2)'::int4range + 'empty'::int4range;
+>[1,2)
+%%
+select '[1,2)'::int4range - 'empty'::int4range;
+>[1,2)
+%%
+select lower('[1,2)'::int4range), upper('[1,2)'::int4range), isempty('[1,2)'::int4range), lower_inc('[1,2)'::int4range), upper_inc('[1,2)'::int4range), lower_inf('[1,2)'::int4range), upper_inf('[1,2)'::int4range), '[1,2)'::int4range;
+>1|2|f|t|f|f|f|[1,2)
+%%
+select range_minus_multi('[1,2)'::int4range, 'empty'::int4range);
+>[1,2)
+%%
+select '[1,2)'::int4range @> 9, 9 <@ '[1,2)'::int4range;
+>f|f
+%%
+select '[6,8)'::int4range = 'empty'::int4range, '[6,8)'::int4range <> 'empty'::int4range, '[6,8)'::int4range < 'empty'::int4range, '[6,8)'::int4range <= 'empty'::int4range, '[6,8)'::int4range > 'empty'::int4range, '[6,8)'::int4range >= 'empty'::int4range, '[6,8)'::int4range @> 'empty'::int4range, '[6,8)'::int4range <@ 'empty'::int4range, '[6,8)'::int4range && 'empty'::int4range, '[6,8)'::int4range << 'empty'::int4range, '[6,8)'::int4range >> 'empty'::int4range, '[6,8)'::int4range &< 'empty'::int4range, '[6,8)'::int4range &> 'empty'::int4range, '[6,8)'::int4range -|- 'empty'::int4range, range_merge('[6,8)'::int4range, 'empty'::int4range), '[6,8)'::int4range * 'empty'::int4range;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|[6,8)|empty
+%%
+select '[6,8)'::int4range - 'empty'::int4range;
+>[6,8)
+%%
+select '[6,8)'::int4range @> 2, 2 <@ '[6,8)'::int4range;
+>f|f
+%%
+select '[1,4]'::int4range = '(2,9]'::int4range, '[1,4]'::int4range <> '(2,9]'::int4range, '[1,4]'::int4range < '(2,9]'::int4range, '[1,4]'::int4range <= '(2,9]'::int4range, '[1,4]'::int4range > '(2,9]'::int4range, '[1,4]'::int4range >= '(2,9]'::int4range, '[1,4]'::int4range @> '(2,9]'::int4range, '[1,4]'::int4range <@ '(2,9]'::int4range, '[1,4]'::int4range && '(2,9]'::int4range, '[1,4]'::int4range << '(2,9]'::int4range, '[1,4]'::int4range >> '(2,9]'::int4range, '[1,4]'::int4range &< '(2,9]'::int4range, '[1,4]'::int4range &> '(2,9]'::int4range, '[1,4]'::int4range -|- '(2,9]'::int4range, range_merge('[1,4]'::int4range, '(2,9]'::int4range), '[1,4]'::int4range * '(2,9]'::int4range;
+>f|t|t|t|f|f|f|f|t|f|f|t|f|f|[1,10)|[3,5)
+%%
+select '[1,4]'::int4range + '(2,9]'::int4range;
+>[1,10)
+%%
+select '[1,4]'::int4range - '(2,9]'::int4range;
+>[1,3)
+%%
+select '[1,4]'::int4range @> 9, 9 <@ '[1,4]'::int4range;
+>f|f
+%%
+select 'empty'::daterange = '(2000-01-07,2000-01-10]'::daterange, 'empty'::daterange <> '(2000-01-07,2000-01-10]'::daterange, 'empty'::daterange < '(2000-01-07,2000-01-10]'::daterange, 'empty'::daterange <= '(2000-01-07,2000-01-10]'::daterange, 'empty'::daterange > '(2000-01-07,2000-01-10]'::daterange, 'empty'::daterange >= '(2000-01-07,2000-01-10]'::daterange, 'empty'::daterange @> '(2000-01-07,2000-01-10]'::daterange, 'empty'::daterange <@ '(2000-01-07,2000-01-10]'::daterange, 'empty'::daterange && '(2000-01-07,2000-01-10]'::daterange, 'empty'::daterange << '(2000-01-07,2000-01-10]'::daterange, 'empty'::daterange >> '(2000-01-07,2000-01-10]'::daterange, 'empty'::daterange &< '(2000-01-07,2000-01-10]'::daterange, 'empty'::daterange &> '(2000-01-07,2000-01-10]'::daterange, 'empty'::daterange -|- '(2000-01-07,2000-01-10]'::daterange, range_merge('empty'::daterange, '(2000-01-07,2000-01-10]'::daterange), 'empty'::daterange * '(2000-01-07,2000-01-10]'::daterange;
+>f|t|t|t|f|f|f|t|f|f|f|f|f|f|[2000-01-08,2000-01-11)|empty
+%%
+select 'empty'::daterange - '(2000-01-07,2000-01-10]'::daterange;
+>empty
+%%
+select lower('empty'::daterange), upper('empty'::daterange), isempty('empty'::daterange), lower_inc('empty'::daterange), upper_inc('empty'::daterange), lower_inf('empty'::daterange), upper_inf('empty'::daterange), 'empty'::daterange;
+>||t|f|f|f|f|empty
+%%
+select range_minus_multi('empty'::daterange, '(2000-01-07,2000-01-10]'::daterange);
+%%
+select 'empty'::daterange @> '2000-01-01'::date, '2000-01-01'::date <@ 'empty'::daterange;
+>f|f
+%%
+select '(2,9]'::int8range = 'empty'::int8range, '(2,9]'::int8range <> 'empty'::int8range, '(2,9]'::int8range < 'empty'::int8range, '(2,9]'::int8range <= 'empty'::int8range, '(2,9]'::int8range > 'empty'::int8range, '(2,9]'::int8range >= 'empty'::int8range, '(2,9]'::int8range @> 'empty'::int8range, '(2,9]'::int8range <@ 'empty'::int8range, '(2,9]'::int8range && 'empty'::int8range, '(2,9]'::int8range << 'empty'::int8range, '(2,9]'::int8range >> 'empty'::int8range, '(2,9]'::int8range &< 'empty'::int8range, '(2,9]'::int8range &> 'empty'::int8range, '(2,9]'::int8range -|- 'empty'::int8range, range_merge('(2,9]'::int8range, 'empty'::int8range), '(2,9]'::int8range * 'empty'::int8range;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|[3,10)|empty
+%%
+select '(2,9]'::int8range + 'empty'::int8range;
+>[3,10)
+%%
+select '(2,9]'::int8range - 'empty'::int8range;
+>[3,10)
+%%
+select '(2,9]'::int8range @> 8::int8, 8::int8 <@ '(2,9]'::int8range;
+>t|t
+%%
+select 'empty'::int4range = '(3,8)'::int4range, 'empty'::int4range <> '(3,8)'::int4range, 'empty'::int4range < '(3,8)'::int4range, 'empty'::int4range <= '(3,8)'::int4range, 'empty'::int4range > '(3,8)'::int4range, 'empty'::int4range >= '(3,8)'::int4range, 'empty'::int4range @> '(3,8)'::int4range, 'empty'::int4range <@ '(3,8)'::int4range, 'empty'::int4range && '(3,8)'::int4range, 'empty'::int4range << '(3,8)'::int4range, 'empty'::int4range >> '(3,8)'::int4range, 'empty'::int4range &< '(3,8)'::int4range, 'empty'::int4range &> '(3,8)'::int4range, 'empty'::int4range -|- '(3,8)'::int4range, range_merge('empty'::int4range, '(3,8)'::int4range), 'empty'::int4range * '(3,8)'::int4range;
+>f|t|t|t|f|f|f|t|f|f|f|f|f|f|[4,8)|empty
+%%
+select 'empty'::int4range - '(3,8)'::int4range;
+>empty
+%%
+select 'empty'::int4range @> 8, 8 <@ 'empty'::int4range;
+>f|f
+%%
+select '(1.5,4]'::numrange = '(4.5,8.5)'::numrange, '(1.5,4]'::numrange <> '(4.5,8.5)'::numrange, '(1.5,4]'::numrange < '(4.5,8.5)'::numrange, '(1.5,4]'::numrange <= '(4.5,8.5)'::numrange, '(1.5,4]'::numrange > '(4.5,8.5)'::numrange, '(1.5,4]'::numrange >= '(4.5,8.5)'::numrange, '(1.5,4]'::numrange @> '(4.5,8.5)'::numrange, '(1.5,4]'::numrange <@ '(4.5,8.5)'::numrange, '(1.5,4]'::numrange && '(4.5,8.5)'::numrange, '(1.5,4]'::numrange << '(4.5,8.5)'::numrange, '(1.5,4]'::numrange >> '(4.5,8.5)'::numrange, '(1.5,4]'::numrange &< '(4.5,8.5)'::numrange, '(1.5,4]'::numrange &> '(4.5,8.5)'::numrange, '(1.5,4]'::numrange -|- '(4.5,8.5)'::numrange, range_merge('(1.5,4]'::numrange, '(4.5,8.5)'::numrange), '(1.5,4]'::numrange * '(4.5,8.5)'::numrange;
+>f|t|t|t|f|f|f|f|f|t|f|t|f|f|(1.5,8.5)|empty
+%%
+select '(1.5,4]'::numrange + '(4.5,8.5)'::numrange;
+!result of range union would not be contiguous
+%%
+select '(1.5,4]'::numrange - '(4.5,8.5)'::numrange;
+>(1.5,4]
+%%
+select lower('(1.5,4]'::numrange), upper('(1.5,4]'::numrange), isempty('(1.5,4]'::numrange), lower_inc('(1.5,4]'::numrange), upper_inc('(1.5,4]'::numrange), lower_inf('(1.5,4]'::numrange), upper_inf('(1.5,4]'::numrange), '(1.5,4]'::numrange;
+>1.5|4|f|f|t|f|f|(1.5,4]
+%%
+select range_minus_multi('(1.5,4]'::numrange, '(4.5,8.5)'::numrange);
+>(1.5,4]
+%%
+select '(1.5,4]'::numrange @> 9.5, 9.5 <@ '(1.5,4]'::numrange;
+>f|f
+%%
+select 'empty'::int4range = '(3,4)'::int4range, 'empty'::int4range <> '(3,4)'::int4range, 'empty'::int4range < '(3,4)'::int4range, 'empty'::int4range <= '(3,4)'::int4range, 'empty'::int4range > '(3,4)'::int4range, 'empty'::int4range >= '(3,4)'::int4range, 'empty'::int4range @> '(3,4)'::int4range, 'empty'::int4range <@ '(3,4)'::int4range, 'empty'::int4range && '(3,4)'::int4range, 'empty'::int4range << '(3,4)'::int4range, 'empty'::int4range >> '(3,4)'::int4range, 'empty'::int4range &< '(3,4)'::int4range, 'empty'::int4range &> '(3,4)'::int4range, 'empty'::int4range -|- '(3,4)'::int4range, range_merge('empty'::int4range, '(3,4)'::int4range), 'empty'::int4range * '(3,4)'::int4range;
+>t|f|f|t|f|t|t|t|f|f|f|f|f|f|empty|empty
+%%
+select 'empty'::int4range - '(3,4)'::int4range;
+>empty
+%%
+select 'empty'::int4range @> 0, 0 <@ 'empty'::int4range;
+>f|f
+%%
+select '(5,9)'::int4range = '(0,6]'::int4range, '(5,9)'::int4range <> '(0,6]'::int4range, '(5,9)'::int4range < '(0,6]'::int4range, '(5,9)'::int4range <= '(0,6]'::int4range, '(5,9)'::int4range > '(0,6]'::int4range, '(5,9)'::int4range >= '(0,6]'::int4range, '(5,9)'::int4range @> '(0,6]'::int4range, '(5,9)'::int4range <@ '(0,6]'::int4range, '(5,9)'::int4range && '(0,6]'::int4range, '(5,9)'::int4range << '(0,6]'::int4range, '(5,9)'::int4range >> '(0,6]'::int4range, '(5,9)'::int4range &< '(0,6]'::int4range, '(5,9)'::int4range &> '(0,6]'::int4range, '(5,9)'::int4range -|- '(0,6]'::int4range, range_merge('(5,9)'::int4range, '(0,6]'::int4range), '(5,9)'::int4range * '(0,6]'::int4range;
+>f|t|f|f|t|t|f|f|t|f|f|f|t|f|[1,9)|[6,7)
+%%
+select '(5,9)'::int4range + '(0,6]'::int4range;
+>[1,9)
+%%
+select '(5,9)'::int4range - '(0,6]'::int4range;
+>[7,9)
+%%
+select '(5,9)'::int4range @> 5, 5 <@ '(5,9)'::int4range;
+>f|f
+%%
+select '[2000-01-10,2000-01-10)'::daterange = '[2000-01-06,2000-01-09]'::daterange, '[2000-01-10,2000-01-10)'::daterange <> '[2000-01-06,2000-01-09]'::daterange, '[2000-01-10,2000-01-10)'::daterange < '[2000-01-06,2000-01-09]'::daterange, '[2000-01-10,2000-01-10)'::daterange <= '[2000-01-06,2000-01-09]'::daterange, '[2000-01-10,2000-01-10)'::daterange > '[2000-01-06,2000-01-09]'::daterange, '[2000-01-10,2000-01-10)'::daterange >= '[2000-01-06,2000-01-09]'::daterange, '[2000-01-10,2000-01-10)'::daterange @> '[2000-01-06,2000-01-09]'::daterange, '[2000-01-10,2000-01-10)'::daterange <@ '[2000-01-06,2000-01-09]'::daterange, '[2000-01-10,2000-01-10)'::daterange && '[2000-01-06,2000-01-09]'::daterange, '[2000-01-10,2000-01-10)'::daterange << '[2000-01-06,2000-01-09]'::daterange, '[2000-01-10,2000-01-10)'::daterange >> '[2000-01-06,2000-01-09]'::daterange, '[2000-01-10,2000-01-10)'::daterange &< '[2000-01-06,2000-01-09]'::daterange, '[2000-01-10,2000-01-10)'::daterange &> '[2000-01-06,2000-01-09]'::daterange, '[2000-01-10,2000-01-10)'::daterange -|- '[2000-01-06,2000-01-09]'::daterange, range_merge('[2000-01-10,2000-01-10)'::daterange, '[2000-01-06,2000-01-09]'::daterange), '[2000-01-10,2000-01-10)'::daterange * '[2000-01-06,2000-01-09]'::daterange;
+>f|t|t|t|f|f|f|t|f|f|f|f|f|f|[2000-01-06,2000-01-10)|empty
+%%
+select '[2000-01-10,2000-01-10)'::daterange - '[2000-01-06,2000-01-09]'::daterange;
+>empty
+%%
+select lower('[2000-01-10,2000-01-10)'::daterange), upper('[2000-01-10,2000-01-10)'::daterange), isempty('[2000-01-10,2000-01-10)'::daterange), lower_inc('[2000-01-10,2000-01-10)'::daterange), upper_inc('[2000-01-10,2000-01-10)'::daterange), lower_inf('[2000-01-10,2000-01-10)'::daterange), upper_inf('[2000-01-10,2000-01-10)'::daterange), '[2000-01-10,2000-01-10)'::daterange;
+>||t|f|f|f|f|empty
+%%
+select range_minus_multi('[2000-01-10,2000-01-10)'::daterange, '[2000-01-06,2000-01-09]'::daterange);
+%%
+select '[2000-01-10,2000-01-10)'::daterange @> '2000-01-09'::date, '2000-01-09'::date <@ '[2000-01-10,2000-01-10)'::daterange;
+>f|f
+%%
+select '(0,0]'::int8range = '[1,4]'::int8range, '(0,0]'::int8range <> '[1,4]'::int8range, '(0,0]'::int8range < '[1,4]'::int8range, '(0,0]'::int8range <= '[1,4]'::int8range, '(0,0]'::int8range > '[1,4]'::int8range, '(0,0]'::int8range >= '[1,4]'::int8range, '(0,0]'::int8range @> '[1,4]'::int8range, '(0,0]'::int8range <@ '[1,4]'::int8range, '(0,0]'::int8range && '[1,4]'::int8range, '(0,0]'::int8range << '[1,4]'::int8range, '(0,0]'::int8range >> '[1,4]'::int8range, '(0,0]'::int8range &< '[1,4]'::int8range, '(0,0]'::int8range &> '[1,4]'::int8range, '(0,0]'::int8range -|- '[1,4]'::int8range, range_merge('(0,0]'::int8range, '[1,4]'::int8range), '(0,0]'::int8range * '[1,4]'::int8range;
+>f|t|t|t|f|f|f|t|f|f|f|f|f|f|[1,5)|empty
+%%
+select '(0,0]'::int8range + '[1,4]'::int8range;
+>[1,5)
+%%
+select '(0,0]'::int8range - '[1,4]'::int8range;
+>empty
+%%
+select '(0,0]'::int8range @> 5::int8, 5::int8 <@ '(0,0]'::int8range;
+>f|f
+%%
+select '[3,9]'::int4range = '(3,7]'::int4range, '[3,9]'::int4range <> '(3,7]'::int4range, '[3,9]'::int4range < '(3,7]'::int4range, '[3,9]'::int4range <= '(3,7]'::int4range, '[3,9]'::int4range > '(3,7]'::int4range, '[3,9]'::int4range >= '(3,7]'::int4range, '[3,9]'::int4range @> '(3,7]'::int4range, '[3,9]'::int4range <@ '(3,7]'::int4range, '[3,9]'::int4range && '(3,7]'::int4range, '[3,9]'::int4range << '(3,7]'::int4range, '[3,9]'::int4range >> '(3,7]'::int4range, '[3,9]'::int4range &< '(3,7]'::int4range, '[3,9]'::int4range &> '(3,7]'::int4range, '[3,9]'::int4range -|- '(3,7]'::int4range, range_merge('[3,9]'::int4range, '(3,7]'::int4range), '[3,9]'::int4range * '(3,7]'::int4range;
+>f|t|t|t|f|f|t|f|t|f|f|f|f|f|[3,10)|[4,8)
+%%
+select '[3,9]'::int4range - '(3,7]'::int4range;
+!result of range difference would not be contiguous
+%%
+select '[3,9]'::int4range @> 7, 7 <@ '[3,9]'::int4range;
+>t|t
+%%
+select 'empty'::daterange = '[2000-01-03,2000-01-03]'::daterange, 'empty'::daterange <> '[2000-01-03,2000-01-03]'::daterange, 'empty'::daterange < '[2000-01-03,2000-01-03]'::daterange, 'empty'::daterange <= '[2000-01-03,2000-01-03]'::daterange, 'empty'::daterange > '[2000-01-03,2000-01-03]'::daterange, 'empty'::daterange >= '[2000-01-03,2000-01-03]'::daterange, 'empty'::daterange @> '[2000-01-03,2000-01-03]'::daterange, 'empty'::daterange <@ '[2000-01-03,2000-01-03]'::daterange, 'empty'::daterange && '[2000-01-03,2000-01-03]'::daterange, 'empty'::daterange << '[2000-01-03,2000-01-03]'::daterange, 'empty'::daterange >> '[2000-01-03,2000-01-03]'::daterange, 'empty'::daterange &< '[2000-01-03,2000-01-03]'::daterange, 'empty'::daterange &> '[2000-01-03,2000-01-03]'::daterange, 'empty'::daterange -|- '[2000-01-03,2000-01-03]'::daterange, range_merge('empty'::daterange, '[2000-01-03,2000-01-03]'::daterange), 'empty'::daterange * '[2000-01-03,2000-01-03]'::daterange;
+>f|t|t|t|f|f|f|t|f|f|f|f|f|f|[2000-01-03,2000-01-04)|empty
+%%
+select 'empty'::daterange + '[2000-01-03,2000-01-03]'::daterange;
+>[2000-01-03,2000-01-04)
+%%
+select 'empty'::daterange - '[2000-01-03,2000-01-03]'::daterange;
+>empty
+%%
+select lower('empty'::daterange), upper('empty'::daterange), isempty('empty'::daterange), lower_inc('empty'::daterange), upper_inc('empty'::daterange), lower_inf('empty'::daterange), upper_inf('empty'::daterange), 'empty'::daterange;
+>||t|f|f|f|f|empty
+%%
+select range_minus_multi('empty'::daterange, '[2000-01-03,2000-01-03]'::daterange);
+%%
+select 'empty'::daterange @> '2000-01-08'::date, '2000-01-08'::date <@ 'empty'::daterange;
+>f|f
+%%
+select '(5,9)'::int4range = '(0,]'::int4range, '(5,9)'::int4range <> '(0,]'::int4range, '(5,9)'::int4range < '(0,]'::int4range, '(5,9)'::int4range <= '(0,]'::int4range, '(5,9)'::int4range > '(0,]'::int4range, '(5,9)'::int4range >= '(0,]'::int4range, '(5,9)'::int4range @> '(0,]'::int4range, '(5,9)'::int4range <@ '(0,]'::int4range, '(5,9)'::int4range && '(0,]'::int4range, '(5,9)'::int4range << '(0,]'::int4range, '(5,9)'::int4range >> '(0,]'::int4range, '(5,9)'::int4range &< '(0,]'::int4range, '(5,9)'::int4range &> '(0,]'::int4range, '(5,9)'::int4range -|- '(0,]'::int4range, range_merge('(5,9)'::int4range, '(0,]'::int4range), '(5,9)'::int4range * '(0,]'::int4range;
+>f|t|f|f|t|t|f|t|t|f|f|t|t|f|[1,)|[6,9)
+%%
+select '(5,9)'::int4range - '(0,]'::int4range;
+>empty
+%%
+select '(5,9)'::int4range @> 5, 5 <@ '(5,9)'::int4range;
+>f|f
+%%
+select '[7,8)'::int4range = '(4,5)'::int4range, '[7,8)'::int4range <> '(4,5)'::int4range, '[7,8)'::int4range < '(4,5)'::int4range, '[7,8)'::int4range <= '(4,5)'::int4range, '[7,8)'::int4range > '(4,5)'::int4range, '[7,8)'::int4range >= '(4,5)'::int4range, '[7,8)'::int4range @> '(4,5)'::int4range, '[7,8)'::int4range <@ '(4,5)'::int4range, '[7,8)'::int4range && '(4,5)'::int4range, '[7,8)'::int4range << '(4,5)'::int4range, '[7,8)'::int4range >> '(4,5)'::int4range, '[7,8)'::int4range &< '(4,5)'::int4range, '[7,8)'::int4range &> '(4,5)'::int4range, '[7,8)'::int4range -|- '(4,5)'::int4range, range_merge('[7,8)'::int4range, '(4,5)'::int4range), '[7,8)'::int4range * '(4,5)'::int4range;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|[7,8)|empty
+%%
+select '[7,8)'::int4range + '(4,5)'::int4range;
+>[7,8)
+%%
+select '[7,8)'::int4range - '(4,5)'::int4range;
+>[7,8)
+%%
+select '[7,8)'::int4range @> 2, 2 <@ '[7,8)'::int4range;
+>f|f
+%%
+select '(2.5,7.5)'::numrange = '[2,6.5]'::numrange, '(2.5,7.5)'::numrange <> '[2,6.5]'::numrange, '(2.5,7.5)'::numrange < '[2,6.5]'::numrange, '(2.5,7.5)'::numrange <= '[2,6.5]'::numrange, '(2.5,7.5)'::numrange > '[2,6.5]'::numrange, '(2.5,7.5)'::numrange >= '[2,6.5]'::numrange, '(2.5,7.5)'::numrange @> '[2,6.5]'::numrange, '(2.5,7.5)'::numrange <@ '[2,6.5]'::numrange, '(2.5,7.5)'::numrange && '[2,6.5]'::numrange, '(2.5,7.5)'::numrange << '[2,6.5]'::numrange, '(2.5,7.5)'::numrange >> '[2,6.5]'::numrange, '(2.5,7.5)'::numrange &< '[2,6.5]'::numrange, '(2.5,7.5)'::numrange &> '[2,6.5]'::numrange, '(2.5,7.5)'::numrange -|- '[2,6.5]'::numrange, range_merge('(2.5,7.5)'::numrange, '[2,6.5]'::numrange), '(2.5,7.5)'::numrange * '[2,6.5]'::numrange;
+>f|t|f|f|t|t|f|f|t|f|f|f|t|f|[2,7.5)|(2.5,6.5]
+%%
+select '(2.5,7.5)'::numrange - '[2,6.5]'::numrange;
+>(6.5,7.5)
+%%
+select lower('(2.5,7.5)'::numrange), upper('(2.5,7.5)'::numrange), isempty('(2.5,7.5)'::numrange), lower_inc('(2.5,7.5)'::numrange), upper_inc('(2.5,7.5)'::numrange), lower_inf('(2.5,7.5)'::numrange), upper_inf('(2.5,7.5)'::numrange), '(2.5,7.5)'::numrange;
+>2.5|7.5|f|f|f|f|f|(2.5,7.5)
+%%
+select range_minus_multi('(2.5,7.5)'::numrange, '[2,6.5]'::numrange);
+>(6.5,7.5)
+%%
+select '(2.5,7.5)'::numrange @> 3.5, 3.5 <@ '(2.5,7.5)'::numrange;
+>t|t
+%%
+select '(7.5,9]'::numrange = '[6,8]'::numrange, '(7.5,9]'::numrange <> '[6,8]'::numrange, '(7.5,9]'::numrange < '[6,8]'::numrange, '(7.5,9]'::numrange <= '[6,8]'::numrange, '(7.5,9]'::numrange > '[6,8]'::numrange, '(7.5,9]'::numrange >= '[6,8]'::numrange, '(7.5,9]'::numrange @> '[6,8]'::numrange, '(7.5,9]'::numrange <@ '[6,8]'::numrange, '(7.5,9]'::numrange && '[6,8]'::numrange, '(7.5,9]'::numrange << '[6,8]'::numrange, '(7.5,9]'::numrange >> '[6,8]'::numrange, '(7.5,9]'::numrange &< '[6,8]'::numrange, '(7.5,9]'::numrange &> '[6,8]'::numrange, '(7.5,9]'::numrange -|- '[6,8]'::numrange, range_merge('(7.5,9]'::numrange, '[6,8]'::numrange), '(7.5,9]'::numrange * '[6,8]'::numrange;
+>f|t|f|f|t|t|f|f|t|f|f|f|t|f|[6,9]|(7.5,8]
+%%
+select '(7.5,9]'::numrange + '[6,8]'::numrange;
+>[6,9]
+%%
+select '(7.5,9]'::numrange - '[6,8]'::numrange;
+>(8,9]
+%%
+select '(7.5,9]'::numrange @> 3.5, 3.5 <@ '(7.5,9]'::numrange;
+>f|f
+%%
+select '(2000-01-02,2000-01-09]'::daterange = '(2000-01-03,2000-01-07)'::daterange, '(2000-01-02,2000-01-09]'::daterange <> '(2000-01-03,2000-01-07)'::daterange, '(2000-01-02,2000-01-09]'::daterange < '(2000-01-03,2000-01-07)'::daterange, '(2000-01-02,2000-01-09]'::daterange <= '(2000-01-03,2000-01-07)'::daterange, '(2000-01-02,2000-01-09]'::daterange > '(2000-01-03,2000-01-07)'::daterange, '(2000-01-02,2000-01-09]'::daterange >= '(2000-01-03,2000-01-07)'::daterange, '(2000-01-02,2000-01-09]'::daterange @> '(2000-01-03,2000-01-07)'::daterange, '(2000-01-02,2000-01-09]'::daterange <@ '(2000-01-03,2000-01-07)'::daterange, '(2000-01-02,2000-01-09]'::daterange && '(2000-01-03,2000-01-07)'::daterange, '(2000-01-02,2000-01-09]'::daterange << '(2000-01-03,2000-01-07)'::daterange, '(2000-01-02,2000-01-09]'::daterange >> '(2000-01-03,2000-01-07)'::daterange, '(2000-01-02,2000-01-09]'::daterange &< '(2000-01-03,2000-01-07)'::daterange, '(2000-01-02,2000-01-09]'::daterange &> '(2000-01-03,2000-01-07)'::daterange, '(2000-01-02,2000-01-09]'::daterange -|- '(2000-01-03,2000-01-07)'::daterange, range_merge('(2000-01-02,2000-01-09]'::daterange, '(2000-01-03,2000-01-07)'::daterange), '(2000-01-02,2000-01-09]'::daterange * '(2000-01-03,2000-01-07)'::daterange;
+>f|t|t|t|f|f|t|f|t|f|f|f|f|f|[2000-01-03,2000-01-10)|[2000-01-04,2000-01-07)
+%%
+select '(2000-01-02,2000-01-09]'::daterange - '(2000-01-03,2000-01-07)'::daterange;
+!result of range difference would not be contiguous
+%%
+select '(2000-01-02,2000-01-09]'::daterange @> '2000-01-03'::date, '2000-01-03'::date <@ '(2000-01-02,2000-01-09]'::daterange;
+>t|t
+%%
+select '[6,9.5]'::numrange = '[1,6]'::numrange, '[6,9.5]'::numrange <> '[1,6]'::numrange, '[6,9.5]'::numrange < '[1,6]'::numrange, '[6,9.5]'::numrange <= '[1,6]'::numrange, '[6,9.5]'::numrange > '[1,6]'::numrange, '[6,9.5]'::numrange >= '[1,6]'::numrange, '[6,9.5]'::numrange @> '[1,6]'::numrange, '[6,9.5]'::numrange <@ '[1,6]'::numrange, '[6,9.5]'::numrange && '[1,6]'::numrange, '[6,9.5]'::numrange << '[1,6]'::numrange, '[6,9.5]'::numrange >> '[1,6]'::numrange, '[6,9.5]'::numrange &< '[1,6]'::numrange, '[6,9.5]'::numrange &> '[1,6]'::numrange, '[6,9.5]'::numrange -|- '[1,6]'::numrange, range_merge('[6,9.5]'::numrange, '[1,6]'::numrange), '[6,9.5]'::numrange * '[1,6]'::numrange;
+>f|t|f|f|t|t|f|f|t|f|f|f|t|f|[1,9.5]|[6,6]
+%%
+select '[6,9.5]'::numrange + '[1,6]'::numrange;
+>[1,9.5]
+%%
+select '[6,9.5]'::numrange - '[1,6]'::numrange;
+>(6,9.5]
+%%
+select lower('[6,9.5]'::numrange), upper('[6,9.5]'::numrange), isempty('[6,9.5]'::numrange), lower_inc('[6,9.5]'::numrange), upper_inc('[6,9.5]'::numrange), lower_inf('[6,9.5]'::numrange), upper_inf('[6,9.5]'::numrange), '[6,9.5]'::numrange;
+>6|9.5|f|t|t|f|f|[6,9.5]
+%%
+select range_minus_multi('[6,9.5]'::numrange, '[1,6]'::numrange);
+>(6,9.5]
+%%
+select '[6,9.5]'::numrange @> 3.5, 3.5 <@ '[6,9.5]'::numrange;
+>f|f
+%%
+select '(3,6]'::int4range = '[,9]'::int4range, '(3,6]'::int4range <> '[,9]'::int4range, '(3,6]'::int4range < '[,9]'::int4range, '(3,6]'::int4range <= '[,9]'::int4range, '(3,6]'::int4range > '[,9]'::int4range, '(3,6]'::int4range >= '[,9]'::int4range, '(3,6]'::int4range @> '[,9]'::int4range, '(3,6]'::int4range <@ '[,9]'::int4range, '(3,6]'::int4range && '[,9]'::int4range, '(3,6]'::int4range << '[,9]'::int4range, '(3,6]'::int4range >> '[,9]'::int4range, '(3,6]'::int4range &< '[,9]'::int4range, '(3,6]'::int4range &> '[,9]'::int4range, '(3,6]'::int4range -|- '[,9]'::int4range, range_merge('(3,6]'::int4range, '[,9]'::int4range), '(3,6]'::int4range * '[,9]'::int4range;
+>f|t|f|f|t|t|f|t|t|f|f|t|t|f|(,10)|[4,7)
+%%
+select '(3,6]'::int4range - '[,9]'::int4range;
+>empty
+%%
+select '(3,6]'::int4range @> 4, 4 <@ '(3,6]'::int4range;
+>t|t
+%%
+select '[4,7]'::int8range = '[4,8]'::int8range, '[4,7]'::int8range <> '[4,8]'::int8range, '[4,7]'::int8range < '[4,8]'::int8range, '[4,7]'::int8range <= '[4,8]'::int8range, '[4,7]'::int8range > '[4,8]'::int8range, '[4,7]'::int8range >= '[4,8]'::int8range, '[4,7]'::int8range @> '[4,8]'::int8range, '[4,7]'::int8range <@ '[4,8]'::int8range, '[4,7]'::int8range && '[4,8]'::int8range, '[4,7]'::int8range << '[4,8]'::int8range, '[4,7]'::int8range >> '[4,8]'::int8range, '[4,7]'::int8range &< '[4,8]'::int8range, '[4,7]'::int8range &> '[4,8]'::int8range, '[4,7]'::int8range -|- '[4,8]'::int8range, range_merge('[4,7]'::int8range, '[4,8]'::int8range), '[4,7]'::int8range * '[4,8]'::int8range;
+>f|t|t|t|f|f|f|t|t|f|f|t|t|f|[4,9)|[4,8)
+%%
+select '[4,7]'::int8range + '[4,8]'::int8range;
+>[4,9)
+%%
+select '[4,7]'::int8range - '[4,8]'::int8range;
+>empty
+%%
+select '[4,7]'::int8range @> 3::int8, 3::int8 <@ '[4,7]'::int8range;
+>f|f
+%%
+select '(5,5]'::int4range = '(2,9)'::int4range, '(5,5]'::int4range <> '(2,9)'::int4range, '(5,5]'::int4range < '(2,9)'::int4range, '(5,5]'::int4range <= '(2,9)'::int4range, '(5,5]'::int4range > '(2,9)'::int4range, '(5,5]'::int4range >= '(2,9)'::int4range, '(5,5]'::int4range @> '(2,9)'::int4range, '(5,5]'::int4range <@ '(2,9)'::int4range, '(5,5]'::int4range && '(2,9)'::int4range, '(5,5]'::int4range << '(2,9)'::int4range, '(5,5]'::int4range >> '(2,9)'::int4range, '(5,5]'::int4range &< '(2,9)'::int4range, '(5,5]'::int4range &> '(2,9)'::int4range, '(5,5]'::int4range -|- '(2,9)'::int4range, range_merge('(5,5]'::int4range, '(2,9)'::int4range), '(5,5]'::int4range * '(2,9)'::int4range;
+>f|t|t|t|f|f|f|t|f|f|f|f|f|f|[3,9)|empty
+%%
+select '(5,5]'::int4range - '(2,9)'::int4range;
+>empty
+%%
+select lower('(5,5]'::int4range), upper('(5,5]'::int4range), isempty('(5,5]'::int4range), lower_inc('(5,5]'::int4range), upper_inc('(5,5]'::int4range), lower_inf('(5,5]'::int4range), upper_inf('(5,5]'::int4range), '(5,5]'::int4range;
+>||t|f|f|f|f|empty
+%%
+select range_minus_multi('(5,5]'::int4range, '(2,9)'::int4range);
+%%
+select '(5,5]'::int4range @> 0, 0 <@ '(5,5]'::int4range;
+>f|f
+%%
+select '(1,]'::int8range = '[0,1]'::int8range, '(1,]'::int8range <> '[0,1]'::int8range, '(1,]'::int8range < '[0,1]'::int8range, '(1,]'::int8range <= '[0,1]'::int8range, '(1,]'::int8range > '[0,1]'::int8range, '(1,]'::int8range >= '[0,1]'::int8range, '(1,]'::int8range @> '[0,1]'::int8range, '(1,]'::int8range <@ '[0,1]'::int8range, '(1,]'::int8range && '[0,1]'::int8range, '(1,]'::int8range << '[0,1]'::int8range, '(1,]'::int8range >> '[0,1]'::int8range, '(1,]'::int8range &< '[0,1]'::int8range, '(1,]'::int8range &> '[0,1]'::int8range, '(1,]'::int8range -|- '[0,1]'::int8range, range_merge('(1,]'::int8range, '[0,1]'::int8range), '(1,]'::int8range * '[0,1]'::int8range;
+>f|t|f|f|t|t|f|f|f|f|t|f|t|t|[0,)|empty
+%%
+select '(1,]'::int8range + '[0,1]'::int8range;
+>[0,)
+%%
+select '(1,]'::int8range - '[0,1]'::int8range;
+>[2,)
+%%
+select '(1,]'::int8range @> 6::int8, 6::int8 <@ '(1,]'::int8range;
+>t|t
+%%
+select '(0.5,9)'::numrange = '(0.5,2.5]'::numrange, '(0.5,9)'::numrange <> '(0.5,2.5]'::numrange, '(0.5,9)'::numrange < '(0.5,2.5]'::numrange, '(0.5,9)'::numrange <= '(0.5,2.5]'::numrange, '(0.5,9)'::numrange > '(0.5,2.5]'::numrange, '(0.5,9)'::numrange >= '(0.5,2.5]'::numrange, '(0.5,9)'::numrange @> '(0.5,2.5]'::numrange, '(0.5,9)'::numrange <@ '(0.5,2.5]'::numrange, '(0.5,9)'::numrange && '(0.5,2.5]'::numrange, '(0.5,9)'::numrange << '(0.5,2.5]'::numrange, '(0.5,9)'::numrange >> '(0.5,2.5]'::numrange, '(0.5,9)'::numrange &< '(0.5,2.5]'::numrange, '(0.5,9)'::numrange &> '(0.5,2.5]'::numrange, '(0.5,9)'::numrange -|- '(0.5,2.5]'::numrange, range_merge('(0.5,9)'::numrange, '(0.5,2.5]'::numrange), '(0.5,9)'::numrange * '(0.5,2.5]'::numrange;
+>f|t|f|f|t|t|t|f|t|f|f|f|t|f|(0.5,9)|(0.5,2.5]
+%%
+select '(0.5,9)'::numrange - '(0.5,2.5]'::numrange;
+>(2.5,9)
+%%
+select '(0.5,9)'::numrange @> 0.5, 0.5 <@ '(0.5,9)'::numrange;
+>f|f
+%%
+select '[2000-01-02,2000-01-02]'::daterange = '[2000-01-03,2000-01-10)'::daterange, '[2000-01-02,2000-01-02]'::daterange <> '[2000-01-03,2000-01-10)'::daterange, '[2000-01-02,2000-01-02]'::daterange < '[2000-01-03,2000-01-10)'::daterange, '[2000-01-02,2000-01-02]'::daterange <= '[2000-01-03,2000-01-10)'::daterange, '[2000-01-02,2000-01-02]'::daterange > '[2000-01-03,2000-01-10)'::daterange, '[2000-01-02,2000-01-02]'::daterange >= '[2000-01-03,2000-01-10)'::daterange, '[2000-01-02,2000-01-02]'::daterange @> '[2000-01-03,2000-01-10)'::daterange, '[2000-01-02,2000-01-02]'::daterange <@ '[2000-01-03,2000-01-10)'::daterange, '[2000-01-02,2000-01-02]'::daterange && '[2000-01-03,2000-01-10)'::daterange, '[2000-01-02,2000-01-02]'::daterange << '[2000-01-03,2000-01-10)'::daterange, '[2000-01-02,2000-01-02]'::daterange >> '[2000-01-03,2000-01-10)'::daterange, '[2000-01-02,2000-01-02]'::daterange &< '[2000-01-03,2000-01-10)'::daterange, '[2000-01-02,2000-01-02]'::daterange &> '[2000-01-03,2000-01-10)'::daterange, '[2000-01-02,2000-01-02]'::daterange -|- '[2000-01-03,2000-01-10)'::daterange, range_merge('[2000-01-02,2000-01-02]'::daterange, '[2000-01-03,2000-01-10)'::daterange), '[2000-01-02,2000-01-02]'::daterange * '[2000-01-03,2000-01-10)'::daterange;
+>f|t|t|t|f|f|f|f|f|t|f|t|f|t|[2000-01-02,2000-01-10)|empty
+%%
+select '[2000-01-02,2000-01-02]'::daterange + '[2000-01-03,2000-01-10)'::daterange;
+>[2000-01-02,2000-01-10)
+%%
+select '[2000-01-02,2000-01-02]'::daterange - '[2000-01-03,2000-01-10)'::daterange;
+>[2000-01-02,2000-01-03)
+%%
+select lower('[2000-01-02,2000-01-02]'::daterange), upper('[2000-01-02,2000-01-02]'::daterange), isempty('[2000-01-02,2000-01-02]'::daterange), lower_inc('[2000-01-02,2000-01-02]'::daterange), upper_inc('[2000-01-02,2000-01-02]'::daterange), lower_inf('[2000-01-02,2000-01-02]'::daterange), upper_inf('[2000-01-02,2000-01-02]'::daterange), '[2000-01-02,2000-01-02]'::daterange;
+>2000-01-02|2000-01-03|f|t|f|f|f|[2000-01-02,2000-01-03)
+%%
+select range_minus_multi('[2000-01-02,2000-01-02]'::daterange, '[2000-01-03,2000-01-10)'::daterange);
+>[2000-01-02,2000-01-03)
+%%
+select '[2000-01-02,2000-01-02]'::daterange @> '2000-01-02'::date, '2000-01-02'::date <@ '[2000-01-02,2000-01-02]'::daterange;
+>t|t
+%%
+select '[,8.5)'::numrange = '[,9.5]'::numrange, '[,8.5)'::numrange <> '[,9.5]'::numrange, '[,8.5)'::numrange < '[,9.5]'::numrange, '[,8.5)'::numrange <= '[,9.5]'::numrange, '[,8.5)'::numrange > '[,9.5]'::numrange, '[,8.5)'::numrange >= '[,9.5]'::numrange, '[,8.5)'::numrange @> '[,9.5]'::numrange, '[,8.5)'::numrange <@ '[,9.5]'::numrange, '[,8.5)'::numrange && '[,9.5]'::numrange, '[,8.5)'::numrange << '[,9.5]'::numrange, '[,8.5)'::numrange >> '[,9.5]'::numrange, '[,8.5)'::numrange &< '[,9.5]'::numrange, '[,8.5)'::numrange &> '[,9.5]'::numrange, '[,8.5)'::numrange -|- '[,9.5]'::numrange, range_merge('[,8.5)'::numrange, '[,9.5]'::numrange), '[,8.5)'::numrange * '[,9.5]'::numrange;
+>f|t|t|t|f|f|f|t|t|f|f|t|t|f|(,9.5]|(,8.5)
+%%
+select '[,8.5)'::numrange - '[,9.5]'::numrange;
+>empty
+%%
+select '[,8.5)'::numrange @> 0.5, 0.5 <@ '[,8.5)'::numrange;
+>t|t
+%%
+select '[4,5)'::int8range = '(1,5)'::int8range, '[4,5)'::int8range <> '(1,5)'::int8range, '[4,5)'::int8range < '(1,5)'::int8range, '[4,5)'::int8range <= '(1,5)'::int8range, '[4,5)'::int8range > '(1,5)'::int8range, '[4,5)'::int8range >= '(1,5)'::int8range, '[4,5)'::int8range @> '(1,5)'::int8range, '[4,5)'::int8range <@ '(1,5)'::int8range, '[4,5)'::int8range && '(1,5)'::int8range, '[4,5)'::int8range << '(1,5)'::int8range, '[4,5)'::int8range >> '(1,5)'::int8range, '[4,5)'::int8range &< '(1,5)'::int8range, '[4,5)'::int8range &> '(1,5)'::int8range, '[4,5)'::int8range -|- '(1,5)'::int8range, range_merge('[4,5)'::int8range, '(1,5)'::int8range), '[4,5)'::int8range * '(1,5)'::int8range;
+>f|t|f|f|t|t|f|t|t|f|f|t|t|f|[2,5)|[4,5)
+%%
+select '[4,5)'::int8range + '(1,5)'::int8range;
+>[2,5)
+%%
+select '[4,5)'::int8range - '(1,5)'::int8range;
+>empty
+%%
+select '[4,5)'::int8range @> 7::int8, 7::int8 <@ '[4,5)'::int8range;
+>f|f
+%%
+select '(1,5)'::int8range = '[3,)'::int8range, '(1,5)'::int8range <> '[3,)'::int8range, '(1,5)'::int8range < '[3,)'::int8range, '(1,5)'::int8range <= '[3,)'::int8range, '(1,5)'::int8range > '[3,)'::int8range, '(1,5)'::int8range >= '[3,)'::int8range, '(1,5)'::int8range @> '[3,)'::int8range, '(1,5)'::int8range <@ '[3,)'::int8range, '(1,5)'::int8range && '[3,)'::int8range, '(1,5)'::int8range << '[3,)'::int8range, '(1,5)'::int8range >> '[3,)'::int8range, '(1,5)'::int8range &< '[3,)'::int8range, '(1,5)'::int8range &> '[3,)'::int8range, '(1,5)'::int8range -|- '[3,)'::int8range, range_merge('(1,5)'::int8range, '[3,)'::int8range), '(1,5)'::int8range * '[3,)'::int8range;
+>f|t|t|t|f|f|f|f|t|f|f|t|f|f|[2,)|[3,5)
+%%
+select '(1,5)'::int8range - '[3,)'::int8range;
+>[2,3)
+%%
+select lower('(1,5)'::int8range), upper('(1,5)'::int8range), isempty('(1,5)'::int8range), lower_inc('(1,5)'::int8range), upper_inc('(1,5)'::int8range), lower_inf('(1,5)'::int8range), upper_inf('(1,5)'::int8range), '(1,5)'::int8range;
+>2|5|f|t|f|f|f|[2,5)
+%%
+select range_minus_multi('(1,5)'::int8range, '[3,)'::int8range);
+>[2,3)
+%%
+select '(1,5)'::int8range @> 8::int8, 8::int8 <@ '(1,5)'::int8range;
+>f|f
+%%
+select '(6,7)'::int8range = '(0,4]'::int8range, '(6,7)'::int8range <> '(0,4]'::int8range, '(6,7)'::int8range < '(0,4]'::int8range, '(6,7)'::int8range <= '(0,4]'::int8range, '(6,7)'::int8range > '(0,4]'::int8range, '(6,7)'::int8range >= '(0,4]'::int8range, '(6,7)'::int8range @> '(0,4]'::int8range, '(6,7)'::int8range <@ '(0,4]'::int8range, '(6,7)'::int8range && '(0,4]'::int8range, '(6,7)'::int8range << '(0,4]'::int8range, '(6,7)'::int8range >> '(0,4]'::int8range, '(6,7)'::int8range &< '(0,4]'::int8range, '(6,7)'::int8range &> '(0,4]'::int8range, '(6,7)'::int8range -|- '(0,4]'::int8range, range_merge('(6,7)'::int8range, '(0,4]'::int8range), '(6,7)'::int8range * '(0,4]'::int8range;
+>f|t|t|t|f|f|f|t|f|f|f|f|f|f|[1,5)|empty
+%%
+select '(6,7)'::int8range + '(0,4]'::int8range;
+>[1,5)
+%%
+select '(6,7)'::int8range - '(0,4]'::int8range;
+>empty
+%%
+select '(6,7)'::int8range @> 9::int8, 9::int8 <@ '(6,7)'::int8range;
+>f|f
+%%
+select '[2,5)'::int4range = '(2,6]'::int4range, '[2,5)'::int4range <> '(2,6]'::int4range, '[2,5)'::int4range < '(2,6]'::int4range, '[2,5)'::int4range <= '(2,6]'::int4range, '[2,5)'::int4range > '(2,6]'::int4range, '[2,5)'::int4range >= '(2,6]'::int4range, '[2,5)'::int4range @> '(2,6]'::int4range, '[2,5)'::int4range <@ '(2,6]'::int4range, '[2,5)'::int4range && '(2,6]'::int4range, '[2,5)'::int4range << '(2,6]'::int4range, '[2,5)'::int4range >> '(2,6]'::int4range, '[2,5)'::int4range &< '(2,6]'::int4range, '[2,5)'::int4range &> '(2,6]'::int4range, '[2,5)'::int4range -|- '(2,6]'::int4range, range_merge('[2,5)'::int4range, '(2,6]'::int4range), '[2,5)'::int4range * '(2,6]'::int4range;
+>f|t|t|t|f|f|f|f|t|f|f|t|f|f|[2,7)|[3,5)
+%%
+select '[2,5)'::int4range - '(2,6]'::int4range;
+>[2,3)
+%%
+select '[2,5)'::int4range @> 9, 9 <@ '[2,5)'::int4range;
+>f|f
+%%
+select '(6,)'::int8range = '(3,8)'::int8range, '(6,)'::int8range <> '(3,8)'::int8range, '(6,)'::int8range < '(3,8)'::int8range, '(6,)'::int8range <= '(3,8)'::int8range, '(6,)'::int8range > '(3,8)'::int8range, '(6,)'::int8range >= '(3,8)'::int8range, '(6,)'::int8range @> '(3,8)'::int8range, '(6,)'::int8range <@ '(3,8)'::int8range, '(6,)'::int8range && '(3,8)'::int8range, '(6,)'::int8range << '(3,8)'::int8range, '(6,)'::int8range >> '(3,8)'::int8range, '(6,)'::int8range &< '(3,8)'::int8range, '(6,)'::int8range &> '(3,8)'::int8range, '(6,)'::int8range -|- '(3,8)'::int8range, range_merge('(6,)'::int8range, '(3,8)'::int8range), '(6,)'::int8range * '(3,8)'::int8range;
+>f|t|f|f|t|t|f|f|t|f|f|f|t|f|[4,)|[7,8)
+%%
+select '(6,)'::int8range + '(3,8)'::int8range;
+>[4,)
+%%
+select '(6,)'::int8range - '(3,8)'::int8range;
+>[8,)
+%%
+select lower('(6,)'::int8range), upper('(6,)'::int8range), isempty('(6,)'::int8range), lower_inc('(6,)'::int8range), upper_inc('(6,)'::int8range), lower_inf('(6,)'::int8range), upper_inf('(6,)'::int8range), '(6,)'::int8range;
+>7||f|t|f|f|t|[7,)
+%%
+select range_minus_multi('(6,)'::int8range, '(3,8)'::int8range);
+>[8,)
+%%
+select '(6,)'::int8range @> 6::int8, 6::int8 <@ '(6,)'::int8range;
+>f|f
+%%
+select '(1,7]'::int4range = '[4,7)'::int4range, '(1,7]'::int4range <> '[4,7)'::int4range, '(1,7]'::int4range < '[4,7)'::int4range, '(1,7]'::int4range <= '[4,7)'::int4range, '(1,7]'::int4range > '[4,7)'::int4range, '(1,7]'::int4range >= '[4,7)'::int4range, '(1,7]'::int4range @> '[4,7)'::int4range, '(1,7]'::int4range <@ '[4,7)'::int4range, '(1,7]'::int4range && '[4,7)'::int4range, '(1,7]'::int4range << '[4,7)'::int4range, '(1,7]'::int4range >> '[4,7)'::int4range, '(1,7]'::int4range &< '[4,7)'::int4range, '(1,7]'::int4range &> '[4,7)'::int4range, '(1,7]'::int4range -|- '[4,7)'::int4range, range_merge('(1,7]'::int4range, '[4,7)'::int4range), '(1,7]'::int4range * '[4,7)'::int4range;
+>f|t|t|t|f|f|t|f|t|f|f|f|f|f|[2,8)|[4,7)
+%%
+select '(1,7]'::int4range - '[4,7)'::int4range;
+!result of range difference would not be contiguous
+%%
+select '(1,7]'::int4range @> 7, 7 <@ '(1,7]'::int4range;
+>t|t
+%%
+select '(0,4)'::numrange = 'empty'::numrange, '(0,4)'::numrange <> 'empty'::numrange, '(0,4)'::numrange < 'empty'::numrange, '(0,4)'::numrange <= 'empty'::numrange, '(0,4)'::numrange > 'empty'::numrange, '(0,4)'::numrange >= 'empty'::numrange, '(0,4)'::numrange @> 'empty'::numrange, '(0,4)'::numrange <@ 'empty'::numrange, '(0,4)'::numrange && 'empty'::numrange, '(0,4)'::numrange << 'empty'::numrange, '(0,4)'::numrange >> 'empty'::numrange, '(0,4)'::numrange &< 'empty'::numrange, '(0,4)'::numrange &> 'empty'::numrange, '(0,4)'::numrange -|- 'empty'::numrange, range_merge('(0,4)'::numrange, 'empty'::numrange), '(0,4)'::numrange * 'empty'::numrange;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|(0,4)|empty
+%%
+select '(0,4)'::numrange + 'empty'::numrange;
+>(0,4)
+%%
+select '(0,4)'::numrange - 'empty'::numrange;
+>(0,4)
+%%
+select '(0,4)'::numrange @> 5.5, 5.5 <@ '(0,4)'::numrange;
+>f|f
+%%
+select '[0,8)'::int4range = '(2,5)'::int4range, '[0,8)'::int4range <> '(2,5)'::int4range, '[0,8)'::int4range < '(2,5)'::int4range, '[0,8)'::int4range <= '(2,5)'::int4range, '[0,8)'::int4range > '(2,5)'::int4range, '[0,8)'::int4range >= '(2,5)'::int4range, '[0,8)'::int4range @> '(2,5)'::int4range, '[0,8)'::int4range <@ '(2,5)'::int4range, '[0,8)'::int4range && '(2,5)'::int4range, '[0,8)'::int4range << '(2,5)'::int4range, '[0,8)'::int4range >> '(2,5)'::int4range, '[0,8)'::int4range &< '(2,5)'::int4range, '[0,8)'::int4range &> '(2,5)'::int4range, '[0,8)'::int4range -|- '(2,5)'::int4range, range_merge('[0,8)'::int4range, '(2,5)'::int4range), '[0,8)'::int4range * '(2,5)'::int4range;
+>f|t|t|t|f|f|t|f|t|f|f|f|f|f|[0,8)|[3,5)
+%%
+select '[0,8)'::int4range - '(2,5)'::int4range;
+!result of range difference would not be contiguous
+%%
+select lower('[0,8)'::int4range), upper('[0,8)'::int4range), isempty('[0,8)'::int4range), lower_inc('[0,8)'::int4range), upper_inc('[0,8)'::int4range), lower_inf('[0,8)'::int4range), upper_inf('[0,8)'::int4range), '[0,8)'::int4range;
+>0|8|f|t|f|f|f|[0,8)
+%%
+select range_minus_multi('[0,8)'::int4range, '(2,5)'::int4range);
+>[0,3)
+>[5,8)
+%%
+select '[0,8)'::int4range @> 7, 7 <@ '[0,8)'::int4range;
+>t|t
+%%
+select '[4,6)'::int4range = '(1,5)'::int4range, '[4,6)'::int4range <> '(1,5)'::int4range, '[4,6)'::int4range < '(1,5)'::int4range, '[4,6)'::int4range <= '(1,5)'::int4range, '[4,6)'::int4range > '(1,5)'::int4range, '[4,6)'::int4range >= '(1,5)'::int4range, '[4,6)'::int4range @> '(1,5)'::int4range, '[4,6)'::int4range <@ '(1,5)'::int4range, '[4,6)'::int4range && '(1,5)'::int4range, '[4,6)'::int4range << '(1,5)'::int4range, '[4,6)'::int4range >> '(1,5)'::int4range, '[4,6)'::int4range &< '(1,5)'::int4range, '[4,6)'::int4range &> '(1,5)'::int4range, '[4,6)'::int4range -|- '(1,5)'::int4range, range_merge('[4,6)'::int4range, '(1,5)'::int4range), '[4,6)'::int4range * '(1,5)'::int4range;
+>f|t|f|f|t|t|f|f|t|f|f|f|t|f|[2,6)|[4,5)
+%%
+select '[4,6)'::int4range + '(1,5)'::int4range;
+>[2,6)
+%%
+select '[4,6)'::int4range - '(1,5)'::int4range;
+>[5,6)
+%%
+select '[4,6)'::int4range @> 9, 9 <@ '[4,6)'::int4range;
+>f|f
+%%
+select '(0,9]'::int4range = '[0,6]'::int4range, '(0,9]'::int4range <> '[0,6]'::int4range, '(0,9]'::int4range < '[0,6]'::int4range, '(0,9]'::int4range <= '[0,6]'::int4range, '(0,9]'::int4range > '[0,6]'::int4range, '(0,9]'::int4range >= '[0,6]'::int4range, '(0,9]'::int4range @> '[0,6]'::int4range, '(0,9]'::int4range <@ '[0,6]'::int4range, '(0,9]'::int4range && '[0,6]'::int4range, '(0,9]'::int4range << '[0,6]'::int4range, '(0,9]'::int4range >> '[0,6]'::int4range, '(0,9]'::int4range &< '[0,6]'::int4range, '(0,9]'::int4range &> '[0,6]'::int4range, '(0,9]'::int4range -|- '[0,6]'::int4range, range_merge('(0,9]'::int4range, '[0,6]'::int4range), '(0,9]'::int4range * '[0,6]'::int4range;
+>f|t|f|f|t|t|f|f|t|f|f|f|t|f|[0,10)|[1,7)
+%%
+select '(0,9]'::int4range - '[0,6]'::int4range;
+>[7,10)
+%%
+select '(0,9]'::int4range @> 4, 4 <@ '(0,9]'::int4range;
+>t|t
+%%
+select '(2,2.5)'::numrange = '[3,4.5]'::numrange, '(2,2.5)'::numrange <> '[3,4.5]'::numrange, '(2,2.5)'::numrange < '[3,4.5]'::numrange, '(2,2.5)'::numrange <= '[3,4.5]'::numrange, '(2,2.5)'::numrange > '[3,4.5]'::numrange, '(2,2.5)'::numrange >= '[3,4.5]'::numrange, '(2,2.5)'::numrange @> '[3,4.5]'::numrange, '(2,2.5)'::numrange <@ '[3,4.5]'::numrange, '(2,2.5)'::numrange && '[3,4.5]'::numrange, '(2,2.5)'::numrange << '[3,4.5]'::numrange, '(2,2.5)'::numrange >> '[3,4.5]'::numrange, '(2,2.5)'::numrange &< '[3,4.5]'::numrange, '(2,2.5)'::numrange &> '[3,4.5]'::numrange, '(2,2.5)'::numrange -|- '[3,4.5]'::numrange, range_merge('(2,2.5)'::numrange, '[3,4.5]'::numrange), '(2,2.5)'::numrange * '[3,4.5]'::numrange;
+>f|t|t|t|f|f|f|f|f|t|f|t|f|f|(2,4.5]|empty
+%%
+select '(2,2.5)'::numrange + '[3,4.5]'::numrange;
+!result of range union would not be contiguous
+%%
+select '(2,2.5)'::numrange - '[3,4.5]'::numrange;
+>(2,2.5)
+%%
+select lower('(2,2.5)'::numrange), upper('(2,2.5)'::numrange), isempty('(2,2.5)'::numrange), lower_inc('(2,2.5)'::numrange), upper_inc('(2,2.5)'::numrange), lower_inf('(2,2.5)'::numrange), upper_inf('(2,2.5)'::numrange), '(2,2.5)'::numrange;
+>2|2.5|f|f|f|f|f|(2,2.5)
+%%
+select range_minus_multi('(2,2.5)'::numrange, '[3,4.5]'::numrange);
+>(2,2.5)
+%%
+select '(2,2.5)'::numrange @> 6.5, 6.5 <@ '(2,2.5)'::numrange;
+>f|f
+%%
+select '[,7]'::numrange = 'empty'::numrange, '[,7]'::numrange <> 'empty'::numrange, '[,7]'::numrange < 'empty'::numrange, '[,7]'::numrange <= 'empty'::numrange, '[,7]'::numrange > 'empty'::numrange, '[,7]'::numrange >= 'empty'::numrange, '[,7]'::numrange @> 'empty'::numrange, '[,7]'::numrange <@ 'empty'::numrange, '[,7]'::numrange && 'empty'::numrange, '[,7]'::numrange << 'empty'::numrange, '[,7]'::numrange >> 'empty'::numrange, '[,7]'::numrange &< 'empty'::numrange, '[,7]'::numrange &> 'empty'::numrange, '[,7]'::numrange -|- 'empty'::numrange, range_merge('[,7]'::numrange, 'empty'::numrange), '[,7]'::numrange * 'empty'::numrange;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|(,7]|empty
+%%
+select '[,7]'::numrange - 'empty'::numrange;
+>(,7]
+%%
+select '[,7]'::numrange @> 5.5, 5.5 <@ '[,7]'::numrange;
+>t|t
+%%
+select '[3.5,7)'::numrange = '(1,8)'::numrange, '[3.5,7)'::numrange <> '(1,8)'::numrange, '[3.5,7)'::numrange < '(1,8)'::numrange, '[3.5,7)'::numrange <= '(1,8)'::numrange, '[3.5,7)'::numrange > '(1,8)'::numrange, '[3.5,7)'::numrange >= '(1,8)'::numrange, '[3.5,7)'::numrange @> '(1,8)'::numrange, '[3.5,7)'::numrange <@ '(1,8)'::numrange, '[3.5,7)'::numrange && '(1,8)'::numrange, '[3.5,7)'::numrange << '(1,8)'::numrange, '[3.5,7)'::numrange >> '(1,8)'::numrange, '[3.5,7)'::numrange &< '(1,8)'::numrange, '[3.5,7)'::numrange &> '(1,8)'::numrange, '[3.5,7)'::numrange -|- '(1,8)'::numrange, range_merge('[3.5,7)'::numrange, '(1,8)'::numrange), '[3.5,7)'::numrange * '(1,8)'::numrange;
+>f|t|f|f|t|t|f|t|t|f|f|t|t|f|(1,8)|[3.5,7)
+%%
+select '[3.5,7)'::numrange + '(1,8)'::numrange;
+>(1,8)
+%%
+select '[3.5,7)'::numrange - '(1,8)'::numrange;
+>empty
+%%
+select '[3.5,7)'::numrange @> 0.5, 0.5 <@ '[3.5,7)'::numrange;
+>f|f
+%%
+select '[4,5)'::int8range = 'empty'::int8range, '[4,5)'::int8range <> 'empty'::int8range, '[4,5)'::int8range < 'empty'::int8range, '[4,5)'::int8range <= 'empty'::int8range, '[4,5)'::int8range > 'empty'::int8range, '[4,5)'::int8range >= 'empty'::int8range, '[4,5)'::int8range @> 'empty'::int8range, '[4,5)'::int8range <@ 'empty'::int8range, '[4,5)'::int8range && 'empty'::int8range, '[4,5)'::int8range << 'empty'::int8range, '[4,5)'::int8range >> 'empty'::int8range, '[4,5)'::int8range &< 'empty'::int8range, '[4,5)'::int8range &> 'empty'::int8range, '[4,5)'::int8range -|- 'empty'::int8range, range_merge('[4,5)'::int8range, 'empty'::int8range), '[4,5)'::int8range * 'empty'::int8range;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|[4,5)|empty
+%%
+select '[4,5)'::int8range - 'empty'::int8range;
+>[4,5)
+%%
+select lower('[4,5)'::int8range), upper('[4,5)'::int8range), isempty('[4,5)'::int8range), lower_inc('[4,5)'::int8range), upper_inc('[4,5)'::int8range), lower_inf('[4,5)'::int8range), upper_inf('[4,5)'::int8range), '[4,5)'::int8range;
+>4|5|f|t|f|f|f|[4,5)
+%%
+select range_minus_multi('[4,5)'::int8range, 'empty'::int8range);
+>[4,5)
+%%
+select '[4,5)'::int8range @> 3::int8, 3::int8 <@ '[4,5)'::int8range;
+>f|f
+%%
+select '[2000-01-04,2000-01-10)'::daterange = '(2000-01-09,2000-01-09]'::daterange, '[2000-01-04,2000-01-10)'::daterange <> '(2000-01-09,2000-01-09]'::daterange, '[2000-01-04,2000-01-10)'::daterange < '(2000-01-09,2000-01-09]'::daterange, '[2000-01-04,2000-01-10)'::daterange <= '(2000-01-09,2000-01-09]'::daterange, '[2000-01-04,2000-01-10)'::daterange > '(2000-01-09,2000-01-09]'::daterange, '[2000-01-04,2000-01-10)'::daterange >= '(2000-01-09,2000-01-09]'::daterange, '[2000-01-04,2000-01-10)'::daterange @> '(2000-01-09,2000-01-09]'::daterange, '[2000-01-04,2000-01-10)'::daterange <@ '(2000-01-09,2000-01-09]'::daterange, '[2000-01-04,2000-01-10)'::daterange && '(2000-01-09,2000-01-09]'::daterange, '[2000-01-04,2000-01-10)'::daterange << '(2000-01-09,2000-01-09]'::daterange, '[2000-01-04,2000-01-10)'::daterange >> '(2000-01-09,2000-01-09]'::daterange, '[2000-01-04,2000-01-10)'::daterange &< '(2000-01-09,2000-01-09]'::daterange, '[2000-01-04,2000-01-10)'::daterange &> '(2000-01-09,2000-01-09]'::daterange, '[2000-01-04,2000-01-10)'::daterange -|- '(2000-01-09,2000-01-09]'::daterange, range_merge('[2000-01-04,2000-01-10)'::daterange, '(2000-01-09,2000-01-09]'::daterange), '[2000-01-04,2000-01-10)'::daterange * '(2000-01-09,2000-01-09]'::daterange;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|[2000-01-04,2000-01-10)|empty
+%%
+select '[2000-01-04,2000-01-10)'::daterange + '(2000-01-09,2000-01-09]'::daterange;
+>[2000-01-04,2000-01-10)
+%%
+select '[2000-01-04,2000-01-10)'::daterange - '(2000-01-09,2000-01-09]'::daterange;
+>[2000-01-04,2000-01-10)
+%%
+select '[2000-01-04,2000-01-10)'::daterange @> '2000-01-06'::date, '2000-01-06'::date <@ '[2000-01-04,2000-01-10)'::daterange;
+>t|t
+%%
+select '(5.5,9.5]'::numrange = '[4,)'::numrange, '(5.5,9.5]'::numrange <> '[4,)'::numrange, '(5.5,9.5]'::numrange < '[4,)'::numrange, '(5.5,9.5]'::numrange <= '[4,)'::numrange, '(5.5,9.5]'::numrange > '[4,)'::numrange, '(5.5,9.5]'::numrange >= '[4,)'::numrange, '(5.5,9.5]'::numrange @> '[4,)'::numrange, '(5.5,9.5]'::numrange <@ '[4,)'::numrange, '(5.5,9.5]'::numrange && '[4,)'::numrange, '(5.5,9.5]'::numrange << '[4,)'::numrange, '(5.5,9.5]'::numrange >> '[4,)'::numrange, '(5.5,9.5]'::numrange &< '[4,)'::numrange, '(5.5,9.5]'::numrange &> '[4,)'::numrange, '(5.5,9.5]'::numrange -|- '[4,)'::numrange, range_merge('(5.5,9.5]'::numrange, '[4,)'::numrange), '(5.5,9.5]'::numrange * '[4,)'::numrange;
+>f|t|f|f|t|t|f|t|t|f|f|t|t|f|[4,)|(5.5,9.5]
+%%
+select '(5.5,9.5]'::numrange - '[4,)'::numrange;
+>empty
+%%
+select '(5.5,9.5]'::numrange @> 8.5, 8.5 <@ '(5.5,9.5]'::numrange;
+>t|t
+%%
+select '[3,7]'::int4range = '[2,4]'::int4range, '[3,7]'::int4range <> '[2,4]'::int4range, '[3,7]'::int4range < '[2,4]'::int4range, '[3,7]'::int4range <= '[2,4]'::int4range, '[3,7]'::int4range > '[2,4]'::int4range, '[3,7]'::int4range >= '[2,4]'::int4range, '[3,7]'::int4range @> '[2,4]'::int4range, '[3,7]'::int4range <@ '[2,4]'::int4range, '[3,7]'::int4range && '[2,4]'::int4range, '[3,7]'::int4range << '[2,4]'::int4range, '[3,7]'::int4range >> '[2,4]'::int4range, '[3,7]'::int4range &< '[2,4]'::int4range, '[3,7]'::int4range &> '[2,4]'::int4range, '[3,7]'::int4range -|- '[2,4]'::int4range, range_merge('[3,7]'::int4range, '[2,4]'::int4range), '[3,7]'::int4range * '[2,4]'::int4range;
+>f|t|f|f|t|t|f|f|t|f|f|f|t|f|[2,8)|[3,5)
+%%
+select '[3,7]'::int4range + '[2,4]'::int4range;
+>[2,8)
+%%
+select '[3,7]'::int4range - '[2,4]'::int4range;
+>[5,8)
+%%
+select lower('[3,7]'::int4range), upper('[3,7]'::int4range), isempty('[3,7]'::int4range), lower_inc('[3,7]'::int4range), upper_inc('[3,7]'::int4range), lower_inf('[3,7]'::int4range), upper_inf('[3,7]'::int4range), '[3,7]'::int4range;
+>3|8|f|t|f|f|f|[3,8)
+%%
+select range_minus_multi('[3,7]'::int4range, '[2,4]'::int4range);
+>[5,8)
+%%
+select '[3,7]'::int4range @> 3, 3 <@ '[3,7]'::int4range;
+>t|t
+%%
+select '(7,9)'::numrange = 'empty'::numrange, '(7,9)'::numrange <> 'empty'::numrange, '(7,9)'::numrange < 'empty'::numrange, '(7,9)'::numrange <= 'empty'::numrange, '(7,9)'::numrange > 'empty'::numrange, '(7,9)'::numrange >= 'empty'::numrange, '(7,9)'::numrange @> 'empty'::numrange, '(7,9)'::numrange <@ 'empty'::numrange, '(7,9)'::numrange && 'empty'::numrange, '(7,9)'::numrange << 'empty'::numrange, '(7,9)'::numrange >> 'empty'::numrange, '(7,9)'::numrange &< 'empty'::numrange, '(7,9)'::numrange &> 'empty'::numrange, '(7,9)'::numrange -|- 'empty'::numrange, range_merge('(7,9)'::numrange, 'empty'::numrange), '(7,9)'::numrange * 'empty'::numrange;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|(7,9)|empty
+%%
+select '(7,9)'::numrange - 'empty'::numrange;
+>(7,9)
+%%
+select '(7,9)'::numrange @> 1.5, 1.5 <@ '(7,9)'::numrange;
+>f|f
+%%
+select '(2,7.5)'::numrange = '(,7)'::numrange, '(2,7.5)'::numrange <> '(,7)'::numrange, '(2,7.5)'::numrange < '(,7)'::numrange, '(2,7.5)'::numrange <= '(,7)'::numrange, '(2,7.5)'::numrange > '(,7)'::numrange, '(2,7.5)'::numrange >= '(,7)'::numrange, '(2,7.5)'::numrange @> '(,7)'::numrange, '(2,7.5)'::numrange <@ '(,7)'::numrange, '(2,7.5)'::numrange && '(,7)'::numrange, '(2,7.5)'::numrange << '(,7)'::numrange, '(2,7.5)'::numrange >> '(,7)'::numrange, '(2,7.5)'::numrange &< '(,7)'::numrange, '(2,7.5)'::numrange &> '(,7)'::numrange, '(2,7.5)'::numrange -|- '(,7)'::numrange, range_merge('(2,7.5)'::numrange, '(,7)'::numrange), '(2,7.5)'::numrange * '(,7)'::numrange;
+>f|t|f|f|t|t|f|f|t|f|f|f|t|f|(,7.5)|(2,7)
+%%
+select '(2,7.5)'::numrange + '(,7)'::numrange;
+>(,7.5)
+%%
+select '(2,7.5)'::numrange - '(,7)'::numrange;
+>[7,7.5)
+%%
+select '(2,7.5)'::numrange @> 5.5, 5.5 <@ '(2,7.5)'::numrange;
+>t|t
+%%
+select '(5,5]'::int4range = '[,8)'::int4range, '(5,5]'::int4range <> '[,8)'::int4range, '(5,5]'::int4range < '[,8)'::int4range, '(5,5]'::int4range <= '[,8)'::int4range, '(5,5]'::int4range > '[,8)'::int4range, '(5,5]'::int4range >= '[,8)'::int4range, '(5,5]'::int4range @> '[,8)'::int4range, '(5,5]'::int4range <@ '[,8)'::int4range, '(5,5]'::int4range && '[,8)'::int4range, '(5,5]'::int4range << '[,8)'::int4range, '(5,5]'::int4range >> '[,8)'::int4range, '(5,5]'::int4range &< '[,8)'::int4range, '(5,5]'::int4range &> '[,8)'::int4range, '(5,5]'::int4range -|- '[,8)'::int4range, range_merge('(5,5]'::int4range, '[,8)'::int4range), '(5,5]'::int4range * '[,8)'::int4range;
+>f|t|t|t|f|f|f|t|f|f|f|f|f|f|(,8)|empty
+%%
+select '(5,5]'::int4range - '[,8)'::int4range;
+>empty
+%%
+select lower('(5,5]'::int4range), upper('(5,5]'::int4range), isempty('(5,5]'::int4range), lower_inc('(5,5]'::int4range), upper_inc('(5,5]'::int4range), lower_inf('(5,5]'::int4range), upper_inf('(5,5]'::int4range), '(5,5]'::int4range;
+>||t|f|f|f|f|empty
+%%
+select range_minus_multi('(5,5]'::int4range, '[,8)'::int4range);
+%%
+select '(5,5]'::int4range @> 4, 4 <@ '(5,5]'::int4range;
+>f|f
+%%
+select '(,8]'::int8range = '[0,5]'::int8range, '(,8]'::int8range <> '[0,5]'::int8range, '(,8]'::int8range < '[0,5]'::int8range, '(,8]'::int8range <= '[0,5]'::int8range, '(,8]'::int8range > '[0,5]'::int8range, '(,8]'::int8range >= '[0,5]'::int8range, '(,8]'::int8range @> '[0,5]'::int8range, '(,8]'::int8range <@ '[0,5]'::int8range, '(,8]'::int8range && '[0,5]'::int8range, '(,8]'::int8range << '[0,5]'::int8range, '(,8]'::int8range >> '[0,5]'::int8range, '(,8]'::int8range &< '[0,5]'::int8range, '(,8]'::int8range &> '[0,5]'::int8range, '(,8]'::int8range -|- '[0,5]'::int8range, range_merge('(,8]'::int8range, '[0,5]'::int8range), '(,8]'::int8range * '[0,5]'::int8range;
+>f|t|t|t|f|f|t|f|t|f|f|f|f|f|(,9)|[0,6)
+%%
+select '(,8]'::int8range + '[0,5]'::int8range;
+>(,9)
+%%
+select '(,8]'::int8range - '[0,5]'::int8range;
+!result of range difference would not be contiguous
+%%
+select '(,8]'::int8range @> 9::int8, 9::int8 <@ '(,8]'::int8range;
+>f|f
+%%
+select '(2000-01-04,2000-01-08]'::daterange = '(2000-01-08,2000-01-09)'::daterange, '(2000-01-04,2000-01-08]'::daterange <> '(2000-01-08,2000-01-09)'::daterange, '(2000-01-04,2000-01-08]'::daterange < '(2000-01-08,2000-01-09)'::daterange, '(2000-01-04,2000-01-08]'::daterange <= '(2000-01-08,2000-01-09)'::daterange, '(2000-01-04,2000-01-08]'::daterange > '(2000-01-08,2000-01-09)'::daterange, '(2000-01-04,2000-01-08]'::daterange >= '(2000-01-08,2000-01-09)'::daterange, '(2000-01-04,2000-01-08]'::daterange @> '(2000-01-08,2000-01-09)'::daterange, '(2000-01-04,2000-01-08]'::daterange <@ '(2000-01-08,2000-01-09)'::daterange, '(2000-01-04,2000-01-08]'::daterange && '(2000-01-08,2000-01-09)'::daterange, '(2000-01-04,2000-01-08]'::daterange << '(2000-01-08,2000-01-09)'::daterange, '(2000-01-04,2000-01-08]'::daterange >> '(2000-01-08,2000-01-09)'::daterange, '(2000-01-04,2000-01-08]'::daterange &< '(2000-01-08,2000-01-09)'::daterange, '(2000-01-04,2000-01-08]'::daterange &> '(2000-01-08,2000-01-09)'::daterange, '(2000-01-04,2000-01-08]'::daterange -|- '(2000-01-08,2000-01-09)'::daterange, range_merge('(2000-01-04,2000-01-08]'::daterange, '(2000-01-08,2000-01-09)'::daterange), '(2000-01-04,2000-01-08]'::daterange * '(2000-01-08,2000-01-09)'::daterange;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|[2000-01-05,2000-01-09)|empty
+%%
+select '(2000-01-04,2000-01-08]'::daterange - '(2000-01-08,2000-01-09)'::daterange;
+>[2000-01-05,2000-01-09)
+%%
+select '(2000-01-04,2000-01-08]'::daterange @> '2000-01-07'::date, '2000-01-07'::date <@ '(2000-01-04,2000-01-08]'::daterange;
+>t|t
+%%
+select '(5,7)'::int4range = '[4,8]'::int4range, '(5,7)'::int4range <> '[4,8]'::int4range, '(5,7)'::int4range < '[4,8]'::int4range, '(5,7)'::int4range <= '[4,8]'::int4range, '(5,7)'::int4range > '[4,8]'::int4range, '(5,7)'::int4range >= '[4,8]'::int4range, '(5,7)'::int4range @> '[4,8]'::int4range, '(5,7)'::int4range <@ '[4,8]'::int4range, '(5,7)'::int4range && '[4,8]'::int4range, '(5,7)'::int4range << '[4,8]'::int4range, '(5,7)'::int4range >> '[4,8]'::int4range, '(5,7)'::int4range &< '[4,8]'::int4range, '(5,7)'::int4range &> '[4,8]'::int4range, '(5,7)'::int4range -|- '[4,8]'::int4range, range_merge('(5,7)'::int4range, '[4,8]'::int4range), '(5,7)'::int4range * '[4,8]'::int4range;
+>f|t|f|f|t|t|f|t|t|f|f|t|t|f|[4,9)|[6,7)
+%%
+select '(5,7)'::int4range + '[4,8]'::int4range;
+>[4,9)
+%%
+select '(5,7)'::int4range - '[4,8]'::int4range;
+>empty
+%%
+select lower('(5,7)'::int4range), upper('(5,7)'::int4range), isempty('(5,7)'::int4range), lower_inc('(5,7)'::int4range), upper_inc('(5,7)'::int4range), lower_inf('(5,7)'::int4range), upper_inf('(5,7)'::int4range), '(5,7)'::int4range;
+>6|7|f|t|f|f|f|[6,7)
+%%
+select range_minus_multi('(5,7)'::int4range, '[4,8]'::int4range);
+%%
+select '(5,7)'::int4range @> 6, 6 <@ '(5,7)'::int4range;
+>t|t
+%%
+select '[3,6]'::int8range = '(2,8)'::int8range, '[3,6]'::int8range <> '(2,8)'::int8range, '[3,6]'::int8range < '(2,8)'::int8range, '[3,6]'::int8range <= '(2,8)'::int8range, '[3,6]'::int8range > '(2,8)'::int8range, '[3,6]'::int8range >= '(2,8)'::int8range, '[3,6]'::int8range @> '(2,8)'::int8range, '[3,6]'::int8range <@ '(2,8)'::int8range, '[3,6]'::int8range && '(2,8)'::int8range, '[3,6]'::int8range << '(2,8)'::int8range, '[3,6]'::int8range >> '(2,8)'::int8range, '[3,6]'::int8range &< '(2,8)'::int8range, '[3,6]'::int8range &> '(2,8)'::int8range, '[3,6]'::int8range -|- '(2,8)'::int8range, range_merge('[3,6]'::int8range, '(2,8)'::int8range), '[3,6]'::int8range * '(2,8)'::int8range;
+>f|t|t|t|f|f|f|t|t|f|f|t|t|f|[3,8)|[3,7)
+%%
+select '[3,6]'::int8range - '(2,8)'::int8range;
+>empty
+%%
+select '[3,6]'::int8range @> 2::int8, 2::int8 <@ '[3,6]'::int8range;
+>f|f
+%%
+select '[1,]'::int4range = 'empty'::int4range, '[1,]'::int4range <> 'empty'::int4range, '[1,]'::int4range < 'empty'::int4range, '[1,]'::int4range <= 'empty'::int4range, '[1,]'::int4range > 'empty'::int4range, '[1,]'::int4range >= 'empty'::int4range, '[1,]'::int4range @> 'empty'::int4range, '[1,]'::int4range <@ 'empty'::int4range, '[1,]'::int4range && 'empty'::int4range, '[1,]'::int4range << 'empty'::int4range, '[1,]'::int4range >> 'empty'::int4range, '[1,]'::int4range &< 'empty'::int4range, '[1,]'::int4range &> 'empty'::int4range, '[1,]'::int4range -|- 'empty'::int4range, range_merge('[1,]'::int4range, 'empty'::int4range), '[1,]'::int4range * 'empty'::int4range;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|[1,)|empty
+%%
+select '[1,]'::int4range + 'empty'::int4range;
+>[1,)
+%%
+select '[1,]'::int4range - 'empty'::int4range;
+>[1,)
+%%
+select '[1,]'::int4range @> 7, 7 <@ '[1,]'::int4range;
+>t|t
+%%
+select '(2000-01-06,2000-01-10)'::daterange = '[2000-01-05,2000-01-07)'::daterange, '(2000-01-06,2000-01-10)'::daterange <> '[2000-01-05,2000-01-07)'::daterange, '(2000-01-06,2000-01-10)'::daterange < '[2000-01-05,2000-01-07)'::daterange, '(2000-01-06,2000-01-10)'::daterange <= '[2000-01-05,2000-01-07)'::daterange, '(2000-01-06,2000-01-10)'::daterange > '[2000-01-05,2000-01-07)'::daterange, '(2000-01-06,2000-01-10)'::daterange >= '[2000-01-05,2000-01-07)'::daterange, '(2000-01-06,2000-01-10)'::daterange @> '[2000-01-05,2000-01-07)'::daterange, '(2000-01-06,2000-01-10)'::daterange <@ '[2000-01-05,2000-01-07)'::daterange, '(2000-01-06,2000-01-10)'::daterange && '[2000-01-05,2000-01-07)'::daterange, '(2000-01-06,2000-01-10)'::daterange << '[2000-01-05,2000-01-07)'::daterange, '(2000-01-06,2000-01-10)'::daterange >> '[2000-01-05,2000-01-07)'::daterange, '(2000-01-06,2000-01-10)'::daterange &< '[2000-01-05,2000-01-07)'::daterange, '(2000-01-06,2000-01-10)'::daterange &> '[2000-01-05,2000-01-07)'::daterange, '(2000-01-06,2000-01-10)'::daterange -|- '[2000-01-05,2000-01-07)'::daterange, range_merge('(2000-01-06,2000-01-10)'::daterange, '[2000-01-05,2000-01-07)'::daterange), '(2000-01-06,2000-01-10)'::daterange * '[2000-01-05,2000-01-07)'::daterange;
+>f|t|f|f|t|t|f|f|f|f|t|f|t|t|[2000-01-05,2000-01-10)|empty
+%%
+select '(2000-01-06,2000-01-10)'::daterange - '[2000-01-05,2000-01-07)'::daterange;
+>[2000-01-07,2000-01-10)
+%%
+select lower('(2000-01-06,2000-01-10)'::daterange), upper('(2000-01-06,2000-01-10)'::daterange), isempty('(2000-01-06,2000-01-10)'::daterange), lower_inc('(2000-01-06,2000-01-10)'::daterange), upper_inc('(2000-01-06,2000-01-10)'::daterange), lower_inf('(2000-01-06,2000-01-10)'::daterange), upper_inf('(2000-01-06,2000-01-10)'::daterange), '(2000-01-06,2000-01-10)'::daterange;
+>2000-01-07|2000-01-10|f|t|f|f|f|[2000-01-07,2000-01-10)
+%%
+select range_minus_multi('(2000-01-06,2000-01-10)'::daterange, '[2000-01-05,2000-01-07)'::daterange);
+>[2000-01-07,2000-01-10)
+%%
+select '(2000-01-06,2000-01-10)'::daterange @> '2000-01-01'::date, '2000-01-01'::date <@ '(2000-01-06,2000-01-10)'::daterange;
+>f|f
+%%
+select '(2000-01-09,2000-01-10]'::daterange = '(2000-01-01,2000-01-02)'::daterange, '(2000-01-09,2000-01-10]'::daterange <> '(2000-01-01,2000-01-02)'::daterange, '(2000-01-09,2000-01-10]'::daterange < '(2000-01-01,2000-01-02)'::daterange, '(2000-01-09,2000-01-10]'::daterange <= '(2000-01-01,2000-01-02)'::daterange, '(2000-01-09,2000-01-10]'::daterange > '(2000-01-01,2000-01-02)'::daterange, '(2000-01-09,2000-01-10]'::daterange >= '(2000-01-01,2000-01-02)'::daterange, '(2000-01-09,2000-01-10]'::daterange @> '(2000-01-01,2000-01-02)'::daterange, '(2000-01-09,2000-01-10]'::daterange <@ '(2000-01-01,2000-01-02)'::daterange, '(2000-01-09,2000-01-10]'::daterange && '(2000-01-01,2000-01-02)'::daterange, '(2000-01-09,2000-01-10]'::daterange << '(2000-01-01,2000-01-02)'::daterange, '(2000-01-09,2000-01-10]'::daterange >> '(2000-01-01,2000-01-02)'::daterange, '(2000-01-09,2000-01-10]'::daterange &< '(2000-01-01,2000-01-02)'::daterange, '(2000-01-09,2000-01-10]'::daterange &> '(2000-01-01,2000-01-02)'::daterange, '(2000-01-09,2000-01-10]'::daterange -|- '(2000-01-01,2000-01-02)'::daterange, range_merge('(2000-01-09,2000-01-10]'::daterange, '(2000-01-01,2000-01-02)'::daterange), '(2000-01-09,2000-01-10]'::daterange * '(2000-01-01,2000-01-02)'::daterange;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|[2000-01-10,2000-01-11)|empty
+%%
+select '(2000-01-09,2000-01-10]'::daterange + '(2000-01-01,2000-01-02)'::daterange;
+>[2000-01-10,2000-01-11)
+%%
+select '(2000-01-09,2000-01-10]'::daterange - '(2000-01-01,2000-01-02)'::daterange;
+>[2000-01-10,2000-01-11)
+%%
+select '(2000-01-09,2000-01-10]'::daterange @> '2000-01-02'::date, '2000-01-02'::date <@ '(2000-01-09,2000-01-10]'::daterange;
+>f|f
+%%
+select '(0,3]'::numrange = '[,9)'::numrange, '(0,3]'::numrange <> '[,9)'::numrange, '(0,3]'::numrange < '[,9)'::numrange, '(0,3]'::numrange <= '[,9)'::numrange, '(0,3]'::numrange > '[,9)'::numrange, '(0,3]'::numrange >= '[,9)'::numrange, '(0,3]'::numrange @> '[,9)'::numrange, '(0,3]'::numrange <@ '[,9)'::numrange, '(0,3]'::numrange && '[,9)'::numrange, '(0,3]'::numrange << '[,9)'::numrange, '(0,3]'::numrange >> '[,9)'::numrange, '(0,3]'::numrange &< '[,9)'::numrange, '(0,3]'::numrange &> '[,9)'::numrange, '(0,3]'::numrange -|- '[,9)'::numrange, range_merge('(0,3]'::numrange, '[,9)'::numrange), '(0,3]'::numrange * '[,9)'::numrange;
+>f|t|f|f|t|t|f|t|t|f|f|t|t|f|(,9)|(0,3]
+%%
+select '(0,3]'::numrange - '[,9)'::numrange;
+>empty
+%%
+select '(0,3]'::numrange @> 2.5, 2.5 <@ '(0,3]'::numrange;
+>t|t
+%%
+select '[3,3]'::int4range = '[4,4)'::int4range, '[3,3]'::int4range <> '[4,4)'::int4range, '[3,3]'::int4range < '[4,4)'::int4range, '[3,3]'::int4range <= '[4,4)'::int4range, '[3,3]'::int4range > '[4,4)'::int4range, '[3,3]'::int4range >= '[4,4)'::int4range, '[3,3]'::int4range @> '[4,4)'::int4range, '[3,3]'::int4range <@ '[4,4)'::int4range, '[3,3]'::int4range && '[4,4)'::int4range, '[3,3]'::int4range << '[4,4)'::int4range, '[3,3]'::int4range >> '[4,4)'::int4range, '[3,3]'::int4range &< '[4,4)'::int4range, '[3,3]'::int4range &> '[4,4)'::int4range, '[3,3]'::int4range -|- '[4,4)'::int4range, range_merge('[3,3]'::int4range, '[4,4)'::int4range), '[3,3]'::int4range * '[4,4)'::int4range;
+>f|t|f|f|t|t|t|f|f|f|f|f|f|f|[3,4)|empty
+%%
+select '[3,3]'::int4range + '[4,4)'::int4range;
+>[3,4)
+%%
+select '[3,3]'::int4range - '[4,4)'::int4range;
+>[3,4)
+%%
+select lower('[3,3]'::int4range), upper('[3,3]'::int4range), isempty('[3,3]'::int4range), lower_inc('[3,3]'::int4range), upper_inc('[3,3]'::int4range), lower_inf('[3,3]'::int4range), upper_inf('[3,3]'::int4range), '[3,3]'::int4range;
+>3|4|f|t|f|f|f|[3,4)
+%%
+select range_minus_multi('[3,3]'::int4range, '[4,4)'::int4range);
+>[3,4)
+%%
+select '[3,3]'::int4range @> 5, 5 <@ '[3,3]'::int4range;
+>f|f
+%%
+select 'empty'::daterange = '[2000-01-07,2000-01-08)'::daterange, 'empty'::daterange <> '[2000-01-07,2000-01-08)'::daterange, 'empty'::daterange < '[2000-01-07,2000-01-08)'::daterange, 'empty'::daterange <= '[2000-01-07,2000-01-08)'::daterange, 'empty'::daterange > '[2000-01-07,2000-01-08)'::daterange, 'empty'::daterange >= '[2000-01-07,2000-01-08)'::daterange, 'empty'::daterange @> '[2000-01-07,2000-01-08)'::daterange, 'empty'::daterange <@ '[2000-01-07,2000-01-08)'::daterange, 'empty'::daterange && '[2000-01-07,2000-01-08)'::daterange, 'empty'::daterange << '[2000-01-07,2000-01-08)'::daterange, 'empty'::daterange >> '[2000-01-07,2000-01-08)'::daterange, 'empty'::daterange &< '[2000-01-07,2000-01-08)'::daterange, 'empty'::daterange &> '[2000-01-07,2000-01-08)'::daterange, 'empty'::daterange -|- '[2000-01-07,2000-01-08)'::daterange, range_merge('empty'::daterange, '[2000-01-07,2000-01-08)'::daterange), 'empty'::daterange * '[2000-01-07,2000-01-08)'::daterange;
+>f|t|t|t|f|f|f|t|f|f|f|f|f|f|[2000-01-07,2000-01-08)|empty
+%%
+select 'empty'::daterange - '[2000-01-07,2000-01-08)'::daterange;
+>empty
+%%
+select 'empty'::daterange @> '2000-01-09'::date, '2000-01-09'::date <@ 'empty'::daterange;
+>f|f
+%%
+select '(1,8]'::numrange = '[2,7]'::numrange, '(1,8]'::numrange <> '[2,7]'::numrange, '(1,8]'::numrange < '[2,7]'::numrange, '(1,8]'::numrange <= '[2,7]'::numrange, '(1,8]'::numrange > '[2,7]'::numrange, '(1,8]'::numrange >= '[2,7]'::numrange, '(1,8]'::numrange @> '[2,7]'::numrange, '(1,8]'::numrange <@ '[2,7]'::numrange, '(1,8]'::numrange && '[2,7]'::numrange, '(1,8]'::numrange << '[2,7]'::numrange, '(1,8]'::numrange >> '[2,7]'::numrange, '(1,8]'::numrange &< '[2,7]'::numrange, '(1,8]'::numrange &> '[2,7]'::numrange, '(1,8]'::numrange -|- '[2,7]'::numrange, range_merge('(1,8]'::numrange, '[2,7]'::numrange), '(1,8]'::numrange * '[2,7]'::numrange;
+>f|t|t|t|f|f|t|f|t|f|f|f|f|f|(1,8]|[2,7]
+%%
+select '(1,8]'::numrange + '[2,7]'::numrange;
+>(1,8]
+%%
+select '(1,8]'::numrange - '[2,7]'::numrange;
+!result of range difference would not be contiguous
+%%
+select '(1,8]'::numrange @> 3.5, 3.5 <@ '(1,8]'::numrange;
+>t|t
+%%
+select '[2,4)'::int8range = '(2,4)'::int8range, '[2,4)'::int8range <> '(2,4)'::int8range, '[2,4)'::int8range < '(2,4)'::int8range, '[2,4)'::int8range <= '(2,4)'::int8range, '[2,4)'::int8range > '(2,4)'::int8range, '[2,4)'::int8range >= '(2,4)'::int8range, '[2,4)'::int8range @> '(2,4)'::int8range, '[2,4)'::int8range <@ '(2,4)'::int8range, '[2,4)'::int8range && '(2,4)'::int8range, '[2,4)'::int8range << '(2,4)'::int8range, '[2,4)'::int8range >> '(2,4)'::int8range, '[2,4)'::int8range &< '(2,4)'::int8range, '[2,4)'::int8range &> '(2,4)'::int8range, '[2,4)'::int8range -|- '(2,4)'::int8range, range_merge('[2,4)'::int8range, '(2,4)'::int8range), '[2,4)'::int8range * '(2,4)'::int8range;
+>f|t|t|t|f|f|t|f|t|f|f|t|f|f|[2,4)|[3,4)
+%%
+select '[2,4)'::int8range - '(2,4)'::int8range;
+>[2,3)
+%%
+select lower('[2,4)'::int8range), upper('[2,4)'::int8range), isempty('[2,4)'::int8range), lower_inc('[2,4)'::int8range), upper_inc('[2,4)'::int8range), lower_inf('[2,4)'::int8range), upper_inf('[2,4)'::int8range), '[2,4)'::int8range;
+>2|4|f|t|f|f|f|[2,4)
+%%
+select range_minus_multi('[2,4)'::int8range, '(2,4)'::int8range);
+>[2,3)
+%%
+select '[2,4)'::int8range @> 3::int8, 3::int8 <@ '[2,4)'::int8range;
+>t|t
+%%
+select 'empty'::int8range = '(,0]'::int8range, 'empty'::int8range <> '(,0]'::int8range, 'empty'::int8range < '(,0]'::int8range, 'empty'::int8range <= '(,0]'::int8range, 'empty'::int8range > '(,0]'::int8range, 'empty'::int8range >= '(,0]'::int8range, 'empty'::int8range @> '(,0]'::int8range, 'empty'::int8range <@ '(,0]'::int8range, 'empty'::int8range && '(,0]'::int8range, 'empty'::int8range << '(,0]'::int8range, 'empty'::int8range >> '(,0]'::int8range, 'empty'::int8range &< '(,0]'::int8range, 'empty'::int8range &> '(,0]'::int8range, 'empty'::int8range -|- '(,0]'::int8range, range_merge('empty'::int8range, '(,0]'::int8range), 'empty'::int8range * '(,0]'::int8range;
+>f|t|t|t|f|f|f|t|f|f|f|f|f|f|(,1)|empty
+%%
+select 'empty'::int8range + '(,0]'::int8range;
+>(,1)
+%%
+select 'empty'::int8range - '(,0]'::int8range;
+>empty
+%%
+select 'empty'::int8range @> 0::int8, 0::int8 <@ 'empty'::int8range;
+>f|f
+%%
+select 'empty'::int4range = 'empty'::int4range, 'empty'::int4range <> 'empty'::int4range, 'empty'::int4range < 'empty'::int4range, 'empty'::int4range <= 'empty'::int4range, 'empty'::int4range > 'empty'::int4range, 'empty'::int4range >= 'empty'::int4range, 'empty'::int4range @> 'empty'::int4range, 'empty'::int4range <@ 'empty'::int4range, 'empty'::int4range && 'empty'::int4range, 'empty'::int4range << 'empty'::int4range, 'empty'::int4range >> 'empty'::int4range, 'empty'::int4range &< 'empty'::int4range, 'empty'::int4range &> 'empty'::int4range, 'empty'::int4range -|- 'empty'::int4range, range_merge('empty'::int4range, 'empty'::int4range), 'empty'::int4range * 'empty'::int4range;
+>t|f|f|t|f|t|t|t|f|f|f|f|f|f|empty|empty
+%%
+select 'empty'::int4range - 'empty'::int4range;
+>empty
+%%
+select 'empty'::int4range @> 5, 5 <@ 'empty'::int4range;
+>f|f
+%%
+select '[1.5,9]'::numrange = '(2.5,)'::numrange, '[1.5,9]'::numrange <> '(2.5,)'::numrange, '[1.5,9]'::numrange < '(2.5,)'::numrange, '[1.5,9]'::numrange <= '(2.5,)'::numrange, '[1.5,9]'::numrange > '(2.5,)'::numrange, '[1.5,9]'::numrange >= '(2.5,)'::numrange, '[1.5,9]'::numrange @> '(2.5,)'::numrange, '[1.5,9]'::numrange <@ '(2.5,)'::numrange, '[1.5,9]'::numrange && '(2.5,)'::numrange, '[1.5,9]'::numrange << '(2.5,)'::numrange, '[1.5,9]'::numrange >> '(2.5,)'::numrange, '[1.5,9]'::numrange &< '(2.5,)'::numrange, '[1.5,9]'::numrange &> '(2.5,)'::numrange, '[1.5,9]'::numrange -|- '(2.5,)'::numrange, range_merge('[1.5,9]'::numrange, '(2.5,)'::numrange), '[1.5,9]'::numrange * '(2.5,)'::numrange;
+>f|t|t|t|f|f|f|f|t|f|f|t|f|f|[1.5,)|(2.5,9]
+%%
+select '[1.5,9]'::numrange + '(2.5,)'::numrange;
+>[1.5,)
+%%
+select '[1.5,9]'::numrange - '(2.5,)'::numrange;
+>[1.5,2.5]
+%%
+select lower('[1.5,9]'::numrange), upper('[1.5,9]'::numrange), isempty('[1.5,9]'::numrange), lower_inc('[1.5,9]'::numrange), upper_inc('[1.5,9]'::numrange), lower_inf('[1.5,9]'::numrange), upper_inf('[1.5,9]'::numrange), '[1.5,9]'::numrange;
+>1.5|9|f|t|t|f|f|[1.5,9]
+%%
+select range_minus_multi('[1.5,9]'::numrange, '(2.5,)'::numrange);
+>[1.5,2.5]
+%%
+select '[1.5,9]'::numrange @> 9.5, 9.5 <@ '[1.5,9]'::numrange;
+>f|f
+%%
+select '[1,2)'::int4range = '[2,8]'::int4range, '[1,2)'::int4range <> '[2,8]'::int4range, '[1,2)'::int4range < '[2,8]'::int4range, '[1,2)'::int4range <= '[2,8]'::int4range, '[1,2)'::int4range > '[2,8]'::int4range, '[1,2)'::int4range >= '[2,8]'::int4range, '[1,2)'::int4range @> '[2,8]'::int4range, '[1,2)'::int4range <@ '[2,8]'::int4range, '[1,2)'::int4range && '[2,8]'::int4range, '[1,2)'::int4range << '[2,8]'::int4range, '[1,2)'::int4range >> '[2,8]'::int4range, '[1,2)'::int4range &< '[2,8]'::int4range, '[1,2)'::int4range &> '[2,8]'::int4range, '[1,2)'::int4range -|- '[2,8]'::int4range, range_merge('[1,2)'::int4range, '[2,8]'::int4range), '[1,2)'::int4range * '[2,8]'::int4range;
+>f|t|t|t|f|f|f|f|f|t|f|t|f|t|[1,9)|empty
+%%
+select '[1,2)'::int4range - '[2,8]'::int4range;
+>[1,2)
+%%
+select '[1,2)'::int4range @> 4, 4 <@ '[1,2)'::int4range;
+>f|f
+%%
+select '[2,)'::int8range = '[1,8]'::int8range, '[2,)'::int8range <> '[1,8]'::int8range, '[2,)'::int8range < '[1,8]'::int8range, '[2,)'::int8range <= '[1,8]'::int8range, '[2,)'::int8range > '[1,8]'::int8range, '[2,)'::int8range >= '[1,8]'::int8range, '[2,)'::int8range @> '[1,8]'::int8range, '[2,)'::int8range <@ '[1,8]'::int8range, '[2,)'::int8range && '[1,8]'::int8range, '[2,)'::int8range << '[1,8]'::int8range, '[2,)'::int8range >> '[1,8]'::int8range, '[2,)'::int8range &< '[1,8]'::int8range, '[2,)'::int8range &> '[1,8]'::int8range, '[2,)'::int8range -|- '[1,8]'::int8range, range_merge('[2,)'::int8range, '[1,8]'::int8range), '[2,)'::int8range * '[1,8]'::int8range;
+>f|t|f|f|t|t|f|f|t|f|f|f|t|f|[1,)|[2,9)
+%%
+select '[2,)'::int8range + '[1,8]'::int8range;
+>[1,)
+%%
+select '[2,)'::int8range - '[1,8]'::int8range;
+>[9,)
+%%
+select '[2,)'::int8range @> 4::int8, 4::int8 <@ '[2,)'::int8range;
+>t|t
+%%
+select '[ ",7)'::int4range;
+!malformed range literal: "[ ",7)" DETAIL: Unexpected end of input.
+%%
+select '[""6,9.(5)'::int4range;
+!invalid input syntax for type integer: "9.(5"
+%%
+select ' 2,3)['::int4range;
+!malformed range literal: " 2,3)[" DETAIL: Missing left parenthesis or bracket.
+%%
+select '[0.,5",9]'::int4range;
+!malformed range literal: "[0.,5",9]" DETAIL: Unexpected end of input.
+%%
+select '\\empty'::int4range;
+!malformed range literal: "\\empty" DETAIL: Missing left parenthesis or bracket.
+%%
+select '[,]]('::int4range;
+!malformed range literal: "[,]](" DETAIL: Junk after right parenthesis or bracket.
+%%
+select '""\\2,3)'::int4range;
+!malformed range literal: """\\2,3)" DETAIL: Missing left parenthesis or bracket.
+%%
+select '"5,7]'::int4range;
+!malformed range literal: ""5,7]" DETAIL: Missing left parenthesis or bracket.
+%%
+select '(\\5,7]'::int4range;
+!invalid input syntax for type integer: "\5"
+%%
+select 'x4,5]'::int4range;
+!malformed range literal: "x4,5]" DETAIL: Missing left parenthesis or bracket.
+%%
+select '(0.5,4.5,1'::int4range;
+!malformed range literal: "(0.5,4.5,1" DETAIL: Too many commas.
+%%
+select ' 2,2,'::int4range;
+!malformed range literal: " 2,2," DETAIL: Missing left parenthesis or bracket.
+%%
+select ',[3,5)'::int4range;
+!malformed range literal: ",[3,5)" DETAIL: Missing left parenthesis or bracket.
+%%
+select '[]3.5)4)'::int4range;
+!malformed range literal: "[]3.5)4)" DETAIL: Missing comma after lower bound.
+%%
+select '[011,'::int4range;
+!malformed range literal: "[011," DETAIL: Unexpected end of input.
+%%
+select '[[2,7)'::int4range;
+!invalid input syntax for type integer: "[2"
+%%
+select 'empt[y'::int4range;
+!malformed range literal: "empt[y" DETAIL: Missing left parenthesis or bracket.
+%%
+select '(3, )'::int4range;
+!invalid input syntax for type integer: " "
+%%
+select '(1)6.5x]'::int4range;
+!malformed range literal: "(1)6.5x]" DETAIL: Missing comma after lower bound.
+%%
+select '[0.5,]('::int4range;
+!malformed range literal: "[0.5,](" DETAIL: Junk after right parenthesis or bracket.
+%%
+select 'exmp,y'::int4range;
+!malformed range literal: "exmp,y" DETAIL: Missing left parenthesis or bracket.
+%%
+select '(8.),9]'::int4range;
+!malformed range literal: "(8.),9]" DETAIL: Missing comma after lower bound.
+%%
+select '[6.5,7.5]"'::int4range;
+!malformed range literal: "[6.5,7.5]"" DETAIL: Junk after right parenthesis or bracket.
+%%
+select '(3"",9)'::int4range;
+>[4,9)
+%%
+select '(1.,5,8.[)'::int4range;
+!malformed range literal: "(1.,5,8.[)" DETAIL: Too many commas.
+%%
+select '[6,(9))'::int4range;
+!malformed range literal: "[6,(9))" DETAIL: Junk after right parenthesis or bracket.
+%%
+select '[1.x5,5.5)'::int4range;
+!invalid input syntax for type integer: "1.x5"
+%%
+select '[0, 4]""'::int4range;
+!malformed range literal: "[0, 4]""" DETAIL: Junk after right parenthesis or bracket.
+%%
+select '(0,\\'::int4range;
+!malformed range literal: "(0,\\" DETAIL: Unexpected end of input.
+%%
+select '(415)'::int4range;
+!malformed range literal: "(415)" DETAIL: Missing comma after lower bound.
+%%
+select '[2.5,9.5]x'::int4range;
+!malformed range literal: "[2.5,9.5]x" DETAIL: Junk after right parenthesis or bracket.
+%%
+select '(5,,7)'::int4range;
+!malformed range literal: "(5,,7)" DETAIL: Too many commas.
+%%
+select '[),]('::int4range;
+!malformed range literal: "[),](" DETAIL: Missing comma after lower bound.
+%%
+select '"(1,6]'::int4range;
+!malformed range literal: ""(1,6]" DETAIL: Missing left parenthesis or bracket.
+%%
+select '[,5,8.5))'::int4range;
+!malformed range literal: "[,5,8.5))" DETAIL: Too many commas.
+%%
+select '[1",1)'::int4range;
+!malformed range literal: "[1",1)" DETAIL: Unexpected end of input.
+%%
+select '(]2.""5,]'::int4range;
+!malformed range literal: "(]2.""5,]" DETAIL: Missing comma after lower bound.
+%%
+select '(0.),4)'::int4range;
+!malformed range literal: "(0.),4)" DETAIL: Missing comma after lower bound.
+%%
+select '(2,6]\\'::int4range;
+!malformed range literal: "(2,6]\\" DETAIL: Junk after right parenthesis or bracket.
+%%
+select '][,3)'::int4range;
+!malformed range literal: "][,3)" DETAIL: Missing left parenthesis or bracket.
+%%
+select '((,))'::int4range;
+!malformed range literal: "((,))" DETAIL: Junk after right parenthesis or bracket.
+%%
+select '(3.5,9)('::int4range;
+!malformed range literal: "(3.5,9)(" DETAIL: Junk after right parenthesis or bracket.
+%%
+select '[,7.5))'::int4range;
+!malformed range literal: "[,7.5))" DETAIL: Junk after right parenthesis or bracket.
+%%
+select '(3,\\5]""'::int4range;
+!malformed range literal: "(3,\\5]""" DETAIL: Junk after right parenthesis or bracket.
+%%
+select '((2,2]'::int4range;
+!invalid input syntax for type integer: "(2"
+%%
+select '[7"",9]'::int4range;
+>[7,10)
+%%
+select '(0,8\\""'::int4range;
+!malformed range literal: "(0,8\\""" DETAIL: Unexpected end of input.
+%%
+select '(4.5,""7],'::int4range;
+!malformed range literal: "(4.5,""7]," DETAIL: Junk after right parenthesis or bracket.
+%%
+select '(1.5,7.5]'::int4range;
+!invalid input syntax for type integer: "1.5"
+%%
+select 'empty\\'::int4range;
+!malformed range literal: "empty\\" DETAIL: Junk after "empty" key word.
+%%
+select '(,9.]5)'::int4range;
+!malformed range literal: "(,9.]5)" DETAIL: Junk after right parenthesis or bracket.
+%%
+select 'em""pty'::int4range;
+!malformed range literal: "em""pty" DETAIL: Missing left parenthesis or bracket.
+%%
+select '",7)'::int4range;
+!malformed range literal: "",7)" DETAIL: Missing left parenthesis or bracket.
+%%
+select '(,\\5)1'::int4range;
+!malformed range literal: "(,\\5)1" DETAIL: Junk after right parenthesis or bracket.
+%%
+select '[(x0,]'::int4range;
+!invalid input syntax for type integer: "(x0"
+%%
+select ',[,8]'::int4range;
+!malformed range literal: ",[,8]" DETAIL: Missing left parenthesis or bracket.
+%%
+select '[6,\\6) '::int4range;
+!invalid input syntax for type integer: "\6"
+%%
+select '(2,3]x)'::int4range;
+!malformed range literal: "(2,3]x)" DETAIL: Junk after right parenthesis or bracket.
+%%
+select '(4,5]]'::int4range;
+!malformed range literal: "(4,5]]" DETAIL: Junk after right parenthesis or bracket.
+%%
+select '[7,9.5)""'::int4range;
+!malformed range literal: "[7,9.5)""" DETAIL: Junk after right parenthesis or bracket.
+%%
+select int4range(1,5,'[]');
+>[1,6)
+%%
+select int4range(1,5,'(]');
+>[2,6)
+%%
+select int4range(1,5,'()');
+>[2,5)
+%%
+select int4range(1,5,'[a');
+!invalid range bound flags HINT: Valid values are "[]", "[)", "(]", and "()".
+%%
+select int4range(5,1);
+!range lower bound must be less than or equal to range upper bound
+%%
+select int4range(null,5);
+>(,5)
+%%
+select int4range(1,null,'[]');
+>[1,)
+%%
+select int4range(1,2,null);
+!range constructor flags argument must not be null
+%%
+select int4range(2147483646,2147483647,'[]');
+!integer out of range
+%%
+select int8range(1,9223372036854775807,'[]');
+!bigint out of range
+%%
+select daterange('infinity','infinity','[]');
+>[infinity,infinity]
+%%
+select daterange('-infinity','2000-01-01','(]');
+>(-infinity,2000-01-02)
+%%
+select '(,2147483647]'::int4range;
+!integer out of range
+%%
+select numrange(1.0,1.00,'[]');
+>[1.0,1.00]
+%%
+select '["",]'::int4range;
+!invalid input syntax for type integer: ""

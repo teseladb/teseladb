@@ -17,7 +17,8 @@ use super::schema::Packer;
 use super::value::ValueRef;
 use super::zone::ZoneBuilder;
 use super::{ALIGN, PAD, filter, pad, put_varint, separator};
-use crate::config::Codec;
+use crate::columns::typed::{RowsRun, is_rows};
+use crate::config::{Codec, KnownRows};
 use crate::entry::{self, Kind, RangeTombstone};
 
 /// Restart interval of data blocks.
@@ -47,7 +48,47 @@ struct ColumnsEnd {
     /// Whether the blocks are joined into runs.
     runs: bool,
     /// The run being joined and the data block it starts at.
-    open: Option<(usize, Run)>,
+    open: Option<(usize, Joining)>,
+}
+
+/// The blocks being joined: of documents or of rows of SQL.
+#[derive(Debug)]
+enum Joining {
+    Documents(Run),
+    Rows(RowsRun),
+}
+
+impl Joining {
+    /// A run that starts with a block of `docs` documents or rows.
+    fn new(payload: Vec<u8>, docs: usize) -> Joining {
+        if is_rows(&payload) {
+            return Joining::Rows(RowsRun::new(payload, docs));
+        }
+        let mut run = Run::new();
+        run.push(&payload, docs);
+        Joining::Documents(run)
+    }
+
+    fn push(&mut self, payload: &[u8], docs: usize) -> bool {
+        match self {
+            Joining::Documents(run) => !is_rows(payload) && run.push(payload, docs),
+            Joining::Rows(run) => is_rows(payload) && run.push(payload),
+        }
+    }
+
+    fn blocks(&self) -> usize {
+        match self {
+            Joining::Documents(run) => run.blocks(),
+            Joining::Rows(run) => run.blocks(),
+        }
+    }
+
+    fn finish(self) -> Option<Vec<u8>> {
+        match self {
+            Joining::Documents(run) => run.finish(),
+            Joining::Rows(run) => Some(run.finish()),
+        }
+    }
 }
 
 /// The end of a file worked out ahead of [`TableWriter::finish`] (FR-030).
@@ -237,11 +278,15 @@ impl TableWriter {
 
     /// The writer whose column blocks and zone map may use `pieces` (025 FR-058): with
     /// [`Pieces::NONE`] it writes them as before the pieces.
-    pub(crate) fn with_column_pieces(self, pieces: Pieces) -> TableWriter {
+    pub(crate) fn with_column_pieces(
+        self,
+        pieces: Pieces,
+        kinds: Option<&KnownRows>,
+    ) -> TableWriter {
         if pieces.is_none() {
             return self;
         }
-        let columns = self.columns.as_ref().map(|_| ColumnWriter::with_pieces(pieces));
+        let columns = self.columns.as_ref().map(|_| ColumnWriter::with_pieces(pieces, kinds));
         let zones = self.zones.as_ref().map(|_| ZoneBuilder::with_nested(pieces.nested));
         TableWriter { columns, zones, ..self }
     }
@@ -658,9 +703,7 @@ impl TableWriter {
                 continue;
             }
             let ended = self.end_run(end, method);
-            let mut run = Run::new();
-            run.push(&payload, docs);
-            end.open = Some((end.sizes.len(), run));
+            end.open = Some((end.sizes.len(), Joining::new(payload, docs)));
             // Its length is known when its run ends.
             end.sizes.push(Some(Written::Starts { len: 0, max_ts, docs }));
             if ended {

@@ -183,6 +183,15 @@ impl HlcClock {
         mark(ms, seq, self.node)
     }
 
+    /// Whether the clock reached `mark`: it issued it, or took it or a later one
+    /// ([`HlcClock::update`]), so the next mark this node issues is above it. The node number of
+    /// the mark does not count, as it does not for [`HlcClock::update`]: a mark another node gave
+    /// is reached once this clock took it, whichever of the two numbers is higher.
+    pub fn reached(&self, mark: Hlc) -> bool {
+        let given = (mark.physical.min(MAX_PHYSICAL), seq_of(mark));
+        given <= unpack(self.word.load(Ordering::Acquire))
+    }
+
     /// The next mark, with the physical clock at `physical` milliseconds.
     pub fn now(&self, physical: u64) -> Next {
         let physical = physical.min(MAX_PHYSICAL);

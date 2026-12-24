@@ -1,0 +1,1059 @@
+> \role g_t
+> grant usage on schema lane to g_t;
+> CREATE TEXT SEARCH DICTIONARY ispell (
+>                         Template=ispell,
+>                         DictFile=ispell_sample,
+>                         AffFile=ispell_sample
+> );
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+> SELECT ts_lexize('ispell', 'skies');
+{sky}
+> SELECT ts_lexize('ispell', 'bookings');
+{booking,book}
+> SELECT ts_lexize('ispell', 'booking');
+{booking,book}
+> SELECT ts_lexize('ispell', 'foot');
+{foot}
+> SELECT ts_lexize('ispell', 'foots');
+{foot}
+> SELECT ts_lexize('ispell', 'rebookings');
+{booking,book}
+> SELECT ts_lexize('ispell', 'rebooking');
+{booking,book}
+> SELECT ts_lexize('ispell', 'rebook');
+
+> SELECT ts_lexize('ispell', 'unbookings');
+{book}
+> SELECT ts_lexize('ispell', 'unbooking');
+{book}
+> SELECT ts_lexize('ispell', 'unbook');
+{book}
+> SELECT ts_lexize('ispell', 'footklubber');
+{foot,klubber}
+> SELECT ts_lexize('ispell', 'footballklubber');
+{footballklubber,foot,ball,klubber,football,klubber}
+> SELECT ts_lexize('ispell', 'ballyklubber');
+{ball,klubber}
+> SELECT ts_lexize('ispell', 'footballyklubber');
+{foot,ball,klubber}
+> CREATE TEXT SEARCH DICTIONARY hunspell (
+>                         Template=ispell,
+>                         DictFile=ispell_sample,
+>                         AffFile=hunspell_sample
+> );
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+> SELECT ts_lexize('hunspell', 'skies');
+{sky}
+> SELECT ts_lexize('hunspell', 'bookings');
+{booking,book}
+> SELECT ts_lexize('hunspell', 'booking');
+{booking,book}
+> SELECT ts_lexize('hunspell', 'foot');
+{foot}
+> SELECT ts_lexize('hunspell', 'foots');
+{foot}
+> SELECT ts_lexize('hunspell', 'rebookings');
+{booking,book}
+> SELECT ts_lexize('hunspell', 'rebooking');
+{booking,book}
+> SELECT ts_lexize('hunspell', 'rebook');
+
+> SELECT ts_lexize('hunspell', 'unbookings');
+{book}
+> SELECT ts_lexize('hunspell', 'unbooking');
+{book}
+> SELECT ts_lexize('hunspell', 'unbook');
+{book}
+> SELECT ts_lexize('hunspell', 'footklubber');
+{foot,klubber}
+> SELECT ts_lexize('hunspell', 'footballklubber');
+{footballklubber,foot,ball,klubber,football,klubber}
+> SELECT ts_lexize('hunspell', 'ballyklubber');
+{ball,klubber}
+> SELECT ts_lexize('hunspell', 'footballyklubber');
+{foot,ball,klubber}
+> CREATE TEXT SEARCH DICTIONARY hunspell_long (
+>                         Template=ispell,
+>                         DictFile=hunspell_sample_long,
+>                         AffFile=hunspell_sample_long
+> );
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+> SELECT ts_lexize('hunspell_long', 'skies');
+{sky}
+> SELECT ts_lexize('hunspell_long', 'bookings');
+{booking,book}
+> SELECT ts_lexize('hunspell_long', 'booking');
+{booking,book}
+> SELECT ts_lexize('hunspell_long', 'foot');
+{foot}
+> SELECT ts_lexize('hunspell_long', 'foots');
+{foot}
+> SELECT ts_lexize('hunspell_long', 'rebookings');
+{booking,book}
+> SELECT ts_lexize('hunspell_long', 'rebooking');
+{booking,book}
+> SELECT ts_lexize('hunspell_long', 'rebook');
+
+> SELECT ts_lexize('hunspell_long', 'unbookings');
+{book}
+> SELECT ts_lexize('hunspell_long', 'unbooking');
+{book}
+> SELECT ts_lexize('hunspell_long', 'unbook');
+{book}
+> SELECT ts_lexize('hunspell_long', 'booked');
+{book}
+> SELECT ts_lexize('hunspell_long', 'footklubber');
+{foot,klubber}
+> SELECT ts_lexize('hunspell_long', 'footballklubber');
+{footballklubber,foot,ball,klubber,football,klubber}
+> SELECT ts_lexize('hunspell_long', 'ballyklubber');
+{ball,klubber}
+> SELECT ts_lexize('hunspell_long', 'ballsklubber');
+{ball,klubber}
+> SELECT ts_lexize('hunspell_long', 'footballyklubber');
+{foot,ball,klubber}
+> SELECT ts_lexize('hunspell_long', 'ex-machina');
+{ex-,machina}
+> CREATE TEXT SEARCH DICTIONARY hunspell_num (
+>                         Template=ispell,
+>                         DictFile=hunspell_sample_num,
+>                         AffFile=hunspell_sample_num
+> );
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+> SELECT ts_lexize('hunspell_num', 'skies');
+{sky}
+> SELECT ts_lexize('hunspell_num', 'sk');
+{sky}
+> SELECT ts_lexize('hunspell_num', 'bookings');
+{booking,book}
+> SELECT ts_lexize('hunspell_num', 'booking');
+{booking,book}
+> SELECT ts_lexize('hunspell_num', 'foot');
+{foot}
+> SELECT ts_lexize('hunspell_num', 'foots');
+{foot}
+> SELECT ts_lexize('hunspell_num', 'rebookings');
+{booking,book}
+> SELECT ts_lexize('hunspell_num', 'rebooking');
+{booking,book}
+> SELECT ts_lexize('hunspell_num', 'rebook');
+
+> SELECT ts_lexize('hunspell_num', 'unbookings');
+{book}
+> SELECT ts_lexize('hunspell_num', 'unbooking');
+{book}
+> SELECT ts_lexize('hunspell_num', 'unbook');
+{book}
+> SELECT ts_lexize('hunspell_num', 'booked');
+{book}
+> SELECT ts_lexize('hunspell_num', 'footklubber');
+{foot,klubber}
+> SELECT ts_lexize('hunspell_num', 'footballklubber');
+{footballklubber,foot,ball,klubber,football,klubber}
+> SELECT ts_lexize('hunspell_num', 'ballyklubber');
+{ball,klubber}
+> SELECT ts_lexize('hunspell_num', 'footballyklubber');
+{foot,ball,klubber}
+> CREATE TEXT SEARCH DICTIONARY hunspell_err (
+> 						Template=ispell,
+> 						DictFile=ispell_sample,
+> 						AffFile=hunspell_sample_long
+> );
+ERROR:  invalid affix alias "GJUS"
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+> CREATE TEXT SEARCH DICTIONARY hunspell_err (
+> 						Template=ispell,
+> 						DictFile=ispell_sample,
+> 						AffFile=hunspell_sample_num
+> );
+ERROR:  invalid affix flag "SZ\"
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+> CREATE TEXT SEARCH DICTIONARY hunspell_invalid_1 (
+> 						Template=ispell,
+> 						DictFile=hunspell_sample_long,
+> 						AffFile=ispell_sample
+> );
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+> CREATE TEXT SEARCH DICTIONARY hunspell_invalid_2 (
+> 						Template=ispell,
+> 						DictFile=hunspell_sample_long,
+> 						AffFile=hunspell_sample_num
+> );
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+> CREATE TEXT SEARCH DICTIONARY hunspell_invalid_3 (
+> 						Template=ispell,
+> 						DictFile=hunspell_sample_num,
+> 						AffFile=ispell_sample
+> );
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_invalid_3|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+> CREATE TEXT SEARCH DICTIONARY hunspell_err (
+> 						Template=ispell,
+> 						DictFile=hunspell_sample_num,
+> 						AffFile=hunspell_sample_long
+> );
+ERROR:  invalid affix alias "302,301,202,303"
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_invalid_3|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+> CREATE TEXT SEARCH DICTIONARY synonym (
+> 						Template=synonym,
+> 						Synonyms=synonym_sample
+> );
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_invalid_3|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+synonym|t|t|synonym|synonyms = 'synonym_sample'
+> SELECT ts_lexize('synonym', 'GoGlE');
+{googl}
+> SELECT ts_lexize('synonym', 'Gogle');
+{googl}
+> SELECT ts_lexize('synonym', 'indices');
+{index}
+> SELECT dictinitoption FROM pg_ts_dict WHERE dictname = 'synonym';
+synonyms = 'synonym_sample'
+> ALTER TEXT SEARCH DICTIONARY synonym (CaseSensitive = 1);
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_invalid_3|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+synonym|t|t|synonym|synonyms = 'synonym_sample', casesensitive = 1
+> SELECT ts_lexize('synonym', 'GoGlE');
+
+> SELECT dictinitoption FROM pg_ts_dict WHERE dictname = 'synonym';
+synonyms = 'synonym_sample', casesensitive = 1
+> ALTER TEXT SEARCH DICTIONARY synonym (CaseSensitive = 2);
+ERROR:  casesensitive requires a Boolean value
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_invalid_3|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+synonym|t|t|synonym|synonyms = 'synonym_sample', casesensitive = 1
+> ALTER TEXT SEARCH DICTIONARY synonym (CaseSensitive = off);
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_invalid_3|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+synonym|t|t|synonym|synonyms = 'synonym_sample', casesensitive = 'off'
+> SELECT ts_lexize('synonym', 'GoGlE');
+{googl}
+> SELECT dictinitoption FROM pg_ts_dict WHERE dictname = 'synonym';
+synonyms = 'synonym_sample', casesensitive = 'off'
+> CREATE TEXT SEARCH DICTIONARY thesaurus (
+>                         Template=thesaurus,
+> 						DictFile=thesaurus_sample,
+> 						Dictionary=english_stem
+> );
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_invalid_3|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+synonym|t|t|synonym|synonyms = 'synonym_sample', casesensitive = 'off'
+thesaurus|t|t|thesaurus|dictfile = 'thesaurus_sample', dictionary = 'english_stem'
+> SELECT ts_lexize('thesaurus', 'one');
+{1}
+> CREATE TEXT SEARCH CONFIGURATION ispell_tst (
+> 						COPY=english
+> );
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'ispell_tst' order by 2, 3;
+ispell_tst|1|1|english_stem
+ispell_tst|2|1|english_stem
+ispell_tst|3|1|simple
+ispell_tst|4|1|simple
+ispell_tst|5|1|simple
+ispell_tst|6|1|simple
+ispell_tst|7|1|simple
+ispell_tst|8|1|simple
+ispell_tst|9|1|simple
+ispell_tst|10|1|english_stem
+ispell_tst|11|1|english_stem
+ispell_tst|15|1|simple
+ispell_tst|16|1|english_stem
+ispell_tst|17|1|english_stem
+ispell_tst|18|1|simple
+ispell_tst|19|1|simple
+ispell_tst|20|1|simple
+ispell_tst|21|1|simple
+ispell_tst|22|1|simple
+> ALTER TEXT SEARCH CONFIGURATION ispell_tst ALTER MAPPING FOR
+> 	word, numword, asciiword, hword, numhword, asciihword, hword_part, hword_numpart, hword_asciipart
+> 	WITH ispell, english_stem;
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'ispell_tst' order by 2, 3;
+ispell_tst|1|1|ispell
+ispell_tst|1|2|english_stem
+ispell_tst|2|1|ispell
+ispell_tst|2|2|english_stem
+ispell_tst|3|1|ispell
+ispell_tst|3|2|english_stem
+ispell_tst|4|1|simple
+ispell_tst|5|1|simple
+ispell_tst|6|1|simple
+ispell_tst|7|1|simple
+ispell_tst|8|1|simple
+ispell_tst|9|1|ispell
+ispell_tst|9|2|english_stem
+ispell_tst|10|1|ispell
+ispell_tst|10|2|english_stem
+ispell_tst|11|1|ispell
+ispell_tst|11|2|english_stem
+ispell_tst|15|1|ispell
+ispell_tst|15|2|english_stem
+ispell_tst|16|1|ispell
+ispell_tst|16|2|english_stem
+ispell_tst|17|1|ispell
+ispell_tst|17|2|english_stem
+ispell_tst|18|1|simple
+ispell_tst|19|1|simple
+ispell_tst|20|1|simple
+ispell_tst|21|1|simple
+ispell_tst|22|1|simple
+> SELECT to_tsvector('ispell_tst', 'Booking the skies after rebookings for footballklubber from a foot');
+'ball':7 'book':1,5 'booking':1,5 'foot':7,10 'football':7 'footballklubber':7 'klubber':7 'sky':3
+> SELECT to_tsquery('ispell_tst', 'footballklubber');
+'footballklubber' | 'foot' & 'ball' & 'klubber' | 'football' & 'klubber'
+> SELECT to_tsquery('ispell_tst', 'footballyklubber:b & rebookings:A & sky');
+'foot':B & 'ball':B & 'klubber':B & ( 'booking':A | 'book':A ) & 'sky'
+> CREATE TEXT SEARCH CONFIGURATION hunspell_tst (
+> 						COPY=ispell_tst
+> );
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'hunspell_tst' order by 2, 3;
+hunspell_tst|1|1|ispell
+hunspell_tst|1|2|english_stem
+hunspell_tst|2|1|ispell
+hunspell_tst|2|2|english_stem
+hunspell_tst|3|1|ispell
+hunspell_tst|3|2|english_stem
+hunspell_tst|4|1|simple
+hunspell_tst|5|1|simple
+hunspell_tst|6|1|simple
+hunspell_tst|7|1|simple
+hunspell_tst|8|1|simple
+hunspell_tst|9|1|ispell
+hunspell_tst|9|2|english_stem
+hunspell_tst|10|1|ispell
+hunspell_tst|10|2|english_stem
+hunspell_tst|11|1|ispell
+hunspell_tst|11|2|english_stem
+hunspell_tst|15|1|ispell
+hunspell_tst|15|2|english_stem
+hunspell_tst|16|1|ispell
+hunspell_tst|16|2|english_stem
+hunspell_tst|17|1|ispell
+hunspell_tst|17|2|english_stem
+hunspell_tst|18|1|simple
+hunspell_tst|19|1|simple
+hunspell_tst|20|1|simple
+hunspell_tst|21|1|simple
+hunspell_tst|22|1|simple
+> ALTER TEXT SEARCH CONFIGURATION hunspell_tst ALTER MAPPING
+> 	REPLACE ispell WITH hunspell;
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'hunspell_tst' order by 2, 3;
+hunspell_tst|1|1|hunspell
+hunspell_tst|1|2|english_stem
+hunspell_tst|2|1|hunspell
+hunspell_tst|2|2|english_stem
+hunspell_tst|3|1|hunspell
+hunspell_tst|3|2|english_stem
+hunspell_tst|4|1|simple
+hunspell_tst|5|1|simple
+hunspell_tst|6|1|simple
+hunspell_tst|7|1|simple
+hunspell_tst|8|1|simple
+hunspell_tst|9|1|hunspell
+hunspell_tst|9|2|english_stem
+hunspell_tst|10|1|hunspell
+hunspell_tst|10|2|english_stem
+hunspell_tst|11|1|hunspell
+hunspell_tst|11|2|english_stem
+hunspell_tst|15|1|hunspell
+hunspell_tst|15|2|english_stem
+hunspell_tst|16|1|hunspell
+hunspell_tst|16|2|english_stem
+hunspell_tst|17|1|hunspell
+hunspell_tst|17|2|english_stem
+hunspell_tst|18|1|simple
+hunspell_tst|19|1|simple
+hunspell_tst|20|1|simple
+hunspell_tst|21|1|simple
+hunspell_tst|22|1|simple
+> SELECT to_tsvector('hunspell_tst', 'Booking the skies after rebookings for footballklubber from a foot');
+'ball':7 'book':1,5 'booking':1,5 'foot':7,10 'football':7 'footballklubber':7 'klubber':7 'sky':3
+> SELECT to_tsquery('hunspell_tst', 'footballklubber');
+'footballklubber' | 'foot' & 'ball' & 'klubber' | 'football' & 'klubber'
+> SELECT to_tsquery('hunspell_tst', 'footballyklubber:b & rebookings:A & sky');
+'foot':B & 'ball':B & 'klubber':B & ( 'booking':A | 'book':A ) & 'sky'
+> SELECT to_tsquery('hunspell_tst', 'footballyklubber:b <-> sky');
+( 'foot':B & 'ball':B & 'klubber':B ) <-> 'sky'
+> SELECT phraseto_tsquery('hunspell_tst', 'footballyklubber sky');
+( 'foot' & 'ball' & 'klubber' ) <-> 'sky'
+> ALTER TEXT SEARCH CONFIGURATION hunspell_tst ALTER MAPPING
+> 	REPLACE hunspell WITH hunspell_long;
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'hunspell_tst' order by 2, 3;
+hunspell_tst|1|1|hunspell_long
+hunspell_tst|1|2|english_stem
+hunspell_tst|2|1|hunspell_long
+hunspell_tst|2|2|english_stem
+hunspell_tst|3|1|hunspell_long
+hunspell_tst|3|2|english_stem
+hunspell_tst|4|1|simple
+hunspell_tst|5|1|simple
+hunspell_tst|6|1|simple
+hunspell_tst|7|1|simple
+hunspell_tst|8|1|simple
+hunspell_tst|9|1|hunspell_long
+hunspell_tst|9|2|english_stem
+hunspell_tst|10|1|hunspell_long
+hunspell_tst|10|2|english_stem
+hunspell_tst|11|1|hunspell_long
+hunspell_tst|11|2|english_stem
+hunspell_tst|15|1|hunspell_long
+hunspell_tst|15|2|english_stem
+hunspell_tst|16|1|hunspell_long
+hunspell_tst|16|2|english_stem
+hunspell_tst|17|1|hunspell_long
+hunspell_tst|17|2|english_stem
+hunspell_tst|18|1|simple
+hunspell_tst|19|1|simple
+hunspell_tst|20|1|simple
+hunspell_tst|21|1|simple
+hunspell_tst|22|1|simple
+> SELECT to_tsvector('hunspell_tst', 'Booking the skies after rebookings for footballklubber from a foot');
+'ball':7 'book':1,5 'booking':1,5 'foot':7,10 'football':7 'footballklubber':7 'klubber':7 'sky':3
+> SELECT to_tsquery('hunspell_tst', 'footballklubber');
+'footballklubber' | 'foot' & 'ball' & 'klubber' | 'football' & 'klubber'
+> SELECT to_tsquery('hunspell_tst', 'footballyklubber:b & rebookings:A & sky');
+'foot':B & 'ball':B & 'klubber':B & ( 'booking':A | 'book':A ) & 'sky'
+> ALTER TEXT SEARCH CONFIGURATION hunspell_tst ALTER MAPPING
+> 	REPLACE hunspell_long WITH hunspell_num;
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'hunspell_tst' order by 2, 3;
+hunspell_tst|1|1|hunspell_num
+hunspell_tst|1|2|english_stem
+hunspell_tst|2|1|hunspell_num
+hunspell_tst|2|2|english_stem
+hunspell_tst|3|1|hunspell_num
+hunspell_tst|3|2|english_stem
+hunspell_tst|4|1|simple
+hunspell_tst|5|1|simple
+hunspell_tst|6|1|simple
+hunspell_tst|7|1|simple
+hunspell_tst|8|1|simple
+hunspell_tst|9|1|hunspell_num
+hunspell_tst|9|2|english_stem
+hunspell_tst|10|1|hunspell_num
+hunspell_tst|10|2|english_stem
+hunspell_tst|11|1|hunspell_num
+hunspell_tst|11|2|english_stem
+hunspell_tst|15|1|hunspell_num
+hunspell_tst|15|2|english_stem
+hunspell_tst|16|1|hunspell_num
+hunspell_tst|16|2|english_stem
+hunspell_tst|17|1|hunspell_num
+hunspell_tst|17|2|english_stem
+hunspell_tst|18|1|simple
+hunspell_tst|19|1|simple
+hunspell_tst|20|1|simple
+hunspell_tst|21|1|simple
+hunspell_tst|22|1|simple
+> SELECT to_tsvector('hunspell_tst', 'Booking the skies after rebookings for footballklubber from a foot');
+'ball':7 'book':1,5 'booking':1,5 'foot':7,10 'football':7 'footballklubber':7 'klubber':7 'sky':3
+> SELECT to_tsquery('hunspell_tst', 'footballklubber');
+'footballklubber' | 'foot' & 'ball' & 'klubber' | 'football' & 'klubber'
+> SELECT to_tsquery('hunspell_tst', 'footballyklubber:b & rebookings:A & sky');
+'foot':B & 'ball':B & 'klubber':B & ( 'booking':A | 'book':A ) & 'sky'
+> CREATE TEXT SEARCH CONFIGURATION synonym_tst (
+> 						COPY=english
+> );
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'synonym_tst' order by 2, 3;
+synonym_tst|1|1|english_stem
+synonym_tst|2|1|english_stem
+synonym_tst|3|1|simple
+synonym_tst|4|1|simple
+synonym_tst|5|1|simple
+synonym_tst|6|1|simple
+synonym_tst|7|1|simple
+synonym_tst|8|1|simple
+synonym_tst|9|1|simple
+synonym_tst|10|1|english_stem
+synonym_tst|11|1|english_stem
+synonym_tst|15|1|simple
+synonym_tst|16|1|english_stem
+synonym_tst|17|1|english_stem
+synonym_tst|18|1|simple
+synonym_tst|19|1|simple
+synonym_tst|20|1|simple
+synonym_tst|21|1|simple
+synonym_tst|22|1|simple
+> ALTER TEXT SEARCH CONFIGURATION synonym_tst ALTER MAPPING FOR
+> 	asciiword, hword_asciipart, asciihword
+> 	WITH synonym, english_stem;
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'synonym_tst' order by 2, 3;
+synonym_tst|1|1|synonym
+synonym_tst|1|2|english_stem
+synonym_tst|2|1|english_stem
+synonym_tst|3|1|simple
+synonym_tst|4|1|simple
+synonym_tst|5|1|simple
+synonym_tst|6|1|simple
+synonym_tst|7|1|simple
+synonym_tst|8|1|simple
+synonym_tst|9|1|simple
+synonym_tst|10|1|english_stem
+synonym_tst|11|1|synonym
+synonym_tst|11|2|english_stem
+synonym_tst|15|1|simple
+synonym_tst|16|1|synonym
+synonym_tst|16|2|english_stem
+synonym_tst|17|1|english_stem
+synonym_tst|18|1|simple
+synonym_tst|19|1|simple
+synonym_tst|20|1|simple
+synonym_tst|21|1|simple
+synonym_tst|22|1|simple
+> SELECT to_tsvector('synonym_tst', 'Gogle is often called as gogle or googl and has indices');
+'call':4 'googl':1,6,8 'index':11 'often':3
+> SELECT to_tsvector('synonym_tst', 'Most common mistake is to write Gogle instead of Google');
+'common':2 'googl':7,10 'instead':8 'mistak':3 'write':6
+> SELECT to_tsvector('synonym_tst', 'Indexes or indices - Which is right plural form of index?');
+'form':8 'index':1,3,10 'plural':7 'right':6
+> SELECT to_tsquery('synonym_tst', 'Index & indices');
+'index' & 'index':*
+> CREATE TEXT SEARCH CONFIGURATION thesaurus_tst (
+> 						COPY=synonym_tst
+> );
+> ALTER TEXT SEARCH CONFIGURATION thesaurus_tst ALTER MAPPING FOR
+> 	asciiword, hword_asciipart, asciihword
+> 	WITH synonym, thesaurus, english_stem;
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'thesaurus_tst' order by 2, 3;
+thesaurus_tst|1|1|synonym
+thesaurus_tst|1|2|thesaurus
+thesaurus_tst|1|3|english_stem
+thesaurus_tst|2|1|english_stem
+thesaurus_tst|3|1|simple
+thesaurus_tst|4|1|simple
+thesaurus_tst|5|1|simple
+thesaurus_tst|6|1|simple
+thesaurus_tst|7|1|simple
+thesaurus_tst|8|1|simple
+thesaurus_tst|9|1|simple
+thesaurus_tst|10|1|english_stem
+thesaurus_tst|11|1|synonym
+thesaurus_tst|11|2|thesaurus
+thesaurus_tst|11|3|english_stem
+thesaurus_tst|15|1|simple
+thesaurus_tst|16|1|synonym
+thesaurus_tst|16|2|thesaurus
+thesaurus_tst|16|3|english_stem
+thesaurus_tst|17|1|english_stem
+thesaurus_tst|18|1|simple
+thesaurus_tst|19|1|simple
+thesaurus_tst|20|1|simple
+thesaurus_tst|21|1|simple
+thesaurus_tst|22|1|simple
+> SELECT to_tsvector('thesaurus_tst', 'one gogle one two one two three one');
+'1':1,5 '12':3 '123':4 'googl':2
+> SELECT to_tsvector('thesaurus_tst', 'Supernovae star is very new star and usually called supernovae (abbreviation SN)');
+'abbrevi':10 'call':8 'new':4 'sn':1,9,11 'star':5 'usual':7
+> SELECT to_tsvector('thesaurus_tst', 'Booking tickets is looking like a booking a tickets');
+'card':3,10 'invit':2,9 'like':6 'look':5 'order':1,8
+> CREATE TEXT SEARCH DICTIONARY tsdict_case
+> (
+> 	Template = ispell,
+> 	"DictFile" = ispell_sample,
+> 	"AffFile" = ispell_sample
+> );
+ERROR:  unrecognized Ispell parameter: "DictFile"
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_invalid_3|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+synonym|t|t|synonym|synonyms = 'synonym_sample', casesensitive = 'off'
+thesaurus|t|t|thesaurus|dictfile = 'thesaurus_sample', dictionary = 'english_stem'
+> CREATE TEXT SEARCH CONFIGURATION dummy_tst (COPY=english);
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'dummy_tst' order by 2, 3;
+dummy_tst|1|1|english_stem
+dummy_tst|2|1|english_stem
+dummy_tst|3|1|simple
+dummy_tst|4|1|simple
+dummy_tst|5|1|simple
+dummy_tst|6|1|simple
+dummy_tst|7|1|simple
+dummy_tst|8|1|simple
+dummy_tst|9|1|simple
+dummy_tst|10|1|english_stem
+dummy_tst|11|1|english_stem
+dummy_tst|15|1|simple
+dummy_tst|16|1|english_stem
+dummy_tst|17|1|english_stem
+dummy_tst|18|1|simple
+dummy_tst|19|1|simple
+dummy_tst|20|1|simple
+dummy_tst|21|1|simple
+dummy_tst|22|1|simple
+> ALTER TEXT SEARCH CONFIGURATION dummy_tst
+>   ALTER MAPPING FOR word, word WITH ispell;
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'dummy_tst' order by 2, 3;
+dummy_tst|1|1|english_stem
+dummy_tst|2|1|ispell
+dummy_tst|3|1|simple
+dummy_tst|4|1|simple
+dummy_tst|5|1|simple
+dummy_tst|6|1|simple
+dummy_tst|7|1|simple
+dummy_tst|8|1|simple
+dummy_tst|9|1|simple
+dummy_tst|10|1|english_stem
+dummy_tst|11|1|english_stem
+dummy_tst|15|1|simple
+dummy_tst|16|1|english_stem
+dummy_tst|17|1|english_stem
+dummy_tst|18|1|simple
+dummy_tst|19|1|simple
+dummy_tst|20|1|simple
+dummy_tst|21|1|simple
+dummy_tst|22|1|simple
+> ALTER TEXT SEARCH CONFIGURATION dummy_tst
+>   DROP MAPPING FOR not_a_token, not_a_token;
+ERROR:  token type "not_a_token" does not exist
+> ALTER TEXT SEARCH CONFIGURATION dummy_tst
+>   DROP MAPPING IF EXISTS FOR not_a_token, not_a_token;
+ERROR:  token type "not_a_token" does not exist
+> ALTER TEXT SEARCH CONFIGURATION dummy_tst
+>   DROP MAPPING FOR word, word;
+> ALTER TEXT SEARCH CONFIGURATION dummy_tst
+>   DROP MAPPING FOR word;
+ERROR:  mapping for token type "word" does not exist
+> ALTER TEXT SEARCH CONFIGURATION dummy_tst
+>   DROP MAPPING IF EXISTS FOR word, word;
+NOTICE:  mapping for token type "word" does not exist, skipping
+> ALTER TEXT SEARCH CONFIGURATION dummy_tst
+>   ADD MAPPING FOR word, word WITH ispell;
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'dummy_tst' order by 2, 3;
+dummy_tst|1|1|english_stem
+dummy_tst|2|1|ispell
+dummy_tst|3|1|simple
+dummy_tst|4|1|simple
+dummy_tst|5|1|simple
+dummy_tst|6|1|simple
+dummy_tst|7|1|simple
+dummy_tst|8|1|simple
+dummy_tst|9|1|simple
+dummy_tst|10|1|english_stem
+dummy_tst|11|1|english_stem
+dummy_tst|15|1|simple
+dummy_tst|16|1|english_stem
+dummy_tst|17|1|english_stem
+dummy_tst|18|1|simple
+dummy_tst|19|1|simple
+dummy_tst|20|1|simple
+dummy_tst|21|1|simple
+dummy_tst|22|1|simple
+> ALTER TEXT SEARCH CONFIGURATION dummy_tst
+>   ADD MAPPING FOR not_a_token WITH ispell;
+ERROR:  token type "not_a_token" does not exist
+> DROP TEXT SEARCH CONFIGURATION dummy_tst;
+> select cfgname, (select prsname from pg_ts_parser where oid = cfgparser) from pg_ts_config where cfgnamespace = 'lane'::regnamespace order by 1;
+hunspell_tst|default
+ispell_tst|default
+synonym_tst|default
+thesaurus_tst|default
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_invalid_3|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+synonym|t|t|synonym|synonyms = 'synonym_sample', casesensitive = 'off'
+thesaurus|t|t|thesaurus|dictfile = 'thesaurus_sample', dictionary = 'english_stem'
+> select count(*) from pg_depend where classid = 'pg_ts_config'::regclass and objid = (select oid from pg_ts_config where cfgname = 'hunspell_tst');
+3
+> select count(*) from pg_depend where classid = 'pg_ts_dict'::regclass and objid = (select oid from pg_ts_dict where dictname = 'ispell');
+1
+> create text search configuration c1 (parser = "default");
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'c1' order by 2, 3;
+> select count(*) from pg_depend where classid = 'pg_ts_config'::regclass and objid = (select oid from pg_ts_config where cfgname = 'c1');
+1
+> create text search configuration c1 (parser = "default");
+ERROR:  duplicate key value violates unique constraint "pg_ts_config_cfgname_index"
+DETAIL:  Key (cfgname, cfgnamespace)=(c1, 435862) already exists.
+> create text search configuration c2 (parser = "default", copy = english);
+ERROR:  cannot specify both PARSER and COPY options
+> create text search configuration c2 (nope = 1);
+ERROR:  text search configuration parameter "nope" not recognized
+> create text search configuration c2 (copy = nope);
+ERROR:  text search configuration "nope" does not exist
+> create text search configuration c2 (parser = nope);
+ERROR:  text search parser "nope" does not exist
+> create text search configuration lane.c2 (copy = pg_catalog.simple);
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'c2' order by 2, 3;
+c2|1|1|simple
+c2|2|1|simple
+c2|3|1|simple
+c2|4|1|simple
+c2|5|1|simple
+c2|6|1|simple
+c2|7|1|simple
+c2|8|1|simple
+c2|9|1|simple
+c2|10|1|simple
+c2|11|1|simple
+c2|15|1|simple
+c2|16|1|simple
+c2|17|1|simple
+c2|18|1|simple
+c2|19|1|simple
+c2|20|1|simple
+c2|21|1|simple
+c2|22|1|simple
+> create text search configuration nope.c2 (copy = pg_catalog.simple);
+ERROR:  schema "nope" does not exist
+> alter text search configuration nope add mapping for word with simple;
+ERROR:  text search configuration "nope" does not exist
+> alter text search configuration c1 add mapping for word, asciiword with nope;
+ERROR:  text search dictionary "nope" does not exist
+> alter text search configuration c1 add mapping for word, asciiword with simple, english_stem, simple;
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'c1' order by 2, 3;
+c1|1|1|simple
+c1|1|2|english_stem
+c1|1|3|simple
+c1|2|1|simple
+c1|2|2|english_stem
+c1|2|3|simple
+> alter text search configuration c1 add mapping for word with simple;
+ERROR:  duplicate key value violates unique constraint "pg_ts_config_map_index"
+DETAIL:  Key (mapcfg, maptokentype, mapseqno)=(435878, 2, 1) already exists.
+> alter text search configuration c1 alter mapping for word replace simple with ispell;
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'c1' order by 2, 3;
+c1|1|1|simple
+c1|1|2|english_stem
+c1|1|3|simple
+c1|2|1|ispell
+c1|2|2|english_stem
+c1|2|3|ispell
+> alter text search configuration c1 alter mapping replace simple with ispell;
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'c1' order by 2, 3;
+c1|1|1|ispell
+c1|1|2|english_stem
+c1|1|3|ispell
+c1|2|1|ispell
+c1|2|2|english_stem
+c1|2|3|ispell
+> select count(*) from pg_depend where classid = 'pg_ts_config'::regclass and objid = (select oid from pg_ts_config where cfgname = 'c1');
+3
+> create text search configuration c3 ();
+ERROR:  syntax error at or near ")"
+> create text search dictionary d1 ();
+ERROR:  syntax error at or near ")"
+> create text search dictionary d1 (dictfile = x);
+ERROR:  text search template is required
+> create text search dictionary d1 (template = nope);
+ERROR:  text search template "nope" does not exist
+> create text search dictionary d1 (template = simple, nope = 1);
+ERROR:  unrecognized simple dictionary parameter: "nope"
+> create text search dictionary d1 (template = simple, accept = false, stopwords = 'english');
+> create text search dictionary d1 (template = simple);
+ERROR:  duplicate key value violates unique constraint "pg_ts_dict_dictname_index"
+DETAIL:  Key (dictname, dictnamespace)=(d1, 435862) already exists.
+> create text search dictionary d2 (template = simple, accept = 1);
+> create text search dictionary d3 (template = simple, accept = 'true');
+> create text search dictionary d4 (template = simple, accept = 7);
+ERROR:  accept requires a Boolean value
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+d1|t|t|simple|accept = 'false', stopwords = 'english'
+d2|t|t|simple|accept = 1
+d3|t|t|simple|accept = 'true'
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_invalid_3|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+synonym|t|t|synonym|synonyms = 'synonym_sample', casesensitive = 'off'
+thesaurus|t|t|thesaurus|dictfile = 'thesaurus_sample', dictionary = 'english_stem'
+> alter text search dictionary d1 (accept);
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+d1|t|t|simple|stopwords = 'english'
+d2|t|t|simple|accept = 1
+d3|t|t|simple|accept = 'true'
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_invalid_3|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+synonym|t|t|synonym|synonyms = 'synonym_sample', casesensitive = 'off'
+thesaurus|t|t|thesaurus|dictfile = 'thesaurus_sample', dictionary = 'english_stem'
+> alter text search dictionary d1 (accept = off, stopwords);
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+d1|t|t|simple|accept = 'off'
+d2|t|t|simple|accept = 1
+d3|t|t|simple|accept = 'true'
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_invalid_3|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+synonym|t|t|synonym|synonyms = 'synonym_sample', casesensitive = 'off'
+thesaurus|t|t|thesaurus|dictfile = 'thesaurus_sample', dictionary = 'english_stem'
+> alter text search dictionary d1 (template = simple);
+ERROR:  unrecognized simple dictionary parameter: "template"
+> alter text search dictionary nope (accept = off);
+ERROR:  text search dictionary "nope" does not exist
+> alter text search dictionary d1 (stopwords = 'a\b''c');
+ERROR:  invalid text search configuration file name "a\b'c"
+> alter text search dictionary d1 (accept);
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+d1|t|t|simple|
+d2|t|t|simple|accept = 1
+d3|t|t|simple|accept = 'true'
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_invalid_3|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+synonym|t|t|synonym|synonyms = 'synonym_sample', casesensitive = 'off'
+thesaurus|t|t|thesaurus|dictfile = 'thesaurus_sample', dictionary = 'english_stem'
+> create text search template t1 (init = dsimple_init, lexize = dsimple_lexize);
+> create text search template t1 (lexize = dsimple_lexize);
+ERROR:  duplicate key value violates unique constraint "pg_ts_template_tmplname_index"
+DETAIL:  Key (tmplname, tmplnamespace)=(t1, 435862) already exists.
+> create text search template t2 (init = dsimple_init);
+ERROR:  text search template lexize method is required
+> create text search template t2 (init = int4pl, lexize = dsimple_lexize);
+ERROR:  function int4pl(internal) does not exist
+> create text search template t2 (init = dsimple_init, lexize = nope);
+ERROR:  function nope(internal, internal, internal, internal) does not exist
+> create text search template t2 (init = ts_typanalyze, lexize = dsimple_lexize);
+ERROR:  function ts_typanalyze(internal) should return type internal
+> create text search template t2 ("Init" = dsimple_init, lexize = dsimple_lexize);
+ERROR:  text search template parameter "Init" not recognized
+> create text search template t3 (lexize = dsimple_lexize);
+> create text search dictionary d5 (template = t3, a = 1);
+ERROR:  text search template "t3" does not accept options
+> create text search dictionary d5 (template = t3);
+> create text search dictionary d6 (template = t1, accept = no, stopwords = english);
+ERROR:  accept requires a Boolean value
+> create text search dictionary d6 (template = t1, accept = false, stopwords = english);
+> select tmplname, tmplinit::regproc, tmpllexize::regproc from pg_ts_template where tmplnamespace = 'lane'::regnamespace order by 1;
+t1|dsimple_init|dsimple_lexize
+t3|-|dsimple_lexize
+> select count(*) from pg_depend where classid = 'pg_ts_template'::regclass and objid = (select oid from pg_ts_template where tmplname = 't1');
+1
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+d1|t|t|simple|
+d2|t|t|simple|accept = 1
+d3|t|t|simple|accept = 'true'
+d5|t|t|t3|
+d6|t|t|t1|accept = 'false', stopwords = 'english'
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_invalid_3|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+synonym|t|t|synonym|synonyms = 'synonym_sample', casesensitive = 'off'
+thesaurus|t|t|thesaurus|dictfile = 'thesaurus_sample', dictionary = 'english_stem'
+> select ts_lexize('d6', 'the'), ts_lexize('d6', 'YeS');
+{}|
+> create text search parser p1 (start = prsd_start, gettoken = prsd_nexttoken, end = prsd_end, lextypes = prsd_lextype, headline = prsd_headline);
+> create text search parser p1 (start = prsd_start, gettoken = prsd_nexttoken, end = prsd_end, lextypes = prsd_lextype);
+ERROR:  duplicate key value violates unique constraint "pg_ts_parser_prsname_index"
+DETAIL:  Key (prsname, prsnamespace)=(p1, 435862) already exists.
+> create text search parser p2 (start = prsd_start, gettoken = prsd_nexttoken, end = prsd_end, lextypes = prsd_lextype);
+> create text search parser p3 (start = prsd_start, gettoken = prsd_nexttoken, end = prsd_end);
+ERROR:  text search parser lextypes method is required
+> create text search parser p3 (start = prsd_start, gettoken = prsd_nexttoken, lextypes = prsd_lextype);
+ERROR:  text search parser end method is required
+> create text search parser p3 (start = prsd_start, lextypes = prsd_lextype, end = prsd_end);
+ERROR:  text search parser gettoken method is required
+> create text search parser p3 (gettoken = prsd_nexttoken, end = prsd_end, lextypes = prsd_lextype);
+ERROR:  text search parser start method is required
+> create text search parser p3 (start = prsd_end);
+ERROR:  function prsd_end(internal, integer) does not exist
+> create text search parser p3 ("Start" = prsd_start);
+ERROR:  text search parser parameter "Start" not recognized
+> create text search parser p3 (end = prsd_lextype);
+ERROR:  function prsd_lextype(internal) should return type void
+> select prsname, prsstart::regproc, prstoken::regproc, prsend::regproc, prsheadline::regproc, prslextype::regproc from pg_ts_parser where prsnamespace = 'lane'::regnamespace order by 1;
+p1|prsd_start|prsd_nexttoken|prsd_end|prsd_headline|prsd_lextype
+p2|prsd_start|prsd_nexttoken|prsd_end|-|prsd_lextype
+> select count(*) from pg_depend where classid = 'pg_ts_parser'::regclass and objid = (select oid from pg_ts_parser where prsname = 'p1');
+1
+> create text search configuration c4 (parser = p2);
+> alter text search configuration c4 add mapping for word with d6;
+> select to_tsvector('c4', 'Énorme the word');
+
+> drop text search parser p2;
+ERROR:  cannot drop text search parser p2 because other objects depend on it
+DETAIL:  text search configuration c4 depends on text search parser p2
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> drop text search dictionary d6;
+ERROR:  cannot drop text search dictionary d6 because other objects depend on it
+DETAIL:  text search configuration c4 depends on text search dictionary d6
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> drop text search template t1;
+ERROR:  cannot drop text search template t1 because other objects depend on it
+DETAIL:  text search dictionary d6 depends on text search template t1
+text search configuration c4 depends on text search dictionary d6
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> comment on text search configuration c4 is 'four';
+> select description from pg_description where classoid = 'pg_ts_config'::regclass and objoid = (select oid from pg_ts_config where cfgname = 'c4');
+four
+> \as g_t
+> create text search dictionary e1 (template = simple);
+ERROR:  permission denied for schema lane
+> create text search configuration e1 (copy = simple);
+ERROR:  permission denied for schema lane
+> create text search parser e1 (start = prsd_start);
+ERROR:  must be superuser to create text search parsers
+> create text search template e1 (lexize = dsimple_lexize);
+ERROR:  must be superuser to create text search templates
+> alter text search dictionary d6 (accept = true);
+ERROR:  must be owner of text search dictionary d6
+> alter text search configuration c4 drop mapping for word;
+ERROR:  must be owner of text search configuration c4
+> \as
+> alter text search dictionary d6 rename to d7;
+> alter text search dictionary d7 owner to g_t;
+> alter text search configuration c4 owner to g_t;
+> alter text search configuration c4 rename to c5;
+> alter text search template t1 rename to t4;
+> alter text search parser p2 rename to p4;
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+d1|t|t|simple|
+d2|t|t|simple|accept = 1
+d3|t|t|simple|accept = 'true'
+d5|t|t|t3|
+d7|f|t|t4|accept = 'false', stopwords = 'english'
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_invalid_3|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+synonym|t|t|synonym|synonyms = 'synonym_sample', casesensitive = 'off'
+thesaurus|t|t|thesaurus|dictfile = 'thesaurus_sample', dictionary = 'english_stem'
+> select cfgname, (select prsname from pg_ts_parser where oid = cfgparser) from pg_ts_config where cfgnamespace = 'lane'::regnamespace order by 1;
+c1|default
+c2|default
+c5|p4
+hunspell_tst|default
+ispell_tst|default
+synonym_tst|default
+thesaurus_tst|default
+> select tmplname, tmplinit::regproc, tmpllexize::regproc from pg_ts_template where tmplnamespace = 'lane'::regnamespace order by 1;
+t3|-|dsimple_lexize
+t4|dsimple_init|dsimple_lexize
+> select prsname, prsstart::regproc, prstoken::regproc, prsend::regproc, prsheadline::regproc, prslextype::regproc from pg_ts_parser where prsnamespace = 'lane'::regnamespace order by 1;
+p1|prsd_start|prsd_nexttoken|prsd_end|prsd_headline|prsd_lextype
+p4|prsd_start|prsd_nexttoken|prsd_end|-|prsd_lextype
+> alter text search dictionary d7 set schema pg_catalog;
+> alter text search dictionary d7 set schema public;
+> select dictname, dictowner = (select oid from pg_authid where rolname = current_user) as own, dicttemplate::text = (select oid::text from pg_ts_template where oid = dicttemplate) as t, (select tmplname from pg_ts_template where oid = dicttemplate), dictinitoption from pg_ts_dict where dictnamespace = 'lane'::regnamespace order by 1;
+d1|t|t|simple|
+d2|t|t|simple|accept = 1
+d3|t|t|simple|accept = 'true'
+d5|t|t|t3|
+hunspell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'hunspell_sample'
+hunspell_invalid_1|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'ispell_sample'
+hunspell_invalid_2|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_num'
+hunspell_invalid_3|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'ispell_sample'
+hunspell_long|t|t|ispell|dictfile = 'hunspell_sample_long', afffile = 'hunspell_sample_long'
+hunspell_num|t|t|ispell|dictfile = 'hunspell_sample_num', afffile = 'hunspell_sample_num'
+ispell|t|t|ispell|dictfile = 'ispell_sample', afffile = 'ispell_sample'
+synonym|t|t|synonym|synonyms = 'synonym_sample', casesensitive = 'off'
+thesaurus|t|t|thesaurus|dictfile = 'thesaurus_sample', dictionary = 'english_stem'
+> drop text search template t4 cascade;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to text search dictionary public.d7
+drop cascades to text search configuration c5
+> select c.cfgname, m.maptokentype, m.mapseqno, d.dictname from pg_ts_config_map m join pg_ts_config c on c.oid = m.mapcfg join pg_ts_dict d on d.oid = m.mapdict where c.cfgnamespace = 'lane'::regnamespace and c.cfgname = 'c5' order by 2, 3;
+> drop text search configuration c5;
+ERROR:  text search configuration "c5" does not exist
+> select count(*) from pg_ts_config_map where mapcfg not in (select oid from pg_ts_config);
+0
+> drop text search parser p4, p1;
+> drop text search configuration if exists c5;
+NOTICE:  text search configuration "c5" does not exist, skipping
+> select cfgname, (select prsname from pg_ts_parser where oid = cfgparser) from pg_ts_config where cfgnamespace = 'lane'::regnamespace order by 1;
+c1|default
+c2|default
+hunspell_tst|default
+ispell_tst|default
+synonym_tst|default
+thesaurus_tst|default
+> select prsname, prsstart::regproc, prstoken::regproc, prsend::regproc, prsheadline::regproc, prslextype::regproc from pg_ts_parser where prsnamespace = 'lane'::regnamespace order by 1;

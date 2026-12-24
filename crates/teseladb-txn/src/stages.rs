@@ -2,6 +2,8 @@
 
 use teseladb_range::host::TxnOp;
 use teseladb_range::intents::RecordOp;
+use teseladb_range::rows::RowOp;
+use teseladb_range::rows::record::RecordChange;
 use teseladb_stages::Stage;
 
 /// The stage a request `op` of a coordinator is timed as; `None` for the requests of readers and
@@ -17,6 +19,7 @@ pub fn stage_of(op: &TxnOp) -> Option<Stage> {
         TxnOp::EndTxn { op: RecordOp::Commit { .. } | RecordOp::Abort { .. }, .. } => {
             Some(Stage::TxnEnd)
         }
+        TxnOp::Rows(op) => stage_of_rows(op),
         TxnOp::EndTxn { op: RecordOp::Heartbeat { .. } | RecordOp::Resolved, .. }
         | TxnOp::DecideOnePhase { .. }
         | TxnOp::PushTxn { .. }
@@ -24,6 +27,26 @@ pub fn stage_of(op: &TxnOp) -> Option<Stage> {
         | TxnOp::PushByRead { .. }
         | TxnOp::ReadRecord { .. }
         | TxnOp::ForgetRecord { .. } => None,
+    }
+}
+
+/// The stage a request of the rows of SQL is timed as.
+fn stage_of_rows(op: &RowOp) -> Option<Stage> {
+    match op {
+        RowOp::Write { .. } => Some(Stage::TxnIntents),
+        RowOp::Lock { .. } => Some(Stage::TxnLock),
+        RowOp::Release { .. } => Some(Stage::TxnResolve),
+        RowOp::Refresh { .. } => Some(Stage::TxnCheck),
+        RowOp::Record { op: RecordChange::Begin { .. }, .. } => Some(Stage::TxnBegin),
+        RowOp::Record { op: RecordChange::Heartbeat { .. }, .. }
+        | RowOp::Peek { .. }
+        | RowOp::Wait { .. }
+        | RowOp::Waiting { .. }
+        | RowOp::Ahead { .. }
+        | RowOp::Next { .. }
+        | RowOp::Last { .. }
+        | RowOp::Set { .. } => None,
+        RowOp::Record { .. } => Some(Stage::TxnEnd),
     }
 }
 

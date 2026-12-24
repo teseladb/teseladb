@@ -1,0 +1,163 @@
+CREATE TABLE OID_TBL(f1 oid);
+%=
+%%
+INSERT INTO OID_TBL(f1) VALUES ('1234');
+%=
+%%
+INSERT INTO OID_TBL(f1) VALUES ('1235');
+%=
+%%
+INSERT INTO OID_TBL(f1) VALUES ('987');
+%=
+%%
+INSERT INTO OID_TBL(f1) VALUES ('-1040');
+%=
+%%
+INSERT INTO OID_TBL(f1) VALUES ('99999999');
+%=
+%%
+INSERT INTO OID_TBL(f1) VALUES ('5     ');
+%=
+%%
+INSERT INTO OID_TBL(f1) VALUES ('   10  ');
+%=
+%%
+INSERT INTO OID_TBL(f1) VALUES ('	  15 	  ');
+%=
+%%
+INSERT INTO OID_TBL(f1) VALUES ('');
+%=
+!22P02 invalid input syntax for type oid: ""
+%%
+INSERT INTO OID_TBL(f1) VALUES ('    ');
+%=
+!22P02 invalid input syntax for type oid: "    "
+%%
+INSERT INTO OID_TBL(f1) VALUES ('asdfasd');
+%=
+!22P02 invalid input syntax for type oid: "asdfasd"
+%%
+INSERT INTO OID_TBL(f1) VALUES ('99asdfasd');
+%=
+!22P02 invalid input syntax for type oid: "99asdfasd"
+%%
+INSERT INTO OID_TBL(f1) VALUES ('5    d');
+%=
+!22P02 invalid input syntax for type oid: "5    d"
+%%
+INSERT INTO OID_TBL(f1) VALUES ('    5d');
+%=
+!22P02 invalid input syntax for type oid: "    5d"
+%%
+INSERT INTO OID_TBL(f1) VALUES ('5    5');
+%=
+!22P02 invalid input syntax for type oid: "5    5"
+%%
+INSERT INTO OID_TBL(f1) VALUES (' - 500');
+%=
+!22P02 invalid input syntax for type oid: " - 500"
+%%
+INSERT INTO OID_TBL(f1) VALUES ('32958209582039852935');
+%=
+!22003 value "32958209582039852935" is out of range for type oid
+%%
+INSERT INTO OID_TBL(f1) VALUES ('-23582358720398502385');
+%=
+!22003 value "-23582358720398502385" is out of range for type oid
+%%
+SELECT * FROM OID_TBL;
+%=
+1234
+1235
+987
+4294966256
+99999999
+5
+10
+15
+%%
+SELECT pg_input_is_valid('1234', 'oid');
+%=
+t
+%%
+SELECT pg_input_is_valid('01XYZ', 'oid');
+%=
+f
+%%
+SELECT * FROM pg_input_error_info('01XYZ', 'oid');
+%=
+invalid input syntax for type oid: "01XYZ"|<null>|<null>|22P02
+%%
+SELECT pg_input_is_valid('9999999999', 'oid');
+%=
+f
+%%
+SELECT * FROM pg_input_error_info('9999999999', 'oid');
+%=
+value "9999999999" is out of range for type oid|<null>|<null>|22003
+%%
+SELECT pg_input_is_valid(' 1 2  4 ', 'oidvector');
+%=
+t
+%%
+SELECT pg_input_is_valid('01 01XYZ', 'oidvector');
+%=
+f
+%%
+SELECT * FROM pg_input_error_info('01 01XYZ', 'oidvector');
+%=
+invalid input syntax for type oid: "XYZ"|<null>|<null>|22P02
+%%
+SELECT pg_input_is_valid('01 9999999999', 'oidvector');
+%=
+f
+%%
+SELECT * FROM pg_input_error_info('01 9999999999', 'oidvector');
+%=
+value "9999999999" is out of range for type oid|<null>|<null>|22003
+%%
+SELECT o.* FROM OID_TBL o WHERE o.f1 = 1234;
+%=
+1234
+%%
+SELECT o.* FROM OID_TBL o WHERE o.f1 <> '1234';
+%=
+1235
+987
+4294966256
+99999999
+5
+10
+15
+%%
+SELECT o.* FROM OID_TBL o WHERE o.f1 <= '1234';
+%=
+1234
+987
+5
+10
+15
+%%
+SELECT o.* FROM OID_TBL o WHERE o.f1 < '1234';
+%=
+987
+5
+10
+15
+%%
+SELECT o.* FROM OID_TBL o WHERE o.f1 >= '1234';
+%=
+1234
+1235
+4294966256
+99999999
+%%
+SELECT o.* FROM OID_TBL o WHERE o.f1 > '1234';
+%=
+1235
+4294966256
+99999999
+%%
+DROP TABLE OID_TBL;
+%=
+%%

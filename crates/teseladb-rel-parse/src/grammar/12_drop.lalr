@@ -1,0 +1,776 @@
+// Operator classes, DROP, COMMENT and FETCH.
+
+%type <Node> CreateOpClassStmt
+CreateOpClassStmt
+    : CREATE OPERATOR CLASS any_name opt_default FOR TYPE_P Typename USING name opt_opfamily AS
+        opclass_item_list
+        {
+            Some(
+                CreateOpClassStmt {
+                    opclassname: $4,
+                    is_default: $5,
+                    datatype: $8,
+                    amname: $10,
+                    opfamilyname: $11,
+                    items: $13,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <List> opclass_item_list
+opclass_item_list
+    : opclass_item { vec![$1.unwrap_or_default()] }
+    | opclass_item_list ',' opclass_item { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <Node> opclass_item
+opclass_item
+    : OPERATOR Iconst any_operator opclass_purpose
+        {
+            let mut n = CreateOpClassItem::default();
+            let owa = ObjectWithArgs { objname: $3, ..ObjectWithArgs::default() };
+            n.itemtype = OPCLASS_ITEM_OPERATOR;
+            n.name = Some(Box::new(owa));
+            n.number = $2;
+            n.order_family = $4;
+            Some(n.into())
+        }
+    | OPERATOR Iconst operator_with_argtypes opclass_purpose
+        {
+            Some(
+                CreateOpClassItem {
+                    itemtype: OPCLASS_ITEM_OPERATOR,
+                    name: $3,
+                    number: $2,
+                    order_family: $4,
+                    ..CreateOpClassItem::default()
+                }
+                .into(),
+            )
+        }
+    | FUNCTION Iconst function_with_argtypes
+        {
+            Some(
+                CreateOpClassItem {
+                    itemtype: OPCLASS_ITEM_FUNCTION,
+                    name: $3,
+                    number: $2,
+                    ..CreateOpClassItem::default()
+                }
+                .into(),
+            )
+        }
+    | FUNCTION Iconst '(' type_list ')' function_with_argtypes
+        {
+            Some(
+                CreateOpClassItem {
+                    itemtype: OPCLASS_ITEM_FUNCTION,
+                    name: $6,
+                    number: $2,
+                    class_args: $4,
+                    ..CreateOpClassItem::default()
+                }
+                .into(),
+            )
+        }
+    | STORAGE Typename
+        {
+            Some(
+                CreateOpClassItem {
+                    itemtype: OPCLASS_ITEM_STORAGETYPE,
+                    storedtype: $2,
+                    ..CreateOpClassItem::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Bool> opt_default
+opt_default
+    : DEFAULT { true }
+    | %empty { false }
+    ;
+
+%type <List> opt_opfamily
+opt_opfamily
+    : FAMILY any_name { $2 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> opclass_purpose
+opclass_purpose
+    : FOR SEARCH { Vec::new() }
+    | FOR ORDER BY any_name { $4 }
+    | %empty { Vec::new() }
+    ;
+
+%type <Node> CreateOpFamilyStmt
+CreateOpFamilyStmt
+    : CREATE OPERATOR FAMILY any_name USING name
+        { Some(CreateOpFamilyStmt { opfamilyname: $4, amname: $6 }.into()) }
+    ;
+
+%type <Node> AlterOpFamilyStmt
+AlterOpFamilyStmt
+    : ALTER OPERATOR FAMILY any_name USING name ADD_P opclass_item_list
+        {
+            Some(
+                AlterOpFamilyStmt {
+                    opfamilyname: $4,
+                    amname: $6,
+                    items: $8,
+                    ..AlterOpFamilyStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER OPERATOR FAMILY any_name USING name DROP opclass_drop_list
+        {
+            Some(
+                AlterOpFamilyStmt { opfamilyname: $4, amname: $6, is_drop: true, items: $8 }
+                    .into(),
+            )
+        }
+    ;
+
+%type <List> opclass_drop_list
+opclass_drop_list
+    : opclass_drop { vec![$1.unwrap_or_default()] }
+    | opclass_drop_list ',' opclass_drop { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <Node> opclass_drop
+opclass_drop
+    : OPERATOR Iconst '(' type_list ')'
+        {
+            Some(
+                CreateOpClassItem {
+                    itemtype: OPCLASS_ITEM_OPERATOR,
+                    number: $2,
+                    class_args: $4,
+                    ..CreateOpClassItem::default()
+                }
+                .into(),
+            )
+        }
+    | FUNCTION Iconst '(' type_list ')'
+        {
+            Some(
+                CreateOpClassItem {
+                    itemtype: OPCLASS_ITEM_FUNCTION,
+                    number: $2,
+                    class_args: $4,
+                    ..CreateOpClassItem::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> DropOpClassStmt
+DropOpClassStmt
+    : DROP OPERATOR CLASS any_name USING name opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    objects: vec![Node::List(lcons(string($6), $4))],
+                    remove_type: ObjectType::ObjectOpclass,
+                    behavior: $7,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP OPERATOR CLASS IF_P EXISTS any_name USING name opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    objects: vec![Node::List(lcons(string($8), $6))],
+                    remove_type: ObjectType::ObjectOpclass,
+                    behavior: $9,
+                    missing_ok: true,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> DropOpFamilyStmt
+DropOpFamilyStmt
+    : DROP OPERATOR FAMILY any_name USING name opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    objects: vec![Node::List(lcons(string($6), $4))],
+                    remove_type: ObjectType::ObjectOpfamily,
+                    behavior: $7,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP OPERATOR FAMILY IF_P EXISTS any_name USING name opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    objects: vec![Node::List(lcons(string($8), $6))],
+                    remove_type: ObjectType::ObjectOpfamily,
+                    behavior: $9,
+                    missing_ok: true,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> DropOwnedStmt
+DropOwnedStmt
+    : DROP OWNED BY role_list opt_drop_behavior { Some(DropOwnedStmt { roles: $4, behavior: $5 }.into()) }
+    ;
+
+%type <Node> ReassignOwnedStmt
+ReassignOwnedStmt
+    : REASSIGN OWNED BY role_list TO RoleSpec { Some(ReassignOwnedStmt { roles: $4, newrole: $6 }.into()) }
+    ;
+
+%type <Node> DropStmt
+DropStmt
+    : DROP object_type_any_name IF_P EXISTS any_name_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: $2,
+                    missing_ok: true,
+                    objects: $5,
+                    behavior: $6,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP object_type_any_name any_name_list opt_drop_behavior
+        {
+            Some(
+                DropStmt { remove_type: $2, objects: $3, behavior: $4, ..DropStmt::default() }
+                    .into(),
+            )
+        }
+    | DROP drop_type_name IF_P EXISTS name_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: $2,
+                    missing_ok: true,
+                    objects: $5,
+                    behavior: $6,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP drop_type_name name_list opt_drop_behavior
+        {
+            Some(
+                DropStmt { remove_type: $2, objects: $3, behavior: $4, ..DropStmt::default() }
+                    .into(),
+            )
+        }
+    | DROP object_type_name_on_any_name name ON any_name opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: $2,
+                    objects: vec![Node::List(append($5, string($3)))],
+                    behavior: $6,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP object_type_name_on_any_name IF_P EXISTS name ON any_name opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: $2,
+                    objects: vec![Node::List(append($7, string($5)))],
+                    behavior: $8,
+                    missing_ok: true,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP TYPE_P type_name_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectType,
+                    objects: $3,
+                    behavior: $4,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP TYPE_P IF_P EXISTS type_name_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectType,
+                    missing_ok: true,
+                    objects: $5,
+                    behavior: $6,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP DOMAIN_P type_name_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectDomain,
+                    objects: $3,
+                    behavior: $4,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP DOMAIN_P IF_P EXISTS type_name_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectDomain,
+                    missing_ok: true,
+                    objects: $5,
+                    behavior: $6,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP INDEX CONCURRENTLY any_name_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectIndex,
+                    objects: $4,
+                    behavior: $5,
+                    concurrent: true,
+                    ..DropStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP INDEX CONCURRENTLY IF_P EXISTS any_name_list opt_drop_behavior
+        {
+            Some(
+                DropStmt {
+                    remove_type: ObjectType::ObjectIndex,
+                    missing_ok: true,
+                    objects: $6,
+                    behavior: $7,
+                    concurrent: true,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <ObjectType> object_type_any_name
+object_type_any_name
+    : TABLE { ObjectType::ObjectTable }
+    | SEQUENCE { ObjectType::ObjectSequence }
+    | VIEW { ObjectType::ObjectView }
+    | MATERIALIZED VIEW { ObjectType::ObjectMatview }
+    | INDEX { ObjectType::ObjectIndex }
+    | FOREIGN TABLE { ObjectType::ObjectForeignTable }
+    | COLLATION { ObjectType::ObjectCollation }
+    | CONVERSION_P { ObjectType::ObjectConversion }
+    | STATISTICS { ObjectType::ObjectStatisticExt }
+    | TEXT_P SEARCH PARSER { ObjectType::ObjectTsparser }
+    | TEXT_P SEARCH DICTIONARY { ObjectType::ObjectTsdictionary }
+    | TEXT_P SEARCH TEMPLATE { ObjectType::ObjectTstemplate }
+    | TEXT_P SEARCH CONFIGURATION { ObjectType::ObjectTsconfiguration }
+    ;
+
+%type <ObjectType> object_type_name
+object_type_name
+    : drop_type_name { $1 }
+    | DATABASE { ObjectType::ObjectDatabase }
+    | ROLE { ObjectType::ObjectRole }
+    | SUBSCRIPTION { ObjectType::ObjectSubscription }
+    | TABLESPACE { ObjectType::ObjectTablespace }
+    ;
+
+%type <ObjectType> drop_type_name
+drop_type_name
+    : ACCESS METHOD { ObjectType::ObjectAccessMethod }
+    | EVENT TRIGGER { ObjectType::ObjectEventTrigger }
+    | EXTENSION { ObjectType::ObjectExtension }
+    | FOREIGN DATA_P WRAPPER { ObjectType::ObjectFdw }
+    | opt_procedural LANGUAGE { ObjectType::ObjectLanguage }
+    | PUBLICATION { ObjectType::ObjectPublication }
+    | SCHEMA { ObjectType::ObjectSchema }
+    | SERVER { ObjectType::ObjectForeignServer }
+    ;
+
+%type <ObjectType> object_type_name_on_any_name
+object_type_name_on_any_name
+    : POLICY { ObjectType::ObjectPolicy }
+    | RULE { ObjectType::ObjectRule }
+    | TRIGGER { ObjectType::ObjectTrigger }
+    ;
+
+%type <List> any_name_list
+any_name_list
+    : any_name { vec![Node::List($1)] }
+    | any_name_list ',' any_name { append($1, Node::List($3)) }
+    ;
+
+%type <List> any_name
+any_name
+    : ColId { vec![string($1)] }
+    | ColId attrs { lcons(string($1), $2) }
+    ;
+
+%type <List> attrs
+attrs
+    : '.' attr_name { vec![string($2)] }
+    | attrs '.' attr_name { append($1, string($3)) }
+    ;
+
+%type <List> type_name_list
+type_name_list
+    : Typename { vec![elem($1)] }
+    | type_name_list ',' Typename { append($1, elem($3)) }
+    ;
+
+%type <Node> TruncateStmt
+TruncateStmt
+    : TRUNCATE opt_table relation_expr_list opt_restart_seqs opt_drop_behavior
+        { Some(TruncateStmt { relations: $3, restart_seqs: $4, behavior: $5 }.into()) }
+    ;
+
+%type <Bool> opt_restart_seqs
+opt_restart_seqs
+    : CONTINUE_P IDENTITY_P { false }
+    | RESTART IDENTITY_P { true }
+    | %empty { false }
+    ;
+
+%type <Node> CommentStmt
+CommentStmt
+    : COMMENT ON object_type_any_name any_name IS comment_text
+        { Some(CommentStmt { objtype: $3, object: list_node($4), comment: $6 }.into()) }
+    | COMMENT ON COLUMN any_name IS comment_text
+        {
+            Some(
+                CommentStmt {
+                    objtype: ObjectType::ObjectColumn,
+                    object: list_node($4),
+                    comment: $6,
+                }
+                .into(),
+            )
+        }
+    | COMMENT ON object_type_name name IS comment_text
+        { Some(CommentStmt { objtype: $3, object: Some(string($4)), comment: $6 }.into()) }
+    | COMMENT ON TYPE_P Typename IS comment_text
+        {
+            Some(
+                CommentStmt {
+                    objtype: ObjectType::ObjectType,
+                    object: $4.map(|n| (*n).into()),
+                    comment: $6,
+                }
+                .into(),
+            )
+        }
+    | COMMENT ON DOMAIN_P Typename IS comment_text
+        {
+            Some(
+                CommentStmt {
+                    objtype: ObjectType::ObjectDomain,
+                    object: $4.map(|n| (*n).into()),
+                    comment: $6,
+                }
+                .into(),
+            )
+        }
+    | COMMENT ON AGGREGATE aggregate_with_argtypes IS comment_text
+        {
+            Some(
+                CommentStmt {
+                    objtype: ObjectType::ObjectAggregate,
+                    object: $4.map(|n| (*n).into()),
+                    comment: $6,
+                }
+                .into(),
+            )
+        }
+    | COMMENT ON FUNCTION function_with_argtypes IS comment_text
+        {
+            Some(
+                CommentStmt {
+                    objtype: ObjectType::ObjectFunction,
+                    object: $4.map(|n| (*n).into()),
+                    comment: $6,
+                }
+                .into(),
+            )
+        }
+    | COMMENT ON OPERATOR operator_with_argtypes IS comment_text
+        {
+            Some(
+                CommentStmt {
+                    objtype: ObjectType::ObjectOperator,
+                    object: $4.map(|n| (*n).into()),
+                    comment: $6,
+                }
+                .into(),
+            )
+        }
+    | COMMENT ON CONSTRAINT name ON any_name IS comment_text
+        {
+            Some(
+                CommentStmt {
+                    objtype: ObjectType::ObjectTabconstraint,
+                    object: list_node(append($6, string($4))),
+                    comment: $8,
+                }
+                .into(),
+            )
+        }
+    | COMMENT ON CONSTRAINT name ON DOMAIN_P any_name IS comment_text
+        {
+            Some(
+                CommentStmt {
+                    objtype: ObjectType::ObjectDomconstraint,
+                    object: list_node(vec![type_name_from_list($7).into(), string($4)]),
+                    comment: $9,
+                }
+                .into(),
+            )
+        }
+    | COMMENT ON object_type_name_on_any_name name ON any_name IS comment_text
+        {
+            Some(
+                CommentStmt {
+                    objtype: $3,
+                    object: list_node(append($6, string($4))),
+                    comment: $8,
+                }
+                .into(),
+            )
+        }
+    | COMMENT ON PROCEDURE function_with_argtypes IS comment_text
+        {
+            Some(
+                CommentStmt {
+                    objtype: ObjectType::ObjectProcedure,
+                    object: $4.map(|n| (*n).into()),
+                    comment: $6,
+                }
+                .into(),
+            )
+        }
+    | COMMENT ON ROUTINE function_with_argtypes IS comment_text
+        {
+            Some(
+                CommentStmt {
+                    objtype: ObjectType::ObjectRoutine,
+                    object: $4.map(|n| (*n).into()),
+                    comment: $6,
+                }
+                .into(),
+            )
+        }
+    | COMMENT ON TRANSFORM FOR Typename LANGUAGE name IS comment_text
+        {
+            Some(
+                CommentStmt {
+                    objtype: ObjectType::ObjectTransform,
+                    object: list_node(vec![elem($5), string($7)]),
+                    comment: $9,
+                }
+                .into(),
+            )
+        }
+    | COMMENT ON OPERATOR CLASS any_name USING name IS comment_text
+        {
+            Some(
+                CommentStmt {
+                    objtype: ObjectType::ObjectOpclass,
+                    object: list_node(lcons(string($7), $5)),
+                    comment: $9,
+                }
+                .into(),
+            )
+        }
+    | COMMENT ON OPERATOR FAMILY any_name USING name IS comment_text
+        {
+            Some(
+                CommentStmt {
+                    objtype: ObjectType::ObjectOpfamily,
+                    object: list_node(lcons(string($7), $5)),
+                    comment: $9,
+                }
+                .into(),
+            )
+        }
+    | COMMENT ON LARGE_P OBJECT_P NumericOnly IS comment_text
+        {
+            Some(
+                CommentStmt { objtype: ObjectType::ObjectLargeobject, object: $5, comment: $7 }
+                    .into(),
+            )
+        }
+    | COMMENT ON CAST '(' Typename AS Typename ')' IS comment_text
+        {
+            Some(
+                CommentStmt {
+                    objtype: ObjectType::ObjectCast,
+                    object: list_node(vec![elem($5), elem($7)]),
+                    comment: $10,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Str> comment_text
+comment_text
+    : Sconst { $1 }
+    | NULL_P { None }
+    ;
+
+%type <Node> SecLabelStmt
+SecLabelStmt
+    : SECURITY LABEL opt_provider ON object_type_any_name any_name IS security_label
+        {
+            Some(
+                SecLabelStmt {
+                    provider: $3,
+                    objtype: $5,
+                    object: list_node($6),
+                    label: $8,
+                }
+                .into(),
+            )
+        }
+    | SECURITY LABEL opt_provider ON COLUMN any_name IS security_label
+        {
+            Some(
+                SecLabelStmt {
+                    provider: $3,
+                    objtype: ObjectType::ObjectColumn,
+                    object: list_node($6),
+                    label: $8,
+                }
+                .into(),
+            )
+        }
+    | SECURITY LABEL opt_provider ON object_type_name name IS security_label
+        {
+            Some(
+                SecLabelStmt {
+                    provider: $3,
+                    objtype: $5,
+                    object: Some(string($6)),
+                    label: $8,
+                }
+                .into(),
+            )
+        }
+    | SECURITY LABEL opt_provider ON TYPE_P Typename IS security_label
+        {
+            Some(
+                SecLabelStmt {
+                    provider: $3,
+                    objtype: ObjectType::ObjectType,
+                    object: $6.map(|n| (*n).into()),
+                    label: $8,
+                }
+                .into(),
+            )
+        }
+    | SECURITY LABEL opt_provider ON DOMAIN_P Typename IS security_label
+        {
+            Some(
+                SecLabelStmt {
+                    provider: $3,
+                    objtype: ObjectType::ObjectDomain,
+                    object: $6.map(|n| (*n).into()),
+                    label: $8,
+                }
+                .into(),
+            )
+        }
+    | SECURITY LABEL opt_provider ON AGGREGATE aggregate_with_argtypes IS security_label
+        {
+            Some(
+                SecLabelStmt {
+                    provider: $3,
+                    objtype: ObjectType::ObjectAggregate,
+                    object: $6.map(|n| (*n).into()),
+                    label: $8,
+                }
+                .into(),
+            )
+        }
+    | SECURITY LABEL opt_provider ON FUNCTION function_with_argtypes IS security_label
+        {
+            Some(
+                SecLabelStmt {
+                    provider: $3,
+                    objtype: ObjectType::ObjectFunction,
+                    object: $6.map(|n| (*n).into()),
+                    label: $8,
+                }
+                .into(),
+            )
+        }
+    | SECURITY LABEL opt_provider ON LARGE_P OBJECT_P NumericOnly IS security_label
+        {
+            Some(
+                SecLabelStmt {
+                    provider: $3,
+                    objtype: ObjectType::ObjectLargeobject,
+                    object: $7,
+                    label: $9,
+                }
+                .into(),
+            )
+        }
+    | SECURITY LABEL opt_provider ON PROCEDURE function_with_argtypes IS security_label
+        {
+            Some(
+                SecLabelStmt {
+                    provider: $3,
+                    objtype: ObjectType::ObjectProcedure,
+                    object: $6.map(|n| (*n).into()),
+                    label: $8,
+                }
+                .into(),
+            )
+        }
+    | SECURITY LABEL opt_provider ON ROUTINE function_with_argtypes IS security_label
+        {
+            Some(
+                SecLabelStmt {
+                    provider: $3,
+                    objtype: ObjectType::ObjectRoutine,
+                    object: $6.map(|n| (*n).into()),
+                    label: $8,
+                }
+                .into(),
+            )
+        }
+    ;

@@ -1,0 +1,313 @@
+// CREATE TABLE, its columns, constraints and partitions.
+
+%type <Node> DomainConstraint
+DomainConstraint
+    : CONSTRAINT name DomainConstraintElem
+        {
+            let mut n = cast::<Constraint>($3)?;
+            n.conname = $2;
+            n.location = @1;
+            Some(n.into())
+        }
+    | DomainConstraintElem { $1 }
+    ;
+
+%type <Node> DomainConstraintElem
+DomainConstraintElem
+    : CHECK '(' a_expr ')' ConstraintAttributeSpec
+        {
+            let mut n = Constraint {
+                contype: ConstrType::ConstrCheck,
+                location: @1,
+                raw_expr: $3,
+                ..Constraint::default()
+            };
+            p.cas_bits(
+                $5,
+                @5,
+                "CHECK",
+                CasFlags {
+                    deferrable: None,
+                    initdeferred: None,
+                    is_enforced: None,
+                    not_valid: Some(&mut n.skip_validation),
+                    no_inherit: Some(&mut n.is_no_inherit),
+                },
+            )?;
+            n.is_enforced = true;
+            n.initially_valid = !n.skip_validation;
+            Some(n.into())
+        }
+    | NOT NULL_P ConstraintAttributeSpec
+        {
+            let mut n = Constraint {
+                contype: ConstrType::ConstrNotnull,
+                location: @1,
+                keys: vec![Node::string("value")],
+                ..Constraint::default()
+            };
+            p.cas_bits(
+                $3,
+                @3,
+                "NOT NULL",
+                CasFlags {
+                    deferrable: None,
+                    initdeferred: None,
+                    is_enforced: None,
+                    not_valid: None,
+                    no_inherit: None,
+                },
+            )?;
+            n.initially_valid = true;
+            Some(n.into())
+        }
+    ;
+
+%type <Bool> opt_no_inherit
+opt_no_inherit
+    : NO INHERIT { true }
+    | %empty { false }
+    ;
+
+%type <Bool> opt_without_overlaps
+opt_without_overlaps
+    : WITHOUT OVERLAPS { true }
+    | %empty { false }
+    ;
+
+%type <List> opt_column_list
+opt_column_list
+    : '(' columnList ')' { $2 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> columnList
+columnList
+    : columnElem { vec![$1.unwrap_or_default()] }
+    | columnList ',' columnElem { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <Node> optionalPeriodName
+optionalPeriodName
+    : ',' PERIOD columnElem { $3 }
+    | %empty { None }
+    ;
+
+%type <List> opt_column_and_period_list
+opt_column_and_period_list
+    : '(' columnList optionalPeriodName ')' { vec![Node::List($2), $3.unwrap_or_default()] }
+    | %empty { vec![Node::Null, Node::Null] }
+    ;
+
+%type <Node> columnElem
+columnElem
+    : ColId { Some(string($1)) }
+    ;
+
+%type <List> opt_c_include
+opt_c_include
+    : INCLUDE '(' columnList ')' { $3 }
+    | %empty { Vec::new() }
+    ;
+
+%type <Int> key_match
+key_match
+    : MATCH FULL { i32::from(FKCONSTR_MATCH_FULL) }
+    | MATCH PARTIAL
+        {
+            return Err(p.error(
+                states::FEATURE_NOT_SUPPORTED,
+                "MATCH PARTIAL not yet implemented",
+                @1,
+            ));
+        }
+    | MATCH SIMPLE { i32::from(FKCONSTR_MATCH_SIMPLE) }
+    | %empty { i32::from(FKCONSTR_MATCH_SIMPLE) }
+    ;
+
+%type <List> ExclusionConstraintList
+ExclusionConstraintList
+    : ExclusionConstraintElem { vec![Node::List($1)] }
+    | ExclusionConstraintList ',' ExclusionConstraintElem { append($1, Node::List($3)) }
+    ;
+
+%type <List> ExclusionConstraintElem
+ExclusionConstraintElem
+    : index_elem WITH any_operator { vec![elem($1), Node::List($3)] }
+    | index_elem WITH OPERATOR '(' any_operator ')' { vec![elem($1), Node::List($5)] }
+    ;
+
+%type <Node> OptWhereClause
+OptWhereClause
+    : WHERE '(' a_expr ')' { $3 }
+    | %empty { None }
+    ;
+
+%type <KeyActions> key_actions
+key_actions
+    : key_update
+        {
+            let mut n =
+                KeyActions { update_action: $1, delete_action: Some(Box::new(KeyAction::default())) };
+            need_mut(&mut n.delete_action)?.action = FKCONSTR_ACTION_NOACTION;
+            need_mut(&mut n.delete_action)?.cols = Vec::new();
+            Some(Box::new(n))
+        }
+    | key_delete
+        {
+            let mut n =
+                KeyActions { update_action: Some(Box::new(KeyAction::default())), ..KeyActions::default() };
+            need_mut(&mut n.update_action)?.action = FKCONSTR_ACTION_NOACTION;
+            need_mut(&mut n.update_action)?.cols = Vec::new();
+            n.delete_action = $1;
+            Some(Box::new(n))
+        }
+    | key_update key_delete { Some(Box::new(KeyActions { update_action: $1, delete_action: $2 })) }
+    | key_delete key_update { Some(Box::new(KeyActions { update_action: $2, delete_action: $1 })) }
+    | %empty
+        {
+            let mut n =
+                KeyActions { update_action: Some(Box::new(KeyAction::default())), ..KeyActions::default() };
+            need_mut(&mut n.update_action)?.action = FKCONSTR_ACTION_NOACTION;
+            need_mut(&mut n.update_action)?.cols = Vec::new();
+            n.delete_action = Some(Box::new(KeyAction::default()));
+            need_mut(&mut n.delete_action)?.action = FKCONSTR_ACTION_NOACTION;
+            need_mut(&mut n.delete_action)?.cols = Vec::new();
+            Some(Box::new(n))
+        }
+    ;
+
+%type <KeyAction> key_update
+key_update
+    : ON UPDATE key_action
+        {
+            let action = need($3)?;
+            if !action.cols.is_empty() {
+                return Err(p.error(
+                    states::FEATURE_NOT_SUPPORTED,
+                    format!(
+                        "a column list with {} is only supported for ON DELETE actions",
+                        if action.action == FKCONSTR_ACTION_SETNULL { "SET NULL" } else { "SET DEFAULT" }
+                    ),
+                    @1,
+                ));
+            }
+            Some(action)
+        }
+    ;
+
+%type <KeyAction> key_delete
+key_delete
+    : ON DELETE_P key_action { $3 }
+    ;
+
+%type <KeyAction> key_action
+key_action
+    : NO ACTION { Some(Box::new(KeyAction { action: FKCONSTR_ACTION_NOACTION, ..KeyAction::default() })) }
+    | RESTRICT { Some(Box::new(KeyAction { action: FKCONSTR_ACTION_RESTRICT, ..KeyAction::default() })) }
+    | CASCADE { Some(Box::new(KeyAction { action: FKCONSTR_ACTION_CASCADE, ..KeyAction::default() })) }
+    | SET NULL_P opt_column_list { Some(Box::new(KeyAction { action: FKCONSTR_ACTION_SETNULL, cols: $3 })) }
+    | SET DEFAULT opt_column_list { Some(Box::new(KeyAction { action: FKCONSTR_ACTION_SETDEFAULT, cols: $3 })) }
+    ;
+
+%type <List> OptInherit
+OptInherit
+    : INHERITS '(' qualified_name_list ')' { $3 }
+    | %empty { Vec::new() }
+    ;
+
+%type <PartitionSpec> OptPartitionSpec
+OptPartitionSpec
+    : PartitionSpec { $1 }
+    | %empty { None }
+    ;
+
+%type <PartitionSpec> PartitionSpec
+PartitionSpec
+    : PARTITION BY ColId '(' part_params ')'
+        {
+            Some(Box::new(PartitionSpec {
+                strategy: p.partition_strategy($3, @3)?,
+                part_params: $5,
+                location: @1,
+            }))
+        }
+    ;
+
+%type <List> part_params
+part_params
+    : part_elem { vec![elem($1)] }
+    | part_params ',' part_elem { append($1, elem($3)) }
+    ;
+
+%type <PartitionElem> part_elem
+part_elem
+    : ColId opt_collate opt_qualified_name
+        {
+            Some(Box::new(PartitionElem {
+                name: $1,
+                collation: $2,
+                opclass: $3,
+                location: @1,
+                ..PartitionElem::default()
+            }))
+        }
+    | func_expr_windowless opt_collate opt_qualified_name
+        {
+            Some(Box::new(PartitionElem {
+                expr: $1,
+                collation: $2,
+                opclass: $3,
+                location: @1,
+                ..PartitionElem::default()
+            }))
+        }
+    | '(' a_expr ')' opt_collate opt_qualified_name
+        {
+            Some(Box::new(PartitionElem {
+                expr: $2,
+                collation: $4,
+                opclass: $5,
+                location: @1,
+                ..PartitionElem::default()
+            }))
+        }
+    ;
+
+%type <Str> table_access_method_clause
+table_access_method_clause
+    : USING name { $2 }
+    | %empty { None }
+    ;
+
+%type <List> OptWith
+OptWith
+    : WITH reloptions { $2 }
+    | WITHOUT OIDS { Vec::new() }
+    | %empty { Vec::new() }
+    ;
+
+%type <OnCommitAction> OnCommitOption
+OnCommitOption
+    : ON COMMIT DROP { OnCommitAction::OncommitDrop }
+    | ON COMMIT DELETE_P ROWS { OnCommitAction::OncommitDeleteRows }
+    | ON COMMIT PRESERVE ROWS { OnCommitAction::OncommitPreserveRows }
+    | %empty { OnCommitAction::OncommitNoop }
+    ;
+
+%type <Str> OptTableSpace
+OptTableSpace
+    : TABLESPACE name { $2 }
+    | %empty { None }
+    ;
+
+%type <Str> OptConsTableSpace
+OptConsTableSpace
+    : USING INDEX TABLESPACE name { $4 }
+    | %empty { None }
+    ;
+
+%type <Str> ExistingIndex
+ExistingIndex
+    : USING INDEX name { $3 }
+    ;

@@ -11,7 +11,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use teseladb_io::engine::disk::DiskPlace;
-use teseladb_io::files::BlockingDisk;
 use teseladb_lsm::LsmConfig;
 use teseladb_meta::bootstrap::{DATA_END, DATA_RANGE, DATA_START, data_range_core};
 use teseladb_meta::group0::ReplicaRole;
@@ -242,7 +241,7 @@ fn a_directory_of_another_data_format_refuses_to_start_and_says_so() {
     let Err(err) = start(&dir, 1) else { panic!("a directory of format 1 started") };
     assert!(matches!(err, NodeError::DataFormat { found: 1 }), "{err:?}");
     let text = err.to_string();
-    assert!(text.contains("data format 1") && text.contains(&format!("format {DATA_FORMAT}")));
+    assert!(text.contains("made by TeselaDB 0.x"), "{text}");
     // A later format, and one that is no number, are refused too.
     fs::write(&file, (DATA_FORMAT + 1).to_string()).unwrap();
     assert!(
@@ -255,64 +254,27 @@ fn a_directory_of_another_data_format_refuses_to_start_and_says_so() {
     let n = start(&dir, 1).unwrap();
     assert!(n.wait_ready(READY));
     n.stop();
-    // Format 8, the device log without the HLC bound in its records (D-172), format 9, its
-    // records of version 1 without `FILL` frames, and format 10, its cores' WAL regions without
-    // compression, start and are left in the current format: from then on the log's records carry
-    // them.
-    for older in ["8", "9", "10"] {
+    // Those of the 0.x releases do not, and they are left as they were.
+    for older in ["7", "10", "11"] {
         fs::write(&file, older).unwrap();
-        let n = start(&dir, 1).unwrap();
-        assert!(n.wait_ready(READY));
-        n.stop();
-        assert_eq!(fs::read_to_string(&file).unwrap(), DATA_FORMAT.to_string());
+        let before = files(&dir.0);
+        let Err(err) = start(&dir, 1) else { panic!("a directory of format {older} started") };
+        assert!(err.to_string().contains("made by TeselaDB 0.x"), "{err}");
+        assert_eq!(files(&dir.0), before);
     }
-    assert_eq!(DATA_FORMAT, 11);
 }
 
-/// Puts the cores' WAL back where format 7 kept it, one file per segment under `core-NN/wal`, and
-/// removes the device log.
-fn back_to_per_core_logs(dir: &Dir, cores: u16) {
-    use teseladb_io::device_log::state::LogState;
-    let mut disk = BlockingDisk::open(&dir.0).unwrap();
-    let mut log = LogState::recover(&mut disk, 64 << 20).unwrap();
-    for core in 0..cores {
-        for seq in log.segments_of(core) {
-            let bytes = log.read(&mut disk, core, seq).unwrap();
-            let path = dir.0.join(teseladb_raftlog::paths::wal_segment(core, seq));
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, bytes).unwrap();
+/// Every file of a directory with what it holds.
+fn files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut all = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.extend(files(&path));
+        } else {
+            all.push((path.clone(), fs::read(&path).unwrap()));
         }
     }
-    fs::remove_dir_all(dir.0.join(teseladb_io::device_log::format::DIR)).unwrap();
-    fs::write(dir.0.join(DATA_FORMAT_FILE), "7").unwrap();
-}
-
-#[test]
-fn a_directory_of_format_7_moves_its_logs_to_the_device_log() {
-    // 012 FR-035: the WAL segments of each core go into the device log on the first start.
-    let dir = Dir::new("format-7");
-    let n = start(&dir, 2).unwrap();
-    assert!(n.wait_ready(READY));
-    wait_status(&n, leads);
-    for i in 0..50 {
-        put(&n, i);
-    }
-    n.stop();
-    back_to_per_core_logs(&dir, 2);
-    let n = start(&dir, 2).unwrap();
-    assert!(n.wait_ready(READY));
-    for i in 0..50 {
-        assert_eq!(get(&n, i), Some(value(i)), "document {i}");
-    }
-    n.stop();
-    assert_eq!(fs::read_to_string(dir.0.join(DATA_FORMAT_FILE)).unwrap(), DATA_FORMAT.to_string());
-    for core in 0..2 {
-        let wal = dir.0.join(teseladb_raftlog::paths::wal_dir(core));
-        assert_eq!(fs::read_dir(&wal).map_or(0, Iterator::count), 0, "core {core}");
-    }
-    // And it starts again from the device log alone.
-    let n = start(&dir, 2).unwrap();
-    assert!(n.wait_ready(READY));
-    assert_eq!(get(&n, 49), Some(value(49)));
-    n.stop();
+    all.sort();
+    all
 }

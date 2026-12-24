@@ -541,6 +541,11 @@ impl SharedScan {
         SharedScan { scan: self.scan.with_columns(want) }
     }
 
+    /// The scan taking each data block it may as its rows of SQL (032 FR-013), as the core's [`Scan::with_rows`].
+    pub fn with_rows(self) -> SharedScan {
+        SharedScan { scan: self.scan.with_rows() }
+    }
+
     /// [`SharedScan::next_pruned`] for a scan [`SharedScan::with_columns`]: the next document,
     /// or the next batch of them as the columns of their block.
     pub fn next_columns(

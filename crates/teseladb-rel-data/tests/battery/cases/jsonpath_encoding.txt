@@ -1,0 +1,136 @@
+SELECT getdatabaseencoding();
+%=
+UTF8
+%%
+SELECT '"\u"'::jsonpath;
+%=
+!42601 invalid Unicode escape sequence at or near "\u" of jsonpath input
+%%
+SELECT '"\u00"'::jsonpath;
+%=
+!42601 invalid Unicode escape sequence at or near "\u00" of jsonpath input
+%%
+SELECT '"\u000g"'::jsonpath;
+%=
+!42601 invalid Unicode escape sequence at or near "\u000" of jsonpath input
+%%
+SELECT '"\u0000"'::jsonpath;
+%=
+!22P05 unsupported Unicode escape sequence
+detail \u0000 cannot be converted to text.
+%%
+SELECT '"\uaBcD"'::jsonpath;
+%=
+"ꯍ"
+%%
+select '"\ud83d\ude04\ud83d\udc36"'::jsonpath as correct_in_utf8;
+%=
+"😄🐶"
+%%
+select '"\ud83d\ud83d"'::jsonpath;
+%=
+!22P02 invalid input syntax for type jsonpath
+detail Unicode high surrogate must not follow a high surrogate.
+%%
+select '"\ude04\ud83d"'::jsonpath;
+%=
+!22P02 invalid input syntax for type jsonpath
+detail Unicode low surrogate must follow a high surrogate.
+%%
+select '"\ud83dX"'::jsonpath;
+%=
+!22P02 invalid input syntax for type jsonpath
+detail Unicode low surrogate must follow a high surrogate.
+%%
+select '"\ude04X"'::jsonpath;
+%=
+!22P02 invalid input syntax for type jsonpath
+detail Unicode low surrogate must follow a high surrogate.
+%%
+select '"the Copyright \u00a9 sign"'::jsonpath as correct_in_utf8;
+%=
+"the Copyright © sign"
+%%
+select '"dollar \u0024 character"'::jsonpath as correct_everywhere;
+%=
+"dollar $ character"
+%%
+select '"dollar \\u0024 character"'::jsonpath as not_an_escape;
+%=
+"dollar \\u0024 character"
+%%
+select '"null \u0000 escape"'::jsonpath as not_unescaped;
+%=
+!22P05 unsupported Unicode escape sequence
+detail \u0000 cannot be converted to text.
+%%
+select '"null \\u0000 escape"'::jsonpath as not_an_escape;
+%=
+"null \\u0000 escape"
+%%
+SELECT '$."\u"'::jsonpath;
+%=
+!42601 invalid Unicode escape sequence at or near "\u" of jsonpath input
+%%
+SELECT '$."\u00"'::jsonpath;
+%=
+!42601 invalid Unicode escape sequence at or near "\u00" of jsonpath input
+%%
+SELECT '$."\u000g"'::jsonpath;
+%=
+!42601 invalid Unicode escape sequence at or near "\u000" of jsonpath input
+%%
+SELECT '$."\u0000"'::jsonpath;
+%=
+!22P05 unsupported Unicode escape sequence
+detail \u0000 cannot be converted to text.
+%%
+SELECT '$."\uaBcD"'::jsonpath;
+%=
+$."ꯍ"
+%%
+select '$."\ud83d\ude04\ud83d\udc36"'::jsonpath as correct_in_utf8;
+%=
+$."😄🐶"
+%%
+select '$."\ud83d\ud83d"'::jsonpath;
+%=
+!22P02 invalid input syntax for type jsonpath
+detail Unicode high surrogate must not follow a high surrogate.
+%%
+select '$."\ude04\ud83d"'::jsonpath;
+%=
+!22P02 invalid input syntax for type jsonpath
+detail Unicode low surrogate must follow a high surrogate.
+%%
+select '$."\ud83dX"'::jsonpath;
+%=
+!22P02 invalid input syntax for type jsonpath
+detail Unicode low surrogate must follow a high surrogate.
+%%
+select '$."\ude04X"'::jsonpath;
+%=
+!22P02 invalid input syntax for type jsonpath
+detail Unicode low surrogate must follow a high surrogate.
+%%
+select '$."the Copyright \u00a9 sign"'::jsonpath as correct_in_utf8;
+%=
+$."the Copyright © sign"
+%%
+select '$."dollar \u0024 character"'::jsonpath as correct_everywhere;
+%=
+$."dollar $ character"
+%%
+select '$."dollar \\u0024 character"'::jsonpath as not_an_escape;
+%=
+$."dollar \\u0024 character"
+%%
+select '$."null \u0000 escape"'::jsonpath as not_unescaped;
+%=
+!22P05 unsupported Unicode escape sequence
+detail \u0000 cannot be converted to text.
+%%
+select '$."null \\u0000 escape"'::jsonpath as not_an_escape;
+%=
+$."null \\u0000 escape"
+%%

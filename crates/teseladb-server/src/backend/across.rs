@@ -36,7 +36,7 @@ fn now() -> Nanos {
 }
 
 /// A leader's answer as the coordinator reads it.
-pub(super) fn reply_of(r: RemoteReply) -> Result<Reply, RangeError> {
+pub(crate) fn reply_of(r: RemoteReply) -> Result<Reply, RangeError> {
     match r {
         RemoteReply::Written { ts, result, entry } => {
             Ok(Reply::Mutated { ts, change: Vec::new(), result, entry })
@@ -45,6 +45,7 @@ pub(super) fn reply_of(r: RemoteReply) -> Result<Reply, RangeError> {
         RemoteReply::Intents { ts } => Ok(Reply::Intents { ts }),
         RemoteReply::IntentsApplied { ts } => Ok(Reply::IntentsApplied { ts }),
         RemoteReply::Record(record) => Ok(Reply::Record(record)),
+        RemoteReply::SqlRows(reply) => Ok(Reply::Rows(reply)),
         // What `FindIntents` found (the reaper, 008 record GC).
         RemoteReply::Rows(rows) => {
             Ok(Reply::Batch(rows.into_iter().map(|(k, v)| (k, (0, v))).collect()))
@@ -59,6 +60,9 @@ pub(super) fn reply_of(r: RemoteReply) -> Result<Reply, RangeError> {
         | RemoteReply::DocCount { .. }
         | RemoteReply::DocTally { .. }
         | RemoteReply::Pushed(_)
+        | RemoteReply::Pieces(_)
+        | RemoteReply::RowsWorked(_)
+        | RemoteReply::RowsChanged(_)
         | RemoteReply::Settled
         | RemoteReply::Looked(_) => Err(RangeError::Unavailable),
     }

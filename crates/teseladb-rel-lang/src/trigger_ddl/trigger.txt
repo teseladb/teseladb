@@ -1,0 +1,743 @@
+-- case
+create function f() returns trigger language plpgsql as 'begin return new; end'
+create function g() returns trigger language plpgsql as 'begin return new; end'
+create function no() returns int language plpgsql as 'begin return 1; end'
+create table t (a int, b text, g int generated always as (a * 2) stored)
+create trigger t1 before insert or update on t for each row execute function f()
+create trigger t1 before insert on t for each row execute function f()
+=> ERROR	42710	trigger "t1" for relation "t" already exists
+create or replace trigger t1 after delete on t for each statement execute procedure g('one', 'it''s', 3)
+create trigger t2 before update of b, a on t for each row when (old.a <> new.a) execute function f()
+create trigger t3 before update of a, a on t for each row execute function f()
+=> ERROR	42701	column "a" specified more than once
+create trigger t4 before update of nope on t for each row execute function f()
+=> ERROR	42703	column "nope" of relation "t" does not exist
+create trigger t5 before update of ctid on t for each row execute function f()
+=> ERROR	42703	column "ctid" of relation "t" does not exist
+create trigger t6 before truncate on t for each row execute function f()
+=> ERROR	0A000	TRUNCATE FOR EACH ROW triggers are not supported
+create trigger t7 before truncate on t execute function f()
+create trigger t8 instead of insert on t for each row execute function f()
+=> ERROR	42809	"t" is a table	Tables cannot have INSTEAD OF triggers.
+create trigger t9 before insert on t execute function no()
+=> ERROR	42P17	function no must return type trigger
+create trigger t10 before insert on t execute function missing()
+=> ERROR	42883	function missing() does not exist
+create trigger t11 before insert on nope execute function f()
+=> ERROR	42P01	relation "nope" does not exist
+create trigger t12 before insert or insert on t execute function f()
+=> ERROR	42601	duplicate trigger events specified at or near "insert"			37
+create trigger t13 before insert on pg_class execute function f()
+=> ERROR	42501	permission denied: "pg_class" is a system catalog
+create trigger w1 before insert on t for each row when (new.a > 0) execute function f()
+create trigger w2 before insert on t for each row when (old.a > 0) execute function f()
+=> ERROR	42P17	INSERT trigger's WHEN condition cannot reference OLD values			57
+create trigger w3 before delete on t for each row when (new.a > 0) execute function f()
+=> ERROR	42P17	DELETE trigger's WHEN condition cannot reference NEW values			57
+create trigger w4 before insert on t when (new.a > 0) execute function f()
+=> ERROR	42P17	statement trigger's WHEN condition cannot reference column values			44
+create trigger w5 before insert on t for each row when (new.g > 0) execute function f()
+=> ERROR	42P17	BEFORE trigger's WHEN condition cannot reference NEW generated columns	Column "g" is a generated column.		57
+create trigger w6 before insert on t for each row when (new.tableoid = 0::oid) execute function f()
+=> ERROR	0A000	BEFORE trigger's WHEN condition cannot reference NEW system columns			57
+create trigger w7 after insert on t for each row when (new.tableoid = 0::oid) execute function f()
+create trigger w8 after insert on t for each row when (new.g > 0 and new.b = 'x') execute function f()
+create trigger w9 after insert on t for each row when (new.a) execute function f()
+=> ERROR	42804	argument of WHEN must be type boolean, not type integer			56
+create trigger w12 before insert on t when (true) execute function f()
+create trigger w13 before update on t for each row when (new is not null) execute function f()
+=> ERROR	42P17	BEFORE trigger's WHEN condition cannot reference NEW generated columns	A whole-row reference is used and the table contains generated columns.		58
+\triggers
+=> ROW	t	t1	8	O	f		f	f	3	6f6e650069742773003300
+=> ROW	t	t2	19	O	f		f	f	0		2 1	{OPEXPR :opno 518 :opfuncid 144 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 1 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 1 :varattnosyn 1 :location -1} {VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1}) :location -1}
+=> ROW	t	t7	34	O	f		f	f	0
+=> ROW	t	w1	7	O	f		f	f	0			{OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:0}) :location -1}
+=> ROW	t	w12	6	O	f		f	f	0			{CONST :consttype 16 :consttypmod -1 :constcollid 0 :constlen 1 :constbyval true :location -1 :constvalue bool:true}
+=> ROW	t	w7	5	O	f		f	f	0			{OPEXPR :opno 607 :opfuncid 184 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno -6 :vartype 26 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn -6 :location -1} {RELABELTYPE :arg {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:0} :resulttype 26 :resulttypmod -1 :resultcollid 0 :relabelformat 1 :location -1}) :location -1}
+=> ROW	t	w8	5	O	f		f	f	0			{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 3 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 3 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:0}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 2 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+\depends
+=> ROW	trigger t1 on table t	function g()	n
+=> ROW	trigger t1 on table t	table t	a
+=> ROW	trigger t2 on table t	column a of table t	n
+=> ROW	trigger t2 on table t	column a of table t	n
+=> ROW	trigger t2 on table t	column b of table t	n
+=> ROW	trigger t2 on table t	function f()	n
+=> ROW	trigger t2 on table t	table t	a
+=> ROW	trigger t7 on table t	function f()	n
+=> ROW	trigger t7 on table t	table t	a
+=> ROW	trigger w1 on table t	column a of table t	n
+=> ROW	trigger w1 on table t	function f()	n
+=> ROW	trigger w1 on table t	table t	a
+=> ROW	trigger w12 on table t	function f()	n
+=> ROW	trigger w12 on table t	table t	a
+=> ROW	trigger w7 on table t	column tableoid of table t	n
+=> ROW	trigger w7 on table t	function f()	n
+=> ROW	trigger w7 on table t	table t	a
+=> ROW	trigger w8 on table t	column b of table t	n
+=> ROW	trigger w8 on table t	column g of table t	n
+=> ROW	trigger w8 on table t	function f()	n
+=> ROW	trigger w8 on table t	table t	a
+drop trigger t2 on t
+drop trigger t2 on t
+=> ERROR	42704	trigger "t2" for table "t" does not exist
+drop trigger t1 on nope
+=> ERROR	42P01	relation "nope" does not exist
+\triggers
+=> ROW	t	t1	8	O	f		f	f	3	6f6e650069742773003300
+=> ROW	t	t7	34	O	f		f	f	0
+=> ROW	t	w1	7	O	f		f	f	0			{OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:0}) :location -1}
+=> ROW	t	w12	6	O	f		f	f	0			{CONST :consttype 16 :consttypmod -1 :constcollid 0 :constlen 1 :constbyval true :location -1 :constvalue bool:true}
+=> ROW	t	w7	5	O	f		f	f	0			{OPEXPR :opno 607 :opfuncid 184 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno -6 :vartype 26 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn -6 :location -1} {RELABELTYPE :arg {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:0} :resulttype 26 :resulttypmod -1 :resultcollid 0 :relabelformat 1 :location -1}) :location -1}
+=> ROW	t	w8	5	O	f		f	f	0			{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 3 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 3 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:0}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 2 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+-- case
+create function f() returns trigger language plpgsql as 'begin return null; end'
+create table t (a int)
+create table c () inherits (t)
+create table p (a int) partition by list (a)
+create table p1 partition of p for values in (1)
+create trigger r1 after insert on t referencing new table as n for each statement execute function f()
+create trigger r2 after update on t referencing new table as n old table as o for each row execute function f()
+create trigger r3 after delete on t referencing old table as o for each statement execute function f()
+create trigger r4 after insert on t referencing old table as o for each statement execute function f()
+=> ERROR	42P17	OLD TABLE can only be specified for a DELETE or UPDATE trigger
+create trigger r5 after delete on t referencing new table as o for each statement execute function f()
+=> ERROR	42P17	NEW TABLE can only be specified for an INSERT or UPDATE trigger
+create trigger r6 after insert or update on t referencing new table as n for each statement execute function f()
+=> ERROR	0A000	transition tables cannot be specified for triggers with more than one event
+create trigger r7 after update of a on t referencing new table as n for each statement execute function f()
+=> ERROR	0A000	transition tables cannot be specified for triggers with column lists
+create trigger r8 before update on t referencing new table as n for each statement execute function f()
+=> ERROR	42P17	transition table name can only be specified for an AFTER trigger
+create trigger r9 after truncate on t referencing new table as n for each statement execute function f()
+=> ERROR	0A000	TRUNCATE triggers with transition tables are not supported
+create trigger r10 after update on t referencing new table as n new table as m for each statement execute function f()
+=> ERROR	42P17	NEW TABLE cannot be specified multiple times
+create trigger r11 after update on t referencing old table as n old table as m for each statement execute function f()
+=> ERROR	42P17	OLD TABLE cannot be specified multiple times
+create trigger r12 after update on t referencing old table as n new table as n for each statement execute function f()
+=> ERROR	42P17	OLD TABLE name and NEW TABLE name cannot be the same
+create trigger r13 after update on t referencing old row as n for each row execute function f()
+=> ERROR	0A000	ROW variable naming in the REFERENCING clause is not supported		Use OLD TABLE or NEW TABLE for naming transition tables.
+create trigger r14 after update on c referencing old table as n for each row execute function f()
+=> ERROR	0A000	ROW triggers with transition tables are not supported on inheritance children
+create trigger r15 after update on c referencing old table as n for each statement execute function f()
+create trigger r16 after update on p referencing old table as n for each row execute function f()
+=> ERROR	0A000	"p" is a partitioned table	ROW triggers with transition tables are not supported on partitioned tables.
+create trigger r17 after update on p referencing old table as n for each statement execute function f()
+create trigger r18 after update on p1 referencing old table as n for each row execute function f()
+=> ERROR	0A000	ROW triggers with transition tables are not supported on partitions
+create trigger r19 after update on p1 referencing old table as n for each statement execute function f()
+\triggers
+=> ROW	c	r15	16	O	f		f	f	0				n
+=> ROW	p	r17	16	O	f		f	f	0				n
+=> ROW	p1	r19	16	O	f		f	f	0				n
+=> ROW	t	r1	4	O	f		f	f	0					n
+=> ROW	t	r2	17	O	f		f	f	0				o	n
+=> ROW	t	r3	8	O	f		f	f	0				o
+create table x (a int)
+create trigger r20 after update on x referencing old table as n for each row execute function f()
+alter table x inherit t
+=> ERROR	0A000	trigger "r20" prevents table "x" from becoming an inheritance child	ROW triggers with transition tables are not supported in inheritance hierarchies.
+alter table p attach partition x for values in (2)
+=> ERROR	0A000	trigger "r20" prevents table "x" from becoming a partition	ROW triggers with transition tables are not supported on partitions.
+-- case
+create function f() returns trigger language plpgsql as 'begin return null; end'
+create table t (a int)
+create table o (a int)
+create constraint trigger c1 after insert on t for each row execute function f()
+create constraint trigger c2 after insert or update on t deferrable initially deferred for each row execute function f()
+create constraint trigger c3 after insert on t from o deferrable for each row when (new.a > 1) execute function f()
+create constraint trigger c3 after insert on t from o deferrable for each row when (new.a > 1) execute function f()
+=> ERROR	42710	trigger "c3" for relation "t" already exists
+create or replace constraint trigger c4 after insert on t for each row execute function f()
+=> ERROR	0A000	CREATE OR REPLACE CONSTRAINT TRIGGER is not supported			1
+create or replace trigger c1 after insert on t for each row execute function f()
+=> ERROR	42710	trigger "c1" for relation "t" is a constraint trigger
+create constraint trigger c5 after insert on t from nope for each row execute function f()
+=> ERROR	42P01	relation "nope" does not exist
+create constraint trigger c6 after insert on t not deferrable initially deferred for each row execute function f()
+=> ERROR	42601	constraint declared INITIALLY DEFERRED must be DEFERRABLE			63
+\triggers
+=> ROW	t	c1	5	O	f		f	f	0						t
+=> ROW	t	c2	21	O	f		t	t	0						t
+=> ROW	t	c3	5	O	f		t	f	0			{OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1}			t	o
+\constraints
+=> ROW	t	c1	t		t	0	t			f	f
+=> ROW	t	c2	t		t	0	t			t	t
+=> ROW	t	c3	t		t	0	t			t	f
+\depends
+=> ROW	constraint c1 on table t	trigger c1 on table t	i
+=> ROW	constraint c2 on table t	trigger c2 on table t	i
+=> ROW	constraint c3 on table t	trigger c3 on table t	i
+=> ROW	trigger c1 on table t	function f()	n
+=> ROW	trigger c1 on table t	table t	a
+=> ROW	trigger c2 on table t	function f()	n
+=> ROW	trigger c2 on table t	table t	a
+=> ROW	trigger c3 on table t	column a of table t	n
+=> ROW	trigger c3 on table t	function f()	n
+=> ROW	trigger c3 on table t	table o	a
+=> ROW	trigger c3 on table t	table t	a
+alter trigger c1 on t rename to c9
+drop trigger c2 on t
+\triggers
+=> ROW	t	c3	5	O	f		t	f	0			{OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1}			t	o
+=> ROW	t	c9	5	O	f		f	f	0						t
+\constraints
+=> ROW	t	c1	t		t	0	t			f	f
+=> ROW	t	c3	t		t	0	t			t	f
+drop table o
+\triggers
+=> ROW	t	c9	5	O	f		f	f	0						t
+\constraints
+=> ROW	t	c1	t		t	0	t			f	f
+drop table t
+\triggers
+\constraints
+-- case
+create function f() returns trigger language plpgsql as 'begin return null; end'
+create table t (a int)
+create trigger b1 after insert on t for each row execute function f()
+create trigger b2 after insert on t for each statement execute function f()
+alter trigger b1 on t rename to b2
+=> ERROR	42710	trigger "b2" for relation "t" already exists
+alter trigger b1 on t rename to b1
+alter trigger b1 on t rename to b3
+alter trigger nope on t rename to b4
+=> ERROR	42704	trigger "nope" for table "t" does not exist
+alter trigger nope on nope rename to b4
+=> ERROR	42P01	relation "nope" does not exist
+alter table t disable trigger b3
+alter table t enable always trigger b2
+alter table t enable replica trigger b3
+alter table t enable trigger nope
+=> ERROR	42704	trigger "nope" for table "t" does not exist
+\triggers
+=> ROW	t	b2	4	A	f		f	f	0
+=> ROW	t	b3	5	R	f		f	f	0
+alter table t disable trigger all
+\triggers
+=> ROW	t	b2	4	D	f		f	f	0
+=> ROW	t	b3	5	D	f		f	f	0
+alter table t enable trigger user
+\triggers
+=> ROW	t	b2	4	O	f		f	f	0
+=> ROW	t	b3	5	O	f		f	f	0
+alter trigger b3 on pg_class rename to b4
+=> ERROR	42501	permission denied: "pg_class" is a system catalog
+-- case
+create function f() returns trigger language plpgsql as 'begin return new; end'
+create table p (a int, b text) partition by list (a)
+create table p1 partition of p for values in (1)
+create table q (b text, a int) partition by range (b)
+create table q1 partition of q for values from ('a') to ('m')
+alter table p attach partition q for values in (2)
+create trigger s1 before insert on p execute function f()
+create trigger r1 before insert or update of b on p for each row when (new.a > 1 and new.b = 'x') execute function f('z')
+create trigger r2 after insert on p for each row execute function f()
+create constraint trigger r3 after insert on p deferrable for each row execute function f()
+\triggers
+=> ROW	p	r1	23	O	f		f	f	1	7a00	2	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 2 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	p	r2	5	O	f		f	f	0
+=> ROW	p	r3	5	O	f		t	f	0						t
+=> ROW	p	s1	6	O	f		f	f	0
+=> ROW	p1	r1	23	O	f	p	f	f	1	7a00	2	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 2 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	p1	r2	5	O	f	p	f	f	0
+=> ROW	p1	r3	5	O	f	p	t	f	0						t
+=> ROW	q	r1	23	O	f	p	f	f	1	7a00	1	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 2 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 1 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	q	r2	5	O	f	p	f	f	0
+=> ROW	q	r3	5	O	f	p	t	f	0						t
+=> ROW	q1	r1	23	O	f	q	f	f	1	7a00	1	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 2 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 1 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	q1	r2	5	O	f	q	f	f	0
+=> ROW	q1	r3	5	O	f	q	t	f	0						t
+\constraints
+=> ROW	p	r3	t		t	0	t			t	f
+=> ROW	p1	r3	t		t	0	t			t	f
+=> ROW	q	r3	t		t	0	t			t	f
+=> ROW	q1	r3	t		t	0	t			t	f
+\depends
+=> ROW	column a of table p	table p	i
+=> ROW	column b of table q	table q	i
+=> ROW	constraint r3 on table p	trigger r3 on table p	i
+=> ROW	constraint r3 on table p1	trigger r3 on table p1	i
+=> ROW	constraint r3 on table q	trigger r3 on table q	i
+=> ROW	constraint r3 on table q1	trigger r3 on table q1	i
+=> ROW	table p1	table p	a
+=> ROW	table q	table p	a
+=> ROW	table q1	table q	a
+=> ROW	trigger r1 on table p	column a of table p	n
+=> ROW	trigger r1 on table p	column b of table p	n
+=> ROW	trigger r1 on table p	column b of table p	n
+=> ROW	trigger r1 on table p	function f()	n
+=> ROW	trigger r1 on table p	table p	a
+=> ROW	trigger r1 on table p1	column b of table p1	n
+=> ROW	trigger r1 on table p1	function f()	n
+=> ROW	trigger r1 on table p1	table p1	S
+=> ROW	trigger r1 on table p1	table p1	a
+=> ROW	trigger r1 on table p1	trigger r1 on table p	P
+=> ROW	trigger r1 on table q	column b of table q	n
+=> ROW	trigger r1 on table q	function f()	n
+=> ROW	trigger r1 on table q	table q	S
+=> ROW	trigger r1 on table q	table q	a
+=> ROW	trigger r1 on table q	trigger r1 on table p	P
+=> ROW	trigger r1 on table q1	column b of table q1	n
+=> ROW	trigger r1 on table q1	function f()	n
+=> ROW	trigger r1 on table q1	table q1	S
+=> ROW	trigger r1 on table q1	table q1	a
+=> ROW	trigger r1 on table q1	trigger r1 on table q	P
+=> ROW	trigger r2 on table p	function f()	n
+=> ROW	trigger r2 on table p	table p	a
+=> ROW	trigger r2 on table p1	function f()	n
+=> ROW	trigger r2 on table p1	table p1	S
+=> ROW	trigger r2 on table p1	table p1	a
+=> ROW	trigger r2 on table p1	trigger r2 on table p	P
+=> ROW	trigger r2 on table q	function f()	n
+=> ROW	trigger r2 on table q	table q	S
+=> ROW	trigger r2 on table q	table q	a
+=> ROW	trigger r2 on table q	trigger r2 on table p	P
+=> ROW	trigger r2 on table q1	function f()	n
+=> ROW	trigger r2 on table q1	table q1	S
+=> ROW	trigger r2 on table q1	table q1	a
+=> ROW	trigger r2 on table q1	trigger r2 on table q	P
+=> ROW	trigger r3 on table p	function f()	n
+=> ROW	trigger r3 on table p	table p	a
+=> ROW	trigger r3 on table p1	function f()	n
+=> ROW	trigger r3 on table p1	table p1	S
+=> ROW	trigger r3 on table p1	table p1	a
+=> ROW	trigger r3 on table p1	trigger r3 on table p	P
+=> ROW	trigger r3 on table q	function f()	n
+=> ROW	trigger r3 on table q	table q	S
+=> ROW	trigger r3 on table q	table q	a
+=> ROW	trigger r3 on table q	trigger r3 on table p	P
+=> ROW	trigger r3 on table q1	function f()	n
+=> ROW	trigger r3 on table q1	table q1	S
+=> ROW	trigger r3 on table q1	table q1	a
+=> ROW	trigger r3 on table q1	trigger r3 on table q	P
+=> ROW	trigger s1 on table p	function f()	n
+=> ROW	trigger s1 on table p	table p	a
+create table p3 partition of p for values in (3)
+create table p4 (b text, a int)
+create trigger r2 after insert on p4 for each row execute function f()
+alter table p attach partition p4 for values in (4)
+=> ERROR	42710	trigger "r2" for relation "p4" already exists
+drop trigger r2 on p4
+alter table p attach partition p4 for values in (4)
+\triggers
+=> ROW	p	r1	23	O	f		f	f	1	7a00	2	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 2 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	p	r2	5	O	f		f	f	0
+=> ROW	p	r3	5	O	f		t	f	0						t
+=> ROW	p	s1	6	O	f		f	f	0
+=> ROW	p1	r1	23	O	f	p	f	f	1	7a00	2	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 2 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	p1	r2	5	O	f	p	f	f	0
+=> ROW	p1	r3	5	O	f	p	t	f	0						t
+=> ROW	p3	r1	23	O	f	p	f	f	1	7a00	2	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 2 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	p3	r2	5	O	f	p	f	f	0
+=> ROW	p3	r3	5	O	f	p	t	f	0						t
+=> ROW	p4	r1	23	O	f	p	f	f	1	7a00	1	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 2 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 1 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	p4	r2	5	O	f	p	f	f	0
+=> ROW	p4	r3	5	O	f	p	t	f	0						t
+=> ROW	q	r1	23	O	f	p	f	f	1	7a00	1	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 2 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 1 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	q	r2	5	O	f	p	f	f	0
+=> ROW	q	r3	5	O	f	p	t	f	0						t
+=> ROW	q1	r1	23	O	f	q	f	f	1	7a00	1	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 2 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 1 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	q1	r2	5	O	f	q	f	f	0
+=> ROW	q1	r3	5	O	f	q	t	f	0						t
+\constraints
+=> ROW	p	r3	t		t	0	t			t	f
+=> ROW	p1	r3	t		t	0	t			t	f
+=> ROW	p3	r3	t		t	0	t			t	f
+=> ROW	p4	r3	t		t	0	t			t	f
+=> ROW	q	r3	t		t	0	t			t	f
+=> ROW	q1	r3	t		t	0	t			t	f
+\depends
+=> ROW	column a of table p	table p	i
+=> ROW	column b of table q	table q	i
+=> ROW	constraint r3 on table p	trigger r3 on table p	i
+=> ROW	constraint r3 on table p1	trigger r3 on table p1	i
+=> ROW	constraint r3 on table p3	trigger r3 on table p3	i
+=> ROW	constraint r3 on table p4	trigger r3 on table p4	i
+=> ROW	constraint r3 on table q	trigger r3 on table q	i
+=> ROW	constraint r3 on table q1	trigger r3 on table q1	i
+=> ROW	table p1	table p	a
+=> ROW	table p3	table p	a
+=> ROW	table p4	table p	a
+=> ROW	table q	table p	a
+=> ROW	table q1	table q	a
+=> ROW	trigger r1 on table p	column a of table p	n
+=> ROW	trigger r1 on table p	column b of table p	n
+=> ROW	trigger r1 on table p	column b of table p	n
+=> ROW	trigger r1 on table p	function f()	n
+=> ROW	trigger r1 on table p	table p	a
+=> ROW	trigger r1 on table p1	column b of table p1	n
+=> ROW	trigger r1 on table p1	function f()	n
+=> ROW	trigger r1 on table p1	table p1	S
+=> ROW	trigger r1 on table p1	table p1	a
+=> ROW	trigger r1 on table p1	trigger r1 on table p	P
+=> ROW	trigger r1 on table p3	column b of table p3	n
+=> ROW	trigger r1 on table p3	function f()	n
+=> ROW	trigger r1 on table p3	table p3	S
+=> ROW	trigger r1 on table p3	table p3	a
+=> ROW	trigger r1 on table p3	trigger r1 on table p	P
+=> ROW	trigger r1 on table p4	column b of table p4	n
+=> ROW	trigger r1 on table p4	function f()	n
+=> ROW	trigger r1 on table p4	table p4	S
+=> ROW	trigger r1 on table p4	table p4	a
+=> ROW	trigger r1 on table p4	trigger r1 on table p	P
+=> ROW	trigger r1 on table q	column b of table q	n
+=> ROW	trigger r1 on table q	function f()	n
+=> ROW	trigger r1 on table q	table q	S
+=> ROW	trigger r1 on table q	table q	a
+=> ROW	trigger r1 on table q	trigger r1 on table p	P
+=> ROW	trigger r1 on table q1	column b of table q1	n
+=> ROW	trigger r1 on table q1	function f()	n
+=> ROW	trigger r1 on table q1	table q1	S
+=> ROW	trigger r1 on table q1	table q1	a
+=> ROW	trigger r1 on table q1	trigger r1 on table q	P
+=> ROW	trigger r2 on table p	function f()	n
+=> ROW	trigger r2 on table p	table p	a
+=> ROW	trigger r2 on table p1	function f()	n
+=> ROW	trigger r2 on table p1	table p1	S
+=> ROW	trigger r2 on table p1	table p1	a
+=> ROW	trigger r2 on table p1	trigger r2 on table p	P
+=> ROW	trigger r2 on table p3	function f()	n
+=> ROW	trigger r2 on table p3	table p3	S
+=> ROW	trigger r2 on table p3	table p3	a
+=> ROW	trigger r2 on table p3	trigger r2 on table p	P
+=> ROW	trigger r2 on table p4	function f()	n
+=> ROW	trigger r2 on table p4	table p4	S
+=> ROW	trigger r2 on table p4	table p4	a
+=> ROW	trigger r2 on table p4	trigger r2 on table p	P
+=> ROW	trigger r2 on table q	function f()	n
+=> ROW	trigger r2 on table q	table q	S
+=> ROW	trigger r2 on table q	table q	a
+=> ROW	trigger r2 on table q	trigger r2 on table p	P
+=> ROW	trigger r2 on table q1	function f()	n
+=> ROW	trigger r2 on table q1	table q1	S
+=> ROW	trigger r2 on table q1	table q1	a
+=> ROW	trigger r2 on table q1	trigger r2 on table q	P
+=> ROW	trigger r3 on table p	function f()	n
+=> ROW	trigger r3 on table p	table p	a
+=> ROW	trigger r3 on table p1	function f()	n
+=> ROW	trigger r3 on table p1	table p1	S
+=> ROW	trigger r3 on table p1	table p1	a
+=> ROW	trigger r3 on table p1	trigger r3 on table p	P
+=> ROW	trigger r3 on table p3	function f()	n
+=> ROW	trigger r3 on table p3	table p3	S
+=> ROW	trigger r3 on table p3	table p3	a
+=> ROW	trigger r3 on table p3	trigger r3 on table p	P
+=> ROW	trigger r3 on table p4	function f()	n
+=> ROW	trigger r3 on table p4	table p4	S
+=> ROW	trigger r3 on table p4	table p4	a
+=> ROW	trigger r3 on table p4	trigger r3 on table p	P
+=> ROW	trigger r3 on table q	function f()	n
+=> ROW	trigger r3 on table q	table q	S
+=> ROW	trigger r3 on table q	table q	a
+=> ROW	trigger r3 on table q	trigger r3 on table p	P
+=> ROW	trigger r3 on table q1	function f()	n
+=> ROW	trigger r3 on table q1	table q1	S
+=> ROW	trigger r3 on table q1	table q1	a
+=> ROW	trigger r3 on table q1	trigger r3 on table q	P
+=> ROW	trigger s1 on table p	function f()	n
+=> ROW	trigger s1 on table p	table p	a
+drop trigger r1 on p1
+=> ERROR	2BP01	cannot drop trigger r1 on table p1 because trigger r1 on table p requires it		You can drop trigger r1 on table p instead.
+drop trigger r1 on q1
+=> ERROR	2BP01	cannot drop trigger r1 on table q1 because trigger r1 on table q requires it		You can drop trigger r1 on table q instead.
+alter trigger r1 on p1 rename to z
+=> ERROR	0A000	cannot rename trigger "r1" on table "p1"		Rename the trigger on the partitioned table "p" instead.
+alter trigger r1 on q1 rename to z
+=> ERROR	0A000	cannot rename trigger "r1" on table "q1"		Rename the trigger on the partitioned table "q" instead.
+alter trigger r1 on p rename to z
+create trigger own before insert on p1 for each row execute function f()
+alter trigger r2 on p rename to own
+=> ERROR	42710	trigger "own" for relation "p1" already exists
+\triggers
+=> ROW	p	r2	5	O	f		f	f	0
+=> ROW	p	r3	5	O	f		t	f	0						t
+=> ROW	p	s1	6	O	f		f	f	0
+=> ROW	p	z	23	O	f		f	f	1	7a00	2	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 2 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	p1	own	7	O	f		f	f	0
+=> ROW	p1	r2	5	O	f	p	f	f	0
+=> ROW	p1	r3	5	O	f	p	t	f	0						t
+=> ROW	p1	z	23	O	f	p	f	f	1	7a00	2	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 2 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	p3	r2	5	O	f	p	f	f	0
+=> ROW	p3	r3	5	O	f	p	t	f	0						t
+=> ROW	p3	z	23	O	f	p	f	f	1	7a00	2	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 2 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	p4	r2	5	O	f	p	f	f	0
+=> ROW	p4	r3	5	O	f	p	t	f	0						t
+=> ROW	p4	z	23	O	f	p	f	f	1	7a00	1	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 2 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 1 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	q	r2	5	O	f	p	f	f	0
+=> ROW	q	r3	5	O	f	p	t	f	0						t
+=> ROW	q	z	23	O	f	p	f	f	1	7a00	1	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 2 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 1 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	q1	r2	5	O	f	q	f	f	0
+=> ROW	q1	r3	5	O	f	q	t	f	0						t
+=> ROW	q1	z	23	O	f	q	f	f	1	7a00	1	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 2 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 1 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+alter table p disable trigger z
+alter table only p enable always trigger z
+alter table p disable trigger s1
+alter table p1 enable replica trigger z
+\triggers
+=> ROW	p	r2	5	O	f		f	f	0
+=> ROW	p	r3	5	O	f		t	f	0						t
+=> ROW	p	s1	6	D	f		f	f	0
+=> ROW	p	z	23	A	f		f	f	1	7a00	2	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 2 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	p1	own	7	O	f		f	f	0
+=> ROW	p1	r2	5	O	f	p	f	f	0
+=> ROW	p1	r3	5	O	f	p	t	f	0						t
+=> ROW	p1	z	23	R	f	p	f	f	1	7a00	2	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 2 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	p3	r2	5	O	f	p	f	f	0
+=> ROW	p3	r3	5	O	f	p	t	f	0						t
+=> ROW	p3	z	23	D	f	p	f	f	1	7a00	2	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 2 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	p4	r2	5	O	f	p	f	f	0
+=> ROW	p4	r3	5	O	f	p	t	f	0						t
+=> ROW	p4	z	23	D	f	p	f	f	1	7a00	1	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 2 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 1 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	q	r2	5	O	f	p	f	f	0
+=> ROW	q	r3	5	O	f	p	t	f	0						t
+=> ROW	q	z	23	D	f	p	f	f	1	7a00	1	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 2 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 1 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+=> ROW	q1	r2	5	O	f	q	f	f	0
+=> ROW	q1	r3	5	O	f	q	t	f	0						t
+=> ROW	q1	z	23	D	f	q	f	f	1	7a00	1	{BOOLEXPR :boolop 0 :args ({OPEXPR :opno 521 :opfuncid 147 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 2 :varattno 2 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 2 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1} {OPEXPR :opno 98 :opfuncid 67 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 100 :args ({VAR :varno 2 :varattno 1 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 2 :varattnosyn 1 :location -1} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78}) :location -1}) :location -1}
+create or replace trigger z after insert on p1 for each row execute function f()
+=> ERROR	42710	trigger "z" for relation "p1" is an internal or a child trigger
+create or replace trigger z after insert on p for each row execute function f('new')
+\triggers
+=> ROW	p	r2	5	O	f		f	f	0
+=> ROW	p	r3	5	O	f		t	f	0						t
+=> ROW	p	s1	6	D	f		f	f	0
+=> ROW	p	z	5	O	f		f	f	1	6e657700
+=> ROW	p1	own	7	O	f		f	f	0
+=> ROW	p1	r2	5	O	f	p	f	f	0
+=> ROW	p1	r3	5	O	f	p	t	f	0						t
+=> ROW	p1	z	5	O	f	p	f	f	1	6e657700
+=> ROW	p3	r2	5	O	f	p	f	f	0
+=> ROW	p3	r3	5	O	f	p	t	f	0						t
+=> ROW	p3	z	5	O	f	p	f	f	1	6e657700
+=> ROW	p4	r2	5	O	f	p	f	f	0
+=> ROW	p4	r3	5	O	f	p	t	f	0						t
+=> ROW	p4	z	5	O	f	p	f	f	1	6e657700
+=> ROW	q	r2	5	O	f	p	f	f	0
+=> ROW	q	r3	5	O	f	p	t	f	0						t
+=> ROW	q	z	5	O	f	p	f	f	1	6e657700
+=> ROW	q1	r2	5	O	f	q	f	f	0
+=> ROW	q1	r3	5	O	f	q	t	f	0						t
+=> ROW	q1	z	5	O	f	q	f	f	1	6e657700
+\depends
+=> ROW	column a of table p	table p	i
+=> ROW	column b of table q	table q	i
+=> ROW	constraint r3 on table p	trigger r3 on table p	i
+=> ROW	constraint r3 on table p1	trigger r3 on table p1	i
+=> ROW	constraint r3 on table p3	trigger r3 on table p3	i
+=> ROW	constraint r3 on table p4	trigger r3 on table p4	i
+=> ROW	constraint r3 on table q	trigger r3 on table q	i
+=> ROW	constraint r3 on table q1	trigger r3 on table q1	i
+=> ROW	table p1	table p	a
+=> ROW	table p3	table p	a
+=> ROW	table p4	table p	a
+=> ROW	table q	table p	a
+=> ROW	table q1	table q	a
+=> ROW	trigger own on table p1	function f()	n
+=> ROW	trigger own on table p1	table p1	a
+=> ROW	trigger r2 on table p	function f()	n
+=> ROW	trigger r2 on table p	table p	a
+=> ROW	trigger r2 on table p1	function f()	n
+=> ROW	trigger r2 on table p1	table p1	S
+=> ROW	trigger r2 on table p1	table p1	a
+=> ROW	trigger r2 on table p1	trigger r2 on table p	P
+=> ROW	trigger r2 on table p3	function f()	n
+=> ROW	trigger r2 on table p3	table p3	S
+=> ROW	trigger r2 on table p3	table p3	a
+=> ROW	trigger r2 on table p3	trigger r2 on table p	P
+=> ROW	trigger r2 on table p4	function f()	n
+=> ROW	trigger r2 on table p4	table p4	S
+=> ROW	trigger r2 on table p4	table p4	a
+=> ROW	trigger r2 on table p4	trigger r2 on table p	P
+=> ROW	trigger r2 on table q	function f()	n
+=> ROW	trigger r2 on table q	table q	S
+=> ROW	trigger r2 on table q	table q	a
+=> ROW	trigger r2 on table q	trigger r2 on table p	P
+=> ROW	trigger r2 on table q1	function f()	n
+=> ROW	trigger r2 on table q1	table q1	S
+=> ROW	trigger r2 on table q1	table q1	a
+=> ROW	trigger r2 on table q1	trigger r2 on table q	P
+=> ROW	trigger r3 on table p	function f()	n
+=> ROW	trigger r3 on table p	table p	a
+=> ROW	trigger r3 on table p1	function f()	n
+=> ROW	trigger r3 on table p1	table p1	S
+=> ROW	trigger r3 on table p1	table p1	a
+=> ROW	trigger r3 on table p1	trigger r3 on table p	P
+=> ROW	trigger r3 on table p3	function f()	n
+=> ROW	trigger r3 on table p3	table p3	S
+=> ROW	trigger r3 on table p3	table p3	a
+=> ROW	trigger r3 on table p3	trigger r3 on table p	P
+=> ROW	trigger r3 on table p4	function f()	n
+=> ROW	trigger r3 on table p4	table p4	S
+=> ROW	trigger r3 on table p4	table p4	a
+=> ROW	trigger r3 on table p4	trigger r3 on table p	P
+=> ROW	trigger r3 on table q	function f()	n
+=> ROW	trigger r3 on table q	table q	S
+=> ROW	trigger r3 on table q	table q	a
+=> ROW	trigger r3 on table q	trigger r3 on table p	P
+=> ROW	trigger r3 on table q1	function f()	n
+=> ROW	trigger r3 on table q1	table q1	S
+=> ROW	trigger r3 on table q1	table q1	a
+=> ROW	trigger r3 on table q1	trigger r3 on table q	P
+=> ROW	trigger s1 on table p	function f()	n
+=> ROW	trigger s1 on table p	table p	a
+=> ROW	trigger z on table p	function f()	n
+=> ROW	trigger z on table p	table p	a
+=> ROW	trigger z on table p1	function f()	n
+=> ROW	trigger z on table p1	table p1	S
+=> ROW	trigger z on table p1	table p1	a
+=> ROW	trigger z on table p1	trigger z on table p	P
+=> ROW	trigger z on table p3	function f()	n
+=> ROW	trigger z on table p3	table p3	S
+=> ROW	trigger z on table p3	table p3	a
+=> ROW	trigger z on table p3	trigger z on table p	P
+=> ROW	trigger z on table p4	function f()	n
+=> ROW	trigger z on table p4	table p4	S
+=> ROW	trigger z on table p4	table p4	a
+=> ROW	trigger z on table p4	trigger z on table p	P
+=> ROW	trigger z on table q	function f()	n
+=> ROW	trigger z on table q	table q	S
+=> ROW	trigger z on table q	table q	a
+=> ROW	trigger z on table q	trigger z on table p	P
+=> ROW	trigger z on table q1	function f()	n
+=> ROW	trigger z on table q1	table q1	S
+=> ROW	trigger z on table q1	table q1	a
+=> ROW	trigger z on table q1	trigger z on table q	P
+alter table p detach partition q
+\triggers
+=> ROW	p	r2	5	O	f		f	f	0
+=> ROW	p	r3	5	O	f		t	f	0						t
+=> ROW	p	s1	6	D	f		f	f	0
+=> ROW	p	z	5	O	f		f	f	1	6e657700
+=> ROW	p1	own	7	O	f		f	f	0
+=> ROW	p1	r2	5	O	f	p	f	f	0
+=> ROW	p1	r3	5	O	f	p	t	f	0						t
+=> ROW	p1	z	5	O	f	p	f	f	1	6e657700
+=> ROW	p3	r2	5	O	f	p	f	f	0
+=> ROW	p3	r3	5	O	f	p	t	f	0						t
+=> ROW	p3	z	5	O	f	p	f	f	1	6e657700
+=> ROW	p4	r2	5	O	f	p	f	f	0
+=> ROW	p4	r3	5	O	f	p	t	f	0						t
+=> ROW	p4	z	5	O	f	p	f	f	1	6e657700
+\constraints
+=> ROW	p	r3	t		t	0	t			t	f
+=> ROW	p1	r3	t		t	0	t			t	f
+=> ROW	p3	r3	t		t	0	t			t	f
+=> ROW	p4	r3	t		t	0	t			t	f
+\depends
+=> ROW	column a of table p	table p	i
+=> ROW	column b of table q	table q	i
+=> ROW	constraint r3 on table p	trigger r3 on table p	i
+=> ROW	constraint r3 on table p1	trigger r3 on table p1	i
+=> ROW	constraint r3 on table p3	trigger r3 on table p3	i
+=> ROW	constraint r3 on table p4	trigger r3 on table p4	i
+=> ROW	table p1	table p	a
+=> ROW	table p3	table p	a
+=> ROW	table p4	table p	a
+=> ROW	table q1	table q	a
+=> ROW	trigger own on table p1	function f()	n
+=> ROW	trigger own on table p1	table p1	a
+=> ROW	trigger r2 on table p	function f()	n
+=> ROW	trigger r2 on table p	table p	a
+=> ROW	trigger r2 on table p1	function f()	n
+=> ROW	trigger r2 on table p1	table p1	S
+=> ROW	trigger r2 on table p1	table p1	a
+=> ROW	trigger r2 on table p1	trigger r2 on table p	P
+=> ROW	trigger r2 on table p3	function f()	n
+=> ROW	trigger r2 on table p3	table p3	S
+=> ROW	trigger r2 on table p3	table p3	a
+=> ROW	trigger r2 on table p3	trigger r2 on table p	P
+=> ROW	trigger r2 on table p4	function f()	n
+=> ROW	trigger r2 on table p4	table p4	S
+=> ROW	trigger r2 on table p4	table p4	a
+=> ROW	trigger r2 on table p4	trigger r2 on table p	P
+=> ROW	trigger r3 on table p	function f()	n
+=> ROW	trigger r3 on table p	table p	a
+=> ROW	trigger r3 on table p1	function f()	n
+=> ROW	trigger r3 on table p1	table p1	S
+=> ROW	trigger r3 on table p1	table p1	a
+=> ROW	trigger r3 on table p1	trigger r3 on table p	P
+=> ROW	trigger r3 on table p3	function f()	n
+=> ROW	trigger r3 on table p3	table p3	S
+=> ROW	trigger r3 on table p3	table p3	a
+=> ROW	trigger r3 on table p3	trigger r3 on table p	P
+=> ROW	trigger r3 on table p4	function f()	n
+=> ROW	trigger r3 on table p4	table p4	S
+=> ROW	trigger r3 on table p4	table p4	a
+=> ROW	trigger r3 on table p4	trigger r3 on table p	P
+=> ROW	trigger s1 on table p	function f()	n
+=> ROW	trigger s1 on table p	table p	a
+=> ROW	trigger z on table p	function f()	n
+=> ROW	trigger z on table p	table p	a
+=> ROW	trigger z on table p1	function f()	n
+=> ROW	trigger z on table p1	table p1	S
+=> ROW	trigger z on table p1	table p1	a
+=> ROW	trigger z on table p1	trigger z on table p	P
+=> ROW	trigger z on table p3	function f()	n
+=> ROW	trigger z on table p3	table p3	S
+=> ROW	trigger z on table p3	table p3	a
+=> ROW	trigger z on table p3	trigger z on table p	P
+=> ROW	trigger z on table p4	function f()	n
+=> ROW	trigger z on table p4	table p4	S
+=> ROW	trigger z on table p4	table p4	a
+=> ROW	trigger z on table p4	trigger z on table p	P
+alter table p detach partition p1
+\triggers
+=> ROW	p	r2	5	O	f		f	f	0
+=> ROW	p	r3	5	O	f		t	f	0						t
+=> ROW	p	s1	6	D	f		f	f	0
+=> ROW	p	z	5	O	f		f	f	1	6e657700
+=> ROW	p1	own	7	O	f		f	f	0
+=> ROW	p3	r2	5	O	f	p	f	f	0
+=> ROW	p3	r3	5	O	f	p	t	f	0						t
+=> ROW	p3	z	5	O	f	p	f	f	1	6e657700
+=> ROW	p4	r2	5	O	f	p	f	f	0
+=> ROW	p4	r3	5	O	f	p	t	f	0						t
+=> ROW	p4	z	5	O	f	p	f	f	1	6e657700
+drop trigger z on p
+\triggers
+=> ROW	p	r2	5	O	f		f	f	0
+=> ROW	p	r3	5	O	f		t	f	0						t
+=> ROW	p	s1	6	D	f		f	f	0
+=> ROW	p1	own	7	O	f		f	f	0
+=> ROW	p3	r2	5	O	f	p	f	f	0
+=> ROW	p3	r3	5	O	f	p	t	f	0						t
+=> ROW	p4	r2	5	O	f	p	f	f	0
+=> ROW	p4	r3	5	O	f	p	t	f	0						t
+drop table p
+\triggers
+=> ROW	p1	own	7	O	f		f	f	0
+-- case
+create role alice37
+create function f() returns trigger language plpgsql as 'begin return new; end'
+create table t (a int)
+create trigger x1 before insert on t for each row execute function f()
+set role alice37
+create trigger x2 before insert on t for each row execute function f()
+=> ERROR	42501	permission denied for table t
+alter trigger x1 on t rename to x3
+=> ERROR	42501	must be owner of table t
+alter table t disable trigger x1
+=> ERROR	42501	must be owner of table t
+create table u (a int)
+create trigger x4 before insert on u for each row execute function f()
+create constraint trigger x5 after insert on u from t for each row execute function f()
+=> ERROR	42501	permission denied for table t
+alter trigger x4 on u rename to x6
+alter table u disable trigger x6
+\triggers
+=> ROW	t	x1	7	O	f		f	f	0
+=> ROW	u	x6	7	D	f		f	f	0
+-- case
+create function f() returns trigger language plpgsql as 'begin return new; end'
+create table o (a int)
+create table p (a int, b text) partition by range (a)
+create constraint trigger c after update on p from o for each row execute function f()
+create table q (b text, a int) partition by range (b)
+create table q1 partition of q for values from ('a') to ('m')
+alter table p attach partition q for values from (1) to (2)
+\triggers
+=> ROW	p	c	17	O	f		f	f	0						t	o
+=> ROW	q	c	17	O	f	p	f	f	0						t	o
+=> ROW	q1	c	17	O	f	q	f	f	0						t	o

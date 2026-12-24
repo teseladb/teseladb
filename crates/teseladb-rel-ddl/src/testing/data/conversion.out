@@ -1,0 +1,65 @@
+> create conversion mine for 'LATIN1' to 'UTF8' from iso8859_1_to_utf8;
+> select conname, pg_encoding_to_char(conforencoding), pg_encoding_to_char(contoencoding), conproc, condefault, conowner = 10 as own from pg_conversion where connamespace = 'lane'::regnamespace;
+mine|LATIN1|UTF8|iso8859_1_to_utf8|f|t
+> select * from (select pg_describe_object(classid, objid, objsubid) as one, pg_describe_object(refclassid, refobjid, refobjsubid) as other, deptype from pg_depend where classid = 'pg_conversion'::regclass and objid = (select oid from pg_conversion where conname = 'mine')) d order by one collate "C", other collate "C";
+conversion mine|schema lane|n
+> create conversion mine for 'LATIN1' to 'UTF8' from iso8859_1_to_utf8;
+ERROR:  conversion "mine" already exists
+> create default conversion def for 'LATIN1' to 'UTF8' from iso8859_1_to_utf8;
+> create default conversion def2 for 'LATIN1' to 'UTF8' from iso8859_1_to_utf8;
+ERROR:  default conversion for LATIN1 to UTF8 already exists
+> create default conversion back for 'UTF8' to 'LATIN1' from utf8_to_iso8859_1;
+> create conversion bad for 'nothing' to 'UTF8' from iso8859_1_to_utf8;
+ERROR:  source encoding "nothing" does not exist
+> create conversion bad for 'LATIN1' to 'nothing' from iso8859_1_to_utf8;
+ERROR:  destination encoding "nothing" does not exist
+> create conversion bad for 'SQL_ASCII' to 'UTF8' from iso8859_1_to_utf8;
+ERROR:  encoding conversion to or from "SQL_ASCII" is not supported
+> create conversion bad for 'UTF8' to 'SQL_ASCII' from iso8859_1_to_utf8;
+ERROR:  encoding conversion to or from "SQL_ASCII" is not supported
+> create conversion bad for 'LATIN1' to 'UTF8' from nothere;
+ERROR:  function nothere(integer, integer, cstring, internal, integer, boolean) does not exist
+> create conversion bad for 'LATIN1' to 'UTF8' from utf8_to_iso8859_1;
+ERROR:  expected source encoding "UTF8", but got "LATIN1"
+> create conversion bad for 'LATIN2' to 'UTF8' from iso8859_1_to_utf8;
+ERROR:  expected source encoding "LATIN1", but got "LATIN2"
+> create function wrong(int, int, cstring, internal, int, bool) returns text language internal as 'textin';
+> create conversion bad for 'LATIN1' to 'UTF8' from wrong;
+ERROR:  encoding conversion function wrong must return type integer
+> create conversion noschema.bad for 'LATIN1' to 'UTF8' from iso8859_1_to_utf8;
+ERROR:  schema "noschema" does not exist
+> comment on conversion mine is 'a comment';
+> comment on conversion nothere is 'a comment';
+ERROR:  conversion "nothere" does not exist
+> select (select description from pg_description where objoid = o.oid and classoid = 'pg_conversion'::regclass) from pg_conversion o where conname = 'mine';
+a comment
+> alter conversion mine rename to def;
+ERROR:  conversion "def" already exists in schema "lane"
+> alter conversion mine rename to other;
+> drop conversion mine;
+ERROR:  conversion "mine" does not exist
+> drop conversion if exists mine;
+NOTICE:  conversion "mine" does not exist, skipping
+> drop conversion def;
+> create default conversion def for 'LATIN1' to 'UTF8' from iso8859_1_to_utf8;
+> \role converter
+> create function closed(int, int, cstring, internal, int, bool) returns int language internal as 'int4in';
+> revoke execute on function closed(int, int, cstring, internal, int, bool) from public;
+> grant usage on schema lane to converter;
+> \as converter
+> create conversion lane.his for 'LATIN1' to 'UTF8' from iso8859_1_to_utf8;
+ERROR:  permission denied for schema lane
+> \as
+> grant create on schema lane to converter;
+> \as converter
+> create conversion his for 'LATIN1' to 'UTF8' from closed;
+ERROR:  permission denied for function closed
+> create conversion his for 'LATIN1' to 'UTF8' from iso8859_1_to_utf8;
+> select conowner::regrole from pg_conversion where conname = 'his';
+converter
+> drop conversion other;
+ERROR:  must be owner of conversion other
+> \as
+> drop conversion his, other, def, back;
+> select count(*) from pg_conversion where connamespace = 'lane'::regnamespace;
+0

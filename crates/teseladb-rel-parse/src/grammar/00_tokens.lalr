@@ -1,0 +1,92 @@
+// The kinds of values, the tokens and their precedence. The words are in 01_keywords.lalr.
+
+%value Bool bool
+%value Chr u8
+%value Int i32
+%value List Vec<Node>
+%value Node Option<Node>
+%value Str Option<String>
+%value Word &'static str
+%value AccessPriv Option<Box<AccessPriv>>
+%value Alias Option<Box<Alias>>
+%value DefElem Option<Box<DefElem>>
+%value DropBehavior DropBehavior
+%value FunctionParameter Option<Box<FunctionParameter>>
+%value FunctionParameterMode FunctionParameterMode
+%value GroupClause Option<Box<GroupClause>>
+%value ImportQual Option<Box<ImportQual>>
+%value IndexElem Option<Box<IndexElem>>
+%value InferClause Option<Box<InferClause>>
+%value InsertStmt Option<Box<InsertStmt>>
+%value IntoClause Option<Box<IntoClause>>
+%value JoinExpr Option<Box<JoinExpr>>
+%value JoinType JoinType
+%value KeyAction Option<Box<KeyAction>>
+%value KeyActions Option<Box<KeyActions>>
+%value MergeMatchKind MergeMatchKind
+%value MergeWhenClause Option<Box<MergeWhenClause>>
+%value ObjectType ObjectType
+%value ObjectWithArgs Option<Box<ObjectWithArgs>>
+%value OnCommitAction OnCommitAction
+%value OnConflictClause Option<Box<OnConflictClause>>
+%value PartitionBoundSpec Option<Box<PartitionBoundSpec>>
+%value PartitionElem Option<Box<PartitionElem>>
+%value PartitionSpec Option<Box<PartitionSpec>>
+%value PrivTarget Option<Box<PrivTarget>>
+%value PublicationAllObjSpec Option<Box<PublicationAllObjSpec>>
+%value PublicationObjSpec Option<Box<PublicationObjSpec>>
+%value RangeVar Option<Box<RangeVar>>
+%value ResTarget Option<Box<ResTarget>>
+%value ReturningClause Option<Box<ReturningClause>>
+%value ReturningOptionKind ReturningOptionKind
+%value RoleSpec Option<Box<RoleSpec>>
+%value SelectLimit Option<Box<SelectLimit>>
+%value SetQuantifier SetQuantifier
+%value SortBy Option<Box<SortBy>>
+%value StatsElem Option<Box<StatsElem>>
+%value TypeName Option<Box<TypeName>>
+%value VariableSetStmt Option<Box<VariableSetStmt>>
+%value WindowDef Option<Box<WindowDef>>
+%value WithClause Option<Box<WithClause>>
+
+%start parse_toplevel
+
+// The tokens of the scanner. No rule has DOT_DOT, which only the language of procedures reads; UIDENT and USCONST reach
+// the grammar as IDENT and SCONST.
+%token <Str> IDENT UIDENT FCONST SCONST USCONST BCONST XCONST Op
+%token <Int> ICONST PARAM
+%token TYPECAST DOT_DOT COLON_EQUALS EQUALS_GREATER LESS_EQUALS GREATER_EQUALS NOT_EQUALS
+%token '%' '(' ')' '*' '+' ',' '-' '.' '/' ':' ';' '<' '=' '>' '[' ']' '^'
+
+// The scanner gives these for a word when the next token says so.
+%token FORMAT_LA NOT_LA NULLS_LA WITH_LA WITHOUT_LA
+
+// The first token of a text that is not a list of statements.
+%token MODE_TYPE_NAME MODE_PLPGSQL_EXPR MODE_PLPGSQL_ASSIGN1 MODE_PLPGSQL_ASSIGN2 MODE_PLPGSQL_ASSIGN3
+
+// From the lowest precedence. A word that is a name in some rules has that of IDENT, so that it is one there; NESTED and
+// UNBOUNDED go below what can follow them. The words of a join go last and high because they are also names of functions.
+%left UNION EXCEPT
+%left INTERSECT
+%left OR
+%left AND
+%right NOT
+%nonassoc IS ISNULL NOTNULL
+%nonassoc '<' '>' '=' LESS_EQUALS GREATER_EQUALS NOT_EQUALS
+%nonassoc BETWEEN IN_P LIKE ILIKE SIMILAR NOT_LA
+%nonassoc ESCAPE
+%nonassoc UNBOUNDED NESTED
+%nonassoc IDENT PARTITION RANGE ROWS GROUPS PRECEDING FOLLOWING CUBE ROLLUP SET KEYS OBJECT_P SCALAR VALUE_P
+    WITH WITHOUT PATH
+%left Op OPERATOR
+%left '+' '-'
+%left '*' '/' '%'
+%left '^'
+%left AT
+%left COLLATE
+%right UMINUS
+%left '[' ']'
+%left '(' ')'
+%left TYPECAST
+%left '.'
+%left JOIN CROSS LEFT FULL RIGHT INNER_P NATURAL

@@ -1,0 +1,26 @@
+[package]
+name = "teseladb-rel-exec"
+version = "0.1.0"
+description = "The executor (035)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-columns = { path = "../teseladb-columns" }
+teseladb-names.workspace = true
+teseladb-rel-catalog.workspace = true
+teseladb-rel-core.workspace = true
+teseladb-rel-nodes.workspace = true
+teseladb-sqlexec = { path = "../teseladb-sqlexec" }
+teseladb-sqlfn = { path = "../teseladb-sqlfn" }
+teseladb-sqlplan = { path = "../teseladb-sqlplan" }
+
+[dev-dependencies]
+teseladb-rel-data.workspace = true
+teseladb-rel-testkit.workspace = true
+teseladb-rel-types.workspace = true

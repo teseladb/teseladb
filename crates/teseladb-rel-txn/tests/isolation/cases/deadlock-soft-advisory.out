@@ -1,0 +1,104 @@
+Parsed test spec with 4 sessions
+
+starting permutation: d1a1 d2a2 e1l e2l d1a2 d2a1 d1c e1c d2c e2c
+step d1a1: SELECT pg_advisory_xact_lock_shared(1);
+pg_advisory_xact_lock_shared
+----------------------------
+                            
+(1 row)
+
+step d2a2: SELECT pg_advisory_xact_lock_shared(2);
+pg_advisory_xact_lock_shared
+----------------------------
+                            
+(1 row)
+
+step e1l: SELECT pg_advisory_xact_lock(1); <waiting ...>
+step e2l: SELECT pg_advisory_xact_lock(2); <waiting ...>
+step d1a2: SELECT pg_advisory_xact_lock_shared(2); <waiting ...>
+step d2a1: SELECT pg_advisory_xact_lock_shared(1); <waiting ...>
+step d1a2: <... completed>
+pg_advisory_xact_lock_shared
+----------------------------
+                            
+(1 row)
+
+step d1c: COMMIT;
+step e1l: <... completed>
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step e1c: COMMIT;
+step d2a1: <... completed>
+pg_advisory_xact_lock_shared
+----------------------------
+                            
+(1 row)
+
+step d2c: COMMIT;
+step e2l: <... completed>
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step e2c: COMMIT;
+
+starting permutation: d1a1 e1l d2a1 d1c e1c d2c e2c
+step d1a1: SELECT pg_advisory_xact_lock_shared(1);
+pg_advisory_xact_lock_shared
+----------------------------
+                            
+(1 row)
+
+step e1l: SELECT pg_advisory_xact_lock(1); <waiting ...>
+step d2a1: SELECT pg_advisory_xact_lock_shared(1); <waiting ...>
+step d1c: COMMIT;
+step e1l: <... completed>
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step e1c: COMMIT;
+step d2a1: <... completed>
+pg_advisory_xact_lock_shared
+----------------------------
+                            
+(1 row)
+
+step d2c: COMMIT;
+step e2c: COMMIT;
+
+starting permutation: d1a1 d2a1 e1l d1a1 d1c d2c e1c e2c
+step d1a1: SELECT pg_advisory_xact_lock_shared(1);
+pg_advisory_xact_lock_shared
+----------------------------
+                            
+(1 row)
+
+step d2a1: SELECT pg_advisory_xact_lock_shared(1);
+pg_advisory_xact_lock_shared
+----------------------------
+                            
+(1 row)
+
+step e1l: SELECT pg_advisory_xact_lock(1); <waiting ...>
+step d1a1: SELECT pg_advisory_xact_lock_shared(1);
+pg_advisory_xact_lock_shared
+----------------------------
+                            
+(1 row)
+
+step d1c: COMMIT;
+step d2c: COMMIT;
+step e1l: <... completed>
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step e1c: COMMIT;
+step e2c: COMMIT;

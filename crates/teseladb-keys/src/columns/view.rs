@@ -538,6 +538,7 @@ impl<'a> ColumnsView<'a> {
             dictionary: self.fields.iter().any(|f| matches!(f.column, Column::Dict { .. })),
             bounds: self.bounds.is_some(),
             runs: false,
+            rows: false,
             typed: self
                 .fields
                 .iter()

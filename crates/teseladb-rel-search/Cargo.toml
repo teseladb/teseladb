@@ -1,0 +1,23 @@
+[package]
+name = "teseladb-rel-search"
+version = "0.1.0"
+description = "The search functions and their indexes (038)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-bson.workspace = true
+teseladb-names.workspace = true
+teseladb-rel-catalog.workspace = true
+teseladb-rel-core.workspace = true
+teseladb-rel-data.workspace = true
+teseladb-rel-types.workspace = true
+teseladb-search = { path = "../teseladb-search" }
+
+[dev-dependencies]
+teseladb-rel-testkit.workspace = true

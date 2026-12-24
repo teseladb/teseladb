@@ -1,0 +1,332 @@
+> create role r_plain;
+> create user r_user;
+> create group r_group;
+> select rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls, rolconnlimit, rolpassword is null, rolvaliduntil is null from pg_authid where rolname like 'r\_%' order by rolname;
+r_group|f|t|f|f|f|f|f|-1|t|t
+r_plain|f|t|f|f|f|f|f|-1|t|t
+r_user|f|t|f|f|t|f|f|-1|t|t
+> create role r_all with superuser noinherit createrole createdb login replication bypassrls connection limit 5 valid until '2030-01-02 03:04:05+00';
+> select rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls, rolconnlimit, extract(epoch from rolvaliduntil)::int8 from pg_authid where rolname = 'r_all';
+r_all|t|f|t|t|t|t|t|5|1893553445
+> create role r_plain;
+ERROR:  role "r_plain" already exists
+> create role pg_mine;
+ERROR:  role name "pg_mine" is reserved
+DETAIL:  Role names starting with "pg_" are reserved.
+> create role "a
+> b";
+ERROR:  role name "a
+b" contains a newline or carriage return character
+> create role r_bad connection limit -2;
+ERROR:  invalid connection limit: -2
+> create role r_bad superuser nosuperuser;
+ERROR:  conflicting or redundant options
+> create role r_bad login login;
+ERROR:  conflicting or redundant options
+> create role r_bad valid until 'never';
+ERROR:  invalid input syntax for type timestamp with time zone: "never"
+> create role r_sys sysid 12;
+NOTICE:  SYSID can no longer be specified
+> create role r_bad role nobody;
+ERROR:  role "nobody" does not exist
+> create role r_bad in role nobody;
+ERROR:  role "nobody" does not exist
+> create role none;
+ERROR:  role name "none" is reserved
+> create role public;
+ERROR:  role name "public" is reserved
+> alter role r_plain createdb login connection limit 3;
+> alter role r_plain noinherit valid until 'infinity';
+> select rolinherit, rolcreatedb, rolcanlogin, rolconnlimit, rolvaliduntil::text from pg_authid where rolname = 'r_plain';
+f|t|t|3|infinity
+> alter role r_plain inherit nologin nocreatedb connection limit -1;
+> alter role r_plain connection limit -7;
+ERROR:  invalid connection limit: -7
+> alter role r_plain createdb nocreatedb;
+ERROR:  conflicting or redundant options
+> alter role nobody login;
+ERROR:  role "nobody" does not exist
+> alter role pg_read_all_data login;
+ERROR:  role name "pg_read_all_data" is reserved
+DETAIL:  Cannot alter reserved roles.
+> alter role r_plain password null;
+> create role r_in in role r_group, r_user;
+> create role r_of role r_plain, r_user admin r_in;
+> select r.rolname, m.rolname, a.admin_option, a.inherit_option, a.set_option from pg_auth_members a join pg_authid r on r.oid = a.roleid join pg_authid m on m.oid = a.member where r.rolname like 'r\_%' order by 1, 2;
+r_group|r_in|f|t|t
+r_of|r_in|t|t|t
+r_of|r_plain|f|t|t
+r_of|r_user|f|t|t
+r_user|r_in|f|t|t
+> grant r_group to r_group;
+ERROR:  role "r_group" is a member of role "r_group"
+> grant r_in to r_group;
+ERROR:  role "r_in" is a member of role "r_group"
+> grant r_group to r_in;
+NOTICE:  role "r_in" has already been granted membership in role "r_group" by role "super"
+> grant r_group to r_in with admin option;
+> grant r_group to r_in with inherit false, set false;
+> grant r_group to r_plain with admin true, inherit false;
+> grant r_group to r_plain with admin maybe;
+ERROR:  syntax error at or near "maybe"
+> grant r_group to r_plain with other true;
+ERROR:  unrecognized role option "other"
+> grant r_group (a) to r_plain;
+ERROR:  column names cannot be included in GRANT/REVOKE ROLE
+> grant nobody to r_plain;
+ERROR:  role "nobody" does not exist
+> grant r_group to nobody;
+ERROR:  role "nobody" does not exist
+> grant r_group to public;
+ERROR:  role "public" does not exist
+> grant pg_database_owner to r_plain;
+ERROR:  role "pg_database_owner" cannot have explicit members
+> grant r_group to pg_database_owner;
+ERROR:  role "pg_database_owner" cannot be a member of any role
+> select r.rolname, m.rolname, a.admin_option, a.inherit_option, a.set_option from pg_auth_members a join pg_authid r on r.oid = a.roleid join pg_authid m on m.oid = a.member where r.rolname = 'r_group' order by 1, 2;
+r_group|r_in|t|f|f
+r_group|r_plain|t|f|t
+> revoke admin option for r_group from r_in;
+> revoke set option for r_group from r_plain;
+> revoke inherit option for r_group from r_plain;
+> revoke r_group from r_user;
+WARNING:  role "r_user" has not been granted membership in role "r_group" by role "super"
+> revoke r_group from r_in, r_plain;
+> revoke r_group from r_in;
+WARNING:  role "r_in" has not been granted membership in role "r_group" by role "super"
+> select count(*) from pg_auth_members a join pg_authid r on r.oid = a.roleid where r.rolname = 'r_group';
+0
+> alter group r_group add user r_user, r_plain;
+> alter group r_group drop user r_plain;
+> alter group r_group drop user r_plain;
+WARNING:  role "r_plain" has not been granted membership in role "r_group" by role "super"
+> select m.rolname from pg_auth_members a join pg_authid r on r.oid = a.roleid join pg_authid m on m.oid = a.member where r.rolname = 'r_group' order by 1;
+r_user
+> create role m_maker createrole;
+> \as m_maker
+> create role m_one;
+> create role m_two login role m_one;
+> create role m_bad superuser;
+ERROR:  permission denied to create role
+DETAIL:  Only roles with the SUPERUSER attribute may create roles with the SUPERUSER attribute.
+> create role m_bad createdb;
+ERROR:  permission denied to create role
+DETAIL:  Only roles with the CREATEDB attribute may create roles with the CREATEDB attribute.
+> create role m_bad replication;
+ERROR:  permission denied to create role
+DETAIL:  Only roles with the REPLICATION attribute may create roles with the REPLICATION attribute.
+> create role m_bad bypassrls;
+ERROR:  permission denied to create role
+DETAIL:  Only roles with the BYPASSRLS attribute may create roles with the BYPASSRLS attribute.
+> create role m_bad in role r_group;
+ERROR:  permission denied to grant role "r_group"
+DETAIL:  Only roles with the ADMIN option on role "r_group" may grant this role.
+> alter role m_one login;
+> alter role m_one createdb;
+ERROR:  permission denied to alter role
+DETAIL:  Only roles with the CREATEDB attribute may change the CREATEDB attribute.
+> alter role m_one superuser;
+ERROR:  permission denied to alter role
+DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attribute.
+> alter role m_one replication;
+ERROR:  permission denied to alter role
+DETAIL:  Only roles with the REPLICATION attribute may change the REPLICATION attribute.
+> alter role r_plain login;
+ERROR:  permission denied to alter role
+DETAIL:  Only roles with the CREATEROLE attribute and the ADMIN option on role "r_plain" may alter this role.
+> alter role r_plain password 'x';
+ERROR:  permission denied to alter role
+DETAIL:  To change another role's password, the current user must have the CREATEROLE attribute and the ADMIN option on the role.
+> alter role r_all login;
+ERROR:  permission denied to alter role
+DETAIL:  Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute.
+> grant m_one to m_maker;
+> grant m_two to r_user;
+> grant r_group to m_one;
+ERROR:  permission denied to grant role "r_group"
+DETAIL:  Only roles with the ADMIN option on role "r_group" may grant this role.
+> grant r_all to m_one;
+ERROR:  permission denied to grant role "r_all"
+DETAIL:  Only roles with the SUPERUSER attribute may grant roles with the SUPERUSER attribute.
+> revoke r_group from r_user;
+ERROR:  permission denied to revoke role "r_group"
+DETAIL:  Only roles with the ADMIN option on role "r_group" may revoke this role.
+> grant m_one to r_plain granted by r_user;
+ERROR:  permission denied to grant privileges as role "r_user"
+DETAIL:  Only roles with privileges of role "r_user" may grant privileges as this role.
+> alter role m_one rename to m_uno;
+> alter role r_plain rename to m_no;
+ERROR:  permission denied to rename role
+DETAIL:  Only roles with the CREATEROLE attribute and the ADMIN option on role "r_plain" may rename this role.
+> alter role r_all rename to m_no;
+ERROR:  permission denied to rename role
+DETAIL:  Only roles with the SUPERUSER attribute may rename roles with the SUPERUSER attribute.
+> alter role m_maker rename to m_no;
+ERROR:  current user cannot be renamed
+> \as
+> select r.rolname, m.rolname, g.rolname like 'm%', a.admin_option, a.inherit_option, a.set_option from pg_auth_members a join pg_authid r on r.oid = a.roleid join pg_authid m on m.oid = a.member join pg_authid g on g.oid = a.grantor where r.rolname like 'm\_%' order by 1, 2, 3;
+m_two|m_maker|f|t|f|f
+m_two|m_uno|t|f|t|t
+m_two|r_user|t|f|t|t
+m_uno|m_maker|f|t|f|f
+m_uno|m_maker|t|f|t|t
+> \as m_maker
+> drop role r_plain;
+ERROR:  permission denied to drop role
+DETAIL:  Only roles with the CREATEROLE attribute and the ADMIN option on role "r_plain" may drop this role.
+> drop role r_all;
+ERROR:  permission denied to drop role
+DETAIL:  Only roles with the SUPERUSER attribute may drop roles with the SUPERUSER attribute.
+> drop role m_maker;
+ERROR:  current user cannot be dropped
+> drop role m_uno, m_two;
+> \as r_user
+> create role u_one;
+ERROR:  permission denied to create role
+DETAIL:  Only roles with the CREATEROLE attribute may create roles.
+> drop role r_plain;
+ERROR:  permission denied to drop role
+DETAIL:  Only roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles.
+> alter role r_user login;
+ERROR:  permission denied to alter role
+DETAIL:  Only roles with the CREATEROLE attribute and the ADMIN option on role "r_user" may alter this role.
+> alter role r_user rename to u_no;
+ERROR:  current user cannot be renamed
+> \as
+> create role c_a;
+> create role c_b;
+> create role c_c;
+> create role c_d;
+> grant c_a to c_b with admin option;
+> \as c_b
+> grant c_a to c_c with admin option;
+> grant c_a to c_b with admin option;
+ERROR:  ADMIN option cannot be granted back to your own grantor
+> \as c_c
+> grant c_a to c_d;
+> grant c_a to c_b with admin option;
+ERROR:  ADMIN option cannot be granted back to your own grantor
+> \as
+> revoke c_a from c_b;
+ERROR:  dependent privileges exist
+HINT:  Use CASCADE to revoke them too.
+> revoke admin option for c_a from c_b;
+ERROR:  dependent privileges exist
+HINT:  Use CASCADE to revoke them too.
+> drop role c_b;
+ERROR:  role "c_b" cannot be dropped because some objects depend on it
+DETAIL:  privileges for membership of role c_c in role c_a
+> grant c_a to c_d granted by c_b;
+> grant c_a to c_d granted by c_d;
+ERROR:  permission denied to grant privileges as role "c_d"
+DETAIL:  The grantor must have the ADMIN option on role "c_a".
+> select m.rolname, a.admin_option from pg_auth_members a join pg_authid r on r.oid = a.roleid join pg_authid m on m.oid = a.member where r.rolname = 'c_a' order by 1, 2;
+c_b|t
+c_c|t
+c_d|f
+c_d|f
+> revoke c_a from c_b cascade;
+> select count(*) from pg_auth_members a join pg_authid r on r.oid = a.roleid where r.rolname = 'c_a';
+0
+> alter role c_a rename to c_z;
+> alter role c_z rename to c_b;
+ERROR:  role "c_b" already exists
+> alter role c_z rename to pg_c;
+ERROR:  role name "pg_c" is reserved
+DETAIL:  Role names starting with "pg_" are reserved.
+> alter role pg_read_all_data rename to c_y;
+ERROR:  role name "pg_read_all_data" is reserved
+DETAIL:  Role names starting with "pg_" are reserved.
+> alter role nobody rename to c_y;
+ERROR:  role "nobody" does not exist
+> drop role c_z, c_b, c_c, c_d;
+> drop role c_z;
+ERROR:  role "c_z" does not exist
+> drop role if exists c_z, c_b;
+NOTICE:  role "c_z" does not exist, skipping
+NOTICE:  role "c_b" does not exist, skipping
+> drop role current_user;
+ERROR:  cannot use special role specifier in DROP ROLE
+> drop role pg_read_all_data;
+ERROR:  cannot drop role pg_read_all_data because it is required by the database system
+> create role o_a;
+> create role o_b;
+> create role o_c;
+> grant create on schema lane to o_a, o_b;
+> grant usage on schema lane to o_a, o_b, o_c;
+> \as o_a
+> create table owned (a int primary key, b text);
+> create sequence owned_seq;
+> create type owned_type as (a int);
+> create view owned_view as select a from owned;
+> grant select on owned to o_b;
+> grant select (b), update (b) on owned to o_c;
+> alter default privileges in schema lane grant select on tables to o_c;
+> \as o_b
+> create view other_view as select a from owned;
+> \as
+> drop role o_a;
+ERROR:  role "o_a" cannot be dropped because some objects depend on it
+DETAIL:  privileges for schema lane
+owner of table owned
+owner of sequence owned_seq
+owner of type owned_type
+owner of view owned_view
+owner of default privileges on new relations belonging to role o_a in schema lane
+> drop role o_c;
+ERROR:  role "o_c" cannot be dropped because some objects depend on it
+DETAIL:  privileges for schema lane
+privileges for column b of table owned
+privileges for default privileges on new relations belonging to role o_a in schema lane
+> drop role o_a, o_b, o_c;
+ERROR:  role "o_a" cannot be dropped because some objects depend on it
+DETAIL:  privileges for schema lane
+owner of table owned
+owner of sequence owned_seq
+owner of type owned_type
+owner of view owned_view
+owner of default privileges on new relations belonging to role o_a in schema lane
+> \as o_b
+> reassign owned by o_a to o_b;
+ERROR:  permission denied to reassign objects
+DETAIL:  Only roles with privileges of role "o_a" may reassign objects owned by it.
+> drop owned by o_a;
+ERROR:  permission denied to drop objects
+DETAIL:  Only roles with privileges of role "o_a" may drop objects owned by it.
+> \as
+> reassign owned by o_a to nobody;
+ERROR:  role "nobody" does not exist
+> reassign owned by pg_read_all_data to o_b;
+ERROR:  cannot reassign ownership of objects owned by role pg_read_all_data because they are required by the database system
+> drop owned by pg_read_all_data;
+ERROR:  cannot drop objects owned by role pg_read_all_data because they are required by the database system
+> reassign owned by o_a to o_c;
+> select relname, relowner::regrole, relacl from pg_class where relname like 'owned%' order by relname;
+owned|o_c|{o_c=arwdDxtm/o_c,o_b=r/o_c}
+owned_pkey|o_c|
+owned_seq|o_c|
+owned_type|o_c|
+owned_view|o_c|
+> select typname, typowner::regrole from pg_type where typname = 'owned_type';
+owned_type|o_c
+> reassign owned by o_c to o_a;
+> drop owned by o_c;
+> select relacl from pg_class where relname = 'owned';
+{o_a=arwdDxtm/o_a,o_b=r/o_a}
+> select attname, attacl from pg_attribute where attrelid = 'owned'::regclass and attnum > 0 order by attnum;
+a|
+b|{o_a=rw/o_a}
+> select count(*) from pg_default_acl where defaclrole = 'o_a'::regrole;
+0
+> drop role o_c;
+> drop owned by o_a;
+ERROR:  cannot drop desired object(s) because other objects depend on them
+DETAIL:  view other_view depends on table owned
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> drop owned by o_a cascade;
+NOTICE:  drop cascades to view other_view
+> select count(*) from pg_class where relname like 'owned%' or relname = 'other_view';
+0
+> drop role o_a;
+> drop owned by o_b;
+> drop role o_b;

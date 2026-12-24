@@ -151,3 +151,32 @@ fn tertiary_only_elements_with_uppercase_first() {
         assert!(k("a") <= k("ay"), "{c:?}");
     }
 }
+
+/// The orders are those of the library with `kr` in the name of the locale.
+#[test]
+fn a_reordering_goes_in_the_place_of_the_one_of_the_locale() {
+    let cases: [(&str, Option<&[&str]>, &str); 9] = [
+        ("en", Some(&["grek"]), " -+$1αaéZдאあ漢"),
+        ("en", Some(&["zzzz", "digit"]), " -+$aéZαдאあ漢1"),
+        ("en", Some(&["digit", "space"]), "-+$1 aéZαдאあ漢"),
+        ("en", Some(&["cyrl", "zzzz", "latn", "digit"]), " -+$дαאあ漢aéZ1"),
+        ("en", Some(&["grek", "digit"]), " -+$α1aéZдאあ漢"),
+        ("en", Some(&["zyyy", "grek"]), " -+$1αaéZдאあ漢"),
+        ("ru", None, " -+$1дaéZαאあ漢"),
+        ("ru", Some(&["latn"]), " -+$1aéZαдאあ漢"),
+        ("ru", Some(&["zzzz"]), " -+$1aéZαдאあ漢"),
+    ];
+    for (locale, codes, expected) in cases {
+        let c = Collation::for_locale(locale).unwrap();
+        let reorder = codes.map(|codes| {
+            let codes: Vec<String> = codes.iter().map(|c| (*c).to_owned()).collect();
+            Reordering::new(&codes, root().groups()).unwrap()
+        });
+        let mut letters: Vec<String> = expected.chars().rev().map(String::from).collect();
+        letters.sort_by_cached_key(|letter| match &reorder {
+            Some(reorder) => c.sort_key_reordered(letter, reorder.as_ref()),
+            None => c.sort_key(letter),
+        });
+        assert_eq!(letters.concat(), expected, "{locale} {codes:?}");
+    }
+}

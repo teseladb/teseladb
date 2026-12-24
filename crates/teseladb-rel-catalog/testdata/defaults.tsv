@@ -1,0 +1,41 @@
+16	0	0	btree=bool_ops hash=bool_ops
+17	0	0	brin=bytea_minmax_ops btree=bytea_ops hash=bytea_ops
+18	0	0	brin=char_minmax_ops btree=char_ops hash=char_ops
+19	18	950	brin=name_minmax_ops btree=name_ops hash=name_ops
+20	0	0	brin=int8_minmax_ops btree=int8_ops hash=int8_ops
+21	0	0	brin=int2_minmax_ops btree=int2_ops hash=int2_ops
+23	0	0	brin=int4_minmax_ops btree=int4_ops hash=int4_ops
+25	0	100	brin=text_minmax_ops btree=text_ops hash=text_ops spgist=text_ops
+26	0	0	brin=oid_minmax_ops btree=oid_ops hash=oid_ops
+27	0	0	brin=tid_minmax_ops btree=tid_ops hash=tid_ops
+28	0	0	hash=xid_ops
+29	0	0	hash=cid_ops
+30	26	0	btree=oidvector_ops hash=oidvector_ops
+600	701	0	gist=point_ops spgist=quad_point_ops
+603	600	0	brin=box_inclusion_ops gist=box_ops spgist=box_ops
+604	0	0	gist=poly_ops spgist=poly_ops
+700	0	0	brin=float4_minmax_ops btree=float4_ops hash=float4_ops
+701	0	0	brin=float8_minmax_ops btree=float8_ops hash=float8_ops
+718	0	0	gist=circle_ops
+774	0	0	brin=macaddr8_minmax_ops btree=macaddr8_ops hash=macaddr8_ops
+790	0	0	btree=money_ops
+829	0	0	brin=macaddr_minmax_ops btree=macaddr_ops hash=macaddr_ops
+869	0	0	brin=inet_inclusion_ops btree=inet_ops gist=inet_ops hash=inet_ops spgist=inet_ops
+1033	0	0	hash=aclitem_ops
+1042	0	100	brin=bpchar_minmax_ops btree=bpchar_ops hash=bpchar_ops
+1082	0	0	brin=date_minmax_ops btree=date_ops hash=date_ops
+1083	0	0	brin=time_minmax_ops btree=time_ops hash=time_ops
+1114	0	0	brin=timestamp_minmax_ops btree=timestamp_ops hash=timestamp_ops
+1184	0	0	brin=timestamptz_minmax_ops btree=timestamptz_ops hash=timestamptz_ops
+1186	0	0	brin=interval_minmax_ops btree=interval_ops hash=interval_ops
+1266	0	0	brin=timetz_minmax_ops btree=timetz_ops hash=timetz_ops
+1560	0	0	brin=bit_minmax_ops btree=bit_ops
+1562	0	0	brin=varbit_minmax_ops btree=varbit_ops
+1700	0	0	brin=numeric_minmax_ops btree=numeric_ops hash=numeric_ops
+2950	0	0	brin=uuid_minmax_ops btree=uuid_ops hash=uuid_ops
+3220	0	0	brin=pg_lsn_minmax_ops btree=pg_lsn_ops hash=pg_lsn_ops
+3614	0	0	btree=tsvector_ops gin=tsvector_ops gist=tsvector_ops
+3615	0	0	btree=tsquery_ops gist=tsquery_ops
+3802	0	0	btree=jsonb_ops gin=jsonb_ops hash=jsonb_ops
+5069	0	0	btree=xid8_ops hash=xid8_ops
+6437	0	0	btree=oid8_ops hash=oid8_ops

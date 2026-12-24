@@ -1,0 +1,391 @@
+//! The leases of the versions of the schema, kept in a table of the cluster (031 FR-003, 036 FR-009), and the numbers
+//! that the nodes reserve.
+//!
+//! A lease is written first and the version is read again after: whoever changes the schema looks at the leases after
+//! closing the database, so that either it finds the lease or who asked for it finds the database closed.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use teseladb_range::host::{Reply, TxnOp};
+use teseladb_range::rows::sequence::Options;
+use teseladb_range::rows::{RowOp, RowReply};
+use teseladb_rel_catalog::lease::{Host, Lease, Leases, MAX_SKEW, TTL};
+use teseladb_rel_core::{HashMap, Oid, Session, SqlError, SqlResult};
+use teseladb_rel_store::kv::{Expect, KvSource, KvWrite, ReadAt, See, WriteBatch};
+use teseladb_rel_txn::client::Wants;
+use teseladb_rel_txn::port::{Ask as RangeAsk, Cluster};
+
+use super::{Ask, Peers, shared};
+
+/// The storage of the table of the leases, which no relation has: the identifiers of the storage go up from the first
+/// ones.
+pub const TABLE: u32 = 0xFFFF_FFF0;
+/// How long to sleep between two looks at the leases of the others.
+const POLL: u64 = 10_000;
+
+/// What a key is of.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum Part {
+    Version = 1,
+    Closed = 2,
+    Lease = 3,
+    /// The numbers of the transactions.
+    Xids = 4,
+    /// The identifiers of the objects.
+    Oids = 5,
+    /// Where the queue of the notifications ends, and where it begins.
+    Head = 6,
+    Tail = 7,
+    /// A notification.
+    Notice = 8,
+    /// The settings of the cluster.
+    Settings = 9,
+    /// Until when a node is there.
+    Node = 10,
+    /// What a node counted, while it is stopped.
+    Kept = 11,
+    /// The replication slots.
+    Slots = 12,
+    /// The origins that are replayed, and who does it.
+    Origins = 13,
+    /// How far each origin was replayed.
+    Progress = 14,
+    /// What the transactions did that their rows do not tell.
+    Log = 15,
+    /// The number that tells the cluster from every other.
+    System = 16,
+}
+
+/// The versions of a core, in the cluster.
+pub struct ClusterLeases {
+    cluster: Rc<dyn Cluster>,
+    peers: Rc<dyn Peers>,
+    source: Rc<dyn KvSource>,
+    holder: u64,
+    root: Vec<u8>,
+}
+
+pub(crate) fn number(bytes: &[u8]) -> SqlResult<u64> {
+    let bytes = bytes.try_into().map_err(|_| SqlError::internal("a lease that cannot be read"))?;
+    Ok(u64::from_be_bytes(bytes))
+}
+
+/// The key of something of a database, under the keys that start with `root`.
+pub(crate) fn key(root: &[u8], part: Part, database: Oid, rest: &[u64]) -> Vec<u8> {
+    let mut key = [root, &[part as u8], &database.0.to_be_bytes()].concat();
+    rest.iter().for_each(|n| key.extend_from_slice(&n.to_be_bytes()));
+    key
+}
+
+/// Reserves `count` numbers in a row of a sequence that begins at `start` and gives the first. One with an end begins
+/// again after it.
+///
+/// # Errors
+///
+/// The statement was cancelled, or the range of the sequence does not answer.
+fn reserve(
+    cluster: &dyn Cluster,
+    key: &[u8],
+    (start, max): (i64, i64),
+    count: u32,
+) -> SqlResult<i64> {
+    let options = Options { start, increment: 1, min: start, max, cycle: true };
+    loop {
+        let op = RowOp::Next { key: key.to_vec(), options, cache: count };
+        let ask = RangeAsk { at: key.to_vec(), op: TxnOp::Rows(Box::new(op)) };
+        let reply = cluster.send(vec![ask])?.pop();
+        let Some(Ok(Reply::Rows(r))) = reply else {
+            let message = format!("the numbers of the cluster are not there: {reply:?}");
+            return Err(SqlError::internal(message));
+        };
+        match *r {
+            // Fewer than asked for: those before the end, which are lost.
+            RowReply::Numbers { first, last } if last - first + 1 >= i64::from(count) => {
+                return Ok(first);
+            }
+            RowReply::Numbers { .. } => {}
+            other => return Err(SqlError::internal(format!("unexpected {other:?}"))),
+        }
+    }
+}
+
+/// The leases of the schema as the statements of a session use them.
+pub trait Leased {
+    /// A statement starts: it works at the newest version until it ends.
+    fn start(&self, s: &mut Session);
+    /// It ends.
+    fn end(&self, s: &mut Session) -> SqlResult<()>;
+    /// Fails if the lease it runs under ended.
+    fn check(&self, s: &mut Session) -> SqlResult<()>;
+    /// Whether every node works at the last version of a database.
+    fn all_newest(&self, s: &mut Session, database: Oid) -> SqlResult<bool>;
+    /// Gives back the versions the statement worked at: from here on it reads the newest one.
+    fn leave(&self, s: &mut Session, database: Oid) -> SqlResult<()>;
+}
+
+/// The leases of a core with where they are kept.
+pub struct CoreLeases {
+    /// The leases.
+    pub leases: Rc<Leases<ClusterLeases>>,
+    /// Where they are.
+    pub host: Rc<ClusterLeases>,
+    /// The databases whose schema was about to change, the version there was, and until when their change is waited for.
+    told: RefCell<HashMap<Oid, (u64, i64)>>,
+}
+
+impl CoreLeases {
+    /// The leases of a core.
+    pub fn new(leases: Rc<Leases<ClusterLeases>>, host: Rc<ClusterLeases>) -> CoreLeases {
+        CoreLeases { leases, host, told: RefCell::default() }
+    }
+
+    /// This core was told that the schema of a database is about to change: it gives back what no statement of it uses, so
+    /// that whoever changes it waits only for those in course.
+    ///
+    /// # Errors
+    ///
+    /// The ranges do not answer.
+    pub fn told(&self, s: &mut Session, database: Oid) -> SqlResult<()> {
+        let version = self.host.committed(s, database)?;
+        let until = s.env().now() + TTL;
+        self.told.borrow_mut().insert(database, (version, until));
+        self.leases.leave(s, database, true)
+    }
+
+    /// Renews the leases, and gives back those that a statement may have asked for between the notice of a change and its
+    /// commit, which are of the version that it replaces. The node calls it every second.
+    ///
+    /// # Errors
+    ///
+    /// The ranges do not answer.
+    pub fn renew(&self, s: &mut Session) -> SqlResult<()> {
+        let told: Vec<_> = self.told.borrow().iter().map(|(d, t)| (*d, *t)).collect();
+        for (database, (version, until)) in told {
+            let changed = self.host.committed(s, database)? != version;
+            self.leases.leave(s, database, true)?;
+            if changed || s.env().now() > until {
+                self.told.borrow_mut().remove(&database);
+            }
+        }
+        self.leases.renew(s)
+    }
+}
+
+impl Leased for CoreLeases {
+    fn start(&self, s: &mut Session) {
+        self.leases.start(s);
+    }
+
+    fn end(&self, s: &mut Session) -> SqlResult<()> {
+        self.leases.end(s)
+    }
+
+    fn check(&self, s: &mut Session) -> SqlResult<()> {
+        self.leases.check(s)
+    }
+
+    fn leave(&self, s: &mut Session, database: Oid) -> SqlResult<()> {
+        self.leases.end(s)?;
+        self.leases.start(s);
+        self.leases.leave(s, database, true)
+    }
+
+    fn all_newest(&self, s: &mut Session, database: Oid) -> SqlResult<bool> {
+        let (host, now) = (&self.host, s.env().now());
+        let last = host.committed(s, database)?;
+        let old = |l: &Lease| l.version < last && l.expiry + MAX_SKEW > now;
+        Ok(!host.leases(s, database)?.iter().any(old))
+    }
+}
+
+/// The leases of a session, in its slot. One without them works by itself.
+#[derive(Default)]
+struct Slot(Option<Rc<dyn Leased>>);
+
+/// Gives a session the leases of its core.
+pub fn attach(s: &mut Session, leases: Rc<dyn Leased>) {
+    s.slot::<Slot>().0 = Some(leases);
+}
+
+/// A statement starts.
+pub(crate) fn start(s: &mut Session) {
+    if let Some(leases) = s.slot::<Slot>().0.clone() {
+        leases.start(s);
+    }
+}
+
+/// The statement ended.
+pub(crate) fn end(s: &mut Session) -> SqlResult<()> {
+    s.slot::<Slot>().0.clone().map_or(Ok(()), |leases| leases.end(s))
+}
+
+/// Before what it did commits.
+pub(crate) fn check(s: &mut Session) -> SqlResult<()> {
+    s.slot::<Slot>().0.clone().map_or(Ok(()), |leases| leases.check(s))
+}
+
+/// Waits until every node works at the last version of the schema of the database of the session.
+pub(crate) fn wait_for_newest(s: &mut Session) -> SqlResult<()> {
+    let Some(leases) = s.slot::<Slot>().0.clone() else { return Ok(()) };
+    // Its own lease of an older version would hold it back.
+    leases.leave(s, s.database)?;
+    while !leases.all_newest(s, s.database)? {
+        s.env().sleep(POLL)?;
+    }
+    Ok(())
+}
+
+/// Reserves a block of numbers for the transactions of a node.
+///
+/// # Errors
+///
+/// The statement was cancelled, or the range of the numbers does not answer.
+pub fn reserve_xids(cluster: &dyn Cluster, root: &[u8], count: u32) -> SqlResult<u64> {
+    let first = i64::try_from(teseladb_rel_txn::xid::FIRST_GIVEN).unwrap_or(i64::MAX);
+    let key = [root, &[Part::Xids as u8]].concat();
+    Ok(reserve(cluster, &key, (first, i64::MAX), count)?.cast_unsigned())
+}
+
+/// The first number of a transaction that no node has reserved.
+///
+/// # Errors
+///
+/// The statement was cancelled, or the range of the numbers does not answer.
+pub fn next_xid(cluster: &dyn Cluster, root: &[u8]) -> SqlResult<u64> {
+    next(cluster, root, Part::Xids, teseladb_rel_txn::xid::FIRST_GIVEN)
+}
+
+/// The first number of a kind that no node has reserved: `first` while none has.
+pub(crate) fn next(cluster: &dyn Cluster, root: &[u8], part: Part, first: u64) -> SqlResult<u64> {
+    let key = [root, &[part as u8]].concat();
+    let op = TxnOp::Rows(Box::new(RowOp::Last { key: key.clone() }));
+    match cluster.send(vec![RangeAsk { at: key, op }])?.pop() {
+        Some(Ok(Reply::Rows(r))) => match *r {
+            RowReply::At(Some(state), _) if state.called => Ok(state.value.cast_unsigned() + 1),
+            RowReply::At(Some(state), _) => Ok(state.value.cast_unsigned()),
+            RowReply::At(None, _) => Ok(first),
+            other => Err(SqlError::internal(format!("unexpected {other:?}"))),
+        },
+        other => Err(SqlError::internal(format!("unexpected {other:?}"))),
+    }
+}
+
+impl ClusterLeases {
+    /// The leases that `holder` takes, under the keys that start with `root`.
+    pub fn new(
+        cluster: Rc<dyn Cluster>,
+        peers: Rc<dyn Peers>,
+        source: Rc<dyn KvSource>,
+        holder: u64,
+        root: Vec<u8>,
+    ) -> ClusterLeases {
+        ClusterLeases { cluster, peers, source, holder, root }
+    }
+
+    fn key(&self, part: Part, database: Oid, rest: &[u64]) -> Vec<u8> {
+        key(&self.root, part, database, rest)
+    }
+
+    fn lease_key(&self, database: Oid, version: u64) -> Vec<u8> {
+        self.key(Part::Lease, database, &[self.holder, version])
+    }
+
+    fn one(&self, part: Part, database: Oid) -> SqlResult<Option<u64>> {
+        let key = self.key(part, database, &[]);
+        shared::all(&self.cluster, &key)?.first().map(|(_, value)| number(value)).transpose()
+    }
+
+    /// Writes a key in a transaction of its own.
+    fn put(&self, key: Vec<u8>, value: Option<u64>) -> SqlResult<()> {
+        let value = value.map(|n| n.to_be_bytes().to_vec());
+        shared::put(&self.cluster, key, value, Wants::Any).map(drop)
+    }
+
+    fn is_closed(&self, s: &mut Session, database: Oid) -> SqlResult<bool> {
+        let until = self.one(Part::Closed, database)?;
+        Ok(until.is_some_and(|at| at.cast_signed() > s.env().now()))
+    }
+}
+
+impl Host for ClusterLeases {
+    fn lease(&self, s: &mut Session, database: Oid, expiry: i64) -> SqlResult<Option<u64>> {
+        loop {
+            if self.is_closed(s, database)? {
+                return Ok(None);
+            }
+            let version = self.committed(s, database)?;
+            self.put(self.lease_key(database, version), Some(expiry.cast_unsigned()))?;
+            let closed = self.is_closed(s, database)?;
+            if !closed && self.committed(s, database)? == version {
+                return Ok(Some(version));
+            }
+            self.release(s, database, version)?;
+            if closed {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn release(&self, _: &mut Session, database: Oid, version: u64) -> SqlResult<()> {
+        self.put(self.lease_key(database, version), None)
+    }
+
+    fn leases(&self, _: &mut Session, database: Oid) -> SqlResult<Vec<Lease>> {
+        let rows = shared::all(&self.cluster, &self.key(Part::Lease, database, &[]))?;
+        let lease = |(key, expiry): (Vec<u8>, Vec<u8>)| {
+            let Some((holder, version)) = key.split_at_checked(8) else {
+                return Err(SqlError::internal("a lease that cannot be read"));
+            };
+            let expiry = number(&expiry)?.cast_signed();
+            Ok(Lease { holder: number(holder)?, version: number(version)?, expiry })
+        };
+        rows.into_iter().map(lease).collect()
+    }
+
+    fn committed(&self, _: &mut Session, database: Oid) -> SqlResult<u64> {
+        Ok(self.one(Part::Version, database)?.unwrap_or(0))
+    }
+
+    fn close(&self, _: &mut Session, database: Oid, until: i64) -> SqlResult<()> {
+        self.put(self.key(Part::Closed, database, &[]), Some(until.cast_unsigned()))
+    }
+
+    fn open(&self, _: &mut Session, database: Oid) -> SqlResult<()> {
+        self.put(self.key(Part::Closed, database, &[]), None)
+    }
+
+    fn advance(&self, s: &mut Session, database: Oid, from: u64) -> SqlResult<bool> {
+        let key = self.key(Part::Version, database, &[]);
+        let kv = self.source.kv(s)?;
+        let at = ReadAt { see: See::Latest, ..ReadAt::default() };
+        let now = kv.borrow_mut().get(&key, at)?;
+        let version = now.as_ref().map(|v| number(&v.bytes)).transpose()?;
+        if version.unwrap_or(0) != from {
+            // What a transaction does as it ends, such as dropping its temporary tables, can change the schema after its
+            // change was counted. It reads the version it wrote, which nobody else does yet.
+            return Ok(version == Some(from + 1) && self.committed(s, database)? == from);
+        }
+        let expect = now.map_or(Expect::Absent, |v| Expect::Version(v.version));
+        let mut batch = WriteBatch { at, ..WriteBatch::default() };
+        batch.add(key, Some((from + 1).to_be_bytes().to_vec()), expect);
+        let written = kv.borrow_mut().write(batch)?;
+        Ok(matches!(written, KvWrite::Done(_)))
+    }
+
+    fn notify(&self, _: &mut Session, database: Oid) -> SqlResult<()> {
+        self.peers.ask(&Ask::Changing(database)).map(|_| ())
+    }
+
+    fn notices(&self, database: Oid) -> u64 {
+        self.peers.changes(database)
+    }
+
+    fn reserve_oids(&self, _: &mut Session, count: u32) -> SqlResult<u32> {
+        let key = [&self.root[..], &[Part::Oids as u8]].concat();
+        let limits = (i64::from(Oid::FIRST_NORMAL.0), i64::from(u32::MAX));
+        let first = reserve(&*self.cluster, &key, limits, count)?;
+        u32::try_from(first).map_err(|_| SqlError::internal("an identifier out of its limits"))
+    }
+}

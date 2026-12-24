@@ -1,0 +1,157 @@
+> create type floats as range (subtype = float8, subtype_diff = float8mi);
+> select t.typname, t.typtype, t.typcategory, t.typalign, t.typstorage, t.typlen, a.typname from pg_type t join pg_type a on a.oid = t.typarray where t.typnamespace = 'lane'::regnamespace and t.typname like 'float%' order by t.typname;
+floats|r|R|d|x|-1|_floats
+floats_multirange|m|R|d|x|-1|_floats_multirange
+> select r.rngtypid::regtype, r.rngsubtype::regtype, r.rngmultitypid::regtype, r.rngcollation, r.rngcanonical, r.rngsubdiff, r.rngconstruct2::regprocedure, r.rngconstruct3::regprocedure, r.rngmltconstruct0::regprocedure, r.rngmltconstruct1::regprocedure, r.rngmltconstruct2::regprocedure from pg_range r where r.rngtypid = 'floats'::regtype;
+floats|double precision|floats_multirange|0|-|float8mi|floats(double precision,double precision)|floats(double precision,double precision,text)|floats_multirange()|floats_multirange(floats)|floats_multirange(floats[])
+> select proname, pronargs, prosrc, proisstrict, provolatile, proparallel, proargmodes, provariadic::regtype, proowner = 10 from pg_proc where pronamespace = 'lane'::regnamespace order by prosrc;
+floats_multirange|0|multirange_constructor0|t|i|s||-|t
+floats_multirange|1|multirange_constructor1|t|i|s||-|t
+floats_multirange|1|multirange_constructor2|t|i|s|{v}|floats|t
+floats|2|range_constructor2|f|i|s||-|t
+floats|3|range_constructor3|f|i|s||-|t
+> select castcontext, castmethod, castfunc::regprocedure from pg_cast where castsource = 'floats'::regtype;
+e|f|floats_multirange(floats)
+> select * from (select pg_describe_object(classid, objid, objsubid) as one, pg_describe_object(refclassid, refobjid, refobjsubid) as other, deptype from pg_depend where refobjid in ('floats'::regtype, 'floats_multirange'::regtype) or objid in ('floats'::regtype, 'floats_multirange'::regtype)) d order by one collate "C", other collate "C", deptype;
+cast from floats to floats_multirange|type floats|i
+cast from floats to floats_multirange|type floats_multirange|i
+function floats(double precision,double precision)|type floats|i
+function floats(double precision,double precision)|type floats|n
+function floats(double precision,double precision,text)|type floats|i
+function floats(double precision,double precision,text)|type floats|n
+function floats_multirange()|type floats_multirange|i
+function floats_multirange()|type floats_multirange|n
+function floats_multirange(floats)|type floats|n
+function floats_multirange(floats)|type floats_multirange|i
+function floats_multirange(floats)|type floats_multirange|n
+function floats_multirange(floats[])|type floats_multirange|i
+function floats_multirange(floats[])|type floats_multirange|n
+type floats|schema lane|n
+type floats[]|type floats|i
+type floats_multirange|schema lane|n
+type floats_multirange|type floats|i
+type floats_multirange[]|type floats_multirange|i
+> select floats(1.5, 3), floats(1, 2, '[]'), floats_multirange(floats(1, 2), floats(4, 5)), floats(1, 2)::floats_multirange, '[1,2)'::floats;
+[1.5,3)|[1,2]|{[1,2),[4,5)}|{[1,2)}|[1,2)
+> create type floats as range (subtype = float8);
+ERROR:  type "floats" already exists
+> create type nothing as range (collation = "C");
+ERROR:  type attribute "subtype" is required
+> create type nothing as range (subtype = float8, subtype = int4);
+ERROR:  conflicting or redundant options
+> create type nothing as range (subtype = float8, wrong = 3);
+ERROR:  type attribute "wrong" not recognized
+> create type nothing as range (subtype = nothere);
+ERROR:  type "nothere" does not exist
+> create type nothing as range (subtype = anyelement);
+ERROR:  range subtype cannot be anyelement
+> create type nothing as range (subtype = float8, subtype_opclass = nothere);
+ERROR:  operator class "nothere" does not exist for access method "btree"
+> create type nothing as range (subtype = float8, subtype_opclass = text_ops);
+ERROR:  operator class "text_ops" does not accept data type double precision
+> create type nothing as range (subtype = point);
+ERROR:  data type point has no default operator class for access method "btree"
+HINT:  You must specify an operator class for the range type or define a default operator class for the subtype.
+> create type nothing as range (subtype = float8, collation = "C");
+ERROR:  range collation specified but subtype does not support collation
+> create type nothing as range (subtype = text, collation = nothere);
+ERROR:  collation "nothere" for encoding "UTF8" does not exist
+> create type nothing as range (subtype = float8, subtype_diff = nothere);
+ERROR:  function nothere(double precision, double precision) does not exist
+> create type nothing as range (subtype = float8, subtype_diff = float8lt);
+ERROR:  range subtype diff function float8lt(double precision, double precision) must return type double precision
+> create type nothing as range (subtype = float8, canonical = nothere);
+ERROR:  cannot specify a canonical function without a pre-created shell type
+HINT:  Create the type as a shell type, then create its canonicalization function, then do a full CREATE TYPE.
+> create type nothing as range (subtype = float8, subtype_opclass = float8_ops, subtype_opclass = float8_ops);
+ERROR:  conflicting or redundant options
+> create type nothing as range (subtype = float8, multirange_type_name = a, multirange_type_name = b);
+ERROR:  conflicting or redundant options
+> create type texts as range (subtype = text, collation = "C");
+> select rngcollation::regcollation from pg_range where rngtypid = 'texts'::regtype;
+"C"
+> create type plain_texts as range (subtype = text, subtype_opclass = text_pattern_ops);
+> select rngcollation::regcollation, opcname from pg_range join pg_opclass o on o.oid = rngsubopc where rngtypid = 'plain_texts'::regtype;
+"default"|text_pattern_ops
+> create type names_arange as range (subtype = name);
+> select rngmultitypid::regtype from pg_range where rngtypid = 'names_arange'::regtype;
+names_amultirange
+> create type clash_multirange as (a int);
+> create type clash as range (subtype = int4);
+ERROR:  type "clash_multirange" already exists
+DETAIL:  Failed while creating a multirange type for type "clash".
+HINT:  You can manually specify a multirange type name using the "multirange_type_name" attribute.
+> create type clash as range (subtype = int4, multirange_type_name = clashes);
+> select 'clash'::regtype, rngmultitypid::regtype from pg_range where rngtypid = 'clash'::regtype;
+clash|clashes
+> create type floats_two as range (subtype = float8, multirange_type_name = floats);
+ERROR:  type "floats" already exists
+> create type pairs as range (subtype = float8, multirange_type_name = _floats);
+> select t.typname, a.typname from pg_type t join pg_type a on a.oid = t.typarray where t.typname in ('floats', '_floats') order by 1;
+_floats|__floats_1
+floats|__floats
+> create type whole;
+> create function whole_canonical(whole) returns whole language internal immutable strict as 'int4range_canonical';
+NOTICE:  argument type whole is only a shell
+NOTICE:  return type whole is only a shell
+> create function whole_volatile(whole) returns whole language internal volatile strict as 'int4range_canonical';
+NOTICE:  argument type whole is only a shell
+NOTICE:  return type whole is only a shell
+> create function whole_other(whole) returns int language internal immutable strict as 'int4in';
+NOTICE:  argument type whole is only a shell
+> create type whole as range (subtype = int4, canonical = whole_other);
+ERROR:  range canonical function whole_other(whole) must return range type
+> create type whole as range (subtype = int4, canonical = whole_volatile);
+ERROR:  range canonical function whole_volatile(whole) must be immutable
+> create type whole as range (subtype = int4, canonical = whole_canonical, subtype_diff = int4range_subdiff);
+> select '[1,3]'::whole, whole(1, 5, '(]'), rngcanonical, rngsubdiff from pg_range where rngtypid = 'whole'::regtype;
+[1,4)|[2,6)|whole_canonical|int4range_subdiff
+> create type unsteady as range (subtype = float8, subtype_diff = lane.minus);
+ERROR:  function lane.minus(double precision, double precision) does not exist
+> create function lane.minus(float8, float8) returns float8 language internal volatile strict as 'float8mi';
+> create type unsteady as range (subtype = float8, subtype_diff = lane.minus);
+ERROR:  range subtype diff function lane.minus(double precision, double precision) must be immutable
+> \role ranger
+> \as ranger
+> create type mine as range (subtype = int4);
+ERROR:  no schema has been selected to create in
+> \as
+> grant usage, create on schema lane to ranger;
+> revoke execute on function whole_canonical(whole) from public;
+> create type secret as (a int, b int);
+> revoke usage on type secret from public;
+> create function steps(float8, float8) returns float8 language internal immutable strict as 'float8mi';
+> revoke execute on function steps(float8, float8) from public;
+> \as ranger
+> create type mine as range (subtype = secret);
+ERROR:  permission denied for type secret
+> create type mine as range (subtype = float8, subtype_diff = steps);
+ERROR:  permission denied for function steps
+> create type mine as range (subtype = int4);
+> select typowner::regrole, typacl from pg_type where typname like 'mine%' order by typname;
+ranger|
+ranger|
+> \as
+> create type secrets as range (subtype = secret);
+> select secrets('(1,2)', '(1,3)');
+["(1,2)","(1,3)")
+> alter type floats rename to doubles;
+> select rngtypid::regtype, rngmultitypid::regtype from pg_range where rngsubtype = 'float8'::regtype and rngtypid::regtype::text like 'd%';
+doubles|floats_multirange
+> drop function floats(float8, float8);
+ERROR:  cannot drop function floats(double precision,double precision) because type doubles requires it
+HINT:  You can drop type doubles instead.
+> drop type floats_multirange;
+ERROR:  cannot drop type floats_multirange because type doubles requires it
+HINT:  You can drop type doubles instead.
+> drop type secret;
+ERROR:  cannot drop type secret because other objects depend on it
+DETAIL:  type secrets depends on type secret
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> drop type secret cascade;
+NOTICE:  drop cascades to type secrets
+> drop type doubles;
+> select count(*) from pg_range where rngtypid::regtype::text in ('doubles', 'floats', 'secrets');
+0
+> select count(*) from pg_proc where pronamespace = 'lane'::regnamespace and proname in ('floats', 'floats_multirange', 'secrets');
+0

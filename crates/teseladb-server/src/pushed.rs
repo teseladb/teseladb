@@ -28,6 +28,10 @@ pub enum Work {
     /// maps hold no document the filter accepts. A node that does not know it declines it, and
     /// the reader reads the part itself.
     FilterAt(teseladb_hlc::Hlc, Vec<u8>),
+    /// [`Work::Fold`] over the documents at a mark the reader fixed: the one mark of the command
+    /// that asks (005 FR-044). A node that does not know it does not read the request, and the
+    /// reader reads the part itself.
+    FoldAt(teseladb_hlc::Hlc, Vec<u8>),
 }
 
 /// What the leader answers for a [`Work`] over a part of its range.
@@ -63,6 +67,7 @@ pub enum Worked {
 const FOLD: u8 = 0;
 const FILTER: u8 = 1;
 const FILTER_AT: u8 = 2;
+const FOLD_AT: u8 = 3;
 
 /// Data blocks this node's cores passed over by their zone maps in the parts of SQL fragments' scans at their
 /// statements' marks ([`Work::FilterAt`], 025 FR-052).
@@ -284,6 +289,9 @@ impl Work {
             Work::FilterAt(mark, filter) => {
                 e.u8(FILTER_AT).u64(mark.physical).u32(mark.logical).bytes(filter);
             }
+            Work::FoldAt(mark, program) => {
+                e.u8(FOLD_AT).u64(mark.physical).u32(mark.logical).bytes(program);
+            }
         }
     }
 
@@ -296,6 +304,10 @@ impl Work {
             FILTER_AT => {
                 let mark = teseladb_hlc::Hlc { physical: d.u64()?, logical: d.u32()? };
                 Ok(Work::FilterAt(mark, d.bytes()?.to_vec()))
+            }
+            FOLD_AT => {
+                let mark = teseladb_hlc::Hlc { physical: d.u64()?, logical: d.u32()? };
+                Ok(Work::FoldAt(mark, d.bytes()?.to_vec()))
             }
             _ => Err(DecodeError::InvalidValue { offset: at }),
         }
@@ -324,7 +336,7 @@ impl Work {
         let examined = u32::try_from(rows.len()).unwrap_or(u32::MAX);
         let next = next_after(&rows, limit);
         match self {
-            Work::Fold(program) => {
+            Work::Fold(program) | Work::FoldAt(_, program) => {
                 crate::data::note_fold_documents(rows.len());
                 let groups = Program::decode(program)
                     .and_then(|p| p.run(&rows))
@@ -356,7 +368,9 @@ impl Work {
     ) -> Worked {
         let (inputs, docs, next) = crate::data::inputs_of(pieces, limit);
         let examined = u32::try_from(docs).unwrap_or(u32::MAX);
-        let Work::Fold(program) = self else { return Worked::Declined };
+        let (Work::Fold(program) | Work::FoldAt(_, program)) = self else {
+            return Worked::Declined;
+        };
         crate::data::note_fold_documents(docs);
         let groups = Program::decode(program)
             .and_then(|p| p.run_inputs(&inputs))
@@ -498,6 +512,7 @@ mod tests {
             Work::Fold(Vec::new()),
             Work::Filter(vec![5, 0]),
             Work::FilterAt(mark, vec![5, 0]),
+            Work::FoldAt(mark, vec![1, 2, 3]),
         ];
         for w in works {
             let mut e = Encoder::new();

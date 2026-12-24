@@ -72,6 +72,81 @@ fn intents_answered_in_the_log_do_not_hold_back_a_scan_outside_the_core() {
     assert!(matches!(newest, teseladb_range::view::Newest::No), "{newest:?}");
 }
 
+/// 005 FR-044: a command over several ranges reads them all at one mark of the node's clock, which the view of a
+/// range serves above its closed mark once it holds every transactional entry at or below it. With the intents of
+/// a transaction in the log and not applied, a view serves no command's mark from the intents' mark on: their
+/// transaction may commit at it, and the view of another of its ranges would show the commit while this one shows
+/// nothing (F004 of the 026 tester: sums of 4,987 or 5,046 where 5,000 was right). Below that mark it serves it,
+/// and so does every view once the intents are applied. A view published before the intents went into the log
+/// cannot tell their mark, and serves none above its closed mark from then on. A statement's mark, which other
+/// reads repeat, is served only up to the closed mark all along (025 FR-023). A view that serves a command's mark
+/// above its closed one leaves it in the leader's read cache, as a read at a mark of the clock does: the
+/// transaction's intents, proposed after such a read, take a mark above it.
+#[test]
+fn a_view_serves_a_command_s_mark_only_with_every_transactional_entry_at_or_below_it() {
+    use teseladb_range::view::At;
+
+    let mut n = Node::new();
+    let base = n.write(A, b"v1");
+    let part = Part { docs: 10, backward: false, blocks: 64 };
+    let mut cache = ViewCache::default();
+    let mut served = |view: &teseladb_range::view::RangeView, at: At, now| {
+        let local = ReadConcern::Local;
+        view.scan_at_pausing(&mut cache, (A, END), part, at, || now, local, |_| false, || {})
+            .map(|read| read.rows)
+    };
+    let row = vec![(A.to_vec(), (DOC, b"v1".to_vec()))];
+    // A mark between the write and whatever the clock gives next: above the view's closed mark, and
+    // one the node's clock had given by now, as a command's is.
+    let between = Hlc { physical: base.physical, logical: base.logical + 1 };
+
+    // No transactional entry so far: the view holds them all at any mark the clock gave, above its
+    // closed mark too.
+    let quiet = n.host.views().get(G).expect("the view of a range this node leads");
+    assert!(quiet.closed_mark() < between, "a view without readers closes at what it applied");
+    assert_eq!(
+        served(&quiet, At::from(between), n.now),
+        None,
+        "a statement's mark above the closed one"
+    );
+    assert!(quiet.holds_transactions_at(between));
+    assert!(quiet.serves_command(&quiet.begin(), between, || n.now));
+    assert_eq!(served(&quiet, At::command(between), n.now), Some(row.clone()));
+
+    // The intents of a transaction in the log, not applied.
+    let w1 = WriteConcern { w: W::Nodes(1), j: false };
+    let (now, wall) = (n.now, n.wall());
+    let op = intents(T1, base, &[(B, put(b"x"))]);
+    let id = n.host.txn(&mut n.core, TxnReq { g: G, op, wc: w1 }, now, wall);
+    n.host.poll(&mut n.core, now, wall);
+    let answered = n.host.take_replies();
+    let reply = answered.into_iter().find(|(r, _)| *r == id).expect("in the log").1;
+    let intent = intents_mark(reply);
+    let later = n.host_mark();
+    assert!(between < intent && intent <= later);
+    let pending = n.host.views().get(G).expect("the view of a range this node leads");
+    assert!(pending.closed_mark() < between);
+    assert!(pending.holds_transactions_at(between), "below the intents' mark");
+    assert_eq!(served(&pending, At::command(between), n.now), Some(row.clone()));
+    for at in [intent, later] {
+        assert!(!pending.holds_transactions_at(at), "{at:?}");
+        assert!(!pending.serves_command(&pending.begin(), at, || n.now), "{at:?}");
+        assert_eq!(served(&pending, At::command(at), n.now), None, "{at:?}");
+    }
+    // The view of before the intents does not know their mark.
+    assert!(!quiet.holds_transactions_at(between));
+    assert_eq!(served(&quiet, At::command(between), n.now), None);
+
+    // Applied: the view holds them at any mark the clock gave, and the intent sends the scan of its
+    // key to the core.
+    n.settle();
+    let applied = n.host.views().get(G).expect("the view of a range this node leads");
+    let now_mark = n.host_mark();
+    assert!(applied.holds_transactions_at(now_mark));
+    assert!(applied.serves_command(&applied.begin(), now_mark, || n.now));
+    assert_eq!(served(&applied, At::command(now_mark), n.now), None, "the scan meets the intent");
+}
+
 /// A transaction commits once each range it wrote in answered `CheckIntents` (FR-021), and its
 /// client reads right after the commit. A view published before the intents were applied reads
 /// at a mark below the commit's: a scan outside the core that begins once the check is answered

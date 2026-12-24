@@ -1,0 +1,2959 @@
+NOTICE:  extension "btree_gin" already exists, skipping
+NOTICE:  extension "btree_gist" already exists, skipping
+type	smallint	-32768|-300|-1|0|1|7|300|32767
+type	integer	-2147483648|-40000|-32768|-1|0|7|32767|40000|2147483647
+type	bigint	-9223372036854775808|-3000000000|-2147483648|-1|0|7|32767|3000000000|9223372036854775807
+type	real	-Infinity|-3.4e38|-1.5|0|0.1|1|3.4e38|Infinity|NaN
+type	double precision	-Infinity|-1e300|-1.5|0|0.1|0.10000000149011612|1|1e300|Infinity|NaN
+type	money	-$92233720368547758.08|-$1.00|$0.00|$0.01|$1234.56
+type	oid	0|1|700|2147483648|4294967295
+type	boolean	f|t
+type	timestamp without time zone	-infinity|4714-11-24 00:00:00 BC|1999-12-31 23:59:59.999999|2000-01-01 00:00:00|2024-10-27 01:30:00|2024-10-27 02:30:00|2024-10-27 03:00:00|2024-03-31 01:30:00|2024-03-31 03:30:00|infinity
+type	timestamp with time zone	-infinity|2000-01-01 00:00:00+01|2024-10-27 00:30:00+00|2024-10-27 01:30:00+00|2024-10-27 02:00:00+00|2024-03-31 01:30:00+00|2024-03-31 00:59:59+00|infinity
+type	date	-infinity|4714-11-24 BC|1999-12-31|2000-01-01|2024-10-27|2024-10-28|5874897-12-31|infinity
+type	time without time zone	00:00:00|00:00:00.000001|12:30:00|23:59:59.999999|24:00:00
+type	time with time zone	00:00:00+15:59|00:00:00-15:59|12:30:00+00|13:30:00+01|14:00:00+02|24:00:00+00
+type	interval	-infinity|-1 mon|-1 day|00:00:00|24:00:00|1 day|30 days|1 mon|1 mon 00:00:00.5|infinity
+type	macaddr	00:00:00:00:00:00|08:00:2b:01:02:03|08:00:2b:01:02:04|ff:ff:ff:ff:ff:ff
+type	macaddr8	00:00:00:00:00:00:00:00|08:00:2b:01:02:03:04:05|08:00:2b:01:02:03:04:06|ff:ff:ff:ff:ff:ff:ff:ff
+type	inet	0.0.0.0/0|10.0.0.1/8|10.0.0.1|10.0.0.2|192.168.1.0/24|255.255.255.255|::|::1/64|2001:db8::1|2001:db8::1:1
+type	cidr	0.0.0.0/0|10.0.0.0/8|10.0.0.0/16|192.168.1.0/24|2001:db8::/32|2001:db8::1/128
+type	text	|a|aa|aab|ab|b|ñandú|ñu|zz|a 
+type	character	|a|aa|aab|ab  |ab|b|ñandú|zz
+type	name	|a|aa|aab|ab|b|ñu|zz
+type	char	|a|b|z|~
+type	bytea	\x|\x00|\x0001|\x6162|\x616263|\x6163|\xff|\xffff
+type	bit	0|1
+type	bit varying	|0|1|00|0101|01010101|010101011|111111111111
+type	numeric	-Infinity|-12345678901234567890.5|-1|0|0.00001|1|1.10|1e30|Infinity|NaN
+type	uuid	00000000-0000-0000-0000-000000000000|00000000-0000-0001-0000-000000000000|5b35380a-7143-4912-9b55-f322699c6770|ffffffff-ffff-ffff-ffff-ffffffffffff
+type	anyenum	lowest|low|middle|high
+gin	1	char	char	charlt		00000
+gin	1	char	char	charlt	a	10000
+gin	1	char	char	charlt	b	11000
+gin	1	char	char	charlt	z	11100
+gin	1	char	char	charlt	~	11110
+gin	2	char	char	charle		10000
+gin	2	char	char	charle	a	11000
+gin	2	char	char	charle	b	11100
+gin	2	char	char	charle	z	11110
+gin	2	char	char	charle	~	11111
+gin	3	char	char	chareq		10000
+gin	3	char	char	chareq	a	01000
+gin	3	char	char	chareq	b	00100
+gin	3	char	char	chareq	z	00010
+gin	3	char	char	chareq	~	00001
+gin	4	char	char	charge		11111
+gin	4	char	char	charge	a	01111
+gin	4	char	char	charge	b	00111
+gin	4	char	char	charge	z	00011
+gin	4	char	char	charge	~	00001
+gin	5	char	char	chargt		01111
+gin	5	char	char	chargt	a	00111
+gin	5	char	char	chargt	b	00011
+gin	5	char	char	chargt	z	00001
+gin	5	char	char	chargt	~	00000
+gin	1	bigint	bigint	int8lt	-9223372036854775808	000000000
+gin	1	bigint	bigint	int8lt	-3000000000	100000000
+gin	1	bigint	bigint	int8lt	-2147483648	110000000
+gin	1	bigint	bigint	int8lt	-1	111000000
+gin	1	bigint	bigint	int8lt	0	111100000
+gin	1	bigint	bigint	int8lt	7	111110000
+gin	1	bigint	bigint	int8lt	32767	111111000
+gin	1	bigint	bigint	int8lt	3000000000	111111100
+gin	1	bigint	bigint	int8lt	9223372036854775807	111111110
+gin	2	bigint	bigint	int8le	-9223372036854775808	100000000
+gin	2	bigint	bigint	int8le	-3000000000	110000000
+gin	2	bigint	bigint	int8le	-2147483648	111000000
+gin	2	bigint	bigint	int8le	-1	111100000
+gin	2	bigint	bigint	int8le	0	111110000
+gin	2	bigint	bigint	int8le	7	111111000
+gin	2	bigint	bigint	int8le	32767	111111100
+gin	2	bigint	bigint	int8le	3000000000	111111110
+gin	2	bigint	bigint	int8le	9223372036854775807	111111111
+gin	3	bigint	bigint	int8eq	-9223372036854775808	100000000
+gin	3	bigint	bigint	int8eq	-3000000000	010000000
+gin	3	bigint	bigint	int8eq	-2147483648	001000000
+gin	3	bigint	bigint	int8eq	-1	000100000
+gin	3	bigint	bigint	int8eq	0	000010000
+gin	3	bigint	bigint	int8eq	7	000001000
+gin	3	bigint	bigint	int8eq	32767	000000100
+gin	3	bigint	bigint	int8eq	3000000000	000000010
+gin	3	bigint	bigint	int8eq	9223372036854775807	000000001
+gin	4	bigint	bigint	int8ge	-9223372036854775808	111111111
+gin	4	bigint	bigint	int8ge	-3000000000	011111111
+gin	4	bigint	bigint	int8ge	-2147483648	001111111
+gin	4	bigint	bigint	int8ge	-1	000111111
+gin	4	bigint	bigint	int8ge	0	000011111
+gin	4	bigint	bigint	int8ge	7	000001111
+gin	4	bigint	bigint	int8ge	32767	000000111
+gin	4	bigint	bigint	int8ge	3000000000	000000011
+gin	4	bigint	bigint	int8ge	9223372036854775807	000000001
+gin	5	bigint	bigint	int8gt	-9223372036854775808	011111111
+gin	5	bigint	bigint	int8gt	-3000000000	001111111
+gin	5	bigint	bigint	int8gt	-2147483648	000111111
+gin	5	bigint	bigint	int8gt	-1	000011111
+gin	5	bigint	bigint	int8gt	0	000001111
+gin	5	bigint	bigint	int8gt	7	000000111
+gin	5	bigint	bigint	int8gt	32767	000000011
+gin	5	bigint	bigint	int8gt	3000000000	000000001
+gin	5	bigint	bigint	int8gt	9223372036854775807	000000000
+gin	17	bigint	smallint	int82lt	-32768	111000000
+gin	17	bigint	smallint	int82lt	-300	111000000
+gin	17	bigint	smallint	int82lt	-1	111000000
+gin	17	bigint	smallint	int82lt	0	111100000
+gin	17	bigint	smallint	int82lt	1	111110000
+gin	17	bigint	smallint	int82lt	7	111110000
+gin	17	bigint	smallint	int82lt	300	111111000
+gin	17	bigint	smallint	int82lt	32767	111111000
+gin	18	bigint	smallint	int82le	-32768	111000000
+gin	18	bigint	smallint	int82le	-300	111000000
+gin	18	bigint	smallint	int82le	-1	111100000
+gin	18	bigint	smallint	int82le	0	111110000
+gin	18	bigint	smallint	int82le	1	111110000
+gin	18	bigint	smallint	int82le	7	111111000
+gin	18	bigint	smallint	int82le	300	111111000
+gin	18	bigint	smallint	int82le	32767	111111100
+gin	19	bigint	smallint	int82eq	-32768	000000000
+gin	19	bigint	smallint	int82eq	-300	000000000
+gin	19	bigint	smallint	int82eq	-1	000100000
+gin	19	bigint	smallint	int82eq	0	000010000
+gin	19	bigint	smallint	int82eq	1	000000000
+gin	19	bigint	smallint	int82eq	7	000001000
+gin	19	bigint	smallint	int82eq	300	000000000
+gin	19	bigint	smallint	int82eq	32767	000000100
+gin	20	bigint	smallint	int82ge	-32768	000111111
+gin	20	bigint	smallint	int82ge	-300	000111111
+gin	20	bigint	smallint	int82ge	-1	000111111
+gin	20	bigint	smallint	int82ge	0	000011111
+gin	20	bigint	smallint	int82ge	1	000001111
+gin	20	bigint	smallint	int82ge	7	000001111
+gin	20	bigint	smallint	int82ge	300	000000111
+gin	20	bigint	smallint	int82ge	32767	000000111
+gin	21	bigint	smallint	int82gt	-32768	000111111
+gin	21	bigint	smallint	int82gt	-300	000111111
+gin	21	bigint	smallint	int82gt	-1	000011111
+gin	21	bigint	smallint	int82gt	0	000001111
+gin	21	bigint	smallint	int82gt	1	000001111
+gin	21	bigint	smallint	int82gt	7	000000111
+gin	21	bigint	smallint	int82gt	300	000000111
+gin	21	bigint	smallint	int82gt	32767	000000011
+gin	33	bigint	integer	int84lt	-2147483648	110000000
+gin	33	bigint	integer	int84lt	-40000	111000000
+gin	33	bigint	integer	int84lt	-32768	111000000
+gin	33	bigint	integer	int84lt	-1	111000000
+gin	33	bigint	integer	int84lt	0	111100000
+gin	33	bigint	integer	int84lt	7	111110000
+gin	33	bigint	integer	int84lt	32767	111111000
+gin	33	bigint	integer	int84lt	40000	111111100
+gin	33	bigint	integer	int84lt	2147483647	111111100
+gin	34	bigint	integer	int84le	-2147483648	111000000
+gin	34	bigint	integer	int84le	-40000	111000000
+gin	34	bigint	integer	int84le	-32768	111000000
+gin	34	bigint	integer	int84le	-1	111100000
+gin	34	bigint	integer	int84le	0	111110000
+gin	34	bigint	integer	int84le	7	111111000
+gin	34	bigint	integer	int84le	32767	111111100
+gin	34	bigint	integer	int84le	40000	111111100
+gin	34	bigint	integer	int84le	2147483647	111111100
+gin	35	bigint	integer	int84eq	-2147483648	001000000
+gin	35	bigint	integer	int84eq	-40000	000000000
+gin	35	bigint	integer	int84eq	-32768	000000000
+gin	35	bigint	integer	int84eq	-1	000100000
+gin	35	bigint	integer	int84eq	0	000010000
+gin	35	bigint	integer	int84eq	7	000001000
+gin	35	bigint	integer	int84eq	32767	000000100
+gin	35	bigint	integer	int84eq	40000	000000000
+gin	35	bigint	integer	int84eq	2147483647	000000000
+gin	36	bigint	integer	int84ge	-2147483648	001111111
+gin	36	bigint	integer	int84ge	-40000	000111111
+gin	36	bigint	integer	int84ge	-32768	000111111
+gin	36	bigint	integer	int84ge	-1	000111111
+gin	36	bigint	integer	int84ge	0	000011111
+gin	36	bigint	integer	int84ge	7	000001111
+gin	36	bigint	integer	int84ge	32767	000000111
+gin	36	bigint	integer	int84ge	40000	000000011
+gin	36	bigint	integer	int84ge	2147483647	000000011
+gin	37	bigint	integer	int84gt	-2147483648	000111111
+gin	37	bigint	integer	int84gt	-40000	000111111
+gin	37	bigint	integer	int84gt	-32768	000111111
+gin	37	bigint	integer	int84gt	-1	000011111
+gin	37	bigint	integer	int84gt	0	000001111
+gin	37	bigint	integer	int84gt	7	000000111
+gin	37	bigint	integer	int84gt	32767	000000011
+gin	37	bigint	integer	int84gt	40000	000000011
+gin	37	bigint	integer	int84gt	2147483647	000000011
+gin	1	bit	bit	bitlt	0	00
+gin	1	bit	bit	bitlt	1	10
+gin	2	bit	bit	bitle	0	10
+gin	2	bit	bit	bitle	1	11
+gin	3	bit	bit	biteq	0	10
+gin	3	bit	bit	biteq	1	01
+gin	4	bit	bit	bitge	0	11
+gin	4	bit	bit	bitge	1	01
+gin	5	bit	bit	bitgt	0	01
+gin	5	bit	bit	bitgt	1	00
+gin	1	bit varying	bit varying	varbitlt		00000000
+gin	1	bit varying	bit varying	varbitlt	0	10000000
+gin	1	bit varying	bit varying	varbitlt	1	11011110
+gin	1	bit varying	bit varying	varbitlt	00	11000000
+gin	1	bit varying	bit varying	varbitlt	0101	11010000
+gin	1	bit varying	bit varying	varbitlt	01010101	11011000
+gin	1	bit varying	bit varying	varbitlt	010101011	11011100
+gin	1	bit varying	bit varying	varbitlt	111111111111	11111110
+gin	2	bit varying	bit varying	varbitle		10000000
+gin	2	bit varying	bit varying	varbitle	0	11000000
+gin	2	bit varying	bit varying	varbitle	1	11111110
+gin	2	bit varying	bit varying	varbitle	00	11010000
+gin	2	bit varying	bit varying	varbitle	0101	11011000
+gin	2	bit varying	bit varying	varbitle	01010101	11011100
+gin	2	bit varying	bit varying	varbitle	010101011	11011110
+gin	2	bit varying	bit varying	varbitle	111111111111	11111111
+gin	3	bit varying	bit varying	varbiteq		10000000
+gin	3	bit varying	bit varying	varbiteq	0	01000000
+gin	3	bit varying	bit varying	varbiteq	1	00100000
+gin	3	bit varying	bit varying	varbiteq	00	00010000
+gin	3	bit varying	bit varying	varbiteq	0101	00001000
+gin	3	bit varying	bit varying	varbiteq	01010101	00000100
+gin	3	bit varying	bit varying	varbiteq	010101011	00000010
+gin	3	bit varying	bit varying	varbiteq	111111111111	00000001
+gin	4	bit varying	bit varying	varbitge		11111111
+gin	4	bit varying	bit varying	varbitge	0	01111111
+gin	4	bit varying	bit varying	varbitge	1	00100001
+gin	4	bit varying	bit varying	varbitge	00	00111111
+gin	4	bit varying	bit varying	varbitge	0101	00101111
+gin	4	bit varying	bit varying	varbitge	01010101	00100111
+gin	4	bit varying	bit varying	varbitge	010101011	00100011
+gin	4	bit varying	bit varying	varbitge	111111111111	00000001
+gin	5	bit varying	bit varying	varbitgt		01111111
+gin	5	bit varying	bit varying	varbitgt	0	00111111
+gin	5	bit varying	bit varying	varbitgt	1	00000001
+gin	5	bit varying	bit varying	varbitgt	00	00101111
+gin	5	bit varying	bit varying	varbitgt	0101	00100111
+gin	5	bit varying	bit varying	varbitgt	01010101	00100011
+gin	5	bit varying	bit varying	varbitgt	010101011	00100001
+gin	5	bit varying	bit varying	varbitgt	111111111111	00000000
+gin	1	boolean	boolean	boollt	f	00
+gin	1	boolean	boolean	boollt	t	10
+gin	2	boolean	boolean	boolle	f	10
+gin	2	boolean	boolean	boolle	t	11
+gin	3	boolean	boolean	booleq	f	10
+gin	3	boolean	boolean	booleq	t	01
+gin	4	boolean	boolean	boolge	f	11
+gin	4	boolean	boolean	boolge	t	01
+gin	5	boolean	boolean	boolgt	f	01
+gin	5	boolean	boolean	boolgt	t	00
+gin	1	anyenum	anyenum	enum_lt	lowest	0000
+gin	1	anyenum	anyenum	enum_lt	low	1000
+gin	1	anyenum	anyenum	enum_lt	middle	1100
+gin	1	anyenum	anyenum	enum_lt	high	1110
+gin	2	anyenum	anyenum	enum_le	lowest	1000
+gin	2	anyenum	anyenum	enum_le	low	1100
+gin	2	anyenum	anyenum	enum_le	middle	1110
+gin	2	anyenum	anyenum	enum_le	high	1111
+gin	3	anyenum	anyenum	enum_eq	lowest	1000
+gin	3	anyenum	anyenum	enum_eq	low	0100
+gin	3	anyenum	anyenum	enum_eq	middle	0010
+gin	3	anyenum	anyenum	enum_eq	high	0001
+gin	4	anyenum	anyenum	enum_ge	lowest	1111
+gin	4	anyenum	anyenum	enum_ge	low	0111
+gin	4	anyenum	anyenum	enum_ge	middle	0011
+gin	4	anyenum	anyenum	enum_ge	high	0001
+gin	5	anyenum	anyenum	enum_gt	lowest	0111
+gin	5	anyenum	anyenum	enum_gt	low	0011
+gin	5	anyenum	anyenum	enum_gt	middle	0001
+gin	5	anyenum	anyenum	enum_gt	high	0000
+gin	1	bytea	bytea	bytealt	\x	00000000
+gin	1	bytea	bytea	bytealt	\x00	10000000
+gin	1	bytea	bytea	bytealt	\x0001	11000000
+gin	1	bytea	bytea	bytealt	\x6162	11100000
+gin	1	bytea	bytea	bytealt	\x616263	11110000
+gin	1	bytea	bytea	bytealt	\x6163	11111000
+gin	1	bytea	bytea	bytealt	\xff	11111100
+gin	1	bytea	bytea	bytealt	\xffff	11111110
+gin	2	bytea	bytea	byteale	\x	10000000
+gin	2	bytea	bytea	byteale	\x00	11000000
+gin	2	bytea	bytea	byteale	\x0001	11100000
+gin	2	bytea	bytea	byteale	\x6162	11110000
+gin	2	bytea	bytea	byteale	\x616263	11111000
+gin	2	bytea	bytea	byteale	\x6163	11111100
+gin	2	bytea	bytea	byteale	\xff	11111110
+gin	2	bytea	bytea	byteale	\xffff	11111111
+gin	3	bytea	bytea	byteaeq	\x	10000000
+gin	3	bytea	bytea	byteaeq	\x00	01000000
+gin	3	bytea	bytea	byteaeq	\x0001	00100000
+gin	3	bytea	bytea	byteaeq	\x6162	00010000
+gin	3	bytea	bytea	byteaeq	\x616263	00001000
+gin	3	bytea	bytea	byteaeq	\x6163	00000100
+gin	3	bytea	bytea	byteaeq	\xff	00000010
+gin	3	bytea	bytea	byteaeq	\xffff	00000001
+gin	4	bytea	bytea	byteage	\x	11111111
+gin	4	bytea	bytea	byteage	\x00	01111111
+gin	4	bytea	bytea	byteage	\x0001	00111111
+gin	4	bytea	bytea	byteage	\x6162	00011111
+gin	4	bytea	bytea	byteage	\x616263	00001111
+gin	4	bytea	bytea	byteage	\x6163	00000111
+gin	4	bytea	bytea	byteage	\xff	00000011
+gin	4	bytea	bytea	byteage	\xffff	00000001
+gin	5	bytea	bytea	byteagt	\x	01111111
+gin	5	bytea	bytea	byteagt	\x00	00111111
+gin	5	bytea	bytea	byteagt	\x0001	00011111
+gin	5	bytea	bytea	byteagt	\x6162	00001111
+gin	5	bytea	bytea	byteagt	\x616263	00000111
+gin	5	bytea	bytea	byteagt	\x6163	00000011
+gin	5	bytea	bytea	byteagt	\xff	00000001
+gin	5	bytea	bytea	byteagt	\xffff	00000000
+gin	1	character	character	bpcharlt		000000000
+gin	1	character	character	bpcharlt	a	100000000
+gin	1	character	character	bpcharlt	aa	110000000
+gin	1	character	character	bpcharlt	aab	111000000
+gin	1	character	character	bpcharlt	ab  	111100000
+gin	1	character	character	bpcharlt	ab	111100000
+gin	1	character	character	bpcharlt	b	111111000
+gin	1	character	character	bpcharlt	ñandú	111111101
+gin	1	character	character	bpcharlt	zz	111111100
+gin	2	character	character	bpcharle		100000000
+gin	2	character	character	bpcharle	a	110000000
+gin	2	character	character	bpcharle	aa	111000000
+gin	2	character	character	bpcharle	aab	111100000
+gin	2	character	character	bpcharle	ab  	111111000
+gin	2	character	character	bpcharle	ab	111111000
+gin	2	character	character	bpcharle	b	111111100
+gin	2	character	character	bpcharle	ñandú	111111111
+gin	2	character	character	bpcharle	zz	111111101
+gin	3	character	character	bpchareq		100000000
+gin	3	character	character	bpchareq	a	010000000
+gin	3	character	character	bpchareq	aa	001000000
+gin	3	character	character	bpchareq	aab	000100000
+gin	3	character	character	bpchareq	ab  	000011000
+gin	3	character	character	bpchareq	ab	000011000
+gin	3	character	character	bpchareq	b	000000100
+gin	3	character	character	bpchareq	ñandú	000000010
+gin	3	character	character	bpchareq	zz	000000001
+gin	4	character	character	bpcharge		111111111
+gin	4	character	character	bpcharge	a	011111111
+gin	4	character	character	bpcharge	aa	001111111
+gin	4	character	character	bpcharge	aab	000111111
+gin	4	character	character	bpcharge	ab  	000011111
+gin	4	character	character	bpcharge	ab	000011111
+gin	4	character	character	bpcharge	b	000000111
+gin	4	character	character	bpcharge	ñandú	000000010
+gin	4	character	character	bpcharge	zz	000000011
+gin	5	character	character	bpchargt		011111111
+gin	5	character	character	bpchargt	a	001111111
+gin	5	character	character	bpchargt	aa	000111111
+gin	5	character	character	bpchargt	aab	000011111
+gin	5	character	character	bpchargt	ab  	000000111
+gin	5	character	character	bpchargt	ab	000000111
+gin	5	character	character	bpchargt	b	000000011
+gin	5	character	character	bpchargt	ñandú	000000000
+gin	5	character	character	bpchargt	zz	000000010
+gin	1	cidr	cidr	network_lt	0.0.0.0/0	000000
+gin	1	cidr	cidr	network_lt	10.0.0.0/8	100000
+gin	1	cidr	cidr	network_lt	10.0.0.0/16	110000
+gin	1	cidr	cidr	network_lt	192.168.1.0/24	111000
+gin	1	cidr	cidr	network_lt	2001:db8::/32	111100
+gin	1	cidr	cidr	network_lt	2001:db8::1/128	111110
+gin	2	cidr	cidr	network_le	0.0.0.0/0	100000
+gin	2	cidr	cidr	network_le	10.0.0.0/8	110000
+gin	2	cidr	cidr	network_le	10.0.0.0/16	111000
+gin	2	cidr	cidr	network_le	192.168.1.0/24	111100
+gin	2	cidr	cidr	network_le	2001:db8::/32	111110
+gin	2	cidr	cidr	network_le	2001:db8::1/128	111111
+gin	3	cidr	cidr	network_eq	0.0.0.0/0	100000
+gin	3	cidr	cidr	network_eq	10.0.0.0/8	010000
+gin	3	cidr	cidr	network_eq	10.0.0.0/16	001000
+gin	3	cidr	cidr	network_eq	192.168.1.0/24	000100
+gin	3	cidr	cidr	network_eq	2001:db8::/32	000010
+gin	3	cidr	cidr	network_eq	2001:db8::1/128	000001
+gin	4	cidr	cidr	network_ge	0.0.0.0/0	111111
+gin	4	cidr	cidr	network_ge	10.0.0.0/8	011111
+gin	4	cidr	cidr	network_ge	10.0.0.0/16	001111
+gin	4	cidr	cidr	network_ge	192.168.1.0/24	000111
+gin	4	cidr	cidr	network_ge	2001:db8::/32	000011
+gin	4	cidr	cidr	network_ge	2001:db8::1/128	000001
+gin	5	cidr	cidr	network_gt	0.0.0.0/0	011111
+gin	5	cidr	cidr	network_gt	10.0.0.0/8	001111
+gin	5	cidr	cidr	network_gt	10.0.0.0/16	000111
+gin	5	cidr	cidr	network_gt	192.168.1.0/24	000011
+gin	5	cidr	cidr	network_gt	2001:db8::/32	000001
+gin	5	cidr	cidr	network_gt	2001:db8::1/128	000000
+gin	1	date	date	date_lt	-infinity	00000000
+gin	1	date	date	date_lt	4714-11-24 BC	10000000
+gin	1	date	date	date_lt	1999-12-31	11000000
+gin	1	date	date	date_lt	2000-01-01	11100000
+gin	1	date	date	date_lt	2024-10-27	11110000
+gin	1	date	date	date_lt	2024-10-28	11111000
+gin	1	date	date	date_lt	5874897-12-31	11111100
+gin	1	date	date	date_lt	infinity	11111110
+gin	2	date	date	date_le	-infinity	10000000
+gin	2	date	date	date_le	4714-11-24 BC	11000000
+gin	2	date	date	date_le	1999-12-31	11100000
+gin	2	date	date	date_le	2000-01-01	11110000
+gin	2	date	date	date_le	2024-10-27	11111000
+gin	2	date	date	date_le	2024-10-28	11111100
+gin	2	date	date	date_le	5874897-12-31	11111110
+gin	2	date	date	date_le	infinity	11111111
+gin	3	date	date	date_eq	-infinity	10000000
+gin	3	date	date	date_eq	4714-11-24 BC	01000000
+gin	3	date	date	date_eq	1999-12-31	00100000
+gin	3	date	date	date_eq	2000-01-01	00010000
+gin	3	date	date	date_eq	2024-10-27	00001000
+gin	3	date	date	date_eq	2024-10-28	00000100
+gin	3	date	date	date_eq	5874897-12-31	00000010
+gin	3	date	date	date_eq	infinity	00000001
+gin	4	date	date	date_ge	-infinity	11111111
+gin	4	date	date	date_ge	4714-11-24 BC	01111111
+gin	4	date	date	date_ge	1999-12-31	00111111
+gin	4	date	date	date_ge	2000-01-01	00011111
+gin	4	date	date	date_ge	2024-10-27	00001111
+gin	4	date	date	date_ge	2024-10-28	00000111
+gin	4	date	date	date_ge	5874897-12-31	00000011
+gin	4	date	date	date_ge	infinity	00000001
+gin	5	date	date	date_gt	-infinity	01111111
+gin	5	date	date	date_gt	4714-11-24 BC	00111111
+gin	5	date	date	date_gt	1999-12-31	00011111
+gin	5	date	date	date_gt	2000-01-01	00001111
+gin	5	date	date	date_gt	2024-10-27	00000111
+gin	5	date	date	date_gt	2024-10-28	00000011
+gin	5	date	date	date_gt	5874897-12-31	00000001
+gin	5	date	date	date_gt	infinity	00000000
+gin	17	date	timestamp without time zone	date_lt_timestamp	-infinity	00000000
+gin	17	date	timestamp without time zone	date_lt_timestamp	4714-11-24 00:00:00 BC	10000000
+gin	17	date	timestamp without time zone	date_lt_timestamp	1999-12-31 23:59:59.999999	11100000
+gin	17	date	timestamp without time zone	date_lt_timestamp	2000-01-01 00:00:00	11100000
+gin	17	date	timestamp without time zone	date_lt_timestamp	2024-10-27 01:30:00	11111000
+gin	17	date	timestamp without time zone	date_lt_timestamp	2024-10-27 02:30:00	11111000
+gin	17	date	timestamp without time zone	date_lt_timestamp	2024-10-27 03:00:00	11111000
+gin	17	date	timestamp without time zone	date_lt_timestamp	2024-03-31 01:30:00	11110000
+gin	17	date	timestamp without time zone	date_lt_timestamp	2024-03-31 03:30:00	11110000
+gin	17	date	timestamp without time zone	date_lt_timestamp	infinity	11111110
+gin	18	date	timestamp without time zone	date_le_timestamp	-infinity	10000000
+gin	18	date	timestamp without time zone	date_le_timestamp	4714-11-24 00:00:00 BC	11000000
+gin	18	date	timestamp without time zone	date_le_timestamp	1999-12-31 23:59:59.999999	11100000
+gin	18	date	timestamp without time zone	date_le_timestamp	2000-01-01 00:00:00	11110000
+gin	18	date	timestamp without time zone	date_le_timestamp	2024-10-27 01:30:00	11111000
+gin	18	date	timestamp without time zone	date_le_timestamp	2024-10-27 02:30:00	11111000
+gin	18	date	timestamp without time zone	date_le_timestamp	2024-10-27 03:00:00	11111000
+gin	18	date	timestamp without time zone	date_le_timestamp	2024-03-31 01:30:00	11110000
+gin	18	date	timestamp without time zone	date_le_timestamp	2024-03-31 03:30:00	11110000
+gin	18	date	timestamp without time zone	date_le_timestamp	infinity	11111111
+gin	19	date	timestamp without time zone	date_eq_timestamp	-infinity	10000000
+gin	19	date	timestamp without time zone	date_eq_timestamp	4714-11-24 00:00:00 BC	01000000
+gin	19	date	timestamp without time zone	date_eq_timestamp	1999-12-31 23:59:59.999999	00000000
+gin	19	date	timestamp without time zone	date_eq_timestamp	2000-01-01 00:00:00	00010000
+gin	19	date	timestamp without time zone	date_eq_timestamp	2024-10-27 01:30:00	00000000
+gin	19	date	timestamp without time zone	date_eq_timestamp	2024-10-27 02:30:00	00000000
+gin	19	date	timestamp without time zone	date_eq_timestamp	2024-10-27 03:00:00	00000000
+gin	19	date	timestamp without time zone	date_eq_timestamp	2024-03-31 01:30:00	00000000
+gin	19	date	timestamp without time zone	date_eq_timestamp	2024-03-31 03:30:00	00000000
+gin	19	date	timestamp without time zone	date_eq_timestamp	infinity	00000001
+gin	20	date	timestamp without time zone	date_ge_timestamp	-infinity	11111111
+gin	20	date	timestamp without time zone	date_ge_timestamp	4714-11-24 00:00:00 BC	01111111
+gin	20	date	timestamp without time zone	date_ge_timestamp	1999-12-31 23:59:59.999999	00011111
+gin	20	date	timestamp without time zone	date_ge_timestamp	2000-01-01 00:00:00	00011111
+gin	20	date	timestamp without time zone	date_ge_timestamp	2024-10-27 01:30:00	00000111
+gin	20	date	timestamp without time zone	date_ge_timestamp	2024-10-27 02:30:00	00000111
+gin	20	date	timestamp without time zone	date_ge_timestamp	2024-10-27 03:00:00	00000111
+gin	20	date	timestamp without time zone	date_ge_timestamp	2024-03-31 01:30:00	00001111
+gin	20	date	timestamp without time zone	date_ge_timestamp	2024-03-31 03:30:00	00001111
+gin	20	date	timestamp without time zone	date_ge_timestamp	infinity	00000001
+gin	21	date	timestamp without time zone	date_gt_timestamp	-infinity	01111111
+gin	21	date	timestamp without time zone	date_gt_timestamp	4714-11-24 00:00:00 BC	00111111
+gin	21	date	timestamp without time zone	date_gt_timestamp	1999-12-31 23:59:59.999999	00011111
+gin	21	date	timestamp without time zone	date_gt_timestamp	2000-01-01 00:00:00	00001111
+gin	21	date	timestamp without time zone	date_gt_timestamp	2024-10-27 01:30:00	00000111
+gin	21	date	timestamp without time zone	date_gt_timestamp	2024-10-27 02:30:00	00000111
+gin	21	date	timestamp without time zone	date_gt_timestamp	2024-10-27 03:00:00	00000111
+gin	21	date	timestamp without time zone	date_gt_timestamp	2024-03-31 01:30:00	00001111
+gin	21	date	timestamp without time zone	date_gt_timestamp	2024-03-31 03:30:00	00001111
+gin	21	date	timestamp without time zone	date_gt_timestamp	infinity	00000000
+gin	33	date	timestamp with time zone	date_lt_timestamptz	-infinity	00000000
+gin	33	date	timestamp with time zone	date_lt_timestamptz	2000-01-01 00:00:00+01	11100000
+gin	33	date	timestamp with time zone	date_lt_timestamptz	2024-10-27 00:30:00+00	11111000
+gin	33	date	timestamp with time zone	date_lt_timestamptz	2024-10-27 01:30:00+00	11111000
+gin	33	date	timestamp with time zone	date_lt_timestamptz	2024-10-27 02:00:00+00	11111000
+gin	33	date	timestamp with time zone	date_lt_timestamptz	2024-03-31 01:30:00+00	11110000
+gin	33	date	timestamp with time zone	date_lt_timestamptz	2024-03-31 00:59:59+00	11110000
+gin	33	date	timestamp with time zone	date_lt_timestamptz	infinity	11111110
+gin	34	date	timestamp with time zone	date_le_timestamptz	-infinity	10000000
+gin	34	date	timestamp with time zone	date_le_timestamptz	2000-01-01 00:00:00+01	11110000
+gin	34	date	timestamp with time zone	date_le_timestamptz	2024-10-27 00:30:00+00	11111000
+gin	34	date	timestamp with time zone	date_le_timestamptz	2024-10-27 01:30:00+00	11111000
+gin	34	date	timestamp with time zone	date_le_timestamptz	2024-10-27 02:00:00+00	11111000
+gin	34	date	timestamp with time zone	date_le_timestamptz	2024-03-31 01:30:00+00	11110000
+gin	34	date	timestamp with time zone	date_le_timestamptz	2024-03-31 00:59:59+00	11110000
+gin	34	date	timestamp with time zone	date_le_timestamptz	infinity	11111111
+gin	35	date	timestamp with time zone	date_eq_timestamptz	-infinity	10000000
+gin	35	date	timestamp with time zone	date_eq_timestamptz	2000-01-01 00:00:00+01	00010000
+gin	35	date	timestamp with time zone	date_eq_timestamptz	2024-10-27 00:30:00+00	00000000
+gin	35	date	timestamp with time zone	date_eq_timestamptz	2024-10-27 01:30:00+00	00000000
+gin	35	date	timestamp with time zone	date_eq_timestamptz	2024-10-27 02:00:00+00	00000000
+gin	35	date	timestamp with time zone	date_eq_timestamptz	2024-03-31 01:30:00+00	00000000
+gin	35	date	timestamp with time zone	date_eq_timestamptz	2024-03-31 00:59:59+00	00000000
+gin	35	date	timestamp with time zone	date_eq_timestamptz	infinity	00000001
+gin	36	date	timestamp with time zone	date_ge_timestamptz	-infinity	11111111
+gin	36	date	timestamp with time zone	date_ge_timestamptz	2000-01-01 00:00:00+01	00011111
+gin	36	date	timestamp with time zone	date_ge_timestamptz	2024-10-27 00:30:00+00	00000111
+gin	36	date	timestamp with time zone	date_ge_timestamptz	2024-10-27 01:30:00+00	00000111
+gin	36	date	timestamp with time zone	date_ge_timestamptz	2024-10-27 02:00:00+00	00000111
+gin	36	date	timestamp with time zone	date_ge_timestamptz	2024-03-31 01:30:00+00	00001111
+gin	36	date	timestamp with time zone	date_ge_timestamptz	2024-03-31 00:59:59+00	00001111
+gin	36	date	timestamp with time zone	date_ge_timestamptz	infinity	00000001
+gin	37	date	timestamp with time zone	date_gt_timestamptz	-infinity	01111111
+gin	37	date	timestamp with time zone	date_gt_timestamptz	2000-01-01 00:00:00+01	00001111
+gin	37	date	timestamp with time zone	date_gt_timestamptz	2024-10-27 00:30:00+00	00000111
+gin	37	date	timestamp with time zone	date_gt_timestamptz	2024-10-27 01:30:00+00	00000111
+gin	37	date	timestamp with time zone	date_gt_timestamptz	2024-10-27 02:00:00+00	00000111
+gin	37	date	timestamp with time zone	date_gt_timestamptz	2024-03-31 01:30:00+00	00001111
+gin	37	date	timestamp with time zone	date_gt_timestamptz	2024-03-31 00:59:59+00	00001111
+gin	37	date	timestamp with time zone	date_gt_timestamptz	infinity	00000000
+gin	1	double precision	double precision	float8lt	-Infinity	0000000000
+gin	1	double precision	double precision	float8lt	-1e300	1000000000
+gin	1	double precision	double precision	float8lt	-1.5	1100000000
+gin	1	double precision	double precision	float8lt	0	1110000000
+gin	1	double precision	double precision	float8lt	0.1	1111000000
+gin	1	double precision	double precision	float8lt	0.10000000149011612	1111100000
+gin	1	double precision	double precision	float8lt	1	1111110000
+gin	1	double precision	double precision	float8lt	1e300	1111111000
+gin	1	double precision	double precision	float8lt	Infinity	1111111100
+gin	1	double precision	double precision	float8lt	NaN	1111111110
+gin	2	double precision	double precision	float8le	-Infinity	1000000000
+gin	2	double precision	double precision	float8le	-1e300	1100000000
+gin	2	double precision	double precision	float8le	-1.5	1110000000
+gin	2	double precision	double precision	float8le	0	1111000000
+gin	2	double precision	double precision	float8le	0.1	1111100000
+gin	2	double precision	double precision	float8le	0.10000000149011612	1111110000
+gin	2	double precision	double precision	float8le	1	1111111000
+gin	2	double precision	double precision	float8le	1e300	1111111100
+gin	2	double precision	double precision	float8le	Infinity	1111111110
+gin	2	double precision	double precision	float8le	NaN	1111111111
+gin	3	double precision	double precision	float8eq	-Infinity	1000000000
+gin	3	double precision	double precision	float8eq	-1e300	0100000000
+gin	3	double precision	double precision	float8eq	-1.5	0010000000
+gin	3	double precision	double precision	float8eq	0	0001000000
+gin	3	double precision	double precision	float8eq	0.1	0000100000
+gin	3	double precision	double precision	float8eq	0.10000000149011612	0000010000
+gin	3	double precision	double precision	float8eq	1	0000001000
+gin	3	double precision	double precision	float8eq	1e300	0000000100
+gin	3	double precision	double precision	float8eq	Infinity	0000000010
+gin	3	double precision	double precision	float8eq	NaN	0000000001
+gin	4	double precision	double precision	float8ge	-Infinity	1111111111
+gin	4	double precision	double precision	float8ge	-1e300	0111111111
+gin	4	double precision	double precision	float8ge	-1.5	0011111111
+gin	4	double precision	double precision	float8ge	0	0001111111
+gin	4	double precision	double precision	float8ge	0.1	0000111111
+gin	4	double precision	double precision	float8ge	0.10000000149011612	0000011111
+gin	4	double precision	double precision	float8ge	1	0000001111
+gin	4	double precision	double precision	float8ge	1e300	0000000111
+gin	4	double precision	double precision	float8ge	Infinity	0000000011
+gin	4	double precision	double precision	float8ge	NaN	0000000001
+gin	5	double precision	double precision	float8gt	-Infinity	0111111111
+gin	5	double precision	double precision	float8gt	-1e300	0011111111
+gin	5	double precision	double precision	float8gt	-1.5	0001111111
+gin	5	double precision	double precision	float8gt	0	0000111111
+gin	5	double precision	double precision	float8gt	0.1	0000011111
+gin	5	double precision	double precision	float8gt	0.10000000149011612	0000001111
+gin	5	double precision	double precision	float8gt	1	0000000111
+gin	5	double precision	double precision	float8gt	1e300	0000000011
+gin	5	double precision	double precision	float8gt	Infinity	0000000001
+gin	5	double precision	double precision	float8gt	NaN	0000000000
+gin	17	double precision	real	float84lt	-Infinity	0000000000
+gin	17	double precision	real	float84lt	-3.4e38	1100000000
+gin	17	double precision	real	float84lt	-1.5	1100000000
+gin	17	double precision	real	float84lt	0	1110000000
+gin	17	double precision	real	float84lt	0.1	1111100000
+gin	17	double precision	real	float84lt	1	1111110000
+gin	17	double precision	real	float84lt	3.4e38	1111111000
+gin	17	double precision	real	float84lt	Infinity	1111111100
+gin	17	double precision	real	float84lt	NaN	1111111110
+gin	18	double precision	real	float84le	-Infinity	1000000000
+gin	18	double precision	real	float84le	-3.4e38	1100000000
+gin	18	double precision	real	float84le	-1.5	1110000000
+gin	18	double precision	real	float84le	0	1111000000
+gin	18	double precision	real	float84le	0.1	1111110000
+gin	18	double precision	real	float84le	1	1111111000
+gin	18	double precision	real	float84le	3.4e38	1111111000
+gin	18	double precision	real	float84le	Infinity	1111111110
+gin	18	double precision	real	float84le	NaN	1111111111
+gin	19	double precision	real	float84eq	-Infinity	1000000000
+gin	19	double precision	real	float84eq	-3.4e38	0000000000
+gin	19	double precision	real	float84eq	-1.5	0010000000
+gin	19	double precision	real	float84eq	0	0001000000
+gin	19	double precision	real	float84eq	0.1	0000010000
+gin	19	double precision	real	float84eq	1	0000001000
+gin	19	double precision	real	float84eq	3.4e38	0000000000
+gin	19	double precision	real	float84eq	Infinity	0000000010
+gin	19	double precision	real	float84eq	NaN	0000000001
+gin	20	double precision	real	float84ge	-Infinity	1111111111
+gin	20	double precision	real	float84ge	-3.4e38	0011111111
+gin	20	double precision	real	float84ge	-1.5	0011111111
+gin	20	double precision	real	float84ge	0	0001111111
+gin	20	double precision	real	float84ge	0.1	0000011111
+gin	20	double precision	real	float84ge	1	0000001111
+gin	20	double precision	real	float84ge	3.4e38	0000000111
+gin	20	double precision	real	float84ge	Infinity	0000000011
+gin	20	double precision	real	float84ge	NaN	0000000001
+gin	21	double precision	real	float84gt	-Infinity	0111111111
+gin	21	double precision	real	float84gt	-3.4e38	0011111111
+gin	21	double precision	real	float84gt	-1.5	0001111111
+gin	21	double precision	real	float84gt	0	0000111111
+gin	21	double precision	real	float84gt	0.1	0000001111
+gin	21	double precision	real	float84gt	1	0000000111
+gin	21	double precision	real	float84gt	3.4e38	0000000111
+gin	21	double precision	real	float84gt	Infinity	0000000001
+gin	21	double precision	real	float84gt	NaN	0000000000
+gin	1	inet	inet	network_lt	0.0.0.0/0	0000000000
+gin	1	inet	inet	network_lt	10.0.0.1/8	1000000000
+gin	1	inet	inet	network_lt	10.0.0.1	1100000000
+gin	1	inet	inet	network_lt	10.0.0.2	1110000000
+gin	1	inet	inet	network_lt	192.168.1.0/24	1111000000
+gin	1	inet	inet	network_lt	255.255.255.255	1111100000
+gin	1	inet	inet	network_lt	::	1111110100
+gin	1	inet	inet	network_lt	::1/64	1111110000
+gin	1	inet	inet	network_lt	2001:db8::1	1111111100
+gin	1	inet	inet	network_lt	2001:db8::1:1	1111111110
+gin	2	inet	inet	network_le	0.0.0.0/0	1000000000
+gin	2	inet	inet	network_le	10.0.0.1/8	1100000000
+gin	2	inet	inet	network_le	10.0.0.1	1110000000
+gin	2	inet	inet	network_le	10.0.0.2	1111000000
+gin	2	inet	inet	network_le	192.168.1.0/24	1111100000
+gin	2	inet	inet	network_le	255.255.255.255	1111110000
+gin	2	inet	inet	network_le	::	1111111100
+gin	2	inet	inet	network_le	::1/64	1111110100
+gin	2	inet	inet	network_le	2001:db8::1	1111111110
+gin	2	inet	inet	network_le	2001:db8::1:1	1111111111
+gin	3	inet	inet	network_eq	0.0.0.0/0	1000000000
+gin	3	inet	inet	network_eq	10.0.0.1/8	0100000000
+gin	3	inet	inet	network_eq	10.0.0.1	0010000000
+gin	3	inet	inet	network_eq	10.0.0.2	0001000000
+gin	3	inet	inet	network_eq	192.168.1.0/24	0000100000
+gin	3	inet	inet	network_eq	255.255.255.255	0000010000
+gin	3	inet	inet	network_eq	::	0000001000
+gin	3	inet	inet	network_eq	::1/64	0000000100
+gin	3	inet	inet	network_eq	2001:db8::1	0000000010
+gin	3	inet	inet	network_eq	2001:db8::1:1	0000000001
+gin	4	inet	inet	network_ge	0.0.0.0/0	1111111111
+gin	4	inet	inet	network_ge	10.0.0.1/8	0111111111
+gin	4	inet	inet	network_ge	10.0.0.1	0011111111
+gin	4	inet	inet	network_ge	10.0.0.2	0001111111
+gin	4	inet	inet	network_ge	192.168.1.0/24	0000111111
+gin	4	inet	inet	network_ge	255.255.255.255	0000011111
+gin	4	inet	inet	network_ge	::	0000001011
+gin	4	inet	inet	network_ge	::1/64	0000001111
+gin	4	inet	inet	network_ge	2001:db8::1	0000000011
+gin	4	inet	inet	network_ge	2001:db8::1:1	0000000001
+gin	5	inet	inet	network_gt	0.0.0.0/0	0111111111
+gin	5	inet	inet	network_gt	10.0.0.1/8	0011111111
+gin	5	inet	inet	network_gt	10.0.0.1	0001111111
+gin	5	inet	inet	network_gt	10.0.0.2	0000111111
+gin	5	inet	inet	network_gt	192.168.1.0/24	0000011111
+gin	5	inet	inet	network_gt	255.255.255.255	0000001111
+gin	5	inet	inet	network_gt	::	0000000011
+gin	5	inet	inet	network_gt	::1/64	0000001011
+gin	5	inet	inet	network_gt	2001:db8::1	0000000001
+gin	5	inet	inet	network_gt	2001:db8::1:1	0000000000
+gin	1	integer	integer	int4lt	-2147483648	000000000
+gin	1	integer	integer	int4lt	-40000	100000000
+gin	1	integer	integer	int4lt	-32768	110000000
+gin	1	integer	integer	int4lt	-1	111000000
+gin	1	integer	integer	int4lt	0	111100000
+gin	1	integer	integer	int4lt	7	111110000
+gin	1	integer	integer	int4lt	32767	111111000
+gin	1	integer	integer	int4lt	40000	111111100
+gin	1	integer	integer	int4lt	2147483647	111111110
+gin	2	integer	integer	int4le	-2147483648	100000000
+gin	2	integer	integer	int4le	-40000	110000000
+gin	2	integer	integer	int4le	-32768	111000000
+gin	2	integer	integer	int4le	-1	111100000
+gin	2	integer	integer	int4le	0	111110000
+gin	2	integer	integer	int4le	7	111111000
+gin	2	integer	integer	int4le	32767	111111100
+gin	2	integer	integer	int4le	40000	111111110
+gin	2	integer	integer	int4le	2147483647	111111111
+gin	3	integer	integer	int4eq	-2147483648	100000000
+gin	3	integer	integer	int4eq	-40000	010000000
+gin	3	integer	integer	int4eq	-32768	001000000
+gin	3	integer	integer	int4eq	-1	000100000
+gin	3	integer	integer	int4eq	0	000010000
+gin	3	integer	integer	int4eq	7	000001000
+gin	3	integer	integer	int4eq	32767	000000100
+gin	3	integer	integer	int4eq	40000	000000010
+gin	3	integer	integer	int4eq	2147483647	000000001
+gin	4	integer	integer	int4ge	-2147483648	111111111
+gin	4	integer	integer	int4ge	-40000	011111111
+gin	4	integer	integer	int4ge	-32768	001111111
+gin	4	integer	integer	int4ge	-1	000111111
+gin	4	integer	integer	int4ge	0	000011111
+gin	4	integer	integer	int4ge	7	000001111
+gin	4	integer	integer	int4ge	32767	000000111
+gin	4	integer	integer	int4ge	40000	000000011
+gin	4	integer	integer	int4ge	2147483647	000000001
+gin	5	integer	integer	int4gt	-2147483648	011111111
+gin	5	integer	integer	int4gt	-40000	001111111
+gin	5	integer	integer	int4gt	-32768	000111111
+gin	5	integer	integer	int4gt	-1	000011111
+gin	5	integer	integer	int4gt	0	000001111
+gin	5	integer	integer	int4gt	7	000000111
+gin	5	integer	integer	int4gt	32767	000000011
+gin	5	integer	integer	int4gt	40000	000000001
+gin	5	integer	integer	int4gt	2147483647	000000000
+gin	17	integer	smallint	int42lt	-32768	110000000
+gin	17	integer	smallint	int42lt	-300	111000000
+gin	17	integer	smallint	int42lt	-1	111000000
+gin	17	integer	smallint	int42lt	0	111100000
+gin	17	integer	smallint	int42lt	1	111110000
+gin	17	integer	smallint	int42lt	7	111110000
+gin	17	integer	smallint	int42lt	300	111111000
+gin	17	integer	smallint	int42lt	32767	111111000
+gin	18	integer	smallint	int42le	-32768	111000000
+gin	18	integer	smallint	int42le	-300	111000000
+gin	18	integer	smallint	int42le	-1	111100000
+gin	18	integer	smallint	int42le	0	111110000
+gin	18	integer	smallint	int42le	1	111110000
+gin	18	integer	smallint	int42le	7	111111000
+gin	18	integer	smallint	int42le	300	111111000
+gin	18	integer	smallint	int42le	32767	111111100
+gin	19	integer	smallint	int42eq	-32768	001000000
+gin	19	integer	smallint	int42eq	-300	000000000
+gin	19	integer	smallint	int42eq	-1	000100000
+gin	19	integer	smallint	int42eq	0	000010000
+gin	19	integer	smallint	int42eq	1	000000000
+gin	19	integer	smallint	int42eq	7	000001000
+gin	19	integer	smallint	int42eq	300	000000000
+gin	19	integer	smallint	int42eq	32767	000000100
+gin	20	integer	smallint	int42ge	-32768	001111111
+gin	20	integer	smallint	int42ge	-300	000111111
+gin	20	integer	smallint	int42ge	-1	000111111
+gin	20	integer	smallint	int42ge	0	000011111
+gin	20	integer	smallint	int42ge	1	000001111
+gin	20	integer	smallint	int42ge	7	000001111
+gin	20	integer	smallint	int42ge	300	000000111
+gin	20	integer	smallint	int42ge	32767	000000111
+gin	21	integer	smallint	int42gt	-32768	000111111
+gin	21	integer	smallint	int42gt	-300	000111111
+gin	21	integer	smallint	int42gt	-1	000011111
+gin	21	integer	smallint	int42gt	0	000001111
+gin	21	integer	smallint	int42gt	1	000001111
+gin	21	integer	smallint	int42gt	7	000000111
+gin	21	integer	smallint	int42gt	300	000000111
+gin	21	integer	smallint	int42gt	32767	000000011
+gin	33	integer	bigint	int48lt	-9223372036854775808	000000000
+gin	33	integer	bigint	int48lt	-3000000000	000000000
+gin	33	integer	bigint	int48lt	-2147483648	000000000
+gin	33	integer	bigint	int48lt	-1	111000000
+gin	33	integer	bigint	int48lt	0	111100000
+gin	33	integer	bigint	int48lt	7	111110000
+gin	33	integer	bigint	int48lt	32767	111111000
+gin	33	integer	bigint	int48lt	3000000000	111111111
+gin	33	integer	bigint	int48lt	9223372036854775807	111111111
+gin	34	integer	bigint	int48le	-9223372036854775808	000000000
+gin	34	integer	bigint	int48le	-3000000000	000000000
+gin	34	integer	bigint	int48le	-2147483648	100000000
+gin	34	integer	bigint	int48le	-1	111100000
+gin	34	integer	bigint	int48le	0	111110000
+gin	34	integer	bigint	int48le	7	111111000
+gin	34	integer	bigint	int48le	32767	111111100
+gin	34	integer	bigint	int48le	3000000000	111111111
+gin	34	integer	bigint	int48le	9223372036854775807	111111111
+gin	35	integer	bigint	int48eq	-9223372036854775808	000000000
+gin	35	integer	bigint	int48eq	-3000000000	000000000
+gin	35	integer	bigint	int48eq	-2147483648	100000000
+gin	35	integer	bigint	int48eq	-1	000100000
+gin	35	integer	bigint	int48eq	0	000010000
+gin	35	integer	bigint	int48eq	7	000001000
+gin	35	integer	bigint	int48eq	32767	000000100
+gin	35	integer	bigint	int48eq	3000000000	000000000
+gin	35	integer	bigint	int48eq	9223372036854775807	000000000
+gin	36	integer	bigint	int48ge	-9223372036854775808	111111111
+gin	36	integer	bigint	int48ge	-3000000000	111111111
+gin	36	integer	bigint	int48ge	-2147483648	111111111
+gin	36	integer	bigint	int48ge	-1	000111111
+gin	36	integer	bigint	int48ge	0	000011111
+gin	36	integer	bigint	int48ge	7	000001111
+gin	36	integer	bigint	int48ge	32767	000000111
+gin	36	integer	bigint	int48ge	3000000000	000000000
+gin	36	integer	bigint	int48ge	9223372036854775807	000000000
+gin	37	integer	bigint	int48gt	-9223372036854775808	111111111
+gin	37	integer	bigint	int48gt	-3000000000	111111111
+gin	37	integer	bigint	int48gt	-2147483648	011111111
+gin	37	integer	bigint	int48gt	-1	000011111
+gin	37	integer	bigint	int48gt	0	000001111
+gin	37	integer	bigint	int48gt	7	000000111
+gin	37	integer	bigint	int48gt	32767	000000011
+gin	37	integer	bigint	int48gt	3000000000	000000000
+gin	37	integer	bigint	int48gt	9223372036854775807	000000000
+gin	1	interval	interval	interval_lt	-infinity	0000000000
+gin	1	interval	interval	interval_lt	-1 mon	1000000000
+gin	1	interval	interval	interval_lt	-1 day	1100000000
+gin	1	interval	interval	interval_lt	00:00:00	1110000000
+gin	1	interval	interval	interval_lt	24:00:00	1111000000
+gin	1	interval	interval	interval_lt	1 day	1111000000
+gin	1	interval	interval	interval_lt	30 days	1111110000
+gin	1	interval	interval	interval_lt	1 mon	1111110000
+gin	1	interval	interval	interval_lt	1 mon 00:00:00.5	1111111100
+gin	1	interval	interval	interval_lt	infinity	1111111110
+gin	2	interval	interval	interval_le	-infinity	1000000000
+gin	2	interval	interval	interval_le	-1 mon	1100000000
+gin	2	interval	interval	interval_le	-1 day	1110000000
+gin	2	interval	interval	interval_le	00:00:00	1111000000
+gin	2	interval	interval	interval_le	24:00:00	1111110000
+gin	2	interval	interval	interval_le	1 day	1111110000
+gin	2	interval	interval	interval_le	30 days	1111111100
+gin	2	interval	interval	interval_le	1 mon	1111111100
+gin	2	interval	interval	interval_le	1 mon 00:00:00.5	1111111110
+gin	2	interval	interval	interval_le	infinity	1111111111
+gin	3	interval	interval	interval_eq	-infinity	1000000000
+gin	3	interval	interval	interval_eq	-1 mon	0100000000
+gin	3	interval	interval	interval_eq	-1 day	0010000000
+gin	3	interval	interval	interval_eq	00:00:00	0001000000
+gin	3	interval	interval	interval_eq	24:00:00	0000110000
+gin	3	interval	interval	interval_eq	1 day	0000110000
+gin	3	interval	interval	interval_eq	30 days	0000001100
+gin	3	interval	interval	interval_eq	1 mon	0000001100
+gin	3	interval	interval	interval_eq	1 mon 00:00:00.5	0000000010
+gin	3	interval	interval	interval_eq	infinity	0000000001
+gin	4	interval	interval	interval_ge	-infinity	1111111111
+gin	4	interval	interval	interval_ge	-1 mon	0111111111
+gin	4	interval	interval	interval_ge	-1 day	0011111111
+gin	4	interval	interval	interval_ge	00:00:00	0001111111
+gin	4	interval	interval	interval_ge	24:00:00	0000111111
+gin	4	interval	interval	interval_ge	1 day	0000111111
+gin	4	interval	interval	interval_ge	30 days	0000001111
+gin	4	interval	interval	interval_ge	1 mon	0000001111
+gin	4	interval	interval	interval_ge	1 mon 00:00:00.5	0000000011
+gin	4	interval	interval	interval_ge	infinity	0000000001
+gin	5	interval	interval	interval_gt	-infinity	0111111111
+gin	5	interval	interval	interval_gt	-1 mon	0011111111
+gin	5	interval	interval	interval_gt	-1 day	0001111111
+gin	5	interval	interval	interval_gt	00:00:00	0000111111
+gin	5	interval	interval	interval_gt	24:00:00	0000001111
+gin	5	interval	interval	interval_gt	1 day	0000001111
+gin	5	interval	interval	interval_gt	30 days	0000000011
+gin	5	interval	interval	interval_gt	1 mon	0000000011
+gin	5	interval	interval	interval_gt	1 mon 00:00:00.5	0000000001
+gin	5	interval	interval	interval_gt	infinity	0000000000
+gin	1	macaddr	macaddr	macaddr_lt	00:00:00:00:00:00	0000
+gin	1	macaddr	macaddr	macaddr_lt	08:00:2b:01:02:03	1000
+gin	1	macaddr	macaddr	macaddr_lt	08:00:2b:01:02:04	1100
+gin	1	macaddr	macaddr	macaddr_lt	ff:ff:ff:ff:ff:ff	1110
+gin	2	macaddr	macaddr	macaddr_le	00:00:00:00:00:00	1000
+gin	2	macaddr	macaddr	macaddr_le	08:00:2b:01:02:03	1100
+gin	2	macaddr	macaddr	macaddr_le	08:00:2b:01:02:04	1110
+gin	2	macaddr	macaddr	macaddr_le	ff:ff:ff:ff:ff:ff	1111
+gin	3	macaddr	macaddr	macaddr_eq	00:00:00:00:00:00	1000
+gin	3	macaddr	macaddr	macaddr_eq	08:00:2b:01:02:03	0100
+gin	3	macaddr	macaddr	macaddr_eq	08:00:2b:01:02:04	0010
+gin	3	macaddr	macaddr	macaddr_eq	ff:ff:ff:ff:ff:ff	0001
+gin	4	macaddr	macaddr	macaddr_ge	00:00:00:00:00:00	1111
+gin	4	macaddr	macaddr	macaddr_ge	08:00:2b:01:02:03	0111
+gin	4	macaddr	macaddr	macaddr_ge	08:00:2b:01:02:04	0011
+gin	4	macaddr	macaddr	macaddr_ge	ff:ff:ff:ff:ff:ff	0001
+gin	5	macaddr	macaddr	macaddr_gt	00:00:00:00:00:00	0111
+gin	5	macaddr	macaddr	macaddr_gt	08:00:2b:01:02:03	0011
+gin	5	macaddr	macaddr	macaddr_gt	08:00:2b:01:02:04	0001
+gin	5	macaddr	macaddr	macaddr_gt	ff:ff:ff:ff:ff:ff	0000
+gin	1	macaddr8	macaddr8	macaddr8_lt	00:00:00:00:00:00:00:00	0000
+gin	1	macaddr8	macaddr8	macaddr8_lt	08:00:2b:01:02:03:04:05	1000
+gin	1	macaddr8	macaddr8	macaddr8_lt	08:00:2b:01:02:03:04:06	1100
+gin	1	macaddr8	macaddr8	macaddr8_lt	ff:ff:ff:ff:ff:ff:ff:ff	1110
+gin	2	macaddr8	macaddr8	macaddr8_le	00:00:00:00:00:00:00:00	1000
+gin	2	macaddr8	macaddr8	macaddr8_le	08:00:2b:01:02:03:04:05	1100
+gin	2	macaddr8	macaddr8	macaddr8_le	08:00:2b:01:02:03:04:06	1110
+gin	2	macaddr8	macaddr8	macaddr8_le	ff:ff:ff:ff:ff:ff:ff:ff	1111
+gin	3	macaddr8	macaddr8	macaddr8_eq	00:00:00:00:00:00:00:00	1000
+gin	3	macaddr8	macaddr8	macaddr8_eq	08:00:2b:01:02:03:04:05	0100
+gin	3	macaddr8	macaddr8	macaddr8_eq	08:00:2b:01:02:03:04:06	0010
+gin	3	macaddr8	macaddr8	macaddr8_eq	ff:ff:ff:ff:ff:ff:ff:ff	0001
+gin	4	macaddr8	macaddr8	macaddr8_ge	00:00:00:00:00:00:00:00	1111
+gin	4	macaddr8	macaddr8	macaddr8_ge	08:00:2b:01:02:03:04:05	0111
+gin	4	macaddr8	macaddr8	macaddr8_ge	08:00:2b:01:02:03:04:06	0011
+gin	4	macaddr8	macaddr8	macaddr8_ge	ff:ff:ff:ff:ff:ff:ff:ff	0001
+gin	5	macaddr8	macaddr8	macaddr8_gt	00:00:00:00:00:00:00:00	0111
+gin	5	macaddr8	macaddr8	macaddr8_gt	08:00:2b:01:02:03:04:05	0011
+gin	5	macaddr8	macaddr8	macaddr8_gt	08:00:2b:01:02:03:04:06	0001
+gin	5	macaddr8	macaddr8	macaddr8_gt	ff:ff:ff:ff:ff:ff:ff:ff	0000
+gin	1	money	money	cash_lt	-$92233720368547758.08	00000
+gin	1	money	money	cash_lt	-$1.00	10000
+gin	1	money	money	cash_lt	$0.00	11000
+gin	1	money	money	cash_lt	$0.01	11100
+gin	1	money	money	cash_lt	$1234.56	11110
+gin	2	money	money	cash_le	-$92233720368547758.08	10000
+gin	2	money	money	cash_le	-$1.00	11000
+gin	2	money	money	cash_le	$0.00	11100
+gin	2	money	money	cash_le	$0.01	11110
+gin	2	money	money	cash_le	$1234.56	11111
+gin	3	money	money	cash_eq	-$92233720368547758.08	10000
+gin	3	money	money	cash_eq	-$1.00	01000
+gin	3	money	money	cash_eq	$0.00	00100
+gin	3	money	money	cash_eq	$0.01	00010
+gin	3	money	money	cash_eq	$1234.56	00001
+gin	4	money	money	cash_ge	-$92233720368547758.08	11111
+gin	4	money	money	cash_ge	-$1.00	01111
+gin	4	money	money	cash_ge	$0.00	00111
+gin	4	money	money	cash_ge	$0.01	00011
+gin	4	money	money	cash_ge	$1234.56	00001
+gin	5	money	money	cash_gt	-$92233720368547758.08	01111
+gin	5	money	money	cash_gt	-$1.00	00111
+gin	5	money	money	cash_gt	$0.00	00011
+gin	5	money	money	cash_gt	$0.01	00001
+gin	5	money	money	cash_gt	$1234.56	00000
+gin	1	name	name	namelt		00000000
+gin	1	name	name	namelt	a	10000000
+gin	1	name	name	namelt	aa	11000000
+gin	1	name	name	namelt	aab	11100000
+gin	1	name	name	namelt	ab	11110000
+gin	1	name	name	namelt	b	11111000
+gin	1	name	name	namelt	ñu	11111101
+gin	1	name	name	namelt	zz	11111100
+gin	2	name	name	namele		10000000
+gin	2	name	name	namele	a	11000000
+gin	2	name	name	namele	aa	11100000
+gin	2	name	name	namele	aab	11110000
+gin	2	name	name	namele	ab	11111000
+gin	2	name	name	namele	b	11111100
+gin	2	name	name	namele	ñu	11111111
+gin	2	name	name	namele	zz	11111101
+gin	3	name	name	nameeq		10000000
+gin	3	name	name	nameeq	a	01000000
+gin	3	name	name	nameeq	aa	00100000
+gin	3	name	name	nameeq	aab	00010000
+gin	3	name	name	nameeq	ab	00001000
+gin	3	name	name	nameeq	b	00000100
+gin	3	name	name	nameeq	ñu	00000010
+gin	3	name	name	nameeq	zz	00000001
+gin	4	name	name	namege		11111111
+gin	4	name	name	namege	a	01111111
+gin	4	name	name	namege	aa	00111111
+gin	4	name	name	namege	aab	00011111
+gin	4	name	name	namege	ab	00001111
+gin	4	name	name	namege	b	00000111
+gin	4	name	name	namege	ñu	00000010
+gin	4	name	name	namege	zz	00000011
+gin	5	name	name	namegt		01111111
+gin	5	name	name	namegt	a	00111111
+gin	5	name	name	namegt	aa	00011111
+gin	5	name	name	namegt	aab	00001111
+gin	5	name	name	namegt	ab	00000111
+gin	5	name	name	namegt	b	00000011
+gin	5	name	name	namegt	ñu	00000000
+gin	5	name	name	namegt	zz	00000010
+gin	17	name	text	namelttext		00000000
+gin	17	name	text	namelttext	a	10000000
+gin	17	name	text	namelttext	aa	11000000
+gin	17	name	text	namelttext	aab	11100000
+gin	17	name	text	namelttext	ab	11110000
+gin	17	name	text	namelttext	b	11111000
+gin	17	name	text	namelttext	ñandú	11111101
+gin	17	name	text	namelttext	ñu	11111101
+gin	17	name	text	namelttext	zz	11111100
+gin	17	name	text	namelttext	a 	11000000
+gin	18	name	text	nameletext		10000000
+gin	18	name	text	nameletext	a	11000000
+gin	18	name	text	nameletext	aa	11100000
+gin	18	name	text	nameletext	aab	11110000
+gin	18	name	text	nameletext	ab	11111000
+gin	18	name	text	nameletext	b	11111100
+gin	18	name	text	nameletext	ñandú	11111101
+gin	18	name	text	nameletext	ñu	11111111
+gin	18	name	text	nameletext	zz	11111101
+gin	18	name	text	nameletext	a 	11000000
+gin	19	name	text	nameeqtext		10000000
+gin	19	name	text	nameeqtext	a	01000000
+gin	19	name	text	nameeqtext	aa	00100000
+gin	19	name	text	nameeqtext	aab	00010000
+gin	19	name	text	nameeqtext	ab	00001000
+gin	19	name	text	nameeqtext	b	00000100
+gin	19	name	text	nameeqtext	ñandú	00000000
+gin	19	name	text	nameeqtext	ñu	00000010
+gin	19	name	text	nameeqtext	zz	00000001
+gin	19	name	text	nameeqtext	a 	00000000
+gin	20	name	text	namegetext		11111111
+gin	20	name	text	namegetext	a	01111111
+gin	20	name	text	namegetext	aa	00111111
+gin	20	name	text	namegetext	aab	00011111
+gin	20	name	text	namegetext	ab	00001111
+gin	20	name	text	namegetext	b	00000111
+gin	20	name	text	namegetext	ñandú	00000010
+gin	20	name	text	namegetext	ñu	00000010
+gin	20	name	text	namegetext	zz	00000011
+gin	20	name	text	namegetext	a 	00111111
+gin	21	name	text	namegttext		01111111
+gin	21	name	text	namegttext	a	00111111
+gin	21	name	text	namegttext	aa	00011111
+gin	21	name	text	namegttext	aab	00001111
+gin	21	name	text	namegttext	ab	00000111
+gin	21	name	text	namegttext	b	00000011
+gin	21	name	text	namegttext	ñandú	00000010
+gin	21	name	text	namegttext	ñu	00000000
+gin	21	name	text	namegttext	zz	00000010
+gin	21	name	text	namegttext	a 	00111111
+gin	1	numeric	numeric	numeric_lt	-Infinity	0000000000
+gin	1	numeric	numeric	numeric_lt	-12345678901234567890.5	1000000000
+gin	1	numeric	numeric	numeric_lt	-1	1100000000
+gin	1	numeric	numeric	numeric_lt	0	1110000000
+gin	1	numeric	numeric	numeric_lt	0.00001	1111000000
+gin	1	numeric	numeric	numeric_lt	1	1111100000
+gin	1	numeric	numeric	numeric_lt	1.10	1111110000
+gin	1	numeric	numeric	numeric_lt	1e30	1111111000
+gin	1	numeric	numeric	numeric_lt	Infinity	1111111100
+gin	1	numeric	numeric	numeric_lt	NaN	1111111110
+gin	2	numeric	numeric	numeric_le	-Infinity	1000000000
+gin	2	numeric	numeric	numeric_le	-12345678901234567890.5	1100000000
+gin	2	numeric	numeric	numeric_le	-1	1110000000
+gin	2	numeric	numeric	numeric_le	0	1111000000
+gin	2	numeric	numeric	numeric_le	0.00001	1111100000
+gin	2	numeric	numeric	numeric_le	1	1111110000
+gin	2	numeric	numeric	numeric_le	1.10	1111111000
+gin	2	numeric	numeric	numeric_le	1e30	1111111100
+gin	2	numeric	numeric	numeric_le	Infinity	1111111110
+gin	2	numeric	numeric	numeric_le	NaN	1111111111
+gin	3	numeric	numeric	numeric_eq	-Infinity	1000000000
+gin	3	numeric	numeric	numeric_eq	-12345678901234567890.5	0100000000
+gin	3	numeric	numeric	numeric_eq	-1	0010000000
+gin	3	numeric	numeric	numeric_eq	0	0001000000
+gin	3	numeric	numeric	numeric_eq	0.00001	0000100000
+gin	3	numeric	numeric	numeric_eq	1	0000010000
+gin	3	numeric	numeric	numeric_eq	1.10	0000001000
+gin	3	numeric	numeric	numeric_eq	1e30	0000000100
+gin	3	numeric	numeric	numeric_eq	Infinity	0000000010
+gin	3	numeric	numeric	numeric_eq	NaN	0000000001
+gin	4	numeric	numeric	numeric_ge	-Infinity	1111111111
+gin	4	numeric	numeric	numeric_ge	-12345678901234567890.5	0111111111
+gin	4	numeric	numeric	numeric_ge	-1	0011111111
+gin	4	numeric	numeric	numeric_ge	0	0001111111
+gin	4	numeric	numeric	numeric_ge	0.00001	0000111111
+gin	4	numeric	numeric	numeric_ge	1	0000011111
+gin	4	numeric	numeric	numeric_ge	1.10	0000001111
+gin	4	numeric	numeric	numeric_ge	1e30	0000000111
+gin	4	numeric	numeric	numeric_ge	Infinity	0000000011
+gin	4	numeric	numeric	numeric_ge	NaN	0000000001
+gin	5	numeric	numeric	numeric_gt	-Infinity	0111111111
+gin	5	numeric	numeric	numeric_gt	-12345678901234567890.5	0011111111
+gin	5	numeric	numeric	numeric_gt	-1	0001111111
+gin	5	numeric	numeric	numeric_gt	0	0000111111
+gin	5	numeric	numeric	numeric_gt	0.00001	0000011111
+gin	5	numeric	numeric	numeric_gt	1	0000001111
+gin	5	numeric	numeric	numeric_gt	1.10	0000000111
+gin	5	numeric	numeric	numeric_gt	1e30	0000000011
+gin	5	numeric	numeric	numeric_gt	Infinity	0000000001
+gin	5	numeric	numeric	numeric_gt	NaN	0000000000
+gin	1	oid	oid	oidlt	0	00000
+gin	1	oid	oid	oidlt	1	10000
+gin	1	oid	oid	oidlt	700	11000
+gin	1	oid	oid	oidlt	2147483648	11100
+gin	1	oid	oid	oidlt	4294967295	11110
+gin	2	oid	oid	oidle	0	10000
+gin	2	oid	oid	oidle	1	11000
+gin	2	oid	oid	oidle	700	11100
+gin	2	oid	oid	oidle	2147483648	11110
+gin	2	oid	oid	oidle	4294967295	11111
+gin	3	oid	oid	oideq	0	10000
+gin	3	oid	oid	oideq	1	01000
+gin	3	oid	oid	oideq	700	00100
+gin	3	oid	oid	oideq	2147483648	00010
+gin	3	oid	oid	oideq	4294967295	00001
+gin	4	oid	oid	oidge	0	11111
+gin	4	oid	oid	oidge	1	01111
+gin	4	oid	oid	oidge	700	00111
+gin	4	oid	oid	oidge	2147483648	00011
+gin	4	oid	oid	oidge	4294967295	00001
+gin	5	oid	oid	oidgt	0	01111
+gin	5	oid	oid	oidgt	1	00111
+gin	5	oid	oid	oidgt	700	00011
+gin	5	oid	oid	oidgt	2147483648	00001
+gin	5	oid	oid	oidgt	4294967295	00000
+gin	1	real	real	float4lt	-Infinity	000000000
+gin	1	real	real	float4lt	-3.4e38	100000000
+gin	1	real	real	float4lt	-1.5	110000000
+gin	1	real	real	float4lt	0	111000000
+gin	1	real	real	float4lt	0.1	111100000
+gin	1	real	real	float4lt	1	111110000
+gin	1	real	real	float4lt	3.4e38	111111000
+gin	1	real	real	float4lt	Infinity	111111100
+gin	1	real	real	float4lt	NaN	111111110
+gin	2	real	real	float4le	-Infinity	100000000
+gin	2	real	real	float4le	-3.4e38	110000000
+gin	2	real	real	float4le	-1.5	111000000
+gin	2	real	real	float4le	0	111100000
+gin	2	real	real	float4le	0.1	111110000
+gin	2	real	real	float4le	1	111111000
+gin	2	real	real	float4le	3.4e38	111111100
+gin	2	real	real	float4le	Infinity	111111110
+gin	2	real	real	float4le	NaN	111111111
+gin	3	real	real	float4eq	-Infinity	100000000
+gin	3	real	real	float4eq	-3.4e38	010000000
+gin	3	real	real	float4eq	-1.5	001000000
+gin	3	real	real	float4eq	0	000100000
+gin	3	real	real	float4eq	0.1	000010000
+gin	3	real	real	float4eq	1	000001000
+gin	3	real	real	float4eq	3.4e38	000000100
+gin	3	real	real	float4eq	Infinity	000000010
+gin	3	real	real	float4eq	NaN	000000001
+gin	4	real	real	float4ge	-Infinity	111111111
+gin	4	real	real	float4ge	-3.4e38	011111111
+gin	4	real	real	float4ge	-1.5	001111111
+gin	4	real	real	float4ge	0	000111111
+gin	4	real	real	float4ge	0.1	000011111
+gin	4	real	real	float4ge	1	000001111
+gin	4	real	real	float4ge	3.4e38	000000111
+gin	4	real	real	float4ge	Infinity	000000011
+gin	4	real	real	float4ge	NaN	000000001
+gin	5	real	real	float4gt	-Infinity	011111111
+gin	5	real	real	float4gt	-3.4e38	001111111
+gin	5	real	real	float4gt	-1.5	000111111
+gin	5	real	real	float4gt	0	000011111
+gin	5	real	real	float4gt	0.1	000001111
+gin	5	real	real	float4gt	1	000000111
+gin	5	real	real	float4gt	3.4e38	000000011
+gin	5	real	real	float4gt	Infinity	000000001
+gin	5	real	real	float4gt	NaN	000000000
+gin	17	real	double precision	float48lt	-Infinity	000000000
+gin	17	real	double precision	float48lt	-1e300	100000000
+gin	17	real	double precision	float48lt	-1.5	110000000
+gin	17	real	double precision	float48lt	0	111000000
+gin	17	real	double precision	float48lt	0.1	111100000
+gin	17	real	double precision	float48lt	0.10000000149011612	111100000
+gin	17	real	double precision	float48lt	1	111110000
+gin	17	real	double precision	float48lt	1e300	111111100
+gin	17	real	double precision	float48lt	Infinity	111111100
+gin	17	real	double precision	float48lt	NaN	111111110
+gin	18	real	double precision	float48le	-Infinity	100000000
+gin	18	real	double precision	float48le	-1e300	100000000
+gin	18	real	double precision	float48le	-1.5	111000000
+gin	18	real	double precision	float48le	0	111100000
+gin	18	real	double precision	float48le	0.1	111100000
+gin	18	real	double precision	float48le	0.10000000149011612	111110000
+gin	18	real	double precision	float48le	1	111111000
+gin	18	real	double precision	float48le	1e300	111111100
+gin	18	real	double precision	float48le	Infinity	111111110
+gin	18	real	double precision	float48le	NaN	111111111
+gin	19	real	double precision	float48eq	-Infinity	100000000
+gin	19	real	double precision	float48eq	-1e300	000000000
+gin	19	real	double precision	float48eq	-1.5	001000000
+gin	19	real	double precision	float48eq	0	000100000
+gin	19	real	double precision	float48eq	0.1	000000000
+gin	19	real	double precision	float48eq	0.10000000149011612	000010000
+gin	19	real	double precision	float48eq	1	000001000
+gin	19	real	double precision	float48eq	1e300	000000000
+gin	19	real	double precision	float48eq	Infinity	000000010
+gin	19	real	double precision	float48eq	NaN	000000001
+gin	20	real	double precision	float48ge	-Infinity	111111111
+gin	20	real	double precision	float48ge	-1e300	011111111
+gin	20	real	double precision	float48ge	-1.5	001111111
+gin	20	real	double precision	float48ge	0	000111111
+gin	20	real	double precision	float48ge	0.1	000011111
+gin	20	real	double precision	float48ge	0.10000000149011612	000011111
+gin	20	real	double precision	float48ge	1	000001111
+gin	20	real	double precision	float48ge	1e300	000000011
+gin	20	real	double precision	float48ge	Infinity	000000011
+gin	20	real	double precision	float48ge	NaN	000000001
+gin	21	real	double precision	float48gt	-Infinity	011111111
+gin	21	real	double precision	float48gt	-1e300	011111111
+gin	21	real	double precision	float48gt	-1.5	000111111
+gin	21	real	double precision	float48gt	0	000011111
+gin	21	real	double precision	float48gt	0.1	000011111
+gin	21	real	double precision	float48gt	0.10000000149011612	000001111
+gin	21	real	double precision	float48gt	1	000000111
+gin	21	real	double precision	float48gt	1e300	000000011
+gin	21	real	double precision	float48gt	Infinity	000000001
+gin	21	real	double precision	float48gt	NaN	000000000
+gin	1	smallint	smallint	int2lt	-32768	00000000
+gin	1	smallint	smallint	int2lt	-300	10000000
+gin	1	smallint	smallint	int2lt	-1	11000000
+gin	1	smallint	smallint	int2lt	0	11100000
+gin	1	smallint	smallint	int2lt	1	11110000
+gin	1	smallint	smallint	int2lt	7	11111000
+gin	1	smallint	smallint	int2lt	300	11111100
+gin	1	smallint	smallint	int2lt	32767	11111110
+gin	2	smallint	smallint	int2le	-32768	10000000
+gin	2	smallint	smallint	int2le	-300	11000000
+gin	2	smallint	smallint	int2le	-1	11100000
+gin	2	smallint	smallint	int2le	0	11110000
+gin	2	smallint	smallint	int2le	1	11111000
+gin	2	smallint	smallint	int2le	7	11111100
+gin	2	smallint	smallint	int2le	300	11111110
+gin	2	smallint	smallint	int2le	32767	11111111
+gin	3	smallint	smallint	int2eq	-32768	10000000
+gin	3	smallint	smallint	int2eq	-300	01000000
+gin	3	smallint	smallint	int2eq	-1	00100000
+gin	3	smallint	smallint	int2eq	0	00010000
+gin	3	smallint	smallint	int2eq	1	00001000
+gin	3	smallint	smallint	int2eq	7	00000100
+gin	3	smallint	smallint	int2eq	300	00000010
+gin	3	smallint	smallint	int2eq	32767	00000001
+gin	4	smallint	smallint	int2ge	-32768	11111111
+gin	4	smallint	smallint	int2ge	-300	01111111
+gin	4	smallint	smallint	int2ge	-1	00111111
+gin	4	smallint	smallint	int2ge	0	00011111
+gin	4	smallint	smallint	int2ge	1	00001111
+gin	4	smallint	smallint	int2ge	7	00000111
+gin	4	smallint	smallint	int2ge	300	00000011
+gin	4	smallint	smallint	int2ge	32767	00000001
+gin	5	smallint	smallint	int2gt	-32768	01111111
+gin	5	smallint	smallint	int2gt	-300	00111111
+gin	5	smallint	smallint	int2gt	-1	00011111
+gin	5	smallint	smallint	int2gt	0	00001111
+gin	5	smallint	smallint	int2gt	1	00000111
+gin	5	smallint	smallint	int2gt	7	00000011
+gin	5	smallint	smallint	int2gt	300	00000001
+gin	5	smallint	smallint	int2gt	32767	00000000
+gin	17	smallint	integer	int24lt	-2147483648	00000000
+gin	17	smallint	integer	int24lt	-40000	00000000
+gin	17	smallint	integer	int24lt	-32768	00000000
+gin	17	smallint	integer	int24lt	-1	11000000
+gin	17	smallint	integer	int24lt	0	11100000
+gin	17	smallint	integer	int24lt	7	11111000
+gin	17	smallint	integer	int24lt	32767	11111110
+gin	17	smallint	integer	int24lt	40000	11111111
+gin	17	smallint	integer	int24lt	2147483647	11111111
+gin	18	smallint	integer	int24le	-2147483648	00000000
+gin	18	smallint	integer	int24le	-40000	00000000
+gin	18	smallint	integer	int24le	-32768	10000000
+gin	18	smallint	integer	int24le	-1	11100000
+gin	18	smallint	integer	int24le	0	11110000
+gin	18	smallint	integer	int24le	7	11111100
+gin	18	smallint	integer	int24le	32767	11111111
+gin	18	smallint	integer	int24le	40000	11111111
+gin	18	smallint	integer	int24le	2147483647	11111111
+gin	19	smallint	integer	int24eq	-2147483648	00000000
+gin	19	smallint	integer	int24eq	-40000	00000000
+gin	19	smallint	integer	int24eq	-32768	10000000
+gin	19	smallint	integer	int24eq	-1	00100000
+gin	19	smallint	integer	int24eq	0	00010000
+gin	19	smallint	integer	int24eq	7	00000100
+gin	19	smallint	integer	int24eq	32767	00000001
+gin	19	smallint	integer	int24eq	40000	00000000
+gin	19	smallint	integer	int24eq	2147483647	00000000
+gin	20	smallint	integer	int24ge	-2147483648	11111111
+gin	20	smallint	integer	int24ge	-40000	11111111
+gin	20	smallint	integer	int24ge	-32768	11111111
+gin	20	smallint	integer	int24ge	-1	00111111
+gin	20	smallint	integer	int24ge	0	00011111
+gin	20	smallint	integer	int24ge	7	00000111
+gin	20	smallint	integer	int24ge	32767	00000001
+gin	20	smallint	integer	int24ge	40000	00000000
+gin	20	smallint	integer	int24ge	2147483647	00000000
+gin	21	smallint	integer	int24gt	-2147483648	11111111
+gin	21	smallint	integer	int24gt	-40000	11111111
+gin	21	smallint	integer	int24gt	-32768	01111111
+gin	21	smallint	integer	int24gt	-1	00011111
+gin	21	smallint	integer	int24gt	0	00001111
+gin	21	smallint	integer	int24gt	7	00000011
+gin	21	smallint	integer	int24gt	32767	00000000
+gin	21	smallint	integer	int24gt	40000	00000000
+gin	21	smallint	integer	int24gt	2147483647	00000000
+gin	33	smallint	bigint	int28lt	-9223372036854775808	00000000
+gin	33	smallint	bigint	int28lt	-3000000000	00000000
+gin	33	smallint	bigint	int28lt	-2147483648	00000000
+gin	33	smallint	bigint	int28lt	-1	11000000
+gin	33	smallint	bigint	int28lt	0	11100000
+gin	33	smallint	bigint	int28lt	7	11111000
+gin	33	smallint	bigint	int28lt	32767	11111110
+gin	33	smallint	bigint	int28lt	3000000000	11111111
+gin	33	smallint	bigint	int28lt	9223372036854775807	11111111
+gin	34	smallint	bigint	int28le	-9223372036854775808	00000000
+gin	34	smallint	bigint	int28le	-3000000000	00000000
+gin	34	smallint	bigint	int28le	-2147483648	00000000
+gin	34	smallint	bigint	int28le	-1	11100000
+gin	34	smallint	bigint	int28le	0	11110000
+gin	34	smallint	bigint	int28le	7	11111100
+gin	34	smallint	bigint	int28le	32767	11111111
+gin	34	smallint	bigint	int28le	3000000000	11111111
+gin	34	smallint	bigint	int28le	9223372036854775807	11111111
+gin	35	smallint	bigint	int28eq	-9223372036854775808	00000000
+gin	35	smallint	bigint	int28eq	-3000000000	00000000
+gin	35	smallint	bigint	int28eq	-2147483648	00000000
+gin	35	smallint	bigint	int28eq	-1	00100000
+gin	35	smallint	bigint	int28eq	0	00010000
+gin	35	smallint	bigint	int28eq	7	00000100
+gin	35	smallint	bigint	int28eq	32767	00000001
+gin	35	smallint	bigint	int28eq	3000000000	00000000
+gin	35	smallint	bigint	int28eq	9223372036854775807	00000000
+gin	36	smallint	bigint	int28ge	-9223372036854775808	11111111
+gin	36	smallint	bigint	int28ge	-3000000000	11111111
+gin	36	smallint	bigint	int28ge	-2147483648	11111111
+gin	36	smallint	bigint	int28ge	-1	00111111
+gin	36	smallint	bigint	int28ge	0	00011111
+gin	36	smallint	bigint	int28ge	7	00000111
+gin	36	smallint	bigint	int28ge	32767	00000001
+gin	36	smallint	bigint	int28ge	3000000000	00000000
+gin	36	smallint	bigint	int28ge	9223372036854775807	00000000
+gin	37	smallint	bigint	int28gt	-9223372036854775808	11111111
+gin	37	smallint	bigint	int28gt	-3000000000	11111111
+gin	37	smallint	bigint	int28gt	-2147483648	11111111
+gin	37	smallint	bigint	int28gt	-1	00011111
+gin	37	smallint	bigint	int28gt	0	00001111
+gin	37	smallint	bigint	int28gt	7	00000011
+gin	37	smallint	bigint	int28gt	32767	00000000
+gin	37	smallint	bigint	int28gt	3000000000	00000000
+gin	37	smallint	bigint	int28gt	9223372036854775807	00000000
+gin	1	text	text	text_lt		0000000000
+gin	1	text	text	text_lt		0000000000
+gin	1	text	text	text_lt	a	1000000000
+gin	1	text	text	text_lt	a	1000000000
+gin	1	text	text	text_lt	aa	1100000001
+gin	1	text	text	text_lt	aa	1100000001
+gin	1	text	text	text_lt	aab	1110000001
+gin	1	text	text	text_lt	aab	1110000001
+gin	1	text	text	text_lt	ab	1111000001
+gin	1	text	text	text_lt	ab	1111000001
+gin	1	text	text	text_lt	b	1111100001
+gin	1	text	text	text_lt	b	1111100001
+gin	1	text	text	text_lt	ñandú	1111110011
+gin	1	text	text	text_lt	ñandú	1111110011
+gin	1	text	text	text_lt	ñu	1111111011
+gin	1	text	text	text_lt	ñu	1111111011
+gin	1	text	text	text_lt	zz	1111110001
+gin	1	text	text	text_lt	zz	1111110001
+gin	1	text	text	text_lt	a 	1100000000
+gin	1	text	text	text_lt	a 	1100000000
+gin	2	text	text	text_le		1000000000
+gin	2	text	text	text_le		1000000000
+gin	2	text	text	text_le	a	1100000000
+gin	2	text	text	text_le	a	1100000000
+gin	2	text	text	text_le	aa	1110000001
+gin	2	text	text	text_le	aa	1110000001
+gin	2	text	text	text_le	aab	1111000001
+gin	2	text	text	text_le	aab	1111000001
+gin	2	text	text	text_le	ab	1111100001
+gin	2	text	text	text_le	ab	1111100001
+gin	2	text	text	text_le	b	1111110001
+gin	2	text	text	text_le	b	1111110001
+gin	2	text	text	text_le	ñandú	1111111011
+gin	2	text	text	text_le	ñandú	1111111011
+gin	2	text	text	text_le	ñu	1111111111
+gin	2	text	text	text_le	ñu	1111111111
+gin	2	text	text	text_le	zz	1111110011
+gin	2	text	text	text_le	zz	1111110011
+gin	2	text	text	text_le	a 	1100000001
+gin	2	text	text	text_le	a 	1100000001
+gin	3	text	text	texteq		1000000000
+gin	3	text	text	texteq		1000000000
+gin	3	text	text	texteq	a	0100000000
+gin	3	text	text	texteq	a	0100000000
+gin	3	text	text	texteq	aa	0010000000
+gin	3	text	text	texteq	aa	0010000000
+gin	3	text	text	texteq	aab	0001000000
+gin	3	text	text	texteq	aab	0001000000
+gin	3	text	text	texteq	ab	0000100000
+gin	3	text	text	texteq	ab	0000100000
+gin	3	text	text	texteq	b	0000010000
+gin	3	text	text	texteq	b	0000010000
+gin	3	text	text	texteq	ñandú	0000001000
+gin	3	text	text	texteq	ñandú	0000001000
+gin	3	text	text	texteq	ñu	0000000100
+gin	3	text	text	texteq	ñu	0000000100
+gin	3	text	text	texteq	zz	0000000010
+gin	3	text	text	texteq	zz	0000000010
+gin	3	text	text	texteq	a 	0000000001
+gin	3	text	text	texteq	a 	0000000001
+gin	4	text	text	text_ge		1111111111
+gin	4	text	text	text_ge		1111111111
+gin	4	text	text	text_ge	a	0111111111
+gin	4	text	text	text_ge	a	0111111111
+gin	4	text	text	text_ge	aa	0011111110
+gin	4	text	text	text_ge	aa	0011111110
+gin	4	text	text	text_ge	aab	0001111110
+gin	4	text	text	text_ge	aab	0001111110
+gin	4	text	text	text_ge	ab	0000111110
+gin	4	text	text	text_ge	ab	0000111110
+gin	4	text	text	text_ge	b	0000011110
+gin	4	text	text	text_ge	b	0000011110
+gin	4	text	text	text_ge	ñandú	0000001100
+gin	4	text	text	text_ge	ñandú	0000001100
+gin	4	text	text	text_ge	ñu	0000000100
+gin	4	text	text	text_ge	ñu	0000000100
+gin	4	text	text	text_ge	zz	0000001110
+gin	4	text	text	text_ge	zz	0000001110
+gin	4	text	text	text_ge	a 	0011111111
+gin	4	text	text	text_ge	a 	0011111111
+gin	5	text	text	text_gt		0111111111
+gin	5	text	text	text_gt		0111111111
+gin	5	text	text	text_gt	a	0011111111
+gin	5	text	text	text_gt	a	0011111111
+gin	5	text	text	text_gt	aa	0001111110
+gin	5	text	text	text_gt	aa	0001111110
+gin	5	text	text	text_gt	aab	0000111110
+gin	5	text	text	text_gt	aab	0000111110
+gin	5	text	text	text_gt	ab	0000011110
+gin	5	text	text	text_gt	ab	0000011110
+gin	5	text	text	text_gt	b	0000001110
+gin	5	text	text	text_gt	b	0000001110
+gin	5	text	text	text_gt	ñandú	0000000100
+gin	5	text	text	text_gt	ñandú	0000000100
+gin	5	text	text	text_gt	ñu	0000000000
+gin	5	text	text	text_gt	ñu	0000000000
+gin	5	text	text	text_gt	zz	0000001100
+gin	5	text	text	text_gt	zz	0000001100
+gin	5	text	text	text_gt	a 	0011111110
+gin	5	text	text	text_gt	a 	0011111110
+gin	17	text	name	textltname		0000000000
+gin	17	text	name	textltname	a	1000000000
+gin	17	text	name	textltname	aa	1100000001
+gin	17	text	name	textltname	aab	1110000001
+gin	17	text	name	textltname	ab	1111000001
+gin	17	text	name	textltname	b	1111100001
+gin	17	text	name	textltname	ñu	1111111011
+gin	17	text	name	textltname	zz	1111110001
+gin	18	text	name	textlename		1000000000
+gin	18	text	name	textlename	a	1100000000
+gin	18	text	name	textlename	aa	1110000001
+gin	18	text	name	textlename	aab	1111000001
+gin	18	text	name	textlename	ab	1111100001
+gin	18	text	name	textlename	b	1111110001
+gin	18	text	name	textlename	ñu	1111111111
+gin	18	text	name	textlename	zz	1111110011
+gin	19	text	name	texteqname		1000000000
+gin	19	text	name	texteqname	a	0100000000
+gin	19	text	name	texteqname	aa	0010000000
+gin	19	text	name	texteqname	aab	0001000000
+gin	19	text	name	texteqname	ab	0000100000
+gin	19	text	name	texteqname	b	0000010000
+gin	19	text	name	texteqname	ñu	0000000100
+gin	19	text	name	texteqname	zz	0000000010
+gin	20	text	name	textgename		1111111111
+gin	20	text	name	textgename	a	0111111111
+gin	20	text	name	textgename	aa	0011111110
+gin	20	text	name	textgename	aab	0001111110
+gin	20	text	name	textgename	ab	0000111110
+gin	20	text	name	textgename	b	0000011110
+gin	20	text	name	textgename	ñu	0000000100
+gin	20	text	name	textgename	zz	0000001110
+gin	21	text	name	textgtname		0111111111
+gin	21	text	name	textgtname	a	0011111111
+gin	21	text	name	textgtname	aa	0001111110
+gin	21	text	name	textgtname	aab	0000111110
+gin	21	text	name	textgtname	ab	0000011110
+gin	21	text	name	textgtname	b	0000001110
+gin	21	text	name	textgtname	ñu	0000000000
+gin	21	text	name	textgtname	zz	0000001100
+gin	1	time with time zone	time with time zone	timetz_lt	00:00:00+15:59	000000
+gin	1	time with time zone	time with time zone	timetz_lt	00:00:00-15:59	101110
+gin	1	time with time zone	time with time zone	timetz_lt	12:30:00+00	100110
+gin	1	time with time zone	time with time zone	timetz_lt	13:30:00+01	100010
+gin	1	time with time zone	time with time zone	timetz_lt	14:00:00+02	100000
+gin	1	time with time zone	time with time zone	timetz_lt	24:00:00+00	111110
+gin	2	time with time zone	time with time zone	timetz_le	00:00:00+15:59	100000
+gin	2	time with time zone	time with time zone	timetz_le	00:00:00-15:59	111110
+gin	2	time with time zone	time with time zone	timetz_le	12:30:00+00	101110
+gin	2	time with time zone	time with time zone	timetz_le	13:30:00+01	100110
+gin	2	time with time zone	time with time zone	timetz_le	14:00:00+02	100010
+gin	2	time with time zone	time with time zone	timetz_le	24:00:00+00	111111
+gin	3	time with time zone	time with time zone	timetz_eq	00:00:00+15:59	100000
+gin	3	time with time zone	time with time zone	timetz_eq	00:00:00-15:59	010000
+gin	3	time with time zone	time with time zone	timetz_eq	12:30:00+00	001000
+gin	3	time with time zone	time with time zone	timetz_eq	13:30:00+01	000100
+gin	3	time with time zone	time with time zone	timetz_eq	14:00:00+02	000010
+gin	3	time with time zone	time with time zone	timetz_eq	24:00:00+00	000001
+gin	4	time with time zone	time with time zone	timetz_ge	00:00:00+15:59	111111
+gin	4	time with time zone	time with time zone	timetz_ge	00:00:00-15:59	010001
+gin	4	time with time zone	time with time zone	timetz_ge	12:30:00+00	011001
+gin	4	time with time zone	time with time zone	timetz_ge	13:30:00+01	011101
+gin	4	time with time zone	time with time zone	timetz_ge	14:00:00+02	011111
+gin	4	time with time zone	time with time zone	timetz_ge	24:00:00+00	000001
+gin	5	time with time zone	time with time zone	timetz_gt	00:00:00+15:59	011111
+gin	5	time with time zone	time with time zone	timetz_gt	00:00:00-15:59	000001
+gin	5	time with time zone	time with time zone	timetz_gt	12:30:00+00	010001
+gin	5	time with time zone	time with time zone	timetz_gt	13:30:00+01	011001
+gin	5	time with time zone	time with time zone	timetz_gt	14:00:00+02	011101
+gin	5	time with time zone	time with time zone	timetz_gt	24:00:00+00	000000
+gin	1	time without time zone	time without time zone	time_lt	00:00:00	00000
+gin	1	time without time zone	time without time zone	time_lt	00:00:00.000001	10000
+gin	1	time without time zone	time without time zone	time_lt	12:30:00	11000
+gin	1	time without time zone	time without time zone	time_lt	23:59:59.999999	11100
+gin	1	time without time zone	time without time zone	time_lt	24:00:00	11110
+gin	2	time without time zone	time without time zone	time_le	00:00:00	10000
+gin	2	time without time zone	time without time zone	time_le	00:00:00.000001	11000
+gin	2	time without time zone	time without time zone	time_le	12:30:00	11100
+gin	2	time without time zone	time without time zone	time_le	23:59:59.999999	11110
+gin	2	time without time zone	time without time zone	time_le	24:00:00	11111
+gin	3	time without time zone	time without time zone	time_eq	00:00:00	10000
+gin	3	time without time zone	time without time zone	time_eq	00:00:00.000001	01000
+gin	3	time without time zone	time without time zone	time_eq	12:30:00	00100
+gin	3	time without time zone	time without time zone	time_eq	23:59:59.999999	00010
+gin	3	time without time zone	time without time zone	time_eq	24:00:00	00001
+gin	4	time without time zone	time without time zone	time_ge	00:00:00	11111
+gin	4	time without time zone	time without time zone	time_ge	00:00:00.000001	01111
+gin	4	time without time zone	time without time zone	time_ge	12:30:00	00111
+gin	4	time without time zone	time without time zone	time_ge	23:59:59.999999	00011
+gin	4	time without time zone	time without time zone	time_ge	24:00:00	00001
+gin	5	time without time zone	time without time zone	time_gt	00:00:00	01111
+gin	5	time without time zone	time without time zone	time_gt	00:00:00.000001	00111
+gin	5	time without time zone	time without time zone	time_gt	12:30:00	00011
+gin	5	time without time zone	time without time zone	time_gt	23:59:59.999999	00001
+gin	5	time without time zone	time without time zone	time_gt	24:00:00	00000
+gin	1	timestamp with time zone	timestamp with time zone	timestamptz_lt	-infinity	00000000
+gin	1	timestamp with time zone	timestamp with time zone	timestamptz_lt	2000-01-01 00:00:00+01	10000000
+gin	1	timestamp with time zone	timestamp with time zone	timestamptz_lt	2024-10-27 00:30:00+00	11000110
+gin	1	timestamp with time zone	timestamp with time zone	timestamptz_lt	2024-10-27 01:30:00+00	11100110
+gin	1	timestamp with time zone	timestamp with time zone	timestamptz_lt	2024-10-27 02:00:00+00	11110110
+gin	1	timestamp with time zone	timestamp with time zone	timestamptz_lt	2024-03-31 01:30:00+00	11000010
+gin	1	timestamp with time zone	timestamp with time zone	timestamptz_lt	2024-03-31 00:59:59+00	11000000
+gin	1	timestamp with time zone	timestamp with time zone	timestamptz_lt	infinity	11111110
+gin	2	timestamp with time zone	timestamp with time zone	timestamptz_le	-infinity	10000000
+gin	2	timestamp with time zone	timestamp with time zone	timestamptz_le	2000-01-01 00:00:00+01	11000000
+gin	2	timestamp with time zone	timestamp with time zone	timestamptz_le	2024-10-27 00:30:00+00	11100110
+gin	2	timestamp with time zone	timestamp with time zone	timestamptz_le	2024-10-27 01:30:00+00	11110110
+gin	2	timestamp with time zone	timestamp with time zone	timestamptz_le	2024-10-27 02:00:00+00	11111110
+gin	2	timestamp with time zone	timestamp with time zone	timestamptz_le	2024-03-31 01:30:00+00	11000110
+gin	2	timestamp with time zone	timestamp with time zone	timestamptz_le	2024-03-31 00:59:59+00	11000010
+gin	2	timestamp with time zone	timestamp with time zone	timestamptz_le	infinity	11111111
+gin	3	timestamp with time zone	timestamp with time zone	timestamptz_eq	-infinity	10000000
+gin	3	timestamp with time zone	timestamp with time zone	timestamptz_eq	2000-01-01 00:00:00+01	01000000
+gin	3	timestamp with time zone	timestamp with time zone	timestamptz_eq	2024-10-27 00:30:00+00	00100000
+gin	3	timestamp with time zone	timestamp with time zone	timestamptz_eq	2024-10-27 01:30:00+00	00010000
+gin	3	timestamp with time zone	timestamp with time zone	timestamptz_eq	2024-10-27 02:00:00+00	00001000
+gin	3	timestamp with time zone	timestamp with time zone	timestamptz_eq	2024-03-31 01:30:00+00	00000100
+gin	3	timestamp with time zone	timestamp with time zone	timestamptz_eq	2024-03-31 00:59:59+00	00000010
+gin	3	timestamp with time zone	timestamp with time zone	timestamptz_eq	infinity	00000001
+gin	4	timestamp with time zone	timestamp with time zone	timestamptz_ge	-infinity	11111111
+gin	4	timestamp with time zone	timestamp with time zone	timestamptz_ge	2000-01-01 00:00:00+01	01111111
+gin	4	timestamp with time zone	timestamp with time zone	timestamptz_ge	2024-10-27 00:30:00+00	00111001
+gin	4	timestamp with time zone	timestamp with time zone	timestamptz_ge	2024-10-27 01:30:00+00	00011001
+gin	4	timestamp with time zone	timestamp with time zone	timestamptz_ge	2024-10-27 02:00:00+00	00001001
+gin	4	timestamp with time zone	timestamp with time zone	timestamptz_ge	2024-03-31 01:30:00+00	00111101
+gin	4	timestamp with time zone	timestamp with time zone	timestamptz_ge	2024-03-31 00:59:59+00	00111111
+gin	4	timestamp with time zone	timestamp with time zone	timestamptz_ge	infinity	00000001
+gin	5	timestamp with time zone	timestamp with time zone	timestamptz_gt	-infinity	01111111
+gin	5	timestamp with time zone	timestamp with time zone	timestamptz_gt	2000-01-01 00:00:00+01	00111111
+gin	5	timestamp with time zone	timestamp with time zone	timestamptz_gt	2024-10-27 00:30:00+00	00011001
+gin	5	timestamp with time zone	timestamp with time zone	timestamptz_gt	2024-10-27 01:30:00+00	00001001
+gin	5	timestamp with time zone	timestamp with time zone	timestamptz_gt	2024-10-27 02:00:00+00	00000001
+gin	5	timestamp with time zone	timestamp with time zone	timestamptz_gt	2024-03-31 01:30:00+00	00111001
+gin	5	timestamp with time zone	timestamp with time zone	timestamptz_gt	2024-03-31 00:59:59+00	00111101
+gin	5	timestamp with time zone	timestamp with time zone	timestamptz_gt	infinity	00000000
+gin	17	timestamp with time zone	date	timestamptz_lt_date	-infinity	00000000
+gin	17	timestamp with time zone	date	timestamptz_lt_date	4714-11-24 BC	10000000
+gin	17	timestamp with time zone	date	timestamptz_lt_date	1999-12-31	10000000
+gin	17	timestamp with time zone	date	timestamptz_lt_date	2000-01-01	10000000
+gin	17	timestamp with time zone	date	timestamptz_lt_date	2024-10-27	11000110
+gin	17	timestamp with time zone	date	timestamptz_lt_date	2024-10-28	11111110
+gin	17	timestamp with time zone	date	timestamptz_lt_date	5874897-12-31	11111110
+gin	17	timestamp with time zone	date	timestamptz_lt_date	infinity	11111110
+gin	18	timestamp with time zone	date	timestamptz_le_date	-infinity	10000000
+gin	18	timestamp with time zone	date	timestamptz_le_date	4714-11-24 BC	10000000
+gin	18	timestamp with time zone	date	timestamptz_le_date	1999-12-31	10000000
+gin	18	timestamp with time zone	date	timestamptz_le_date	2000-01-01	11000000
+gin	18	timestamp with time zone	date	timestamptz_le_date	2024-10-27	11000110
+gin	18	timestamp with time zone	date	timestamptz_le_date	2024-10-28	11111110
+gin	18	timestamp with time zone	date	timestamptz_le_date	5874897-12-31	11111110
+gin	18	timestamp with time zone	date	timestamptz_le_date	infinity	11111111
+gin	19	timestamp with time zone	date	timestamptz_eq_date	-infinity	10000000
+gin	19	timestamp with time zone	date	timestamptz_eq_date	4714-11-24 BC	00000000
+gin	19	timestamp with time zone	date	timestamptz_eq_date	1999-12-31	00000000
+gin	19	timestamp with time zone	date	timestamptz_eq_date	2000-01-01	01000000
+gin	19	timestamp with time zone	date	timestamptz_eq_date	2024-10-27	00000000
+gin	19	timestamp with time zone	date	timestamptz_eq_date	2024-10-28	00000000
+gin	19	timestamp with time zone	date	timestamptz_eq_date	5874897-12-31	00000000
+gin	19	timestamp with time zone	date	timestamptz_eq_date	infinity	00000001
+gin	20	timestamp with time zone	date	timestamptz_ge_date	-infinity	11111111
+gin	20	timestamp with time zone	date	timestamptz_ge_date	4714-11-24 BC	01111111
+gin	20	timestamp with time zone	date	timestamptz_ge_date	1999-12-31	01111111
+gin	20	timestamp with time zone	date	timestamptz_ge_date	2000-01-01	01111111
+gin	20	timestamp with time zone	date	timestamptz_ge_date	2024-10-27	00111001
+gin	20	timestamp with time zone	date	timestamptz_ge_date	2024-10-28	00000001
+gin	20	timestamp with time zone	date	timestamptz_ge_date	5874897-12-31	00000001
+gin	20	timestamp with time zone	date	timestamptz_ge_date	infinity	00000001
+gin	21	timestamp with time zone	date	timestamptz_gt_date	-infinity	01111111
+gin	21	timestamp with time zone	date	timestamptz_gt_date	4714-11-24 BC	01111111
+gin	21	timestamp with time zone	date	timestamptz_gt_date	1999-12-31	01111111
+gin	21	timestamp with time zone	date	timestamptz_gt_date	2000-01-01	00111111
+gin	21	timestamp with time zone	date	timestamptz_gt_date	2024-10-27	00111001
+gin	21	timestamp with time zone	date	timestamptz_gt_date	2024-10-28	00000001
+gin	21	timestamp with time zone	date	timestamptz_gt_date	5874897-12-31	00000001
+gin	21	timestamp with time zone	date	timestamptz_gt_date	infinity	00000000
+gin	33	timestamp with time zone	timestamp without time zone	timestamptz_lt_timestamp	-infinity	00000000
+gin	33	timestamp with time zone	timestamp without time zone	timestamptz_lt_timestamp	4714-11-24 00:00:00 BC	10000000
+gin	33	timestamp with time zone	timestamp without time zone	timestamptz_lt_timestamp	1999-12-31 23:59:59.999999	10000000
+gin	33	timestamp with time zone	timestamp without time zone	timestamptz_lt_timestamp	2000-01-01 00:00:00	10000000
+gin	33	timestamp with time zone	timestamp without time zone	timestamptz_lt_timestamp	2024-10-27 01:30:00	11000110
+gin	33	timestamp with time zone	timestamp without time zone	timestamptz_lt_timestamp	2024-10-27 02:30:00	11100110
+gin	33	timestamp with time zone	timestamp without time zone	timestamptz_lt_timestamp	2024-10-27 03:00:00	11110110
+gin	33	timestamp with time zone	timestamp without time zone	timestamptz_lt_timestamp	2024-03-31 01:30:00	11000000
+gin	33	timestamp with time zone	timestamp without time zone	timestamptz_lt_timestamp	2024-03-31 03:30:00	11000010
+gin	33	timestamp with time zone	timestamp without time zone	timestamptz_lt_timestamp	infinity	11111110
+gin	34	timestamp with time zone	timestamp without time zone	timestamptz_le_timestamp	-infinity	10000000
+gin	34	timestamp with time zone	timestamp without time zone	timestamptz_le_timestamp	4714-11-24 00:00:00 BC	10000000
+gin	34	timestamp with time zone	timestamp without time zone	timestamptz_le_timestamp	1999-12-31 23:59:59.999999	10000000
+gin	34	timestamp with time zone	timestamp without time zone	timestamptz_le_timestamp	2000-01-01 00:00:00	11000000
+gin	34	timestamp with time zone	timestamp without time zone	timestamptz_le_timestamp	2024-10-27 01:30:00	11000110
+gin	34	timestamp with time zone	timestamp without time zone	timestamptz_le_timestamp	2024-10-27 02:30:00	11110110
+gin	34	timestamp with time zone	timestamp without time zone	timestamptz_le_timestamp	2024-10-27 03:00:00	11111110
+gin	34	timestamp with time zone	timestamp without time zone	timestamptz_le_timestamp	2024-03-31 01:30:00	11000000
+gin	34	timestamp with time zone	timestamp without time zone	timestamptz_le_timestamp	2024-03-31 03:30:00	11000110
+gin	34	timestamp with time zone	timestamp without time zone	timestamptz_le_timestamp	infinity	11111111
+gin	35	timestamp with time zone	timestamp without time zone	timestamptz_eq_timestamp	-infinity	10000000
+gin	35	timestamp with time zone	timestamp without time zone	timestamptz_eq_timestamp	4714-11-24 00:00:00 BC	00000000
+gin	35	timestamp with time zone	timestamp without time zone	timestamptz_eq_timestamp	1999-12-31 23:59:59.999999	00000000
+gin	35	timestamp with time zone	timestamp without time zone	timestamptz_eq_timestamp	2000-01-01 00:00:00	01000000
+gin	35	timestamp with time zone	timestamp without time zone	timestamptz_eq_timestamp	2024-10-27 01:30:00	00000000
+gin	35	timestamp with time zone	timestamp without time zone	timestamptz_eq_timestamp	2024-10-27 02:30:00	00010000
+gin	35	timestamp with time zone	timestamp without time zone	timestamptz_eq_timestamp	2024-10-27 03:00:00	00001000
+gin	35	timestamp with time zone	timestamp without time zone	timestamptz_eq_timestamp	2024-03-31 01:30:00	00000000
+gin	35	timestamp with time zone	timestamp without time zone	timestamptz_eq_timestamp	2024-03-31 03:30:00	00000100
+gin	35	timestamp with time zone	timestamp without time zone	timestamptz_eq_timestamp	infinity	00000001
+gin	36	timestamp with time zone	timestamp without time zone	timestamptz_ge_timestamp	-infinity	11111111
+gin	36	timestamp with time zone	timestamp without time zone	timestamptz_ge_timestamp	4714-11-24 00:00:00 BC	01111111
+gin	36	timestamp with time zone	timestamp without time zone	timestamptz_ge_timestamp	1999-12-31 23:59:59.999999	01111111
+gin	36	timestamp with time zone	timestamp without time zone	timestamptz_ge_timestamp	2000-01-01 00:00:00	01111111
+gin	36	timestamp with time zone	timestamp without time zone	timestamptz_ge_timestamp	2024-10-27 01:30:00	00111001
+gin	36	timestamp with time zone	timestamp without time zone	timestamptz_ge_timestamp	2024-10-27 02:30:00	00011001
+gin	36	timestamp with time zone	timestamp without time zone	timestamptz_ge_timestamp	2024-10-27 03:00:00	00001001
+gin	36	timestamp with time zone	timestamp without time zone	timestamptz_ge_timestamp	2024-03-31 01:30:00	00111111
+gin	36	timestamp with time zone	timestamp without time zone	timestamptz_ge_timestamp	2024-03-31 03:30:00	00111101
+gin	36	timestamp with time zone	timestamp without time zone	timestamptz_ge_timestamp	infinity	00000001
+gin	37	timestamp with time zone	timestamp without time zone	timestamptz_gt_timestamp	-infinity	01111111
+gin	37	timestamp with time zone	timestamp without time zone	timestamptz_gt_timestamp	4714-11-24 00:00:00 BC	01111111
+gin	37	timestamp with time zone	timestamp without time zone	timestamptz_gt_timestamp	1999-12-31 23:59:59.999999	01111111
+gin	37	timestamp with time zone	timestamp without time zone	timestamptz_gt_timestamp	2000-01-01 00:00:00	00111111
+gin	37	timestamp with time zone	timestamp without time zone	timestamptz_gt_timestamp	2024-10-27 01:30:00	00111001
+gin	37	timestamp with time zone	timestamp without time zone	timestamptz_gt_timestamp	2024-10-27 02:30:00	00001001
+gin	37	timestamp with time zone	timestamp without time zone	timestamptz_gt_timestamp	2024-10-27 03:00:00	00000001
+gin	37	timestamp with time zone	timestamp without time zone	timestamptz_gt_timestamp	2024-03-31 01:30:00	00111111
+gin	37	timestamp with time zone	timestamp without time zone	timestamptz_gt_timestamp	2024-03-31 03:30:00	00111001
+gin	37	timestamp with time zone	timestamp without time zone	timestamptz_gt_timestamp	infinity	00000000
+gin	1	timestamp without time zone	timestamp without time zone	timestamp_lt	-infinity	0000000000
+gin	1	timestamp without time zone	timestamp without time zone	timestamp_lt	4714-11-24 00:00:00 BC	1000000000
+gin	1	timestamp without time zone	timestamp without time zone	timestamp_lt	1999-12-31 23:59:59.999999	1100000000
+gin	1	timestamp without time zone	timestamp without time zone	timestamp_lt	2000-01-01 00:00:00	1110000000
+gin	1	timestamp without time zone	timestamp without time zone	timestamp_lt	2024-10-27 01:30:00	1111000110
+gin	1	timestamp without time zone	timestamp without time zone	timestamp_lt	2024-10-27 02:30:00	1111100110
+gin	1	timestamp without time zone	timestamp without time zone	timestamp_lt	2024-10-27 03:00:00	1111110110
+gin	1	timestamp without time zone	timestamp without time zone	timestamp_lt	2024-03-31 01:30:00	1111000000
+gin	1	timestamp without time zone	timestamp without time zone	timestamp_lt	2024-03-31 03:30:00	1111000100
+gin	1	timestamp without time zone	timestamp without time zone	timestamp_lt	infinity	1111111110
+gin	2	timestamp without time zone	timestamp without time zone	timestamp_le	-infinity	1000000000
+gin	2	timestamp without time zone	timestamp without time zone	timestamp_le	4714-11-24 00:00:00 BC	1100000000
+gin	2	timestamp without time zone	timestamp without time zone	timestamp_le	1999-12-31 23:59:59.999999	1110000000
+gin	2	timestamp without time zone	timestamp without time zone	timestamp_le	2000-01-01 00:00:00	1111000000
+gin	2	timestamp without time zone	timestamp without time zone	timestamp_le	2024-10-27 01:30:00	1111100110
+gin	2	timestamp without time zone	timestamp without time zone	timestamp_le	2024-10-27 02:30:00	1111110110
+gin	2	timestamp without time zone	timestamp without time zone	timestamp_le	2024-10-27 03:00:00	1111111110
+gin	2	timestamp without time zone	timestamp without time zone	timestamp_le	2024-03-31 01:30:00	1111000100
+gin	2	timestamp without time zone	timestamp without time zone	timestamp_le	2024-03-31 03:30:00	1111000110
+gin	2	timestamp without time zone	timestamp without time zone	timestamp_le	infinity	1111111111
+gin	3	timestamp without time zone	timestamp without time zone	timestamp_eq	-infinity	1000000000
+gin	3	timestamp without time zone	timestamp without time zone	timestamp_eq	4714-11-24 00:00:00 BC	0100000000
+gin	3	timestamp without time zone	timestamp without time zone	timestamp_eq	1999-12-31 23:59:59.999999	0010000000
+gin	3	timestamp without time zone	timestamp without time zone	timestamp_eq	2000-01-01 00:00:00	0001000000
+gin	3	timestamp without time zone	timestamp without time zone	timestamp_eq	2024-10-27 01:30:00	0000100000
+gin	3	timestamp without time zone	timestamp without time zone	timestamp_eq	2024-10-27 02:30:00	0000010000
+gin	3	timestamp without time zone	timestamp without time zone	timestamp_eq	2024-10-27 03:00:00	0000001000
+gin	3	timestamp without time zone	timestamp without time zone	timestamp_eq	2024-03-31 01:30:00	0000000100
+gin	3	timestamp without time zone	timestamp without time zone	timestamp_eq	2024-03-31 03:30:00	0000000010
+gin	3	timestamp without time zone	timestamp without time zone	timestamp_eq	infinity	0000000001
+gin	4	timestamp without time zone	timestamp without time zone	timestamp_ge	-infinity	1111111111
+gin	4	timestamp without time zone	timestamp without time zone	timestamp_ge	4714-11-24 00:00:00 BC	0111111111
+gin	4	timestamp without time zone	timestamp without time zone	timestamp_ge	1999-12-31 23:59:59.999999	0011111111
+gin	4	timestamp without time zone	timestamp without time zone	timestamp_ge	2000-01-01 00:00:00	0001111111
+gin	4	timestamp without time zone	timestamp without time zone	timestamp_ge	2024-10-27 01:30:00	0000111001
+gin	4	timestamp without time zone	timestamp without time zone	timestamp_ge	2024-10-27 02:30:00	0000011001
+gin	4	timestamp without time zone	timestamp without time zone	timestamp_ge	2024-10-27 03:00:00	0000001001
+gin	4	timestamp without time zone	timestamp without time zone	timestamp_ge	2024-03-31 01:30:00	0000111111
+gin	4	timestamp without time zone	timestamp without time zone	timestamp_ge	2024-03-31 03:30:00	0000111011
+gin	4	timestamp without time zone	timestamp without time zone	timestamp_ge	infinity	0000000001
+gin	5	timestamp without time zone	timestamp without time zone	timestamp_gt	-infinity	0111111111
+gin	5	timestamp without time zone	timestamp without time zone	timestamp_gt	4714-11-24 00:00:00 BC	0011111111
+gin	5	timestamp without time zone	timestamp without time zone	timestamp_gt	1999-12-31 23:59:59.999999	0001111111
+gin	5	timestamp without time zone	timestamp without time zone	timestamp_gt	2000-01-01 00:00:00	0000111111
+gin	5	timestamp without time zone	timestamp without time zone	timestamp_gt	2024-10-27 01:30:00	0000011001
+gin	5	timestamp without time zone	timestamp without time zone	timestamp_gt	2024-10-27 02:30:00	0000001001
+gin	5	timestamp without time zone	timestamp without time zone	timestamp_gt	2024-10-27 03:00:00	0000000001
+gin	5	timestamp without time zone	timestamp without time zone	timestamp_gt	2024-03-31 01:30:00	0000111011
+gin	5	timestamp without time zone	timestamp without time zone	timestamp_gt	2024-03-31 03:30:00	0000111001
+gin	5	timestamp without time zone	timestamp without time zone	timestamp_gt	infinity	0000000000
+gin	17	timestamp without time zone	date	timestamp_lt_date	-infinity	0000000000
+gin	17	timestamp without time zone	date	timestamp_lt_date	4714-11-24 BC	1000000000
+gin	17	timestamp without time zone	date	timestamp_lt_date	1999-12-31	1100000000
+gin	17	timestamp without time zone	date	timestamp_lt_date	2000-01-01	1110000000
+gin	17	timestamp without time zone	date	timestamp_lt_date	2024-10-27	1111000110
+gin	17	timestamp without time zone	date	timestamp_lt_date	2024-10-28	1111111110
+gin	17	timestamp without time zone	date	timestamp_lt_date	5874897-12-31	1111111110
+gin	17	timestamp without time zone	date	timestamp_lt_date	infinity	1111111110
+gin	18	timestamp without time zone	date	timestamp_le_date	-infinity	1000000000
+gin	18	timestamp without time zone	date	timestamp_le_date	4714-11-24 BC	1100000000
+gin	18	timestamp without time zone	date	timestamp_le_date	1999-12-31	1100000000
+gin	18	timestamp without time zone	date	timestamp_le_date	2000-01-01	1111000000
+gin	18	timestamp without time zone	date	timestamp_le_date	2024-10-27	1111000110
+gin	18	timestamp without time zone	date	timestamp_le_date	2024-10-28	1111111110
+gin	18	timestamp without time zone	date	timestamp_le_date	5874897-12-31	1111111110
+gin	18	timestamp without time zone	date	timestamp_le_date	infinity	1111111111
+gin	19	timestamp without time zone	date	timestamp_eq_date	-infinity	1000000000
+gin	19	timestamp without time zone	date	timestamp_eq_date	4714-11-24 BC	0100000000
+gin	19	timestamp without time zone	date	timestamp_eq_date	1999-12-31	0000000000
+gin	19	timestamp without time zone	date	timestamp_eq_date	2000-01-01	0001000000
+gin	19	timestamp without time zone	date	timestamp_eq_date	2024-10-27	0000000000
+gin	19	timestamp without time zone	date	timestamp_eq_date	2024-10-28	0000000000
+gin	19	timestamp without time zone	date	timestamp_eq_date	5874897-12-31	0000000000
+gin	19	timestamp without time zone	date	timestamp_eq_date	infinity	0000000001
+gin	20	timestamp without time zone	date	timestamp_ge_date	-infinity	1111111111
+gin	20	timestamp without time zone	date	timestamp_ge_date	4714-11-24 BC	0111111111
+gin	20	timestamp without time zone	date	timestamp_ge_date	1999-12-31	0011111111
+gin	20	timestamp without time zone	date	timestamp_ge_date	2000-01-01	0001111111
+gin	20	timestamp without time zone	date	timestamp_ge_date	2024-10-27	0000111001
+gin	20	timestamp without time zone	date	timestamp_ge_date	2024-10-28	0000000001
+gin	20	timestamp without time zone	date	timestamp_ge_date	5874897-12-31	0000000001
+gin	20	timestamp without time zone	date	timestamp_ge_date	infinity	0000000001
+gin	21	timestamp without time zone	date	timestamp_gt_date	-infinity	0111111111
+gin	21	timestamp without time zone	date	timestamp_gt_date	4714-11-24 BC	0011111111
+gin	21	timestamp without time zone	date	timestamp_gt_date	1999-12-31	0011111111
+gin	21	timestamp without time zone	date	timestamp_gt_date	2000-01-01	0000111111
+gin	21	timestamp without time zone	date	timestamp_gt_date	2024-10-27	0000111001
+gin	21	timestamp without time zone	date	timestamp_gt_date	2024-10-28	0000000001
+gin	21	timestamp without time zone	date	timestamp_gt_date	5874897-12-31	0000000001
+gin	21	timestamp without time zone	date	timestamp_gt_date	infinity	0000000000
+gin	33	timestamp without time zone	timestamp with time zone	timestamp_lt_timestamptz	-infinity	0000000000
+gin	33	timestamp without time zone	timestamp with time zone	timestamp_lt_timestamptz	2000-01-01 00:00:00+01	1110000000
+gin	33	timestamp without time zone	timestamp with time zone	timestamp_lt_timestamptz	2024-10-27 00:30:00+00	1111100110
+gin	33	timestamp without time zone	timestamp with time zone	timestamp_lt_timestamptz	2024-10-27 01:30:00+00	1111100110
+gin	33	timestamp without time zone	timestamp with time zone	timestamp_lt_timestamptz	2024-10-27 02:00:00+00	1111110110
+gin	33	timestamp without time zone	timestamp with time zone	timestamp_lt_timestamptz	2024-03-31 01:30:00+00	1111000100
+gin	33	timestamp without time zone	timestamp with time zone	timestamp_lt_timestamptz	2024-03-31 00:59:59+00	1111000100
+gin	33	timestamp without time zone	timestamp with time zone	timestamp_lt_timestamptz	infinity	1111111110
+gin	34	timestamp without time zone	timestamp with time zone	timestamp_le_timestamptz	-infinity	1000000000
+gin	34	timestamp without time zone	timestamp with time zone	timestamp_le_timestamptz	2000-01-01 00:00:00+01	1111000000
+gin	34	timestamp without time zone	timestamp with time zone	timestamp_le_timestamptz	2024-10-27 00:30:00+00	1111100110
+gin	34	timestamp without time zone	timestamp with time zone	timestamp_le_timestamptz	2024-10-27 01:30:00+00	1111110110
+gin	34	timestamp without time zone	timestamp with time zone	timestamp_le_timestamptz	2024-10-27 02:00:00+00	1111111110
+gin	34	timestamp without time zone	timestamp with time zone	timestamp_le_timestamptz	2024-03-31 01:30:00+00	1111000110
+gin	34	timestamp without time zone	timestamp with time zone	timestamp_le_timestamptz	2024-03-31 00:59:59+00	1111000100
+gin	34	timestamp without time zone	timestamp with time zone	timestamp_le_timestamptz	infinity	1111111111
+gin	35	timestamp without time zone	timestamp with time zone	timestamp_eq_timestamptz	-infinity	1000000000
+gin	35	timestamp without time zone	timestamp with time zone	timestamp_eq_timestamptz	2000-01-01 00:00:00+01	0001000000
+gin	35	timestamp without time zone	timestamp with time zone	timestamp_eq_timestamptz	2024-10-27 00:30:00+00	0000000000
+gin	35	timestamp without time zone	timestamp with time zone	timestamp_eq_timestamptz	2024-10-27 01:30:00+00	0000010000
+gin	35	timestamp without time zone	timestamp with time zone	timestamp_eq_timestamptz	2024-10-27 02:00:00+00	0000001000
+gin	35	timestamp without time zone	timestamp with time zone	timestamp_eq_timestamptz	2024-03-31 01:30:00+00	0000000010
+gin	35	timestamp without time zone	timestamp with time zone	timestamp_eq_timestamptz	2024-03-31 00:59:59+00	0000000000
+gin	35	timestamp without time zone	timestamp with time zone	timestamp_eq_timestamptz	infinity	0000000001
+gin	36	timestamp without time zone	timestamp with time zone	timestamp_ge_timestamptz	-infinity	1111111111
+gin	36	timestamp without time zone	timestamp with time zone	timestamp_ge_timestamptz	2000-01-01 00:00:00+01	0001111111
+gin	36	timestamp without time zone	timestamp with time zone	timestamp_ge_timestamptz	2024-10-27 00:30:00+00	0000011001
+gin	36	timestamp without time zone	timestamp with time zone	timestamp_ge_timestamptz	2024-10-27 01:30:00+00	0000011001
+gin	36	timestamp without time zone	timestamp with time zone	timestamp_ge_timestamptz	2024-10-27 02:00:00+00	0000001001
+gin	36	timestamp without time zone	timestamp with time zone	timestamp_ge_timestamptz	2024-03-31 01:30:00+00	0000111011
+gin	36	timestamp without time zone	timestamp with time zone	timestamp_ge_timestamptz	2024-03-31 00:59:59+00	0000111011
+gin	36	timestamp without time zone	timestamp with time zone	timestamp_ge_timestamptz	infinity	0000000001
+gin	37	timestamp without time zone	timestamp with time zone	timestamp_gt_timestamptz	-infinity	0111111111
+gin	37	timestamp without time zone	timestamp with time zone	timestamp_gt_timestamptz	2000-01-01 00:00:00+01	0000111111
+gin	37	timestamp without time zone	timestamp with time zone	timestamp_gt_timestamptz	2024-10-27 00:30:00+00	0000011001
+gin	37	timestamp without time zone	timestamp with time zone	timestamp_gt_timestamptz	2024-10-27 01:30:00+00	0000001001
+gin	37	timestamp without time zone	timestamp with time zone	timestamp_gt_timestamptz	2024-10-27 02:00:00+00	0000000001
+gin	37	timestamp without time zone	timestamp with time zone	timestamp_gt_timestamptz	2024-03-31 01:30:00+00	0000111001
+gin	37	timestamp without time zone	timestamp with time zone	timestamp_gt_timestamptz	2024-03-31 00:59:59+00	0000111011
+gin	37	timestamp without time zone	timestamp with time zone	timestamp_gt_timestamptz	infinity	0000000000
+gin	1	uuid	uuid	uuid_lt	00000000-0000-0000-0000-000000000000	0000
+gin	1	uuid	uuid	uuid_lt	00000000-0000-0001-0000-000000000000	1000
+gin	1	uuid	uuid	uuid_lt	5b35380a-7143-4912-9b55-f322699c6770	1100
+gin	1	uuid	uuid	uuid_lt	ffffffff-ffff-ffff-ffff-ffffffffffff	1110
+gin	2	uuid	uuid	uuid_le	00000000-0000-0000-0000-000000000000	1000
+gin	2	uuid	uuid	uuid_le	00000000-0000-0001-0000-000000000000	1100
+gin	2	uuid	uuid	uuid_le	5b35380a-7143-4912-9b55-f322699c6770	1110
+gin	2	uuid	uuid	uuid_le	ffffffff-ffff-ffff-ffff-ffffffffffff	1111
+gin	3	uuid	uuid	uuid_eq	00000000-0000-0000-0000-000000000000	1000
+gin	3	uuid	uuid	uuid_eq	00000000-0000-0001-0000-000000000000	0100
+gin	3	uuid	uuid	uuid_eq	5b35380a-7143-4912-9b55-f322699c6770	0010
+gin	3	uuid	uuid	uuid_eq	ffffffff-ffff-ffff-ffff-ffffffffffff	0001
+gin	4	uuid	uuid	uuid_ge	00000000-0000-0000-0000-000000000000	1111
+gin	4	uuid	uuid	uuid_ge	00000000-0000-0001-0000-000000000000	0111
+gin	4	uuid	uuid	uuid_ge	5b35380a-7143-4912-9b55-f322699c6770	0011
+gin	4	uuid	uuid	uuid_ge	ffffffff-ffff-ffff-ffff-ffffffffffff	0001
+gin	5	uuid	uuid	uuid_gt	00000000-0000-0000-0000-000000000000	0111
+gin	5	uuid	uuid	uuid_gt	00000000-0000-0001-0000-000000000000	0011
+gin	5	uuid	uuid	uuid_gt	5b35380a-7143-4912-9b55-f322699c6770	0001
+gin	5	uuid	uuid	uuid_gt	ffffffff-ffff-ffff-ffff-ffffffffffff	0000
+gist	1	bigint	bigint	int8lt	-9223372036854775808	000000000
+gist	1	bigint	bigint	int8lt	-3000000000	100000000
+gist	1	bigint	bigint	int8lt	-2147483648	110000000
+gist	1	bigint	bigint	int8lt	-1	111000000
+gist	1	bigint	bigint	int8lt	0	111100000
+gist	1	bigint	bigint	int8lt	7	111110000
+gist	1	bigint	bigint	int8lt	32767	111111000
+gist	1	bigint	bigint	int8lt	3000000000	111111100
+gist	1	bigint	bigint	int8lt	9223372036854775807	111111110
+gist	2	bigint	bigint	int8le	-9223372036854775808	100000000
+gist	2	bigint	bigint	int8le	-3000000000	110000000
+gist	2	bigint	bigint	int8le	-2147483648	111000000
+gist	2	bigint	bigint	int8le	-1	111100000
+gist	2	bigint	bigint	int8le	0	111110000
+gist	2	bigint	bigint	int8le	7	111111000
+gist	2	bigint	bigint	int8le	32767	111111100
+gist	2	bigint	bigint	int8le	3000000000	111111110
+gist	2	bigint	bigint	int8le	9223372036854775807	111111111
+gist	3	bigint	bigint	int8eq	-9223372036854775808	100000000
+gist	3	bigint	bigint	int8eq	-3000000000	010000000
+gist	3	bigint	bigint	int8eq	-2147483648	001000000
+gist	3	bigint	bigint	int8eq	-1	000100000
+gist	3	bigint	bigint	int8eq	0	000010000
+gist	3	bigint	bigint	int8eq	7	000001000
+gist	3	bigint	bigint	int8eq	32767	000000100
+gist	3	bigint	bigint	int8eq	3000000000	000000010
+gist	3	bigint	bigint	int8eq	9223372036854775807	000000001
+gist	4	bigint	bigint	int8ge	-9223372036854775808	111111111
+gist	4	bigint	bigint	int8ge	-3000000000	011111111
+gist	4	bigint	bigint	int8ge	-2147483648	001111111
+gist	4	bigint	bigint	int8ge	-1	000111111
+gist	4	bigint	bigint	int8ge	0	000011111
+gist	4	bigint	bigint	int8ge	7	000001111
+gist	4	bigint	bigint	int8ge	32767	000000111
+gist	4	bigint	bigint	int8ge	3000000000	000000011
+gist	4	bigint	bigint	int8ge	9223372036854775807	000000001
+gist	5	bigint	bigint	int8gt	-9223372036854775808	011111111
+gist	5	bigint	bigint	int8gt	-3000000000	001111111
+gist	5	bigint	bigint	int8gt	-2147483648	000111111
+gist	5	bigint	bigint	int8gt	-1	000011111
+gist	5	bigint	bigint	int8gt	0	000001111
+gist	5	bigint	bigint	int8gt	7	000000111
+gist	5	bigint	bigint	int8gt	32767	000000011
+gist	5	bigint	bigint	int8gt	3000000000	000000001
+gist	5	bigint	bigint	int8gt	9223372036854775807	000000000
+gist	6	bigint	bigint	int8ne	-9223372036854775808	011111111
+gist	6	bigint	bigint	int8ne	-3000000000	101111111
+gist	6	bigint	bigint	int8ne	-2147483648	110111111
+gist	6	bigint	bigint	int8ne	-1	111011111
+gist	6	bigint	bigint	int8ne	0	111101111
+gist	6	bigint	bigint	int8ne	7	111110111
+gist	6	bigint	bigint	int8ne	32767	111111011
+gist	6	bigint	bigint	int8ne	3000000000	111111101
+gist	6	bigint	bigint	int8ne	9223372036854775807	111111110
+gist	15	bigint	bigint	int8_dist	-9223372036854775808	0|9223372033854775808|9223372034707292160|9223372036854775807|!bigint out of range|!bigint out of range|!bigint out of range|!bigint out of range|!bigint out of range
+gist	15	bigint	bigint	int8_dist	-3000000000	9223372033854775808|0|852516352|2999999999|3000000000|3000000007|3000032767|6000000000|!bigint out of range
+gist	15	bigint	bigint	int8_dist	-2147483648	9223372034707292160|852516352|0|2147483647|2147483648|2147483655|2147516415|5147483648|!bigint out of range
+gist	15	bigint	bigint	int8_dist	-1	9223372036854775807|2999999999|2147483647|0|1|8|32768|3000000001|!bigint out of range
+gist	15	bigint	bigint	int8_dist	0	!bigint out of range|3000000000|2147483648|1|0|7|32767|3000000000|9223372036854775807
+gist	15	bigint	bigint	int8_dist	7	!bigint out of range|3000000007|2147483655|8|7|0|32760|2999999993|9223372036854775800
+gist	15	bigint	bigint	int8_dist	32767	!bigint out of range|3000032767|2147516415|32768|32767|32760|0|2999967233|9223372036854743040
+gist	15	bigint	bigint	int8_dist	3000000000	!bigint out of range|6000000000|5147483648|3000000001|3000000000|2999999993|2999967233|0|9223372033854775807
+gist	15	bigint	bigint	int8_dist	9223372036854775807	!bigint out of range|!bigint out of range|!bigint out of range|!bigint out of range|9223372036854775807|9223372036854775800|9223372036854743040|9223372033854775807|0
+gist	1	bit	bit	bitlt	0	00
+gist	1	bit	bit	bitlt	1	10
+gist	2	bit	bit	bitle	0	10
+gist	2	bit	bit	bitle	1	11
+gist	3	bit	bit	biteq	0	10
+gist	3	bit	bit	biteq	1	01
+gist	4	bit	bit	bitge	0	11
+gist	4	bit	bit	bitge	1	01
+gist	5	bit	bit	bitgt	0	01
+gist	5	bit	bit	bitgt	1	00
+gist	6	bit	bit	bitne	0	01
+gist	6	bit	bit	bitne	1	10
+gist	1	bit varying	bit varying	varbitlt		00000000
+gist	1	bit varying	bit varying	varbitlt	0	10000000
+gist	1	bit varying	bit varying	varbitlt	1	11011110
+gist	1	bit varying	bit varying	varbitlt	00	11000000
+gist	1	bit varying	bit varying	varbitlt	0101	11010000
+gist	1	bit varying	bit varying	varbitlt	01010101	11011000
+gist	1	bit varying	bit varying	varbitlt	010101011	11011100
+gist	1	bit varying	bit varying	varbitlt	111111111111	11111110
+gist	2	bit varying	bit varying	varbitle		10000000
+gist	2	bit varying	bit varying	varbitle	0	11000000
+gist	2	bit varying	bit varying	varbitle	1	11111110
+gist	2	bit varying	bit varying	varbitle	00	11010000
+gist	2	bit varying	bit varying	varbitle	0101	11011000
+gist	2	bit varying	bit varying	varbitle	01010101	11011100
+gist	2	bit varying	bit varying	varbitle	010101011	11011110
+gist	2	bit varying	bit varying	varbitle	111111111111	11111111
+gist	3	bit varying	bit varying	varbiteq		10000000
+gist	3	bit varying	bit varying	varbiteq	0	01000000
+gist	3	bit varying	bit varying	varbiteq	1	00100000
+gist	3	bit varying	bit varying	varbiteq	00	00010000
+gist	3	bit varying	bit varying	varbiteq	0101	00001000
+gist	3	bit varying	bit varying	varbiteq	01010101	00000100
+gist	3	bit varying	bit varying	varbiteq	010101011	00000010
+gist	3	bit varying	bit varying	varbiteq	111111111111	00000001
+gist	4	bit varying	bit varying	varbitge		11111111
+gist	4	bit varying	bit varying	varbitge	0	01111111
+gist	4	bit varying	bit varying	varbitge	1	00100001
+gist	4	bit varying	bit varying	varbitge	00	00111111
+gist	4	bit varying	bit varying	varbitge	0101	00101111
+gist	4	bit varying	bit varying	varbitge	01010101	00100111
+gist	4	bit varying	bit varying	varbitge	010101011	00100011
+gist	4	bit varying	bit varying	varbitge	111111111111	00000001
+gist	5	bit varying	bit varying	varbitgt		01111111
+gist	5	bit varying	bit varying	varbitgt	0	00111111
+gist	5	bit varying	bit varying	varbitgt	1	00000001
+gist	5	bit varying	bit varying	varbitgt	00	00101111
+gist	5	bit varying	bit varying	varbitgt	0101	00100111
+gist	5	bit varying	bit varying	varbitgt	01010101	00100011
+gist	5	bit varying	bit varying	varbitgt	010101011	00100001
+gist	5	bit varying	bit varying	varbitgt	111111111111	00000000
+gist	6	bit varying	bit varying	varbitne		01111111
+gist	6	bit varying	bit varying	varbitne	0	10111111
+gist	6	bit varying	bit varying	varbitne	1	11011111
+gist	6	bit varying	bit varying	varbitne	00	11101111
+gist	6	bit varying	bit varying	varbitne	0101	11110111
+gist	6	bit varying	bit varying	varbitne	01010101	11111011
+gist	6	bit varying	bit varying	varbitne	010101011	11111101
+gist	6	bit varying	bit varying	varbitne	111111111111	11111110
+gist	1	boolean	boolean	boollt	f	00
+gist	1	boolean	boolean	boollt	t	10
+gist	2	boolean	boolean	boolle	f	10
+gist	2	boolean	boolean	boolle	t	11
+gist	3	boolean	boolean	booleq	f	10
+gist	3	boolean	boolean	booleq	t	01
+gist	4	boolean	boolean	boolge	f	11
+gist	4	boolean	boolean	boolge	t	01
+gist	5	boolean	boolean	boolgt	f	01
+gist	5	boolean	boolean	boolgt	t	00
+gist	6	boolean	boolean	boolne	f	01
+gist	6	boolean	boolean	boolne	t	10
+gist	1	anyenum	anyenum	enum_lt	lowest	0000
+gist	1	anyenum	anyenum	enum_lt	low	1000
+gist	1	anyenum	anyenum	enum_lt	middle	1100
+gist	1	anyenum	anyenum	enum_lt	high	1110
+gist	2	anyenum	anyenum	enum_le	lowest	1000
+gist	2	anyenum	anyenum	enum_le	low	1100
+gist	2	anyenum	anyenum	enum_le	middle	1110
+gist	2	anyenum	anyenum	enum_le	high	1111
+gist	3	anyenum	anyenum	enum_eq	lowest	1000
+gist	3	anyenum	anyenum	enum_eq	low	0100
+gist	3	anyenum	anyenum	enum_eq	middle	0010
+gist	3	anyenum	anyenum	enum_eq	high	0001
+gist	4	anyenum	anyenum	enum_ge	lowest	1111
+gist	4	anyenum	anyenum	enum_ge	low	0111
+gist	4	anyenum	anyenum	enum_ge	middle	0011
+gist	4	anyenum	anyenum	enum_ge	high	0001
+gist	5	anyenum	anyenum	enum_gt	lowest	0111
+gist	5	anyenum	anyenum	enum_gt	low	0011
+gist	5	anyenum	anyenum	enum_gt	middle	0001
+gist	5	anyenum	anyenum	enum_gt	high	0000
+gist	6	anyenum	anyenum	enum_ne	lowest	0111
+gist	6	anyenum	anyenum	enum_ne	low	1011
+gist	6	anyenum	anyenum	enum_ne	middle	1101
+gist	6	anyenum	anyenum	enum_ne	high	1110
+gist	1	bytea	bytea	bytealt	\x	00000000
+gist	1	bytea	bytea	bytealt	\x00	10000000
+gist	1	bytea	bytea	bytealt	\x0001	11000000
+gist	1	bytea	bytea	bytealt	\x6162	11100000
+gist	1	bytea	bytea	bytealt	\x616263	11110000
+gist	1	bytea	bytea	bytealt	\x6163	11111000
+gist	1	bytea	bytea	bytealt	\xff	11111100
+gist	1	bytea	bytea	bytealt	\xffff	11111110
+gist	2	bytea	bytea	byteale	\x	10000000
+gist	2	bytea	bytea	byteale	\x00	11000000
+gist	2	bytea	bytea	byteale	\x0001	11100000
+gist	2	bytea	bytea	byteale	\x6162	11110000
+gist	2	bytea	bytea	byteale	\x616263	11111000
+gist	2	bytea	bytea	byteale	\x6163	11111100
+gist	2	bytea	bytea	byteale	\xff	11111110
+gist	2	bytea	bytea	byteale	\xffff	11111111
+gist	3	bytea	bytea	byteaeq	\x	10000000
+gist	3	bytea	bytea	byteaeq	\x00	01000000
+gist	3	bytea	bytea	byteaeq	\x0001	00100000
+gist	3	bytea	bytea	byteaeq	\x6162	00010000
+gist	3	bytea	bytea	byteaeq	\x616263	00001000
+gist	3	bytea	bytea	byteaeq	\x6163	00000100
+gist	3	bytea	bytea	byteaeq	\xff	00000010
+gist	3	bytea	bytea	byteaeq	\xffff	00000001
+gist	4	bytea	bytea	byteage	\x	11111111
+gist	4	bytea	bytea	byteage	\x00	01111111
+gist	4	bytea	bytea	byteage	\x0001	00111111
+gist	4	bytea	bytea	byteage	\x6162	00011111
+gist	4	bytea	bytea	byteage	\x616263	00001111
+gist	4	bytea	bytea	byteage	\x6163	00000111
+gist	4	bytea	bytea	byteage	\xff	00000011
+gist	4	bytea	bytea	byteage	\xffff	00000001
+gist	5	bytea	bytea	byteagt	\x	01111111
+gist	5	bytea	bytea	byteagt	\x00	00111111
+gist	5	bytea	bytea	byteagt	\x0001	00011111
+gist	5	bytea	bytea	byteagt	\x6162	00001111
+gist	5	bytea	bytea	byteagt	\x616263	00000111
+gist	5	bytea	bytea	byteagt	\x6163	00000011
+gist	5	bytea	bytea	byteagt	\xff	00000001
+gist	5	bytea	bytea	byteagt	\xffff	00000000
+gist	6	bytea	bytea	byteane	\x	01111111
+gist	6	bytea	bytea	byteane	\x00	10111111
+gist	6	bytea	bytea	byteane	\x0001	11011111
+gist	6	bytea	bytea	byteane	\x6162	11101111
+gist	6	bytea	bytea	byteane	\x616263	11110111
+gist	6	bytea	bytea	byteane	\x6163	11111011
+gist	6	bytea	bytea	byteane	\xff	11111101
+gist	6	bytea	bytea	byteane	\xffff	11111110
+gist	1	character	character	bpcharlt		000000000
+gist	1	character	character	bpcharlt	a	100000000
+gist	1	character	character	bpcharlt	aa	110000000
+gist	1	character	character	bpcharlt	aab	111000000
+gist	1	character	character	bpcharlt	ab  	111100000
+gist	1	character	character	bpcharlt	ab	111100000
+gist	1	character	character	bpcharlt	b	111111000
+gist	1	character	character	bpcharlt	ñandú	111111101
+gist	1	character	character	bpcharlt	zz	111111100
+gist	2	character	character	bpcharle		100000000
+gist	2	character	character	bpcharle	a	110000000
+gist	2	character	character	bpcharle	aa	111000000
+gist	2	character	character	bpcharle	aab	111100000
+gist	2	character	character	bpcharle	ab  	111111000
+gist	2	character	character	bpcharle	ab	111111000
+gist	2	character	character	bpcharle	b	111111100
+gist	2	character	character	bpcharle	ñandú	111111111
+gist	2	character	character	bpcharle	zz	111111101
+gist	3	character	character	bpchareq		100000000
+gist	3	character	character	bpchareq	a	010000000
+gist	3	character	character	bpchareq	aa	001000000
+gist	3	character	character	bpchareq	aab	000100000
+gist	3	character	character	bpchareq	ab  	000011000
+gist	3	character	character	bpchareq	ab	000011000
+gist	3	character	character	bpchareq	b	000000100
+gist	3	character	character	bpchareq	ñandú	000000010
+gist	3	character	character	bpchareq	zz	000000001
+gist	4	character	character	bpcharge		111111111
+gist	4	character	character	bpcharge	a	011111111
+gist	4	character	character	bpcharge	aa	001111111
+gist	4	character	character	bpcharge	aab	000111111
+gist	4	character	character	bpcharge	ab  	000011111
+gist	4	character	character	bpcharge	ab	000011111
+gist	4	character	character	bpcharge	b	000000111
+gist	4	character	character	bpcharge	ñandú	000000010
+gist	4	character	character	bpcharge	zz	000000011
+gist	5	character	character	bpchargt		011111111
+gist	5	character	character	bpchargt	a	001111111
+gist	5	character	character	bpchargt	aa	000111111
+gist	5	character	character	bpchargt	aab	000011111
+gist	5	character	character	bpchargt	ab  	000000111
+gist	5	character	character	bpchargt	ab	000000111
+gist	5	character	character	bpchargt	b	000000011
+gist	5	character	character	bpchargt	ñandú	000000000
+gist	5	character	character	bpchargt	zz	000000010
+gist	6	character	character	bpcharne		011111111
+gist	6	character	character	bpcharne	a	101111111
+gist	6	character	character	bpcharne	aa	110111111
+gist	6	character	character	bpcharne	aab	111011111
+gist	6	character	character	bpcharne	ab  	111100111
+gist	6	character	character	bpcharne	ab	111100111
+gist	6	character	character	bpcharne	b	111111011
+gist	6	character	character	bpcharne	ñandú	111111101
+gist	6	character	character	bpcharne	zz	111111110
+gist	1	cidr	cidr	network_lt	0.0.0.0/0	000000
+gist	1	cidr	cidr	network_lt	10.0.0.0/8	100000
+gist	1	cidr	cidr	network_lt	10.0.0.0/16	110000
+gist	1	cidr	cidr	network_lt	192.168.1.0/24	111000
+gist	1	cidr	cidr	network_lt	2001:db8::/32	111100
+gist	1	cidr	cidr	network_lt	2001:db8::1/128	111110
+gist	2	cidr	cidr	network_le	0.0.0.0/0	100000
+gist	2	cidr	cidr	network_le	10.0.0.0/8	110000
+gist	2	cidr	cidr	network_le	10.0.0.0/16	111000
+gist	2	cidr	cidr	network_le	192.168.1.0/24	111100
+gist	2	cidr	cidr	network_le	2001:db8::/32	111110
+gist	2	cidr	cidr	network_le	2001:db8::1/128	111111
+gist	3	cidr	cidr	network_eq	0.0.0.0/0	100000
+gist	3	cidr	cidr	network_eq	10.0.0.0/8	010000
+gist	3	cidr	cidr	network_eq	10.0.0.0/16	001000
+gist	3	cidr	cidr	network_eq	192.168.1.0/24	000100
+gist	3	cidr	cidr	network_eq	2001:db8::/32	000010
+gist	3	cidr	cidr	network_eq	2001:db8::1/128	000001
+gist	4	cidr	cidr	network_ge	0.0.0.0/0	111111
+gist	4	cidr	cidr	network_ge	10.0.0.0/8	011111
+gist	4	cidr	cidr	network_ge	10.0.0.0/16	001111
+gist	4	cidr	cidr	network_ge	192.168.1.0/24	000111
+gist	4	cidr	cidr	network_ge	2001:db8::/32	000011
+gist	4	cidr	cidr	network_ge	2001:db8::1/128	000001
+gist	5	cidr	cidr	network_gt	0.0.0.0/0	011111
+gist	5	cidr	cidr	network_gt	10.0.0.0/8	001111
+gist	5	cidr	cidr	network_gt	10.0.0.0/16	000111
+gist	5	cidr	cidr	network_gt	192.168.1.0/24	000011
+gist	5	cidr	cidr	network_gt	2001:db8::/32	000001
+gist	5	cidr	cidr	network_gt	2001:db8::1/128	000000
+gist	6	cidr	cidr	network_ne	0.0.0.0/0	011111
+gist	6	cidr	cidr	network_ne	10.0.0.0/8	101111
+gist	6	cidr	cidr	network_ne	10.0.0.0/16	110111
+gist	6	cidr	cidr	network_ne	192.168.1.0/24	111011
+gist	6	cidr	cidr	network_ne	2001:db8::/32	111101
+gist	6	cidr	cidr	network_ne	2001:db8::1/128	111110
+gist	1	date	date	date_lt	-infinity	00000000
+gist	1	date	date	date_lt	4714-11-24 BC	10000000
+gist	1	date	date	date_lt	1999-12-31	11000000
+gist	1	date	date	date_lt	2000-01-01	11100000
+gist	1	date	date	date_lt	2024-10-27	11110000
+gist	1	date	date	date_lt	2024-10-28	11111000
+gist	1	date	date	date_lt	5874897-12-31	11111100
+gist	1	date	date	date_lt	infinity	11111110
+gist	2	date	date	date_le	-infinity	10000000
+gist	2	date	date	date_le	4714-11-24 BC	11000000
+gist	2	date	date	date_le	1999-12-31	11100000
+gist	2	date	date	date_le	2000-01-01	11110000
+gist	2	date	date	date_le	2024-10-27	11111000
+gist	2	date	date	date_le	2024-10-28	11111100
+gist	2	date	date	date_le	5874897-12-31	11111110
+gist	2	date	date	date_le	infinity	11111111
+gist	3	date	date	date_eq	-infinity	10000000
+gist	3	date	date	date_eq	4714-11-24 BC	01000000
+gist	3	date	date	date_eq	1999-12-31	00100000
+gist	3	date	date	date_eq	2000-01-01	00010000
+gist	3	date	date	date_eq	2024-10-27	00001000
+gist	3	date	date	date_eq	2024-10-28	00000100
+gist	3	date	date	date_eq	5874897-12-31	00000010
+gist	3	date	date	date_eq	infinity	00000001
+gist	4	date	date	date_ge	-infinity	11111111
+gist	4	date	date	date_ge	4714-11-24 BC	01111111
+gist	4	date	date	date_ge	1999-12-31	00111111
+gist	4	date	date	date_ge	2000-01-01	00011111
+gist	4	date	date	date_ge	2024-10-27	00001111
+gist	4	date	date	date_ge	2024-10-28	00000111
+gist	4	date	date	date_ge	5874897-12-31	00000011
+gist	4	date	date	date_ge	infinity	00000001
+gist	5	date	date	date_gt	-infinity	01111111
+gist	5	date	date	date_gt	4714-11-24 BC	00111111
+gist	5	date	date	date_gt	1999-12-31	00011111
+gist	5	date	date	date_gt	2000-01-01	00001111
+gist	5	date	date	date_gt	2024-10-27	00000111
+gist	5	date	date	date_gt	2024-10-28	00000011
+gist	5	date	date	date_gt	5874897-12-31	00000001
+gist	5	date	date	date_gt	infinity	00000000
+gist	6	date	date	date_ne	-infinity	01111111
+gist	6	date	date	date_ne	4714-11-24 BC	10111111
+gist	6	date	date	date_ne	1999-12-31	11011111
+gist	6	date	date	date_ne	2000-01-01	11101111
+gist	6	date	date	date_ne	2024-10-27	11110111
+gist	6	date	date	date_ne	2024-10-28	11111011
+gist	6	date	date	date_ne	5874897-12-31	11111101
+gist	6	date	date	date_ne	infinity	11111110
+gist	15	date	date	date_dist	-infinity	!cannot subtract infinite dates|!cannot subtract infinite dates|!cannot subtract infinite dates|!cannot subtract infinite dates|!cannot subtract infinite dates|!cannot subtract infinite dates|!cannot subtract infinite dates|!cannot subtract infinite dates
+gist	15	date	date	date_dist	4714-11-24 BC	!cannot subtract infinite dates|0|2451544|2451545|2460611|2460612|2147483493|!cannot subtract infinite dates
+gist	15	date	date	date_dist	1999-12-31	!cannot subtract infinite dates|2451544|0|1|9067|9068|2145031949|!cannot subtract infinite dates
+gist	15	date	date	date_dist	2000-01-01	!cannot subtract infinite dates|2451545|1|0|9066|9067|2145031948|!cannot subtract infinite dates
+gist	15	date	date	date_dist	2024-10-27	!cannot subtract infinite dates|2460611|9067|9066|0|1|2145022882|!cannot subtract infinite dates
+gist	15	date	date	date_dist	2024-10-28	!cannot subtract infinite dates|2460612|9068|9067|1|0|2145022881|!cannot subtract infinite dates
+gist	15	date	date	date_dist	5874897-12-31	!cannot subtract infinite dates|2147483493|2145031949|2145031948|2145022882|2145022881|0|!cannot subtract infinite dates
+gist	15	date	date	date_dist	infinity	!cannot subtract infinite dates|!cannot subtract infinite dates|!cannot subtract infinite dates|!cannot subtract infinite dates|!cannot subtract infinite dates|!cannot subtract infinite dates|!cannot subtract infinite dates|!cannot subtract infinite dates
+gist	1	double precision	double precision	float8lt	-Infinity	0000000000
+gist	1	double precision	double precision	float8lt	-1e300	1000000000
+gist	1	double precision	double precision	float8lt	-1.5	1100000000
+gist	1	double precision	double precision	float8lt	0	1110000000
+gist	1	double precision	double precision	float8lt	0.1	1111000000
+gist	1	double precision	double precision	float8lt	0.10000000149011612	1111100000
+gist	1	double precision	double precision	float8lt	1	1111110000
+gist	1	double precision	double precision	float8lt	1e300	1111111000
+gist	1	double precision	double precision	float8lt	Infinity	1111111100
+gist	1	double precision	double precision	float8lt	NaN	1111111110
+gist	2	double precision	double precision	float8le	-Infinity	1000000000
+gist	2	double precision	double precision	float8le	-1e300	1100000000
+gist	2	double precision	double precision	float8le	-1.5	1110000000
+gist	2	double precision	double precision	float8le	0	1111000000
+gist	2	double precision	double precision	float8le	0.1	1111100000
+gist	2	double precision	double precision	float8le	0.10000000149011612	1111110000
+gist	2	double precision	double precision	float8le	1	1111111000
+gist	2	double precision	double precision	float8le	1e300	1111111100
+gist	2	double precision	double precision	float8le	Infinity	1111111110
+gist	2	double precision	double precision	float8le	NaN	1111111111
+gist	3	double precision	double precision	float8eq	-Infinity	1000000000
+gist	3	double precision	double precision	float8eq	-1e300	0100000000
+gist	3	double precision	double precision	float8eq	-1.5	0010000000
+gist	3	double precision	double precision	float8eq	0	0001000000
+gist	3	double precision	double precision	float8eq	0.1	0000100000
+gist	3	double precision	double precision	float8eq	0.10000000149011612	0000010000
+gist	3	double precision	double precision	float8eq	1	0000001000
+gist	3	double precision	double precision	float8eq	1e300	0000000100
+gist	3	double precision	double precision	float8eq	Infinity	0000000010
+gist	3	double precision	double precision	float8eq	NaN	0000000001
+gist	4	double precision	double precision	float8ge	-Infinity	1111111111
+gist	4	double precision	double precision	float8ge	-1e300	0111111111
+gist	4	double precision	double precision	float8ge	-1.5	0011111111
+gist	4	double precision	double precision	float8ge	0	0001111111
+gist	4	double precision	double precision	float8ge	0.1	0000111111
+gist	4	double precision	double precision	float8ge	0.10000000149011612	0000011111
+gist	4	double precision	double precision	float8ge	1	0000001111
+gist	4	double precision	double precision	float8ge	1e300	0000000111
+gist	4	double precision	double precision	float8ge	Infinity	0000000011
+gist	4	double precision	double precision	float8ge	NaN	0000000001
+gist	5	double precision	double precision	float8gt	-Infinity	0111111111
+gist	5	double precision	double precision	float8gt	-1e300	0011111111
+gist	5	double precision	double precision	float8gt	-1.5	0001111111
+gist	5	double precision	double precision	float8gt	0	0000111111
+gist	5	double precision	double precision	float8gt	0.1	0000011111
+gist	5	double precision	double precision	float8gt	0.10000000149011612	0000001111
+gist	5	double precision	double precision	float8gt	1	0000000111
+gist	5	double precision	double precision	float8gt	1e300	0000000011
+gist	5	double precision	double precision	float8gt	Infinity	0000000001
+gist	5	double precision	double precision	float8gt	NaN	0000000000
+gist	6	double precision	double precision	float8ne	-Infinity	0111111111
+gist	6	double precision	double precision	float8ne	-1e300	1011111111
+gist	6	double precision	double precision	float8ne	-1.5	1101111111
+gist	6	double precision	double precision	float8ne	0	1110111111
+gist	6	double precision	double precision	float8ne	0.1	1111011111
+gist	6	double precision	double precision	float8ne	0.10000000149011612	1111101111
+gist	6	double precision	double precision	float8ne	1	1111110111
+gist	6	double precision	double precision	float8ne	1e300	1111111011
+gist	6	double precision	double precision	float8ne	Infinity	1111111101
+gist	6	double precision	double precision	float8ne	NaN	1111111110
+gist	15	double precision	double precision	float8_dist	-Infinity	0|Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|Infinity
+gist	15	double precision	double precision	float8_dist	-1e300	Infinity|0|1e+300|1e+300|1e+300|1e+300|1e+300|2e+300|Infinity|Infinity
+gist	15	double precision	double precision	float8_dist	-1.5	Infinity|1e+300|0|1.5|1.6|1.6000000014901161|2.5|1e+300|Infinity|Infinity
+gist	15	double precision	double precision	float8_dist	0	Infinity|1e+300|1.5|0|0.1|0.10000000149011612|1|1e+300|Infinity|Infinity
+gist	15	double precision	double precision	float8_dist	0.1	Infinity|1e+300|1.6|0.1|0|1.4901161138336505e-09|0.9|1e+300|Infinity|Infinity
+gist	15	double precision	double precision	float8_dist	0.10000000149011612	Infinity|1e+300|1.6000000014901161|0.10000000149011612|1.4901161138336505e-09|0|0.8999999985098839|1e+300|Infinity|Infinity
+gist	15	double precision	double precision	float8_dist	1	Infinity|1e+300|2.5|1|0.9|0.8999999985098839|0|1e+300|Infinity|Infinity
+gist	15	double precision	double precision	float8_dist	1e300	Infinity|2e+300|1e+300|1e+300|1e+300|1e+300|1e+300|0|Infinity|Infinity
+gist	15	double precision	double precision	float8_dist	Infinity	Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|0|Infinity
+gist	15	double precision	double precision	float8_dist	NaN	Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|0
+gist	1	inet	inet	network_lt	0.0.0.0/0	0000000000
+gist	1	inet	inet	network_lt	10.0.0.1/8	1000000000
+gist	1	inet	inet	network_lt	10.0.0.1	1100000000
+gist	1	inet	inet	network_lt	10.0.0.2	1110000000
+gist	1	inet	inet	network_lt	192.168.1.0/24	1111000000
+gist	1	inet	inet	network_lt	255.255.255.255	1111100000
+gist	1	inet	inet	network_lt	::	1111110100
+gist	1	inet	inet	network_lt	::1/64	1111110000
+gist	1	inet	inet	network_lt	2001:db8::1	1111111100
+gist	1	inet	inet	network_lt	2001:db8::1:1	1111111110
+gist	2	inet	inet	network_le	0.0.0.0/0	1000000000
+gist	2	inet	inet	network_le	10.0.0.1/8	1100000000
+gist	2	inet	inet	network_le	10.0.0.1	1110000000
+gist	2	inet	inet	network_le	10.0.0.2	1111000000
+gist	2	inet	inet	network_le	192.168.1.0/24	1111100000
+gist	2	inet	inet	network_le	255.255.255.255	1111110000
+gist	2	inet	inet	network_le	::	1111111100
+gist	2	inet	inet	network_le	::1/64	1111110100
+gist	2	inet	inet	network_le	2001:db8::1	1111111110
+gist	2	inet	inet	network_le	2001:db8::1:1	1111111111
+gist	3	inet	inet	network_eq	0.0.0.0/0	1000000000
+gist	3	inet	inet	network_eq	10.0.0.1/8	0100000000
+gist	3	inet	inet	network_eq	10.0.0.1	0010000000
+gist	3	inet	inet	network_eq	10.0.0.2	0001000000
+gist	3	inet	inet	network_eq	192.168.1.0/24	0000100000
+gist	3	inet	inet	network_eq	255.255.255.255	0000010000
+gist	3	inet	inet	network_eq	::	0000001000
+gist	3	inet	inet	network_eq	::1/64	0000000100
+gist	3	inet	inet	network_eq	2001:db8::1	0000000010
+gist	3	inet	inet	network_eq	2001:db8::1:1	0000000001
+gist	4	inet	inet	network_ge	0.0.0.0/0	1111111111
+gist	4	inet	inet	network_ge	10.0.0.1/8	0111111111
+gist	4	inet	inet	network_ge	10.0.0.1	0011111111
+gist	4	inet	inet	network_ge	10.0.0.2	0001111111
+gist	4	inet	inet	network_ge	192.168.1.0/24	0000111111
+gist	4	inet	inet	network_ge	255.255.255.255	0000011111
+gist	4	inet	inet	network_ge	::	0000001011
+gist	4	inet	inet	network_ge	::1/64	0000001111
+gist	4	inet	inet	network_ge	2001:db8::1	0000000011
+gist	4	inet	inet	network_ge	2001:db8::1:1	0000000001
+gist	5	inet	inet	network_gt	0.0.0.0/0	0111111111
+gist	5	inet	inet	network_gt	10.0.0.1/8	0011111111
+gist	5	inet	inet	network_gt	10.0.0.1	0001111111
+gist	5	inet	inet	network_gt	10.0.0.2	0000111111
+gist	5	inet	inet	network_gt	192.168.1.0/24	0000011111
+gist	5	inet	inet	network_gt	255.255.255.255	0000001111
+gist	5	inet	inet	network_gt	::	0000000011
+gist	5	inet	inet	network_gt	::1/64	0000001011
+gist	5	inet	inet	network_gt	2001:db8::1	0000000001
+gist	5	inet	inet	network_gt	2001:db8::1:1	0000000000
+gist	6	inet	inet	network_ne	0.0.0.0/0	0111111111
+gist	6	inet	inet	network_ne	10.0.0.1/8	1011111111
+gist	6	inet	inet	network_ne	10.0.0.1	1101111111
+gist	6	inet	inet	network_ne	10.0.0.2	1110111111
+gist	6	inet	inet	network_ne	192.168.1.0/24	1111011111
+gist	6	inet	inet	network_ne	255.255.255.255	1111101111
+gist	6	inet	inet	network_ne	::	1111110111
+gist	6	inet	inet	network_ne	::1/64	1111111011
+gist	6	inet	inet	network_ne	2001:db8::1	1111111101
+gist	6	inet	inet	network_ne	2001:db8::1:1	1111111110
+gist	1	integer	integer	int4lt	-2147483648	000000000
+gist	1	integer	integer	int4lt	-40000	100000000
+gist	1	integer	integer	int4lt	-32768	110000000
+gist	1	integer	integer	int4lt	-1	111000000
+gist	1	integer	integer	int4lt	0	111100000
+gist	1	integer	integer	int4lt	7	111110000
+gist	1	integer	integer	int4lt	32767	111111000
+gist	1	integer	integer	int4lt	40000	111111100
+gist	1	integer	integer	int4lt	2147483647	111111110
+gist	2	integer	integer	int4le	-2147483648	100000000
+gist	2	integer	integer	int4le	-40000	110000000
+gist	2	integer	integer	int4le	-32768	111000000
+gist	2	integer	integer	int4le	-1	111100000
+gist	2	integer	integer	int4le	0	111110000
+gist	2	integer	integer	int4le	7	111111000
+gist	2	integer	integer	int4le	32767	111111100
+gist	2	integer	integer	int4le	40000	111111110
+gist	2	integer	integer	int4le	2147483647	111111111
+gist	3	integer	integer	int4eq	-2147483648	100000000
+gist	3	integer	integer	int4eq	-40000	010000000
+gist	3	integer	integer	int4eq	-32768	001000000
+gist	3	integer	integer	int4eq	-1	000100000
+gist	3	integer	integer	int4eq	0	000010000
+gist	3	integer	integer	int4eq	7	000001000
+gist	3	integer	integer	int4eq	32767	000000100
+gist	3	integer	integer	int4eq	40000	000000010
+gist	3	integer	integer	int4eq	2147483647	000000001
+gist	4	integer	integer	int4ge	-2147483648	111111111
+gist	4	integer	integer	int4ge	-40000	011111111
+gist	4	integer	integer	int4ge	-32768	001111111
+gist	4	integer	integer	int4ge	-1	000111111
+gist	4	integer	integer	int4ge	0	000011111
+gist	4	integer	integer	int4ge	7	000001111
+gist	4	integer	integer	int4ge	32767	000000111
+gist	4	integer	integer	int4ge	40000	000000011
+gist	4	integer	integer	int4ge	2147483647	000000001
+gist	5	integer	integer	int4gt	-2147483648	011111111
+gist	5	integer	integer	int4gt	-40000	001111111
+gist	5	integer	integer	int4gt	-32768	000111111
+gist	5	integer	integer	int4gt	-1	000011111
+gist	5	integer	integer	int4gt	0	000001111
+gist	5	integer	integer	int4gt	7	000000111
+gist	5	integer	integer	int4gt	32767	000000011
+gist	5	integer	integer	int4gt	40000	000000001
+gist	5	integer	integer	int4gt	2147483647	000000000
+gist	6	integer	integer	int4ne	-2147483648	011111111
+gist	6	integer	integer	int4ne	-40000	101111111
+gist	6	integer	integer	int4ne	-32768	110111111
+gist	6	integer	integer	int4ne	-1	111011111
+gist	6	integer	integer	int4ne	0	111101111
+gist	6	integer	integer	int4ne	7	111110111
+gist	6	integer	integer	int4ne	32767	111111011
+gist	6	integer	integer	int4ne	40000	111111101
+gist	6	integer	integer	int4ne	2147483647	111111110
+gist	15	integer	integer	int4_dist	-2147483648	0|2147443648|2147450880|2147483647|!integer out of range|!integer out of range|!integer out of range|!integer out of range|!integer out of range
+gist	15	integer	integer	int4_dist	-40000	2147443648|0|7232|39999|40000|40007|72767|80000|!integer out of range
+gist	15	integer	integer	int4_dist	-32768	2147450880|7232|0|32767|32768|32775|65535|72768|!integer out of range
+gist	15	integer	integer	int4_dist	-1	2147483647|39999|32767|0|1|8|32768|40001|!integer out of range
+gist	15	integer	integer	int4_dist	0	!integer out of range|40000|32768|1|0|7|32767|40000|2147483647
+gist	15	integer	integer	int4_dist	7	!integer out of range|40007|32775|8|7|0|32760|39993|2147483640
+gist	15	integer	integer	int4_dist	32767	!integer out of range|72767|65535|32768|32767|32760|0|7233|2147450880
+gist	15	integer	integer	int4_dist	40000	!integer out of range|80000|72768|40001|40000|39993|7233|0|2147443647
+gist	15	integer	integer	int4_dist	2147483647	!integer out of range|!integer out of range|!integer out of range|!integer out of range|2147483647|2147483640|2147450880|2147443647|0
+gist	1	interval	interval	interval_lt	-infinity	0000000000
+gist	1	interval	interval	interval_lt	-1 mon	1000000000
+gist	1	interval	interval	interval_lt	-1 day	1100000000
+gist	1	interval	interval	interval_lt	00:00:00	1110000000
+gist	1	interval	interval	interval_lt	24:00:00	1111000000
+gist	1	interval	interval	interval_lt	1 day	1111000000
+gist	1	interval	interval	interval_lt	30 days	1111110000
+gist	1	interval	interval	interval_lt	1 mon	1111110000
+gist	1	interval	interval	interval_lt	1 mon 00:00:00.5	1111111100
+gist	1	interval	interval	interval_lt	infinity	1111111110
+gist	2	interval	interval	interval_le	-infinity	1000000000
+gist	2	interval	interval	interval_le	-1 mon	1100000000
+gist	2	interval	interval	interval_le	-1 day	1110000000
+gist	2	interval	interval	interval_le	00:00:00	1111000000
+gist	2	interval	interval	interval_le	24:00:00	1111110000
+gist	2	interval	interval	interval_le	1 day	1111110000
+gist	2	interval	interval	interval_le	30 days	1111111100
+gist	2	interval	interval	interval_le	1 mon	1111111100
+gist	2	interval	interval	interval_le	1 mon 00:00:00.5	1111111110
+gist	2	interval	interval	interval_le	infinity	1111111111
+gist	3	interval	interval	interval_eq	-infinity	1000000000
+gist	3	interval	interval	interval_eq	-1 mon	0100000000
+gist	3	interval	interval	interval_eq	-1 day	0010000000
+gist	3	interval	interval	interval_eq	00:00:00	0001000000
+gist	3	interval	interval	interval_eq	24:00:00	0000110000
+gist	3	interval	interval	interval_eq	1 day	0000110000
+gist	3	interval	interval	interval_eq	30 days	0000001100
+gist	3	interval	interval	interval_eq	1 mon	0000001100
+gist	3	interval	interval	interval_eq	1 mon 00:00:00.5	0000000010
+gist	3	interval	interval	interval_eq	infinity	0000000001
+gist	4	interval	interval	interval_ge	-infinity	1111111111
+gist	4	interval	interval	interval_ge	-1 mon	0111111111
+gist	4	interval	interval	interval_ge	-1 day	0011111111
+gist	4	interval	interval	interval_ge	00:00:00	0001111111
+gist	4	interval	interval	interval_ge	24:00:00	0000111111
+gist	4	interval	interval	interval_ge	1 day	0000111111
+gist	4	interval	interval	interval_ge	30 days	0000001111
+gist	4	interval	interval	interval_ge	1 mon	0000001111
+gist	4	interval	interval	interval_ge	1 mon 00:00:00.5	0000000011
+gist	4	interval	interval	interval_ge	infinity	0000000001
+gist	5	interval	interval	interval_gt	-infinity	0111111111
+gist	5	interval	interval	interval_gt	-1 mon	0011111111
+gist	5	interval	interval	interval_gt	-1 day	0001111111
+gist	5	interval	interval	interval_gt	00:00:00	0000111111
+gist	5	interval	interval	interval_gt	24:00:00	0000001111
+gist	5	interval	interval	interval_gt	1 day	0000001111
+gist	5	interval	interval	interval_gt	30 days	0000000011
+gist	5	interval	interval	interval_gt	1 mon	0000000011
+gist	5	interval	interval	interval_gt	1 mon 00:00:00.5	0000000001
+gist	5	interval	interval	interval_gt	infinity	0000000000
+gist	6	interval	interval	interval_ne	-infinity	0111111111
+gist	6	interval	interval	interval_ne	-1 mon	1011111111
+gist	6	interval	interval	interval_ne	-1 day	1101111111
+gist	6	interval	interval	interval_ne	00:00:00	1110111111
+gist	6	interval	interval	interval_ne	24:00:00	1111001111
+gist	6	interval	interval	interval_ne	1 day	1111001111
+gist	6	interval	interval	interval_ne	30 days	1111110011
+gist	6	interval	interval	interval_ne	1 mon	1111110011
+gist	6	interval	interval	interval_ne	1 mon 00:00:00.5	1111111101
+gist	6	interval	interval	interval_ne	infinity	1111111110
+gist	15	interval	interval	interval_dist	-infinity	!interval out of range|infinity|infinity|infinity|infinity|infinity|infinity|infinity|infinity|infinity
+gist	15	interval	interval	interval_dist	-1 mon	infinity|00:00:00|1 mon -1 days|1 mon|1 mon 24:00:00|1 mon 1 day|1 mon 30 days|2 mons|2 mons 00:00:00.5|infinity
+gist	15	interval	interval	interval_dist	-1 day	infinity|1 mon -1 days|00:00:00|1 day|1 day 24:00:00|2 days|31 days|1 mon 1 day|1 mon 1 day 00:00:00.5|infinity
+gist	15	interval	interval	interval_dist	00:00:00	infinity|1 mon|1 day|00:00:00|24:00:00|1 day|30 days|1 mon|1 mon 00:00:00.5|infinity
+gist	15	interval	interval	interval_dist	24:00:00	infinity|1 mon 24:00:00|1 day 24:00:00|24:00:00|00:00:00|1 day -24:00:00|30 days -24:00:00|1 mon -24:00:00|1 mon -23:59:59.5|infinity
+gist	15	interval	interval	interval_dist	1 day	infinity|1 mon 1 day|2 days|1 day|-1 days +24:00:00|00:00:00|29 days|1 mon -1 days|1 mon -1 days +00:00:00.5|infinity
+gist	15	interval	interval	interval_dist	30 days	infinity|1 mon 30 days|31 days|30 days|30 days -24:00:00|29 days|00:00:00|1 mon -30 days|1 mon -30 days +00:00:00.5|infinity
+gist	15	interval	interval	interval_dist	1 mon	infinity|2 mons|1 mon 1 day|1 mon|1 mon -24:00:00|1 mon -1 days|-1 mons +30 days|00:00:00|00:00:00.5|infinity
+gist	15	interval	interval	interval_dist	1 mon 00:00:00.5	infinity|2 mons 00:00:00.5|1 mon 1 day 00:00:00.5|1 mon 00:00:00.5|1 mon -23:59:59.5|1 mon -1 days +00:00:00.5|1 mon -30 days +00:00:00.5|00:00:00.5|00:00:00|infinity
+gist	15	interval	interval	interval_dist	infinity	infinity|infinity|infinity|infinity|infinity|infinity|infinity|infinity|infinity|!interval out of range
+gist	1	macaddr	macaddr	macaddr_lt	00:00:00:00:00:00	0000
+gist	1	macaddr	macaddr	macaddr_lt	08:00:2b:01:02:03	1000
+gist	1	macaddr	macaddr	macaddr_lt	08:00:2b:01:02:04	1100
+gist	1	macaddr	macaddr	macaddr_lt	ff:ff:ff:ff:ff:ff	1110
+gist	2	macaddr	macaddr	macaddr_le	00:00:00:00:00:00	1000
+gist	2	macaddr	macaddr	macaddr_le	08:00:2b:01:02:03	1100
+gist	2	macaddr	macaddr	macaddr_le	08:00:2b:01:02:04	1110
+gist	2	macaddr	macaddr	macaddr_le	ff:ff:ff:ff:ff:ff	1111
+gist	3	macaddr	macaddr	macaddr_eq	00:00:00:00:00:00	1000
+gist	3	macaddr	macaddr	macaddr_eq	08:00:2b:01:02:03	0100
+gist	3	macaddr	macaddr	macaddr_eq	08:00:2b:01:02:04	0010
+gist	3	macaddr	macaddr	macaddr_eq	ff:ff:ff:ff:ff:ff	0001
+gist	4	macaddr	macaddr	macaddr_ge	00:00:00:00:00:00	1111
+gist	4	macaddr	macaddr	macaddr_ge	08:00:2b:01:02:03	0111
+gist	4	macaddr	macaddr	macaddr_ge	08:00:2b:01:02:04	0011
+gist	4	macaddr	macaddr	macaddr_ge	ff:ff:ff:ff:ff:ff	0001
+gist	5	macaddr	macaddr	macaddr_gt	00:00:00:00:00:00	0111
+gist	5	macaddr	macaddr	macaddr_gt	08:00:2b:01:02:03	0011
+gist	5	macaddr	macaddr	macaddr_gt	08:00:2b:01:02:04	0001
+gist	5	macaddr	macaddr	macaddr_gt	ff:ff:ff:ff:ff:ff	0000
+gist	6	macaddr	macaddr	macaddr_ne	00:00:00:00:00:00	0111
+gist	6	macaddr	macaddr	macaddr_ne	08:00:2b:01:02:03	1011
+gist	6	macaddr	macaddr	macaddr_ne	08:00:2b:01:02:04	1101
+gist	6	macaddr	macaddr	macaddr_ne	ff:ff:ff:ff:ff:ff	1110
+gist	1	macaddr8	macaddr8	macaddr8_lt	00:00:00:00:00:00:00:00	0000
+gist	1	macaddr8	macaddr8	macaddr8_lt	08:00:2b:01:02:03:04:05	1000
+gist	1	macaddr8	macaddr8	macaddr8_lt	08:00:2b:01:02:03:04:06	1100
+gist	1	macaddr8	macaddr8	macaddr8_lt	ff:ff:ff:ff:ff:ff:ff:ff	1110
+gist	2	macaddr8	macaddr8	macaddr8_le	00:00:00:00:00:00:00:00	1000
+gist	2	macaddr8	macaddr8	macaddr8_le	08:00:2b:01:02:03:04:05	1100
+gist	2	macaddr8	macaddr8	macaddr8_le	08:00:2b:01:02:03:04:06	1110
+gist	2	macaddr8	macaddr8	macaddr8_le	ff:ff:ff:ff:ff:ff:ff:ff	1111
+gist	3	macaddr8	macaddr8	macaddr8_eq	00:00:00:00:00:00:00:00	1000
+gist	3	macaddr8	macaddr8	macaddr8_eq	08:00:2b:01:02:03:04:05	0100
+gist	3	macaddr8	macaddr8	macaddr8_eq	08:00:2b:01:02:03:04:06	0010
+gist	3	macaddr8	macaddr8	macaddr8_eq	ff:ff:ff:ff:ff:ff:ff:ff	0001
+gist	4	macaddr8	macaddr8	macaddr8_ge	00:00:00:00:00:00:00:00	1111
+gist	4	macaddr8	macaddr8	macaddr8_ge	08:00:2b:01:02:03:04:05	0111
+gist	4	macaddr8	macaddr8	macaddr8_ge	08:00:2b:01:02:03:04:06	0011
+gist	4	macaddr8	macaddr8	macaddr8_ge	ff:ff:ff:ff:ff:ff:ff:ff	0001
+gist	5	macaddr8	macaddr8	macaddr8_gt	00:00:00:00:00:00:00:00	0111
+gist	5	macaddr8	macaddr8	macaddr8_gt	08:00:2b:01:02:03:04:05	0011
+gist	5	macaddr8	macaddr8	macaddr8_gt	08:00:2b:01:02:03:04:06	0001
+gist	5	macaddr8	macaddr8	macaddr8_gt	ff:ff:ff:ff:ff:ff:ff:ff	0000
+gist	6	macaddr8	macaddr8	macaddr8_ne	00:00:00:00:00:00:00:00	0111
+gist	6	macaddr8	macaddr8	macaddr8_ne	08:00:2b:01:02:03:04:05	1011
+gist	6	macaddr8	macaddr8	macaddr8_ne	08:00:2b:01:02:03:04:06	1101
+gist	6	macaddr8	macaddr8	macaddr8_ne	ff:ff:ff:ff:ff:ff:ff:ff	1110
+gist	1	money	money	cash_lt	-$92233720368547758.08	00000
+gist	1	money	money	cash_lt	-$1.00	10000
+gist	1	money	money	cash_lt	$0.00	11000
+gist	1	money	money	cash_lt	$0.01	11100
+gist	1	money	money	cash_lt	$1234.56	11110
+gist	2	money	money	cash_le	-$92233720368547758.08	10000
+gist	2	money	money	cash_le	-$1.00	11000
+gist	2	money	money	cash_le	$0.00	11100
+gist	2	money	money	cash_le	$0.01	11110
+gist	2	money	money	cash_le	$1234.56	11111
+gist	3	money	money	cash_eq	-$92233720368547758.08	10000
+gist	3	money	money	cash_eq	-$1.00	01000
+gist	3	money	money	cash_eq	$0.00	00100
+gist	3	money	money	cash_eq	$0.01	00010
+gist	3	money	money	cash_eq	$1234.56	00001
+gist	4	money	money	cash_ge	-$92233720368547758.08	11111
+gist	4	money	money	cash_ge	-$1.00	01111
+gist	4	money	money	cash_ge	$0.00	00111
+gist	4	money	money	cash_ge	$0.01	00011
+gist	4	money	money	cash_ge	$1234.56	00001
+gist	5	money	money	cash_gt	-$92233720368547758.08	01111
+gist	5	money	money	cash_gt	-$1.00	00111
+gist	5	money	money	cash_gt	$0.00	00011
+gist	5	money	money	cash_gt	$0.01	00001
+gist	5	money	money	cash_gt	$1234.56	00000
+gist	6	money	money	cash_ne	-$92233720368547758.08	01111
+gist	6	money	money	cash_ne	-$1.00	10111
+gist	6	money	money	cash_ne	$0.00	11011
+gist	6	money	money	cash_ne	$0.01	11101
+gist	6	money	money	cash_ne	$1234.56	11110
+gist	15	money	money	cash_dist	-$92233720368547758.08	$0.00|$92,233,720,368,547,757.08|!money out of range|!money out of range|!money out of range
+gist	15	money	money	cash_dist	-$1.00	$92,233,720,368,547,757.08|$0.00|$1.00|$1.01|$1,235.56
+gist	15	money	money	cash_dist	$0.00	!money out of range|$1.00|$0.00|$0.01|$1,234.56
+gist	15	money	money	cash_dist	$0.01	!money out of range|$1.01|$0.01|$0.00|$1,234.55
+gist	15	money	money	cash_dist	$1234.56	!money out of range|$1,235.56|$1,234.56|$1,234.55|$0.00
+gist	1	numeric	numeric	numeric_lt	-Infinity	0000000000
+gist	1	numeric	numeric	numeric_lt	-12345678901234567890.5	1000000000
+gist	1	numeric	numeric	numeric_lt	-1	1100000000
+gist	1	numeric	numeric	numeric_lt	0	1110000000
+gist	1	numeric	numeric	numeric_lt	0.00001	1111000000
+gist	1	numeric	numeric	numeric_lt	1	1111100000
+gist	1	numeric	numeric	numeric_lt	1.10	1111110000
+gist	1	numeric	numeric	numeric_lt	1e30	1111111000
+gist	1	numeric	numeric	numeric_lt	Infinity	1111111100
+gist	1	numeric	numeric	numeric_lt	NaN	1111111110
+gist	2	numeric	numeric	numeric_le	-Infinity	1000000000
+gist	2	numeric	numeric	numeric_le	-12345678901234567890.5	1100000000
+gist	2	numeric	numeric	numeric_le	-1	1110000000
+gist	2	numeric	numeric	numeric_le	0	1111000000
+gist	2	numeric	numeric	numeric_le	0.00001	1111100000
+gist	2	numeric	numeric	numeric_le	1	1111110000
+gist	2	numeric	numeric	numeric_le	1.10	1111111000
+gist	2	numeric	numeric	numeric_le	1e30	1111111100
+gist	2	numeric	numeric	numeric_le	Infinity	1111111110
+gist	2	numeric	numeric	numeric_le	NaN	1111111111
+gist	3	numeric	numeric	numeric_eq	-Infinity	1000000000
+gist	3	numeric	numeric	numeric_eq	-12345678901234567890.5	0100000000
+gist	3	numeric	numeric	numeric_eq	-1	0010000000
+gist	3	numeric	numeric	numeric_eq	0	0001000000
+gist	3	numeric	numeric	numeric_eq	0.00001	0000100000
+gist	3	numeric	numeric	numeric_eq	1	0000010000
+gist	3	numeric	numeric	numeric_eq	1.10	0000001000
+gist	3	numeric	numeric	numeric_eq	1e30	0000000100
+gist	3	numeric	numeric	numeric_eq	Infinity	0000000010
+gist	3	numeric	numeric	numeric_eq	NaN	0000000001
+gist	4	numeric	numeric	numeric_ge	-Infinity	1111111111
+gist	4	numeric	numeric	numeric_ge	-12345678901234567890.5	0111111111
+gist	4	numeric	numeric	numeric_ge	-1	0011111111
+gist	4	numeric	numeric	numeric_ge	0	0001111111
+gist	4	numeric	numeric	numeric_ge	0.00001	0000111111
+gist	4	numeric	numeric	numeric_ge	1	0000011111
+gist	4	numeric	numeric	numeric_ge	1.10	0000001111
+gist	4	numeric	numeric	numeric_ge	1e30	0000000111
+gist	4	numeric	numeric	numeric_ge	Infinity	0000000011
+gist	4	numeric	numeric	numeric_ge	NaN	0000000001
+gist	5	numeric	numeric	numeric_gt	-Infinity	0111111111
+gist	5	numeric	numeric	numeric_gt	-12345678901234567890.5	0011111111
+gist	5	numeric	numeric	numeric_gt	-1	0001111111
+gist	5	numeric	numeric	numeric_gt	0	0000111111
+gist	5	numeric	numeric	numeric_gt	0.00001	0000011111
+gist	5	numeric	numeric	numeric_gt	1	0000001111
+gist	5	numeric	numeric	numeric_gt	1.10	0000000111
+gist	5	numeric	numeric	numeric_gt	1e30	0000000011
+gist	5	numeric	numeric	numeric_gt	Infinity	0000000001
+gist	5	numeric	numeric	numeric_gt	NaN	0000000000
+gist	6	numeric	numeric	numeric_ne	-Infinity	0111111111
+gist	6	numeric	numeric	numeric_ne	-12345678901234567890.5	1011111111
+gist	6	numeric	numeric	numeric_ne	-1	1101111111
+gist	6	numeric	numeric	numeric_ne	0	1110111111
+gist	6	numeric	numeric	numeric_ne	0.00001	1111011111
+gist	6	numeric	numeric	numeric_ne	1	1111101111
+gist	6	numeric	numeric	numeric_ne	1.10	1111110111
+gist	6	numeric	numeric	numeric_ne	1e30	1111111011
+gist	6	numeric	numeric	numeric_ne	Infinity	1111111101
+gist	6	numeric	numeric	numeric_ne	NaN	1111111110
+gist	1	oid	oid	oidlt	0	00000
+gist	1	oid	oid	oidlt	1	10000
+gist	1	oid	oid	oidlt	700	11000
+gist	1	oid	oid	oidlt	2147483648	11100
+gist	1	oid	oid	oidlt	4294967295	11110
+gist	2	oid	oid	oidle	0	10000
+gist	2	oid	oid	oidle	1	11000
+gist	2	oid	oid	oidle	700	11100
+gist	2	oid	oid	oidle	2147483648	11110
+gist	2	oid	oid	oidle	4294967295	11111
+gist	3	oid	oid	oideq	0	10000
+gist	3	oid	oid	oideq	1	01000
+gist	3	oid	oid	oideq	700	00100
+gist	3	oid	oid	oideq	2147483648	00010
+gist	3	oid	oid	oideq	4294967295	00001
+gist	4	oid	oid	oidge	0	11111
+gist	4	oid	oid	oidge	1	01111
+gist	4	oid	oid	oidge	700	00111
+gist	4	oid	oid	oidge	2147483648	00011
+gist	4	oid	oid	oidge	4294967295	00001
+gist	5	oid	oid	oidgt	0	01111
+gist	5	oid	oid	oidgt	1	00111
+gist	5	oid	oid	oidgt	700	00011
+gist	5	oid	oid	oidgt	2147483648	00001
+gist	5	oid	oid	oidgt	4294967295	00000
+gist	6	oid	oid	oidne	0	01111
+gist	6	oid	oid	oidne	1	10111
+gist	6	oid	oid	oidne	700	11011
+gist	6	oid	oid	oidne	2147483648	11101
+gist	6	oid	oid	oidne	4294967295	11110
+gist	15	oid	oid	oid_dist	0	0|1|700|2147483648|4294967295
+gist	15	oid	oid	oid_dist	1	1|0|699|2147483647|4294967294
+gist	15	oid	oid	oid_dist	700	700|699|0|2147482948|4294966595
+gist	15	oid	oid	oid_dist	2147483648	2147483648|2147483647|2147482948|0|2147483647
+gist	15	oid	oid	oid_dist	4294967295	4294967295|4294967294|4294966595|2147483647|0
+gist	1	real	real	float4lt	-Infinity	000000000
+gist	1	real	real	float4lt	-3.4e38	100000000
+gist	1	real	real	float4lt	-1.5	110000000
+gist	1	real	real	float4lt	0	111000000
+gist	1	real	real	float4lt	0.1	111100000
+gist	1	real	real	float4lt	1	111110000
+gist	1	real	real	float4lt	3.4e38	111111000
+gist	1	real	real	float4lt	Infinity	111111100
+gist	1	real	real	float4lt	NaN	111111110
+gist	2	real	real	float4le	-Infinity	100000000
+gist	2	real	real	float4le	-3.4e38	110000000
+gist	2	real	real	float4le	-1.5	111000000
+gist	2	real	real	float4le	0	111100000
+gist	2	real	real	float4le	0.1	111110000
+gist	2	real	real	float4le	1	111111000
+gist	2	real	real	float4le	3.4e38	111111100
+gist	2	real	real	float4le	Infinity	111111110
+gist	2	real	real	float4le	NaN	111111111
+gist	3	real	real	float4eq	-Infinity	100000000
+gist	3	real	real	float4eq	-3.4e38	010000000
+gist	3	real	real	float4eq	-1.5	001000000
+gist	3	real	real	float4eq	0	000100000
+gist	3	real	real	float4eq	0.1	000010000
+gist	3	real	real	float4eq	1	000001000
+gist	3	real	real	float4eq	3.4e38	000000100
+gist	3	real	real	float4eq	Infinity	000000010
+gist	3	real	real	float4eq	NaN	000000001
+gist	4	real	real	float4ge	-Infinity	111111111
+gist	4	real	real	float4ge	-3.4e38	011111111
+gist	4	real	real	float4ge	-1.5	001111111
+gist	4	real	real	float4ge	0	000111111
+gist	4	real	real	float4ge	0.1	000011111
+gist	4	real	real	float4ge	1	000001111
+gist	4	real	real	float4ge	3.4e38	000000111
+gist	4	real	real	float4ge	Infinity	000000011
+gist	4	real	real	float4ge	NaN	000000001
+gist	5	real	real	float4gt	-Infinity	011111111
+gist	5	real	real	float4gt	-3.4e38	001111111
+gist	5	real	real	float4gt	-1.5	000111111
+gist	5	real	real	float4gt	0	000011111
+gist	5	real	real	float4gt	0.1	000001111
+gist	5	real	real	float4gt	1	000000111
+gist	5	real	real	float4gt	3.4e38	000000011
+gist	5	real	real	float4gt	Infinity	000000001
+gist	5	real	real	float4gt	NaN	000000000
+gist	6	real	real	float4ne	-Infinity	011111111
+gist	6	real	real	float4ne	-3.4e38	101111111
+gist	6	real	real	float4ne	-1.5	110111111
+gist	6	real	real	float4ne	0	111011111
+gist	6	real	real	float4ne	0.1	111101111
+gist	6	real	real	float4ne	1	111110111
+gist	6	real	real	float4ne	3.4e38	111111011
+gist	6	real	real	float4ne	Infinity	111111101
+gist	6	real	real	float4ne	NaN	111111110
+gist	15	real	real	float4_dist	-Infinity	0|Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|Infinity
+gist	15	real	real	float4_dist	-3.4e38	Infinity|0|3.4e+38|3.4e+38|3.4e+38|3.4e+38|!value out of range: overflow|Infinity|Infinity
+gist	15	real	real	float4_dist	-1.5	Infinity|3.4e+38|0|1.5|1.6|2.5|3.4e+38|Infinity|Infinity
+gist	15	real	real	float4_dist	0	Infinity|3.4e+38|1.5|0|0.1|1|3.4e+38|Infinity|Infinity
+gist	15	real	real	float4_dist	0.1	Infinity|3.4e+38|1.6|0.1|0|0.9|3.4e+38|Infinity|Infinity
+gist	15	real	real	float4_dist	1	Infinity|3.4e+38|2.5|1|0.9|0|3.4e+38|Infinity|Infinity
+gist	15	real	real	float4_dist	3.4e38	Infinity|!value out of range: overflow|3.4e+38|3.4e+38|3.4e+38|3.4e+38|0|Infinity|Infinity
+gist	15	real	real	float4_dist	Infinity	Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|0|Infinity
+gist	15	real	real	float4_dist	NaN	Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|Infinity|0
+gist	1	smallint	smallint	int2lt	-32768	00000000
+gist	1	smallint	smallint	int2lt	-300	10000000
+gist	1	smallint	smallint	int2lt	-1	11000000
+gist	1	smallint	smallint	int2lt	0	11100000
+gist	1	smallint	smallint	int2lt	1	11110000
+gist	1	smallint	smallint	int2lt	7	11111000
+gist	1	smallint	smallint	int2lt	300	11111100
+gist	1	smallint	smallint	int2lt	32767	11111110
+gist	2	smallint	smallint	int2le	-32768	10000000
+gist	2	smallint	smallint	int2le	-300	11000000
+gist	2	smallint	smallint	int2le	-1	11100000
+gist	2	smallint	smallint	int2le	0	11110000
+gist	2	smallint	smallint	int2le	1	11111000
+gist	2	smallint	smallint	int2le	7	11111100
+gist	2	smallint	smallint	int2le	300	11111110
+gist	2	smallint	smallint	int2le	32767	11111111
+gist	3	smallint	smallint	int2eq	-32768	10000000
+gist	3	smallint	smallint	int2eq	-300	01000000
+gist	3	smallint	smallint	int2eq	-1	00100000
+gist	3	smallint	smallint	int2eq	0	00010000
+gist	3	smallint	smallint	int2eq	1	00001000
+gist	3	smallint	smallint	int2eq	7	00000100
+gist	3	smallint	smallint	int2eq	300	00000010
+gist	3	smallint	smallint	int2eq	32767	00000001
+gist	4	smallint	smallint	int2ge	-32768	11111111
+gist	4	smallint	smallint	int2ge	-300	01111111
+gist	4	smallint	smallint	int2ge	-1	00111111
+gist	4	smallint	smallint	int2ge	0	00011111
+gist	4	smallint	smallint	int2ge	1	00001111
+gist	4	smallint	smallint	int2ge	7	00000111
+gist	4	smallint	smallint	int2ge	300	00000011
+gist	4	smallint	smallint	int2ge	32767	00000001
+gist	5	smallint	smallint	int2gt	-32768	01111111
+gist	5	smallint	smallint	int2gt	-300	00111111
+gist	5	smallint	smallint	int2gt	-1	00011111
+gist	5	smallint	smallint	int2gt	0	00001111
+gist	5	smallint	smallint	int2gt	1	00000111
+gist	5	smallint	smallint	int2gt	7	00000011
+gist	5	smallint	smallint	int2gt	300	00000001
+gist	5	smallint	smallint	int2gt	32767	00000000
+gist	6	smallint	smallint	int2ne	-32768	01111111
+gist	6	smallint	smallint	int2ne	-300	10111111
+gist	6	smallint	smallint	int2ne	-1	11011111
+gist	6	smallint	smallint	int2ne	0	11101111
+gist	6	smallint	smallint	int2ne	1	11110111
+gist	6	smallint	smallint	int2ne	7	11111011
+gist	6	smallint	smallint	int2ne	300	11111101
+gist	6	smallint	smallint	int2ne	32767	11111110
+gist	15	smallint	smallint	int2_dist	-32768	0|32468|32767|!smallint out of range|!smallint out of range|!smallint out of range|!smallint out of range|!smallint out of range
+gist	15	smallint	smallint	int2_dist	-300	32468|0|299|300|301|307|600|!smallint out of range
+gist	15	smallint	smallint	int2_dist	-1	32767|299|0|1|2|8|301|!smallint out of range
+gist	15	smallint	smallint	int2_dist	0	!smallint out of range|300|1|0|1|7|300|32767
+gist	15	smallint	smallint	int2_dist	1	!smallint out of range|301|2|1|0|6|299|32766
+gist	15	smallint	smallint	int2_dist	7	!smallint out of range|307|8|7|6|0|293|32760
+gist	15	smallint	smallint	int2_dist	300	!smallint out of range|600|301|300|299|293|0|32467
+gist	15	smallint	smallint	int2_dist	32767	!smallint out of range|!smallint out of range|!smallint out of range|32767|32766|32760|32467|0
+gist	1	text	text	text_lt		0000000000
+gist	1	text	text	text_lt	a	1000000000
+gist	1	text	text	text_lt	aa	1100000001
+gist	1	text	text	text_lt	aab	1110000001
+gist	1	text	text	text_lt	ab	1111000001
+gist	1	text	text	text_lt	b	1111100001
+gist	1	text	text	text_lt	ñandú	1111110011
+gist	1	text	text	text_lt	ñu	1111111011
+gist	1	text	text	text_lt	zz	1111110001
+gist	1	text	text	text_lt	a 	1100000000
+gist	2	text	text	text_le		1000000000
+gist	2	text	text	text_le	a	1100000000
+gist	2	text	text	text_le	aa	1110000001
+gist	2	text	text	text_le	aab	1111000001
+gist	2	text	text	text_le	ab	1111100001
+gist	2	text	text	text_le	b	1111110001
+gist	2	text	text	text_le	ñandú	1111111011
+gist	2	text	text	text_le	ñu	1111111111
+gist	2	text	text	text_le	zz	1111110011
+gist	2	text	text	text_le	a 	1100000001
+gist	3	text	text	texteq		1000000000
+gist	3	text	text	texteq	a	0100000000
+gist	3	text	text	texteq	aa	0010000000
+gist	3	text	text	texteq	aab	0001000000
+gist	3	text	text	texteq	ab	0000100000
+gist	3	text	text	texteq	b	0000010000
+gist	3	text	text	texteq	ñandú	0000001000
+gist	3	text	text	texteq	ñu	0000000100
+gist	3	text	text	texteq	zz	0000000010
+gist	3	text	text	texteq	a 	0000000001
+gist	4	text	text	text_ge		1111111111
+gist	4	text	text	text_ge	a	0111111111
+gist	4	text	text	text_ge	aa	0011111110
+gist	4	text	text	text_ge	aab	0001111110
+gist	4	text	text	text_ge	ab	0000111110
+gist	4	text	text	text_ge	b	0000011110
+gist	4	text	text	text_ge	ñandú	0000001100
+gist	4	text	text	text_ge	ñu	0000000100
+gist	4	text	text	text_ge	zz	0000001110
+gist	4	text	text	text_ge	a 	0011111111
+gist	5	text	text	text_gt		0111111111
+gist	5	text	text	text_gt	a	0011111111
+gist	5	text	text	text_gt	aa	0001111110
+gist	5	text	text	text_gt	aab	0000111110
+gist	5	text	text	text_gt	ab	0000011110
+gist	5	text	text	text_gt	b	0000001110
+gist	5	text	text	text_gt	ñandú	0000000100
+gist	5	text	text	text_gt	ñu	0000000000
+gist	5	text	text	text_gt	zz	0000001100
+gist	5	text	text	text_gt	a 	0011111110
+gist	6	text	text	textne		0111111111
+gist	6	text	text	textne	a	1011111111
+gist	6	text	text	textne	aa	1101111111
+gist	6	text	text	textne	aab	1110111111
+gist	6	text	text	textne	ab	1111011111
+gist	6	text	text	textne	b	1111101111
+gist	6	text	text	textne	ñandú	1111110111
+gist	6	text	text	textne	ñu	1111111011
+gist	6	text	text	textne	zz	1111111101
+gist	6	text	text	textne	a 	1111111110
+gist	1	time with time zone	time with time zone	timetz_lt	00:00:00+15:59	000000
+gist	1	time with time zone	time with time zone	timetz_lt	00:00:00-15:59	101110
+gist	1	time with time zone	time with time zone	timetz_lt	12:30:00+00	100110
+gist	1	time with time zone	time with time zone	timetz_lt	13:30:00+01	100010
+gist	1	time with time zone	time with time zone	timetz_lt	14:00:00+02	100000
+gist	1	time with time zone	time with time zone	timetz_lt	24:00:00+00	111110
+gist	2	time with time zone	time with time zone	timetz_le	00:00:00+15:59	100000
+gist	2	time with time zone	time with time zone	timetz_le	00:00:00-15:59	111110
+gist	2	time with time zone	time with time zone	timetz_le	12:30:00+00	101110
+gist	2	time with time zone	time with time zone	timetz_le	13:30:00+01	100110
+gist	2	time with time zone	time with time zone	timetz_le	14:00:00+02	100010
+gist	2	time with time zone	time with time zone	timetz_le	24:00:00+00	111111
+gist	3	time with time zone	time with time zone	timetz_eq	00:00:00+15:59	100000
+gist	3	time with time zone	time with time zone	timetz_eq	00:00:00-15:59	010000
+gist	3	time with time zone	time with time zone	timetz_eq	12:30:00+00	001000
+gist	3	time with time zone	time with time zone	timetz_eq	13:30:00+01	000100
+gist	3	time with time zone	time with time zone	timetz_eq	14:00:00+02	000010
+gist	3	time with time zone	time with time zone	timetz_eq	24:00:00+00	000001
+gist	4	time with time zone	time with time zone	timetz_ge	00:00:00+15:59	111111
+gist	4	time with time zone	time with time zone	timetz_ge	00:00:00-15:59	010001
+gist	4	time with time zone	time with time zone	timetz_ge	12:30:00+00	011001
+gist	4	time with time zone	time with time zone	timetz_ge	13:30:00+01	011101
+gist	4	time with time zone	time with time zone	timetz_ge	14:00:00+02	011111
+gist	4	time with time zone	time with time zone	timetz_ge	24:00:00+00	000001
+gist	5	time with time zone	time with time zone	timetz_gt	00:00:00+15:59	011111
+gist	5	time with time zone	time with time zone	timetz_gt	00:00:00-15:59	000001
+gist	5	time with time zone	time with time zone	timetz_gt	12:30:00+00	010001
+gist	5	time with time zone	time with time zone	timetz_gt	13:30:00+01	011001
+gist	5	time with time zone	time with time zone	timetz_gt	14:00:00+02	011101
+gist	5	time with time zone	time with time zone	timetz_gt	24:00:00+00	000000
+gist	6	time with time zone	time with time zone	timetz_ne	00:00:00+15:59	011111
+gist	6	time with time zone	time with time zone	timetz_ne	00:00:00-15:59	101111
+gist	6	time with time zone	time with time zone	timetz_ne	12:30:00+00	110111
+gist	6	time with time zone	time with time zone	timetz_ne	13:30:00+01	111011
+gist	6	time with time zone	time with time zone	timetz_ne	14:00:00+02	111101
+gist	6	time with time zone	time with time zone	timetz_ne	24:00:00+00	111110
+gist	1	time without time zone	time without time zone	time_lt	00:00:00	00000
+gist	1	time without time zone	time without time zone	time_lt	00:00:00.000001	10000
+gist	1	time without time zone	time without time zone	time_lt	12:30:00	11000
+gist	1	time without time zone	time without time zone	time_lt	23:59:59.999999	11100
+gist	1	time without time zone	time without time zone	time_lt	24:00:00	11110
+gist	2	time without time zone	time without time zone	time_le	00:00:00	10000
+gist	2	time without time zone	time without time zone	time_le	00:00:00.000001	11000
+gist	2	time without time zone	time without time zone	time_le	12:30:00	11100
+gist	2	time without time zone	time without time zone	time_le	23:59:59.999999	11110
+gist	2	time without time zone	time without time zone	time_le	24:00:00	11111
+gist	3	time without time zone	time without time zone	time_eq	00:00:00	10000
+gist	3	time without time zone	time without time zone	time_eq	00:00:00.000001	01000
+gist	3	time without time zone	time without time zone	time_eq	12:30:00	00100
+gist	3	time without time zone	time without time zone	time_eq	23:59:59.999999	00010
+gist	3	time without time zone	time without time zone	time_eq	24:00:00	00001
+gist	4	time without time zone	time without time zone	time_ge	00:00:00	11111
+gist	4	time without time zone	time without time zone	time_ge	00:00:00.000001	01111
+gist	4	time without time zone	time without time zone	time_ge	12:30:00	00111
+gist	4	time without time zone	time without time zone	time_ge	23:59:59.999999	00011
+gist	4	time without time zone	time without time zone	time_ge	24:00:00	00001
+gist	5	time without time zone	time without time zone	time_gt	00:00:00	01111
+gist	5	time without time zone	time without time zone	time_gt	00:00:00.000001	00111
+gist	5	time without time zone	time without time zone	time_gt	12:30:00	00011
+gist	5	time without time zone	time without time zone	time_gt	23:59:59.999999	00001
+gist	5	time without time zone	time without time zone	time_gt	24:00:00	00000
+gist	6	time without time zone	time without time zone	time_ne	00:00:00	01111
+gist	6	time without time zone	time without time zone	time_ne	00:00:00.000001	10111
+gist	6	time without time zone	time without time zone	time_ne	12:30:00	11011
+gist	6	time without time zone	time without time zone	time_ne	23:59:59.999999	11101
+gist	6	time without time zone	time without time zone	time_ne	24:00:00	11110
+gist	15	time without time zone	time without time zone	time_dist	00:00:00	00:00:00|00:00:00.000001|12:30:00|23:59:59.999999|24:00:00
+gist	15	time without time zone	time without time zone	time_dist	00:00:00.000001	00:00:00.000001|00:00:00|12:29:59.999999|23:59:59.999998|23:59:59.999999
+gist	15	time without time zone	time without time zone	time_dist	12:30:00	12:30:00|12:29:59.999999|00:00:00|11:29:59.999999|11:30:00
+gist	15	time without time zone	time without time zone	time_dist	23:59:59.999999	23:59:59.999999|23:59:59.999998|11:29:59.999999|00:00:00|00:00:00.000001
+gist	15	time without time zone	time without time zone	time_dist	24:00:00	24:00:00|23:59:59.999999|11:30:00|00:00:00.000001|00:00:00
+gist	1	timestamp with time zone	timestamp with time zone	timestamptz_lt	-infinity	00000000
+gist	1	timestamp with time zone	timestamp with time zone	timestamptz_lt	2000-01-01 00:00:00+01	10000000
+gist	1	timestamp with time zone	timestamp with time zone	timestamptz_lt	2024-10-27 00:30:00+00	11000110
+gist	1	timestamp with time zone	timestamp with time zone	timestamptz_lt	2024-10-27 01:30:00+00	11100110
+gist	1	timestamp with time zone	timestamp with time zone	timestamptz_lt	2024-10-27 02:00:00+00	11110110
+gist	1	timestamp with time zone	timestamp with time zone	timestamptz_lt	2024-03-31 01:30:00+00	11000010
+gist	1	timestamp with time zone	timestamp with time zone	timestamptz_lt	2024-03-31 00:59:59+00	11000000
+gist	1	timestamp with time zone	timestamp with time zone	timestamptz_lt	infinity	11111110
+gist	2	timestamp with time zone	timestamp with time zone	timestamptz_le	-infinity	10000000
+gist	2	timestamp with time zone	timestamp with time zone	timestamptz_le	2000-01-01 00:00:00+01	11000000
+gist	2	timestamp with time zone	timestamp with time zone	timestamptz_le	2024-10-27 00:30:00+00	11100110
+gist	2	timestamp with time zone	timestamp with time zone	timestamptz_le	2024-10-27 01:30:00+00	11110110
+gist	2	timestamp with time zone	timestamp with time zone	timestamptz_le	2024-10-27 02:00:00+00	11111110
+gist	2	timestamp with time zone	timestamp with time zone	timestamptz_le	2024-03-31 01:30:00+00	11000110
+gist	2	timestamp with time zone	timestamp with time zone	timestamptz_le	2024-03-31 00:59:59+00	11000010
+gist	2	timestamp with time zone	timestamp with time zone	timestamptz_le	infinity	11111111
+gist	3	timestamp with time zone	timestamp with time zone	timestamptz_eq	-infinity	10000000
+gist	3	timestamp with time zone	timestamp with time zone	timestamptz_eq	2000-01-01 00:00:00+01	01000000
+gist	3	timestamp with time zone	timestamp with time zone	timestamptz_eq	2024-10-27 00:30:00+00	00100000
+gist	3	timestamp with time zone	timestamp with time zone	timestamptz_eq	2024-10-27 01:30:00+00	00010000
+gist	3	timestamp with time zone	timestamp with time zone	timestamptz_eq	2024-10-27 02:00:00+00	00001000
+gist	3	timestamp with time zone	timestamp with time zone	timestamptz_eq	2024-03-31 01:30:00+00	00000100
+gist	3	timestamp with time zone	timestamp with time zone	timestamptz_eq	2024-03-31 00:59:59+00	00000010
+gist	3	timestamp with time zone	timestamp with time zone	timestamptz_eq	infinity	00000001
+gist	4	timestamp with time zone	timestamp with time zone	timestamptz_ge	-infinity	11111111
+gist	4	timestamp with time zone	timestamp with time zone	timestamptz_ge	2000-01-01 00:00:00+01	01111111
+gist	4	timestamp with time zone	timestamp with time zone	timestamptz_ge	2024-10-27 00:30:00+00	00111001
+gist	4	timestamp with time zone	timestamp with time zone	timestamptz_ge	2024-10-27 01:30:00+00	00011001
+gist	4	timestamp with time zone	timestamp with time zone	timestamptz_ge	2024-10-27 02:00:00+00	00001001
+gist	4	timestamp with time zone	timestamp with time zone	timestamptz_ge	2024-03-31 01:30:00+00	00111101
+gist	4	timestamp with time zone	timestamp with time zone	timestamptz_ge	2024-03-31 00:59:59+00	00111111
+gist	4	timestamp with time zone	timestamp with time zone	timestamptz_ge	infinity	00000001
+gist	5	timestamp with time zone	timestamp with time zone	timestamptz_gt	-infinity	01111111
+gist	5	timestamp with time zone	timestamp with time zone	timestamptz_gt	2000-01-01 00:00:00+01	00111111
+gist	5	timestamp with time zone	timestamp with time zone	timestamptz_gt	2024-10-27 00:30:00+00	00011001
+gist	5	timestamp with time zone	timestamp with time zone	timestamptz_gt	2024-10-27 01:30:00+00	00001001
+gist	5	timestamp with time zone	timestamp with time zone	timestamptz_gt	2024-10-27 02:00:00+00	00000001
+gist	5	timestamp with time zone	timestamp with time zone	timestamptz_gt	2024-03-31 01:30:00+00	00111001
+gist	5	timestamp with time zone	timestamp with time zone	timestamptz_gt	2024-03-31 00:59:59+00	00111101
+gist	5	timestamp with time zone	timestamp with time zone	timestamptz_gt	infinity	00000000
+gist	6	timestamp with time zone	timestamp with time zone	timestamptz_ne	-infinity	01111111
+gist	6	timestamp with time zone	timestamp with time zone	timestamptz_ne	2000-01-01 00:00:00+01	10111111
+gist	6	timestamp with time zone	timestamp with time zone	timestamptz_ne	2024-10-27 00:30:00+00	11011111
+gist	6	timestamp with time zone	timestamp with time zone	timestamptz_ne	2024-10-27 01:30:00+00	11101111
+gist	6	timestamp with time zone	timestamp with time zone	timestamptz_ne	2024-10-27 02:00:00+00	11110111
+gist	6	timestamp with time zone	timestamp with time zone	timestamptz_ne	2024-03-31 01:30:00+00	11111011
+gist	6	timestamp with time zone	timestamp with time zone	timestamptz_ne	2024-03-31 00:59:59+00	11111101
+gist	6	timestamp with time zone	timestamp with time zone	timestamptz_ne	infinity	11111110
+gist	15	timestamp with time zone	timestamp with time zone	tstz_dist	-infinity	infinity|infinity|infinity|infinity|infinity|infinity|infinity|infinity
+gist	15	timestamp with time zone	timestamp with time zone	tstz_dist	2000-01-01 00:00:00+01	infinity|00:00:00|9066 days 01:30:00|9066 days 02:30:00|9066 days 03:00:00|8856 days 02:30:00|8856 days 01:59:59|infinity
+gist	15	timestamp with time zone	timestamp with time zone	tstz_dist	2024-10-27 00:30:00+00	infinity|9066 days 01:30:00|00:00:00|01:00:00|01:30:00|209 days 23:00:00|209 days 23:30:01|infinity
+gist	15	timestamp with time zone	timestamp with time zone	tstz_dist	2024-10-27 01:30:00+00	infinity|9066 days 02:30:00|01:00:00|00:00:00|00:30:00|210 days|210 days 00:30:01|infinity
+gist	15	timestamp with time zone	timestamp with time zone	tstz_dist	2024-10-27 02:00:00+00	infinity|9066 days 03:00:00|01:30:00|00:30:00|00:00:00|210 days 00:30:00|210 days 01:00:01|infinity
+gist	15	timestamp with time zone	timestamp with time zone	tstz_dist	2024-03-31 01:30:00+00	infinity|8856 days 02:30:00|209 days 23:00:00|210 days|210 days 00:30:00|00:00:00|00:30:01|infinity
+gist	15	timestamp with time zone	timestamp with time zone	tstz_dist	2024-03-31 00:59:59+00	infinity|8856 days 01:59:59|209 days 23:30:01|210 days 00:30:01|210 days 01:00:01|00:30:01|00:00:00|infinity
+gist	15	timestamp with time zone	timestamp with time zone	tstz_dist	infinity	infinity|infinity|infinity|infinity|infinity|infinity|infinity|infinity
+gist	1	timestamp without time zone	timestamp without time zone	timestamp_lt	-infinity	0000000000
+gist	1	timestamp without time zone	timestamp without time zone	timestamp_lt	4714-11-24 00:00:00 BC	1000000000
+gist	1	timestamp without time zone	timestamp without time zone	timestamp_lt	1999-12-31 23:59:59.999999	1100000000
+gist	1	timestamp without time zone	timestamp without time zone	timestamp_lt	2000-01-01 00:00:00	1110000000
+gist	1	timestamp without time zone	timestamp without time zone	timestamp_lt	2024-10-27 01:30:00	1111000110
+gist	1	timestamp without time zone	timestamp without time zone	timestamp_lt	2024-10-27 02:30:00	1111100110
+gist	1	timestamp without time zone	timestamp without time zone	timestamp_lt	2024-10-27 03:00:00	1111110110
+gist	1	timestamp without time zone	timestamp without time zone	timestamp_lt	2024-03-31 01:30:00	1111000000
+gist	1	timestamp without time zone	timestamp without time zone	timestamp_lt	2024-03-31 03:30:00	1111000100
+gist	1	timestamp without time zone	timestamp without time zone	timestamp_lt	infinity	1111111110
+gist	2	timestamp without time zone	timestamp without time zone	timestamp_le	-infinity	1000000000
+gist	2	timestamp without time zone	timestamp without time zone	timestamp_le	4714-11-24 00:00:00 BC	1100000000
+gist	2	timestamp without time zone	timestamp without time zone	timestamp_le	1999-12-31 23:59:59.999999	1110000000
+gist	2	timestamp without time zone	timestamp without time zone	timestamp_le	2000-01-01 00:00:00	1111000000
+gist	2	timestamp without time zone	timestamp without time zone	timestamp_le	2024-10-27 01:30:00	1111100110
+gist	2	timestamp without time zone	timestamp without time zone	timestamp_le	2024-10-27 02:30:00	1111110110
+gist	2	timestamp without time zone	timestamp without time zone	timestamp_le	2024-10-27 03:00:00	1111111110
+gist	2	timestamp without time zone	timestamp without time zone	timestamp_le	2024-03-31 01:30:00	1111000100
+gist	2	timestamp without time zone	timestamp without time zone	timestamp_le	2024-03-31 03:30:00	1111000110
+gist	2	timestamp without time zone	timestamp without time zone	timestamp_le	infinity	1111111111
+gist	3	timestamp without time zone	timestamp without time zone	timestamp_eq	-infinity	1000000000
+gist	3	timestamp without time zone	timestamp without time zone	timestamp_eq	4714-11-24 00:00:00 BC	0100000000
+gist	3	timestamp without time zone	timestamp without time zone	timestamp_eq	1999-12-31 23:59:59.999999	0010000000
+gist	3	timestamp without time zone	timestamp without time zone	timestamp_eq	2000-01-01 00:00:00	0001000000
+gist	3	timestamp without time zone	timestamp without time zone	timestamp_eq	2024-10-27 01:30:00	0000100000
+gist	3	timestamp without time zone	timestamp without time zone	timestamp_eq	2024-10-27 02:30:00	0000010000
+gist	3	timestamp without time zone	timestamp without time zone	timestamp_eq	2024-10-27 03:00:00	0000001000
+gist	3	timestamp without time zone	timestamp without time zone	timestamp_eq	2024-03-31 01:30:00	0000000100
+gist	3	timestamp without time zone	timestamp without time zone	timestamp_eq	2024-03-31 03:30:00	0000000010
+gist	3	timestamp without time zone	timestamp without time zone	timestamp_eq	infinity	0000000001
+gist	4	timestamp without time zone	timestamp without time zone	timestamp_ge	-infinity	1111111111
+gist	4	timestamp without time zone	timestamp without time zone	timestamp_ge	4714-11-24 00:00:00 BC	0111111111
+gist	4	timestamp without time zone	timestamp without time zone	timestamp_ge	1999-12-31 23:59:59.999999	0011111111
+gist	4	timestamp without time zone	timestamp without time zone	timestamp_ge	2000-01-01 00:00:00	0001111111
+gist	4	timestamp without time zone	timestamp without time zone	timestamp_ge	2024-10-27 01:30:00	0000111001
+gist	4	timestamp without time zone	timestamp without time zone	timestamp_ge	2024-10-27 02:30:00	0000011001
+gist	4	timestamp without time zone	timestamp without time zone	timestamp_ge	2024-10-27 03:00:00	0000001001
+gist	4	timestamp without time zone	timestamp without time zone	timestamp_ge	2024-03-31 01:30:00	0000111111
+gist	4	timestamp without time zone	timestamp without time zone	timestamp_ge	2024-03-31 03:30:00	0000111011
+gist	4	timestamp without time zone	timestamp without time zone	timestamp_ge	infinity	0000000001
+gist	5	timestamp without time zone	timestamp without time zone	timestamp_gt	-infinity	0111111111
+gist	5	timestamp without time zone	timestamp without time zone	timestamp_gt	4714-11-24 00:00:00 BC	0011111111
+gist	5	timestamp without time zone	timestamp without time zone	timestamp_gt	1999-12-31 23:59:59.999999	0001111111
+gist	5	timestamp without time zone	timestamp without time zone	timestamp_gt	2000-01-01 00:00:00	0000111111
+gist	5	timestamp without time zone	timestamp without time zone	timestamp_gt	2024-10-27 01:30:00	0000011001
+gist	5	timestamp without time zone	timestamp without time zone	timestamp_gt	2024-10-27 02:30:00	0000001001
+gist	5	timestamp without time zone	timestamp without time zone	timestamp_gt	2024-10-27 03:00:00	0000000001
+gist	5	timestamp without time zone	timestamp without time zone	timestamp_gt	2024-03-31 01:30:00	0000111011
+gist	5	timestamp without time zone	timestamp without time zone	timestamp_gt	2024-03-31 03:30:00	0000111001
+gist	5	timestamp without time zone	timestamp without time zone	timestamp_gt	infinity	0000000000
+gist	6	timestamp without time zone	timestamp without time zone	timestamp_ne	-infinity	0111111111
+gist	6	timestamp without time zone	timestamp without time zone	timestamp_ne	4714-11-24 00:00:00 BC	1011111111
+gist	6	timestamp without time zone	timestamp without time zone	timestamp_ne	1999-12-31 23:59:59.999999	1101111111
+gist	6	timestamp without time zone	timestamp without time zone	timestamp_ne	2000-01-01 00:00:00	1110111111
+gist	6	timestamp without time zone	timestamp without time zone	timestamp_ne	2024-10-27 01:30:00	1111011111
+gist	6	timestamp without time zone	timestamp without time zone	timestamp_ne	2024-10-27 02:30:00	1111101111
+gist	6	timestamp without time zone	timestamp without time zone	timestamp_ne	2024-10-27 03:00:00	1111110111
+gist	6	timestamp without time zone	timestamp without time zone	timestamp_ne	2024-03-31 01:30:00	1111111011
+gist	6	timestamp without time zone	timestamp without time zone	timestamp_ne	2024-03-31 03:30:00	1111111101
+gist	6	timestamp without time zone	timestamp without time zone	timestamp_ne	infinity	1111111110
+gist	15	timestamp without time zone	timestamp without time zone	ts_dist	-infinity	infinity|infinity|infinity|infinity|infinity|infinity|infinity|infinity|infinity|infinity
+gist	15	timestamp without time zone	timestamp without time zone	ts_dist	4714-11-24 00:00:00 BC	infinity|00:00:00|2451544 days 23:59:59.999999|2451545 days|2460611 days 01:30:00|2460611 days 02:30:00|2460611 days 03:00:00|2460401 days 01:30:00|2460401 days 03:30:00|infinity
+gist	15	timestamp without time zone	timestamp without time zone	ts_dist	1999-12-31 23:59:59.999999	infinity|2451544 days 23:59:59.999999|00:00:00|00:00:00.000001|9066 days 01:30:00.000001|9066 days 02:30:00.000001|9066 days 03:00:00.000001|8856 days 01:30:00.000001|8856 days 03:30:00.000001|infinity
+gist	15	timestamp without time zone	timestamp without time zone	ts_dist	2000-01-01 00:00:00	infinity|2451545 days|00:00:00.000001|00:00:00|9066 days 01:30:00|9066 days 02:30:00|9066 days 03:00:00|8856 days 01:30:00|8856 days 03:30:00|infinity
+gist	15	timestamp without time zone	timestamp without time zone	ts_dist	2024-10-27 01:30:00	infinity|2460611 days 01:30:00|9066 days 01:30:00.000001|9066 days 01:30:00|00:00:00|01:00:00|01:30:00|210 days|209 days 22:00:00|infinity
+gist	15	timestamp without time zone	timestamp without time zone	ts_dist	2024-10-27 02:30:00	infinity|2460611 days 02:30:00|9066 days 02:30:00.000001|9066 days 02:30:00|01:00:00|00:00:00|00:30:00|210 days 01:00:00|209 days 23:00:00|infinity
+gist	15	timestamp without time zone	timestamp without time zone	ts_dist	2024-10-27 03:00:00	infinity|2460611 days 03:00:00|9066 days 03:00:00.000001|9066 days 03:00:00|01:30:00|00:30:00|00:00:00|210 days 01:30:00|209 days 23:30:00|infinity
+gist	15	timestamp without time zone	timestamp without time zone	ts_dist	2024-03-31 01:30:00	infinity|2460401 days 01:30:00|8856 days 01:30:00.000001|8856 days 01:30:00|210 days|210 days 01:00:00|210 days 01:30:00|00:00:00|02:00:00|infinity
+gist	15	timestamp without time zone	timestamp without time zone	ts_dist	2024-03-31 03:30:00	infinity|2460401 days 03:30:00|8856 days 03:30:00.000001|8856 days 03:30:00|209 days 22:00:00|209 days 23:00:00|209 days 23:30:00|02:00:00|00:00:00|infinity
+gist	15	timestamp without time zone	timestamp without time zone	ts_dist	infinity	infinity|infinity|infinity|infinity|infinity|infinity|infinity|infinity|infinity|infinity
+gist	1	uuid	uuid	uuid_lt	00000000-0000-0000-0000-000000000000	0000
+gist	1	uuid	uuid	uuid_lt	00000000-0000-0001-0000-000000000000	1000
+gist	1	uuid	uuid	uuid_lt	5b35380a-7143-4912-9b55-f322699c6770	1100
+gist	1	uuid	uuid	uuid_lt	ffffffff-ffff-ffff-ffff-ffffffffffff	1110
+gist	2	uuid	uuid	uuid_le	00000000-0000-0000-0000-000000000000	1000
+gist	2	uuid	uuid	uuid_le	00000000-0000-0001-0000-000000000000	1100
+gist	2	uuid	uuid	uuid_le	5b35380a-7143-4912-9b55-f322699c6770	1110
+gist	2	uuid	uuid	uuid_le	ffffffff-ffff-ffff-ffff-ffffffffffff	1111
+gist	3	uuid	uuid	uuid_eq	00000000-0000-0000-0000-000000000000	1000
+gist	3	uuid	uuid	uuid_eq	00000000-0000-0001-0000-000000000000	0100
+gist	3	uuid	uuid	uuid_eq	5b35380a-7143-4912-9b55-f322699c6770	0010
+gist	3	uuid	uuid	uuid_eq	ffffffff-ffff-ffff-ffff-ffffffffffff	0001
+gist	4	uuid	uuid	uuid_ge	00000000-0000-0000-0000-000000000000	1111
+gist	4	uuid	uuid	uuid_ge	00000000-0000-0001-0000-000000000000	0111
+gist	4	uuid	uuid	uuid_ge	5b35380a-7143-4912-9b55-f322699c6770	0011
+gist	4	uuid	uuid	uuid_ge	ffffffff-ffff-ffff-ffff-ffffffffffff	0001
+gist	5	uuid	uuid	uuid_gt	00000000-0000-0000-0000-000000000000	0111
+gist	5	uuid	uuid	uuid_gt	00000000-0000-0001-0000-000000000000	0011
+gist	5	uuid	uuid	uuid_gt	5b35380a-7143-4912-9b55-f322699c6770	0001
+gist	5	uuid	uuid	uuid_gt	ffffffff-ffff-ffff-ffff-ffffffffffff	0000
+gist	6	uuid	uuid	uuid_ne	00000000-0000-0000-0000-000000000000	0111
+gist	6	uuid	uuid	uuid_ne	00000000-0000-0001-0000-000000000000	1011
+gist	6	uuid	uuid	uuid_ne	5b35380a-7143-4912-9b55-f322699c6770	1101
+gist	6	uuid	uuid	uuid_ne	ffffffff-ffff-ffff-ffff-ffffffffffff	1110

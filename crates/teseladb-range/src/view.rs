@@ -98,6 +98,14 @@ pub struct RangeView {
     /// The highest mark at or below which the range takes no write the view lacks, as the leader closed it when it
     /// published the view (025 FR-023, [`crate::closed_ts::view_closed`]): at least `applied`.
     closed: Hlc,
+    /// The mark of the first transactional entry the leader had proposed and the range had not applied when the
+    /// core published the view (005 FR-044); `None` when it had applied them all. The marks of the later ones are
+    /// above it.
+    txn_floor: Option<Hlc>,
+    /// How many transactional entries the leader had set out to propose when the core published the view, and the
+    /// count itself, which the leader raises before each takes its mark ([`RangeView::holds_transactions_at`]).
+    txn_seen: u64,
+    txn_proposed: Arc<AtomicU64>,
     /// The highest entry of the range's log whose write was answered to its client, as its
     /// leader notes it before the answer leaves (FR-031).
     answered: Arc<AtomicU64>,
@@ -157,6 +165,31 @@ pub enum FastRead {
     Core,
 }
 
+/// The mark a read of a view is served at, fixed by its caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct At {
+    /// The mark.
+    pub mark: Hlc,
+    /// It is the one a command took from the node's clock for its reads of several ranges (005 FR-044), and no
+    /// other read will be served at it: the view serves it once it holds every transactional entry at or below it
+    /// ([`RangeView::holds_transactions_at`]), above its closed mark too. A statement's mark or a client's, which
+    /// other reads repeat, is served only up to the closed mark (025 FR-023).
+    pub command: bool,
+}
+
+impl At {
+    /// The mark `mark` of a command over several ranges.
+    pub fn command(mark: Hlc) -> At {
+        At { mark, command: true }
+    }
+}
+
+impl From<Hlc> for At {
+    fn from(mark: Hlc) -> At {
+        At { mark, command: false }
+    }
+}
+
 /// The parts of a view the core fills.
 pub(crate) struct ViewParts {
     pub(crate) g: GroupId,
@@ -173,6 +206,9 @@ pub(crate) struct ViewParts {
     pub(crate) applied: Hlc,
     pub(crate) applied_index: u64,
     pub(crate) closed: Hlc,
+    pub(crate) txn_floor: Option<Hlc>,
+    pub(crate) txn_seen: u64,
+    pub(crate) txn_proposed: Arc<AtomicU64>,
     pub(crate) answered: Arc<AtomicU64>,
     pub(crate) resolved: Arc<AtomicU64>,
     pub(crate) multikey: Arc<AtomicU64>,
@@ -192,6 +228,9 @@ impl RangeView {
             applied: p.applied,
             applied_index: p.applied_index,
             closed: p.closed.max(p.applied),
+            txn_floor: p.txn_floor,
+            txn_seen: p.txn_seen,
+            txn_proposed: p.txn_proposed,
             answered: p.answered,
             resolved: p.resolved,
             multikey: p.multikey,
@@ -315,6 +354,45 @@ impl RangeView {
             return FastRead::Core;
         }
         FastRead::Found { ts, value: found }
+    }
+
+    /// Reads `key` as it stood at `at`, a mark the caller fixed (a command's over several ranges, 005
+    /// FR-044; a SQL statement's, 025 FR-023), when the view serves that mark
+    /// ([`RangeView::scan_at_pausing`]): a point read, which skips the files its filters rule out,
+    /// where a scan of the one key opens every source. A view that serves `at` lacks no write
+    /// the read has to see at or below it, so it looks at no latch; an intent under the key goes
+    /// to the core, as in [`RangeView::read`].
+    pub fn read_at(
+        &self,
+        cache: &mut ViewCache,
+        key: &[u8],
+        at: impl Into<At>,
+        now: impl FnOnce() -> Nanos,
+        concern: ReadConcern,
+    ) -> FastRead {
+        let at = at.into();
+        let end = [key, &[0]].concat();
+        if !self.serves_at((key, &end), 1, at, now, concern) {
+            return FastRead::Core;
+        }
+        let at = at.mark;
+        let view = self.lsm.view_cached(cache);
+        match view.get(&self.lsm, key, at) {
+            SharedRead::Hit(f) if f.kind == Kind::Intent => {
+                Decline::Intent.count();
+                FastRead::Core
+            }
+            SharedRead::Hit(f) => {
+                let value = split_value(&f.value).map(|(t, v)| (t, v.to_vec()));
+                FastRead::Found { ts: at, value }
+            }
+            SharedRead::NotFound => FastRead::Found { ts: at, value: None },
+            SharedRead::Need(need) => FastRead::Need(need),
+            SharedRead::Failed(_) => {
+                Decline::Other.count();
+                FastRead::Core
+            }
+        }
     }
 
     /// Whether a write counts the slot of `key`.
@@ -557,6 +635,35 @@ impl RangeView {
         Some((self.applied.max(self.gc_floor), self.closed))
     }
 
+    /// Whether the view holds every transactional entry of the range at or below `at`, a mark the node's clock
+    /// had given by the time its command took it (005 FR-044): every write of a transaction, the intents it leaves
+    /// and its one-phase commit, the changes of its record and its resolutions.
+    ///
+    /// A leader counts a transactional entry before the entry takes its mark, and the core that publishes the view
+    /// is the one that proposes: with an entry pending when it published, the view lacks it and those after it,
+    /// whose marks are at or above the first one's; with none pending, it lacks only the ones proposed since, and
+    /// the count says there are none. One counted after this look takes its mark after it, above `at`. The writes
+    /// outside a transaction do not count: one in flight at or below `at` is of a client that had no answer when
+    /// the command began, and is in a single range, so the command may read without it.
+    pub fn holds_transactions_at(&self, at: Hlc) -> bool {
+        match self.txn_floor {
+            Some(first) => at < first,
+            None => self.txn_proposed.load(Ordering::SeqCst) == self.txn_seen,
+        }
+    }
+
+    /// Whether the view serves the reads of a command that began as `begun` and took `at` from the node's clock
+    /// for all its ranges (005 FR-044): it applied every write answered before the command began and every
+    /// resolution begun, it still stands, and no transactional entry it lacks can be at or below `at`
+    /// ([`RangeView::holds_transactions_at`]).
+    pub fn serves_command(&self, begun: &Begun, at: Hlc, now: impl FnOnce() -> Nanos) -> bool {
+        self.holds(begun)
+            && !self.lacks_resolution()
+            && at >= self.gc_floor
+            && (crate::closed_ts::view_serves_at(at, self.closed) || self.holds_transactions_at(at))
+            && !self.gone(now)
+    }
+
     /// A scan begins: what it has to see. It reads this view if the view
     /// [`holds`](RangeView::holds) that, or a later view of the range that does (FR-034).
     pub fn begin(&self) -> Begun {
@@ -648,16 +755,17 @@ impl RangeView {
         cache: &mut ViewCache,
         (start, end): (&[u8], &[u8]),
         part: Part,
-        at: Hlc,
+        at: impl Into<At>,
         now: impl FnOnce() -> Nanos,
         concern: ReadConcern,
         mut supply: impl FnMut(&BlockNeed) -> bool,
         mut pause: impl FnMut(),
     ) -> Option<Scanned> {
+        let at = at.into();
         if !self.serves_at((start, end), part.docs, at, now, concern) {
             return None;
         }
-        self.scan_versions(cache, (start, end), part, at, (&mut supply, &mut pause))
+        self.scan_versions(cache, (start, end), part, at.mark, (&mut supply, &mut pause))
     }
 
     /// Whether the view serves a read of `[start, end)` of at most `docs` documents at `at`, a mark the caller fixed
@@ -667,7 +775,7 @@ impl RangeView {
         &self,
         (start, end): (&[u8], &[u8]),
         docs: usize,
-        at: Hlc,
+        at: At,
         now: impl FnOnce() -> Nanos,
         concern: ReadConcern,
     ) -> bool {
@@ -678,11 +786,21 @@ impl RangeView {
             Decline::Other.count();
             return false;
         }
-        // Above what it applied, up to the closed mark, no write the view lacks can be at or below `at`.
-        if !crate::closed_ts::view_serves_at(at, self.closed) {
-            Decline::Early.count();
-            return false;
+        // Above what it applied, up to the closed mark, no write the view lacks can be at or below `at`. A
+        // command's own mark is served above it too, once no transactional entry the view lacks can be: a
+        // read at a mark of the clock, which the leader's cache takes as it takes the mark of
+        // [`RangeView::read`], before the look at the entries and at whether the view still stands.
+        let closed = crate::closed_ts::view_serves_at(at.mark, self.closed);
+        if !closed {
+            if at.command {
+                self.outside.fetch_max(word(at.mark), Ordering::SeqCst);
+            }
+            if !(at.command && self.holds_transactions_at(at.mark)) {
+                Decline::Early.count();
+                return false;
+            }
         }
+        let at = at.mark;
         if self.lacks_resolution() {
             Decline::Resolved.count();
             return false;
@@ -873,16 +991,17 @@ impl RangeView {
         cache: &mut ViewCache,
         span: (&[u8], &[u8]),
         (examine, blocks): (usize, usize),
-        at: Hlc,
+        at: impl Into<At>,
         now: impl FnOnce() -> Nanos,
         concern: ReadConcern,
         supply: impl FnMut(&BlockNeed) -> bool,
         keep: (impl FnMut(&[&[u8]]) -> u64, &dyn Fn(&dyn Zones) -> bool),
     ) -> Option<Matched> {
+        let at = at.into();
         if !self.serves_at(span, examine, at, now, concern) {
             return None;
         }
-        self.matching_versions(cache, span, (examine, blocks), at, supply, keep)
+        self.matching_versions(cache, span, (examine, blocks), at.mark, supply, keep)
     }
 
     /// The documents of `[start, end)` at `ts` that `keep` accepts, the scan of [`RangeView::scan_matching_begun`] and
@@ -982,17 +1101,18 @@ impl RangeView {
         cache: &mut ViewCache,
         span: (&[u8], &[u8]),
         (examine, blocks): (usize, usize),
-        at: Hlc,
+        at: impl Into<At>,
         now: impl FnOnce() -> Nanos,
         concern: ReadConcern,
         supply: impl FnMut(&BlockNeed) -> bool,
         keep: (impl FnMut(&[&[u8]]) -> u64, &dyn Fn(&dyn Zones) -> bool),
         want: Arc<[String]>,
     ) -> Option<Pieces> {
+        let at = at.into();
         if !self.serves_at(span, examine, at, now, concern) {
             return None;
         }
-        self.pieces_versions(cache, span, (examine, blocks), at, supply, keep, want)
+        self.pieces_versions(cache, span, (examine, blocks), at.mark, supply, keep, want)
     }
 
     /// The pieces of `[start, end)` at `ts`, the scan of [`RangeView::scan_pieces_begun`] and

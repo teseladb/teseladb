@@ -1,0 +1,41 @@
+[package]
+name = "teseladb-rel-session"
+version = "0.1.0"
+description = "The session of a connection: statements, portals and configuration (036)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-names.workspace = true
+teseladb-rel-core.workspace = true
+teseladb-rel-nodes.workspace = true
+teseladb-rel-parse.workspace = true
+teseladb-rel-types.workspace = true
+teseladb-rel-data.workspace = true
+teseladb-rel-catalog.workspace = true
+teseladb-rel-ddl.workspace = true
+teseladb-rel-admin.workspace = true
+teseladb-rel-store.workspace = true
+teseladb-rel-txn.workspace = true
+teseladb-rel-plan.workspace = true
+teseladb-rel-exec.workspace = true
+teseladb-rel-lang.workspace = true
+teseladb-rel-ext.workspace = true
+teseladb-sqlwire = { path = "../teseladb-sqlwire" }
+teseladb-tls.workspace = true
+teseladb-keys = { path = "../teseladb-keys" }
+teseladb-hlc = { path = "../teseladb-hlc" }
+teseladb-types.workspace = true
+teseladb-range = { path = "../teseladb-range" }
+
+[dev-dependencies]
+teseladb-x509.workspace = true
+teseladb-rel-testkit.workspace = true
+teseladb-lsm = { path = "../teseladb-lsm" }
+teseladb-multiraft = { path = "../teseladb-multiraft" }
+teseladb-raftlog = { path = "../teseladb-raftlog" }

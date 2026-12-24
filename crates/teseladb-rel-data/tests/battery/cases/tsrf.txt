@@ -1,0 +1,587 @@
+SELECT generate_series(1, 3);
+%=
+1
+2
+3
+%%
+SELECT generate_series(1, 3), generate_series(3,5);
+%=
+1|3
+2|4
+3|5
+%%
+SELECT generate_series(1, 2), generate_series(1,4);
+%=
+1|1
+2|2
+<null>|3
+<null>|4
+%%
+SELECT generate_series(1, generate_series(1, 3));
+%=
+1
+1
+2
+1
+2
+3
+%%
+SELECT * FROM generate_series(1, generate_series(1, 3));
+%=
+!0A000 set-returning functions must appear at top level of FROM
+%%
+SELECT generate_series(generate_series(1,3), generate_series(2, 4));
+%=
+1
+2
+2
+3
+3
+4
+%%
+explain (verbose, costs off)
+SELECT generate_series(1, generate_series(1, 3)), generate_series(2, 4);
+%=
+ProjectSet
+  Output: generate_series(1, (generate_series(1, 3))), (generate_series(2, 4))
+  ->  ProjectSet
+        Output: generate_series(1, 3), generate_series(2, 4)
+        ->  Result
+%%
+SELECT generate_series(1, generate_series(1, 3)), generate_series(2, 4);
+%=
+1|2
+1|3
+2|3
+1|4
+2|4
+3|4
+%%
+CREATE TABLE few(id int, dataa text, datab text);
+%=
+%%
+INSERT INTO few VALUES(1, 'a', 'foo'),(2, 'a', 'bar'),(3, 'b', 'bar');
+%=
+%%
+explain (verbose, costs off)
+SELECT unnest(ARRAY[1, 2]) FROM few WHERE false;
+%=
+ProjectSet
+  Output: unnest('{1,2}'::integer[])
+  ->  Result
+        Replaces: Scan on few
+        One-Time Filter: false
+%%
+SELECT unnest(ARRAY[1, 2]) FROM few WHERE false;
+%=
+%%
+explain (verbose, costs off)
+SELECT * FROM few f1,
+  (SELECT unnest(ARRAY[1,2]) FROM few f2 WHERE false OFFSET 0) ss;
+%=
+Result
+  Output: f1.id, f1.dataa, f1.datab, ss.unnest
+  Replaces: Join on f1, ss
+  One-Time Filter: false
+%%
+SELECT * FROM few f1,
+  (SELECT unnest(ARRAY[1,2]) FROM few f2 WHERE false OFFSET 0) ss;
+%=
+%%
+SELECT few.id, generate_series(1,3) g FROM few ORDER BY id DESC;
+%=
+3|1
+3|2
+3|3
+2|1
+2|2
+2|3
+1|1
+1|2
+1|3
+%%
+SELECT few.id, generate_series(1,3) g FROM few ORDER BY id, g DESC;
+%=
+1|3
+1|2
+1|1
+2|3
+2|2
+2|1
+3|3
+3|2
+3|1
+%%
+SELECT few.id, generate_series(1,3) g FROM few ORDER BY id, generate_series(1,3) DESC;
+%=
+1|3
+1|2
+1|1
+2|3
+2|2
+2|1
+3|3
+3|2
+3|1
+%%
+SELECT few.id FROM few ORDER BY id, generate_series(1,3) DESC;
+%=
+1
+1
+1
+2
+2
+2
+3
+3
+3
+%%
+SET enable_hashagg TO 0;
+%=
+%%
+SELECT few.dataa, count(*), min(id), max(id), unnest('{1,1,3}'::int[]) FROM few WHERE few.id = 1 GROUP BY few.dataa;
+%=
+a|1|1|1|1
+a|1|1|1|1
+a|1|1|1|3
+%%
+SELECT few.dataa, count(*), min(id), max(id), unnest('{1,1,3}'::int[]) FROM few WHERE few.id = 1 GROUP BY few.dataa, unnest('{1,1,3}'::int[]);
+%=
+a|2|1|1|1
+a|1|1|1|3
+%%
+SELECT few.dataa, count(*), min(id), max(id), unnest('{1,1,3}'::int[]) FROM few WHERE few.id = 1 GROUP BY few.dataa, 5;
+%=
+a|2|1|1|1
+a|1|1|1|3
+%%
+RESET enable_hashagg;
+%=
+%%
+SELECT dataa, generate_series(1,1), count(*) FROM few GROUP BY 1 HAVING count(*) > 1;
+%=
+a|1|2
+%%
+SELECT dataa, generate_series(1,1), count(*) FROM few GROUP BY 1, 2 HAVING count(*) > 1;
+%=
+a|1|2
+%%
+SELECT few.dataa, count(*) FROM few WHERE dataa = 'a' GROUP BY few.dataa ORDER BY 2;
+%=
+a|2
+%%
+SELECT few.dataa, count(*) FROM few WHERE dataa = 'a' GROUP BY few.dataa, unnest('{1,1,3}'::int[]) ORDER BY 2;
+%=
+a|2
+a|4
+%%
+SELECT q1, case when q1 > 0 then generate_series(1,3) else 0 end FROM int8_tbl;
+%=
+!0A000 set-returning functions are not allowed in CASE
+hint You might be able to move the set-returning function into a LATERAL FROM item.
+%%
+SELECT q1, coalesce(generate_series(1,3), 0) FROM int8_tbl;
+%=
+!0A000 set-returning functions are not allowed in COALESCE
+hint You might be able to move the set-returning function into a LATERAL FROM item.
+%%
+SELECT min(generate_series(1, 3)) FROM few;
+%=
+!0A000 aggregate function calls cannot contain set-returning function calls
+hint You might be able to move the set-returning function into a LATERAL FROM item.
+%%
+SELECT sum((3 = ANY(SELECT generate_series(1,4)))::int);
+%=
+1
+%%
+SELECT sum((3 = ANY(SELECT lag(x) over(order by x)
+                    FROM generate_series(1,4) x))::int);
+%=
+1
+%%
+SELECT min(generate_series(1, 3)) OVER() FROM few;
+%=
+!0A000 window function calls cannot contain set-returning function calls
+hint You might be able to move the set-returning function into a LATERAL FROM item.
+%%
+SELECT sum(id) OVER (PARTITION BY generate_series(1, 3)) FROM few;
+%=
+!0A000 set-returning functions are not allowed in window definitions
+%%
+SELECT sum(id) OVER (ORDER BY generate_series(1, 3)) FROM few;
+%=
+!0A000 set-returning functions are not allowed in window definitions
+%%
+SELECT sum(id) OVER (ROWS BETWEEN UNBOUNDED PRECEDING
+                     AND generate_series(1, 3) FOLLOWING) FROM few;
+%=
+!0A000 set-returning functions are not allowed in window definitions
+%%
+SELECT id,lag(id) OVER(), count(*) OVER(), generate_series(1,3) FROM few;
+%=
+1|<null>|3|1
+1|<null>|3|2
+1|<null>|3|3
+2|1|3|1
+2|1|3|2
+2|1|3|3
+3|2|3|1
+3|2|3|2
+3|2|3|3
+%%
+SELECT few.dataa, count(*), min(id), max(id), generate_series(1,3) FROM few GROUP BY few.dataa ORDER BY 5, 1;
+%=
+a|2|1|2|1
+b|1|3|3|1
+a|2|1|2|2
+b|1|3|3|2
+a|2|1|2|3
+b|1|3|3|3
+%%
+set enable_hashagg = false;
+%=
+%%
+SELECT dataa, datab b, generate_series(1,2) g, count(*) FROM few GROUP BY CUBE(dataa, datab);
+%=
+a|bar|1|1
+a|bar|2|1
+a|foo|1|1
+a|foo|2|1
+a|<null>|1|2
+a|<null>|2|2
+b|bar|1|1
+b|bar|2|1
+b|<null>|1|1
+b|<null>|2|1
+<null>|<null>|1|3
+<null>|<null>|2|3
+<null>|bar|1|2
+<null>|bar|2|2
+<null>|foo|1|1
+<null>|foo|2|1
+%%
+SELECT dataa, datab b, generate_series(1,2) g, count(*) FROM few GROUP BY CUBE(dataa, datab) ORDER BY dataa;
+%=
+a|bar|1|1
+a|bar|2|1
+a|foo|1|1
+a|foo|2|1
+a|<null>|1|2
+a|<null>|2|2
+b|bar|1|1
+b|bar|2|1
+b|<null>|1|1
+b|<null>|2|1
+<null>|<null>|1|3
+<null>|<null>|2|3
+<null>|bar|1|2
+<null>|bar|2|2
+<null>|foo|1|1
+<null>|foo|2|1
+%%
+SELECT dataa, datab b, generate_series(1,2) g, count(*) FROM few GROUP BY CUBE(dataa, datab) ORDER BY g;
+%=
+a|bar|1|1
+a|foo|1|1
+a|<null>|1|2
+b|bar|1|1
+b|<null>|1|1
+<null>|<null>|1|3
+<null>|bar|1|2
+<null>|foo|1|1
+<null>|foo|2|1
+a|bar|2|1
+b|<null>|2|1
+a|foo|2|1
+<null>|bar|2|2
+a|<null>|2|2
+<null>|<null>|2|3
+b|bar|2|1
+%%
+SELECT dataa, datab b, generate_series(1,2) g, count(*) FROM few GROUP BY CUBE(dataa, datab, g);
+%=
+a|bar|1|1
+a|bar|2|1
+a|bar|<null>|2
+a|foo|1|1
+a|foo|2|1
+a|foo|<null>|2
+a|<null>|<null>|4
+b|bar|1|1
+b|bar|2|1
+b|bar|<null>|2
+b|<null>|<null>|2
+<null>|<null>|<null>|6
+<null>|bar|1|2
+<null>|bar|2|2
+<null>|bar|<null>|4
+<null>|foo|1|1
+<null>|foo|2|1
+<null>|foo|<null>|2
+a|<null>|1|2
+b|<null>|1|1
+<null>|<null>|1|3
+a|<null>|2|2
+b|<null>|2|1
+<null>|<null>|2|3
+%%
+SELECT dataa, datab b, generate_series(1,2) g, count(*) FROM few GROUP BY CUBE(dataa, datab, g) ORDER BY dataa;
+%=
+a|foo|<null>|2
+a|<null>|<null>|4
+a|<null>|2|2
+a|bar|1|1
+a|bar|2|1
+a|bar|<null>|2
+a|foo|1|1
+a|foo|2|1
+a|<null>|1|2
+b|bar|1|1
+b|<null>|<null>|2
+b|<null>|1|1
+b|bar|2|1
+b|bar|<null>|2
+b|<null>|2|1
+<null>|<null>|2|3
+<null>|<null>|<null>|6
+<null>|bar|1|2
+<null>|bar|2|2
+<null>|bar|<null>|4
+<null>|foo|1|1
+<null>|foo|2|1
+<null>|foo|<null>|2
+<null>|<null>|1|3
+%%
+SELECT dataa, datab b, generate_series(1,2) g, count(*) FROM few GROUP BY CUBE(dataa, datab, g) ORDER BY g;
+%=
+a|bar|1|1
+a|foo|1|1
+b|bar|1|1
+<null>|bar|1|2
+<null>|foo|1|1
+a|<null>|1|2
+b|<null>|1|1
+<null>|<null>|1|3
+a|<null>|2|2
+b|<null>|2|1
+<null>|bar|2|2
+<null>|<null>|2|3
+<null>|foo|2|1
+a|bar|2|1
+a|foo|2|1
+b|bar|2|1
+a|<null>|<null>|4
+b|bar|<null>|2
+b|<null>|<null>|2
+<null>|<null>|<null>|6
+a|foo|<null>|2
+a|bar|<null>|2
+<null>|bar|<null>|4
+<null>|foo|<null>|2
+%%
+reset enable_hashagg;
+%=
+%%
+explain (verbose, costs off)
+select 'foo' as f, generate_series(1,2) as g from few order by 1;
+%=
+ProjectSet
+  Output: 'foo'::text, generate_series(1, 2)
+  ->  Seq Scan on public.few
+        Output: id, dataa, datab
+%%
+select 'foo' as f, generate_series(1,2) as g from few order by 1;
+%=
+foo|1
+foo|2
+foo|1
+foo|2
+foo|1
+foo|2
+%%
+CREATE TABLE fewmore AS SELECT generate_series(1,3) AS data;
+%=
+%%
+INSERT INTO fewmore VALUES(generate_series(4,5));
+%=
+%%
+SELECT * FROM fewmore;
+%=
+1
+2
+3
+4
+5
+%%
+UPDATE fewmore SET data = generate_series(4,9);
+%=
+!0A000 set-returning functions are not allowed in UPDATE
+%%
+INSERT INTO fewmore VALUES(1) RETURNING generate_series(1,3);
+%=
+!0A000 set-returning functions are not allowed in RETURNING
+%%
+VALUES(1, generate_series(1,2));
+%=
+!0A000 set-returning functions are not allowed in VALUES
+%%
+SELECT int4mul(generate_series(1,2), 10);
+%=
+10
+20
+%%
+SELECT generate_series(1,3) IS DISTINCT FROM 2;
+%=
+t
+f
+t
+%%
+SELECT * FROM int4mul(generate_series(1,2), 10);
+%=
+!0A000 set-returning functions must appear at top level of FROM
+%%
+SELECT DISTINCT ON (a) a, b, generate_series(1,3) g
+FROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b);
+%=
+1|1|1
+3|2|1
+5|3|1
+%%
+SELECT DISTINCT ON (a) a, b, generate_series(1,3) g
+FROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b)
+ORDER BY a, b DESC;
+%=
+1|4|1
+1|4|2
+1|4|3
+3|2|1
+3|2|2
+3|2|3
+5|3|1
+5|3|2
+5|3|3
+%%
+SELECT DISTINCT ON (a) a, b, generate_series(1,3) g
+FROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b)
+ORDER BY a, b DESC, g DESC;
+%=
+1|4|3
+3|2|3
+5|3|3
+%%
+SELECT DISTINCT ON (a, b, g) a, b, generate_series(1,3) g
+FROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b)
+ORDER BY a, b DESC, g DESC;
+%=
+1|4|3
+1|4|2
+1|4|1
+1|1|3
+1|1|2
+1|1|1
+3|2|3
+3|2|2
+3|2|1
+3|1|3
+3|1|2
+3|1|1
+5|3|3
+5|3|2
+5|3|1
+5|1|3
+5|1|2
+5|1|1
+%%
+SELECT DISTINCT ON (g) a, b, generate_series(1,3) g
+FROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b);
+%=
+3|2|1
+5|1|2
+3|1|3
+%%
+SELECT a, generate_series(1,2) FROM (VALUES(1),(2),(3)) r(a) LIMIT 2 OFFSET 2;
+%=
+2|1
+2|2
+%%
+SELECT 1 LIMIT generate_series(1,3);
+%=
+!0A000 set-returning functions are not allowed in LIMIT
+%%
+SELECT (SELECT generate_series(1,3) LIMIT 1 OFFSET few.id) FROM few;
+%=
+2
+3
+<null>
+%%
+SELECT (SELECT generate_series(1,3) LIMIT 1 OFFSET g.i) FROM generate_series(0,3) g(i);
+%=
+1
+2
+3
+<null>
+%%
+CREATE OPERATOR |@| (PROCEDURE = unnest, RIGHTARG = ANYARRAY);
+%=
+%%
+SELECT |@|ARRAY[1,2,3];
+%=
+1
+2
+3
+%%
+explain (verbose, costs off)
+select generate_series(1,3) as x, generate_series(1,3) + 1 as xp1;
+%=
+Result
+  Output: (generate_series(1, 3)), ((generate_series(1, 3)) + 1)
+  ->  ProjectSet
+        Output: generate_series(1, 3)
+        ->  Result
+%%
+select generate_series(1,3) as x, generate_series(1,3) + 1 as xp1;
+%=
+1|2
+2|3
+3|4
+%%
+explain (verbose, costs off)
+select generate_series(1,3)+1 order by generate_series(1,3);
+%=
+Sort
+  Output: (((generate_series(1, 3)) + 1)), (generate_series(1, 3))
+  Sort Key: (generate_series(1, 3))
+  ->  Result
+        Output: ((generate_series(1, 3)) + 1), (generate_series(1, 3))
+        ->  ProjectSet
+              Output: generate_series(1, 3)
+              ->  Result
+%%
+select generate_series(1,3)+1 order by generate_series(1,3);
+%=
+2
+3
+4
+%%
+explain (verbose, costs off)
+select generate_series(1,3) as x, generate_series(3,6) + 1 as y;
+%=
+Result
+  Output: (generate_series(1, 3)), ((generate_series(3, 6)) + 1)
+  ->  ProjectSet
+        Output: generate_series(1, 3), generate_series(3, 6)
+        ->  Result
+%%
+select generate_series(1,3) as x, generate_series(3,6) + 1 as y;
+%=
+1|4
+2|5
+3|6
+<null>|7
+%%
+DROP TABLE few;
+%=
+%%
+DROP TABLE fewmore;
+%=
+%%

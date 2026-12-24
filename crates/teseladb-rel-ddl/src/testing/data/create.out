@@ -1,0 +1,261 @@
+> create table a (x int not null default 1, y text collate "C" check (y > 'a'), z numeric(5,2));
+> \rel a
+rel r|p|heap|3|1|
+col x|integer||ndl|0|p|||||0|
+col y|text|C|l|0|x|||||0|
+col z|numeric(5,2)||l|0|m|||||0|
+con a_x_not_null|n|lve|0|1|
+con a_y_check|c|lve|0|2|
+dep constraint a_x_not_null on table a -> column x of table a a
+dep constraint a_y_check on table a -> column y of table a a
+dep constraint a_y_check on table a -> column y of table a n
+dep default value for column x of table a -> column x of table a a
+dep table a -> schema lane n
+> create table b (z numeric(5,2) default 3, w int) inherits (a);
+NOTICE:  moving and merging column "z" with inherited definition
+DETAIL:  User-specified column moved to the position of the inherited column.
+> \rel a
+rel r|p|heap|3|1|s
+col x|integer||ndl|0|p|||||0|
+col y|text|C|l|0|x|||||0|
+col z|numeric(5,2)||l|0|m|||||0|
+con a_x_not_null|n|lve|0|1|
+con a_y_check|c|lve|0|2|
+dep constraint a_x_not_null on table a -> column x of table a a
+dep constraint a_y_check on table a -> column y of table a a
+dep constraint a_y_check on table a -> column y of table a n
+dep default value for column x of table a -> column x of table a a
+dep table a -> schema lane n
+> \rel b
+rel r|p|heap|4|1|
+col x|integer||nd|1|p|||||0|
+col y|text|C||1|x|||||0|
+col z|numeric(5,2)||dl|1|m|||||0|
+col w|integer||l|0|p|||||0|
+con a_x_not_null|n|ve|1|1|
+con a_y_check|c|ve|1|2|
+inh a
+dep constraint a_x_not_null on table b -> column x of table b a
+dep constraint a_y_check on table b -> column y of table b a
+dep constraint a_y_check on table b -> column y of table b n
+dep default value for column x of table b -> column x of table b a
+dep default value for column z of table b -> column z of table b a
+dep table b -> schema lane n
+dep table b -> table a n
+> create table e1 () inherits (a, a);
+ERROR:  relation "a" would be inherited from more than once
+> create table e2 (x int8) inherits (a);
+NOTICE:  merging column "x" with inherited definition
+ERROR:  column "x" has a type conflict
+DETAIL:  integer versus bigint
+> create table e3 (y text collate "POSIX") inherits (a);
+NOTICE:  moving and merging column "y" with inherited definition
+DETAIL:  User-specified column moved to the position of the inherited column.
+ERROR:  column "y" has a collation conflict
+DETAIL:  "C" versus "POSIX"
+> create table e4 (x int, x int);
+ERROR:  column "x" specified more than once
+> create table c1 (x int default 1);
+> create table c2 (x int default 2);
+> create table c3 () inherits (c1, c2);
+NOTICE:  merging multiple inherited definitions of column "x"
+ERROR:  column "x" inherits conflicting default values
+HINT:  To resolve the conflict, specify a default explicitly.
+> create table c4 (x int default 3) inherits (c1, c2);
+NOTICE:  merging multiple inherited definitions of column "x"
+NOTICE:  merging column "x" with inherited definition
+> \rel c4
+rel r|p|heap|1|0|
+col x|integer||dl|2|p|||||0|
+inh c1
+inh c2
+dep default value for column x of table c4 -> column x of table c4 a
+dep table c4 -> schema lane n
+dep table c4 -> table c1 n
+dep table c4 -> table c2 n
+> create table c5 () inherits (c1, a);
+NOTICE:  merging multiple inherited definitions of column "x"
+> \rel c5
+rel r|p|heap|3|1|
+col x|integer||nd|2|p|||||0|
+col y|text|C||1|x|||||0|
+col z|numeric(5,2)|||1|m|||||0|
+con a_x_not_null|n|ve|1|1|
+con a_y_check|c|ve|1|2|
+inh c1
+inh a
+dep constraint a_x_not_null on table c5 -> column x of table c5 a
+dep constraint a_y_check on table c5 -> column y of table c5 a
+dep constraint a_y_check on table c5 -> column y of table c5 n
+dep default value for column x of table c5 -> column x of table c5 a
+dep table c5 -> schema lane n
+dep table c5 -> table a n
+dep table c5 -> table c1 n
+> create table g1 (p int, q int generated always as (p + 1) stored);
+> \rel g1
+rel r|p|heap|2|0|
+col p|integer||l|0|p|||||0|
+col q|integer||dl|0|p||||s|0|
+dep default value for column q of table g1 -> column p of table g1 n
+dep default value for column q of table g1 -> column q of table g1 i
+dep table g1 -> schema lane n
+> create table g2 (q int default 3) inherits (g1);
+NOTICE:  moving and merging column "q" with inherited definition
+DETAIL:  User-specified column moved to the position of the inherited column.
+ERROR:  column "q" inherits from generated column but specifies default
+> create table g3 (p int generated always as (1) stored) inherits (g1);
+NOTICE:  merging column "p" with inherited definition
+ERROR:  child column "p" specifies generation expression
+HINT:  A child table column cannot be generated unless its parent column is.
+> create table g4 (q int generated always as (p + 2) virtual) inherits (g1);
+NOTICE:  moving and merging column "q" with inherited definition
+DETAIL:  User-specified column moved to the position of the inherited column.
+ERROR:  column "q" inherits from generated column of different kind
+DETAIL:  Parent column is STORED, child column is VIRTUAL.
+> create table g5 (q int generated always as (p + 2) stored) inherits (g1);
+NOTICE:  moving and merging column "q" with inherited definition
+DETAIL:  User-specified column moved to the position of the inherited column.
+> \rel g5
+rel r|p|heap|2|0|
+col p|integer|||1|p|||||0|
+col q|integer||dl|1|p||||s|0|
+inh g1
+dep default value for column q of table g5 -> column p of table g5 n
+dep default value for column q of table g5 -> column q of table g5 i
+dep table g5 -> schema lane n
+dep table g5 -> table g1 n
+> create table g6 (q int not null) inherits (g1);
+NOTICE:  moving and merging column "q" with inherited definition
+DETAIL:  User-specified column moved to the position of the inherited column.
+> \rel g6
+rel r|p|heap|2|0|
+col p|integer|||1|p|||||0|
+col q|integer||ndl|1|p||||s|0|
+con g6_q_not_null|n|lve|0|2|
+inh g1
+dep constraint g6_q_not_null on table g6 -> column q of table g6 a
+dep default value for column q of table g6 -> column p of table g6 n
+dep default value for column q of table g6 -> column q of table g6 i
+dep table g6 -> schema lane n
+dep table g6 -> table g1 n
+> create table k1 (n int, constraint pos check (n > 0));
+> create table k2 (n int, constraint pos check (n > 1));
+> create table k3 () inherits (k1, k2);
+NOTICE:  merging multiple inherited definitions of column "n"
+ERROR:  check constraint name "pos" appears multiple times but with different expressions
+> create table k4 (constraint pos check (n > 0)) inherits (k1);
+NOTICE:  merging constraint "pos" with inherited definition
+> \rel k4
+rel r|p|heap|1|1|
+col n|integer|||1|p|||||0|
+con pos|c|lve|1|1|
+inh k1
+dep constraint pos on table k4 -> column n of table k4 a
+dep constraint pos on table k4 -> column n of table k4 n
+dep table k4 -> schema lane n
+dep table k4 -> table k1 n
+> create table k5 (constraint pos check (n > 5)) inherits (k1);
+ERROR:  constraint "pos" for relation "k5" already exists
+> create table k6 (constraint named not null n) inherits (k1);
+> \rel k6
+rel r|p|heap|1|1|
+col n|integer||n|1|p|||||0|
+con named|n|lve|0|1|
+con pos|c|ve|1|1|
+inh k1
+dep constraint named on table k6 -> column n of table k6 a
+dep constraint pos on table k6 -> column n of table k6 a
+dep constraint pos on table k6 -> column n of table k6 n
+dep table k6 -> schema lane n
+dep table k6 -> table k1 n
+> create temp table t1 (n int);
+> \rel t1
+rel r|t|heap|1|0|
+col n|integer||l|0|p|||||0|
+dep table t1 -> schema pg_temp_N n
+> create table t2 () inherits (t1);
+ERROR:  cannot inherit from temporary relation "t1"
+> create temp table t3 () inherits (t1);
+> \rel t3
+rel r|t|heap|1|0|
+col n|integer|||1|p|||||0|
+inh t1
+dep table t3 -> schema pg_temp_N n
+dep table t3 -> table t1 n
+> create temp table t4 (n int) on commit drop;
+> create table o1 (n int) on commit drop;
+ERROR:  ON COMMIT can only be used on temporary tables
+> create table s1 (n int) with (fillfactor = 5);
+ERROR:  value 5 out of bounds for option "fillfactor"
+DETAIL:  Valid values are between "10" and "100".
+> create table s2 (n int) with (toast.fillfactor = 50);
+ERROR:  unrecognized parameter "fillfactor"
+> create table s3 (n int) with (fillfactor = 50, toast.autovacuum_enabled = false);
+> \rel s3
+rel r|p|heap|fillfactor=50|1|0|
+col n|integer||l|0|p|||||0|
+dep table s3 -> schema lane n
+> create table m1 (n int) using btree;
+ERROR:  access method "btree" is not of type TABLE
+> create table m2 (n int) using nothing;
+ERROR:  access method "nothing" does not exist
+> create table sp1 (n int) tablespace nothing;
+ERROR:  tablespace "nothing" does not exist
+> create table sp2 (n int) tablespace pg_global;
+ERROR:  only shared relations can be placed in pg_global tablespace
+> create table st1 (n int storage external);
+ERROR:  column data type integer can only have storage PLAIN
+> create table st2 (n text storage odd);
+ERROR:  invalid storage type "odd"
+> create table st3 (n int compression pglz);
+ERROR:  column data type integer does not support compression
+> create table st4 (n text compression odd);
+ERROR:  invalid compression method "odd"
+> create table st5 (n text storage main compression pglz, m text storage default);
+> \rel st5
+rel r|p|heap|2|0|
+col n|text|default|l|0|m||p|||0|
+col m|text|default|l|0|x|||||0|
+dep table st5 -> schema lane n
+> create table st6 (n setof int);
+ERROR:  column "n" cannot be declared SETOF
+> create sequence q;
+> create table st7 () inherits (q);
+ERROR:  inherited relation "q" is not a table or foreign table
+> create unlogged table u1 (n int[], m int[][3]);
+> \rel u1
+rel r|u|heap|2|0|
+col n|integer[]||l|0|x|||||1|
+col m|integer[]||l|0|x|||||2|
+dep table u1 -> schema lane n
+> create table a (n int);
+ERROR:  relation "a" already exists
+> create table s8 (n record);
+ERROR:  column "n" has pseudo-type record
+> create table s9 ();
+> \rel s9
+rel r|p|heap|0|0|
+dep table s9 -> schema lane n
+> create table s10 (n a, m b);
+> \rel s10
+rel r|p|heap|2|0|
+col n|a||l|0|x|||||0|
+col m|b||l|0|x|||||0|
+dep column m of table s10 -> type b n
+dep column n of table s10 -> type a n
+dep table s10 -> schema lane n
+> create table s11 (xmin int);
+ERROR:  column name "xmin" conflicts with a system column name
+> create table nowhere.s13 (n int);
+ERROR:  schema "nowhere" does not exist
+> create table w2 (n int) with (oids);
+ERROR:  tables declared WITH OIDS are not supported
+> create table w3 (n int) with (oids = false);
+> create table w4 (n int) with (other.fillfactor = 70);
+ERROR:  unrecognized parameter namespace "other"
+> truncate a, c1;
+> truncate q;
+ERROR:  "q" is not a table
+> truncate only b, a;
+> truncate nothing;
+ERROR:  relation "nothing" does not exist

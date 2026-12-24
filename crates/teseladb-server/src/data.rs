@@ -124,12 +124,17 @@ pub enum DataReq {
     /// partial groups of every part in key order (010 FR-034). The coordinator then waits for one
     /// answer per range instead of one per part.
     Folds(GroupId, RemoteReq, Fold),
+    /// A [`DataReq::Folds`] at the mark `.3`, the one its command took for all its ranges (005 FR-044): the core
+    /// reads every part at that mark, where it reads those of a [`DataReq::Folds`] at the clock's.
+    FoldsAt(GroupId, RemoteReq, Fold, Hlc),
     /// A [`DataReq::Folds`] over the documents of the entries of an index (010 FR-034): `.1` is
     /// the scan of the entries this range holds of the index's interval, which the core reads
     /// first; the span from the lowest to the highest of their documents' keys, found with
     /// `.3`, is then folded under the cap its number of keys gives it, and the core answers
-    /// once. The coordinator reads no entry and makes one trip where it made two.
-    FoldsByIndex(GroupId, RemoteReq, Fold, teseladb_wire::commands::EntryKeys),
+    /// once. The coordinator reads no entry and makes one trip where it made two. With `.4`, the
+    /// mark its command took for all its ranges (005 FR-044), the core reads the entries and folds
+    /// the span at that mark.
+    FoldsByIndex(GroupId, RemoteReq, Fold, teseladb_wire::commands::EntryKeys, Option<Hlc>),
     /// The next part of the [`DataReq::Folds`] numbered `.0` this core goes on with, which it
     /// sends to itself in the background class: the parts give way to the document operations
     /// as each [`DataReq::Partial`] did, without a round trip to the coordinator.
@@ -353,8 +358,14 @@ enum Client {
     Partial(DataSender, Fold, usize, Option<Box<Folding>>),
     /// The scan of the entries of a [`DataReq::FoldsByIndex`], for the handle `.0`: once it is
     /// back the core folds the span of their documents in range `.2` with `.1`, at the read
-    /// concern of the scan. With when the core took the request, on its clock.
-    Entries(DataSender, Fold, (GroupId, ReadConcern, Nanos), teseladb_wire::commands::EntryKeys),
+    /// concern of the scan. With when the core took the request, on its clock, and the mark of
+    /// its command, which the scan and the fold read at (005 FR-044).
+    Entries(
+        DataSender,
+        Fold,
+        (GroupId, ReadConcern, Nanos, Option<Hlc>),
+        teseladb_wire::commands::EntryKeys,
+    ),
     /// A scan whose rows go through work for whoever asked (`.0`), of at most `.2` documents
     /// (010 FR-034): run here when this replica leads the range.
     Worked(Box<Client>, crate::pushed::Work, usize),
@@ -509,6 +520,9 @@ struct Folding {
     next: Option<RemoteReq>,
     /// When the core took it, on the core's clock (012 FR-015).
     began: Nanos,
+    /// The mark its command took for all its ranges, which every part reads at (005 FR-044); `None`: each part
+    /// reads at the clock's.
+    at: Option<Hlc>,
 }
 
 /// A lookup whose point reads the host runs: who waits, its keys and filter, and the reads
@@ -1138,15 +1152,19 @@ impl DataCore {
                 return;
             }
             DataReq::Partial(g, r, fold) => {
-                self.fold(core, (g, r, fold, false), reply, (now, wall_ms, now));
+                self.fold(core, (g, r, fold, None), reply, (now, wall_ms, now));
                 return;
             }
             DataReq::Folds(g, r, fold) => {
-                self.fold(core, (g, r, fold, true), reply, (now, wall_ms, now));
+                self.fold(core, (g, r, fold, Some(None)), reply, (now, wall_ms, now));
                 return;
             }
-            DataReq::FoldsByIndex(g, r, fold, keys) => {
-                self.fold_by_index(core, (g, r, fold, keys), reply, (now, wall_ms));
+            DataReq::FoldsAt(g, r, fold, at) => {
+                self.fold(core, (g, r, fold, Some(Some(at))), reply, (now, wall_ms, now));
+                return;
+            }
+            DataReq::FoldsByIndex(g, r, fold, keys, at) => {
+                self.fold_by_index(core, (g, r, fold, keys), reply, (now, wall_ms, at));
                 return;
             }
             DataReq::FoldsNext(id) => {
@@ -1292,7 +1310,6 @@ impl DataCore {
             }
             RemoteReq::Scan { start, end, limit, concern, backward } => {
                 let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-                let req = ScanReq { g, start, end, concern, limit, backward };
                 let folds = matches!(client, Client::Partial(..));
                 note_core_read(if folds { CoreRead::Fold } else { CoreRead::Scan }, limit);
                 // An aggregation's part takes the columns of the fields its program reads (010
@@ -1301,7 +1318,37 @@ impl DataCore {
                     Client::Partial(_, fold, ..) => (fold.0.columns(), block_filter(&fold.0)),
                     _ => (None, None),
                 };
-                self.scan_for(core, req, (want, prune), (now, wall_ms))
+                // The part of a fold at its command's mark (005 FR-044) is read at that mark, and
+                // so are the entries of the index it folds by.
+                let at = match &client {
+                    Client::Partial(_, _, _, Some(folding)) => folding.at,
+                    Client::Entries(_, _, (_, _, _, at), _) => *at,
+                    _ => None,
+                };
+                match at {
+                    Some(at) => {
+                        let spec = ReadSpec {
+                            g,
+                            key: start,
+                            scan: Some((end, limit)),
+                            backward,
+                            at: Some(at),
+                            concern: ReadConcern::Majority,
+                            view: teseladb_range::push::TxnView::default(),
+                            uncertain_to: None,
+                        };
+                        match prune {
+                            Some(filter) => {
+                                self.host.scan_pruned_at(core, (spec, filter), now, wall_ms)
+                            }
+                            None => self.host.read_with(core, spec, now, wall_ms),
+                        }
+                    }
+                    None => {
+                        let req = ScanReq { g, start, end, concern, limit, backward };
+                        self.scan_for(core, req, (want, prune), (now, wall_ms))
+                    }
+                }
             }
             // The scan as any other on the leader; its rows go through the work (010 FR-034).
             // A SQL fragment's filtered part at its statement's mark, which the range's view did not
@@ -1337,11 +1384,39 @@ impl DataCore {
                 self.answer(core, now);
                 return;
             }
+            // A fold's part at the one mark of the command that asks, which its node sends to
+            // this range's leader (005 FR-044): the scan exactly at that mark, its rows through
+            // the program.
+            RemoteReq::Pushed {
+                start,
+                end,
+                limit,
+                work: work @ crate::pushed::Work::FoldAt(..),
+                ..
+            } => {
+                let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+                note_core_read(CoreRead::Fold, limit);
+                let crate::pushed::Work::FoldAt(at, _) = &work else { return };
+                let spec = ReadSpec {
+                    g,
+                    key: start,
+                    scan: Some((end, limit)),
+                    backward: false,
+                    at: Some(*at),
+                    concern: ReadConcern::Majority,
+                    view: teseladb_range::push::TxnView::default(),
+                    uncertain_to: None,
+                };
+                let id = self.host.read_with(core, spec, now, wall_ms);
+                self.clients.insert(id, Client::Worked(Box::new(client), work, limit));
+                self.answer(core, now);
+                return;
+            }
             RemoteReq::Pushed { start, end, limit, concern, work } => {
                 let limit = usize::try_from(limit).unwrap_or(usize::MAX);
                 let req = ScanReq { g, start, end, concern, limit, backward: false };
                 let (want, prune) = match &work {
-                    crate::pushed::Work::Fold(p) => {
+                    crate::pushed::Work::Fold(p) | crate::pushed::Work::FoldAt(_, p) => {
                         note_core_read(CoreRead::Fold, limit);
                         match teseladb_exec::pipeline::Program::decode(p) {
                             Some(p) => (p.columns(), block_filter(&p)),
@@ -1359,9 +1434,9 @@ impl DataCore {
                 return;
             }
             // A point read of each key, answered together once all of them are (010 FR-027).
-            RemoteReq::Lookup { keys, concern, filter } => {
+            RemoteReq::Lookup { keys, concern, filter, at } => {
                 note_core_read(CoreRead::Lookup, keys.len());
-                self.lookup(core, g, (keys, concern, filter), client, (now, wall_ms));
+                self.lookup(core, g, (keys, concern, filter, at), client, (now, wall_ms));
                 return;
             }
             // The leader scans as for `primary`; a follower at its closed mark. The replica that
@@ -1425,6 +1500,11 @@ impl DataCore {
                 let spec = ReadSpec { g, key, scan, backward, at, concern, view, uncertain_to };
                 self.host.read_with(core, spec, now, wall_ms)
             }
+            RemoteReq::ScanRows(scan) => {
+                let (spec, how) = scan.spec(g);
+                note_core_read(CoreRead::Txn, spec.scan.as_ref().map_or(1, |(_, limit)| *limit));
+                self.host.scan_rows(core, (spec, how), now, wall_ms)
+            }
             // Every request of a transaction waits for the range's majority (008), but its intents,
             // which answer once in the leader's log: the coordinator checks they were applied
             // before it commits (FR-021, D-160).
@@ -1438,6 +1518,13 @@ impl DataCore {
                     _ => WriteConcern { w: W::Majority, j: true },
                 };
                 let req = TxnReq { g, op, wc };
+                match deadline {
+                    Some(d) => self.host.txn_until(core, req, d, (now, wall_ms)),
+                    None => self.host.txn(core, req, now, wall_ms),
+                }
+            }
+            RemoteReq::TxnSoon { op, deadline } => {
+                let req = TxnReq { g, op, wc: WriteConcern { w: W::Nodes(1), j: false } };
                 match deadline {
                     Some(d) => self.host.txn_until(core, req, d, (now, wall_ms)),
                     None => self.host.txn(core, req, now, wall_ms),
@@ -1520,6 +1607,13 @@ impl DataCore {
                 self.send_answer(core, client, r, now);
                 return;
             }
+            // Where the blocks of its files end, from their indexes, which are in memory.
+            RemoteReq::Cuts { start, end } => {
+                let cuts = self.host.lsm().borrow().block_cuts(&start, &end);
+                let rows = cuts.into_iter().map(|key| (key, Vec::new())).collect();
+                self.send_answer(core, client, Ok(RemoteReply::Rows(rows)), now);
+                return;
+            }
             // The live bytes, from the state machine at once (018 FR-017).
             RemoteReq::Live => {
                 let live = core.state_machine(g).and_then(CoreSm::range).map(|sm| sm.live_bytes());
@@ -1592,12 +1686,13 @@ impl DataCore {
     }
 
     /// Runs a point read of each of `keys` on the host, whose answers [`DataCore::looked`]
-    /// gathers for `client`.
+    /// gathers for `client`: at mark `at`, the one of the command that asks (005 FR-044), or at
+    /// a mark the leader takes for each.
     fn lookup(
         &mut self,
         core: &mut MultiRaftCore<CoreSm>,
         g: GroupId,
-        (keys, concern, filter): (Vec<Vec<u8>>, ReadConcern, Option<Vec<u8>>),
+        (keys, concern, filter, at): (Vec<Vec<u8>>, ReadConcern, Option<Vec<u8>>, Option<Hlc>),
         client: Client,
         (now, wall_ms): (Nanos, u64),
     ) {
@@ -1612,7 +1707,7 @@ impl DataCore {
                 key: key.clone(),
                 scan: None,
                 backward: false,
-                at: None,
+                at,
                 concern,
                 view: teseladb_range::push::TxnView::default(),
                 uncertain_to: None,
@@ -1781,19 +1876,27 @@ impl DataCore {
             let Some(client) = self.clients.remove(&id) else { continue };
             match client {
                 Client::Local(to, None) => {
-                    let r = r.map(|reply| match reply {
-                        Reply::Mutated { ts, .. } => DataReply::Put(ts),
-                        Reply::Value { value, .. } => DataReply::Get(value.map(|(_, v)| v)),
-                        Reply::Batch(rows) => {
-                            DataReply::Get(rows.into_iter().next().map(|(_, (_, v))| v))
-                        }
-                        Reply::Intents { ts } | Reply::IntentsApplied { ts } => DataReply::Put(ts),
-                        Reply::Record(record) => DataReply::Get(Some(record.encode())),
-                        // A stream's read comes as a remote request, never from the handle.
-                        Reply::Changes { .. } | Reply::Barrier => DataReply::Get(None),
-                        Reply::Fenced { ts } => DataReply::Put(ts),
-                        // Only an aggregation's part asks for columns.
-                        Reply::Pieces(_) => DataReply::Get(None),
+                    let r = r.and_then(|reply| {
+                        Ok(match reply {
+                            Reply::Mutated { ts, .. } => DataReply::Put(ts),
+                            Reply::Value { value, .. } => DataReply::Get(value.map(|(_, v)| v)),
+                            Reply::Batch(rows) => {
+                                DataReply::Get(rows.into_iter().next().map(|(_, (_, v))| v))
+                            }
+                            Reply::Intents { ts } | Reply::IntentsApplied { ts } => {
+                                DataReply::Put(ts)
+                            }
+                            Reply::Record(record) => DataReply::Get(Some(record.encode())),
+                            // A stream's read comes as a remote request, never from the handle.
+                            Reply::Changes { .. } | Reply::Barrier => DataReply::Get(None),
+                            Reply::Fenced { ts } => DataReply::Put(ts),
+                            // Only an aggregation's part and a scan of SQL ask for these, from another path.
+                            Reply::Pieces(_) | Reply::Pushed(_) | Reply::Changed(_) => {
+                                DataReply::Get(None)
+                            }
+                            // The rows of SQL do not travel yet (036 T010).
+                            Reply::Rows(_) => return Err(RangeError::Unavailable),
+                        })
                     });
                     let _ = to.send(r);
                 }
@@ -1822,7 +1925,7 @@ impl DataCore {
         core: &mut MultiRaftCore<CoreSm>,
         (g, r, fold, keys): (GroupId, RemoteReq, Fold, teseladb_wire::commands::EntryKeys),
         reply: DataSender,
-        (now, wall_ms): (Nanos, u64),
+        (now, wall_ms, at): (Nanos, u64, Option<Hlc>),
     ) {
         let RemoteReq::Scan { concern, .. } = &r else {
             let _ = reply.send(Err(RangeError::Unavailable));
@@ -1834,7 +1937,7 @@ impl DataCore {
             let _ = reply.send(Err(RangeError::NotLeader { hint: NodeId(0) }));
             return;
         }
-        let client = Client::Entries(reply, fold, (g, concern, now), keys);
+        let client = Client::Entries(reply, fold, (g, concern, now, at), keys);
         self.run(core, (g, r), client, (now, wall_ms));
     }
 
@@ -1847,7 +1950,7 @@ impl DataCore {
     fn fold_span_of(
         &mut self,
         core: &mut MultiRaftCore<CoreSm>,
-        (g, concern, began): (GroupId, ReadConcern, Nanos),
+        (g, concern, began, at): (GroupId, ReadConcern, Nanos, Option<Hlc>),
         (fold, keys): (Fold, teseladb_wire::commands::EntryKeys),
         rows: &[(Vec<u8>, Vec<u8>)],
         (to, now): (DataSender, Nanos),
@@ -1882,15 +1985,17 @@ impl DataCore {
             backward: false,
         };
         let wall_ms = self.wall_ms;
-        self.fold(core, (g, scan, Fold(fold.0, Some(run.most)), true), to, (now, wall_ms, began));
+        let whole = Some(at);
+        self.fold(core, (g, scan, Fold(fold.0, Some(run.most)), whole), to, (now, wall_ms, began));
     }
 
-    /// Runs a [`DataReq::Partial`], or a [`DataReq::Folds`] when `whole`, on range `g`; `began`
-    /// is when the core took the request it belongs to.
+    /// Runs a [`DataReq::Partial`], or a [`DataReq::Folds`] when `whole` (with the mark of its
+    /// command, if it took one), on range `g`; `began` is when the core took the request it
+    /// belongs to.
     fn fold(
         &mut self,
         core: &mut MultiRaftCore<CoreSm>,
-        (g, r, fold, whole): (GroupId, RemoteReq, Fold, bool),
+        (g, r, fold, whole): (GroupId, RemoteReq, Fold, Option<Option<Hlc>>),
         reply: DataSender,
         (now, wall_ms, began): (Nanos, u64, Nanos),
     ) {
@@ -1899,7 +2004,7 @@ impl DataCore {
         let (limit, folding) = match &r {
             RemoteReq::Scan { limit, end, concern, .. } => (
                 usize::try_from(*limit).unwrap_or(usize::MAX),
-                whole.then(|| {
+                whole.map(|at| {
                     Box::new(Folding {
                         g,
                         end: end.clone(),
@@ -1908,6 +2013,7 @@ impl DataCore {
                         examined: 0,
                         next: None,
                         began,
+                        at,
                     })
                 }),
             ),
@@ -2700,8 +2806,7 @@ fn core_end(core: &MultiRaftCore<CoreSm>, g: GroupId) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-/// The answer of the host to a [`RemoteReq`]; a scan that took columns answers only the
-/// aggregation's part that asked for them (010 FR-033).
+/// The answer of the host to a [`RemoteReq`].
 fn remote_reply(reply: Reply) -> Result<RemoteReply, RangeError> {
     Ok(match reply {
         Reply::Mutated { ts, result, entry, .. } => RemoteReply::Written { ts, result, entry },
@@ -2717,7 +2822,10 @@ fn remote_reply(reply: Reply) -> Result<RemoteReply, RangeError> {
             RemoteReply::Changes { rows, to, oldest_intent }
         }
         Reply::Fenced { ts } => RemoteReply::Fenced { ts },
-        Reply::Pieces(_) => return Err(RangeError::Unavailable),
+        Reply::Rows(reply) => RemoteReply::SqlRows(reply),
+        Reply::Pieces(pieces) => RemoteReply::Pieces(pieces),
+        Reply::Pushed(page) => RemoteReply::RowsWorked(page),
+        Reply::Changed(page) => RemoteReply::RowsChanged(page),
     })
 }
 

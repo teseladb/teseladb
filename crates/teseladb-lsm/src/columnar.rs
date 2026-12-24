@@ -7,10 +7,13 @@
 //! once the documents of those it takes one after the other: the whole run when nothing stands
 //! in its way, which one look at the run's span says.
 
+use std::sync::Arc;
+
 use teseladb_keys::Hlc;
 use teseladb_keys::columns::ColumnsView;
 use teseladb_types::Bytes;
 
+use crate::columns::typed::{RowsView, is_rows};
 use crate::cursor::Cursor;
 use crate::entry::{self, RangeTombstone};
 use crate::read::Step;
@@ -33,7 +36,33 @@ pub struct Columns {
 }
 
 impl Columns {
-    /// The batch's columns: those of its documents alone.
+    /// The batch's rows of SQL with the type of each column (032 FR-013); `None` when it is of documents.
+    #[must_use]
+    pub fn rows(&self) -> Option<RowsView<'_>> {
+        RowsView::checked(&self.payload).map(|view| view.of(self.rows.clone()))
+    }
+
+    /// The bytes of the block the batch's rows of SQL are in, and which of them they are, to send them to another node;
+    /// `None` when it is of documents.
+    #[must_use]
+    pub fn block(&self) -> Option<(&[u8], std::ops::Range<usize>)> {
+        is_rows(&self.payload).then(|| (&*self.payload, self.rows.clone()))
+    }
+
+    /// The batch of rows of SQL another node sent, with the key of its last one; `None` for bytes that are not a block or
+    /// that does not have those rows.
+    #[must_use]
+    pub fn of_block(
+        last: Vec<u8>,
+        block: Vec<u8>,
+        rows: std::ops::Range<usize>,
+    ) -> Option<Columns> {
+        let held = RowsView::parse(&block)?.rows();
+        let fits = rows.start < rows.end && rows.end <= held;
+        fits.then(|| Columns { last, docs: rows.len(), payload: block.into(), rows })
+    }
+
+    /// The batch's columns: those of its documents alone. A scan of rows of SQL asks [`Columns::rows`].
     pub fn view(&self) -> ColumnsView<'_> {
         ColumnsView::checked(&self.payload)
             .expect("a column block checked when it was read")
@@ -62,8 +91,22 @@ pub(crate) fn batch(
     Columns { last, docs: rows.len(), payload, rows }
 }
 
-/// The number of documents of column block `payload`, when it gives every field of `want`.
-pub(crate) fn fits(payload: &Bytes, want: &[String]) -> Option<usize> {
+/// What a scan that takes columns wants of them.
+#[derive(Clone, Debug)]
+pub(crate) enum Want {
+    /// These fields of the documents.
+    Fields(Arc<[String]>),
+    /// The rows of SQL, whatever columns they have.
+    Rows,
+}
+
+/// The number of documents of column block `payload`, when it gives what `want` says.
+pub(crate) fn fits(payload: &Bytes, want: &Want) -> Option<usize> {
+    let want = match want {
+        Want::Rows => return RowsView::checked(payload).map(|view| view.rows()),
+        Want::Fields(_) if is_rows(payload) => return None,
+        Want::Fields(want) => want,
+    };
     // The reader checked the block when it read it from its file (`Table::columns`): its names and the kind of each
     // column answer, and the block is opened once, when the scan takes its columns.
     ColumnsView::serves(payload, want)

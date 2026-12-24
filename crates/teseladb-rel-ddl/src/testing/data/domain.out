@@ -1,0 +1,152 @@
+> create domain d1 int;
+> create domain d1 text;
+ERROR:  type "d1" already exists
+> create domain nope nothere;
+ERROR:  type "nothere" does not exist
+> create domain nope record;
+ERROR:  "record" is not a valid base type for a domain
+> create domain nope int collate "C";
+ERROR:  collations are not supported by type integer
+> create domain cd text collate "C";
+> create domain full5 varchar(5) default 'abc' not null constraint named check (value <> 'x') check (length(value) > 1);
+> select typname, typlen, typtype, typcategory, typinput, typoutput, typnotnull, typbasetype::regtype, typtypmod, typndims, typcollation::regcollation, typdefault from pg_type where typname in ('d1', 'cd', 'full5') order by typname;
+cd|-1|d|S|domain_in|textout|f|text|-1|0|"C"|
+d1|4|d|N|domain_in|int4out|f|integer|-1|0|-|
+full5|-1|d|S|domain_in|varcharout|t|character varying|9|0|"default"|'abc'::character varying
+> select conname, contype, convalidated, conenforced, conislocal, pg_describe_object('pg_constraint'::regclass, oid, 0) from pg_constraint where contypid = 'full5'::regtype order by conname;
+full5_check|c|t|t|t|constraint full5_check
+full5_not_null|n|t|t|t|constraint full5_not_null
+named|c|t|t|t|constraint named
+> select pg_describe_object(classid, objid, objsubid), pg_describe_object(refclassid, refobjid, refobjsubid), deptype from pg_depend where classid = 'pg_type'::regclass and objid in ('full5'::regtype, 'd1'::regtype) order by 1, 2;
+type d1|schema lane|n
+type full5|schema lane|n
+> create domain dd as full5;
+> create domain de as full5 default null;
+> select typname, typdefault, typnotnull, typbasetype::regtype from pg_type where typname in ('dd', 'de') order by typname;
+dd|'abc'::character varying|f|full5
+de|NULL::character varying|f|full5
+> create domain arr as int[][];
+> select typndims, typbasetype::regtype from pg_type where typname = 'arr';
+2|integer[]
+> create domain bad int default 1 default 2;
+ERROR:  multiple default expressions
+> create domain bad int null not null;
+ERROR:  conflicting NULL/NOT NULL constraints
+> create domain bad int not null null;
+ERROR:  conflicting NULL/NOT NULL constraints
+> create domain bad int not null not null;
+ERROR:  redundant NOT NULL constraint definition
+> create domain bad int not null no inherit;
+ERROR:  not-null constraints for domains cannot be marked NO INHERIT
+> create domain bad int check (value > 0) no inherit;
+ERROR:  check constraints for domains cannot be marked NO INHERIT
+> create domain bad int unique;
+ERROR:  unique constraints not possible for domains
+> create domain bad int primary key;
+ERROR:  primary key constraints not possible for domains
+> create domain bad int references d1;
+ERROR:  foreign key constraints not possible for domains
+> create domain bad int check (value > 0) deferrable;
+ERROR:  specifying constraint deferrability not supported for domains
+> create domain bad int check (value > 0) not enforced;
+ERROR:  specifying constraint enforceability not supported for domains
+> create domain bad int generated always as identity;
+ERROR:  specifying GENERATED not supported for domains
+> create domain bad int default '(1,2)'::point;
+ERROR:  column "bad" is of type integer but default expression is of type point
+HINT:  You will need to rewrite or cast the expression.
+> create domain bad int check (value);
+ERROR:  argument of CHECK must be type boolean, not type integer
+> create domain bad int check (other > 1);
+ERROR:  column "other" does not exist
+> create domain bad int constraint a check (value > 0) constraint a check (value > 1);
+ERROR:  constraint "a" for domain "bad" already exists
+> create table t (a d1, b int, c d1);
+> insert into t (a, b, c) values (1, 1, 2), (3, 1, null);
+> alter domain d1 set default 7;
+> select typdefault from pg_type where typname = 'd1';
+7
+> alter domain d1 drop default;
+> select typdefault is null, typdefaultbin is null from pg_type where typname = 'd1';
+t|t
+> alter domain d1 set not null;
+ERROR:  column "c" of table "t" contains null values
+> alter domain d1 add constraint pos check (value > 2);
+ERROR:  column "a" of table "t" contains values that violate the new constraint
+> alter domain d1 add constraint pos check (value > 0);
+> alter domain d1 add constraint pos check (value > 1);
+ERROR:  constraint "pos" for domain "d1" already exists
+> alter domain d1 add constraint later check (value > 2) not valid;
+> alter domain d1 validate constraint later;
+ERROR:  column "a" of table "t" contains values that violate the new constraint
+> alter domain d1 validate constraint nope;
+ERROR:  constraint "nope" of domain "d1" does not exist
+> select conname, convalidated from pg_constraint where contypid = 'd1'::regtype order by conname;
+later|f
+pos|t
+> truncate t;
+> insert into t (a, b, c) values (5, 1, 6);
+> alter domain d1 validate constraint later;
+> alter domain d1 set not null;
+> alter domain d1 set not null;
+> select typnotnull from pg_type where typname = 'd1';
+t
+> select conname, contype, convalidated from pg_constraint where contypid = 'd1'::regtype order by conname;
+d1_not_null|n|t
+later|c|t
+pos|c|t
+> alter domain d1 validate constraint d1_not_null;
+ERROR:  constraint "d1_not_null" of domain "d1" is not a check constraint
+> alter domain d1 drop constraint later;
+> alter domain d1 drop constraint later;
+ERROR:  constraint "later" of domain "d1" does not exist
+> alter domain d1 drop constraint if exists later;
+NOTICE:  constraint "later" of domain "d1" does not exist, skipping
+> alter domain d1 drop constraint d1_not_null;
+> select typnotnull from pg_type where typname = 'd1';
+f
+> alter domain d1 add not null;
+> alter domain d1 add not null;
+> alter domain d1 drop not null;
+> alter domain d1 drop not null;
+> alter domain int4 drop not null;
+ERROR:  integer is not a domain
+> create domain over1 as d1;
+> create table u (a over1);
+> insert into u (a) values (4);
+> alter domain d1 add check (value > 4);
+ERROR:  column "a" of table "u" contains values that violate the new constraint
+> alter domain d1 add check (value > 3);
+> select conname from pg_constraint where contypid = 'd1'::regtype order by conname;
+d1_check
+pos
+> create type comp as (a d1);
+> create table w (c comp);
+> alter domain d1 add check (value > 1);
+ERROR:  cannot alter type "d1" because column "w.c" uses it
+> drop table w;
+> create table w (c d1[]);
+> alter domain d1 set not null;
+ERROR:  cannot alter type "d1" because column "w.c" uses it
+> drop table w;
+> drop domain d1;
+ERROR:  cannot drop type d1 because other objects depend on it
+DETAIL:  column c of table t depends on type d1
+column a of table t depends on type d1
+type over1 depends on type d1
+column a of table u depends on type over1
+column a of composite type comp depends on type d1
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> drop domain d1 cascade;
+NOTICE:  drop cascades to 5 other objects
+DETAIL:  drop cascades to column c of table t
+drop cascades to column a of table t
+drop cascades to type over1
+drop cascades to column a of table u
+drop cascades to column a of composite type comp
+> \rel t
+rel r|p|heap|3|0|
+col ........pg.dropped.1........|-||l|0|p|||||0|
+col b|integer||l|0|p|||||0|
+col ........pg.dropped.3........|-||l|0|p|||||0|
+dep table t -> schema lane n

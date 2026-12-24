@@ -1,0 +1,31 @@
+[package]
+name = "teseladb-rel-node"
+version = "0.1.0"
+description = "A node of the relational layer over the ranges in memory, with a thread for each connection, for the regression and isolation tests of the reference (032, 035)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-hlc = { path = "../../crates/teseladb-hlc" }
+teseladb-keys = { path = "../../crates/teseladb-keys" }
+teseladb-lsm = { path = "../../crates/teseladb-lsm" }
+teseladb-multiraft = { path = "../../crates/teseladb-multiraft" }
+teseladb-raftlog = { path = "../../crates/teseladb-raftlog" }
+teseladb-range = { path = "../../crates/teseladb-range" }
+teseladb-rel-catalog.workspace = true
+teseladb-rel-core.workspace = true
+teseladb-rel-regress = { path = "../teseladb-rel-regress" }
+teseladb-rel-session.workspace = true
+teseladb-rel-store.workspace = true
+teseladb-rel-testkit.workspace = true
+teseladb-rel-txn.workspace = true
+teseladb-sqlwire = { path = "../../crates/teseladb-sqlwire" }
+teseladb-types.workspace = true
+
+[dev-dependencies]
+teseladb-names.workspace = true

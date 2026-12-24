@@ -1,0 +1,501 @@
+// Publications, subscriptions and rules.
+
+%type <Node> CreatePublicationStmt
+CreatePublicationStmt
+    : CREATE PUBLICATION name opt_definition
+        {
+            Some(
+                CreatePublicationStmt {
+                    pubname: $3,
+                    options: $4,
+                    ..CreatePublicationStmt::default()
+                }
+                .into(),
+            )
+        }
+    | CREATE PUBLICATION name FOR pub_all_obj_type_list opt_definition
+        {
+            let all = p.pub_all_objects($5)?;
+            Some(
+                CreatePublicationStmt {
+                    pubname: $3,
+                    pubobjects: all.except,
+                    for_all_tables: all.tables,
+                    for_all_sequences: all.sequences,
+                    options: $6,
+                }
+                .into(),
+            )
+        }
+    | CREATE PUBLICATION name FOR pub_obj_list opt_definition
+        {
+            Some(
+                CreatePublicationStmt {
+                    pubname: $3,
+                    options: $6,
+                    pubobjects: p.pub_objects($5)?,
+                    ..CreatePublicationStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <PublicationObjSpec> PublicationObjSpec
+PublicationObjSpec
+    : TABLE relation_expr opt_column_list OptWhereClause
+        {
+            let mut vv = PublicationObjSpec {
+                pubobjtype: PublicationObjSpecType::PublicationobjTable,
+                pubtable: Some(Box::new(PublicationTable::default())),
+                ..PublicationObjSpec::default()
+            };
+            need_mut(&mut vv.pubtable)?.relation = $2;
+            need_mut(&mut vv.pubtable)?.columns = $3;
+            need_mut(&mut vv.pubtable)?.where_clause = $4;
+            Some(Box::new(vv))
+        }
+    | TABLES IN_P SCHEMA ColId
+        {
+            Some(Box::new(PublicationObjSpec {
+                pubobjtype: PublicationObjSpecType::PublicationobjTablesInSchema,
+                name: $4,
+                location: @4,
+                ..PublicationObjSpec::default()
+            }))
+        }
+    | TABLES IN_P SCHEMA CURRENT_SCHEMA
+        {
+            Some(Box::new(PublicationObjSpec {
+                pubobjtype: PublicationObjSpecType::PublicationobjTablesInCurSchema,
+                location: @4,
+                ..PublicationObjSpec::default()
+            }))
+        }
+    | ColId opt_column_list OptWhereClause
+        {
+            let mut vv = PublicationObjSpec {
+                pubobjtype: PublicationObjSpecType::PublicationobjContinuation,
+                ..PublicationObjSpec::default()
+            };
+            if !$2.is_empty() || $3.is_some() {
+                vv.pubtable = Some(Box::new(PublicationTable::default()));
+                need_mut(&mut vv.pubtable)?.relation =
+                    Some(Box::new(range_var(None, $1.clone(), @1)));
+                need_mut(&mut vv.pubtable)?.columns = $2.clone();
+                need_mut(&mut vv.pubtable)?.where_clause = $3.clone();
+            } else {
+                vv.name = $1;
+            }
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    | ColId indirection opt_column_list OptWhereClause
+        {
+            let mut vv = PublicationObjSpec {
+                pubobjtype: PublicationObjSpecType::PublicationobjContinuation,
+                pubtable: Some(Box::new(PublicationTable::default())),
+                ..PublicationObjSpec::default()
+            };
+            need_mut(&mut vv.pubtable)?.relation =
+                Some(Box::new(p.range_var_from_qualified_name($1, $2, @1)?));
+            need_mut(&mut vv.pubtable)?.columns = $3;
+            need_mut(&mut vv.pubtable)?.where_clause = $4;
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    | extended_relation_expr opt_column_list OptWhereClause
+        {
+            let mut vv = PublicationObjSpec {
+                pubobjtype: PublicationObjSpecType::PublicationobjContinuation,
+                pubtable: Some(Box::new(PublicationTable::default())),
+                ..PublicationObjSpec::default()
+            };
+            need_mut(&mut vv.pubtable)?.relation = $1;
+            need_mut(&mut vv.pubtable)?.columns = $2;
+            need_mut(&mut vv.pubtable)?.where_clause = $3;
+            Some(Box::new(vv))
+        }
+    | CURRENT_SCHEMA
+        {
+            Some(Box::new(PublicationObjSpec {
+                pubobjtype: PublicationObjSpecType::PublicationobjContinuation,
+                location: @1,
+                ..PublicationObjSpec::default()
+            }))
+        }
+    ;
+
+%type <List> pub_obj_list
+pub_obj_list
+    : PublicationObjSpec { vec![elem($1)] }
+    | pub_obj_list ',' PublicationObjSpec { append($1, elem($3)) }
+    ;
+
+%type <List> opt_pub_except_clause
+opt_pub_except_clause
+    : EXCEPT '(' TABLE pub_except_obj_list ')' { $4 }
+    | %empty { Vec::new() }
+    ;
+
+%type <PublicationAllObjSpec> PublicationAllObjSpec
+PublicationAllObjSpec
+    : ALL TABLES opt_pub_except_clause
+        {
+            Some(Box::new(PublicationAllObjSpec {
+                pubobjtype: PublicationAllObjType::PublicationAllTables,
+                except_tables: $3,
+                location: @1,
+            }))
+        }
+    | ALL SEQUENCES
+        {
+            Some(Box::new(PublicationAllObjSpec {
+                pubobjtype: PublicationAllObjType::PublicationAllSequences,
+                location: @1,
+                ..PublicationAllObjSpec::default()
+            }))
+        }
+    ;
+
+%type <List> pub_all_obj_type_list
+pub_all_obj_type_list
+    : PublicationAllObjSpec { vec![elem($1)] }
+    | pub_all_obj_type_list ',' PublicationAllObjSpec { append($1, elem($3)) }
+    ;
+
+%type <PublicationObjSpec> PublicationExceptObjSpec
+PublicationExceptObjSpec
+    : relation_expr
+        {
+            let mut vv = PublicationObjSpec {
+                pubobjtype: PublicationObjSpecType::PublicationobjExceptTable,
+                pubtable: Some(Box::new(PublicationTable::default())),
+                ..PublicationObjSpec::default()
+            };
+            need_mut(&mut vv.pubtable)?.except = true;
+            need_mut(&mut vv.pubtable)?.relation = $1;
+            vv.location = @1;
+            Some(Box::new(vv))
+        }
+    ;
+
+%type <List> pub_except_obj_list
+pub_except_obj_list
+    : PublicationExceptObjSpec { vec![elem($1)] }
+    | pub_except_obj_list ',' opt_table PublicationExceptObjSpec { append($1, elem($4)) }
+    ;
+
+%type <Node> AlterPublicationStmt
+AlterPublicationStmt
+    : ALTER PUBLICATION name SET definition
+        {
+            Some(
+                AlterPublicationStmt {
+                    pubname: $3,
+                    options: $5,
+                    ..AlterPublicationStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER PUBLICATION name ADD_P pub_obj_list
+        {
+            Some(
+                AlterPublicationStmt {
+                    pubname: $3,
+                    pubobjects: p.pub_objects($5)?,
+                    action: AlterPublicationAction::ApAddObjects,
+                    ..AlterPublicationStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER PUBLICATION name SET pub_obj_list
+        {
+            Some(
+                AlterPublicationStmt {
+                    pubname: $3,
+                    pubobjects: p.pub_objects($5)?,
+                    action: AlterPublicationAction::ApSetObjects,
+                    ..AlterPublicationStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER PUBLICATION name SET pub_all_obj_type_list
+        {
+            let all = p.pub_all_objects($5)?;
+            Some(
+                AlterPublicationStmt {
+                    pubname: $3,
+                    action: AlterPublicationAction::ApSetObjects,
+                    pubobjects: all.except,
+                    for_all_tables: all.tables,
+                    for_all_sequences: all.sequences,
+                    ..AlterPublicationStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER PUBLICATION name DROP pub_obj_list
+        {
+            Some(
+                AlterPublicationStmt {
+                    pubname: $3,
+                    pubobjects: p.pub_objects($5)?,
+                    action: AlterPublicationAction::ApDropObjects,
+                    ..AlterPublicationStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> CreateSubscriptionStmt
+CreateSubscriptionStmt
+    : CREATE SUBSCRIPTION name CONNECTION Sconst PUBLICATION name_list opt_definition
+        {
+            Some(
+                CreateSubscriptionStmt {
+                    subname: $3,
+                    conninfo: $5,
+                    publication: $7,
+                    options: $8,
+                    ..CreateSubscriptionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | CREATE SUBSCRIPTION name SERVER name PUBLICATION name_list opt_definition
+        {
+            Some(
+                CreateSubscriptionStmt {
+                    subname: $3,
+                    servername: $5,
+                    publication: $7,
+                    options: $8,
+                    ..CreateSubscriptionStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> AlterSubscriptionStmt
+AlterSubscriptionStmt
+    : ALTER SUBSCRIPTION name SET definition
+        {
+            Some(
+                AlterSubscriptionStmt {
+                    kind: AlterSubscriptionType::AlterSubscriptionOptions,
+                    subname: $3,
+                    options: $5,
+                    ..AlterSubscriptionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SUBSCRIPTION name CONNECTION Sconst
+        {
+            Some(
+                AlterSubscriptionStmt {
+                    kind: AlterSubscriptionType::AlterSubscriptionConnection,
+                    subname: $3,
+                    conninfo: $5,
+                    ..AlterSubscriptionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SUBSCRIPTION name SERVER name
+        {
+            Some(
+                AlterSubscriptionStmt {
+                    kind: AlterSubscriptionType::AlterSubscriptionServer,
+                    subname: $3,
+                    servername: $5,
+                    ..AlterSubscriptionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SUBSCRIPTION name REFRESH PUBLICATION opt_definition
+        {
+            Some(
+                AlterSubscriptionStmt {
+                    kind: AlterSubscriptionType::AlterSubscriptionRefreshPublication,
+                    subname: $3,
+                    options: $6,
+                    ..AlterSubscriptionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SUBSCRIPTION name REFRESH SEQUENCES
+        {
+            Some(
+                AlterSubscriptionStmt {
+                    kind: AlterSubscriptionType::AlterSubscriptionRefreshSequences,
+                    subname: $3,
+                    ..AlterSubscriptionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SUBSCRIPTION name ADD_P PUBLICATION name_list opt_definition
+        {
+            Some(
+                AlterSubscriptionStmt {
+                    kind: AlterSubscriptionType::AlterSubscriptionAddPublication,
+                    subname: $3,
+                    publication: $6,
+                    options: $7,
+                    ..AlterSubscriptionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SUBSCRIPTION name DROP PUBLICATION name_list opt_definition
+        {
+            Some(
+                AlterSubscriptionStmt {
+                    kind: AlterSubscriptionType::AlterSubscriptionDropPublication,
+                    subname: $3,
+                    publication: $6,
+                    options: $7,
+                    ..AlterSubscriptionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SUBSCRIPTION name SET PUBLICATION name_list opt_definition
+        {
+            Some(
+                AlterSubscriptionStmt {
+                    kind: AlterSubscriptionType::AlterSubscriptionSetPublication,
+                    subname: $3,
+                    publication: $6,
+                    options: $7,
+                    ..AlterSubscriptionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SUBSCRIPTION name ENABLE_P
+        {
+            Some(
+                AlterSubscriptionStmt {
+                    kind: AlterSubscriptionType::AlterSubscriptionEnabled,
+                    subname: $3,
+                    options: vec![def_elem("enabled", Some(Node::Boolean(true)), @1).into()],
+                    ..AlterSubscriptionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SUBSCRIPTION name DISABLE_P
+        {
+            Some(
+                AlterSubscriptionStmt {
+                    kind: AlterSubscriptionType::AlterSubscriptionEnabled,
+                    subname: $3,
+                    options: vec![def_elem("enabled", Some(Node::Boolean(false)), @1).into()],
+                    ..AlterSubscriptionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SUBSCRIPTION name SKIP definition
+        {
+            Some(
+                AlterSubscriptionStmt {
+                    kind: AlterSubscriptionType::AlterSubscriptionSkip,
+                    subname: $3,
+                    options: $5,
+                    ..AlterSubscriptionStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> DropSubscriptionStmt
+DropSubscriptionStmt
+    : DROP SUBSCRIPTION name opt_drop_behavior
+        {
+            Some(
+                DropSubscriptionStmt {
+                    subname: $3,
+                    behavior: $4,
+                    ..DropSubscriptionStmt::default()
+                }
+                .into(),
+            )
+        }
+    | DROP SUBSCRIPTION IF_P EXISTS name opt_drop_behavior
+        { Some(DropSubscriptionStmt { subname: $5, missing_ok: true, behavior: $6 }.into()) }
+    ;
+
+%type <Node> RuleStmt
+RuleStmt
+    : CREATE opt_or_replace RULE name AS ON event TO qualified_name where_clause DO opt_instead RuleActionList
+        {
+            Some(
+                RuleStmt {
+                    replace: $2,
+                    relation: $9,
+                    rulename: $4,
+                    where_clause: $10,
+                    event: enum_of($7)?,
+                    instead: $12,
+                    actions: $13,
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <List> RuleActionList
+RuleActionList
+    : NOTHING { Vec::new() }
+    | RuleActionStmt { vec![$1.unwrap_or_default()] }
+    | '(' RuleActionMulti ')' { $2 }
+    ;
+
+%type <List> RuleActionMulti
+RuleActionMulti
+    : RuleActionMulti ';' RuleActionStmtOrEmpty
+        { if $3.is_some() { append($1.clone(), $3.unwrap_or_default()) } else { $1 } }
+    | RuleActionStmtOrEmpty { if $1.is_some() { vec![$1.unwrap_or_default()] } else { Vec::new() } }
+    ;
+
+%type <Node> RuleActionStmt
+RuleActionStmt
+    : SelectStmt
+    | InsertStmt
+    | UpdateStmt
+    | DeleteStmt
+    | NotifyStmt
+    ;
+
+%type <Node> RuleActionStmtOrEmpty
+RuleActionStmtOrEmpty
+    : RuleActionStmt { $1 }
+    | %empty { None }
+    ;
+
+%type <Int> event
+event
+    : SELECT { CmdType::CmdSelect as i32 }
+    | UPDATE { CmdType::CmdUpdate as i32 }
+    | DELETE_P { CmdType::CmdDelete as i32 }
+    | INSERT { CmdType::CmdInsert as i32 }
+    ;
+
+%type <Bool> opt_instead
+opt_instead
+    : INSTEAD { true }
+    | ALSO { false }
+    | %empty { false }
+    ;

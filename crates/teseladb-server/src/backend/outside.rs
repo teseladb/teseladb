@@ -427,6 +427,37 @@ impl ServerBackend {
         marks
     }
 
+    /// Whether the views of `ranges` (each range with the core of this node that leads it) serve now a command
+    /// that begins at `at`, its own mark (005 FR-044, [`RangeView::serves_command`]), and hold what the session's
+    /// transactions wrote in their ranges. `None` when a range has no view here. Each read of the command asks
+    /// its view again ([`ServerBackend::view_at`]): this look is for the count of the commands.
+    pub(crate) fn views_hold_command(
+        &mut self,
+        ranges: &[(GroupId, usize)],
+        at: Hlc,
+    ) -> Option<bool> {
+        let origin = self.h.origin;
+        let mut held = true;
+        // The cursor a command leaves keeps its mark for its `getMore`s, which the views serve up to their closed
+        // marks: the cores close their idle ranges at the clock while commands ask (025 FR-023, FR-084).
+        for &(_, core) in ranges {
+            if let Some(v) = self.h.views.get(core) {
+                v.ask_closed();
+            }
+        }
+        for &(g, core) in ranges {
+            // No read is declined here: the declines are counted where the reads are.
+            let view = self.h.views.get(core).and_then(|v| v.get(g))?;
+            let now = || {
+                let since = Instant::now().saturating_duration_since(origin);
+                Nanos(u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
+            };
+            held &= self.across.holds(g, view.applied_mark())
+                && view.serves_command(&view.begin(), at, now);
+        }
+        Some(held)
+    }
+
     fn view_for_scan(&mut self, core: usize, g: GroupId) -> Option<(Arc<RangeView>, Begun)> {
         let views = &self.h.views;
         let look = || unviewed(views.get(core).and_then(|v| v.get(g)));
@@ -467,6 +498,11 @@ impl ServerBackend {
         if at.is_none() {
             return self.view_for_scan(core, g);
         }
+        // The command's own mark (005 FR-044) says nothing of the writes outside a transaction: the view has
+        // to hold those answered before this read began, as for a scan that begins now.
+        if self.own_mark {
+            return self.view_for_scan(core, g).filter(|(view, begun)| view.holds(begun));
+        }
         let views = self.h.views.get(core);
         // A read at a fixed mark (a statement's) wants the views closed above what they applied.
         if let Some(v) = views {
@@ -505,6 +541,50 @@ impl ServerBackend {
         };
         self.tally(core, g, at);
         Some(value)
+    }
+
+    /// The document under `key` as it stood at `at`, the mark the command fixed over several ranges
+    /// (005 FR-044), read on this thread from the view of its range (`Some(None)`: none); `None`
+    /// when the view does not serve that mark or the key, and the read goes on as a scan.
+    pub(super) fn read_outside_at(
+        &mut self,
+        key: &[u8],
+        concern: ReadConcern,
+        at: Hlc,
+    ) -> Option<Option<Vec<u8>>> {
+        let (g, core) = unrouted(self.h.routes.route_of(&mut self.outside.routes, key))?;
+        let core = usize::from(core);
+        let (view, _) = self.view_at(core, g, Some(at))?;
+        if self.outside.caches.len() <= core {
+            self.outside.caches.resize_with(core + 1, ViewCache::default);
+        }
+        let origin = self.h.origin;
+        for _ in 0..=MAX_BLOCKS {
+            let now = || {
+                let since = Instant::now().saturating_duration_since(origin);
+                Nanos(u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
+            };
+            let at = self.at_of(at);
+            match view.read_at(&mut self.outside.caches[core], key, at, now, concern) {
+                // A version that only serves the history is no document, as in the core's reads.
+                FastRead::Found { value, .. } => {
+                    self.tally(core, g, Instant::now());
+                    return Some(value.filter(|(t, _)| *t != HISTORY_VALUE).map(|(_, v)| v));
+                }
+                FastRead::Need(need) => {
+                    let supplied = self.h.data_dir.as_deref().is_some_and(|dir| {
+                        block(&mut self.outside.files, dir, &need)
+                            .is_some_and(|bytes| view.lsm().supply(&need, &bytes).is_ok())
+                    });
+                    if !supplied {
+                        Decline::Blocks.count();
+                        return None;
+                    }
+                }
+                FastRead::Core => return None,
+            }
+        }
+        None
     }
 
     /// The encoded result of `op` answered on this thread when its documents are absent and it

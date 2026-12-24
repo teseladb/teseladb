@@ -545,6 +545,8 @@ fn start(f: &Fixture, log: &std::path::Path, extra: &[&str]) -> std::process::Ch
         "0",
         "--sql-port",
         "0",
+        "--bi-port",
+        "0",
         "--flight-port",
         "0",
         "--enableEncryption",

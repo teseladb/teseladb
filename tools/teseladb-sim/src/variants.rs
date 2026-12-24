@@ -65,6 +65,9 @@ variants!(
     // A capped insert that evicts only past `max`: the `special-collections` workload's next read
     // finds the collection over `size` with several documents (015 T010).
     ("capped_exceeds_size", "capped", Default, 1000),
+    // A transaction of SQL commits above the mark its reads were validated up to (033 FR-003): someone wrote what it read
+    // in between, and `rel-txn` finds a cycle between serializable ones: seed 2, and 126 of the first 300 (24-12-2026).
+    ("commit_above_validated", "snapshot-isolation", Default, 1000),
     // A commit below a push (008 T024): `splits` reads at a mark above the commit and misses the
     // write (`intents`, seed 7 on main 842d14f). Seed 1 of `txn-append` finds it first: two
     // transactions close a cycle (`snapshot-isolation`, G-SI; measured 04-11-2026 with the
@@ -237,6 +240,11 @@ variants!(
     // A recovery that answers «aborted» for a record that does not exist and leaves none (008):
     // the transaction's coordinator, whose first write comes after it, begins and commits it.
     ("record_not_fenced", "txn_recovery", Default, 1000),
+    // The reads that a transaction of SQL validates leave no mark, neither in the clock of the leader nor in the cache of
+    // the range (033 FR-003): whoever writes them later commits below, and `rel-txn` finds a cycle between serializable
+    // ones: seed 46, and 3 of the first 300 (24-12-2026). Without only one of the two the writes still go above, so that
+    // is no variant.
+    ("refresh_leaves_no_mark", "snapshot-isolation", Default, 1000),
     ("release_log_before_flush", "lsm", Default, 1000),
     // A resharding that renames without the writes after its last read of the history (018
     // T002): the `reshard` workload reads a value of the old order the copy never took.
@@ -257,6 +265,9 @@ variants!(
     ("resolve_before_durable_commit", "snapshot-isolation", Default, 1000),
     ("resolved_intent_reappears", "lsm", Default, 1000),
     ("rollback_unrecorded", "rollback", Default, 1000),
+    // A change of a row does not look at whether the row is still the one it was worked out from (033 FR-001): two
+    // appends to one list in `rel-txn` leave only the last one: seed 1, and 242 of the first 300 (24-12-2026).
+    ("row_check_skipped", "snapshot-isolation", Default, 1000),
     // A search that answers before its segments reach its mark (011 T018): the `search` workload
     // finds an answer below the mark the search asked for.
     ("search_without_wait", "search_results", Default, 1000),

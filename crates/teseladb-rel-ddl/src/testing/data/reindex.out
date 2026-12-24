@@ -1,0 +1,64 @@
+> create table t (a int primary key, b int);
+> create index t_b on t (b);
+> create table e (a int);
+> create table p (a int, b int) partition by list (a);
+> create index p_b on p (b);
+> create sequence q;
+> create table x1 (a text);
+> create table x2 (a varchar(10));
+> create table x3 (a varchar(600));
+> reindex table x1;
+> reindex table x2;
+NOTICE:  table "x2" has no indexes to reindex
+> reindex table x3;
+> reindex index t_b;
+> reindex table t;
+> reindex table e;
+NOTICE:  table "e" has no indexes to reindex
+> reindex (verbose false) table t;
+> reindex (nope) table t;
+ERROR:  unrecognized REINDEX option "nope"
+> reindex (concurrently maybe) table t;
+ERROR:  concurrently requires a Boolean value
+> reindex index t;
+ERROR:  "t" is not an index
+> reindex index nope;
+ERROR:  relation "nope" does not exist
+> reindex table nope;
+ERROR:  relation "nope" does not exist
+> reindex table t_b;
+ERROR:  "t_b" is not a table or materialized view
+> reindex table q;
+ERROR:  "q" is not a table or materialized view
+> reindex table p;
+ERROR:  REINDEX TABLE cannot run inside a transaction block
+> reindex index p_b;
+ERROR:  REINDEX INDEX cannot run inside a transaction block
+> reindex (concurrently) table t;
+ERROR:  REINDEX CONCURRENTLY cannot run inside a transaction block
+> reindex schema lane;
+ERROR:  REINDEX SCHEMA cannot run inside a transaction block
+> reindex system;
+ERROR:  REINDEX SYSTEM cannot run inside a transaction block
+> reindex database lane031;
+ERROR:  REINDEX DATABASE cannot run inside a transaction block
+> reindex (tablespace nope) table t;
+ERROR:  tablespace "nope" does not exist
+> reindex (tablespace pg_global) table t;
+ERROR:  only shared relations can be placed in pg_global tablespace
+> reindex (tablespace pg_default) table t;
+> reindex (tablespace pg_global) table pg_class;
+ERROR:  cannot move system relation "pg_class_oid_index"
+> \rel t
+rel r|p|heap|2|0|
+col a|integer||nl|0|p|||||0|
+col b|integer||l|0|p|||||0|
+con t_a_not_null|n|lve|0|1|
+con t_pkey|p|lven|0|1|
+ind t_b|i|btree|ivr|2|1|int4_ops|-|0|||b integer
+ind t_pkey|i|btree|upivr|1|1|int4_ops|-|0|||a integer
+dep constraint t_a_not_null on table t -> column a of table t a
+dep constraint t_pkey on table t -> column a of table t a
+dep index t_b -> column b of table t a
+dep index t_pkey -> constraint t_pkey on table t i
+dep table t -> schema lane n

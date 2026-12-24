@@ -1,0 +1,296 @@
+//! The ranges as the store of rows sees them (032 `Kv`), over the transaction of a session (033 FR-016).
+
+mod changes;
+mod columns;
+mod sample;
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use teseladb_range::pushdown::Program;
+use teseladb_range::rows::LockMode;
+use teseladb_rel_core::services::{Direction, RowLock, WaitPolicy};
+use teseladb_rel_core::{SqlError, SqlResult};
+use teseladb_rel_store::index::derived::Derived;
+use teseladb_rel_store::kv::{
+    Expect, Kept, Kv, KvChanges, KvCursor, KvPages, KvPieces, KvSample, KvValue, KvWrite,
+    LockOutcome, Place, ReadAt, ScanOpts, See, Span, SpanStats, Version, WriteBatch, choose,
+};
+
+use crate::client::{Client, Mark, Name, Put, Value, Waits, Wants, Written, dependencies};
+use crate::port::Cluster;
+use crate::service::{Given, Timeouts};
+use changes::Changes;
+use columns::{Pieces, Worked};
+use sample::Several;
+
+/// The most rows a scan asks for at a time.
+const PAGE: usize = 1_000;
+/// How many it asks for first when nobody said how many will be read.
+const FIRST_PAGE: usize = 100;
+
+/// The ranges, for one session.
+pub struct TxnKv {
+    cluster: Rc<dyn Cluster>,
+    client: Rc<RefCell<Client>>,
+    given: Rc<RefCell<Given>>,
+    timeouts: Rc<Cell<Timeouts>>,
+}
+
+fn mode(lock: RowLock) -> LockMode {
+    match lock {
+        RowLock::KeyShare => LockMode::KeyShare,
+        RowLock::Share => LockMode::Share,
+        RowLock::NoKeyUpdate => LockMode::NoKeyUpdate,
+        RowLock::Update => LockMode::Update,
+    }
+}
+
+fn found(v: Value) -> KvValue {
+    KvValue { bytes: Rc::from(v.bytes), version: Version(v.name.0), pending: v.pending }
+}
+
+/// The interval of one key.
+fn only(key: &[u8]) -> Vec<u8> {
+    [key, &[0]].concat()
+}
+
+impl TxnKv {
+    /// The ranges for a transaction, whose snapshots are in `given`.
+    pub(crate) fn new(
+        cluster: Rc<dyn Cluster>,
+        client: Rc<RefCell<Client>>,
+        given: Rc<RefCell<Given>>,
+        timeouts: Rc<Cell<Timeouts>>,
+    ) -> TxnKv {
+        TxnKv { cluster, client, given, timeouts }
+    }
+
+    fn waits(&self, wait: WaitPolicy) -> Waits {
+        self.timeouts.get().waits(wait)
+    }
+
+    /// Whether a row that is there now was missing when the transaction read its key: it cannot commit, and hears of that
+    /// before it hears of a duplicate.
+    fn missed(&self, key: &[u8], now: &Value) -> SqlResult<bool> {
+        let given = self.given.borrow();
+        let Some(first) = given.first.clone().filter(|m| given.validated && m.has_read(key)) else {
+            return Ok(false);
+        };
+        let read = self.client.borrow_mut().get(&first, None, &[key.to_vec()])?.pop().flatten();
+        Ok(read.is_none_or(|v| v.name != now.name))
+    }
+
+    /// The mark of a read: the one of a snapshot, which moves with it, or one of before.
+    fn mark(&self, at: ReadAt) -> Rc<Mark> {
+        self.given.borrow().mark(at.mark).unwrap_or_else(|| Mark::of(at.mark))
+    }
+}
+
+impl Kv for TxnKv {
+    fn derived(&mut self) -> Option<Rc<Derived>> {
+        self.cluster.derived()
+    }
+
+    fn get(&mut self, key: &[u8], at: ReadAt) -> SqlResult<Option<KvValue>> {
+        Ok(self.get_many(&[key.to_vec()], at)?.pop().flatten())
+    }
+
+    fn get_many(&mut self, keys: &[Vec<u8>], at: ReadAt) -> SqlResult<Vec<Option<KvValue>>> {
+        let mut client = self.client.borrow_mut();
+        if at.see == See::Snapshot {
+            let values = client.get(&self.mark(at), Some(at.order), keys)?;
+            return Ok(values.into_iter().map(|v| v.map(found)).collect());
+        }
+        let last = |key: &Vec<u8>| {
+            let (mut rows, _) = client.latest((key, &only(key)), 1, at.see == See::Dirty)?;
+            Ok(rows.pop().map(|(_, v)| found(v)))
+        };
+        keys.iter().map(last).collect()
+    }
+
+    fn scan(&mut self, span: Span, at: ReadAt, opts: ScanOpts) -> SqlResult<Box<dyn KvCursor>> {
+        let asked = usize::try_from(opts.limit).unwrap_or(PAGE);
+        let page = if asked == 0 { FIRST_PAGE } else { asked.min(PAGE) };
+        let left = Some(span).filter(|s| !s.is_empty());
+        Ok(Box::new(Cursor {
+            client: self.client.clone(),
+            mark: self.mark(at),
+            at,
+            backward: opts.direction == Direction::Backward,
+            page,
+            left,
+            rows: VecDeque::new(),
+        }))
+    }
+
+    fn scan_columns(&mut self, span: Span, at: ReadAt) -> SqlResult<Option<Box<dyn KvPieces>>> {
+        if at.see != See::Snapshot {
+            return Ok(None);
+        }
+        let mut pieces = Pieces::new(self.client.clone(), self.mark(at), at, span);
+        // The first ones say whether the ranges give them so.
+        Ok(pieces.read()?.then(|| Box::new(pieces) as Box<dyn KvPieces>))
+    }
+
+    fn work(
+        &mut self,
+        span: Span,
+        at: ReadAt,
+        program: &Rc<Program>,
+    ) -> SqlResult<Option<Box<dyn KvPages>>> {
+        if at.see != See::Snapshot {
+            return Ok(None);
+        }
+        let mut worked = Worked::new(self.client.clone(), (self.mark(at), at), span, program);
+        Ok(worked.read()?.then(|| Box::new(worked) as Box<dyn KvPages>))
+    }
+
+    fn changes(
+        &mut self,
+        span: Span,
+        since: Kept,
+        at: ReadAt,
+    ) -> SqlResult<Option<Box<dyn KvChanges>>> {
+        let mark = self.mark(at);
+        if since.seen > mark.ts() {
+            return Ok(None);
+        }
+        let mut changes = Changes::new(self.client.clone(), (mark, at), span, since.from);
+        Ok(changes.read()?.then(|| Box::new(changes) as Box<dyn KvChanges>))
+    }
+
+    fn write(&mut self, batch: WriteBatch) -> SqlResult<KvWrite> {
+        let put = |op: teseladb_rel_store::kv::Op| Put {
+            key: op.key,
+            value: op.value.map(|v| v.to_vec()),
+            wants: match op.expect {
+                Expect::Any => Wants::Any,
+                Expect::Absent => Wants::Absent,
+                Expect::Version(v) => Wants::Name(Name(v.0)),
+            },
+            mode: mode(op.lock),
+        };
+        let puts: Vec<Put> = batch.ops.into_iter().map(put).collect();
+        let (orders, waits) = (self.given.borrow().orders(), self.waits(batch.wait));
+        let written = self.client.borrow_mut().write(&puts, &orders, waits)?;
+        Ok(match written {
+            Written::Done(name) => KvWrite::Done(Version(name.0)),
+            Written::Exists { at, value } if self.missed(&puts[at].key, &value)? => {
+                return Err(dependencies());
+            }
+            Written::Exists { at, value } => KvWrite::Exists { op: at, value: found(value) },
+            Written::Changed { at, value, own } => {
+                KvWrite::Changed { op: at, value: value.map(found), own }
+            }
+            Written::Blocked { at } => KvWrite::Blocked { op: at },
+        })
+    }
+
+    fn lock(
+        &mut self,
+        keys: &[Vec<u8>],
+        _: ReadAt,
+        lock: RowLock,
+        wait: WaitPolicy,
+    ) -> SqlResult<Vec<LockOutcome>> {
+        let got = self.client.borrow_mut().lock(keys, mode(lock), self.waits(wait))?;
+        let outcome = |held| if held { LockOutcome::Locked } else { LockOutcome::Blocked };
+        Ok(got.into_iter().map(outcome).collect())
+    }
+
+    fn wait_for(&mut self, _: ReadAt, txn: u64, wait: WaitPolicy) -> SqlResult<bool> {
+        self.client.borrow_mut().wait_for(txn, self.waits(wait))
+    }
+
+    fn reserve(&mut self, key: &[u8], count: u64) -> SqlResult<u64> {
+        let cache = u32::try_from(count)
+            .map_err(|_| SqlError::internal(format!("cannot reserve {count} numbers at once")))?;
+        self.client.borrow_mut().reserve(key, cache)
+    }
+
+    fn clear(&mut self, span: Span) -> SqlResult<()> {
+        self.cluster.clear((&span.start, &span.end))
+    }
+
+    fn place(&mut self, _: ReadAt) -> SqlResult<Place> {
+        let orders = self.given.borrow().orders();
+        let mut client = self.client.borrow_mut();
+        Ok(Place {
+            txn: client.xid()?,
+            order: client.orders.take()?,
+            keep: Some(client.orders.keep(orders)),
+        })
+    }
+
+    fn sample(&mut self, span: Span, at: ReadAt, how: (usize, u64)) -> SqlResult<KvSample> {
+        let chosen = sample::pieces(&*self.cluster, &span, how)?;
+        let open = |span| self.scan(span, at, ScanOpts::default());
+        let sample = choose(&mut Several { spans: chosen.spans, open, at: None }, how)?;
+        Ok(KvSample { total: (sample.total * chosen.each).round(), ..sample })
+    }
+
+    fn stats(&mut self, span: &Span) -> SqlResult<SpanStats> {
+        let held = self.cluster.held((&span.start, &span.end))?;
+        Ok(SpanStats { leaders: held.leaders, keys: held.keys, bytes: held.bytes })
+    }
+}
+
+/// A scan: it asks for the next rows when it has given the ones it had.
+struct Cursor {
+    client: Rc<RefCell<Client>>,
+    mark: Rc<Mark>,
+    at: ReadAt,
+    backward: bool,
+    page: usize,
+    left: Option<Span>,
+    rows: VecDeque<(Vec<u8>, Value)>,
+}
+
+impl Cursor {
+    /// Reads the next rows of what is left.
+    fn read(&mut self, span: Span) -> SqlResult<()> {
+        let mut client = self.client.borrow_mut();
+        let ends = (span.start.as_slice(), span.end.as_slice());
+        if self.at.see == See::Snapshot {
+            let order = Some(self.at.order);
+            let (rows, next) = client.scan(&self.mark, order, ends, self.page, self.backward)?;
+            self.rows.extend(rows);
+            self.left = next.map(|k| match self.backward {
+                true => Span { start: span.start, end: k },
+                false => Span { start: k, end: span.end },
+            });
+            self.page = self.page.saturating_mul(2).min(PAGE);
+            return Ok(());
+        }
+        // The last state is only read forward.
+        let dirty = self.at.see == See::Dirty;
+        let mut start = Some(span.start);
+        while let Some(from) = start {
+            let (rows, next) = client.latest((&from, &span.end), PAGE as u32, dirty)?;
+            self.rows.extend(rows);
+            start = next;
+            if !self.backward && !self.rows.is_empty() {
+                break;
+            }
+        }
+        if self.backward {
+            self.rows.make_contiguous().reverse();
+        }
+        self.left = start.map(|start| Span { start, end: span.end });
+        Ok(())
+    }
+}
+
+impl KvCursor for Cursor {
+    fn next(&mut self) -> SqlResult<Option<(Vec<u8>, KvValue)>> {
+        while self.rows.is_empty() {
+            match self.left.take() {
+                Some(span) => self.read(span)?,
+                None => return Ok(None),
+            }
+        }
+        Ok(self.rows.pop_front().map(|(k, v)| (k, found(v))))
+    }
+}

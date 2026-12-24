@@ -477,7 +477,7 @@ speaks and a failure into a SQLSTATE or a gRPC status.
   `batchSize`, read concern and preference; rows as documents with one key per column under the cursor namespace
   `$cmd.sql`, followed by `getMore` and `killCursors`. With `arrow: true` the rows come as Arrow stream messages.
   Column types map to BSON types as `contracts/sql-command.md` says (FR-042).
-- BI port. `--sql-port` (27300) on the addresses of `--sql-bind` (`sql/listener.rs`). The state machine is
+- BI port. `--bi-port` (27300) on the addresses of `--sql-bind` (`sql/listener.rs`). The state machine is
   `teseladb-sqlwire`; `sql/bi.rs` is its engine. TLS is asked for in clear and run over the same socket;
   SCRAM-SHA-256 and SCRAM-SHA-256-PLUS check the user's credentials; a cancellation names its connection by a 64-bit
   key compared in constant time. The catalogue tables and functions the tools read when they connect are

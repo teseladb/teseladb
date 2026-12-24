@@ -1,0 +1,749 @@
+CREATE SCHEMA collate_tests;
+%=
+%%
+SET search_path = collate_tests;
+%=
+%%
+CREATE TABLE collate_test1 (
+    a int,
+    b text COLLATE "C" NOT NULL
+);
+%=
+%%
+CREATE TABLE collate_test_fail (
+    a int COLLATE "C",
+    b text
+);
+%=
+!42804 collations are not supported by type integer
+%%
+CREATE TABLE collate_test_like (
+    LIKE collate_test1
+);
+%=
+%%
+CREATE TABLE collate_test2 (
+    a int,
+    b text COLLATE "POSIX"
+);
+%=
+%%
+INSERT INTO collate_test1 VALUES (1, 'abc'), (2, 'Abc'), (3, 'bbc'), (4, 'ABD');
+%=
+%%
+INSERT INTO collate_test2 SELECT * FROM collate_test1;
+%=
+%%
+SELECT * FROM collate_test1 WHERE b COLLATE "C" >= 'abc';
+%=
+1|abc
+3|bbc
+%%
+SELECT * FROM collate_test1 WHERE b >= 'abc' COLLATE "C";
+%=
+1|abc
+3|bbc
+%%
+SELECT * FROM collate_test1 WHERE b COLLATE "C" >= 'abc' COLLATE "C";
+%=
+1|abc
+3|bbc
+%%
+SELECT * FROM collate_test1 WHERE b COLLATE "C" >= 'bbc' COLLATE "POSIX";
+%=
+!42P21 collation mismatch between explicit collations "C" and "POSIX"
+%%
+CREATE DOMAIN testdomain_p AS text COLLATE "POSIX";
+%=
+%%
+CREATE DOMAIN testdomain_i AS int COLLATE "POSIX";
+%=
+!42804 collations are not supported by type integer
+%%
+CREATE TABLE collate_test4 (
+    a int,
+    b testdomain_p
+);
+%=
+%%
+INSERT INTO collate_test4 SELECT * FROM collate_test1;
+%=
+%%
+SELECT a, b FROM collate_test4 ORDER BY b;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+CREATE TABLE collate_test5 (
+    a int,
+    b testdomain_p COLLATE "C"
+);
+%=
+%%
+INSERT INTO collate_test5 SELECT * FROM collate_test1;
+%=
+%%
+SELECT a, b FROM collate_test5 ORDER BY b;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+SELECT a, b FROM collate_test1 ORDER BY b;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+SELECT a, b FROM collate_test2 ORDER BY b;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+SELECT a, b FROM collate_test1 ORDER BY b COLLATE "C";
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+SELECT * FROM collate_test1 ORDER BY b;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+SELECT * FROM collate_test2 ORDER BY b;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+SELECT 'bbc' COLLATE "C" > 'Abc' COLLATE "C" AS "true";
+%=
+t
+%%
+SELECT 'bbc' COLLATE "POSIX" < 'Abc' COLLATE "POSIX" AS "false";
+%=
+f
+%%
+CREATE TABLE collate_test10 (
+    a int,
+    x text COLLATE "C",
+    y text COLLATE "POSIX"
+);
+%=
+%%
+INSERT INTO collate_test10 VALUES (1, 'hij', 'hij'), (2, 'HIJ', 'HIJ');
+%=
+%%
+SELECT a, lower(x), lower(y), upper(x), upper(y), initcap(x), initcap(y) FROM collate_test10;
+%=
+1|hij|hij|HIJ|HIJ|Hij|Hij
+2|hij|hij|HIJ|HIJ|Hij|Hij
+%%
+SELECT a, lower(x COLLATE "C"), lower(y COLLATE "C") FROM collate_test10;
+%=
+1|hij|hij
+2|hij|hij
+%%
+SELECT a, x, y FROM collate_test10 ORDER BY lower(y), a;
+%=
+1|hij|hij
+2|HIJ|HIJ
+%%
+CREATE VIEW collview1 AS SELECT * FROM collate_test1 WHERE b COLLATE "C" >= 'bbc';
+%=
+%%
+CREATE VIEW collview2 AS SELECT a, b FROM collate_test1 ORDER BY b COLLATE "C";
+%=
+%%
+CREATE VIEW collview3 AS SELECT a, lower((x || x) COLLATE "POSIX") FROM collate_test10;
+%=
+%%
+SELECT table_name, view_definition FROM information_schema.views
+  WHERE table_name LIKE 'collview%' ORDER BY 1;
+%=
+collview1| SELECT a,
+    b
+   FROM collate_test1
+  WHERE ((b COLLATE "C") >= 'bbc'::text);
+collview2| SELECT a,
+    b
+   FROM collate_test1
+  ORDER BY (b COLLATE "C");
+collview3| SELECT a,
+    lower(((x || x) COLLATE "POSIX")) AS lower
+   FROM collate_test10;
+%%
+SELECT a, coalesce(b, 'foo') FROM collate_test1 ORDER BY 2;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+SELECT a, coalesce(b, 'foo') FROM collate_test2 ORDER BY 2;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+SELECT a, lower(coalesce(x, 'foo')), lower(coalesce(y, 'foo')) FROM collate_test10;
+%=
+1|hij|hij
+2|hij|hij
+%%
+SELECT a, b, greatest(b, 'CCC') FROM collate_test1 ORDER BY 3;
+%=
+2|Abc|CCC
+4|ABD|CCC
+1|abc|abc
+3|bbc|bbc
+%%
+SELECT a, b, greatest(b, 'CCC') FROM collate_test2 ORDER BY 3;
+%=
+2|Abc|CCC
+4|ABD|CCC
+1|abc|abc
+3|bbc|bbc
+%%
+SELECT a, x, y, lower(greatest(x, 'foo')), lower(greatest(y, 'foo')) FROM collate_test10;
+%=
+1|hij|hij|hij|hij
+2|HIJ|HIJ|foo|foo
+%%
+SELECT a, nullif(b, 'abc') FROM collate_test1 ORDER BY 2;
+%=
+4|ABD
+2|Abc
+3|bbc
+1|<null>
+%%
+SELECT a, nullif(b, 'abc') FROM collate_test2 ORDER BY 2;
+%=
+4|ABD
+2|Abc
+3|bbc
+1|<null>
+%%
+SELECT a, lower(nullif(x, 'foo')), lower(nullif(y, 'foo')) FROM collate_test10;
+%=
+1|hij|hij
+2|hij|hij
+%%
+SELECT a, CASE b WHEN 'abc' THEN 'abcd' ELSE b END FROM collate_test1 ORDER BY 2;
+%=
+4|ABD
+2|Abc
+1|abcd
+3|bbc
+%%
+SELECT a, CASE b WHEN 'abc' THEN 'abcd' ELSE b END FROM collate_test2 ORDER BY 2;
+%=
+4|ABD
+2|Abc
+1|abcd
+3|bbc
+%%
+CREATE DOMAIN testdomain AS text;
+%=
+%%
+SELECT a, b::testdomain FROM collate_test1 ORDER BY 2;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+SELECT a, b::testdomain FROM collate_test2 ORDER BY 2;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+SELECT a, b::testdomain_p FROM collate_test2 ORDER BY 2;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+SELECT a, lower(x::testdomain), lower(y::testdomain) FROM collate_test10;
+%=
+1|hij|hij
+2|hij|hij
+%%
+SELECT min(b), max(b) FROM collate_test1;
+%=
+ABD|bbc
+%%
+SELECT min(b), max(b) FROM collate_test2;
+%=
+ABD|bbc
+%%
+SELECT array_agg(b ORDER BY b) FROM collate_test1;
+%=
+{ABD,Abc,abc,bbc}
+%%
+SELECT array_agg(b ORDER BY b) FROM collate_test2;
+%=
+{ABD,Abc,abc,bbc}
+%%
+SELECT string_agg(x COLLATE "C", y COLLATE "POSIX") FROM collate_test10;
+%=
+!42P21 collation mismatch between explicit collations "C" and "POSIX"
+%%
+SELECT array_agg(x COLLATE "C" ORDER BY y COLLATE "POSIX") FROM collate_test10;
+%=
+{HIJ,hij}
+%%
+SELECT array_agg(a ORDER BY x COLLATE "C", y COLLATE "POSIX") FROM collate_test10;
+%=
+{2,1}
+%%
+SELECT array_agg(a ORDER BY x||y) FROM collate_test10;
+%=
+!42P21 collation mismatch between implicit collations "C" and "POSIX"
+hint You can choose the collation by applying the COLLATE clause to one or both expressions.
+%%
+SELECT a, b FROM collate_test1 UNION ALL SELECT a, b FROM collate_test1 ORDER BY 2;
+%=
+4|ABD
+4|ABD
+2|Abc
+2|Abc
+1|abc
+1|abc
+3|bbc
+3|bbc
+%%
+SELECT a, b FROM collate_test2 UNION SELECT a, b FROM collate_test2 ORDER BY 2;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+SELECT a, b FROM collate_test2 WHERE a < 4 INTERSECT SELECT a, b FROM collate_test2 WHERE a > 1 ORDER BY 2;
+%=
+2|Abc
+3|bbc
+%%
+SELECT a, b FROM collate_test2 EXCEPT SELECT a, b FROM collate_test2 WHERE a < 2 ORDER BY 2;
+%=
+4|ABD
+2|Abc
+3|bbc
+%%
+SELECT a, b FROM collate_test1 UNION ALL SELECT a, b FROM collate_test2 ORDER BY 2;
+%=
+!42P22 could not determine which collation to use for string comparison
+hint Use the COLLATE clause to set the collation explicitly.
+%%
+SELECT a, b FROM collate_test1 UNION ALL SELECT a, b FROM collate_test2;
+%=
+1|abc
+2|Abc
+3|bbc
+4|ABD
+1|abc
+2|Abc
+3|bbc
+4|ABD
+%%
+SELECT a, b FROM collate_test1 UNION SELECT a, b FROM collate_test2 ORDER BY 2;
+%=
+!42P21 collation mismatch between implicit collations "C" and "POSIX"
+hint You can choose the collation by applying the COLLATE clause to one or both expressions.
+%%
+SELECT a, b COLLATE "C" FROM collate_test1 UNION SELECT a, b FROM collate_test2 ORDER BY 2;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+SELECT a, b FROM collate_test1 INTERSECT SELECT a, b FROM collate_test2 ORDER BY 2;
+%=
+!42P21 collation mismatch between implicit collations "C" and "POSIX"
+hint You can choose the collation by applying the COLLATE clause to one or both expressions.
+%%
+SELECT a, b FROM collate_test1 EXCEPT SELECT a, b FROM collate_test2 ORDER BY 2;
+%=
+!42P21 collation mismatch between implicit collations "C" and "POSIX"
+hint You can choose the collation by applying the COLLATE clause to one or both expressions.
+%%
+CREATE TABLE test_u AS SELECT a, b FROM collate_test1 UNION ALL SELECT a, b FROM collate_test2;
+%=
+!42P22 no collation was derived for column "b" with collatable type text
+hint Use the COLLATE clause to set the collation explicitly.
+%%
+select x < y from collate_test10;
+%=
+!42P22 could not determine which collation to use for string comparison
+hint Use the COLLATE clause to set the collation explicitly.
+%%
+select x || y from collate_test10;
+%=
+hijhij
+HIJHIJ
+%%
+select x, y from collate_test10 order by x || y;
+%=
+!42P21 collation mismatch between implicit collations "C" and "POSIX"
+hint You can choose the collation by applying the COLLATE clause to one or both expressions.
+%%
+WITH RECURSIVE foo(x) AS
+   (SELECT x FROM (VALUES('a' COLLATE "C"),('b')) t(x)
+   UNION ALL
+   SELECT (x || 'c') COLLATE "POSIX" FROM foo WHERE length(x) < 10)
+SELECT * FROM foo;
+%=
+!42P21 recursive query "foo" column 1 has collation "C" in non-recursive term but collation "POSIX" overall
+hint Use the COLLATE clause to set the collation of the non-recursive term.
+%%
+SELECT a, b, a < b as lt FROM
+  (VALUES ('a', 'B'), ('A', 'b' COLLATE "C")) v(a,b);
+%=
+a|B|f
+A|b|t
+%%
+SELECT * FROM collate_test10 WHERE (x, y) NOT IN (SELECT y, x FROM collate_test10);
+%=
+!42P22 could not determine which collation to use for string hashing
+hint Use the COLLATE clause to set the collation explicitly.
+%%
+SELECT * FROM collate_test10 WHERE (x COLLATE "POSIX", y COLLATE "C") NOT IN (SELECT y, x FROM collate_test10);
+%=
+%%
+SELECT * FROM collate_test10 WHERE (x, y) NOT IN (SELECT y COLLATE "C", x COLLATE "POSIX" FROM collate_test10);
+%=
+%%
+SELECT CAST('42' AS text COLLATE "C");
+%=
+!42601 syntax error at or near "COLLATE"
+%%
+SELECT a, CAST(b AS varchar) FROM collate_test1 ORDER BY 2;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+SELECT a, CAST(b AS varchar) FROM collate_test2 ORDER BY 2;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+CREATE FUNCTION vc (text) RETURNS text LANGUAGE sql
+    AS 'select $1::varchar';
+%=
+%%
+SELECT a, b FROM collate_test1 ORDER BY a, vc(b);
+%=
+1|abc
+2|Abc
+3|bbc
+4|ABD
+%%
+SELECT * FROM unnest((SELECT array_agg(b ORDER BY b) FROM collate_test1)) ORDER BY 1;
+%=
+ABD
+Abc
+abc
+bbc
+%%
+SELECT * FROM unnest((SELECT array_agg(b ORDER BY b) FROM collate_test2)) ORDER BY 1;
+%=
+ABD
+Abc
+abc
+bbc
+%%
+CREATE FUNCTION dup (anyelement) RETURNS anyelement
+    AS 'select $1' LANGUAGE sql;
+%=
+%%
+SELECT a, dup(b) FROM collate_test1 ORDER BY 2;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+SELECT a, dup(b) FROM collate_test2 ORDER BY 2;
+%=
+4|ABD
+2|Abc
+1|abc
+3|bbc
+%%
+CREATE INDEX collate_test1_idx1 ON collate_test1 (b);
+%=
+%%
+CREATE INDEX collate_test1_idx2 ON collate_test1 (b COLLATE "POSIX");
+%=
+%%
+CREATE INDEX collate_test1_idx3 ON collate_test1 ((b COLLATE "POSIX"));
+%=
+%%
+CREATE INDEX collate_test1_idx4 ON collate_test1 (((b||'foo') COLLATE "POSIX"));
+%=
+%%
+CREATE INDEX collate_test1_idx5 ON collate_test1 (a COLLATE "POSIX");
+%=
+!42804 collations are not supported by type integer
+%%
+CREATE INDEX collate_test1_idx6 ON collate_test1 ((a COLLATE "POSIX"));
+%=
+!42804 collations are not supported by type integer
+%%
+SELECT relname, pg_get_indexdef(oid) FROM pg_class WHERE relname LIKE 'collate_test%_idx%' ORDER BY 1;
+%=
+collate_test1_idx1|CREATE INDEX collate_test1_idx1 ON collate_tests.collate_test1 USING btree (b)
+collate_test1_idx2|CREATE INDEX collate_test1_idx2 ON collate_tests.collate_test1 USING btree (b COLLATE "POSIX")
+collate_test1_idx3|CREATE INDEX collate_test1_idx3 ON collate_tests.collate_test1 USING btree (b COLLATE "POSIX")
+collate_test1_idx4|CREATE INDEX collate_test1_idx4 ON collate_tests.collate_test1 USING btree (((b || 'foo'::text)) COLLATE "POSIX")
+%%
+SET enable_seqscan TO 0;
+%=
+%%
+SET enable_hashjoin TO 0;
+%=
+%%
+SET enable_nestloop TO 0;
+%=
+%%
+CREATE TABLE collate_test20 (f1 text COLLATE "C" PRIMARY KEY);
+%=
+%%
+INSERT INTO collate_test20 VALUES ('foo'), ('bar');
+%=
+%%
+CREATE TABLE collate_test21 (f2 text COLLATE "POSIX" REFERENCES collate_test20);
+%=
+%%
+INSERT INTO collate_test21 VALUES ('foo'), ('bar');
+%=
+%%
+INSERT INTO collate_test21 VALUES ('baz');
+%=
+!23503 insert or update on table "collate_test21" violates foreign key constraint "collate_test21_f2_fkey"
+detail Key (f2)=(baz) is not present in table "collate_test20".
+SCHEMA NAME:  collate_tests
+TABLE NAME:  collate_test21
+CONSTRAINT NAME:  collate_test21_f2_fkey
+%%
+CREATE TABLE collate_test22 (f2 text COLLATE "POSIX");
+%=
+%%
+INSERT INTO collate_test22 VALUES ('foo'), ('bar'), ('baz');
+%=
+%%
+ALTER TABLE collate_test22 ADD FOREIGN KEY (f2) REFERENCES collate_test20;
+%=
+!23503 insert or update on table "collate_test22" violates foreign key constraint "collate_test22_f2_fkey"
+detail Key (f2)=(baz) is not present in table "collate_test20".
+SCHEMA NAME:  collate_tests
+TABLE NAME:  collate_test22
+CONSTRAINT NAME:  collate_test22_f2_fkey
+%%
+DELETE FROM collate_test22 WHERE f2 = 'baz';
+%=
+%%
+ALTER TABLE collate_test22 ADD FOREIGN KEY (f2) REFERENCES collate_test20;
+%=
+%%
+RESET enable_seqscan;
+%=
+%%
+RESET enable_hashjoin;
+%=
+%%
+RESET enable_nestloop;
+%=
+%%
+EXPLAIN (COSTS OFF)
+  SELECT * FROM collate_test10 ORDER BY x, y;
+%=
+Sort
+  Sort Key: x COLLATE "C", y COLLATE "POSIX"
+  ->  Seq Scan on collate_test10
+%%
+EXPLAIN (COSTS OFF)
+  SELECT * FROM collate_test10 ORDER BY x DESC, y COLLATE "C" ASC NULLS FIRST;
+%=
+Sort
+  Sort Key: x COLLATE "C" DESC, y COLLATE "C" NULLS FIRST
+  ->  Seq Scan on collate_test10
+%%
+CREATE COLLATION builtin_c ( PROVIDER = builtin, LOCALE = "C" );
+%=
+%%
+SELECT b FROM collate_test1 ORDER BY b COLLATE builtin_c;
+%=
+ABD
+Abc
+abc
+bbc
+%%
+CREATE COLLATION builtin2 ( PROVIDER = builtin );
+%=
+!42P17 parameter "locale" must be specified
+%%
+CREATE COLLATION builtin2 ( PROVIDER = builtin, LOCALE = "en_US" );
+%=
+!42809 invalid locale name "en_US" for builtin provider
+%%
+CREATE COLLATION builtin2 ( PROVIDER = builtin, LC_CTYPE = "C", LC_COLLATE = "C" );
+%=
+!42P17 parameter "locale" must be specified
+%%
+CREATE COLLATION mycoll1 FROM "C";
+%=
+%%
+CREATE COLLATION mycoll2 ( LC_COLLATE = "POSIX", LC_CTYPE = "POSIX" );
+%=
+%%
+CREATE COLLATION mycoll3 FROM "default";
+%=
+!42P17 collation "default" cannot be copied
+%%
+DROP COLLATION mycoll1;
+%=
+%%
+CREATE TABLE collate_test23 (f1 text collate mycoll2);
+%=
+%%
+DROP COLLATION mycoll2;
+%=
+!2BP01 cannot drop collation mycoll2 because other objects depend on it
+detail column f1 of table collate_test23 depends on collation mycoll2
+hint Use DROP ... CASCADE to drop the dependent objects too.
+%%
+CREATE COLLATION case_coll ("Lc_Collate" = "POSIX", "Lc_Ctype" = "POSIX");
+%=
+!42601 collation attribute "Lc_Collate" not recognized
+%%
+CREATE TEMP TABLE vctable (f1 varchar(25));
+%=
+%%
+INSERT INTO vctable VALUES ('foo' COLLATE "C");
+%=
+%%
+SELECT collation for ('foo');
+%=
+<null>
+%%
+SELECT collation for ('foo'::text);
+%=
+"default"
+%%
+SELECT collation for ((SELECT a FROM collate_test1 LIMIT 1));
+%=
+!42804 collations are not supported by type integer
+%%
+SELECT collation for ((SELECT b FROM collate_test1 LIMIT 1));
+%=
+"C"
+%%
+CREATE VIEW collate_on_int AS
+SELECT c1+1 AS c1p FROM
+  (SELECT ('4' COLLATE "C")::INT AS c1) ss;
+%=
+%%
+CREATE COLLATION coll_dup_chk (LC_COLLATE = "POSIX", LC_COLLATE = "NONSENSE", LC_CTYPE = "POSIX");
+%=
+!42601 conflicting or redundant options
+%%
+CREATE COLLATION coll_dup_chk (LC_CTYPE = "POSIX", LC_CTYPE = "NONSENSE", LC_COLLATE = "POSIX");
+%=
+!42601 conflicting or redundant options
+%%
+CREATE COLLATION coll_dup_chk (PROVIDER = icu, PROVIDER = NONSENSE, LC_COLLATE = "POSIX", LC_CTYPE = "POSIX");
+%=
+!42601 conflicting or redundant options
+%%
+CREATE COLLATION case_sensitive (LOCALE = '', LOCALE = "NONSENSE");
+%=
+!42601 conflicting or redundant options
+%%
+CREATE COLLATION coll_dup_chk (DETERMINISTIC = TRUE, DETERMINISTIC = NONSENSE, LOCALE = '');
+%=
+!42601 conflicting or redundant options
+%%
+CREATE COLLATION coll_dup_chk (VERSION = '1', VERSION = "NONSENSE", LOCALE = '');
+%=
+!42601 conflicting or redundant options
+%%
+CREATE COLLATION coll_dup_chk (LC_COLLATE = "POSIX", LC_CTYPE = "POSIX", LOCALE = '');
+%=
+!42601 conflicting or redundant options
+detail LOCALE cannot be specified together with LC_COLLATE or LC_CTYPE.
+%%
+CREATE COLLATION coll_dup_chk (LC_COLLATE = "POSIX", LOCALE = '');
+%=
+!42601 conflicting or redundant options
+detail LOCALE cannot be specified together with LC_COLLATE or LC_CTYPE.
+%%
+CREATE COLLATION coll_dup_chk (LC_CTYPE = "POSIX", LOCALE = '');
+%=
+!42601 conflicting or redundant options
+detail LOCALE cannot be specified together with LC_COLLATE or LC_CTYPE.
+%%
+CREATE COLLATION coll_dup_chk (FROM = "C", VERSION = "1");
+%=
+!42601 conflicting or redundant options
+detail FROM cannot be specified together with any other options.
+%%
+EXPLAIN (COSTS OFF)
+SELECT * FROM pg_class WHERE relname ~ '^pg_class$' COLLATE "POSIX";
+%=
+Index Scan using pg_class_relname_nsp_index on pg_class
+  Index Cond: (relname = 'pg_class'::text)
+  Filter: (relname ~ '^pg_class$'::text COLLATE "POSIX")
+%%
+EXPLAIN (COSTS OFF)
+SELECT * FROM pg_class WHERE relname LIKE 'pg\_class' COLLATE "POSIX";
+%=
+Index Scan using pg_class_relname_nsp_index on pg_class
+  Index Cond: (relname = 'pg_class'::text)
+  Filter: (relname ~~ 'pg\_class'::text COLLATE "POSIX")
+%%
+DROP SCHEMA collate_tests CASCADE;
+%=
+NOTICE drop cascades to 20 other objects
+detail drop cascades to table collate_test1
+drop cascades to table collate_test_like
+drop cascades to table collate_test2
+drop cascades to type testdomain_p
+drop cascades to table collate_test4
+drop cascades to table collate_test5
+drop cascades to table collate_test10
+drop cascades to view collview1
+drop cascades to view collview2
+drop cascades to view collview3
+drop cascades to type testdomain
+drop cascades to function vc(text)
+drop cascades to function dup(anyelement)
+drop cascades to table collate_test20
+drop cascades to table collate_test21
+drop cascades to table collate_test22
+drop cascades to collation builtin_c
+drop cascades to collation mycoll2
+drop cascades to table collate_test23
+drop cascades to view collate_on_int
+%%

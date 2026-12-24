@@ -24,6 +24,7 @@ use teseladb_range::host::{CONTINUES, RangeError, Reply, TxnOp, last_activity};
 use teseladb_range::intents::{
     ABANDONED_AFTER_MS, Push, RecordOp, TxnId, TxnRecord, TxnStatus, record_key,
 };
+use teseladb_range::rows::{RowEnd, RowOp};
 use teseladb_types::GroupId;
 
 use crate::coordinator::{ReqNo, Request, Route};
@@ -31,6 +32,9 @@ use crate::coordinator::{ReqNo, Request, Route};
 /// How long a client transaction's record stays after its last activity: the reference server's
 /// default `logicalSessionTimeoutMinutes`, 30 (measured on 9.0.4).
 pub const SESSION_TTL_MS: u64 = 30 * 60_000;
+/// How long the record of a transaction of SQL stays after its end: whoever lost its connection while it committed asks
+/// `pg_xact_status` what came of it (033 FR-012).
+pub const SQL_RECORD_TTL_MS: u64 = 5 * 60_000;
 
 /// The cut of a removal for a session that has a later transaction: no age is needed.
 const NO_CUT: Hlc = Hlc { physical: u64::MAX, logical: u32::MAX };
@@ -108,6 +112,20 @@ fn keys_of((start, end): &(Vec<u8>, Vec<u8>)) -> Vec<Vec<u8>> {
         k.push(0);
     }
     keys
+}
+
+/// The request that resolves the intents of a finished transaction in some keys. The rows of SQL are released with the
+/// orders the record says were undone (033 FR-009), and the locks go with them.
+fn resolution(rec: &TxnRecord, keys: Vec<Vec<u8>>) -> TxnOp {
+    let Some(sql) = &rec.sql else {
+        let (status, commit_ts) = (rec.status, rec.commit_ts);
+        return TxnOp::ResolveIntents { txn: rec.txn, status, commit_ts, keys };
+    };
+    let end = match rec.status {
+        TxnStatus::Committed => RowEnd::Committed(rec.commit_ts, sql.undone.clone()),
+        TxnStatus::Pending | TxnStatus::Aborted => RowEnd::Aborted,
+    };
+    TxnOp::Rows(Box::new(RowOp::Release { txn: rec.txn, end, keys }))
 }
 
 impl Reaper {
@@ -254,6 +272,7 @@ impl Reaper {
         // landed) may be a client transaction's: it stays as long as a session.
         let internal = r.lsid == 0 && r.read_ts != NEVER_BEGUN;
         let ttl = match internal {
+            true if r.sql.is_some() => SQL_RECORD_TTL_MS,
             true => ABANDONED_AFTER_MS,
             false => self.session_ttl_ms.unwrap_or(SESSION_TTL_MS),
         };
@@ -314,8 +333,7 @@ impl Reaper {
     ) {
         let Some(x) = self.removals.get_mut(&txn) else { return };
         x.waiting += 1;
-        let (status, commit_ts, generation) = (x.rec.status, x.rec.commit_ts, x.generation);
-        let op = TxnOp::ResolveIntents { txn, status, commit_ts, keys };
+        let (op, generation) = (resolution(&x.rec, keys), x.generation);
         self.send(g, op, Step::GcResolve(txn, generation, again));
     }
 
@@ -413,13 +431,7 @@ impl Reaper {
         }
         self.resolving.insert(rec.txn, by_range.len());
         for (g, keys) in by_range {
-            let op = TxnOp::ResolveIntents {
-                txn: rec.txn,
-                status: rec.status,
-                commit_ts: rec.commit_ts,
-                keys,
-            };
-            self.send(g, op, Step::Resolve(rec.txn));
+            self.send(g, resolution(rec, keys), Step::Resolve(rec.txn));
         }
     }
 }
@@ -431,6 +443,7 @@ mod tests {
     use crate::record::SPAN_KEY_BYTES;
     use crate::record::Spans;
     use teseladb_range::intents::ABANDONED_AFTER_MS;
+    use teseladb_range::rows::record::SqlRecord;
 
     struct Two;
 
@@ -463,6 +476,7 @@ mod tests {
             commit_ts: ts(0),
             heartbeat_ts: ts(beat),
             spans: spans.intervals(),
+            sql: None,
         }
     }
 
@@ -548,6 +562,27 @@ mod tests {
     }
 
     #[test]
+    fn the_rows_of_sql_are_released_with_what_was_undone() {
+        let undone = vec![(2, 5)];
+        let sql = Some(Box::new(SqlRecord { undone: undone.clone(), prepared: None }));
+        let rec = TxnRecord {
+            status: TxnStatus::Committed,
+            commit_ts: ts(9),
+            sql,
+            ..record(4, 0, &[b"\x01b"])
+        };
+        let mut r = Reaper::default();
+        r.resolve(&Two, &rec);
+        r.resolve(&Two, &TxnRecord { status: TxnStatus::Aborted, ..rec.clone() });
+        let ops: Vec<TxnOp> = r.take_requests().into_iter().map(|q| q.op).collect();
+        let release = |end| {
+            let keys = vec![b"\x01b".to_vec()];
+            TxnOp::Rows(Box::new(RowOp::Release { txn: TxnId(4), end, keys }))
+        };
+        assert_eq!(ops, [release(RowEnd::Committed(ts(9), undone)), release(RowEnd::Aborted)]);
+    }
+
+    #[test]
     fn a_push_that_finds_it_alive_or_fails_lets_the_next_scan_try_again() {
         let mut r = Reaper::default();
         let now = ts(10_000);
@@ -617,6 +652,19 @@ mod tests {
             commit_ts: ts(at),
             keys: keys.iter().map(|k| k.to_vec()).collect(),
         }
+    }
+
+    #[test]
+    fn the_record_of_sql_stays_to_say_what_came_of_it() {
+        let mut r = Reaper::default();
+        let now = ts(SQL_RECORD_TTL_MS + 100_000);
+        let sql = |txn, at| TxnRecord { sql: Some(Box::default()), ..finished(txn, 0, at, &[]) };
+        r.scan(&Two, now, [sql(1, 100_001), sql(2, 99_999)]);
+        let sent = r.take_requests();
+        assert!(!sent.is_empty());
+        assert!(
+            sent.iter().all(|q| q.op == TxnOp::EndTxn { txn: TxnId(2), op: RecordOp::Resolved })
+        );
     }
 
     #[test]

@@ -24,12 +24,16 @@ pub mod hkdf;
 pub mod hmac;
 pub mod kerberos;
 pub mod modes;
+pub mod modular;
 pub mod pbkdf2;
 pub mod rand;
+pub mod ripemd160;
 pub mod rsa;
 pub mod sha224;
+pub mod sha3;
 pub mod sha512;
+pub mod sm3;
 
 pub use arch::{accelerated, force_portable};
 pub use digest::{Digest, HashAlgorithm, Output};
-pub use teseladb_hash::{Sha1, Sha256, md5, sha1, sha256};
+pub use teseladb_hash::{Md5, Sha1, Sha256, md5, sha1, sha256};

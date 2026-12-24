@@ -1,0 +1,571 @@
+-- case
+create function f1(a int, b text) returns int language sql as 'select 1'
+create function f2(int, int default 5) returns setof int immutable strict leakproof security definer cost 7 rows 9 parallel safe language sql as 'select $1'
+create function f3(a int, out b int, inout c text, variadic d int[]) language plpgsql as 'begin end'
+create function f4(a int) returns table (x int, y text) stable parallel restricted language plpgsql as 'begin end'
+create function f5(variadic "any") returns void language internal as 'pg_num_nonnulls'
+create function f6(anyelement, variadic anyarray) returns anyelement language plpgsql as 'begin end'
+create function f7(out int) language sql as 'select 1'
+create procedure p1(a int, out b int) language plpgsql as 'begin end'
+create procedure p2() language plpgsql as 'begin end'
+create procedure p3(a int default 3, b text default 'x') language plpgsql security definer as 'begin end'
+create function f8() returns trigger language plpgsql as 'begin end'
+create function f9(int4, int4) returns int4 language internal window as 'int4pl'
+create function int4pl(int4, int4) returns int4 language internal as ''
+create function f10(a int default 1 + 2, b bigint default 7) returns int language plpgsql as 'begin end'
+\functions
+=> ROW	f1		sql	100	0			f	f	f	f	f	v	u	2	0	integer	integer,text			a,b			select 1				ref
+=> ROW	f10		plpgsql	100	0			f	f	f	f	f	v	u	2	2	integer	integer,bigint			a,b	({OPEXPR :opno 551 :opfuncid 177 :opresulttype 23 :opretset false :opcollid 0 :inputcollid 0 :args ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:2}) :location -1} {FUNCEXPR :funcid 481 :funcresulttype 20 :funcretset false :funcvariadic false :funcformat 2 :funccollid 0 :inputcollid 0 :args ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:7}) :location -1})		begin end				ref
+=> ROW	f2		sql	7	9			f	t	t	t	t	i	s	2	1	integer	integer,integer				({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:5})		select $1				ref
+=> ROW	f3		plpgsql	100	0	integer		f	f	f	f	f	v	u	3	0	record	integer,text,integer[]	integer,integer,text,integer[]	iobv	a,b,c,d			begin end				ref
+=> ROW	f4		plpgsql	100	1000			f	f	f	f	t	s	r	1	0	record	integer	integer,integer,text	itt	a,x,y			begin end				ref
+=> ROW	f5		internal	1	0	"any"		f	f	f	f	f	v	u	1	0	void	"any"	"any"	v				pg_num_nonnulls				ref
+=> ROW	f6		plpgsql	100	0	anyelement		f	f	f	f	f	v	u	2	0	anyelement	anyelement,anyarray	anyelement,anyarray	iv				begin end				ref
+=> ROW	f7		sql	100	0			f	f	f	f	f	v	u	0	0	integer		integer	o				select 1				ref
+=> ROW	f8		plpgsql	100	0			f	f	f	f	f	v	u	0	0	trigger							begin end				ref
+=> ROW	f9		internal	1	0			w	f	f	f	f	v	u	2	0	integer	integer,integer						int4pl				ref
+=> ROW	int4pl		internal	1	0			f	f	f	f	f	v	u	2	0	integer	integer,integer						int4pl				ref
+=> ROW	p1		plpgsql	100	0			p	f	f	f	f	v	u	1	0	record	integer	integer,integer	io	a,b			begin end				ref
+=> ROW	p2		plpgsql	100	0			p	f	f	f	f	v	u	0	0	void							begin end				ref
+=> ROW	p3		plpgsql	100	0			p	t	f	f	f	v	u	2	2	void	integer,text			a,b	({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:3} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78})		begin end				ref
+\needs
+=> ROW	function f1(integer,text)	schema public	n
+=> ROW	function f10(integer,bigint)	schema public	n
+=> ROW	function f2(integer,integer)	schema public	n
+=> ROW	function f3(integer,text,integer[])	schema public	n
+=> ROW	function f4(integer)	schema public	n
+=> ROW	function f5("any")	schema public	n
+=> ROW	function f6(anyelement,anyarray)	schema public	n
+=> ROW	function f7()	schema public	n
+=> ROW	function f8()	schema public	n
+=> ROW	function f9(integer,integer)	schema public	n
+=> ROW	function p1(integer)	schema public	n
+=> ROW	function p2()	schema public	n
+=> ROW	function p3(integer,text)	schema public	n
+=> ROW	function public.int4pl(integer,integer)	schema public	n
+create function f1(a int, b text) returns int language sql as 'select 1'
+=> ERROR	42723	function "f1" already exists with same argument types
+create or replace function f1(a int, b text) returns int language sql stable as 'select 2'
+create or replace function f1(a int, b text) returns text language sql as 'select ''x'''
+=> ERROR	42P13	cannot change return type of existing function		Use DROP FUNCTION f1(integer,text) first.
+create or replace function f1(a int, b text) returns setof int language sql as 'select 1'
+=> ERROR	42P13	cannot change return type of existing function		Use DROP FUNCTION f1(integer,text) first.
+create or replace function f1(a int, c text) returns int language sql as 'select 1'
+=> ERROR	42P13	cannot change name of input parameter "b"		Use DROP FUNCTION f1(integer,text) first.
+create or replace function f2(a int, b int default 5) returns setof int language sql as 'select $1'
+create or replace function f2(a int, b int) returns setof int language sql as 'select $1'
+=> ERROR	42P13	cannot remove parameter defaults from existing function		Use DROP FUNCTION f2(integer,integer) first.
+create or replace function f3(a int, out b int, inout c int, variadic d int[]) language plpgsql as 'begin end'
+create or replace function f3(a int, out e int, inout c text, variadic d int[]) language plpgsql as 'begin end'
+=> ERROR	42P13	cannot change return type of existing function	Row type defined by OUT parameters is different.	Use DROP FUNCTION f3(integer,text,integer[]) first.
+create or replace procedure f1(a int, b text) language plpgsql as 'begin end'
+=> ERROR	42809	cannot change routine kind	"f1" is a function.
+create or replace function p1(a int) returns record language plpgsql as 'begin end'
+=> ERROR	42809	cannot change routine kind	"p1" is a procedure.
+create or replace procedure p1(a int) language plpgsql as 'begin end'
+=> ERROR	42P13	cannot change whether a procedure has output parameters		Use DROP PROCEDURE p1(integer) first.
+create or replace function f9(int4, int4) returns int4 language internal as 'int4pl'
+=> ERROR	42809	cannot change routine kind	"f9" is a window function.
+create or replace function p2() returns void language plpgsql as 'begin end'
+=> ERROR	42809	cannot change routine kind	"p2" is a procedure.
+\functions
+=> ROW	f1		sql	100	0			f	f	f	f	f	s	u	2	0	integer	integer,text			a,b			select 2				ref
+=> ROW	f10		plpgsql	100	0			f	f	f	f	f	v	u	2	2	integer	integer,bigint			a,b	({OPEXPR :opno 551 :opfuncid 177 :opresulttype 23 :opretset false :opcollid 0 :inputcollid 0 :args ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:2}) :location -1} {FUNCEXPR :funcid 481 :funcresulttype 20 :funcretset false :funcvariadic false :funcformat 2 :funccollid 0 :inputcollid 0 :args ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:7}) :location -1})		begin end				ref
+=> ROW	f2		sql	100	1000			f	f	f	f	t	v	u	2	1	integer	integer,integer			a,b	({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:5})		select $1				ref
+=> ROW	f3		plpgsql	100	0	integer		f	f	f	f	f	v	u	3	0	record	integer,integer,integer[]	integer,integer,integer,integer[]	iobv	a,b,c,d			begin end				ref
+=> ROW	f3		plpgsql	100	0	integer		f	f	f	f	f	v	u	3	0	record	integer,text,integer[]	integer,integer,text,integer[]	iobv	a,b,c,d			begin end				ref
+=> ROW	f4		plpgsql	100	1000			f	f	f	f	t	s	r	1	0	record	integer	integer,integer,text	itt	a,x,y			begin end				ref
+=> ROW	f5		internal	1	0	"any"		f	f	f	f	f	v	u	1	0	void	"any"	"any"	v				pg_num_nonnulls				ref
+=> ROW	f6		plpgsql	100	0	anyelement		f	f	f	f	f	v	u	2	0	anyelement	anyelement,anyarray	anyelement,anyarray	iv				begin end				ref
+=> ROW	f7		sql	100	0			f	f	f	f	f	v	u	0	0	integer		integer	o				select 1				ref
+=> ROW	f8		plpgsql	100	0			f	f	f	f	f	v	u	0	0	trigger							begin end				ref
+=> ROW	f9		internal	1	0			w	f	f	f	f	v	u	2	0	integer	integer,integer						int4pl				ref
+=> ROW	int4pl		internal	1	0			f	f	f	f	f	v	u	2	0	integer	integer,integer						int4pl				ref
+=> ROW	p1		plpgsql	100	0			p	f	f	f	f	v	u	1	0	record	integer	integer,integer	io	a,b			begin end				ref
+=> ROW	p2		plpgsql	100	0			p	f	f	f	f	v	u	0	0	void							begin end				ref
+=> ROW	p3		plpgsql	100	0			p	t	f	f	f	v	u	2	2	void	integer,text			a,b	({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:3} {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :location -1 :constvalue bytes:78})		begin end				ref
+-- case
+create function e1(int) language sql
+=> ERROR	42P13	function result type must be specified
+create function e1(int) returns int as 'select 1'
+=> ERROR	42P13	no language specified
+create function e1(int) returns int language sql
+=> ERROR	42P13	no function body specified
+create function e1(int) returns int language nosuch as 'x'
+=> ERROR	42704	language "nosuch" does not exist
+create function e1(int) returns int language plperl as 'x'
+=> ERROR	42704	language "plperl" does not exist
+create function e1(int) returns int language sql as 'select 1', 'b'
+=> ERROR	42P13	only one AS item needed for language "sql"
+create function e1(int) returns int language sql as 'select 1' as 'select 2'
+=> ERROR	42601	conflicting or redundant options			64
+create function e1(int) returns int language sql language sql as 'select 1'
+=> ERROR	42601	conflicting or redundant options			50
+create function e1(int) returns int language sql immutable stable as 'select 1'
+=> ERROR	42601	conflicting or redundant options			60
+create function e1(int) returns int language sql strict strict as 'select 1'
+=> ERROR	42601	conflicting or redundant options			57
+create function e1(int) returns int language sql cost 1 cost 2 as 'select 1'
+=> ERROR	42601	conflicting or redundant options			57
+create function e1(int) returns int language sql cost 0 as 'select 1'
+=> ERROR	22023	COST must be positive
+create function e1(int) returns int language sql cost -1 as 'select 1'
+=> ERROR	22023	COST must be positive
+create function e1(int) returns int language sql rows 0 as 'select 1'
+=> ERROR	22023	ROWS must be positive
+create function e1(int) returns int language sql rows 3 as 'select 1'
+=> ERROR	22023	ROWS is not applicable when function does not return a set
+create function e1(int) returns int language sql parallel maybe as 'select 1'
+=> ERROR	42601	parameter "parallel" must be SAFE, RESTRICTED, or UNSAFE
+create function e1(int) returns int language sql support nosuch as 'select 1'
+=> ERROR	42883	function nosuch(internal) does not exist
+create function e1(int) returns int language sql support public.nosuch as 'select 1'
+=> ERROR	42883	function public.nosuch(internal) does not exist
+create function e1(int) language sql as 'select 1'
+=> ERROR	42P13	function result type must be specified
+create function e1(int, out int) returns text language sql as 'select 1'
+=> ERROR	42P13	function result type must be integer because of OUT parameters
+create function e1(int, out int, out int) returns int language sql as 'select 1'
+=> ERROR	42P13	function result type must be record because of OUT parameters
+create function e1(nosuch) returns int language sql as 'select 1'
+=> ERROR	42704	type nosuch does not exist			20
+create function e1(a.b) returns int language sql as 'select 1'
+=> ERROR	3F000	schema "a" does not exist			20
+create function e1(nosuch[]) returns int language sql as 'select 1'
+=> ERROR	42704	type nosuch[] does not exist			20
+create function e1(int) returns nosuch language sql as 'select 1'
+=> ERROR	42704	type "nosuch" does not exist
+create function e1(int) returns nosuch(3) language internal as 'int4pl'
+=> ERROR	42704	type "nosuch" does not exist
+create function e1(setof int) returns int language sql as 'select 1'
+=> ERROR	42P13	functions cannot accept set arguments			20
+create procedure e1(setof int) language sql as 'select 1'
+=> ERROR	42P13	procedures cannot accept set arguments			21
+create function e1(a int, a int) returns int language sql as 'select 1'
+=> ERROR	42P13	parameter name "a" used more than once			27
+create function e1(a int, inout a int) returns int language sql as 'select 1'
+=> ERROR	42P13	parameter name "a" used more than once			27
+create function e1(a int, out a int) returns int language sql as 'select 1'
+create function e1b(out a int, out a int) language sql as 'select 1, 2'
+=> ERROR	42P13	parameter name "a" used more than once			32
+create function e1(variadic int) returns int language sql as 'select 1'
+=> ERROR	42P13	VARIADIC parameter must be an array			20
+create function e1(variadic int[], int) returns int language sql as 'select 1'
+=> ERROR	42P13	VARIADIC parameter must be the last input parameter			36
+create function e1c(variadic int[], out int) returns int language sql as 'select 1'
+create procedure e1(variadic int[], out int) language sql as 'select 1'
+=> ERROR	42P13	VARIADIC parameter must be the last parameter			37
+create function e1(int default 1, int) returns int language sql as 'select 1'
+=> ERROR	42P13	input parameters after one with a default value must also have defaults			35
+create function e1(out int default 1) returns int language sql as 'select 1'
+=> ERROR	42P13	only input parameters can have default values			20
+create procedure e1(int default 1, out int) language sql as 'select 1'
+=> ERROR	42P13	procedure OUT parameters cannot appear after one with a default value			36
+create function e1(int default 'x') returns int language sql as 'select 1'
+=> ERROR	22P02	invalid input syntax for type integer: "x"			32
+create function e1(int default a) returns int language sql as 'select 1'
+=> ERROR	42703	column "a" does not exist			32
+create function e1(int default (select 1)) returns int language sql as 'select 1'
+=> ERROR	0A000	cannot use subquery in DEFAULT expression			32
+create function e1(int default count(*)) returns int language sql as 'select 1'
+=> ERROR	42803	aggregate functions are not allowed in DEFAULT expressions			32
+create function e1(int default generate_series(1, 2)) returns int language sql as 'select 1'
+=> ERROR	0A000	set-returning functions are not allowed in DEFAULT expressions			32
+create function e1(bool default 3.5::numeric) returns int language sql as 'select 1'
+=> ERROR	42804	argument of DEFAULT must be type boolean, not type numeric			33
+create function e1() returns anyelement language sql as 'select 1'
+=> ERROR	42P13	cannot determine result data type	A result of type anyelement requires at least one input of type anyelement, anyarray, anynonarray, anyenum, anyrange, or anymultirange.
+create function e1(anyelement) returns anyrange language sql as 'select 1'
+=> ERROR	42P13	cannot determine result data type	A result of type anyrange requires at least one input of type anyrange or anymultirange.
+create function e1(out anyarray) language sql as 'select 1'
+=> ERROR	42P13	cannot determine result data type	A result of type anyarray requires at least one input of type anyelement, anyarray, anynonarray, anyenum, anyrange, or anymultirange.
+create function e1() returns internal language internal as 'int4pl'
+=> ERROR	42P13	unsafe use of pseudo-type "internal"	A result of type internal requires at least one input of type internal.
+create function e1(int, out internal, out int) language plpgsql as 'begin end'
+=> ERROR	42P13	unsafe use of pseudo-type "internal"	A result of type internal requires at least one input of type internal.
+create function e1() returns int language internal as 'nosuch_function'
+=> ERROR	42883	there is no built-in function named "nosuch_function"
+create function nosuch.e1() returns int language sql as 'select 1'
+=> ERROR	3F000	schema "nosuch" does not exist
+create function a.b.c.e1() returns int language sql as 'select 1'
+=> ERROR	42601	improper qualified name (too many dotted names): a.b.c.e1
+create function e1() returns int language c as 'nosuchfile'
+=> ERROR	58P01	could not access file "nosuchfile": No such file or directory
+create function e1() returns int language c as '$libdir/plpgsql', 'nosuchsymbol'
+=> ERROR	42883	could not find function "nosuchsymbol" in file "$libdir/plpgsql"
+create function e1() returns int language sql as 'select ''x'''
+=> ERROR	42P13	return type mismatch in function declared to return integer	Actual return type is text.
+create function e1() returns int language sql as 'selec 1'
+=> ERROR	42601	syntax error at or near "selec"			51
+create function e1() returns int language plpgsql as 'begin foo end'
+=> ERROR	42601	unexpected end of function definition at end of input			68
+create procedure e1() language sql immutable as 'select 1'
+=> ERROR	42P13	invalid attribute in procedure definition			36
+create procedure e1() language sql strict as 'select 1'
+=> ERROR	42P13	invalid attribute in procedure definition			36
+create procedure e1() language sql window as 'select 1'
+=> ERROR	42P13	invalid attribute in procedure definition			36
+create procedure e1() language sql cost 3 as 'select 1'
+=> ERROR	42P13	invalid attribute in procedure definition			36
+create procedure e1() language sql leakproof as 'select 1'
+=> ERROR	42P13	invalid attribute in procedure definition			36
+create procedure e1() language sql parallel safe as 'select 1'
+=> ERROR	42P13	invalid attribute in procedure definition			36
+\functions
+=> ROW	e1		sql	100	0			f	f	f	f	f	v	u	1	0	integer	integer	integer,integer	io	a,a			select 1				ref
+=> ROW	e1c		sql	100	0	integer		f	f	f	f	f	v	u	1	0	integer	integer[]	integer[],integer	vo				select 1				ref
+-- case
+create function b1(a int, b int) returns int return a + b
+create function b2(a int) returns int language sql begin atomic select 1; select a; end
+create function b3() returns void begin atomic end
+create function b4(a text) returns int language sql immutable return length(a)
+create function b5(anyelement) returns int return 1
+=> ERROR	42P13	SQL function with unquoted function body cannot have polymorphic arguments
+create function b6() returns int language plpgsql return 1
+=> ERROR	42P13	inline SQL function body only valid for language SQL
+create function b7() returns int language sql as 'select 1' return 1
+=> ERROR	42P13	duplicate function body specified
+create function b8() returns void begin atomic create table t (a int); end
+=> ERROR	0A000	CREATE TABLE is not yet supported in unquoted SQL function body
+create function b9() returns int return c
+=> ERROR	42703	column "c" does not exist			41
+create function b10() returns text return 1
+create function b11(int) returns int return $1
+create function b12(a int) returns int return b12.a
+create table t1 (a int, b text)
+create function b13() returns bigint begin atomic select count(b) from t1; end
+create function b14() returns setof t1 begin atomic select * from t1; end
+create function b15() returns void begin atomic insert into t1 values (1, 'x'); end
+create procedure b16(a int) begin atomic insert into t1 values (a, 'x'); end
+create function b17(x t1) returns int return x.a
+create function b18(a int default 3) returns t1 language sql return row(a, 'x')::t1
+\functions
+=> ROW	b1		sql	100	0			f	f	f	f	f	v	u	2	0	integer	integer,integer			a,b					commandType 1 isReturn true		ref
+=> ROW	b10		sql	100	0			f	f	f	f	f	v	u	0	0	text									commandType 1 isReturn true		ref
+=> ROW	b11		sql	100	0			f	f	f	f	f	v	u	1	0	integer	integer								commandType 1 isReturn true		ref
+=> ROW	b12		sql	100	0			f	f	f	f	f	v	u	1	0	integer	integer			a					commandType 1 isReturn true		ref
+=> ROW	b13		sql	100	0			f	f	f	f	f	v	u	0	0	bigint									commandType 1 isReturn false relid new relid new		ref
+=> ROW	b14		sql	100	1000			f	f	f	f	t	v	u	0	0	t1									commandType 1 isReturn false relid new relid new		ref
+=> ROW	b15		sql	100	0			f	f	f	f	f	v	u	0	0	void									commandType 3 isReturn false relid new relid new		ref
+=> ROW	b16		sql	100	0			p	f	f	f	f	v	u	1	0	void	integer			a					commandType 3 isReturn false relid new relid new		ref
+=> ROW	b17		sql	100	0			f	f	f	f	f	v	u	1	0	integer	t1			x					commandType 1 isReturn true		ref
+=> ROW	b18		sql	100	0			f	f	f	f	f	v	u	1	1	t1	integer			a	({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:3})				commandType 1 isReturn true		ref
+=> ROW	b2		sql	100	0			f	f	f	f	f	v	u	1	0	integer	integer			a					commandType 1 isReturn false commandType 1 isReturn false		ref
+=> ROW	b3		sql	100	0			f	f	f	f	f	v	u	0	0	void											ref
+=> ROW	b4		sql	100	0			f	f	f	f	f	i	u	1	0	integer	text			a					commandType 1 isReturn true		ref
+\needs
+=> ROW	function b1(integer,integer)	schema public	n
+=> ROW	function b10()	schema public	n
+=> ROW	function b11(integer)	schema public	n
+=> ROW	function b12(integer)	schema public	n
+=> ROW	function b13()	column b of table t1	n
+=> ROW	function b13()	schema public	n
+=> ROW	function b14()	column a of table t1	n
+=> ROW	function b14()	column b of table t1	n
+=> ROW	function b14()	schema public	n
+=> ROW	function b14()	type t1	n
+=> ROW	function b15()	column a of table t1	n
+=> ROW	function b15()	column b of table t1	n
+=> ROW	function b15()	schema public	n
+=> ROW	function b16(integer)	column a of table t1	n
+=> ROW	function b16(integer)	column b of table t1	n
+=> ROW	function b16(integer)	schema public	n
+=> ROW	function b17(t1)	column a of table t1	n
+=> ROW	function b17(t1)	schema public	n
+=> ROW	function b17(t1)	type t1	n
+=> ROW	function b18(integer)	schema public	n
+=> ROW	function b18(integer)	type t1	n
+=> ROW	function b2(integer)	schema public	n
+=> ROW	function b3()	schema public	n
+=> ROW	function b4(text)	schema public	n
+create temp table t2 (a int)
+create function pub() returns bigint begin atomic select count(*) from t2; end
+=> NOTICE	00000	function "pub" will be effectively temporary	It depends on temporary table t2.
+create function pg_temp.own() returns bigint begin atomic select count(*) from t2; end
+create function pub2(t2) returns int language plpgsql as 'begin end'
+=> NOTICE	00000	function "pub2" will be effectively temporary	It depends on temporary type t2.
+-- case
+create role alice37
+create role bob37
+set role alice37
+create function r1() returns int language sql as 'select 1'
+create function r2() returns int language internal as 'int4pl'
+=> ERROR	42501	permission denied for language internal
+create function r2() returns int language c as 'x'
+=> ERROR	42501	permission denied for language c
+create function r2() returns int language sql leakproof as 'select 1'
+=> ERROR	42501	only superuser can define a leakproof function
+create language nolang handler plpgsql_call_handler
+=> ERROR	42501	must be superuser to create custom procedural language
+create cast (int as text) without function
+=> ERROR	42501	must be owner of type integer or type text
+set role bob37
+create or replace function r1() returns int language sql as 'select 2'
+=> ERROR	42501	must be owner of function r1
+alter function r1() stable
+=> ERROR	42501	must be owner of function r1
+alter procedure r1() security definer
+=> ERROR	42809	r1() is not a procedure
+alter routine r1() stable
+=> ERROR	42501	must be owner of routine r1
+set role alice37
+alter function r1() stable
+alter function r1() leakproof
+=> ERROR	42501	only superuser can define a leakproof function
+alter function r1() not leakproof
+create or replace function r1() returns int language sql as 'select 3'
+\functions
+=> ROW	r1		sql	100	0			f	f	f	f	f	v	u	0	0	integer							select 3				alice37
+-- case
+create function a1(int) returns int language plpgsql as 'begin end'
+create function a2(int) returns setof int language plpgsql as 'begin end'
+create procedure a3(int) language plpgsql as 'begin end'
+alter function a1(int) immutable strict security definer leakproof cost 3 parallel safe
+alter function a2(int) rows 7
+alter function a1(int) rows 7
+=> ERROR	22023	ROWS is not applicable when function does not return a set
+alter function a1(int) rows 0
+=> ERROR	22023	ROWS must be positive
+alter function a1(int) cost 0
+=> ERROR	22023	COST must be positive
+alter function a1(int) immutable volatile
+=> ERROR	42601	conflicting or redundant options			34
+alter function a1(int) parallel maybe
+=> ERROR	42601	parameter "parallel" must be SAFE, RESTRICTED, or UNSAFE
+alter function a1(int) support nosuch
+=> ERROR	42883	function nosuch(internal) does not exist
+alter function a1(int) support array_subscript_handler
+alter function a1(int) support int4pl
+=> ERROR	42883	function int4pl(internal) does not exist
+alter function a1(int) support array_unnest_support
+alter function a2(int) support generate_series_int4_support
+\needs
+=> ROW	function a1(integer)	schema public	n
+=> ROW	function a2(integer)	schema public	n
+=> ROW	function a3(integer)	schema public	n
+alter function a2(int) support array_unnest_support
+alter procedure a3(int) security definer
+alter procedure a3(int) immutable
+=> ERROR	42P13	invalid attribute in procedure definition			25
+alter procedure a1(int) security definer
+=> ERROR	42809	a1(integer) is not a procedure
+alter function a3(int) security definer
+=> ERROR	42809	a3(integer) is not a function
+alter routine a3(int) security invoker
+alter function nosuch(int) stable
+=> ERROR	42883	function nosuch(integer) does not exist
+alter function a1(text) stable
+=> ERROR	42883	function a1(text) does not exist
+alter function a1 stable
+alter function pg_catalog.count("any") stable
+=> ERROR	42809	"pg_catalog.count" is an aggregate function
+alter routine pg_catalog.count("any") stable
+=> ERROR	42809	"pg_catalog.count" is an aggregate function
+\functions
+=> ROW	a1		plpgsql	3	0		array_unnest_support	f	t	t	t	f	s	s	1	0	integer	integer						begin end				ref
+=> ROW	a2		plpgsql	100	7		array_unnest_support	f	f	f	f	t	v	u	1	0	integer	integer						begin end				ref
+=> ROW	a3		plpgsql	100	0			p	f	f	f	f	v	u	1	0	void	integer						begin end				ref
+\needs
+=> ROW	function a1(integer)	schema public	n
+=> ROW	function a2(integer)	schema public	n
+=> ROW	function a3(integer)	schema public	n
+-- case
+create function s1() returns int set search_path to public language sql as 'select 1'
+create function s2() returns int set search_path to public, pg_catalog set work_mem to '1MB' language plpgsql as 'begin end'
+alter function s1() set work_mem to '2MB'
+alter function s1() reset search_path
+alter function s2() reset all
+alter function s2() set work_mem to default
+\functions
+=> ROW	s1		sql	100	0			f	f	f	f	f	v	u	0	0	integer							select 1			work_mem=2MB	ref
+=> ROW	s2		plpgsql	100	0			f	f	f	f	f	v	u	0	0	integer							begin end				ref
+-- case
+create function noin(cstring) returns notype language internal as 'int4in'
+=> NOTICE	42704	type "notype" is not yet defined	Creating a shell type definition.
+create function notypeout(notype) returns cstring language internal as 'int4out'
+=> NOTICE	42809	argument type notype is only a shell			27
+create function nosql(notype) returns int language sql as 'select 1'
+=> ERROR	42P13	SQL function cannot accept shell type notype			23
+create function nosql(int) returns notype language sql as 'select 1'
+=> ERROR	42P13	SQL function cannot return shell type notype
+create function noin2(cstring) returns notype language internal as 'int4in'
+=> NOTICE	42809	return type notype is only a shell
+create function noin3(cstring) returns nosuch.notype language internal as 'int4in'
+=> ERROR	3F000	schema "nosuch" does not exist
+create function noin4(cstring) returns notype2[] language internal as 'int4in'
+=> ERROR	42704	type "notype2[]" does not exist
+create function noin5(cstring) returns notype2 language plpgsql as 'begin end'
+=> ERROR	42704	type "notype2" does not exist
+\functions
+=> ROW	noin		internal	1	0			f	f	f	f	f	v	u	1	0	notype	cstring						int4in				ref
+=> ROW	noin2		internal	1	0			f	f	f	f	f	v	u	1	0	notype	cstring						int4in				ref
+=> ROW	notypeout		internal	1	0			f	f	f	f	f	v	u	1	0	cstring	notype						int4out				ref
+-- case
+create function c1(int) returns bool language plpgsql as 'begin end'
+create function c2(text, int, bool) returns int language plpgsql as 'begin end'
+create function c3(text, text) returns int language plpgsql as 'begin end'
+create function c4(text, int, text) returns int language plpgsql as 'begin end'
+create function c5() returns int language plpgsql as 'begin end'
+create function c6(date) returns setof int language plpgsql as 'begin end'
+create function c7(varchar) returns date language plpgsql as 'begin end'
+create procedure c8(date) language plpgsql as 'begin end'
+create function c9(date, int) returns date language plpgsql as 'begin end'
+create cast (int as bool) with function c1(int)
+=> ERROR	42710	cast from type integer to type boolean already exists
+create cast (date as bool) with function c1(int)
+=> ERROR	42P17	argument of cast function must match or be binary-coercible from source data type
+create cast (text as int) with function c2(text, int, bool)
+create cast (text as int) with function c2(text, int, bool) as assignment
+=> ERROR	42710	cast from type text to type integer already exists
+create cast (varchar as int) with function c2(text, int, bool) as implicit
+create cast (text as date) with function c3(text, text)
+=> ERROR	42P17	second argument of cast function must be type integer
+create cast (text as date) with function c2(text, int, bool)
+=> ERROR	42P17	return data type of cast function must match or be binary-coercible to target data type
+create cast (text as int8) with function c3(text, text)
+=> ERROR	42P17	second argument of cast function must be type integer
+create cast (text as int8) with function c4(text, int, text)
+=> ERROR	42P17	third argument of cast function must be type boolean
+create cast (text as int8) with function c5()
+=> ERROR	42P17	cast function must take one to three arguments
+create cast (date as int) with function c6(date)
+=> ERROR	42P17	cast function must not return a set
+create cast (text as date) with function c7(varchar)
+create cast (date as int) with function c8(date)
+=> ERROR	42809	c8(date) is not a function
+create cast (date as date) with function c9(date, int)
+create cast (date as int) with inout
+create cast (date as int) without function
+=> ERROR	42710	cast from type date to type integer already exists
+create cast (date as int4) with function nosuch(date)
+=> ERROR	42883	function nosuch(date) does not exist
+create cast (int as date) with inout as implicit
+create cast (int8 as date) without function
+=> ERROR	42P17	source and target data types are not physically compatible
+create cast (date as date) without function
+=> ERROR	42P17	source data type and target data type are the same
+create cast (int[] as text[]) without function
+=> ERROR	42P17	array data types are not binary-compatible
+create cast (int4range as text) without function
+=> ERROR	42P17	range data types are not binary-compatible
+create cast (cstring as int) with inout
+=> ERROR	42809	source data type cstring is a pseudo-type
+create cast (int as "any") with inout
+=> ERROR	42809	target data type any is a pseudo-type
+create cast (nosuch as int) with inout
+=> ERROR	42704	type "nosuch" does not exist
+create cast (oid as date) without function
+\casts
+=> ROW	character varying	integer	c2	i	f
+=> ROW	date	date	c9	e	f
+=> ROW	date	integer	-	e	i
+=> ROW	integer	date	-	i	i
+=> ROW	oid	date	-	e	b
+=> ROW	text	date	c7	e	f
+=> ROW	text	integer	c2	e	f
+\needs
+=> ROW	cast from character varying to integer	function c2(text,integer,boolean)	n
+=> ROW	cast from date to date	function c9(date,integer)	n
+=> ROW	cast from text to date	function c7(character varying)	n
+=> ROW	cast from text to integer	function c2(text,integer,boolean)	n
+=> ROW	function c1(integer)	schema public	n
+=> ROW	function c2(text,integer,boolean)	schema public	n
+=> ROW	function c3(text,text)	schema public	n
+=> ROW	function c4(text,integer,text)	schema public	n
+=> ROW	function c5()	schema public	n
+=> ROW	function c6(date)	schema public	n
+=> ROW	function c7(character varying)	schema public	n
+=> ROW	function c8(date)	schema public	n
+=> ROW	function c9(date,integer)	schema public	n
+-- case
+create function h() returns language_handler as '$libdir/plpgsql', 'plpgsql_call_handler' language c
+create function hi(internal) returns void as '$libdir/plpgsql', 'plpgsql_inline_handler' language c
+create function hv(oid) returns void as '$libdir/plpgsql', 'plpgsql_validator' language c
+create function wrong() returns int language plpgsql as 'begin end'
+create trusted language lang1 handler h inline hi validator hv
+create language lang2 handler h
+create language lang2 handler h
+=> ERROR	42710	language "lang2" already exists
+create or replace trusted language lang2 handler h validator hv
+create language lang3 handler wrong
+=> ERROR	42809	function wrong must return type language_handler
+create language lang3 handler nosuch
+=> ERROR	42883	function nosuch() does not exist
+create language lang3 handler h inline wrong
+=> ERROR	42883	function wrong(internal) does not exist
+create language lang3 handler h validator nosuch
+=> ERROR	42883	function nosuch(oid) does not exist
+create function inlang() returns int language lang1 as 'begin end'
+\languages
+=> ROW	lang1	t	t	h	hi	hv
+=> ROW	lang2	t	t	h	-	hv
+\needs
+=> ROW	function h()	schema public	n
+=> ROW	function hi(internal)	schema public	n
+=> ROW	function hv(oid)	schema public	n
+=> ROW	function inlang()	language lang1	n
+=> ROW	function inlang()	schema public	n
+=> ROW	function wrong()	schema public	n
+=> ROW	language lang1	function h()	n
+=> ROW	language lang1	function hi(internal)	n
+=> ROW	language lang1	function hv(oid)	n
+=> ROW	language lang2	function h()	n
+=> ROW	language lang2	function hv(oid)	n
+-- case
+create function tf(internal) returns internal language internal immutable as 'textout'
+create function tt(internal) returns int language internal immutable as 'int4pl'
+create function tv(internal) returns internal language internal as 'textout'
+create function ts(internal) returns setof internal language internal immutable as 'textout'
+create function t2(internal, internal) returns internal language internal immutable as 'textout'
+create function ti(int) returns int language internal immutable as 'int4pl'
+create transform for int language plpgsql (from sql with function tf(internal), to sql with function tt(internal))
+create transform for int language plpgsql (from sql with function tf(internal), to sql with function tt(internal))
+=> ERROR	42710	transform for type integer language "plpgsql" already exists
+create or replace transform for int language plpgsql (from sql with function tf(internal))
+create transform for text language plpgsql (from sql with function tv(internal))
+=> ERROR	42P17	transform function must not be volatile
+create transform for text language plpgsql (from sql with function ts(internal))
+=> ERROR	42P17	transform function must not return a set
+create transform for text language plpgsql (from sql with function t2(internal, internal))
+=> ERROR	42P17	transform function must take one argument
+create transform for text language plpgsql (from sql with function tt(internal))
+=> ERROR	42P17	return data type of FROM SQL function must be internal
+create transform for text language plpgsql (to sql with function tt(internal))
+=> ERROR	42P17	return data type of TO SQL function must be the transform data type
+create transform for int language sql (to sql with function ti(int))
+=> ERROR	42P17	first argument of transform function must be type internal
+create transform for int language nosuch (to sql with function tt(internal))
+=> ERROR	42704	language "nosuch" does not exist
+create transform for "any" language plpgsql (from sql with function tf(internal))
+=> ERROR	42809	data type any is a pseudo-type
+create transform for nosuch language plpgsql (from sql with function tf(internal))
+=> ERROR	42704	type "nosuch" does not exist
+create transform for int8 language plpgsql (from sql with function nosuch(internal))
+=> ERROR	42883	function nosuch(internal) does not exist
+create function useit(int) returns int transform for type int language plpgsql as 'begin end'
+create function useit2(int) returns int transform for type text language plpgsql as 'begin end'
+=> ERROR	42704	transform for type text language "plpgsql" does not exist
+create function useit3(int) returns int transform for type int[], for type int language plpgsql as 'begin end'
+\transforms
+=> ROW	integer	plpgsql	tf	-
+\functions
+=> ROW	t2		internal	1	0			f	f	f	f	f	i	u	2	0	internal	internal,internal						textout				ref
+=> ROW	tf		internal	1	0			f	f	f	f	f	i	u	1	0	internal	internal						textout				ref
+=> ROW	ti		internal	1	0			f	f	f	f	f	i	u	1	0	integer	integer						int4pl				ref
+=> ROW	ts		internal	1	1000			f	f	f	f	t	i	u	1	0	internal	internal						textout				ref
+=> ROW	tt		internal	1	0			f	f	f	f	f	i	u	1	0	integer	internal						int4pl				ref
+=> ROW	tv		internal	1	0			f	f	f	f	f	v	u	1	0	internal	internal						textout				ref
+=> ROW	useit		plpgsql	100	0			f	f	f	f	f	v	u	1	0	integer	integer					integer	begin end				ref
+=> ROW	useit3		plpgsql	100	0			f	f	f	f	f	v	u	1	0	integer	integer					integer,integer	begin end				ref
+\needs
+=> ROW	function t2(internal,internal)	schema public	n
+=> ROW	function tf(internal)	schema public	n
+=> ROW	function ti(integer)	schema public	n
+=> ROW	function ts(internal)	schema public	n
+=> ROW	function tt(internal)	schema public	n
+=> ROW	function tv(internal)	schema public	n
+=> ROW	function useit(integer)	schema public	n
+=> ROW	function useit(integer)	transform for integer language plpgsql	n
+=> ROW	function useit3(integer)	schema public	n
+=> ROW	function useit3(integer)	transform for integer language plpgsql	n
+=> ROW	transform for integer language plpgsql	function tf(internal)	n

@@ -1,0 +1,271 @@
+# discard all forgets what the session has
+> Q prepare one as rows 1
+< C PREPARE
+< Z I
+> Q set work_mem to '1MB'
+< C SET
+< Z I
+> Q declare c cursor with hold for rows 3
+< C DECLARE CURSOR
+< Z I
+> Q discard all
+< C DISCARD ALL
+< Z I
+> Q execute one
+< E ERROR 26000 prepared statement "one" does not exist
+< Z I
+> Q fetch 1 from c
+< E ERROR 34000 cursor "c" does not exist
+< Z I
+> Q show work_mem
+< T work_mem:25
+< D 4MB
+< C SHOW
+< Z I
+> Q begin
+< C BEGIN
+< Z T
+> Q discard all
+< E ERROR 25001 DISCARD ALL cannot run inside a transaction block
+< Z E
+> Q rollback
+< C ROLLBACK
+< Z I
+> Q begin
+< C BEGIN
+< Z T
+> Q discard plans
+< C DISCARD PLANS
+< Z T
+> Q commit
+< C COMMIT
+< Z I
+
+# a cursor that is held keeps its place
+> Q begin
+< C BEGIN
+< Z T
+> Q declare c scroll cursor with hold for rows 4
+< C DECLARE CURSOR
+< Z T
+> Q fetch 2 from c
+< T n:23
+< D 1
+< D 2
+< C FETCH 2
+< Z T
+> Q commit
+< C COMMIT
+< Z I
+> Q fetch 1 from c
+< T n:23
+< D 3
+< C FETCH 1
+< Z I
+> Q fetch backward 2 from c
+< T n:23
+< D 2
+< D 1
+< C FETCH 2
+< Z I
+> Q fetch absolute 4 from c
+< T n:23
+< D 4
+< C FETCH 1
+< Z I
+> Q fetch 1 from c
+< T n:23
+< C FETCH 0
+< Z I
+> Q fetch prior from c
+< T n:23
+< D 4
+< C FETCH 1
+< Z I
+> Q move first from c
+< C MOVE 1
+< Z I
+> Q fetch relative 2 from c
+< T n:23
+< D 3
+< C FETCH 1
+< Z I
+> Q fetch absolute -2 from c
+< T n:23
+< D 3
+< C FETCH 1
+< Z I
+> Q fetch 0 from c
+< T n:23
+< D 3
+< C FETCH 1
+< Z I
+> Q close c
+< C CLOSE CURSOR
+< Z I
+> Q close c
+< E ERROR 34000 cursor "c" does not exist
+< Z I
+
+# a cursor that only goes forward
+> Q begin
+< C BEGIN
+< Z T
+> Q declare c no scroll cursor for rows 3
+< C DECLARE CURSOR
+< Z T
+> Q fetch 1 from c
+< T n:23
+< D 1
+< C FETCH 1
+< Z T
+> Q fetch prior from c
+< E ERROR 55000 cursor can only scan forward | Declare it with SCROLL option to enable backward scan.
+< Z E
+> Q rollback
+< C ROLLBACK
+< Z I
+> Q begin
+< C BEGIN
+< Z T
+> Q declare c cursor for rows 3
+< C DECLARE CURSOR
+< Z T
+> Q declare c cursor for rows 3
+< E ERROR 42P03 cursor "c" already exists
+< Z E
+> Q rollback
+< C ROLLBACK
+< Z I
+> Q declare c cursor for rows 3
+< E ERROR 25P01 DECLARE CURSOR can only be used in transaction blocks
+< Z I
+> Q fetch 1 from nothing
+< E ERROR 34000 cursor "nothing" does not exist
+< Z I
+
+# cursors and savepoints
+> Q begin
+< C BEGIN
+< Z T
+> Q declare a cursor for rows 3
+< C DECLARE CURSOR
+< Z T
+> Q savepoint s
+< C SAVEPOINT
+< Z T
+> Q declare b cursor for rows 3
+< C DECLARE CURSOR
+< Z T
+> Q fetch 1 from a
+< T n:23
+< D 1
+< C FETCH 1
+< Z T
+> Q fetch 1 from b
+< T n:23
+< D 1
+< C FETCH 1
+< Z T
+> Q rollback to s
+< C ROLLBACK
+< Z T
+> Q fetch 1 from a
+< T n:23
+< D 2
+< C FETCH 1
+< Z T
+> Q fetch 1 from b
+< E ERROR 34000 cursor "b" does not exist
+< Z E
+> Q rollback
+< C ROLLBACK
+< Z I
+
+# a cursor that fails while it is kept
+> Q begin
+< C BEGIN
+< Z T
+> Q declare c cursor with hold for burst
+< C DECLARE CURSOR
+< Z T
+> Q commit
+< E ERROR 22012 division by zero
+< Z I
+> Q fetch 1 from c
+< E ERROR 34000 cursor "c" does not exist
+< Z I
+
+# prepared statements by both ways
+> P one rows $1
+> S
+< 1
+< Z I
+> Q execute one(2)
+< T n:23
+< D 1
+< D 2
+< C SELECT 2
+< Z I
+> Q execute one
+< E ERROR 42601 wrong number of parameters for prepared statement "one" | Expected 1 parameters but got 0.
+< Z I
+> Q deallocate one
+< C DEALLOCATE
+< Z I
+> B - one 1
+> S
+< E ERROR 26000 prepared statement "one" does not exist
+< Z I
+> Q prepare one as rows 2
+< C PREPARE
+< Z I
+> Q prepare one as rows 2
+< E ERROR 42P05 prepared statement "one" already exists
+< Z I
+> B - one
+> E - 0
+> S
+< 2
+< D 1
+< D 2
+< C SELECT 2
+< Z I
+> Q deallocate all
+< C DEALLOCATE ALL
+< Z I
+> Q execute one
+< E ERROR 26000 prepared statement "one" does not exist
+< Z I
+
+# a portal of the protocol goes with its transaction
+> Q begin
+< C BEGIN
+< Z T
+> P - rows 4
+> B p -
+> E p 2
+> S
+< 1
+< 2
+< D 1
+< D 2
+< s
+< Z T
+> Q fetch 1 from p
+< T n:23
+< D 3
+< C FETCH 1
+< Z T
+> E p 0
+> S
+< D 4
+< C SELECT 1
+< Z T
+> Q commit
+< C COMMIT
+< Z I
+> E p 1
+> S
+< E ERROR 34000 portal "p" does not exist
+< Z I

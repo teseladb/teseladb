@@ -52,6 +52,23 @@ fn a_received_mark_moves_the_clock_past_it() {
 }
 
 #[test]
+fn the_clock_reached_the_marks_it_issued_or_took_whatever_their_node() {
+    let c = HlcClock::new(3).unwrap();
+    let own = take(&c, 1000);
+    assert!(c.reached(own) && c.reached(mark(999, 40, 9)));
+    assert!(!c.reached(mark(1000, 1, 3)) && !c.reached(mark(1001, 0, 1)));
+    // A mark another node gave is reached once the clock took it: the node number of a mark
+    // does not order it against the clock, which gives its next mark above it either way.
+    for other in [1, 9] {
+        let given = mark(1000, 5 + other, other);
+        assert!(!c.reached(given));
+        c.update(given);
+        assert!(c.reached(given), "the clock took {given:?} and is at {:?}", c.peek());
+        assert!(take(&c, 1000) > given);
+    }
+}
+
+#[test]
 fn an_exhausted_sequence_waits_for_the_next_millisecond_without_getting_ahead() {
     let c = HlcClock::new(2).unwrap();
     for s in 0..=MAX_SEQ {

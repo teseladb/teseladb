@@ -1,0 +1,18 @@
+[package]
+name = "teseladb-rel-nodes"
+version = "0.1.0"
+description = "The trees of the relational layer: parse trees, queries, expressions and plans, with their text form."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-rel-core.workspace = true
+
+[dev-dependencies]
+teseladb-rel-testkit.workspace = true
+teseladb-rel-types.workspace = true

@@ -160,14 +160,8 @@ impl Pki {
     }
 }
 
-/// The `root` user of the credentials file of `dir`, as the BSON document `admin.system.users`
-/// keeps (roles `root` of `admin`, SCRAM-SHA-1 and SCRAM-SHA-256 keys derived from the password
-/// with fresh salts; the password itself is not in it), or `None` without that file. The node
-/// creates it in Group 0 while the cluster has no user (013 FR-004).
-pub fn root_user(
-    dir: &Path,
-    random: &mut dyn FnMut(&mut [u8]) -> std::io::Result<()>,
-) -> Result<Option<Vec<u8>>, PkiError> {
+/// The name and the password of the credentials file of `dir`, or `None` without it.
+fn root_credentials(dir: &Path) -> Result<Option<(String, String)>, PkiError> {
     let text = match std::fs::read_to_string(dir.join(ROOT_CREDENTIALS)) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -178,9 +172,31 @@ pub fn root_user(
             .find_map(|l| l.strip_prefix(k).and_then(|v| v.strip_prefix('=')))
             .map(str::to_owned)
     };
-    let (Some(user), Some(password)) = (field("user"), field("password")) else {
-        return Err(PkiError::Invalid(ROOT_CREDENTIALS));
-    };
+    match (field("user"), field("password")) {
+        (Some(user), Some(password)) => Ok(Some((user, password))),
+        _ => Err(PkiError::Invalid(ROOT_CREDENTIALS)),
+    }
+}
+
+/// The password of the credentials file of `dir`, which the first role of the SQL gets too (036 FR-002), or `None`
+/// without that file.
+///
+/// # Errors
+///
+/// The file cannot be read or is not one of credentials.
+pub fn root_password(dir: &Path) -> Result<Option<crate::cli::Password>, PkiError> {
+    Ok(root_credentials(dir)?.map(|(_, password)| crate::cli::Password(password)))
+}
+
+/// The `root` user of the credentials file of `dir`, as the BSON document `admin.system.users`
+/// keeps (roles `root` of `admin`, SCRAM-SHA-1 and SCRAM-SHA-256 keys derived from the password
+/// with fresh salts; the password itself is not in it), or `None` without that file. The node
+/// creates it in Group 0 while the cluster has no user (013 FR-004).
+pub fn root_user(
+    dir: &Path,
+    random: &mut dyn FnMut(&mut [u8]) -> std::io::Result<()>,
+) -> Result<Option<Vec<u8>>, PkiError> {
+    let Some((user, password)) = root_credentials(dir)? else { return Ok(None) };
     let mut u = User::new(UserName::new(user.as_str(), ADMIN_DB));
     u.roles = vec![RoleName::new(ROOT_USER, ADMIN_DB)];
     let mut id = [0u8; 16];

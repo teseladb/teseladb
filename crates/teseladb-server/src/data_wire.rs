@@ -9,7 +9,7 @@ use teseladb_range::changes::Versioned;
 use teseladb_range::command::DedupKey;
 use teseladb_range::host::{MutationError, RangeError, TxnOp};
 use teseladb_range::intents::{IntentOwner, TxnId, TxnRecord};
-use teseladb_range::push::{Known, TxnView};
+use teseladb_range::push::{Known, RowView, TxnView};
 use teseladb_range::read::ReadConcern;
 use teseladb_types::{DecodeError, Decoder, Encoder, GroupId, NodeId};
 
@@ -132,11 +132,21 @@ pub enum RemoteReq {
         /// The end of its uncertainty window (008 FR-008; `None`: none).
         uncertain_to: Option<Hlc>,
     },
+    /// A scan of rows of SQL that does not give them one by one (032 FR-008, FR-013).
+    ScanRows(Box<crate::rows_wire::ScanRows>),
     /// A transaction's request (008, 009 FR-003).
     Txn {
         /// What it asks.
         op: TxnOp,
         /// The mark's physical part past which the leader no longer evaluates it (009 FR-006).
+        deadline: Option<u64>,
+    },
+    /// A transaction's request answered once the leader has it in its log, before the others do (033,
+    /// `synchronous_commit = off`): what it did may be lost with the leader.
+    TxnSoon {
+        /// What it asks.
+        op: TxnOp,
+        /// As that of [`RemoteReq::Txn`].
         deadline: Option<u64>,
     },
     /// A piece of the range's backup at mark `at` (007 FR-021): file `file` from byte `offset`.
@@ -187,6 +197,14 @@ pub enum RemoteReq {
     /// The range's live bytes (007 FR-005, D-068), which its state machine keeps: what the
     /// commands that weigh the data read without scanning it (018 FR-017).
     Live,
+    /// The keys strictly inside `[start, end)` where a block of the range's files ends, by which a sample of its rows is
+    /// taken: the rows of the answer are the keys, without values.
+    Cuts {
+        /// First key.
+        start: Vec<u8>,
+        /// End (excluded).
+        end: Vec<u8>,
+    },
     /// One of the archive's range commands (`Freeze`, `Release`, `ClearedIndexes`, encoded), on
     /// the leader (025 FR-065).
     Archive {
@@ -250,6 +268,9 @@ pub enum RemoteReq {
         concern: ReadConcern,
         /// The filter the leader evaluates on each document.
         filter: Option<Vec<u8>>,
+        /// The mark the leader reads every key at: the one mark of the command that asks (005
+        /// FR-044). `None`: a mark the leader takes for each read.
+        at: Option<Hlc>,
     },
 }
 
@@ -290,6 +311,8 @@ pub enum RemoteReply {
     },
     /// A barrier's entries are confirmed at its write concern (005 FR-036).
     Settled,
+    /// What a range answers to a request of the rows of SQL (033).
+    SqlRows(Box<teseladb_range::rows::RowReply>),
     /// The rows of a scan.
     Rows(Vec<(Vec<u8>, Vec<u8>)>),
     /// A read at mark `ts`: the visible version, with its value type.
@@ -378,6 +401,12 @@ pub enum RemoteReply {
     Pushed(crate::pushed::Worked),
     /// What the leader read for each key of a [`RemoteReq::Lookup`].
     Looked(crate::lookup::Looked),
+    /// The rows of a [`RemoteReq::ScanRows`], those of whole blocks by their columns.
+    Pieces(Vec<teseladb_range::push::Piece>),
+    /// What the program of a [`RemoteReq::ScanRows`] made of its rows.
+    RowsWorked(teseladb_range::pushdown::Page),
+    /// The rows of a [`RemoteReq::ScanRows`] that changed; `None` when the range no longer has their history.
+    RowsChanged(Option<teseladb_range::changed::ChangedPage>),
 }
 
 const WRITE: u8 = 0;
@@ -414,16 +443,25 @@ const FOLLOWER_SCAN_AT_BACK: u8 = 25;
 const DERIVED: u8 = 26;
 /// The bytes of a range's derived writes in a span of its documents (026 FR-066).
 const DERIVED_BYTES: u8 = 27;
+/// [`RemoteReq::Lookup`] at a mark (005 FR-044): the keys and the filter of [`LOOKUP`], then the
+/// mark. A node of the version before does not read it, and the asker reads the keys one by one.
+const LOOKUP_AT: u8 = 28;
+/// A read of the rows of SQL (033): what it knows of the orders goes at the end. The tags of the others keep their bytes.
+const READ_ROWS_WITH: u8 = 29;
+const READ_ROWS_WITH_BACK: u8 = 30;
+const TXN_SOON: u8 = 31;
+const SCAN_ROWS: u8 = 32;
+const CUTS: u8 = 33;
 
-fn put_hlc(e: &mut Encoder, ts: Hlc) {
+pub(crate) fn put_hlc(e: &mut Encoder, ts: Hlc) {
     e.u64(ts.physical).u32(ts.logical);
 }
 
-fn get_hlc(d: &mut Decoder<'_>) -> Result<Hlc, DecodeError> {
+pub(crate) fn get_hlc(d: &mut Decoder<'_>) -> Result<Hlc, DecodeError> {
     Ok(Hlc { physical: d.u64()?, logical: d.u32()? })
 }
 
-fn put_view(e: &mut Encoder, v: &TxnView) {
+pub(crate) fn put_view(e: &mut Encoder, v: &TxnView) {
     e.bool(v.own.is_some()).u128(v.own.map_or(0, |t| t.0)).var(v.known.len() as u64);
     for (txn, k) in &v.known {
         e.u128(txn.0);
@@ -442,7 +480,37 @@ fn put_view(e: &mut Encoder, v: &TxnView) {
     }
 }
 
-fn get_view(d: &mut Decoder<'_>) -> Result<TxnView, DecodeError> {
+pub(crate) fn put_row_view(e: &mut Encoder, v: &RowView) {
+    e.bool(v.below.is_some()).u32(v.below.unwrap_or(0)).var(v.undone.len() as u64);
+    for (txn, undone) in &v.undone {
+        e.u128(txn.0).var(undone.len() as u64);
+        for (from, to) in undone {
+            e.u32(*from).u32(*to);
+        }
+    }
+}
+
+pub(crate) fn get_row_view(d: &mut Decoder<'_>) -> Result<RowView, DecodeError> {
+    let count = |d: &mut Decoder<'_>| {
+        let at = d.position();
+        let n = d.var()?;
+        if n > d.remaining() as u64 {
+            return Err(DecodeError::InvalidValue { offset: at });
+        }
+        Ok(n)
+    };
+    let (some, below) = (d.bool()?, d.u32()?);
+    let mut undone = std::collections::BTreeMap::new();
+    for _ in 0..count(d)? {
+        let txn = TxnId(d.u128()?);
+        let n = count(d)?;
+        let orders: Result<_, DecodeError> = (0..n).map(|_| Ok((d.u32()?, d.u32()?))).collect();
+        undone.insert(txn, orders?);
+    }
+    Ok(RowView { below: some.then_some(below), undone })
+}
+
+pub(crate) fn get_view(d: &mut Decoder<'_>) -> Result<TxnView, DecodeError> {
     let (some, own) = (d.bool()?, TxnId(d.u128()?));
     let at = d.position();
     let n = d.var()?;
@@ -461,7 +529,7 @@ fn get_view(d: &mut Decoder<'_>) -> Result<TxnView, DecodeError> {
         };
         known.insert(txn, k);
     }
-    Ok(TxnView { own: some.then_some(own), known })
+    Ok(TxnView { own: some.then_some(own), known, ..TxnView::default() })
 }
 
 fn put_wc(e: &mut Encoder, wc: WriteConcern) {
@@ -562,8 +630,23 @@ impl RemoteReq {
                 crate::txn_wire::put_op(&mut e, op);
                 put_deadline(&mut e, *deadline);
             }
+            RemoteReq::TxnSoon { op, deadline } => {
+                e.u8(TXN_SOON);
+                crate::txn_wire::put_op(&mut e, op);
+                put_deadline(&mut e, *deadline);
+            }
+            RemoteReq::ScanRows(scan) => {
+                e.u8(SCAN_ROWS);
+                scan.encode(&mut e);
+            }
             RemoteReq::ReadWith { key, scan, backward, at, concern, view, uncertain_to } => {
-                let tag = if *backward { READ_WITH_BACK } else { READ_WITH };
+                let rows = view.rows != RowView::default();
+                let tag = match (rows, *backward) {
+                    (false, false) => READ_WITH,
+                    (false, true) => READ_WITH_BACK,
+                    (true, false) => READ_ROWS_WITH,
+                    (true, true) => READ_ROWS_WITH_BACK,
+                };
                 e.u8(tag).bytes(key).bool(scan.is_some());
                 if let Some((end, limit)) = scan {
                     e.bytes(end).u32(*limit);
@@ -574,6 +657,9 @@ impl RemoteReq {
                 put_view(&mut e, view);
                 e.bool(uncertain_to.is_some());
                 put_hlc(&mut e, uncertain_to.unwrap_or(Hlc { physical: 0, logical: 0 }));
+                if rows {
+                    put_row_view(&mut e, &view.rows);
+                }
             }
             RemoteReq::BackupFetch { at, file, offset } => {
                 e.u8(BACKUP_FETCH);
@@ -597,6 +683,9 @@ impl RemoteReq {
             }
             RemoteReq::Live => {
                 e.u8(LIVE);
+            }
+            RemoteReq::Cuts { start, end } => {
+                e.u8(CUTS).bytes(start).bytes(end);
             }
             RemoteReq::DocCount { tenant, collection, span } => match span {
                 None => {
@@ -641,13 +730,17 @@ impl RemoteReq {
             RemoteReq::DerivedBytes { start, end } => {
                 e.u8(DERIVED_BYTES).bytes(start).bytes(end);
             }
-            RemoteReq::Lookup { keys, concern, filter } => {
-                e.u8(LOOKUP).var(keys.len() as u64);
+            RemoteReq::Lookup { keys, concern, filter, at } => {
+                // Without a mark, the bytes every node reads; with one, a tag of its own.
+                e.u8(if at.is_some() { LOOKUP_AT } else { LOOKUP }).var(keys.len() as u64);
                 for k in keys {
                     e.bytes(k);
                 }
                 e.u8(concern_code(*concern)).bool(filter.is_some());
                 e.bytes(filter.as_deref().unwrap_or_default());
+                if let Some(mark) = at {
+                    put_mark(&mut e, *mark);
+                }
             }
         }
         e.finish()
@@ -719,7 +812,12 @@ impl RemoteReq {
                 let op = crate::txn_wire::get_op(&mut d)?;
                 RemoteReq::Txn { op, deadline: get_deadline(&mut d)? }
             }
-            READ_WITH | READ_WITH_BACK => {
+            TXN_SOON => {
+                let op = crate::txn_wire::get_op(&mut d)?;
+                RemoteReq::TxnSoon { op, deadline: get_deadline(&mut d)? }
+            }
+            SCAN_ROWS => RemoteReq::ScanRows(Box::new(crate::rows_wire::ScanRows::decode(&mut d)?)),
+            READ_WITH | READ_WITH_BACK | READ_ROWS_WITH | READ_ROWS_WITH_BACK => {
                 let key = d.bytes()?.to_vec();
                 let scan = match d.bool()? {
                     true => Some((d.bytes()?.to_vec(), d.u32()?)),
@@ -727,10 +825,13 @@ impl RemoteReq {
                 };
                 let (some, mark) = (d.bool()?, get_hlc(&mut d)?);
                 let concern = get_concern(&mut d)?;
-                let view = get_view(&mut d)?;
+                let mut view = get_view(&mut d)?;
                 let (window, to) = (d.bool()?, get_hlc(&mut d)?);
                 let (at, uncertain_to) = (some.then_some(mark), window.then_some(to));
-                let backward = tag == READ_WITH_BACK;
+                if matches!(tag, READ_ROWS_WITH | READ_ROWS_WITH_BACK) {
+                    view.rows = get_row_view(&mut d)?;
+                }
+                let backward = matches!(tag, READ_WITH_BACK | READ_ROWS_WITH_BACK);
                 RemoteReq::ReadWith { key, scan, backward, at, concern, view, uncertain_to }
             }
             BACKUP_FETCH => {
@@ -758,6 +859,7 @@ impl RemoteReq {
                 on: d.bool()?,
             },
             LIVE => RemoteReq::Live,
+            CUTS => RemoteReq::Cuts { start: d.bytes()?.to_vec(), end: d.bytes()?.to_vec() },
             DOC_COUNT => RemoteReq::DocCount { tenant: d.u32()?, collection: d.u32()?, span: None },
             DOC_TALLY => RemoteReq::DocTally { tenant: d.u32()?, collection: d.u32()?, span: None },
             DOC_COUNT_IN => RemoteReq::DocCount {
@@ -806,7 +908,7 @@ impl RemoteReq {
             DERIVED_BYTES => {
                 RemoteReq::DerivedBytes { start: d.bytes()?.to_vec(), end: d.bytes()?.to_vec() }
             }
-            LOOKUP => {
+            LOOKUP | LOOKUP_AT => {
                 let n = d.var()?;
                 if n > d.remaining() as u64 {
                     return Err(DecodeError::InvalidValue { offset: at });
@@ -814,7 +916,8 @@ impl RemoteReq {
                 let keys = (0..n).map(|_| Ok(d.bytes()?.to_vec())).collect::<Result<_, _>>()?;
                 let concern = get_concern(&mut d)?;
                 let (some, filter) = (d.bool()?, d.bytes()?.to_vec());
-                RemoteReq::Lookup { keys, concern, filter: some.then_some(filter) }
+                let mark = if tag == LOOKUP_AT { Some(get_mark(&mut d)?) } else { None };
+                RemoteReq::Lookup { keys, concern, filter: some.then_some(filter), at: mark }
             }
             _ => return Err(DecodeError::InvalidValue { offset: at }),
         };
@@ -842,6 +945,10 @@ const OK_WRITTEN_AT: u8 = 14;
 const OK_SETTLED: u8 = 15;
 const OK_DOC_TALLY: u8 = 16;
 const OK_ARCHIVE_STATE: u8 = 17;
+const OK_SQL_ROWS: u8 = 18;
+const OK_PIECES: u8 = 19;
+const OK_ROWS_WORKED: u8 = 20;
+const OK_ROWS_CHANGED: u8 = 21;
 
 fn put_error(e: &mut Encoder, err: &RangeError) {
     let (tag, hint, text): (u8, u64, &str) = match err {
@@ -936,6 +1043,23 @@ pub fn encode_reply(r: &Result<RemoteReply, RangeError>) -> Vec<u8> {
         Ok(RemoteReply::Settled) => {
             e.u8(OK_SETTLED);
         }
+        Ok(RemoteReply::SqlRows(reply)) => {
+            e.u8(OK_SQL_ROWS).bytes(&teseladb_range::rows::encode_reply(reply));
+        }
+        Ok(RemoteReply::Pieces(pieces)) => {
+            e.u8(OK_PIECES);
+            crate::rows_wire::put_pieces(&mut e, pieces);
+        }
+        Ok(RemoteReply::RowsWorked(page)) => {
+            e.u8(OK_ROWS_WORKED);
+            page.encode(&mut e);
+        }
+        Ok(RemoteReply::RowsChanged(page)) => {
+            e.u8(OK_ROWS_CHANGED).bool(page.is_some());
+            if let Some(page) = page {
+                page.encode(&mut e);
+            }
+        }
         Ok(RemoteReply::Rows(rows)) => {
             e.u8(OK_ROWS).var(rows.len() as u64);
             for (k, v) in rows {
@@ -1028,6 +1152,19 @@ pub fn decode_reply(b: &[u8]) -> Result<Result<RemoteReply, RangeError>, DecodeE
             Ok(RemoteReply::Written { ts, result: d.bytes()?.to_vec(), entry })
         }
         OK_SETTLED => Ok(RemoteReply::Settled),
+        OK_SQL_ROWS => {
+            let reply = teseladb_range::rows::decode_reply(d.bytes()?);
+            let reply = reply.map_err(|_| DecodeError::InvalidValue { offset: at })?;
+            Ok(RemoteReply::SqlRows(Box::new(reply)))
+        }
+        OK_PIECES => Ok(RemoteReply::Pieces(crate::rows_wire::get_pieces(&mut d)?)),
+        OK_ROWS_WORKED => {
+            Ok(RemoteReply::RowsWorked(teseladb_range::pushdown::Page::decode(&mut d)?))
+        }
+        OK_ROWS_CHANGED => Ok(RemoteReply::RowsChanged(match d.bool()? {
+            true => Some(teseladb_range::changed::ChangedPage::decode(&mut d)?),
+            false => None,
+        })),
         OK_ROWS => {
             let n = d.var()?;
             if n > d.remaining() as u64 {
@@ -1227,8 +1364,26 @@ mod tests {
                         (TxnId(4), Known::Aborted),
                     ]
                     .into(),
+                    ..TxnView::default()
                 },
                 uncertain_to: Some(Hlc { physical: 254, logical: u32::MAX }),
+            },
+            // A read of the rows of SQL, with what it knows of the orders (033 FR-009, FR-010).
+            RemoteReq::ReadWith {
+                key: vec![1],
+                scan: Some((vec![2], 9)),
+                backward: true,
+                at: Some(Hlc { physical: 4, logical: 1 }),
+                concern: ReadConcern::Majority,
+                view: TxnView {
+                    own: Some(TxnId(1)),
+                    rows: RowView {
+                        below: Some(7),
+                        undone: [(TxnId(1), vec![(2, 4), (5, 6)]), (TxnId(9), vec![])].into(),
+                    },
+                    ..TxnView::default()
+                },
+                uncertain_to: None,
             },
             RemoteReq::ReadWith {
                 key: vec![1],
@@ -1255,6 +1410,13 @@ mod tests {
                 },
                 deadline: Some(7),
             },
+            RemoteReq::TxnSoon {
+                op: TxnOp::PushTxn {
+                    txn: TxnId(5),
+                    push: teseladb_range::intents::Push::To(Hlc { physical: 2, logical: 0 }),
+                },
+                deadline: Some(7),
+            },
             RemoteReq::BackupFetch {
                 at: Hlc { physical: 5, logical: 1 },
                 file: 2,
@@ -1277,6 +1439,7 @@ mod tests {
             RemoteReq::Fence { start: vec![1], end: vec![2], on: true },
             RemoteReq::Fence { start: vec![], end: vec![9], on: false },
             RemoteReq::Live,
+            RemoteReq::Cuts { start: vec![1], end: vec![2, 3] },
             RemoteReq::Archive { cmd: vec![4, 5, 6] },
             RemoteReq::ArchiveState,
             RemoteReq::Pushed {
@@ -1295,8 +1458,20 @@ mod tests {
                 keys: vec![vec![1, 2], vec![]],
                 concern: ReadConcern::Majority,
                 filter: Some(vec![5, 0, 0, 0, 0]),
+                at: None,
             },
-            RemoteReq::Lookup { keys: Vec::new(), concern: ReadConcern::Local, filter: None },
+            RemoteReq::Lookup {
+                keys: Vec::new(),
+                concern: ReadConcern::Local,
+                filter: None,
+                at: None,
+            },
+            RemoteReq::Lookup {
+                keys: vec![vec![7]],
+                concern: ReadConcern::Majority,
+                filter: Some(vec![5, 0, 0, 0, 0]),
+                at: Some(Hlc { physical: 77, logical: 3 }),
+            },
             RemoteReq::DocCount { tenant: 1, collection: 2, span: None },
             RemoteReq::DocCount { tenant: 1, collection: 2, span: Some((vec![3], vec![])) },
             RemoteReq::DocTally { tenant: 4, collection: 5, span: None },
@@ -1341,6 +1516,10 @@ mod tests {
                 entry: Some(EntryId { term: 3, index: 9 }),
             }),
             Ok(RemoteReply::Settled),
+            Ok(RemoteReply::SqlRows(Box::new(teseladb_range::rows::RowReply::Numbers {
+                first: 3,
+                last: -4,
+            }))),
             Err(RangeError::EntryLost),
             Ok(RemoteReply::Rows(vec![(vec![1], vec![2])])),
             Ok(RemoteReply::Value { ts: Hlc { physical: 5, logical: 2 }, value: None }),
@@ -1397,6 +1576,7 @@ mod tests {
                 commit_ts: Hlc { physical: 2, logical: 0 },
                 heartbeat_ts: Hlc { physical: 1, logical: 0 },
                 spans: vec![(vec![1], vec![2])],
+                sql: None,
             })),
             Err(RangeError::NotLeader { hint: NodeId(3) }),
             Err(RangeError::Timeout),
@@ -1459,6 +1639,30 @@ mod tests {
         assert_eq!(at.len(), plain.len() + 12, "the mark at the end");
         assert_eq!(scan(true, mark).encode()[0], FOLLOWER_SCAN_AT_BACK);
         assert_eq!(RemoteReq::decode(&at), Ok(scan(false, mark)));
+    }
+
+    #[test]
+    fn a_lookup_without_a_mark_keeps_its_bytes_and_one_at_a_mark_takes_a_tag_of_its_own() {
+        // 005 FR-044: the batch of 010 goes as before, which a node of the version before reads;
+        // only the batch of a command at its one mark uses the new tag.
+        let lookup = |at| RemoteReq::Lookup {
+            keys: vec![vec![1], vec![2, 3]],
+            concern: ReadConcern::Majority,
+            filter: Some(vec![9]),
+            at,
+        };
+        let plain = lookup(None).encode();
+        let mut old = Encoder::new();
+        old.u8(LOOKUP).var(2).bytes(&[1]).bytes(&[2, 3]);
+        old.u8(concern_code(ReadConcern::Majority)).bool(true).bytes(&[9]);
+        assert_eq!(plain, old.finish(), "the bytes of 010's batch");
+        let mark = Some(Hlc { physical: 11, logical: 2 });
+        let at = lookup(mark).encode();
+        assert_eq!(at[0], LOOKUP_AT);
+        assert_eq!(at.len(), plain.len() + 12, "the mark at the end");
+        assert_eq!(at[1..plain.len()], plain[1..], "the keys and the filter as without it");
+        assert_eq!(RemoteReq::decode(&at), Ok(lookup(mark)));
+        assert_eq!(RemoteReq::decode(&plain), Ok(lookup(None)));
     }
 
     #[test]

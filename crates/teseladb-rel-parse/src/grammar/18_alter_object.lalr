@@ -1,0 +1,748 @@
+// Changes of the schema, the owner and the operators.
+
+%type <Node> AlterObjectDependsStmt
+AlterObjectDependsStmt
+    : ALTER FUNCTION function_with_argtypes opt_no DEPENDS ON EXTENSION name
+        {
+            Some(
+                AlterObjectDependsStmt {
+                    object_type: ObjectType::ObjectFunction,
+                    object: $3.map(|n| (*n).into()),
+                    extname: Some(string($8)),
+                    remove: $4,
+                    ..AlterObjectDependsStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER PROCEDURE function_with_argtypes opt_no DEPENDS ON EXTENSION name
+        {
+            Some(
+                AlterObjectDependsStmt {
+                    object_type: ObjectType::ObjectProcedure,
+                    object: $3.map(|n| (*n).into()),
+                    extname: Some(string($8)),
+                    remove: $4,
+                    ..AlterObjectDependsStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER ROUTINE function_with_argtypes opt_no DEPENDS ON EXTENSION name
+        {
+            Some(
+                AlterObjectDependsStmt {
+                    object_type: ObjectType::ObjectRoutine,
+                    object: $3.map(|n| (*n).into()),
+                    extname: Some(string($8)),
+                    remove: $4,
+                    ..AlterObjectDependsStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TRIGGER name ON qualified_name opt_no DEPENDS ON EXTENSION name
+        {
+            Some(
+                AlterObjectDependsStmt {
+                    object_type: ObjectType::ObjectTrigger,
+                    relation: $5,
+                    object: list_node(vec![string($3)]),
+                    extname: Some(string($10)),
+                    remove: $6,
+                }
+                .into(),
+            )
+        }
+    | ALTER MATERIALIZED VIEW qualified_name opt_no DEPENDS ON EXTENSION name
+        {
+            Some(
+                AlterObjectDependsStmt {
+                    object_type: ObjectType::ObjectMatview,
+                    relation: $4,
+                    extname: Some(string($9)),
+                    remove: $5,
+                    ..AlterObjectDependsStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER INDEX qualified_name opt_no DEPENDS ON EXTENSION name
+        {
+            Some(
+                AlterObjectDependsStmt {
+                    object_type: ObjectType::ObjectIndex,
+                    relation: $3,
+                    extname: Some(string($8)),
+                    remove: $4,
+                    ..AlterObjectDependsStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Bool> opt_no
+opt_no
+    : NO { true }
+    | %empty { false }
+    ;
+
+%type <Node> AlterObjectSchemaStmt
+AlterObjectSchemaStmt
+    : ALTER AGGREGATE aggregate_with_argtypes SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectAggregate,
+                    object: $3.map(|n| (*n).into()),
+                    newschema: $6,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER COLLATION any_name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectCollation,
+                    object: list_node($3),
+                    newschema: $6,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER CONVERSION_P any_name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectConversion,
+                    object: list_node($3),
+                    newschema: $6,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER DOMAIN_P any_name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectDomain,
+                    object: list_node($3),
+                    newschema: $6,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER EXTENSION name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectExtension,
+                    object: Some(string($3)),
+                    newschema: $6,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER FUNCTION function_with_argtypes SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectFunction,
+                    object: $3.map(|n| (*n).into()),
+                    newschema: $6,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER OPERATOR operator_with_argtypes SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectOperator,
+                    object: $3.map(|n| (*n).into()),
+                    newschema: $6,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER OPERATOR CLASS any_name USING name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectOpclass,
+                    object: list_node(lcons(string($6), $4)),
+                    newschema: $9,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER OPERATOR FAMILY any_name USING name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectOpfamily,
+                    object: list_node(lcons(string($6), $4)),
+                    newschema: $9,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER PROCEDURE function_with_argtypes SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectProcedure,
+                    object: $3.map(|n| (*n).into()),
+                    newschema: $6,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER ROUTINE function_with_argtypes SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectRoutine,
+                    object: $3.map(|n| (*n).into()),
+                    newschema: $6,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TABLE relation_expr SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectTable,
+                    relation: $3,
+                    newschema: $6,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TABLE IF_P EXISTS relation_expr SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectTable,
+                    relation: $5,
+                    newschema: $8,
+                    missing_ok: true,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER STATISTICS any_name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectStatisticExt,
+                    object: list_node($3),
+                    newschema: $6,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TEXT_P SEARCH PARSER any_name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectTsparser,
+                    object: list_node($5),
+                    newschema: $8,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TEXT_P SEARCH DICTIONARY any_name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectTsdictionary,
+                    object: list_node($5),
+                    newschema: $8,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TEXT_P SEARCH TEMPLATE any_name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectTstemplate,
+                    object: list_node($5),
+                    newschema: $8,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TEXT_P SEARCH CONFIGURATION any_name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectTsconfiguration,
+                    object: list_node($5),
+                    newschema: $8,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SEQUENCE qualified_name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectSequence,
+                    relation: $3,
+                    newschema: $6,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SEQUENCE IF_P EXISTS qualified_name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectSequence,
+                    relation: $5,
+                    newschema: $8,
+                    missing_ok: true,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER VIEW qualified_name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectView,
+                    relation: $3,
+                    newschema: $6,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER VIEW IF_P EXISTS qualified_name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectView,
+                    relation: $5,
+                    newschema: $8,
+                    missing_ok: true,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER MATERIALIZED VIEW qualified_name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectMatview,
+                    relation: $4,
+                    newschema: $7,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER MATERIALIZED VIEW IF_P EXISTS qualified_name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectMatview,
+                    relation: $6,
+                    newschema: $9,
+                    missing_ok: true,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER FOREIGN TABLE relation_expr SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectForeignTable,
+                    relation: $4,
+                    newschema: $7,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER FOREIGN TABLE IF_P EXISTS relation_expr SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectForeignTable,
+                    relation: $6,
+                    newschema: $9,
+                    missing_ok: true,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TYPE_P any_name SET SCHEMA name
+        {
+            Some(
+                AlterObjectSchemaStmt {
+                    object_type: ObjectType::ObjectType,
+                    object: list_node($3),
+                    newschema: $6,
+                    ..AlterObjectSchemaStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Node> AlterOperatorStmt
+AlterOperatorStmt
+    : ALTER OPERATOR operator_with_argtypes SET '(' operator_def_list ')'
+        { Some(AlterOperatorStmt { opername: $3, options: $6 }.into()) }
+    ;
+
+%type <List> operator_def_list
+operator_def_list
+    : operator_def_elem { vec![elem($1)] }
+    | operator_def_list ',' operator_def_elem { append($1, elem($3)) }
+    ;
+
+%type <DefElem> operator_def_elem
+operator_def_elem
+    : ColLabel '=' NONE { Some(Box::new(def_elem($1, None, @1))) }
+    | ColLabel '=' operator_def_arg { Some(Box::new(def_elem($1, $3, @1))) }
+    | ColLabel { Some(Box::new(def_elem($1, None, @1))) }
+    ;
+
+%type <Node> operator_def_arg
+operator_def_arg
+    : func_type { $1.map(|n| (*n).into()) }
+    | reserved_keyword { Some(string(Some($1.to_owned()))) }
+    | qual_all_Op { list_node($1) }
+    | NumericOnly { $1 }
+    | Sconst { Some(string($1)) }
+    ;
+
+%type <Node> AlterTypeStmt
+AlterTypeStmt
+    : ALTER TYPE_P any_name SET '(' operator_def_list ')'
+        { Some(AlterTypeStmt { type_name: $3, options: $6 }.into()) }
+    ;
+
+%type <Node> AlterOwnerStmt
+AlterOwnerStmt
+    : ALTER AGGREGATE aggregate_with_argtypes OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectAggregate,
+                    object: $3.map(|n| (*n).into()),
+                    newowner: $6,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER COLLATION any_name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectCollation,
+                    object: list_node($3),
+                    newowner: $6,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER CONVERSION_P any_name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectConversion,
+                    object: list_node($3),
+                    newowner: $6,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER DATABASE name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectDatabase,
+                    object: Some(string($3)),
+                    newowner: $6,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER DOMAIN_P any_name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectDomain,
+                    object: list_node($3),
+                    newowner: $6,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER FUNCTION function_with_argtypes OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectFunction,
+                    object: $3.map(|n| (*n).into()),
+                    newowner: $6,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER opt_procedural LANGUAGE name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectLanguage,
+                    object: Some(string($4)),
+                    newowner: $7,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER LARGE_P OBJECT_P NumericOnly OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectLargeobject,
+                    object: $4,
+                    newowner: $7,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER OPERATOR operator_with_argtypes OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectOperator,
+                    object: $3.map(|n| (*n).into()),
+                    newowner: $6,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER OPERATOR CLASS any_name USING name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectOpclass,
+                    object: list_node(lcons(string($6), $4)),
+                    newowner: $9,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER OPERATOR FAMILY any_name USING name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectOpfamily,
+                    object: list_node(lcons(string($6), $4)),
+                    newowner: $9,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER PROCEDURE function_with_argtypes OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectProcedure,
+                    object: $3.map(|n| (*n).into()),
+                    newowner: $6,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER ROUTINE function_with_argtypes OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectRoutine,
+                    object: $3.map(|n| (*n).into()),
+                    newowner: $6,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SCHEMA name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectSchema,
+                    object: Some(string($3)),
+                    newowner: $6,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TYPE_P any_name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectType,
+                    object: list_node($3),
+                    newowner: $6,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TABLESPACE name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectTablespace,
+                    object: Some(string($3)),
+                    newowner: $6,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER STATISTICS any_name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectStatisticExt,
+                    object: list_node($3),
+                    newowner: $6,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TEXT_P SEARCH DICTIONARY any_name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectTsdictionary,
+                    object: list_node($5),
+                    newowner: $8,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER TEXT_P SEARCH CONFIGURATION any_name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectTsconfiguration,
+                    object: list_node($5),
+                    newowner: $8,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER FOREIGN DATA_P WRAPPER name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectFdw,
+                    object: Some(string($5)),
+                    newowner: $8,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SERVER name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectForeignServer,
+                    object: Some(string($3)),
+                    newowner: $6,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER EVENT TRIGGER name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectEventTrigger,
+                    object: Some(string($4)),
+                    newowner: $7,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER PUBLICATION name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectPublication,
+                    object: Some(string($3)),
+                    newowner: $6,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    | ALTER SUBSCRIPTION name OWNER TO RoleSpec
+        {
+            Some(
+                AlterOwnerStmt {
+                    object_type: ObjectType::ObjectSubscription,
+                    object: Some(string($3)),
+                    newowner: $6,
+                    ..AlterOwnerStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;

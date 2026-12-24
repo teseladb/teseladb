@@ -1613,6 +1613,7 @@ impl Backend for Mem {
             commit_ts,
             heartbeat_ts: ts,
             spans: Vec::new(),
+            sql: None,
         };
         match op {
             TxnOp::PutIntents { txn, writes, .. } => {
@@ -1761,6 +1762,8 @@ impl Backend for Mem {
                 self.unlocks += 1;
                 Ok(Reply::Intents { ts })
             }
+            // The commands of documents send none.
+            TxnOp::Rows(_) => Err(teseladb_range::host::RangeError::Unavailable),
             // Only the reaper sends these, and this node has none.
             TxnOp::FindIntents { .. } => Ok(Reply::Batch(Vec::new())),
             TxnOp::ForgetRecord { .. } => Err(teseladb_range::host::RangeError::WriteConflict),

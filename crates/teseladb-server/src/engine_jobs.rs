@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use teseladb::engine::core::coroutine::make_coroutine;
 use teseladb::engine::core::future::{ExceptionPtr, Future};
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
+use teseladb::engine::core::scheduling::SchedulingGroup;
 use teseladb::engine::core::sleep::sleep_steady;
 use teseladb_io::engine::{stacks, wait};
 
@@ -51,13 +52,23 @@ pub fn running() -> usize {
 /// Runs `f` in an engine thread of this shard and resolves with its result; a panic of `f`, or
 /// no engine thread to run it, fails the future. Runs on a shard.
 pub fn run<T: 'static>(f: impl FnOnce() -> T + 'static) -> Future<T> {
+    run_of(stacks::Kind::Commands, None, f)
+}
+
+/// The same in a thread of a kind and of a scheduling group.
+pub fn run_of<T: 'static>(
+    kind: stacks::Kind,
+    group: Option<SchedulingGroup>,
+    f: impl FnOnce() -> T + 'static,
+) -> Future<T> {
     let counted = Counted::new();
     let slot: Rc<RefCell<Option<T>>> = Rc::new(RefCell::new(None));
     let out = Rc::clone(&slot);
-    let done = stacks::run(Box::new(move || {
+    let job = Box::new(move || {
         let value = f();
         *out.borrow_mut() = Some(value);
-    }));
+    });
+    let done = stacks::run_of(kind, group, job);
     make_coroutine(async move {
         let _counted = counted;
         done.await?;

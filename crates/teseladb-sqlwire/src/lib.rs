@@ -14,6 +14,7 @@ pub mod errors;
 mod extended;
 pub mod flight;
 pub mod messages;
+pub mod rel;
 pub mod simple;
 pub mod startup;
 pub mod types;

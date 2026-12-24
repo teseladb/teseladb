@@ -25,7 +25,9 @@ use teseladb_io::peer::{JoinAccepted, PeerMsg};
 use teseladb_io::service::ServiceClass;
 use teseladb_io::{IoClass, answered_apart};
 use teseladb_meta::balancer::{BALANCE_EVERY, Decision, View, plan};
-use teseladb_meta::bootstrap::{create_data_range, data_range, needs_data_range};
+use teseladb_meta::bootstrap::{
+    create_data_range, create_sql_range, data_range, needs_data_range, needs_sql_range,
+};
 use teseladb_meta::command::{Group0Command, NodeAddrs, NodeState};
 use teseladb_meta::group0::{GROUP0, Group0Result, Group0Sm, RangeDesc};
 use teseladb_meta::liveness::{DEAD_AFTER, DEAD_AFTER_SETTING, dead_after};
@@ -198,7 +200,13 @@ pub enum NodeMsg {
     /// A request of the HTTP port for node `.0`, which opened its cursor or session (core 0,
     /// 019 FR-008): its answer, or none when the node cannot be reached.
     ForwardHttp(NodeId, Vec<u8>, AnswersSender),
-    /// The answer to the HTTP request node `.0` forwarded as its request `.1` (core 0).
+    /// The other nodes of the cluster, those that do not answer too (core 0).
+    OtherNodes(Sender<Vec<NodeId>>),
+    /// A question about the relational sessions of node `.0` (core 0, 036 FR-009): its answer, or none when the node
+    /// cannot be reached.
+    AskRel(NodeId, Vec<u8>, AnswersSender),
+    /// The answer to the request node `.0` forwarded as its request `.1`, of the HTTP port or of the relational sessions
+    /// (core 0).
     HttpAnswer(NodeId, u64, Vec<u8>),
     /// A core change between two cores of the node (007 FR-011).
     Relocate(RelocateMsg),
@@ -412,6 +420,8 @@ pub struct NodeLogic {
     presence: Option<Arc<NodePresence>>,
     /// Where core 0 hands the HTTP requests other nodes forward to the node's HTTP port.
     http_forwards: Option<HttpForwards>,
+    /// What answers the questions of other nodes about the relational sessions (036 FR-009).
+    rel_forwards: Option<HttpForwards>,
     /// The duties of core 0 for the `Meta2` ranges (007 FR-014).
     meta2: crate::meta2_ops::Meta2Ops,
     /// The node's time zone, where the balancer reads its window (core 0, 007 FR-017).
@@ -502,6 +512,7 @@ impl NodeLogic {
             load_next: Nanos::ZERO,
             presence: None,
             http_forwards: None,
+            rel_forwards: None,
         }
     }
 
@@ -513,6 +524,11 @@ impl NodeLogic {
     /// Where core 0 hands the HTTP requests other nodes forward (019 FR-008).
     pub fn with_http_forwards(self, forwards: HttpForwards) -> NodeLogic {
         NodeLogic { http_forwards: Some(forwards), ..self }
+    }
+
+    /// Hands the questions about the relational sessions to `forwards` (036 FR-009).
+    pub fn with_rel_forwards(self, forwards: HttpForwards) -> NodeLogic {
+        NodeLogic { rel_forwards: Some(forwards), ..self }
     }
 
     /// The node's `topologyVersion` counter, and whether it drained (it holds nothing and was
@@ -1076,6 +1092,12 @@ impl NodeLogic {
         let leads = self.is_leader() && self.create_op.is_none();
         if leads && self.group0().is_some_and(needs_data_range) {
             let cmd = create_data_range(FOUNDER).encode();
+            self.create_op = self.core.propose(GROUP0, &cmd, self.now).ok();
+            return;
+        }
+        let ready = |sm: &Group0Sm| needs_sql_range(sm) && crate::node_versions::sql_rows(sm);
+        if let (true, Some((me, _))) = (leads && self.group0().is_some_and(ready), &self.me) {
+            let cmd = create_sql_range(*me).encode();
             self.create_op = self.core.propose(GROUP0, &cmd, self.now).ok();
         }
     }
@@ -2229,11 +2251,14 @@ impl NodeLogic {
                     }
                     // The node's HTTP port answers it, then core 0 sends the answer
                     // ([`NodeMsg::HttpAnswer`]); without a port, an empty answer.
-                    (Ok(Request::Http(body)), _) => {
-                        let handed = match &self.http_forwards {
-                            Some(h) => h.hand(f.from, f.req, body),
-                            None => false,
+                    // So does the port of the relational sessions.
+                    (Ok(request @ (Request::Http(_) | Request::Rel(_))), _) => {
+                        let (slot, body) = match request {
+                            Request::Rel(body) => (&self.rel_forwards, body),
+                            Request::Http(body) => (&self.http_forwards, body),
+                            _ => (&None, Vec::new()),
                         };
+                        let handed = slot.as_ref().is_some_and(|h| h.hand(f.from, f.req, body));
                         if !handed {
                             self.core.answer_forward(f.from, f.req, Bytes::new());
                         }
@@ -2434,6 +2459,7 @@ fn remote_class(req: &RemoteReq) -> ServiceClass {
         RemoteReq::ReadWith { scan: Some((_, limit)), .. } if long(*limit) => {
             ServiceClass::Background
         }
+        RemoteReq::ScanRows(scan) if long(scan.limit) => ServiceClass::Background,
         // A filtered part is a scan; an aggregation's part reads a whole range's part, behind
         // the document operations.
         RemoteReq::Pushed {
@@ -2454,13 +2480,16 @@ fn data_class(req: &DataReq) -> ServiceClass {
         // the work of the batches of keys that scan would send, which run with the document
         // operations: in the background's queue the aggregation waited for the slowest of
         // its cores (002 run n2: 5.9 ms an aggregation, the parts' wait with a p90 of 1 ms).
-        DataReq::Folds(_, _, Fold(_, Some(_))) => ServiceClass::Foreground,
+        DataReq::Folds(_, _, Fold(_, Some(_))) | DataReq::FoldsAt(_, _, Fold(_, Some(_)), _) => {
+            ServiceClass::Foreground
+        }
         // The same span, with its entries read by the core first.
         DataReq::FoldsByIndex(..) => ServiceClass::Foreground,
         // An aggregation's part reads a whole range's part: behind the document operations.
-        DataReq::Partial(..) | DataReq::Folds(..) | DataReq::FoldsNext(_) => {
-            ServiceClass::Background
-        }
+        DataReq::Partial(..)
+        | DataReq::Folds(..)
+        | DataReq::FoldsAt(..)
+        | DataReq::FoldsNext(_) => ServiceClass::Background,
         _ => ServiceClass::Foreground,
     }
 }
@@ -2668,6 +2697,7 @@ impl CoreLogic for NodeLogic {
                 | DataReq::At(..)
                 | DataReq::Partial(..)
                 | DataReq::Folds(..)
+                | DataReq::FoldsAt(..)
                 | DataReq::FoldsByIndex(..),
                 reply,
             ) => {
@@ -2753,6 +2783,15 @@ impl CoreLogic for NodeLogic {
             NodeMsg::CurrentOps(reply) => self.current_ops(reply),
             NodeMsg::ForwardHttp(to, body, reply) => {
                 let b = Bytes::from_vec(crate::forward::Request::Http(body).encode());
+                let op = self.core.forward(to, b, self.now);
+                self.op_lists.start(vec![op], reply);
+            }
+            NodeMsg::OtherNodes(reply) => {
+                let me = self.me.as_ref().map_or(NodeId(0), |(id, _)| *id);
+                let _ = reply.send(self.live_others(me));
+            }
+            NodeMsg::AskRel(to, body, reply) => {
+                let b = Bytes::from_vec(crate::forward::Request::Rel(body).encode());
                 let op = self.core.forward(to, b, self.now);
                 self.op_lists.start(vec![op], reply);
             }
@@ -2925,6 +2964,12 @@ mod tests {
             cores: 0,
             inference: Vec::new(),
         }
+    }
+
+    /// How many ranges of documents there are: the relational space has its own.
+    fn documents(sm: &Group0Sm) -> usize {
+        let end = teseladb_meta::bootstrap::DATA_END;
+        sm.ranges.values().filter(|r| r.start.as_slice() < &end[..]).count()
     }
 
     /// Nodes of one core each, over `MemDisk`, in logical time; frames go straight to their node,
@@ -4446,7 +4491,7 @@ mod tests {
             let put = DataReq::Put { key: vec![1, k], value: vec![k], wc };
             assert!(matches!(c.data(1, put), Ok(DataReply::Put(_))));
         }
-        let ranges = |c: &mut Cluster| c.logic(1).group0().map_or(0, |sm| sm.ranges.len());
+        let ranges = |c: &mut Cluster| c.logic(1).group0().map_or(0, documents);
         let settled = |c: &mut Cluster| {
             c.logic(1).group0().is_some_and(|sm| sm.ranges.values().all(|d| !d.settling))
         };
@@ -4495,7 +4540,7 @@ mod tests {
         let wc = WriteConcern { w: W::Majority, j: true };
         let put = DataReq::Put { key: vec![1, 6], value: vec![6], wc };
         assert!(matches!(c.data(1, put), Ok(DataReply::Put(_))));
-        let ranges = |c: &mut Cluster| c.logic(1).group0().map_or(0, |sm| sm.ranges.len());
+        let ranges = |c: &mut Cluster| c.logic(1).group0().map_or(0, documents);
         c.run_until(|c| {
             c.logic(1).group0().is_some_and(|sm| sm.ranges.values().all(|d| !d.settling))
         });

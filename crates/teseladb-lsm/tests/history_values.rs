@@ -267,6 +267,68 @@ fn a_meta_in_the_history_file_of_a_flush_stays_out_of_a_scan_of_documents() {
     meta_under_a_retracted_intent(false);
 }
 
+/// The metas of a document that transactions write again and again pile up under its meta's key
+/// until the GC threshold passes them: thousands for an account of the one-node load. A read that
+/// wakes their history file (FR-031) under a retracted intent does not go through them: the first
+/// one it meets says the key shows nothing, since a key that holds a version of history holds no
+/// other a read by key or a scan in key order gives (FR-047). Read one by one below each mark,
+/// each of them a delta to apply from the newest (FR-035), a scan of five accounts took 844 ms and
+/// a third of the reactors' time went there (002, passes xnf1 and xnf2: the load of 0.3.0 without
+/// its fixed marks did 2,124 operations a second where the version before it did 4,759).
+#[test]
+fn a_read_does_not_go_through_the_old_metas_of_a_key() {
+    let lookups = |versions: u64| {
+        let mut disk = MemDisk::new();
+        let mut lsm = open(&config(), &mut disk);
+        metas_under_a_retracted_intent(&mut lsm, &mut disk, versions, true);
+        flush(&mut lsm, &mut disk);
+        // A read below the newest of the old metas: the version of the meta's key at its mark is
+        // one of them, in the history file.
+        let at = versions - 10;
+        let one = vec![(doc(1), Kind::Put)];
+        // Once, so that every block of the files is in the cache.
+        assert_eq!(scan_both(&mut lsm, &mut disk, at), [one.clone(), one.clone()]);
+        let before = lsm.metrics().cache_hits_total;
+        assert_eq!(scan_both(&mut lsm, &mut disk, at), [one.clone(), one]);
+        lsm.metrics().cache_hits_total - before
+    };
+    let (few, many) = (lookups(40), lookups(640));
+    assert!(many <= few + 16, "{many} block lookups with 640 old metas, {few} with 40");
+}
+
+/// Document 1 and its meta written `versions` times in several files, compacted when `compacted`,
+/// and then by a transaction that commits above them all: the mark above its commit.
+fn metas_under_a_retracted_intent(
+    lsm: &mut Lsm,
+    disk: &mut MemDisk,
+    versions: u64,
+    compacted: bool,
+) -> u64 {
+    let mut index = 0;
+    for version in 1..=versions {
+        index += 2;
+        lsm.put(G, index - 1, &doc(1), ts(version, 0), &[DOCUMENT_VALUE, 1]).unwrap();
+        lsm.put(G, index, &meta(1), ts(version, 0), &big_meta(version)).unwrap();
+        if version % 10 == 0 {
+            flush(lsm, disk);
+        }
+    }
+    if compacted {
+        compact(lsm, disk);
+    }
+    index += 2;
+    let (intent, commit_at) = (ts(versions + 10, 0), ts(versions + 20, 0));
+    lsm.put_intent(G, index - 1, &doc(1), intent, b"txn").unwrap();
+    lsm.put_intent(G, index, &meta(1), intent, b"txn").unwrap();
+    flush(lsm, disk);
+    let (committed_doc, committed_meta) = ([DOCUMENT_VALUE, 2], big_meta(versions + 20));
+    let commit = |value| Some(Commit { ts: commit_at, kind: Kind::Put, value });
+    index += 2;
+    lsm.resolve_intent(G, index - 1, &doc(1), intent, commit(&committed_doc[..])).unwrap();
+    lsm.resolve_intent(G, index, &meta(1), intent, commit(&committed_meta[..])).unwrap();
+    versions + 30
+}
+
 fn meta_under_a_retracted_intent(compacted: bool) {
     let mut disk = MemDisk::new();
     let mut lsm = open(&config(), &mut disk);

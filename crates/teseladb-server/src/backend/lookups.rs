@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use teseladb_io::engine::answer as mpsc;
 
+use teseladb_hlc::Hlc;
 use teseladb_io::engine::CoreInput;
 use teseladb_range::read::ReadConcern;
 use teseladb_types::GroupId;
@@ -164,8 +165,86 @@ impl ServerBackend {
         }
     }
 
-    /// [`teseladb_wire::commands::Backend::fetch_documents`]: `None` for a read at a command's
-    /// mark or with a read preference, which read key by key.
+    /// The documents under `keys` for a command that reads at a mark: at the one it fixed over
+    /// several ranges (005 FR-044), each as a point read on the view of its range at that mark,
+    /// which skips the files its filters rule out. The keys no view of this node serves (a range
+    /// another node leads, a view that lacks a write) go to the core of their range in batches
+    /// with the mark and `filter`, as the keys of a command without a mark do; a key whose batch
+    /// is not answered is read as a scan of that one key at the mark. `None` for a mark the views
+    /// do not serve (a client's, one with an uncertainty window): the caller reads key by key.
+    ///
+    /// Declined for every mark, each document of a command over a collection with partitions
+    /// was a scan of its own, split over every partition: 236 million scans in a run of the
+    /// one-node load of 0.3.0 where the version before opened 2.7 (002, pass d50).
+    fn fetch_at_mark(
+        &mut self,
+        keys: &[Vec<u8>],
+        filter: Option<&[u8]>,
+        concern: ReadConcern,
+    ) -> Result<Option<Vec<Fetched>>, CommandError> {
+        let Some(at) = self.view_mark() else { return Ok(None) };
+        let mut found: Vec<Option<Fetched>> = vec![None; keys.len()];
+        let mut by_range: Vec<((GroupId, u16), Vec<usize>)> = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            // A long batch of point reads gives the shard back once its quota is used up.
+            teseladb_io::engine::wait::yield_if_asked();
+            if let Some(value) = self.read_outside_at(key, concern, at) {
+                KEYS_HERE.fetch_add(1, Ordering::Relaxed);
+                found[i] = Some(value.map_or(Fetched::Missing, Fetched::Doc));
+                continue;
+            }
+            let Some(e) = self.h.routes.lookup(key) else { continue };
+            match by_range.iter_mut().find(|(r, _)| *r == (e.group, e.core)) {
+                Some((_, places)) => places.push(i),
+                None => by_range.push(((e.group, e.core), vec![i])),
+            }
+        }
+        // The keys no view of this node serves go to the core of their range in batches, with
+        // the mark: the leader, on this node or on another, reads them all at it. One by one,
+        // each was a read of its own through the cores as a transaction's: 14 million in a pass
+        // of the load on three nodes, where two of three ranges are another node's (002, `k2`).
+        let waiting: Vec<Waiting> = by_range
+            .iter()
+            .flat_map(|(range, places)| places.chunks(BATCH).map(move |c| (*range, c)))
+            .filter_map(|(range, places)| {
+                self.send_batch(range, (keys, places), filter, (concern, Some(at)))
+            })
+            .collect();
+        let until = self.until();
+        for (places, answer) in waiting {
+            let wait = until.saturating_duration_since(Instant::now());
+            match answer.recv_timeout(wait) {
+                Ok(Ok(DataReply::Remote(RemoteReply::Looked(got))))
+                    if got.len() == places.len() =>
+                {
+                    for (i, f) in places.into_iter().zip(got) {
+                        found[i] = f;
+                    }
+                }
+                // A leader of the version before does not read the batch, one that met a
+                // transaction's intent does not answer it: its keys are read one by one.
+                _ => note_fallback(Fallback::Lookup),
+            }
+        }
+        let document = |key: &[u8], doc| teseladb_keys::stored::document_value(key, doc);
+        let mut fetched = Vec::with_capacity(keys.len());
+        for (key, f) in keys.iter().zip(found) {
+            fetched.push(match f {
+                Some(Fetched::Doc(doc)) => Fetched::Doc(document(key, doc)),
+                Some(Fetched::Kept(doc)) => Fetched::Kept(document(key, doc)),
+                Some(f) => f,
+                None => {
+                    let end = [key.as_slice(), &[0]].concat();
+                    let row = self.scan_stored(key, &end, 1, concern)?.pop();
+                    row.map_or(Fetched::Missing, |(_, v)| Fetched::Doc(document(key, v)))
+                }
+            });
+        }
+        Ok(Some(fetched))
+    }
+
+    /// [`teseladb_wire::commands::Backend::fetch_documents`]: `None` with a read preference and at a mark the
+    /// views do not serve, which read key by key; at one they serve, [`ServerBackend::fetch_at_mark`].
     pub(super) fn fetch_together(
         &mut self,
         keys: &[Vec<u8>],
@@ -173,8 +252,11 @@ impl ServerBackend {
         concern: ReadConcern,
     ) -> Result<Option<Vec<Fetched>>, CommandError> {
         let primary = self.read_pref.as_ref().is_none_or(|p| p.mode == super::Mode::Primary);
-        if self.read_mark.is_some() || !primary {
+        if !primary {
             return Ok(None);
+        }
+        if self.read_mark.is_some() {
+            return self.fetch_at_mark(keys, filter, concern);
         }
         let mut found: Vec<Option<Fetched>> = vec![None; keys.len()];
         // The keys that lie together in a range come from one scan forward of their span.
@@ -200,7 +282,9 @@ impl ServerBackend {
         let waiting: Vec<Waiting> = by_range
             .iter()
             .flat_map(|(range, places)| places.chunks(BATCH).map(move |c| (*range, c)))
-            .filter_map(|(range, places)| self.send_batch(range, (keys, places), filter, concern))
+            .filter_map(|(range, places)| {
+                self.send_batch(range, (keys, places), filter, (concern, None))
+            })
             .collect();
         let until = self.until();
         for (places, answer) in waiting {
@@ -238,19 +322,20 @@ impl ServerBackend {
             .map(Some)
     }
 
-    /// Sends the keys of `places` to the core of `range`, with `filter`; `None` when the core
-    /// does not take it.
+    /// Sends the keys of `places` to the core of `range`, with `filter` and the mark to read
+    /// them at, if the command has one; `None` when the core does not take it.
     fn send_batch(
         &self,
         (group, core): (GroupId, u16),
         (keys, places): (&[Vec<u8>], &[usize]),
         filter: Option<&[u8]>,
-        concern: ReadConcern,
+        (concern, at): (ReadConcern, Option<Hlc>),
     ) -> Option<Waiting> {
         let req = RemoteReq::Lookup {
             keys: places.iter().map(|&i| keys[i].clone()).collect(),
             concern,
             filter: filter.map(<[u8]>::to_vec),
+            at,
         };
         let (tx, rx) = mpsc::channel();
         let msg = self.to_core(NodeMsg::Data(DataReq::Remote(group, req), tx));

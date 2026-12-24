@@ -1,0 +1,32 @@
+[package]
+name = "teseladb-rel-ext"
+version = "0.1.0"
+description = "The bundled extensions (038)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-crypto.workspace = true
+teseladb-deflate.workspace = true
+teseladb-hash.workspace = true
+teseladb-names.workspace = true
+teseladb-rel-catalog.workspace = true
+teseladb-rel-core.workspace = true
+teseladb-rel-data.workspace = true
+teseladb-rel-exec.workspace = true
+teseladb-rel-nodes.workspace = true
+teseladb-rel-parse.workspace = true
+teseladb-rel-plan.workspace = true
+teseladb-rel-search.workspace = true
+teseladb-rel-types.workspace = true
+teseladb-search = { path = "../teseladb-search" }
+teseladb-types.workspace = true
+
+[dev-dependencies]
+teseladb-rel-session.workspace = true
+teseladb-rel-testkit.workspace = true

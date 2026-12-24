@@ -16,6 +16,7 @@ pub mod net;
 pub mod node;
 pub mod objstore;
 pub mod registry;
+pub mod sql_session;
 pub mod trace;
 pub mod variants;
 pub mod workloads;

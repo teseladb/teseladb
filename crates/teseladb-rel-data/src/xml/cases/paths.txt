@@ -1,0 +1,1367 @@
+select xpath('$$', '<?xml version="1.0"?><r xmlns:p="urn:p" xmlns="urn:d" a="1"><!--c--><?pi some?><p:x id="i1" p:y="2">one</p:x><x xml:lang="en-US">two<b>3</b></x><n>10</n><n>-4.5</n></r>', array[array['p','urn:p'],array['d','urn:d']])
+%%
+/
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>
+>"}
+%%
+//*
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>","<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>","<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>","<b xmlns=\"urn:d\">3</b>","<n xmlns=\"urn:d\">10</n>","<n xmlns=\"urn:d\">-4.5</n>"}
+%%
+//@*
+>{1,i1,2,en-US}
+%%
+/d:r/namespace::*
+>{http://www.w3.org/XML/1998/namespace,urn:d,urn:p}
+%%
+1 div 0
+>{Infinity}
+%%
+-1 div 0
+>{-Infinity}
+%%
+0 div 0
+>{NaN}
+%%
+-0
+>{-0}
+%%
+1.5
+>{1.5}
+%%
+.5
+>{0.5}
+%%
+5.
+>{5}
+%%
+1e3
+>{1000}
+%%
+100000000000000000000
+>{1e+20}
+%%
+0.1 + 0.2
+>{0.30000000000000004}
+%%
+0.000001
+>{1e-06}
+%%
+string(0.000001)
+>{1e-06}
+%%
+string(1000000000)
+>{1000000000}
+%%
+string(1000000001)
+>{1000000001}
+%%
+string(12345678901234567890)
+>{1.23456789012346e+19}
+%%
+string(0.1+0.2)
+>{0.3}
+%%
+string(1 div 3)
+>{0.333333333333333}
+%%
+string(-0.0)
+>{0}
+%%
+string(1 div 0)
+>{Infinity}
+%%
+number("abc")
+>{NaN}
+%%
+number(" 12 ")
+>{12}
+%%
+number("+1")
+>{NaN}
+%%
+number("1e2")
+>{100}
+%%
+number("-")
+>{-0}
+%%
+number("-.5")
+>{-0.5}
+%%
+"it's"
+>{it's}
+%%
+'a<b'
+>{a&lt;b}
+%%
+1 +
+!invalid XPath expression DETAIL: Invalid expression
+%%
+//d:x[
+!invalid XPath expression DETAIL: Invalid expression
+%%
+//z:x
+!could not create XPath object DETAIL: Undefined namespace prefix
+%%
+foo()
+!could not create XPath object DETAIL: Unregistered function
+%%
+z:foo()
+!could not create XPath object
+%%
+$v
+!could not create XPath object DETAIL: Undefined variable
+%%
+count(1)
+!could not create XPath object DETAIL: Invalid type
+%%
+count()
+!could not create XPath object DETAIL: Invalid number of arguments
+%%
+count(//*,1)
+!could not create XPath object DETAIL: Invalid number of arguments
+%%
+string-length("añb")
+>{3}
+%%
+concat("a")
+!could not create XPath object DETAIL: Invalid number of arguments
+%%
+concat("a","b",'c')
+>{abc}
+%%
+translate("bar","abc","AB")
+>{BAr}
+%%
+substring("12345",1.5,2.6)
+>{234}
+%%
+substring("12345", 0 div 0, 3)
+>{""}
+%%
+substring("12345", -42, 1 div 0)
+>{12345}
+%%
+substring("12345", 2)
+>{2345}
+%%
+normalize-space("  a  b ")
+>{"a b"}
+%%
+round(-1.5)
+>{-1}
+%%
+round(2.5)
+>{3}
+%%
+round(-0.2)
+>{-0}
+%%
+floor(-1.5)
+>{-2}
+%%
+ceiling(-0.5)
+>{-0}
+%%
+5 mod 2
+>{1}
+%%
+-5 mod 2
+>{-1}
+%%
+5 mod -2
+>{1}
+%%
+1.5 mod 0.5
+>{0}
+%%
+5 mod 0
+>{NaN}
+%%
+sum(//d:n)
+>{5.5}
+%%
+sum(1)
+!could not create XPath object DETAIL: Invalid type
+%%
+lang("en")
+>{false}
+%%
+//*[lang("en")]
+>{"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>","<b xmlns=\"urn:d\">3</b>"}
+%%
+id("i1")
+>{}
+%%
+not(1)
+>{false}
+%%
+boolean(//zz)
+>{false}
+%%
+true()
+>{true}
+%%
+//d:x | //p:x
+>{"<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>","<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+//d:x | 1
+!could not create XPath object DETAIL: Invalid type
+%%
+1 = 1
+>{true}
+%%
+"a" < "b"
+>{false}
+%%
+//d:n > 5
+>{true}
+%%
+//d:n = //d:n
+>{true}
+%%
+name(//p:x)
+>{p:x}
+%%
+local-name(//p:x)
+>{x}
+%%
+namespace-uri(//p:x)
+>{urn:p}
+%%
+name(/)
+>{""}
+%%
+position()
+!could not create XPath object DETAIL: Invalid context position
+%%
+last()
+!could not create XPath object DETAIL: Invalid context size
+%%
+//*[position()=last()]
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>","<b xmlns=\"urn:d\">3</b>","<n xmlns=\"urn:d\">-4.5</n>"}
+%%
+(//*)[2]
+>{"<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>"}
+%%
+//*[2]
+>{"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+//text()
+>{one,two,3,10,-4.5}
+%%
+//comment()
+>{<!--c-->}
+%%
+//processing-instruction()
+>{"<?pi some?>"}
+%%
+//processing-instruction("pi")
+>{"<?pi some?>"}
+%%
+//processing-instruction(pi)
+!invalid XPath expression DETAIL: Start of literal
+!Invalid expression
+%%
+//node()
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>",<!--c-->,"<?pi some?>","<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>",one,"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>",two,"<b xmlns=\"urn:d\">3</b>",3,"<n xmlns=\"urn:d\">10</n>",10,"<n xmlns=\"urn:d\">-4.5</n>",-4.5}
+%%
+..
+>{}
+%%
+.
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>
+>"}
+%%
+self::node()
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>
+>"}
+%%
+ancestor::*
+>{}
+%%
+//d:b/ancestor::*
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>","<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+//d:b/ancestor-or-self::*[1]
+>{"<b xmlns=\"urn:d\">3</b>"}
+%%
+//d:b/preceding::*[1]
+>{"<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>"}
+%%
+//p:x/following::*
+>{"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>","<b xmlns=\"urn:d\">3</b>","<n xmlns=\"urn:d\">10</n>","<n xmlns=\"urn:d\">-4.5</n>"}
+%%
+//p:x/following-sibling::*[1]
+>{"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+//d:x/preceding-sibling::node()
+>{<!--c-->,"<?pi some?>","<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>"}
+%%
+bad::x
+!invalid XPath expression DETAIL: Invalid expression
+%%
+child::
+!invalid XPath expression DETAIL: Invalid expression
+%%
+@
+!invalid XPath expression DETAIL: Invalid expression
+%%
+
+!empty XPath expression
+%%
+"abc
+!invalid XPath expression DETAIL: Unfinished literal
+%%
+a b
+!invalid XPath expression DETAIL: Invalid expression
+%%
+()
+!invalid XPath expression DETAIL: Invalid expression
+%%
+1 2
+!invalid XPath expression DETAIL: Invalid expression
+%%
+//d:r/@a/..
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>"}
+%%
+//@a = 1
+>{true}
+%%
+-//d:n
+>{-10}
+%%
+--1
+>{1}
+%%
+2*3
+>{6}
+%%
+* * *
+>{NaN}
+%%
+div
+>{}
+%%
+div div div
+>{NaN}
+%%
+-"a"
+>{NaN}
+%%
+starts-with("abc","ab")
+>{true}
+%%
+contains("abc","")
+>{true}
+%%
+substring-before("a/b","/")
+>{a}
+%%
+substring-after("a/b","/")
+>{b}
+%%
+//d:x/@xml:lang
+>{en-US}
+%%
+//xml:foo
+>{}
+%%
+current()
+!could not create XPath object DETAIL: Unregistered function
+%%
+here()
+!could not create XPath object DETAIL: Unregistered function
+%%
+document("x")
+!could not create XPath object DETAIL: Unregistered function
+%%
+generate-id(/)
+!could not create XPath object DETAIL: Unregistered function
+%%
+id(//@id)
+>{}
+%%
+string(//d:n)
+>{10}
+%%
+string()
+>{onetwo310-4.5}
+%%
+number()
+>{NaN}
+%%
+name(1)
+!could not create XPath object DETAIL: Invalid type
+%%
+/ | //@a
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>
+>",1}
+%%
+number("")
+>{NaN}
+%%
+/é
+>{}
+%%
+//processing-instruction(pi
+!invalid XPath expression DETAIL: Start of literal
+!Invalid expression
+%%
+//processing-instruction("pi
+!invalid XPath expression DETAIL: Unfinished literal
+!Invalid expression
+%%
+//text(1)
+!invalid XPath expression DETAIL: Missing closing curly brace
+%%
+//text(
+!invalid XPath expression DETAIL: Missing closing curly brace
+%%
+//comment("a")
+!invalid XPath expression DETAIL: Missing closing curly brace
+%%
+//foo()
+!invalid XPath expression DETAIL: Invalid expression
+%%
+//foo::a
+!invalid XPath expression DETAIL: Invalid expression
+%%
+(1
+!invalid XPath expression DETAIL: Invalid expression
+%%
+(1]
+!invalid XPath expression DETAIL: Invalid expression
+%%
+$
+!invalid XPath expression DETAIL: Expected $ for variable reference
+%%
+$ v
+!invalid XPath expression DETAIL: Expected $ for variable reference
+%%
+$p:v
+!could not create XPath object DETAIL: Undefined variable
+%%
+//*[1
+!invalid XPath expression DETAIL: Invalid predicate
+%%
+//*[]
+!invalid XPath expression DETAIL: Invalid expression
+%%
+//*[1]]
+!invalid XPath expression DETAIL: Invalid expression
+%%
+count(1
+!invalid XPath expression DETAIL: Invalid expression
+%%
+count(1,)
+!invalid XPath expression DETAIL: Invalid expression
+%%
+count(,)
+!invalid XPath expression DETAIL: Invalid expression
+%%
+concat("a",
+!could not create XPath object DETAIL: Invalid number of arguments
+%%
+1.
+>{1}
+%%
+1.5.6
+!invalid XPath expression DETAIL: Invalid expression
+%%
+. .
+!invalid XPath expression DETAIL: Invalid expression
+%%
+...
+!invalid XPath expression DETAIL: Invalid expression
+%%
+....
+!invalid XPath expression DETAIL: Invalid expression
+%%
+./..
+>{}
+%%
+.//.
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>",<!--c-->,"<?pi some?>","<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>",one,"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>",two,"<b xmlns=\"urn:d\">3</b>",3,"<n xmlns=\"urn:d\">10</n>",10,"<n xmlns=\"urn:d\">-4.5</n>",-4.5}
+%%
+//
+!invalid XPath expression DETAIL: Invalid expression
+%%
+/ /
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>
+>"}
+%%
+///
+!invalid XPath expression DETAIL: Invalid expression
+%%
+/[1]
+!invalid XPath expression DETAIL: Invalid expression
+%%
+.[1]
+!invalid XPath expression DETAIL: Invalid expression
+%%
+..[1]
+!invalid XPath expression DETAIL: Invalid expression
+%%
+self::*[1]/a b
+!invalid XPath expression DETAIL: Invalid expression
+%%
+child ::d:r
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>"}
+%%
+child:: d:r
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>"}
+%%
+child: :d:r
+!invalid XPath expression DETAIL: Invalid expression
+%%
+d : r
+!invalid XPath expression DETAIL: Invalid expression
+%%
+d: r
+!invalid XPath expression DETAIL: Invalid expression
+%%
+d :r
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>"}
+%%
+d:*
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>"}
+%%
+d: *
+!invalid XPath expression DETAIL: Invalid expression
+%%
+//*:x
+!invalid XPath expression DETAIL: Invalid expression
+%%
+//@
+!invalid XPath expression DETAIL: Invalid expression
+%%
+//@*:a
+!invalid XPath expression DETAIL: Invalid expression
+%%
+attribute::
+!invalid XPath expression DETAIL: Invalid expression
+%%
+namespace::p
+>{}
+%%
+//d:n[. > 5]
+>{"<n xmlns=\"urn:d\">10</n>"}
+%%
+//d:n[.="10"]/text()
+>{10}
+%%
+1 and 0
+>{false}
+%%
+1 or 0
+>{true}
+%%
+1 or $v
+>{true}
+%%
+0 and $v
+>{false}
+%%
+1 != 2
+>{true}
+%%
+1 <= 2
+>{true}
+%%
+1 ! 2
+!invalid XPath expression DETAIL: Invalid expression
+%%
+1 = 2 = 0
+>{true}
+%%
+1 < 2 < 3
+>{true}
+%%
+1and 1
+>{true}
+%%
+1 and1
+>{true}
+%%
+a and
+!invalid XPath expression DETAIL: Invalid expression
+%%
+a or b or c
+>{false}
+%%
+and and and
+>{false}
+%%
+or
+>{}
+%%
+mod
+>{}
+%%
+mod mod mod
+>{NaN}
+%%
+2 mod mod
+>{NaN}
+%%
+1div 2
+>{0.5}
+%%
+4 div2
+>{2}
+%%
+4 * 2 * 3
+>{24}
+%%
+4 ** 2
+!invalid XPath expression DETAIL: Invalid expression
+%%
+- - 1
+>{1}
+%%
+-(1)
+>{-1}
+%%
+-.5
+>{-0.5}
+%%
+.5.5
+!invalid XPath expression DETAIL: Invalid expression
+%%
+1e
+>{1}
+%%
+1e+
+>{1}
+%%
+1e-2
+>{0.01}
+%%
+1E2
+>{100}
+%%
+1.5e2
+>{150}
+%%
+1234567890123456789012345
+>{1.2345678901234568e+24}
+%%
+0.12345678901234567890123456789
+>{0.12345678901234569}
+%%
+text
+>{}
+%%
+text()
+>{}
+%%
+/text()
+>{}
+%%
+node
+>{}
+%%
+node ()
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>"}
+%%
+comment
+>{}
+%%
+//d:x[text()]
+>{"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+//d:x[text() = "two"]
+>{"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+//d:x[2]
+>{}
+%%
+//d:x[true()]
+>{"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+//*[@id]
+>{"<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>"}
+%%
+//*[@id="i1"]
+>{"<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>"}
+%%
+//*[@*]
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>","<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>","<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+id
+>{}
+%%
+last
+>{}
+%%
+//*[last()]
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>","<b xmlns=\"urn:d\">3</b>","<n xmlns=\"urn:d\">-4.5</n>"}
+%%
+//*[last()-1]
+>{"<n xmlns=\"urn:d\">10</n>"}
+%%
+//*["a"]
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>","<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>","<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>","<b xmlns=\"urn:d\">3</b>","<n xmlns=\"urn:d\">10</n>","<n xmlns=\"urn:d\">-4.5</n>"}
+%%
+//*[""]
+>{}
+%%
+//*[0]
+>{}
+%%
+//*[1.5]
+>{}
+%%
+string(//d:r/namespace::*)
+>{http://www.w3.org/XML/1998/namespace}
+%%
+name(//d:r/namespace::p)
+>{p}
+%%
+name(//d:r/namespace::d)
+>{""}
+%%
+count(//namespace::*)
+>{18}
+%%
+//p:x/namespace::*/..
+>{"<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>"}
+%%
+//namespace::xml
+>{http://www.w3.org/XML/1998/namespace,http://www.w3.org/XML/1998/namespace,http://www.w3.org/XML/1998/namespace,http://www.w3.org/XML/1998/namespace,http://www.w3.org/XML/1998/namespace,http://www.w3.org/XML/1998/namespace}
+%%
+//namespace::p
+>{urn:p,urn:p,urn:p,urn:p,urn:p,urn:p}
+%%
+//namespace::node()
+>{http://www.w3.org/XML/1998/namespace,urn:d,urn:p,http://www.w3.org/XML/1998/namespace,urn:d,urn:p,http://www.w3.org/XML/1998/namespace,urn:d,urn:p,http://www.w3.org/XML/1998/namespace,urn:d,urn:p,http://www.w3.org/XML/1998/namespace,urn:d,urn:p,http://www.w3.org/XML/1998/namespace,urn:d,urn:p}
+%%
+//namespace::text()
+>{}
+%%
+//@*/node()
+>{}
+%%
+//@*/text()
+>{}
+%%
+//@id/following::*
+>{"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>","<b xmlns=\"urn:d\">3</b>","<n xmlns=\"urn:d\">10</n>","<n xmlns=\"urn:d\">-4.5</n>"}
+%%
+//@id/preceding::*
+>{}
+%%
+//@id/ancestor::*
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>","<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>"}
+%%
+//@id/self::*
+>{}
+%%
+//@id/self::node()
+>{i1}
+%%
+//@id/ancestor-or-self::node()
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>
+>","<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>","<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>",i1}
+%%
+//@id/following-sibling::node()
+>{}
+%%
+/..
+>{}
+%%
+/following::*
+>{}
+%%
+/preceding::*
+>{}
+%%
+/descendant::d:n
+>{"<n xmlns=\"urn:d\">10</n>","<n xmlns=\"urn:d\">-4.5</n>"}
+%%
+/descendant-or-self::*[2]
+>{"<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>"}
+%%
+//d:n/preceding::node()
+>{<!--c-->,"<?pi some?>","<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>",one,"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>",two,"<b xmlns=\"urn:d\">3</b>",3,"<n xmlns=\"urn:d\">10</n>",10}
+%%
+//d:n[2]/preceding::node()[1]
+>{10}
+%%
+//d:n[2]/preceding-sibling::node()[2]
+>{"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+//d:n[1]/preceding-sibling::*[position()<3]
+>{"<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>","<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+//d:b/ancestor::node()
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>
+>","<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>","<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+(//d:b/ancestor::*)[1]
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>"}
+%%
+//d:b/ancestor::*[1]
+>{"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+"a"[1]
+!could not create XPath object DETAIL: Invalid type
+%%
+"a"/b
+!could not create XPath object DETAIL: Invalid type
+%%
+1[1]
+!could not create XPath object DETAIL: Invalid type
+%%
+(//d:n)[1]/text()
+>{10}
+%%
+(//d:n)[1]//text()
+>{10}
+%%
+(//d:n | //d:x)[1]
+>{"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+//d:n[1] | //d:n[2] | //d:n[1]
+>{"<n xmlns=\"urn:d\">10</n>","<n xmlns=\"urn:d\">-4.5</n>"}
+%%
+1 | //a
+!could not create XPath object DETAIL: Invalid type
+%%
+true() + 1
+>{2}
+%%
+true() = 1
+>{true}
+%%
+"1" = 1
+>{true}
+%%
+"a" = "a"
+>{true}
+%%
+//d:n = true()
+>{true}
+%%
+//zz = false()
+>{true}
+%%
+//zz != //zz
+>{false}
+%%
+//d:n != 10
+>{true}
+%%
+//d:n < //d:n
+>{true}
+%%
+"b" > "a"
+>{false}
+%%
+"2" > "1"
+>{true}
+%%
+true() > false()
+>{true}
+%%
+//d:n > true()
+>{false}
+%%
+//d:n >= "10"
+>{true}
+%%
+-0 = 0
+>{true}
+%%
+1 div 0 = 1 div 0
+>{true}
+%%
+0 div 0 != 0 div 0
+>{true}
+%%
+string(true())
+>{true}
+%%
+string(1.0)
+>{1}
+%%
+string(2147483647)
+>{2.147483647e+09}
+%%
+string(2147483648)
+>{2.147483648e+09}
+%%
+string(-2147483648)
+>{-2.147483648e+09}
+%%
+string(-2147483649)
+>{-2.147483649e+09}
+%%
+string(123456.789)
+>{123456.789}
+%%
+string(0.00001)
+>{0.00001}
+%%
+string(0.000011)
+>{0.000011}
+%%
+string(999999999.5)
+>{999999999.5}
+%%
+string(1234567890.5)
+>{1.2345678905e+09}
+%%
+string(1e300)
+>{1e+300}
+%%
+string(1e15 div 7)
+>{1.42857142857143e+14}
+%%
+string(0.5)
+>{0.5}
+%%
+string(-12.25)
+>{-12.25}
+%%
+string(100 div 3)
+>{33.3333333333333}
+%%
+string(10 div 3)
+>{3.333333333333333}
+%%
+string(1.23456789012345678)
+>{1.234567890123457}
+%%
+concat(1,true())
+>{1true}
+%%
+concat(//d:n,"")
+>{10}
+%%
+boolean("")
+>{false}
+%%
+boolean(0)
+>{false}
+%%
+boolean(0 div 0)
+>{false}
+%%
+boolean(-1)
+>{true}
+%%
+boolean("0")
+>{true}
+%%
+normalize-space()
+>{onetwo310-4.5}
+%%
+normalize-space(//d:x)
+>{two3}
+%%
+normalize-space(1)
+>{1}
+%%
+string-length()
+>{13}
+%%
+string-length(1.50)
+>{3}
+%%
+translate("aab","ab","é")
+>{éé}
+%%
+translate("aabbcc","abca","xyz")
+>{xxyyzz}
+%%
+contains("añb","ñ")
+>{true}
+%%
+substring-before("ab","z")
+>{""}
+%%
+substring-after("ab","z")
+>{""}
+%%
+substring-after("ab","")
+>{ab}
+%%
+substring-before("ab","")
+>{""}
+%%
+substring("añb",2,1)
+>{ñ}
+%%
+substring("abc",0)
+>{abc}
+%%
+substring("abc",-1,3)
+>{a}
+%%
+substring("abc",2,-1)
+>{""}
+%%
+substring("abc",0.5)
+>{abc}
+%%
+substring("abc",1,2,3)
+!could not create XPath object DETAIL: Invalid number of arguments
+%%
+substring("abc")
+!could not create XPath object DETAIL: Invalid number of arguments
+%%
+round(0.5)
+>{1}
+%%
+round(-0.5)
+>{-0}
+%%
+round("2.4")
+>{2}
+%%
+round(1 div 0)
+>{Infinity}
+%%
+round(0 div 0)
+>{NaN}
+%%
+floor("a")
+>{NaN}
+%%
+lang("EN",1)
+!could not create XPath object DETAIL: Invalid number of arguments
+%%
+//d:b[lang("en-us")]
+>{"<b xmlns=\"urn:d\">3</b>"}
+%%
+//d:b[lang("e")]
+>{}
+%%
+//d:x[lang("en-US")]/@*[lang("en")]
+>{en-US}
+%%
+position(1)
+!could not create XPath object DETAIL: Invalid number of arguments
+%%
+true(1)
+!could not create XPath object DETAIL: Invalid number of arguments
+%%
+number(1,2)
+!could not create XPath object DETAIL: Invalid number of arguments
+%%
+string(1,2)
+!could not create XPath object DETAIL: Invalid number of arguments
+%%
+name(//d:x,1)
+!could not create XPath object DETAIL: Invalid number of arguments
+%%
+name(//@p:y)
+>{p:y}
+%%
+local-name(//@p:y)
+>{y}
+%%
+namespace-uri(//@p:y)
+>{urn:p}
+%%
+name(//processing-instruction())
+>{pi}
+%%
+name(//comment())
+>{""}
+%%
+name(//text())
+>{""}
+%%
+local-name(/)
+>{""}
+%%
+local-name()
+>{""}
+%%
+namespace-uri()
+>{""}
+%%
+name(//zz)
+>{""}
+%%
+unparsed-entity-uri("a")
+!could not create XPath object DETAIL: Unregistered function
+%%
+escape-uri("a",true())
+!could not create XPath object DETAIL: Unregistered function
+%%
+number(" ")
+>{NaN}
+%%
+number(".")
+>{NaN}
+%%
+number("-.")
+>{NaN}
+%%
+number("e5")
+>{NaN}
+%%
+number("5 5")
+>{NaN}
+%%
+number("--5")
+>{NaN}
+%%
+number("- 5")
+>{NaN}
+%%
+number("1.5e-3")
+>{0.0015}
+%%
+number("0x10")
+>{NaN}
+%%
+number("&#10;7")
+>{NaN}
+%%
+number("INF")
+>{NaN}
+%%
+number("Infinity")
+>{NaN}
+%%
+1e400
+>{Infinity}
+%%
+1e-400
+>{0}
+%%
+0.00000000000000000000000000000000000123
+>{1.2300000000000001e-36}
+%%
+1.123456789012345678901234567890e3
+>{1123.4567890123458}
+%%
+$zz:v
+!could not create XPath object
+%%
+$xml:v
+!could not create XPath object DETAIL: Undefined variable
+%%
+xml:foo()
+!could not create XPath object DETAIL: Unregistered function
+%%
+d:foo(1 +)
+!invalid XPath expression DETAIL: Invalid expression
+%%
+//xml:*
+>{}
+%%
+//@xml:*
+>{en-US}
+%%
+//zz/z:foo
+!could not create XPath object DETAIL: Undefined namespace prefix
+%%
+//zz/@z:*
+!could not create XPath object DETAIL: Undefined namespace prefix
+%%
+//d:n/z:foo()
+!invalid XPath expression DETAIL: Invalid expression
+%%
+/ / d:r
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>"}
+%%
+/ // d:r
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>"}
+%%
+/d:r/ /d:n
+!invalid XPath expression DETAIL: Invalid expression
+%%
+/d:r//d:b/
+!invalid XPath expression DETAIL: Invalid expression
+%%
+/d:r/1
+!invalid XPath expression DETAIL: Invalid expression
+%%
+/1
+!invalid XPath expression DETAIL: Invalid expression
+%%
+/$a
+!invalid XPath expression DETAIL: Invalid expression
+%%
+//*[@a|@id]
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>","<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>"}
+%%
+//d:n[position()=2 and .=-4.5]
+>{"<n xmlns=\"urn:d\">-4.5</n>"}
+%%
+//d:n[position() mod 2 = 0]
+>{"<n xmlns=\"urn:d\">-4.5</n>"}
+%%
+//*[self::d:n or self::p:x][last()]
+>{"<n xmlns=\"urn:d\">-4.5</n>"}
+%%
+//*[count(ancestor::*)=2]
+>{"<b xmlns=\"urn:d\">3</b>"}
+%%
+//*[count(preceding-sibling::*)+1]
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>","<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>","<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>","<b xmlns=\"urn:d\">3</b>","<n xmlns=\"urn:d\">10</n>","<n xmlns=\"urn:d\">-4.5</n>"}
+%%
+sum(//d:n | //d:b)
+>{8.5}
+%%
+sum(//*)
+>{NaN}
+%%
+count(//d:n/..)
+>{1}
+%%
+//*[name()="p:x"]
+>{"<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>"}
+%%
+//@*[name()="p:y"]/..
+>{"<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>"}
+%%
+string(//@*[2])
+>{2}
+%%
+id("a")/d:n
+>{}
+%%
+processing-instruction()/..
+>{}
+%%
+//*[contains(.,"o")]
+>{"<r xmlns:p=\"urn:p\" xmlns=\"urn:d\" a=\"1\"><!--c--><?pi some?><p:x id=\"i1\" p:y=\"2\">one</p:x><x xml:lang=\"en-US\">two<b>3</b></x><n>10</n><n>-4.5</n></r>","<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>","<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+//*[not(*)]
+>{"<p:x xmlns:p=\"urn:p\" id=\"i1\" p:y=\"2\">one</p:x>","<b xmlns=\"urn:d\">3</b>","<n xmlns=\"urn:d\">10</n>","<n xmlns=\"urn:d\">-4.5</n>"}
+%%
+//*[starts-with(local-name(),"n")]
+>{"<n xmlns=\"urn:d\">10</n>","<n xmlns=\"urn:d\">-4.5</n>"}
+%%
+//*[string-length(.)=2]
+>{"<n xmlns=\"urn:d\">10</n>"}
+%%
+concat(string(//d:x/@xml:lang), "|", //d:b)
+>{en-US|3}
+%%
+//d:x/text()|//d:x/d:b/text()
+>{two,3}
+%%
+//d:x/node()[2]
+>{"<b xmlns=\"urn:d\">3</b>"}
+%%
+//d:x/node()[last()]/..
+>{"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+.="onetwo310-4.5"
+>{true}
+%%
+not(//d:n=11)
+>{true}
+%%
+1 - 1
+>{0}
+%%
+1 -1
+>{0}
+%%
+1-1
+>{0}
+%%
+d:r-1
+>{}
+%%
+d:r -1
+>{NaN}
+%%
+a-b
+>{}
+%%
+2 * -3
+>{-6}
+%%
+-2 + 3
+>{1}
+%%
+--2 - -3
+>{5}
+%%
+1 div 3 * 3
+>{1}
+%%
+10 mod 3 * 2
+>{2}
+%%
+'a' = "a"
+>{true}
+%%
+'a"b'
+>{"a\"b"}
+%%
+"a'b"
+>{a'b}
+%%
+floor(2.7) + ceiling(2.1)
+>{5}
+%%
+false() or true()
+>{true}
+%%
+boolean(//d:n)
+>{true}
+%%
+number(//d:b)
+>{3}
+%%
+number(true())
+>{1}
+%%
+string(-0)
+>{0}
+%%
+string(1 div -0)
+>{-Infinity}
+%%
+1 div -0
+>{-Infinity}
+%%
+(((1)))
+>{1}
+%%
+((//d:n))[2]
+>{"<n xmlns=\"urn:d\">-4.5</n>"}
+%%
+(1)+(2)
+>{3}
+%%
+[1]
+!invalid XPath expression DETAIL: Invalid expression
+%%
+//d:n[1][1]
+>{"<n xmlns=\"urn:d\">10</n>"}
+%%
+//d:n[position()>1][1]
+>{"<n xmlns=\"urn:d\">-4.5</n>"}
+%%
+//d:r/*[position()>1][1]
+>{"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+//d:r/*[2][1]
+>{"<x xmlns=\"urn:d\" xml:lang=\"en-US\">two<b>3</b></x>"}
+%%
+//d:b/ancestor::*[2]/@a
+>{1}
+%%
+//d:b/ancestor-or-self::*[last()]/@a
+>{1}
+%%
+string(//d:b/ancestor::*)
+>{onetwo310-4.5}
+%%
+name(//d:b/ancestor::*)
+>{r}
+%%
+name(//d:n/preceding::*)
+>{p:x}

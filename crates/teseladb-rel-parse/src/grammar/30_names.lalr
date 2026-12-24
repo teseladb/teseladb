@@ -1,0 +1,284 @@
+// The target list, the names and the constants.
+
+%type <List> opt_target_list
+opt_target_list
+    : target_list { $1 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> target_list
+target_list
+    : target_el { vec![elem($1)] }
+    | target_list ',' target_el { append($1, elem($3)) }
+    ;
+
+%type <ResTarget> target_el
+target_el
+    : a_expr AS ColLabel
+        {
+            Some(Box::new(ResTarget {
+                name: $3,
+                val: $1,
+                location: @1,
+                ..ResTarget::default()
+            }))
+        }
+    | a_expr BareColLabel
+        {
+            Some(Box::new(ResTarget {
+                name: $2,
+                val: $1,
+                location: @1,
+                ..ResTarget::default()
+            }))
+        }
+    | a_expr { Some(Box::new(ResTarget { val: $1, location: @1, ..ResTarget::default() })) }
+    | '*'
+        {
+            Some(Box::new(ResTarget {
+                val: Some(ColumnRef { fields: vec![A_Star::default().into()], location: @1 }.into()),
+                location: @1,
+                ..ResTarget::default()
+            }))
+        }
+    ;
+
+%type <List> qualified_name_list
+qualified_name_list
+    : qualified_name { vec![elem($1)] }
+    | qualified_name_list ',' qualified_name { append($1, elem($3)) }
+    ;
+
+%type <RangeVar> qualified_name
+qualified_name
+    : ColId { Some(Box::new(range_var(None, $1, @1))) }
+    | ColId indirection { Some(Box::new(p.range_var_from_qualified_name($1, $2, @1)?)) }
+    ;
+
+%type <List> name_list
+name_list
+    : name { vec![string($1)] }
+    | name_list ',' name { append($1, string($3)) }
+    ;
+
+%type <Str> name
+name
+    : ColId { $1 }
+    ;
+
+%type <Str> attr_name
+attr_name
+    : ColLabel { $1 }
+    ;
+
+%type <Str> file_name
+file_name
+    : Sconst { $1 }
+    ;
+
+%type <List> func_name
+func_name
+    : type_function_name { vec![string($1)] }
+    | ColId indirection { p.check_func_name(lcons(string($1), $2))? }
+    ;
+
+%type <Node> AexprConst
+AexprConst
+    : Iconst { int_const($1, @1) }
+    | FCONST { float_const($1, @1) }
+    | Sconst { string_const($1, @1) }
+    | BCONST { bit_string_const($1, @1) }
+    | XCONST { bit_string_const($1, @1) }
+    | func_name Sconst
+        {
+            let mut t = type_name_from_list($1);
+            t.location = @1;
+            string_const_cast($2, @2, Some(Box::new(t)))
+        }
+    | func_name '(' func_arg_list opt_sort_clause ')' Sconst
+        {
+            let mut t = type_name_from_list($1);
+            for arg in &$3 {
+                if let Node::NamedArgExpr(arg) = arg {
+                    return Err(p.error(
+                        states::SYNTAX_ERROR,
+                        "type modifier cannot have parameter name",
+                        arg.location,
+                    ));
+                }
+            }
+            if !$4.is_empty() {
+                return Err(p.error(states::SYNTAX_ERROR, "type modifier cannot have ORDER BY", @4));
+            }
+            t.typmods = $3;
+            t.location = @1;
+            string_const_cast($6, @6, Some(Box::new(t)))
+        }
+    | ConstTypename Sconst { string_const_cast($2, @2, $1) }
+    | ConstInterval Sconst opt_interval
+        {
+            let mut t = need($1)?;
+            t.typmods = $3;
+            string_const_cast($2, @2, Some(t))
+        }
+    | ConstInterval '(' Iconst ')' Sconst
+        {
+            let mut t = need($1)?;
+            t.typmods = vec![
+                int_const(INTERVAL_FULL_RANGE, -1).unwrap_or_default(),
+                int_const($3, @3).unwrap_or_default(),
+            ];
+            string_const_cast($5, @5, Some(t))
+        }
+    | TRUE_P { bool_const(true, @1) }
+    | FALSE_P { bool_const(false, @1) }
+    | NULL_P { null_const(@1) }
+    ;
+
+%type <Int> Iconst
+Iconst
+    : ICONST { $1 }
+    ;
+
+%type <Str> Sconst
+Sconst
+    : SCONST { $1 }
+    ;
+
+%type <Int> SignedIconst
+SignedIconst
+    : Iconst { $1 }
+    | '+' Iconst { $2 }
+    | '-' Iconst { -$2 }
+    ;
+
+%type <Str> RoleId
+RoleId
+    : RoleSpec { p.role_id(&*need($1)?, @1)? }
+    ;
+
+%type <RoleSpec> RoleSpec
+RoleSpec
+    : NonReservedWord
+        {
+            match $1.as_deref() {
+                Some("public") => Some(Box::new(role_spec(RoleSpecType::RolespecPublic, @1))),
+                Some("none") => {
+                    return Err(p.error(states::RESERVED_NAME, "role name \"none\" is reserved", @1));
+                }
+                _ => Some(Box::new(RoleSpec {
+                    rolename: $1,
+                    ..role_spec(RoleSpecType::RolespecCstring, @1)
+                })),
+            }
+        }
+    | CURRENT_ROLE { Some(Box::new(role_spec(RoleSpecType::RolespecCurrentRole, @1))) }
+    | CURRENT_USER { Some(Box::new(role_spec(RoleSpecType::RolespecCurrentUser, @1))) }
+    | SESSION_USER { Some(Box::new(role_spec(RoleSpecType::RolespecSessionUser, @1))) }
+    ;
+
+%type <List> role_list
+role_list
+    : RoleSpec { vec![elem($1)] }
+    | role_list ',' RoleSpec { append($1, elem($3)) }
+    ;
+
+%type <Node> PLpgSQL_Expr
+PLpgSQL_Expr
+    : opt_distinct_clause opt_target_list from_clause where_clause group_clause having_clause window_clause
+        opt_sort_clause opt_select_limit opt_for_locking_clause
+        {
+            let group = need($5)?;
+            let mut n = SelectStmt {
+                distinct_clause: $1,
+                target_list: $2,
+                from_clause: $3,
+                where_clause: $4,
+                group_clause: group.list,
+                group_distinct: group.distinct,
+                having_clause: $6,
+                window_clause: $7,
+                sort_clause: $8,
+                locking_clause: $10,
+                ..SelectStmt::default()
+            };
+            if let Some(limit) = $9 {
+                n.limit_offset = limit.limit_offset;
+                n.limit_count = limit.limit_count;
+                if n.sort_clause.is_empty() && limit.limit_option == LimitOption::LimitOptionWithTies {
+                    return Err(p.error(
+                        states::SYNTAX_ERROR,
+                        "WITH TIES cannot be specified without ORDER BY clause",
+                        limit.option_loc,
+                    ));
+                }
+                n.limit_option = limit.limit_option;
+            }
+            Some(n.into())
+        }
+    ;
+
+%type <Node> PLAssignStmt
+PLAssignStmt
+    : plassign_target opt_indirection plassign_equals PLpgSQL_Expr
+        {
+            Some(
+                PLAssignStmt {
+                    name: $1,
+                    indirection: p.check_indirection($2)?,
+                    val: cast_opt($4)?,
+                    location: @1,
+                    ..PLAssignStmt::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <Str> plassign_target
+plassign_target
+    : ColId { $1 }
+    | PARAM { Some(format!("${}", $1)) }
+    ;
+
+plassign_equals
+    : COLON_EQUALS
+    | '='
+    ;
+
+%type <Str> ColId
+ColId
+    : IDENT { $1 }
+    | unreserved_keyword { Some($1.to_owned()) }
+    | col_name_keyword { Some($1.to_owned()) }
+    ;
+
+%type <Str> type_function_name
+type_function_name
+    : IDENT { $1 }
+    | unreserved_keyword { Some($1.to_owned()) }
+    | type_func_name_keyword { Some($1.to_owned()) }
+    ;
+
+%type <Str> NonReservedWord
+NonReservedWord
+    : IDENT { $1 }
+    | unreserved_keyword { Some($1.to_owned()) }
+    | col_name_keyword { Some($1.to_owned()) }
+    | type_func_name_keyword { Some($1.to_owned()) }
+    ;
+
+%type <Str> ColLabel
+ColLabel
+    : IDENT { $1 }
+    | unreserved_keyword { Some($1.to_owned()) }
+    | col_name_keyword { Some($1.to_owned()) }
+    | type_func_name_keyword { Some($1.to_owned()) }
+    | reserved_keyword { Some($1.to_owned()) }
+    ;
+
+%type <Str> BareColLabel
+BareColLabel
+    : IDENT { $1 }
+    | bare_label_keyword { Some($1.to_owned()) }
+    ;

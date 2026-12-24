@@ -398,11 +398,16 @@ fn shk_events(m: &mut Mem, cursor: i64) -> Vec<Value> {
 
 /// A write that fails while the documents take the shard key's keys fails the command and leaves
 /// the collection as it was: its documents where they were, no shard key and no
-/// `shardCollection` event; the command can then be run again.
+/// `shardCollection` event; the command can then be run again. The documents move in batches of
+/// an insert's documents, each batch one write (018 FR-001): the first batch failing moves nothing,
+/// and a later one failing puts the batches moved before it back.
 #[test]
 fn a_failed_write_while_keying_again() {
+    /// One document more than a batch holds: the second batch is one more write.
+    const DOCUMENTS: i32 = teseladb_wire::commands::crud::INSERT_CHUNK_DOCS as i32 + 1;
     let mut m = Mem::new();
-    run(&mut m, "shk", r#"{"insert":"w","documents":[{"_id":1,"a":1},{"_id":2,"a":2}]}"#);
+    let docs: Vec<String> = (1..=DOCUMENTS).map(|i| format!(r#"{{"_id":{i},"a":{i}}}"#)).collect();
+    run(&mut m, "shk", &format!(r#"{{"insert":"w","documents":[{}]}}"#, docs.join(",")));
     run(&mut m, "shk", r#"{"createIndexes":"w","indexes":[{"key":{"a":1},"name":"a_1"}]}"#);
     let r = run(
         &mut m,
@@ -411,25 +416,27 @@ fn a_failed_write_while_keying_again() {
     );
     let Value::Int64(stream) = field(&r, "cursor.id") else { panic!("{r:?}") };
     let stream = *stream;
+    let count = |m: &mut Mem| field(&run(m, "shk", r#"{"count":"w"}"#), "n").clone();
+    let busy =
+        teseladb_wire::error::CommandError::new(teseladb_wire::error::WRITE_CONFLICT, "busy");
+    m.fail_write_at = Some((0, busy));
+    let r = shard(&mut m, r#"{"shardCollection":"shk.w","key":{"a":1}}"#);
+    assert_eq!(field(&r, "code"), &Value::Int32(112), "{r:?}");
+    assert_eq!(count(&mut m), Value::Int32(DOCUMENTS));
+    let r = m.run("config", json(r#"{"find":"collections","filter":{"_id":"shk.w"}}"#));
+    assert_eq!(field(&r, "cursor.firstBatch"), &Value::Array(vec![]), "{r:?}");
+    // Failing again after the first batch moved puts it back too.
     let busy =
         teseladb_wire::error::CommandError::new(teseladb_wire::error::WRITE_CONFLICT, "busy");
     m.fail_write_at = Some((1, busy));
     let r = shard(&mut m, r#"{"shardCollection":"shk.w","key":{"a":1}}"#);
     assert_eq!(field(&r, "code"), &Value::Int32(112), "{r:?}");
-    let r = run(&mut m, "shk", r#"{"find":"w","sort":{"_id":1}}"#);
-    let Value::Array(docs) = field(&r, "cursor.firstBatch") else { panic!("{r:?}") };
-    assert_eq!(docs.len(), 2, "{r:?}");
-    let r = m.run("config", json(r#"{"find":"collections","filter":{"_id":"shk.w"}}"#));
-    assert_eq!(field(&r, "cursor.firstBatch"), &Value::Array(vec![]), "{r:?}");
-    // Failing again after the first document moved puts it back too.
-    let busy =
-        teseladb_wire::error::CommandError::new(teseladb_wire::error::WRITE_CONFLICT, "busy");
-    m.fail_write_at = Some((2, busy));
-    let r = shard(&mut m, r#"{"shardCollection":"shk.w","key":{"a":1}}"#);
-    assert_eq!(field(&r, "code"), &Value::Int32(112), "{r:?}");
-    let r = run(&mut m, "shk", r#"{"find":"w","filter":{"a":2}}"#);
-    let Value::Array(docs) = field(&r, "cursor.firstBatch") else { panic!("{r:?}") };
-    assert_eq!(docs.len(), 1, "{r:?}");
+    assert_eq!(count(&mut m), Value::Int32(DOCUMENTS));
+    for a in [2, DOCUMENTS] {
+        let r = run(&mut m, "shk", &format!(r#"{{"find":"w","filter":{{"a":{a}}}}}"#));
+        let Value::Array(docs) = field(&r, "cursor.firstBatch") else { panic!("{r:?}") };
+        assert_eq!(docs.len(), 1, "{r:?}");
+    }
     // Neither failed call is a change: no stream sees a `shardCollection` of either.
     let events = shk_events(&mut m, stream);
     assert!(events.is_empty(), "{events:?}");
@@ -444,6 +451,5 @@ fn a_failed_write_while_keying_again() {
         })
         .collect();
     assert_eq!(types, [&Value::from("shardCollection")], "{events:?}");
-    let r = run(&mut m, "shk", r#"{"count":"w"}"#);
-    assert_eq!(field(&r, "n"), &Value::Int32(2), "{r:?}");
+    assert_eq!(count(&mut m), Value::Int32(DOCUMENTS));
 }

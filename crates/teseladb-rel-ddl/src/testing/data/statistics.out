@@ -1,0 +1,209 @@
+> create table t (x text, y int, z int, w xid, v int generated always as (y * 2) virtual);
+> create statistics tst on x, y from t, t;
+ERROR:  only a single relation is allowed in CREATE STATISTICS
+> create statistics tst on x, y from (select 1) as foo;
+ERROR:  CREATE STATISTICS only supports relation names in the FROM clause
+> create statistics tst on a, b from nothere;
+ERROR:  relation "nothere" does not exist
+> create statistics tst on a, b from t;
+ERROR:  column "a" does not exist
+> create statistics tst on x, x, y from t;
+ERROR:  duplicate column name in statistics definition
+> create statistics tst on x, x, y, x, x, y, x, x, y from t;
+ERROR:  cannot have more than 8 columns in statistics
+> create statistics tst on (x || 'x'), (x || 'x'), y from t;
+ERROR:  duplicate expression in statistics definition
+> create statistics tst (unrecognized) on x, y from t;
+ERROR:  unrecognized statistics kind "unrecognized"
+> create statistics tst on (y) from t;
+ERROR:  cannot create extended statistics on a single non-virtual column
+DETAIL:  Univariate statistics are already built for each individual non-virtual table column.
+> create statistics tst on y from t;
+ERROR:  cannot create extended statistics on a single non-virtual column
+DETAIL:  Univariate statistics are already built for each individual non-virtual table column.
+> create statistics tst on tableoid from t;
+ERROR:  statistics creation on system columns is not supported
+> create statistics tst on (tableoid) from t;
+ERROR:  statistics creation on system columns is not supported
+> create statistics tst on (tableoid::int + 1) from t;
+ERROR:  statistics creation on system columns is not supported
+> create statistics tst (ndistinct) on xmin from t;
+ERROR:  statistics creation on system columns is not supported
+> create statistics tst (ndistinct) on (y + z) from t;
+ERROR:  cannot specify statistics kinds when building univariate statistics
+> create statistics tst (ndistinct) on x, w from t;
+ERROR:  cannot create multivariate statistics on column "w"
+DETAIL:  The type xid has no default btree operator class.
+> create statistics tst (ndistinct) on x, (w) from t;
+ERROR:  cannot create multivariate statistics on column "w"
+DETAIL:  The type xid has no default btree operator class.
+> create statistics tst (ndistinct) on x, (y::text::xid) from t;
+ERROR:  cannot create multivariate statistics on this expression
+DETAIL:  The type xid has no default btree operator class.
+> create statistics tst on (row(x, y)) from t;
+ERROR:  expression has pseudo-type record
+> create statistics tst on (array[x::cstring]) from t;
+ERROR:  expression has pseudo-type cstring
+> create statistics tst on z, y from t;
+> create statistics tst on x, y from t;
+ERROR:  statistics object "tst" already exists
+> create statistics if not exists tst on x, y from t;
+NOTICE:  statistics object "tst" already exists, skipping
+> create statistics on y, z from t;
+> create statistics on y, z from t;
+> create statistics (mcv, ndistinct) on z, (y + 1), x from t;
+> create statistics one on (y + 1) from t;
+> create statistics of_virtual on v from t;
+> create statistics of_virtual_too on (v), y from t;
+> create statistics constant on (1 + 1), (2 + 2) from t;
+> select stxname, stxkeys, stxkind, stxstattarget, stxexprs is null as plain, stxowner = 10 as own from pg_statistic_ext where stxrelid = 't'::regclass order by stxname;
+constant||{d,f,m,e}||f|t
+of_virtual||{e}||f|t
+of_virtual_too|2|{d,f,m,e}||f|t
+one||{e}||f|t
+t_y_z_stat|2 3|{d,f,m}||t|t
+t_y_z_stat1|2 3|{d,f,m}||t|t
+t_z_expr_x_stat|1 3|{d,m,e}||f|t
+tst|2 3|{d,f,m}||t|t
+> select stxname, pg_get_statisticsobjdef(oid) from pg_statistic_ext where stxrelid = 't'::regclass order by stxname;
+constant|CREATE STATISTICS lane.constant ON (1 + 1), (2 + 2) FROM t
+of_virtual|CREATE STATISTICS lane.of_virtual ON (v) FROM t
+of_virtual_too|CREATE STATISTICS lane.of_virtual_too ON y, (v) FROM t
+one|CREATE STATISTICS lane.one ON (y + 1) FROM t
+t_y_z_stat|CREATE STATISTICS lane.t_y_z_stat ON y, z FROM t
+t_y_z_stat1|CREATE STATISTICS lane.t_y_z_stat1 ON y, z FROM t
+t_z_expr_x_stat|CREATE STATISTICS lane.t_z_expr_x_stat (ndistinct, mcv) ON x, z, (y + 1) FROM t
+tst|CREATE STATISTICS lane.tst ON y, z FROM t
+> select * from (select pg_describe_object(classid, objid, objsubid) as one, pg_describe_object(refclassid, refobjid, refobjsubid) as other, deptype from pg_depend where classid = 'pg_statistic_ext'::regclass and objid in (select oid from pg_statistic_ext where stxrelid = 't'::regclass)) d order by one collate "C", other collate "C";
+statistics object constant|schema lane|n
+statistics object constant|table t|a
+statistics object of_virtual|column v of table t|a
+statistics object of_virtual|schema lane|n
+statistics object of_virtual|table t|a
+statistics object of_virtual_too|column v of table t|a
+statistics object of_virtual_too|column y of table t|a
+statistics object of_virtual_too|schema lane|n
+statistics object one|column y of table t|a
+statistics object one|schema lane|n
+statistics object one|table t|a
+statistics object t_y_z_stat|column y of table t|a
+statistics object t_y_z_stat|column z of table t|a
+statistics object t_y_z_stat|schema lane|n
+statistics object t_y_z_stat1|column y of table t|a
+statistics object t_y_z_stat1|column z of table t|a
+statistics object t_y_z_stat1|schema lane|n
+statistics object t_z_expr_x_stat|column x of table t|a
+statistics object t_z_expr_x_stat|column y of table t|a
+statistics object t_z_expr_x_stat|column z of table t|a
+statistics object t_z_expr_x_stat|schema lane|n
+statistics object tst|column y of table t|a
+statistics object tst|column z of table t|a
+statistics object tst|schema lane|n
+> alter statistics tst set statistics 10;
+> select stxstattarget from pg_statistic_ext where stxname = 'tst';
+10
+> alter statistics tst set statistics 20000;
+WARNING:  lowering statistics target to 10000
+> select stxstattarget from pg_statistic_ext where stxname = 'tst';
+10000
+> alter statistics tst set statistics -1;
+> select stxstattarget from pg_statistic_ext where stxname = 'tst';
+
+> alter statistics tst set statistics default;
+> alter statistics tst set statistics -2;
+ERROR:  statistics target -2 is too low
+> alter statistics nothere set statistics 1;
+ERROR:  statistics object "nothere" does not exist
+> alter statistics if exists nothere set statistics 1;
+NOTICE:  statistics object "nothere" does not exist, skipping
+> alter statistics if exists lane.nothere set statistics 1;
+NOTICE:  statistics object "lane.nothere" does not exist, skipping
+> alter statistics if exists noschema.nothere set statistics 1;
+NOTICE:  statistics object "noschema.nothere" does not exist, skipping
+> alter statistics tst rename to first;
+> alter statistics nothere rename to first;
+ERROR:  statistics object "nothere" does not exist
+> alter statistics first rename to one;
+ERROR:  statistics object "one" already exists in schema "lane"
+> comment on statistics first is 'the first';
+> select (select description from pg_description where objoid = o.oid and classoid = 'pg_statistic_ext'::regclass) from pg_statistic_ext o where stxname = 'first';
+the first
+> create view vi as select 1 as a, 2 as b;
+> create statistics tst on a, b from vi;
+ERROR:  cannot define statistics for relation "vi"
+DETAIL:  This operation is not supported for views.
+> create index i on t (y);
+> create statistics tst on y, z from i;
+ERROR:  cannot define statistics for relation "i"
+DETAIL:  This operation is not supported for indexes.
+> create statistics tst on relname, relkind from pg_class;
+ERROR:  permission denied: "pg_class" is a system catalog
+> drop statistics nothere;
+ERROR:  statistics object "nothere" does not exist
+> drop statistics if exists nothere;
+NOTICE:  statistics object "nothere" does not exist, skipping
+> drop statistics first, one;
+> select stxname from pg_statistic_ext where stxrelid = 't'::regclass order by stxname;
+constant
+of_virtual
+of_virtual_too
+t_y_z_stat
+t_y_z_stat1
+t_z_expr_x_stat
+> alter table t drop column z;
+> select stxname from pg_statistic_ext where stxrelid = 't'::regclass order by stxname;
+constant
+of_virtual
+of_virtual_too
+> create table source (a int, b int, c int);
+> create statistics source_stats (mcv) on a, b from source;
+> create statistics source_exprs on (a + 1), c from source;
+> comment on statistics source_stats is 'kept';
+> create table like_it (like source including statistics including comments);
+> select stxname, stxkeys, stxkind from pg_statistic_ext where stxrelid = 'like_it'::regclass order by stxname;
+like_it_a_b_stat|1 2|{m}
+like_it_c_expr_stat|3|{d,f,m,e}
+> alter table like_it alter column a type bigint;
+> select stxname, (select description from pg_description where objoid = o.oid and classoid = 'pg_statistic_ext'::regclass) from pg_statistic_ext o where stxrelid = 'like_it'::regclass order by stxname;
+like_it_a_b_stat|kept
+like_it_c_expr_stat|
+> select stxname, stxkeys, stxkind, pg_get_statisticsobjdef_expressions(oid) from pg_statistic_ext where stxrelid = 'like_it'::regclass order by stxname;
+like_it_a_b_stat|1 2|{m}|
+like_it_c_expr_stat|3|{d,f,m,e}|{"(a + 1)"}
+> create table parts (a int, b int) partition by list (a);
+> create statistics parts_stats on a, b from parts;
+> create type color as enum ('red', 'blue');
+> create table colors (a text, b int);
+> create statistics colored on b, ((a::color)) from colors;
+> drop type color;
+ERROR:  cannot drop type color because other objects depend on it
+DETAIL:  statistics object colored depends on type color
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> \role statist
+> grant usage, create on schema lane to statist;
+> create schema closed;
+> grant select on t to statist;
+> \as statist
+> create statistics tst on x, y from t;
+ERROR:  must be owner of table t
+> create table own_table (a int, b int);
+> create statistics closed.tst on a, b from own_table;
+ERROR:  permission denied for schema closed
+> create statistics tst on a, b from own_table;
+> select stxowner::regrole from pg_statistic_ext where stxname = 'tst';
+statist
+> alter statistics constant set statistics 3;
+ERROR:  must be owner of statistics object constant
+> drop statistics constant;
+ERROR:  must be owner of statistics object constant
+> \as
+> alter statistics tst owner to current_user;
+> alter statistics tst set schema closed;
+> select stxowner = 10 as own, stxnamespace::regnamespace from pg_statistic_ext where stxname = 'tst';
+t|closed
+> drop table own_table;
+> select count(*) from pg_statistic_ext where stxname = 'tst';
+0
+> drop table t cascade;
+> select count(*) from pg_statistic_ext where stxnamespace = 'lane'::regnamespace and stxname like 't\_%';
+0

@@ -109,6 +109,12 @@ fn get(nodes: &[&NodeProc], i: u32) -> Option<Vec<u8>> {
     until(&format!("read {i}"), || nodes.iter().find_map(|n| n.get(&key(i), ASK).ok()))
 }
 
+/// The ranges of the documents: the relational space has its own.
+#[cfg(target_os = "linux")]
+fn documents(ranges: Vec<RouteEntry>) -> Vec<RouteEntry> {
+    ranges.into_iter().filter(|r| r.start.as_slice() < &DATA_END[..]).collect()
+}
+
 /// The ranges cover the data space, one after the other.
 #[cfg(target_os = "linux")]
 fn contiguous(ranges: &[RouteEntry]) -> bool {
@@ -129,7 +135,7 @@ fn a_range_splits_while_it_takes_writes_and_its_halves_get_replicas() {
     // A split Group 0 recorded may still be on its way when the writes end: each half's state
     // machine ends up with the bounds Group 0 gives it.
     let ranges = until("splits applied as Group 0 records them", || {
-        let ranges = n1.ranges();
+        let ranges = documents(n1.ranges());
         let applied = ranges.iter().all(|r| {
             n1.range_status(r.group, ASK)
                 .is_some_and(|s| s.bounds == (r.start.clone(), r.end.clone()))
@@ -155,7 +161,7 @@ fn a_range_splits_while_it_takes_writes_and_its_halves_get_replicas() {
     let three = [NodeId(1), NodeId(2), NodeId(3)];
     // The ranges may still split while the replicas move: wait until the table settles.
     let ranges = until("every range with three voters", || {
-        let ranges = n1.ranges();
+        let ranges = documents(n1.ranges());
         let all = ranges.iter().all(|r| {
             r.voters == three
                 && [&n1, &n2, &n3]

@@ -63,6 +63,8 @@ fn start(data: &Path, log: &Path, extra: &[&str]) -> Started {
         "0",
         "--sql-port",
         "0",
+        "--bi-port",
+        "0",
         "--flight-port",
         "0",
         "--dbpath",

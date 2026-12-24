@@ -1,0 +1,11 @@
+select anyarray_out(array[1,null]), encode(anyarray_send(array['x0','x1']), 'hex');
+>{1,NULL} | 0000000100000000000000190000000200000001000000027830000000027831
+%%
+select anycompatiblearray_out(array[1,null]), encode(anycompatiblearray_send(array[1]), 'hex');
+>{1,NULL} | 00000001000000000000001700000001000000010000000400000001
+%%
+select anyrange_out(int4range(1, 3)), anycompatiblerange_out(int4range(1, 3));
+>[1,3) | [1,3)
+%%
+select anymultirange_out('{[1,3)}'::int4multirange), anycompatiblemultirange_out('{[1,3)}'::int4multirange);
+>{[1,3)} | {[1,3)}

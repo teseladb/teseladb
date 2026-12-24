@@ -26,6 +26,7 @@ pub mod fields;
 pub mod local_id;
 pub mod partition;
 pub mod prefetch;
+pub mod rel;
 pub mod space;
 pub mod stored;
 mod typebits;

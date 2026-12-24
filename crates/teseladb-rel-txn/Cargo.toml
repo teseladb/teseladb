@@ -1,0 +1,30 @@
+[package]
+name = "teseladb-rel-txn"
+version = "0.1.0"
+description = "The transactions, the locks and the sequences (033)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-hlc = { path = "../teseladb-hlc" }
+teseladb-keys = { path = "../teseladb-keys" }
+teseladb-range = { path = "../teseladb-range" }
+teseladb-txn = { path = "../teseladb-txn" }
+teseladb-types = { path = "../teseladb-types" }
+teseladb-rel-store.workspace = true
+teseladb-names.workspace = true
+teseladb-rel-core.workspace = true
+teseladb-rel-nodes.workspace = true
+teseladb-rel-types.workspace = true
+
+[dev-dependencies]
+teseladb-rel-parse.workspace = true
+teseladb-lsm = { path = "../teseladb-lsm" }
+teseladb-multiraft = { path = "../teseladb-multiraft" }
+teseladb-raftlog = { path = "../teseladb-raftlog" }
+teseladb-rel-testkit.workspace = true

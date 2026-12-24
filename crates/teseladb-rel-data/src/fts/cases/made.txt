@@ -1,0 +1,4911 @@
+SELECT * FROM ts_parse('default', '² foo-bar-1 https://x.org/a/b?c=d&e#f<br/>  ');
+>12|² 
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12|-
+>22|1
+>12| 
+>14|https://
+>5|x.org/a/b?c=d&e#f
+>6|x.org
+>18|/a/b?c=d&e#f
+>13|<br/>
+>12|  
+%%
+SELECT * FROM ts_parse('default', '€<?xml v?>  ²x> ');
+>12|€
+>13|<?xml v?>
+>12|  ²
+>1|x
+>12|> 
+%%
+SELECT * FROM ts_parse('default', 'http://a <x ');
+>14|http://
+>1|a
+>12| 
+>12|<
+>1|x
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'www.a.com ÁRBOL');
+>6|www.a.com
+>12| 
+>2|ÁRBOL
+%%
+SELECT * FROM ts_parse('default', ':  日本 ');
+>12|:  
+>2|日本
+>12| 
+%%
+SELECT * FROM ts_parse('default', '<%x-y1 x_ <x 42 ~/a 1-foo-bar ');
+>12|<%
+>15|x-y1
+>11|x
+>12|-
+>9|y1
+>12| 
+>1|x
+>12|_ 
+>12|<
+>1|x
+>12| 
+>22|42
+>12| ~
+>19|/a
+>12| 
+>22|1
+>12|-
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'niño http://a>&#xAf; 1e5me@x.org <!DOCTYPE q>');
+>2|niño
+>12| 
+>14|http://
+>1|a
+>12|>
+>23|&#xAf;
+>12| 
+>7|1e5
+>4|me@x.org
+>12| 
+>13|<!DOCTYPE q>
+%%
+SELECT * FROM ts_parse('default', 'foo=  /usr/lib/x.so <?xml v?>1x ');
+>1|foo
+>12|=  
+>19|/usr/lib/x.so
+>12| 
+>13|<?xml v?>
+>3|1x
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'the  1x  ?  /usr/lib/x.so 日本 ');
+>1|the
+>12|  
+>3|1x
+>12|  ?  
+>19|/usr/lib/x.so
+>12| 
+>2|日本
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'ß1a.b  ');
+>19|ß1a.b
+>12|  
+%%
+SELECT * FROM ts_parse('default', 'http://  <x');
+>14|http://
+>12|  
+>12|<
+>1|x
+%%
+SELECT * FROM ts_parse('default', 'foo-bar-1  ');
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12|-
+>22|1
+>12|  
+%%
+SELECT * FROM ts_parse('default', '€ <% <!DOCTYPE q>  andhttp://a me@x.org ');
+>12|€ 
+>12|<% 
+>13|<!DOCTYPE q>
+>12|  
+>14|andhttp://
+>1|a
+>12| 
+>4|me@x.org
+>12| 
+%%
+SELECT * FROM ts_parse('default', ':<!DOCTYPE q> x_  	  a=b');
+>12|:
+>13|<!DOCTYPE q>
+>12| 
+>1|x
+>12|_  	  
+>1|a
+>12|=
+>1|b
+%%
+SELECT * FROM ts_parse('default', '<1(x) -- < bar,&#xAf;  <?xml v?>');
+>12|<
+>22|1
+>12|(
+>1|x
+>12|) 
+>12|-
+>12|- 
+>12|< 
+>1|bar
+>12|,
+>23|&#xAf;
+>12|  
+>13|<?xml v?>
+%%
+SELECT * FROM ts_parse('default', '4.2 a.b foo-bar-1 42 ');
+>20|4.2
+>12| 
+>19|a.b
+>12| 
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12|-
+>22|1
+>12| 
+>22|42
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'niño-bar//a a=b  . <1 ');
+>17|niño-bar
+>10|niño
+>12|-
+>11|bar
+>12|/
+>19|/a
+>12| 
+>1|a
+>12|=
+>1|b
+>12|  . 
+>12|<
+>22|1
+>12| 
+%%
+SELECT * FROM ts_parse('default', '<!DOCTYPE q>. -7 / a.b.c:9/x ');
+>13|<!DOCTYPE q>
+>12|. 
+>21|-7
+>12| 
+>12|/ 
+>19|a.b.c
+>12|:
+>19|9/x
+>12| 
+%%
+SELECT * FROM ts_parse('default', '_x www.a.com ');
+>12|_
+>1|x
+>12| 
+>6|www.a.com
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'ÁRBOL ');
+>2|ÁRBOL
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'www.a.com€ Bar');
+>6|www.a.com
+>12|€ 
+>1|Bar
+%%
+SELECT * FROM ts_parse('default', '-- ');
+>12|-
+>12|- 
+%%
+SELECT * FROM ts_parse('default', '&nope ²a<b -1.5E-3 a.b.c:9/x 1e5<%  ');
+>12|&
+>1|nope
+>12| ²
+>1|a
+>12|<
+>1|b
+>12| 
+>7|-1.5E-3
+>12| 
+>19|a.b.c
+>12|:
+>19|9/x
+>12| 
+>7|1e5
+>12|<%  
+%%
+SELECT * FROM ts_parse('default', '1a.b日本 -- ');
+>19|1a.b
+>2|日本
+>12| 
+>12|-
+>12|- 
+%%
+SELECT * FROM ts_parse('default', 'a.b.c:9/x 	 foo- "q"  € <1');
+>19|a.b.c
+>12|:
+>19|9/x
+>12| 	 
+>1|foo
+>12|- "
+>1|q
+>12|"  € 
+>12|<
+>22|1
+%%
+SELECT * FROM ts_parse('default', '1-foo-bar  ');
+>22|1
+>12|-
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12|  
+%%
+SELECT * FROM ts_parse('default', 'http://v1.2 ');
+>14|http://
+>19|v1.2
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'Bar http:// _  a.b.c:9/x  &nopehttp://  \  ');
+>1|Bar
+>12| 
+>14|http://
+>12| _  
+>19|a.b.c
+>12|:
+>19|9/x
+>12|  
+>12|&
+>14|nopehttp://
+>12|  \  
+%%
+SELECT * FROM ts_parse('default', 'e-foo(x)  ');
+>16|e-foo
+>11|e
+>12|-
+>11|foo
+>12|(
+>1|x
+>12|)  
+%%
+SELECT * FROM ts_parse('default', 'E5 #  eé  ');
+>3|E5
+>12| #  
+>2|eé
+>12|  
+%%
+SELECT * FROM ts_parse('default', '<b><x <x +31a.b ');
+>13|<b>
+>12|<
+>1|x
+>12| 
+>12|<
+>1|x
+>12| 
+>21|+31
+>19|a.b
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'слово ßx_  a ');
+>2|слово
+>12| 
+>2|ßx
+>12|_  
+>1|a
+>12| 
+%%
+SELECT * FROM ts_parse('default', '_ &#12;  ');
+>12|_ 
+>23|&#12;
+>12|  
+%%
+SELECT * FROM ts_parse('default', '? and  
+²x_ ');
+>12|? 
+>1|and
+>12|  
+>²
+>1|x
+>12|_ 
+%%
+SELECT * FROM ts_parse('default', '	1x and  <a ');
+>12|	
+>3|1x
+>12| 
+>1|and
+>12|  
+>12|<
+>1|a
+>12| 
+%%
+SELECT * FROM ts_parse('default', '日本');
+>2|日本
+%%
+SELECT * FROM ts_parse('default', '½ localhost:80  "');
+>12|½ 
+>1|localhost
+>12|:
+>22|80
+>12|  "
+%%
+SELECT * FROM ts_parse('default', 'a=b<?xml v?><!-- c -->'' 	 &nope ');
+>1|a
+>12|=
+>1|b
+>13|<?xml v?>
+>13|<!-- c -->
+>12|' 	 
+>12|&
+>1|nope
+>12| 
+%%
+SELECT * FROM ts_parse('default', '1e5<1 -- ftp://h:21/ +3ÁRBOLx1');
+>7|1e5
+>12|<
+>22|1
+>12| 
+>12|-
+>12|- 
+>14|ftp://
+>1|h
+>12|:
+>22|21
+>12|/ 
+>21|+3
+>3|ÁRBOLx1
+%%
+SELECT * FROM ts_parse('default', '+3''  /usr/lib/x.so ');
+>21|+3
+>12|'  
+>19|/usr/lib/x.so
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'ßme@x.orga_b  1. Bar a_b  the');
+>2|ßme
+>12|@
+>6|x.orga
+>12|_
+>1|b
+>12|  
+>22|1
+>12|. 
+>1|Bar
+>12| 
+>1|a
+>12|_
+>1|b
+>12|  
+>1|the
+%%
+SELECT * FROM ts_parse('default', '@a_b <a href="x y">  a.b1. ');
+>12|@
+>1|a
+>12|_
+>1|b
+>12| 
+>13|<a href="x y">
+>12|  
+>19|a.b1
+>12|. 
+%%
+SELECT * FROM ts_parse('default', '<b>https://x.org/a/b?c=d&e#f ');
+>13|<b>
+>14|https://
+>5|x.org/a/b?c=d&e#f
+>6|x.org
+>18|/a/b?c=d&e#f
+>12| 
+%%
+SELECT * FROM ts_parse('default', '<<b>a - @  <!-- c --> foo. ');
+>12|<
+>13|<b>
+>1|a
+>12| 
+>12|- @  
+>13|<!-- c -->
+>12| 
+>1|foo
+>12|. 
+%%
+SELECT * FROM ts_parse('default', '< ~/a1-foo-bar '' ²  _ &nope ');
+>12|< ~
+>19|/a1-foo-bar
+>12| ' ²  _ 
+>12|&
+>1|nope
+>12| 
+%%
+SELECT * FROM ts_parse('default', '<<!-- c -->www.a.com ');
+>12|<
+>13|<!-- c -->
+>6|www.a.com
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'a a/b foo- ﬁ<br/> ');
+>1|a
+>12| 
+>19|a/b
+>12| 
+>1|foo
+>12|- 
+>2|ﬁ
+>13|<br/>
+>12| 
+%%
+SELECT * FROM ts_parse('default', '
+ a/b  "q" x1_x  ');
+>12|
+> 
+>19|a/b
+>12|  "
+>1|q
+>12|" 
+>3|x1
+>12|_
+>1|x
+>12|  
+%%
+SELECT * FROM ts_parse('default', '" x> =  :');
+>12|" 
+>1|x
+>12|> =  :
+%%
+SELECT * FROM ts_parse('default', 'mailto:q@w.eniño-bar  ~/aa.b');
+>1|mailto
+>12|:
+>4|q@w.eni
+>17|ño-bar
+>10|ño
+>12|-
+>11|bar
+>12|  ~
+>19|/aa.b
+%%
+SELECT * FROM ts_parse('default', 'niño1.2.3 v1.2');
+>19|niño1.2.3
+>12| 
+>19|v1.2
+%%
+SELECT * FROM ts_parse('default', '< &nope  : / a<b ');
+>12|< 
+>12|&
+>1|nope
+>12|  : 
+>12|/ 
+>1|a
+>12|<
+>1|b
+>12| 
+%%
+SELECT * FROM ts_parse('default', '<!-- c --> foo. ');
+>13|<!-- c -->
+>12| 
+>1|foo
+>12|. 
+%%
+SELECT * FROM ts_parse('default', '² bar, Bar 1.1-foo-bar // <a');
+>12|² 
+>1|bar
+>12|, 
+>1|Bar
+>12| 
+>20|1.1
+>12|-
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12| 
+>12|/
+>12|/ 
+>12|<
+>1|a
+%%
+SELECT * FROM ts_parse('default', 'niño-bar // \ ');
+>17|niño-bar
+>10|niño
+>12|-
+>11|bar
+>12| 
+>12|/
+>12|/ \ 
+%%
+SELECT * FROM ts_parse('default', '<?xml v?> <% ');
+>13|<?xml v?>
+>12| 
+>12|<% 
+%%
+SELECT * FROM ts_parse('default', '
+E5 <1(x) e_ ');
+>12|
+>
+>3|E5
+>12| 
+>12|<
+>22|1
+>12|(
+>1|x
+>12|) 
+>1|e
+>12|_ 
+%%
+SELECT * FROM ts_parse('default', '~/a  1e5 a/b  ');
+>19|~/a
+>12|  
+>7|1e5
+>12| 
+>19|a/b
+>12|  
+%%
+SELECT * FROM ts_parse('default', '1.  .');
+>22|1
+>12|.  .
+%%
+SELECT * FROM ts_parse('default', 'a.b.c:9/xa=b ? слово < .. a.b.c:9/x');
+>19|a.b.c
+>12|:
+>19|9/xa
+>12|=
+>1|b
+>12| ? 
+>2|слово
+>12| 
+>12|< .. 
+>19|a.b.c
+>12|:
+>19|9/x
+%%
+SELECT * FROM ts_parse('default', '	a<b ');
+>12|	
+>1|a
+>12|<
+>1|b
+>12| 
+%%
+SELECT * FROM ts_parse('default', '"q" # ');
+>12|"
+>1|q
+>12|" # 
+%%
+SELECT * FROM ts_parse('default', '#foo-  <?xml v?> http://слово  (x) foo- ');
+>12|#
+>1|foo
+>12|-  
+>13|<?xml v?>
+>12| 
+>14|http://
+>2|слово
+>12|  (
+>1|x
+>12|) 
+>1|foo
+>12|- 
+%%
+SELECT * FROM ts_parse('default', 'http://a <?xml v?> &');
+>14|http://
+>1|a
+>12| 
+>13|<?xml v?>
+>12| 
+>12|&
+%%
+SELECT * FROM ts_parse('default', '< ');
+>12|< 
+%%
+SELECT * FROM ts_parse('default', '''<a href="x y"> -1.5E-3  mailto:q@w.e ');
+>12|'
+>13|<a href="x y">
+>12| 
+>7|-1.5E-3
+>12|  
+>1|mailto
+>12|:
+>1|q
+>12|@
+>19|w.e
+>12| 
+%%
+SELECT * FROM ts_parse('default', '_x  (x) <a  1.2.3 and 1e5 ');
+>12|_
+>1|x
+>12|  (
+>1|x
+>12|) 
+>12|<
+>1|a
+>12|  
+>8|1.2.3
+>12| 
+>1|and
+>12| 
+>7|1e5
+>12| 
+%%
+SELECT * FROM ts_parse('default', '\ _x  -7  ?  ');
+>12|\ _
+>1|x
+>12|  
+>21|-7
+>12|  ?  
+%%
+SELECT * FROM ts_parse('default', 'a_b ² e');
+>1|a
+>12|_
+>1|b
+>12| ² 
+>1|e
+%%
+SELECT * FROM ts_parse('default', '<!DOCTYPE q>é  ');
+>13|<!DOCTYPE q>
+>2|é
+>12|  
+%%
+SELECT * FROM ts_parse('default', '</b>~/a/usr/lib/x.so <x');
+>13|</b>
+>19|~/a/usr/lib/x.so
+>12| 
+>12|<
+>1|x
+%%
+SELECT * FROM ts_parse('default', '</b> a.bhttp:// ');
+>13|</b>
+>12| 
+>6|a.bhttp
+>12|:
+>12|/
+>12|/ 
+%%
+SELECT * FROM ts_parse('default', '&#12; <!-- c -->  v1.2  ');
+>23|&#12;
+>12| 
+>13|<!-- c -->
+>12|  
+>19|v1.2
+>12|  
+%%
+SELECT * FROM ts_parse('default', 'a <!DOCTYPE q> 42~/afoo-bar a<b ');
+>1|a
+>12| 
+>13|<!DOCTYPE q>
+>12| 
+>22|42
+>19|~/afoo-bar
+>12| 
+>1|a
+>12|<
+>1|b
+>12| 
+%%
+SELECT * FROM ts_parse('default', '"q"-7 http://a http://a-b@c-d.e  ');
+>12|"
+>1|q
+>12|"
+>21|-7
+>12| 
+>14|http://
+>1|a
+>12| 
+>14|http://
+>16|a-b
+>11|a
+>12|-
+>11|b
+>12|@
+>16|c-d
+>11|c
+>12|-
+>11|d
+>12|.
+>1|e
+>12|  
+%%
+SELECT * FROM ts_parse('default', '/  @ ');
+>12|/  @ 
+%%
+SELECT * FROM ts_parse('default', 'foo- ß <x  // and E5 ');
+>1|foo
+>12|- 
+>2|ß
+>12| 
+>12|<
+>1|x
+>12|  
+>12|/
+>12|/ 
+>1|and
+>12| 
+>3|E5
+>12| 
+%%
+SELECT * FROM ts_parse('default', '_ niño-bar e ');
+>12|_ 
+>17|niño-bar
+>10|niño
+>12|-
+>11|bar
+>12| 
+>1|e
+>12| 
+%%
+SELECT * FROM ts_parse('default', '=слово x> > &amp; &#12;');
+>12|=
+>2|слово
+>12| 
+>1|x
+>12|> > 
+>23|&amp;
+>12| 
+>23|&#12;
+%%
+SELECT * FROM ts_parse('default', '>  x> 日本mailto:q@w.e . the ..');
+>12|>  
+>1|x
+>12|> 
+>2|日本mailto
+>12|:
+>1|q
+>12|@
+>19|w.e
+>12| . 
+>1|the
+>12| ..
+%%
+SELECT * FROM ts_parse('default', 'foo-bar (x) www.a.com  a ');
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12| (
+>1|x
+>12|) 
+>6|www.a.com
+>12|  
+>1|a
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'http://a//	  ');
+>14|http://
+>1|a
+>12|/
+>12|/	  
+%%
+SELECT * FROM ts_parse('default', '/usr/lib/x.so ');
+>19|/usr/lib/x.so
+>12| 
+%%
+SELECT * FROM ts_parse('default', '+3 : 1.a x1  # ');
+>21|+3
+>12| : 
+>22|1
+>12|.
+>1|a
+>12| 
+>3|x1
+>12|  # 
+%%
+SELECT * FROM ts_parse('default', '<% https://x.org/a/b?c=d&e#f ');
+>12|<% 
+>14|https://
+>5|x.org/a/b?c=d&e#f
+>6|x.org
+>18|/a/b?c=d&e#f
+>12| 
+%%
+SELECT * FROM ts_parse('default', '" -foo <a  ');
+>12|" 
+>12|-
+>1|foo
+>12| 
+>12|<
+>1|a
+>12|  
+%%
+SELECT * FROM ts_parse('default', '<a href="x y">  "q" слово  e 42> ');
+>13|<a href="x y">
+>12|  "
+>1|q
+>12|" 
+>2|слово
+>12|  
+>1|e
+>12| 
+>22|42
+>12|> 
+%%
+SELECT * FROM ts_parse('default', '\ ');
+>12|\ 
+%%
+SELECT * FROM ts_parse('default', 'e  1.2.3 1a.b e 4.2  ');
+>1|e
+>12|  
+>8|1.2.3
+>12| 
+>19|1a.b
+>12| 
+>1|e
+>12| 
+>20|4.2
+>12|  
+%%
+SELECT * FROM ts_parse('default', 'Bar -  1x  1a.b =  ');
+>1|Bar
+>12| 
+>12|-  
+>3|1x
+>12|  
+>19|1a.b
+>12| =  
+%%
+SELECT * FROM ts_parse('default', '1-foo-bar<?xml v?>  ');
+>22|1
+>12|-
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>13|<?xml v?>
+>12|  
+%%
+SELECT * FROM ts_parse('default', '-  "q" <!-- c --> v1.2 1a.b <?xml v?> ');
+>12|-  "
+>1|q
+>12|" 
+>13|<!-- c -->
+>12| 
+>19|v1.2
+>12| 
+>19|1a.b
+>12| 
+>13|<?xml v?>
+>12| 
+%%
+SELECT * FROM ts_parse('default', '<!-- c --> ');
+>13|<!-- c -->
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'foo. ');
+>1|foo
+>12|. 
+%%
+SELECT * FROM ts_parse('default', 'слово  & 日本 ');
+>2|слово
+>12|  
+>12|& 
+>2|日本
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'file.txt x-y1 --  niño ');
+>6|file.txt
+>12| 
+>15|x-y1
+>11|x
+>12|-
+>9|y1
+>12| 
+>12|-
+>12|-  
+>2|niño
+>12| 
+%%
+SELECT * FROM ts_parse('default', '1.bar,');
+>6|1.bar
+>12|,
+%%
+SELECT * FROM ts_parse('default', '42 ');
+>22|42
+>12| 
+%%
+SELECT * FROM ts_parse('default', '\ ');
+>12|\ 
+%%
+SELECT * FROM ts_parse('default', 'ÁRBOL x> v1.2foo-bar-1.5 a_b foo-bar ');
+>2|ÁRBOL
+>12| 
+>1|x
+>12|> 
+>19|v1.2foo-bar-1.5
+>12| 
+>1|a
+>12|_
+>1|b
+>12| 
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'http://a ?  ');
+>14|http://
+>1|a
+>12| ?  
+%%
+SELECT * FROM ts_parse('default', 'ftp://h:21/ mailto:q@w.e '' <a_b ');
+>14|ftp://
+>1|h
+>12|:
+>22|21
+>12|/ 
+>1|mailto
+>12|:
+>1|q
+>12|@
+>19|w.e
+>12| ' 
+>12|<
+>1|a
+>12|_
+>1|b
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'x> <a');
+>1|x
+>12|> 
+>12|<
+>1|a
+%%
+SELECT * FROM ts_parse('default', '
+ 1e5 ?
+² ');
+>12|
+> 
+>7|1e5
+>12| ?
+>² 
+%%
+SELECT * FROM ts_parse('default', 'E5 1e5 <br/> a<b  ');
+>3|E5
+>12| 
+>7|1e5
+>12| 
+>13|<br/>
+>12| 
+>1|a
+>12|<
+>1|b
+>12|  
+%%
+SELECT * FROM ts_parse('default', '1x1x&amp;  '' é x_ ');
+>3|1x1x
+>23|&amp;
+>12|  ' 
+>2|é
+>12| 
+>1|x
+>12|_ 
+%%
+SELECT * FROM ts_parse('default', '-fooﬁ a_b  <br/> &#12;');
+>12|-
+>2|fooﬁ
+>12| 
+>1|a
+>12|_
+>1|b
+>12|  
+>13|<br/>
+>12| 
+>23|&#12;
+%%
+SELECT * FROM ts_parse('default', '~/a ² <');
+>19|~/a
+>12| ² 
+>12|<
+%%
+SELECT * FROM ts_parse('default', 'me@x.org  ');
+>4|me@x.org
+>12|  
+%%
+SELECT * FROM ts_parse('default', 'the ²');
+>1|the
+>12| ²
+%%
+SELECT * FROM ts_parse('default', '< @ 	 x1 1.2.3 +3  ');
+>12|< @ 	 
+>3|x1
+>12| 
+>8|1.2.3
+>12| 
+>21|+3
+>12|  
+%%
+SELECT * FROM ts_parse('default', '-1.5E-3 # ');
+>7|-1.5E-3
+>12| # 
+%%
+SELECT * FROM ts_parse('default', '&#12;');
+>23|&#12;
+%%
+SELECT * FROM ts_parse('default', '(x) éfoo \  <% ');
+>12|(
+>1|x
+>12|) 
+>2|éfoo
+>12| \  
+>12|<% 
+%%
+SELECT * FROM ts_parse('default', 'foo- 1-foo-bar www.a.com _x<% ');
+>1|foo
+>12|- 
+>22|1
+>12|-
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12| 
+>6|www.a.com
+>12| _
+>1|x
+>12|<% 
+%%
+SELECT * FROM ts_parse('default', '1x Bar http://a<x the<% <b> ');
+>3|1x
+>12| 
+>1|Bar
+>12| 
+>14|http://
+>1|a
+>12|<
+>1|x
+>12| 
+>1|the
+>12|<% 
+>13|<b>
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'x1 localhost:80 x_  ~/a-7');
+>3|x1
+>12| 
+>1|localhost
+>12|:
+>22|80
+>12| 
+>1|x
+>12|_  ~
+>19|/a-7
+%%
+SELECT * FROM ts_parse('default', '<a href="x y">_ ');
+>13|<a href="x y">
+>12|_ 
+%%
+SELECT * FROM ts_parse('default', 'bar, 	 -7  foo-bar-1 -1.5E-3niño ');
+>1|bar
+>12|, 	 
+>21|-7
+>12|  
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12|-
+>22|1
+>12| 
+>7|-1.5E-3
+>2|niño
+>12| 
+%%
+SELECT * FROM ts_parse('default', '1x = 1a.bfoo-bar  me@x.org a  ');
+>3|1x
+>12| = 
+>6|1a.bfoo
+>12|-
+>1|bar
+>12|  
+>4|me@x.org
+>12| 
+>1|a
+>12|  
+%%
+SELECT * FROM ts_parse('default', '.');
+>12|.
+%%
+SELECT * FROM ts_parse('default', 'é 1a.b5. -1.5E-3  1.a e ');
+>2|é
+>12| 
+>19|1a.b5
+>12|. 
+>7|-1.5E-3
+>12|  
+>22|1
+>12|.
+>1|a
+>12| 
+>1|e
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'x>  --  ? ');
+>1|x
+>12|>  
+>12|-
+>12|-  ? 
+%%
+SELECT * FROM ts_parse('default', '" -');
+>12|" 
+>12|-
+%%
+SELECT * FROM ts_parse('default', 'bar, -1.5E-3 v1.2 4.2 ');
+>1|bar
+>12|, 
+>7|-1.5E-3
+>12| 
+>19|v1.2
+>12| 
+>20|4.2
+>12| 
+%%
+SELECT * FROM ts_parse('default', '<% <?xml v?> ½');
+>12|<% 
+>13|<?xml v?>
+>12| ½
+%%
+SELECT * FROM ts_parse('default', 'and 日本 日本 / .5  1-foo-bar ');
+>1|and
+>12| 
+>2|日本
+>12| 
+>2|日本
+>12| 
+>12|/ .
+>22|5
+>12|  
+>22|1
+>12|-
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'a/b a/b é / ');
+>19|a/b
+>12| 
+>19|a/b
+>12| 
+>2|é
+>12| 
+>12|/ 
+%%
+SELECT * FROM ts_parse('default', '1.2.3 日本ÁRBOL ');
+>8|1.2.3
+>12| 
+>2|日本ÁRBOL
+>12| 
+%%
+SELECT * FROM ts_parse('default', '	_ ﬁ mailto:q@w.e  _x<% ');
+>12|	_ 
+>2|ﬁ
+>12| 
+>1|mailto
+>12|:
+>1|q
+>12|@
+>19|w.e
+>12|  _
+>1|x
+>12|<% 
+%%
+SELECT * FROM ts_parse('default', '= a_b');
+>12|= 
+>1|a
+>12|_
+>1|b
+%%
+SELECT * FROM ts_parse('default', 'a=b ');
+>1|a
+>12|=
+>1|b
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'file.txtfoo-bar-1 ÁRBOL .');
+>6|file.txtfoo
+>12|-
+>1|bar
+>21|-1
+>12| 
+>2|ÁRBOL
+>12| .
+%%
+SELECT * FROM ts_parse('default', 'слово 4.2 €');
+>2|слово
+>12| 
+>20|4.2
+>12| €
+%%
+SELECT * FROM ts_parse('default', 'x-y1 a-b@c-d.ehttp://a v1.2 https://x.org/a/b?c=d&e#f');
+>15|x-y1
+>11|x
+>12|-
+>9|y1
+>12| 
+>4|a-b@c-d.ehttp
+>12|:
+>12|/
+>19|/a
+>12| 
+>19|v1.2
+>12| 
+>14|https://
+>5|x.org/a/b?c=d&e#f
+>6|x.org
+>18|/a/b?c=d&e#f
+%%
+SELECT * FROM ts_parse('default', '&amp; & x-y1  localhost:80ﬁ <br/> the ');
+>23|&amp;
+>12| 
+>12|& 
+>15|x-y1
+>11|x
+>12|-
+>9|y1
+>12|  
+>1|localhost
+>12|:
+>3|80ﬁ
+>12| 
+>13|<br/>
+>12| 
+>1|the
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'me@x.org&#xAf; ');
+>4|me@x.org
+>23|&#xAf;
+>12| 
+%%
+SELECT * FROM ts_parse('default', '&nope  ﬁ<1 \ &#12; a-b@c-d.e  ');
+>12|&
+>1|nope
+>12|  
+>2|ﬁ
+>12|<
+>22|1
+>12| \ 
+>23|&#12;
+>12| 
+>16|a-b
+>11|a
+>12|-
+>11|b
+>12|@
+>16|c-d
+>11|c
+>12|-
+>11|d
+>12|.
+>1|e
+>12|  
+%%
+SELECT * FROM ts_parse('default', '&amp;x-y1.  </b> ''  ftp://h:21/ ~/a  ');
+>23|&amp;
+>15|x-y1
+>11|x
+>12|-
+>9|y1
+>12|.  
+>13|</b>
+>12| '  
+>14|ftp://
+>1|h
+>12|:
+>22|21
+>12|/ ~
+>19|/a
+>12|  
+%%
+SELECT * FROM ts_parse('default', '<!-- c --> 	 E5 https://x.org/a/b?c=d&e#fx1-- ');
+>13|<!-- c -->
+>12| 	 
+>3|E5
+>12| 
+>14|https://
+>5|x.org/a/b?c=d&e#fx1--
+>6|x.org
+>18|/a/b?c=d&e#fx1--
+>12| 
+%%
+SELECT * FROM ts_parse('default', '/usr/lib/x.so½ (x) <1 bar,  <1www.a.com ');
+>19|/usr/lib/x.so
+>12|½ (
+>1|x
+>12|) 
+>12|<
+>22|1
+>12| 
+>1|bar
+>12|,  
+>12|<
+>6|1www.a.com
+>12| 
+%%
+SELECT * FROM ts_parse('default', ': ');
+>12|: 
+%%
+SELECT * FROM ts_parse('default', 'the ');
+>1|the
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'file.txt a.b</b>&nope<x ');
+>6|file.txt
+>12| 
+>19|a.b
+>13|</b>
+>12|&
+>1|nope
+>12|<
+>1|x
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'me@x.org  -- https://x.org/a/b?c=d&e#f &#12; <afoo </b>');
+>4|me@x.org
+>12|  
+>12|-
+>12|- 
+>14|https://
+>5|x.org/a/b?c=d&e#f
+>6|x.org
+>18|/a/b?c=d&e#f
+>12| 
+>23|&#12;
+>12| 
+>12|<
+>1|afoo
+>12| 
+>13|</b>
+%%
+SELECT * FROM ts_parse('default', 'ß  foo-7 </b> foo-  <!DOCTYPE q>');
+>2|ß
+>12|  
+>1|foo
+>21|-7
+>12| 
+>13|</b>
+>12| 
+>1|foo
+>12|-  
+>13|<!DOCTYPE q>
+%%
+SELECT * FROM ts_parse('default', ''' _&nope -1.5E-3  foo. x_E5');
+>12|' _
+>12|&
+>1|nope
+>12| 
+>7|-1.5E-3
+>12|  
+>1|foo
+>12|. 
+>1|x
+>12|_
+>3|E5
+%%
+SELECT * FROM ts_parse('default', '(x)ﬁ  :½+3 1x ');
+>12|(
+>1|x
+>12|)
+>2|ﬁ
+>12|  :½
+>21|+3
+>12| 
+>3|1x
+>12| 
+%%
+SELECT * FROM ts_parse('default', '4.2');
+>20|4.2
+%%
+SELECT * FROM ts_parse('default', 'v1.2  слово € 	  foo-bar  mailto:q@w.e');
+>19|v1.2
+>12|  
+>2|слово
+>12| € 	  
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12|  
+>1|mailto
+>12|:
+>1|q
+>12|@
+>19|w.e
+%%
+SELECT * FROM ts_parse('default', 'ÁRBOL me@x.org ');
+>2|ÁRBOL
+>12| 
+>4|me@x.org
+>12| 
+%%
+SELECT * FROM ts_parse('default', '42  a # <!-- c --> ');
+>22|42
+>12|  
+>1|a
+>12| # 
+>13|<!-- c -->
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'a ');
+>1|a
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'a');
+>1|a
+%%
+SELECT * FROM ts_parse('default', 'a_b ');
+>1|a
+>12|_
+>1|b
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'mailto:q@w.e a-b@c-d.e <!DOCTYPE q>the  €');
+>1|mailto
+>12|:
+>1|q
+>12|@
+>19|w.e
+>12| 
+>16|a-b
+>11|a
+>12|-
+>11|b
+>12|@
+>16|c-d
+>11|c
+>12|-
+>11|d
+>12|.
+>1|e
+>12| 
+>13|<!DOCTYPE q>
+>1|the
+>12|  €
+%%
+SELECT * FROM ts_parse('default', '"q" .5x>  v1.2');
+>12|"
+>1|q
+>12|" .
+>3|5x
+>12|>  
+>19|v1.2
+%%
+SELECT * FROM ts_parse('default', 'a-b@c-d.e  /usr/lib/x.so<?xml v?>ftp://h:21/ 	a/b  ');
+>16|a-b
+>11|a
+>12|-
+>11|b
+>12|@
+>16|c-d
+>11|c
+>12|-
+>11|d
+>12|.
+>1|e
+>12|  
+>19|/usr/lib/x.so
+>13|<?xml v?>
+>14|ftp://
+>1|h
+>12|:
+>22|21
+>12|/ 	
+>19|a/b
+>12|  
+%%
+SELECT * FROM ts_parse('default', '<b> http://a @ ');
+>13|<b>
+>12| 
+>14|http://
+>1|a
+>12| @ 
+%%
+SELECT * FROM ts_parse('default', '42 +3 1. https://x.org/a/b?c=d&e#f 1.  5. ');
+>22|42
+>12| 
+>21|+3
+>12| 
+>22|1
+>12|. 
+>14|https://
+>5|x.org/a/b?c=d&e#f
+>6|x.org
+>18|/a/b?c=d&e#f
+>12| 
+>22|1
+>12|.  
+>22|5
+>12|. 
+%%
+SELECT * FROM ts_parse('default', '? / ');
+>12|? 
+>12|/ 
+%%
+SELECT * FROM ts_parse('default', 'a/b <xfoo-bar the e');
+>19|a/b
+>12| 
+>12|<
+>16|xfoo-bar
+>11|xfoo
+>12|-
+>11|bar
+>12| 
+>1|the
+>12| 
+>1|e
+%%
+SELECT * FROM ts_parse('default', '&#xAf;.€ a/b  +3"q" _ ');
+>23|&#xAf;
+>12|.€ 
+>19|a/b
+>12|  
+>21|+3
+>12|"
+>1|q
+>12|" _ 
+%%
+SELECT * FROM ts_parse('default', 'Bar  ');
+>1|Bar
+>12|  
+%%
+SELECT * FROM ts_parse('default', '<a href="x y">  ﬁ 42');
+>13|<a href="x y">
+>12|  
+>2|ﬁ
+>12| 
+>22|42
+%%
+SELECT * FROM ts_parse('default', '? ');
+>12|? 
+%%
+SELECT * FROM ts_parse('default', 'E5  &#12; e ß ');
+>3|E5
+>12|  
+>23|&#12;
+>12| 
+>1|e
+>12| 
+>2|ß
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'x>  http://a a=b  ? /usr/lib/x.so -foo  x> ');
+>1|x
+>12|>  
+>14|http://
+>1|a
+>12| 
+>1|a
+>12|=
+>1|b
+>12|  ? 
+>19|/usr/lib/x.so
+>12| 
+>12|-
+>1|foo
+>12|  
+>1|x
+>12|> 
+%%
+SELECT * FROM ts_parse('default', '日本 ');
+>2|日本
+>12| 
+%%
+SELECT * FROM ts_parse('default', '"q" a a.b -1.5E-3 e  foo  ');
+>12|"
+>1|q
+>12|" 
+>1|a
+>12| 
+>19|a.b
+>12| 
+>7|-1.5E-3
+>12| 
+>1|e
+>12|  
+>1|foo
+>12|  
+%%
+SELECT * FROM ts_parse('default', 'http:// . >  -foo  ');
+>14|http://
+>12| . >  
+>12|-
+>1|foo
+>12|  
+%%
+SELECT * FROM ts_parse('default', 'eBar  ');
+>1|eBar
+>12|  
+%%
+SELECT * FROM ts_parse('default', 'mailto:q@w.eftp://h:21/ foo. and1.a 1.2.3  +3 ');
+>1|mailto
+>12|:
+>4|q@w.eftp
+>12|:
+>12|/
+>19|/h
+>12|:
+>22|21
+>12|/ 
+>1|foo
+>12|. 
+>19|and1.a
+>12| 
+>8|1.2.3
+>12|  
+>21|+3
+>12| 
+%%
+SELECT * FROM ts_parse('default', '-foo ');
+>12|-
+>1|foo
+>12| 
+%%
+SELECT * FROM ts_parse('default', '</b>x_&amp;http://a ftp://h:21/ &#xAf; <!-- c -->');
+>13|</b>
+>1|x
+>12|_
+>23|&amp;
+>14|http://
+>1|a
+>12| 
+>14|ftp://
+>1|h
+>12|:
+>22|21
+>12|/ 
+>23|&#xAf;
+>12| 
+>13|<!-- c -->
+%%
+SELECT * FROM ts_parse('default', '-- .. :  <!DOCTYPE q>  ');
+>12|-
+>12|- .. :  
+>13|<!DOCTYPE q>
+>12|  
+%%
+SELECT * FROM ts_parse('default', '<x "q"  1.a  ');
+>12|<
+>1|x
+>12| "
+>1|q
+>12|"  
+>22|1
+>12|.
+>1|a
+>12|  
+%%
+SELECT * FROM ts_parse('default', '€ foo-bar-1 ');
+>12|€ 
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12|-
+>22|1
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'bar, _ -7&  ');
+>1|bar
+>12|, _ 
+>21|-7
+>12|&  
+%%
+SELECT * FROM ts_parse('default', 'bar,  <br/> ');
+>1|bar
+>12|,  
+>13|<br/>
+>12| 
+%%
+SELECT * FROM ts_parse('default', '1-foo-bar  ');
+>22|1
+>12|-
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12|  
+%%
+SELECT * FROM ts_parse('default', '1.2.3 ');
+>8|1.2.3
+>12| 
+%%
+SELECT * FROM ts_parse('default', '//.. niño a-b@c-d.e  _ file.txt ');
+>12|/
+>19|/..
+>12| 
+>2|niño
+>12| 
+>16|a-b
+>11|a
+>12|-
+>11|b
+>12|@
+>16|c-d
+>11|c
+>12|-
+>11|d
+>12|.
+>1|e
+>12|  _ 
+>6|file.txt
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'a-b@c-d.e  
+  x_ a<b _x x1 ');
+>16|a-b
+>11|a
+>12|-
+>11|b
+>12|@
+>16|c-d
+>11|c
+>12|-
+>11|d
+>12|.
+>1|e
+>12|  
+>  
+>1|x
+>12|_ 
+>1|a
+>12|<
+>1|b
+>12| _
+>1|x
+>12| 
+>3|x1
+>12| 
+%%
+SELECT * FROM ts_parse('default', '"q"  <br/> < 
+ ²  < --  ');
+>12|"
+>1|q
+>12|"  
+>13|<br/>
+>12| 
+>12|< 
+> ²  
+>12|< 
+>12|-
+>12|-  
+%%
+SELECT * FROM ts_parse('default', 'a.b.c:9/x ');
+>19|a.b.c
+>12|:
+>19|9/x
+>12| 
+%%
+SELECT * FROM ts_parse('default', '/ https://x.org/a/b?c=d&e#f日本 foo- ftp://h:21/ :  ');
+>12|/ 
+>14|https://
+>5|x.org/a/b?c=d&e#f
+>6|x.org
+>18|/a/b?c=d&e#f
+>2|日本
+>12| 
+>1|foo
+>12|- 
+>14|ftp://
+>1|h
+>12|:
+>22|21
+>12|/ :  
+%%
+SELECT * FROM ts_parse('default', 'E5 a ftp://h:21/&  me@x.org <a  +3 ');
+>3|E5
+>12| 
+>1|a
+>12| 
+>14|ftp://
+>1|h
+>12|:
+>22|21
+>12|/
+>12|&  
+>4|me@x.org
+>12| 
+>12|<
+>1|a
+>12|  
+>21|+3
+>12| 
+%%
+SELECT * FROM ts_parse('default', '_x ');
+>12|_
+>1|x
+>12| 
+%%
+SELECT * FROM ts_parse('default', '+3 foo-  '' 1. bar, <1 é');
+>21|+3
+>12| 
+>1|foo
+>12|-  ' 
+>22|1
+>12|. 
+>1|bar
+>12|, 
+>12|<
+>22|1
+>12| 
+>2|é
+%%
+SELECT * FROM ts_parse('default', 'e 日本foo-bar-1 https://x.org/a/b?c=d&e#f a_b a.b ');
+>1|e
+>12| 
+>17|日本foo-bar
+>10|日本foo
+>12|-
+>11|bar
+>12|-
+>22|1
+>12| 
+>14|https://
+>5|x.org/a/b?c=d&e#f
+>6|x.org
+>18|/a/b?c=d&e#f
+>12| 
+>1|a
+>12|_
+>1|b
+>12| 
+>19|a.b
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'a.b.c:9/x  ');
+>19|a.b.c
+>12|:
+>19|9/x
+>12|  
+%%
+SELECT * FROM ts_parse('default', '/ ß ..<a href="x y">  ÁRBOL localhost:80 ');
+>12|/ 
+>2|ß
+>12| ..
+>13|<a href="x y">
+>12|  
+>2|ÁRBOL
+>12| 
+>1|localhost
+>12|:
+>22|80
+>12| 
+%%
+SELECT * FROM ts_parse('default', '-foo42 -1.5E-3');
+>12|-
+>3|foo42
+>12| 
+>7|-1.5E-3
+%%
+SELECT * FROM ts_parse('default', '<b>  ½<!-- c -->  @');
+>13|<b>
+>12|  ½
+>13|<!-- c -->
+>12|  @
+%%
+SELECT * FROM ts_parse('default', 'me@x.org @');
+>4|me@x.org
+>12| @
+%%
+SELECT * FROM ts_parse('default', 'a=b  &nope eﬁ ');
+>1|a
+>12|=
+>1|b
+>12|  
+>12|&
+>1|nope
+>12| 
+>2|eﬁ
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'x_ foo-  me@x.org <%  http://a .');
+>1|x
+>12|_ 
+>1|foo
+>12|-  
+>4|me@x.org
+>12| 
+>12|<%  
+>14|http://
+>1|a
+>12| .
+%%
+SELECT * FROM ts_parse('default', '42 x-y1 : &  ÁRBOL <x ');
+>22|42
+>12| 
+>15|x-y1
+>11|x
+>12|-
+>9|y1
+>12| : 
+>12|&  
+>2|ÁRBOL
+>12| 
+>12|<
+>1|x
+>12| 
+%%
+SELECT * FROM ts_parse('default', '<b> ');
+>13|<b>
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'mailto:q@w.e "  (x)
+  ');
+>1|mailto
+>12|:
+>1|q
+>12|@
+>19|w.e
+>12| "  (
+>1|x
+>12|)
+>  
+%%
+SELECT * FROM ts_parse('default', '&#xAf; ');
+>23|&#xAf;
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'niño-bar  /  ');
+>17|niño-bar
+>10|niño
+>12|-
+>11|bar
+>12|  
+>12|/  
+%%
+SELECT * FROM ts_parse('default', '42..> file.txtÁRBOL </b> ');
+>22|42
+>12|..> 
+>6|file.txt
+>2|ÁRBOL
+>12| 
+>13|</b>
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'foo.  ');
+>1|foo
+>12|.  
+%%
+SELECT * FROM ts_parse('default', 'E5ﬁ ');
+>3|E5ﬁ
+>12| 
+%%
+SELECT * FROM ts_parse('default', '&#xAf; ');
+>23|&#xAf;
+>12| 
+%%
+SELECT * FROM ts_parse('default', '½ x_ ');
+>12|½ 
+>1|x
+>12|_ 
+%%
+SELECT * FROM ts_parse('default', 'foo-barniño-barélocalhost:80  1.2.3 a-b@c-d.e
+ ');
+>17|foo-barniño-barélocalhost
+>11|foo
+>12|-
+>10|barniño
+>12|-
+>10|barélocalhost
+>12|:
+>22|80
+>12|  
+>8|1.2.3
+>12| 
+>16|a-b
+>11|a
+>12|-
+>11|b
+>12|@
+>16|c-d
+>11|c
+>12|-
+>11|d
+>12|.
+>1|e
+>12|
+> 
+%%
+SELECT * FROM ts_parse('default', 'me@x.org <%&#12; ');
+>4|me@x.org
+>12| 
+>12|<%
+>23|&#12;
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'E5  &.5 \ ');
+>3|E5
+>12|  
+>12|&.
+>22|5
+>12| \ 
+%%
+SELECT * FROM ts_parse('default', '<!-- c --> 42  &amp; _x -7 -7');
+>13|<!-- c -->
+>12| 
+>22|42
+>12|  
+>23|&amp;
+>12| _
+>1|x
+>12| 
+>21|-7
+>12| 
+>21|-7
+%%
+SELECT * FROM ts_parse('default', 'e 1a.b http://  -');
+>1|e
+>12| 
+>19|1a.b
+>12| 
+>14|http://
+>12|  
+>12|-
+%%
+SELECT * FROM ts_parse('default', 'a=b "');
+>1|a
+>12|=
+>1|b
+>12| "
+%%
+SELECT * FROM ts_parse('default', '42  a=b x> 1-foo-bar localhost:80 ');
+>22|42
+>12|  
+>1|a
+>12|=
+>1|b
+>12| 
+>1|x
+>12|> 
+>22|1
+>12|-
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12| 
+>1|localhost
+>12|:
+>22|80
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'https://x.org/a/b?c=d&e#f a-b@c-d.e (x) a-b@c-d.e </b>');
+>14|https://
+>5|x.org/a/b?c=d&e#f
+>6|x.org
+>18|/a/b?c=d&e#f
+>12| 
+>16|a-b
+>11|a
+>12|-
+>11|b
+>12|@
+>16|c-d
+>11|c
+>12|-
+>11|d
+>12|.
+>1|e
+>12| (
+>1|x
+>12|) 
+>16|a-b
+>11|a
+>12|-
+>11|b
+>12|@
+>16|c-d
+>11|c
+>12|-
+>11|d
+>12|.
+>1|e
+>12| 
+>13|</b>
+%%
+SELECT * FROM ts_parse('default', '-7 me@x.org ');
+>21|-7
+>12| 
+>4|me@x.org
+>12| 
+%%
+SELECT * FROM ts_parse('default', '%20http://  -1.5E-3 <br/> v1.2 ');
+>12|%
+>3|20http
+>12|:
+>12|/
+>12|/  
+>7|-1.5E-3
+>12| 
+>13|<br/>
+>12| 
+>19|v1.2
+>12| 
+%%
+SELECT * FROM ts_parse('default', '</b> //<a @ &#xAf; <1 =');
+>13|</b>
+>12| 
+>12|/
+>12|/
+>12|<
+>1|a
+>12| @ 
+>23|&#xAf;
+>12| 
+>12|<
+>22|1
+>12| =
+%%
+SELECT * FROM ts_parse('default', '= .. "Bar  _ www.a.com ');
+>12|= .. "
+>1|Bar
+>12|  _ 
+>6|www.a.com
+>12| 
+%%
+SELECT * FROM ts_parse('default', '-foo BarÁRBOL 42 ﬁ ');
+>12|-
+>1|foo
+>12| 
+>2|BarÁRBOL
+>12| 
+>22|42
+>12| 
+>2|ﬁ
+>12| 
+%%
+SELECT * FROM ts_parse('default', '<?xml v?> /usr/lib/x.so  ');
+>13|<?xml v?>
+>12| 
+>19|/usr/lib/x.so
+>12|  
+%%
+SELECT * FROM ts_parse('default', 'bar,<!DOCTYPE q> 4.2 x_<!-- c --> <  http://  ');
+>1|bar
+>12|,
+>13|<!DOCTYPE q>
+>12| 
+>20|4.2
+>12| 
+>1|x
+>12|_
+>13|<!-- c -->
+>12| 
+>12|<  
+>14|http://
+>12|  
+%%
+SELECT * FROM ts_parse('default', 'a.b ');
+>19|a.b
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'foo-bar-1 (x)1-foo-bar ');
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12|-
+>22|1
+>12| (
+>1|x
+>12|)
+>22|1
+>12|-
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'a.b.c:9/x 
+  1e5  ß  foo- ﬁ the ');
+>19|a.b.c
+>12|:
+>19|9/x
+>12| 
+>  
+>7|1e5
+>12|  
+>2|ß
+>12|  
+>1|foo
+>12|- 
+>2|ﬁ
+>12| 
+>1|the
+>12| 
+%%
+SELECT * FROM ts_parse('default', '- E5  E5  a=b  v1.2 -1.5E-3 ');
+>12|- 
+>3|E5
+>12|  
+>3|E5
+>12|  
+>1|a
+>12|=
+>1|b
+>12|  
+>19|v1.2
+>12| 
+>7|-1.5E-3
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'and  localhost:80  <a href="x y"> é a.b<br/>a.b.c:9/x');
+>1|and
+>12|  
+>1|localhost
+>12|:
+>22|80
+>12|  
+>13|<a href="x y">
+>12| 
+>2|é
+>12| 
+>19|a.b
+>13|<br/>
+>19|a.b.c
+>12|:
+>19|9/x
+%%
+SELECT * FROM ts_parse('default', 'é ');
+>2|é
+>12| 
+%%
+SELECT * FROM ts_parse('default', '²Bar ');
+>12|²
+>1|Bar
+>12| 
+%%
+SELECT * FROM ts_parse('default', '& 4.2');
+>12|& 
+>20|4.2
+%%
+SELECT * FROM ts_parse('default', '//&amp; &amp;');
+>12|/
+>12|/
+>23|&amp;
+>12| 
+>23|&amp;
+%%
+SELECT * FROM ts_parse('default', '€  ');
+>12|€  
+%%
+SELECT * FROM ts_parse('default', '<a href="x y"> 
+ \ é1.a 4.2 ');
+>13|<a href="x y">
+>12| 
+> \ 
+>19|é1.a
+>12| 
+>20|4.2
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'ﬁ ');
+>2|ﬁ
+>12| 
+%%
+SELECT * FROM ts_parse('default', '&#xAf; 1x <!DOCTYPE q>  &amp; <%  .. ');
+>23|&#xAf;
+>12| 
+>3|1x
+>12| 
+>13|<!DOCTYPE q>
+>12|  
+>23|&amp;
+>12| 
+>12|<%  .. 
+%%
+SELECT * FROM ts_parse('default', '? 1x ');
+>12|? 
+>3|1x
+>12| 
+%%
+SELECT * FROM ts_parse('default', '?  ');
+>12|?  
+%%
+SELECT * FROM ts_parse('default', 'foo. &amp;  1.a ');
+>1|foo
+>12|. 
+>23|&amp;
+>12|  
+>22|1
+>12|.
+>1|a
+>12| 
+%%
+SELECT * FROM ts_parse('default', '1-foo-bar<  <br/>x> mailto:q@w.e  -foo//');
+>22|1
+>12|-
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12|<  
+>13|<br/>
+>1|x
+>12|> 
+>1|mailto
+>12|:
+>1|q
+>12|@
+>19|w.e
+>12|  
+>12|-
+>1|foo
+>12|/
+>12|/
+%%
+SELECT * FROM ts_parse('default', 'file.txtx_ ');
+>6|file.txtx
+>12|_ 
+%%
+SELECT * FROM ts_parse('default', 'e  <%https://x.org/a/b?c=d&e#f  ');
+>1|e
+>12|  
+>12|<%
+>14|https://
+>5|x.org/a/b?c=d&e#f
+>6|x.org
+>18|/a/b?c=d&e#f
+>12|  
+%%
+SELECT * FROM ts_parse('default', '_x  niño-bar  </b> a.b.c:9/x v1.2 a<b ');
+>12|_
+>1|x
+>12|  
+>17|niño-bar
+>10|niño
+>12|-
+>11|bar
+>12|  
+>13|</b>
+>12| 
+>19|a.b.c
+>12|:
+>19|9/x
+>12| 
+>19|v1.2
+>12| 
+>1|a
+>12|<
+>1|b
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'é 1.a e a-b@c-d.e  ');
+>2|é
+>12| 
+>22|1
+>12|.
+>1|a
+>12| 
+>1|e
+>12| 
+>16|a-b
+>11|a
+>12|-
+>11|b
+>12|@
+>16|c-d
+>11|c
+>12|-
+>11|d
+>12|.
+>1|e
+>12|  
+%%
+SELECT * FROM ts_parse('default', 'http://a ');
+>14|http://
+>1|a
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'v1.2 bar, &nope <br/> 1.a 1-foo-bar+3');
+>19|v1.2
+>12| 
+>1|bar
+>12|, 
+>12|&
+>1|nope
+>12| 
+>13|<br/>
+>12| 
+>22|1
+>12|.
+>1|a
+>12| 
+>22|1
+>12|-
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>21|+3
+%%
+SELECT * FROM ts_parse('default', '\ E5 <xслово# .  ');
+>12|\ 
+>3|E5
+>12| 
+>12|<
+>2|xслово
+>12|# .  
+%%
+SELECT * FROM ts_parse('default', 'foo-bar -foo (x)  \ <br/> &amp; _x  ');
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12| 
+>12|-
+>1|foo
+>12| (
+>1|x
+>12|)  \ 
+>13|<br/>
+>12| 
+>23|&amp;
+>12| _
+>1|x
+>12|  
+%%
+SELECT * FROM ts_parse('default', 'and & <br/> a/b ');
+>1|and
+>12| 
+>12|& 
+>13|<br/>
+>12| 
+>19|a/b
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'x-y1 <b>~/a www.a.com ');
+>15|x-y1
+>11|x
+>12|-
+>9|y1
+>12| 
+>13|<b>
+>19|~/a
+>12| 
+>6|www.a.com
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'ß  € @</b> 日本/ ');
+>2|ß
+>12|  € @
+>13|</b>
+>12| 
+>2|日本
+>12|/ 
+%%
+SELECT * FROM ts_parse('default', 'http:// bar,&#12; 	 \  ﬁ');
+>14|http://
+>12| 
+>1|bar
+>12|,
+>23|&#12;
+>12| 	 \  
+>2|ﬁ
+%%
+SELECT * FROM ts_parse('default', 'слово - x>  foo- ');
+>2|слово
+>12| 
+>12|- 
+>1|x
+>12|>  
+>1|foo
+>12|- 
+%%
+SELECT * FROM ts_parse('default', '&#xAf;  %20 ');
+>23|&#xAf;
+>12|  %
+>22|20
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'foo-bar-1  1x foo. ');
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12|-
+>22|1
+>12|  
+>3|1x
+>12| 
+>1|foo
+>12|. 
+%%
+SELECT * FROM ts_parse('default', '<% \ a.b.c:9/x  a5. </b> </b> ');
+>12|<% \ 
+>19|a.b.c
+>12|:
+>19|9/x
+>12|  
+>3|a5
+>12|. 
+>13|</b>
+>12| 
+>13|</b>
+>12| 
+%%
+SELECT * FROM ts_parse('default', '> '' ² -1.5E-3 localhost:80 5. ..  ');
+>12|> ' ² 
+>7|-1.5E-3
+>12| 
+>1|localhost
+>12|:
+>22|80
+>12| 
+>22|5
+>12|. ..  
+%%
+SELECT * FROM ts_parse('default', '=');
+>12|=
+%%
+SELECT * FROM ts_parse('default', 'niño-bar  file.txt _ >  v1.2 ');
+>17|niño-bar
+>10|niño
+>12|-
+>11|bar
+>12|  
+>6|file.txt
+>12| _ >  
+>19|v1.2
+>12| 
+%%
+SELECT * FROM ts_parse('default', '&#xAf; ');
+>23|&#xAf;
+>12| 
+%%
+SELECT * FROM ts_parse('default', '<!-- c --> ~/a '' the x> ');
+>13|<!-- c -->
+>12| ~
+>19|/a
+>12| ' 
+>1|the
+>12| 
+>1|x
+>12|> 
+%%
+SELECT * FROM ts_parse('default', '<b> ');
+>13|<b>
+>12| 
+%%
+SELECT * FROM ts_parse('default', '1-foo-bar
+ ');
+>22|1
+>12|-
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12|
+> 
+%%
+SELECT * FROM ts_parse('default', '5.  # file.txt&#12; foo-  <a href="x y">foo-');
+>22|5
+>12|.  # 
+>6|file.txt
+>23|&#12;
+>12| 
+>1|foo
+>12|-  
+>13|<a href="x y">
+>1|foo
+>12|-
+%%
+SELECT * FROM ts_parse('default', '@ &#xAf; 1a.b = x_ ');
+>12|@ 
+>23|&#xAf;
+>12| 
+>19|1a.b
+>12| = 
+>1|x
+>12|_ 
+%%
+SELECT * FROM ts_parse('default', 'niño 5.  "q" a.b.c:9/x http://a < 1.a  ');
+>2|niño
+>12| 
+>22|5
+>12|.  "
+>1|q
+>12|" 
+>19|a.b.c
+>12|:
+>19|9/x
+>12| 
+>14|http://
+>1|a
+>12| 
+>12|< 
+>22|1
+>12|.
+>1|a
+>12|  
+%%
+SELECT * FROM ts_parse('default', '? ''  ');
+>12|? '  
+%%
+SELECT * FROM ts_parse('default', 'localhost:80 a=b  https://x.org/a/b?c=d&e#f <1 ');
+>1|localhost
+>12|:
+>22|80
+>12| 
+>1|a
+>12|=
+>1|b
+>12|  
+>14|https://
+>5|x.org/a/b?c=d&e#f
+>6|x.org
+>18|/a/b?c=d&e#f
+>12| 
+>12|<
+>22|1
+>12| 
+%%
+SELECT * FROM ts_parse('default', '(x)1.a : ');
+>12|(
+>1|x
+>12|)
+>22|1
+>12|.
+>1|a
+>12| : 
+%%
+SELECT * FROM ts_parse('default', '<!DOCTYPE q> 1a.b@ <x x1ﬁ ');
+>13|<!DOCTYPE q>
+>12| 
+>19|1a.b
+>12|@ 
+>12|<
+>1|x
+>12| 
+>3|x1ﬁ
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'foo-bar');
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+%%
+SELECT * FROM ts_parse('default', '½ <x');
+>12|½ 
+>12|<
+>1|x
+%%
+SELECT * FROM ts_parse('default', '<a href="x y">  e  ÁRBOL  @ ');
+>13|<a href="x y">
+>12|  
+>1|e
+>12|  
+>2|ÁRBOL
+>12|  @ 
+%%
+SELECT * FROM ts_parse('default', 'Bar  1a.b  http://  5. é1. <!DOCTYPE q> ');
+>1|Bar
+>12|  
+>19|1a.b
+>12|  
+>14|http://
+>12|  
+>22|5
+>12|. 
+>3|é1
+>12|. 
+>13|<!DOCTYPE q>
+>12| 
+%%
+SELECT * FROM ts_parse('default', '%20  -- a.b.c:9/x  ÁRBOL a=b');
+>12|%
+>22|20
+>12|  
+>12|-
+>12|- 
+>19|a.b.c
+>12|:
+>19|9/x
+>12|  
+>2|ÁRBOL
+>12| 
+>1|a
+>12|=
+>1|b
+%%
+SELECT * FROM ts_parse('default', '" a/b ');
+>12|" 
+>19|a/b
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'niño-bar  -foo 42: mailto:q@w.e ');
+>17|niño-bar
+>10|niño
+>12|-
+>11|bar
+>12|  
+>12|-
+>1|foo
+>12| 
+>22|42
+>12|: 
+>1|mailto
+>12|:
+>1|q
+>12|@
+>19|w.e
+>12| 
+%%
+SELECT * FROM ts_parse('default', '1.a  @ ? 5. bar, 1-foo-bar ');
+>22|1
+>12|.
+>1|a
+>12|  @ ? 
+>22|5
+>12|. 
+>1|bar
+>12|, 
+>22|1
+>12|-
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12| 
+%%
+SELECT * FROM ts_parse('default', '<a href="x y"> ÁRBOL ');
+>13|<a href="x y">
+>12| 
+>2|ÁRBOL
+>12| 
+%%
+SELECT * FROM ts_parse('default', '-- niño	  4.2  <a href="x y"> http://a ');
+>12|-
+>12|- 
+>2|niño
+>12|	  
+>20|4.2
+>12|  
+>13|<a href="x y">
+>12| 
+>14|http://
+>1|a
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'слово -1.5E-3  &amp;  <?xml v?> ');
+>2|слово
+>12| 
+>7|-1.5E-3
+>12|  
+>23|&amp;
+>12|  
+>13|<?xml v?>
+>12| 
+%%
+SELECT * FROM ts_parse('default', '> http://a _ 1. : \ слово ');
+>12|> 
+>14|http://
+>1|a
+>12| _ 
+>22|1
+>12|. : \ 
+>2|слово
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'слово €');
+>2|слово
+>12| €
+%%
+SELECT * FROM ts_parse('default', 'and @ a<b </b>  <  ');
+>1|and
+>12| @ 
+>1|a
+>12|<
+>1|b
+>12| 
+>13|</b>
+>12|  
+>12|<  
+%%
+SELECT * FROM ts_parse('default', '1.a ? # &nope  <x  localhost:80 ');
+>22|1
+>12|.
+>1|a
+>12| ? # 
+>12|&
+>1|nope
+>12|  
+>12|<
+>1|x
+>12|  
+>1|localhost
+>12|:
+>22|80
+>12| 
+%%
+SELECT * FROM ts_parse('default', '1xme@x.org  ½ÁRBOL ');
+>4|1xme@x.org
+>12|  ½
+>2|ÁRBOL
+>12| 
+%%
+SELECT * FROM ts_parse('default', '</b>  +3niño-bar');
+>13|</b>
+>12|  
+>21|+3
+>17|niño-bar
+>10|niño
+>12|-
+>11|bar
+%%
+SELECT * FROM ts_parse('default', '-- &amp;x_ ');
+>12|-
+>12|- 
+>23|&amp;
+>1|x
+>12|_ 
+%%
+SELECT * FROM ts_parse('default', 'foo-bar-1 ');
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12|-
+>22|1
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'BarÁRBOL ');
+>2|BarÁRBOL
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'a<b  the  .5 http://a x> http:// // ');
+>1|a
+>13|<b  the  .5 http://a x>
+>12| 
+>14|http://
+>12| 
+>12|/
+>12|/ 
+%%
+SELECT * FROM ts_parse('default', '~/a  a_b 日本foo. &nopev1.2');
+>19|~/a
+>12|  
+>1|a
+>12|_
+>1|b
+>12| 
+>2|日本foo
+>12|. 
+>12|&
+>19|nopev1.2
+%%
+SELECT * FROM ts_parse('default', '<!DOCTYPE q> http://a &#xAf;&amp; ');
+>13|<!DOCTYPE q>
+>12| 
+>14|http://
+>1|a
+>12| 
+>23|&#xAf;
+>23|&amp;
+>12| 
+%%
+SELECT * FROM ts_parse('default', '&amp; ÁRBOL # ß a.b.c:9/x  " x-y1 ');
+>23|&amp;
+>12| 
+>2|ÁRBOL
+>12| # 
+>2|ß
+>12| 
+>19|a.b.c
+>12|:
+>19|9/x
+>12|  " 
+>15|x-y1
+>11|x
+>12|-
+>9|y1
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'é');
+>2|é
+%%
+SELECT * FROM ts_parse('default', 'a_bfoo ² <?xml v?> e foo-bar-11x');
+>1|a
+>12|_
+>1|bfoo
+>12| ² 
+>13|<?xml v?>
+>12| 
+>1|e
+>12| 
+>15|foo-bar-11x
+>11|foo
+>12|-
+>11|bar
+>12|-
+>9|11x
+%%
+SELECT * FROM ts_parse('default', 'the // -7 	  ');
+>1|the
+>12| 
+>12|/
+>12|/ 
+>21|-7
+>12| 	  
+%%
+SELECT * FROM ts_parse('default', 'a-b@c-d.e <b> ');
+>16|a-b
+>11|a
+>12|-
+>11|b
+>12|@
+>16|c-d
+>11|c
+>12|-
+>11|d
+>12|.
+>1|e
+>12| 
+>13|<b>
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'e a/b  ');
+>1|e
+>12| 
+>19|a/b
+>12|  
+%%
+SELECT * FROM ts_parse('default', '²-foo ');
+>12|²
+>12|-
+>1|foo
+>12| 
+%%
+SELECT * FROM ts_parse('default', '"q" ');
+>12|"
+>1|q
+>12|" 
+%%
+SELECT * FROM ts_parse('default', 'E5  -- -foo foo. //<% & ');
+>3|E5
+>12|  
+>12|-
+>12|- 
+>12|-
+>1|foo
+>12| 
+>1|foo
+>12|. 
+>12|/
+>12|/
+>12|<% 
+>12|& 
+%%
+SELECT * FROM ts_parse('default', 'foohttp://a  --  4.2 localhost:80  niño-bar  ');
+>14|foohttp://
+>1|a
+>12|  
+>12|-
+>12|-  
+>20|4.2
+>12| 
+>1|localhost
+>12|:
+>22|80
+>12|  
+>17|niño-bar
+>10|niño
+>12|-
+>11|bar
+>12|  
+%%
+SELECT * FROM ts_parse('default', '&nope _x  <!DOCTYPE q>
+  -foo >  ');
+>12|&
+>1|nope
+>12| _
+>1|x
+>12|  
+>13|<!DOCTYPE q>
+>12|
+>  
+>12|-
+>1|foo
+>12| >  
+%%
+SELECT * FROM ts_parse('default', 'niño& -7 1.');
+>2|niño
+>12|& 
+>21|-7
+>12| 
+>22|1
+>12|.
+%%
+SELECT * FROM ts_parse('default', '\.. =  http://  localhost:80 ');
+>12|\.. =  
+>14|http://
+>12|  
+>1|localhost
+>12|:
+>22|80
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'file.txt 
+ ');
+>6|file.txt
+>12| 
+> 
+%%
+SELECT * FROM ts_parse('default', '<x -7mailto:q@w.e foo-bar');
+>12|<
+>1|x
+>12| 
+>21|-7
+>1|mailto
+>12|:
+>1|q
+>12|@
+>19|w.e
+>12| 
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+%%
+SELECT * FROM ts_parse('default', '"q"  ');
+>12|"
+>1|q
+>12|"  
+%%
+SELECT * FROM ts_parse('default', 'www.a.com the v1.2 <x ');
+>6|www.a.com
+>12| 
+>1|the
+>12| 
+>19|v1.2
+>12| 
+>12|<
+>1|x
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'x-y1  ');
+>15|x-y1
+>11|x
+>12|-
+>9|y1
+>12|  
+%%
+SELECT * FROM ts_parse('default', '-foo https://x.org/a/b?c=d&e#f '' <1 ');
+>12|-
+>1|foo
+>12| 
+>14|https://
+>5|x.org/a/b?c=d&e#f
+>6|x.org
+>18|/a/b?c=d&e#f
+>12| ' 
+>12|<
+>22|1
+>12| 
+%%
+SELECT * FROM ts_parse('default', '1a.b  (x) e  ');
+>19|1a.b
+>12|  (
+>1|x
+>12|) 
+>1|e
+>12|  
+%%
+SELECT * FROM ts_parse('default', '.. 	 &<1 -7 ');
+>19|..
+>12| 	 
+>12|&
+>12|<
+>22|1
+>12| 
+>21|-7
+>12| 
+%%
+SELECT * FROM ts_parse('default', './/&#12;  ');
+>12|.
+>12|/
+>12|/
+>23|&#12;
+>12|  
+%%
+SELECT * FROM ts_parse('default', '/ @ .. a/b  foo-');
+>12|/ @ .. 
+>19|a/b
+>12|  
+>1|foo
+>12|-
+%%
+SELECT * FROM ts_parse('default', 'file.txtx1 http://  42');
+>19|file.txtx1
+>12| 
+>14|http://
+>12|  
+>22|42
+%%
+SELECT * FROM ts_parse('default', '1x &#xAf; : 日本 1-foo-barand');
+>3|1x
+>12| 
+>23|&#xAf;
+>12| : 
+>2|日本
+>12| 
+>22|1
+>12|-
+>16|foo-barand
+>11|foo
+>12|-
+>11|barand
+%%
+SELECT * FROM ts_parse('default', '%20 ''  ');
+>12|%
+>22|20
+>12| '  
+%%
+SELECT * FROM ts_parse('default', 'niño <b>  ');
+>2|niño
+>12| 
+>13|<b>
+>12|  
+%%
+SELECT * FROM ts_parse('default', '1-foo-bar ');
+>22|1
+>12|-
+>16|foo-bar
+>11|foo
+>12|-
+>11|bar
+>12| 
+%%
+SELECT * FROM ts_parse('default', '1.a  € ² <a ');
+>22|1
+>12|.
+>1|a
+>12|  € ² 
+>12|<
+>1|a
+>12| 
+%%
+SELECT * FROM ts_parse('default', '~/a foo.=  ');
+>19|~/a
+>12| 
+>1|foo
+>12|.=  
+%%
+SELECT * FROM ts_parse('default', '- x-y1 ');
+>12|- 
+>15|x-y1
+>11|x
+>12|-
+>9|y1
+>12| 
+%%
+SELECT * FROM ts_parse('default', 'a-b@c-d.e niño a-b@c-d.e ');
+>16|a-b
+>11|a
+>12|-
+>11|b
+>12|@
+>16|c-d
+>11|c
+>12|-
+>11|d
+>12|.
+>1|e
+>12| 
+>2|niño
+>12| 
+>16|a-b
+>11|a
+>12|-
+>11|b
+>12|@
+>16|c-d
+>11|c
+>12|-
+>11|d
+>12|.
+>1|e
+>12| 
+%%
+SELECT * FROM ts_parse('default', '&nope  http://  localhost:80 +3日本');
+>12|&
+>1|nope
+>12|  
+>14|http://
+>12|  
+>1|localhost
+>12|:
+>22|80
+>12| 
+>21|+3
+>2|日本
+%%
+SELECT * FROM ts_parse('default', 'x-y1  ftp://h:21/. -niño  _x  =  ');
+>15|x-y1
+>11|x
+>12|-
+>9|y1
+>12|  
+>14|ftp://
+>1|h
+>12|:
+>22|21
+>12|/. 
+>12|-
+>2|niño
+>12|  _
+>1|x
+>12|  =  
+%%
+SELECT * FROM ts_parse('default', '	 foo@ _ 1.a > &nope');
+>12|	 
+>1|foo
+>12|@ _ 
+>22|1
+>12|.
+>1|a
+>12| > 
+>12|&
+>1|nope
+%%
+SELECT * FROM ts_parse('default', ': ');
+>12|: 
+%%
+SELECT * FROM ts_parse('default', 'and.%20 	 	 ');
+>1|and
+>12|.%
+>22|20
+>12| 	 	 
+%%
+SELECT to_tsvector('spanish', '& 5.  a/b bar, ');
+>'5':1 'a/b':2 'bar':3
+%%
+SELECT to_tsvector('simple', '(x).5  .5 ');
+>'5':2,3 'x':1
+%%
+SELECT to_tsvector('spanish', 'niño-bar 日本 ''& ');
+>'bar':3 'niñ':2 'niño-b':1 '日本':4
+%%
+SELECT to_tsvector('spanish', 'v1.2  bar,  &amp;-- ß <br/>  //ß ');
+>'bar':2 'v1.2':1 'ß':3,4
+%%
+SELECT to_tsvector('ispell_tst', '1e5 &#12; _x  <%. the e 
+ and ');
+>'1e5':1 'e':4 'x':2
+%%
+SELECT to_tsvector('simple', '<x <a ');
+>'a':2 'x':1
+%%
+SELECT to_tsvector('ispell_tst', 'é ');
+>'é':1
+%%
+SELECT to_tsvector('russian', '. http://a <b>  ');
+>
+%%
+SELECT to_tsvector('simple', '.<b><1 ');
+>'1':1
+%%
+SELECT to_tsvector('russian', 'niño-bar localhost:80 x> ');
+>'80':5 'bar':3 'localhost':4 'niño':2 'niño-bar':1 'x':6
+%%
+SELECT to_tsvector('spanish', 'E5  mailto:q@w.e &#xAf; - 1x https://x.org/a/b?c=d&e#f  <x ß');
+>'/a/b?c=d&e#f':8 '1x':5 'e5':1 'mailt':2 'q':3 'w.e':4 'x':9 'x.org':7 'x.org/a/b?c=d&e#f':6 'ß':10
+%%
+SELECT to_tsvector('spanish', '~/a <a a  ');
+>'~/a':1
+%%
+SELECT to_tsvector('ispell_tst', '<a href="x y"> 	  ');
+>
+%%
+SELECT to_tsvector('spanish', 'Barwww.a.com: niño<!-- c --> = bar, niño-bar <br/> ');
+>'bar':3,6 'barwww.a.com':1 'niñ':2,5 'niño-b':4
+%%
+SELECT to_tsvector('ispell_tst', '"q" € 5. (x)niño-bar <b>ﬁ 1a.b http://a  ');
+>'1a.b':8 '5':2 'bar':6 'niño':5 'niño-bar':4 'q':1 'x':3 'ﬁ':7
+%%
+SELECT to_tsvector('english', '
+localhost:80 1x  <b> &nope  "  1-foo-bar  1e5 ');
+>'1':5 '1e5':9 '1x':3 '80':2 'bar':8 'foo':7 'foo-bar':6 'localhost':1 'nope':4
+%%
+SELECT to_tsvector('ispell_tst', 'and? a.b %20 a-b@c-d.e 1a.b 1.2.3 &amp;  http://  // ');
+>'1.2.3':12 '1a.b':11 '20':3 'a-b':4 'a.b':2 'b':6 'c':8 'c-d':7 'd':9 'e':10
+%%
+SELECT to_tsvector('ispell_tst', '&nope .5  " <1 _x1-foo-bar  localhost:80 -- ﬁ foo-bar');
+>'1':3 '5':2 '80':9 'bar':7,13 'foo':6,12 'foo-bar':11 'localhost':8 'nope':1 'x1':5 'x1-foo-bar':4 'ﬁ':10
+%%
+SELECT to_tsvector('thesaurus_tst', 'the"q"  a.b.c:9/x  E5 &#xAf; https://x.org/a/b?c=d&e#fme@x.org a_bwww.a.com');
+>'/a/b?c=d&e#fme@x.org':8 '9/x':4 'a.b.c':3 'a_bwww.a.com':9 'e5':5 'q':2 'x.org':7 'x.org/a/b?c=d&e#fme@x.org':6
+%%
+SELECT to_tsvector('thesaurus_tst', 'слово  :  ');
+>'слово':1
+%%
+SELECT to_tsvector('english', '1. foo.foo localhost:80<!DOCTYPE q> ');
+>'1':1 '80':4 'foo.foo':2 'localhost':3
+%%
+SELECT to_tsvector('ispell_tst', '- ');
+>
+%%
+SELECT to_tsvector('russian', '<a href="x y">  www.a.com me@x.org _x4.2 1x <!DOCTYPE q>  日本 ');
+>'1x':4 'me@x.org':2 'www.a.com':1 'x4.2':3 '日本':5
+%%
+SELECT to_tsvector('ispell_tst', 'a.b.c:9/x  a.b a.b.c:9/x # 日本 &amp; 1x e bar, ');
+>'1x':7 '9/x':2,5 'a.b':3 'a.b.c':1,4 'bar':9 'e':8 '日本':6
+%%
+SELECT to_tsvector('english', 'www.a.comfoo-bar-1.  <?xml v?> ');
+>'-1':3 'bar':2 'www.a.comfoo':1
+%%
+SELECT to_tsvector('spanish', '--  ');
+>
+%%
+SELECT to_tsvector('russian', '	 foo-bar foo 1.2.3<x E5 </b><?xml v?><?xml v?> ''<x .5');
+>'1.2.3':5 '5':9 'bar':3 'e5':7 'foo':2,4 'foo-bar':1 'x':6,8
+%%
+SELECT to_tsvector('simple', 'x_  42 € ');
+>'42':2 'x':1
+%%
+SELECT to_tsvector('english', 'x-y1  -- localhost:80 file.txt a/b a=bthethe слово ');
+>'80':5 'a/b':7 'btheth':9 'file.txt':6 'localhost':4 'x':2 'x-y1':1 'y1':3 'слово':10
+%%
+SELECT to_tsvector('ispell_tst', '~/a\  ÁRBOL -7 </b>  = </b> .. ');
+>'-7':3 '~/a':1 'árbol':2
+%%
+SELECT to_tsvector('ispell_tst', 'a_b  foo-bar  <x bar, and  bar, a ');
+>'b':2 'bar':5,7,9 'foo':4 'foo-bar':3 'x':6
+%%
+SELECT to_tsvector('russian', '<b>  the foo-bar-1 v1.2 %20  / a=b  <a _x -7 ');
+>'-7':12 '1':5 '20':7 'b':9 'bar':4 'foo':3 'foo-bar':2 'v1.2':6 'x':11
+%%
+SELECT to_tsvector('russian', 'niño-bar foo  foo.²
+  v1.2  and foo-bar-1  ');
+>'1':11 'bar':3,10 'foo':4,5,9 'foo-bar':8 'niño':2 'niño-bar':1 'v1.2':6
+%%
+SELECT to_tsvector('spanish', 'x-y1 a/b </b></b> ² ftp://h:21/');
+>'21':6 'a/b':4 'h':5 'x':2 'x-y1':1 'y1':3
+%%
+SELECT to_tsvector('simple', 'ÁRBOL<x _x  <1  <a href="x y">  a.b.c:9/x<%  </b> niño ');
+>'1':4 '9/x':6 'a.b.c':5 'niño':7 'x':2,3 'árbol':1
+%%
+SELECT to_tsvector('simple', '<x <!-- c --> =  a_b 1.2.3  -7');
+>'-7':5 '1.2.3':4 'a':2 'b':3 'x':1
+%%
+SELECT to_tsvector('ispell_tst', 'Bar ');
+>'bar':1
+%%
+SELECT to_tsvector('thesaurus_tst', '..1.a  1.2.3  слово');
+>'1':1 '1.2.3':3 'слово':4
+%%
+SELECT to_tsvector('english', '1.  .foo- mailto:q@w.e ');
+>'1':1 'foo':2 'mailto':3 'q':4 'w.e':5
+%%
+SELECT to_tsvector('simple', '</b> ²-- ');
+>
+%%
+SELECT to_tsvector('english', 'bar,  5.  foo-bar  foo-bar-1  <aa_b localhost:80  ');
+>'1':9 '5':2 '80':13 'aa':10 'b':11 'bar':1,5,8 'foo':4,7 'foo-bar':3,6 'localhost':12
+%%
+SELECT to_tsvector('thesaurus_tst', 'localhost:80 1.2.3 1.2.3 &#12; 日本 € <a href="x y"> ');
+>'1.2.3':3,4 '80':2 'localhost':1 '日本':5
+%%
+SELECT to_tsvector('simple', '1x é < niño ');
+>'1x':1 'niño':3 'é':2
+%%
+SELECT to_tsvector('thesaurus_tst', '< ');
+>
+%%
+SELECT to_tsvector('ispell_tst', 'a<b');
+>'b':2
+%%
+SELECT to_tsvector('spanish', '1. a/b<a href="x y">');
+>'1':1 'a/b':2
+%%
+SELECT to_tsvector('english', '1.a  1e5 v1.2 <a  ');
+>'1':1 '1e5':3 'v1.2':4
+%%
+SELECT to_tsvector('simple', 'a.b 5.ﬁ4.2<%  ');
+>'5':2 'a.b':1 'ﬁ4.2':3
+%%
+SELECT to_tsvector('ispell_tst', '<!-- c --> mailto:q@w.e the www.a.com<x niño a=b');
+>'b':9 'mailto':1 'niño':7 'q':2 'w.e':3 'www.a.com':5 'x':6
+%%
+SELECT to_tsvector('spanish', '&nope  foo-barx_4.2https://x.org/a/b?c=d&e#f1e5 me@x.org ');
+>'/a/b?c=d&e#f1e5':8 '4.2':5 'barx':4 'foo':3 'foo-barx':2 'me@x.org':9 'nop':1 'x.org':7 'x.org/a/b?c=d&e#f1e5':6
+%%
+SELECT to_tsvector('russian', 'слово? niño  _x / ß _  1xa<b  ');
+>'1xa':5 'b':6 'niño':2 'x':3 'ß':4 'слов':1
+%%
+SELECT to_tsvector('spanish', '<b> &amp; 	_  # %20 - ');
+>'20':1
+%%
+SELECT to_tsvector('spanish', 'https://x.org/a/b?c=d&e#fme@x.org  me@x.org ß 日本 1. ');
+>'/a/b?c=d&e#fme@x.org':3 '1':7 'me@x.org':4 'x.org':2 'x.org/a/b?c=d&e#fme@x.org':1 'ß':5 '日本':6
+%%
+SELECT to_tsvector('simple', '-1.5E-3  ² -foo =  ?www.a.com a<b ');
+>'-1.5e-3':1 'a':4 'b':5 'foo':2 'www.a.com':3
+%%
+SELECT to_tsvector('thesaurus_tst', 'the é 5. <?xml v?> <?xml v?> 	a  4.2 5.a-b@c-d.e ');
+>'4.2':5 '5':3,6 'a-b':7 'b':9 'c':11 'c-d':10 'd':12 'e':13 'é':2
+%%
+SELECT to_tsvector('english', '4.2 </b>  /usr/lib/x.so --  ² http://  foo');
+>'/usr/lib/x.so':2 '4.2':1 'foo':3
+%%
+SELECT to_tsvector('ispell_tst', '<aa-b@c-d.e -e~/a  // ');
+>'aa':2 'aa-b':1 'b':3 'c':5 'c-d':4 'd':6 'e':7,8 '~/a':9
+%%
+SELECT to_tsvector('spanish', '> x_ https://x.org/a/b?c=d&e#f  € ² ? ');
+>'/a/b?c=d&e#f':4 'x':1 'x.org':3 'x.org/a/b?c=d&e#f':2
+%%
+SELECT to_tsvector('spanish', '#  (x) € & ''  </b> the --  1a.b @bar,  www.a.com  ');
+>'1a.b':3 'bar':4 'the':2 'www.a.com':5 'x':1
+%%
+SELECT to_tsvector('english', 'file.txt ');
+>'file.txt':1
+%%
+SELECT 'two:4 rat:8 star:11C the:3 indices:11A star:1B'::tsvector @@ '((the <2> (foo <0> cat:cd)) | ((books <-> foo:*) <-> one:*))'::tsquery;
+>f
+%%
+SELECT 'bar:11A books:5 dog:3'::tsvector @@ 'one'::tsquery;
+>f
+%%
+SELECT 'rat:9A supernovae:9B'::tsvector @@ '(((indices:* & the) <2> (books <2> rat)) & (foo:*))'::tsquery;
+>f
+%%
+SELECT 'foo:5 dog:4B'::tsvector @@ 'books:b*'::tsquery;
+>f
+%%
+SELECT 'dog:5A books:4A dog:5B cat:1A books:5'::tsvector @@ '(((indices:* <0> one:cd) & (cat:b*)) & two)'::tsquery;
+>f
+%%
+SELECT 'star:1 supernovae:12C two:2 bar:9C rat:5B supernovae:10 books:1'::tsvector @@ '(the:* <0> ((rat:A <-> bar:A) | (dog <2> dog:A)))'::tsquery;
+>f
+%%
+SELECT 'indices:5B supernovae:7A dog:3B rat:11C one:6A star:5A'::tsvector @@ 'cat'::tsquery;
+>f
+%%
+SELECT 'sky:5C books:8 books:2A two:12 indices:4'::tsvector @@ 'one:cd'::tsquery;
+>f
+%%
+SELECT 'indices:10B bar:6 supernovae:8 the:6C sky:11'::tsvector @@ '(sky:A | books)'::tsquery;
+>f
+%%
+SELECT 'books:8A indices:3C two:6B'::tsvector @@ 'the'::tsquery;
+>f
+%%
+SELECT 'cat:3B star:4 cat:6A the:8 supernovae:1B the:11C dog:6A'::tsvector @@ '((indices:A <2> (bar <-> indices:A)) & sky)'::tsquery;
+>f
+%%
+SELECT 'star:1C two:7C star:8 sky:5 star:7A the:11A'::tsvector @@ '((!indices <-> (sky:* <0> star:A)) <2> (indices <2> !dog:A))'::tsquery;
+>f
+%%
+SELECT 'rat:10B'::tsvector @@ '(!sky:* & cat:A)'::tsquery;
+>f
+%%
+SELECT 'sky:12 star:5C'::tsvector @@ '((!one:b* <-> (foo <2> the:b*)) & star:b*)'::tsquery;
+>f
+%%
+SELECT 'rat:4A star:8 sky:3 sky:1C foo:3'::tsvector @@ 'the'::tsquery;
+>f
+%%
+SELECT 'dog:8C books:3 rat:2 rat:7B dog:1A the:1'::tsvector @@ '((!cat:A & (foo:A & rat)) <0> indices:b*)'::tsquery;
+>f
+%%
+SELECT 'rat:4 cat:1B sky:3B cat:9 books:4C bar:3A dog:6B'::tsvector @@ 'bar'::tsquery;
+>t
+%%
+SELECT 'rat:4'::tsvector @@ 'books'::tsquery;
+>f
+%%
+SELECT 'books:3C'::tsvector @@ '((!the <-> (the <0> books:cd)) <0> (!cat <0> (dog:cd)))'::tsquery;
+>f
+%%
+SELECT 'rat:7C two:7C one:11A cat:7C two:8 the:4A'::tsvector @@ 'dog:b*'::tsquery;
+>f
+%%
+SELECT 'the:9A rat:11B the:5B'::tsvector @@ '((one) <2> rat:cd)'::tsquery;
+>f
+%%
+SELECT 'dog:4B two:3B supernovae:12C dog:11C books:5A'::tsvector @@ '(((two:* <-> sky:A) | one:cd) <0> (!indices:b* & star:b*))'::tsquery;
+>f
+%%
+SELECT 'dog:2C one:1 rat:5C star:8B'::tsvector @@ 'rat'::tsquery;
+>t
+%%
+SELECT 'cat:6B'::tsvector @@ '(((foo <2> one:A) <0> books:cd) <0> ((books:b* & the:b*) <2> star))'::tsquery;
+>f
+%%
+SELECT 'rat:6 dog:6 supernovae:9C'::tsvector @@ 'books'::tsquery;
+>f
+%%
+SELECT 'foo:8A bar:11B bar:2C supernovae:11'::tsvector @@ '(two:cd & two:cd)'::tsquery;
+>f
+%%
+SELECT 'rat:12 supernovae:3C dog:10'::tsvector @@ '(!two:*)'::tsquery;
+>t
+%%
+SELECT 'dog:4 the:10 foo:1 rat:9A'::tsvector @@ 'sky:*'::tsquery;
+>f
+%%
+SELECT 'sky:4C dog:5 star:4A foo:11C star:8B dog:2B'::tsvector @@ '(cat:cd <0> !the:*)'::tsquery;
+>f
+%%
+SELECT 'star:1A rat:9B cat:9 sky:2 bar:9'::tsvector @@ '(!foo:* <0> (the))'::tsquery;
+>f
+%%
+SELECT 'two:5B books:1A supernovae:11B dog:5C supernovae:3 star:12'::tsvector @@ '(((books:b*) | cat:*) <0> ((the:* | rat) | (supernovae)))'::tsquery;
+>f
+%%
+SELECT 'indices:7A books:6A cat:11B'::tsvector @@ '((indices & (bar:* <0> rat:b*)) & (!bar:* <2> (sky:* <0> cat:*)))'::tsquery;
+>f
+%%
+SELECT 'two:11 rat:1C'::tsvector @@ '(two:* & (!rat:A <0> (supernovae:cd & one:A)))'::tsquery;
+>f
+%%
+SELECT 'foo:5 rat:1C the:2C'::tsvector @@ '((sky:* <-> star:cd) <-> ((bar <-> star:*) | (sky <2> star:cd)))'::tsquery;
+>f
+%%
+SELECT 'dog:5 supernovae:10C sky:7B sky:5B two:6A cat:4'::tsvector @@ '((the:b* | (two:* | bar)) | ((foo:b* | bar:b*)))'::tsquery;
+>t
+%%
+SELECT 'two:4'::tsvector @@ '(!two:b* <0> !(indices & rat:b*))'::tsquery;
+>t
+%%
+SELECT 'the:9C one:3'::tsvector @@ 'dog:A'::tsquery;
+>f
+%%
+SELECT 'cat:4B foo:6B'::tsvector @@ '(!star)'::tsquery;
+>t
+%%
+SELECT 'sky:6A'::tsvector @@ '(((the:b* | one) | (cat:cd <2> foo)) & ((books:b* <2> books) <2> indices))'::tsquery;
+>f
+%%
+SELECT 'supernovae:6 one:5 cat:12C sky:12 books:8C'::tsvector @@ '((sky:b* <0> (two | two)) <0> !sky)'::tsquery;
+>f
+%%
+SELECT 'dog:2A books:11B one:6B one:1A supernovae:8A'::tsvector @@ 'the'::tsquery;
+>f
+%%
+SELECT 'sky:8 star:10C rat:6 two:6B foo:5'::tsvector @@ '((dog <-> two) <-> !(supernovae <-> sky:A))'::tsquery;
+>f
+%%
+SELECT 'supernovae:2C rat:9 the:11 indices:1 books:10 cat:8'::tsvector @@ '((bar & (books & one:cd)) <0> the)'::tsquery;
+>f
+%%
+SELECT 'rat:4B'::tsvector @@ '(((bar:A <2> rat) & (books:*)) <-> !(dog | star))'::tsquery;
+>f
+%%
+SELECT 'dog:1B supernovae:1A rat:8 one:8'::tsvector @@ '!!indices'::tsquery;
+>f
+%%
+SELECT 'dog:9B foo:4A'::tsvector @@ '((!dog <0> two:A) <0> !indices:*)'::tsquery;
+>f
+%%
+SELECT 'cat:7B sky:6 rat:1B'::tsvector @@ '(!(two:A | bar:*) | ((bar | star:A) <2> supernovae))'::tsquery;
+>t
+%%
+SELECT 'one:6 rat:2B books:4C two:4 foo:8'::tsvector @@ '((!rat:* <-> (dog & the)))'::tsquery;
+>f
+%%
+SELECT 'cat:5C rat:9 star:7A the:4C'::tsvector @@ '((foo))'::tsquery;
+>f
+%%
+SELECT 'star:6C supernovae:6A cat:7C dog:9 bar:2 cat:4A bar:3C'::tsvector @@ '!(!sky:cd & (dog <-> sky))'::tsquery;
+>t
+%%
+SELECT 'one:5 star:10C one:8 dog:1B'::tsvector @@ '(supernovae:A)'::tsquery;
+>f
+%%
+SELECT 'sky:8 star:2C'::tsvector @@ '!((the) <-> (sky:cd <2> cat:cd))'::tsquery;
+>t
+%%
+SELECT 'dog:12A sky:11 sky:2A supernovae:8 two:11B star:4C'::tsvector @@ 'two'::tsquery;
+>t
+%%
+SELECT 'foo:6A'::tsvector @@ 'two:*'::tsquery;
+>f
+%%
+SELECT 'the:6B two:11B books:8 supernovae:5A dog:1'::tsvector @@ '(books | ((sky | foo)))'::tsquery;
+>t
+%%
+SELECT 'dog:11'::tsvector @@ '((indices <-> (bar:*)) <-> ((indices & indices:A) | (cat <-> bar:b*)))'::tsquery;
+>f
+%%
+SELECT 'cat:12A bar:2 rat:3C bar:7C'::tsvector @@ '(!(one <2> cat) <0> !(star:* | the))'::tsquery;
+>t
+%%
+SELECT 'star:1 sky:4B two:7B foo:4 dog:3A the:7A'::tsvector @@ '(!two:* <0> ((foo | books)))'::tsquery;
+>t
+%%
+SELECT 'sky:10 one:11 cat:4C two:6A'::tsvector @@ 'supernovae:cd'::tsquery;
+>f
+%%
+SELECT 'foo:4'::tsvector @@ '(!!two:A <2> (rat | (rat:* <-> cat)))'::tsquery;
+>f
+%%
+SELECT 'two:3 two:1B the:2A rat:3 indices:5B'::tsvector @@ '(((books:A <2> indices:cd) | (foo:* <-> rat:*)) <-> books:b*)'::tsquery;
+>f
+%%
+SELECT 'one:2 bar:9A supernovae:9C dog:8 foo:1'::tsvector @@ 'foo:cd'::tsquery;
+>t
+%%
+SELECT 'books:5C rat:4B'::tsvector @@ '!!sky:cd'::tsquery;
+>f
+%%
+SELECT 'foo:5A star:10 two:10B cat:6A rat:11B'::tsvector @@ 'star:A'::tsquery;
+>f
+%%
+SELECT 'the:1 cat:11'::tsvector @@ '!(one & cat)'::tsquery;
+>t
+%%
+SELECT 'foo:12'::tsvector @@ '((two) | books)'::tsquery;
+>f
+%%
+SELECT 'dog:5B cat:6 one:7B'::tsvector @@ '((!cat:* <0> (foo:b* <-> dog:b*)) | bar:A)'::tsquery;
+>f
+%%
+SELECT 'two:8B two:7B'::tsvector @@ '!(indices)'::tsquery;
+>t
+%%
+SELECT 'the:4 foo:12A foo:7B supernovae:4'::tsvector @@ '((dog:A <2> (indices <0> dog:cd)) & !(star:b*))'::tsquery;
+>f
+%%
+SELECT 'dog:5C star:3C dog:1C cat:4 books:1 two:12 dog:6'::tsvector @@ 'the:cd'::tsquery;
+>f
+%%
+SELECT 'dog:5B'::tsvector @@ 'sky'::tsquery;
+>f
+%%
+SELECT 'bar:1A foo:9C'::tsvector @@ 'foo'::tsquery;
+>t
+%%
+SELECT 'bar:8 cat:10A star:1 dog:1C'::tsvector @@ '(((indices:b* <2> rat:cd) & !sky:cd) | ((cat:A | foo) <0> (foo <0> star:cd)))'::tsquery;
+>f
+%%
+SELECT 'two:6 cat:10 supernovae:3 rat:2 the:10B one:5B'::tsvector @@ 'indices:*'::tsquery;
+>f
+%%
+SELECT 'cat:10C dog:1 bar:11A sky:7 books:10C indices:2 star:10A'::tsvector @@ 'rat'::tsquery;
+>f
+%%
+SELECT 'star:9B the:8B sky:4C supernovae:8B rat:4 books:10'::tsvector @@ '(!(two:cd) <2> !(books & indices:cd))'::tsquery;
+>t
+%%
+SELECT 'two:8 bar:7A rat:9B rat:4B dog:8B two:12 one:1'::tsvector @@ '((bar & (rat <2> supernovae:*)) <2> (sky <0> (dog | dog:*)))'::tsquery;
+>f
+%%
+SELECT 'indices:10B one:3A two:11 books:1A two:7B foo:6B dog:7'::tsvector @@ '(supernovae:* <-> (bar:* <-> !one))'::tsquery;
+>f
+%%
+SELECT 'two:3 cat:8B dog:3A the:5C two:4A books:11A books:10'::tsvector @@ '(((rat & the:b*)) | ((rat <-> supernovae)))'::tsquery;
+>f
+%%
+SELECT 'dog:7B dog:5 indices:11A books:8C books:3 dog:8C two:12C'::tsvector @@ '((bar:cd <2> books:A))'::tsquery;
+>f
+%%
+SELECT 'indices:4 the:2'::tsvector @@ 'star'::tsquery;
+>f
+%%
+SELECT 'sky:5B'::tsvector @@ '(((cat:A) <0> (two <2> supernovae:cd)) <0> (!one:b* <0> (books)))'::tsquery;
+>f
+%%
+SELECT 'indices:1 dog:8C indices:6 star:7 dog:9 indices:11 star:12B'::tsvector @@ '(((cat <-> foo:A) <2> (dog:b* <2> bar:b*)) <0> books)'::tsquery;
+>f
+%%
+SELECT 'sky:7C cat:12 bar:4'::tsvector @@ '(((sky:A <0> books)) <-> ((supernovae:cd <0> two:cd) & (cat <0> foo)))'::tsquery;
+>f
+%%
+SELECT 'two:8C two:3C books:4B supernovae:10B supernovae:2 sky:5C'::tsvector @@ 'supernovae'::tsquery;
+>t
+%%
+SELECT 'books:8B two:10B star:3B rat:2A the:1'::tsvector @@ '!(two:b* <0> the:*)'::tsquery;
+>t
+%%
+SELECT 'the:1 rat:1 books:10 two:8 cat:11B foo:9C books:2'::tsvector @@ 'supernovae:A'::tsquery;
+>f
+%%
+SELECT 'cat:3B two:2C the:12B foo:9 indices:4A'::tsvector @@ '((supernovae) & !(indices:cd <2> bar:A))'::tsquery;
+>f
+%%
+SELECT 'cat:8B rat:2A supernovae:2 star:1B the:11B sky:9A dog:9B'::tsvector @@ '((sky:cd | (cat:cd <0> indices:*)) <0> ((dog <-> two) <-> indices:b*))'::tsquery;
+>f
+%%
+SELECT 'rat:10B two:1 the:1 cat:3 indices:12 star:7A the:5C'::tsvector @@ '(two:b* <-> ((the:cd) <0> (sky <2> indices)))'::tsquery;
+>f
+%%
+SELECT 'sky:7C foo:11C'::tsvector @@ '(((two:b*) <-> (bar | books)) <-> (!cat:A | sky))'::tsquery;
+>f
+%%
+SELECT 'cat:4 the:8B foo:2 foo:11A'::tsvector @@ '(((books:cd & star:A) | (star & books)) | sky)'::tsquery;
+>f
+%%
+SELECT 'cat:4C dog:8B indices:6C'::tsvector @@ '!(!rat:cd <2> !the:*)'::tsquery;
+>f
+%%
+SELECT 'rat:1 two:6A rat:5 star:8B two:5C one:1A'::tsvector @@ '(one & ((supernovae:b*) & (star <-> sky:cd)))'::tsquery;
+>f
+%%
+SELECT 'star:2 dog:4B cat:10C sky:11 cat:11 supernovae:6 dog:6B'::tsvector @@ '(!!rat:* & ((two:b* | foo:A)))'::tsquery;
+>f
+%%
+SELECT 'sky:9'::tsvector @@ 'dog:A'::tsquery;
+>f
+%%
+SELECT 'one:2 bar:1 sky:10C bar:10B two:7'::tsvector @@ '((!one | (sky:b*)))'::tsquery;
+>f
+%%
+SELECT 'cat:6A'::tsvector @@ 'cat:cd'::tsquery;
+>f
+%%
+SELECT 'one:7A sky:11 bar:3'::tsvector @@ 'dog:cd'::tsquery;
+>f
+%%
+SELECT 'books:2'::tsvector @@ 'the'::tsquery;
+>f
+%%
+SELECT 'one:9B books:9B bar:3C two:6B the:4C'::tsvector @@ 'star:A'::tsquery;
+>f
+%%
+SELECT 'books:1B two:9C two:4 sky:3A'::tsvector @@ '((!one:A <0> (rat:cd <2> two)) <-> ((indices:cd <0> rat) <0> !one))'::tsquery;
+>f
+%%
+SELECT 'supernovae:7C indices:5 the:9C the:6A bar:11B'::tsvector @@ '!!!the'::tsquery;
+>f
+%%
+SELECT 'bar:5B star:7B cat:4 supernovae:6A bar:8B'::tsvector @@ '(!!supernovae:b*)'::tsquery;
+>f
+%%
+SELECT 'two:2B star:5B'::tsvector @@ 'two'::tsquery;
+>t
+%%
+SELECT 'foo:7 dog:11'::tsvector @@ '((!books:b* & (bar:A & books:cd)) <0> !(cat <-> bar:cd))'::tsquery;
+>f
+%%
+SELECT 'star:1'::tsvector @@ '(((sky <-> indices:b*) & (star <-> rat:cd)) & (books:cd | (supernovae)))'::tsquery;
+>f
+%%
+SELECT 'indices:6B star:2 two:3A'::tsvector @@ '(((two:A) & (cat:* <0> books:cd)) <2> (indices:A))'::tsquery;
+>f
+%%
+SELECT 'bar:8 dog:8A books:8C foo:5 books:6C rat:10'::tsvector @@ '(star:A)'::tsquery;
+>f
+%%
+SELECT 'supernovae:2 star:3A'::tsvector @@ '(supernovae:* <0> two:A)'::tsquery;
+>f
+%%
+SELECT 'dog:12'::tsvector @@ '!!(sky:A <2> one)'::tsquery;
+>f
+%%
+SELECT 'cat:6'::tsvector @@ '(((the:cd <0> sky:cd)))'::tsquery;
+>f
+%%
+SELECT 'star:5 one:6C sky:12C supernovae:5 indices:12C two:11C'::tsvector @@ 'foo:*'::tsquery;
+>f
+%%
+SELECT 'one:5B books:11B bar:6B'::tsvector @@ '(indices:* <0> !(foo:A <-> supernovae:cd))'::tsquery;
+>f
+%%
+SELECT 'cat:10C dog:7C sky:6A indices:6'::tsvector @@ '!(sky <-> (star:* <2> star))'::tsquery;
+>t
+%%
+SELECT 'sky:9C foo:7 cat:1 bar:2A indices:7A'::tsvector @@ '((the:cd <0> (one:cd <2> dog:A)) <0> star:cd)'::tsquery;
+>f
+%%
+SELECT 'dog:6A one:11 indices:6 cat:2A the:12A'::tsvector @@ '(((indices:cd | sky) <-> (dog:b* <-> books)) <0> ((dog:b* <0> the:A) <-> (the:b* <-> foo)))'::tsquery;
+>f
+%%
+SELECT 'sky:12B bar:4 rat:9 rat:5B dog:12B'::tsvector @@ '!books:b*'::tsquery;
+>t
+%%
+SELECT 'sky:12 one:10C sky:6 dog:3A indices:9 sky:1'::tsvector @@ '(((two:b* <2> foo) <-> (two:A & star:b*)) | one:cd)'::tsquery;
+>t
+%%
+SELECT 'sky:10C'::tsvector @@ '(!!two:* <2> !!one)'::tsquery;
+>f
+%%
+SELECT to_tsquery('english', '(two | (foo:b* & one))');
+>'two' | 'foo':*B & 'one'
+%%
+SELECT to_tsquery('thesaurus_tst', 'one:A');
+>'1':A
+%%
+SELECT to_tsquery('simple', 'bar');
+>'bar'
+%%
+SELECT to_tsquery('english', 'foo:b*');
+>'foo':*B
+%%
+SELECT to_tsquery('thesaurus_tst', 'indices');
+>'index':*
+%%
+SELECT to_tsquery('thesaurus_tst', '(star:b* <0> ((books:b* <-> two:A) | (one <2> dog)))');
+>'star':*B <0> ( 'book':*B <-> '2':A | '1' <2> 'dog' )
+%%
+SELECT to_tsquery('english', 'books');
+>'book'
+%%
+SELECT to_tsquery('simple', '((books:cd <-> rat) & supernovae:b*)');
+>'books':CD <-> 'rat' & 'supernovae':*B
+%%
+SELECT to_tsquery('english', 'foo');
+>'foo'
+%%
+SELECT to_tsquery('simple', 'supernovae:A');
+>'supernovae':A
+%%
+SELECT to_tsquery('english', '(((rat <2> star) <-> sky:*) | (foo <-> (sky:cd <-> rat:b*)))');
+>'rat' <2> 'star' <-> 'sky':* | 'foo' <-> ( 'sky':CD <-> 'rat':*B )
+%%
+SELECT to_tsquery('english', '!((supernovae:b* | indices) | (cat <2> dog))');
+>!( 'supernova':*B | 'indic' | 'cat' <2> 'dog' )
+%%
+SELECT to_tsquery('thesaurus_tst', '((dog <-> (one:A <-> supernovae)))');
+>'dog' <-> ( '1':A <-> 'sn' )
+%%
+SELECT to_tsquery('thesaurus_tst', '!(one & (sky <-> sky:A))');
+>!( '1' & 'sky' <-> 'sky':A )
+%%
+SELECT to_tsquery('simple', '!((the <0> books:b*))');
+>!( 'the' <0> 'books':*B )
+%%
+SELECT to_tsquery('simple', '(!one:* <0> rat)');
+>!'one':* <0> 'rat'
+%%
+SELECT to_tsquery('simple', '!dog');
+>!'dog'
+%%
+SELECT to_tsquery('english', 'two:b*');
+>'two':*B
+%%
+SELECT to_tsquery('simple', '(((rat | star:cd) <0> (two:* <2> dog:*)) & ((books:A <2> two)))');
+>( 'rat' | 'star':CD ) <0> ( 'two':* <2> 'dog':* ) & 'books':A <2> 'two'
+%%
+SELECT to_tsquery('thesaurus_tst', '((!indices))');
+>!'index':*
+%%
+SELECT to_tsquery('simple', '(!(supernovae:cd))');
+>!'supernovae':CD
+%%
+SELECT to_tsquery('simple', '(bar:cd <2> two:A)');
+>'bar':CD <2> 'two':A
+%%
+SELECT to_tsquery('thesaurus_tst', '(cat | ((one:* <2> dog:A)))');
+>'cat' | '1':* <2> 'dog':A
+%%
+SELECT to_tsquery('english', '(((two <-> dog:b*)) <0> ((cat) | (star)))');
+>'two' <-> 'dog':*B <0> ( 'cat' | 'star' )
+%%
+SELECT to_tsquery('thesaurus_tst', '(((indices:A <2> one:*)) <0> (two:A))');
+>'index':*A <2> '1':* <0> '2':A
+%%
+SELECT to_tsquery('thesaurus_tst', '(supernovae)');
+>'sn'
+%%
+SELECT to_tsquery('simple', '!((the <0> supernovae) <-> (rat:* <-> the))');
+>!( 'the' <0> 'supernovae' <-> ( 'rat':* <-> 'the' ) )
+%%
+SELECT to_tsquery('simple', '(((foo <-> dog) & !cat:b*) <-> ((foo:b* & one:cd) <-> books:cd))');
+>( 'foo' <-> 'dog' & !'cat':*B ) <-> ( ( 'foo':*B & 'one':CD ) <-> 'books':CD )
+%%
+SELECT to_tsquery('simple', '(((indices:b* & sky:*) <0> (star <-> two:*)) | ((two <2> rat:cd) | dog:b*))');
+>( 'indices':*B & 'sky':* ) <0> ( 'star' <-> 'two':* ) | 'two' <2> 'rat':CD | 'dog':*B
+%%
+SELECT to_tsquery('english', 'two');
+>'two'
+%%
+SELECT to_tsquery('english', '(!(dog:A <0> sky))');
+>!( 'dog':A <0> 'sky' )
+%%
+SELECT to_tsquery('thesaurus_tst', '((bar <-> !one) & ((rat <0> foo) & (star:cd <2> cat:*)))');
+>'bar' <-> !'1' & 'rat' <0> 'foo' & 'star':CD <2> 'cat':*
+%%
+SELECT to_tsquery('simple', 'cat:*');
+>'cat':*
+%%
+SELECT to_tsquery('english', '(!!bar:cd & ((rat:cd & the:cd) | !star))');
+>!!'bar':CD & ( 'rat':CD | !'star' )
+%%
+SELECT to_tsquery('thesaurus_tst', '((!supernovae:* <2> (bar & supernovae:cd)) | !(foo <2> two:b*))');
+>!'sn':* <2> ( 'bar' & 'sn':CD ) | !( 'foo' <2> '2':*B )
+%%
+SELECT to_tsquery('english', '(one:* <2> !(books <0> the:cd))');
+>'one':* <2> !'book'
+%%
+SELECT to_tsquery('thesaurus_tst', '(((rat:b*) <0> (foo:b* <-> books:b*)) & ((sky:b* & star:*)))');
+>'rat':*B <0> ( 'foo':*B <-> 'book':*B ) & 'sky':*B & 'star':*
+%%
+SELECT to_tsquery('english', '!(!supernovae & (supernovae | supernovae:*))');
+>!( !'supernova' & ( 'supernova' | 'supernova':* ) )
+%%
+SELECT to_tsquery('simple', '(!(supernovae <-> one:b*) | star:cd)');
+>!( 'supernovae' <-> 'one':*B ) | 'star':CD
+%%
+SELECT to_tsquery('thesaurus_tst', '(((foo <2> sky:*) <2> star) <0> !(foo:* | cat:cd))');
+>'foo' <2> 'sky':* <2> 'star' <0> !( 'foo':* | 'cat':CD )
+%%
+SELECT to_tsquery('english', '!((indices:cd & indices:*) <2> (the | bar))');
+>!( ( 'indic':CD & 'indic':* ) <2> 'bar' )
+%%
+SELECT to_tsquery('simple', 'bar');
+>'bar'
+%%
+SELECT to_tsquery('thesaurus_tst', '!!bar');
+>!!'bar'
+%%
+SELECT to_tsquery('english', '(!(bar:cd <2> supernovae:cd) | ((one:b* <-> cat:A) <2> (two:*)))');
+>!( 'bar':CD <2> 'supernova':CD ) | 'one':*B <-> 'cat':A <2> 'two':*
+%%
+SELECT to_tsquery('english', '!!(supernovae | bar:b*)');
+>!!( 'supernova' | 'bar':*B )
+%%
+SELECT to_tsquery('thesaurus_tst', '(((bar:b* <2> bar:A) <0> (star:A)) | (!star:A | (star:b* <-> one:b*)))');
+>'bar':*B <2> 'bar':A <0> 'star':A | !'star':A | 'star':*B <-> '1':*B
+%%
+SELECT to_tsquery('simple', '(((rat:* <0> indices) <0> (two:b*)) & indices)');
+>'rat':* <0> 'indices' <0> 'two':*B & 'indices'
+%%
+SELECT to_tsquery('simple', '(!(books:* & one:A) & ((books) | (dog:A | dog:*)))');
+>!( 'books':* & 'one':A ) & ( 'books' | 'dog':A | 'dog':* )
+%%
+SELECT to_tsquery('english', 'foo:*');
+>'foo':*
+%%
+SELECT to_tsquery('simple', 'two');
+>'two'
+%%
+SELECT querytree('(((bar <0> star) <2> (books)) & (sky | (one:b* & dog:*)))'::tsquery), numnode('bar:*'::tsquery);
+>'bar' <0> 'star' <2> 'books' & ( 'sky' | 'one':*B & 'dog':* )|1
+%%
+SELECT querytree('!((bar:b* <-> foo:*) | cat)'::tsquery), numnode('(((supernovae:A | supernovae:cd) <0> (two:A | two)) <0> bar:A)'::tsquery);
+>T|9
+%%
+SELECT querytree('(((foo:* <-> foo:b*) <-> (dog:A & cat:A)) <2> ((the | cat:b*) | (bar)))'::tsquery), numnode('rat'::tsquery);
+>'foo':* <-> 'foo':*B <-> ( 'dog':A & 'cat':A ) <2> ( 'the' | 'cat':*B | 'bar' )|1
+%%
+SELECT querytree('((dog <2> (cat:cd & the:cd)) <-> (supernovae <0> (bar:cd & the)))'::tsquery), numnode('((!sky:* <0> (foo:* & one)) <-> foo:*)'::tsquery);
+>'dog' <2> ( 'cat':CD & 'the':CD ) <-> ( 'supernovae' <0> ( 'bar':CD & 'the' ) )|8
+%%
+SELECT querytree('(((one:*)) & ((dog <0> the:*) <-> (one:cd <-> supernovae)))'::tsquery), numnode('((!cat:cd | !sky) <0> (!star:cd | !bar:*))'::tsquery);
+>'one':* & 'dog' <0> 'the':* <-> ( 'one':CD <-> 'supernovae' )|11
+%%
+SELECT querytree('(((foo:cd <-> indices:cd)) & (!the:* <2> (rat:A | dog:*)))'::tsquery), numnode('((the:b* <-> (one <0> cat)) <-> ((books:cd <0> one:b*) <-> cat:cd))'::tsquery);
+>'foo':CD <-> 'indices':CD & ( 'rat':A | 'dog':* )|11
+%%
+SELECT querytree('two:b*'::tsquery), numnode('(supernovae | !!one:A)'::tsquery);
+>'two':*B|5
+%%
+SELECT querytree('((!bar:* | star:*) <-> (!two:b* & (foo & sky)))'::tsquery), numnode('(indices:*)'::tsquery);
+>'foo' & 'sky'|1
+%%
+SELECT querytree('((books <2> (two | foo)) <0> (!foo:* <2> !star:b*))'::tsquery), numnode('((one:b*) <-> one:b*)'::tsquery);
+>'books' <2> ( 'two' | 'foo' )|3
+%%
+SELECT querytree('the'::tsquery), numnode('two:b*'::tsquery);
+>'the'|1
+%%
+SELECT querytree('(bar:A)'::tsquery), numnode('!!star:*'::tsquery);
+>'bar':A|3
+%%
+SELECT querytree('books:cd'::tsquery), numnode('(((two:*) <-> (cat:*)) <2> ((two <2> cat:A) <-> (foo | rat)))'::tsquery);
+>'books':CD|11
+%%
+SELECT querytree('!bar:cd'::tsquery), numnode('rat'::tsquery);
+>T|1
+%%
+SELECT querytree('books:b*'::tsquery), numnode('(!cat:A)'::tsquery);
+>'books':*B|2
+%%
+SELECT querytree('sky:*'::tsquery), numnode('(indices:* & (the:cd <-> rat))'::tsquery);
+>'sky':*|5
+%%
+SELECT querytree('(((foo:b* <-> the:b*)) & one)'::tsquery), numnode('(two:A <-> (bar:b* | two:b*))'::tsquery);
+>'foo':*B <-> 'the':*B & 'one'|5
+%%
+SELECT querytree('!((indices:* <0> bar))'::tsquery), numnode('!(supernovae)'::tsquery);
+>T|2
+%%
+SELECT querytree('!((supernovae | cat:b*) | (the | two))'::tsquery), numnode('!one'::tsquery);
+>T|2
+%%
+SELECT querytree('(((foo | books:*)) <0> !(dog:cd | two))'::tsquery), numnode('((two:* <2> (indices:* & two)))'::tsquery);
+>'foo' | 'books':*|5
+%%
+SELECT querytree('((bar:cd <0> supernovae) | dog:cd)'::tsquery), numnode('bar:*'::tsquery);
+>'bar':CD <0> 'supernovae' | 'dog':CD|1
+%%
+SELECT websearch_to_tsquery('english', 'one books star - books dog');
+>'one' & 'book' & 'star' & !'book' & 'dog'
+%%
+SELECT websearch_to_tsquery('english', 'bar a-b - -foo or "one two"');
+>'bar' & 'a-b' <2> 'b' & !!'foo' | 'one' <-> 'two'
+%%
+SELECT websearch_to_tsquery('english', 'AND foo cat or star the');
+>'foo' & 'cat' | 'star'
+%%
+SELECT websearch_to_tsquery('english', '-foo sky - OR cat star');
+>!'foo' & 'sky' & 'cat' & 'star'
+%%
+SELECT websearch_to_tsquery('english', ':* :* books or rat the');
+>'book' | 'rat'
+%%
+SELECT websearch_to_tsquery('english', '- a-b rat "one two" books bar');
+>!( 'a-b' <2> 'b' ) & 'rat' & 'one' <-> 'two' & 'book' & 'bar'
+%%
+SELECT websearch_to_tsquery('english', ':* ! or two sky the');
+>'two' & 'sky'
+%%
+SELECT websearch_to_tsquery('english', 'supernovae the sky " "one two" two');
+>'supernova' & 'sky' & 'one' & 'two' & 'two'
+%%
+SELECT websearch_to_tsquery('english', 'cat AND a-b OR indices two');
+>'cat' & 'a-b' <2> 'b' | 'indic' & 'two'
+%%
+SELECT websearch_to_tsquery('english', '! cat supernovae foo rat the');
+>'cat' & 'supernova' & 'foo' & 'rat'
+%%
+SELECT websearch_to_tsquery('english', 'dog books OR cat cat "');
+>'dog' & 'book' | 'cat' & 'cat'
+%%
+SELECT websearch_to_tsquery('english', ':* ! " a-b indices rat');
+>'a-b' <2> 'b' <-> 'indic' <-> 'rat'
+%%
+SELECT websearch_to_tsquery('english', 'two two one -foo two rat');
+>'two' & 'two' & 'one' & !'foo' & 'two' & 'rat'
+%%
+SELECT websearch_to_tsquery('english', 'or sky rat "one two" foo !');
+>'sky' & 'rat' & 'one' <-> 'two' & 'foo'
+%%
+SELECT websearch_to_tsquery('english', '- " indices AND or foo');
+>!( 'indic' <3> 'foo' )
+%%
+SELECT websearch_to_tsquery('english', 'cat "one two" OR or cat or');
+>'cat' & 'one' <-> 'two' | 'cat'
+%%
+SELECT websearch_to_tsquery('english', 'indices books bar supernovae cat bar');
+>'indic' & 'book' & 'bar' & 'supernova' & 'cat' & 'bar'
+%%
+SELECT websearch_to_tsquery('english', 'dog " - :* two -');
+>'dog' & 'two'
+%%
+SELECT websearch_to_tsquery('english', '" dog cat dog or -');
+>'dog' <-> 'cat' <-> 'dog'
+%%
+SELECT websearch_to_tsquery('english', 'one -foo " books one sky');
+>'one' & !'foo' & 'book' <-> 'one' <-> 'sky'
+%%
+SELECT websearch_to_tsquery('english', 'or the OR or :* OR');
+>
+%%
+SELECT websearch_to_tsquery('english', 'two bar indices - one -');
+>'two' & 'bar' & 'indic' & !'one'
+%%
+SELECT websearch_to_tsquery('english', 'the AND " cat "one two" star');
+>'cat' & 'one' & 'two' & 'star'
+%%
+SELECT websearch_to_tsquery('english', 'cat supernovae OR " the books');
+>'cat' & 'supernova' | 'book'
+%%
+SELECT websearch_to_tsquery('english', 'dog foo sky indices foo supernovae');
+>'dog' & 'foo' & 'sky' & 'indic' & 'foo' & 'supernova'
+%%
+SELECT websearch_to_tsquery('english', '"one two" one cat :* star indices');
+>'one' <-> 'two' & 'one' & 'cat' & 'star' & 'indic'
+%%
+SELECT websearch_to_tsquery('english', 'rat or dog "one two" or !');
+>'rat' | 'dog' & 'one' <-> 'two'
+%%
+SELECT websearch_to_tsquery('english', 'OR dog books the cat star');
+>'dog' & 'book' & 'cat' & 'star'
+%%
+SELECT websearch_to_tsquery('english', 'foo rat the dog ! a-b');
+>'foo' & 'rat' & 'dog' & 'a-b' <2> 'b'
+%%
+SELECT websearch_to_tsquery('english', 'sky bar supernovae cat bar books');
+>'sky' & 'bar' & 'supernova' & 'cat' & 'bar' & 'book'
+%%
+SELECT websearch_to_tsquery('english', 'indices books dog or indices dog');
+>'indic' & 'book' & 'dog' | 'indic' & 'dog'
+%%
+SELECT websearch_to_tsquery('english', 'two sky indices " :* "one two"');
+>'two' & 'sky' & 'indic' & 'one' & 'two'
+%%
+SELECT websearch_to_tsquery('english', 'or a-b rat a-b ! cat');
+>'a-b' <2> 'b' & 'rat' & 'a-b' <2> 'b' & 'cat'
+%%
+SELECT websearch_to_tsquery('english', 'a-b sky the a-b indices foo');
+>'a-b' <2> 'b' & 'sky' & 'a-b' <2> 'b' & 'indic' & 'foo'
+%%
+SELECT websearch_to_tsquery('english', 'rat - cat sky indices supernovae');
+>'rat' & !'cat' & 'sky' & 'indic' & 'supernova'
+%%
+SELECT websearch_to_tsquery('english', '- indices AND supernovae sky books');
+>!'indic' & 'supernova' & 'sky' & 'book'
+%%
+SELECT websearch_to_tsquery('english', '" one a-b the bar foo');
+>'one' <-> 'a-b' <2> 'b' <2> 'bar' <-> 'foo'
+%%
+SELECT websearch_to_tsquery('english', 'books AND sky one a-b sky');
+>'book' & 'sky' & 'one' & 'a-b' <2> 'b' & 'sky'
+%%
+SELECT websearch_to_tsquery('english', 'rat AND "one two" foo supernovae dog');
+>'rat' & 'one' <-> 'two' & 'foo' & 'supernova' & 'dog'
+%%
+SELECT websearch_to_tsquery('english', 'AND indices -foo " cat or');
+>'indic' & !'foo' & 'cat'
+%%
+SELECT plainto_tsquery('english', 'www.a.com');
+>'www.a.com'
+%%
+SELECT plainto_tsquery('english', 'a-b@c-d.e -<b> &#xAf; 42  ');
+>'a-b' & 'b' & 'c-d' & 'c' & 'd' & 'e' & '42'
+%%
+SELECT plainto_tsquery('english', '-1.5E-3 ');
+>'-1.5e-3'
+%%
+SELECT plainto_tsquery('english', '& <!-- c --><xслово and');
+>'xслово'
+%%
+SELECT plainto_tsquery('english', 'file.txt  ');
+>'file.txt'
+%%
+SELECT plainto_tsquery('english', 'http://a foo-bar </b> %20 ');
+>'foo-bar' & 'foo' & 'bar' & '20'
+%%
+SELECT plainto_tsquery('english', '%20 a.b.c:9/x 
+  ');
+>'20' & 'a.b.c' & '9/x'
+%%
+SELECT plainto_tsquery('english', 'ftp://h:21/ (x) <1 <x ');
+>'h' & '21' & 'x' & '1' & 'x'
+%%
+SELECT plainto_tsquery('english', 'ß a-b@c-d.e  bar," ');
+>'ß' & 'a-b' & 'b' & 'c-d' & 'c' & 'd' & 'e' & 'bar'
+%%
+SELECT plainto_tsquery('english', 'localhost:80 ');
+>'localhost' & '80'
+%%
+SELECT plainto_tsquery('english', 'foo  foo-');
+>'foo' & 'foo'
+%%
+SELECT plainto_tsquery('english', '-7 / \_  the 1. ');
+>'-7' & '1'
+%%
+SELECT plainto_tsquery('english', ''' _ x> %20 ');
+>'x' & '20'
+%%
+SELECT plainto_tsquery('english', 'and a/b (x) é = ');
+>'a/b' & 'x' & 'é'
+%%
+SELECT plainto_tsquery('english', 'foo. v1.2 \ <a href="x y"> "q"  \');
+>'foo' & 'v1.2' & 'q'
+%%
+SELECT phraseto_tsquery('english', 'and ');
+>
+%%
+SELECT phraseto_tsquery('english', '1a.b @');
+>'1a.b'
+%%
+SELECT phraseto_tsquery('english', '&#12; mailto:q@w.e&amp; a_b "');
+>'mailto' <-> 'q' <-> 'w.e' <2> 'b'
+%%
+SELECT phraseto_tsquery('english', '..1a.b+3 <a  ');
+>'1a.b' <-> '+3'
+%%
+SELECT phraseto_tsquery('english', 'a.b.c:9/x foo. a=b //  ''  ');
+>'a.b.c' <-> '9/x' <-> 'foo' <2> 'b'
+%%
+SELECT phraseto_tsquery('english', '-7=  5. ');
+>'-7' <-> '5'
+%%
+SELECT phraseto_tsquery('english', '? 
+  1. niño');
+>'1' <-> 'niño'
+%%
+SELECT phraseto_tsquery('english', 'the<!-- c --> 1.  ');
+>'1'
+%%
+SELECT phraseto_tsquery('english', 'bar,  a<b ½');
+>'bar' <2> 'b'
+%%
+SELECT phraseto_tsquery('english', '<x foo niño-bar ');
+>'x' <-> 'foo' <-> 'niño-bar' <-> 'niño' <-> 'bar'
+%%
+SELECT phraseto_tsquery('english', '> a.b.c:9/x 5. //localhost:80 ');
+>'a.b.c' <-> '9/x' <-> '5' <-> '/localhost' <-> '80'
+%%
+SELECT phraseto_tsquery('english', 'foo-bar 42  -7  < ftp://h:21/ ');
+>'foo-bar' <-> 'foo' <-> 'bar' <-> '42' <-> '-7' <-> 'h' <-> '21'
+%%
+SELECT phraseto_tsquery('english', '1.2.3 ');
+>'1.2.3'
+%%
+SELECT phraseto_tsquery('english', ': a=b ');
+>'b'
+%%
+SELECT phraseto_tsquery('english', '<x');
+>'x'
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'sky:5A cat:2A bar:9C dog:6 foo:11', '((sky) & (one <0> sky:b*))', 1), ts_rank_cd('supernovae:7C dog:3 one:11C foo:7B sky:3C', '((star | foo:A) | bar)', 0);
+>3.86853e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'supernovae:11B bar:11 two:8 cat:6C', '(!two:A | (cat | two:b*))', 1), ts_rank_cd('star:10B rat:12 the:10 foo:11C dog:8 two:11A dog:6 rat:7', 'indices', 2);
+>0.052364|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'bar:12C dog:1B bar:9A foo:2 two:5 the:12C foo:4B supernovae:3A', '(star <-> (one | dog))', 2), ts_rank_cd('star:6A star:6 the:1C foo:8B rat:11A books:1A the:3C dog:4C cat:4B', '!bar', 0);
+>1.25e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'books:4 rat:12 books:2A books:4 rat:10', '!(rat:A | cat)', 0), ts_rank_cd('star:3A rat:11C bar:4C star:8 bar:3C star:6B foo:1B', 'the', 32);
+>0.0379954|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'supernovae:2 indices:4B two:9C cat:5A dog:12A', '((sky:b* & the:A) <-> (dog | indices:A))', 1), ts_rank_cd('books:1 rat:5 the:6 supernovae:9 foo:4C one:1 sky:2B', '((indices <-> dog:b*) <-> books)', 2);
+>0.167283|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'cat:2C supernovae:12 star:6A star:4A', '((indices | rat:cd) | (sky:cd <0> cat:b*))', 16), ts_rank_cd('cat:4C cat:12 the:8 one:5B rat:1B indices:3', 'two:b*', 8);
+>0.0227973|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'rat:11C dog:10A', '((books:cd <-> books) <-> (dog:cd <0> one:A))', 1), ts_rank_cd('two:12 indices:7A foo:2B bar:7 bar:5A rat:4', 'the', 4);
+>6.3093e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'one:6 sky:3C star:4A', '!(one:cd <2> two:*)', 32), ts_rank_cd('foo:6 cat:12B foo:1 rat:9C cat:6A dog:1 two:4', '((rat:b* | two:cd) | !rat:b*)', 33);
+>0.0294997|0.0458833
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'the:7C two:6C rat:4B cat:1B dog:2A one:12B books:1A', '(sky:A <-> !star:b*)', 32), ts_rank_cd('rat:8 rat:8B supernovae:8 dog:4C dog:12B', '((indices:* | the) <-> (foo))', 1);
+>1e-20|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'indices:5C dog:10A the:3', 'books:b*', 33), ts_rank_cd('one:11', '((rat:cd) & !rat)', 0);
+>0|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'dog:3 cat:7B bar:4A cat:12C sky:3 sky:12C indices:2C star:7B one:1C', '!!cat:*', 16), ts_rank_cd('supernovae:8B bar:6 dog:9 foo:9B the:7A supernovae:12 foo:9', '((sky & supernovae:cd) <-> (supernovae & bar))', 4);
+>0.116519|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'books:4 dog:2A dog:2A the:11 foo:10', '((cat:A & star:A) & (two:b* | supernovae:A))', 0), ts_rank_cd('sky:12B foo:10C indices:5A bar:12C rat:10 cat:7A books:6C dog:3', '((books:cd <0> sky) <2> (bar:* | two))', 8);
+>1e-20|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'bar:4B bar:8 one:10C one:4A cat:10 sky:7', '(the & (foo <2> sky))', 1), ts_rank_cd('the:4C sky:7 supernovae:11 sky:3 foo:3A the:4B dog:11 rat:7A', 'one:*', 1);
+>3.56207e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'sky:3 two:3 indices:3C rat:4 sky:5A', '((indices:A & bar:b*) & foo)', 8), ts_rank_cd('dog:11B foo:9 books:3A bar:9A supernovae:12B bar:3B foo:8A', '((rat <0> dog:A))', 33);
+>2.5e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'books:4A bar:10', 'bar:*', 32), ts_rank_cd('star:2A two:12A books:12B bar:8 supernovae:9A dog:9 sky:12C', 'supernovae:b*', 0);
+>0.0573088|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'two:10 rat:8A dog:3B', 'cat:b*', 1), ts_rank_cd('two:9 bar:12 two:6C star:9B sky:9C star:11 cat:5C cat:3C foo:5A', '!(cat <-> bar:*)', 33);
+>0|0.178407
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'two:5A the:7 dog:8B supernovae:5C dog:2 star:8 one:4A', 'cat', 1), ts_rank_cd('supernovae:7', '(!one <2> foo)', 4);
+>0|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'indices:9 books:8A rat:11 cat:10 books:11', 'rat:b*', 16), ts_rank_cd('sky:4 star:10A two:2 one:10C star:6 cat:2A', '((foo:A <2> bar:*) <2> (indices))', 0);
+>0.026182|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'supernovae:10 dog:7A bar:8 sky:12 one:10C bar:5A', '((cat:A & one:*) <0> (supernovae:b*))', 33), ts_rank_cd('two:5C indices:12C indices:3A sky:3B one:3B books:8A bar:8 cat:1 bar:9A', 'dog:*', 4);
+>3.56207e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'dog:10C cat:5C star:7C the:4 cat:12C foo:7 bar:7B', '(one <0> dog:cd)', 33), ts_rank_cd('bar:11 star:12 rat:10A sky:12 supernovae:12 two:7 the:2', '((one:A & star))', 4);
+>3.33333e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'cat:7A rat:7 dog:6B indices:9 two:12C one:4 supernovae:6A', '((foo:cd <-> dog:cd) & (sky:A))', 0), ts_rank_cd('rat:4 sky:9C rat:10C', 'the:b*', 16);
+>1e-20|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'cat:9', '(one:b* | (star:* <0> two:cd))', 32), ts_rank_cd('one:7B', '((supernovae:* <2> supernovae:A) <-> dog:A)', 16);
+>0|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'foo:12 the:4B bar:11B the:7B bar:4B foo:7 star:1C books:5C', '!!books:cd', 1), ts_rank_cd('star:11A', 'star', 0);
+>0.0575339|1
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'supernovae:1 one:6C the:2 sky:1C', '!sky', 4), ts_rank_cd('foo:4C one:7 supernovae:1 indices:11', '((indices <0> cat:b*) <2> one)', 0);
+>0.182378|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'rat:4', '((star:* | dog) | (books:b* <0> indices))', 2), ts_rank_cd('indices:11C', '((two:* <2> supernovae))', 16);
+>0|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'bar:7 rat:12B', '(books:A <0> (one:A & cat))', 32), ts_rank_cd('dog:1A cat:6B dog:11B two:6 sky:1 supernovae:12C', '((rat <0> books) <0> (indices:A & two:*))', 16);
+>1e-20|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'one:5C the:4 indices:1 supernovae:8B one:1A rat:8B', '!rat', 33), ts_rank_cd('dog:7 sky:12 rat:3B books:7C foo:6 books:1C', 'bar:A', 33);
+>0.0976961|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'dog:4 books:7A bar:8 supernovae:10B books:2C books:8 foo:1A', '!(bar <-> supernovae)', 16), ts_rank_cd('dog:11 sky:8A one:7A rat:9A', '(rat:cd & !the:cd)', 1);
+>0.0705535|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'dog:10C', '((dog:cd <0> supernovae:A) | bar)', 33), ts_rank_cd('star:5C indices:3B foo:4 bar:6 foo:1B two:8A cat:6C star:6', 'indices:cd', 32);
+>0.0573088|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'dog:7 foo:10 star:10C two:7 star:3C', 'foo:A', 2), ts_rank_cd('two:2C rat:8', '(one | bar:cd)', 16);
+>0.0121585|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'dog:8 one:5C supernovae:10 supernovae:6 sky:9 bar:12B star:4 indices:3A', '((supernovae & foo:b*) & books:b*)', 1), ts_rank_cd('foo:3 cat:5 books:9B the:11A', '((cat:* | indices) <-> dog)', 8);
+>3.15465e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'books:5C one:11B cat:1 rat:7B rat:9A books:4B rat:1A the:2 cat:12', '!!foo', 32), ts_rank_cd('two:2A rat:9B foo:9C cat:1A one:1 rat:1 one:11B star:2B one:10', '(cat:cd <2> (dog))', 33);
+>0|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'two:4A the:12 rat:1 sky:7B bar:10B rat:7B', '!!sky', 2), ts_rank_cd('rat:7A two:6C bar:12B two:8C', 'star', 2);
+>0.0506606|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'two:8A two:9 books:3A foo:2 sky:7C dog:1', '((books:b*) <2> (star:*))', 33), ts_rank_cd('rat:8 books:8 two:6A', '!(bar <0> books:b*)', 16);
+>3.56207e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'bar:7A one:8A books:6 books:7A star:6A the:6 the:5A books:6C foo:1', '((books:*) <0> dog:cd)', 16), ts_rank_cd('sky:9A star:10', '!(supernovae:b* <-> the:*)', 1);
+>3.56207e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'two:7C star:6 one:7 two:6B cat:3C', '(cat:* | (sky:* <-> one:A))', 16), ts_rank_cd('the:3', '(two <-> (bar <2> two:b*))', 1);
+>0.0349093|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'bar:10', '!the:b*', 16), ts_rank_cd('indices:6A rat:4C supernovae:8C indices:3 foo:8A supernovae:9C', '((indices:cd <0> star:*) <2> (sky:b* <-> sky))', 32);
+>0|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'indices:12C foo:1B sky:9 star:3C', '((rat:A <2> indices) <0> (bar:* & bar:A))', 1), ts_rank_cd('foo:3A indices:3A sky:8C two:9 indices:4 sky:2A one:7C rat:1', '(indices & (cat <-> bar:cd))', 32);
+>4.30677e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'foo:2C bar:3B cat:2B supernovae:1 one:6 cat:5 sky:6 books:5A cat:5A', '((the:b*) <2> cat)', 2), ts_rank_cd('two:10 sky:5B one:4 two:9A bar:8B sky:3A', 'bar:A', 8);
+>1.25e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'supernovae:1A star:3C rat:1C rat:2B indices:6C two:4 supernovae:4 indices:7', '(star)', 0), ts_rank_cd('supernovae:3', '((books:cd <0> books:*) <-> !foo:cd)', 4);
+>0.182378|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'bar:8 two:2A rat:2 indices:3', 'the:cd', 2), ts_rank_cd('bar:7C supernovae:8B foo:4', 'books:*', 2);
+>0|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'star:12A bar:4 sky:11A', 'cat:A', 2), ts_rank_cd('supernovae:2 star:10B one:6C supernovae:6C indices:4', '(dog <-> !books:*)', 4);
+>0|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'rat:4 rat:8', '((indices <0> cat:*) <0> (foo:* <0> dog))', 1), ts_rank_cd('the:12', '((books <2> books))', 8);
+>6.3093e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'star:9B indices:8 two:11A bar:8C dog:1C two:10B foo:9A two:8 foo:8C', '((the <2> bar:A) <0> (one | star:cd))', 0), ts_rank_cd('one:6 rat:2 books:5C', '((supernovae:b* & the:A))', 4);
+>0.383825|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'sky:7B dog:1B', 'supernovae', 4), ts_rank_cd('one:2C indices:7B one:9B one:4C foo:1B sky:2A bar:1 two:1B indices:1B', '((indices <2> indices) <-> (the & supernovae))', 32);
+>0|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'star:12C star:6B two:11A star:5B sky:6A rat:3', '(books:A | the:A)', 4), ts_rank_cd('dog:6 foo:12A one:2 dog:10 indices:7B', '!bar:*', 32);
+>0|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'dog:11B supernovae:1C bar:10A', '((bar:A <-> two:b*) & (star & foo:*))', 8), ts_rank_cd('bar:12B cat:4B sky:7C dog:11B rat:12A', '((foo:* & one) <0> two:cd)', 1);
+>3.33333e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'indices:2A cat:10 supernovae:5 sky:4B cat:10C the:5A foo:10A cat:12', 'star:b*', 1), ts_rank_cd('one:11C books:2C', '(supernovae:A <-> (the <2> two:b*))', 32);
+>0|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'bar:9 bar:12C', 'the:cd', 33), ts_rank_cd('rat:3C cat:6A', '(books <2> (rat:b* <-> one))', 0);
+>0|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'indices:8 foo:2 supernovae:10C books:6A rat:3A books:7C supernovae:9B', '((books:* <2> one) | !rat)', 1), ts_rank_cd('one:12 books:4C bar:4C bar:6A dog:9C dog:6 cat:10A', '(!rat:b*)', 4);
+>0.126651|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'one:11A rat:6 cat:1 books:2 foo:5C the:10A cat:9B one:7A', '((books:cd))', 32), ts_rank_cd('cat:3C star:1A two:10C indices:6C', 'cat:A', 1);
+>0.0573088|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'rat:6 indices:7A bar:12B dog:4 cat:8C two:3C one:5 the:2A rat:11', '((bar & foo) <0> (sky:* & the:*))', 16), ts_rank_cd('star:5 bar:7A', 'sky:A', 8);
+>0.0841638|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'two:5 foo:11A dog:3C dog:7C indices:2B bar:3B one:11A sky:12A', '(rat:* <-> (sky | dog:b*))', 2), ts_rank_cd('books:3 bar:11', '(!the <-> !one)', 32);
+>0.0770558|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'foo:2 sky:10 foo:7 indices:9 supernovae:9B', '!star:*', 8), ts_rank_cd('supernovae:2C', '((cat:b* & rat:cd) <2> !cat)', 2);
+>0|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'sky:1 one:4 star:6A star:10 dog:9C', '(!two <2> (indices:b* <0> foo:b*))', 8), ts_rank_cd('star:2B supernovae:5B the:1 the:10 foo:6C', '((dog:cd <-> the) <0> !sky:*)', 32);
+>2.5e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'star:8A the:10', '((foo <0> the) <-> (bar <-> supernovae:b*))', 0), ts_rank_cd('dog:6C cat:3 the:3A two:4C', '((indices:cd) <0> the:*)', 1);
+>1e-20|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'foo:7C star:10B the:5A dog:3 dog:11 two:7B indices:9', '((indices:b* <0> sky:*))', 2), ts_rank_cd('two:7', '((rat | rat) & (rat <0> dog:A))', 2);
+>1.42857e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'cat:12B two:2', '((the:A <2> sky:A) <2> (one:cd | sky:cd))', 16), ts_rank_cd('cat:8B dog:6 books:10A', '((one:b* | bar) <-> !the:b*)', 0);
+>6.3093e-21|0
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'books:3B bar:2A', '((indices <-> rat))', 33), ts_rank_cd('cat:4B', '!(books <-> cat)', 32);
+>6.3093e-21|0.285714
+%%
+SELECT ts_rank('{0.1,0.3,0.5,0.9}', 'bar:1 rat:5A books:9 one:10A', 'one:b*', 0), ts_rank_cd('star:8B two:5B sky:3 books:3B one:10C one:11', '((one <2> rat:*))', 1);
+>0.547134|0
+%%
+SELECT ts_headline('english', 'books rat star two', '!books', 'MaxFragments=1');
+>books rat star two
+%%
+SELECT ts_headline('english', 'rat star / ~/a =  /usr/lib/x.so www.a.com  http://aa/b &amp;  a.b the sky indices star rat supernovae', 'sky:A', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+><b>sky</b> indices star
+%%
+SELECT ts_headline('english', 'books rat sky 
+ -a_b 1-foo-bar the indices two cat rat one supernovae cat', '(!star <-> !star)', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+>books
+%%
+SELECT ts_headline('english', 'rat foo dog é é #  foo. 1.a слово -foo x1 and two cat rat cat two indices rat rat books', '((star | the) & (books:cd <2> the:cd))', 'MaxFragments=1');
+>rat foo dog é é #  foo. 1.a слово -foo x1 and two cat rat
+%%
+SELECT ts_headline('english', 'rat bar Bar a.b  <a href="x y"> rat sky the books books cat foo', '(foo | (rat:* & the:cd))', 'MaxFragments=2,MaxWords=6,MinWords=2');
+>books cat <b>foo</b>
+%%
+SELECT ts_headline('english', 'dog foo the one two rat foo', '(bar & (bar <-> star))', 'HighlightAll=true');
+>dog foo the one two rat foo
+%%
+SELECT ts_headline('english', 'supernovae cat ½#<!DOCTYPE q>  cat one', '!(foo:A | indices:A)', 'MaxFragments=1');
+>supernovae cat ½#   cat one
+%%
+SELECT ts_headline('english', 'foo the sky two star bar star books foo two foo dog sky sky cat two star supernovae bar sky cat books foo books one supernovae foo the', '(!the:* <0> supernovae:b*)', 'MaxFragments=1');
+>foo the sky two star bar star books foo two foo dog sky sky cat
+%%
+SELECT ts_headline('english', 'books dog bar sky one cat books dog foo the dog two dog rat star cat star foo dog sky one one two', '((the:b* & foo))', 'ShortWord=0,MaxWords=5,MinWords=2,StartSel=[,StopSel=]');
+>books dog
+%%
+SELECT ts_headline('english', 'books cat one dog dog', '(foo:A & !indices:cd)', 'MaxFragments=2,MaxWords=6,MinWords=2');
+>books cat
+%%
+SELECT ts_headline('english', 'dog foo indices supernovae supernovae indices bar, 日本 cat indices two star sky foo', '!(indices:*)', 'MaxWords=8,MinWords=3');
+>dog foo indices
+%%
+SELECT ts_headline('english', 'books books foo two bar sky e  sky one cat star the sky star dog books bar star foo bar books two bar bar one star', '(!foo:*)', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+>books
+%%
+SELECT ts_headline('english', 'star the cat one books bar indices dog supernovae indices one foo bar supernovae the bar sky', 'dog:cd', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+>indices <b>dog</b> supernovae indices
+%%
+SELECT ts_headline('english', 'sky supernovae the sky supernovae foo two books two the foo two supernovae bar star rat rat star bar supernovae rat bar star foo', '((star:b* | books) | (dog & dog:cd))', 'ShortWord=0,MaxWords=5,MinWords=2,StartSel=[,StopSel=]');
+>[star] rat
+%%
+SELECT ts_headline('english', 'one two books cat foo two supernovae', '((supernovae <-> bar:cd) & (indices <0> dog:A))', 'MaxFragments=2,MaxWords=6,MinWords=2');
+>one two
+%%
+SELECT ts_headline('english', 'books cat cat dog dog rat two bar one foo star two dog star dog one two', '((sky:b* <2> star) | star)', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+><b>star</b> | <b>star</b>
+%%
+SELECT ts_headline('english', 'rat cat 1.  &nope ½x> dog indices one dog two indices foo two supernovae foo foo dog rat books books indices star dog', '(!supernovae <0> (the:* <0> two:A))', 'ShortWord=0,MaxWords=5,MinWords=2,StartSel=[,StopSel=]');
+>rat cat
+%%
+SELECT ts_headline('english', 'two cat the books cat books books star star two indices two bar the star bar dog one dog star rat two books rat two dog books sky rat sky cat bar cat dog cat', '((star:A <2> indices:cd) | !bar)', 'MaxFragments=1');
+>two cat the books cat books books <b>star</b> <b>star</b> two indices two <b>bar</b> the <b>star</b>
+%%
+SELECT ts_headline('english', 'cat cat indices one <a  foo-bar-1 -7 <!DOCTYPE q> .5  Bar  the books bar cat sky rat sky cat cat the supernovae the', '((sky <-> books))', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+>cat
+%%
+SELECT ts_headline('english', 'sky books two %20 ﬁ 1a.b  a=bbar', '((sky | bar:cd) & (star:cd <2> indices:cd))', 'HighlightAll=true');
+><b>sky</b> books two %20 ﬁ 1a.b  a=bbar
+%%
+SELECT ts_headline('english', 'two cat dog bar cat star rat " &#12; x> supernovae books one supernovae the books sky', 'bar', 'HighlightAll=true');
+>two cat dog <b>bar</b> cat star rat " &#12; x> supernovae books one supernovae the books sky
+%%
+SELECT ts_headline('english', 'star cat foo bar one rat the one indices two supernovae two the one dog star rat two one supernovae supernovae rat', 'foo', 'MaxFragments=1');
+>star cat <b>foo</b> bar one rat the one indices two supernovae two the one dog star rat two one supernovae supernovae
+%%
+SELECT ts_headline('english', 'one supernovae cat cat two star star supernovae cat two rat rat cat one indices one foo supernovae bar indices bar dog foo cat two the rat dog supernovae sky star dog', '!!dog:b*', 'MaxFragments=1');
+>one supernovae cat cat two star star supernovae cat two rat rat cat one indices
+%%
+SELECT ts_headline('english', 'rat books bar one rat one foo the books supernovae star two foo cat cat indices one one bar rat cat indices bar books bar dog cat star supernovae two two books indices books bar', '((rat <0> supernovae:A) | (rat:b*))', 'ShortWord=0,MaxWords=5,MinWords=2,StartSel=[,StopSel=]');
+>[rat]
+%%
+SELECT ts_headline('english', 'bar star the cat indices dog one books sky bar two sky two bar rat two one star bar sky two books foo star star two two sky two supernovae books dog supernovae books two the', '((star:*) & (the <-> foo:b*))', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+>bar
+%%
+SELECT ts_headline('english', 'bar one indices supernovae <?xml v?>  a<b a=b a/b http://  €E5  E5 a.btwo indices dog star indices rat dog star the books rat supernovae bar sky one sky', '!(one)', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+>bar
+%%
+SELECT ts_headline('english', 'dog foo rat foo sky dog dog bar v1.2  1x ﬁ http://  <!-- c -->  bar dog one dog', '(dog | (star:cd <0> dog:A))', 'HighlightAll=true');
+><b>dog</b> foo rat foo sky <b>dog</b> <b>dog</b> bar v1.2  1x ﬁ http://  <!-- c -->  bar <b>dog</b> one <b>dog</b>
+%%
+SELECT ts_headline('english', 'rat indices books dog star dog supernovae sky indices indices bar sky bar', 'one:*', 'MaxWords=8,MinWords=3');
+>rat indices books
+%%
+SELECT ts_headline('english', 'star one rat cat one sky one foo rat dog supernovae two two two indices the cat two supernovae supernovae star star dog', '((cat | supernovae) <0> (supernovae:cd | books:b*))', 'MaxFragments=1');
+>star one rat <b>cat</b> one sky one foo rat dog supernovae two two two indices
+%%
+SELECT ts_headline('english', 'the dog foo cat indices supernovae bar books dog cat two star star star star star books books two dog the star one one sky rat sky cat indices books sky the indices books', 'two:A', 'MaxFragments=1');
+>indices supernovae bar books dog cat <b>two</b> star star star star star books books <b>two</b> dog the star one one sky rat sky cat indices books sky the indices books
+%%
+SELECT ts_headline('english', 'the supernovae dog supernovae two bar one books bar one indices', '((bar:*) <0> !one:cd)', 'ShortWord=0,MaxWords=5,MinWords=2,StartSel=[,StopSel=]');
+>[bar] [one]
+%%
+SELECT ts_headline('english', 'cat books cat dog indices rat supernovae two star cat foo star bar two dog bar cat one dog sky two sky star cat two one bar bar star bar books', 'bar', 'MaxFragments=1');
+>books cat dog indices rat supernovae two star cat foo star <b>bar</b> two dog <b>bar</b> cat one dog sky two sky star cat two one <b>bar</b> <b>bar</b> star <b>bar</b> books
+%%
+SELECT ts_headline('english', 'star star foo foo sky the the one sky two sky star dog the books sky two the two dog sky bar cat supernovae supernovae two', 'one:*', 'MaxFragments=2,MaxWords=6,MinWords=2');
+><b>one</b> sky two sky star
+%%
+SELECT ts_headline('english', 'rat foo books rat <1 https://x.org/a/b?c=d&e#f 1-foo-bar rat dog star bar foo cat cat supernovae star star', '((bar:* <2> supernovae))', 'HighlightAll=true');
+>rat foo books rat <1 https://x.org/a/b?c=d&e#f 1-foo-<b>bar</b> rat dog star <b>bar</b> foo cat cat supernovae star star
+%%
+SELECT ts_headline('english', 'supernovae supernovae star x_ 1e5 &amp;+3  a-b@c-d.e  ½ star sky', 'two:A', 'MaxFragments=2,MaxWords=6,MinWords=2');
+>supernovae supernovae
+%%
+SELECT ts_headline('english', 'indices foo sky bar sky books books bar e  +3 <% <?xml v?> 1e5 &#xAf;<?xml v?> rat the', 'star', 'MaxWords=8,MinWords=3');
+>indices foo sky
+%%
+SELECT ts_headline('english', 'two the one rat books rat cat dog two star supernovae dog one two indices foo sky star cat foo', '((star & supernovae) <-> (star:A))', 'MaxFragments=1');
+>two the one rat books rat cat dog two <b>star</b> supernovae dog one two
+%%
+SELECT ts_headline('english', 'supernovae sky star sky star sky <!-- c --> x-y1 4.2  Bar € &#12;  foo-bar _dog the the books cat cat cat one the two supernovae supernovae indices star rat cat dog', '((indices))', 'ShortWord=0,MaxWords=5,MinWords=2,StartSel=[,StopSel=]');
+>supernovae sky
+%%
+SELECT ts_headline('english', 'one bar cat star books dog one supernovae indices star supernovae the cat', '(one:cd <0> (cat & cat:cd))', 'MaxFragments=2,MaxWords=6,MinWords=2');
+><b>one</b> bar
+%%
+SELECT ts_headline('english', 'sky sky books supernovae one cat bar indices indices star rat foo books supernovae bar the rat the indices indices indices books two star two two supernovae rat the star bar two rat supernovae one supernovae one foo', '(two:cd & !dog:*)', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+>books <b>two</b> star <b>two</b> | <b>two</b> supernovae | <b>two</b> rat supernovae
+%%
+SELECT ts_headline('english', 'supernovae the books dog the foo one sky bar cat bar foo two rat star star sky two the two supernovae the supernovae cat foo foo one two foo the one the two two two', '!!rat:A', 'ShortWord=0,MaxWords=5,MinWords=2,StartSel=[,StopSel=]');
+>supernovae the
+%%
+SELECT ts_headline('english', 'supernovae cat bar supernovae indices two one bar star books indices bar two the cat the rat star star star sky indices one cat two two cat rat books dog two dog the rat', '!!rat:cd', 'MaxFragments=1');
+>supernovae cat bar supernovae indices two one bar star books indices bar two the cat
+%%
+SELECT ts_headline('english', 'supernovae bar star bar star two foo the star foo cat cat dog two books foo bar bar two', '!(books:A | star:cd)', 'MaxFragments=1');
+>supernovae bar <b>star</b> bar <b>star</b> two foo the <b>star</b> foo cat cat dog two books
+%%
+SELECT ts_headline('english', 'rat indices foo foo-bar +3 books dog cat indices', '(!foo)', 'ShortWord=0,MaxWords=5,MinWords=2,StartSel=[,StopSel=]');
+>rat indices
+%%
+SELECT ts_headline('english', 'cat star one - 5. ehttp://a 1a.b_ ~/ahttp:// a-b@c-d.ebooks dog indices star two cat one indices sky indices indices star dog the', 'two', 'MaxFragments=2,MaxWords=6,MinWords=2');
+>indices star <b>two</b> cat one indices
+%%
+SELECT ts_headline('english', 'star star a<b -foo  foo-bar-1 : a.b.c:9/x books dog books indices foo supernovae', '(!one:A | (one <0> sky:A))', 'MaxWords=8,MinWords=3');
+>star star a
+%%
+SELECT ts_headline('english', 'star dog ? ﬁ/  </b> &amp;\ x-y1 1.a > cat books star dog the the one sky foo foo indices one sky rat sky sky', '((supernovae:b* <0> supernovae))', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+>star
+%%
+SELECT ts_headline('english', 'cat foo star', '((indices:A <-> supernovae:cd) | !dog)', 'HighlightAll=true');
+>cat foo star
+%%
+SELECT ts_headline('english', 'sky supernovae cat two sky the two indices bar ftp://h:21/~/a a &nope ½ foo rat foo indices star bar dog sky supernovae', 'sky', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+><b>sky</b> supernovae | <b>sky</b> the two indices | <b>sky</b> supernovae
+%%
+SELECT ts_headline('english', 'one sky <xhttp://a me@x.org  ½ <%-foo 1-foo-bar< foo two foo foo two two indices cat supernovae supernovae indices bar cat the indices the two', '(!sky <2> (books))', 'ShortWord=0,MaxWords=5,MinWords=2,StartSel=[,StopSel=]');
+>one [sky]
+%%
+SELECT ts_headline('english', 'bar dog <?xml v?>  foo-bar x_ foo indices dog', 'two', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+>bar
+%%
+SELECT ts_headline('english', 'one the supernovae rat star dog one <%http://a  the star supernovae dog star dog indices the indices two dog indices sky two sky', '((sky <0> books:b*) | bar:*)', 'MaxFragments=1');
+>one the supernovae rat star dog one <%http://a  the star supernovae dog star dog
+%%
+SELECT ts_headline('english', 'cat bar books star star supernovae rat foo sky books sky the bar foo supernovae bar two bar dog star foo bar cat two foo', '(!bar:cd <0> (dog:b* <-> indices))', 'ShortWord=0,MaxWords=5,MinWords=2,StartSel=[,StopSel=]');
+>cat [bar]
+%%
+SELECT ts_headline('english', 'indices two bar two one indices supernovae indices foo one one books dog cat star', 'rat:A', 'HighlightAll=true');
+>indices two bar two one indices supernovae indices foo one one books dog cat star
+%%
+SELECT ts_headline('english', 'one supernovae one bar rat two sky sky foo books supernovae two indices rat rat indices rat supernovae books dog star the the sky two star star foo dog sky rat two foo one dog', 'dog', 'HighlightAll=true');
+>one supernovae one bar rat two sky sky foo books supernovae two indices rat rat indices rat supernovae books <b>dog</b> star the the sky two star star foo <b>dog</b> sky rat two foo one <b>dog</b>
+%%
+SELECT ts_headline('english', 'sky bar cat the the star sky supernovae one cat dog two cat sky books cat star star star books cat two indices star rat rat indices bar cat one cat sky', '((the | sky:*))', 'MaxFragments=1');
+><b>sky</b> bar cat the the star <b>sky</b> supernovae one cat dog two cat <b>sky</b> books cat star star star books cat two indices star rat rat indices bar cat one cat <b>sky</b>
+%%
+SELECT ts_headline('english', 'supernovae two +3 the http:// rat star two books bar cat rat star foo rat one sky star dog', 'dog', 'MaxFragments=2,MaxWords=6,MinWords=2');
+>star <b>dog</b>
+%%
+SELECT ts_headline('english', 'star two cat cat one foo rat bar supernovae <a href="x y"> _x <  \  &nope a.b \ +3 bar dog', '((the <-> star) <0> (foo | indices))', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+><b>star</b>
+%%
+SELECT ts_headline('english', 'books one star indices books foo bar cat the indices cat supernovae cat bar star rat sky indices books two sky supernovae foo bar dog books star cat one cat one star sky sky star sky sky', '((indices:A) <0> (foo | two:b*))', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+>books
+%%
+SELECT ts_headline('english', 'indices star bar www.a.com  and >é  https://x.org/a/b?c=d&e#fftp://h:21/ niño @  cat the foo cat cat star books cat star rat rat sky the one foo two indices the one dog', 'two', 'MaxFragments=1');
+>/a/b?c=d&e#fftp://h:21/ niño @  cat the foo cat cat star books cat star rat rat sky the one foo <b>two</b> indices
+%%
+SELECT ts_headline('english', 'the indices star two cat two cat == 1e5 日本 -1.5E-3 <1 x-y1 &#12;  star sky foo bar indices one foo sky foo cat bar rat supernovae one supernovae cat', '((books <0> the:cd) & !foo)', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+>the
+%%
+SELECT ts_headline('english', 'bar foo two bar one one foo &#12; é -foo  <b>// 1a.b"q"the the', '(the <-> (dog <0> foo:b*))', 'HighlightAll=true');
+>bar <b>foo</b> two bar one one <b>foo</b> &#12; é -<b>foo</b>  <b>// 1a.b"q"the the
+%%
+SELECT ts_headline('english', 'star one star two sky supernovae indices star bar foo the cat foo dog bar sky one sky supernovae two rat one supernovae rat indices dog the indices books star', '((star <2> one:*) | !two:b*)', 'MaxFragments=1');
+><b>star</b> <b>one</b> <b>star</b> <b>two</b> sky supernovae indices <b>star</b> bar foo the cat foo dog bar
+%%
+SELECT ts_headline('english', 'supernovae one books two indices cat supernovae supernovae dog rat star indices cat supernovae supernovae cat cat the bar indices foo one sky dog bar cat foo indices', '((rat:* | supernovae) | (indices:*))', 'MaxFragments=1');
+>supernovae one books two indices cat supernovae supernovae dog <b>rat</b> star indices cat supernovae supernovae cat cat the bar indices foo one sky dog bar cat foo indices
+%%
+SELECT ts_headline('english', 'sky two bar rat star cat two sky books supernovae rat bar rat books indices foo one supernovae two foo dog indices the two bar bar indices supernovae supernovae dog indices books one one the bar sky one foo bar', '(indices:b* <-> (indices:A | foo:*))', 'ShortWord=0,MaxWords=5,MinWords=2,StartSel=[,StopSel=]');
+>sky two
+%%
+SELECT ts_headline('english', 'sky sky foo sky foo star foo rat one cat sky the books books the foo one bar books sky cat bar star dog one star one indices rat the the bar bar star indices', '((indices:A <2> one:*) | (cat:*))', 'MaxFragments=2,MaxWords=6,MinWords=2');
+><b>one</b> <b>cat</b> sky the books books ... books sky <b>cat</b> bar star
+%%
+SELECT ts_headline('english', 'bar the indices indices star bar dog supernovae dog dog the', '((sky:b* | books:cd) <2> the:cd)', 'MaxFragments=1');
+>bar the indices indices star bar dog supernovae dog dog the
+%%
+SELECT ts_headline('english', 'the supernovae sky bar supernovae the rat two star # ²..  5.ßa-b@c-d.e 
+  <xone books bar two bar star one dog books the bar two sky', 'dog', 'MaxFragments=1');
+>star # ²..  5.ßa-b@c-d.e 
+>  <xone books bar two bar star one <b>dog</b> books
+%%
+SELECT ts_headline('english', 'star bar bar sky cat rat the supernovae books -= foo indices the bar dog rat supernovae rat foo indices indices one cat indices sky cat cat cat bar bar', '(supernovae | (one | indices))', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+>indices <b>one</b> cat indices
+%%
+SELECT ts_headline('english', 'supernovae dog supernovae dog dog one star one supernovae indices bar sky sky books sky foo one foo one indices star supernovae cat dog bar one sky dog foo supernovae sky star dog books books indices the star two cat', '!(rat:b* <-> two:A)', 'MaxWords=8,MinWords=3');
+>supernovae dog supernovae
+%%
+SELECT ts_headline('english', 'bar star cat cat supernovae two foo rat supernovae indices sky dog rat foo dog rat star books bar sky two bar foo bar the books', '((indices <-> rat) & (foo:* & books))', 'MaxWords=8,MinWords=3');
+>bar star cat
+%%
+SELECT ts_headline('english', 'rat supernovae two sky dog foo indices dog one books sky books sky supernovae bar sky supernovae two rat sky bar two two bar sky one one sky supernovae foo star the foo', '((two:*))', 'MaxFragments=1');
+>supernovae <b>two</b> sky dog foo indices dog one books sky books sky supernovae bar sky supernovae <b>two</b> rat sky bar <b>two</b> <b>two</b> bar sky one one sky supernovae foo star
+%%
+SELECT ts_headline('english', 'indices bar the indices (x)indices rat star two star the the one foo supernovae one cat one one two rat cat cat indices two', '((indices:* <0> supernovae) | (the & supernovae:A))', 'MaxFragments=2,MaxWords=6,MinWords=2');
+>indices bar
+%%
+SELECT ts_headline('english', 'cat rat the indices the bar <ame@x.orgbooks supernovae foo books bar cat indices the cat', '(star | foo)', 'MaxWords=8,MinWords=3');
+><b>foo</b> books bar cat indices
+%%
+SELECT ts_headline('english', 'one foo dog rat star ß(x) a.b42dog star two indices dog supernovae indices one rat the supernovae one star indices', '((star <2> books:*))', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+>one
+%%
+SELECT ts_headline('english', 'books sky a foo- <?xml v?> x-y1foo-foo books dog the cat star books the cat foo cat rat foo rat star', '(dog:* | (rat))', 'MaxFragments=1');
+>books sky a foo-   x-y1foo-foo books <b>dog</b> the cat star books the cat foo cat <b>rat</b> foo <b>rat</b> star
+%%
+SELECT ts_headline('english', 'books star indices cat star the the supernovae two dog two one rat foo star rat books one foo', 'supernovae', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+>books
+%%
+SELECT ts_headline('english', 'sky dog sky star the two foo one books supernovae indices supernovae star foo dog the two bar indices two', '(!two & (supernovae | sky:A))', 'MaxFragments=3,MaxWords=4,MinWords=1,FragmentDelimiter=" | "');
+><b>sky</b>
+%%
+SELECT ts_headline('english', 'star bar two dog foo cat bar star foo star rat sky one supernovae dog one cat bar supernovae dog rat books star supernovae', 'two', 'MaxFragments=2,MaxWords=6,MinWords=2');
+>star bar <b>two</b>
+%%
+SELECT ts_headline('english', 'two dog one foo supernovae books dog star two one supernovae', '((star <2> one) & supernovae)', 'MaxFragments=1');
+>two dog <b>one</b> foo supernovae books dog <b>star</b> two <b>one</b> supernovae
+%%
+SELECT ts_headline('english', 'indices 4.242 star the the books cat sky star foo rat foo rat indices the one star star dog dog supernovae', 'rat', 'MaxFragments=1');
+>indices 4.242 star the the books cat sky star foo <b>rat</b> foo <b>rat</b> indices the one star star dog dog supernovae
+%%
+SELECT ts_headline('english', 'one cat sky foo two bar supernovae star rat foo the bar the', 'sky', 'MaxFragments=1');
+><b>sky</b> foo two bar supernovae star
+%%
+SELECT ts_headline('english', 'sky e file.txt # one indices star dog dog sky', '((dog:A) & (supernovae:cd & two))', 'ShortWord=0,MaxWords=5,MinWords=2,StartSel=[,StopSel=]');
+>sky e
+%%
+SELECT ts_headline('english', 'the foo <x € € a.b niño  / ÁRBOLstar indices indices two supernovae supernovae bar rat one bar sky dog dog indices books supernovae foo one cat one', '!(bar | star)', 'MaxWords=8,MinWords=3');
+>the foo <x
+%%
+SELECT ts_headline('english', 'foo sky one two cat foo one bar rat rat', '((sky:cd | sky:*) & (one <0> the:cd))', 'MaxWords=8,MinWords=3');
+>foo <b>sky</b>
+%%
+SELECT ts_headline('english', 'indices dog rat books foo books books rat foo indices foo cat dog the books one supernovae dog the indices indices sky dog', 'supernovae:*', 'MaxFragments=2,MaxWords=6,MinWords=2');
+>indices dog
+%%
+SELECT ts_headline('english', 'the the star bar rat one rat rat <a href="x y"> e a=b a=b  - 1.  sky indices the bar rat books books one the', 'supernovae:*', 'ShortWord=0,MaxWords=5,MinWords=2,StartSel=[,StopSel=]');
+>the the
+%%
+SELECT ts_headline('english', 'foo indices supernovae star 1e5 1.a a.5a.b.c:9/x  1.1.2.3 foo-bar 5. bar foo star rat the star the indices one one dog', '((the <2> the) | supernovae)', 'MaxFragments=2,MaxWords=6,MinWords=2');
+>foo indices
+%%
+SELECT ts_headline('english', 'bar bar bar bar bar foo star sky = x-y1Bar a  foo-bar bar, a.b.c:9/x  a.b  sky cat', '!(foo <2> cat)', 'MaxFragments=1');
+>bar bar bar bar bar <b>foo</b> star sky = x-y1Bar a  <b>foo</b>-bar bar, a.b.c
+%%
+SELECT ts_headline('english', 'supernovae foo foo rat dog cat', '!!dog', 'MaxWords=8,MinWords=3');
+>supernovae foo foo
+%%
+SELECT ts_rewrite('foo:*'::tsquery, '(indices:b* | cat:*)'::tsquery, 'supernovae:*'::tsquery);
+>'foo':*
+%%
+SELECT ts_rewrite('!star'::tsquery, '(the:cd <0> cat)'::tsquery, '((one | bar:*) <0> books)'::tsquery);
+>!'star'
+%%
+SELECT ts_rewrite('(two)'::tsquery, '(books:b* <2> books:cd)'::tsquery, '(indices:* <-> (bar <2> two))'::tsquery);
+>'two'
+%%
+SELECT ts_rewrite('indices:b*'::tsquery, '(sky:b*)'::tsquery, '!(one:b*)'::tsquery);
+>'indices':*B
+%%
+SELECT ts_rewrite('((rat:* <-> (foo:A <0> star)) | (!bar:A <2> (foo:cd & the)))'::tsquery, 'one:cd'::tsquery, '(indices & star:b*)'::tsquery);
+>!'bar':A <2> ( 'foo':CD & 'the' ) | 'rat':* <-> ( 'foo':A <0> 'star' )
+%%
+SELECT ts_rewrite('foo'::tsquery, '(foo | foo:*)'::tsquery, '((two) & (cat:b* <0> sky:*))'::tsquery);
+>'foo'
+%%
+SELECT ts_rewrite('books:cd'::tsquery, '(rat:* <0> rat)'::tsquery, '((rat:cd <0> foo) | (indices & star))'::tsquery);
+>'books':CD
+%%
+SELECT ts_rewrite('(!(dog:* <0> two:*) | indices:cd)'::tsquery, '!indices'::tsquery, '(!one:* <2> !bar:*)'::tsquery);
+>'indices':CD | !( 'dog':* <0> 'two':* )
+%%
+SELECT ts_rewrite('(!supernovae <-> rat)'::tsquery, '(supernovae:cd <-> the:cd)'::tsquery, '!(the:b* <2> rat)'::tsquery);
+>!'supernovae' <-> 'rat'
+%%
+SELECT ts_rewrite('!((star <2> star:b*) | !bar)'::tsquery, '(supernovae | sky)'::tsquery, '((the <-> the:b*) <0> (dog:A <-> indices:b*))'::tsquery);
+>!( !'bar' | 'star' <2> 'star':*B )
+%%
+SELECT ts_rewrite('indices'::tsquery, '(bar <-> star:cd)'::tsquery, '((dog:b* <-> foo) | the)'::tsquery);
+>'indices'
+%%
+SELECT ts_rewrite('sky:*'::tsquery, '!two'::tsquery, '!(bar <2> supernovae)'::tsquery);
+>'sky':*
+%%
+SELECT ts_rewrite('foo:b*'::tsquery, '!the:b*'::tsquery, '!(sky:cd <0> indices:A)'::tsquery);
+>'foo':*B
+%%
+SELECT ts_rewrite('(books:A & ((supernovae:A & dog:A)))'::tsquery, '!cat:*'::tsquery, '(!one & (supernovae))'::tsquery);
+>'books':A & 'supernovae':A & 'dog':A
+%%
+SELECT ts_rewrite('books:A'::tsquery, '(star:A)'::tsquery, '!(rat <-> dog)'::tsquery);
+>'books':A
+%%
+SELECT * FROM ts_parse('3722'::oid, 'a b');
+>1|a
+>12| 
+>1|b
+%%
+SELECT * FROM ts_parse('pg_catalog.default', 'a b');
+>1|a
+>12| 
+>1|b
+%%
+SELECT * FROM ts_parse('"default"', 'a b');
+>1|a
+>12| 
+>1|b
+%%
+SELECT * FROM ts_parse('nope', 'a b');
+!text search parser "nope" does not exist
+%%
+SELECT * FROM ts_parse('nope.x', 'a b');
+!schema "nope" does not exist
+%%
+SELECT * FROM ts_parse('a..b', 'a b');
+!invalid name syntax
+%%
+SELECT * FROM ts_parse('a.b.c', 'a b');
+!cross-database references are not implemented: a.b.c
+%%
+SELECT * FROM ts_token_type('3722'::oid);
+>1|asciiword|Word, all ASCII
+>2|word|Word, all letters
+>3|numword|Word, letters and digits
+>4|email|Email address
+>5|url|URL
+>6|host|Host
+>7|sfloat|Scientific notation
+>8|version|Version number
+>9|hword_numpart|Hyphenated word part, letters and digits
+>10|hword_part|Hyphenated word part, all letters
+>11|hword_asciipart|Hyphenated word part, all ASCII
+>12|blank|Space symbols
+>13|tag|XML tag
+>14|protocol|Protocol head
+>15|numhword|Hyphenated word, letters and digits
+>16|asciihword|Hyphenated word, all ASCII
+>17|hword|Hyphenated word, all letters
+>18|url_path|URL path
+>19|file|File or path name
+>20|float|Decimal notation
+>21|int|Signed integer
+>22|uint|Unsigned integer
+>23|entity|XML entity
+%%
+SELECT * FROM ts_token_type('11'::oid);
+!cache lookup failed for text search parser 11
+%%
+SELECT to_tsvector('foo bars the cat');
+>'bar':2 'cat':4 'foo':1
+%%
+SELECT 'foo bars'::text @@ 'bar'::text;
+>t
+%%
+SELECT 'foo bars'::text @@ 'bar'::tsquery;
+>t
+%%
+SELECT ts_headline('foo bar baz', 'bar'::tsquery);
+>foo <b>bar</b> baz
+%%
+SELECT ts_headline('foo bar baz', 'bar'::tsquery, 'StartSel=<');
+>foo <bar</b> baz
+%%
+SELECT ts_headline('english', 'a', 'a'::tsquery, 'x=1');
+!unrecognized headline parameter: "x"
+%%
+SELECT ts_headline('english', 'a', 'a'::tsquery, 'MaxWords=q');
+!invalid input syntax for type integer: "q"
+%%
+SELECT ts_headline('english', 'a', 'a'::tsquery, 'MaxWords=3');
+!MinWords must be less than MaxWords
+%%
+SELECT ts_headline('english', 'a', 'a'::tsquery, 'MinWords=0');
+!MinWords must be positive
+%%
+SELECT ts_headline('english', 'a', 'a'::tsquery, 'ShortWord=-1');
+!ShortWord must be >= 0
+%%
+SELECT ts_headline('english', 'a', 'a'::tsquery, 'MaxFragments=-1');
+!MaxFragments must be >= 0
+%%
+SELECT ts_headline('english', '', 'a'::tsquery);
+>
+%%
+SELECT ts_headline('english', 'the cat', ''::tsquery);
+>the cat
+%%
+SELECT json_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::json, '"all"');
+>'2':11 '3':20 '4.5':22 'b':7 'book':18 'c':15 'cat':3 'd':16 'dog':5 'one':9 'true':13
+%%
+SELECT json_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::json, '["string","numeric"]');
+>'2':8 '4.5':12 'book':10 'cat':2 'dog':4 'one':6
+%%
+SELECT json_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::json, '["key"]');
+>'3':7 'b':2 'c':4 'd':5
+%%
+SELECT json_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::json, '"boolean"');
+>'true':1
+%%
+SELECT json_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::json, '[]');
+>
+%%
+SELECT json_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::json, '"x"');
+!wrong flag in flag array: "x" HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+%%
+SELECT json_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::json, '{}');
+!wrong flag type, only arrays and scalars are allowed
+%%
+SELECT json_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::json, 'null');
+!flag array element is not a string HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+%%
+SELECT json_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::json, '[1]');
+!flag array element is not a string HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+%%
+SELECT json_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::json, '"key"');
+>'3':7 'b':2 'c':4 'd':5
+%%
+SELECT to_tsvector('{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::json);
+>'book':8 'cat':2 'dog':4 'one':6
+%%
+SELECT ts_headline('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::json, 'cat | book'::tsquery, 'StartSel=", StopSel=\"');
+>{"a":"the , StopSel=\\cats</b> and dogs","b":["one",2,true,null,{"c d":", StopSel=\\books</b>"}],"3":4.5}
+%%
+SELECT ts_headline('{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::json, 'cat | book'::tsquery);
+>{"a":"the <b>cats</b> and dogs","b":["one",2,true,null,{"c d":"<b>books</b>"}],"3":4.5}
+%%
+SELECT ts_headline('"cats"'::json, 'cat'::tsquery, 'StartSel=<');
+>"<cats</b>"
+%%
+SELECT jsonb_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::jsonb, '"all"');
+>'2':15 '3':1 '4.5':3 'b':11 'book':22 'c':19 'cat':7 'd':20 'dog':9 'one':13 'true':17
+%%
+SELECT jsonb_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::jsonb, '["string","numeric"]');
+>'2':10 '4.5':1 'book':12 'cat':4 'dog':6 'one':8
+%%
+SELECT jsonb_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::jsonb, '["key"]');
+>'3':1 'b':4 'c':6 'd':7
+%%
+SELECT jsonb_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::jsonb, '"boolean"');
+>'true':1
+%%
+SELECT jsonb_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::jsonb, '[]');
+>
+%%
+SELECT jsonb_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::jsonb, '"x"');
+!wrong flag in flag array: "x" HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+%%
+SELECT jsonb_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::jsonb, '{}');
+!wrong flag type, only arrays and scalars are allowed
+%%
+SELECT jsonb_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::jsonb, 'null');
+!flag array element is not a string HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+%%
+SELECT jsonb_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::jsonb, '[1]');
+!flag array element is not a string HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+%%
+SELECT jsonb_to_tsvector('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::jsonb, '"key"');
+>'3':1 'b':4 'c':6 'd':7
+%%
+SELECT to_tsvector('{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::jsonb);
+>'book':8 'cat':2 'dog':4 'one':6
+%%
+SELECT ts_headline('english', '{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::jsonb, 'cat | book'::tsquery, 'StartSel=", StopSel=\"');
+>{"3": 4.5, "a": "the , StopSel=\\cats</b> and dogs", "b": ["one", 2, true, null, {"c d": ", StopSel=\\books</b>"}]}
+%%
+SELECT ts_headline('{"a": "the cats and dogs", "b": ["one", 2, true, null, {"c d": "books"}], "3": 4.5}'::jsonb, 'cat | book'::tsquery);
+>{"3": 4.5, "a": "the <b>cats</b> and dogs", "b": ["one", 2, true, null, {"c d": "<b>books</b>"}]}
+%%
+SELECT ts_headline('"cats"'::jsonb, 'cat'::tsquery, 'StartSel=<');
+>"<cats</b>"

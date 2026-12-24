@@ -1,0 +1,618 @@
+# simple statements
+> Q rows 3
+< T n:23
+< D 1
+< D 2
+< D 3
+< C SELECT 3
+< Z I
+> Q
+< I
+< Z I
+> Q show work_mem
+< T work_mem:25
+< D 4MB
+< C SHOW
+< Z I
+> Q fail
+< E ERROR 42703 column "x" does not exist
+< Z I
+> Q boom
+< E ERROR 22012 division by zero
+< Z I
+> Q burst
+< T n:23
+< D 1
+< D 2
+< E ERROR 22012 division by zero
+< Z I
+> Q nonsense
+< E ERROR 42601 syntax error at or near "nonsense"
+< Z I
+
+# several statements are one transaction
+> Q rows 1; rows 2
+< T n:23
+< D 1
+< C SELECT 1
+< T n:23
+< D 1
+< D 2
+< C SELECT 2
+< Z I
+> Q set work_mem to '1MB'; fail; rows 1
+< C SET
+< E ERROR 42703 column "x" does not exist
+< Z I
+> Q show work_mem
+< T work_mem:25
+< D 4MB
+< C SHOW
+< Z I
+> Q set work_mem to '2MB'; commit; fail
+< C SET
+< N WARNING 25P01 there is no transaction in progress
+< C COMMIT
+< E ERROR 42703 column "x" does not exist
+< Z I
+> Q show work_mem
+< T work_mem:25
+< D 2MB
+< C SHOW
+< Z I
+> Q begin; rows 1; commit; rows 2
+< C BEGIN
+< T n:23
+< D 1
+< C SELECT 1
+< C COMMIT
+< T n:23
+< D 1
+< D 2
+< C SELECT 2
+< Z I
+
+# a block that fails
+> Q commit
+< N WARNING 25P01 there is no transaction in progress
+< C COMMIT
+< Z I
+> Q rollback
+< N WARNING 25P01 there is no transaction in progress
+< C ROLLBACK
+< Z I
+> Q begin
+< C BEGIN
+< Z T
+> Q begin
+< N WARNING 25001 there is already a transaction in progress
+< C BEGIN
+< Z T
+> Q rows 1
+< T n:23
+< D 1
+< C SELECT 1
+< Z T
+> Q fail
+< E ERROR 42703 column "x" does not exist
+< Z E
+> Q rows 1
+< E ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+< Z E
+> Q show work_mem
+< E ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+< Z E
+> Q commit
+< C ROLLBACK
+< Z I
+> Q rows 1
+< T n:23
+< D 1
+< C SELECT 1
+< Z I
+
+# savepoints
+> Q savepoint a
+< E ERROR 25P01 SAVEPOINT can only be used in transaction blocks
+< Z I
+> Q begin
+< C BEGIN
+< Z T
+> Q set work_mem to '1MB'
+< C SET
+< Z T
+> Q savepoint a
+< C SAVEPOINT
+< Z T
+> Q set work_mem to '2MB'
+< C SET
+< Z T
+> Q fail
+< E ERROR 42703 column "x" does not exist
+< Z E
+> Q rollback to a
+< C ROLLBACK
+< Z T
+> Q show work_mem
+< T work_mem:25
+< D 1MB
+< C SHOW
+< Z T
+> Q release a
+< C RELEASE
+< Z T
+> Q release a
+< E ERROR 3B001 savepoint "a" does not exist
+< Z E
+> Q rollback
+< C ROLLBACK
+< Z I
+> Q show work_mem
+< T work_mem:25
+< D 4MB
+< C SHOW
+< Z I
+
+# the extended protocol
+> P - rows 3
+> D S -
+> B - -
+> D P -
+> E - 0
+> S
+< 1
+< t
+< T n:23
+< 2
+< T n:23
+< D 1
+< D 2
+< D 3
+< C SELECT 3
+< Z I
+> P s rows $1
+> D S s
+> B p s 5
+> E p 2
+> E p 2
+> E p 2
+> S
+< 1
+< t 23
+< T n:23
+< 2
+< D 1
+< D 2
+< s
+< D 3
+< D 4
+< s
+< D 5
+< C SELECT 1
+< Z I
+> E p 0
+> S
+< E ERROR 34000 portal "p" does not exist
+< Z I
+> C S s
+> C S s
+> C P nobody
+> B - s 1
+> S
+< 3
+< 3
+< 3
+< E ERROR 26000 prepared statement "s" does not exist
+< Z I
+> P -
+> B - -
+> D S -
+> D P -
+> E - 0
+> S
+< 1
+< 2
+< t
+< n
+< n
+< I
+< Z I
+
+# an error skips up to the next sync
+> P - fail
+> B - -
+> E - 0
+> S
+< E ERROR 42703 column "x" does not exist
+< Z I
+> P - rows 1
+> B - -
+> E - 0
+> P - fail
+> E - 0
+> C S x
+> S
+< 1
+< 2
+< D 1
+< C SELECT 1
+< E ERROR 42703 column "x" does not exist
+< Z I
+> P - rows 1; rows 2
+> S
+< E ERROR 42601 cannot insert multiple commands into a prepared statement
+< Z I
+> P s rows 1
+> P s rows 2
+> S
+< 1
+< E ERROR 42P05 prepared statement "s" already exists
+< Z I
+> B - s 1
+> S
+< E ERROR 08P01 bind message supplies 1 parameters, but prepared statement "s" requires 0
+< Z I
+> B - nobody
+> S
+< E ERROR 26000 prepared statement "nobody" does not exist
+< Z I
+> E nobody 0
+> S
+< E ERROR 34000 portal "nobody" does not exist
+< Z I
+> D P nobody
+> S
+< E ERROR 34000 portal "nobody" does not exist
+< Z I
+> P - rows $1
+> B - - x
+> S
+< 1
+< E ERROR 22P02 invalid input syntax for type integer: "x" @ unnamed portal parameter $1 = '...'
+< Z I
+> B - - 2
+> E - 0
+> S
+< 2
+< D 1
+< D 2
+< C SELECT 2
+< Z I
+
+# statements up to a sync are one transaction
+> P - set work_mem to '1MB'
+> B - -
+> E - 0
+> P - fail
+> S
+< 1
+< 2
+< C SET
+< E ERROR 42703 column "x" does not exist
+< Z I
+> Q show work_mem
+< T work_mem:25
+< D 4MB
+< C SHOW
+< Z I
+> P - set work_mem to '1MB'
+> B - -
+> E - 0
+> S
+< 1
+< 2
+< C SET
+< Z I
+> Q show work_mem
+< T work_mem:25
+< D 1MB
+< C SHOW
+< Z I
+> P - begin
+> B - -
+> E - 0
+> S
+< 1
+< 2
+< C BEGIN
+< Z T
+> P - rows 1
+> B q -
+> E q 0
+> S
+< 1
+< 2
+< D 1
+< C SELECT 1
+< Z T
+> E q 0
+> S
+< C SELECT 0
+< Z T
+> P - commit
+> B - -
+> E - 0
+> S
+< 1
+< 2
+< C COMMIT
+< Z I
+
+# cursors
+> Q declare c cursor for rows 5
+< E ERROR 25P01 DECLARE CURSOR can only be used in transaction blocks
+< Z I
+> Q begin
+< C BEGIN
+< Z T
+> Q declare c cursor for rows 5
+< C DECLARE CURSOR
+< Z T
+> Q declare c cursor for rows 5
+< E ERROR 42P03 cursor "c" already exists
+< Z E
+> Q rollback
+< C ROLLBACK
+< Z I
+> Q begin
+< C BEGIN
+< Z T
+> Q declare c cursor for rows 5
+< C DECLARE CURSOR
+< Z T
+> Q fetch 2 from c
+< T n:23
+< D 1
+< D 2
+< C FETCH 2
+< Z T
+> Q fetch backward 1 from c
+< T n:23
+< D 1
+< C FETCH 1
+< Z T
+> Q fetch 0 from c
+< T n:23
+< D 1
+< C FETCH 1
+< Z T
+> Q move 2 from c
+< C MOVE 2
+< Z T
+> Q fetch all from c
+< T n:23
+< D 4
+< D 5
+< C FETCH 2
+< Z T
+> Q fetch 1 from c
+< T n:23
+< C FETCH 0
+< Z T
+> Q fetch backward 2 from c
+< T n:23
+< D 5
+< D 4
+< C FETCH 2
+< Z T
+> Q fetch first from c
+< T n:23
+< D 1
+< C FETCH 1
+< Z T
+> Q fetch last from c
+< T n:23
+< D 5
+< C FETCH 1
+< Z T
+> Q fetch absolute 2 from c
+< T n:23
+< D 2
+< C FETCH 1
+< Z T
+> Q fetch relative 2 from c
+< T n:23
+< D 4
+< C FETCH 1
+< Z T
+> Q fetch absolute -1 from c
+< T n:23
+< D 5
+< C FETCH 1
+< Z T
+> Q fetch prior from c
+< T n:23
+< D 4
+< C FETCH 1
+< Z T
+> Q close c
+< C CLOSE CURSOR
+< Z T
+> Q close c
+< E ERROR 34000 cursor "c" does not exist
+< Z E
+> Q commit
+< C ROLLBACK
+< Z I
+
+# cursors that only go forward
+> Q begin
+< C BEGIN
+< Z T
+> Q declare c no scroll cursor for rows 5
+< C DECLARE CURSOR
+< Z T
+> Q fetch 2 from c
+< T n:23
+< D 1
+< D 2
+< C FETCH 2
+< Z T
+> Q fetch backward 1 from c
+< E ERROR 55000 cursor can only scan forward | Declare it with SCROLL option to enable backward scan.
+< Z E
+> Q rollback
+< C ROLLBACK
+< Z I
+
+# cursors that stay
+> Q declare c cursor with hold for rows 5
+< C DECLARE CURSOR
+< Z I
+> Q fetch 2 from c
+< T n:23
+< D 1
+< D 2
+< C FETCH 2
+< Z I
+> Q fetch prior from c
+< T n:23
+< D 1
+< C FETCH 1
+< Z I
+> Q begin
+< C BEGIN
+< Z T
+> Q declare d scroll cursor with hold for rows 4
+< C DECLARE CURSOR
+< Z T
+> Q fetch 3 from d
+< T n:23
+< D 1
+< D 2
+< D 3
+< C FETCH 3
+< Z T
+> Q commit
+< C COMMIT
+< Z I
+> Q fetch 2 from d
+< T n:23
+< D 4
+< C FETCH 1
+< Z I
+> Q fetch backward 3 from d
+< T n:23
+< D 4
+< D 3
+< D 2
+< C FETCH 3
+< Z I
+> Q begin
+< C BEGIN
+< Z T
+> Q declare e cursor with hold for rows 4
+< C DECLARE CURSOR
+< Z T
+> Q rollback
+< C ROLLBACK
+< Z I
+> Q fetch 1 from e
+< E ERROR 34000 cursor "e" does not exist
+< Z I
+> Q close all
+< C CLOSE CURSOR ALL
+< Z I
+> Q fetch 1 from c
+< E ERROR 34000 cursor "c" does not exist
+< Z I
+
+# prepared statements
+> Q prepare p as rows 2
+< C PREPARE
+< Z I
+> Q prepare p as rows 2
+< E ERROR 42P05 prepared statement "p" already exists
+< Z I
+> Q execute p
+< T n:23
+< D 1
+< D 2
+< C SELECT 2
+< Z I
+> Q prepare q(int) as rows $1
+< C PREPARE
+< Z I
+> Q execute q(3)
+< T n:23
+< D 1
+< D 2
+< D 3
+< C SELECT 3
+< Z I
+> Q execute q
+< E ERROR 42601 wrong number of parameters for prepared statement "q" | Expected 1 parameters but got 0.
+< Z I
+> Q execute q(1, 2)
+< E ERROR 42601 wrong number of parameters for prepared statement "q" | Expected 1 parameters but got 2.
+< Z I
+> Q deallocate p
+< C DEALLOCATE
+< Z I
+> Q execute p
+< E ERROR 26000 prepared statement "p" does not exist
+< Z I
+> Q deallocate p
+< E ERROR 26000 prepared statement "p" does not exist
+< Z I
+> Q deallocate all
+< C DEALLOCATE ALL
+< Z I
+> Q execute q(1)
+< E ERROR 26000 prepared statement "q" does not exist
+< Z I
+
+# the client is told of the variables that changed
+> Q set application_name to 'x'
+< C SET
+< S application_name x
+< Z I
+> Q set application_name to 'x'
+< C SET
+< Z I
+> Q begin
+< C BEGIN
+< Z T
+> Q set application_name to 'y'
+< C SET
+< S application_name y
+< Z T
+> Q rollback
+< C ROLLBACK
+< S application_name x
+< Z I
+> Q begin; set local datestyle to 'german'; commit
+< C BEGIN
+< C SET
+< C COMMIT
+< Z I
+> Q set local work_mem to '1MB'
+< N WARNING 25P01 SET LOCAL can only be used in transaction blocks
+< C SET
+< Z I
+> Q reset application_name
+< C RESET
+< S application_name
+< Z I
+> Q set session characteristics as transaction read only
+< C SET
+< S default_transaction_read_only on
+< Z I
+> Q show default_transaction_read_only
+< T default_transaction_read_only:25
+< D on
+< C SHOW
+< Z I
+
+# messages are sent when they are asked for
+> P - rows 1
+> H
+< 1
+> B - -
+> E - 0
+> H
+< 2
+< D 1
+< C SELECT 1
+> S
+< Z I

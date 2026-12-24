@@ -1,0 +1,266 @@
+// Rows, lists and CASE.
+
+%type <List> row
+row
+    : ROW '(' expr_list ')' { $3 }
+    | ROW '(' ')' { Vec::new() }
+    | '(' expr_list ',' a_expr ')' { append($2, $4.unwrap_or_default()) }
+    ;
+
+%type <List> explicit_row
+explicit_row
+    : ROW '(' expr_list ')' { $3 }
+    | ROW '(' ')' { Vec::new() }
+    ;
+
+%type <List> implicit_row
+implicit_row
+    : '(' expr_list ',' a_expr ')' { append($2, $4.unwrap_or_default()) }
+    ;
+
+%type <Int> sub_type
+sub_type
+    : ANY { SubLinkType::AnySublink as i32 }
+    | SOME { SubLinkType::AnySublink as i32 }
+    | ALL { SubLinkType::AllSublink as i32 }
+    ;
+
+%type <Str> all_Op
+all_Op
+    : Op { $1 }
+    | MathOp { $1 }
+    ;
+
+%type <Str> MathOp
+MathOp
+    : '+' { Some("+".to_owned()) }
+    | '-' { Some("-".to_owned()) }
+    | '*' { Some("*".to_owned()) }
+    | '/' { Some("/".to_owned()) }
+    | '%' { Some("%".to_owned()) }
+    | '^' { Some("^".to_owned()) }
+    | '<' { Some("<".to_owned()) }
+    | '>' { Some(">".to_owned()) }
+    | '=' { Some("=".to_owned()) }
+    | LESS_EQUALS { Some("<=".to_owned()) }
+    | GREATER_EQUALS { Some(">=".to_owned()) }
+    | NOT_EQUALS { Some("<>".to_owned()) }
+    ;
+
+%type <List> qual_Op
+qual_Op
+    : Op { vec![string($1)] }
+    | OPERATOR '(' any_operator ')' { $3 }
+    ;
+
+%type <List> qual_all_Op
+qual_all_Op
+    : all_Op { vec![string($1)] }
+    | OPERATOR '(' any_operator ')' { $3 }
+    ;
+
+%type <List> subquery_Op
+subquery_Op
+    : all_Op { vec![string($1)] }
+    | OPERATOR '(' any_operator ')' { $3 }
+    | LIKE { vec![Node::string("~~")] }
+    | NOT_LA LIKE { vec![Node::string("!~~")] }
+    | ILIKE { vec![Node::string("~~*")] }
+    | NOT_LA ILIKE { vec![Node::string("!~~*")] }
+    ;
+
+%type <List> expr_list
+expr_list
+    : a_expr { vec![$1.unwrap_or_default()] }
+    | expr_list ',' a_expr { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <List> func_arg_list
+func_arg_list
+    : func_arg_expr { vec![$1.unwrap_or_default()] }
+    | func_arg_list ',' func_arg_expr { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <Node> func_arg_expr
+func_arg_expr
+    : a_expr { $1 }
+    | param_name COLON_EQUALS a_expr
+        { Some(NamedArgExpr { name: $1, arg: $3, argnumber: -1, location: @1 }.into()) }
+    | param_name EQUALS_GREATER a_expr
+        { Some(NamedArgExpr { name: $1, arg: $3, argnumber: -1, location: @1 }.into()) }
+    ;
+
+%type <List> func_arg_list_opt
+func_arg_list_opt
+    : func_arg_list { $1 }
+    | %empty { Vec::new() }
+    ;
+
+%type <List> type_list
+type_list
+    : Typename { vec![elem($1)] }
+    | type_list ',' Typename { append($1, elem($3)) }
+    ;
+
+%type <Node> array_expr
+array_expr
+    : '[' expr_list ']' { a_array_expr($2, @1, @3) }
+    | '[' array_expr_list ']' { a_array_expr($2, @1, @3) }
+    | '[' ']' { a_array_expr(Vec::new(), @1, @2) }
+    ;
+
+%type <List> array_expr_list
+array_expr_list
+    : array_expr { vec![$1.unwrap_or_default()] }
+    | array_expr_list ',' array_expr { append($1, $3.unwrap_or_default()) }
+    ;
+
+%type <List> extract_list
+extract_list
+    : extract_arg FROM a_expr { vec![string_const($1, @1).unwrap_or_default(), $3.unwrap_or_default()] }
+    ;
+
+%type <Str> extract_arg
+extract_arg
+    : IDENT { $1 }
+    | YEAR_P { Some("year".to_owned()) }
+    | MONTH_P { Some("month".to_owned()) }
+    | DAY_P { Some("day".to_owned()) }
+    | HOUR_P { Some("hour".to_owned()) }
+    | MINUTE_P { Some("minute".to_owned()) }
+    | SECOND_P { Some("second".to_owned()) }
+    | Sconst { $1 }
+    ;
+
+%type <Str> unicode_normal_form
+unicode_normal_form
+    : NFC { Some("NFC".to_owned()) }
+    | NFD { Some("NFD".to_owned()) }
+    | NFKC { Some("NFKC".to_owned()) }
+    | NFKD { Some("NFKD".to_owned()) }
+    ;
+
+%type <List> overlay_list
+overlay_list
+    : a_expr PLACING a_expr FROM a_expr FOR a_expr
+        {
+            vec![
+                $1.unwrap_or_default(),
+                $3.unwrap_or_default(),
+                $5.unwrap_or_default(),
+                $7.unwrap_or_default(),
+            ]
+        }
+    | a_expr PLACING a_expr FROM a_expr
+        { vec![$1.unwrap_or_default(), $3.unwrap_or_default(), $5.unwrap_or_default()] }
+    ;
+
+%type <List> position_list
+position_list
+    : b_expr IN_P b_expr { vec![$3.unwrap_or_default(), $1.unwrap_or_default()] }
+    ;
+
+%type <List> substr_list
+substr_list
+    : a_expr FROM a_expr FOR a_expr
+        { vec![$1.unwrap_or_default(), $3.unwrap_or_default(), $5.unwrap_or_default()] }
+    | a_expr FOR a_expr FROM a_expr
+        { vec![$1.unwrap_or_default(), $5.unwrap_or_default(), $3.unwrap_or_default()] }
+    | a_expr FROM a_expr { vec![$1.unwrap_or_default(), $3.unwrap_or_default()] }
+    | a_expr FOR a_expr
+        {
+            vec![
+                $1.unwrap_or_default(),
+                int_const(1, -1).unwrap_or_default(),
+                type_cast($3, Some(Box::new(system_type_name("int4"))), -1).unwrap_or_default(),
+            ]
+        }
+    | a_expr SIMILAR a_expr ESCAPE a_expr
+        { vec![$1.unwrap_or_default(), $3.unwrap_or_default(), $5.unwrap_or_default()] }
+    ;
+
+%type <List> trim_list
+trim_list
+    : a_expr FROM expr_list { append($3, $1.unwrap_or_default()) }
+    | FROM expr_list { $2 }
+    | expr_list { $1 }
+    ;
+
+%type <Node> case_expr
+case_expr
+    : CASE case_arg when_clause_list case_default END_P
+        {
+            Some(
+                CaseExpr {
+                    casetype: Oid::INVALID,
+                    arg: $2,
+                    args: $3,
+                    defresult: $4,
+                    location: @1,
+                    ..CaseExpr::default()
+                }
+                .into(),
+            )
+        }
+    ;
+
+%type <List> when_clause_list
+when_clause_list
+    : when_clause { vec![$1.unwrap_or_default()] }
+    | when_clause_list when_clause { append($1, $2.unwrap_or_default()) }
+    ;
+
+%type <Node> when_clause
+when_clause
+    : WHEN a_expr THEN a_expr { Some(CaseWhen { expr: $2, result: $4, location: @1 }.into()) }
+    ;
+
+%type <Node> case_default
+case_default
+    : ELSE a_expr { $2 }
+    | %empty { None }
+    ;
+
+%type <Node> case_arg
+case_arg
+    : a_expr { $1 }
+    | %empty { None }
+    ;
+
+%type <Node> columnref
+columnref
+    : ColId { p.column_ref($1, Vec::new(), @1)? }
+    | ColId indirection { p.column_ref($1, $2, @1)? }
+    ;
+
+%type <Node> indirection_el
+indirection_el
+    : '.' attr_name { Some(string($2)) }
+    | '.' '*' { Some(A_Star::default().into()) }
+    | '[' a_expr ']' { Some(A_Indices { uidx: $2, ..A_Indices::default() }.into()) }
+    | '[' opt_slice_bound ':' opt_slice_bound ']'
+        { Some(A_Indices { is_slice: true, lidx: $2, uidx: $4 }.into()) }
+    ;
+
+%type <Node> opt_slice_bound
+opt_slice_bound
+    : a_expr { $1 }
+    | %empty { None }
+    ;
+
+%type <List> indirection
+indirection
+    : indirection_el { vec![$1.unwrap_or_default()] }
+    | indirection indirection_el { append($1, $2.unwrap_or_default()) }
+    ;
+
+%type <List> opt_indirection
+opt_indirection
+    : %empty { Vec::new() }
+    | opt_indirection indirection_el { append($1, $2.unwrap_or_default()) }
+    ;
+
+opt_asymmetric
+    : ASYMMETRIC
+    | %empty
+    ;

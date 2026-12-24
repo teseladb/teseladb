@@ -1,0 +1,870 @@
+> \role g_1
+> \role g_2
+> \role g_3
+> create schema lane2;
+> grant usage, create on schema lane to g_1, g_2, g_3;
+> grant usage, create on schema lane2 to g_1, g_2, g_3;
+> CREATE OPERATOR FAMILY alt_opf1 USING hash;
+> CREATE OPERATOR FAMILY alt_opf2 USING hash;
+> ALTER OPERATOR FAMILY alt_opf1 USING hash OWNER TO g_1;
+> ALTER OPERATOR FAMILY alt_opf2 USING hash OWNER TO g_1;
+> CREATE OPERATOR CLASS alt_opc1 FOR TYPE uuid USING hash AS STORAGE uuid;
+> CREATE OPERATOR CLASS alt_opc2 FOR TYPE uuid USING hash AS STORAGE uuid;
+> ALTER OPERATOR CLASS alt_opc1 USING hash OWNER TO g_1;
+> ALTER OPERATOR CLASS alt_opc2 USING hash OWNER TO g_1;
+> \as g_1
+> ALTER OPERATOR FAMILY alt_opf1 USING hash RENAME TO alt_opf2;
+ERROR:  operator family "alt_opf2" for access method "hash" already exists in schema "lane"
+> ALTER OPERATOR FAMILY alt_opf1 USING hash RENAME TO alt_opf3;
+> ALTER OPERATOR FAMILY alt_opf2 USING hash OWNER TO g_2;
+ERROR:  must be able to SET ROLE "g_2"
+> ALTER OPERATOR FAMILY alt_opf2 USING hash OWNER TO g_3;
+ERROR:  must be able to SET ROLE "g_3"
+> ALTER OPERATOR FAMILY alt_opf2 USING hash SET SCHEMA lane2;
+> ALTER OPERATOR CLASS alt_opc1 USING hash RENAME TO alt_opc2;
+ERROR:  operator class "alt_opc2" for access method "hash" already exists in schema "lane"
+> ALTER OPERATOR CLASS alt_opc1 USING hash RENAME TO alt_opc3;
+> ALTER OPERATOR CLASS alt_opc2 USING hash OWNER TO g_2;
+ERROR:  must be able to SET ROLE "g_2"
+> ALTER OPERATOR CLASS alt_opc2 USING hash OWNER TO g_3;
+ERROR:  must be able to SET ROLE "g_3"
+> ALTER OPERATOR CLASS alt_opc2 USING hash SET SCHEMA lane2;
+> \as
+> CREATE OPERATOR FAMILY alt_opf1 USING hash;
+> CREATE OPERATOR FAMILY alt_opf2 USING hash;
+> ALTER OPERATOR FAMILY alt_opf1 USING hash OWNER TO g_2;
+> ALTER OPERATOR FAMILY alt_opf2 USING hash OWNER TO g_2;
+> CREATE OPERATOR CLASS alt_opc1 FOR TYPE macaddr USING hash AS STORAGE macaddr;
+> CREATE OPERATOR CLASS alt_opc2 FOR TYPE macaddr USING hash AS STORAGE macaddr;
+> ALTER OPERATOR CLASS alt_opc1 USING hash OWNER TO g_2;
+> ALTER OPERATOR CLASS alt_opc2 USING hash OWNER TO g_2;
+> \as g_2
+> ALTER OPERATOR FAMILY alt_opf3 USING hash RENAME TO alt_opf4;
+ERROR:  must be owner of operator family alt_opf3
+> ALTER OPERATOR FAMILY alt_opf1 USING hash RENAME TO alt_opf4;
+> ALTER OPERATOR FAMILY alt_opf3 USING hash OWNER TO g_2;
+ERROR:  must be owner of operator family alt_opf3
+> ALTER OPERATOR FAMILY alt_opf2 USING hash OWNER TO g_3;
+ERROR:  must be able to SET ROLE "g_3"
+> ALTER OPERATOR FAMILY alt_opf3 USING hash SET SCHEMA lane2;
+ERROR:  must be owner of operator family alt_opf3
+> ALTER OPERATOR FAMILY alt_opf2 USING hash SET SCHEMA lane2;
+ERROR:  operator family "alt_opf2" for access method "hash" already exists in schema "lane2"
+> ALTER OPERATOR CLASS alt_opc3 USING hash RENAME TO alt_opc4;
+ERROR:  must be owner of operator class alt_opc3
+> ALTER OPERATOR CLASS alt_opc1 USING hash RENAME TO alt_opc4;
+> ALTER OPERATOR CLASS alt_opc3 USING hash OWNER TO g_2;
+ERROR:  must be owner of operator class alt_opc3
+> ALTER OPERATOR CLASS alt_opc2 USING hash OWNER TO g_3;
+ERROR:  must be able to SET ROLE "g_3"
+> ALTER OPERATOR CLASS alt_opc3 USING hash SET SCHEMA lane2;
+ERROR:  must be owner of operator class alt_opc3
+> ALTER OPERATOR CLASS alt_opc2 USING hash SET SCHEMA lane2;
+ERROR:  operator class "alt_opc2" for access method "hash" already exists in schema "lane2"
+> \as
+> select nspname, opfname, amname, case when opfowner = 10 then 'super' else opfowner::regrole::text end from pg_opfamily o join pg_am m on opfmethod = m.oid join pg_namespace n on n.oid = opfnamespace where nspname like 'lane%' order by 1, 2;
+lane|alt_opc1|hash|super
+lane|alt_opc2|hash|super
+lane|alt_opf2|hash|g_2
+lane|alt_opf3|hash|g_1
+lane|alt_opf4|hash|g_2
+lane2|alt_opf2|hash|g_1
+> select nspname, opcname, amname, case when opcowner = 10 then 'super' else opcowner::regrole::text end, opcfamily::text = '0', opcintype::regtype, opcdefault, opckeytype::regtype from pg_opclass o join pg_am m on opcmethod = m.oid join pg_namespace n on n.oid = opcnamespace where nspname like 'lane%' order by 1, 2;
+lane|alt_opc2|hash|g_2|f|macaddr|f|-
+lane|alt_opc3|hash|g_1|f|uuid|f|-
+lane|alt_opc4|hash|g_2|f|macaddr|f|-
+lane2|alt_opc2|hash|g_1|f|uuid|f|-
+> CREATE OPERATOR FAMILY alt_opf4 USING btree;
+> ALTER OPERATOR FAMILY alt_opf4 USING btree ADD
+>   OPERATOR 1 < (int4, int2) ,
+>   OPERATOR 2 <= (int4, int2) ,
+>   OPERATOR 3 = (int4, int2) ,
+>   OPERATOR 4 >= (int4, int2) ,
+>   OPERATOR 5 > (int4, int2) ,
+>   FUNCTION 1 btint42cmp(int4, int2);
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+integer|smallint|1|s|<(integer,smallint)|
+integer|smallint|2|s|<=(integer,smallint)|
+integer|smallint|3|s|=(integer,smallint)|
+integer|smallint|4|s|>=(integer,smallint)|
+integer|smallint|5|s|>(integer,smallint)|
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+integer|smallint|1|btint42cmp
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+function 1 (integer, smallint) of operator family alt_opf4 for access method btree: btint42cmp(integer,smallint)|operator family alt_opf4 for access method btree|a
+operator 1 (integer, smallint) of operator family alt_opf4 for access method btree: <(integer,smallint)|operator family alt_opf4 for access method btree|a
+operator 2 (integer, smallint) of operator family alt_opf4 for access method btree: <=(integer,smallint)|operator family alt_opf4 for access method btree|a
+operator 3 (integer, smallint) of operator family alt_opf4 for access method btree: =(integer,smallint)|operator family alt_opf4 for access method btree|a
+operator 4 (integer, smallint) of operator family alt_opf4 for access method btree: >=(integer,smallint)|operator family alt_opf4 for access method btree|a
+operator 5 (integer, smallint) of operator family alt_opf4 for access method btree: >(integer,smallint)|operator family alt_opf4 for access method btree|a
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method btree|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+> ALTER OPERATOR FAMILY alt_opf4 USING btree DROP
+>   OPERATOR 1 (int4, int2) ,
+>   OPERATOR 2 (int4, int2) ,
+>   OPERATOR 3 (int4, int2) ,
+>   OPERATOR 4 (int4, int2) ,
+>   OPERATOR 5 (int4, int2) ,
+>   FUNCTION 1 (int4, int2) ;
+> DROP OPERATOR FAMILY alt_opf4 USING btree;
+> \as
+> drop operator family if exists alt_opf6 using btree;
+NOTICE:  operator family "alt_opf6" does not exist for access method "btree", skipping
+> CREATE OPERATOR FAMILY alt_opf4 USING btree;
+> ALTER OPERATOR FAMILY alt_opf4 USING invalid_index_method ADD  OPERATOR 1 < (int4, int2);
+ERROR:  access method "invalid_index_method" does not exist
+> ALTER OPERATOR FAMILY alt_opf4 USING btree ADD OPERATOR 6 < (int4, int2);
+ERROR:  invalid operator number 6, must be between 1 and 5
+> ALTER OPERATOR FAMILY alt_opf4 USING btree ADD OPERATOR 0 < (int4, int2);
+ERROR:  invalid operator number 0, must be between 1 and 5
+> ALTER OPERATOR FAMILY alt_opf4 USING btree ADD OPERATOR 1 < ;
+ERROR:  operator argument types must be specified in ALTER OPERATOR FAMILY
+> ALTER OPERATOR FAMILY alt_opf4 USING btree ADD FUNCTION 0 btint42cmp(int4, int2);
+ERROR:  invalid function number 0, must be between 1 and 6
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method btree|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+> ALTER OPERATOR FAMILY alt_opf4 USING btree ADD FUNCTION 7 btint42cmp(int4, int2);
+ERROR:  invalid function number 7, must be between 1 and 6
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method btree|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+> ALTER OPERATOR FAMILY alt_opf4 USING btree ADD STORAGE invalid_storage;
+ERROR:  STORAGE cannot be specified in ALTER OPERATOR FAMILY
+> DROP OPERATOR FAMILY alt_opf4 USING btree;
+> CREATE OPERATOR FAMILY alt_opf5 USING btree;
+> \as g_2
+> ALTER OPERATOR FAMILY alt_opf5 USING btree ADD OPERATOR 1 < (int4, int2), FUNCTION 1 btint42cmp(int4, int2);
+ERROR:  must be superuser to alter an operator family
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family alt_opf5 for access method btree|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+> \as
+> DROP OPERATOR FAMILY alt_opf5 USING btree;
+> \as
+> drop operator family if exists alt_opf6 using btree;
+NOTICE:  operator family "alt_opf6" does not exist for access method "btree", skipping
+> CREATE OPERATOR FAMILY alt_opf6 USING btree;
+> \as g_2
+> ALTER OPERATOR FAMILY alt_opf6 USING btree ADD OPERATOR 1 < (int4, int2);
+ERROR:  must be superuser to alter an operator family
+> \as
+> drop operator family if exists alt_opf6 using btree;
+> CREATE OPERATOR FAMILY alt_opf7 USING btree;
+> ALTER OPERATOR FAMILY alt_opf7 USING btree ADD OPERATOR 1 < (int4, int2);
+> ALTER OPERATOR FAMILY alt_opf7 USING btree DROP OPERATOR 1 (int4, int2, int8);
+ERROR:  one or two argument types must be specified
+> DROP OPERATOR FAMILY alt_opf7 USING btree;
+> CREATE OPERATOR FAMILY alt_opf8 USING btree;
+> ALTER OPERATOR FAMILY alt_opf8 USING btree ADD OPERATOR 1 < (int4, int4);
+> DROP OPERATOR FAMILY alt_opf8 USING btree;
+> CREATE OPERATOR FAMILY alt_opf9 USING gist;
+> ALTER OPERATOR FAMILY alt_opf9 USING gist ADD OPERATOR 1 < (int4, int4) FOR ORDER BY float_ops;
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+integer|integer|1|o|<(integer,integer)|float_ops
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+operator 1 (integer, integer) of operator family alt_opf9 for access method gist: <(integer,integer)|operator family alt_opf9 for access method gist|a
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family alt_opf9 for access method gist|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+> DROP OPERATOR FAMILY alt_opf9 USING gist;
+> CREATE OPERATOR FAMILY alt_opf10 USING btree;
+> ALTER OPERATOR FAMILY alt_opf10 USING btree ADD OPERATOR 1 < (int4, int4) FOR ORDER BY float_ops;
+ERROR:  access method "btree" does not support ordering operators
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf10 for access method btree|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+> DROP OPERATOR FAMILY alt_opf10 USING btree;
+> CREATE OPERATOR FAMILY alt_opf11 USING gist;
+> ALTER OPERATOR FAMILY alt_opf11 USING gist ADD OPERATOR 1 < (int4, int4) FOR ORDER BY float_ops;
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+integer|integer|1|o|<(integer,integer)|float_ops
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+operator 1 (integer, integer) of operator family alt_opf11 for access method gist: <(integer,integer)|operator family alt_opf11 for access method gist|a
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf11 for access method gist|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+> ALTER OPERATOR FAMILY alt_opf11 USING gist DROP OPERATOR 1 (int4, int4);
+> DROP OPERATOR FAMILY alt_opf11 USING gist;
+> CREATE OPERATOR FAMILY alt_opf12 USING btree;
+> CREATE FUNCTION fn_opf12  (int4, int2) RETURNS BIGINT AS 'SELECT NULL::BIGINT;' LANGUAGE SQL;
+> ALTER OPERATOR FAMILY alt_opf12 USING btree ADD FUNCTION 1 fn_opf12(int4, int2);
+ERROR:  ordering comparison functions must return integer
+> DROP OPERATOR FAMILY alt_opf12 USING btree;
+> \as
+> drop operator family if exists alt_opf6 using btree;
+NOTICE:  operator family "alt_opf6" does not exist for access method "btree", skipping
+> CREATE OPERATOR FAMILY alt_opf13 USING hash;
+> CREATE FUNCTION fn_opf13  (int4) RETURNS BIGINT AS 'SELECT NULL::BIGINT;' LANGUAGE SQL;
+> ALTER OPERATOR FAMILY alt_opf13 USING hash ADD FUNCTION 1 fn_opf13(int4);
+ERROR:  hash function 1 must return integer
+> DROP OPERATOR FAMILY alt_opf13 USING hash;
+> \as
+> drop operator family if exists alt_opf6 using btree;
+NOTICE:  operator family "alt_opf6" does not exist for access method "btree", skipping
+> CREATE OPERATOR FAMILY alt_opf14 USING btree;
+> CREATE FUNCTION fn_opf14 (int4) RETURNS BIGINT AS 'SELECT NULL::BIGINT;' LANGUAGE SQL;
+> ALTER OPERATOR FAMILY alt_opf14 USING btree ADD FUNCTION 1 fn_opf14(int4);
+ERROR:  ordering comparison functions must have two arguments
+> DROP OPERATOR FAMILY alt_opf14 USING btree;
+> \as
+> drop operator family if exists alt_opf6 using btree;
+NOTICE:  operator family "alt_opf6" does not exist for access method "btree", skipping
+> CREATE OPERATOR FAMILY alt_opf15 USING hash;
+> CREATE FUNCTION fn_opf15 (int4, int2) RETURNS BIGINT AS 'SELECT NULL::BIGINT;' LANGUAGE SQL;
+> ALTER OPERATOR FAMILY alt_opf15 USING hash ADD FUNCTION 1 fn_opf15(int4, int2);
+ERROR:  hash function 1 must have one argument
+> DROP OPERATOR FAMILY alt_opf15 USING hash;
+> \as
+> drop operator family if exists alt_opf6 using btree;
+NOTICE:  operator family "alt_opf6" does not exist for access method "btree", skipping
+> CREATE OPERATOR FAMILY alt_opf16 USING gist;
+> ALTER OPERATOR FAMILY alt_opf16 USING gist ADD FUNCTION 1 btint42cmp(int4, int2);
+ERROR:  associated data types must be specified for index support function
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf16 for access method gist|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+> DROP OPERATOR FAMILY alt_opf16 USING gist;
+> CREATE OPERATOR FAMILY alt_opf17 USING btree;
+> ALTER OPERATOR FAMILY alt_opf17 USING btree ADD OPERATOR 1 < (int4, int4), OPERATOR 1 < (int4, int4);
+ERROR:  operator number 1 for (integer,integer) appears more than once
+> ALTER OPERATOR FAMILY alt_opf17 USING btree ADD OPERATOR 1 < (int4, int4);
+> ALTER OPERATOR FAMILY alt_opf17 USING btree ADD OPERATOR 1 < (int4, int4);
+ERROR:  operator 1(integer,integer) already exists in operator family "alt_opf17"
+> ALTER OPERATOR FAMILY alt_opf17 USING btree ADD
+>   OPERATOR 1 < (int4, int2) ,
+>   OPERATOR 2 <= (int4, int2) ,
+>   OPERATOR 3 = (int4, int2) ,
+>   OPERATOR 4 >= (int4, int2) ,
+>   OPERATOR 5 > (int4, int2) ,
+>   FUNCTION 1 btint42cmp(int4, int2) ,
+>   FUNCTION 1 btint42cmp(int4, int2);
+ERROR:  function number 1 for (integer,smallint) appears more than once
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+integer|integer|1|s|<(integer,integer)|
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+operator 1 (integer, integer) of operator family alt_opf17 for access method btree: <(integer,integer)|operator family alt_opf17 for access method btree|a
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf17 for access method btree|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+> ALTER OPERATOR FAMILY alt_opf17 USING btree ADD
+>   OPERATOR 1 < (int4, int2) ,
+>   OPERATOR 2 <= (int4, int2) ,
+>   OPERATOR 3 = (int4, int2) ,
+>   OPERATOR 4 >= (int4, int2) ,
+>   OPERATOR 5 > (int4, int2) ,
+>   FUNCTION 1 btint42cmp(int4, int2);
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+integer|smallint|1|s|<(integer,smallint)|
+integer|smallint|2|s|<=(integer,smallint)|
+integer|smallint|3|s|=(integer,smallint)|
+integer|smallint|4|s|>=(integer,smallint)|
+integer|smallint|5|s|>(integer,smallint)|
+integer|integer|1|s|<(integer,integer)|
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+integer|smallint|1|btint42cmp
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+function 1 (integer, smallint) of operator family alt_opf17 for access method btree: btint42cmp(integer,smallint)|operator family alt_opf17 for access method btree|a
+operator 1 (integer, integer) of operator family alt_opf17 for access method btree: <(integer,integer)|operator family alt_opf17 for access method btree|a
+operator 1 (integer, smallint) of operator family alt_opf17 for access method btree: <(integer,smallint)|operator family alt_opf17 for access method btree|a
+operator 2 (integer, smallint) of operator family alt_opf17 for access method btree: <=(integer,smallint)|operator family alt_opf17 for access method btree|a
+operator 3 (integer, smallint) of operator family alt_opf17 for access method btree: =(integer,smallint)|operator family alt_opf17 for access method btree|a
+operator 4 (integer, smallint) of operator family alt_opf17 for access method btree: >=(integer,smallint)|operator family alt_opf17 for access method btree|a
+operator 5 (integer, smallint) of operator family alt_opf17 for access method btree: >(integer,smallint)|operator family alt_opf17 for access method btree|a
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf17 for access method btree|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+> ALTER OPERATOR FAMILY alt_opf17 USING btree ADD
+>   OPERATOR 1 < (int4, int2) ,
+>   OPERATOR 2 <= (int4, int2) ,
+>   OPERATOR 3 = (int4, int2) ,
+>   OPERATOR 4 >= (int4, int2) ,
+>   OPERATOR 5 > (int4, int2) ,
+>   FUNCTION 1 btint42cmp(int4, int2);
+ERROR:  operator 1(integer,smallint) already exists in operator family "alt_opf17"
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+integer|smallint|1|s|<(integer,smallint)|
+integer|smallint|2|s|<=(integer,smallint)|
+integer|smallint|3|s|=(integer,smallint)|
+integer|smallint|4|s|>=(integer,smallint)|
+integer|smallint|5|s|>(integer,smallint)|
+integer|integer|1|s|<(integer,integer)|
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+integer|smallint|1|btint42cmp
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+function 1 (integer, smallint) of operator family alt_opf17 for access method btree: btint42cmp(integer,smallint)|operator family alt_opf17 for access method btree|a
+operator 1 (integer, integer) of operator family alt_opf17 for access method btree: <(integer,integer)|operator family alt_opf17 for access method btree|a
+operator 1 (integer, smallint) of operator family alt_opf17 for access method btree: <(integer,smallint)|operator family alt_opf17 for access method btree|a
+operator 2 (integer, smallint) of operator family alt_opf17 for access method btree: <=(integer,smallint)|operator family alt_opf17 for access method btree|a
+operator 3 (integer, smallint) of operator family alt_opf17 for access method btree: =(integer,smallint)|operator family alt_opf17 for access method btree|a
+operator 4 (integer, smallint) of operator family alt_opf17 for access method btree: >=(integer,smallint)|operator family alt_opf17 for access method btree|a
+operator 5 (integer, smallint) of operator family alt_opf17 for access method btree: >(integer,smallint)|operator family alt_opf17 for access method btree|a
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf17 for access method btree|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+> DROP OPERATOR FAMILY alt_opf17 USING btree;
+> CREATE OPERATOR FAMILY alt_opf18 USING btree;
+> ALTER OPERATOR FAMILY alt_opf18 USING btree DROP OPERATOR 1 (int4, int4);
+ERROR:  operator 1(integer,integer) does not exist in operator family "alt_opf18"
+> ALTER OPERATOR FAMILY alt_opf18 USING btree ADD
+>   OPERATOR 1 < (int4, int2) ,
+>   OPERATOR 2 <= (int4, int2) ,
+>   OPERATOR 3 = (int4, int2) ,
+>   OPERATOR 4 >= (int4, int2) ,
+>   OPERATOR 5 > (int4, int2) ,
+>   FUNCTION 1 btint42cmp(int4, int2);
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+integer|smallint|1|s|<(integer,smallint)|
+integer|smallint|2|s|<=(integer,smallint)|
+integer|smallint|3|s|=(integer,smallint)|
+integer|smallint|4|s|>=(integer,smallint)|
+integer|smallint|5|s|>(integer,smallint)|
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+integer|smallint|1|btint42cmp
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+function 1 (integer, smallint) of operator family alt_opf18 for access method btree: btint42cmp(integer,smallint)|operator family alt_opf18 for access method btree|a
+operator 1 (integer, smallint) of operator family alt_opf18 for access method btree: <(integer,smallint)|operator family alt_opf18 for access method btree|a
+operator 2 (integer, smallint) of operator family alt_opf18 for access method btree: <=(integer,smallint)|operator family alt_opf18 for access method btree|a
+operator 3 (integer, smallint) of operator family alt_opf18 for access method btree: =(integer,smallint)|operator family alt_opf18 for access method btree|a
+operator 4 (integer, smallint) of operator family alt_opf18 for access method btree: >=(integer,smallint)|operator family alt_opf18 for access method btree|a
+operator 5 (integer, smallint) of operator family alt_opf18 for access method btree: >(integer,smallint)|operator family alt_opf18 for access method btree|a
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf18 for access method btree|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+> ALTER OPERATOR FAMILY alt_opf18 USING btree
+>   ADD FUNCTION 4 (int4, int2) btequalimage(oid);
+ERROR:  ordering equal image functions must not be cross-type
+> ALTER OPERATOR FAMILY alt_opf18 USING btree
+>   ADD FUNCTION 6 (int4, int2) btint4skipsupport(internal);
+ERROR:  btree skip support functions must not be cross-type
+> ALTER OPERATOR FAMILY alt_opf18 USING btree DROP FUNCTION 2 (int4, int4);
+ERROR:  function 2(integer,integer) does not exist in operator family "alt_opf18"
+> DROP OPERATOR FAMILY alt_opf18 USING btree;
+> CREATE OPERATOR FAMILY alt_opf19 USING btree;
+> ALTER OPERATOR FAMILY alt_opf19 USING btree ADD FUNCTION 5 test_opclass_options_func(internal, text[], bool);
+ERROR:  function test_opclass_options_func(internal, text[], boolean) does not exist
+> ALTER OPERATOR FAMILY alt_opf19 USING btree ADD FUNCTION 5 (int4) btint42cmp(int4, int2);
+ERROR:  invalid operator class options parsing function
+HINT:  Valid signature of operator class options parsing function is (internal) RETURNS void.
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf19 for access method btree|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+> ALTER OPERATOR FAMILY alt_opf19 USING btree ADD FUNCTION 5 (int4, int2) btint42cmp(int4, int2);
+ERROR:  left and right associated data types for operator class options parsing functions must match
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf19 for access method btree|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+> ALTER OPERATOR FAMILY alt_opf19 USING btree ADD FUNCTION 5 (int4) btint4sortsupport(internal);
+> ALTER OPERATOR FAMILY alt_opf19 USING btree DROP FUNCTION 5 (int4, int4);
+> DROP OPERATOR FAMILY alt_opf19 USING btree;
+> CREATE ACCESS METHOD gist2 TYPE INDEX HANDLER gisthandler;
+> CREATE ACCESS METHOD bogus TYPE INDEX HANDLER int4in;
+ERROR:  function int4in(internal) does not exist
+> CREATE ACCESS METHOD bogus TYPE INDEX HANDLER heap_tableam_handler;
+ERROR:  function heap_tableam_handler must return type index_am_handler
+> CREATE INDEX grect2ind2 ON fast_emp4000 USING gist2 (home_base);
+ERROR:  relation "fast_emp4000" does not exist
+> CREATE OPERATOR CLASS box_ops DEFAULT
+> 	FOR TYPE box USING gist2 AS
+> 	OPERATOR 1	<<,
+> 	OPERATOR 2	&<,
+> 	OPERATOR 3	&&,
+> 	OPERATOR 4	&>,
+> 	OPERATOR 5	>>,
+> 	OPERATOR 6	~=,
+> 	OPERATOR 7	@>,
+> 	OPERATOR 8	<@,
+> 	OPERATOR 9	&<|,
+> 	OPERATOR 10	<<|,
+> 	OPERATOR 11	|>>,
+> 	OPERATOR 12	|&>,
+> 	FUNCTION 1	gist_box_consistent(internal, box, smallint, oid, internal),
+> 	FUNCTION 2	gist_box_union(internal, internal),
+> 	-- don't need compress, decompress, or fetch functions
+> 	FUNCTION 5	gist_box_penalty(internal, internal, internal),
+> 	FUNCTION 6	gist_box_picksplit(internal, internal),
+> 	FUNCTION 7	gist_box_same(box, box, internal);
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+box|box|1|s|<<(box,box)|
+box|box|2|s|&<(box,box)|
+box|box|3|s|&&(box,box)|
+box|box|4|s|&>(box,box)|
+box|box|5|s|>>(box,box)|
+box|box|6|s|~=(box,box)|
+box|box|7|s|@>(box,box)|
+box|box|8|s|<@(box,box)|
+box|box|9|s|&<|(box,box)|
+box|box|10|s|<<|(box,box)|
+box|box|11|s||>>(box,box)|
+box|box|12|s||&>(box,box)|
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+box|box|1|gist_box_consistent
+box|box|2|gist_box_union
+box|box|5|gist_box_penalty
+box|box|6|gist_box_picksplit
+box|box|7|gist_box_same
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+function 1 (box, box) of operator family box_ops for access method gist2: gist_box_consistent(internal,box,smallint,oid,internal)|operator class box_ops for access method gist2|i
+function 2 (box, box) of operator family box_ops for access method gist2: gist_box_union(internal,internal)|operator class box_ops for access method gist2|i
+function 5 (box, box) of operator family box_ops for access method gist2: gist_box_penalty(internal,internal,internal)|operator class box_ops for access method gist2|i
+function 6 (box, box) of operator family box_ops for access method gist2: gist_box_picksplit(internal,internal)|operator class box_ops for access method gist2|i
+function 7 (box, box) of operator family box_ops for access method gist2: gist_box_same(box,box,internal)|operator class box_ops for access method gist2|i
+operator 1 (box, box) of operator family box_ops for access method gist2: <<(box,box)|operator family box_ops for access method gist2|a
+operator 10 (box, box) of operator family box_ops for access method gist2: <<|(box,box)|operator family box_ops for access method gist2|a
+operator 11 (box, box) of operator family box_ops for access method gist2: |>>(box,box)|operator family box_ops for access method gist2|a
+operator 12 (box, box) of operator family box_ops for access method gist2: |&>(box,box)|operator family box_ops for access method gist2|a
+operator 2 (box, box) of operator family box_ops for access method gist2: &<(box,box)|operator family box_ops for access method gist2|a
+operator 3 (box, box) of operator family box_ops for access method gist2: &&(box,box)|operator family box_ops for access method gist2|a
+operator 4 (box, box) of operator family box_ops for access method gist2: &>(box,box)|operator family box_ops for access method gist2|a
+operator 5 (box, box) of operator family box_ops for access method gist2: >>(box,box)|operator family box_ops for access method gist2|a
+operator 6 (box, box) of operator family box_ops for access method gist2: ~=(box,box)|operator family box_ops for access method gist2|a
+operator 7 (box, box) of operator family box_ops for access method gist2: @>(box,box)|operator family box_ops for access method gist2|a
+operator 8 (box, box) of operator family box_ops for access method gist2: <@(box,box)|operator family box_ops for access method gist2|a
+operator 9 (box, box) of operator family box_ops for access method gist2: &<|(box,box)|operator family box_ops for access method gist2|a
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class box_ops for access method gist2|operator family box_ops for access method gist2|a
+operator class box_ops for access method gist2|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family box_ops for access method gist2|access method gist2|a
+operator family box_ops for access method gist2|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+> select amname, amhandler, amtype from pg_am where oid >= 16384;
+gist2|gisthandler|i
+> create table w (b box, i int4);
+> create index w_b on w using gist2 (b);
+> drop access method gist2;
+ERROR:  cannot drop access method gist2 because other objects depend on it
+DETAIL:  index w_b depends on operator class box_ops for access method gist2
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> drop access method gist2 cascade;
+NOTICE:  drop cascades to index w_b
+> create access method gist2 type index handler gisthandler;
+> create access method gist2 type index handler gisthandler;
+ERROR:  access method "gist2" already exists
+> create access method h3 type table handler heap_tableam_handler;
+> create access method h4 type table handler gisthandler;
+ERROR:  function gisthandler must return type table_am_handler
+> create access method h4 type index handler no_such;
+ERROR:  function no_such(internal) does not exist
+> create operator class c1 for type int4 using h3 as storage int4;
+ERROR:  access method "h3" is not of type INDEX
+> create operator class c1 for type int4 using nope as storage int4;
+ERROR:  access method "nope" does not exist
+> drop access method h3;
+> create operator class c1 for type int4 using btree as storage int8;
+ERROR:  storage type cannot be different from data type for access method "btree"
+> create operator class c1 for type int4 using gist as storage int8, storage int4;
+ERROR:  storage type specified more than once
+> create operator class c1 default for type int4 using btree as operator 1 <;
+ERROR:  could not make operator class "c1" be default for type int4
+DETAIL:  Operator class "int4_ops" already is the default.
+> create operator class c1 for type int4 using btree family integer_ops as operator 1 =;
+ERROR:  duplicate key value violates unique constraint "pg_amop_fam_strat_index"
+DETAIL:  Key (amopfamily, amoplefttype, amoprighttype, amopstrategy)=(1976, 23, 23, 1) already exists.
+> create operator class int4_ops for type int4 using btree family no_such as operator 1 =;
+ERROR:  operator family "no_such" does not exist for access method "btree"
+> create operator class c1 for type int4 using btree as operator 1 + (int4, int4);
+ERROR:  index search operators must return boolean
+> create operator class c1 for type int4 using btree as operator 1 + (none, int4);
+ERROR:  index operators must be binary
+> create operator class c1 for type int4 using btree as function 5 (int8) btint4sortsupport(internal);
+ERROR:  associated data types for operator class options parsing functions must match opclass input type
+> create operator class c1 for type int4 using btree as function 2 btint4cmp(int4, int4);
+ERROR:  ordering sort support functions must accept type "internal"
+> create operator class c1 for type int4 using btree as function 2 btint4out(internal);
+ERROR:  function btint4out(internal) does not exist
+> create operator class c1 for type int4 using btree as function 3 btint4cmp(int4, int4);
+ERROR:  ordering in_range functions must have five arguments
+> create operator class c1 for type int4 using btree as function 4 btint4cmp(int4, int4);
+ERROR:  ordering equal image functions must have one argument
+> create operator class c1 for type int4 using btree as function 6 btint4cmp(int4, int4);
+ERROR:  btree skip support functions must accept type "internal"
+> create operator class c1 for type int4 using hash as function 2 hashint4(int4);
+ERROR:  hash function 2 must have two arguments
+> create operator class c1 for type int4 using hash as function 1 btint4cmp(int4, int4);
+ERROR:  hash function 1 must have one argument
+> create type z as (a int4);
+> create function zc(z, z) returns int4 language sql as 'select 0';
+> create function zl(z, z) returns bool language sql as 'select false';
+> create operator <<<< (leftarg = z, rightarg = z, function = zl);
+> create operator class c1 default for type z using btree as operator 1 <<<<, function 1 zc(z, z), function 2 btint4sortsupport(internal), function 4 btequalimage(oid);
+> create operator class c1 for type z using btree as operator 1 <<<<;
+ERROR:  operator class "c1" for access method "btree" already exists
+> create operator class c2 for type z using btree family c1 as function 3 (z, int4) in_range(int4, int4, int4, bool, bool);
+> create operator class c3 default for type z using btree as operator 2 <<<<;
+ERROR:  could not make operator class "c3" be default for type z
+DETAIL:  Operator class "c1" already is the default.
+> alter operator family c1 using btree add function 1 (int4, int8) btint48cmp(int4, int8);
+> create operator class g1 for type int4 using gin as operator 1 = (int4, int4), function 1 btint4cmp(int4, int4), function 2 ginarrayextract(anyarray, internal, internal), storage int8;
+> alter operator family g1 using gin add function 3 (int4) ginqueryarrayextract(anyarray, internal, int2, internal, internal, internal, internal), operator 70 < (int4, int4);
+> alter operator family g1 using gin add function 8 (int4) btint4cmp(int4, int4);
+ERROR:  invalid function number 8, must be between 1 and 7
+> create operator class s1 for type text using spgist as operator 1 =, function 1 spg_text_config(internal, internal), function 6 (text) btint4sortsupport(internal), function 7 btint4sortsupport(internal);
+> create operator class b1 for type int4 using brin as operator 1 =, function 1 brin_minmax_opcinfo(internal), function 11 btint4cmp(int4, int4);
+> create operator class b2 for type int4 using brin as function 16 brin_minmax_opcinfo(internal);
+ERROR:  invalid function number 16, must be between 1 and 15
+> select nspname, opfname, amname, case when opfowner = 10 then 'super' else opfowner::regrole::text end from pg_opfamily o join pg_am m on opfmethod = m.oid join pg_namespace n on n.oid = opfnamespace where nspname like 'lane%' order by 1, 2;
+lane|alt_opc1|hash|super
+lane|alt_opc2|hash|super
+lane|alt_opf2|hash|g_2
+lane|alt_opf3|hash|g_1
+lane|alt_opf4|hash|g_2
+lane|b1|brin|super
+lane|c1|btree|super
+lane|g1|gin|super
+lane|s1|spgist|super
+lane2|alt_opf2|hash|g_1
+> select nspname, opcname, amname, case when opcowner = 10 then 'super' else opcowner::regrole::text end, opcfamily::text = '0', opcintype::regtype, opcdefault, opckeytype::regtype from pg_opclass o join pg_am m on opcmethod = m.oid join pg_namespace n on n.oid = opcnamespace where nspname like 'lane%' order by 1, 2;
+lane|alt_opc2|hash|g_2|f|macaddr|f|-
+lane|alt_opc3|hash|g_1|f|uuid|f|-
+lane|alt_opc4|hash|g_2|f|macaddr|f|-
+lane|b1|brin|super|f|integer|f|-
+lane|c1|btree|super|f|z|t|-
+lane|c2|btree|super|f|z|f|-
+lane|g1|gin|super|f|integer|f|bigint
+lane|s1|spgist|super|f|text|f|-
+lane2|alt_opc2|hash|g_1|f|uuid|f|-
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+integer|integer|1|s|=(integer,integer)|
+integer|integer|1|s|=(integer,integer)|
+integer|integer|70|s|<(integer,integer)|
+text|text|1|s|=(text,text)|
+z|z|1|s|<<<<(z,z)|
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+integer|bigint|1|btint48cmp
+integer|integer|1|btint4cmp
+integer|integer|1|brin_minmax_opcinfo
+integer|integer|2|pg_catalog.ginarrayextract
+integer|integer|3|ginqueryarrayextract
+integer|integer|11|btint4cmp
+text|text|1|spg_text_config
+text|text|6|btint4sortsupport
+text|text|7|btint4sortsupport
+z|integer|3|pg_catalog.in_range
+z|z|1|zc
+z|z|2|btint4sortsupport
+z|z|4|btequalimage
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+function 1 (integer, bigint) of operator family c1 for access method btree: btint48cmp(integer,bigint)|operator family c1 for access method btree|a
+function 1 (integer, integer) of operator family b1 for access method brin: brin_minmax_opcinfo(internal)|operator class b1 for access method brin|i
+function 1 (integer, integer) of operator family g1 for access method gin: btint4cmp(integer,integer)|operator family g1 for access method gin|a
+function 1 (text, text) of operator family s1 for access method spgist: spg_text_config(internal,internal)|operator class s1 for access method spgist|i
+function 1 (z, z) of operator family c1 for access method btree: zc(z,z)|function zc(z,z)|n
+function 1 (z, z) of operator family c1 for access method btree: zc(z,z)|operator class c1 for access method btree|i
+function 11 (integer, integer) of operator family b1 for access method brin: btint4cmp(integer,integer)|operator class b1 for access method brin|i
+function 2 (integer, integer) of operator family g1 for access method gin: ginarrayextract(anyarray,internal,internal)|operator class g1 for access method gin|i
+function 2 (z, z) of operator family c1 for access method btree: btint4sortsupport(internal)|operator family c1 for access method btree|a
+function 2 (z, z) of operator family c1 for access method btree: btint4sortsupport(internal)|type z|a
+function 3 (integer, integer) of operator family g1 for access method gin: ginqueryarrayextract(anyarray,internal,smallint,internal,internal,internal,internal)|operator family g1 for access method gin|i
+function 3 (z, integer) of operator family c1 for access method btree: in_range(integer,integer,integer,boolean,boolean)|operator family c1 for access method btree|a
+function 3 (z, integer) of operator family c1 for access method btree: in_range(integer,integer,integer,boolean,boolean)|type z|a
+function 4 (z, z) of operator family c1 for access method btree: btequalimage(oid)|operator family c1 for access method btree|a
+function 4 (z, z) of operator family c1 for access method btree: btequalimage(oid)|type z|a
+function 6 (text, text) of operator family s1 for access method spgist: btint4sortsupport(internal)|operator family s1 for access method spgist|a
+function 7 (text, text) of operator family s1 for access method spgist: btint4sortsupport(internal)|operator family s1 for access method spgist|a
+operator 1 (integer, integer) of operator family b1 for access method brin: =(integer,integer)|operator class b1 for access method brin|i
+operator 1 (integer, integer) of operator family g1 for access method gin: =(integer,integer)|operator family g1 for access method gin|a
+operator 1 (text, text) of operator family s1 for access method spgist: =(text,text)|operator family s1 for access method spgist|a
+operator 1 (z, z) of operator family c1 for access method btree: <<<<(z,z)|operator <<<<(z,z)|n
+operator 1 (z, z) of operator family c1 for access method btree: <<<<(z,z)|operator class c1 for access method btree|i
+operator 70 (integer, integer) of operator family g1 for access method gin: <(integer,integer)|operator family g1 for access method gin|a
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class b1 for access method brin|operator family b1 for access method brin|a
+operator class b1 for access method brin|schema lane|n
+operator class c1 for access method btree|operator family c1 for access method btree|a
+operator class c1 for access method btree|schema lane|n
+operator class c1 for access method btree|type z|n
+operator class c2 for access method btree|operator family c1 for access method btree|a
+operator class c2 for access method btree|schema lane|n
+operator class c2 for access method btree|type z|n
+operator class g1 for access method gin|operator family g1 for access method gin|a
+operator class g1 for access method gin|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator class s1 for access method spgist|operator family s1 for access method spgist|a
+operator class s1 for access method spgist|schema lane|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family b1 for access method brin|schema lane|n
+operator family c1 for access method btree|schema lane|n
+operator family g1 for access method gin|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+operator family s1 for access method spgist|schema lane|n
+> drop operator class c1 using btree;
+> drop operator <<<< (z, z);
+> drop function zc(z, z);
+> drop operator family c1 using btree;
+> drop operator family c1 using btree cascade;
+ERROR:  operator family "c1" does not exist for access method "btree"
+> alter operator family b1 using brin drop function 1 (int4), operator 1 (int4);
+ERROR:  cannot drop operator 1 (integer, integer) of operator family b1 for access method brin: =(integer,integer) because operator class b1 for access method brin requires it
+HINT:  You can drop operator class b1 for access method brin instead.
+> drop type z cascade;
+NOTICE:  drop cascades to function zl(z,z)
+> drop operator class g1 using gin;
+> select amoplefttype::regtype, amoprighttype::regtype, amopstrategy, amoppurpose, amopopr::regoperator, (select opfname from pg_opfamily f where f.oid = amopsortfamily) from pg_amop where oid >= 16384 order by 1, 2, 3;
+integer|integer|1|s|=(integer,integer)|
+integer|integer|1|s|=(integer,integer)|
+integer|integer|70|s|<(integer,integer)|
+text|text|1|s|=(text,text)|
+> select amproclefttype::regtype, amprocrighttype::regtype, amprocnum, amproc from pg_amproc where oid >= 16384 order by 1, 2, 3;
+integer|integer|1|brin_minmax_opcinfo
+integer|integer|1|btint4cmp
+integer|integer|3|ginqueryarrayextract
+integer|integer|11|btint4cmp
+text|text|1|spg_text_config
+text|text|6|btint4sortsupport
+text|text|7|btint4sortsupport
+> select * from (select pg_describe_object(classid, objid, objsubid) d, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype from pg_depend where classid in ('pg_amop'::regclass, 'pg_amproc'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_am'::regclass) and objid >= 16384) x order by d collate "C", r collate "C";
+function 1 (integer, integer) of operator family b1 for access method brin: brin_minmax_opcinfo(internal)|operator class b1 for access method brin|i
+function 1 (integer, integer) of operator family g1 for access method gin: btint4cmp(integer,integer)|operator family g1 for access method gin|a
+function 1 (text, text) of operator family s1 for access method spgist: spg_text_config(internal,internal)|operator class s1 for access method spgist|i
+function 11 (integer, integer) of operator family b1 for access method brin: btint4cmp(integer,integer)|operator class b1 for access method brin|i
+function 3 (integer, integer) of operator family g1 for access method gin: ginqueryarrayextract(anyarray,internal,smallint,internal,internal,internal,internal)|operator family g1 for access method gin|i
+function 6 (text, text) of operator family s1 for access method spgist: btint4sortsupport(internal)|operator family s1 for access method spgist|a
+function 7 (text, text) of operator family s1 for access method spgist: btint4sortsupport(internal)|operator family s1 for access method spgist|a
+operator 1 (integer, integer) of operator family b1 for access method brin: =(integer,integer)|operator class b1 for access method brin|i
+operator 1 (integer, integer) of operator family g1 for access method gin: =(integer,integer)|operator family g1 for access method gin|a
+operator 1 (text, text) of operator family s1 for access method spgist: =(text,text)|operator family s1 for access method spgist|a
+operator 70 (integer, integer) of operator family g1 for access method gin: <(integer,integer)|operator family g1 for access method gin|a
+operator class alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class alt_opc2 for access method hash|schema lane|n
+operator class alt_opc3 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc3 for access method hash|schema lane|n
+operator class alt_opc4 for access method hash|operator family alt_opc1 for access method hash|a
+operator class alt_opc4 for access method hash|schema lane|n
+operator class b1 for access method brin|operator family b1 for access method brin|a
+operator class b1 for access method brin|schema lane|n
+operator class lane2.alt_opc2 for access method hash|operator family alt_opc2 for access method hash|a
+operator class lane2.alt_opc2 for access method hash|schema lane2|n
+operator class s1 for access method spgist|operator family s1 for access method spgist|a
+operator class s1 for access method spgist|schema lane|n
+operator family alt_opc1 for access method hash|schema lane|n
+operator family alt_opc2 for access method hash|schema lane|n
+operator family alt_opf2 for access method hash|schema lane|n
+operator family alt_opf3 for access method hash|schema lane|n
+operator family alt_opf4 for access method hash|schema lane|n
+operator family b1 for access method brin|schema lane|n
+operator family g1 for access method gin|schema lane|n
+operator family lane2.alt_opf2 for access method hash|schema lane2|n
+operator family s1 for access method spgist|schema lane|n
+> \as g_1
+> create operator class no for type int4 using btree as storage int4;
+ERROR:  must be superuser to create an operator class
+> create operator family no using btree;
+ERROR:  must be superuser to create an operator family
+> create access method no type index handler gisthandler;
+ERROR:  permission denied to create access method "no"
+HINT:  Must be superuser to create an access method.

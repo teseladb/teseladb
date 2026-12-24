@@ -1,0 +1,527 @@
+> \role g_a
+> grant usage, create on schema lane to g_a;
+> CREATE AGGREGATE newavg (
+>    sfunc = int4_avg_accum, basetype = int4, stype = _int8,
+>    finalfunc = int8_avg,
+>    initcond1 = '{0,0}'
+> );
+> COMMENT ON AGGREGATE newavg_wrong (int4) IS 'an agg comment';
+ERROR:  aggregate newavg_wrong(integer) does not exist
+> COMMENT ON AGGREGATE newavg (int4) IS 'an agg comment';
+> COMMENT ON AGGREGATE newavg (int4) IS NULL;
+> CREATE AGGREGATE newsum (
+>    sfunc1 = int4pl, basetype = int4, stype1 = int4,
+>    initcond1 = '0'
+> );
+> CREATE AGGREGATE newcnt (*) (
+>    sfunc = int8inc, stype = int8,
+>    initcond = '0', parallel = safe
+> );
+> CREATE AGGREGATE oldcnt (
+>    sfunc = int8inc, basetype = 'ANY', stype = int8,
+>    initcond = '0'
+> );
+> CREATE AGGREGATE newcnt ("any") (
+>    sfunc = int8inc_any, stype = int8,
+>    support = int8inc_support,
+>    initcond = '0'
+> );
+> COMMENT ON AGGREGATE nosuchagg (*) IS 'should fail';
+ERROR:  aggregate nosuchagg(*) does not exist
+> COMMENT ON AGGREGATE newcnt (*) IS 'an agg(*) comment';
+> COMMENT ON AGGREGATE newcnt ("any") IS 'an agg(any) comment';
+> create function sum3(int8,int8,int8) returns int8 as
+> 'select $1 + $2 + $3' language sql strict immutable;
+> create aggregate sum2(int8,int8) (
+>    sfunc = sum3, stype = int8,
+>    initcond = '0'
+> );
+> create type aggtype as (a integer, b integer, c text);
+> create function aggf_trans(aggtype[],integer,integer,text) returns aggtype[]
+> as 'select array_append($1,ROW($2,$3,$4)::aggtype)'
+> language sql strict immutable;
+> create function aggfns_trans(aggtype[],integer,integer,text) returns aggtype[]
+> as 'select array_append($1,ROW($2,$3,$4)::aggtype)'
+> language sql immutable;
+> create aggregate aggfstr(integer,integer,text) (
+>    sfunc = aggf_trans, stype = aggtype[],
+>    initcond = '{}'
+> );
+> create aggregate aggfns(integer,integer,text) (
+>    sfunc = aggfns_trans, stype = aggtype[], sspace = 10000,
+>    initcond = '{}'
+> );
+> create function least_accum(int8, int8) returns int8 language sql as
+>   'select least($1, $2)';
+> create aggregate least_agg(int4) (
+>   stype = int8, sfunc = least_accum
+> );
+ERROR:  function least_accum(bigint, bigint) requires run-time type coercion
+> drop function least_accum(int8, int8);
+> create function least_accum(anycompatible, anycompatible)
+> returns anycompatible language sql as
+>   'select least($1, $2)';
+> create aggregate least_agg(int4) (
+>   stype = int8, sfunc = least_accum
+> );
+ERROR:  function least_accum(bigint, bigint) requires run-time type coercion
+> create aggregate least_agg(int8) (
+>   stype = int8, sfunc = least_accum
+> );
+> drop function least_accum(anycompatible, anycompatible) cascade;
+NOTICE:  drop cascades to function least_agg(bigint)
+> create function least_accum(anyelement, variadic anyarray)
+> returns anyelement language sql as
+>   'select least($1, min($2[i])) from generate_subscripts($2,1) g(i)';
+> create aggregate least_agg(variadic items anyarray) (
+>   stype = anyelement, sfunc = least_accum
+> );
+> create function cleast_accum(anycompatible, variadic anycompatiblearray)
+> returns anycompatible language sql as
+>   'select least($1, min($2[i])) from generate_subscripts($2,1) g(i)';
+> create aggregate cleast_agg(variadic items anycompatiblearray) (
+>   stype = anycompatible, sfunc = cleast_accum
+> );
+> create aggregate my_percentile_disc(float8 ORDER BY anyelement) (
+>   stype = internal,
+>   sfunc = ordered_set_transition,
+>   finalfunc = percentile_disc_final,
+>   finalfunc_extra = true,
+>   finalfunc_modify = read_write
+> );
+> create aggregate my_rank(VARIADIC "any" ORDER BY VARIADIC "any") (
+>   stype = internal,
+>   sfunc = ordered_set_transition_multi,
+>   finalfunc = rank_final,
+>   finalfunc_extra = true,
+>   hypothetical
+> );
+> alter aggregate my_percentile_disc(float8 ORDER BY anyelement)
+>   rename to test_percentile_disc;
+> alter aggregate my_rank(VARIADIC "any" ORDER BY VARIADIC "any")
+>   rename to test_rank;
+> CREATE AGGREGATE sumdouble (float8)
+> (
+>     stype = float8,
+>     sfunc = float8pl,
+>     mstype = float8,
+>     msfunc = float8pl,
+>     minvfunc = float8mi
+> );
+> CREATE AGGREGATE myavg (numeric)
+> (
+> 	stype = internal,
+> 	sfunc = numeric_avg_accum,
+> 	serialfunc = numeric_avg_serialize
+> );
+ERROR:  must specify both or neither of serialization and deserialization functions
+> CREATE AGGREGATE myavg (numeric)
+> (
+> 	stype = internal,
+> 	sfunc = numeric_avg_accum,
+> 	serialfunc = numeric_avg_deserialize,
+> 	deserialfunc = numeric_avg_deserialize
+> );
+ERROR:  function numeric_avg_deserialize(internal) does not exist
+> CREATE AGGREGATE myavg (numeric)
+> (
+> 	stype = internal,
+> 	sfunc = numeric_avg_accum,
+> 	serialfunc = numeric_avg_serialize,
+> 	deserialfunc = numeric_avg_serialize
+> );
+ERROR:  function numeric_avg_serialize(bytea, internal) does not exist
+> CREATE AGGREGATE myavg (numeric)
+> (
+> 	stype = internal,
+> 	sfunc = numeric_avg_accum,
+> 	serialfunc = numeric_avg_serialize,
+> 	deserialfunc = numeric_avg_deserialize,
+> 	combinefunc = int4larger
+> );
+ERROR:  function int4larger(internal, internal) does not exist
+> CREATE AGGREGATE myavg (numeric)
+> (
+> 	stype = internal,
+> 	sfunc = numeric_avg_accum,
+> 	finalfunc = numeric_avg,
+> 	serialfunc = numeric_avg_serialize,
+> 	deserialfunc = numeric_avg_deserialize,
+> 	combinefunc = numeric_avg_combine,
+> 	finalfunc_modify = shareable  
+> );
+> select proname, prokind, proparallel, prorettype::regtype, proargtypes::regtype[], proallargtypes::regtype[], proargmodes, proargnames, provariadic::regtype, prosupport::text, prosrc, procost, provolatile, proisstrict, a.aggkind, a.aggnumdirectargs, a.aggtransfn::text, a.aggfinalfn::text, a.aggcombinefn::text, a.aggserialfn::text, a.aggdeserialfn::text, a.aggmtransfn::text, a.aggminvtransfn::text, a.aggmfinalfn::text, a.aggfinalextra, a.aggmfinalextra, a.aggfinalmodify, a.aggmfinalmodify, a.aggsortop::regoper::text, a.aggtranstype::regtype, a.aggtransspace, a.aggmtranstype::regtype, a.aggmtransspace, a.agginitval, a.aggminitval from pg_proc p join pg_aggregate a on a.aggfnoid = p.oid where pronamespace = 'lane'::regnamespace order by proname, 5;
+aggfns|a|u|aggtype[]|[0:2]={integer,integer,text}||||-|-|aggregate_dummy|1|i|f|n|0|aggfns_trans|-|-|-|-|-|-|-|f|f|r|r|0|aggtype[]|10000|-|0|{}|
+aggfstr|a|u|aggtype[]|[0:2]={integer,integer,text}||||-|-|aggregate_dummy|1|i|f|n|0|aggf_trans|-|-|-|-|-|-|-|f|f|r|r|0|aggtype[]|0|-|0|{}|
+cleast_agg|a|u|anycompatible|[0:0]={anycompatiblearray}|{anycompatiblearray}|{v}|{items}|anycompatible|-|aggregate_dummy|1|i|f|n|0|cleast_accum|-|-|-|-|-|-|-|f|f|r|r|0|anycompatible|0|-|0||
+least_agg|a|u|anyelement|[0:0]={anyarray}|{anyarray}|{v}|{items}|anyelement|-|aggregate_dummy|1|i|f|n|0|least_accum|-|-|-|-|-|-|-|f|f|r|r|0|anyelement|0|-|0||
+myavg|a|u|numeric|[0:0]={numeric}||||-|-|aggregate_dummy|1|i|f|n|0|numeric_avg_accum|numeric_avg|numeric_avg_combine|numeric_avg_serialize|numeric_avg_deserialize|-|-|-|f|f|s|r|0|internal|0|-|0||
+newavg|a|u|numeric|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4_avg_accum|int8_avg|-|-|-|-|-|-|f|f|r|r|0|bigint[]|0|-|0|{0,0}|
+newcnt|a|s|bigint|{}||||-|-|aggregate_dummy|1|i|f|n|0|int8inc|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+newcnt|a|u|bigint|[0:0]={"\"any\""}||||-|int8inc_support|aggregate_dummy|1|i|f|n|0|int8inc_any|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+newsum|a|u|integer|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4pl|-|-|-|-|-|-|-|f|f|r|r|0|integer|0|-|0|0|
+oldcnt|a|u|bigint|{}||||-|-|aggregate_dummy|1|i|f|n|0|int8inc|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+sum2|a|u|bigint|[0:1]={bigint,bigint}||||-|-|aggregate_dummy|1|i|f|n|0|sum3|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+sumdouble|a|u|double precision|[0:0]={"double precision"}||||-|-|aggregate_dummy|1|i|f|n|0|float8pl|-|-|-|-|float8pl|float8mi|-|f|f|r|r|0|double precision|0|double precision|0||
+test_percentile_disc|a|u|anyelement|[0:1]={"double precision",anyelement}||||-|-|aggregate_dummy|1|i|f|o|1|ordered_set_transition|percentile_disc_final|-|-|-|-|-|-|t|f|w|w|0|internal|0|-|0||
+test_rank|a|u|bigint|[0:0]={"\"any\""}|{"\"any\""}|{v}||"any"|-|aggregate_dummy|1|i|f|h|1|ordered_set_transition_multi|rank_final|-|-|-|-|-|-|t|f|w|w|0|internal|0|-|0||
+> DROP AGGREGATE myavg (numeric);
+> CREATE AGGREGATE myavg (numeric)
+> (
+> 	stype = internal,
+> 	sfunc = numeric_avg_accum,
+> 	finalfunc = numeric_avg
+> );
+> CREATE OR REPLACE AGGREGATE myavg (numeric)
+> (
+> 	stype = internal,
+> 	sfunc = numeric_avg_accum,
+> 	finalfunc = numeric_avg,
+> 	serialfunc = numeric_avg_serialize,
+> 	deserialfunc = numeric_avg_deserialize,
+> 	combinefunc = numeric_avg_combine,
+> 	finalfunc_modify = shareable  
+> );
+> select proname, prokind, proparallel, prorettype::regtype, proargtypes::regtype[], proallargtypes::regtype[], proargmodes, proargnames, provariadic::regtype, prosupport::text, prosrc, procost, provolatile, proisstrict, a.aggkind, a.aggnumdirectargs, a.aggtransfn::text, a.aggfinalfn::text, a.aggcombinefn::text, a.aggserialfn::text, a.aggdeserialfn::text, a.aggmtransfn::text, a.aggminvtransfn::text, a.aggmfinalfn::text, a.aggfinalextra, a.aggmfinalextra, a.aggfinalmodify, a.aggmfinalmodify, a.aggsortop::regoper::text, a.aggtranstype::regtype, a.aggtransspace, a.aggmtranstype::regtype, a.aggmtransspace, a.agginitval, a.aggminitval from pg_proc p join pg_aggregate a on a.aggfnoid = p.oid where pronamespace = 'lane'::regnamespace order by proname, 5;
+aggfns|a|u|aggtype[]|[0:2]={integer,integer,text}||||-|-|aggregate_dummy|1|i|f|n|0|aggfns_trans|-|-|-|-|-|-|-|f|f|r|r|0|aggtype[]|10000|-|0|{}|
+aggfstr|a|u|aggtype[]|[0:2]={integer,integer,text}||||-|-|aggregate_dummy|1|i|f|n|0|aggf_trans|-|-|-|-|-|-|-|f|f|r|r|0|aggtype[]|0|-|0|{}|
+cleast_agg|a|u|anycompatible|[0:0]={anycompatiblearray}|{anycompatiblearray}|{v}|{items}|anycompatible|-|aggregate_dummy|1|i|f|n|0|cleast_accum|-|-|-|-|-|-|-|f|f|r|r|0|anycompatible|0|-|0||
+least_agg|a|u|anyelement|[0:0]={anyarray}|{anyarray}|{v}|{items}|anyelement|-|aggregate_dummy|1|i|f|n|0|least_accum|-|-|-|-|-|-|-|f|f|r|r|0|anyelement|0|-|0||
+myavg|a|u|numeric|[0:0]={numeric}||||-|-|aggregate_dummy|1|i|f|n|0|numeric_avg_accum|numeric_avg|numeric_avg_combine|numeric_avg_serialize|numeric_avg_deserialize|-|-|-|f|f|s|r|0|internal|0|-|0||
+newavg|a|u|numeric|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4_avg_accum|int8_avg|-|-|-|-|-|-|f|f|r|r|0|bigint[]|0|-|0|{0,0}|
+newcnt|a|s|bigint|{}||||-|-|aggregate_dummy|1|i|f|n|0|int8inc|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+newcnt|a|u|bigint|[0:0]={"\"any\""}||||-|int8inc_support|aggregate_dummy|1|i|f|n|0|int8inc_any|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+newsum|a|u|integer|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4pl|-|-|-|-|-|-|-|f|f|r|r|0|integer|0|-|0|0|
+oldcnt|a|u|bigint|{}||||-|-|aggregate_dummy|1|i|f|n|0|int8inc|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+sum2|a|u|bigint|[0:1]={bigint,bigint}||||-|-|aggregate_dummy|1|i|f|n|0|sum3|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+sumdouble|a|u|double precision|[0:0]={"double precision"}||||-|-|aggregate_dummy|1|i|f|n|0|float8pl|-|-|-|-|float8pl|float8mi|-|f|f|r|r|0|double precision|0|double precision|0||
+test_percentile_disc|a|u|anyelement|[0:1]={"double precision",anyelement}||||-|-|aggregate_dummy|1|i|f|o|1|ordered_set_transition|percentile_disc_final|-|-|-|-|-|-|t|f|w|w|0|internal|0|-|0||
+test_rank|a|u|bigint|[0:0]={"\"any\""}|{"\"any\""}|{v}||"any"|-|aggregate_dummy|1|i|f|h|1|ordered_set_transition_multi|rank_final|-|-|-|-|-|-|t|f|w|w|0|internal|0|-|0||
+> CREATE OR REPLACE AGGREGATE myavg (numeric)
+> (
+> 	stype = numeric,
+> 	sfunc = numeric_add
+> );
+> select proname, prokind, proparallel, prorettype::regtype, proargtypes::regtype[], proallargtypes::regtype[], proargmodes, proargnames, provariadic::regtype, prosupport::text, prosrc, procost, provolatile, proisstrict, a.aggkind, a.aggnumdirectargs, a.aggtransfn::text, a.aggfinalfn::text, a.aggcombinefn::text, a.aggserialfn::text, a.aggdeserialfn::text, a.aggmtransfn::text, a.aggminvtransfn::text, a.aggmfinalfn::text, a.aggfinalextra, a.aggmfinalextra, a.aggfinalmodify, a.aggmfinalmodify, a.aggsortop::regoper::text, a.aggtranstype::regtype, a.aggtransspace, a.aggmtranstype::regtype, a.aggmtransspace, a.agginitval, a.aggminitval from pg_proc p join pg_aggregate a on a.aggfnoid = p.oid where pronamespace = 'lane'::regnamespace order by proname, 5;
+aggfns|a|u|aggtype[]|[0:2]={integer,integer,text}||||-|-|aggregate_dummy|1|i|f|n|0|aggfns_trans|-|-|-|-|-|-|-|f|f|r|r|0|aggtype[]|10000|-|0|{}|
+aggfstr|a|u|aggtype[]|[0:2]={integer,integer,text}||||-|-|aggregate_dummy|1|i|f|n|0|aggf_trans|-|-|-|-|-|-|-|f|f|r|r|0|aggtype[]|0|-|0|{}|
+cleast_agg|a|u|anycompatible|[0:0]={anycompatiblearray}|{anycompatiblearray}|{v}|{items}|anycompatible|-|aggregate_dummy|1|i|f|n|0|cleast_accum|-|-|-|-|-|-|-|f|f|r|r|0|anycompatible|0|-|0||
+least_agg|a|u|anyelement|[0:0]={anyarray}|{anyarray}|{v}|{items}|anyelement|-|aggregate_dummy|1|i|f|n|0|least_accum|-|-|-|-|-|-|-|f|f|r|r|0|anyelement|0|-|0||
+myavg|a|u|numeric|[0:0]={numeric}||||-|-|aggregate_dummy|1|i|f|n|0|numeric_add|-|-|-|-|-|-|-|f|f|r|r|0|numeric|0|-|0||
+newavg|a|u|numeric|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4_avg_accum|int8_avg|-|-|-|-|-|-|f|f|r|r|0|bigint[]|0|-|0|{0,0}|
+newcnt|a|s|bigint|{}||||-|-|aggregate_dummy|1|i|f|n|0|int8inc|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+newcnt|a|u|bigint|[0:0]={"\"any\""}||||-|int8inc_support|aggregate_dummy|1|i|f|n|0|int8inc_any|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+newsum|a|u|integer|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4pl|-|-|-|-|-|-|-|f|f|r|r|0|integer|0|-|0|0|
+oldcnt|a|u|bigint|{}||||-|-|aggregate_dummy|1|i|f|n|0|int8inc|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+sum2|a|u|bigint|[0:1]={bigint,bigint}||||-|-|aggregate_dummy|1|i|f|n|0|sum3|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+sumdouble|a|u|double precision|[0:0]={"double precision"}||||-|-|aggregate_dummy|1|i|f|n|0|float8pl|-|-|-|-|float8pl|float8mi|-|f|f|r|r|0|double precision|0|double precision|0||
+test_percentile_disc|a|u|anyelement|[0:1]={"double precision",anyelement}||||-|-|aggregate_dummy|1|i|f|o|1|ordered_set_transition|percentile_disc_final|-|-|-|-|-|-|t|f|w|w|0|internal|0|-|0||
+test_rank|a|u|bigint|[0:0]={"\"any\""}|{"\"any\""}|{v}||"any"|-|aggregate_dummy|1|i|f|h|1|ordered_set_transition_multi|rank_final|-|-|-|-|-|-|t|f|w|w|0|internal|0|-|0||
+> CREATE OR REPLACE AGGREGATE myavg (numeric)
+> (
+> 	stype = numeric,
+> 	sfunc = numeric_add,
+> 	finalfunc = numeric_out
+> );
+ERROR:  cannot change return type of existing function
+HINT:  Use DROP AGGREGATE myavg(numeric) first.
+> CREATE OR REPLACE AGGREGATE myavg (order by numeric)
+> (
+> 	stype = numeric,
+> 	sfunc = numeric_add
+> );
+ERROR:  cannot change routine kind
+DETAIL:  "myavg" is an ordinary aggregate function.
+> create function sum4(int8,int8,int8,int8) returns int8 as
+> 'select $1 + $2 + $3 + $4' language sql strict immutable;
+> CREATE OR REPLACE AGGREGATE sum3 (int8,int8,int8)
+> (
+> 	stype = int8,
+> 	sfunc = sum4
+> );
+ERROR:  cannot change routine kind
+DETAIL:  "sum3" is a function.
+> drop function sum4(int8,int8,int8,int8);
+> DROP AGGREGATE myavg (numeric);
+> CREATE AGGREGATE mysum (int)
+> (
+> 	stype = int,
+> 	sfunc = int4pl,
+> 	parallel = pear
+> );
+ERROR:  parameter "parallel" must be SAFE, RESTRICTED, or UNSAFE
+> CREATE FUNCTION float8mi_n(float8, float8) RETURNS float8 AS
+> $$ SELECT $1 - $2; $$
+> LANGUAGE SQL;
+> CREATE AGGREGATE invalidsumdouble (float8)
+> (
+>     stype = float8,
+>     sfunc = float8pl,
+>     mstype = float8,
+>     msfunc = float8pl,
+>     minvfunc = float8mi_n
+> );
+ERROR:  strictness of aggregate's forward and inverse transition functions must match
+> CREATE FUNCTION float8mi_int(float8, float8) RETURNS int AS
+> $$ SELECT CAST($1 - $2 AS INT); $$
+> LANGUAGE SQL;
+> CREATE AGGREGATE wrongreturntype (float8)
+> (
+>     stype = float8,
+>     sfunc = float8pl,
+>     mstype = float8,
+>     msfunc = float8pl,
+>     minvfunc = float8mi_int
+> );
+ERROR:  return type of inverse transition function float8mi_int is not double precision
+> CREATE AGGREGATE case_agg ( 
+> 	"Sfunc1" = int4pl,
+> 	"Basetype" = int4,
+> 	"Stype1" = int4,
+> 	"Initcond1" = '0',
+> 	"Parallel" = safe
+> );
+WARNING:  aggregate attribute "Sfunc1" not recognized
+WARNING:  aggregate attribute "Basetype" not recognized
+WARNING:  aggregate attribute "Stype1" not recognized
+WARNING:  aggregate attribute "Initcond1" not recognized
+WARNING:  aggregate attribute "Parallel" not recognized
+ERROR:  aggregate stype must be specified
+> CREATE AGGREGATE case_agg(float8)
+> (
+> 	"Stype" = internal,
+> 	"Sfunc" = ordered_set_transition,
+> 	"Finalfunc" = percentile_disc_final,
+> 	"Finalfunc_extra" = true,
+> 	"Finalfunc_modify" = read_write,
+> 	"Parallel" = safe
+> );
+WARNING:  aggregate attribute "Stype" not recognized
+WARNING:  aggregate attribute "Sfunc" not recognized
+WARNING:  aggregate attribute "Finalfunc" not recognized
+WARNING:  aggregate attribute "Finalfunc_extra" not recognized
+WARNING:  aggregate attribute "Finalfunc_modify" not recognized
+WARNING:  aggregate attribute "Parallel" not recognized
+ERROR:  aggregate stype must be specified
+> select proname, prokind, proparallel, prorettype::regtype, proargtypes::regtype[], proallargtypes::regtype[], proargmodes, proargnames, provariadic::regtype, prosupport::text, prosrc, procost, provolatile, proisstrict, a.aggkind, a.aggnumdirectargs, a.aggtransfn::text, a.aggfinalfn::text, a.aggcombinefn::text, a.aggserialfn::text, a.aggdeserialfn::text, a.aggmtransfn::text, a.aggminvtransfn::text, a.aggmfinalfn::text, a.aggfinalextra, a.aggmfinalextra, a.aggfinalmodify, a.aggmfinalmodify, a.aggsortop::regoper::text, a.aggtranstype::regtype, a.aggtransspace, a.aggmtranstype::regtype, a.aggmtransspace, a.agginitval, a.aggminitval from pg_proc p join pg_aggregate a on a.aggfnoid = p.oid where pronamespace = 'lane'::regnamespace order by proname, 5;
+aggfns|a|u|aggtype[]|[0:2]={integer,integer,text}||||-|-|aggregate_dummy|1|i|f|n|0|aggfns_trans|-|-|-|-|-|-|-|f|f|r|r|0|aggtype[]|10000|-|0|{}|
+aggfstr|a|u|aggtype[]|[0:2]={integer,integer,text}||||-|-|aggregate_dummy|1|i|f|n|0|aggf_trans|-|-|-|-|-|-|-|f|f|r|r|0|aggtype[]|0|-|0|{}|
+cleast_agg|a|u|anycompatible|[0:0]={anycompatiblearray}|{anycompatiblearray}|{v}|{items}|anycompatible|-|aggregate_dummy|1|i|f|n|0|cleast_accum|-|-|-|-|-|-|-|f|f|r|r|0|anycompatible|0|-|0||
+least_agg|a|u|anyelement|[0:0]={anyarray}|{anyarray}|{v}|{items}|anyelement|-|aggregate_dummy|1|i|f|n|0|least_accum|-|-|-|-|-|-|-|f|f|r|r|0|anyelement|0|-|0||
+newavg|a|u|numeric|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4_avg_accum|int8_avg|-|-|-|-|-|-|f|f|r|r|0|bigint[]|0|-|0|{0,0}|
+newcnt|a|s|bigint|{}||||-|-|aggregate_dummy|1|i|f|n|0|int8inc|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+newcnt|a|u|bigint|[0:0]={"\"any\""}||||-|int8inc_support|aggregate_dummy|1|i|f|n|0|int8inc_any|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+newsum|a|u|integer|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4pl|-|-|-|-|-|-|-|f|f|r|r|0|integer|0|-|0|0|
+oldcnt|a|u|bigint|{}||||-|-|aggregate_dummy|1|i|f|n|0|int8inc|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+sum2|a|u|bigint|[0:1]={bigint,bigint}||||-|-|aggregate_dummy|1|i|f|n|0|sum3|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+sumdouble|a|u|double precision|[0:0]={"double precision"}||||-|-|aggregate_dummy|1|i|f|n|0|float8pl|-|-|-|-|float8pl|float8mi|-|f|f|r|r|0|double precision|0|double precision|0||
+test_percentile_disc|a|u|anyelement|[0:1]={"double precision",anyelement}||||-|-|aggregate_dummy|1|i|f|o|1|ordered_set_transition|percentile_disc_final|-|-|-|-|-|-|t|f|w|w|0|internal|0|-|0||
+test_rank|a|u|bigint|[0:0]={"\"any\""}|{"\"any\""}|{v}||"any"|-|aggregate_dummy|1|i|f|h|1|ordered_set_transition_multi|rank_final|-|-|-|-|-|-|t|f|w|w|0|internal|0|-|0||
+> select pg_describe_object(classid, objid, 0), pg_describe_object(refclassid, refobjid, refobjsubid), deptype from pg_depend where classid = 'pg_proc'::regclass and objid in (select aggfnoid from pg_aggregate) order by 1, 2;
+function aggfns(integer,integer,text)|function aggfns_trans(aggtype[],integer,integer,text)|n
+function aggfns(integer,integer,text)|schema lane|n
+function aggfns(integer,integer,text)|type aggtype[]|n
+function aggfstr(integer,integer,text)|function aggf_trans(aggtype[],integer,integer,text)|n
+function aggfstr(integer,integer,text)|schema lane|n
+function aggfstr(integer,integer,text)|type aggtype[]|n
+function cleast_agg(anycompatiblearray)|function cleast_accum(anycompatible,anycompatiblearray)|n
+function cleast_agg(anycompatiblearray)|schema lane|n
+function least_agg(anyarray)|function least_accum(anyelement,anyarray)|n
+function least_agg(anyarray)|schema lane|n
+function newavg(integer)|schema lane|n
+function newcnt("any")|schema lane|n
+function newcnt()|schema lane|n
+function newsum(integer)|schema lane|n
+function oldcnt()|schema lane|n
+function sum2(bigint,bigint)|function sum3(bigint,bigint,bigint)|n
+function sum2(bigint,bigint)|schema lane|n
+function sumdouble(double precision)|schema lane|n
+function test_percentile_disc(double precision,anyelement)|schema lane|n
+function test_rank("any")|schema lane|n
+> create aggregate x1 (int4) (sfunc = int4pl);
+ERROR:  aggregate stype must be specified
+> create aggregate x2 (int4) (stype = int4);
+ERROR:  aggregate sfunc must be specified
+> create aggregate x3 (int4) (stype = int4, sfunc = int4pl, mstype = int4);
+ERROR:  aggregate msfunc must be specified when mstype is specified
+> create aggregate x4 (int4) (stype = int4, sfunc = int4pl, mstype = int4, msfunc = int4pl);
+ERROR:  aggregate minvfunc must be specified when mstype is specified
+> create aggregate x5 (int4) (stype = int4, sfunc = int4pl, msfunc = int4pl);
+ERROR:  aggregate msfunc must not be specified without mstype
+> create aggregate x6 (int4) (stype = int4, sfunc = int4pl, minvfunc = int4mi);
+ERROR:  aggregate minvfunc must not be specified without mstype
+> create aggregate x7 (int4) (stype = int4, sfunc = int4pl, mfinalfunc = int4abs);
+ERROR:  aggregate mfinalfunc must not be specified without mstype
+> create aggregate x8 (int4) (stype = int4, sfunc = int4pl, msspace = 4);
+ERROR:  aggregate msspace must not be specified without mstype
+> create aggregate x9 (int4) (stype = int4, sfunc = int4pl, minitcond = '1');
+ERROR:  aggregate minitcond must not be specified without mstype
+> create aggregate x10 (int4) (stype = int4, sfunc = int4pl, basetype = int4);
+ERROR:  basetype is redundant with aggregate input type specification
+> create aggregate x11 (int4) (stype = int4, sfunc = int4pl, hypothetical);
+ERROR:  only ordered-set aggregates can be hypothetical
+> create aggregate x12 (int4) (stype = int4, sfunc = int4pl, nope = 3);
+WARNING:  aggregate attribute "nope" not recognized
+> create aggregate x13 (int4) (stype = int4, sfunc = int4pl, finalfunc_modify = nope);
+ERROR:  parameter "finalfunc_modify" must be READ_ONLY, SHAREABLE, or READ_WRITE
+> create aggregate x14 (int4) (stype = int4, sfunc = int4pl, initcond = 'x');
+ERROR:  invalid input syntax for type integer: "x"
+> create aggregate x15 (int4) (stype = int4, sfunc = int4pl, mstype = int4, msfunc = int4pl, minvfunc = int4mi, minitcond = 'x');
+ERROR:  invalid input syntax for type integer: "x"
+> create aggregate x16 (int4) (stype = internal, sfunc = int4pl);
+ERROR:  function int4pl(internal, integer) does not exist
+> create aggregate x17 (int4) (stype = cstring, sfunc = int4pl);
+ERROR:  aggregate transition data type cannot be cstring
+> create aggregate x18 (int4) (stype = record, sfunc = int4pl);
+ERROR:  aggregate transition data type cannot be record
+> create aggregate x19 (int4) (stype = int4, sfunc = int4pl, serialfunc = int4abs, deserialfunc = int4abs);
+ERROR:  serialization functions may be specified only when the aggregate transition data type is internal
+> create aggregate x20 (int4) (stype = anyelement, sfunc = int4pl);
+ERROR:  cannot determine transition data type
+DETAIL:  A result of type anyelement requires at least one input of type anyelement, anyarray, anynonarray, anyenum, anyrange, or anymultirange.
+> create aggregate x21 (int4) (stype = int8, sfunc = int4pl);
+ERROR:  function int4pl(bigint, integer) does not exist
+> create aggregate x22 (int4) (stype = int4, sfunc = nope);
+ERROR:  function nope(integer, integer) does not exist
+> create aggregate x23 (int4) (stype = int4, sfunc = generate_series);
+ERROR:  function generate_series(integer, integer) returns a set
+> create aggregate x24 (int4) (stype = nope, sfunc = int4pl);
+ERROR:  type "nope" does not exist
+> create aggregate x25 (int4) (stype = _int4, sfunc = array_append, sspace = 'x');
+ERROR:  sspace requires an integer value
+> create aggregate x26 (int4) (stype = int4, sfunc = int4pl, combinefunc = int4eq);
+ERROR:  return type of combine function int4eq is not integer
+> create aggregate x27 (int4) (stype = int4, sfunc = int4pl, combinefunc = int48pl);
+ERROR:  function int48pl(integer, bigint) requires run-time type coercion
+> create aggregate x28 (int4) (stype = int4, sfunc = int4pl, sortop = <);
+> create aggregate x29 (int4) (stype = int4, sfunc = int4pl, sortop = <<>>);
+ERROR:  operator does not exist: integer <<>> integer
+> create aggregate x30 (int4) (stype = int4, sfunc = int4pl, support = int4abs);
+ERROR:  function int4abs(internal) does not exist
+> create aggregate x31 (int4) (stype = int4, sfunc = int4pl, support = int8inc_support);
+> create aggregate x32 (int4) (stype = int4, sfunc = int4pl, mstype = int4, msfunc = int4pl, minvfunc = int4mi, mfinalfunc = int4out);
+ERROR:  moving-aggregate implementation returns type cstring, but plain implementation returns type integer
+> create aggregate x33 (int4) (stype = int4, sfunc = int4pl, mstype = int4, msfunc = int4pl, minvfunc = int4mi, mfinalfunc = int4abs, mfinalfunc_extra);
+ERROR:  function int4abs(integer, integer) does not exist
+> create aggregate x34 (int4) (stype = int4, sfunc = int4pl, finalfunc = int4abs, finalfunc_extra);
+ERROR:  function int4abs(integer, integer) does not exist
+> create aggregate x35 (int4) (stype = int4, sfunc = int4pl, mstype = int4, msfunc = int4pl, minvfunc = int4mi, msspace = 12, minitcond = '3', mfinalfunc_modify = shareable, parallel = restricted);
+> create aggregate x36 (int4) (stype = float8, sfunc = int4pl);
+ERROR:  function int4pl(double precision, integer) does not exist
+> create aggregate x37 (int4) (stype = numeric, sfunc = numeric_add);
+ERROR:  function numeric_add(numeric, numeric) requires run-time type coercion
+> create aggregate y1 (sfunc = int4pl, stype = int4);
+ERROR:  aggregate input type must be specified
+> create aggregate y2 (basetype = 'any', sfunc = int4um, stype = int4, initcond = 3);
+> create aggregate y3 (variadic int4[] order by int4) (stype = internal, sfunc = ordered_set_transition);
+ERROR:  an ordered-set aggregate with a VARIADIC direct argument must have one VARIADIC aggregated argument of the same data type
+> create aggregate y4 (int4 order by text) (stype = internal, sfunc = ordered_set_transition, hypothetical);
+ERROR:  a hypothetical-set aggregate must have direct arguments matching its aggregated arguments
+> create aggregate y5 (int4 order by int4) (stype = int4, sfunc = int4pl);
+> create aggregate y6 ("any") (stype = int8, sfunc = int8inc, initcond = 0);
+ERROR:  function int8inc(bigint, "any") does not exist
+> create aggregate y7 (variadic "any") (stype = int8, sfunc = int8inc_any, initcond = 0);
+ERROR:  function int8inc_any(bigint, "any") must accept VARIADIC ANY to be used in this aggregate
+> create aggregate y8 (a int4, b int4) (stype = int8, sfunc = sum3);
+ERROR:  function sum3(bigint, bigint, bigint) requires run-time type coercion
+> create aggregate y9 (out a int4) (stype = int4, sfunc = int4pl);
+ERROR:  aggregates cannot have output arguments
+> create aggregate y10 (a int4 default 3) (stype = int4, sfunc = int4pl);
+ERROR:  syntax error at or near "default"
+> create or replace aggregate y5 (int4, int4) (stype = int4, sfunc = int4pl);
+ERROR:  function int4pl(integer, integer, integer) does not exist
+> create or replace aggregate y5 (int4 order by int4) (stype = int4, sfunc = int4pl, initcond = 7);
+> create aggregate y5 (int4 order by int4) (stype = int4, sfunc = int4pl);
+ERROR:  function "y5" already exists with same argument types
+> create function fx(int4, int4) returns int4 language sql as 'select 1';
+> revoke execute on function fx(int4, int4) from public;
+> create type op_e as enum ('new');
+> create function fe(op_e, op_e) returns op_e language sql as 'select $1';
+> revoke usage on type op_e from public;
+> \as g_a
+> create aggregate z1 (int4) (stype = int4, sfunc = fx);
+ERROR:  permission denied for function fx
+> create aggregate z2 (op_e) (stype = op_e, sfunc = fe);
+ERROR:  permission denied for type op_e
+> create aggregate z3 (numeric) (stype = internal, sfunc = numeric_avg_accum);
+ERROR:  aggregate transition data type cannot be internal
+> create aggregate z4 (int4) (stype = int4, sfunc = int4pl, support = int8inc_support);
+ERROR:  must be superuser to specify a support function
+> create aggregate z5 (int4) (stype = int4, sfunc = int4pl);
+> create aggregate pg_catalog.z6 (int4) (stype = int4, sfunc = int4pl);
+ERROR:  permission denied for schema pg_catalog
+> \as
+> select proname, prokind, proparallel, prorettype::regtype, proargtypes::regtype[], proallargtypes::regtype[], proargmodes, proargnames, provariadic::regtype, prosupport::text, prosrc, procost, provolatile, proisstrict, a.aggkind, a.aggnumdirectargs, a.aggtransfn::text, a.aggfinalfn::text, a.aggcombinefn::text, a.aggserialfn::text, a.aggdeserialfn::text, a.aggmtransfn::text, a.aggminvtransfn::text, a.aggmfinalfn::text, a.aggfinalextra, a.aggmfinalextra, a.aggfinalmodify, a.aggmfinalmodify, a.aggsortop::regoper::text, a.aggtranstype::regtype, a.aggtransspace, a.aggmtranstype::regtype, a.aggmtransspace, a.agginitval, a.aggminitval from pg_proc p join pg_aggregate a on a.aggfnoid = p.oid where pronamespace = 'lane'::regnamespace order by proname, 5;
+aggfns|a|u|aggtype[]|[0:2]={integer,integer,text}||||-|-|aggregate_dummy|1|i|f|n|0|aggfns_trans|-|-|-|-|-|-|-|f|f|r|r|0|aggtype[]|10000|-|0|{}|
+aggfstr|a|u|aggtype[]|[0:2]={integer,integer,text}||||-|-|aggregate_dummy|1|i|f|n|0|aggf_trans|-|-|-|-|-|-|-|f|f|r|r|0|aggtype[]|0|-|0|{}|
+cleast_agg|a|u|anycompatible|[0:0]={anycompatiblearray}|{anycompatiblearray}|{v}|{items}|anycompatible|-|aggregate_dummy|1|i|f|n|0|cleast_accum|-|-|-|-|-|-|-|f|f|r|r|0|anycompatible|0|-|0||
+least_agg|a|u|anyelement|[0:0]={anyarray}|{anyarray}|{v}|{items}|anyelement|-|aggregate_dummy|1|i|f|n|0|least_accum|-|-|-|-|-|-|-|f|f|r|r|0|anyelement|0|-|0||
+newavg|a|u|numeric|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4_avg_accum|int8_avg|-|-|-|-|-|-|f|f|r|r|0|bigint[]|0|-|0|{0,0}|
+newcnt|a|s|bigint|{}||||-|-|aggregate_dummy|1|i|f|n|0|int8inc|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+newcnt|a|u|bigint|[0:0]={"\"any\""}||||-|int8inc_support|aggregate_dummy|1|i|f|n|0|int8inc_any|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+newsum|a|u|integer|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4pl|-|-|-|-|-|-|-|f|f|r|r|0|integer|0|-|0|0|
+oldcnt|a|u|bigint|{}||||-|-|aggregate_dummy|1|i|f|n|0|int8inc|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+sum2|a|u|bigint|[0:1]={bigint,bigint}||||-|-|aggregate_dummy|1|i|f|n|0|sum3|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+sumdouble|a|u|double precision|[0:0]={"double precision"}||||-|-|aggregate_dummy|1|i|f|n|0|float8pl|-|-|-|-|float8pl|float8mi|-|f|f|r|r|0|double precision|0|double precision|0||
+test_percentile_disc|a|u|anyelement|[0:1]={"double precision",anyelement}||||-|-|aggregate_dummy|1|i|f|o|1|ordered_set_transition|percentile_disc_final|-|-|-|-|-|-|t|f|w|w|0|internal|0|-|0||
+test_rank|a|u|bigint|[0:0]={"\"any\""}|{"\"any\""}|{v}||"any"|-|aggregate_dummy|1|i|f|h|1|ordered_set_transition_multi|rank_final|-|-|-|-|-|-|t|f|w|w|0|internal|0|-|0||
+x12|a|u|integer|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4pl|-|-|-|-|-|-|-|f|f|r|r|0|integer|0|-|0||
+x28|a|u|integer|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4pl|-|-|-|-|-|-|-|f|f|r|r|pg_catalog.<|integer|0|-|0||
+x31|a|u|integer|[0:0]={integer}||||-|int8inc_support|aggregate_dummy|1|i|f|n|0|int4pl|-|-|-|-|-|-|-|f|f|r|r|0|integer|0|-|0||
+x35|a|r|integer|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4pl|-|-|-|-|int4pl|int4mi|-|f|f|r|s|0|integer|0|integer|12||3
+y2|a|u|integer|{}||||-|-|aggregate_dummy|1|i|f|n|0|int4um|-|-|-|-|-|-|-|f|f|r|r|0|integer|0|-|0|3|
+y5|a|u|integer|[0:1]={integer,integer}||||-|-|aggregate_dummy|1|i|f|o|1|int4pl|-|-|-|-|-|-|-|f|f|w|w|0|integer|0|-|0|7|
+z5|a|u|integer|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4pl|-|-|-|-|-|-|-|f|f|r|r|0|integer|0|-|0||
+> select pg_describe_object(classid, objid, 0), pg_describe_object(refclassid, refobjid, refobjsubid), deptype from pg_depend where classid = 'pg_proc'::regclass and objid in (select aggfnoid from pg_aggregate) order by 1, 2;
+function aggfns(integer,integer,text)|function aggfns_trans(aggtype[],integer,integer,text)|n
+function aggfns(integer,integer,text)|schema lane|n
+function aggfns(integer,integer,text)|type aggtype[]|n
+function aggfstr(integer,integer,text)|function aggf_trans(aggtype[],integer,integer,text)|n
+function aggfstr(integer,integer,text)|schema lane|n
+function aggfstr(integer,integer,text)|type aggtype[]|n
+function cleast_agg(anycompatiblearray)|function cleast_accum(anycompatible,anycompatiblearray)|n
+function cleast_agg(anycompatiblearray)|schema lane|n
+function least_agg(anyarray)|function least_accum(anyelement,anyarray)|n
+function least_agg(anyarray)|schema lane|n
+function newavg(integer)|schema lane|n
+function newcnt("any")|schema lane|n
+function newcnt()|schema lane|n
+function newsum(integer)|schema lane|n
+function oldcnt()|schema lane|n
+function sum2(bigint,bigint)|function sum3(bigint,bigint,bigint)|n
+function sum2(bigint,bigint)|schema lane|n
+function sumdouble(double precision)|schema lane|n
+function test_percentile_disc(double precision,anyelement)|schema lane|n
+function test_rank("any")|schema lane|n
+function x12(integer)|schema lane|n
+function x28(integer)|schema lane|n
+function x31(integer)|schema lane|n
+function x35(integer)|schema lane|n
+function y2()|schema lane|n
+function y5(integer,integer)|schema lane|n
+function z5(integer)|schema lane|n
+> drop function float8mi_n(float8, float8);
+> drop function aggf_trans(aggtype[], integer, integer, text);
+ERROR:  cannot drop function aggf_trans(aggtype[],integer,integer,text) because other objects depend on it
+DETAIL:  function aggfstr(integer,integer,text) depends on function aggf_trans(aggtype[],integer,integer,text)
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> drop aggregate aggfstr(integer, integer, text), y5 (int4 order by int4);
+> select proname, prokind, proparallel, prorettype::regtype, proargtypes::regtype[], proallargtypes::regtype[], proargmodes, proargnames, provariadic::regtype, prosupport::text, prosrc, procost, provolatile, proisstrict, a.aggkind, a.aggnumdirectargs, a.aggtransfn::text, a.aggfinalfn::text, a.aggcombinefn::text, a.aggserialfn::text, a.aggdeserialfn::text, a.aggmtransfn::text, a.aggminvtransfn::text, a.aggmfinalfn::text, a.aggfinalextra, a.aggmfinalextra, a.aggfinalmodify, a.aggmfinalmodify, a.aggsortop::regoper::text, a.aggtranstype::regtype, a.aggtransspace, a.aggmtranstype::regtype, a.aggmtransspace, a.agginitval, a.aggminitval from pg_proc p join pg_aggregate a on a.aggfnoid = p.oid where pronamespace = 'lane'::regnamespace order by proname, 5;
+aggfns|a|u|aggtype[]|[0:2]={integer,integer,text}||||-|-|aggregate_dummy|1|i|f|n|0|aggfns_trans|-|-|-|-|-|-|-|f|f|r|r|0|aggtype[]|10000|-|0|{}|
+cleast_agg|a|u|anycompatible|[0:0]={anycompatiblearray}|{anycompatiblearray}|{v}|{items}|anycompatible|-|aggregate_dummy|1|i|f|n|0|cleast_accum|-|-|-|-|-|-|-|f|f|r|r|0|anycompatible|0|-|0||
+least_agg|a|u|anyelement|[0:0]={anyarray}|{anyarray}|{v}|{items}|anyelement|-|aggregate_dummy|1|i|f|n|0|least_accum|-|-|-|-|-|-|-|f|f|r|r|0|anyelement|0|-|0||
+newavg|a|u|numeric|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4_avg_accum|int8_avg|-|-|-|-|-|-|f|f|r|r|0|bigint[]|0|-|0|{0,0}|
+newcnt|a|s|bigint|{}||||-|-|aggregate_dummy|1|i|f|n|0|int8inc|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+newcnt|a|u|bigint|[0:0]={"\"any\""}||||-|int8inc_support|aggregate_dummy|1|i|f|n|0|int8inc_any|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+newsum|a|u|integer|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4pl|-|-|-|-|-|-|-|f|f|r|r|0|integer|0|-|0|0|
+oldcnt|a|u|bigint|{}||||-|-|aggregate_dummy|1|i|f|n|0|int8inc|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+sum2|a|u|bigint|[0:1]={bigint,bigint}||||-|-|aggregate_dummy|1|i|f|n|0|sum3|-|-|-|-|-|-|-|f|f|r|r|0|bigint|0|-|0|0|
+sumdouble|a|u|double precision|[0:0]={"double precision"}||||-|-|aggregate_dummy|1|i|f|n|0|float8pl|-|-|-|-|float8pl|float8mi|-|f|f|r|r|0|double precision|0|double precision|0||
+test_percentile_disc|a|u|anyelement|[0:1]={"double precision",anyelement}||||-|-|aggregate_dummy|1|i|f|o|1|ordered_set_transition|percentile_disc_final|-|-|-|-|-|-|t|f|w|w|0|internal|0|-|0||
+test_rank|a|u|bigint|[0:0]={"\"any\""}|{"\"any\""}|{v}||"any"|-|aggregate_dummy|1|i|f|h|1|ordered_set_transition_multi|rank_final|-|-|-|-|-|-|t|f|w|w|0|internal|0|-|0||
+x12|a|u|integer|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4pl|-|-|-|-|-|-|-|f|f|r|r|0|integer|0|-|0||
+x28|a|u|integer|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4pl|-|-|-|-|-|-|-|f|f|r|r|pg_catalog.<|integer|0|-|0||
+x31|a|u|integer|[0:0]={integer}||||-|int8inc_support|aggregate_dummy|1|i|f|n|0|int4pl|-|-|-|-|-|-|-|f|f|r|r|0|integer|0|-|0||
+x35|a|r|integer|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4pl|-|-|-|-|int4pl|int4mi|-|f|f|r|s|0|integer|0|integer|12||3
+y2|a|u|integer|{}||||-|-|aggregate_dummy|1|i|f|n|0|int4um|-|-|-|-|-|-|-|f|f|r|r|0|integer|0|-|0|3|
+z5|a|u|integer|[0:0]={integer}||||-|-|aggregate_dummy|1|i|f|n|0|int4pl|-|-|-|-|-|-|-|f|f|r|r|0|integer|0|-|0||

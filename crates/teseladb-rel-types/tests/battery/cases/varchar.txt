@@ -1,0 +1,115 @@
+CREATE TEMP TABLE VARCHAR_TBL(f1 varchar(1));
+%=
+%%
+INSERT INTO VARCHAR_TBL (f1) VALUES ('a');
+%=
+%%
+INSERT INTO VARCHAR_TBL (f1) VALUES ('A');
+%=
+%%
+INSERT INTO VARCHAR_TBL (f1) VALUES ('1');
+%=
+%%
+INSERT INTO VARCHAR_TBL (f1) VALUES (2);
+%=
+%%
+INSERT INTO VARCHAR_TBL (f1) VALUES ('3');
+%=
+%%
+INSERT INTO VARCHAR_TBL (f1) VALUES ('');
+%=
+%%
+INSERT INTO VARCHAR_TBL (f1) VALUES ('cd');
+%=
+!22001 value too long for type character varying(1)
+%%
+INSERT INTO VARCHAR_TBL (f1) VALUES ('c     ');
+%=
+%%
+SELECT * FROM VARCHAR_TBL;
+%=
+a
+A
+1
+2
+3
+
+c
+%%
+SELECT c.*
+   FROM VARCHAR_TBL c
+   WHERE c.f1 <> 'a';
+%=
+A
+1
+2
+3
+
+c
+%%
+SELECT c.*
+   FROM VARCHAR_TBL c
+   WHERE c.f1 = 'a';
+%=
+a
+%%
+SELECT c.*
+   FROM VARCHAR_TBL c
+   WHERE c.f1 < 'a';
+%=
+A
+1
+2
+3
+
+%%
+SELECT c.*
+   FROM VARCHAR_TBL c
+   WHERE c.f1 <= 'a';
+%=
+a
+A
+1
+2
+3
+
+%%
+SELECT c.*
+   FROM VARCHAR_TBL c
+   WHERE c.f1 > 'a';
+%=
+c
+%%
+SELECT c.*
+   FROM VARCHAR_TBL c
+   WHERE c.f1 >= 'a';
+%=
+a
+c
+%%
+DROP TABLE VARCHAR_TBL;
+%=
+%%
+INSERT INTO VARCHAR_TBL (f1) VALUES ('abcde');
+%=
+!22001 value too long for type character varying(4)
+%%
+SELECT * FROM VARCHAR_TBL;
+%=
+a
+ab
+abcd
+abcd
+%%
+SELECT pg_input_is_valid('abcd  ', 'varchar(4)');
+%=
+t
+%%
+SELECT pg_input_is_valid('abcde', 'varchar(4)');
+%=
+f
+%%
+SELECT * FROM pg_input_error_info('abcde', 'varchar(4)');
+%=
+value too long for type character varying(4)|<null>|<null>|22001
+%%

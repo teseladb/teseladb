@@ -28,6 +28,7 @@ use crate::fence::Span;
 
 mod derived;
 mod opening;
+mod rows;
 mod txn;
 
 pub use opening::RangeOpening;
@@ -1914,6 +1915,14 @@ impl StateMachine for RangeSm {
                 self.apply_put_intents(txn, &record_key, &intents, ctx)?;
                 RangeOutput::Applied { ts: ctx.ts }
             }
+            Command::Rows { kind: _, changes, live_delta } => {
+                self.apply_rows(&changes, live_delta, ctx)?;
+                RangeOutput::Applied { ts: ctx.ts }
+            }
+            Command::SequenceReserve { key, state } => {
+                self.apply_sequence(&key, &state, ctx)?;
+                RangeOutput::Applied { ts: ctx.ts }
+            }
             Command::EndTxn { record } | Command::PushTxn { record } => {
                 self.apply_record(&record, ctx)?;
                 RangeOutput::Applied { ts: ctx.ts }
@@ -2152,6 +2161,8 @@ fn writes_under_freeze(cmd: &Command) -> bool {
         // Faulty variant (007 T017): a range frozen for a merge goes on taking writes.
         Command::Write { .. } => cfg!(not(teseladb_bug = "merge_without_freeze")),
         Command::PutIntents { .. }
+        | Command::Rows { .. }
+        | Command::SequenceReserve { .. }
         | Command::DerivedWrite { .. }
         | Command::EmbedBackfill { .. }
         | Command::EndTxn { .. }

@@ -1,0 +1,720 @@
+x_y	a.a	4	-3	a	a	0	0	0	0	1	x_y.a.a	1	-1	-1	1	1926256468	7171148189833840707	invalid positions	invalid positions			-	a.a	-	x_y
+bb.b_x	A.ñ.ñ	3	0	a.*	a	0	0	0	0	1	bb.b_x.A.ñ.ñ	2	-1	-1	2	-147079232	1291444478186022989	invalid positions	invalid positions			-	-	-	-
+B.a.b	a.a.b.B_X	4	0	*.b	!a	1	0	0	0	-1	B.a.b.a.a.b.B_X	3	-1	-1	3	829635719	-3954107867601064286	invalid positions	invalid positions			B.a.b	-	-	-
+-.c.b.x_y	Ñ.a.a.b.b	0	3	*.b.*	!a	1	1	0	0	-1	-.c.b.x_y.Ñ.a.a.b.b	4	-1	-1	4	-96020406	-8459096290393401270	-.c.b	-.c.b			-.c.b.x_y	-.c.b.x_y	-	-
+c.a.B_X.b.a		0	-3	!a	!a	0	0	0	1	1	c.a.B_X.b.a	5	-1	-1	-1	1033123227	-6146958073470372453	invalid positions	c.a	-	-	-			-
+	b	-1	-2	!a.*	a & b	0	0	1	0	-1	b	0	-1	-1	0	1	0	invalid positions	invalid positions	-	-	b	-		-
+bb	a.a	1	-1	*.!b	a & b	1	0	0	0	1	bb.a.a	1	-1	-1	-1	-1908055927	5268701485254212386	invalid positions	invalid positions			bb	-	-	bb
+a.a	b_yes.b.A	-4	3	a|b.*	a & b	1	0	0	0	-1	a.a.b_yes.b.A	2	-1	-1	-1	40770017	3915835476564003233	invalid positions	invalid positions			a.a	-	-	-
+B_X.b.a	c.x_y.b.a	2	0	*{1}	a | b	0	1	0	0	-1	B_X.b.a.c.x_y.b.a	3	-1	-1	3	1325442930	6525505041047586263	invalid positions				-	B_X.b.a	-	-
+b.B_X.c.bb	B_X.b.-.b.Ñ	4	1	*{2,}.b	a | b	0	1	0	0	1	b.B_X.c.bb.B_X.b.-.b.Ñ	4	-1	-1	4	2105505875	1033235124237730571	invalid positions	invalid positions			-	b.B_X.c.bb	-	-
+c.b.b_x.b_yes.A		-2	-4	*{,2}.B_x@	a | b	0	1	0	1	1	c.b.b_x.b_yes.A	5	-1	-1	-1	-542483227	1939013643812308961	invalid positions	invalid positions	-	-	-	c.b.b_x.b_yes.A		-
+	B	2	4	*{1,3}	a & !b	0	0	1	0	-1	B	0	-1	-1	-1	1	3	invalid positions	invalid positions	-	-	B	-		-
+x_b	A.a	2	-1	a{,}	a & !b	0	0	0	0	1	x_b.A.a	1	-1	-1	-1	1431033874	1176676848173677165	invalid positions	invalid positions			-	A.a	-	x_b
+b_yes.b_yes	a.x_b.b	-1	-2	a{,1}.*	a & !b	1	0	0	0	1	b_yes.b_yes.a.x_b.b	2	-1	-1	-1	1613681953	-6013060696629158303	invalid positions	invalid positions			b_yes.b_yes	-	-	-
+A.ñ.ñ	a.B_X.ñ.a	2	2	a|B{1,2}.*	!( a & b )	0	1	0	0	-1	A.ñ.ñ.a.B_X.ñ.a	3	-1	-1	3	83400877	-445152629394809376		ñ			a.B_X.ñ.a	A.ñ.ñ	-	-
+bb.b.b.A	Ñ.ñ.-.bb.x_b	3	-4	!a{2}.*	!( a & b )	1	1	0	0	-1	bb.b.b.A.Ñ.ñ.-.bb.x_b	4	-1	-1	-1	-1191243067	-5141124121219120502	invalid positions	invalid positions			bb.b.b.A	bb.b.b.A	-	-
+x_y.c.x_y.B_X.A		4	3	!a|b|c{,}.*	!( a & b )	1	1	0	1	1	x_y.c.x_y.B_X.A	5	-1	-1	-1	-2121039493	-7706113130719635119	invalid positions	A	-	-	x_y.c.x_y.B_X.A	x_y.c.x_y.B_X.A		-
+	b	-4	0	b*.*	!( !c )	0	0	1	0	-1	b	0	-1	-1	0	1	-3	invalid positions	invalid positions	-	-	b	-		-
+a	-.bb	1	4	*.B@*.*	!( !c )	0	0	0	0	1	a.-.bb	1	-1	-1	-1	1075015888	3325245193489759330	invalid positions	invalid positions			-.bb	-	-	a
+B.b	b_yes.a.B	-3	4	*.x%.*	!( !c )	0	0	0	0	-1	B.b.b_yes.a.B	2	-1	-1	-1	-1807591128	-5097591673627902144	invalid positions	invalid positions			-	-	-	-
+Ñ.b_x.a	x_b.ñ.bb.-	2	-4	*.x_b%.*	( a | b ) & !( c | ñ )	1	1	0	0	1	Ñ.b_x.a.x_b.ñ.bb.-	3	-1	-1	3	426014845	4993885049846539276	invalid positions	invalid positions			Ñ.b_x.a	Ñ.b_x.a	-	-
+a.a.b.B_X	a.x_y.bb.b_x.B_X	0	1	*.B%@.*	( a | b ) & !( c | ñ )	1	1	0	0	-1	a.a.b.B_X.a.x_y.bb.b_x.B_X	4	-1	-1	4	414417027	-5084063258714603389	a	a	a	a	a.a.b.B_X	a.a.b.B_X	-	-
+b_yes.B.Ñ.b_yes.B		-1	1	*.b_y%*.*	( a | b ) & !( c | ñ )	1	0	0	1	1	b_yes.B.Ñ.b_yes.B	5	-1	-1	-1	1935900501	5103203179234065868	invalid positions	B	-	-	b_yes.B.Ñ.b_yes.B	-		-
+	-	2	-2	*.X_B%@*	B@	0	0	1	0	-1	-	0	-1	-1	0	1	3	invalid positions	invalid positions	-	-	-	-		-
+c	b.a	1	-4	A@.b.*	B@	0	0	0	0	1	c.b.a	1	-1	-1	1	1903645017	-1206544720493184099	invalid positions	invalid positions			-	b.a	-	c
+a.a	b.c.c	3	-3	*{0}	B@	0	0	0	0	-1	a.a.b.c.c	2	-1	-1	2	40770017	6682814420848704609	invalid positions	invalid positions			-	b.c.c	-	-
+b_x.B.x_y	x_b.a.B_X.a	4	0	*.a.*{1}.a.*	x%	0	1	0	0	-1	b_x.B.x_y.x_b.a.B_X.a	3	-1	-1	3	-419747260	-2481934384354161056	invalid positions	invalid positions			x_b.a.B_X.a	b_x.B.x_y	-	-
+b.b.b.B	A.x_b.b.a.a	2	4	*.a.*.b.*.c	x%	0	0	0	0	1	b.b.b.B.A.x_b.b.a.a	4	-1	-1	4	-1017293510	-4550371057076518567	b.B	b.B			-	A.x_b.b.a.a	-	-
+Ñ.a.a.b.b		0	4	*.a{1,}.*{,1}	x%	0	0	0	1	1	Ñ.a.a.b.b	5	-1	-1	-1	-952364363	-1287135733160865099	Ñ.a.a.b	Ñ.a.a.b	-	-	-	-		-
+	b_x	1	2	ñ@.*	x*	0	0	1	0	-1	b_x	0	-1	-1	-1	1	2	invalid positions	invalid positions	-	-	-	-		-
+Ñ	x_b.x_y	1	0	*.!Ñ@.*	x*	0	0	0	0	1	Ñ.x_b.x_y	1	-1	-1	1	-1054825707	-4050132833599332639	invalid positions	invalid positions			x_b.x_y	x_b.x_y	-	Ñ
+a.bb	x_b.a.b	-2	3	*.b|x*|ñ_%@{1,2}.*{,3}	x*	0	0	0	0	-1	a.bb.x_b.a.b	2	-1	-1	-1	1352665498	-1077778689901354411	invalid positions	a.bb			x_b.a.b	x_b.a.b	-	-
+A.B_X.x_b	b_x.a.-.B_X	-1	-3	a.b.*	b_y%*	0	0	0	0	-1	A.B_X.x_b.b_x.a.-.B_X	3	-1	-1	-1	-1612828034	-3602424108061534801	invalid positions	invalid positions			-	-	-	-
+a.B.b_yes.c	bb.b_x.a.x_y.-	0	-2	a.b.c	b_y%*	0	1	0	0	-1	a.B.b_yes.c.bb.b_x.a.x_y.-	4	-1	-1	-1	539757656	66982880264064088	invalid positions	a.B			-	a.B.b_yes.c	-	-
+a.bb.a.b.b		0	-2	*.a.*{7}	b_y%*	0	0	0	1	1	a.bb.a.b.b	5	-1	-1	-1	1970492567	-308405459068169065	invalid positions	a.bb.a	-	-	-	-		-
+	B_X	-4	3	*	X_B%@*	1	0	1	0	-1	B_X	0	-1	-1	-1	1	-3	invalid positions	invalid positions	-	-		B_X		-
+a	Ñ.bb	-2	2	a	X_B%@*	1	0	0	0	-1	a.Ñ.bb	1	-1	-1	-1	1075015888	9186704083671242657	invalid positions	invalid positions			a	-	-	a
+B.B	a.B.c	-1	3	a.*	X_B%@*	0	0	0	0	-1	B.B.a.B.c	2	-1	-1	-1	-1656312095	-7865264208174809695	invalid positions	B			a.B.c	-	-	-
+B_X.B_X.b	b.b.x_y.B_X	3	4	*.b	a & ( b | c ) & !B_x	1	0	0	0	-1	B_X.B_X.b.b.b.x_y.B_X	3	-1	-1	-1	590842815	-1349344627858420610	invalid positions	invalid positions			B_X.B_X.b	-	-	-
+bb.a.x_b.A	b.-.a.b.B	-1	1	*.b.*	a & ( b | c ) & !B_x	0	0	0	0	1	bb.a.x_b.A.b.-.a.b.B	4	-1	-1	4	2070263203	-6089945883921882707	invalid positions	A			b.-.a.b.B	b.-.a.b.B	-	-
+B_X.B.c.b_x.ñ		-4	-3	!a	a & ( b | c ) & !B_x	0	0	0	1	1	B_X.B.c.b_x.ñ	5	-1	-1	-1	692057368	-4624432156867987563	invalid positions	B	-	-	-	-		-
+	x_b	1	-1	!a.*	ñ@ | Ñ	0	0	1	0	-1	x_b	0	-1	-1	0	1	2	invalid positions	invalid positions	-	-	x_b	-		-
+b	bb.x_b	-1	0	*.!b	ñ@ | Ñ	0	0	0	0	-1	b.bb.x_b	1	-1	-1	1	-68821057	-2683586019922020330	invalid positions				bb.x_b	-	-	b
+ñ.bb	a.B.b	-3	-3	a|b.*	ñ@ | Ñ	0	1	0	0	1	ñ.bb.a.B.b	2	-1	-1	2	-548854324	5789109527530363301	invalid positions	invalid positions			a.B.b	ñ.bb	-	-
+A.Ñ.b	Ñ.x_b.a.a	0	0	*{1}	( a | b & c ) | x_y	0	0	0	0	-1	A.Ñ.b.Ñ.x_b.a.a	3	-1	-1	3	271674423	592085018964225079					-	Ñ.x_b.a.a	-	-
+x_y.x_b.bb.A	A.bb.A.A.b	-1	2	*{2,}.b	( a | b & c ) | x_y	0	1	0	0	1	x_y.x_b.bb.A.A.bb.A.A.b	4	-1	-1	4	-776049629	2394905368972619429	invalid positions	A			A.bb.A.A.b	x_y.x_b.bb.A	-	-
+b_x.a.b.bb.-		0	-2	*{,2}.B_x@	( a | b & c ) | x_y	0	1	0	1	1	b_x.a.b.bb.-	5	-1	-1	-1	1911983411	280664982150352179	invalid positions	b_x.a.b	-	-	-	b_x.a.b.bb.-		-
+	x_y	-1	-3	*{1,3}	a & b & c & d	0	0	1	0	-1	x_y	0	-1	-1	0	1	0	invalid positions	invalid positions	-	-	x_y	-		-
+Ñ	a.Ñ	-3	-2	a{,}	a & b & c & d	0	0	0	0	1	Ñ.a.Ñ	1	-1	-1	1	-1054825707	-958180662057491146	invalid positions	invalid positions			-	-	-	Ñ
+a.a	b.a.ñ	-2	0	a{,1}.*	a & b & c & d	1	0	0	0	-1	a.a.b.a.ñ	2	-1	-1	2	40770017	-1173374501873060863	invalid positions				a.a	-	-	-
+ñ.B_X.a	B.a.ñ.a	-2	-3	a|B{1,2}.*	a | ( b | ( c | d ) )	0	1	0	0	1	ñ.B_X.a.B.a.ñ.a	3	-1	-1	-1	-1463623347	-5319861577402700042	invalid positions	invalid positions			B.a.ñ.a	ñ.B_X.a	-	-
+c.-.bb.b	c.c.B_X.b.x_b	1	3	!a{2}.*	a | ( b | ( c | d ) )	1	1	0	0	-1	c.-.bb.b.c.c.B_X.b.x_b	4	-1	-1	4	-1661899069	7899569242423001892	-.bb	-.bb.b	c	c	c.-.bb.b	c.-.bb.b	-	-
+a.b.a.ñ.b		-3	0	!a|b|c{,}.*	a | ( b | ( c | d ) )	1	1	0	1	1	a.b.a.ñ.b	5	-1	-1	-1	-1378570526	3234890709246359294	invalid positions		-	-	a.b.a.ñ.b	a.b.a.ñ.b		-
+	Ñ	1	-2	b*.*	a	0	0	1	0	-1	Ñ	0	-1	-1	0	1	2	invalid positions	invalid positions	-	-	-	-		-
+c	a.a	1	-1	*.B@*.*	a	0	0	0	0	1	c.a.a	1	-1	-1	-1	1903645017	-1206544720493184099	invalid positions	invalid positions			-	a.a	-	c
+b.b	b.x_y.-	-2	-2	*.x%.*	a	0	0	0	0	-1	b.b.b.x_y.-	2	-1	-1	-1	2092693441	-2500781156505912895	invalid positions		b	b	b.x_y.-	-	-	-
+b_yes.b.A	B.b.A.b	-3	1	*.x_b%.*	!A@ & !b@*	0	0	0	0	1	b_yes.b.A.B.b.A.b	3	-1	-1	3	-468440968	4019163014163129946	invalid positions	b_yes			-	-	-	-
+B_X.ñ.B_X.b	B_X.-.x_b.b_yes.ñ	3	-3	*.B%@.*	!A@ & !b@*	1	0	0	0	1	B_X.ñ.B_X.b.B_X.-.x_b.b_yes.ñ	4	-1	-1	-1	-1721629284	-8979096325522812810	invalid positions	invalid positions	B_X	B_X	B_X.ñ.B_X.b	-	-	-
+x_b.x_b.b_x.a.A		1	0	*.b_y%*.*	!A@ & !b@*	0	0	0	1	1	x_b.x_b.b_x.a.A	5	-1	-1	-1	-1568347003	-3804269600977956856	invalid positions		-	-	-			-
+	b_x	-4	3	*.X_B%@*	a	0	0	1	0	-1	b_x	0	-1	-1	-1	1	-3	invalid positions	invalid positions	-	-	b_x	-		-
+bb	b.b	-4	3	A@.b.*	a	0	0	0	0	1	bb.b.b	1	-1	-1	-1	-1908055927	-2303648960032483781	invalid positions	invalid positions			-	-	-	bb
+b.-	ñ.Ñ.a	-4	0	*{0}	a	0	0	0	0	-1	b.-.ñ.Ñ.a	2	-1	-1	2	1720078311	-1872542373416058228	invalid positions	invalid positions			-	ñ.Ñ.a	-	-
+x_y.a.A	a.a.bb.B_X	2	4	*.a.*{1}.a.*	!a	0	0	0	0	1	x_y.a.A.a.a.bb.B_X	3	-1	-1	-1	624039857	-613253444248212943	A	A			-	-	-	-
+c.x_y.b.a	A.A.Ñ.-.c	1	2	*.a.*.b.*.c	!a	0	0	0	0	1	c.x_y.b.a.A.A.Ñ.-.c	4	-1	-1	4	-316381427	-9127370030715938052	x_y	x_y.b			-	A.A.Ñ.-.c	-	-
+bb.x_b.b_x.a.A		-3	3	*.a{1,}.*{,1}	!a	1	0	0	1	1	bb.x_b.b_x.a.A	5	-1	-1	-1	973562236	-1150593541177722858	invalid positions	b_x.a.A	-	-	bb.x_b.b_x.a.A			-
+	a	0	-3	ñ@.*	a & b	0	0	1	0	-1	a	0	-1	-1	0	1	1	invalid positions	invalid positions	-	-	-	-		-
+bb	a.b	2	3	*.!Ñ@.*	a & b	1	0	0	0	1	bb.a.b	1	-1	-1	-1	-1908055927	2833725024626306914	invalid positions	invalid positions			bb	a.b	-	bb
+B_X.a	c.B.b	-2	-4	*.b|x*|ñ_%@{1,2}.*{,3}	a & b	0	0	0	0	-1	B_X.a.c.B.b	2	-1	-1	2	-649200080	5323585699867985725	invalid positions	invalid positions			c.B.b	-	-	-
+a.B.Ñ	c.a.bb.x_y	1	-1	a.b.*	a | b	0	1	0	0	-1	a.B.Ñ.c.a.bb.x_y	3	-1	-1	-1	-495479411	8260387409303590684	invalid positions	B			-	a.B.Ñ	-	-
+x_y.bb.b.a	c.bb.ñ.b_yes.b	4	0	a.b.c	a | b	0	1	0	0	1	x_y.bb.b.a.c.bb.ñ.b_yes.b	4	-1	-1	4	-700781785	-7067777391772250204	invalid positions	invalid positions			-	x_y.bb.b.a	-	-
+B_X.b.-.b.Ñ		3	-4	*.a.*{7}	a | b	0	1	0	1	1	B_X.b.-.b.Ñ	5	-1	-1	-1	-2064474083	39986365108347189	invalid positions	invalid positions	-	-	-	B_X.b.-.b.Ñ		-
+	a	-4	1	*	a & !b	1	0	1	0	-1	a	0	-1	-1	-1	1	-3	invalid positions	invalid positions	-	-		a		-
+bb	c.-	-1	2	a	a & !b	0	0	0	0	-1	bb.c.-	1	-1	-1	-1	-1908055927	-3658030466657065180	invalid positions	bb			-	-	-	bb
+a.c	b.B.bb	-2	-1	a.*	a & !b	1	1	0	0	-1	a.c.b.B.bb	2	-1	-1	-1	869399146	-3043541149682829603	invalid positions	a			a.c	a.c	-	-
+B_X.B.Ñ	Ñ.B.a.B	2	-4	*.b	!( a & b )	0	1	0	0	-1	B_X.B.Ñ.Ñ.B.a.B	3	-1	-1	3	-409715938	7440764672150703771	invalid positions	invalid positions			-	B_X.B.Ñ	-	-
+b.x_b.A.-	-.b.b.A.A	2	-1	*.b.*	!( a & b )	1	1	0	0	1	b.x_b.A.-.-.b.b.A.A	4	-1	-1	-1	-1337274196	549887123618674347	invalid positions	A			b.x_b.A.-	b.x_b.A.-	-	-
+x_y.a.b.b.b_yes		4	-4	!a	!( a & b )	0	0	0	1	1	x_y.a.b.b.b_yes	5	-1	-1	-1	-982018674	8756694336310188904	invalid positions	invalid positions	-	-	-			-
+	b	-2	2	!a.*	!( !c )	0	0	1	0	-1	b	0	-1	-1	-1	1	-1	invalid positions	invalid positions	-	-	b	-		-
+Ñ	b_yes.-	1	3	*.!b	!( !c )	1	0	0	0	1	Ñ.b_yes.-	1	-1	-1	-1	-1054825707	-4050132833599332639	invalid positions	invalid positions			Ñ	-	-	Ñ
+A.a	a.a.x_b	0	1	a|b.*	!( !c )	0	0	0	0	-1	A.a.a.a.x_b	2	-1	-1	2	893899332	-6097120492877524412	A	A			a.a.x_b	-	-	-
+x_y.b_x.Ñ	b.Ñ.-.ñ	2	0	*{1}	( a | b ) & !( c | ñ )	0	0	0	0	1	x_y.b_x.Ñ.b.Ñ.-.ñ	3	-1	-1	3	-1627043007	6204130778171704381	invalid positions				-	-	-	-
+b.a.bb.x_y	b.a.b_x.a.a	2	3	*{2,}.b	( a | b ) & !( c | ñ )	0	1	0	0	1	b.a.bb.x_y.b.a.b_x.a.a	4	-1	-1	4	-639524771	-9207414467627339389	bb	bb.x_y	b.a	b.a	-	b.a.bb.x_y	-	-
+bb.b.b.x_y.A		2	-2	*{,2}.B_x@	( a | b ) & !( c | ñ )	0	1	0	1	1	bb.b.b.x_y.A	5	-1	-1	-1	-1146546334	1658347151293284424	invalid positions	b	-	-	-	bb.b.b.x_y.A		-
+	Ñ	0	0	*{1,3}	B@	0	0	1	0	-1	Ñ	0	-1	-1	0	1	1	invalid positions	invalid positions	-	-	Ñ	-		-
+B	b.B_X	-1	2	a{,}	B@	0	1	0	0	-1	B.b.B_X	1	-1	-1	-1	82457976	5518818016528772078	invalid positions	B			-	B	-	B
+a.b_yes	a.x_y.a	-3	1	a{,1}.*	B@	1	0	0	0	-1	a.b_yes.a.x_y.a	2	-1	-1	2	2103189435	3586429416357300970	invalid positions	invalid positions	a	a	a.b_yes	-	-	-
+A.a.A	c.B.B_X.b	-1	4	a|B{1,2}.*	x%	0	0	0	0	-1	A.a.A.c.B.B_X.b	3	-1	-1	-1	-697166294	2496179486613409171	invalid positions	A			-	-	-	-
+b_yes.a.B.b_yes	A.-.x_y.x_y.a	-1	-1	!a{2}.*	x%	0	0	0	0	1	b_yes.a.B.b_yes.A.-.x_y.x_y.a	4	-1	-1	-1	-341309991	7945293058977358866	invalid positions				A.-.x_y.x_y.a	A.-.x_y.x_y.a	-	-
+c.B.a.Ñ.a		0	-3	!a|b|c{,}.*	x%	1	0	0	1	1	c.B.a.Ñ.a	5	-1	-1	-1	2003063244	-3685164963977735732	invalid positions	c.B	-	-	c.B.a.Ñ.a	-		-
+	-	4	4	b*.*	x*	0	0	1	0	-1	-	0	-1	-1	-1	1	5	invalid positions	invalid positions	-	-	-	-		-
+b	a.x_b	1	2	*.B@*.*	x*	1	0	0	0	1	b.a.x_b	1	-1	-1	-1	-68821057	6026472117936256315	invalid positions	invalid positions			b	a.x_b	-	b
+A.a	x_b.b.-	-1	-3	*.x%.*	x*	0	0	0	0	-1	A.a.x_b.b.-	2	-1	-1	2	893899332	6992617346614656631	invalid positions	invalid positions			x_b.b.-	x_b.b.-	-	-
+b_yes.a.B	b.bb.a.x_b	2	-2	*.x_b%.*	b_y%*	0	1	0	0	1	b_yes.a.B.b.bb.a.x_b	3	-1	-1	-1	-943501582	7954301229604501361	invalid positions	invalid positions			b.bb.a.x_b	b_yes.a.B	-	-
+ñ.a.-.B_X	A.-.b.b_yes.b	0	4	*.B%@.*	b_y%*	1	0	0	0	1	ñ.a.-.B_X.A.-.b.b_yes.b	4	-1	-1	4	-251198257	-4280200129240693553	ñ.a.-.B_X	ñ.a.-.B_X			ñ.a.-.B_X	A.-.b.b_yes.b	-	-
+x_b.Ñ.a.b_yes.b_yes		3	-4	*.b_y%*.*	b_y%*	1	1	0	1	1	x_b.Ñ.a.b_yes.b_yes	5	-1	-1	-1	-88454611	-954734963909704252	invalid positions	invalid positions	-	-	x_b.Ñ.a.b_yes.b_yes	x_b.Ñ.a.b_yes.b_yes		-
+	b	-4	-4	*.X_B%@*	X_B%@*	0	0	1	0	-1	b	0	-1	-1	0	1	-3	invalid positions	invalid positions	-	-	-	-		-
+a	x_b.b_yes	2	-1	A@.b.*	X_B%@*	0	0	0	0	-1	a.x_b.b_yes	1	-1	-1	-1	1075015888	3450171291844392457	invalid positions	invalid positions			-	x_b.b_yes	-	a
+Ñ.x_y	a.c.B	-2	2	*{0}	X_B%@*	0	0	0	0	1	Ñ.x_y.a.c.B	2	-1	-1	2	-708569408	8726042149236417577	invalid positions	Ñ.x_y			-	-	-	-
+a.x_b.b	b.b.x_y.b_yes	1	1	*.a.*{1}.a.*	a & ( b | c ) & !B_x	0	1	0	0	-1	a.x_b.b.b.b.x_y.b_yes	3	-1	-1	3	-653294883	8581532859718650654		x_b			-	a.x_b.b	-	-
+b_yes.c.a.b	c.b.-.a.b	4	1	*.a.*.b.*.c	a & ( b | c ) & !B_x	0	1	0	0	-1	b_yes.c.a.b.c.b.-.a.b	4	-1	-1	4	-1099398945	5615887032575030412	invalid positions	invalid positions			-	b_yes.c.a.b	-	-
+B_X.ñ.x_b.-.a		0	4	*.a{1,}.*{,1}	a & ( b | c ) & !B_x	1	0	0	1	1	B_X.ñ.x_b.-.a	5	-1	-1	-1	-971914144	1601430378417079392	B_X.ñ.x_b.-	B_X.ñ.x_b.-	-	-	B_X.ñ.x_b.-.a	-		-
+	b_yes	1	-3	ñ@.*	ñ@ | Ñ	0	0	1	0	-1	b_yes	0	-1	-1	0	1	2	invalid positions	invalid positions	-	-	-	-		-
+b	bb.b_x	-4	4	*.!Ñ@.*	ñ@ | Ñ	1	0	0	0	-1	b.bb.b_x	1	-1	-1	-1	-68821057	-6354012395229087372	invalid positions	invalid positions			b	-	-	b
+Ñ.b	B_X.b.a	2	-4	*.b|x*|ñ_%@{1,2}.*{,3}	ñ@ | Ñ	1	1	0	0	1	Ñ.b.B_X.b.a	2	-1	-1	2	1591320363	1509004422942633179	invalid positions	invalid positions			Ñ.b	Ñ.b	-	-
+a.b.c	bb.b.b.A	4	-3	a.b.*	( a | b & c ) | x_y	1	1	0	0	-1	a.b.c.bb.b.b.A	3	-1	-1	-1	2068308586	56699079202809159	invalid positions	invalid positions			a.b.c	a.b.c	-	-
+a.B_X.ñ.a	b_yes.B.Ñ.b_yes.B	-2	4	a.b.c	( a | b & c ) | x_y	0	1	0	0	-1	a.B_X.ñ.a.b_yes.B.Ñ.b_yes.B	4	-1	-1	4	-1249706620	1403103151512100108	invalid positions	ñ.a			-	a.B_X.ñ.a	-	-
+b_x.b.x_y.a.-		-2	-4	*.a.*{7}	( a | b & c ) | x_y	0	1	0	1	1	b_x.b.x_y.a.-	5	-1	-1	-1	1836114642	-6046013891544478115	invalid positions	invalid positions	-	-	-	b_x.b.x_y.a.-		-
+	a	4	3	*	a & b & c & d	1	0	1	0	-1	a	0	-1	-1	-1	1	5	invalid positions	invalid positions	-	-		-		a
+a	ñ.bb	-2	2	a	a & b & c & d	1	0	0	0	-1	a.ñ.bb	1	-1	-1	-1	1075015888	9186704083671242657	invalid positions	invalid positions			a	-	-	a
+x_b.A	ñ.B_X.a	1	1	a.*	a & b & c & d	0	0	0	0	-1	x_b.A.ñ.B_X.a	2	-1	-1	2	-1225864676	-6019649288777999230		A			-	-	-	-
+-.ñ.b_x	B_X.ñ.B_X.b	0	-4	*.b	a | ( b | ( c | d ) )	0	0	0	0	-1	-.ñ.b_x.B_X.ñ.B_X.b	3	-1	-1	3	1213899631	5768743371595752303	invalid positions	invalid positions			B_X.ñ.B_X.b	B_X.ñ.B_X.b	-	-
+-.Ñ.b.Ñ	bb.x_b.b_x.a.A	3	0	*.b.*	a | ( b | ( c | d ) )	1	1	0	0	-1	-.Ñ.b.Ñ.bb.x_b.b_x.a.A	4	-1	-1	4	1395848903	6896965924732464022	invalid positions				-.Ñ.b.Ñ	-.Ñ.b.Ñ	-	-
+Ñ.ñ.-.bb.x_b		1	3	!a	a | ( b | ( c | d ) )	0	0	0	1	1	Ñ.ñ.-.bb.x_b	5	-1	-1	-1	344772869	-7198375560827459569	ñ.-	ñ.-.bb	-	-	-	-		-
+	Ñ	-3	4	!a.*	a	0	0	1	0	-1	Ñ	0	-1	-1	-1	1	-2	invalid positions	invalid positions	-	-	Ñ	-		-
+c	a.b_yes	-1	-4	*.!b	a	1	0	0	0	1	c.a.b_yes	1	-1	-1	1	1903645017	8398154713971028468	invalid positions	invalid positions			c	a.b_yes	-	c
+x_b.-	b_yes.a.B	4	-1	a|b.*	a	0	0	0	0	1	x_b.-.b_yes.a.B	2	-1	-1	-1	970940916	-7644989979457101080	invalid positions	invalid positions			-	b_yes.a.B	-	-
+b.Ñ.b	b_yes.c.a.b	-3	0	*{1}	!A@ & !b@*	0	0	0	0	-1	b.Ñ.b.b_yes.c.a.b	3	-1	-1	3	-121206935	-9112781591219573364	invalid positions				-	-	-	-
+a.B_X.a.-	b_x.b.x_y.a.-	3	-2	*{2,}.b	!A@ & !b@*	0	0	0	0	-1	a.B_X.a.-.b_x.b.x_y.a.-	4	-1	-1	-1	-864638873	-4434411527710426992	invalid positions	invalid positions			-	-	-	-
+-.c.A.x_y.bb		-3	-1	*{,2}.B_x@	!A@ & !b@*	0	0	0	1	1	-.c.A.x_y.bb	5	-1	-1	-1	-196839890	7597702197887821426	invalid positions	A.x_y	-	-	-			-
+	Ñ	-3	0	*{1,3}	a	0	0	1	0	-1	Ñ	0	-1	-1	0	1	-2	invalid positions	invalid positions	-	-	Ñ	-		-
+Ñ	a.Ñ	-1	1	a{,}	a	0	0	0	0	1	Ñ.a.Ñ	1	-1	-1	1	-1054825707	4204079350493608652	invalid positions	Ñ			-	a.Ñ	-	Ñ
+b.bb	a.b_yes.b	-1	-4	a{,1}.*	a	1	0	0	0	1	b.bb.a.b_yes.b	2	-1	-1	2	253458571	5384523284308062639	invalid positions	invalid positions			b.bb	a.b_yes.b	-	-
+a.b.c	b_yes.b.b.x_y	-3	-3	a|B{1,2}.*	!a	1	0	0	0	-1	a.b.c.b_yes.b.b.x_y	3	-1	-1	-1	2068308586	6736348872262305239	invalid positions				a.b.c	b_yes.b.b.x_y	-	-
+B.c.b.a	c.a.B_X.b_x.B_X	4	-3	!a{2}.*	!a	1	0	0	0	-1	B.c.b.a.c.a.B_X.b_x.B_X	4	-1	-1	-1	-1527404717	2308945317684695824	invalid positions	invalid positions			B.c.b.a	-	-	-
+x_y.b.ñ.a.ñ		0	3	!a|b|c{,}.*	!a	1	0	0	1	1	x_y.b.ñ.a.ñ	5	-1	-1	-1	-1854199839	7713698980441040865	x_y.b.ñ	x_y.b.ñ	-	-	x_y.b.ñ.a.ñ			-
+	b_yes	0	-1	b*.*	a & b	0	0	1	0	-1	b_yes	0	-1	-1	0	1	1	invalid positions	invalid positions	-	-	b_yes	-		-
+b	-.B_X	-2	-3	*.B@*.*	a & b	1	0	0	0	1	b.-.B_X	1	-1	-1	1	-68821057	3957075854983154639	invalid positions	invalid positions			b	-	-	b
+a.Ñ	A.b.x_b	-3	0	*.x%.*	a & b	0	0	0	0	1	a.Ñ.A.b.x_b	2	-1	-1	2	-2089071578	1924210978014570822	invalid positions	invalid positions			A.b.x_b	-	-	-
+a.bb.b	A.a.c.x_b	-2	-1	*.x_b%.*	a | b	0	1	0	0	1	a.bb.b.A.a.c.x_b	3	-1	-1	-1	-1085863610	7439424615460271099	invalid positions	bb			A.a.c.x_b	a.bb.b	-	-
+Ñ.c.B_X.A	x_b.bb.bb.a.ñ	-4	-3	*.B%@.*	a | b	1	0	0	0	1	Ñ.c.B_X.A.x_b.bb.bb.a.ñ	4	-1	-1	-1	1642339633	-4967348375392724515	invalid positions	Ñ			Ñ.c.B_X.A	x_b.bb.bb.a.ñ	-	-
+b_x.b_x.-.ñ.x_b		1	-2	*.b_y%*.*	a | b	0	0	0	1	1	b_x.b_x.-.ñ.x_b	5	-1	-1	-1	-1603512487	-1172347506074330672	invalid positions	b_x.-	-	-	-	-		-
+	b	-4	-4	*.X_B%@*	a & !b	0	0	1	0	-1	b	0	-1	-1	0	1	-3	invalid positions	invalid positions	-	-	-	-		-
+x_y	b_yes.a	-4	2	A@.b.*	a & !b	0	0	0	0	1	x_y.b_yes.a	1	-1	-1	-1	1926256468	8151456378544021938	invalid positions	invalid positions			-	b_yes.a	-	x_y
+-.bb	A.b_x.-	-2	3	*{0}	a & !b	0	0	0	0	-1	-.bb.A.b_x.-	2	-1	-1	-1	1587291429	-3432110515581253663	invalid positions	-.bb			-	-	-	-
+a.b_yes.b	a.b_x.B.Ñ	-1	2	*.a.*{1}.a.*	!( a & b )	0	0	0	0	1	a.b_yes.b.a.b_x.B.Ñ	3	-1	-1	3	705541957	4899329124852383425	invalid positions	b	a	a	-	a.b_x.B.Ñ	-	-
+-.x_y.a.b_x	B.x_b.b_yes.-.c	0	-3	*.a.*.b.*.c	!( a & b )	0	1	0	0	-1	-.x_y.a.b_x.B.x_b.b_yes.-.c	4	-1	-1	-1	-1795189624	-2065853157770029944	invalid positions	-			-	-.x_y.a.b_x	-	-
+-.b.-.b.bb		3	-2	*.a{1,}.*{,1}	!( a & b )	0	1	0	1	1	-.b.-.b.bb	5	-1	-1	-1	-1902703403	-5509752463883181095	invalid positions		-	-	-	-.b.-.b.bb		-
+	-	0	3	ñ@.*	!( !c )	0	0	1	0	-1	-	0	-1	-1	-1	1	1	invalid positions	invalid positions	-	-	-	-		-
+A	x_b.b_yes	-4	-4	*.!Ñ@.*	!( !c )	1	0	0	0	-1	A.x_b.b_yes	1	-1	-1	1	1656725517	535912960479523132	invalid positions	invalid positions			A	-	-	A
+ñ.a	a.x_y.a	3	0	*.b|x*|ñ_%@{1,2}.*{,3}	!( !c )	1	0	0	0	1	ñ.a.a.x_y.a	2	-1	-1	2	-1860749805	2854909524093965154	invalid positions	invalid positions			ñ.a	-	-	-
+b_yes.a.B	bb.B_X.A.a	2	4	a.b.*	( a | b ) & !( c | ñ )	0	1	0	0	-1	b_yes.a.B.bb.B_X.A.a	3	-1	-1	-1	-943501582	7954301229604501361	B	B			-	b_yes.a.B	-	-
+b_yes.b.b.x_y	b.b.B.b.ñ	1	-2	a.b.c	( a | b ) & !( c | ñ )	0	1	0	0	1	b_yes.b.b.x_y.b.b.B.b.ñ	4	-1	-1	-1	-1662847925	-1914679165800228865	invalid positions	b			-	b_yes.b.b.x_y	-	-
+a.B_X.A.c.c		-4	-1	*.a.*{7}	( a | b ) & !( c | ñ )	0	0	0	1	1	a.B_X.A.c.c	5	-1	-1	-1	1229921980	1366671635304106195	invalid positions	B_X.A.c	-	-	-	-		-
+	b_yes	-1	-4	*	B@	1	0	1	0	-1	b_yes	0	-1	-1	0	1	0	invalid positions	invalid positions	-	-		-		-
+A	b_yes.Ñ	-1	1	a	B@	0	0	0	0	-1	A.b_yes.Ñ	1	-1	-1	1	1656725517	7085970626073673033	invalid positions	A			-	-	-	A
+b.a	bb.x_y.a	2	-2	a.*	B@	0	1	0	0	-1	b.a.bb.x_y.a	2	-1	-1	-1	-1058436910	1246570844930164683	invalid positions	invalid positions			-	b.a	-	-
+-.ñ.Ñ	Ñ.a.B.ñ	1	-4	*.b	x%	0	0	0	0	-1	-.ñ.Ñ.Ñ.a.B.ñ	3	-1	-1	3	1285961532	7924521593732705234	invalid positions	invalid positions			-	-	-	-
+x_b.ñ.bb.-	b_x.A.a.a.c	2	-2	*.b.*	x%	0	1	0	0	1	x_b.ñ.bb.-.b_x.A.a.a.c	4	-1	-1	-1	-191320631	8909583179897901484	invalid positions				-	x_b.ñ.bb.-	-	-
+c.a.B_X.b_x.B_X		-1	-2	!a	x%	0	1	0	1	1	c.a.B_X.b_x.B_X	5	-1	-1	-1	-754594557	702687393851597272	invalid positions	invalid positions	-	-	-	c.a.B_X.b_x.B_X		-
+	bb	4	-3	!a.*	x*	0	0	1	0	-1	bb	0	-1	-1	0	1	5	invalid positions	invalid positions	-	-	bb	-		-
+A	B.A	-1	-4	*.!b	x*	1	0	0	0	-1	A.B.A	1	-1	-1	1	1656725517	7085970626073673033	invalid positions	invalid positions			A	-	-	A
+b.bb	Ñ.b_x.ñ	-4	1	a|b.*	x*	1	0	0	0	-1	b.bb.Ñ.b_x.ñ	2	-1	-1	2	253458571	3636151598670875432	invalid positions	invalid positions			b.bb	-	-	-
+-.b.bb	ñ.b.-.b	2	-1	*{1}	b_y%*	0	0	0	0	-1	-.b.bb.ñ.b.-.b	3	-1	-1	-1	1235044207	1366673787303970431	invalid positions				-	-	-	-
+x_b.b.b.b_x	B_X.b_x.bb.B.b_x	-2	2	*{2,}.b	b_y%*	0	0	0	0	1	x_b.b.b.b_x.B_X.b_x.bb.B.b_x	4	-1	-1	4	-593169961	-4512581181398000917	invalid positions	b.b_x			-	-	-	-
+a.x_y.bb.b_x.B_X		-3	2	*{,2}.B_x@	b_y%*	0	0	0	1	1	a.x_y.bb.b_x.B_X	5	-1	-1	-1	-1611861026	5547195705588794804	invalid positions	bb.b_x	-	-	-	-		-
+	a	4	-3	*{1,3}	X_B%@*	0	0	1	0	-1	a	0	-1	-1	0	1	5	invalid positions	invalid positions	-	-	a	-		-
+c	b_x.x_y	-3	3	a{,}	X_B%@*	0	0	0	0	1	c.b_x.x_y	1	-1	-1	-1	1903645017	-5160702604708340233	invalid positions	invalid positions			-	b_x.x_y	-	c
+a.b	B_X.ñ.b	3	-1	a{,1}.*	X_B%@*	1	0	0	0	1	a.b.B_X.ñ.b	2	-1	-1	-1	-1103066928	1592115781681573787	invalid positions	invalid positions			a.b	B_X.ñ.b	-	-
+a.A.bb	B.b_x.B.a	1	2	a|B{1,2}.*	a & ( b | c ) & !B_x	1	0	0	0	1	a.A.bb.B.b_x.B.a	3	-1	-1	3	208943884	5344897194850012260	A	A.bb			a.A.bb	-	-	-
+A.ñ.x_y.-	B_X.A.b_x.Ñ.B	2	-4	!a{2}.*	a & ( b | c ) & !B_x	1	0	0	0	-1	A.ñ.x_y.-.B_X.A.b_x.Ñ.B	4	-1	-1	-1	369197699	-3133036826768992223	invalid positions	invalid positions			A.ñ.x_y.-	-	-	-
+a.Ñ.a.x_y.a		-3	-2	!a|b|c{,}.*	a & ( b | c ) & !B_x	1	0	0	1	1	a.Ñ.a.x_y.a	5	-1	-1	-1	1502249639	-2721429427930890006	invalid positions	a	-	-	a.Ñ.a.x_y.a	-		-
+	x_y	-4	-4	b*.*	ñ@ | Ñ	0	0	1	0	-1	x_y	0	-1	-1	0	1	-3	invalid positions	invalid positions	-	-	-	-		-
+b_yes	B.c	-1	1	*.B@*.*	ñ@ | Ñ	1	0	0	0	1	b_yes.B.c	1	-1	-1	1	-1157531990	-1917290403679931660	invalid positions	b_yes			b_yes	-	-	b_yes
+B.-	b.c.b_yes	-3	-3	*.x%.*	ñ@ | Ñ	0	0	0	0	-1	B.-.b.c.b_yes	2	-1	-1	2	2114761038	8507730555221526418	invalid positions	invalid positions			-	-	-	-
+a.bb.a	A.B.x_b.ñ	-3	1	*.x_b%.*	( a | b & c ) | x_y	0	1	0	0	1	a.bb.a.A.B.x_b.ñ	3	-1	-1	3	57973335	-3420725575313285062	invalid positions	a			A.B.x_b.ñ	a.bb.a	-	-
+a.B_X.b_x.A	Ñ.c.b_yes.bb.a	-4	2	*.B%@.*	( a | b & c ) | x_y	1	1	0	0	-1	a.B_X.b_x.A.Ñ.c.b_yes.bb.a	4	-1	-1	4	1693991191	-1254771597107211539	invalid positions	a.B_X			a.B_X.b_x.A	a.B_X.b_x.A	-	-
+a.B.b.x_y.a		0	-3	*.b_y%*.*	( a | b & c ) | x_y	0	1	0	1	1	a.B.b.x_y.a	5	-1	-1	-1	-392224621	-8124332636830228333	invalid positions	a.B	-	-	-	a.B.b.x_y.a		-
+	Ñ	0	-4	*.X_B%@*	a & b & c & d	0	0	1	0	-1	Ñ	0	-1	-1	0	1	1	invalid positions	invalid positions	-	-	-	-		-
+-	b_x.b_x	-3	-1	A@.b.*	a & b & c & d	0	0	0	0	-1	-.b_x.b_x	1	-1	-1	-1	-441436187	395693754912809059	invalid positions	invalid positions			-	-	-	-
+-.B_X	-.-.-	-2	2	*{0}	a & b & c & d	0	0	0	0	1	-.B_X.-.-.-	2	-1	-1	2	1222970173	3822548159100448465	invalid positions	-.B_X	-	-	-	-	-	-
+Ñ.b.a	B.ñ.B_X.Ñ	1	-1	*.a.*{1}.a.*	a | ( b | ( c | d ) )	0	1	0	0	1	Ñ.b.a.B.ñ.B_X.Ñ	3	-1	-1	-1	-1133660442	5763786576174912840	invalid positions	b			-	Ñ.b.a	-	-
+b.x_b.b_x.-	x_b.x_y.b_x.b_yes.B_X	2	-3	*.a.*.b.*.c	a | ( b | ( c | d ) )	0	1	0	0	-1	b.x_b.b_x.-.x_b.x_y.b_x.b_yes.B_X	4	-1	-1	-1	-1729935151	-5939445525780878807	invalid positions	invalid positions			-	b.x_b.b_x.-	-	-
+x_b.a.a.b_yes.a		1	-2	*.a{1,}.*{,1}	a | ( b | ( c | d ) )	1	1	0	1	1	x_b.a.a.b_yes.a	5	-1	-1	-1	-1591781192	3273673587467074702	invalid positions	a.a	-	-	x_b.a.a.b_yes.a	x_b.a.a.b_yes.a		-
+	x_b	-2	3	ñ@.*	a	0	0	1	0	-1	x_b	0	-1	-1	-1	1	-1	invalid positions	invalid positions	-	-	-	-		-
+B	x_y.ñ	4	-4	*.!Ñ@.*	a	1	0	0	0	-1	B.x_y.ñ	1	-1	-1	1	82457976	1240775653337703768	invalid positions	invalid positions			B	-	-	B
+b.a	c.B.c	-3	-3	*.b|x*|ñ_%@{1,2}.*{,3}	a	1	1	0	0	-1	b.a.c.B.c	2	-1	-1	2	-1058436910	1778373649041318881	invalid positions	invalid positions			b.a	b.a	-	-
+A.b.x_b	b.b_x.b.a	-4	4	a.b.*	!A@ & !b@*	0	0	0	0	-1	A.b.x_b.b.b_x.b.a	3	-1	-1	-1	-2022064864	-3846894849680671220	invalid positions	invalid positions			-	-	-	-
+b.bb.b.b_x	a.Ñ.c.b_yes.a	-1	0	a.b.c	!A@ & !b@*	0	0	0	0	1	b.bb.b.b_x.a.Ñ.c.b_yes.a	4	-1	-1	4	-204823212	-3307335179382867334	invalid positions				-	-	-	-
+B_X.b.A.c.x_b		2	-4	*.a.*{7}	!A@ & !b@*	0	0	0	1	1	B_X.b.A.c.x_b	5	-1	-1	-1	-862939928	3743356197024418739	invalid positions	invalid positions	-	-	-			-
+	B_X	-2	-1	*	a	1	0	1	0	-1	B_X	0	-1	-1	0	1	-1	invalid positions	invalid positions	-	-		-		B_X
+A	Ñ.b	-1	3	a	a	0	0	0	0	-1	A.Ñ.b	1	-1	-1	-1	1656725517	7085970626073673033	invalid positions	A			-	-	-	A
+bb.b	Ñ.c.B_X	-1	3	a.*	a	0	0	0	0	-1	bb.b.Ñ.c.B_X	2	-1	-1	-1	910987319	-5402066044033731245	invalid positions	b			-	-	-	-
+b.c.c	B.a.b_yes.c	-1	2	*.b	!a	0	1	0	0	1	b.c.c.B.a.b_yes.c	3	-1	-1	3	-925428929	-4342205084294675146	invalid positions	c			-	b.c.c	-	-
+A.a.c.x_b	b.-.-.B_X.b_x	3	1	*.b.*	!a	0	0	0	0	-1	A.a.c.x_b.b.-.-.B_X.b_x	4	-1	-1	4	358285117	-8893074941554073379	invalid positions	x_b			b.-.-.B_X.b_x	b.-.-.B_X.b_x	-	-
+ñ.a.-.b.a		4	0	!a	!a	0	0	0	1	1	ñ.a.-.b.a	5	-1	-1	-1	1468567652	-3154065611697469669	invalid positions		-	-	-			-
+	b	-1	-1	!a.*	a & b	0	0	1	0	-1	b	0	-1	-1	0	1	0	invalid positions	invalid positions	-	-	b	-		-
+x_y	B_X.b	2	-4	*.!b	a & b	1	0	0	0	1	x_y.B_X.b	1	-1	-1	1	1926256468	-3735387049262499974	invalid positions	invalid positions			x_y	-	-	x_y
+a.b	x_b.Ñ.Ñ	-3	-3	a|b.*	a & b	1	1	0	0	-1	a.b.x_b.Ñ.Ñ	2	-1	-1	2	-1103066928	8119507239844994081	invalid positions	invalid positions			a.b	a.b	-	-
+Ñ.A.b_x	c.bb.c.a	-1	2	*{1}	a | b	0	0	0	0	1	Ñ.A.b_x.c.bb.c.a	3	-1	-1	3	-1383227696	-4754216232276831868	invalid positions	b_x			-	c.bb.c.a	-	-
+x_b.a.B_X.a	ñ.Ñ.-.B_X.a	-3	-2	*{2,}.b	a | b	0	1	0	0	-1	x_b.a.B_X.a.ñ.Ñ.-.B_X.a	4	-1	-1	-1	1733646734	7307053304547658539	invalid positions	a			-	x_b.a.B_X.a	-	-
+x_b.bb.bb.a.ñ		-2	-1	*{,2}.B_x@	a | b	0	1	0	1	1	x_b.bb.bb.a.ñ	5	-1	-1	-1	-1351424000	5739720150588618636	invalid positions	a	-	-	-	x_b.bb.bb.a.ñ		-
+	x_b	4	1	*{1,3}	a & !b	0	0	1	0	-1	x_b	0	-1	-1	-1	1	5	invalid positions	invalid positions	-	-	x_b	-		-
+b_yes	B_X.Ñ	4	4	a{,}	a & !b	0	0	0	0	1	b_yes.B_X.Ñ	1	-1	-1	-1	-1157531990	-2698012500975988944	invalid positions	invalid positions			-	-	-	b_yes
+B.A	-.B.A	-3	4	a{,1}.*	a & !b	1	0	0	0	1	B.A.-.B.A	2	-1	-1	-1	-82044554	3303796528326094592	invalid positions	invalid positions			B.A	-	-	-
+a.bb.x_y	b_yes.ñ.a.b	1	2	a|B{1,2}.*	!( a & b )	1	1	0	0	-1	a.bb.x_y.b_yes.ñ.a.b	3	-1	-1	3	909213915	-7559125257530041647	bb	bb.x_y			a.bb.x_y	a.bb.x_y	-	-
+-.b.Ñ.ñ	b.a.B.b_yes.b_yes	-3	-1	!a{2}.*	!( a & b )	1	1	0	0	-1	-.b.Ñ.ñ.b.a.B.b_yes.b_yes	4	-1	-1	-1	355842980	-5221332587164157667	invalid positions	b.Ñ			-.b.Ñ.ñ	-.b.Ñ.ñ	-	-
+A.x_b.b.a.a		-2	4	!a|b|c{,}.*	!( a & b )	1	0	0	1	1	A.x_b.b.a.a	5	-1	-1	-1	1543544442	-7172136782258252773	invalid positions	a.a	-	-	A.x_b.b.a.a			-
+	Ñ	1	4	b*.*	!( !c )	0	0	1	0	-1	Ñ	0	-1	-1	-1	1	2	invalid positions	invalid positions	-	-	-	-		-
+Ñ	x_b.ñ	4	-2	*.B@*.*	!( !c )	0	0	0	0	1	Ñ.x_b.ñ	1	-1	-1	1	-1054825707	-4779730573778553843	invalid positions	invalid positions			-	-	-	Ñ
+b.b_x	a.-.bb	-4	3	*.x%.*	!( !c )	1	0	0	0	1	b.b_x.a.-.bb	2	-1	-1	-1	1034626890	7595246367554986726	invalid positions	invalid positions			b.b_x	-	-	-
+b_yes.bb.a	c.x_y.B.B	4	-3	*.x_b%.*	( a | b ) & !( c | ñ )	0	1	0	0	-1	b_yes.bb.a.c.x_y.B.B	3	-1	-1	-1	2063110577	9080674465119150955	invalid positions	invalid positions			-	b_yes.bb.a	-	-
+b.B_X.b_yes.x_b	x_b.B_X.A.B_X.B	-1	4	*.B%@.*	( a | b ) & !( c | ñ )	1	1	0	0	-1	b.B_X.b_yes.x_b.x_b.B_X.A.B_X.B	4	-1	-1	4	742421675	3828775563526285857	invalid positions	x_b			b.B_X.b_yes.x_b	b.B_X.b_yes.x_b	-	-
+B_X.c.x_b.b_x.b		0	2	*.b_y%*.*	( a | b ) & !( c | ñ )	0	0	0	1	1	B_X.c.x_b.b_x.b	5	-1	-1	-1	-1672095887	6469035011773683569	B_X.c	B_X.c	-	-	-	-		-
+	bb	-1	-4	*.X_B%@*	B@	0	0	1	0	-1	bb	0	-1	-1	0	1	0	invalid positions	invalid positions	-	-	-	-		-
+b	b_x.a	-2	-1	A@.b.*	B@	0	1	0	0	-1	b.b_x.a	1	-1	-1	-1	-68821057	3957075854983154639	invalid positions	invalid positions			-	b	-	b
+b.a	B.a.b	-3	-1	*{0}	B@	0	1	0	0	1	b.a.B.a.b	2	-1	-1	-1	-1058436910	1778373649041318881	invalid positions	invalid positions			-	b.a	-	-
+x_y.x_b.-	b.B_X.c.bb	-4	2	*.a.*{1}.a.*	x%	0	1	0	0	1	x_y.x_b.-.b.B_X.c.bb	3	-1	-1	3	972501127	5575459302281765069	invalid positions	invalid positions			-	x_y.x_b.-	-	-
+b.a.b.b	x_y.c.x_y.B_X.A	4	-2	*.a.*.b.*.c	x%	0	0	0	0	-1	b.a.b.b.x_y.c.x_y.B_X.A	4	-1	-1	-1	-1452896174	8651784576352892343	invalid positions	invalid positions			-	x_y.c.x_y.B_X.A	-	-
+b_yes.x_b.a.b_yes.a		-3	3	*.a{1,}.*{,1}	x%	1	1	0	1	1	b_yes.x_b.a.b_yes.a	5	-1	-1	-1	1307321550	-7283800606955397404	invalid positions	a.b_yes.a	-	-	b_yes.x_b.a.b_yes.a	b_yes.x_b.a.b_yes.a		-
+	Ñ	-4	3	ñ@.*	x*	0	0	1	0	-1	Ñ	0	-1	-1	-1	1	-3	invalid positions	invalid positions	-	-	Ñ	-		-
+b_x	B.B	1	3	*.!Ñ@.*	x*	1	0	0	0	1	b_x.B.B	1	-1	-1	-1	-1126887608	5602612314425878410	invalid positions	invalid positions			b_x	-	-	b_x
+b_yes.a	A.Ñ.b	1	4	*.b|x*|ñ_%@{1,2}.*{,3}	x*	0	0	0	0	1	b_yes.a.A.Ñ.b	2	-1	-1	-1	-448737465	-6400860014437902992	a	a			A.Ñ.b	-	-	-
+b.bb.B_X	c.-.bb.b	1	0	a.b.*	b_y%*	0	0	0	0	-1	b.bb.B_X.c.-.bb.b	3	-1	-1	3	1289871191	5279119854892611357	invalid positions				-	-	-	-
+bb.B_X.-.B	x_b.x_b.b_x.a.A	-3	4	a.b.c	b_y%*	0	0	0	0	-1	bb.B_X.-.B.x_b.x_b.b_x.a.A	4	-1	-1	4	-1630237908	-7787705257090006302	invalid positions	B_X.-.B			-	-	-	-
+a.b_yes.Ñ.A.x_y		1	4	*.a.*{7}	b_y%*	0	1	0	1	1	a.b_yes.Ñ.A.x_y	5	-1	-1	-1	-1491536670	4504361763194473249	b_yes.Ñ.A	b_yes.Ñ.A.x_y	-	-	-	a.b_yes.Ñ.A.x_y		-
+	bb	-3	3	*	X_B%@*	1	0	1	0	-1	bb	0	-1	-1	-1	1	-2	invalid positions	invalid positions	-	-		-		-
+b	A.a	2	2	a	X_B%@*	0	0	0	0	1	b.A.a	1	-1	-1	-1	-68821057	7069591239922593279	invalid positions	invalid positions			-	-	-	b
+x_b.x_y	A.a.A	3	-4	a.*	X_B%@*	0	1	0	0	1	x_b.x_y.A.a.A	2	-1	-1	2	-956333725	-433855273579386993	invalid positions	invalid positions			-	x_b.x_y	-	-
+A.b_x.-	ñ.a.-.B_X	1	-4	*.b	a & ( b | c ) & !B_x	0	0	0	0	-1	A.b_x.-.ñ.a.-.B_X	3	-1	-1	3	1960107658	4427679161942893597	invalid positions	invalid positions			-	-	-	-
+c.A.c.b	B_X.ñ.x_b.-.a	-3	-3	*.b.*	a & ( b | c ) & !B_x	1	0	0	0	1	c.A.c.b.B_X.ñ.x_b.-.a	4	-1	-1	-1	-1764518373	-5083038001472969995	invalid positions				c.A.c.b	-	-	-
+a.x_b.a.b.B		0	3	!a	a & ( b | c ) & !B_x	0	1	0	1	1	a.x_b.a.b.B	5	-1	-1	-1	1208490535	-64676571272177113	a.x_b.a	a.x_b.a	-	-	-	a.x_b.a.b.B		-
+	c	4	-3	!a.*	ñ@ | Ñ	0	0	1	0	-1	c	0	-1	-1	0	1	5	invalid positions	invalid positions	-	-	c	-		-
+b_yes	b.bb	-3	-1	*.!b	ñ@ | Ñ	1	0	0	0	1	b_yes.b.bb	1	-1	-1	-1	-1157531990	704037776285239002	invalid positions	invalid positions			b_yes	-	-	b_yes
+bb.B_X	a.bb.b	4	3	a|b.*	ñ@ | Ñ	0	0	0	0	1	bb.B_X.a.bb.b	2	-1	-1	-1	-1292568807	-8183842521174481935	invalid positions	invalid positions			a.bb.b	-	-	-
+x_b.a.b	-.x_y.a.b_x	-2	-4	*{1}	( a | b & c ) | x_y	0	1	0	0	1	x_b.a.b.-.x_y.a.b_x	3	-1	-1	3	-269049695	1462716315496671073	invalid positions	invalid positions			-	x_b.a.b	-	-
+a.b_x.B.Ñ	a.B_X.A.c.c	4	0	*{2,}.b	( a | b & c ) | x_y	0	1	0	0	1	a.b_x.B.Ñ.a.B_X.A.c.c	4	-1	-1	4	-878698794	316357812158538144	invalid positions	invalid positions	a	a	-	a.b_x.B.Ñ	-	-
+B_X.ñ.b_x.ñ.a		-2	1	*{,2}.B_x@	( a | b & c ) | x_y	0	1	0	1	1	B_X.ñ.b_x.ñ.a	5	-1	-1	-1	-254343491	4564390211477290415	invalid positions	ñ	-	-	-	B_X.ñ.b_x.ñ.a		-
+	c	4	1	*{1,3}	a & b & c & d	0	0	1	0	-1	c	0	-1	-1	-1	1	5	invalid positions	invalid positions	-	-	c	-		-
+b	B.-	-2	-2	a{,}	a & b & c & d	0	0	0	0	1	b.B.-	1	-1	-1	1	-68821057	3957075854983154639	invalid positions	invalid positions			-	-	-	b
+a.A	Ñ.b.a	-3	-3	a{,1}.*	a & b & c & d	1	0	0	0	-1	a.A.Ñ.b.a	2	-1	-1	2	622479646	-1925848631910560799	invalid positions	invalid positions			a.A	-	-	-
+a.B.A	b.bb.b.b_x	-1	-1	a|B{1,2}.*	a | ( b | ( c | d ) )	1	1	0	0	-1	a.B.A.b.bb.b.b_x	3	-1	-1	-1	-2078895483	5380573839093721658	invalid positions				a.B.A	a.B.A	-	-
+b_x.a.-.B_X	ñ.a.-.b.a	-3	-3	!a{2}.*	a | ( b | ( c | d ) )	0	1	0	0	-1	b_x.a.-.B_X.ñ.a.-.b.a	4	-1	-1	-1	1876712357	6429058228266817693	invalid positions				-	b_x.a.-.B_X	-	-
+B.x_b.b_yes.-.c		1	0	!a|b|c{,}.*	a | ( b | ( c | d ) )	1	1	0	1	1	B.x_b.b_yes.-.c	5	-1	-1	-1	-1196553564	3938950864633945201	invalid positions		-	-	B.x_b.b_yes.-.c	B.x_b.b_yes.-.c		-
+	Ñ	-2	3	b*.*	a	0	0	1	0	-1	Ñ	0	-1	-1	-1	1	-1	invalid positions	invalid positions	-	-	-	-		-
+b	b.a	0	1	*.B@*.*	a	1	0	1	0	-1	b.b.a	1	-1	-1	1	-68821057	-1633062336851484737	b	b			b	b.a	-	b
+ñ.b	b.bb.B_X	-3	4	*.x%.*	a	0	0	0	0	1	ñ.b.b.bb.B_X	2	-1	-1	-1	1290380546	-8417417507017651922	invalid positions	invalid positions			-	-	-	-
+a.a.B	c.A.c.b	-4	-2	*.x_b%.*	!A@ & !b@*	0	0	0	0	-1	a.a.B.c.A.c.b	3	-1	-1	-1	1346328472	4806532053017193283	invalid positions	invalid positions			-	-	-	-
+ñ.b_x.B_X.x_y	B_X.ñ.b_x.ñ.a	2	2	*.B%@.*	!A@ & !b@*	1	0	0	0	1	ñ.b_x.B_X.x_y.B_X.ñ.b_x.ñ.a	4	-1	-1	4	117489342	3792582300870386514		B_X.x_y			ñ.b_x.B_X.x_y	-	-	-
+bb.b_x.a.x_y.-		0	4	*.b_y%*.*	!A@ & !b@*	0	0	0	1	1	bb.b_x.a.x_y.-	5	-1	-1	-1	670300130	-9150115639464822814	bb.b_x.a.x_y	bb.b_x.a.x_y	-	-	-			-
+	b_yes	3	-3	*.X_B%@*	a	0	0	1	0	-1	b_yes	0	-1	-1	0	1	4	invalid positions	invalid positions	-	-	-	-		-
+b_yes	ñ.a	0	-2	A@.b.*	a	0	0	0	0	-1	b_yes.ñ.a	1	-1	-1	1	-1157531990	-7347482356371851606	invalid positions	invalid positions			-	ñ.a	-	b_yes
+A.b_yes	c.c.a	4	3	*{0}	a	0	0	0	0	-1	A.b_yes.c.c.a	2	-1	-1	-1	-1338648546	2645110650686549717	invalid positions	invalid positions			-	c.c.a	-	-
+b.B.bb	b_yes.Ñ.Ñ.b	-3	2	*.a.*{1}.a.*	!a	0	1	0	0	-1	b.B.bb.b_yes.Ñ.Ñ.b	3	-1	-1	3	-1064386000	6015894620000281543	invalid positions	b.B			-	b.B.bb	-	-
+ñ.ñ.a.b_x	b.b_yes.Ñ.B_X.c	-1	2	*.a.*.b.*.c	!a	0	0	0	0	1	ñ.ñ.a.b_x.b.b_yes.Ñ.B_X.c	4	-1	-1	4	1842093049	-2865882969060336797	invalid positions	b_x			-	b.b_yes.Ñ.B_X.c	-	-
+B.b.b.a.x_b		3	-2	*.a{1,}.*{,1}	!a	1	0	0	1	1	B.b.b.a.x_b	5	-1	-1	-1	-963106086	2066516592342232840	invalid positions		-	-	B.b.b.a.x_b			-
+	x_y	-2	4	ñ@.*	a & b	0	0	1	0	-1	x_y	0	-1	-1	-1	1	-1	invalid positions	invalid positions	-	-	-	-		-
+-	B.bb	-1	-2	*.!Ñ@.*	a & b	1	0	0	0	-1	-.B.bb	1	-1	-1	1	-441436187	-2547261705027604009	invalid positions	invalid positions			-	-	-	-
+ñ.a	c.Ñ.bb	-1	2	*.b|x*|ñ_%@{1,2}.*{,3}	a & b	1	0	0	0	1	ñ.a.c.Ñ.bb	2	-1	-1	2	-1860749805	2243713479588529914	invalid positions	a			ñ.a	-	-	-
+bb.B.Ñ	Ñ.a.b.x_y	3	1	a.b.*	a | b	0	0	0	0	-1	bb.B.Ñ.Ñ.a.b.x_y	3	-1	-1	3	1810660102	8991359021633345147	invalid positions	invalid positions			-	Ñ.a.b.x_y	-	-
+B.b.B_X.a	a.x_y.B_X.x_b.b_yes	3	0	a.b.c	a | b	0	1	0	0	-1	B.b.B_X.a.a.x_y.B_X.x_b.b_yes	4	-1	-1	4	1717479831	8211969293681479355	invalid positions				-	B.b.B_X.a	-	-
+b.ñ.B.ñ.a		-4	-3	*.a.*{7}	a | b	0	1	0	1	1	b.ñ.B.ñ.a	5	-1	-1	-1	-171623669	6493864024854273745	invalid positions	ñ	-	-	-	b.ñ.B.ñ.a		-
+	B	-1	-4	*	a & !b	1	0	1	0	-1	B	0	-1	-1	0	1	0	invalid positions	invalid positions	-	-		-		-
+B_X	Ñ.a	-1	-1	a	a & !b	0	0	0	0	-1	B_X.Ñ.a	1	-1	-1	-1	2022590113	6142862797030617970	invalid positions				-	Ñ.a	-	B_X
+x_b.b_yes	B.a.c	0	-4	a.*	a & !b	0	0	0	0	1	x_b.b_yes.B.a.c	2	-1	-1	2	254845113	-7137885296624885575	invalid positions	invalid positions			-	B.a.c	-	-
+c.c.a	-.b_x.Ñ.a	0	-4	*.b	!( a & b )	0	1	0	0	1	c.c.a.-.b_x.Ñ.a	3	-1	-1	3	-294738480	2026744343123895760	invalid positions	invalid positions			-	c.c.a	-	-
+x_y.a.b.bb	x_b.ñ.-.Ñ.bb	-3	0	*.b.*	!( a & b )	1	0	0	0	1	x_y.a.b.bb.x_b.ñ.-.Ñ.bb	4	-1	-1	4	-1695025817	1487883506303639894	invalid positions				x_y.a.b.bb	x_b.ñ.-.Ñ.bb	-	-
+a.b.ñ.Ñ.ñ		0	-4	!a	!( a & b )	0	0	0	1	1	a.b.ñ.Ñ.ñ	5	-1	-1	-1	217463224	-3696306282727851592	invalid positions	a	-	-	-			-
+	a	-2	-1	!a.*	!( !c )	0	0	1	0	-1	a	0	-1	-1	0	1	-1	invalid positions	invalid positions	-	-	-	-		-
+b_x	b.a	-1	-1	*.!b	!( !c )	1	0	0	0	1	b_x.b.a	1	-1	-1	-1	-1126887608	-3341680438012186175	invalid positions				b_x	-	-	b_x
+Ñ.bb	a.b_x.a	-1	-2	a|b.*	!( !c )	0	0	0	0	1	Ñ.bb.a.b_x.a	2	-1	-1	-1	-247914507	-2458779117322058311	invalid positions	invalid positions			a.b_x.a	-	-	-
+a.x_y.a	b.b_yes.b_x.a	-4	-2	*{1}	( a | b ) & !( c | ñ )	0	1	0	0	-1	a.x_y.a.b.b_yes.b_x.a	3	-1	-1	-1	-1337426708	-825772734334699062	invalid positions	invalid positions			-	a.x_y.a	-	-
+b_yes.Ñ.Ñ.b	a.a.A.b_x.b_x	4	-4	*{2,}.b	( a | b ) & !( c | ñ )	1	1	0	0	1	b_yes.Ñ.Ñ.b.a.a.A.b_x.b_x	4	-1	-1	-1	1772972534	-2080069424403410170	invalid positions	invalid positions			b_yes.Ñ.Ñ.b	b_yes.Ñ.Ñ.b	-	-
+x_y.c.-.b.b		1	0	*{,2}.B_x@	( a | b ) & !( c | ñ )	0	0	0	1	1	x_y.c.-.b.b	5	-1	-1	-1	1019169824	-390404230235980325	invalid positions		-	-	-	-		-
+	A	2	2	*{1,3}	B@	0	0	1	0	-1	A	0	-1	-1	-1	1	3	invalid positions	invalid positions	-	-	A	-		-
+bb	x_y.x_b	-1	1	a{,}	B@	0	0	0	0	-1	bb.x_y.x_b	1	-1	-1	1	-1908055927	-3658030466657065180	invalid positions	bb			-	-	-	bb
+bb.a	ñ.b.A	0	-4	a{,1}.*	B@	1	0	0	0	-1	bb.a.ñ.b.A	2	-1	-1	2	2054824264	8426688844253503816	invalid positions	invalid positions			bb.a	ñ.b.A	-	-
+a.B.c	b_yes.c.x_b.x_y	-4	-4	a|B{1,2}.*	x%	1	0	0	0	-1	a.B.c.b_yes.c.x_b.x_y	3	-1	-1	3	-1831975983	2833100418800509467	invalid positions	invalid positions			a.B.c	b_yes.c.x_b.x_y	-	-
+bb.B_X.A.a	x_y.b.ñ.bb.b	3	3	!a{2}.*	x%	1	0	0	0	-1	bb.B_X.A.a.x_y.b.ñ.bb.b	4	-1	-1	4	-19176612	1767699437322339948		a			bb.B_X.A.a	x_y.b.ñ.bb.b	-	-
+b.b_yes.Ñ.B_X.c		3	-1	!a|b|c{,}.*	x%	1	0	0	1	1	b.b_yes.Ñ.B_X.c	5	-1	-1	-1	-405177790	405202823223412575	invalid positions	B_X	-	-	b.b_yes.Ñ.B_X.c	-		-
+	B	4	1	b*.*	x*	0	0	1	0	-1	B	0	-1	-1	-1	1	5	invalid positions	invalid positions	-	-	-	-		-
+a	a.B_X	3	4	*.B@*.*	x*	0	0	1	0	-1	a.a.B_X	1	-1	-1	-1	1075015888	-3249926563169018908	invalid positions	invalid positions			a.B_X	-	-	a
+B_X.A	a.Ñ.b_x	-4	-2	*.x%.*	x*	0	0	0	0	-1	B_X.A.a.Ñ.b_x	2	-1	-1	-1	-67490451	6149892654672020582	invalid positions	invalid positions			a.Ñ.b_x	-	-	-
+c.a.x_b	a.Ñ.-.x_b	-2	-1	*.x_b%.*	b_y%*	1	0	0	0	1	c.a.x_b.a.Ñ.-.x_b	3	-1	-1	-1	143580283	-2646850517579764849	invalid positions	a			c.a.x_b	-	-	-
+b.b.x_y.B_X	-.a.b.b_yes.-	3	-4	*.B%@.*	b_y%*	1	0	0	0	1	b.b.x_y.B_X.-.a.b.b_yes.-	4	-1	-1	-1	-1654267538	-6889408127341128017	invalid positions	invalid positions			b.b.x_y.B_X	-.a.b.b_yes.-	-	-
+b.b.B.b.ñ		4	-2	*.b_y%*.*	b_y%*	0	0	0	1	1	b.b.B.b.ñ	5	-1	-1	-1	1823064663	3868237429477359178	invalid positions	invalid positions	-	-	-	-		-
+	a	-3	-2	*.X_B%@*	X_B%@*	0	0	1	0	-1	a	0	-1	-1	0	1	-2	invalid positions	invalid positions	-	-	-	-		-
+B_X	b.b_yes	-3	-2	A@.b.*	X_B%@*	0	1	0	0	-1	B_X.b.b_yes	1	-1	-1	1	2022590113	2406204509787296826	invalid positions	invalid positions			-	B_X	-	B_X
+Ñ.A	b_yes.b_yes.b	-1	0	*{0}	X_B%@*	0	0	0	0	1	Ñ.A.b_yes.b_yes.b	2	-1	-1	2	-978100359	8285221975408679902	invalid positions				-	-	-	-
+b.a.b	a.b.bb.b	-2	-2	*.a.*{1}.a.*	a & ( b | c ) & !B_x	0	1	0	0	1	b.a.b.a.b.bb.b	3	-1	-1	-1	1479373070	-3682385275917174659	invalid positions				-	b.a.b	-	-
+-.bb.a.b	a.x_b.Ñ.x_y.b	4	-3	*.a.*.b.*.c	a & ( b | c ) & !B_x	0	1	0	0	-1	-.bb.a.b.a.x_b.Ñ.x_y.b	4	-1	-1	-1	-429394700	-8122185940542266030	invalid positions	invalid positions			-	-.bb.a.b	-	-
+b.-.a.b.B		-2	1	*.a{1,}.*{,1}	a & ( b | c ) & !B_x	0	1	0	1	1	b.-.a.b.B	5	-1	-1	-1	-154753821	1868905233670868096	invalid positions	b	-	-	-	b.-.a.b.B		-
+	b	3	-4	ñ@.*	ñ@ | Ñ	0	0	1	0	-1	b	0	-1	-1	0	1	4	invalid positions	invalid positions	-	-	-	-		-
+x_y	c.x_b	-3	-4	*.!Ñ@.*	ñ@ | Ñ	1	0	0	0	1	x_y.c.x_b	1	-1	-1	1	1926256468	-3472886000197859885	invalid positions	invalid positions			x_y	-	-	x_y
+a.a	Ñ.b.b	0	-4	*.b|x*|ñ_%@{1,2}.*{,3}	ñ@ | Ñ	0	0	0	0	-1	a.a.Ñ.b.b	2	-1	-1	2	40770017	4263093312945002977	invalid positions	invalid positions			Ñ.b.b	Ñ.b.b	-	-
+a.A.bb	a.Ñ.b.B_X	-1	-1	a.b.*	( a | b & c ) | x_y	0	1	0	0	-1	a.A.bb.a.Ñ.b.B_X	3	-1	-1	-1	208943884	6324815494835809818	invalid positions		a	a	-	a.A.bb	-	-
+B.bb.c.ñ	b.ñ.b.b.c	4	4	a.b.c	( a | b & c ) | x_y	0	0	0	0	-1	B.bb.c.ñ.b.ñ.b.b.c	4	-1	-1	4	-979172937	-6841476888673318545	invalid positions	invalid positions			-	b.ñ.b.b.c	-	-
+b.B_X.x_b.a.B		2	2	*.a.*{7}	( a | b & c ) | x_y	0	1	0	1	1	b.B_X.x_b.a.B	5	-1	-1	-1	1801336	-7600256112356328275		x_b.a	-	-	-	b.B_X.x_b.a.B		-
+	B_X	2	3	*	a & b & c & d	1	0	1	0	-1	B_X	0	-1	-1	-1	1	3	invalid positions	invalid positions	-	-		-		-
+b_yes	b_yes.B	-4	-2	a	a & b & c & d	0	0	1	0	-1	b_yes.b_yes.B	1	-1	-1	1	-1157531990	-8715797909796326961	invalid positions	invalid positions			-	-	-	b_yes
+B.bb	b_yes.b.B	3	2	a.*	a & b & c & d	0	0	0	0	-1	B.bb.b_yes.b.B	2	-1	-1	2	648141298	-547411516810856542	invalid positions	invalid positions			-	-	-	-
+b_x.ñ.x_y	B.x_b.ñ.x_b	-3	1	*.b	a | ( b | ( c | d ) )	0	0	0	0	1	b_x.ñ.x_y.B.x_b.ñ.x_b	3	-1	-1	3	-1616742882	-43822172147370565	invalid positions	b_x			-	-	-	-
+b_yes.a.x_b.bb	b_x.Ñ.B_X.b.A	-1	-4	*.b.*	a | ( b | ( c | d ) )	0	1	0	0	1	b_yes.a.x_b.bb.b_x.Ñ.B_X.b.A	4	-1	-1	-1	2059313246	6202422051292032440	invalid positions	invalid positions			b_x.Ñ.B_X.b.A	b_yes.a.x_b.bb	-	-
+B.a.b.Ñ.a		-1	-4	!a	a | ( b | ( c | d ) )	0	1	0	1	1	B.a.b.Ñ.a	5	-1	-1	-1	1151165250	7789677529251197464	invalid positions	invalid positions	-	-	-	B.a.b.Ñ.a		-
+	b	-2	2	!a.*	a	0	0	1	0	-1	b	0	-1	-1	-1	1	-1	invalid positions	invalid positions	-	-	b	-		b
+x_b	b_yes.B	-1	-1	*.!b	a	1	0	0	0	1	x_b.b_yes.B	1	-1	-1	-1	1431033874	6113805536819138488	invalid positions				x_b	-	-	x_b
+b_yes.Ñ	b.B_X.b_yes	0	-2	a|b.*	a	0	0	0	0	1	b_yes.Ñ.b.B_X.b_yes	2	-1	-1	-1	1716388236	-9146320012610502260	invalid positions				b.B_X.b_yes	-	-	-
+c.Ñ.bb	A.b.b_x.B	-1	4	*{1}	!A@ & !b@*	0	0	0	0	1	c.Ñ.bb.A.b.b_x.B	3	-1	-1	-1	-501122227	6940740797762242284	invalid positions	bb			-	-	-	-
+b.b.x_y.bb	b_yes.B.a.b.x_y	0	-4	*{2,}.b	!A@ & !b@*	0	0	0	0	-1	b.b.x_y.bb.b_yes.B.a.b.x_y	4	-1	-1	-1	-1289946282	2437481298824854358	invalid positions				-	-	-	-
+x_y.B.Ñ.b.b		-2	-3	*{,2}.B_x@	!A@ & !b@*	0	0	0	1	1	x_y.B.Ñ.b.b	5	-1	-1	-1	-993894703	-8650226492314309638	invalid positions	invalid positions	-	-	-			-
+	-	2	1	*{1,3}	a	0	0	1	0	-1	-	0	-1	-1	-1	1	3	invalid positions	invalid positions	-	-	-	-		-
+a	x_b.x_y	-2	-2	a{,}	a	1	1	0	0	-1	a.x_b.x_y	1	-1	-1	1	1075015888	9186704083671242657	invalid positions	invalid positions			a	a	-	a
+bb.x_b	a.ñ.B	2	1	a{,1}.*	a	1	0	0	0	1	bb.x_b.a.ñ.B	2	-1	-1	2	-1884125046	-3211567756958566612	invalid positions	invalid positions			bb.x_b	a.ñ.B	-	-
+bb.x_y.a	a.a.x_b.Ñ	3	2	a|B{1,2}.*	!a	0	0	0	0	1	bb.x_y.a.a.a.x_b.Ñ	3	-1	-1	3	968712805	-2263733892458507121	invalid positions	invalid positions			a.a.x_b.Ñ	-	-	-
+Ñ.a.b.x_y	a.ñ.-.b.a	1	-1	!a{2}.*	!a	0	0	0	0	1	Ñ.a.b.x_y.a.ñ.-.b.a	4	-1	-1	-1	-241009455	130760658362210552	invalid positions	a.b			-	-	-	-
+c.x_y.x_b.b_x.b		2	-1	!a|b|c{,}.*	!a	1	1	0	1	1	c.x_y.x_b.b_x.b	5	-1	-1	-1	1720302158	-3764228520335740072	invalid positions	x_b.b_x	-	-	c.x_y.x_b.b_x.b	c.x_y.x_b.b_x.b		-
+	x_y	-3	4	b*.*	a & b	0	0	1	0	-1	x_y	0	-1	-1	-1	1	-2	invalid positions	invalid positions	-	-	-	-		-
+b_yes	b.x_b	2	-4	*.B@*.*	a & b	1	0	0	0	1	b_yes.b.x_b	1	-1	-1	1	-1157531990	7433569552673525027	invalid positions	invalid positions			b_yes	-	-	b_yes
+b.x_y	A.b_yes.b_x	1	-1	*.x%.*	a & b	1	0	0	0	1	b.x_y.A.b_yes.b_x	2	-1	-1	-1	-207196330	-6788885910002517065	invalid positions				b.x_y	-	-	-
+a.B.b	-.c.b.x_y	-4	4	*.x_b%.*	a | b	0	1	0	0	1	a.B.b.-.c.b.x_y	3	-1	-1	-1	490525239	856474926067480543	invalid positions	invalid positions			-	a.B.b	-	-
+Ñ.a.B.ñ	c.b.b_x.b_yes.A	-2	1	*.B%@.*	a | b	1	1	0	0	1	Ñ.a.B.ñ.c.b.b_x.b_yes.A	4	-1	-1	4	-1728737982	-4340712683648651627	invalid positions	B			Ñ.a.B.ñ	Ñ.a.B.ñ	-	-
+a.x_y.B_X.x_b.b_yes		4	0	*.b_y%*.*	a | b	1	1	0	1	1	a.x_y.B_X.x_b.b_yes	5	-1	-1	-1	-731237259	476785033293979446	invalid positions		-	-	a.x_y.B_X.x_b.b_yes	a.x_y.B_X.x_b.b_yes		-
+	c	1	-4	*.X_B%@*	a & !b	0	0	1	0	-1	c	0	-1	-1	0	1	2	invalid positions	invalid positions	-	-	-	-		-
+B	a.bb	2	4	A@.b.*	a & !b	0	0	0	0	-1	B.a.bb	1	-1	-1	-1	82457976	6909072031024570327	invalid positions	invalid positions			-	a.bb	-	B
+c.b	B_X.B_X.b	1	2	*{0}	a & !b	0	0	0	0	1	c.b.B_X.B_X.b	2	-1	-1	2	-1185367705	5517073930066652447	b	b			-	-	-	-
+B.b_yes.bb	x_y.x_b.bb.A	-2	4	*.a.*{1}.a.*	!( a & b )	0	1	0	0	-1	B.b_yes.bb.x_y.x_b.bb.A	3	-1	-1	-1	-1499106633	4297805814712968192	invalid positions	b_yes.bb			-	B.b_yes.bb	-	-
+Ñ.x_b.a.a	a.b.a.ñ.b	-3	2	*.a.*.b.*.c	!( a & b )	0	1	0	0	1	Ñ.x_b.a.a.a.b.a.ñ.b	4	-1	-1	4	-1457142242	5766227332406138857	invalid positions	x_b.a			-	Ñ.x_b.a.a	-	-
+b_x.A.a.a.c		2	4	*.a{1,}.*{,1}	!( a & b )	1	1	0	1	1	b_x.A.a.a.c	5	-1	-1	-1	1477204916	6681962519238716682	a.a	a.a.c	-	-	b_x.A.a.a.c	b_x.A.a.a.c		-
+	bb	0	2	ñ@.*	!( !c )	0	0	1	0	-1	bb	0	-1	-1	-1	1	1	invalid positions	invalid positions	-	-	-	-		-
+b_x	a.c	2	2	*.!Ñ@.*	!( !c )	1	0	0	0	1	b_x.a.c	1	-1	-1	-1	-1126887608	-2720403611211381054	invalid positions	invalid positions			b_x	a.c	-	b_x
+ñ.c	x_y.b_x.Ñ	0	4	*.b|x*|ñ_%@{1,2}.*{,3}	!( !c )	1	1	0	0	1	ñ.c.x_y.b_x.Ñ	2	-1	-1	-1	-1032120676	-3041725853290785124	ñ.c	ñ.c			ñ.c	ñ.c	-	-
+b.b.b_x	b_yes.a.B.b_yes	-1	1	a.b.*	( a | b ) & !( c | ñ )	0	1	0	0	-1	b.b.b_x.b_yes.a.B.b_yes	3	-1	-1	3	-677900408	-9127865586480921823	invalid positions	b_x			-	b.b.b_x	-	-
+c.a.b.a	x_b.Ñ.a.b_yes.b_yes	4	2	a.b.c	( a | b ) & !( c | ñ )	0	0	0	0	-1	c.a.b.a.x_b.Ñ.a.b_yes.b_yes	4	-1	-1	4	1980174729	-5157788253938665103	invalid positions	invalid positions			-	x_b.Ñ.a.b_yes.b_yes	-	-
+A.bb.A.A.b		1	4	*.a.*{7}	( a | b ) & !( c | ñ )	0	1	0	1	1	A.bb.A.A.b	5	-1	-1	-1	-1735968061	-6147333620995852839	bb.A.A	bb.A.A.b	-	-	-	A.bb.A.A.b		-
+	a	0	1	*	B@	1	0	1	0	-1	a	0	-1	-1	-1	1	1	invalid positions	invalid positions	-	-		-		-
+B	x_b.-	1	-1	a	B@	0	1	0	0	-1	B.x_b.-	1	-1	-1	-1	82457976	-6881429510758644569	invalid positions	invalid positions			-	B	-	B
+b.a	a.b.c	-2	-2	a.*	B@	0	1	0	0	1	b.a.a.b.c	2	-1	-1	-1	-1058436910	2728847072182175123	invalid positions				a.b.c	b.a	-	-
+a.B_X.B_X	Ñ.c.B_X.A	-2	-1	*.b	x%	0	0	0	0	-1	a.B_X.B_X.Ñ.c.B_X.A	3	-1	-1	-1	-1698476784	5106053287710362657	invalid positions	B_X			-	-	-	-
+c.bb.x_y.a	-.b.-.b.bb	-4	3	*.b.*	x%	0	1	0	0	1	c.bb.x_y.a.-.b.-.b.bb	4	-1	-1	4	1709208077	4960206177348685928	invalid positions	c.bb.x_y			-.b.-.b.bb	c.bb.x_y.a	-	-
+B_X.x_b.a.ñ.A		3	2	!a	x%	0	1	0	1	1	B_X.x_b.a.ñ.A	5	-1	-1	-1	-1500203186	3562003557004116057	invalid positions	ñ.A	-	-	-	B_X.x_b.a.ñ.A		-
+	A	0	3	!a.*	x*	0	0	1	0	-1	A	0	-1	-1	-1	1	1	invalid positions	invalid positions	-	-	A	-		-
+bb	a.b	-1	0	*.!b	x*	1	0	0	0	1	bb.a.b	1	-1	-1	1	-1908055927	-3658030466657065180	invalid positions				bb	-	-	bb
+Ñ.a	a.bb.a	-1	2	a|b.*	x*	0	0	0	0	1	Ñ.a.a.bb.a	2	-1	-1	2	-1559809988	-8559035901529132716	invalid positions	a			a.bb.a	-	-	-
+B_X.A.-	b.x_b.b_x.-	0	2	*{1}	b_y%*	0	0	0	0	-1	B_X.A.-.b.x_b.b_x.-	3	-1	-1	3	1761327097	1235586028949714937	B_X.A	B_X.A			-	-	-	-
+ñ.b_x.x_b.a	B_X.b.A.c.x_b	-2	-1	*{2,}.b	b_y%*	0	0	0	0	1	ñ.b_x.x_b.a.B_X.b.A.c.x_b	4	-1	-1	-1	-1892125463	4465181143578687538	invalid positions	x_b			-	-	-	-
+-.Ñ.bb.B.x_b		4	-4	*{,2}.B_x@	b_y%*	0	0	0	1	1	-.Ñ.bb.B.x_b	5	-1	-1	-1	375581267	3910661180902219766	invalid positions	invalid positions	-	-	-	-		-
+	b_yes	1	2	*{1,3}	X_B%@*	0	0	1	0	-1	b_yes	0	-1	-1	-1	1	2	invalid positions	invalid positions	-	-	b_yes	-		-
+x_y	b.b_x	-4	2	a{,}	X_B%@*	0	0	0	0	1	x_y.b.b_x	1	-1	-1	-1	1926256468	8151456378544021938	invalid positions	invalid positions			-	b.b_x	-	x_y
+B.A	x_y.x_b.-	0	-4	a{,1}.*	X_B%@*	1	0	0	0	-1	B.A.x_y.x_b.-	2	-1	-1	2	-82044554	-4649381421753034378	invalid positions	invalid positions			B.A	x_y.x_b.-	-	-
+B.a.c	bb.B_X.-.B	-3	4	a|B{1,2}.*	a & ( b | c ) & !B_x	1	1	0	0	-1	B.a.c.bb.B_X.-.B	3	-1	-1	-1	-1492865503	-9059587186999762760	invalid positions	B.a.c			B.a.c	B.a.c	-	-
+b_x.A.b.B_X	a.x_b.a.b.B	-3	4	!a{2}.*	a & ( b | c ) & !B_x	1	0	0	0	1	b_x.A.b.B_X.a.x_b.a.b.B	4	-1	-1	4	1220084488	2785879407655480463	invalid positions	A.b.B_X			b_x.A.b.B_X	a.x_b.a.b.B	-	-
+c.b.b.a.B		3	0	!a|b|c{,}.*	a & ( b | c ) & !B_x	1	1	0	1	1	c.b.b.a.B	5	-1	-1	-1	1562430369	2350239289483760084	invalid positions		-	-	c.b.b.a.B	c.b.b.a.B		-
+	b	3	4	b*.*	ñ@ | Ñ	0	0	1	0	-1	b	0	-1	-1	-1	1	4	invalid positions	invalid positions	-	-	b	-		-
+b	A.b_yes	-1	4	*.B@*.*	ñ@ | Ñ	1	0	0	0	1	b.A.b_yes	1	-1	-1	-1	-68821057	-2683586019922020330	invalid positions	b			b	-	-	b
+a.Ñ	bb.B.Ñ	-3	-1	*.x%.*	ñ@ | Ñ	0	1	0	0	-1	a.Ñ.bb.B.Ñ	2	-1	-1	-1	-2089071578	1924210978014570822	invalid positions	invalid positions			-	a.Ñ	-	-
+Ñ.b_x.ñ	x_y.a.b.bb	2	-4	*.x_b%.*	( a | b & c ) | x_y	1	0	0	0	1	Ñ.b_x.ñ.x_y.a.b.bb	3	-1	-1	3	-605155829	-305358125239218175	invalid positions	invalid positions			Ñ.b_x.ñ	x_y.a.b.bb	-	-
+-.b_x.Ñ.a	x_y.c.-.b.b	3	0	*.B%@.*	( a | b & c ) | x_y	1	1	0	0	-1	-.b_x.Ñ.a.x_y.c.-.b.b	4	-1	-1	4	-1802660001	2440811292287873449	invalid positions				-.b_x.Ñ.a	-.b_x.Ñ.a	-	-
+a.a.A.b_yes.B_X		2	4	*.b_y%*.*	( a | b & c ) | x_y	1	1	0	1	1	a.a.A.b_yes.B_X	5	-1	-1	-1	-1717007292	-5071689369248307862	A.b_yes	A.b_yes.B_X	-	-	a.a.A.b_yes.B_X	a.a.A.b_yes.B_X		-
+	B_X	-1	-4	*.X_B%@*	a & b & c & d	0	0	1	0	-1	B_X	0	-1	-1	0	1	0	invalid positions	invalid positions	-	-	B_X	-		-
+x_b	a.a	-1	-1	A@.b.*	a & b & c & d	0	0	0	0	1	x_b.a.a	1	-1	-1	-1	1431033874	6113805536819138488	invalid positions				-	-	-	x_b
+Ñ.b	b_x.ñ.x_y	-2	0	*{0}	a & b & c & d	0	0	0	0	1	Ñ.b.b_x.ñ.x_y	2	-1	-1	2	1591320363	7256577655342907677	invalid positions				-	-	-	-
+b.a.ñ	b.b.x_y.bb	0	-1	*.a.*{1}.a.*	a | ( b | ( c | d ) )	0	1	0	0	-1	b.a.ñ.b.b.x_y.bb	3	-1	-1	-1	1592039341	-39611712979822675	invalid positions	b.a	b	b	-	b.a.ñ	-	-
+ñ.b.-.b	c.x_y.x_b.b_x.b	1	4	*.a.*.b.*.c	a | ( b | ( c | d ) )	0	1	0	0	1	ñ.b.-.b.c.x_y.x_b.b_x.b	4	-1	-1	4	-2058285796	-85641974633153190	b.-.b	b.-.b			-	ñ.b.-.b	-	-
+x_b.ñ.-.Ñ.bb		-2	-3	*.a{1,}.*{,1}	a | ( b | ( c | d ) )	0	0	0	1	1	x_b.ñ.-.Ñ.bb	5	-1	-1	-1	-411969811	3702165267982483696	invalid positions	invalid positions	-	-	-	-		-
+	b_x	4	2	ñ@.*	a	0	0	1	0	-1	b_x	0	-1	-1	-1	1	5	invalid positions	invalid positions	-	-	-	-		-
+b	b.a	4	-2	*.!Ñ@.*	a	1	0	1	0	-1	b.b.a	1	-1	-1	1	-68821057	2625920243737507349	invalid positions	invalid positions			b	b.a	-	b
+B_X.bb	B_X.A.-	-4	-4	*.b|x*|ñ_%@{1,2}.*{,3}	a	0	0	0	0	1	B_X.bb.B_X.A.-	2	-1	-1	2	662695401	3310330734160013669	invalid positions	invalid positions	B_X	B_X	-	-	-	-
+b_x.bb.bb	b_x.A.b.B_X	3	0	a.b.*	!A@ & !b@*	0	0	0	0	1	b_x.bb.bb.b_x.A.b.B_X	3	-1	-1	3	-1535481208	-3172087479283720801	invalid positions	invalid positions	b_x	b_x	-	-	-	-
+B.a.ñ.a	a.a.A.b_yes.B_X	-2	-4	a.b.c	!A@ & !b@*	0	0	0	0	-1	B.a.ñ.a.a.a.A.b_yes.B_X	4	-1	-1	-1	221606475	-4821603975116418987	invalid positions	invalid positions			-	-	-	-
+B_X.b_x.bb.B.b_x		-1	-3	*.a.*{7}	!A@ & !b@*	0	0	0	1	1	B_X.b_x.bb.B.b_x	5	-1	-1	-1	1785181490	2771894046742673160	invalid positions	invalid positions	-	-	-			-
+	x_y	-3	3	*	a	1	0	1	0	-1	x_y	0	-1	-1	-1	1	-2	invalid positions	invalid positions	-	-		-		x_y
+x_y	a.b	-1	-1	a	a	0	0	0	0	1	x_y.a.b	1	-1	-1	-1	1926256468	-3724278941625517351	invalid positions				-	a.b	-	x_y
+b.bb	x_b.c.c	-2	-2	a.*	a	0	0	0	0	-1	b.bb.x_b.c.c	2	-1	-1	-1	253458571	2824442884153881575	invalid positions				-	-	-	-
+x_y.a.bb	b.b_yes.B_X.b	1	2	*.b	!a	0	0	0	0	1	x_y.a.bb.b.b_yes.B_X.b	3	-1	-1	3	1354225709	-7218659475713709935	a	a.bb			b.b_yes.B_X.b	b.b_yes.B_X.b	-	-
+B.b.a.B_X	b.c.b.b_x.a	2	-4	*.b.*	!a	1	0	0	0	-1	B.b.a.B_X.b.c.b.b_x.a	4	-1	-1	-1	-939943143	3722381689121245933	invalid positions	invalid positions			B.b.a.B_X	-	-	-
+c.c.B_X.b.x_b		1	-4	!a	!a	0	1	0	1	1	c.c.B_X.b.x_b	5	-1	-1	-1	-392494156	-2802907406802201816	invalid positions		-	-	-	c.c.B_X.b.x_b		-
+	a	-3	-3	!a.*	a & b	0	0	1	0	-1	a	0	-1	-1	0	1	-2	invalid positions	invalid positions	-	-	-	-		-
+a	c.ñ	1	-4	*.!b	a & b	1	0	0	0	-1	a.c.ñ	1	-1	-1	1	1075015888	3325245193489759330	invalid positions	invalid positions			a	-	-	a
+a.b	bb.a.a	0	-4	a|b.*	a & b	1	1	0	0	-1	a.b.bb.a.a	2	-1	-1	2	-1103066928	-961955203756554032	invalid positions	invalid positions			a.b	a.b	-	-
+b_yes.c.b	a.Ñ.B.-	-2	4	*{1}	a | b	0	1	0	0	1	b_yes.c.b.a.Ñ.B.-	3	-1	-1	-1	-1177081392	4990290151400183867	invalid positions	c.b			-	b_yes.c.b	-	-
+a.B_X.b.B_X	b.a.-.a.B_X	-1	-4	*{2,}.b	a | b	0	1	0	0	-1	a.B_X.b.B_X.b.a.-.a.B_X	4	-1	-1	-1	500180500	8622828002604606896	invalid positions	invalid positions			-	a.B_X.b.B_X	-	-
+a.x_b.ñ.b_x.a		0	-3	*{,2}.B_x@	a | b	0	1	0	1	1	a.x_b.ñ.b_x.a	5	-1	-1	-1	648184100	3347399710450286884	invalid positions	a.x_b	-	-	-	a.x_b.ñ.b_x.a		-
+	a	-4	4	*{1,3}	a & !b	0	0	1	0	-1	a	0	-1	-1	-1	1	-3	invalid positions	invalid positions	-	-	a	a		a
+a	-.B_X	4	-1	a{,}	a & !b	1	1	0	0	1	a.-.B_X	1	-1	-1	-1	1075015888	-8923491202690139061	invalid positions	invalid positions			a	a	-	a
+b.a	x_b.a.B	-4	2	a{,1}.*	a & !b	1	0	0	0	-1	b.a.x_b.a.B	2	-1	-1	2	-1058436910	4909248912739137339	invalid positions	invalid positions			b.a	x_b.a.B	-	-
+x_b.c.c	-.ñ.b.x_b	-4	-1	a|B{1,2}.*	!( a & b )	0	1	0	0	1	x_b.c.c.-.ñ.b.x_b	3	-1	-1	-1	1621115602	-8853659611500538940	invalid positions	invalid positions			-	x_b.c.c	-	-
+a.Ñ.B.bb	b_x.B_X.B_X.b_yes.x_b	-1	-4	!a{2}.*	!( a & b )	0	1	0	0	-1	a.Ñ.B.bb.b_x.B_X.B_X.b_yes.x_b	4	-1	-1	-1	-1199918889	-5207697840443475612	invalid positions	invalid positions			b_x.B_X.B_X.b_yes.x_b	a.Ñ.B.bb	-	-
+b.bb.Ñ.b.x_b		-2	-3	!a|b|c{,}.*	!( a & b )	1	1	0	1	1	b.bb.Ñ.b.x_b	5	-1	-1	-1	-545889954	-2745279715145711503	invalid positions	invalid positions	-	-	b.bb.Ñ.b.x_b	b.bb.Ñ.b.x_b		-
+	c	-4	-2	b*.*	!( !c )	0	0	1	0	-1	c	0	-1	-1	0	1	-3	invalid positions	invalid positions	-	-	-	c		-
+Ñ	bb.Ñ	2	-2	*.B@*.*	!( !c )	0	0	0	0	1	Ñ.bb.Ñ	1	-1	-1	1	-1054825707	-9105217674923330139	invalid positions	invalid positions			bb.Ñ	-	-	Ñ
+b_x.x_y	a.b.b_yes	2	1	*.x%.*	!( !c )	1	0	0	0	1	b_x.x_y.a.b.b_yes	2	-1	-1	2	1352478957	4165821371732445401	invalid positions	invalid positions			b_x.x_y	-	-	-
+a.b_x.a	A.x_b.b_yes.b	-3	1	*.x_b%.*	( a | b ) & !( c | ñ )	1	1	0	0	1	a.b_x.a.A.x_b.b_yes.b	3	-1	-1	3	-1495612552	144709663032980406	invalid positions	a			a.b_x.a	a.b_x.a	-	-
+b.b_yes.B_X.b	b.b_yes.ñ.A.x_b	3	2	*.B%@.*	( a | b ) & !( c | ñ )	1	1	0	0	-1	b.b_yes.B_X.b.b.b_yes.ñ.A.x_b	4	-1	-1	4	961477898	2304533366226878196	invalid positions	b	b.b_yes	b.b_yes	b.b_yes.B_X.b	b.b_yes.B_X.b	-	-
+ñ.a.Ñ.x_b.c		3	-3	*.b_y%*.*	( a | b ) & !( c | ñ )	0	0	0	1	1	ñ.a.Ñ.x_b.c	5	-1	-1	-1	491250218	6759233004638424581	invalid positions	invalid positions	-	-	-	-		-
+	b_yes	-3	0	*.X_B%@*	B@	0	0	1	0	-1	b_yes	0	-1	-1	0	1	-2	invalid positions	invalid positions	-	-	-	-		-
+x_y	b.a	-4	2	A@.b.*	B@	0	0	0	0	1	x_y.b.a	1	-1	-1	-1	1926256468	8151456378544021938	invalid positions	invalid positions			-	b.a	-	x_y
+a.a	b_yes.a.b_yes	3	0	*{0}	B@	0	0	0	0	-1	a.a.b_yes.a.b_yes	2	-1	-1	2	40770017	6682814420848704609	invalid positions	invalid positions			-	-	-	-
+B_X.ñ.b	a.a.x_b.c	2	-1	*.a.*{1}.a.*	x%	0	0	0	0	-1	B_X.ñ.b.a.a.x_b.c	3	-1	-1	-1	-620706910	-8079214797023196754	invalid positions				-	a.a.x_b.c	-	-
+b.b_yes.b_x.a	c.b.bb.b_yes.ñ	-4	2	*.a.*.b.*.c	x%	0	1	0	0	-1	b.b_yes.b_x.a.c.b.bb.b_yes.ñ	4	-1	-1	4	-1039213996	1992472494850553681	invalid positions	b.b_yes			-	b.b_yes.b_x.a	-	-
+b.c.b.b_x.a		2	-1	*.a{1,}.*{,1}	x%	1	1	0	1	1	b.c.b.b_x.a	5	-1	-1	-1	-1237052659	8971546454485778781	invalid positions	b.b_x	-	-	b.c.b.b_x.a	b.c.b.b_x.a		-
+	x_b	-4	2	ñ@.*	x*	0	0	1	0	-1	x_b	0	-1	-1	-1	1	-3	invalid positions	invalid positions	-	-	-	x_b		-
+x_y	x_y.c	-1	2	*.!Ñ@.*	x*	1	1	1	0	-1	x_y.x_y.c	1	-1	-1	-1	1926256468	-3724278941625517351	invalid positions	x_y			x_y	x_y	-	x_y
+B.bb	b_x.x_b.c	-2	2	*.b|x*|ñ_%@{1,2}.*{,3}	x*	0	0	0	0	-1	B.bb.b_x.x_b.c	2	-1	-1	2	648141298	-1412146821989308126	invalid positions	B.bb			b_x.x_b.c	b_x.x_b.c	-	-
+b.x_y.-	A.bb.ñ.b_yes	-2	1	a.b.*	b_y%*	0	0	0	0	1	b.x_y.-.A.bb.ñ.b_yes	3	-1	-1	3	1725412144	-8578708394624561847	invalid positions	x_y			-	A.bb.ñ.b_yes	-	-
+B.b_x.B.a	b_x.Ñ.b.ñ.a	-1	2	a.b.c	b_y%*	0	0	0	0	-1	B.b_x.B.a.b_x.Ñ.b.ñ.a	4	-1	-1	4	-1486747927	7407288003017840421	invalid positions	a			-	-	-	-
+a.a.A.b_x.b_x		-1	-2	*.a.*{7}	b_y%*	0	0	0	1	1	a.a.A.b_x.b_x	5	-1	-1	-1	378458125	7216574816085529481	invalid positions	invalid positions	-	-	-	-		a.a.A.b_x.b_x
+	B_X	4	4	*	X_B%@*	1	0	1	0	-1	B_X	0	-1	-1	-1	1	5	invalid positions	invalid positions	-	-		B_X		-
+b_yes	x_b.a	-4	2	a	X_B%@*	0	0	0	0	-1	b_yes.x_b.a	1	-1	-1	-1	-1157531990	-8715797909796326961	invalid positions	invalid positions			-	x_b.a	-	b_yes
+b_yes.a	b_x.A.b_x	-3	2	a.*	X_B%@*	0	0	0	0	1	b_yes.a.b_x.A.b_x	2	-1	-1	2	-448737465	8826913710599245368	invalid positions	invalid positions			-	b_x.A.b_x	-	-
+x_b.c.-	Ñ.c.a.Ñ	4	-4	*.b	a & ( b | c ) & !B_x	0	0	0	0	-1	x_b.c.-.Ñ.c.a.Ñ	3	-1	-1	3	-723965602	-1701912678460938694	invalid positions	invalid positions			-	Ñ.c.a.Ñ	-	-
+B.b.A.b	bb.x_b.B_X.x_b.x_b	1	4	*.b.*	a & ( b | c ) & !B_x	1	0	0	0	-1	B.b.A.b.bb.x_b.B_X.x_b.x_b	4	-1	-1	4	2116742298	-5008836048964395344	b.A.b	b.A.b			B.b.A.b	-	-	-
+B_X.A.b_x.Ñ.B		0	-4	!a	a & ( b | c ) & !B_x	0	0	0	1	1	B_X.A.b_x.Ñ.B	5	-1	-1	-1	572004735	-2888082879960049281	invalid positions	B_X	-	-	-	-		-
+	c	-1	4	!a.*	ñ@ | Ñ	0	0	1	0	-1	c	0	-1	-1	-1	1	0	invalid positions	invalid positions	-	-	c	-		-
+a	B.b_yes	-2	3	*.!b	ñ@ | Ñ	1	0	0	0	1	a.B.b_yes	1	-1	-1	-1	1075015888	9186704083671242657	invalid positions	invalid positions			a	-	-	a
+B.a	bb.bb.x_y	2	1	a|b.*	ñ@ | Ñ	0	0	0	0	-1	B.a.bb.bb.x_y	2	-1	-1	2	-663754183	-3729524630908546829	invalid positions	invalid positions			-	-	-	-
+A.-.b	-.x_b.B.b	3	4	*{1}	( a | b & c ) | x_y	0	0	0	0	1	A.-.b.-.x_b.B.b	3	-1	-1	-1	2106880359	-1067292262326405319	invalid positions	invalid positions			-	-	-	-
+b.x_y.a.a	c.B_X.x_y.B_X.B	1	-1	*{2,}.b	( a | b & c ) | x_y	0	1	0	0	-1	b.x_y.a.a.c.B_X.x_y.B_X.B	4	-1	-1	-1	-1506408458	1755424330177360471	invalid positions	x_y.a			-	b.x_y.a.a	-	-
+B_X.-.x_b.b_yes.ñ		-3	1	*{,2}.B_x@	( a | b & c ) | x_y	0	0	0	1	1	B_X.-.x_b.b_yes.ñ	5	-1	-1	-1	1409450210	-7087138326822547745	invalid positions	x_b	-	-	-	-		-
+	b_x	0	-3	*{1,3}	a & b & c & d	0	0	1	0	-1	b_x	0	-1	-1	0	1	1	invalid positions	invalid positions	-	-	b_x	-		-
+A	B_X.ñ	-3	3	a{,}	a & b & c & d	0	0	0	0	-1	A.B_X.ñ	1	-1	-1	-1	1656725517	-4808240271982622767	invalid positions	invalid positions			-	-	-	A
+c.ñ	b_yes.-.A	4	2	a{,1}.*	a & b & c & d	1	0	0	0	1	c.ñ.b_yes.-.A	2	-1	-1	2	-1072701434	6179601401473037239	invalid positions	invalid positions			c.ñ	-	-	-
+a.a.b	a.x_y.-.b	-1	-2	a|B{1,2}.*	a | ( b | ( c | d ) )	1	1	0	0	-1	a.a.b.a.x_y.-.b	3	-1	-1	-1	1195049439	1636099820366108758	invalid positions	invalid positions	a	a	a.a.b	a.a.b	-	-
+-.c.ñ.a	c.a.B_X.b.a	1	4	!a{2}.*	a | ( b | ( c | d ) )	1	1	0	0	-1	-.c.ñ.a.c.a.B_X.b.a	4	-1	-1	4	-1749573881	-8802490835172121949	c.ñ.a	c.ñ.a			-.c.ñ.a	-.c.ñ.a	-	-
+b.a.A.a.B		1	4	!a|b|c{,}.*	a | ( b | ( c | d ) )	1	1	0	1	1	b.a.A.a.B	5	-1	-1	-1	-515562204	-5714876256814320738	a.A.a	a.A.a.B	-	-	b.a.A.a.B	b.a.A.a.B		-
+	a	3	-2	b*.*	a	0	0	1	0	-1	a	0	-1	-1	0	1	4	invalid positions	invalid positions	-	-	-	a		-
+x_y	a.a	2	2	*.B@*.*	a	0	0	0	0	1	x_y.a.a	1	-1	-1	-1	1926256468	-3735387049262499974	invalid positions	invalid positions			-	a.a	-	x_y
+x_y.x_b	A.B_X.x_b	-3	-1	*.x%.*	a	1	0	0	0	1	x_y.x_b.A.B_X.x_b	2	-1	-1	-1	1015442207	569696801226761964	invalid positions	invalid positions			x_y.x_b	-	-	-
+bb.a.a	bb.a.x_b.A	-3	-4	*.x_b%.*	!A@ & !b@*	0	0	0	0	-1	bb.a.a.bb.a.x_b.A	3	-1	-1	3	350058601	7119703274193051848	invalid positions	invalid positions	bb.a	bb.a	bb.a.x_b.A	-	-	-
+ñ.b.b_yes.bb	b_x.a.b.bb.-	3	0	*.B%@.*	!A@ & !b@*	1	0	0	0	1	ñ.b.b_yes.bb.b_x.a.b.bb.-	4	-1	-1	4	-326686783	4026596303912032134	invalid positions				ñ.b.b_yes.bb	-	-	-
+c.a.B.bb.bb		0	-4	*.b_y%*.*	!A@ & !b@*	0	0	0	1	1	c.a.B.bb.bb	5	-1	-1	-1	712135393	-924390108005510431	invalid positions	c	-	-	-			-
+	bb	0	3	*.X_B%@*	a	0	0	1	0	-1	bb	0	-1	-1	-1	1	1	invalid positions	invalid positions	-	-	-	-		-
+b_x	B_X.a	-3	-2	A@.b.*	a	0	0	0	0	1	b_x.B_X.a	1	-1	-1	1	-1126887608	-9004043826960091764	invalid positions	invalid positions			-	B_X.a	-	b_x
+B.c	B_X.B.Ñ	-2	2	*{0}	a	0	0	0	0	-1	B.c.B_X.B.Ñ	2	-1	-1	2	164874946	-3377909281770783318	invalid positions	B.c			-	-	-	-
+ñ.b.A	b.a.bb.x_y	-1	4	*.a.*{1}.a.*	!a	0	1	0	0	1	ñ.b.A.b.a.bb.x_y	3	-1	-1	-1	-1291150548	808921473170971385	invalid positions	A			-	ñ.b.A	-	-
+a.Ñ.B.-	c.B.a.Ñ.a	4	-2	*.a.*.b.*.c	!a	0	0	0	0	-1	a.Ñ.B.-.c.B.a.Ñ.a	4	-1	-1	-1	266700851	4395582459818232116	invalid positions	invalid positions			-	-	-	-
+-.ñ.a.a.b_yes		1	-2	*.a{1,}.*{,1}	!a	1	0	0	1	1	-.ñ.a.a.b_yes	5	-1	-1	-1	-959987919	-812537305705850428	invalid positions	ñ.a	-	-	-.ñ.a.a.b_yes			-
+	b	-1	0	ñ@.*	a & b	0	0	1	0	-1	b	0	-1	-1	0	1	0	invalid positions	invalid positions	-	-	-	-		-
+b	x_b.A	1	-1	*.!Ñ@.*	a & b	1	0	0	0	-1	b.x_b.A	1	-1	-1	-1	-68821057	6026472117936256315	invalid positions	invalid positions			b	-	-	b
+b.b	b.Ñ.b	-3	-4	*.b|x*|ñ_%@{1,2}.*{,3}	a & b	1	0	0	0	-1	b.b.b.Ñ.b	2	-1	-1	2	2092693441	1567002529347863041	invalid positions	invalid positions	b	b	b.b	-	-	-
+b.c.b_yes	B.c.b.a	1	-3	a.b.*	a | b	0	1	0	0	1	b.c.b_yes.B.c.b.a	3	-1	-1	-1	308361360	4289485279207953361	invalid positions	invalid positions			-	b.c.b_yes	-	-
+b_yes.c.x_b.x_y	b_x.b_x.-.ñ.x_b	3	1	a.b.c	a | b	0	0	0	0	1	b_yes.c.x_b.x_y.b_x.b_x.-.ñ.x_b	4	-1	-1	4	-952665742	1241549906459528204	invalid positions	x_y			-	-	-	-
+b.a.-.a.B_X		-4	3	*.a.*{7}	a | b	0	1	0	1	1	b.a.-.a.B_X	5	-1	-1	-1	-569165787	2012262610404641678	invalid positions	a.-.a	-	-	-	b.a.-.a.B_X		-
+	A	-4	4	*	a & !b	1	0	1	0	-1	A	0	-1	-1	-1	1	-3	invalid positions	invalid positions	-	-		-		-
+b	b.bb	3	0	a	a & !b	0	0	1	0	-1	b.b.bb	1	-1	-1	1	-68821057	-8340625202336149730	invalid positions	invalid positions			-	-	-	b
+bb.b	a.A.bb	1	-3	a.*	a & !b	0	0	0	0	1	bb.b.a.A.bb	2	-1	-1	2	910987319	3335521497430875706	invalid positions	invalid positions			a.A.bb	a.A.bb	-	-
+ñ.Ñ.a	a.B_X.b_x.A	4	4	*.b	!( a & b )	0	1	0	0	1	ñ.Ñ.a.a.B_X.b_x.A	3	-1	-1	-1	1920734041	-4664034517044819707	invalid positions	invalid positions			-	ñ.Ñ.a	-	-
+A.B.x_b.ñ	x_b.a.a.b_yes.a	0	-3	*.b.*	!( a & b )	0	1	0	0	-1	A.B.x_b.ñ.x_b.a.a.b_yes.a	4	-1	-1	-1	1134606488	-41726490909296488	invalid positions	A			-	A.B.x_b.ñ	-	-
+x_y.b.ñ.bb.b		-1	3	!a	!( a & b )	0	1	0	1	1	x_y.b.ñ.bb.b	5	-1	-1	-1	47188137	163097513714035483	invalid positions	b	-	-	-	x_y.b.ñ.bb.b		-
+	x_y	-4	-2	!a.*	!( !c )	0	0	1	0	-1	x_y	0	-1	-1	0	1	-3	invalid positions	invalid positions	-	-	x_y	-		-
+a	B.A	3	4	*.!b	!( !c )	1	0	0	0	1	a.B.A	1	-1	-1	-1	1075015888	-3249926563169018908	invalid positions	invalid positions			a	-	-	a
+b_x.B_X	b_yes.bb.a	3	-3	a|b.*	!( !c )	0	0	0	0	-1	b_x.B_X.b_yes.bb.a	2	-1	-1	2	1448812602	2642311261966828440	invalid positions	invalid positions			-	-	-	-
+A.a.B	b.a.b.b	2	3	*{1}	( a | b ) & !( c | ñ )	0	1	0	0	-1	A.a.B.b.a.b.b	3	-1	-1	3	2023533461	6568833049143642382	B	B			-	A.a.B	-	-
+a.a.bb.B_X	a.b_yes.Ñ.A.x_y	0	0	*{2,}.b	( a | b ) & !( c | ñ )	0	1	0	0	-1	a.a.bb.B_X.a.b_yes.Ñ.A.x_y	4	-1	-1	4	-767289095	-4964660373043799815			a	a	-	a.a.bb.B_X	-	-
+Ñ.c.b_yes.bb.a		-2	-3	*{,2}.B_x@	( a | b ) & !( c | ñ )	0	0	0	1	1	Ñ.c.b_yes.bb.a	5	-1	-1	-1	-766731667	8816064928495078283	invalid positions	invalid positions	-	-	-	-		-
+	b	0	-1	*{1,3}	B@	0	0	1	0	-1	b	0	-1	-1	0	1	1	invalid positions	invalid positions	-	-	b	b		-
+a	ñ.b	1	-1	a{,}	B@	1	0	0	0	-1	a.ñ.b	1	-1	-1	-1	1075015888	3325245193489759330	invalid positions	invalid positions			a	ñ.b	-	a
+a.bb	b.B.bb	-4	3	a{,1}.*	B@	1	0	0	0	-1	a.bb.b.B.bb	2	-1	-1	-1	1352665498	2642738162495741326	invalid positions	invalid positions			a.bb	b.B.bb	-	-
+a.b.a	B.b.B_X.a	2	-3	a|B{1,2}.*	x%	1	0	0	0	1	a.b.a.B.b.B_X.a	3	-1	-1	-1	1239679457	-3552750960327975981	invalid positions	invalid positions			a.b.a	-	-	-
+c.b.A.b	a.b.ñ.Ñ.ñ	-2	2	!a{2}.*	x%	1	0	0	0	1	c.b.A.b.a.b.ñ.Ñ.ñ	4	-1	-1	4	-1221969639	-7719493503865970653	invalid positions	A.b			c.b.A.b	-	-	-
+A.A.Ñ.-.c		-1	0	!a|b|c{,}.*	x%	1	0	0	1	1	A.A.Ñ.-.c	5	-1	-1	-1	1905054345	1993245163631977961	invalid positions		-	-	A.A.Ñ.-.c	-		-
+	a	-4	-3	b*.*	x*	0	0	1	0	-1	a	0	-1	-1	0	1	-3	invalid positions	invalid positions	-	-	-	-		-
+B	Ñ.A	3	1	*.B@*.*	x*	1	0	0	0	-1	B.Ñ.A	1	-1	-1	1	82457976	8107542942199818066	invalid positions	invalid positions			B	-	-	B
+-.B_X	a.A.bb	3	4	*.x%.*	x*	0	0	0	0	-1	-.B_X.a.A.bb	2	-1	-1	-1	1222970173	-5623983185426414250	invalid positions	invalid positions			-	-	-	-
+a.a.b	b_yes.a.x_b.bb	1	4	*.x_b%.*	b_y%*	0	0	0	0	-1	a.a.b.b_yes.a.x_b.bb	3	-1	-1	-1	1195049439	2702514865767771419	a.b	a.b			b_yes.a.x_b.bb	b_yes.a.x_b.bb	-	-
+b_x.a.A.B	x_y.B.Ñ.b.b	4	1	*.B%@.*	b_y%*	1	0	0	0	-1	b_x.a.A.B.x_y.B.Ñ.b.b	4	-1	-1	4	555083604	-7046589465879140173	invalid positions	invalid positions			b_x.a.A.B	-	-	-
+ñ.bb.b_x.a.ñ		-4	-4	*.b_y%*.*	b_y%*	0	0	0	1	1	ñ.bb.b_x.a.ñ	5	-1	-1	-1	-1576334517	5982926744216585892	invalid positions		-	-	-	-		-
+	B	1	2	*.X_B%@*	X_B%@*	0	0	1	0	-1	B	0	-1	-1	-1	1	2	invalid positions	invalid positions	-	-	-	-		-
+Ñ	ñ.c	3	-3	A@.b.*	X_B%@*	0	0	0	0	-1	Ñ.ñ.c	1	-1	-1	1	-1054825707	-2836275715060036774	invalid positions	invalid positions			-	-	-	Ñ
+a.B_X	a.B_X.B_X	-3	-2	*{0}	X_B%@*	0	1	1	0	-1	a.B_X.a.B_X.B_X	2	-1	-1	-1	988344242	5288596149859358794	invalid positions	invalid positions	a	a	-	a.B_X	-	-
+x_b.a.B	ñ.b_x.x_b.a	-3	-4	*.a.*{1}.a.*	a & ( b | c ) & !B_x	0	0	0	0	-1	x_b.a.B.ñ.b_x.x_b.a	3	-1	-1	3	-117770662	890709159694565951	invalid positions	invalid positions			-	-	-	-
+x_b.B.ñ.-	c.b.b.a.B	-1	-2	*.a.*.b.*.c	a & ( b | c ) & !B_x	0	0	0	0	1	x_b.B.ñ.-.c.b.b.a.B	4	-1	-1	-1	-1359768786	-6393676747933824088	invalid positions	invalid positions			-	c.b.b.a.B	-	-
+a.a.Ñ.B.b		-4	4	*.a{1,}.*{,1}	a & ( b | c ) & !B_x	0	1	0	1	1	a.a.Ñ.B.b	5	-1	-1	-1	1515954524	8486483065155712170	invalid positions	a.Ñ.B.b	-	-	-	a.a.Ñ.B.b		-
+	b	0	-3	ñ@.*	ñ@ | Ñ	0	0	1	0	-1	b	0	-1	-1	0	1	1	invalid positions	invalid positions	-	-	-	-		b
+a	b.bb	1	1	*.!Ñ@.*	ñ@ | Ñ	1	0	0	0	-1	a.b.bb	1	-1	-1	1	1075015888	3325245193489759330	invalid positions	invalid positions			a	-	-	a
+b_x.b_x	b_yes.c.b	2	2	*.b|x*|ñ_%@{1,2}.*{,3}	ñ@ | Ñ	0	0	0	0	-1	b_x.b_x.b_yes.c.b	2	-1	-1	2	-1700665119	5180804809783564321	invalid positions	invalid positions			b_yes.c.b	-	-	-
+a.Ñ.b_x	a.Ñ.B.bb	-1	4	a.b.*	( a | b & c ) | x_y	0	1	0	0	1	a.Ñ.b_x.a.Ñ.B.bb	3	-1	-1	-1	-1463597117	-8910487724663100524	invalid positions	b_x	a.Ñ	a.Ñ	-	a.Ñ.b_x	-	-
+-.ñ.b.x_b	ñ.a.Ñ.x_b.c	-1	-3	a.b.c	( a | b & c ) | x_y	0	0	0	0	-1	-.ñ.b.x_b.ñ.a.Ñ.x_b.c	4	-1	-1	-1	-1152458547	4268421147660723154	invalid positions	invalid positions			-	ñ.a.Ñ.x_b.c	-	-
+b_x.c.A.A.x_y		-4	4	*.a.*{7}	( a | b & c ) | x_y	0	1	0	1	1	b_x.c.A.A.x_y	5	-1	-1	-1	1729997123	7835675393069769275	invalid positions	c.A.A.x_y	-	-	-	b_x.c.A.A.x_y		-
+	b_yes	3	2	*	a & b & c & d	1	0	1	0	-1	b_yes	0	-1	-1	-1	1	4	invalid positions	invalid positions	-	-		-		-
+a	B.a	3	-4	a	a & b & c & d	1	0	0	0	1	a.B.a	1	-1	-1	1	1075015888	-3249926563169018908	invalid positions	invalid positions			a	-	-	a
+a.b	a.a.b	3	-3	a.*	a & b & c & d	1	0	0	0	1	a.b.a.a.b	2	-1	-1	2	-1103066928	1592115781681573787	invalid positions	invalid positions	a	a	a.b	-	-	-
+-.-.-	ñ.b.b_yes.bb	-4	0	*.b	a | ( b | ( c | d ) )	0	0	0	0	-1	-.-.-.ñ.b.b_yes.bb	3	-1	-1	3	-259470491	8422723437139710431	invalid positions	invalid positions			-	ñ.b.b_yes.bb	-	-
+a.Ñ.-.x_b	-.ñ.a.a.b_yes	-2	-2	*.b.*	a | ( b | ( c | d ) )	0	1	0	0	1	a.Ñ.-.x_b.-.ñ.a.a.b_yes	4	-1	-1	-1	-1216646253	7272948414889844337	invalid positions				-	a.Ñ.-.x_b	-	-
+b_x.B_X.B_X.b_yes.x_b		-3	-2	!a	a | ( b | ( c | d ) )	0	0	0	1	1	b_x.B_X.B_X.b_yes.x_b	5	-1	-1	-1	-553968048	6372159466946952688	invalid positions	B_X	-	-	-	-		-
+	a	1	1	!a.*	a	0	0	1	0	-1	a	0	-1	-1	-1	1	2	invalid positions	invalid positions	-	-	-	a		-
+B	a.bb	1	0	*.!b	a	1	0	0	0	-1	B.a.bb	1	-1	-1	1	82457976	-6881429510758644569	invalid positions	invalid positions			B	a.bb	-	B
+a.b	a.a.b	2	-3	a|b.*	a	1	1	0	0	1	a.b.a.a.b	2	-1	-1	2	-1103066928	3344436844841449719	invalid positions	invalid positions	a	a	a.b	a.b	-	-
+c.B.b	x_b.B.ñ.-	-2	-2	*{1}	!A@ & !b@*	0	0	0	0	-1	c.B.b.x_b.B.ñ.-	3	-1	-1	-1	-2060798848	-3754387083111835016	invalid positions				-	-	-	-
+B.ñ.B_X.Ñ	b_x.c.A.A.x_y	0	0	*{2,}.b	!A@ & !b@*	0	0	0	0	-1	B.ñ.B_X.Ñ.b_x.c.A.A.x_y	4	-1	-1	4	485742267	-8087529353250613573					-	-	-	-
+-.a.b.b_yes.-		-3	-2	*{,2}.B_x@	!A@ & !b@*	0	0	0	1	1	-.a.b.b_yes.-	5	-1	-1	-1	1550372175	5139965704061184044	invalid positions	b	-	-	-			-
+	B	2	2	*{1,3}	a	0	0	1	0	-1	B	0	-1	-1	-1	1	3	invalid positions	invalid positions	-	-	B	-		-
+B	b.bb	-1	-2	a{,}	a	0	0	0	0	-1	B.b.bb	1	-1	-1	1	82457976	5518818016528772078	invalid positions	invalid positions			-	-	-	B
+b.-	b.a.a	2	2	a{,1}.*	a	1	0	0	0	-1	b.-.b.a.a	2	-1	-1	2	1720078311	-6848111910627151394	invalid positions	invalid positions	b	b	b.-	b.a.a	-	-
+-.B.-	A.b.b_yes.b	-2	-3	a|B{1,2}.*	!a	0	1	0	0	-1	-.B.-.A.b.b_yes.b	3	-1	-1	-1	-1198620622	5932564228677971798	invalid positions	invalid positions			-	-.B.-	-	-
+c.a.bb.x_y	A.x_y.c.a.Ñ	-2	-3	!a{2}.*	!a	0	0	0	0	1	c.a.bb.x_y.A.x_y.c.a.Ñ	4	-1	-1	-1	1649709187	9147665906461317899	invalid positions	invalid positions			A.x_y.c.a.Ñ	-	-	-
+x_b.x_y.b_x.b_yes.B_X		0	3	!a|b|c{,}.*	!a	1	1	0	1	1	x_b.x_y.b_x.b_yes.B_X	5	-1	-1	-1	-1728353795	-4373282779375638019	x_b.x_y.b_x	x_b.x_y.b_x	-	-	x_b.x_y.b_x.b_yes.B_X	x_b.x_y.b_x.b_yes.B_X		-
+	B	2	3	b*.*	a & b	0	0	1	0	-1	B	0	-1	-1	-1	1	3	invalid positions	invalid positions	-	-	-	-		-
+c	c.a	1	-3	*.B@*.*	a & b	0	0	1	0	-1	c.c.a	1	-1	-1	1	1903645017	-1206544720493184099	invalid positions	invalid positions			-	-	-	c
+b.bb	b_yes.B.b	-4	2	*.x%.*	a & b	0	0	0	0	-1	b.bb.b_yes.B.b	2	-1	-1	2	253458571	3636151598670875432	invalid positions	invalid positions			-	-	-	-
+bb.ñ.B_X	-.x_y.A.bb	-4	-3	*.x_b%.*	a | b	0	0	0	0	1	bb.ñ.B_X.-.x_y.A.bb	3	-1	-1	-1	-603886996	-6461625405054352824	invalid positions	invalid positions			-	-	-	-
+b.A.A.x_b	x_y.a.A.x_y.B	0	4	*.B%@.*	a | b	1	1	0	0	-1	b.A.A.x_b.x_y.a.A.x_y.B	4	-1	-1	4	-1618467308	-8301464193219418604	b.A.A.x_b	b.A.A.x_b			b.A.A.x_b	b.A.A.x_b	-	-
+c.bb.ñ.b_yes.b		-2	3	*.b_y%*.*	a | b	1	1	0	1	1	c.bb.ñ.b_yes.b	5	-1	-1	-1	71530787	7520196319862329640	invalid positions	b_yes.b	-	-	c.bb.ñ.b_yes.b	c.bb.ñ.b_yes.b		-
+	-	0	-1	*.X_B%@*	a & !b	0	0	1	0	-1	-	0	-1	-1	0	1	1	invalid positions	invalid positions	-	-	-	-		-
+a	a.B	-3	-3	A@.b.*	a & !b	0	1	1	0	-1	a.a.B	1	-1	-1	1	1075015888	5448486719466387953	invalid positions	invalid positions			-	a	-	a
+bb.Ñ	x_b.b_x.b	-4	3	*{0}	a & !b	0	0	0	0	-1	bb.Ñ.x_b.b_x.b	2	-1	-1	-1	-75017331	-3312649368065737601	invalid positions	invalid positions			-	-	-	-
+b.a.a	ñ.b.a.a	-2	-3	*.a.*{1}.a.*	!( a & b )	0	0	0	0	-1	b.a.a.ñ.b.a.a	3	-1	-1	-1	-1671757281	1547242952770913359	invalid positions	invalid positions			-	-	-	-
+B.a.b.a	b.-.Ñ.a.ñ	0	-3	*.a.*.b.*.c	!( a & b )	0	0	0	0	-1	B.a.b.a.b.-.Ñ.a.ñ	4	-1	-1	-1	1023919370	-6510959854645426934	invalid positions	B			-	-	-	-
+a.b_x.b.a.x_y		3	4	*.a{1,}.*{,1}	!( a & b )	1	0	0	1	1	a.b_x.b.a.x_y	5	-1	-1	-1	-1588252341	8649894090202879911	a	a.x_y	-	-	a.b_x.b.a.x_y			-
+	a	3	1	ñ@.*	!( !c )	0	0	1	0	-1	a	0	-1	-1	-1	1	4	invalid positions	invalid positions	-	-	-	-		a
+x_b	B_X.b_x	-2	-4	*.!Ñ@.*	!( !c )	1	0	0	0	1	x_b.B_X.b_x	1	-1	-1	1	1431033874	4730244288427271091	invalid positions	invalid positions			x_b	-	-	x_b
+b.b_yes	a.a.B_X	-4	4	*.b|x*|ñ_%@{1,2}.*{,3}	!( !c )	1	0	0	0	1	b.b_yes.a.a.B_X	2	-1	-1	-1	1003982508	-2775997351092967748	invalid positions	invalid positions			b.b_yes	-	-	-
+a.b.b_yes	bb.b.A.b	4	2	a.b.*	( a | b ) & !( c | ñ )	1	1	0	0	-1	a.b.b_yes.bb.b.A.b	3	-1	-1	3	-992868421	7179487249766395238	invalid positions	invalid positions			a.b.b_yes	a.b.b_yes	-	-
+A.b.b_yes.b	x_y.b_yes.b_yes.a.b	0	0	a.b.c	( a | b ) & !( c | ñ )	0	1	0	0	-1	A.b.b_yes.b.x_y.b_yes.b_yes.a.b	4	-1	-1	4	-1264452888	-5069501216726058264					-	A.b.b_yes.b	-	-
+Ñ.x_b.ñ.c.b		-4	-4	*.a.*{7}	( a | b ) & !( c | ñ )	0	0	0	1	1	Ñ.x_b.ñ.c.b	5	-1	-1	-1	-1190430745	-6090826463026436733	invalid positions		-	-	-	-		-
+	a	-3	-4	*	B@	1	0	1	0	-1	a	0	-1	-1	0	1	-2	invalid positions	invalid positions	-	-		-		a
+a	b.A	1	-2	a	B@	1	0	0	0	-1	a.b.A	1	-1	-1	1	1075015888	3325245193489759330	invalid positions	invalid positions			a	b.A	-	a
+x_y.ñ	Ñ.ñ.B	-2	-4	a.*	B@	0	0	0	0	-1	x_y.ñ.Ñ.ñ.B	2	-1	-1	2	-371746453	-304418456804069792	invalid positions	invalid positions			-	Ñ.ñ.B	-	-
+b_yes.b_yes.b	b.B_X.c.c	1	2	*.b	x%	1	0	0	0	1	b_yes.b_yes.b.b.B_X.c.c	3	-1	-1	3	-1584288097	8385754717313439483	b_yes	b_yes.b			b_yes.b_yes.b	-	-	-
+A.x_b.b_yes.b	B.B.b.-.B_X	-2	-3	*.b.*	x%	1	1	0	0	-1	A.x_b.b_yes.b.B.B.b.-.B_X	4	-1	-1	-1	1282091643	-2417289880594223589	invalid positions	invalid positions			A.x_b.b_yes.b	A.x_b.b_yes.b	-	-
+A.x_y.c.a.Ñ		-2	2	!a	x%	0	1	0	1	1	A.x_y.c.a.Ñ	5	-1	-1	-1	836658519	5126684208099951731	invalid positions	a.Ñ	-	-	-	A.x_y.c.a.Ñ		-
+	b_x	-4	-3	!a.*	x*	0	0	1	0	-1	b_x	0	-1	-1	0	1	-3	invalid positions	invalid positions	-	-	b_x	-		-
+B	b.B_X	0	-3	*.!b	x*	1	0	0	0	-1	B.b.B_X	1	-1	-1	1	82457976	-2328169138194074248	invalid positions	invalid positions			B	-	-	B
+c.-	a.a.bb	0	-4	a|b.*	x*	0	0	0	0	1	c.-.a.a.bb	2	-1	-1	2	-1557982835	6282736815399178637	invalid positions	invalid positions			a.a.bb	-	-	-
+c.B.c	a.ñ.x_b.x_y	2	0	*{1}	b_y%*	0	0	0	0	1	c.B.c.a.ñ.x_b.x_y	3	-1	-1	3	-88332774	-8326086288500852359	invalid positions				-	-	-	-
+a.b.bb.b	b_x.B_X.ñ.Ñ.x_b	-4	-1	*{2,}.b	b_y%*	1	0	0	0	-1	a.b.bb.b.b_x.B_X.ñ.Ñ.x_b	4	-1	-1	-1	1720590662	8351020527580303808	invalid positions	a.b.bb			a.b.bb.b	-	-	-
+b.b_yes.ñ.A.x_b		0	-2	*{,2}.B_x@	b_y%*	0	1	0	1	1	b.b_yes.ñ.A.x_b	5	-1	-1	-1	-73889256	3155911865601133080	invalid positions	b.b_yes.ñ	-	-	-	b.b_yes.ñ.A.x_b		-
+	x_b	-2	1	*{1,3}	X_B%@*	0	0	1	0	-1	x_b	0	-1	-1	-1	1	-1	invalid positions	invalid positions	-	-	x_b	x_b		-
+A	B.b	-3	0	a{,}	X_B%@*	0	0	0	0	-1	A.B.b	1	-1	-1	1	1656725517	-4808240271982622767	invalid positions	invalid positions			-	-	-	A
+a.b	b_x.B.x_y	0	-2	a{,1}.*	X_B%@*	1	0	0	0	-1	a.b.b_x.B.x_y	2	-1	-1	-1	-1103066928	-961955203756554032	invalid positions				a.b	b_x.B.x_y	-	-
+b.B.bb	a.B.b_yes.c	-4	2	a|B{1,2}.*	a & ( b | c ) & !B_x	0	0	0	0	1	b.B.bb.a.B.b_yes.c	3	-1	-1	3	-1064386000	-1190833264725861812	invalid positions	invalid positions			a.B.b_yes.c	a.B.b_yes.c	-	-
+b.b_x.b.a	B_X.B.c.b_x.ñ	-3	-4	!a{2}.*	a & ( b | c ) & !B_x	1	1	0	0	1	b.b_x.b.a.B_X.B.c.b_x.ñ	4	-1	-1	-1	1080558043	-3235316089794178916	invalid positions	invalid positions			b.b_x.b.a	b.b_x.b.a	-	-
+a.x_b.Ñ.x_y.b		3	0	!a|b|c{,}.*	a & ( b | c ) & !B_x	1	1	0	1	1	a.x_b.Ñ.x_y.b	5	-1	-1	-1	401732734	3426958370684742714	invalid positions		-	-	a.x_b.Ñ.x_y.b	a.x_b.Ñ.x_y.b		-
+	c	2	-1	b*.*	ñ@ | Ñ	0	0	1	0	-1	c	0	-1	-1	0	1	3	invalid positions	invalid positions	-	-	-	-		-
+B	b.-	-3	-1	*.B@*.*	ñ@ | Ñ	1	0	0	0	-1	B.b.-	1	-1	-1	-1	82457976	-7474052779287595278	invalid positions	invalid positions			B	-	-	B
+a.b_yes	a.B.Ñ	3	2	*.x%.*	ñ@ | Ñ	0	0	0	0	1	a.b_yes.a.B.Ñ	2	-1	-1	2	2103189435	5379531191834218150	invalid positions	invalid positions	a	a	-	a.B.Ñ	-	-
+a.b.x_y	b.x_b.A.-	-4	0	*.x_b%.*	( a | b & c ) | x_y	0	1	0	0	-1	a.b.x_y.b.x_b.A.-	3	-1	-1	3	2090920037	1408561072236394924	invalid positions	invalid positions			b.x_b.A.-	a.b.x_y	-	-
+Ñ.B.a.B	bb.b.b.x_y.A	-1	-3	*.B%@.*	( a | b & c ) | x_y	1	1	0	0	1	Ñ.B.a.B.bb.b.b.x_y.A	4	-1	-1	-1	-1351014740	-2135946784158227726	invalid positions	invalid positions			Ñ.B.a.B	Ñ.B.a.B	-	-
+a.Ñ.c.b_yes.a		1	1	*.b_y%*.*	( a | b & c ) | x_y	1	1	0	1	1	a.Ñ.c.b_yes.a	5	-1	-1	-1	2137731162	-7499797403517177075		Ñ	-	-	a.Ñ.c.b_yes.a	a.Ñ.c.b_yes.a		-
+	a	4	-3	*.X_B%@*	a & b & c & d	0	0	1	0	-1	a	0	-1	-1	0	1	5	invalid positions	invalid positions	-	-	-	-		-
+b_yes	Ñ.b	-2	-4	A@.b.*	a & b & c & d	0	0	0	0	-1	b_yes.Ñ.b	1	-1	-1	1	-1157531990	417700158471213417	invalid positions	invalid positions			-	-	-	b_yes
+c.a	-.ñ.b_x	4	4	*{0}	a & b & c & d	0	0	0	0	1	c.a.-.ñ.b_x	2	-1	-1	-1	-41530760	226337232645412667	invalid positions	invalid positions			-	-	-	-
+c.b_yes.b	a.B_X.a.-	-3	-4	*.a.*{1}.a.*	a | ( b | ( c | d ) )	0	1	0	0	1	c.b_yes.b.a.B_X.a.-	3	-1	-1	3	-1845782130	-7092248779649342258	invalid positions	invalid positions			a.B_X.a.-	c.b_yes.b	-	-
+b_yes.a.b.a	x_y.b.ñ.a.ñ	3	1	*.a.*.b.*.c	a | ( b | ( c | d ) )	0	1	0	0	-1	b_yes.a.b.a.x_y.b.ñ.a.ñ	4	-1	-1	4	1496555160	3448429569065279586	invalid positions	a			-	b_yes.a.b.a	-	-
+-.b.b.A.A		0	3	*.a{1,}.*{,1}	a | ( b | ( c | d ) )	0	1	0	1	1	-.b.b.A.A	5	-1	-1	-1	920301349	-8043456378404425947	-.b.b	-.b.b	-	-	-	-.b.b.A.A		-
+	A	0	0	ñ@.*	a	0	0	1	0	-1	A	0	-1	-1	0	1	1	invalid positions	invalid positions	-	-	-	-		-
+b	b.a	-2	2	*.!Ñ@.*	a	1	0	1	0	-1	b.b.a	1	-1	-1	-1	-68821057	3957075854983154639	invalid positions	invalid positions			b	b.a	-	b
+b.a	-.b.bb	1	2	*.b|x*|ñ_%@{1,2}.*{,3}	a	1	1	0	0	1	b.a.-.b.bb	2	-1	-1	2	-1058436910	5678440112418188904	a	a			b.a	b.a	-	-
+b_yes.B.b	A.ñ.x_y.-	2	-3	a.b.*	!A@ & !b@*	0	0	0	0	1	b_yes.B.b.A.ñ.x_y.-	3	-1	-1	-1	-1799304815	4660278910830728587	invalid positions	invalid positions			-	-	-	-
+a.a.b.c	a.B.b.x_y.a	-4	2	a.b.c	!A@ & !b@*	0	0	0	0	1	a.a.b.c.a.B.b.x_y.a	4	-1	-1	4	295471931	1544515597465877053	invalid positions	a.a	a	a	-	-	-	-
+b_yes.a.bb.x_y.c		-4	1	*.a.*{7}	!A@ & !b@*	0	0	0	1	1	b_yes.a.bb.x_y.c	5	-1	-1	-1	-602282520	-1540854063900442310	invalid positions	a	-	-	-			-
+	A	2	-4	*	a	1	0	1	0	-1	A	0	-1	-1	0	1	3	invalid positions	invalid positions	-	-		-		A
+B_X	a.b	-2	0	a	a	0	0	0	0	-1	B_X.a.b	1	-1	-1	1	2022590113	-1909785503384900379	invalid positions	invalid positions			-	a.b	-	B_X
+c.x_b	a.bb.x_y	-3	4	a.*	a	0	0	0	0	1	c.x_b.a.bb.x_y	2	-1	-1	-1	314487226	3587614282530526024	invalid positions	invalid positions			a.bb.x_y	a.bb.x_y	-	-
+b_yes.a.b_yes	b.B_X.b_yes.x_b	-3	-1	*.b	!a	0	0	0	0	1	b_yes.a.b_yes.b.B_X.b_yes.x_b	3	-1	-1	-1	2111475748	-2362798300781428861	invalid positions	b_yes.a			-	b.B_X.b_yes.x_b	-	-
+-.x_y.A.bb	b_yes.x_b.a.b_yes.a	-4	1	*.b.*	!a	0	1	0	0	-1	-.x_y.A.bb.b_yes.x_b.a.b_yes.a	4	-1	-1	4	-1723228628	-5392055580783449229	invalid positions	-			-	-.x_y.A.bb	-	-
+b.x_b.x_y.b_x.-		-1	-4	!a	!a	0	1	0	1	1	b.x_b.x_y.b_x.-	5	-1	-1	-1	-1695182050	6322246748765389677	invalid positions	invalid positions	-	-	-	b.x_b.x_y.b_x.-		-
+	b_yes	0	1	!a.*	a & b	0	0	1	0	-1	b_yes	0	-1	-1	-1	1	1	invalid positions	invalid positions	-	-	b_yes	-		-
+b	a.A	3	-4	*.!b	a & b	0	0	0	0	1	b.a.A	1	-1	-1	1	-68821057	-8340625202336149730	invalid positions	invalid positions			a.A	-	-	b
+Ñ.b	a.a.B	2	4	a|b.*	a & b	0	0	0	0	1	Ñ.b.a.a.B	2	-1	-1	-1	1591320363	1509004422942633179	invalid positions	invalid positions			a.a.B	-	-	-
+Ñ.b.b	ñ.ñ.a.b_x	-2	0	*{1}	a | b	0	1	0	0	-1	Ñ.b.b.ñ.ñ.a.b_x	3	-1	-1	3	2017469909	7550054286098673203	invalid positions				-	Ñ.b.b	-	-
+a.a.x_b.c	b.ñ.B.ñ.a	3	-1	*{2,}.b	a | b	0	1	0	0	-1	a.a.x_b.c.b.ñ.B.ñ.a	4	-1	-1	-1	-453665464	-6099659429281631155	invalid positions				-	a.a.x_b.c	-	-
+x_y.a.A.x_y.B		-1	0	*{,2}.B_x@	a | b	0	1	0	1	1	x_y.a.A.x_y.B	5	-1	-1	-1	-1926253515	-2419462750771187016	invalid positions		-	-	-	x_y.a.A.x_y.B		-
+	bb	-1	-2	*{1,3}	a & !b	0	0	1	0	-1	bb	0	-1	-1	0	1	0	invalid positions	invalid positions	-	-	bb	-		-
+b_x	B_X.A	3	-4	a{,}	a & !b	0	0	0	0	1	b_x.B_X.A	1	-1	-1	1	-1126887608	6637225774207402719	invalid positions	invalid positions			-	-	-	b_x
+b_yes.-	b.a.b	1	-2	a{,1}.*	a & !b	1	0	0	0	1	b_yes.-.b.a.b	2	-1	-1	-1	-1965189540	6489849379566712981	invalid positions	invalid positions			b_yes.-	-	-	-
+Ñ.c.B_X	B.bb.c.ñ	0	-3	a|B{1,2}.*	!( a & b )	0	1	0	0	1	Ñ.c.B_X.B.bb.c.ñ	3	-1	-1	-1	830819933	-2238675144417128867	invalid positions				B.bb.c.ñ	Ñ.c.B_X	-	-
+a.Ñ.b.B_X	B.a.b.Ñ.a	4	4	!a{2}.*	!( a & b )	0	0	0	0	1	a.Ñ.b.B_X.B.a.b.Ñ.a	4	-1	-1	4	-1958922872	4296807939775353134	invalid positions	invalid positions			-	-	-	-
+c.b.bb.b_yes.ñ		-4	2	!a|b|c{,}.*	!( a & b )	1	1	0	1	1	c.b.bb.b_yes.ñ	5	-1	-1	-1	-1238841289	-4548678954161083470	invalid positions	b.bb	-	-	c.b.bb.b_yes.ñ	c.b.bb.b_yes.ñ		-
+	b_yes	3	-3	b*.*	!( !c )	0	0	1	0	-1	b_yes	0	-1	-1	0	1	4	invalid positions	invalid positions	-	-	b_yes	-		-
+a	c.b	-1	-3	*.B@*.*	!( !c )	0	0	0	0	-1	a.c.b	1	-1	-1	1	1075015888	8688456822845412031	invalid positions	invalid positions			c.b	c.b	-	a
+b.b	b.b.b_x	-2	2	*.x%.*	!( !c )	0	0	1	0	-1	b.b.b.b.b_x	2	-1	-1	2	2092693441	-2500781156505912895	invalid positions	b.b	b	b	b.b.b_x	-	-	-
+a.a.x_b	c.bb.x_y.a	0	-4	*.x_b%.*	( a | b ) & !( c | ñ )	1	1	0	0	-1	a.a.x_b.c.bb.x_y.a	3	-1	-1	3	-1600062926	-2320060963176252878	invalid positions	invalid positions			a.a.x_b	a.a.x_b	-	-
+B.a.b_yes.c	-.Ñ.bb.B.x_b	-4	4	*.B%@.*	( a | b ) & !( c | ñ )	1	0	0	0	1	B.a.b_yes.c.-.Ñ.bb.B.x_b	4	-1	-1	4	-1832719352	-4026475187085849971	invalid positions	B.a.b_yes.c			B.a.b_yes.c	-	-	-
+b.ñ.b.b.c		-1	2	*.b_y%*.*	( a | b ) & !( c | ñ )	0	0	0	1	1	b.ñ.b.b.c	5	-1	-1	-1	2109055706	-2212031990121022876	invalid positions	c	-	-	-	-		-
+	x_b	-1	-1	*.X_B%@*	B@	0	0	1	0	-1	x_b	0	-1	-1	0	1	0	invalid positions	invalid positions	-	-	x_b	-		-
+-	B_X.bb	0	-2	A@.b.*	B@	0	0	0	0	-1	-.B_X.bb	1	-1	-1	1	-441436187	6331650622796871653	invalid positions	invalid positions			-	-	-	-
+x_y.bb	x_y.a.bb	1	-4	*{0}	B@	0	0	0	0	1	x_y.bb.x_y.a.bb	2	-1	-1	2	1971319702	-1434643105961859214	invalid positions	invalid positions	x_y	x_y	-	-	-	-
+B.Ñ.c	a.B_X.b.B_X	0	2	*.a.*{1}.a.*	x%	0	0	0	0	-1	B.Ñ.c.a.B_X.b.B_X	3	-1	-1	3	1201521788	-3827100323808426884	B.Ñ	B.Ñ			-	-	-	-
+b.Ñ.-.ñ	b.bb.Ñ.b.x_b	1	3	*.a.*.b.*.c	x%	0	0	0	0	1	b.Ñ.-.ñ.b.bb.Ñ.b.x_b	4	-1	-1	4	1915230352	5438603132065038422	Ñ.-	Ñ.-.ñ	b	b	-	b.bb.Ñ.b.x_b	-	-
+b.-.-.B_X.b_x		3	-3	*.a{1,}.*{,1}	x%	0	1	0	1	1	b.-.-.B_X.b_x	5	-1	-1	-1	2023573990	-5496115247369989273	invalid positions	invalid positions	-	-	-	b.-.-.B_X.b_x		-
+	x_y	1	2	ñ@.*	x*	0	0	1	0	-1	x_y	0	-1	-1	-1	1	2	invalid positions	invalid positions	-	-	-	x_y		-
+x_b	b_yes.a	0	2	*.!Ñ@.*	x*	1	1	0	0	1	x_b.b_yes.a	1	-1	-1	-1	1431033874	-5348745148504483822	x_b	x_b			x_b	x_b	-	x_b
+a.B	A.-.b	1	4	*.b|x*|ñ_%@{1,2}.*{,3}	x*	0	0	0	0	1	a.B.A.-.b	2	-1	-1	-1	-951787895	3967451118876136550	B	B			A.-.b	-	-	-
+a.a.b_yes	-.c.ñ.a	0	4	a.b.*	b_y%*	0	1	0	0	1	a.a.b_yes.-.c.ñ.a	3	-1	-1	-1	106338506	-4318798171043620662	a.a.b_yes	a.a.b_yes			-	a.a.b_yes	-	-
+x_y.a.b.Ñ	c.a.B.bb.bb	-3	4	a.b.c	b_y%*	0	0	0	0	1	x_y.a.b.Ñ.c.a.B.bb.bb	4	-1	-1	4	-841795597	-467195716365246972	invalid positions	a.b.Ñ			-	-	-	-
+b.a.b_x.a.a		3	4	*.a.*{7}	b_y%*	0	0	0	1	1	b.a.b_x.a.a	5	-1	-1	-1	1189407991	1489129383146335641	a	a.a	-	-	-	-		-
+	b	-3	0	*	X_B%@*	1	0	1	0	-1	b	0	-1	-1	0	1	-2	invalid positions	invalid positions	-	-		-		-
+B_X	b_x.B_X	0	3	a	X_B%@*	0	1	0	0	-1	B_X.b_x.B_X	1	-1	-1	-1	2022590113	6991891659634919073	B_X	B_X			-	B_X	-	B_X
+x_y.c	a.b.a	4	-4	a.*	X_B%@*	0	0	0	0	1	x_y.c.a.b.a	2	-1	-1	2	1488053350	-8876135671205132529	invalid positions	invalid positions			a.b.a	-	-	-
+x_b.b_x.b	b_x.a.A.B	0	2	*.b	a & ( b | c ) & !B_x	1	0	0	0	1	x_b.b_x.b.b_x.a.A.B	3	-1	-1	3	191418665	-7006632487691955927	x_b.b_x	x_b.b_x			x_b.b_x.b	-	-	-
+b_x.b.B_X.c	a.a.Ñ.B.b	-3	-4	*.b.*	a & ( b | c ) & !B_x	1	0	0	0	1	b_x.b.B_X.c.a.a.Ñ.B.b	4	-1	-1	-1	1117494864	5634291079145652099	invalid positions	invalid positions			b_x.b.B_X.c	a.a.Ñ.B.b	-	-
+bb.Ñ.-.-.bb		0	3	!a	a & ( b | c ) & !B_x	0	0	0	1	1	bb.Ñ.-.-.bb	5	-1	-1	-1	1110533373	-220343168477862659	bb.Ñ.-	bb.Ñ.-	-	-	-	-		-
+	B	0	1	!a.*	ñ@ | Ñ	0	0	1	0	-1	B	0	-1	-1	-1	1	1	invalid positions	invalid positions	-	-	B	-		-
+b	b.-	-1	3	*.!b	ñ@ | Ñ	0	0	1	0	-1	b.b.-	1	-1	-1	-1	-68821057	-2683586019922020330	invalid positions	b			b.-	-	-	b
+b_yes.B	bb.ñ.B_X	3	-3	a|b.*	ñ@ | Ñ	0	0	0	0	-1	b_yes.B.bb.ñ.B_X	2	-1	-1	2	-1441295377	-3914752099521987030	invalid positions	invalid positions			-	bb.ñ.B_X	-	-
+b_x.x_b.c	B.a.b.a	3	-2	*{1}	( a | b & c ) | x_y	0	0	0	0	1	b_x.x_b.c.B.a.b.a	3	-1	-1	-1	-1586178833	5429883369555907403	invalid positions	invalid positions			-	B.a.b.a	-	-
+ñ.b.a.a	Ñ.x_b.ñ.c.b	-3	3	*{2,}.b	( a | b & c ) | x_y	0	1	0	0	1	ñ.b.a.a.Ñ.x_b.ñ.c.b	4	-1	-1	4	-1149074782	-1133441599641440274	invalid positions	b.a.a			Ñ.x_b.ñ.c.b	ñ.b.a.a	-	-
+b.a.a.A.bb		0	1	*{,2}.B_x@	( a | b & c ) | x_y	0	1	0	1	1	b.a.a.A.bb	5	-1	-1	-1	1964815515	-6338072220151270245	b	b	-	-	-	b.a.a.A.bb		-
+	A	1	-1	*{1,3}	a & b & c & d	0	0	1	0	-1	A	0	-1	-1	0	1	2	invalid positions	invalid positions	-	-	A	-		-
+Ñ	a.b_yes	-1	-3	a{,}	a & b & c & d	0	0	0	0	1	Ñ.a.b_yes	1	-1	-1	1	-1054825707	4204079350493608652	invalid positions	invalid positions			-	-	-	Ñ
+B_X.b	c.b_yes.b	2	1	a{,1}.*	a & b & c & d	1	0	0	0	-1	B_X.b.c.b_yes.b	2	-1	-1	2	-1793037025	-5256302029489766797	invalid positions	invalid positions			B_X.b	-	-	-
+b_yes.b.B	a.a.b.c	-2	4	a|B{1,2}.*	a | ( b | ( c | d ) )	0	1	0	0	1	b_yes.b.B.a.a.b.c	3	-1	-1	-1	-2042708509	-1700456327368898418	invalid positions	b.B			a.a.b.c	b_yes.b.B	-	-
+A.bb.ñ.b_yes	b.x_b.x_y.b_x.-	-1	-4	!a{2}.*	a | ( b | ( c | d ) )	1	0	0	0	-1	A.bb.ñ.b_yes.b.x_b.x_y.b_x.-	4	-1	-1	-1	-1743360279	-6789452297167491254	invalid positions	invalid positions			A.bb.ñ.b_yes	b.x_b.x_y.b_x.-	-	-
+b.-.Ñ.a.ñ		-2	-2	!a|b|c{,}.*	a | ( b | ( c | d ) )	1	1	0	1	1	b.-.Ñ.a.ñ	5	-1	-1	-1	-1467499555	3902915377542332038	invalid positions		-	-	b.-.Ñ.a.ñ	b.-.Ñ.a.ñ		-
+	a	-3	-2	b*.*	a	0	0	1	0	-1	a	0	-1	-1	0	1	-2	invalid positions	invalid positions	-	-	-	a		-
+a	x_y.bb	-3	-2	*.B@*.*	a	0	1	0	0	-1	a.x_y.bb	1	-1	-1	1	1075015888	5448486719466387953	invalid positions	invalid positions			x_y.bb	a	-	a
+b.B_X	a.a.b_yes	-1	0	*.x%.*	a	0	0	0	0	1	b.B_X.a.a.b_yes	2	-1	-1	2	-110862685	-3261327525713805827	invalid positions				-	a.a.b_yes	-	-
+x_b.Ñ.Ñ	b_x.b.B_X.c	0	-3	*.x_b%.*	!A@ & !b@*	1	1	0	0	1	x_b.Ñ.Ñ.b_x.b.B_X.c	3	-1	-1	-1	1439332946	-7244982040132945326	invalid positions				x_b.Ñ.Ñ	x_b.Ñ.Ñ	-	-
+B.x_b.ñ.x_b	b.a.a.A.bb	0	-4	*.B%@.*	!A@ & !b@*	1	0	0	0	-1	B.x_b.ñ.x_b.b.a.a.A.bb	4	-1	-1	-1	-886474673	5330099527786002511	invalid positions				B.x_b.ñ.x_b	-	-	-
+b_x.Ñ.b.ñ.a		-1	-2	*.b_y%*.*	!A@ & !b@*	0	0	0	1	1	b_x.Ñ.b.ñ.a	5	-1	-1	-1	-1046231420	5974382803190426852	invalid positions	invalid positions	-	-	-			-
+	A	-4	-1	*.X_B%@*	a	0	0	1	0	-1	A	0	-1	-1	0	1	-3	invalid positions	invalid positions	-	-	-	-		-
+A	A.b	3	-4	A@.b.*	a	0	0	1	0	-1	A.A.b	1	-1	-1	1	1656725517	-4728039514056691652	invalid positions	invalid positions			A.b	-	-	A
+b.a	a.a.b	3	2	*{0}	a	0	1	0	0	1	b.a.a.a.b	2	-1	-1	2	-1058436910	-3554890803655937945	invalid positions	invalid positions			-	b.a	-	-
+a.x_y.a	bb.A.b_yes.b	-4	0	*.a.*{1}.a.*	!a	1	0	0	0	-1	a.x_y.a.bb.A.b_yes.b	3	-1	-1	3	-1337426708	-825772734334699062	invalid positions	invalid positions			a.x_y.a	bb.A.b_yes.b	-	-
+c.bb.c.a	x_y.x_b.b.b_x.b	3	2	*.a.*.b.*.c	!a	0	0	0	0	-1	c.bb.c.a.x_y.x_b.b.b_x.b	4	-1	-1	4	1008253096	5354135211018209516	invalid positions	a			-	x_y.x_b.b.b_x.b	-	-
+b_x.Ñ.B_X.b.A		-2	-4	*.a{1,}.*{,1}	!a	0	1	0	1	1	b_x.Ñ.B_X.b.A	5	-1	-1	-1	139230946	9042986878016932607	invalid positions	invalid positions	-	-	-	b_x.Ñ.B_X.b.A		-
+	b	-2	-1	ñ@.*	a & b	0	0	1	0	-1	b	0	-1	-1	0	1	-1	invalid positions	invalid positions	-	-	-	-		-
+a	B_X.a	-4	2	*.!Ñ@.*	a & b	1	0	0	0	1	a.B_X.a	1	-1	-1	-1	1075015888	-1030551645964221874	invalid positions	invalid positions			a	-	-	a
+A.b	a.a.a	-2	1	*.b|x*|ñ_%@{1,2}.*{,3}	a & b	1	0	0	0	-1	A.b.a.a.a	2	-1	-1	2	-249937613	7767856318092069841	invalid positions	A			A.b	-	-	-
+A.bb.x_y	a.A.b.c	1	-2	a.b.*	a | b	0	0	0	0	-1	A.bb.x_y.a.A.b.c	3	-1	-1	-1	1586418904	5611896188615028143	invalid positions				-	a.A.b.c	-	-
+c.B.B_X.b	B_X.-.a.B.b	-1	1	a.b.c	a | b	0	1	0	0	1	c.B.B_X.b.B_X.-.a.B.b	4	-1	-1	4	880160894	8883496868700765343	invalid positions	b			-	c.B.B_X.b	-	-
+ñ.Ñ.-.B_X.a		-1	3	*.a.*{7}	a | b	0	1	0	1	1	ñ.Ñ.-.B_X.a	5	-1	-1	-1	1318711645	8847276336019885310	invalid positions	a	-	-	-	ñ.Ñ.-.B_X.a		-
+	x_b	-3	-1	*	a & !b	1	0	1	0	-1	x_b	0	-1	-1	0	1	-2	invalid positions	invalid positions	-	-		-		-
+B_X	b.b	0	0	a	a & !b	0	0	0	0	-1	B_X.b.b	1	-1	-1	1	2022590113	6991891659634919073					-	-	-	B_X
+B_X.b_x	Ñ.Ñ.B_X	3	-3	a.*	a & !b	0	0	0	0	-1	B_X.b_x.Ñ.Ñ.B_X	2	-1	-1	2	1443863720	514635016822173386	invalid positions	invalid positions			-	-	-	-
+a.a.b	a.x_y.a.b	-3	3	*.b	!( a & b )	1	0	0	0	-1	a.a.b.a.x_y.a.b	3	-1	-1	3	1195049439	5239927713531157009	invalid positions	a.a.b	a	a	a.a.b	-	-	-
+b_yes.x_b.x_b.b	B.b.b.b_yes.ñ	-1	-3	*.b.*	!( a & b )	1	1	0	0	1	b_yes.x_b.x_b.b.B.b.b.b_yes.ñ	4	-1	-1	-1	-1860518314	4800686503858119011	invalid positions	invalid positions			b_yes.x_b.x_b.b	b_yes.x_b.x_b.b	-	-
+A.-.x_y.x_y.a		4	3	!a	!( a & b )	0	1	0	1	1	A.-.x_y.x_y.a	5	-1	-1	-1	-139027944	1758647026479927838	invalid positions	a	-	-	-	A.-.x_y.x_y.a		-
+	bb	-2	2	!a.*	!( !c )	0	0	1	0	-1	bb	0	-1	-1	-1	1	-1	invalid positions	invalid positions	-	-	bb	-		-
+b	b_yes.b_yes	2	-2	*.!b	!( !c )	0	0	0	0	-1	b.b_yes.b_yes	1	-1	-1	1	-68821057	7069591239922593279	invalid positions	invalid positions			b_yes.b_yes	-	-	b
+x_b.a	Ñ.b_x.a	-2	-4	a|b.*	!( !c )	0	0	0	0	-1	x_b.a.Ñ.b_x.a	2	-1	-1	2	-1807574305	8250324435240233519	invalid positions	invalid positions			-	-	-	-
+a.a.B_X	b.b.b.B	3	-4	*{1}	( a | b ) & !( c | ñ )	0	1	0	0	-1	a.a.B_X.b.b.b.B	3	-1	-1	3	-1008506687	4055559307847187030	invalid positions	invalid positions			-	a.a.B_X	-	-
+bb.A.b_yes.b	a.bb.a.b.b	0	2	*{2,}.b	( a | b ) & !( c | ñ )	1	1	0	0	1	bb.A.b_yes.b.a.bb.a.b.b	4	-1	-1	4	-1914208838	2758009815533321658	bb.A	bb.A			bb.A.b_yes.b	bb.A.b_yes.b	-	-
+B.a.b_yes.x_y.b		1	0	*{,2}.B_x@	( a | b ) & !( c | ñ )	0	1	0	1	1	B.a.b_yes.x_y.b	5	-1	-1	-1	-347591171	-5196484741992577054	invalid positions		-	-	-	B.a.b_yes.x_y.b		-
+	Ñ	-2	1	*{1,3}	B@	0	0	1	0	-1	Ñ	0	-1	-1	-1	1	-1	invalid positions	invalid positions	-	-	Ñ	-		-
+x_b	b.b	-2	4	a{,}	B@	0	0	0	0	1	x_b.b.b	1	-1	-1	-1	1431033874	4730244288427271091	invalid positions	invalid positions			-	b.b	-	x_b
+b_yes.B	x_y.a.A	-2	2	a{,1}.*	B@	1	1	0	0	-1	b_yes.B.x_y.a.A	2	-1	-1	2	-1441295377	3677878853792276172	invalid positions	b_yes.B			b_yes.B	b_yes.B	-	-
+b_x.A.b_x	x_y.bb.b.a	-2	2	a|B{1,2}.*	x%	0	1	0	0	-1	b_x.A.b_x.x_y.bb.b.a	3	-1	-1	3	-1915237821	-6873849654054456261	invalid positions	A.b_x			-	b_x.A.b_x	-	-
+bb.b.A.b	x_y.a.b.b.b_yes	2	4	!a{2}.*	x%	1	0	0	0	-1	bb.b.A.b.x_y.a.b.b.b_yes	4	-1	-1	4	-964453399	-2756666049203815587	A.b	A.b			bb.b.A.b	x_y.a.b.b.b_yes	-	-
+x_y.x_b.b.b_x.b		-4	4	!a|b|c{,}.*	x%	1	1	0	1	1	x_y.x_b.b.b_x.b	5	-1	-1	-1	-771032648	-2411720075269754147	invalid positions	x_b.b.b_x.b	-	-	x_y.x_b.b.b_x.b	x_y.x_b.b.b_x.b		-
+	b	-3	0	b*.*	x*	0	0	1	0	-1	b	0	-1	-1	0	1	-2	invalid positions	invalid positions	-	-	b	-		-
+-	Ñ.x_y	3	0	*.B@*.*	x*	0	0	0	0	-1	-.Ñ.x_y	1	-1	-1	1	-441436187	1015064770633879905	invalid positions	invalid positions			-	Ñ.x_y	-	-
+B_X.Ñ	a.b.c	3	-1	*.x%.*	x*	0	0	0	0	-1	B_X.Ñ.a.b.c	2	-1	-1	-1	1515925621	-8958866472445266107	invalid positions	invalid positions			-	-	-	-
+b.B_X.b_yes	-.Ñ.b.Ñ	3	-3	*.x_b%.*	b_y%*	0	1	0	0	1	b.B_X.b_yes.-.Ñ.b.Ñ	3	-1	-1	-1	-299307960	-1682947930953673231	invalid positions	invalid positions			-	b.B_X.b_yes	-	-
+Ñ.c.a.Ñ	-.c.A.x_y.bb	4	0	*.B%@.*	b_y%*	0	0	0	0	1	Ñ.c.a.Ñ.-.c.A.x_y.bb	4	-1	-1	4	-379241494	-299294834639403897	invalid positions	invalid positions			-	-	-	-
+x_y.b_yes.b_yes.a.b		3	1	*.b_y%*.*	b_y%*	1	1	0	1	1	x_y.b_yes.b_yes.a.b	5	-1	-1	-1	661457859	6799741727183272354	invalid positions	a	-	-	x_y.b_yes.b_yes.a.b	x_y.b_yes.b_yes.a.b		-
+	x_y	3	-2	*.X_B%@*	X_B%@*	0	0	1	0	-1	x_y	0	-1	-1	0	1	4	invalid positions	invalid positions	-	-	-	-		-
+B_X	ñ.a	-3	1	A@.b.*	X_B%@*	0	1	0	0	-1	B_X.ñ.a	1	-1	-1	1	2022590113	2406204509787296826	invalid positions	invalid positions			-	B_X	-	B_X
+a.x_b	-.ñ.Ñ	0	2	*{0}	X_B%@*	0	1	0	0	1	a.x_b.-.ñ.Ñ	2	-1	-1	2	396788003	-4677638015409553117	a.x_b	a.x_b			-	a.x_b	-	-
+-.B.A	x_b.b.b.b_x	2	4	*.a.*{1}.a.*	a & ( b | c ) & !B_x	0	0	0	0	-1	-.B.A.x_b.b.b.b_x	3	-1	-1	-1	899541082	7707358279281345093	A	A			-	-	-	-
+A.b.b_x.B	a.Ñ.a.x_y.a	2	1	*.a.*.b.*.c	a & ( b | c ) & !B_x	0	0	0	0	-1	A.b.b_x.B.a.Ñ.a.x_y.a	4	-1	-1	4	-163198013	-3909187814243516075	invalid positions	b_x			-	-	-	-
+bb.x_b.B_X.x_b.x_b		-3	-2	*.a{1,}.*{,1}	a & ( b | c ) & !B_x	0	0	0	1	1	bb.x_b.B_X.x_b.x_b	5	-1	-1	-1	1890639768	4003250899637298948	invalid positions	B_X	-	-	-	-		-
+	B	-1	0	ñ@.*	ñ@ | Ñ	0	0	1	0	-1	B	0	-1	-1	0	1	0	invalid positions	invalid positions	-	-	-	-		-
+b	bb.b	1	2	*.!Ñ@.*	ñ@ | Ñ	1	0	0	0	-1	b.bb.b	1	-1	-1	-1	-68821057	6026472117936256315	invalid positions	invalid positions			b	-	-	b
+b_yes.B	Ñ.A.b_x	4	1	*.b|x*|ñ_%@{1,2}.*{,3}	ñ@ | Ñ	0	0	0	0	-1	b_yes.B.Ñ.A.b_x	2	-1	-1	2	-1441295377	-8610635582079747063	invalid positions	invalid positions			Ñ.A.b_x	Ñ.A.b_x	-	-
+x_b.b.-	-.b.Ñ.ñ	-4	-1	a.b.*	( a | b & c ) | x_y	0	0	0	0	1	x_b.b.-.-.b.Ñ.ñ	3	-1	-1	-1	-1740871752	222970378990411887	invalid positions	invalid positions			-	-	-	-
+b_yes.ñ.a.b	B_X.c.x_b.b_x.b	4	-2	a.b.c	( a | b & c ) | x_y	0	1	0	0	1	b_yes.ñ.a.b.B_X.c.x_b.b_x.b	4	-1	-1	-1	-1660614492	3529518525920276674	invalid positions	invalid positions			-	b_yes.ñ.a.b	-	-
+b_yes.B.a.b.x_y		0	-3	*.a.*{7}	( a | b & c ) | x_y	0	1	0	1	1	b_yes.B.a.b.x_y	5	-1	-1	-1	1248372151	-4792521187065813577	invalid positions	b_yes.B	-	-	-	b_yes.B.a.b.x_y		-
+	b	3	-1	*	a & b & c & d	1	0	1	0	-1	b	0	-1	-1	0	1	4	invalid positions	invalid positions	-	-		-		-
+a	bb.B_X	4	1	a	a & b & c & d	1	0	0	0	-1	a.bb.B_X	1	-1	-1	1	1075015888	-8923491202690139061	invalid positions	invalid positions			a	-	-	a
+B_X.a	a.B.A	-1	-1	a.*	a & b & c & d	0	0	0	0	-1	B_X.a.a.B.A	2	-1	-1	-1	-649200080	-3796981280010498706	invalid positions				a.B.A	-	-	-
+a.a.a	ñ.b_x.B_X.x_y	1	2	*.b	a | ( b | ( c | d ) )	0	1	0	0	-1	a.a.a.ñ.b_x.B_X.x_y	3	-1	-1	3	-1956080912	1287941321274434	a	a.a			-	a.a.a	-	-
+b.bb.a.x_b	B.b.b.a.x_b	-1	1	*.b.*	a | ( b | ( c | d ) )	1	1	0	0	1	b.bb.a.x_b.B.b.b.a.x_b	4	-1	-1	4	-842662099	8193341520757379816	invalid positions	x_b			b.bb.a.x_b	b.bb.a.x_b	-	-
+b.a.B.b_yes.b_yes		-4	0	!a	a | ( b | ( c | d ) )	0	1	0	1	1	b.a.B.b_yes.b_yes	5	-1	-1	-1	1007288935	-7057648696114540375	invalid positions		-	-	-	b.a.B.b_yes.b_yes		-
+	b_x	4	4	!a.*	a	0	0	1	0	-1	b_x	0	-1	-1	-1	1	5	invalid positions	invalid positions	-	-	b_x	-		-
+c	bb.a	-2	-1	*.!b	a	1	0	0	0	1	c.bb.a	1	-1	-1	-1	1903645017	7316537435861473917	invalid positions	invalid positions			c	bb.a	-	c
+b.A	c.a.x_b	-3	0	a|b.*	a	1	0	0	0	-1	b.A.c.a.x_b	2	-1	-1	2	-476727281	-8478353342407691839	invalid positions	invalid positions			b.A	c.a.x_b	-	-
+a.a.a	-.bb.a.b	-4	0	*{1}	!A@ & !b@*	0	0	0	0	1	a.a.a.-.bb.a.b	3	-1	-1	3	-1956080912	-8766860388446982994	invalid positions	invalid positions			-	-	-	-
+b.b.B_X.bb	b.B_X.x_b.a.B	3	-4	*{2,}.b	!A@ & !b@*	0	0	0	0	1	b.b.B_X.bb.b.B_X.x_b.a.B	4	-1	-1	-1	1696396713	-7126037834127582114	invalid positions	invalid positions	b	b	-	-	-	-
+A.-.b.b_yes.b		3	0	*{,2}.B_x@	!A@ & !b@*	0	0	0	1	1	A.-.b.b_yes.b	5	-1	-1	-1	189853212	5433627861710974766	invalid positions		-	-	-			-
+	a	1	-1	*{1,3}	a	0	0	1	0	-1	a	0	-1	-1	0	1	2	invalid positions	invalid positions	-	-	a	a		-
+-	b.x_y	-2	-4	a{,}	a	0	0	0	0	-1	-.b.x_y	1	-1	-1	1	-441436187	4945364072650379413	invalid positions	invalid positions			-	-	-	-
+B.b_yes	B.b_yes.bb	1	-2	a{,1}.*	a	1	0	1	0	-1	B.b_yes.B.b_yes.bb	2	-1	-1	-1	1398665235	-4773312747578466995	invalid positions	invalid positions	B	B	B.b_yes	-	-	-
+Ñ.ñ.B	c.a.b.a	0	2	a|B{1,2}.*	!a	0	1	0	0	1	Ñ.ñ.B.c.a.b.a	3	-1	-1	3	1366436047	-8599407518962014001	Ñ.ñ	Ñ.ñ			-	Ñ.ñ.B	-	-
+a.A.b.c	B_X.x_b.a.ñ.A	0	-4	!a{2}.*	!a	0	0	0	0	1	a.A.b.c.B_X.x_b.a.ñ.A	4	-1	-1	-1	972676920	-7153330041253142728	invalid positions				B_X.x_b.a.ñ.A	-	-	-
+b_yes.x_y.A.bb.A		-3	-4	!a|b|c{,}.*	!a	1	1	0	1	1	b_yes.x_y.A.bb.A	5	-1	-1	-1	738466695	6939492307421300545	invalid positions	invalid positions	-	-	b_yes.x_y.A.bb.A	b_yes.x_y.A.bb.A		-
+	b	1	-4	b*.*	a & b	0	0	1	0	-1	b	0	-1	-1	0	1	2	invalid positions	invalid positions	-	-	b	-		b
+Ñ	Ñ.b	-3	4	*.B@*.*	a & b	0	0	1	0	-1	Ñ.Ñ.b	1	-1	-1	-1	-1054825707	-958180662057491146	invalid positions	invalid positions			Ñ.b	-	-	Ñ
+x_b.x_y	b_x.bb.bb	2	3	*.x%.*	a & b	1	0	0	0	1	x_b.x_y.b_x.bb.bb	2	-1	-1	-1	-956333725	-4151892903297611122	invalid positions	invalid positions			x_b.x_y	-	-	-
+bb.bb.x_y	B.b.a.B_X	-2	-2	*.x_b%.*	a | b	0	0	0	0	1	bb.bb.x_y.B.b.a.B_X	3	-1	-1	-1	-1079613868	8542744045615923291	invalid positions				-	B.b.a.B_X	-	-
+b.B_X.c.c	a.x_b.ñ.b_x.a	-2	2	*.B%@.*	a | b	1	1	0	0	1	b.B_X.c.c.a.x_b.ñ.b_x.a	4	-1	-1	4	1622239523	-4202515667175666473	invalid positions	c.c			b.B_X.c.c	b.B_X.c.c	-	-
+B_X.-.a.B.b		-2	2	*.b_y%*.*	a | b	0	1	0	1	1	B_X.-.a.B.b	5	-1	-1	-1	-1749100941	414261912578994284	invalid positions	B.b	-	-	-	B_X.-.a.B.b		-
+	x_y	-1	-2	*.X_B%@*	a & !b	0	0	1	0	-1	x_y	0	-1	-1	0	1	0	invalid positions	invalid positions	-	-	-	-		-
+b	B.bb	1	1	A@.b.*	a & !b	0	0	0	0	1	b.B.bb	1	-1	-1	1	-68821057	6026472117936256315	invalid positions	invalid positions			-	-	-	b
+x_b.ñ	x_b.c.-	-3	-3	*{0}	a & !b	0	0	0	0	1	x_b.ñ.x_b.c.-	2	-1	-1	2	1456222317	6282000709771760743	invalid positions	invalid positions	x_b	x_b	-	-	-	-
+a.ñ.B	b.x_y.a.a	1	3	*.a.*{1}.a.*	!( a & b )	0	1	0	0	-1	a.ñ.B.b.x_y.a.a	3	-1	-1	3	-555191350	-5113229262753422413	ñ.B	ñ.B			-	a.ñ.B	-	-
+-.x_b.B.b	b.a.A.a.B	-3	-4	*.a.*.b.*.c	!( a & b )	0	1	0	0	-1	-.x_b.B.b.b.a.A.a.B	4	-1	-1	-1	-609190251	1027968132373361371	invalid positions	invalid positions			-	-.x_b.B.b	-	-
+B.B.b.-.B_X		-2	2	*.a{1,}.*{,1}	!( a & b )	0	1	0	1	1	B.B.b.-.B_X	5	-1	-1	-1	1196054683	-528948919543857985	invalid positions	-.B_X	-	-	-	B.B.b.-.B_X		-
+	b	2	1	ñ@.*	!( !c )	0	0	1	0	-1	b	0	-1	-1	-1	1	3	invalid positions	invalid positions	-	-	-	-		-
+Ñ	bb.b	-4	-3	*.!Ñ@.*	!( !c )	0	0	0	0	1	Ñ.bb.b	1	-1	-1	1	-1054825707	-5686507901896946823	invalid positions	invalid positions			bb.b	-	-	Ñ
+x_b.b_yes	A.a.B	-4	0	*.b|x*|ñ_%@{1,2}.*{,3}	!( !c )	1	0	0	0	1	x_b.b_yes.A.a.B	2	-1	-1	2	254845113	-7458088203350340724	invalid positions	invalid positions			x_b.b_yes	-	-	-
+a.-.bb	c.b.A.b	2	4	a.b.*	( a | b ) & !( c | ñ )	0	1	0	0	-1	a.-.bb.c.b.A.b	3	-1	-1	-1	-409559500	1628500433943946927	bb	bb			-	a.-.bb	-	-
+a.a.x_b.Ñ	ñ.bb.b_x.a.ñ	-4	-1	a.b.c	( a | b ) & !( c | ñ )	0	1	0	0	-1	a.a.x_b.Ñ.ñ.bb.b_x.a.ñ	4	-1	-1	-1	882831108	-4446696254192384298	invalid positions	a.a.x_b			-	a.a.x_b.Ñ	-	-
+c.B_X.x_y.B_X.B		1	3	*.a.*{7}	( a | b ) & !( c | ñ )	0	0	0	1	1	c.B_X.x_y.B_X.B	5	-1	-1	-1	726150179	3532906453115010733	B_X.x_y	B_X.x_y.B_X	-	-	-	-		-
+	a	-4	-4	*	B@	1	0	1	0	-1	a	0	-1	-1	0	1	-3	invalid positions	invalid positions	-	-		-		-
+x_b	a.b	4	-1	a	B@	0	0	0	0	1	x_b.a.b	1	-1	-1	-1	1431033874	-5815164263151868830	invalid positions	invalid positions			-	a.b	-	x_b
+-.a	-.B.-	4	1	a.*	B@	0	0	0	0	1	-.a.-.B.-	2	-1	-1	2	275395948	-7101105052684294621	invalid positions	invalid positions	-	-	-	-.B.-	-	-
+a.c.B	b.A.A.x_b	-1	0	*.b	x%	0	0	0	0	-1	a.c.B.b.A.A.x_b	3	-1	-1	3	1264027695	839138481711010713	invalid positions				-	b.A.A.x_b	-	-
+c.x_y.B.B	a.b_x.b.a.x_y	0	-4	*.b.*	x%	0	1	0	0	1	c.x_y.B.B.a.b_x.b.a.x_y	4	-1	-1	-1	-914256612	-8930507739797287652	invalid positions				a.b_x.b.a.x_y	c.x_y.B.B	-	-
+a.ñ.-.b.a		0	-1	!a	x%	0	0	0	1	1	a.ñ.-.b.a	5	-1	-1	-1	1322469768	-4716637064855860856	invalid positions	a.ñ.-.b	-	-	-	-		-
+	B	4	2	!a.*	x*	0	0	1	0	-1	B	0	-1	-1	-1	1	5	invalid positions	invalid positions	-	-	B	-		-
+b_x	a.b	0	4	*.!b	x*	1	0	0	0	1	b_x.a.b	1	-1	-1	-1	-1126887608	5567624572067712840	b_x	b_x			b_x	-	-	b_x
+b.b	a.b.x_y	1	-1	a|b.*	x*	1	0	0	0	1	b.b.a.b.x_y	2	-1	-1	-1	2092693441	8379667036864685889	invalid positions				b.b	a.b.x_y	-	-
+B_X.a.x_b	b_yes.a.b.a	3	-3	*{1}	b_y%*	0	0	0	0	-1	B_X.a.x_b.b_yes.a.b.a	3	-1	-1	-1	-1514299453	-3975971598140428788	invalid positions	invalid positions			-	b_yes.a.b.a	-	-
+b.b.x_y.b_yes	b_yes.a.bb.x_y.c	1	1	*{2,}.b	b_y%*	0	1	0	0	-1	b.b.x_y.b_yes.b_yes.a.bb.x_y.c	4	-1	-1	4	-539422345	9013078973517009091		b			-	b.b.x_y.b_yes	-	-
+x_b.B_X.A.B_X.B		2	-1	*{,2}.B_x@	b_y%*	0	0	0	1	1	x_b.B_X.A.B_X.B	5	-1	-1	-1	551070933	2127221637598557802	invalid positions	A.B_X	-	-	-	-		-
+	b_x	4	-4	*{1,3}	X_B%@*	0	0	1	0	-1	b_x	0	-1	-1	0	1	5	invalid positions	invalid positions	-	-	b_x	b_x		-
+b_x	b.b	3	-1	a{,}	X_B%@*	0	1	0	0	1	b_x.b.b	1	-1	-1	-1	-1126887608	6637225774207402719	invalid positions	invalid positions			-	b_x	-	b_x
+b.B_X	B.Ñ.c	2	-1	a{,1}.*	X_B%@*	1	1	0	0	1	b.B_X.B.Ñ.c	2	-1	-1	-1	-110862685	374071394993365711	invalid positions	invalid positions			b.B_X	b.B_X	-	-
+Ñ.Ñ.B_X	x_y.a.b.Ñ	2	-2	a|B{1,2}.*	a & ( b | c ) & !B_x	0	0	0	0	1	Ñ.Ñ.B_X.x_y.a.b.Ñ	3	-1	-1	-1	-687459295	9106334435644386445	invalid positions	invalid positions			-	x_y.a.b.Ñ	-	-
+x_y.b.A.x_y	bb.Ñ.-.-.bb	3	1	!a{2}.*	a & ( b | c ) & !B_x	1	0	0	0	1	x_y.b.A.x_y.bb.Ñ.-.-.bb	4	-1	-1	4	80979155	-7356934898760715869	invalid positions	x_y			x_y.b.A.x_y	-	-	-
+c.b.-.a.b		3	0	!a|b|c{,}.*	a & ( b | c ) & !B_x	1	1	0	1	1	c.b.-.a.b	5	-1	-1	-1	-189703026	-6844228727405365469	invalid positions		-	-	c.b.-.a.b	c.b.-.a.b		-
+	a	3	-3	b*.*	ñ@ | Ñ	0	0	1	0	-1	a	0	-1	-1	0	1	4	invalid positions	invalid positions	-	-	-	-		-
+x_y	b.a	4	-4	*.B@*.*	ñ@ | Ñ	0	0	0	0	1	x_y.b.a	1	-1	-1	1	1926256468	7171148189833840707	invalid positions	invalid positions			b.a	-	-	x_y
+B_X.ñ	A.bb.x_y	1	-1	*.x%.*	ñ@ | Ñ	0	1	0	0	1	B_X.ñ.A.bb.x_y	2	-1	-1	-1	-1680370754	4596930103652658355	invalid positions				A.bb.x_y	B_X.ñ	-	-
+a.a.bb	b_yes.x_b.x_b.b	-2	-4	*.x_b%.*	( a | b & c ) | x_y	0	1	0	0	-1	a.a.bb.b_yes.x_b.x_b.b	3	-1	-1	3	-644185431	-8645565588712386059	invalid positions	invalid positions			b_yes.x_b.x_b.b	a.a.bb	-	-
+a.x_y.a.b	B.a.b_yes.x_y.b	4	0	*.B%@.*	( a | b & c ) | x_y	1	1	0	0	1	a.x_y.a.b.B.a.b_yes.x_y.b	4	-1	-1	4	1420623924	-8607592184649373117	invalid positions	invalid positions			a.x_y.a.b	a.x_y.a.b	-	-
+c.a.B_X.ñ.B		-3	-3	*.b_y%*.*	( a | b & c ) | x_y	0	1	0	1	1	c.a.B_X.ñ.B	5	-1	-1	-1	-761747580	1053583123280053518	invalid positions		-	-	-	c.a.B_X.ñ.B		-
+	B_X	0	-2	*.X_B%@*	a & b & c & d	0	0	1	0	-1	B_X	0	-1	-1	0	1	1	invalid positions	invalid positions	-	-	B_X	-		-
+bb	b_yes.B	-3	4	A@.b.*	a & b & c & d	0	0	0	0	1	bb.b_yes.B	1	-1	-1	-1	-1908055927	996898560611395720	invalid positions	invalid positions			-	-	-	bb
+b.x_b	a.a.a	0	0	*{0}	a & b & c & d	0	0	0	0	1	b.x_b.a.a.a	2	-1	-1	2	-702418924	-633445369771855852					-	-	-	-
+b_yes.-.A	b.b.B_X.bb	4	1	*.a.*{1}.a.*	a | ( b | ( c | d ) )	0	0	0	0	1	b_yes.-.A.b.b.B_X.bb	3	-1	-1	3	865391890	9005533395586711811	invalid positions	invalid positions			-	b.b.B_X.bb	-	-
+a.ñ.x_b.x_y	b_yes.x_y.A.bb.A	-1	3	*.a.*.b.*.c	a | ( b | ( c | d ) )	0	1	0	0	-1	a.ñ.x_b.x_y.b_yes.x_y.A.bb.A	4	-1	-1	4	751373649	-2432239772244508247	invalid positions	x_y			-	a.ñ.x_b.x_y	-	-
+B.b.b.b_yes.ñ		4	2	*.a{1,}.*{,1}	a | ( b | ( c | d ) )	0	1	0	1	1	B.b.b.b_yes.ñ	5	-1	-1	-1	1455165068	5602661919431898063	invalid positions	ñ	-	-	-	B.b.b.b_yes.ñ		-
+	Ñ	1	0	ñ@.*	a	0	0	1	0	-1	Ñ	0	-1	-1	0	1	2	invalid positions	invalid positions	-	-	Ñ	-		-
+b_yes	-.a	4	-4	*.!Ñ@.*	a	1	0	0	0	1	b_yes.-.a	1	-1	-1	1	-1157531990	-2698012500975988944	invalid positions	invalid positions			b_yes	-.a	-	b_yes
+b_x.a	B_X.a.x_b	0	0	*.b|x*|ñ_%@{1,2}.*{,3}	a	0	1	0	0	1	b_x.a.B_X.a.x_b	2	-1	-1	2	501238377	-8279092823146345879					B_X.a.x_b	b_x.a	-	-
+A.b_yes.b_x	x_y.b.A.x_y	-1	-1	a.b.*	!A@ & !b@*	0	0	0	0	-1	A.b_yes.b_x.x_y.b.A.x_y	3	-1	-1	-1	324680395	-4668242272986175370	invalid positions				-	-	-	-
+a.x_y.-.b	c.a.B_X.ñ.B	-1	-4	a.b.c	!A@ & !b@*	0	0	0	0	-1	a.x_y.-.b.c.a.B_X.ñ.B	4	-1	-1	-1	1655249855	3325675985542361690	invalid positions	invalid positions			-	-	-	-
+b_x.B_X.ñ.Ñ.x_b		-1	4	*.a.*{7}	!A@ & !b@*	0	0	0	1	1	b_x.B_X.ñ.Ñ.x_b	5	-1	-1	-1	-568376382	-6351920868948992479	invalid positions	x_b	-	-	-			-
+	x_y	-1	3	*	a	1	0	1	0	-1	x_y	0	-1	-1	-1	1	0	invalid positions	invalid positions	-	-		-		x_y

@@ -1,0 +1,1415 @@
+types unknown int2 int4 int8 float4 float8 numeric text varchar bpchar name bool date timestamp timestamptz interval json jsonb int4[] text[] int4range box point inet uuid oid bytea domain028
+b + unknown * 550 551 684 586 591 1758 ?x5 * 2553 2554 1337 ?x4 3898 ? 731 2638 ?x3 551
+b + int2 550x2 552 822 1126 591 1758 ?x5 2555 ?x10 2638 ?x3 552
+b + int4 551 553 551 692 1126 591 1758 ?x5 2555 ?x10 2638 ?x3 551
+b + int8 684 818 688 684 1126 591 1758 ?x16 2638 ?x3 688
+b + float4 586 1116x3 586 1116x2 ?x20 1116
+b + float8 591x4 1126 591x2 ?x20 591
+b + numeric 1758x4 1126 591 1758 ?x20 1758
+b + text ?x28
+b + varchar ?x28
+b + bpchar ?x28
+b + name ?x28
+b + bool ?x28
+b + date * 1100x2 ?x12 1076 ?x11 1100
+b + timestamp 2066 ?x14 2066 ?x12
+b + timestamptz 1327 ?x14 1327 ?x12
+b + interval 1337 ?x11 2551 2553 2554 1337 ?x12
+b + json ?x28
+b + jsonb ?x28
+b + int4[] ?x28
+b + text[] ?x28
+b + int4range 3898 ?x19 3898 ?x7
+b + box 804 ?x21 804 ?x5
+b + point 731 ?x21 731 ?x5
+b + inet 2637x4 ?x23 2637
+b + uuid ?x28
+b + oid ?x28
+b + bytea ?x28
+b + domain028 551 553 551 692 1126 591 1758 ?x5 2555 ?x10 2638 ?x3 551
+b - unknown * 554 555 685 587 592 1759 3285x4 ? 1099 2067 1328 1338 ?x3 3398 3899 ? 732 2640 ?x3 555
+b - int2 554x2 556 823 1127 592 1759 ?x20 556
+b - int4 555 557 555 693 1127 592 1759 ?x20 555
+b - int8 685 819 689 685 1127 592 1759 ?x20 689
+b - float4 587 1117x3 587 1117x2 ?x20 1117
+b - float8 592x4 1127 592x2 ?x20 592
+b - numeric 1759x4 1127 592 1759 ?x20 1759
+b - text ?x28
+b - varchar ?x28
+b - bpchar ?x28
+b - name ?x28
+b - bool ?x28
+b - date 1099 1101x2 ?x9 1099 2067 1328 1077 ?x11 1101
+b - timestamp 2067 ?x11 2067x2 1328 2068 ?x12
+b - timestamptz 1328 ?x11 1328x3 1329 ?x12
+b - interval 1338 ?x14 1338 ?x12
+b - json ?x28
+b - jsonb 3285 3286x2 ?x4 3285x4 ?x8 3398 ?x7 3286
+b - int4[] ?x28
+b - text[] ?x28
+b - int4range 3899 ?x19 3899 ?x7
+b - box 805 ?x21 805 ?x5
+b - point 732 ?x21 732 ?x5
+b - inet 2640 2639x3 ?x19 2640 ?x3 2639
+b - uuid ?x28
+b - oid ?x28
+b - bytea ?x28
+b - domain028 555 557 555 693 1127 592 1759 ?x20 555
+b * unknown * 526 514 686 589 594 1760 ?x8 1584 ?x4 3900 ? 733 ?x4 514
+b * int2 526x2 544 824 1129 594 1760 ?x8 1584 ?x11 544
+b * int4 514 545 514 694 1129 594 1760 ?x8 1584 ?x11 514
+b * int8 686 820 690 686 1129 594 1760 ?x8 1584 ?x11 690
+b * float4 589 1119x3 589 1119x2 ?x8 1584 ?x11 1119
+b * float8 594x4 1129 594x2 ?x8 1584 ?x11 594
+b * numeric 1760x4 1129 594 1760 ?x8 1584 ?x11 1760
+b * text ?x28
+b * varchar ?x28
+b * bpchar ?x28
+b * name ?x28
+b * bool ?x28
+b * date ?x28
+b * timestamp ?x28
+b * timestamptz ?x28
+b * interval 1583x7 ?x20 1583
+b * json ?x28
+b * jsonb ?x28
+b * int4[] ?x28
+b * text[] ?x28
+b * int4range 3900 ?x19 3900 ?x7
+b * box 806 ?x21 806 ?x5
+b * point 733 ?x21 733 ?x5
+b * inet ?x28
+b * uuid ?x28
+b * oid ?x28
+b * bytea ?x28
+b * domain028 514 545 514 694 1129 594 1760 ?x8 1584 ?x11 514
+b / unknown * 527 528 687 588 593 1761 ?x15 734 ?x4 528
+b / int2 527x2 546 825 1128 593 1761 ?x20 546
+b / int4 528 547 528 695 1128 593 1761 ?x20 528
+b / int8 687 821 691 687 1128 593 1761 ?x20 691
+b / float4 588 1118x3 588 1118x2 ?x20 1118
+b / float8 593x4 1128 593x2 ?x20 593
+b / numeric 1761x4 1128 593 1761 ?x20 1761
+b / text ?x28
+b / varchar ?x28
+b / bpchar ?x28
+b / name ?x28
+b / bool ?x28
+b / date ?x28
+b / timestamp ?x28
+b / timestamptz ?x28
+b / interval 1585x7 ?x20 1585
+b / json ?x28
+b / jsonb ?x28
+b / int4[] ?x28
+b / text[] ?x28
+b / int4range ?x28
+b / box 807 ?x21 807 ?x5
+b / point 734 ?x21 734 ?x5
+b / inet ?x28
+b / uuid ?x28
+b / oid ?x28
+b / bytea ?x28
+b / domain028 528 547 528 695 1128 593 1761 ?x20 528
+b % unknown * 529 530 439 ?x2 1762 ?x20 530
+b % int2 529x2 530 439 ?x2 1762 ?x20 530
+b % int4 530x3 439 ?x2 1762 ?x20 530
+b % int8 439x4 ?x2 1762 ?x20 439
+b % float4 ?x28
+b % float8 ?x28
+b % numeric 1762x4 ?x2 1762 ?x20 1762
+b % text ?x28
+b % varchar ?x28
+b % bpchar ?x28
+b % name ?x28
+b % bool ?x28
+b % date ?x28
+b % timestamp ?x28
+b % timestamptz ?x28
+b % interval ?x28
+b % json ?x28
+b % jsonb ?x28
+b % int4[] ?x28
+b % text[] ?x28
+b % int4range ?x28
+b % box ?x28
+b % point ?x28
+b % inet ?x28
+b % uuid ?x28
+b % oid ?x28
+b % bytea ?x28
+b % domain028 530x3 439 ?x2 1762 ?x20 530
+b || unknown 654 2779x6 654x4 2779x6 3284 375x2 2779x6 2018 2779
+b || int2 2780 ?x6 2780x4 ?x7 374 ?x9
+b || int4 2780 ?x6 2780x4 ?x7 374 ?x9
+b || int8 2780 ?x6 2780x4 ?x7 374 ?x9
+b || float4 2780 ?x6 2780x4 ?x7 374 ?x9
+b || float8 2780 ?x6 2780x4 ?x7 374 ?x9
+b || numeric 2780 ?x6 2780x4 ?x7 374 ?x9
+b || text 654 2779x6 654x4 2779x7 ? 374 2779x8
+b || varchar 654 2779x6 654x4 2779x7 ? 374 2779x8
+b || bpchar 654 2779x6 654x4 2779x7 ? 374 2779x8
+b || name 654 2779x6 654x4 2779x7 ? 374 2779x8
+b || bool 2780 ?x6 2780x4 ?x17
+b || date 2780 ?x6 2780x4 ?x17
+b || timestamp 2780 ?x6 2780x4 ?x17
+b || timestamptz 2780 ?x6 2780x4 ?x17
+b || interval 2780 ?x6 2780x4 ?x17
+b || json 2780 ?x6 2780x4 ?x17
+b || jsonb 3284 ?x6 2780x4 ?x6 3284 ?x10
+b || int4[] 375 349x6 ?x11 375 ?x6 349 ? 349
+b || text[] 375 ?x6 349x4 ?x8 375 ?x8
+b || int4range 2780 ?x6 2780x4 ?x17
+b || box 2780 ?x6 2780x4 ?x17
+b || point 2780 ?x6 2780x4 ?x17
+b || inet 2780 ?x6 2780x4 ?x17
+b || uuid 2780 ?x6 2780x4 ?x17
+b || oid 2780 ?x6 2780x4 ?x7 374 ?x9
+b || bytea 2018 ?x6 2780x4 ?x15 2018 ?
+b || domain028 2780 ?x6 2780x4 ?x7 374 ?x9
+b = unknown 98 94 96 410 620 670 1752 98x2 1054 93 91 1093 2060 1320 1330 ? 3240 1070x2 3882 503 ? 1201 2972 607 1955 96
+b = int2 94x2 532 1862 1130 670 1752 ?x18 607 ? 532
+b = int4 96 533 96 15 1130 670 1752 ?x18 607 ? 96
+b = int8 410 1868 416 410 1130 670 1752 ?x18 607 ? 416
+b = float4 620 1120x3 620 1120x2 ?x20 1120
+b = float8 670x4 1130 670x2 ?x20 670
+b = numeric 1752x4 1130 670 1752 ?x20 1752
+b = text 98 ?x6 98x3 260 ?x17
+b = varchar 98 ?x6 98x2 1054 260 ?x17
+b = bpchar 1054 ?x6 98 1054x2 260 ?x17
+b = name 93 ?x6 254x3 93 ?x17
+b = bool 91 ?x10 91 ?x16
+b = date 1093 ?x11 1093 2347 2360 ?x13
+b = timestamp 2060 ?x11 2373 2060 2536 ?x13
+b = timestamptz 1320 ?x11 2386 2542 1320 ?x13
+b = interval 1330 ?x14 1330 ?x12
+b = json ?x28
+b = jsonb 3240 ?x16 3240 ?x10
+b = int4[] 1070 ?x17 1070 ?x9
+b = text[] 1070 ?x18 1070 ?x8
+b = int4range 3882 ?x19 3882 ?x7
+b = box 503 ?x20 503 ?x6
+b = point ?x28
+b = inet 1201 ?x22 1201 ?x4
+b = uuid 2972 ?x23 2972 ?x3
+b = oid 607x4 ?x21 607 ? 607
+b = bytea 1955 ?x25 1955 ?
+b = domain028 96 533 96 15 1130 670 1752 ?x18 607 ? 96
+b < unknown 664 95 97 412 622 672 1754 664x2 1058 660 58 1095 2062 1322 1332 ? 3242 1072x2 3884 504 ? 1203 2974 609 1957 97
+b < int2 95x2 534 1864 1132 672 1754 ?x18 609 ? 534
+b < int4 97 535 97 37 1132 672 1754 ?x18 609 ? 97
+b < int8 412 1870 418 412 1132 672 1754 ?x18 609 ? 418
+b < float4 622 1122x3 622 1122x2 ?x20 1122
+b < float8 672x4 1132 672x2 ?x20 672
+b < numeric 1754x4 1132 672 1754 ?x20 1754
+b < text 664 ?x6 664x3 261 ?x17
+b < varchar 664 ?x6 664x2 1058 261 ?x17
+b < bpchar 1058 ?x6 664 1058x2 261 ?x17
+b < name 660 ?x6 255x3 660 ?x17
+b < bool 58 ?x10 58 ?x16
+b < date 1095 ?x11 1095 2345 2358 ?x13
+b < timestamp 2062 ?x11 2371 2062 2534 ?x13
+b < timestamptz 1322 ?x11 2384 2540 1322 ?x13
+b < interval 1332 ?x14 1332 ?x12
+b < json ?x28
+b < jsonb 3242 ?x16 3242 ?x10
+b < int4[] 1072 ?x17 1072 ?x9
+b < text[] 1072 ?x18 1072 ?x8
+b < int4range 3884 ?x19 3884 ?x7
+b < box 504 ?x20 504 ?x6
+b < point ?x28
+b < inet 1203 ?x22 1203 ?x4
+b < uuid 2974 ?x23 2974 ?x3
+b < oid 609x4 ?x21 609 ? 609
+b < bytea 1957 ?x25 1957 ?
+b < domain028 97 535 97 37 1132 672 1754 ?x18 609 ? 97
+b ~ unknown 641 ?x6 641x4 ?x17
+b ~ int2 ?x28
+b ~ int4 ?x28
+b ~ int8 ?x28
+b ~ float4 ?x28
+b ~ float8 ?x28
+b ~ numeric ?x28
+b ~ text 641 ?x6 641x4 ?x17
+b ~ varchar 641 ?x6 641x4 ?x17
+b ~ bpchar 1055 ?x6 1055x4 ?x17
+b ~ name 639 ?x6 639x4 ?x17
+b ~ bool ?x28
+b ~ date ?x28
+b ~ timestamp ?x28
+b ~ timestamptz ?x28
+b ~ interval ?x28
+b ~ json ?x28
+b ~ jsonb ?x28
+b ~ int4[] ?x28
+b ~ text[] ?x28
+b ~ int4range ?x28
+b ~ box ?x28
+b ~ point ?x28
+b ~ inet ?x28
+b ~ uuid ?x28
+b ~ oid ?x28
+b ~ bytea ?x28
+b ~ domain028 ?x28
+b ~~ unknown 1209 ?x6 1209x4 ?x15 2016 ?
+b ~~ int2 ?x28
+b ~~ int4 ?x28
+b ~~ int8 ?x28
+b ~~ float4 ?x28
+b ~~ float8 ?x28
+b ~~ numeric ?x28
+b ~~ text 1209 ?x6 1209x4 ?x17
+b ~~ varchar 1209 ?x6 1209x4 ?x17
+b ~~ bpchar 1211 ?x6 1211x4 ?x17
+b ~~ name 1207 ?x6 1207x4 ?x17
+b ~~ bool ?x28
+b ~~ date ?x28
+b ~~ timestamp ?x28
+b ~~ timestamptz ?x28
+b ~~ interval ?x28
+b ~~ json ?x28
+b ~~ jsonb ?x28
+b ~~ int4[] ?x28
+b ~~ text[] ?x28
+b ~~ int4range ?x28
+b ~~ box ?x28
+b ~~ point ?x28
+b ~~ inet ?x28
+b ~~ uuid ?x28
+b ~~ oid ?x28
+b ~~ bytea 2016 ?x25 2016 ?
+b ~~ domain028 ?x28
+b @> unknown *x17 3246 2751x2 3890 498 *x6
+b @> int2 ?x28
+b @> int4 ?x28
+b @> int8 ?x28
+b @> float4 ?x28
+b @> float8 ?x28
+b @> numeric ?x28
+b @> text ?x28
+b @> varchar ?x28
+b @> bpchar ?x28
+b @> name ?x28
+b @> bool ?x28
+b @> date ?x28
+b @> timestamp ?x28
+b @> timestamptz ?x28
+b @> interval ?x28
+b @> json ?x28
+b @> jsonb 3246 ?x16 3246 ?x10
+b @> int4[] 2751 ?x17 2751 ?x9
+b @> text[] 2751 ?x18 2751 ?x8
+b @> int4range 3890 ? 3889 ?x17 3890 ?x7
+b @> box 498 ?x20 498 433 ?x5
+b @> point ?x28
+b @> inet ?x28
+b @> uuid ?x28
+b @> oid ?x28
+b @> bytea ?x28
+b @> domain028 ?x28
+b && unknown * ?x17 2750x2 3888 500 ? 3552 ?x4
+b && int2 ?x28
+b && int4 ?x28
+b && int8 ?x28
+b && float4 ?x28
+b && float8 ?x28
+b && numeric ?x28
+b && text ?x28
+b && varchar ?x28
+b && bpchar ?x28
+b && name ?x28
+b && bool ?x28
+b && date ?x28
+b && timestamp ?x28
+b && timestamptz ?x28
+b && interval ?x28
+b && json ?x28
+b && jsonb ?x28
+b && int4[] 2750 ?x17 2750 ?x9
+b && text[] 2750 ?x18 2750 ?x8
+b && int4range 3888 ?x19 3888 ?x7
+b && box 500 ?x20 500 ?x6
+b && point ?x28
+b && inet 3552 ?x22 3552 ?x4
+b && uuid ?x28
+b && oid ?x28
+b && bytea ?x28
+b && domain028 ?x28
+b | unknown * 1875 1881 1887 ?x19 2636 ?x3 1881
+b | int2 1875x2 1881 1887 ?x23 1881
+b | int4 1881x3 1887 ?x23 1881
+b | int8 1887x4 ?x23 1887
+b | float4 ?x28
+b | float8 ?x28
+b | numeric ?x28
+b | text ?x28
+b | varchar ?x28
+b | bpchar ?x28
+b | name ?x28
+b | bool ?x28
+b | date ?x28
+b | timestamp ?x28
+b | timestamptz ?x28
+b | interval ?x28
+b | json ?x28
+b | jsonb ?x28
+b | int4[] ?x28
+b | text[] ?x28
+b | int4range ?x28
+b | box ?x28
+b | point ?x28
+b | inet 2636 ?x22 2636 ?x4
+b | uuid ?x28
+b | oid ?x28
+b | bytea ?x28
+b | domain028 1881x3 1887 ?x23 1881
+b << unknown *x2 1884 ?x17 3893 493 507 931 ?x3 1884
+b << int2 1878x3 ?x24 1878
+b << int4 1884x3 ?x24 1884
+b << int8 1890x3 ?x24 1890
+b << float4 ?x28
+b << float8 ?x28
+b << numeric ?x28
+b << text ?x28
+b << varchar ?x28
+b << bpchar ?x28
+b << name ?x28
+b << bool ?x28
+b << date ?x28
+b << timestamp ?x28
+b << timestamptz ?x28
+b << interval ?x28
+b << json ?x28
+b << jsonb ?x28
+b << int4[] ?x28
+b << text[] ?x28
+b << int4range 3893 ?x19 3893 ?x7
+b << box 493 ?x20 493 ?x6
+b << point 507 ?x21 507 ?x5
+b << inet 931 ?x22 931 ?x4
+b << uuid ?x28
+b << oid ?x28
+b << bytea ?x28
+b << domain028 1884x3 ?x24 1884
+b -> unknown *x3 ?x4 *x4 ?x16 *
+b -> int2 ?x28
+b -> int4 ?x28
+b -> int8 ?x28
+b -> float4 ?x28
+b -> float8 ?x28
+b -> numeric ?x28
+b -> text ?x28
+b -> varchar ?x28
+b -> bpchar ?x28
+b -> name ?x28
+b -> bool ?x28
+b -> date ?x28
+b -> timestamp ?x28
+b -> timestamptz ?x28
+b -> interval ?x28
+b -> json 3962 3964x2 ?x4 3962x4 ?x16 3964
+b -> jsonb 3211 3212x2 ?x4 3211x4 ?x16 3212
+b -> int4[] ?x28
+b -> text[] ?x28
+b -> int4range ?x28
+b -> box ?x28
+b -> point ?x28
+b -> inet ?x28
+b -> uuid ?x28
+b -> oid ?x28
+b -> bytea ?x28
+b -> domain028 ?x28
+b ->> unknown *x3 ?x4 *x4 ?x16 *
+b ->> int2 ?x28
+b ->> int4 ?x28
+b ->> int8 ?x28
+b ->> float4 ?x28
+b ->> float8 ?x28
+b ->> numeric ?x28
+b ->> text ?x28
+b ->> varchar ?x28
+b ->> bpchar ?x28
+b ->> name ?x28
+b ->> bool ?x28
+b ->> date ?x28
+b ->> timestamp ?x28
+b ->> timestamptz ?x28
+b ->> interval ?x28
+b ->> json 3963 3965x2 ?x4 3963x4 ?x16 3965
+b ->> jsonb 3477 3481x2 ?x4 3477x4 ?x16 3481
+b ->> int4[] ?x28
+b ->> text[] ?x28
+b ->> int4range ?x28
+b ->> box ?x28
+b ->> point ?x28
+b ->> inet ?x28
+b ->> uuid ?x28
+b ->> oid ?x28
+b ->> bytea ?x28
+b ->> domain028 ?x28
+b ^ unknown 965x6 1038 ?x20 965
+b ^ int2 965x6 1038 ?x20 965
+b ^ int4 965x6 1038 ?x20 965
+b ^ int8 965x6 1038 ?x20 965
+b ^ float4 965x7 ?x20 965
+b ^ float8 965x7 ?x20 965
+b ^ numeric 1038x4 965x2 1038 ?x20 1038
+b ^ text ?x28
+b ^ varchar ?x28
+b ^ bpchar ?x28
+b ^ name ?x28
+b ^ bool ?x28
+b ^ date ?x28
+b ^ timestamp ?x28
+b ^ timestamptz ?x28
+b ^ interval ?x28
+b ^ json ?x28
+b ^ jsonb ?x28
+b ^ int4[] ?x28
+b ^ text[] ?x28
+b ^ int4range ?x28
+b ^ box ?x28
+b ^ point ?x28
+b ^ inet ?x28
+b ^ uuid ?x28
+b ^ oid ?x28
+b ^ bytea ?x28
+b ^ domain028 965x6 1038 ?x20 965
+p + - 1920 1917 1918 1916 1919 1920 1921 ?x20 1918
+p - - * 559 558 484 584 585 1751 ?x8 1336 ?x11 558
+p ~ - * 1877 1883 1889 ?x19 2634 ?x3 1883
+p @ - 595 682 773 473 590 595 1763 ?x20 773
+p |/ - 596x7 ?x20 596
+p !! - 3682 ?x27
+f abs - 1395 1398 1397 1396 1394 1395 1705 ?x20 1397
+f length - 1317 ?x6 1317x2 1318 1317 ?x15 2010 ?
+f lower - 870 ?x6 870x4 ?x9 3848 ?x7
+f upper - 871 ?x6 871x4 ?x9 3849 ?x7
+f round - 1342x6 1708 ?x20 1342
+f floor - 2309x6 1712 ?x20 2309
+f sqrt - 1344x6 1730 ?x20 1344
+f text - cx9 401 406 2971 cx11 730 cx4
+f int4 - c 313 c 480 319 317 1744 cx4 2558 ?x5 3451 ?x7 c 6371 c
+f date - c ?x6 cx4 ? c 2029 1178 ?x13
+f timestamp - c ?x6 cx4 ? 2024 c 2027 ?x13
+f to_json - ~ 3176x27
+f array_length - ?x28
+f count - 2147x28
+f sum - * 2109 2108 2107 2110 2111 2114 ?x8 2113 ?x11 2108
+f max - 2129 2117 2116 2115 2119 2120 2130 2129x2 2244 2129 ? 2122 2126 2127 2128 ?x2 2050x2 ?x3 3564 ? 2118 6395 2116
+f avg - * 2102 2101 2100 2104 2105 2103 ?x8 2106 ?x11 2101
+f min - 2145 2133 2132 2131 2135 2136 2146 2145x2 2245 2145 ? 2138 2142 2143 2144 ?x2 2051x2 ?x3 3565 ? 2134 6396 2132
+f unnest - * ?x17 2331x2 ?x8
+f trim - ?x28
+f btrim - 885 ?x6 885x4 ?x17
+f char_length - 1381 ?x6 1381x2 1372 1381 ?x17
+f ascii - 1620 ?x6 1620x4 ?x17
+f md5 - 2311 ?x6 2311x4 ?x15 2321 ?
+f age - * ?x11 1386 2059 1386 ?x13
+f array_agg - * 2335x17 4053x2 2335x8
+f isfinite - * ?x11 1373 2048 1389 1390 ?x12
+f upper_inf - * ?x19 3854 ?x7
+f jsonb_agg - ~ 3267x27
+f generate_series - ?x28
+f row_number - ?x28
+f lag - ~x28
+f concat - 3058x28
+f host - 699 ?x22 699 ?x4
+f name - cx7 407 1400 409 cx18
+f bit_count - * ?x25 6163 ?
+f round unknown 1707x3 ?x24 1707
+f round int2 1707x3 ?x24 1707
+f round int4 1707x3 ?x24 1707
+f round int8 1707x3 ?x24 1707
+f round float4 ?x28
+f round float8 ?x28
+f round numeric 1707x3 ?x24 1707
+f round text ?x28
+f round varchar ?x28
+f round bpchar ?x28
+f round name ?x28
+f round bool ?x28
+f round date ?x28
+f round timestamp ?x28
+f round timestamptz ?x28
+f round interval ?x28
+f round json ?x28
+f round jsonb ?x28
+f round int4[] ?x28
+f round text[] ?x28
+f round int4range ?x28
+f round box ?x28
+f round point ?x28
+f round inet ?x28
+f round uuid ?x28
+f round oid ?x28
+f round bytea ?x28
+f round domain028 1707x3 ?x24 1707
+f to_char unknown * ?x6 *x4 ?x17
+f to_char int2 1776 ?x6 1776x4 ?x17
+f to_char int4 1773 ?x6 1773x4 ?x17
+f to_char int8 1774 ?x6 1774x4 ?x17
+f to_char float4 1775 ?x6 1775x4 ?x17
+f to_char float8 1776 ?x6 1776x4 ?x17
+f to_char numeric 1772 ?x6 1772x4 ?x17
+f to_char text ?x28
+f to_char varchar ?x28
+f to_char bpchar ?x28
+f to_char name ?x28
+f to_char bool ?x28
+f to_char date 1770 ?x6 1770x4 ?x17
+f to_char timestamp 2049 ?x6 2049x4 ?x17
+f to_char timestamptz 1770 ?x6 1770x4 ?x17
+f to_char interval 1768 ?x6 1768x4 ?x17
+f to_char json ?x28
+f to_char jsonb ?x28
+f to_char int4[] ?x28
+f to_char text[] ?x28
+f to_char int4range ?x28
+f to_char box ?x28
+f to_char point ?x28
+f to_char inet ?x28
+f to_char uuid ?x28
+f to_char oid ?x28
+f to_char bytea ?x28
+f to_char domain028 1773 ?x6 1773x4 ?x17
+f date_trunc unknown * ?x11 1217 2020 1217 1218 ?x12
+f date_trunc int2 ?x28
+f date_trunc int4 ?x28
+f date_trunc int8 ?x28
+f date_trunc float4 ?x28
+f date_trunc float8 ?x28
+f date_trunc numeric ?x28
+f date_trunc text * ?x11 1217 2020 1217 1218 ?x12
+f date_trunc varchar * ?x11 1217 2020 1217 1218 ?x12
+f date_trunc bpchar * ?x11 1217 2020 1217 1218 ?x12
+f date_trunc name * ?x11 1217 2020 1217 1218 ?x12
+f date_trunc bool ?x28
+f date_trunc date ?x28
+f date_trunc timestamp ?x28
+f date_trunc timestamptz ?x28
+f date_trunc interval ?x28
+f date_trunc json ?x28
+f date_trunc jsonb ?x28
+f date_trunc int4[] ?x28
+f date_trunc text[] ?x28
+f date_trunc int4range ?x28
+f date_trunc box ?x28
+f date_trunc point ?x28
+f date_trunc inet ?x28
+f date_trunc uuid ?x28
+f date_trunc oid ?x28
+f date_trunc bytea ?x28
+f date_trunc domain028 ?x28
+f date_part unknown * ?x11 1384 2021 1171 1172 ?x12
+f date_part int2 ?x28
+f date_part int4 ?x28
+f date_part int8 ?x28
+f date_part float4 ?x28
+f date_part float8 ?x28
+f date_part numeric ?x28
+f date_part text * ?x11 1384 2021 1171 1172 ?x12
+f date_part varchar * ?x11 1384 2021 1171 1172 ?x12
+f date_part bpchar * ?x11 1384 2021 1171 1172 ?x12
+f date_part name * ?x11 1384 2021 1171 1172 ?x12
+f date_part bool ?x28
+f date_part date ?x28
+f date_part timestamp ?x28
+f date_part timestamptz ?x28
+f date_part interval ?x28
+f date_part json ?x28
+f date_part jsonb ?x28
+f date_part int4[] ?x28
+f date_part text[] ?x28
+f date_part int4range ?x28
+f date_part box ?x28
+f date_part point ?x28
+f date_part inet ?x28
+f date_part uuid ?x28
+f date_part oid ?x28
+f date_part bytea ?x28
+f date_part domain028 ?x28
+f power unknown 1368x6 2169 ?x20 1368
+f power int2 1368x6 2169 ?x20 1368
+f power int4 1368x6 2169 ?x20 1368
+f power int8 1368x6 2169 ?x20 1368
+f power float4 1368x7 ?x20 1368
+f power float8 1368x7 ?x20 1368
+f power numeric 2169x4 1368x2 2169 ?x20 2169
+f power text ?x28
+f power varchar ?x28
+f power bpchar ?x28
+f power name ?x28
+f power bool ?x28
+f power date ?x28
+f power timestamp ?x28
+f power timestamptz ?x28
+f power interval ?x28
+f power json ?x28
+f power jsonb ?x28
+f power int4[] ?x28
+f power text[] ?x28
+f power int4range ?x28
+f power box ?x28
+f power point ?x28
+f power inet ?x28
+f power uuid ?x28
+f power oid ?x28
+f power bytea ?x28
+f power domain028 1368x6 2169 ?x20 1368
+f mod unknown * 940 941 947 ?x2 1728 ?x20 941
+f mod int2 940x2 941 947 ?x2 1728 ?x20 941
+f mod int4 941x3 947 ?x2 1728 ?x20 941
+f mod int8 947x4 ?x2 1728 ?x20 947
+f mod float4 ?x28
+f mod float8 ?x28
+f mod numeric 1728x4 ?x2 1728 ?x20 1728
+f mod text ?x28
+f mod varchar ?x28
+f mod bpchar ?x28
+f mod name ?x28
+f mod bool ?x28
+f mod date ?x28
+f mod timestamp ?x28
+f mod timestamptz ?x28
+f mod interval ?x28
+f mod json ?x28
+f mod jsonb ?x28
+f mod int4[] ?x28
+f mod text[] ?x28
+f mod int4range ?x28
+f mod box ?x28
+f mod point ?x28
+f mod inet ?x28
+f mod uuid ?x28
+f mod oid ?x28
+f mod bytea ?x28
+f mod domain028 941x3 947 ?x2 1728 ?x20 941
+f atan2 unknown 1603x7 ?x20 1603
+f atan2 int2 1603x7 ?x20 1603
+f atan2 int4 1603x7 ?x20 1603
+f atan2 int8 1603x7 ?x20 1603
+f atan2 float4 1603x7 ?x20 1603
+f atan2 float8 1603x7 ?x20 1603
+f atan2 numeric 1603x7 ?x20 1603
+f atan2 text ?x28
+f atan2 varchar ?x28
+f atan2 bpchar ?x28
+f atan2 name ?x28
+f atan2 bool ?x28
+f atan2 date ?x28
+f atan2 timestamp ?x28
+f atan2 timestamptz ?x28
+f atan2 interval ?x28
+f atan2 json ?x28
+f atan2 jsonb ?x28
+f atan2 int4[] ?x28
+f atan2 text[] ?x28
+f atan2 int4range ?x28
+f atan2 box ?x28
+f atan2 point ?x28
+f atan2 inet ?x28
+f atan2 uuid ?x28
+f atan2 oid ?x28
+f atan2 bytea ?x28
+f atan2 domain028 1603x7 ?x20 1603
+f age unknown 1199 ?x11 1199 2058 1199 ?x13
+f age int2 ?x28
+f age int4 ?x28
+f age int8 ?x28
+f age float4 ?x28
+f age float8 ?x28
+f age numeric ?x28
+f age text ?x28
+f age varchar ?x28
+f age bpchar ?x28
+f age name ?x28
+f age bool ?x28
+f age date 1199 ?x11 1199 2058 1199 ?x13
+f age timestamp 2058 ?x11 2058x2 1199 ?x13
+f age timestamptz 1199 ?x11 1199x3 ?x13
+f age interval ?x28
+f age json ?x28
+f age jsonb ?x28
+f age int4[] ?x28
+f age text[] ?x28
+f age int4range ?x28
+f age box ?x28
+f age point ?x28
+f age inet ?x28
+f age uuid ?x28
+f age oid ?x28
+f age bytea ?x28
+f age domain028 ?x28
+f timezone unknown 1159 ?x11 1159 2069 1159 ?x13
+f timezone int2 ?x28
+f timezone int4 ?x28
+f timezone int8 ?x28
+f timezone float4 ?x28
+f timezone float8 ?x28
+f timezone numeric ?x28
+f timezone text 1159 ?x11 1159 2069 1159 ?x13
+f timezone varchar 1159 ?x11 1159 2069 1159 ?x13
+f timezone bpchar 1159 ?x11 1159 2069 1159 ?x13
+f timezone name 1159 ?x11 1159 2069 1159 ?x13
+f timezone bool ?x28
+f timezone date ?x28
+f timezone timestamp ?x28
+f timezone timestamptz ?x28
+f timezone interval 1026 ?x11 1026 2070 1026 ?x13
+f timezone json ?x28
+f timezone jsonb ?x28
+f timezone int4[] ?x28
+f timezone text[] ?x28
+f timezone int4range ?x28
+f timezone box ?x28
+f timezone point ?x28
+f timezone inet ?x28
+f timezone uuid ?x28
+f timezone oid ?x28
+f timezone bytea ?x28
+f timezone domain028 ?x28
+f generate_series unknown *x2 1067 1069 ?x2 3260 ?x20 1067
+f generate_series int2 *x2 1067 1069 ?x2 3260 ?x20 1067
+f generate_series int4 1067x3 1069 ?x2 3260 ?x20 1067
+f generate_series int8 1069x4 ?x2 3260 ?x20 1069
+f generate_series float4 ?x28
+f generate_series float8 ?x28
+f generate_series numeric 3260x4 ?x2 3260 ?x20 3260
+f generate_series text ?x28
+f generate_series varchar ?x28
+f generate_series bpchar ?x28
+f generate_series name ?x28
+f generate_series bool ?x28
+f generate_series date ?x28
+f generate_series timestamp ?x28
+f generate_series timestamptz ?x28
+f generate_series interval ?x28
+f generate_series json ?x28
+f generate_series jsonb ?x28
+f generate_series int4[] ?x28
+f generate_series text[] ?x28
+f generate_series int4range ?x28
+f generate_series box ?x28
+f generate_series point ?x28
+f generate_series inet ?x28
+f generate_series uuid ?x28
+f generate_series oid ?x28
+f generate_series bytea ?x28
+f generate_series domain028 1067x3 1069 ?x2 3260 ?x20 1067
+f jsonb_path_exists unknown 4005 ?x27
+f jsonb_path_exists int2 ?x28
+f jsonb_path_exists int4 ?x28
+f jsonb_path_exists int8 ?x28
+f jsonb_path_exists float4 ?x28
+f jsonb_path_exists float8 ?x28
+f jsonb_path_exists numeric ?x28
+f jsonb_path_exists text ?x28
+f jsonb_path_exists varchar ?x28
+f jsonb_path_exists bpchar ?x28
+f jsonb_path_exists name ?x28
+f jsonb_path_exists bool ?x28
+f jsonb_path_exists date ?x28
+f jsonb_path_exists timestamp ?x28
+f jsonb_path_exists timestamptz ?x28
+f jsonb_path_exists interval ?x28
+f jsonb_path_exists json ?x28
+f jsonb_path_exists jsonb 4005 ?x27
+f jsonb_path_exists int4[] ?x28
+f jsonb_path_exists text[] ?x28
+f jsonb_path_exists int4range ?x28
+f jsonb_path_exists box ?x28
+f jsonb_path_exists point ?x28
+f jsonb_path_exists inet ?x28
+f jsonb_path_exists uuid ?x28
+f jsonb_path_exists oid ?x28
+f jsonb_path_exists bytea ?x28
+f jsonb_path_exists domain028 ?x28
+f format unknown 3539x28
+f format int2 ?x28
+f format int4 ?x28
+f format int8 ?x28
+f format float4 ?x28
+f format float8 ?x28
+f format numeric ?x28
+f format text 3539x28
+f format varchar 3539x28
+f format bpchar 3539x28
+f format name 3539x28
+f format bool ?x28
+f format date ?x28
+f format timestamp ?x28
+f format timestamptz ?x28
+f format interval ?x28
+f format json ?x28
+f format jsonb ?x28
+f format int4[] ?x28
+f format text[] ?x28
+f format int4range ?x28
+f format box ?x28
+f format point ?x28
+f format inet ?x28
+f format uuid ?x28
+f format oid ?x28
+f format bytea ?x28
+f format domain028 ?x28
+f concat unknown 3058x28
+f concat int2 3058x28
+f concat int4 3058x28
+f concat int8 3058x28
+f concat float4 3058x28
+f concat float8 3058x28
+f concat numeric 3058x28
+f concat text 3058x28
+f concat varchar 3058x28
+f concat bpchar 3058x28
+f concat name 3058x28
+f concat bool 3058x28
+f concat date 3058x28
+f concat timestamp 3058x28
+f concat timestamptz 3058x28
+f concat interval 3058x28
+f concat json 3058x28
+f concat jsonb 3058x28
+f concat int4[] 3058x28
+f concat text[] 3058x28
+f concat int4range 3058x28
+f concat box 3058x28
+f concat point 3058x28
+f concat inet 3058x28
+f concat uuid 3058x28
+f concat oid 3058x28
+f concat bytea 3058x28
+f concat domain028 3058x28
+f substr unknown 883x3 ?x24 883
+f substr int2 ?x28
+f substr int4 ?x28
+f substr int8 ?x28
+f substr float4 ?x28
+f substr float8 ?x28
+f substr numeric ?x28
+f substr text 883x3 ?x24 883
+f substr varchar 883x3 ?x24 883
+f substr bpchar 883x3 ?x24 883
+f substr name 883x3 ?x24 883
+f substr bool ?x28
+f substr date ?x28
+f substr timestamp ?x28
+f substr timestamptz ?x28
+f substr interval ?x28
+f substr json ?x28
+f substr jsonb ?x28
+f substr int4[] ?x28
+f substr text[] ?x28
+f substr int4range ?x28
+f substr box ?x28
+f substr point ?x28
+f substr inet ?x28
+f substr uuid ?x28
+f substr oid ?x28
+f substr bytea 2086x3 ?x24 2086
+f substr domain028 ?x28
+f substring unknown 2073 937x2 ?x4 2073x4 ?x16 937
+f substring int2 ?x28
+f substring int4 ?x28
+f substring int8 ?x28
+f substring float4 ?x28
+f substring float8 ?x28
+f substring numeric ?x28
+f substring text 2073 937x2 ?x4 2073x4 ?x16 937
+f substring varchar 2073 937x2 ?x4 2073x4 ?x16 937
+f substring bpchar 2073 937x2 ?x4 2073x4 ?x16 937
+f substring name 2073 937x2 ?x4 2073x4 ?x16 937
+f substring bool ?x28
+f substring date ?x28
+f substring timestamp ?x28
+f substring timestamptz ?x28
+f substring interval ?x28
+f substring json ?x28
+f substring jsonb ?x28
+f substring int4[] ?x28
+f substring text[] ?x28
+f substring int4range ?x28
+f substring box ?x28
+f substring point ?x28
+f substring inet ?x28
+f substring uuid ?x28
+f substring oid ?x28
+f substring bytea 2013x3 ?x24 2013
+f substring domain028 ?x28
+f left unknown 3060x3 ?x24 3060
+f left int2 ?x28
+f left int4 ?x28
+f left int8 ?x28
+f left float4 ?x28
+f left float8 ?x28
+f left numeric ?x28
+f left text 3060x3 ?x24 3060
+f left varchar 3060x3 ?x24 3060
+f left bpchar 3060x3 ?x24 3060
+f left name 3060x3 ?x24 3060
+f left bool ?x28
+f left date ?x28
+f left timestamp ?x28
+f left timestamptz ?x28
+f left interval ?x28
+f left json ?x28
+f left jsonb ?x28
+f left int4[] ?x28
+f left text[] ?x28
+f left int4range ?x28
+f left box ?x28
+f left point ?x28
+f left inet ?x28
+f left uuid ?x28
+f left oid ?x28
+f left bytea ?x28
+f left domain028 ?x28
+f repeat unknown 1622x3 ?x24 1622
+f repeat int2 ?x28
+f repeat int4 ?x28
+f repeat int8 ?x28
+f repeat float4 ?x28
+f repeat float8 ?x28
+f repeat numeric ?x28
+f repeat text 1622x3 ?x24 1622
+f repeat varchar 1622x3 ?x24 1622
+f repeat bpchar 1622x3 ?x24 1622
+f repeat name 1622x3 ?x24 1622
+f repeat bool ?x28
+f repeat date ?x28
+f repeat timestamp ?x28
+f repeat timestamptz ?x28
+f repeat interval ?x28
+f repeat json ?x28
+f repeat jsonb ?x28
+f repeat int4[] ?x28
+f repeat text[] ?x28
+f repeat int4range ?x28
+f repeat box ?x28
+f repeat point ?x28
+f repeat inet ?x28
+f repeat uuid ?x28
+f repeat oid ?x28
+f repeat bytea ?x28
+f repeat domain028 ?x28
+f strpos unknown 868 ?x6 868x4 ?x17
+f strpos int2 ?x28
+f strpos int4 ?x28
+f strpos int8 ?x28
+f strpos float4 ?x28
+f strpos float8 ?x28
+f strpos numeric ?x28
+f strpos text 868 ?x6 868x4 ?x17
+f strpos varchar 868 ?x6 868x4 ?x17
+f strpos bpchar 868 ?x6 868x4 ?x17
+f strpos name 868 ?x6 868x4 ?x17
+f strpos bool ?x28
+f strpos date ?x28
+f strpos timestamp ?x28
+f strpos timestamptz ?x28
+f strpos interval ?x28
+f strpos json ?x28
+f strpos jsonb ?x28
+f strpos int4[] ?x28
+f strpos text[] ?x28
+f strpos int4range ?x28
+f strpos box ?x28
+f strpos point ?x28
+f strpos inet ?x28
+f strpos uuid ?x28
+f strpos oid ?x28
+f strpos bytea ?x28
+f strpos domain028 ?x28
+f array_append unknown 378x18 ~x2 378x8
+f array_append int2 ?x28
+f array_append int4 ?x28
+f array_append int8 ?x28
+f array_append float4 ?x28
+f array_append float8 ?x28
+f array_append numeric ?x28
+f array_append text ?x28
+f array_append varchar ?x28
+f array_append bpchar ?x28
+f array_append name ?x28
+f array_append bool ?x28
+f array_append date ?x28
+f array_append timestamp ?x28
+f array_append timestamptz ?x28
+f array_append interval ?x28
+f array_append json ?x28
+f array_append jsonb ?x28
+f array_append int4[] 378x7 ?x18 378 ? 378
+f array_append text[] 378 ?x6 378x4 ?x17
+f array_append int4range ?x28
+f array_append box ?x28
+f array_append point ?x28
+f array_append inet ?x28
+f array_append uuid ?x28
+f array_append oid ?x28
+f array_append bytea ?x28
+f array_append domain028 ?x28
+f array_cat unknown 383 ?x17 383x2 ?x8
+f array_cat int2 ?x28
+f array_cat int4 ?x28
+f array_cat int8 ?x28
+f array_cat float4 ?x28
+f array_cat float8 ?x28
+f array_cat numeric ?x28
+f array_cat text ?x28
+f array_cat varchar ?x28
+f array_cat bpchar ?x28
+f array_cat name ?x28
+f array_cat bool ?x28
+f array_cat date ?x28
+f array_cat timestamp ?x28
+f array_cat timestamptz ?x28
+f array_cat interval ?x28
+f array_cat json ?x28
+f array_cat jsonb ?x28
+f array_cat int4[] 383 ?x17 383 ?x9
+f array_cat text[] 383 ?x18 383 ?x8
+f array_cat int4range ?x28
+f array_cat box ?x28
+f array_cat point ?x28
+f array_cat inet ?x28
+f array_cat uuid ?x28
+f array_cat oid ?x28
+f array_cat bytea ?x28
+f array_cat domain028 ?x28
+f array_to_string unknown ~ ?x6 ~x4 ?x17
+f array_to_string int2 ?x28
+f array_to_string int4 ?x28
+f array_to_string int8 ?x28
+f array_to_string float4 ?x28
+f array_to_string float8 ?x28
+f array_to_string numeric ?x28
+f array_to_string text ?x28
+f array_to_string varchar ?x28
+f array_to_string bpchar ?x28
+f array_to_string name ?x28
+f array_to_string bool ?x28
+f array_to_string date ?x28
+f array_to_string timestamp ?x28
+f array_to_string timestamptz ?x28
+f array_to_string interval ?x28
+f array_to_string json ?x28
+f array_to_string jsonb ?x28
+f array_to_string int4[] 395 ?x6 395x4 ?x17
+f array_to_string text[] 395 ?x6 395x4 ?x17
+f array_to_string int4range ?x28
+f array_to_string box ?x28
+f array_to_string point ?x28
+f array_to_string inet ?x28
+f array_to_string uuid ?x28
+f array_to_string oid ?x28
+f array_to_string bytea ?x28
+f array_to_string domain028 ?x28
+f string_agg unknown 3538 ?x6 3538x4 ?x15 3545 ?
+f string_agg int2 ?x28
+f string_agg int4 ?x28
+f string_agg int8 ?x28
+f string_agg float4 ?x28
+f string_agg float8 ?x28
+f string_agg numeric ?x28
+f string_agg text 3538 ?x6 3538x4 ?x17
+f string_agg varchar 3538 ?x6 3538x4 ?x17
+f string_agg bpchar 3538 ?x6 3538x4 ?x17
+f string_agg name 3538 ?x6 3538x4 ?x17
+f string_agg bool ?x28
+f string_agg date ?x28
+f string_agg timestamp ?x28
+f string_agg timestamptz ?x28
+f string_agg interval ?x28
+f string_agg json ?x28
+f string_agg jsonb ?x28
+f string_agg int4[] ?x28
+f string_agg text[] ?x28
+f string_agg int4range ?x28
+f string_agg box ?x28
+f string_agg point ?x28
+f string_agg inet ?x28
+f string_agg uuid ?x28
+f string_agg oid ?x28
+f string_agg bytea 3545 ?x25 3545 ?
+f string_agg domain028 ?x28
+f lag unknown ~x3 ?x24 ~
+f lag int2 ~x3 ?x24 ~
+f lag int4 ~x3 ?x24 ~
+f lag int8 ~x3 ?x24 ~
+f lag float4 ~x3 ?x24 ~
+f lag float8 ~x3 ?x24 ~
+f lag numeric ~x3 ?x24 ~
+f lag text ~x3 ?x24 ~
+f lag varchar ~x3 ?x24 ~
+f lag bpchar ~x3 ?x24 ~
+f lag name ~x3 ?x24 ~
+f lag bool ~x3 ?x24 ~
+f lag date ~x3 ?x24 ~
+f lag timestamp ~x3 ?x24 ~
+f lag timestamptz ~x3 ?x24 ~
+f lag interval ~x3 ?x24 ~
+f lag json ~x3 ?x24 ~
+f lag jsonb ~x3 ?x24 ~
+f lag int4[] ~x3 ?x24 ~
+f lag text[] ~x3 ?x24 ~
+f lag int4range ~x3 ?x24 ~
+f lag box ~x3 ?x24 ~
+f lag point ~x3 ?x24 ~
+f lag inet ~x3 ?x24 ~
+f lag uuid ~x3 ?x24 ~
+f lag oid ~x3 ?x24 ~
+f lag bytea ~x3 ?x24 ~
+f lag domain028 ~x3 ?x24 ~
+f ntile unknown ?x28
+f ntile int2 ?x28
+f ntile int4 ?x28
+f ntile int8 ?x28
+f ntile float4 ?x28
+f ntile float8 ?x28
+f ntile numeric ?x28
+f ntile text ?x28
+f ntile varchar ?x28
+f ntile bpchar ?x28
+f ntile name ?x28
+f ntile bool ?x28
+f ntile date ?x28
+f ntile timestamp ?x28
+f ntile timestamptz ?x28
+f ntile interval ?x28
+f ntile json ?x28
+f ntile jsonb ?x28
+f ntile int4[] ?x28
+f ntile text[] ?x28
+f ntile int4range ?x28
+f ntile box ?x28
+f ntile point ?x28
+f ntile inet ?x28
+f ntile uuid ?x28
+f ntile oid ?x28
+f ntile bytea ?x28
+f ntile domain028 ?x28
+f position unknown 849 ?x6 849x4 ?x15 2014 ?
+f position int2 ?x28
+f position int4 ?x28
+f position int8 ?x28
+f position float4 ?x28
+f position float8 ?x28
+f position numeric ?x28
+f position text 849 ?x6 849x4 ?x17
+f position varchar 849 ?x6 849x4 ?x17
+f position bpchar 849 ?x6 849x4 ?x17
+f position name 849 ?x6 849x4 ?x17
+f position bool ?x28
+f position date ?x28
+f position timestamp ?x28
+f position timestamptz ?x28
+f position interval ?x28
+f position json ?x28
+f position jsonb ?x28
+f position int4[] ?x28
+f position text[] ?x28
+f position int4range ?x28
+f position box ?x28
+f position point ?x28
+f position inet ?x28
+f position uuid ?x28
+f position oid ?x28
+f position bytea 2014 ?x25 2014 ?
+f position domain028 ?x28
+f like unknown 1569 ?x6 1569x4 ?x15 2007 ?
+f like int2 ?x28
+f like int4 ?x28
+f like int8 ?x28
+f like float4 ?x28
+f like float8 ?x28
+f like numeric ?x28
+f like text 1569 ?x6 1569x4 ?x17
+f like varchar 1569 ?x6 1569x4 ?x17
+f like bpchar 1569 ?x6 1569x4 ?x17
+f like name 1571 ?x6 1571x4 ?x17
+f like bool ?x28
+f like date ?x28
+f like timestamp ?x28
+f like timestamptz ?x28
+f like interval ?x28
+f like json ?x28
+f like jsonb ?x28
+f like int4[] ?x28
+f like text[] ?x28
+f like int4range ?x28
+f like box ?x28
+f like point ?x28
+f like inet ?x28
+f like uuid ?x28
+f like oid ?x28
+f like bytea 2007 ?x25 2007 ?
+f like domain028 ?x28
+f overlaps unknown ?x28
+f overlaps int2 ?x28
+f overlaps int4 ?x28
+f overlaps int8 ?x28
+f overlaps float4 ?x28
+f overlaps float8 ?x28
+f overlaps numeric ?x28
+f overlaps text ?x28
+f overlaps varchar ?x28
+f overlaps bpchar ?x28
+f overlaps name ?x28
+f overlaps bool ?x28
+f overlaps date ?x28
+f overlaps timestamp ?x28
+f overlaps timestamptz ?x28
+f overlaps interval ?x28
+f overlaps json ?x28
+f overlaps jsonb ?x28
+f overlaps int4[] ?x28
+f overlaps text[] ?x28
+f overlaps int4range ?x28
+f overlaps box ?x28
+f overlaps point ?x28
+f overlaps inet ?x28
+f overlaps uuid ?x28
+f overlaps oid ?x28
+f overlaps bytea ?x28
+f overlaps domain028 ?x28
+f greatest_x unknown ?x28
+f greatest_x int2 ?x28
+f greatest_x int4 ?x28
+f greatest_x int8 ?x28
+f greatest_x float4 ?x28
+f greatest_x float8 ?x28
+f greatest_x numeric ?x28
+f greatest_x text ?x28
+f greatest_x varchar ?x28
+f greatest_x bpchar ?x28
+f greatest_x name ?x28
+f greatest_x bool ?x28
+f greatest_x date ?x28
+f greatest_x timestamp ?x28
+f greatest_x timestamptz ?x28
+f greatest_x interval ?x28
+f greatest_x json ?x28
+f greatest_x jsonb ?x28
+f greatest_x int4[] ?x28
+f greatest_x text[] ?x28
+f greatest_x int4range ?x28
+f greatest_x box ?x28
+f greatest_x point ?x28
+f greatest_x inet ?x28
+f greatest_x uuid ?x28
+f greatest_x oid ?x28
+f greatest_x bytea ?x28
+f greatest_x domain028 ?x28
+f jsonb_set unknown ?x28
+f jsonb_set int2 ?x28
+f jsonb_set int4 ?x28
+f jsonb_set int8 ?x28
+f jsonb_set float4 ?x28
+f jsonb_set float8 ?x28
+f jsonb_set numeric ?x28
+f jsonb_set text ?x28
+f jsonb_set varchar ?x28
+f jsonb_set bpchar ?x28
+f jsonb_set name ?x28
+f jsonb_set bool ?x28
+f jsonb_set date ?x28
+f jsonb_set timestamp ?x28
+f jsonb_set timestamptz ?x28
+f jsonb_set interval ?x28
+f jsonb_set json ?x28
+f jsonb_set jsonb ?x28
+f jsonb_set int4[] ?x28
+f jsonb_set text[] ?x28
+f jsonb_set int4range ?x28
+f jsonb_set box ?x28
+f jsonb_set point ?x28
+f jsonb_set inet ?x28
+f jsonb_set uuid ?x28
+f jsonb_set oid ?x28
+f jsonb_set bytea ?x28
+f jsonb_set domain028 ?x28
+f to_timestamp unknown 1778 ?x6 1778x4 ?x17
+f to_timestamp int2 ?x28
+f to_timestamp int4 ?x28
+f to_timestamp int8 ?x28
+f to_timestamp float4 ?x28
+f to_timestamp float8 ?x28
+f to_timestamp numeric ?x28
+f to_timestamp text 1778 ?x6 1778x4 ?x17
+f to_timestamp varchar 1778 ?x6 1778x4 ?x17
+f to_timestamp bpchar 1778 ?x6 1778x4 ?x17
+f to_timestamp name 1778 ?x6 1778x4 ?x17
+f to_timestamp bool ?x28
+f to_timestamp date ?x28
+f to_timestamp timestamp ?x28
+f to_timestamp timestamptz ?x28
+f to_timestamp interval ?x28
+f to_timestamp json ?x28
+f to_timestamp jsonb ?x28
+f to_timestamp int4[] ?x28
+f to_timestamp text[] ?x28
+f to_timestamp int4range ?x28
+f to_timestamp box ?x28
+f to_timestamp point ?x28
+f to_timestamp inet ?x28
+f to_timestamp uuid ?x28
+f to_timestamp oid ?x28
+f to_timestamp bytea ?x28
+f to_timestamp domain028 ?x28
+f make_interval unknown 3464x3 ?x24 3464
+f make_interval int2 3464x3 ?x24 3464
+f make_interval int4 3464x3 ?x24 3464
+f make_interval int8 ?x28
+f make_interval float4 ?x28
+f make_interval float8 ?x28
+f make_interval numeric ?x28
+f make_interval text ?x28
+f make_interval varchar ?x28
+f make_interval bpchar ?x28
+f make_interval name ?x28
+f make_interval bool ?x28
+f make_interval date ?x28
+f make_interval timestamp ?x28
+f make_interval timestamptz ?x28
+f make_interval interval ?x28
+f make_interval json ?x28
+f make_interval jsonb ?x28
+f make_interval int4[] ?x28
+f make_interval text[] ?x28
+f make_interval int4range ?x28
+f make_interval box ?x28
+f make_interval point ?x28
+f make_interval inet ?x28
+f make_interval uuid ?x28
+f make_interval oid ?x28
+f make_interval bytea ?x28
+f make_interval domain028 3464x3 ?x24 3464
+f percentile_cont unknown * ~x6 ?x8 * ?x11 ~
+f percentile_cont int2 ~x7 ?x8 ~ ?x11 ~
+f percentile_cont int4 ~x7 ?x8 ~ ?x11 ~
+f percentile_cont int8 ~x7 ?x8 ~ ?x11 ~
+f percentile_cont float4 ~x7 ?x8 ~ ?x11 ~
+f percentile_cont float8 ~x7 ?x8 ~ ?x11 ~
+f percentile_cont numeric ~x7 ?x8 ~ ?x11 ~
+f percentile_cont text ?x28
+f percentile_cont varchar ?x28
+f percentile_cont bpchar ?x28
+f percentile_cont name ?x28
+f percentile_cont bool ?x28
+f percentile_cont date ?x28
+f percentile_cont timestamp ?x28
+f percentile_cont timestamptz ?x28
+f percentile_cont interval ?x28
+f percentile_cont json ?x28
+f percentile_cont jsonb ?x28
+f percentile_cont int4[] * ~x6 ?x8 ~ ?x11 ~
+f percentile_cont text[] ?x28
+f percentile_cont int4range ?x28
+f percentile_cont box ?x28
+f percentile_cont point ?x28
+f percentile_cont inet ?x28
+f percentile_cont uuid ?x28
+f percentile_cont oid ?x28
+f percentile_cont bytea ?x28
+f percentile_cont domain028 ~x7 ?x8 ~ ?x11 ~

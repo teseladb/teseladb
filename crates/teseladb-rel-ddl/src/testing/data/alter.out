@@ -1,0 +1,213 @@
+> create table t (a int4, b text);
+> insert into t values (1, 'one'), (2, 'two');
+> alter table t add column c int4;
+> alter table t add column d int4 default 7;
+> alter table t add column e int4 not null default 3 check (e > 2);
+> alter table t add column b int4;
+ERROR:  column "b" of relation "t" already exists
+> alter table t add column if not exists b int4;
+NOTICE:  column "b" of relation "t" already exists, skipping
+> alter table t add column f int4 not null;
+ERROR:  column "f" of relation "t" contains null values
+> alter table t add column xmin int4;
+ERROR:  column name "xmin" conflicts with a system column name
+> alter table t add column g unknown_type;
+ERROR:  type "unknown_type" does not exist
+> \rel t
+rel r|p|heap|5|1|
+col a|integer||l|0|p|||||0|
+col b|text|default|l|0|x|||||0|
+col c|integer||l|0|p|||||0|
+col d|integer||dlm|0|p|||||0|
+col e|integer||ndlm|0|p|||||0|
+con t_e_check|c|lve|0|5|
+con t_e_not_null|n|lve|0|5|
+dep constraint t_e_check on table t -> column e of table t a
+dep constraint t_e_check on table t -> column e of table t n
+dep constraint t_e_not_null on table t -> column e of table t a
+dep default value for column d of table t -> column d of table t a
+dep default value for column e of table t -> column e of table t a
+dep table t -> schema lane n
+> select * from t;
+1|one||7|3
+2|two||7|3
+> alter table t alter column a set not null;
+> alter table t alter column c set not null;
+ERROR:  column "c" of relation "t" contains null values
+> alter table t alter column nope set not null;
+ERROR:  column "nope" of relation "t" does not exist
+> alter table t alter column ctid set not null;
+ERROR:  cannot alter system column "ctid"
+> alter table t alter column a drop not null;
+> alter table t alter column a drop not null;
+> alter table t alter column c set default 5;
+> insert into t values (9, null, 5, 7, 3);
+> alter table t alter column c drop default;
+> alter table t alter column nope drop default;
+ERROR:  column "nope" of relation "t" does not exist
+> select * from t;
+1|one||7|3
+2|two||7|3
+9||5|7|3
+> alter table t drop column d;
+> alter table t drop column d;
+ERROR:  column "d" of relation "t" does not exist
+> alter table t drop column if exists d;
+NOTICE:  column "d" of relation "t" does not exist, skipping
+> alter table t drop column ctid;
+ERROR:  cannot drop system column "ctid"
+> \rel t
+rel r|p|heap|5|1|
+col a|integer||l|0|p|||||0|
+col b|text|default|l|0|x|||||0|
+col c|integer||l|0|p|||||0|
+col ........pg.dropped.4........|-||l|0|p|||||0|
+col e|integer||ndlm|0|p|||||0|
+con t_e_check|c|lve|0|5|
+con t_e_not_null|n|lve|0|5|
+dep constraint t_e_check on table t -> column e of table t a
+dep constraint t_e_check on table t -> column e of table t n
+dep constraint t_e_not_null on table t -> column e of table t a
+dep default value for column e of table t -> column e of table t a
+dep table t -> schema lane n
+> select * from t;
+1|one||3
+2|two||3
+9||5|3
+> alter table t add constraint pos check (a > 0);
+> alter table t add constraint small check (a < 5);
+ERROR:  check constraint "small" of relation "t" is violated by some row
+> alter table t add constraint small check (a < 5) not valid;
+> insert into t values (10, null, null, 3);
+ERROR:  new row for relation "t" violates check constraint "small"
+DETAIL:  Failing row contains (10, null, null, 3).
+> alter table t validate constraint small;
+ERROR:  check constraint "small" of relation "t" is violated by some row
+> alter table t validate constraint nope;
+ERROR:  constraint "nope" of relation "t" does not exist
+> alter table t validate constraint pos;
+> alter table t add constraint pos check (a > 1);
+ERROR:  constraint "pos" for relation "t" already exists
+> alter table t add check (a > 0 and c is null) not valid;
+> alter table t drop constraint nope;
+ERROR:  constraint "nope" of relation "t" does not exist
+> alter table t drop constraint if exists nope;
+NOTICE:  constraint "nope" of relation "t" does not exist, skipping
+> alter table t drop constraint pos;
+> \rel t
+rel r|p|heap|5|3|
+col a|integer||l|0|p|||||0|
+col b|text|default|l|0|x|||||0|
+col c|integer||l|0|p|||||0|
+col ........pg.dropped.4........|-||l|0|p|||||0|
+col e|integer||ndlm|0|p|||||0|
+con small|c|le|0|1|
+con t_check|c|le|0|1,3|
+con t_e_check|c|lve|0|5|
+con t_e_not_null|n|lve|0|5|
+dep constraint small on table t -> column a of table t a
+dep constraint small on table t -> column a of table t n
+dep constraint t_check on table t -> column a of table t a
+dep constraint t_check on table t -> column a of table t n
+dep constraint t_check on table t -> column c of table t a
+dep constraint t_check on table t -> column c of table t n
+dep constraint t_e_check on table t -> column e of table t a
+dep constraint t_e_check on table t -> column e of table t n
+dep constraint t_e_not_null on table t -> column e of table t a
+dep default value for column e of table t -> column e of table t a
+dep table t -> schema lane n
+> alter table t add primary key (a);
+> alter table t add primary key (b);
+ERROR:  multiple primary keys for table "t" are not allowed
+> alter table t alter column a drop not null;
+ERROR:  column "a" is in a primary key
+> alter table t add unique (e);
+ERROR:  could not create unique index "t_e_key"
+DETAIL:  Key (e)=(3) is duplicated.
+> alter table t add unique (b, a);
+> create unique index t_two on t (b);
+> alter table t add constraint t_named unique using index t_two;
+NOTICE:  ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index "t_two" to "t_named"
+> \rel t
+rel r|p|heap|5|3|
+col a|integer||nl|0|p|||||0|
+col b|text|default|l|0|x|||||0|
+col c|integer||l|0|p|||||0|
+col ........pg.dropped.4........|-||l|0|p|||||0|
+col e|integer||ndlm|0|p|||||0|
+con small|c|le|0|1|
+con t_a_not_null|n|lve|0|1|
+con t_b_a_key|u|lven|0|2,1|
+con t_check|c|le|0|1,3|
+con t_e_check|c|lve|0|5|
+con t_e_not_null|n|lve|0|5|
+con t_named|u|lven|0|2|
+con t_pkey|p|lven|0|1|
+ind t_b_a_key|i|btree|uivr|2 1|2|text_ops int4_ops|default -|0 0|||b text, a integer
+ind t_named|i|btree|uivr|2|1|text_ops|default|0|||b text
+ind t_pkey|i|btree|upivr|1|1|int4_ops|-|0|||a integer
+dep constraint small on table t -> column a of table t a
+dep constraint small on table t -> column a of table t n
+dep constraint t_a_not_null on table t -> column a of table t a
+dep constraint t_b_a_key on table t -> column a of table t a
+dep constraint t_b_a_key on table t -> column b of table t a
+dep constraint t_check on table t -> column a of table t a
+dep constraint t_check on table t -> column a of table t n
+dep constraint t_check on table t -> column c of table t a
+dep constraint t_check on table t -> column c of table t n
+dep constraint t_e_check on table t -> column e of table t a
+dep constraint t_e_check on table t -> column e of table t n
+dep constraint t_e_not_null on table t -> column e of table t a
+dep constraint t_named on table t -> column b of table t a
+dep constraint t_pkey on table t -> column a of table t a
+dep default value for column e of table t -> column e of table t a
+dep index t_b_a_key -> constraint t_b_a_key on table t i
+dep index t_named -> constraint t_named on table t i
+dep index t_pkey -> constraint t_pkey on table t i
+dep table t -> schema lane n
+> create table ty (a int4 primary key, b text default '3', c varchar(5) check (length(c) < 5), g int4 generated always as (a * 2) stored);
+> insert into ty values (1, '10', 'ab'), (2, '20', 'cd');
+> create index ty_b on ty (b);
+> alter table ty alter column b type int4;
+ERROR:  column "b" cannot be cast automatically to type integer
+HINT:  You might need to specify "USING b::integer".
+> alter table ty alter column b type int4 using b::int4;
+ERROR:  default for column "b" cannot be cast automatically to type integer
+> alter table ty alter column b drop default;
+> alter table ty alter column b type int4 using b::int4;
+> alter table ty alter column a type int8;
+ERROR:  cannot alter type of a column used by a generated column
+DETAIL:  Column "a" is used by generated column "g".
+> alter table ty alter column c type varchar(10);
+> alter table ty alter column c type varchar(1);
+ERROR:  value too long for type character varying(1)
+> alter table ty alter column g type int8 using a;
+ERROR:  cannot specify USING when altering type of generated column
+DETAIL:  Column "g" is a generated column.
+> alter table ty alter column nope type int4;
+ERROR:  column "nope" of relation "ty" does not exist
+> alter table ty alter column a type nope;
+ERROR:  type "nope" does not exist
+> \rel ty
+rel r|p|heap|4|1|
+col a|integer||nl|0|p|||||0|
+col b|integer||l|0|p|||||0|
+col c|character varying(10)|default|l|0|x|||||0|
+col g|integer||dl|0|p||||s|0|
+con ty_a_not_null|n|lve|0|1|
+con ty_c_check|c|lve|0|3|
+con ty_pkey|p|lven|0|1|
+ind ty_b|i|btree|ivr|2|1|int4_ops|-|0|||b integer
+ind ty_pkey|i|btree|upivr|1|1|int4_ops|-|0|||a integer
+dep constraint ty_a_not_null on table ty -> column a of table ty a
+dep constraint ty_c_check on table ty -> column c of table ty a
+dep constraint ty_c_check on table ty -> column c of table ty n
+dep constraint ty_pkey on table ty -> column a of table ty a
+dep default value for column g of table ty -> column a of table ty n
+dep default value for column g of table ty -> column g of table ty i
+dep index ty_b -> column b of table ty a
+dep index ty_pkey -> constraint ty_pkey on table ty i
+dep table ty -> schema lane n
+> select * from ty;
+1|10|ab|2
+2|20|cd|4

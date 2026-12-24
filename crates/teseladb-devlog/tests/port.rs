@@ -248,7 +248,6 @@ fn the_disk_view_leaves_what_is_not_the_wal_on_the_core_disk() {
     let mut link = DirectLink { state: &mut state, disk: &mut log_disk, core: 0 };
     let mut disk = book.disk(&mut link, &mut own);
     assert_eq!(disk.read_all(&old), Err(IoErrno::NotFound));
-    assert_eq!(disk.inner_read_all(&old).unwrap(), b"old");
     let snap = PathBuf::from("core-00/snap/1");
     let made = disk.execute(IoOp::Create { file: FileId(2), path: snap.clone(), prealloc: 0 });
     assert!(matches!(made, IoDone::Ok(_)));

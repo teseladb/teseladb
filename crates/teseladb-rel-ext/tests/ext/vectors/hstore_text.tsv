@@ -1,0 +1,53 @@
+	
+  	
+a=>1	"a"=>"1"
+ a => 1 , b => 2 	"a"=>"1", "b"=>"2"
+a=>1,	"a"=>"1"
+a=>1,,b=>2	"a"=>"1", ",b"=>"2"
+a	42601 syntax error in hstore: unexpected end of string
+a=	42601 syntax error in hstore: unexpected end of string
+a=>	42601 syntax error in hstore: unexpected end of string
+a=> 	42601 syntax error in hstore: unexpected end of string
+a>1	42601 syntax error in hstore: unexpected end of string
+a=1	42601 syntax error in hstore, near "1" at position 2
+a= >1	42601 syntax error in hstore, near " " at position 2
+=>1	42601 syntax error in hstore, near "=" at position 0
+a=>1 b=>2	42601 syntax error in hstore, near "b" at position 5
+a b=>1	42601 syntax error in hstore, near "b" at position 2
+"a"=>"1"	"a"=>"1"
+"a"b=>1	42601 syntax error in hstore, near "b" at position 3
+"a=>1	42601 syntax error in hstore: unexpected end of string
+a=>"1	42601 syntax error in hstore: unexpected end of string
+"a\"b"=>"\\"	"a\"b"=>"\\"
+a\	42601 syntax error in hstore: unexpected end of string
+"a\	42601 syntax error in hstore: unexpected end of string
+a=>b\	42601 syntax error in hstore: unexpected end of string
+\a=>\"	"a"=>"\""
+a=>null	"a"=>NULL
+a=>NuLL	"a"=>NULL
+a=>"null"	"a"=>"null"
+a=>\null	"a"=>NULL
+null=>null	"null"=>NULL
+a=>nulls	"a"=>"nulls"
+a=>=b	"a"=>"=b"
+a=>b=c	"a"=>"b=c"
+a=>b=>c	"a"=>"b=>c"
+a=>,b=>1	"a"=>",b=>1"
+a=>,	"a"=>","
+,a=>1	",a"=>"1"
+a,b=>1	"a,b"=>"1"
+a=>1,a=>2	"a"=>"1"
+a=>1, aa=>2, b=>3, "a"=>4	"a"=>"1", "b"=>"3", "aa"=>"2"
+""=>""	""=>""
+""=>	42601 syntax error in hstore: unexpected end of string
+ñ=>ñ	"ñ"=>"ñ"
+ñ ñ=>1	42601 syntax error in hstore, near "ñ" at position 3
+a=>ñ ñ	42601 syntax error in hstore, near "ñ" at position 6
+a"b=>c"d	"a\"b"=>"c\"d"
+a=>1,b=>2	"a"=>"1", "b"=>"2"
+a\=b=>1	"a=b"=>"1"
+a=>1\,2	"a"=>"1,2"
+a\ b=>c\ d	"a b"=>"c d"
+a =>1	"a"=>"1"
+a=>"1"2	42601 syntax error in hstore, near "2" at position 6
+"a" "b"=>1	42601 syntax error in hstore, near """ at position 4

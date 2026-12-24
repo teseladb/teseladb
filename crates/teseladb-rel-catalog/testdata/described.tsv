@@ -1,0 +1,300 @@
+1259	2609	0	table pg_description	table	pg_catalog	pg_description	pg_catalog.pg_description	{pg_catalog,pg_description}	{}
+1259	2679	0	index pg_index_indexrelid_index	index	pg_catalog	pg_index_indexrelid_index	pg_catalog.pg_index_indexrelid_index	{pg_catalog,pg_index_indexrelid_index}	{}
+1259	2995	0	table pg_largeobject_metadata	table	pg_catalog	pg_largeobject_metadata	pg_catalog.pg_largeobject_metadata	{pg_catalog,pg_largeobject_metadata}	{}
+1259	3597	0	index pg_seclabel_object_index	index	pg_catalog	pg_seclabel_object_index	pg_catalog.pg_seclabel_object_index	{pg_catalog,pg_seclabel_object_index}	{}
+1259	6100	0	table pg_subscription	table	pg_catalog	pg_subscription	pg_catalog.pg_subscription	{pg_catalog,pg_subscription}	{}
+1255	77	0	function int4("char")	function	pg_catalog	<>	pg_catalog.int4(pg_catalog."char")	{pg_catalog,int4}	{"pg_catalog.\"char\""}
+1255	136	0	function on_pb(point,box)	function	pg_catalog	<>	pg_catalog.on_pb(pg_catalog.point,pg_catalog.box)	{pg_catalog,on_pb}	{pg_catalog.point,pg_catalog.box}
+1255	180	0	function int2mi(smallint,smallint)	function	pg_catalog	<>	pg_catalog.int2mi(smallint,smallint)	{pg_catalog,int2mi}	{smallint,smallint}
+1255	223	0	function float8larger(double precision,double precision)	function	pg_catalog	<>	pg_catalog.float8larger(double precision,double precision)	{pg_catalog,float8larger}	{"double precision","double precision"}
+1255	281	0	function float48pl(real,double precision)	function	pg_catalog	<>	pg_catalog.float48pl(real,double precision)	{pg_catalog,float48pl}	{real,"double precision"}
+1255	321	0	function json_in(cstring)	function	pg_catalog	<>	pg_catalog.json_in(pg_catalog.cstring)	{pg_catalog,json_in}	{pg_catalog.cstring}
+1255	365	0	function dist_sb(lseg,box)	function	pg_catalog	<>	pg_catalog.dist_sb(pg_catalog.lseg,pg_catalog.box)	{pg_catalog,dist_sb}	{pg_catalog.lseg,pg_catalog.box}
+1255	437	0	function macaddr_out(macaddr)	function	pg_catalog	<>	pg_catalog.macaddr_out(pg_catalog.macaddr)	{pg_catalog,macaddr_out}	{pg_catalog.macaddr}
+1255	479	0	function int84ge(bigint,integer)	function	pg_catalog	<>	pg_catalog.int84ge(bigint,integer)	{pg_catalog,int84ge}	{bigint,integer}
+1255	714	0	function int2(bigint)	function	pg_catalog	<>	pg_catalog.int2(bigint)	{pg_catalog,int2}	{bigint}
+1255	778	0	function hashmacaddrextended(macaddr,bigint)	function	pg_catalog	<>	pg_catalog.hashmacaddrextended(pg_catalog.macaddr,bigint)	{pg_catalog,hashmacaddrextended}	{pg_catalog.macaddr,bigint}
+1255	865	0	function cash_div_int4(money,integer)	function	pg_catalog	<>	pg_catalog.cash_div_int4(pg_catalog.money,integer)	{pg_catalog,cash_div_int4}	{pg_catalog.money,integer}
+1255	923	0	function network_gt(inet,inet)	function	pg_catalog	<>	pg_catalog.network_gt(pg_catalog.inet,pg_catalog.inet)	{pg_catalog,network_gt}	{pg_catalog.inet,pg_catalog.inet}
+1255	979	0	function area(path)	function	pg_catalog	<>	pg_catalog.area(pg_catalog.path)	{pg_catalog,area}	{pg_catalog.path}
+1255	1051	0	function bpchargt(character,character)	function	pg_catalog	<>	pg_catalog.bpchargt(character,character)	{pg_catalog,bpchargt}	{character,character}
+1255	1146	0	function circle_add_pt(circle,point)	function	pg_catalog	<>	pg_catalog.circle_add_pt(pg_catalog.circle,pg_catalog.point)	{pg_catalog,circle_add_pt}	{pg_catalog.circle,pg_catalog.point}
+1255	1192	0	function generate_subscripts(anyarray,integer)	function	pg_catalog	<>	pg_catalog.generate_subscripts(pg_catalog.anyarray,integer)	{pg_catalog,generate_subscripts}	{pg_catalog.anyarray,integer}
+1255	1272	0	function datetime_pl(date,time without time zone)	function	pg_catalog	<>	pg_catalog.datetime_pl(pg_catalog.date,time without time zone)	{pg_catalog,datetime_pl}	{pg_catalog.date,"time without time zone"}
+1255	1312	0	function timestamp_in(cstring,oid,integer)	function	pg_catalog	<>	pg_catalog.timestamp_in(pg_catalog.cstring,pg_catalog.oid,integer)	{pg_catalog,timestamp_in}	{pg_catalog.cstring,pg_catalog.oid,integer}
+1255	1374	0	function octet_length(text)	function	pg_catalog	<>	pg_catalog.octet_length(pg_catalog.text)	{pg_catalog,octet_length}	{pg_catalog.text}
+1255	1419	0	function "time"(interval)	function	pg_catalog	<>	pg_catalog."time"(interval)	{pg_catalog,time}	{interval}
+1255	1460	0	function circle_below(circle,circle)	function	pg_catalog	<>	pg_catalog.circle_below(pg_catalog.circle,pg_catalog.circle)	{pg_catalog,circle_below}	{pg_catalog.circle,pg_catalog.circle}
+1255	1530	0	function length(lseg)	function	pg_catalog	<>	pg_catalog.length(pg_catalog.lseg)	{pg_catalog,length}	{pg_catalog.lseg}
+1255	1607	0	function cot(double precision)	function	pg_catalog	<>	pg_catalog.cot(double precision)	{pg_catalog,cot}	{"double precision"}
+1255	1660	0	function bpchariclike(character,text)	function	pg_catalog	<>	pg_catalog.bpchariclike(character,pg_catalog.text)	{pg_catalog,bpchariclike}	{character,pg_catalog.text}
+1255	1705	0	function abs(numeric)	function	pg_catalog	<>	pg_catalog.abs(numeric)	{pg_catalog,abs}	{numeric}
+1255	1745	0	function float4(numeric)	function	pg_catalog	<>	pg_catalog.float4(numeric)	{pg_catalog,float4}	{numeric}
+1255	1822	0	function nlikesel(internal,oid,internal,integer)	function	pg_catalog	<>	pg_catalog.nlikesel(pg_catalog.internal,pg_catalog.oid,pg_catalog.internal,integer)	{pg_catalog,nlikesel}	{pg_catalog.internal,pg_catalog.oid,pg_catalog.internal,integer}
+1255	1893	0	function int2or(smallint,smallint)	function	pg_catalog	<>	pg_catalog.int2or(smallint,smallint)	{pg_catalog,int2or}	{smallint,smallint}
+1255	1939	0	function pg_stat_get_backend_userid(integer)	function	pg_catalog	<>	pg_catalog.pg_stat_get_backend_userid(integer)	{pg_catalog,pg_stat_get_backend_userid}	{integer}
+1255	2012	0	function "substring"(bytea,integer,integer)	function	pg_catalog	<>	pg_catalog."substring"(pg_catalog.bytea,integer,integer)	{pg_catalog,substring}	{pg_catalog.bytea,integer,integer}
+1255	2056	0	function timestamp_ge(timestamp without time zone,timestamp without time zone)	function	pg_catalog	<>	pg_catalog.timestamp_ge(timestamp without time zone,timestamp without time zone)	{pg_catalog,timestamp_ge}	{"timestamp without time zone","timestamp without time zone"}
+1255	2108	0	function sum(integer)	aggregate	pg_catalog	<>	pg_catalog.sum(integer)	{pg_catalog,sum}	{integer}
+1255	2148	0	function variance(bigint)	aggregate	pg_catalog	<>	pg_catalog.variance(bigint)	{pg_catalog,variance}	{bigint}
+1255	2190	0	function btint24cmp(smallint,integer)	function	pg_catalog	<>	pg_catalog.btint24cmp(smallint,integer)	{pg_catalog,btint24cmp}	{smallint,integer}
+1255	2253	0	function has_database_privilege(oid,oid,text)	function	pg_catalog	<>	pg_catalog.has_database_privilege(pg_catalog.oid,pg_catalog.oid,pg_catalog.text)	{pg_catalog,has_database_privilege}	{pg_catalog.oid,pg_catalog.oid,pg_catalog.text}
+1255	2302	0	function language_handler_in(cstring)	function	pg_catalog	<>	pg_catalog.language_handler_in(pg_catalog.cstring)	{pg_catalog,language_handler_in}	{pg_catalog.cstring}
+1255	2365	0	function timestamp_le_date(timestamp without time zone,date)	function	pg_catalog	<>	pg_catalog.timestamp_le_date(timestamp without time zone,pg_catalog.date)	{pg_catalog,timestamp_le_date}	{"timestamp without time zone",pg_catalog.date}
+1255	2419	0	function oidsend(oid)	function	pg_catalog	<>	pg_catalog.oidsend(pg_catalog.oid)	{pg_catalog,oidsend}	{pg_catalog.oid}
+1255	2459	0	function varbit_send(bit varying)	function	pg_catalog	<>	pg_catalog.varbit_send(bit varying)	{pg_catalog,varbit_send}	{"bit varying"}
+1255	2499	0	function cidr_send(cidr)	function	pg_catalog	<>	pg_catalog.cidr_send(pg_catalog.cidr)	{pg_catalog,cidr_send}	{pg_catalog.cidr}
+1255	2556	0	function pg_tablespace_databases(oid)	function	pg_catalog	<>	pg_catalog.pg_tablespace_databases(pg_catalog.oid)	{pg_catalog,pg_tablespace_databases}	{pg_catalog.oid}
+1255	2630	0	function inetpl(inet,bigint)	function	pg_catalog	<>	pg_catalog.inetpl(pg_catalog.inet,bigint)	{pg_catalog,inetpl}	{pg_catalog.inet,bigint}
+1255	2731	0	function asind(double precision)	function	pg_catalog	<>	pg_catalog.asind(double precision)	{pg_catalog,asind}	{"double precision"}
+1255	2785	0	function int8_avg_combine(internal,internal)	function	pg_catalog	<>	pg_catalog.int8_avg_combine(pg_catalog.internal,pg_catalog.internal)	{pg_catalog,int8_avg_combine}	{pg_catalog.internal,pg_catalog.internal}
+1255	2844	0	function pg_stat_get_db_blk_read_time(oid)	function	pg_catalog	<>	pg_catalog.pg_stat_get_db_blk_read_time(pg_catalog.oid)	{pg_catalog,pg_stat_get_db_blk_read_time}	{pg_catalog.oid}
+1255	2904	0	function intervaltypmodout(integer)	function	pg_catalog	<>	pg_catalog.intervaltypmodout(integer)	{pg_catalog,intervaltypmodout}	{integer}
+1255	2944	0	function txid_current_snapshot()	function	pg_catalog	<>	pg_catalog.txid_current_snapshot()	{pg_catalog,txid_current_snapshot}	{}
+1255	3009	0	function has_server_privilege(oid,oid,text)	function	pg_catalog	<>	pg_catalog.has_server_privilege(pg_catalog.oid,pg_catalog.oid,pg_catalog.text)	{pg_catalog,has_server_privilege}	{pg_catalog.oid,pg_catalog.oid,pg_catalog.text}
+1255	3049	0	function xpath_exists(text,xml,text[])	function	pg_catalog	<>	pg_catalog.xpath_exists(pg_catalog.text,pg_catalog.xml,pg_catalog.text[])	{pg_catalog,xpath_exists}	{pg_catalog.text,pg_catalog.xml,pg_catalog.text[]}
+1255	3094	0	function pg_advisory_xact_lock_shared(integer,integer)	function	pg_catalog	<>	pg_catalog.pg_advisory_xact_lock_shared(integer,integer)	{pg_catalog,pg_advisory_xact_lock_shared}	{integer,integer}
+1255	3144	0	function macaddr_not(macaddr)	function	pg_catalog	<>	pg_catalog.macaddr_not(pg_catalog.macaddr)	{pg_catalog,macaddr_not}	{pg_catalog.macaddr}
+1255	3195	0	function pg_stat_get_archiver()	function	pg_catalog	<>	pg_catalog.pg_stat_get_archiver()	{pg_catalog,pg_stat_get_archiver}	{}
+1255	3264	0	function jsonb_object(text[],text[])	function	pg_catalog	<>	pg_catalog.jsonb_object(pg_catalog.text[],pg_catalog.text[])	{pg_catalog,jsonb_object}	{pg_catalog.text[],pg_catalog.text[]}
+1255	3312	0	function tsm_handler_out(tsm_handler)	function	pg_catalog	<>	pg_catalog.tsm_handler_out(pg_catalog.tsm_handler)	{pg_catalog,tsm_handler_out}	{pg_catalog.tsm_handler}
+1255	3359	0	function macaddr_sortsupport(internal)	function	pg_catalog	<>	pg_catalog.macaddr_sortsupport(pg_catalog.internal)	{pg_catalog,macaddr_sortsupport}	{pg_catalog.internal}
+1255	3422	0	function sha512(bytea)	function	pg_catalog	<>	pg_catalog.sha512(pg_catalog.bytea)	{pg_catalog,sha512}	{pg_catalog.bytea}
+1255	3473	0	function spg_range_quad_leaf_consistent(internal,internal)	function	pg_catalog	<>	pg_catalog.spg_range_quad_leaf_consistent(pg_catalog.internal,pg_catalog.internal)	{pg_catalog,spg_range_quad_leaf_consistent}	{pg_catalog.internal,pg_catalog.internal}
+1255	3528	0	function enum_first(anyenum)	function	pg_catalog	<>	pg_catalog.enum_first(pg_catalog.anyenum)	{pg_catalog,enum_first}	{pg_catalog.anyenum}
+1255	3573	0	function inet_gist_fetch(internal)	function	pg_catalog	<>	pg_catalog.inet_gist_fetch(pg_catalog.internal)	{pg_catalog,inet_gist_fetch}	{pg_catalog.internal}
+1255	3650	0	function gtsvector_picksplit(internal,internal)	function	pg_catalog	<>	pg_catalog.gtsvector_picksplit(pg_catalog.internal,pg_catalog.internal)	{pg_catalog,gtsvector_picksplit}	{pg_catalog.internal,pg_catalog.internal}
+1255	3707	0	function ts_rank_cd(real[],tsvector,tsquery,integer)	function	pg_catalog	<>	pg_catalog.ts_rank_cd(real[],pg_catalog.tsvector,pg_catalog.tsquery,integer)	{pg_catalog,ts_rank_cd}	{real[],pg_catalog.tsvector,pg_catalog.tsquery,integer}
+1255	3756	0	function pg_ts_parser_is_visible(oid)	function	pg_catalog	<>	pg_catalog.pg_ts_parser_is_visible(pg_catalog.oid)	{pg_catalog,pg_ts_parser_is_visible}	{pg_catalog.oid}
+1255	3806	0	function jsonb_in(cstring)	function	pg_catalog	<>	pg_catalog.jsonb_in(pg_catalog.cstring)	{pg_catalog,jsonb_in}	{pg_catalog.cstring}
+1255	3851	0	function lower_inc(anyrange)	function	pg_catalog	<>	pg_catalog.lower_inc(pg_catalog.anyrange)	{pg_catalog,lower_inc}	{pg_catalog.anyrange}
+1255	3924	0	function numrange_subdiff(numeric,numeric)	function	pg_catalog	<>	pg_catalog.numrange_subdiff(numeric,numeric)	{pg_catalog,numrange_subdiff}	{numeric,numeric}
+1255	3972	0	function percentile_disc(double precision,anyelement)	aggregate	pg_catalog	<>	pg_catalog.percentile_disc(double precision,pg_catalog.anyelement)	{pg_catalog,percentile_disc}	{"double precision",pg_catalog.anyelement}
+1255	4019	0	function spg_quad_choose(internal,internal)	function	pg_catalog	<>	pg_catalog.spg_quad_choose(pg_catalog.internal,pg_catalog.internal)	{pg_catalog,spg_quad_choose}	{pg_catalog.internal,pg_catalog.internal}
+1255	4091	0	function box(point)	function	pg_catalog	<>	pg_catalog.box(pg_catalog.point)	{pg_catalog,box}	{pg_catalog.point}
+1255	4137	0	function in_range(time without time zone,time without time zone,interval,boolean,boolean)	function	pg_catalog	<>	pg_catalog.in_range(time without time zone,time without time zone,interval,boolean,boolean)	{pg_catalog,in_range}	{"time without time zone","time without time zone",interval,boolean,boolean}
+1255	4231	0	function multirange_in(cstring,oid,integer)	function	pg_catalog	<>	pg_catalog.multirange_in(pg_catalog.cstring,pg_catalog.oid,integer)	{pg_catalog,multirange_in}	{pg_catalog.cstring,pg_catalog.oid,integer}
+1255	4271	0	function multirange_minus(anymultirange,anymultirange)	function	pg_catalog	<>	pg_catalog.multirange_minus(pg_catalog.anymultirange,pg_catalog.anymultirange)	{pg_catalog,multirange_minus}	{pg_catalog.anymultirange,pg_catalog.anymultirange}
+1255	4319	0	function win1251_to_iso(integer,integer,cstring,internal,integer,boolean)	function	pg_catalog	<>	pg_catalog.win1251_to_iso(integer,integer,pg_catalog.cstring,pg_catalog.internal,integer,boolean)	{pg_catalog,win1251_to_iso}	{integer,integer,pg_catalog.cstring,pg_catalog.internal,integer,boolean}
+1255	4381	0	function utf8_to_uhc(integer,integer,cstring,internal,integer,boolean)	function	pg_catalog	<>	pg_catalog.utf8_to_uhc(integer,integer,pg_catalog.cstring,pg_catalog.internal,integer,boolean)	{pg_catalog,utf8_to_uhc}	{integer,integer,pg_catalog.cstring,pg_catalog.internal,integer,boolean}
+1255	4622	0	function brin_minmax_multi_distance_int4(internal,internal)	function	pg_catalog	<>	pg_catalog.brin_minmax_multi_distance_int4(pg_catalog.internal,pg_catalog.internal)	{pg_catalog,brin_minmax_multi_distance_int4}	{pg_catalog.internal,pg_catalog.internal}
+1255	5028	0	function satisfies_hash_partition(oid,integer,integer,"any")	function	pg_catalog	<>	pg_catalog.satisfies_hash_partition(pg_catalog.oid,integer,integer,pg_catalog."any")	{pg_catalog,satisfies_hash_partition}	{pg_catalog.oid,integer,integer,"pg_catalog.\"any\""}
+1255	5083	0	function xid8send(xid8)	function	pg_catalog	<>	pg_catalog.xid8send(pg_catalog.xid8)	{pg_catalog,xid8send}	{pg_catalog.xid8}
+1255	6156	0	function multirange_gist_compress(internal)	function	pg_catalog	<>	pg_catalog.multirange_gist_compress(pg_catalog.internal)	{pg_catalog,multirange_gist_compress}	{pg_catalog.internal}
+1255	6204	0	function "extract"(text,interval)	function	pg_catalog	<>	pg_catalog."extract"(pg_catalog.text,interval)	{pg_catalog,extract}	{pg_catalog.text,interval}
+1255	6254	0	function regexp_count(text,text)	function	pg_catalog	<>	pg_catalog.regexp_count(pg_catalog.text,pg_catalog.text)	{pg_catalog,regexp_count}	{pg_catalog.text,pg_catalog.text}
+1255	6294	0	function array_agg_serialize(internal)	function	pg_catalog	<>	pg_catalog.array_agg_serialize(pg_catalog.internal)	{pg_catalog,array_agg_serialize}	{pg_catalog.internal}
+1255	6338	0	function jsonb_populate_record_valid(anyelement,jsonb)	function	pg_catalog	<>	pg_catalog.jsonb_populate_record_valid(pg_catalog.anyelement,pg_catalog.jsonb)	{pg_catalog,jsonb_populate_record_valid}	{pg_catalog.anyelement,pg_catalog.jsonb}
+1255	6380	0	function array_subscript_handler_support(internal)	function	pg_catalog	<>	pg_catalog.array_subscript_handler_support(pg_catalog.internal)	{pg_catalog,array_subscript_handler_support}	{pg_catalog.internal}
+1255	6422	0	function hashxid8extended(xid8,bigint)	function	pg_catalog	<>	pg_catalog.hashxid8extended(pg_catalog.xid8,bigint)	{pg_catalog,hashxid8extended}	{pg_catalog.xid8,bigint}
+1255	6495	0	function multirange_minus_multi(anymultirange,anymultirange)	function	pg_catalog	<>	pg_catalog.multirange_minus_multi(pg_catalog.anymultirange,pg_catalog.anymultirange)	{pg_catalog,multirange_minus_multi}	{pg_catalog.anymultirange,pg_catalog.anymultirange}
+1247	83	0	type pg_class	type	pg_catalog	pg_class	pg_catalog.pg_class	{pg_catalog.pg_class}	{}
+1247	650	0	type cidr	type	pg_catalog	cidr	pg_catalog.cidr	{pg_catalog.cidr}	{}
+1247	1008	0	type regproc[]	type	pg_catalog	_regproc	pg_catalog.regproc[]	{pg_catalog.regproc[]}	{}
+1247	1041	0	type inet[]	type	pg_catalog	_inet	pg_catalog.inet[]	{pg_catalog.inet[]}	{}
+1247	1562	0	type bit varying	type	pg_catalog	varbit	bit varying	{"bit varying"}	{}
+1247	2278	0	type void	type	pg_catalog	void	pg_catalog.void	{pg_catalog.void}	{}
+1247	3614	0	type tsvector	type	pg_catalog	tsvector	pg_catalog.tsvector	{pg_catalog.tsvector}	{}
+1247	3910	0	type tstzrange	type	pg_catalog	tstzrange	pg_catalog.tstzrange	{pg_catalog.tstzrange}	{}
+1247	4536	0	type int8multirange	type	pg_catalog	int8multirange	pg_catalog.int8multirange	{pg_catalog.int8multirange}	{}
+1247	6437	0	type oid8	type	pg_catalog	oid8	pg_catalog.oid8	{pg_catalog.oid8}	{}
+2617	261	0	operator <(text,name)	operator	pg_catalog	<>	pg_catalog.<(pg_catalog.text,pg_catalog.name)	{pg_catalog,<}	{pg_catalog.text,pg_catalog.name}
+2617	433	0	operator @>(box,point)	operator	pg_catalog	<>	pg_catalog.@>(pg_catalog.box,pg_catalog.point)	{pg_catalog,@>}	{pg_catalog.box,pg_catalog.point}
+2617	506	0	operator >^(point,point)	operator	pg_catalog	<>	pg_catalog.>^(pg_catalog.point,pg_catalog.point)	{pg_catalog,>^}	{pg_catalog.point,pg_catalog.point}
+2617	533	0	operator =(integer,smallint)	operator	pg_catalog	<>	pg_catalog.=(integer,smallint)	{pg_catalog,=}	{integer,smallint}
+2617	584	0	operator -(NONE,real)	operator	pg_catalog	<>	pg_catalog.-(NONE,real)	{pg_catalog,-}	{real}
+2617	617	0	operator <->(lseg,box)	operator	pg_catalog	<>	pg_catalog.<->(pg_catalog.lseg,pg_catalog.box)	{pg_catalog,<->}	{pg_catalog.lseg,pg_catalog.box}
+2617	660	0	operator <(name,name)	operator	pg_catalog	<>	pg_catalog.<(pg_catalog.name,pg_catalog.name)	{pg_catalog,<}	{pg_catalog.name,pg_catalog.name}
+2617	694	0	operator *(integer,bigint)	operator	pg_catalog	<>	pg_catalog.*(integer,bigint)	{pg_catalog,*}	{integer,bigint}
+2617	763	0	operator <->(box,lseg)	operator	pg_catalog	<>	pg_catalog.<->(pg_catalog.box,pg_catalog.lseg)	{pg_catalog,<->}	{pg_catalog.box,pg_catalog.lseg}
+2617	822	0	operator +(smallint,bigint)	operator	pg_catalog	<>	pg_catalog.+(smallint,bigint)	{pg_catalog,+}	{smallint,bigint}
+2617	932	0	operator <<=(inet,inet)	operator	pg_catalog	<>	pg_catalog.<<=(pg_catalog.inet,pg_catalog.inet)	{pg_catalog,<<=}	{pg_catalog.inet,pg_catalog.inet}
+2617	1076	0	operator +(date,interval)	operator	pg_catalog	<>	pg_catalog.+(pg_catalog.date,interval)	{pg_catalog,+}	{pg_catalog.date,interval}
+2617	1124	0	operator <=(real,double precision)	operator	pg_catalog	<>	pg_catalog.<=(real,double precision)	{pg_catalog,<=}	{real,"double precision"}
+2617	1221	0	operator <>(macaddr,macaddr)	operator	pg_catalog	<>	pg_catalog.<>(pg_catalog.macaddr,pg_catalog.macaddr)	{pg_catalog,<>}	{pg_catalog.macaddr,pg_catalog.macaddr}
+2617	1335	0	operator >=(interval,interval)	operator	pg_catalog	<>	pg_catalog.>=(interval,interval)	{pg_catalog,>=}	{interval,interval}
+2617	1514	0	operator |>>(circle,circle)	operator	pg_catalog	<>	pg_catalog.|>>(pg_catalog.circle,pg_catalog.circle)	{pg_catalog,|>>}	{pg_catalog.circle,pg_catalog.circle}
+2617	1551	0	operator <>(time with time zone,time with time zone)	operator	pg_catalog	<>	pg_catalog.<>(time with time zone,time with time zone)	{pg_catalog,<>}	{"time with time zone","time with time zone"}
+2617	1616	0	operator =(line,line)	operator	pg_catalog	<>	pg_catalog.=(pg_catalog.line,pg_catalog.line)	{pg_catalog,=}	{pg_catalog.line,pg_catalog.line}
+2617	1786	0	operator <(bit,bit)	operator	pg_catalog	<>	pg_catalog.<(bit,bit)	{pg_catalog,<}	{bit,bit}
+2617	1865	0	operator >(smallint,bigint)	operator	pg_catalog	<>	pg_catalog.>(smallint,bigint)	{pg_catalog,>}	{smallint,bigint}
+2617	1890	0	operator <<(bigint,integer)	operator	pg_catalog	<>	pg_catalog.<<(bigint,integer)	{pg_catalog,<<}	{bigint,integer}
+2617	2068	0	operator -(timestamp without time zone,interval)	operator	pg_catalog	<>	pg_catalog.-(timestamp without time zone,interval)	{pg_catalog,-}	{"timestamp without time zone",interval}
+2617	2375	0	operator >(timestamp without time zone,date)	operator	pg_catalog	<>	pg_catalog.>(timestamp without time zone,pg_catalog.date)	{pg_catalog,>}	{"timestamp without time zone",pg_catalog.date}
+2617	2570	0	operator <<|(box,box)	operator	pg_catalog	<>	pg_catalog.<<|(pg_catalog.box,pg_catalog.box)	{pg_catalog,<<|}	{pg_catalog.box,pg_catalog.box}
+2617	2802	0	operator >=(tid,tid)	operator	pg_catalog	<>	pg_catalog.>=(pg_catalog.tid,pg_catalog.tid)	{pg_catalog,>=}	{pg_catalog.tid,pg_catalog.tid}
+2617	2988	0	operator =(record,record)	operator	pg_catalog	<>	pg_catalog.=(pg_catalog.record,pg_catalog.record)	{pg_catalog,=}	{pg_catalog.record,pg_catalog.record}
+2617	3228	0	operator -(pg_lsn,pg_lsn)	operator	pg_catalog	<>	pg_catalog.-(pg_catalog.pg_lsn,pg_catalog.pg_lsn)	{pg_catalog,-}	{pg_catalog.pg_lsn,pg_catalog.pg_lsn}
+2617	3363	0	operator <>(macaddr8,macaddr8)	operator	pg_catalog	<>	pg_catalog.<>(pg_catalog.macaddr8,pg_catalog.macaddr8)	{pg_catalog,<>}	{pg_catalog.macaddr8,pg_catalog.macaddr8}
+2617	3633	0	operator ||(tsvector,tsvector)	operator	pg_catalog	<>	pg_catalog.||(pg_catalog.tsvector,pg_catalog.tsvector)	{pg_catalog,||}	{pg_catalog.tsvector,pg_catalog.tsvector}
+2617	3887	0	operator >(anyrange,anyrange)	operator	pg_catalog	<>	pg_catalog.>(pg_catalog.anyrange,pg_catalog.anyrange)	{pg_catalog,>}	{pg_catalog.anyrange,pg_catalog.anyrange}
+2617	4162	0	operator <<|(point,point)	operator	pg_catalog	<>	pg_catalog.<<|(pg_catalog.point,pg_catalog.point)	{pg_catalog,<<|}	{pg_catalog.point,pg_catalog.point}
+2617	6443	0	operator =(oid8,oid8)	operator	pg_catalog	<>	pg_catalog.=(pg_catalog.oid8,pg_catalog.oid8)	{pg_catalog,=}	{pg_catalog.oid8,pg_catalog.oid8}
+2616	3126	0	operator class text_ops for access method btree	operator class	pg_catalog	text_ops	pg_catalog.text_ops USING btree	{btree,pg_catalog,text_ops}	{}
+2616	10002	0	operator class bit_ops for access method btree	operator class	pg_catalog	bit_ops	pg_catalog.bit_ops USING btree	{btree,pg_catalog,bit_ops}	{}
+2616	10010	0	operator class cidr_ops for access method hash	operator class	pg_catalog	cidr_ops	pg_catalog.cidr_ops USING hash	{hash,pg_catalog,cidr_ops}	{}
+2616	10018	0	operator class inet_ops for access method spgist	operator class	pg_catalog	inet_ops	pg_catalog.inet_ops USING spgist	{spgist,pg_catalog,inet_ops}	{}
+2616	10026	0	operator class macaddr8_ops for access method btree	operator class	pg_catalog	macaddr8_ops	pg_catalog.macaddr8_ops USING btree	{btree,pg_catalog,macaddr8_ops}	{}
+2616	10034	0	operator class record_ops for access method btree	operator class	pg_catalog	record_ops	pg_catalog.record_ops USING btree	{btree,pg_catalog,record_ops}	{}
+2616	10042	0	operator class timetz_ops for access method hash	operator class	pg_catalog	timetz_ops	pg_catalog.timetz_ops USING hash	{hash,pg_catalog,timetz_ops}	{}
+2616	10050	0	operator class tid_ops for access method btree	operator class	pg_catalog	tid_ops	pg_catalog.tid_ops USING btree	{btree,pg_catalog,tid_ops}	{}
+2616	10058	0	operator class text_pattern_ops for access method hash	operator class	pg_catalog	text_pattern_ops	pg_catalog.text_pattern_ops USING hash	{hash,pg_catalog,text_pattern_ops}	{}
+2616	10066	0	operator class array_ops for access method gin	operator class	pg_catalog	array_ops	pg_catalog.array_ops USING gin	{gin,pg_catalog,array_ops}	{}
+2616	10074	0	operator class tsvector_ops for access method gist	operator class	pg_catalog	tsvector_ops	pg_catalog.tsvector_ops USING gist	{gist,pg_catalog,tsvector_ops}	{}
+2616	10082	0	operator class multirange_ops for access method btree	operator class	pg_catalog	multirange_ops	pg_catalog.multirange_ops USING btree	{btree,pg_catalog,multirange_ops}	{}
+2616	10090	0	operator class jsonb_ops for access method btree	operator class	pg_catalog	jsonb_ops	pg_catalog.jsonb_ops USING btree	{btree,pg_catalog,jsonb_ops}	{}
+2616	10098	0	operator class name_minmax_ops for access method brin	operator class	pg_catalog	name_minmax_ops	pg_catalog.name_minmax_ops USING brin	{brin,pg_catalog,name_minmax_ops}	{}
+2616	10106	0	operator class int4_minmax_ops for access method brin	operator class	pg_catalog	int4_minmax_ops	pg_catalog.int4_minmax_ops USING brin	{brin,pg_catalog,int4_minmax_ops}	{}
+2616	10114	0	operator class tid_minmax_ops for access method brin	operator class	pg_catalog	tid_minmax_ops	pg_catalog.tid_minmax_ops USING brin	{brin,pg_catalog,tid_minmax_ops}	{}
+2616	10122	0	operator class float8_bloom_ops for access method brin	operator class	pg_catalog	float8_bloom_ops	pg_catalog.float8_bloom_ops USING brin	{brin,pg_catalog,float8_bloom_ops}	{}
+2616	10130	0	operator class inet_minmax_multi_ops for access method brin	operator class	pg_catalog	inet_minmax_multi_ops	pg_catalog.inet_minmax_multi_ops USING brin	{brin,pg_catalog,inet_minmax_multi_ops}	{}
+2616	10138	0	operator class date_minmax_ops for access method brin	operator class	pg_catalog	date_minmax_ops	pg_catalog.date_minmax_ops USING brin	{brin,pg_catalog,date_minmax_ops}	{}
+2616	10146	0	operator class timestamptz_bloom_ops for access method brin	operator class	pg_catalog	timestamptz_bloom_ops	pg_catalog.timestamptz_bloom_ops USING brin	{brin,pg_catalog,timestamptz_bloom_ops}	{}
+2616	10154	0	operator class varbit_minmax_ops for access method brin	operator class	pg_catalog	varbit_minmax_ops	pg_catalog.varbit_minmax_ops USING brin	{brin,pg_catalog,varbit_minmax_ops}	{}
+2616	10162	0	operator class pg_lsn_minmax_ops for access method brin	operator class	pg_catalog	pg_lsn_minmax_ops	pg_catalog.pg_lsn_minmax_ops USING brin	{brin,pg_catalog,pg_lsn_minmax_ops}	{}
+2753	431	0	operator family char_ops for access method hash	operator family	pg_catalog	char_ops	pg_catalog.char_ops USING hash	{hash,pg_catalog,char_ops}	{}
+2753	1975	0	operator family network_ops for access method hash	operator family	pg_catalog	network_ops	pg_catalog.network_ops USING hash	{hash,pg_catalog,network_ops}	{}
+2753	1989	0	operator family oid_ops for access method btree	operator family	pg_catalog	oid_ops	pg_catalog.oid_ops USING btree	{btree,pg_catalog,oid_ops}	{}
+2753	1998	0	operator family numeric_ops for access method hash	operator family	pg_catalog	numeric_ops	pg_catalog.numeric_ops USING hash	{hash,pg_catalog,numeric_ops}	{}
+2753	2099	0	operator family money_ops for access method btree	operator family	pg_catalog	money_ops	pg_catalog.money_ops USING btree	{btree,pg_catalog,money_ops}	{}
+2753	2235	0	operator family aclitem_ops for access method hash	operator family	pg_catalog	aclitem_ops	pg_catalog.aclitem_ops USING hash	{hash,pg_catalog,aclitem_ops}	{}
+2753	2994	0	operator family record_ops for access method btree	operator family	pg_catalog	record_ops	pg_catalog.record_ops USING btree	{btree,pg_catalog,record_ops}	{}
+2753	3523	0	operator family enum_ops for access method hash	operator family	pg_catalog	enum_ops	pg_catalog.enum_ops USING hash	{hash,pg_catalog,enum_ops}	{}
+2753	3901	0	operator family range_ops for access method btree	operator family	pg_catalog	range_ops	pg_catalog.range_ops USING btree	{btree,pg_catalog,range_ops}	{}
+2753	4036	0	operator family jsonb_ops for access method gin	operator family	pg_catalog	jsonb_ops	pg_catalog.jsonb_ops USING gin	{gin,pg_catalog,jsonb_ops}	{}
+2753	4064	0	operator family bytea_minmax_ops for access method brin	operator family	pg_catalog	bytea_minmax_ops	pg_catalog.bytea_minmax_ops USING brin	{brin,pg_catalog,bytea_minmax_ops}	{}
+2753	4077	0	operator family time_minmax_ops for access method brin	operator family	pg_catalog	time_minmax_ops	pg_catalog.time_minmax_ops USING brin	{brin,pg_catalog,time_minmax_ops}	{}
+2753	4104	0	operator family box_inclusion_ops for access method brin	operator family	pg_catalog	box_inclusion_ops	pg_catalog.box_inclusion_ops USING brin	{brin,pg_catalog,box_inclusion_ops}	{}
+2753	4576	0	operator family datetime_bloom_ops for access method brin	operator family	pg_catalog	datetime_bloom_ops	pg_catalog.datetime_bloom_ops USING brin	{brin,pg_catalog,datetime_bloom_ops}	{}
+2753	4584	0	operator family macaddr8_bloom_ops for access method brin	operator family	pg_catalog	macaddr8_bloom_ops	pg_catalog.macaddr8_bloom_ops USING brin	{brin,pg_catalog,macaddr8_bloom_ops}	{}
+2753	4603	0	operator family numeric_minmax_multi_ops for access method brin	operator family	pg_catalog	numeric_minmax_multi_ops	pg_catalog.numeric_minmax_multi_ops USING brin	{brin,pg_catalog,numeric_minmax_multi_ops}	{}
+2753	4611	0	operator family network_minmax_multi_ops for access method brin	operator family	pg_catalog	network_minmax_multi_ops	pg_catalog.network_minmax_multi_ops USING brin	{brin,pg_catalog,network_minmax_multi_ops}	{}
+2753	5067	0	operator family xid8_ops for access method btree	operator family	pg_catalog	xid8_ops	pg_catalog.xid8_ops USING btree	{btree,pg_catalog,xid8_ops}	{}
+2602	10029	0	operator 5 (integer, bigint) of operator family integer_ops for access method btree: >(integer,bigint)	operator of access method	<>	<>	operator 5 (integer, bigint) of pg_catalog.integer_ops USING btree	{btree,pg_catalog,integer_ops,5}	{integer,bigint}
+2602	10059	0	operator 5 (xid8, xid8) of operator family xid8_ops for access method btree: >(xid8,xid8)	operator of access method	<>	<>	operator 5 (pg_catalog.xid8, pg_catalog.xid8) of pg_catalog.xid8_ops USING btree	{btree,pg_catalog,xid8_ops,5}	{pg_catalog.xid8,pg_catalog.xid8}
+2602	10089	0	operator 5 (double precision, real) of operator family float_ops for access method btree: >(double precision,real)	operator of access method	<>	<>	operator 5 (double precision, real) of pg_catalog.float_ops USING btree	{btree,pg_catalog,float_ops,5}	{"double precision",real}
+2602	10119	0	operator 5 (character, character) of operator family bpchar_ops for access method btree: >(character,character)	operator of access method	<>	<>	operator 5 (character, character) of pg_catalog.bpchar_ops USING btree	{btree,pg_catalog,bpchar_ops,5}	{character,character}
+2602	10149	0	operator 5 (timestamp without time zone, date) of operator family datetime_ops for access method btree: >(timestamp without time zone,date)	operator of access method	<>	<>	operator 5 (timestamp without time zone, pg_catalog.date) of pg_catalog.datetime_ops USING btree	{btree,pg_catalog,datetime_ops,5}	{"timestamp without time zone",pg_catalog.date}
+2602	10179	0	operator 5 (time with time zone, time with time zone) of operator family timetz_ops for access method btree: >(time with time zone,time with time zone)	operator of access method	<>	<>	operator 5 (time with time zone, time with time zone) of pg_catalog.timetz_ops USING btree	{btree,pg_catalog,timetz_ops,5}	{"time with time zone","time with time zone"}
+2602	10209	0	operator 5 (boolean, boolean) of operator family bool_ops for access method btree: >(boolean,boolean)	operator of access method	<>	<>	operator 5 (boolean, boolean) of pg_catalog.bool_ops USING btree	{btree,pg_catalog,bool_ops,5}	{boolean,boolean}
+2602	10239	0	operator 5 (anyarray, anyarray) of operator family array_ops for access method btree: >(anyarray,anyarray)	operator of access method	<>	<>	operator 5 (pg_catalog.anyarray, pg_catalog.anyarray) of pg_catalog.array_ops USING btree	{btree,pg_catalog,array_ops,5}	{pg_catalog.anyarray,pg_catalog.anyarray}
+2602	10269	0	operator 1 (integer, integer) of operator family integer_ops for access method hash: =(integer,integer)	operator of access method	<>	<>	operator 1 (integer, integer) of pg_catalog.integer_ops USING hash	{hash,pg_catalog,integer_ops,1}	{integer,integer}
+2602	10299	0	operator 1 (character, character) of operator family bpchar_pattern_ops for access method hash: =(character,character)	operator of access method	<>	<>	operator 1 (character, character) of pg_catalog.bpchar_pattern_ops USING hash	{hash,pg_catalog,bpchar_pattern_ops,1}	{character,character}
+2602	10329	0	operator 1 (polygon, polygon) of operator family poly_ops for access method gist: <<(polygon,polygon)	operator of access method	<>	<>	operator 1 (pg_catalog.polygon, pg_catalog.polygon) of pg_catalog.poly_ops USING gist	{gist,pg_catalog,poly_ops,1}	{pg_catalog.polygon,pg_catalog.polygon}
+2602	10359	0	operator 1 (anyenum, anyenum) of operator family enum_ops for access method btree: <(anyenum,anyenum)	operator of access method	<>	<>	operator 1 (pg_catalog.anyenum, pg_catalog.anyenum) of pg_catalog.enum_ops USING btree	{btree,pg_catalog,enum_ops,1}	{pg_catalog.anyenum,pg_catalog.anyenum}
+2602	10389	0	operator 2 (anyrange, anymultirange) of operator family range_ops for access method gist: &<(anyrange,anymultirange)	operator of access method	<>	<>	operator 2 (pg_catalog.anyrange, pg_catalog.anymultirange) of pg_catalog.range_ops USING gist	{gist,pg_catalog,range_ops,2}	{pg_catalog.anyrange,pg_catalog.anymultirange}
+2602	10419	0	operator 8 (anymultirange, anyrange) of operator family multirange_ops for access method gist: <@(anymultirange,anyrange)	operator of access method	<>	<>	operator 8 (pg_catalog.anymultirange, pg_catalog.anyrange) of pg_catalog.multirange_ops USING gist	{gist,pg_catalog,multirange_ops,8}	{pg_catalog.anymultirange,pg_catalog.anyrange}
+2602	10449	0	operator 4 (text, text) of operator family text_ops for access method spgist: ~>=~(text,text)	operator of access method	<>	<>	operator 4 (pg_catalog.text, pg_catalog.text) of pg_catalog.text_ops USING spgist	{spgist,pg_catalog,text_ops,4}	{pg_catalog.text,pg_catalog.text}
+2602	10479	0	operator 16 (anyrange, anyelement) of operator family range_ops for access method spgist: @>(anyrange,anyelement)	operator of access method	<>	<>	operator 16 (pg_catalog.anyrange, pg_catalog.anyelement) of pg_catalog.range_ops USING spgist	{spgist,pg_catalog,range_ops,16}	{pg_catalog.anyrange,pg_catalog.anyelement}
+2602	10509	0	operator 19 (inet, inet) of operator family network_ops for access method gist: <>(inet,inet)	operator of access method	<>	<>	operator 19 (pg_catalog.inet, pg_catalog.inet) of pg_catalog.network_ops USING gist	{gist,pg_catalog,network_ops,19}	{pg_catalog.inet,pg_catalog.inet}
+2602	10539	0	operator 5 ("char", "char") of operator family char_minmax_ops for access method brin: >("char","char")	operator of access method	<>	<>	operator 5 (pg_catalog."char", pg_catalog."char") of pg_catalog.char_minmax_ops USING brin	{brin,pg_catalog,char_minmax_ops,5}	{"pg_catalog.\"char\"","pg_catalog.\"char\""}
+2602	10569	0	operator 3 (smallint, bigint) of operator family integer_minmax_ops for access method brin: =(smallint,bigint)	operator of access method	<>	<>	operator 3 (smallint, bigint) of pg_catalog.integer_minmax_ops USING brin	{brin,pg_catalog,integer_minmax_ops,3}	{smallint,bigint}
+2602	10599	0	operator 3 (bigint, smallint) of operator family integer_minmax_multi_ops for access method brin: =(bigint,smallint)	operator of access method	<>	<>	operator 3 (bigint, smallint) of pg_catalog.integer_minmax_multi_ops USING brin	{brin,pg_catalog,integer_minmax_multi_ops,3}	{bigint,smallint}
+2602	10629	0	operator 3 (integer, smallint) of operator family integer_minmax_multi_ops for access method brin: =(integer,smallint)	operator of access method	<>	<>	operator 3 (integer, smallint) of pg_catalog.integer_minmax_multi_ops USING brin	{brin,pg_catalog,integer_minmax_multi_ops,3}	{integer,smallint}
+2602	10659	0	operator 3 (tid, tid) of operator family tid_minmax_ops for access method brin: =(tid,tid)	operator of access method	<>	<>	operator 3 (pg_catalog.tid, pg_catalog.tid) of pg_catalog.tid_minmax_ops USING brin	{brin,pg_catalog,tid_minmax_ops,3}	{pg_catalog.tid,pg_catalog.tid}
+2602	10689	0	operator 2 (real, real) of operator family float_minmax_multi_ops for access method brin: <=(real,real)	operator of access method	<>	<>	operator 2 (real, real) of pg_catalog.float_minmax_multi_ops USING brin	{brin,pg_catalog,float_minmax_multi_ops,2}	{real,real}
+2602	10719	0	operator 5 (macaddr, macaddr) of operator family macaddr_minmax_multi_ops for access method brin: >(macaddr,macaddr)	operator of access method	<>	<>	operator 5 (pg_catalog.macaddr, pg_catalog.macaddr) of pg_catalog.macaddr_minmax_multi_ops USING brin	{brin,pg_catalog,macaddr_minmax_multi_ops,5}	{pg_catalog.macaddr,pg_catalog.macaddr}
+2602	10749	0	operator 1 (character, character) of operator family bpchar_minmax_ops for access method brin: <(character,character)	operator of access method	<>	<>	operator 1 (character, character) of pg_catalog.bpchar_minmax_ops USING brin	{brin,pg_catalog,bpchar_minmax_ops,1}	{character,character}
+2602	10779	0	operator 4 (timestamp without time zone, timestamp with time zone) of operator family datetime_minmax_ops for access method brin: >=(timestamp without time zone,timestamp with time zone)	operator of access method	<>	<>	operator 4 (timestamp without time zone, timestamp with time zone) of pg_catalog.datetime_minmax_ops USING brin	{brin,pg_catalog,datetime_minmax_ops,4}	{"timestamp without time zone","timestamp with time zone"}
+2602	10809	0	operator 4 (timestamp with time zone, timestamp with time zone) of operator family datetime_minmax_ops for access method brin: >=(timestamp with time zone,timestamp with time zone)	operator of access method	<>	<>	operator 4 (timestamp with time zone, timestamp with time zone) of pg_catalog.datetime_minmax_ops USING brin	{brin,pg_catalog,datetime_minmax_ops,4}	{"timestamp with time zone","timestamp with time zone"}
+2602	10839	0	operator 4 (date, timestamp with time zone) of operator family datetime_minmax_multi_ops for access method brin: >=(date,timestamp with time zone)	operator of access method	<>	<>	operator 4 (pg_catalog.date, timestamp with time zone) of pg_catalog.datetime_minmax_multi_ops USING brin	{brin,pg_catalog,datetime_minmax_multi_ops,4}	{pg_catalog.date,"timestamp with time zone"}
+2602	10869	0	operator 1 (interval, interval) of operator family interval_bloom_ops for access method brin: =(interval,interval)	operator of access method	<>	<>	operator 1 (interval, interval) of pg_catalog.interval_bloom_ops USING brin	{brin,pg_catalog,interval_bloom_ops,1}	{interval,interval}
+2602	10899	0	operator 4 (numeric, numeric) of operator family numeric_minmax_multi_ops for access method brin: >=(numeric,numeric)	operator of access method	<>	<>	operator 4 (numeric, numeric) of pg_catalog.numeric_minmax_multi_ops USING brin	{brin,pg_catalog,numeric_minmax_multi_ops,4}	{numeric,numeric}
+2602	10929	0	operator 3 (pg_lsn, pg_lsn) of operator family pg_lsn_minmax_ops for access method brin: =(pg_lsn,pg_lsn)	operator of access method	<>	<>	operator 3 (pg_catalog.pg_lsn, pg_catalog.pg_lsn) of pg_catalog.pg_lsn_minmax_ops USING brin	{brin,pg_catalog,pg_lsn_minmax_ops,3}	{pg_catalog.pg_lsn,pg_catalog.pg_lsn}
+2603	10024	0	function 1 (timestamp without time zone, date) of operator family datetime_ops for access method btree: timestamp_cmp_date(timestamp without time zone,date)	function of access method	<>	<>	function 1 (timestamp without time zone, pg_catalog.date) of pg_catalog.datetime_ops USING btree	{btree,pg_catalog,datetime_ops,1}	{"timestamp without time zone",pg_catalog.date}
+2603	10049	0	function 6 (smallint, smallint) of operator family integer_ops for access method btree: btint2skipsupport(internal)	function of access method	<>	<>	function 6 (smallint, smallint) of pg_catalog.integer_ops USING btree	{btree,pg_catalog,integer_ops,6}	{smallint,smallint}
+2603	10074	0	function 2 (macaddr, macaddr) of operator family macaddr_ops for access method btree: macaddr_sortsupport(internal)	function of access method	<>	<>	function 2 (pg_catalog.macaddr, pg_catalog.macaddr) of pg_catalog.macaddr_ops USING btree	{btree,pg_catalog,macaddr_ops,2}	{pg_catalog.macaddr,pg_catalog.macaddr}
+2603	10099	0	function 1 (time with time zone, time with time zone) of operator family timetz_ops for access method btree: timetz_cmp(time with time zone,time with time zone)	function of access method	<>	<>	function 1 (time with time zone, time with time zone) of pg_catalog.timetz_ops USING btree	{btree,pg_catalog,timetz_ops,1}	{"time with time zone","time with time zone"}
+2603	10124	0	function 4 (anyenum, anyenum) of operator family enum_ops for access method btree: btequalimage(oid)	function of access method	<>	<>	function 4 (pg_catalog.anyenum, pg_catalog.anyenum) of pg_catalog.enum_ops USING btree	{btree,pg_catalog,enum_ops,4}	{pg_catalog.anyenum,pg_catalog.anyenum}
+2603	10149	0	function 1 (integer, integer) of operator family integer_ops for access method hash: hashint4(integer)	function of access method	<>	<>	function 1 (integer, integer) of pg_catalog.integer_ops USING hash	{hash,pg_catalog,integer_ops,1}	{integer,integer}
+2603	10174	0	function 2 (timestamp without time zone, timestamp without time zone) of operator family timestamp_ops for access method hash: timestamp_hash_extended(timestamp without time zone,bigint)	function of access method	<>	<>	function 2 (timestamp without time zone, timestamp without time zone) of pg_catalog.timestamp_ops USING hash	{hash,pg_catalog,timestamp_ops,2}	{"timestamp without time zone","timestamp without time zone"}
+2603	10199	0	function 1 (pg_lsn, pg_lsn) of operator family pg_lsn_ops for access method hash: pg_lsn_hash(pg_lsn)	function of access method	<>	<>	function 1 (pg_catalog.pg_lsn, pg_catalog.pg_lsn) of pg_catalog.pg_lsn_ops USING hash	{hash,pg_catalog,pg_lsn_ops,1}	{pg_catalog.pg_lsn,pg_catalog.pg_lsn}
+2603	10224	0	function 7 (box, box) of operator family box_ops for access method gist: gist_box_same(box,box,internal)	function of access method	<>	<>	function 7 (pg_catalog.box, pg_catalog.box) of pg_catalog.box_ops USING gist	{gist,pg_catalog,box_ops,7}	{pg_catalog.box,pg_catalog.box}
+2603	10249	0	function 7 (tsvector, tsvector) of operator family tsvector_ops for access method gist: gtsvector_same(gtsvector,gtsvector,internal)	function of access method	<>	<>	function 7 (pg_catalog.tsvector, pg_catalog.tsvector) of pg_catalog.tsvector_ops USING gist	{gist,pg_catalog,tsvector_ops,7}	{pg_catalog.tsvector,pg_catalog.tsvector}
+2603	10274	0	function 3 (anymultirange, anymultirange) of operator family multirange_ops for access method gist: multirange_gist_compress(internal)	function of access method	<>	<>	function 3 (pg_catalog.anymultirange, pg_catalog.anymultirange) of pg_catalog.multirange_ops USING gist	{gist,pg_catalog,multirange_ops,3}	{pg_catalog.anymultirange,pg_catalog.anymultirange}
+2603	10299	0	function 1 (anyrange, anyrange) of operator family range_ops for access method spgist: spg_range_quad_config(internal,internal)	function of access method	<>	<>	function 1 (pg_catalog.anyrange, pg_catalog.anyrange) of pg_catalog.range_ops USING spgist	{spgist,pg_catalog,range_ops,1}	{pg_catalog.anyrange,pg_catalog.anyrange}
+2603	10324	0	function 1 (box, box) of operator family box_ops for access method spgist: spg_box_quad_config(internal,internal)	function of access method	<>	<>	function 1 (pg_catalog.box, pg_catalog.box) of pg_catalog.box_ops USING spgist	{spgist,pg_catalog,box_ops,1}	{pg_catalog.box,pg_catalog.box}
+2603	10349	0	function 1 ("char", "char") of operator family char_bloom_ops for access method brin: brin_bloom_opcinfo(internal)	function of access method	<>	<>	function 1 (pg_catalog."char", pg_catalog."char") of pg_catalog.char_bloom_ops USING brin	{brin,pg_catalog,char_bloom_ops,1}	{"pg_catalog.\"char\"","pg_catalog.\"char\""}
+2603	10374	0	function 2 (integer, integer) of operator family integer_minmax_ops for access method brin: brin_minmax_add_value(internal,internal,internal,internal)	function of access method	<>	<>	function 2 (integer, integer) of pg_catalog.integer_minmax_ops USING brin	{brin,pg_catalog,integer_minmax_ops,2}	{integer,integer}
+2603	10399	0	function 5 (bigint, bigint) of operator family integer_bloom_ops for access method brin: brin_bloom_options(internal)	function of access method	<>	<>	function 5 (bigint, bigint) of pg_catalog.integer_bloom_ops USING brin	{brin,pg_catalog,integer_bloom_ops,5}	{bigint,bigint}
+2603	10424	0	function 2 (oid, oid) of operator family oid_minmax_ops for access method brin: brin_minmax_add_value(internal,internal,internal,internal)	function of access method	<>	<>	function 2 (pg_catalog.oid, pg_catalog.oid) of pg_catalog.oid_minmax_ops USING brin	{brin,pg_catalog,oid_minmax_ops,2}	{pg_catalog.oid,pg_catalog.oid}
+2603	10449	0	function 1 (tid, tid) of operator family tid_minmax_multi_ops for access method brin: brin_minmax_multi_opcinfo(internal)	function of access method	<>	<>	function 1 (pg_catalog.tid, pg_catalog.tid) of pg_catalog.tid_minmax_multi_ops USING brin	{brin,pg_catalog,tid_minmax_multi_ops,1}	{pg_catalog.tid,pg_catalog.tid}
+2603	10474	0	function 11 (double precision, double precision) of operator family float_minmax_multi_ops for access method brin: brin_minmax_multi_distance_float8(internal,internal)	function of access method	<>	<>	function 11 (double precision, double precision) of pg_catalog.float_minmax_multi_ops USING brin	{brin,pg_catalog,float_minmax_multi_ops,11}	{"double precision","double precision"}
+2603	10499	0	function 3 (macaddr, macaddr) of operator family macaddr_bloom_ops for access method brin: brin_bloom_consistent(internal,internal,internal,integer)	function of access method	<>	<>	function 3 (pg_catalog.macaddr, pg_catalog.macaddr) of pg_catalog.macaddr_bloom_ops USING brin	{brin,pg_catalog,macaddr_bloom_ops,3}	{pg_catalog.macaddr,pg_catalog.macaddr}
+2603	10524	0	function 2 (inet, inet) of operator family network_minmax_multi_ops for access method brin: brin_minmax_multi_add_value(internal,internal,internal,internal)	function of access method	<>	<>	function 2 (pg_catalog.inet, pg_catalog.inet) of pg_catalog.network_minmax_multi_ops USING brin	{brin,pg_catalog,network_minmax_multi_ops,2}	{pg_catalog.inet,pg_catalog.inet}
+2603	10549	0	function 4 (character, character) of operator family bpchar_bloom_ops for access method brin: brin_bloom_union(internal,internal,internal)	function of access method	<>	<>	function 4 (character, character) of pg_catalog.bpchar_bloom_ops USING brin	{brin,pg_catalog,bpchar_bloom_ops,4}	{character,character}
+2603	10574	0	function 3 (timestamp with time zone, timestamp with time zone) of operator family datetime_minmax_ops for access method brin: brin_minmax_consistent(internal,internal,internal)	function of access method	<>	<>	function 3 (timestamp with time zone, timestamp with time zone) of pg_catalog.datetime_minmax_ops USING brin	{brin,pg_catalog,datetime_minmax_ops,3}	{"timestamp with time zone","timestamp with time zone"}
+2603	10599	0	function 2 (timestamp without time zone, timestamp without time zone) of operator family datetime_bloom_ops for access method brin: brin_bloom_add_value(internal,internal,internal,internal)	function of access method	<>	<>	function 2 (timestamp without time zone, timestamp without time zone) of pg_catalog.datetime_bloom_ops USING brin	{brin,pg_catalog,datetime_bloom_ops,2}	{"timestamp without time zone","timestamp without time zone"}
+2603	10624	0	function 5 (interval, interval) of operator family interval_minmax_multi_ops for access method brin: brin_minmax_multi_options(internal)	function of access method	<>	<>	function 5 (interval, interval) of pg_catalog.interval_minmax_multi_ops USING brin	{brin,pg_catalog,interval_minmax_multi_ops,5}	{interval,interval}
+2603	10649	0	function 2 (bit, bit) of operator family bit_minmax_ops for access method brin: brin_minmax_add_value(internal,internal,internal,internal)	function of access method	<>	<>	function 2 (bit, bit) of pg_catalog.bit_minmax_ops USING brin	{brin,pg_catalog,bit_minmax_ops,2}	{bit,bit}
+2603	10674	0	function 3 (uuid, uuid) of operator family uuid_minmax_ops for access method brin: brin_minmax_consistent(internal,internal,internal)	function of access method	<>	<>	function 3 (pg_catalog.uuid, pg_catalog.uuid) of pg_catalog.uuid_minmax_ops USING brin	{brin,pg_catalog,uuid_minmax_ops,3}	{pg_catalog.uuid,pg_catalog.uuid}
+2603	10699	0	function 1 (pg_lsn, pg_lsn) of operator family pg_lsn_minmax_multi_ops for access method brin: brin_minmax_multi_opcinfo(internal)	function of access method	<>	<>	function 1 (pg_catalog.pg_lsn, pg_catalog.pg_lsn) of pg_catalog.pg_lsn_minmax_multi_ops USING brin	{brin,pg_catalog,pg_lsn_minmax_multi_ops,1}	{pg_catalog.pg_lsn,pg_catalog.pg_lsn}
+2605	10009	0	cast from smallint to numeric	cast	<>	<>	(smallint AS numeric)	{smallint}	{numeric}
+2605	10019	0	cast from real to numeric	cast	<>	<>	(real AS numeric)	{real}	{numeric}
+2605	10029	0	cast from numeric to double precision	cast	<>	<>	(numeric AS double precision)	{numeric}	{"double precision"}
+2605	10039	0	cast from integer to oid	cast	<>	<>	(integer AS pg_catalog.oid)	{integer}	{pg_catalog.oid}
+2605	10049	0	cast from regproc to regprocedure	cast	<>	<>	(pg_catalog.regproc AS pg_catalog.regprocedure)	{pg_catalog.regproc}	{pg_catalog.regprocedure}
+2605	10059	0	cast from regoper to oid	cast	<>	<>	(pg_catalog.regoper AS pg_catalog.oid)	{pg_catalog.regoper}	{pg_catalog.oid}
+2605	10069	0	cast from bigint to regoperator	cast	<>	<>	(bigint AS pg_catalog.regoperator)	{bigint}	{pg_catalog.regoperator}
+2605	10079	0	cast from regclass to bigint	cast	<>	<>	(pg_catalog.regclass AS bigint)	{pg_catalog.regclass}	{bigint}
+2605	10089	0	cast from regtype to oid	cast	<>	<>	(pg_catalog.regtype AS pg_catalog.oid)	{pg_catalog.regtype}	{pg_catalog.oid}
+2605	10099	0	cast from integer to regconfig	cast	<>	<>	(integer AS pg_catalog.regconfig)	{integer}	{pg_catalog.regconfig}
+2605	10109	0	cast from text to regclass	cast	<>	<>	(pg_catalog.text AS pg_catalog.regclass)	{pg_catalog.text}	{pg_catalog.regclass}
+2605	10119	0	cast from regnamespace to oid	cast	<>	<>	(pg_catalog.regnamespace AS pg_catalog.oid)	{pg_catalog.regnamespace}	{pg_catalog.oid}
+2605	10129	0	cast from integer to regdatabase	cast	<>	<>	(integer AS pg_catalog.regdatabase)	{integer}	{pg_catalog.regdatabase}
+2605	10139	0	cast from character to text	cast	<>	<>	(character AS pg_catalog.text)	{character}	{pg_catalog.text}
+2605	10149	0	cast from text to "char"	cast	<>	<>	(pg_catalog.text AS pg_catalog."char")	{pg_catalog.text}	{"pg_catalog.\"char\""}
+2605	10159	0	cast from bytea to integer	cast	<>	<>	(pg_catalog.bytea AS integer)	{pg_catalog.bytea}	{integer}
+2605	10169	0	cast from pg_dependencies to text	cast	<>	<>	(pg_catalog.pg_dependencies AS pg_catalog.text)	{pg_catalog.pg_dependencies}	{pg_catalog.text}
+2605	10179	0	cast from timestamp with time zone to date	cast	<>	<>	(timestamp with time zone AS pg_catalog.date)	{"timestamp with time zone"}	{pg_catalog.date}
+2605	10189	0	cast from box to lseg	cast	<>	<>	(pg_catalog.box AS pg_catalog.lseg)	{pg_catalog.box}	{pg_catalog.lseg}
+2605	10199	0	cast from macaddr to macaddr8	cast	<>	<>	(pg_catalog.macaddr AS pg_catalog.macaddr8)	{pg_catalog.macaddr}	{pg_catalog.macaddr8}
+2605	10209	0	cast from cidr to text	cast	<>	<>	(pg_catalog.cidr AS pg_catalog.text)	{pg_catalog.cidr}	{pg_catalog.text}
+2605	10219	0	cast from cidr to character	cast	<>	<>	(pg_catalog.cidr AS character)	{pg_catalog.cidr}	{character}
+2605	10229	0	cast from interval to interval	cast	<>	<>	(interval AS interval)	{interval}	{interval}
+2605	10239	0	cast from jsonb to integer	cast	<>	<>	(pg_catalog.jsonb AS integer)	{pg_catalog.jsonb}	{integer}
+3456	100	0	collation "default"	collation	pg_catalog	"default"	pg_catalog."default"	{pg_catalog,default}	{}
+3456	811	0	collation pg_c_utf8	collation	pg_catalog	pg_c_utf8	pg_catalog.pg_c_utf8	{pg_catalog,pg_c_utf8}	{}
+3456	950	0	collation "C"	collation	pg_catalog	"C"	pg_catalog."C"	{pg_catalog,C}	{}
+3456	951	0	collation "POSIX"	collation	pg_catalog	"POSIX"	pg_catalog."POSIX"	{pg_catalog,POSIX}	{}
+3456	962	0	collation ucs_basic	collation	pg_catalog	ucs_basic	pg_catalog.ucs_basic	{pg_catalog,ucs_basic}	{}
+3456	963	0	collation unicode	collation	pg_catalog	unicode	pg_catalog.unicode	{pg_catalog,unicode}	{}
+3456	6411	0	collation pg_unicode_fast	collation	pg_catalog	pg_unicode_fast	pg_catalog.pg_unicode_fast	{pg_catalog,pg_unicode_fast}	{}
+2607	4419	0	conversion windows_1251_to_iso_8859_5	conversion	pg_catalog	windows_1251_to_iso_8859_5	pg_catalog.windows_1251_to_iso_8859_5	{pg_catalog,windows_1251_to_iso_8859_5}	{}
+2607	4453	0	conversion utf8_to_big5	conversion	pg_catalog	utf8_to_big5	pg_catalog.utf8_to_big5	{pg_catalog,utf8_to_big5}	{}
+2607	4463	0	conversion windows_1250_to_utf8	conversion	pg_catalog	windows_1250_to_utf8	pg_catalog.windows_1250_to_utf8	{pg_catalog,windows_1250_to_utf8}	{}
+2607	4473	0	conversion windows_1255_to_utf8	conversion	pg_catalog	windows_1255_to_utf8	pg_catalog.windows_1255_to_utf8	{pg_catalog,windows_1255_to_utf8}	{}
+2607	4483	0	conversion utf8_to_euc_jp	conversion	pg_catalog	utf8_to_euc_jp	pg_catalog.utf8_to_euc_jp	{pg_catalog,utf8_to_euc_jp}	{}
+2607	4493	0	conversion iso_8859_2_to_utf8	conversion	pg_catalog	iso_8859_2_to_utf8	pg_catalog.iso_8859_2_to_utf8	{pg_catalog,iso_8859_2_to_utf8}	{}
+2607	4503	0	conversion iso_8859_13_to_utf8	conversion	pg_catalog	iso_8859_13_to_utf8	pg_catalog.iso_8859_13_to_utf8	{pg_catalog,iso_8859_13_to_utf8}	{}
+2607	4513	0	conversion iso_8859_6_to_utf8	conversion	pg_catalog	iso_8859_6_to_utf8	pg_catalog.iso_8859_6_to_utf8	{pg_catalog,iso_8859_6_to_utf8}	{}
+2607	4523	0	conversion utf8_to_sjis	conversion	pg_catalog	utf8_to_sjis	pg_catalog.utf8_to_sjis	{pg_catalog,utf8_to_sjis}	{}
+2612	12	0	language internal	language	<>	internal	internal	{internal}	{}
+2612	13	0	language c	language	<>	c	c	{c}	{}
+2612	14	0	language sql	language	<>	sql	sql	{sql}	{}
+2601	2	0	access method heap	access method	<>	heap	heap	{heap}	{}
+2601	403	0	access method btree	access method	<>	btree	btree	{btree}	{}
+2601	405	0	access method hash	access method	<>	hash	hash	{hash}	{}
+2601	783	0	access method gist	access method	<>	gist	gist	{gist}	{}
+2601	2742	0	access method gin	access method	<>	gin	gin	{gin}	{}
+2601	3580	0	access method brin	access method	<>	brin	brin	{brin}	{}
+2601	4000	0	access method spgist	access method	<>	spgist	spgist	{spgist}	{}
+2615	11	0	schema pg_catalog	schema	<>	pg_catalog	pg_catalog	{pg_catalog}	{}
+2615	99	0	schema pg_toast	schema	<>	pg_toast	pg_toast	{pg_toast}	{}
+2615	2200	0	schema public	schema	<>	public	public	{public}	{}
+3601	3722	0	text search parser "default"	text search parser	pg_catalog	"default"	pg_catalog."default"	{pg_catalog,default}	{}
+3764	3727	0	text search template simple	text search template	pg_catalog	simple	pg_catalog.simple	{pg_catalog,simple}	{}
+3764	3730	0	text search template synonym	text search template	pg_catalog	synonym	pg_catalog.synonym	{pg_catalog,synonym}	{}
+3764	3733	0	text search template ispell	text search template	pg_catalog	ispell	pg_catalog.ispell	{pg_catalog,ispell}	{}
+3764	3742	0	text search template thesaurus	text search template	pg_catalog	thesaurus	pg_catalog.thesaurus	{pg_catalog,thesaurus}	{}
+1260	3375	0	role pg_read_all_stats	role	<>	pg_read_all_stats	pg_read_all_stats	{pg_read_all_stats}	{}
+1260	4544	0	role pg_checkpoint	role	<>	pg_checkpoint	pg_checkpoint	{pg_checkpoint}	{}
+1260	4570	0	role pg_write_server_files	role	<>	pg_write_server_files	pg_write_server_files	{pg_write_server_files}	{}
+1260	6181	0	role pg_read_all_data	role	<>	pg_read_all_data	pg_read_all_data	{pg_read_all_data}	{}
+1260	6337	0	role pg_maintain	role	<>	pg_maintain	pg_maintain	{pg_maintain}	{}
+1213	1663	0	tablespace pg_default	tablespace	<>	pg_default	pg_default	{pg_default}	{}
+1213	1664	0	tablespace pg_global	tablespace	<>	pg_global	pg_global	{pg_global}	{}
+1259	1247	1	column oid of table pg_type	table column	pg_catalog	pg_type	pg_catalog.pg_type.oid	{pg_catalog,pg_type,oid}	{}
+1259	1247	2	column typname of table pg_type	table column	pg_catalog	pg_type	pg_catalog.pg_type.typname	{pg_catalog,pg_type,typname}	{}
+1259	1247	3	column typnamespace of table pg_type	table column	pg_catalog	pg_type	pg_catalog.pg_type.typnamespace	{pg_catalog,pg_type,typnamespace}	{}
+1259	1247	4	column typowner of table pg_type	table column	pg_catalog	pg_type	pg_catalog.pg_type.typowner	{pg_catalog,pg_type,typowner}	{}

@@ -1,0 +1,49 @@
+879|lpad|2|0|i|t|s|1|t|
+880|rpad|2|0|i|t|s|1|t|
+1176|timestamptz|2|0|s|t|s|1|t|
+1215|obj_description|2|0|s|t|s|100|t|
+1216|col_description|2|0|s|t|s|100|t|
+1285|quote_literal|1|0|s|t|s|1|f|select pg_catalog.quote_literal($1::pg_catalog.text)
+1290|quote_nullable|1|0|s|f|s|1|f|select pg_catalog.quote_nullable($1::pg_catalog.text)
+1296|timedate_pl|2|0|i|t|s|1|t|
+1298|timetzdate_pl|2|0|i|t|s|1|t|
+1305|overlaps|4|0|s|f|s|1|t|
+1306|overlaps|4|0|s|f|s|1|t|
+1307|overlaps|4|0|s|f|s|1|t|
+1309|overlaps|4|0|i|f|s|1|t|
+1310|overlaps|4|0|i|f|s|1|t|
+1311|overlaps|4|0|i|f|s|1|t|
+1348|obj_description|1|0|s|t|s|100|t|
+1384|date_part|2|0|i|t|s|1|t|
+1386|age|1|0|s|t|s|1|t|
+1426|path_contain_pt|2|0|i|t|s|1|t|
+1481|log10|1|0|i|t|s|1|t|
+1708|round|1|0|i|t|s|1|t|
+1710|trunc|1|0|i|t|s|1|t|
+1741|log|1|0|i|t|s|1|t|
+1810|bit_length|1|0|i|t|s|1|t|
+1811|bit_length|1|0|i|t|s|1|t|
+1812|bit_length|1|0|i|t|s|1|t|
+1848|interval_pl_time|2|0|i|t|s|1|t|
+1993|shobj_description|2|0|s|t|s|100|t|
+2003|textanycat|2|0|s|t|s|1|f|select $1 operator(pg_catalog.||) $2::pg_catalog.text
+2004|anytextcat|2|0|s|t|s|1|f|select $1::pg_catalog.text operator(pg_catalog.||) $2
+2042|overlaps|4|0|i|f|s|1|t|
+2043|overlaps|4|0|i|f|s|1|t|
+2044|overlaps|4|0|i|f|s|1|t|
+2059|age|1|0|s|t|s|1|t|
+2074|substring|3|0|i|t|s|1|t|
+2325|pg_relation_size|1|0|v|t|s|1|t|
+2546|interval_pl_date|2|0|i|t|s|1|t|
+2547|interval_pl_timetz|2|0|i|t|s|1|t|
+2548|interval_pl_timestamp|2|0|i|t|s|1|t|
+2549|interval_pl_timestamptz|2|0|s|t|s|1|t|
+2550|integer_pl_date|2|0|i|t|s|1|t|
+2631|int8pl_inet|2|0|i|t|s|1|t|
+2932|xpath|2|0|i|t|s|1|t|
+3050|xpath_exists|2|0|i|t|s|1|t|
+3935|pg_sleep_for|1|0|v|t|s|1|t|
+3936|pg_sleep_until|1|0|v|t|s|1|t|
+5023|numeric_pl_pg_lsn|2|0|i|t|s|1|t|
+6183|ts_debug|2|0|s|t|s|100|t|
+6184|ts_debug|1|0|s|t|s|100|t|

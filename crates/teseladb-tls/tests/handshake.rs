@@ -8,7 +8,7 @@ use teseladb_crypto::ec::NamedCurve;
 use teseladb_tls::suites::{CipherSuite, NamedGroup};
 use teseladb_tls::{
     Alert, CertifiedKey, ClientAuth, ClientConfig, Connection, ENTROPY_LEN, Error, ServerConfig,
-    SniIdentity, Ticket, Trust, name_matches,
+    SniIdentity, Ticket, Trust, Verify, name_matches,
 };
 use teseladb_x509::ext::GeneralName;
 use teseladb_x509::generate::{self, CertificateParams};
@@ -393,4 +393,21 @@ fn a_wildcard_covers_one_label_and_case_does_not_count() {
     assert!(!name_matches("*.db.example.test", ".db.example.test"));
     assert!(name_matches("Node1.Cluster.test", HOST));
     assert!(!name_matches("node2.cluster.test", HOST));
+}
+
+#[test]
+fn a_client_checks_what_it_was_told_to() {
+    let p = pki(3);
+    let with = |ca: &Pki, verify| ClientConfig { verify, ..client_config(ca) };
+    // Without the name, the chain still has to be that of the anchor.
+    let (_, _, r) = connect(with(&p, Verify::Chain), server_config(&p), "other.test", None);
+    assert_eq!(r, (Ok(()), Ok(())));
+    let (_, _, r) = connect(with(&pki(4), Verify::Chain), server_config(&p), HOST, None);
+    assert_eq!(r.0, Err(Error::Certificate(teseladb_x509::Error::UnknownIssuer)));
+    // Without anything, the certificate is there for whoever wants to look at it.
+    let nothing = with(&pki(4), Verify::Nothing);
+    let (mut c, mut s, r) = connect(nothing, server_config(&p), "other.test", None);
+    assert_eq!(r, (Ok(()), Ok(())));
+    assert_eq!(c.peer_certificates().len(), 1);
+    exchange(&mut c, &mut s);
 }

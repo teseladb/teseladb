@@ -127,6 +127,16 @@ impl Collation {
         }
     }
 
+    /// The sort key of a string with a script reordering in the place of the one of the locale's tailoring; `None` leaves the
+    /// scripts in the order of the root.
+    pub fn sort_key_reordered(&self, s: &str, reorder: Option<&Reordering>) -> Vec<u8> {
+        let (root, cps) = (root::root(), s.chars().map(u32::from).collect::<Vec<_>>());
+        match self.tailoring {
+            Some(id) => self.sort_key_in(tailoring::mappings(id), root, reorder, &cps),
+            None => self.sort_key_in(root, root, reorder, &cps),
+        }
+    }
+
     /// The sort key of code points with the elements of `mappings` (the root or a tailoring over
     /// `root`) and a script reordering.
     pub fn sort_key_in<M: Mappings<Element = Ce>>(

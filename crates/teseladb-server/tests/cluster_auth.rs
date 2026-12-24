@@ -163,6 +163,8 @@ fn the_start_checks_the_key_file_and_warns() {
             "0",
             "--sql-port",
             "0",
+            "--bi-port",
+            "0",
             "--flight-port",
             "0",
             "--logpath",

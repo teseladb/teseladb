@@ -1,0 +1,542 @@
+CREATE ROLE regress_regrole_test;
+%=
+%%
+SELECT regoper('||/');
+%=
+||/
+%%
+SELECT regoperator('+(int4,int4)');
+%=
++(integer,integer)
+%%
+SELECT regproc('now');
+%=
+now
+%%
+SELECT regprocedure('abs(numeric)');
+%=
+abs(numeric)
+%%
+SELECT regclass('pg_class');
+%=
+pg_class
+%%
+SELECT regtype('int4');
+%=
+integer
+%%
+SELECT regcollation('"POSIX"');
+%=
+"POSIX"
+%%
+SELECT to_regoper('||/');
+%=
+||/
+%%
+SELECT to_regoperator('+(int4,int4)');
+%=
++(integer,integer)
+%%
+SELECT to_regproc('now');
+%=
+now
+%%
+SELECT to_regprocedure('abs(numeric)');
+%=
+abs(numeric)
+%%
+SELECT to_regclass('pg_class');
+%=
+pg_class
+%%
+SELECT to_regtype('int4');
+%=
+integer
+%%
+SELECT to_regcollation('"POSIX"');
+%=
+"POSIX"
+%%
+SELECT regoper('pg_catalog.||/');
+%=
+||/
+%%
+SELECT regoperator('pg_catalog.+(int4,int4)');
+%=
++(integer,integer)
+%%
+SELECT regproc('pg_catalog.now');
+%=
+now
+%%
+SELECT regprocedure('pg_catalog.abs(numeric)');
+%=
+abs(numeric)
+%%
+SELECT regclass('pg_catalog.pg_class');
+%=
+pg_class
+%%
+SELECT regtype('pg_catalog.int4');
+%=
+integer
+%%
+SELECT regcollation('pg_catalog."POSIX"');
+%=
+"POSIX"
+%%
+SELECT to_regoper('pg_catalog.||/');
+%=
+||/
+%%
+SELECT to_regproc('pg_catalog.now');
+%=
+now
+%%
+SELECT to_regprocedure('pg_catalog.abs(numeric)');
+%=
+abs(numeric)
+%%
+SELECT to_regclass('pg_catalog.pg_class');
+%=
+pg_class
+%%
+SELECT to_regtype('pg_catalog.int4');
+%=
+integer
+%%
+SELECT to_regcollation('pg_catalog."POSIX"');
+%=
+"POSIX"
+%%
+SELECT regrole('regress_regrole_test');
+%=
+regress_regrole_test
+%%
+SELECT regrole('"regress_regrole_test"');
+%=
+regress_regrole_test
+%%
+SELECT regnamespace('pg_catalog');
+%=
+pg_catalog
+%%
+SELECT regnamespace('"pg_catalog"');
+%=
+pg_catalog
+%%
+SELECT regdatabase('template1');
+%=
+template1
+%%
+SELECT regdatabase('"template1"');
+%=
+template1
+%%
+SELECT to_regrole('regress_regrole_test');
+%=
+regress_regrole_test
+%%
+SELECT to_regrole('"regress_regrole_test"');
+%=
+regress_regrole_test
+%%
+SELECT to_regnamespace('pg_catalog');
+%=
+pg_catalog
+%%
+SELECT to_regnamespace('"pg_catalog"');
+%=
+pg_catalog
+%%
+SELECT to_regdatabase('template1');
+%=
+template1
+%%
+SELECT to_regdatabase('"template1"');
+%=
+template1
+%%
+SELECT regproc('-')::oid;
+%=
+0
+%%
+SELECT regprocedure('-')::oid;
+%=
+0
+%%
+SELECT regclass('-')::oid;
+%=
+0
+%%
+SELECT regcollation('-')::oid;
+%=
+0
+%%
+SELECT regtype('-')::oid;
+%=
+0
+%%
+SELECT regconfig('-')::oid;
+%=
+0
+%%
+SELECT regdictionary('-')::oid;
+%=
+0
+%%
+SELECT regrole('-')::oid;
+%=
+0
+%%
+SELECT regnamespace('-')::oid;
+%=
+0
+%%
+SELECT regdatabase('-')::oid;
+%=
+0
+%%
+SELECT to_regproc('-')::oid;
+%=
+0
+%%
+SELECT to_regprocedure('-')::oid;
+%=
+0
+%%
+SELECT to_regclass('-')::oid;
+%=
+0
+%%
+SELECT to_regcollation('-')::oid;
+%=
+0
+%%
+SELECT to_regtype('-')::oid;
+%=
+0
+%%
+SELECT to_regrole('-')::oid;
+%=
+0
+%%
+SELECT to_regnamespace('-')::oid;
+%=
+0
+%%
+SELECT to_regdatabase('-')::oid;
+%=
+0
+%%
+CREATE TABLE regrole_test (rolid OID DEFAULT 'regress_regrole_test'::regrole);
+%=
+!0A000 constant of the type regrole cannot be used here
+%%
+CREATE TABLE regdatabase_test (datid OID DEFAULT 'template1'::regdatabase);
+%=
+!0A000 constant of the type regdatabase cannot be used here
+%%
+DROP ROLE regress_regrole_test;
+%=
+%%
+SELECT regoper('||//');
+%=
+!42883 operator does not exist: ||//
+%%
+SELECT regoperator('++(int4,int4)');
+%=
+!42883 operator does not exist: ++(int4,int4)
+%%
+SELECT regproc('know');
+%=
+!42883 function "know" does not exist
+%%
+SELECT regprocedure('absinthe(numeric)');
+%=
+!42883 function "absinthe(numeric)" does not exist
+%%
+SELECT regclass('pg_classes');
+%=
+!42P01 relation "pg_classes" does not exist
+%%
+SELECT regtype('int3');
+%=
+!42704 type "int3" does not exist
+%%
+SELECT regoper('ng_catalog.||/');
+%=
+!42883 operator does not exist: ng_catalog.||/
+%%
+SELECT regoperator('ng_catalog.+(int4,int4)');
+%=
+!42883 operator does not exist: ng_catalog.+(int4,int4)
+%%
+SELECT regproc('ng_catalog.now');
+%=
+!42883 function "ng_catalog.now" does not exist
+%%
+SELECT regprocedure('ng_catalog.abs(numeric)');
+%=
+!42883 function "ng_catalog.abs(numeric)" does not exist
+%%
+SELECT regclass('ng_catalog.pg_class');
+%=
+!42P01 relation "ng_catalog.pg_class" does not exist
+%%
+SELECT regtype('ng_catalog.int4');
+%=
+!3F000 schema "ng_catalog" does not exist
+%%
+SELECT regcollation('ng_catalog."POSIX"');
+%=
+!42704 collation "ng_catalog.POSIX" for encoding "UTF8" does not exist
+%%
+SELECT regrole('regress_regrole_test');
+%=
+!42704 role "regress_regrole_test" does not exist
+%%
+SELECT regrole('"regress_regrole_test"');
+%=
+!42704 role "regress_regrole_test" does not exist
+%%
+SELECT regrole('Nonexistent');
+%=
+!42704 role "nonexistent" does not exist
+%%
+SELECT regrole('"Nonexistent"');
+%=
+!42704 role "Nonexistent" does not exist
+%%
+SELECT regrole('foo.bar');
+%=
+!42602 invalid name syntax
+%%
+SELECT regnamespace('Nonexistent');
+%=
+!3F000 schema "nonexistent" does not exist
+%%
+SELECT regnamespace('"Nonexistent"');
+%=
+!3F000 schema "Nonexistent" does not exist
+%%
+SELECT regnamespace('foo.bar');
+%=
+!42602 invalid name syntax
+%%
+SELECT regdatabase('Nonexistent');
+%=
+!42704 database "nonexistent" does not exist
+%%
+SELECT regdatabase('"Nonexistent"');
+%=
+!42704 database "Nonexistent" does not exist
+%%
+SELECT regdatabase('foo.bar');
+%=
+!42602 invalid name syntax
+%%
+SELECT to_regoper('||//');
+%=
+<null>
+%%
+SELECT to_regoperator('++(int4,int4)');
+%=
+<null>
+%%
+SELECT to_regproc('know');
+%=
+<null>
+%%
+SELECT to_regprocedure('absinthe(numeric)');
+%=
+<null>
+%%
+SELECT to_regclass('pg_classes');
+%=
+<null>
+%%
+SELECT to_regtype('int3');
+%=
+<null>
+%%
+SELECT to_regcollation('notacollation');
+%=
+<null>
+%%
+SELECT to_regoper('ng_catalog.||/');
+%=
+<null>
+%%
+SELECT to_regoperator('ng_catalog.+(int4,int4)');
+%=
+<null>
+%%
+SELECT to_regproc('ng_catalog.now');
+%=
+<null>
+%%
+SELECT to_regprocedure('ng_catalog.abs(numeric)');
+%=
+<null>
+%%
+SELECT to_regclass('ng_catalog.pg_class');
+%=
+<null>
+%%
+SELECT to_regtype('ng_catalog.int4');
+%=
+<null>
+%%
+SELECT to_regcollation('ng_catalog."POSIX"');
+%=
+<null>
+%%
+SELECT to_regrole('regress_regrole_test');
+%=
+<null>
+%%
+SELECT to_regrole('"regress_regrole_test"');
+%=
+<null>
+%%
+SELECT to_regrole('foo.bar');
+%=
+<null>
+%%
+SELECT to_regrole('Nonexistent');
+%=
+<null>
+%%
+SELECT to_regrole('"Nonexistent"');
+%=
+<null>
+%%
+SELECT to_regrole('foo.bar');
+%=
+<null>
+%%
+SELECT to_regnamespace('Nonexistent');
+%=
+<null>
+%%
+SELECT to_regnamespace('"Nonexistent"');
+%=
+<null>
+%%
+SELECT to_regnamespace('foo.bar');
+%=
+<null>
+%%
+SELECT to_regdatabase('Nonexistent');
+%=
+<null>
+%%
+SELECT to_regdatabase('"Nonexistent"');
+%=
+<null>
+%%
+SELECT to_regdatabase('foo.bar');
+%=
+<null>
+%%
+SELECT to_regtypemod('text');
+%=
+-1
+%%
+SELECT to_regtypemod('timestamp(4)');
+%=
+4
+%%
+SELECT to_regtypemod('no_such_type(4)');
+%=
+<null>
+%%
+SELECT format_type(to_regtype('varchar(32)'), to_regtypemod('varchar(32)'));
+%=
+character varying(32)
+%%
+SELECT format_type(to_regtype('bit'), to_regtypemod('bit'));
+%=
+bit(1)
+%%
+SELECT format_type(to_regtype('"bit"'), to_regtypemod('"bit"'));
+%=
+"bit"
+%%
+SELECT * FROM pg_input_error_info('ng_catalog.pg_class', 'regclass');
+%=
+relation "ng_catalog.pg_class" does not exist|<null>|<null>|42P01
+%%
+SELECT pg_input_is_valid('ng_catalog."POSIX"', 'regcollation');
+%=
+f
+%%
+SELECT * FROM pg_input_error_info('no_such_config', 'regconfig');
+%=
+text search configuration "no_such_config" does not exist|<null>|<null>|42704
+%%
+SELECT * FROM pg_input_error_info('no_such_dictionary', 'regdictionary');
+%=
+text search dictionary "no_such_dictionary" does not exist|<null>|<null>|42704
+%%
+SELECT * FROM pg_input_error_info('Nonexistent', 'regnamespace');
+%=
+schema "nonexistent" does not exist|<null>|<null>|3F000
+%%
+SELECT * FROM pg_input_error_info('ng_catalog.||/', 'regoper');
+%=
+operator does not exist: ng_catalog.||/|<null>|<null>|42883
+%%
+SELECT * FROM pg_input_error_info('-', 'regoper');
+%=
+more than one operator named -|<null>|<null>|42725
+%%
+SELECT * FROM pg_input_error_info('ng_catalog.+(int4,int4)', 'regoperator');
+%=
+operator does not exist: ng_catalog.+(int4,int4)|<null>|<null>|42883
+%%
+SELECT * FROM pg_input_error_info('-', 'regoperator');
+%=
+expected a left parenthesis|<null>|<null>|22P02
+%%
+SELECT * FROM pg_input_error_info('ng_catalog.now', 'regproc');
+%=
+function "ng_catalog.now" does not exist|<null>|<null>|42883
+%%
+SELECT * FROM pg_input_error_info('ng_catalog.abs(numeric)', 'regprocedure');
+%=
+function "ng_catalog.abs(numeric)" does not exist|<null>|<null>|42883
+%%
+SELECT * FROM pg_input_error_info('ng_catalog.abs(numeric', 'regprocedure');
+%=
+expected a right parenthesis|<null>|<null>|22P02
+%%
+SELECT * FROM pg_input_error_info('regress_regrole_test', 'regrole');
+%=
+role "regress_regrole_test" does not exist|<null>|<null>|42704
+%%
+SELECT * FROM pg_input_error_info('no_such_type', 'regtype');
+%=
+type "no_such_type" does not exist|<null>|<null>|42704
+%%
+SELECT * FROM pg_input_error_info('Nonexistent', 'regdatabase');
+%=
+database "nonexistent" does not exist|<null>|<null>|42704
+%%
+SELECT * FROM pg_input_error_info('incorrect type name syntax', 'regtype');
+%=
+!42601 syntax error at or near "type"
+%%
+SELECT * FROM pg_input_error_info('numeric(1,2,3)', 'regtype');
+%=
+!22023 invalid NUMERIC type modifier
+%%
+SELECT * FROM pg_input_error_info('way.too.many.names', 'regtype');
+%=
+!42601 improper qualified name (too many dotted names): way.too.many.names
+%%
+SELECT * FROM pg_input_error_info('no_such_catalog.schema.name', 'regtype');
+%=
+!0A000 cross-database references are not implemented: no_such_catalog.schema.name
+%%

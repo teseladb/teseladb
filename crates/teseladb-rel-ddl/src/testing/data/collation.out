@@ -1,0 +1,180 @@
+> \role g_c
+> grant usage on schema lane to g_c;
+> create collation b1 (provider = builtin, locale = "C");
+> create collation b2 (provider = builtin);
+ERROR:  parameter "locale" must be specified
+> create collation b2 (provider = builtin, locale = "en_US");
+ERROR:  invalid locale name "en_US" for builtin provider
+> create collation b2 (provider = builtin, lc_ctype = "C", lc_collate = "C");
+ERROR:  parameter "locale" must be specified
+> create collation b2 (provider = builtin, locale = 'C.UTF8');
+> create collation b3 (provider = builtin, locale = 'PG_UNICODE_FAST');
+> create collation m1 from "C";
+> create collation m2 (lc_collate = "POSIX", lc_ctype = "POSIX");
+> create collation m3 from "default";
+ERROR:  collation "default" cannot be copied
+> create collation m3 from nonsense;
+ERROR:  collation "nonsense" for encoding "UTF8" does not exist
+> create collation m3 ("Lc_Collate" = "POSIX", "Lc_Ctype" = "POSIX");
+ERROR:  collation attribute "Lc_Collate" not recognized
+> create collation m3 (lc_collate = 'C');
+ERROR:  parameter "lc_ctype" must be specified
+> create collation m3 (lc_ctype = 'C');
+ERROR:  parameter "lc_collate" must be specified
+> create collation m3 ();
+ERROR:  syntax error at or near ")"
+> create collation m3 (locale = 'C');
+> create collation m4 (locale = 'nonsense');
+ERROR:  could not create locale "nonsense": No such file or directory
+DETAIL:  The operating system could not find any locale data for the locale name "nonsense".
+> create collation m4 (locale = 'nonsense.ISO8859-1');
+ERROR:  could not create locale "nonsense.ISO8859-1": No such file or directory
+DETAIL:  The operating system could not find any locale data for the locale name "nonsense.ISO8859-1".
+> create collation m4 (locale = 'C', provider = nope);
+ERROR:  unrecognized collation provider: nope
+> create collation m4 (locale = 'C', deterministic = false);
+ERROR:  nondeterministic collations not supported with this provider
+> create collation m4 (locale = 'C', rules = '&a < g');
+ERROR:  ICU rules cannot be specified unless locale provider is ICU
+> create collation m4 (locale = 'C', deterministic = nope);
+ERROR:  deterministic requires a Boolean value
+> create collation m4 (provider = builtin, locale = 'C', rules = '&a < g');
+ERROR:  ICU rules cannot be specified unless locale provider is ICU
+> create table t23 (f1 text collate m2);
+> drop collation m2;
+ERROR:  cannot drop collation m2 because other objects depend on it
+DETAIL:  column f1 of table t23 depends on collation m2
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+> create collation d (lc_collate = "POSIX", lc_collate = "NONSENSE", lc_ctype = "POSIX");
+ERROR:  conflicting or redundant options
+> create collation d (provider = icu, provider = nonsense, lc_collate = "POSIX", lc_ctype = "POSIX");
+ERROR:  conflicting or redundant options
+> create collation d (locale = '', locale = "NONSENSE");
+ERROR:  conflicting or redundant options
+> create collation d (deterministic = true, deterministic = nonsense, locale = '');
+ERROR:  conflicting or redundant options
+> create collation d (version = '1', version = "NONSENSE", locale = '');
+ERROR:  conflicting or redundant options
+> create collation d (lc_collate = "POSIX", lc_ctype = "POSIX", locale = '');
+ERROR:  conflicting or redundant options
+DETAIL:  LOCALE cannot be specified together with LC_COLLATE or LC_CTYPE.
+> create collation d (lc_ctype = "POSIX", locale = '');
+ERROR:  conflicting or redundant options
+DETAIL:  LOCALE cannot be specified together with LC_COLLATE or LC_CTYPE.
+> create collation d (from = "C", version = "1");
+ERROR:  conflicting or redundant options
+DETAIL:  FROM cannot be specified together with any other options.
+> create collation i1 (provider = icu, lc_collate = 'en_US.utf8');
+ERROR:  parameter "locale" must be specified
+> create collation i1 (provider = icu, locale = 'en_US');
+NOTICE:  using standard form "en-US" for ICU locale "en_US"
+> create collation i1 (provider = icu, locale = 'en-US');
+ERROR:  collation "i1" already exists
+> create collation i1 from "C";
+ERROR:  collation "i1" already exists
+> create collation if not exists i1 (provider = icu, locale = 'en-US');
+NOTICE:  collation "i1" already exists, skipping
+> create collation if not exists m1 from "C";
+NOTICE:  collation "m1" already exists, skipping
+> create collation if not exists b2 (provider = builtin, locale = 'C.UTF-8');
+NOTICE:  collation "b2" for encoding "UTF8" already exists, skipping
+> create collation b2 (provider = icu, locale = 'en');
+ERROR:  collation "b2" already exists
+> create collation if not exists b2 (provider = icu, locale = 'en');
+NOTICE:  collation "b2" already exists, skipping
+> create collation b2 (provider = builtin, locale = 'C.UTF-8');
+ERROR:  collation "b2" for encoding "UTF8" already exists
+> create collation i2 (provider = icu, locale = 'nonsense-nowhere');
+WARNING:  ICU locale "nonsense-nowhere" has unknown language "nonsense"
+HINT:  To disable ICU locale validation, set the parameter "icu_validation_level" to "disabled".
+> create collation i3 (provider = icu, locale = '@colStrength=primary;nonsense=yes');
+WARNING:  could not convert locale name "@colStrength=primary;nonsense=yes" to language tag: U_ILLEGAL_ARGUMENT_ERROR
+> create collation i4 (provider = icu, locale = '@colStrength=bogus');
+NOTICE:  using standard form "und-u-ks-bogus" for ICU locale "@colStrength=bogus"
+ERROR:  could not open collator for locale "und-u-ks-bogus": U_ILLEGAL_ARGUMENT_ERROR
+> create collation i4 (provider = icu, locale = '@colHiraganaQuaternary=yes');
+NOTICE:  using standard form "und-u-kh" for ICU locale "@colHiraganaQuaternary=yes"
+ERROR:  could not open collator for locale "und-u-kh": U_UNSUPPORTED_ERROR
+> create collation i5 (provider = icu, locale = '@colStrength=secondary', deterministic = false);
+NOTICE:  using standard form "und-u-ks-level2" for ICU locale "@colStrength=secondary"
+> create collation i6 (provider = icu, locale = 'en-u-ks-level1', deterministic = false);
+> create collation i7 from "en-x-icu";
+> create collation i8 (provider = icu, locale = 'en-US-x-icu');
+> create collation "en-US-x-icu" (provider = icu, locale = 'en-US');
+> select collname, collprovider, collisdeterministic, collencoding, collcollate, collctype, colllocale, collversion is not null, collowner = (select oid from pg_authid where rolname = current_user) from pg_collation where collnamespace = 'lane'::regnamespace order by collname collate "C";
+b1|b|t|-1|||C|t|t
+b2|b|t|6|||C.UTF-8|t|t
+b3|b|t|6|||PG_UNICODE_FAST|t|t
+en-US-x-icu|i|t|-1|||en-US|t|t
+i1|i|t|-1|||en-US|t|t
+i2|i|t|-1|||nonsense-nowhere|t|t
+i3|i|t|-1|||@colStrength=primary;nonsense=yes|t|t
+i5|i|f|-1|||und-u-ks-level2|t|t
+i6|i|f|-1|||en-u-ks-level1|t|t
+i7|i|t|-1|||en|t|t
+i8|i|t|-1|||en-US-x-icu|t|t
+m1|c|t|-1|C|C||f|t
+m2|c|t|6|POSIX|POSIX||f|t
+m3|c|t|6|C|C||f|t
+> select 'abc' collate i5 = 'ABC' as same, 'abc' collate i1 = 'ABC' as other;
+t|f
+> select 'b' collate b1 < 'A', 'b' collate i1 < 'A';
+f|f
+> alter collation i1 refresh version;
+NOTICE:  version has not changed
+> alter collation m1 refresh version;
+NOTICE:  version has not changed
+> alter collation "default" refresh version;
+ERROR:  cannot refresh version of default collation
+HINT:  Use ALTER DATABASE ... REFRESH COLLATION VERSION instead.
+> alter collation nope refresh version;
+ERROR:  collation "nope" for encoding "UTF8" does not exist
+> select pg_collation_actual_version((select oid from pg_collation where collname = 'b1')), pg_collation_actual_version((select oid from pg_collation where collname = 'm1')) is null, pg_collation_actual_version((select oid from pg_collation where collname = 'i1')) is not null;
+1|t|t
+> select pg_collation_actual_version(100);
+1
+> select pg_collation_actual_version(7);
+ERROR:  collation with OID 7 does not exist
+> alter collation i7 rename to i1;
+ERROR:  collation "i1" already exists in schema "lane"
+> alter collation i7 rename to m1;
+ERROR:  collation "m1" already exists in schema "lane"
+> alter collation i7 rename to i9;
+> comment on collation i9 is 'English';
+> select description from pg_description where classoid = 'pg_collation'::regclass and objoid = (select oid from pg_collation where collname = 'i9');
+English
+> select count(*) from pg_depend where classid = 'pg_collation'::regclass and objid = (select oid from pg_collation where collname = 'i9');
+1
+> \as g_c
+> create collation c1 from "C";
+ERROR:  permission denied for schema lane
+> alter collation i9 refresh version;
+ERROR:  must be owner of collation i9
+> drop collation i9;
+ERROR:  must be owner of collation i9
+> select pg_import_system_collations('lane'::regnamespace);
+ERROR:  must be superuser to import system collations
+> \as
+> alter collation i9 owner to g_c;
+> select pg_import_system_collations(7);
+ERROR:  schema with OID 7 does not exist
+> select pg_import_system_collations('pg_catalog'::regnamespace);
+0
+> drop collation i9, i1, m1;
+> drop collation if exists i9;
+NOTICE:  collation "i9" does not exist, skipping
+> drop collation i9;
+ERROR:  collation "i9" for encoding "UTF8" does not exist
+> drop collation m2 cascade;
+NOTICE:  drop cascades to column f1 of table t23
+> select collname, collprovider, collisdeterministic, collencoding, collcollate, collctype, colllocale, collversion is not null, collowner = (select oid from pg_authid where rolname = current_user) from pg_collation where collnamespace = 'lane'::regnamespace order by collname collate "C";
+b1|b|t|-1|||C|t|t
+b2|b|t|6|||C.UTF-8|t|t
+b3|b|t|6|||PG_UNICODE_FAST|t|t
+en-US-x-icu|i|t|-1|||en-US|t|t
+i2|i|t|-1|||nonsense-nowhere|t|t
+i3|i|t|-1|||@colStrength=primary;nonsense=yes|t|t
+i5|i|f|-1|||und-u-ks-level2|t|t
+i6|i|f|-1|||en-u-ks-level1|t|t
+i8|i|t|-1|||en-US-x-icu|t|t
+m3|c|t|6|C|C||f|t

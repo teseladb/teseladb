@@ -1,0 +1,286 @@
+-- case
+function f(a int) returns int
+select a + 1
+call select * from f(1)
+=> ROW	2
+call select * from f(null)
+=> ROW	<null>
+call select f(2)
+=> ROW	3
+-- case
+function f(a int, b text) returns text
+select f.b || $1 || f.a
+call select f(7, 'x')
+=> ROW	x77
+-- case
+function f(a int) returns text
+select a
+call select f(7)
+=> ROW	7
+-- case
+function f(a text) returns int
+select a
+=> ERROR	42P13	return type mismatch in function declared to return integer	Actual return type is text.		SQL function "f"							
+-- case
+function f() returns int
+select 1, 2
+=> ERROR	42P13	return type mismatch in function declared to return integer	Final statement must return exactly one column.		SQL function "f"							
+-- case
+function f() returns int
+=> ERROR	42P13	return type mismatch in function declared to return integer	Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.		SQL function "f"							
+-- case
+function f() returns void
+call select f()
+=> ROW	<null>
+call select * from f()
+=> ROW	<null>
+-- case
+function f() returns void
+select 1
+call select f()
+=> ROW	<null>
+-- case
+function f(a int) returns int
+select 1; select a * 2;
+call select f(4)
+=> ROW	8
+-- case
+function f(a int) returns int
+select 1; select 10 / a
+call select f(5)
+=> ROW	2
+call select f(0)
+=> ERROR	22012	division by zero			SQL function "f" statement 2							
+-- case
+function f(a int) returns int
+select 10 / a; select 2
+call select f(0)
+=> ERROR	22012	division by zero			SQL function "f" statement 1							
+-- case
+function f() returns setof int
+values (1), (2), (null), (4)
+call select * from f()
+=> ROW	1
+=> ROW	2
+=> ROW	<null>
+=> ROW	4
+-- case
+function f() returns int
+values (1), (2)
+call select f()
+=> ROW	1
+call select * from f()
+=> ROW	1
+-- case
+function f(a int) returns int
+select 1 where a > 0
+call select f(1)
+=> ROW	1
+call select f(0)
+=> ROW	<null>
+-- case
+function f(a int) returns setof int
+select 1 where a > 0
+call select * from f(1)
+=> ROW	1
+call select * from f(0)
+-- case
+function f(a int, out b int, out c text)
+select a * 2, 'x' || a
+call select * from f(4)
+=> ROW	8	x4
+call select f(4)
+=> ROW	(8,x4)
+-- case
+function f(a int, out b int, out c text)
+select a * 2
+=> ERROR	42P13	return type mismatch in function declared to return record	Final statement returns too few columns.		SQL function "f"							
+-- case
+function f(a int, out b int, out c text)
+select a * 2, 'x', 3
+=> ERROR	42P13	return type mismatch in function declared to return record	Final statement returns too many columns.		SQL function "f"							
+-- case
+function f(a int, out b int, out c int)
+select a * 2, 'x' || a
+=> ERROR	42P13	return type mismatch in function declared to return record	Final statement returns text instead of integer at column 2.		SQL function "f"							
+-- case
+function f(a int, out b text, out c text)
+select a, 2
+call select * from f(4)
+=> ROW	4	2
+-- case
+function f(a int, out b int)
+select a * 2
+call select * from f(4)
+=> ROW	8
+-- case
+function f(a int, out b int, out c text) returns setof record
+values (a, 'x'), (a + 1, 'y')
+call select * from f(4)
+=> ROW	4	x
+=> ROW	5	y
+-- case
+function f(a anyelement) returns anyelement
+select a
+call select f(4)
+=> ROW	4
+call select f('x'::text)
+=> ROW	x
+-- case
+function f(a anyelement) returns anyarray
+select array[a, a]
+call select f(4)
+=> ROW	{4,4}
+call select f('x'::text)
+=> ROW	{x,x}
+-- case
+function f(a anyelement) returns anyelement
+select 'x'::text
+call select f('x'::text)
+=> ROW	x
+call select f(4)
+=> ERROR	42P13	return type mismatch in function declared to return integer	Actual return type is text.		SQL function "f" during inlining							
+-- case
+function f(a anyelement) returns int
+select b
+call select f(4)
+=> ERROR	42703	column "b" does not exist			SQL function "f" during inlining						9	\nselect b\n
+-- case
+function f(a int) returns int
+select b
+=> ERROR	42703	column "b" does not exist									9	\nselect b\n
+-- case
+function f(a int) returns int
+select g.a
+=> ERROR	42P01	missing FROM-clause entry for table "g"									9	\nselect g.a\n
+-- case
+function f(a int) returns int
+select $2
+=> ERROR	42P02	there is no parameter $2									9	\nselect $2\n
+-- case
+function f(a int) returns int
+select a +
+=> ERROR	42601	syntax error at end of input									13	\nselect a +\n
+-- case
+function f(a anyelement) returns int
+select a )
+=> ERROR	42601	syntax error at or near ")"									11	\nselect a )\n
+-- case
+function f() returns record
+select 1, 'x'
+call select * from f() as t(a int, b text)
+=> ROW	1	x
+call select * from f() as t(a int)
+=> ERROR	42P13	return type mismatch in function declared to return record	Final statement returns too many columns.		SQL function "f" statement 1							
+call select * from f() as t(a text, b text)
+=> ROW	1	x
+call select f()
+=> ROW	(1,x)
+-- case
+function f() returns setof record
+values (1, 'x'), (2, 'y')
+call select * from f() as t(a int, b text)
+=> ROW	1	x
+=> ROW	2	y
+-- case
+table tt(a int, b text)
+function f() returns tt
+select 1, 'a'
+call select * from f()
+=> ROW	1	a
+call select f()
+=> ROW	(1,a)
+-- case
+table tt(a int, b text)
+function f() returns tt
+select row(1, 'a')::tt
+call select * from f()
+=> ROW	1	a
+-- case
+table tt(a int, b text)
+function f(x tt) returns text
+select x.b
+call select f(row(1, 'a')::tt)
+=> ROW	a
+-- case
+table tt(a int, b text)
+function f(x tt) returns text
+select f.x.b || x.a
+call select f(row(1, 'a')::tt)
+=> ROW	a1
+-- case
+table tt(a int, b text)
+function f(x tt) returns int
+select x.c
+=> ERROR	42P01	missing FROM-clause entry for table "x"									9	\nselect x.c\n
+-- case
+table tt(a int, b text)
+function f() returns tt
+select 1
+=> ERROR	42P13	return type mismatch in function declared to return tt	Final statement returns too few columns.		SQL function "f"							
+-- case
+table tt(a int, b text)
+function f() returns setof tt
+values (1, 'a'), (2, null)
+call select * from f()
+=> ROW	1	a
+=> ROW	2	<null>
+-- case
+function g(a int) returns int
+select 1; select 1 / a
+function f(a int) returns int
+select 1; select g(a) + 1
+call select f(1)
+=> ROW	2
+call select f(0)
+=> ERROR	22012	division by zero			SQL function "g" statement 2\nSQL function "f" statement 2							
+-- case
+function f() returns int
+commit; select 1
+call select f()
+=> ERROR	0A000	COMMIT is not allowed in an SQL function			SQL function "f" statement 1							
+-- case
+table tt(a int, b text)
+function f() returns int stable
+insert into tt values (1, 'a'); select 1
+call select f()
+=> ERROR	0A000	INSERT is not allowed in a non-volatile function			SQL function "f" statement 1							
+-- case
+table tt(a int, b text)
+function f() returns int
+insert into tt values (1, 'a'); select 1
+call select f()
+=> ROW	1
+-- case
+table tt(a int, b text)
+function f() returns int
+insert into tt values (1, 'a')
+=> ERROR	42P13	return type mismatch in function declared to return integer	Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.		SQL function "f"							
+-- case
+function f(a cstring) returns int
+select 1
+=> ERROR	42P13	SQL functions cannot have arguments of type cstring										
+-- case
+function f() returns cstring
+select 1
+=> ERROR	42P13	SQL functions cannot return type cstring										
+-- case
+function f() returns trigger
+select 1
+=> ERROR	42P13	SQL functions cannot return type trigger										
+-- case
+function f(a anyelement) returns anyelement
+select 1; select 'x'::text
+call select f(4)
+=> ERROR	42P13	return type mismatch in function declared to return integer	Actual return type is text.		SQL function "f" statement 2							
+call select f('y'::text)
+=> ROW	x
+-- case
+function f(a anyelement) returns int
+select 1; select b
+call select f(4)
+=> ERROR	42703	column "b" does not exist			SQL function "f" statement 2						19	\nselect 1; select b\n
+-- case
+function f() returns setof void
+select 1
+call select * from f()

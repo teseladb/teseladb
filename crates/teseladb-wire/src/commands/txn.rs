@@ -981,7 +981,7 @@ fn run_command(
             };
             let coord = Coordinator::new(txn, (f.lsid, f.txn_number), read_ts, nanos(backend))
                 .with_budget(backend.txn_memory_budget());
-            let view = TxnView { own: Some(txn), known: BTreeMap::new() };
+            let view = TxnView { own: Some(txn), known: BTreeMap::new(), ..TxnView::default() };
             let started_ms = backend.now_ms();
             let run = Running {
                 txn_number: f.txn_number,

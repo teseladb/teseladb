@@ -47,6 +47,7 @@ fn record(txn: TxnId, status: TxnStatus) -> TxnRecord {
         commit_ts: ts(0),
         heartbeat_ts: ts(100),
         spans: vec![(b"\x01a".to_vec(), b"\x01b".to_vec())],
+        sql: None,
     }
 }
 
@@ -55,7 +56,7 @@ fn latest_value(ts_: u64) -> Latest {
 }
 
 fn latest_intent(txn: TxnId, ts_: u64) -> Latest {
-    let value = Intent { txn, record_key: record_key(txn), op: put(b"x") }.encode();
+    let value = Intent { txn, record_key: record_key(txn), op: put(b"x"), rows: None }.encode();
     Latest { ts: ts(ts_), intent: true, value }
 }
 
@@ -87,10 +88,10 @@ fn records_and_intents_round_trip_and_reject_garbage() {
     bad[1 + 16 + 16 + 8] = 9;
     assert!(TxnRecord::decode(&bad).is_err(), "unknown status");
     for op in [put(b"v"), IntentOp::Delete] {
-        let i = Intent { txn: T2, record_key: record_key(T2), op };
+        let i = Intent { txn: T2, record_key: record_key(T2), op, rows: None };
         assert_eq!(Intent::decode(&i.encode()).unwrap(), i);
     }
-    let mut bad = Intent { txn: T2, record_key: vec![], op: IntentOp::Delete }.encode();
+    let mut bad = Intent { txn: T2, record_key: vec![], op: IntentOp::Delete, rows: None }.encode();
     *bad.last_mut().unwrap() = 7;
     assert!(Intent::decode(&bad).is_err(), "unknown real kind");
 }

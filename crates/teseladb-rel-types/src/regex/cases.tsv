@@ -1,0 +1,696 @@
+(*)			C	!invalid regular expression: quantifier operand invalid
+abc	abc		C	=0	abc
+abc	abc	b	C	=0	abc
+abc	def		C	=0
+abc	def	b	C	=0
+abc	xyabxabce		C	=0	abc
+abc	xyabxabce	b	C	=0	abc
+a		qe	C	!invalid regular expression: invalid argument to regex function
+a		qa	C	!invalid regular expression: invalid argument to regex function
+a		qx	C	!invalid regular expression: invalid argument to regex function
+a		qn	C	!invalid regular expression: invalid argument to regex function
+a		ba	C	!invalid regular expression: invalid argument to regex function
+	a	0NS	C	=0REG_UUNSPECREG_UEMPTYMATCH	0 -1
+	a	0NSb	C	=0REG_UUNSPECREG_UEMPTYMATCH	0 -1
+a|	a	NS	C	=0REG_UUNSPECREG_UEMPTYMATCH	a
+a|b	a	-	C	=0	a
+a|b	b	-	C	=0	b
+a||b	b	NS	C	=0REG_UUNSPECREG_UEMPTYMATCH	b
+ab	ab		C	=0	ab
+ab	ab	b	C	=0	ab
+(a)e	ae	-	C	=1	aea
+(.)\\1e	abeaae	oPR	C	=1REG_UBACKREFREG_UNONPOSIX	aae
+\\(a\\)b	ab	b	C	=1	aba
+a((b)c)	abc	-	C	=2	abcbcb
+a(b)(c)	abc	-	C	=2	abcbc
+a(b		-	C	!invalid regular expression: parentheses () not balanced
+a\\(b		b	C	!invalid regular expression: parentheses () not balanced
+a)b	a)b	eU	C	=0REG_UPBOTCH	a)b
+a)b		-	C	!invalid regular expression: parentheses () not balanced
+a\\)b		b	C	!invalid regular expression: parentheses () not balanced
+a(?:b)c	abc	P	C	=0REG_UNONPOSIX	abc
+a(?:b)c		e	C	!invalid regular expression: quantifier operand invalid
+a()b	ab	0S	C	=1REG_UUNSPEC	0 11 0
+a(?:)b	ab	SP	C	=0REG_UNONPOSIXREG_UUNSPEC	ab
+a(|b)c	ac	0S	C	=1REG_UUNSPEC	0 11 0
+a(b|)c	abc	S	C	=1REG_UUNSPEC	abcb
+a.b	axb		C	=0	axb
+a.b	axb	b	C	=0	axb
+a.b	a\nb	n	C	=0
+a.b	a\nb	nb	C	=0
+a[bc]d	abd		C	=0	abd
+a[bc]d	abd	b	C	=0	abd
+a[bc]d	acd		C	=0	acd
+a[bc]d	acd	b	C	=0	acd
+a[bc]d	aed		C	=0
+a[bc]d	aed	b	C	=0
+a[^bc]d	abd		C	=0
+a[^bc]d	abd	b	C	=0
+a[^bc]d	aed		C	=0	aed
+a[^bc]d	aed	b	C	=0	aed
+a[^bc]d	a\nd	p	C	=0
+a[^bc]d	a\nd	pb	C	=0
+*		-	C	!invalid regular expression: quantifier operand invalid
+*	*	b	C	=0	*
+\\(*\\)	*	b	C	=1	**
+(*)		-	C	!invalid regular expression: quantifier operand invalid
+^*	*	b	C	=0	*
+^*		-	C	!invalid regular expression: quantifier operand invalid
+^b	^b		C	=0
+^b	^b	b	C	=0
+x^	x^	b	C	=0	x^
+x^	x	I	C	=0REG_UIMPOSSIBLE
+\n^	x\nb	n	C	=0	\n
+\\(^b\\)	^b	bS	C	=1REG_UUNSPEC
+(^b)	b	-	C	=1	bb
+x$	x		C	=0	x
+x$	x	b	C	=0	x
+\\(x$\\)	x	bS	C	=1REG_UUNSPEC	xx
+(x$)	x	-	C	=1	xx
+x$y	x$y	b	C	=0	x$y
+x$y	xy	I	C	=0REG_UIMPOSSIBLE
+x$\n	x\n	n	C	=0	x\n
++		-	C	!invalid regular expression: quantifier operand invalid
+?		-	C	!invalid regular expression: quantifier operand invalid
+x(\\w)(?=(\\1))		-	C	!invalid regular expression: invalid backreference number
+x(?=((foo)))	xfoo	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX	x
+a*	aa	N	C	=0REG_UEMPTYMATCH	aa
+a*	aa	Nb	C	=0REG_UEMPTYMATCH	aa
+a*	b	0N	C	=0REG_UEMPTYMATCH	0 -1
+a*	b	0Nb	C	=0REG_UEMPTYMATCH	0 -1
+a+	aa	-	C	=0	aa
+a?b	ab	-	C	=0	ab
+a?b	b	-	C	=0	b
+**		-	C	!invalid regular expression: quantifier operand invalid
+**	***	bN	C	=0REG_UEMPTYMATCH	***
+a**			C	!invalid regular expression: quantifier operand invalid
+a**		b	C	!invalid regular expression: quantifier operand invalid
+a**b			C	!invalid regular expression: quantifier operand invalid
+a**b		b	C	!invalid regular expression: quantifier operand invalid
+***			C	!invalid regular expression: quantifier operand invalid
+***		b	C	!invalid regular expression: quantifier operand invalid
+a++		-	C	!invalid regular expression: quantifier operand invalid
+a?+		-	C	!invalid regular expression: quantifier operand invalid
+a?*		-	C	!invalid regular expression: quantifier operand invalid
+a+*		-	C	!invalid regular expression: quantifier operand invalid
+a*+		-	C	!invalid regular expression: quantifier operand invalid
+.*b	aaabbb	b	C	=0	aaabbb
+.\\{1,10\\}	abcdef	bQ	C	=0REG_UBOUNDS	abcdef
+a{0,1}		NQ	C	=0REG_UBOUNDSREG_UEMPTYMATCH	
+a{0,1}	ac	NQ	C	=0REG_UBOUNDSREG_UEMPTYMATCH	a
+a{1,0}		-	C	!invalid regular expression: invalid repetition count(s)
+a{1,2,3}		-	C	!invalid regular expression: invalid repetition count(s)
+a{257}		-	C	!invalid regular expression: invalid repetition count(s)
+a{1000}		-	C	!invalid regular expression: invalid repetition count(s)
+a{1		-	C	!invalid regular expression: braces {} not balanced
+a{1n}		-	C	!invalid regular expression: invalid repetition count(s)
+a{b	a{b	BS	C	=0REG_UBRACESREG_UUNSPEC	a{b
+a{	a{	BS	C	=0REG_UBRACESREG_UUNSPEC	a{
+a\\{0,1\\}b	cb	bQ	C	=0REG_UBOUNDS	b
+a\\{0,1		b	C	!invalid regular expression: braces {} not balanced
+a{0,1\\		-	C	!invalid regular expression: invalid repetition count(s)
+a{0}b	ab	Q	C	=0REG_UBOUNDS	b
+a{0,0}b	ab	Q	C	=0REG_UBOUNDS	b
+a{0,1}b	ab	Q	C	=0REG_UBOUNDS	ab
+a{0,2}b	b	Q	C	=0REG_UBOUNDS	b
+a{0,2}b	aab	Q	C	=0REG_UBOUNDS	aab
+a{0,}b	aab	Q	C	=0REG_UBOUNDS	aab
+a{1,1}b	aab	Q	C	=0REG_UBOUNDS	ab
+a{1,3}b	aaaab	Q	C	=0REG_UBOUNDS	aaab
+a{1,3}b	b	Q	C	=0REG_UBOUNDS
+a{1,}b	aab	Q	C	=0REG_UBOUNDS	aab
+a{2,3}b	ab	Q	C	=0REG_UBOUNDS
+a{2,3}b	aaaab	Q	C	=0REG_UBOUNDS	aaab
+a{2,}b	ab	Q	C	=0REG_UBOUNDS
+a{2,}b	aaaab	Q	C	=0REG_UBOUNDS	aaaab
+a[bc]	ac		C	=0	ac
+a[bc]	ac	b	C	=0	ac
+a[-]	a-		C	=0	a-
+a[-]	a-	b	C	=0	a-
+a[[.-.]]	a-		C	=0	a-
+a[[.-.]]	a-	b	C	=0	a-
+a[[.zero.]]	a0	L	C	=0REG_ULOCALE	a0
+a[[.zero.]]	a0	Lb	C	=0REG_ULOCALE	a0
+a[[.zero.]-9]	a2	LM	C	=0REG_UUNPORTREG_ULOCALE	a2
+a[[.zero.]-9]	a2	LMb	C	=0REG_UUNPORTREG_ULOCALE	a2
+a[0-[.9.]]	a2	M	C	=0REG_UUNPORT	a2
+a[0-[.9.]]	a2	Mb	C	=0REG_UUNPORT	a2
+a[[=x=]]	ax	+L	C	=0REG_ULOCALE	ax
+a[[=x=]]	ax	+Lb	C	=0REG_ULOCALE	ax
+a[[=x=]]	ay	+L	C	=0REG_ULOCALE	ay
+a[[=x=]]	ay	+Lb	C	=0REG_ULOCALE	ay
+a[[=x=]]	az	+L	C	=0REG_ULOCALE
+a[[=x=]]	az	+Lb	C	=0REG_ULOCALE
+a[[=Y=]]	ay	iL	C	=0REG_ULOCALE	ay
+a[[=Y=]]	ay	iLb	C	=0REG_ULOCALE	ay
+a[[=Y=]]	ay	L	C	=0REG_ULOCALE
+a[[=Y=]]	ay	Lb	C	=0REG_ULOCALE
+a[0-[=x=]]			C	!invalid regular expression: invalid character range
+a[0-[=x=]]		b	C	!invalid regular expression: invalid character range
+a[[:digit:]]	a0	L	C	=0REG_ULOCALE	a0
+a[[:digit:]]	a0	Lb	C	=0REG_ULOCALE	a0
+a[[:woopsie:]]			C	!invalid regular expression: invalid character class
+a[[:woopsie:]]		b	C	!invalid regular expression: invalid character class
+a[[:digit:]]	ab	L	C	=0REG_ULOCALE
+a[[:digit:]]	ab	Lb	C	=0REG_ULOCALE
+a[0-[:digit:]]			C	!invalid regular expression: invalid character range
+a[0-[:digit:]]		b	C	!invalid regular expression: invalid character range
+[[:<:]]a	a	LP	C	=0REG_UNONPOSIXREG_ULOCALE	a
+[[:<:]]a	a	LPb	C	=0REG_UNONPOSIXREG_ULOCALE	a
+a[[:>:]]	a	LP	C	=0REG_UNONPOSIXREG_ULOCALE	a
+a[[:>:]]	a	LPb	C	=0REG_UNONPOSIXREG_ULOCALE	a
+a[[..]]b			C	!invalid regular expression: invalid collating element
+a[[..]]b		b	C	!invalid regular expression: invalid collating element
+a[[==]]b			C	!invalid regular expression: invalid collating element
+a[[==]]b		b	C	!invalid regular expression: invalid collating element
+a[[::]]b			C	!invalid regular expression: invalid character class
+a[[::]]b		b	C	!invalid regular expression: invalid character class
+a[[.a			C	!invalid regular expression: brackets [] not balanced
+a[[.a		b	C	!invalid regular expression: brackets [] not balanced
+a[[=a			C	!invalid regular expression: brackets [] not balanced
+a[[=a		b	C	!invalid regular expression: brackets [] not balanced
+a[[:a			C	!invalid regular expression: brackets [] not balanced
+a[[:a		b	C	!invalid regular expression: brackets [] not balanced
+a[			C	!invalid regular expression: brackets [] not balanced
+a[		b	C	!invalid regular expression: brackets [] not balanced
+a[b			C	!invalid regular expression: brackets [] not balanced
+a[b		b	C	!invalid regular expression: brackets [] not balanced
+a[b-			C	!invalid regular expression: brackets [] not balanced
+a[b-		b	C	!invalid regular expression: brackets [] not balanced
+a[b-c			C	!invalid regular expression: brackets [] not balanced
+a[b-c		b	C	!invalid regular expression: brackets [] not balanced
+a[b-c]	ab	M	C	=0REG_UUNPORT	ab
+a[b-c]	ab	Mb	C	=0REG_UUNPORT	ab
+a[b-b]	ab		C	=0	ab
+a[b-b]	ab	b	C	=0	ab
+a[1-2]	a2	M	C	=0REG_UUNPORT	a2
+a[1-2]	a2	Mb	C	=0REG_UUNPORT	a2
+a[c-b]			C	!invalid regular expression: invalid character range
+a[c-b]		b	C	!invalid regular expression: invalid character range
+a[a-b-c]			C	!invalid regular expression: invalid character range
+a[a-b-c]		b	C	!invalid regular expression: invalid character range
+a[--?]b	a?b	M	C	=0REG_UUNPORT	a?b
+a[--?]b	a?b	Mb	C	=0REG_UUNPORT	a?b
+a[---]b	a-b		C	=0	a-b
+a[---]b	a-b	b	C	=0	a-b
+a[]b]c	a]c		C	=0	a]c
+a[]b]c	a]c	b	C	=0	a]c
+a[\\]]b	a]b	EP	C	=0REG_UBBSREG_UNONPOSIX	a]b
+a[\\]]b	a]b	bE	C	=0REG_UBBS
+a[\\]]b	a\\]b	bE	C	=0REG_UBBS	a\\]b
+a[\\]]b	a\\]b	eE	C	=0REG_UBBS	a\\]b
+a[\\\\]b	a\\b	EP	C	=0REG_UBBSREG_UNONPOSIX	a\\b
+a[\\\\]b	a\\b	eE	C	=0REG_UBBS	a\\b
+a[\\\\]b	a\\b	bE	C	=0REG_UBBS	a\\b
+a[\\Z]b		-	C	!invalid regular expression: invalid escape \\ sequence
+a[[b]c	a[c		C	=0	a[c
+a[[b]c	a[c	b	C	=0	a[c
+^a	a		C	=0	a
+^a	a	b	C	=0	a
+^a	a	^	C	=0
+^a	a	^b	C	=0
+^	a	0N	C	=0REG_UEMPTYMATCH	0 -1
+^	a	0Nb	C	=0REG_UEMPTYMATCH	0 -1
+a$	aba	0	C	=0	2 2
+a$	aba	0b	C	=0	2 2
+a$	a	$	C	=0
+a$	a	$b	C	=0
+$	ab	0N	C	=0REG_UEMPTYMATCH	2 1
+$	ab	0Nb	C	=0REG_UEMPTYMATCH	2 1
+^a	a	n	C	=0	a
+^a	a	nb	C	=0	a
+^a	b\na	n	C	=0	a
+^a	b\na	nb	C	=0	a
+^a	a\na	0w	C	=0	0 0
+^a	a\na	0wb	C	=0	0 0
+^a	a\na	0n^	C	=0	2 2
+^a	a\na	0n^b	C	=0	2 2
+a$	a	n	C	=0	a
+a$	a	nb	C	=0	a
+a$	a\nb	n	C	=0	a
+a$	a\nb	nb	C	=0	a
+a$	a\na	0n	C	=0	0 0
+a$	a\na	0nb	C	=0	0 0
+^^	a	0N	C	=0REG_UEMPTYMATCH	0 -1
+^^	^	b	C	=0	^
+$$	a	0N	C	=0REG_UEMPTYMATCH	1 0
+$$	$	b	C	=0	$
+^$		N	C	=0REG_UEMPTYMATCH	
+^$		Nb	C	=0REG_UEMPTYMATCH	
+^$	a	N	C	=0REG_UEMPTYMATCH
+^$	a	Nb	C	=0REG_UEMPTYMATCH
+^$	a\n\nb	0nN	C	=0REG_UEMPTYMATCH	2 1
+^$	a\n\nb	0nNb	C	=0REG_UEMPTYMATCH	2 1
+$^		N	C	=0REG_UEMPTYMATCH	
+$^	$^	b	C	=0	$^
+\\Aa	a	P	C	=0REG_UNONPOSIX	a
+\\Aa	a	^P	C	=0REG_UNONPOSIX	a
+\\Aa	b\na	^nP	C	=0REG_UNONPOSIX
+a\\Z	a	P	C	=0REG_UNONPOSIX	a
+a\\Z	a	$P	C	=0REG_UNONPOSIX	a
+a\\Z	a\nb	$nP	C	=0REG_UNONPOSIX
+^*		-	C	!invalid regular expression: quantifier operand invalid
+$*		-	C	!invalid regular expression: quantifier operand invalid
+\\A*		-	C	!invalid regular expression: quantifier operand invalid
+\\Z*		-	C	!invalid regular expression: quantifier operand invalid
+[[:<:]]a	a	LP	C	=0REG_UNONPOSIXREG_ULOCALE	a
+[[:<:]]a	a	LPb	C	=0REG_UNONPOSIXREG_ULOCALE	a
+[[:<:]]a	-a	LP	C	=0REG_UNONPOSIXREG_ULOCALE	a
+[[:<:]]a	-a	LPb	C	=0REG_UNONPOSIXREG_ULOCALE	a
+[[:<:]]a	ba	LP	C	=0REG_UNONPOSIXREG_ULOCALE
+[[:<:]]a	ba	LPb	C	=0REG_UNONPOSIXREG_ULOCALE
+a[[:>:]]	a	LP	C	=0REG_UNONPOSIXREG_ULOCALE	a
+a[[:>:]]	a	LPb	C	=0REG_UNONPOSIXREG_ULOCALE	a
+a[[:>:]]	a-	LP	C	=0REG_UNONPOSIXREG_ULOCALE	a
+a[[:>:]]	a-	LPb	C	=0REG_UNONPOSIXREG_ULOCALE	a
+a[[:>:]]	ab	LP	C	=0REG_UNONPOSIXREG_ULOCALE
+a[[:>:]]	ab	LPb	C	=0REG_UNONPOSIXREG_ULOCALE
+\\<a	a	bLP	C	=0REG_UNONPOSIXREG_ULOCALE	a
+\\<a	ba	bLP	C	=0REG_UNONPOSIXREG_ULOCALE
+a\\>	a	bLP	C	=0REG_UNONPOSIXREG_ULOCALE	a
+a\\>	ab	bLP	C	=0REG_UNONPOSIXREG_ULOCALE
+\\ya	a	LP	C	=0REG_UNONPOSIXREG_ULOCALE	a
+\\ya	ba	LP	C	=0REG_UNONPOSIXREG_ULOCALE
+a\\y	a	LP	C	=0REG_UNONPOSIXREG_ULOCALE	a
+a\\y	ab	LP	C	=0REG_UNONPOSIXREG_ULOCALE
+a\\Y	ab	LP	C	=0REG_UNONPOSIXREG_ULOCALE	a
+a\\Y	a-	LP	C	=0REG_UNONPOSIXREG_ULOCALE
+a\\Y	a	LP	C	=0REG_UNONPOSIXREG_ULOCALE
+-\\Y	-a	LP	C	=0REG_UNONPOSIXREG_ULOCALE
+-\\Y	-%	LP	C	=0REG_UNONPOSIXREG_ULOCALE	-
+\\Y-	a-	LP	C	=0REG_UNONPOSIXREG_ULOCALE
+[[:<:]]*		-	C	!invalid regular expression: quantifier operand invalid
+[[:>:]]*		-	C	!invalid regular expression: quantifier operand invalid
+\\<*		b	C	!invalid regular expression: quantifier operand invalid
+\\>*		b	C	!invalid regular expression: quantifier operand invalid
+\\y*		-	C	!invalid regular expression: quantifier operand invalid
+\\Y*		-	C	!invalid regular expression: quantifier operand invalid
+\\ma	a	LP	C	=0REG_UNONPOSIXREG_ULOCALE	a
+\\ma	ba	LP	C	=0REG_UNONPOSIXREG_ULOCALE
+a\\M	a	LP	C	=0REG_UNONPOSIXREG_ULOCALE	a
+a\\M	ab	LP	C	=0REG_UNONPOSIXREG_ULOCALE
+\\Ma	a	ILP	C	=0REG_UNONPOSIXREG_ULOCALEREG_UIMPOSSIBLE
+a\\m	a	ILP	C	=0REG_UNONPOSIXREG_ULOCALEREG_UIMPOSSIBLE
+a\\db	a0b	LP	C	=0REG_UNONPOSIXREG_ULOCALE	a0b
+a\\db	axb	LP	C	=0REG_UNONPOSIXREG_ULOCALE
+a\\Db	a0b	LP	C	=0REG_UNONPOSIXREG_ULOCALE
+a\\Db	axb	LP	C	=0REG_UNONPOSIXREG_ULOCALE	axb
+a\\sb	a b	LP	C	=0REG_UNONPOSIXREG_ULOCALE	a b
+a\\sb	a\tb	LP	C	=0REG_UNONPOSIXREG_ULOCALE	a\tb
+a\\sb	a\nb	LP	C	=0REG_UNONPOSIXREG_ULOCALE	a\nb
+a\\sb	axb	LP	C	=0REG_UNONPOSIXREG_ULOCALE
+a\\Sb	axb	LP	C	=0REG_UNONPOSIXREG_ULOCALE	axb
+a\\Sb	a b	LP	C	=0REG_UNONPOSIXREG_ULOCALE
+a\\wb	axb	LP	C	=0REG_UNONPOSIXREG_ULOCALE	axb
+a\\wb	a-b	LP	C	=0REG_UNONPOSIXREG_ULOCALE
+a\\Wb	axb	LP	C	=0REG_UNONPOSIXREG_ULOCALE
+a\\Wb	a-b	LP	C	=0REG_UNONPOSIXREG_ULOCALE	a-b
+\\y\\w+z\\y	adze-guz	LP	C	=0REG_UNONPOSIXREG_ULOCALE	guz
+a[\\d]b	a1b	LPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	a1b
+a[\\s]b	a b	LPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	a b
+a[\\w]b	axb	LPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	axb
+[\\w-~]*	ab01_~-`**	LNPSE	C	!invalid regular expression: invalid character range
+[~-\\w]*	ab01_~-`**	LNPSE	C	!invalid regular expression: invalid character range
+[[:alnum:]-~]*	ab01~-`**	LNS	C	!invalid regular expression: invalid character range
+[~-[:alnum:]]*	ab01~-`**	LNS	C	!invalid regular expression: invalid character range
+[\\D]	0123456789abc*	LPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	a
+[^\\D]	abc0123456789*	LPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	0
+[1\\D7]	0123456789abc*	LPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	1
+[7\\D1]	0123456789abc*	LPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	1
+[^0\\D1]	abc0123456789*	LPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	2
+[^1\\D0]	abc0123456789*	LPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	2
+\\W	0123456789abc_*	LP	C	=0REG_UNONPOSIXREG_ULOCALE	*
+[\\W]	0123456789abc_*	LPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	*
+[\\s\\S]*	012  3456789abc_*	LNPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALEREG_UEMPTYMATCH	012  3456789abc_*
+(?:[^\\d\\D]){0}	0123456789abc*	LNPQE	C	=0REG_UBOUNDSREG_UBBSREG_UNONPOSIXREG_ULOCALEREG_UEMPTYMATCH	
+[^\\d\\D]	0123456789abc*	ILPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALEREG_UIMPOSSIBLE
+\\s+	abc  \n  def	LP	C	=0REG_UNONPOSIXREG_ULOCALE	  \n  
+\\s+	abc  \n  def	nLP	C	=0REG_UNONPOSIXREG_ULOCALE	  \n  
+[\\s]+	abc  \n  def	LPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	  \n  
+[\\s]+	abc  \n  def	nLPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	  \n  
+\\S+	abc\ndef	LP	C	=0REG_UNONPOSIXREG_ULOCALE	abc
+\\S+	abc\ndef	nLP	C	=0REG_UNONPOSIXREG_ULOCALE	abc
+[\\S]+	abc\ndef	LPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	abc
+[\\S]+	abc\ndef	nLPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	abc
+\\d+	012\n345	LP	C	=0REG_UNONPOSIXREG_ULOCALE	012
+\\d+	012\n345	nLP	C	=0REG_UNONPOSIXREG_ULOCALE	012
+[\\d]+	012\n345	LPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	012
+[\\d]+	012\n345	nLPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	012
+\\D+	abc\ndef345	LP	C	=0REG_UNONPOSIXREG_ULOCALE	abc\ndef
+\\D+	abc\ndef345	nLP	C	=0REG_UNONPOSIXREG_ULOCALE	abc\ndef
+[\\D]+	abc\ndef345	LPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	abc\ndef
+[\\D]+	abc\ndef345	nLPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	abc\ndef
+\\w+	abc_012\ndef	LP	C	=0REG_UNONPOSIXREG_ULOCALE	abc_012
+\\w+	abc_012\ndef	nLP	C	=0REG_UNONPOSIXREG_ULOCALE	abc_012
+[\\w]+	abc_012\ndef	LPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	abc_012
+[\\w]+	abc_012\ndef	nLPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	abc_012
+\\W+	***\n@@@___	LP	C	=0REG_UNONPOSIXREG_ULOCALE	***\n@@@
+\\W+	***\n@@@___	nLP	C	=0REG_UNONPOSIXREG_ULOCALE	***\n@@@
+[\\W]+	***\n@@@___	LPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	***\n@@@
+[\\W]+	***\n@@@___	nLPE	C	=0REG_UBBSREG_UNONPOSIXREG_ULOCALE	***\n@@@
+a\\			C	!invalid regular expression: invalid escape \\ sequence
+a\\		b	C	!invalid regular expression: invalid escape \\ sequence
+a\\<b	a<b	-	C	=0	a<b
+a\\<b	a<b	e	C	=0	a<b
+a\\wb	awb	bAS	C	=0REG_UBSALNUMREG_UUNSPEC	awb
+a\\wb	awb	eAS	C	=0REG_UBSALNUMREG_UUNSPEC	awb
+a\\ab	ab	PL	C	=0REG_UNONPOSIXREG_ULOCALE	ab
+a\\bb	a\bb	P	C	=0REG_UNONPOSIX	a\bb
+a\\Bb	a\\b	P	C	=0REG_UNONPOSIX	a\\b
+a\\chb	a\bb	MP	C	=0REG_UNONPOSIXREG_UUNPORT	a\bb
+a\\cHb	a\bb	MP	C	=0REG_UNONPOSIXREG_UUNPORT	a\bb
+a\\e	a	LMP	C	=0REG_UNONPOSIXREG_UUNPORTREG_ULOCALE	a
+a\\fb	a\fb	P	C	=0REG_UNONPOSIX	a\fb
+a\\nb	a\nb	P	C	=0REG_UNONPOSIX	a\nb
+a\\rb	a\rb	P	C	=0REG_UNONPOSIX	a\rb
+a\\tb	a\tb	P	C	=0REG_UNONPOSIX	a\tb
+a\\u0008x	a\bx	P	C	=0REG_UNONPOSIX	a\bx
+a\\u008x	a\bx	P	C	!invalid regular expression: invalid escape \\ sequence
+a\\u00088x	a\b8x	P	C	=0REG_UNONPOSIX	a\b8x
+a\\U00000008x	a\bx	P	C	=0REG_UNONPOSIX	a\bx
+a\\U0000008x	a\bx	P	C	!invalid regular expression: invalid escape \\ sequence
+a\\vb	a\vb	P	C	=0REG_UNONPOSIX	a\vb
+a\\x08x	a\bx	MP	C	=0REG_UNONPOSIXREG_UUNPORT	a\bx
+a\\xq		-	C	!invalid regular expression: invalid escape \\ sequence
+a\\x08x	a\bx	MP	C	=0REG_UNONPOSIXREG_UUNPORT	a\bx
+a\\z		-	C	!invalid regular expression: invalid escape \\ sequence
+a\\010b	a\bb	MP	C	=0REG_UNONPOSIXREG_UUNPORT	a\bb
+a(b*)c\\1	abbcbb	RP	C	=1REG_UBACKREFREG_UNONPOSIX	abbcbbbb
+a(b*)c\\1	ac	RP	C	=1REG_UBACKREFREG_UNONPOSIX	ac
+a(b*)c\\1	abbcb	RP	C	=1REG_UBACKREFREG_UNONPOSIX
+a(b*)\\1	abbcbb	RP	C	=1REG_UBACKREFREG_UNONPOSIX	abbb
+a(b|bb)\\1	abbcbb	RP	C	=1REG_UBACKREFREG_UNONPOSIX	abbb
+a([bc])\\1	abb	RP	C	=1REG_UBACKREFREG_UNONPOSIX	abbb
+a([bc])\\1	abc	RP	C	=1REG_UBACKREFREG_UNONPOSIX
+a([bc])\\1	abcabb	RP	C	=1REG_UBACKREFREG_UNONPOSIX	abbb
+a([bc])*\\1	abc	RP	C	=1REG_UBACKREFREG_UNONPOSIX
+a([bc])\\1	abB	RP	C	=1REG_UBACKREFREG_UNONPOSIX
+a([bc])\\1	abB	iRP	C	=1REG_UBACKREFREG_UNONPOSIX	abBb
+a([bc])\\1+	abbb	RP	C	=1REG_UBACKREFREG_UNONPOSIX	abbbb
+a([bc])\\1{3,4}	abbbb	QRP	C	=1REG_UBACKREFREG_UBOUNDSREG_UNONPOSIX	abbbbb
+a([bc])\\1{3,4}	abbb	QRP	C	=1REG_UBACKREFREG_UBOUNDSREG_UNONPOSIX
+a([bc])\\1*	abbb	RP	C	=1REG_UBACKREFREG_UNONPOSIX	abbbb
+a([bc])\\1*	ab	RP	C	=1REG_UBACKREFREG_UNONPOSIX	abb
+a([bc])(\\1*)	ab	RP	C	=2REG_UBACKREFREG_UNONPOSIX	abb
+a((b)\\1)		-	C	!invalid regular expression: invalid backreference number
+a(b)c\\2		-	C	!invalid regular expression: invalid backreference number
+a\\(b*\\)c\\1	abbcbb	bR	C	=1REG_UBACKREF	abbcbbbb
+^([bc])\\1*$	bbb	RP	C	=1REG_UBACKREFREG_UNONPOSIX	bbbb
+^([bc])\\1*$	ccc	RP	C	=1REG_UBACKREFREG_UNONPOSIX	cccc
+^([bc])\\1*$	bcb	RP	C	=1REG_UBACKREFREG_UNONPOSIX
+^(\\w+)( \\1)+$	abc abc abc	LRP	C	=2REG_UBACKREFREG_UNONPOSIXREG_ULOCALE	abc abc abcabc abc
+^(\\w+)( \\1)+$	abc abd abc	LRP	C	=2REG_UBACKREFREG_UNONPOSIXREG_ULOCALE
+^(\\w+)( \\1)+$	abc abc abd	LRP	C	=2REG_UBACKREFREG_UNONPOSIXREG_ULOCALE
+^(.+)( \\1)+$	abc abc abc	RP	C	=2REG_UBACKREFREG_UNONPOSIX	abc abc abcabc abc
+^(.+)( \\1)+$	abc abd abc	RP	C	=2REG_UBACKREFREG_UNONPOSIX
+^(.+)( \\1)+$	abc abc abd	RP	C	=2REG_UBACKREFREG_UNONPOSIX
+^(.)\\1|\\1.	abcdef	RP	C	=1REG_UBACKREFREG_UNONPOSIX
+^((.)\\2|..)\\2	abadef	RP	C	=2REG_UBACKREFREG_UNONPOSIX
+(^\\w+).*\\1	abc abc abc	LRP	C	=1REG_UBACKREFREG_UNONPOSIXREG_ULOCALE	abc abc abcabc
+(^\\w+\\M).*\\1	abc abcd abd	LRP	C	=1REG_UBACKREFREG_UNONPOSIXREG_ULOCALE	abc abcabc
+(\\w+(?= )).*\\1	abc abcd abd	HLRP	C	=1REG_UBACKREFREG_ULOOKAROUNDREG_UNONPOSIXREG_ULOCALE	abc abcabc
+a\\010b	a\bb	MP	C	=0REG_UNONPOSIXREG_UUNPORT	a\bb
+a\\0070b	a0b	MP	C	=0REG_UNONPOSIXREG_UUNPORT	a0b
+a\\07b	ab	MP	C	=0REG_UNONPOSIXREG_UUNPORT	ab
+a(b)(b)(b)(b)(b)(b)(b)(b)(b)(b)\\07c	abbbbbbbbbbc	MP	C	=10REG_UNONPOSIXREG_UUNPORT	abbbbbbbbbbcbbbbbbbbbb
+a\\7b		-	C	!invalid regular expression: invalid backreference number
+a\\10b	a\bb	MP	C	=0REG_UNONPOSIXREG_UUNPORT	a\bb
+a\\101b	aAb	MP	C	=0REG_UNONPOSIXREG_UUNPORT	aAb
+a(b)(b)(b)(b)(b)(b)(b)(b)(b)(b)\\10c	abbbbbbbbbbbc	RP	C	=10REG_UBACKREFREG_UNONPOSIX	abbbbbbbbbbbcbbbbbbbbbb
+a((((((((((b\\10))))))))))c		-	C	!invalid regular expression: invalid backreference number
+a\\12b	a\nb	MP	C	=0REG_UNONPOSIXREG_UUNPORT	a\nb
+a\\12b		b	C	!invalid regular expression: invalid backreference number
+a\\12b	a12b	eAS	C	=0REG_UBSALNUMREG_UUNSPEC	a12b
+a\\701b	a81b	MP	C	=0REG_UNONPOSIXREG_UUNPORT	a81b
+a b c	abc	xP	C	=0REG_UNONPOSIX	abc
+a b #oops\nc\td	abcd	xP	C	=0REG_UNONPOSIX	abcd
+a\\ b\\\tc	a b\tc	x	C	=0	a b\tc
+a b\\#c	ab#c	xP	C	=0REG_UNONPOSIX	ab#c
+a b[c d]e	ab e	xP	C	=0REG_UNONPOSIX	ab e
+a b[c#d]e	ab#e	xP	C	=0REG_UNONPOSIX	ab#e
+a b[c#d]e	abde	xP	C	=0REG_UNONPOSIX	abde
+ab{ d	ab{d	xSPB	C	=0REG_UBRACESREG_UNONPOSIXREG_UUNSPEC	ab{d
+ab{ 1 , 2 }c	abc	xPQ	C	=0REG_UBOUNDSREG_UNONPOSIX	abc
+a(?#comment)b	ab	P	C	=0REG_UNONPOSIX	ab
+a^b	ab	I	C	=0REG_UIMPOSSIBLE
+ab	Ab	i	C	=0	Ab
+ab	Ab	ib	C	=0	Ab
+a[bc]	aC	i	C	=0	aC
+a[bc]	aC	ib	C	=0	aC
+a[^bc]	aB	i	C	=0
+a[^bc]	aB	ib	C	=0
+a[b-d]	aC	iM	C	=0REG_UUNPORT	aC
+a[b-d]	aC	iMb	C	=0REG_UUNPORT	aC
+a[^b-d]	aC	iM	C	=0REG_UUNPORT
+a[^b-d]	aC	iMb	C	=0REG_UUNPORT
+a[B-Z]	aC	iM	C	=0REG_UUNPORT	aC
+a[B-Z]	aC	iMb	C	=0REG_UUNPORT	aC
+a[^B-Z]	aC	iM	C	=0REG_UUNPORT
+a[^B-Z]	aC	iMb	C	=0REG_UUNPORT
+***?			C	!invalid regular expression: invalid regexp (reg version 0.8)
+***?		b	C	!invalid regular expression: invalid regexp (reg version 0.8)
+***?	***?	q	C	=0	***?
+***=a*b	a*b	P	C	=0REG_UNONPOSIX	a*b
+***=a*b	a*b	Pb	C	=0REG_UNONPOSIX	a*b
+***=a*b	***=a*b	q	C	=0	***=a*b
+***:\\w+	ab	bLP	C	=0REG_UNONPOSIXREG_ULOCALE	ab
+***:\\w+	ab	eLP	C	=0REG_UNONPOSIXREG_ULOCALE	ab
+***:***=a*b			C	!invalid regular expression: quantifier operand invalid
+***:***=a*b		b	C	!invalid regular expression: quantifier operand invalid
+***:(?b)a+b	a+b	P	C	=0REG_UNONPOSIX	a+b
+***:(?b)a+b	a+b	Pb	C	=0REG_UNONPOSIX	a+b
+(?b)a+b	a+b	P	C	=0REG_UNONPOSIX	a+b
+(?b)\\w+		e	C	!invalid regular expression: quantifier operand invalid
+(?b)\\w+	(?b)w+	bAS	C	=0REG_UBSALNUMREG_UUNSPEC	(?b)w+
+(?c)a	a	iP	C	=0REG_UNONPOSIX	a
+(?c)a	A	iP	C	=0REG_UNONPOSIX
+(?e)\\W+	WW	APS	C	=0REG_UBSALNUMREG_UNONPOSIXREG_UUNSPEC	WW
+(?i)a+	Aa	P	C	=0REG_UNONPOSIX	Aa
+(?m)a.b	a\nb	P	C	=0REG_UNONPOSIX
+(?m)^b	a\nb	P	C	=0REG_UNONPOSIX	b
+(?n)a.b	a\nb	P	C	=0REG_UNONPOSIX
+(?n)^b	a\nb	P	C	=0REG_UNONPOSIX	b
+(?p)a.b	a\nb	P	C	=0REG_UNONPOSIX
+(?p)^b	a\nb	P	C	=0REG_UNONPOSIX
+(?q)a+b	a+b	P	C	=0REG_UNONPOSIX	a+b
+(?s)a.b	a\nb	nP	C	=0REG_UNONPOSIX	a\nb
+(?t)a b	a b	xP	C	=0REG_UNONPOSIX	a b
+(?w)a.b	a\nb	P	C	=0REG_UNONPOSIX	a\nb
+(?w)^b	a\nb	P	C	=0REG_UNONPOSIX	b
+(?x)a b	ab	P	C	=0REG_UNONPOSIX	ab
+(?z)ab		-	C	!invalid regular expression: invalid embedded option
+(?ici)a+	Aa	P	C	=0REG_UNONPOSIX	Aa
+(?i)(?q)a+		P	C	!invalid regular expression: quantifier operand invalid
+(?q)(?i)a+	(?i)a+	P	C	=0REG_UNONPOSIX	(?i)a+
+(?qe)a+	a	P	C	=0REG_UNONPOSIX	a
+(?q)a b	a b	xP	C	=0REG_UNONPOSIX	a b
+(?qx)a b	a b	P	C	=0REG_UNONPOSIX	a b
+(?qi)ab	Ab	P	C	=0REG_UNONPOSIX	Ab
+a(b)c	abc	-	C	=1	abcb
+a(?:b)c	xabc	P	C	=0REG_UNONPOSIX	abc
+a((b))c	xabcy	-	C	=2	abcbb
+a(?:(b))c	abcy	P	C	=1REG_UNONPOSIX	abcb
+a((?:b))c	abc	P	C	=1REG_UNONPOSIX	abcb
+a(?:(?:b))c	abc	P	C	=0REG_UNONPOSIX	abc
+a(b){0}c	ac	0Q	C	=1REG_UBOUNDS	0 1-1 -1
+a(b)c(d)e	abcde	-	C	=2	abcdebd
+(b)c(d)e	bcde	-	C	=2	bcdebd
+a(b)(d)e	abde	-	C	=2	abdebd
+a(b)c(d)	abcd	-	C	=2	abcdbd
+(ab)(cd)	xabcdy	-	C	=2	abcdabcd
+a(b)?c	xabcy	-	C	=1	abcb
+a(b)?c	xacy	0-	C	=1	1 2-1 -1
+a(b)?c(d)?e	xabcdey	-	C	=2	abcdebd
+a(b)?c(d)?e	xacdey	0-	C	=2	1 4-1 -13 3
+a(b)?c(d)?e	xabcey	0-	C	=2	1 42 2-1 -1
+a(b)?c(d)?e	xacey	0-	C	=2	1 3-1 -1-1 -1
+a(b)*c	xabcy	-	C	=1	abcb
+a(b)*c	xabbbcy	0-	C	=1	1 54 4
+a(b)*c	xacy	0-	C	=1	1 2-1 -1
+a(b*)c	xabbbcy	-	C	=1	abbbcbbb
+a(b*)c	xacy	-	C	=1	ac
+a(b)+c	xacy	-	C	=1
+a(b)+c	xabcy	-	C	=1	abcb
+a(b)+c	xabbbcy	0-	C	=1	1 54 4
+a(b+)c	xabbbcy	-	C	=1	abbbcbbb
+a(b){2,3}c	xabbbcy	0Q	C	=1REG_UBOUNDS	1 54 4
+a(b){2,3}c	xabbcy	0Q	C	=1REG_UBOUNDS	1 43 3
+a(b){2,3}c	xabcy	Q	C	=1REG_UBOUNDS
+\\y(\\w+)\\y	-- abc-	LP	C	=1REG_UNONPOSIXREG_ULOCALE	abcabc
+a((b|c)d+)+	abacdbd	-	C	=2	acdbdbdb
+(.*).*	abc	N	C	=1REG_UEMPTYMATCH	abcabc
+(a*)*	bc	N	C	=1REG_UEMPTYMATCH	
+ TO (([a-z0-9._]+|"([^"]+|"")+")+)	asd TO foo	M	C	=3REG_UUNPORT	 TO foofooo
+((.))(\\2){0}	xy	RPQ	C	=3REG_UBACKREFREG_UBOUNDSREG_UNONPOSIX	xxx
+((.))(\\2)	xyy	RP	C	=3REG_UBACKREFREG_UNONPOSIX	yyyyy
+((.))(\\2)	xyy	oRP	C	=3REG_UBACKREFREG_UNONPOSIX	yy
+(.){0}(\\1)	xxx	PQR	C	=2REG_UBACKREFREG_UBOUNDSREG_UNONPOSIX
+((.)){0}(\\2)	xxx	PQR	C	=3REG_UBACKREFREG_UBOUNDSREG_UNONPOSIX
+((.)){0}(\\2){0}	xyz	NPQR	C	=3REG_UBACKREFREG_UBOUNDSREG_UNONPOSIXREG_UEMPTYMATCH	
+a(?=b)b*	ab	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX	ab
+a(?=b)b*	a	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX
+a(?=b)b*(?=c)c*	abc	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX	abc
+a(?=b)b*(?=c)c*	ab	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX
+a(?!b)b*	ab	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX
+a(?!b)b*	a	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX	a
+(?=b)b	b	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX	b
+(?=b)b	a	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX
+...(?!.)	abcde	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX	cde
+...(?=.)	abc	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX
+(?<=a)b*	ab	HPN	C	=0REG_ULOOKAROUNDREG_UNONPOSIXREG_UEMPTYMATCH	b
+(?<=a)b*	b	HPN	C	=0REG_ULOOKAROUNDREG_UNONPOSIXREG_UEMPTYMATCH
+(?<=a)b*(?<=b)c*	abc	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX	bc
+(?<=a)b*(?<=b)c*	ac	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX
+a(?<!a)b*	ab	IHP	C	=0REG_ULOOKAROUNDREG_UNONPOSIXREG_UIMPOSSIBLE
+a(?<!b)b*	a	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX	a
+(?<=b)b	bb	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX	b
+(?<=b)b	b	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX
+(?<=.)..	abcde	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX	bc
+(?<=..)a*	aaabb	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX	a
+(?<=..)b*	aaabb	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX	
+(?<=..)b+	aaabb	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX	bb
+ab+?	abb	PT	C	=0REG_UNONPOSIXREG_USHORTEST	ab
+ab+?c	abbc	PT	C	=0REG_UNONPOSIXREG_USHORTEST	abbc
+ab*?	abb	PT	C	=0REG_UNONPOSIXREG_USHORTEST	a
+ab*?c	abbc	PT	C	=0REG_UNONPOSIXREG_USHORTEST	abbc
+ab??	ab	PT	C	=0REG_UNONPOSIXREG_USHORTEST	a
+ab??c	abc	PT	C	=0REG_UNONPOSIXREG_USHORTEST	abc
+ab{2,4}?	abbbb	PQT	C	=0REG_UBOUNDSREG_UNONPOSIXREG_USHORTEST	abb
+ab{2,4}?c	abbbbc	PQT	C	=0REG_UBOUNDSREG_UNONPOSIXREG_USHORTEST	abbbbc
+3z*	123zzzz456	-	C	=0	3zzzz
+3z*?	123zzzz456	PT	C	=0REG_UNONPOSIXREG_USHORTEST	3
+z*4	123zzzz456	-	C	=0	zzzz4
+z*?4	123zzzz456	PT	C	=0REG_UNONPOSIXREG_USHORTEST	zzzz4
+^([^/]+?)(?:/([^/]+?))(?:/([^/]+?))?$	foo/bar/baz	PT	C	=3REG_UNONPOSIXREG_USHORTEST	foo/bar/bazfoobarbaz
+^(.+?)(?:/(.+?))(?:/(.+?)\\3)?$	foo/bar/baz/quux	PRT	C	=3REG_UBACKREFREG_UNONPOSIXREG_USHORTEST	foo/bar/baz/quuxfoobar/baz/quux
+^(.*?)(a*)$	xyza	PNT	C	=2REG_UNONPOSIXREG_UEMPTYMATCHREG_USHORTEST	xyzaxyza
+^(.*?)(a*)$	xyzaa	PNT	C	=2REG_UNONPOSIXREG_UEMPTYMATCHREG_USHORTEST	xyzaaxyzaa
+^(.*?)(a*)$	xyz	PNT	C	=2REG_UNONPOSIXREG_UEMPTYMATCHREG_USHORTEST	xyzxyz
+(week|wee)(night|knights)	weeknights	-	C	=2	weeknightsweeknights
+a(bc*).*\\1	abccbccb	RP	C	=1REG_UBACKREFREG_UNONPOSIX	abccbccbb
+a(b.[bc]*)+	abcbd	-	C	=1	abcbdbd
+a(?:b|b)c	abc	P	C	=0REG_UNONPOSIX	abc
+[ab][ab][ab]	aba		C	=0	aba
+[ab][ab][ab]	aba	b	C	=0	aba
+[ab][ab][ab][ab][ab][ab][ab]	abababa		C	=0	abababa
+[ab][ab][ab][ab][ab][ab][ab]	abababa	b	C	=0	abababa
+abcdefghijkl	abcdefghijkl		C	=0	abcdefghijkl
+abcdefghijkl	abcdefghijkl	b	C	=0	abcdefghijkl
+a(?:b|c|d|e|f|g|h|i|j|k|l|m)n	agn	P	C	=0REG_UNONPOSIX	agn
+a(((((((((((((b)))))))))))))c	abc	-	C	=13	abcbbbbbbbbbbbbb
+ab{1,100}c	abbc	Q	C	=0REG_UBOUNDS	abbc
+ab{1,100}c	abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc	Q	C	=0REG_UBOUNDS	abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc
+ab{1,100}c	abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc	Q	C	=0REG_UBOUNDS	abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc
+\\w+abcdefgh	xyzabcdefgh	LP	C	=0REG_UNONPOSIXREG_ULOCALE	xyzabcdefgh
+\\w+abcdefgh	xyzabcdefgh	%LP	C	=0REG_UNONPOSIXREG_ULOCALE	xyzabcdefgh
+\\w+abcdefghijklmnopqrst	xyzabcdefghijklmnopqrst	%LP	C	=0REG_UNONPOSIXREG_ULOCALE	xyzabcdefghijklmnopqrst
+\\w+(abcdefgh)?	xyz	0%LP	C	=1REG_UNONPOSIXREG_ULOCALE	0 2-1 -1
+\\w+(abcdefgh)?	xyzabcdefg	0%LP	C	=1REG_UNONPOSIXREG_ULOCALE	0 9-1 -1
+\\w+(abcdefghijklmnopqrst)?	xyzabcdefghijklmnopqrs	0%LP	C	=1REG_UNONPOSIXREG_ULOCALE	0 21-1 -1
+def	abc	0!t	C	=0	3 23 2
+bcd	abc	0!t	C	=0	1 21 2
+abc	abab	0!t	C	=0	0 30 3
+abc	abdab	0!t	C	=0	3 43 4
+abc	abc	0t	C	=0	0 20 2
+abc	xyabc	0t	C	=0	2 42 4
+abc+	xyab	0!t	C	=0	2 32 3
+abc+	xyabc	0t	C	=0	2 42 4
+abc+	xyabcd	0t	C	=0	2 42 5
+abc+	xyabcdd	0t	C	=0	2 47 6
+abc+?	xyab	0!tPT	C	=0REG_UNONPOSIXREG_USHORTEST	2 32 3
+abc+?	xyabc	0tPT	C	=0REG_UNONPOSIXREG_USHORTEST	2 45 4
+abc+?	xyabcc	0tPT	C	=0REG_UNONPOSIXREG_USHORTEST	2 46 5
+abc+?	xyabcd	0tPT	C	=0REG_UNONPOSIXREG_USHORTEST	2 46 5
+abc+?	xyabcdd	0tPT	C	=0REG_UNONPOSIXREG_USHORTEST	2 47 6
+abcd|bc	xyabc	0t	C	=0	3 42 4
+.*k	xx\nyyy	0!tn	C	=0	3 53 5
+***			C	!invalid regular expression: quantifier operand invalid
+***		b	C	!invalid regular expression: quantifier operand invalid
+a?b*	abb	N	C	=0REG_UEMPTYMATCH	abb
+a?b*	bb	N	C	=0REG_UEMPTYMATCH	bb
+a*b	aab		C	=0	aab
+a*b	aab	b	C	=0	aab
+^a*b	aaaab		C	=0	aaaab
+^a*b	aaaab	b	C	=0	aaaab
+[0-6][1-2][0-3][0-6][1-6][0-6]	010010	M	C	=0REG_UUNPORT	010010
+[0-6][1-2][0-3][0-6][1-6][0-6]	010010	Mb	C	=0REG_UUNPORT	010010
+abc	abcd	s	C	=0	abc
+abc	xabcd	s	C	=0
+(?n)^(?![t#])\\S+	tk\n\n#\n#\nit0	HLP	C	=0REG_ULOOKAROUNDREG_UNONPOSIXREG_ULOCALE	it0
+([[:xdigit:]])([[:space:]]*)	2:::DebugWin32	L	C	=2REG_ULOCALE	22
+blah	asd asd	c	C	=0	7 67 6
+s%$	asd asd	c	C	=0	7 67 6
+[^d]%$	asd asd	c	C	=0	7 67 6
+\\Zx	asd asd	cIP	C	=0REG_UNONPOSIXREG_UIMPOSSIBLE	-1 -1-1 -1
+.x	asd asd	c	C	=0	0 60 6
+.x$	asd asd	c	C	=0	0 60 6
+.[^d]x$	asd asd	c	C	=0	0 60 6
+[^a]%[^\\r\\n]*$	asd asd	cEP	C	=0REG_UBBSREG_UNONPOSIX	5 65 6
+[^a]%$	asd asd	c	C	=0	5 65 6
+[^x]%$	asd asd	c	C	=0	0 60 6
+((\\B\\B|\\Bh+line)[ \\t]*|[^\\B]%[^\\r\\n]*)$	asd asd	cEP	C	=2REG_UBBSREG_UNONPOSIX	0 6-1 -1-1 -10 6
+[ ]*(^|[^%])%V	*%V2	-	C	=1	*%V*
+([^_.]*)([^.]*)\\.(..)(.).*	bbcos_001_c01.q1la	-	C	=4	bbcos_001_c01.q1labbcos_001_c01q1l
+\\A\\s*[^<]*\\s*<([^>]+)>	a<a>	LP	C	=1REG_UNONPOSIXREG_ULOCALE	a<a>a
+\\A\\s*([^b]*)b	ab	LP	C	=1REG_UNONPOSIXREG_ULOCALE	aba
+\\A\\s*[^b]*(b)	ab	LP	C	=1REG_UNONPOSIXREG_ULOCALE	abb
+\\A(\\s*)[^b]*(b)	ab	LP	C	=2REG_UNONPOSIXREG_ULOCALE	abb
+\\A\\s*[^b]*b	ab	LP	C	=0REG_UNONPOSIXREG_ULOCALE	ab
+\\A\\s*[^b]*b	ab	LP	C	=0REG_UNONPOSIXREG_ULOCALE	ab
+\\A\\s*[^b]*b	ab	0LP	C	=0REG_UNONPOSIXREG_ULOCALE	0 1
+(^|\\n)+\\.*b	\n.b	P	C	=1REG_UNONPOSIX	\n.b\n
+(^|[\\n\\r]+)\\.*\\?<.*?(\\n|\\r)+	TQ\r\n.?<5000267>Test already stopped\r\n	EP	C	=2REG_UBBSREG_UNONPOSIX	\r\n.?<5000267>Test already stopped\r\n\r\n\n
+\\3161573148	\\3161573148	MP	C	=0REG_UNONPOSIXREG_UUNPORT
+($|^)*	x	N	C	=1REG_UEMPTYMATCH	
+\n\t^TETRA_MODE_CMD\t\t\t\t# Message Type\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(ETS_1_1|ETS_1_2|ETS_2_2)\t\t# SystemCode\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(CONTINUOUS|CARRIER|MCCH|TRAFFIC)\t# SharingMode\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t([[:digit:]]{1,2})\t\t\t# ColourCode\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(1|2|3|4|6|9|12|18)\t\t\t# TSReservedFrames\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(PASS|TRUE|FAIL|FALSE)\t\t\t# UPlaneDTX\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(PASS|TRUE|FAIL|FALSE)\t\t\t# Frame18Extension\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t([[:digit:]]{1,4})\t\t\t# MCC\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t([[:digit:]]{1,5})\t\t\t# MNC\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(BOTH|BCAST|ENQRY|NONE)\t\t\t# NbrCellBcast\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(UNKNOWN|LOW|MEDIUM|HIGH)\t\t# CellServiceLevel\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(PASS|TRUE|FAIL|FALSE)\t\t\t# LateEntryInfo\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(300|400)\t\t\t\t# FrequencyBand\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(NORMAL|REVERSE)\t\t\t# ReverseOperation\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(NONE|\\+6\\.25|\\-6\\.25|\\+12\\.5)\t\t# Offset\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(10)\t\t\t\t\t# DuplexSpacing\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t([[:digit:]]{1,4})\t\t\t# MainCarrierNr\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(0|1|2|3)\t\t\t\t# NrCSCCH\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(15|20|25|30|35|40|45)\t\t\t# MSTxPwrMax\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(\\-125|\\-120|\\-115|\\-110|\\-105|\\-100|\\-95|\\-90|\\-85|\\-80|\\-75|\\-70|\\-65|\\-60|\\-55|\\-50)\n\t\t\t\t\t\t# RxLevAccessMin\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(\\-53|\\-51|\\-49|\\-47|\\-45|\\-43|\\-41|\\-39|\\-37|\\-35|\\-33|\\-31|\\-29|\\-27|\\-25|\\-23)\n\t\t\t\t\t\t# AccessParameter\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(DISABLE|[[:digit:]]{3,4})\t\t# RadioDLTimeout\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(\\-[[:digit:]]{2,3})\t\t\t# RSSIThreshold\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t([[:digit:]]{1,5})\t\t\t# CCKIdSCKVerNr\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t([[:digit:]]{1,5})\t\t\t# LocationArea\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t([(1|0)]{16})\t\t\t\t# SubscriberClass\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t([(1|0)]{12})\t\t\t\t# BSServiceDetails\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(RANDOMIZE|IMMEDIATE|[[:digit:]]{1,2})\t# IMM\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t([[:digit:]]{1,2})\t\t\t# WT\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t([[:digit:]]{1,2})\t\t\t# Nu\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t([0-1])\t\t\t\t\t# FrameLngFctr\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t([[:digit:]]{1,2})\t\t\t# TSPtr\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t([0-7])\t\t\t\t\t# MinPriority\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(PASS|TRUE|FAIL|FALSE)\t\t\t# ExtdSrvcsEnabled\n\t([[:blank:]]+)\t\t\t\t# Pad\n\t(.*)\t\t\t\t\t# ConditionalFields\n    		xLMPQ	C	=68REG_UBOUNDSREG_UNONPOSIXREG_UUNPORTREG_ULOCALE
+^MRK:client1: =1339 14HKelly Talisman 10011000 ([0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]*) [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* 8 0 8 0 0 0 77 77 1 1 2 0 11 { 1 3 8 [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* 00000000 1 13HC6 My Creator 2 3 8 [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* 00000000 1 31HC7 Slightly offensive name, huh 3 8 8 [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* 00000000 1 23HE-mail:kelly@hotbox.com 4 9 8 [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* 00000000 1 17Hcompface must die 5 10 8 [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* 00000000 0 3HAir 6 12 8 [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* 00000000 1 14HPGP public key 7 13 8 [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* 00000000 1 16Hkelly@hotbox.com 8 30 8 [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* 00000000 0 12H2 text/plain 9 30 8 [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* 00000000 0 13H2 x-kom/basic 10 33 8 [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* 00000000 1 1H0 11 14 8 [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* [0-9]* 00000000 1 1H3 }\r?		BMS	C	=1REG_UBRACESREG_UUNSPECREG_UUNPORT
+(^)+^	x	N	C	=1REG_UEMPTYMATCH	
+($^)+	x	N	C	=1REG_UEMPTYMATCH
+(^$)*	x	N	C	=1REG_UEMPTYMATCH	
+(^(?!aa))+	aa bb cc	HP	C	=1REG_ULOOKAROUNDREG_UNONPOSIX
+(^(?!aa)(?!bb)(?!cc))+	aa x	HP	C	=1REG_ULOOKAROUNDREG_UNONPOSIX
+(^(?!aa)(?!bb)(?!cc))+	bb x	HP	C	=1REG_ULOOKAROUNDREG_UNONPOSIX
+(^(?!aa)(?!bb)(?!cc))+	cc x	HP	C	=1REG_ULOOKAROUNDREG_UNONPOSIX
+(^(?!aa)(?!bb)(?!cc))+	dd x	HP	C	=1REG_ULOOKAROUNDREG_UNONPOSIX	
+abcd(\\m)+xyz	x	ILP	C	=1REG_UNONPOSIXREG_ULOCALEREG_UIMPOSSIBLE
+abcd(\\m)+xyz	a	ILP	C	=1REG_UNONPOSIXREG_ULOCALEREG_UIMPOSSIBLE
+^abcd*(((((^(a c(e?d)a+|)+|)+|)+|)+|a)+|)	x	S	C	=7REG_UUNSPEC
+a^(^)bcd*xy(((((($a+|)+|)+|)+$|)+|)+|)^$	x	IS	C	=7REG_UUNSPECREG_UIMPOSSIBLE
+xyz(\\Y\\Y)+	x	LP	C	=1REG_UNONPOSIXREG_ULOCALE
+x|(?:\\M)+	x	LNP	C	=0REG_UNONPOSIXREG_ULOCALEREG_UEMPTYMATCH	x
+x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*x*y*z*	x	N	C	=0REG_UEMPTYMATCH	x
+(\\Y)+	foo	LNP	C	=1REG_UNONPOSIXREG_ULOCALEREG_UEMPTYMATCH	
+a\\Y(?=45)	a45	HLP	C	=0REG_ULOOKAROUNDREG_UNONPOSIXREG_ULOCALE	a
+a(?=.)c	ac	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX	ac
+a(?=.).*(?=3)3*	azz33	HP	C	=0REG_ULOOKAROUNDREG_UNONPOSIX	azz33
+a(?=\\w)\\w*(?=.).*	az3%	HLP	C	=0REG_ULOOKAROUNDREG_UNONPOSIXREG_ULOCALE	az3%
+ABCDEFGHIJKLMNOPQRSTUVWXYZ(?:\\w|a|b|c|d|e|f|0|1|2|3|4|5|6|Q)	ABCDEFGHIJKLMNOPQRSTUVWXYZ3	LP	C	=0REG_UNONPOSIXREG_ULOCALE	ABCDEFGHIJKLMNOPQRSTUVWXYZ3
+ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789(\\Y\\Y)+	ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789Z	LP	C	=1REG_UNONPOSIXREG_ULOCALE	ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
+((x|xabcdefghijklmnopqrstuvwxyz0123456789)x*|[^y]z)$	az		C	=2	azaz
+a[\\u00fe-\\u0507][\\u00ff-\\u0300]b	aĂ˿b	EMP*	C	=0REG_UBBSREG_UNONPOSIXREG_UUNPORT	aĂ˿b
+a\\U00001234x	aሴx	P	C	=0REG_UNONPOSIX	aሴx
+a\\U00001234x	aሴx	P	C	=0REG_UNONPOSIX	aሴx
+a\\U0001234x	aሴx	P	C	!invalid regular expression: invalid escape \\ sequence
+a\\U0001234x	aሴx	P	C	!invalid regular expression: invalid escape \\ sequence
+a\\U000012345x	aሴ5x	P	C	=0REG_UNONPOSIX	aሴ5x
+a\\U000012345x	aሴ5x	P	C	=0REG_UNONPOSIX	aሴ5x
+a\\U1000000x	a�0x	P	C	!invalid regular expression: invalid escape \\ sequence
+a\\U1000000x	a�0x	P	C	!invalid regular expression: invalid escape \\ sequence
+a\n  [\\u1000-\\u1100]*\n  [\\u3000-\\u3100]*\n  [\\u1234-\\u25ff]+\n  [\\u2000-\\u35ff]*\n  [\\u2600-\\u2f00]*\n  \\u1236\\u1236x	aሴሶሶx	xEMP	C	=0REG_UBBSREG_UNONPOSIXREG_UUNPORT	aሴሶሶx
+[[:alnum:]]*[[:upper:]]*[\\u1000-\\u2000]*\\u1237	ᔀሷ	ELMP	C	=0REG_UBBSREG_UNONPOSIXREG_UUNPORTREG_ULOCALE	ᔀሷ
+[[:alnum:]]*[[:upper:]]*[\\u1000-\\u2000]*\\u1237	Aሹ	ELMP	C	=0REG_UBBSREG_UNONPOSIXREG_UUNPORTREG_ULOCALE
+[[:alnum:]]*[[:upper:]]*[\\u1000-\\u2000]*\\u1237	ᔀሷ	iELMP	C	=0REG_UBBSREG_UNONPOSIXREG_UUNPORTREG_ULOCALE	ᔀሷ
+[[:alnum:]]+	x*ᔀሷ	L	C	=0REG_ULOCALE	x
+[[:alpha:]]+	x*ᔀሷ	L	C	=0REG_ULOCALE	x
+[[:ascii:]]+	xᔀሷ	L	C	=0REG_ULOCALE	x
+[[:blank:]]+	x \tᔀሷ	L	C	=0REG_ULOCALE	 \t
+[[:cntrl:]]+	xᔀሷ	L	C	=0REG_ULOCALE
+[[:digit:]]+	x9ᔀሷ	L	C	=0REG_ULOCALE	9
+[[:graph:]]+	xᔀሷ	L	pg_c_utf8	=0REG_ULOCALE	xᔀሷ
+[[:lower:]]+	xᔀሷ	L	C	=0REG_ULOCALE	x
+[[:print:]]+	xᔀሷ	L	pg_c_utf8	=0REG_ULOCALE	xᔀሷ
+[[:punct:]]+	x.ᔀሷ	L	C	=0REG_ULOCALE	.
+[[:space:]]+	x \tᔀሷ	L	C	=0REG_ULOCALE	 \t
+[[:upper:]]+	xXᔀሷ	L	C	=0REG_ULOCALE	X
+[[:xdigit:]]+	xa9ᔀሷ	L	C	=0REG_ULOCALE	a9
+[[:word:]]+	x_*ᔀሷ	L	C	=0REG_ULOCALE	x_

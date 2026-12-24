@@ -1,0 +1,733 @@
+CREATE TYPE rainbow AS ENUM ('red', 'orange', 'yellow', 'green', 'blue', 'purple');
+%=
+%%
+SELECT COUNT(*) FROM pg_enum WHERE enumtypid = 'rainbow'::regtype;
+%=
+6
+%%
+SELECT 'red'::rainbow;
+%=
+red
+%%
+SELECT 'mauve'::rainbow;
+%=
+!22P02 invalid input value for enum rainbow: "mauve"
+%%
+SELECT pg_input_is_valid('red', 'rainbow');
+%=
+t
+%%
+SELECT pg_input_is_valid('mauve', 'rainbow');
+%=
+f
+%%
+SELECT * FROM pg_input_error_info('mauve', 'rainbow');
+%=
+invalid input value for enum rainbow: "mauve"|<null>|<null>|22P02
+%%
+SELECT * FROM pg_input_error_info(repeat('too_long', 32), 'rainbow');
+%=
+invalid input value for enum rainbow: "too_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_longtoo_long"|<null>|<null>|22P02
+%%
+CREATE TYPE dup_enum AS ENUM ('foo','bar','foo');
+%=
+!42710 enum label "foo" used more than once
+%%
+CREATE TYPE planets AS ENUM ( 'venus', 'earth', 'mars' );
+%=
+%%
+SELECT enumlabel, enumsortorder
+FROM pg_enum
+WHERE enumtypid = 'planets'::regtype
+ORDER BY 2;
+%=
+venus|1
+earth|2
+mars|3
+%%
+ALTER TYPE planets ADD VALUE 'uranus';
+%=
+%%
+SELECT enumlabel, enumsortorder
+FROM pg_enum
+WHERE enumtypid = 'planets'::regtype
+ORDER BY 2;
+%=
+venus|1
+earth|2
+mars|3
+uranus|4
+%%
+ALTER TYPE planets ADD VALUE 'mercury' BEFORE 'venus';
+%=
+%%
+ALTER TYPE planets ADD VALUE 'saturn' BEFORE 'uranus';
+%=
+%%
+ALTER TYPE planets ADD VALUE 'jupiter' AFTER 'mars';
+%=
+%%
+ALTER TYPE planets ADD VALUE 'neptune' AFTER 'uranus';
+%=
+%%
+SELECT enumlabel, enumsortorder
+FROM pg_enum
+WHERE enumtypid = 'planets'::regtype
+ORDER BY 2;
+%=
+mercury|0
+venus|1
+earth|2
+mars|3
+jupiter|3.25
+saturn|3.5
+uranus|4
+neptune|5
+%%
+SELECT enumlabel, enumsortorder
+FROM pg_enum
+WHERE enumtypid = 'planets'::regtype
+ORDER BY enumlabel::planets;
+%=
+mercury|0
+venus|1
+earth|2
+mars|3
+jupiter|3.25
+saturn|3.5
+uranus|4
+neptune|5
+%%
+ALTER TYPE planets ADD VALUE
+  'plutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutopluto';
+%=
+!42602 invalid enum label "plutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutopluto"
+detail Labels must be 63 bytes or less.
+%%
+ALTER TYPE planets ADD VALUE 'pluto' AFTER 'zeus';
+%=
+!22023 "zeus" is not an existing enum label
+%%
+ALTER TYPE planets ADD VALUE 'mercury';
+%=
+!42710 enum label "mercury" already exists
+%%
+ALTER TYPE planets ADD VALUE IF NOT EXISTS 'mercury';
+%=
+NOTICE enum label "mercury" already exists, skipping
+%%
+SELECT enum_last(NULL::planets);
+%=
+neptune
+%%
+ALTER TYPE planets ADD VALUE IF NOT EXISTS 'pluto';
+%=
+%%
+SELECT enum_last(NULL::planets);
+%=
+pluto
+%%
+create type insenum as enum ('L1', 'L2');
+%=
+%%
+alter type insenum add value 'i1' before 'L2';
+%=
+%%
+alter type insenum add value 'i2' before 'L2';
+%=
+%%
+alter type insenum add value 'i3' before 'L2';
+%=
+%%
+alter type insenum add value 'i4' before 'L2';
+%=
+%%
+alter type insenum add value 'i5' before 'L2';
+%=
+%%
+alter type insenum add value 'i6' before 'L2';
+%=
+%%
+alter type insenum add value 'i7' before 'L2';
+%=
+%%
+alter type insenum add value 'i8' before 'L2';
+%=
+%%
+alter type insenum add value 'i9' before 'L2';
+%=
+%%
+alter type insenum add value 'i10' before 'L2';
+%=
+%%
+alter type insenum add value 'i11' before 'L2';
+%=
+%%
+alter type insenum add value 'i12' before 'L2';
+%=
+%%
+alter type insenum add value 'i13' before 'L2';
+%=
+%%
+alter type insenum add value 'i14' before 'L2';
+%=
+%%
+alter type insenum add value 'i15' before 'L2';
+%=
+%%
+alter type insenum add value 'i16' before 'L2';
+%=
+%%
+alter type insenum add value 'i17' before 'L2';
+%=
+%%
+alter type insenum add value 'i18' before 'L2';
+%=
+%%
+alter type insenum add value 'i19' before 'L2';
+%=
+%%
+alter type insenum add value 'i20' before 'L2';
+%=
+%%
+alter type insenum add value 'i21' before 'L2';
+%=
+%%
+alter type insenum add value 'i22' before 'L2';
+%=
+%%
+alter type insenum add value 'i23' before 'L2';
+%=
+%%
+alter type insenum add value 'i24' before 'L2';
+%=
+%%
+alter type insenum add value 'i25' before 'L2';
+%=
+%%
+alter type insenum add value 'i26' before 'L2';
+%=
+%%
+alter type insenum add value 'i27' before 'L2';
+%=
+%%
+alter type insenum add value 'i28' before 'L2';
+%=
+%%
+alter type insenum add value 'i29' before 'L2';
+%=
+%%
+alter type insenum add value 'i30' before 'L2';
+%=
+%%
+SELECT enumlabel,
+       case when enumsortorder > 20 then null else enumsortorder end as so
+FROM pg_enum
+WHERE enumtypid = 'insenum'::regtype
+ORDER BY enumsortorder;
+%=
+L1|1
+i1|2
+i2|3
+i3|4
+i4|5
+i5|6
+i6|7
+i7|8
+i8|9
+i9|10
+i10|11
+i11|12
+i12|13
+i13|14
+i14|15
+i15|16
+i16|17
+i17|18
+i18|19
+i19|20
+i20|<null>
+i21|<null>
+i22|<null>
+i23|<null>
+i24|<null>
+i25|<null>
+i26|<null>
+i27|<null>
+i28|<null>
+i29|<null>
+i30|<null>
+L2|<null>
+%%
+CREATE TABLE enumtest (col rainbow);
+%=
+%%
+INSERT INTO enumtest values ('red'), ('orange'), ('yellow'), ('green');
+%=
+%%
+INSERT INTO enumtest VALUES
+  ('blue'),
+  ('purple');
+%=
+%%
+SELECT * FROM enumtest;
+%=
+red
+orange
+yellow
+green
+blue
+purple
+%%
+SELECT * FROM enumtest WHERE col = 'orange';
+%=
+orange
+%%
+SELECT * FROM enumtest WHERE col <> 'orange' ORDER BY col;
+%=
+red
+yellow
+green
+blue
+purple
+%%
+SELECT * FROM enumtest WHERE col > 'yellow' ORDER BY col;
+%=
+green
+blue
+purple
+%%
+SELECT * FROM enumtest WHERE col >= 'yellow' ORDER BY col;
+%=
+yellow
+green
+blue
+purple
+%%
+SELECT * FROM enumtest WHERE col < 'green' ORDER BY col;
+%=
+red
+orange
+yellow
+%%
+SELECT * FROM enumtest WHERE col <= 'green' ORDER BY col;
+%=
+red
+orange
+yellow
+green
+%%
+SELECT 'red'::rainbow::text || 'hithere';
+%=
+redhithere
+%%
+SELECT 'red'::text::rainbow = 'red'::rainbow;
+%=
+t
+%%
+SELECT min(col) FROM enumtest;
+%=
+red
+%%
+SELECT max(col) FROM enumtest;
+%=
+purple
+%%
+SELECT max(col) FROM enumtest WHERE col < 'green';
+%=
+yellow
+%%
+SET enable_seqscan = off;
+%=
+%%
+SET enable_bitmapscan = off;
+%=
+%%
+CREATE UNIQUE INDEX enumtest_btree ON enumtest USING btree (col);
+%=
+%%
+SELECT * FROM enumtest WHERE col = 'orange';
+%=
+orange
+%%
+SELECT * FROM enumtest WHERE col <> 'orange' ORDER BY col;
+%=
+red
+yellow
+green
+blue
+purple
+%%
+SELECT * FROM enumtest WHERE col > 'yellow' ORDER BY col;
+%=
+green
+blue
+purple
+%%
+SELECT * FROM enumtest WHERE col >= 'yellow' ORDER BY col;
+%=
+yellow
+green
+blue
+purple
+%%
+SELECT * FROM enumtest WHERE col < 'green' ORDER BY col;
+%=
+red
+orange
+yellow
+%%
+SELECT * FROM enumtest WHERE col <= 'green' ORDER BY col;
+%=
+red
+orange
+yellow
+green
+%%
+SELECT min(col) FROM enumtest;
+%=
+red
+%%
+SELECT max(col) FROM enumtest;
+%=
+purple
+%%
+SELECT max(col) FROM enumtest WHERE col < 'green';
+%=
+yellow
+%%
+DROP INDEX enumtest_btree;
+%=
+%%
+CREATE INDEX enumtest_hash ON enumtest USING hash (col);
+%=
+%%
+SELECT * FROM enumtest WHERE col = 'orange';
+%=
+orange
+%%
+DROP INDEX enumtest_hash;
+%=
+%%
+RESET enable_seqscan;
+%=
+%%
+RESET enable_bitmapscan;
+%=
+%%
+CREATE DOMAIN rgb AS rainbow CHECK (VALUE IN ('red', 'green', 'blue'));
+%=
+%%
+SELECT 'red'::rgb;
+%=
+red
+%%
+SELECT 'purple'::rgb;
+%=
+!23514 value for domain rgb violates check constraint "rgb_check"
+SCHEMA NAME:  public
+DATATYPE NAME:  rgb
+CONSTRAINT NAME:  rgb_check
+%%
+SELECT 'purple'::rainbow::rgb;
+%=
+!23514 value for domain rgb violates check constraint "rgb_check"
+SCHEMA NAME:  public
+DATATYPE NAME:  rgb
+CONSTRAINT NAME:  rgb_check
+%%
+DROP DOMAIN rgb;
+%=
+%%
+SELECT '{red,green,blue}'::rainbow[];
+%=
+{red,green,blue}
+%%
+SELECT ('{red,green,blue}'::rainbow[])[2];
+%=
+green
+%%
+SELECT 'red' = ANY ('{red,green,blue}'::rainbow[]);
+%=
+t
+%%
+SELECT 'yellow' = ANY ('{red,green,blue}'::rainbow[]);
+%=
+f
+%%
+SELECT 'red' = ALL ('{red,green,blue}'::rainbow[]);
+%=
+f
+%%
+SELECT 'red' = ALL ('{red,red}'::rainbow[]);
+%=
+t
+%%
+SELECT enum_first(NULL::rainbow);
+%=
+red
+%%
+SELECT enum_last('green'::rainbow);
+%=
+purple
+%%
+SELECT enum_range(NULL::rainbow);
+%=
+{red,orange,yellow,green,blue,purple}
+%%
+SELECT enum_range('orange'::rainbow, 'green'::rainbow);
+%=
+{orange,yellow,green}
+%%
+SELECT enum_range(NULL, 'green'::rainbow);
+%=
+{red,orange,yellow,green}
+%%
+SELECT enum_range('orange'::rainbow, NULL);
+%=
+{orange,yellow,green,blue,purple}
+%%
+SELECT enum_range(NULL::rainbow, NULL);
+%=
+{red,orange,yellow,green,blue,purple}
+%%
+CREATE FUNCTION echo_me(anyenum) RETURNS text AS $$
+BEGIN
+RETURN $1::text || 'omg';
+END
+$$ LANGUAGE plpgsql;
+%=
+%%
+SELECT echo_me('red'::rainbow);
+%=
+redomg
+%%
+CREATE FUNCTION echo_me(rainbow) RETURNS text AS $$
+BEGIN
+RETURN $1::text || 'wtf';
+END
+$$ LANGUAGE plpgsql;
+%=
+%%
+SELECT echo_me('red'::rainbow);
+%=
+redwtf
+%%
+DROP FUNCTION echo_me(anyenum);
+%=
+%%
+SELECT echo_me('red');
+%=
+redwtf
+%%
+DROP FUNCTION echo_me(rainbow);
+%=
+%%
+CREATE TABLE enumtest_parent (id rainbow PRIMARY KEY);
+%=
+%%
+CREATE TABLE enumtest_child (parent rainbow REFERENCES enumtest_parent);
+%=
+%%
+INSERT INTO enumtest_parent VALUES ('red');
+%=
+%%
+INSERT INTO enumtest_child VALUES ('red');
+%=
+%%
+INSERT INTO enumtest_child VALUES ('blue');
+%=
+!23503 insert or update on table "enumtest_child" violates foreign key constraint "enumtest_child_parent_fkey"
+detail Key (parent)=(blue) is not present in table "enumtest_parent".
+SCHEMA NAME:  public
+TABLE NAME:  enumtest_child
+CONSTRAINT NAME:  enumtest_child_parent_fkey
+%%
+DELETE FROM enumtest_parent;
+%=
+!23503 update or delete on table "enumtest_parent" violates foreign key constraint "enumtest_child_parent_fkey" on table "enumtest_child"
+detail Key (id)=(red) is still referenced from table "enumtest_child".
+SCHEMA NAME:  public
+TABLE NAME:  enumtest_child
+CONSTRAINT NAME:  enumtest_child_parent_fkey
+%%
+CREATE TYPE bogus AS ENUM('good', 'bad', 'ugly');
+%=
+%%
+CREATE TABLE enumtest_bogus_child(parent bogus REFERENCES enumtest_parent);
+%=
+!42804 foreign key constraint "enumtest_bogus_child_parent_fkey" cannot be implemented
+detail Key columns "parent" of the referencing table and "id" of the referenced table are of incompatible types: bogus and rainbow.
+%%
+DROP TYPE bogus;
+%=
+%%
+ALTER TYPE rainbow RENAME VALUE 'red' TO 'crimson';
+%=
+%%
+SELECT enumlabel, enumsortorder
+FROM pg_enum
+WHERE enumtypid = 'rainbow'::regtype
+ORDER BY 2;
+%=
+crimson|1
+orange|2
+yellow|3
+green|4
+blue|5
+purple|6
+%%
+ALTER TYPE rainbow RENAME VALUE 'red' TO 'crimson';
+%=
+!22023 "red" is not an existing enum label
+%%
+ALTER TYPE rainbow RENAME VALUE 'blue' TO 'green';
+%=
+!42710 enum label "green" already exists
+%%
+CREATE TYPE bogus AS ENUM('good');
+%=
+%%
+BEGIN;
+%=
+%%
+ALTER TYPE bogus ADD VALUE 'new';
+%=
+%%
+SAVEPOINT x;
+%=
+%%
+SELECT 'new'::bogus;
+%=
+!55P04 unsafe use of new value "new" of enum type bogus
+hint New enum values must be committed before they can be used.
+%%
+ROLLBACK TO x;
+%=
+%%
+SELECT enum_first(null::bogus);
+%=
+good
+%%
+SELECT enum_last(null::bogus);
+%=
+!55P04 unsafe use of new value "new" of enum type bogus
+hint New enum values must be committed before they can be used.
+%%
+ROLLBACK TO x;
+%=
+%%
+SELECT enum_range(null::bogus);
+%=
+!55P04 unsafe use of new value "new" of enum type bogus
+hint New enum values must be committed before they can be used.
+%%
+ROLLBACK TO x;
+%=
+%%
+COMMIT;
+%=
+%%
+SELECT 'new'::bogus;
+%=
+new
+%%
+SELECT enumlabel, enumsortorder
+FROM pg_enum
+WHERE enumtypid = 'bogus'::regtype
+ORDER BY 2;
+%=
+good|1
+new|2
+%%
+BEGIN;
+%=
+%%
+ALTER TYPE bogus RENAME TO bogon;
+%=
+%%
+ALTER TYPE bogon ADD VALUE 'bad';
+%=
+%%
+SELECT 'bad'::bogon;
+%=
+!55P04 unsafe use of new value "bad" of enum type bogon
+hint New enum values must be committed before they can be used.
+%%
+ROLLBACK;
+%=
+%%
+BEGIN;
+%=
+%%
+ALTER TYPE bogus RENAME VALUE 'good' to 'bad';
+%=
+%%
+SELECT 'bad'::bogus;
+%=
+bad
+%%
+ROLLBACK;
+%=
+%%
+DROP TYPE bogus;
+%=
+%%
+BEGIN;
+%=
+%%
+CREATE TYPE bogus AS ENUM('good','bad','ugly');
+%=
+%%
+ALTER TYPE bogus RENAME TO bogon;
+%=
+%%
+select enum_range(null::bogon);
+%=
+{good,bad,ugly}
+%%
+ROLLBACK;
+%=
+%%
+BEGIN;
+%=
+%%
+CREATE TYPE bogus AS ENUM('good');
+%=
+%%
+ALTER TYPE bogus RENAME TO bogon;
+%=
+%%
+ALTER TYPE bogon ADD VALUE 'bad';
+%=
+%%
+ALTER TYPE bogon ADD VALUE 'ugly';
+%=
+%%
+select enum_range(null::bogon);
+%=
+{good,bad,ugly}
+%%
+ROLLBACK;
+%=
+%%
+DROP TABLE enumtest_child;
+%=
+%%
+DROP TABLE enumtest_parent;
+%=
+%%
+DROP TABLE enumtest;
+%=
+%%
+DROP TYPE rainbow;
+%=
+%%
+SELECT COUNT(*) FROM pg_type WHERE typname = 'rainbow';
+%=
+0
+%%
+SELECT * FROM pg_enum WHERE NOT EXISTS
+  (SELECT 1 FROM pg_type WHERE pg_type.oid = enumtypid);
+%=
+%%

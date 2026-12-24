@@ -28,6 +28,9 @@ const UNLOCK_KEYS: u8 = 11;
 /// version still reads the commits without one.
 const ONE_PHASE_SESSION: u8 = 12;
 const DECIDE_ONE_PHASE: u8 = 13;
+/// Tag of `TxnOp::Rows` (033): the bytes of the request go after the place of the transaction, which the request says by
+/// itself.
+const ROWS: u8 = 14;
 
 const OP_PUT: u8 = 0;
 const OP_DELETE: u8 = 1;
@@ -224,6 +227,9 @@ pub fn put_op(e: &mut Encoder, op: &TxnOp) {
             put_hlc(e, *read_ts);
             put_keys(e, keys);
         }
+        TxnOp::Rows(op) => {
+            e.u8(ROWS).u128(0).bytes(&teseladb_range::rows::encode_op(op));
+        }
         TxnOp::UnlockKeys { txn, keys } => {
             e.u8(UNLOCK_KEYS).u128(txn.0);
             put_keys(e, keys);
@@ -278,6 +284,10 @@ pub fn get_op(d: &mut Decoder<'_>) -> Result<TxnOp, DecodeError> {
         CHECK_INTENTS => TxnOp::CheckIntents { txn, keys: get_keys(d)? },
         LOCK_KEYS => TxnOp::LockKeys { txn, read_ts: get_hlc(d)?, keys: get_keys(d)? },
         UNLOCK_KEYS => TxnOp::UnlockKeys { txn, keys: get_keys(d)? },
+        ROWS => {
+            let op = teseladb_range::rows::decode_op(d.bytes()?);
+            TxnOp::Rows(Box::new(op.map_err(|_| DecodeError::InvalidValue { offset: at })?))
+        }
         _ => return Err(DecodeError::InvalidValue { offset: at }),
     })
 }
@@ -325,6 +335,7 @@ mod tests {
             TxnOp::CheckIntents { txn, keys: vec![vec![1], vec![2, 3]] },
             TxnOp::LockKeys { txn, read_ts: ts, keys: vec![vec![1], vec![2, 3]] },
             TxnOp::UnlockKeys { txn, keys: vec![vec![4]] },
+            TxnOp::Rows(Box::new(teseladb_range::rows::RowOp::Last { key: vec![4, 5] })),
             TxnOp::ResolveIntents {
                 txn,
                 status: TxnStatus::Committed,
@@ -343,6 +354,9 @@ mod tests {
         let mut e = Encoder::new();
         e.u8(99).u128(1);
         assert!(bad(&e.finish()), "unknown request");
+        let mut e = Encoder::new();
+        e.u8(ROWS).u128(0).bytes(&[250]);
+        assert!(bad(&e.finish()), "unknown request of rows");
         let mut e = Encoder::new();
         e.u8(PUSH_TXN).u128(1).u8(9);
         assert!(bad(&e.finish()), "unknown push");

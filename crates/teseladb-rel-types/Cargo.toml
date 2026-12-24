@@ -1,0 +1,30 @@
+[package]
+name = "teseladb-rel-types"
+version = "0.1.0"
+description = "The scalar types and their functions (029)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-collation = { path = "../teseladb-collation" }
+teseladb-crypto.workspace = true
+teseladb-hash.workspace = true
+teseladb-names.workspace = true
+teseladb-rel-core.workspace = true
+teseladb-rel-nodes.workspace = true
+teseladb-tz.workspace = true
+
+[dev-dependencies]
+teseladb-rel-catalog.workspace = true
+teseladb-rel-data.workspace = true
+teseladb-rel-exec.workspace = true
+teseladb-rel-lang.workspace = true
+teseladb-rel-parse.workspace = true
+teseladb-rel-plan.workspace = true
+teseladb-rel-txn.workspace = true
+teseladb-rel-testkit.workspace = true

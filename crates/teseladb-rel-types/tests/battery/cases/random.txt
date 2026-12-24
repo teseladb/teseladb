@@ -1,0 +1,528 @@
+SELECT r, count(*)
+FROM (SELECT random() r FROM generate_series(1, 1000)) ss
+GROUP BY r HAVING count(*) > 1;
+%=
+%%
+SELECT count(*) FILTER (WHERE r < 0 OR r >= 1) AS out_of_range,
+       (count(*) FILTER (WHERE r < 0.01)) > 0 AS has_small,
+       (count(*) FILTER (WHERE r > 0.99)) > 0 AS has_large
+FROM (SELECT random() r FROM generate_series(1, 2000)) ss;
+%=
+0|t|t
+%%
+CREATE FUNCTION ks_test_uniform_random()
+RETURNS boolean AS
+$$
+DECLARE
+  n int := 1000;        -- Number of samples
+  c float8 := 1.94947;  -- Critical value for 99.9% confidence
+  ok boolean;
+BEGIN
+  ok := (
+    WITH samples AS (
+      SELECT random() r FROM generate_series(1, n) ORDER BY 1
+    ), indexed_samples AS (
+      SELECT (row_number() OVER())-1.0 i, r FROM samples
+    )
+    SELECT max(abs(i/n-r)) < c / sqrt(n) FROM indexed_samples
+  );
+  RETURN ok;
+END
+$$
+LANGUAGE plpgsql;
+%=
+%%
+SELECT ks_test_uniform_random() OR
+       ks_test_uniform_random() OR
+       ks_test_uniform_random() AS uniform;
+%=
+t
+%%
+SELECT r, count(*)
+FROM (SELECT random_normal() r FROM generate_series(1, 1000)) ss
+GROUP BY r HAVING count(*) > 1;
+%=
+%%
+SELECT r, count(*)
+FROM (SELECT random_normal(10, 0) r FROM generate_series(1, 100)) ss
+GROUP BY r;
+%=
+10|100
+%%
+SELECT r, count(*)
+FROM (SELECT random_normal(-10, 0) r FROM generate_series(1, 100)) ss
+GROUP BY r;
+%=
+-10|100
+%%
+CREATE FUNCTION ks_test_normal_random()
+RETURNS boolean AS
+$$
+DECLARE
+  n int := 1000;        -- Number of samples
+  c float8 := 1.94947;  -- Critical value for 99.9% confidence
+  ok boolean;
+BEGIN
+  ok := (
+    WITH samples AS (
+      SELECT random_normal() r FROM generate_series(1, n) ORDER BY 1
+    ), indexed_samples AS (
+      SELECT (row_number() OVER())-1.0 i, r FROM samples
+    )
+    SELECT max(abs((1+erf(r/sqrt(2)))/2 - i/n)) < c / sqrt(n)
+    FROM indexed_samples
+  );
+  RETURN ok;
+END
+$$
+LANGUAGE plpgsql;
+%=
+%%
+SELECT ks_test_normal_random() OR
+       ks_test_normal_random() OR
+       ks_test_normal_random() AS standard_normal;
+%=
+t
+%%
+SELECT random(1, 0);
+%=
+!22023 lower bound must be less than or equal to upper bound
+%%
+SELECT random(1000000000001, 1000000000000);
+%=
+!22023 lower bound must be less than or equal to upper bound
+%%
+SELECT random(-2.0, -3.0);
+%=
+!22023 lower bound must be less than or equal to upper bound
+%%
+SELECT random('NaN'::numeric, 10);
+%=
+!22023 lower bound cannot be NaN
+%%
+SELECT random('-Inf'::numeric, 0);
+%=
+!22023 lower bound cannot be infinity
+%%
+SELECT random(0, 'NaN'::numeric);
+%=
+!22023 upper bound cannot be NaN
+%%
+SELECT random(0, 'Inf'::numeric);
+%=
+!22023 upper bound cannot be infinity
+%%
+SELECT random(101, 101);
+%=
+101
+%%
+SELECT random(1000000000001, 1000000000001);
+%=
+1000000000001
+%%
+SELECT random(3.14, 3.14);
+%=
+3.14
+%%
+SELECT r, count(*)
+FROM (SELECT random(-2147483648, 2147483647) r
+      FROM generate_series(1, 1000)) ss
+GROUP BY r HAVING count(*) > 2;
+%=
+%%
+SELECT r, count(*)
+FROM (SELECT random_normal(-9223372036854775808, 9223372036854775807) r
+      FROM generate_series(1, 1000)) ss
+GROUP BY r HAVING count(*) > 1;
+%=
+%%
+SELECT r, count(*)
+FROM (SELECT random_normal(0, 1 - 1e-15) r
+      FROM generate_series(1, 1000)) ss
+GROUP BY r HAVING count(*) > 1;
+%=
+%%
+SELECT (count(*) FILTER (WHERE r < -2104533975)) > 0 AS has_small,
+       (count(*) FILTER (WHERE r > 2104533974)) > 0 AS has_large
+FROM (SELECT random(-2147483648, 2147483647) r FROM generate_series(1, 2000)) ss;
+%=
+t|t
+%%
+SELECT count(*) FILTER (WHERE r < -1500000000 OR r > 1500000000) AS out_of_range,
+       (count(*) FILTER (WHERE r < -1470000000)) > 0 AS has_small,
+       (count(*) FILTER (WHERE r > 1470000000)) > 0 AS has_large
+FROM (SELECT random(-1500000000, 1500000000) r FROM generate_series(1, 2000)) ss;
+%=
+0|t|t
+%%
+SELECT (count(*) FILTER (WHERE r < -9038904596117680292)) > 0 AS has_small,
+       (count(*) FILTER (WHERE r > 9038904596117680291)) > 0 AS has_large
+FROM (SELECT random(-9223372036854775808, 9223372036854775807) r
+      FROM generate_series(1, 2000)) ss;
+%=
+t|t
+%%
+SELECT count(*) FILTER (WHERE r < -1500000000000000 OR r > 1500000000000000) AS out_of_range,
+       (count(*) FILTER (WHERE r < -1470000000000000)) > 0 AS has_small,
+       (count(*) FILTER (WHERE r > 1470000000000000)) > 0 AS has_large
+FROM (SELECT random(-1500000000000000, 1500000000000000) r
+      FROM generate_series(1, 2000)) ss;
+%=
+0|t|t
+%%
+SELECT count(*) FILTER (WHERE r < -1.5 OR r > 1.5) AS out_of_range,
+       (count(*) FILTER (WHERE r < -1.47)) > 0 AS has_small,
+       (count(*) FILTER (WHERE r > 1.47)) > 0 AS has_large
+FROM (SELECT random(-1.500000000000000, 1.500000000000000) r
+      FROM generate_series(1, 2000)) ss;
+%=
+0|t|t
+%%
+SELECT min(r), max(r), count(r) FROM (
+  SELECT DISTINCT random(-50, 49) r FROM generate_series(1, 2500));
+%=
+-50|49|100
+%%
+SELECT min(r), max(r), count(r) FROM (
+  SELECT DISTINCT random(123000000000, 123000000099) r
+  FROM generate_series(1, 2500));
+%=
+123000000000|123000000099|100
+%%
+SELECT min(r), max(r), count(r) FROM (
+  SELECT DISTINCT random(-0.5, 0.49) r FROM generate_series(1, 2500));
+%=
+-0.50|0.49|100
+%%
+CREATE FUNCTION ks_test_uniform_random_int_in_range()
+RETURNS boolean AS
+$$
+DECLARE
+  n int := 1000;        -- Number of samples
+  c float8 := 1.94947;  -- Critical value for 99.9% confidence
+  ok boolean;
+BEGIN
+  ok := (
+    WITH samples AS (
+      SELECT random(0, 999999) / 1000000.0 r FROM generate_series(1, n) ORDER BY 1
+    ), indexed_samples AS (
+      SELECT (row_number() OVER())-1.0 i, r FROM samples
+    )
+    SELECT max(abs(i/n-r)) < c / sqrt(n) FROM indexed_samples
+  );
+  RETURN ok;
+END
+$$
+LANGUAGE plpgsql;
+%=
+%%
+SELECT ks_test_uniform_random_int_in_range() OR
+       ks_test_uniform_random_int_in_range() OR
+       ks_test_uniform_random_int_in_range() AS uniform_int;
+%=
+t
+%%
+CREATE FUNCTION ks_test_uniform_random_bigint_in_range()
+RETURNS boolean AS
+$$
+DECLARE
+  n int := 1000;        -- Number of samples
+  c float8 := 1.94947;  -- Critical value for 99.9% confidence
+  ok boolean;
+BEGIN
+  ok := (
+    WITH samples AS (
+      SELECT random(0, 999999999999) / 1000000000000.0 r FROM generate_series(1, n) ORDER BY 1
+    ), indexed_samples AS (
+      SELECT (row_number() OVER())-1.0 i, r FROM samples
+    )
+    SELECT max(abs(i/n-r)) < c / sqrt(n) FROM indexed_samples
+  );
+  RETURN ok;
+END
+$$
+LANGUAGE plpgsql;
+%=
+%%
+SELECT ks_test_uniform_random_bigint_in_range() OR
+       ks_test_uniform_random_bigint_in_range() OR
+       ks_test_uniform_random_bigint_in_range() AS uniform_bigint;
+%=
+t
+%%
+CREATE FUNCTION ks_test_uniform_random_numeric_in_range()
+RETURNS boolean AS
+$$
+DECLARE
+  n int := 1000;        -- Number of samples
+  c float8 := 1.94947;  -- Critical value for 99.9% confidence
+  ok boolean;
+BEGIN
+  ok := (
+    WITH samples AS (
+      SELECT random(0, 0.999999) r FROM generate_series(1, n) ORDER BY 1
+    ), indexed_samples AS (
+      SELECT (row_number() OVER())-1.0 i, r FROM samples
+    )
+    SELECT max(abs(i/n-r)) < c / sqrt(n) FROM indexed_samples
+  );
+  RETURN ok;
+END
+$$
+LANGUAGE plpgsql;
+%=
+%%
+SELECT ks_test_uniform_random_numeric_in_range() OR
+       ks_test_uniform_random_numeric_in_range() OR
+       ks_test_uniform_random_numeric_in_range() AS uniform_numeric;
+%=
+t
+%%
+SELECT setseed(0.5);
+%=
+
+%%
+SELECT random() FROM generate_series(1, 10);
+%=
+0.9851677175347999
+0.825301858027981
+0.12974610012450416
+0.16356291958601088
+0.6476186144084
+0.8822771983038762
+0.1404566845227775
+0.15619865764623442
+0.5145227426983392
+0.7712969548127826
+%%
+SET extra_float_digits = -1;
+%=
+%%
+SELECT random_normal() FROM generate_series(1, 10);
+%=
+0.20853464493838
+0.26453024054096
+-0.60675246790043
+0.82579942785265
+1.7011161173536
+-0.22344546371619
+0.249712419191
+-1.2494722990669
+0.12562715204368
+0.47539161454401
+%%
+SELECT random_normal(mean => 1, stddev => 0.1) r FROM generate_series(1, 10);
+%=
+1.0060597281173
+1.09685453015
+1.0286920613201
+0.90947567671234
+0.98372476313426
+0.93934454957762
+1.1871350020636
+0.96225768429293
+0.91444120680041
+0.96403105557543
+%%
+SELECT random(1, 6) FROM generate_series(1, 10);
+%=
+5
+4
+5
+1
+6
+1
+1
+3
+6
+5
+%%
+SELECT random(-2147483648, 2147483647) FROM generate_series(1, 10);
+%=
+-84380014
+1287883594
+-1927252904
+13516867
+-1902961616
+-1824286201
+-871264469
+-1225880415
+229836730
+-116039023
+%%
+SELECT random(-9223372036854775808, 9223372036854775807) FROM generate_series(1, 10);
+%=
+-6205280962992680052
+-3583519428011353337
+511801786318122700
+4672737727839409655
+-6674868801536280768
+-7816052100626646489
+-4340613370136007199
+-5873174504107419786
+-2249910101649817824
+-4493828993910792325
+%%
+SELECT random(-1e30, 1e30) FROM generate_series(1, 10);
+%=
+-732116469803315942112255539315
+794641423514877972798449289857
+-576932746026123093304638334719
+420625067723533225139761854757
+-339227806779403187811001078919
+-77667951539418104959241732636
+239810941795708162629328071599
+820784371155896967052141946697
+-377084684544126871150439048352
+-979773225250716295007225086726
+%%
+SELECT random(-0.4, 0.4) FROM generate_series(1, 10);
+%=
+0.1
+0.0
+0.4
+-0.2
+0.1
+0.2
+0.3
+0.0
+-0.2
+0.2
+%%
+SELECT random(0, 1 - 1e-30) FROM generate_series(1, 10);
+%=
+0.676442053784930109917469287265
+0.221310454098356723569995592911
+0.060101338174419259555193956224
+0.509960354695248239243002172364
+0.248680813394555793693952296993
+0.353262552880008646603494668901
+0.760692600450339509843044233719
+0.554987655310094483449494782510
+0.330890988458592995280347745733
+0.665435298280470361228607881507
+%%
+SELECT n, random(0, trim_scale(abs(1 - 10.0^(-n)))) FROM generate_series(-20, 20) n;
+%=
+-20|94174615760837282445
+-19|6692559888531296894
+-18|801114552709125931
+-17|44091460959939971
+-16|2956109297383113
+-15|783332278684523
+-14|81534303241440
+-13|2892623140500
+-12|269397605141
+-11|13027512296
+-10|9178377775
+-9|323534150
+-8|91897803
+-7|6091383
+-6|13174
+-5|92714
+-4|8079
+-3|429
+-2|30
+-1|3
+0|0
+1|0.1
+2|0.69
+3|0.492
+4|0.7380
+5|0.77078
+6|0.738142
+7|0.1808815
+8|0.14908933
+9|0.222654042
+10|0.2281295170
+11|0.73655782966
+12|0.056357256884
+13|0.8998407524375
+14|0.28198400530206
+15|0.713478222805230
+16|0.0415046850936909
+17|0.45946350291315119
+18|0.310966980367873753
+19|0.4967623661709676512
+20|0.60795101234744211935
+%%
+SELECT random('1979-02-08'::date,'2025-07-03'::date) AS random_date_multiple_years;
+%=
+04-09-1986
+%%
+SELECT random('4714-11-24 BC'::date,'5874897-12-31 AD'::date) AS random_date_maximum_range;
+%=
+10-02-2898131
+%%
+SELECT random('1979-02-08'::date,'1979-02-08'::date) AS random_date_empty_range;
+%=
+02-08-1979
+%%
+SELECT random('2024-12-31'::date, '2024-01-01'::date);
+%=
+!22023 lower bound must be less than or equal to upper bound
+%%
+SELECT random('-infinity'::date, '2024-01-01'::date);
+%=
+!22023 lower and upper bounds must be finite
+%%
+SELECT random('2024-12-31'::date, 'infinity'::date);
+%=
+!22023 lower and upper bounds must be finite
+%%
+SELECT random('1979-02-08'::timestamp,'2025-07-03'::timestamp) AS random_timestamp_multiple_years;
+%=
+Fri Jan 27 18:52:05.366009 2017
+%%
+SELECT random('4714-11-24 BC'::timestamp,'294276-12-31 23:59:59.999999'::timestamp) AS random_timestamp_maximum_range;
+%=
+Wed Mar 28 00:45:36.180395 226694
+%%
+SELECT random('2024-07-01 12:00:00.000001'::timestamp, '2024-07-01 12:00:00.999999'::timestamp) AS random_narrow_range;
+%=
+Mon Jul 01 12:00:00.999286 2024
+%%
+SELECT random('1979-02-08'::timestamp,'1979-02-08'::timestamp) AS random_timestamp_empty_range;
+%=
+Thu Feb 08 00:00:00 1979
+%%
+SELECT random('2024-12-31'::timestamp, '2024-01-01'::timestamp);
+%=
+!22023 lower bound must be less than or equal to upper bound
+%%
+SELECT random('-infinity'::timestamp, '2024-01-01'::timestamp);
+%=
+!22023 lower and upper bounds must be finite
+%%
+SELECT random('2024-12-31'::timestamp, 'infinity'::timestamp);
+%=
+!22023 lower and upper bounds must be finite
+%%
+SELECT random('1979-02-08 +01'::timestamptz,'2025-07-03 +02'::timestamptz) AS random_timestamptz_multiple_years;
+%=
+Tue Jun 14 04:41:16.652896 2016 PDT
+%%
+SELECT random('4714-11-24 BC +00'::timestamptz,'294276-12-31 23:59:59.999999 +00'::timestamptz) AS random_timestamptz_maximum_range;
+%=
+Wed Mar 26 14:07:16.980265 31603 PDT
+%%
+SELECT random('2024-07-01 12:00:00.000001 +04'::timestamptz, '2024-07-01 12:00:00.999999 +04'::timestamptz) AS random_timestamptz_narrow_range;
+%=
+Mon Jul 01 01:00:00.835808 2024 PDT
+%%
+SELECT random('1979-02-08 +05'::timestamptz,'1979-02-08 +05'::timestamptz) AS random_timestamptz_empty_range;
+%=
+Wed Feb 07 11:00:00 1979 PST
+%%
+SELECT random('2024-01-01 +06'::timestamptz, '2024-01-01 +07'::timestamptz);
+%=
+!22023 lower bound must be less than or equal to upper bound
+%%
+SELECT random('-infinity'::timestamptz, '2024-01-01 +07'::timestamptz);
+%=
+!22023 lower and upper bounds must be finite
+%%
+SELECT random('2024-01-01 +06'::timestamptz, 'infinity'::timestamptz);
+%=
+!22023 lower and upper bounds must be finite
+%%

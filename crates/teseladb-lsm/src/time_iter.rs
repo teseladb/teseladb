@@ -34,6 +34,8 @@ pub struct TimeScan {
     walked: u64,
     /// Whether the last step stopped at the caller's limit ([`TimeScan::next_within`]).
     stopped: bool,
+    /// The key whose other versions are not wanted ([`TimeScan::skip_older`]).
+    skipped: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for TimeScan {
@@ -58,6 +60,7 @@ impl View {
             finished: false,
             walked: 0,
             stopped: false,
+            skipped: None,
         }
     }
 }
@@ -137,6 +140,12 @@ impl TimeScan {
     /// started).
     pub fn tombstones(&self) -> &[RangeTombstone] {
         &self.tombstones
+    }
+
+    /// Leaves out the older versions of the key it gave last, without walking them: a search in each source goes past
+    /// them.
+    pub fn skip_older(&mut self) {
+        self.skipped = (!self.last.is_empty()).then(|| entry::split(&self.last).0.to_vec());
     }
 
     /// The next version.
@@ -224,6 +233,10 @@ impl TimeScan {
                 if let Err(e) = cursors[i].advance() {
                     return Step::Failed(e);
                 }
+                continue;
+            }
+            if self.skipped.as_deref() == Some(logical) {
+                cursors[i].seek(entry::after_all_versions(logical));
                 continue;
             }
             if ts > self.to {

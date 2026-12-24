@@ -6,7 +6,8 @@
 # nodes; and, after them, the rewrites of the BI tools' syntax, the session's variables, the mapper of `?` placeholders, the start's
 # negotiation and ParameterStatus of the BI port, the table of failed attempts, the ALPN of direct TLS, the
 # credentials and tokens of Flight SQL, the archive's records and key ring in Group 0 (with `droppedAt`), the
-# restore's catalog and entry, the routes of the backup and the restore, and the counts key's three layouts.
+# restore's catalog and entry, the routes of the backup and the restore, and the counts key's three layouts; and the inputs of the types of the
+# relational layer.
 # Each target runs TESELADB_FUZZ_SECS seconds (86400 by default) with seeds that change every batch, one
 # target after another so that each has the machine to itself (the tests of one target file run side by side,
 # a thread each). A failure prints the seed that replays it (TESELADB_FUZZ_SEED=<seed>) and fails its test with
@@ -56,6 +57,9 @@ targets=(
   "teseladb-server lib:backup::fuzz"
   "teseladb-server sql_filters_fuzz"
   "teseladb-server store_response_fuzz"
+  "teseladb-rel-parse parse_fuzz"
+  "teseladb-rel-data input_fuzz"
+  "teseladb-rel-types input_fuzz"
 )
 # The crates that build only on Linux (023 FR-007).
 linux_only=" teseladb-io teseladb-server "

@@ -52,11 +52,25 @@ impl Trust {
     }
 }
 
+/// What a client checks of the certificate of a server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Verify {
+    /// That an anchor vouches for it, and that it has the name of the host.
+    #[default]
+    Full,
+    /// That an anchor vouches for it.
+    Chain,
+    /// Nothing: the channel is encrypted, with whoever is on the other side.
+    Nothing,
+}
+
 /// Settings of a client.
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     /// How the server's certificate is validated.
     pub trust: Trust,
+    /// What is checked of it.
+    pub verify: Verify,
     /// The client certificate, sent when the server asks for one.
     pub identity: Option<CertifiedKey>,
     /// Suites offered, in order of preference.
@@ -84,6 +98,7 @@ impl ClientConfig {
     pub fn new(trust: Trust) -> ClientConfig {
         ClientConfig {
             trust,
+            verify: Verify::Full,
             identity: None,
             suites: CipherSuite::ALL.to_vec(),
             tls12_suites: Tls12Suite::ALL.to_vec(),

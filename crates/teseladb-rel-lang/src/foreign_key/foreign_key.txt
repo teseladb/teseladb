@@ -1,0 +1,441 @@
+create table pk (a int primary key, b text)
+create table fk (x int, y text)
+alter table fk add constraint fk_x foreign key (x) references pk
+\texts
+=> ROW	SELECT fk."x" FROM ONLY "public"."fk" fk LEFT OUTER JOIN ONLY "public"."pk" pk ON ( pk."a" OPERATOR(pg_catalog.=) fk."x") WHERE pk."a" IS NULL AND (fk."x" IS NOT NULL)
+insert into pk values (1, 'one'), (2, 'two'), (3, null)
+insert into fk values (1, 'a'), (2, 'b'), (null, 'c')
+\texts
+insert into fk values (9, 'd')
+=> ERROR	23503	insert or update on table "fk" violates foreign key constraint "fk_x"	Key (x)=(9) is not present in table "pk".			public	fk		fk_x
+update fk set x = 3 where y = 'a'
+update fk set x = 8 where y = 'a'
+=> ERROR	23503	insert or update on table "fk" violates foreign key constraint "fk_x"	Key (x)=(8) is not present in table "pk".			public	fk		fk_x
+update fk set y = 'z' where y = 'a'
+update fk set x = null where y = 'z'
+delete from pk where a = 1
+\texts
+=> ROW	SELECT 1 FROM ONLY "public"."pk" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+=> ROW	SELECT 1 FROM ONLY "public"."fk" x WHERE $1 OPERATOR(pg_catalog.=) "x" FOR KEY SHARE OF x
+delete from pk where a = 2
+=> ERROR	23503	update or delete on table "pk" violates foreign key constraint "fk_x" on table "fk"	Key (a)=(2) is still referenced from table "fk".			public	fk		fk_x
+\texts
+=> ROW	SELECT 1 FROM ONLY "public"."pk" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+=> ROW	SELECT 1 FROM ONLY "public"."fk" x WHERE $1 OPERATOR(pg_catalog.=) "x" FOR KEY SHARE OF x
+update pk set b = 'dos' where a = 2
+\texts
+update pk set a = 5 where a = 2
+=> ERROR	23503	update or delete on table "pk" violates foreign key constraint "fk_x" on table "fk"	Key (a)=(2) is still referenced from table "fk".			public	fk		fk_x
+\texts
+=> ROW	SELECT 1 FROM ONLY "public"."pk" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+=> ROW	SELECT 1 FROM ONLY "public"."fk" x WHERE $1 OPERATOR(pg_catalog.=) "x" FOR KEY SHARE OF x
+update pk set a = 6 where a = 3
+\rows pk
+=> ROW	2	dos
+=> ROW	6	<null>
+\rows fk
+=> ROW	2	b
+=> ROW	<null>	c
+=> ROW	<null>	z
+-- case
+create table pk (a int primary key, b int)
+create table c (x int, y int)
+create table n (x int, y int)
+create table d (x int default 7, y int)
+create table r (x int, y int)
+alter table c add foreign key (x) references pk on delete cascade on update cascade
+alter table n add foreign key (x) references pk on delete set null on update set null
+alter table d add foreign key (x) references pk on delete set default on update set default
+insert into pk values (1, 1), (2, 2), (3, 3), (4, 4), (7, 7)
+insert into c values (1, 10), (2, 20), (2, 21)
+insert into n values (1, 10), (2, 20)
+insert into d values (1, 10), (2, 20)
+delete from pk where a = 1
+\texts
+=> ROW	DELETE FROM ONLY "public"."c" WHERE $1 OPERATOR(pg_catalog.=) "x"
+=> ROW	UPDATE ONLY "public"."n" SET "x" = NULL WHERE $1 OPERATOR(pg_catalog.=) "x"
+=> ROW	UPDATE ONLY "public"."d" SET "x" = DEFAULT WHERE $1 OPERATOR(pg_catalog.=) "x"
+=> ROW	SELECT 1 FROM ONLY "public"."pk" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+=> ROW	SELECT 1 FROM ONLY "public"."d" x WHERE $1 OPERATOR(pg_catalog.=) "x" FOR KEY SHARE OF x
+\rows c
+=> ROW	2	20
+=> ROW	2	21
+\rows n
+=> ROW	2	20
+=> ROW	<null>	10
+\rows d
+=> ROW	2	20
+=> ROW	7	10
+update pk set a = 5 where a = 2
+\texts
+=> ROW	UPDATE ONLY "public"."c" SET "x" = $1 WHERE $2 OPERATOR(pg_catalog.=) "x"
+=> ROW	UPDATE ONLY "public"."n" SET "x" = NULL WHERE $1 OPERATOR(pg_catalog.=) "x"
+=> ROW	UPDATE ONLY "public"."d" SET "x" = DEFAULT WHERE $1 OPERATOR(pg_catalog.=) "x"
+=> ROW	SELECT 1 FROM ONLY "public"."pk" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+=> ROW	SELECT 1 FROM ONLY "public"."d" x WHERE $1 OPERATOR(pg_catalog.=) "x" FOR KEY SHARE OF x
+\rows c
+=> ROW	5	20
+=> ROW	5	21
+\rows n
+=> ROW	<null>	10
+=> ROW	<null>	20
+\rows d
+=> ROW	7	10
+=> ROW	7	20
+delete from pk where a = 7
+=> ERROR	23503	update or delete on table "pk" violates foreign key constraint "d_x_fkey" on table "d"	Key (a)=(7) is still referenced from table "d".			public	d		d_x_fkey
+\texts
+=> ROW	DELETE FROM ONLY "public"."c" WHERE $1 OPERATOR(pg_catalog.=) "x"
+=> ROW	UPDATE ONLY "public"."n" SET "x" = NULL WHERE $1 OPERATOR(pg_catalog.=) "x"
+=> ROW	UPDATE ONLY "public"."d" SET "x" = DEFAULT WHERE $1 OPERATOR(pg_catalog.=) "x"
+=> ROW	SELECT 1 FROM ONLY "public"."pk" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+=> ROW	SELECT 1 FROM ONLY "public"."d" x WHERE $1 OPERATOR(pg_catalog.=) "x" FOR KEY SHARE OF x
+update c set x = 4 where y = 20
+alter table r add foreign key (x) references pk on delete restrict on update restrict
+insert into r values (4, 1)
+delete from pk where a = 4
+=> ERROR	23001	update or delete on table "pk" violates RESTRICT setting of foreign key constraint "r_x_fkey" on table "r"	Key (a)=(4) is referenced from table "r".			public	r		r_x_fkey
+\texts
+=> ROW	DELETE FROM ONLY "public"."c" WHERE $1 OPERATOR(pg_catalog.=) "x"
+=> ROW	UPDATE ONLY "public"."n" SET "x" = NULL WHERE $1 OPERATOR(pg_catalog.=) "x"
+=> ROW	UPDATE ONLY "public"."d" SET "x" = DEFAULT WHERE $1 OPERATOR(pg_catalog.=) "x"
+=> ROW	SELECT 1 FROM ONLY "public"."pk" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+=> ROW	SELECT 1 FROM ONLY "public"."d" x WHERE $1 OPERATOR(pg_catalog.=) "x" FOR KEY SHARE OF x
+=> ROW	SELECT 1 FROM ONLY "public"."r" x WHERE $1 OPERATOR(pg_catalog.=) "x" FOR KEY SHARE OF x
+update pk set a = 6 where a = 4
+=> ERROR	23001	update or delete on table "pk" violates RESTRICT setting of foreign key constraint "r_x_fkey" on table "r"	Key (a)=(4) is referenced from table "r".			public	r		r_x_fkey
+\texts
+=> ROW	UPDATE ONLY "public"."c" SET "x" = $1 WHERE $2 OPERATOR(pg_catalog.=) "x"
+=> ROW	UPDATE ONLY "public"."n" SET "x" = NULL WHERE $1 OPERATOR(pg_catalog.=) "x"
+=> ROW	UPDATE ONLY "public"."d" SET "x" = DEFAULT WHERE $1 OPERATOR(pg_catalog.=) "x"
+=> ROW	SELECT 1 FROM ONLY "public"."pk" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+=> ROW	SELECT 1 FROM ONLY "public"."d" x WHERE $1 OPERATOR(pg_catalog.=) "x" FOR KEY SHARE OF x
+=> ROW	SELECT 1 FROM ONLY "public"."r" x WHERE $1 OPERATOR(pg_catalog.=) "x" FOR KEY SHARE OF x
+delete from pk where a = 3
+\rows pk
+=> ROW	4	4
+=> ROW	5	2
+=> ROW	7	7
+\rows c
+=> ROW	4	20
+=> ROW	5	21
+-- case
+create table pk (a int, b text, c int, primary key (a, b))
+create table s (y text, x int)
+create table f (y text, x int)
+alter table s add constraint s_key foreign key (y, x) references pk (b, a) on update cascade on delete set null (y)
+alter table f add constraint f_key foreign key (y, x) references pk (b, a) match full on update cascade
+\texts
+=> ROW	SELECT fk."y", fk."x" FROM ONLY "public"."f" fk LEFT OUTER JOIN ONLY "public"."pk" pk ON ( pk."b" OPERATOR(pg_catalog.=) fk."y" AND pk."a" OPERATOR(pg_catalog.=) fk."x") WHERE pk."b" IS NULL AND (fk."y" IS NOT NULL OR fk."x" IS NOT NULL)
+insert into pk values (1, 'a', 1), (2, 'b', 2)
+insert into s values ('a', 1), (null, 1), ('zz', null), ('b', 2)
+insert into f values ('a', 1), (null, null)
+insert into f values (null, 1)
+=> ERROR	23503	insert or update on table "f" violates foreign key constraint "f_key"	MATCH FULL does not allow mixing of null and nonnull key values.			public	f		f_key
+insert into f values ('a', 2)
+=> ERROR	23503	insert or update on table "f" violates foreign key constraint "f_key"	Key (y, x)=(a, 2) is not present in table "pk".			public	f		f_key
+insert into s values ('a', 2)
+=> ERROR	23503	insert or update on table "s" violates foreign key constraint "s_key"	Key (y, x)=(a, 2) is not present in table "pk".			public	s		s_key
+update pk set c = 5 where a = 1
+update pk set b = 'c' where a = 1
+\texts
+=> ROW	UPDATE ONLY "public"."s" SET "y" = $1, "x" = $2 WHERE $3 OPERATOR(pg_catalog.=) "y" AND $4 OPERATOR(pg_catalog.=) "x"
+=> ROW	UPDATE ONLY "public"."f" SET "y" = $1, "x" = $2 WHERE $3 OPERATOR(pg_catalog.=) "y" AND $4 OPERATOR(pg_catalog.=) "x"
+\rows s
+=> ROW	<null>	1
+=> ROW	b	2
+=> ROW	c	1
+=> ROW	zz	<null>
+\rows f
+=> ROW	<null>	<null>
+=> ROW	c	1
+delete from pk where a = 2
+\texts
+=> ROW	UPDATE ONLY "public"."s" SET "y" = NULL WHERE $1 OPERATOR(pg_catalog.=) "y" AND $2 OPERATOR(pg_catalog.=) "x"
+=> ROW	SELECT 1 FROM ONLY "public"."pk" x WHERE "b" OPERATOR(pg_catalog.=) $1 AND "a" OPERATOR(pg_catalog.=) $2 FOR KEY SHARE OF x
+=> ROW	SELECT 1 FROM ONLY "public"."f" x WHERE $1 OPERATOR(pg_catalog.=) "y" AND $2 OPERATOR(pg_catalog.=) "x" FOR KEY SHARE OF x
+\rows s
+=> ROW	<null>	1
+=> ROW	<null>	2
+=> ROW	c	1
+=> ROW	zz	<null>
+delete from pk where a = 1
+=> ERROR	23503	update or delete on table "pk" violates foreign key constraint "f_key" on table "f"	Key (b, a)=(c, 1) is still referenced from table "f".			public	f		f_key
+update f set x = null where x = 1
+=> ERROR	23503	insert or update on table "f" violates foreign key constraint "f_key"	MATCH FULL does not allow mixing of null and nonnull key values.			public	f		f_key
+-- case
+create table pk4 (a int primary key)
+create table pk8 (a bigint primary key)
+create table pkt (a text primary key)
+create table pkn (a numeric primary key)
+create table f8 (x bigint)
+create table f2 (x smallint)
+create table fv (x varchar(10))
+create table fn (x int)
+insert into pk4 values (1), (2)
+insert into pk8 values (1), (2)
+insert into pkt values ('a'), ('b')
+insert into pkn values (1), (2.5)
+alter table f8 add constraint k foreign key (x) references pk4 on update cascade on delete cascade
+alter table f2 add constraint k foreign key (x) references pk8 on update cascade
+alter table fv add constraint k foreign key (x) references pkt on update cascade on delete set null
+\texts
+=> ROW	SELECT fk."x" FROM ONLY "public"."fv" fk LEFT OUTER JOIN ONLY "public"."pkt" pk ON ( pk."a" OPERATOR(pg_catalog.=) fk."x"::pg_catalog.text) WHERE pk."a" IS NULL AND (fk."x" IS NOT NULL)
+alter table fn add constraint k foreign key (x) references pkn
+\texts
+=> ROW	SELECT fk."x" FROM ONLY "public"."fn" fk LEFT OUTER JOIN ONLY "public"."pkn" pk ON ( pk."a" OPERATOR(pg_catalog.=) fk."x"::pg_catalog."numeric") WHERE pk."a" IS NULL AND (fk."x" IS NOT NULL)
+insert into f8 values (1)
+insert into f8 values (5000000000)
+=> ERROR	23503	insert or update on table "f8" violates foreign key constraint "k"	Key (x)=(5000000000) is not present in table "pk4".			public	f8		k
+insert into f2 values (2)
+insert into f2 values (3)
+=> ERROR	23503	insert or update on table "f2" violates foreign key constraint "k"	Key (x)=(3) is not present in table "pk8".			public	f2		k
+insert into fv values ('a')
+insert into fv values ('c')
+=> ERROR	23503	insert or update on table "fv" violates foreign key constraint "k"	Key (x)=(c) is not present in table "pkt".			public	fv		k
+insert into fn values (1)
+\texts
+=> ROW	SELECT 1 FROM ONLY "public"."pkn" x WHERE "a" OPERATOR(pg_catalog.=) $1::pg_catalog."numeric" FOR KEY SHARE OF x
+insert into fn values (2)
+=> ERROR	23503	insert or update on table "fn" violates foreign key constraint "k"	Key (x)=(2) is not present in table "pkn".			public	fn		k
+\texts
+=> ROW	SELECT 1 FROM ONLY "public"."pkn" x WHERE "a" OPERATOR(pg_catalog.=) $1::pg_catalog."numeric" FOR KEY SHARE OF x
+update fn set x = 1
+\texts
+update pk4 set a = 3 where a = 1
+\texts
+=> ROW	UPDATE ONLY "public"."f8" SET "x" = $1 WHERE $2 OPERATOR(pg_catalog.=) "x"
+delete from pk4 where a = 3
+\texts
+=> ROW	DELETE FROM ONLY "public"."f8" WHERE $1 OPERATOR(pg_catalog.=) "x"
+update pk8 set a = 4 where a = 2
+\texts
+=> ROW	UPDATE ONLY "public"."f2" SET "x" = $1 WHERE $2 OPERATOR(pg_catalog.=) "x"
+update pkt set a = 'x' where a = 'a'
+\texts
+=> ROW	UPDATE ONLY "public"."fv" SET "x" = $1 WHERE $2 OPERATOR(pg_catalog.=) "x"::pg_catalog.text
+delete from pkt where a = 'x'
+\texts
+=> ROW	UPDATE ONLY "public"."fv" SET "x" = NULL WHERE $1 OPERATOR(pg_catalog.=) "x"::pg_catalog.text
+delete from pkn where a = 1
+=> ERROR	23503	update or delete on table "pkn" violates foreign key constraint "k" on table "fn"	Key (a)=(1) is still referenced from table "fn".			public	fn		k
+\texts
+=> ROW	SELECT 1 FROM ONLY "public"."pkn" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+=> ROW	SELECT 1 FROM ONLY "public"."fn" x WHERE $1 OPERATOR(pg_catalog.=) "x"::pg_catalog."numeric" FOR KEY SHARE OF x
+\rows f8
+\rows f2
+=> ROW	4
+\rows fv
+=> ROW	<null>
+-- case
+create table t (a int primary key, up int)
+alter table t add foreign key (up) references t on delete cascade on update cascade
+insert into t values (1, null), (2, 1), (3, 2), (4, 4)
+insert into t values (5, 6), (6, 5)
+insert into t values (8, 9)
+=> ERROR	23503	insert or update on table "t" violates foreign key constraint "t_up_fkey"	Key (up)=(9) is not present in table "t".			public	t		t_up_fkey
+update t set a = 40 where a = 4
+\rows t
+=> ROW	1	<null>
+=> ROW	2	1
+=> ROW	3	2
+=> ROW	40	40
+=> ROW	5	6
+=> ROW	6	5
+update t set a = 10 where a = 1
+\texts
+=> ROW	UPDATE ONLY "public"."t" SET "up" = $1 WHERE $2 OPERATOR(pg_catalog.=) "up"
+\rows t
+=> ROW	10	<null>
+=> ROW	2	10
+=> ROW	3	2
+=> ROW	40	40
+=> ROW	5	6
+=> ROW	6	5
+delete from t where a = 10
+\texts
+=> ROW	DELETE FROM ONLY "public"."t" WHERE $1 OPERATOR(pg_catalog.=) "up"
+=> ROW	DELETE FROM ONLY "public"."t" WHERE $1 OPERATOR(pg_catalog.=) "up"
+=> ROW	DELETE FROM ONLY "public"."t" WHERE $1 OPERATOR(pg_catalog.=) "up"
+\rows t
+=> ROW	40	40
+=> ROW	5	6
+=> ROW	6	5
+-- case
+create table pk (a int, b int, primary key (a, b))
+create table fk (x int, y int)
+insert into pk values (1, 1)
+insert into fk values (1, 1), (null, 5)
+alter table fk add constraint k1 foreign key (x, y) references pk
+\texts
+=> ROW	SELECT fk."x", fk."y" FROM ONLY "public"."fk" fk LEFT OUTER JOIN ONLY "public"."pk" pk ON ( pk."a" OPERATOR(pg_catalog.=) fk."x" AND pk."b" OPERATOR(pg_catalog.=) fk."y") WHERE pk."a" IS NULL AND (fk."x" IS NOT NULL AND fk."y" IS NOT NULL)
+alter table fk add constraint k2 foreign key (x, y) references pk match full
+=> ERROR	23503	insert or update on table "fk" violates foreign key constraint "k2"	MATCH FULL does not allow mixing of null and nonnull key values.			public	fk		k2
+\texts
+=> ROW	SELECT fk."x", fk."y" FROM ONLY "public"."fk" fk LEFT OUTER JOIN ONLY "public"."pk" pk ON ( pk."a" OPERATOR(pg_catalog.=) fk."x" AND pk."b" OPERATOR(pg_catalog.=) fk."y") WHERE pk."a" IS NULL AND (fk."x" IS NOT NULL OR fk."y" IS NOT NULL)
+insert into fk values (3, null)
+update fk set x = 2, y = 2 where y = 5
+=> ERROR	23503	insert or update on table "fk" violates foreign key constraint "k1"	Key (x, y)=(2, 2) is not present in table "pk".			public	fk		k1
+alter table fk add constraint k3 foreign key (x, y) references pk not valid
+insert into fk values (2, 2)
+=> ERROR	23503	insert or update on table "fk" violates foreign key constraint "k1"	Key (x, y)=(2, 2) is not present in table "pk".			public	fk		k1
+alter table fk add constraint k4 foreign key (y, x) references pk (b, a)
+delete from pk where a = 1
+=> ERROR	23503	update or delete on table "pk" violates foreign key constraint "k1" on table "fk"	Key (a, b)=(1, 1) is still referenced from table "fk".			public	fk		k1
+-- case
+create table pk (a text primary key)
+create table fk (x text collate "C")
+insert into pk values ('a')
+insert into fk values ('a'), ('b')
+alter table fk add constraint k foreign key (x) references pk
+=> ERROR	23503	insert or update on table "fk" violates foreign key constraint "k"	Key (x)=(b) is not present in table "pk".			public	fk		k
+\texts
+=> ROW	SELECT fk."x" FROM ONLY "public"."fk" fk LEFT OUTER JOIN ONLY "public"."pk" pk ON ( pk."a" OPERATOR(pg_catalog.=) fk."x" COLLATE "pg_catalog"."default") WHERE pk."a" IS NULL AND (fk."x" IS NOT NULL)
+-- case
+create table "The pk" ("The ""a""" int primary key)
+create table "The fk" ("select" int)
+alter table "The fk" add constraint "The k" foreign key ("select") references "The pk" on delete cascade
+\texts
+=> ROW	SELECT fk."select" FROM ONLY "public"."The fk" fk LEFT OUTER JOIN ONLY "public"."The pk" pk ON ( pk."The ""a""" OPERATOR(pg_catalog.=) fk."select") WHERE pk."The ""a""" IS NULL AND (fk."select" IS NOT NULL)
+insert into "The pk" values (1)
+insert into "The fk" values (1), (null)
+insert into "The fk" values (2)
+=> ERROR	23503	insert or update on table "The fk" violates foreign key constraint "The k"	Key (select)=(2) is not present in table "The pk".			public	The fk		The k
+delete from "The pk" where "The ""a""" = 1
+\texts
+=> ROW	DELETE FROM ONLY "public"."The fk" WHERE $1 OPERATOR(pg_catalog.=) "select"
+-- case
+create table pk (a int primary key)
+create table fk (z int, x int) partition by range (x)
+create table fk1 partition of fk for values from (1) to (10)
+create table fk2 (x int, z int)
+alter table fk attach partition fk2 for values from (10) to (20)
+insert into pk values (1), (2), (11), (12)
+insert into fk1 values (0, 1)
+insert into fk2 values (11, 0), (12, 0)
+alter table fk add constraint k foreign key (x) references pk on delete cascade on update cascade
+\texts
+=> ROW	SELECT fk."x" FROM ONLY "public"."fk1" fk LEFT OUTER JOIN ONLY "public"."pk" pk ON ( pk."a" OPERATOR(pg_catalog.=) fk."x") WHERE pk."a" IS NULL AND (fk."x" IS NOT NULL)
+=> ROW	SELECT fk."x" FROM ONLY "public"."fk2" fk LEFT OUTER JOIN ONLY "public"."pk" pk ON ( pk."a" OPERATOR(pg_catalog.=) fk."x") WHERE pk."a" IS NULL AND (fk."x" IS NOT NULL)
+insert into fk1 values (0, 9)
+=> ERROR	23503	insert or update on table "fk1" violates foreign key constraint "k"	Key (x)=(9) is not present in table "pk".			public	fk1		k
+insert into fk2 values (19, 0)
+=> ERROR	23503	insert or update on table "fk2" violates foreign key constraint "k"	Key (x)=(19) is not present in table "pk".			public	fk2		k
+update fk2 set x = 18 where x = 11
+=> ERROR	23503	insert or update on table "fk2" violates foreign key constraint "k"	Key (x)=(18) is not present in table "pk".			public	fk2		k
+delete from pk where a = 11
+\texts
+=> ROW	DELETE FROM "public"."fk" WHERE $1 OPERATOR(pg_catalog.=) "x"
+update pk set a = 13 where a = 12
+\texts
+=> ROW	UPDATE "public"."fk" SET "x" = $1 WHERE $2 OPERATOR(pg_catalog.=) "x"
+\rows fk
+=> ROW	0	1
+=> ROW	0	13
+-- case
+create table pk (a int, b int, primary key (a)) partition by range (a)
+create table pk1 partition of pk for values from (1) to (10)
+create table pk2 (b int, a int not null)
+alter table pk attach partition pk2 for values from (10) to (20)
+create table fk (x int)
+alter table fk add constraint k foreign key (x) references pk
+\texts
+=> ROW	SELECT fk."x" FROM ONLY "public"."fk" fk LEFT OUTER JOIN "public"."pk" pk ON ( pk."a" OPERATOR(pg_catalog.=) fk."x") WHERE pk."a" IS NULL AND (fk."x" IS NOT NULL)
+insert into pk1 values (1, 0), (2, 0)
+insert into pk2 values (0, 11), (0, 12)
+insert into fk values (1), (11)
+\texts
+=> ROW	SELECT 1 FROM "public"."pk" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+=> ROW	SELECT 1 FROM "public"."pk" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+insert into fk values (15)
+=> ERROR	23503	insert or update on table "fk" violates foreign key constraint "k"	Key (x)=(15) is not present in table "pk".			public	fk		k
+\texts
+=> ROW	SELECT 1 FROM "public"."pk" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+delete from pk1 where a = 1
+=> ERROR	23503	update or delete on table "pk1" violates foreign key constraint "k_1" on table "fk"	Key (a)=(1) is still referenced from table "fk".			public	fk		k_1
+\texts
+=> ROW	SELECT 1 FROM ONLY "public"."pk1" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+=> ROW	SELECT 1 FROM ONLY "public"."fk" x WHERE $1 OPERATOR(pg_catalog.=) "x" FOR KEY SHARE OF x
+delete from pk2 where a = 11
+=> ERROR	23503	update or delete on table "pk2" violates foreign key constraint "k_2" on table "fk"	Key (a)=(11) is still referenced from table "fk".			public	fk		k_2
+\texts
+=> ROW	SELECT 1 FROM ONLY "public"."pk2" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+=> ROW	SELECT 1 FROM ONLY "public"."fk" x WHERE $1 OPERATOR(pg_catalog.=) "x" FOR KEY SHARE OF x
+delete from pk2 where a = 12
+\texts
+=> ROW	SELECT 1 FROM ONLY "public"."pk2" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+=> ROW	SELECT 1 FROM ONLY "public"."fk" x WHERE $1 OPERATOR(pg_catalog.=) "x" FOR KEY SHARE OF x
+update pk1 set a = 3 where a = 1
+=> ERROR	23503	update or delete on table "pk1" violates foreign key constraint "k_1" on table "fk"	Key (a)=(1) is still referenced from table "fk".			public	fk		k_1
+alter table pk detach partition pk2
+=> ERROR	23503	removing partition "pk2" violates foreign key constraint "k_2"	Key (x)=(11) is still referenced from table "fk".			public	fk		k_2
+\texts
+=> ROW	SELECT fk."x" FROM ONLY "public"."fk" fk JOIN "public"."pk2" pk ON ( pk."a" OPERATOR(pg_catalog.=) fk."x") WHERE ((pk.a IS NOT NULL) AND (pk.a >= 10) AND (pk.a < 20)) AND (fk."x" IS NOT NULL)
+delete from fk where x = 11
+alter table pk detach partition pk2
+\texts
+=> ROW	SELECT fk."x" FROM ONLY "public"."fk" fk JOIN "public"."pk2" pk ON ( pk."a" OPERATOR(pg_catalog.=) fk."x") WHERE ((pk.a IS NOT NULL) AND (pk.a >= 10) AND (pk.a < 20)) AND (fk."x" IS NOT NULL)
+-- case
+create role alice37
+create role bob37
+set role alice37
+create table pk (a int primary key)
+create table fk (x int)
+alter table fk add constraint k foreign key (x) references pk
+insert into pk values (1), (2)
+insert into fk values (1)
+grant insert on fk to bob37
+grant delete on pk to bob37
+set role bob37
+insert into fk values (5)
+=> ERROR	23503	insert or update on table "fk" violates foreign key constraint "k"	Key is not present in table "pk".			public	fk		k
+set role alice37
+alter table fk enable row level security
+alter table fk force row level security
+delete from pk where a = 1
+=> ERROR	23503	update or delete on table "pk" violates foreign key constraint "k" on table "fk"	Key (a)=(1) is still referenced from table "fk".			public	fk		k
+set role ref
+alter table fk disable row level security
+insert into fk values (6)
+=> ERROR	23503	insert or update on table "fk" violates foreign key constraint "k"	Key (x)=(6) is not present in table "pk".			public	fk		k
+set role alice37
+revoke all on pk from alice37
+insert into fk values (2)
+=> ERROR	42501	permission denied for table pk
+-- case
+create table pf (a float8 primary key)
+create table ff (x float8)
+create table pn (a numeric primary key)
+create table fn (x numeric)
+alter table ff add constraint k foreign key (x) references pf on update cascade
+alter table fn add constraint k foreign key (x) references pn on update cascade
+insert into pf values (0)
+insert into ff values (0)
+insert into pn values (1.0)
+insert into fn values (1)
+update pf set a = '-0' where a = 0
+\texts
+=> ROW	UPDATE ONLY "public"."ff" SET "x" = $1 WHERE $2 OPERATOR(pg_catalog.=) "x"
+update pn set a = 1.00 where a = 1
+\texts
+=> ROW	UPDATE ONLY "public"."fn" SET "x" = $1 WHERE $2 OPERATOR(pg_catalog.=) "x"
+update pn set a = 1.00 where a = 1
+\texts
+\rows ff
+=> ROW	-0
+\rows fn
+=> ROW	1.00
+update fn set x = 1.000 where x = 1
+\texts
+-- case
+create role alice37
+create role bob37
+set role bob37
+create table pk (a int primary key)
+insert into pk values (1), (2)
+grant references on pk to alice37
+set role alice37
+create table fk (x int)
+insert into fk values (1), (null)
+alter table fk add constraint k1 foreign key (x) references pk
+\texts

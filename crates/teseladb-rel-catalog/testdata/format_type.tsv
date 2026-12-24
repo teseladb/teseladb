@@ -1,0 +1,273 @@
+16	-1	boolean	boolean
+17	-1	bytea	bytea
+18	-1	"char"	"char"
+18	0	"char"(0)	"char"
+18	1	"char"(1)	"char"
+18	4	"char"(4)	"char"
+18	5	"char"(5)	"char"
+18	14	"char"(14)	"char"
+18	327679	"char"(327679)	"char"
+18	655364	"char"(655364)	"char"
+18	786438	"char"(786438)	"char"
+18	268435459	"char"(268435459)	"char"
+18	2147418115	"char"(2147418115)	"char"
+19	-1	name	name
+19	0	name(0)	name
+19	1	name(1)	name
+19	4	name(4)	name
+19	5	name(5)	name
+19	14	name(14)	name
+19	327679	name(327679)	name
+19	655364	name(655364)	name
+19	786438	name(786438)	name
+19	268435459	name(268435459)	name
+19	2147418115	name(2147418115)	name
+20	-1	bigint	bigint
+21	-1	smallint	smallint
+22	-1	int2vector	int2vector
+23	-1	integer	integer
+24	-1	regproc	regproc
+25	-1	text	text
+26	-1	oid	oid
+27	-1	tid	tid
+28	-1	xid	xid
+29	-1	cid	cid
+30	-1	oidvector	oidvector
+32	-1	pg_ddl_command	pg_ddl_command
+114	-1	json	json
+142	-1	xml	xml
+143	-1	xml[]	xml[]
+194	-1	pg_node_tree	pg_node_tree
+199	-1	json[]	json[]
+210	-1	pg_type[]	pg_type[]
+269	-1	table_am_handler	table_am_handler
+270	-1	pg_attribute[]	pg_attribute[]
+271	-1	xid8[]	xid8[]
+272	-1	pg_proc[]	pg_proc[]
+273	-1	pg_class[]	pg_class[]
+325	-1	index_am_handler	index_am_handler
+600	-1	point	point
+601	-1	lseg	lseg
+602	-1	path	path
+603	-1	box	box
+604	-1	polygon	polygon
+628	-1	line	line
+629	-1	line[]	line[]
+650	-1	cidr	cidr
+651	-1	cidr[]	cidr[]
+700	-1	real	real
+701	-1	double precision	double precision
+705	-1	unknown	unknown
+718	-1	circle	circle
+719	-1	circle[]	circle[]
+774	-1	macaddr8	macaddr8
+775	-1	macaddr8[]	macaddr8[]
+790	-1	money	money
+791	-1	money[]	money[]
+829	-1	macaddr	macaddr
+869	-1	inet	inet
+1000	-1	boolean[]	boolean[]
+1001	-1	bytea[]	bytea[]
+1002	-1	"char"[]	"char"[]
+1002	0	"char"(0)[]	"char"[]
+1002	1	"char"(1)[]	"char"[]
+1002	4	"char"(4)[]	"char"[]
+1002	5	"char"(5)[]	"char"[]
+1002	14	"char"(14)[]	"char"[]
+1002	327679	"char"(327679)[]	"char"[]
+1002	655364	"char"(655364)[]	"char"[]
+1002	786438	"char"(786438)[]	"char"[]
+1002	268435459	"char"(268435459)[]	"char"[]
+1002	2147418115	"char"(2147418115)[]	"char"[]
+1003	-1	name[]	name[]
+1003	0	name(0)[]	name[]
+1003	1	name(1)[]	name[]
+1003	4	name(4)[]	name[]
+1003	5	name(5)[]	name[]
+1003	14	name(14)[]	name[]
+1003	327679	name(327679)[]	name[]
+1003	655364	name(655364)[]	name[]
+1003	786438	name(786438)[]	name[]
+1003	268435459	name(268435459)[]	name[]
+1003	2147418115	name(2147418115)[]	name[]
+1005	-1	smallint[]	smallint[]
+1006	-1	int2vector[]	int2vector[]
+1007	-1	integer[]	integer[]
+1008	-1	regproc[]	regproc[]
+1009	-1	text[]	text[]
+1010	-1	tid[]	tid[]
+1011	-1	xid[]	xid[]
+1012	-1	cid[]	cid[]
+1013	-1	oidvector[]	oidvector[]
+1014	-1	bpchar[]	character[]
+1014	0	character[]	character[]
+1014	1	character[]	character[]
+1014	4	character[]	character[]
+1014	5	character(1)[]	character[]
+1014	14	character(10)[]	character[]
+1014	327679	character(327675)[]	character[]
+1014	655364	character(655360)[]	character[]
+1014	786438	character(786434)[]	character[]
+1014	268435459	character(268435455)[]	character[]
+1014	2147418115	character(2147418111)[]	character[]
+1015	-1	character varying[]	character varying[]
+1015	0	character varying[]	character varying[]
+1015	1	character varying[]	character varying[]
+1015	4	character varying[]	character varying[]
+1015	5	character varying(1)[]	character varying[]
+1015	14	character varying(10)[]	character varying[]
+1015	327679	character varying(327675)[]	character varying[]
+1015	655364	character varying(655360)[]	character varying[]
+1015	786438	character varying(786434)[]	character varying[]
+1015	268435459	character varying(268435455)[]	character varying[]
+1015	2147418115	character varying(2147418111)[]	character varying[]
+1016	-1	bigint[]	bigint[]
+1017	-1	point[]	point[]
+1018	-1	lseg[]	lseg[]
+1019	-1	path[]	path[]
+1020	-1	box[]	box[]
+1021	-1	real[]	real[]
+1022	-1	double precision[]	double precision[]
+1027	-1	polygon[]	polygon[]
+1028	-1	oid[]	oid[]
+1033	-1	aclitem	aclitem
+1034	-1	aclitem[]	aclitem[]
+1040	-1	macaddr[]	macaddr[]
+1041	-1	inet[]	inet[]
+1042	-1	bpchar	character
+1042	0	character	character
+1042	1	character	character
+1042	4	character	character
+1042	5	character(1)	character
+1042	14	character(10)	character
+1042	327679	character(327675)	character
+1042	655364	character(655360)	character
+1042	786438	character(786434)	character
+1042	268435459	character(268435455)	character
+1042	2147418115	character(2147418111)	character
+1043	-1	character varying	character varying
+1043	0	character varying	character varying
+1043	1	character varying	character varying
+1043	4	character varying	character varying
+1043	5	character varying(1)	character varying
+1043	14	character varying(10)	character varying
+1043	327679	character varying(327675)	character varying
+1043	655364	character varying(655360)	character varying
+1043	786438	character varying(786434)	character varying
+1043	268435459	character varying(268435455)	character varying
+1043	2147418115	character varying(2147418111)	character varying
+1082	-1	date	date
+1083	-1	time without time zone	time without time zone
+1114	-1	timestamp without time zone	timestamp without time zone
+1115	-1	timestamp without time zone[]	timestamp without time zone[]
+1182	-1	date[]	date[]
+1183	-1	time without time zone[]	time without time zone[]
+1184	-1	timestamp with time zone	timestamp with time zone
+1185	-1	timestamp with time zone[]	timestamp with time zone[]
+1186	-1	interval	interval
+1187	-1	interval[]	interval[]
+1231	-1	numeric[]	numeric[]
+1263	-1	cstring[]	cstring[]
+1266	-1	time with time zone	time with time zone
+1270	-1	time with time zone[]	time with time zone[]
+1560	-1	"bit"	bit
+1561	-1	"bit"[]	bit[]
+1562	-1	bit varying	bit varying
+1563	-1	bit varying[]	bit varying[]
+1700	-1	numeric	numeric
+1790	-1	refcursor	refcursor
+2201	-1	refcursor[]	refcursor[]
+2202	-1	regprocedure	regprocedure
+2203	-1	regoper	regoper
+2204	-1	regoperator	regoperator
+2205	-1	regclass	regclass
+2206	-1	regtype	regtype
+2207	-1	regprocedure[]	regprocedure[]
+2208	-1	regoper[]	regoper[]
+2209	-1	regoperator[]	regoperator[]
+2210	-1	regclass[]	regclass[]
+2211	-1	regtype[]	regtype[]
+2249	-1	record	record
+2275	-1	cstring	cstring
+2276	-1	"any"	"any"
+2277	-1	anyarray	anyarray
+2278	-1	void	void
+2279	-1	trigger	trigger
+2280	-1	language_handler	language_handler
+2281	-1	internal	internal
+2283	-1	anyelement	anyelement
+2287	-1	record[]	record[]
+2776	-1	anynonarray	anynonarray
+2949	-1	txid_snapshot[]	txid_snapshot[]
+2950	-1	uuid	uuid
+2951	-1	uuid[]	uuid[]
+2970	-1	txid_snapshot	txid_snapshot
+3115	-1	fdw_handler	fdw_handler
+3220	-1	pg_lsn	pg_lsn
+3221	-1	pg_lsn[]	pg_lsn[]
+3310	-1	tsm_handler	tsm_handler
+3361	-1	pg_ndistinct	pg_ndistinct
+3402	-1	pg_dependencies	pg_dependencies
+3500	-1	anyenum	anyenum
+3614	-1	tsvector	tsvector
+3615	-1	tsquery	tsquery
+3642	-1	gtsvector	gtsvector
+3643	-1	tsvector[]	tsvector[]
+3644	-1	gtsvector[]	gtsvector[]
+3645	-1	tsquery[]	tsquery[]
+3734	-1	regconfig	regconfig
+3735	-1	regconfig[]	regconfig[]
+3769	-1	regdictionary	regdictionary
+3770	-1	regdictionary[]	regdictionary[]
+3802	-1	jsonb	jsonb
+3807	-1	jsonb[]	jsonb[]
+3831	-1	anyrange	anyrange
+3838	-1	event_trigger	event_trigger
+3904	-1	int4range	int4range
+3905	-1	int4range[]	int4range[]
+3906	-1	numrange	numrange
+3907	-1	numrange[]	numrange[]
+3908	-1	tsrange	tsrange
+3909	-1	tsrange[]	tsrange[]
+3910	-1	tstzrange	tstzrange
+3911	-1	tstzrange[]	tstzrange[]
+3912	-1	daterange	daterange
+3913	-1	daterange[]	daterange[]
+3926	-1	int8range	int8range
+3927	-1	int8range[]	int8range[]
+4072	-1	jsonpath	jsonpath
+4073	-1	jsonpath[]	jsonpath[]
+4089	-1	regnamespace	regnamespace
+4090	-1	regnamespace[]	regnamespace[]
+4096	-1	regrole	regrole
+4097	-1	regrole[]	regrole[]
+4191	-1	regcollation	regcollation
+4192	-1	regcollation[]	regcollation[]
+4451	-1	int4multirange	int4multirange
+4532	-1	nummultirange	nummultirange
+4533	-1	tsmultirange	tsmultirange
+4534	-1	tstzmultirange	tstzmultirange
+4535	-1	datemultirange	datemultirange
+4536	-1	int8multirange	int8multirange
+4537	-1	anymultirange	anymultirange
+4538	-1	anycompatiblemultirange	anycompatiblemultirange
+4600	-1	pg_brin_bloom_summary	pg_brin_bloom_summary
+4601	-1	pg_brin_minmax_multi_summary	pg_brin_minmax_multi_summary
+5017	-1	pg_mcv_list	pg_mcv_list
+5038	-1	pg_snapshot	pg_snapshot
+5039	-1	pg_snapshot[]	pg_snapshot[]
+5069	-1	xid8	xid8
+5077	-1	anycompatible	anycompatible
+5078	-1	anycompatiblearray	anycompatiblearray
+5079	-1	anycompatiblenonarray	anycompatiblenonarray
+5080	-1	anycompatiblerange	anycompatiblerange
+6150	-1	int4multirange[]	int4multirange[]
+6151	-1	nummultirange[]	nummultirange[]
+6152	-1	tsmultirange[]	tsmultirange[]
+6153	-1	tstzmultirange[]	tstzmultirange[]
+6155	-1	datemultirange[]	datemultirange[]
+6157	-1	int8multirange[]	int8multirange[]
+6437	-1	oid8	oid8
+6442	-1	oid8[]	oid8[]
+6490	-1	regdatabase	regdatabase
+6491	-1	regdatabase[]	regdatabase[]

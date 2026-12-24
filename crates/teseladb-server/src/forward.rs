@@ -45,6 +45,8 @@ const GATE: u8 = 9;
 const CURRENT_OPS: u8 = 10;
 /// Tag of [`Request::Http`].
 const HTTP: u8 = 11;
+/// Tag of [`Request::Rel`].
+const REL: u8 = 12;
 /// The answer of a node to [`Request::Gate`] that applies the gates.
 pub const GATE_HELD: u8 = 1;
 /// The answer of a node to [`Request::Gate`] that does not apply them yet.
@@ -115,6 +117,9 @@ pub enum Request {
     /// (019 FR-008, FR-020), with the caller's certificate user (`crate::http_service::Forwarded`,
     /// encoded): the answer is the HTTP response, encoded the same way.
     Http(Vec<u8>),
+    /// What a node asks another about its relational sessions (036 FR-009): an
+    /// `teseladb_rel_session::node::Ask`, encoded. The answer is an `Answer`, encoded.
+    Rel(Vec<u8>),
 }
 
 impl Request {
@@ -178,6 +183,7 @@ impl Request {
             }
             Request::CurrentOps => vec![CURRENT_OPS],
             Request::Http(b) => [&[HTTP][..], b].concat(),
+            Request::Rel(b) => [&[REL][..], b].concat(),
         }
     }
 
@@ -201,6 +207,7 @@ impl Request {
             }
             DATA => Ok(Request::Data(b[1..].to_vec())),
             HTTP => Ok(Request::Http(b[1..].to_vec())),
+            REL => Ok(Request::Rel(b[1..].to_vec())),
             CATALOG => Ok(Request::Catalog(b[1..].to_vec())),
             KILL_SESSIONS => {
                 let scope = match d.u8()? {
@@ -395,6 +402,8 @@ mod tests {
         assert_eq!(Request::decode(&Request::CurrentOps.encode()), Ok(Request::CurrentOps));
         let http = Request::Http(b"GET /v1".to_vec());
         assert_eq!(Request::decode(&http.encode()), Ok(http));
+        let rel = Request::Rel(vec![4, 1]);
+        assert_eq!(Request::decode(&rel.encode()), Ok(rel));
         assert!(Request::decode(&[CURRENT_OPS, 0]).is_err());
         assert!(Request::decode(&[GATE, 0, 0, 0, 1]).is_err());
         assert!(Request::decode(&[GATE, 0, 0, 0, 1, 1, 0]).is_err());

@@ -42,6 +42,23 @@ impl Lsm {
         memtables + files
     }
 
+    /// The logical keys strictly inside `[start, end)` where a block of a file ends, in order and once each: they cut the
+    /// interval in one piece more than they are, each with about the rows of a block, without reading any. The memtables
+    /// are not looked at: what they hold falls in the pieces of the files, or in the only one there is without them.
+    #[must_use]
+    pub fn block_cuts(&self, start: &[u8], end: &[u8]) -> Vec<Vec<u8>> {
+        let mut cuts: Vec<&[u8]> = self
+            .version
+            .files()
+            .filter(|t| t.props.hi.as_slice() >= start && t.props.lo.as_slice() < end)
+            .flat_map(|t| t.index_entries().map(|(last, _)| logical(last)))
+            .filter(|k| start < *k && *k < end)
+            .collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        cuts.into_iter().map(<[u8]>::to_vec).collect()
+    }
+
     /// The size of `[start, end)` and the key that halves it.
     pub fn interval_size(&self, start: &[u8], end: &[u8]) -> IntervalSize {
         let inside = |k: &[u8]| start <= k && k < end;

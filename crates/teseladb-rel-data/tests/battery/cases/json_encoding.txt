@@ -1,0 +1,190 @@
+SELECT getdatabaseencoding();
+%=
+UTF8
+%%
+SELECT '"\u"'::json;
+%=
+!22P02 invalid input syntax for type json
+detail "\u" must be followed by four hexadecimal digits.
+%%
+SELECT '"\u00"'::json;
+%=
+!22P02 invalid input syntax for type json
+detail "\u" must be followed by four hexadecimal digits.
+%%
+SELECT '"\u000g"'::json;
+%=
+!22P02 invalid input syntax for type json
+detail "\u" must be followed by four hexadecimal digits.
+%%
+SELECT '"\u0000"'::json;
+%=
+"\u0000"
+%%
+SELECT '"\uaBcD"'::json;
+%=
+"\uaBcD"
+%%
+select json '{ "a":  "\ud83d\ude04\ud83d\udc36" }' -> 'a' as correct_in_utf8;
+%=
+"\ud83d\ude04\ud83d\udc36"
+%%
+select json '{ "a":  "\ud83d\ud83d" }' -> 'a';
+%=
+!22P02 invalid input syntax for type json
+detail Unicode high surrogate must not follow a high surrogate.
+%%
+select json '{ "a":  "\ude04\ud83d" }' -> 'a';
+%=
+!22P02 invalid input syntax for type json
+detail Unicode low surrogate must follow a high surrogate.
+%%
+select json '{ "a":  "\ud83dX" }' -> 'a';
+%=
+!22P02 invalid input syntax for type json
+detail Unicode low surrogate must follow a high surrogate.
+%%
+select json '{ "a":  "\ude04X" }' -> 'a';
+%=
+!22P02 invalid input syntax for type json
+detail Unicode low surrogate must follow a high surrogate.
+%%
+select json '{ "a":  "the Copyright \u00a9 sign" }' as correct_in_utf8;
+%=
+{ "a":  "the Copyright \u00a9 sign" }
+%%
+select json '{ "a":  "dollar \u0024 character" }' as correct_everywhere;
+%=
+{ "a":  "dollar \u0024 character" }
+%%
+select json '{ "a":  "dollar \\u0024 character" }' as not_an_escape;
+%=
+{ "a":  "dollar \\u0024 character" }
+%%
+select json '{ "a":  "null \u0000 escape" }' as not_unescaped;
+%=
+{ "a":  "null \u0000 escape" }
+%%
+select json '{ "a":  "null \\u0000 escape" }' as not_an_escape;
+%=
+{ "a":  "null \\u0000 escape" }
+%%
+select json '{ "a":  "the Copyright \u00a9 sign" }' ->> 'a' as correct_in_utf8;
+%=
+the Copyright © sign
+%%
+select json '{ "a":  "dollar \u0024 character" }' ->> 'a' as correct_everywhere;
+%=
+dollar $ character
+%%
+select json '{ "a":  "dollar \\u0024 character" }' ->> 'a' as not_an_escape;
+%=
+dollar \u0024 character
+%%
+select json '{ "a":  "null \u0000 escape" }' ->> 'a' as fails;
+%=
+!22P05 unsupported Unicode escape sequence
+detail \u0000 cannot be converted to text.
+%%
+select json '{ "a":  "null \\u0000 escape" }' ->> 'a' as not_an_escape;
+%=
+null \u0000 escape
+%%
+SELECT '"\u"'::jsonb;
+%=
+!22P02 invalid input syntax for type json
+detail "\u" must be followed by four hexadecimal digits.
+%%
+SELECT '"\u00"'::jsonb;
+%=
+!22P02 invalid input syntax for type json
+detail "\u" must be followed by four hexadecimal digits.
+%%
+SELECT '"\u000g"'::jsonb;
+%=
+!22P02 invalid input syntax for type json
+detail "\u" must be followed by four hexadecimal digits.
+%%
+SELECT '"\u0045"'::jsonb;
+%=
+"E"
+%%
+SELECT '"\u0000"'::jsonb;
+%=
+!22P05 unsupported Unicode escape sequence
+detail \u0000 cannot be converted to text.
+%%
+SELECT octet_length('"\uaBcD"'::jsonb::text);
+%=
+5
+%%
+SELECT octet_length((jsonb '{ "a":  "\ud83d\ude04\ud83d\udc36" }' -> 'a')::text) AS correct_in_utf8;
+%=
+10
+%%
+SELECT jsonb '{ "a":  "\ud83d\ud83d" }' -> 'a';
+%=
+!22P02 invalid input syntax for type json
+detail Unicode high surrogate must not follow a high surrogate.
+%%
+SELECT jsonb '{ "a":  "\ude04\ud83d" }' -> 'a';
+%=
+!22P02 invalid input syntax for type json
+detail Unicode low surrogate must follow a high surrogate.
+%%
+SELECT jsonb '{ "a":  "\ud83dX" }' -> 'a';
+%=
+!22P02 invalid input syntax for type json
+detail Unicode low surrogate must follow a high surrogate.
+%%
+SELECT jsonb '{ "a":  "\ude04X" }' -> 'a';
+%=
+!22P02 invalid input syntax for type json
+detail Unicode low surrogate must follow a high surrogate.
+%%
+SELECT jsonb '{ "a":  "the Copyright \u00a9 sign" }' as correct_in_utf8;
+%=
+{"a": "the Copyright © sign"}
+%%
+SELECT jsonb '{ "a":  "dollar \u0024 character" }' as correct_everywhere;
+%=
+{"a": "dollar $ character"}
+%%
+SELECT jsonb '{ "a":  "dollar \\u0024 character" }' as not_an_escape;
+%=
+{"a": "dollar \\u0024 character"}
+%%
+SELECT jsonb '{ "a":  "null \u0000 escape" }' as fails;
+%=
+!22P05 unsupported Unicode escape sequence
+detail \u0000 cannot be converted to text.
+%%
+SELECT jsonb '{ "a":  "null \\u0000 escape" }' as not_an_escape;
+%=
+{"a": "null \\u0000 escape"}
+%%
+SELECT jsonb '{ "a":  "the Copyright \u00a9 sign" }' ->> 'a' as correct_in_utf8;
+%=
+the Copyright © sign
+%%
+SELECT jsonb '{ "a":  "dollar \u0024 character" }' ->> 'a' as correct_everywhere;
+%=
+dollar $ character
+%%
+SELECT jsonb '{ "a":  "dollar \\u0024 character" }' ->> 'a' as not_an_escape;
+%=
+dollar \u0024 character
+%%
+SELECT jsonb '{ "a":  "null \u0000 escape" }' ->> 'a' as fails;
+%=
+!22P05 unsupported Unicode escape sequence
+detail \u0000 cannot be converted to text.
+%%
+SELECT jsonb '{ "a":  "null \\u0000 escape" }' ->> 'a' as not_an_escape;
+%=
+null \u0000 escape
+%%
+select * from pg_input_error_info('{ "a":  "\ud83d\ude04\ud83d\udc36" }', 'jsonb');
+%=
+<null>|<null>|<null>|<null>
+%%

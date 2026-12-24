@@ -20,7 +20,7 @@ use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use teseladb_auth::clustertime::KeySealer;
 
 use teseladb_hlc::Hlc;
-use teseladb_io::device_log::{DeviceLog, LogPort, PortDisk};
+use teseladb_io::device_log::{DeviceLog, LogPort};
 use teseladb_io::engine::disk::{DiskPlace, ShardDisk};
 use teseladb_io::engine::{
     CoreConfig as EngineCoreConfig, CoreHandle, CoreInput, CoreSender, CoreSenders, NodeEngine,
@@ -46,14 +46,14 @@ use teseladb_meta::group0::{GROUP0, Group0Error, Group0Sm};
 use teseladb_multiraft::{CoreConfig, GroupDesc, MultiRaftCore, NodeClock, SNAPSHOT_ENTRIES};
 use teseladb_raftlog::paths::core_dir;
 use teseladb_raftlog::{
-    CoreStore, Disk, FileId, IoDone, IoErrno, IoOp, StorageConfig, StorageError, open_node,
-    read_node_meta, write_atomic, write_node_meta,
+    CoreStore, Disk, FileId, IoErrno, StorageConfig, StorageError, open_node, read_node_meta,
+    write_atomic, write_node_meta,
 };
 use teseladb_range::ack::{W, WriteConcern};
 use teseladb_range::view::RangeViews;
 use teseladb_sys::FileLock;
 use teseladb_sys::process::Cpus;
-use teseladb_types::{Bytes, GroupId, NodeId};
+use teseladb_types::{GroupId, NodeId};
 use teseladb_wire::commands::{NodeSessions, Shared};
 
 use crate::admin::{NodeAdmin, answer};
@@ -83,41 +83,12 @@ pub const JOIN_VOTERS: &str = "join.voters";
 /// snapshots and their local keys.
 pub const DATA_FORMAT_FILE: &str = "data.format";
 
-/// The data format this version writes and the only one it reads. 1: before D-068. 2: `Write`
-/// carries `live_delta`, `Split` `right_live` and `SplitGenesis` the new range's end; a range's
-/// snapshot carries its end and live bytes, which the local key `07` counts (D-067, D-068). 3:
-/// merges (007 FR-009): `MergeFreeze` and `Merge`, the local keys `08` to `0A` and their state in
-/// a range's snapshot, and Group 0's snapshot format 5. 4: Group 0's `$clusterTime` signing
-/// keys, kinds 44 and 45 and its snapshot format 6 (013 FR-014). 5: Group 0's snapshot format 7,
-/// whose catalog keeps the databases left without collections (D-077). 6: Group 0's node
-/// enrollment tokens, kinds 46 and 47 and its snapshot format 8 (013 FR-005). 7: the range commands
-/// of transactions (008): `PutIntents`, `EndTxn`, `ResolveIntents` and `PushTxn`, kinds 8, 9, 10
-/// and 12, with intents and records in the range's data. 8: the cores' Raft logs in the node's
-/// device log, `raftlog/` (012 FR-035, D-154); a directory of format 7 has its cores' WAL segments
-/// moved there when it starts. 9: the device log's records carry the HLC bound in a `BOUND`
-/// frame (005 FR-003, D-172), which a node of format 8 would take for the end of its log; a
-/// directory of format 8 has none and starts as it is. 10: the device log's records of version 2,
-/// whose `FILL` frames stand for the padding of the cores' WAL batches, which a node of format 9
-/// would take for the end of its log; a directory of format 8 or 9 has none and starts as it is.
-/// 11: the regions of the cores' WALs go compressed as one LZ4 block when that makes them shorter,
-/// which a node of format 10 would take for the end of its log; a directory of format 8, 9 or 10
-/// has none and starts as it is.
-pub const DATA_FORMAT: u32 = 11;
+/// The data format this version writes and the only one it reads. The 0.x releases wrote 1 to [`LAST_OF_0`], with documents
+/// where this one keeps rows; nothing moves them here (039 FR-005).
+pub const DATA_FORMAT: u32 = 12;
 
-/// The format before the device log, which a node moves to [`DATA_FORMAT`] when it starts.
-const PER_CORE_LOG_FORMAT: u32 = 7;
-
-/// The device log without the HLC bound in its records, which a node moves to [`DATA_FORMAT`]
-/// when it starts by writing the format.
-const DEVICE_LOG_FORMAT: u32 = 8;
-
-/// The device log of version 1, without `FILL` frames, which a node moves to [`DATA_FORMAT`] when
-/// it starts by writing the format.
-const BOUND_LOG_FORMAT: u32 = 9;
-
-/// The device log of version 2, without compressed WAL regions, which a node moves to
-/// [`DATA_FORMAT`] when it starts by writing the format.
-const FILL_LOG_FORMAT: u32 = 10;
+/// The last data format of the 0.x releases.
+const LAST_OF_0: u32 = 11;
 
 /// Bytes of system randomness that seed the generator of the `$clusterTime` signing keys.
 const KEY_ENTROPY: usize = 48;
@@ -230,6 +201,10 @@ impl fmt::Display for NodeError {
             NodeError::Storage(e) => write!(f, "storage: {e:?}"),
             NodeError::Io(e) => write!(f, "{e}"),
             NodeError::Lsm(e) => write!(f, "LSM: {e}"),
+            NodeError::DataFormat { found: ..=LAST_OF_0 } => f.write_str(
+                "the data directory was made by TeselaDB 0.x, whose data this version does not \
+                 open: start this one on an empty directory",
+            ),
             NodeError::DataFormat { found } => write!(
                 f,
                 "the data directory holds data format {found} and this version of TeselaDB reads \
@@ -303,7 +278,9 @@ pub struct NodeConfig {
     /// when `mcpOptions.resourceUri` is not set (019 FR-027); `None`: the first address the port
     /// listens on that is not a wildcard, and without one the node does not know it.
     pub http_advertise: Option<String>,
-    /// The port of the BI tools (`--sql-port`, 025 FR-070); `None`: the node does not open it.
+    /// The port of the SQL sessions (`--sql-port`, 036 FR-012); `None`: the node does not open it.
+    pub rel: Option<crate::rel::RelPortConfig>,
+    /// The port of the BI tools (`--bi-port`, 025 FR-070); `None`: the node does not open it.
     pub sql: Option<crate::sql::listener::SqlPortConfig>,
     /// The port of Flight SQL (`--flight-port`, 025 FR-076); `None`: the node does not open it.
     pub flight: Option<crate::sql::flight::FlightPortConfig>,
@@ -402,6 +379,7 @@ impl Default for NodeConfig {
             admin_listen: None,
             http: None,
             http_advertise: None,
+            rel: None,
             sql: None,
             flight: None,
             admin_tls: None,
@@ -498,11 +476,10 @@ pub fn join_cluster_with(
     }
 }
 
-/// The voters of [`JOIN_VOTERS`], if the node joined a cluster.
 /// Checks the data format of the directory, which a new one takes: one with `node.meta` and no
 /// [`DATA_FORMAT_FILE`] was written before the file existed. A node never reads a format it does
 /// not know: it would stop its ranges at the first entry it cannot decode and hang its writes.
-fn check_data_format(disk: &mut dyn Disk, existing: bool) -> Result<bool, NodeError> {
+fn check_data_format(disk: &mut dyn Disk, existing: bool) -> Result<(), NodeError> {
     let found = match disk.read_all(Path::new(DATA_FORMAT_FILE)) {
         Ok(b) => String::from_utf8_lossy(&b).trim().parse::<u32>().map_err(|_| {
             NodeError::Config(format!("{DATA_FORMAT_FILE}: not a data format number"))
@@ -517,70 +494,10 @@ fn check_data_format(disk: &mut dyn Disk, existing: bool) -> Result<bool, NodeEr
             return Err(NodeError::Io(io::Error::other(format!("{DATA_FORMAT_FILE}: {e:?}"))));
         }
     };
-    match found {
-        DATA_FORMAT => Ok(false),
-        PER_CORE_LOG_FORMAT => Ok(true),
-        // Before its log writes a `BOUND` frame (D-172), a `FILL` frame or a compressed region.
-        DEVICE_LOG_FORMAT | BOUND_LOG_FORMAT | FILL_LOG_FORMAT => {
-            let text = DATA_FORMAT.to_string().into_bytes();
-            write_atomic(disk, Path::new(DATA_FORMAT_FILE), text, FileId(u32::MAX - 2))?;
-            Ok(false)
-        }
-        _ => Err(NodeError::DataFormat { found }),
-    }
+    if found == DATA_FORMAT { Ok(()) } else { Err(NodeError::DataFormat { found }) }
 }
 
-/// Moves the WAL segments a node of format 7 kept in `core-NN/wal` into the device log, through
-/// `port`, and deletes them once the log has them durable. A segment the log already has (a
-/// move cut short) is written again with the same bytes.
-fn import_wal<D: Disk>(port: &mut LogPort, disk: &mut D) -> Result<(), NodeError> {
-    let dir = teseladb_raftlog::paths::wal_dir(port.core());
-    let found = match disk.list(&dir) {
-        Ok(v) => v,
-        Err(IoErrno::NotFound) => return Ok(()),
-        Err(e) => return Err(io_failed(&dir, e)),
-    };
-    let segments: Vec<PathBuf> =
-        found.into_iter().filter(|p| teseladb_raftlog::paths::classify_wal(p).is_some()).collect();
-    if segments.is_empty() {
-        return Ok(());
-    }
-    let mut log = port.disk(disk);
-    for (k, path) in segments.iter().enumerate() {
-        let bytes = log_inner_read(&mut log, path)?;
-        let file = FileId(u32::MAX - 16 - u32::try_from(k).unwrap_or(0));
-        let created = IoOp::Create { file, path: path.clone(), prealloc: bytes.len() as u64 };
-        if let IoDone::Err { errno: IoErrno::AlreadyExists, .. } = log.execute(created) {
-            check(log.execute(IoOp::Open { file, path: path.clone() }), path)?;
-        }
-        let end = bytes.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
-        let data = Bytes::from_vec(bytes[..end].to_vec());
-        check(log.execute(IoOp::WriteAt { file, offset: 0, data, batch: 0 }), path)?;
-        check(log.execute(IoOp::Sync { file, batch: 0 }), path)?;
-        check(log.execute(IoOp::Close { file }), path)?;
-    }
-    for path in &segments {
-        check(disk.execute(IoOp::Remove { path: path.clone() }), path)?;
-    }
-    check(disk.execute(IoOp::SyncDir { path: dir.clone() }), &dir)
-}
-
-/// Reads a WAL segment of format 7 from the core's own disk, under the log's view.
-fn log_inner_read<D: Disk>(log: &mut PortDisk<'_, D>, path: &Path) -> Result<Vec<u8>, NodeError> {
-    log.inner_read_all(path).map_err(|e| io_failed(path, e))
-}
-
-fn io_failed(path: &Path, e: IoErrno) -> NodeError {
-    NodeError::Io(io::Error::other(format!("{}: {e:?}", path.display())))
-}
-
-fn check(done: IoDone, path: &Path) -> Result<(), NodeError> {
-    match done {
-        IoDone::Err { errno, .. } => Err(io_failed(path, errno)),
-        _ => Ok(()),
-    }
-}
-
+/// The voters of [`JOIN_VOTERS`], if the node joined a cluster.
 fn read_join_voters(disk: &mut dyn Disk) -> Result<Option<Vec<NodeId>>, NodeError> {
     let text = match disk.read_all(Path::new(JOIN_VOTERS)) {
         Ok(b) => b,
@@ -707,6 +624,8 @@ struct CoreSpec {
     presence: Option<Arc<NodePresence>>,
     /// Where core 0 hands the HTTP requests other nodes forward (019 FR-008).
     http_forwards: Option<crate::logic::HttpForwards>,
+    /// What answers the questions of other nodes about the relational sessions (036 FR-009), for core 0.
+    rel_forwards: Option<crate::logic::HttpForwards>,
     /// Which cores of the node hold each range (007 FR-011).
     hosting: Hosting,
     /// Where the core publishes the views of the ranges it leads (005 FR-028).
@@ -806,6 +725,9 @@ fn build_core<D: Disk>(
     if let Some(h) = &spec.http_forwards {
         logic = logic.with_http_forwards(h.clone());
     }
+    if let Some(h) = &spec.rel_forwards {
+        logic = logic.with_rel_forwards(h.clone());
+    }
     Ok(logic)
 }
 
@@ -867,6 +789,7 @@ pub struct Node {
     admin: Option<crate::node_ports::AdminPort>,
     http: Option<crate::node_ports::HttpPort>,
     /// The port of the BI tools (025 FR-070).
+    rel: Option<crate::node_ports::RelListener>,
     sql: Option<crate::node_ports::SqlListener>,
     /// The port of Flight SQL (025 FR-076).
     flight: Option<crate::node_ports::FlightListener>,
@@ -1154,7 +1077,7 @@ impl Node {
         // `node.meta` and the data format size the engine: read before it starts.
         let mut meta_disk = place.startup_disk()?;
         let existing = read_node_meta(&mut meta_disk)?;
-        let import_logs = check_data_format(&mut meta_disk, existing.is_some())?;
+        check_data_format(&mut meta_disk, existing.is_some())?;
         let machine = || thread::available_parallelism().map_or(1, |n| n.get().min(256) as u16);
         // The cores it runs with, unless the cluster it joins says otherwise.
         let first_cores = match (cfg.cores, &existing) {
@@ -1284,6 +1207,7 @@ impl Node {
         }
         let mut tables =
             cfg.client.as_ref().map_or_else(NodeSessions::default, ClientConfig::sessions);
+        let mut rel_temp = None;
         if let Some(dir) = &cfg.data_dir {
             // What the host has of the settings of a data node (012 FR-036).
             crate::host_settings::HostSettings::read(dir).log();
@@ -1305,6 +1229,7 @@ impl Node {
             let shards = crate::spill::ShardSpillDisk::new(root);
             tables.spill.store =
                 Some(Arc::new(crate::spill::DiskSpill::in_temp(shards, Arc::clone(&temp))));
+            rel_temp = Some(Arc::clone(&temp));
             tables.spill.sql_temp = Some(temp as Arc<dyn std::any::Any + Send + Sync>);
         }
         // The SQL's statements of a core hold at most a quarter of its memory (025 FR-034).
@@ -1339,6 +1264,7 @@ impl Node {
         // The HTTP requests other nodes forward to this node's port; without a port core 0
         // answers them empty.
         let http_forwards = Arc::new(crate::logic::HttpForwardSlot::default());
+        let rel_forwards = Arc::new(crate::logic::HttpForwardSlot::default());
         let mut senders = Vec::new();
         let mut threads = Vec::new();
         log.step("starting the cores", &[("node_id", &node_id.0), ("cores", &cores)]);
@@ -1384,21 +1310,12 @@ impl Node {
             on_thread: log_on_thread,
             cpus: fold_cpus,
         };
-        let (device_logs, mut ports) =
+        let (device_logs, ports) =
             crate::log_place::start(&engine, &place, cores, log_run, &log_bound)?;
         undo.device_logs = device_logs;
         crate::clock::wait_past(&clock, log_bound.durable());
         let recovered: usize = undo.device_logs.iter().map(DeviceLog::recovered_files).sum();
         log.step("raft log", &[("files", &recovered), ("logs", &undo.device_logs.len())]);
-        if import_logs {
-            let mut disk = place.startup_disk()?;
-            for port in &mut ports {
-                import_wal(port, &mut disk)?;
-            }
-            let text = DATA_FORMAT.to_string().into_bytes();
-            write_atomic(&mut disk, Path::new(DATA_FORMAT_FILE), text, FileId(u32::MAX - 2))?;
-            log.step("raft logs moved to the device log", &[("cores", &cores)]);
-        }
         // The outbound clients (LDAP, KMIP, HTTPS) run on it from now on (023 FR-024).
         crate::outbound::install(Arc::new(crate::outbound::NodeRunner(engine.poster())));
         undo.outbound = true;
@@ -1463,6 +1380,7 @@ impl Node {
                 roles: roles.clone(),
                 presence: (k == 0).then(|| presence.clone()),
                 http_forwards: (k == 0).then(|| http_forwards.clone()),
+                rel_forwards: (k == 0).then(|| rel_forwards.clone()),
                 hosting: hosting.clone(),
                 views: views[usize::from(k)].clone(),
                 origin,
@@ -1790,42 +1708,47 @@ impl Node {
             cfg.non_voting,
             &cfg.tags,
         ));
-        // The port of the BI tools (025 FR-070): its connections count among the clients' port's.
+        // What each port of the SQL answers with; its connections count among the clients' port's.
+        let port_parts = || {
+            let handle = NodeHandle {
+                node: node_id,
+                senders: senders.iter().map(CoreSender::senders).collect(),
+                clock: clock.clone(),
+                sessions: sessions.clone(),
+                routes: routes.clone(),
+                auth: auth.clone(),
+                shutdown: shutdown.clone(),
+                views: views.clone(),
+                origin,
+                data_dir: cfg.data_dir.clone(),
+                folds: folds.clone(),
+                fold_pieces,
+                fold_spans,
+            };
+            let mut state = NodeClockState::new(clock.clone(), random_u64())
+                .with_handle(handle.clone())
+                .with_presence(presence.clone());
+            if let Some((_, slot)) = &keys {
+                state = state.with_keys(slot.clone());
+            }
+            let open = client.as_ref().map_or_else(
+                || Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                ClientListener::connection_count,
+            );
+            let max = cfg
+                .client
+                .as_ref()
+                .map_or(crate::client_listener::DEFAULT_MAX_CONNECTIONS, |c| c.max_connections);
+            (handle, Arc::new(state), open, max)
+        };
+        // The port of the BI tools (025 FR-070).
         let sql = match cfg.sql.clone() {
             None => None,
             Some(s) => {
-                let handle = NodeHandle {
-                    node: node_id,
-                    senders: senders.iter().map(CoreSender::senders).collect(),
-                    clock: clock.clone(),
-                    sessions: sessions.clone(),
-                    routes: routes.clone(),
-                    auth: auth.clone(),
-                    shutdown: shutdown.clone(),
-                    views: views.clone(),
-                    origin,
-                    data_dir: cfg.data_dir.clone(),
-                    folds: folds.clone(),
-                    fold_pieces,
-                    fold_spans,
-                };
-                let mut state = NodeClockState::new(clock.clone(), random_u64())
-                    .with_handle(handle.clone())
-                    .with_presence(presence.clone());
-                if let Some((_, slot)) = &keys {
-                    state = state.with_keys(slot.clone());
-                }
-                let open = client.as_ref().map_or_else(
-                    || Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                    ClientListener::connection_count,
-                );
-                let max = cfg
-                    .client
-                    .as_ref()
-                    .map_or(crate::client_listener::DEFAULT_MAX_CONNECTIONS, |c| c.max_connections);
+                let (handle, state, open, max) = port_parts();
                 let service = Arc::new(crate::sql::listener::SqlService::new(
                     handle,
-                    Arc::new(state),
+                    state,
                     s.tls.clone(),
                     open,
                     max,
@@ -1858,42 +1781,14 @@ impl Node {
         let flight = match cfg.flight.clone() {
             None => None,
             Some(f) => {
-                let handle = NodeHandle {
-                    node: node_id,
-                    senders: senders.iter().map(CoreSender::senders).collect(),
-                    clock: clock.clone(),
-                    sessions: sessions.clone(),
-                    routes: routes.clone(),
-                    auth: auth.clone(),
-                    shutdown: shutdown.clone(),
-                    views: views.clone(),
-                    origin,
-                    data_dir: cfg.data_dir.clone(),
-                    folds: folds.clone(),
-                    fold_pieces,
-                    fold_spans,
-                };
-                let mut state = NodeClockState::new(clock.clone(), random_u64())
-                    .with_handle(handle.clone())
-                    .with_presence(presence.clone());
-                if let Some((_, slot)) = &keys {
-                    state = state.with_keys(slot.clone());
-                }
-                let open = client.as_ref().map_or_else(
-                    || Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                    ClientListener::connection_count,
-                );
-                let max = cfg
-                    .client
-                    .as_ref()
-                    .map_or(crate::client_listener::DEFAULT_MAX_CONNECTIONS, |c| c.max_connections);
+                let (handle, state, open, max) = port_parts();
                 let auth_on = cfg.client.as_ref().is_some_and(|c| c.auth);
                 let oidc = cfg.client.as_ref().and_then(|c| c.oidc.clone());
                 let mechanisms =
                     cfg.client.as_ref().map(|c| c.mechanisms.clone()).unwrap_or_default();
                 let node = Arc::new(crate::sql::flight::FlightNode::new(
                     handle,
-                    Arc::new(state),
+                    state,
                     auth_on,
                     (oidc, mechanisms),
                     (open, max),
@@ -1907,6 +1802,44 @@ impl Node {
                         Some(l)
                     }
                     Err(e) => {
+                        if let Some(s) = sql {
+                            s.stop();
+                        }
+                        if let Some(h) = http {
+                            h.stop();
+                        }
+                        if let Some(a) = admin {
+                            a.stop();
+                        }
+                        if let Some(c) = client {
+                            c.stop();
+                        }
+                        engine.stop_peers(None);
+                        stop_cores(&senders, threads);
+                        return Err(NodeError::Io(e));
+                    }
+                }
+            }
+        };
+        // The port of the SQL sessions (036 FR-012).
+        let rel = match cfg.rel.clone() {
+            None => None,
+            Some(r) => {
+                let (handle, state, open, max) = port_parts();
+                let oidc = cfg.client.as_ref().and_then(|c| c.oidc.clone());
+                let temp = rel_temp.clone();
+                let parts = crate::rel::NodeParts { handle, state, open, max, oidc, temp };
+                match crate::node_ports::start_rel(r, parts, &rel_forwards) {
+                    Ok(l) => {
+                        for a in l.addrs() {
+                            log.step("listening for SQL", &[("addr", a)]);
+                        }
+                        Some(l)
+                    }
+                    Err(e) => {
+                        if let Some(f) = flight {
+                            f.stop();
+                        }
                         if let Some(s) = sql {
                             s.stop();
                         }
@@ -1940,6 +1873,7 @@ impl Node {
             embed_models: kept.embed_models,
             admin,
             http,
+            rel,
             sql,
             flight,
             clock: kept.clock,
@@ -2009,6 +1943,12 @@ impl Node {
     /// The addresses the HTTP port listens on; none if the node did not open it.
     pub fn http_addrs(&self) -> Vec<SocketAddr> {
         self.http.as_ref().map(|h| h.addrs().to_vec()).unwrap_or_default()
+    }
+
+    /// The addresses of the port of the SQL sessions, or none when it is closed.
+    #[must_use]
+    pub fn rel_addrs(&self) -> Vec<SocketAddr> {
+        self.rel.as_ref().map(|r| r.addrs().to_vec()).unwrap_or_default()
     }
 
     /// The addresses the port of the BI tools listens on; none if the node did not open it.
@@ -2144,6 +2084,7 @@ impl Node {
             | DataReq::At(_, g, _)
             | DataReq::Partial(g, ..)
             | DataReq::Folds(g, ..)
+            | DataReq::FoldsAt(g, ..)
             | DataReq::FoldsByIndex(g, ..) => Some(*g),
             DataReq::Lsm | DataReq::Replicas | DataReq::FoldsNext(_) => None,
         };
@@ -2248,6 +2189,9 @@ impl Node {
         }
         if let Some(f) = self.flight.take() {
             f.stop();
+        }
+        if let Some(r) = self.rel.take() {
+            r.stop();
         }
         if let Some(s) = self.sql.take() {
             s.stop();

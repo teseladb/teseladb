@@ -534,7 +534,7 @@ impl TxnDriver {
         if w.rng.chance(RECOVERY_RACE) {
             self.recover(owner);
         }
-        let view = TxnView { own: Some(txn), known: BTreeMap::new() };
+        let view = TxnView { own: Some(txn), known: BTreeMap::new(), ..TxnView::default() };
         let done = Finished {
             ops: Vec::new(),
             read_ts,

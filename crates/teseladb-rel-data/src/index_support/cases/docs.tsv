@@ -1,0 +1,1247 @@
+jsonb	{"1": true}
+jsonb	[]
+jsonb	{"T": ["x y", 12345678901234567890, 2], "b": {"1": {"c": ["c"]}, "T": [], "foo": {}}, "c": [1.5, "1"]}
+jsonb	[[12345678901234567890, false], {"": [[null]], "a": [], "año": {}}]
+jsonb	{"c": {"foo": [3, [3]], "x y": null}}
+jsonb	{"T": "bar"}
+jsonb	{"a": {}}
+jsonb	[100000.0, [[{"": "c"}, [false, "x y"], {"a": -2, "x y": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}], ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", 3], 1]]
+jsonb	{"b": 1}
+jsonb	{"": []}
+jsonb	{"c": [null]}
+jsonb	{"1": [{"foo": -1}], "bar": 3, "año": {"foo": {"1": null}}}
+jsonb	{"": "x y", "bar": []}
+jsonb	[{"": {"1": ""}, "b": 12345678901234567890}, {"a": {}}]
+jsonb	{"": {"b": 100}}
+jsonb	"año"
+jsonb	{"a": {"c": {"c": {"x y": 12345678901234567890}}, "x y": {"T": {"x y": 100}}, "año": {"b": ["x y", "b"], "foo": 1.5}}}
+jsonb	[[{"bar": null}]]
+jsonb	{}
+jsonb	{"": {"a": {"T": {"b": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "foo": "bar"}}, "c": ["b", "foo"]}, "a": [{"a": 100}]}
+jsonb	{"año": {"1": [null], "foo": {"1": {"b": "1", "bar": -0.25}, "b": {"": 1.5}, "año": {}}}}
+jsonb	{"c": false}
+jsonb	{"T": {"a": [-1, {}]}}
+jsonb	{"b": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", {"c": {"x y": true}}], "bar": false}
+jsonb	[]
+jsonb	{"x y": [{"T": {}, "x y": {"b": false, "bar": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}}]}
+jsonb	{"año": []}
+jsonb	{"T": {"a": ["año", {"x y": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", "año": false}]}, "a": {}, "x y": []}
+jsonb	{"a": [], "b": 1.5}
+jsonb	{"b": 1, "año": {"foo": [], "x y": [], "año": {"b": ["T", -2], "año": []}}}
+jsonb	[]
+jsonb	{"": [0, "T"]}
+jsonb	{"a": [1.5, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "bar"], "bar": [{"año": [null, false, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]}, ["foo"]], "año": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}
+jsonb	{"": true, "a": 2, "foo": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]}
+jsonb	[100, {"c": [{"a": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"}, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]}]
+jsonb	{"1": {}, "a": [[], [{"1": "b"}, "a", "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]]}
+jsonb	{"T": [1.5, []], "foo": 1, "x y": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}
+jsonb	{"bar": "c"}
+jsonb	{"": 1, "x y": {"T": {"x y": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"}, "x y": {}}}
+jsonb	{"": {}, "1": {}, "a": {"1": {"1": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]}}}
+jsonb	true
+jsonb	["1"]
+jsonb	{"": [{"foo": "", "año": []}, false, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]}
+jsonb	{"a": {"foo": [{"1": "T", "x y": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"}]}, "x y": {"": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", "1": ["bar", "T"]}}
+jsonb	[[{"T": {"bar": -2}}, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"], false]
+jsonb	[[["b"], null]]
+jsonb	{"a": null}
+jsonb	{"a": false}
+jsonb	{"a": "c", "b": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}
+jsonb	{"a": {}, "año": [{"c": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"}]}
+jsonb	[]
+jsonb	{"T": "bar", "c": {}}
+jsonb	["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]
+jsonb	{"c": {"foo": {}, "año": {"a": {"b": "c", "x y": false}, "c": [2, ""]}}, "x y": {"b": [], "c": [{"b": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}]}}
+jsonb	["foo", true]
+jsonb	[["año", 2]]
+jsonb	{"x y": [[], {"": "c"}]}
+jsonb	{"x y": "x y", "año": [{"": {"1": null, "b": 100000.0}, "b": {"a": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}, "foo": 100}, [{"x y": true}, "foo"]]}
+jsonb	{}
+jsonb	["b", {"": [{"b": -2}, 12345678901234567890, [-1, false]], "b": {"1": ["foo", -1, true]}}, 1.5]
+jsonb	{"T": {"b": [[-0.25, true], true]}}
+jsonb	{}
+jsonb	{"": {"a": [[100], [12345678901234567890, "c"]], "c": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}, "b": true}
+jsonb	"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"
+jsonb	[[-0.25, ["bar"], {"1": -0.25}]]
+jsonb	{"a": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"}
+jsonb	[[true], [true]]
+jsonb	["c"]
+jsonb	{}
+jsonb	{}
+jsonb	{}
+jsonb	{"b": -0.25, "bar": [["c", "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]], "año": null}
+jsonb	{"": [[{}, {}], "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", 100], "c": true}
+jsonb	[]
+jsonb	["x y", {"b": {"T": [3, "a", true]}, "x y": [{"bar": null}]}]
+jsonb	{"bar": [{"a": []}, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]}
+jsonb	100
+jsonb	["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]
+jsonb	[{"1": [[], ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]], "bar": [2, 1, 0]}, 100, null]
+jsonb	[true, "a", 1.5]
+jsonb	[[1, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"], true]
+jsonb	[{"": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", "a": "1", "c": "b"}, {"año": false}, {"bar": [[-0.25], true]}]
+jsonb	{"1": {"": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", "1": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "bar": 1}}
+jsonb	{"": {"1": "x y", "año": 100000.0}, "bar": [[{}]]}
+jsonb	-0.25
+jsonb	{"c": {"": {"c": 100}}}
+jsonb	{"c": {"": [[null], 0], "bar": [true]}}
+jsonb	{"c": {"año": [{"foo": "T"}, ["1"]]}}
+jsonb	[[[{}, "c"]]]
+jsonb	[["1"]]
+jsonb	{"c": {"foo": [[true], false], "año": -2}}
+jsonb	{}
+jsonb	[null, [], "bar"]
+jsonb	{"a": {"año": {"": 2, "c": ["año", 1.5]}}, "foo": [{}, true]}
+jsonb	{}
+jsonb	{"1": {"bar": [12345678901234567890, [-2], true], "año": "foo"}, "T": ["foo", [[false, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"], ["T"], "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]]}
+jsonb	[null, [[{"año": "año"}], -1, {"": true, "1": [], "x y": [1.5, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]}]]
+jsonb	[{"": [["b"]], "b": "bar", "c": 0}, [{"c": "foo", "año": ["", null]}, [[]]]]
+jsonb	["bar", [{"1": []}, [{"a": "b", "año": true}], "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"], "año"]
+jsonb	12345678901234567890
+jsonb	["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]
+jsonb	{"1": true, "T": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}
+jsonb	{"bar": {}}
+jsonb	{"1": [], "T": {"a": "c", "b": {"1": 1.5, "a": false}}, "x y": [{"": [false, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"], "x y": ["bar", -2]}, {"x y": []}, ""]}
+jsonb	[[[12345678901234567890]]]
+jsonb	{"foo": {"a": [["b", 1]], "bar": "foo"}}
+jsonb	{}
+jsonb	{}
+jsonb	{"b": "a", "bar": [[false, {"c": "x y"}]]}
+jsonb	{"": [2, "x y"], "1": -0.25}
+jsonb	{"año": 1.5}
+jsonb	{"": {"1": [{"a": null, "x y": "c"}, ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", -1]]}, "b": [], "bar": {"b": [{"c": true}]}}
+jsonb	null
+jsonb	{"T": "", "año": null}
+jsonb	{}
+jsonb	[[{"foo": 3}], {"1": [1]}, {"foo": {"a": {"": "bar", "1": 100, "foo": ""}, "c": ["x y"]}}]
+jsonb	{"T": [[[1]], "b", "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"], "b": "T", "bar": 100}
+jsonb	[]
+jsonb	[{"a": ""}, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]
+jsonb	{"b": [[{"bar": 1.5}], "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", [[], ""]], "c": ["año"]}
+jsonb	{}
+jsonb	{"a": [[[false, 1.5], [null, 3, "a"]], ["año"]]}
+jsonb	{"a": [{"bar": "c", "x y": 1.5}, -1]}
+jsonb	[]
+jsonb	{"T": {"b": [false], "c": 2, "foo": {"T": {"año": true}, "c": {"1": -2}}}}
+jsonb	{"T": 12345678901234567890, "b": [], "foo": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]}
+jsonb	[]
+jsonb	{"c": {"T": false, "b": "c", "bar": true}, "foo": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", "x y": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", [{}]]}
+jsonb	[]
+jsonb	{"b": []}
+jsonb	{"": -0.25}
+jsonb	{"": {"": {}, "1": "T", "a": "T"}}
+jsonb	{"": -0.25, "1": [[{"b": null}, {"": "b"}], [{"T": 12345678901234567890, "x y": false}, ""], ""]}
+jsonb	{"": "x y", "1": {"c": null, "foo": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}, "c": 3}
+jsonb	{}
+jsonb	[[]]
+jsonb	{"T": [null, ["", {}]], "año": [{"a": {"a": "x y", "foo": -2}, "c": "bar"}, {"1": [-2], "T": {}, "bar": {"a": "T", "año": true}}]}
+jsonb	[["x y", [null], []], [[2], "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]]
+jsonb	1
+jsonb	{"": [{}], "foo": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "x y": 2}
+jsonb	[[{"b": "x y"}, {}], "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", ["foo", []]]
+jsonb	{"T": {"bar": [null, [true]], "x y": "c"}, "b": {"": {"año": "bar"}, "a": ["a"], "año": ["c", ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", "x y"], [-0.25]]}, "bar": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}
+jsonb	["año", "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", 2]
+jsonb	{"": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "x y": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", "año": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}
+jsonb	{"1": {"T": {"c": true}, "x y": "bar"}}
+jsonb	{"": [], "foo": [[{"bar": 1.5, "año": "año"}, {"T": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "bar": "T", "foo": 100000.0}, "b"], null]}
+jsonb	{"1": -2, "c": [false, [{"x y": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}, {"": -2, "c": "foo"}]]}
+jsonb	{"c": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}
+jsonb	{"c": [["c", 3], ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", 100], "c"]}
+jsonb	{"T": {"b": []}, "b": {"T": {"x y": -0.25}}}
+jsonb	{"bar": {"": [2, 2], "1": false, "c": [{"": 0}, {}]}}
+jsonb	{}
+jsonb	{"": [2, "foo"], "año": {}}
+jsonb	{"1": [{"c": [true, "x y"]}], "a": [true, [[3, "", "b"]], 1]}
+jsonb	{"c": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", {}]}
+jsonb	[{}, [1.5]]
+jsonb	{"x y": [{"": {"x y": 3, "año": false}, "x y": [true, "b"]}, [[12345678901234567890, 1.5]], "x y"]}
+jsonb	{"": "bar", "b": 1.5, "año": {"a": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", "año": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}}
+jsonb	{}
+jsonb	[{"": 1.5, "T": [], "x y": [{"a": true, "bar": "1"}]}]
+jsonb	1
+jsonb	[-2, {"año": [{"T": "x y"}, {}]}]
+jsonb	{"": [[{}, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]]}
+jsonb	{"": [], "T": 0, "x y": [{"1": 2, "x y": 3}]}
+jsonb	{"T": "a", "c": {}, "foo": {"bar": 100000.0}}
+jsonb	{"1": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}
+jsonb	[100000.0, [false]]
+jsonb	{"foo": {"1": "c"}}
+jsonb	{}
+jsonb	false
+jsonb	[3, ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", []]]
+jsonb	{"b": {}, "bar": {"a": []}}
+jsonb	"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"
+jsonb	{"año": {"": [{"año": -0.25}, ["", "1"]], "bar": "bar"}}
+jsonb	{"x y": "1", "año": false}
+jsonb	[["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]]
+jsonb	{"": [{"b": {}, "foo": -0.25, "x y": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}], "a": "1", "c": "foo"}
+jsonb	{"x y": [{}, [{"1": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "foo": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}, "b"], "x y"]}
+jsonb	{}
+jsonb	{"": {"a": {"T": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"}}, "1": {"1": [{"T": 1}, [false, 1.5]], "c": false}}
+jsonb	{"x y": "bar"}
+jsonb	[false, 2]
+jsonb	{"1": ["b", "foo"], "c": "a"}
+jsonb	{"c": 1}
+jsonb	{"b": 100000.0}
+jsonb	[]
+jsonb	[2, "b"]
+jsonb	""
+jsonb	{}
+jsonb	{"x y": -0.25, "año": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"}
+jsonb	-2
+jsonb	[{"a": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]}, "x y"]
+jsonb	{}
+jsonb	{}
+jsonb	{"": [], "a": {}, "año": [{"foo": [], "x y": {"1": false, "x y": null}, "año": 100}, "1"]}
+jsonb	{}
+jsonb	[-2]
+jsonb	{}
+jsonb	[[{"año": "b"}, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", [["b", -1, 12345678901234567890]]], true]
+jsonb	{"b": {"": {"a": "año", "foo": ["x y"]}, "foo": {"foo": 0, "año": [true]}}}
+jsonb	{"año": [false, [[1.5]]]}
+jsonb	{}
+jsonb	{"año": false}
+jsonb	{"c": "foo", "bar": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}
+jsonb	{"bar": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"}
+jsonb	{"": {"1": {"b": ["T"]}, "año": [{"b": 0, "año": ""}]}, "a": "foo", "foo": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", {"c": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "c"]}]}
+jsonb	{"foo": [{"c": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"}, "c"], "año": {"1": [["a", "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "foo"], []], "foo": -2}}
+jsonb	[{"a": "x y"}]
+jsonb	[100000.0, []]
+jsonb	[]
+jsonb	{"b": {"bar": false}, "bar": [[]]}
+jsonb	[]
+jsonb	[{"": "c", "año": -2}, "b"]
+jsonb	[[null], "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]
+jsonb	{"1": 2, "b": {"año": "1"}}
+jsonb	[]
+jsonb	{"1": -0.25}
+jsonb	["a", {}]
+jsonb	{"1": {}}
+jsonb	{"c": [{"bar": {"c": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"}, "año": {}}, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"], "bar": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]}
+jsonb	{"": 12345678901234567890, "x y": ["año", "1"]}
+jsonb	[]
+jsonb	{"bar": 2}
+jsonb	{"x y": {"": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "foo": [], "x y": {}}}
+jsonb	[]
+jsonb	{"bar": 12345678901234567890, "foo": {"a": "foo", "x y": ""}}
+jsonb	{"a": "x y", "b": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", [3, 1.5], "c"]}
+jsonb	{"x y": ["b"]}
+jsonb	{"b": {"foo": [], "x y": [100000.0, null, {"x y": 3}]}, "foo": {"bar": 100}}
+jsonb	{}
+jsonb	{"foo": "bar"}
+jsonb	[[""], [], {"a": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", "bar", ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", 12345678901234567890, 100]], "x y": {}}]
+jsonb	{"1": 0}
+jsonb	{"año": 12345678901234567890}
+jsonb	[{"b": 0, "foo": "x y"}, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]
+jsonb	{}
+jsonb	{"x y": "x y"}
+jsonb	3
+jsonb	[[true], [{"año": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"}]]
+jsonb	{"x y": 3}
+jsonb	[{"a": 2, "año": [{"": 12345678901234567890}, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"]}]
+jsonb	[["b", [3, {"x y": "foo"}]], "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]
+jsonb	[false]
+jsonb	{"": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"], "b": [[[false, "año", "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b"], {"c": false}], [], {"1": {"c": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "bar": -1}}]}
+jsonb	{"b": {}, "c": "bar"}
+jsonb	{"a": {"T": 12345678901234567890}}
+jsonb	{}
+jsonb	[{"foo": [[false, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]]}]
+jsonb	{"": 100, "a": {"T": {"1": "1", "x y": {"T": -1}}, "a": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"}}
+jsonb	{"1": [[{"": -0.25, "c": "c", "foo": 100000.0}, "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a"]]}
+jsonb	0
+jsonb	[]
+jsonb	-2
+jsonb	100000.0
+jsonb	{"b": 1, "año": {}}
+jsonb	{}
+jsonb	{"": {"b": "long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long a", "foo": []}, "foo": [{}, [], -1]}
+jsonb	{}
+jsonb	{"a": {"1": -0.25, "bar": {"": ["long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long b", -2]}, "foo": {"a": [100000.0], "b": {"T": "T", "c": false}, "año": true}}, "b": 3}
+jsonb	[false]
+tsvector	'doge':33B 'w119'
+tsvector	'cat' 'fish' 'tree':2B 'w122':10B 'w130':3B 'w148' 'w163':32B 'w206':23 'w210':27A 'w223':32B 'w23' 'w250':7B 'w294':9 'w379' 'w386' 'w392' 'w466' 'w500':49A 'w529':26B 'w59':38B 'w72' 'w91':12B
+tsvector	'fish':47B 'fishy' 'w241':43A 'w336':34B 'w465':30 'w466':49 'w525':14A
+tsvector	'fishy':34 'tree':18 'treehouse':37B 'w42':39 'w495':22A 'w503':34B 'w576':29 'z':30
+tsvector	'treehouse':11 'w406':14B 'w47':3A 'ñandú':30
+tsvector	'doge' 'fishy':42 'sky' 'w107':29B 'w118':37A 'w127':19B 'w136' 'w234':50B 'w250':27B 'w253':47 'w278':10A 'w287':40B 'w320':49 'w368':7A 'w384' 'w393':25 'w476':14 'w487' 'w597' 'w598':30A 'w7' 'w83':46 'w97':45A
+tsvector	'doge':45 'w405'
+tsvector	'doge':35A 'fishy' 'w178':25A 'w384':35 'w458':37A 'w491':18B 'w596'
+tsvector	'bird' 'cat':12B 'dog' 'doge' 'fishy':46B 'sky':31A 'treehouse' 'w1':20A 'w104':44A 'w105':30A 'w113':42 'w119':20B 'w122':23 'w123' 'w130':20B 'w135':8B 'w14':41 'w143':32B 'w154':4B 'w156' 'w165':37A 'w166':50B 'w168':1 'w171':18 'w178':39 'w180':48B 'w183' 'w184':26 'w191':38B 'w193':32A 'w196':9 'w2':5B 'w203' 'w207':34A 'w21':37 'w213':14A 'w22':15A 'w221' 'w227':35A 'w228':4 'w233' 'w234' 'w235':23 'w237':10B 'w24' 'w243' 'w248':6A 'w249' 'w255':15 'w261':34 'w267':22 'w271' 'w274':41B 'w280':29B 'w29':38B 'w290' 'w292':18B 'w30':16B 'w306' 'w311' 'w318' 'w323':7 'w325':46 'w331':11 'w340':5A 'w35' 'w351' 'w354' 'w36':50A 'w362':23 'w363':1B 'w365' 'w366':34B 'w369':10A 'w373' 'w374':15 'w38':11B 'w380' 'w385' 'w388':7A 'w389' 'w4' 'w400':5 'w402':29 'w404':36A 'w407' 'w409' 'w419' 'w42' 'w420':41 'w424' 'w427':1 'w43':35 'w433' 'w435':44A 'w436':41A 'w437':13B 'w442':23B 'w448':13B 'w454' 'w457' 'w462':1 'w470':26A 'w473':28 'w475':34A 'w477':2B 'w482':50B 'w489':24 'w497':42 'w498':30B 'w499':13 'w507':26 'w510':26A 'w514':31B 'w517':7 'w521':19 'w523':19A 'w525':15A 'w528':49B 'w53':45A 'w533':39A 'w538':49B 'w544':35A 'w545':2B 'w546':18B 'w557' 'w559':16 'w56' 'w560':3A 'w565':37 'w570':22B 'w583':48B 'w59':27A 'w591':21A 'w594':8 'w599':21A 'w7' 'w74':15 'w76' 'w77':40 'w8' 'w83':33 'w84':27 'w85':21A 'w88':15A 'w96':29B 'w97':4B 'w98':49A 'w99'
+tsvector	'w134':12A 'ñandú':47B
+tsvector	'catalog' 'w149':33A 'w19' 'w293':18A 'w376':1 'w495' 'z':8
+tsvector	'dog' 'sky' 'tree':37 'w202' 'w290':37B 'w296':35A 'w350':30B 'w591':34B
+tsvector	'doge':43B 'fish':7A 'w400':31 'w442':48B 'w572' 'ñandú':18
+tsvector	'bird' 'w571':39A 'w87':38A 'ñandú'
+tsvector	'fish' 'fishy':47B 'w241':30A 'w298':17B 'w545':40
+tsvector	'catalog':8A 'w69'
+tsvector	'dog' 'doge':12 'w1':26A 'w11' 'w413' 'w485':45B 'w490':29A
+tsvector	'cat':38B 'catalog':39B 'doge':8A 'w109':7A 'w124' 'w284' 'w342':25B 'w463' 'w502':50A 'w551':33A 'w68':24
+tsvector	'cat' 'dog':17A 'w149':14B 'w420':49A 'w89':19A 'ñandú'
+tsvector	'doge':41 'sky':39A 'tree' 'w174' 'w318':48A 'w543':2B 'w561' 'w581':20
+tsvector	'fishy' 'w319':4A
+tsvector	'dog' 'w255':31 'w258':30 'w26':23A 'w29' 'w406':11B 'w550':45B 'w554':49A 'w87':9A 'z':24
+tsvector	'doge' 'w517':24A 'w94':18 'z':33B
+tsvector	'tree':49B 'treehouse' 'w111' 'w112':43A 'w114':30 'w425' 'w71':45A
+tsvector	'bird':23A 'sky' 'w343' 'w473'
+tsvector	'doge':11A 'fish' 'treehouse' 'w334':46B 'w518' 'w599'
+tsvector	'w204':30B 'ñandú'
+tsvector	'fish':22B 'fishy':5 'sky':2 'w204':48A 'w328':17B 'w482'
+tsvector	'cat':50 'doge' 'fish':28B 'tree':29A 'w249':6B 'w288' 'w409' 'w448':43A 'w477' 'w553':25A 'w568':9
+tsvector	'catalog' 'fish':46B 'treehouse':49B 'w182' 'w187' 'w38':30A 'w476' 'w54':13A
+tsvector	'fishy' 'treehouse':12A 'w149' 'w200':47 'w523':1A 'w597' 'z'
+tsvector	'sky':44 'tree':37A 'w3' 'w35':40A 'w479':37B 'w554':29A 'z'
+tsvector	'cat':39A 'w302'
+tsvector	'bird' 'w347' 'w90':16
+tsvector	'bird' 'cat' 'fishy' 'w10':5B 'w101':16A 'w105':47A 'w106' 'w107':32B 'w112':29 'w118':11A 'w122' 'w123' 'w124':5B 'w125' 'w127':43B 'w130' 'w131':38B 'w133':2 'w134':36 'w138' 'w14':7A 'w143' 'w148':30B 'w158':4B 'w160':40 'w162' 'w169' 'w17':15 'w173':44 'w185':49 'w189' 'w191':5A 'w193':49B 'w194' 'w199' 'w201' 'w202':27B 'w205' 'w210':23A 'w216':42A 'w22':47A 'w221' 'w223':32 'w224':49A 'w232' 'w233':7A 'w239':27B 'w243' 'w246' 'w247':46A 'w253' 'w259':41 'w270':32 'w276' 'w280':45B 'w282':43A 'w284':15A 'w286':21A 'w288':12A 'w289':28A 'w292':18B 'w294':10 'w299':4 'w300':38B 'w301' 'w304':44B 'w315':39B 'w320':30B 'w322':37A 'w326':27A 'w332':42 'w341':46B 'w342':5B 'w344':17 'w35' 'w351':49B 'w353':19 'w354':35 'w355':11 'w359' 'w365':43 'w367' 'w368':26B 'w377' 'w379':17B 'w385':43 'w390':4B 'w402' 'w406':49A 'w408':10B 'w409':22B 'w411':25 'w413':36B 'w417':18A 'w418':40B 'w426':37B 'w43':19B 'w430':1 'w436':26 'w446':32A 'w451':15B 'w452':19B 'w457':15B 'w462':49A 'w465':12 'w469':10 'w471':9 'w472' 'w473' 'w474':40A 'w475' 'w477':27 'w479' 'w48':25 'w480':42B 'w487':35A 'w489':26A 'w492' 'w497':7 'w499':33A 'w507':33 'w514':45B 'w515':32B 'w519':7A 'w520':11B 'w528':25 'w53':9A 'w538' 'w540' 'w555':1A 'w558' 'w563' 'w573' 'w58':43B 'w581':47B 'w585':10A 'w587' 'w6' 'w68':49 'w70':16 'w79':43B 'w87':4 'w92':8A 'w93':49B 'w94' 'w99' 'z':24A 'ñandú':31
+tsvector	'dog':45A 'sky':25B 'w187':23B 'w253':2 'w257':2A 'w263':31 'w310':39B 'w319' 'w33' 'w34' 'w35':48A 'w378':46 'w421' 'w436':10 'w44' 'w464' 'w518':45 'w58':30A 'w586':16A 'w72':50A 'w73':46B 'w81':47
+tsvector	'cat':49 'catalog':6 'w254':11 'w27' 'w281':44B 'w395':8A 'w478':25B 'w490':6B 'w557':35 'w567':34B 'z':42B
+tsvector	'catalog':29B 'dog':41 'fishy' 'tree':18 'w118' 'w209' 'w274':9 'w408':43 'w480':30B 'w481':50A 'w61':29A
+tsvector	'doge':35 'fishy':9A 'treehouse':15A 'w145' 'w154':33 'w158':26B 'w198':48 'w208':28B 'w233' 'w248':3B 'w276':6B 'w32':30A 'w372':42 'w403':45B 'w419' 'w470':21A 'w525':36A 'w589':23A 'w595':14B 'w78':19 'w83' 'z':40A
+tsvector	'dog':16A 'fishy' 'sky':18B 'w112' 'w156':15A 'w200':15A 'w29':24B 'w357':17 'w446' 'w48':7 'w597':9
+tsvector	'catalog':42 'doge':13A 'treehouse' 'w176':12A 'w203':27B 'w249':44B 'w306':18A 'w337' 'w430':10A 'w49':25A 'w66':27A
+tsvector	'catalog':3B 'doge':35B 'fishy' 'w100':29 'w107':44 'w108':6 'w115':3 'w117':31A 'w123':27A 'w129':10B 'w13':7B 'w135':40B 'w136':11 'w142' 'w144':47 'w145':38 'w146':13A 'w154' 'w158':38 'w164' 'w173' 'w179' 'w183':25 'w186' 'w188':29 'w191' 'w193':11A 'w194':43B 'w199' 'w203':37 'w206' 'w207':8A 'w218':3 'w219':9B 'w222':44A 'w229':18 'w23':31B 'w230' 'w235':49A 'w242':45 'w245' 'w25':40 'w251':26B 'w254':13 'w257' 'w259':8 'w26':4B 'w268' 'w269' 'w274':37A 'w277' 'w278':8B 'w284':48 'w286':41A 'w290':47 'w295':27 'w304':49 'w305':35A 'w308':34B 'w310':38 'w311' 'w312' 'w315':39B 'w317':45A 'w322':30 'w323':49A 'w325':19 'w328' 'w334':11 'w335' 'w338':45 'w345':10B 'w346':21 'w348':46A 'w350' 'w351':35 'w354' 'w355':40B 'w356' 'w36' 'w360':14A 'w371':15 'w381':49B 'w383':9B 'w384':40B 'w39':44A 'w394':29B 'w400' 'w402':20 'w405' 'w42':23B 'w422':13A 'w427':26B 'w428':4B 'w433':5A 'w435':46B 'w440':30B 'w441':46 'w442':27A 'w443':22B 'w447':34B 'w448':5B 'w45' 'w451':15A 'w452':50B 'w455' 'w46' 'w460' 'w469':36A 'w47':23 'w476':7B 'w491' 'w495':18 'w497':50 'w5':29A 'w500':48B 'w504':34B 'w511':13A 'w515':43 'w516':25A 'w522' 'w532':37A 'w537':20B 'w539':42 'w541' 'w543':40B 'w550' 'w559':18 'w56' 'w564':29 'w566':16B 'w569':31 'w570' 'w589':24 'w595' 'w598':24 'w66':4A 'w67':43A 'w68':32 'w70':38B 'w76':31 'w87':48B 'w88':4 'w9':14B 'w90':19A 'w91' 'w93' 'w95' 'w96':25B
+tsvector	'fish' 'w82':6B
+tsvector	'cat':48 'catalog':18 'dog':38B 'fish':38 'sky' 'tree' 'w10' 'w103' 'w105':36A 'w109':25B 'w119':15B 'w120':33B 'w127' 'w128':22B 'w131' 'w133':17B 'w138':14 'w143':16B 'w150' 'w159':31B 'w165':17A 'w17':39B 'w176':42A 'w178':17 'w18' 'w181':37A 'w182':4B 'w187' 'w189' 'w194':16B 'w200' 'w207' 'w212':5B 'w215':31 'w219':13 'w222' 'w223':41A 'w224':39 'w226':21A 'w227':32 'w229' 'w232' 'w233':4 'w235' 'w237':42 'w238':49 'w240' 'w243' 'w244':9 'w248':29 'w251' 'w254':31 'w257':16B 'w260':23 'w261':19A 'w267':15A 'w273':14 'w275':35B 'w278':26B 'w284':33B 'w286':28B 'w290' 'w292':1 'w298':36A 'w3':28 'w300':1A 'w302':6 'w304':1B 'w308':46 'w31' 'w318':37 'w320' 'w327':30 'w328':31A 'w329':49 'w33':8B 'w330':4A 'w334':14B 'w337':36 'w34':22A 'w341' 'w346' 'w354':49 'w358':22A 'w362':17B 'w368' 'w392':35 'w393':38A 'w394':3A 'w395':37B 'w396':35 'w399':3A 'w40' 'w403':14A 'w404':6A 'w405' 'w408':10A 'w412':5A 'w414':9B 'w419' 'w424':22B 'w428':35B 'w429' 'w431':14A 'w436' 'w443' 'w446':13A 'w450':5 'w455' 'w457':13B 'w459':19B 'w46' 'w470':2 'w474':5 'w479':41 'w484':6 'w486':11B 'w487':26B 'w496' 'w498':2A 'w499':30B 'w50':43 'w500':39A 'w507' 'w508':21B 'w516' 'w520':8B 'w521':23B 'w523' 'w526':44 'w534':4A 'w537' 'w538':37B 'w544':8 'w55':41B 'w558':31 'w566':18B 'w568':23A 'w571':27B 'w578':36B 'w580' 'w581':8B 'w582' 'w583' 'w590' 'w598' 'w6':45B 'w62':6 'w65':18A 'w68':27B 'w7' 'w70':18B 'w72' 'w77':42 'w82' 'w91':8A 'w92':12B 'w96':21B 'w98':45
+tsvector	'fish':36 'w406'
+tsvector	'doge':18 'treehouse':48 'w227':44B 'w447':19A 'w485':26B 'ñandú':28
+tsvector	'bird' 'doge':44A 'fish':36A 'w196':38B 'w2' 'w325':37A 'w374':9 'w418' 'w455' 'w459':29B 'w551'
+tsvector	'bird':13B 'catalog' 'doge':1A 'fish':29B 'fishy':31A 'tree':41A 'treehouse':21B 'w0':9 'w10':42 'w105':12A 'w106' 'w109':48B 'w117':20 'w121' 'w127':6A 'w13':24 'w130':35B 'w131' 'w136' 'w14' 'w140':5 'w147':27B 'w150':16 'w16' 'w17':36B 'w172' 'w173':14B 'w175':5 'w177':41 'w178' 'w179':29A 'w18' 'w182':23B 'w190':6A 'w191':6 'w197' 'w198':26B 'w20' 'w200':4A 'w202' 'w214' 'w218':20A 'w223' 'w225' 'w226' 'w229':28A 'w232' 'w233' 'w238':10A 'w239':35B 'w242':4 'w245' 'w248':43 'w253':24B 'w256':13B 'w261':19 'w263':10A 'w265':20A 'w267':14 'w274':18 'w280' 'w292' 'w293':46 'w298':43 'w312':39 'w315':22A 'w320':26 'w322':12 'w323':41B 'w325':17A 'w336':19B 'w339':1 'w34' 'w348':20 'w353':47 'w356':17 'w357' 'w367':41 'w368':26B 'w382':7B 'w383':25A 'w384':21A 'w390' 'w396':6B 'w397':8A 'w398':35A 'w401':38B 'w403':23 'w407':37 'w408':29A 'w411':49B 'w413' 'w416' 'w42' 'w420':42A 'w422':22 'w424':47 'w425':33 'w428' 'w435':37B 'w436':9B 'w458' 'w459':14 'w460':42 'w464':6A 'w465':31A 'w467':19A 'w468':45A 'w469':47 'w474' 'w477':24A 'w481':46B 'w482':23 'w486':10A 'w491':12A 'w496':8 'w497':9B 'w5':37B 'w502':27A 'w505':32A 'w510' 'w514':7B 'w516' 'w520':11A 'w533':13 'w536':47 'w54' 'w543':36 'w544':10B 'w546':10 'w549':31A 'w55':40B 'w550':36A 'w553':13B 'w557':30A 'w56':37 'w564':8A 'w566':48 'w57':5 'w574':21 'w575':11B 'w585':26 'w587':37A 'w594' 'w596' 'w60':42A 'w70' 'w72':22 'w74' 'w75':19B 'w8':26B 'w86':8B 'w89':39A 'w91':10A 'w92' 'ñandú':36B
+tsvector	'tree':47A 'w83'
+tsvector	'catalog' 'treehouse' 'w159' 'w193' 'w198' 'w228' 'w47':12B 'w498' 'w516' 'w64':37 'ñandú'
+tsvector	'cat' 'fishy':9B 'w10' 'w123' 'w130':50A 'w211':6 'w254':32A 'w257':5A 'w265':14B 'w269' 'w286' 'w361':20 'w372' 'w405':19 'w458':19B 'w465':21 'w492':18 'w556' 'w64' 'w67' 'w74':2 'w88'
+tsvector	'catalog':6 'dog':8A 'doge' 'fish':2A 'w101':44 'w113':20B 'w114':14 'w116':37B 'w129':32 'w131':42 'w141':37B 'w142' 'w145':45A 'w146' 'w147':36 'w149' 'w150':29A 'w152':26A 'w158':38B 'w169':45A 'w17':31A 'w170':46 'w183' 'w193':21A 'w197':29A 'w200':43A 'w203':40 'w209':14A 'w210':21A 'w211' 'w212':39 'w216' 'w217':32B 'w219':1B 'w229':33A 'w235' 'w238':36B 'w243' 'w247':42A 'w26':47 'w272' 'w273':8 'w275' 'w284':46A 'w285':33A 'w287':24 'w288':4B 'w293':13 'w297':43A 'w3' 'w302' 'w308':35 'w309':36A 'w313':27 'w314':41B 'w316':8A 'w318':11A 'w327' 'w340':40 'w342':26A 'w346':45 'w349' 'w352' 'w353':4A 'w362':6 'w364':5 'w366' 'w367' 'w37' 'w375' 'w377':14 'w381':19B 'w385':11A 'w389' 'w390':33A 'w398':33 'w401' 'w403' 'w405':44A 'w407' 'w41':33A 'w414':39 'w416' 'w420' 'w424':48A 'w431' 'w432' 'w434' 'w437':49B 'w44':39B 'w440':32 'w441':46B 'w446':24B 'w449' 'w45':27B 'w450' 'w451':4A 'w452':20 'w456' 'w461':1A 'w470' 'w474':41A 'w477':41A 'w478':3 'w484':11 'w485':35 'w488':37A 'w489' 'w492' 'w50':38B 'w507':45B 'w51' 'w522':39A 'w523':21 'w527':7A 'w529':27 'w531' 'w533':28B 'w535' 'w537':36B 'w538' 'w543':3B 'w544' 'w55' 'w552':19A 'w56' 'w566' 'w567':25B 'w568' 'w577' 'w58':18B 'w580':21A 'w587':21A 'w59' 'w594':12B 'w599':7 'w6':44A 'w63':47B 'w70' 'w74' 'w80':12 'w81':21A 'w82':33A 'w86':18A 'w88' 'w89':6B 'w93':18 'w97':50A
+tsvector	'dog':45A 'w353':41A 'w501' 'w554':42 'ñandú'
+tsvector	'catalog':40B 'w221':31 'w383':24B 'w486':28A 'w49':20B 'w506':29B 'z':35A 'ñandú':47
+tsvector	'dog':41 'sky':26B 'tree':7 'w224':18 'w225' 'w238':4B 'w245' 'w325' 'w328':28 'w369':17A 'w396' 'w408':4B 'w427':41 'w45':29B 'w458' 'w473':16B 'w483':47B 'w5':13A 'w513':8B 'w522' 'w548':4B 'w93':41A
+tsvector	'doge':2B 'w593':39 'w96':25 'z':25A
+tsvector	'cat':8 'dog':24 'w535' 'w571':7B
+tsvector	'cat' 'w161':9
+tsvector	'w402':6B 'ñandú':21
+tsvector	'cat':46B 'dog' 'doge' 'sky' 'tree':45A 'w1':21A 'w102':1B 'w108':37B 'w112':24B 'w113':19A 'w114':6A 'w115' 'w117' 'w119':22B 'w12' 'w126':25 'w131':2A 'w132' 'w134':12B 'w136':13B 'w137':31A 'w14' 'w145':23A 'w146' 'w148':25A 'w150':33 'w160':31 'w168':22 'w17':31 'w173' 'w177':44 'w181' 'w19' 'w190' 'w191':26 'w192' 'w193':17 'w195':32B 'w197':21 'w199':13A 'w2' 'w202' 'w208' 'w212' 'w218':23B 'w221':1B 'w223' 'w224':5B 'w225' 'w234':13B 'w237':47 'w242':36A 'w249':29 'w254':19A 'w256':18A 'w260':46A 'w274':23A 'w284':3A 'w289':49A 'w293':45 'w297':26 'w3':38 'w301' 'w306':40A 'w307' 'w311' 'w314':10A 'w317':24 'w334':2A 'w336' 'w34':13 'w345' 'w347':31 'w348' 'w350':12A 'w355' 'w364':35 'w366':8 'w376':38A 'w384' 'w390' 'w396' 'w4':28A 'w402':22 'w403':46A 'w417':13B 'w422' 'w425' 'w428' 'w429':27 'w43':6A 'w435' 'w441' 'w442':27A 'w449':10A 'w457':13A 'w458':33 'w46':15 'w460':20B 'w464':11B 'w466':19 'w471':43 'w474':17A 'w475' 'w478' 'w479':3B 'w48':10 'w480':26 'w481':1A 'w482':14A 'w484' 'w489':31A 'w49':36B 'w492' 'w495' 'w499':5A 'w505' 'w507':23 'w511':19 'w518':31B 'w52' 'w528':22 'w53':2A 'w537':9B 'w538':2B 'w539' 'w54' 'w541':48A 'w542':10 'w543' 'w549' 'w55':45B 'w550':15 'w552':32B 'w553':6A 'w555':43 'w562' 'w565' 'w568':4B 'w569' 'w575' 'w578':13B 'w58':4B 'w581':30A 'w583':39 'w76':4 'w78':36A 'w8' 'w82':8B 'w84' 'w9':47A 'w92' 'w98':19 'z':10B
+tsvector	'cat' 'dog':14 'sky' 'w389':7 'w418':41 'w441'
+tsvector	'fish':3B 'sky' 'treehouse' 'w101' 'w113':40A 'w121':27 'w142':43 'w181':25 'w253':40 'w256':1B 'w280' 'w335':16B 'w406':2A 'w427':2B 'w429':17B 'w432':36B 'w439' 'w468':43 'w470':48 'w576' 'w580':10B 'w60' 'w90':37
+tsvector	'bird':24B 'fishy':50 'w66':22A 'w69':19B
+tsvector	'fish':26B 'treehouse':2 'w142':46B 'w20':32A 'w233':2 'w419':39 'w471' 'w548':31 'w67':9 'w75':47
+tsvector	'bird':16 'tree' 'treehouse' 'w148':3 'w153':20A 'w345':31A 'w390':38A 'w40':13B 'w402' 'w528' 'w592'
+tsvector	'catalog':41 'doge':26 'w238':40A 'w243':29 'w331' 'ñandú':39B
+tsvector	'tree':44B 'w179':38 'w181' 'w187':50 'w211':39A 'w215' 'w251':2 'w264' 'w330' 'w340':38A 'w344' 'w389':1B 'w405' 'w411':30A 'w43':9 'w443':39 'w444' 'w446':9B 'w459' 'w488':50B 'w565' 'ñandú':43
+tsvector	'cat' 'doge':38 'fishy':1A 'w245' 'w283':6A 'w321':21A 'w395':1B 'w408':35
+tsvector	'cat' 'dog':26A 'doge':12B 'fishy' 'w144':40A 'w160':16 'w233':33 'w452':9 'w466':12 'w518':1B 'w56':38
+tsvector	'catalog' 'fish':41A 'sky':33 'w0':36B 'w1' 'w110':43 'w115' 'w117' 'w128' 'w130' 'w134':29 'w136' 'w142':31 'w150':20B 'w155' 'w156' 'w157':26 'w160':50A 'w162':28 'w165':37A 'w175':25A 'w179':27 'w18':12A 'w180' 'w183':6 'w19':29 'w193' 'w199':28 'w202' 'w212':49A 'w22':13B 'w221':38B 'w223':4A 'w224' 'w226':47 'w23':20B 'w230' 'w233':7 'w235':17 'w238':7A 'w240':41B 'w243':2A 'w246':28 'w255' 'w256' 'w26':29A 'w263':38B 'w266' 'w268' 'w269' 'w27' 'w275':43A 'w277':32B 'w286' 'w288':44B 'w289':42A 'w297':12A 'w298' 'w305':45 'w306':24A 'w31' 'w311' 'w313' 'w315':4B 'w322' 'w327':36 'w330':12 'w334':11B 'w337':4B 'w338':32B 'w340':16A 'w341':41A 'w35':28 'w356':30B 'w360':32B 'w362':22 'w364' 'w370':20A 'w372':17A 'w4' 'w400':19 'w402':40A 'w406' 'w407' 'w409':2B 'w410':33B 'w411':11 'w415':20 'w418':23 'w423':41B 'w424':4A 'w427' 'w432':5B 'w435':49 'w437' 'w438' 'w439':29 'w44':31A 'w440':14B 'w441' 'w442':4B 'w445':29 'w448' 'w450' 'w458':12A 'w459' 'w463':28A 'w464' 'w466':22A 'w467':26 'w47':37B 'w470':4B 'w471':5B 'w482':5B 'w486':23B 'w496' 'w498':11 'w5' 'w500':48 'w507':40B 'w510' 'w531' 'w532' 'w536':47A 'w547':5A 'w552':47A 'w555':4B 'w561' 'w567':40B 'w569':42 'w571' 'w581' 'w585':30B 'w587':3 'w588' 'w589':33A 'w591' 'w593':2B 'w594':48A 'w596' 'w6' 'w60':9A 'w77':8A 'w81':15A 'w87' 'w98':25 'w99'
+tsvector	'fish':15A 'w335'
+tsvector	'cat':41A 'doge':49A 'w137' 'w155':1A 'w256':19A 'w295':20B 'w296':6B 'w306':11A 'w34':13B 'w360':22B 'w370' 'w422' 'w423' 'w426':2A 'w438' 'w481':36A 'w500':1 'w511':15B 'w525':37B 'w540' 'w558':24 'z' 'ñandú':24B
+tsvector	'bird' 'cat':38B 'catalog' 'fish':4 'w1' 'w102':40B 'w106' 'w11' 'w111':50B 'w115' 'w120':38 'w121':9B 'w123':43 'w127':8A 'w134':17A 'w14':30B 'w143':41 'w147':29B 'w15' 'w152':33 'w159' 'w178':31A 'w179':3A 'w181':8B 'w183' 'w193' 'w194' 'w198':38A 'w199' 'w201':9 'w203':42A 'w210':22B 'w211':35A 'w213':11 'w218' 'w220':8A 'w223':32 'w225':39B 'w227':11A 'w232':11B 'w234':6B 'w244':47B 'w249' 'w251':26A 'w254':45A 'w255':46A 'w256':28A 'w257' 'w262' 'w265' 'w269':21 'w271':9 'w273':25A 'w278' 'w280':50A 'w281' 'w283':47 'w285' 'w289' 'w29':50A 'w292':26 'w293' 'w295' 'w298':4 'w299':16 'w3':37B 'w302':45A 'w304' 'w306' 'w316' 'w317' 'w318':42B 'w321' 'w332' 'w333' 'w347' 'w349' 'w351':14B 'w353':45 'w361':10A 'w366':18B 'w368':17A 'w371':38B 'w372':13B 'w373' 'w381' 'w392':16B 'w393':5B 'w394':4 'w397':4B 'w403':23A 'w406':12B 'w408':6B 'w409':22A 'w410' 'w413':47B 'w417':3 'w419':26A 'w421':18 'w423':19A 'w429':16B 'w43':20 'w432':12B 'w434':34A 'w435':11A 'w445' 'w447':44 'w449':47B 'w46':14B 'w465' 'w469':14A 'w488':5A 'w49':39A 'w493':5 'w494' 'w498' 'w500':43 'w504':5B 'w506':8 'w509' 'w510':11 'w517':2A 'w521':42 'w526':46A 'w527':18B 'w528':35B 'w531':22 'w534':3A 'w54' 'w542':26B 'w547':38 'w554':4A 'w557':50 'w569' 'w570':1 'w574' 'w576' 'w581':50 'w584' 'w589' 'w591':23 'w597':19A 'w6' 'w61' 'w63':8A 'w65' 'w73':25 'w82':3A 'w84' 'w85':33B 'w87' 'w90' 'z':42
+tsvector	'catalog':36A 'doge':41A 'w111' 'w113' 'w120':15B 'w122':10 'w13' 'w135':27 'w138' 'w146':43 'w150':10 'w151' 'w158':15A 'w165' 'w167':11 'w169':44B 'w170' 'w171':5A 'w172' 'w176':16 'w177':29 'w179':22 'w184' 'w186' 'w190':18 'w191':37A 'w197':35A 'w198':15A 'w199' 'w20' 'w201':20A 'w202':39 'w205' 'w206':16 'w207':8 'w211' 'w213':50A 'w216' 'w217':33B 'w220':37 'w221':12A 'w223':30B 'w224':4A 'w228':41B 'w229' 'w230' 'w232' 'w240':36B 'w248':25A 'w254' 'w258' 'w261' 'w267':46A 'w27' 'w271':45B 'w279':38B 'w284':17A 'w293' 'w294':45 'w295' 'w3':18 'w309' 'w310':9A 'w315':16A 'w317' 'w325':42 'w326' 'w327':38 'w328':26B 'w329':4B 'w332':18A 'w337':32A 'w339':10A 'w348':29A 'w36':41A 'w363' 'w366' 'w37':40B 'w370':40 'w371':8B 'w373':39 'w376' 'w378' 'w379' 'w386':33 'w387' 'w391':37B 'w403':10A 'w404' 'w405':17 'w408' 'w417' 'w420' 'w421':35B 'w422':14B 'w431':30B 'w435':46A 'w436' 'w440':12 'w442' 'w448':16 'w451':21B 'w452':32A 'w454':10 'w455':3B 'w460':44B 'w470':37 'w472':2 'w474':32B 'w48' 'w480':7 'w486':45A 'w49':16 'w50':10 'w508':26B 'w510':5A 'w516':13A 'w519':7 'w52':45A 'w521':36B 'w53':18A 'w530' 'w531':34B 'w535' 'w54' 'w544':49 'w545':44 'w55':6 'w551':27A 'w554':48 'w560' 'w569':44 'w57' 'w571' 'w572':36B 'w574':49 'w576':47B 'w583':29B 'w6' 'w65' 'w68':6B 'w70':38A 'w75':21A 'w76':19B 'w80':47A 'w82' 'w85':11A 'w89' 'w93':46 'w95' 'z':47B
+tsvector	'cat':22 'sky':18 'tree' 'w259' 'w277':3 'w298':50A 'w334':22 'w338' 'w466' 'w47':6 'w91':10B
+tsvector	'doge':11A 'w11' 'w273':41 'w332':15 'w337':24 'w347':43B 'w348':13B 'w567':41B 'w89':4A 'z'
+tsvector	'catalog':25A 'fishy':24 'tree' 'w183':28B 'w250':15B 'w498':34B 'w510' 'w98':5B
+tsvector	'bird' 'w253':8A
+tsvector	'cat':28A 'w249' 'w254':42B 'w321' 'w343':30 'w542':20 'w544':30 'w548':44B 'w70':39A 'ñandú':43A
+tsvector	'catalog' 'w383' 'w55' 'z'
+tsvector	'dog':8B 'fishy':34B 'w115' 'w166':21
+tsvector	'bird' 'cat':7B 'catalog':48 'w136':40A 'w147':48B 'w172':33 'w174' 'w191' 'w198':41 'w346':30 'w387':23B 'w388':20B 'w421' 'w424':24B 'w436':22 'w45':14B 'w459' 'w526' 'w546':46 'w56':38B 'w574':40 'w599':22A 'z':10B
+tsvector	'dog':22B 'fishy':25B 'sky':46 'w116':16A 'w179':43B 'w386' 'w415':45 'w581':3A
+tsvector	'bird' 'treehouse' 'w155':45A 'w218':38B 'w262':9 'w31':38 'w515' 'z':39B
+tsvector	'treehouse':44A 'w157':44A 'w176':50 'w208':29A 'w553':31B 'w7' 'z':39B
+tsvector	'doge' 'sky':26B 'w379':44B 'w467':27B 'w490':13B 'w63':24B 'w92':38 'z'
+tsvector	'bird':30A 'dog':38B 'w15' 'w155' 'w161' 'w162':11A 'w276':33A 'w348':40 'w383' 'w423' 'ñandú':13A
+tsvector	'dog':16A 'doge':11A 'fish':38 'w112':13 'w189':33A 'w256' 'w356':49 'w357':10B 'w368':29 'w40':22B 'w577':13A
+tsvector	'cat':28A 'catalog':5A 'dog' 'w227':43 'w25':35 'w267':40B 'w328' 'w470':2B 'w568' 'w596':3B 'w64':22
+tsvector	'bird' 'dog':50 'treehouse':49 'w103' 'w11':11 'w152':10A 'w218' 'w264' 'w280':42A 'w294' 'w307' 'w318' 'w326':23B 'w332' 'w346':20 'w384':42B 'w450':27B 'w491':43B 'w52':14A 'w54':1A 'w576':13A 'w89':48
+tsvector	'dog':39 'treehouse' 'w212':22A 'w280' 'w31':11B 'w348':39 'w388' 'w509' 'w541':18B 'w82':34 'z'
+tsvector	'cat' 'dog':19B 'doge':27 'treehouse':26A 'w299':8B 'w374':13
+tsvector	'cat' 'dog':14 'treehouse' 'w152':48 'w285':29A 'w525':24A 'w534':43 'w57':12B
+tsvector	'cat':33A 'dog':47A 'sky':17A 'tree':35 'w100' 'w102':3 'w107':19 'w109':9A 'w11':10 'w117':27 'w123':42B 'w131':29A 'w133':10A 'w135':19A 'w154':30B 'w156':4A 'w160':25 'w176' 'w178' 'w179':42A 'w180':18A 'w185' 'w192':23 'w195':18B 'w198':6A 'w202':6A 'w203':46B 'w205':42A 'w208':32B 'w211':31 'w218' 'w219':6B 'w220':34 'w221':3 'w230':43 'w233':11 'w234':17B 'w238':27B 'w240' 'w243':35B 'w250':18B 'w253' 'w256':28B 'w268':39A 'w269' 'w271':26B 'w276' 'w278':33A 'w279':14 'w28' 'w280' 'w284':45B 'w294':11A 'w298':35 'w30':19B 'w301':38A 'w302':34B 'w309' 'w315':23B 'w318':31 'w325' 'w333':33A 'w341':5B 'w342' 'w345' 'w354':35B 'w359':38A 'w362':29 'w363':3B 'w367' 'w370' 'w371':46 'w372':43B 'w379' 'w38' 'w381':47A 'w385':18A 'w402':20B 'w406' 'w407' 'w409':22 'w411':15 'w414':11 'w415':3 'w42':27B 'w420':47B 'w434':2B 'w440':3 'w442' 'w443':8B 'w445':6B 'w446':13 'w451':41B 'w452':39B 'w455':22B 'w456' 'w464':20A 'w466':6B 'w47':1B 'w480':40 'w481':9A 'w482':13 'w485' 'w489':6A 'w49' 'w491':12A 'w497':8 'w500' 'w501':12A 'w506' 'w507':14A 'w508' 'w51' 'w510' 'w52':47A 'w528':49A 'w530':5A 'w533' 'w540':21B 'w541':37A 'w554':29A 'w555' 'w559' 'w57':24 'w575' 'w578':3A 'w585':35 'w594':3 'w598':37 'w599':29A 'w61':14A 'w62':47B 'w65':44A 'w68' 'w72' 'w76':13 'w77':16 'w81':25A 'w82' 'w9':25A 'w93':30B 'w94':28A 'z'
+tsvector	'dog':21B 'fish':3 'fishy':7B 'w104' 'w195':14A 'w210':31B 'w257':48 'w267':40 'w303':33B 'w357' 'w374':48A 'w415':33B 'w444':39A 'w493' 'w507' 'w522':15B 'w525':42B 'w542' 'w547':33 'w597' 'w76':1 'w83' 'w86'
+tsvector	'bird' 'fish':44B 'w120' 'w148':31 'w255' 'w42':44 'w580':38A
+tsvector	'dog' 'fishy':31B 'treehouse' 'w204' 'w242':45 'w60'
+tsvector	'w413':32A 'ñandú'
+tsvector	'fish' 'fishy':34A 'w243':8 'w336':16 'w363' 'w374' 'w46':34A
+tsvector	'cat':30B 'tree' 'w136' 'w200' 'w67':21A 'ñandú'
+tsvector	'bird':2A 'doge' 'tree':46 'treehouse':27 'w104':34A 'w165':26B 'w295':6B 'w355' 'w358':42A 'w406' 'w452':45
+tsvector	'catalog':40A 'w110' 'w137':11B 'w151' 'w160':7B 'w168' 'w170':36B 'w199' 'w339' 'w349':17 'w364':19B 'w407':17A 'w417':42 'w42' 'w46':24B 'w5':43A 'w507' 'w511':33B 'w535' 'w558':28 'w61' 'z':3B
+tsvector	'sky':10A 'treehouse':8B 'w157':46 'w197' 'w312':22B 'w45':4A 'w49':16 'w510':17A 'w568':40 'w68':49
+tsvector	'cat':25 'catalog':38B 'w108':15A 'w351':10B 'w88':2 'z'
+tsvector	'bird' 'doge':45B 'w115' 'w7':28
+tsvector	'fish':5 'w203':16B 'w274' 'z':50B
+tsvector	'dog':30B 'fish' 'w179' 'w277':7B
+tsvector	'bird' 'w266'
+tsvector	'catalog' 'fish' 'w25':30A 'w263':20A 'w37':38 'w493' 'w496' 'z':33
+tsvector	'doge':9A 'fish' 'treehouse':14A 'w103':23A 'w110':21B 'w130':29B 'w202' 'w220':11A 'w253':46A 'w266':38A 'w334':35B 'w343':18 'w370':37A 'w382':11A 'w414':20 'w436':1B 'w454' 'w458':12A 'w465':30A 'w526' 'w563':14 'w584':12 'w86':30A
+tsvector	'cat' 'doge':5 'fishy':35A 'tree' 'w100':13A 'w101' 'w102' 'w113' 'w117':12 'w120' 'w123':4B 'w130':20B 'w134' 'w145' 'w146' 'w154':2 'w157' 'w159':9B 'w160':9 'w163' 'w165':44A 'w166':42B 'w179':48 'w18':2 'w180':31B 'w181':24A 'w183':21B 'w190':36B 'w192' 'w194':8B 'w199':47A 'w202':18 'w204':47A 'w205':14B 'w21' 'w212':26 'w220':29 'w227':11A 'w229':42A 'w233':39B 'w237':3A 'w239':29A 'w24' 'w242':42 'w243':12A 'w245' 'w247':47A 'w250' 'w251':35A 'w258':2B 'w259' 'w260':50A 'w265':27A 'w27':33 'w270':39 'w272':9 'w277':3 'w278':48 'w279':28B 'w28':14B 'w280' 'w281':14B 'w283':5A 'w286':21B 'w290':15B 'w296':11B 'w303':42A 'w307' 'w317' 'w318':26A 'w320':50A 'w324':27B 'w327':40 'w328':23A 'w339':5 'w342' 'w346':14B 'w353' 'w354' 'w356' 'w357':34 'w359' 'w36':16 'w363':10B 'w371':8 'w372' 'w373' 'w374':2B 'w376':48A 'w378':24A 'w386':40B 'w399':17 'w4' 'w40':9B 'w41' 'w411':48 'w412':16 'w413':24B 'w414':24A 'w435':25A 'w438' 'w441':25B 'w445':27B 'w446' 'w452':22 'w459':50B 'w464':28B 'w468' 'w469':14B 'w474' 'w478':35B 'w483':7A 'w49':19B 'w491':34 'w498' 'w50':42 'w512' 'w515':22A 'w529':50B 'w540' 'w544':5A 'w548' 'w549' 'w551':37A 'w553' 'w558':17 'w559':19A 'w560' 'w561' 'w578':39A 'w581':41A 'w584':33B 'w587' 'w589':25B 'w590':35 'w592' 'w596':7A 'w598':28B 'w599':24B 'w6':8B 'w61':46B 'w71':44 'w73':17A 'w74' 'w78':19 'w81':6A 'w82' 'w86' 'w88' 'w89':41A 'w96':2B 'w98':24B
+tsvector	'bird' 'catalog' 'fish':17A 'w102' 'w105':44A 'w11' 'w113':23B 'w114':33 'w123':34 'w127':7B 'w137':41 'w139' 'w14':21 'w152':39A 'w153' 'w154':16B 'w155':27A 'w16':7B 'w164':12B 'w174' 'w175':49A 'w184':12 'w185' 'w186':24A 'w187':38A 'w188' 'w189':4B 'w191':27A 'w196':36 'w199':45B 'w2':32 'w20':20B 'w204':25A 'w205':46 'w206' 'w214':50 'w216':8A 'w221' 'w224' 'w226':28 'w229':30B 'w23' 'w231':46A 'w233':46A 'w236':12B 'w238':12B 'w239':6 'w24':47 'w245':40A 'w248' 'w25':6A 'w251':8 'w255':20 'w27' 'w275' 'w282':35 'w283':19 'w285' 'w286':6A 'w289':19 'w29':11A 'w296' 'w297' 'w315':3 'w32':21B 'w323' 'w330':13B 'w34' 'w342' 'w344':47B 'w347':28 'w35':33A 'w353' 'w354' 'w355':37B 'w363':4A 'w368':18A 'w371' 'w372' 'w373':5A 'w374' 'w376':33A 'w378':31A 'w38':39B 'w382':19 'w392':41 'w393':25 'w398' 'w399':32 'w400':19 'w404':2A 'w405':15 'w412':42A 'w413' 'w414':33A 'w422':14 'w425':37A 'w427' 'w429':49B 'w430':8 'w431':8A 'w437':48B 'w444':32A 'w45':35B 'w451':16B 'w453':44 'w465':42 'w47' 'w472':14B 'w506':44B 'w521' 'w522' 'w524':32A 'w543' 'w545' 'w546':16A 'w551' 'w553':44 'w554':15A 'w557':11 'w566':15A 'w569':34A 'w572':21 'w576':6 'w579':37A 'w58':26B 'w580':8A 'w586':9A 'w592':24B 'w594':42B 'w595' 'w598':17A 'w599' 'w6':40A 'w61':35B 'w64':50A 'w65' 'w71':17A 'w77':34 'w78':7 'w82' 'w85':10 'w86':8B 'w87' 'w91' 'w92':37B 'w93':33B 'w94':45 'w98':40A 'z':29
+tsvector	'catalog':49B 'sky' 'w107':14B 'w312':48A
+tsvector	'bird' 'cat':18B 'sky':39B 'w107':16 'w258' 'w358' 'w529':7A 'w564':23
+tsvector	'sky':46A 'w395'
+tsvector	'bird':28 'cat' 'catalog' 'dog':3B 'fish' 'sky':26B 'w0' 'w111':34A 'w116':38B 'w118':2 'w123' 'w125':43 'w127':7 'w131' 'w135':5A 'w139' 'w140':7B 'w148' 'w149':37B 'w150' 'w154':21 'w155':20A 'w16':48A 'w160' 'w168':11 'w174':32A 'w181' 'w182':9A 'w183':42B 'w184':29 'w191' 'w194':6A 'w2':6 'w201':29B 'w207' 'w208' 'w214':30B 'w222':26A 'w228' 'w231' 'w236' 'w239' 'w241':1A 'w243':20 'w244' 'w249' 'w250':17B 'w251':4B 'w252' 'w253' 'w258' 'w26' 'w261' 'w274' 'w276':41 'w285':16B 'w287':15 'w288' 'w289' 'w293':11B 'w31':16 'w310':6 'w311':46 'w315' 'w325' 'w326' 'w33':5B 'w332':47 'w341' 'w343':29A 'w35' 'w351' 'w353':38A 'w355':8 'w36' 'w367':15 'w368':29 'w374':11 'w379':34A 'w380':47B 'w386':5B 'w389' 'w390':37B 'w392':1B 'w399' 'w4':21B 'w402':31B 'w403':46B 'w405':30B 'w410':1A 'w411':15 'w417' 'w419':45B 'w425' 'w436':39B 'w437' 'w44':27B 'w445' 'w446':44B 'w454':35 'w465':43A 'w467':10 'w471' 'w478':28B 'w48' 'w483':20 'w485':48B 'w486':37B 'w49':16 'w491':49 'w494':30 'w497':12A 'w498':14B 'w502':21B 'w507' 'w508':36B 'w510':23 'w514' 'w520':1 'w521' 'w522':5B 'w527':1B 'w532' 'w55':21A 'w551':8A 'w562':2B 'w570' 'w573':14B 'w578':8A 'w58':25A 'w581':31 'w589':38 'w59':7A 'w596':29 'w597' 'w60':31B 'w61' 'w63':48A 'w7' 'w71':47B 'w72':37B 'w75':36A 'w76':46B 'w8' 'w83' 'w87':33A 'w89':47 'w91'
+tsvector	'catalog' 'w455'
+tsvector	'cat':12A 'w533'
+tsvector	'treehouse':5A 'w111' 'w119':23A 'w151':8A 'w153':12 'w168':24 'w189':19A 'w249':7A 'w253' 'w266':49A 'w306':19B 'w33':35A 'w352':18A 'w420':11B 'w433':22 'w458':7B 'w46':25 'w475':3A 'w506':39A 'w597':6 'z':44A 'ñandú':19B
+tsvector	'fishy':16 'w208':2B 'w470' 'ñandú'
+tsvector	'catalog':34B 'dog':38A 'tree' 'w226' 'w244':32 'w334' 'w352':45B 'w492':36A
+tsvector	'dog':3 'tree':35A 'treehouse':19A 'w30':18B 'w40' 'w477':14 'w80':10 'w91':49A
+tsvector	'catalog' 'doge' 'treehouse':46A 'w258':7 'w274':11A 'w292':24 'w319' 'w400':33A 'w501' 'w548' 'w70':42B
+tsvector	'bird':12B 'sky':11B 'tree':49B 'treehouse':33A 'w1' 'w176':21A 'w202':23B 'w211':8A 'w288' 'w306':30 'w337':20B 'w344':31 'w355':10 'w391':25B 'w393' 'w400' 'w44' 'w469':35B 'w514':20A 'w516':47B 'w522':17A 'w581':12B 'w87':7A
+tsvector	'catalog' 'dog' 'w347':26B 'w354' 'w551':6B 'w594':40B 'w99':15A 'ñandú':34B
+tsvector	'cat' 'fish' 'fishy':32 'w178' 'w186' 'w204':11 'w400':29 'w475':37B 'w562':30B 'w86':36 'w95':25A
+tsvector	'dog':4A 'doge' 'w314':43B 'w512':31B 'w588':8A 'w64':49A 'w66':5B
+tsvector	'fish':21A 'tree':18A 'treehouse':3A 'w108' 'w112':11A 'w117':31A 'w165' 'w175' 'w177':40B 'w195':26B 'w237':19B 'w248':33 'w308':17A 'w33':6B 'w330':24B 'w336':13 'w34':10 'w369' 'w5':17B 'w545':47A 'w558':22B 'w582'
+tsvector	'bird':37A 'catalog':25A 'doge' 'w236':2B 'w352':42B 'w504':25
+tsvector	'cat' 'sky':29 'w16':42 'w22':19 'w245':27 'w368':3 'w502' 'w51':44B 'w82':38B 'w91':7A
+tsvector	'catalog' 'dog':44B 'w26':26 'w260':12A 'w31':31 'w599':15B 'w65':31 'z':22
+tsvector	'catalog':13 'dog' 'sky':38 'treehouse' 'w0' 'w107':23B 'w110':46 'w111':42A 'w115' 'w116':44 'w12':35 'w122':1 'w132' 'w133':50 'w138':32 'w139':6A 'w143':32A 'w144':10 'w148':12 'w151':33B 'w152':18B 'w154':23A 'w156':42A 'w166':9A 'w167':29A 'w184':41B 'w185' 'w186':36A 'w187':16A 'w195' 'w201':26B 'w203':18A 'w205':4A 'w207':5 'w21' 'w218':31 'w219':26 'w224':47A 'w226' 'w227':18B 'w228':18A 'w23':3 'w231' 'w237':31 'w245':32A 'w246' 'w249' 'w250' 'w253' 'w254':3B 'w260':18B 'w265' 'w266':5 'w267' 'w275' 'w277':24B 'w278':2B 'w282':41A 'w287' 'w289':44A 'w295':25A 'w30':25B 'w302':39A 'w304':29 'w305' 'w306' 'w312' 'w316' 'w318':16B 'w32':34A 'w321':4A 'w323':1B 'w328':43A 'w329':29 'w334' 'w341':39B 'w347' 'w354':46A 'w355':30A 'w359':37A 'w365' 'w378':27A 'w382':26B 'w386' 'w401' 'w402' 'w404':39B 'w405':5B 'w408':50B 'w409' 'w417':23B 'w420':28A 'w424':16B 'w431' 'w434':28 'w441':34B 'w442' 'w449' 'w45' 'w451':48A 'w452':23 'w453':44B 'w458' 'w463':16A 'w464':49A 'w466':26A 'w47':31B 'w470':29A 'w473' 'w479' 'w49':20 'w493' 'w495':19A 'w509':38 'w512':13B 'w513' 'w514':31A 'w515' 'w516':6B 'w52' 'w525':44 'w528':50 'w53' 'w533':28B 'w54' 'w541':9B 'w543':49A 'w549' 'w554' 'w558' 'w560':32B 'w566':24 'w569':30B 'w572':31A 'w574' 'w578':35A 'w58':29 'w581' 'w584':12 'w588':8A 'w64':4A 'w72':28 'w73':45B 'w75':32A 'w77':23 'w78':38B 'w8':15B 'w84' 'w86' 'w88' 'w89':25B 'w9' 'w91':42B 'w95':17 'w99' 'z'
+tsvector	'bird':38 'treehouse' 'w177':12 'w331' 'z':41A 'ñandú':13B
+tsvector	'dog':28B 'fishy' 'w167':29 'w235':20 'w44' 'w526' 'w579':44A 'z'
+tsvector	'doge':16A 'sky' 'w2':8A 'w215':25B 'w367' 'w41':4B 'w584' 'z'
+tsvector	'cat':29B 'catalog' 'fish' 'w258' 'w425':18B 'w559':28A
+tsvector	'doge' 'tree':46A 'w326':25B 'w445':28B 'w500':46B 'z':25B
+tsvector	'catalog' 'w500':47B
+tsvector	'doge' 'fish' 'w186':15 'w331' 'w35':25A 'w475' 'w65':30B 'z':38
+tsvector	'bird':42 'catalog':49B 'doge' 'fish':34 'w102' 'w106':5A 'w109' 'w11':13A 'w110':50B 'w116':49B 'w118' 'w121' 'w126':23A 'w127':36 'w129':18A 'w13':13B 'w130' 'w131':28B 'w133' 'w136':14A 'w137':18 'w145':18A 'w147':4 'w15' 'w151' 'w170':6 'w172' 'w177':38A 'w181':7A 'w186':5A 'w187':44B 'w194' 'w199':10 'w205':10A 'w206':38B 'w208':16B 'w211':4 'w214' 'w217':32B 'w222':13 'w225':16A 'w229' 'w231':8A 'w232':5B 'w236':20A 'w239':5B 'w240':9B 'w245':10B 'w247':28A 'w251':17A 'w261':8 'w268':41A 'w271':10A 'w273' 'w276' 'w280':22A 'w282' 'w285':38 'w288':12 'w289':4 'w29':2 'w292' 'w293' 'w295':42A 'w296':19 'w298':11B 'w304':22A 'w31' 'w310' 'w311':41 'w314' 'w315':22A 'w317':24 'w322':24B 'w323' 'w327':39B 'w328':26 'w330':42A 'w336':11A 'w341':35 'w349':38B 'w35':4B 'w350':5B 'w355':29A 'w359':21B 'w360':42A 'w362' 'w363':33 'w373':31A 'w377' 'w379':45 'w385':18B 'w390':50A 'w397':15B 'w40':7 'w402' 'w406':39 'w41' 'w420':1A 'w432' 'w433':21 'w434':49B 'w437':5B 'w44' 'w444':37 'w447':31A 'w448':48B 'w450':10B 'w461':46B 'w462':16A 'w465':33B 'w473':29A 'w489':11B 'w49':43 'w490' 'w491':13B 'w496':14B 'w501':39A 'w502':41A 'w504' 'w505':6B 'w507':16A 'w516':29 'w517':8B 'w518':2 'w535':43A 'w536':29 'w546':18 'w553' 'w556' 'w557' 'w563' 'w565' 'w566':35B 'w572':18A 'w578':47B 'w580':47A 'w587':45A 'w595':30 'w598' 'w6':9 'w66':12B 'w71' 'w72':41B 'w77' 'w8':47A 'w83':47B 'w84':2A 'w86':33 'w87' 'w89' 'w90':18 'w92':19A 'w93' 'w96' 'w98':44B 'z'
+tsvector	'cat' 'fish':16B 'w311':32B 'w469':47B 'w482' 'w493':6 'w59':18 'z':32B
+tsvector	'sky':34A 'treehouse':40 'w251':48A 'w362':21 'w46' 'w464':2A 'w558':22A 'ñandú':42B
+tsvector	'bird' 'cat':31 'treehouse':33A 'w1':33B 'w124' 'w151' 'w189':21B 'w232':44 'w25':37A 'w287' 'w35':15A 'w401':30A 'w441':33 'w445':10B 'w449':29A 'w457':35A 'w519' 'w531':26B 'w532':8 'w562':50A 'w568':42 'w61':46B 'w75':3
+tsvector	'bird':29A 'dog':7B 'doge' 'fishy' 'treehouse':43 'w1':48A 'w101':39A 'w113':39A 'w115' 'w119':27 'w120':44B 'w122':11 'w125':49B 'w126':8 'w135' 'w138':24B 'w143':40 'w144':13A 'w148':24B 'w150':12 'w153':8B 'w160' 'w161' 'w163' 'w164':44B 'w170' 'w176':4A 'w178':48 'w180':35B 'w181':43A 'w183' 'w2' 'w202':8 'w203' 'w212':37 'w216':8B 'w217' 'w220':45B 'w224':49A 'w226':25 'w229':6A 'w230':7A 'w232':36A 'w234' 'w237':3A 'w238' 'w242':18 'w244':28B 'w246' 'w249' 'w250':37 'w252' 'w254' 'w26':27A 'w269':30A 'w273':4B 'w275':21A 'w279':21B 'w283':7A 'w289':38A 'w291' 'w30' 'w300' 'w305':12B 'w311':40 'w317' 'w322':25B 'w323':10B 'w327' 'w330':9B 'w336' 'w342' 'w345':42 'w352':46B 'w357' 'w359':7 'w362' 'w364':47B 'w365':13A 'w370':49B 'w39':37B 'w390':12A 'w397':23A 'w398':44B 'w4' 'w40' 'w401' 'w404':36 'w410':19A 'w411':3 'w416':44B 'w419':11B 'w427':29 'w43':41 'w430':39B 'w434':17 'w440':1 'w448' 'w452':42A 'w456' 'w457':11A 'w463':8B 'w471':31 'w475':47B 'w476':29 'w482':20A 'w487':42 'w49':7A 'w490':9B 'w493':14B 'w498':45B 'w500' 'w504':7A 'w510':40 'w520' 'w522':9B 'w525':39 'w529' 'w53':32 'w530':34A 'w532':42 'w537' 'w538':12 'w540' 'w546' 'w559' 'w561':11A 'w562' 'w565':12B 'w567':44 'w569':32A 'w57':32A 'w575':29A 'w584' 'w59' 'w591':2A 'w593':20 'w596':18 'w599':18 'w60':26 'w61':12B 'w70':19A 'w71':41A 'w72':39B 'w75':16A 'w91':50 'w93':9B 'w94':33B 'w96':24B
+tsvector	'cat' 'sky':25A 'w149' 'w179' 'w212':24B 'w242':33 'w246':17B 'w274':9B 'w278':15A 'w319':27A 'w352':48 'w419':34B 'w426':6 'w451':6A 'w46' 'w463' 'w471' 'w517':19B 'w536':39B 'w541':7A 'w64':2A 'w72':45A
+tsvector	'bird' 'cat':42A 'tree':11 'w126':41 'w138':39A 'w188':25B 'w229':39 'w237':39B 'w261' 'w360':44A 'w374':18
+tsvector	'doge' 'w367':17A 'w402':28B 'z':18A
+tsvector	'bird':5B 'doge':24B 'fishy':11 'w100' 'w101':30A 'w108':25 'w112':4 'w113':18A 'w116' 'w12':6B 'w122' 'w133':49 'w135':39B 'w136':4A 'w137':46A 'w139':5 'w147':12 'w153':15B 'w158':25A 'w163' 'w164':50 'w167':34 'w178':20B 'w179' 'w180':46 'w189':22B 'w19':4 'w191':17B 'w193' 'w194':27A 'w197':35A 'w2':39B 'w206' 'w207':38A 'w211':46B 'w213':35 'w216':20A 'w218':30 'w222' 'w223':45B 'w225' 'w230':32A 'w233':8B 'w235' 'w237':27A 'w238':2A 'w239':9 'w241':33 'w257' 'w264':31B 'w266' 'w268' 'w269':23 'w275' 'w280' 'w286':20B 'w288':43 'w290':46A 'w292' 'w299':42B 'w309' 'w311':17B 'w314' 'w320':33A 'w322':2 'w329':12A 'w332':43 'w333':42B 'w334':37 'w337':6B 'w343' 'w344':50A 'w355':10A 'w36' 'w362':23B 'w363' 'w365' 'w378':23B 'w381':28A 'w385':41B 'w386':19B 'w388':8A 'w393' 'w394':2A 'w396':29A 'w404' 'w406' 'w409':4B 'w413':44A 'w414':42A 'w418':25 'w424':30A 'w426':6B 'w430':49A 'w431' 'w44':15 'w442' 'w452':4 'w456':4A 'w460':31 'w466' 'w473':48A 'w474':12B 'w481':22B 'w482' 'w493':22B 'w5' 'w502':19A 'w504' 'w506' 'w510':42A 'w515':34 'w519':13 'w520':34 'w525' 'w526' 'w530':7B 'w537':9 'w539' 'w54':49A 'w541':5B 'w542' 'w544' 'w546':48A 'w547':20B 'w548':15 'w55':30A 'w551':1A 'w554':35A 'w555' 'w556':5A 'w557' 'w559':28A 'w563' 'w564' 'w568':4A 'w570':28 'w571':27B 'w572':25A 'w584':34A 'w586' 'w587':5 'w588':34A 'w59':9B 'w590':6B 'w594':36 'w60':32 'w68' 'w72' 'w73' 'w75':23B 'w76':11 'w77' 'w8':41A 'w9':34A 'w90':2 'z':17B 'ñandú':45A
+tsvector	'cat':24 'fish':40B 'sky' 'w0':45A 'w115' 'w123':18A 'w136':48A 'w208':23A 'w235':15B 'w27':39 'w273':3 'w306':49B 'w331' 'w399' 'w44':19 'w465' 'w482':11A 'w556':27A 'w580':19A 'w85':3 'w86':18 'w89':44 'ñandú':40B
+tsvector	'tree':50A 'w0' 'w101':38A 'w102':39 'w109':17A 'w114' 'w118' 'w121':40B 'w123':46B 'w124':3A 'w13' 'w130' 'w143':13A 'w149' 'w150':38A 'w152':47A 'w154':39A 'w156':37 'w157' 'w160':33A 'w164':19B 'w166':46B 'w172':1A 'w177' 'w189' 'w191' 'w195':6A 'w199':40 'w2':34 'w20' 'w203':5B 'w210':35 'w211':18B 'w213':22A 'w222' 'w224':7 'w227':4B 'w23':31A 'w234' 'w235':43B 'w242' 'w243' 'w245' 'w25':35B 'w253':48B 'w255':12B 'w265':38 'w269':48A 'w28' 'w281' 'w286' 'w29' 'w291' 'w292':36A 'w300':13A 'w306' 'w308':12B 'w314':11A 'w33':42A 'w335':22A 'w339' 'w347':45B 'w351':8A 'w356':16B 'w366' 'w368':5B 'w369' 'w37':12B 'w371':30 'w373':6 'w374':33 'w377' 'w379':49 'w381' 'w383' 'w389':49 'w39':21A 'w390':6A 'w393':43 'w395' 'w399':7 'w40':17A 'w406' 'w408' 'w412':35B 'w424' 'w425':22B 'w429':19B 'w43' 'w431':50B 'w435':24A 'w439' 'w445' 'w446' 'w452':38A 'w458' 'w459':44B 'w461' 'w463':10B 'w467' 'w468':12A 'w47':30 'w471':25A 'w479':13 'w485' 'w488':11A 'w489':5A 'w49' 'w492':42 'w494' 'w498' 'w499':48B 'w5' 'w506':1 'w515' 'w519' 'w52':36 'w521' 'w523':32A 'w530' 'w535':41B 'w537' 'w539':9A 'w54':9A 'w552':12B 'w553':27 'w557':15 'w564':37B 'w57':26 'w572' 'w573' 'w576' 'w577':25A 'w578':8B 'w581':47 'w583':21 'w584' 'w591':17 'w596':2 'w599':8B 'w73':27B 'w79' 'w81' 'w82' 'w86':39B 'w87':42 'z' 'ñandú':3B
+tsvector	'bird':41 'fishy':29B 'sky' 'w197':6 'w314' 'w320':25A 'w477':43 'w481':11B 'w551':21A 'w6':31B 'ñandú'
+tsvector	'cat':39A 'sky' 'treehouse':38B 'w175':15B 'w194':26A 'w212':45A 'w284' 'w343':2B 'w372':16A 'w451':36A 'w495'
+tsvector	'bird':2A 'dog':9B 'fishy':47B 'treehouse' 'w111':41A 'w135':21A 'w149' 'w161' 'w235':45A 'w247' 'w319':7B 'w365':3B 'w382':35 'w414':6 'w456':8A 'w500':45A 'w501':2A 'w557':49A 'w581' 'w591':38A 'w86':37 'ñandú':1A
+tsvector	'doge' 'tree':1 'treehouse':38B 'w100':15 'w109':13B 'w134' 'w159':41B 'w167':21 'w210':11A 'w236':13A 'w248' 'w267' 'w405' 'w408' 'w479':27B 'w494':36B 'w526':40B 'w566':38 'w574':33B 'w580':21A 'w69' 'w83'
+tsvector	'bird':43B 'cat':25A 'dog' 'doge' 'fish' 'treehouse':29B 'w0' 'w1' 'w101':12A 'w103':13A 'w110':35A 'w113':25B 'w116':43A 'w118':12B 'w120':16A 'w121':19B 'w122' 'w13' 'w130':18A 'w142':13 'w147':42 'w153':2 'w155':25A 'w159':17 'w16' 'w165' 'w167':20 'w168' 'w173':33 'w178' 'w179':20 'w185' 'w187':41 'w195':33 'w196':13 'w198' 'w201' 'w202':29A 'w212' 'w221':30A 'w223' 'w224':24A 'w226':8B 'w230':13B 'w240' 'w244' 'w246' 'w247':18B 'w249':6 'w254':9A 'w255':7A 'w262':46 'w263' 'w265' 'w271' 'w280' 'w284' 'w288':46A 'w291':5 'w294':4A 'w295':25B 'w30':32A 'w300' 'w315' 'w319':48A 'w325' 'w326':50 'w328':46B 'w339':10A 'w347':50A 'w35':26B 'w350' 'w352':14 'w353':17A 'w354':14A 'w360' 'w361':8B 'w362' 'w367':8 'w369':44B 'w37':45A 'w375':10B 'w384' 'w393':8A 'w396':19 'w399':15B 'w403':33B 'w404':16B 'w409':26A 'w410':9B 'w411':13A 'w419' 'w425':11A 'w428' 'w433' 'w436' 'w448':50 'w449':18A 'w451' 'w456':41A 'w458':11B 'w462' 'w466':14 'w47' 'w485':38 'w490':40 'w498':43B 'w500' 'w504' 'w511' 'w513':44A 'w516':4A 'w517':45B 'w520':33 'w528':24 'w535':8A 'w536' 'w543' 'w545':23 'w548':24B 'w549':46B 'w55' 'w557':24 'w558':19A 'w560' 'w561':4B 'w567' 'w572' 'w573':22B 'w58':42 'w586':16 'w590' 'w594':40 'w598':23B 'w64' 'w69':7A 'w7':19B 'w72':21 'w76':10B 'w77':14B 'w8':14B 'w80':20 'w86':10A 'w87':46
+tsvector	'bird':28A 'doge':35 'fish' 'sky':38 'tree' 'w226' 'w262' 'w302':48 'w359':17A 'w365':23B 'w394' 'w40' 'w445':9A 'w462' 'w483':9A 'w490':21 'w496':23 'w523':21A 'w526':18A 'w541':10B 'w548':26 'w555':23B 'w6'
+tsvector	'sky':35 'treehouse':22 'w415' 'w442':40 'w484':46 'w67':16B 'w73':34A
+tsvector	'catalog' 'sky':29 'tree':34A 'treehouse' 'w145':21 'w163':47B 'w181':7B 'w194':19A 'w255':12B 'w274' 'w284':50 'w317':40B 'w35':28B 'w355' 'w359':12 'w380' 'w387':36 'w394':43B 'w447' 'w507':43 'w57':13B 'w574':1B 'w593':46
+tsvector	'cat' 'fish':30 'treehouse':8A 'w128':4B 'w155' 'w225' 'w308':7B 'w34':8
+tsvector	'doge':49A 'fishy':47 'sky':42A 'w143' 'w166' 'w167':41A 'w225' 'w23':18B 'w321':50B 'w322' 'w366':10B 'w372' 'w413':39A 'w428':27A 'w470':8B 'w495':48B 'w587':44 'w593':43A 'w594' 'w596' 'w81' 'z' 'ñandú':4
+tsvector	'cat' 'dog' 'w259':30B 'w409':9B 'w475':21B 'w502':14B 'w515' 'w574':18A 'w84':2B 'w94':4B 'z':37
+tsvector	'fish' 'sky' 'tree':47A 'w389':12 'w531':4A 'w94'
+tsvector	'catalog':39B 'fish':29 'fishy' 'w107':35A 'w147' 'w151':14A 'w165' 'w191':15B 'w282':5A 'w430':42A 'w91':32B
+tsvector	'doge':33A 'sky':30 'treehouse':31B 'w108':18B 'w111':10B 'w114' 'w157':13 'w162':5B 'w227':31B 'w235' 'w244':21A 'w267':1 'w343':19B 'w392':13 'w393' 'w411':19 'w419':18A 'w529' 'w70':33A 'w76' 'w80':19B 'z':21 'ñandú':14B
+tsvector	'bird':28A 'w206':4B 'w35':33A 'w409':11A 'w490' 'w526' 'w54':18 'w594':20A 'w61' 'ñandú':50
+tsvector	'w288':29 'ñandú'
+tsvector	'bird':14B 'catalog':13B 'doge':39 'w166':15A 'w326' 'w86':22B
+tsvector	'catalog':40 'doge' 'fish':44 'w235':9A 'w463' 'w522'
+tsvector	'catalog':9 'fish' 'fishy':38 'w144':15 'w211' 'w216':5A 'w31' 'w318' 'w379':16B 'w486' 'w82'
+tsvector	'bird' 'fishy':20 'treehouse' 'w104':42B 'w292' 'w33':31A 'w344':41B 'w383':20B 'w384' 'w78' 'w8':9A
+tsvector	'dog':25B 'w214' 'w447' 'w563' 'z' 'ñandú':12B
+tsvector	'dog':34A 'sky':23B 'w349':29 'w5':41
+tsvector	'bird':13 'fishy':28 'w101':20 'w119' 'w167':45 'w311':42 'w362':39 'w385':2 'w575':32A 'z':43B 'ñandú':45A
+tsvector	'catalog':6B 'w518':21B
+tsvector	'sky':23B 'treehouse':11 'w170' 'w60':13B
+tsvector	'treehouse':32A 'w589':42A
+tsvector	'dog':24B 'w105':2B 'w143' 'w448':25B 'w514' 'w582':26 'z':36B 'ñandú':1A
+tsquery	'w35'
+tsquery	'treehouse':A <2> ( 'tree' | 'w30' )
+tsquery	'dog':A
+tsquery	'w41'
+tsquery	'w5':*
+tsquery	'w34':A | 'w45':*
+tsquery	!'w36':*AB
+tsquery	( 'cat' & 'cat':*AB ) <-> 'w40':A & 'w1' | !'w12'
+tsquery	'w25' | 'sky' <2> 'w24':A <2> ( 'bird' | 'w39' ) <2> 'w39':*
+tsquery	'w42':A | 'treehouse':*
+tsquery	'fish'
+tsquery	'doge'
+tsquery	!( 'w46' | 'fish':*AB | 'w7':A & 'w28' | 'w41' | 'treehouse':A )
+tsquery	!( 'z' <2> ( 'w23':* <2> 'w21':A ) ) | ( 'bird':* & 'bird' | 'bird':A ) & 'fish':* & 'cat':* <2> 'doge'
+tsquery	'w6'
+tsquery	'w45' & 'treehouse'
+tsquery	( 'z' & 'cat' ) <-> 'w8':A | 'w39':A
+tsquery	'w5'
+tsquery	'w39':A
+tsquery	'w16':* <2> 'bird':A
+tsquery	!'sky'
+tsquery	'doge':*AB <-> ( ( ( 'catalog' | 'w10' ) & 'ñandú' <2> 'w16' ) <2> 'treehouse':*AB )
+tsquery	'w35'
+tsquery	( 'doge':A <2> 'w42':A | 'w12' <2> 'w44' <-> ( 'fishy' <-> 'w7' ) ) <2> 'w9'
+tsquery	'bird':*AB
+tsquery	'sky'
+tsquery	'w1':*
+tsquery	'doge' <-> ( 'w32' & 'bird':*AB ) <2> ( 'w26':*AB | 'fish' ) <2> ( !'w16':* & !( 'w1':*AB | 'bird' ) )
+tsquery	'z':*AB <-> ( 'w4':A & 'w27' & !'w29':A ) & 'sky' & 'w11':A & !( 'z' & 'fishy' )
+tsquery	'bird':*
+tsquery	( 'catalog' <2> 'w25' <2> !'catalog':* | ( 'w16' & 'catalog' ) <-> 'w7':A ) <-> ( ( 'fish':*AB | 'catalog' ) <-> ( 'w9' <2> ( 'dog' | 'w18':*AB ) ) )
+tsquery	( 'z':A | 'bird':* <-> 'w14' <-> 'w9' ) <-> 'w25':A
+tsquery	( 'w5' <-> 'z':*AB | 'w5':* ) & 'w21'
+tsquery	'ñandú':A
+tsquery	'w22':*AB
+tsquery	'doge'
+tsquery	'w36':A <-> ( 'w22':A <-> 'w36':* <-> ( 'w5' & 'bird' ) & 'treehouse':A )
+tsquery	'w14':A
+tsquery	'w45':A
+tsquery	'fish':*AB
+tsquery	'cat' & !( !'w1':* & 'w22':A )
+tsquery	'ñandú':A
+tsquery	'w18'
+tsquery	( 'w14':*AB & 'w22' ) <-> ( ( !'w44':* | 'w22':A ) <2> ( 'w12' <-> 'tree' <-> ( 'w16':A <2> 'z':*AB ) ) )
+tsquery	( 'w33':*AB & 'fish':A & 'w27' | 'dog' ) <-> 'z':A
+tsquery	!( 'w42' & 'w5':A )
+tsquery	'fish':*AB
+tsquery	( 'ñandú':*AB & 'w9':* | !'w31' | !'dog' ) <-> ( 'w12':*AB & 'tree':A & !'bird' & 'tree' )
+tsquery	'sky'
+tsquery	( 'w22' & 'tree' <2> 'doge' ) <-> ( 'doge' | 'w17':A ) <-> 'w21':*AB
+tsquery	'dog'
+tsquery	'w17':A
+tsquery	!'w47':*
+tsquery	'fish':*
+tsquery	'sky':*AB <2> 'z':*AB <-> ( 'w16' & 'w40' ) <-> 'w10':A <-> ( 'w32' | 'w44' )
+tsquery	!'treehouse':*AB
+tsquery	'w14':A
+tsquery	'w17'
+tsquery	'sky'
+tsquery	'w1' & 'w0':*
+tsquery	'z'
+tsquery	'w24' & 'fishy':A
+tsquery	( 'w10':A | 'ñandú' <-> !'w27':* ) <2> 'tree'
+tsquery	'w45':*AB <2> ( 'w44' <2> 'w16':* <-> ( 'sky':A | 'fishy':*AB ) | 'doge':* | 'w41':* <-> 'w19':A )
+tsquery	( 'z' | 'w41' | 'sky' | !( 'cat':A | 'w26':A ) ) & 'w13':*AB
+tsquery	'w40' <2> ( 'fishy':* <2> 'doge' <2> 'w16' ) <2> 'w42'
+tsquery	'w1':A
+tsquery	!'sky':*AB
+tsquery	'doge':A & 'cat' | 'bird':A
+tsquery	'w0'
+tsquery	!( 'ñandú' <2> 'w26':*AB ) | 'catalog' <2> 'tree':A | 'w28' | 'sky':A <2> 'treehouse':A & 'ñandú' <-> 'w38'
+tsquery	( 'doge' <2> 'w42' & 'w7' ) <-> 'fishy' | !'w43':*AB
+tsquery	'dog'
+tsquery	'ñandú' & 'w5'
+tsquery	'catalog':*
+tsquery	( 'cat' | 'w7' & 'w21' ) <2> !( 'w11':*AB | 'w34':* ) & !'w27':*
+tsquery	'w47':*
+tsquery	!( ( 'w25':* & 'w28' <-> 'w42' ) <-> 'w43':*AB )
+tsquery	( 'w34' | 'w47' ) & 'cat':* <2> ( 'w19':A <-> 'fish' ) <2> !'w30'
+tsquery	'fish'
+tsquery	'w2'
+tsquery	'w5'
+tsquery	!'w11' <-> 'catalog':*AB
+tsquery	'doge':*AB & 'dog'
+tsquery	'w42':*
+tsquery	'treehouse' | 'w47':*
+tsquery	'doge':*AB | 'w26' <-> 'w28':A & 'ñandú':*
+tsquery	'w20'
+tsquery	'sky'
+tsquery	( 'z' <-> !'w41':* | 'w39':* | 'w14':*AB | 'w34' ) & 'w8'
+tsquery	( 'doge' | 'w7' ) <2> !( 'w40':* <-> 'w31' ) <-> ( 'w37':*AB <-> ( 'w1' <2> 'cat':A & 'w29' ) )
+tsquery	!'w28'
+tsquery	'w10' & 'w0' & !'catalog' & ( 'w32' | !'w8' )
+tsquery	( 'w33' & 'fish':*AB ) <2> ( ( 'treehouse' & 'treehouse':* ) <-> 'z':*AB & 'w44':*AB <-> 'w45':A )
+tsquery	'w18'
+tsquery	'w23' & !!'w11':* <-> 'sky'
+tsquery	'dog':* & ( 'w6':*AB | 'w30':A )
+tsquery	( 'fish':* | 'sky':* ) <-> ( 'w37':A <-> 'catalog' ) <-> !'w5':*AB & !( 'w19' <2> ( 'fishy':A <-> 'w38' ) )
+tsquery	!( 'w0':* & 'bird' ) & 'w3':*AB & 'ñandú':*
+tsquery	'w43':*AB <2> 'w0':*
+tsquery	( 'w16' | 'w13' <2> 'fishy' <-> !'w43':*AB ) <-> 'w13':*AB
+tsquery	'fish'
+tsquery	'catalog':*AB & ( 'w3':* | 'w9' <-> 'z' ) & 'w7':A
+tsquery	'catalog':A & !( 'w37' <-> 'cat' ) & 'w32':* <-> 'w11' <-> 'fish' <-> 'catalog':A
+tsquery	!( 'w40' <-> ( 'catalog':A | 'w47':A ) | !'w16' & 'sky' <-> 'sky':* )
+tsquery	!'sky'
+tsquery	'w17':A
+tsquery	!( 'w5':*AB <-> !( 'z':A <-> 'w28':A ) )
+tsquery	( 'w0':*AB & 'w26' | !'w41' ) & 'w38':A | 'w2':*AB
+tsquery	'w16' & !( 'w32':* | 'cat':*AB ) <-> 'w11'
+tsquery	'w34':A & 'w23' & 'sky' & 'tree'
+tsquery	( 'sky':* <2> ( 'treehouse':*AB <2> 'ñandú':* ) | 'w4':* ) & 'cat' <-> ( 'w38':* & 'w21' )
+tsquery	'w20' <-> 'dog' & 'w46':*AB & !( 'w21':* <-> 'w6' ) <-> ( 'tree':*AB <-> !'w27' )
+tsquery	( 'w11' <2> 'cat' | 'w6' | 'w19' ) <2> ( ( 'catalog':* <2> 'w2':A | 'dog' | 'w2' ) <2> ( 'w4' <2> 'fish' <-> 'w9':A ) )
+tsquery	'w0' <2> ( 'doge' | 'w12' | ( 'fish' & 'w1':A ) <-> 'dog':* )
+tsquery	'doge'
+tsquery	'doge':*AB
+tsquery	!( 'w42' <2> !'fish' ) <-> 'tree':*
+tsquery	'bird':A | !'w45' <-> ( 'w7' <2> 'w42' ) <-> 'w24':*AB
+tsquery	'w26' <2> ( ( 'w24' | 'w7' ) <-> !'w11':A & ( 'tree':A <2> 'w31':A | 'catalog':*AB | 'ñandú' ) )
+tsquery	'w35':A & ( 'treehouse' | 'sky' ) <2> ( 'w28':* <-> 'ñandú':*AB ) & !( 'w14':*AB & 'tree' )
+tsquery	'z':*
+tsquery	'bird'
+tsquery	'ñandú':A
+tsquery	'bird' <-> ( !'w33' & 'w22' <2> 'w30':* ) & 'ñandú'
+tsquery	!( 'w38':*AB <2> 'w1' ) <2> ( 'w31' & ( 'ñandú':*AB | 'w17':A ) ) <2> 'bird'
+tsquery	'dog':*
+tsquery	'dog'
+tsquery	!!( 'w9' | 'dog' | 'w8' )
+tsquery	'w16':A
+tsquery	( 'cat':A | 'doge':A ) <-> 'w47':*AB
+tsquery	!( ( 'w43' & 'bird':* ) <2> ( 'w21':* <2> 'w5' ) ) & !'sky' <2> 'w2'
+tsquery	'treehouse':* & !'treehouse' & 'treehouse' & ( !!'w42' | 'w20':*AB <-> 'z' <2> !'treehouse' )
+tsquery	'w34'
+tsquery	'tree' <-> 'ñandú':*AB
+tsquery	'w0' <2> 'w42' <-> ( ( 'w11':A | 'bird' ) <2> !'z':*AB ) | !!( 'doge' <2> 'w21' )
+tsquery	'w21'
+tsquery	'w4':A
+tsquery	'bird':*AB
+tsquery	'w36':*
+tsquery	'w4' <2> 'catalog'
+tsquery	'w47':A
+tsquery	'fish':*AB
+tsquery	!( ( 'w38' | 'w4':*AB ) & 'w0':A ) | 'w39':*AB
+tsquery	'tree':A
+tsquery	'w28'
+tsquery	'w4':*AB
+tsquery	!'fishy' <-> ( ( 'w29' & 'bird':*AB <-> 'w19' ) <-> ( 'w44' <-> 'w7' ) )
+tsquery	!'catalog' <2> 'w12':A <-> 'w21' & ( 'w43':* <2> 'w26':A & 'w29':A | 'w10' & 'w47':*AB & 'bird' <2> 'fish' )
+tsquery	'w42':A
+int4range	[18,19)
+int4range	(,18)
+int4range	(,50)
+int4range	[7,17)
+int4range	[15,20)
+int4range	[-52,-47)
+int4range	empty
+int4range	[-31,-29)
+int4range	[-40,-38)
+int4range	[-59,-49)
+int4range	[-47,-44)
+int4range	[44,54)
+int4range	[33,63)
+int4range	(,)
+int4range	[-16,-15)
+int4range	[-30,-20)
+int4range	[20,50)
+int4range	[-15,-5)
+int4range	[45,55)
+int4range	(,)
+int4range	[0,10)
+int4range	[7,10)
+int4range	(,)
+int4range	[-32,-31)
+int4range	[-3,27)
+int4range	[15,16)
+int4range	(,)
+int4range	[6,8)
+int4range	[-53,-52)
+int4range	[-17,-16)
+int4range	(,)
+int4range	[13,43)
+int4range	[-20,-19)
+int4range	[9,39)
+int4range	(,25)
+int4range	[53,55)
+int4range	[48,50)
+int4range	[-8,-3)
+int4range	[-38,-36)
+int4range	[-13,-8)
+int4range	[-33,-31)
+int4range	[3,5)
+int4range	(,)
+int4range	empty
+int4range	[36,)
+int4range	[6,16)
+int4range	[-46,-41)
+int4range	[-13,-3)
+int4range	[-45,-42)
+int4range	[-41,-31)
+int4range	[-2,28)
+int4range	[-42,-40)
+int4range	[42,47)
+int4range	[-15,-5)
+int4range	[-47,-42)
+int4range	(,6)
+int4range	[6,8)
+int4range	[37,40)
+int4range	[-35,-33)
+int4range	[47,48)
+int4range	[-26,-16)
+int4range	[-32,-2)
+int4range	[-28,)
+int4range	[-59,-54)
+int4range	[-17,)
+int4range	[-40,-39)
+int4range	[41,)
+int4range	[16,26)
+int4range	empty
+int4range	[-28,-25)
+int4range	[-56,-51)
+int4range	[55,58)
+int4range	[39,)
+int4range	[-53,-43)
+int4range	[25,27)
+int4range	[-24,)
+int4range	[29,32)
+int4range	[-8,22)
+int4range	[37,38)
+int4range	[13,16)
+int4range	(,)
+int4range	(,)
+int4range	[-28,2)
+int4range	[-38,-36)
+int4range	[5,6)
+int4range	[-12,-2)
+int4range	[36,38)
+int4range	[-27,-26)
+int4range	(,63)
+int4range	[54,57)
+int4range	[16,)
+int4range	(,45)
+int4range	[6,8)
+int4range	[37,40)
+int4range	[-42,-39)
+int4range	empty
+int4range	[-9,1)
+int4range	empty
+int4range	[-17,-16)
+int4range	[33,63)
+int4range	[6,9)
+int4range	[-51,-41)
+int4range	[-12,-11)
+int4range	(,9)
+int4range	[-29,-28)
+int4range	(,25)
+int4range	[-14,-13)
+int4range	[-25,-22)
+int4range	[-26,-23)
+int4range	[18,28)
+int4range	[-54,-51)
+int4range	[31,33)
+int4range	(,-7)
+int4range	[-56,-54)
+int4range	(,)
+int4range	[-21,-18)
+int4range	[-35,-25)
+int4range	[-54,-24)
+int4range	[35,37)
+int4range	[-20,-18)
+int4range	(,-11)
+int4range	[38,43)
+int4range	[-58,-57)
+int4range	[52,53)
+int4range	(,)
+int4range	[-8,-3)
+int4range	empty
+int4range	[-57,-54)
+int4range	[-45,-43)
+int4range	(,-40)
+int4range	[-56,-53)
+int4range	[-14,-13)
+int4range	(,-27)
+int4range	[42,44)
+int4range	[51,53)
+int4range	[22,52)
+int4range	[-1,1)
+int4range	[-10,-7)
+int4range	(,41)
+int4range	[60,70)
+int4range	[48,78)
+int4range	[39,69)
+int4range	[46,76)
+int4range	[-13,-10)
+int4range	[-2,)
+int4range	[-38,-33)
+int4range	[-6,-1)
+int4range	[19,)
+int4range	empty
+int4range	[-22,-19)
+int4range	empty
+int4range	[2,12)
+int4range	[3,5)
+int4range	(,)
+int4range	[-32,-27)
+int4range	[56,66)
+int4range	[-55,-50)
+int4range	empty
+int4range	[59,64)
+int4range	empty
+int4range	[2,32)
+int4range	[12,14)
+int4range	[4,14)
+int4range	[-3,2)
+int4range	[17,18)
+int4range	[22,25)
+int4range	(,)
+int4range	[2,7)
+int4range	[10,20)
+int4range	[6,16)
+int4range	(,)
+int4range	[-50,-48)
+int4range	[-51,-49)
+int4range	[-9,-6)
+int4range	[-17,)
+int4range	[16,21)
+int4range	[60,90)
+int4range	(,)
+int4range	[42,43)
+int4range	[-31,-1)
+int4range	[8,38)
+int4range	[-25,-20)
+int4range	[-19,)
+int4range	[-33,-31)
+int4range	[-23,-18)
+int4range	[-11,-1)
+int4range	[-51,-48)
+int4range	[-41,-40)
+int4range	[-38,-35)
+int4range	[21,23)
+int4range	[-31,-28)
+int4range	[-20,10)
+int4range	[-13,-11)
+int4range	[-22,-12)
+int4range	[9,14)
+int4range	[2,5)
+int4range	(,25)
+int4range	empty
+int4range	[-13,-12)
+int4range	[-18,-17)
+int4range	[43,46)
+int4range	[15,18)
+int4range	[-30,-29)
+int4range	[30,33)
+int4range	[-8,2)
+int4range	[-20,-19)
+int4range	[21,)
+int4range	[-50,-47)
+int4range	[6,11)
+int4range	[-29,-28)
+int4range	[4,5)
+int4range	(,)
+int4range	[14,24)
+int4range	[33,36)
+int4range	[-36,-31)
+int4range	[4,9)
+int4range	[-16,-15)
+int4range	[-17,-15)
+int4range	[-36,-31)
+int4range	[-46,-41)
+numrange	(,)
+numrange	(,)
+numrange	[-51.5,-48)
+numrange	(-1.5,4]
+numrange	[44.25,45)
+numrange	(-31.25,-21.5)
+numrange	(-41.5,-36.5)
+numrange	(38.5,39.25)
+numrange	[4.5,7.25]
+numrange	[-49,-47)
+numrange	[-1.5,1.5]
+numrange	[9,12.5]
+numrange	(-30.5,-20.25)
+numrange	[-32,-22.5]
+numrange	[14,44]
+numrange	(32,62.25]
+numrange	(17.25,20.5)
+numrange	[20.5,30.25]
+numrange	empty
+numrange	(2.25,7.25]
+numrange	[51,81.25]
+numrange	(-17.5,13.25)
+numrange	(-32.5,-29.25]
+numrange	[54.5,56.25]
+numrange	empty
+numrange	(,)
+numrange	(50.25,55.25)
+numrange	(39,41)
+numrange	[-19.5,-9)
+numrange	(25.5,30.5]
+numrange	[-6.5,-3)
+numrange	[16,18]
+numrange	(,-54.5]
+numrange	(17,27.25)
+numrange	[-32.25,-22.25)
+numrange	[-33.5,-30.25]
+numrange	[46.25,76.25]
+numrange	(-23.5,)
+numrange	[49.25,79)
+numrange	[-27.25,)
+numrange	[26,)
+numrange	empty
+numrange	[1.25,3.5)
+numrange	[-25.5,-23.25]
+numrange	[-30,-25)
+numrange	[4,)
+numrange	empty
+numrange	[52.5,53)
+numrange	[54,57.5]
+numrange	(,14.5)
+numrange	(-27.25,-24.25]
+numrange	(39.5,41)
+numrange	(20,30)
+numrange	(-23,-20.5]
+numrange	(-41.25,-40)
+numrange	(-53.25,-50.5)
+numrange	(-4,26.5]
+numrange	(-24,-19.25]
+numrange	empty
+numrange	[51.25,61.5]
+numrange	(12.25,22.5]
+numrange	(18.25,23]
+numrange	(-17.25,-16]
+numrange	[9,12.25]
+numrange	[21,23.5]
+numrange	empty
+numrange	(,11)
+numrange	[47,77.25]
+numrange	empty
+numrange	[-34.25,-29.25]
+numrange	[27.25,)
+numrange	(-34.25,-4.5)
+numrange	(-32.25,-29.25]
+numrange	[29.25,39.5)
+numrange	[-2,)
+numrange	[-24.25,-22.25]
+numrange	[11,14.25)
+numrange	[4.5,14.25)
+numrange	(,30.5)
+numrange	[46.5,51.5]
+numrange	(24.25,26)
+numrange	[-60.25,-57.5]
+numrange	(-25,-22.25]
+numrange	[-23.25,-20.25]
+numrange	(3.5,4.25]
+numrange	(,-2.25]
+numrange	(-57.25,-52]
+numrange	[46,47.25)
+numrange	(11,)
+numrange	[-14,-9.5)
+numrange	empty
+numrange	[60.25,61.25)
+numrange	[-45.5,)
+numrange	(-47,-17]
+numrange	(-34.5,-29.5)
+numrange	(-31.5,-28.25]
+numrange	(-23.25,7.25)
+numrange	(32,34]
+numrange	(46,51.25)
+numrange	(,65)
+numrange	(-48.25,-47.25)
+numrange	[5.25,10.25)
+numrange	[-56.5,-55.25)
+numrange	(-48.5,-47.5)
+numrange	(-41,)
+numrange	(,14]
+numrange	(2.5,4.25]
+numrange	(-43,-42.5)
+numrange	(-39.5,-9)
+numrange	(-47,-46.5]
+numrange	(-39.25,-34]
+numrange	(,-30.5)
+numrange	(-55.5,-50.25)
+numrange	[-40,-39.5)
+numrange	[-29.25,1.25]
+numrange	(35.5,37]
+numrange	[26,27.25]
+numrange	(0.5,10)
+numrange	(-58.25,-55]
+numrange	(,-52.5)
+numrange	[-8.25,-6.5)
+numrange	[-42,-12.25]
+numrange	(-58.5,-28)
+numrange	empty
+numrange	[-15.25,-13)
+numrange	(-37.5,-36)
+numrange	[-38.25,-8)
+numrange	[58,68.25)
+numrange	[22.25,23.25]
+numrange	empty
+numrange	(,)
+numrange	[-40.25,)
+numrange	[50.25,55)
+numrange	(-35.5,-34)
+numrange	(-36.25,-26.25]
+numrange	(14.5,16.5)
+numrange	[-45.5,-42)
+numrange	(,)
+numrange	[6.5,8.25)
+numrange	[54,64.25]
+numrange	[-15,15.5)
+numrange	[3,33)
+numrange	[-2,3.5)
+numrange	[-48.5,)
+numrange	[-24,6.5)
+numrange	[-19,-18.25]
+numrange	empty
+numrange	[-17,-16.25]
+numrange	[46.25,56]
+numrange	(47,)
+numrange	(,)
+numrange	[-45.5,-43]
+numrange	[58,61.25)
+numrange	[53,54.25]
+numrange	(,)
+numrange	(8.5,13)
+numrange	(20.25,22)
+numrange	[-40,-38.5]
+numrange	(35.5,36]
+numrange	(32.25,34.5]
+numrange	(31,33.5)
+numrange	[21,31.25)
+numrange	[-17.5,-15.25]
+numrange	[-3,-2)
+numrange	(-41.5,-39.5)
+numrange	(,)
+numrange	(26.25,27.25]
+numrange	empty
+numrange	[-47,-44.5]
+numrange	(14.5,17)
+numrange	(-54,-24]
+numrange	[-2,1)
+numrange	[-40,-35]
+numrange	[41,42.25)
+numrange	[44.5,)
+numrange	[-15.5,-14.5)
+numrange	[-55.25,-50.5]
+numrange	(-47.5,-44]
+numrange	(-28,-25)
+numrange	(60.5,70)
+numrange	(-59,-54]
+numrange	empty
+numrange	(13,16]
+numrange	(-46,-45.25]
+numrange	empty
+numrange	[44,)
+numrange	(27.25,37.5)
+numrange	[8.25,18.25)
+numrange	empty
+numrange	[45.5,46.25)
+numrange	(15.25,25.5]
+numrange	[-13,17.25]
+numrange	(-48.25,-43.25]
+numrange	empty
+numrange	[43,)
+numrange	(,)
+numrange	[21.25,22.25)
+numrange	[15,20.5)
+numrange	[-58,-56.25]
+numrange	[60,62.5)
+numrange	(24,26.5]
+numrange	(23,)
+numrange	[49,54.5]
+numrange	(,)
+numrange	[4.5,14]
+numrange	[-40.5,)
+numrange	(-14,-4]
+numrange	(-47,-42.25]
+numrange	[-22,8)
+numrange	[-43.25,-41]
+numrange	empty
+numrange	[46.5,)
+numrange	(52.25,53.5]
+numrange	[25.5,30.5)
+numrange	(1.25,6.5)
+numrange	[-52.5,)
+numrange	[52,82.5)
+numrange	[-3.25,-2.25]
+numrange	(22,)
+numrange	(,29)
+int4multirange	{(,2),[10,40)}
+int4multirange	{}
+int4multirange	{[-33,-23),[-6,-3)}
+int4multirange	{(,-26),[27,30)}
+int4multirange	{[-40,-39),[-36,-34)}
+int4multirange	{}
+int4multirange	{[-8,-6),[16,)}
+int4multirange	{[-34,-31),[2,)}
+int4multirange	{[8,10)}
+int4multirange	{[-30,-28),[1,2),[5,6)}
+int4multirange	{}
+int4multirange	{}
+int4multirange	{(,)}
+int4multirange	{[1,2)}
+int4multirange	{}
+int4multirange	{(,68)}
+int4multirange	{[36,37)}
+int4multirange	{}
+int4multirange	{[6,11)}
+int4multirange	{[-33,-28),[2,33)}
+int4multirange	{[4,34)}
+int4multirange	{[-25,-22),[-10,)}
+int4multirange	{[-10,-5),[35,37),[38,68)}
+int4multirange	{}
+int4multirange	{[-34,-31),[-18,)}
+int4multirange	{[-15,-12),[22,52)}
+int4multirange	{[-11,-6)}
+int4multirange	{[11,21)}
+int4multirange	{[-14,23),[28,29)}
+int4multirange	{[-39,-7),[39,49)}
+int4multirange	{[-25,-22),[-18,-8)}
+int4multirange	{(,-8)}
+int4multirange	{[31,34)}
+int4multirange	{[-4,-2),[22,32)}
+int4multirange	{[7,17)}
+int4multirange	{}
+int4multirange	{[12,17),[25,)}
+int4multirange	{}
+int4multirange	{[11,12)}
+int4multirange	{}
+int4multirange	{}
+int4multirange	{[40,50)}
+int4multirange	{[-17,13)}
+int4multirange	{[-8,-5),[9,14),[28,58)}
+int4multirange	{[-16,)}
+int4multirange	{[-36,-33),[-17,-7),[33,35)}
+int4multirange	{[-23,-17),[34,37)}
+int4multirange	{[9,19)}
+int4multirange	{[-21,-19)}
+int4multirange	{[-31,-26),[-23,-13)}
+int4multirange	{[-13,17)}
+int4multirange	{}
+int4multirange	{[3,17),[22,23)}
+int4multirange	{}
+int4multirange	{[-17,-15),[4,9)}
+int4multirange	{[4,7)}
+int4multirange	{[30,35)}
+int4multirange	{}
+int4multirange	{[-23,-21),[2,)}
+int4multirange	{[36,41)}
+int4multirange	{[-8,-7),[2,32)}
+int4multirange	{[-31,-1),[1,4)}
+int4multirange	{[32,42)}
+int4multirange	{[-8,)}
+int4multirange	{[-27,)}
+int4multirange	{[15,17)}
+int4multirange	{[-2,1)}
+int4multirange	{[-17,)}
+int4multirange	{}
+int4multirange	{}
+int4multirange	{[34,)}
+int4multirange	{[-24,-23),[-18,-11)}
+int4multirange	{[1,2)}
+int4multirange	{(,-35),[-28,)}
+int4multirange	{[-15,-12),[12,42)}
+int4multirange	{}
+int4multirange	{(,-18)}
+int4multirange	{[-40,-39),[-33,-30),[40,70)}
+int4multirange	{}
+int4multirange	{}
+int4multirange	{}
+int4multirange	{[-25,)}
+int4multirange	{[-31,-28),[-15,15)}
+int4multirange	{[-13,-12),[6,7)}
+int4multirange	{}
+int4multirange	{(,28)}
+int4multirange	{}
+int4multirange	{[18,48)}
+int4multirange	{[-32,-22)}
+int4multirange	{[6,9)}
+int4multirange	{[-36,-35),[8,38)}
+int4multirange	{}
+int4multirange	{[-25,-24)}
+int4multirange	{}
+int4multirange	{[-38,-33),[0,)}
+int4multirange	{(,-3)}
+int4multirange	{[-17,-16)}
+int4multirange	{[-18,-12)}
+int4multirange	{}
+int4multirange	{}
+int4multirange	{}
+int4multirange	{[-20,)}
+int4multirange	{[-22,8)}
+int4multirange	{[11,14)}
+int4multirange	{[-35,-32)}
+int4multirange	{[-11,-8)}
+int4multirange	{[-29,-19),[15,20),[33,)}
+int4multirange	{(,15)}
+int4multirange	{[-8,)}
+int4multirange	{(,8)}
+int4multirange	{}
+int4multirange	{[-29,-24),[0,)}
+int4multirange	{[33,34)}
+int4multirange	{[-38,-33),[-1,9)}
+int4multirange	{[-13,-11)}
+int4multirange	{[30,40)}
+int4multirange	{[-11,-6),[11,14)}
+int4multirange	{[13,44)}
+int4multirange	{(,10)}
+int4multirange	{}
+int4multirange	{[2,7),[11,21)}
+int4multirange	{[-36,-34)}
+int4multirange	{}
+int4multirange	{[-11,-9),[-2,8)}
+int4multirange	{}
+int4multirange	{}
+int4multirange	{[-10,-5),[34,44)}
+int4multirange	{}
+int4multirange	{(,0)}
+int4multirange	{[1,2),[24,34)}
+int4multirange	{[2,12)}
+int4multirange	{[-36,-26)}
+int4multirange	{[29,)}
+int4multirange	{[2,)}
+int4multirange	{(,-15),[-9,-7)}
+int4multirange	{}
+int4multirange	{}
+int4multirange	{}
+int4multirange	{}
+int4multirange	{[-34,-31)}
+int4multirange	{[-29,-24),[10,20)}
+int4multirange	{[-1,2)}
+int4multirange	{(,-10),[1,31)}
+int4multirange	{[-16,-14)}
+int4multirange	{[2,5),[34,44)}
+int4multirange	{(,45)}
+int4multirange	{[-23,-10),[22,27)}
+int4multirange	{(,29)}
+int4multirange	{[-27,3)}
+int4multirange	{[-25,-23),[-15,-13),[-8,-7)}
+int4multirange	{[-16,14)}
+int4multirange	{[-10,-7)}
+int4multirange	{[15,20)}
+int4multirange	{}
+int4multirange	{[-19,-18),[0,3)}
+int4multirange	{[6,)}
+int4multirange	{[12,15),[16,26)}
+int4multirange	{[-37,-27),[-22,-21),[16,)}
+int4multirange	{[10,40)}
+int4multirange	{[22,27)}
+int4multirange	{}
+int4multirange	{[-28,-25),[10,13)}
+int4multirange	{}
+int4multirange	{[-37,-36),[-15,-5),[28,29)}
+int4multirange	{[-40,-38)}
+int4multirange	{}
+int4multirange	{[-21,-11)}
+int4multirange	{[26,)}
+int4multirange	{}
+int4multirange	{[-29,-19),[18,28)}
+int4multirange	{[-20,-10)}
+int4multirange	{(,42)}
+int4multirange	{[-7,-6),[21,31)}
+int4multirange	{[-13,-11),[-5,-3)}
+int4multirange	{[-35,-34)}
+int4multirange	{[-26,-21)}
+int4multirange	{}
+int4multirange	{[-28,-27),[-10,-7)}
+int4multirange	{(,-23)}
+int4multirange	{[9,19)}
+int4multirange	{[-34,-24),[-16,-14)}
+int4multirange	{(,5),[10,11),[32,37)}
+int4multirange	{[5,35)}
+int4multirange	{(,3)}
+int4multirange	{[-19,-17),[-14,-11)}
+int4multirange	{(,20)}
+int4multirange	{[-30,-25),[17,27),[30,32)}
+int4multirange	{}
+int4multirange	{[-32,-30),[-23,-21),[11,16)}
+int4multirange	{}
+int4multirange	{[32,)}
+int4multirange	{[15,20)}
+int4multirange	{[-19,-17),[-14,)}
+int4multirange	{[-16,-15),[31,41)}
+int4multirange	{[-38,-28)}
+int4multirange	{(,19)}
+int4multirange	{(,-9),[36,41)}
+int4multirange	{[7,)}
+int4multirange	{[-4,6)}
+int4multirange	{[-22,-17),[34,37)}
+int4multirange	{(,46)}
+int4multirange	{[10,11)}
+int4multirange	{}
+int4multirange	{[-28,)}
+int4multirange	{[-14,-12)}
+int4multirange	{}
+int4multirange	{[-10,-5)}
+int4multirange	{}
+int4multirange	{}
+int4multirange	{[-15,-10)}
+int4multirange	{[-39,-36),[16,18)}
+int4multirange	{(,28)}
+int4multirange	{[-12,-11),[15,45)}
+int4multirange	{}
+int4multirange	{[-3,0),[16,)}
+int4multirange	{[-1,2),[9,15)}
+int4multirange	{[-35,-25),[10,11)}
+int4multirange	{[-21,9),[15,51)}
+int4multirange	{[-8,2)}
+int4multirange	{[1,31)}

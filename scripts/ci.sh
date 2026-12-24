@@ -61,6 +61,7 @@ gate "1. format" cargo fmt --all -- --check
 gate "1. lints" cargo clippy --workspace ${HOST_EXCLUDE[@]+"${HOST_EXCLUDE[@]}"} --all-targets --offline -- -D warnings
 gate "2. dependencies" scripts/check-deps.sh
 gate "2. the brought code of the native SQL" scripts/check-sql-import.sh
+gate "2. the import lists of the relational layer" scripts/check-rel-import.sh
 gate "2. the engine is the pinned one (023 FR-001)" scripts/check-engine.sh
 gate "2. the brought code of the embeddings (026 FR-006)" scripts/check-embed-import.sh
 gate "2. the translated code of the graph executor (026 FR-129)" scripts/check-runtime-import.sh
@@ -185,6 +186,8 @@ gate "2. tests of miri-embed and miri-infer" scripts/tests/miri_embed_infer_test
 gate "2. tests of infer-conformance" scripts/tests/infer_conformance_test.sh
 gate "2. tests of embed-phase-close" scripts/tests/embed_phase_close_test.sh
 gate "2. tests of check-sql-import" scripts/tests/check_sql_import_test.sh
+gate "2. tests of check-rel-import" scripts/tests/check_rel_import_test.sh
+gate "2. tests of rel-regress" scripts/tests/rel_regress_test.sh
 gate "2. tests of check-engine" scripts/tests/check_engine_test.sh
 gate "2. tests of check-embed-import and check-runtime-import" scripts/tests/check_import_origin_test.sh
 gate "2. tests of fetch-pinned" scripts/tests/fetch_pinned_test.sh

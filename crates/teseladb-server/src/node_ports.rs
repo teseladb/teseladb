@@ -86,6 +86,41 @@ pub fn start_sql(
     Ok(SqlListener(port))
 }
 
+/// The running port of the SQL sessions (036 FR-012).
+#[derive(Debug)]
+pub struct RelListener(crate::rel::RelPort);
+
+impl RelListener {
+    /// The addresses it listens on.
+    #[must_use]
+    pub fn addrs(&self) -> &[SocketAddr] {
+        self.0.addrs()
+    }
+
+    /// Stops it, once its sessions undid what they left in course.
+    pub fn stop(self) {
+        let port = self.0;
+        stopped(crate::rel::PORT_NAME, crate::shard_client::block_on(move || port.stop()));
+    }
+}
+
+/// Starts the port of the SQL sessions of `cfg` with what the node gives it (036 FR-012).
+///
+/// # Errors
+///
+/// When an address does not listen, or the rules of access or the first password cannot be read.
+pub fn start_rel(
+    cfg: crate::rel::RelPortConfig,
+    parts: crate::rel::NodeParts,
+    others: &crate::logic::HttpForwards,
+) -> io::Result<RelListener> {
+    let node = crate::rel::RelNode::new(parts, cfg.tls.clone(), cfg.access.clone());
+    let node = Arc::new(node.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?);
+    let port = crate::shard_client::block_on(move || crate::rel::RelPort::start(&cfg, node))?;
+    crate::rel::RelNode::answer_others(others);
+    Ok(RelListener(port))
+}
+
 /// The running port of Flight SQL (025 FR-076).
 #[derive(Debug)]
 pub struct FlightListener(crate::sql::flight::FlightPort);

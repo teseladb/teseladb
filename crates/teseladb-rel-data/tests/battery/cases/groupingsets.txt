@@ -1,0 +1,2180 @@
+create temp view gstest1(a,b,v)
+  as values (1,1,10),(1,1,11),(1,2,12),(1,2,13),(1,3,14),
+            (2,3,15),
+            (3,3,16),(3,4,17),
+            (4,1,18),(4,1,19);
+%=
+%%
+create temp table gstest2 (a integer, b integer, c integer, d integer,
+                           e integer, f integer, g integer, h integer);
+%=
+%%
+INSERT INTO gstest2 VALUES
+  ('1', '1', '1', '1', '1', '1', '1', '1'),
+  ('1', '1', '1', '1', '1', '1', '1', '2'),
+  ('1', '1', '1', '1', '1', '1', '2', '2'),
+  ('1', '1', '1', '1', '1', '2', '2', '2'),
+  ('1', '1', '1', '1', '2', '2', '2', '2'),
+  ('1', '1', '1', '2', '2', '2', '2', '2'),
+  ('1', '1', '2', '2', '2', '2', '2', '2'),
+  ('1', '2', '2', '2', '2', '2', '2', '2'),
+  ('2', '2', '2', '2', '2', '2', '2', '2');
+%=
+%%
+create temp table gstest3 (a integer, b integer, c integer, d integer);
+%=
+%%
+INSERT INTO gstest3 VALUES
+  ('1', '1', '1', '1'),
+  ('2', '2', '2', '2');
+%=
+%%
+alter table gstest3 add primary key (a);
+%=
+%%
+create temp table gstest4(id integer, v integer,
+                          unhashable_col bit(4), unsortable_col xid);
+%=
+%%
+insert into gstest4
+values (1,1,b'0000','1'), (2,2,b'0001','1'),
+       (3,4,b'0010','2'), (4,8,b'0011','2'),
+       (5,16,b'0000','2'), (6,32,b'0001','2'),
+       (7,64,b'0010','1'), (8,128,b'0011','1');
+%=
+%%
+create temp table gstest_empty (a integer, b integer, v integer);
+%=
+%%
+create function gstest_data(v integer, out a integer, out b integer)
+  returns setof record
+  as $f$
+    begin
+      return query select v, i from generate_series(1,3) i;
+    end;
+  $f$ language plpgsql;
+%=
+%%
+set enable_hashagg = false;
+%=
+%%
+select a, b, grouping(a,b), sum(v), count(*), max(v)
+  from gstest1 group by rollup (a,b);
+%=
+1|1|0|21|2|11
+1|2|0|25|2|13
+1|3|0|14|1|14
+1|<null>|1|60|5|14
+2|3|0|15|1|15
+2|<null>|1|15|1|15
+3|3|0|16|1|16
+3|4|0|17|1|17
+3|<null>|1|33|2|17
+4|1|0|37|2|19
+4|<null>|1|37|2|19
+<null>|<null>|3|145|10|19
+%%
+select a, b, grouping(a,b), sum(v), count(*), max(v)
+  from gstest1 group by rollup (a,b) order by a,b;
+%=
+1|1|0|21|2|11
+1|2|0|25|2|13
+1|3|0|14|1|14
+1|<null>|1|60|5|14
+2|3|0|15|1|15
+2|<null>|1|15|1|15
+3|3|0|16|1|16
+3|4|0|17|1|17
+3|<null>|1|33|2|17
+4|1|0|37|2|19
+4|<null>|1|37|2|19
+<null>|<null>|3|145|10|19
+%%
+select a, b, grouping(a,b), sum(v), count(*), max(v)
+  from gstest1 group by rollup (a,b) order by b desc, a;
+%=
+1|<null>|1|60|5|14
+2|<null>|1|15|1|15
+3|<null>|1|33|2|17
+4|<null>|1|37|2|19
+<null>|<null>|3|145|10|19
+3|4|0|17|1|17
+1|3|0|14|1|14
+2|3|0|15|1|15
+3|3|0|16|1|16
+1|2|0|25|2|13
+1|1|0|21|2|11
+4|1|0|37|2|19
+%%
+select a, b, grouping(a,b), sum(v), count(*), max(v)
+  from gstest1 group by rollup (a,b) order by coalesce(a,0)+coalesce(b,0);
+%=
+<null>|<null>|3|145|10|19
+1|<null>|1|60|5|14
+1|1|0|21|2|11
+2|<null>|1|15|1|15
+3|<null>|1|33|2|17
+1|2|0|25|2|13
+1|3|0|14|1|14
+4|<null>|1|37|2|19
+4|1|0|37|2|19
+2|3|0|15|1|15
+3|3|0|16|1|16
+3|4|0|17|1|17
+%%
+select a, b, grouping(a,b),
+       array_agg(v order by v),
+       string_agg(v::text, ':' order by v desc),
+       percentile_disc(0.5) within group (order by v),
+       rank(1,2,12) within group (order by a,b,v)
+  from gstest1 group by rollup (a,b) order by a,b;
+%=
+1|1|0|{10,11}|11:10|10|3
+1|2|0|{12,13}|13:12|12|1
+1|3|0|{14}|14|14|1
+1|<null>|1|{10,11,12,13,14}|14:13:12:11:10|12|3
+2|3|0|{15}|15|15|1
+2|<null>|1|{15}|15|15|1
+3|3|0|{16}|16|16|1
+3|4|0|{17}|17|17|1
+3|<null>|1|{16,17}|17:16|16|1
+4|1|0|{18,19}|19:18|18|1
+4|<null>|1|{18,19}|19:18|18|1
+<null>|<null>|3|{10,11,12,13,14,15,16,17,18,19}|19:18:17:16:15:14:13:12:11:10|14|3
+%%
+select grouping(a), a, array_agg(b),
+       rank(a) within group (order by b nulls first),
+       rank(a) within group (order by b nulls last)
+  from (values (1,1),(1,4),(1,5),(3,1),(3,2)) v(a,b)
+ group by rollup (a) order by a;
+%=
+0|1|{1,4,5}|1|1
+0|3|{1,2}|3|3
+1|<null>|{1,4,5,1,2}|1|6
+%%
+select a, b, sum(c), sum(sum(c)) over (order by a,b) as rsum
+  from gstest2 group by rollup (a,b) order by rsum, a, b;
+%=
+1|1|8|8
+1|2|2|10
+1|<null>|10|20
+2|2|2|22
+2|<null>|2|24
+<null>|<null>|12|36
+%%
+select sum(c) from gstest2
+  group by grouping sets((), grouping sets((), grouping sets(())))
+  order by 1 desc;
+%=
+12
+12
+12
+%%
+select sum(c) from gstest2
+  group by grouping sets((), grouping sets((), grouping sets(((a, b)))))
+  order by 1 desc;
+%=
+12
+12
+8
+2
+2
+%%
+select sum(c) from gstest2
+  group by grouping sets(grouping sets(rollup(c), grouping sets(cube(c))))
+  order by 1 desc;
+%=
+12
+12
+6
+6
+6
+6
+%%
+select sum(c) from gstest2
+  group by grouping sets(a, grouping sets(a, cube(b)))
+  order by 1 desc;
+%=
+12
+10
+10
+8
+4
+2
+2
+%%
+select sum(c) from gstest2
+  group by grouping sets(grouping sets((a, (b))))
+  order by 1 desc;
+%=
+8
+2
+2
+%%
+select sum(c) from gstest2
+  group by grouping sets(grouping sets((a, b)))
+  order by 1 desc;
+%=
+8
+2
+2
+%%
+select sum(c) from gstest2
+  group by grouping sets(grouping sets(a, grouping sets(a), a))
+  order by 1 desc;
+%=
+10
+10
+10
+2
+2
+2
+%%
+select sum(c) from gstest2
+  group by grouping sets(grouping sets(a, grouping sets(a, grouping sets(a), ((a)), a, grouping sets(a), (a)), a))
+  order by 1 desc;
+%=
+10
+10
+10
+10
+10
+10
+10
+10
+2
+2
+2
+2
+2
+2
+2
+2
+%%
+select sum(c) from gstest2
+  group by grouping sets((a,(a,b)), grouping sets((a,(a,b)),a))
+  order by 1 desc;
+%=
+10
+8
+8
+2
+2
+2
+2
+2
+%%
+select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),a);
+%=
+%%
+select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),());
+%=
+<null>|<null>|<null>|0
+%%
+select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),(),(),());
+%=
+<null>|<null>|<null>|0
+<null>|<null>|<null>|0
+<null>|<null>|<null>|0
+%%
+select sum(v), count(*) from gstest_empty group by grouping sets ((),(),());
+%=
+<null>|0
+<null>|0
+<null>|0
+%%
+select t1.a, t2.b, sum(t1.v), count(*) from gstest_empty t1, gstest_empty t2
+ group by grouping sets ((t1.a,t2.b),());
+%=
+<null>|<null>|<null>|0
+%%
+select t1.a, t2.b, grouping(t1.a, t2.b), sum(t1.v), max(t2.a)
+  from gstest1 t1, gstest2 t2
+ group by grouping sets ((t1.a, t2.b), ());
+%=
+1|1|0|420|1
+1|2|0|120|2
+2|1|0|105|1
+2|2|0|30|2
+3|1|0|231|1
+3|2|0|66|2
+4|1|0|259|1
+4|2|0|74|2
+<null>|<null>|3|1305|2
+%%
+select t1.a, t2.b, grouping(t1.a, t2.b), sum(t1.v), max(t2.a)
+  from gstest1 t1 join gstest2 t2 on (t1.a=t2.a)
+ group by grouping sets ((t1.a, t2.b), ());
+%=
+1|1|0|420|1
+1|2|0|60|1
+2|2|0|15|2
+<null>|<null>|3|495|2
+%%
+select a, b, grouping(a, b), sum(t1.v), max(t2.c)
+  from gstest1 t1 join gstest2 t2 using (a,b)
+ group by grouping sets ((a, b), ());
+%=
+1|1|0|147|2
+1|2|0|25|2
+<null>|<null>|3|172|2
+%%
+select a, b, grouping(a, b), sum(t1.v), max(t2.c)
+  from gstest1 t1 full join gstest2 t2 using (a,b)
+ group by grouping sets ((a, b), ());
+%=
+1|1|0|147|2
+1|2|0|25|2
+1|3|0|14|<null>
+2|2|0|<null>|2
+2|3|0|15|<null>
+3|3|0|16|<null>
+3|4|0|17|<null>
+4|1|0|37|<null>
+<null>|<null>|3|271|2
+%%
+select (select a),
+       (select b),
+       (select grouping(a, b)),
+       (select sum(t1.v)),
+       (select max(t2.c))
+  from gstest1 t1 full join gstest2 t2 using (a,b)
+ group by grouping sets ((a, b), ());
+%=
+1|1|0|147|2
+1|2|0|25|2
+1|3|0|14|<null>
+2|2|0|<null>|2
+2|3|0|15|<null>
+3|3|0|16|<null>
+3|4|0|17|<null>
+4|1|0|37|<null>
+<null>|<null>|3|271|2
+%%
+select a, d, grouping(a,b,c)
+  from gstest3
+ group by grouping sets ((a,b), (a,c));
+%=
+1|1|1
+2|2|1
+1|1|2
+2|2|2
+%%
+explain (costs off)
+select g as alias1, g as alias2
+  from generate_series(1,3) g
+ group by alias1, rollup(alias2);
+%=
+GroupAggregate
+  Group Key: g, g
+  Group Key: g
+  ->  Sort
+        Sort Key: g
+        ->  Function Scan on generate_series g
+%%
+select g as alias1, g as alias2
+  from generate_series(1,3) g
+ group by alias1, rollup(alias2);
+%=
+1|1
+1|<null>
+2|2
+2|<null>
+3|3
+3|<null>
+%%
+select four, x
+  from (select four, ten, 'foo'::text as x from tenk1) as t
+  group by grouping sets (four, x)
+  having x = 'foo';
+%=
+!42P01 relation "tenk1" does not exist
+%%
+select four, x || 'x'
+  from (select four, ten, 'foo'::text as x from tenk1) as t
+  group by grouping sets (four, x)
+  order by four;
+%=
+!42P01 relation "tenk1" does not exist
+%%
+select (x+y)*1, sum(z)
+ from (select 1 as x, 2 as y, 3 as z) s
+ group by grouping sets (x+y, x);
+%=
+3|3
+<null>|3
+%%
+select x, not x as not_x, q2 from
+  (select *, q1 = 1 as x from int8_tbl i1) as t
+  group by grouping sets(x, q2)
+  order by x, q2;
+%=
+f|t|<null>
+<null>|<null>|-4567890123456789
+<null>|<null>|123
+<null>|<null>|456
+<null>|<null>|4567890123456789
+%%
+select x, y
+  from (select four as x, four as y from tenk1) as t
+  group by grouping sets (x, y)
+  having y is null
+  order by 1, 2;
+%=
+!42P01 relation "tenk1" does not exist
+%%
+select x, y || 'y'
+  from (select four as x, four as y from tenk1) as t
+  group by grouping sets (x, y)
+  order by 1, 2;
+%=
+!42P01 relation "tenk1" does not exist
+%%
+begin;
+%=
+%%
+set local enable_bitmapscan = off;
+%=
+%%
+explain (costs off)
+select x, y
+  from (select unique1 as x, unique2 as y from tenk1) as t
+  where x = 1
+  group by grouping sets (x, y)
+  order by 1, 2;
+%=
+!42P01 relation "tenk1" does not exist
+%%
+select x, y
+  from (select unique1 as x, unique2 as y from tenk1) as t
+  where x = 1
+  group by grouping sets (x, y)
+  order by 1, 2;
+%=
+!25P02 current transaction is aborted, commands ignored until end of transaction block
+%%
+explain (costs off)
+select x, y
+  from (select unique1::oid as x, unique2 as y from tenk1) as t
+  where x::integer = 1
+  group by grouping sets (x, y)
+  order by 1, 2;
+%=
+!25P02 current transaction is aborted, commands ignored until end of transaction block
+%%
+select x, y
+  from (select unique1::oid as x, unique2 as y from tenk1) as t
+  where x::integer = 1
+  group by grouping sets (x, y)
+  order by 1, 2;
+%=
+!25P02 current transaction is aborted, commands ignored until end of transaction block
+%%
+explain (costs off)
+select x, y
+  from (select t1.unique1 as x, t1.unique2 as y from tenk1 t1, tenk1 t2) as t
+  where x = 1
+  group by grouping sets (x, y)
+  order by 1, 2;
+%=
+!25P02 current transaction is aborted, commands ignored until end of transaction block
+%%
+select x, y
+  from (select t1.unique1 as x, t1.unique2 as y from tenk1 t1, tenk1 t2) as t
+  where x = 1
+  group by grouping sets (x, y)
+  order by 1, 2;
+%=
+!25P02 current transaction is aborted, commands ignored until end of transaction block
+%%
+rollback;
+%=
+%%
+explain (verbose, costs off)
+select * from (
+  select 1 as x, q1, sum(q2)
+  from int8_tbl i1
+  group by grouping sets(1, 2)
+) ss
+where x = 1 and q1 = 123;
+%=
+Subquery Scan on ss
+  Output: ss.x, ss.q1, ss.sum
+  Filter: ((ss.x = 1) AND (ss.q1 = 123))
+  ->  GroupAggregate
+        Output: (1), i1.q1, sum(i1.q2)
+        Group Key: (1)
+        Sort Key: i1.q1
+          Group Key: i1.q1
+        ->  Sort
+              Output: (1), i1.q1, i1.q2
+              Sort Key: (1)
+              ->  Seq Scan on public.int8_tbl i1
+                    Output: 1, i1.q1, i1.q2
+%%
+select * from (
+  select 1 as x, q1, sum(q2)
+  from int8_tbl i1
+  group by grouping sets(1, 2)
+) ss
+where x = 1 and q1 = 123;
+%=
+%%
+explain (verbose, costs off)
+select grouping(ss.x)
+from int8_tbl i1
+cross join lateral (select (select i1.q1) as x) ss
+group by ss.x;
+%=
+GroupAggregate
+  Output: GROUPING((SubPlan expr_1)), ((SubPlan expr_2))
+  Group Key: ((SubPlan expr_2))
+  ->  Sort
+        Output: ((SubPlan expr_2)), i1.q1
+        Sort Key: ((SubPlan expr_2))
+        ->  Seq Scan on public.int8_tbl i1
+              Output: (SubPlan expr_2), i1.q1
+              SubPlan expr_2
+                ->  Result
+                      Output: i1.q1
+%%
+select grouping(ss.x)
+from int8_tbl i1
+cross join lateral (select (select i1.q1) as x) ss
+group by ss.x;
+%=
+0
+0
+%%
+explain (verbose, costs off)
+select (select grouping(ss.x))
+from int8_tbl i1
+cross join lateral (select (select i1.q1) as x) ss
+group by ss.x;
+%=
+GroupAggregate
+  Output: (SubPlan expr_1), ((SubPlan expr_3))
+  Group Key: ((SubPlan expr_3))
+  ->  Sort
+        Output: ((SubPlan expr_3)), i1.q1
+        Sort Key: ((SubPlan expr_3))
+        ->  Seq Scan on public.int8_tbl i1
+              Output: (SubPlan expr_3), i1.q1
+              SubPlan expr_3
+                ->  Result
+                      Output: i1.q1
+  SubPlan expr_1
+    ->  Result
+          Output: GROUPING((SubPlan expr_2))
+%%
+select (select grouping(ss.x))
+from int8_tbl i1
+cross join lateral (select (select i1.q1) as x) ss
+group by ss.x;
+%=
+0
+0
+%%
+select a, b, sum(v.x)
+  from (values (1),(2)) v(x), gstest_data(v.x)
+ group by rollup (a,b);
+%=
+1|1|1
+1|2|1
+1|3|1
+1|<null>|3
+2|1|2
+2|2|2
+2|3|2
+2|<null>|6
+<null>|<null>|9
+%%
+select *
+  from (values (1),(2)) v(x),
+       lateral (select a, b, sum(v.x) from gstest_data(v.x) group by rollup (a,b)) s;
+%=
+!42803 aggregate functions are not allowed in FROM clause of their own query level
+%%
+explain (costs off)
+  select min(unique1) from tenk1 GROUP BY ();
+%=
+!42P01 relation "tenk1" does not exist
+%%
+CREATE VIEW gstest_view AS select a, b, grouping(a,b), sum(c), count(*), max(c)
+  from gstest2 group by rollup ((a,b,c),(c,d));
+%=
+NOTICE view "gstest_view" will be a temporary view
+detail It depends on temporary table gstest2.
+%%
+select pg_get_viewdef('gstest_view'::regclass, true);
+%=
+ SELECT a,
+    b,
+    GROUPING(a, b) AS "grouping",
+    sum(c) AS sum,
+    count(*) AS count,
+    max(c) AS max
+   FROM gstest2
+  GROUP BY ROLLUP((a, b, c), (c, d));
+%%
+select(select (select grouping(a,b) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP(e,f);
+%=
+0
+0
+0
+%%
+select(select (select grouping(e,f) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP(e,f);
+%=
+0
+1
+3
+%%
+select(select (select grouping(c) from (values (1)) v2(c) GROUP BY c) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP(e,f);
+%=
+0
+0
+0
+%%
+select a, b, c, d from gstest2 group by rollup(a,b),grouping sets(c,d);
+%=
+1|1|1|<null>
+1|<null>|1|<null>
+<null>|<null>|1|<null>
+1|1|2|<null>
+1|2|2|<null>
+1|<null>|2|<null>
+2|2|2|<null>
+2|<null>|2|<null>
+<null>|<null>|2|<null>
+1|1|<null>|1
+1|<null>|<null>|1
+<null>|<null>|<null>|1
+1|1|<null>|2
+1|2|<null>|2
+1|<null>|<null>|2
+2|2|<null>|2
+2|<null>|<null>|2
+<null>|<null>|<null>|2
+%%
+select a, b from (values (1,2),(2,3)) v(a,b) group by a,b, grouping sets(a);
+%=
+1|2
+2|3
+%%
+select a, b, grouping(a,b), sum(v), count(*), max(v)
+  from gstest1 group by grouping sets ((a,b),(a+1,b+1),(a+2,b+2)) order by 3,6;
+%=
+1|1|0|21|2|11
+1|2|0|25|2|13
+1|3|0|14|1|14
+2|3|0|15|1|15
+3|3|0|16|1|16
+3|4|0|17|1|17
+4|1|0|37|2|19
+<null>|<null>|3|21|2|11
+<null>|<null>|3|21|2|11
+<null>|<null>|3|25|2|13
+<null>|<null>|3|25|2|13
+<null>|<null>|3|14|1|14
+<null>|<null>|3|14|1|14
+<null>|<null>|3|15|1|15
+<null>|<null>|3|15|1|15
+<null>|<null>|3|16|1|16
+<null>|<null>|3|16|1|16
+<null>|<null>|3|17|1|17
+<null>|<null>|3|17|1|17
+<null>|<null>|3|37|2|19
+<null>|<null>|3|37|2|19
+%%
+select(select (select grouping(a,b) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP((e+1),(f+1));
+%=
+0
+0
+0
+%%
+select(select (select grouping(a,b) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY CUBE((e+1),(f+1)) ORDER BY (e+1),(f+1);
+%=
+0
+0
+0
+0
+%%
+select a, b, sum(c), sum(sum(c)) over (order by a,b) as rsum
+  from gstest2 group by cube (a,b) order by rsum, a, b;
+%=
+1|1|8|8
+1|2|2|10
+1|<null>|10|20
+2|2|2|22
+2|<null>|2|24
+<null>|1|8|32
+<null>|2|4|36
+<null>|<null>|12|48
+%%
+select a, b, sum(c) from (values (1,1,10),(1,1,11),(1,2,12),(1,2,13),(1,3,14),(2,3,15),(3,3,16),(3,4,17),(4,1,18),(4,1,19)) v(a,b,c) group by rollup (a,b);
+%=
+1|1|21
+1|2|25
+1|3|14
+1|<null>|60
+2|3|15
+2|<null>|15
+3|3|16
+3|4|17
+3|<null>|33
+4|1|37
+4|<null>|37
+<null>|<null>|145
+%%
+select a, b, sum(v.x)
+  from (values (1),(2)) v(x), gstest_data(v.x)
+ group by cube (a,b) order by a,b;
+%=
+1|1|1
+1|2|1
+1|3|1
+1|<null>|3
+2|1|2
+2|2|2
+2|3|2
+2|<null>|6
+<null>|1|3
+<null>|2|3
+<null>|3|3
+<null>|<null>|9
+%%
+explain (costs off)
+select * from gstest1 group by grouping sets((a,b,v),(v)) order by v,b,a;
+%=
+Incremental Sort
+  Sort Key: "*VALUES*".column3, "*VALUES*".column2, "*VALUES*".column1
+  Presorted Key: "*VALUES*".column3
+  ->  GroupAggregate
+        Group Key: "*VALUES*".column3, "*VALUES*".column2, "*VALUES*".column1
+        Group Key: "*VALUES*".column3
+        ->  Sort
+              Sort Key: "*VALUES*".column3, "*VALUES*".column2, "*VALUES*".column1
+              ->  Values Scan on "*VALUES*"
+%%
+select (select grouping(a,b) from gstest2) from gstest2 group by a,b;
+%=
+!42803 arguments to GROUPING must be grouping expressions of the associated query level
+%%
+select a, b, sum(c), count(*) from gstest2 group by grouping sets (rollup(a,b),a);
+%=
+1|1|8|7
+1|2|2|1
+1|<null>|10|8
+1|<null>|10|8
+2|2|2|1
+2|<null>|2|1
+2|<null>|2|1
+<null>|<null>|12|9
+%%
+select ten, sum(distinct four) from onek a
+group by grouping sets((ten,four),(ten))
+having exists (select 1 from onek b where sum(distinct a.four) = b.four);
+%=
+!42P01 relation "onek" does not exist
+%%
+select a,count(*) from gstest2 group by rollup(a) order by a;
+%=
+1|8
+2|1
+<null>|9
+%%
+select a,count(*) from gstest2 group by rollup(a) having a is distinct from 1 order by a;
+%=
+2|1
+<null>|9
+%%
+explain (costs off)
+  select a,count(*) from gstest2 group by rollup(a) having a is distinct from 1 order by a;
+%=
+Sort
+  Sort Key: a
+  ->  GroupAggregate
+        Group Key: a
+        Group Key: ()
+        Filter: (a IS DISTINCT FROM 1)
+        ->  Sort
+              Sort Key: a
+              ->  Seq Scan on gstest2
+%%
+select v.c, (select count(*) from gstest2 group by () having v.c)
+  from (values (false),(true)) v(c) order by v.c;
+%=
+f|<null>
+t|9
+%%
+explain (costs off)
+  select v.c, (select count(*) from gstest2 group by () having v.c)
+    from (values (false),(true)) v(c) order by v.c;
+%=
+Sort
+  Sort Key: "*VALUES*".column1
+  ->  Values Scan on "*VALUES*"
+        SubPlan expr_1
+          ->  Aggregate
+                Group Key: ()
+                Filter: "*VALUES*".column1
+                ->  Result
+                      One-Time Filter: "*VALUES*".column1
+                      ->  Seq Scan on gstest2
+%%
+explain (costs off)
+select a, b, count(*) from gstest2 group by grouping sets ((a, b), (a)) having a > 1 and b > 1;
+%=
+GroupAggregate
+  Group Key: a, b
+  Group Key: a
+  Filter: (b > 1)
+  ->  Sort
+        Sort Key: a, b
+        ->  Seq Scan on gstest2
+              Filter: (a > 1)
+%%
+select a, b, count(*) from gstest2 group by grouping sets ((a, b), (a)) having a > 1 and b > 1;
+%=
+2|2|1
+%%
+explain (costs off)
+select a, b, count(*) from gstest2 group by rollup(a), b having b > 1;
+%=
+GroupAggregate
+  Group Key: b, a
+  Group Key: b
+  ->  Sort
+        Sort Key: b, a
+        ->  Seq Scan on gstest2
+              Filter: (b > 1)
+%%
+select a, b, count(*) from gstest2 group by rollup(a), b having b > 1;
+%=
+1|2|1
+2|2|1
+<null>|2|2
+%%
+explain (costs off)
+select count(*) from gstest2 group by grouping sets (()) having false;
+%=
+Aggregate
+  Group Key: ()
+  Filter: false
+  ->  Result
+        Replaces: Scan on gstest2
+        One-Time Filter: false
+%%
+select count(*) from gstest2 group by grouping sets (()) having false;
+%=
+%%
+explain (costs off)
+select a, count(*) from gstest2 group by grouping sets ((a), ()) having false;
+%=
+GroupAggregate
+  Group Key: a
+  Group Key: ()
+  Filter: false
+  ->  Sort
+        Sort Key: a
+        ->  Result
+              Replaces: Scan on gstest2
+              One-Time Filter: false
+%%
+select a, count(*) from gstest2 group by grouping sets ((a), ()) having false;
+%=
+%%
+explain (costs off)
+select a, b, count(*) from gstest2 group by grouping sets ((a), (b)) having false;
+%=
+GroupAggregate
+  Group Key: a
+  Sort Key: b
+    Group Key: b
+  ->  Sort
+        Sort Key: a
+        ->  Result
+              Replaces: Scan on gstest2
+              One-Time Filter: false
+%%
+select a, b, count(*) from gstest2 group by grouping sets ((a), (b)) having false;
+%=
+%%
+select ten, grouping(ten) from onek
+group by grouping sets(ten) having grouping(ten) >= 0
+order by 2,1;
+%=
+!42P01 relation "onek" does not exist
+%%
+select ten, grouping(ten) from onek
+group by grouping sets(ten, four) having grouping(ten) > 0
+order by 2,1;
+%=
+!42P01 relation "onek" does not exist
+%%
+select ten, grouping(ten) from onek
+group by rollup(ten) having grouping(ten) > 0
+order by 2,1;
+%=
+!42P01 relation "onek" does not exist
+%%
+select ten, grouping(ten) from onek
+group by cube(ten) having grouping(ten) > 0
+order by 2,1;
+%=
+!42P01 relation "onek" does not exist
+%%
+select ten, grouping(ten) from onek
+group by (ten) having grouping(ten) >= 0
+order by 2,1;
+%=
+!42P01 relation "onek" does not exist
+%%
+select ten, sum(distinct four) filter (where four::text ~ '123') from onek a
+group by rollup(ten);
+%=
+!42P01 relation "onek" does not exist
+%%
+select * from (values (1),(2)) v(a) left join lateral (select v.a, four, ten, count(*) from onek group by cube(four,ten)) s on true order by v.a,four,ten;
+%=
+!42P01 relation "onek" does not exist
+%%
+select array(select row(v.a,s1.*) from (select two,four, count(*) from onek group by cube(two,four) order by two,four) s1) from (values (1),(2)) v(a);
+%=
+!42P01 relation "onek" does not exist
+%%
+select sum(ten) from onek group by two, rollup(four::text) order by 1;
+%=
+!42P01 relation "onek" does not exist
+%%
+select sum(ten) from onek group by rollup(four::text), two order by 1;
+%=
+!42P01 relation "onek" does not exist
+%%
+set enable_hashagg = true;
+%=
+%%
+select count(*) from gstest4 group by rollup(unhashable_col,unsortable_col);
+%=
+!0A000 could not implement GROUP BY
+detail Some of the datatypes only support hashing, while others only support sorting.
+%%
+select array_agg(v order by v) from gstest4 group by grouping sets ((id,unsortable_col),(id));
+%=
+!0A000 could not implement GROUP BY
+detail Some of the datatypes only support hashing, while others only support sorting.
+%%
+select a, b, grouping(a,b), sum(v), count(*), max(v)
+  from gstest1 group by grouping sets ((a),(b)) order by 3,1,2;
+%=
+1|<null>|1|60|5|14
+2|<null>|1|15|1|15
+3|<null>|1|33|2|17
+4|<null>|1|37|2|19
+<null>|1|2|58|4|19
+<null>|2|2|25|2|13
+<null>|3|2|45|3|16
+<null>|4|2|17|1|17
+%%
+explain (costs off) select a, b, grouping(a,b), sum(v), count(*), max(v)
+  from gstest1 group by grouping sets ((a),(b)) order by 3,1,2;
+%=
+Sort
+  Sort Key: (GROUPING("*VALUES*".column1, "*VALUES*".column2)), "*VALUES*".column1, "*VALUES*".column2
+  ->  HashAggregate
+        Hash Key: "*VALUES*".column1
+        Hash Key: "*VALUES*".column2
+        ->  Values Scan on "*VALUES*"
+%%
+select a, b, grouping(a,b), sum(v), count(*), max(v)
+  from gstest1 group by cube(a,b) order by 3,1,2;
+%=
+1|1|0|21|2|11
+1|2|0|25|2|13
+1|3|0|14|1|14
+2|3|0|15|1|15
+3|3|0|16|1|16
+3|4|0|17|1|17
+4|1|0|37|2|19
+1|<null>|1|60|5|14
+2|<null>|1|15|1|15
+3|<null>|1|33|2|17
+4|<null>|1|37|2|19
+<null>|1|2|58|4|19
+<null>|2|2|25|2|13
+<null>|3|2|45|3|16
+<null>|4|2|17|1|17
+<null>|<null>|3|145|10|19
+%%
+explain (costs off) select a, b, grouping(a,b), sum(v), count(*), max(v)
+  from gstest1 group by cube(a,b) order by 3,1,2;
+%=
+Sort
+  Sort Key: (GROUPING("*VALUES*".column1, "*VALUES*".column2)), "*VALUES*".column1, "*VALUES*".column2
+  ->  MixedAggregate
+        Hash Key: "*VALUES*".column1, "*VALUES*".column2
+        Hash Key: "*VALUES*".column1
+        Hash Key: "*VALUES*".column2
+        Group Key: ()
+        ->  Values Scan on "*VALUES*"
+%%
+explain (costs off)
+  select a, b, grouping(a,b), array_agg(v order by v)
+    from gstest1 group by cube(a,b);
+%=
+GroupAggregate
+  Group Key: "*VALUES*".column1, "*VALUES*".column2
+  Group Key: "*VALUES*".column1
+  Group Key: ()
+  Sort Key: "*VALUES*".column2
+    Group Key: "*VALUES*".column2
+  ->  Sort
+        Sort Key: "*VALUES*".column1, "*VALUES*".column2
+        ->  Values Scan on "*VALUES*"
+%%
+select unsortable_col, count(*)
+  from gstest4 group by grouping sets ((unsortable_col),(unsortable_col))
+  order by unsortable_col::text;
+%=
+1|4
+1|4
+2|4
+2|4
+%%
+select unhashable_col, unsortable_col,
+       grouping(unhashable_col, unsortable_col),
+       count(*), sum(v)
+  from gstest4 group by grouping sets ((unhashable_col),(unsortable_col))
+ order by 3, 5;
+%=
+0000|<null>|1|2|17
+0001|<null>|1|2|34
+0010|<null>|1|2|68
+0011|<null>|1|2|136
+<null>|2|2|4|60
+<null>|1|2|4|195
+%%
+explain (costs off)
+  select unhashable_col, unsortable_col,
+         grouping(unhashable_col, unsortable_col),
+         count(*), sum(v)
+    from gstest4 group by grouping sets ((unhashable_col),(unsortable_col))
+   order by 3,5;
+%=
+Sort
+  Sort Key: (GROUPING(unhashable_col, unsortable_col)), (sum(v))
+  ->  MixedAggregate
+        Hash Key: unsortable_col
+        Group Key: unhashable_col
+        ->  Sort
+              Sort Key: unhashable_col
+              ->  Seq Scan on gstest4
+%%
+select unhashable_col, unsortable_col,
+       grouping(unhashable_col, unsortable_col),
+       count(*), sum(v)
+  from gstest4 group by grouping sets ((v,unhashable_col),(v,unsortable_col))
+ order by 3,5;
+%=
+0000|<null>|1|1|1
+0001|<null>|1|1|2
+0010|<null>|1|1|4
+0011|<null>|1|1|8
+0000|<null>|1|1|16
+0001|<null>|1|1|32
+0010|<null>|1|1|64
+0011|<null>|1|1|128
+<null>|1|2|1|1
+<null>|1|2|1|2
+<null>|2|2|1|4
+<null>|2|2|1|8
+<null>|2|2|1|16
+<null>|2|2|1|32
+<null>|1|2|1|64
+<null>|1|2|1|128
+%%
+explain (costs off)
+  select unhashable_col, unsortable_col,
+         grouping(unhashable_col, unsortable_col),
+         count(*), sum(v)
+    from gstest4 group by grouping sets ((v,unhashable_col),(v,unsortable_col))
+   order by 3,5;
+%=
+Sort
+  Sort Key: (GROUPING(unhashable_col, unsortable_col)), (sum(v))
+  ->  MixedAggregate
+        Hash Key: v, unsortable_col
+        Group Key: v, unhashable_col
+        ->  Sort
+              Sort Key: v, unhashable_col
+              ->  Seq Scan on gstest4
+%%
+select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),a);
+%=
+%%
+explain (costs off)
+  select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),a);
+%=
+HashAggregate
+  Hash Key: a, b
+  Hash Key: a
+  ->  Seq Scan on gstest_empty
+%%
+select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),());
+%=
+<null>|<null>|<null>|0
+%%
+select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),(),(),());
+%=
+<null>|<null>|<null>|0
+<null>|<null>|<null>|0
+<null>|<null>|<null>|0
+%%
+explain (costs off)
+  select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),(),(),());
+%=
+MixedAggregate
+  Hash Key: a, b
+  Group Key: ()
+  Group Key: ()
+  Group Key: ()
+  ->  Seq Scan on gstest_empty
+%%
+select sum(v), count(*) from gstest_empty group by grouping sets ((),(),());
+%=
+<null>|0
+<null>|0
+<null>|0
+%%
+explain (costs off)
+  select sum(v), count(*) from gstest_empty group by grouping sets ((),(),());
+%=
+Aggregate
+  Group Key: ()
+  Group Key: ()
+  Group Key: ()
+  ->  Seq Scan on gstest_empty
+%%
+select a, d, grouping(a,b,c)
+  from gstest3
+ group by grouping sets ((a,b), (a,c));
+%=
+1|1|1
+2|2|1
+1|1|2
+2|2|2
+%%
+explain (costs off)
+  select a, d, grouping(a,b,c)
+    from gstest3
+   group by grouping sets ((a,b), (a,c));
+%=
+HashAggregate
+  Hash Key: a, b
+  Hash Key: a, c
+  ->  Seq Scan on gstest3
+%%
+select a, b, sum(v.x)
+  from (values (1),(2)) v(x), gstest_data(v.x)
+ group by grouping sets (a,b)
+ order by 1, 2, 3;
+%=
+1|<null>|3
+2|<null>|6
+<null>|1|3
+<null>|2|3
+<null>|3|3
+%%
+explain (costs off)
+  select a, b, sum(v.x)
+    from (values (1),(2)) v(x), gstest_data(v.x)
+   group by grouping sets (a,b)
+   order by 3, 1, 2;
+%=
+Sort
+  Sort Key: (sum("*VALUES*".column1)), gstest_data.a, gstest_data.b
+  ->  HashAggregate
+        Hash Key: gstest_data.a
+        Hash Key: gstest_data.b
+        ->  Nested Loop
+              ->  Values Scan on "*VALUES*"
+              ->  Function Scan on gstest_data
+%%
+select *
+  from (values (1),(2)) v(x),
+       lateral (select a, b, sum(v.x) from gstest_data(v.x) group by grouping sets (a,b)) s;
+%=
+!42803 aggregate functions are not allowed in FROM clause of their own query level
+%%
+explain (costs off)
+  select *
+    from (values (1),(2)) v(x),
+         lateral (select a, b, sum(v.x) from gstest_data(v.x) group by grouping sets (a,b)) s;
+%=
+!42803 aggregate functions are not allowed in FROM clause of their own query level
+%%
+select a, b, grouping(a,b), sum(v), count(*), max(v)
+  from gstest1 group by grouping sets ((a,b),(a+1,b+1),(a+2,b+2)) order by 3,6;
+%=
+1|1|0|21|2|11
+1|2|0|25|2|13
+1|3|0|14|1|14
+2|3|0|15|1|15
+3|3|0|16|1|16
+3|4|0|17|1|17
+4|1|0|37|2|19
+<null>|<null>|3|21|2|11
+<null>|<null>|3|21|2|11
+<null>|<null>|3|25|2|13
+<null>|<null>|3|25|2|13
+<null>|<null>|3|14|1|14
+<null>|<null>|3|14|1|14
+<null>|<null>|3|15|1|15
+<null>|<null>|3|15|1|15
+<null>|<null>|3|16|1|16
+<null>|<null>|3|16|1|16
+<null>|<null>|3|17|1|17
+<null>|<null>|3|17|1|17
+<null>|<null>|3|37|2|19
+<null>|<null>|3|37|2|19
+%%
+explain (costs off)
+  select a, b, grouping(a,b), sum(v), count(*), max(v)
+    from gstest1 group by grouping sets ((a,b),(a+1,b+1),(a+2,b+2)) order by 3,6;
+%=
+Sort
+  Sort Key: (GROUPING("*VALUES*".column1, "*VALUES*".column2)), (max("*VALUES*".column3))
+  ->  HashAggregate
+        Hash Key: "*VALUES*".column1, "*VALUES*".column2
+        Hash Key: ("*VALUES*".column1 + 1), ("*VALUES*".column2 + 1)
+        Hash Key: ("*VALUES*".column1 + 2), ("*VALUES*".column2 + 2)
+        ->  Values Scan on "*VALUES*"
+%%
+select a, b, sum(c), sum(sum(c)) over (order by a,b) as rsum
+  from gstest2 group by cube (a,b) order by rsum, a, b;
+%=
+1|1|8|8
+1|2|2|10
+1|<null>|10|20
+2|2|2|22
+2|<null>|2|24
+<null>|1|8|32
+<null>|2|4|36
+<null>|<null>|12|48
+%%
+explain (costs off)
+  select a, b, sum(c), sum(sum(c)) over (order by a,b) as rsum
+    from gstest2 group by cube (a,b) order by rsum, a, b;
+%=
+Sort
+  Sort Key: (sum((sum(c))) OVER w1), a, b
+  ->  WindowAgg
+        Window: w1 AS (ORDER BY a, b)
+        ->  Sort
+              Sort Key: a, b
+              ->  MixedAggregate
+                    Hash Key: a, b
+                    Hash Key: a
+                    Hash Key: b
+                    Group Key: ()
+                    ->  Seq Scan on gstest2
+%%
+select a, b, sum(v.x)
+  from (values (1),(2)) v(x), gstest_data(v.x)
+ group by cube (a,b) order by a,b;
+%=
+1|1|1
+1|2|1
+1|3|1
+1|<null>|3
+2|1|2
+2|2|2
+2|3|2
+2|<null>|6
+<null>|1|3
+<null>|2|3
+<null>|3|3
+<null>|<null>|9
+%%
+explain (costs off)
+  select a, b, sum(v.x)
+    from (values (1),(2)) v(x), gstest_data(v.x)
+   group by cube (a,b) order by a,b;
+%=
+Sort
+  Sort Key: gstest_data.a, gstest_data.b
+  ->  MixedAggregate
+        Hash Key: gstest_data.a, gstest_data.b
+        Hash Key: gstest_data.a
+        Hash Key: gstest_data.b
+        Group Key: ()
+        ->  Nested Loop
+              ->  Values Scan on "*VALUES*"
+              ->  Function Scan on gstest_data
+%%
+BEGIN;
+%=
+%%
+SET LOCAL enable_hashagg = false;
+%=
+%%
+EXPLAIN (COSTS OFF) SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b;
+%=
+Sort
+  Sort Key: a, b
+  ->  GroupAggregate
+        Group Key: a
+        Group Key: ()
+        Sort Key: b
+          Group Key: b
+        ->  Sort
+              Sort Key: a
+              ->  Seq Scan on gstest3
+%%
+SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b;
+%=
+1|<null>|1|1|1
+2|<null>|1|2|2
+<null>|1|1|1|1
+<null>|2|1|2|2
+<null>|<null>|2|2|2
+%%
+SET LOCAL enable_seqscan = false;
+%=
+%%
+EXPLAIN (COSTS OFF) SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b;
+%=
+Sort
+  Sort Key: a, b
+  ->  GroupAggregate
+        Group Key: a
+        Group Key: ()
+        Sort Key: b
+          Group Key: b
+        ->  Index Scan using gstest3_pkey on gstest3
+%%
+SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b;
+%=
+1|<null>|1|1|1
+2|<null>|1|2|2
+<null>|1|1|1|1
+<null>|2|1|2|2
+<null>|<null>|2|2|2
+%%
+COMMIT;
+%=
+%%
+begin;
+%=
+%%
+insert into gstest3 values(3,4,null,5);
+%=
+%%
+set enable_hashagg = false;
+%=
+%%
+select b, c, d, grouping(b, c) AS g from gstest3 where a = 3 group by grouping sets ((a, b), (a, c));
+%=
+4|<null>|5|1
+<null>|<null>|5|2
+%%
+rollback;
+%=
+%%
+select * from (values (1),(2)) v(a) left join lateral (select v.a, four, ten, count(*) from onek group by cube(four,ten)) s on true order by v.a,four,ten;
+%=
+!42P01 relation "onek" does not exist
+%%
+select array(select row(v.a,s1.*) from (select two,four, count(*) from onek group by cube(two,four) order by two,four) s1) from (values (1),(2)) v(a);
+%=
+!42P01 relation "onek" does not exist
+%%
+select * from (values (1),(2)) v(a) left join lateral (select v.a, four, ten, count(*) from onek group by grouping sets(four,ten)) s on true order by v.a,four,ten;
+%=
+!42P01 relation "onek" does not exist
+%%
+select array(select row(v.a,s1.*) from (select two,four, count(*) from onek group by grouping sets(two,four) order by two,four) s1) from (values (1),(2)) v(a);
+%=
+!42P01 relation "onek" does not exist
+%%
+set enable_indexscan = false;
+%=
+%%
+set hash_mem_multiplier = 1.0;
+%=
+%%
+set work_mem = '64kB';
+%=
+%%
+explain (costs off)
+  select unique1,
+         count(two), count(four), count(ten),
+         count(hundred), count(thousand), count(twothousand),
+         count(*)
+    from tenk1 group by grouping sets (unique1,twothousand,thousand,hundred,ten,four,two);
+%=
+!42P01 relation "tenk1" does not exist
+%%
+explain (costs off)
+  select unique1,
+         count(two), count(four), count(ten),
+         count(hundred), count(thousand), count(twothousand),
+         count(*)
+    from tenk1 group by grouping sets (unique1,hundred,ten,four,two);
+%=
+!42P01 relation "tenk1" does not exist
+%%
+set work_mem = '384kB';
+%=
+%%
+explain (costs off)
+  select unique1,
+         count(two), count(four), count(ten),
+         count(hundred), count(thousand), count(twothousand),
+         count(*)
+    from tenk1 group by grouping sets (unique1,twothousand,thousand,hundred,ten,four,two);
+%=
+!42P01 relation "tenk1" does not exist
+%%
+select v||'a', case grouping(v||'a') when 1 then 1 else 0 end, count(*)
+  from unnest(array[1,1], array['a','b']) u(i,v)
+ group by rollup(i, v||'a') order by 1,3;
+%=
+aa|0|1
+ba|0|1
+<null>|1|2
+<null>|1|2
+%%
+select v||'a', case when grouping(v||'a') = 1 then 1 else 0 end, count(*)
+  from unnest(array[1,1], array['a','b']) u(i,v)
+ group by rollup(i, v||'a') order by 1,3;
+%=
+aa|0|1
+ba|0|1
+<null>|1|2
+<null>|1|2
+%%
+create table bug_16784(i int, j int);
+%=
+%%
+analyze bug_16784;
+%=
+%%
+alter table bug_16784 set (autovacuum_enabled = 'false');
+%=
+%%
+update pg_class set reltuples = 10 where relname='bug_16784';
+%=
+%%
+insert into bug_16784 select g/10, g from generate_series(1,40) g;
+%=
+%%
+set work_mem='64kB';
+%=
+%%
+set enable_sort = false;
+%=
+%%
+select * from
+  (values (1),(2)) v(a),
+  lateral (select a, i, j, count(*) from
+             bug_16784 group by cube(i,j)) s
+  order by v.a, i, j;
+%=
+1|1|0|1|1
+1|1|0|2|1
+1|1|0|3|1
+1|1|0|4|1
+1|1|0|5|1
+1|1|0|6|1
+1|1|0|7|1
+1|1|0|8|1
+1|1|0|9|1
+1|1|0|<null>|9
+1|1|1|10|1
+1|1|1|11|1
+1|1|1|12|1
+1|1|1|13|1
+1|1|1|14|1
+1|1|1|15|1
+1|1|1|16|1
+1|1|1|17|1
+1|1|1|18|1
+1|1|1|19|1
+1|1|1|<null>|10
+1|1|2|20|1
+1|1|2|21|1
+1|1|2|22|1
+1|1|2|23|1
+1|1|2|24|1
+1|1|2|25|1
+1|1|2|26|1
+1|1|2|27|1
+1|1|2|28|1
+1|1|2|29|1
+1|1|2|<null>|10
+1|1|3|30|1
+1|1|3|31|1
+1|1|3|32|1
+1|1|3|33|1
+1|1|3|34|1
+1|1|3|35|1
+1|1|3|36|1
+1|1|3|37|1
+1|1|3|38|1
+1|1|3|39|1
+1|1|3|<null>|10
+1|1|4|40|1
+1|1|4|<null>|1
+1|1|<null>|1|1
+1|1|<null>|2|1
+1|1|<null>|3|1
+1|1|<null>|4|1
+1|1|<null>|5|1
+1|1|<null>|6|1
+1|1|<null>|7|1
+1|1|<null>|8|1
+1|1|<null>|9|1
+1|1|<null>|10|1
+1|1|<null>|11|1
+1|1|<null>|12|1
+1|1|<null>|13|1
+1|1|<null>|14|1
+1|1|<null>|15|1
+1|1|<null>|16|1
+1|1|<null>|17|1
+1|1|<null>|18|1
+1|1|<null>|19|1
+1|1|<null>|20|1
+1|1|<null>|21|1
+1|1|<null>|22|1
+1|1|<null>|23|1
+1|1|<null>|24|1
+1|1|<null>|25|1
+1|1|<null>|26|1
+1|1|<null>|27|1
+1|1|<null>|28|1
+1|1|<null>|29|1
+1|1|<null>|30|1
+1|1|<null>|31|1
+1|1|<null>|32|1
+1|1|<null>|33|1
+1|1|<null>|34|1
+1|1|<null>|35|1
+1|1|<null>|36|1
+1|1|<null>|37|1
+1|1|<null>|38|1
+1|1|<null>|39|1
+1|1|<null>|40|1
+1|1|<null>|<null>|40
+2|2|0|1|1
+2|2|0|2|1
+2|2|0|3|1
+2|2|0|4|1
+2|2|0|5|1
+2|2|0|6|1
+2|2|0|7|1
+2|2|0|8|1
+2|2|0|9|1
+2|2|0|<null>|9
+2|2|1|10|1
+2|2|1|11|1
+2|2|1|12|1
+2|2|1|13|1
+2|2|1|14|1
+2|2|1|15|1
+2|2|1|16|1
+2|2|1|17|1
+2|2|1|18|1
+2|2|1|19|1
+2|2|1|<null>|10
+2|2|2|20|1
+2|2|2|21|1
+2|2|2|22|1
+2|2|2|23|1
+2|2|2|24|1
+2|2|2|25|1
+2|2|2|26|1
+2|2|2|27|1
+2|2|2|28|1
+2|2|2|29|1
+2|2|2|<null>|10
+2|2|3|30|1
+2|2|3|31|1
+2|2|3|32|1
+2|2|3|33|1
+2|2|3|34|1
+2|2|3|35|1
+2|2|3|36|1
+2|2|3|37|1
+2|2|3|38|1
+2|2|3|39|1
+2|2|3|<null>|10
+2|2|4|40|1
+2|2|4|<null>|1
+2|2|<null>|1|1
+2|2|<null>|2|1
+2|2|<null>|3|1
+2|2|<null>|4|1
+2|2|<null>|5|1
+2|2|<null>|6|1
+2|2|<null>|7|1
+2|2|<null>|8|1
+2|2|<null>|9|1
+2|2|<null>|10|1
+2|2|<null>|11|1
+2|2|<null>|12|1
+2|2|<null>|13|1
+2|2|<null>|14|1
+2|2|<null>|15|1
+2|2|<null>|16|1
+2|2|<null>|17|1
+2|2|<null>|18|1
+2|2|<null>|19|1
+2|2|<null>|20|1
+2|2|<null>|21|1
+2|2|<null>|22|1
+2|2|<null>|23|1
+2|2|<null>|24|1
+2|2|<null>|25|1
+2|2|<null>|26|1
+2|2|<null>|27|1
+2|2|<null>|28|1
+2|2|<null>|29|1
+2|2|<null>|30|1
+2|2|<null>|31|1
+2|2|<null>|32|1
+2|2|<null>|33|1
+2|2|<null>|34|1
+2|2|<null>|35|1
+2|2|<null>|36|1
+2|2|<null>|37|1
+2|2|<null>|38|1
+2|2|<null>|39|1
+2|2|<null>|40|1
+2|2|<null>|<null>|40
+%%
+create table gs_data_1 as
+select g%1000 as g1000, g%100 as g100, g%10 as g10, g
+   from generate_series(0,1999) g;
+%=
+%%
+analyze gs_data_1;
+%=
+%%
+alter table gs_data_1 set (autovacuum_enabled = 'false');
+%=
+%%
+update pg_class set reltuples = 10 where relname='gs_data_1';
+%=
+%%
+set work_mem='64kB';
+%=
+%%
+set enable_sort = true;
+%=
+%%
+set enable_hashagg = false;
+%=
+%%
+set jit_above_cost = 0;
+%=
+%%
+explain (costs off)
+select g100, g10, sum(g::numeric), count(*), max(g::text)
+from gs_data_1 group by cube (g1000, g100,g10);
+%=
+GroupAggregate
+  Group Key: g1000, g100, g10
+  Group Key: g1000, g100
+  Group Key: g1000
+  Group Key: ()
+  Sort Key: g100, g10
+    Group Key: g100, g10
+    Group Key: g100
+  Sort Key: g10, g1000
+    Group Key: g10, g1000
+    Group Key: g10
+  ->  Sort
+        Sort Key: g1000, g100, g10
+        ->  Seq Scan on gs_data_1
+%%
+create table gs_group_1 as
+select g100, g10, sum(g::numeric), count(*), max(g::text)
+from gs_data_1 group by cube (g1000, g100,g10);
+%=
+%%
+set enable_hashagg = true;
+%=
+%%
+set enable_sort = false;
+%=
+%%
+explain (costs off)
+select g100, g10, sum(g::numeric), count(*), max(g::text)
+from gs_data_1 group by cube (g1000, g100,g10);
+%=
+MixedAggregate
+  Hash Key: g1000, g100, g10
+  Hash Key: g1000, g100
+  Hash Key: g1000
+  Hash Key: g100, g10
+  Hash Key: g100
+  Hash Key: g10, g1000
+  Hash Key: g10
+  Group Key: ()
+  ->  Seq Scan on gs_data_1
+%%
+create table gs_hash_1 as
+select g100, g10, sum(g::numeric), count(*), max(g::text)
+from gs_data_1 group by cube (g1000, g100,g10);
+%=
+%%
+set enable_sort = true;
+%=
+%%
+set work_mem to default;
+%=
+%%
+set hash_mem_multiplier to default;
+%=
+%%
+(select * from gs_hash_1 except select * from gs_group_1)
+  union all
+(select * from gs_group_1 except select * from gs_hash_1);
+%=
+%%
+drop table gs_group_1;
+%=
+%%
+drop table gs_hash_1;
+%=
+%%
+select a, b, c
+from (values (1, 2, 3), (4, null, 6), (7, 8, 9)) as t (a, b, c)
+group by all rollup(a, b), rollup(a, c)
+order by a, b, c;
+%=
+1|2|3
+1|2|<null>
+1|2|<null>
+1|<null>|3
+1|<null>|3
+1|<null>|<null>
+1|<null>|<null>
+1|<null>|<null>
+4|<null>|6
+4|<null>|6
+4|<null>|6
+4|<null>|<null>
+4|<null>|<null>
+4|<null>|<null>
+4|<null>|<null>
+4|<null>|<null>
+7|8|9
+7|8|<null>
+7|8|<null>
+7|<null>|9
+7|<null>|9
+7|<null>|<null>
+7|<null>|<null>
+7|<null>|<null>
+<null>|<null>|<null>
+%%
+select a, b, c
+from (values (1, 2, 3), (4, null, 6), (7, 8, 9)) as t (a, b, c)
+group by rollup(a, b), rollup(a, c)
+order by a, b, c;
+%=
+1|2|3
+1|2|<null>
+1|2|<null>
+1|<null>|3
+1|<null>|3
+1|<null>|<null>
+1|<null>|<null>
+1|<null>|<null>
+4|<null>|6
+4|<null>|6
+4|<null>|6
+4|<null>|<null>
+4|<null>|<null>
+4|<null>|<null>
+4|<null>|<null>
+4|<null>|<null>
+7|8|9
+7|8|<null>
+7|8|<null>
+7|<null>|9
+7|<null>|9
+7|<null>|<null>
+7|<null>|<null>
+7|<null>|<null>
+<null>|<null>|<null>
+%%
+select a, b, c
+from (values (1, 2, 3), (4, null, 6), (7, 8, 9)) as t (a, b, c)
+group by distinct rollup(a, b), rollup(a, c)
+order by a, b, c;
+%=
+1|2|3
+1|2|<null>
+1|<null>|3
+1|<null>|<null>
+4|<null>|6
+4|<null>|6
+4|<null>|<null>
+4|<null>|<null>
+7|8|9
+7|8|<null>
+7|<null>|9
+7|<null>|<null>
+<null>|<null>|<null>
+%%
+select distinct a, b, c
+from (values (1, 2, 3), (4, null, 6), (7, 8, 9)) as t (a, b, c)
+group by rollup(a, b), rollup(a, c)
+order by a, b, c;
+%=
+1|2|3
+1|2|<null>
+1|<null>|3
+1|<null>|<null>
+4|<null>|6
+4|<null>|<null>
+7|8|9
+7|8|<null>
+7|<null>|9
+7|<null>|<null>
+<null>|<null>|<null>
+%%
+explain (costs off)
+select (select grouping(v1)) from (values ((select 1))) v(v1) group by cube(v1);
+%=
+MixedAggregate
+  Hash Key: (InitPlan expr_3).col1
+  Group Key: ()
+  InitPlan expr_1
+    ->  Result
+  InitPlan expr_3
+    ->  Result
+  ->  Result
+  SubPlan expr_2
+    ->  Result
+%%
+select (select grouping(v1)) from (values ((select 1))) v(v1) group by cube(v1);
+%=
+1
+0
+%%
+explain (costs off)
+select (select grouping(v1)) from (values ((select 1))) v(v1) group by v1;
+%=
+GroupAggregate
+  InitPlan expr_2
+    ->  Result
+  InitPlan expr_3
+    ->  Result
+  ->  Result
+  SubPlan expr_1
+    ->  Result
+%%
+select (select grouping(v1)) from (values ((select 1))) v(v1) group by v1;
+%=
+0
+%%
+create temp table gstest5(id integer primary key, v integer);
+%=
+%%
+insert into gstest5 select i, i from generate_series(1,5)i;
+%=
+%%
+explain (verbose, costs off)
+select grouping((select t1.v from gstest5 t2 where id = t1.id)),
+       (select t1.v from gstest5 t2 where id = t1.id) as s
+from gstest5 t1
+group by grouping sets(v, s)
+order by case when grouping((select t1.v from gstest5 t2 where id = t1.id)) = 0
+              then (select t1.v from gstest5 t2 where id = t1.id)
+              else null end
+         nulls first;
+%=
+Sort
+  Output: (GROUPING((SubPlan expr_1))), ((SubPlan expr_3)), (CASE WHEN (GROUPING((SubPlan expr_2)) = 0) THEN ((SubPlan expr_3)) ELSE NULL::integer END), t1.v
+  Sort Key: (CASE WHEN (GROUPING((SubPlan expr_2)) = 0) THEN ((SubPlan expr_3)) ELSE NULL::integer END) NULLS FIRST
+  ->  HashAggregate
+        Output: GROUPING((SubPlan expr_1)), ((SubPlan expr_3)), CASE WHEN (GROUPING((SubPlan expr_2)) = 0) THEN ((SubPlan expr_3)) ELSE NULL::integer END, t1.v
+        Hash Key: t1.v
+        Hash Key: (SubPlan expr_3)
+        ->  Seq Scan on pg_temp.gstest5 t1
+              Output: (SubPlan expr_3), t1.v, t1.id
+              SubPlan expr_3
+                ->  Bitmap Heap Scan on pg_temp.gstest5 t2
+                      Output: t1.v
+                      Recheck Cond: (t2.id = t1.id)
+                      ->  Bitmap Index Scan on gstest5_pkey
+                            Index Cond: (t2.id = t1.id)
+%%
+select grouping((select t1.v from gstest5 t2 where id = t1.id)),
+       (select t1.v from gstest5 t2 where id = t1.id) as s
+from gstest5 t1
+group by grouping sets(v, s)
+order by case when grouping((select t1.v from gstest5 t2 where id = t1.id)) = 0
+              then (select t1.v from gstest5 t2 where id = t1.id)
+              else null end
+         nulls first;
+%=
+1|<null>
+1|<null>
+1|<null>
+1|<null>
+1|<null>
+0|1
+0|2
+0|3
+0|4
+0|5
+%%
+explain (verbose, costs off)
+select grouping((select t1.v from gstest5 t2 where id = t1.id)),
+       (select t1.v from gstest5 t2 where id = t1.id) as s,
+       case when grouping((select t1.v from gstest5 t2 where id = t1.id)) = 0
+            then (select t1.v from gstest5 t2 where id = t1.id)
+            else null end as o
+from gstest5 t1
+group by grouping sets(v, s)
+order by o nulls first;
+%=
+Sort
+  Output: (GROUPING((SubPlan expr_1))), ((SubPlan expr_3)), (CASE WHEN (GROUPING((SubPlan expr_2)) = 0) THEN ((SubPlan expr_3)) ELSE NULL::integer END), t1.v
+  Sort Key: (CASE WHEN (GROUPING((SubPlan expr_2)) = 0) THEN ((SubPlan expr_3)) ELSE NULL::integer END) NULLS FIRST
+  ->  HashAggregate
+        Output: GROUPING((SubPlan expr_1)), ((SubPlan expr_3)), CASE WHEN (GROUPING((SubPlan expr_2)) = 0) THEN ((SubPlan expr_3)) ELSE NULL::integer END, t1.v
+        Hash Key: t1.v
+        Hash Key: (SubPlan expr_3)
+        ->  Seq Scan on pg_temp.gstest5 t1
+              Output: (SubPlan expr_3), t1.v, t1.id
+              SubPlan expr_3
+                ->  Bitmap Heap Scan on pg_temp.gstest5 t2
+                      Output: t1.v
+                      Recheck Cond: (t2.id = t1.id)
+                      ->  Bitmap Index Scan on gstest5_pkey
+                            Index Cond: (t2.id = t1.id)
+%%
+select grouping((select t1.v from gstest5 t2 where id = t1.id)),
+       (select t1.v from gstest5 t2 where id = t1.id) as s,
+       case when grouping((select t1.v from gstest5 t2 where id = t1.id)) = 0
+            then (select t1.v from gstest5 t2 where id = t1.id)
+            else null end as o
+from gstest5 t1
+group by grouping sets(v, s)
+order by o nulls first;
+%=
+1|<null>|<null>
+1|<null>|<null>
+1|<null>|<null>
+1|<null>|<null>
+1|<null>|<null>
+0|1|1
+0|2|2
+0|3|3
+0|4|4
+0|5|5
+%%
+explain (costs off)
+select a < b and b < 3 from (values (1, 2)) t(a, b) group by rollup(a < b and b < 3) having a < b and b < 3;
+%=
+MixedAggregate
+  Hash Key: ((1 < 2) AND (2 < 3))
+  Group Key: ()
+  Filter: (((1 < 2) AND (2 < 3)))
+  ->  Result
+%%
+select a < b and b < 3 from (values (1, 2)) t(a, b) group by rollup(a < b and b < 3) having a < b and b < 3;
+%=
+t
+%%
+explain (costs off)
+select not a from (values(true)) t(a) group by rollup(not a) having not not a;
+%=
+MixedAggregate
+  Hash Key: (NOT true)
+  Group Key: ()
+  Filter: (NOT ((NOT true)))
+  ->  Result
+%%
+select not a from (values(true)) t(a) group by rollup(not a) having not not a;
+%=
+f
+%%
+explain (costs off)
+select distinct on (a, b) a, b
+from (values (1, 1), (2, 2)) as t (a, b) where a = b
+group by grouping sets((a, b), (a))
+order by a, b;
+%=
+Unique
+  ->  Sort
+        Sort Key: "*VALUES*".column1, "*VALUES*".column2
+        ->  HashAggregate
+              Hash Key: "*VALUES*".column1, "*VALUES*".column2
+              Hash Key: "*VALUES*".column1
+              ->  Values Scan on "*VALUES*"
+                    Filter: (column1 = column2)
+%%
+select distinct on (a, b) a, b
+from (values (1, 1), (2, 2)) as t (a, b) where a = b
+group by grouping sets((a, b), (a))
+order by a, b;
+%=
+1|1
+1|<null>
+2|2
+2|<null>
+%%
+explain (costs off)
+select distinct on (a, b+1) a, b+1
+from (values (1, 0), (2, 1)) as t (a, b) where a = b+1
+group by grouping sets((a, b+1), (a))
+order by a, b+1;
+%=
+Unique
+  ->  Sort
+        Sort Key: "*VALUES*".column1, (("*VALUES*".column2 + 1))
+        ->  HashAggregate
+              Hash Key: "*VALUES*".column1, ("*VALUES*".column2 + 1)
+              Hash Key: "*VALUES*".column1
+              ->  Values Scan on "*VALUES*"
+                    Filter: (column1 = (column2 + 1))
+%%
+select distinct on (a, b+1) a, b+1
+from (values (1, 0), (2, 1)) as t (a, b) where a = b+1
+group by grouping sets((a, b+1), (a))
+order by a, b+1;
+%=
+1|1
+1|<null>
+2|2
+2|<null>
+%%
+explain (costs off)
+select a, b
+from (values (1, 1), (2, 2)) as t (a, b) where a = b
+group by grouping sets((a, b), (a))
+order by a, b nulls first;
+%=
+Sort
+  Sort Key: "*VALUES*".column1, "*VALUES*".column2 NULLS FIRST
+  ->  HashAggregate
+        Hash Key: "*VALUES*".column1, "*VALUES*".column2
+        Hash Key: "*VALUES*".column1
+        ->  Values Scan on "*VALUES*"
+              Filter: (column1 = column2)
+%%
+select a, b
+from (values (1, 1), (2, 2)) as t (a, b) where a = b
+group by grouping sets((a, b), (a))
+order by a, b nulls first;
+%=
+1|<null>
+1|1
+2|<null>
+2|2
+%%
+explain (costs off)
+select 1 as one group by rollup(one) order by one nulls first;
+%=
+Sort
+  Sort Key: (1) NULLS FIRST
+  ->  MixedAggregate
+        Hash Key: 1
+        Group Key: ()
+        ->  Result
+%%
+select 1 as one group by rollup(one) order by one nulls first;
+%=
+<null>
+1
+%%
+explain (costs off)
+select a, b, row_number() over (order by a, b nulls first)
+from (values (1, 1), (2, 2)) as t (a, b) where a = b
+group by grouping sets((a, b), (a));
+%=
+WindowAgg
+  Window: w1 AS (ORDER BY "*VALUES*".column1, "*VALUES*".column2 ROWS UNBOUNDED PRECEDING)
+  ->  Sort
+        Sort Key: "*VALUES*".column1, "*VALUES*".column2 NULLS FIRST
+        ->  HashAggregate
+              Hash Key: "*VALUES*".column1, "*VALUES*".column2
+              Hash Key: "*VALUES*".column1
+              ->  Values Scan on "*VALUES*"
+                    Filter: (column1 = column2)
+%%
+select a, b, row_number() over (order by a, b nulls first)
+from (values (1, 1), (2, 2)) as t (a, b) where a = b
+group by grouping sets((a, b), (a));
+%=
+1|<null>|1
+1|1|2
+2|<null>|3
+2|2|4
+%%
+explain (verbose, costs off)
+select generate_series(1, a) as g
+from (values (1, 1), (2, 2)) as t (a, b)
+group by rollup(g)
+order by 1;
+%=
+Sort
+  Output: (generate_series(1, "*VALUES*".column1))
+  Sort Key: (generate_series(1, "*VALUES*".column1))
+  ->  MixedAggregate
+        Output: (generate_series(1, "*VALUES*".column1))
+        Hash Key: generate_series(1, "*VALUES*".column1)
+        Group Key: ()
+        ->  ProjectSet
+              Output: generate_series(1, "*VALUES*".column1)
+              ->  Values Scan on "*VALUES*"
+                    Output: "*VALUES*".column1
+%%
+select generate_series(1, a) as g
+from (values (1, 1), (2, 2)) as t (a, b)
+group by rollup(g)
+order by 1;
+%=
+1
+2
+<null>
+%%
+explain (verbose, costs off)
+select generate_series(1, a) as g, a+b as ab
+from (values (1, 1), (2, 2)) as t (a, b)
+group by rollup(a, ab)
+order by 1, 2;
+%=
+Sort
+  Output: (generate_series(1, "*VALUES*".column1)), (("*VALUES*".column1 + "*VALUES*".column2)), "*VALUES*".column1
+  Sort Key: (generate_series(1, "*VALUES*".column1)), (("*VALUES*".column1 + "*VALUES*".column2))
+  ->  ProjectSet
+        Output: generate_series(1, "*VALUES*".column1), (("*VALUES*".column1 + "*VALUES*".column2)), "*VALUES*".column1
+        ->  MixedAggregate
+              Output: "*VALUES*".column1, (("*VALUES*".column1 + "*VALUES*".column2))
+              Hash Key: "*VALUES*".column1, ("*VALUES*".column1 + "*VALUES*".column2)
+              Hash Key: "*VALUES*".column1
+              Group Key: ()
+              ->  Values Scan on "*VALUES*"
+                    Output: ("*VALUES*".column1 + "*VALUES*".column2), "*VALUES*".column1
+%%
+select generate_series(1, a) as g, a+b as ab
+from (values (1, 1), (2, 2)) as t (a, b)
+group by rollup(a, ab)
+order by 1, 2;
+%=
+1|2
+1|4
+1|<null>
+1|<null>
+2|4
+2|<null>
+%%

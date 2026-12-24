@@ -1,0 +1,639 @@
+//! The cluster as a session of the relational layer sees it (033 FR-016), over the ranges and the other nodes.
+
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use teseladb_hlc::{Hlc, Next};
+use teseladb_range::ack::{W, WriteConcern};
+use teseladb_range::changed::{ChangedPage, Since};
+use teseladb_range::host::{RangeError, Reply, RowsScan, TxnOp, next_key};
+use teseladb_range::push::TxnView;
+use teseladb_range::pushdown::{self, Program, Room};
+use teseladb_range::read::ReadConcern;
+use teseladb_rel_core::{SqlError, SqlResult};
+use teseladb_rel_session::node::{Answer, Ask as NodeQuestion, Peers, leases};
+use teseladb_rel_store::index::derived::Derived;
+use teseladb_rel_txn::deadlock::{SessionView, Wait};
+use teseladb_rel_txn::locks::Object;
+use teseladb_rel_txn::locks::node::{Blocked, NodeAsk, Owner};
+use teseladb_rel_txn::port::{Ask, Cluster, Held, History, Page, Part, Pieces, Read, Then};
+use teseladb_rel_txn::snapshot::Exported;
+use teseladb_rel_txn::xid::snapshot::PgSnapshot;
+use teseladb_rel_txn::xid::table::{BLOCK, join};
+use teseladb_txn::uncertainty::UNCERTAINTY_MS;
+use teseladb_wire::commands::mutation::{Bound, DocMutation, Rules};
+
+use super::conn::Conn;
+use super::peers::NodePeers;
+use super::ranges::{DEADLINE, PAUSE};
+use super::side::Side;
+use crate::backend::across::reply_of;
+use crate::clock::wall_ms;
+use crate::data_wire::{Ahead, RemoteReply, RemoteReq};
+use crate::rows_wire::ScanRows;
+use std::time::{Duration, Instant};
+use teseladb_io::engine::wait;
+
+/// The most rows of a page of what is removed or counted.
+const PAGE: usize = 1_000;
+/// How long a mark is waited for while the bound of the clock moves.
+const CLOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// The cluster for a session, or for a core itself.
+pub(super) struct NodeCluster {
+    side: Rc<Side>,
+    conn: Option<Rc<Conn>>,
+    peers: NodePeers,
+    /// The number of the session, and the one of its backend.
+    number: u64,
+    backend: i32,
+}
+
+fn failed(what: &str, e: &impl std::fmt::Debug) -> SqlError {
+    SqlError::internal(format!("{what}: {e:?}"))
+}
+
+impl NodeCluster {
+    /// That of a session.
+    pub(super) fn of_session(side: &Rc<Side>, conn: &Rc<Conn>, number: u64) -> NodeCluster {
+        NodeCluster {
+            side: side.clone(),
+            conn: Some(conn.clone()),
+            peers: NodePeers { side: side.clone(), conn: Some(conn.clone()) },
+            number,
+            backend: conn.backend(),
+        }
+    }
+
+    /// That of a core, whose number no session has.
+    pub(super) fn of_core(side: &Rc<Side>) -> NodeCluster {
+        NodeCluster {
+            side: side.clone(),
+            conn: None,
+            peers: NodePeers { side: side.clone(), conn: None },
+            number: (side.node.handle.node.0 << 48) | (1 << 47) | u64::from(side.shard),
+            backend: 0,
+        }
+    }
+
+    /// Asks the range of an interval for its rows, not one by one.
+    fn scan_rows(
+        &self,
+        (start, end): (&[u8], &[u8]),
+        read: &Read,
+        limit: usize,
+        how: RowsScan,
+    ) -> SqlResult<Result<RemoteReply, RangeError>> {
+        let scan = ScanRows {
+            start: start.to_vec(),
+            end: end.to_vec(),
+            limit: u32::try_from(limit).unwrap_or(u32::MAX),
+            at: read.ts,
+            view: read.view.clone(),
+            uncertain_to: read.uncertain_to,
+            how,
+        };
+        let answer = self.ask(&[(start.to_vec(), RemoteReq::ScanRows(Box::new(scan)))])?.pop();
+        Ok(answer.unwrap_or(Err(RangeError::Unavailable)))
+    }
+
+    fn check(&self) -> SqlResult<()> {
+        self.conn.as_ref().map_or(Ok(()), |c| c.check())
+    }
+
+    fn ask(
+        &self,
+        requests: &[(Vec<u8>, RemoteReq)],
+    ) -> SqlResult<Vec<Result<RemoteReply, RangeError>>> {
+        self.side.ranges.ask(requests, &|| self.check())
+    }
+
+    fn ask_txn(&self, asks: Vec<Ask>, soon: bool) -> SqlResult<Vec<Result<Reply, RangeError>>> {
+        let deadline = Some(self.side.ranges.deadline(Instant::now() + DEADLINE));
+        let request = |op: TxnOp| {
+            if soon { RemoteReq::TxnSoon { op, deadline } } else { RemoteReq::Txn { op, deadline } }
+        };
+        let requests: Vec<_> = asks.into_iter().map(|a| (a.at, request(a.op))).collect();
+        Ok(self.ask(&requests)?.into_iter().map(|r| r.and_then(reply_of)).collect())
+    }
+
+    /// The transaction of the session has a number now. One that it runs in the middle of another does not hide it: those who
+    /// look for a deadlock find by it who is in the way.
+    fn took_xid(&self, xid: u64) {
+        self.side.node.sessions().note(self.backend, |a| {
+            if a.xid == 0 {
+                a.xid = xid;
+            }
+        });
+    }
+
+    /// A transaction with a number is no longer of the session.
+    fn left_xid(&self, xid: u64) {
+        self.side.node.sessions().note(self.backend, |a| {
+            if a.xid == xid {
+                a.xid = 0;
+            }
+        });
+    }
+
+    /// The keys that cut a part of a range in pieces of about a block.
+    fn cuts(&self, start: &[u8], end: &[u8]) -> SqlResult<Vec<Vec<u8>>> {
+        let request = RemoteReq::Cuts { start: start.to_vec(), end: end.to_vec() };
+        match self.ask(&[(start.to_vec(), request)])?.pop() {
+            Some(Ok(RemoteReply::Rows(rows))) => Ok(rows.into_iter().map(|(key, _)| key).collect()),
+            other => Err(failed("the blocks of a range could not be told", &other)),
+        }
+    }
+
+    /// The parts of an interval that are each of one range.
+    fn parts(&self, (start, end): (&[u8], &[u8])) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut pieces = Vec::new();
+        let mut from = start.to_vec();
+        loop {
+            let last = self.range_end(&from)?;
+            if last.is_empty() || (!end.is_empty() && last.as_slice() >= end) {
+                pieces.push((from, end.to_vec()));
+                return Ok(pieces);
+            }
+            pieces.push((from, last.clone()));
+            from = last;
+        }
+    }
+
+    fn remove(&self, keys: Vec<Vec<u8>>) -> SqlResult<()> {
+        let mutation = DocMutation::Erase { rules: Rules { unlogged: true, ..Rules::default() } };
+        let at = keys[0].clone();
+        let bound = Bound { mutation, keys: keys.clone() }.encode();
+        let request = RemoteReq::Write {
+            mutation: bound.map_err(|e| failed("what nobody reads could not be removed", &e))?,
+            keys,
+            dedup: None,
+            wc: WriteConcern { w: W::Majority, j: true },
+            deadline: Some(self.side.ranges.deadline(Instant::now() + DEADLINE)),
+            prepared: Ahead::default(),
+        };
+        match self.ask(&[(at, request)])?.pop() {
+            Some(Ok(_)) => Ok(()),
+            other => Err(failed("what nobody reads could not be removed", &other)),
+        }
+    }
+
+    /// Asks every node, or this one, to do something with its locks, and gives who is in the way.
+    fn with_locks(&self, ask: NodeAsk, everywhere: bool) -> SqlResult<Vec<Blocked>> {
+        // Those of the others come first: a node that starts gives none without them.
+        while !self.side.node.knows_locks() {
+            self.check()?;
+            wait::sleep(PAUSE);
+        }
+        if !everywhere {
+            return Ok(self.side.node.sessions().locks.apply(ask, wall_ms()));
+        }
+        let mut blocked = Vec::new();
+        for answer in self.peers.ask(&NodeQuestion::Lock(ask))? {
+            if let Answer::Blocked(more) = answer {
+                blocked.extend(more);
+            }
+        }
+        blocked.sort_unstable();
+        blocked.dedup();
+        Ok(blocked)
+    }
+}
+
+impl Cluster for NodeCluster {
+    fn derived(&self) -> Option<Rc<Derived>> {
+        Some(self.side.derived.clone())
+    }
+
+    fn now(&self) -> Hlc {
+        let clock = &self.side.node.handle.clock.0;
+        let until = Instant::now() + CLOCK_WAIT;
+        loop {
+            match clock.now(wall_ms()) {
+                Next::Mark(mark) => return mark,
+                _ if Instant::now() >= until => return clock.peek(),
+                _ => wait::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+
+    fn uncertain_ms(&self) -> u64 {
+        if self.side.node.handle.routes.nodes() > 1 { UNCERTAINTY_MS } else { 0 }
+    }
+
+    fn highest_clock(&self) -> SqlResult<Option<Hlc>> {
+        let Ok(answers) = self.peers.ask(&NodeQuestion::Clock) else {
+            self.check()?;
+            return Ok(None);
+        };
+        let marks = answers.into_iter().filter_map(|a| match a {
+            Answer::Clock(mark) => Some(mark),
+            _ => None,
+        });
+        Ok(marks.max())
+    }
+
+    fn reach(&self, at: Hlc) -> SqlResult<()> {
+        loop {
+            let wall = wall_ms();
+            if wall > at.physical {
+                return Ok(());
+            }
+            self.check()?;
+            wait::sleep(Duration::from_millis((at.physical + 1 - wall).min(50)));
+        }
+    }
+
+    fn range_end(&self, key: &[u8]) -> SqlResult<Vec<u8>> {
+        let until = Instant::now() + DEADLINE;
+        loop {
+            if let Some(entry) = self.side.node.handle.routes.lookup(key) {
+                return Ok(entry.end);
+            }
+            if Instant::now() >= until {
+                return Err(SqlError::internal("no range is known for a key"));
+            }
+            self.forget_route(key);
+            self.check()?;
+        }
+    }
+
+    // The table of the routes is that of core 0, which has the new ones as soon as the cluster records them.
+    fn forget_route(&self, _: &[u8]) {
+        wait::sleep(PAUSE);
+    }
+
+    fn send(&self, asks: Vec<Ask>) -> SqlResult<Vec<Result<Reply, RangeError>>> {
+        self.ask_txn(asks, false)
+    }
+
+    fn send_soon(&self, ask: Ask) -> SqlResult<Result<Reply, RangeError>> {
+        let answer = self.ask_txn(vec![ask], true)?.pop();
+        answer.ok_or_else(|| SqlError::internal("a request without an answer"))
+    }
+
+    fn post_after(&self, ask: Ask, then: Then) {
+        let side = self.side.clone();
+        crate::engine_jobs::spawn(move || {
+            let cluster = NodeCluster::of_core(&side);
+            if let Ok(Some(answer)) = cluster.send(vec![ask]).map(|mut all| all.pop()) {
+                cluster.post(then(answer));
+            }
+        });
+    }
+
+    fn post(&self, asks: Vec<Ask>) {
+        self.side.ranges.post(asks.into_iter().map(|a| (a.at, a.op)).collect());
+    }
+
+    fn get(
+        &self,
+        keys: &[Vec<u8>],
+        read: &Read,
+    ) -> SqlResult<Result<Vec<Option<Vec<u8>>>, RangeError>> {
+        let request = |key: &Vec<u8>| (key.clone(), read_of(key, None, false, read));
+        let requests: Vec<_> = keys.iter().map(request).collect();
+        let value = |answer| match answer? {
+            RemoteReply::Value { value, .. } => Ok(value.map(|(_, bytes)| bytes)),
+            _ => Err(RangeError::Unavailable),
+        };
+        Ok(self.ask(&requests)?.into_iter().map(value).collect())
+    }
+
+    fn scan(
+        &self,
+        (start, end): (&[u8], &[u8]),
+        read: &Read,
+        limit: usize,
+        backward: bool,
+    ) -> SqlResult<Result<Page, RangeError>> {
+        let most = u32::try_from(limit).unwrap_or(u32::MAX);
+        let request = read_of(start, Some((end.to_vec(), most)), backward, read);
+        let rows = match self.ask(&[(start.to_vec(), request)])?.pop() {
+            Some(Ok(RemoteReply::Rows(rows))) => rows,
+            Some(Err(e)) => return Ok(Err(e)),
+            _ => return Ok(Err(RangeError::Unavailable)),
+        };
+        let last = rows.last().filter(|_| rows.len() >= limit).map(|(key, _)| key);
+        let next =
+            last.map(|key| if backward { key.clone() } else { [key.as_slice(), &[0]].concat() });
+        Ok(Ok((rows, next)))
+    }
+
+    fn scan_rows_columns(
+        &self,
+        span: (&[u8], &[u8]),
+        read: &Read,
+        limit: usize,
+    ) -> SqlResult<Option<Result<Pieces, RangeError>>> {
+        Ok(Some(match self.scan_rows(span, read, limit, RowsScan::Columns)? {
+            Ok(RemoteReply::Pieces(pieces)) => {
+                let next = next_key(&pieces, limit);
+                Ok((pieces, next))
+            }
+            Ok(_) => Err(RangeError::Unavailable),
+            Err(e) => Err(e),
+        }))
+    }
+
+    fn pushdown(
+        &self,
+        span: (&[u8], &[u8]),
+        read: &Read,
+        program: &Program,
+        room: Room,
+    ) -> SqlResult<Option<Result<pushdown::Page, RangeError>>> {
+        let how = RowsScan::program(Arc::new(program.clone()), room.bytes);
+        Ok(Some(match self.scan_rows(span, read, room.looked, how)? {
+            Ok(RemoteReply::RowsWorked(page)) => Ok(page),
+            Ok(_) => Err(RangeError::Unavailable),
+            Err(e) => Err(e),
+        }))
+    }
+
+    fn changed_rows(
+        &self,
+        span: (&[u8], &[u8]),
+        read: &Read,
+        since: Since,
+        limit: usize,
+    ) -> SqlResult<Result<Option<ChangedPage>, RangeError>> {
+        Ok(match self.scan_rows(span, read, limit, RowsScan::Changed { since })? {
+            Ok(RemoteReply::RowsChanged(page)) => Ok(page),
+            Ok(_) => Err(RangeError::Unavailable),
+            Err(e) => Err(e),
+        })
+    }
+
+    fn clear(&self, (start, end): (&[u8], &[u8])) -> SqlResult<()> {
+        let mut from = start.to_vec();
+        let until = Instant::now() + DEADLINE;
+        loop {
+            self.check()?;
+            let last = self.range_end(&from)?;
+            let ends = last.is_empty() || (!end.is_empty() && last.as_slice() >= end);
+            let to = if ends { end } else { last.as_slice() };
+            let read = Read { ts: self.now(), uncertain_to: None, view: TxnView::default() };
+            let (rows, next) = match self.scan((&from, to), &read, PAGE, false)? {
+                Ok(page) => page,
+                // A transaction that ended still has to take away what it left, or the range was cut.
+                Err(e) if Instant::now() >= until => {
+                    return Err(failed("what nobody reads could not be read", &e));
+                }
+                Err(_) => {
+                    wait::sleep(PAUSE);
+                    continue;
+                }
+            };
+            if !rows.is_empty() {
+                self.remove(rows.into_iter().map(|(key, _)| key).collect())?;
+            }
+            match next {
+                Some(at) => from = at,
+                None if ends => return Ok(()),
+                None => from = last,
+            }
+        }
+    }
+
+    fn history(&self, span: (&[u8], &[u8]), from: Hlc, to: Hlc) -> SqlResult<History> {
+        let until = Instant::now() + DEADLINE;
+        'again: loop {
+            let mut history = History::new(to);
+            for (start, end) in self.parts(span)? {
+                let at = start.clone();
+                let request = RemoteReq::Changes { start, end, from, at: Some(to) };
+                match self.ask(&[(at, request)])?.pop() {
+                    Some(Ok(RemoteReply::Changes { rows, to, oldest_intent })) => {
+                        history.add(rows, to, oldest_intent);
+                    }
+                    Some(Err(RangeError::OutOfRange)) if Instant::now() < until => {
+                        self.check()?;
+                        wait::sleep(PAUSE);
+                        continue 'again;
+                    }
+                    other => {
+                        return Err(failed("the changes of a range could not be read", &other));
+                    }
+                }
+            }
+            return Ok(history.whole(from));
+        }
+    }
+
+    fn held(&self, span: (&[u8], &[u8])) -> SqlResult<Held> {
+        let mut held = Held::default();
+        for (from, to) in self.parts(span)? {
+            let entry = self.side.node.handle.routes.lookup(&from);
+            let leader = entry.as_ref().and_then(|e| e.leader_hint.or(e.voters.first().copied()));
+            held.leaders.extend(leader.map(|node| node.0));
+            let read = Read { ts: self.now(), uncertain_to: None, view: TxnView::default() };
+            // What a transaction still has to take away is not counted.
+            let Ok((rows, next)) = self.scan((&from, &to), &read, PAGE, false)? else { continue };
+            let size = |(key, value): &(Vec<u8>, Vec<u8>)| (key.len() + value.len()) as u64;
+            let (keys, bytes) = (rows.len() as u64, rows.iter().map(size).sum::<u64>());
+            let whole = entry.is_some_and(|e| e.start == from && e.end == to);
+            let live = match (next, whole) {
+                (None, _) => bytes,
+                (Some(_), true) => match self.ask(&[(from, RemoteReq::Live)])?.pop() {
+                    Some(Ok(RemoteReply::Live { bytes: live })) => live.max(bytes),
+                    _ => bytes,
+                },
+                (Some(_), false) => self.measure(&from, &to, bytes)?,
+            };
+            held.bytes += live;
+            held.keys += if bytes == 0 { 0 } else { (keys * live).div_ceil(bytes) };
+        }
+        Ok(held)
+    }
+
+    fn pieces(&self, span: (&[u8], &[u8])) -> SqlResult<Vec<Part>> {
+        let mut parts = Vec::new();
+        for (start, end) in self.parts(span)? {
+            let pieces = self.cuts(&start, &end)?.len() as u64 + 1;
+            parts.push(Part { start, end, pieces });
+        }
+        Ok(parts)
+    }
+
+    fn piece_spans(&self, part: &Part, places: &[u64]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        // A compaction may have joined some since they were counted.
+        let mut ends = self.cuts(&part.start, &part.end)?;
+        ends.insert(0, part.start.clone());
+        ends.push(part.end.clone());
+        let span = |at: &u64| usize::try_from(*at).ok().and_then(|at| ends.get(at..at + 2));
+        Ok(places.iter().filter_map(span).map(|k| (k[0].clone(), k[1].clone())).collect())
+    }
+
+    fn committed(&self, xid: u64, at: Hlc) {
+        self.side.node.sessions().committed(xid, at);
+    }
+
+    fn last_commit(&self) -> SqlResult<Option<(u64, Hlc)>> {
+        let answers = self.peers.ask(&NodeQuestion::LastCommit)?;
+        let each = answers.into_iter().filter_map(|a| match a {
+            Answer::LastCommit(last) => last,
+            _ => None,
+        });
+        Ok(each.max_by_key(|(_, at)| *at))
+    }
+
+    fn assign_xid(&self) -> SqlResult<u64> {
+        loop {
+            let given = self.side.node.sessions().xids.assign();
+            if let Some(xid) = given {
+                self.took_xid(xid);
+                return Ok(xid);
+            }
+            self.side.reserve_numbers()?;
+        }
+    }
+
+    fn end_xid(&self, xid: u64, at: Hlc) {
+        self.left_xid(xid);
+        let mut sessions = self.side.node.sessions();
+        if sessions.xids.is_running(xid) {
+            sessions.xids.end(xid, at);
+            return;
+        }
+        drop(sessions);
+        self.peers.tell(&NodeQuestion::Ended(xid, at));
+    }
+
+    fn leave_xid(&self, xid: u64) {
+        self.left_xid(xid);
+    }
+
+    fn running_at(&self, at: Hlc) -> SqlResult<PgSnapshot> {
+        let answers = self.peers.ask(&NodeQuestion::Running(at))?;
+        let reports: Vec<_> = answers
+            .into_iter()
+            .filter_map(|a| if let Answer::Running(report) = a { Some(report) } else { None })
+            .collect();
+        Ok(join(&reports))
+    }
+
+    fn next_xid(&self) -> SqlResult<u64> {
+        leases::next_xid(self, &self.side.node.root)
+    }
+
+    fn export(&self, snapshot: Exported) -> SqlResult<String> {
+        Ok(self.side.node.sessions().export(self.backend, snapshot))
+    }
+
+    fn forget_export(&self, name: &str) {
+        self.side.node.sessions().forget_export(name);
+    }
+
+    fn exported(&self, name: &str) -> SqlResult<Option<Exported>> {
+        let answers = self.peers.ask(&NodeQuestion::Exported(name.to_owned()))?;
+        Ok(answers
+            .into_iter()
+            .find_map(|a| if let Answer::Exported(found) = a { found } else { None }))
+    }
+
+    fn session(&self) -> u64 {
+        self.number
+    }
+
+    fn lock(&self, ask: NodeAsk, everywhere: bool) -> SqlResult<Vec<Blocked>> {
+        self.with_locks(ask, everywhere)
+    }
+
+    fn unlock(&self, ask: NodeAsk, everywhere: bool) {
+        if everywhere {
+            self.peers.tell(&NodeQuestion::Lock(ask));
+        } else {
+            self.side.node.sessions().locks.apply(ask, wall_ms());
+        }
+    }
+
+    fn locks(&self) -> SqlResult<Vec<(Object, Owner, u8)>> {
+        let mut all = Vec::new();
+        for answer in self.peers.ask(&NodeQuestion::Locks)? {
+            if let Answer::Locks(more) = answer {
+                all.extend(more);
+            }
+        }
+        // Those that every node has count once.
+        all.sort_unstable();
+        all.dedup();
+        Ok(all)
+    }
+
+    fn waiting(&self, wait: Option<Wait>) {
+        self.side.node.sessions().waiting(self.backend, wait);
+    }
+
+    fn sessions(&self) -> SqlResult<Vec<SessionView>> {
+        let answers = self.peers.ask(&NodeQuestion::Waits)?;
+        let views = answers.into_iter().filter_map(|a| match a {
+            Answer::Waits(views) => Some(views),
+            _ => None,
+        });
+        Ok(views.flatten().collect())
+    }
+
+    fn sleep_ms(&self, ms: u64) -> SqlResult<()> {
+        let until = Instant::now() + Duration::from_millis(ms);
+        loop {
+            self.check()?;
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            wait::sleep(left.min(Duration::from_millis(50)));
+        }
+    }
+}
+
+impl NodeCluster {
+    /// The bytes of a part of a range that is not small, from its share of the keys read after the first page: it goes on
+    /// until the page that ends it.
+    fn measure(&self, from: &[u8], to: &[u8], first: u64) -> SqlResult<u64> {
+        /// How many pages are read of a part before its size is taken from that of the range.
+        const PAGES: usize = 16;
+        let mut bytes = 0;
+        let mut at = from.to_vec();
+        for _ in 0..PAGES {
+            let read = Read { ts: self.now(), uncertain_to: None, view: TxnView::default() };
+            let Ok((rows, next)) = self.scan((&at, to), &read, PAGE, false)? else { break };
+            bytes += rows.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum::<u64>();
+            match next {
+                Some(next) => at = next,
+                None => return Ok(bytes),
+            }
+        }
+        let live = match self.ask(&[(from.to_vec(), RemoteReq::Live)])?.pop() {
+            Some(Ok(RemoteReply::Live { bytes })) => bytes,
+            _ => 0,
+        };
+        Ok(live.max(bytes).max(first))
+    }
+}
+
+fn read_of(key: &[u8], scan: Option<(Vec<u8>, u32)>, backward: bool, read: &Read) -> RemoteReq {
+    RemoteReq::ReadWith {
+        key: key.to_vec(),
+        scan,
+        backward,
+        at: Some(read.ts),
+        concern: ReadConcern::Majority,
+        view: read.view.clone(),
+        uncertain_to: read.uncertain_to,
+    }
+}
+
+impl Side {
+    /// Reserves some numbers for the transactions of the node.
+    pub(super) fn reserve_numbers(self: &Rc<Self>) -> SqlResult<()> {
+        self.node.reserving.fetch_add(1, Ordering::AcqRel);
+        let first = leases::reserve_xids(&*self.cluster(), &self.node.root, BLOCK as u32);
+        if let Ok(first) = &first {
+            self.node.sessions().xids.add_block(*first..*first + BLOCK);
+        }
+        self.node.reserving.fetch_sub(1, Ordering::AcqRel);
+        first.map(drop)
+    }
+}

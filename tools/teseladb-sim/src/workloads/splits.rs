@@ -227,7 +227,7 @@ impl SplitsWorkload {
         let core = self.engine.core();
         let Some(at) = w.cluster_core(node, core).and_then(|c| c.read_mark(local)) else { return };
         if read {
-            let view = TxnView { own: None, known: BTreeMap::new() };
+            let view = TxnView { own: None, known: BTreeMap::new(), ..TxnView::default() };
             self.readers.insert(client, Reader { at, next: 0, view });
             return self.read_next(w, client);
         }

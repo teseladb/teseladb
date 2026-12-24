@@ -1,0 +1,80 @@
+w	{}	00000		
+w	{a=1}	HV00D	invalid option "a"	There are no valid options in this context.
+w	{host=x}	HV00D	invalid option "host"	There are no valid options in this context.
+s	{host=x,port=1,dbname=d}	00000		
+s	{user=x}	HV00D	invalid option "user"	
+s	{password=x}	HV00D	invalid option "password"	Perhaps you meant the option "passfile".
+s	{hos=x}	HV00D	invalid option "hos"	Perhaps you meant the option "host".
+s	{fetchsize=1}	HV00D	invalid option "fetchsize"	Perhaps you meant the option "fetch_size".
+s	{zzzzzzzzzz=1}	HV00D	invalid option "zzzzzzzzzz"	
+s	{client_encoding=x}	HV00D	invalid option "client_encoding"	
+s	{fallback_application_name=x}	HV00D	invalid option "fallback_application_name"	
+s	{replication=1}	HV00D	invalid option "replication"	
+s	{oauth_issuer=x}	HV00D	invalid option "oauth_issuer"	
+s	{scram_client_key=x}	HV00D	invalid option "scram_client_key"	
+s	{application_name=x,sslmode=require,sslcert=c,sslkey=k,gssdelegation=1}	00000		
+s	{sslpassword=x}	HV00D	invalid option "sslpassword"	
+u	{user=x,password=y,sslpassword=z,sslcert=c,sslkey=k,gssdelegation=1}	00000		
+u	{passwordx=1}	HV00D	invalid option "passwordx"	Perhaps you meant the option "password".
+u	{host=x}	HV00D	invalid option "host"	
+u	{password_required=false}	00000		
+u	{password_required=maybe}	42601	password_required requires a Boolean value	
+u	{use_scram_passthrough=true}	00000		
+u	{service=x}	HV00D	invalid option "service"	
+t	{schema_name=a,table_name=b}	00000		
+t	{tablename=b}	HV00D	invalid option "tablename"	Perhaps you meant the option "table_name".
+t	{column_name=b}	HV00D	invalid option "column_name"	
+t	{fdw_tuple_cost=1}	HV00D	invalid option "fdw_tuple_cost"	
+c	{column_name=b}	00000		
+c	{col_name=b}	HV00D	invalid option "col_name"	Perhaps you meant the option "column_name".
+c	{x=b}	HV00D	invalid option "x"	
+s	{use_remote_estimate=true}	00000		
+s	{use_remote_estimate=1}	42601	use_remote_estimate requires a Boolean value	
+s	{use_remote_estimate=yes}	42601	use_remote_estimate requires a Boolean value	
+s	{use_remote_estimate=ON}	00000		
+s	{updatable=x}	42601	updatable requires a Boolean value	
+t	{truncatable=}	42601	truncatable requires a Boolean value	
+t	{async_capable=0}	42601	async_capable requires a Boolean value	
+s	{parallel_commit=f}	42601	parallel_commit requires a Boolean value	
+s	{parallel_abort=off}	00000		
+s	{keep_connections=tru}	42601	keep_connections requires a Boolean value	
+t	{import_stats=false}	00000		
+s	{fdw_startup_cost=1.5}	00000		
+s	{fdw_startup_cost=-1}	22023	"fdw_startup_cost" must be a floating point value greater than or equal to zero	
+s	{fdw_startup_cost=abc}	22023	invalid value for floating point option "fdw_startup_cost": abc	
+s	{fdw_startup_cost=1ms}	22023	invalid value for floating point option "fdw_startup_cost": 1ms	
+s	{"fdw_tuple_cost= 0x10 "}	00000		
+s	{fdw_tuple_cost=nan}	22023	invalid value for floating point option "fdw_tuple_cost": nan	
+s	{fdw_tuple_cost=inf}	00000		
+s	{fdw_tuple_cost=1e400}	22023	invalid value for floating point option "fdw_tuple_cost": 1e400	
+s	{fdw_tuple_cost=1e2}	00000		
+s	{fdw_tuple_cost=.5}	00000		
+s	{fdw_tuple_cost=}	22023	invalid value for floating point option "fdw_tuple_cost": 	
+s	{fdw_tuple_cost=-0}	00000		
+s	{fetch_size=100}	00000		
+s	{fetch_size=0}	22023	"fetch_size" must be an integer value greater than zero	
+s	{fetch_size=-1}	22023	"fetch_size" must be an integer value greater than zero	
+s	{fetch_size=0.4}	22023	"fetch_size" must be an integer value greater than zero	
+s	{fetch_size=1.6}	00000		
+s	{fetch_size=0x10}	00000		
+s	{fetch_size=010}	00000		
+s	{fetch_size=99999999999}	22023	invalid value for integer option "fetch_size": 99999999999	
+s	{fetch_size=1kB}	22023	invalid value for integer option "fetch_size": 1kB	
+t	{batch_size=x}	22023	invalid value for integer option "batch_size": x	
+t	{"batch_size= 7 "}	00000		
+t	{batch_size=1e3}	00000		
+t	{batch_size=09}	22023	invalid value for integer option "batch_size": 09	
+t	{batch_size=2147483647}	00000		
+t	{batch_size=2147483648}	22023	invalid value for integer option "batch_size": 2147483648	
+s	{analyze_sampling=auto}	00000		
+t	{analyze_sampling=system}	00000		
+t	{analyze_sampling=SYSTEM}	22023	invalid value for string option "analyze_sampling": SYSTEM	
+t	{analyze_sampling=x}	22023	invalid value for string option "analyze_sampling": x	
+s	{extensions=cube}	00000		
+s	{"extensions=cube, nothing"}	00000		
+s	{"extensions=cube,,x"}	22023	parameter "extensions" must be a list of extension names	
+s	{extensions=}	00000		
+s	{"extensions=\"a"}	22023	parameter "extensions" must be a list of extension names	
+s	{noequals}	HV00D	invalid option "noequals"	
+s	{host}	00000		
+s	{host=a=b}	00000		

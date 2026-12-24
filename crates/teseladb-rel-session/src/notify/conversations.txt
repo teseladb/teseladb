@@ -1,0 +1,207 @@
+# what a session listens to comes back to it, before it is ready
+> Q listen c1; listen c2;
+< C LISTEN
+< C LISTEN
+< Z I
+> Q notify c1;
+< C NOTIFY
+< A c1 
+< Z I
+> Q notify c2, 'payload';
+< C NOTIFY
+< A c2 payload
+< Z I
+> Q notify c3, 'payload3';
+< C NOTIFY
+< Z I
+> Q unlisten c1; notify c1; notify c2, 'x'
+< C UNLISTEN
+< C NOTIFY
+< C NOTIFY
+< A c2 x
+< Z I
+> Q unlisten *
+< C UNLISTEN
+< Z I
+> Q notify c2
+< C NOTIFY
+< Z I
+
+# the same notification of a transaction is one
+> Q listen c1; listen c2;
+< C LISTEN
+< C LISTEN
+< Z I
+> Q notify c2, 'payload'; notify c1; notify "c2", 'payload';
+< C NOTIFY
+< C NOTIFY
+< C NOTIFY
+< A c2 payload
+< A c1 
+< Z I
+> Q notify c1; notify c1; notify c1, 'p1'; notify c1, 'p2';
+< C NOTIFY
+< C NOTIFY
+< C NOTIFY
+< C NOTIFY
+< A c1 
+< A c1 p1
+< A c1 p2
+< Z I
+> Q begin; notify c1, 'payload'; notify "c2", 'payload'; notify c1, 'payload'; savepoint s1; notify c1, 'payload'; notify "c2", 'payload'; notify c1, 'payloads'; notify "c2", 'payloads'; notify c1, 'payload'; release savepoint s1; savepoint s2; notify c1, 'rpayload'; notify "c2", 'rpayloads'; rollback to savepoint s2; commit;
+< C BEGIN
+< C NOTIFY
+< C NOTIFY
+< C NOTIFY
+< C SAVEPOINT
+< C NOTIFY
+< C NOTIFY
+< C NOTIFY
+< C NOTIFY
+< C NOTIFY
+< C RELEASE
+< C SAVEPOINT
+< C NOTIFY
+< C NOTIFY
+< C ROLLBACK
+< C COMMIT
+< A c1 payload
+< A c2 payload
+< A c1 payloads
+< A c2 payloads
+< Z I
+
+# what a transaction inside notifies when the one outside does not
+> Q listen c1; listen c2;
+< C LISTEN
+< C LISTEN
+< Z I
+> Q begin; savepoint s1; notify c1, 'simple1'; notify c2, 'simple2'; release savepoint s1; commit;
+< C BEGIN
+< C SAVEPOINT
+< C NOTIFY
+< C NOTIFY
+< C RELEASE
+< C COMMIT
+< A c1 simple1
+< A c2 simple2
+< Z I
+
+# to listen in a transaction inside another
+> Q begin; listen c3; savepoint s1; listen c1; listen c2; release savepoint s1; commit;
+< C BEGIN
+< C LISTEN
+< C SAVEPOINT
+< C LISTEN
+< C LISTEN
+< C RELEASE
+< C COMMIT
+< Z I
+> Q notify c1, 'subxact_test'; notify c3
+< C NOTIFY
+< C NOTIFY
+< A c1 subxact_test
+< A c3 
+< Z I
+
+# to listen in one that is undone
+> Q begin; savepoint s1; listen c1; listen c2; rollback to savepoint s1; commit;
+< C BEGIN
+< C SAVEPOINT
+< C LISTEN
+< C LISTEN
+< C ROLLBACK
+< C COMMIT
+< Z I
+> Q notify c1, 'should_not_receive'
+< C NOTIFY
+< Z I
+> Q begin; listen c1; rollback
+< C BEGIN
+< C LISTEN
+< C ROLLBACK
+< Z I
+> Q notify c1, 'should_not_receive'
+< C NOTIFY
+< Z I
+
+# to stop listening at once
+> Q begin; listen c1; unlisten *; commit;
+< C BEGIN
+< C LISTEN
+< C UNLISTEN
+< C COMMIT
+< Z I
+> Q notify c1
+< C NOTIFY
+< Z I
+> Q begin; listen c1; unlisten c1; listen c1; notify c1; commit;
+< C BEGIN
+< C LISTEN
+< C UNLISTEN
+< C LISTEN
+< C NOTIFY
+< C COMMIT
+< A c1 
+< Z I
+> Q begin; unlisten c1; rollback
+< C BEGIN
+< C UNLISTEN
+< C ROLLBACK
+< Z I
+> Q notify c1, 'still'
+< C NOTIFY
+< A c1 still
+< Z I
+
+# in a block it waits for its end
+> Q listen c1
+< C LISTEN
+< Z I
+> Q begin
+< C BEGIN
+< Z T
+> Q notify c1, 'a'
+< C NOTIFY
+< Z T
+> Q commit
+< C COMMIT
+< A c1 a
+< Z I
+> Q begin; notify c1, 'b'
+< C BEGIN
+< C NOTIFY
+< Z T
+> Q rollback
+< C ROLLBACK
+< Z I
+
+# it comes before the changes of the variables and with the extended protocol at its end
+> Q listen c1
+< C LISTEN
+< Z I
+> P s notify c1, 'z'
+> B - s
+> E - 0
+> B - s
+> E - 0
+> S
+< 1
+< 2
+< C NOTIFY
+< 2
+< C NOTIFY
+< A c1 z
+< Z I
+
+# what is wrong
+> Q notify "", 'x'
+< E ERROR 42601 zero-length delimited identifier at or near """"
+< Z I
+> Q begin read only; notify c1; listen c1; unlisten c1; commit
+< C BEGIN
+< C NOTIFY
+< C LISTEN
+< C UNLISTEN
+< C COMMIT
+< Z I

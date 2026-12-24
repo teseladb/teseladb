@@ -1,0 +1,405 @@
+SELECT 0b100101;
+%=
+37
+%%
+SELECT 0o273;
+%=
+187
+%%
+SELECT 0x42F;
+%=
+1071
+%%
+SELECT 0b1111111111111111111111111111111;
+%=
+2147483647
+%%
+SELECT 0b10000000000000000000000000000000;
+%=
+2147483648
+%%
+SELECT 0o17777777777;
+%=
+2147483647
+%%
+SELECT 0o20000000000;
+%=
+2147483648
+%%
+SELECT 0x7FFFFFFF;
+%=
+2147483647
+%%
+SELECT 0x80000000;
+%=
+2147483648
+%%
+SELECT -0b10000000000000000000000000000000;
+%=
+-2147483648
+%%
+SELECT -0b10000000000000000000000000000001;
+%=
+-2147483649
+%%
+SELECT -0o20000000000;
+%=
+-2147483648
+%%
+SELECT -0o20000000001;
+%=
+-2147483649
+%%
+SELECT -0x80000000;
+%=
+-2147483648
+%%
+SELECT -0x80000001;
+%=
+-2147483649
+%%
+SELECT 0b111111111111111111111111111111111111111111111111111111111111111;
+%=
+9223372036854775807
+%%
+SELECT 0b1000000000000000000000000000000000000000000000000000000000000000;
+%=
+9223372036854775808
+%%
+SELECT 0o777777777777777777777;
+%=
+9223372036854775807
+%%
+SELECT 0o1000000000000000000000;
+%=
+9223372036854775808
+%%
+SELECT 0x7FFFFFFFFFFFFFFF;
+%=
+9223372036854775807
+%%
+SELECT 0x8000000000000000;
+%=
+9223372036854775808
+%%
+SELECT -0b1000000000000000000000000000000000000000000000000000000000000000;
+%=
+-9223372036854775808
+%%
+SELECT -0b1000000000000000000000000000000000000000000000000000000000000001;
+%=
+-9223372036854775809
+%%
+SELECT -0o1000000000000000000000;
+%=
+-9223372036854775808
+%%
+SELECT -0o1000000000000000000001;
+%=
+-9223372036854775809
+%%
+SELECT -0x8000000000000000;
+%=
+-9223372036854775808
+%%
+SELECT -0x8000000000000001;
+%=
+-9223372036854775809
+%%
+SELECT 123abc;
+%=
+!42601 trailing junk after numeric literal at or near "123abc"
+%%
+SELECT 0x0o;
+%=
+!42601 trailing junk after numeric literal at or near "0x0o"
+%%
+SELECT 0.a;
+%=
+!42601 trailing junk after numeric literal at or near "0.a"
+%%
+SELECT 0.0a;
+%=
+!42601 trailing junk after numeric literal at or near "0.0a"
+%%
+SELECT .0a;
+%=
+!42601 trailing junk after numeric literal at or near ".0a"
+%%
+SELECT 0.0e1a;
+%=
+!42601 trailing junk after numeric literal at or near "0.0e1a"
+%%
+SELECT 0.0e;
+%=
+!42601 trailing junk after numeric literal at or near "0.0e"
+%%
+SELECT 0.0e+a;
+%=
+!42601 trailing junk after numeric literal at or near "0.0e+"
+%%
+PREPARE p1 AS SELECT $1a;
+%=
+!42601 trailing junk after parameter at or near "$1a"
+%%
+PREPARE p1 AS SELECT $2147483648;
+%=
+!42601 parameter number too large at or near "$2147483648"
+%%
+SELECT 0b;
+%=
+!42601 invalid binary integer at or near "0b"
+%%
+SELECT 1b;
+%=
+!42601 trailing junk after numeric literal at or near "1b"
+%%
+SELECT 0b0x;
+%=
+!42601 trailing junk after numeric literal at or near "0b0x"
+%%
+SELECT 0o;
+%=
+!42601 invalid octal integer at or near "0o"
+%%
+SELECT 1o;
+%=
+!42601 trailing junk after numeric literal at or near "1o"
+%%
+SELECT 0o0x;
+%=
+!42601 trailing junk after numeric literal at or near "0o0x"
+%%
+SELECT 0x;
+%=
+!42601 invalid hexadecimal integer at or near "0x"
+%%
+SELECT 1x;
+%=
+!42601 trailing junk after numeric literal at or near "1x"
+%%
+SELECT 0x0y;
+%=
+!42601 trailing junk after numeric literal at or near "0x0y"
+%%
+SELECT 1_000_000;
+%=
+1000000
+%%
+SELECT 1_2_3;
+%=
+123
+%%
+SELECT 0x1EEE_FFFF;
+%=
+518979583
+%%
+SELECT 0o2_73;
+%=
+187
+%%
+SELECT 0b_10_0101;
+%=
+37
+%%
+SELECT 1_000.000_005;
+%=
+1000.000005
+%%
+SELECT 1_000.;
+%=
+1000
+%%
+SELECT .000_005;
+%=
+0.000005
+%%
+SELECT 1_000.5e0_1;
+%=
+10005
+%%
+DO $$
+DECLARE
+  i int;
+BEGIN
+  FOR i IN 1_001..1_003 LOOP
+    RAISE NOTICE 'i = %', i;
+  END LOOP;
+END $$;
+%=
+NOTICE i = 1001
+NOTICE i = 1002
+NOTICE i = 1003
+%%
+SELECT _100;
+%=
+!42703 column "_100" does not exist
+%%
+SELECT 100_;
+%=
+!42601 trailing junk after numeric literal at or near "100_"
+%%
+SELECT 100__000;
+%=
+!42601 trailing junk after numeric literal at or near "100__000"
+%%
+SELECT _1_000.5;
+%=
+!42601 syntax error at or near ".5"
+%%
+SELECT 1_000_.5;
+%=
+!42601 trailing junk after numeric literal at or near "1_000_"
+%%
+SELECT 1_000._5;
+%=
+!42601 trailing junk after numeric literal at or near "1_000._5"
+%%
+SELECT 1_000.5_;
+%=
+!42601 trailing junk after numeric literal at or near "1_000.5_"
+%%
+SELECT 1_000.5e_1;
+%=
+!42601 trailing junk after numeric literal at or near "1_000.5e_1"
+%%
+PREPARE p1 AS SELECT $0_1;
+%=
+!42601 trailing junk after parameter at or near "$0_1"
+%%
+CREATE TABLE TEMP_FLOAT (f1 FLOAT8);
+%=
+%%
+INSERT INTO TEMP_FLOAT (f1)
+  SELECT float8(f1) FROM INT4_TBL;
+%=
+%%
+INSERT INTO TEMP_FLOAT (f1)
+  SELECT float8(f1) FROM INT2_TBL;
+%=
+%%
+SELECT f1 FROM TEMP_FLOAT
+  ORDER BY f1;
+%=
+-2147483647
+-123456
+-32767
+-1234
+0
+0
+1234
+32767
+123456
+2147483647
+%%
+CREATE TABLE TEMP_INT4 (f1 INT4);
+%=
+%%
+INSERT INTO TEMP_INT4 (f1)
+  SELECT int4(f1) FROM FLOAT8_TBL
+  WHERE (f1 > -2147483647) AND (f1 < 2147483647);
+%=
+%%
+INSERT INTO TEMP_INT4 (f1)
+  SELECT int4(f1) FROM INT2_TBL;
+%=
+%%
+SELECT f1 FROM TEMP_INT4
+  ORDER BY f1;
+%=
+-32767
+-1234
+-1004
+-35
+0
+0
+0
+1234
+32767
+%%
+CREATE TABLE TEMP_INT2 (f1 INT2);
+%=
+%%
+INSERT INTO TEMP_INT2 (f1)
+  SELECT int2(f1) FROM FLOAT8_TBL
+  WHERE (f1 >= -32767) AND (f1 <= 32767);
+%=
+%%
+INSERT INTO TEMP_INT2 (f1)
+  SELECT int2(f1) FROM INT4_TBL
+  WHERE (f1 >= -32767) AND (f1 <= 32767);
+%=
+%%
+SELECT f1 FROM TEMP_INT2
+  ORDER BY f1;
+%=
+-1004
+-35
+0
+0
+0
+%%
+CREATE TABLE TEMP_GROUP (f1 INT4, f2 INT4, f3 FLOAT8);
+%=
+%%
+INSERT INTO TEMP_GROUP
+  SELECT 1, (- i.f1), (- f.f1)
+  FROM INT4_TBL i, FLOAT8_TBL f;
+%=
+%%
+INSERT INTO TEMP_GROUP
+  SELECT 2, i.f1, f.f1
+  FROM INT4_TBL i, FLOAT8_TBL f;
+%=
+%%
+SELECT DISTINCT f1 AS two FROM TEMP_GROUP ORDER BY 1;
+%=
+1
+2
+%%
+SELECT f1 AS two, max(f3) AS max_float, min(f3) as min_float
+  FROM TEMP_GROUP
+  GROUP BY f1
+  ORDER BY two, max_float, min_float;
+%=
+1|1.2345678901234e+200|-0
+2|0|-1.2345678901234e+200
+%%
+SELECT f1 AS two, max(f3) AS max_float, min(f3) AS min_float
+  FROM TEMP_GROUP
+  GROUP BY two
+  ORDER BY two, max_float, min_float;
+%=
+1|1.2345678901234e+200|-0
+2|0|-1.2345678901234e+200
+%%
+SELECT f1 AS two, (max(f3) + 1) AS max_plus_1, (min(f3) - 1) AS min_minus_1
+  FROM TEMP_GROUP
+  GROUP BY f1
+  ORDER BY two, min_minus_1;
+%=
+1|1.2345678901234e+200|-1
+2|1|-1.2345678901234e+200
+%%
+SELECT f1 AS two,
+       max(f2) + min(f2) AS max_plus_min,
+       min(f3) - 1 AS min_minus_1
+  FROM TEMP_GROUP
+  GROUP BY f1
+  ORDER BY two, min_minus_1;
+%=
+1|0|-1
+2|0|-1.2345678901234e+200
+%%
+DROP TABLE TEMP_INT2;
+%=
+%%
+DROP TABLE TEMP_INT4;
+%=
+%%
+DROP TABLE TEMP_FLOAT;
+%=
+%%
+DROP TABLE TEMP_GROUP;
+%=
+%%

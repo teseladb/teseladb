@@ -56,6 +56,7 @@ impl ServerBackend {
         };
         let core = usize::from(core);
         let (view, begun) = self.view_at(core, g, at)?;
+        let at = at.map(|mark| self.at_of(mark));
         if self.outside.caches.len() <= core {
             self.outside.caches.resize_with(core + 1, ViewCache::default);
         }
@@ -193,6 +194,7 @@ impl ServerBackend {
         };
         let core = usize::from(core);
         let (view, begun) = self.view_at(core, g, at)?;
+        let at = at.map(|mark| self.at_of(mark));
         if self.outside.caches.len() <= core {
             self.outside.caches.resize_with(core + 1, ViewCache::default);
         }
@@ -264,6 +266,7 @@ impl ServerBackend {
         };
         let core = usize::from(core);
         let (view, begun) = self.view_at(core, g, at)?;
+        let at = at.map(|mark| self.at_of(mark));
         if self.outside.caches.len() <= core {
             self.outside.caches.resize_with(core + 1, ViewCache::default);
         }

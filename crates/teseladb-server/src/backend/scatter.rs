@@ -150,6 +150,9 @@ struct FoldAsk {
     most: Option<usize>,
     /// The mark the range's view has to hold: what the session's transactions wrote there.
     wrote: Option<teseladb_hlc::Hlc>,
+    /// The command's own mark, which the views serve (005 FR-044): the fold reads at it, and so does the core
+    /// of a part no view serves.
+    at: Option<teseladb_hlc::Hlc>,
     /// When the session stops waiting.
     until: Instant,
 }
@@ -181,14 +184,17 @@ impl ServerBackend {
         program: &Arc<Program>,
         concern: ReadConcern,
     ) -> Option<Scattered> {
-        if self.fixed_mark {
+        // A mark the views serve only on this thread: one kept from a command before, and the command's own on a
+        // node without fold threads or pieces, where a part would go to its core.
+        let here = !self.own_mark || (self.h.folds.is_none() && self.h.fold_pieces == 0);
+        if self.fixed_mark && here {
             let mut pending = Vec::new();
             for (s, e) in spans {
                 pending.extend(self.parts_of(s, e)?);
             }
             return self.fold_at_fixed_mark(pending, program, concern);
         }
-        if !self.plain_reads() {
+        if !self.folds_away() {
             return None;
         }
         let mut pending = Vec::new();
@@ -212,6 +218,13 @@ impl ServerBackend {
         Some(found)
     }
 
+    /// Whether the parts of the running command's aggregations are folded away from this thread: those of a
+    /// command that reads the leaders at the latest mark ([`ServerBackend::plain_reads`]), and those of one with
+    /// its own mark over several ranges, which the views serve wherever they are read (005 FR-044).
+    fn folds_away(&self) -> bool {
+        self.plain_reads() || self.own_at().is_some()
+    }
+
     /// [`teseladb_wire::commands::Backend::scatter_groups_runs`]: the parts of every run go to
     /// their cores all at once, each under its run's cap of documents examined. It answers
     /// [`RunsFold::Left`] when the cores of a span left it at its cap, and
@@ -223,7 +236,7 @@ impl ServerBackend {
         program: &Arc<Program>,
         concern: ReadConcern,
     ) -> RunsFold {
-        if !self.plain_reads() {
+        if !self.folds_away() {
             return RunsFold::Declined;
         }
         let mut pending = Vec::new();
@@ -255,7 +268,7 @@ impl ServerBackend {
         program: &Arc<Program>,
         concern: ReadConcern,
     ) -> RunsFold {
-        if !self.plain_reads() {
+        if !self.folds_away() {
             return RunsFold::Declined;
         }
         // A node told to fold the spans of an index scan on its reactors has its coordinator
@@ -295,11 +308,11 @@ impl ServerBackend {
         program: &Arc<Program>,
         concern: ReadConcern,
     ) -> Option<Scattered> {
-        if self.fixed_mark {
+        if self.fixed_mark && !self.own_mark {
             let pending = self.parts_of(start, end)?;
             return self.fold_at_fixed_mark(pending, program, concern);
         }
-        if !self.plain_reads() {
+        if !self.folds_away() {
             return None;
         }
         let pending = self.parts_of(start, end)?;
@@ -316,7 +329,7 @@ impl ServerBackend {
         let folded = match in_pieces {
             true => Some((Vec::new(), 0, pending)),
             // The ranges this node leads first, on this thread from their views.
-            false => self.fold_outside(pending, program, (concern, None)),
+            false => self.fold_outside(pending, program, (concern, self.own_at())),
         };
         let Some((mut parts, mut examined, rest)) = folded else {
             note_fallback(Fallback::Fold);
@@ -420,7 +433,10 @@ impl ServerBackend {
             self.across.wrote(ask.group, mark);
         }
         self.max_until = Some(ask.until);
+        // The command's own mark: the views serve it here as on the command's thread.
+        self.own_mark = ask.at.is_some();
         let folded = self.fold_range_outside(&ask);
+        self.own_mark = false;
         self.across = super::outside::AcrossMarks::default();
         self.max_until = None;
         self.release_outside();
@@ -435,7 +451,8 @@ impl ServerBackend {
                 POOL_DECLINED.fetch_add(1, Ordering::Relaxed);
                 // As the coordinator sends a range to its core.
                 let fold = (ask.program, ask.most);
-                let req = folds_on_core(ask.group, (ask.from, ask.stop), fold, ask.concern);
+                let read = (ask.concern, ask.at);
+                let req = folds_on_core(ask.group, (ask.from, ask.stop), fold, read);
                 // A core that stopped drops the request, and the session sees its sender gone.
                 if let Some(core) = self.cores.get(usize::from(ask.core)) {
                     let _ = core.send(CoreInput::App(NodeMsg::Data(req, to)));
@@ -465,7 +482,7 @@ impl ServerBackend {
                 Some(most) => part_under_cap(Some(most.saturating_sub(examined)), SPAN_PART),
                 None => OUTSIDE_PART,
             };
-            let read = (ask.concern, None);
+            let read = (ask.concern, ask.at);
             let (found, n, next) = self.fold_part_outside(span, program, read, part)??;
             POOLED.fetch_add(1, Ordering::Relaxed);
             groups.push(Arc::new(found));
@@ -508,6 +525,7 @@ impl ServerBackend {
         if span_stays || !leads_here(&self.h.views, p) || program.row_filter().is_none() {
             return false;
         }
+        let at = self.own_at();
         let ask = FoldAsk {
             group: p.group,
             core: p.core,
@@ -517,6 +535,7 @@ impl ServerBackend {
             concern,
             most: p.most.map(|most| most.saturating_sub(p.seen)),
             wrote: self.across.mark_of(p.group),
+            at,
             until: self.until(),
         };
         let to = to.clone();
@@ -725,7 +744,8 @@ impl ServerBackend {
             let limit = u32::try_from(keys.most.saturating_add(1)).unwrap_or(u32::MAX);
             let scan = RemoteReq::Scan { start, end, limit, concern, backward: false };
             let fold = Fold(program.clone(), None);
-            let req = DataReq::FoldsByIndex(p.group, scan, fold, EntryKeys::clone(keys));
+            let at = self.own_at();
+            let req = DataReq::FoldsByIndex(p.group, scan, fold, EntryKeys::clone(keys), at);
             self.cores
                 .get(usize::from(p.core))?
                 .send(CoreInput::App(NodeMsg::Data(req, tx)))
@@ -738,9 +758,19 @@ impl ServerBackend {
         }
         let msg = if leads_here(&self.h.views, p) {
             let fold = (program.clone(), left);
-            NodeMsg::Data(folds_on_core(p.group, (start, end), fold, concern), tx)
+            let read = (concern, self.own_at());
+            NodeMsg::Data(folds_on_core(p.group, (start, end), fold, read), tx)
         } else {
-            let work = Work::Fold(sent.get_or_init(|| program.encode()).clone()?);
+            // The leader on another node folds its part at the command's mark, when it has one
+            // (005 FR-044): the work carries it. Without it in the work, the part was not sent
+            // and the command left its fold: 6,900 in a pass of the load on three nodes, where
+            // two of three ranges are another node's (002, `k2`).
+            let program = sent.get_or_init(|| program.encode()).clone()?;
+            let work = match (self.own_mark, self.own_at()) {
+                (true, Some(at)) => Work::FoldAt(at, program),
+                (true, None) => return None,
+                (false, _) => Work::Fold(program),
+            };
             SENT_AWAY.fetch_add(1, Ordering::Relaxed);
             let limit = core_part(left);
             let req = RemoteReq::Pushed { start, end, limit, concern, work };
@@ -838,8 +868,30 @@ mod tests {
                 concern: ReadConcern::Local,
                 most,
                 wrote: None,
+                at: None,
                 until: Instant::now() + Duration::from_secs(5),
             };
+            // 005 FR-044: at the command's own mark the core is asked for the fold at that mark.
+            let mark = teseladb_hlc::Hlc { physical: 9, logical: 0 };
+            let own = FoldAsk {
+                at: Some(mark),
+                program: Arc::clone(&ask.program),
+                from: ask.from.clone(),
+                stop: ask.stop.clone(),
+                ..ask
+            };
+            let declined = scattered_parts_pool_declined();
+            let (to, _answer) = mpsc::channel();
+            b.fold_range_for(own, to);
+            assert!(scattered_parts_pool_declined() > declined);
+            let mut got = Vec::new();
+            inbox.drain_into(&mut got);
+            let [CoreInput::App(NodeMsg::Data(DataReq::FoldsAt(g, _, Fold(_, left), at), _))] =
+                got.as_slice()
+            else {
+                panic!("the core got {} messages", got.len());
+            };
+            assert_eq!((*g, *left, *at), (GroupId(1), most, mark));
             let declined = scattered_parts_pool_declined();
             let (to, _answer) = mpsc::channel();
             b.fold_range_for(ask, to);

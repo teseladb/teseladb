@@ -104,7 +104,7 @@ pub enum IndexError {
 }
 
 /// The longest term, in UTF-8 bytes, that an index keeps (measured on the reference search server 1.70.6).
-pub(crate) const MAX_TERM_BYTES: usize = 32766;
+pub const MAX_TERM_BYTES: usize = 32766;
 
 /// The analyzer called `name` in `definition`: one the definition defines, or a built-in one.
 fn analyzer_of<'a>(
@@ -607,6 +607,11 @@ impl MemIndex {
         }
     }
 
+    /// The keys of the documents indexed, in their order.
+    pub fn keys(&self) -> impl Iterator<Item = &[u8]> {
+        self.by_key.keys().map(Vec::as_slice)
+    }
+
     /// Number of documents indexed.
     pub fn len(&self) -> usize {
         self.by_key.len()
@@ -783,10 +788,11 @@ impl MemIndex {
         Ok(tokens.into_iter().map(|t| t.text).collect())
     }
 
-    /// An estimate of the bytes the index takes: its documents (as BSON), per field each term
-    /// and its positions, and the embedded vectors.
-    pub(crate) fn memory_bytes(&self) -> u64 {
-        let docs = self.doc_bytes;
+    /// An estimate of the bytes the index takes: its documents (as BSON), the place of each one, which
+    /// stays when it is removed, per field each term and its positions, and the embedded vectors.
+    pub fn memory_bytes(&self) -> u64 {
+        let place = size_of::<Option<Vec<u8>>>() + size_of::<Option<Arc<Document>>>();
+        let docs = self.doc_bytes + place * self.keys.len();
         let postings: usize = self
             .fields
             .iter()
@@ -836,7 +842,7 @@ impl MemIndex {
     }
 
     /// The definition the index follows.
-    pub(crate) fn definition(&self) -> &Definition {
+    pub fn definition(&self) -> &Definition {
         &self.definition
     }
 

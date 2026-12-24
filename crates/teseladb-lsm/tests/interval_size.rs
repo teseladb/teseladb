@@ -57,6 +57,34 @@ fn an_interval_is_measured_in_memory_and_in_files_and_cut_near_its_middle() {
 }
 
 #[test]
+fn the_blocks_of_the_files_cut_an_interval() {
+    let cfg = LsmConfig { block_bytes: 4 << 10, ..LsmConfig::default() };
+    let mut disk = MemDisk::new();
+    let mut lsm = Lsm::recover(&cfg, &mut disk).unwrap().0;
+    let (start, end) = (vec![0x01], vec![0x02]);
+    let mut index = 0;
+    fill(&mut lsm, 0, 1_000, &mut index);
+    assert!(lsm.block_cuts(&start, &end).is_empty(), "the memtables are not looked at");
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    let cuts = lsm.block_cuts(&start, &end);
+    // About eighteen of these versions fill a block.
+    assert!((40..80).contains(&cuts.len()), "{}", cuts.len());
+    assert!(cuts.is_sorted_by(|a, b| a < b));
+    assert_eq!(cuts.last(), Some(&key(999)));
+    let inside = lsm.block_cuts(&key(200), &key(400));
+    assert!(inside.iter().all(|k| *k > key(200) && *k < key(400)));
+    assert_eq!(inside, cuts.into_iter().filter(|k| inside.contains(k)).collect::<Vec<_>>());
+    // Two files with the same keys do not cut twice at one.
+    index = 0;
+    fill(&mut lsm, 0, 1_000, &mut index);
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    assert!(lsm.block_cuts(&start, &end).is_sorted_by(|a, b| a < b));
+    assert!(lsm.block_cuts(&[0x02], &[0x03]).is_empty());
+}
+
+#[test]
 fn the_bound_is_never_below_the_measured_size() {
     // H-049: a range checks its size against this bound every second and walks its keys only
     // when the bound could reach a limit.

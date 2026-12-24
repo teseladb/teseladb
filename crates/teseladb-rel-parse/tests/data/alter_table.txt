@@ -1,0 +1,149 @@
++	pg_type	203793	alter_plain	2200	10	-1	false	c	C	false	true	,	203791	0	0	203792	2290	2291	2402	2403	0	0	0	d	x	false	0	-1	0	0	\N	\N	\N
++	pg_type	203792	_alter_plain	2200	10	-1	false	b	A	false	true	,	0	6179	203793	0	750	751	2400	2401	0	0	3816	d	x	false	0	-1	0	0	\N	\N	\N
++	pg_class	203794	pg_toast_203791	99	0	0	10	2	203794	0	0	-1	0	0	0	true	false	p	t	3	0	false	false	false	false	false	true	n	false	0	108811	1	\N	\N	\N
++	pg_class	203795	pg_toast_203791_index	99	0	0	10	403	203795	0	1	0	0	0	0	false	false	p	i	2	0	false	false	false	false	false	true	n	false	0	0	0	\N	\N	\N
++	pg_class	203791	alter_plain	2200	203793	0	10	2	203791	0	0	-1	0	0	203794	false	false	p	r	3	0	false	false	false	false	false	true	d	false	0	108811	1	\N	\N	\N
++	pg_attribute	203791	a	23	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	{pg_attver=1646497480}	\N	\N
++	pg_attribute	203791	b	25	-1	2	-1	0	false	i	x		false	false	false			false	true	0	100	\N	\N	{pg_attver=1646497480}	\N	\N
++	pg_attribute	203791	r	3904	-1	3	-1	0	false	i	x		false	false	false			false	true	0	0	\N	\N	{pg_attver=1646497480}	\N	\N
++	pg_attribute	203791	ctid	27	6	-1	-1	0	false	s	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203791	xmin	28	4	-2	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203791	cmin	29	4	-3	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203791	xmax	28	4	-4	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203791	cmax	29	4	-5	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203791	tableoid	26	4	-6	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203794	chunk_id	26	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203794	chunk_seq	23	4	2	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203794	chunk_data	17	-1	3	-1	0	false	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203794	ctid	27	6	-1	-1	0	false	s	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203794	xmin	28	4	-2	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203794	cmin	29	4	-3	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203794	xmax	28	4	-4	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203794	cmax	29	4	-5	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203794	tableoid	26	4	-6	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203795	chunk_id	26	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203795	chunk_seq	23	4	2	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_index	203795	203794	2	2	true	false	true	false	true	false	true	false	true	true	false	1 2	0 0	1981 1978	0 0	\N	\N
++	pg_type	203799	alter_identity	2200	10	-1	false	c	C	false	true	,	203797	0	0	203798	2290	2291	2402	2403	0	0	0	d	x	false	0	-1	0	0	\N	\N	\N
++	pg_type	203798	_alter_identity	2200	10	-1	false	b	A	false	true	,	0	6179	203799	0	750	751	2400	2401	0	0	3816	d	x	false	0	-1	0	0	\N	\N	\N
++	pg_class	203796	alter_identity_a_seq	2200	0	0	10	0	203796	0	1	1	0	0	0	false	false	p	S	3	0	false	false	false	false	false	true	n	false	0	0	0	\N	\N	\N
++	pg_class	203801	pg_toast_203797	99	0	0	10	2	203801	0	0	-1	0	0	0	true	false	p	t	3	0	false	false	false	false	false	true	n	false	0	108812	1	\N	\N	\N
++	pg_class	203802	pg_toast_203797_index	99	0	0	10	403	203802	0	1	0	0	0	0	false	false	p	i	2	0	false	false	false	false	false	true	n	false	0	0	0	\N	\N	\N
++	pg_class	203797	alter_identity	2200	203799	0	10	2	203797	0	0	-1	0	0	203801	false	false	p	r	2	0	false	false	false	false	false	true	d	false	0	108812	1	\N	\N	\N
++	pg_attribute	203796	last_value	20	8	1	-1	0	true	d	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203796	log_cnt	20	8	2	-1	0	true	d	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203796	is_called	16	1	3	-1	0	true	c	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203796	ctid	27	6	-1	-1	0	false	s	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203796	xmin	28	4	-2	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203796	cmin	29	4	-3	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203796	xmax	28	4	-4	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203796	cmax	29	4	-5	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203796	tableoid	26	4	-6	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203797	a	23	4	1	-1	0	true	i	p		true	false	false	a		false	true	0	0	\N	\N	{pg_attver=1646512576}	\N	\N
++	pg_attribute	203797	b	25	-1	2	-1	0	false	i	x		false	false	false			false	true	0	100	\N	\N	{pg_attver=1646512576}	\N	\N
++	pg_attribute	203797	ctid	27	6	-1	-1	0	false	s	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203797	xmin	28	4	-2	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203797	cmin	29	4	-3	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203797	xmax	28	4	-4	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203797	cmax	29	4	-5	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203797	tableoid	26	4	-6	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203801	chunk_id	26	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203801	chunk_seq	23	4	2	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203801	chunk_data	17	-1	3	-1	0	false	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203801	ctid	27	6	-1	-1	0	false	s	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203801	xmin	28	4	-2	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203801	cmin	29	4	-3	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203801	xmax	28	4	-4	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203801	cmax	29	4	-5	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203801	tableoid	26	4	-6	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203802	chunk_id	26	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203802	chunk_seq	23	4	2	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_constraint	203800	alter_identity_a_not_null	2200	n	false	false	true	true	203797	0	0	0	0	 	 	 	true	0	false	false	{1}	\N	\N	\N	\N	\N	\N	\N
++	pg_index	203802	203801	2	2	true	false	true	false	true	false	true	false	true	true	false	1 2	0 0	1981 1978	0 0	\N	\N
++	pg_depend	1259	203796	0	1259	203797	1	i
++	pg_type	203805	alter_parted	2200	10	-1	false	c	C	false	true	,	203803	0	0	203804	2290	2291	2402	2403	0	0	0	d	x	false	0	-1	0	0	\N	\N	\N
++	pg_type	203804	_alter_parted	2200	10	-1	false	b	A	false	true	,	0	6179	203805	0	750	751	2400	2401	0	0	3816	d	x	false	0	-1	0	0	\N	\N	\N
++	pg_class	203803	alter_parted	2200	203805	0	10	0	0	0	0	-1	0	0	0	false	false	p	p	2	0	false	false	false	false	false	true	d	false	0	0	0	\N	\N	\N
++	pg_attribute	203803	a	23	4	1	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	{pg_attver=1646525224}	\N	\N
++	pg_attribute	203803	b	25	-1	2	-1	0	false	i	x		false	false	false			false	true	0	100	\N	\N	{pg_attver=1646525224}	\N	\N
++	pg_attribute	203803	ctid	27	6	-1	-1	0	false	s	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203803	xmin	28	4	-2	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203803	cmin	29	4	-3	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203803	xmax	28	4	-4	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203803	cmax	29	4	-5	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203803	tableoid	26	4	-6	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_constraint	203806	alter_parted_a_not_null	2200	n	false	false	true	true	203803	0	0	0	0	 	 	 	true	0	false	false	{1}	\N	\N	\N	\N	\N	\N	\N
++	pg_partitioned_table	203803	r	1	0	1	1978	0	\N
++	pg_type	203809	alter_part	2200	10	-1	false	c	C	false	true	,	203807	0	0	203808	2290	2291	2402	2403	0	0	0	d	x	false	0	-1	0	0	\N	\N	\N
++	pg_type	203808	_alter_part	2200	10	-1	false	b	A	false	true	,	0	6179	203809	0	750	751	2400	2401	0	0	3816	d	x	false	0	-1	0	0	\N	\N	\N
+-	pg_class	203803	alter_parted	2200	203805	0	10	0	0	0	0	-1	0	0	0	false	false	p	p	2	0	false	false	false	false	false	true	d	false	0	0	0	\N	\N	\N
++	pg_class	203803	alter_parted	2200	203805	0	10	0	0	0	0	-1	0	0	0	false	false	p	p	2	0	false	false	true	false	false	true	d	false	0	0	0	\N	\N	\N
++	pg_class	203811	pg_toast_203807	99	0	0	10	2	203811	0	0	-1	0	0	0	true	false	p	t	3	0	false	false	false	false	false	true	n	false	0	108814	1	\N	\N	\N
++	pg_class	203812	pg_toast_203807_index	99	0	0	10	403	203812	0	1	0	0	0	0	false	false	p	i	2	0	false	false	false	false	false	true	n	false	0	0	0	\N	\N	\N
++	pg_class	203807	alter_part	2200	203809	0	10	2	203807	0	0	-1	0	0	203811	false	false	p	r	2	0	false	false	false	false	false	true	d	true	0	108814	1	\N	\N	{PARTITIONBOUNDSPEC :strategy 114 :is_default false :modulus 0 :remainder 0 :listdatums () :lowerdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:0} :location -1}) :upperdatums ({PARTITIONRANGEDATUM :kind 0 :value {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:10} :location -1}) :location -1}
++	pg_attribute	203807	a	23	4	1	-1	0	true	i	p		true	false	false			false	false	1	0	\N	\N	{pg_attver=1646531296}	\N	\N
++	pg_attribute	203807	b	25	-1	2	-1	0	false	i	x		false	false	false			false	false	1	100	\N	\N	{pg_attver=1646531296}	\N	\N
++	pg_attribute	203807	ctid	27	6	-1	-1	0	false	s	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203807	xmin	28	4	-2	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203807	cmin	29	4	-3	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203807	xmax	28	4	-4	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203807	cmax	29	4	-5	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203807	tableoid	26	4	-6	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203811	chunk_id	26	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203811	chunk_seq	23	4	2	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203811	chunk_data	17	-1	3	-1	0	false	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203811	ctid	27	6	-1	-1	0	false	s	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203811	xmin	28	4	-2	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203811	cmin	29	4	-3	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203811	xmax	28	4	-4	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203811	cmax	29	4	-5	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203811	tableoid	26	4	-6	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203812	chunk_id	26	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203812	chunk_seq	23	4	2	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_constraint	203810	alter_parted_a_not_null	2200	n	false	false	true	true	203807	0	0	0	0	 	 	 	false	1	false	false	{1}	\N	\N	\N	\N	\N	\N	\N
++	pg_index	203812	203811	2	2	true	false	true	false	true	false	true	false	true	true	false	1 2	0 0	1981 1978	0 0	\N	\N
++	pg_inherits	203807	203803	1	false
++	pg_class	203814	alter_part_a_idx	2200	0	0	10	403	203814	0	1	0	0	0	0	false	false	p	i	1	0	false	false	false	false	false	true	n	true	0	0	0	\N	\N	\N
++	pg_class	203813	alter_parted_idx	2200	0	0	10	403	0	0	0	0	0	0	0	false	false	p	I	1	0	false	false	true	false	false	true	n	false	0	0	0	\N	\N	\N
++	pg_attribute	203813	a	23	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_attribute	203814	a	23	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_index	203813	203803	1	1	false	false	false	false	true	false	true	false	true	true	false	1	0	1978	0	\N	\N
++	pg_index	203814	203807	1	1	false	false	false	false	true	false	true	false	true	true	false	1	0	1978	0	\N	\N
++	pg_inherits	203814	203813	1	false
++	pg_class	203815	alter_plain_idx	2200	0	0	10	403	203815	0	1	0	0	0	0	false	false	p	i	1	0	false	false	false	false	false	true	n	false	0	0	0	\N	\N	\N
++	pg_attribute	203815	a	23	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
++	pg_index	203815	203791	1	1	false	false	false	false	true	false	true	false	true	true	false	1	0	1978	0	\N	\N
++	pg_class	203816	alter_plain_key	2200	0	0	10	403	203816	0	1	0	0	0	0	false	false	p	i	1	0	false	false	false	false	false	true	n	false	0	0	0	\N	\N	\N
++	pg_attribute	203816	b	25	-1	1	-1	0	false	i	x		false	false	false			false	true	0	100	\N	\N	\N	\N	\N
++	pg_index	203816	203791	1	1	true	false	false	false	true	false	true	false	true	true	false	2	100	3126	0	\N	\N
++	pg_type	203819	alter_view	2200	10	-1	false	c	C	false	true	,	203817	0	0	203818	2290	2291	2402	2403	0	0	0	d	x	false	0	-1	0	0	\N	\N	\N
++	pg_type	203818	_alter_view	2200	10	-1	false	b	A	false	true	,	0	6179	203819	0	750	751	2400	2401	0	0	3816	d	x	false	0	-1	0	0	\N	\N	\N
++	pg_class	203817	alter_view	2200	203819	0	10	0	0	0	0	-1	0	0	0	false	false	p	v	1	0	true	false	false	false	false	true	n	false	0	0	0	\N	\N	\N
++	pg_attribute	203817	a	23	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	{pg_attver=1646555280}	\N	\N
++	pg_rewrite	203820	_RETURN	203817	1	O	true	<>	({QUERY :commandType 1 :querySource 0 :canSetTag true :utilityStmt <> :resultRelation 0 :hasAggs false :hasWindowFuncs false :hasTargetSRFs false :hasSubLinks false :hasDistinctOn false :hasRecursive false :hasModifyingCTE false :hasForUpdate false :hasRowSecurity false :hasGroupRTE false :isReturn false :cteList () :rtable ({RANGETBLENTRY :alias <> :eref {ALIAS :aliasname "alter_plain" :colnames ("a" "b" "r")} :rtekind 0 :relid 203791 :inh true :relkind 114 :rellockmode 1 :perminfoindex 1 :tablesample <> :subquery <> :security_barrier false :jointype 0 :joinmergedcols 0 :joinaliasvars () :joinleftcols () :joinrightcols () :join_using_alias <> :functions () :funcordinality false :tablefunc <> :values_lists () :ctename <> :ctelevelsup 0 :self_reference false :coltypes () :coltypmods () :colcollations () :enrname <> :enrtuples 0 :groupexprs () :lateral false :inFromCl true :securityQuals ()}) :rteperminfos ({RTEPERMISSIONINFO :relid 203791 :inh true :requiredPerms 2 :checkAsUser 0 :selectedCols (b 8) :insertedCols (b) :updatedCols (b)}) :jointree {FROMEXPR :fromlist ({RANGETBLREF :rtindex 1}) :quals <>} :mergeActionList () :mergeTargetRelation 0 :mergeJoinCondition <> :targetList ({TARGETENTRY :expr {VAR :varno 1 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 1 :varattnosyn 1 :location -1} :resno 1 :resname "a" :ressortgroupref 0 :resorigtbl 203791 :resorigcol 1 :resjunk false}) :override 0 :onConflict <> :returningOldAlias <> :returningNewAlias <> :returningList () :groupClause () :groupDistinct false :groupingSets () :havingQual <> :windowClause () :distinctClause () :sortClause () :limitOffset <> :limitCount <> :limitOption 0 :rowMarks () :setOperations <> :constraintDeps () :withCheckOptions () :stmt_location -1 :stmt_len -1})
+?	alter table alter_plain alter column z type int8	42703\0column "z" of relation "alter_plain" does not exist\0\0\0
+?	alter table alter_plain alter column a type int8 using z + 1	42703\0column "z" does not exist\0\0\056
+?	alter table alter_plain alter column a type int8 using sum(a)	42803\0aggregate functions are not allowed in transform expressions\0\0\056
+?	alter table alter_plain alter column a type int8 using (select 1)	0A000\0cannot use subquery in transform expression\0\0\056
+?	alter table alter_plain alter column z add generated always as identity	42703\0column "z" of relation "alter_plain" does not exist\0\0\0
+?	alter table alter_plain alter column z set generated always	42703\0column "z" of relation "alter_plain" does not exist\0\0\0
+?	alter table alter_plain alter column z set increment by 2	42703\0column "z" of relation "alter_plain" does not exist\0\0\0
+?	alter table alter_plain add column c serial[]	0A000\0array of serial is not implemented\0\0\038
+?	alter table alter_plain add column c int4 null not null	42601\0conflicting NULL/NOT NULL declarations for column "c" of table "alter_plain"\0\0\048
+?	alter table alter_plain add column c int4 default 1 default 2	42601\0multiple default values specified for column "c" of table "alter_plain"\0\0\053
+?	alter table alter_plain add column c int4 primary key primary key	42P16\0multiple primary keys for table "alter_plain" are not allowed\0\0\055
+?	alter table alter_plain add primary key (a, a)	42701\0column "a" appears twice in primary key constraint\0\0\029
+?	alter table alter_plain add unique (a, b, a)	42701\0column "a" appears twice in unique constraint\0\0\029
+?	alter table alter_plain add unique (a, b without overlaps)	42804\0column "b" in WITHOUT OVERLAPS is not a range or multirange type\0\0\029
+?	alter table alter_plain add unique (r without overlaps)	42601\0constraint using WITHOUT OVERLAPS needs at least two columns\0\0\0
+?	alter table alter_plain add column c int4 collate "C"	42804\0collations are not supported by type integer\0\0\043
+?	alter table alter_plain add constraint k primary key using index nope	42704\0index "nope" does not exist\0\0\029
+?	alter table alter_plain add constraint k unique using index alter_plain_idx	42809\0"alter_plain_idx" is not a unique index\0Cannot create a primary key or unique constraint using such an index.\0\029
+?	alter table alter_plain add constraint k primary key using index alter_parted_idx	55000\0index "alter_parted_idx" does not belong to table "alter_plain"\0\0\029
+?	alter table alter_parted add constraint n not null b no inherit	0A000\0not-null constraints on partitioned tables cannot be NO INHERIT\0\0\0
+?	alter table alter_parted add column c int4 not null no inherit	0A000\0not-null constraints on partitioned tables cannot be NO INHERIT\0\0\0
+?	alter table alter_plain add exclude using gist (z with =) where (nope > 1)	42703\0column "nope" does not exist\0\0\066
+?	alter table alter_plain add exclude using btree ((sum(a)) with =)	42803\0aggregate functions are not allowed in index expressions\0\0\051
+?	alter table alter_identity alter column a type nope	42704\0type "nope" does not exist\0\0\048
+?	alter table alter_plain add column c int4 generated always as identity default 3	42601\0both default and identity specified for column "c" of table "alter_plain"\0\0\072
+?	alter table alter_plain add column c int4 generated always as (a) stored generated always as identity	42601\0both identity and generation expression specified for column "c" of table "alter_plain"\0\0\074

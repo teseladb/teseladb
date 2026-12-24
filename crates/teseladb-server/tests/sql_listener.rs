@@ -2,7 +2,7 @@
 //! rules of the clients' port (`requireTLS` refuses a start in clear, `allowTLS` takes it), binds SCRAM-SHA-256-PLUS to
 //! the certificate it serves, signs users in with the credentials of the drivers' port, runs statements as the `sql`
 //! command (`0A000` with `sqlEnabled` off), cuts a statement on a cancellation, counts its connections in
-//! `--maxConns` and does not open without a configuration (`--sql-port 0`). The options and `teseladb dev`'s ports
+//! `--maxConns` and does not open without a configuration (`--bi-port 0`). The options and `teseladb dev`'s ports
 //! are in `tests/cli.rs` and in `src/dev.rs`.
 #![cfg(target_os = "linux")]
 

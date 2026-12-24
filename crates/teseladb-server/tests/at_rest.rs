@@ -297,6 +297,8 @@ fn an_insecure_start_with_encryption_needs_a_key_file() {
         "0",
         "--sql-port",
         "0",
+        "--bi-port",
+        "0",
         "--flight-port",
         "0",
     ]

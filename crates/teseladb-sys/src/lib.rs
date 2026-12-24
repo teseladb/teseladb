@@ -18,6 +18,7 @@ pub mod deep_stack;
 /// Safe forms of the engine's DMA file operations (023 FR-010).
 pub mod dma;
 pub mod host;
+pub mod host_name;
 mod linux;
 /// Model files mapped read-only, paged in and locked in memory (026 FR-014).
 pub mod model_map;

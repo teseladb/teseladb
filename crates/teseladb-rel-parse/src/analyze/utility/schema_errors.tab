@@ -1,0 +1,7 @@
+create schema sx create table sy.t (a int4)	42P15	CREATE specifies a schema (sy) different from the one being created (sx)	31
+create schema sx create temp table t (a int4)	42P16	cannot create temporary relation in non-temporary schema	36
+create schema sx create view sy.v as select 1	42P15	CREATE specifies a schema (sy) different from the one being created (sx)	30
+create schema sx create index on sy.t (a)	42P15	CREATE specifies a schema (sy) different from the one being created (sx)	34
+create schema sx create sequence sy.q	42P15	CREATE specifies a schema (sy) different from the one being created (sx)	34
+create schema sx create table t (a int4 deferrable)	42601	misplaced DEFERRABLE clause	41
+create schema sx create table t (a int4 references t initially deferred not deferrable)	42601	constraint declared INITIALLY DEFERRED must be DEFERRABLE	73

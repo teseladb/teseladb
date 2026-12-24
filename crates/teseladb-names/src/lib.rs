@@ -3,6 +3,7 @@
 //! names them through these constants, and test data through [`expand`].
 #![forbid(unsafe_code)]
 
+pub mod rel;
 pub mod sql_wire_types;
 
 /// The name a router presents itself by: process name, presentation mode and `config` collection.

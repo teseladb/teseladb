@@ -131,6 +131,8 @@ const TRANSFER_EVERY: Nanos = Nanos::from_secs(1);
 const COPY_FETCH: Nanos = Nanos::from_secs(3);
 /// The longest the encoder takes with a text.
 const MAX_EMBED_DELAY_MS: u64 = 2_000;
+/// How long a run is before it owes the answers of its indexes: a node first brings the model, and they come after.
+const FIRST_ANSWERS: Nanos = Nanos::from_secs(5);
 /// The `maxTimeMS` of a search: past it, one whose ranges have not embedded up to its mark answers
 /// the error of an indexer that lags (026 FR-042).
 const MAX_TIME: Nanos = Nanos::from_secs(8);
@@ -1256,12 +1258,13 @@ impl Workload for EmbedWorkload {
             return Err(Violation::liveness(embed::NAME, "no derived write applied"));
         }
         // Without faults the inference threads never fail: the graph index answers searches and
-        // reranks what they found (026 T330).
-        if w.inference_faults.failed == 0.0 && self.reranks.is_empty() {
+        // reranks what they found (026 T330). A run shorter than what the index takes to be there owes none.
+        let owed = w.now() >= FIRST_ANSWERS && w.inference_faults.failed == 0.0;
+        if owed && self.reranks.is_empty() {
             return Err(Violation::liveness(embed::NAME, "no $rerank answered"));
         }
         // And the sparse index answers searches with their fusion (026 T351).
-        if w.inference_faults.failed == 0.0 && self.sparse_logs.is_empty() {
+        if owed && self.sparse_logs.is_empty() {
             return Err(Violation::liveness(embed::NAME, "no sparse search answered"));
         }
         self.check_searches()

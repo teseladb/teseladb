@@ -1,0 +1,114 @@
+_pg_aggregate	11	10	-1	0	b	A	0	1	,		6179	pg_aggregate	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_am	11	10	-1	0	b	A	0	1	,		6179	pg_am	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_amop	11	10	-1	0	b	A	0	1	,		6179	pg_amop	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_amproc	11	10	-1	0	b	A	0	1	,		6179	pg_amproc	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_attrdef	11	10	-1	0	b	A	0	1	,		6179	pg_attrdef	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_auth_members	11	10	-1	0	b	A	0	1	,		6179	pg_auth_members	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_authid	11	10	-1	0	b	A	0	1	,		6179	pg_authid	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_cast	11	10	-1	0	b	A	0	1	,		6179	pg_cast	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_collation	11	10	-1	0	b	A	0	1	,		6179	pg_collation	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_constraint	11	10	-1	0	b	A	0	1	,		6179	pg_constraint	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_conversion	11	10	-1	0	b	A	0	1	,		6179	pg_conversion	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_database	11	10	-1	0	b	A	0	1	,		6179	pg_database	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_db_role_setting	11	10	-1	0	b	A	0	1	,		6179	pg_db_role_setting	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_default_acl	11	10	-1	0	b	A	0	1	,		6179	pg_default_acl	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_depend	11	10	-1	0	b	A	0	1	,		6179	pg_depend	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_description	11	10	-1	0	b	A	0	1	,		6179	pg_description	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_enum	11	10	-1	0	b	A	0	1	,		6179	pg_enum	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_event_trigger	11	10	-1	0	b	A	0	1	,		6179	pg_event_trigger	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_extension	11	10	-1	0	b	A	0	1	,		6179	pg_extension	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_foreign_data_wrapper	11	10	-1	0	b	A	0	1	,		6179	pg_foreign_data_wrapper	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_foreign_server	11	10	-1	0	b	A	0	1	,		6179	pg_foreign_server	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_foreign_table	11	10	-1	0	b	A	0	1	,		6179	pg_foreign_table	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_index	11	10	-1	0	b	A	0	1	,		6179	pg_index	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_inherits	11	10	-1	0	b	A	0	1	,		6179	pg_inherits	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_init_privs	11	10	-1	0	b	A	0	1	,		6179	pg_init_privs	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_language	11	10	-1	0	b	A	0	1	,		6179	pg_language	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_largeobject	11	10	-1	0	b	A	0	1	,		6179	pg_largeobject	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_largeobject_metadata	11	10	-1	0	b	A	0	1	,		6179	pg_largeobject_metadata	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_namespace	11	10	-1	0	b	A	0	1	,		6179	pg_namespace	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_opclass	11	10	-1	0	b	A	0	1	,		6179	pg_opclass	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_operator	11	10	-1	0	b	A	0	1	,		6179	pg_operator	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_opfamily	11	10	-1	0	b	A	0	1	,		6179	pg_opfamily	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_parameter_acl	11	10	-1	0	b	A	0	1	,		6179	pg_parameter_acl	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_partitioned_table	11	10	-1	0	b	A	0	1	,		6179	pg_partitioned_table	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_policy	11	10	-1	0	b	A	0	1	,		6179	pg_policy	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_publication	11	10	-1	0	b	A	0	1	,		6179	pg_publication	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_publication_namespace	11	10	-1	0	b	A	0	1	,		6179	pg_publication_namespace	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_publication_rel	11	10	-1	0	b	A	0	1	,		6179	pg_publication_rel	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_range	11	10	-1	0	b	A	0	1	,		6179	pg_range	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_replication_origin	11	10	-1	0	b	A	0	1	,		6179	pg_replication_origin	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_rewrite	11	10	-1	0	b	A	0	1	,		6179	pg_rewrite	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_seclabel	11	10	-1	0	b	A	0	1	,		6179	pg_seclabel	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_sequence	11	10	-1	0	b	A	0	1	,		6179	pg_sequence	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_shdepend	11	10	-1	0	b	A	0	1	,		6179	pg_shdepend	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_shdescription	11	10	-1	0	b	A	0	1	,		6179	pg_shdescription	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_shseclabel	11	10	-1	0	b	A	0	1	,		6179	pg_shseclabel	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_statistic	11	10	-1	0	b	A	0	1	,		6179	pg_statistic	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_statistic_ext	11	10	-1	0	b	A	0	1	,		6179	pg_statistic_ext	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_statistic_ext_data	11	10	-1	0	b	A	0	1	,		6179	pg_statistic_ext_data	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_subscription	11	10	-1	0	b	A	0	1	,		6179	pg_subscription	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_subscription_rel	11	10	-1	0	b	A	0	1	,		6179	pg_subscription_rel	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_tablespace	11	10	-1	0	b	A	0	1	,		6179	pg_tablespace	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_transform	11	10	-1	0	b	A	0	1	,		6179	pg_transform	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_trigger	11	10	-1	0	b	A	0	1	,		6179	pg_trigger	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_ts_config	11	10	-1	0	b	A	0	1	,		6179	pg_ts_config	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_ts_config_map	11	10	-1	0	b	A	0	1	,		6179	pg_ts_config_map	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_ts_dict	11	10	-1	0	b	A	0	1	,		6179	pg_ts_dict	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_ts_parser	11	10	-1	0	b	A	0	1	,		6179	pg_ts_parser	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_ts_template	11	10	-1	0	b	A	0	1	,		6179	pg_ts_template	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+_pg_user_mapping	11	10	-1	0	b	A	0	1	,		6179	pg_user_mapping	-	750	751	2400	2401	0	0	3816	d	x	0	0	-1	0	0
+pg_aggregate	11	10	-1	0	c	C	0	1	,	pg_aggregate	0	-	_pg_aggregate	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_am	11	10	-1	0	c	C	0	1	,	pg_am	0	-	_pg_am	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_amop	11	10	-1	0	c	C	0	1	,	pg_amop	0	-	_pg_amop	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_amproc	11	10	-1	0	c	C	0	1	,	pg_amproc	0	-	_pg_amproc	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_attrdef	11	10	-1	0	c	C	0	1	,	pg_attrdef	0	-	_pg_attrdef	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_cast	11	10	-1	0	c	C	0	1	,	pg_cast	0	-	_pg_cast	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_collation	11	10	-1	0	c	C	0	1	,	pg_collation	0	-	_pg_collation	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_constraint	11	10	-1	0	c	C	0	1	,	pg_constraint	0	-	_pg_constraint	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_conversion	11	10	-1	0	c	C	0	1	,	pg_conversion	0	-	_pg_conversion	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_db_role_setting	11	10	-1	0	c	C	0	1	,	pg_db_role_setting	0	-	_pg_db_role_setting	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_default_acl	11	10	-1	0	c	C	0	1	,	pg_default_acl	0	-	_pg_default_acl	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_depend	11	10	-1	0	c	C	0	1	,	pg_depend	0	-	_pg_depend	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_description	11	10	-1	0	c	C	0	1	,	pg_description	0	-	_pg_description	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_enum	11	10	-1	0	c	C	0	1	,	pg_enum	0	-	_pg_enum	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_event_trigger	11	10	-1	0	c	C	0	1	,	pg_event_trigger	0	-	_pg_event_trigger	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_extension	11	10	-1	0	c	C	0	1	,	pg_extension	0	-	_pg_extension	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_foreign_data_wrapper	11	10	-1	0	c	C	0	1	,	pg_foreign_data_wrapper	0	-	_pg_foreign_data_wrapper	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_foreign_server	11	10	-1	0	c	C	0	1	,	pg_foreign_server	0	-	_pg_foreign_server	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_foreign_table	11	10	-1	0	c	C	0	1	,	pg_foreign_table	0	-	_pg_foreign_table	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_index	11	10	-1	0	c	C	0	1	,	pg_index	0	-	_pg_index	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_inherits	11	10	-1	0	c	C	0	1	,	pg_inherits	0	-	_pg_inherits	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_init_privs	11	10	-1	0	c	C	0	1	,	pg_init_privs	0	-	_pg_init_privs	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_language	11	10	-1	0	c	C	0	1	,	pg_language	0	-	_pg_language	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_largeobject	11	10	-1	0	c	C	0	1	,	pg_largeobject	0	-	_pg_largeobject	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_largeobject_metadata	11	10	-1	0	c	C	0	1	,	pg_largeobject_metadata	0	-	_pg_largeobject_metadata	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_namespace	11	10	-1	0	c	C	0	1	,	pg_namespace	0	-	_pg_namespace	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_opclass	11	10	-1	0	c	C	0	1	,	pg_opclass	0	-	_pg_opclass	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_operator	11	10	-1	0	c	C	0	1	,	pg_operator	0	-	_pg_operator	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_opfamily	11	10	-1	0	c	C	0	1	,	pg_opfamily	0	-	_pg_opfamily	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_partitioned_table	11	10	-1	0	c	C	0	1	,	pg_partitioned_table	0	-	_pg_partitioned_table	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_policy	11	10	-1	0	c	C	0	1	,	pg_policy	0	-	_pg_policy	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_publication	11	10	-1	0	c	C	0	1	,	pg_publication	0	-	_pg_publication	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_publication_namespace	11	10	-1	0	c	C	0	1	,	pg_publication_namespace	0	-	_pg_publication_namespace	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_publication_rel	11	10	-1	0	c	C	0	1	,	pg_publication_rel	0	-	_pg_publication_rel	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_range	11	10	-1	0	c	C	0	1	,	pg_range	0	-	_pg_range	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_replication_origin	11	10	-1	0	c	C	0	1	,	pg_replication_origin	0	-	_pg_replication_origin	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_rewrite	11	10	-1	0	c	C	0	1	,	pg_rewrite	0	-	_pg_rewrite	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_seclabel	11	10	-1	0	c	C	0	1	,	pg_seclabel	0	-	_pg_seclabel	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_sequence	11	10	-1	0	c	C	0	1	,	pg_sequence	0	-	_pg_sequence	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_shdepend	11	10	-1	0	c	C	0	1	,	pg_shdepend	0	-	_pg_shdepend	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_shdescription	11	10	-1	0	c	C	0	1	,	pg_shdescription	0	-	_pg_shdescription	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_statistic	11	10	-1	0	c	C	0	1	,	pg_statistic	0	-	_pg_statistic	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_statistic_ext	11	10	-1	0	c	C	0	1	,	pg_statistic_ext	0	-	_pg_statistic_ext	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_statistic_ext_data	11	10	-1	0	c	C	0	1	,	pg_statistic_ext_data	0	-	_pg_statistic_ext_data	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_subscription_rel	11	10	-1	0	c	C	0	1	,	pg_subscription_rel	0	-	_pg_subscription_rel	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_tablespace	11	10	-1	0	c	C	0	1	,	pg_tablespace	0	-	_pg_tablespace	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_transform	11	10	-1	0	c	C	0	1	,	pg_transform	0	-	_pg_transform	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_trigger	11	10	-1	0	c	C	0	1	,	pg_trigger	0	-	_pg_trigger	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_ts_config	11	10	-1	0	c	C	0	1	,	pg_ts_config	0	-	_pg_ts_config	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_ts_config_map	11	10	-1	0	c	C	0	1	,	pg_ts_config_map	0	-	_pg_ts_config_map	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_ts_dict	11	10	-1	0	c	C	0	1	,	pg_ts_dict	0	-	_pg_ts_dict	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_ts_parser	11	10	-1	0	c	C	0	1	,	pg_ts_parser	0	-	_pg_ts_parser	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_ts_template	11	10	-1	0	c	C	0	1	,	pg_ts_template	0	-	_pg_ts_template	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0
+pg_user_mapping	11	10	-1	0	c	C	0	1	,	pg_user_mapping	0	-	_pg_user_mapping	2290	2291	2402	2403	0	0	0	d	x	0	0	-1	0	0

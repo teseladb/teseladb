@@ -94,6 +94,7 @@ impl RangeHost {
             columns: None,
             prune: None,
             keep: None,
+            rows: None,
         };
         self.reqs.insert(id, Req::Get(req));
         self.step(core, id, now);

@@ -1,4 +1,4 @@
-//! The port of the BI tools (025 FR-070, FR-071, FR-079): `--sql-port` (27300) on the addresses of `--sql-bind`, with
+//! The port of the BI tools (025 FR-070, FR-071, FR-079): `--bi-port` (27300) on the addresses of `--sql-bind`, with
 //! the version 3 of the protocol the BI tools speak as `teseladb-sqlwire`'s state machine. A connection is a task of the
 //! shard that accepted it, as every port of the node (023 FR-022); its statements run in engine threads of that shard
 //! ([`crate::engine_jobs`]) as the `sql` command of the drivers' port ([`super::bi`]).
@@ -39,7 +39,7 @@ use crate::rest_executor::NodeExecutor;
 use crate::shard_port::{bounded, packet};
 use crate::tls_port::{TlsMode, TlsPort};
 
-/// The default `--sql-port`.
+/// The default `--bi-port`.
 pub const DEFAULT_SQL_PORT: u16 = 27_300;
 /// The name of the port in its errors.
 pub const PORT_NAME: &str = "SQL port";
@@ -57,7 +57,7 @@ const OUTPUT: usize = 8 << 10;
 /// What the port of the BI tools needs.
 #[derive(Clone, Debug)]
 pub struct SqlPortConfig {
-    /// Addresses to listen on (`--sql-bind` with `--sql-port`).
+    /// Addresses to listen on (`--sql-bind` with `--bi-port`).
     pub addrs: Vec<SocketAddr>,
     /// TLS: the clients' port's (`None` with `--insecure`, which takes plain connections only).
     pub tls: Option<TlsPort>,

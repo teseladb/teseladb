@@ -25,6 +25,7 @@ use teseladb_raft::Role;
 use teseladb_types::{GroupId, Nanos, NodeId};
 
 use crate::ack::{AckWhen, WriteConcern, ack_when, acked};
+use crate::changed::ChangedScan;
 use crate::checksum::{CHECKSUM_EVERY_MS, Computer, Rebuild, Report, Tally};
 use crate::command::{Command, DedupKey, Put};
 use crate::dedup;
@@ -39,17 +40,20 @@ use crate::tscache::TsCache;
 
 mod archive;
 mod barrier;
+mod by_columns;
 mod closed;
 mod feed;
 mod fence;
 mod merge;
 mod purge;
 mod recount;
+mod rows;
 mod split;
 mod txn;
 mod write;
 
 pub use barrier::BarrierReq;
+pub use by_columns::{RowsScan, next_key};
 pub use feed::{ChangesReq, STREAM_HOLD};
 pub use fence::FenceOutcome;
 pub use merge::MergeSource;
@@ -268,6 +272,11 @@ pub enum Reply {
     /// its rows and its batches of documents as columns, in key order, with the documents the
     /// reader's filter ruled out between them counted and not given.
     Pieces(Vec<crate::push::Piece>),
+    /// What a program made of the rows of a scan (032 FR-008).
+    Pushed(crate::pushdown::Page),
+    /// The rows of SQL that changed since a mark (032 `Kv::changes`); `None` when the range no longer has the history from
+    /// it on, or it is above the mark of the read.
+    Changed(Option<crate::changed::ChangedPage>),
     /// A transaction's intents written, or resolved, at mark `ts` (008).
     Intents {
         /// Mark of the entry.
@@ -282,6 +291,8 @@ pub enum Reply {
     },
     /// A transaction's record after `EndTxn` or `PushTxn` (008).
     Record(crate::intents::TxnRecord),
+    /// The answer to a request of the rows of SQL (033).
+    Rows(Box<crate::rows::RowReply>),
     /// What a change stream reads of the range (014): the versions of `(from, to]`, `to` at or
     /// below the closed mark, and the oldest intent pending there.
     Changes {
@@ -310,6 +321,8 @@ pub(crate) struct Leader {
     latches: Latches,
     /// The locks of the transactions that hold their writes until the commit (008 FR-022).
     pub(crate) locks: crate::locks::LockTable,
+    /// What it keeps for the rows of SQL (033).
+    rows: rows::LeaderRows,
     cache: TsCache,
     /// The round of purging idempotence records (FR-011).
     purge: Purge,
@@ -351,6 +364,13 @@ pub(crate) struct Leader {
     /// answer leaves (005 FR-031): a scan outside the core that begins afterwards reads a view
     /// that applied it.
     pub(crate) answered: Arc<AtomicU64>,
+    /// The transactional entries it proposed and the range has not applied, oldest first: the index each took in
+    /// the log and its mark (005 FR-044). A view lacks them, and serves no command's mark at or above the first.
+    pub(crate) txn_pending: std::collections::VecDeque<(u64, Hlc)>,
+    /// How many transactional entries it set out to propose, raised before each takes its mark: a view published
+    /// with none pending holds every one at or below a command's mark while the count stands where the view saw it
+    /// ([`crate::view::RangeView::holds_transactions_at`]).
+    pub(crate) txn_proposed: Arc<AtomicU64>,
     /// Whether the views it published still stand (005 FR-028): withdrawn when a cut takes keys
     /// from the range and when this state goes.
     pub(crate) standing: crate::view::Standing,
@@ -640,6 +660,8 @@ enum GetState {
     Read(Hlc),
     /// Scanning the LSM at its mark: the cursor keeps its place while a block is read.
     Scanning(Box<ScanState>),
+    /// Reading what changed up to its mark.
+    Changed(Hlc, Box<ChangedScan>),
     /// Reading its uncertainty window above its mark before the read (008 FR-008).
     Window(Hlc, Box<Window>),
 }
@@ -686,6 +708,15 @@ pub(crate) struct GetReq {
     /// Which stored documents the reader of a scan in key order keeps (010 FR-027): the answer
     /// is then [`Reply::Pieces`], with or without columns.
     keep: Option<crate::push::RowKeep>,
+    /// How a scan in key order gives the rows of SQL it reads, when it is not one by one (032 FR-008, FR-013).
+    rows: Option<RowsScan>,
+}
+
+impl GetReq {
+    /// The most documents a scan returns.
+    fn limit(&self) -> usize {
+        self.scan.as_ref().map_or(0, |s| s.1)
+    }
 }
 
 /// A read with what its reader knows about transactions (008 FR-003): a point read of `key`, or a
@@ -778,7 +809,7 @@ impl Req {
                     GetState::Core => "confirming the leadership",
                     GetState::Admit(_) => "waiting for latches",
                     GetState::Read(_) => "reading",
-                    GetState::Scanning(_) => "scanning",
+                    GetState::Scanning(_) | GetState::Changed(..) => "scanning",
                     _ => "in another state",
                 };
                 format!("read of range {} {state}, key {}", r.g.0, hex(&r.key))
@@ -895,6 +926,12 @@ fn reading(lsm: &RefCell<Lsm>, q: &GetReq, ts: Hlc) -> GetState {
     match &q.scan {
         Some((end, _)) => {
             let mark = (ts, window_of(q));
+            if let Some(RowsScan::Changed { since }) = q.rows {
+                let marks = (since, mark.0, mark.1);
+                let own = q.view.own.is_some();
+                let scan = ChangedScan::new(lsm, (&q.key, end), marks, own, q.limit());
+                return GetState::Changed(ts, Box::new(scan));
+            }
             let scan = ScanState::new(lsm, (&q.key, end), mark, &q.view, q.backward);
             let scan = match &q.columns {
                 Some(want) => scan.with_columns(want.clone()),
@@ -902,6 +939,10 @@ fn reading(lsm: &RefCell<Lsm>, q: &GetReq, ts: Hlc) -> GetState {
             };
             let scan = match &q.prune {
                 Some(prune) => scan.with_prune(prune.clone()),
+                None => scan,
+            };
+            let scan = match &q.rows {
+                Some(rows) => rows.open(scan),
                 None => scan,
             };
             GetState::Scanning(Box::new(match &q.keep {
@@ -1321,6 +1362,7 @@ impl RangeHost {
             columns: None,
             prune: None,
             keep: None,
+            rows: None,
         };
         self.read(core, req, (true, true), now)
     }
@@ -1356,6 +1398,7 @@ impl RangeHost {
             columns: None,
             prune: None,
             keep: None,
+            rows: None,
         };
         self.read(core, req, (true, true), now)
     }
@@ -1369,14 +1412,27 @@ impl RangeHost {
         now: Nanos,
         wall_ms: u64,
     ) -> ReqId {
-        self.read_spec(core, spec, true, (now, wall_ms))
+        self.read_spec(core, (spec, None), true, (now, wall_ms))
+    }
+
+    /// A scan of rows of SQL in key order, as [`RangeHost::read_with`] reads it, that does not give them one by one (032
+    /// FR-008, FR-013): its answer is [`Reply::Pieces`] or [`Reply::Pushed`]. One from the last key down gives its rows.
+    pub fn scan_rows<S: StateMachine + RangeState>(
+        &mut self,
+        core: &mut MultiRaftCore<S>,
+        (spec, rows): (ReadSpec, RowsScan),
+        now: Nanos,
+        wall_ms: u64,
+    ) -> ReqId {
+        let rows = (spec.scan.is_some() && !spec.backward).then_some(rows);
+        self.read_spec(core, (spec, rows), true, (now, wall_ms))
     }
 
     /// [`RangeHost::read_with`]; `alone` as in [`RangeHost::read`].
     fn read_spec<S: StateMachine + RangeState>(
         &mut self,
         core: &mut MultiRaftCore<S>,
-        spec: ReadSpec,
+        (spec, rows): (ReadSpec, Option<RowsScan>),
         alone: bool,
         (now, wall_ms): (Nanos, u64),
     ) -> ReqId {
@@ -1407,6 +1463,7 @@ impl RangeHost {
             columns: None,
             prune: None,
             keep: None,
+            rows,
         };
         self.read(core, req, (ends_inside, alone), now)
     }
@@ -1454,6 +1511,7 @@ impl RangeHost {
             columns: None,
             prune,
             keep,
+            rows: None,
         };
         self.read(core, req, (ends_inside, true), now)
     }
@@ -1479,7 +1537,10 @@ impl RangeHost {
         for (g, keys) in &keys {
             self.count_load(*g, span_of(keys), now);
         }
-        specs.into_iter().map(|spec| self.read_spec(core, spec, false, (now, wall_ms))).collect()
+        specs
+            .into_iter()
+            .map(|spec| self.read_spec(core, (spec, None), false, (now, wall_ms)))
+            .collect()
     }
 
     /// A scan.
@@ -1556,6 +1617,7 @@ impl RangeHost {
             columns,
             prune,
             keep,
+            rows: None,
         };
         self.read(core, req, (ends_inside, true), now)
     }
@@ -1588,7 +1650,7 @@ impl RangeHost {
             self.step(core, id, now);
             return id;
         }
-        match self.clock_at(&req) {
+        match self.clock_at(core, &req) {
             ClockAt::Reached => self.confirm(core, id, req, now),
             ClockAt::Behind => {
                 self.reqs.insert(id, Req::Get(GetReq { state: GetState::Clock, ..req }));
@@ -1598,13 +1660,29 @@ impl RangeHost {
         id
     }
 
-    /// Where this node's wall clock is against the mark the client gave read `q`, if any: the
-    /// wall clock the core read at the start of this turn (005 FR-032).
-    fn clock_at(&self, q: &GetReq) -> ClockAt {
+    /// Where this node's clocks are against the mark read `q` was given, if any (005 FR-032). The
+    /// mark is reached at or below the wall clock the core read at the start of this turn, and
+    /// also above it once the node's clock reached it while it may give out marks
+    /// ([`MultiRaftCore::clock_reached`]): the read is then at or below the mark a read without
+    /// one would take now, and is served as that one is, after a round of its own confirms the
+    /// leadership (a read at a mark is linearizable) and carries the clock to the voters.
+    ///
+    /// The node's clock runs ahead of its wall clock after a replica of the node wins a term,
+    /// which raises it to the start of that term's read cache, 250 ms above the wall clock
+    /// (FR-005). Every read at a mark the node gave in that time waited for the wall clock to
+    /// pass it: 264 of them 194 ms each in a pass of the one-node load (002, series `s32`), and
+    /// the first reads of a new collection 245 ms each on three nodes (`fresh_cluster.rs`).
+    ///
+    /// A mark above the node's clock, which a client or a faster node gives, waits for the wall
+    /// clock as before: no round carried it, and the next leader's read cache may start below
+    /// it (seed 1069 of `special-collections`).
+    fn clock_at<S: StateMachine>(&self, core: &MultiRaftCore<S>, q: &GetReq) -> ClockAt {
         match q.at {
+            None => ClockAt::Reached,
+            Some(at) if at.physical <= self.wall_ms => ClockAt::Reached,
+            Some(at) if core.clock_reached(at, self.now) => ClockAt::Reached,
             Some(at) if at.physical > self.wall_ms + FUTURE_READ_MS => ClockAt::TooFar,
-            Some(at) if at.physical > self.wall_ms => ClockAt::Behind,
-            Some(_) | None => ClockAt::Reached,
+            Some(_) => ClockAt::Behind,
         }
     }
 
@@ -1894,8 +1972,8 @@ impl RangeHost {
         // the core reads neither the last index of each range nor the clock (FR-084). A mark
         // closed lower only sends more reads at a fixed mark to the core.
         let closing = self.closed_demand.closing(self.views.take_closed_ask(), now);
-        for (g, r) in &self.ranges {
-            let Some(l) = r.leader.as_ref() else { continue };
+        for (g, r) in &mut self.ranges {
+            let Some(l) = r.leader.as_mut() else { continue };
             // A range that splits keeps its view (FR-028, `spec/tla/SplitView.tla`): until its
             // cut is applied it holds all its keys and no write takes the ones it gives away,
             // and the poll that follows the cut publishes the view of the keys it keeps before
@@ -1941,6 +2019,11 @@ impl RangeHost {
                 l.last_closed,
                 now_mark,
             );
+            // The transactional entries the view lacks: those this leader proposed and the range has not applied
+            // (005 FR-044). The count is read after them: this core proposes, so none goes in between.
+            txn::forget_applied(&mut l.txn_pending, applied_index);
+            let txn_floor = l.txn_pending.front().map(|(_, mark)| *mark);
+            let txn_seen = l.txn_proposed.load(Ordering::SeqCst);
             let parts = crate::view::ViewParts {
                 g: *g,
                 term: l.term,
@@ -1958,6 +2041,9 @@ impl RangeHost {
                 applied,
                 applied_index,
                 closed,
+                txn_floor,
+                txn_seen,
+                txn_proposed: Arc::clone(&l.txn_proposed),
                 answered: Arc::clone(&l.answered),
                 resolved: sm.map(RangeState::resolved).unwrap_or_default(),
                 multikey: sm.map(RangeState::multikey).unwrap_or_default(),
@@ -2023,6 +2109,7 @@ impl RangeHost {
             ready,
             latches: Latches::default(),
             locks: crate::locks::LockTable::default(),
+            rows: rows::LeaderRows::default(),
             cache: TsCache::for_lease(lease, CACHE_INTERVALS),
             purge: Purge::Idle(0, None),
             newest_txns: crate::dedup::NewestTxns::default(),
@@ -2042,6 +2129,8 @@ impl RangeHost {
             recount: recount::RecountJob::default(),
             read_outside_at: None,
             answered: Arc::default(),
+            txn_pending: std::collections::VecDeque::new(),
+            txn_proposed: Arc::default(),
             standing: crate::view::Standing::default(),
         });
         let lost: Vec<ReqId> = self
@@ -2051,7 +2140,11 @@ impl RangeHost {
                 Req::Mut(MutReq { g: rg, state: MutState::Latch | MutState::Read(_), .. })
                 | Req::Get(GetReq {
                     g: rg,
-                    state: GetState::Admit(_) | GetState::Read(_) | GetState::Scanning(..),
+                    state:
+                        GetState::Admit(_)
+                        | GetState::Read(_)
+                        | GetState::Scanning(..)
+                        | GetState::Changed(..),
                     ..
                 }) => *rg == g,
                 // A read waiting for the core is answered by the core.
@@ -2094,6 +2187,15 @@ impl RangeHost {
         }
     }
 
+    /// Whether a read at a mark asks what changed since one from which the history is not whole any more, or since one
+    /// after its own.
+    fn is_collected(&self, q: &GetReq, ts: Hlc) -> bool {
+        let Some(RowsScan::Changed { since }) = q.rows else { return false };
+        let handed = self.gc_handed.iter().flatten().find(|(r, _)| *r == q.g).map(|(_, t)| *t);
+        let floor = handed.map_or(q.gc_floor, |t| t.max(q.gc_floor));
+        since.all != ZERO && (since.all < floor || since.all > ts)
+    }
+
     fn step_get<S: StateMachine>(
         &mut self,
         core: &mut MultiRaftCore<S>,
@@ -2108,7 +2210,7 @@ impl RangeHost {
             // when the read arrived may end while the clock catches up, and a leader elected
             // after it starts its read cache only 250 ms above its own clock, so it may write
             // below the mark (seed 1069 of `special-collections`).
-            match self.clock_at(&q) {
+            match self.clock_at(core, &q) {
                 ClockAt::Reached => {
                     let now = self.now;
                     record_wait(Stage::ReadClockWait, now, q.since);
@@ -2127,7 +2229,7 @@ impl RangeHost {
             // The leadership was confirmed with the clock at or past the mark; a wall clock that
             // stepped back since waits and confirms again. The HLC takes the mark, so this
             // node's later writes go above it.
-            match self.clock_at(&q) {
+            match self.clock_at(core, &q) {
                 ClockAt::Reached => {}
                 ClockAt::Behind => {
                     self.reqs.insert(id, Req::Get(GetReq { state: GetState::Clock, ..q }));
@@ -2141,6 +2243,7 @@ impl RangeHost {
             if q.at.is_some() {
                 self.clock.0.update(ts);
             }
+            let collected = self.is_collected(&q, ts);
             let Some(l) = self.ranges.get_mut(&q.g).and_then(|r| r.leader.as_mut()) else {
                 // The leadership went between the core's answer and the admission.
                 let hint = core.status(q.g).map_or(NodeId(0), |s| s.leader);
@@ -2154,6 +2257,10 @@ impl RangeHost {
             let floor = handed.map_or(q.gc_floor, |t| t.max(q.gc_floor));
             if ts < floor {
                 self.reply(id, Err(RangeError::SnapshotTooOld));
+                return true;
+            }
+            if collected {
+                self.reply(id, Ok(Reply::Changed(None)));
                 return true;
             }
             let end =
@@ -2193,6 +2300,10 @@ impl RangeHost {
                     self.reqs.insert(id, Req::Get(q));
                     return moved;
                 }
+                Some(Ok(None)) if self.is_collected(&q, ts) => {
+                    self.reply(id, Ok(Reply::Changed(None)));
+                    return true;
+                }
                 Some(Ok(None)) => q.state = reading(&self.lsm, &q, ts),
                 Some(Ok(Some(at))) => {
                     self.reply(id, Err(RangeError::ReadUncertain { ts: at }));
@@ -2204,13 +2315,32 @@ impl RangeHost {
                 }
             }
         }
-        let limit = q.scan.as_ref().map_or(0, |s| s.1);
+        let limit = q.limit();
         let window = window_of(&q);
         let outcome = match &mut q.state {
             GetState::Read(ts) => {
                 read_visible(&self.lsm, &q.key, (*ts, window), &q.view).map(|r| {
                     r.map(|value| Reply::Value { ts: *ts, value }).map_err(|e| read_fault(e, *ts))
                 })
+            }
+            GetState::Changed(at, scan) => scan
+                .step(&self.lsm, &q.view)
+                .map(|r| r.map(|p| Reply::Changed(Some(p))).map_err(|e| read_fault(e, *at))),
+            GetState::Scanning(scan) if let Some(rows) = &mut q.rows => {
+                let at = scan.read_ts();
+                match scan.step_pieces(&self.lsm, &q.view, limit) {
+                    None => None,
+                    Some(Err(e)) => Some(Err(read_fault(e, at))),
+                    Some(Ok(pieces)) => match rows.answer(pieces, limit) {
+                        Some(reply) => Some(Ok(reply)),
+                        // It needs the rows themselves: they are read again, one by one.
+                        None => {
+                            q.state = reading(&self.lsm, &q, at);
+                            self.reqs.insert(id, Req::Get(q));
+                            return true;
+                        }
+                    },
+                }
             }
             // In pieces too for a reader that keeps some documents: only they tell the ones
             // passed over from the ones given.
@@ -2233,7 +2363,11 @@ impl RangeHost {
             }
             None => {
                 // A scan that stopped at its entries moved; it goes on at the next poll.
-                let paused = matches!(&q.state, GetState::Scanning(s) if s.paused());
+                let paused = match &q.state {
+                    GetState::Scanning(s) => s.paused(),
+                    GetState::Changed(_, s) => s.paused(),
+                    _ => false,
+                };
                 self.reqs.insert(id, Req::Get(q));
                 moved || paused
             }
@@ -2271,6 +2405,7 @@ fn span_of(keys: &[Vec<u8>]) -> (&[u8], &[u8]) {
 fn paused_scan(r: &Req) -> bool {
     match r {
         Req::Get(GetReq { state: GetState::Scanning(s), .. }) => s.paused(),
+        Req::Get(GetReq { state: GetState::Changed(_, s), .. }) => s.paused(),
         Req::Changes(f) => f.paused(),
         Req::Get(_)
         | Req::Mut(_)

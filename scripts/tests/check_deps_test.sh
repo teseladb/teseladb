@@ -153,6 +153,19 @@ d=$(fixture testkv-dev)
 printf '[dev-dependencies]\nteseladb-testkv = { path = "../teseladb-testkv" }\n' >> "$d/crates/teseladb-types/Cargo.toml"
 expect "test state machine in [dev-dependencies]" "$d" 0 "^check-deps: OK$"
 
+d=$(fixture rel-testkit-linked)
+printf '[dependencies]\nteseladb-rel-testkit.workspace = true\n' >> "$d/crates/teseladb-types/Cargo.toml"
+expect "the session in memory in [dependencies]" "$d" 1 "teseladb-types depends on teseladb-rel-testkit"
+
+d=$(fixture rel-testkit-fuzz)
+mkdir -p "$d/crates/teseladb-rel-testkit/src"
+printf '#![forbid(unsafe_code)]\npub mod fuzz;\n' > "$d/crates/teseladb-rel-testkit/src/lib.rs"
+printf 'use std::time::Instant;\n' > "$d/crates/teseladb-rel-testkit/src/fuzz.rs"
+printf 'use std::thread;\n' > "$d/tools/teseladb-sim/src/sql_session.rs"
+expect "the clock of the fuzzing and the threads of the simulated sessions" "$d" 0 "^check-deps: OK$"
+printf 'use std::time::Instant;\n' > "$d/crates/teseladb-rel-testkit/src/store.rs"
+expect "the clock in another file of the session in memory" "$d" 1 "crates/teseladb-rel-testkit/src/store.rs:1: "
+
 d=$(fixture unsafe-binary)
 printf 'fn main() {}\n' > "$d/tools/teseladb-sim/src/main.rs"
 expect "a binary that does not forbid unsafe code" "$d" 1 \

@@ -1,0 +1,72 @@
+table	{nope}	{}	42P01	relation "nope" does not exist
+table	{}	{}	22023	name list length must be at least 1
+table	{t,NULL}	{}	22023	name or argument lists may not contain nulls
+nonsense	{a}	{}	22023	unrecognized object type "nonsense"
+toast table	{a}	{}	22023	unsupported object type "toast table"
+index	{t}	{}	42809	"t" is not an index
+view	{pg_class}	{}	42809	"pg_class" is not a view
+sequence	{public,t}	{}	42809	"t" is not a sequence
+foreign table	{t}	{}	42809	"t" is not a foreign table
+materialized view	{t}	{}	42809	"t" is not a materialized view
+table column	{t}	{}	42601	column name must be qualified
+table column	{t,b}	{}	42703	column "b" of relation "t" does not exist
+table column	{nope,b}	{}	42P01	relation "nope" does not exist
+default value	{t,a}	{}	42703	default value for column "a" of relation "t" does not exist
+default value	{t}	{}	42601	column name must be qualified
+rule	{t}	{}	42601	must specify relation and object name
+rule	{t,r}	{}	42704	rule "r" for relation "t" does not exist
+trigger	{t,r}	{}	42704	trigger "r" for table "t" does not exist
+policy	{t,r}	{}	42704	policy "r" for table "t" does not exist
+table constraint	{t,r}	{}	42704	constraint "r" for table "t" does not exist
+trigger	{pg_class_oid_index,r}	{}	42809	cannot open relation "pg_class_oid_index"
+type	{nope}	{}	42704	type "nope" does not exist
+type	{a,b}	{}	22023	name list length must be exactly 1
+type	{NULL}	{}	22023	name or argument lists may not contain nulls
+domain constraint	{int4}	{x}	42809	"int4" is not a domain
+domain constraint	{int4}	{}	22023	argument list length must be exactly 1
+cast	{int4}	{}	22023	argument list length must be exactly 1
+cast	{int4}	{int4}	42704	cast from type integer to type integer does not exist
+operator	{+}	{int4}	22023	argument list length must be exactly 2
+operator class	{btree}	{}	22023	name list length must be at least 2
+operator class	{nope,x}	{}	42704	access method "nope" does not exist
+operator class	{heap,x}	{}	55000	access method "heap" is not of type INDEX
+operator class	{btree,x}	{}	42704	operator class "x" does not exist for access method "btree"
+operator family	{btree,nope,x}	{}	3F000	schema "nope" does not exist
+operator of access method	{btree,x}	{}	22023	name list length must be at least 3
+operator of access method	{btree,integer_ops,1}	{int4}	22023	argument list length must be exactly 2
+operator of access method	{btree,integer_ops,99}	{int4,int8}	42704	operator 99 (int4, int8) of operator family integer_ops for access method btree does not exist
+function of access method	{btree,integer_ops,99}	{int4,int8}	42704	function 99 (int4, int8) of operator family integer_ops for access method btree does not exist
+collation	{nope}	{}	42704	collation "nope" for encoding "UTF8" does not exist
+conversion	{nope}	{}	42704	conversion "nope" does not exist
+text search parser	{nope}	{}	42704	text search parser "nope" does not exist
+text search dictionary	{addr_nsp,nope}	{}	3F000	schema "addr_nsp" does not exist
+statistics object	{nope}	{}	42704	statistics object "nope" does not exist
+language	{nope}	{}	42704	language "nope" does not exist
+language	{a,b}	{}	22023	name list length must be exactly 1
+schema	{nope}	{}	3F000	schema "nope" does not exist
+database	{nope}	{}	3D000	database "nope" does not exist
+tablespace	{nope}	{}	42704	tablespace "nope" does not exist
+role	{nope}	{}	42704	role "nope" does not exist
+access method	{nope}	{}	42704	access method "nope" does not exist
+extension	{nope}	{}	42704	extension "nope" does not exist
+event trigger	{nope}	{}	42704	event trigger "nope" does not exist
+foreign-data wrapper	{nope}	{}	42704	foreign-data wrapper "nope" does not exist
+server	{nope}	{}	42704	server "nope" does not exist
+publication	{nope}	{}	42704	publication "nope" does not exist
+subscription	{nope}	{}	42704	subscription "nope" does not exist
+parameter ACL	{nope}	{}	42704	parameter ACL "nope" does not exist
+user mapping	{nope}	{x}	42704	user mapping for user "nope" on server "x" does not exist
+user mapping	{public}	{x}	42704	server "x" does not exist
+user mapping	{a,b}	{x}	22023	name list length must be exactly 1
+publication relation	{t}	{x}	42704	publication "x" does not exist
+publication relation	{t}	{}	22023	argument list length must be exactly 1
+publication namespace	{public}	{x}	42704	publication "x" does not exist
+publication namespace	{nope}	{x}	3F000	schema "nope" does not exist
+default acl	{nope}	{r}	42704	default ACL for user "nope" on tables does not exist
+default acl	{nope,public}	{S}	42704	default ACL for user "nope" in schema "public" on sequences does not exist
+default acl	{nope}	{z}	22023	unrecognized default ACL object type "z"
+default acl	{nope}	{}	22023	argument list length must be exactly 1
+transform	{int4}	{sql}	42704	transform for type integer language "sql" does not exist
+transform	{int4}	{nope}	42704	language "nope" does not exist
+large object	{123}	{}	42704	large object 123 does not exist
+large object	{NULL}	{}	22023	large object OID may not be null

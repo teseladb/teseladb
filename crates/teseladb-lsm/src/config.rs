@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 pub use teseladb_crypto::at_rest::Encryption;
 
+use crate::columns::typed::RowKinds;
+
 /// How data blocks are compressed (004 FR-022, `sst-format.md` «Bloques»): the code each block
 /// carries. A block that the codec does not shrink stays plain (code 0).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -101,7 +103,21 @@ pub struct LsmConfig {
     /// pieces the cluster's versions allow ([`crate::Lsm::set_column_pieces_by_versions`]) do not
     /// change them.
     pub column_pieces_pinned: bool,
+    /// Who knows the columns of the tables of SQL (032 FR-013); without it their rows have no column blocks.
+    pub row_kinds: Option<KnownRows>,
 }
+
+/// A [`RowKinds`] shared by the writers of the files. Two are the same when they are the same object.
+#[derive(Clone, Debug)]
+pub struct KnownRows(pub std::sync::Arc<dyn RowKinds>);
+
+impl PartialEq for KnownRows {
+    fn eq(&self, other: &KnownRows) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for KnownRows {}
 
 /// Default size of a dictionary: zstd's own default for trained dictionaries.
 const DICT_BYTES: usize = 110 << 10;
@@ -141,6 +157,7 @@ impl Default for LsmConfig {
             track_values: true,
             column_pieces: teseladb_keys::columns::Pieces::NONE,
             column_pieces_pinned: false,
+            row_kinds: None,
         }
     }
 }

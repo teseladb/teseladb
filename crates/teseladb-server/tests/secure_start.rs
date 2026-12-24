@@ -165,6 +165,8 @@ fn a_secure_start_stops_on_a_broken_pki_or_tls() {
             "0",
             "--sql-port",
             "0",
+            "--bi-port",
+            "0",
             "--flight-port",
             "0",
         ];

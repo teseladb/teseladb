@@ -1,0 +1,838 @@
+# text goes in and out
+> Q copy t from stdin
+> d 1\tone\tx\n2\t\\N\t\\\\N\n3\ta\\tb\\nc\\\\d\\x41\\101\\8\t\n
+> c
+< G 0 3
+< C COPY 3
+< Z I
+> Q copy t to stdout
+< H 0 3
+< d 1\tone\tx\n
+< d 2\t\\N\t\\\\N\n
+< d 3\ta\\tb\\nc\\\\dAA8\t\n
+< c
+< C COPY 3
+< Z I
+> Q copy t (c, a) to stdout (header)
+< H 0 2
+< d c\ta\n
+< d x\t1\n
+< d \\\\N\t2\n
+< d \t3\n
+< c
+< C COPY 3
+< Z I
+> Q copy t (b) to stdout (delimiter '|', null 'nil')
+< H 0 1
+< d one\n
+< d nil\n
+< d a\\tb\\nc\\\\dAA8\n
+< c
+< C COPY 3
+< Z I
+
+# the data comes in pieces and the last line has no end
+> Q copy t (a, b) from stdin
+> d 1\t
+> d o
+> d ne\n
+> d 2\ttwo
+> c
+< G 0 2
+< C COPY 2
+< Z I
+> Q copy t to stdout
+< H 0 3
+< d 1\tone\tdd\n
+< d 2\ttwo\tdd\n
+< c
+< C COPY 2
+< Z I
+
+# the mark of the end
+> Q copy t (a, b) from stdin
+> d 1\tone\n\\.\n2\ttwo\n
+> c
+< G 0 2
+< C COPY 1
+< Z I
+> Q copy t to stdout
+< H 0 3
+< d 1\tone\tdd\n
+< c
+< C COPY 1
+< Z I
+> Q copy t (a, b) from stdin
+> d 1\tone\nx\\.\n
+> c
+< G 0 2
+< E ERROR 22P04 end-of-copy marker is not alone on its line @ COPY t, line 2
+< Z I
+> Q copy t (a, b) from stdin
+> d 1\tone\n\\.x\n
+> c
+< G 0 2
+< E ERROR 22P04 end-of-copy marker is not alone on its line @ COPY t, line 2
+< Z I
+> Q copy t (a, b) from stdin
+> d 1\tone\r\n\\.\n
+> c
+< G 0 2
+< E ERROR 22P04 end-of-copy marker does not match previous newline style @ COPY t, line 2
+< Z I
+> Q copy t (a, b) from stdin
+> d 1\tone\n\\.\r\n
+> c
+< G 0 2
+< E ERROR 22P04 end-of-copy marker does not match previous newline style @ COPY t, line 2
+< Z I
+> Q copy t (a, b) from stdin
+> d \\.
+> c
+< G 0 2
+< E ERROR 22P04 end-of-copy marker is not alone on its line @ COPY t, line 1
+< Z I
+
+# the ends of the lines have to be the same
+> Q copy t (a, b) from stdin
+> d 1\tone\n2\ttwo\r\n
+> c
+< G 0 2
+< E ERROR 22P04 literal carriage return found in data | Use "\r" to represent carriage return. @ COPY t, line 2
+< Z I
+> Q copy t (a, b) from stdin
+> d 1\tone\r\n2\ttwo\n
+> c
+< G 0 2
+< E ERROR 22P04 literal newline found in data | Use "\n" to represent newline. @ COPY t, line 2
+< Z I
+> Q copy t (a, b) from stdin
+> d 1\tone\r2\ttwo\r
+> c
+< G 0 2
+< C COPY 2
+< Z I
+> Q copy t (a, b) from stdin
+> d 1\tone\r2\ttwo\n
+> c
+< G 0 2
+< E ERROR 22P04 literal newline found in data | Use "\n" to represent newline. @ COPY t, line 2
+< Z I
+> Q copy t (a, b) from stdin (format csv)
+> d 1,one\n2,tw\ro\n
+> c
+< G 0 2
+< E ERROR 22P04 unquoted carriage return found in data | Use quoted CSV field to represent carriage return. @ COPY t, line 2
+< Z I
+> Q copy t (a, b) from stdin (format csv)
+> d 1,one\r\n2,tw\no\r\n
+> c
+< G 0 2
+< E ERROR 22P04 unquoted newline found in data | Use quoted CSV field to represent newline. @ COPY t, line 2
+< Z I
+> Q copy t to stdout
+< H 0 3
+< d 1\tone\tdd\n
+< d 2\ttwo\tdd\n
+< c
+< C COPY 2
+< Z I
+
+# errors of the data
+> Q copy t from stdin
+> d 1\tone\tx\nabc\ttwo\ty\n
+> c
+< G 0 3
+< E ERROR 22P02 invalid input syntax for type integer: "abc" @ COPY t, line 2, column a: "abc"
+< Z I
+> Q copy t from stdin
+> d 1\tone\n
+> c
+< G 0 3
+< E ERROR 22P04 missing data for column "c" @ COPY t, line 1: "1	one"
+< Z I
+> Q copy t from stdin
+> d 1\tone\tx\ty\n
+> c
+< G 0 3
+< E ERROR 22P04 extra data after last expected column @ COPY t, line 1: "1	one	x	y"
+< Z I
+> Q copy t from stdin
+> d 1\tone\tx\n\n
+> c
+< G 0 3
+< E ERROR 22P02 invalid input syntax for type integer: "" @ COPY t, line 2, column a: ""
+< Z I
+> Q copy t (a) from stdin
+> d 1\n\\N\n0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\n
+> c
+< G 0 1
+< E ERROR 22003 value "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789" is out of range for type integer @ COPY t, line 3, column a: "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789..."
+< Z I
+> Q copy t (b) from stdin
+> d a\n\xff\n
+> c
+< G 0 1
+< E ERROR 22021 invalid byte sequence for encoding "UTF8": 0xff @ COPY t, line 2
+< Z I
+> Q copy t (b) from stdin
+> d a\n\\xff\n
+> c
+< G 0 1
+< E ERROR 22021 invalid byte sequence for encoding "UTF8": 0xff @ COPY t, line 2: "\xff"
+< Z I
+> Q copy t (b) from stdin
+> d a\nb\x00c\n
+> c
+< G 0 1
+< E ERROR 22021 invalid byte sequence for encoding "UTF8": 0x00 @ COPY t, line 2
+< Z I
+> Q copy t to stdout
+< H 0 3
+< c
+< C COPY 0
+< Z I
+
+# the client gives up
+> Q copy t from stdin
+> d 1\tone\tx\n
+> f changed my mind
+< G 0 3
+< E ERROR 57014 COPY from stdin failed: changed my mind @ COPY t, line 2
+< Z I
+> Q copy t to stdout
+< H 0 3
+< c
+< C COPY 0
+< Z I
+
+# csv
+> Q copy t from stdin (format csv)
+> d 1,"a ""b"" c",x\n2,,""\n3,"two\nlines",\\.\n\\N,NULL,z\n
+> c
+< G 0 3
+< E ERROR 22P02 invalid input syntax for type integer: "\N" @ COPY t, line 5, column a: "\N"
+< Z I
+> Q copy t from stdin (format csv)
+> d 1,"a ""b"" c",x\n2,,""\n3,"two\nlines",y\n
+> c
+< G 0 3
+< C COPY 3
+< Z I
+> Q copy t to stdout (format csv)
+< H 0 3
+< d 1,"a ""b"" c",x\n
+< d 2,,""\n
+< d 3,"two\nlines",y\n
+< c
+< C COPY 3
+< Z I
+> Q copy t to stdout (format csv, header, force_quote *)
+< H 0 3
+< d a,b,c\n
+< d "1","a ""b"" c","x"\n
+< d "2",,""\n
+< d "3","two\nlines","y"\n
+< c
+< C COPY 3
+< Z I
+> Q copy t to stdout (format csv, force_quote (b), null 'NULL', delimiter ';')
+< H 0 3
+< d 1;"a ""b"" c";x\n
+< d 2;NULL;\n
+< d 3;"two\nlines";y\n
+< c
+< C COPY 3
+< Z I
+> Q copy t to stdout (format csv, quote '''', escape '/')
+< H 0 3
+< d 1,a "b" c,x\n
+< d 2,,''\n
+< d 3,'two\nlines',y\n
+< c
+< C COPY 3
+< Z I
+> Q copy t (b) from stdin (format csv)
+> d ok\n"two\nlines\n
+> c
+< G 0 1
+< E ERROR 22P04 unterminated CSV quoted field @ COPY t, line 4: ""two\nlines\n"
+< Z I
+> Q copy t (a, b) from stdin (format csv)
+> d 1,"two\nlines"\nx,y\n
+> c
+< G 0 2
+< E ERROR 22P02 invalid input syntax for type integer: "x" @ COPY t, line 2, column a: "x"
+< Z I
+
+# csv with an escape of its own
+> Q copy t from stdin (format csv, quote '''', escape '/')
+> d 1,'a/'b//c',/d\n2,'x/yz',''\n
+> c
+< G 0 3
+< C COPY 2
+< Z I
+> Q copy t to stdout (format csv, quote '''', escape '/')
+< H 0 3
+< d 1,'a/'b//c',/d\n
+< d 2,x/yz,''\n
+< c
+< C COPY 2
+< Z I
+
+# nulls that are forced
+> Q copy t from stdin (format csv, force_not_null (b), force_null (c))
+> d 1,,""\n2,"",\n
+> c
+< G 0 3
+< C COPY 2
+< Z I
+> Q copy t to stdout
+< H 0 3
+< d 1\t\t\\N\n
+< d 2\t\t\\N\n
+< c
+< C COPY 2
+< Z I
+> Q copy t (a, b) from stdin (format csv, force_not_null (c))
+< E ERROR 42P10 FORCE_NOT_NULL column "c" not referenced by COPY
+< Z I
+> Q copy t (a, b) from stdin (format csv, force_null (b, b))
+< E ERROR 42701 column "b" specified more than once
+< Z I
+> Q copy t (a, b) from stdin (format csv, force_null *)
+> d 1,""\n
+> c
+< G 0 2
+< C COPY 1
+< Z I
+> Q copy t to stdout
+< H 0 3
+< d 1\t\t\\N\n
+< d 2\t\t\\N\n
+< d 1\t\\N\tdd\n
+< c
+< C COPY 3
+< Z I
+> Q copy t (a) to stdout (format csv, force_quote (b))
+< E ERROR 42P10 FORCE_QUOTE column "b" not referenced by COPY
+< Z I
+
+# defaults
+> Q copy t from stdin (default '\D')
+> d 1\tone\t\\D\n
+> c
+< G 0 3
+< C COPY 1
+< Z I
+> Q copy t from stdin (default '\D')
+> d \\D\tone\tx\n
+> c
+< G 0 3
+< E ERROR 22P04 unexpected default marker in COPY data | Column "a" has no default value. @ COPY t, line 1: "\D	one	x"
+< Z I
+> Q copy t from stdin (format csv, default 'def')
+> d 2,two,def\n3,three,"def"\n
+> c
+< G 0 3
+< C COPY 2
+< Z I
+> Q copy t to stdout
+< H 0 3
+< d 1\tone\tdd\n
+< d 2\ttwo\tdd\n
+< d 3\tthree\tdef\n
+< c
+< C COPY 3
+< Z I
+
+# header
+> Q copy t (a, b) from stdin (header)
+> d what\never\tit\n
+> c
+< G 0 2
+< E ERROR 22P02 invalid input syntax for type integer: "ever" @ COPY t, line 2, column a: "ever"
+< Z I
+> Q copy t (a, b) from stdin (header match)
+> d a\tb\n1\tone\n
+> c
+< G 0 2
+< C COPY 1
+< Z I
+> Q copy t (a, b) from stdin (header match)
+> d a\tx\n1\tone\n
+> c
+< G 0 2
+< E ERROR 22P04 column name mismatch in header line field 2: got "x", expected "b" @ COPY t, line 1: "a	x"
+< Z I
+> Q copy t (a, b) from stdin (header match)
+> d a\n1\tone\n
+> c
+< G 0 2
+< E ERROR 22P04 wrong number of fields in header line: got 1, expected 2 @ COPY t, line 1: "a"
+< Z I
+> Q copy t (a, b) from stdin (header match)
+> d a\t\\N\n
+> c
+< G 0 2
+< E ERROR 22P04 column name mismatch in header line field 2: got null value ("\N"), expected "b" @ COPY t, line 1: "a	\N"
+< Z I
+> Q copy t (a, b) from stdin (header 3)
+> d a\nb\n
+> c
+< G 0 2
+< C COPY 0
+< Z I
+> Q copy t (a, b) from stdin (header 2, format csv)
+> d a\nb\n5,"x"\n
+> c
+< G 0 2
+< C COPY 1
+< Z I
+> Q copy t to stdout
+< H 0 3
+< d 1\tone\tdd\n
+< d 5\tx\tdd\n
+< c
+< C COPY 2
+< Z I
+
+# errors that are let go
+> Q copy t from stdin (on_error ignore)
+> d 1\tone\tx\nabc\ttwo\ty\n3\tthree\tz\n
+> c
+< G 0 3
+< N NOTICE 00000 1 row was skipped due to data type incompatibility
+< C COPY 2
+< Z I
+> Q copy t from stdin (on_error ignore, log_verbosity verbose)
+> d abc\ttwo\ty\nd\ttwo\ty\n
+> c
+< G 0 3
+< N NOTICE 00000 skipping row due to data type incompatibility at line 1 for column "a": "abc" @ COPY t
+< N NOTICE 00000 skipping row due to data type incompatibility at line 2 for column "a": "d" @ COPY t
+< N NOTICE 00000 2 rows were skipped due to data type incompatibility
+< C COPY 0
+< Z I
+> Q copy t from stdin (on_error set_null, log_verbosity verbose)
+> d abc\ttwo\ty\n
+> c
+< G 0 3
+< N NOTICE 00000 setting to null due to data type incompatibility at line 1 for column "a": "abc" @ COPY t
+< N NOTICE 00000 in 1 row, columns were set to null due to data type incompatibility
+< C COPY 1
+< Z I
+> Q copy t from stdin (on_error ignore, log_verbosity silent)
+> d abc\ttwo\ty\n
+> c
+< G 0 3
+< C COPY 0
+< Z I
+> Q copy t from stdin (on_error ignore, reject_limit 1)
+> d abc\ttwo\ty\n7\tseven\tx\nd\ttwo\ty\n
+> c
+< G 0 3
+< E ERROR 22P02 skipped more than REJECT_LIMIT (1) rows due to data type incompatibility @ COPY t, line 3: "d	two	y"
+< Z I
+> Q copy t from stdin (on_error ignore)
+> d 1\n
+> c
+< G 0 3
+< E ERROR 22P04 missing data for column "b" @ COPY t, line 1: "1"
+< Z I
+> Q copy t to stdout
+< H 0 3
+< d 1\tone\tx\n
+< d 3\tthree\tz\n
+< d \\N\ttwo\ty\n
+< c
+< C COPY 3
+< Z I
+
+# options that do not go together
+> Q copy t from stdin (format text, format csv)
+< E ERROR 42601 conflicting or redundant options
+< Z I
+> Q copy t from stdin (format other)
+< E ERROR 22023 COPY format "other" not recognized
+< Z I
+> Q copy t from stdin (delimiter '::')
+< E ERROR 0A000 COPY delimiter must be a single one-byte character
+< Z I
+> Q copy t from stdin (delimiter 'a')
+< E ERROR 22023 COPY delimiter cannot be "a"
+< Z I
+> Q copy t from stdin (format binary, delimiter ',')
+< E ERROR 42601 cannot specify DELIMITER in BINARY mode
+< Z I
+> Q copy t from stdin (format binary, null 'x')
+< E ERROR 42601 cannot specify NULL in BINARY mode
+< Z I
+> Q copy t to stdout (format binary, header)
+< E ERROR 0A000 cannot specify HEADER in BINARY mode
+< Z I
+> Q copy t to stdout (header match)
+< E ERROR 0A000 cannot use "match" with HEADER in COPY TO
+< Z I
+> Q copy t to stdout (header 2)
+< E ERROR 0A000 cannot use multi-line header in COPY TO
+< Z I
+> Q copy t to stdout (header -1)
+< E ERROR 22023 a negative integer value cannot be specified for header
+< Z I
+> Q copy t to stdout (header other)
+< E ERROR 42601 header requires a Boolean value, an integer value greater than or equal to zero, or the string "match"
+< Z I
+> Q copy t from stdin (quote '"')
+< E ERROR 0A000 COPY QUOTE requires CSV mode
+< Z I
+> Q copy t from stdin (escape '"')
+< E ERROR 0A000 COPY ESCAPE requires CSV mode
+< Z I
+> Q copy t from stdin (format csv, quote ',')
+< E ERROR 22023 COPY delimiter and quote must be different
+< Z I
+> Q copy t from stdin (format csv, quote '""')
+< E ERROR 0A000 COPY quote must be a single one-byte character
+< Z I
+> Q copy t from stdin (format csv, escape 'xx')
+< E ERROR 0A000 COPY escape must be a single one-byte character
+< Z I
+> Q copy t to stdout (force_quote *)
+< E ERROR 0A000 COPY FORCE_QUOTE requires CSV mode
+< Z I
+> Q copy t from stdin (format csv, force_quote *)
+< E ERROR 0A000 COPY FORCE_QUOTE cannot be used with COPY FROM
+< Z I
+> Q copy t from stdin (force_not_null *)
+< E ERROR 0A000 COPY FORCE_NOT_NULL requires CSV mode
+< Z I
+> Q copy t to stdout (format csv, force_not_null *)
+< E ERROR 22023 COPY FORCE_NOT_NULL cannot be used with COPY TO
+< Z I
+> Q copy t to stdout (format csv, force_null *)
+< E ERROR 22023 COPY FORCE_NULL cannot be used with COPY TO
+< Z I
+> Q copy t from stdin (format csv, force_null 'x')
+< E ERROR 22023 argument to option "force_null" must be a list of column names
+< Z I
+> Q copy t from stdin (null 'a|b', delimiter '|')
+< E ERROR 22023 COPY delimiter character must not appear in the NULL specification
+< Z I
+> Q copy t from stdin (format csv, null '"')
+< E ERROR 22023 CSV quote character must not appear in the NULL specification
+< Z I
+> Q copy t to stdout (default 'x')
+< E ERROR 0A000 COPY DEFAULT cannot be used with COPY TO
+< Z I
+> Q copy t from stdin (default 'x', null 'x')
+< E ERROR 0A000 NULL specification and DEFAULT specification cannot be the same
+< Z I
+> Q copy t from stdin (default 'x|', delimiter '|')
+< E ERROR 0A000 COPY delimiter character must not appear in the DEFAULT specification
+< Z I
+> Q copy t from stdin (format csv, default '"')
+< E ERROR 0A000 CSV quote character must not appear in the DEFAULT specification
+< Z I
+> Q copy t to stdout (freeze)
+< E ERROR 22023 COPY FREEZE cannot be used with COPY TO
+< Z I
+> Q copy t to stdout (freeze other)
+< E ERROR 42601 freeze requires a Boolean value
+< Z I
+> Q copy t from stdin (format json)
+< E ERROR 22023 COPY FORMAT JSON is not supported for COPY FROM
+< Z I
+> Q copy t to stdout (force_array)
+< E ERROR 22023 COPY FORCE_ARRAY can only be used with JSON mode
+< Z I
+> Q copy t from stdin (encoding 'none')
+< E ERROR 22023 argument to option "encoding" must be a valid encoding name
+< Z I
+> Q copy t to stdout (on_error stop)
+< E ERROR 22023 COPY ON_ERROR cannot be used with COPY TO
+< Z I
+> Q copy t from stdin (on_error other)
+< E ERROR 22023 COPY ON_ERROR "other" not recognized
+< Z I
+> Q copy t from stdin (format binary, on_error ignore)
+< E ERROR 42601 only ON_ERROR STOP is allowed in BINARY mode
+< Z I
+> Q copy t from stdin (log_verbosity other)
+< E ERROR 22023 COPY LOG_VERBOSITY "other" not recognized
+< Z I
+> Q copy t from stdin (reject_limit 2)
+< E ERROR 22023 COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE
+< Z I
+> Q copy t from stdin (on_error ignore, reject_limit 0)
+< E ERROR 22023 REJECT_LIMIT (0) must be greater than zero
+< Z I
+> Q copy t from stdin (on_error ignore, reject_limit)
+< E ERROR 42601 reject_limit requires a numeric value
+< Z I
+> Q copy t from stdin (other)
+< E ERROR 42601 option "other" not recognized
+< Z I
+> Q copy t (a, a) from stdin
+< E ERROR 42701 column "a" specified more than once
+< Z I
+> Q copy t (z) from stdin
+< E ERROR 42703 column "z" of relation "t" does not exist
+< Z I
+> Q copy z from stdin
+< E ERROR 42P01 relation "z" does not exist
+< Z I
+
+# json
+> Q copy t (a, b) from stdin
+> d 1\tone\n2\t\\N\n
+> c
+< G 0 2
+< C COPY 2
+< Z I
+> Q copy t to stdout (format json)
+< H 0 1
+< d {"a":1,"b":"one","c":"dd"}\n
+< d {"a":2,"b":null,"c":"dd"}\n
+< c
+< C COPY 2
+< Z I
+> Q copy t (b, a) to stdout (format json, force_array)
+< H 0 1
+< d [\n
+< d  {"b":"one","a":1}\n
+< d ,{"b":null,"a":2}\n
+< d ]\n
+< c
+< C COPY 2
+< Z I
+
+# binary
+> Q copy t (a, b) from stdin (format binary)
+> d PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x04\x00\x00\x00\x07\x00\x00\x00\x03xyz\x00\x02\x00\x00\x00\x04\x00\x00\x00\x08\xff\xff\xff\xff\xff\xff
+> c
+< G 1 2
+< C COPY 2
+< Z I
+> Q copy t (a, b) to stdout (format binary)
+< H 1 2
+< d PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x04\x00\x00\x00\x07\x00\x00\x00\x03xyz
+< d \x00\x02\x00\x00\x00\x04\x00\x00\x00\x08\xff\xff\xff\xff
+< d \xff\xff
+< c
+< C COPY 2
+< Z I
+> Q copy t (a, b) from stdin (format binary)
+> d PGCOPY\n
+> c
+< G 1 2
+< E ERROR 22P04 COPY file signature not recognized
+< Z I
+> Q copy t (a, b) from stdin (format binary)
+> d PGCOPY\n\xff\r\n\x00\x00\x01\x00\x00\x00\x00\x00\x00
+> c
+< G 1 2
+< E ERROR 22P04 invalid COPY file header (WITH OIDS)
+< Z I
+> Q copy t (a, b) from stdin (format binary)
+> d PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03
+> c
+< G 1 2
+< E ERROR 22P04 row field count is 3, expected 2 @ COPY t, line 1
+< Z I
+> Q copy t (a, b) from stdin (format binary)
+> d PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x04\x00
+> c
+< G 1 2
+< E ERROR 22P04 unexpected EOF in COPY data @ COPY t, line 1, column a
+< Z I
+> Q copy t (a, b) from stdin (format binary)
+> d PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\x00
+> c
+< G 1 2
+< E ERROR 22P04 received copy data after EOF marker @ COPY t, line 1
+< Z I
+
+# in a transaction
+> Q begin
+< C BEGIN
+< Z T
+> Q copy t (a) from stdin
+> d 1\n
+> c
+< G 0 1
+< C COPY 1
+< Z T
+> Q copy t (a) from stdin
+> d x\n
+> c
+< G 0 1
+< E ERROR 22P02 invalid input syntax for type integer: "x" @ COPY t, line 1, column a: "x"
+< Z E
+> Q copy t (a) to stdout
+< E ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+< Z E
+> Q rollback
+< C ROLLBACK
+< Z I
+> Q copy t to stdout
+< H 0 3
+< c
+< C COPY 0
+< Z I
+
+# a query goes out
+> Q copy (rows 3) to stdout
+< H 0 1
+< d 1\n
+< d 2\n
+< d 3\n
+< c
+< C COPY 3
+< Z I
+> Q copy (rows 2) to stdout (format csv, header, force_quote (n))
+< H 0 1
+< d n\n
+< d "1"\n
+< d "2"\n
+< c
+< C COPY 2
+< Z I
+> Q copy (rows 2) to stdout (format csv, force_quote (z))
+< E ERROR 42703 column "z" does not exist
+< Z I
+> Q copy (rows 2) to stdout (format binary)
+< H 1 1
+< d PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00\x01
+< d \x00\x01\x00\x00\x00\x04\x00\x00\x00\x02
+< d \xff\xff
+< c
+< C COPY 2
+< Z I
+> Q copy (rows 2) to stdout (format json)
+< H 0 1
+< d {"n":1}\n
+< d {"n":2}\n
+< c
+< C COPY 2
+< Z I
+> Q copy (burst) to stdout
+< H 0 1
+< d 1\n
+< d 2\n
+< E ERROR 22012 division by zero
+< Z I
+> Q copy (boom) to stdout
+< E ERROR 22012 division by zero
+< Z I
+> Q copy (rows 2) from stdin
+< E ERROR 42601 syntax error at or near "from"
+< Z I
+
+# not every relation has rows to give or takes them
+> Q copy v to stdout
+< E ERROR 42809 cannot copy from view "v" | Try the COPY (SELECT ...) TO variant.
+< Z I
+> Q copy v from stdin
+> c
+< G 0 1
+< E ERROR 42809 cannot copy to view "v" | To enable copying to a view, provide an INSTEAD OF INSERT trigger.
+< Z I
+> Q copy s to stdout
+< E ERROR 42809 cannot copy from sequence "s"
+< Z I
+> Q copy s from stdin
+> c
+< G 0 3
+< E ERROR 42809 cannot copy to sequence "s"
+< Z I
+> Q copy m to stdout
+< E ERROR 0A000 cannot copy from unpopulated materialized view "m" | Use the REFRESH MATERIALIZED VIEW command.
+< Z I
+> Q copy m from stdin
+> c
+< G 0 1
+< E ERROR 42809 cannot copy to materialized view "m"
+< Z I
+> Q copy i to stdout
+< E ERROR 42809 cannot open relation "i" | This operation is not supported for indexes.
+< Z I
+> Q copy f to stdout
+< E ERROR 42809 cannot copy from foreign table "f" | Try the COPY (SELECT ...) TO variant.
+< Z I
+> Q copy p to stdout
+< H 0 2
+< d 1\tone\n
+< d 2\ttwo\n
+< c
+< C COPY 2
+< Z I
+> Q copy p to stdout (format csv, header)
+< H 0 2
+< d a,b\n
+< d 1,one\n
+< d 2,two\n
+< c
+< C COPY 2
+< Z I
+> Q copy p from stdin (freeze)
+> c
+< G 0 2
+< E ERROR 0A000 cannot perform COPY FREEZE on a partitioned table
+< Z I
+> Q copy t from stdin (freeze)
+> c
+< G 0 3
+< E ERROR 55000 cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction
+< Z I
+
+# some rows only
+> Q copy t from stdin where a = 2
+> d 1\tone\tx\n2\ttwo\ty\n
+> c
+< G 0 3
+< C COPY 1
+< Z I
+> Q copy t to stdout
+< H 0 3
+< d 2\ttwo\ty\n
+< c
+< C COPY 1
+< Z I
+> Q copy t from stdin where xmin = 1
+< E ERROR 42P10 system columns are not supported in COPY FROM WHERE conditions | Column "xmin" is a system column.
+< Z I
+> Q copy t from stdin where tableoid = 1
+< E ERROR 42P10 system columns are not supported in COPY FROM WHERE conditions | Column "tableoid" is a system column.
+< Z I
+
+# generated columns
+> Q copy g from stdin
+> d 1\n
+> c
+< G 0 1
+< C COPY 1
+< Z I
+> Q copy g to stdout
+< H 0 1
+< d 1\n
+< c
+< C COPY 1
+< Z I
+> Q copy g (a, b) from stdin
+< E ERROR 42P10 column "b" is a generated column | Generated columns cannot be used in COPY.
+< Z I
+> Q copy g (b) to stdout
+< E ERROR 42P10 column "b" is a generated column | Generated columns cannot be used in COPY.
+< Z I
+> Q copy g from stdin where b = 1
+< E ERROR 42P10 generated columns are not supported in COPY FROM WHERE conditions | Column "b" is a generated column.
+< Z I
+
+# a value that a domain does not take
+> Q copy d from stdin (on_error set_null, log_verbosity verbose)
+> d 1\nx\n
+> c
+< G 0 1
+< E ERROR 23502 domain dn does not allow null values | ON_ERROR SET_NULL cannot be applied because column "a" (domain dn) does not accept null values. @ COPY d, line 2, column a: "x"
+< Z I

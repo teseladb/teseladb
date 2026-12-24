@@ -1,0 +1,456 @@
+> create table t (a int, b text, c numeric(5,2), d int[], e varchar(10) collate "C", f point);
+> create index on t (a);
+> create index t_two on t (a desc, b nulls first, c desc nulls last);
+> create index t_text on t (b collate "C" text_pattern_ops, e) include (c, d);
+> create unique index t_uni on t (a, e) nulls not distinct where a > 3;
+> create index t_expr on t ((a + 1), abs(a), b);
+> create index on t (a, a);
+> create index on t ((a + 1), (a + 2));
+> create index t_hash on t using hash (b);
+> create index t_gin on t using gin (d);
+> create index t_brin on t using brin (a, c) with (pages_per_range = 4);
+> create index t_gist on t using rtree (f);
+NOTICE:  substituting access method "gist" for obsolete method "rtree"
+> create index t_spg on t using spgist (b);
+> \rel t
+rel r|p|heap|6|0|
+col a|integer||l|0|p|||||0|
+col b|text|default|l|0|x|||||0|
+col c|numeric(5,2)||l|0|m|||||0|
+col d|integer[]||l|0|x|||||1|
+col e|character varying(10)|C|l|0|x|||||0|
+col f|point||l|0|p|||||0|
+ind t_a_a1_idx|i|btree|ivr|1 1|2|int4_ops int4_ops|- -|0 0|||a integer, a1 integer
+ind t_a_idx|i|btree|ivr|1|1|int4_ops|-|0|||a integer
+ind t_brin|i|brin|ivr|1 3|2|int4_minmax_ops numeric_minmax_ops|- -|0 0|pages_per_range=4||a integer, c numeric(5,2)
+ind t_expr|i|btree|ivr|0 0 2|3|int4_ops int4_ops text_ops|- - default|0 0 0|||expr integer, abs integer, b text
+ind t_expr_expr1_idx|i|btree|ivr|0 0|2|int4_ops int4_ops|- -|0 0|||expr integer, expr1 integer
+ind t_gin|i|gin|ivr|4|1|array_ops|-|0|||d integer
+ind t_gist|i|gist|ivr|6|1|point_ops|-|0|||f box
+ind t_hash|i|hash|ivr|2|1|text_ops|default|0|||b integer
+ind t_spg|i|spgist|ivr|2|1|text_ops|default|0|||b text
+ind t_text|i|btree|ivr|2 5 3 4|2|text_pattern_ops text_ops|C C|0 0|||b text, e character varying(10), c numeric(5,2), d integer[]
+ind t_two|i|btree|ivr|1 2 3|3|int4_ops text_ops numeric_ops|- default -|3 2 1|||a integer, b text, c numeric(5,2)
+ind t_uni|i|btree|uivrn|1 5|2|int4_ops text_ops|- C|0 0|||a integer, e character varying(10)
+dep index t_a_a1_idx -> column a of table t a
+dep index t_a_idx -> column a of table t a
+dep index t_brin -> column a of table t a
+dep index t_brin -> column c of table t a
+dep index t_expr -> column a of table t a
+dep index t_expr -> column b of table t a
+dep index t_expr_expr1_idx -> column a of table t a
+dep index t_expr_expr1_idx -> table t a
+dep index t_gin -> column d of table t a
+dep index t_gist -> column f of table t a
+dep index t_hash -> column b of table t a
+dep index t_spg -> column b of table t a
+dep index t_text -> column b of table t a
+dep index t_text -> column c of table t a
+dep index t_text -> column d of table t a
+dep index t_text -> column e of table t a
+dep index t_two -> column a of table t a
+dep index t_two -> column b of table t a
+dep index t_two -> column c of table t a
+dep index t_uni -> column a of table t a
+dep index t_uni -> column a of table t a
+dep index t_uni -> column e of table t a
+dep table t -> schema lane n
+> \rel t_two
+rel i|p|btree|3|0|
+col a|integer||l|0|p|||||0|
+col b|text|default|l|0|x|||||0|
+col c|numeric(5,2)||l|0|m|||||0|
+dep index t_two -> column a of table t a
+dep index t_two -> column b of table t a
+dep index t_two -> column c of table t a
+> create index t_two on t (a);
+ERROR:  relation "t_two" already exists
+> create index if not exists t_two on t (a);
+NOTICE:  relation "t_two" already exists, skipping
+> create index t on t (a);
+ERROR:  relation "t" already exists
+> create index e on t (zz);
+ERROR:  column "zz" does not exist
+> create index e on t (a collate "C");
+ERROR:  collations are not supported by type integer
+> create index e on t (b collate "nope");
+ERROR:  collation "nope" for encoding "UTF8" does not exist
+> create index e on t (a text_ops);
+ERROR:  operator class "text_ops" does not accept data type integer
+> create index e on t (a nope_ops);
+ERROR:  operator class "nope_ops" does not exist for access method "btree"
+> create index e on t (a pg_catalog.nope_ops);
+ERROR:  operator class "pg_catalog.nope_ops" does not exist for access method "btree"
+> create index e on t (a nope.int4_ops);
+ERROR:  schema "nope" does not exist
+> create index e on t (f);
+ERROR:  data type point has no default operator class for access method "btree"
+HINT:  You must specify an operator class for the index or define a default operator class for the data type.
+> create index e on t using nope (a);
+ERROR:  access method "nope" does not exist
+> create index e on t using hash (a, b);
+ERROR:  access method "hash" does not support multicolumn indexes
+> create unique index e on t using hash (a);
+ERROR:  access method "hash" does not support unique indexes
+> create index e on t using hash (a desc);
+ERROR:  access method "hash" does not support ASC/DESC options
+> create index e on t using gin (d nulls first);
+ERROR:  access method "gin" does not support NULLS FIRST/LAST options
+> create index e on t using hash (a) include (b);
+ERROR:  access method "hash" does not support included columns
+> create index e on t (a) include ((a + 1));
+ERROR:  expressions are not supported in included columns
+> create index e on t (a) include (b collate "C");
+ERROR:  including column does not support a collation
+> create index e on t (a) include (b text_ops);
+ERROR:  including column does not support an operator class
+> create index e on t (a) include (b desc);
+ERROR:  including column does not support ASC/DESC options
+> create index e on t (a) include (b nulls first);
+ERROR:  including column does not support NULLS FIRST/LAST options
+> create index e on t (ctid);
+ERROR:  index creation on system columns is not supported
+> create index e on t ((ctid is null));
+ERROR:  index creation on system columns is not supported
+> create index e on t (a) where ctid is null;
+ERROR:  index creation on system columns is not supported
+> create index e on t ((random() > a));
+ERROR:  functions in index expression must be marked IMMUTABLE
+> create index e on t (a) where random() > a;
+ERROR:  functions in index predicate must be marked IMMUTABLE
+> create index e on t (a) with (fillfactor = 5);
+ERROR:  value 5 out of bounds for option "fillfactor"
+DETAIL:  Valid values are between "10" and "100".
+> create index e on t (a) with (nope = 5);
+ERROR:  unrecognized parameter "nope"
+> create index e on t (a int4_ops (x = 1));
+ERROR:  operator class int4_ops has no options
+> create index e on t (a) tablespace nope;
+ERROR:  tablespace "nope" does not exist
+> create index e on t (a) tablespace pg_global;
+ERROR:  only shared relations can be placed in pg_global tablespace
+> create index e on nope (a);
+ERROR:  relation "nope" does not exist
+> create index e on t_two (a);
+ERROR:  cannot open relation "t_two"
+DETAIL:  This operation is not supported for indexes.
+> create index e on pg_class (relname);
+ERROR:  permission denied: "pg_class" is a system catalog
+> create index e on t (a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a);
+ERROR:  cannot use more than 32 columns in an index
+> create index "an index with a name that is far longer than the names can be, all of it" on t (a);
+NOTICE:  identifier "an index with a name that is far longer than the names can be, all of it" will be truncated to "an index with a name that is far longer than the names can be, "
+> create table g (a int, v int generated always as (a + 1) virtual, w int generated always as (a + 1) stored);
+> create index e on g (v);
+ERROR:  indexes on virtual generated columns are not supported
+> create index e on g ((v + 1));
+ERROR:  indexes on virtual generated columns are not supported
+> create index g_w on g (w);
+> create table k (a int primary key, b text unique, c int, unique (c, a) include (b), constraint k_named unique nulls not distinct (c));
+> \rel k
+rel r|p|heap|3|0|
+col a|integer||nl|0|p|||||0|
+col b|text|default|l|0|x|||||0|
+col c|integer||l|0|p|||||0|
+con k_a_not_null|n|lve|0|1|
+con k_b_key|u|lven|0|2|
+con k_c_a_b_key|u|lven|0|3,1|
+con k_named|u|lven|0|3|
+con k_pkey|p|lven|0|1|
+ind k_b_key|i|btree|uivr|2|1|text_ops|default|0|||b text
+ind k_c_a_b_key|i|btree|uivr|3 1 2|2|int4_ops int4_ops|- -|0 0|||c integer, a integer, b text
+ind k_named|i|btree|uivrn|3|1|int4_ops|-|0|||c integer
+ind k_pkey|i|btree|upivr|1|1|int4_ops|-|0|||a integer
+dep constraint k_a_not_null on table k -> column a of table k a
+dep constraint k_b_key on table k -> column b of table k a
+dep constraint k_c_a_b_key on table k -> column a of table k a
+dep constraint k_c_a_b_key on table k -> column b of table k a
+dep constraint k_c_a_b_key on table k -> column c of table k a
+dep constraint k_named on table k -> column c of table k a
+dep constraint k_pkey on table k -> column a of table k a
+dep index k_b_key -> constraint k_b_key on table k i
+dep index k_c_a_b_key -> constraint k_c_a_b_key on table k i
+dep index k_named -> constraint k_named on table k i
+dep index k_pkey -> constraint k_pkey on table k i
+dep table k -> schema lane n
+> create table kd (a int primary key deferrable, b int, constraint kd_b unique (b) deferrable initially deferred);
+> \rel kd
+rel r|p|heap|2|0|t
+col a|integer||nl|0|p|||||0|
+col b|integer||l|0|p|||||0|
+con kd_a_not_null|n|lve|0|1|
+con kd_b|u|lvendi|0|2|
+con kd_pkey|p|lvend|0|1|
+ind kd_b|i|btree|uvr|2|1|int4_ops|-|0|||b integer
+ind kd_pkey|i|btree|upvr|1|1|int4_ops|-|0|||a integer
+dep constraint kd_a_not_null on table kd -> column a of table kd a
+dep constraint kd_b on table kd -> column b of table kd a
+dep constraint kd_pkey on table kd -> column a of table kd a
+dep index kd_b -> constraint kd_b on table kd i
+dep index kd_pkey -> constraint kd_pkey on table kd i
+dep table kd -> schema lane n
+> create table kx (a int, b point, exclude using gist (b with ~=) where (a > 1), constraint kx_a exclude (a with =));
+> \rel kx
+rel r|p|heap|2|0|
+col a|integer||l|0|p|||||0|
+col b|point||l|0|p|||||0|
+con kx_a|x|lven|0|1|
+con kx_b_excl|x|lven|0|2|
+ind kx_a|i|btree|xivr|1|1|int4_ops|-|0|||a integer
+ind kx_b_excl|i|gist|xivr|2|1|point_ops|-|0|||b box
+dep constraint kx_a on table kx -> column a of table kx a
+dep constraint kx_b_excl on table kx -> column b of table kx a
+dep index kx_a -> constraint kx_a on table kx i
+dep index kx_b_excl -> column a of table kx a
+dep index kx_b_excl -> constraint kx_b_excl on table kx i
+dep table kx -> schema lane n
+> create table ke (a int, exclude (a with <));
+ERROR:  operator <(integer,integer) is not commutative
+DETAIL:  Only commutative operators can be used in exclusion constraints.
+> create table ke (a int, exclude (a with <>));
+ERROR:  operator <>(integer,integer) is not a member of operator family "integer_ops"
+DETAIL:  The exclusion operator must be related to the index operator class for the constraint.
+> create table ke (a int, exclude using gin (a with =));
+ERROR:  access method "gin" does not support exclusion constraints
+> create table ke (a int unique, v int generated always as (a + 1) virtual unique);
+ERROR:  unique constraints on virtual generated columns are not supported
+> drop index k_pkey;
+ERROR:  cannot drop index k_pkey because constraint k_pkey on table k requires it
+HINT:  You can drop constraint k_pkey on table k instead.
+> drop index t_two, t_text;
+> drop index if exists t_two;
+NOTICE:  index "t_two" does not exist, skipping
+> \rel t
+rel r|p|heap|6|0|
+col a|integer||l|0|p|||||0|
+col b|text|default|l|0|x|||||0|
+col c|numeric(5,2)||l|0|m|||||0|
+col d|integer[]||l|0|x|||||1|
+col e|character varying(10)|C|l|0|x|||||0|
+col f|point||l|0|p|||||0|
+ind an index with a name that is far longer than the names can be, |i|btree|ivr|1|1|int4_ops|-|0|||a integer
+ind t_a_a1_idx|i|btree|ivr|1 1|2|int4_ops int4_ops|- -|0 0|||a integer, a1 integer
+ind t_a_idx|i|btree|ivr|1|1|int4_ops|-|0|||a integer
+ind t_brin|i|brin|ivr|1 3|2|int4_minmax_ops numeric_minmax_ops|- -|0 0|pages_per_range=4||a integer, c numeric(5,2)
+ind t_expr|i|btree|ivr|0 0 2|3|int4_ops int4_ops text_ops|- - default|0 0 0|||expr integer, abs integer, b text
+ind t_expr_expr1_idx|i|btree|ivr|0 0|2|int4_ops int4_ops|- -|0 0|||expr integer, expr1 integer
+ind t_gin|i|gin|ivr|4|1|array_ops|-|0|||d integer
+ind t_gist|i|gist|ivr|6|1|point_ops|-|0|||f box
+ind t_hash|i|hash|ivr|2|1|text_ops|default|0|||b integer
+ind t_spg|i|spgist|ivr|2|1|text_ops|default|0|||b text
+ind t_uni|i|btree|uivrn|1 5|2|int4_ops text_ops|- C|0 0|||a integer, e character varying(10)
+dep index "an index with a name that is far longer than the names can be, " -> column a of table t a
+dep index t_a_a1_idx -> column a of table t a
+dep index t_a_idx -> column a of table t a
+dep index t_brin -> column a of table t a
+dep index t_brin -> column c of table t a
+dep index t_expr -> column a of table t a
+dep index t_expr -> column b of table t a
+dep index t_expr_expr1_idx -> column a of table t a
+dep index t_expr_expr1_idx -> table t a
+dep index t_gin -> column d of table t a
+dep index t_gist -> column f of table t a
+dep index t_hash -> column b of table t a
+dep index t_spg -> column b of table t a
+dep index t_uni -> column a of table t a
+dep index t_uni -> column a of table t a
+dep index t_uni -> column e of table t a
+dep table t -> schema lane n
+> create table p (a int, b int, c text) partition by range (a);
+> create table p1 partition of p for values from (0) to (10);
+> create index p1_own on p1 (b);
+> create table p2 (c text, b int, a int);
+> create index p_b on p (b);
+> create unique index p_a on p (a, b);
+> create index p_e on p ((b + a)) where a > 1;
+> \rel p
+rel p|p||3|0|s
+col a|integer||l|0|p|||||0|
+col b|integer||l|0|p|||||0|
+col c|text|default|l|0|x|||||0|
+ind p_a|I|btree|uivr|1 2|2|int4_ops int4_ops|- -|0 0|||a integer, b integer
+ind p_b|I|btree|ivr|2|1|int4_ops|-|0|||b integer
+ind p_e|I|btree|ivr|0|1|int4_ops|-|0|||expr integer
+dep column a of table p -> table p i
+dep index p_a -> column a of table p a
+dep index p_a -> column b of table p a
+dep index p_b -> column b of table p a
+dep index p_e -> column a of table p a
+dep index p_e -> column a of table p a
+dep index p_e -> column b of table p a
+dep index p_e -> table p a
+dep table p -> schema lane n
+> \rel p1
+rel r|p|heap|3|0|p
+col a|integer|||1|p|||||0|
+col b|integer|||1|p|||||0|
+col c|text|default||1|x|||||0|
+ind p1_a_b_idx|i|btree|uivr|1 2|2|int4_ops int4_ops|- -|0 0||p|a integer, b integer
+ind p1_expr_idx|i|btree|ivr|0|1|int4_ops|-|0||p|expr integer
+ind p1_own|i|btree|ivr|2|1|int4_ops|-|0||p|b integer
+inh p
+dep index p1_a_b_idx -> column a of table p1 a
+dep index p1_a_b_idx -> column b of table p1 a
+dep index p1_a_b_idx -> index p_a P
+dep index p1_a_b_idx -> table p1 S
+dep index p1_expr_idx -> column a of table p1 a
+dep index p1_expr_idx -> column a of table p1 a
+dep index p1_expr_idx -> column b of table p1 a
+dep index p1_expr_idx -> index p_e P
+dep index p1_expr_idx -> table p1 S
+dep index p1_expr_idx -> table p1 a
+dep index p1_own -> column b of table p1 a
+dep index p1_own -> index p_b P
+dep index p1_own -> table p1 S
+dep table p1 -> schema lane n
+dep table p1 -> table p a
+> create table p3 partition of p for values from (10) to (20);
+> \rel p3
+rel r|p|heap|3|0|p
+col a|integer|||1|p|||||0|
+col b|integer|||1|p|||||0|
+col c|text|default||1|x|||||0|
+ind p3_a_b_idx|i|btree|uivr|1 2|2|int4_ops int4_ops|- -|0 0||p|a integer, b integer
+ind p3_b_idx|i|btree|ivr|2|1|int4_ops|-|0||p|b integer
+ind p3_expr_idx|i|btree|ivr|0|1|int4_ops|-|0||p|expr integer
+inh p
+dep index p3_a_b_idx -> column a of table p3 a
+dep index p3_a_b_idx -> column b of table p3 a
+dep index p3_a_b_idx -> index p_a P
+dep index p3_a_b_idx -> table p3 S
+dep index p3_b_idx -> column b of table p3 a
+dep index p3_b_idx -> index p_b P
+dep index p3_b_idx -> table p3 S
+dep index p3_expr_idx -> column a of table p3 a
+dep index p3_expr_idx -> column a of table p3 a
+dep index p3_expr_idx -> column b of table p3 a
+dep index p3_expr_idx -> index p_e P
+dep index p3_expr_idx -> table p3 S
+dep index p3_expr_idx -> table p3 a
+dep table p3 -> schema lane n
+dep table p3 -> table p a
+> create unique index e on p (b);
+ERROR:  UNIQUE constraint on partitioned table must include all partitioning columns
+DETAIL:  UNIQUE constraint on table "p" lacks column "a" which is part of the partition key.
+> create unique index e on p using hash (a);
+ERROR:  access method "hash" does not support unique indexes
+> create index concurrently e on p (b);
+ERROR:  CREATE INDEX CONCURRENTLY cannot run inside a transaction block
+> create index p_only on only p (c);
+> \rel p
+rel p|p||3|0|s
+col a|integer||l|0|p|||||0|
+col b|integer||l|0|p|||||0|
+col c|text|default|l|0|x|||||0|
+ind p_a|I|btree|uivr|1 2|2|int4_ops int4_ops|- -|0 0|||a integer, b integer
+ind p_b|I|btree|ivr|2|1|int4_ops|-|0|||b integer
+ind p_e|I|btree|ivr|0|1|int4_ops|-|0|||expr integer
+ind p_only|I|btree|ir|3|1|text_ops|default|0|||c text
+dep column a of table p -> table p i
+dep index p_a -> column a of table p a
+dep index p_a -> column b of table p a
+dep index p_b -> column b of table p a
+dep index p_e -> column a of table p a
+dep index p_e -> column a of table p a
+dep index p_e -> column b of table p a
+dep index p_e -> table p a
+dep index p_only -> column c of table p a
+dep table p -> schema lane n
+> drop index p3_b_idx;
+ERROR:  cannot drop index p3_b_idx because index p_b requires it
+HINT:  You can drop index p_b instead.
+> drop index p_b;
+> \rel p1
+rel r|p|heap|3|0|p
+col a|integer|||1|p|||||0|
+col b|integer|||1|p|||||0|
+col c|text|default||1|x|||||0|
+ind p1_a_b_idx|i|btree|uivr|1 2|2|int4_ops int4_ops|- -|0 0||p|a integer, b integer
+ind p1_expr_idx|i|btree|ivr|0|1|int4_ops|-|0||p|expr integer
+inh p
+dep index p1_a_b_idx -> column a of table p1 a
+dep index p1_a_b_idx -> column b of table p1 a
+dep index p1_a_b_idx -> index p_a P
+dep index p1_a_b_idx -> table p1 S
+dep index p1_expr_idx -> column a of table p1 a
+dep index p1_expr_idx -> column a of table p1 a
+dep index p1_expr_idx -> column b of table p1 a
+dep index p1_expr_idx -> index p_e P
+dep index p1_expr_idx -> table p1 S
+dep index p1_expr_idx -> table p1 a
+dep table p1 -> schema lane n
+dep table p1 -> table p a
+> create table pk (a int, b int, primary key (a), unique (b, a)) partition by list (a);
+> create table pk1 partition of pk for values in (1, 2) partition by hash (b);
+ERROR:  PRIMARY KEY constraint on partitioned table must include all partitioning columns
+DETAIL:  PRIMARY KEY constraint on table "pk1" lacks column "b" which is part of the partition key.
+> create table pk (a int primary key, b int) partition by list (b);
+ERROR:  relation "pk" already exists
+> create table pf (a int, b int, primary key (a)) partition by list (a);
+> create table pf1 partition of pf for values in (1);
+> create table pf11 partition of pf for values in (2);
+> \rel pf
+rel p|p||2|0|s
+col a|integer||nl|0|p|||||0|
+col b|integer||l|0|p|||||0|
+con pf_a_not_null|n|lve|0|1|
+con pf_pkey|p|lven|0|1|
+ind pf_pkey|I|btree|upivr|1|1|int4_ops|-|0|||a integer
+dep column a of table pf -> table pf i
+dep constraint pf_a_not_null on table pf -> column a of table pf a
+dep constraint pf_pkey on table pf -> column a of table pf a
+dep index pf_pkey -> constraint pf_pkey on table pf i
+dep table pf -> schema lane n
+> \rel pf1
+rel r|p|heap|2|0|p
+col a|integer||n|1|p|||||0|
+col b|integer|||1|p|||||0|
+con pf1_pkey|p|ve|1|1|pf_pkey
+con pf_a_not_null|n|ve|1|1|
+ind pf1_pkey|i|btree|upivr|1|1|int4_ops|-|0||p|a integer
+inh pf
+dep constraint pf1_pkey on table pf1 -> column a of table pf1 a
+dep constraint pf1_pkey on table pf1 -> constraint pf_pkey on table pf P
+dep constraint pf1_pkey on table pf1 -> table pf1 S
+dep constraint pf_a_not_null on table pf1 -> column a of table pf1 a
+dep index pf1_pkey -> constraint pf1_pkey on table pf1 i
+dep index pf1_pkey -> index pf_pkey P
+dep index pf1_pkey -> table pf1 S
+dep table pf1 -> schema lane n
+dep table pf1 -> table pf a
+> create table px (a int, b int, exclude (a with =, b with =)) partition by list (a);
+> create table px1 partition of px for values in (1);
+> \rel px1
+rel r|p|heap|2|0|p
+col a|integer|||1|p|||||0|
+col b|integer|||1|p|||||0|
+con px1_a_b_excl|x|ve|1|1,2|px_a_b_excl
+ind px1_a_b_excl|i|btree|xivr|1 2|2|int4_ops int4_ops|- -|0 0||p|a integer, b integer
+inh px
+dep constraint px1_a_b_excl on table px1 -> column a of table px1 a
+dep constraint px1_a_b_excl on table px1 -> column b of table px1 a
+dep constraint px1_a_b_excl on table px1 -> constraint px_a_b_excl on table px P
+dep constraint px1_a_b_excl on table px1 -> table px1 S
+dep index px1_a_b_excl -> constraint px1_a_b_excl on table px1 i
+dep index px1_a_b_excl -> index px_a_b_excl P
+dep index px1_a_b_excl -> table px1 S
+dep table px1 -> schema lane n
+dep table px1 -> table px a
+> create table pe (a int, b int) partition by list ((a + 1));
+> create unique index e on pe (a);
+ERROR:  unsupported UNIQUE constraint with partition key definition
+DETAIL:  UNIQUE constraints cannot be used when partition keys include expressions.
+> drop table p;
+> drop table pf1;
+> \rel pf
+rel p|p||2|0|s
+col a|integer||nl|0|p|||||0|
+col b|integer||l|0|p|||||0|
+con pf_a_not_null|n|lve|0|1|
+con pf_pkey|p|lven|0|1|
+ind pf_pkey|I|btree|upivr|1|1|int4_ops|-|0|||a integer
+dep column a of table pf -> table pf i
+dep constraint pf_a_not_null on table pf -> column a of table pf a
+dep constraint pf_pkey on table pf -> column a of table pf a
+dep index pf_pkey -> constraint pf_pkey on table pf i
+dep table pf -> schema lane n

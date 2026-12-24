@@ -234,18 +234,6 @@ pub struct PortDisk<'a, L, D> {
     inner: &'a mut D,
 }
 
-impl<L: LogLink, D: Disk> PortDisk<'_, L, D> {
-    /// Reads `path` from the core's own disk, also a WAL segment's path: what a directory of an
-    /// earlier format kept there.
-    ///
-    /// # Errors
-    ///
-    /// The error of the read.
-    pub fn inner_read_all(&mut self, path: &Path) -> Result<Vec<u8>, IoErrno> {
-        self.inner.read_all(path)
-    }
-}
-
 impl<L: LogLink, D: Disk> Disk for PortDisk<'_, L, D> {
     fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>, IoErrno> {
         if self.book.is_wal_dir(dir) {

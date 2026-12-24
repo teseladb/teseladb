@@ -260,6 +260,17 @@ pub fn room_here() -> Option<usize> {
     })
 }
 
+/// The bytes in use above this code when it runs on a stack of [`run`]: from here up to where its first call started.
+#[must_use]
+pub fn used_here() -> Option<usize> {
+    let here = stack_address();
+    POOL.with(|p| {
+        let p = p.borrow();
+        let mine = p.busy.iter().find(|&&(base, len)| here >= base && here < base + len);
+        mine.map(|&(base, len)| base + len - here)
+    })
+}
+
 /// Runs `f` with the stack pointer at `top`, catching its panic there.
 fn on_stack(top: *mut u8, f: &mut dyn FnMut()) -> std::thread::Result<()> {
     let mut outcome: std::thread::Result<()> = Ok(());
@@ -377,7 +388,9 @@ mod tests {
         run(4 << 20, &mut |size| {
             let usable = size.expect("a stack of its own");
             room = room_here().map(|r| (usable, r));
+            assert!(used_here().is_some_and(|used| used > 0 && used < 64 << 10));
         });
+        assert_eq!(used_here(), None, "off the stacks of `run`");
         let (usable, left) = room.expect("on a stack of its own");
         assert!(left < usable && left > usable - (64 << 10), "{left} of {usable}");
         assert_eq!(room_here(), None, "off the stacks of `run`");

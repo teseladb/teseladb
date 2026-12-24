@@ -986,6 +986,23 @@ impl<S: StateMachine> MultiRaftCore<S> {
         }
     }
 
+    /// Whether this node's clock reached mark `at` while it may give out marks (005 FR-006,
+    /// FR-032): in margin, vouched for when there are other voters, and with the bound on disk
+    /// above it, as [`MultiRaftCore::read_mark`] requires of the mark of a read served now. A read
+    /// at `at` is then at or below that mark. The round that confirms its leadership leaves
+    /// after this, so its frames carry a clock at or above `at` to the voters, which hand it to
+    /// whoever leads next: that leader's read cache starts above its own clock, and so above
+    /// `at` (`ReadAt` of `spec/tla/HlcLease.tla`). A node that restarts starts its clock above
+    /// the bound. It takes no mark from the clock.
+    pub fn clock_reached(&self, at: Hlc, now: Nanos) -> bool {
+        let clock = &self.cfg.clock.0;
+        if !clock.reached(at) || !clock.covered() || !self.clock_rule.in_margin(now) {
+            return false;
+        }
+        let others = self.groups.values().any(|g| g.raw.conf().voters.len() > 1);
+        !others || self.clock_rule.vouched(now)
+    }
+
     /// Whether a read of `g` with the lease could be served at monotonic time `at` (005 FR-028):
     /// this replica leads it, its clock is in margin and vouched, and the lease covers `at`, as
     /// [`MultiRaftCore::read`] and [`MultiRaftCore::read_mark`] check when a read arrives. The host

@@ -1,0 +1,546 @@
+//! Statements as a client sends them, through every stage, over the ranges in memory.
+
+use std::cell::RefCell;
+use std::fmt::Write;
+use std::rc::Rc;
+
+use teseladb_rel_catalog::bootstrap::initial;
+use teseladb_rel_core::{Oid, Session};
+use teseladb_rel_session::background;
+use teseladb_rel_session::channel::Port;
+use teseladb_rel_session::dispatch::{self, Flow};
+use teseladb_rel_session::wiring::Core;
+use teseladb_rel_session::{guc, portal};
+use teseladb_rel_txn::xact::block;
+use teseladb_sqlwire::rel::frame::Message;
+
+use crate::cluster::TestCluster;
+use crate::core::{Mute, core_of};
+use crate::{Deaf, Nodes};
+
+/// A connection to a cluster made for it.
+pub struct Client {
+    pub session: Session,
+    pub port: Rc<Mute>,
+    core: Rc<Core>,
+    pub cluster: Rc<TestCluster>,
+    pub nodes: Nodes,
+}
+
+impl Client {
+    pub fn new() -> Client {
+        let (cluster, initial) = (TestCluster::new(), initial().expect("the catalogs"));
+        let nodes = Nodes::new();
+        let core = Rc::new(core_of(&cluster, &initial, &nodes));
+        core.found(&initial, cluster.clone(), Mute::new()).expect("made");
+        Client::of(core, cluster, nodes, Oid(5))
+    }
+
+    /// Another one to the same node.
+    pub fn another(&self) -> Client {
+        self.inside(self.session.database)
+    }
+
+    /// Another one to the same node, in a database.
+    pub fn inside(&self, database: Oid) -> Client {
+        Client::of(self.core.clone(), self.cluster.clone(), self.nodes.clone(), database)
+    }
+
+    fn of(core: Rc<Core>, cluster: Rc<TestCluster>, nodes: Nodes, database: Oid) -> Client {
+        let key = nodes.0[0].borrow_mut().enter(3, [7; 32], Deaf);
+        let backend = key.backend.0;
+        nodes.0[0].borrow_mut().note(backend, |a| (a.user, a.database) = (Oid(10), database));
+        // Its locks are its own.
+        let cluster = cluster.seat();
+        let port = Mute::numbered(backend);
+        let (mut session, _) = core.session(cluster.clone(), port.clone());
+        session.database = database;
+        // As a connection starts, in a transaction of its own.
+        block::start_transaction_command(&mut session).expect("a transaction");
+        guc::start(&mut session, teseladb_names::rel::PRODUCT_LOWER, &[]).expect("the settings");
+        block::commit_transaction_command(&mut session).expect("its end");
+        port.sent.take();
+        Client { session, port, core, cluster, nodes }
+    }
+
+    /// The number of its session.
+    pub fn backend(&self) -> i32 {
+        self.port.backend()
+    }
+
+    /// What it was sent since the last time.
+    pub fn sent(&self) -> Vec<u8> {
+        self.port.sent.take()
+    }
+
+    /// Sends a text and gives what comes back, a line for each message.
+    pub fn send(&mut self, text: &str) -> String {
+        let body = [text.as_bytes(), b"\0"].concat();
+        let flow = dispatch::handle(&mut self.session, &Message { tag: b'Q', body });
+        assert_eq!(flow, Flow::Next, "{text}");
+        shown(&self.port.sent.take())
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The messages of the server: the names of the columns, the rows, the tags and the errors.
+fn shown(mut bytes: &[u8]) -> String {
+    let mut out = String::new();
+    while let [tag, a, b, c, d, rest @ ..] = bytes {
+        let length = u32::from_be_bytes([*a, *b, *c, *d]) as usize - 4;
+        let (body, rest) = rest.split_at(length);
+        bytes = rest;
+        match tag {
+            b'T' | b'D' => {
+                let mut values = Vec::new();
+                let mut at = 2;
+                while at < body.len() {
+                    if *tag == b'T' {
+                        let end = at + body[at..].iter().position(|b| *b == 0).unwrap();
+                        values.push(text(&body[at..end]));
+                        at = end + 19;
+                        continue;
+                    }
+                    let length = i32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+                    at += 4;
+                    values.push(match usize::try_from(length) {
+                        Ok(length) => text(&body[at..at + length]),
+                        Err(_) => "null".into(),
+                    });
+                    at += usize::try_from(length).unwrap_or(0);
+                }
+                writeln!(out, "{}", values.join("|")).unwrap();
+            }
+            b'C' => writeln!(out, "[{}]", text(&body[..length - 1])).unwrap(),
+            b'E' | b'N' => {
+                let fields: Vec<_> = body.split(|b| *b == 0).filter(|f| !f.is_empty()).collect();
+                let of = |k: u8| fields.iter().find(|f| f[0] == k).map(|f| text(&f[1..]));
+                let detail = of(b'D').map(|d| format!(" ({d})")).unwrap_or_default();
+                let (level, message) = (of(b'S').unwrap(), of(b'M').unwrap());
+                writeln!(out, "{level}: {message}{detail}").unwrap();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Leaves something for when the session waits for another.
+fn when_it_waits(cluster: &Rc<TestCluster>, run: impl FnOnce() + 'static) {
+    const LOOK_MS: u64 = 20;
+    let again = cluster.clone();
+    cluster.later(
+        LOOK_MS,
+        move || {
+            if again.is_waiting() { run() } else { when_it_waits(&again, run) }
+        },
+    );
+}
+
+#[test]
+fn a_notice_is_sent_before_the_statement_waits() {
+    let mut c = Client::new();
+    c.send("create table t (a int, b text)");
+    c.send("insert into t values (1, 'a')");
+    c.send("create table e (a int); create table \"\u{e9}\" (a int)");
+    for (encoding, word) in [("utf8", "\u{e9}"), ("latin1", "e"), ("latin1", "\u{e9}")] {
+        let mut other = c.another();
+        other.send("begin");
+        assert_eq!(other.send("update t set b = 'b'"), "[UPDATE 1]\n");
+        assert_eq!(c.send(&format!("set client_encoding = {encoding}")), "[SET]\n");
+        let while_waiting = Rc::new(RefCell::new(Vec::new()));
+        let (seen, port) = (while_waiting.clone(), c.port.clone());
+        when_it_waits(&c.cluster, move || {
+            seen.borrow_mut().append(&mut port.sent.borrow_mut());
+            other.send("commit");
+        });
+        let make = format!("create table if not exists \"{word}\" (a int)");
+        let text = format!("{make}; update t set b = 'c'; {make}");
+        let after = c.port.clone();
+        let body = match encoding {
+            "latin1" => text.chars().map(|c| c as u8).chain([0]).collect(),
+            _ => [text.as_bytes(), b"\0"].concat(),
+        };
+        let flow = dispatch::handle(&mut c.session, &Message { tag: b'Q', body });
+        assert_eq!(flow, Flow::Next);
+        let word = if encoding == "latin1" && word != "e" { "\u{fffd}" } else { word };
+        let notice = format!("NOTICE: relation \"{word}\" already exists, skipping\n");
+        // The tag of the first statement waits for more, or for the end.
+        assert_eq!(shown(&while_waiting.take()), notice);
+        let rest = format!("[CREATE TABLE]\n[UPDATE 1]\n{notice}[CREATE TABLE]\n");
+        assert_eq!(shown(&after.sent.take()), rest);
+    }
+}
+
+#[test]
+fn a_query_goes_through_every_stage() {
+    let mut c = Client::new();
+    assert_eq!(c.send("select 1 + 2 as n, 'a' || 'b'"), "n|?column?\n3|ab\n[SELECT 1]\n");
+    assert_eq!(
+        c.send("select relname from pg_class where relname = 'pg_class'"),
+        "relname\npg_class\n[SELECT 1]\n"
+    );
+    assert_eq!(c.send("select 1/0"), "ERROR: division by zero\n");
+}
+
+#[test]
+fn the_columns_are_told_once_for_each_statement() {
+    let mut c = Client::new();
+    let texts = [
+        ("select relname from pg_class where relname in ('pg_class', 'pg_type')", 1),
+        ("select relname from pg_class where relname = 'none'", 1),
+        ("select 1 as told; select 2 as told", 2),
+        ("show work_mem", 1),
+    ];
+    for (text, times) in texts {
+        let body = [text.as_bytes(), b"\0"].concat();
+        assert_eq!(dispatch::handle(&mut c.session, &Message { tag: b'Q', body }), Flow::Next);
+        let sent = c.port.sent.take();
+        let (mut at, mut told) = (0, 0);
+        while at < sent.len() {
+            told += usize::from(sent[at] == b'T');
+            at += 1 + u32::from_be_bytes(sent[at + 1..at + 5].try_into().unwrap()) as usize;
+        }
+        assert_eq!(told, times, "{text}");
+    }
+}
+
+#[test]
+fn the_catalogs_are_read_with_joins_groups_and_cursors() {
+    let mut c = Client::new();
+    let by_kind = "select n.nspname, count(*) from pg_class c join pg_namespace n on n.oid = c.relnamespace \
+                   where c.relkind = 'r' and c.relname = 'pg_class' group by 1 order by 1";
+    assert_eq!(c.send(by_kind), "nspname|count\npg_catalog|1\n[SELECT 1]\n");
+    assert_eq!(c.send("begin"), "[BEGIN]\n");
+    let declared = c.send(
+        "declare c cursor for select typname from pg_type where typlen = 1 order by typname desc",
+    );
+    assert_eq!(declared, "[DECLARE CURSOR]\n");
+    assert_eq!(c.send("fetch 2 from c"), "typname\nchar\nbool\n[FETCH 2]\n");
+    assert_eq!(c.send("fetch 2 from c"), "typname\n[FETCH 0]\n");
+    assert_eq!(c.send("commit"), "[COMMIT]\n");
+}
+
+#[test]
+fn prepared_statements_take_their_values() {
+    let mut c = Client::new();
+    let made = c.send("prepare p (oid, int) as select typname, $2 + 1 from pg_type where oid = $1");
+    assert_eq!(made, "[PREPARE]\n");
+    assert_eq!(c.send("execute p('23', 23)"), "typname|?column?\nint4|24\n[SELECT 1]\n");
+    assert_eq!(c.send("execute p('25', 25)"), "typname|?column?\ntext|26\n[SELECT 1]\n");
+}
+
+#[test]
+fn the_values_of_execute_are_of_the_types_of_the_statement() {
+    let mut c = Client::new();
+    c.send("prepare p (oid, int) as select typname, $2 + 1 from pg_type where oid = $1");
+    let cases = [
+        (
+            "execute p('23')",
+            "wrong number of parameters for prepared statement \"p\" (Expected 2 parameters but got 1.)",
+        ),
+        (
+            "execute p('23', now())",
+            "parameter $2 of type timestamp with time zone cannot be coerced to the expected type integer",
+        ),
+        ("execute p('23', 'x')", "invalid input syntax for type integer: \"x\""),
+        ("execute p('23', (select 1))", "cannot use subquery in EXECUTE parameter"),
+    ];
+    for (text, message) in cases {
+        assert_eq!(c.send(text), format!("ERROR: {message}\n"));
+    }
+    assert_eq!(c.send("execute p('23', 2.6)"), "typname|?column?\nint4|4\n[SELECT 1]\n");
+}
+
+#[test]
+fn a_change_of_the_current_row_needs_a_cursor_on_one() {
+    let mut c = Client::new();
+    let namespace = Oid(2615);
+    let row = |c: &mut Client, name: &str| {
+        let row = portal::current_row(&mut c.session, name, namespace);
+        row.map(|row| row.is_some()).map_err(|e| format!("{} {}", e.code.as_str(), e.message))
+    };
+    let missing = "34000 cursor \"c\" does not exist".to_owned();
+    assert_eq!(row(&mut c, "c"), Err(missing));
+    c.send("begin");
+    c.send("declare c cursor for select oid from pg_namespace where nspname = 'public'");
+    let unplaced = "24000 cursor \"c\" is not positioned on a row".to_owned();
+    assert_eq!(row(&mut c, "c"), Err(unplaced));
+    assert_eq!(c.send("fetch c"), "oid\n2200\n[FETCH 1]\n");
+    assert_eq!(row(&mut c, "c"), Ok(true));
+    c.send("declare h cursor with hold for select oid from pg_namespace");
+    c.send("commit");
+    let held = "24000 cursor \"h\" is held from a previous transaction".to_owned();
+    assert_eq!(row(&mut c, "h"), Err(held));
+}
+
+#[test]
+fn the_commands_of_the_tables_know_where_they_are() {
+    let mut c = Client::new();
+    assert_eq!(c.send("analyze pg_namespace"), "[ANALYZE]\n");
+    c.send("begin");
+    let inside = "ERROR: VACUUM cannot run inside a transaction block\n";
+    assert_eq!(c.send("vacuum pg_namespace"), inside);
+}
+
+#[test]
+fn a_table_is_made_filled_changed_and_read() {
+    let mut c = Client::new();
+    let cases = [
+        ("create table t (a int primary key, b text, c numeric(5,2))", "[CREATE TABLE]\n"),
+        (
+            "insert into t values (1, 'one', 1.5), (2, 'two', null), (3)",
+            "ERROR: VALUES lists must all be the same length\n",
+        ),
+        ("insert into t values (1, 'one', 1.5), (2, 'two', null)", "[INSERT 0 2]\n"),
+        ("insert into t (a) values (3)", "[INSERT 0 1]\n"),
+        ("select * from t order by a", "a|b|c\n1|one|1.50\n2|two|null\n3|null|null\n[SELECT 3]\n"),
+        (
+            "insert into t values (1, 'again')",
+            "ERROR: duplicate key value violates unique constraint \"t_pkey\" (Key (a)=(1) already exists.)\n",
+        ),
+        (
+            "update t set b = b || '!', c = c + 1 where a <= 2 returning a, b, c",
+            "a|b|c\n1|one!|2.50\n2|two!|null\n[UPDATE 2]\n",
+        ),
+        ("delete from t where a = 3", "[DELETE 1]\n"),
+        ("select count(*), sum(c), max(b) from t", "count|sum|max\n2|2.50|two!\n[SELECT 1]\n"),
+        ("create index t_b on t (b)", "[CREATE INDEX]\n"),
+        ("select a from t where b = 'two!'", "a\n2\n[SELECT 1]\n"),
+    ];
+    for (text, expected) in cases {
+        assert_eq!(c.send(text), expected, "{text}");
+    }
+}
+
+#[test]
+fn a_savepoint_takes_away_only_what_came_after_it() {
+    let mut c = Client::new();
+    c.send("create table t (a int primary key)");
+    for text in ["begin", "insert into t values (4)", "savepoint s", "insert into t values (5)"] {
+        assert!(!c.send(text).contains("ERROR"), "{text}");
+    }
+    assert_eq!(c.send("rollback to s"), "[ROLLBACK]\n");
+    assert_eq!(c.send("commit"), "[COMMIT]\n");
+    assert_eq!(c.send("select a from t"), "a\n4\n[SELECT 1]\n");
+}
+
+#[test]
+fn the_rows_of_a_table_change_in_transactions() {
+    let mut c = Client::new();
+    let mut check = |text: &str, answer: &str| assert_eq!(c.send(text), answer, "{text}");
+    check("create table t (a int primary key, b text, c numeric(5,2))", "[CREATE TABLE]\n");
+    check("insert into t values (1, 'one', 1.5), (2, 'two', null)", "[INSERT 0 2]\n");
+    check(
+        "insert into t values (1, 'again')",
+        "ERROR: duplicate key value violates unique constraint \"t_pkey\" (Key (a)=(1) already exists.)\n",
+    );
+    check(
+        "update t set b = b || '!', c = c + 1 returning a, b, c",
+        "a|b|c\n1|one!|2.50\n2|two!|null\n[UPDATE 2]\n",
+    );
+    check("create index t_b on t (b)", "[CREATE INDEX]\n");
+    check("begin", "[BEGIN]\n");
+    check("insert into t values (4, 'four', 4)", "[INSERT 0 1]\n");
+    check("savepoint s", "[SAVEPOINT]\n");
+    check("delete from t", "[DELETE 3]\n");
+    check("rollback to s", "[ROLLBACK]\n");
+    check("commit", "[COMMIT]\n");
+    check("select a from t order by b desc", "a\n2\n1\n4\n[SELECT 3]\n");
+    check("vacuum t", "[VACUUM]\n");
+}
+
+#[test]
+fn a_view_is_rewritten() {
+    let mut c = Client::new();
+    let mut check = |text: &str, answer: &str| assert_eq!(c.send(text), answer, "{text}");
+    check("create table t (id int primary key, v text)", "[CREATE TABLE]\n");
+    check("create view big as select id, upper(v) as u from t where id > 1", "[CREATE VIEW]\n");
+    check("insert into t values (1, 'one'), (2, 'two')", "[INSERT 0 2]\n");
+    check("update t set v = 'dos' where id = 2", "[UPDATE 1]\n");
+    check("select * from big", "id|u\n2|DOS\n[SELECT 1]\n");
+}
+
+#[test]
+fn the_privileges_of_a_setting_need_one_that_can_be() {
+    let mut c = Client::new();
+    let mut check = |text: &str, answer: &str| assert_eq!(c.send(text), answer, "{text}");
+    check("grant set on parameter work_mem to public", "[GRANT]\n");
+    check("grant set on parameter none.such to public", "[GRANT]\n");
+    check(
+        "grant set on parameter nosuch to public",
+        "ERROR: unrecognized configuration parameter \"nosuch\"\n",
+    );
+    check(
+        "grant set on parameter \"a b.c\" to public",
+        "ERROR: invalid configuration parameter name \"a b.c\" (Custom parameter names must be two or more simple identifiers separated by dots.)\n",
+    );
+    check(
+        "select parname from pg_parameter_acl order by 1",
+        "parname\nnone.such\nwork_mem\n[SELECT 2]\n",
+    );
+}
+
+#[test]
+fn a_published_table_says_which_row_changes() {
+    let mut c = Client::new();
+    let mut check = |text: &str, answer: &str| assert_eq!(c.send(text), answer, "{text}");
+    check("create table t (id int, v text)", "[CREATE TABLE]\n");
+    check("create publication p for table t", "[CREATE PUBLICATION]\n");
+    check("insert into t values (1, 'one')", "[INSERT 0 1]\n");
+    check(
+        "update t set v = 'x'",
+        "ERROR: cannot update table \"t\" because it does not have a replica identity and publishes updates\n",
+    );
+    check("alter table t add primary key (id)", "[ALTER TABLE]\n");
+    check("update t set v = 'x'", "[UPDATE 1]\n");
+}
+
+#[test]
+fn a_temporary_table_is_empty_after_each_transaction() {
+    let mut c = Client::new();
+    let mut check = |text: &str, answer: &str| assert_eq!(c.send(text), answer, "{text}");
+    check("create temp table t (a int) on commit delete rows", "[CREATE TABLE]\n");
+    check("begin", "[BEGIN]\n");
+    check("insert into t values (1)", "[INSERT 0 1]\n");
+    check("select a from t", "a\n1\n[SELECT 1]\n");
+    check("commit", "[COMMIT]\n");
+    check("select a from t", "a\n[SELECT 0]\n");
+    check("begin", "[BEGIN]\n");
+    check("create temp table u (a int) on commit drop", "[CREATE TABLE]\n");
+    check("commit", "[COMMIT]\n");
+    check("select a from u", "ERROR: relation \"u\" does not exist\n");
+}
+
+#[test]
+fn a_table_that_changed_much_is_analyzed_by_the_node() {
+    let mut c = Client::new();
+    let rows = "select reltuples from pg_class where relname = 'much'";
+    c.send("create table much (a int); create table little (a int)");
+    c.send("insert into much select generate_series(1, 100); insert into little values (1)");
+    assert_eq!(c.send(rows), "reltuples\n-1\n[SELECT 1]\n");
+    let mut session = || Ok(c.core.session(c.cluster.clone(), Mute::new()).0);
+    let (errors, nap) = background::analyze(&mut session).expect("the databases");
+    assert_eq!((errors, nap), (Vec::new(), background::NAP));
+    assert_eq!(c.send(rows), "reltuples\n100\n[SELECT 1]\n");
+    let little = c.send("select reltuples from pg_class where relname = 'little'");
+    assert_eq!(little, "reltuples\n-1\n[SELECT 1]\n");
+}
+
+#[test]
+fn the_whole_database_is_analyzed() {
+    let mut c = Client::new();
+    assert_eq!(c.send("analyze"), "[ANALYZE]\n");
+    let asked = "select count(*) > 100 as many from pg_statistic";
+    assert_eq!(c.send(asked), "many\nt\n[SELECT 1]\n");
+}
+
+/// What the reference answers to a query of a sequence, whose numbers are not the rows of a table.
+#[test]
+fn a_sequence_is_read_as_a_table_of_one_row() {
+    let mut c = Client::new();
+    let row = |values: &str| format!("last_value|log_cnt|is_called\n{values}\n[SELECT 1]\n");
+    let cases = [
+        ("create sequence q", "[CREATE SEQUENCE]\n".to_owned()),
+        ("select * from q", row("1|0|f")),
+        ("select nextval('q')", "nextval\n1\n[SELECT 1]\n".to_owned()),
+        ("select * from q", row("1|32|t")),
+        ("select xmin, ctid from q", "xmin|ctid\n2|(0,1)\n[SELECT 1]\n".to_owned()),
+        ("select count(*) from q where last_value > 5", "count\n0\n[SELECT 1]\n".to_owned()),
+        (
+            "select q.is_called, n from q, generate_series(1, 2) n",
+            "is_called|n\nt|1\nt|2\n[SELECT 2]\n".to_owned(),
+        ),
+        ("select is_called from q where ctid = '(0,1)'", "is_called\nt\n[SELECT 1]\n".to_owned()),
+        ("alter sequence q restart 40", "[ALTER SEQUENCE]\n".to_owned()),
+        ("select * from q", row("40|0|f")),
+        ("select setval('q', 50)", "setval\n50\n[SELECT 1]\n".to_owned()),
+        ("select * from q", row("50|0|t")),
+        ("begin", "[BEGIN]\n".to_owned()),
+        ("declare w scroll cursor for select last_value from q", "[DECLARE CURSOR]\n".to_owned()),
+        ("fetch 2 from w", "last_value\n50\n[FETCH 1]\n".to_owned()),
+        ("fetch backward 1 from w", "last_value\n50\n[FETCH 1]\n".to_owned()),
+        ("fetch backward 1 from w", "last_value\n[FETCH 0]\n".to_owned()),
+        ("fetch 1 from w", "last_value\n50\n[FETCH 1]\n".to_owned()),
+        ("commit", "[COMMIT]\n".to_owned()),
+    ];
+    for (text, expected) in cases {
+        assert_eq!(c.send(text), expected, "{text}");
+    }
+}
+
+#[test]
+fn what_cannot_be_explained_says_why() {
+    let mut c = Client::new();
+    let mut check = |text: &str, answer: &str| assert_eq!(c.send(text), answer, "{text}");
+    check("prepare p(int) as select $1 + 1", "[PREPARE]\n");
+    check(
+        "explain (costs off) execute p",
+        "ERROR: wrong number of parameters for prepared statement \"p\" (Expected 1 parameters but got 0.)\n",
+    );
+    check("explain (costs off) execute q(1)", "ERROR: prepared statement \"q\" does not exist\n");
+    check("explain (analize) select 1", "ERROR: unrecognized EXPLAIN option \"analize\"\n");
+}
+
+#[test]
+fn the_temporary_tables_go_with_the_session() {
+    let mut c = Client::new();
+    let left = "select count(*) from pg_class where relname in ('one', 'two')";
+    let schemas = "select count(*) from pg_namespace where nspname ~ '^pg_(toast_)?temp_'";
+    c.send("create temp table one (a text primary key); create temp table two (b int)");
+    assert_eq!(c.send(left), "count\n2\n[SELECT 1]\n");
+    assert_eq!(c.send("discard temp"), "[DISCARD TEMP]\n");
+    assert_eq!(c.send(left), "count\n0\n[SELECT 1]\n");
+    // The schema stays for the next ones.
+    assert_eq!(c.send(schemas), "count\n2\n[SELECT 1]\n");
+    c.send("create temp table one (a text)");
+    dispatch::end(&mut c.session).expect("the end");
+    assert_eq!(c.send(left), "count\n0\n[SELECT 1]\n");
+    assert_eq!(c.send(schemas), "count\n0\n[SELECT 1]\n");
+}
+
+#[test]
+fn what_the_catalogs_keep_is_written_again() {
+    let mut c = Client::new();
+    let mut check = |text: &str, answer: &str| assert_eq!(c.send(text), answer, "{text}");
+    check("create table t (id int primary key, v text)", "[CREATE TABLE]\n");
+    check("create view big as select id from t where id > 1", "[CREATE VIEW]\n");
+    check(
+        "select pg_get_viewdef('big'::regclass)",
+        "pg_get_viewdef\n SELECT id\n   FROM t\n  WHERE (id > 1);\n[SELECT 1]\n",
+    );
+    // The condition of the part that goes says which rows are still referred to.
+    check("create table p (a int primary key) partition by list (a)", "[CREATE TABLE]\n");
+    check("create table p1 partition of p for values in (1)", "[CREATE TABLE]\n");
+    check("create table r (a int references p)", "[CREATE TABLE]\n");
+    check("insert into p values (1); insert into r values (1)", "[INSERT 0 1]\n[INSERT 0 1]\n");
+    check(
+        "alter table p detach partition p1",
+        "ERROR: removing partition \"p1\" violates foreign key constraint \"r_a_fkey_1\" (Key (a)=(1) is still referenced from table \"r\".)\n",
+    );
+}
+
+/// As a wrapper does with the transaction of another server, which can be the same database: it commits it before its own.
+#[test]
+fn a_change_of_the_schema_waits_for_what_another_session_commits_before_it() {
+    let mut a = Client::new();
+    a.send("create table here (a int)");
+    a.send("create table there (a int)");
+    let mut b = a.another();
+    a.send("begin");
+    a.send("truncate here");
+    assert_eq!(b.send("begin; truncate there"), "[BEGIN]\n[TRUNCATE TABLE]\n");
+    let hook = move |s: &mut Session, _: bool| {
+        let ends = move |_: &mut Session, _: bool| {
+            assert_eq!(b.send("commit"), "[COMMIT]\n");
+            Ok(())
+        };
+        s.txn().at_end(s, Box::new(ends));
+        Ok(())
+    };
+    a.session.txn().at_end(&mut a.session, Box::new(hook));
+    assert_eq!(a.send("commit"), "[COMMIT]\n");
+}

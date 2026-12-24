@@ -1322,6 +1322,20 @@ fn client_metrics(out: &mut String, working: &[u32], moved: u64) {
     let _ = writeln!(out, "# TYPE {name} counter\n{name} {moved}");
 }
 
+/// The commands that read several ranges at one mark (005 FR-044), by who served the mark when they
+/// took it: the views of all their ranges, or the core of a range whose view lacked a
+/// transactional entry at or below the mark or a write answered before.
+fn command_mark_metrics(out: &mut String, (views, cores): (u64, u64)) {
+    let name = "teseladb_command_marks_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Read commands over several ranges, by who served their one mark at first."
+    );
+    let _ = writeln!(out, "# TYPE {name} counter");
+    let _ = writeln!(out, "{name}{{served=\"views\"}} {views}");
+    let _ = writeln!(out, "{name}{{served=\"cores\"}} {cores}");
+}
+
 /// The reads the connections' threads served without the cores (005 FR-028), and those whose
 /// range's view sent them back to its core (a write in flight, an intent, a view past its time).
 fn outside_metrics(out: &mut String, (served, declined, unchanged, blocks): (u64, u64, u64, u64)) {
@@ -1523,6 +1537,11 @@ impl AdminBackend for NodeAdmin {
             crate::backend::blocks_read_outside(),
         );
         outside_metrics(&mut out, outside);
+        let marks = (
+            crate::backend::commands_marked_on_views(),
+            crate::backend::commands_marked_on_cores(),
+        );
+        command_mark_metrics(&mut out, marks);
         let lags = crate::backend::range_lags(crate::clock::wall_ms());
         stream_metrics(&mut out, teseladb_wire::commands::change_stream::stream_metrics(), &lags);
         search_metrics(
@@ -2471,6 +2490,21 @@ mod tests {
         ] {
             assert!(out.lines().any(|l| l == line), "{line} in {out}");
         }
+    }
+
+    #[test]
+    fn the_marks_of_commands_over_several_ranges_are_counted_by_who_served_them() {
+        let mut out = String::new();
+        command_mark_metrics(&mut out, (7, 2));
+        assert!(
+            out.lines().any(|l| l == "teseladb_command_marks_total{served=\"views\"} 7"),
+            "{out}"
+        );
+        assert!(
+            out.lines().any(|l| l == "teseladb_command_marks_total{served=\"cores\"} 2"),
+            "{out}"
+        );
+        assert!(out.lines().any(|l| l == "# TYPE teseladb_command_marks_total counter"), "{out}");
     }
 
     #[test]

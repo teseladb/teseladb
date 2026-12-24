@@ -1,0 +1,2621 @@
+SELECT ts_lexize('ispell', 'Gogle');
+>
+%%
+SELECT ts_lexize('ispell', 'ballsklubber');
+>
+%%
+SELECT ts_lexize('ispell', 'ballyklubber');
+>{ball,klubber}
+%%
+SELECT ts_lexize('ispell', 'booked');
+>
+%%
+SELECT ts_lexize('ispell', 'booking');
+>{booking,book}
+%%
+SELECT ts_lexize('ispell', 'bookings');
+>{booking,book}
+%%
+SELECT ts_lexize('ispell', 'ex-machina');
+>
+%%
+SELECT ts_lexize('ispell', 'foot');
+>{foot}
+%%
+SELECT ts_lexize('ispell', 'footballklubber');
+>{footballklubber,foot,ball,klubber,football,klubber}
+%%
+SELECT ts_lexize('ispell', 'footballyklubber');
+>{foot,ball,klubber}
+%%
+SELECT ts_lexize('ispell', 'footklubber');
+>{foot,klubber}
+%%
+SELECT ts_lexize('ispell', 'foots');
+>{foot}
+%%
+SELECT ts_lexize('ispell', 'indices');
+>
+%%
+SELECT ts_lexize('ispell', 'one');
+>
+%%
+SELECT ts_lexize('ispell', 'rebook');
+>
+%%
+SELECT ts_lexize('ispell', 'rebooking');
+>{booking,book}
+%%
+SELECT ts_lexize('ispell', 'rebookings');
+>{booking,book}
+%%
+SELECT ts_lexize('ispell', 'sk');
+>
+%%
+SELECT ts_lexize('ispell', 'skies');
+>{sky}
+%%
+SELECT ts_lexize('ispell', 'unbook');
+>{book}
+%%
+SELECT ts_lexize('ispell', 'unbooking');
+>{book}
+%%
+SELECT ts_lexize('ispell', 'unbookings');
+>{book}
+%%
+SELECT ts_lexize('ispell', 'ball');
+>{ball}
+%%
+SELECT ts_lexize('ispell', 'ballfoot');
+>{ball,foot}
+%%
+SELECT ts_lexize('ispell', 'ballmachinamachinaies');
+>
+%%
+SELECT ts_lexize('ispell', 'ballrebookbootings');
+>
+%%
+SELECT ts_lexize('ispell', 'balls');
+>{ball}
+%%
+SELECT ts_lexize('ispell', 'ballsbookedreski');
+>
+%%
+SELECT ts_lexize('ispell', 'ballsfootingsun');
+>
+%%
+SELECT ts_lexize('ispell', 'ballsskis');
+>
+%%
+SELECT ts_lexize('ispell', 'book');
+>{book}
+%%
+SELECT ts_lexize('ispell', 'bookedfootsfoots');
+>
+%%
+SELECT ts_lexize('ispell', 'bookedmachina');
+>
+%%
+SELECT ts_lexize('ispell', 'bookedmachinamachinaskybookies');
+>
+%%
+SELECT ts_lexize('ispell', 'bookedmachinaskyski');
+>
+%%
+SELECT ts_lexize('ispell', 'bookfoot');
+>
+%%
+SELECT ts_lexize('ispell', 'bookfootsbookingsysky');
+>
+%%
+SELECT ts_lexize('ispell', 'bookiesing');
+>
+%%
+SELECT ts_lexize('ispell', 'bookiesreballysky');
+>
+%%
+SELECT ts_lexize('ispell', 'bookiessk');
+>
+%%
+SELECT ts_lexize('ispell', 'bookings');
+>{booking,book}
+%%
+SELECT ts_lexize('ispell', 'bookingsedinging');
+>
+%%
+SELECT ts_lexize('ispell', 'bookingssky');
+>
+%%
+SELECT ts_lexize('ispell', 'bookmachinaiesreski');
+>
+%%
+SELECT ts_lexize('ispell', 'bootbootmachina');
+>
+%%
+SELECT ts_lexize('ispell', 'bootiesingsing');
+>
+%%
+SELECT ts_lexize('ispell', 'bootklubberklubbery');
+>
+%%
+SELECT ts_lexize('ispell', 'ed');
+>
+%%
+SELECT ts_lexize('ispell', 'edbootbookfoot');
+>
+%%
+SELECT ts_lexize('ispell', 'edingsskyingfoots');
+>
+%%
+SELECT ts_lexize('ispell', 'edklubber');
+>
+%%
+SELECT ts_lexize('ispell', 'edreingsbookedmachina');
+>
+%%
+SELECT ts_lexize('ispell', 'edskfootsre');
+>
+%%
+SELECT ts_lexize('ispell', 'ex-');
+>
+%%
+SELECT ts_lexize('ispell', 'ex-footsmachinafoot');
+>
+%%
+SELECT ts_lexize('ispell', 'ex-s');
+>
+%%
+SELECT ts_lexize('ispell', 'ex-skyings');
+>
+%%
+SELECT ts_lexize('ispell', 'ex-sreies');
+>
+%%
+SELECT ts_lexize('ispell', 'ex-yskex-re');
+>
+%%
+SELECT ts_lexize('ispell', 'footballsskbookies');
+>
+%%
+SELECT ts_lexize('ispell', 'footbookedbookingsboot');
+>
+%%
+SELECT ts_lexize('ispell', 'foots');
+>{foot}
+%%
+SELECT ts_lexize('ispell', 'footsskskyex-y');
+>
+%%
+SELECT ts_lexize('ispell', 'ies');
+>
+%%
+SELECT ts_lexize('ispell', 'iesballs');
+>
+%%
+SELECT ts_lexize('ispell', 'iesballski');
+>
+%%
+SELECT ts_lexize('ispell', 'iesbook');
+>
+%%
+SELECT ts_lexize('ispell', 'iesedrebookiesex-');
+>
+%%
+SELECT ts_lexize('ispell', 'iesskyunbookedy');
+>
+%%
+SELECT ts_lexize('ispell', 'iesunex-');
+>
+%%
+SELECT ts_lexize('ispell', 'ing');
+>
+%%
+SELECT ts_lexize('ispell', 'ingedskyball');
+>
+%%
+SELECT ts_lexize('ispell', 'ingiesballsbookies');
+>
+%%
+SELECT ts_lexize('ispell', 'ings');
+>
+%%
+SELECT ts_lexize('ispell', 'ingsiesbookiesyboot');
+>
+%%
+SELECT ts_lexize('ispell', 'klubberbookbook');
+>
+%%
+SELECT ts_lexize('ispell', 'klubberunedbookiesmachina');
+>
+%%
+SELECT ts_lexize('ispell', 'machinaingbookings');
+>
+%%
+SELECT ts_lexize('ispell', 'machinaingssball');
+>
+%%
+SELECT ts_lexize('ispell', 'machinaklubberingsbookedball');
+>
+%%
+SELECT ts_lexize('ispell', 'machinareedball');
+>
+%%
+SELECT ts_lexize('ispell', 'machinaunex-');
+>
+%%
+SELECT ts_lexize('ispell', 'rebookingsballbookings');
+>
+%%
+SELECT ts_lexize('ispell', 'rebootbookklubber');
+>
+%%
+SELECT ts_lexize('ispell', 's');
+>
+%%
+SELECT ts_lexize('ispell', 'sk');
+>
+%%
+SELECT ts_lexize('ispell', 'skfoot');
+>
+%%
+SELECT ts_lexize('ispell', 'ski');
+>
+%%
+SELECT ts_lexize('ispell', 'skifootsbooted');
+>
+%%
+SELECT ts_lexize('ispell', 'skings');
+>
+%%
+SELECT ts_lexize('ispell', 'skyedskymachinamachina');
+>
+%%
+SELECT ts_lexize('ispell', 'skymachina');
+>
+%%
+SELECT ts_lexize('ispell', 'unbookiesbookingsskiun');
+>
+%%
+SELECT ts_lexize('ispell', 'unbookingsskiskski');
+>
+%%
+SELECT ts_lexize('ispell', 'unedsmachinaies');
+>
+%%
+SELECT ts_lexize('ispell', 'unfootsingsun');
+>
+%%
+SELECT ts_lexize('ispell', 'uniesex-foots');
+>
+%%
+SELECT ts_lexize('ispell', 'ununsking');
+>
+%%
+SELECT ts_lexize('ispell', 'y');
+>
+%%
+SELECT ts_lexize('ispell', 'ybookingsboot');
+>
+%%
+SELECT ts_lexize('ispell', 'ybootbookiesballs');
+>
+%%
+SELECT ts_lexize('ispell', 'ysedex-bookings');
+>
+%%
+SELECT ts_lexize('ispell', 'yy');
+>
+%%
+SELECT ts_lexize('ispell', 'yyingsunballs');
+>
+%%
+SELECT ts_lexize('ispell', '');
+>
+%%
+SELECT ts_lexize('ispell', 'SKIES');
+>{sky}
+%%
+SELECT ts_lexize('ispell', 'Fußball');
+>
+%%
+SELECT ts_lexize('hunspell', 'Gogle');
+>
+%%
+SELECT ts_lexize('hunspell', 'ballsklubber');
+>
+%%
+SELECT ts_lexize('hunspell', 'ballyklubber');
+>{ball,klubber}
+%%
+SELECT ts_lexize('hunspell', 'booked');
+>
+%%
+SELECT ts_lexize('hunspell', 'booking');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell', 'bookings');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell', 'ex-machina');
+>
+%%
+SELECT ts_lexize('hunspell', 'foot');
+>{foot}
+%%
+SELECT ts_lexize('hunspell', 'footballklubber');
+>{footballklubber,foot,ball,klubber,football,klubber}
+%%
+SELECT ts_lexize('hunspell', 'footballyklubber');
+>{foot,ball,klubber}
+%%
+SELECT ts_lexize('hunspell', 'footklubber');
+>{foot,klubber}
+%%
+SELECT ts_lexize('hunspell', 'foots');
+>{foot}
+%%
+SELECT ts_lexize('hunspell', 'indices');
+>
+%%
+SELECT ts_lexize('hunspell', 'one');
+>
+%%
+SELECT ts_lexize('hunspell', 'rebook');
+>
+%%
+SELECT ts_lexize('hunspell', 'rebooking');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell', 'rebookings');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell', 'sk');
+>
+%%
+SELECT ts_lexize('hunspell', 'skies');
+>{sky}
+%%
+SELECT ts_lexize('hunspell', 'unbook');
+>{book}
+%%
+SELECT ts_lexize('hunspell', 'unbooking');
+>{book}
+%%
+SELECT ts_lexize('hunspell', 'unbookings');
+>{book}
+%%
+SELECT ts_lexize('hunspell', 'ball');
+>{ball}
+%%
+SELECT ts_lexize('hunspell', 'ballballs');
+>{ball,ball}
+%%
+SELECT ts_lexize('hunspell', 'ballballsballsballs');
+>
+%%
+SELECT ts_lexize('hunspell', 'ballfootsballbook');
+>
+%%
+SELECT ts_lexize('hunspell', 'ballfootsk');
+>
+%%
+SELECT ts_lexize('hunspell', 'ballklubberball');
+>{ball,klubber,ball}
+%%
+SELECT ts_lexize('hunspell', 'balls');
+>{ball}
+%%
+SELECT ts_lexize('hunspell', 'ballsbooty');
+>
+%%
+SELECT ts_lexize('hunspell', 'ballseds');
+>
+%%
+SELECT ts_lexize('hunspell', 'ballsfootsbook');
+>
+%%
+SELECT ts_lexize('hunspell', 'ballsfootskskiballs');
+>
+%%
+SELECT ts_lexize('hunspell', 'ballsingun');
+>
+%%
+SELECT ts_lexize('hunspell', 'book');
+>{book}
+%%
+SELECT ts_lexize('hunspell', 'bookball');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookballsfootsex-foots');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookedfoot');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookedingbootings');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookedingskimachina');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookedskyingballsex-');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookedunskex-bookings');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookfootklubber');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookies');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookiesfootsunsky');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookings');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell', 'bookingsballball');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookingsfootiesskyex-');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookingsingsbootballs');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookingsingsingsksk');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookingsmachinafoots');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookingsmachinaunbookedies');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookingsskboot');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookingsskiballskyre');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookingsskymachinafootsk');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookingsyfootsbootings');
+>
+%%
+SELECT ts_lexize('hunspell', 'bookingsyingballballs');
+>
+%%
+SELECT ts_lexize('hunspell', 'boot');
+>
+%%
+SELECT ts_lexize('hunspell', 'bootskies');
+>
+%%
+SELECT ts_lexize('hunspell', 'eded');
+>
+%%
+SELECT ts_lexize('hunspell', 'edfootfoot');
+>
+%%
+SELECT ts_lexize('hunspell', 'edskire');
+>
+%%
+SELECT ts_lexize('hunspell', 'ex-');
+>
+%%
+SELECT ts_lexize('hunspell', 'ex-bookedbookingsings');
+>
+%%
+SELECT ts_lexize('hunspell', 'ex-bookingssbookedsk');
+>
+%%
+SELECT ts_lexize('hunspell', 'ex-klubbers');
+>
+%%
+SELECT ts_lexize('hunspell', 'ex-skbooty');
+>
+%%
+SELECT ts_lexize('hunspell', 'foot');
+>{foot}
+%%
+SELECT ts_lexize('hunspell', 'foots');
+>{foot}
+%%
+SELECT ts_lexize('hunspell', 'footsfootbooksk');
+>
+%%
+SELECT ts_lexize('hunspell', 'footsfooted');
+>
+%%
+SELECT ts_lexize('hunspell', 'footsklubbersed');
+>
+%%
+SELECT ts_lexize('hunspell', 'ies');
+>
+%%
+SELECT ts_lexize('hunspell', 'iesklubberbookbookiesfoot');
+>
+%%
+SELECT ts_lexize('hunspell', 'ing');
+>
+%%
+SELECT ts_lexize('hunspell', 'ingbookedbookedex-');
+>
+%%
+SELECT ts_lexize('hunspell', 'ingbookedklubberski');
+>
+%%
+SELECT ts_lexize('hunspell', 'ings');
+>
+%%
+SELECT ts_lexize('hunspell', 'ingsex-booky');
+>
+%%
+SELECT ts_lexize('hunspell', 'ingsuningsbookingsboot');
+>
+%%
+SELECT ts_lexize('hunspell', 'klubber');
+>{klubber}
+%%
+SELECT ts_lexize('hunspell', 'klubberball');
+>{klubber,ball}
+%%
+SELECT ts_lexize('hunspell', 'klubberex-');
+>
+%%
+SELECT ts_lexize('hunspell', 'klubberreski');
+>
+%%
+SELECT ts_lexize('hunspell', 'klubberskiballsun');
+>
+%%
+SELECT ts_lexize('hunspell', 'klubberssklubber');
+>
+%%
+SELECT ts_lexize('hunspell', 'machinabookeding');
+>
+%%
+SELECT ts_lexize('hunspell', 'machinabookiesskyboot');
+>
+%%
+SELECT ts_lexize('hunspell', 'machinabookings');
+>
+%%
+SELECT ts_lexize('hunspell', 'machinabootiessk');
+>
+%%
+SELECT ts_lexize('hunspell', 'machinaskex-');
+>
+%%
+SELECT ts_lexize('hunspell', 'machinaskyun');
+>
+%%
+SELECT ts_lexize('hunspell', 'machinaun');
+>
+%%
+SELECT ts_lexize('hunspell', 'machinay');
+>
+%%
+SELECT ts_lexize('hunspell', 'reskreski');
+>
+%%
+SELECT ts_lexize('hunspell', 's');
+>
+%%
+SELECT ts_lexize('hunspell', 'sbooked');
+>
+%%
+SELECT ts_lexize('hunspell', 'skballbooked');
+>
+%%
+SELECT ts_lexize('hunspell', 'skiballs');
+>
+%%
+SELECT ts_lexize('hunspell', 'skibook');
+>
+%%
+SELECT ts_lexize('hunspell', 'sky');
+>{sky}
+%%
+SELECT ts_lexize('hunspell', 'skyfootfootsed');
+>
+%%
+SELECT ts_lexize('hunspell', 'skyfootingbookklubber');
+>
+%%
+SELECT ts_lexize('hunspell', 'skyre');
+>
+%%
+SELECT ts_lexize('hunspell', 'uned');
+>
+%%
+SELECT ts_lexize('hunspell', 'y');
+>
+%%
+SELECT ts_lexize('hunspell', 'yballfootssfoots');
+>
+%%
+SELECT ts_lexize('hunspell', 'yskyies');
+>
+%%
+SELECT ts_lexize('hunspell', '');
+>
+%%
+SELECT ts_lexize('hunspell', 'SKIES');
+>{sky}
+%%
+SELECT ts_lexize('hunspell', 'Fußball');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'Gogle');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'ballsklubber');
+>{ball,klubber}
+%%
+SELECT ts_lexize('hunspell_long', 'ballyklubber');
+>{ball,klubber}
+%%
+SELECT ts_lexize('hunspell_long', 'booked');
+>{book}
+%%
+SELECT ts_lexize('hunspell_long', 'booking');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell_long', 'bookings');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell_long', 'ex-machina');
+>{ex-,machina}
+%%
+SELECT ts_lexize('hunspell_long', 'foot');
+>{foot}
+%%
+SELECT ts_lexize('hunspell_long', 'footballklubber');
+>{footballklubber,foot,ball,klubber,football,klubber}
+%%
+SELECT ts_lexize('hunspell_long', 'footballyklubber');
+>{foot,ball,klubber}
+%%
+SELECT ts_lexize('hunspell_long', 'footklubber');
+>{foot,klubber}
+%%
+SELECT ts_lexize('hunspell_long', 'foots');
+>{foot}
+%%
+SELECT ts_lexize('hunspell_long', 'indices');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'one');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'rebook');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'rebooking');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell_long', 'rebookings');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell_long', 'sk');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'skies');
+>{sky}
+%%
+SELECT ts_lexize('hunspell_long', 'unbook');
+>{book}
+%%
+SELECT ts_lexize('hunspell_long', 'unbooking');
+>{book}
+%%
+SELECT ts_lexize('hunspell_long', 'unbookings');
+>{book}
+%%
+SELECT ts_lexize('hunspell_long', 'ball');
+>{ball}
+%%
+SELECT ts_lexize('hunspell_long', 'ballingbookies');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'ballre');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'ballreyingsing');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'ballsbookballsex-');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'ballsbootbookingsklubberfoots');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'bookballsfootbook');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'booked');
+>{book}
+%%
+SELECT ts_lexize('hunspell_long', 'bookedball');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'bookedmachinafoot');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'bookedskybootfootsre');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'bookedyre');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'bookingsfootsballs');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'bookmachinaiesre');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'bootbootiesfootsbooked');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'booting');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'bootskyiesbook');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'edsies');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'edysboot');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'ex-');
+>{ex-}
+%%
+SELECT ts_lexize('hunspell_long', 'ex-ingsunbookings');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'foot');
+>{foot}
+%%
+SELECT ts_lexize('hunspell_long', 'footballbookiesybookings');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'footbookingssky');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'footiesfoots');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'footsbookedballs');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'footsbookiesbookeded');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'footsbookings');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'footsex-');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'footsings');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'footssksky');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'footun');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'ies');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'iesballs');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'iesies');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'ingball');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'ingiess');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'ings');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'ingsy');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'klubberbookings');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'klubberbookingsballskied');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'klubbered');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'klubberex-skyski');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'klubberski');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'machina');
+>{machina}
+%%
+SELECT ts_lexize('hunspell_long', 'machinaballfootsklubber');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'machinaex-ballklubberski');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'machinaklubberbootklubberex-');
+>
+%%
+SELECT ts_lexize('hunspell_long', 're');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'reex-klubberex-booked');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'refoots');
+>{foot}
+%%
+SELECT ts_lexize('hunspell_long', 'reskiing');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'reunbookingsball');
+>
+%%
+SELECT ts_lexize('hunspell_long', 's');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'sex-ballsfootfoot');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'singskiiess');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'singsmachinasky');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'skballss');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'skbookiesklubberballs');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'skbookingsed');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'skiballs');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'skiboot');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'skifootedbootboot');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'skifootsmachinaball');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'skskingboot');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'sky');
+>{sky}
+%%
+SELECT ts_lexize('hunspell_long', 'skybookboot');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'skying');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'skyings');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'skyreboot');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'skyskballed');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'skyskbooked');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'skyskiesfootsmachina');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'skyy');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'ssedrebookies');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'un');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'unbookbooked');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'unedbookedsky');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'unex-ex-');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'unmachinasky');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'yballed');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'yyballssk');
+>
+%%
+SELECT ts_lexize('hunspell_long', '');
+>
+%%
+SELECT ts_lexize('hunspell_long', 'SKIES');
+>{sky}
+%%
+SELECT ts_lexize('hunspell_long', 'Fußball');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'Gogle');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'ballsklubber');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'ballyklubber');
+>{ball,klubber}
+%%
+SELECT ts_lexize('hunspell_num', 'booked');
+>{book}
+%%
+SELECT ts_lexize('hunspell_num', 'booking');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell_num', 'bookings');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell_num', 'ex-machina');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'foot');
+>{foot}
+%%
+SELECT ts_lexize('hunspell_num', 'footballklubber');
+>{footballklubber,foot,ball,klubber,football,klubber}
+%%
+SELECT ts_lexize('hunspell_num', 'footballyklubber');
+>{foot,ball,klubber}
+%%
+SELECT ts_lexize('hunspell_num', 'footklubber');
+>{foot,klubber}
+%%
+SELECT ts_lexize('hunspell_num', 'foots');
+>{foot}
+%%
+SELECT ts_lexize('hunspell_num', 'indices');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'one');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'rebook');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'rebooking');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell_num', 'rebookings');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell_num', 'sk');
+>{sky}
+%%
+SELECT ts_lexize('hunspell_num', 'skies');
+>{sky}
+%%
+SELECT ts_lexize('hunspell_num', 'unbook');
+>{book}
+%%
+SELECT ts_lexize('hunspell_num', 'unbooking');
+>{book}
+%%
+SELECT ts_lexize('hunspell_num', 'unbookings');
+>{book}
+%%
+SELECT ts_lexize('hunspell_num', 'ball');
+>{ball}
+%%
+SELECT ts_lexize('hunspell_num', 'ballsfootsings');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'ballun');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'book');
+>{book}
+%%
+SELECT ts_lexize('hunspell_num', 'bookballingy');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bookbookingsk');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'booked');
+>{book}
+%%
+SELECT ts_lexize('hunspell_num', 'bookedmachinaingbookingsballs');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bookies');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bookiesbookfoot');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bookiesingfootbookedballs');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bookiesings');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bookiesskyfootsks');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bookingsfoot');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bookingsfootskiedmachina');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bookingsresies');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bookingsreskyballsky');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bookingssk');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bookingsyingsbooked');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bookmachinabook');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bookskibookedies');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bookunballsski');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'boot');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bootbookedskmachina');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bootbookingsbookbookeded');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bootex-skybookies');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'bootun');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'edbooksed');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'edmachinaskysk');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'ex-bookies');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'ex-bookingssksksk');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'ex-ingunball');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'ex-re');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'foot');
+>{foot}
+%%
+SELECT ts_lexize('hunspell_num', 'footsballsklubber');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'footsbookedbootsked');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'footskis');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'ies');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'iesbookingsbookies');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'iesfoot');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'iesing');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'iesssbookingsbook');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'ing');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'ingingfoot');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'ingmachina');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'ingsiesingy');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'klubberingre');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'machina');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'machinabookfootsmachinaex-');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'machinaiesbookbookies');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'machinaklubberbook');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'machinasyex-');
+>
+%%
+SELECT ts_lexize('hunspell_num', 're');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'rebookings');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell_num', 'rebootings');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'reskibookedklubbering');
+>
+%%
+SELECT ts_lexize('hunspell_num', 's');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'ski');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'skiboot');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'skifootsbookings');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'skiings');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'skimachinaskings');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'skisky');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'skiunings');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'sklubber');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'skreskiy');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'sky');
+>{sky}
+%%
+SELECT ts_lexize('hunspell_num', 'skyballsbookings');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'skybookedex-balls');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'skyex-ingssky');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'skyfootsklubber');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'skys');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'skyunball');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'sski');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'un');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'unballskiy');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'uningsex-');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'unre');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'unskysballsun');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'yklubberededies');
+>
+%%
+SELECT ts_lexize('hunspell_num', '');
+>
+%%
+SELECT ts_lexize('hunspell_num', 'SKIES');
+>{sky}
+%%
+SELECT ts_lexize('hunspell_num', 'Fußball');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'Gogle');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ballsklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ballyklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'booked');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'booking');
+>{booking}
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ex-machina');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'foot');
+>{foot}
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'footballklubber');
+>{footballklubber}
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'footballyklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'footklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'foots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'indices');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'one');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'rebook');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'rebooking');
+>{book}
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'rebookings');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'sk');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'skies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'unbook');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'unbooking');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'unbookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ball');
+>{ball}
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ballball');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ballbookiesfootskiski');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ballklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ballreiesbootballs');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'balls');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ballsballs');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ballsex-ballskbookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ballsingiesy');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ballsrebookingsfoots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ballssrefoots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bookbootbookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bookedballex-');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bookedbookuny');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bookeded');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bookedski');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bookedskyskings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bookfootssballbookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bookiesfootingskbooked');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bookingsballings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bookingsklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bookingssbootfootssky');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'books');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bookunklubberremachina');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'boot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bootball');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bootex-ski');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bootingsyre');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'bootmachinask');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ed');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'edbookiesbookiesballfoot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'edfootun');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'edski');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'edskyun');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'eduningsre');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ex-ingssmachina');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'foot');
+>{foot}
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'footballsiesmachina');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'footbookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'footiesballs');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'footreex-un');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'foots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'footsbookingsmachinaiesun');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'footsbootklubberex-');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'footsedmachinaskbookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'footskiy');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ingsies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ingsklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ingss');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'ingsyyskibookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'klubber');
+>{klubber}
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'klubberex-un');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'klubberfootsfootfootss');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'klubberfootsski');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'klubberingsbookedbooked');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'klubberskymachina');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'machina');
+>{machina}
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'machinabookingsbootunbookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'machinafoot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'machinaiesmachina');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'machinaingfootsbookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'reex-balls');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'skballsfoot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'skiball');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'skiballingssky');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'skibookiesfootsbooky');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'skiex-klubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'skunklubbersun');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'sky');
+>{sky}
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'skyex-klubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'skyfootballings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'skysked');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'sy');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'unedfootsbookingsfoots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'uningklubbersun');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'unings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'unski');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'y');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'yballmachina');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'yex-rebookedbookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', '');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'SKIES');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_1', 'Fußball');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'Gogle');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ballsklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ballyklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'booked');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'booking');
+>{booking}
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'bookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ex-machina');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'foot');
+>{foot}
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'footballklubber');
+>{footballklubber}
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'footballyklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'footklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'foots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'indices');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'one');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'rebook');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'rebooking');
+>{book}
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'rebookings');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'sk');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'skies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'unbook');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'unbooking');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'unbookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ballex-');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ballfootsex-');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'balling');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ballsbookiesball');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ballsskyunski');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'booked');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'bookfootssky');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'bookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'bookiesballuniesklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'bookiesbootsky');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'bookiessedex-');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'bookingbookingsmachinaing');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'bookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'bookingsballklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'bookingsmachinasking');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'bookmachinaingiesbook');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'bookskiingsfootsbooked');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'boot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'booted');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'bootreun');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'bootskiun');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'bootun');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'bootunings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ed');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'edskibookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'edskyssky');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ex-');
+>{ex-}
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ex-ballex-skex-');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ex-bookedunbookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ex-footbookingsun');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'footex-');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'footsbookedings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'footsbookiesss');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'footsbookiesunski');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'footsbootmachinaingsex-');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'footsk');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'footssks');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'iesbookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'iesmachinaski');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'iesski');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'iesskuny');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'iesunball');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ing');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ingbook');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ingsboot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ingsex-');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ingskyies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'klubberbookfoots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'klubberbootskyklubberre');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'klubbering');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'klubberingsfootsbookingsun');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'klubberingssfoots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'klubberskifootfoot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'machinabookedbootedings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'machinabookedsky');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'machinabookingsingsball');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'machinafoots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'machinaskskings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 're');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'rebookklubberbookedex-');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'reex-');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'reunreklubberball');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 's');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'sbookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'sk');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'skedskyy');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ski');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'skiballing');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'skibookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'skiesreingy');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'skifoot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'skingsfootsmachinabook');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'sksbootklubberfoots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'skskisk');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'sksky');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'sky');
+>{sky}
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'skybookiesunbookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'skyun');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'syunfooting');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'uningsballs');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'y');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'yball');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ybookedbookingsskiboot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ybookedfoot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'ysk');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'yunun');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', '');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'SKIES');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_2', 'Fußball');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'Gogle');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ballsklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ballyklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'booked');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'booking');
+>{booking}
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ex-machina');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'foot');
+>{foot}
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'footballklubber');
+>{footballklubber}
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'footballyklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'footklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'foots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'indices');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'one');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'rebook');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'rebooking');
+>{book}
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'rebookings');
+>{booking,book}
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'sk');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'skies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'unbook');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'unbooking');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'unbookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ballbookingssklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ballfoots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ballingsskibookedies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ballsbookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ballsex-sky');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ballsies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ballsiesbook');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookbookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookedbookedex-');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookedbookiesbook');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookedbookingsbooked');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookedmachina');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookedmachinaklubberunbooked');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookiesballsskbookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookiesklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookiesskiskisk');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookingsballex-');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookingsbookingsuny');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookingsfootklubberfoot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookingsreballsbookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bookybookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'boot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'bootingsfoots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ed');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'edbookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'edfootmachina');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'edfoots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'edfootskybookbookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'edunbally');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ex-bookedsbookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ex-rebookingsing');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ex-skball');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'footex-skiyklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'foots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'iesbookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'iesklubberski');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'iessresfoot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ing');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ingballsbookingsex-');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ingfootssky');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ingklubberex-footsies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ingre');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ingsball');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ingsballsed');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ingsbookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ingskyskyingsk');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ingsrebookiesbookingsbookings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ingsreklubberbooked');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ingssmachinaklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'klubberballed');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'klubberballsfootssky');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'klubberballsskballsky');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'klubberbookball');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'klubberbookedings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'klubberbookiesingsboot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'klubberboot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'klubberiesingsked');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'machina');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'machinaballs');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'machinabookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'machinaiesfoot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'machinaskiskysk');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 're');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'sbookedun');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'sboot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'sk');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'skballs');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'skbookiesunbookies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'skboot');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'ski');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'skibookedskymachina');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'skiies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'skings');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'skklubbermachina');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'sklubbermachinaunies');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'skski');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'sky');
+>{sky}
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'skybookingsskballsfoots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'skyfootsingsklubber');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'skyyfootss');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'sskiingyfoots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'uningsmachina');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'unyballfoots');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'yballsy');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'yun');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', '');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'SKIES');
+>
+%%
+SELECT ts_lexize('hunspell_invalid_3', 'Fußball');
+>
+%%
+SELECT ts_lexize('synonym', 'GoGlE');
+>{googl}
+%%
+SELECT ts_lexize('synonym', 'Gogle');
+>{googl}
+%%
+SELECT ts_lexize('synonym', 'gogle');
+>{googl}
+%%
+SELECT ts_lexize('synonym', 'indices');
+>{index}
+%%
+SELECT ts_lexize('synonym', 'one');
+>
+%%
+SELECT ts_lexize('synonym', 'two');
+>
+%%
+SELECT ts_lexize('synonym', 'supernovae');
+>
+%%
+SELECT ts_lexize('synonym', 'booking');
+>
+%%
+SELECT ts_lexize('synonym', 'The');
+>
+%%
+SELECT ts_lexize('synonym', 'ÑANDÚ');
+>
+%%
+SELECT ts_lexize('synonym', 'stemming');
+>
+%%
+SELECT ts_lexize('synonym', '');
+>
+%%
+SELECT ts_lexize('synonym', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+>
+%%
+SELECT ts_lexize('synonym', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAing');
+>
+%%
+SELECT ts_lexize('synonym_case', 'GoGlE');
+>
+%%
+SELECT ts_lexize('synonym_case', 'Gogle');
+>
+%%
+SELECT ts_lexize('synonym_case', 'gogle');
+>{googl}
+%%
+SELECT ts_lexize('synonym_case', 'indices');
+>{index}
+%%
+SELECT ts_lexize('synonym_case', 'one');
+>
+%%
+SELECT ts_lexize('synonym_case', 'two');
+>
+%%
+SELECT ts_lexize('synonym_case', 'supernovae');
+>
+%%
+SELECT ts_lexize('synonym_case', 'booking');
+>
+%%
+SELECT ts_lexize('synonym_case', 'The');
+>
+%%
+SELECT ts_lexize('synonym_case', 'ÑANDÚ');
+>
+%%
+SELECT ts_lexize('synonym_case', 'stemming');
+>
+%%
+SELECT ts_lexize('synonym_case', '');
+>
+%%
+SELECT ts_lexize('synonym_case', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+>
+%%
+SELECT ts_lexize('synonym_case', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAing');
+>
+%%
+SELECT ts_lexize('thesaurus', 'GoGlE');
+>
+%%
+SELECT ts_lexize('thesaurus', 'Gogle');
+>
+%%
+SELECT ts_lexize('thesaurus', 'gogle');
+>
+%%
+SELECT ts_lexize('thesaurus', 'indices');
+>
+%%
+SELECT ts_lexize('thesaurus', 'one');
+>{1}
+%%
+SELECT ts_lexize('thesaurus', 'two');
+>{2}
+%%
+SELECT ts_lexize('thesaurus', 'supernovae');
+>{sn}
+%%
+SELECT ts_lexize('thesaurus', 'booking');
+>
+%%
+SELECT ts_lexize('thesaurus', 'The');
+>
+%%
+SELECT ts_lexize('thesaurus', 'ÑANDÚ');
+>
+%%
+SELECT ts_lexize('thesaurus', 'stemming');
+>
+%%
+SELECT ts_lexize('thesaurus', '');
+>
+%%
+SELECT ts_lexize('thesaurus', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+>
+%%
+SELECT ts_lexize('thesaurus', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAing');
+>
+%%
+SELECT ts_lexize('simple_stop', 'GoGlE');
+>
+%%
+SELECT ts_lexize('simple_stop', 'Gogle');
+>
+%%
+SELECT ts_lexize('simple_stop', 'gogle');
+>
+%%
+SELECT ts_lexize('simple_stop', 'indices');
+>
+%%
+SELECT ts_lexize('simple_stop', 'one');
+>
+%%
+SELECT ts_lexize('simple_stop', 'two');
+>
+%%
+SELECT ts_lexize('simple_stop', 'supernovae');
+>
+%%
+SELECT ts_lexize('simple_stop', 'booking');
+>
+%%
+SELECT ts_lexize('simple_stop', 'The');
+>{}
+%%
+SELECT ts_lexize('simple_stop', 'ÑANDÚ');
+>
+%%
+SELECT ts_lexize('simple_stop', 'stemming');
+>
+%%
+SELECT ts_lexize('simple_stop', '');
+>{}
+%%
+SELECT ts_lexize('simple_stop', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+>
+%%
+SELECT ts_lexize('simple_stop', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAing');
+>
+%%
+SELECT ts_lexize('simple', 'GoGlE');
+>{gogle}
+%%
+SELECT ts_lexize('simple', 'Gogle');
+>{gogle}
+%%
+SELECT ts_lexize('simple', 'gogle');
+>{gogle}
+%%
+SELECT ts_lexize('simple', 'indices');
+>{indices}
+%%
+SELECT ts_lexize('simple', 'one');
+>{one}
+%%
+SELECT ts_lexize('simple', 'two');
+>{two}
+%%
+SELECT ts_lexize('simple', 'supernovae');
+>{supernovae}
+%%
+SELECT ts_lexize('simple', 'booking');
+>{booking}
+%%
+SELECT ts_lexize('simple', 'The');
+>{the}
+%%
+SELECT ts_lexize('simple', 'ÑANDÚ');
+>{ñandú}
+%%
+SELECT ts_lexize('simple', 'stemming');
+>{stemming}
+%%
+SELECT ts_lexize('simple', '');
+>{}
+%%
+SELECT ts_lexize('simple', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+>{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}
+%%
+SELECT ts_lexize('simple', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAing');
+>{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaing}
+%%
+SELECT ts_lexize('english_stem', 'GoGlE');
+>{gogl}
+%%
+SELECT ts_lexize('english_stem', 'Gogle');
+>{gogl}
+%%
+SELECT ts_lexize('english_stem', 'gogle');
+>{gogl}
+%%
+SELECT ts_lexize('english_stem', 'indices');
+>{indic}
+%%
+SELECT ts_lexize('english_stem', 'one');
+>{one}
+%%
+SELECT ts_lexize('english_stem', 'two');
+>{two}
+%%
+SELECT ts_lexize('english_stem', 'supernovae');
+>{supernova}
+%%
+SELECT ts_lexize('english_stem', 'booking');
+>{book}
+%%
+SELECT ts_lexize('english_stem', 'The');
+>{}
+%%
+SELECT ts_lexize('english_stem', 'ÑANDÚ');
+>{ñandú}
+%%
+SELECT ts_lexize('english_stem', 'stemming');
+>{stem}
+%%
+SELECT ts_lexize('english_stem', '');
+>{}
+%%
+SELECT ts_lexize('english_stem', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+>{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}
+%%
+SELECT ts_lexize('english_stem', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAing');
+>{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}
+%%
+SELECT ts_lexize('porter', 'GoGlE');
+>{gogl}
+%%
+SELECT ts_lexize('porter', 'Gogle');
+>{gogl}
+%%
+SELECT ts_lexize('porter', 'gogle');
+>{gogl}
+%%
+SELECT ts_lexize('porter', 'indices');
+>{indic}
+%%
+SELECT ts_lexize('porter', 'one');
+>{on}
+%%
+SELECT ts_lexize('porter', 'two');
+>{two}
+%%
+SELECT ts_lexize('porter', 'supernovae');
+>{supernova}
+%%
+SELECT ts_lexize('porter', 'booking');
+>{book}
+%%
+SELECT ts_lexize('porter', 'The');
+>{the}
+%%
+SELECT ts_lexize('porter', 'ÑANDÚ');
+>{ñandú}
+%%
+SELECT ts_lexize('porter', 'stemming');
+>{stem}
+%%
+SELECT ts_lexize('porter', '');
+>{}
+%%
+SELECT ts_lexize('porter', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+>{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}
+%%
+SELECT ts_lexize('porter', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAing');
+>{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}
+%%
+SELECT ts_lexize('nada', 'GoGlE');
+!text search dictionary "nada" does not exist
+%%
+SELECT ts_lexize('nada', 'Gogle');
+!text search dictionary "nada" does not exist
+%%
+SELECT ts_lexize('nada', 'gogle');
+!text search dictionary "nada" does not exist
+%%
+SELECT ts_lexize('nada', 'indices');
+!text search dictionary "nada" does not exist
+%%
+SELECT ts_lexize('nada', 'one');
+!text search dictionary "nada" does not exist
+%%
+SELECT ts_lexize('nada', 'two');
+!text search dictionary "nada" does not exist
+%%
+SELECT ts_lexize('nada', 'supernovae');
+!text search dictionary "nada" does not exist
+%%
+SELECT ts_lexize('nada', 'booking');
+!text search dictionary "nada" does not exist
+%%
+SELECT ts_lexize('nada', 'The');
+!text search dictionary "nada" does not exist
+%%
+SELECT ts_lexize('nada', 'ÑANDÚ');
+!text search dictionary "nada" does not exist
+%%
+SELECT ts_lexize('nada', 'stemming');
+!text search dictionary "nada" does not exist
+%%
+SELECT ts_lexize('nada', '');
+!text search dictionary "nada" does not exist
+%%
+SELECT ts_lexize('nada', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+!text search dictionary "nada" does not exist
+%%
+SELECT ts_lexize('nada', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAing');
+!text search dictionary "nada" does not exist
