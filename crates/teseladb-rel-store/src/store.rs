@@ -316,6 +316,14 @@ impl Store for RelStore {
         self.counted(s, |s| self.placed(s, rel)?.holders(s, rows, indexes))
     }
 
+    fn stays(&self, s: &mut Session, rel: &Rc<Relation>, id: &RowId) -> SqlResult<bool> {
+        self.counted(s, |s| {
+            let (version, suffix) = split_id(id)?;
+            let now = self.placed(s, rel)?.seeing(See::Dirty).value(suffix)?;
+            Ok(now.is_some_and(|now| now.version == version && now.pending.is_none()))
+        })
+    }
+
     fn change_all(
         &self,
         s: &mut Session,

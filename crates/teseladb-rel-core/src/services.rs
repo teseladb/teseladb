@@ -429,6 +429,10 @@ pub trait Store {
     ) -> SqlResult<Option<Vec<Option<RowId>>>> {
         Ok(None)
     }
+    /// Whether the row at `id` is still that one and no other transaction is changing it or taking it away.
+    fn stays(&self, s: &mut Session, rel: &Rc<Relation>, id: &RowId) -> SqlResult<bool> {
+        Ok(self.fetch_latest(s, rel, id)?.is_some_and(|now| now.id == *id))
+    }
     /// Changes the row at `id` and its index entries.
     fn update(
         &self,

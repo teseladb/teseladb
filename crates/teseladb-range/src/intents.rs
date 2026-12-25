@@ -576,6 +576,14 @@ pub fn push_txn(
     })
 }
 
+/// The answer of a [`push_txn`] at mark `at` that leaves the record as it was. `None` when there is something to write, as
+/// the first push of a transaction without a record, whose silence is counted from it.
+pub fn unmoved(stored: Option<&[u8]>, txn: TxnId, push: Push, at: Hlc) -> Option<TxnRecord> {
+    let current = decode_current(stored).ok()??;
+    let pushed = push_txn(stored, txn, push, at).ok()?;
+    (current == pushed).then_some(pushed)
+}
+
 /// What a reader at a mark learns by reading the record of `txn` (`stored`: its current value) at
 /// `mark`, which goes into the read cache of the record's key (008 T043): a pending transaction,
 /// also one whose coordinator has not created its record yet, commits above `mark`, since

@@ -142,7 +142,7 @@ fn locks_are_shared_and_released() {
     let c = after(&c, &share(&c, B, 4).unwrap().unwrap(), ts(2));
     // Again is nothing new.
     assert_eq!(share(&c, A, 3), Ok(None));
-    let held = vec![Holder { txn: A, mode: LockMode::Share, ts: ts(2) }];
+    let held = vec![Holder { txn: A, mode: LockMode::Share, ts: ts(2), ahead: false }];
     assert_eq!(lock(&c, &by(B, 5), b"k", LockMode::NoKeyUpdate), Err(held.clone()));
     let w = write(&c, &by(B, 5), &row(put("w"), Expect::Any, LockMode::NoKeyUpdate));
     assert_eq!(w, Err(Refusal::Held(held)));
@@ -161,7 +161,12 @@ fn no_write_goes_over_the_value_of_another() {
     let first = row(put("n2"), Expect::Write(b"n1".to_vec()), LockMode::NoKeyUpdate);
     let c = after(&c, &write(&c, &by(A, 1), &first).unwrap(), ts(5));
     // It may have committed already: its value is all there is of that.
-    let held = Refusal::Held(vec![Holder { txn: A, mode: LockMode::NoKeyUpdate, ts: ts(5) }]);
+    let held = Refusal::Held(vec![Holder {
+        txn: A,
+        mode: LockMode::NoKeyUpdate,
+        ts: ts(5),
+        ahead: false,
+    }]);
     for expect in [Expect::Any, Expect::Write(b"n1".to_vec())] {
         let weak = row(IntentOp::Delete, expect, LockMode::KeyShare);
         assert_eq!(write(&c, &by(B, 1), &weak), Err(held.clone()));
@@ -409,7 +414,7 @@ fn everything_goes_and_comes_back() {
             assert!(decode_op(&bytes[..cut]).is_err(), "{op:?} cut at {cut}");
         }
     }
-    let holder = Holder { txn: B, mode, ts: ts(3) };
+    let holder = Holder { txn: B, mode, ts: ts(3), ahead: false };
     let peeked = Peeked {
         key: k.clone(),
         committed: Some((ts(1), None)),
@@ -461,4 +466,13 @@ fn the_locks_of_a_transaction_go_to_another_at_once() {
     let left = after(&c, &release(&c, B, &RowEnd::Aborted, b"k").unwrap(), ts(5));
     let last = release(&left, to, &RowEnd::Undone(vec![(7, 8)]), b"k").unwrap();
     assert_eq!(last.intent, None);
+}
+
+#[test]
+fn who_only_stands_in_line_is_told_from_who_holds() {
+    for ahead in [false, true] {
+        let holder = Holder { txn: A, mode: LockMode::Update, ts: ts(2), ahead };
+        let reply = RowReply::Refused(0, Refusal::Held(vec![holder]));
+        assert_eq!(decode_reply(&encode_reply(&reply)).unwrap(), reply);
+    }
 }

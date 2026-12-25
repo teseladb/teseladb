@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use teseladb_rel_core::ids::{pg_language, pg_proc};
-use teseladb_rel_core::services::{RowId, WriteOutcome};
+use teseladb_rel_core::services::{Isolation, RowId, WriteOutcome};
 use teseladb_rel_core::trigger::{TriggerOp, TriggerWhen};
 use teseladb_rel_core::{CacheId, Datum, Oid, Row, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::pipeline::MOST_WAITING;
@@ -222,7 +222,8 @@ impl Writer {
         let updates = conflict.action == OnConflictAction::OnconflictUpdate;
         let indexes = conflict.refusing(s, &rel)?;
         let mut holders = None;
-        if waiting.len() > 1 {
+        // A key that is looked for is not one the transaction read, and there every read of a snapshot is noted as one.
+        if waiting.len() > 1 && s.txn().isolation(s) != Isolation::Serializable {
             let rows: Vec<Row> = waiting.iter().map(|w| w.row.row.clone()).collect();
             holders = s.store().holders(s, &rel, &rows, &indexes)?;
         }
@@ -245,11 +246,9 @@ impl Writer {
                         settled => settled?,
                     }
                 }
-                // Whoever has the key may be going, or have another one by now.
-                Some(id) => match s.store().fetch_latest(s, &rel, &id)? {
-                    Some(now) if now.id == id => Settled::Nothing,
-                    _ => Settled::Alone,
-                },
+                // Whoever has the key may be going, or have another one by now: a row by itself waits to know.
+                Some(id) if s.store().stays(s, &rel, &id)? => Settled::Nothing,
+                Some(_) => Settled::Alone,
             };
             match settled {
                 Settled::Nothing => self.counts.conflicts += 1,

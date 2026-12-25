@@ -382,6 +382,9 @@ impl Client {
             if ended.contains(&h.txn) {
                 continue;
             }
+            if h.ahead {
+                return Ok(false);
+            }
             if self.cleaned(keys, std::slice::from_ref(h))? == 0 {
                 return Ok(false);
             }
@@ -391,14 +394,16 @@ impl Client {
     }
 
     /// Takes away what those that hold a key and ended left in it and in the rest of its batch, whose keys are in their
-    /// order, and gives how many they were. One that has said nothing for too long is undone.
+    /// order, and gives how many they were. One that has said nothing for too long is undone. Those that only stand in line
+    /// have left nothing.
     pub(super) fn cleaned(
         &mut self,
         (key, batch): (&[u8], &[Vec<u8>]),
         holders: &[Holder],
     ) -> SqlResult<usize> {
         let mut ended = 0;
-        for h in holders {
+        for h in holders.iter().filter(|h| !h.ahead) {
+            self.beat()?;
             let push = Push::AbortIfAbandoned { intent_ts: h.ts };
             let op = TxnOp::PushTxn { txn: h.txn, push };
             match self.one(record_key(h.txn), op)? {

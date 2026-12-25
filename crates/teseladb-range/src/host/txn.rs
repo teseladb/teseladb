@@ -14,7 +14,7 @@ use teseladb_multiraft::ReadMode;
 use crate::command::{DedupRecord, IntentPut, Resolution};
 use crate::intents::{
     Conflict, Intent, IntentOp, Latest, Push, RecordError, RecordOp, TxnId, TxnRecord, TxnStatus,
-    check_put, end_txn_above, push_txn, pushed_by_read, record_key,
+    check_put, end_txn_above, push_txn, pushed_by_read, record_key, unmoved,
 };
 use crate::mutate::live_size_of;
 
@@ -675,6 +675,18 @@ impl RangeHost {
             self.reply(id, answer);
             return true;
         }
+        // A push that leaves the record as it is writes nothing: whoever waits for a transaction asks again and again. What
+        // is answered was applied, and a transaction that has ended since is found so the next time.
+        if let TxnOp::PushTxn { txn, push } = **op {
+            let stored = versions.first().and_then(|v| stored_record(v));
+            let at = Hlc { physical: self.cluster_ms(), logical: 0 };
+            if let Some(record) = unmoved(stored, txn, push, at) {
+                self.release(m.g, m.term, latch);
+                self.reply(id, Ok(Reply::Record(record)));
+                return true;
+            }
+        }
+        let op = &m.work;
         if let TxnOp::CheckIntents { txn, .. } = **op {
             INTENT_CHECKS.fetch_add(1, Ordering::Relaxed);
             let answer = held_intents(txn, &versions);

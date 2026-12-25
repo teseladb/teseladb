@@ -445,10 +445,11 @@ pub fn decode_op(bytes: &[u8]) -> Decoded<RowOp> {
 fn put_holder(e: &mut Encoder, h: &Holder) {
     e.u128(h.txn.0).u8(h.mode as u8);
     put_hlc(e, h.ts);
+    e.bool(h.ahead);
 }
 
 fn get_holder(d: &mut Decoder<'_>) -> Decoded<Holder> {
-    Ok(Holder { txn: get_txn(d)?, mode: get_mode(d)?, ts: get_hlc(d)? })
+    Ok(Holder { txn: get_txn(d)?, mode: get_mode(d)?, ts: get_hlc(d)?, ahead: d.bool()? })
 }
 
 fn put_refusal(e: &mut Encoder, r: &Refusal) {

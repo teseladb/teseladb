@@ -120,9 +120,12 @@ impl Client {
         let began = *since.entry(key.to_vec()).or_insert_with(|| self.cluster.now().physical);
         let xid = holders.iter().find_map(|h| xid_of(h.txn)).unwrap_or(0);
         let what = waits.what.unwrap_or((Object::Transaction { xid }, SHARE));
-        let on = holders.iter().filter_map(|h| Blocker::of(h.txn)).map(|b| (b, false)).collect();
-        let txn = self.own()?.id;
         let in_turn = waits.what.is_some();
+        // A free row is for the first in its line, who has nothing of it and goes on by itself: nobody is in a circle
+        // because of the line.
+        let blocks = holders.iter().filter(|h| in_turn || !h.ahead);
+        let on = blocks.filter_map(|h| Some((Blocker::of(h.txn)?, h.ahead))).collect();
+        let txn = self.own()?.id;
         let wait = |for_ms| {
             TxnOp::Rows(Box::new(RowOp::Wait { txn, key: key.to_vec(), mode, for_ms, in_turn }))
         };

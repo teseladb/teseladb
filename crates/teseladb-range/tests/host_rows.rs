@@ -239,7 +239,7 @@ fn reads_are_validated_up_to_the_commit() {
     let written = mark(write(&mut n, by(T2, 1), A, b"w", LockMode::Update));
     assert!(written > to);
     let to = above(written);
-    let meets = Holder { txn: T2, mode: LockMode::Update, ts: written };
+    let meets = Holder { txn: T2, mode: LockMode::Update, ts: written, ahead: false };
     assert_eq!(rows(&mut n, refresh(to, Vec::new())), RowReply::Meets(vec![meets]));
     assert_eq!(rows(&mut n, refresh(to, vec![T2])), RowReply::Fresh);
     let commit = above(to);

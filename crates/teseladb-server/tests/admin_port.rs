@@ -145,11 +145,22 @@ fn every_subcommand_works_against_a_node() {
     assert_eq!(code, 1, "{err}");
     let (code, _, err) = admin(&at, &["range", "split", "77777"]);
     assert_eq!((code, err.as_str()), (1, "teseladb admin: no range 77777\n"));
-    // Without `--at`, by the middle of the range's data, which the node measures on request: a
-    // range with too little data to have a middle is refused.
-    // The merge answers before the range has settled, and one in the middle of a change says so.
-    let err = until("the merged range settled", || {
-        let (code, _, err) = admin(&at, &["range", "split", &one]);
+    // Without `--at`, by the middle of the range's data, which the node measures on request: a range without any is
+    // refused. The merge answers before the range has settled, and one in the middle of a change says so.
+    for key in ["(1000)", "(2000)"] {
+        until("a cut where there are no rows", || {
+            let (code, _, err) = admin(&at, &["range", "split", "--table", &table, "--at", key]);
+            assert!(code == 0 || err.contains("RangeBusy"), "{err}");
+            (code == 0).then_some(())
+        });
+    }
+    let three = until("the empty range", || {
+        let (_, out, _) = admin(&at, &["ranges", "--table", &table]);
+        (out.lines().count() == 3).then_some(out)
+    });
+    let empty = three.lines().nth(1).and_then(|l| l.split('\t').next()).unwrap();
+    let err = until("the empty range settled", || {
+        let (code, _, err) = admin(&at, &["range", "split", empty]);
         assert_eq!(code, 1, "{err}");
         (!err.contains("RangeBusy")).then_some(err)
     });

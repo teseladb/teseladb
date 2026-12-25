@@ -306,7 +306,11 @@ impl RangeHost {
         let blocked = |t, m| holders(current, t, m).iter().any(|h| h.txn == txn);
         let before = l.rows.queue.before(key, txn, mode, now_ms, blocked);
         let first = before.into_iter().filter(|t| held.iter().all(|h| h.txn != *t));
-        let first: Vec<_> = first.map(|txn| Holder { txn, mode, ts }).collect();
+        // The order only matters to who looks for a circle when the key is taken in turn: for a row, the first one tells
+        // that there is somebody.
+        let most = if l.rows.queue.in_turn(key) { usize::MAX } else { 1 };
+        let first = first.take(most).map(|txn| Holder { txn, mode, ts, ahead: true });
+        let first: Vec<_> = first.collect();
         held.into_iter().chain(first).collect()
     }
 
@@ -581,7 +585,12 @@ impl RangeHost {
                     && !above.contains(&intent.txn)
                     && meets.iter().all(|h| h.txn != intent.txn)
                 {
-                    meets.push(Holder { txn: intent.txn, mode: LockMode::Update, ts: i.ts });
+                    meets.push(Holder {
+                        txn: intent.txn,
+                        mode: LockMode::Update,
+                        ts: i.ts,
+                        ahead: false,
+                    });
                 }
             }
         }

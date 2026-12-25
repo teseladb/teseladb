@@ -120,6 +120,8 @@ pub struct Holder {
     pub mode: LockMode,
     /// The mark of the intent, from which a transaction without a record counts its silence.
     pub ts: Hlc,
+    /// Whether it holds nothing and only waits before the one that asks: it goes on by itself, or its place expires.
+    pub ahead: bool,
 }
 
 /// What a write needs to find.
@@ -419,7 +421,7 @@ pub fn holders(current: &Current, txn: TxnId, mode: LockMode) -> Vec<Holder> {
         }
         match found.iter_mut().find(|h| h.txn == l.txn) {
             Some(h) => h.mode = h.mode.max(l.mode),
-            None => found.push(Holder { txn: l.txn, mode: l.mode, ts: *ts }),
+            None => found.push(Holder { txn: l.txn, mode: l.mode, ts: *ts, ahead: false }),
         }
     }
     found
@@ -430,7 +432,7 @@ fn writing(current: &Current, writer: TxnId) -> Vec<Holder> {
     let Some((ts, intent)) = &current.intent else { return Vec::new() };
     let locks = intent.rows.iter().flat_map(|r| &r.locks);
     let mode = locks.filter(|l| l.txn == writer).map(|l| l.mode).max();
-    vec![Holder { txn: writer, mode: mode.unwrap_or(LockMode::NoKeyUpdate), ts: *ts }]
+    vec![Holder { txn: writer, mode: mode.unwrap_or(LockMode::NoKeyUpdate), ts: *ts, ahead: false }]
 }
 
 /// Adds a lock to those of a key, without those of the transaction that it makes useless. `false` when it had it.

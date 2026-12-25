@@ -1,7 +1,11 @@
 //! The rows of an `INSERT` with `ON CONFLICT` and of a `MERGE` that are written together, against what the reference answers when
 //! each goes by itself.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
 use crate::batched::{asked, client, first};
+use crate::statements::{Client, when_it_waits};
 
 const TABLE: &str = "create table t (a int primary key, n int, c text)";
 
@@ -184,4 +188,89 @@ fn a_value_that_changes_each_time_is_worked_out_once_for_each_row() {
          when matched then update set n = nextval('q')",
     ]);
     assert_eq!(first(&mut c, "select min(n), max(n), nextval('q') from t"), "6|10|11");
+}
+
+/// Whoever looks for the keys of its rows has not read them: a key that another one adds meanwhile is a concurrent change.
+#[test]
+fn a_key_that_another_one_adds_meanwhile_is_a_concurrent_change() {
+    for level in ["repeatable read", "serializable"] {
+        for does in ["do nothing", "(a) do update set n = excluded.n"] {
+            let mut c = client(&[TABLE]);
+            let mut other = c.another();
+            for one in [&mut c, &mut other] {
+                one.send(&format!("begin isolation level {level}"));
+            }
+            assert_eq!(other.send("insert into t values (1, 1, 'a')"), "[INSERT 0 1]\n");
+            when_it_waits(&c.cluster, move || assert_eq!(other.send("commit"), "[COMMIT]\n"));
+            let said = c
+                .send(&format!("insert into t values (1, 2, 'b'), (1, 3, 'c') on conflict {does}"));
+            assert!(said.contains("due to concurrent update"), "{level}, {does}: {said}");
+        }
+    }
+}
+
+/// What a statement answers to its key `1` while another transaction does something with it and then commits: whether it waited,
+/// its error and what is left.
+fn beside(c: &mut Client, does: &str, level: &str, text: &str) -> (bool, String, String) {
+    c.send("truncate t; insert into t values (1, 10, ''), (2, 20, '')");
+    let mut other = c.another();
+    for one in [&mut *c, &mut other] {
+        one.send(&format!("begin isolation level {level}"));
+        // Its snapshot is of before what the other one does.
+        one.send("select count(*) from t where a = 100");
+    }
+    let done = other.send(does);
+    assert!(!done.contains("ERROR"), "{does}: {done}");
+    let waited = Rc::new(Cell::new(false));
+    let ended = Rc::new(RefCell::new(Some(other)));
+    let (told, ends) = (waited.clone(), ended.clone());
+    when_it_waits(&c.cluster, move || {
+        if let Some(mut other) = ends.borrow_mut().take() {
+            told.set(true);
+            assert_eq!(other.send("commit"), "[COMMIT]\n");
+        }
+    });
+    let said = c.send(text);
+    if let Some(mut other) = ended.borrow_mut().take() {
+        other.send("commit");
+    }
+    let error = said.lines().find(|line| line.contains("ERROR")).unwrap_or_default().to_owned();
+    c.send("commit");
+    let left = first(c, "select string_agg(a || ':' || n, ' ' order by a) from t where a < 9");
+    (waited.get(), error, left)
+}
+
+/// A row waits for the same and sees the same alone and with others.
+#[test]
+fn a_row_with_others_waits_for_what_it_waits_for_alone() {
+    let whole = [TABLE];
+    let parts = [
+        "create table t (a int primary key, n int, c text) partition by list (a)",
+        "create table one partition of t for values in (1)",
+        "create table rest partition of t default",
+    ];
+    let changes = [
+        "update t set n = 11 where a = 1",
+        "update t set a = 3 where a = 1",
+        "delete from t where a = 1",
+        "delete from t where a = 1; insert into t values (1, 12, '')",
+    ];
+    for tables in [&whole[..], &parts[..]] {
+        let mut c = client(tables);
+        for does in changes {
+            for level in ["read committed", "repeatable read", "serializable"] {
+                for action in ["do nothing", "(a) do update set n = t.n + excluded.n"] {
+                    let insert = "insert into t values (1, 5, '')";
+                    let alone = format!("{insert} on conflict {action}");
+                    let among = format!("{insert}, (9, 9, '') on conflict {action}");
+                    assert_eq!(
+                        beside(&mut c, does, level, &among),
+                        beside(&mut c, does, level, &alone),
+                        "{} tables, {does}, {level}, {action}",
+                        tables.len()
+                    );
+                }
+            }
+        }
+    }
 }

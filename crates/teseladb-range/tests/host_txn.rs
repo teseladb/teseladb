@@ -7,6 +7,7 @@ mod txn_node;
 
 use teseladb_hlc::Hlc;
 use teseladb_lsm::ViewCache;
+use teseladb_multiraft::StateMachine;
 use teseladb_range::ack::{W, WriteConcern};
 use teseladb_range::host::Reply;
 use teseladb_range::host::{RangeError, TxnOp, TxnReq, WriteReq};
@@ -278,12 +279,15 @@ fn the_record_moves_through_begin_push_and_commit() {
     let push_to = Hlc { physical: far().physical, logical: 3 };
     let pushed = record(n.txn(TxnOp::PushTxn { txn: T1, push: Push::To(push_to) }));
     assert_eq!((pushed.status, pushed.min_commit_ts), (TxnStatus::Pending, push_to));
-    // Alive: a writer's push does not abort it.
+    // Alive: a writer's push does not abort it, and writes nothing, as whoever waits asks again and again.
+    let applied = |n: &Node| n.core.state_machine(G).unwrap().applied_index();
+    let before = applied(&n);
     let alive = record(n.txn(TxnOp::PushTxn {
         txn: T1,
         push: Push::AbortIfAbandoned { intent_ts: Hlc { physical: 0, logical: 0 } },
     }));
     assert_eq!(alive.status, TxnStatus::Pending);
+    assert_eq!(applied(&n), before);
     let commit = RecordOp::Commit { ts: Hlc { physical: 9, logical: 0 }, spans: vec![] };
     let done = record(n.txn(TxnOp::EndTxn { txn: T1, op: commit.clone() }));
     assert_eq!((done.status, done.commit_ts), (TxnStatus::Committed, push_to));

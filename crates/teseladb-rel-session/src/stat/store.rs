@@ -329,6 +329,10 @@ impl Store for SessionStore {
         self.0.holders(s, rel, rows, indexes)
     }
 
+    fn stays(&self, s: &mut Session, rel: &Rc<Relation>, id: &RowId) -> SqlResult<bool> {
+        self.0.stays(s, rel, id)
+    }
+
     fn change_all(
         &self,
         s: &mut Session,
