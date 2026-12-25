@@ -8,11 +8,11 @@ use teseladb_range::host::{RangeError, Reply, TxnOp};
 use teseladb_range::intents::{TxnId, TxnStatus, pred, record_key};
 use teseladb_range::push::Known;
 use teseladb_range::pushdown::{self, Program, Room};
-use teseladb_range::rows::{Peeked, RowEnd, RowOp, RowReply};
+use teseladb_range::rows::{Peeked, RowEnd, RowOp, RowReply, sequence};
 use teseladb_rel_core::error::{SqlError, SqlResult};
 
 use super::ids::{txn_id, xid_of};
-use super::write::Name;
+use super::write::{Name, counted};
 use super::{Client, Mark, TRIES, again, failed, unexpected};
 use crate::port::{Cluster, Pieces, Read};
 
@@ -105,6 +105,28 @@ impl Client {
         seen: Option<u32>,
         keys: &[Vec<u8>],
     ) -> SqlResult<Vec<Option<Value>>> {
+        let found = self.stored(mark, seen, keys)?;
+        found.into_iter().map(|v| v.map(|bytes| value(&bytes, None)).transpose()).collect()
+    }
+
+    /// What some counters have at a mark, or a little more: what the log has, which goes ahead of the numbers given.
+    pub fn counted_at_most(&mut self, mark: &Mark, keys: &[Vec<u8>]) -> SqlResult<Vec<u64>> {
+        let count = |stored: Option<Vec<u8>>| {
+            let Some(bytes) = stored else { return Ok(0) };
+            let state = sequence::decode(&bytes)
+                .ok_or_else(|| SqlError::internal("a counter that cannot be read"))?;
+            counted(state)
+        };
+        self.stored(mark, None, keys)?.into_iter().map(count).collect()
+    }
+
+    /// The bytes that some keys have at a mark, each in its place.
+    fn stored(
+        &mut self,
+        mark: &Mark,
+        seen: Option<u32>,
+        keys: &[Vec<u8>],
+    ) -> SqlResult<Vec<Option<Vec<u8>>>> {
         let mut order: Vec<usize> = (0..keys.len()).collect();
         order.sort_by(|a, b| keys[*a].cmp(&keys[*b]));
         let mut left: Vec<Vec<u8>> = order.iter().map(|i| keys[*i].clone()).collect();
@@ -136,7 +158,7 @@ impl Client {
         for (n, at) in order.iter().enumerate() {
             // One asked for twice was read once.
             place += usize::from(n > 0 && keys[order[n - 1]] != keys[*at]);
-            out[*at] = found[place].as_deref().map(|bytes| value(bytes, None)).transpose()?;
+            out[*at].clone_from(&found[place]);
         }
         Ok(out)
     }

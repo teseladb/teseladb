@@ -111,6 +111,10 @@ impl Kv for PastKv {
         Ok(true)
     }
 
+    fn counted(&mut self, _: &[u8]) -> SqlResult<u64> {
+        Err(only_read())
+    }
+
     fn reserve(&mut self, _: &[u8], _: u64) -> SqlResult<u64> {
         Err(only_read())
     }

@@ -592,6 +592,10 @@ impl Kv for MemoryKv {
         self.wait(txn).map(|()| true)
     }
 
+    fn counted(&mut self, key: &[u8]) -> SqlResult<u64> {
+        Ok(self.state.borrow().counters.get(key).copied().unwrap_or_default())
+    }
+
     fn reserve(&mut self, key: &[u8], count: u64) -> SqlResult<u64> {
         let mut state = self.state.borrow_mut();
         let counter = state.counters.entry(key.to_vec()).or_default();

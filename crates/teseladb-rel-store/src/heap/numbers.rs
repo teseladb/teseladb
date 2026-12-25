@@ -4,7 +4,7 @@
 use teseladb_keys::rel::{COUNTERS, TableSpace};
 use teseladb_rel_core::{HashMap, Session, SqlResult};
 
-use crate::kv::KvHandle;
+use crate::kv::{KvHandle, ReadAt};
 
 const FIRST_BLOCK: u64 = 32;
 const LARGEST_BLOCK: u64 = 4096;
@@ -46,7 +46,13 @@ fn key(space: TableSpace, counter: Counter) -> Vec<u8> {
 
 /// How many times the rows of a table have changed, but for those a session has not told yet.
 pub fn changes(kv: &KvHandle, space: TableSpace) -> SqlResult<u64> {
-    kv.borrow_mut().reserve(&key(space, Counter::Changes), 0)
+    kv.borrow_mut().counted(&key(space, Counter::Changes))
+}
+
+/// The same for some tables, or a little more, in one read.
+pub fn changes_at_most(kv: &KvHandle, spaces: &[TableSpace], at: ReadAt) -> SqlResult<Vec<u64>> {
+    let keys: Vec<_> = spaces.iter().map(|space| key(*space, Counter::Changes)).collect();
+    kv.borrow_mut().counted_at_most(&keys, at)
 }
 
 /// Counts changes of rows, also if their transaction is undone.

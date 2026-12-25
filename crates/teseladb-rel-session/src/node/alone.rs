@@ -132,6 +132,10 @@ impl Kv for Counted {
         self.kv.wait_for(at, txn, wait)
     }
 
+    fn counted(&mut self, key: &[u8]) -> SqlResult<u64> {
+        self.kv.counted(key)
+    }
+
     fn reserve(&mut self, key: &[u8], count: u64) -> SqlResult<u64> {
         *self.counters.borrow_mut().entry(key.to_vec()).or_default() += count;
         self.kv.reserve(key, count)

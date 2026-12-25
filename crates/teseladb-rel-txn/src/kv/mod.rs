@@ -245,6 +245,15 @@ impl Kv for TxnKv {
         self.client.borrow_mut().wait_for(txn, self.waits(wait))
     }
 
+    fn counted(&mut self, key: &[u8]) -> SqlResult<u64> {
+        self.client.borrow().counted(key)
+    }
+
+    fn counted_at_most(&mut self, keys: &[Vec<u8>], at: ReadAt) -> SqlResult<Vec<u64>> {
+        let mark = self.mark(at);
+        self.client.borrow_mut().counted_at_most(&mark, keys)
+    }
+
     fn reserve(&mut self, key: &[u8], count: u64) -> SqlResult<u64> {
         let cache = u32::try_from(count)
             .map_err(|_| SqlError::internal(format!("cannot reserve {count} numbers at once")))?;

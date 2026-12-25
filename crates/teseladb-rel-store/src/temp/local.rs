@@ -195,6 +195,11 @@ impl Local {
         *counter - count
     }
 
+    /// What a counter has.
+    pub fn counted(&self, key: &[u8]) -> u64 {
+        self.counters.get(key).copied().unwrap_or_default()
+    }
+
     /// Removes a span.
     pub fn clear(&mut self, span: &Span) -> SqlResult<()> {
         self.counters.retain(|k, _| !span.contains(k));

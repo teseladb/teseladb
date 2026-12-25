@@ -433,6 +433,11 @@ impl Client {
         }
     }
 
+    /// What a counter of [`Client::reserve`] has: the next one to take a number gets this.
+    pub fn counted(&self, key: &[u8]) -> SqlResult<u64> {
+        self.last_number(key)?.0.map_or(Ok(0), counted)
+    }
+
     /// Takes numbers from a sequence, outside any transaction: the first and the last. `None` when it has no more.
     pub fn numbers(
         &self,
@@ -469,6 +474,13 @@ impl Client {
             Err(e) => Err(failed(&e)),
         }
     }
+}
+
+/// What a counter has, from where its sequence is.
+pub(super) fn counted(state: State) -> SqlResult<u64> {
+    let next = state.value.checked_add(i64::from(state.called));
+    let next = next.and_then(|n| u64::try_from(n).ok());
+    next.ok_or_else(|| SqlError::internal("a counter out of its limits"))
 }
 
 /// A write as the range takes it.

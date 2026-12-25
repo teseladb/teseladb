@@ -603,6 +603,52 @@ fn a_new_cluster_leaves_no_work_for_later() {
     assert!(asked <= 50, "{asked} reads");
 }
 
+/// The requests of a round of the background work of a node, by kind, from a node that did not make the changes.
+fn round(far: &Client) -> Vec<(&'static str, usize)> {
+    far.cluster.heard();
+    let mut session = || Ok(far.core.session(far.cluster.clone(), Mute::new()).0);
+    let (errors, _) = background::analyze(&mut session, &|_| true).expect("the databases");
+    assert_eq!(errors, []);
+    let mut kinds = std::collections::BTreeMap::new();
+    for (kind, _) in far.cluster.heard() {
+        *kinds.entry(kind).or_insert(0) += 1;
+    }
+    kinds.into_iter().collect()
+}
+
+/// What a round costs does not depend on how many tables there are, nor on a change of the schema.
+#[test]
+fn a_round_asks_nothing_of_a_table_that_did_not_change() {
+    let mut c = Client::new();
+    let far = c.elsewhere();
+    let first = round(&far);
+    let asked: usize = first.iter().map(|(_, n)| n).sum();
+    assert!(asked <= 45, "{first:?}");
+    let few =
+        ["insert into t0 values (1, 1)", "create index on t1 (b)", "alter table t2 add c int"];
+    for n in 0..20 {
+        c.send(&format!("create table t{n} (a int primary key, b int)"));
+    }
+    assert_eq!(round(&far), first);
+    for change in few {
+        c.send(change);
+        assert_eq!(round(&far), first, "{change}");
+    }
+}
+
+/// To look at how much a table changed is not a change.
+#[test]
+fn a_table_that_nobody_changes_is_never_analyzed() {
+    let mut c = Client::new();
+    c.send("create table still (a int); insert into still values (1)");
+    let far = c.elsewhere();
+    for _ in 0..60 {
+        round(&far);
+    }
+    let rows = "select reltuples from pg_class where relname = 'still'";
+    assert_eq!(c.send(rows), "reltuples\n-1\n[SELECT 1]\n");
+}
+
 /// A database is a copy of its template, with the statistics that this one has.
 #[test]
 fn a_new_database_has_the_statistics_of_its_template() {

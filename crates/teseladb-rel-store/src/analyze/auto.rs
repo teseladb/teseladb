@@ -10,7 +10,7 @@ use teseladb_rel_core::services::WaitPolicy;
 use teseladb_rel_core::{Datum, FnCall, Oid, Relation, Row, Session, SqlError, SqlResult};
 
 use super::{Options, relation};
-use crate::heap::changes;
+use crate::heap::{changes, changes_at_most};
 use crate::index::class::written;
 use crate::key::corrupted;
 use crate::kv::{KvHandle, KvSource, ReadAt, WriteBatch};
@@ -55,8 +55,15 @@ pub struct Need {
 }
 
 /// `relation_needs_vacanalyze` for some rows of `pg_class`, without the vacuum, which no table needs. `None` for what has no
-/// statistics of its own. The rows are enough: a node asks this now and then of every table it has.
-fn needs(s: &mut Session, source: &dyn KvSource, rows: &[Rc<Row>]) -> SqlResult<Vec<Option<Need>>> {
+/// statistics of its own. The rows are enough: a node asks this now and then of every table it has. With `only_due` the
+/// score of one that is not due may be a little high: what they changed is read for all at once, and only one that may be
+/// due is asked for its own.
+fn needs(
+    s: &mut Session,
+    source: &dyn KvSource,
+    rows: &[Rc<Row>],
+    only_due: bool,
+) -> SqlResult<Vec<Option<Need>>> {
     let mut out = vec![None; rows.len()];
     let mut asked = Vec::new();
     for (i, row) in rows.iter().enumerate() {
@@ -76,13 +83,26 @@ fn needs(s: &mut Session, source: &dyn KvSource, rows: &[Rc<Row>]) -> SqlResult<
     let (kv, at) = (source.kv(s)?, source.at(s)?);
     let keys: Vec<_> = asked.iter().map(|(_, space)| key(*space)).collect();
     let before = kv.borrow_mut().get_many(&keys, at)?;
-    for ((i, space), before) in asked.into_iter().zip(before) {
+    let most = if only_due {
+        let spaces: Vec<_> = asked.iter().map(|(_, space)| *space).collect();
+        changes_at_most(&kv, &spaces, at)?.into_iter().map(Some).collect()
+    } else {
+        vec![None; asked.len()]
+    };
+    for (((i, space), before), most) in asked.into_iter().zip(before).zip(most) {
         s.check()?;
         let before = before.map(|value| {
             let bytes = value.bytes[..].try_into();
             bytes.map(u64::from_be_bytes).map_err(|_| corrupted("how much a table changed"))
         });
         let before = before.transpose()?.unwrap_or(0);
+        if let Some(most) = most {
+            let need = score(s, &rows[i], most.saturating_sub(before))?;
+            if !need.due {
+                out[i] = Some(need);
+                continue;
+            }
+        }
         out[i] = Some(score(s, &rows[i], changes(&kv, space)?.saturating_sub(before))?);
     }
     Ok(out)
@@ -111,7 +131,7 @@ pub fn scores(s: &mut Session, c: &mut FnCall<'_>) -> SqlResult<Option<Datum>> {
     let catalog = s.catalog();
     let mut rows = Vec::new();
     let classes = catalog.scan(s, pg_class::RELATION_RELATION_ID, &[])?;
-    for (row, need) in classes.iter().zip(needs(s, &*source, &classes)?) {
+    for (row, need) in classes.iter().zip(needs(s, &*source, &classes, false)?) {
         let Some(Need { score, due }) = need else { continue };
         let oid = row.oid(pg_class::OID)?;
         let none = Datum::from(0.0f64);
@@ -138,7 +158,7 @@ pub fn due(s: &mut Session) -> SqlResult<Vec<Oid>> {
     let source = RelStore::of(s)?.source;
     let catalog = s.catalog();
     let classes = catalog.scan(s, pg_class::RELATION_RELATION_ID, &[])?;
-    let needs = needs(s, &*source, &classes)?;
+    let needs = needs(s, &*source, &classes, true)?;
     let due = classes.iter().zip(needs).filter(|(_, need)| need.is_some_and(|n| n.due));
     due.map(|(row, _)| row.oid(pg_class::OID)).collect()
 }
@@ -160,7 +180,7 @@ pub fn run(s: &mut Session) -> SqlResult<Vec<SqlError>> {
             let catalog = s.catalog();
             // It may be gone, or somebody may have done it.
             let Some(rel) = catalog.relation(s, table)? else { return Ok(()) };
-            let need = needs(s, &*source, std::slice::from_ref(&rel.row))?;
+            let need = needs(s, &*source, std::slice::from_ref(&rel.row), true)?;
             if !need[0].is_some_and(|n| n.due) {
                 return Ok(());
             }

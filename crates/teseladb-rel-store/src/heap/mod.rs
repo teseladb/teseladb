@@ -17,7 +17,7 @@ use teseladb_rel_core::{SqlError, SqlResult};
 use crate::kv::Version;
 
 pub use kept::KeptRows;
-pub use numbers::{Counter, changes, count_changes, next_number};
+pub use numbers::{Counter, changes, changes_at_most, count_changes, next_number};
 pub use read::{Reader, decode, forwarded};
 pub use write::{Writer, large_ops, put_entries};
 

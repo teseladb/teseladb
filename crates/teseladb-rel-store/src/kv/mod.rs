@@ -368,6 +368,12 @@ pub trait Kv {
     /// Adds to the counter of a key, outside any transaction, and gives what it had: the caller has the numbers from there
     /// on for itself, also if its transaction is undone.
     fn reserve(&mut self, key: &[u8], count: u64) -> SqlResult<u64>;
+    /// What the counter of a key has. To ask takes no number.
+    fn counted(&mut self, key: &[u8]) -> SqlResult<u64>;
+    /// What some counters have, or a little more: all of them in one read, for who only needs to know that they are low.
+    fn counted_at_most(&mut self, keys: &[Vec<u8>], _: ReadAt) -> SqlResult<Vec<u64>> {
+        keys.iter().map(|key| self.counted(key)).collect()
+    }
     /// Removes what a span has, outside any transaction, once nobody reads it any more. The ranges remove each key with a
     /// version of its own, so a read at a mark of before still finds it while they keep their history; the store in
     /// memory of the tests keeps none.

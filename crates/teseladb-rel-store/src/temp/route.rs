@@ -219,6 +219,21 @@ impl Kv for Routed {
         self.ranges.borrow_mut().wait_for(at, txn, wait)
     }
 
+    fn counted(&mut self, key: &[u8]) -> SqlResult<u64> {
+        if self.is_own(key) {
+            return Ok(self.local.borrow().counted(key));
+        }
+        self.ranges.borrow_mut().counted(key)
+    }
+
+    fn counted_at_most(&mut self, keys: &[Vec<u8>], at: ReadAt) -> SqlResult<Vec<u64>> {
+        if keys.first().is_some_and(|k| self.is_own(k)) {
+            let local = self.local.borrow();
+            return Ok(keys.iter().map(|k| local.counted(k)).collect());
+        }
+        self.ranges.borrow_mut().counted_at_most(keys, at)
+    }
+
     fn reserve(&mut self, key: &[u8], count: u64) -> SqlResult<u64> {
         if self.is_own(key) {
             return Ok(self.local.borrow_mut().reserve(key, count));
