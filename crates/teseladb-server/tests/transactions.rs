@@ -29,7 +29,7 @@ mod cases {
     use teseladb_server::node::Node;
     use teseladb_server::procs::{NodeProc, start_self};
 
-    use crate::common::{READY, config, until};
+    use crate::common::{DataDir, READY, config, until};
     use crate::procs;
     use crate::rel_client::Client;
 
@@ -242,7 +242,10 @@ mod cases {
     fn a_transaction_whose_node_dies_leaves_nothing_and_holds_nobody() {
         let first = node_process(&[]);
         let seed = vec![first.peer_addr().to_string()];
-        let (second, mut third) = (node_process(&seed), node_process(&seed));
+        let dir = DataDir::new("transactions-node-dies");
+        let second = node_process(&seed);
+        let mut third = start_self("node", &seed, Some(&dir.0), &[]);
+        assert!(third.wait_ready(READY));
         until("three voters", || (first.view(READY)?.voters.len() == 3).then_some(()));
         let mut a = Client::of(&first);
         a.run("create table c (id int primary key, v int)");

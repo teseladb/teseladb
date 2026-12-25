@@ -13,7 +13,7 @@ use teseladb_range::read::ReadConcern;
 use teseladb_rel_txn::client::ids::xid_of;
 use teseladb_router::table::RouteEntry;
 use teseladb_txn::coordinator::Route;
-use teseladb_txn::reaper::Reaper;
+use teseladb_txn::reaper::{Reaper, due};
 use teseladb_txn::record::HEARTBEAT_EVERY_MS;
 use teseladb_types::GroupId;
 
@@ -33,6 +33,13 @@ const RECORDS_START: &[u8] = &[2];
 const RECORDS_END: &[u8] = &[3];
 /// Records read per scan request.
 const PAGE: u32 = 256;
+/// The scan requests that a pass makes of a range at least, before it leaves the rest for the next one.
+const PAGES: usize = 8;
+/// In how many passes a range with more records than that is read whole: the records of the transactions of the last
+/// minutes are many, and reading them all each time would cost more than the transactions.
+const PASSES: usize = 60;
+/// The requests in flight at once: those of one round go to the disk together.
+const AT_ONCE: usize = 64;
 
 /// The node's routing table as a reaper asks it.
 struct Routes<'a>(&'a SharedRoutes);
@@ -43,12 +50,62 @@ impl Route for Routes<'_> {
     }
 }
 
-/// The reapers of the node's cores, and the ranges they found without records (H-040).
+/// How far the records of a range have been read.
+#[derive(Debug, Default)]
+struct Sweep {
+    /// Where the next pass goes on; `None` when it starts again.
+    from: Option<Vec<u8>>,
+    /// The mark of the records of the range when it started.
+    mark: Option<u64>,
+    /// The requests it has made, and those that the last whole one made.
+    made: usize,
+    whole: usize,
+    /// When the first of the records it has read needs something, in milliseconds.
+    due: Option<u64>,
+    /// The mark under which nothing is left to do before a time, if there is one.
+    done: Option<(u64, Option<u64>)>,
+}
+
+impl Sweep {
+    /// Whether the range, whose core publishes `mark`, needs reading: no record changes without an entry that moves the
+    /// mark, so one read whole under the same mark waits for the first of its records that needs something (008 FR-007).
+    fn needs_read(&self, mark: Option<u64>, now_ms: u64) -> bool {
+        match (self.done, mark) {
+            (Some((under, due)), Some(mark)) if under == mark => {
+                due.is_some_and(|due| now_ms >= due)
+            }
+            _ => true,
+        }
+    }
+
+    /// Starts another one if the last ended: from where it goes on within an interval, and how many requests it may make.
+    fn next(&mut self, mark: Option<u64>, (start, end): &(Vec<u8>, Vec<u8>)) -> (Vec<u8>, usize) {
+        // The range may have changed its bounds.
+        let from = self.from.take().filter(|from| from > start && from < end);
+        if from.is_none() {
+            (self.mark, self.made, self.due) = (mark, 0, None);
+        }
+        (from.unwrap_or_else(|| start.clone()), PAGES.max(self.whole.div_ceil(PASSES)))
+    }
+
+    /// Notes what a pass read, when the first of it needs something and where the next one goes on.
+    fn read(&mut self, made: usize, due: Option<u64>, from: Option<Vec<u8>>) {
+        self.made += made;
+        self.due = self.due.into_iter().chain(due).min();
+        self.done = None;
+        if from.is_none() {
+            self.whole = self.made;
+            self.done = self.mark.map(|mark| (mark, self.due));
+        }
+        self.from = from;
+    }
+}
+
+/// The reapers of the node's cores, and how far each range has been read.
 #[derive(Debug, Default)]
 pub struct Reapers {
     cores: BTreeMap<u16, Reaper>,
-    /// For each range read without records, its transaction record mark then.
-    empty: BTreeMap<GroupId, u64>,
+    sweeps: BTreeMap<GroupId, Sweep>,
 }
 
 impl Reapers {
@@ -67,37 +124,37 @@ impl Reapers {
         let route = Routes(&routes);
         let now = Hlc { physical: node.clock.0.peek().physical, logical: 0 };
         let before: u64 = self.cores.values().map(Reaper::reaped).sum();
-        for e in routes.entries() {
+        let entries = routes.entries();
+        self.sweeps.retain(|g, _| entries.iter().any(|e| e.group == *g));
+        for e in entries {
             if stopping() {
                 break;
             }
             let Some(span) = records_of(&e) else { continue };
             // Read before the records: an entry applied after it moves it again.
             let mark = node.views.get(usize::from(e.core)).and_then(|v| v.txn_mark(e.group));
-            if !self.needs_read(e.group, mark) {
+            let sweep = self.sweeps.entry(e.group).or_default();
+            if !sweep.needs_read(mark, now.physical) || !leads(client, &e) {
                 continue;
             }
-            if !leads(client, &e) {
+            let (from, pages) = sweep.next(mark, &span);
+            let Some(Read { records, made, rest }) = records(client, &e, (from, span.1), pages)
+            else {
                 continue;
-            }
-            let Some(records) = records(client, &e, span) else { continue };
-            match mark {
-                Some(m) if records.is_empty() => self.empty.insert(e.group, m),
-                _ => self.empty.remove(&e.group),
             };
+            sweep.read(made, records.iter().filter_map(due).min(), rest);
             let reaper = self.cores.entry(e.core).or_default();
             reaper.scan(&route, now, records);
             loop {
                 let requests = reaper.take_requests();
-                if requests.is_empty() {
+                if requests.is_empty() || stopping() {
                     break;
                 }
-                if stopping() {
-                    break;
-                }
-                for r in requests {
-                    let answer = client.ask_range(r.g, r.op).and_then(reply_of);
-                    reaper.on_reply(&route, r.id, answer);
+                for some in requests.chunks(AT_ONCE) {
+                    let asks: Vec<_> = some.iter().map(|r| (r.g, r.op.clone())).collect();
+                    for (r, answer) in some.iter().zip(client.ask_ranges(&asks)) {
+                        reaper.on_reply(&route, r.id, answer.and_then(reply_of));
+                    }
                 }
                 for (txn, heard) in reaper.take_undone() {
                     crate::log::defer(undone_line(txn, now, heard));
@@ -105,13 +162,6 @@ impl Reapers {
             }
         }
         self.cores.values().map(Reaper::reaped).sum::<u64>() - before
-    }
-
-    /// Whether range `g`, whose core publishes `mark`, needs reading: no record can appear without
-    /// an entry that moves the mark, so a range found empty under the same mark is not read nor
-    /// asked about again (008 FR-007).
-    fn needs_read(&self, g: GroupId, mark: Option<u64>) -> bool {
-        mark.is_none() || self.empty.get(&g) != mark.as_ref()
     }
 }
 
@@ -163,15 +213,23 @@ fn leads(client: &NodeClient, e: &RouteEntry) -> bool {
     )
 }
 
-/// The records in `[start, end)` of the range of `e`, read by its leader on this node; `None`
-/// if a scan failed (the next pass reads them again).
+/// The records of a pass, the requests it took to read them and where the next one goes on, if there are more.
+struct Read {
+    records: Vec<TxnRecord>,
+    made: usize,
+    rest: Option<Vec<u8>>,
+}
+
+/// The first records in `[start, end)` of the range of `e`, in so many requests at most, read by its leader on this node;
+/// `None` if a scan failed (the next pass starts again).
 fn records(
     client: &NodeClient,
     e: &RouteEntry,
     (mut start, end): (Vec<u8>, Vec<u8>),
-) -> Option<Vec<TxnRecord>> {
+    pages: usize,
+) -> Option<Read> {
     let mut out = Vec::new();
-    loop {
+    for made in 1..=pages {
         let scan = RemoteReq::Scan {
             start: start.clone(),
             end: end.clone(),
@@ -194,9 +252,10 @@ fn records(
             start = [key.as_slice(), &[0]].concat();
         }
         if !full {
-            return Some(out);
+            return Some(Read { records: out, made, rest: None });
         }
     }
+    Some(Read { records: out, made: pages, rest: Some(start) })
 }
 
 #[cfg(test)]
@@ -227,16 +286,39 @@ mod tests {
         assert_eq!(other.attr, format!("{{\"txn\":\"{:032x}\",\"silentMillis\":6000}}", 7));
     }
 
+    fn all() -> (Vec<u8>, Vec<u8>) {
+        (vec![2], vec![3])
+    }
+
     #[test]
-    fn a_range_found_empty_is_read_again_only_when_its_mark_moves() {
-        let g = GroupId(2);
-        let mut r = Reapers::default();
-        assert!(r.needs_read(g, Some(7)), "never read");
-        r.empty.insert(g, 7);
-        assert!(!r.needs_read(g, Some(7)), "empty under the same mark");
-        assert!(r.needs_read(g, Some(9)), "an entry touched the records");
-        assert!(r.needs_read(g, None), "its core does not publish it");
-        assert!(r.needs_read(GroupId(3), Some(7)), "another range");
+    fn a_range_is_read_again_only_when_its_mark_moves_or_one_of_its_records_is_due() {
+        let mut s = Sweep::default();
+        assert!(s.needs_read(Some(7), 0), "never read");
+        assert_eq!(s.next(Some(7), &all()).0, [2]);
+        s.read(1, None, None);
+        assert!(!s.needs_read(Some(7), u64::MAX), "empty under the same mark");
+        assert!(s.needs_read(Some(9), 0), "an entry touched the records");
+        assert!(s.needs_read(None, 0), "its core does not publish it");
+        s.next(Some(9), &all());
+        s.read(1, Some(500), None);
+        assert!(!s.needs_read(Some(9), 499) && s.needs_read(Some(9), 500));
+    }
+
+    #[test]
+    fn a_range_with_many_records_is_read_in_parts() {
+        let mut s = Sweep::default();
+        assert_eq!(s.next(Some(7), &all()), (vec![2], PAGES));
+        s.read(PAGES, Some(900), Some(vec![2, 5]));
+        assert!(s.needs_read(Some(7), 0), "it is not read whole yet");
+        // What it read before the mark moved may have changed: it is read again once it ends.
+        assert_eq!(s.next(Some(8), &all()), (vec![2, 5], PAGES));
+        s.read(PASSES * 100 - PAGES, Some(950), None);
+        assert!(s.needs_read(Some(8), 0));
+        assert!(!s.needs_read(Some(7), 899) && s.needs_read(Some(7), 900));
+        // The next one takes as many passes as the longest may.
+        assert_eq!(s.next(Some(8), &all()), (vec![2], 100));
+        s.read(100, None, Some(vec![2, 9]));
+        assert_eq!(s.next(Some(8), &(vec![2], vec![2, 7])).0, [2], "the range was cut there");
     }
 
     #[test]

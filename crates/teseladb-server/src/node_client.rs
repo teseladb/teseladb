@@ -318,6 +318,34 @@ impl NodeClient {
         )
     }
 
+    /// [`NodeClient::ask_range`] of several at once, with their answers in the same order.
+    pub fn ask_ranges(&self, asks: &[(GroupId, TxnOp)]) -> Vec<Result<RemoteReply, RangeError>> {
+        let until = self.wait_until();
+        let deadline = Some(self.deadline_mark(until));
+        let send = |(group, op): &(GroupId, TxnOp)| {
+            let entry = self.handle.routes.entry(*group)?;
+            let request = RemoteReq::Txn { op: op.clone(), deadline };
+            let (tx, rx) = channel();
+            let message = NodeMsg::Data(DataReq::Remote(entry.group, request), tx);
+            self.cores.get(usize::from(entry.core))?.send(CoreInput::App(message)).ok()?;
+            Some(rx)
+        };
+        let sent: Vec<_> = asks.iter().map(send).collect();
+        let answers = sent.into_iter().zip(asks).map(|(rx, (group, op))| {
+            let answer = rx.and_then(|rx| rx.recv_deadline(until).ok());
+            match answer {
+                Some(Ok(DataReply::Remote(reply))) => Ok(reply),
+                Some(Ok(_)) => Err(RangeError::Unavailable),
+                Some(Err(RangeError::NotLeader { .. } | RangeError::Overloaded)) => {
+                    self.ask_range(*group, op.clone())
+                }
+                Some(Err(e)) => Err(e),
+                None => Err(RangeError::Timeout),
+            }
+        });
+        answers.collect()
+    }
+
     /// Asks the range that has `key` now, again while it moves, has no leader or has too much to do.
     ///
     /// # Errors

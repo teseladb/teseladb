@@ -41,7 +41,9 @@ use teseladb_meta::bootstrap::{DATA_RANGE, data_range_core};
 use teseladb_meta::command::{Group0Command, NodeAddrs, NodeState};
 use teseladb_meta::enroll_tokens::TOKEN_ID_LEN;
 use teseladb_meta::group0::{GROUP0, Group0Error, Group0Sm};
-use teseladb_multiraft::{CoreConfig, GroupDesc, MultiRaftCore, NodeClock, SNAPSHOT_ENTRIES};
+use teseladb_multiraft::{
+    CoreConfig, GroupDesc, MultiRaftCore, NodeClock, OpError, SNAPSHOT_ENTRIES,
+};
 use teseladb_raftlog::paths::core_dir;
 use teseladb_raftlog::{
     CoreStore, Disk, FileId, IoErrno, StorageConfig, StorageError, open_node, read_node_meta,
@@ -597,6 +599,17 @@ struct CoreSpec {
     origin: Instant,
 }
 
+/// Why Group 0 did not open on this node. A new one is refused when the cluster already counts the node as a voter: it was
+/// one, and its data is not here.
+fn group0_refused(e: &OpError) -> String {
+    match e {
+        OpError::InvalidConfChange => "the cluster has this node as a member already, and its data directory has nothing \
+             of it: start it with the directory it had, or remove the node from the cluster and let it join as a new one"
+            .to_owned(),
+        e => format!("Group 0: {e:?}"),
+    }
+}
+
 /// The data ranges of a core: its LSM recovered. Its ranges open as Group 0 gives them, each from
 /// the LSM's flushed index (the log replays the rest, FR-015).
 fn open_data<D: Disk>(spec: &CoreSpec, disk: &mut D) -> Result<DataCore, NodeError> {
@@ -644,7 +657,7 @@ fn build_core<D: Disk>(
     if let Some(g) = &spec.group0 {
         // A restarted node recovers Group 0 from its log; `desc` only describes a new one.
         core.create_group(g.desc.clone(), CoreSm::Group0(Group0Sm::default()))
-            .map_err(|e| NodeError::Config(format!("Group 0: {e:?}")))?;
+            .map_err(|e| NodeError::Config(group0_refused(&e)))?;
         node0 = Some((g.founder.clone(), (spec.node_id, g.addrs.clone()), g));
     }
     let data = open_data(spec, disk)?;

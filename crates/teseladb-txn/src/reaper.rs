@@ -36,6 +36,26 @@ pub const SESSION_TTL_MS: u64 = 30 * 60_000;
 /// `pg_xact_status` what came of it (033 FR-012).
 pub const SQL_RECORD_TTL_MS: u64 = 5 * 60_000;
 
+/// How much later than it may a record is taken away, so that those of the same while go together.
+const TOGETHER_MS: u64 = 30_000;
+
+/// When a record found in a scan needs something of a reaper, in milliseconds of the clock, if nobody changes it before:
+/// that whoever left it pending is undone, or that it is taken away.
+pub fn due(r: &TxnRecord) -> Option<u64> {
+    let after = |ms: u64| last_activity(r).physical.saturating_add(ms).saturating_add(1);
+    if r.status == TxnStatus::Pending {
+        let prepared = r.sql.as_ref().is_some_and(|s| s.prepared.is_some());
+        return (!prepared).then(|| r.heartbeat_ts.physical.saturating_add(ABANDONED_AFTER_MS + 1));
+    }
+    // One of a client goes with the next one of its session, which any scan may find.
+    match (r.lsid == 0, r.sql.is_some()) {
+        (false, _) => Some(0),
+        (true, _) if r.read_ts == NEVER_BEGUN => Some(after(SESSION_TTL_MS + TOGETHER_MS)),
+        (true, true) => Some(after(SQL_RECORD_TTL_MS + TOGETHER_MS)),
+        (true, false) => Some(after(ABANDONED_AFTER_MS)),
+    }
+}
+
 /// The cut of a removal for a session that has a later transaction: no age is needed.
 const NO_CUT: Hlc = Hlc { physical: u64::MAX, logical: u32::MAX };
 /// The read mark of a record no coordinator began: a push created it.
@@ -675,6 +695,24 @@ mod tests {
         assert!(
             sent.iter().all(|q| q.op == TxnOp::EndTxn { txn: TxnId(2), op: RecordOp::Resolved })
         );
+    }
+
+    #[test]
+    fn a_record_is_due_when_a_scan_would_do_something_with_it() {
+        let sql = |r: TxnRecord| TxnRecord { sql: Some(Box::default()), ..r };
+        let pending = sql(record(1, 100_000, &[]));
+        let ended = sql(finished(2, 0, 100_000, &[]));
+        let pushed = TxnRecord { read_ts: NEVER_BEGUN, ..ended.clone() };
+        for r in [pending, ended, finished(3, 0, 100_000, &[]), pushed] {
+            let at = due(&r).unwrap();
+            assert!(at > 100_000);
+            let mut reaper = Reaper::default();
+            reaper.scan(&Two, ts(100_000), [r.clone()]);
+            assert!(reaper.take_requests().is_empty(), "{r:?}");
+            reaper.scan(&Two, ts(at), [r.clone()]);
+            assert_eq!(reaper.take_requests().len(), 1, "{r:?}");
+        }
+        assert_eq!(due(&finished(4, 9, 100_000, &[])), Some(0));
     }
 
     #[test]
