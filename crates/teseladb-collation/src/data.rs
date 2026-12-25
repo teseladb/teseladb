@@ -95,6 +95,17 @@ impl fmt::Display for DataError {
 impl std::error::Error for DataError {}
 
 impl Tables {
+    /// The first primary of the Han group: that of the root's script marker `FDD1 x` whose `x` is an ideograph (ICU's
+    /// `[last regular]`).
+    pub fn han_first_primary(&self) -> Option<u32> {
+        let ideograph =
+            |cp: u32| self.unified_ideographs.iter().any(|(lo, hi)| (*lo..=*hi).contains(&cp));
+        self.contractions
+            .iter()
+            .find(|(cps, _, _)| cps.len() == 2 && cps[0] == 0xFDD1 && ideograph(cps[1]))
+            .map(|(_, start, _)| self.ces[*start as usize].primary)
+    }
+
     /// The tables in their binary form.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer(Vec::new());

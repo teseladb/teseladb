@@ -13,12 +13,13 @@ use teseladb_rel_core::{Datum, Oid, Relation, Row, Session, SqlError, SqlResult,
 use crate::build;
 use crate::heap::{Reader, Writer, split_id};
 use crate::index::unique;
-use crate::kv::{KvSource, See, Span, account};
+use crate::kv::{KvSource, See, account};
 use crate::made;
 use crate::online::at_a_snapshot;
 use crate::scan::{self, sample::SampleScan};
 use crate::sequence;
-use crate::table::{Table, space_of, storage_of};
+use crate::size;
+use crate::table::{Table, storage_of};
 use crate::temp::{self, MemoryDisk, Sources, TempDisk};
 
 /// The rows of the tables on the ranges a source gives.
@@ -273,9 +274,7 @@ impl Store for RelStore {
     }
 
     fn placement(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Placement> {
-        let kv = self.source.kv(s)?;
-        let (start, end) = space_of(s, rel)?.span();
-        let stats = kv.borrow_mut().stats(&Span { start, end })?;
+        let stats = size::stats(&self.source, s, rel)?;
         Ok(Placement { leaders: stats.leaders, rows: stats.keys as f64, bytes: stats.bytes })
     }
 

@@ -16,13 +16,11 @@ use teseladb_rel_store::kv::{Expect, KvSource, KvWrite, ReadAt, See, WriteBatch}
 use teseladb_rel_txn::client::Wants;
 use teseladb_rel_txn::port::{Ask as RangeAsk, Cluster};
 
-use super::{Ask, Peers, shared};
+use super::{Ask, Peers, shared, waits};
 
 /// The storage of the table of the leases, which no relation has: the identifiers of the storage go up from the first
 /// ones.
 pub const TABLE: u32 = 0xFFFF_FFF0;
-/// How long to sleep between two looks at the leases of the others.
-const POLL: u64 = 10_000;
 
 /// What a key is of.
 #[derive(Clone, Copy)]
@@ -119,7 +117,11 @@ pub trait Leased {
     fn end(&self, s: &mut Session) -> SqlResult<()>;
     /// Fails if the lease it runs under ended.
     fn check(&self, s: &mut Session) -> SqlResult<()>;
-    /// Whether every node works at the last version of a database.
+    /// It is about to wait for the lock of a table: it gives back its versions until it has it.
+    fn let_go(&self, s: &mut Session) -> SqlResult<()>;
+    /// The last version of the schema of a database.
+    fn last(&self, s: &mut Session, database: Oid) -> SqlResult<u64>;
+    /// Whether every node works at it.
     fn all_newest(&self, s: &mut Session, database: Oid) -> SqlResult<bool>;
     /// Gives back the versions the statement worked at: from here on it reads the newest one.
     fn leave(&self, s: &mut Session, database: Oid) -> SqlResult<()>;
@@ -186,10 +188,18 @@ impl Leased for CoreLeases {
         self.leases.check(s)
     }
 
+    fn let_go(&self, s: &mut Session) -> SqlResult<()> {
+        self.leases.let_go(s)
+    }
+
     fn leave(&self, s: &mut Session, database: Oid) -> SqlResult<()> {
         self.leases.end(s)?;
         self.leases.start(s);
         self.leases.leave(s, database, true)
+    }
+
+    fn last(&self, s: &mut Session, database: Oid) -> SqlResult<u64> {
+        self.host.committed(s, database)
     }
 
     fn all_newest(&self, s: &mut Session, database: Oid) -> SqlResult<bool> {
@@ -226,15 +236,20 @@ pub(crate) fn check(s: &mut Session) -> SqlResult<()> {
     s.slot::<Slot>().0.clone().map_or(Ok(()), |leases| leases.check(s))
 }
 
+/// It is about to wait for the lock of a table.
+pub(crate) fn let_go(s: &mut Session) -> SqlResult<()> {
+    s.slot::<Slot>().0.clone().map_or(Ok(()), |leases| leases.let_go(s))
+}
+
 /// Waits until every node works at the last version of the schema of the database of the session.
 pub(crate) fn wait_for_newest(s: &mut Session) -> SqlResult<()> {
     let Some(leases) = s.slot::<Slot>().0.clone() else { return Ok(()) };
     // Its own lease of an older version would hold it back.
     leases.leave(s, s.database)?;
-    while !leases.all_newest(s, s.database)? {
-        s.env().sleep(POLL)?;
-    }
-    Ok(())
+    let database = s.database;
+    let last = leases.last(s, database)?;
+    let mut still = |s: &mut Session| leases.all_newest(s, database).map(|all| !all);
+    waits::while_so(s, &|v| v.waits_below(database, last), &mut still)
 }
 
 /// Reserves a block of numbers for the transactions of a node.
@@ -326,6 +341,23 @@ impl Host for ClusterLeases {
                 return Ok(None);
             }
         }
+    }
+
+    fn renew(&self, _: &mut Session, database: Oid, version: u64, expiry: i64) -> SqlResult<()> {
+        self.put(self.lease_key(database, version), Some(expiry.cast_unsigned()))
+    }
+
+    fn wait_while(
+        &self,
+        s: &mut Session,
+        database: Oid,
+        kept: u64,
+        still: &mut dyn FnMut(&mut Session) -> SqlResult<bool>,
+    ) -> SqlResult<()> {
+        if !still(s)? {
+            return Ok(());
+        }
+        waits::while_so(s, &|v| v.waits_below(database, kept), still)
     }
 
     fn release(&self, _: &mut Session, database: Oid, version: u64) -> SqlResult<()> {

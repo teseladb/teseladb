@@ -20,6 +20,8 @@ use crate::{Nodes, ROOT};
 /// A client that says nothing.
 pub struct Mute {
     now: Cell<i64>,
+    /// The next number at random: another one each time, for the identifiers made with them not to repeat.
+    random: Cell<u64>,
     backend: i32,
     pub sent: RefCell<Vec<u8>>,
     /// What the client says while a statement runs, and when.
@@ -41,6 +43,7 @@ impl Mute {
     pub fn numbered(backend: i32) -> Rc<Mute> {
         Rc::new(Mute {
             now: Cell::new(1_000_000),
+            random: Cell::new(7),
             backend,
             sent: RefCell::default(),
             coming: RefCell::default(),
@@ -74,7 +77,7 @@ impl Port for Mute {
         self.now.replace(self.now.get() + 1)
     }
     fn random(&self) -> u64 {
-        7
+        self.random.replace(self.random.get() + 1)
     }
     fn sleep(&self, micros: u64) {
         self.now.set(self.now.get() + micros.cast_signed());

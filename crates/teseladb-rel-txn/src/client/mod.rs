@@ -22,10 +22,12 @@ use teseladb_range::push::{Known, RowView, TxnView};
 use teseladb_range::rows::record::RecordChange;
 use teseladb_range::rows::{RowEnd, RowOp, RowReply, Span, Undone};
 use teseladb_rel_core::error::{SqlError, SqlResult};
+use teseladb_rel_core::services::SchemaInUse;
 use teseladb_rel_core::states;
 use teseladb_txn::record::{HEARTBEAT_EVERY_MS, Spans};
 
 use crate::port::{Ask, Cluster};
+use crate::stall::Stall;
 use ids::{holder_id, txn_id};
 use orders::{Exhausted, Orders};
 use reads::Reads;
@@ -154,7 +156,9 @@ pub struct Client {
     /// The other one of the session, which has to go on while this one waits.
     partner: Weak<RefCell<Client>>,
     /// The wait in course.
-    stall: wait::Stall,
+    stall: Stall,
+    /// The versions of the schemas its session works at, which it tells when it waits.
+    schema: SchemaInUse,
 }
 
 fn serialization(message: &str) -> SqlError {
@@ -230,7 +234,8 @@ impl Client {
             holder: None,
             reads_for: None,
             partner: Weak::new(),
-            stall: wait::Stall::default(),
+            stall: Stall::default(),
+            schema: SchemaInUse::default(),
         }
     }
 
@@ -267,6 +272,11 @@ impl Client {
             Some(mut partner) => partner.beat(),
             None => Ok(()),
         }
+    }
+
+    /// Shares the versions of the schemas its session works at.
+    pub(crate) fn works_at(&mut self, schema: SchemaInUse) {
+        self.schema = schema;
     }
 
     /// The cluster.

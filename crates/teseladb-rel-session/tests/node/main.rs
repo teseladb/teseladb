@@ -20,11 +20,13 @@ mod replication;
 mod rows_there;
 mod rules;
 mod sender;
+mod servers;
 mod shared;
 mod statements;
 mod stats;
 mod subscription;
 mod tables;
+mod types;
 
 use std::cell::RefCell;
 use std::rc::Rc;

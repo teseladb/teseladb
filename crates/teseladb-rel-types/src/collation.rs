@@ -6,7 +6,8 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 use teseladb_collation::{
-    Alternate, CaseFirst, Collation, MaxVariable, Reordering, Strength, locale_model, root,
+    Alternate, CaseFirst, Collation, MaxVariable, Reordering, RuleCollation, Strength,
+    locale_model, reordering_of,
 };
 use teseladb_names::rel as names;
 use teseladb_rel_core::collate::SortKey;
@@ -48,6 +49,8 @@ pub struct Locale {
     pub order: Option<Collation>,
     /// The order of the scripts the name asks for, in the place of the one of its language. `Some(None)` is that of the root.
     reorder: Option<Option<Reordering>>,
+    /// The order of the rules it was made with, in the place of the other two.
+    ruled: Option<Rc<RuleCollation>>,
 }
 
 /// A class of characters of a regular expression.
@@ -93,6 +96,7 @@ impl Locale {
         letters: Letters::C,
         order: None,
         reorder: None,
+        ruled: None,
     };
 
     /// Whether texts are ordered by their bytes.
@@ -113,6 +117,9 @@ impl Locale {
     }
 
     fn key(&self, value: &str) -> Vec<u8> {
+        if let Some(ruled) = &self.ruled {
+            return ruled.sort_key(value);
+        }
         match (&self.order, &self.reorder) {
             (Some(order), Some(reorder)) => order.sort_key_reordered(value, reorder.as_ref()),
             (Some(order), None) => order.sort_key(value),
@@ -316,53 +323,15 @@ fn locale_options(name: &str) -> (String, Vec<(String, String)>) {
 /// What the name of a locale of the Unicode provider asks for.
 struct IcuOrder {
     language: String,
+    /// The locale of the tables that it is.
+    valid: String,
     order: Collation,
     reorder: Option<Option<Reordering>>,
 }
 
-/// The codes of the scripts a reordering can name, once each.
-const SCRIPTS: &str = "\
-    adlm aghb ahom arab armi armn avst bali bamu bass batk beng berf bhks bopo brah bugi buhd cakm cans cari cham \
-    cher chrs copt cpmn cprt cyrl deva diak dogr dsrt dupl egyp elba elym ethi gara geor glag gong gonm goth gran \
-    grek gujr gukh guru hang hani hano hans hant hatr hebr hira hluw hmng hmnp hrkt hung ital java jurc kali kana \
-    kawi khar khmr khoj kits knda krai kthi lana laoo latn lepc limb lina linb lisu lyci lydi mahj maka mand mani \
-    marc medf mend merc mero miao mlym modi mong mroo mtei mult mymr nagm nand narb nbat newa nkoo nshu ogam olck \
-    onao orkh orya osge osma ougr palm pauc perm phag phli phlp phnx plrd prti qaac rjng rohg runr samr sarb saur \
-    seal shaw shrd sidd sidt sind sinh sogd sogo sora soyo sund sunu sylo syrc tagb takr tale talu taml tang tavt \
-    tayo telu tfng tglg thaa thai tibt tirh tnsa todr tols toto tutg ugar vaii vith wara wcho xpeo xsux yezi yiii \
-    zanb zzzz";
-/// The codes with no group of their own: they change nothing and can be there more than once.
-const UNGROUPED: &str = "\
-    afak aran blis brai cirt cyrs egyd egyh geok hanb hntl inds jamo jpan kore kpel latf latg loma maya moon nkgb \
-    pcun phlv qaai roro sara sgnw syre syrj syrn teng visp wole zinh zmth zsye zsym zxxx zyyy";
-
-/// The order of the scripts of `kr`: their codes and those of the groups of what is of no script, and `zzzz` for the others.
-/// `None` if some of it is not right.
+/// The order of the scripts of `kr`.
 fn reordering(value: &str) -> Option<Option<Reordering>> {
-    const GROUPS: [&str; 5] = ["space", "punct", "symbol", "currency", "digit"];
-    let codes: Vec<String> = value.split('-').map(str::to_owned).collect();
-    let known = |code: &String| match code.len() {
-        4 => SCRIPTS.split(' ').chain(UNGROUPED.split(' ')).any(|script| script == code),
-        _ => GROUPS.contains(&code.as_str()),
-    };
-    // The first code of the group, for the codes that go in one.
-    let group = |code: &String| match code.as_str() {
-        "qaac" => "copt".to_owned(),
-        "hans" | "hant" => "hani".to_owned(),
-        "hrkt" | "kana" => "hira".to_owned(),
-        "mero" => "merc".to_owned(),
-        "plrd" => "miao".to_owned(),
-        _ => code.clone(),
-    };
-    // The tables of the order are of a version with fewer scripts, and do not tell of all of them that they are twice.
-    let again = |(at, code): (usize, &String)| {
-        codes[..at].iter().any(|before| group(before) == group(code))
-            && !UNGROUPED.split(' ').any(|script| script == code)
-    };
-    if !codes.iter().all(known) || codes.iter().enumerate().any(again) {
-        return None;
-    }
-    Reordering::new(&codes, root().groups()).ok()
+    reordering_of(&value.split('-').map(str::to_owned).collect::<Vec<_>>())
 }
 
 /// The order of a locale of the Unicode provider.
@@ -445,7 +414,7 @@ fn icu_order(name: &str) -> SqlResult<IcuOrder> {
     }
     // The comparison of the reference looks at the marks in order whatever the option says.
     order.normalization = true;
-    Ok(IcuOrder { language, order, reorder })
+    Ok(IcuOrder { language, valid, order, reorder })
 }
 
 /// Checks the name of a locale of the built-in provider and gives its canonical form.
@@ -492,14 +461,22 @@ fn build(
     if provider == pg_collation::COLLPROVIDER_LIBC && matches!(name, "C" | "POSIX") {
         return Ok(Locale { oid, ..Locale::C });
     }
-    if let Some(rules) = rules.filter(|r| !r.trim().is_empty()) {
-        return Err(SqlError::unsupported(format!(
-            "could not open collator for locale \"{name}\" with rules \"{rules}\": custom rules are not available in this server"
-        )));
-    }
-    let IcuOrder { language, order, reorder } = icu_order(name)?;
+    let IcuOrder { language, valid, order, reorder } = icu_order(name)?;
     let turkic = matches!(language.split('_').next(), Some("tr" | "az"));
-    Ok(Locale { oid, deterministic, letters: Letters::Icu { turkic }, order: Some(order), reorder })
+    // The rules come after those of the locale, and the options of its name are lost.
+    let ruled = rules.map(|rules| RuleCollation::new(&valid, rules).map(Rc::new)).transpose();
+    let ruled = ruled.map_err(|e| {
+        let rules = rules.unwrap_or_default();
+        SqlError::new(
+            states::INVALID_PARAMETER_VALUE,
+            format!(
+                "could not open collator for locale \"{name}\" with rules \"{rules}\": {}",
+                e.name
+            ),
+        )
+    })?;
+    let (order, letters) = (Some(order), Letters::Icu { turkic });
+    Ok(Locale { oid, deterministic, letters, order, reorder, ruled })
 }
 
 fn optional(row: &Row, at: i16) -> SqlResult<Option<&str>> {
@@ -656,34 +633,20 @@ mod tests {
         }
     }
 
-    /// The reference opened a locale with each pair of codes: those of one group cannot go together, and those with none
-    /// go with any.
     #[test]
-    fn a_group_of_scripts_is_named_once() {
-        const TOGETHER: [&str; 5] =
-            ["copt qaac", "hani hans hant", "hira hrkt kana", "merc mero", "miao plrd"];
-        let codes = || {
-            SCRIPTS
-                .split(' ')
-                .chain(UNGROUPED.split(' '))
-                .chain(["space", "punct", "symbol", "currency", "digit"])
-        };
-        for a in codes() {
-            assert!(reordering(a).is_some(), "{a}");
-            for b in codes() {
-                let same = a == b && !UNGROUPED.split(' ').any(|code| code == a)
-                    || TOGETHER.iter().any(|g| {
-                        g.split(' ').any(|code| code == a) && g.split(' ').any(|code| code == b)
-                    });
-                assert_eq!(reordering(&format!("{a}-{b}")).is_none(), same, "{a}-{b}");
-            }
-        }
-        for bad in
-            ["", "true", "nope", "default", "others", "others-digit", "latn-default", "latin"]
-        {
-            assert!(reordering(bad).is_none(), "{bad}");
-        }
-        assert!(reordering("zzzz-latn-zzzz").is_none());
+    fn a_name_can_have_rules() {
+        let made =
+            |name, rules| build(Oid(1), pg_collation::COLLPROVIDER_ICU, name, Some(rules), false);
+        // The rules take the place of the options of the name.
+        let locale = made("und-u-ks-level1", "&a < g").unwrap();
+        assert!(locale.compare(b"g", b"b").is_lt() && locale.compare(b"a", b"A").is_lt());
+        assert_eq!(locale, made("und-u-ks-level1", "&a < g").unwrap());
+        let error = made("und", "!!wrong!!").unwrap_err();
+        assert_eq!(error.code, states::INVALID_PARAMETER_VALUE);
+        assert_eq!(
+            error.message,
+            "could not open collator for locale \"und\" with rules \"!!wrong!!\": U_INVALID_FORMAT_ERROR"
+        );
     }
 
     /// The rows come from the reference, with the script beside them.

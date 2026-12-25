@@ -137,7 +137,10 @@ fn put_wait(e: &mut Encoder, w: &Wait) {
         };
         e.bool(*soft);
     }
-    e.u64(w.since_ms).bool(w.dying);
+    e.u64(w.since_ms).bool(w.dying).var(w.schema.len() as u64);
+    for (database, version) in &w.schema {
+        e.u32(database.0).u64(*version);
+    }
 }
 
 fn get_wait(d: &mut Decoder<'_>) -> Decoded<Wait> {
@@ -155,6 +158,7 @@ fn get_wait(d: &mut Decoder<'_>) -> Decoded<Wait> {
         on: get_all(d, 10, blocker)?,
         since_ms: d.u64()?,
         dying: d.bool()?,
+        schema: get_all(d, 12, |d| Ok((Oid(d.u32()?), d.u64()?)))?,
     })
 }
 

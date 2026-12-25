@@ -302,6 +302,7 @@ fn a_circle_ends_with_an_error() {
             on: vec![(Blocker::Xid(first), false)],
             since_ms: 1,
             dying: false,
+            schema: Vec::new(),
         });
     });
     let blocking = call(&mut one, F_PG_BLOCKING_PIDS, &[Datum::Int4(1_003)]).unwrap().unwrap();
@@ -358,7 +359,7 @@ fn who_ended_or_released_it_is_not_in_the_way() {
         let pids = |(object, mode, blocker): (Object, i32, Blocker)| {
             let on = vec![(blocker, false)];
             let mode = mode as u8;
-            let wait = Wait { object, mode, on, since_ms: 1, dying: false };
+            let wait = Wait { object, mode, on, since_ms: 1, dying: false, schema: Vec::new() };
             cluster.view(4, |v| v.wait = Some(wait));
             let args = [Datum::Int4(1_004), int4_array(&[1_003])];
             let is = call(one, F_PG_ISOLATION_TEST_SESSION_IS_BLOCKED, &args).unwrap();

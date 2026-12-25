@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use teseladb_collation::{
     Alternate, CaseFirst, Collation, MaxVariable, Reordering, Root, Strength, Tailored,
 };
-use teseladb_unicodegen::builder::{Builder, Tailoring};
+use teseladb_unicodegen::builder::{Builder, RuleSource, Tailoring};
 use teseladb_unicodegen::root_elements::RootElements;
 use teseladb_unicodegen::{build_root, han_first_primary, icu_collations};
 
@@ -288,7 +288,7 @@ fn icu_57_collation_tests() {
         } else if let Some(tag) = line.strip_prefix("@ locale ") {
             let (id, attrs) = locale_id(tag);
             let r = icu.resolve(&id);
-            let (_, rules) = icu.rules(&r.locale, &r.collation).unwrap();
+            let rules = icu.rules(&r.locale, &r.collation).unwrap();
             coll = match build(rules) {
                 Ok(t) => {
                     let mut c = Coll::new(Some(t));

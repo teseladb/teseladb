@@ -171,6 +171,14 @@ impl Txn for SessionTxn {
         mode: i32,
         wait: WaitPolicy,
     ) -> SqlResult<bool> {
+        if wait == WaitPolicy::Block {
+            if self.0.lock_table(s, table, mode, WaitPolicy::Skip)? {
+                return Ok(true);
+            }
+            // Whoever has it may be about to change the schema. What the statement reads once it has the table is what there
+            // is then, as whoever gets a lock learns of what changed meanwhile.
+            leases::let_go(s)?;
+        }
         waited(s, RELATION, |s| self.0.lock_table(s, table, mode, wait))
     }
 

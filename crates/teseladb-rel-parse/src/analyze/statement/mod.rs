@@ -95,12 +95,9 @@ pub fn sub_analyze(
     Ok(query)
 }
 
-/// The analysis of a statement in the state it is given.
-pub(crate) fn transform(
-    s: &mut Session,
-    p: &mut ParseState<'_>,
-    statement: Node,
-) -> SqlResult<Query> {
+/// The analysis of a statement in the state it is given. With a new state it is a statement of its own, as each of those of the body
+/// of a function are; those inside another go through `sub_analyze`.
+pub fn transform(s: &mut Session, p: &mut ParseState<'_>, statement: Node) -> SqlResult<Query> {
     s.check_stack()?;
     let mut query = match statement {
         Node::SelectStmt(stmt) if !stmt.values_lists.is_empty() => {

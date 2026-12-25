@@ -284,6 +284,9 @@ create function pub() returns bigint begin atomic select count(*) from t2; end
 create function pg_temp.own() returns bigint begin atomic select count(*) from t2; end
 create function pub2(t2) returns int language plpgsql as 'begin end'
 => NOTICE	00000	function "pub2" will be effectively temporary	It depends on temporary type t2.
+create function b19() returns int language sql begin atomic with u as (update t1 set a = 1 returning a) select a from u; end
+create function b20() returns int language sql begin atomic select 1 from (with u as (update t1 set a = 1 returning a) select a from u) s; end
+=> ERROR	0A000	WITH clause containing a data-modifying statement must be at the top level			81
 -- case
 create role alice37
 create role bob37

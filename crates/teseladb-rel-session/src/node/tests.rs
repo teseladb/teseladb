@@ -194,7 +194,8 @@ fn the_messages_go_and_come_as_they_were() {
     let near = Activity { address: Some("127.0.0.1:1".parse().unwrap()), ..Activity::default() };
     let on = vec![(Blocker::Xid(4), false), (Blocker::Session(8), true)];
     let object = Object::Virtual { xid: (-1, 6) };
-    let wait = Some(Wait { object, mode: 5, on, since_ms: 11, dying: true });
+    let wait =
+        Some(Wait { object, mode: 5, on, since_ms: 11, dying: true, schema: vec![(Oid(5), 9)] });
     let virtual_xid = (4, 2);
     let waits =
         SessionView { session: 7, pid: 4, xid: None, virtual_xid, in_transaction: true, wait };
@@ -291,7 +292,7 @@ fn a_session_that_goes_leaves_its_locks_and_its_number_is_not_given_again() {
     assert_eq!(node.answer(&Ask::Strong, 0), Answer::Strong(vec![note]));
 
     let on = vec![(Blocker::Session(one.1), false)];
-    let wait = Wait { object: TABLE, mode: 1, on, since_ms: 5, dying: false };
+    let wait = Wait { object: TABLE, mode: 1, on, since_ms: 5, dying: false, schema: Vec::new() };
     node.waiting(two.0, Some(wait.clone()));
     node.note(two.0, |a| (a.transaction, a.transactions, a.xid) = (4, 3, 9));
     let Answer::Waits(views) = node.answer(&Ask::Waits, 0) else { panic!("waits") };

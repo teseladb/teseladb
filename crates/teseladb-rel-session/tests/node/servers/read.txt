@@ -1,0 +1,2887 @@
+> SET timezone = 'PST8PDT'
+[SET]
+
+> CREATE EXTENSION @wrapper@
+[CREATE EXTENSION]
+
+> CREATE SERVER testserver1 FOREIGN DATA WRAPPER @wrapper@
+[CREATE SERVER]
+
+> CREATE SERVER loopback FOREIGN DATA WRAPPER @wrapper@
+> 	OPTIONS (host '127.0.0.1', dbname 'fdw029v', port '5519')
+[CREATE SERVER]
+
+> CREATE SERVER loopback2 FOREIGN DATA WRAPPER @wrapper@
+> 	OPTIONS (host '127.0.0.1', dbname 'fdw029v', port '5519')
+[CREATE SERVER]
+
+> CREATE SERVER loopback3 FOREIGN DATA WRAPPER @wrapper@
+> 	OPTIONS (host '127.0.0.1', dbname 'fdw029v', port '5519')
+[CREATE SERVER]
+
+> CREATE USER MAPPING FOR public SERVER testserver1
+> 	OPTIONS (user 'value', password 'value')
+[CREATE USER MAPPING]
+
+> CREATE USER MAPPING FOR CURRENT_USER SERVER loopback OPTIONS (user 'ref')
+[CREATE USER MAPPING]
+
+> CREATE USER MAPPING FOR CURRENT_USER SERVER loopback2 OPTIONS (user 'ref')
+[CREATE USER MAPPING]
+
+> CREATE USER MAPPING FOR public SERVER loopback3 OPTIONS (user 'ref')
+[CREATE USER MAPPING]
+
+> CREATE TYPE user_enum AS ENUM ('foo', 'bar', 'buz')
+[CREATE TYPE]
+
+> CREATE SCHEMA "S 1"
+[CREATE SCHEMA]
+
+> CREATE TABLE "S 1"."T 1" (
+> 	"C 1" int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	c4 timestamptz,
+> 	c5 timestamp,
+> 	c6 varchar(10),
+> 	c7 char(10),
+> 	c8 user_enum,
+> 	CONSTRAINT t1_pkey PRIMARY KEY ("C 1")
+> )
+[CREATE TABLE]
+
+> CREATE TABLE "S 1"."T 2" (
+> 	c1 int NOT NULL,
+> 	c2 text,
+> 	CONSTRAINT t2_pkey PRIMARY KEY (c1)
+> )
+[CREATE TABLE]
+
+> CREATE TABLE "S 1"."T 3" (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	CONSTRAINT t3_pkey PRIMARY KEY (c1)
+> )
+[CREATE TABLE]
+
+> CREATE TABLE "S 1"."T 4" (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	CONSTRAINT t4_pkey PRIMARY KEY (c1)
+> )
+[CREATE TABLE]
+
+> ALTER TABLE "S 1"."T 1" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> ALTER TABLE "S 1"."T 2" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> ALTER TABLE "S 1"."T 3" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> ALTER TABLE "S 1"."T 4" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> INSERT INTO "S 1"."T 1"
+> 	SELECT id,
+> 	       id % 10,
+> 	       to_char(id, 'FM00000'),
+> 	       '1970-01-01'::timestamptz + ((id % 100) || ' days')::interval,
+> 	       '1970-01-01'::timestamp + ((id % 100) || ' days')::interval,
+> 	       id % 10,
+> 	       id % 10,
+> 	       'foo'::user_enum
+> 	FROM generate_series(1, 1000) id
+[INSERT 0 1000]
+
+> INSERT INTO "S 1"."T 2"
+> 	SELECT id,
+> 	       'AAA' || to_char(id, 'FM000')
+> 	FROM generate_series(1, 100) id
+[INSERT 0 100]
+
+> INSERT INTO "S 1"."T 3"
+> 	SELECT id,
+> 	       id + 1,
+> 	       'AAA' || to_char(id, 'FM000')
+> 	FROM generate_series(1, 100) id
+[INSERT 0 100]
+
+> DELETE FROM "S 1"."T 3" WHERE c1 % 2 != 0
+[DELETE 50]
+
+> INSERT INTO "S 1"."T 4"
+> 	SELECT id,
+> 	       id + 1,
+> 	       'AAA' || to_char(id, 'FM000')
+> 	FROM generate_series(1, 100) id
+[INSERT 0 100]
+
+> DELETE FROM "S 1"."T 4" WHERE c1 % 3 != 0
+[DELETE 67]
+
+> ANALYZE "S 1"."T 1"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> ANALYZE "S 1"."T 2"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> ANALYZE "S 1"."T 3"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> ANALYZE "S 1"."T 4"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> CREATE FOREIGN TABLE ft1 (
+> 	c0 int,
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	c4 timestamptz,
+> 	c5 timestamp,
+> 	c6 varchar(10),
+> 	c7 char(10) default 'ft1',
+> 	c8 user_enum
+> ) SERVER loopback
+[CREATE FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft1 DROP COLUMN c0
+[ALTER FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft2 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	cx int,
+> 	c3 text,
+> 	c4 timestamptz,
+> 	c5 timestamp,
+> 	c6 varchar(10),
+> 	c7 char(10) default 'ft2',
+> 	c8 user_enum
+> ) SERVER loopback
+[CREATE FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft2 DROP COLUMN cx
+[ALTER FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft4 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback OPTIONS (schema_name 'S 1', table_name 'T 3')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft5 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback OPTIONS (schema_name 'S 1', table_name 'T 4')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft6 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback2 OPTIONS (schema_name 'S 1', table_name 'T 4')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft7 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback3 OPTIONS (schema_name 'S 1', table_name 'T 4')
+[CREATE FOREIGN TABLE]
+
+> ALTER SERVER testserver1 OPTIONS (
+> 	use_remote_estimate 'false',
+> 	updatable 'true',
+> 	fdw_startup_cost '123.456',
+> 	fdw_tuple_cost '0.123',
+> 	service 'value',
+> 	connect_timeout 'value',
+> 	dbname 'value',
+> 	host 'value',
+> 	hostaddr 'value',
+> 	port 'value',
+> 	application_name 'value',
+> 	keepalives 'value',
+> 	keepalives_idle 'value',
+> 	keepalives_interval 'value',
+> 	tcp_user_timeout 'value',
+> 	sslcompression 'value',
+> 	sslmode 'value',
+> 	sslcert 'value',
+> 	sslkey 'value',
+> 	sslrootcert 'value',
+> 	sslcrl 'value',
+> 	krbsrvname 'value',
+> 	gsslib 'value',
+> 	gssdelegation 'value'
+> )
+[ALTER SERVER]
+
+> ALTER SERVER testserver1 OPTIONS (ADD extensions 'foo; bar')
+ERROR: parameter "extensions" must be a list of extension names
+
+> ALTER SERVER testserver1 OPTIONS (ADD extensions 'foo, bar')
+WARNING: extension "foo" is not installed
+WARNING: extension "bar" is not installed
+[ALTER SERVER]
+
+> ALTER SERVER testserver1 OPTIONS (DROP extensions)
+[ALTER SERVER]
+
+> ALTER USER MAPPING FOR public SERVER testserver1
+> 	OPTIONS (DROP user, DROP password)
+[ALTER USER MAPPING]
+
+> ALTER USER MAPPING FOR public SERVER testserver1
+> 	OPTIONS (ADD sslmode 'require')
+ERROR: invalid option "sslmode"
+
+> ALTER USER MAPPING FOR public SERVER testserver1
+> 	OPTIONS (ADD sslpassword 'dummy')
+[ALTER USER MAPPING]
+
+> ALTER USER MAPPING FOR public SERVER testserver1
+> 	OPTIONS (ADD sslkey 'value', ADD sslcert 'value')
+[ALTER USER MAPPING]
+
+> ALTER SERVER testserver1 OPTIONS (ADD oauth_issuer 'https://example.com')
+ERROR: invalid option "oauth_issuer"
+
+> ALTER SERVER testserver1 OPTIONS (ADD oauth_client_id 'myID')
+ERROR: invalid option "oauth_client_id"
+
+> ALTER USER MAPPING FOR public SERVER testserver1
+> 	OPTIONS (ADD oauth_issuer 'https://example.com')
+ERROR: invalid option "oauth_issuer"
+
+> ALTER USER MAPPING FOR public SERVER testserver1
+> 	OPTIONS (ADD oauth_client_id 'myID')
+ERROR: invalid option "oauth_client_id"
+
+> ALTER SERVER testserver1 OPTIONS (ADD sslkeylogfile './noexist/log')
+ERROR: invalid option "sslkeylogfile"
+
+> ALTER USER MAPPING FOR public SERVER testserver1
+> 	OPTIONS (ADD sslkeylogfile './noexist/log')
+ERROR: invalid option "sslkeylogfile"
+
+> ALTER FOREIGN TABLE ft1 OPTIONS (schema_name 'S 1', table_name 'T 1')
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft2 OPTIONS (schema_name 'S 1', table_name 'T 1')
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft1 ALTER COLUMN c1 OPTIONS (column_name 'C 1')
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft2 ALTER COLUMN c1 OPTIONS (column_name 'C 1')
+[ALTER FOREIGN TABLE]
+
+> ANALYZE ft1
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 1]
+
+> ALTER FOREIGN TABLE ft2 OPTIONS (use_remote_estimate 'true')
+[ALTER FOREIGN TABLE]
+
+> DROP SUBSCRIPTION regress_pgfdw_subscription
+ERROR: subscription "regress_pgfdw_subscription" does not exist
+
+> CREATE PUBLICATION testpub_ftbl FOR TABLE ft1
+ERROR: cannot add relation "ft1" to publication (This operation is not supported for foreign tables.)
+
+> EXPLAIN (COSTS OFF) SELECT * FROM ft1 ORDER BY c3, c1 OFFSET 100 LIMIT 10
+QUERY PLAN
+Foreign Scan on ft1
+[EXPLAIN]
+
+> SELECT * FROM ft1 ORDER BY c3, c1 OFFSET 100 LIMIT 10
+c1|c2|c3|c4|c5|c6|c7|c8
+101|1|00101|1970-01-02 00:00:00-08|1970-01-02 00:00:00|1|1         |foo
+102|2|00102|1970-01-03 00:00:00-08|1970-01-03 00:00:00|2|2         |foo
+103|3|00103|1970-01-04 00:00:00-08|1970-01-04 00:00:00|3|3         |foo
+104|4|00104|1970-01-05 00:00:00-08|1970-01-05 00:00:00|4|4         |foo
+105|5|00105|1970-01-06 00:00:00-08|1970-01-06 00:00:00|5|5         |foo
+106|6|00106|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo
+107|7|00107|1970-01-08 00:00:00-08|1970-01-08 00:00:00|7|7         |foo
+108|8|00108|1970-01-09 00:00:00-08|1970-01-09 00:00:00|8|8         |foo
+109|9|00109|1970-01-10 00:00:00-08|1970-01-10 00:00:00|9|9         |foo
+110|0|00110|1970-01-11 00:00:00-08|1970-01-11 00:00:00|0|0         |foo
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 ORDER BY t1.c3, t1.c1, t1.tableoid OFFSET 100 LIMIT 10
+QUERY PLAN
+Limit
+  Output: c1, c2, c3, c4, c5, c6, c7, c8, tableoid
+  ->  Sort
+        Output: c1, c2, c3, c4, c5, c6, c7, c8, tableoid
+        Sort Key: t1.c3, t1.c1, t1.tableoid
+        ->  Foreign Scan on public.ft1 t1
+              Output: c1, c2, c3, c4, c5, c6, c7, c8, tableoid
+              Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1"
+[EXPLAIN]
+
+> SELECT * FROM ft1 t1 ORDER BY t1.c3, t1.c1, t1.tableoid OFFSET 100 LIMIT 10
+c1|c2|c3|c4|c5|c6|c7|c8
+101|1|00101|1970-01-02 00:00:00-08|1970-01-02 00:00:00|1|1         |foo
+102|2|00102|1970-01-03 00:00:00-08|1970-01-03 00:00:00|2|2         |foo
+103|3|00103|1970-01-04 00:00:00-08|1970-01-04 00:00:00|3|3         |foo
+104|4|00104|1970-01-05 00:00:00-08|1970-01-05 00:00:00|4|4         |foo
+105|5|00105|1970-01-06 00:00:00-08|1970-01-06 00:00:00|5|5         |foo
+106|6|00106|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo
+107|7|00107|1970-01-08 00:00:00-08|1970-01-08 00:00:00|7|7         |foo
+108|8|00108|1970-01-09 00:00:00-08|1970-01-09 00:00:00|8|8         |foo
+109|9|00109|1970-01-10 00:00:00-08|1970-01-10 00:00:00|9|9         |foo
+110|0|00110|1970-01-11 00:00:00-08|1970-01-11 00:00:00|0|0         |foo
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT t1 FROM ft1 t1 ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10
+QUERY PLAN
+Foreign Scan on public.ft1 t1
+  Output: t1.*, c3, c1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" ORDER BY c3 ASC NULLS LAST, "C 1" ASC NULLS LAST LIMIT 10::bigint OFFSET 100::bigint
+[EXPLAIN]
+
+> SELECT t1 FROM ft1 t1 ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10
+t1
+(101,1,00101,"1970-01-02 00:00:00-08","1970-01-02 00:00:00",1,"1         ",foo)
+(102,2,00102,"1970-01-03 00:00:00-08","1970-01-03 00:00:00",2,"2         ",foo)
+(103,3,00103,"1970-01-04 00:00:00-08","1970-01-04 00:00:00",3,"3         ",foo)
+(104,4,00104,"1970-01-05 00:00:00-08","1970-01-05 00:00:00",4,"4         ",foo)
+(105,5,00105,"1970-01-06 00:00:00-08","1970-01-06 00:00:00",5,"5         ",foo)
+(106,6,00106,"1970-01-07 00:00:00-08","1970-01-07 00:00:00",6,"6         ",foo)
+(107,7,00107,"1970-01-08 00:00:00-08","1970-01-08 00:00:00",7,"7         ",foo)
+(108,8,00108,"1970-01-09 00:00:00-08","1970-01-09 00:00:00",8,"8         ",foo)
+(109,9,00109,"1970-01-10 00:00:00-08","1970-01-10 00:00:00",9,"9         ",foo)
+(110,0,00110,"1970-01-11 00:00:00-08","1970-01-11 00:00:00",0,"0         ",foo)
+[SELECT 10]
+
+> SELECT * FROM ft1 WHERE false
+c1|c2|c3|c4|c5|c6|c7|c8
+[SELECT 0]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE t1.c1 = 101 AND t1.c6 = '1' AND t1.c7 >= '1'
+QUERY PLAN
+Foreign Scan on public.ft1 t1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE ((c7 >= '1')) AND (("C 1" = 101)) AND ((c6 = '1'))
+[EXPLAIN]
+
+> SELECT * FROM ft1 t1 WHERE t1.c1 = 101 AND t1.c6 = '1' AND t1.c7 >= '1'
+c1|c2|c3|c4|c5|c6|c7|c8
+101|1|00101|1970-01-02 00:00:00-08|1970-01-02 00:00:00|1|1         |foo
+[SELECT 1]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c1 = 101 FOR UPDATE
+QUERY PLAN
+Foreign Scan on public.ft1 t1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8, t1.*
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = 101)) FOR UPDATE
+[EXPLAIN]
+
+> SELECT * FROM ft1 t1 WHERE c1 = 101 FOR UPDATE
+c1|c2|c3|c4|c5|c6|c7|c8
+101|1|00101|1970-01-02 00:00:00-08|1970-01-02 00:00:00|1|1         |foo
+[SELECT 1]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c1 = 102 FOR SHARE
+QUERY PLAN
+Foreign Scan on public.ft1 t1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8, t1.*
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = 102)) FOR SHARE
+[EXPLAIN]
+
+> SELECT * FROM ft1 t1 WHERE c1 = 102 FOR SHARE
+c1|c2|c3|c4|c5|c6|c7|c8
+102|2|00102|1970-01-03 00:00:00-08|1970-01-03 00:00:00|2|2         |foo
+[SELECT 1]
+
+> SELECT COUNT(*) FROM ft1 t1
+count
+1000
+[SELECT 1]
+
+> SELECT * FROM ft1 t1 WHERE t1.c3 IN (SELECT c3 FROM ft2 t2 WHERE c1 <= 10) ORDER BY c1
+c1|c2|c3|c4|c5|c6|c7|c8
+1|1|00001|1970-01-02 00:00:00-08|1970-01-02 00:00:00|1|1         |foo
+2|2|00002|1970-01-03 00:00:00-08|1970-01-03 00:00:00|2|2         |foo
+3|3|00003|1970-01-04 00:00:00-08|1970-01-04 00:00:00|3|3         |foo
+4|4|00004|1970-01-05 00:00:00-08|1970-01-05 00:00:00|4|4         |foo
+5|5|00005|1970-01-06 00:00:00-08|1970-01-06 00:00:00|5|5         |foo
+6|6|00006|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo
+7|7|00007|1970-01-08 00:00:00-08|1970-01-08 00:00:00|7|7         |foo
+8|8|00008|1970-01-09 00:00:00-08|1970-01-09 00:00:00|8|8         |foo
+9|9|00009|1970-01-10 00:00:00-08|1970-01-10 00:00:00|9|9         |foo
+10|0|00010|1970-01-11 00:00:00-08|1970-01-11 00:00:00|0|0         |foo
+[SELECT 10]
+
+> SELECT * FROM ft1 t1 WHERE t1.c3 = (SELECT MAX(c3) FROM ft2 t2) ORDER BY c1
+c1|c2|c3|c4|c5|c6|c7|c8
+1000|0|01000|1970-01-01 00:00:00-08|1970-01-01 00:00:00|0|0         |foo
+[SELECT 1]
+
+> WITH t1 AS (SELECT * FROM ft1 WHERE c1 <= 10) SELECT t2.c1, t2.c2, t2.c3, t2.c4 FROM t1, ft2 t2 WHERE t1.c1 = t2.c1 ORDER BY t1.c1
+c1|c2|c3|c4
+1|1|00001|1970-01-02 00:00:00-08
+2|2|00002|1970-01-03 00:00:00-08
+3|3|00003|1970-01-04 00:00:00-08
+4|4|00004|1970-01-05 00:00:00-08
+5|5|00005|1970-01-06 00:00:00-08
+6|6|00006|1970-01-07 00:00:00-08
+7|7|00007|1970-01-08 00:00:00-08
+8|8|00008|1970-01-09 00:00:00-08
+9|9|00009|1970-01-10 00:00:00-08
+10|0|00010|1970-01-11 00:00:00-08
+[SELECT 10]
+
+> SELECT 'fixed', NULL FROM ft1 t1 WHERE c1 = 1
+?column?|?column?
+fixed|null
+[SELECT 1]
+
+> SET enable_hashjoin TO false
+[SET]
+
+> SET enable_nestloop TO false
+[SET]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> 	SELECT t1.c1, t2."C 1" FROM ft2 t1 JOIN "S 1"."T 1" t2 ON (t1.c1 = t2."C 1") OFFSET 100 LIMIT 10
+QUERY PLAN
+Limit
+  Output: t1.c1, t2."C 1"
+  ->  Merge Join
+        Output: t1.c1, t2."C 1"
+        Inner Unique: true
+        Merge Cond: (t1.c1 = t2."C 1")
+        ->  Foreign Scan on public.ft2 t1
+              Output: t1.c1
+              Remote SQL: SELECT "C 1" FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+        ->  Index Only Scan using t1_pkey on "S 1"."T 1" t2
+              Output: t2."C 1"
+[EXPLAIN]
+
+> SELECT t1.c1, t2."C 1" FROM ft2 t1 JOIN "S 1"."T 1" t2 ON (t1.c1 = t2."C 1") OFFSET 100 LIMIT 10
+c1|C 1
+101|101
+102|102
+103|103
+104|104
+105|105
+106|106
+107|107
+108|108
+109|109
+110|110
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> 	SELECT t1.c1, t2."C 1" FROM ft2 t1 LEFT JOIN "S 1"."T 1" t2 ON (t1.c1 = t2."C 1") OFFSET 100 LIMIT 10
+QUERY PLAN
+Limit
+  Output: t1.c1, t2."C 1"
+  ->  Merge Left Join
+        Output: t1.c1, t2."C 1"
+        Inner Unique: true
+        Merge Cond: (t1.c1 = t2."C 1")
+        ->  Foreign Scan on public.ft2 t1
+              Output: t1.c1
+              Remote SQL: SELECT "C 1" FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+        ->  Index Only Scan using t1_pkey on "S 1"."T 1" t2
+              Output: t2."C 1"
+[EXPLAIN]
+
+> SELECT t1.c1, t2."C 1" FROM ft2 t1 LEFT JOIN "S 1"."T 1" t2 ON (t1.c1 = t2."C 1") OFFSET 100 LIMIT 10
+c1|C 1
+101|101
+102|102
+103|103
+104|104
+105|105
+106|106
+107|107
+108|108
+109|109
+110|110
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> 	SELECT t1."C 1" FROM "S 1"."T 1" t1 left join ft1 t2 join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1."C 1") OFFSET 100 LIMIT 10
+QUERY PLAN
+Limit
+  Output: t1."C 1"
+  ->  Merge Right Join
+        Output: t1."C 1"
+        Inner Unique: true
+        Merge Cond: (t3.c1 = t1."C 1")
+        ->  Foreign Scan
+              Output: t3.c1
+              Relations: (public.ft1 t2) INNER JOIN (public.ft2 t3)
+              Remote SQL: SELECT r3."C 1" FROM ("S 1"."T 1" r2 INNER JOIN "S 1"."T 1" r3 ON (((r3."C 1" = r2."C 1")))) ORDER BY r2."C 1" ASC NULLS LAST
+        ->  Index Only Scan using t1_pkey on "S 1"."T 1" t1
+              Output: t1."C 1"
+[EXPLAIN]
+
+> SELECT t1."C 1" FROM "S 1"."T 1" t1 left join ft1 t2 join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1."C 1") OFFSET 100 LIMIT 10
+C 1
+101
+102
+103
+104
+105
+106
+107
+108
+109
+110
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> 	SELECT t1."C 1", t2.c1, t3.c1 FROM "S 1"."T 1" t1 left join ft1 t2 full join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1."C 1") OFFSET 100 LIMIT 10
+QUERY PLAN
+Limit
+  Output: t1."C 1", t2.c1, t3.c1
+  ->  Merge Right Join
+        Output: t1."C 1", t2.c1, t3.c1
+        Inner Unique: true
+        Merge Cond: (t3.c1 = t1."C 1")
+        ->  Foreign Scan
+              Output: t3.c1, t2.c1
+              Relations: (public.ft2 t3) LEFT JOIN (public.ft1 t2)
+              Remote SQL: SELECT r3."C 1", r2."C 1" FROM ("S 1"."T 1" r3 LEFT JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r3."C 1")))) ORDER BY r3."C 1" ASC NULLS LAST
+        ->  Index Only Scan using t1_pkey on "S 1"."T 1" t1
+              Output: t1."C 1"
+[EXPLAIN]
+
+> SELECT t1."C 1", t2.c1, t3.c1 FROM "S 1"."T 1" t1 left join ft1 t2 full join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1."C 1") OFFSET 100 LIMIT 10
+C 1|c1|c1
+101|101|101
+102|102|102
+103|103|103
+104|104|104
+105|105|105
+106|106|106
+107|107|107
+108|108|108
+109|109|109
+110|110|110
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> 	SELECT t1."C 1", t2.c1, t3.c1 FROM "S 1"."T 1" t1 full join ft1 t2 full join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1."C 1") OFFSET 100 LIMIT 10
+QUERY PLAN
+Limit
+  Output: t1."C 1", t2.c1, t3.c1
+  ->  Merge Full Join
+        Output: t1."C 1", t2.c1, t3.c1
+        Inner Unique: true
+        Merge Cond: (t3.c1 = t1."C 1")
+        ->  Foreign Scan
+              Output: t2.c1, t3.c1
+              Relations: (public.ft1 t2) FULL JOIN (public.ft2 t3)
+              Remote SQL: SELECT r2."C 1", r3."C 1" FROM ("S 1"."T 1" r2 FULL JOIN "S 1"."T 1" r3 ON (((r2."C 1" = r3."C 1")))) ORDER BY r3."C 1" ASC NULLS LAST
+        ->  Index Only Scan using t1_pkey on "S 1"."T 1" t1
+              Output: t1."C 1"
+[EXPLAIN]
+
+> SELECT t1."C 1", t2.c1, t3.c1 FROM "S 1"."T 1" t1 full join ft1 t2 full join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1."C 1") OFFSET 100 LIMIT 10
+C 1|c1|c1
+101|101|101
+102|102|102
+103|103|103
+104|104|104
+105|105|105
+106|106|106
+107|107|107
+108|108|108
+109|109|109
+110|110|110
+[SELECT 10]
+
+> RESET enable_hashjoin
+[RESET]
+
+> RESET enable_nestloop
+[RESET]
+
+> CREATE TABLE loct_empty (c1 int NOT NULL, c2 text)
+[CREATE TABLE]
+
+> CREATE FOREIGN TABLE ft_empty (c1 int NOT NULL, c2 text)
+>   SERVER loopback OPTIONS (table_name 'loct_empty')
+[CREATE FOREIGN TABLE]
+
+> INSERT INTO loct_empty
+>   SELECT id, 'AAA' || to_char(id, 'FM000') FROM generate_series(1, 100) id
+[INSERT 0 100]
+
+> DELETE FROM loct_empty
+[DELETE 100]
+
+> ANALYZE ft_empty
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 2]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft_empty ORDER BY c1
+QUERY PLAN
+Foreign Scan on public.ft_empty
+  Output: c1, c2
+  Remote SQL: SELECT c1, c2 FROM public.loct_empty ORDER BY c1 ASC NULLS LAST
+[EXPLAIN]
+
+> SET restrict_nonsystem_relation_kind TO 'foreign-table'
+[SET]
+
+> SELECT * from ft1 where c1 < 1
+ERROR: access to non-system foreign table is restricted
+
+> INSERT INTO ft1 (c1) VALUES (1)
+ERROR: access to non-system foreign table is restricted
+
+> DELETE FROM ft1 WHERE c1 = 1
+ERROR: access to non-system foreign table is restricted
+
+> TRUNCATE ft1
+ERROR: access to non-system foreign table is restricted
+
+> RESET restrict_nonsystem_relation_kind
+[RESET]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE t1.c1 = 1
+QUERY PLAN
+Foreign Scan on public.ft1 t1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = 1))
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE t1.c1 = 100 AND t1.c2 = 0
+QUERY PLAN
+Foreign Scan on public.ft1 t1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = 100)) AND ((c2 = 0))
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c3 IS NULL
+QUERY PLAN
+Foreign Scan on public.ft1 t1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE ((c3 IS NULL))
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c3 IS NOT NULL
+QUERY PLAN
+Foreign Scan on public.ft1 t1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE ((c3 IS NOT NULL))
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE round(abs(c1), 0) = 1
+QUERY PLAN
+Foreign Scan on public.ft1 t1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE ((round(abs("C 1"), 0) = 1::numeric))
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c1 = -c1
+QUERY PLAN
+Foreign Scan on public.ft1 t1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = (- "C 1")))
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c3 IS DISTINCT FROM c3
+QUERY PLAN
+Foreign Scan on public.ft1 t1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE ((c3 IS DISTINCT FROM c3))
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c1 = ANY(ARRAY[c2, 1, c1 + 0])
+QUERY PLAN
+Foreign Scan on public.ft1 t1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = ANY (ARRAY[c2, 1, ("C 1" + 0)])))
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c1 = (ARRAY[c1,c2,3])[1]
+QUERY PLAN
+Foreign Scan on public.ft1 t1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = ((ARRAY["C 1", c2, 3])[1])))
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c6 = E'foo''s\\bar'
+QUERY PLAN
+Foreign Scan on public.ft1 t1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE ((c6 = E'foo''s\\bar'))
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c8 = 'foo'
+QUERY PLAN
+Foreign Scan on public.ft1 t1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Filter: (t1.c8 = 'foo'::user_enum)
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1"
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+>   SELECT * FROM "S 1"."T 1" a, ft2 b WHERE a."C 1" = 47 AND b.c1 = a.c2
+QUERY PLAN
+Nested Loop
+  Output: a."C 1", a.c2, a.c3, a.c4, a.c5, a.c6, a.c7, a.c8, b.c1, b.c2, b.c3, b.c4, b.c5, b.c6, b.c7, b.c8
+  ->  Index Scan using t1_pkey on "S 1"."T 1" a
+        Output: a."C 1", a.c2, a.c3, a.c4, a.c5, a.c6, a.c7, a.c8
+        Index Cond: (a."C 1" = 47)
+  ->  Foreign Scan on public.ft2 b
+        Output: b.c1, b.c2, b.c3, b.c4, b.c5, b.c6, b.c7, b.c8
+        Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer))
+[EXPLAIN]
+
+> SELECT * FROM "S 1"."T 1" a, ft2 b WHERE a."C 1" = 47 AND b.c1 = a.c2
+C 1|c2|c3|c4|c5|c6|c7|c8|c1|c2|c3|c4|c5|c6|c7|c8
+47|7|00047|1970-02-17 00:00:00-08|1970-02-17 00:00:00|7|7         |foo|7|7|00007|1970-01-08 00:00:00-08|1970-01-08 00:00:00|7|7         |foo
+[SELECT 1]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+>   SELECT * FROM ft2 a, ft2 b
+>   WHERE a.c2 = 6 AND b.c1 = a.c1 AND a.c8 = 'foo' AND b.c7 = upper(a.c7)
+QUERY PLAN
+Nested Loop
+  Output: a.c1, a.c2, a.c3, a.c4, a.c5, a.c6, a.c7, a.c8, b.c1, b.c2, b.c3, b.c4, b.c5, b.c6, b.c7, b.c8
+  ->  Foreign Scan on public.ft2 a
+        Output: a.c1, a.c2, a.c3, a.c4, a.c5, a.c6, a.c7, a.c8
+        Filter: (a.c8 = 'foo'::user_enum)
+        Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE ((c2 = 6))
+  ->  Foreign Scan on public.ft2 b
+        Output: b.c1, b.c2, b.c3, b.c4, b.c5, b.c6, b.c7, b.c8
+        Filter: ((b.c7)::text = upper((a.c7)::text))
+        Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (($1::integer = "C 1"))
+[EXPLAIN]
+
+> SELECT * FROM ft2 a, ft2 b
+> WHERE a.c2 = 6 AND b.c1 = a.c1 AND a.c8 = 'foo' AND b.c7 = upper(a.c7)
+c1|c2|c3|c4|c5|c6|c7|c8|c1|c2|c3|c4|c5|c6|c7|c8
+6|6|00006|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo|6|6|00006|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo
+16|6|00016|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo|16|6|00016|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo
+26|6|00026|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo|26|6|00026|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo
+36|6|00036|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo|36|6|00036|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo
+46|6|00046|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo|46|6|00046|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo
+56|6|00056|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo|56|6|00056|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo
+66|6|00066|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo|66|6|00066|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo
+76|6|00076|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo|76|6|00076|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo
+86|6|00086|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo|86|6|00086|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo
+96|6|00096|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo|96|6|00096|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo
+106|6|00106|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo|106|6|00106|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo
+116|6|00116|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo|116|6|00116|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo
+126|6|00126|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo|126|6|00126|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo
+136|6|00136|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo|136|6|00136|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo
+146|6|00146|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo|146|6|00146|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo
+156|6|00156|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo|156|6|00156|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo
+166|6|00166|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo|166|6|00166|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo
+176|6|00176|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo|176|6|00176|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo
+186|6|00186|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo|186|6|00186|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo
+196|6|00196|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo|196|6|00196|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo
+206|6|00206|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo|206|6|00206|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo
+216|6|00216|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo|216|6|00216|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo
+226|6|00226|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo|226|6|00226|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo
+236|6|00236|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo|236|6|00236|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo
+246|6|00246|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo|246|6|00246|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo
+256|6|00256|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo|256|6|00256|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo
+266|6|00266|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo|266|6|00266|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo
+276|6|00276|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo|276|6|00276|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo
+286|6|00286|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo|286|6|00286|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo
+296|6|00296|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo|296|6|00296|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo
+306|6|00306|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo|306|6|00306|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo
+316|6|00316|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo|316|6|00316|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo
+326|6|00326|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo|326|6|00326|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo
+336|6|00336|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo|336|6|00336|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo
+346|6|00346|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo|346|6|00346|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo
+356|6|00356|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo|356|6|00356|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo
+366|6|00366|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo|366|6|00366|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo
+376|6|00376|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo|376|6|00376|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo
+386|6|00386|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo|386|6|00386|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo
+396|6|00396|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo|396|6|00396|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo
+406|6|00406|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo|406|6|00406|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo
+416|6|00416|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo|416|6|00416|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo
+426|6|00426|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo|426|6|00426|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo
+436|6|00436|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo|436|6|00436|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo
+446|6|00446|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo|446|6|00446|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo
+456|6|00456|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo|456|6|00456|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo
+466|6|00466|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo|466|6|00466|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo
+476|6|00476|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo|476|6|00476|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo
+486|6|00486|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo|486|6|00486|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo
+496|6|00496|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo|496|6|00496|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo
+506|6|00506|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo|506|6|00506|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo
+516|6|00516|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo|516|6|00516|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo
+526|6|00526|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo|526|6|00526|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo
+536|6|00536|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo|536|6|00536|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo
+546|6|00546|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo|546|6|00546|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo
+556|6|00556|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo|556|6|00556|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo
+566|6|00566|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo|566|6|00566|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo
+576|6|00576|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo|576|6|00576|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo
+586|6|00586|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo|586|6|00586|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo
+596|6|00596|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo|596|6|00596|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo
+606|6|00606|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo|606|6|00606|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo
+616|6|00616|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo|616|6|00616|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo
+626|6|00626|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo|626|6|00626|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo
+636|6|00636|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo|636|6|00636|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo
+646|6|00646|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo|646|6|00646|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo
+656|6|00656|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo|656|6|00656|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo
+666|6|00666|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo|666|6|00666|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo
+676|6|00676|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo|676|6|00676|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo
+686|6|00686|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo|686|6|00686|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo
+696|6|00696|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo|696|6|00696|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo
+706|6|00706|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo|706|6|00706|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo
+716|6|00716|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo|716|6|00716|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo
+726|6|00726|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo|726|6|00726|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo
+736|6|00736|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo|736|6|00736|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo
+746|6|00746|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo|746|6|00746|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo
+756|6|00756|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo|756|6|00756|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo
+766|6|00766|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo|766|6|00766|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo
+776|6|00776|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo|776|6|00776|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo
+786|6|00786|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo|786|6|00786|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo
+796|6|00796|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo|796|6|00796|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo
+806|6|00806|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo|806|6|00806|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo
+816|6|00816|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo|816|6|00816|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo
+826|6|00826|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo|826|6|00826|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo
+836|6|00836|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo|836|6|00836|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo
+846|6|00846|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo|846|6|00846|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo
+856|6|00856|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo|856|6|00856|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo
+866|6|00866|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo|866|6|00866|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo
+876|6|00876|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo|876|6|00876|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo
+886|6|00886|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo|886|6|00886|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo
+896|6|00896|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo|896|6|00896|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo
+906|6|00906|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo|906|6|00906|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo
+916|6|00916|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo|916|6|00916|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo
+926|6|00926|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo|926|6|00926|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo
+936|6|00936|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo|936|6|00936|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo
+946|6|00946|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo|946|6|00946|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo
+956|6|00956|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo|956|6|00956|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo
+966|6|00966|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo|966|6|00966|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo
+976|6|00976|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo|976|6|00976|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo
+986|6|00986|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo|986|6|00986|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo
+996|6|00996|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo|996|6|00996|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo
+[SELECT 100]
+
+> SELECT * FROM ft1 WHERE c1 = ANY (ARRAY(SELECT c1 FROM ft2 WHERE c1 < 5))
+c1|c2|c3|c4|c5|c6|c7|c8
+1|1|00001|1970-01-02 00:00:00-08|1970-01-02 00:00:00|1|1         |foo
+2|2|00002|1970-01-03 00:00:00-08|1970-01-03 00:00:00|2|2         |foo
+3|3|00003|1970-01-04 00:00:00-08|1970-01-04 00:00:00|3|3         |foo
+4|4|00004|1970-01-05 00:00:00-08|1970-01-05 00:00:00|4|4         |foo
+[SELECT 4]
+
+> SELECT * FROM ft2 WHERE c1 = ANY (ARRAY(SELECT c1 FROM ft1 WHERE c1 < 5))
+c1|c2|c3|c4|c5|c6|c7|c8
+1|1|00001|1970-01-02 00:00:00-08|1970-01-02 00:00:00|1|1         |foo
+2|2|00002|1970-01-03 00:00:00-08|1970-01-03 00:00:00|2|2         |foo
+3|3|00003|1970-01-04 00:00:00-08|1970-01-04 00:00:00|3|3         |foo
+4|4|00004|1970-01-05 00:00:00-08|1970-01-05 00:00:00|4|4         |foo
+[SELECT 4]
+
+> CREATE FUNCTION @wrapper@_abs(int) RETURNS int AS $$
+> BEGIN
+> RETURN abs($1);
+> END
+> $$ LANGUAGE plpgsql IMMUTABLE
+[CREATE FUNCTION]
+
+> CREATE OPERATOR === (
+>     LEFTARG = int,
+>     RIGHTARG = int,
+>     PROCEDURE = int4eq,
+>     COMMUTATOR = ===
+> )
+[CREATE OPERATOR]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+>   SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = abs(t1.c2)
+QUERY PLAN
+Foreign Scan
+  Output: (count(c3))
+  Relations: Aggregate on (public.ft1 t1)
+  Remote SQL: SELECT count(c3) FROM "S 1"."T 1" WHERE (("C 1" = abs(c2)))
+[EXPLAIN]
+
+> SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = abs(t1.c2)
+count
+9
+[SELECT 1]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+>   SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = t1.c2
+QUERY PLAN
+Foreign Scan
+  Output: (count(c3))
+  Relations: Aggregate on (public.ft1 t1)
+  Remote SQL: SELECT count(c3) FROM "S 1"."T 1" WHERE (("C 1" = c2))
+[EXPLAIN]
+
+> SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = t1.c2
+count
+9
+[SELECT 1]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+>   SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = @wrapper@_abs(t1.c2)
+QUERY PLAN
+Aggregate
+  Output: count(c3)
+  ->  Foreign Scan on public.ft1 t1
+        Output: c3
+        Filter: (t1.c1 = @wrapper@_abs(t1.c2))
+        Remote SQL: SELECT "C 1", c2, c3 FROM "S 1"."T 1"
+[EXPLAIN]
+
+> SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = @wrapper@_abs(t1.c2)
+count
+9
+[SELECT 1]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+>   SELECT count(c3) FROM ft1 t1 WHERE t1.c1 === t1.c2
+QUERY PLAN
+Aggregate
+  Output: count(c3)
+  ->  Foreign Scan on public.ft1 t1
+        Output: c3
+        Filter: (t1.c1 === t1.c2)
+        Remote SQL: SELECT "C 1", c2, c3 FROM "S 1"."T 1"
+[EXPLAIN]
+
+> SELECT count(c3) FROM ft1 t1 WHERE t1.c1 === t1.c2
+count
+9
+[SELECT 1]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+>   SELECT * FROM ft1 t1 WHERE t1.c1 === t1.c2 order by t1.c2 limit 1
+QUERY PLAN
+Limit
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  ->  Foreign Scan on public.ft1 t1
+        Output: c1, c2, c3, c4, c5, c6, c7, c8
+        Filter: (t1.c1 === t1.c2)
+        Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" ORDER BY c2 ASC NULLS LAST
+[EXPLAIN]
+
+> SELECT * FROM ft1 t1 WHERE t1.c1 === t1.c2 order by t1.c2 limit 1
+c1|c2|c3|c4|c5|c6|c7|c8
+1|1|00001|1970-01-02 00:00:00-08|1970-01-02 00:00:00|1|1         |foo
+[SELECT 1]
+
+> ALTER EXTENSION @wrapper@ ADD FUNCTION @wrapper@_abs(int)
+[ALTER EXTENSION]
+
+> ALTER EXTENSION @wrapper@ ADD OPERATOR === (int, int)
+[ALTER EXTENSION]
+
+> ALTER SERVER loopback OPTIONS (ADD extensions '@wrapper@')
+[ALTER SERVER]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+>   SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = @wrapper@_abs(t1.c2)
+QUERY PLAN
+Foreign Scan
+  Output: (count(c3))
+  Relations: Aggregate on (public.ft1 t1)
+  Remote SQL: SELECT count(c3) FROM "S 1"."T 1" WHERE (("C 1" = public.@wrapper@_abs(c2)))
+[EXPLAIN]
+
+> SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = @wrapper@_abs(t1.c2)
+count
+9
+[SELECT 1]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+>   SELECT count(c3) FROM ft1 t1 WHERE t1.c1 === t1.c2
+QUERY PLAN
+Foreign Scan
+  Output: (count(c3))
+  Relations: Aggregate on (public.ft1 t1)
+  Remote SQL: SELECT count(c3) FROM "S 1"."T 1" WHERE (("C 1" OPERATOR(public.===) c2))
+[EXPLAIN]
+
+> SELECT count(c3) FROM ft1 t1 WHERE t1.c1 === t1.c2
+count
+9
+[SELECT 1]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+>   SELECT * FROM ft1 t1 WHERE t1.c1 === t1.c2 order by t1.c2 limit 1
+QUERY PLAN
+Foreign Scan on public.ft1 t1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" OPERATOR(public.===) c2)) ORDER BY c2 ASC NULLS LAST LIMIT 1::bigint
+[EXPLAIN]
+
+> SELECT * FROM ft1 t1 WHERE t1.c1 === t1.c2 order by t1.c2 limit 1
+c1|c2|c3|c4|c5|c6|c7|c8
+1|1|00001|1970-01-02 00:00:00-08|1970-01-02 00:00:00|1|1         |foo
+[SELECT 1]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c2 FROM ft1 t1 WHERE t1.c1 > 960 ORDER BY t1.c2 FETCH FIRST 2 ROWS WITH TIES
+QUERY PLAN
+Limit
+  Output: c2
+  ->  Foreign Scan on public.ft1 t1
+        Output: c2
+        Remote SQL: SELECT c2 FROM "S 1"."T 1" WHERE (("C 1" > 960)) ORDER BY c2 ASC NULLS LAST
+[EXPLAIN]
+
+> SELECT t1.c2 FROM ft1 t1 WHERE t1.c1 > 960 ORDER BY t1.c2 FETCH FIRST 2 ROWS WITH TIES
+c2
+0
+0
+0
+0
+[SELECT 4]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT c1,c2,c3 FROM ft2 WHERE CASE WHEN c1 > 990 THEN c1 END < 1000 ORDER BY c1
+QUERY PLAN
+Foreign Scan on public.ft2
+  Output: c1, c2, c3
+  Remote SQL: SELECT "C 1", c2, c3 FROM "S 1"."T 1" WHERE (((CASE WHEN ("C 1" > 990) THEN "C 1" ELSE NULL::integer END) < 1000)) ORDER BY "C 1" ASC NULLS LAST
+[EXPLAIN]
+
+> SELECT c1,c2,c3 FROM ft2 WHERE CASE WHEN c1 > 990 THEN c1 END < 1000 ORDER BY c1
+c1|c2|c3
+991|1|00991
+992|2|00992
+993|3|00993
+994|4|00994
+995|5|00995
+996|6|00996
+997|7|00997
+998|8|00998
+999|9|00999
+[SELECT 9]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT c1,c2,c3 FROM ft2 WHERE CASE CASE WHEN c2 > 0 THEN c2 END WHEN 100 THEN 601 WHEN c2 THEN c2 ELSE 0 END > 600 ORDER BY c1
+QUERY PLAN
+Foreign Scan on public.ft2
+  Output: c1, c2, c3
+  Remote SQL: SELECT "C 1", c2, c3 FROM "S 1"."T 1" WHERE (((CASE (CASE WHEN (c2 > 0) THEN c2 ELSE NULL::integer END) WHEN 100 THEN 601 WHEN c2 THEN c2 ELSE 0 END) > 600)) ORDER BY "C 1" ASC NULLS LAST
+[EXPLAIN]
+
+> SELECT c1,c2,c3 FROM ft2 WHERE CASE CASE WHEN c2 > 0 THEN c2 END WHEN 100 THEN 601 WHEN c2 THEN c2 ELSE 0 END > 600 ORDER BY c1
+c1|c2|c3
+[SELECT 0]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM ft1 WHERE c1 > (CASE mod(c1, 4) WHEN 0 THEN 1 WHEN 2 THEN 50 ELSE 100 END)
+QUERY PLAN
+Foreign Scan on public.ft1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" > (CASE mod("C 1", 4) WHEN 0 THEN 1 WHEN 2 THEN 50 ELSE 100 END)))
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM ft1 WHERE c1 > (CASE random()::integer WHEN 0 THEN 1 WHEN 2 THEN 50 ELSE 100 END)
+QUERY PLAN
+Foreign Scan on public.ft1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Filter: (ft1.c1 > CASE (random())::integer WHEN 0 THEN 1 WHEN 2 THEN 50 ELSE 100 END)
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1"
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM ft1 WHERE CASE c6 WHEN 'foo' THEN true ELSE c3 < 'bar' END
+QUERY PLAN
+Foreign Scan on public.ft1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE ((CASE c6 WHEN 'foo'::text THEN true ELSE (c3 < 'bar') END))
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM ft1 WHERE CASE c3 WHEN c6 THEN true ELSE c3 < 'bar' END
+QUERY PLAN
+Foreign Scan on public.ft1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE ((CASE c3 WHEN c6 THEN true ELSE (c3 < 'bar') END))
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM ft1 WHERE CASE c3 COLLATE "C" WHEN c6 THEN true ELSE c3 < 'bar' END
+QUERY PLAN
+Foreign Scan on public.ft1
+  Output: c1, c2, c3, c4, c5, c6, c7, c8
+  Filter: CASE (ft1.c3)::text WHEN ft1.c6 THEN true ELSE (ft1.c3 < 'bar'::text) END
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1"
+[EXPLAIN]
+
+> SET plan_cache_mode = force_generic_plan
+[SET]
+
+> PREPARE s(varchar[]) AS SELECT count(*) FROM ft2 WHERE c6 = ANY ($1)
+[PREPARE]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> EXECUTE s(ARRAY['1','2'])
+QUERY PLAN
+Foreign Scan
+  Output: (count(*))
+  Relations: Aggregate on (public.ft2)
+  Remote SQL: SELECT count(*) FROM "S 1"."T 1" WHERE ((c6 = ANY ($1::character varying[])))
+[EXPLAIN]
+
+> EXECUTE s(ARRAY['1','2'])
+count
+200
+[SELECT 1]
+
+> DEALLOCATE s
+[DEALLOCATE]
+
+> RESET plan_cache_mode
+[RESET]
+
+> CREATE TABLE loct_acx (id int, ta text[], f8 float8[], txt text[], t text, ia int[], vc varchar[])
+[CREATE TABLE]
+
+> INSERT INTO loct_acx VALUES (1, '{12345}', '{0.30000000000000004}', '{0.3}', '5', '{5}', '{5}')
+[INSERT 0 1]
+
+> CREATE FOREIGN TABLE ft_acx (id int, ta text[], f8 float8[], txt text[], t text, ia int[], vc varchar[])
+>   SERVER loopback OPTIONS (table_name 'loct_acx')
+[CREATE FOREIGN TABLE]
+
+> CREATE FUNCTION acx_text2int(text) RETURNS int
+>   LANGUAGE plpgsql IMMUTABLE STRICT AS 'BEGIN RETURN length($1); END'
+[CREATE FUNCTION]
+
+> CREATE CAST (text AS integer) WITH FUNCTION acx_text2int(text)
+[CREATE CAST]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT id FROM ft_acx WHERE ta::int[] = ARRAY[5]
+QUERY PLAN
+Foreign Scan on public.ft_acx
+  Output: id
+  Filter: ((ft_acx.ta)::integer[] = '{5}'::integer[])
+  Remote SQL: SELECT id, ta FROM public.loct_acx
+[EXPLAIN]
+
+> DROP CAST (text AS integer)
+[DROP CAST]
+
+> DROP FUNCTION acx_text2int(text)
+[DROP FUNCTION]
+
+> CREATE CAST (integer AS text) WITH FUNCTION pg_catalog.to_hex(integer) AS IMPLICIT
+[CREATE CAST]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT id FROM ft_acx WHERE t = ANY (ia)
+QUERY PLAN
+Foreign Scan on public.ft_acx
+  Output: id
+  Filter: (ft_acx.t = ANY ((ft_acx.ia)::text[]))
+  Remote SQL: SELECT id, t, ia FROM public.loct_acx
+[EXPLAIN]
+
+> DROP CAST (integer AS text)
+[DROP CAST]
+
+> SET extra_float_digits = 0
+[SET]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT id FROM ft_acx WHERE f8::text[] = txt
+QUERY PLAN
+Foreign Scan on public.ft_acx
+  Output: id
+  Filter: ((ft_acx.f8)::text[] = ft_acx.txt)
+  Remote SQL: SELECT id, f8, txt FROM public.loct_acx
+[EXPLAIN]
+
+> SELECT id FROM ft_acx WHERE f8::text[] = txt
+id
+1
+[SELECT 1]
+
+> RESET extra_float_digits
+[RESET]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT id FROM ft_acx WHERE t = ANY (vc)
+QUERY PLAN
+Foreign Scan on public.ft_acx
+  Output: id
+  Remote SQL: SELECT id FROM public.loct_acx WHERE ((t = ANY (vc)))
+[EXPLAIN]
+
+> SELECT id FROM ft_acx WHERE t = ANY (vc)
+id
+1
+[SELECT 1]
+
+> DROP FOREIGN TABLE ft_acx
+[DROP FOREIGN TABLE]
+
+> DROP TABLE loct_acx
+[DROP TABLE]
+
+> CREATE TEXT SEARCH CONFIGURATION public.custom_search
+>   (COPY = pg_catalog.english)
+[CREATE TEXT SEARCH CONFIGURATION]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1
+> WHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0
+QUERY PLAN
+Foreign Scan on public.ft1
+  Output: c1, to_tsvector('custom_search'::regconfig, c3)
+  Filter: (length(to_tsvector('custom_search'::regconfig, ft1.c3)) > 0)
+  Remote SQL: SELECT "C 1", c3 FROM "S 1"."T 1" WHERE (("C 1" = 642))
+[EXPLAIN]
+
+> SELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1
+> WHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0
+c1|to_tsvector
+642|'00642':1
+[SELECT 1]
+
+> ALTER EXTENSION @wrapper@ ADD TEXT SEARCH CONFIGURATION public.custom_search
+[ALTER EXTENSION]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1
+> WHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0
+QUERY PLAN
+Foreign Scan on public.ft1
+  Output: c1, to_tsvector('custom_search'::regconfig, c3)
+  Remote SQL: SELECT "C 1", c3 FROM "S 1"."T 1" WHERE (("C 1" = 642)) AND ((length(to_tsvector('public.custom_search'::regconfig, c3)) > 0))
+[EXPLAIN]
+
+> SELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1
+> WHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0
+c1|to_tsvector
+642|'00642':1
+[SELECT 1]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> 	SELECT * FROM ft2 ORDER BY ft2.c1, random()
+QUERY PLAN
+Sort
+  Output: c1, c2, c3, c4, c5, c6, c7, c8, (random())
+  Sort Key: ft2.c1, (random())
+  ->  Foreign Scan on public.ft2
+        Output: c1, c2, c3, c4, c5, c6, c7, c8, random()
+        Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1"
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> 	SELECT * FROM ft2 ORDER BY ft2.c1, ft2.c3 collate "C"
+QUERY PLAN
+Sort
+  Output: c1, c2, c3, c4, c5, c6, c7, c8, ((c3)::text)
+  Sort Key: ft2.c1, ft2.c3 COLLATE "C"
+  ->  Foreign Scan on public.ft2
+        Output: c1, c2, c3, c4, c5, c6, c7, c8, c3
+        Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1"
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM (
+>     SELECT 1 AS type,c1 FROM ft1
+>     UNION ALL
+>     SELECT 2 AS type,c1 FROM ft2
+> ) a ORDER BY type,c1
+QUERY PLAN
+Merge Append
+  Sort Key: (1), ft1.c1
+  ->  Foreign Scan on public.ft1
+        Output: 1, ft1.c1
+        Remote SQL: SELECT "C 1" FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  ->  Foreign Scan on public.ft2
+        Output: 2, ft2.c1
+        Remote SQL: SELECT "C 1" FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM (
+>     SELECT 1 AS type,c1 FROM ft1
+>     UNION ALL
+>     SELECT 2 AS type,c1 FROM ft2
+> ) a ORDER BY type
+QUERY PLAN
+Merge Append
+  Sort Key: (1)
+  ->  Foreign Scan on public.ft1
+        Output: 1, ft1.c1
+        Remote SQL: SELECT "C 1" FROM "S 1"."T 1"
+  ->  Foreign Scan on public.ft2
+        Output: 2, ft2.c1
+        Remote SQL: SELECT "C 1" FROM "S 1"."T 1"
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM (
+>     (SELECT c1, c2 FROM ft1 WHERE c1 = 0 ORDER BY c1 LIMIT 1)
+>     UNION
+>     (SELECT c1, c2 FROM ft1 WHERE c1 = 0 ORDER BY c1)
+> ) a
+QUERY PLAN
+Unique
+  Output: ft1.c1, ft1.c2
+  ->  Sort
+        Output: ft1.c1, ft1.c2
+        Sort Key: ft1.c1, ft1.c2
+        ->  Append
+              ->  Limit
+                    Output: ft1.c1, ft1.c2
+                    ->  Foreign Scan on public.ft1
+                          Output: ft1.c1, ft1.c2
+                          Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = 0))
+              ->  Foreign Scan on public.ft1 ft1_1
+                    Output: ft1_1.c1, ft1_1.c2
+                    Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = 0))
+[EXPLAIN]
+
+> ANALYZE ft4
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 3]
+
+> ANALYZE ft5
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 4]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c1, t1.c3
+  Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
+  Remote SQL: SELECT r1."C 1", r2."C 1", r1.c3 FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")))) ORDER BY r1.c3 ASC NULLS LAST, r1."C 1" ASC NULLS LAST LIMIT 10::bigint OFFSET 100::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10
+c1|c1
+101|101
+102|102
+103|103
+104|104
+105|105
+106|106
+107|107
+108|108
+109|109
+110|110
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) JOIN ft4 t3 ON (t3.c1 = t1.c1) ORDER BY t1.c3, t1.c1 OFFSET 10 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c2, t3.c3, t1.c3
+  Relations: ((public.ft1 t1) INNER JOIN (public.ft2 t2)) INNER JOIN (public.ft4 t3)
+  Remote SQL: SELECT r1."C 1", r2.c2, r4.c3, r1.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")))) INNER JOIN "S 1"."T 3" r4 ON (((r1."C 1" = r4.c1)))) ORDER BY r1.c3 ASC NULLS LAST, r1."C 1" ASC NULLS LAST LIMIT 10::bigint OFFSET 10::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) JOIN ft4 t3 ON (t3.c1 = t1.c1) ORDER BY t1.c3, t1.c1 OFFSET 10 LIMIT 10
+c1|c2|c3
+22|2|AAA022
+24|4|AAA024
+26|6|AAA026
+28|8|AAA028
+30|0|AAA030
+32|2|AAA032
+34|4|AAA034
+36|6|AAA036
+38|8|AAA038
+40|0|AAA040
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1 FROM ft4 t1 LEFT JOIN ft5 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 10 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c1
+  Relations: (public.ft4 t1) LEFT JOIN (public.ft5 t2)
+  Remote SQL: SELECT r1.c1, r2.c1 FROM ("S 1"."T 3" r1 LEFT JOIN "S 1"."T 4" r2 ON (((r1.c1 = r2.c1)))) ORDER BY r1.c1 ASC NULLS LAST, r2.c1 ASC NULLS LAST LIMIT 10::bigint OFFSET 10::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c1 FROM ft4 t1 LEFT JOIN ft5 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 10 LIMIT 10
+c1|c1
+22|null
+24|24
+26|null
+28|null
+30|30
+32|null
+34|null
+36|36
+38|null
+40|null
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 LEFT JOIN ft2 t2 ON (t1.c1 = t2.c1) LEFT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c2, t3.c3
+  Relations: ((public.ft2 t1) LEFT JOIN (public.ft2 t2)) LEFT JOIN (public.ft4 t3)
+  Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM (("S 1"."T 1" r1 LEFT JOIN "S 1"."T 1" r2 ON (((r1."C 1" = r2."C 1")))) LEFT JOIN "S 1"."T 3" r4 ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 LEFT JOIN ft2 t2 ON (t1.c1 = t2.c1) LEFT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+c1|c2|c3
+11|1|null
+12|2|AAA012
+13|3|null
+14|4|AAA014
+15|5|null
+16|6|AAA016
+17|7|null
+18|8|AAA018
+19|9|null
+20|0|AAA020
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t1.c2, t2.c1, t2.c2 FROM ft4 t1 LEFT JOIN (SELECT * FROM ft5 WHERE c1 < 10) t2 ON (t1.c1 = t2.c1) WHERE t1.c1 < 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t1.c2, ft5.c1, ft5.c2
+  Relations: (public.ft4 t1) LEFT JOIN (public.ft5)
+  Remote SQL: SELECT r1.c1, r1.c2, r4.c1, r4.c2 FROM ("S 1"."T 3" r1 LEFT JOIN "S 1"."T 4" r4 ON (((r1.c1 = r4.c1)) AND ((r4.c1 < 10)))) WHERE ((r1.c1 < 10))
+[EXPLAIN]
+
+> SELECT t1.c1, t1.c2, t2.c1, t2.c2 FROM ft4 t1 LEFT JOIN (SELECT * FROM ft5 WHERE c1 < 10) t2 ON (t1.c1 = t2.c1) WHERE t1.c1 < 10
+c1|c2|c1|c2
+2|3|null|null
+4|5|null|null
+6|7|6|7
+8|9|null|null
+[SELECT 4]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t1.c2, t2.c1, t2.c2 FROM ft4 t1 LEFT JOIN (SELECT * FROM ft5 WHERE c1 < 10) t2 ON (t1.c1 = t2.c1)
+> 			WHERE (t2.c1 < 10 OR t2.c1 IS NULL) AND t1.c1 < 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t1.c2, ft5.c1, ft5.c2
+  Relations: (public.ft4 t1) LEFT JOIN (public.ft5)
+  Remote SQL: SELECT r1.c1, r1.c2, r4.c1, r4.c2 FROM ("S 1"."T 3" r1 LEFT JOIN "S 1"."T 4" r4 ON (((r1.c1 = r4.c1)) AND ((r4.c1 < 10)))) WHERE (((r4.c1 < 10) OR (r4.c1 IS NULL))) AND ((r1.c1 < 10))
+[EXPLAIN]
+
+> SELECT t1.c1, t1.c2, t2.c1, t2.c2 FROM ft4 t1 LEFT JOIN (SELECT * FROM ft5 WHERE c1 < 10) t2 ON (t1.c1 = t2.c1)
+> 			WHERE (t2.c1 < 10 OR t2.c1 IS NULL) AND t1.c1 < 10
+c1|c2|c1|c2
+2|3|null|null
+4|5|null|null
+6|7|6|7
+8|9|null|null
+[SELECT 4]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1 FROM ft5 t1 RIGHT JOIN ft4 t2 ON (t1.c1 = t2.c1) ORDER BY t2.c1, t1.c1 OFFSET 10 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c1
+  Relations: (public.ft4 t2) LEFT JOIN (public.ft5 t1)
+  Remote SQL: SELECT r1.c1, r2.c1 FROM ("S 1"."T 3" r2 LEFT JOIN "S 1"."T 4" r1 ON (((r1.c1 = r2.c1)))) ORDER BY r2.c1 ASC NULLS LAST, r1.c1 ASC NULLS LAST LIMIT 10::bigint OFFSET 10::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c1 FROM ft5 t1 RIGHT JOIN ft4 t2 ON (t1.c1 = t2.c1) ORDER BY t2.c1, t1.c1 OFFSET 10 LIMIT 10
+c1|c1
+null|22
+24|24
+null|26
+null|28
+30|30
+null|32
+null|34
+36|36
+null|38
+null|40
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 RIGHT JOIN ft2 t2 ON (t1.c1 = t2.c1) RIGHT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c2, t3.c3
+  Relations: ((public.ft4 t3) LEFT JOIN (public.ft2 t2)) LEFT JOIN (public.ft2 t1)
+  Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM (("S 1"."T 3" r4 LEFT JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r4.c1)))) LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1")))) LIMIT 10::bigint OFFSET 10::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 RIGHT JOIN ft2 t2 ON (t1.c1 = t2.c1) RIGHT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+c1|c2|c3
+22|2|AAA022
+24|4|AAA024
+26|6|AAA026
+28|8|AAA028
+30|0|AAA030
+32|2|AAA032
+34|4|AAA034
+36|6|AAA036
+38|8|AAA038
+40|0|AAA040
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1 FROM ft4 t1 FULL JOIN ft5 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 45 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c1
+  Relations: (public.ft4 t1) FULL JOIN (public.ft5 t2)
+  Remote SQL: SELECT r1.c1, r2.c1 FROM ("S 1"."T 3" r1 FULL JOIN "S 1"."T 4" r2 ON (((r1.c1 = r2.c1)))) ORDER BY r1.c1 ASC NULLS LAST, r2.c1 ASC NULLS LAST LIMIT 10::bigint OFFSET 45::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c1 FROM ft4 t1 FULL JOIN ft5 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 45 LIMIT 10
+c1|c1
+92|null
+94|null
+96|96
+98|null
+100|null
+null|3
+null|9
+null|15
+null|21
+null|27
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1 FROM (SELECT c1 FROM ft4 WHERE c1 between 50 and 60) t1 FULL JOIN (SELECT c1 FROM ft5 WHERE c1 between 50 and 60) t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1
+QUERY PLAN
+Foreign Scan
+  Output: ft4.c1, ft5.c1
+  Relations: (public.ft4) FULL JOIN (public.ft5)
+  Remote SQL: SELECT s4.c1, s5.c1 FROM ((SELECT c1 FROM "S 1"."T 3" WHERE ((c1 >= 50)) AND ((c1 <= 60))) s4(c1) FULL JOIN (SELECT c1 FROM "S 1"."T 4" WHERE ((c1 >= 50)) AND ((c1 <= 60))) s5(c1) ON (((s4.c1 = s5.c1)))) ORDER BY s4.c1 ASC NULLS LAST, s5.c1 ASC NULLS LAST
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c1 FROM (SELECT c1 FROM ft4 WHERE c1 between 50 and 60) t1 FULL JOIN (SELECT c1 FROM ft5 WHERE c1 between 50 and 60) t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1
+c1|c1
+50|null
+52|null
+54|54
+56|null
+58|null
+60|60
+null|51
+null|57
+[SELECT 8]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT 1 FROM (SELECT c1 FROM ft4 WHERE c1 between 50 and 60) t1 FULL JOIN (SELECT c1 FROM ft5 WHERE c1 between 50 and 60) t2 ON (TRUE) OFFSET 10 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: 1
+  Relations: (public.ft4) FULL JOIN (public.ft5)
+  Remote SQL: SELECT NULL FROM ((SELECT NULL FROM "S 1"."T 3" WHERE ((c1 >= 50)) AND ((c1 <= 60))) s4 FULL JOIN (SELECT NULL FROM "S 1"."T 4" WHERE ((c1 >= 50)) AND ((c1 <= 60))) s5 ON (TRUE)) LIMIT 10::bigint OFFSET 10::bigint
+[EXPLAIN]
+
+> SELECT 1 FROM (SELECT c1 FROM ft4 WHERE c1 between 50 and 60) t1 FULL JOIN (SELECT c1 FROM ft5 WHERE c1 between 50 and 60) t2 ON (TRUE) OFFSET 10 LIMIT 10
+?column?
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, ss.a, ss.b FROM (SELECT c1 FROM ft4 WHERE c1 between 50 and 60) t1 FULL JOIN (SELECT t2.c1, t3.c1 FROM ft4 t2 LEFT JOIN ft5 t3 ON (t2.c1 = t3.c1) WHERE (t2.c1 between 50 and 60)) ss(a, b) ON (t1.c1 = ss.a) ORDER BY t1.c1, ss.a, ss.b
+QUERY PLAN
+Foreign Scan
+  Output: ft4.c1, t2.c1, t3.c1
+  Relations: (public.ft4) FULL JOIN ((public.ft4 t2) LEFT JOIN (public.ft5 t3))
+  Remote SQL: SELECT s4.c1, s8.c1, s8.c2 FROM ((SELECT c1 FROM "S 1"."T 3" WHERE ((c1 >= 50)) AND ((c1 <= 60))) s4(c1) FULL JOIN (SELECT r5.c1, r6.c1 FROM ("S 1"."T 3" r5 LEFT JOIN "S 1"."T 4" r6 ON (((r5.c1 = r6.c1)))) WHERE ((r5.c1 >= 50)) AND ((r5.c1 <= 60))) s8(c1, c2) ON (((s4.c1 = s8.c1)))) ORDER BY s4.c1 ASC NULLS LAST, s8.c1 ASC NULLS LAST, s8.c2 ASC NULLS LAST
+[EXPLAIN]
+
+> SELECT t1.c1, ss.a, ss.b FROM (SELECT c1 FROM ft4 WHERE c1 between 50 and 60) t1 FULL JOIN (SELECT t2.c1, t3.c1 FROM ft4 t2 LEFT JOIN ft5 t3 ON (t2.c1 = t3.c1) WHERE (t2.c1 between 50 and 60)) ss(a, b) ON (t1.c1 = ss.a) ORDER BY t1.c1, ss.a, ss.b
+c1|a|b
+50|50|null
+52|52|null
+54|54|54
+56|56|null
+58|58|null
+60|60|60
+[SELECT 6]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, ss.a, ss.b FROM (SELECT c1 FROM ft4 WHERE c1 between 50 and 60) t1 FULL JOIN (SELECT t2.c1, t3.c1 FROM (SELECT c1 FROM ft4 WHERE c1 between 50 and 60) t2 FULL JOIN (SELECT c1 FROM ft5 WHERE c1 between 50 and 60) t3 ON (t2.c1 = t3.c1) WHERE t2.c1 IS NULL OR t2.c1 IS NOT NULL) ss(a, b) ON (t1.c1 = ss.a) ORDER BY t1.c1, ss.a, ss.b
+QUERY PLAN
+Foreign Scan
+  Output: ft4.c1, ft4_1.c1, ft5.c1
+  Relations: (public.ft4) FULL JOIN ((public.ft4 ft4_1) FULL JOIN (public.ft5))
+  Remote SQL: SELECT s4.c1, s10.c1, s10.c2 FROM ((SELECT c1 FROM "S 1"."T 3" WHERE ((c1 >= 50)) AND ((c1 <= 60))) s4(c1) FULL JOIN (SELECT s8.c1, s9.c1 FROM ((SELECT c1 FROM "S 1"."T 3" WHERE ((c1 >= 50)) AND ((c1 <= 60))) s8(c1) FULL JOIN (SELECT c1 FROM "S 1"."T 4" WHERE ((c1 >= 50)) AND ((c1 <= 60))) s9(c1) ON (((s8.c1 = s9.c1)))) WHERE (((s8.c1 IS NULL) OR (s8.c1 IS NOT NULL)))) s10(c1, c2) ON (((s4.c1 = s10.c1)))) ORDER BY s4.c1 ASC NULLS LAST, s10.c1 ASC NULLS LAST, s10.c2 ASC NULLS LAST
+[EXPLAIN]
+
+> SELECT t1.c1, ss.a, ss.b FROM (SELECT c1 FROM ft4 WHERE c1 between 50 and 60) t1 FULL JOIN (SELECT t2.c1, t3.c1 FROM (SELECT c1 FROM ft4 WHERE c1 between 50 and 60) t2 FULL JOIN (SELECT c1 FROM ft5 WHERE c1 between 50 and 60) t3 ON (t2.c1 = t3.c1) WHERE t2.c1 IS NULL OR t2.c1 IS NOT NULL) ss(a, b) ON (t1.c1 = ss.a) ORDER BY t1.c1, ss.a, ss.b
+c1|a|b
+50|50|null
+52|52|null
+54|54|54
+56|56|null
+58|58|null
+60|60|60
+null|null|51
+null|null|57
+[SELECT 8]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, ss.a, ss.b FROM (SELECT c1 FROM "S 1"."T 3" WHERE c1 = 50) t1 INNER JOIN (SELECT t2.c1, t3.c1 FROM (SELECT c1 FROM ft4 WHERE c1 between 50 and 60) t2 FULL JOIN (SELECT c1 FROM ft5 WHERE c1 between 50 and 60) t3 ON (t2.c1 = t3.c1) WHERE t2.c1 IS NULL OR t2.c1 IS NOT NULL) ss(a, b) ON (TRUE) ORDER BY t1.c1, ss.a, ss.b FOR UPDATE OF t1
+QUERY PLAN
+LockRows
+  Output: "T 3".c1, ft4.c1, ft5.c1, "T 3".ctid, ft4.*, ft5.*
+  ->  Nested Loop
+        Output: "T 3".c1, ft4.c1, ft5.c1, "T 3".ctid, ft4.*, ft5.*
+        ->  Foreign Scan
+              Output: ft4.c1, ft4.*, ft5.c1, ft5.*
+              Relations: (public.ft4) FULL JOIN (public.ft5)
+              Remote SQL: SELECT s8.c1, s8.c2, s9.c1, s9.c2 FROM ((SELECT c1, ROW(c1, c2, c3) FROM "S 1"."T 3" WHERE ((c1 >= 50)) AND ((c1 <= 60))) s8(c1, c2) FULL JOIN (SELECT c1, ROW(c1, c2, c3) FROM "S 1"."T 4" WHERE ((c1 >= 50)) AND ((c1 <= 60))) s9(c1, c2) ON (((s8.c1 = s9.c1)))) WHERE (((s8.c1 IS NULL) OR (s8.c1 IS NOT NULL))) ORDER BY s8.c1 ASC NULLS LAST, s9.c1 ASC NULLS LAST
+              ->  Sort
+                    Output: ft4.c1, ft4.*, ft5.c1, ft5.*
+                    Sort Key: ft4.c1, ft5.c1
+                    ->  Hash Full Join
+                          Output: ft4.c1, ft4.*, ft5.c1, ft5.*
+                          Hash Cond: (ft4.c1 = ft5.c1)
+                          Filter: ((ft4.c1 IS NULL) OR (ft4.c1 IS NOT NULL))
+                          ->  Foreign Scan on public.ft4
+                                Output: ft4.c1, ft4.*
+                                Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 3" WHERE ((c1 >= 50)) AND ((c1 <= 60))
+                          ->  Hash
+                                Output: ft5.c1, ft5.*
+                                ->  Foreign Scan on public.ft5
+                                      Output: ft5.c1, ft5.*
+                                      Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 4" WHERE ((c1 >= 50)) AND ((c1 <= 60))
+        ->  Materialize
+              Output: "T 3".c1, "T 3".ctid
+              ->  Seq Scan on "S 1"."T 3"
+                    Output: "T 3".c1, "T 3".ctid
+                    Filter: ("T 3".c1 = 50)
+[EXPLAIN]
+
+> SELECT t1.c1, ss.a, ss.b FROM (SELECT c1 FROM "S 1"."T 3" WHERE c1 = 50) t1 INNER JOIN (SELECT t2.c1, t3.c1 FROM (SELECT c1 FROM ft4 WHERE c1 between 50 and 60) t2 FULL JOIN (SELECT c1 FROM ft5 WHERE c1 between 50 and 60) t3 ON (t2.c1 = t3.c1) WHERE t2.c1 IS NULL OR t2.c1 IS NOT NULL) ss(a, b) ON (TRUE) ORDER BY t1.c1, ss.a, ss.b FOR UPDATE OF t1
+c1|a|b
+50|50|null
+50|52|null
+50|54|54
+50|56|null
+50|58|null
+50|60|60
+50|null|51
+50|null|57
+[SELECT 8]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1, t3.c1 FROM ft4 t1 INNER JOIN ft5 t2 ON (t1.c1 = t2.c1 + 1 and t1.c1 between 50 and 60) FULL JOIN ft4 t3 ON (t2.c1 = t3.c1) ORDER BY t1.c1, t2.c1, t3.c1 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c1, t3.c1
+  Relations: ((public.ft4 t1) INNER JOIN (public.ft5 t2)) FULL JOIN (public.ft4 t3)
+  Remote SQL: SELECT r1.c1, r2.c1, r4.c1 FROM (("S 1"."T 3" r1 INNER JOIN "S 1"."T 4" r2 ON (((r1.c1 = (r2.c1 + 1))) AND ((r1.c1 >= 50)) AND ((r1.c1 <= 60)))) FULL JOIN "S 1"."T 3" r4 ON (((r2.c1 = r4.c1)))) ORDER BY r1.c1 ASC NULLS LAST, r2.c1 ASC NULLS LAST, r4.c1 ASC NULLS LAST LIMIT 10::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c1, t3.c1 FROM ft4 t1 INNER JOIN ft5 t2 ON (t1.c1 = t2.c1 + 1 and t1.c1 between 50 and 60) FULL JOIN ft4 t3 ON (t2.c1 = t3.c1) ORDER BY t1.c1, t2.c1, t3.c1 LIMIT 10
+c1|c1|c1
+52|51|null
+58|57|null
+null|null|2
+null|null|4
+null|null|6
+null|null|8
+null|null|10
+null|null|12
+null|null|14
+null|null|16
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 FULL JOIN ft2 t2 ON (t1.c1 = t2.c1) FULL JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c2, t3.c3
+  Relations: ((public.ft2 t1) FULL JOIN (public.ft2 t2)) FULL JOIN (public.ft4 t3)
+  Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM (("S 1"."T 1" r1 FULL JOIN "S 1"."T 1" r2 ON (((r1."C 1" = r2."C 1")))) FULL JOIN "S 1"."T 3" r4 ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 FULL JOIN ft2 t2 ON (t1.c1 = t2.c1) FULL JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+c1|c2|c3
+11|1|null
+12|2|AAA012
+13|3|null
+14|4|AAA014
+15|5|null
+16|6|AAA016
+17|7|null
+18|8|AAA018
+19|9|null
+20|0|AAA020
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 FULL JOIN ft2 t2 ON (t1.c1 = t2.c1) RIGHT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c2, t3.c3
+  Relations: ((public.ft4 t3) LEFT JOIN (public.ft2 t2)) LEFT JOIN (public.ft2 t1)
+  Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM (("S 1"."T 3" r4 LEFT JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r4.c1)))) LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1")))) LIMIT 10::bigint OFFSET 10::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 FULL JOIN ft2 t2 ON (t1.c1 = t2.c1) RIGHT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+c1|c2|c3
+22|2|AAA022
+24|4|AAA024
+26|6|AAA026
+28|8|AAA028
+30|0|AAA030
+32|2|AAA032
+34|4|AAA034
+36|6|AAA036
+38|8|AAA038
+40|0|AAA040
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 RIGHT JOIN ft2 t2 ON (t1.c1 = t2.c1) FULL JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c2, t3.c3
+  Relations: ((public.ft2 t2) LEFT JOIN (public.ft2 t1)) FULL JOIN (public.ft4 t3)
+  Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM (("S 1"."T 1" r2 LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1")))) FULL JOIN "S 1"."T 3" r4 ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 RIGHT JOIN ft2 t2 ON (t1.c1 = t2.c1) FULL JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+c1|c2|c3
+11|1|null
+12|2|AAA012
+13|3|null
+14|4|AAA014
+15|5|null
+16|6|AAA016
+17|7|null
+18|8|AAA018
+19|9|null
+20|0|AAA020
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 FULL JOIN ft2 t2 ON (t1.c1 = t2.c1) LEFT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c2, t3.c3
+  Relations: ((public.ft2 t1) FULL JOIN (public.ft2 t2)) LEFT JOIN (public.ft4 t3)
+  Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM (("S 1"."T 1" r1 FULL JOIN "S 1"."T 1" r2 ON (((r1."C 1" = r2."C 1")))) LEFT JOIN "S 1"."T 3" r4 ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 FULL JOIN ft2 t2 ON (t1.c1 = t2.c1) LEFT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+c1|c2|c3
+11|1|null
+12|2|AAA012
+13|3|null
+14|4|AAA014
+15|5|null
+16|6|AAA016
+17|7|null
+18|8|AAA018
+19|9|null
+20|0|AAA020
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 LEFT JOIN ft2 t2 ON (t1.c1 = t2.c1) FULL JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c2, t3.c3
+  Relations: ((public.ft2 t1) LEFT JOIN (public.ft2 t2)) FULL JOIN (public.ft4 t3)
+  Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM (("S 1"."T 1" r1 LEFT JOIN "S 1"."T 1" r2 ON (((r1."C 1" = r2."C 1")))) FULL JOIN "S 1"."T 3" r4 ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 LEFT JOIN ft2 t2 ON (t1.c1 = t2.c1) FULL JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+c1|c2|c3
+11|1|null
+12|2|AAA012
+13|3|null
+14|4|AAA014
+15|5|null
+16|6|AAA016
+17|7|null
+18|8|AAA018
+19|9|null
+20|0|AAA020
+[SELECT 10]
+
+> SET enable_memoize TO off
+[SET]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 RIGHT JOIN ft2 t2 ON (t1.c1 = t2.c1) LEFT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c2, t3.c3
+  Relations: ((public.ft2 t2) LEFT JOIN (public.ft2 t1)) LEFT JOIN (public.ft4 t3)
+  Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM (("S 1"."T 1" r2 LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1")))) LEFT JOIN "S 1"."T 3" r4 ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 RIGHT JOIN ft2 t2 ON (t1.c1 = t2.c1) LEFT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+c1|c2|c3
+11|1|null
+12|2|AAA012
+13|3|null
+14|4|AAA014
+15|5|null
+16|6|AAA016
+17|7|null
+18|8|AAA018
+19|9|null
+20|0|AAA020
+[SELECT 10]
+
+> RESET enable_memoize
+[RESET]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 LEFT JOIN ft2 t2 ON (t1.c1 = t2.c1) RIGHT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c2, t3.c3
+  Relations: (public.ft4 t3) LEFT JOIN ((public.ft2 t1) INNER JOIN (public.ft2 t2))
+  Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM ("S 1"."T 3" r4 LEFT JOIN ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r1."C 1" = r2."C 1")))) ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 LEFT JOIN ft2 t2 ON (t1.c1 = t2.c1) RIGHT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10
+c1|c2|c3
+22|2|AAA022
+24|4|AAA024
+26|6|AAA026
+28|8|AAA028
+30|0|AAA030
+32|2|AAA032
+34|4|AAA034
+36|6|AAA036
+38|8|AAA038
+40|0|AAA040
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1 FROM ft4 t1 FULL JOIN ft5 t2 ON (t1.c1 = t2.c1) WHERE (t1.c1 = t2.c1 OR t1.c1 IS NULL) ORDER BY t1.c1, t2.c1 OFFSET 10 LIMIT 10
+QUERY PLAN
+Limit
+  Output: t1.c1, t2.c1
+  ->  Sort
+        Output: t1.c1, t2.c1
+        Sort Key: t1.c1, t2.c1
+        ->  Foreign Scan
+              Output: t1.c1, t2.c1
+              Relations: (public.ft4 t1) FULL JOIN (public.ft5 t2)
+              Remote SQL: SELECT r1.c1, r2.c1 FROM ("S 1"."T 3" r1 FULL JOIN "S 1"."T 4" r2 ON (((r1.c1 = r2.c1)))) WHERE (((r1.c1 = r2.c1) OR (r1.c1 IS NULL)))
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c1 FROM ft4 t1 FULL JOIN ft5 t2 ON (t1.c1 = t2.c1) WHERE (t1.c1 = t2.c1 OR t1.c1 IS NULL) ORDER BY t1.c1, t2.c1 OFFSET 10 LIMIT 10
+c1|c1
+66|66
+72|72
+78|78
+84|84
+90|90
+96|96
+null|3
+null|9
+null|15
+null|21
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c2, t1.c3 FROM ft1 t1 FULL JOIN ft2 t2 ON (t1.c1 = t2.c1) WHERE @wrapper@_abs(t1.c1) > 0 OFFSET 10 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c2, t1.c3
+  Relations: (public.ft1 t1) FULL JOIN (public.ft2 t2)
+  Remote SQL: SELECT r1."C 1", r2.c2, r1.c3 FROM ("S 1"."T 1" r1 FULL JOIN "S 1"."T 1" r2 ON (((r1."C 1" = r2."C 1")))) WHERE ((public.@wrapper@_abs(r1."C 1") > 0)) LIMIT 10::bigint OFFSET 10::bigint
+[EXPLAIN]
+
+> ALTER SERVER loopback OPTIONS (DROP extensions)
+[ALTER SERVER]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c2, t1.c3 FROM ft1 t1 FULL JOIN ft2 t2 ON (t1.c1 = t2.c1) WHERE @wrapper@_abs(t1.c1) > 0 OFFSET 10 LIMIT 10
+QUERY PLAN
+Limit
+  Output: t1.c1, t2.c2, t1.c3
+  ->  Foreign Scan
+        Output: t1.c1, t2.c2, t1.c3
+        Filter: (@wrapper@_abs(t1.c1) > 0)
+        Relations: (public.ft1 t1) FULL JOIN (public.ft2 t2)
+        Remote SQL: SELECT r1."C 1", r2.c2, r1.c3 FROM ("S 1"."T 1" r1 FULL JOIN "S 1"."T 1" r2 ON (((r1."C 1" = r2."C 1"))))
+[EXPLAIN]
+
+> ALTER SERVER loopback OPTIONS (ADD extensions '@wrapper@')
+[ALTER SERVER]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10 FOR UPDATE OF t1
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c1, t1.c3, t1.*, t2.*
+  Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
+  Remote SQL: SELECT r1."C 1", r2."C 1", r1.c3, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2."C 1", r2.c2, r2.c3, r2.c4, r2.c5, r2.c6, r2.c7, r2.c8) END FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")))) ORDER BY r1.c3 ASC NULLS LAST, r1."C 1" ASC NULLS LAST LIMIT 10::bigint OFFSET 100::bigint FOR UPDATE OF r1
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10 FOR UPDATE OF t1
+c1|c1
+101|101
+102|102
+103|103
+104|104
+105|105
+106|106
+107|107
+108|108
+109|109
+110|110
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10 FOR UPDATE
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c1, t1.c3, t1.*, t2.*
+  Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
+  Remote SQL: SELECT r1."C 1", r2."C 1", r1.c3, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2."C 1", r2.c2, r2.c3, r2.c4, r2.c5, r2.c6, r2.c7, r2.c8) END FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")))) ORDER BY r1.c3 ASC NULLS LAST, r1."C 1" ASC NULLS LAST LIMIT 10::bigint OFFSET 100::bigint FOR UPDATE OF r1 FOR UPDATE OF r2
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10 FOR UPDATE
+c1|c1
+101|101
+102|102
+103|103
+104|104
+105|105
+106|106
+107|107
+108|108
+109|109
+110|110
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10 FOR SHARE OF t1
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c1, t1.c3, t1.*, t2.*
+  Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
+  Remote SQL: SELECT r1."C 1", r2."C 1", r1.c3, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2."C 1", r2.c2, r2.c3, r2.c4, r2.c5, r2.c6, r2.c7, r2.c8) END FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")))) ORDER BY r1.c3 ASC NULLS LAST, r1."C 1" ASC NULLS LAST LIMIT 10::bigint OFFSET 100::bigint FOR SHARE OF r1
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10 FOR SHARE OF t1
+c1|c1
+101|101
+102|102
+103|103
+104|104
+105|105
+106|106
+107|107
+108|108
+109|109
+110|110
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10 FOR SHARE
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c1, t1.c3, t1.*, t2.*
+  Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
+  Remote SQL: SELECT r1."C 1", r2."C 1", r1.c3, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2."C 1", r2.c2, r2.c3, r2.c4, r2.c5, r2.c6, r2.c7, r2.c8) END FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")))) ORDER BY r1.c3 ASC NULLS LAST, r1."C 1" ASC NULLS LAST LIMIT 10::bigint OFFSET 100::bigint FOR SHARE OF r1 FOR SHARE OF r2
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10 FOR SHARE
+c1|c1
+101|101
+102|102
+103|103
+104|104
+105|105
+106|106
+107|107
+108|108
+109|109
+110|110
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> WITH t (c1_1, c1_3, c2_1) AS MATERIALIZED (SELECT t1.c1, t1.c3, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1)) SELECT c1_1, c2_1 FROM t ORDER BY c1_3, c1_1 OFFSET 100 LIMIT 10
+QUERY PLAN
+Limit
+  Output: t.c1_1, t.c2_1, t.c1_3
+  CTE t
+    ->  Foreign Scan
+          Output: t1.c1, t1.c3, t2.c1
+          Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
+          Remote SQL: SELECT r1."C 1", r1.c3, r2."C 1" FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1"))))
+  ->  Sort
+        Output: t.c1_1, t.c2_1, t.c1_3
+        Sort Key: t.c1_3, t.c1_1
+        ->  CTE Scan on t
+              Output: t.c1_1, t.c2_1, t.c1_3
+[EXPLAIN]
+
+> WITH t (c1_1, c1_3, c2_1) AS MATERIALIZED (SELECT t1.c1, t1.c3, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1)) SELECT c1_1, c2_1 FROM t ORDER BY c1_3, c1_1 OFFSET 100 LIMIT 10
+c1_1|c2_1
+101|101
+102|102
+103|103
+104|104
+105|105
+106|106
+107|107
+108|108
+109|109
+110|110
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.ctid, t1, t2, t1.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.ctid, t1.*, t2.*, t1.c1, t1.c3
+  Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
+  Remote SQL: SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2."C 1", r2.c2, r2.c3, r2.c4, r2.c5, r2.c6, r2.c7, r2.c8) END, r1."C 1", r1.c3 FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")))) ORDER BY r1.c3 ASC NULLS LAST, r1."C 1" ASC NULLS LAST LIMIT 10::bigint OFFSET 100::bigint
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1 FROM ft1 t1 WHERE EXISTS (SELECT 1 FROM ft2 t2 WHERE t1.c1 = t2.c1) ORDER BY t1.c1 OFFSET 100 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1
+  Relations: (public.ft1 t1) SEMI JOIN (public.ft2 t2)
+  Remote SQL: SELECT r1."C 1" FROM "S 1"."T 1" r1 WHERE EXISTS (SELECT NULL FROM "S 1"."T 1" r2 WHERE ((r2."C 1" = r1."C 1"))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint OFFSET 100::bigint
+[EXPLAIN]
+
+> SELECT t1.c1 FROM ft1 t1 WHERE EXISTS (SELECT 1 FROM ft2 t2 WHERE t1.c1 = t2.c1) ORDER BY t1.c1 OFFSET 100 LIMIT 10
+c1
+101
+102
+103
+104
+105
+106
+107
+108
+109
+110
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1 FROM ft1 t1 WHERE NOT EXISTS (SELECT 1 FROM ft2 t2 WHERE t1.c1 = t2.c2) ORDER BY t1.c1 OFFSET 100 LIMIT 10
+QUERY PLAN
+Limit
+  Output: t1.c1
+  ->  Merge Anti Join
+        Output: t1.c1
+        Merge Cond: (t1.c1 = t2.c2)
+        ->  Foreign Scan on public.ft1 t1
+              Output: t1.c1
+              Remote SQL: SELECT "C 1" FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+        ->  Foreign Scan on public.ft2 t2
+              Output: t2.c2
+              Remote SQL: SELECT c2 FROM "S 1"."T 1" ORDER BY c2 ASC NULLS LAST
+[EXPLAIN]
+
+> SELECT t1.c1 FROM ft1 t1 WHERE NOT EXISTS (SELECT 1 FROM ft2 t2 WHERE t1.c1 = t2.c2) ORDER BY t1.c1 OFFSET 100 LIMIT 10
+c1
+110
+111
+112
+113
+114
+115
+116
+117
+118
+119
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1 FROM ft1 t1 CROSS JOIN ft2 t2 ORDER BY t1.c1, t2.c1 OFFSET 100 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: t1.c1, t2.c1
+  Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
+  Remote SQL: SELECT r1."C 1", r2."C 1" FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (TRUE)) ORDER BY r1."C 1" ASC NULLS LAST, r2."C 1" ASC NULLS LAST LIMIT 10::bigint OFFSET 100::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c1 FROM ft1 t1 CROSS JOIN ft2 t2 ORDER BY t1.c1, t2.c1 OFFSET 100 LIMIT 10
+c1|c1
+1|101
+1|102
+1|103
+1|104
+1|105
+1|106
+1|107
+1|108
+1|109
+1|110
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1 FROM ft5 t1 JOIN ft6 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 100 LIMIT 10
+QUERY PLAN
+Limit
+  Output: t1.c1, t2.c1
+  ->  Merge Join
+        Output: t1.c1, t2.c1
+        Merge Cond: (t2.c1 = t1.c1)
+        ->  Foreign Scan on public.ft6 t2
+              Output: t2.c1, t2.c2, t2.c3
+              Remote SQL: SELECT c1 FROM "S 1"."T 4" ORDER BY c1 ASC NULLS LAST
+        ->  Materialize
+              Output: t1.c1, t1.c2, t1.c3
+              ->  Foreign Scan on public.ft5 t1
+                    Output: t1.c1, t1.c2, t1.c3
+                    Remote SQL: SELECT c1 FROM "S 1"."T 4" ORDER BY c1 ASC NULLS LAST
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c1 FROM ft5 t1 JOIN ft6 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 100 LIMIT 10
+c1|c1
+[SELECT 0]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1 FROM ft1 t1 LEFT JOIN ft2 t2 ON (t1.c8 = t2.c8) ORDER BY t1.c1, t2.c1 OFFSET 100 LIMIT 10
+QUERY PLAN
+Limit
+  Output: t1.c1, t2.c1
+  ->  Sort
+        Output: t1.c1, t2.c1
+        Sort Key: t1.c1, t2.c1
+        ->  Merge Left Join
+              Output: t1.c1, t2.c1
+              Merge Cond: (t1.c8 = t2.c8)
+              ->  Sort
+                    Output: t1.c1, t1.c8
+                    Sort Key: t1.c8
+                    ->  Foreign Scan on public.ft1 t1
+                          Output: t1.c1, t1.c8
+                          Remote SQL: SELECT "C 1", c8 FROM "S 1"."T 1"
+              ->  Sort
+                    Output: t2.c1, t2.c8
+                    Sort Key: t2.c8
+                    ->  Foreign Scan on public.ft2 t2
+                          Output: t2.c1, t2.c8
+                          Remote SQL: SELECT "C 1", c8 FROM "S 1"."T 1"
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c1 FROM ft1 t1 LEFT JOIN ft2 t2 ON (t1.c8 = t2.c8) ORDER BY t1.c1, t2.c1 OFFSET 100 LIMIT 10
+c1|c1
+1|101
+1|102
+1|103
+1|104
+1|105
+1|106
+1|107
+1|108
+1|109
+1|110
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1 FROM ft1 t1 LEFT JOIN ft2 t2 ON (t1.c1 = t2.c1) WHERE t1.c8 = 'foo' ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10
+QUERY PLAN
+Limit
+  Output: t1.c1, t2.c1, t1.c3
+  ->  Sort
+        Output: t1.c1, t2.c1, t1.c3
+        Sort Key: t1.c3, t1.c1
+        ->  Hash Right Join
+              Output: t1.c1, t2.c1, t1.c3
+              Hash Cond: (t2.c1 = t1.c1)
+              ->  Foreign Scan on public.ft2 t2
+                    Output: t2.c1
+                    Remote SQL: SELECT "C 1" FROM "S 1"."T 1"
+              ->  Hash
+                    Output: t1.c1, t1.c3
+                    ->  Foreign Scan on public.ft1 t1
+                          Output: t1.c1, t1.c3
+                          Filter: (t1.c8 = 'foo'::user_enum)
+                          Remote SQL: SELECT "C 1", c3, c8 FROM "S 1"."T 1"
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c1 FROM ft1 t1 LEFT JOIN ft2 t2 ON (t1.c1 = t2.c1) WHERE t1.c8 = 'foo' ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10
+c1|c1
+101|101
+102|102
+103|103
+104|104
+105|105
+106|106
+107|107
+108|108
+109|109
+110|110
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) WHERE t1.c8 = t2.c8 ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10
+QUERY PLAN
+Limit
+  Output: t1.c1, t2.c1, t1.c3
+  ->  Sort
+        Output: t1.c1, t2.c1, t1.c3
+        Sort Key: t1.c3, t1.c1
+        ->  Foreign Scan
+              Output: t1.c1, t2.c1, t1.c3
+              Filter: (t1.c8 = t2.c8)
+              Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
+              Remote SQL: SELECT r1."C 1", r2."C 1", r1.c3, r1.c8, r2.c8 FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1"))))
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) WHERE t1.c8 = t2.c8 ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10
+c1|c1
+101|101
+102|102
+103|103
+104|104
+105|105
+106|106
+107|107
+108|108
+109|109
+110|110
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1c1, avg(t1c1 + t2c1) FROM (SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) UNION SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1)) AS t (t1c1, t2c1) GROUP BY t1c1 ORDER BY t1c1 OFFSET 100 LIMIT 10
+QUERY PLAN
+Limit
+  Output: t1.c1, (avg((t1.c1 + t2.c1)))
+  ->  Sort
+        Output: t1.c1, (avg((t1.c1 + t2.c1)))
+        Sort Key: t1.c1
+        ->  HashAggregate
+              Output: t1.c1, avg((t1.c1 + t2.c1))
+              Group Key: t1.c1
+              ->  HashAggregate
+                    Output: t1.c1, t2.c1
+                    Group Key: t1.c1, t2.c1
+                    ->  Append
+                          ->  Foreign Scan
+                                Output: t1.c1, t2.c1
+                                Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
+                                Remote SQL: SELECT r1."C 1", r2."C 1" FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1"))))
+                          ->  Foreign Scan
+                                Output: t1_1.c1, t2_1.c1
+                                Relations: (public.ft1 t1_1) INNER JOIN (public.ft2 t2_1)
+                                Remote SQL: SELECT r1."C 1", r2."C 1" FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1"))))
+[EXPLAIN]
+
+> SELECT t1c1, avg(t1c1 + t2c1) FROM (SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) UNION SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1)) AS t (t1c1, t2c1) GROUP BY t1c1 ORDER BY t1c1 OFFSET 100 LIMIT 10
+t1c1|avg
+101|202.0000000000000000
+102|204.0000000000000000
+103|206.0000000000000000
+104|208.0000000000000000
+105|210.0000000000000000
+106|212.0000000000000000
+107|214.0000000000000000
+108|216.0000000000000000
+109|218.0000000000000000
+110|220.0000000000000000
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1."C 1" FROM "S 1"."T 1" t1, LATERAL (SELECT DISTINCT t2.c1, t3.c1 FROM ft1 t2, ft2 t3 WHERE t2.c1 = t3.c1 AND t2.c2 = t1.c2) q ORDER BY t1."C 1" OFFSET 10 LIMIT 10
+QUERY PLAN
+Limit
+  Output: t1."C 1"
+  ->  Nested Loop
+        Output: t1."C 1"
+        ->  Index Scan using t1_pkey on "S 1"."T 1" t1
+              Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8
+        ->  Memoize
+              Cache Key: t1.c2
+              Cache Mode: binary
+              ->  Subquery Scan on q
+                    ->  HashAggregate
+                          Output: t2.c1, t3.c1
+                          Group Key: t2.c1
+                          ->  Foreign Scan
+                                Output: t2.c1, t3.c1
+                                Relations: (public.ft1 t2) INNER JOIN (public.ft2 t3)
+                                Remote SQL: SELECT r1."C 1", r2."C 1" FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")) AND ((r1.c2 = $1::integer))))
+[EXPLAIN]
+
+> SELECT t1."C 1" FROM "S 1"."T 1" t1, LATERAL (SELECT DISTINCT t2.c1, t3.c1 FROM ft1 t2, ft2 t3 WHERE t2.c1 = t3.c1 AND t2.c2 = t1.c2) q ORDER BY t1."C 1" OFFSET 10 LIMIT 10
+C 1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1 AND CURRENT_USER = SESSION_USER) ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10
+QUERY PLAN
+Limit
+  Output: t1.c1, t2.c1, t1.c3
+  ->  Result
+        Output: t1.c1, t2.c1, t1.c3
+        One-Time Filter: (CURRENT_USER = SESSION_USER)
+        ->  Foreign Scan
+              Output: t1.c1, t1.c3, t2.c1
+              Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
+              Remote SQL: SELECT r1."C 1", r2."C 1", r1.c3 FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")))) ORDER BY r1.c3 ASC NULLS LAST, r1."C 1" ASC NULLS LAST
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT q.a, ft2.c1 FROM (SELECT 13 FROM ft1 WHERE c1 = 13) q(a) RIGHT JOIN ft2 ON (q.a = ft2.c1) WHERE ft2.c1 BETWEEN 10 AND 15
+QUERY PLAN
+Nested Loop Left Join
+  Output: (13), ft2.c1
+  Join Filter: (13 = ft2.c1)
+  ->  Foreign Scan on public.ft2
+        Output: ft2.c1
+        Remote SQL: SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" >= 10)) AND (("C 1" <= 15)) ORDER BY "C 1" ASC NULLS LAST
+  ->  Materialize
+        Output: (13)
+        ->  Foreign Scan on public.ft1
+              Output: 13
+              Remote SQL: SELECT NULL FROM "S 1"."T 1" WHERE (("C 1" = 13))
+[EXPLAIN]
+
+> SELECT q.a, ft2.c1 FROM (SELECT 13 FROM ft1 WHERE c1 = 13) q(a) RIGHT JOIN ft2 ON (q.a = ft2.c1) WHERE ft2.c1 BETWEEN 10 AND 15
+a|c1
+null|10
+null|11
+null|12
+13|13
+null|14
+null|15
+[SELECT 6]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT ft4.c1, q.* FROM ft4 LEFT JOIN (SELECT 13, ft1.c1, ft2.c1 FROM ft1 RIGHT JOIN ft2 ON (ft1.c1 = ft2.c1) WHERE ft1.c1 = 12) q(a, b, c) ON (ft4.c1 = q.b) WHERE ft4.c1 BETWEEN 10 AND 15
+QUERY PLAN
+Nested Loop Left Join
+  Output: ft4.c1, (13), ft1.c1, ft2.c1
+  Join Filter: (ft4.c1 = ft1.c1)
+  ->  Foreign Scan on public.ft4
+        Output: ft4.c1, ft4.c2, ft4.c3
+        Remote SQL: SELECT c1 FROM "S 1"."T 3" WHERE ((c1 >= 10)) AND ((c1 <= 15))
+  ->  Materialize
+        Output: ft1.c1, ft2.c1, (13)
+        ->  Foreign Scan
+              Output: ft1.c1, ft2.c1, 13
+              Relations: (public.ft1) INNER JOIN (public.ft2)
+              Remote SQL: SELECT r4."C 1", r5."C 1" FROM ("S 1"."T 1" r4 INNER JOIN "S 1"."T 1" r5 ON (((r5."C 1" = 12)) AND ((r4."C 1" = 12)))) ORDER BY r4."C 1" ASC NULLS LAST
+[EXPLAIN]
+
+> SELECT ft4.c1, q.* FROM ft4 LEFT JOIN (SELECT 13, ft1.c1, ft2.c1 FROM ft1 RIGHT JOIN ft2 ON (ft1.c1 = ft2.c1) WHERE ft1.c1 = 12) q(a, b, c) ON (ft4.c1 = q.b) WHERE ft4.c1 BETWEEN 10 AND 15
+c1|a|b|c
+10|null|null|null
+12|13|12|12
+14|null|null|null
+[SELECT 3]
+
+> UPDATE ft5 SET c3 = null where c1 % 9 = 0
+[UPDATE 11]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT ft5, ft5.c1, ft5.c2, ft5.c3, ft4.c1, ft4.c2 FROM ft5 left join ft4 on ft5.c1 = ft4.c1 WHERE ft4.c1 BETWEEN 10 and 30 ORDER BY ft5.c1, ft4.c1
+QUERY PLAN
+Foreign Scan
+  Output: ft5.*, ft5.c1, ft5.c2, ft5.c3, ft4.c1, ft4.c2
+  Relations: (public.ft5) INNER JOIN (public.ft4)
+  Remote SQL: SELECT CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.c1, r1.c2, r1.c3) END, r1.c1, r1.c2, r1.c3, r2.c1, r2.c2 FROM ("S 1"."T 4" r1 INNER JOIN "S 1"."T 3" r2 ON (((r1.c1 = r2.c1)) AND ((r2.c1 >= 10)) AND ((r2.c1 <= 30)))) ORDER BY r1.c1 ASC NULLS LAST
+[EXPLAIN]
+
+> SELECT ft5, ft5.c1, ft5.c2, ft5.c3, ft4.c1, ft4.c2 FROM ft5 left join ft4 on ft5.c1 = ft4.c1 WHERE ft4.c1 BETWEEN 10 and 30 ORDER BY ft5.c1, ft4.c1
+ft5|c1|c2|c3|c1|c2
+(12,13,AAA012)|12|13|AAA012|12|13
+(18,19,)|18|19|null|18|19
+(24,25,AAA024)|24|25|AAA024|24|25
+(30,31,AAA030)|30|31|AAA030|30|31
+[SELECT 4]
+
+> CREATE TABLE local_tbl (c1 int NOT NULL, c2 int NOT NULL, c3 text, CONSTRAINT local_tbl_pkey PRIMARY KEY (c1))
+[CREATE TABLE]
+
+> INSERT INTO local_tbl SELECT id, id % 10, to_char(id, 'FM0000') FROM generate_series(1, 1000) id
+[INSERT 0 1000]
+
+> ANALYZE local_tbl
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 4]
+
+> SET enable_nestloop TO false
+[SET]
+
+> SET enable_hashjoin TO false
+[SET]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM ft1, ft2, ft4, ft5, local_tbl WHERE ft1.c1 = ft2.c1 AND ft1.c2 = ft4.c1
+>     AND ft1.c2 = ft5.c1 AND ft1.c2 = local_tbl.c1 AND ft1.c1 < 100 AND ft2.c1 < 100 FOR UPDATE
+QUERY PLAN
+LockRows
+  Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft4.c1, ft4.c2, ft4.c3, ft5.c1, ft5.c2, ft5.c3, local_tbl.c1, local_tbl.c2, local_tbl.c3, ft1.*, ft2.*, ft4.*, ft5.*, local_tbl.ctid
+  ->  Merge Join
+        Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft4.c1, ft4.c2, ft4.c3, ft5.c1, ft5.c2, ft5.c3, local_tbl.c1, local_tbl.c2, local_tbl.c3, ft1.*, ft2.*, ft4.*, ft5.*, local_tbl.ctid
+        Inner Unique: true
+        Merge Cond: (ft1.c2 = local_tbl.c1)
+        ->  Foreign Scan
+              Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft2.*, ft4.c1, ft4.c2, ft4.c3, ft4.*, ft5.c1, ft5.c2, ft5.c3, ft5.*
+              Relations: (((public.ft1) INNER JOIN (public.ft2)) INNER JOIN (public.ft4)) INNER JOIN (public.ft5)
+              Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8) END, r2."C 1", r2.c2, r2.c3, r2.c4, r2.c5, r2.c6, r2.c7, r2.c8, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2."C 1", r2.c2, r2.c3, r2.c4, r2.c5, r2.c6, r2.c7, r2.c8) END, r3.c1, r3.c2, r3.c3, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.c1, r3.c2, r3.c3) END, r4.c1, r4.c2, r4.c3, CASE WHEN (r4.*)::text IS NOT NULL THEN ROW(r4.c1, r4.c2, r4.c3) END FROM ((("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")) AND ((r2."C 1" < 100)) AND ((r1."C 1" < 100)))) INNER JOIN "S 1"."T 3" r3 ON (((r1.c2 = r3.c1)))) INNER JOIN "S 1"."T 4" r4 ON (((r1.c2 = r4.c1)))) ORDER BY r1.c2 ASC NULLS LAST FOR UPDATE OF r1 FOR UPDATE OF r2 FOR UPDATE OF r3 FOR UPDATE OF r4
+              ->  Merge Join
+                    Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft2.*, ft4.c1, ft4.c2, ft4.c3, ft4.*, ft5.c1, ft5.c2, ft5.c3, ft5.*
+                    Merge Cond: (ft1.c2 = ft5.c1)
+                    ->  Merge Join
+                          Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft2.*, ft4.c1, ft4.c2, ft4.c3, ft4.*
+                          Merge Cond: (ft1.c2 = ft4.c1)
+                          ->  Sort
+                                Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft2.*
+                                Sort Key: ft1.c2
+                                ->  Merge Join
+                                      Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft2.*
+                                      Merge Cond: (ft1.c1 = ft2.c1)
+                                      ->  Sort
+                                            Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*
+                                            Sort Key: ft1.c1
+                                            ->  Foreign Scan on public.ft1
+                                                  Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*
+                                                  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" < 100)) FOR UPDATE
+                                      ->  Materialize
+                                            Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft2.*
+                                            ->  Foreign Scan on public.ft2
+                                                  Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft2.*
+                                                  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" < 100)) ORDER BY "C 1" ASC NULLS LAST FOR UPDATE
+                          ->  Sort
+                                Output: ft4.c1, ft4.c2, ft4.c3, ft4.*
+                                Sort Key: ft4.c1
+                                ->  Foreign Scan on public.ft4
+                                      Output: ft4.c1, ft4.c2, ft4.c3, ft4.*
+                                      Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 3" FOR UPDATE
+                    ->  Sort
+                          Output: ft5.c1, ft5.c2, ft5.c3, ft5.*
+                          Sort Key: ft5.c1
+                          ->  Foreign Scan on public.ft5
+                                Output: ft5.c1, ft5.c2, ft5.c3, ft5.*
+                                Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 4" FOR UPDATE
+        ->  Index Scan using local_tbl_pkey on public.local_tbl
+              Output: local_tbl.c1, local_tbl.c2, local_tbl.c3, local_tbl.ctid
+[EXPLAIN]
+
+> SELECT * FROM ft1, ft2, ft4, ft5, local_tbl WHERE ft1.c1 = ft2.c1 AND ft1.c2 = ft4.c1
+>     AND ft1.c2 = ft5.c1 AND ft1.c2 = local_tbl.c1 AND ft1.c1 < 100 AND ft2.c1 < 100 FOR UPDATE
+c1|c2|c3|c4|c5|c6|c7|c8|c1|c2|c3|c4|c5|c6|c7|c8|c1|c2|c3|c1|c2|c3|c1|c2|c3
+6|6|00006|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo|6|6|00006|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo|6|7|AAA006|6|7|AAA006|6|6|0006
+16|6|00016|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo|16|6|00016|1970-01-17 00:00:00-08|1970-01-17 00:00:00|6|6         |foo|6|7|AAA006|6|7|AAA006|6|6|0006
+26|6|00026|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo|26|6|00026|1970-01-27 00:00:00-08|1970-01-27 00:00:00|6|6         |foo|6|7|AAA006|6|7|AAA006|6|6|0006
+36|6|00036|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo|36|6|00036|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo|6|7|AAA006|6|7|AAA006|6|6|0006
+46|6|00046|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo|46|6|00046|1970-02-16 00:00:00-08|1970-02-16 00:00:00|6|6         |foo|6|7|AAA006|6|7|AAA006|6|6|0006
+56|6|00056|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo|56|6|00056|1970-02-26 00:00:00-08|1970-02-26 00:00:00|6|6         |foo|6|7|AAA006|6|7|AAA006|6|6|0006
+66|6|00066|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo|66|6|00066|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo|6|7|AAA006|6|7|AAA006|6|6|0006
+76|6|00076|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo|76|6|00076|1970-03-18 00:00:00-08|1970-03-18 00:00:00|6|6         |foo|6|7|AAA006|6|7|AAA006|6|6|0006
+86|6|00086|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo|86|6|00086|1970-03-28 00:00:00-08|1970-03-28 00:00:00|6|6         |foo|6|7|AAA006|6|7|AAA006|6|6|0006
+96|6|00096|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo|96|6|00096|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo|6|7|AAA006|6|7|AAA006|6|6|0006
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM ft1, ft4, ft5, local_tbl WHERE ft1.c1 = ft4.c1 AND ft1.c1 = ft5.c1
+>     AND ft1.c2 = local_tbl.c1 AND ft1.c1 < 100 AND ft5.c1 < 100 FOR UPDATE
+QUERY PLAN
+LockRows
+  Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft4.c1, ft4.c2, ft4.c3, ft5.c1, ft5.c2, ft5.c3, local_tbl.c1, local_tbl.c2, local_tbl.c3, ft1.*, ft4.*, ft5.*, local_tbl.ctid
+  ->  Merge Join
+        Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft4.c1, ft4.c2, ft4.c3, ft5.c1, ft5.c2, ft5.c3, local_tbl.c1, local_tbl.c2, local_tbl.c3, ft1.*, ft4.*, ft5.*, local_tbl.ctid
+        Merge Cond: (local_tbl.c1 = ft1.c2)
+        ->  Index Scan using local_tbl_pkey on public.local_tbl
+              Output: local_tbl.c1, local_tbl.c2, local_tbl.c3, local_tbl.ctid
+        ->  Sort
+              Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft4.c1, ft4.c2, ft4.c3, ft4.*, ft5.c1, ft5.c2, ft5.c3, ft5.*
+              Sort Key: ft1.c2
+              ->  Foreign Scan
+                    Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft4.c1, ft4.c2, ft4.c3, ft4.*, ft5.c1, ft5.c2, ft5.c3, ft5.*
+                    Relations: ((public.ft1) INNER JOIN (public.ft4)) INNER JOIN (public.ft5)
+                    Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8) END, r2.c1, r2.c2, r2.c3, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.c1, r2.c2, r2.c3) END, r3.c1, r3.c2, r3.c3, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.c1, r3.c2, r3.c3) END FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r2 ON (((r1."C 1" = r2.c1)) AND ((r1."C 1" < 100)))) INNER JOIN "S 1"."T 4" r3 ON (((r1."C 1" = r3.c1)) AND ((r3.c1 < 100)))) FOR UPDATE OF r1 FOR UPDATE OF r2 FOR UPDATE OF r3
+                    ->  Merge Join
+                          Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft4.c1, ft4.c2, ft4.c3, ft4.*, ft5.c1, ft5.c2, ft5.c3, ft5.*
+                          Merge Cond: (ft1.c1 = ft5.c1)
+                          ->  Merge Join
+                                Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft4.c1, ft4.c2, ft4.c3, ft4.*
+                                Merge Cond: (ft1.c1 = ft4.c1)
+                                ->  Sort
+                                      Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*
+                                      Sort Key: ft1.c1
+                                      ->  Foreign Scan on public.ft1
+                                            Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*
+                                            Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" < 100)) FOR UPDATE
+                                ->  Sort
+                                      Output: ft4.c1, ft4.c2, ft4.c3, ft4.*
+                                      Sort Key: ft4.c1
+                                      ->  Foreign Scan on public.ft4
+                                            Output: ft4.c1, ft4.c2, ft4.c3, ft4.*
+                                            Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 3" FOR UPDATE
+                          ->  Sort
+                                Output: ft5.c1, ft5.c2, ft5.c3, ft5.*
+                                Sort Key: ft5.c1
+                                ->  Foreign Scan on public.ft5
+                                      Output: ft5.c1, ft5.c2, ft5.c3, ft5.*
+                                      Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 4" WHERE ((c1 < 100)) FOR UPDATE
+[EXPLAIN]
+
+> SELECT * FROM ft1, ft4, ft5, local_tbl WHERE ft1.c1 = ft4.c1 AND ft1.c1 = ft5.c1
+>     AND ft1.c2 = local_tbl.c1 AND ft1.c1 < 100 AND ft5.c1 < 100 FOR UPDATE
+c1|c2|c3|c4|c5|c6|c7|c8|c1|c2|c3|c1|c2|c3|c1|c2|c3
+12|2|00012|1970-01-13 00:00:00-08|1970-01-13 00:00:00|2|2         |foo|12|13|AAA012|12|13|AAA012|2|2|0002
+42|2|00042|1970-02-12 00:00:00-08|1970-02-12 00:00:00|2|2         |foo|42|43|AAA042|42|43|AAA042|2|2|0002
+72|2|00072|1970-03-14 00:00:00-08|1970-03-14 00:00:00|2|2         |foo|72|73|AAA072|72|73|null|2|2|0002
+24|4|00024|1970-01-25 00:00:00-08|1970-01-25 00:00:00|4|4         |foo|24|25|AAA024|24|25|AAA024|4|4|0004
+54|4|00054|1970-02-24 00:00:00-08|1970-02-24 00:00:00|4|4         |foo|54|55|AAA054|54|55|null|4|4|0004
+84|4|00084|1970-03-26 00:00:00-08|1970-03-26 00:00:00|4|4         |foo|84|85|AAA084|84|85|AAA084|4|4|0004
+96|6|00096|1970-04-07 00:00:00-08|1970-04-07 00:00:00|6|6         |foo|96|97|AAA096|96|97|AAA096|6|6|0006
+36|6|00036|1970-02-06 00:00:00-08|1970-02-06 00:00:00|6|6         |foo|36|37|AAA036|36|37|null|6|6|0006
+66|6|00066|1970-03-08 00:00:00-08|1970-03-08 00:00:00|6|6         |foo|66|67|AAA066|66|67|AAA066|6|6|0006
+6|6|00006|1970-01-07 00:00:00-08|1970-01-07 00:00:00|6|6         |foo|6|7|AAA006|6|7|AAA006|6|6|0006
+48|8|00048|1970-02-18 00:00:00-08|1970-02-18 00:00:00|8|8         |foo|48|49|AAA048|48|49|AAA048|8|8|0008
+18|8|00018|1970-01-19 00:00:00-08|1970-01-19 00:00:00|8|8         |foo|18|19|AAA018|18|19|null|8|8|0008
+78|8|00078|1970-03-20 00:00:00-08|1970-03-20 00:00:00|8|8         |foo|78|79|AAA078|78|79|AAA078|8|8|0008
+[SELECT 13]
+
+> RESET enable_nestloop
+[RESET]
+
+> RESET enable_hashjoin
+[RESET]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM local_tbl LEFT JOIN (SELECT ft1.*, COALESCE(ft1.c3 || ft2.c3, 'foobar') FROM ft1 INNER JOIN ft2 ON (ft1.c1 = ft2.c1 AND ft1.c1 < 100)) ss ON (local_tbl.c1 = ss.c1) ORDER BY local_tbl.c1 FOR UPDATE OF local_tbl
+QUERY PLAN
+LockRows
+  Output: local_tbl.c1, local_tbl.c2, local_tbl.c3, ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, (COALESCE((ft1.c3 || ft2.c3), 'foobar'::text)), local_tbl.ctid, ft1.*, ft2.*
+  ->  Merge Left Join
+        Output: local_tbl.c1, local_tbl.c2, local_tbl.c3, ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, (COALESCE((ft1.c3 || ft2.c3), 'foobar'::text)), local_tbl.ctid, ft1.*, ft2.*
+        Merge Cond: (local_tbl.c1 = ft1.c1)
+        ->  Index Scan using local_tbl_pkey on public.local_tbl
+              Output: local_tbl.c1, local_tbl.c2, local_tbl.c3, local_tbl.ctid
+        ->  Materialize
+              Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.*, (COALESCE((ft1.c3 || ft2.c3), 'foobar'::text))
+              ->  Foreign Scan
+                    Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.*, COALESCE((ft1.c3 || ft2.c3), 'foobar'::text)
+                    Relations: (public.ft1) INNER JOIN (public.ft2)
+                    Remote SQL: SELECT r4."C 1", r4.c2, r4.c3, r4.c4, r4.c5, r4.c6, r4.c7, r4.c8, CASE WHEN (r4.*)::text IS NOT NULL THEN ROW(r4."C 1", r4.c2, r4.c3, r4.c4, r4.c5, r4.c6, r4.c7, r4.c8) END, CASE WHEN (r5.*)::text IS NOT NULL THEN ROW(r5."C 1", r5.c2, r5.c3, r5.c4, r5.c5, r5.c6, r5.c7, r5.c8) END, r5.c3 FROM ("S 1"."T 1" r4 INNER JOIN "S 1"."T 1" r5 ON (((r5."C 1" = r4."C 1")) AND ((r4."C 1" < 100)))) ORDER BY r4."C 1" ASC NULLS LAST
+                    ->  Result
+                          Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.*, ft2.c3
+                          ->  Sort
+                                Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.*, (COALESCE((ft1.c3 || ft2.c3), 'foobar'::text)), ft2.c3
+                                Sort Key: ft1.c1
+                                ->  Hash Join
+                                      Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.*, COALESCE((ft1.c3 || ft2.c3), 'foobar'::text), ft2.c3
+                                      Hash Cond: (ft1.c1 = ft2.c1)
+                                      ->  Foreign Scan on public.ft1
+                                            Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*
+                                            Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" < 100))
+                                      ->  Hash
+                                            Output: ft2.*, ft2.c1, ft2.c3
+                                            ->  Foreign Scan on public.ft2
+                                                  Output: ft2.*, ft2.c1, ft2.c3
+                                                  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1"
+[EXPLAIN]
+
+> ALTER SERVER loopback OPTIONS (DROP extensions)
+[ALTER SERVER]
+
+> ALTER SERVER loopback OPTIONS (ADD fdw_startup_cost '10000.0')
+[ALTER SERVER]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM local_tbl LEFT JOIN (SELECT ft1.* FROM ft1 INNER JOIN ft2 ON (ft1.c1 = ft2.c1 AND ft1.c1 < 100 AND (ft1.c1 - @wrapper@_abs(ft2.c2)) = 0)) ss ON (local_tbl.c3 = ss.c3) ORDER BY local_tbl.c1 FOR UPDATE OF local_tbl
+QUERY PLAN
+LockRows
+  Output: local_tbl.c1, local_tbl.c2, local_tbl.c3, ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, local_tbl.ctid, ft1.*, ft2.*
+  ->  Nested Loop Left Join
+        Output: local_tbl.c1, local_tbl.c2, local_tbl.c3, ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, local_tbl.ctid, ft1.*, ft2.*
+        Join Filter: (local_tbl.c3 = ft1.c3)
+        ->  Index Scan using local_tbl_pkey on public.local_tbl
+              Output: local_tbl.c1, local_tbl.c2, local_tbl.c3, local_tbl.ctid
+        ->  Materialize
+              Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.*
+              ->  Foreign Scan
+                    Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.*
+                    Filter: ((ft1.c1 - @wrapper@_abs(ft2.c2)) = 0)
+                    Relations: (public.ft1) INNER JOIN (public.ft2)
+                    Remote SQL: SELECT r4."C 1", r4.c2, r4.c3, r4.c4, r4.c5, r4.c6, r4.c7, r4.c8, CASE WHEN (r4.*)::text IS NOT NULL THEN ROW(r4."C 1", r4.c2, r4.c3, r4.c4, r4.c5, r4.c6, r4.c7, r4.c8) END, CASE WHEN (r5.*)::text IS NOT NULL THEN ROW(r5."C 1", r5.c2, r5.c3, r5.c4, r5.c5, r5.c6, r5.c7, r5.c8) END, r5.c2 FROM ("S 1"."T 1" r4 INNER JOIN "S 1"."T 1" r5 ON (((r5."C 1" = r4."C 1")) AND ((r4."C 1" < 100)))) ORDER BY r4.c3 ASC NULLS LAST
+                    ->  Sort
+                          Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.*, ft2.c2
+                          Sort Key: ft1.c3
+                          ->  Merge Join
+                                Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.*, ft2.c2
+                                Merge Cond: (ft1.c1 = ft2.c1)
+                                Join Filter: ((ft1.c1 - @wrapper@_abs(ft2.c2)) = 0)
+                                ->  Sort
+                                      Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*
+                                      Sort Key: ft1.c1
+                                      ->  Foreign Scan on public.ft1
+                                            Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*
+                                            Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" < 100))
+                                ->  Materialize
+                                      Output: ft2.*, ft2.c1, ft2.c2
+                                      ->  Foreign Scan on public.ft2
+                                            Output: ft2.*, ft2.c1, ft2.c2
+                                            Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+[EXPLAIN]
+
+> ALTER SERVER loopback OPTIONS (DROP fdw_startup_cost)
+[ALTER SERVER]
+
+> ALTER SERVER loopback OPTIONS (ADD extensions '@wrapper@')
+[ALTER SERVER]
+
+> DROP TABLE local_tbl
+[DROP TABLE]
+
+> CREATE ROLE regress_view_owner SUPERUSER
+[CREATE ROLE]
+
+> CREATE USER MAPPING FOR regress_view_owner SERVER loopback OPTIONS (user 'ref')
+[CREATE USER MAPPING]
+
+> GRANT SELECT ON ft4 TO regress_view_owner
+[GRANT]
+
+> GRANT SELECT ON ft5 TO regress_view_owner
+[GRANT]
+
+> CREATE VIEW v4 AS SELECT * FROM ft4
+[CREATE VIEW]
+
+> CREATE VIEW v5 AS SELECT * FROM ft5
+[CREATE VIEW]
+
+> ALTER VIEW v5 OWNER TO regress_view_owner
+[ALTER VIEW]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c2 FROM v4 t1 LEFT JOIN v5 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 10 LIMIT 10
+QUERY PLAN
+Limit
+  Output: ft4.c1, ft5.c2, ft5.c1
+  ->  Sort
+        Output: ft4.c1, ft5.c2, ft5.c1
+        Sort Key: ft4.c1, ft5.c1
+        ->  Hash Left Join
+              Output: ft4.c1, ft5.c2, ft5.c1
+              Hash Cond: (ft4.c1 = ft5.c1)
+              ->  Foreign Scan on public.ft4
+                    Output: ft4.c1, ft4.c2, ft4.c3
+                    Remote SQL: SELECT c1 FROM "S 1"."T 3"
+              ->  Hash
+                    Output: ft5.c2, ft5.c1
+                    ->  Foreign Scan on public.ft5
+                          Output: ft5.c2, ft5.c1
+                          Remote SQL: SELECT c1, c2 FROM "S 1"."T 4"
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c2 FROM v4 t1 LEFT JOIN v5 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 10 LIMIT 10
+c1|c2
+22|null
+24|25
+26|null
+28|null
+30|31
+32|null
+34|null
+36|37
+38|null
+40|null
+[SELECT 10]
+
+> ALTER VIEW v4 OWNER TO regress_view_owner
+[ALTER VIEW]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c2 FROM v4 t1 LEFT JOIN v5 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 10 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: ft4.c1, ft5.c2, ft5.c1
+  Relations: (public.ft4) LEFT JOIN (public.ft5)
+  Remote SQL: SELECT r4.c1, r5.c2, r5.c1 FROM ("S 1"."T 3" r4 LEFT JOIN "S 1"."T 4" r5 ON (((r4.c1 = r5.c1)))) ORDER BY r4.c1 ASC NULLS LAST, r5.c1 ASC NULLS LAST LIMIT 10::bigint OFFSET 10::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c2 FROM v4 t1 LEFT JOIN v5 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 10 LIMIT 10
+c1|c2
+22|null
+24|25
+26|null
+28|null
+30|31
+32|null
+34|null
+36|37
+38|null
+40|null
+[SELECT 10]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c2 FROM v4 t1 LEFT JOIN ft5 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 10 LIMIT 10
+QUERY PLAN
+Limit
+  Output: ft4.c1, t2.c2, t2.c1
+  ->  Sort
+        Output: ft4.c1, t2.c2, t2.c1
+        Sort Key: ft4.c1, t2.c1
+        ->  Hash Left Join
+              Output: ft4.c1, t2.c2, t2.c1
+              Hash Cond: (ft4.c1 = t2.c1)
+              ->  Foreign Scan on public.ft4
+                    Output: ft4.c1, ft4.c2, ft4.c3
+                    Remote SQL: SELECT c1 FROM "S 1"."T 3"
+              ->  Hash
+                    Output: t2.c2, t2.c1
+                    ->  Foreign Scan on public.ft5 t2
+                          Output: t2.c2, t2.c1
+                          Remote SQL: SELECT c1, c2 FROM "S 1"."T 4"
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c2 FROM v4 t1 LEFT JOIN ft5 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 10 LIMIT 10
+c1|c2
+22|null
+24|25
+26|null
+28|null
+30|31
+32|null
+34|null
+36|37
+38|null
+40|null
+[SELECT 10]
+
+> ALTER VIEW v4 OWNER TO CURRENT_USER
+[ALTER VIEW]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT t1.c1, t2.c2 FROM v4 t1 LEFT JOIN ft5 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 10 LIMIT 10
+QUERY PLAN
+Foreign Scan
+  Output: ft4.c1, t2.c2, t2.c1
+  Relations: (public.ft4) LEFT JOIN (public.ft5 t2)
+  Remote SQL: SELECT r4.c1, r2.c2, r2.c1 FROM ("S 1"."T 3" r4 LEFT JOIN "S 1"."T 4" r2 ON (((r4.c1 = r2.c1)))) ORDER BY r4.c1 ASC NULLS LAST, r2.c1 ASC NULLS LAST LIMIT 10::bigint OFFSET 10::bigint
+[EXPLAIN]
+
+> SELECT t1.c1, t2.c2 FROM v4 t1 LEFT JOIN ft5 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 10 LIMIT 10
+c1|c2
+22|null
+24|25
+26|null
+28|null
+30|31
+32|null
+34|null
+36|37
+38|null
+40|null
+[SELECT 10]
+
+> ALTER VIEW v4 OWNER TO regress_view_owner
+[ALTER VIEW]
+
+> CREATE ROLE regress_view_owner_another
+[CREATE ROLE]
+
+> ALTER VIEW v4 OWNER TO regress_view_owner_another
+[ALTER VIEW]
+
+> GRANT SELECT ON ft4 TO regress_view_owner_another
+[GRANT]
+
+> ALTER FOREIGN TABLE ft4 OPTIONS (ADD use_remote_estimate 'true')
+[ALTER FOREIGN TABLE]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM v4
+ERROR: user mapping not found for user "regress_view_owner_another", server "loopback"
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM (SELECT * FROM v4 UNION ALL SELECT * FROM v4)
+ERROR: user mapping not found for user "regress_view_owner_another", server "loopback"
+
+> CREATE USER MAPPING FOR regress_view_owner_another SERVER loopback OPTIONS (user 'ref', password_required 'false')
+[CREATE USER MAPPING]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM v4
+QUERY PLAN
+Foreign Scan on public.ft4
+  Output: ft4.c1, ft4.c2, ft4.c3
+  Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 3"
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM (SELECT * FROM v4 UNION ALL SELECT * FROM v4)
+QUERY PLAN
+Append
+  ->  Foreign Scan on public.ft4
+        Output: ft4.c1, ft4.c2, ft4.c3
+        Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 3"
+  ->  Foreign Scan on public.ft4 ft4_1
+        Output: ft4_1.c1, ft4_1.c2, ft4_1.c3
+        Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 3"
+[EXPLAIN]
+
+> DROP USER MAPPING FOR regress_view_owner_another SERVER loopback
+[DROP USER MAPPING]
+
+> DROP OWNED BY regress_view_owner_another
+[DROP OWNED]
+
+> DROP ROLE regress_view_owner_another
+[DROP ROLE]
+
+> ALTER FOREIGN TABLE ft4 OPTIONS (SET use_remote_estimate 'false')
+[ALTER FOREIGN TABLE]
+
+> DROP OWNED BY regress_view_owner
+[DROP OWNED]
+
+> DROP ROLE regress_view_owner
+[DROP ROLE]
+

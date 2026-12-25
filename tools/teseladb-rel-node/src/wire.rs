@@ -125,7 +125,9 @@ impl Desk {
         if told.is_empty() && !renews {
             return;
         }
-        self.renewed.set(self.line.wall());
+        if renews {
+            self.renewed.set(self.line.wall());
+        }
         let port = Rc::new(self.wire(None, 1, Arc::default()));
         let (mut s, _) = self.core.session(Rc::new(self.line.seat(Rc::new(Still))), port);
         let leases = self.core.leases();
@@ -165,7 +167,8 @@ impl Desk {
         let key = CancelKey::new(BackendId(wire.backend), startup.protocol, [7; LONG_KEY]);
         let address = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let client = Client { address, ..Client::default() };
-        let ended = match Login::new(startup, key).begin(s, &House, client) {
+        let house = House { crew: &self.crew, backend: wire.backend };
+        let ended = match Login::new(startup, key).begin(s, &house, client) {
             Ok(Progress::Ready) => wire.talk(s, &txns),
             Ok(Progress::Wait) => Ok(()),
             Err(e) => Err(e),
@@ -261,6 +264,7 @@ impl Wire {
         loop {
             let message = self.frames.borrow_mut().read()?;
             if let Some(message) = message {
+                self.forget_cancel();
                 channel::of(s)?.forget_cancel();
                 if matches!(dispatch::handle(s, &message), Flow::End) {
                     return Ok(());
@@ -287,6 +291,14 @@ impl Wire {
             if idle.as_ref().is_some_and(|(at, _)| self.now() >= *at) {
                 return idle.map_or(Ok(()), |(_, e)| Err(e));
             }
+        }
+    }
+
+    /// Forgets a cancellation that came when no statement was running and that no turn has taken to the channel yet.
+    fn forget_cancel(&self) {
+        let mut stop = lock(&self.bell.stop);
+        if *stop == Stop::Cancel {
+            *stop = Stop::No;
         }
     }
 

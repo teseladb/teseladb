@@ -3,14 +3,21 @@
 use std::rc::Rc;
 
 use teseladb_rel_catalog::lease::{Host, Leases, MAX_SKEW, TTL, Versions};
-use teseladb_rel_core::Oid;
+use teseladb_rel_core::services::SchemaInUse;
+use teseladb_rel_core::{Oid, Txn, states};
 use teseladb_rel_session::node::leases::{
     ClusterLeases, CoreLeases, Leased, next_xid, reserve_xids,
 };
 use teseladb_rel_session::node::{Ask, Peers};
 
+use teseladb_rel_txn::deadlock::{Blocker, Wait};
+use teseladb_rel_txn::locks::{Object, SHARE};
+
 use crate::cluster::TestCluster;
 use crate::{Conn, DB, Nodes, ROOT};
+
+/// The number of the second seat after the first of the cluster.
+const SECOND: u64 = 3;
 
 /// A core with a session in a transaction.
 struct Core {
@@ -121,6 +128,62 @@ fn a_statement_that_waits_for_its_own_change_gives_back_its_older_version() {
     assert!(!core.all_newest(s, DB).unwrap());
     core.leave(s, DB).unwrap();
     assert!(core.all_newest(s, DB).unwrap());
+}
+
+/// Two cores, where the statement of the second runs at the version before the last and waits, as the others see it, for
+/// the transaction of the first, which is about to change the schema again.
+fn circle() -> (Core, Core) {
+    let cluster = TestCluster::new();
+    let peers = Nodes::new();
+    let mut a = Core::new(&cluster.seat(), peers.at(0), 1 << 16);
+    let mut b = Core::new(&cluster.seat(), peers.at(1), 2 << 16);
+    b.leases.start(&mut b.conn.kit.session);
+    let version = b.acquire();
+    a.change(false);
+    a.conn.commit();
+    let xid = a.conn.txns.clone().xid(&mut a.conn.kit.session).unwrap();
+    let schema = b.conn.kit.session.slot::<SchemaInUse>().0.borrow().clone();
+    assert_eq!(schema, [(DB, version)]);
+    cluster.view(SECOND, |v| {
+        v.wait = Some(Wait {
+            object: Object::Transaction { xid },
+            mode: SHARE,
+            on: vec![(Blocker::Xid(xid), false)],
+            since_ms: 1,
+            dying: false,
+            schema,
+        });
+    });
+    (a, b)
+}
+
+#[test]
+fn a_change_and_a_statement_that_wait_for_each_other_are_a_deadlock() {
+    let (mut a, _b) = circle();
+    let before = a.conn.kit.clock.get();
+    let e = a.leases.change(&mut a.conn.kit.session, DB, false).unwrap_err();
+    assert_eq!((e.code, &*e.message), (states::T_R_DEADLOCK_DETECTED, "deadlock detected"));
+    // After `deadlock_timeout` and not when the lease runs out.
+    assert!(a.conn.kit.clock.get() - before < 3_000_000);
+    let detail = e.fields.detail.unwrap();
+    assert!(detail.contains("waits for ShareLock on virtual transaction"), "{detail}");
+}
+
+#[test]
+fn a_change_waits_no_longer_than_lock_timeout() {
+    let (mut a, mut b, _) = two();
+    b.leases.start(&mut b.conn.kit.session);
+    b.acquire();
+    a.change(false);
+    a.conn.commit();
+    let before = a.conn.kit.clock.get();
+    a.conn.kit.session.guc.set("lock_timeout", "200");
+    let e = a.leases.change(&mut a.conn.kit.session, DB, false).unwrap_err();
+    assert_eq!(
+        (e.code, &*e.message),
+        (states::LOCK_NOT_AVAILABLE, "canceling statement due to lock timeout")
+    );
+    assert!((200_000..400_000).contains(&(a.conn.kit.clock.get() - before)));
 }
 
 #[test]

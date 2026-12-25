@@ -2,6 +2,7 @@
 //! service can use another; what it keeps for a session is in a slot of it. A method that waits does so inside.
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::catalog_data::ids::CacheId;
@@ -203,6 +204,11 @@ pub enum WaitPolicy {
     /// Fail.
     Error,
 }
+
+/// The versions of the schemas that the statement of a session works at, by database. The catalogs say them and whoever
+/// waits for another session tells them, so that a change of the schema that waits for this one is seen.
+#[derive(Clone, Debug, Default)]
+pub struct SchemaInUse(pub Rc<RefCell<Vec<(Oid, u64)>>>);
 
 /// The nodes and the sizes of a relation, for the planner.
 #[derive(Clone, Debug, Default)]

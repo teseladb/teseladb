@@ -9,6 +9,7 @@ mod memory;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use teseladb_rel_core::services::SchemaInUse;
 use teseladb_rel_core::{HashMap, Oid, Session, SqlError, SqlResult, states};
 
 use crate::oid_alloc::OidBlock;
@@ -38,6 +39,23 @@ pub trait Host {
     /// Reads the committed version and writes a lease of it for this core, in one transaction. `None` while an exclusive
     /// change has the database closed.
     fn lease(&self, s: &mut Session, database: Oid, expiry: i64) -> SqlResult<Option<u64>>;
+    /// Writes the lease of a version that is in use with another end.
+    fn renew(&self, s: &mut Session, database: Oid, version: u64, expiry: i64) -> SqlResult<()>;
+    /// Waits while something is so because someone works at a version older than `kept`. The host sees whether those wait
+    /// for this session, and how long it may wait.
+    fn wait_while(
+        &self,
+        s: &mut Session,
+        _database: Oid,
+        _kept: u64,
+        still: &mut dyn FnMut(&mut Session) -> SqlResult<bool>,
+    ) -> SqlResult<()> {
+        while still(s)? {
+            s.check()?;
+            s.env().sleep(POLL)?;
+        }
+        Ok(())
+    }
     /// Gives back a lease.
     fn release(&self, s: &mut Session, database: Oid, version: u64) -> SqlResult<()>;
     /// The leases of a database, those of this core too.
@@ -110,7 +128,11 @@ impl Held {
 #[derive(Default)]
 struct Pinned {
     active: bool,
-    versions: Vec<(Oid, u64)>,
+}
+
+/// Those versions, which whoever waits for the session sees too.
+fn in_use(s: &mut Session) -> Rc<RefCell<Vec<(Oid, u64)>>> {
+    s.slot::<SchemaInUse>().0.clone()
 }
 
 /// The leases of a core.
@@ -138,34 +160,37 @@ impl<H: Host> Leases<H> {
     fn ask(&self, s: &mut Session, database: Oid) -> SqlResult<u64> {
         loop {
             s.check()?;
-            // Read before asking: a notice that comes meanwhile makes the lease doubtful.
-            let notices = self.host.notices(database);
-            let expiry = s.env().now() + TTL;
-            let Some(version) = self.host.lease(s, database, expiry)? else {
-                s.env().sleep(POLL)?;
-                continue;
-            };
-            let now = s.env().now();
-            let mut held_by_core = self.held.borrow_mut();
-            // The last change this core was told of before its first lease can be still to commit.
-            let held = held_by_core.entry(database).or_insert_with(|| Held {
-                notices: notices.saturating_sub(1),
-                base: version,
-                ..Held::default()
-            });
-            held.settle(version, notices, now);
-            held.newest = held.newest.max(version);
-            match held.leases.iter_mut().find(|(v, ..)| *v == version) {
-                Some(lease) => lease.1 = expiry,
-                None => held.leases.push((version, expiry, 0)),
-            }
-            held.leases.sort_unstable();
-            drop(held_by_core);
-            self.drop_unused(s, database)?;
-            if expiry > s.env().now() {
+            if let Some(version) = self.ask_once(s, database)? {
                 return Ok(version);
             }
+            s.env().sleep(POLL)?;
         }
+    }
+
+    /// The same without waiting: `None` when the database is closed, or when the lease ended before it was there.
+    fn ask_once(&self, s: &mut Session, database: Oid) -> SqlResult<Option<u64>> {
+        // Read before asking: a notice that comes meanwhile makes the lease doubtful.
+        let notices = self.host.notices(database);
+        let expiry = s.env().now() + TTL;
+        let Some(version) = self.host.lease(s, database, expiry)? else { return Ok(None) };
+        let now = s.env().now();
+        let mut held_by_core = self.held.borrow_mut();
+        // The last change this core was told of before its first lease can be still to commit.
+        let held = held_by_core.entry(database).or_insert_with(|| Held {
+            notices: notices.saturating_sub(1),
+            base: version,
+            ..Held::default()
+        });
+        held.settle(version, notices, now);
+        held.newest = held.newest.max(version);
+        match held.leases.iter_mut().find(|(v, ..)| *v == version) {
+            Some(lease) => lease.1 = expiry,
+            None => held.leases.push((version, expiry, 0)),
+        }
+        held.leases.sort_unstable();
+        drop(held_by_core);
+        self.drop_unused(s, database)?;
+        Ok((expiry > s.env().now()).then_some(version))
     }
 
     /// The version to work at when there is none that is surely the last: the committed one, under the lease there is of
@@ -214,21 +239,42 @@ impl<H: Host> Leases<H> {
 
     /// Ends the statement and gives back what only it used.
     pub fn end(&self, s: &mut Session) -> SqlResult<()> {
-        let databases: Vec<Oid> = s.slot::<Pinned>().versions.iter().map(|p| p.0).collect();
+        let databases: Vec<Oid> = in_use(s).borrow().iter().map(|p| p.0).collect();
         self.unpin(s);
         s.slot::<Pinned>().active = false;
         databases.into_iter().try_for_each(|d| self.drop_unused(s, d))
     }
 
+    /// The statement works at a version from now on. `false` if the core has no lease of it any more: while the statement
+    /// asked for it, the core can have been told of a change and have given back what nobody used yet.
+    fn pin(&self, s: &mut Session, database: Oid, version: u64) -> bool {
+        let mut held = self.held.borrow_mut();
+        let leases = held.get_mut(&database).map(|h| &mut h.leases);
+        let Some(lease) = leases.and_then(|l| l.iter_mut().find(|l| l.0 == version)) else {
+            return false;
+        };
+        lease.2 += 1;
+        in_use(s).borrow_mut().push((database, version));
+        true
+    }
+
     fn unpin(&self, s: &mut Session) {
         let mut held = self.held.borrow_mut();
-        for (database, version) in std::mem::take(&mut s.slot::<Pinned>().versions) {
+        for (database, version) in in_use(s).take() {
             let lease =
                 held.get_mut(&database).and_then(|h| h.leases.iter_mut().find(|l| l.0 == version));
             if let Some(lease) = lease {
                 lease.2 = lease.2.saturating_sub(1);
             }
         }
+    }
+
+    /// The statement is about to wait for the lock of a table: it gives back the versions it works at, so that whoever has
+    /// the lock can change the schema, and works at the newest ones from when it goes on.
+    pub fn let_go(&self, s: &mut Session) -> SqlResult<()> {
+        let databases: Vec<Oid> = in_use(s).borrow().iter().map(|p| p.0).collect();
+        self.unpin(s);
+        databases.into_iter().try_for_each(|d| self.drop_unused(s, d))
     }
 
     /// Fails if a lease the statement runs under ended: it can be reading what others already write in another way.
@@ -239,7 +285,7 @@ impl<H: Host> Leases<H> {
             let lease = held.get(database).and_then(|h| h.leases.iter().find(|l| l.0 == *version));
             lease.is_none_or(|(_, expiry, _)| *expiry <= now)
         };
-        if s.slot::<Pinned>().versions.iter().any(ended) {
+        if in_use(s).borrow().iter().any(ended) {
             return Err(SqlError::new(
                 states::T_R_SERIALIZATION_FAILURE,
                 "could not go on because the lease of the schema of the database expired",
@@ -248,52 +294,82 @@ impl<H: Host> Leases<H> {
         Ok(())
     }
 
-    /// Renews the leases past half their life; the node calls it from time to time. The leases of the versions the
-    /// statements in course run at are renewed too, unless their database is closed.
+    /// Renews the leases past half their life; the node calls it from time to time. Those of the versions the statements in
+    /// course run at are renewed as they are, however old the version is and even with the database closed: a change waits
+    /// for those statements, and only the leases of a node that is gone run out.
     pub fn renew(&self, s: &mut Session) -> SqlResult<()> {
         let limit = s.env().now() + TTL / 2;
+        let mut used = Vec::new();
+        for (database, held) in self.held.borrow().iter() {
+            let due = held.leases.iter().filter(|(_, expiry, users)| *users > 0 && *expiry < limit);
+            used.extend(due.map(|(version, expiry, _)| (*database, *version, *expiry)));
+        }
+        used.into_iter().try_for_each(|lease| self.extend(s, lease))?;
         let old = |held: &Held| held.leases.last().is_some_and(|(_, expiry, _)| *expiry < limit);
         let due: Vec<Oid> =
             self.held.borrow().iter().filter(|(_, h)| old(h)).map(|(d, _)| *d).collect();
-        due.into_iter().try_for_each(|database| self.ask(s, database).map(drop))
+        // One that is closed has its lease from the statement that asks for it.
+        due.into_iter().try_for_each(|database| self.ask_once(s, database).map(drop))
     }
 
+    /// Makes the lease of a version in use last longer. One that ended stays so: a change may not have waited for it.
+    fn extend(&self, s: &mut Session, (database, version, old): (Oid, u64, i64)) -> SqlResult<()> {
+        let now = s.env().now();
+        if old <= now {
+            return Ok(());
+        }
+        let expiry = now + TTL;
+        self.host.renew(s, database, version, expiry)?;
+        // Written after its end, a change may have gone on before it was there.
+        let in_time = s.env().now() < old;
+        let mut held = self.held.borrow_mut();
+        let leases = held.get_mut(&database).map(|h| &mut h.leases);
+        let lease = leases.and_then(|l| l.iter_mut().find(|l| l.0 == version));
+        match lease {
+            Some(lease) => {
+                if in_time {
+                    lease.1 = expiry;
+                }
+                Ok(())
+            }
+            // Its statement ended meanwhile.
+            None => {
+                drop(held);
+                self.host.release(s, database, version)
+            }
+        }
+    }
+
+    /// Waits until no lease of a version older than `kept` is worth anything.
     fn wait(&self, s: &mut Session, database: Oid, kept: u64) -> SqlResult<()> {
-        loop {
+        let mut still = |s: &mut Session| {
             let now = s.env().now();
             let old = |l: &Lease| l.version < kept && l.expiry + MAX_SKEW > now;
-            if !self.host.leases(s, database)?.iter().any(old) {
-                return Ok(());
-            }
-            s.check()?;
-            s.env().sleep(POLL)?;
-        }
+            Ok(self.host.leases(s, database)?.iter().any(old))
+        };
+        self.host.wait_while(s, database, kept, &mut still)
     }
 }
 
 impl<H: Host> Versions for Leases<H> {
     fn acquire(&self, s: &mut Session, database: Oid) -> SqlResult<u64> {
-        let pinned = s.slot::<Pinned>();
-        if let Some((_, version)) = pinned.versions.iter().find(|(d, _)| *d == database) {
+        if let Some((_, version)) = in_use(s).borrow().iter().find(|(d, _)| *d == database) {
             return Ok(*version);
         }
-        let active = pinned.active;
-        let version = match self.valid(database, s.env().now()) {
-            Some(version) => version,
-            None => self.newest(s, database)?,
-        };
-        if active {
-            s.slot::<Pinned>().versions.push((database, version));
-            let mut held = self.held.borrow_mut();
-            let leases = held.entry(database).or_default().leases.iter_mut();
-            leases.filter(|l| l.0 == version).for_each(|l| l.2 += 1);
+        loop {
+            let version = match self.valid(database, s.env().now()) {
+                Some(version) => version,
+                None => self.newest(s, database)?,
+            };
+            if !s.slot::<Pinned>().active || self.pin(s, database, version) {
+                return Ok(version);
+            }
+            s.check()?;
         }
-        Ok(version)
     }
 
     fn held(&self, s: &mut Session, database: Oid) -> u64 {
-        let pinned = &s.slot::<Pinned>().versions;
-        if let Some((_, version)) = pinned.iter().find(|(d, _)| *d == database) {
+        if let Some((_, version)) = in_use(s).borrow().iter().find(|(d, _)| *d == database) {
             return *version;
         }
         self.held.borrow().get(&database).map_or(0, |h| h.newest)

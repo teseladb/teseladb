@@ -7,26 +7,27 @@
 #![cfg_attr(coverage, feature(coverage_attribute))]
 #![forbid(unsafe_code)]
 
-pub mod builder;
 pub mod embed;
 pub mod locales;
 pub mod parse;
 pub mod resbundle;
-pub mod root_elements;
-pub mod rules;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use teseladb_collation::{Ce, LocaleTables, Root, Tables, TailoringData};
+use teseladb_collation::{Ce, LocaleTables, Root, RuleTexts, Tables, TailoringData};
+pub use teseladb_collation::{builder, root_elements, rules};
 
-use crate::builder::Builder;
+use crate::builder::{Builder, RuleSource};
 use crate::root_elements::RootElements;
 
 /// The generated root tables, under the repository.
 pub const OUTPUT: &str = "crates/teseladb-collation/data/uca.bin";
 /// The generated per-locale tables, under the repository.
 pub const LOCALES: &str = "crates/teseladb-collation/data/locales.bin";
+
+/// The generated texts of the rules, under the repository.
+pub const RULES: &str = "crates/teseladb-collation/data/rules.bin";
 
 /// The directory a pinned list downloads into (its `# dest` line) and the text of the list.
 fn pinned(root: &Path, list: &str) -> Result<(PathBuf, String), String> {
@@ -69,11 +70,7 @@ pub fn icu_collations(root: &Path) -> Result<locales::IcuCollations, String> {
 /// The first primary of the Han group: that of the root's script marker `FDD1 x` whose `x` is an
 /// ideograph (ICU's `[last regular]`).
 pub fn han_first_primary(t: &Tables) -> Option<u32> {
-    let ideograph = |cp: u32| t.unified_ideographs.iter().any(|(lo, hi)| (*lo..=*hi).contains(&cp));
-    t.contractions
-        .iter()
-        .find(|(cps, _, _)| cps.len() == 2 && cps[0] == 0xFDD1 && ideograph(cps[1]))
-        .map(|(_, start, _)| t.ces[*start as usize].primary)
+    t.han_first_primary()
 }
 
 /// The tables built from the official files under `root`.
@@ -115,7 +112,7 @@ pub fn build_locales(root: &Path) -> Result<LocaleTables, String> {
         if key == ("root".into(), "standard".into()) || !built.insert(key.clone()) {
             continue;
         }
-        let (_, text) = icu.rules(&key.0, &key.1).expect("a resolved collation has rules");
+        let text = icu.rules(&key.0, &key.1).expect("a resolved collation has rules");
         let t = Builder::new(&base, &elements, &icu, variable_top, han)
             .build(text)
             .map_err(|e| format!("{} {}: {e}", key.0, key.1))?;
@@ -129,10 +126,21 @@ pub fn build_locales(root: &Path) -> Result<LocaleTables, String> {
     Ok(LocaleTables { bundles: icu.model().bundles().clone(), tailorings })
 }
 
+/// What a collation with rules of its own needs beyond the tables: the elements of the root that are no string's, and the
+/// text of the rules of every bundle.
+pub fn build_rule_texts(root: &Path) -> Result<RuleTexts, String> {
+    let (_, homeless) = build_root(root)?;
+    Ok(RuleTexts { homeless, rules: icu_collations(root)?.into_rules() })
+}
+
 /// The collation tables, as the files they are written to.
 fn collation_outputs(root: &Path) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
     let root_tables = build(root)?.to_bytes();
-    Ok(vec![(OUTPUT, root_tables), (LOCALES, build_locales(root)?.to_bytes())])
+    Ok(vec![
+        (OUTPUT, root_tables),
+        (LOCALES, build_locales(root)?.to_bytes()),
+        (RULES, build_rule_texts(root)?.to_bytes()),
+    ])
 }
 
 /// The tables of the embedding tokenizers (026 T064), as the file they are written to.

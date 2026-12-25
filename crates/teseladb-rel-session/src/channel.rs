@@ -310,6 +310,11 @@ impl Channel {
         self.deadlines.set(Deadlines { statement, ..old });
     }
 
+    /// Whether the time of a statement counts.
+    pub fn is_limited(&self) -> bool {
+        self.deadlines.get().statement.is_some()
+    }
+
     /// The statement ended.
     pub fn unlimit_statement(&self) {
         self.deadlines.set(Deadlines { statement: None, ..self.deadlines.get() });

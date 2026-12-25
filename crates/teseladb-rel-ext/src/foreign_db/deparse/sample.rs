@@ -9,10 +9,12 @@ use super::table::{column_name, relation_name};
 /// `BLCKSZ`, of this side.
 const BLOCK: u32 = 8192;
 
-/// `deparseAnalyzeSizeSql`: how many blocks a table has there.
+/// `deparseAnalyzeSizeSql`: how many blocks a table has there. One that is begun counts, as in a server that has whole blocks
+/// all of them are.
 pub fn size_of(s: &mut Session, table: &Relation) -> SqlResult<String> {
     let name = quote_literal(&relation_name(s, table)?);
-    Ok(format!("SELECT pg_catalog.pg_relation_size({name}::pg_catalog.regclass) / {BLOCK}"))
+    let size = format!("pg_catalog.pg_relation_size({name}::pg_catalog.regclass)");
+    Ok(format!("SELECT ({size} + {}) / {BLOCK}", BLOCK - 1))
 }
 
 /// `deparseAnalyzeInfoSql`: what the catalog there says of a table.

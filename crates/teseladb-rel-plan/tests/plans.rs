@@ -92,6 +92,11 @@ fn conflicts() {
 }
 
 #[test]
+fn ranges() {
+    check_all(include_str!("plans/ranges.txt"));
+}
+
+#[test]
 fn windows() {
     check_all(include_str!("plans/windows.txt"));
 }

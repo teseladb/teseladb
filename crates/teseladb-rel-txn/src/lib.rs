@@ -11,5 +11,6 @@ pub mod sequence;
 pub mod service;
 pub mod shared;
 pub mod snapshot;
+mod stall;
 pub mod xact;
 pub mod xid;

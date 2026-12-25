@@ -8,7 +8,7 @@ use teseladb_rel_core::{Oid, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::hooks::CommandTag;
 use teseladb_rel_nodes::{CmdType, Node};
 use teseladb_rel_parse::analyze::state::ParseState;
-use teseladb_rel_parse::analyze::statement::sub_analyze;
+use teseladb_rel_parse::analyze::statement::transform;
 
 use super::{Parameters, invalid};
 use crate::sql_fn::names::ParseInfo;
@@ -101,7 +101,7 @@ fn analyze(
     let one = |s: &mut Session, statement: &Node| -> SqlResult<Node> {
         let hooks = Some(info.clone() as _);
         let mut p = ParseState { text: Some(written.text), hooks, ..ParseState::default() };
-        let query = sub_analyze(s, &mut p, statement.clone(), None, false, true)?;
+        let query = transform(s, &mut p, statement.clone())?;
         if query.command_type == CmdType::CmdUtility {
             let of = s.slot::<CommandTag>().0;
             let tag = query.utility_stmt.as_ref().map_or("", of);

@@ -1,10 +1,11 @@
 //! The end of the analysis. The trees themselves are compared with those of the reference in `tests/analysed_trees.rs`.
 
 use teseladb_rel_core::{Session, SqlResult};
-use teseladb_rel_nodes::Query;
 use teseladb_rel_nodes::pipeline::ParamTypes;
+use teseladb_rel_nodes::{CmdType, Query};
 
-use super::analyze;
+use super::{analyze, sub_analyze, transform};
+use crate::analyze::state::ParseState;
 use crate::analyze::testing::kit;
 use crate::jumble::{JumbleState, QueryIds};
 use crate::parse;
@@ -45,4 +46,19 @@ fn a_query_has_no_identifier_if_nobody_wants_it() {
     assert_eq!(analyze_all(s, "select 1")[0].query_id, 0);
     s.guc.set("compute_query_id", "on");
     assert_ne!(analyze_all(s, "select 1")[0].query_id, 0);
+}
+
+#[test]
+fn only_a_statement_of_its_own_changes_data_in_its_with() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    // The body of a function can have it, and what is inside another statement cannot.
+    let text = "with u as (delete from pg_am returning oid) select oid from u";
+    let raw = parse(s, text).unwrap().remove(0).stmt.unwrap();
+    let state = || ParseState { text: Some(text), ..ParseState::default() };
+    let query = transform(s, &mut state(), raw.clone()).unwrap();
+    assert!(query.command_type == CmdType::CmdSelect && query.has_modifying_cte);
+    let error = sub_analyze(s, &mut state(), raw, None, false, true).unwrap_err();
+    let message = "WITH clause containing a data-modifying statement must be at the top level";
+    assert_eq!(error.message, message);
 }

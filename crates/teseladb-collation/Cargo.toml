@@ -12,3 +12,4 @@ workspace = true
 
 [dependencies]
 teseladb-bson = { workspace = true }
+teseladb-deflate = { workspace = true }

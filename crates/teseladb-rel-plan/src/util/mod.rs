@@ -26,6 +26,7 @@ pub mod partprune;
 pub mod placeholder;
 pub mod plancat;
 pub mod predtest;
+mod range_support;
 pub mod relnode;
 pub mod replace;
 pub mod restrict;

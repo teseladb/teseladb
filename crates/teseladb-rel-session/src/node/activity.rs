@@ -7,11 +7,10 @@ use std::rc::Rc;
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::hooks::StatementContext;
 
+use super::waits::while_so;
 use super::{Activity, Answer, Ask, Command, PROGRESS, Peers, Progress, Slot, State, peers};
 use crate::channel;
 
-/// How long to sleep between two looks at the others.
-const POLL: u64 = 10_000;
 /// `track_activity_query_size` when it is not set.
 const QUERY_SIZE: i64 = 1024;
 
@@ -206,10 +205,14 @@ pub(crate) fn wait_for_those(
         |a: &Activity| a.backend != me && a.database == database && a.transaction != 0 && meets(a);
     let mut waits: Vec<(i32, u32)> =
         all(&peers)?.iter().filter(|a| meets(a)).map(|a| (a.backend, a.transactions)).collect();
-    while !waits.is_empty() {
-        s.env().sleep(POLL)?;
+    if waits.is_empty() {
+        return Ok(());
+    }
+    let first = waits.clone();
+    let mut still = |_: &mut Session| {
         let now = all(&peers)?;
         waits.retain(|w| now.iter().any(|a| (a.backend, a.transactions) == *w && meets(a)));
-    }
-    Ok(())
+        Ok(!waits.is_empty())
+    };
+    while_so(s, &|v| first.contains(&v.virtual_xid), &mut still)
 }

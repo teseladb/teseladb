@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
+use teseladb_unicodegen::builder::RuleSource;
 use teseladb_unicodegen::locales::{Bundle, IcuCollations};
 
 fn bundle(default: Option<&str>, types: &[&str]) -> Bundle {
@@ -46,7 +47,8 @@ fn defaults_and_types_come_from_the_nearest_bundle_that_has_them() {
     assert!(!icu.accepts(""));
     let r = icu.resolve("xx@collation=none");
     assert_eq!((r.valid.as_str(), r.collation.as_str()), ("xx", "phone"));
-    assert_eq!(icu.rules("xx_YY", "trad"), Some(("xx", "&trad<x")));
+    assert_eq!(icu.rules("xx_YY", "trad"), Some("&trad<x"));
+    assert_eq!(icu.model().owner("xx_YY", "trad"), Some("xx"));
     assert_eq!(icu.rules("xx", "none"), None);
     assert_eq!(
         icu.accepted(),

@@ -8,12 +8,13 @@
 //! which point at nodes in the meantime, take them. The weights differ from ICU's bytes but keep
 //! its order: tailored weights stay between the same root weights (`CollationRootElements`).
 
-use teseladb_collation::{
+use std::fmt;
+
+use crate::{
     Alternate, COMMON_WEIGHT16, CaseFirst as CollationCaseFirst, Ce,
     MaxVariable as CollationMaxVariable, Root, Settings, Strength, Tailored, elements,
 };
 
-use crate::locales::IcuCollations;
 use crate::root_elements::{
     BEFORE_WEIGHT16, FIRST_TRAILING_PRIMARY, LAST_COMMON_SECONDARY, ONLY_TERTIARY, RootElements,
     SECONDARY_BOUNDARY, TERTIARY_BOUNDARY,
@@ -28,6 +29,48 @@ const CASE_MASK: u16 = 0xC000;
 /// At most this many elements per mapping, as in ICU.
 const MAX_EXPANSION: usize = 31;
 const ZERO: Ce = Ce { primary: 0, secondary: 0, tertiary: 0 };
+
+/// Where the rules of an `[import]` are.
+pub trait RuleSource {
+    /// The rules of a collation type for a locale: those of the first bundle that has them, from the locale up.
+    fn rules(&self, locale: &str, collation: &str) -> Option<&str>;
+}
+
+/// Why some rules give no collation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildError {
+    /// The name ICU gives the error.
+    pub name: &'static str,
+    /// What is not right.
+    pub reason: String,
+}
+
+impl BuildError {
+    pub(crate) fn invalid(reason: impl Into<String>) -> BuildError {
+        BuildError { name: "U_INVALID_FORMAT_ERROR", reason: reason.into() }
+    }
+
+    pub(crate) fn argument(reason: impl Into<String>) -> BuildError {
+        BuildError { name: "U_ILLEGAL_ARGUMENT_ERROR", reason: reason.into() }
+    }
+
+    fn unsupported(reason: &str) -> BuildError {
+        BuildError { name: "U_UNSUPPORTED_ERROR", reason: reason.into() }
+    }
+
+    fn no_room(level: &str) -> BuildError {
+        let reason = format!("{level} tailoring gap too small");
+        BuildError { name: "U_BUFFER_OVERFLOW_ERROR", reason }
+    }
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.reason, self.name)
+    }
+}
+
+impl std::error::Error for BuildError {}
 
 /// A built tailoring: its settings, its mappings (context, NFD string and elements) and the code
 /// points whose root contractions and contexts it turns off.
@@ -110,11 +153,11 @@ fn tertiary_from_index(i: u32) -> u32 {
 }
 
 /// `count` weights spread strictly between `lower` and `limit`.
-fn spread(lower: u32, limit: u32, count: usize, what: &str) -> Result<Vec<u32>, String> {
+fn spread(lower: u32, limit: u32, count: usize, what: &str) -> Result<Vec<u32>, BuildError> {
     let count = u64::try_from(count).expect("fits");
     let gap = u64::from(limit).saturating_sub(u64::from(lower));
     if gap <= count {
-        return Err(format!("{what} tailoring gap too small"));
+        return Err(BuildError::no_room(what));
     }
     let step = gap / (count + 1);
     let at = |i: u64| u32::try_from(u64::from(lower) + step * i).expect("below the limit");
@@ -125,7 +168,7 @@ fn spread(lower: u32, limit: u32, count: usize, what: &str) -> Result<Vec<u32>, 
 pub struct Builder<'a> {
     root: &'a Root,
     elements: &'a RootElements,
-    icu: &'a IcuCollations,
+    source: &'a dyn RuleSource,
     variable_top: u32,
     han_first_primary: u32,
     nodes: Vec<Node>,
@@ -137,19 +180,19 @@ pub struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    /// A builder over the root `root`, its elements, the ICU bundles for `[import]`, the root's
+    /// A builder over the root `root`, its elements, where the rules of an `[import]` are, the root's
     /// variable top and the first primary of the Han group (ICU's `[last regular]`).
     pub fn new(
         root: &'a Root,
         elements: &'a RootElements,
-        icu: &'a IcuCollations,
+        source: &'a dyn RuleSource,
         variable_top: u32,
         han_first_primary: u32,
     ) -> Builder<'a> {
         Builder {
             root,
             elements,
-            icu,
+            source,
             variable_top,
             han_first_primary,
             nodes: Vec::new(),
@@ -162,7 +205,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Builds the tailoring of `rules`.
-    pub fn build(mut self, rules: &str) -> Result<Tailoring, String> {
+    pub fn build(mut self, rules: &str) -> Result<Tailoring, BuildError> {
         self.parse(rules, 0)?;
         let finals = self.make_tailored_ces()?;
         self.data.map_own(|ce| {
@@ -179,17 +222,18 @@ impl<'a> Builder<'a> {
         Ok(Tailoring { settings: self.settings, mappings, suppressed: self.suppressed })
     }
 
-    fn parse(&mut self, text: &str, depth: usize) -> Result<(), String> {
+    fn parse(&mut self, text: &str, depth: usize) -> Result<(), BuildError> {
         if depth > 8 {
-            return Err("[import] nested too deeply".into());
+            return Err(BuildError::invalid("[import] nested too deeply"));
         }
-        for rule in rules::parse(text).map_err(|e| e.0)? {
+        for rule in rules::parse(text).map_err(|e| BuildError::invalid(e.0))? {
             match rule {
                 Rule::Setting(Setting::Import { locale, collation }) => {
-                    let (_, imported) = self
-                        .icu
-                        .rules(&locale, &collation)
-                        .ok_or_else(|| format!("[import {locale} {collation}]: no such rules"))?;
+                    let imported =
+                        self.source.rules(&locale, &collation).ok_or_else(|| BuildError {
+                            name: "U_MISSING_RESOURCE_ERROR",
+                            reason: format!("[import {locale} {collation}]: no such rules"),
+                        })?;
                     self.parse(imported, depth + 1)?;
                 }
                 Rule::Setting(s) => self.setting(s),
@@ -236,14 +280,16 @@ impl<'a> Builder<'a> {
         self.ces[n - 1] = ce;
     }
 
-    fn add_reset(&mut self, before: Option<Level>, target: Target) -> Result<(), String> {
+    fn add_reset(&mut self, before: Option<Level>, target: Target) -> Result<(), BuildError> {
         match target {
             Target::Anchor(a) => self.ces = vec![self.special_reset(a)?],
             Target::Text(s) => {
                 let nfd = self.nfd(&s);
                 self.ces = elements(&self.data, &nfd);
                 if self.ces.len() > MAX_EXPANSION {
-                    return Err("reset position maps to too many collation elements".into());
+                    return Err(BuildError::argument(
+                        "reset position maps to too many collation elements",
+                    ));
                 }
             }
         }
@@ -261,10 +307,12 @@ impl<'a> Builder<'a> {
         if strength == Level::Primary {
             let p = node.weight;
             if p == 0 {
-                return Err("reset primary-before ignorable not possible".into());
+                return Err(BuildError::unsupported("reset primary-before ignorable not possible"));
             }
             if p <= self.elements.first_primary() {
-                return Err("reset primary-before first non-ignorable not supported".into());
+                return Err(BuildError::unsupported(
+                    "reset primary-before first non-ignorable not supported",
+                ));
             }
             // ICU also refuses the primary before `[first trailing]`, which no rule reaches here:
             // no string maps to it, and the anchor moves on to U+FFFD while nothing follows it.
@@ -283,7 +331,9 @@ impl<'a> Builder<'a> {
         node = self.nodes[index];
         if node.strength == strength {
             if node.weight == 0 {
-                return Err("reset before an ignorable weight not possible".into());
+                return Err(BuildError::unsupported(
+                    "reset before an ignorable weight not possible",
+                ));
             }
             let w = u32::from(self.weight16_before(index, strength));
             let previous_index = node.prev;
@@ -342,7 +392,7 @@ impl<'a> Builder<'a> {
     }
 
     /// The element of an anchor (ICU's `getSpecialResetPosition`).
-    fn special_reset(&mut self, anchor: Anchor) -> Result<Ce, String> {
+    fn special_reset(&mut self, anchor: Anchor) -> Result<Ce, BuildError> {
         let common = |p| Ce { primary: p, secondary: COMMON_WEIGHT16, tertiary: COMMON_WEIGHT16 };
         let element = |(p, s, t): (u32, u16, u16)| Ce { primary: p, secondary: s, tertiary: t };
         let mut strength = Level::Primary;
@@ -418,12 +468,16 @@ impl<'a> Builder<'a> {
                 element(self.elements.first_ce_with_primary_at_least(self.han_first_primary))
             }
             Anchor::FirstImplicit => elements(self.root, &[0x4E00])[0],
-            Anchor::LastImplicit => return Err("reset to [last implicit] not supported".into()),
+            Anchor::LastImplicit => {
+                return Err(BuildError::unsupported("reset to [last implicit] not supported"));
+            }
             Anchor::FirstTrailing => {
                 boundary = true;
                 common(FIRST_TRAILING_PRIMARY)
             }
-            Anchor::LastTrailing => return Err("LDML forbids tailoring to U+FFFF".into()),
+            Anchor::LastTrailing => {
+                return Err(BuildError::argument("LDML forbids tailoring to U+FFFF"));
+            }
         };
         let mut index = self.find_or_insert_node_for_root_ce(ce, strength);
         let mut node = self.nodes[index];
@@ -466,29 +520,33 @@ impl<'a> Builder<'a> {
         prefix: &str,
         text: &str,
         extension: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), BuildError> {
         let nfd = self.nfd(text);
         if nfd.len() >= 2 {
             if is_jamo_l(nfd[0]) || is_jamo_v(nfd[0]) {
-                return Err(
-                    "contractions starting with conjoining Jamo L or V not supported".into()
-                );
+                return Err(BuildError::unsupported(
+                    "contractions starting with conjoining Jamo L or V not supported",
+                ));
             }
             let (last, before_last) = (nfd[nfd.len() - 1], nfd[nfd.len() - 2]);
             if is_jamo_l(last) || (is_jamo_v(last) && is_jamo_l(before_last)) {
-                return Err(
-                    "contractions ending with conjoining Jamo L or L+V not supported".into()
-                );
+                return Err(BuildError::unsupported(
+                    "contractions ending with conjoining Jamo L or L+V not supported",
+                ));
             }
         }
         if strength != Level::Identical {
             let index = self.find_or_insert_node_for_ces(strength)?;
             let ce = *self.ces.last().expect("at least one element");
             if strength == Level::Primary && !is_temp(ce) && ce.primary == 0 {
-                return Err("tailoring primary after ignorables not supported".into());
+                return Err(BuildError::unsupported(
+                    "tailoring primary after ignorables not supported",
+                ));
             }
             if strength == Level::Quaternary && ce == ZERO {
-                return Err("tailoring quaternary after tertiary ignorables not supported".into());
+                return Err(BuildError::unsupported(
+                    "tailoring quaternary after tertiary ignorables not supported",
+                ));
             }
             let index = self.insert_tailored_node_after(index, strength);
             self.set_last_ce(temp(index, strength_of(ce).min(strength)));
@@ -499,7 +557,9 @@ impl<'a> Builder<'a> {
             let more = elements(&self.data, &self.nfd(extension));
             self.ces.extend(more);
             if self.ces.len() > MAX_EXPANSION {
-                return Err("extension string adds too many collation elements".into());
+                return Err(BuildError::argument(
+                    "extension string adds too many collation elements",
+                ));
             }
         }
         let prefix = self.nfd(prefix);
@@ -548,7 +608,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn find_or_insert_node_for_ces(&mut self, strength: Level) -> Result<usize, String> {
+    fn find_or_insert_node_for_ces(&mut self, strength: Level) -> Result<usize, BuildError> {
         let ce = loop {
             match self.ces.last() {
                 None => {
@@ -565,7 +625,9 @@ impl<'a> Builder<'a> {
             return Ok(temp_index(ce));
         }
         if (0xE5..=0xE6).contains(&(ce.primary >> 24)) {
-            return Err("tailoring relative to an unassigned code point not supported".into());
+            return Err(BuildError::unsupported(
+                "tailoring relative to an unassigned code point not supported",
+            ));
         }
         Ok(self.find_or_insert_node_for_root_ce(ce, strength))
     }
@@ -698,7 +760,7 @@ impl<'a> Builder<'a> {
     }
 
     /// The final element of every tailored node (ICU's `makeTailoredCEs`).
-    fn make_tailored_ces(&self) -> Result<Vec<Ce>, String> {
+    fn make_tailored_ces(&self) -> Result<Vec<Ce>, BuildError> {
         let mut finals = vec![ZERO; self.nodes.len()];
         for &root_index in &self.root_primary_indexes {
             let mut w = Weights::new(self.nodes[root_index].weight);
@@ -784,12 +846,12 @@ impl Weights {
         Ce { primary: self.p, secondary: u16::try_from(self.s).expect("16 bits"), tertiary }
     }
 
-    fn step(&mut self, b: &Builder<'_>, node: Node, next: usize) -> Result<(), String> {
+    fn step(&mut self, b: &Builder<'_>, node: Node, next: usize) -> Result<(), BuildError> {
         let common = u32::from(COMMON_WEIGHT16);
         match node.strength {
             Level::Quaternary => {
                 if self.q == 3 {
-                    return Err("quaternary tailoring gap too small".into());
+                    return Err(BuildError::no_room("quaternary"));
                 }
                 self.q += 1;
                 return Ok(());

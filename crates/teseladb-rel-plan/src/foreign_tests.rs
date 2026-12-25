@@ -1,6 +1,6 @@
 //! The plans of a wrapper that reads half of each table and can do everything in its place.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use teseladb_rel_catalog::forms::{Form, PgTrigger};
@@ -8,8 +8,9 @@ use teseladb_rel_core::ids::{pg_class, pg_trigger, pg_type as t};
 use teseladb_rel_core::trigger::TriggerOp;
 use teseladb_rel_core::{Oid, Relation, Row, SqlResult};
 use teseladb_rel_nodes::{
-    Alias, CmdType, ForeignScan, FromExpr, JoinType, ModifyTable, Node, Query, RTEKind,
-    RTEPermissionInfo, RangeTblEntry, RangeTblRef, Scan, SetOperation, SetOperationStmt, Var,
+    Alias, CmdType, ForeignScan, FromExpr, JoinType, ModifyTable, Node, Param, ParamKind, Query,
+    RTEKind, RTEPermissionInfo, RangeTblEntry, RangeTblRef, Scan, SetOperation, SetOperationStmt,
+    SubLink, SubLinkType, Var,
 };
 
 use crate::foreign::{
@@ -34,6 +35,8 @@ struct Half {
     direct: Cell<bool>,
     /// Whether its rows can be asked for before they are needed.
     early: Cell<bool>,
+    /// The joins it was asked for.
+    joins: RefCell<Vec<JoinType>>,
 }
 
 fn costs(rows: f64, total_cost: f64) -> ForeignCosts {
@@ -90,6 +93,7 @@ impl ForeignPlanner for Half {
         root: RootId,
         join: &ForeignJoin<'_>,
     ) -> SqlResult<()> {
+        self.joins.borrow_mut().push(join.jointype);
         if !self.whole.get() || join.jointype != JoinType::JoinInner {
             return Ok(());
         }
@@ -254,6 +258,35 @@ fn a_join_and_its_aggregates_can_be_done_there() {
     // What it gives are the columns of its own list.
     assert_eq!(show_first(&scan.scan.plan.targetlist), "-3.1");
     assert_eq!(show_first(&scan.fdw_scan_tlist), "1.1");
+}
+
+#[test]
+fn a_wrapper_knows_of_the_side_that_has_to_have_no_repeated_rows() {
+    let (mut one, half) = far();
+    half.whole.set(true);
+    let given = Param {
+        paramkind: ParamKind::ParamSublink,
+        paramid: 1,
+        paramtype: t::INT4OID,
+        paramtypmod: -1,
+        ..Param::default()
+    };
+    let link = SubLink {
+        sub_link_type: SubLinkType::AnySublink,
+        testexpr: Some(op(EQ, t::BOOLOID, col(2), given.into())),
+        subselect: Some(Node::Query(Box::new(over(one.select(vec![col(2)], vec![]))))),
+        ..SubLink::default()
+    };
+    let mut query = over(one.select(vec![col(1)], vec![Node::SubLink(Box::new(link))]));
+    query.has_sub_links = true;
+    let plan = one.explain(query);
+    let asked = half.joins.borrow();
+    for kind in [JoinType::JoinSemi, JoinType::JoinUniqueInner, JoinType::JoinUniqueOuter] {
+        assert!(asked.contains(&kind), "{asked:?}");
+    }
+    // As an inner join it would be done there, with the rows that are repeated.
+    assert!(!asked.contains(&JoinType::JoinInner), "{asked:?}");
+    assert!(!plan.starts_with("ForeignScan"), "{plan}");
 }
 
 fn show_first(list: &[Node]) -> String {

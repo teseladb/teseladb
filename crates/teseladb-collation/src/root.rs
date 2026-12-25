@@ -37,12 +37,15 @@ pub struct Root {
     groups: Vec<(u32, Vec<String>)>,
 }
 
+/// The committed tables as the generator wrote them.
+pub(crate) fn tables() -> Tables {
+    Tables::from_bytes(DATA).expect("the tables the generator wrote")
+}
+
 /// The root collation of the committed tables.
 pub fn root() -> &'static Root {
     static ROOT: OnceLock<Root> = OnceLock::new();
-    ROOT.get_or_init(|| {
-        Root::new(Tables::from_bytes(DATA).expect("the tables the generator wrote"))
-    })
+    ROOT.get_or_init(|| Root::new(tables()))
 }
 
 impl Root {

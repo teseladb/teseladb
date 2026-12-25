@@ -42,6 +42,15 @@ fn insecure() -> Access {
     Access { insecure: true, ..Access::default() }
 }
 
+/// Asks to cancel the statement of a session from a connection of its own, which gets no answer.
+fn cancel(node: &Node, (process_id, secret_key): (i32, i32)) {
+    let mut socket = TcpStream::connect(node.rel_addrs()[0]).unwrap();
+    let mut bytes = Vec::new();
+    Initial::Cancel { process_id, secret_key }.write(&mut bytes);
+    socket.write_all(&bytes).unwrap();
+    assert_eq!(socket.read(&mut [0; 16]).unwrap_or(0), 0, "it gets no answer");
+}
+
 struct Client {
     socket: TcpStream,
     bytes: Vec<u8>,
@@ -182,14 +191,24 @@ fn a_cancellation_stops_the_statement_of_its_key_alone() {
     std::thread::sleep(Duration::from_millis(300));
     let (process_id, secret) = client.key;
     for secret_key in [secret ^ 1, secret] {
-        let mut socket = TcpStream::connect(node.rel_addrs()[0]).unwrap();
-        let mut bytes = Vec::new();
-        Initial::Cancel { process_id, secret_key }.write(&mut bytes);
-        socket.write_all(&bytes).unwrap();
-        assert_eq!(socket.read(&mut [0; 16]).unwrap_or(0), 0, "it gets no answer");
+        cancel(&node, (process_id, secret_key));
     }
     assert_eq!(state(&client.answer()).as_deref(), Some("57014"));
     assert_eq!(first_values(&client.query("select 1")), ["1"]);
+    node.stop();
+}
+
+#[test]
+fn a_cancellation_that_comes_between_two_statements_stops_neither() {
+    let node = start(insecure(), 100);
+    let mut client = Client::new(&node);
+    assert_eq!(first_values(&client.query("select 1")), ["1"]);
+    cancel(&node, client.key);
+    // It goes from the shard of its connection to that of the session.
+    std::thread::sleep(Duration::from_millis(300));
+    let answer = client.query("select pg_sleep(0.1), 2");
+    assert_eq!(state(&answer), None, "{answer:?}");
+    assert_eq!(first_values(&answer).len(), 1);
     node.stop();
 }
 

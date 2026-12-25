@@ -1,0 +1,2097 @@
+> SET timezone = 'PST8PDT'
+[SET]
+
+> CREATE EXTENSION @wrapper@
+[CREATE EXTENSION]
+
+> CREATE SERVER testserver1 FOREIGN DATA WRAPPER @wrapper@
+[CREATE SERVER]
+
+> CREATE SERVER loopback FOREIGN DATA WRAPPER @wrapper@
+> 	OPTIONS (host '127.0.0.1', dbname 'fdw029v', port '5519')
+[CREATE SERVER]
+
+> CREATE SERVER loopback2 FOREIGN DATA WRAPPER @wrapper@
+> 	OPTIONS (host '127.0.0.1', dbname 'fdw029v', port '5519')
+[CREATE SERVER]
+
+> CREATE SERVER loopback3 FOREIGN DATA WRAPPER @wrapper@
+> 	OPTIONS (host '127.0.0.1', dbname 'fdw029v', port '5519')
+[CREATE SERVER]
+
+> CREATE USER MAPPING FOR public SERVER testserver1
+> 	OPTIONS (user 'value', password 'value')
+[CREATE USER MAPPING]
+
+> CREATE USER MAPPING FOR CURRENT_USER SERVER loopback OPTIONS (user 'ref')
+[CREATE USER MAPPING]
+
+> CREATE USER MAPPING FOR CURRENT_USER SERVER loopback2 OPTIONS (user 'ref')
+[CREATE USER MAPPING]
+
+> CREATE USER MAPPING FOR public SERVER loopback3 OPTIONS (user 'ref')
+[CREATE USER MAPPING]
+
+> CREATE TYPE user_enum AS ENUM ('foo', 'bar', 'buz')
+[CREATE TYPE]
+
+> CREATE SCHEMA "S 1"
+[CREATE SCHEMA]
+
+> CREATE TABLE "S 1"."T 1" (
+> 	"C 1" int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	c4 timestamptz,
+> 	c5 timestamp,
+> 	c6 varchar(10),
+> 	c7 char(10),
+> 	c8 user_enum,
+> 	CONSTRAINT t1_pkey PRIMARY KEY ("C 1")
+> )
+[CREATE TABLE]
+
+> CREATE TABLE "S 1"."T 2" (
+> 	c1 int NOT NULL,
+> 	c2 text,
+> 	CONSTRAINT t2_pkey PRIMARY KEY (c1)
+> )
+[CREATE TABLE]
+
+> CREATE TABLE "S 1"."T 3" (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	CONSTRAINT t3_pkey PRIMARY KEY (c1)
+> )
+[CREATE TABLE]
+
+> CREATE TABLE "S 1"."T 4" (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	CONSTRAINT t4_pkey PRIMARY KEY (c1)
+> )
+[CREATE TABLE]
+
+> ALTER TABLE "S 1"."T 1" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> ALTER TABLE "S 1"."T 2" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> ALTER TABLE "S 1"."T 3" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> ALTER TABLE "S 1"."T 4" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> INSERT INTO "S 1"."T 1"
+> 	SELECT id,
+> 	       id % 10,
+> 	       to_char(id, 'FM00000'),
+> 	       '1970-01-01'::timestamptz + ((id % 100) || ' days')::interval,
+> 	       '1970-01-01'::timestamp + ((id % 100) || ' days')::interval,
+> 	       id % 10,
+> 	       id % 10,
+> 	       'foo'::user_enum
+> 	FROM generate_series(1, 1000) id
+[INSERT 0 1000]
+
+> INSERT INTO "S 1"."T 2"
+> 	SELECT id,
+> 	       'AAA' || to_char(id, 'FM000')
+> 	FROM generate_series(1, 100) id
+[INSERT 0 100]
+
+> INSERT INTO "S 1"."T 3"
+> 	SELECT id,
+> 	       id + 1,
+> 	       'AAA' || to_char(id, 'FM000')
+> 	FROM generate_series(1, 100) id
+[INSERT 0 100]
+
+> DELETE FROM "S 1"."T 3" WHERE c1 % 2 != 0
+[DELETE 50]
+
+> INSERT INTO "S 1"."T 4"
+> 	SELECT id,
+> 	       id + 1,
+> 	       'AAA' || to_char(id, 'FM000')
+> 	FROM generate_series(1, 100) id
+[INSERT 0 100]
+
+> DELETE FROM "S 1"."T 4" WHERE c1 % 3 != 0
+[DELETE 67]
+
+> ANALYZE "S 1"."T 1"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> ANALYZE "S 1"."T 2"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> ANALYZE "S 1"."T 3"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> ANALYZE "S 1"."T 4"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> CREATE FOREIGN TABLE ft1 (
+> 	c0 int,
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	c4 timestamptz,
+> 	c5 timestamp,
+> 	c6 varchar(10),
+> 	c7 char(10) default 'ft1',
+> 	c8 user_enum
+> ) SERVER loopback
+[CREATE FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft1 DROP COLUMN c0
+[ALTER FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft2 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	cx int,
+> 	c3 text,
+> 	c4 timestamptz,
+> 	c5 timestamp,
+> 	c6 varchar(10),
+> 	c7 char(10) default 'ft2',
+> 	c8 user_enum
+> ) SERVER loopback
+[CREATE FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft2 DROP COLUMN cx
+[ALTER FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft4 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback OPTIONS (schema_name 'S 1', table_name 'T 3')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft5 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback OPTIONS (schema_name 'S 1', table_name 'T 4')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft6 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback2 OPTIONS (schema_name 'S 1', table_name 'T 4')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft7 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback3 OPTIONS (schema_name 'S 1', table_name 'T 4')
+[CREATE FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft1 OPTIONS (schema_name 'S 1', table_name 'T 1')
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft2 OPTIONS (schema_name 'S 1', table_name 'T 1')
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft1 ALTER COLUMN c1 OPTIONS (column_name 'C 1')
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft2 ALTER COLUMN c1 OPTIONS (column_name 'C 1')
+[ALTER FOREIGN TABLE]
+
+> ANALYZE ft1
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 1]
+
+> ALTER FOREIGN TABLE ft2 OPTIONS (use_remote_estimate 'true')
+[ALTER FOREIGN TABLE]
+
+> create table loc1 (f1 serial, f2 text)
+[CREATE TABLE]
+
+> alter table loc1 set (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> create foreign table rem1 (f1 serial, f2 text)
+>   server loopback options(table_name 'loc1')
+[CREATE FOREIGN TABLE]
+
+> select pg_catalog.setval('rem1_f1_seq', 10, false)
+setval
+10
+[SELECT 1]
+
+> insert into loc1(f2) values('hi')
+[INSERT 0 1]
+
+> insert into rem1(f2) values('hi remote')
+[INSERT 0 1]
+
+> insert into loc1(f2) values('bye')
+[INSERT 0 1]
+
+> insert into rem1(f2) values('bye remote')
+[INSERT 0 1]
+
+> select * from loc1
+f1|f2
+1|hi
+10|hi remote
+2|bye
+11|bye remote
+[SELECT 4]
+
+> select * from rem1
+f1|f2
+1|hi
+10|hi remote
+2|bye
+11|bye remote
+[SELECT 4]
+
+> create table gloc1 (
+>   a int,
+>   b int generated always as (a * 2) stored,
+>   c int
+> )
+[CREATE TABLE]
+
+> alter table gloc1 set (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> create foreign table grem1 (
+>   a int,
+>   b int generated always as (a * 2) stored,
+>   c int generated always as (a * 3) virtual
+> ) server loopback options(table_name 'gloc1')
+[CREATE FOREIGN TABLE]
+
+> explain (verbose, costs off)
+> insert into grem1 (a) values (1), (2)
+QUERY PLAN
+Insert on public.grem1
+  Remote SQL: INSERT INTO public.gloc1(a, b, c) VALUES ($1, DEFAULT, DEFAULT)
+  Batch Size: 1
+  ->  Values Scan on "*VALUES*"
+        Output: "*VALUES*".column1, NULL::integer, NULL::integer
+[EXPLAIN]
+
+> insert into grem1 (a) values (1), (2)
+[INSERT 0 2]
+
+> explain (verbose, costs off)
+> update grem1 set a = 22 where a = 2
+QUERY PLAN
+Update on public.grem1
+  Remote SQL: UPDATE public.gloc1 SET a = $2, b = DEFAULT, c = DEFAULT WHERE ctid = $1
+  ->  Foreign Scan on public.grem1
+        Output: 22, ctid, grem1.*
+        Remote SQL: SELECT a, b, c, ctid FROM public.gloc1 WHERE ((a = 2)) FOR UPDATE
+[EXPLAIN]
+
+> update grem1 set a = 22 where a = 2
+[UPDATE 1]
+
+> select * from gloc1
+a|b|c
+1|2|null
+22|44|null
+[SELECT 2]
+
+> select * from grem1
+a|b|c
+1|2|3
+22|44|66
+[SELECT 2]
+
+> delete from grem1
+[DELETE 2]
+
+> select * from gloc1
+a|b|c
+[SELECT 0]
+
+> select * from grem1
+a|b|c
+[SELECT 0]
+
+> delete from grem1
+[DELETE 0]
+
+> alter server loopback options (add batch_size '10')
+[ALTER SERVER]
+
+> explain (verbose, costs off)
+> insert into grem1 (a) values (1), (2)
+QUERY PLAN
+Insert on public.grem1
+  Remote SQL: INSERT INTO public.gloc1(a, b, c) VALUES ($1, DEFAULT, DEFAULT)
+  Batch Size: 10
+  ->  Values Scan on "*VALUES*"
+        Output: "*VALUES*".column1, NULL::integer, NULL::integer
+[EXPLAIN]
+
+> insert into grem1 (a) values (1), (2)
+[INSERT 0 2]
+
+> select * from gloc1
+a|b|c
+1|2|null
+2|4|null
+[SELECT 2]
+
+> select * from grem1
+a|b|c
+1|2|3
+2|4|6
+[SELECT 2]
+
+> delete from grem1
+[DELETE 2]
+
+> create table tab_batch_local (id int, data text)
+[CREATE TABLE]
+
+> insert into tab_batch_local select i, 'test'|| i from generate_series(1, 45) i
+[INSERT 0 45]
+
+> create table tab_batch_sharded (id int, data text) partition by hash(id)
+[CREATE TABLE]
+
+> create table tab_batch_sharded_p0 partition of tab_batch_sharded
+>   for values with (modulus 2, remainder 0)
+[CREATE TABLE]
+
+> create table tab_batch_sharded_p1_remote (id int, data text)
+[CREATE TABLE]
+
+> create foreign table tab_batch_sharded_p1 partition of tab_batch_sharded
+>   for values with (modulus 2, remainder 1)
+>   server loopback options (table_name 'tab_batch_sharded_p1_remote')
+[CREATE FOREIGN TABLE]
+
+> insert into tab_batch_sharded select * from tab_batch_local
+[INSERT 0 45]
+
+> select count(*) from tab_batch_sharded
+count
+45
+[SELECT 1]
+
+> drop table tab_batch_local
+[DROP TABLE]
+
+> drop table tab_batch_sharded
+[DROP TABLE]
+
+> drop table tab_batch_sharded_p1_remote
+[DROP TABLE]
+
+> alter server loopback options (drop batch_size)
+[ALTER SERVER]
+
+> CREATE FUNCTION trigger_func() RETURNS trigger LANGUAGE plpgsql AS $$
+> BEGIN
+> 	RAISE NOTICE 'trigger_func(%) called: action = %, when = %, level = %',
+> 		TG_ARGV[0], TG_OP, TG_WHEN, TG_LEVEL;
+> 	RETURN NULL;
+> END;$$
+[CREATE FUNCTION]
+
+> CREATE TRIGGER trig_stmt_before BEFORE DELETE OR INSERT OR UPDATE OR TRUNCATE ON rem1
+> 	FOR EACH STATEMENT EXECUTE PROCEDURE trigger_func()
+[CREATE TRIGGER]
+
+> CREATE TRIGGER trig_stmt_after AFTER DELETE OR INSERT OR UPDATE OR TRUNCATE ON rem1
+> 	FOR EACH STATEMENT EXECUTE PROCEDURE trigger_func()
+[CREATE TRIGGER]
+
+> CREATE OR REPLACE FUNCTION trigger_data()  RETURNS trigger
+> LANGUAGE plpgsql AS $$
+> declare
+> 	oldnew text[];
+> 	relid text;
+>     argstr text;
+> begin
+> 	relid := TG_relid::regclass;
+> 	argstr := '';
+> 	for i in 0 .. TG_nargs - 1 loop
+> 		if i > 0 then
+> 			argstr := argstr || ', ';
+> 		end if;
+> 		argstr := argstr || TG_argv[i];
+> 	end loop;
+>     RAISE NOTICE '%(%) % % % ON %',
+> 		tg_name, argstr, TG_when, TG_level, TG_OP, relid;
+>     oldnew := '{}'::text[];
+> 	if TG_OP != 'INSERT' then
+> 		oldnew := array_append(oldnew, format('OLD: %s', OLD));
+> 	end if;
+> 	if TG_OP != 'DELETE' then
+> 		oldnew := array_append(oldnew, format('NEW: %s', NEW));
+> 	end if;
+>     RAISE NOTICE '%', array_to_string(oldnew, ',');
+> 	if TG_OP = 'DELETE' then
+> 		return OLD;
+> 	else
+> 		return NEW;
+> 	end if;
+> end;
+> $$
+[CREATE FUNCTION]
+
+> CREATE TRIGGER trig_row_before
+> BEFORE INSERT OR UPDATE OR DELETE ON rem1
+> FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> CREATE TRIGGER trig_row_after
+> AFTER INSERT OR UPDATE OR DELETE ON rem1
+> FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> delete from rem1
+NOTICE: trigger_func(<NULL>) called: action = DELETE, when = BEFORE, level = STATEMENT
+NOTICE: trig_row_before(23, skidoo) BEFORE ROW DELETE ON rem1
+NOTICE: OLD: (1,hi)
+NOTICE: trig_row_before(23, skidoo) BEFORE ROW DELETE ON rem1
+NOTICE: OLD: (10,"hi remote")
+NOTICE: trig_row_before(23, skidoo) BEFORE ROW DELETE ON rem1
+NOTICE: OLD: (2,bye)
+NOTICE: trig_row_before(23, skidoo) BEFORE ROW DELETE ON rem1
+NOTICE: OLD: (11,"bye remote")
+NOTICE: trig_row_after(23, skidoo) AFTER ROW DELETE ON rem1
+NOTICE: OLD: (1,hi)
+NOTICE: trig_row_after(23, skidoo) AFTER ROW DELETE ON rem1
+NOTICE: OLD: (10,"hi remote")
+NOTICE: trig_row_after(23, skidoo) AFTER ROW DELETE ON rem1
+NOTICE: OLD: (2,bye)
+NOTICE: trig_row_after(23, skidoo) AFTER ROW DELETE ON rem1
+NOTICE: OLD: (11,"bye remote")
+NOTICE: trigger_func(<NULL>) called: action = DELETE, when = AFTER, level = STATEMENT
+[DELETE 4]
+
+> insert into rem1 values(1,'insert')
+NOTICE: trigger_func(<NULL>) called: action = INSERT, when = BEFORE, level = STATEMENT
+NOTICE: trig_row_before(23, skidoo) BEFORE ROW INSERT ON rem1
+NOTICE: NEW: (1,insert)
+NOTICE: trig_row_after(23, skidoo) AFTER ROW INSERT ON rem1
+NOTICE: NEW: (1,insert)
+NOTICE: trigger_func(<NULL>) called: action = INSERT, when = AFTER, level = STATEMENT
+[INSERT 0 1]
+
+> update rem1 set f2  = 'update' where f1 = 1
+NOTICE: trigger_func(<NULL>) called: action = UPDATE, when = BEFORE, level = STATEMENT
+NOTICE: trig_row_before(23, skidoo) BEFORE ROW UPDATE ON rem1
+NOTICE: OLD: (1,insert),NEW: (1,update)
+NOTICE: trig_row_after(23, skidoo) AFTER ROW UPDATE ON rem1
+NOTICE: OLD: (1,insert),NEW: (1,update)
+NOTICE: trigger_func(<NULL>) called: action = UPDATE, when = AFTER, level = STATEMENT
+[UPDATE 1]
+
+> update rem1 set f2 = f2 || f2
+NOTICE: trigger_func(<NULL>) called: action = UPDATE, when = BEFORE, level = STATEMENT
+NOTICE: trig_row_before(23, skidoo) BEFORE ROW UPDATE ON rem1
+NOTICE: OLD: (1,update),NEW: (1,updateupdate)
+NOTICE: trig_row_after(23, skidoo) AFTER ROW UPDATE ON rem1
+NOTICE: OLD: (1,update),NEW: (1,updateupdate)
+NOTICE: trigger_func(<NULL>) called: action = UPDATE, when = AFTER, level = STATEMENT
+[UPDATE 1]
+
+> truncate rem1
+NOTICE: trigger_func(<NULL>) called: action = TRUNCATE, when = BEFORE, level = STATEMENT
+NOTICE: trigger_func(<NULL>) called: action = TRUNCATE, when = AFTER, level = STATEMENT
+[TRUNCATE TABLE]
+
+> DROP TRIGGER trig_row_before ON rem1
+[DROP TRIGGER]
+
+> DROP TRIGGER trig_row_after ON rem1
+[DROP TRIGGER]
+
+> DROP TRIGGER trig_stmt_before ON rem1
+[DROP TRIGGER]
+
+> DROP TRIGGER trig_stmt_after ON rem1
+[DROP TRIGGER]
+
+> DELETE from rem1
+[DELETE 0]
+
+> CREATE TRIGGER trig_row_after1
+> AFTER INSERT OR UPDATE OR DELETE ON rem1
+> FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> CREATE TRIGGER trig_row_after2
+> AFTER INSERT OR UPDATE OR DELETE ON rem1
+> FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> insert into rem1 values(1,'insert')
+NOTICE: trig_row_after1(23, skidoo) AFTER ROW INSERT ON rem1
+NOTICE: NEW: (1,insert)
+NOTICE: trig_row_after2(23, skidoo) AFTER ROW INSERT ON rem1
+NOTICE: NEW: (1,insert)
+[INSERT 0 1]
+
+> update rem1 set f2  = 'update' where f1 = 1
+NOTICE: trig_row_after1(23, skidoo) AFTER ROW UPDATE ON rem1
+NOTICE: OLD: (1,insert),NEW: (1,update)
+NOTICE: trig_row_after2(23, skidoo) AFTER ROW UPDATE ON rem1
+NOTICE: OLD: (1,insert),NEW: (1,update)
+[UPDATE 1]
+
+> update rem1 set f2 = f2 || f2
+NOTICE: trig_row_after1(23, skidoo) AFTER ROW UPDATE ON rem1
+NOTICE: OLD: (1,update),NEW: (1,updateupdate)
+NOTICE: trig_row_after2(23, skidoo) AFTER ROW UPDATE ON rem1
+NOTICE: OLD: (1,update),NEW: (1,updateupdate)
+[UPDATE 1]
+
+> delete from rem1
+NOTICE: trig_row_after1(23, skidoo) AFTER ROW DELETE ON rem1
+NOTICE: OLD: (1,updateupdate)
+NOTICE: trig_row_after2(23, skidoo) AFTER ROW DELETE ON rem1
+NOTICE: OLD: (1,updateupdate)
+[DELETE 1]
+
+> DROP TRIGGER trig_row_after1 ON rem1
+[DROP TRIGGER]
+
+> DROP TRIGGER trig_row_after2 ON rem1
+[DROP TRIGGER]
+
+> CREATE TRIGGER trig_row_before_insupd
+> BEFORE INSERT OR UPDATE ON rem1
+> FOR EACH ROW
+> WHEN (NEW.f2 like '%update%')
+> EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> CREATE TRIGGER trig_row_after_insupd
+> AFTER INSERT OR UPDATE ON rem1
+> FOR EACH ROW
+> WHEN (NEW.f2 like '%update%')
+> EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> INSERT INTO rem1 values(1, 'insert')
+[INSERT 0 1]
+
+> UPDATE rem1 set f2 = 'test'
+[UPDATE 1]
+
+> INSERT INTO rem1 values(2, 'update')
+NOTICE: trig_row_before_insupd(23, skidoo) BEFORE ROW INSERT ON rem1
+NOTICE: NEW: (2,update)
+NOTICE: trig_row_after_insupd(23, skidoo) AFTER ROW INSERT ON rem1
+NOTICE: NEW: (2,update)
+[INSERT 0 1]
+
+> UPDATE rem1 set f2 = 'update update' where f1 = '2'
+NOTICE: trig_row_before_insupd(23, skidoo) BEFORE ROW UPDATE ON rem1
+NOTICE: OLD: (2,update),NEW: (2,"update update")
+NOTICE: trig_row_after_insupd(23, skidoo) AFTER ROW UPDATE ON rem1
+NOTICE: OLD: (2,update),NEW: (2,"update update")
+[UPDATE 1]
+
+> CREATE TRIGGER trig_row_before_delete
+> BEFORE DELETE ON rem1
+> FOR EACH ROW
+> WHEN (OLD.f2 like '%update%')
+> EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> CREATE TRIGGER trig_row_after_delete
+> AFTER DELETE ON rem1
+> FOR EACH ROW
+> WHEN (OLD.f2 like '%update%')
+> EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> DELETE FROM rem1
+NOTICE: trig_row_before_delete(23, skidoo) BEFORE ROW DELETE ON rem1
+NOTICE: OLD: (2,"update update")
+NOTICE: trig_row_after_delete(23, skidoo) AFTER ROW DELETE ON rem1
+NOTICE: OLD: (2,"update update")
+[DELETE 2]
+
+> DROP TRIGGER trig_row_before_insupd ON rem1
+[DROP TRIGGER]
+
+> DROP TRIGGER trig_row_after_insupd ON rem1
+[DROP TRIGGER]
+
+> DROP TRIGGER trig_row_before_delete ON rem1
+[DROP TRIGGER]
+
+> DROP TRIGGER trig_row_after_delete ON rem1
+[DROP TRIGGER]
+
+> CREATE FUNCTION trig_row_before_insupdate() RETURNS TRIGGER AS $$
+>   BEGIN
+>     NEW.f2 := NEW.f2 || ' triggered !';
+>     RETURN NEW;
+>   END
+> $$ language plpgsql
+[CREATE FUNCTION]
+
+> CREATE TRIGGER trig_row_before_insupd
+> BEFORE INSERT OR UPDATE ON rem1
+> FOR EACH ROW EXECUTE PROCEDURE trig_row_before_insupdate()
+[CREATE TRIGGER]
+
+> INSERT INTO rem1 values(1, 'insert')
+[INSERT 0 1]
+
+> SELECT * from loc1
+f1|f2
+1|insert triggered !
+[SELECT 1]
+
+> INSERT INTO rem1 values(2, 'insert') RETURNING f2
+f2
+insert triggered !
+[INSERT 0 1]
+
+> SELECT * from loc1
+f1|f2
+1|insert triggered !
+2|insert triggered !
+[SELECT 2]
+
+> UPDATE rem1 set f2 = ''
+[UPDATE 2]
+
+> SELECT * from loc1
+f1|f2
+1| triggered !
+2| triggered !
+[SELECT 2]
+
+> UPDATE rem1 set f2 = 'skidoo' RETURNING f2
+f2
+skidoo triggered !
+skidoo triggered !
+[UPDATE 2]
+
+> SELECT * from loc1
+f1|f2
+1|skidoo triggered !
+2|skidoo triggered !
+[SELECT 2]
+
+> EXPLAIN (verbose, costs off)
+> UPDATE rem1 set f1 = 10
+QUERY PLAN
+Update on public.rem1
+  Remote SQL: UPDATE public.loc1 SET f1 = $2, f2 = $3 WHERE ctid = $1
+  ->  Foreign Scan on public.rem1
+        Output: 10, ctid, rem1.*
+        Remote SQL: SELECT f1, f2, ctid FROM public.loc1 FOR UPDATE
+[EXPLAIN]
+
+> UPDATE rem1 set f1 = 10
+[UPDATE 2]
+
+> SELECT * from loc1
+f1|f2
+10|skidoo triggered ! triggered !
+10|skidoo triggered ! triggered !
+[SELECT 2]
+
+> DELETE FROM rem1
+[DELETE 2]
+
+> CREATE TRIGGER trig_row_before_insupd2
+> BEFORE INSERT OR UPDATE ON rem1
+> FOR EACH ROW EXECUTE PROCEDURE trig_row_before_insupdate()
+[CREATE TRIGGER]
+
+> INSERT INTO rem1 values(1, 'insert')
+[INSERT 0 1]
+
+> SELECT * from loc1
+f1|f2
+1|insert triggered ! triggered !
+[SELECT 1]
+
+> INSERT INTO rem1 values(2, 'insert') RETURNING f2
+f2
+insert triggered ! triggered !
+[INSERT 0 1]
+
+> SELECT * from loc1
+f1|f2
+1|insert triggered ! triggered !
+2|insert triggered ! triggered !
+[SELECT 2]
+
+> UPDATE rem1 set f2 = ''
+[UPDATE 2]
+
+> SELECT * from loc1
+f1|f2
+1| triggered ! triggered !
+2| triggered ! triggered !
+[SELECT 2]
+
+> UPDATE rem1 set f2 = 'skidoo' RETURNING f2
+f2
+skidoo triggered ! triggered !
+skidoo triggered ! triggered !
+[UPDATE 2]
+
+> SELECT * from loc1
+f1|f2
+1|skidoo triggered ! triggered !
+2|skidoo triggered ! triggered !
+[SELECT 2]
+
+> DROP TRIGGER trig_row_before_insupd ON rem1
+[DROP TRIGGER]
+
+> DROP TRIGGER trig_row_before_insupd2 ON rem1
+[DROP TRIGGER]
+
+> DELETE from rem1
+[DELETE 2]
+
+> INSERT INTO rem1 VALUES (1, 'test')
+[INSERT 0 1]
+
+> CREATE FUNCTION trig_null() RETURNS TRIGGER AS $$
+>   BEGIN
+>     RETURN NULL;
+>   END
+> $$ language plpgsql
+[CREATE FUNCTION]
+
+> CREATE TRIGGER trig_null
+> BEFORE INSERT OR UPDATE OR DELETE ON rem1
+> FOR EACH ROW EXECUTE PROCEDURE trig_null()
+[CREATE TRIGGER]
+
+> INSERT INTO rem1 VALUES (2, 'test2')
+[INSERT 0 0]
+
+> SELECT * from loc1
+f1|f2
+1|test
+[SELECT 1]
+
+> UPDATE rem1 SET f2 = 'test2'
+[UPDATE 0]
+
+> SELECT * from loc1
+f1|f2
+1|test
+[SELECT 1]
+
+> DELETE from rem1
+[DELETE 0]
+
+> SELECT * from loc1
+f1|f2
+1|test
+[SELECT 1]
+
+> DROP TRIGGER trig_null ON rem1
+[DROP TRIGGER]
+
+> DELETE from rem1
+[DELETE 1]
+
+> CREATE TRIGGER trig_row_before
+> BEFORE INSERT OR UPDATE OR DELETE ON rem1
+> FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> CREATE TRIGGER trig_row_after
+> AFTER INSERT OR UPDATE OR DELETE ON rem1
+> FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> CREATE TRIGGER trig_local_before BEFORE INSERT OR UPDATE ON loc1
+> FOR EACH ROW EXECUTE PROCEDURE trig_row_before_insupdate()
+[CREATE TRIGGER]
+
+> INSERT INTO rem1(f2) VALUES ('test')
+NOTICE: trig_row_before(23, skidoo) BEFORE ROW INSERT ON rem1
+NOTICE: NEW: (12,test)
+NOTICE: trig_row_after(23, skidoo) AFTER ROW INSERT ON rem1
+NOTICE: NEW: (12,"test triggered !")
+[INSERT 0 1]
+
+> UPDATE rem1 SET f2 = 'testo'
+NOTICE: trig_row_before(23, skidoo) BEFORE ROW UPDATE ON rem1
+NOTICE: OLD: (12,"test triggered !"),NEW: (12,testo)
+NOTICE: trig_row_after(23, skidoo) AFTER ROW UPDATE ON rem1
+NOTICE: OLD: (12,"test triggered !"),NEW: (12,"testo triggered !")
+[UPDATE 1]
+
+> INSERT INTO rem1(f2) VALUES ('test') RETURNING ctid
+NOTICE: trig_row_before(23, skidoo) BEFORE ROW INSERT ON rem1
+NOTICE: NEW: (13,test)
+NOTICE: trig_row_after(23, skidoo) AFTER ROW INSERT ON rem1
+NOTICE: NEW: (13,"test triggered !")
+ctid
+(0,25)
+[INSERT 0 1]
+
+> DROP TRIGGER trig_row_before ON rem1
+[DROP TRIGGER]
+
+> DROP TRIGGER trig_row_after ON rem1
+[DROP TRIGGER]
+
+> DROP TRIGGER trig_local_before ON loc1
+[DROP TRIGGER]
+
+> EXPLAIN (verbose, costs off)
+> DELETE FROM rem1
+QUERY PLAN
+Delete on public.rem1
+  ->  Foreign Delete on public.rem1
+        Remote SQL: DELETE FROM public.loc1
+[EXPLAIN]
+
+> EXPLAIN (verbose, costs off)
+> DELETE FROM rem1 WHERE false
+QUERY PLAN
+Delete on public.rem1
+  Remote SQL: DELETE FROM public.loc1 WHERE ctid = $1
+  ->  Result
+        Output: ctid
+        Replaces: Scan on rem1
+        One-Time Filter: false
+[EXPLAIN]
+
+> CREATE TRIGGER trig_stmt_before
+> 	BEFORE DELETE OR INSERT OR UPDATE ON rem1
+> 	FOR EACH STATEMENT EXECUTE PROCEDURE trigger_func()
+[CREATE TRIGGER]
+
+> EXPLAIN (verbose, costs off)
+> UPDATE rem1 set f2 = ''
+QUERY PLAN
+Update on public.rem1
+  ->  Foreign Update on public.rem1
+        Remote SQL: UPDATE public.loc1 SET f2 = ''::text
+[EXPLAIN]
+
+> EXPLAIN (verbose, costs off)
+> DELETE FROM rem1
+QUERY PLAN
+Delete on public.rem1
+  ->  Foreign Delete on public.rem1
+        Remote SQL: DELETE FROM public.loc1
+[EXPLAIN]
+
+> DROP TRIGGER trig_stmt_before ON rem1
+[DROP TRIGGER]
+
+> CREATE TRIGGER trig_stmt_after
+> 	AFTER DELETE OR INSERT OR UPDATE ON rem1
+> 	FOR EACH STATEMENT EXECUTE PROCEDURE trigger_func()
+[CREATE TRIGGER]
+
+> EXPLAIN (verbose, costs off)
+> UPDATE rem1 set f2 = ''
+QUERY PLAN
+Update on public.rem1
+  ->  Foreign Update on public.rem1
+        Remote SQL: UPDATE public.loc1 SET f2 = ''::text
+[EXPLAIN]
+
+> EXPLAIN (verbose, costs off)
+> DELETE FROM rem1
+QUERY PLAN
+Delete on public.rem1
+  ->  Foreign Delete on public.rem1
+        Remote SQL: DELETE FROM public.loc1
+[EXPLAIN]
+
+> DROP TRIGGER trig_stmt_after ON rem1
+[DROP TRIGGER]
+
+> CREATE TRIGGER trig_row_before_insert
+> BEFORE INSERT ON rem1
+> FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> EXPLAIN (verbose, costs off)
+> UPDATE rem1 set f2 = ''
+QUERY PLAN
+Update on public.rem1
+  ->  Foreign Update on public.rem1
+        Remote SQL: UPDATE public.loc1 SET f2 = ''::text
+[EXPLAIN]
+
+> EXPLAIN (verbose, costs off)
+> DELETE FROM rem1
+QUERY PLAN
+Delete on public.rem1
+  ->  Foreign Delete on public.rem1
+        Remote SQL: DELETE FROM public.loc1
+[EXPLAIN]
+
+> DROP TRIGGER trig_row_before_insert ON rem1
+[DROP TRIGGER]
+
+> CREATE TRIGGER trig_row_after_insert
+> AFTER INSERT ON rem1
+> FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> EXPLAIN (verbose, costs off)
+> UPDATE rem1 set f2 = ''
+QUERY PLAN
+Update on public.rem1
+  ->  Foreign Update on public.rem1
+        Remote SQL: UPDATE public.loc1 SET f2 = ''::text
+[EXPLAIN]
+
+> EXPLAIN (verbose, costs off)
+> DELETE FROM rem1
+QUERY PLAN
+Delete on public.rem1
+  ->  Foreign Delete on public.rem1
+        Remote SQL: DELETE FROM public.loc1
+[EXPLAIN]
+
+> DROP TRIGGER trig_row_after_insert ON rem1
+[DROP TRIGGER]
+
+> CREATE TRIGGER trig_row_before_update
+> BEFORE UPDATE ON rem1
+> FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> EXPLAIN (verbose, costs off)
+> UPDATE rem1 set f2 = ''
+QUERY PLAN
+Update on public.rem1
+  Remote SQL: UPDATE public.loc1 SET f1 = $2, f2 = $3 WHERE ctid = $1
+  ->  Foreign Scan on public.rem1
+        Output: ''::text, ctid, rem1.*
+        Remote SQL: SELECT f1, f2, ctid FROM public.loc1 FOR UPDATE
+[EXPLAIN]
+
+> EXPLAIN (verbose, costs off)
+> DELETE FROM rem1
+QUERY PLAN
+Delete on public.rem1
+  ->  Foreign Delete on public.rem1
+        Remote SQL: DELETE FROM public.loc1
+[EXPLAIN]
+
+> DROP TRIGGER trig_row_before_update ON rem1
+[DROP TRIGGER]
+
+> CREATE TRIGGER trig_row_after_update
+> AFTER UPDATE ON rem1
+> FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> EXPLAIN (verbose, costs off)
+> UPDATE rem1 set f2 = ''
+QUERY PLAN
+Update on public.rem1
+  Remote SQL: UPDATE public.loc1 SET f2 = $2 WHERE ctid = $1 RETURNING f1, f2
+  ->  Foreign Scan on public.rem1
+        Output: ''::text, ctid, rem1.*
+        Remote SQL: SELECT f1, f2, ctid FROM public.loc1 FOR UPDATE
+[EXPLAIN]
+
+> EXPLAIN (verbose, costs off)
+> DELETE FROM rem1
+QUERY PLAN
+Delete on public.rem1
+  ->  Foreign Delete on public.rem1
+        Remote SQL: DELETE FROM public.loc1
+[EXPLAIN]
+
+> DROP TRIGGER trig_row_after_update ON rem1
+[DROP TRIGGER]
+
+> CREATE TRIGGER trig_row_before_delete
+> BEFORE DELETE ON rem1
+> FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> EXPLAIN (verbose, costs off)
+> UPDATE rem1 set f2 = ''
+QUERY PLAN
+Update on public.rem1
+  ->  Foreign Update on public.rem1
+        Remote SQL: UPDATE public.loc1 SET f2 = ''::text
+[EXPLAIN]
+
+> EXPLAIN (verbose, costs off)
+> DELETE FROM rem1
+QUERY PLAN
+Delete on public.rem1
+  Remote SQL: DELETE FROM public.loc1 WHERE ctid = $1
+  ->  Foreign Scan on public.rem1
+        Output: ctid, rem1.*
+        Remote SQL: SELECT f1, f2, ctid FROM public.loc1 FOR UPDATE
+[EXPLAIN]
+
+> DROP TRIGGER trig_row_before_delete ON rem1
+[DROP TRIGGER]
+
+> CREATE TRIGGER trig_row_after_delete
+> AFTER DELETE ON rem1
+> FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> EXPLAIN (verbose, costs off)
+> UPDATE rem1 set f2 = ''
+QUERY PLAN
+Update on public.rem1
+  ->  Foreign Update on public.rem1
+        Remote SQL: UPDATE public.loc1 SET f2 = ''::text
+[EXPLAIN]
+
+> EXPLAIN (verbose, costs off)
+> DELETE FROM rem1
+QUERY PLAN
+Delete on public.rem1
+  Remote SQL: DELETE FROM public.loc1 WHERE ctid = $1 RETURNING f1, f2
+  ->  Foreign Scan on public.rem1
+        Output: ctid, rem1.*
+        Remote SQL: SELECT f1, f2, ctid FROM public.loc1 FOR UPDATE
+[EXPLAIN]
+
+> DROP TRIGGER trig_row_after_delete ON rem1
+[DROP TRIGGER]
+
+> CREATE TABLE local_tbl (a text, b int)
+[CREATE TABLE]
+
+> CREATE FOREIGN TABLE foreign_tbl (a text, b int)
+>   SERVER loopback OPTIONS (table_name 'local_tbl')
+[CREATE FOREIGN TABLE]
+
+> INSERT INTO foreign_tbl VALUES ('AAA', 42)
+[INSERT 0 1]
+
+> CREATE TABLE parent_tbl (a text, b int) PARTITION BY LIST (a)
+[CREATE TABLE]
+
+> ALTER TABLE parent_tbl ATTACH PARTITION foreign_tbl FOR VALUES IN ('AAA')
+[ALTER TABLE]
+
+> CREATE TRIGGER parent_tbl_insert_trig
+>   AFTER INSERT ON parent_tbl REFERENCING NEW TABLE AS new_table
+>   FOR EACH STATEMENT EXECUTE PROCEDURE trigger_func()
+[CREATE TRIGGER]
+
+> CREATE TRIGGER parent_tbl_update_trig
+>   AFTER UPDATE ON parent_tbl REFERENCING OLD TABLE AS old_table NEW TABLE AS new_table
+>   FOR EACH STATEMENT EXECUTE PROCEDURE trigger_func()
+[CREATE TRIGGER]
+
+> CREATE TRIGGER parent_tbl_delete_trig
+>   AFTER DELETE ON parent_tbl REFERENCING OLD TABLE AS old_table
+>   FOR EACH STATEMENT EXECUTE PROCEDURE trigger_func()
+[CREATE TRIGGER]
+
+> INSERT INTO parent_tbl VALUES ('AAA', 42)
+ERROR: cannot collect transition tuples from child foreign tables
+
+> ALTER SERVER loopback OPTIONS (ADD batch_size '10')
+[ALTER SERVER]
+
+> INSERT INTO parent_tbl VALUES ('AAA', 42)
+ERROR: cannot collect transition tuples from child foreign tables
+
+> ALTER SERVER loopback OPTIONS (DROP batch_size)
+[ALTER SERVER]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> UPDATE parent_tbl SET b = b + 1
+QUERY PLAN
+Update on public.parent_tbl
+  Foreign Update on public.foreign_tbl parent_tbl_1
+    Remote SQL: UPDATE public.local_tbl SET b = $2 WHERE ctid = $1
+  ->  Foreign Scan on public.foreign_tbl parent_tbl_1
+        Output: (parent_tbl_1.b + 1), parent_tbl_1.tableoid, parent_tbl_1.ctid, parent_tbl_1.*
+        Remote SQL: SELECT a, b, ctid FROM public.local_tbl FOR UPDATE
+[EXPLAIN]
+
+> UPDATE parent_tbl SET b = b + 1
+ERROR: cannot collect transition tuples from child foreign tables
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> DELETE FROM parent_tbl
+QUERY PLAN
+Delete on public.parent_tbl
+  Foreign Delete on public.foreign_tbl parent_tbl_1
+    Remote SQL: DELETE FROM public.local_tbl WHERE ctid = $1
+  ->  Foreign Scan on public.foreign_tbl parent_tbl_1
+        Output: parent_tbl_1.tableoid, parent_tbl_1.ctid
+        Remote SQL: SELECT ctid FROM public.local_tbl FOR UPDATE
+[EXPLAIN]
+
+> DELETE FROM parent_tbl
+ERROR: cannot collect transition tuples from child foreign tables
+
+> ALTER TABLE parent_tbl DETACH PARTITION foreign_tbl
+[ALTER TABLE]
+
+> DROP TABLE parent_tbl
+[DROP TABLE]
+
+> CREATE TABLE parent_tbl (a text, b int)
+[CREATE TABLE]
+
+> ALTER FOREIGN TABLE foreign_tbl INHERIT parent_tbl
+[ALTER FOREIGN TABLE]
+
+> CREATE TRIGGER parent_tbl_update_trig
+>   AFTER UPDATE ON parent_tbl REFERENCING OLD TABLE AS old_table NEW TABLE AS new_table
+>   FOR EACH STATEMENT EXECUTE PROCEDURE trigger_func()
+[CREATE TRIGGER]
+
+> CREATE TRIGGER parent_tbl_delete_trig
+>   AFTER DELETE ON parent_tbl REFERENCING OLD TABLE AS old_table
+>   FOR EACH STATEMENT EXECUTE PROCEDURE trigger_func()
+[CREATE TRIGGER]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> UPDATE parent_tbl SET b = b + 1
+QUERY PLAN
+Update on public.parent_tbl
+  Update on public.parent_tbl parent_tbl_1
+  Foreign Update on public.foreign_tbl parent_tbl_2
+    Remote SQL: UPDATE public.local_tbl SET b = $2 WHERE ctid = $1
+  ->  Result
+        Output: (parent_tbl.b + 1), parent_tbl.tableoid, parent_tbl.ctid, (NULL::record)
+        ->  Append
+              ->  Seq Scan on public.parent_tbl parent_tbl_1
+                    Output: parent_tbl_1.b, parent_tbl_1.tableoid, parent_tbl_1.ctid, NULL::record
+              ->  Foreign Scan on public.foreign_tbl parent_tbl_2
+                    Output: parent_tbl_2.b, parent_tbl_2.tableoid, parent_tbl_2.ctid, parent_tbl_2.*
+                    Remote SQL: SELECT a, b, ctid FROM public.local_tbl FOR UPDATE
+[EXPLAIN]
+
+> UPDATE parent_tbl SET b = b + 1
+ERROR: cannot collect transition tuples from child foreign tables
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> DELETE FROM parent_tbl
+QUERY PLAN
+Delete on public.parent_tbl
+  Delete on public.parent_tbl parent_tbl_1
+  Foreign Delete on public.foreign_tbl parent_tbl_2
+    Remote SQL: DELETE FROM public.local_tbl WHERE ctid = $1
+  ->  Append
+        ->  Seq Scan on public.parent_tbl parent_tbl_1
+              Output: parent_tbl_1.tableoid, parent_tbl_1.ctid
+        ->  Foreign Scan on public.foreign_tbl parent_tbl_2
+              Output: parent_tbl_2.tableoid, parent_tbl_2.ctid
+              Remote SQL: SELECT ctid FROM public.local_tbl FOR UPDATE
+[EXPLAIN]
+
+> DELETE FROM parent_tbl
+ERROR: cannot collect transition tuples from child foreign tables
+
+> ALTER FOREIGN TABLE foreign_tbl NO INHERIT parent_tbl
+[ALTER FOREIGN TABLE]
+
+> DROP TABLE parent_tbl
+[DROP TABLE]
+
+> DROP FOREIGN TABLE foreign_tbl
+[DROP FOREIGN TABLE]
+
+> DROP TABLE local_tbl
+[DROP TABLE]
+
+> CREATE TABLE a (aa TEXT)
+[CREATE TABLE]
+
+> CREATE TABLE loct (aa TEXT, bb TEXT)
+[CREATE TABLE]
+
+> ALTER TABLE a SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> ALTER TABLE loct SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> CREATE FOREIGN TABLE b (bb TEXT) INHERITS (a)
+>   SERVER loopback OPTIONS (table_name 'loct')
+[CREATE FOREIGN TABLE]
+
+> INSERT INTO a(aa) VALUES('aaa')
+[INSERT 0 1]
+
+> INSERT INTO a(aa) VALUES('aaaa')
+[INSERT 0 1]
+
+> INSERT INTO a(aa) VALUES('aaaaa')
+[INSERT 0 1]
+
+> INSERT INTO b(aa) VALUES('bbb')
+[INSERT 0 1]
+
+> INSERT INTO b(aa) VALUES('bbbb')
+[INSERT 0 1]
+
+> INSERT INTO b(aa) VALUES('bbbbb')
+[INSERT 0 1]
+
+> SELECT tableoid::regclass, * FROM a
+tableoid|aa
+a|aaa
+a|aaaa
+a|aaaaa
+b|bbb
+b|bbbb
+b|bbbbb
+[SELECT 6]
+
+> SELECT tableoid::regclass, * FROM b
+tableoid|aa|bb
+b|bbb|null
+b|bbbb|null
+b|bbbbb|null
+[SELECT 3]
+
+> SELECT tableoid::regclass, * FROM ONLY a
+tableoid|aa
+a|aaa
+a|aaaa
+a|aaaaa
+[SELECT 3]
+
+> UPDATE a SET aa = 'zzzzzz' WHERE aa LIKE 'aaaa%'
+[UPDATE 2]
+
+> SELECT tableoid::regclass, * FROM a
+tableoid|aa
+a|aaa
+a|zzzzzz
+a|zzzzzz
+b|bbb
+b|bbbb
+b|bbbbb
+[SELECT 6]
+
+> SELECT tableoid::regclass, * FROM b
+tableoid|aa|bb
+b|bbb|null
+b|bbbb|null
+b|bbbbb|null
+[SELECT 3]
+
+> SELECT tableoid::regclass, * FROM ONLY a
+tableoid|aa
+a|aaa
+a|zzzzzz
+a|zzzzzz
+[SELECT 3]
+
+> UPDATE b SET aa = 'new'
+[UPDATE 3]
+
+> SELECT tableoid::regclass, * FROM a
+tableoid|aa
+a|aaa
+a|zzzzzz
+a|zzzzzz
+b|new
+b|new
+b|new
+[SELECT 6]
+
+> SELECT tableoid::regclass, * FROM b
+tableoid|aa|bb
+b|new|null
+b|new|null
+b|new|null
+[SELECT 3]
+
+> SELECT tableoid::regclass, * FROM ONLY a
+tableoid|aa
+a|aaa
+a|zzzzzz
+a|zzzzzz
+[SELECT 3]
+
+> UPDATE a SET aa = 'newtoo'
+[UPDATE 6]
+
+> SELECT tableoid::regclass, * FROM a
+tableoid|aa
+a|newtoo
+a|newtoo
+a|newtoo
+b|newtoo
+b|newtoo
+b|newtoo
+[SELECT 6]
+
+> SELECT tableoid::regclass, * FROM b
+tableoid|aa|bb
+b|newtoo|null
+b|newtoo|null
+b|newtoo|null
+[SELECT 3]
+
+> SELECT tableoid::regclass, * FROM ONLY a
+tableoid|aa
+a|newtoo
+a|newtoo
+a|newtoo
+[SELECT 3]
+
+> DELETE FROM a
+[DELETE 6]
+
+> SELECT tableoid::regclass, * FROM a
+tableoid|aa
+[SELECT 0]
+
+> SELECT tableoid::regclass, * FROM b
+tableoid|aa|bb
+[SELECT 0]
+
+> SELECT tableoid::regclass, * FROM ONLY a
+tableoid|aa
+[SELECT 0]
+
+> DROP TABLE a CASCADE
+NOTICE: drop cascades to foreign table b
+[DROP TABLE]
+
+> DROP TABLE loct
+[DROP TABLE]
+
+> create table loct1 (f1 int, f2 int, f3 int)
+[CREATE TABLE]
+
+> create table loct2 (f1 int, f2 int, f3 int)
+[CREATE TABLE]
+
+> alter table loct1 set (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> alter table loct2 set (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> create table foo (f1 int, f2 int)
+[CREATE TABLE]
+
+> create foreign table foo2 (f3 int) inherits (foo)
+>   server loopback options (table_name 'loct1')
+[CREATE FOREIGN TABLE]
+
+> create table bar (f1 int, f2 int)
+[CREATE TABLE]
+
+> create foreign table bar2 (f3 int) inherits (bar)
+>   server loopback options (table_name 'loct2')
+[CREATE FOREIGN TABLE]
+
+> alter table foo set (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> alter table bar set (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> insert into foo values(1,1)
+[INSERT 0 1]
+
+> insert into foo values(3,3)
+[INSERT 0 1]
+
+> insert into foo2 values(2,2,2)
+[INSERT 0 1]
+
+> insert into foo2 values(4,4,4)
+[INSERT 0 1]
+
+> insert into bar values(1,11)
+[INSERT 0 1]
+
+> insert into bar values(2,22)
+[INSERT 0 1]
+
+> insert into bar values(6,66)
+[INSERT 0 1]
+
+> insert into bar2 values(3,33,33)
+[INSERT 0 1]
+
+> insert into bar2 values(4,44,44)
+[INSERT 0 1]
+
+> insert into bar2 values(7,77,77)
+[INSERT 0 1]
+
+> explain (verbose, costs off)
+> select * from bar where f1 in (select f1 from foo) for update
+QUERY PLAN
+LockRows
+  Output: bar.f1, bar.f2, bar.ctid, foo.ctid, bar.*, bar.tableoid, foo.*, foo.tableoid
+  ->  Hash Join
+        Output: bar.f1, bar.f2, bar.ctid, foo.ctid, bar.*, bar.tableoid, foo.*, foo.tableoid
+        Inner Unique: true
+        Hash Cond: (bar.f1 = foo.f1)
+        ->  Append
+              ->  Seq Scan on public.bar bar_1
+                    Output: bar_1.f1, bar_1.f2, bar_1.ctid, bar_1.*, bar_1.tableoid
+              ->  Foreign Scan on public.bar2 bar_2
+                    Output: bar_2.f1, bar_2.f2, bar_2.ctid, bar_2.*, bar_2.tableoid
+                    Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 FOR UPDATE
+        ->  Hash
+              Output: foo.ctid, foo.f1, foo.*, foo.tableoid
+              ->  HashAggregate
+                    Output: foo.ctid, foo.f1, foo.*, foo.tableoid
+                    Group Key: foo.f1
+                    ->  Append
+                          ->  Seq Scan on public.foo foo_1
+                                Output: foo_1.ctid, foo_1.f1, foo_1.*, foo_1.tableoid
+                          ->  Foreign Scan on public.foo2 foo_2
+                                Output: foo_2.ctid, foo_2.f1, foo_2.*, foo_2.tableoid
+                                Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct1
+[EXPLAIN]
+
+> select * from bar where f1 in (select f1 from foo) for update
+f1|f2
+1|11
+2|22
+3|33
+4|44
+[SELECT 4]
+
+> explain (verbose, costs off)
+> select * from bar where f1 in (select f1 from foo) for share
+QUERY PLAN
+LockRows
+  Output: bar.f1, bar.f2, bar.ctid, foo.ctid, bar.*, bar.tableoid, foo.*, foo.tableoid
+  ->  Hash Join
+        Output: bar.f1, bar.f2, bar.ctid, foo.ctid, bar.*, bar.tableoid, foo.*, foo.tableoid
+        Inner Unique: true
+        Hash Cond: (bar.f1 = foo.f1)
+        ->  Append
+              ->  Seq Scan on public.bar bar_1
+                    Output: bar_1.f1, bar_1.f2, bar_1.ctid, bar_1.*, bar_1.tableoid
+              ->  Foreign Scan on public.bar2 bar_2
+                    Output: bar_2.f1, bar_2.f2, bar_2.ctid, bar_2.*, bar_2.tableoid
+                    Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 FOR SHARE
+        ->  Hash
+              Output: foo.ctid, foo.f1, foo.*, foo.tableoid
+              ->  HashAggregate
+                    Output: foo.ctid, foo.f1, foo.*, foo.tableoid
+                    Group Key: foo.f1
+                    ->  Append
+                          ->  Seq Scan on public.foo foo_1
+                                Output: foo_1.ctid, foo_1.f1, foo_1.*, foo_1.tableoid
+                          ->  Foreign Scan on public.foo2 foo_2
+                                Output: foo_2.ctid, foo_2.f1, foo_2.*, foo_2.tableoid
+                                Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct1
+[EXPLAIN]
+
+> select * from bar where f1 in (select f1 from foo) for share
+f1|f2
+1|11
+2|22
+3|33
+4|44
+[SELECT 4]
+
+> create table loct4 (f1 int, f2 int, f3 int)
+[CREATE TABLE]
+
+> create foreign table foo2child (f3 int) inherits (foo2)
+>   server loopback options (table_name 'loct4')
+NOTICE: moving and merging column "f3" with inherited definition (User-specified column moved to the position of the inherited column.)
+[CREATE FOREIGN TABLE]
+
+> explain (verbose, costs off)
+> select * from bar where f1 in (select f1 from foo2) for share
+QUERY PLAN
+LockRows
+  Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.tableoid
+  ->  Hash Join
+        Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.tableoid
+        Inner Unique: true
+        Hash Cond: (bar.f1 = foo2.f1)
+        ->  Append
+              ->  Seq Scan on public.bar bar_1
+                    Output: bar_1.f1, bar_1.f2, bar_1.ctid, bar_1.*, bar_1.tableoid
+              ->  Foreign Scan on public.bar2 bar_2
+                    Output: bar_2.f1, bar_2.f2, bar_2.ctid, bar_2.*, bar_2.tableoid
+                    Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 FOR SHARE
+        ->  Hash
+              Output: foo2.*, foo2.f1, foo2.tableoid
+              ->  HashAggregate
+                    Output: foo2.*, foo2.f1, foo2.tableoid
+                    Group Key: foo2.f1
+                    ->  Append
+                          ->  Foreign Scan on public.foo2 foo2_1
+                                Output: foo2_1.*, foo2_1.f1, foo2_1.tableoid
+                                Remote SQL: SELECT f1, f2, f3 FROM public.loct1
+                          ->  Foreign Scan on public.foo2child foo2_2
+                                Output: foo2_2.*, foo2_2.f1, foo2_2.tableoid
+                                Remote SQL: SELECT f1, f2, f3 FROM public.loct4
+[EXPLAIN]
+
+> select * from bar where f1 in (select f1 from foo2) for share
+f1|f2
+2|22
+4|44
+[SELECT 2]
+
+> drop foreign table foo2child
+[DROP FOREIGN TABLE]
+
+> create table foo2child (f3 int) inherits (foo2)
+NOTICE: moving and merging column "f3" with inherited definition (User-specified column moved to the position of the inherited column.)
+[CREATE TABLE]
+
+> explain (verbose, costs off)
+> select * from bar where f1 in (select f1 from foo2) for share
+QUERY PLAN
+LockRows
+  Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.ctid, foo2.tableoid
+  ->  Hash Join
+        Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.ctid, foo2.tableoid
+        Inner Unique: true
+        Hash Cond: (bar.f1 = foo2.f1)
+        ->  Append
+              ->  Seq Scan on public.bar bar_1
+                    Output: bar_1.f1, bar_1.f2, bar_1.ctid, bar_1.*, bar_1.tableoid
+              ->  Foreign Scan on public.bar2 bar_2
+                    Output: bar_2.f1, bar_2.f2, bar_2.ctid, bar_2.*, bar_2.tableoid
+                    Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 FOR SHARE
+        ->  Hash
+              Output: foo2.*, foo2.f1, foo2.ctid, foo2.tableoid
+              ->  HashAggregate
+                    Output: foo2.*, foo2.f1, foo2.ctid, foo2.tableoid
+                    Group Key: foo2.f1
+                    ->  Append
+                          ->  Foreign Scan on public.foo2 foo2_1
+                                Output: foo2_1.*, foo2_1.f1, foo2_1.ctid, foo2_1.tableoid
+                                Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct1
+                          ->  Seq Scan on public.foo2child foo2_2
+                                Output: foo2_2.*, foo2_2.f1, foo2_2.ctid, foo2_2.tableoid
+[EXPLAIN]
+
+> select * from bar where f1 in (select f1 from foo2) for share
+f1|f2
+2|22
+4|44
+[SELECT 2]
+
+> drop table foo2child
+[DROP TABLE]
+
+> explain (verbose, costs off)
+> update bar set f2 = f2 + 100 where f1 in (select f1 from foo)
+QUERY PLAN
+Update on public.bar
+  Update on public.bar bar_1
+  Foreign Update on public.bar2 bar_2
+    Remote SQL: UPDATE public.loct2 SET f2 = $2 WHERE ctid = $1
+  ->  Hash Join
+        Output: (bar.f2 + 100), foo.ctid, bar.tableoid, bar.ctid, (NULL::record), foo.*, foo.tableoid
+        Inner Unique: true
+        Hash Cond: (bar.f1 = foo.f1)
+        ->  Append
+              ->  Seq Scan on public.bar bar_1
+                    Output: bar_1.f2, bar_1.f1, bar_1.tableoid, bar_1.ctid, NULL::record
+              ->  Foreign Scan on public.bar2 bar_2
+                    Output: bar_2.f2, bar_2.f1, bar_2.tableoid, bar_2.ctid, bar_2.*
+                    Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 FOR UPDATE
+        ->  Hash
+              Output: foo.ctid, foo.f1, foo.*, foo.tableoid
+              ->  HashAggregate
+                    Output: foo.ctid, foo.f1, foo.*, foo.tableoid
+                    Group Key: foo.f1
+                    ->  Append
+                          ->  Seq Scan on public.foo foo_1
+                                Output: foo_1.ctid, foo_1.f1, foo_1.*, foo_1.tableoid
+                          ->  Foreign Scan on public.foo2 foo_2
+                                Output: foo_2.ctid, foo_2.f1, foo_2.*, foo_2.tableoid
+                                Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct1
+[EXPLAIN]
+
+> update bar set f2 = f2 + 100 where f1 in (select f1 from foo)
+[UPDATE 4]
+
+> select tableoid::regclass, * from bar order by 1,2
+tableoid|f1|f2
+bar|1|111
+bar|2|122
+bar|6|66
+bar2|3|133
+bar2|4|144
+bar2|7|77
+[SELECT 6]
+
+> explain (verbose, costs off)
+> update bar set f2 = f2 + 100
+> from
+>   ( select f1 from foo union all select f1+3 from foo ) ss
+> where bar.f1 = ss.f1
+QUERY PLAN
+Update on public.bar
+  Update on public.bar bar_1
+  Foreign Update on public.bar2 bar_2
+    Remote SQL: UPDATE public.loct2 SET f2 = $2 WHERE ctid = $1
+  ->  Merge Join
+        Output: (bar.f2 + 100), (ROW(foo.f1)), bar.tableoid, bar.ctid, (NULL::record)
+        Merge Cond: (bar.f1 = foo.f1)
+        ->  Sort
+              Output: bar.f2, bar.f1, bar.tableoid, bar.ctid, (NULL::record)
+              Sort Key: bar.f1
+              ->  Append
+                    ->  Seq Scan on public.bar bar_1
+                          Output: bar_1.f2, bar_1.f1, bar_1.tableoid, bar_1.ctid, NULL::record
+                    ->  Foreign Scan on public.bar2 bar_2
+                          Output: bar_2.f2, bar_2.f1, bar_2.tableoid, bar_2.ctid, bar_2.*
+                          Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 FOR UPDATE
+        ->  Sort
+              Output: (ROW(foo.f1)), foo.f1
+              Sort Key: foo.f1
+              ->  Append
+                    ->  Seq Scan on public.foo
+                          Output: ROW(foo.f1), foo.f1
+                    ->  Foreign Scan on public.foo2 foo_1
+                          Output: ROW(foo_1.f1), foo_1.f1
+                          Remote SQL: SELECT f1 FROM public.loct1
+                    ->  Seq Scan on public.foo foo_2
+                          Output: ROW((foo_2.f1 + 3)), (foo_2.f1 + 3)
+                    ->  Foreign Scan on public.foo2 foo_3
+                          Output: ROW((foo_3.f1 + 3)), (foo_3.f1 + 3)
+                          Remote SQL: SELECT f1 FROM public.loct1
+[EXPLAIN]
+
+> update bar set f2 = f2 + 100
+> from
+>   ( select f1 from foo union all select f1+3 from foo ) ss
+> where bar.f1 = ss.f1
+[UPDATE 6]
+
+> select tableoid::regclass, * from bar order by 1,2
+tableoid|f1|f2
+bar|1|211
+bar|2|222
+bar|6|166
+bar2|3|233
+bar2|4|244
+bar2|7|177
+[SELECT 6]
+
+> truncate table loct1
+[TRUNCATE TABLE]
+
+> truncate table only foo
+[TRUNCATE TABLE]
+
+> insert into loct1 select generate_series(0, 2000, 2), generate_series(0, 2000, 2), generate_series(0, 2000, 2)
+[INSERT 0 1001]
+
+> insert into foo select generate_series(1, 2000, 2), generate_series(1, 2000, 2)
+[INSERT 0 1000]
+
+> SET enable_hashjoin to false
+[SET]
+
+> SET enable_nestloop to false
+[SET]
+
+> alter foreign table foo2 options (use_remote_estimate 'true')
+[ALTER FOREIGN TABLE]
+
+> create index i_loct1_f1 on loct1(f1)
+[CREATE INDEX]
+
+> create index i_foo_f1 on foo(f1)
+[CREATE INDEX]
+
+> analyze foo
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 2]
+
+> analyze loct1
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 2]
+
+> explain (verbose, costs off)
+> 	select foo.f1, loct1.f1 from foo join loct1 on (foo.f1 = loct1.f1) order by foo.f2 offset 10 limit 10
+QUERY PLAN
+Limit
+  Output: foo.f1, loct1.f1, foo.f2
+  ->  Sort
+        Output: foo.f1, loct1.f1, foo.f2
+        Sort Key: foo.f2
+        ->  Merge Join
+              Output: foo.f1, loct1.f1, foo.f2
+              Merge Cond: (foo.f1 = loct1.f1)
+              ->  Merge Append
+                    Sort Key: foo.f1
+                    ->  Index Scan using i_foo_f1 on public.foo foo_1
+                          Output: foo_1.f1, foo_1.f2
+                    ->  Foreign Scan on public.foo2 foo_2
+                          Output: foo_2.f1, foo_2.f2
+                          Remote SQL: SELECT f1, f2 FROM public.loct1 ORDER BY f1 ASC NULLS LAST
+              ->  Index Only Scan using i_loct1_f1 on public.loct1
+                    Output: loct1.f1
+[EXPLAIN]
+
+> select foo.f1, loct1.f1 from foo join loct1 on (foo.f1 = loct1.f1) order by foo.f2 offset 10 limit 10
+f1|f1
+20|20
+22|22
+24|24
+26|26
+28|28
+30|30
+32|32
+34|34
+36|36
+38|38
+[SELECT 10]
+
+> explain (verbose, costs off)
+> 	select foo.f1, loct1.f1 from foo left join loct1 on (foo.f1 = loct1.f1) order by foo.f2 offset 10 limit 10
+QUERY PLAN
+Limit
+  Output: foo.f1, loct1.f1, foo.f2
+  ->  Sort
+        Output: foo.f1, loct1.f1, foo.f2
+        Sort Key: foo.f2
+        ->  Merge Left Join
+              Output: foo.f1, loct1.f1, foo.f2
+              Merge Cond: (foo.f1 = loct1.f1)
+              ->  Merge Append
+                    Sort Key: foo.f1
+                    ->  Index Scan using i_foo_f1 on public.foo foo_1
+                          Output: foo_1.f1, foo_1.f2
+                    ->  Foreign Scan on public.foo2 foo_2
+                          Output: foo_2.f1, foo_2.f2
+                          Remote SQL: SELECT f1, f2 FROM public.loct1 ORDER BY f1 ASC NULLS LAST
+              ->  Index Only Scan using i_loct1_f1 on public.loct1
+                    Output: loct1.f1
+[EXPLAIN]
+
+> select foo.f1, loct1.f1 from foo left join loct1 on (foo.f1 = loct1.f1) order by foo.f2 offset 10 limit 10
+f1|f1
+10|10
+11|null
+12|12
+13|null
+14|14
+15|null
+16|16
+17|null
+18|18
+19|null
+[SELECT 10]
+
+> RESET enable_hashjoin
+[RESET]
+
+> RESET enable_nestloop
+[RESET]
+
+> begin
+[BEGIN]
+
+> declare c cursor for select * from bar where f1 = 7
+[DECLARE CURSOR]
+
+> fetch from c
+f1|f2
+7|177
+[FETCH 1]
+
+> update bar set f2 = null where current of c
+ERROR: WHERE CURRENT OF is not supported for this table type
+
+> rollback
+[ROLLBACK]
+
+> explain (verbose, costs off)
+> delete from foo where f1 < 5 returning *
+QUERY PLAN
+Delete on public.foo
+  Output: foo_1.f1, foo_1.f2
+  Delete on public.foo foo_1
+  Foreign Delete on public.foo2 foo_2
+  ->  Append
+        ->  Index Scan using i_foo_f1 on public.foo foo_1
+              Output: foo_1.tableoid, foo_1.ctid
+              Index Cond: (foo_1.f1 < 5)
+        ->  Foreign Delete on public.foo2 foo_2
+              Remote SQL: DELETE FROM public.loct1 WHERE ((f1 < 5)) RETURNING f1, f2
+[EXPLAIN]
+
+> delete from foo where f1 < 5 returning *
+f1|f2
+1|1
+3|3
+0|0
+2|2
+4|4
+[DELETE 5]
+
+> explain (verbose, costs off)
+> update bar set f2 = f2 + 100 returning *
+QUERY PLAN
+Update on public.bar
+  Output: bar_1.f1, bar_1.f2
+  Update on public.bar bar_1
+  Foreign Update on public.bar2 bar_2
+  ->  Result
+        Output: (bar.f2 + 100), bar.tableoid, bar.ctid, (NULL::record)
+        ->  Append
+              ->  Seq Scan on public.bar bar_1
+                    Output: bar_1.f2, bar_1.tableoid, bar_1.ctid, NULL::record
+              ->  Foreign Update on public.bar2 bar_2
+                    Remote SQL: UPDATE public.loct2 SET f2 = (f2 + 100) RETURNING f1, f2
+[EXPLAIN]
+
+> update bar set f2 = f2 + 100 returning *
+f1|f2
+1|311
+2|322
+6|266
+3|333
+4|344
+7|277
+[UPDATE 6]
+
+> CREATE TRIGGER trig_row_before
+> BEFORE UPDATE OR DELETE ON bar2
+> FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> CREATE TRIGGER trig_row_after
+> AFTER UPDATE OR DELETE ON bar2
+> FOR EACH ROW EXECUTE PROCEDURE trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> explain (verbose, costs off)
+> update bar set f2 = f2 + 100
+QUERY PLAN
+Update on public.bar
+  Update on public.bar bar_1
+  Foreign Update on public.bar2 bar_2
+    Remote SQL: UPDATE public.loct2 SET f1 = $2, f2 = $3, f3 = $4 WHERE ctid = $1 RETURNING f1, f2, f3
+  ->  Result
+        Output: (bar.f2 + 100), bar.tableoid, bar.ctid, (NULL::record)
+        ->  Append
+              ->  Seq Scan on public.bar bar_1
+                    Output: bar_1.f2, bar_1.tableoid, bar_1.ctid, NULL::record
+              ->  Foreign Scan on public.bar2 bar_2
+                    Output: bar_2.f2, bar_2.tableoid, bar_2.ctid, bar_2.*
+                    Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 FOR UPDATE
+[EXPLAIN]
+
+> update bar set f2 = f2 + 100
+NOTICE: trig_row_before(23, skidoo) BEFORE ROW UPDATE ON bar2
+NOTICE: OLD: (3,333,33),NEW: (3,433,33)
+NOTICE: trig_row_before(23, skidoo) BEFORE ROW UPDATE ON bar2
+NOTICE: OLD: (4,344,44),NEW: (4,444,44)
+NOTICE: trig_row_before(23, skidoo) BEFORE ROW UPDATE ON bar2
+NOTICE: OLD: (7,277,77),NEW: (7,377,77)
+NOTICE: trig_row_after(23, skidoo) AFTER ROW UPDATE ON bar2
+NOTICE: OLD: (3,333,33),NEW: (3,433,33)
+NOTICE: trig_row_after(23, skidoo) AFTER ROW UPDATE ON bar2
+NOTICE: OLD: (4,344,44),NEW: (4,444,44)
+NOTICE: trig_row_after(23, skidoo) AFTER ROW UPDATE ON bar2
+NOTICE: OLD: (7,277,77),NEW: (7,377,77)
+[UPDATE 6]
+
+> explain (verbose, costs off)
+> delete from bar where f2 < 400
+QUERY PLAN
+Delete on public.bar
+  Delete on public.bar bar_1
+  Foreign Delete on public.bar2 bar_2
+    Remote SQL: DELETE FROM public.loct2 WHERE ctid = $1 RETURNING f1, f2, f3
+  ->  Append
+        ->  Seq Scan on public.bar bar_1
+              Output: bar_1.tableoid, bar_1.ctid, NULL::record
+              Filter: (bar_1.f2 < 400)
+        ->  Foreign Scan on public.bar2 bar_2
+              Output: bar_2.tableoid, bar_2.ctid, bar_2.*
+              Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 WHERE ((f2 < 400)) FOR UPDATE
+[EXPLAIN]
+
+> delete from bar where f2 < 400
+NOTICE: trig_row_before(23, skidoo) BEFORE ROW DELETE ON bar2
+NOTICE: OLD: (7,377,77)
+NOTICE: trig_row_after(23, skidoo) AFTER ROW DELETE ON bar2
+NOTICE: OLD: (7,377,77)
+[DELETE 2]
+
+> drop table foo cascade
+NOTICE: drop cascades to foreign table foo2
+[DROP TABLE]
+
+> drop table bar cascade
+NOTICE: drop cascades to foreign table bar2
+[DROP TABLE]
+
+> drop table loct1
+[DROP TABLE]
+
+> drop table loct2
+[DROP TABLE]
+
+> create table parent (a int, b text)
+[CREATE TABLE]
+
+> create table loct1 (a int, b text)
+[CREATE TABLE]
+
+> create table loct2 (a int, b text)
+[CREATE TABLE]
+
+> create foreign table remt1 (a int, b text)
+>   server loopback options (table_name 'loct1')
+[CREATE FOREIGN TABLE]
+
+> create foreign table remt2 (a int, b text)
+>   server loopback options (table_name 'loct2')
+[CREATE FOREIGN TABLE]
+
+> alter foreign table remt1 inherit parent
+[ALTER FOREIGN TABLE]
+
+> insert into remt1 values (1, 'foo')
+[INSERT 0 1]
+
+> insert into remt1 values (2, 'bar')
+[INSERT 0 1]
+
+> insert into remt2 values (1, 'foo')
+[INSERT 0 1]
+
+> insert into remt2 values (2, 'bar')
+[INSERT 0 1]
+
+> analyze remt1
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 2]
+
+> analyze remt2
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 3]
+
+> explain (verbose, costs off)
+> update parent set b = parent.b || remt2.b from remt2 where parent.a = remt2.a returning *
+QUERY PLAN
+Update on public.parent
+  Output: parent_1.a, parent_1.b, remt2.a, remt2.b
+  Update on public.parent parent_1
+  Foreign Update on public.remt1 parent_2
+    Remote SQL: UPDATE public.loct1 SET b = $2 WHERE ctid = $1 RETURNING a, b
+  ->  Nested Loop
+        Output: (parent.b || remt2.b), remt2.*, remt2.a, remt2.b, parent.tableoid, parent.ctid, (NULL::record)
+        Join Filter: (parent.a = remt2.a)
+        ->  Append
+              ->  Seq Scan on public.parent parent_1
+                    Output: parent_1.b, parent_1.a, parent_1.tableoid, parent_1.ctid, NULL::record
+              ->  Foreign Scan on public.remt1 parent_2
+                    Output: parent_2.b, parent_2.a, parent_2.tableoid, parent_2.ctid, parent_2.*
+                    Remote SQL: SELECT a, b, ctid FROM public.loct1 FOR UPDATE
+        ->  Materialize
+              Output: remt2.b, remt2.*, remt2.a
+              ->  Foreign Scan on public.remt2
+                    Output: remt2.b, remt2.*, remt2.a
+                    Remote SQL: SELECT a, b FROM public.loct2
+[EXPLAIN]
+
+> update parent set b = parent.b || remt2.b from remt2 where parent.a = remt2.a returning *
+a|b|a|b
+1|foofoo|1|foo
+2|barbar|2|bar
+[UPDATE 2]
+
+> explain (verbose, costs off)
+> delete from parent using remt2 where parent.a = remt2.a returning parent
+QUERY PLAN
+Delete on public.parent
+  Output: parent_1.*
+  Delete on public.parent parent_1
+  Foreign Delete on public.remt1 parent_2
+    Remote SQL: DELETE FROM public.loct1 WHERE ctid = $1 RETURNING a, b
+  ->  Nested Loop
+        Output: remt2.*, parent.tableoid, parent.ctid
+        Join Filter: (parent.a = remt2.a)
+        ->  Append
+              ->  Seq Scan on public.parent parent_1
+                    Output: parent_1.a, parent_1.tableoid, parent_1.ctid
+              ->  Foreign Scan on public.remt1 parent_2
+                    Output: parent_2.a, parent_2.tableoid, parent_2.ctid
+                    Remote SQL: SELECT a, ctid FROM public.loct1 FOR UPDATE
+        ->  Materialize
+              Output: remt2.*, remt2.a
+              ->  Foreign Scan on public.remt2
+                    Output: remt2.*, remt2.a
+                    Remote SQL: SELECT a, b FROM public.loct2
+[EXPLAIN]
+
+> delete from parent using remt2 where parent.a = remt2.a returning parent
+parent
+(1,foofoo)
+(2,barbar)
+[DELETE 2]
+
+> drop foreign table remt1
+[DROP FOREIGN TABLE]
+
+> drop foreign table remt2
+[DROP FOREIGN TABLE]
+
+> drop table loct1
+[DROP TABLE]
+
+> drop table loct2
+[DROP TABLE]
+
+> drop table parent
+[DROP TABLE]
+

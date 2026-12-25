@@ -10,6 +10,7 @@ use std::path::Path;
 pub use teseladb_collation::Resolved;
 use teseladb_collation::{BundleInfo, LocaleModel};
 
+use crate::builder::RuleSource;
 use crate::resbundle::{self, Res};
 
 /// The collations of one bundle.
@@ -93,11 +94,9 @@ impl IcuCollations {
         &self.model
     }
 
-    /// The bundle where the rules of `collation` are found looking from `locale` up, and the rules.
-    pub fn rules(&self, locale: &str, collation: &str) -> Option<(&str, &str)> {
-        let owner = self.model.owner(locale, collation)?;
-        let text = &self.rules[&(owner.to_owned(), collation.to_owned())];
-        Some((owner, text.as_str()))
+    /// The rules of every bundle, by bundle and type.
+    pub fn into_rules(self) -> BTreeMap<(String, String), String> {
+        self.rules
     }
 
     /// What ICU opens for the locale ID `requested`.
@@ -113,5 +112,12 @@ impl IcuCollations {
     /// Every locale ID the reference server accepts.
     pub fn accepted(&self) -> Vec<String> {
         self.model.accepted()
+    }
+}
+
+impl RuleSource for IcuCollations {
+    fn rules(&self, locale: &str, collation: &str) -> Option<&str> {
+        let owner = self.model.owner(locale, collation)?;
+        self.rules.get(&(owner.to_owned(), collation.to_owned())).map(String::as_str)
     }
 }

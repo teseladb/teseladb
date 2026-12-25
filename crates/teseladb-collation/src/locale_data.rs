@@ -77,7 +77,7 @@ const CASE_FIRSTS: [CaseFirst; 3] = [CaseFirst::Off, CaseFirst::Lower, CaseFirst
 const BOOLS: [bool; 2] = [false, true];
 
 impl Writer {
-    fn string(&mut self, s: &str) {
+    pub(crate) fn string(&mut self, s: &str) {
         self.bytes(s.as_bytes());
     }
 
@@ -100,7 +100,7 @@ impl Writer {
         }
     }
 
-    fn ce(&mut self, ce: &Ce) {
+    pub(crate) fn ce(&mut self, ce: &Ce) {
         self.u32(ce.primary);
         self.u16(ce.secondary);
         self.u16(ce.tertiary);
@@ -108,7 +108,7 @@ impl Writer {
 }
 
 impl Reader<'_> {
-    fn string(&mut self) -> Result<String, DataError> {
+    pub(crate) fn string(&mut self) -> Result<String, DataError> {
         String::from_utf8(self.bytes()?.to_vec()).map_err(|_| DataError("a name not UTF-8"))
     }
 
@@ -132,7 +132,7 @@ impl Reader<'_> {
         Ok(s)
     }
 
-    fn ce(&mut self) -> Result<Ce, DataError> {
+    pub(crate) fn ce(&mut self) -> Result<Ce, DataError> {
         Ok(Ce { primary: self.u32()?, secondary: self.u16()?, tertiary: self.u16()? })
     }
 }

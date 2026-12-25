@@ -1,0 +1,59 @@
+> create extension @wrapper@
+[CREATE EXTENSION]
+
+> create server loopback foreign data wrapper @wrapper@ options (host '127.0.0.1', dbname 'fdw029v', port '5519')
+[CREATE SERVER]
+
+> create user mapping for current_user server loopback options (user 'ref')
+[CREATE USER MAPPING]
+
+> create table one (a int primary key)
+[CREATE TABLE]
+
+> create table many (a int, b int)
+[CREATE TABLE]
+
+> insert into one select g from generate_series(1, 50) g
+[INSERT 0 50]
+
+> insert into many select g % 5 + 1, g from generate_series(1, 500) g
+[INSERT 0 500]
+
+> create foreign table fone (a int) server loopback options (table_name 'one')
+[CREATE FOREIGN TABLE]
+
+> create foreign table fone2 (a int) server loopback options (table_name 'one')
+[CREATE FOREIGN TABLE]
+
+> create foreign table fmany (a int, b int) server loopback options (table_name 'many')
+[CREATE FOREIGN TABLE]
+
+> explain (costs off, verbose) select x.a from fone x join fone2 y on x.a = y.a where x.a in (select m.a from fmany m join fone z on m.a = z.a) order by 1 limit 8
+QUERY PLAN
+Limit
+  Output: x.a
+  ->  Merge Join
+        Output: x.a
+        Inner Unique: true
+        Merge Cond: (x.a = m.a)
+        ->  Foreign Scan
+              Output: x.a, y.a
+              Relations: (public.fone x) INNER JOIN (public.fone2 y)
+              Remote SQL: SELECT r1.a, r2.a FROM (public.one r1 INNER JOIN public.one r2 ON (((r1.a = r2.a)))) ORDER BY r1.a ASC NULLS LAST
+        ->  Unique
+              Output: m.a, z.a
+              ->  Foreign Scan
+                    Output: m.a, z.a
+                    Relations: (public.fmany m) INNER JOIN (public.fone z)
+                    Remote SQL: SELECT r5.a, r6.a FROM (public.many r5 INNER JOIN public.one r6 ON (((r5.a = r6.a)))) ORDER BY r5.a ASC NULLS LAST
+[EXPLAIN]
+
+> select x.a from fone x join fone2 y on x.a = y.a where x.a in (select m.a from fmany m join fone z on m.a = z.a) order by 1 limit 8
+a
+1
+2
+3
+4
+5
+[SELECT 5]
+

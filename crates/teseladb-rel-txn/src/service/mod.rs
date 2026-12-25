@@ -9,7 +9,7 @@ use std::rc::Rc;
 use teseladb_range::rows::sequence::State;
 use teseladb_rel_core::error::Severity;
 use teseladb_rel_core::services::{
-    EndHook, Isolation, PreparedEnd, Snapshot, TxnModes, WaitPolicy,
+    EndHook, Isolation, PreparedEnd, SchemaInUse, Snapshot, TxnModes, WaitPolicy,
 };
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult, Txn, states};
 use teseladb_rel_store::kv::{KvHandle, KvSource, ReadAt, See};
@@ -55,7 +55,7 @@ impl Txns {
     }
 
     /// The service of the transaction in course.
-    pub(crate) fn of(s: &mut Session) -> SqlResult<Txns> {
+    pub fn of(s: &mut Session) -> SqlResult<Txns> {
         Ok(tx(s)?.txns.clone())
     }
 
@@ -182,9 +182,11 @@ impl Txns {
         s: &mut Session,
         run: impl FnOnce(&mut Advisory) -> SqlResult<T>,
     ) -> SqlResult<T> {
+        let schema = s.slot::<SchemaInUse>().clone();
         let state = s.slot::<Slot>();
         let mut advisory =
             state.advisory.take().unwrap_or_else(|| Advisory::new(self.cluster.clone()));
+        advisory.client().borrow_mut().works_at(schema);
         if let Some(tx) = &state.tx {
             Client::pair(&tx.client, advisory.client());
         }
@@ -359,6 +361,7 @@ impl Txn for Txns {
         read_only: bool,
         deferrable: bool,
     ) -> SqlResult<()> {
+        let schema = s.slot::<SchemaInUse>().clone();
         let state = s.slot::<Slot>();
         if state.tx.is_some() {
             return Err(SqlError::new(
@@ -367,6 +370,7 @@ impl Txn for Txns {
             ));
         }
         let tx = Tx::new(self.clone(), isolation, read_only, deferrable);
+        tx.client.borrow_mut().works_at(schema);
         if let Some(a) = &state.advisory {
             Client::pair(&tx.client, a.client());
         }

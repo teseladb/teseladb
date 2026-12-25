@@ -5,6 +5,7 @@
 
 use std::path::Path;
 
+use teseladb_unicodegen::builder::RuleSource;
 use teseladb_unicodegen::icu_collations;
 use teseladb_unicodegen::locales::IcuCollations;
 use teseladb_unicodegen::rules::{Rule, Setting, parse};
@@ -29,7 +30,7 @@ fn every_tailoring_parses_and_its_imports_exist() {
     let mut relations = 0;
     for id in &accepted {
         let r = icu.resolve(id);
-        let (_, text) = icu.rules(&r.locale, &r.collation).expect("the rules it resolved to");
+        let text = icu.rules(&r.locale, &r.collation).expect("the rules it resolved to");
         let rules = parse(text).unwrap_or_else(|e| panic!("{id}: {e:?}"));
         for rule in &rules {
             match rule {
@@ -166,7 +167,7 @@ fn every_tailoring_the_reference_accepts_builds() {
         if !built.insert((r.locale.clone(), r.collation.clone())) {
             continue;
         }
-        let (_, text) = icu.rules(&r.locale, &r.collation).unwrap();
+        let text = icu.rules(&r.locale, &r.collation).unwrap();
         let t = Builder::new(&root, &elements, &icu, variable_top, han)
             .build(text)
             .unwrap_or_else(|e| panic!("{id} ({} {}): {e}", r.locale, r.collation));

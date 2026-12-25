@@ -1,0 +1,658 @@
+> SET timezone = 'PST8PDT'
+[SET]
+
+> CREATE EXTENSION @wrapper@
+[CREATE EXTENSION]
+
+> CREATE SERVER testserver1 FOREIGN DATA WRAPPER @wrapper@
+[CREATE SERVER]
+
+> CREATE SERVER loopback FOREIGN DATA WRAPPER @wrapper@
+> 	OPTIONS (host '127.0.0.1', dbname 'fdw029v', port '5519')
+[CREATE SERVER]
+
+> CREATE SERVER loopback2 FOREIGN DATA WRAPPER @wrapper@
+> 	OPTIONS (host '127.0.0.1', dbname 'fdw029v', port '5519')
+[CREATE SERVER]
+
+> CREATE SERVER loopback3 FOREIGN DATA WRAPPER @wrapper@
+> 	OPTIONS (host '127.0.0.1', dbname 'fdw029v', port '5519')
+[CREATE SERVER]
+
+> CREATE USER MAPPING FOR public SERVER testserver1
+> 	OPTIONS (user 'value', password 'value')
+[CREATE USER MAPPING]
+
+> CREATE USER MAPPING FOR CURRENT_USER SERVER loopback OPTIONS (user 'ref')
+[CREATE USER MAPPING]
+
+> CREATE USER MAPPING FOR CURRENT_USER SERVER loopback2 OPTIONS (user 'ref')
+[CREATE USER MAPPING]
+
+> CREATE USER MAPPING FOR public SERVER loopback3 OPTIONS (user 'ref')
+[CREATE USER MAPPING]
+
+> CREATE TYPE user_enum AS ENUM ('foo', 'bar', 'buz')
+[CREATE TYPE]
+
+> CREATE SCHEMA "S 1"
+[CREATE SCHEMA]
+
+> CREATE TABLE "S 1"."T 1" (
+> 	"C 1" int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	c4 timestamptz,
+> 	c5 timestamp,
+> 	c6 varchar(10),
+> 	c7 char(10),
+> 	c8 user_enum,
+> 	CONSTRAINT t1_pkey PRIMARY KEY ("C 1")
+> )
+[CREATE TABLE]
+
+> CREATE TABLE "S 1"."T 2" (
+> 	c1 int NOT NULL,
+> 	c2 text,
+> 	CONSTRAINT t2_pkey PRIMARY KEY (c1)
+> )
+[CREATE TABLE]
+
+> CREATE TABLE "S 1"."T 3" (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	CONSTRAINT t3_pkey PRIMARY KEY (c1)
+> )
+[CREATE TABLE]
+
+> CREATE TABLE "S 1"."T 4" (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	CONSTRAINT t4_pkey PRIMARY KEY (c1)
+> )
+[CREATE TABLE]
+
+> ALTER TABLE "S 1"."T 1" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> ALTER TABLE "S 1"."T 2" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> ALTER TABLE "S 1"."T 3" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> ALTER TABLE "S 1"."T 4" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> INSERT INTO "S 1"."T 1"
+> 	SELECT id,
+> 	       id % 10,
+> 	       to_char(id, 'FM00000'),
+> 	       '1970-01-01'::timestamptz + ((id % 100) || ' days')::interval,
+> 	       '1970-01-01'::timestamp + ((id % 100) || ' days')::interval,
+> 	       id % 10,
+> 	       id % 10,
+> 	       'foo'::user_enum
+> 	FROM generate_series(1, 1000) id
+[INSERT 0 1000]
+
+> INSERT INTO "S 1"."T 2"
+> 	SELECT id,
+> 	       'AAA' || to_char(id, 'FM000')
+> 	FROM generate_series(1, 100) id
+[INSERT 0 100]
+
+> INSERT INTO "S 1"."T 3"
+> 	SELECT id,
+> 	       id + 1,
+> 	       'AAA' || to_char(id, 'FM000')
+> 	FROM generate_series(1, 100) id
+[INSERT 0 100]
+
+> DELETE FROM "S 1"."T 3" WHERE c1 % 2 != 0
+[DELETE 50]
+
+> INSERT INTO "S 1"."T 4"
+> 	SELECT id,
+> 	       id + 1,
+> 	       'AAA' || to_char(id, 'FM000')
+> 	FROM generate_series(1, 100) id
+[INSERT 0 100]
+
+> DELETE FROM "S 1"."T 4" WHERE c1 % 3 != 0
+[DELETE 67]
+
+> ANALYZE "S 1"."T 1"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> ANALYZE "S 1"."T 2"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> ANALYZE "S 1"."T 3"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> ANALYZE "S 1"."T 4"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> CREATE FOREIGN TABLE ft1 (
+> 	c0 int,
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	c4 timestamptz,
+> 	c5 timestamp,
+> 	c6 varchar(10),
+> 	c7 char(10) default 'ft1',
+> 	c8 user_enum
+> ) SERVER loopback
+[CREATE FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft1 DROP COLUMN c0
+[ALTER FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft2 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	cx int,
+> 	c3 text,
+> 	c4 timestamptz,
+> 	c5 timestamp,
+> 	c6 varchar(10),
+> 	c7 char(10) default 'ft2',
+> 	c8 user_enum
+> ) SERVER loopback
+[CREATE FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft2 DROP COLUMN cx
+[ALTER FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft4 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback OPTIONS (schema_name 'S 1', table_name 'T 3')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft5 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback OPTIONS (schema_name 'S 1', table_name 'T 4')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft6 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback2 OPTIONS (schema_name 'S 1', table_name 'T 4')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft7 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback3 OPTIONS (schema_name 'S 1', table_name 'T 4')
+[CREATE FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft1 OPTIONS (schema_name 'S 1', table_name 'T 1')
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft2 OPTIONS (schema_name 'S 1', table_name 'T 1')
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft1 ALTER COLUMN c1 OPTIONS (column_name 'C 1')
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft2 ALTER COLUMN c1 OPTIONS (column_name 'C 1')
+[ALTER FOREIGN TABLE]
+
+> ANALYZE ft1
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 1]
+
+> ALTER FOREIGN TABLE ft2 OPTIONS (use_remote_estimate 'true')
+[ALTER FOREIGN TABLE]
+
+> CREATE TABLE tru_rtable0 (id int primary key)
+[CREATE TABLE]
+
+> CREATE FOREIGN TABLE tru_ftable (id int)
+>        SERVER loopback OPTIONS (table_name 'tru_rtable0')
+[CREATE FOREIGN TABLE]
+
+> INSERT INTO tru_rtable0 (SELECT x FROM generate_series(1,10) x)
+[INSERT 0 10]
+
+> CREATE TABLE tru_ptable (id int) PARTITION BY HASH(id)
+[CREATE TABLE]
+
+> CREATE TABLE tru_ptable__p0 PARTITION OF tru_ptable
+>                             FOR VALUES WITH (MODULUS 2, REMAINDER 0)
+[CREATE TABLE]
+
+> CREATE TABLE tru_rtable1 (id int primary key)
+[CREATE TABLE]
+
+> CREATE FOREIGN TABLE tru_ftable__p1 PARTITION OF tru_ptable
+>                                     FOR VALUES WITH (MODULUS 2, REMAINDER 1)
+>        SERVER loopback OPTIONS (table_name 'tru_rtable1')
+[CREATE FOREIGN TABLE]
+
+> INSERT INTO tru_ptable (SELECT x FROM generate_series(11,20) x)
+[INSERT 0 10]
+
+> CREATE TABLE tru_pk_table(id int primary key)
+[CREATE TABLE]
+
+> CREATE TABLE tru_fk_table(fkey int references tru_pk_table(id))
+[CREATE TABLE]
+
+> INSERT INTO tru_pk_table (SELECT x FROM generate_series(1,10) x)
+[INSERT 0 10]
+
+> INSERT INTO tru_fk_table (SELECT x % 10 + 1 FROM generate_series(5,25) x)
+[INSERT 0 21]
+
+> CREATE FOREIGN TABLE tru_pk_ftable (id int)
+>        SERVER loopback OPTIONS (table_name 'tru_pk_table')
+[CREATE FOREIGN TABLE]
+
+> CREATE TABLE tru_rtable_parent (id int)
+[CREATE TABLE]
+
+> CREATE TABLE tru_rtable_child (id int)
+[CREATE TABLE]
+
+> CREATE FOREIGN TABLE tru_ftable_parent (id int)
+>        SERVER loopback OPTIONS (table_name 'tru_rtable_parent')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE tru_ftable_child () INHERITS (tru_ftable_parent)
+>        SERVER loopback OPTIONS (table_name 'tru_rtable_child')
+[CREATE FOREIGN TABLE]
+
+> INSERT INTO tru_rtable_parent (SELECT x FROM generate_series(1,8) x)
+[INSERT 0 8]
+
+> INSERT INTO tru_rtable_child  (SELECT x FROM generate_series(10, 18) x)
+[INSERT 0 9]
+
+> SELECT sum(id) FROM tru_ftable
+sum
+55
+[SELECT 1]
+
+> TRUNCATE tru_ftable
+[TRUNCATE TABLE]
+
+> SELECT count(*) FROM tru_rtable0
+count
+0
+[SELECT 1]
+
+> SELECT count(*) FROM tru_ftable
+count
+0
+[SELECT 1]
+
+> ALTER SERVER loopback OPTIONS (ADD truncatable 'false')
+[ALTER SERVER]
+
+> TRUNCATE tru_ftable
+ERROR: foreign table "tru_ftable" does not allow truncates
+
+> ALTER FOREIGN TABLE tru_ftable OPTIONS (ADD truncatable 'true')
+[ALTER FOREIGN TABLE]
+
+> TRUNCATE tru_ftable
+[TRUNCATE TABLE]
+
+> ALTER FOREIGN TABLE tru_ftable OPTIONS (SET truncatable 'false')
+[ALTER FOREIGN TABLE]
+
+> TRUNCATE tru_ftable
+ERROR: foreign table "tru_ftable" does not allow truncates
+
+> ALTER SERVER loopback OPTIONS (DROP truncatable)
+[ALTER SERVER]
+
+> ALTER FOREIGN TABLE tru_ftable OPTIONS (SET truncatable 'false')
+[ALTER FOREIGN TABLE]
+
+> TRUNCATE tru_ftable
+ERROR: foreign table "tru_ftable" does not allow truncates
+
+> ALTER FOREIGN TABLE tru_ftable OPTIONS (SET truncatable 'true')
+[ALTER FOREIGN TABLE]
+
+> TRUNCATE tru_ftable
+[TRUNCATE TABLE]
+
+> SELECT sum(id) FROM tru_ptable
+sum
+155
+[SELECT 1]
+
+> TRUNCATE tru_ptable
+[TRUNCATE TABLE]
+
+> SELECT count(*) FROM tru_ptable
+count
+0
+[SELECT 1]
+
+> SELECT count(*) FROM tru_ptable__p0
+count
+0
+[SELECT 1]
+
+> SELECT count(*) FROM tru_ftable__p1
+count
+0
+[SELECT 1]
+
+> SELECT count(*) FROM tru_rtable1
+count
+0
+[SELECT 1]
+
+> SELECT sum(id) FROM tru_pk_ftable
+sum
+55
+[SELECT 1]
+
+> TRUNCATE tru_pk_ftable
+ERROR: cannot truncate a table referenced in a foreign key constraint (Table "tru_fk_table" references "tru_pk_table".)
+
+> TRUNCATE tru_pk_ftable CASCADE
+[TRUNCATE TABLE]
+
+> SELECT count(*) FROM tru_pk_ftable
+count
+0
+[SELECT 1]
+
+> SELECT count(*) FROM tru_fk_table
+count
+0
+[SELECT 1]
+
+> INSERT INTO tru_ftable (SELECT x FROM generate_series(1,8) x)
+[INSERT 0 8]
+
+> INSERT INTO tru_pk_ftable (SELECT x FROM generate_series(3,10) x)
+[INSERT 0 8]
+
+> SELECT count(*) from tru_ftable
+count
+8
+[SELECT 1]
+
+> SELECT count(*) from tru_pk_ftable
+count
+8
+[SELECT 1]
+
+> TRUNCATE tru_ftable, tru_pk_ftable CASCADE
+[TRUNCATE TABLE]
+
+> SELECT count(*) from tru_ftable
+count
+0
+[SELECT 1]
+
+> SELECT count(*) from tru_pk_ftable
+count
+0
+[SELECT 1]
+
+> TRUNCATE ONLY tru_ftable_parent
+[TRUNCATE TABLE]
+
+> SELECT sum(id) FROM tru_ftable_parent
+sum
+126
+[SELECT 1]
+
+> TRUNCATE tru_ftable_parent
+[TRUNCATE TABLE]
+
+> SELECT count(*) FROM tru_ftable_parent
+count
+0
+[SELECT 1]
+
+> CREATE TABLE tru_rtable0_child () INHERITS (tru_rtable0)
+[CREATE TABLE]
+
+> INSERT INTO tru_rtable0 (SELECT x FROM generate_series(5,9) x)
+[INSERT 0 5]
+
+> INSERT INTO tru_rtable0_child (SELECT x FROM generate_series(10,14) x)
+[INSERT 0 5]
+
+> SELECT sum(id) FROM tru_ftable
+sum
+95
+[SELECT 1]
+
+> TRUNCATE ONLY tru_ftable
+[TRUNCATE TABLE]
+
+> SELECT count(*) FROM tru_ftable
+count
+0
+[SELECT 1]
+
+> INSERT INTO tru_rtable0 (SELECT x FROM generate_series(21,25) x)
+[INSERT 0 5]
+
+> INSERT INTO tru_rtable0_child (SELECT x FROM generate_series(26,30) x)
+[INSERT 0 5]
+
+> SELECT sum(id) FROM tru_ftable
+sum
+255
+[SELECT 1]
+
+> TRUNCATE tru_ftable
+[TRUNCATE TABLE]
+
+> SELECT count(*) FROM tru_ftable
+count
+0
+[SELECT 1]
+
+> DROP FOREIGN TABLE tru_ftable_parent, tru_ftable_child, tru_pk_ftable,tru_ftable__p1,tru_ftable
+[DROP FOREIGN TABLE]
+
+> DROP TABLE tru_rtable0, tru_rtable1, tru_ptable, tru_ptable__p0, tru_pk_table, tru_fk_table,
+> tru_rtable_parent,tru_rtable_child, tru_rtable0_child
+[DROP TABLE]
+
+> CREATE SCHEMA import_source
+[CREATE SCHEMA]
+
+> CREATE TABLE import_source.t1 (c1 int, c2 varchar NOT NULL)
+[CREATE TABLE]
+
+> CREATE TABLE import_source.t2 (c1 int default 42, c2 varchar NULL, c3 text collate "POSIX")
+[CREATE TABLE]
+
+> CREATE TYPE typ1 AS (m1 int, m2 varchar)
+[CREATE TYPE]
+
+> CREATE TABLE import_source.t3 (c1 timestamptz default now(), c2 typ1)
+[CREATE TABLE]
+
+> CREATE TABLE import_source."x 4" (c1 float8, "C 2" text, c3 varchar(42))
+[CREATE TABLE]
+
+> CREATE TABLE import_source."x 5" (c1 float8)
+[CREATE TABLE]
+
+> ALTER TABLE import_source."x 5" DROP COLUMN c1
+[ALTER TABLE]
+
+> CREATE TABLE import_source."x 6" (c1 int, c2 int generated always as (c1 * 2) stored)
+[CREATE TABLE]
+
+> CREATE TABLE import_source.t4 (c1 int) PARTITION BY RANGE (c1)
+[CREATE TABLE]
+
+> CREATE TABLE import_source.t4_part PARTITION OF import_source.t4
+>   FOR VALUES FROM (1) TO (100)
+[CREATE TABLE]
+
+> CREATE TABLE import_source.t4_part2 PARTITION OF import_source.t4
+>   FOR VALUES FROM (100) TO (200)
+[CREATE TABLE]
+
+> CREATE SCHEMA import_dest1
+[CREATE SCHEMA]
+
+> IMPORT FOREIGN SCHEMA import_source FROM SERVER loopback INTO import_dest1
+[IMPORT FOREIGN SCHEMA]
+
+> CREATE SCHEMA import_dest2
+[CREATE SCHEMA]
+
+> IMPORT FOREIGN SCHEMA import_source FROM SERVER loopback INTO import_dest2
+>   OPTIONS (import_default 'true')
+[IMPORT FOREIGN SCHEMA]
+
+> CREATE SCHEMA import_dest3
+[CREATE SCHEMA]
+
+> IMPORT FOREIGN SCHEMA import_source FROM SERVER loopback INTO import_dest3
+>   OPTIONS (import_collate 'false', import_generated 'false', import_not_null 'false')
+[IMPORT FOREIGN SCHEMA]
+
+> CREATE SCHEMA import_dest4
+[CREATE SCHEMA]
+
+> IMPORT FOREIGN SCHEMA import_source LIMIT TO (t1, nonesuch, t4_part)
+>   FROM SERVER loopback INTO import_dest4
+[IMPORT FOREIGN SCHEMA]
+
+> IMPORT FOREIGN SCHEMA import_source EXCEPT (t1, "x 4", nonesuch, t4_part)
+>   FROM SERVER loopback INTO import_dest4
+[IMPORT FOREIGN SCHEMA]
+
+> IMPORT FOREIGN SCHEMA import_source FROM SERVER loopback INTO import_dest4
+ERROR: relation "t1" already exists
+
+> IMPORT FOREIGN SCHEMA nonesuch FROM SERVER loopback INTO import_dest4
+ERROR: schema "nonesuch" is not present on foreign server "loopback"
+
+> IMPORT FOREIGN SCHEMA nonesuch FROM SERVER loopback INTO notthere
+ERROR: schema "notthere" does not exist
+
+> IMPORT FOREIGN SCHEMA nonesuch FROM SERVER nowhere INTO notthere
+ERROR: server "nowhere" does not exist
+
+> CREATE TYPE "Colors" AS ENUM ('red', 'green', 'blue')
+[CREATE TYPE]
+
+> CREATE TABLE import_source.t5 (c1 int, c2 text collate "C", "Col" "Colors")
+[CREATE TABLE]
+
+> CREATE SCHEMA import_dest5
+[CREATE SCHEMA]
+
+> BEGIN
+[BEGIN]
+
+> DROP TYPE "Colors" CASCADE
+NOTICE: drop cascades to column Col of table import_source.t5
+[DROP TYPE]
+
+> IMPORT FOREIGN SCHEMA import_source LIMIT TO (t5)
+>   FROM SERVER loopback INTO import_dest5
+ERROR: type "public.Colors" does not exist
+
+> ROLLBACK
+[ROLLBACK]
+
+> BEGIN
+[BEGIN]
+
+> CREATE SERVER fetch101 FOREIGN DATA WRAPPER @wrapper@ OPTIONS( fetch_size '101' )
+[CREATE SERVER]
+
+> SELECT count(*)
+> FROM pg_foreign_server
+> WHERE srvname = 'fetch101'
+> AND srvoptions @> array['fetch_size=101']
+count
+1
+[SELECT 1]
+
+> ALTER SERVER fetch101 OPTIONS( SET fetch_size '202' )
+[ALTER SERVER]
+
+> SELECT count(*)
+> FROM pg_foreign_server
+> WHERE srvname = 'fetch101'
+> AND srvoptions @> array['fetch_size=101']
+count
+0
+[SELECT 1]
+
+> SELECT count(*)
+> FROM pg_foreign_server
+> WHERE srvname = 'fetch101'
+> AND srvoptions @> array['fetch_size=202']
+count
+1
+[SELECT 1]
+
+> CREATE FOREIGN TABLE table30000 ( x int ) SERVER fetch101 OPTIONS ( fetch_size '30000' )
+[CREATE FOREIGN TABLE]
+
+> SELECT COUNT(*)
+> FROM pg_foreign_table
+> WHERE ftrelid = 'table30000'::regclass
+> AND ftoptions @> array['fetch_size=30000']
+count
+1
+[SELECT 1]
+
+> ALTER FOREIGN TABLE table30000 OPTIONS ( SET fetch_size '60000')
+[ALTER FOREIGN TABLE]
+
+> SELECT COUNT(*)
+> FROM pg_foreign_table
+> WHERE ftrelid = 'table30000'::regclass
+> AND ftoptions @> array['fetch_size=30000']
+count
+0
+[SELECT 1]
+
+> SELECT COUNT(*)
+> FROM pg_foreign_table
+> WHERE ftrelid = 'table30000'::regclass
+> AND ftoptions @> array['fetch_size=60000']
+count
+1
+[SELECT 1]
+
+> ROLLBACK
+[ROLLBACK]
+

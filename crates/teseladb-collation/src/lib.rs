@@ -18,6 +18,8 @@
 #![cfg_attr(coverage, feature(coverage_attribute))]
 #![forbid(unsafe_code)]
 
+pub mod builder;
+mod custom;
 mod data;
 mod elements;
 mod fxhash;
@@ -27,6 +29,10 @@ mod nfd;
 mod options;
 mod reorder;
 mod root;
+pub mod root_elements;
+mod rule_texts;
+pub mod rules;
+mod scripts;
 mod sortkey;
 mod spec;
 mod tailored;
@@ -34,6 +40,7 @@ mod tailoring;
 
 use std::cmp::Ordering;
 
+pub use custom::RuleCollation;
 pub use data::{COMMON_WEIGHT16, Ce, DataError, MERGE_SEPARATOR_PRIMARY, Tables, implicit_primary};
 pub use elements::{Mappings, elements, elements_numeric};
 pub use locale_data::{LocaleTables, TailoringData};
@@ -41,6 +48,8 @@ pub use locales::{BundleInfo, LocaleModel, Resolved};
 pub use options::{CaseFirst, MaxVariable, Settings};
 pub use reorder::Reordering;
 pub use root::{Root, root};
+pub use rule_texts::RuleTexts;
+pub use scripts::reordering_of;
 pub use sortkey::{Alternate, Strength};
 pub use spec::{CollationSpec, ICU_VERSION, ParsedCollation, SpecError, parse_collation};
 pub use tailored::Tailored;
@@ -93,17 +102,22 @@ impl Collation {
         let tailoring = tailoring::tailoring_for(locale)?;
         let mut c = Collation { tailoring, ..Collation::default() };
         if let Some(id) = tailoring {
-            let s = tailoring::settings(id);
-            c.strength = s.strength.unwrap_or(c.strength);
-            c.alternate = s.alternate.unwrap_or(c.alternate);
-            c.case_first = s.case_first.unwrap_or(c.case_first);
-            c.case_level = s.case_level.unwrap_or(c.case_level);
-            c.numeric_ordering = s.numeric_ordering.unwrap_or(c.numeric_ordering);
-            c.max_variable = s.max_variable.unwrap_or(c.max_variable);
-            c.normalization = s.normalization.unwrap_or(c.normalization);
-            c.backwards = s.backwards;
+            c.apply(tailoring::settings(id));
         }
         Ok(c)
+    }
+
+    /// Takes the options that some rules set.
+    pub(crate) fn apply(&mut self, s: &Settings) {
+        let c = self;
+        c.strength = s.strength.unwrap_or(c.strength);
+        c.alternate = s.alternate.unwrap_or(c.alternate);
+        c.case_first = s.case_first.unwrap_or(c.case_first);
+        c.case_level = s.case_level.unwrap_or(c.case_level);
+        c.numeric_ordering = s.numeric_ordering.unwrap_or(c.numeric_ordering);
+        c.max_variable = s.max_variable.unwrap_or(c.max_variable);
+        c.normalization = s.normalization.unwrap_or(c.normalization);
+        c.backwards = s.backwards;
     }
 
     /// What the locale's tailoring sets (nothing for the root).

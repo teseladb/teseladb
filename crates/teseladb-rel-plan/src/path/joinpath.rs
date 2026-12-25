@@ -95,7 +95,8 @@ pub fn add_paths_to_joinrel(
         hash_inner(p, sides, &extra)?;
     }
     if extra.pgs_mask & pgs::FOREIGNJOIN != 0 {
-        let join = ForeignJoin { joinrel, outer, inner, jointype: as_joined, sjinfo, restrictlist };
+        // It has to know of a side that would have to have no repeated rows: a join there would not take them out.
+        let join = ForeignJoin { joinrel, outer, inner, jointype, sjinfo, restrictlist };
         foreign::join_paths(p, root, &join)?;
     }
     Ok(())

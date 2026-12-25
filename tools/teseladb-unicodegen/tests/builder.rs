@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use teseladb_collation::{Alternate, CaseFirst, Collation, MaxVariable, Root, Strength, Tailored};
-use teseladb_unicodegen::builder::{Builder, Tailoring};
+use teseladb_unicodegen::builder::{BuildError, Builder, Tailoring};
 use teseladb_unicodegen::locales::{Bundle, IcuCollations};
 use teseladb_unicodegen::root_elements::RootElements;
 use teseladb_unicodegen::{build_root, han_first_primary};
@@ -36,7 +36,7 @@ fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    fn build(&self, rules: &str) -> Result<Tailoring, String> {
+    fn build(&self, rules: &str) -> Result<Tailoring, BuildError> {
         Builder::new(&self.root, &self.elements, &self.icu, self.variable_top, self.han)
             .build(rules)
     }
@@ -86,7 +86,7 @@ fn rules_icu_refuses_are_refused_with_the_reason() {
         ("&a<<<<b<<<<c<<<<d<<<<e", "quaternary tailoring gap too small"),
     ] {
         let err = f.build(rules).unwrap_err();
-        assert!(err.contains(why), "{rules:?}: {err}");
+        assert!(err.reason.contains(why), "{rules:?}: {err}");
     }
 }
 
@@ -178,5 +178,5 @@ fn tertiary_and_secondary_gaps() {
     let rules: String = std::iter::once("&[last secondary ignorable]".to_owned())
         .chain((0..200).map(|i| format!("<<<'{}'", char::from_u32(0xE200 + i).unwrap())))
         .collect();
-    assert!(f.build(&rules).unwrap_err().contains("tertiary tailoring gap too small"));
+    assert!(f.build(&rules).unwrap_err().reason.contains("tertiary tailoring gap too small"));
 }

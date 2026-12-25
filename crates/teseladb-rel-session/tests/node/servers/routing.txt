@@ -1,0 +1,1025 @@
+> SET timezone = 'PST8PDT'
+[SET]
+
+> CREATE EXTENSION @wrapper@
+[CREATE EXTENSION]
+
+> CREATE SERVER testserver1 FOREIGN DATA WRAPPER @wrapper@
+[CREATE SERVER]
+
+> CREATE SERVER loopback FOREIGN DATA WRAPPER @wrapper@
+> 	OPTIONS (host '127.0.0.1', dbname 'fdw029v', port '5519')
+[CREATE SERVER]
+
+> CREATE SERVER loopback2 FOREIGN DATA WRAPPER @wrapper@
+> 	OPTIONS (host '127.0.0.1', dbname 'fdw029v', port '5519')
+[CREATE SERVER]
+
+> CREATE SERVER loopback3 FOREIGN DATA WRAPPER @wrapper@
+> 	OPTIONS (host '127.0.0.1', dbname 'fdw029v', port '5519')
+[CREATE SERVER]
+
+> CREATE USER MAPPING FOR public SERVER testserver1
+> 	OPTIONS (user 'value', password 'value')
+[CREATE USER MAPPING]
+
+> CREATE USER MAPPING FOR CURRENT_USER SERVER loopback OPTIONS (user 'ref')
+[CREATE USER MAPPING]
+
+> CREATE USER MAPPING FOR CURRENT_USER SERVER loopback2 OPTIONS (user 'ref')
+[CREATE USER MAPPING]
+
+> CREATE USER MAPPING FOR public SERVER loopback3 OPTIONS (user 'ref')
+[CREATE USER MAPPING]
+
+> CREATE TYPE user_enum AS ENUM ('foo', 'bar', 'buz')
+[CREATE TYPE]
+
+> CREATE SCHEMA "S 1"
+[CREATE SCHEMA]
+
+> CREATE TABLE "S 1"."T 1" (
+> 	"C 1" int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	c4 timestamptz,
+> 	c5 timestamp,
+> 	c6 varchar(10),
+> 	c7 char(10),
+> 	c8 user_enum,
+> 	CONSTRAINT t1_pkey PRIMARY KEY ("C 1")
+> )
+[CREATE TABLE]
+
+> CREATE TABLE "S 1"."T 2" (
+> 	c1 int NOT NULL,
+> 	c2 text,
+> 	CONSTRAINT t2_pkey PRIMARY KEY (c1)
+> )
+[CREATE TABLE]
+
+> CREATE TABLE "S 1"."T 3" (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	CONSTRAINT t3_pkey PRIMARY KEY (c1)
+> )
+[CREATE TABLE]
+
+> CREATE TABLE "S 1"."T 4" (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	CONSTRAINT t4_pkey PRIMARY KEY (c1)
+> )
+[CREATE TABLE]
+
+> ALTER TABLE "S 1"."T 1" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> ALTER TABLE "S 1"."T 2" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> ALTER TABLE "S 1"."T 3" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> ALTER TABLE "S 1"."T 4" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> INSERT INTO "S 1"."T 1"
+> 	SELECT id,
+> 	       id % 10,
+> 	       to_char(id, 'FM00000'),
+> 	       '1970-01-01'::timestamptz + ((id % 100) || ' days')::interval,
+> 	       '1970-01-01'::timestamp + ((id % 100) || ' days')::interval,
+> 	       id % 10,
+> 	       id % 10,
+> 	       'foo'::user_enum
+> 	FROM generate_series(1, 1000) id
+[INSERT 0 1000]
+
+> INSERT INTO "S 1"."T 2"
+> 	SELECT id,
+> 	       'AAA' || to_char(id, 'FM000')
+> 	FROM generate_series(1, 100) id
+[INSERT 0 100]
+
+> INSERT INTO "S 1"."T 3"
+> 	SELECT id,
+> 	       id + 1,
+> 	       'AAA' || to_char(id, 'FM000')
+> 	FROM generate_series(1, 100) id
+[INSERT 0 100]
+
+> DELETE FROM "S 1"."T 3" WHERE c1 % 2 != 0
+[DELETE 50]
+
+> INSERT INTO "S 1"."T 4"
+> 	SELECT id,
+> 	       id + 1,
+> 	       'AAA' || to_char(id, 'FM000')
+> 	FROM generate_series(1, 100) id
+[INSERT 0 100]
+
+> DELETE FROM "S 1"."T 4" WHERE c1 % 3 != 0
+[DELETE 67]
+
+> ANALYZE "S 1"."T 1"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> ANALYZE "S 1"."T 2"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> ANALYZE "S 1"."T 3"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> ANALYZE "S 1"."T 4"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> CREATE FOREIGN TABLE ft1 (
+> 	c0 int,
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	c4 timestamptz,
+> 	c5 timestamp,
+> 	c6 varchar(10),
+> 	c7 char(10) default 'ft1',
+> 	c8 user_enum
+> ) SERVER loopback
+[CREATE FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft1 DROP COLUMN c0
+[ALTER FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft2 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	cx int,
+> 	c3 text,
+> 	c4 timestamptz,
+> 	c5 timestamp,
+> 	c6 varchar(10),
+> 	c7 char(10) default 'ft2',
+> 	c8 user_enum
+> ) SERVER loopback
+[CREATE FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft2 DROP COLUMN cx
+[ALTER FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft4 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback OPTIONS (schema_name 'S 1', table_name 'T 3')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft5 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback OPTIONS (schema_name 'S 1', table_name 'T 4')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft6 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback2 OPTIONS (schema_name 'S 1', table_name 'T 4')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft7 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback3 OPTIONS (schema_name 'S 1', table_name 'T 4')
+[CREATE FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft1 OPTIONS (schema_name 'S 1', table_name 'T 1')
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft2 OPTIONS (schema_name 'S 1', table_name 'T 1')
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft1 ALTER COLUMN c1 OPTIONS (column_name 'C 1')
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft2 ALTER COLUMN c1 OPTIONS (column_name 'C 1')
+[ALTER FOREIGN TABLE]
+
+> ANALYZE ft1
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 1]
+
+> ALTER FOREIGN TABLE ft2 OPTIONS (use_remote_estimate 'true')
+[ALTER FOREIGN TABLE]
+
+> CREATE FUNCTION trigger_func() RETURNS trigger LANGUAGE plpgsql AS $$
+> BEGIN
+> 	RAISE NOTICE 'trigger_func(%) called: action = %, when = %, level = %',
+> 		TG_ARGV[0], TG_OP, TG_WHEN, TG_LEVEL;
+> 	RETURN NULL;
+> END;$$
+[CREATE FUNCTION]
+
+> CREATE OR REPLACE FUNCTION trigger_data()  RETURNS trigger
+> LANGUAGE plpgsql AS $$
+> declare
+> 	oldnew text[];
+> 	relid text;
+>     argstr text;
+> begin
+> 	relid := TG_relid::regclass;
+> 	argstr := '';
+> 	for i in 0 .. TG_nargs - 1 loop
+> 		if i > 0 then
+> 			argstr := argstr || ', ';
+> 		end if;
+> 		argstr := argstr || TG_argv[i];
+> 	end loop;
+>     RAISE NOTICE '%(%) % % % ON %',
+> 		tg_name, argstr, TG_when, TG_level, TG_OP, relid;
+>     oldnew := '{}'::text[];
+> 	if TG_OP != 'INSERT' then
+> 		oldnew := array_append(oldnew, format('OLD: %s', OLD));
+> 	end if;
+> 	if TG_OP != 'DELETE' then
+> 		oldnew := array_append(oldnew, format('NEW: %s', NEW));
+> 	end if;
+>     RAISE NOTICE '%', array_to_string(oldnew, ',');
+> 	if TG_OP = 'DELETE' then
+> 		return OLD;
+> 	else
+> 		return NEW;
+> 	end if;
+> end;
+> $$
+[CREATE FUNCTION]
+
+> CREATE FUNCTION trig_row_before_insupdate() RETURNS TRIGGER AS $$
+>   BEGIN
+>     NEW.f2 := NEW.f2 || ' triggered !';
+>     RETURN NEW;
+>   END
+> $$ language plpgsql
+[CREATE FUNCTION]
+
+> CREATE FUNCTION trig_null() RETURNS TRIGGER AS $$
+>   BEGIN
+>     RETURN NULL;
+>   END
+> $$ language plpgsql
+[CREATE FUNCTION]
+
+> create table itrtest (a int, b text) partition by list (a)
+[CREATE TABLE]
+
+> create table loct1 (a int check (a in (1)), b text)
+[CREATE TABLE]
+
+> create foreign table remp1 (a int check (a in (1)), b text) server loopback options (table_name 'loct1')
+[CREATE FOREIGN TABLE]
+
+> create table loct2 (a int check (a in (2)), b text)
+[CREATE TABLE]
+
+> create foreign table remp2 (b text, a int check (a in (2))) server loopback options (table_name 'loct2')
+[CREATE FOREIGN TABLE]
+
+> alter table itrtest attach partition remp1 for values in (1)
+[ALTER TABLE]
+
+> alter table itrtest attach partition remp2 for values in (2)
+[ALTER TABLE]
+
+> insert into itrtest values (1, 'foo')
+[INSERT 0 1]
+
+> insert into itrtest values (1, 'bar') returning *
+a|b
+1|bar
+[INSERT 0 1]
+
+> insert into itrtest values (2, 'baz')
+[INSERT 0 1]
+
+> insert into itrtest values (2, 'qux') returning *
+a|b
+2|qux
+[INSERT 0 1]
+
+> insert into itrtest values (1, 'test1'), (2, 'test2') returning *
+a|b
+1|test1
+2|test2
+[INSERT 0 2]
+
+> select tableoid::regclass, * FROM itrtest
+tableoid|a|b
+remp1|1|foo
+remp1|1|bar
+remp1|1|test1
+remp2|2|baz
+remp2|2|qux
+remp2|2|test2
+[SELECT 6]
+
+> select tableoid::regclass, * FROM remp1
+tableoid|a|b
+remp1|1|foo
+remp1|1|bar
+remp1|1|test1
+[SELECT 3]
+
+> select tableoid::regclass, * FROM remp2
+tableoid|b|a
+remp2|baz|2
+remp2|qux|2
+remp2|test2|2
+[SELECT 3]
+
+> delete from itrtest
+[DELETE 6]
+
+> merge into itrtest using (select 1, 'foo') as source on (true)
+>   when matched then do nothing
+ERROR: cannot execute MERGE on relation "remp1" (This operation is not supported for foreign tables.)
+
+> create unique index loct1_idx on loct1 (a)
+[CREATE INDEX]
+
+> insert into itrtest values (1, 'foo') on conflict do nothing returning *
+a|b
+1|foo
+[INSERT 0 1]
+
+> insert into itrtest values (1, 'foo') on conflict do nothing returning *
+a|b
+[INSERT 0 0]
+
+> insert into itrtest values (1, 'bar') on conflict (a) do nothing
+ERROR: there is no unique or exclusion constraint matching the ON CONFLICT specification
+
+> insert into itrtest values (1, 'bar') on conflict (a) do update set b = excluded.b
+ERROR: there is no unique or exclusion constraint matching the ON CONFLICT specification
+
+> select tableoid::regclass, * FROM itrtest
+tableoid|a|b
+remp1|1|foo
+[SELECT 1]
+
+> delete from itrtest
+[DELETE 1]
+
+> drop index loct1_idx
+[DROP INDEX]
+
+> create function br_insert_trigfunc() returns trigger as $$
+> begin
+> 	new.b := new.b || ' triggered !';
+> 	return new;
+> end
+> $$ language plpgsql
+[CREATE FUNCTION]
+
+> create trigger loct1_br_insert_trigger before insert on loct1
+> 	for each row execute procedure br_insert_trigfunc()
+[CREATE TRIGGER]
+
+> create trigger loct2_br_insert_trigger before insert on loct2
+> 	for each row execute procedure br_insert_trigfunc()
+[CREATE TRIGGER]
+
+> insert into itrtest values (1, 'foo') returning *
+a|b
+1|foo triggered !
+[INSERT 0 1]
+
+> insert into itrtest values (2, 'qux') returning *
+a|b
+2|qux triggered !
+[INSERT 0 1]
+
+> insert into itrtest values (1, 'test1'), (2, 'test2') returning *
+a|b
+1|test1 triggered !
+2|test2 triggered !
+[INSERT 0 2]
+
+> with result as (insert into itrtest values (1, 'test1'), (2, 'test2') returning *) select * from result
+a|b
+1|test1 triggered !
+2|test2 triggered !
+[SELECT 2]
+
+> drop trigger loct1_br_insert_trigger on loct1
+[DROP TRIGGER]
+
+> drop trigger loct2_br_insert_trigger on loct2
+[DROP TRIGGER]
+
+> drop table itrtest
+[DROP TABLE]
+
+> drop table loct1
+[DROP TABLE]
+
+> drop table loct2
+[DROP TABLE]
+
+> create table utrtest (a int, b text) partition by list (a)
+[CREATE TABLE]
+
+> create table loct (a int check (a in (1)), b text)
+[CREATE TABLE]
+
+> create foreign table remp (a int check (a in (1)), b text) server loopback options (table_name 'loct')
+[CREATE FOREIGN TABLE]
+
+> create table locp (a int check (a in (2)), b text)
+[CREATE TABLE]
+
+> alter table utrtest attach partition remp for values in (1)
+[ALTER TABLE]
+
+> alter table utrtest attach partition locp for values in (2)
+[ALTER TABLE]
+
+> insert into utrtest values (1, 'foo')
+[INSERT 0 1]
+
+> insert into utrtest values (2, 'qux')
+[INSERT 0 1]
+
+> select tableoid::regclass, * FROM utrtest
+tableoid|a|b
+remp|1|foo
+locp|2|qux
+[SELECT 2]
+
+> select tableoid::regclass, * FROM remp
+tableoid|a|b
+remp|1|foo
+[SELECT 1]
+
+> select tableoid::regclass, * FROM locp
+tableoid|a|b
+locp|2|qux
+[SELECT 1]
+
+> update utrtest set a = 2 where b = 'foo' returning *
+ERROR: new row for relation "loct" violates check constraint "loct_a_check" (Failing row contains (2, foo).)
+
+> update utrtest set a = 1 where b = 'qux' returning *
+ERROR: cannot route tuples into foreign table to be updated "remp"
+
+> select tableoid::regclass, * FROM utrtest
+tableoid|a|b
+remp|1|foo
+locp|2|qux
+[SELECT 2]
+
+> select tableoid::regclass, * FROM remp
+tableoid|a|b
+remp|1|foo
+[SELECT 1]
+
+> select tableoid::regclass, * FROM locp
+tableoid|a|b
+locp|2|qux
+[SELECT 1]
+
+> update utrtest set a = 1 where b = 'foo'
+[UPDATE 1]
+
+> create trigger loct_br_insert_trigger before insert on loct
+> 	for each row execute procedure br_insert_trigfunc()
+[CREATE TRIGGER]
+
+> delete from utrtest
+[DELETE 2]
+
+> insert into utrtest values (2, 'qux')
+[INSERT 0 1]
+
+> explain (verbose, costs off)
+> update utrtest set a = 1 where a = 1 or a = 2 returning *
+QUERY PLAN
+Update on public.utrtest
+  Output: utrtest_1.a, utrtest_1.b
+  Foreign Update on public.remp utrtest_1
+  Update on public.locp utrtest_2
+  ->  Append
+        ->  Foreign Update on public.remp utrtest_1
+              Remote SQL: UPDATE public.loct SET a = 1 WHERE (((a = 1) OR (a = 2))) RETURNING a, b
+        ->  Seq Scan on public.locp utrtest_2
+              Output: 1, utrtest_2.tableoid, utrtest_2.ctid, NULL::record
+              Filter: ((utrtest_2.a = 1) OR (utrtest_2.a = 2))
+[EXPLAIN]
+
+> update utrtest set a = 1 where a = 1 or a = 2 returning *
+ERROR: cannot route tuples into foreign table to be updated "remp"
+
+> delete from utrtest
+[DELETE 1]
+
+> insert into utrtest values (2, 'qux')
+[INSERT 0 1]
+
+> explain (verbose, costs off)
+> update utrtest set a = 1 where a = 2 returning *
+QUERY PLAN
+Update on public.utrtest
+  Output: utrtest_1.a, utrtest_1.b
+  Update on public.locp utrtest_1
+  ->  Seq Scan on public.locp utrtest_1
+        Output: 1, utrtest_1.tableoid, utrtest_1.ctid
+        Filter: (utrtest_1.a = 2)
+[EXPLAIN]
+
+> update utrtest set a = 1 where a = 2 returning *
+a|b
+1|qux triggered !
+[UPDATE 1]
+
+> drop trigger loct_br_insert_trigger on loct
+[DROP TRIGGER]
+
+> delete from utrtest
+[DELETE 1]
+
+> insert into utrtest values (1, 'foo')
+[INSERT 0 1]
+
+> insert into utrtest values (2, 'qux')
+[INSERT 0 1]
+
+> explain (verbose, costs off)
+> update utrtest set a = 1 returning *
+QUERY PLAN
+Update on public.utrtest
+  Output: utrtest_1.a, utrtest_1.b
+  Foreign Update on public.remp utrtest_1
+  Update on public.locp utrtest_2
+  ->  Append
+        ->  Foreign Update on public.remp utrtest_1
+              Remote SQL: UPDATE public.loct SET a = 1 RETURNING a, b
+        ->  Seq Scan on public.locp utrtest_2
+              Output: 1, utrtest_2.tableoid, utrtest_2.ctid, NULL::record
+[EXPLAIN]
+
+> update utrtest set a = 1 returning *
+ERROR: cannot route tuples into foreign table to be updated "remp"
+
+> delete from utrtest
+[DELETE 2]
+
+> insert into utrtest values (1, 'foo')
+[INSERT 0 1]
+
+> insert into utrtest values (2, 'qux')
+[INSERT 0 1]
+
+> explain (verbose, costs off)
+> update utrtest set a = 1 from (values (1), (2)) s(x) where a = s.x returning *
+QUERY PLAN
+Update on public.utrtest
+  Output: utrtest_1.a, utrtest_1.b, "*VALUES*".column1
+  Foreign Update on public.remp utrtest_1
+    Remote SQL: UPDATE public.loct SET a = $2 WHERE ctid = $1 RETURNING a, b
+  Update on public.locp utrtest_2
+  ->  Hash Join
+        Output: 1, "*VALUES*".*, "*VALUES*".column1, utrtest.tableoid, utrtest.ctid, utrtest.*
+        Hash Cond: (utrtest.a = "*VALUES*".column1)
+        ->  Append
+              ->  Foreign Scan on public.remp utrtest_1
+                    Output: utrtest_1.a, utrtest_1.tableoid, utrtest_1.ctid, utrtest_1.*
+                    Remote SQL: SELECT a, b, ctid FROM public.loct FOR UPDATE
+              ->  Seq Scan on public.locp utrtest_2
+                    Output: utrtest_2.a, utrtest_2.tableoid, utrtest_2.ctid, NULL::record
+        ->  Hash
+              Output: "*VALUES*".*, "*VALUES*".column1
+              ->  Values Scan on "*VALUES*"
+                    Output: "*VALUES*".*, "*VALUES*".column1
+[EXPLAIN]
+
+> update utrtest set a = 1 from (values (1), (2)) s(x) where a = s.x returning *
+ERROR: cannot route tuples into foreign table to be updated "remp"
+
+> delete from utrtest
+[DELETE 2]
+
+> alter table utrtest detach partition remp
+[ALTER TABLE]
+
+> drop foreign table remp
+[DROP FOREIGN TABLE]
+
+> alter table loct drop constraint loct_a_check
+[ALTER TABLE]
+
+> alter table loct add check (a in (3))
+[ALTER TABLE]
+
+> create foreign table remp (a int check (a in (3)), b text) server loopback options (table_name 'loct')
+[CREATE FOREIGN TABLE]
+
+> alter table utrtest attach partition remp for values in (3)
+[ALTER TABLE]
+
+> insert into utrtest values (2, 'qux')
+[INSERT 0 1]
+
+> insert into utrtest values (3, 'xyzzy')
+[INSERT 0 1]
+
+> explain (verbose, costs off)
+> update utrtest set a = 3 returning *
+QUERY PLAN
+Update on public.utrtest
+  Output: utrtest_1.a, utrtest_1.b
+  Update on public.locp utrtest_1
+  Foreign Update on public.remp utrtest_2
+  ->  Append
+        ->  Seq Scan on public.locp utrtest_1
+              Output: 3, utrtest_1.tableoid, utrtest_1.ctid, NULL::record
+        ->  Foreign Update on public.remp utrtest_2
+              Remote SQL: UPDATE public.loct SET a = 3 RETURNING a, b
+[EXPLAIN]
+
+> update utrtest set a = 3 returning *
+ERROR: cannot route tuples into foreign table to be updated "remp"
+
+> explain (verbose, costs off)
+> update utrtest set a = 3 from (values (2), (3)) s(x) where a = s.x returning *
+QUERY PLAN
+Update on public.utrtest
+  Output: utrtest_1.a, utrtest_1.b, "*VALUES*".column1
+  Update on public.locp utrtest_1
+  Foreign Update on public.remp utrtest_2
+    Remote SQL: UPDATE public.loct SET a = $2 WHERE ctid = $1 RETURNING a, b
+  ->  Hash Join
+        Output: 3, "*VALUES*".*, "*VALUES*".column1, utrtest.tableoid, utrtest.ctid, (NULL::record)
+        Hash Cond: (utrtest.a = "*VALUES*".column1)
+        ->  Append
+              ->  Seq Scan on public.locp utrtest_1
+                    Output: utrtest_1.a, utrtest_1.tableoid, utrtest_1.ctid, NULL::record
+              ->  Foreign Scan on public.remp utrtest_2
+                    Output: utrtest_2.a, utrtest_2.tableoid, utrtest_2.ctid, utrtest_2.*
+                    Remote SQL: SELECT a, b, ctid FROM public.loct FOR UPDATE
+        ->  Hash
+              Output: "*VALUES*".*, "*VALUES*".column1
+              ->  Values Scan on "*VALUES*"
+                    Output: "*VALUES*".*, "*VALUES*".column1
+[EXPLAIN]
+
+> update utrtest set a = 3 from (values (2), (3)) s(x) where a = s.x returning *
+ERROR: cannot route tuples into foreign table to be updated "remp"
+
+> drop table utrtest
+[DROP TABLE]
+
+> drop table loct
+[DROP TABLE]
+
+> create table ctrtest (a int, b text) partition by list (a)
+[CREATE TABLE]
+
+> create table loct1 (a int check (a in (1)), b text)
+[CREATE TABLE]
+
+> create foreign table remp1 (a int check (a in (1)), b text) server loopback options (table_name 'loct1')
+[CREATE FOREIGN TABLE]
+
+> create table loct2 (a int check (a in (2)), b text)
+[CREATE TABLE]
+
+> create foreign table remp2 (b text, a int check (a in (2))) server loopback options (table_name 'loct2')
+[CREATE FOREIGN TABLE]
+
+> alter table ctrtest attach partition remp1 for values in (1)
+[ALTER TABLE]
+
+> alter table ctrtest attach partition remp2 for values in (2)
+[ALTER TABLE]
+
+> select tableoid::regclass, * FROM ctrtest
+tableoid|a|b
+[SELECT 0]
+
+> select tableoid::regclass, * FROM remp1
+tableoid|a|b
+[SELECT 0]
+
+> select tableoid::regclass, * FROM remp2
+tableoid|b|a
+[SELECT 0]
+
+> select tableoid::regclass, * FROM remp1
+tableoid|a|b
+[SELECT 0]
+
+> delete from ctrtest
+[DELETE 0]
+
+> alter server loopback options (add batch_size '2')
+[ALTER SERVER]
+
+> select tableoid::regclass, * FROM ctrtest
+tableoid|a|b
+[SELECT 0]
+
+> select tableoid::regclass, * FROM remp1
+tableoid|a|b
+[SELECT 0]
+
+> select tableoid::regclass, * FROM remp2
+tableoid|b|a
+[SELECT 0]
+
+> delete from ctrtest
+[DELETE 0]
+
+> alter server loopback options (drop batch_size)
+[ALTER SERVER]
+
+> drop table ctrtest
+[DROP TABLE]
+
+> drop table loct1
+[DROP TABLE]
+
+> drop table loct2
+[DROP TABLE]
+
+> create table loc2 (f1 int, f2 text)
+[CREATE TABLE]
+
+> alter table loc2 set (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> create foreign table rem2 (f1 int, f2 text) server loopback options(table_name 'loc2')
+[CREATE FOREIGN TABLE]
+
+> select * from rem2
+f1|f2
+[SELECT 0]
+
+> delete from rem2
+[DELETE 0]
+
+> alter table loc2 add constraint loc2_f1positive check (f1 >= 0)
+[ALTER TABLE]
+
+> alter foreign table rem2 add constraint rem2_f1positive check (f1 >= 0)
+[ALTER FOREIGN TABLE]
+
+> select * from rem2
+f1|f2
+[SELECT 0]
+
+> alter foreign table rem2 drop constraint rem2_f1positive
+[ALTER FOREIGN TABLE]
+
+> alter table loc2 drop constraint loc2_f1positive
+[ALTER TABLE]
+
+> delete from rem2
+[DELETE 0]
+
+> create trigger trig_stmt_before before insert on rem2
+> 	for each statement execute procedure trigger_func()
+[CREATE TRIGGER]
+
+> create trigger trig_stmt_after after insert on rem2
+> 	for each statement execute procedure trigger_func()
+[CREATE TRIGGER]
+
+> create trigger trig_row_before before insert on rem2
+> 	for each row execute procedure trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> create trigger trig_row_after after insert on rem2
+> 	for each row execute procedure trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> select * from rem2
+f1|f2
+[SELECT 0]
+
+> drop trigger trig_row_before on rem2
+[DROP TRIGGER]
+
+> drop trigger trig_row_after on rem2
+[DROP TRIGGER]
+
+> drop trigger trig_stmt_before on rem2
+[DROP TRIGGER]
+
+> drop trigger trig_stmt_after on rem2
+[DROP TRIGGER]
+
+> delete from rem2
+[DELETE 0]
+
+> create trigger trig_row_before_insert before insert on rem2
+> 	for each row execute procedure trig_row_before_insupdate()
+[CREATE TRIGGER]
+
+> select * from rem2
+f1|f2
+[SELECT 0]
+
+> drop trigger trig_row_before_insert on rem2
+[DROP TRIGGER]
+
+> delete from rem2
+[DELETE 0]
+
+> create trigger trig_null before insert on rem2
+> 	for each row execute procedure trig_null()
+[CREATE TRIGGER]
+
+> select * from rem2
+f1|f2
+[SELECT 0]
+
+> drop trigger trig_null on rem2
+[DROP TRIGGER]
+
+> delete from rem2
+[DELETE 0]
+
+> create trigger trig_row_before_insert before insert on loc2
+> 	for each row execute procedure trig_row_before_insupdate()
+[CREATE TRIGGER]
+
+> select * from rem2
+f1|f2
+[SELECT 0]
+
+> drop trigger trig_row_before_insert on loc2
+[DROP TRIGGER]
+
+> delete from rem2
+[DELETE 0]
+
+> create trigger trig_null before insert on loc2
+> 	for each row execute procedure trig_null()
+[CREATE TRIGGER]
+
+> select * from rem2
+f1|f2
+[SELECT 0]
+
+> drop trigger trig_null on loc2
+[DROP TRIGGER]
+
+> delete from rem2
+[DELETE 0]
+
+> create trigger rem2_trig_row_before before insert on rem2
+> 	for each row execute procedure trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> create trigger rem2_trig_row_after after insert on rem2
+> 	for each row execute procedure trigger_data(23,'skidoo')
+[CREATE TRIGGER]
+
+> create trigger loc2_trig_row_before_insert before insert on loc2
+> 	for each row execute procedure trig_row_before_insupdate()
+[CREATE TRIGGER]
+
+> select * from rem2
+f1|f2
+[SELECT 0]
+
+> drop trigger rem2_trig_row_before on rem2
+[DROP TRIGGER]
+
+> drop trigger rem2_trig_row_after on rem2
+[DROP TRIGGER]
+
+> drop trigger loc2_trig_row_before_insert on loc2
+[DROP TRIGGER]
+
+> delete from rem2
+[DELETE 0]
+
+> create table loc3 (f1 int, f2 text)
+[CREATE TABLE]
+
+> begin
+[BEGIN]
+
+> create foreign table rem3 (f1 int, f2 text)
+> 	server loopback options(table_name 'loc3')
+[CREATE FOREIGN TABLE]
+
+> commit
+[COMMIT]
+
+> select * from rem3
+f1|f2
+[SELECT 0]
+
+> drop foreign table rem3
+[DROP FOREIGN TABLE]
+
+> drop table loc3
+[DROP TABLE]
+
+> alter server loopback options (add batch_size '2')
+[ALTER SERVER]
+
+> select * from rem2
+f1|f2
+[SELECT 0]
+
+> delete from rem2
+[DELETE 0]
+
+> alter table loc2 add constraint loc2_f1positive check (f1 >= 0)
+[ALTER TABLE]
+
+> alter foreign table rem2 add constraint rem2_f1positive check (f1 >= 0)
+[ALTER FOREIGN TABLE]
+
+> select * from rem2
+f1|f2
+[SELECT 0]
+
+> alter foreign table rem2 drop constraint rem2_f1positive
+[ALTER FOREIGN TABLE]
+
+> alter table loc2 drop constraint loc2_f1positive
+[ALTER TABLE]
+
+> delete from rem2
+[DELETE 0]
+
+> create trigger trig_row_before_insert before insert on loc2
+> 	for each row execute procedure trig_row_before_insupdate()
+[CREATE TRIGGER]
+
+> select * from rem2
+f1|f2
+[SELECT 0]
+
+> drop trigger trig_row_before_insert on loc2
+[DROP TRIGGER]
+
+> delete from rem2
+[DELETE 0]
+
+> create trigger trig_null before insert on loc2
+> 	for each row execute procedure trig_null()
+[CREATE TRIGGER]
+
+> select * from rem2
+f1|f2
+[SELECT 0]
+
+> drop trigger trig_null on loc2
+[DROP TRIGGER]
+
+> delete from rem2
+[DELETE 0]
+
+> alter table loc2 drop column f1
+[ALTER TABLE]
+
+> alter table loc2 drop column f2
+[ALTER TABLE]
+
+> alter table rem2 drop column f1
+[ALTER TABLE]
+
+> alter table rem2 drop column f2
+[ALTER TABLE]
+
+> select * from rem2
+
+[SELECT 0]
+
+> delete from rem2
+[DELETE 0]
+
+> alter server loopback options (drop batch_size)
+[ALTER SERVER]
+

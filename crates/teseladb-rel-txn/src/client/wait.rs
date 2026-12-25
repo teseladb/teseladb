@@ -8,19 +8,14 @@ use teseladb_range::intents::{Push, record_key};
 use teseladb_range::push::Known;
 use teseladb_range::rows::{Holder, LockMode, RowOp, RowReply};
 use teseladb_rel_core::error::{SqlError, SqlResult};
-use teseladb_rel_core::states;
 
 use super::ids::{txn_id, xid_of};
 use super::{Client, failed, unexpected};
-use crate::deadlock::{Blocker, Verdict, Wait, look, look_at_once};
+use crate::deadlock::{Blocker, Wait};
 use crate::locks::node::{Blocked, NodeAsk, Owner};
 use crate::locks::{Object, SHARE};
 use crate::port::Ask;
-
-/// How long it waits at a time: in between it says that it goes on and looks at whether those it waits for do.
-const SLICE_MS: u64 = 1_000;
-/// The longest between two looks at whether what it waits for came.
-const LONGEST_PAUSE_MS: u64 = 50;
+use crate::stall::{LONGEST_PAUSE_MS, SLICE_MS};
 
 /// How a transaction waits for the others.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,25 +43,10 @@ pub enum Taken {
     Later,
 }
 
-/// The wait in course.
-#[derive(Debug, Default)]
-pub(super) struct Stall {
-    /// What it said last.
-    said: Option<Wait>,
-    /// When it looked for a circle last.
-    looked_ms: Option<u64>,
-}
-
-fn lock_timeout() -> SqlError {
-    SqlError::new(states::LOCK_NOT_AVAILABLE, "canceling statement due to lock timeout")
-}
-
 impl Client {
     /// The wait is over, whatever came of it.
     pub(super) fn settled<T>(&mut self, result: SqlResult<T>) -> SqlResult<T> {
-        if std::mem::take(&mut self.stall).said.is_some() {
-            self.cluster.waiting(None);
-        }
+        self.stall.end(&*self.cluster);
         result
     }
 
@@ -84,49 +64,16 @@ impl Client {
     ) -> SqlResult<u64> {
         self.beat()?;
         self.beat_partner()?;
-        let limit = match waits.lock_timeout_ms {
-            0 => u64::MAX,
-            ms => began_ms.saturating_add(ms),
-        };
-        let now = self.cluster.now().physical;
-        if now >= limit {
-            return Err(lock_timeout());
-        }
         on.sort_unstable();
         on.dedup();
-        let wait = Wait { object, mode, on, since_ms: began_ms, dying: false };
-        let first = self.stall.said.is_none();
-        if self.stall.said.as_ref() != Some(&wait) {
-            self.cluster.waiting(Some(wait.clone()));
-            self.stall.said = Some(wait.clone());
-        }
-        if first && waits.more {
-            self.obey(look_at_once(&*self.cluster, &wait)?)?;
-        }
-        let next = match self.stall.looked_ms {
-            None => began_ms.saturating_add(waits.deadlock_timeout_ms),
-            Some(at) => at.saturating_add(SLICE_MS),
-        };
-        if now < next {
-            return Ok(limit.min(next).min(now.saturating_add(SLICE_MS)));
-        }
-        self.stall.looked_ms = Some(now);
-        self.obey(look(&*self.cluster, &wait)?)?;
-        Ok(limit.min(now.saturating_add(SLICE_MS)))
-    }
-
-    fn obey(&self, verdict: Verdict) -> SqlResult<()> {
-        match verdict {
-            Verdict::Wait => {}
-            Verdict::Reorder(moves) => {
-                for (object, first, second) in moves {
-                    self.cluster.unlock(NodeAsk::Before { object, first, second }, true);
-                    self.put_before(object, first, second)?;
-                }
-            }
-            Verdict::Die(e) => return Err(e),
-        }
-        Ok(())
+        let schema = self.schema.0.borrow().clone();
+        let wait = Wait { object, mode, on, since_ms: began_ms, dying: false, schema };
+        let mut stall = std::mem::take(&mut self.stall);
+        let reorder = |object, first, second| self.put_before(object, first, second);
+        let now = self.cluster.now().physical;
+        let until = stall.turn(&*self.cluster, now, wait, waits, &reorder);
+        self.stall = stall;
+        until
     }
 
     /// Puts a session before another one among those who wait for an object in its range.

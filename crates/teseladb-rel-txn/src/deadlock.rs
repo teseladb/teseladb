@@ -4,7 +4,7 @@
 //! waits are the same both times was there in between.
 
 use teseladb_range::intents::TxnId;
-use teseladb_rel_core::{SqlError, SqlResult, states};
+use teseladb_rel_core::{Oid, SqlError, SqlResult, states};
 
 use crate::client::ids::{session_of, xid_of};
 use crate::locks::node::Owner;
@@ -40,6 +40,8 @@ pub struct Wait {
     pub since_ms: u64,
     /// Whether it found itself in a circle and is about to give up.
     pub dying: bool,
+    /// The versions of the schemas its statement works at, by database: whoever changes one of them may wait for it.
+    pub schema: Vec<(Oid, u64)>,
 }
 
 /// A session, as the others see it.
@@ -60,6 +62,13 @@ pub struct SessionView {
 }
 
 impl SessionView {
+    /// Whether it waits for something with a version of the schema of a database older than another. One that does not wait
+    /// may work at it too, and is in no circle.
+    pub fn waits_below(&self, database: Oid, version: u64) -> bool {
+        let wait = self.wait.as_ref();
+        wait.is_some_and(|w| w.schema.iter().any(|(d, v)| *d == database && *v < version))
+    }
+
     /// Whether it is the one in the way.
     pub fn is(&self, b: Blocker) -> bool {
         match b {
@@ -276,6 +285,7 @@ mod tests {
             on: on.to_vec(),
             since_ms: 1,
             dying: false,
+            schema: Vec::new(),
         };
         SessionView {
             session,

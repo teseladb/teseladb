@@ -15,6 +15,7 @@ pub mod shared;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests;
+mod waits;
 
 use std::collections::BTreeMap;
 use std::rc::Rc;

@@ -1,3 +1,5 @@
+use std::rc::Weak;
+
 use super::*;
 use crate::testing::kit;
 
@@ -142,4 +144,134 @@ fn a_change_by_states_waits_for_the_statements_at_an_older_version() {
     b.leave(t, DB, false).unwrap();
     a.wait_for_committed(s, DB).unwrap();
     assert!(s.env().now() >= before + TTL);
+}
+
+/// The leases of a core, as the others see them.
+fn seen(a: &Leases<MemoryHost>, s: &mut Session, holder: u64) -> Vec<(u64, i64)> {
+    let all = a.host.leases(s, DB).unwrap();
+    all.iter().filter(|l| l.holder == holder).map(|l| (l.version, l.expiry)).collect()
+}
+
+#[test]
+fn a_change_waits_for_a_statement_however_long_it_lasts() {
+    let (mut kit, mut other) = (kit(), kit());
+    let (a, b) = two();
+    b.start(&mut other.session);
+    let first = b.acquire(&mut other.session, DB).unwrap();
+    a.change(&mut kit.session, DB, false).unwrap();
+    // The node of the statement goes on renewing its lease, though the version is no longer the last.
+    for _ in 0..5 {
+        other.clock.set(other.clock.get() + TTL / 2 + 1);
+        b.renew(&mut other.session).unwrap();
+    }
+    b.check(&mut other.session).unwrap();
+    let expiry = other.clock.get() + TTL;
+    assert_eq!(seen(&a, &mut kit.session, 1), [(first, expiry)]);
+    // The database closed to new leases does not end those in use.
+    a.host.close(&mut kit.session, DB, expiry).unwrap();
+    other.clock.set(other.clock.get() + TTL / 2 + 1);
+    b.renew(&mut other.session).unwrap();
+    let expiry = other.clock.get() + TTL;
+    assert_eq!(seen(&a, &mut kit.session, 1), [(first, expiry)]);
+    a.host.open(&mut kit.session, DB).unwrap();
+    // Without its node, the lease runs out.
+    a.change(&mut kit.session, DB, false).unwrap();
+    assert!(kit.clock.get() >= expiry + MAX_SKEW);
+}
+
+#[test]
+fn a_lease_that_ended_is_not_renewed() {
+    let mut other = kit();
+    let (a, b) = two();
+    let s = &mut other.session;
+    b.start(s);
+    b.acquire(s, DB).unwrap();
+    a.change(&mut kit().session, DB, false).unwrap();
+    let before = seen(&a, s, 1);
+    s.env().sleep(TTL as u64).unwrap();
+    b.renew(s).unwrap();
+    // The core has one of the last version too, for the next statement.
+    assert_eq!(seen(&a, s, 1)[..1], before);
+    assert_eq!(b.check(s).unwrap_err().code, states::T_R_SERIALIZATION_FAILURE);
+}
+
+#[test]
+fn a_statement_that_waits_for_a_table_goes_on_at_the_newest_version() {
+    let (mut kit, mut other) = (kit(), kit());
+    let (a, b) = two();
+    let t = &mut other.session;
+    b.start(t);
+    let first = b.acquire(t, DB).unwrap();
+    a.change(&mut kit.session, DB, false).unwrap();
+    b.let_go(t).unwrap();
+    b.check(t).unwrap();
+    assert_eq!(b.acquire(t, DB).unwrap(), first + 1);
+    let before = kit.clock.get();
+    a.change(&mut kit.session, DB, false).unwrap();
+    assert_eq!(kit.clock.get(), before);
+    // From then on it stays at the one it took.
+    assert_eq!(b.acquire(t, DB).unwrap(), first + 1);
+}
+
+/// A core that is told of a change while it gives back a lease.
+#[derive(Default)]
+struct Told {
+    host: MemoryHost,
+    leases: RefCell<Weak<Leases<Told>>>,
+}
+
+impl Host for Told {
+    fn lease(&self, s: &mut Session, database: Oid, expiry: i64) -> SqlResult<Option<u64>> {
+        self.host.lease(s, database, expiry)
+    }
+    fn renew(&self, s: &mut Session, database: Oid, version: u64, expiry: i64) -> SqlResult<()> {
+        self.host.renew(s, database, version, expiry)
+    }
+    fn release(&self, s: &mut Session, database: Oid, version: u64) -> SqlResult<()> {
+        self.host.release(s, database, version)?;
+        match self.leases.take().upgrade() {
+            Some(leases) => leases.leave(s, database, true),
+            None => Ok(()),
+        }
+    }
+    fn leases(&self, s: &mut Session, database: Oid) -> SqlResult<Vec<Lease>> {
+        self.host.leases(s, database)
+    }
+    fn committed(&self, s: &mut Session, database: Oid) -> SqlResult<u64> {
+        self.host.committed(s, database)
+    }
+    fn close(&self, s: &mut Session, database: Oid, until: i64) -> SqlResult<()> {
+        self.host.close(s, database, until)
+    }
+    fn open(&self, s: &mut Session, database: Oid) -> SqlResult<()> {
+        self.host.open(s, database)
+    }
+    fn advance(&self, s: &mut Session, database: Oid, from: u64) -> SqlResult<bool> {
+        self.host.advance(s, database, from)
+    }
+    fn notify(&self, s: &mut Session, database: Oid) -> SqlResult<()> {
+        self.host.notify(s, database)
+    }
+    fn notices(&self, database: Oid) -> u64 {
+        self.host.notices(database)
+    }
+    fn reserve_oids(&self, s: &mut Session, count: u32) -> SqlResult<u32> {
+        self.host.reserve_oids(s, count)
+    }
+}
+
+#[test]
+fn a_lease_given_back_before_the_statement_uses_it_is_asked_for_again() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    let host = Rc::new(Told { host: MemoryHost::new(), ..Told::default() });
+    let leases = Rc::new(Leases::new(host.clone()));
+    let first = leases.acquire(s, DB).unwrap();
+    assert!(host.advance(s, DB, first).unwrap());
+    host.notify(s, DB).unwrap();
+    // It gives back the lease of the first version as it takes that of the second.
+    host.leases.replace(Rc::downgrade(&leases));
+    leases.start(s);
+    assert_eq!(leases.acquire(s, DB).unwrap(), first + 1);
+    leases.check(s).unwrap();
 }

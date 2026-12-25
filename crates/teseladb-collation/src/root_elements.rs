@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use teseladb_collation::{COMMON_WEIGHT16, Ce, Tables, implicit_primary};
+use crate::{COMMON_WEIGHT16, Ce, Tables, implicit_primary};
 
 /// Below the lowest weight of a level for a tailored element placed before a root one.
 pub const BEFORE_WEIGHT16: u16 = 0x0100;

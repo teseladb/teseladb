@@ -37,7 +37,12 @@ pub fn orders_table(s: &mut Session, index: Oid) -> SqlResult<bool> {
     is_the_table(s, &index)
 }
 
-fn stats(source: &Rc<dyn KvSource>, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<SpanStats> {
+/// What the ranges say of the rows of a table without its indexes, or of the entries of one of these.
+pub(crate) fn stats(
+    source: &Rc<dyn KvSource>,
+    s: &mut Session,
+    rel: &Rc<Relation>,
+) -> SqlResult<SpanStats> {
     let (kv, at) = (source.kv(s)?, source.at(s)?);
     let (space, part) = match rel.kind {
         pg_class::RELKIND_RELATION | pg_class::RELKIND_MATVIEW | pg_class::RELKIND_TOASTVALUE => {

@@ -118,7 +118,54 @@ fn a_transaction_sees_what_it_has_just_written_to_a_table_of_the_session() {
     assert_eq!(c.send("select id from a"), "0\n1\n");
 }
 
-/// The functions of the library that the regression tests load, with the values of their outputs.
+/// The leases last for a minute of the ranges, which these changes of the schema take between them.
+#[test]
+fn the_leases_are_renewed_though_the_schema_changes_all_the_time() {
+    let mut client = Client::new();
+    let start = client.send("select extract(epoch from clock_timestamp())::int8");
+    let passed = format!("select extract(epoch from clock_timestamp())::int8 - {start} > 70");
+    while client.send(&passed) == "f\n" {
+        client.run("create table d1 (id int)");
+        client.run("drop table d1");
+    }
+}
+
+#[test]
+fn a_session_is_seen_with_its_user_and_its_database() {
+    let mut c = Client::new();
+    let seen = c.send("select usename, datname from pg_stat_activity where pid = pg_backend_pid()");
+    assert_eq!(seen, format!("{NAME}|{NAME}\n"));
+}
+
+#[test]
+fn an_index_made_concurrently_waits_for_who_reads_at_an_older_snapshot() {
+    let mut reader = Client::new();
+    reader.run("create table t (a int)");
+    reader.run("insert into t values (1)");
+    let (mut waits, mut looks) = (reader.beside(), reader.beside());
+    reader.run("begin isolation level repeatable read");
+    assert_eq!(reader.send("select 1"), "1\n");
+    waits.put(b"Q", b"create index concurrently i on t (a)\0");
+    let state =
+        "select indisvalid from pg_index join pg_class on oid = indexrelid where relname = 'i'";
+    while looks.send(state).is_empty() {}
+    for _ in 0..100 {
+        assert_eq!(looks.send(state), "f\n");
+    }
+    reader.run("commit");
+    assert_eq!(waits.answer(), "");
+    assert_eq!(looks.send(state), "t\n");
+}
+
+#[test]
+fn a_cancellation_that_comes_between_two_statements_stops_neither() {
+    let mut idle = Client::new();
+    let mut other = idle.beside();
+    let pid = idle.send("select pg_backend_pid()");
+    assert_eq!(other.send(&format!("select pg_cancel_backend({pid})")), "t\n");
+    assert_eq!(idle.send("select 1"), "1\n");
+}
+
 #[test]
 fn who_waits_for_a_transaction_goes_on_when_it_ends() {
     let mut reader = Client::new();
@@ -137,6 +184,7 @@ fn who_waits_for_a_transaction_goes_on_when_it_ends() {
     assert_eq!(looks.send("select a from whole"), "");
 }
 
+/// The functions of the library that the regression tests load, with the values of their outputs.
 #[test]
 fn a_node_has_the_library_of_the_regression_tests() {
     let mut c = Client::new();

@@ -74,6 +74,8 @@ struct Node {
     sessions: Vec<SessionView>,
     /// What another session does meanwhile, and when.
     later: Vec<(u64, Box<dyn FnOnce()>)>,
+    /// How many of its bytes are told as one.
+    scale: u64,
 }
 
 /// The cluster from the seat of a session.
@@ -162,6 +164,7 @@ impl TestCluster {
             locks: NodeLocks::default(),
             sessions: vec![],
             later: vec![],
+            scale: 1,
         };
         (0..1_000).for_each(|_| n.turn());
         TestCluster(Rc::new(RefCell::new(n)), 0).seat()
@@ -196,6 +199,11 @@ impl TestCluster {
     /// A node no longer answers.
     pub fn lose_a_node(&self) {
         self.0.borrow_mut().all_answer = false;
+    }
+
+    /// Tells the size of what the ranges hold as so many times smaller than it is.
+    pub fn tell_smaller(&self, times: u64) {
+        self.0.borrow_mut().scale = times;
     }
 
     /// The ranges keep the history of so many milliseconds from now on.
@@ -518,7 +526,11 @@ impl Cluster for TestCluster {
             }
         }
         let there = |g: &&(GroupId, &[u8], &[u8])| start < g.2 && g.1 < end;
-        Ok(Held { leaders: GROUPS.iter().filter(there).map(|_| 1).collect(), keys, bytes })
+        Ok(Held {
+            leaders: GROUPS.iter().filter(there).map(|_| 1).collect(),
+            keys,
+            bytes: bytes / n.scale,
+        })
     }
 
     fn pieces(&self, (start, end): (&[u8], &[u8])) -> SqlResult<Vec<Part>> {

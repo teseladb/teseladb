@@ -62,6 +62,15 @@ impl Host for MemoryHost {
         }))
     }
 
+    fn renew(&self, _: &mut Session, database: Oid, version: u64, expiry: i64) -> SqlResult<()> {
+        let holder = self.holder;
+        self.with(database, |d| {
+            d.leases.retain(|l| (l.holder, l.version) != (holder, version));
+            d.leases.push(Lease { holder, version, expiry });
+        });
+        Ok(())
+    }
+
     fn release(&self, _: &mut Session, database: Oid, version: u64) -> SqlResult<()> {
         self.with(database, |d| {
             d.leases.retain(|l| (l.holder, l.version) != (self.holder, version));

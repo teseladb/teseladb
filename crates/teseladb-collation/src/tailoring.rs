@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::OnceLock;
 
+use crate::data::Ce;
 use crate::locale_data::{LocaleTables, TailoringData};
 use crate::locales::LocaleModel;
 use crate::options::Settings;
@@ -94,15 +95,23 @@ pub(crate) fn mappings(id: TailoringId) -> &'static Tailored<'static, Root> {
     let l = locales();
     l.built[id.0].get_or_init(|| {
         let t = &l.data[id.0];
-        let mut m = Tailored::new(root());
-        for (lo, hi) in &t.suppressed {
-            m.suppress_contractions(*lo, *hi);
-        }
-        for (before, cps, ces) in &t.mappings {
-            m.insert_context(before, cps, ces.clone());
-        }
-        m
+        over_root(&t.suppressed, &t.mappings)
     })
+}
+
+/// Some mappings over the root, once it has the contractions of the `suppressed` ranges off.
+pub(crate) fn over_root(
+    suppressed: &[(u32, u32)],
+    mappings: &[(Vec<u32>, Vec<u32>, Vec<Ce>)],
+) -> Tailored<'static, Root> {
+    let mut m = Tailored::new(root());
+    for (lo, hi) in suppressed {
+        m.suppress_contractions(*lo, *hi);
+    }
+    for (before, cps, ces) in mappings {
+        m.insert_context(before, cps, ces.clone());
+    }
+    m
 }
 
 /// The script reordering a tailoring's `[reorder]` asks for, if any.

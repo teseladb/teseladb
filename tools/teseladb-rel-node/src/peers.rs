@@ -95,16 +95,21 @@ impl Peers for Crew {
 }
 
 /// Who may come in: everybody of this machine.
-pub struct House;
+pub struct House<'a> {
+    pub crew: &'a Crew,
+    /// The session that comes in.
+    pub backend: i32,
+}
 
-impl Site for House {
+impl Site for House<'_> {
     fn rules(&self) -> Vec<Rule> {
         hba::parse(RULES, "rules").expect("the rules")
     }
-    fn connections(&self, _: Of) -> SqlResult<i64> {
-        Ok(1)
+    fn connections(&self, of: Of) -> SqlResult<i64> {
+        Ok(if let Answer::Count(n) = self.crew.answer(&Ask::Count(of)) { n } else { 0 })
     }
-    fn count(&self, _: Oid, _: Oid) -> SqlResult<()> {
+    fn count(&self, role: Oid, database: Oid) -> SqlResult<()> {
+        lock(&self.crew.sessions).note(self.backend, |a| (a.user, a.database) = (role, database));
         Ok(())
     }
     fn places(&self) -> i64 {

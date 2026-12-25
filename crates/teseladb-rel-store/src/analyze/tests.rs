@@ -372,3 +372,28 @@ fn a_table_has_statistics_of_those_that_inherit_from_it() {
     analyze(&mut db);
     assert_eq!(db.rel(parent).row.need(pg_class::RELTUPLES).unwrap(), &Datum::Float4(0.0));
 }
+
+#[test]
+fn the_planner_measures_a_table_without_its_indexes() {
+    let mut db = db();
+    let table = db.table(&[("a", INT4OID), ("b", INT4OID)], &[]);
+    db.rows(table, (0..200).map(|i| vec![Some(i.into()), Some((i % 7).into())]).collect());
+    let measured = |db: &mut Db, oid: Oid| {
+        let rel = db.rel(oid);
+        db.begin();
+        let s = &mut db.kit.session;
+        let place = s.store().placement(s, &rel).unwrap();
+        db.commit();
+        (place.rows, place.bytes)
+    };
+    let alone = measured(&mut db, table);
+    assert_eq!(alone.0, 200.0);
+    let index = db.index(table, "by_b", &[2], false);
+    db.begin();
+    db.build(table, index).unwrap();
+    db.commit();
+    assert_eq!(measured(&mut db, table), alone);
+    let of_index = measured(&mut db, index);
+    assert_eq!(of_index.0, 200.0);
+    assert!(of_index.1 > 0);
+}

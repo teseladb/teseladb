@@ -14,6 +14,7 @@ use teseladb_rel_nodes::{
 
 use super::expr::{apply_relabel_type, expr_collation, expr_type, expr_typmod};
 use super::nonnull::{NotNull, expr_is_nonnullable};
+use super::range_support::value_in_range;
 
 /// The bytes a length counts besides the characters.
 const HEADER: i32 = 4;
@@ -26,6 +27,13 @@ type Keeps = fn(old: i32, new: i32) -> SqlResult<bool>;
 
 /// The expression that gives the same as a call, if the support function of the function knows one.
 pub fn simplify_call(s: &mut Session, support: Oid, args: &[Node]) -> SqlResult<Option<Node>> {
+    if let [left, right] = args {
+        match support {
+            functions::F_ELEM_CONTAINED_BY_RANGE_SUPPORT => return value_in_range(s, right, left),
+            functions::F_RANGE_CONTAINS_ELEM_SUPPORT => return value_in_range(s, left, right),
+            _ => {}
+        }
+    }
     let keeps: Keeps = match support {
         functions::F_VARCHAR_SUPPORT => varchar_keeps,
         functions::F_NUMERIC_SUPPORT => numeric_keeps,

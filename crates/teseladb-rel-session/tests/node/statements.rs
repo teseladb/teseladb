@@ -33,7 +33,7 @@ impl Client {
         let nodes = Nodes::new();
         let core = Rc::new(core_of(&cluster, &initial, &nodes));
         core.found(&initial, cluster.clone(), Mute::new()).expect("made");
-        Client::of(core, cluster, nodes, Oid(5))
+        Client::of(core, cluster, nodes, Oid(5), &[])
     }
 
     /// Another one to the same node.
@@ -43,10 +43,22 @@ impl Client {
 
     /// Another one to the same node, in a database.
     pub fn inside(&self, database: Oid) -> Client {
-        Client::of(self.core.clone(), self.cluster.clone(), self.nodes.clone(), database)
+        Client::of(self.core.clone(), self.cluster.clone(), self.nodes.clone(), database, &[])
     }
 
-    fn of(core: Rc<Core>, cluster: Rc<TestCluster>, nodes: Nodes, database: Oid) -> Client {
+    /// Another one to the same node, that asks for the values of some variables as it connects.
+    pub fn asking(&self, settings: &[(String, String)]) -> Client {
+        let database = self.session.database;
+        Client::of(self.core.clone(), self.cluster.clone(), self.nodes.clone(), database, settings)
+    }
+
+    fn of(
+        core: Rc<Core>,
+        cluster: Rc<TestCluster>,
+        nodes: Nodes,
+        database: Oid,
+        settings: &[(String, String)],
+    ) -> Client {
         let key = nodes.0[0].borrow_mut().enter(3, [7; 32], Deaf);
         let backend = key.backend.0;
         nodes.0[0].borrow_mut().note(backend, |a| (a.user, a.database) = (Oid(10), database));
@@ -57,7 +69,8 @@ impl Client {
         session.database = database;
         // As a connection starts, in a transaction of its own.
         block::start_transaction_command(&mut session).expect("a transaction");
-        guc::start(&mut session, teseladb_names::rel::PRODUCT_LOWER, &[]).expect("the settings");
+        guc::start(&mut session, teseladb_names::rel::PRODUCT_LOWER, settings)
+            .expect("the settings");
         block::commit_transaction_command(&mut session).expect("its end");
         port.sent.take();
         Client { session, port, core, cluster, nodes }
