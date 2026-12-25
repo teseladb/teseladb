@@ -73,12 +73,15 @@ pub fn choose_orders(p: &mut Planner<'_>, root: RootId) -> SqlResult<()> {
     let groups = p.st[root].processed_group_clause.clone();
     if p.st[root].grouping_sets.is_some() {
         choose_order(p, root, &tlist)?;
-    } else if let Some((keys, kept)) = pathkeys_for_grouping(p, root, &groups, &tlist, true)? {
-        p.st[root].num_groupby_pathkeys = keys.len();
-        p.st[root].group_pathkeys = keys;
+    } else {
+        let (keys, kept) = pathkeys_for_grouping(p, root, &groups, &tlist, true)?;
         p.st[root].processed_group_clause = kept;
-        if p.st[root].num_ordered_aggs > 0 {
-            sort_for_aggregates(p, root)?;
+        if let Some(keys) = keys {
+            p.st[root].num_groupby_pathkeys = keys.len();
+            p.st[root].group_pathkeys = keys;
+            if p.st[root].num_ordered_aggs > 0 {
+                sort_for_aggregates(p, root)?;
+            }
         }
     }
     if let Some(mut first) = p.st[root].active_windows.first().cloned() {
@@ -86,19 +89,17 @@ pub fn choose_orders(p: &mut Planner<'_>, root: RootId) -> SqlResult<()> {
         p.st[root].active_windows[0] = first;
     }
     let distinct = p.st[root].parse.distinct_clause.clone();
-    p.st[root].processed_distinct_clause = distinct.clone();
-    if let Some((keys, kept)) = pathkeys_for_grouping(p, root, &distinct, &tlist, false)? {
-        p.st[root].distinct_pathkeys = keys;
-        p.st[root].processed_distinct_clause = kept;
-    }
+    let (keys, kept) = pathkeys_for_grouping(p, root, &distinct, &tlist, false)?;
+    p.st[root].distinct_pathkeys = keys.unwrap_or_default();
+    p.st[root].processed_distinct_clause = kept;
     let sort = p.st[root].parse.sort_clause.clone();
     p.st[root].sort_pathkeys = pathkeys_for_sortclauses(p, root, &sort, &tlist)?;
     if let Some(operation) = p.st[root].operation.clone() {
         let mut tlist = std::mem::take(&mut p.st[root].processed_tlist);
         let groups = operation_groups(p, &operation, &mut tlist)?;
-        let keys = pathkeys_for_grouping(p, root, &groups, &tlist, false)?;
+        let (keys, _) = pathkeys_for_grouping(p, root, &groups, &tlist, false)?;
         p.st[root].processed_tlist = tlist;
-        p.st[root].setop_pathkeys = keys.map(|(keys, _)| keys).unwrap_or_default();
+        p.st[root].setop_pathkeys = keys.unwrap_or_default();
     }
     let r = &mut p.st[root];
     r.query_pathkeys = if !r.group_pathkeys.is_empty() {
@@ -234,7 +235,9 @@ fn group_orders(p: &Planner<'_>, root: RootId, path: PathId) -> Vec<(Vec<PathKey
         let clause = wanted.1.iter().find(|c| {
             sortref != 0 && group_clause(c).is_ok_and(|c| c.tle_sort_group_ref == sortref)
         });
-        let Some(clause) = clause.filter(|_| wanted.0.contains(key)) else { break };
+        // The keys after those of the groups are of the arguments of the aggregates.
+        let is_of_group = wanted.0.iter().take(count).any(|known| known == key);
+        let Some(clause) = clause.filter(|_| is_of_group) else { break };
         keys.push(*key);
         clauses.push(clause.clone());
     }

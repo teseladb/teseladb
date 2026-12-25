@@ -23,7 +23,7 @@ pub mod ops;
 mod parse;
 mod parsed;
 pub mod projection;
-pub mod regex;
+pub use teseladb_regex as regex;
 pub mod simd;
 pub mod timeseries_write;
 pub mod types;

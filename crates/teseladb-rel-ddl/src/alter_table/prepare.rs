@@ -227,7 +227,7 @@ fn change_method(
         let text = "cannot have multiple SET ACCESS METHOD subcommands";
         return Err(SqlError::unsupported(text));
     }
-    let default = s.guc.get("default_table_access_method").unwrap_or("heap").to_owned();
+    let default = s.guc.text("default_table_access_method")?.to_owned();
     let method = match name {
         Some(name) => access_method(s, name, teseladb_rel_core::ids::pg_am::AMTYPE_TABLE)?.oid,
         None if relation.kind == RELKIND_PARTITIONED_TABLE => Default::default(),

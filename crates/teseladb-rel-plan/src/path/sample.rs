@@ -5,12 +5,10 @@ use teseladb_rel_core::{Oid, SqlError, SqlResult};
 use teseladb_rel_nodes::{Node, TableSampleClause};
 
 use super::cost::pgs;
-use super::cost::{
-    cpu_tuple_cost, disabled, random_page_cost, restriction_cost, scan_rows, seq_page_cost,
-};
+use super::cost::{cpu_tuple_cost, disabled, page_costs, restriction_cost, scan_rows};
 use super::make::{material, offer, path};
 use crate::info::path::{Path, PathKind, PlainScan};
-use crate::info::{Planner, RelId, RootId};
+use crate::info::{Planner, RelId, Relids, RootId};
 use crate::selfuncs::clamp_row_est;
 use crate::util::const_fold::estimate_expression_value;
 use crate::util::joinrel::baserel_param_info;
@@ -86,7 +84,7 @@ pub(super) fn set_sample_size(p: &mut Planner<'_>, root: RootId, rel: RelId) -> 
             let limit = known.map(|v| v.as_f64()).transpose()?;
             let limit = limit.filter(|v| *v >= 0.0).unwrap_or(DEFAULT_LIMIT);
             // The cost of a page is taken for the milliseconds it needs.
-            let page = random_page_cost(p.s);
+            let (page, _) = page_costs(p, p.st[rel].reltablespace)?;
             let read = if page > 0.0 { limit / page } else { limit };
             let read = clamp_row_est(read.min(pages));
             let taken = if has_size { read * (tuples / pages) } else { read };
@@ -102,9 +100,7 @@ pub(super) fn set_sample_paths(p: &mut Planner<'_>, root: RootId, rel: RelId) ->
     let handler = clause(p, root, rel)?.tsmhandler;
     let method = Method::of(p, handler)?;
     let outer = p.st[rel].lateral_relids.clone();
-    let mut scan = path(p, rel, p.st[rel].reltarget.clone(), PathKind::Scan(PlainScan::Sample));
-    scan.param_info = baserel_param_info(p, root, rel, &outer)?;
-    cost_samplescan(p, root, &mut scan, method)?;
+    let mut scan = sample_scan(p, root, rel, &outer)?;
     // One that would not give the same rows the second time is kept when a join could read it twice.
     let of = &p.st[root];
     if method == Method::Time && (of.query_level > 1 || of.all_query_rels.single().is_none()) {
@@ -113,6 +109,21 @@ pub(super) fn set_sample_paths(p: &mut Planner<'_>, root: RootId, rel: RelId) ->
     }
     offer(p.st, scan);
     Ok(())
+}
+
+/// `create_samplescan_path`.
+pub(super) fn sample_scan(
+    p: &mut Planner<'_>,
+    root: RootId,
+    rel: RelId,
+    outer: &Relids,
+) -> SqlResult<Path> {
+    let handler = clause(p, root, rel)?.tsmhandler;
+    let method = Method::of(p, handler)?;
+    let mut scan = path(p, rel, p.st[rel].reltarget.clone(), PathKind::Scan(PlainScan::Sample));
+    scan.param_info = baserel_param_info(p, root, rel, outer)?;
+    cost_samplescan(p, root, &mut scan, method)?;
+    Ok(scan)
 }
 
 /// `cost_samplescan`.
@@ -125,7 +136,8 @@ fn cost_samplescan(
     let (pages, tuples) = (p.st[path.parent].pages, p.st[path.parent].tuples);
     path.rows = scan_rows(p.st, path);
     // Those that choose the pages go from one to another.
-    let page = if method == Method::Bernoulli { seq_page_cost(p.s) } else { random_page_cost(p.s) };
+    let (random, sequential) = page_costs(p, p.st[path.parent].reltablespace)?;
+    let page = if method == Method::Bernoulli { sequential } else { random };
     let qual = restriction_cost(p, root, path)?;
     let target = path.target.cost;
     let cpu = cpu_tuple_cost(p.s) + qual.per_tuple;

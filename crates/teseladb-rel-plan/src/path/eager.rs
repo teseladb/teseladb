@@ -16,9 +16,9 @@ use super::joinrels::{add_paths, mark_dummy};
 use super::keys::{
     SortInfo, group_clause, pathkey_from_sortinfo, pathkeys_for_sortclauses, sortgroupref_expr,
 };
-use super::make::{offer, projection, set_cheapest};
+use super::make::{offer, set_cheapest};
 use super::ordered::ordered;
-use crate::distributed::{aggregate::mark_partial, partial};
+use crate::distributed::{aggregate::mark_partial, gather::projection, partial};
 use crate::info::clause::{PathKey, SpecialJoinInfo};
 use crate::info::rel::RelOptInfo;
 use crate::info::target::{PathTarget, entry};
@@ -564,7 +564,7 @@ fn generate(p: &mut Planner<'_>, root: RootId, (grouped, rel): (RelId, RelId)) -
     }
     if is_hashable(&info.clauses)? {
         for input in &made {
-            let path = with_input(p, grouped, input.cheapest, &info);
+            let path = projection(p, root, grouped, input.cheapest, info.input.clone())?;
             add(p, root, (grouped, path), AggStrategy::AggHashed, input)?;
         }
     }
@@ -580,12 +580,6 @@ struct Input<'a> {
     costs: &'a AggCosts,
 }
 
-/// A path with only what the groups read.
-fn with_input(p: &mut Planner<'_>, grouped: RelId, path: PathId, info: &RelAggInfo) -> PathId {
-    let path = projection(p, grouped, path, info.input.clone());
-    p.st.add_path_node(path)
-}
-
 /// The groups of the paths in order, or that are worth sorting.
 fn sorted(
     p: &mut Planner<'_>,
@@ -599,7 +593,7 @@ fn sorted(
         if path != input.cheapest && p.st[path].param_info.is_some() {
             continue;
         }
-        let projected = with_input(p, grouped, path, input.info);
+        let projected = projection(p, root, grouped, path, input.info.input.clone())?;
         let cheapest = (path == input.cheapest).then_some(projected);
         let Some(path) = ordered(p, root, grouped, (projected, cheapest), keys, -1.0)? else {
             continue;

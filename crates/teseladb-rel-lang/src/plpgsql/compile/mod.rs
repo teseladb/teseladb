@@ -56,6 +56,28 @@ pub fn function(s: &mut Session, shape: CallShape) -> SqlResult<Rc<Function>> {
     Ok(function)
 }
 
+/// Compiles a function that has just been defined, as `CREATE FUNCTION` does. The calls of the session with the types it
+/// declares find it ready, with the name it had for the path of then.
+pub fn check(s: &mut Session, oid: Oid, trigger: TriggerKind) -> SqlResult<()> {
+    let row = s.need(CacheId::Procoid, &[oid.into()])?;
+    let declared = Arguments::of(&row)?;
+    let inputs = (0..declared.types.len()).filter(|i| declared.is_input(*i));
+    let (arguments, result) = match trigger {
+        TriggerKind::Not => (
+            inputs.map(|i| types::stand_in(declared.types[i])).collect(),
+            types::stand_in(row.oid(pg_proc::PRORETTYPE)?),
+        ),
+        _ => (Vec::new(), Oid::INVALID),
+    };
+    let shape = CallShape { function: oid, trigger, arguments, result, ..CallShape::default() };
+    let function = compile(s, &row, &shape, true)?;
+    // Each trigger has its own function: nobody calls one that is of none.
+    if trigger != TriggerKind::Row {
+        s.slot::<Compiled>().0.insert(shape, (row, Rc::new(function)));
+    }
+    Ok(())
+}
+
 /// The checks a variable of the session asks for.
 pub fn checks(s: &Session, variable: &str) -> Checks {
     let value = s.guc.get(variable).unwrap_or("none").to_ascii_lowercase();

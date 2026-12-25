@@ -470,7 +470,7 @@ pub fn groups(
         return Ok(None);
     }
     let whole = vec![Span::prefix(table.row_key(&[]))];
-    let spans = if part.1 == 1 { whole } else { part::of(&reader.kv, reader.at, whole, part)? };
+    let spans = if part.1 == 1 { whole } else { part::of(&reader, whole, part)? };
     let left = spans.into_iter().enumerate().collect();
     let mut scan = Groups {
         reader: Reader { columns: Some(mask(&table, &columns)), ..reader },

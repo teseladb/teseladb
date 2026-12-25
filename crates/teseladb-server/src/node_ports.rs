@@ -88,13 +88,19 @@ pub fn start_sql(
 
 /// The running port of the SQL sessions (036 FR-012).
 #[derive(Debug)]
-pub struct RelListener(crate::rel::RelPort);
+pub struct RelListener(crate::rel::RelPort, Arc<crate::rel::RelNode>);
 
 impl RelListener {
     /// The addresses it listens on.
     #[must_use]
     pub fn addrs(&self) -> &[SocketAddr] {
         self.0.addrs()
+    }
+
+    /// How many times one of its sessions stopped waiting for others because the node heard that one of them ended.
+    #[must_use]
+    pub fn woken(&self) -> u64 {
+        self.1.woken()
     }
 
     /// Stops it, once its sessions undid what they left in course.
@@ -116,9 +122,10 @@ pub fn start_rel(
 ) -> io::Result<RelListener> {
     let node = crate::rel::RelNode::new(parts, cfg.tls.clone(), cfg.access.clone());
     let node = Arc::new(node.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?);
-    let port = crate::shard_client::block_on(move || crate::rel::RelPort::start(&cfg, node))?;
+    let its = node.clone();
+    let port = crate::shard_client::block_on(move || crate::rel::RelPort::start(&cfg, its))?;
     crate::rel::RelNode::answer_others(others);
-    Ok(RelListener(port))
+    Ok(RelListener(port, node))
 }
 
 /// The running port of Flight SQL (025 FR-076).

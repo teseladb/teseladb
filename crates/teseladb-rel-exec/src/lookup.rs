@@ -341,6 +341,7 @@ impl Site {
 
     /// The function with the types of this call.
     pub fn typed(mut self, args: Vec<Oid>, result: Oid, variadic: bool) -> Site {
+        self.tids = args.contains(&pg_type::TIDOID);
         self.info = Rc::new(FnInfo {
             arg_types: args,
             result_type: result,
@@ -354,7 +355,9 @@ impl Site {
     pub fn call(&mut self, s: &mut Session, args: &[Option<Datum>]) -> SqlResult<Option<Datum>> {
         let plain: Vec<_>;
         let args = if self.tids {
-            plain = args.iter().cloned().map(|arg| arg.map(plain_tid)).collect();
+            let is_tid = |at: usize| self.info.arg_types.get(at) == Some(&pg_type::TIDOID);
+            let given = args.iter().cloned().enumerate();
+            plain = given.map(|(at, a)| if is_tid(at) { a.map(plain_tid) } else { a }).collect();
             &plain[..]
         } else {
             args

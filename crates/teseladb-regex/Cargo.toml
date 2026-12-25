@@ -1,0 +1,11 @@
+[package]
+name = "teseladb-regex"
+version = "0.1.0"
+description = "TeselaDB's PCRE2-compatible regular expressions: a parser and a backtracking machine with a limit of steps."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

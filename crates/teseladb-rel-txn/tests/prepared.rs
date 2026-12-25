@@ -2,13 +2,14 @@
 
 mod cluster;
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use cluster::TestCluster;
-use cluster::conn::{A, B, Conn, Ended, NOBODY, call, set, some, two};
+use cluster::conn::{A, B, Conn, Ended, Meanwhile, NOBODY, call, set, some, two};
 use teseladb_rel_core::functions::*;
 use teseladb_rel_core::services::{Isolation, WaitPolicy};
-use teseladb_rel_core::{Datum, Oid, Row, SqlError, SqlState, Txn, states};
+use teseladb_rel_core::{Datum, Oid, Row, Session, SqlError, SqlState, Txn, states};
 use teseladb_rel_txn::locks::node::NodeAsk;
 use teseladb_rel_txn::port::Cluster;
 use teseladb_rel_txn::prepared;
@@ -293,6 +294,122 @@ fn what_is_left_for_its_end_runs_there() {
     assert!(one.s().slot::<Ended>().0.is_empty());
     finish(&mut two, "p", true).unwrap();
     assert_eq!(two.s().slot::<Ended>().0, [(vec![7], true)]);
+}
+
+/// Prepares a transaction that wrote one key and has to write another when it commits.
+fn prepare_with_more(c: &mut Conn, name: &str) {
+    c.begin(COMMITTED);
+    c.write(A, "aaa");
+    let left = |s: &mut Session, _| s.txn().keep_prepared(s, "write", B.to_vec());
+    let txns = c.txns.clone();
+    txns.at_end(c.s(), Box::new(left));
+    prepare(c, name).unwrap();
+}
+
+fn both_seen(c: &mut Conn) -> (Option<String>, Option<String>) {
+    (seen(c, A), seen(c, B))
+}
+
+fn failure() -> SqlError {
+    SqlError::internal("a node that falls")
+}
+
+/// What it has to write when it commits is seen with the rest of it, and holds back nobody until then.
+#[test]
+fn what_its_end_writes_is_seen_with_it() {
+    let (mut one, mut two, _) = both();
+    prepare_with_more(&mut one, "p");
+    two.begin(COMMITTED);
+    two.write(B, "b1");
+    two.commit().unwrap();
+    assert_eq!(both_seen(&mut two), (some("a0"), some("b1")));
+    finish(&mut two, "p", true).unwrap();
+    assert_eq!(both_seen(&mut one), (some("aaa"), some("b1+")));
+    prepare_with_more(&mut one, "p");
+    finish(&mut two, "p", false).unwrap();
+    assert_eq!(both_seen(&mut one), (some("aaa"), some("b1+")));
+}
+
+/// One that fails half way leaves the transaction prepared and nothing of what it wrote.
+#[test]
+fn an_end_that_fails_can_be_tried_again() {
+    let (mut one, mut two, cluster) = both();
+    prepare_with_more(&mut one, "p");
+    two.s().slot::<Meanwhile>().0 = Some(Box::new(|| Err(failure())));
+    assert_eq!(told(finish(&mut two, "p", true)).1, "a node that falls");
+    assert_eq!(names(&cluster), ["p"]);
+    one.begin(COMMITTED);
+    one.s().guc.set("lock_timeout", "100");
+    one.write(B, "b1");
+    one.commit().unwrap();
+    finish(&mut two, "p", true).unwrap();
+    assert_eq!(both_seen(&mut one), (some("aaa"), some("b1+")));
+}
+
+/// The node of who commits it falls once it wrote, or is only slow: nobody else ends it while it seems to go on. Then who
+/// wants what it wrote gets it, and the commit of the slow one no longer counts (`spec/tla/PreparedSchema.tla`).
+#[test]
+fn an_attempt_that_says_nothing_gives_way() {
+    let (mut one, mut two, cluster) = both();
+    prepare_with_more(&mut one, "p");
+    let mut others = (Conn::new(&cluster), Conn::new(&cluster));
+    for c in [&mut others.0, &mut others.1] {
+        c.s().guc.set("max_prepared_transactions", "3");
+    }
+    let (done, clock) = (Rc::new(Cell::new(false)), cluster.clone());
+    let ended = done.clone();
+    two.s().slot::<Meanwhile>().0 = Some(Box::new(move || {
+        let (three, four) = (&mut others.0, &mut others.1);
+        let busy = "prepared transaction with identifier \"p\" is busy".to_string();
+        let busy = (states::OBJECT_NOT_IN_PREREQUISITE_STATE, busy);
+        for commit in [true, false] {
+            assert_eq!(told(finish(three, "p", commit)), busy);
+        }
+        three.begin(COMMITTED);
+        three.s().guc.set("lock_timeout", "1000");
+        let held = three.try_write(B, "b1", WaitPolicy::Block);
+        assert_eq!(told(held).0, states::LOCK_NOT_AVAILABLE);
+        three.rollback();
+        clock.pass(5_000);
+        three.begin(COMMITTED);
+        three.write(B, "b1");
+        three.commit().unwrap();
+        assert_eq!(both_seen(four), (some("a0"), some("b1")));
+        // Another one ends it, or the first one tries again.
+        ended.set(true);
+        Ok(())
+    }));
+    let late = told(finish(&mut two, "p", true));
+    assert!(done.get());
+    assert_eq!(late.0, states::OBJECT_NOT_IN_PREREQUISITE_STATE);
+    assert_eq!(
+        (names(&cluster), both_seen(&mut one)),
+        (vec!["p".into()], (some("a0"), some("b1")))
+    );
+    finish(&mut one, "p", true).unwrap();
+    assert_eq!(both_seen(&mut two), (some("aaa"), some("b1+")));
+}
+
+/// The one that takes its place commits before the slow one goes on: what it wrote stands.
+#[test]
+fn a_slow_end_leaves_that_of_who_took_its_place() {
+    let (mut one, mut two, cluster) = both();
+    prepare_with_more(&mut one, "p");
+    let clock = cluster.clone();
+    two.s().slot::<Meanwhile>().0 = Some(Box::new(move || {
+        clock.pass(6_000);
+        finish(&mut one, "p", true).unwrap();
+        assert_eq!(both_seen(&mut one), (some("aaa"), some("b0+")));
+        Ok(())
+    }));
+    // It finds out, by its record, that the transaction is committed.
+    let _ = finish(&mut two, "p", true);
+    cluster.pass(100);
+    assert_eq!(both_seen(&mut two), (some("aaa"), some("b0+")));
+    assert!(names(&cluster).is_empty());
+    two.begin(COMMITTED);
+    two.write(B, "b1");
+    two.commit().unwrap();
 }
 
 #[test]

@@ -11,13 +11,14 @@ use teseladb_rel_core::{Oid, SqlError, SqlResult};
 use teseladb_rel_nodes::{
     AggStrategy, JoinType, Node, Query, RTEKind, SortGroupClause, TargetEntry,
 };
+use teseladb_rel_parse::analyze::agg::expand_grouping_sets;
 
 use super::cost_join::is_outer_join;
 use super::group::{Grouping, aggregate, unique};
 use super::index_match::match_operand;
 use super::keys::{group_clause, pathkeys_count_contained_in, pathkeys_for_sortclauses};
-use super::make::{incremental_sort, offer, projection, set_cheapest, sort};
-use crate::distributed::gather::generate_useful;
+use super::make::{incremental_sort, offer, set_cheapest, sort};
+use crate::distributed::gather::{generate_useful, projection};
 use crate::distributed::partial::{self, is_safe};
 use crate::info::clause::{PathKey, SpecialJoinInfo};
 use crate::info::rel::{IndexOptInfo, RelKind, RelOptInfo, UniqueRelInfo};
@@ -154,8 +155,11 @@ fn query_is_distinct_for(
         return Ok(false);
     }
     if !query.grouping_sets.is_empty() {
-        // With a single empty set there is one row; with others only `GROUP BY DISTINCT` says it.
-        return Ok(query.group_clause.is_empty() && query.group_distinct);
+        // They have no columns, so there is a row for each set: one if there is only one, or if equal ones count once.
+        return Ok(query.group_clause.is_empty()
+            && (query.group_distinct
+                || expand_grouping_sets(&query.grouping_sets, false, None)?
+                    .is_some_and(|sets| sets.len() == 1)));
     }
     if !query.group_clause.is_empty() {
         let pairs = of(&query.group_clause)?;
@@ -220,7 +224,7 @@ pub(crate) fn unique_index_for(
                 }
                 let Some((op, left, right)) = two_args(&r.clause) else { continue };
                 let side = if r.outer_is_left { right } else { left };
-                let matches = match_operand(p.st, rel, side, column, &index);
+                let matches = match_operand(p.st, rel, side, column, &index)?;
                 let (of_index, collation) = (index.indexcollations[column], op.inputcollid);
                 if matches && collations_agree_on_equality(p.s, of_index, collation)? {
                     found = Some(rinfo);
@@ -479,8 +483,7 @@ fn add_paths(
             if !sorted && input != cheapest && (presorted == 0 || !by_parts) {
                 continue;
             }
-            let path = projection(p, made, input, target.clone());
-            let mut id = p.st.add_path_node(path);
+            let mut id = projection(p, root, made, input, target.clone())?;
             if !sorted {
                 let path = if presorted == 0 || !by_parts {
                     sort(p, made, id, keys.to_vec(), -1.0)
@@ -494,8 +497,7 @@ fn add_paths(
         }
     }
     if sj.semi_can_hash {
-        let path = projection(p, made, cheapest, target);
-        let id = p.st.add_path_node(path);
+        let id = projection(p, root, made, cheapest, target)?;
         let target = p.st[cheapest].target.clone();
         let grouping = Grouping {
             strategy: AggStrategy::AggHashed,

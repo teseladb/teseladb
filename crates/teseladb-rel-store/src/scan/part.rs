@@ -7,7 +7,8 @@ use teseladb_rel_core::SqlResult;
 use teseladb_rel_core::services::Direction;
 
 use super::walk::Walk;
-use crate::kv::{KvHandle, ReadAt, Span};
+use crate::heap::Reader;
+use crate::kv::Span;
 
 /// The slices for each session.
 const SLICES: u32 = 16;
@@ -52,15 +53,13 @@ fn slices(spans: &[Span], cuts: &[Vec<u8>], (mine, of): (u32, u32)) -> Vec<Span>
     out
 }
 
-/// The spans of a session of some that read some spans together.
-pub(super) fn of(
-    kv: &KvHandle,
-    at: ReadAt,
-    spans: Vec<Span>,
-    part: (u32, u32),
-) -> SqlResult<Vec<Span>> {
+/// The spans of a session of some that read some spans together: as the table was divided, when it was.
+pub(super) fn of(reader: &Reader, spans: Vec<Span>, part: (u32, u32)) -> SqlResult<Vec<Span>> {
+    if let Some(mine) = reader.division.as_ref().and_then(|d| d.part(&spans, part)) {
+        return Ok(mine);
+    }
     let end = |direction| -> SqlResult<Option<Vec<u8>>> {
-        let mut walk = Walk::new(kv.clone(), at, spans.clone(), direction, 1);
+        let mut walk = Walk::new(reader.kv.clone(), reader.at, spans.clone(), direction, 1);
         Ok(walk.next(direction)?.map(|(key, _)| key))
     };
     let (Some(first), Some(last)) = (end(Direction::Forward)?, end(Direction::Backward)?) else {

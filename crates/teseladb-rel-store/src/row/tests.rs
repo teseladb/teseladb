@@ -144,7 +144,7 @@ fn the_format_comes_from_the_catalogs() {
     let rel = Relation { desc: desc.into(), oid: Oid(70_000), ..(*class).clone() };
     let format = RowFormat::of(&mut kit.session, &rel, &[1]).unwrap();
     assert_eq!(format.kinds(), [Kind::InKey, Kind::Var]);
-    assert_eq!((format.columns[1].strategy, format.columns[1].method), (b'x', Method::Lz4));
+    assert_eq!((format.columns[1].strategy, format.columns[1].method), (b'x', Method::Pglz));
     assert_eq!(Method::of(0, Some("pglz")).name(), "pglz");
     assert_eq!(Method::of(b'l', Some("pglz")).name(), "lz4");
 }

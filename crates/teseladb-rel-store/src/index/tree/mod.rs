@@ -9,10 +9,11 @@ use std::rc::Rc;
 
 use teseladb_keys::rel::{COUNTERS, TableSpace, put_varint, tag, take_varint};
 use teseladb_rel_core::services::WaitPolicy;
-use teseladb_rel_core::{Datum, Session, SqlError, SqlResult};
+use teseladb_rel_core::{Datum, Row, Session, SqlError, SqlResult};
 
 use super::gist::build::GistGrow;
 use super::spgist::build::SpgGrow;
+use super::{gist, spgist};
 use crate::heap::Reader;
 use crate::key::corrupted;
 use crate::kv::{Expect, KvSource, KvWrite, ReadAt, ScanOpts, See, Span, WriteBatch};
@@ -107,6 +108,16 @@ pub fn node_key(space: TableSpace, part: u32, node: u64) -> Vec<u8> {
     key
 }
 
+/// Fails if an index does not take the values of a new row that is in it: its entry goes to the trees later, where the error
+/// would be of who did not write it.
+pub fn check(s: &mut Session, index: &Index, row: &Row) -> SqlResult<()> {
+    let values = index.values(s, row, index.info.columns.len())?;
+    match index.method {
+        Method::Gist => gist::leaf_keys(s, index, values).map(drop),
+        _ => spgist::check(s, index, values),
+    }
+}
+
 /// The loose entry of a row.
 pub fn entry(index: &Index, space: TableSpace, row_key: &[u8], number: u64) -> Entry {
     let mut key = loose_prefix(space, index);
@@ -177,7 +188,7 @@ impl<'a> Nodes<'a> {
 
 /// A tree that grows in memory.
 pub trait Grow {
-    /// Adds a row.
+    /// Adds a row, with the values of all the columns of the index.
     fn add(
         &mut self,
         s: &mut Session,
@@ -214,12 +225,12 @@ impl<'a> Planter<'a> {
         &mut self,
         s: &mut Session,
         (suffix, number): (&[u8], u64),
-        row: &teseladb_rel_core::Row,
+        row: &Row,
     ) -> SqlResult<()> {
         if !self.index.takes(s, row)? {
             return Ok(());
         }
-        let values = self.index.values(s, row, self.index.info.key_columns)?;
+        let values = self.index.values(s, row, self.index.info.columns.len())?;
         self.tree.add(s, (suffix.to_vec(), number), values)?;
         self.trees.rows += 1;
         self.held += 1;

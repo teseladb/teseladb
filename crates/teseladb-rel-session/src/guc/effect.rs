@@ -48,8 +48,8 @@ pub(super) fn assign(s: &mut Session, name: &str, held: &Held) -> SqlResult<()> 
             }
         }
         "client_min_messages" | "log_min_messages" => {
-            let client = severity(s.guc.get("client_min_messages").unwrap_or("notice"));
-            let log = log_level(s.guc.get("log_min_messages").unwrap_or("warning"));
+            let client = severity(s.guc.text("client_min_messages")?);
+            let log = log_level(s.guc.text("log_min_messages")?);
             if let Ok(channel) = channel::of(s) {
                 channel.set_levels(client, log);
             }

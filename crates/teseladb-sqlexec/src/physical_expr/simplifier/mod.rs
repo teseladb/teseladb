@@ -723,7 +723,7 @@ mod tests {
         assert_eq!(as_literal(&result).value(), &ScalarValue::Boolean(Some(true)));
 
         // A pattern longer than the engine takes is left for the execution.
-        let pattern = "a".repeat(teseladb_mql::regex::MAX_PATTERN_LEN + 1);
+        let pattern = "a".repeat(teseladb_regex::MAX_PATTERN_LEN + 1);
         let pattern = pattern.as_str();
         let binary: Rc<dyn PhysicalExpr> =
             Rc::new(BinaryExpr::new(lit("aaaaa"), Operator::RegexMatch, lit(pattern)));

@@ -4,13 +4,12 @@ use teseladb_rel_catalog::lsyscache::get_opfamily_member_for_cmptype;
 use teseladb_rel_core::{SqlError, SqlResult};
 use teseladb_rel_nodes::{CmdType, JoinType, LockClauseStrength, Node};
 use teseladb_rel_plan::info::clause::PathKey;
-use teseladb_rel_plan::info::rel::RelKind;
 use teseladb_rel_plan::info::target::{entry, make_entry};
 use teseladb_rel_plan::info::{Planner, RelId, RinfoId, RootId};
 use teseladb_rel_plan::util::expr::expr_type;
 use teseladb_rel_plan::util::var::{Pull, PullFlags, pull_var_clause, pull_var_clauses};
 
-use super::super::info::info;
+use super::super::info::{info, is_upper};
 use super::expr::Deparser;
 use super::modes::portably;
 use super::ship::{find_member, find_member_of_target};
@@ -72,7 +71,7 @@ pub fn join_name(kind: JoinType) -> SqlResult<&'static str> {
 /// `build_tlist_to_deparse`: the columns that have to come of a join or of a step above.
 pub fn tlist_to_deparse(p: &Planner<'_>, rel: RelId) -> SqlResult<Vec<Node>> {
     let kept = info(p, rel)?;
-    if p.st[rel].kind == RelKind::Upper {
+    if is_upper(p, rel) {
         return Ok(kept.grouped_tlist.clone());
     }
     let flags = PullFlags { placeholders: Pull::Recurse, ..PullFlags::default() };
@@ -121,7 +120,7 @@ impl Deparser<'_, '_> {
     fn select(&mut self, what: &Select, is_subquery: bool) -> SqlResult<Vec<i32>> {
         let rel = self.rel;
         let kept = info(self.p, rel)?;
-        let is_upper = self.p.st[rel].kind == RelKind::Upper;
+        let is_upper = is_upper(self.p, rel);
         self.scan = if is_upper { kept.outer()? } else { rel };
         self.put("SELECT ");
         let mut retrieved = Vec::new();

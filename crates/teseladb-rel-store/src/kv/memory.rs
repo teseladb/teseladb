@@ -17,8 +17,8 @@ use teseladb_rel_core::usage::{BlockUsage, Usage};
 use teseladb_rel_core::{SqlError, SqlResult, states};
 
 use super::{
-    Expect, Kept, Kv, KvChange, KvChanges, KvCursor, KvPages, KvPiece, KvPieces, KvValue, KvWrite,
-    LockOutcome, Place, ReadAt, ScanOpts, See, Span, SpanStats, Version, WriteBatch,
+    Expect, Kept, Kv, KvChange, KvChanges, KvCursor, KvPages, KvPart, KvPiece, KvPieces, KvValue,
+    KvWrite, LockOutcome, Place, ReadAt, ScanOpts, See, Span, SpanStats, Version, WriteBatch,
 };
 use crate::index::derived::Derived;
 
@@ -72,6 +72,8 @@ pub struct MemoryKv {
     /// The pages of work given.
     worked: Rc<Cell<usize>>,
     derived: Rc<Derived>,
+    /// Where the ranges are, once a test says it.
+    parts: Rc<RefCell<Vec<KvPart>>>,
 }
 
 /// How many keys of a scan count as a block.
@@ -254,6 +256,11 @@ impl MemoryKv {
             key.committed.drain(..kept);
             key.committed.pop_if(|c| c.value.is_none() && c.mark <= before);
         }
+    }
+
+    /// Says where the ranges are.
+    pub fn set_parts(&self, parts: Vec<KvPart>) {
+        *self.parts.borrow_mut() = parts;
     }
 
     /// Sets what ends the waits.
@@ -572,6 +579,17 @@ impl Kv for MemoryKv {
         let rows = self.dump(span);
         let bytes = rows.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum();
         Ok(SpanStats { leaders: vec![1], keys: rows.len() as u64, bytes })
+    }
+
+    fn parts(&mut self, _: &Span) -> SqlResult<Vec<KvPart>> {
+        Ok(self.parts.borrow().clone())
+    }
+
+    /// The pieces of a part have the same number of keys.
+    fn part_cuts(&mut self, part: &KvPart, places: &[u64]) -> SqlResult<Vec<Vec<u8>>> {
+        let rows = self.dump(&Span { start: part.start.clone(), end: part.end.clone() });
+        let at = |place: &u64| (rows.len() as u64 * place / part.pieces) as usize;
+        Ok(places.iter().filter_map(|place| rows.get(at(place))).map(|(k, _)| k.clone()).collect())
     }
 }
 

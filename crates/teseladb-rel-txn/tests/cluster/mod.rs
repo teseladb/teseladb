@@ -30,6 +30,7 @@ use teseladb_rel_txn::deadlock::{SessionView, Wait};
 use teseladb_rel_txn::locks::Object;
 use teseladb_rel_txn::locks::node::{Blocked, NodeAsk, NodeLocks, Owner};
 use teseladb_rel_txn::port::{Ask, Cluster, Held, History, Page, Part, Pieces, Read, Then};
+use teseladb_rel_txn::size;
 use teseladb_rel_txn::snapshot::Exported;
 use teseladb_rel_txn::xid::FIRST_GIVEN;
 use teseladb_rel_txn::xid::snapshot::PgSnapshot;
@@ -67,6 +68,8 @@ struct Node {
     xids: XidTable,
     next_block: u64,
     uncertain_ms: u64,
+    /// How many rows of an interval are read to know its size.
+    looked: u64,
     /// Whether every node answers when it is asked for its clock.
     all_answer: bool,
     last_commit: Option<(u64, Hlc)>,
@@ -75,6 +78,8 @@ struct Node {
     sessions: Vec<SessionView>,
     /// What another session does meanwhile, and when.
     later: Vec<(u64, Box<dyn FnOnce()>)>,
+    /// What nobody waits for, while it is kept from getting there.
+    kept: Option<Vec<Ask>>,
 }
 
 /// The cluster from the seat of a session.
@@ -122,6 +127,11 @@ impl Node {
 }
 
 impl TestCluster {
+    /// The size of an interval is worked out from so many of its rows.
+    pub fn look_at(&self, rows: u64) {
+        self.0.borrow_mut().looked = rows;
+    }
+
     pub fn new() -> Rc<TestCluster> {
         let mut disk = MemDisk::new();
         let clock = NodeClock::for_node(NodeId(1));
@@ -157,12 +167,14 @@ impl TestCluster {
             xids,
             next_block: FIRST_GIVEN + BLOCK,
             uncertain_ms: 0,
+            looked: size::LOOKED,
             all_answer: true,
             last_commit: None,
             exported: vec![],
             locks: NodeLocks::default(),
             sessions: vec![],
             later: vec![],
+            kept: None,
         };
         (0..1_000).for_each(|_| n.turn());
         TestCluster(Rc::new(RefCell::new(n)), 0).seat()
@@ -221,6 +233,17 @@ impl TestCluster {
     /// Every node starts again: the memory of the locks is gone.
     pub fn restart(&self) {
         self.0.borrow_mut().locks = NodeLocks::default();
+    }
+
+    /// What nobody waits for does not get to the ranges until it is let go.
+    pub fn keep_posts(&self) {
+        self.0.borrow_mut().kept.get_or_insert_default();
+    }
+
+    /// What was kept gets there.
+    pub fn let_go(&self) {
+        let kept = self.0.borrow_mut().kept.take();
+        self.post(kept.unwrap_or_default());
     }
 
     fn others(&self) {
@@ -347,6 +370,10 @@ impl Cluster for TestCluster {
     }
 
     fn post(&self, asks: Vec<Ask>) {
+        if let Some(kept) = &mut self.0.borrow_mut().kept {
+            kept.extend(asks);
+            return;
+        }
         self.send(asks).unwrap();
     }
 
@@ -495,23 +522,17 @@ impl Cluster for TestCluster {
         Ok(history.whole(from))
     }
 
-    /// What is there now, counted row by row as a node does. What a transaction still has to take away is not counted.
     fn held(&self, (start, end): (&[u8], &[u8]), view: &TxnView) -> SqlResult<Held> {
-        let read = Read { ts: self.now(), uncertain_to: None, view: view.clone() };
+        let (looked, lsm) = (self.0.borrow().looked, self.0.borrow().host.lsm().clone());
+        let taken = |from: &[u8], to: &[u8]| Ok(lsm.borrow().interval_about(from, to));
         let mut held = Held::default();
         for (_, first, last) in GROUPS {
             let (from, to) = (start.max(first), end.min(last));
-            if from >= to {
-                continue;
-            }
-            held.leaders.push(1);
-            let mut next = Some(from.to_vec());
-            while let Some(at) = next.take() {
-                if let Ok((rows, more)) = self.scan((&at, to), &read, 10_000, false)? {
-                    held.keys += rows.len() as u64;
-                    held.bytes += rows.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum::<u64>();
-                    next = more;
-                }
+            if from < to {
+                let (keys, bytes) = size::measure(self, (from, to), view, looked, taken)?;
+                held.leaders.push(1);
+                held.keys += keys;
+                held.bytes += bytes;
             }
         }
         Ok(held)
@@ -522,7 +543,7 @@ impl Cluster for TestCluster {
         let part = |(_, from, to): &(GroupId, &[u8], &[u8])| {
             let (start, end) = (start.max(*from).to_vec(), end.min(*to).to_vec());
             let pieces = lsm.borrow().block_cuts(&start, &end).len() as u64 + 1;
-            (start < end).then_some(Part { start, end, pieces })
+            (start < end).then_some(Part { start, end, leader: Some(1), pieces })
         };
         Ok(GROUPS.iter().filter_map(part).collect())
     }

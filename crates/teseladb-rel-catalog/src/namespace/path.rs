@@ -10,8 +10,6 @@ use super::{access_temp_namespace, get_namespace_oid, temp};
 use crate::acl::{AclResult, object_check, role_name_opt};
 use crate::known::PG_CATALOG_NAMESPACE;
 
-/// The path of a session that did not set one.
-const DEFAULT: &str = "\"$user\", public";
 /// The most bytes of a name, without the zero at its end.
 const NAME_BYTES: usize = 63;
 
@@ -94,7 +92,7 @@ pub(super) fn forget(s: &mut Session) {
 }
 
 fn compute(s: &mut Session) -> SqlResult<Path> {
-    let text = s.guc.get("search_path").unwrap_or(DEFAULT).to_owned();
+    let text = s.guc.text("search_path")?.to_owned();
     let names =
         split_identifiers(&text, ',').ok_or_else(|| SqlError::internal("invalid list syntax"))?;
     let temp = temp::current(s)?.schema;

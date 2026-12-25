@@ -156,7 +156,7 @@ impl Client {
     pub fn settle(&mut self, mark: &Mark) -> SqlResult<Vec<Span>> {
         self.guard()?;
         let to = self.floor.max(self.cluster.now());
-        if !self.unchanged(mark, to, true)? {
+        if self.unchanged(mark, to, true)?.is_none() {
             return Err(dependencies());
         }
         Ok(mark.reads.borrow_mut().intervals().to_vec())
@@ -174,6 +174,7 @@ impl Client {
     /// Leaves the transaction prepared. From here on this is another one that has done nothing.
     pub fn leave_prepared(&mut self, prepared: Prepared) -> SqlResult<()> {
         let own = self.own()?;
+        let prepared = Prepared { next: self.orders.last().saturating_add(1), ..prepared };
         let change = RecordChange::Prepare {
             spans: self.spans.intervals(),
             undone: self.orders.undone().clone(),
@@ -188,12 +189,12 @@ impl Client {
         Ok(())
     }
 
-    /// Ends a prepared transaction: `false` when another session did it before.
+    /// Ends a prepared transaction: `false` when another session did it before, or undid the attempt that this client is.
     pub fn end_prepared(&self, r: &TxnRecord, commit: bool) -> SqlResult<bool> {
-        let (ts, wanted) =
-            (self.cluster.now(), if commit { TxnStatus::Committed } else { TxnStatus::Aborted });
+        let ts = self.floor.max(self.cluster.now());
+        let wanted = if commit { TxnStatus::Committed } else { TxnStatus::Aborted };
         let change = match commit {
-            true => RecordChange::CommitPrepared { ts },
+            true => RecordChange::CommitPrepared { ts, attempt: self.attempt() },
             false => RecordChange::Abort { spans: Vec::new() },
         };
         let r = match self.record_of(r.txn, change, false)? {

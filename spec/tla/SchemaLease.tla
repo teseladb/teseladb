@@ -3,8 +3,9 @@
 (* runs its statements at a version of the schema under a lease that expires; the lease is a row   *)
 (* the node writes in the same transaction that reads the committed version. A change of the       *)
 (* schema writes version v + 1 as intents, asks the nodes to leave v - 1 and commits when every    *)
-(* lease of an older version is released or has expired. An exclusive change, one that takes the   *)
-(* strongest lock of a table, stops the leases of v too and waits for them.                        *)
+(* lease of an older version is released or has expired, so a statement may go on at v while v + 1 *)
+(* commits. What keeps it from a table that changes is the lock of the table (033): a change of the*)
+(* table ("strong") waits for the transactions that have it and stops others until it ends.        *)
 (* The clock of a node can be behind by up to MaxSkew, so the change waits that long after the     *)
 (* expiry it reads.                                                                                *)
 (* Each of these constants turns a step off, and Safe fails without any of them (24-12-2026):      *)
@@ -12,7 +13,11 @@
 (*   CheckExpiry    a statement looks at its lease when it acts, not only when it starts;          *)
 (*   GrantAtLatest  the lease is written by the transaction that read the version;                 *)
 (*   AllowForSkew   the wait counts the clock of the node that is behind;                          *)
-(*   StopGrants     an exclusive change gives no more leases of the version it replaces.           *)
+(*   LockTable      a statement has the lock of a table when it uses it, also with a kept plan;    *)
+(*   WaitForUsers   a change of a table waits for those that have it locked;                       *)
+(*   LookAgain      a statement that gets a lock leaves its version if its node knows of another;  *)
+(*   NeverBack      a node works at no version older than the newest one it had a lease of, though *)
+(*                  it gave that one back and a longer statement keeps the older one.              *)
 (* A node renews the lease of the version each statement in course runs at, so a change waits for  *)
 (* that statement however long it lasts, and only the lease of a node that is gone runs out. The   *)
 (* statement can wait in turn for a lock of the session that changes the schema, taken before or   *)
@@ -22,30 +27,35 @@
 (* the second one (25-12-2026):                                                                    *)
 (*   LeaveToWait    a statement that waits for a lock leaves its version;                          *)
 (*   Relearn        when it goes on, it does not use what it knew of the schema by that version.   *)
-(* Safe: no statement acts at a version older than the one before the committed one, nor at one    *)
-(* older than the committed one after an exclusive change.                                         *)
+(* Safe: no statement acts at a version older than the one before the committed one, nor uses the  *)
+(* table at one older than its last change.                                                        *)
 (* Finishes: every change commits or is undone.                                                    *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Nodes, MaxVersion, MaxTime, Ttl, MaxSkew,
-          WaitForLeases, CheckExpiry, GrantAtLatest, AllowForSkew, StopGrants, LeaveToWait, Relearn
+CONSTANTS Nodes, Statements, MaxVersion, MaxTime, Ttl, MaxSkew,
+          WaitForLeases, CheckExpiry, GrantAtLatest, AllowForSkew, LockTable, WaitForUsers,
+          LookAgain, NeverBack, LeaveToWait, Relearn
 
 VARIABLES
     now,        \* the time
     behind,     \* how far behind the clock of each node is
     committed,  \* the committed version
-    floor,      \* the oldest version a statement may act at
-    change,     \* the change in course: "none", "shared" or "exclusive"
+    tableAt,    \* the version of the last change of the table
+    change,     \* the change in course: "none", "loose" or "strong", which has the table locked
     waited,     \* whether the change already waited for the leases, which it does before it commits
     lease,      \* lease[n][v]: when the lease of node n on version v expires (0: it has none)
     reading,    \* the version a node read to ask for a lease, in the variant with two steps (0: none)
-    using,      \* the version the statement of each node runs at (0: none)
+    newest,     \* the newest version each node ever had a lease of
+    using,      \* the version each statement of each node runs at (0: none)
+    holds,      \* whether the transaction of each statement has the lock of the table
     blocked,    \* whether the statement of each node waits for a lock of the session that changes the schema
     known,      \* the version a statement knew before it waited, in the variant that goes on with it (0: none)
     gone,       \* the nodes that are gone
-    broken      \* whether a statement acted below the floor
+    broken      \* whether a statement read something at a version too old for it
 
-vars == <<now, behind, committed, floor, change, waited, lease, reading, using, blocked, known, gone, broken>>
+leases == <<lease, reading, newest>>
+statements == <<using, holds, blocked, known>>
+vars == <<now, behind, committed, tableAt, change, waited, leases, statements, gone, broken>>
 
 Versions == 1..MaxVersion
 
@@ -53,160 +63,199 @@ Init ==
     /\ now = 1
     /\ behind \in [Nodes -> 0..MaxSkew]
     /\ committed = 1
-    /\ floor = 1
+    /\ tableAt = 1
     /\ change = "none"
     /\ waited = FALSE
     /\ lease = [n \in Nodes |-> [v \in Versions |-> 0]]
     /\ reading = [n \in Nodes |-> 0]
-    /\ using = [n \in Nodes |-> 0]
-    /\ blocked = [n \in Nodes |-> FALSE]
-    /\ known = [n \in Nodes |-> 0]
+    /\ newest = [n \in Nodes |-> 0]
+    /\ using = [n \in Nodes |-> [i \in Statements |-> 0]]
+    /\ holds = [n \in Nodes |-> [i \in Statements |-> FALSE]]
+    /\ blocked = [n \in Nodes |-> [i \in Statements |-> FALSE]]
+    /\ known = [n \in Nodes |-> [i \in Statements |-> 0]]
     /\ gone = {}
     /\ broken = FALSE
 
 Tick ==
     /\ now < MaxTime
     /\ now' = now + 1
-    /\ UNCHANGED <<behind, committed, floor, change, waited, lease, reading, using, blocked, known, gone, broken>>
+    /\ UNCHANGED <<behind, committed, tableAt, change, waited, leases, statements, gone, broken>>
 
 \* The clock of a node, which it judges its own leases by.
 Clock(n) == IF now > behind[n] THEN now - behind[n] ELSE 0
 
-Granting == ~(StopGrants /\ change = "exclusive")
+Max(a, b) == IF a > b THEN a ELSE b
 
 \* A node asks for a lease of the committed version, or renews it.
 Ask(n) ==
-    /\ GrantAtLatest /\ Granting /\ n \notin gone
+    /\ GrantAtLatest /\ n \notin gone
     /\ lease' = [lease EXCEPT ![n][committed] = Clock(n) + Ttl]
-    /\ UNCHANGED <<now, behind, committed, floor, change, waited, reading, using, blocked, known, gone, broken>>
+    /\ newest' = [newest EXCEPT ![n] = committed]
+    /\ UNCHANGED <<now, behind, committed, tableAt, change, waited, reading, statements, gone, broken>>
 
 \* The same in two transactions: what it read can be old when it writes.
 AskRead(n) ==
-    /\ ~GrantAtLatest /\ Granting /\ reading[n] = 0 /\ n \notin gone
+    /\ ~GrantAtLatest /\ reading[n] = 0 /\ n \notin gone
     /\ reading' = [reading EXCEPT ![n] = committed]
-    /\ UNCHANGED <<now, behind, committed, floor, change, waited, lease, using, blocked, known, gone, broken>>
+    /\ UNCHANGED <<now, behind, committed, tableAt, change, waited, lease, newest, statements, gone, broken>>
 
 AskWrite(n) ==
     /\ reading[n] # 0
     /\ lease' = [lease EXCEPT ![n][reading[n]] = Clock(n) + Ttl]
+    /\ newest' = [newest EXCEPT ![n] = Max(@, reading[n])]
     /\ reading' = [reading EXCEPT ![n] = 0]
-    /\ UNCHANGED <<now, behind, committed, floor, change, waited, using, blocked, known, gone, broken>>
+    /\ UNCHANGED <<now, behind, committed, tableAt, change, waited, statements, gone, broken>>
 
 Valid(n, v) == lease[n][v] > Clock(n)
 
-\* A node renews the lease of the version its statement runs at, before it ends and whatever the committed one is.
-Renew(n) ==
-    /\ n \notin gone /\ using[n] # 0 /\ Valid(n, using[n])
-    /\ lease[n][using[n]] # Clock(n) + Ttl
-    /\ lease' = [lease EXCEPT ![n][using[n]] = Clock(n) + Ttl]
-    /\ UNCHANGED <<now, behind, committed, floor, change, waited, reading, using, blocked, known, gone, broken>>
+\* The version a node takes for the last one: that of the newest lease it has.
+Last(n) ==
+    LET has == {v \in Versions : lease[n][v] # 0} IN
+    IF has = {} THEN 0 ELSE CHOOSE v \in has : \A w \in has : w <= v
 
-\* A statement starts at the newest version its node has a lease of.
-Start(n) ==
-    /\ using[n] = 0 /\ ~blocked[n] /\ n \notin gone
-    /\ \E v \in Versions :
-        /\ Valid(n, v)
-        /\ \A w \in Versions : w > v => ~Valid(n, w)
-        /\ using' = [using EXCEPT ![n] = v]
-    /\ UNCHANGED <<now, behind, committed, floor, change, waited, lease, reading, blocked, known, gone, broken>>
+Best(n) == IF NeverBack /\ Last(n) # newest[n] THEN 0 ELSE Last(n)
+
+\* A node renews the lease of the version a statement runs at, before it ends and whatever the committed one is.
+Renew(n) ==
+    /\ n \notin gone
+    /\ \E i \in Statements :
+        /\ using[n][i] # 0 /\ Valid(n, using[n][i])
+        /\ lease[n][using[n][i]] # Clock(n) + Ttl
+        /\ lease' = [lease EXCEPT ![n][using[n][i]] = Clock(n) + Ttl]
+    /\ UNCHANGED <<now, behind, committed, tableAt, change, waited, reading, newest, statements, gone, broken>>
+
+Runs(n, i) == using[n][i] # 0 /\ ~blocked[n][i] /\ n \notin gone
+
+\* A statement starts at the version its node takes for the last one. It can be another one of the same transaction.
+Start(n, i) ==
+    /\ using[n][i] = 0 /\ ~blocked[n][i] /\ n \notin gone
+    /\ Best(n) # 0 /\ Valid(n, Best(n))
+    /\ using' = [using EXCEPT ![n][i] = Best(n)]
+    /\ UNCHANGED <<now, behind, committed, tableAt, change, waited, leases, holds, blocked, known, gone, broken>>
 
 \* It reads or writes rows as its version says. Without its lease it ends with an error.
-Act(n) ==
-    /\ using[n] # 0 /\ ~blocked[n] /\ n \notin gone
-    /\ ~CheckExpiry \/ Valid(n, using[n])
-    /\ broken' = (broken \/ using[n] < floor)
-    /\ UNCHANGED <<now, behind, committed, floor, change, waited, lease, reading, using, blocked, known, gone>>
+Act(n, i) ==
+    /\ Runs(n, i)
+    /\ ~CheckExpiry \/ Valid(n, using[n][i])
+    /\ broken' = (broken \/ using[n][i] + 1 < committed)
+    /\ UNCHANGED <<now, behind, committed, tableAt, change, waited, leases, statements, gone>>
 
-End(n) ==
-    /\ using[n] # 0 /\ ~blocked[n] /\ n \notin gone
-    /\ using' = [using EXCEPT ![n] = 0]
-    /\ UNCHANGED <<now, behind, committed, floor, change, waited, lease, reading, blocked, known, gone, broken>>
+\* A node is told of a change before it commits, and from then until it has a lease of the version that the change made
+\* it takes none for the last one.
+Knows(n, i) == newest[n] = committed /\ using[n][i] = Best(n)
+
+\* It gets the lock of the table, which no change has.
+TakeTable(n, i) ==
+    /\ Runs(n, i) /\ ~holds[n][i] /\ change # "strong"
+    /\ holds' = [holds EXCEPT ![n][i] = TRUE]
+    /\ IF LookAgain /\ ~Knows(n, i)
+        THEN Valid(n, committed) /\ using' = [using EXCEPT ![n][i] = committed]
+        ELSE UNCHANGED using
+    /\ UNCHANGED <<now, behind, committed, tableAt, change, waited, leases, blocked, known, gone, broken>>
+
+\* It reads or writes the rows of the table.
+UseTable(n, i) ==
+    /\ Runs(n, i)
+    /\ LockTable => holds[n][i]
+    /\ ~CheckExpiry \/ Valid(n, using[n][i])
+    /\ broken' = (broken \/ using[n][i] < tableAt)
+    /\ UNCHANGED <<now, behind, committed, tableAt, change, waited, leases, statements, gone>>
+
+\* A statement ends, and its transaction with it or not.
+End(n, i) ==
+    /\ Runs(n, i)
+    /\ using' = [using EXCEPT ![n][i] = 0]
+    /\ holds' \in {holds, [holds EXCEPT ![n][i] = FALSE]}
+    /\ UNCHANGED <<now, behind, committed, tableAt, change, waited, leases, blocked, known, gone, broken>>
 
 \* It waits for a lock of the session that changes the schema, whether that session is doing it now or not.
-WaitForLock(n) ==
-    /\ using[n] # 0 /\ ~blocked[n] /\ n \notin gone
-    /\ using' = IF LeaveToWait THEN [using EXCEPT ![n] = 0] ELSE using
-    /\ blocked' = [blocked EXCEPT ![n] = TRUE]
-    /\ known' = IF LeaveToWait /\ ~Relearn THEN [known EXCEPT ![n] = using[n]] ELSE known
-    /\ UNCHANGED <<now, behind, committed, floor, change, waited, lease, reading, gone, broken>>
+WaitForLock(n, i) ==
+    /\ Runs(n, i)
+    /\ using' = IF LeaveToWait THEN [using EXCEPT ![n][i] = 0] ELSE using
+    /\ blocked' = [blocked EXCEPT ![n][i] = TRUE]
+    /\ known' = IF LeaveToWait /\ ~Relearn THEN [known EXCEPT ![n][i] = using[n][i]] ELSE known
+    /\ UNCHANGED <<now, behind, committed, tableAt, change, waited, leases, holds, gone, broken>>
 
 \* It goes on by what it knew before.
-GoOn(n) ==
-    /\ known[n] # 0 /\ ~blocked[n] /\ n \notin gone
-    /\ broken' = (broken \/ known[n] < floor)
-    /\ known' = [known EXCEPT ![n] = 0]
-    /\ UNCHANGED <<now, behind, committed, floor, change, waited, lease, reading, using, blocked, gone>>
+GoOn(n, i) ==
+    /\ known[n][i] # 0 /\ ~blocked[n][i] /\ n \notin gone
+    /\ broken' = (broken \/ known[n][i] + 1 < committed)
+    /\ known' = [known EXCEPT ![n][i] = 0]
+    /\ UNCHANGED <<now, behind, committed, tableAt, change, waited, leases, using, holds, blocked, gone>>
 
-\* A node is gone: its statement does nothing more and its leases run out.
+\* A node is gone: its statements do nothing more and its leases run out.
 Crash(n) ==
     /\ n \notin gone
     /\ gone' = gone \cup {n}
-    /\ UNCHANGED <<now, behind, committed, floor, change, waited, lease, reading, using, blocked, known, broken>>
+    /\ UNCHANGED <<now, behind, committed, tableAt, change, waited, leases, statements, broken>>
 
 \* A node gives back a lease no statement of it uses.
 Release(n, v) ==
-    /\ lease[n][v] # 0 /\ using[n] # v /\ n \notin gone
+    /\ lease[n][v] # 0 /\ n \notin gone
+    /\ \A i \in Statements : using[n][i] # v
     /\ lease' = [lease EXCEPT ![n][v] = 0]
-    /\ UNCHANGED <<now, behind, committed, floor, change, waited, reading, using, blocked, known, gone, broken>>
+    /\ UNCHANGED <<now, behind, committed, tableAt, change, waited, reading, newest, statements, gone, broken>>
 
+\* A change of the table starts when it has its lock, which a node that is gone does not keep.
 Begin(kind) ==
     /\ change = "none" /\ committed < MaxVersion
+    /\ (kind = "strong" /\ WaitForUsers) => \A n \in Nodes \ gone, i \in Statements : ~holds[n][i]
     /\ change' = kind
     /\ waited' = FALSE
-    /\ UNCHANGED <<now, behind, committed, floor, lease, reading, using, blocked, known, gone, broken>>
+    /\ UNCHANGED <<now, behind, committed, tableAt, leases, statements, gone, broken>>
 
 \* Nobody waits any more for the locks of that session.
-Free == [n \in Nodes |-> FALSE]
+Free == [n \in Nodes |-> [i \in Statements |-> FALSE]]
 
 \* It lets go of them between two changes.
 Unlock ==
     /\ change = "none"
     /\ blocked' = Free
-    /\ UNCHANGED <<now, behind, committed, floor, change, waited, lease, reading, using, known, gone, broken>>
+    /\ UNCHANGED <<now, behind, committed, tableAt, change, waited, leases, using, holds, known, gone, broken>>
 
 Abort ==
     /\ change # "none"
     /\ change' = "none"
     /\ waited' = FALSE
     /\ blocked' \in {Free, blocked}
-    /\ UNCHANGED <<now, behind, committed, floor, lease, reading, using, known, gone, broken>>
+    /\ UNCHANGED <<now, behind, committed, tableAt, leases, using, holds, known, gone, broken>>
 
 Gone(expiry) == expiry = 0 \/ expiry + (IF AllowForSkew THEN MaxSkew ELSE 0) <= now
 
-\* The oldest version that stays in use after the change.
-Kept == IF change = "exclusive" THEN committed + 1 ELSE committed
-
 Wait ==
     /\ change # "none" /\ ~waited
-    /\ WaitForLeases => \A n \in Nodes, v \in Versions : v < Kept => Gone(lease[n][v])
+    /\ WaitForLeases => \A n \in Nodes, v \in Versions : v < committed => Gone(lease[n][v])
     /\ waited' = TRUE
-    /\ UNCHANGED <<now, behind, committed, floor, change, lease, reading, using, blocked, known, gone, broken>>
+    /\ UNCHANGED <<now, behind, committed, tableAt, change, leases, statements, gone, broken>>
 
 \* It commits some time after the wait: nothing may take an older lease meanwhile.
 Commit ==
     /\ change # "none" /\ waited
     /\ committed' = committed + 1
-    /\ floor' = Kept
+    /\ tableAt' = IF change = "strong" THEN committed + 1 ELSE tableAt
     /\ change' = "none"
     /\ waited' = FALSE
     /\ blocked' \in {Free, blocked}
-    /\ UNCHANGED <<now, behind, lease, reading, using, known, gone, broken>>
+    /\ UNCHANGED <<now, behind, leases, using, holds, known, gone, broken>>
 
 Next ==
     \/ Tick \/ Abort \/ Wait \/ Commit \/ Unlock
-    \/ \E kind \in {"shared", "exclusive"} : Begin(kind)
-    \/ \E n \in Nodes : Ask(n) \/ AskRead(n) \/ AskWrite(n) \/ Start(n) \/ Act(n) \/ End(n)
-    \/ \E n \in Nodes : Renew(n) \/ WaitForLock(n) \/ GoOn(n) \/ Crash(n)
+    \/ \E kind \in {"loose", "strong"} : Begin(kind)
+    \/ \E n \in Nodes : Ask(n) \/ AskRead(n) \/ AskWrite(n) \/ Renew(n) \/ Crash(n)
+    \/ \E n \in Nodes, i \in Statements :
+        \/ Start(n, i) \/ Act(n, i) \/ TakeTable(n, i) \/ UseTable(n, i) \/ End(n, i)
+        \/ WaitForLock(n, i) \/ GoOn(n, i)
     \/ \E n \in Nodes, v \in Versions : Release(n, v)
 
 Spec == Init /\ [][Next]_vars
 
 \* What does not stop: the statements that wait for nobody end, a node gives back what it does not use, and a change
-\* that may go on does. Nobody has to undo it, and time need not pass.
+\* that may go on does. Nobody has to undo it, and time need not pass. A node is told of a change before it commits, so
+\* no statement starts at an older version from then on. Safe does without that.
 Live ==
-    /\ Spec
+    /\ Init /\ [][Next /\ \A n \in Nodes, i \in Statements : Start(n, i) => newest[n] = committed]_vars
     /\ WF_vars(Wait) /\ WF_vars(Commit)
-    /\ \A n \in Nodes : WF_vars(End(n))
+    /\ \A n \in Nodes, i \in Statements : WF_vars(End(n, i))
     /\ \A n \in Nodes, v \in Versions : SF_vars(Release(n, v))
 
 Safe == ~broken
@@ -216,5 +265,5 @@ Finishes == (change # "none") ~> (change = "none" \/ gone # {})
 
 \* At most two versions are under a lease that is worth something.
 TwoVersions ==
-    \A n \in Nodes, v \in Versions : Valid(n, v) => v >= floor /\ v + 1 >= committed
+    \A n \in Nodes, v \in Versions : Valid(n, v) => v + 1 >= committed
 ================================================================================

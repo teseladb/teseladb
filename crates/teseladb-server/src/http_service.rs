@@ -4,7 +4,7 @@
 //! a second.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use teseladb_http::http1::Request;
@@ -17,6 +17,7 @@ use teseladb_wire::commands::http_parameters::{
 use crate::backend::{NodeHandle, ServerBackend};
 use crate::client_listener::NodeState;
 use crate::http_listener::{Caller, HttpService, Reply};
+use crate::late_answers::LateAnswers;
 use teseladb_auth::audit_param::{Transport, http_request};
 use teseladb_auth::bearer::Bearer;
 use teseladb_http::sse::{EVENT_STREAM, HEARTBEAT};
@@ -56,6 +57,8 @@ pub struct NodeHttp {
     mechanisms: Vec<teseladb_auth::sasl::SaslMechanism>,
     /// The `host:port` clients reach the port by, once the port listens (FR-027).
     advertised: std::sync::OnceLock<String>,
+    /// The requests of other nodes that take long.
+    late: LateAnswers,
 }
 
 impl NodeHttp {
@@ -92,8 +95,8 @@ impl NodeHttp {
     /// The answer of `/mcp` to `request` of `who` (019 FR-020).
     /// With `audit`, the request goes to the audit log (a forwarded one went on the node the
     /// client reached).
-    fn mcp(&self, request: &Request, who: &Credential, audit: bool) -> Response {
-        self.mcp_for(request, who, audit, self.resource())
+    fn mcp(&self, request: &Request, who: &Credential, given_up: &Arc<AtomicBool>) -> Response {
+        self.mcp_for(request, who, true, self.resource(), given_up)
     }
 
     /// [`NodeHttp::mcp`] with the URI of `/mcp` an OIDC token must name, `resource`.
@@ -103,8 +106,9 @@ impl NodeHttp {
         who: &Credential,
         audit: bool,
         resource: Option<String>,
+        given_up: &Arc<AtomicBool>,
     ) -> Response {
-        let mut exec = self.executor(self.backend(crate::sql::metrics::Port::Mcp));
+        let mut exec = self.executor(self.backend(crate::sql::metrics::Port::Mcp), given_up);
         let mut key_id = None;
         let answer = match self.mcp_login(&mut exec, request, who, resource) {
             Ok(key) => {
@@ -128,8 +132,13 @@ impl NodeHttp {
     /// the result. The call runs in an engine thread of its own on the request's shard (023
     /// FR-019), which also writes the audit event; the stream's pieces wait for it on the
     /// engine's answer channel.
-    fn mcp_progress(&self, request: &Request, who: &Credential) -> Reply {
-        let mut exec = self.executor(self.backend(crate::sql::metrics::Port::Mcp));
+    fn mcp_progress(
+        &self,
+        request: &Request,
+        who: &Credential,
+        given_up: &Arc<AtomicBool>,
+    ) -> Reply {
+        let mut exec = self.executor(self.backend(crate::sql::metrics::Port::Mcp), given_up);
         let key_id = match self.mcp_login(&mut exec, request, who, self.resource()) {
             Ok(key) => key.map(|k| {
                 let id = k.key_id.clone();
@@ -207,6 +216,7 @@ impl NodeHttp {
             oidc: None,
             mechanisms: Vec::new(),
             advertised: std::sync::OnceLock::new(),
+            late: LateAnswers::default(),
         }
     }
 
@@ -237,9 +247,10 @@ impl NodeHttp {
             .with_sql_port(port)
     }
 
-    /// An executor for a request, with the node's mechanisms.
-    fn executor(&self, backend: ServerBackend) -> NodeExecutor {
-        let mut exec = NodeExecutor::new(&self.handle, backend, self.state.clone()).with_sessions();
+    /// An executor for a request, with the node's mechanisms. Its statement stops when `given_up` turns true.
+    fn executor(&self, backend: ServerBackend, given_up: &Arc<AtomicBool>) -> NodeExecutor {
+        let mut exec =
+            NodeExecutor::new(&self.handle, backend, self.state.clone()).with_sessions(given_up);
         exec.auth_state().mechanisms.clone_from(&self.mechanisms);
         exec
     }
@@ -593,7 +604,7 @@ impl NodeHttp {
     fn mcp_stream(&self, request: &Request, who: &Credential) -> Reply {
         let backend =
             ServerBackend::new(self.handle.clone(), random_seed()).with_oidc(self.oidc.clone());
-        let mut exec = self.executor(backend);
+        let mut exec = self.executor(backend, &Arc::default());
         if let Err(r) = self.mcp_login(&mut exec, request, who, self.resource()) {
             return Reply::Whole(r);
         }
@@ -607,10 +618,16 @@ impl NodeHttp {
 
     /// The REST answer to `request` of `who`: whole, or a change stream as Server-Sent Events
     /// (FR-012). With `audit`, the request goes to the audit log (019 FR-018).
-    fn rest(&self, request: &Request, who: &Credential, audit: bool) -> Reply {
+    fn rest(
+        &self,
+        request: &Request,
+        who: &Credential,
+        audit: bool,
+        given_up: &Arc<AtomicBool>,
+    ) -> Reply {
         // A backend opens its own rings to the cores (012 FR-005), which the cores take some time
         // to pick up: the requests reuse them.
-        let mut exec = self.executor(self.backend(crate::sql::metrics::Port::Rest));
+        let mut exec = self.executor(self.backend(crate::sql::metrics::Port::Rest), given_up);
         let mut key_id = None;
         let login = authenticate(&mut exec, request, who, self.auth)
             .and_then(|key| tenant_switch(&mut exec, Surface::Rest).map(|()| key));
@@ -671,8 +688,13 @@ impl NodeHttp {
     }
 
     /// [`NodeHttp::rest`] for a request another node forwarded: a cursor's, never a stream.
-    fn rest_whole(&self, request: &Request, who: &Credential) -> Response {
-        match self.rest(request, who, false) {
+    fn rest_whole(
+        &self,
+        request: &Request,
+        who: &Credential,
+        given_up: &Arc<AtomicBool>,
+    ) -> Response {
+        match self.rest(request, who, false, given_up) {
             Reply::Whole(r) => r,
             Reply::Stream { .. } => Response::problem(500),
         }
@@ -681,20 +703,23 @@ impl NodeHttp {
     /// The answer, encoded, to a request another node forwarded ([`Forwarded`]); an empty
     /// answer when it does not read.
     #[must_use]
-    pub fn answer_forwarded(&self, body: &[u8]) -> Vec<u8> {
-        match Forwarded::decode(body) {
-            Ok(f) if f.request.target.split('?').next() == Some(MCP) => {
-                let resource = f.resource.or_else(|| self.resource());
-                encode_response(&self.mcp_for(&f.request, &f.who, false, resource))
+    pub fn answer_forwarded(self: &Arc<Self>, body: &[u8]) -> Vec<u8> {
+        let Ok(Forwarded { who, request, resource }) = Forwarded::decode(body) else {
+            return Vec::new();
+        };
+        let service = self.clone();
+        self.late.answer(&request, encode_response, move |request, given_up| {
+            if request.target.split('?').next() != Some(MCP) {
+                return encode_response(&service.rest_whole(request, &who, given_up));
             }
-            Ok(f) => encode_response(&self.rest_whole(&f.request, &f.who)),
-            Err(_) => Vec::new(),
-        }
+            let resource = resource.or_else(|| service.resource());
+            encode_response(&service.mcp_for(request, &who, false, resource, given_up))
+        })
     }
 }
 
 impl HttpService for NodeHttp {
-    fn serve(&self, request: &Request, caller: &Caller, _: &AtomicBool) -> Reply {
+    fn serve(&self, request: &Request, caller: &Caller, given_up: &Arc<AtomicBool>) -> Reply {
         let path = request.target.split('?').next().unwrap_or_default();
         if path == HEALTHZ && matches!(request.method.as_str(), "GET" | "HEAD") {
             let headers = vec![("Content-Type".to_owned(), "text/plain".to_owned())];
@@ -708,14 +733,14 @@ impl HttpService for NodeHttp {
                 return self.mcp_stream(request, &Credential::of(caller));
             }
             if wants_progress(request) {
-                return self.mcp_progress(request, &Credential::of(caller));
+                return self.mcp_progress(request, &Credential::of(caller), given_up);
             }
-            return Reply::Whole(self.mcp(request, &Credential::of(caller), true));
+            return Reply::Whole(self.mcp(request, &Credential::of(caller), given_up));
         }
         if path != BASE && !path.starts_with(&format!("{BASE}/")) {
             return not_found();
         }
-        self.rest(request, &Credential::of(caller), true)
+        self.rest(request, &Credential::of(caller), true, given_up)
     }
 
     fn route(&self, request: &Request) -> String {

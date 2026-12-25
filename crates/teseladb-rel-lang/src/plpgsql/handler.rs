@@ -62,8 +62,7 @@ impl Language for Plpgsql {
         let row = s.need(CacheId::Procoid, &[function.into()])?;
         let trigger = check_types(s, &row)?;
         if s.guc.on("check_function_bodies", true) {
-            let shape = CallShape { function, trigger, ..CallShape::default() };
-            compile::compile(s, &row, &shape, true)?;
+            compile::check(s, function, trigger)?;
         }
         Ok(())
     }

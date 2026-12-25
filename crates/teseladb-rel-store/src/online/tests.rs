@@ -265,6 +265,17 @@ fn the_catalogs_are_only_read_in_a_transaction() {
     );
 }
 
+/// `DefineIndex` waits for who writes in the table, and `index_drop` for whoever has it, before each step.
+#[test]
+fn who_has_the_table_is_waited_for_before_each_step() {
+    let mut db = Db::new(&MemoryKv::new());
+    let of = started(&mut db, 20, false);
+    build(&mut db.kit.session, of.1).unwrap();
+    assert_eq!(db.ranges.lockers.take(), vec![(of.0, lock::SHARE); 2]);
+    leave(&mut db.kit.session, of.1).unwrap();
+    assert_eq!(db.ranges.lockers.take(), vec![(of.0, lock::ACCESS_EXCLUSIVE); 2]);
+}
+
 /// What the index was when the older snapshots were waited for, with its entries.
 #[derive(Default)]
 struct Waited(Oid, Option<(State, usize)>);

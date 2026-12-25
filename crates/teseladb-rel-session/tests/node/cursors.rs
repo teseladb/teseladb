@@ -89,3 +89,55 @@ fn a_cursor_over_a_range_of_places_reads_them_again() {
         "QUERY PLAN\nTid Range Scan on t\n  TID Cond: ((ctid >= '(0,1)'::tid) AND (ctid < '(1,1)'::tid))\n[EXPLAIN]\n",
     );
 }
+
+// The cases of portals_inflight of the reference.
+#[test]
+fn the_plan_of_a_cursor_cannot_close_it() {
+    let mut c = Client::new();
+    for text in [
+        "create table cl_p (a int) partition by range (a)",
+        "create table cl_p1 partition of cl_p for values from (0) to (10)",
+        "create table cl_p2 partition of cl_p for values from (10) to (20)",
+        "insert into cl_p select generate_series(0, 19)",
+        "create function cl_run(stmt text, late bool) returns int language plpgsql volatile as $$ begin
+           if not late or exists (select 1 from pg_cursors where name in ('c', '')) then execute stmt; end if;
+           return 1;
+         end $$",
+        "create function cl_stab(stmt text, late bool) returns int language sql stable as
+         $$ select cl_run(stmt, late) $$",
+        "create function cl_ro_open() returns int language plpgsql stable as $$
+         declare r refcursor := 'c';
+         begin open r for select * from cl_p for update; return 1; end $$",
+    ] {
+        let said = c.send(text);
+        assert!(!said.starts_with("ERROR"), "{text}: {said}");
+    }
+    let opens = |closes: &str, late: bool, then: &str| {
+        format!(
+            "do $$ declare r refcursor := 'c'; x int; begin
+               open r for select * from cl_p where a < cl_stab('{closes}', {late}) + 5; {then}
+             end $$"
+        )
+    };
+    for late in [true, false] {
+        c.send("begin");
+        let said = c.send(&opens("CLOSE c", late, ""));
+        let refused = "ERROR: cannot drop portal \"c\" while it is being set up";
+        assert!(said.starts_with(refused), "{late}: {said}");
+        c.send("rollback");
+        c.send("begin");
+        let said =
+            c.send(&opens("CLOSE ALL", late, "fetch r into x; raise notice 'fetched %', x;"));
+        assert_eq!(said, "NOTICE: fetched 0\n[DO]\n", "{late}");
+        c.send("rollback");
+    }
+    let count = "select count(*) from pg_cursors";
+    let refused = "cl_ro_open\nERROR: SELECT FOR UPDATE is not allowed in a non-volatile function";
+    c.send("begin");
+    c.send("savepoint s");
+    let said = c.send("select cl_ro_open()");
+    assert!(said.starts_with(refused), "{said}");
+    c.send("rollback to s");
+    assert_eq!(c.send(count), "count\n0\n[SELECT 1]\n");
+    c.send("commit");
+}

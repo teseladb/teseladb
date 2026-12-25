@@ -22,16 +22,13 @@ pub(crate) const FUNCTIONS: &[(&str, PgFn)] = &[
     ("test_pg_locale_apis", locale),
     ("test_translation", translation),
     // Nothing here is what these look at: the operations of the processor on a word, the clock in its ticks, the files
-    // of a table, the characters of four bytes, the list of the indexes over texts of the catalogs, and what the planner
-    // asks of a function that says how much another costs.
+    // of a table, the characters of four bytes and the list of the indexes over texts of the catalogs.
     ("test_atomic_ops", absent),
     ("test_instr_time", absent),
     ("test_relpath", absent),
     ("test_text_to_wchars", absent),
     ("test_wchars_to_text", absent),
     ("is_catalog_text_unique_index_oid", absent),
-    ("test_support_func", absent),
-    ("test_inline_in_from_support_func", absent),
     ("test_canonicalize_path", absent),
 ];
 

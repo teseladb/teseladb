@@ -1,7 +1,9 @@
 //! A transaction over the ranges (033 FR-001 to FR-004, FR-009): what it wrote, what it undid, what it read and how it
 //! ends. It knows nothing of the session: the levels of isolation and the blocks are above it.
 
+pub(crate) mod attempt;
 pub mod ids;
+mod mark;
 pub mod orders;
 mod prepared;
 mod read;
@@ -10,8 +12,8 @@ pub mod stamps;
 mod wait;
 mod write;
 
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::{Rc, Weak};
 
@@ -30,8 +32,8 @@ use crate::port::{Ask, Cluster};
 use crate::stall::Stall;
 use ids::{holder_id, txn_id};
 use orders::{Exhausted, Orders};
-use reads::Reads;
 
+pub use mark::Mark;
 pub(crate) use read::value;
 pub use read::{Rows, Value};
 pub use wait::{Taken, Waits};
@@ -41,81 +43,6 @@ pub use write::{Name, Put, Wants, Written};
 const KEYS: usize = 1_000;
 /// How many times something that has to be tried again is, before the statement fails.
 const TRIES: usize = 10_000;
-
-/// The mark a snapshot reads at and what was read there.
-#[derive(Debug)]
-pub struct Mark {
-    /// Where it was when it was taken.
-    name: Hlc,
-    ts: Cell<Hlc>,
-    uncertain_to: Cell<Hlc>,
-    /// Whether a commit from before it may never be missed, though what was read has to be given up.
-    strict: bool,
-    reads: RefCell<Reads>,
-    /// The transactions whose writes were left out because they had not ended: they may commit above the mark.
-    met: RefCell<BTreeSet<TxnId>>,
-}
-
-impl Mark {
-    /// A mark of now. When a write that may be from before it is found and what was already read changed too, a strict one
-    /// fails, and another goes on without that write: a statement of READ COMMITTED cannot fail for this.
-    pub fn now(cluster: &dyn Cluster, strict: bool) -> Rc<Mark> {
-        let ts = cluster.now();
-        let uncertain_to = match cluster.uncertain_ms() {
-            0 => ts,
-            ms => Hlc { physical: ts.physical.saturating_add(ms), logical: u32::MAX },
-        };
-        Rc::new(Mark {
-            name: ts,
-            ts: Cell::new(ts),
-            uncertain_to: Cell::new(uncertain_to),
-            strict,
-            reads: RefCell::default(),
-            met: RefCell::default(),
-        })
-    }
-
-    /// The mark of a whole transaction. It is above every commit answered before now and does not move: what commits
-    /// later is not seen, and whoever finds it in its way knows. Only while a node does not say how its clock is may a
-    /// version found be from before the mark, and then it moves as one of now does.
-    pub fn fixed(cluster: &dyn Cluster) -> SqlResult<Rc<Mark>> {
-        let mark = Mark::now(cluster, true);
-        if mark.uncertain_to.get() <= mark.ts() {
-            return Ok(mark);
-        }
-        Ok(match cluster.highest_clock()? {
-            Some(top) => Mark::of(top.max(mark.ts())),
-            None => mark,
-        })
-    }
-
-    /// A mark of before, which another transaction took.
-    pub fn of(ts: Hlc) -> Rc<Mark> {
-        Rc::new(Mark {
-            name: ts,
-            ts: Cell::new(ts),
-            uncertain_to: Cell::new(ts),
-            strict: true,
-            reads: RefCell::default(),
-            met: RefCell::default(),
-        })
-    }
-
-    /// What it is called: where it was when it was taken, also after it moves.
-    pub fn name(&self) -> Hlc {
-        self.name
-    }
-
-    /// Whether a key was read at it.
-    pub fn has_read(&self, key: &[u8]) -> bool {
-        self.reads.borrow().has(key)
-    }
-
-    /// Where it is.
-    pub fn ts(&self) -> Hlc {
-        self.ts.get()
-    }
-}
 
 /// The transaction once it has a number.
 #[derive(Clone, Copy, Debug)]
@@ -157,6 +84,8 @@ pub struct Client {
     partner: Weak<RefCell<Client>>,
     /// The wait in course.
     stall: Stall,
+    /// The attempt to end a prepared transaction that it is.
+    trying: Option<attempt::Trying>,
     /// The versions of the schemas its session works at, which it tells when it waits.
     schema: SchemaInUse,
 }
@@ -235,6 +164,7 @@ impl Client {
             reads_for: None,
             partner: Weak::new(),
             stall: Stall::default(),
+            trying: None,
             schema: SchemaInUse::default(),
         }
     }
@@ -451,6 +381,9 @@ impl Client {
             return Ok(());
         }
         own.beat = now;
+        if self.trying.is_some() {
+            return self.attempting();
+        }
         let (spans, undone) = (self.spans.intervals(), self.orders.undone().clone());
         match self.record(RecordChange::Heartbeat { spans, undone })? {
             Ok(r) if r.status == TxnStatus::Pending => Ok(()),
@@ -624,7 +557,7 @@ impl Client {
     /// Fails if something read at a mark changed since, up to another one. From then on nobody writes there at or below
     /// it (`spec/tla/Serializable.tla`).
     fn validate(&mut self, mark: &Mark, to: Hlc) -> SqlResult<()> {
-        if self.unchanged(mark, to, false)? { Ok(()) } else { Err(dependencies()) }
+        self.unchanged(mark, to, false)?.map(drop).ok_or_else(dependencies)
     }
 
     /// Fails already if something read at a mark changed, once it wrote something: it could not commit.
@@ -640,22 +573,22 @@ impl Client {
         self.validate(mark, to)
     }
 
-    /// Whether nothing that was read at a mark changed after it, up to another one. With `ever` nobody is changing it
-    /// either, at whatever mark.
-    fn unchanged(&mut self, mark: &Mark, to: Hlc, ever: bool) -> SqlResult<bool> {
+    /// Whether nothing that was read at a mark changed after it, up to another one: `None` if something did, and if not
+    /// those that are changing it, which only commit above. With `ever` nobody is, at whatever mark.
+    fn unchanged(&mut self, mark: &Mark, to: Hlc, ever: bool) -> SqlResult<Option<Vec<TxnId>>> {
         let from = mark.ts();
         let mut left = mark.reads.borrow_mut().intervals().to_vec();
         // Their values may be below the mark, where the ranges do not look.
         let mut above: Vec<TxnId> = mark.met.borrow().iter().copied().collect();
         for txn in &above {
             if self.stops(*txn, to, ever)? {
-                return Ok(false);
+                return Ok(None);
             }
         }
         let txn = self.own.map_or(TxnId(0), |o| o.id);
         for _ in 0..TRIES {
             if left.is_empty() {
-                return Ok(true);
+                return Ok(Some(above));
             }
             left = self.cut(left)?;
             let mut parts: Vec<Vec<Span>> = Vec::new();
@@ -677,11 +610,11 @@ impl Client {
                 match answer {
                     Ok(Reply::Rows(r)) => match *r {
                         RowReply::Fresh => {}
-                        RowReply::Stale => return Ok(false),
+                        RowReply::Stale => return Ok(None),
                         RowReply::Meets(holders) => {
                             for h in &holders {
                                 if self.stops(h.txn, to, ever)? {
-                                    return Ok(false);
+                                    return Ok(None);
                                 }
                                 above.push(h.txn);
                             }
@@ -741,10 +674,8 @@ impl Client {
         }
         let Some(top) = self.cluster.highest_clock()? else { return Ok(false) };
         if top > mark.ts() {
-            if !self.unchanged(mark, top, false)? {
-                return Ok(false);
-            }
-            mark.ts.set(top);
+            let Some(above) = self.unchanged(mark, top, false)? else { return Ok(false) };
+            mark.move_to(top, above);
         }
         mark.uncertain_to.set(mark.ts());
         Ok(true)
@@ -753,14 +684,14 @@ impl Client {
     /// Moves the mark of a snapshot up to one where a version was found that may be from before it, if nothing it read
     /// changed in between.
     fn raise(&mut self, mark: &Mark, to: Hlc) -> SqlResult<()> {
-        if !self.unchanged(mark, to, false)? {
+        let Some(above) = self.unchanged(mark, to, false)? else {
             if mark.strict {
                 return Err(serialization("could not serialize access due to concurrent update"));
             }
             mark.uncertain_to.set(mark.ts());
             return Ok(());
-        }
-        mark.ts.set(to.max(succ(mark.ts())));
+        };
+        mark.move_to(to.max(succ(mark.ts())), above);
         Ok(())
     }
 }

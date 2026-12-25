@@ -18,6 +18,7 @@ use super::clauses::{
 use super::const_fold::{Fold, evaluate_expr, is_const, is_null};
 use super::cost::{cost_qual_eval, cpu_operator_cost};
 use super::expr::{expr_collation, expr_type, expr_typmod};
+use super::helper::{self, Answer, Helper, Request};
 use super::make::constant;
 use super::support::simplify_call;
 use super::walk::{Mutate, Walk, mutate, mutate_children, walk, walk_children, walk_list};
@@ -113,13 +114,21 @@ impl Fold<'_, '_> {
         if known.is_some() || !inline {
             return Ok(known);
         }
-        let support = catalog::function_row(self.s, function)?.oid(pg_proc::PROSUPPORT)?;
-        if support.is_valid()
-            && let Some(simple) = simplify_call(self.s, support, args)?
+        let row = catalog::function_row(self.s, function)?;
+        let helper = Helper::of_row(self.s, &row)?;
+        if let Some(Helper::Ours(helper)) = helper
+            && let Some(simple) = simplify_call(self.s, helper, args)?
         {
             return Ok(Some(simple));
         }
         let call = call(function, result, input_collation, args, variadic);
+        if let Some(Helper::Called(helper)) = helper {
+            let funcretset = row.bool(pg_proc::PRORETSET)?;
+            let request = Request::Simplify(FuncExpr { funcretset, ..call.clone() }.into());
+            if let Some(Answer::Expression(simple)) = helper::ask(self.s, None, helper, request)? {
+                return Ok(Some(simple));
+            }
+        }
         self.inline_function(&call)
     }
 

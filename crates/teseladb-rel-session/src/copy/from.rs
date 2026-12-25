@@ -568,7 +568,9 @@ fn convert(
 }
 
 fn default_of(s: &mut Session, relation: &Rc<Relation>, at: usize) -> SqlResult<Option<Node>> {
-    (links::of(s).column_default)(s, relation, at as i16 + 1)
+    let default = (links::of(s).column_default)(s, relation, at as i16 + 1)?;
+    let prepare = s.slot::<Pipeline>().prepare;
+    default.map(|node| prepare(s, node)).transpose()
 }
 
 /// Whether a relation has a trigger for each row in place of `INSERT`.

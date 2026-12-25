@@ -3,6 +3,7 @@
 
 use teseladb_rel_core::usage::{BlockUsage, Usage};
 use teseladb_rel_core::{HashMap, Oid};
+use teseladb_rel_nodes::pipeline::Launches;
 use teseladb_types::{DecodeError, Decoder, Encoder};
 
 /// The score of a statement when it is seen for the first time, and what each run adds.
@@ -16,7 +17,7 @@ const PENDING_DECAY: f64 = 0.5;
 /// How many leave at once, in every hundred, and at least.
 const LEAVE: (usize, usize) = (5, 10);
 /// The format of the bytes.
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
 
 /// What tells a statement from the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -105,6 +106,8 @@ pub struct Done {
     pub rows: u64,
     /// What it read and wrote.
     pub usage: Usage,
+    /// Its workers.
+    pub launches: Launches,
     /// Whether it ran with a plan for any value of its parameters, or one for its values.
     pub generic: Option<bool>,
 }
@@ -122,6 +125,8 @@ pub struct Entry {
     pub rows: u64,
     /// What it read and wrote.
     pub usage: Usage,
+    /// Its workers.
+    pub launches: Launches,
     /// The runs with a plan for any value.
     pub generic: u64,
     /// The runs with a plan for some values.
@@ -139,11 +144,17 @@ impl Entry {
         self.plans.calls + self.runs.calls == 0
     }
 
+    fn launch(&mut self, more: Launches) {
+        self.launches.wanted += more.wanted;
+        self.launches.launched += more.launched;
+    }
+
     fn join(&mut self, other: &Entry) {
         self.plans.join(&other.plans);
         self.runs.join(&other.runs);
         self.rows += other.rows;
         self.usage = self.usage.plus(other.usage);
+        self.launch(other.launches);
         self.generic += other.generic;
         self.custom += other.custom;
         self.since = self.since.min(other.since);
@@ -245,6 +256,7 @@ impl Statements {
         }
         entry.rows += done.rows;
         entry.usage = entry.usage.plus(done.usage);
+        entry.launch(done.launches);
         entry.score += SCORE;
         match done.generic {
             Some(true) => entry.generic += 1,
@@ -332,7 +344,9 @@ impl Statements {
                 });
             }
             let usage = numbers(&entry.usage);
-            [entry.rows, entry.generic, entry.custom].iter().chain(&usage).for_each(|n| {
+            let Launches { wanted, launched } = entry.launches;
+            let counts = [entry.rows, entry.generic, entry.custom, wanted, launched];
+            counts.iter().chain(&usage).for_each(|n| {
                 e.u64(*n);
             });
             e.i64(entry.since).i64(entry.ends_since).u64(entry.score.to_bits());
@@ -359,11 +373,23 @@ impl Statements {
             let text = Box::from(d.str()?);
             let (plans, runs) = (get_times(&mut d)?, get_times(&mut d)?);
             let (rows, generic, custom) = (d.u64()?, d.u64()?, d.u64()?);
+            let launches = Launches { wanted: d.u64()?, launched: d.u64()? };
             let usage = get_usage(&mut d)?;
             let (since, ends_since) = (d.i64()?, d.i64()?);
             let score = f64::from_bits(d.u64()?);
-            let entry =
-                Entry { text, plans, runs, rows, usage, generic, custom, since, ends_since, score };
+            let entry = Entry {
+                text,
+                plans,
+                runs,
+                rows,
+                usage,
+                launches,
+                generic,
+                custom,
+                since,
+                ends_since,
+                score,
+            };
             entries.insert(key, entry);
         }
         d.finish()?;
@@ -379,6 +405,7 @@ impl Entry {
             runs: Times::default(),
             rows: 0,
             usage: Usage::default(),
+            launches: Launches::default(),
             generic: 0,
             custom: 0,
             since: now,
@@ -443,7 +470,8 @@ mod tests {
 
     fn done(time: f64) -> Done {
         let usage = Usage { log_bytes: 7, ..Usage::default() };
-        Done { time, rows: 2, usage, generic: Some(time > 2.0) }
+        let launches = Launches { wanted: 2, launched: 1 };
+        Done { time, rows: 2, usage, launches, generic: Some(time > 2.0) }
     }
 
     fn run(table: &mut Statements, query: i64, time: f64) {
@@ -469,6 +497,7 @@ mod tests {
             (16, 7, 1, 56)
         );
         assert_eq!(entry.plans, Times::default());
+        assert_eq!(entry.launches, Launches { wanted: 16, launched: 8 });
     }
 
     #[test]
@@ -485,6 +514,7 @@ mod tests {
         assert_eq!((one.calls, one.min, one.max), (both.calls, both.min, both.max));
         assert!((one.deviation() - both.deviation()).abs() < 1e-12);
         assert!((one.mean - both.mean).abs() < 1e-12);
+        assert_eq!(get(&a, 1).launches, Launches { wanted: 10, launched: 5 });
         assert_eq!((a.entries.len(), a.since), (2, 9));
     }
 

@@ -9,6 +9,7 @@ use teseladb_rel_core::{HashMap, SqlError, SqlResult, states};
 use teseladb_rel_nodes::{Node, OpExpr, WindowClause, WindowFunc};
 
 use super::grouping::is_sortable;
+use crate::distributed::partial;
 use crate::foreign::{self, UpperExtra};
 use crate::info::clause::PathKey;
 use crate::info::rel::UpperRel;
@@ -21,9 +22,8 @@ use crate::path::keys::{
 use crate::path::make;
 use crate::path::ordered::ordered;
 use crate::path::window::{Work, windowagg};
-use crate::util::catalog::func_support;
+use crate::util::helper;
 use crate::util::relnode::fetch_upper_rel;
-use crate::util::support::best_frame;
 use crate::util::var::{Pull, PullFlags, pull_var_clauses};
 use crate::util::walk::{Mutate, Walk, mutate_children, mutate_list, walk_children, walk_list};
 use crate::util::width::{clamp_width_est, set_target_cost_width, type_average_width};
@@ -101,7 +101,7 @@ fn optimize(p: &mut Planner<'_>, root: RootId, functions: &mut Functions) -> Sql
     let mut moved = Vec::new();
     for i in 0..count {
         let wc = clause_of(&p.st[root].parse.window_clause[i])?.clone();
-        let Some(frame) = common_frame(p, functions.of(wc.winref))? else { continue };
+        let Some(frame) = common_frame(p, functions.of(wc.winref), &wc)? else { continue };
         if frame == wc.frame_options {
             continue;
         }
@@ -132,11 +132,14 @@ fn optimize(p: &mut Planner<'_>, root: RootId, functions: &mut Functions) -> Sql
 }
 
 /// The frame that is best for all the functions, if there is one.
-fn common_frame(p: &mut Planner<'_>, functions: &[WindowFunc]) -> SqlResult<Option<i32>> {
+fn common_frame(
+    p: &mut Planner<'_>,
+    functions: &[WindowFunc],
+    wc: &WindowClause,
+) -> SqlResult<Option<i32>> {
     let mut common = None;
     for function in functions {
-        let support = func_support(p.s, function.winfnoid)?;
-        let Some(frame) = best_frame(support) else { return Ok(None) };
+        let Some(frame) = helper::frame(p, function, wc)? else { return Ok(None) };
         if *common.get_or_insert(frame) != frame {
             return Ok(None);
         }
@@ -243,13 +246,9 @@ pub fn window_pathkeys(
         return refuse("ORDER BY", "ordering");
     }
     let tlist = p.st[root].processed_tlist.clone();
-    let mut keys = Vec::new();
-    if let Some((given, kept)) =
-        pathkeys_for_grouping(p, root, &wc.partition_clause, &tlist, false)?
-    {
-        keys = given;
-        wc.partition_clause = kept;
-    }
+    let (keys, kept) = pathkeys_for_grouping(p, root, &wc.partition_clause, &tlist, false)?;
+    let mut keys = keys.unwrap_or_default();
+    wc.partition_clause = kept;
     let order = pathkeys_for_sortclauses(p, root, &wc.order_clause, &tlist)?;
     if keys.is_empty() {
         return Ok(order);
@@ -273,8 +272,11 @@ pub fn window_paths(
 ) -> SqlResult<RelId> {
     let rel = fetch_upper_rel(p.st, root, UpperRel::Window, &Relids::new());
     p.st[rel].pgs_mask = p.st[input].pgs_mask;
-    // What gives the value of a function of a window is never of a part of the rows, so this is only of the last target.
-    p.st[rel].consider_parallel = p.st[input].consider_parallel && is_safe;
+    let active = p.st[root].active_windows.iter();
+    let offsets = active.flat_map(|wc| wc.start_offset.iter().chain(&wc.end_offset)).cloned();
+    let offsets: Vec<Node> = offsets.collect();
+    p.st[rel].consider_parallel =
+        p.st[input].consider_parallel && is_safe && partial::is_safe(p, root, &offsets)?;
     let cheapest = p.st[input].cheapest_total_path;
     let wanted = p.st[root].window_pathkeys.clone();
     for path in p.st[input].pathlist.clone() {

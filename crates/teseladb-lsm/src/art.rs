@@ -478,6 +478,23 @@ fn shared(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+/// What [`Art::weigh`] weighs with.
+struct Scale<'a, V> {
+    weight: &'a dyn Fn(&[u8], &V) -> u64,
+    /// How many choices it has made.
+    turn: std::cell::Cell<u64>,
+}
+
+impl<V> Scale<'_, V> {
+    /// A number for the next choice, far from the one before it.
+    fn next(&self) -> u64 {
+        self.turn.set(self.turn.get() + 1);
+        let mixed = self.turn.get().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed ^ (mixed >> 31)
+    }
+}
+
 impl<V> Art<V> {
     /// An empty map ordered by the sort keys `order` makes.
     pub(crate) fn new(order: Order) -> Art<V> {
@@ -637,6 +654,88 @@ impl<V> Art<V> {
             return Some(found);
         }
         self.scan(inner, 0..usize::from(b), true, moment)
+    }
+
+    /// About how much what is in `[from, to)` weighs, without going over it: a node with more children than `looked` is
+    /// known by some of them, one of each stretch, so that about `looked` leaves are read whatever the map holds. Which one
+    /// of its stretch changes from one to the next: the versions of a key are always in the same order, and one in the
+    /// middle would be of the same kind for every key.
+    pub(crate) fn weigh(
+        &self,
+        (from, to): (&[u8], &[u8]),
+        looked: usize,
+        weight: &dyn Fn(&[u8], &V) -> u64,
+    ) -> u64 {
+        let (from, to) = (self.sort_key(from), self.sort_key(to));
+        let Some(root) = self.load(&self.root) else { return 0 };
+        let scale = Scale { weight, turn: std::cell::Cell::new(0) };
+        self.weigh_node(root, 0, (Some(&from), Some(&to)), looked, &scale) as u64
+    }
+
+    /// [`Art::weigh`] under `n`, at `depth` bytes of the ends that still cut it.
+    fn weigh_node(
+        &self,
+        n: &Node<V>,
+        depth: usize,
+        (mut from, mut to): (Option<&[u8]>, Option<&[u8]>),
+        looked: usize,
+        scale: &Scale<'_, V>,
+    ) -> f64 {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let inner = match n {
+            Node::Leaf(leaf) => {
+                let before = |s: &[u8]| (self.order.compare)(leaf.key(), s).is_lt();
+                let inside = !from.is_some_and(before) && to.is_none_or(before);
+                let entry = Entry { leaf };
+                return if inside {
+                    (scale.weight)(entry.key(), entry.value()) as f64
+                } else {
+                    0.0
+                };
+            }
+            Node::Inner(inner) => inner,
+        };
+        // Where all that is below stands against an end; `Equal` when it goes through it.
+        let stands = |s: &[u8]| {
+            let rest = &s[depth..];
+            let k = inner.prefix.len().min(rest.len());
+            match inner.prefix[..k].cmp(&rest[..k]) {
+                // The end stops within the shared bytes: every key below is longer, so after it.
+                Equal if rest.len() <= inner.prefix.len() => Greater,
+                order => order,
+            }
+        };
+        match from.map(stands) {
+            Some(Less) => return 0.0,
+            Some(Greater) => from = None,
+            _ => {}
+        }
+        match to.map(stands) {
+            Some(Greater) => return 0.0,
+            Some(Less) => to = None,
+            _ => {}
+        }
+        let at = depth + inner.prefix.len();
+        let (first, last) = (from.map(|s| s[at]), to.map(|s| s[at]));
+        let children = inner.kids.children();
+        let inside = |b: u8| first.is_none_or(|f| b >= f) && last.is_none_or(|l| b <= l);
+        let (cut, whole): (Vec<_>, Vec<_>) = children
+            .into_iter()
+            .filter(|(b, _)| inside(*b))
+            .partition(|(b, _)| Some(*b) == first || Some(*b) == last);
+        let below = |(b, child): &Child<V>, looked: usize| {
+            let ends = (from.filter(|_| Some(*b) == first), to.filter(|_| Some(*b) == last));
+            self.node(*child).map_or(0.0, |c| self.weigh_node(c, at + 1, ends, looked, scale))
+        };
+        let taken = whole.len().min(looked.max(1));
+        let each = looked.checked_div(taken).unwrap_or(0).max(1);
+        let chosen = (0..taken).map(|i| {
+            let (start, end) = (i * whole.len() / taken, (i + 1) * whole.len() / taken);
+            &whole[start + (scale.next() % (end - start) as u64) as usize]
+        });
+        let some: f64 = chosen.map(|child| below(child, each)).sum();
+        let all = if taken == 0 { 0.0 } else { some * whole.len() as f64 / taken as f64 };
+        all + cut.iter().map(|child| below(child, looked)).sum::<f64>()
     }
 
     fn entry<'a>(&'a self, leaf: Option<&'a Leaf<V>>) -> Option<Entry<'a, V>> {
@@ -1113,6 +1212,54 @@ mod tests {
 
     fn keys(m: &Art<u64>) -> Vec<Vec<u8>> {
         m.iter().map(|e| e.key().to_vec()).collect()
+    }
+
+    #[test]
+    fn a_map_is_weighed_by_some_of_its_leaves() {
+        let m = map();
+        let key = |table: u8, i: u32| [&[1, table][..], &i.to_be_bytes()].concat();
+        (0..3_000).for_each(|i| assert!(m.insert(key(2, i), 7).is_none()));
+        (0..30_000).for_each(|i| assert!(m.insert(key(3, i * 5), 7).is_none()));
+        let read = std::cell::Cell::new(0);
+        let weigh = |from: &[u8], to: &[u8], looked| {
+            read.set(0);
+            let weight = |_: &[u8], value: &u64| {
+                read.set(read.get() + 1);
+                *value
+            };
+            m.weigh((from, to), looked, &weight)
+        };
+        // With all of them it is what there is, also from the middle of a table to that of another.
+        assert_eq!(weigh(&[1, 2], &[1, 3], usize::MAX), 3_000 * 7);
+        assert_eq!(weigh(&key(2, 1_000), &key(3, 501), usize::MAX), (2_000 + 101) * 7);
+        assert_eq!(weigh(&[1, 4], &[9], 100), 0);
+        assert_eq!(weigh(&[0], &[1, 2], 100), 0);
+        assert_eq!(weigh(&[0], &[9], usize::MAX), 33_000 * 7);
+        // With some it is about that, a tenth more or less, and not many more are read.
+        let cases = [
+            ((vec![1, 2], vec![1, 3]), 3_000u64),
+            ((vec![1, 3], vec![1, 4]), 30_000),
+            ((key(3, 20_000), key(3, 120_000)), 20_000),
+        ];
+        for ((from, to), rows) in cases {
+            let about = weigh(&from, &to, 500);
+            assert!(about.abs_diff(rows * 7) <= rows * 7 / 10, "{about} for {rows} rows");
+            assert!(read.get() < 3_000, "{} leaves read", read.get());
+        }
+        assert_eq!(map().weigh((&[], &[9]), 10, &|_, v| *v), 0);
+    }
+
+    /// The versions of a key come in the same order for all of them, and the two do not weigh the same.
+    #[test]
+    fn the_leaves_that_are_read_are_not_all_of_a_kind() {
+        let m = map();
+        for i in 0..12_000u32 {
+            for (version, weight) in [(1, 100), (2, 10)] {
+                assert!(m.insert([&i.to_be_bytes()[..], &[version]].concat(), weight).is_none());
+            }
+        }
+        let about = m.weigh((&[0], &[9]), 2_000, &|_, v| *v);
+        assert!(about.abs_diff(1_320_000) <= 1_320_000 / 10, "{about}");
     }
 
     /// A value that counts how many of its kind are alive.

@@ -2,17 +2,21 @@ use std::cell::Cell;
 
 use teseladb_range::intents::TxnId;
 use teseladb_rel_core::services::Isolation;
-use teseladb_rel_txn::deadlock::Blocker;
 use teseladb_sqlwire::rel::{PROTOCOL_3_0, PROTOCOL_3_2};
 
 use super::*;
 
+/// What it was asked to do, and how many times it was told to look again.
 #[derive(Clone, Default)]
-struct Told(Rc<Cell<Stop>>);
+struct Told(Rc<Cell<Stop>>, Rc<Cell<u32>>);
 
 impl Reach for Told {
     fn stop(&self, why: Stop) {
         self.0.set(why);
+    }
+
+    fn look_again(&self) {
+        self.1.set(self.1.get() + 1);
     }
 }
 
@@ -136,6 +140,8 @@ fn the_messages_go_and_come_as_they_were() {
         Ask::Running(mark(4)),
         Ask::Exported("00000003-0000001B-1".to_owned()),
         Ask::Changing(Oid(5)),
+        Ask::Watch(vec![Blocker::Xid(4), Blocker::Session(8)]),
+        Ask::Over(vec![Blocker::Session(8)]),
         Ask::Notified(Oid(5), 6),
         Ask::Listening(Oid(5)),
         Ask::Count(Of::Role(Oid(10))),
@@ -329,4 +335,88 @@ fn the_last_commit_is_the_one_of_the_highest_mark() {
     for answer in [last, Answer::LastCommit(None)] {
         assert_eq!(Answer::decode(&answer.encode()), Ok(answer));
     }
+}
+
+/// Who waits is told as soon as one of those it waits for ends its transaction, releases a lock or goes: the pause between
+/// two looks is only for what nobody tells.
+#[test]
+fn who_waits_looks_again_when_the_other_ends() {
+    let mut node = Sessions::new(1, 0);
+    let (told, idle) = (Told::default(), Told::default());
+    let one = node.enter(PROTOCOL_3_0, [0; 32], Told::default()).backend.0;
+    let two = node.enter(PROTOCOL_3_0, [0; 32], told.clone()).backend.0;
+    node.enter(PROTOCOL_3_0, [0; 32], idle.clone());
+    let session = node.number(one).unwrap();
+    node.xids.add_block(3..10);
+    let xid = node.xids.assign().unwrap();
+    let wait = |on| {
+        let on = vec![(on, false)];
+        Some(Wait { object: TABLE, mode: 1, on, since_ms: 5, dying: false })
+    };
+    let times = || told.1.replace(0);
+
+    node.waiting(two, wait(Blocker::Session(session)), 0);
+    node.note(one, |a| (a.transaction, a.transactions) = (4, 1));
+    node.note(one, |a| a.xid = xid);
+    assert_eq!(times(), 0);
+    node.note(one, |a| a.transaction = 0);
+    assert_eq!(times(), 1);
+    // One after another: the first one ended.
+    node.note(one, |a| (a.transaction, a.transactions) = (5, 2));
+    node.note(one, |a| (a.transaction, a.transactions) = (6, 3));
+    assert_eq!(times(), 1);
+    node.lock(NodeAsk::Leave { session, object: TABLE, mode: 8 }, 0);
+    node.lock(NodeAsk::LeaveTables { session: session + 1 }, 0);
+    assert_eq!(times(), 1);
+
+    node.waiting(two, wait(Blocker::Xid(xid)), 0);
+    node.lock(NodeAsk::LeaveTables { session }, 0);
+    assert_eq!(times(), 0);
+    assert_eq!(node.answer(&Ask::Ended(xid, mark(4)), 0), Answer::Found(true));
+    assert_eq!(times(), 1);
+    assert!(!node.end_xid(xid, mark(4)));
+
+    node.waiting(two, wait(Blocker::Session(session)), 0);
+    node.leave(one);
+    assert_eq!(times(), 1);
+    node.waiting(two, None, 0);
+    node.lock(NodeAsk::LeaveTables { session }, 0);
+    assert_eq!((times(), idle.1.get()), (0, 0));
+    assert_eq!(node.take_over(), []);
+}
+
+/// Those of another node are asked to say when they end, and say it once.
+#[test]
+fn who_waits_in_another_node_is_told_too() {
+    let (mut node, mut other) = (Sessions::new(1, 0), Sessions::new(2, 0));
+    let told = Told::default();
+    let one = node.enter(PROTOCOL_3_0, [0; 32], Told::default()).backend.0;
+    let two = other.enter(PROTOCOL_3_0, [0; 32], told.clone()).backend.0;
+    let session = node.number(one).unwrap();
+    node.xids.add_block(3..10);
+    let xid = node.xids.assign().unwrap();
+    node.note(one, |a| (a.transaction, a.transactions, a.xid) = (4, 1, xid));
+
+    let far = [Blocker::Session(session), Blocker::Xid(xid)];
+    let near = Blocker::Session(other.number(two).unwrap());
+    let on = far.iter().chain([&near]).map(|b| (*b, false)).collect();
+    let wait = Wait { object: TABLE, mode: 1, on, since_ms: 5, dying: false };
+    assert_eq!(other.elsewhere(&wait), far);
+    other.waiting(two, Some(wait), 0);
+    // Those that are not of the node, or do nothing, are not watched.
+    let watch = Ask::Watch([&far[..], &[near, Blocker::Xid(xid + 1)]].concat());
+    assert_eq!(node.answer(&watch, 0), Answer::Found(true));
+    assert_eq!(node.take_over(), []);
+    // One that releases a lock and goes on says so, and its end later.
+    node.lock(NodeAsk::Leave { session, object: TABLE, mode: 8 }, 0);
+    assert_eq!(node.take_over(), [far[0]]);
+    node.end_xid(xid, mark(4));
+    node.note(one, |a| a.transaction = 0);
+    let over = node.take_over();
+    assert_eq!(over, [far[1], far[0]]);
+    assert_eq!(other.answer(&Ask::Over(over), 0), Answer::Found(true));
+    assert_eq!(told.1.get(), 1);
+    node.note(one, |a| (a.transaction, a.transactions) = (5, 2));
+    node.note(one, |a| a.transaction = 0);
+    assert_eq!(node.take_over(), []);
 }

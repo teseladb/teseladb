@@ -7,7 +7,7 @@ use std::rc::Rc;
 use teseladb_rel_core::SqlResult;
 use teseladb_rel_nodes::Node;
 
-use crate::distributed::gather::apply_projection;
+use crate::distributed::gather::{apply_projection, projection};
 use crate::info::path::{Path, PathKind};
 use crate::info::target::PathTarget;
 use crate::info::{PathId, Planner, RelId, Relids, RootId};
@@ -214,8 +214,9 @@ fn set_projection(
     path.param_info = None;
     path.rows = input * each;
     path.startup_cost += cost.startup;
-    path.total_cost +=
-        cost.startup + (tuple + cost.per_tuple) * input + (path.rows - input) * tuple / 2.0;
+    path.total_cost += cost.startup;
+    path.total_cost += (tuple + cost.per_tuple) * input;
+    path.total_cost += (path.rows - input) * tuple / 2.0;
     Ok(path)
 }
 
@@ -226,7 +227,7 @@ pub fn put_over(p: &mut Planner<'_>, root: RootId, rel: RelId, steps: &[Step]) -
     }
     for i in 0..p.st[rel].pathlist.len() {
         let old = p.st[rel].pathlist[i];
-        let new = steps_over(p, root, rel, old, steps)?;
+        let new = steps_over(p, root, rel, old, steps, false)?;
         let r = &mut p.st[rel];
         r.pathlist[i] = new;
         for cheapest in [&mut r.cheapest_startup_path, &mut r.cheapest_total_path] {
@@ -237,7 +238,7 @@ pub fn put_over(p: &mut Planner<'_>, root: RootId, rel: RelId, steps: &[Step]) -
     }
     for i in 0..p.st[rel].partial_pathlist.len() {
         let old = p.st[rel].partial_pathlist[i];
-        p.st[rel].partial_pathlist[i] = steps_over(p, root, rel, old, steps)?;
+        p.st[rel].partial_pathlist[i] = steps_over(p, root, rel, old, steps, true)?;
     }
     Ok(())
 }
@@ -248,8 +249,13 @@ fn steps_over(
     rel: RelId,
     mut id: PathId,
     steps: &[Step],
+    is_partial: bool,
 ) -> SqlResult<PathId> {
     for step in steps {
+        if is_partial && !step.gives_rows {
+            id = projection(p, root, rel, id, step.target.clone())?;
+            continue;
+        }
         let path = if step.gives_rows {
             set_projection(p, root, rel, id, step.target.clone())?
         } else {

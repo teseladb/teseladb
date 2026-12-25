@@ -1,8 +1,9 @@
 //! The configuration variables a session reads. Their definitions, their units and the statements that change them are of
 //! 036; here is the store the rest of the crates read from.
 
-use crate::HashMap;
 use std::rc::Rc;
+
+use crate::{HashMap, SqlError, SqlResult};
 
 /// The current values, by name in lower case.
 #[derive(Clone, Debug, Default)]
@@ -17,6 +18,16 @@ impl GucStore {
     /// The value, if the variable has one: the one it was given or, without it, the one it starts with.
     pub fn get(&self, name: &str) -> Option<&str> {
         self.values.get(name).or_else(|| self.boot.get(name)).map(|v| &**v)
+    }
+
+    /// The value of a variable that always has one.
+    ///
+    /// # Errors
+    ///
+    /// The variable is not there.
+    pub fn text(&self, name: &str) -> SqlResult<&str> {
+        let gone = || SqlError::internal(format!("the variable \"{name}\" has no value"));
+        self.get(name).ok_or_else(gone)
     }
 
     /// Gives the values that the variables have before anybody changes them, in their base units.

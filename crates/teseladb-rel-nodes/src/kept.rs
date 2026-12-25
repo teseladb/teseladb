@@ -75,6 +75,18 @@ impl Default for CursorRow {
     }
 }
 
+/// Makes the portal of a cursor before its statement is planned, so that nobody takes its name or closes it meanwhile. Gives
+/// its name, one that nobody uses if it has none, and `Portals::open` goes on with it. The session (036) fills it in its
+/// slot; without it, the name is as it was given.
+#[derive(Clone, Copy)]
+pub struct Reserve(pub fn(&mut Session, Option<&str>) -> SqlResult<Option<String>>);
+
+impl Default for Reserve {
+    fn default() -> Reserve {
+        Reserve(|_, name| Ok(name.map(str::to_owned)))
+    }
+}
+
 fn absent<T>() -> SqlResult<T> {
     Err(SqlError::internal("the session has no portals for its functions"))
 }

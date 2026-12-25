@@ -1,11 +1,14 @@
 //! When the plans a session keeps are made again.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use teseladb_rel_catalog::forms::{Form, PgAuthid};
 use teseladb_rel_catalog::increment;
 use teseladb_rel_core::Oid;
 use teseladb_rel_core::plans::PlanResets;
 
-use crate::statements::Client;
+use crate::statements::{Client, when_it_waits};
 
 /// Adds a role, for which there is no command yet.
 fn role(c: &mut Client, oid: Oid, name: &str) {
@@ -66,4 +69,36 @@ fn discarding_the_plans_makes_the_kept_ones_again() {
     assert_eq!(resets(&mut c), before + 1);
     assert_eq!(c.send("discard all"), "[DISCARD ALL]\n");
     assert!(resets(&mut c) > before + 1);
+}
+
+/// Between its plan and its rows a statement keeps the indexes it reads by, also when the plan is new: another session makes
+/// none of them again until the transaction ends. The answers are those of the reference.
+#[test]
+fn an_index_is_not_made_again_between_the_plan_and_its_rows() {
+    let mut c = Client::new();
+    for text in [
+        "create table lk (a int, b int)",
+        "insert into lk values (1, 1), (2, 2)",
+        "create index lk_a on lk (a)",
+        "set enable_seqscan = off",
+    ] {
+        let answer = c.send(text);
+        assert!(!answer.contains("ERROR"), "{text}: {answer}");
+    }
+    for level in ["read committed", "repeatable read"] {
+        c.send(&format!("begin isolation level {level}"));
+        assert_eq!(c.message(b'P', b"\0select a, b from lk where a = 2\0\0\0"), "");
+        assert_eq!(c.message(b'B', &[0; 8]), "");
+        let mut other = c.another();
+        let (ended, cluster) = (Rc::new(RefCell::new(None)), other.cluster.clone());
+        let kept = ended.clone();
+        when_it_waits(&cluster, move || {
+            let rows = c.message(b'E', &[0; 5]) + &c.message(b'S', b"");
+            assert_eq!(rows, "2|2\n[SELECT 1]\n", "{level}");
+            assert_eq!(c.send("commit"), "[COMMIT]\n");
+            kept.replace(Some(c));
+        });
+        assert_eq!(other.send("reindex index lk_a"), "[REINDEX]\n");
+        c = ended.take().expect("the other session waits");
+    }
 }

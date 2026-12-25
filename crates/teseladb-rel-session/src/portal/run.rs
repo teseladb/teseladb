@@ -414,6 +414,14 @@ pub(crate) fn with_snapshot<T>(
     result
 }
 
+/// Runs something that reads at the snapshot in use, or at one of its own when there is none.
+pub(crate) fn at_some_snapshot<T>(
+    s: &mut Session,
+    f: impl FnOnce(&mut Session) -> SqlResult<T>,
+) -> SqlResult<T> {
+    if s.txn().active_snapshot(s).is_ok() { f(s) } else { with_snapshot(s, f) }
+}
+
 fn run_query(
     s: &mut Session,
     portal: &Portal,

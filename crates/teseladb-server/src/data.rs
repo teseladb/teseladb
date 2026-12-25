@@ -1608,6 +1608,12 @@ impl DataCore {
                 self.send_answer(core, client, Ok(RemoteReply::Rows(rows)), now);
                 return;
             }
+            // About what an interval takes, from what is in memory of its files.
+            RemoteReq::Taken { start, end } => {
+                let bytes = self.host.lsm().borrow().interval_about(&start, &end);
+                self.send_answer(core, client, Ok(RemoteReply::Live { bytes }), now);
+                return;
+            }
             // The live bytes, from the state machine at once (018 FR-017).
             RemoteReq::Live => {
                 let live = core.state_machine(g).and_then(CoreSm::range).map(|sm| sm.live_bytes());

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use teseladb_rel_catalog::RelCatalog;
 use teseladb_rel_catalog::bootstrap::initial;
 use teseladb_rel_catalog::lease::{Leases, MemoryHost};
-use teseladb_rel_core::{FnTable, Services, Session};
+use teseladb_rel_core::{FnTable, Services};
 use teseladb_rel_testkit::Kit;
 
 /// A session with the initial catalogs.
@@ -25,7 +25,7 @@ pub fn kit() -> Kit {
     teseladb_rel_parse::register(&mut functions);
     let (user, database) = (kit.session.user, kit.session.database);
     let services = services.expect("the services");
-    let mut session = Session::new(services, Rc::new(functions), user, database);
+    let mut session = teseladb_rel_testkit::session(services, Rc::new(functions), user, database);
     teseladb_rel_types::prepare(&mut session);
     kit.session = session;
     kit

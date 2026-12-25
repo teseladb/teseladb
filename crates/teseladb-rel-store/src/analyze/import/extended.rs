@@ -21,7 +21,7 @@ use teseladb_rel_data::support::{Fail, Io};
 use teseladb_rel_nodes::typing::describe;
 
 use super::expressions::{self, NAME as EXPRESSIONS_NAME};
-use super::{Argument, Arguments, Result, Typed, seen, target, warn, warn_value};
+use super::{Argument, Arguments, Result, Typed, holding, seen, target, warn, warn_value};
 use crate::analyze::extended::{mcv, store};
 use crate::table::nodes;
 
@@ -135,6 +135,11 @@ fn update(s: &mut Session, args: &Arguments) -> SqlResult<bool> {
     args.need(NAME)?;
     let inherited = args.need(INHERITED)?.as_bool()?;
     let relation = target(s, schema, relation)?;
+    holding(s, relation, |s| put_back(s, args, relation, inherited))
+}
+
+/// The same, with the table open.
+fn put_back(s: &mut Session, args: &Arguments, relation: Oid, inherited: bool) -> SqlResult<bool> {
     let Some(object) = Object::find(s, args, relation, "restore")? else { return Ok(false) };
     let mut kinds = Vec::new();
     for kind in list(object.row.need(ext::STXKIND)?, CHAROID)? {

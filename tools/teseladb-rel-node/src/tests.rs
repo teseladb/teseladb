@@ -2,22 +2,21 @@
 
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::sync::mpsc;
+use std::net::{Ipv4Addr, TcpStream};
 
 use teseladb_names::rel::PRODUCT_LOWER as NAME;
 
-use crate::serve_all;
+use crate::{open, serve_all};
 
 /// A client of a node of its own.
 struct Client(TcpStream);
 
 impl Client {
     fn new() -> Client {
-        let (tell, told) = mpsc::channel::<SocketAddr>();
+        let (socket, address) = open(0).unwrap();
         // It goes with the process of the tests.
-        std::thread::spawn(move || serve_all(0, move |address| tell.send(address).unwrap()));
-        Client::at(told.recv().unwrap().port())
+        std::thread::spawn(move || serve_all(socket, || ()));
+        Client::at(address.port())
     }
 
     /// Another client of the same node.
@@ -85,11 +84,21 @@ fn row(body: &[u8]) -> String {
     values.join("|")
 }
 
-/// The text of an error.
+/// The text of an error, with its context when it has one.
 fn message(body: &[u8]) -> String {
-    let mut fields = body.split(|b| *b == 0);
-    let text = fields.find_map(|f| f.strip_prefix(b"M")).unwrap();
-    format!("ERROR: {}", String::from_utf8_lossy(text))
+    let field = |tag: &[u8]| {
+        let text = body.split(|b| *b == 0).find_map(|f| f.strip_prefix(tag));
+        text.map(String::from_utf8_lossy)
+    };
+    let context = field(b"W").map_or_else(String::new, |w| format!(" CONTEXT: {w}"));
+    format!("ERROR: {}{context}", field(b"M").unwrap())
+}
+
+#[test]
+fn a_port_that_another_has_is_an_error_before_anything_starts() {
+    let (_socket, address) = open(0).unwrap();
+    let taken = open(address.port()).unwrap_err();
+    assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
 }
 
 #[test]
@@ -193,7 +202,8 @@ fn a_statement_whose_types_change_writes_its_rows_and_cannot_read_its_old_values
         (
             "insert into said select say()",
             "alter type pair alter attribute b type text",
-            "ERROR: row type of datum tuple was altered after the datum's creation\n",
+            "ERROR: row type of datum tuple was altered after the datum's creation \
+             CONTEXT: PL/pgSQL function say() line 1 at RETURN\n",
             "select s from said",
             "",
         ),
@@ -227,6 +237,220 @@ fn who_waits_for_a_transaction_goes_on_when_it_ends() {
     reader.run("commit");
     assert_eq!(waits.answer(), "");
     assert_eq!(looks.send("select a from whole"), "");
+}
+
+/// Each command waits for who has the table before it ends, and whoever asks sees for whom. One that is in a transaction
+/// without having touched the table holds nobody back.
+#[test]
+fn the_commands_with_concurrently_wait_for_who_has_the_table() {
+    let mut reader = Client::new();
+    reader.run("create table t (a int primary key, b int)");
+    reader.run("create index i on t (b)");
+    let (mut waits, mut looks, mut idle) = (reader.beside(), reader.beside(), reader.beside());
+    let (pid, by) = (waits.send("select pg_backend_pid()"), reader.send("select pg_backend_pid()"));
+    idle.run("begin");
+    assert_eq!(idle.send("select 1"), "1\n");
+    for (held, command) in [
+        ("select b from t", "reindex table concurrently t"),
+        ("select b from t", "reindex index concurrently t_pkey"),
+        ("insert into t values (1, 2)", "create index concurrently j on t (b)"),
+        ("select b from t where a = 7", "drop index concurrently i"),
+    ] {
+        reader.run("begin");
+        assert!(!reader.send(held).contains("ERROR"), "{held}");
+        waits.put(b"Q", &[command.as_bytes(), b"\0"].concat());
+        let blocked = format!("select unnest(pg_blocking_pids({}))", pid.trim_end());
+        while looks.send(&blocked) != by {}
+        reader.run("commit");
+        assert_eq!(waits.answer(), "", "{command}");
+    }
+    idle.run("commit");
+}
+
+/// It waits again for those who took the table while it waited, also when the rows of the table are the entries of the index.
+#[test]
+fn an_index_made_again_waits_for_who_comes_while_it_waits() {
+    let mut first = Client::new();
+    first.run("create table t (a int primary key, b int)");
+    let (mut waits, mut looks, mut second) = (first.beside(), first.beside(), first.beside());
+    let pid = waits.send("select pg_backend_pid()");
+    let blocked = format!("select unnest(pg_blocking_pids({}))", pid.trim_end());
+    let first_pid = first.send("select pg_backend_pid()");
+    let second_pid = second.send("select pg_backend_pid()");
+    first.run("begin");
+    assert_eq!(first.send("select b from t"), "");
+    waits.put(b"Q", b"reindex table concurrently t\0");
+    while looks.send(&blocked) != first_pid {}
+    second.run("begin");
+    second.run("insert into t values (1, 2)");
+    first.run("commit");
+    while looks.send(&blocked) != second_pid {}
+    second.run("commit");
+    assert_eq!(waits.answer(), "");
+}
+
+/// Whoever reads after the `COMMIT` of a procedure holds its snapshot as any other.
+#[test]
+fn a_transaction_that_begins_within_a_statement_says_that_it_reads() {
+    let mut reader = Client::new();
+    reader.run("create table t (a int)");
+    reader.run("create table u (a int)");
+    let body = "begin commit; perform 1; lock table u; end";
+    reader.run(&format!("create procedure p() language plpgsql as '{body}'"));
+    let (mut holds, mut waits, mut looks) = (reader.beside(), reader.beside(), reader.beside());
+    holds.run("begin");
+    holds.run("lock table u");
+    reader.put(b"Q", b"call p()\0");
+    let locked = "select 1 from pg_locks where relation = 'u'::regclass and not granted";
+    while looks.send(locked).is_empty() {}
+    waits.put(b"Q", b"create index concurrently i on t (a)\0");
+    let waiting = "select mode from pg_locks where locktype = 'virtualxid' and not granted";
+    while looks.send(waiting).is_empty() {}
+    holds.run("commit");
+    assert_eq!(reader.answer(), "");
+    assert_eq!(waits.answer(), "");
+}
+
+#[test]
+fn a_node_says_the_memory_that_a_plan_takes() {
+    let mut c = Client::new();
+    let plan = c.send("explain (memory, costs off) select 1");
+    let memory = plan.strip_prefix("Result\nPlanning:\n  Memory: used=");
+    let memory = memory.unwrap_or_else(|| panic!("{plan}"));
+    assert!(memory.contains("kB  allocated=") && memory.ends_with("kB\n"), "{plan}");
+}
+
+/// The columns of a function are asked for again when its type changes, though they are of the same types.
+#[test]
+fn a_function_gives_the_rows_of_the_type_of_now() {
+    let mut c = Client::new();
+    c.run("create table t (a int, b int)");
+    c.run("create function f() returns t language sql as 'select 1, 2'");
+    c.run("create function g() returns t language plpgsql as 'declare r t; begin r.b := 2; return r; end'");
+    for change in ["select", "alter table t alter column b type int"] {
+        c.send(change);
+        for call in ["select (f()).b", "select (g()).b", "select (f()).b", "select (g()).b"] {
+            assert_eq!(c.send(call), "2\n", "{change}: {call}");
+        }
+    }
+}
+
+/// A record of a domain is not one of its type: the columns are those of now. The answers are those of the reference.
+#[test]
+fn a_record_of_a_domain_gives_its_row_to_one_of_the_type() {
+    let other = "assigned value is incompatible with the variable's type";
+    let (whole, fields) = ("select * into r1 from src;", "r1.b := '\\x46'::bytea;");
+    let cases = [
+        ("td", "tt", whole, "", other),
+        ("td", "record", whole, "", other),
+        ("td", "tt", whole, "r2 := r1;", "bytea"),
+        ("td", "td", whole, "", "bytea"),
+        ("tt", "td", whole, "", "bytea"),
+        ("tt", "td", fields, "", "text"),
+        ("td", "td", fields, "", "bytea"),
+        ("td", "tt", fields, "", "text"),
+        ("td", "record", fields, "", "text"),
+        ("td", "tt", fields, "r2 := r1;", "text"),
+    ];
+    let mut c = Client::new();
+    for (one, two, first, before, expected) in cases {
+        c.run("begin");
+        c.run("create type tt as (b bytea)");
+        c.run("create domain td as tt");
+        c.run("create table src (b bytea)");
+        c.send("insert into src values ('\\x4649')");
+        c.run(&format!(
+            "create function f() returns text language plpgsql as $$ declare r1 {one}; r2 {two}; begin {first} {before}
+             alter type tt alter attribute b type text; r2 := r1; return pg_typeof(r2.b); end $$"
+        ));
+        let given = c.send("select f()");
+        assert!(given.contains(expected), "{one} {two} {first} {before}: {given}");
+        c.run("rollback");
+    }
+}
+
+/// It is whoever stores the row of a trigger that finds that its type is another now. The answers are those of the
+/// reference.
+#[test]
+fn a_trigger_gives_a_row_of_before_its_type_changed() {
+    let altered = "row type of datum tuple was altered after the datum's creation";
+    let value = "v := row(1, '\\x46'::bytea)::ty;";
+    let change = "alter type ty alter attribute b type text;";
+    let drop_first = "alter table tab drop column b, add column b bytea";
+    let cases = [
+        ("ty", "select * into v from src;", change, "", Ok("1|\\x46\n")),
+        ("ty", "v.a := 1; v.b := '\\x46';", change, "", Err(altered)),
+        ("ty", value, change, "", Err(altered)),
+        ("dy", value, change, "", Err(altered)),
+        ("record", value, change, "", Err(altered)),
+        ("ty", value, change, drop_first, Ok("1|\\x46\n")),
+        ("ty", value, "alter type ty add attribute c int;", "", Ok("1|\\x46\n")),
+    ];
+    let mut c = Client::new();
+    for (var, first, change, table, expected) in cases {
+        c.run("begin");
+        c.run("create table tab (a int, b bytea)");
+        c.run("create type ty as (a int, b bytea)");
+        c.run("create domain dy as ty");
+        c.run("create table src (a int, b bytea)");
+        c.send("insert into src values (1, '\\x46')");
+        if !table.is_empty() {
+            c.run(table);
+        }
+        c.run(&format!(
+            "create function f() returns trigger language plpgsql as
+             $$ declare v {var}; begin {first} {change} return v; end $$"
+        ));
+        c.run("create trigger f before insert on tab for each row execute function f()");
+        let stored = c.send("insert into tab values (0)");
+        match expected {
+            Ok(row) => {
+                assert_eq!(c.send("select a, b from tab"), row, "{var} {first} {change}: {stored}")
+            }
+            Err(message) => {
+                assert!(stored.contains(message), "{var} {first} {change}: {stored}");
+                assert!(!stored.contains("PL/pgSQL"), "{var} {first} {change}: {stored}");
+            }
+        }
+        c.run("rollback");
+    }
+}
+
+/// The context names a function by the path there was when it was defined, not by that of who calls it.
+#[test]
+fn a_function_has_the_name_of_when_it_was_defined() {
+    let mut c = Client::new();
+    c.run("create function f(a int) returns int language plpgsql as 'begin return 1 / a; end'");
+    c.run("set search_path to pg_catalog");
+    let wrong = "ERROR: division by zero CONTEXT: PL/pgSQL";
+    let given = c.send("select public.f(0)");
+    assert!(given.starts_with(&format!("{wrong} function f(integer) line 1")), "{given}");
+    let mut other = c.beside();
+    other.run("set search_path to pg_catalog");
+    let given = other.send("select public.f(0)");
+    assert!(given.starts_with(&format!("{wrong} function public.f(integer) line 1")), "{given}");
+}
+
+#[test]
+fn a_procedure_in_sql_runs_after_its_caller_ends_the_transaction() {
+    let mut c = Client::new();
+    c.run("create table t (a int)");
+    c.run("create procedure p() language sql as 'insert into t values (42)'");
+    c.run("do 'begin rollback; call p(); end'");
+    c.run("do 'begin commit; call p(); end'");
+    assert_eq!(c.send("select count(*) from t"), "2\n");
+}
+
+#[test]
+fn a_refresh_leaves_the_variables_as_they_were() {
+    let mut c = Client::new();
+    let body = "begin set search_path = pg_catalog; set work_mem = ''1MB''; return 1; end";
+    c.run(&format!("create function f() returns int language plpgsql as '{body}'"));
+    c.run("create materialized view v as select f() as a with no data");
+    c.run("refresh materialized view v");
+    assert_eq!(c.send("show search_path"), "\"$user\", public\n");
+    assert_eq!(c.send("show work_mem"), "4MB\n");
+    assert_eq!(c.send("select a from v"), "1\n");
 }
 
 /// The functions of the library that the regression tests load, with the values of their outputs.
@@ -350,6 +574,29 @@ fn the_types_of_the_library_of_the_regression_tests_are_read_and_written() {
     );
 }
 
+/// The check of a key looks at the partitions of now, though its transaction reads at an older snapshot.
+#[test]
+fn a_key_of_a_partition_that_is_being_detached_is_not_there_for_who_refers_to_it() {
+    let mut c = Client::new();
+    c.run("create table p (a int primary key) partition by list (a)");
+    c.run("create table p1 partition of p for values in (1)");
+    c.run("create table p2 partition of p for values in (2)");
+    c.run("insert into p values (1), (2)");
+    c.run("create table f (a int references p)");
+    c.run("begin isolation level repeatable read");
+    assert_eq!(c.send("select a from p order by a"), "1\n2\n");
+    let (mut waits, mut looks) = (c.beside(), c.beside());
+    waits.put(b"Q", b"alter table p detach partition p1 concurrently\0");
+    let pending = "select count(*) from pg_inherits where inhdetachpending";
+    while looks.send(pending) == "0\n" {}
+    let given = c.send("insert into f values (1)");
+    let wrong =
+        "ERROR: insert or update on table \"f\" violates foreign key constraint \"f_a_fkey\"";
+    assert!(given.starts_with(wrong), "{given}");
+    c.run("rollback");
+    assert_eq!(waits.answer(), "");
+}
+
 #[test]
 fn a_partition_that_is_being_detached_is_read_by_who_does_not_see_it_yet() {
     let mut c = Client::new();
@@ -373,4 +620,61 @@ fn a_partition_that_is_being_detached_is_read_by_who_does_not_see_it_yet() {
     assert_eq!(writer.join().unwrap(), "");
     assert_eq!(c.send("select * from p order by a"), "1\n");
     assert_eq!(c.send("select * from p2"), "2\n");
+}
+
+/// The expressions and the condition of an index, wherever they are worked out.
+#[test]
+fn what_an_index_calls_has_the_arguments_it_leaves_out() {
+    let mut c = Client::new();
+    c.run("create table t (b text)");
+    c.run("create index on t ((parse_ident(b)))");
+    c.run("create index on t (b) where parse_ident(b) = '{x}'");
+    c.run("insert into t values ('x'), ('y')");
+    c.run("set enable_seqscan = off");
+    assert_eq!(c.send("select b from t where parse_ident(b) = '{y}'"), "y\n");
+    assert_eq!(c.send("select b from t where parse_ident(b) = '{x}' and b >= 'x'"), "x\n");
+    c.run("create statistics st on (parse_ident(b)), (length(b)) from t");
+    c.run("analyze t");
+    c.run("create table e (b text, exclude using btree ((parse_ident(b)) with =))");
+    c.run("insert into e values ('x')");
+    c.run("insert into e values ('x') on conflict do nothing");
+    c.run("create table u (b text, n int)");
+    c.run("create unique index on u ((parse_ident(b)))");
+    c.run("insert into u values ('x', 1)");
+    c.run(
+        "insert into u values ('x', 2) on conflict ((parse_ident(b))) do update set n = excluded.n",
+    );
+    assert_eq!(c.send("select n from u"), "2\n");
+}
+
+/// The condition of an index is worked out before it is filled, though the table is empty.
+#[test]
+fn the_condition_of_an_index_is_worked_out_though_the_table_is_empty() {
+    let mut c = Client::new();
+    c.run("create table t (a int)");
+    c.run(
+        "create function f(int) returns bool immutable language plpgsql \
+         as 'begin raise exception ''called''; end'",
+    );
+    for how in ["", "concurrently"] {
+        let given = c.send(&format!("create index {how} on t (a) where f(1)"));
+        assert!(given.starts_with("ERROR: called"), "{given}");
+    }
+}
+
+/// The error of a key that is repeated says the values of the expressions of the index.
+#[test]
+fn the_error_of_a_repeated_key_says_what_the_index_calls() {
+    let mut c = Client::new();
+    c.run("create table e (b text, exclude using btree ((parse_ident(b)) with =))");
+    c.run("create table u (b text)");
+    c.run("create unique index on u ((parse_ident(b)))");
+    for (table, wrong) in [
+        ("e", "ERROR: conflicting key value violates exclusion constraint \"e_parse_ident_excl\""),
+        ("u", "ERROR: duplicate key value violates unique constraint \"u_parse_ident_idx\""),
+    ] {
+        c.run(&format!("insert into {table} values ('x')"));
+        let given = c.send(&format!("insert into {table} values ('x')"));
+        assert!(given.starts_with(wrong), "{given}");
+    }
 }

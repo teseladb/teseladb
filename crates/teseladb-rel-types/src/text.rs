@@ -7,7 +7,7 @@ use teseladb_rel_core::{Datum, FnTable, SqlError, SqlResult, states};
 
 use crate::collation::{Locale, needed};
 use crate::encoding;
-use crate::support::{clip, collated, f, get, ok, out_of_range};
+use crate::support::{clip, collated, f, ok, out_of_range};
 
 /// The most bytes of a name.
 pub const NAME_LENGTH: usize = 63;
@@ -45,6 +45,46 @@ pub fn substring(text: &str, start: i32, length: Option<i32>) -> SqlResult<&str>
     let (from, end) = span(start, length)?;
     let text = &text[offset(text, from)..];
     Ok(end.map_or(text, |end| &text[..offset(text, end - from)]))
+}
+
+/// The characters of bytes that can be damaged, each as long as its first byte says. One that does not end is an error, and
+/// only for who gets to it.
+fn characters(mut bytes: &[u8]) -> impl Iterator<Item = SqlResult<&[u8]>> {
+    std::iter::from_fn(move || {
+        let length = encoding::verify::char_length(encoding::names::UTF8, bytes)?;
+        let Some((first, rest)) = bytes.split_at_checked(length) else {
+            let left = std::mem::take(&mut bytes);
+            return Some(Err(encoding::invalid_bytes(encoding::names::UTF8, left)));
+        };
+        bytes = rest;
+        Some(Ok(first))
+    })
+}
+
+/// [`length`] of bytes that can be damaged.
+fn length_of(bytes: &[u8]) -> SqlResult<i32> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(length(text) as i32),
+        Err(_) => characters(bytes).try_fold(0, |n, c| c.map(|_| n + 1)),
+    }
+}
+
+/// [`substring`] of bytes that can be damaged: what is after its end is not looked at.
+fn part_of(bytes: &[u8], start: i32, length: Option<i32>) -> SqlResult<Vec<u8>> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return substring(text, start, length).map(|part| part.as_bytes().to_vec());
+    }
+    let (from, end) = span(start, length)?;
+    let read = characters(bytes).take(end.unwrap_or(usize::MAX));
+    let read = read.collect::<SqlResult<Vec<_>>>()?;
+    Ok(read.get(from..).unwrap_or_default().concat())
+}
+
+/// The characters of bytes that can be damaged, from the last to the first.
+fn reversed(bytes: &[u8]) -> SqlResult<Vec<u8>> {
+    let mut read = characters(bytes).collect::<SqlResult<Vec<_>>>()?;
+    read.reverse();
+    Ok(read.concat())
 }
 
 /// Puts `new` where `length` characters were from `start`.
@@ -119,7 +159,6 @@ fn compare(table: &mut FnTable) {
 pub(crate) fn register(table: &mut FnTable) {
     compare(table);
     let same = f!(|v: &Datum| v.clone());
-    let characters = f!(|v: &str| length(v) as i32);
     table.add(&[
         ("textin", same),
         ("textout", same),
@@ -137,11 +176,11 @@ pub(crate) fn register(table: &mut FnTable) {
         ("cstring_send", encoding::send),
         ("pg_node_tree_send", encoding::send),
         ("text_name", f!(|v: &str| clip(v, NAME_LENGTH))),
-        ("textlen", characters),
+        ("textlen", f!(|v: &[u8]| length_of(v)?)),
         ("textoctetlen", f!(|v: &[u8]| v.len() as i32)),
         ("textcat", f!(|a: &[u8], b: &[u8]| [a, b].concat())),
-        ("text_substr", f!(|v: &str, from: i32, n: i32| substring(v, from, Some(n))?)),
-        ("text_substr_no_len", f!(|v: &str, from: i32| substring(v, from, None)?)),
+        ("text_substr", f!(|v: &[u8], from: i32, n: i32| part_of(v, from, Some(n))?)),
+        ("text_substr_no_len", f!(|v: &[u8], from: i32| part_of(v, from, None)?)),
         ("textoverlay", f!(|v: &str, new: &str, from: i32, n: i32| overlay(v, new, from, n)?)),
         (
             "textoverlay_no_len",
@@ -149,7 +188,7 @@ pub(crate) fn register(table: &mut FnTable) {
         ),
         ("text_left", f!(|v: &str, n: i32| left(v, n)?)),
         ("text_right", f!(|v: &str, n: i32| right(v, n))),
-        ("text_reverse", f!(|v: &str| v.chars().rev().collect::<String>())),
+        ("text_reverse", f!(|v: &[u8]| reversed(v)?)),
         ("to_bin32", f!(|v: i32| format!("{v:b}"))),
         ("to_bin64", f!(|v: i64| format!("{v:b}"))),
         ("to_oct32", f!(|v: i32| format!("{v:o}"))),
@@ -159,27 +198,32 @@ pub(crate) fn register(table: &mut FnTable) {
         // Values are not compressed nor moved out of their row in this server, so none has a method or an identifier.
         ("pg_column_compression", |_, _| Ok(None)),
         ("pg_column_toast_chunk_id", |_, _| Ok(None)),
-        ("pg_column_size", |s, c| {
-            let of = c.info.arg_types.first().copied().unwrap_or_default();
-            let length = s.type_info(of)?.layout.length;
-            let value: &Datum = get(c.args, 0)?;
-            ok(match length {
-                -1 => stored_size(value.as_bytes()?.len()),
-                -2 => value.as_bytes()?.len() as i32 + 1,
-                n => i32::from(n),
-            })
-        }),
     ]);
-}
-
-/// The bytes of a value of variable length with the ones of its length, one if it is short and four if not.
-fn stored_size(bytes: usize) -> i32 {
-    bytes as i32 + if bytes < 127 { 1 } else { 4 }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The values of the test `encoding` of the reference.
+    #[test]
+    fn a_damaged_character_is_an_error_where_it_is_read() {
+        let short = |e: SqlError| e.message.rsplit(": ").next().unwrap().to_owned();
+        let cut = b"caf\xc3";
+        assert_eq!(length_of(cut).map_err(short), Err("0xc3".to_owned()));
+        assert_eq!(part_of(cut, 1, Some(3)).unwrap(), b"caf");
+        assert_eq!(part_of(cut, 1, Some(4)).map_err(short), Err("0xc3".to_owned()));
+        assert_eq!(part_of(cut, 2, None).map_err(short), Err("0xc3".to_owned()));
+        assert_eq!(reversed(cut).map_err(short), Err("0xc3".to_owned()));
+        // A zero in the place of the rest of a character is part of it.
+        let whole = b"caf\xc3\0dcba";
+        assert_eq!(length_of(whole).unwrap(), 8);
+        for (from, part) in [(3, &b"f"[..]), (4, b"\xc3\0"), (5, b"d"), (9, b"")] {
+            assert_eq!(part_of(whole, from, Some(1)).unwrap(), part, "{from}");
+        }
+        assert_eq!(reversed(whole).unwrap(), b"abcd\xc3\0fac");
+        assert_eq!(reversed("año".as_bytes()).unwrap(), "oña".as_bytes());
+    }
 
     #[test]
     fn a_substring_counts_the_places_before_the_first() {

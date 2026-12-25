@@ -12,6 +12,7 @@ use teseladb_rel_core::table_use::ViewMaintenance;
 use teseladb_rel_core::trigger::{TriggerOp, TriggerWhen};
 use teseladb_rel_core::{Attribute, Relation, Row, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::partition::{AttributeMap, map_by_name_if_needed};
+use teseladb_rel_nodes::pipeline::Pipeline;
 use teseladb_rel_nodes::{
     Bitmapset, CmdType, CoercionForm, CollateExpr, Const, Flow, Node, RowExpr, Var, Visit, Visitor,
     VisitorMut, WithCheckOption, from_text,
@@ -516,11 +517,14 @@ pub(crate) fn tree(text: &str) -> SqlResult<Node> {
     from_text(text).map_err(|e| SqlError::internal(e.to_string()))
 }
 
-/// The expressions of the columns of an index that are not of the table.
-pub(super) fn index_expressions(info: &IndexInfo) -> SqlResult<Vec<Node>> {
+/// The expressions of the columns of an index that are not of the table, ready to be worked out.
+pub(super) fn index_expressions(s: &mut Session, info: &IndexInfo) -> SqlResult<Vec<Node>> {
     match info.row.get(pg_index::INDEXPRS).map(|t| tree(t.as_str()?)).transpose()? {
         None => Ok(Vec::new()),
-        Some(Node::List(list)) => Ok(list),
+        Some(Node::List(list)) => {
+            let prepare = s.slot::<Pipeline>().prepare;
+            list.into_iter().map(|node| prepare(s, node)).collect()
+        }
         Some(_) => Err(SqlError::internal("the expressions of an index are not a list")),
     }
 }

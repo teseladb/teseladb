@@ -12,13 +12,14 @@ use std::time::Duration;
 use teseladb_rel_catalog::bootstrap::{Initial, initial};
 use teseladb_rel_core::server_file::ServerPrograms;
 use teseladb_rel_core::{Env, FnTable, Oid, Session, Severity, SqlError, SqlResult};
+use teseladb_rel_nodes::explain::{Explaining, MemoryUse};
 use teseladb_rel_session::channel::{self, Channel, Moment, Port, Stop};
 use teseladb_rel_session::dispatch::{self, Flow};
 use teseladb_rel_session::node::{Answer, Ask, Peers};
 use teseladb_rel_session::notify;
 use teseladb_rel_session::start::{Client, Login, Progress};
 use teseladb_rel_session::wiring::{self, Core, Place};
-use teseladb_rel_txn::deadlock::SessionView;
+use teseladb_rel_txn::deadlock::{SessionView, Wait};
 use teseladb_rel_txn::port::Cluster;
 use teseladb_rel_txn::service::Txns;
 use teseladb_sqlwire::rel::PROTOCOL_3_0;
@@ -162,6 +163,7 @@ impl Desk {
         let (session, txns) = self.core.session(remote, wire.clone());
         let mut session = session.with_functions(self.functions.clone());
         let s = &mut session;
+        s.slot::<Explaining>().memory = memory_use;
         let channel = channel::of(s).expect("the client");
         wire.channel.replace(Rc::downgrade(&channel));
         let key = CancelKey::new(BackendId(wire.backend), startup.protocol, [7; LONG_KEY]);
@@ -183,6 +185,20 @@ impl Desk {
             eprintln!("{e:?}");
         }
     }
+}
+
+/// The memory of the process, which is counted by pages: what is in use and what was taken are the same. The tool of the
+/// system says it in the same way in all those this node runs in.
+fn memory_use(_: &mut Session) -> SqlResult<MemoryUse> {
+    let failed = |e: &dyn std::fmt::Display| {
+        SqlError::internal(format!("cannot read the memory of the node: {e}"))
+    };
+    let mut asks = std::process::Command::new("ps");
+    asks.args(["-o", "rss=", "-p", &std::process::id().to_string()]);
+    let said = asks.output().map_err(|e| failed(&e))?.stdout;
+    let kilobytes = String::from_utf8_lossy(&said).trim().parse::<u64>().map_err(|e| failed(&e))?;
+    let bytes = kilobytes * 1024;
+    Ok(MemoryUse { used: bytes, allocated: bytes })
 }
 
 /// What the thread has used of its stack.
@@ -313,6 +329,9 @@ impl Watch for Wire {
         self.turn();
         let channel = self.channel.borrow().upgrade();
         channel.map_or(Ok(()), |c| c.check())
+    }
+    fn waiting(&self, wait: Option<Wait>) {
+        lock(&self.desk.crew.sessions).waiting(self.backend, wait, self.desk.line.wall());
     }
     fn told(&self) -> Vec<SessionView> {
         match lock(&self.desk.crew.sessions).answer(&Ask::Waits, 0) {

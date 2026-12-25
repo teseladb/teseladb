@@ -8,10 +8,12 @@ use teseladb_rel_core::usage::Usage;
 use teseladb_rel_core::{
     Attribute, Datum, HashMap, Oid, Row, Session, SqlError, SqlResult, TupleDesc,
 };
-use teseladb_rel_ext::stat_statements::{EXTENSION, Reset, Statements, Tables, install};
+use teseladb_rel_ext::stat_statements::{EXTENSION, Reset, Statements, Tables, Which, install};
+use teseladb_rel_nodes::explain::Purpose;
 use teseladb_rel_nodes::hooks::StatementContext;
+use teseladb_rel_nodes::instrument::Measure;
 use teseladb_rel_nodes::pipeline::{
-    Collect, Dest, Execution, ParamTypes, Params, Pipeline, UtilityResult,
+    Collect, Dest, Execution, Launches, ParamTypes, Params, Pipeline, UtilityResult,
 };
 use teseladb_rel_nodes::{
     ArrayExpr, CmdType, Const, Node, PlannedStmt, PlannedStmtOrigin, Query, RawStmt, TargetEntry,
@@ -135,6 +137,10 @@ impl Execution for Running {
 
     fn finish(&mut self, _: &mut Session) -> SqlResult<()> {
         Ok(())
+    }
+
+    fn launches(&self) -> Launches {
+        Launches { wanted: 3, launched: 2 }
     }
 }
 
@@ -311,6 +317,65 @@ fn what_a_statement_runs_is_followed_when_asked_for() {
     }
 }
 
+/// Makes the plan of a text ready to be shown, as `EXPLAIN` does.
+fn show(s: &mut Session, text: &str, measured: bool) {
+    let stages = *s.slot::<Pipeline>();
+    let query = (stages.analyze)(s, &RawStmt::default(), text, &mut ParamTypes::default()).unwrap();
+    let plan = Rc::new((stages.plan)(s, query, 0, None).unwrap());
+    *s.slot::<Purpose>() = Purpose::Show;
+    s.slot::<Measure>().on = measured;
+    let mut execution = (stages.execute)(s, plan, Rc::default()).unwrap();
+    (*s.slot::<Purpose>(), *s.slot::<Measure>()) = Default::default();
+    if measured {
+        execution.finish(s).unwrap();
+    }
+}
+
+#[test]
+fn a_plan_that_is_only_shown_counts_once() {
+    let mut server = Server::new();
+    show(&mut server.library.kit.session, "select 1", false);
+    assert_eq!(server.seen(), [seen(true, "select $1", 1, 0)]);
+    // One whose rows go to a table that is not filled ends as the others.
+    show(&mut server.library.kit.session, "select 1", true);
+    assert_eq!(server.seen(), [seen(true, "select $1", 2, 0)]);
+    server.set("track", "none");
+    show(&mut server.library.kit.session, "select 1", false);
+    assert_eq!(server.seen(), [seen(true, "select $1", 2, 0)]);
+}
+
+#[test]
+fn a_plan_that_is_only_shown_says_whether_it_is_for_any_value() {
+    let mut server = Server::new();
+    let s = &mut server.library.kit.session;
+    let stages = *s.slot::<Pipeline>();
+    let query =
+        (stages.analyze)(s, &RawStmt::default(), "select 1", &mut ParamTypes::default()).unwrap();
+    let plan = (stages.plan)(s, query, 0, None).unwrap();
+    for plan_origin in
+        [PlannedStmtOrigin::PlanStmtCacheGeneric, PlannedStmtOrigin::PlanStmtCacheCustom]
+    {
+        *s.slot::<Purpose>() = Purpose::Show;
+        let plan = PlannedStmt { plan_origin, ..plan.clone() };
+        (stages.execute)(s, Rc::new(plan), Rc::default()).unwrap();
+    }
+    let row = server.last().remove(0);
+    assert_eq!((&row.0[50], &row.0[51]), (&Some(1_i64.into()), &Some(1_i64.into())));
+}
+
+#[test]
+fn the_text_of_a_statement_is_that_of_its_last_analysis() {
+    let mut server = Server::new();
+    server.run("select a");
+    assert_eq!(server.seen(), [seen(true, "select a", 1, 0)]);
+    let which = Which::default();
+    let all = Reset { which, only_ends: false, at: 7, all: true };
+    server.tables.0.borrow_mut().reset(&all);
+    // These stages give both the same tree.
+    server.run("select b");
+    assert_eq!(server.seen(), [seen(true, "select b", 1, 0)]);
+}
+
 #[test]
 fn a_prepared_statement_counts_and_not_who_runs_it() {
     let mut server = Server::new();
@@ -355,6 +420,7 @@ fn the_times_the_plans_and_what_was_read_are_added() {
     assert_eq!(value(18), Datum::from(4_i64));
     let written = server.library.write(teseladb_rel_core::ids::pg_type::NUMERICOID, &value(36));
     assert_eq!(written, "200");
+    assert_eq!((value(48), value(49)), (Datum::from(6_i64), Datum::from(4_i64)));
     assert_eq!((value(50), value(51)), (Datum::from(1_i64), Datum::from(1_i64)));
 }
 

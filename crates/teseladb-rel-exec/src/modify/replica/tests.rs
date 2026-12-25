@@ -10,9 +10,11 @@ use teseladb_rel_core::trigger::TriggerData;
 use teseladb_rel_core::{
     Datum, FnCall, Oid, Relation, Row, Session, Severity, SqlError, SqlResult, SqlState, states,
 };
-use teseladb_rel_nodes::{Bitmapset, OnConflictAction};
+use teseladb_rel_nodes::pipeline::Pipeline;
+use teseladb_rel_nodes::{Bitmapset, Const, Node, OnConflictAction, to_text};
 use teseladb_rel_testkit::Kit;
 
+use super::find::conflicts;
 use super::{
     Applied, Published, Publishing, ReplicaWriter, check_subscription_target, find_by_index,
     find_by_scan,
@@ -192,6 +194,32 @@ fn the_rows_in_the_way_are_given_with_their_indexes() {
         };
     assert_eq!(in_the_way(sent(2, 10)), [by_n]);
     assert_eq!(contents(&mut kit, m).len(), 2);
+}
+
+/// The predicate of an index is of a catalog: it has to be made ready before it is worked out.
+#[test]
+fn the_index_of_a_part_of_the_table_is_looked_at_for_the_rows_it_has() {
+    let (mut kit, m) = kit();
+    let by_n = kit.index(m, "m_n", &[2], true);
+    let has = |holds: bool| -> Node {
+        let constvalue = Some(holds.into());
+        Const { consttype: t::BOOLOID, constvalue, ..Const::default() }.into()
+    };
+    let is_by_n = |r: &Row| r.oid(pg_index::INDEXRELID) == Ok(by_n);
+    let kept = [(pg_index::INDPRED, to_text(&has(false)).as_str().into())];
+    change(&mut kit.session, pg_index::INDEX_RELATION_ID, is_by_n, &kept);
+    let rel = relation(&mut kit, m);
+    let mut in_the_way = || {
+        let found = conflicts(&mut kit.session, &rel, &sent(5, 10), None).unwrap();
+        let indexes = found.into_iter().map(|c| c.index).collect::<Vec<_>>();
+        kit.session.slot::<Pipeline>().prepare = |_, _| {
+            let constvalue = Some(true.into());
+            Ok(Const { consttype: t::BOOLOID, constvalue, ..Const::default() }.into())
+        };
+        indexes
+    };
+    assert_eq!(in_the_way(), []);
+    assert_eq!(in_the_way(), [by_n]);
 }
 
 #[test]

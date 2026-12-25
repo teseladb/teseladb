@@ -707,7 +707,9 @@ pub struct OpExpr {
 impl PartialEq for OpExpr {
     fn eq(&self, other: &Self) -> bool {
         self.opno == other.opno
-            && self.opfuncid == other.opfuncid
+            && (self.opfuncid == other.opfuncid
+                || !self.opfuncid.is_valid()
+                || !other.opfuncid.is_valid())
             && self.opresulttype == other.opresulttype
             && self.opretset == other.opretset
             && self.opcollid == other.opcollid
@@ -731,9 +733,15 @@ pub struct ScalarArrayOpExpr {
 impl PartialEq for ScalarArrayOpExpr {
     fn eq(&self, other: &Self) -> bool {
         self.opno == other.opno
-            && self.opfuncid == other.opfuncid
-            && self.hashfuncid == other.hashfuncid
-            && self.negfuncid == other.negfuncid
+            && (self.opfuncid == other.opfuncid
+                || !self.opfuncid.is_valid()
+                || !other.opfuncid.is_valid())
+            && (self.hashfuncid == other.hashfuncid
+                || !self.hashfuncid.is_valid()
+                || !other.hashfuncid.is_valid())
+            && (self.negfuncid == other.negfuncid
+                || !self.negfuncid.is_valid()
+                || !other.negfuncid.is_valid())
             && self.use_or == other.use_or
             && self.inputcollid == other.inputcollid
             && self.args == other.args
@@ -6580,7 +6588,9 @@ pub struct DistinctExpr {
 impl PartialEq for DistinctExpr {
     fn eq(&self, other: &Self) -> bool {
         self.opno == other.opno
-            && self.opfuncid == other.opfuncid
+            && (self.opfuncid == other.opfuncid
+                || !self.opfuncid.is_valid()
+                || !other.opfuncid.is_valid())
             && self.opresulttype == other.opresulttype
             && self.opretset == other.opretset
             && self.opcollid == other.opcollid
@@ -6604,7 +6614,9 @@ pub struct NullIfExpr {
 impl PartialEq for NullIfExpr {
     fn eq(&self, other: &Self) -> bool {
         self.opno == other.opno
-            && self.opfuncid == other.opfuncid
+            && (self.opfuncid == other.opfuncid
+                || !self.opfuncid.is_valid()
+                || !other.opfuncid.is_valid())
             && self.opresulttype == other.opresulttype
             && self.opretset == other.opretset
             && self.opcollid == other.opcollid

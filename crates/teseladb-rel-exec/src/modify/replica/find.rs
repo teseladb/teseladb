@@ -248,13 +248,12 @@ pub fn find_by_scan(
 
 /// The key of a row in an index.
 fn key_of(s: &mut Session, info: &IndexInfo, row: &Row) -> SqlResult<Vec<Option<Datum>>> {
-    let mut expressions = index_expressions(info)?.into_iter();
+    let mut expressions = index_expressions(s, info)?.into_iter();
     let mut values = Vec::with_capacity(info.key_columns);
     for column in &info.columns[..info.key_columns] {
         values.push(if *column == 0 {
             let missing = || SqlError::internal("too few entries in indexprs list");
-            let prepare = s.slot::<Pipeline>().prepare;
-            let expression = prepare(s, expressions.next().ok_or_else(missing)?)?;
+            let expression = expressions.next().ok_or_else(missing)?;
             crate::evaluate(s, &expression, row)?
         } else {
             row.get(*column).cloned()
@@ -342,7 +341,9 @@ fn comparing(s: &mut Session, index: &Relation, info: &IndexInfo) -> SqlResult<V
 
 /// Whether an index of a part of the table has a row.
 fn takes(s: &mut Session, predicate: &[Node], row: &Row) -> SqlResult<bool> {
+    let prepare = s.slot::<Pipeline>().prepare;
     for node in predicate {
+        let node = &prepare(s, node.clone())?;
         if !crate::evaluate(s, node, row)?.map_or(Ok(false), |v| v.as_bool())? {
             return Ok(false);
         }

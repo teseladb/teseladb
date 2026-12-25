@@ -14,7 +14,7 @@ use teseladb_rel_core::services::{Direction, RowLock, WaitPolicy};
 use teseladb_rel_core::{SqlError, SqlResult};
 use teseladb_rel_store::index::derived::Derived;
 use teseladb_rel_store::kv::{
-    Expect, Kept, Kv, KvChanges, KvCursor, KvPages, KvPieces, KvSample, KvValue, KvWrite,
+    Expect, Kept, Kv, KvChanges, KvCursor, KvPages, KvPart, KvPieces, KvSample, KvValue, KvWrite,
     LockOutcome, Place, ReadAt, ScanOpts, See, Span, SpanStats, Version, WriteBatch, choose,
 };
 
@@ -235,6 +235,15 @@ impl Kv for TxnKv {
         let view = self.client.borrow().view(None);
         let held = self.cluster.held((&span.start, &span.end), &view)?;
         Ok(SpanStats { leaders: held.leaders, keys: held.keys, bytes: held.bytes })
+    }
+
+    fn parts(&mut self, span: &Span) -> SqlResult<Vec<KvPart>> {
+        self.cluster.pieces((&span.start, &span.end))
+    }
+
+    fn part_cuts(&mut self, part: &KvPart, places: &[u64]) -> SqlResult<Vec<Vec<u8>>> {
+        let spans = self.cluster.piece_spans(part, places)?;
+        Ok(spans.into_iter().map(|(start, _)| start).collect())
     }
 }
 

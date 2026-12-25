@@ -13,14 +13,14 @@ use teseladb_rel_core::{Datum, FnCall, Oid, Row, Session, SqlError, SqlResult, T
 use teseladb_rel_nodes::hooks::{
     CommandTag, Languages, ParseContext, StatementContext, in_statement,
 };
-use teseladb_rel_nodes::kept::{CursorDefinition, KeptStatement, Portals};
+use teseladb_rel_nodes::kept::{CursorDefinition, KeptStatement, Portals, Reserve};
 use teseladb_rel_nodes::pipeline::{Collect, Dest, Params, Pipeline, TopLevel};
 use teseladb_rel_nodes::{
     CURSOR_OPT_NO_SCROLL, CURSOR_OPT_SCROLL, CmdType, Node, PlannedStmt, RawStmt,
 };
 
 use crate::backward::reads_backward;
-use crate::execution::execute_check;
+use crate::execution::Checking;
 use crate::sites::{Placed, asking};
 
 /// The service.
@@ -173,12 +173,12 @@ fn run_query(
     };
     let limit = if plan.can_set_tag { options.limit } else { 0 };
     let params = options.params.clone();
-    let mut execution = match &options.check {
-        None => crate::execute(s, plan.clone(), params)?,
-        Some(moment) => {
-            Box::new(execute_check(s, plan.clone(), params, moment.crosscheck.clone())?)
-        }
-    };
+    let execute = s.slot::<Pipeline>().execute;
+    s.slot::<Checking>().0 = options.check.as_ref().map(|moment| moment.crosscheck.clone());
+    let execution = execute(s, plan.clone(), params);
+    // A stage that fails before it gets there leaves it.
+    s.slot::<Checking>().0 = None;
+    let mut execution = execution?;
     let processed = execution.run(s, true, limit, dest)?;
     execution.finish(s)?;
     Ok((tag.to_owned(), processed))
@@ -366,6 +366,9 @@ fn open(
     scroll: Option<bool>,
 ) -> SqlResult<String> {
     let params = plan.params(args)?;
+    // The plan may run a function that closes the cursor.
+    let reserve = s.slot::<Reserve>().0;
+    let name = reserve(s, name)?;
     let statements = plan.plans(s, kept, &params)?;
     let options = cursor_options(s, &statements, scroll)?;
     let txn = s.txn();
@@ -382,7 +385,7 @@ fn open(
     open(
         s,
         CursorDefinition {
-            name: name.map(str::to_owned),
+            name,
             text: Rc::from(plan.text.as_str()),
             tag: kept.tag(),
             statements,

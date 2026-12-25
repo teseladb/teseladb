@@ -41,6 +41,7 @@ pub mod timestamp;
 pub mod to_char;
 pub mod unicode;
 pub mod uuid;
+mod value_size;
 pub mod varchar;
 pub mod vector;
 pub mod wire;
@@ -62,6 +63,7 @@ pub fn register(table: &mut FnTable) {
     float::register(table);
     random::register(table);
     text::register(table);
+    value_size::register(table);
     search::register(table);
     format::register(table);
     varchar::register(table);

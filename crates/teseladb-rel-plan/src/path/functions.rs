@@ -15,6 +15,7 @@ use crate::selfuncs::clamp_row_est;
 use crate::util::catalog::{function_row, set_opfuncid};
 use crate::util::const_fold::estimate_expression_value;
 use crate::util::cost::estimate_array_length;
+use crate::util::helper::{self, Answer, Helper, Request};
 
 const USECS_PER_DAY: f64 = 86_400_000_000.0;
 const DAYS_PER_MONTH: f64 = 30.0;
@@ -34,18 +35,29 @@ pub fn set_function_size(p: &mut Planner<'_>, root: RootId, rel: RelId) -> SqlRe
 
 /// `expression_returns_set_rows`.
 pub fn set_rows(p: &mut Planner<'_>, root: RootId, node: &Node) -> SqlResult<f64> {
-    let (function, args) = match node {
-        Node::FuncExpr(e) if e.funcretset => (e.funcid, &e.args),
+    let function = match node {
+        Node::FuncExpr(e) if e.funcretset => e.funcid,
         Node::OpExpr(e) if e.opretset => {
             let mut function = e.opfuncid;
             set_opfuncid(p.s, e.opno, &mut function)?;
-            let rows = function_row(p.s, function)?.need(pg_proc::PROROWS)?.as_f32()?;
-            return Ok(clamp_row_est(rows.into()));
+            function
         }
         _ => return Ok(1.0),
     };
     let row = function_row(p.s, function)?;
-    let rows = match helper_rows(p, root, row.oid(pg_proc::PROSUPPORT)?, args)? {
+    let known = match (Helper::of_row(p.s, &row)?, node) {
+        // Those of the catalogs know the calls and not the operators.
+        (Some(Helper::Ours(helper)), Node::FuncExpr(e)) => helper_rows(p, root, helper, &e.args)?,
+        (Some(Helper::Called(helper)), _) => {
+            let request = Request::Rows { root, function, node: node.clone() };
+            match helper::ask(p.s, Some(p.st), helper, request)? {
+                Some(Answer::Rows(rows)) => Some(rows),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let rows = match known {
         Some(rows) => rows,
         None => row.need(pg_proc::PROROWS)?.as_f32()?.into(),
     };

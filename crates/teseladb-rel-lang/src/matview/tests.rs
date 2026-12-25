@@ -92,7 +92,7 @@ fn the_owner_runs_the_query_with_nothing_that_outlives_it_and_a_safe_path() {
     let limits = SecurityContext { restricted: true, ..SecurityContext::default() };
     assert_eq!(s.slot::<Ran>().0, [(alice, limits, Some("pg_catalog, pg_temp".to_owned()))]);
     assert_eq!((s.user, *s.slot::<SecurityContext>()), (user, SecurityContext::default()));
-    assert_eq!(s.guc.get("search_path"), None);
+    assert_eq!(s.guc.get("search_path"), Some("\"$user\", public"));
 }
 
 #[test]

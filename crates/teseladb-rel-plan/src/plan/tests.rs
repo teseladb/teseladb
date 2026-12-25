@@ -8,6 +8,7 @@ use teseladb_rel_nodes::{
     LockClauseStrength, Node, NullTest, NullTestType, OnConflictAction, OnConflictExpr, Plan,
     PlannedStmt, Query, RTEKind, RangeTblEntry, RangeTblRef, RowMarkClause, Var,
 };
+use teseladb_rel_testkit::Unserving;
 
 use crate::info::target::{entry, make_entry};
 
@@ -41,6 +42,23 @@ fn a_condition_on_an_index_that_has_all_reads_only_the_index() {
         "IndexOnlyScan one_a_n cond 96(-3.1, 7) and 412(-3.2, 900) (0.28..4.34 rows=3 width=8) \
          [-3.2]\n"
     );
+}
+
+#[test]
+fn an_index_newer_than_the_snapshot_is_not_read_and_the_plan_is_not_kept() {
+    let mut one = one();
+    let seven = one.a_is(7);
+    let query = one.select(vec![col(2)], vec![seven]);
+    let read = |one: &mut One| {
+        let plan = one.plan(query.clone(), 0).unwrap();
+        (one.explain(query.clone()).starts_with("IndexOnlyScan one_a_n"), plan.transient_plan)
+    };
+    assert_eq!(read(&mut one), (true, false));
+    let indexes = one.kit.session.relation(one.table).unwrap().indexes.clone();
+    one.kit.session.slot::<Unserving>().0.extend(indexes);
+    assert_eq!(read(&mut one), (false, true));
+    one.kit.session.slot::<Unserving>().0.clear();
+    assert_eq!(read(&mut one), (true, false));
 }
 
 #[test]

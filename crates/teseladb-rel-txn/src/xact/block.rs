@@ -72,13 +72,15 @@ struct Block {
     levels: Vec<Level>,
     /// `AND CHAIN`.
     chain: bool,
+    /// The modes of the transaction, once it was undone and before its block ends.
+    failed: Option<TxnModes>,
     /// The name of `PREPARE TRANSACTION`.
     prepare: Option<String>,
 }
 
 impl Default for Block {
     fn default() -> Block {
-        Block { levels: vec![Level::default()], chain: false, prepare: None }
+        Block { levels: vec![Level::default()], chain: false, failed: None, prepare: None }
     }
 }
 
@@ -142,8 +144,11 @@ fn start(s: &mut Session) -> SqlResult<()> {
     s.txn().begin(s, level.unwrap_or_default(), read_only, deferrable)
 }
 
-/// The modes of the transaction that ends, for the one `AND CHAIN` begins.
+/// The modes of the transaction that ends, for the one `AND CHAIN` begins. One that failed no longer has them.
 fn modes(s: &mut Session) -> TxnModes {
+    if let Some(modes) = block(s).failed.take() {
+        return modes;
+    }
     let txn = s.txn();
     TxnModes {
         isolation: Some(txn.isolation(s)),
@@ -293,12 +298,17 @@ pub fn abort_current_transaction(s: &mut Session) -> SqlResult<()> {
                 return s.txn().rollback(s);
             }
             State::InProgress => {
-                block(s).set(State::Abort);
+                let modes = modes(s);
+                let b = block(s);
+                b.set(State::Abort);
+                b.failed = Some(modes);
                 return s.txn().rollback(s);
             }
             State::Abort | State::SubAbort => return Ok(()),
             State::AbortEnd => {
-                block(s).set(State::Default);
+                let b = block(s);
+                b.set(State::Default);
+                b.failed = None;
                 return Ok(());
             }
             State::SubInProgress => {

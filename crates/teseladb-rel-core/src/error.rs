@@ -1,5 +1,6 @@
 //! The errors and the notices of SQL (027 FR-012).
 
+use std::cmp::Ordering;
 use std::fmt;
 
 use crate::states;
@@ -30,7 +31,7 @@ impl fmt::Debug for SqlState {
 }
 
 /// How serious a message is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     /// Detail for whoever writes the server, from 5 to 1.
     Debug(u8),
@@ -46,6 +47,33 @@ pub enum Severity {
     Error,
     /// The connection ends.
     Fatal,
+}
+
+impl Severity {
+    /// Its place among them: first which one it is, and then the level of those of debug, where 5 is the least.
+    fn rank(self) -> (u8, u8) {
+        match self {
+            Severity::Debug(level) => (0, u8::MAX - level),
+            Severity::Log => (1, 0),
+            Severity::Info => (2, 0),
+            Severity::Notice => (3, 0),
+            Severity::Warning => (4, 0),
+            Severity::Error => (5, 0),
+            Severity::Fatal => (6, 0),
+        }
+    }
+}
+
+impl Ord for Severity {
+    fn cmp(&self, other: &Severity) -> Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+impl PartialOrd for Severity {
+    fn partial_cmp(&self, other: &Severity) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// The fields a message seldom has.
@@ -189,6 +217,14 @@ impl std::error::Error for SqlError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_severities_go_from_debug5_to_fatal() {
+        let debug = (1..=5).rev().map(Severity::Debug);
+        let rest = [Severity::Log, Severity::Info, Severity::Notice, Severity::Warning];
+        let all: Vec<_> = debug.chain(rest).chain([Severity::Error, Severity::Fatal]).collect();
+        assert!(all.is_sorted_by(|a, b| a < b));
+    }
 
     #[test]
     fn a_class_matches_its_codes() {

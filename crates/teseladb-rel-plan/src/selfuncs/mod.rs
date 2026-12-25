@@ -105,8 +105,8 @@ pub const FUNCTIONS: &[(&str, PgFn)] = &[
     ("window_row_number_support", helper),
 ];
 
-/// The helper of a function (`prosupport`). The planner answers for each one by its identifier, because what it asks is about nodes
-/// and not values; a call from anywhere else gets no answer.
+/// A helper of the catalogs (`prosupport`). The planner answers for each one by its identifier, as
+/// [`Helper`](crate::util::helper::Helper) says; a call from anywhere else gets no answer.
 fn helper(_: &mut Session, _: &mut FnCall<'_>) -> SqlResult<Option<Datum>> {
     Ok(None)
 }

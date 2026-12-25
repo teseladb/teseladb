@@ -15,7 +15,7 @@ use teseladb_rel_core::index_method::extension_method;
 use teseladb_rel_core::index_support::{PLACEHOLDER, SpgConfig, call};
 use teseladb_rel_core::relation::{ElementLayout, IndexInfo, Relation};
 use teseladb_rel_core::services::WaitPolicy;
-use teseladb_rel_core::{Oid, Session, SqlError, SqlResult};
+use teseladb_rel_core::{Datum, Oid, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::partition::{need_partition_key, partition_desc, partition_qual};
 use teseladb_rel_nodes::{Bitmapset, Node, TargetEntry, Var, from_text};
 use teseladb_rel_parse::rewrite::generation_expression;
@@ -231,6 +231,11 @@ fn index_info(
     if !info.row.bool(pg_index::INDISVALID)? {
         return Ok(None);
     }
+    // One made after the snapshot lacks rows for it (`indcheckxmin`). A later statement can use it, so the plan is not kept.
+    if !p.s.store().index_serves(p.s, &index)? {
+        p.st.glob.transient_plan = true;
+        return Ok(None);
+    }
     let partitioned = index.kind == pg_class::RELKIND_PARTITIONED_INDEX;
     let mut extension = None;
     let am = match (partitioned, AmRoutine::of(info.method)) {
@@ -308,7 +313,11 @@ fn index_info(
 
 /// The options an index was made with.
 fn options(index: &Relation) -> SqlResult<Vec<(String, String)>> {
-    let Some(given) = index.row.get(pg_class::RELOPTIONS) else { return Ok(Vec::new()) };
+    index.row.get(pg_class::RELOPTIONS).map_or(Ok(Vec::new()), read_options)
+}
+
+/// The names and the values of an array of options.
+pub fn read_options(given: &Datum) -> SqlResult<Vec<(String, String)>> {
     let layout =
         ElementLayout::builtin(TEXTOID).ok_or_else(|| SqlError::internal("text has no layout"))?;
     let mut found = Vec::new();

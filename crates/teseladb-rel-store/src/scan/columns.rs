@@ -43,7 +43,7 @@ pub fn open(
     let columns: Option<Vec<usize>> = columns.iter().map(place).collect();
     let Some(columns) = columns.filter(|_| part.0 < part.1) else { return Ok(None) };
     let whole = vec![Span::prefix(reader.table.row_key(&[]))];
-    let spans = if part.1 == 1 { whole } else { part::of(&reader.kv, reader.at, whole, part)? };
+    let spans = if part.1 == 1 { whole } else { part::of(&reader, whole, part)? };
     let mut spans = VecDeque::from(spans);
     let mut pieces = None;
     if let Some(first) = spans.pop_front() {

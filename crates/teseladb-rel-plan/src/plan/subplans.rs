@@ -489,14 +489,18 @@ pub fn init_plans_cost(plans: &[Node]) -> f64 {
     plans.iter().map(cost).fold(0.0, |total, cost| total + cost)
 }
 
+/// Whether a worker can go on without the value of any of some initial plans.
+pub fn are_safe(plans: &[Node]) -> bool {
+    !plans.iter().any(|node| matches!(node, Node::SubPlan(sub) if !sub.parallel_safe))
+}
+
 /// `SS_charge_for_initplans`: the paths of the whole query pay for what is worked out once.
 pub fn charge_for_init_plans(p: &mut Planner<'_>, root: RootId, last: RelId) {
     if p.st[root].init_plans.is_empty() {
         return;
     }
     let cost = init_plans_cost(&p.st[root].init_plans);
-    let is_safe = |node: &Node| !matches!(node, Node::SubPlan(sub) if !sub.parallel_safe);
-    let safe = p.st[root].init_plans.iter().all(is_safe);
+    let safe = are_safe(&p.st[root].init_plans);
     if !safe {
         // A worker that finds one of them without its value cannot work it out.
         p.st[last].partial_pathlist.clear();

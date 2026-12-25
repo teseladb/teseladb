@@ -5,7 +5,8 @@
 //! A node process writes one line to standard output once its ports are open (`member peer=…
 //! clients=… admin=… http=… rel=… cores=…`), or `error <kind> <message>` if it could not start, and then
 //! answers the requests of its standard input one line each ([`serve`]): `ready`, `sql-ready`, `id`, `view`,
-//! `status`, `range`, `ranges`, `put`, `get`, `token`. It stops when its standard input ends (its
+//! `status`, `range`, `ranges`, `put`, `get`, `token`,
+//! `rel-woken`. It stops when its standard input ends (its
 //! parent is gone) or on `SIGTERM`/`SIGINT`. Its log goes to standard error, which [`NodeProc`]
 //! sends to a file.
 //!
@@ -387,6 +388,7 @@ fn answer(node: &Node, line: &str) -> String {
             },
             None => "err other the key goes in hexadecimal".to_owned(),
         },
+        ["rel-woken"] => format!("ok {}", node.rel_woken()),
         ["token", secs] => match secs.parse() {
             Ok(s) => match node.create_enroll_token(Duration::from_secs(s)) {
                 Ok(t) => format!("ok {t}"),

@@ -47,7 +47,7 @@ pub(super) fn actual_end(
             && !index.hypothetical
             && index.canreturn.first() == Some(&true)
             && index.indexcollations.first() == Some(&collation)
-            && match_operand(p.st, rel, &vardata.var, 0, &index);
+            && match_operand(p.st, rel, &vardata.var, 0, &index)?;
         if !usable {
             continue;
         }

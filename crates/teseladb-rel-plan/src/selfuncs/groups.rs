@@ -1,14 +1,15 @@
 //! Translated from `estimate_num_groups` of utils/adt/selfuncs.c of the reference (see NOTICE): how many groups some
 //! expressions make.
 
-use teseladb_rel_core::SqlResult;
 use teseladb_rel_core::ids::pg_type::BOOLOID;
+use teseladb_rel_core::{Oid, SqlResult};
 use teseladb_rel_nodes::Node;
 
 use super::clamp_row_est;
 use super::ndistinct::together;
 use super::variable::{VariableStats, examine_variable, num_distinct};
 use crate::info::{Planner, RelId, RootId};
+use crate::path::ec_join::exprs_known_equal;
 use crate::path::functions::set_rows;
 use crate::plan::initsplan::ALL_VARS;
 use crate::util::clauses::contain_volatile_functions;
@@ -112,7 +113,7 @@ fn groups_of(
     Ok(clamp_row_est(distinct))
 }
 
-/// `add_unique_group_var`.
+/// `add_unique_group_var`. Of the columns that the query makes equal, only the one with the fewest values counts.
 fn add_var(
     p: &mut Planner<'_>,
     root: RootId,
@@ -123,8 +124,20 @@ fn add_var(
     let (distinct, guessed) = num_distinct(p, known)?;
     let mut var = var.clone();
     remove_nulling_relids(&mut var, &p.st[root].outer_join_rels, &Default::default())?;
-    if !vars.iter().any(|v| v.var == var) {
-        vars.push(GroupVar { var, rel: known.rel, distinct, guessed });
+    let mut at = 0;
+    while let Some(other) = vars.get(at) {
+        if other.var == var {
+            return Ok(());
+        }
+        if other.rel != known.rel && exprs_known_equal(p.st, root, &var, &other.var, Oid::INVALID) {
+            if other.distinct <= distinct {
+                return Ok(());
+            }
+            vars.remove(at);
+        } else {
+            at += 1;
+        }
     }
+    vars.push(GroupVar { var, rel: known.rel, distinct, guessed });
     Ok(())
 }

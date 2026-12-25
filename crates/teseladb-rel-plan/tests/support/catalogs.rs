@@ -12,6 +12,10 @@ use teseladb_rel_testkit::Kit;
 
 /// `pg_statistic::STATISTIC_KIND_BOUNDS_HISTOGRAM` as the file has it.
 const BOUNDS_HISTOGRAM: &str = "7";
+/// That of the lengths of the ranges, which are numbers, and the two whose values are those of the column.
+const LENGTH_HISTOGRAM: &str = "6";
+const VALUES: &str = "1";
+const HISTOGRAM: &str = "2";
 /// How a row is inside an array.
 const ROW: ElementLayout = ElementLayout { length: -1, align: 8, storage: Storage::Bytes };
 
@@ -41,8 +45,11 @@ pub fn load(kit: &mut Kit, text: &str) {
             continue;
         }
         if catalog == "ends" {
-            let fields: Vec<_> = fields.into_iter().flatten().collect();
-            let [relation, column, first, last] = &fields[..] else { panic!("two ends") };
+            let [Some(relation), Some(column), first, last] = &fields[..] else {
+                panic!("two ends")
+            };
+            // The nulls of a boolean go first here.
+            let (Some(first), Some(last)) = (first, last) else { continue };
             let column = column.parse().expect("a number");
             let both = [first.clone(), last.clone()];
             ends.entry(super::oid(relation)).or_default().push((column, both));
@@ -126,12 +133,25 @@ fn catalog_named(s: &mut Session, catalog: &str) -> Rc<Relation> {
 /// The row of a catalog whose columns have some texts.
 fn values(s: &mut Session, relation: &Relation, fields: &[Option<String>]) -> Row {
     let desc = &relation.desc;
-    // The values of `pg_statistic` are of the type its operator says, and the histogram of the bounds has none.
+    // The values of `pg_statistic` are of the type of the column, or of the one its operator says for the elements and for
+    // the expressions.
     let element = |s: &mut Session, i: usize| -> Oid {
         let slot = i as i16 + 1 - pg_statistic::STAVALUES1;
         let field = |first: i16| fields[(first + slot) as usize - 1].clone().unwrap_or_default();
-        if field(pg_statistic::STAKIND1) == BOUNDS_HISTOGRAM {
-            return t::INT4RANGEOID;
+        let kind = field(pg_statistic::STAKIND1);
+        if kind == LENGTH_HISTOGRAM {
+            return t::FLOAT8OID;
+        }
+        let whole = [VALUES, HISTOGRAM, BOUNDS_HISTOGRAM].contains(&kind.as_str());
+        let of_field = |n: i16| fields[n as usize - 1].clone().unwrap_or_default();
+        let key = [
+            super::oid(&of_field(pg_statistic::STARELID)).into(),
+            Datum::Int2(of_field(pg_statistic::STAATTNUM).parse().expect("a column")),
+        ];
+        if whole && let Some(column) = s.lookup(CacheId::Attnum, &key).expect("the columns") {
+            let of = column.oid(teseladb_rel_core::ids::pg_attribute::ATTTYPID).expect("its type");
+            // The bounds of several ranges are those of one that covers them.
+            return if of == t::INT4MULTIRANGEOID { t::INT4RANGEOID } else { of };
         }
         let op = super::oid(&field(pg_statistic::STAOP1));
         let op = s.need(CacheId::Operoid, &[op.into()]).expect("the operator");
@@ -156,6 +176,11 @@ fn values(s: &mut Session, relation: &Relation, fields: &[Option<String>]) -> Ro
     Row(values)
 }
 
+fn read(s: &mut Session, of: Oid, text: &str) -> Datum {
+    let value = teseladb_rel_types::input::read(s, text, of, -1).expect("its function");
+    value.expect("a value").expect("one that is not null")
+}
+
 /// A value from its text. What nobody reads in these tests is left empty.
 fn datum(s: &mut Session, of: Oid, text: &str) -> Datum {
     let number = || text.parse::<i64>().unwrap_or_else(|_| panic!("{text:?} is not of {of}"));
@@ -163,7 +188,7 @@ fn datum(s: &mut Session, of: Oid, text: &str) -> Datum {
         t::BOOLOID => Datum::Bool(text.starts_with('t')),
         t::CHAROID => Datum::Char(text.bytes().next().unwrap_or(0)),
         t::INT2OID => Datum::Int2(number() as i16),
-        t::INT4OID | t::DATEOID => Datum::Int4(number() as i32),
+        t::INT4OID => Datum::Int4(number() as i32),
         t::INT8OID => Datum::Int8(number()),
         t::FLOAT4OID => Datum::Float4(text.parse().expect("a number")),
         t::FLOAT8OID => Datum::Float8(text.parse().expect("a number")),
@@ -179,13 +204,30 @@ fn datum(s: &mut Session, of: Oid, text: &str) -> Datum {
         t::OIDARRAYOID => array(s, t::OIDOID, text),
         t::TEXTARRAYOID => array(s, t::TEXTOID, text),
         t::CHARARRAYOID => array(s, t::CHAROID, text),
-        t::INETOID | t::INT4RANGEOID | t::BYTEAOID | t::INT4ARRAYOID | t::JSONBOID => {
-            let value = teseladb_rel_types::input::read(s, text, of, -1).expect("its function");
-            value.expect("a value").expect("one that is not null")
-        }
+        t::INETOID
+        | t::INT4RANGEOID
+        | t::DATERANGEOID
+        | t::NUMRANGEOID
+        | t::BYTEAOID
+        | t::INT4ARRAYOID
+        | t::MONEYARRAYOID
+        | t::JSONBOID
+        | t::DATEOID
+        | t::TIMESTAMPOID
+        | t::TIMESTAMPTZOID
+        | t::INTERVALOID
+        | t::TIMEOID
+        | t::TIMETZOID
+        | t::NUMERICOID
+        | t::UUIDOID
+        | t::MACADDROID
+        | t::MACADDR8OID
+        | t::MONEYOID
+        | t::VARBITOID => read(s, of, text),
         t::PG_NDISTINCTOID | t::PG_DEPENDENCIESOID | t::PG_MCV_LISTOID => {
             datum(s, t::BYTEAOID, text)
         }
+        _ if s.type_info(of).expect("the type").kind == t::TYPTYPE_ENUM => read(s, of, text),
         _ => Datum::from(text.as_bytes().to_vec()),
     }
 }

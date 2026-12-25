@@ -42,6 +42,16 @@ impl Exec {
             return Ok(Flow::Return);
         }
         let is_scalar = var.is_some_and(|v| matches!(function.slots[v], Slot::Scalar(_)));
+        if self.trigger.is_some()
+            && let Some(var) = var
+            && let Value::Record(rec) = &self.values[var]
+        {
+            // Whoever fired the trigger takes the row as the variable has it.
+            self.returned = rec.clone().filter(|rec| rec.row.is_some());
+            self.result = Val::null();
+            return Ok(Flow::Return);
+        }
+        self.returned = None;
         self.result = match (var, value) {
             (Some(var), _) => self.read(s, var)?,
             (None, Some(value)) => self.eval(s, value)?,

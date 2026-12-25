@@ -13,6 +13,52 @@ pub struct SqlRecord {
     pub undone: Undone,
     /// Set by `PREPARE TRANSACTION`: the transaction waits for its end without a session, and never counts as abandoned.
     pub prepared: Option<Prepared>,
+    /// The last attempt to end it once it is prepared.
+    pub attempt: Option<Attempt>,
+}
+
+/// How many orders the writes of an attempt have.
+pub const ATTEMPT_ORDERS: u32 = 1 << 10;
+
+/// An attempt to commit a prepared transaction that has to write something first. What it writes has orders of its own, so
+/// that it goes away without touching what another attempt wrote (`spec/tla/PreparedSchema.tla`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attempt {
+    /// Its number, from 1.
+    pub number: u32,
+    /// Who makes it: a request sent twice begins one attempt.
+    pub by: u128,
+    /// Whether it goes on. One that was undone cannot commit.
+    pub open: bool,
+}
+
+impl SqlRecord {
+    /// The orders of the writes of an attempt, `None` when there are none left.
+    #[must_use]
+    pub fn orders_of(&self, number: u32) -> Option<(u32, u32)> {
+        let first = self.prepared.as_ref()?.next;
+        let from = number.checked_sub(1)?.checked_mul(ATTEMPT_ORDERS)?.checked_add(first)?;
+        Some((from, from.checked_add(ATTEMPT_ORDERS)?))
+    }
+
+    /// The attempt in course.
+    #[must_use]
+    pub fn trying(&self) -> Option<Attempt> {
+        self.attempt.filter(|a| a.open)
+    }
+
+    /// Undoes the attempt in course: its orders are above every one undone before.
+    fn without_attempt(mut self) -> SqlRecord {
+        let Some(a) = self.trying() else { return self };
+        self.attempt = Some(Attempt { open: false, ..a });
+        if let Some((from, to)) = self.orders_of(a.number) {
+            match self.undone.last_mut() {
+                Some(last) if last.1 == from => last.1 = to,
+                _ => self.undone.push((from, to)),
+            }
+        }
+        self
+    }
 }
 
 /// A prepared transaction, as `pg_prepared_xacts` shows it.
@@ -28,6 +74,8 @@ pub struct Prepared {
     pub at: i64,
     /// What the relational layer keeps to end it: its table locks and its messages.
     pub state: Vec<u8>,
+    /// The first order that none of its writes has.
+    pub next: u32,
 }
 
 /// What a session asks of the record of its transaction.
@@ -69,10 +117,32 @@ pub enum RecordChange {
         /// Its name and its owner.
         prepared: Prepared,
     },
+    /// Begins an attempt to commit a prepared one, and undoes the one before.
+    Resume {
+        /// Who makes it.
+        by: u128,
+        /// The attempt in course that it may undo, which says nothing any more. With another one the record stays as it is.
+        over: Option<u32>,
+    },
+    /// Says that an attempt goes on, with what it wrote or is about to write.
+    Attempting {
+        /// Its number.
+        number: u32,
+        /// Intervals with its intents.
+        spans: Vec<Span>,
+    },
+    /// Undoes an attempt that said nothing for too long, or that gives up. It is in the record as the commit is: the first
+    /// of the two stands.
+    UndoAttempt {
+        /// Its number.
+        number: u32,
+    },
     /// Commits a prepared one.
     CommitPrepared {
         /// At this mark or above.
         ts: Hlc,
+        /// The attempt that wrote what it needed, if it needed something. It has to be the one in course.
+        attempt: Option<u32>,
     },
     /// Undoes it.
     Abort {
@@ -158,13 +228,60 @@ pub fn change(
             }
             // The mark a commit would take now: a later one can only be above, and what was read is not seen from then on.
             let would = end(RecordOp::Commit { ts, spans: spans.clone() })?.commit_ts;
-            let sql = Some(Box::new(SqlRecord { undone, prepared: Some(prepared) }));
+            let sql = Some(Box::new(SqlRecord { undone, prepared: Some(prepared), attempt: None }));
             let min_commit_ts = current.min_commit_ts.max(ts);
             let r = TxnRecord { sql, spans, min_commit_ts, heartbeat_ts: at, ..current };
             below(r, would, validated)
         }
-        RecordChange::CommitPrepared { ts } => {
+        RecordChange::Resume { .. }
+        | RecordChange::Attempting { .. }
+        | RecordChange::UndoAttempt { .. }
+            if !is_prepared =>
+        {
+            Err(Refused::Gone)
+        }
+        // It ended: the record says how.
+        RecordChange::Resume { .. }
+        | RecordChange::Attempting { .. }
+        | RecordChange::UndoAttempt { .. }
+            if current.status.is_final() =>
+        {
+            Ok(current)
+        }
+        RecordChange::Resume { by, over } => {
+            let last = sql.attempt;
+            let taken = sql.trying().is_some_and(|a| Some(a.number) != over);
+            if taken || last.is_some_and(|a| a.by == by) {
+                return Ok(current);
+            }
+            let number = last.map_or(1, |a| a.number + 1);
+            if sql.orders_of(number).is_none() {
+                return Err(Refused::Gone);
+            }
+            let attempt = Some(Attempt { number, by, open: true });
+            let sql = SqlRecord { attempt, ..sql.without_attempt() };
+            Ok(TxnRecord { sql: Some(Box::new(sql)), heartbeat_ts: at, ..current })
+        }
+        RecordChange::Attempting { number, spans } => {
+            if sql.trying().is_none_or(|a| a.number != number) {
+                return Ok(current);
+            }
+            let mut all = current.spans.clone();
+            all.extend(spans.into_iter().filter(|s| !current.spans.contains(s)));
+            Ok(TxnRecord { spans: all, heartbeat_ts: at, ..current })
+        }
+        RecordChange::UndoAttempt { number } => {
+            if sql.trying().is_none_or(|a| a.number != number) {
+                return Ok(current);
+            }
+            Ok(TxnRecord { sql: Some(Box::new(sql.without_attempt())), ..current })
+        }
+        RecordChange::CommitPrepared { ts, attempt } => {
             if !is_prepared {
+                return Err(Refused::Gone);
+            }
+            let trying = sql.trying().map(|a| a.number);
+            if current.status == TxnStatus::Pending && trying != attempt {
                 return Err(Refused::Gone);
             }
             Ok(end(RecordOp::Commit { ts, spans: current.spans })?)

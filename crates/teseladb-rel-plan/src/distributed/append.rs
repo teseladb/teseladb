@@ -12,7 +12,7 @@ use super::workers::{divisor, max_workers};
 use crate::info::path::{Path, PathKind};
 use crate::info::{PathId, Planner, RelId, Relids, RootId, State};
 use crate::path::append::{PART_OF_TUPLE, wanted_rows};
-use crate::path::cost::{cpu_tuple_cost, pgs};
+use crate::path::cost::{cpu_tuple_cost, disabled, pgs};
 use crate::path::make::{compare_costs, path};
 use crate::selfuncs::clamp_row_est;
 
@@ -118,7 +118,7 @@ fn append(
             return made;
         }
     }
-    made.disabled_nodes = i32::from(p.st[rel].pgs_mask & pgs::APPEND == 0);
+    made.disabled_nodes = disabled(p.st, rel, pgs::APPEND);
     let shared = divisor(p.s, workers);
     for (i, sub) in subpaths.iter().map(|id| &p.st[*id]).enumerate() {
         made.disabled_nodes += sub.disabled_nodes;

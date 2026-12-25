@@ -372,7 +372,7 @@ impl Changes {
         let table = Table::open(&mut past.s, table, &kv, at)?;
         let how = table.rel.row.char(pg_class::RELREPLIDENT)?;
         let identity = identity(&mut past.s, &table.rel)?;
-        let reader = Reader { table, kv, at, columns: None };
+        let reader = Reader { table, kv, at, columns: None, division: None };
         Ok(Source { reader, full: how == pg_class::REPLICA_IDENTITY_FULL, identity })
     }
 

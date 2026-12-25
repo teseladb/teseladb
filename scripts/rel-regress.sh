@@ -38,12 +38,14 @@ fi
 source "$environment"
 export PG_ABS_SRCDIR=$battery PG_ABS_BUILDDIR=$results PG_LIBDIR=$battery/lib PG_DLSUFFIX=.so
 mkdir -p "$results/results"
+# The files read `data` and write `results` from where the client runs, which is never the folder of the battery.
+[[ ! -d $battery/data ]] || ln -sfn "$battery/data" "$results/data"
 
 failed=0
 for name in "${names[@]}"; do
   out=$results/$name.out
   [[ -f $battery/sql/$name.sql ]] || { echo "rel-regress: there is no file $name" >&2; exit 2; }
-  (cd "$battery" && "${TESELADB_REL_DRIVER:-psql}" -X -a -q -d "$TESELADB_REL_URL" -v HIDE_TABLEAM=on -v HIDE_TOAST_COMPRESSION=on \
+  (cd "$results" && "${TESELADB_REL_DRIVER:-psql}" -X -a -q -d "$TESELADB_REL_URL" -v HIDE_TABLEAM=on -v HIDE_TOAST_COMPRESSION=on \
     <"$battery/sql/$name.sql") >"$out" 2>&1 || true
   best=
   for expected in "$battery/expected/$name.out" "$battery/expected/$name"_[0-9].out; do

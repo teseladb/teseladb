@@ -167,12 +167,26 @@ pub fn check(index: &Index) -> SqlResult<()> {
     column.check(class)
 }
 
-/// Says that an index whose method makes groups has fewer rows than groups.
-pub fn note_little_data(s: &mut Session, reader: &Reader, index: &Index) -> SqlResult<()> {
+/// In how many groups an index has its rows, if its method makes them.
+fn groups(index: &Index) -> SqlResult<Option<i32>> {
     let (_, column) = parts(index)?;
     let named = |name| column.method.options.iter().position(|o| Some(o.name) == name);
-    let groups = named(column.method.groups).and_then(|at| column.options.get(at).copied());
-    let Some(groups) = groups else { return Ok(()) };
+    Ok(named(column.method.groups).and_then(|at| column.options.get(at).copied()))
+}
+
+fn little_data(s: &mut Session, index: &Index) -> SqlResult<()> {
+    let text = format!("{} index created with little data", parts(index)?.1.method.name);
+    s.notice(
+        SqlError::notice(text)
+            .detail("This will cause low recall.")
+            .hint("Drop the index until the table has more data."),
+    );
+    Ok(())
+}
+
+/// Says that an index whose method makes groups has fewer rows than groups.
+pub fn note_little_data(s: &mut Session, reader: &Reader, index: &Index) -> SqlResult<()> {
+    let Some(groups) = groups(index)? else { return Ok(()) };
     let span = Span::prefix(reader.table.space.part(index.part));
     let opts = ScanOpts { limit: groups as u64, ..ScanOpts::default() };
     let mut cursor = reader.kv.borrow_mut().scan(span, reader.at.seeing(See::Latest), opts)?;
@@ -180,15 +194,12 @@ pub fn note_little_data(s: &mut Session, reader: &Reader, index: &Index) -> SqlR
     while rows < groups && cursor.next()?.is_some() {
         rows += 1;
     }
-    if rows < groups {
-        let text = format!("{} index created with little data", column.method.name);
-        s.notice(
-            SqlError::notice(text)
-                .detail("This will cause low recall.")
-                .hint("Drop the index until the table has more data."),
-        );
-    }
-    Ok(())
+    if rows < groups { little_data(s, index) } else { Ok(()) }
+}
+
+/// The same of an index that has just been left without rows.
+pub fn note_no_data(s: &mut Session, index: &Index) -> SqlResult<()> {
+    if groups(index)?.is_some_and(|groups| groups > 0) { little_data(s, index) } else { Ok(()) }
 }
 
 /// The entry of a row, if it has one.

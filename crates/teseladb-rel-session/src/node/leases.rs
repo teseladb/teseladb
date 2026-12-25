@@ -1,8 +1,8 @@
 //! The leases of the versions of the schema, kept in a table of the cluster (031 FR-003, 036 FR-009), and the numbers
 //! that the nodes reserve.
 //!
-//! A lease is written first and the version is read again after: whoever changes the schema looks at the leases after
-//! closing the database, so that either it finds the lease or who asked for it finds the database closed.
+//! A lease is written first and the version is read again after: a lease is only of use once it was there while its version
+//! was still the committed one, so that the change after the next one finds it.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -10,7 +10,8 @@ use std::rc::Rc;
 use teseladb_range::host::{Reply, TxnOp};
 use teseladb_range::rows::sequence::Options;
 use teseladb_range::rows::{RowOp, RowReply};
-use teseladb_rel_catalog::lease::{Host, Lease, Leases, MAX_SKEW, TTL};
+use teseladb_rel_catalog::lease::{Host, Lease, Leases, MAX_SKEW, TTL, Versions};
+use teseladb_rel_catalog::syscache::prepared_change;
 use teseladb_rel_core::services::SchemaInUse;
 use teseladb_rel_core::{HashMap, Oid, Session, SqlError, SqlResult};
 use teseladb_rel_store::kv::{Expect, KvSource, KvWrite, ReadAt, See, WriteBatch};
@@ -28,7 +29,6 @@ pub const TABLE: u32 = 0xFFFF_FFF0;
 #[repr(u8)]
 pub(crate) enum Part {
     Version = 1,
-    Closed = 2,
     Lease = 3,
     /// The numbers of the transactions.
     Xids = 4,
@@ -126,6 +126,8 @@ pub trait Leased {
     fn all_newest(&self, s: &mut Session, database: Oid) -> SqlResult<bool>;
     /// Gives back the versions the statement worked at: from here on it reads the newest one.
     fn leave(&self, s: &mut Session, database: Oid) -> SqlResult<()>;
+    /// Moves the version of a database in the transaction of the session, once nobody works at an older one.
+    fn change(&self, s: &mut Session, database: Oid) -> SqlResult<()>;
 }
 
 /// The leases of a core with where they are kept.
@@ -154,7 +156,7 @@ impl CoreLeases {
         let version = self.host.committed(s, database)?;
         let until = s.env().now() + TTL;
         self.told.borrow_mut().insert(database, (version, until));
-        self.leases.leave(s, database, true)
+        self.leases.leave(s, database)
     }
 
     /// Renews the leases, and gives back those that a statement may have asked for between the notice of a change and its
@@ -167,7 +169,7 @@ impl CoreLeases {
         let told: Vec<_> = self.told.borrow().iter().map(|(d, t)| (*d, *t)).collect();
         for (database, (version, until)) in told {
             let changed = self.host.committed(s, database)? != version;
-            self.leases.leave(s, database, true)?;
+            self.leases.leave(s, database)?;
             if changed || s.env().now() > until {
                 self.told.borrow_mut().remove(&database);
             }
@@ -200,7 +202,11 @@ impl Leased for CoreLeases {
     fn leave(&self, s: &mut Session, database: Oid) -> SqlResult<()> {
         self.leases.end(s)?;
         self.leases.start(s);
-        self.leases.leave(s, database, true)
+        self.leases.leave(s, database)
+    }
+
+    fn change(&self, s: &mut Session, database: Oid) -> SqlResult<()> {
+        self.leases.change(s, database)
     }
 
     fn all_newest(&self, s: &mut Session, database: Oid) -> SqlResult<bool> {
@@ -237,6 +243,20 @@ pub(crate) fn end(s: &mut Session) -> SqlResult<()> {
 /// Before what it did commits.
 pub(crate) fn check(s: &mut Session) -> SqlResult<()> {
     s.slot::<Slot>().0.clone().map_or(Ok(()), |leases| leases.check(s))
+}
+
+/// Ends a prepared transaction that changed the schema: its version moves with its commit.
+pub(crate) fn end_prepared(s: &mut Session, left: &[u8], commits: bool) -> SqlResult<()> {
+    if !commits {
+        return Ok(());
+    }
+    let leases = s.slot::<Slot>().0.clone();
+    let leases = leases.ok_or_else(|| SqlError::internal("a session without its leases"))?;
+    prepared_change(left)?.into_iter().try_for_each(|database| {
+        // This session may have read nothing of it since others changed it, and its core have an older version.
+        leases.leave(s, database)?;
+        leases.change(s, database)
+    })
 }
 
 /// The statement has the lock of a table: if the schema changed since it took its versions, or is about to, it leaves them.
@@ -321,29 +341,17 @@ impl ClusterLeases {
         let value = value.map(|n| n.to_be_bytes().to_vec());
         shared::put(&self.cluster, key, value, Wants::Any).map(drop)
     }
-
-    fn is_closed(&self, s: &mut Session, database: Oid) -> SqlResult<bool> {
-        let until = self.one(Part::Closed, database)?;
-        Ok(until.is_some_and(|at| at.cast_signed() > s.env().now()))
-    }
 }
 
 impl Host for ClusterLeases {
-    fn lease(&self, s: &mut Session, database: Oid, expiry: i64) -> SqlResult<Option<u64>> {
+    fn lease(&self, s: &mut Session, database: Oid, expiry: i64) -> SqlResult<u64> {
         loop {
-            if self.is_closed(s, database)? {
-                return Ok(None);
-            }
             let version = self.committed(s, database)?;
             self.put(self.lease_key(database, version), Some(expiry.cast_unsigned()))?;
-            let closed = self.is_closed(s, database)?;
-            if !closed && self.committed(s, database)? == version {
-                return Ok(Some(version));
+            if self.committed(s, database)? == version {
+                return Ok(version);
             }
             self.release(s, database, version)?;
-            if closed {
-                return Ok(None);
-            }
         }
     }
 
@@ -380,14 +388,6 @@ impl Host for ClusterLeases {
 
     fn committed(&self, _: &mut Session, database: Oid) -> SqlResult<u64> {
         Ok(self.one(Part::Version, database)?.unwrap_or(0))
-    }
-
-    fn close(&self, _: &mut Session, database: Oid, until: i64) -> SqlResult<()> {
-        self.put(self.key(Part::Closed, database, &[]), Some(until.cast_unsigned()))
-    }
-
-    fn open(&self, _: &mut Session, database: Oid) -> SqlResult<()> {
-        self.put(self.key(Part::Closed, database, &[]), None)
     }
 
     fn advance(&self, s: &mut Session, database: Oid, from: u64) -> SqlResult<bool> {

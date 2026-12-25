@@ -9,7 +9,6 @@ use teseladb_rel_core::{Oid, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::{AggSplit, Aggref, CaseExpr, Const, Node, ParamKind, Var};
 use teseladb_rel_parse::analyze::build::strip_implicit_coercions;
 use teseladb_rel_plan::info::clause::PathKey;
-use teseladb_rel_plan::info::rel::RelKind;
 use teseladb_rel_plan::info::target::entry;
 use teseladb_rel_plan::info::{EcId, EmId, Planner, RelId, Relids, RinfoId, RootId};
 use teseladb_rel_plan::path::equivclass::members_for;
@@ -17,7 +16,7 @@ use teseladb_rel_plan::util::clauses::contain_mutable_functions;
 use teseladb_rel_plan::util::expr::expr_type;
 use teseladb_rel_plan::util::typcache::type_ops;
 
-use super::super::info::{info, scanned};
+use super::super::info::{info, is_upper, scanned};
 use super::super::shippable::Shippable;
 
 /// `ctid`.
@@ -309,7 +308,7 @@ pub(super) fn sorted_by(reference: u32, list: &[Node]) -> SqlResult<&Node> {
 /// `is_foreign_expr`: whether an expression can be worked out there.
 pub fn is_safe(p: &mut Planner<'_>, rel: RelId, expr: &Node) -> SqlResult<bool> {
     let (kept, relids) = (info(p, rel)?, scanned(p, rel)?);
-    let is_upper = p.st[rel].kind == RelKind::Upper;
+    let is_upper = is_upper(p, rel);
     let mut walker = Walker { s: p.s, relids: &relids, is_upper, shippable: &kept.shippable };
     let mut all = Collated::default();
     if !walker.node(expr, &mut all, None)? || all.from == From::Here {

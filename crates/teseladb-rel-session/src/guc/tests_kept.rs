@@ -317,6 +317,57 @@ fn started_with(settings: &[(&str, &str)], used: Option<usize>) -> (Client, SqlR
     (c, result)
 }
 
+/// Where the value of a variable comes from, and whether it is the one it goes back to.
+fn origin(s: &mut Session, name: &str) -> (&'static str, bool) {
+    let v = state::find(s, name).expect("a variable");
+    let (now, reset) = (state::current(s, &v), state::reset_value(s, &v));
+    (now.source.name(), now.value == reset.value)
+}
+
+#[test]
+fn the_banks_of_the_other_crates_have_the_starting_values() {
+    let mut all: Vec<_> =
+        super::boot_values().iter().map(|(name, value)| format!("{name}={value}\n")).collect();
+    all.sort();
+    let all = all.concat();
+    assert!(all == teseladb_rel_testkit::starting(), "starting.txt has to be:\n{all}");
+}
+
+#[test]
+fn a_cluster_starts_with_what_was_written_when_it_was_created() {
+    let mut c = client_with(FnTable::default());
+    let s = &mut c.kit.session;
+    c.port.zone.replace(Some("Europe/Madrid".to_owned()));
+    c.port.most.set(Some(900));
+    let written = vec![
+        ("max_connections".to_owned(), "50".to_owned()),
+        ("lc_time".to_owned(), "C".to_owned()),
+    ];
+    c.port.started.replace(written.clone());
+    c.port.reloaded.replace(written);
+    start_cluster(s).expect("the start");
+    // What a server of the reference shows after `initdb`.
+    for (name, value) in [
+        ("DateStyle", "ISO, MDY"),
+        ("TimeZone", "Europe/Madrid"),
+        ("default_text_search_config", "pg_catalog.english"),
+        ("lc_messages", "C.UTF-8"),
+        ("lc_monetary", "C.UTF-8"),
+        ("lc_numeric", "C.UTF-8"),
+        ("log_timezone", "Europe/Madrid"),
+        // Somebody wrote it later.
+        ("lc_time", "C"),
+    ] {
+        assert_eq!(shown(s, name), value, "{name}");
+        assert_eq!(origin(s, name), ("configuration file", true), "{name}");
+    }
+    // The limit is of each node.
+    assert_eq!(shown(s, "max_connections"), "900");
+    assert_eq!(origin(s, "max_connections"), ("command line", true));
+    assert_eq!(shown(s, "max_wal_size"), "1GB");
+    assert_eq!(origin(s, "max_wal_size"), ("default", true));
+}
+
 #[test]
 fn an_extension_checks_its_variables() {
     let (mut c, result) = started(&[("session_preload_libraries", "pg_trgm")]);

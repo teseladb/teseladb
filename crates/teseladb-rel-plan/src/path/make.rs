@@ -337,11 +337,15 @@ pub fn named_rows_scan(p: &mut Planner<'_>, root: RootId, rel: RelId) -> SqlResu
 }
 
 /// `create_resultscan_path`.
-pub fn result_scan(p: &mut Planner<'_>, root: RootId, rel: RelId) -> SqlResult<Path> {
+pub fn result_scan(
+    p: &mut Planner<'_>,
+    root: RootId,
+    rel: RelId,
+    outer: &Relids,
+) -> SqlResult<Path> {
     let target = p.st[rel].reltarget.clone();
-    let outer = p.st[rel].lateral_relids.clone();
     let mut path = path(p, rel, target, PathKind::Scan(PlainScan::Result));
-    path.param_info = baserel_param_info(p, root, rel, &outer)?;
+    path.param_info = baserel_param_info(p, root, rel, outer)?;
     cost_resultscan(p, root, &mut path)?;
     Ok(path)
 }
@@ -426,12 +430,12 @@ pub fn group_result(
     quals: Vec<Node>,
 ) -> SqlResult<Path> {
     let qual = cost_qual_eval(p.s, Some(&mut p.st.view(root)), &quals)?;
-    let once = target.cost.startup + qual.startup + qual.per_tuple;
-    let per_tuple = target.cost.per_tuple;
+    let qual = qual.startup + qual.per_tuple;
+    let of = target.cost;
     Ok(Path {
         rows: 1.0,
-        startup_cost: once,
-        total_cost: once + cpu_tuple_cost(p.s) + per_tuple,
+        startup_cost: of.startup + qual,
+        total_cost: of.startup + cpu_tuple_cost(p.s) + of.per_tuple + qual,
         ..path(p, rel, target, PathKind::GroupResult { quals })
     })
 }
@@ -477,7 +481,7 @@ pub fn projection(
     };
     let mut path = over(p, rel, subpath, target, PathKind::Projection { subpath, dummy });
     path.startup_cost += startup;
-    path.total_cost += startup + per_tuple * path.rows;
+    path.total_cost = path.total_cost + startup + per_tuple * path.rows;
     path
 }
 

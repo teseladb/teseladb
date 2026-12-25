@@ -54,7 +54,11 @@ pub(super) fn renumber_relation(
         r.parse = *query;
     }
     result?;
-    for node in &mut r.processed_tlist {
+    // What is known of the aggregates has its own copy of them.
+    let aggregates = r.agginfos.iter_mut().flat_map(|info| &mut info.aggrefs);
+    let states =
+        r.aggtransinfos.iter_mut().flat_map(|info| info.args.iter_mut().chain(&mut info.aggfilter));
+    for node in r.processed_tlist.iter_mut().chain(aggregates).chain(states) {
         change_var_nodes(node, from, to, 0)?;
     }
     for info in &mut r.append_rel_list {

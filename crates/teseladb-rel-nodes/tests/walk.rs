@@ -1,6 +1,9 @@
 //! What a walk over a tree goes through.
 
-use teseladb_rel_nodes::{Flow, JsonConstructorExpr, Node, ParamRef, Query, Visitor};
+use teseladb_rel_core::Oid;
+use teseladb_rel_nodes::{
+    Flow, JsonConstructorExpr, Node, OpExpr, ParamRef, Query, ScalarArrayOpExpr, Visitor,
+};
 
 struct Seen(Vec<&'static str>);
 
@@ -22,4 +25,16 @@ fn the_original_query_of_a_constructor_is_not_a_part_of_it() {
     let mut seen = Seen(Vec::new());
     let _ = seen.node(&made.into());
     assert_eq!(seen.0, ["JsonConstructorExpr", "ParamRef"]);
+}
+
+#[test]
+fn a_function_that_is_not_known_yet_does_not_make_two_conditions_differ() {
+    let of = |function: u32| OpExpr { opno: Oid(96), opfuncid: Oid(function), ..OpExpr::default() };
+    assert_eq!(of(65), of(0));
+    assert_eq!(of(0), of(65));
+    assert_ne!(of(65), of(66));
+    let list =
+        |hash: u32| ScalarArrayOpExpr { hashfuncid: Oid(hash), ..ScalarArrayOpExpr::default() };
+    assert_eq!(list(450), list(0));
+    assert_ne!(list(450), list(451));
 }

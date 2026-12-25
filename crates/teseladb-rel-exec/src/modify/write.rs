@@ -340,8 +340,7 @@ impl Writer {
         let rel = self.targets[at].rel.clone();
         let mut arbiters = None;
         if let Some(conflict) = &mut self.targets[at].conflict {
-            conflict.check_arbiters(s, &rel)?;
-            arbiters = Some(conflict.arbiters.clone());
+            arbiters = Some(conflict.refusing(s, &rel)?);
         }
         self.targets[at].check_overlaps(s, &row.row)?;
         loop {

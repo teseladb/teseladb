@@ -77,7 +77,7 @@ pub(super) fn fix_index_only(p: &mut Planner<'_>, n: &mut IndexOnlyScan, at: At)
     fix_list(p, &mut n.recheckqual, at, vars)?;
     fix_list(p, &mut n.indexqual, at.once(), Vars::Scan)?;
     fix_list(p, &mut n.indexorderby, at.once(), Vars::Scan)?;
-    fix_list(p, &mut n.indextlist, at, Vars::Scan)
+    fix_list(p, &mut n.indextlist, each, Vars::Scan)
 }
 
 /// `set_foreignscan_references`.

@@ -7,7 +7,7 @@ use teseladb_rel_core::index_support::{GistConsistent, PLACEHOLDER};
 use teseladb_rel_core::services::ScanKey;
 use teseladb_rel_core::{Datum, Session, SqlError, SqlResult};
 
-use super::function::{CONSISTENT, DECOMPRESS, DISTANCE};
+use super::function::{COMPRESS, CONSISTENT, DECOMPRESS, DISTANCE};
 use super::{Target, change, read_node};
 use crate::index::class::format;
 use crate::index::tree::search::{Candidate, Descend, Distance, Reached};
@@ -140,5 +140,14 @@ impl Descend for GistSearch {
             out.push((distances, reached));
         }
         Ok(())
+    }
+
+    fn is_lossy(&self, s: &mut Session, values: Vec<Option<Datum>>) -> SqlResult<bool> {
+        let mut keys = Vec::with_capacity(values.len());
+        for (class, value) in self.index.classes.iter().zip(values) {
+            let key = value.map(|v| change(s, class, COMPRESS, v, true)).transpose()?;
+            keys.push(key.map(|k| change(s, class, DECOMPRESS, k, false)).transpose()?);
+        }
+        Ok(self.distances(s, &keys, true)?.1)
     }
 }

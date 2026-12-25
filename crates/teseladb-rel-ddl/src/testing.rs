@@ -18,9 +18,7 @@ use teseladb_rel_catalog::lsyscache::get_type;
 use teseladb_rel_core::error::Severity;
 use teseladb_rel_core::{FnTable, Oid, Row, Services, Session, SqlError, SqlResult, TupleDesc};
 use teseladb_rel_lang::utility::Command;
-use teseladb_rel_nodes::hooks::{
-    CommandTag, ExpressionFacts, SettingName, Settings, WrittenNumbers,
-};
+use teseladb_rel_nodes::hooks::{CommandTag, ExpressionFacts, SettingName, WrittenNumbers};
 use teseladb_rel_nodes::pipeline::{Collect, ParamTypes, Params, Pipeline, TopLevel};
 use teseladb_rel_nodes::{CmdType, Node, PlannedStmt};
 use teseladb_rel_plan::util::clauses::check_functions;
@@ -52,10 +50,7 @@ pub(crate) fn kit() -> Kit {
         env: s.env(),
         spi: teseladb_rel_exec::spi(),
     };
-    let (user, database) = (s.user, s.database);
-    let variables = *kit.session.slot::<Settings>();
-    kit.session = Session::new(services, Rc::new(functions), user, database);
-    *kit.session.slot::<Settings>() = variables;
+    kit.session = teseladb_rel_testkit::session(services, Rc::new(functions), s.user, s.database);
     teseladb_rel_types::prepare(&mut kit.session);
     teseladb_rel_data::prepare(&mut kit.session);
     teseladb_rel_parse::prepare(&mut kit.session);

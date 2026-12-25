@@ -11,7 +11,6 @@ use super::{Host, Lease};
 struct Database {
     version: u64,
     leases: Vec<Lease>,
-    closed: i64,
     notices: u64,
 }
 
@@ -48,17 +47,13 @@ impl MemoryHost {
 }
 
 impl Host for MemoryHost {
-    fn lease(&self, s: &mut Session, database: Oid, expiry: i64) -> SqlResult<Option<u64>> {
-        let now = s.env().now();
+    fn lease(&self, _: &mut Session, database: Oid, expiry: i64) -> SqlResult<u64> {
         let holder = self.holder;
         Ok(self.with(database, |d| {
-            if d.closed > now {
-                return None;
-            }
             let version = d.version;
             d.leases.retain(|l| (l.holder, l.version) != (holder, version));
             d.leases.push(Lease { holder, version, expiry });
-            Some(version)
+            version
         }))
     }
 
@@ -86,21 +81,11 @@ impl Host for MemoryHost {
         Ok(self.with(database, |d| d.version))
     }
 
-    fn close(&self, _: &mut Session, database: Oid, until: i64) -> SqlResult<()> {
-        self.with(database, |d| d.closed = until);
-        Ok(())
-    }
-
-    fn open(&self, _: &mut Session, database: Oid) -> SqlResult<()> {
-        self.with(database, |d| d.closed = 0);
-        Ok(())
-    }
-
     fn advance(&self, _: &mut Session, database: Oid, from: u64) -> SqlResult<bool> {
         Ok(self.with(database, |d| {
             let same = d.version == from;
             if same {
-                (d.version, d.closed) = (from + 1, 0);
+                d.version = from + 1;
             }
             same
         }))

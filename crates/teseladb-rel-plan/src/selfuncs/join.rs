@@ -1,7 +1,7 @@
 //! Translated from utils/adt/selfuncs.c of the reference (see NOTICE): what part of the pairs of rows a condition of a join
 //! keeps, and what the merge and the hash join ask of the statistics.
 
-use teseladb_rel_core::ids::{pg_am, pg_statistic};
+use teseladb_rel_core::ids::pg_statistic;
 use teseladb_rel_core::{Datum, FnCall, HashMap, Oid, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::{CompareType, JoinType, Node};
 
@@ -13,8 +13,10 @@ use crate::info::{Planner, RelId, Relids, RinfoId, RootId, State};
 use crate::plan::deconstruct::two_args;
 use crate::stats::slot::{SLOT_NUMBERS, SLOT_VALUES, StatsSlot, stats_slot};
 use crate::util::catalog::{negator, opcode};
-use crate::util::opfamily::{members_of, place_in_family};
-use crate::util::typcache::{opfamily_member, opfamily_proc};
+use crate::util::expr::expr_type;
+use crate::util::opfamily::place_in_family;
+use crate::util::saop::op_hash_functions;
+use crate::util::typcache::opfamily_member;
 
 /// The function `eqjoinsel`.
 pub fn eqjoinsel(s: &mut Session, call: &mut FnCall<'_>) -> SqlResult<Option<Datum>> {
@@ -101,7 +103,11 @@ fn equality(p: &mut Planner<'_>, e: &EstimateArgs, operator: Oid) -> SqlResult<f
     let known = both.is_some();
     let (a, b) = both.unwrap_or_default();
     let (left, right) = (Side::of(p, &left, a)?, Side::of(p, &right, b)?);
-    let with = Equality { operator, function, collation: e.collation };
+    let mut with = Equality { function, collation: e.collation, hashes: None };
+    if left.common.values.len() + right.common.values.len() >= HASH_THRESHOLD {
+        let input = expr_type(p.s, e.args.first().unwrap_or(&Node::Null))?;
+        with.hashes = op_hash_functions(p.s, operator, input)?;
+    }
     let count = right.common.values.len();
     let matches = known.then(|| with.matches(p, &left.common, &right.common, count)).transpose()?;
     let inner = selectivity_inner(&left, &right, matches.as_ref());
@@ -197,12 +203,16 @@ fn selectivity_semi(
     Ok(matched + if known { part(m.count as f64) } else { 0.5 } * uncertain)
 }
 
+/// How many common values both sides need for them to be looked for by their hashes.
+const HASH_THRESHOLD: usize = 200;
+
 /// An operator that says whether two values are equal.
 #[derive(Clone, Copy)]
 struct Equality {
-    operator: Oid,
     function: Oid,
     collation: Oid,
+    /// The functions that hash its two sides, when there are many values and they can be hashed.
+    hashes: Option<(Oid, Oid)>,
 }
 
 impl Equality {
@@ -234,19 +244,12 @@ impl Equality {
         right: (&[Datum], &[f32]),
         turned: bool,
     ) -> SqlResult<Matches> {
-        const HASH_THRESHOLD: usize = 200;
         let mut found = Matches {
             left: vec![false; left.0.len()],
             right: vec![false; right.0.len()],
             ..Matches::default()
         };
-        let mut hashes = None;
-        if left.0.len() + right.0.len() >= HASH_THRESHOLD {
-            hashes = self.hash_functions(p.s)?;
-        }
-        if turned {
-            hashes = hashes.map(|(a, b)| (b, a));
-        }
+        let hashes = if turned { self.hashes.map(|(a, b)| (b, a)) } else { self.hashes };
         let mut buckets: HashMap<u32, Vec<usize>> = HashMap::default();
         if let Some((_, of_right)) = hashes {
             for (at, value) in right.0.iter().enumerate() {
@@ -282,21 +285,6 @@ impl Equality {
     fn hash(self, s: &mut Session, function: Oid, value: &Datum) -> SqlResult<u32> {
         let hash = s.call(function, self.collation, &[Some(value.clone())])?;
         hash.map_or(Ok(0), |h| h.as_i32().map(|h| h as u32))
-    }
-
-    /// `get_op_hash_functions`.
-    fn hash_functions(self, s: &mut Session) -> SqlResult<Option<(Oid, Oid)>> {
-        for m in members_of(s, self.operator)? {
-            if m.method != pg_am::HASH_AM_OID || m.strategy != 1 {
-                continue;
-            }
-            let left = opfamily_proc(s, m.family, m.left, m.left, 1)?;
-            let right = opfamily_proc(s, m.family, m.right, m.right, 1)?;
-            if left.is_valid() && right.is_valid() {
-                return Ok(Some((left, right)));
-            }
-        }
-        Ok(None)
     }
 }
 
@@ -492,7 +480,7 @@ pub fn hash_bucket_stats(
         return Ok((common, common.max(0.1)));
     }
     if let Some(rel) = vardata.rel.filter(|_| tuples > 0.0) {
-        distinct = clamp_row_est(distinct * p.st[rel].rows / tuples);
+        distinct = clamp_row_est(distinct * (p.st[rel].rows / tuples));
     }
     Ok((common, (1.0 / distinct.min(buckets)).max(common)))
 }

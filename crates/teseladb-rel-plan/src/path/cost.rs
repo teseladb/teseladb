@@ -1,7 +1,8 @@
 //! Translated from optimizer/path/costsize.c of the reference (see NOTICE): what a path costs. Here are the scans and the
 //! sort.
 
-use teseladb_rel_core::{Session, SqlResult};
+use teseladb_rel_core::ids::{pg_database, pg_tablespace};
+use teseladb_rel_core::{CacheId, Oid, Session, SqlResult};
 use teseladb_rel_nodes::Node;
 
 use super::clausesel::{Within, clauselist_selectivity};
@@ -13,6 +14,7 @@ use crate::selfuncs::clamp_row_est;
 use crate::selfuncs::groups::estimate_num_groups;
 use crate::selfuncs::variable::DEFAULT_NUM_DISTINCT;
 use crate::util::cost::{QualCost, cost_qual_eval, cpu_operator_cost, estimate_array_length};
+use crate::util::plancat::read_options;
 use crate::util::restrict::rinfos_cost;
 use crate::util::var::pull_varnos;
 use crate::util::width::ROW_HEADER;
@@ -54,6 +56,41 @@ pub fn random_page_cost(s: &Session) -> f64 {
     s.guc.real("random_page_cost", 4.0)
 }
 
+/// `get_tablespace_page_costs`: what reading a page of a tablespace costs in any place and after the one before it. 0 is the
+/// tablespace of the database.
+pub fn page_costs(p: &mut Planner<'_>, tablespace: Oid) -> SqlResult<(f64, f64)> {
+    if let Some(known) = p.st.glob.page_costs.get(&tablespace) {
+        return Ok(*known);
+    }
+    let mut of = tablespace;
+    if !of.is_valid() {
+        let database = p.s.database;
+        if let Some(row) = p.s.lookup(CacheId::Databaseoid, &[database.into()])? {
+            of = row.oid(pg_database::DATTABLESPACE)?;
+        }
+    }
+    let row = p.s.lookup(CacheId::Tablespaceoid, &[of.into()])?;
+    let options = match row.as_ref().and_then(|row| row.get(pg_tablespace::SPCOPTIONS)) {
+        Some(given) => read_options(given)?,
+        None => Vec::new(),
+    };
+    let option = |name: &str| {
+        let (_, value) = options.iter().find(|(given, _)| given == name)?;
+        value.parse::<f64>().ok().filter(|cost| *cost >= 0.0)
+    };
+    let random = option("random_page_cost").unwrap_or_else(|| random_page_cost(p.s));
+    let sequential = option("seq_page_cost").unwrap_or_else(|| seq_page_cost(p.s));
+    p.st.glob.page_costs.insert(tablespace, (random, sequential));
+    Ok((random, sequential))
+}
+
+/// The logarithm in base 2 as the reference works it out, so that two costs that are the same there are the same here.
+pub fn log2(n: f64) -> f64 {
+    /// 0.693147180559945, not the nearest number to the logarithm of 2.
+    const LN_2: f64 = 693_147_180_559_945.0 / 1.0e15;
+    n.ln() / LN_2
+}
+
 /// `cpu_tuple_cost`.
 pub fn cpu_tuple_cost(s: &Session) -> f64 {
     s.guc.real("cpu_tuple_cost", 0.01)
@@ -70,7 +107,7 @@ pub fn work_mem(s: &Session) -> f64 {
 }
 
 /// 1 when some of the bits are not wanted, which is what `disabled_nodes` counts.
-pub(super) fn disabled(st: &State, rel: RelId, mask: u64) -> i32 {
+pub(crate) fn disabled(st: &State, rel: RelId, mask: u64) -> i32 {
     i32::from(st[rel].pgs_mask & mask != mask)
 }
 
@@ -124,6 +161,7 @@ pub fn cost_scan(
     let qual = restriction_cost(p, root, path)?;
     let target = path.target.cost;
     let startup = qual.startup + target.startup;
+    let (_, sequential) = page_costs(p, p.st[path.parent].reltablespace)?;
     let mut cpu = (cpu_tuple_cost(p.s) + qual.per_tuple) * tuples + target.per_tuple * path.rows;
     // Every range is asked, whatever it sends.
     let network = p.st.glob.network;
@@ -131,7 +169,7 @@ pub fn cost_scan(
     share(p.s, path, &mut cpu);
     path.disabled_nodes = not_wanted(p.st, path, pgs::SEQSCAN);
     path.startup_cost = startup;
-    path.total_cost = startup + cpu + seq_page_cost(p.s) * pages;
+    path.total_cost = startup + cpu + sequential * pages;
     Ok(())
 }
 
@@ -149,7 +187,8 @@ pub fn cost_tidrangescan(
     let pages = (part * p.st[rel].pages).ceil().max(1.0);
     let tuples = part * p.st[rel].tuples;
     let own = rinfos_cost(p, root, quals)?;
-    let disk = random_page_cost(p.s) + seq_page_cost(p.s) * (pages - 1.0);
+    let (random, sequential) = page_costs(p, p.st[rel].reltablespace)?;
+    let disk = random + sequential * (pages - 1.0);
     let qual = restriction_cost(p, root, path)?;
     let target = path.target.cost;
     let mut cpu = (cpu_tuple_cost(p.s) + qual.per_tuple - own.per_tuple) * tuples;
@@ -168,7 +207,7 @@ pub fn cost_valuesscan(p: &mut Planner<'_>, root: RootId, path: &mut Path) -> Sq
     let qual = restriction_cost(p, root, path)?;
     let target = path.target.cost;
     // Working out a list of values is charged as an operator.
-    let cpu = cpu_operator_cost(p.s) + cpu_tuple_cost(p.s) + qual.per_tuple;
+    let cpu = cpu_operator_cost(p.s) + (cpu_tuple_cost(p.s) + qual.per_tuple);
     path.disabled_nodes = disabled(p.st, path.parent, pgs::CONSIDER_NONPARTIAL);
     path.startup_cost = qual.startup + target.startup;
     path.total_cost = path.startup_cost + cpu * tuples + target.per_tuple * path.rows;
@@ -297,7 +336,8 @@ pub fn cost_tidscan(
     let target = path.target.cost;
     // The conditions of the place are worked out once and not for each row.
     let per_tuple = cpu_tuple_cost(p.s) + qual.per_tuple - tid.per_tuple;
-    let run = random_page_cost(p.s) * count + per_tuple * count + target.per_tuple * path.rows;
+    let (random, _) = page_costs(p, p.st[path.parent].reltablespace)?;
+    let run = random * count + per_tuple * count + target.per_tuple * path.rows;
     path.disabled_nodes = disabled(p.st, path.parent, pgs::CONSIDER_NONPARTIAL);
     path.startup_cost = qual.startup + tid.per_tuple + target.startup;
     path.total_cost = path.startup_cost + run;
@@ -335,7 +375,7 @@ pub fn cost_index(
     path.rows = scan_rows(p.st, path);
     let mask = if only { pgs::INDEXONLYSCAN } else { pgs::INDEXSCAN };
     let fetched = clamp_row_est(cost.selectivity * tuples);
-    let (random, sequential) = (random_page_cost(p.s), seq_page_cost(p.s));
+    let (random, sequential) = page_costs(p, p.st[path.parent].reltablespace)?;
     // An index that is enough reads only the pages not everyone sees.
     let read = |n: f64| if only { (n * (1.0 - seen)).ceil() } else { n };
     let least = (cost.selectivity * pages).ceil();
@@ -377,7 +417,7 @@ pub fn cost_index(
     cpu += p.st.glob.network.pages(fetched * pages / tuples.max(1.0));
     cpu += target.per_tuple * path.rows;
     share(p.s, path, &mut cpu);
-    let run = cost.total - cost.startup + max_io + squared * (min_io - max_io) + cpu;
+    let run = cost.total - cost.startup + (max_io + squared * (min_io - max_io)) + cpu;
     path.total_cost = path.startup_cost + run;
     Ok(())
 }
@@ -414,7 +454,7 @@ pub fn cost_bitmap_heap_scan(
     path.rows = scan_rows(p.st, path);
     let (fetched_pages, index_cost, fetched) = bitmap_pages(p, root, path.parent, qual, loop_count);
     let t = pages.max(1.0);
-    let (random, sequential) = (random_page_cost(p.s), seq_page_cost(p.s));
+    let (random, sequential) = page_costs(p, p.st[path.parent].reltablespace)?;
     // One trip to the index and another one to the rows.
     let network = p.st.glob.network;
     let part = fetched / p.st[path.parent].tuples.max(1.0);
@@ -525,13 +565,13 @@ fn cost_tuplesort(s: &Session, tuples: f64, width: i32, limit_tuples: f64) -> (f
         let order = merge_order(memory);
         let passes = if runs > order { (runs.ln() / order.ln()).ceil() } else { 1.0 };
         let accesses = 2.0 * pages * passes;
-        comparison * tuples * tuples.log2()
+        comparison * tuples * log2(tuples)
             + accesses * (seq_page_cost(s) * 0.75 + random_page_cost(s) * 0.25)
     } else if tuples > 2.0 * output_tuples || input > memory {
         // Only the first ones are kept, in a heap.
-        comparison * tuples * (2.0 * output_tuples).log2()
+        comparison * tuples * log2(2.0 * output_tuples)
     } else {
-        comparison * tuples * tuples.log2()
+        comparison * tuples * log2(tuples)
     };
     (startup, cpu_operator_cost(s) * tuples)
 }

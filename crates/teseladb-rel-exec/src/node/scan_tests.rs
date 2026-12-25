@@ -6,7 +6,7 @@ use teseladb_rel_core::array::Array;
 use teseladb_rel_core::ids::{pg_am, pg_class, pg_index, pg_type as t};
 use teseladb_rel_core::relation::ElementLayout;
 use teseladb_rel_core::sites::{RowSite, Site};
-use teseladb_rel_core::{Datum, Oid, Row, SqlResult, functions as f};
+use teseladb_rel_core::{Datum, Oid, Row, SqlResult, functions as f, states};
 use teseladb_rel_nodes::instrument::Detail;
 use teseladb_rel_nodes::pipeline::Collect;
 use teseladb_rel_nodes::{
@@ -16,7 +16,7 @@ use teseladb_rel_nodes::{
     RelabelType, RowCompareExpr, SampleScan, ScalarArrayOpExpr, Scan, ScanDirection, SeqScan,
     SubqueryScan, TableSampleClause, TidRangeScan, TidScan, ValuesScan, Var, WorkTableScan,
 };
-use teseladb_rel_testkit::{Kit, vector};
+use teseladb_rel_testkit::{Kit, Unserving, vector};
 
 use super::sort_tests::sort;
 use super::tests::{
@@ -543,4 +543,38 @@ fn an_index_that_takes_no_lists_is_searched_for_each_value() {
     assert_eq!(run(other, both), (vec![1, 2], 6, 2));
     assert_eq!(run(other, vec![any(1, &[None])]), (vec![], 0, 0));
     assert_eq!(run(other, vec![any(1, &[])]), (vec![], 0, 0));
+}
+
+/// One that was filled after the snapshot was taken lacks rows for it: that is never an answer with fewer rows.
+#[test]
+fn an_index_that_lacks_rows_of_the_snapshot_is_not_read() {
+    let (mut kit, table, index) = table();
+    let quals = || vec![op(EQ, key(1), int(4))];
+    let one = || scan(vec![var(1, 1)], vec![]);
+    let whole = IndexScan {
+        scan: one(),
+        indexid: index,
+        indexqual: quals(),
+        indexorderdir: ScanDirection::ForwardScanDirection,
+        ..Default::default()
+    };
+    let below = BitmapIndexScan {
+        scan: scan(vec![], vec![]),
+        indexid: index,
+        indexqual: quals(),
+        ..Default::default()
+    };
+    let mut heap = one();
+    heap.plan.lefttree = Some(below.into());
+    let bitmap = BitmapHeapScan { scan: heap, bitmapqualorig: vec![boolean(true)] };
+    let plans = [over(table, whole, 0), over(table, bitmap, 0)];
+    for plan in &plans {
+        assert_eq!(column(rows(&mut kit, plan.clone())), [4]);
+    }
+    kit.session.slot::<Unserving>().0.insert(index);
+    for plan in plans {
+        let error = rows(&mut kit, plan).unwrap_err();
+        assert_eq!(error.message, "index \"t_a_b\" is newer than the snapshot that reads by it");
+        assert_eq!(error.code, states::INTERNAL_ERROR);
+    }
 }

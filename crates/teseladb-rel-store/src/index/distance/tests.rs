@@ -296,6 +296,15 @@ fn few_rows_for_the_groups_are_told() {
         let notices = db.kit.notices.borrow();
         let texts: Vec<_> = notices.iter().map(|n| n.message.to_string()).collect();
         assert_eq!(texts == ["near index created with little data"], told, "{texts:?}");
+        drop(notices);
+        // It is made again when the table is emptied.
+        db.begin();
+        db.kit.notices.borrow_mut().clear();
+        let rel = db.kit.session.relation(table).unwrap();
+        db.kit.session.store().truncate(&mut db.kit.session, &rel).unwrap();
+        let notices = db.kit.notices.borrow();
+        let texts: Vec<_> = notices.iter().map(|n| n.message.to_string()).collect();
+        assert_eq!(texts, ["near index created with little data"]);
     }
 }
 

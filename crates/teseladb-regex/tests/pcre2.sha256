@@ -1,5 +1,5 @@
 # PCRE2 10.43 test data (tag pcre2-10.43 of PCRE2Project/pcre2, BSD-3-Clause, LICENCE below), read by
-# crates/teseladb-mql/tests/pcre2.rs; not copied into the repository. Pinned on 30-10-2026.
+# crates/teseladb-regex/tests/pcre2.rs; not copied into the repository. Pinned on 30-10-2026.
 # source https://raw.githubusercontent.com/PCRE2Project/pcre2/pcre2-10.43
 # dest .tools/pcre2/pcre2-10.43
 030087e2e8dd7c1bdd26057d25d4ded8f45bbf01ad458d68665ad04b8b0fbedf  LICENCE

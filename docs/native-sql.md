@@ -490,8 +490,12 @@ speaks and a failure into a SQLSTATE or a gRPC status.
   the stream itself, sent in pieces as the statement makes its batches (`teseladb-columns/src/ipc/`, FR-074). With the
   relational layer the statement runs in a session of it (`teseladb-server/src/rel/requests.rs`), made for the request
   and closed with its last row. The shape of the answers is `teseladb-rest/src/statement.rs`. The session has the role
-  with the name of the user of the request, who has to be of the cluster and not of a tenant; without `--auth` it has the
-  initial role. An API key with fewer roles than its user runs no SQL, as the rights of a role are not those of a key.
+  that signed in with its password (`Authorization: Basic`), which runs statements and nothing else, or the one with the
+  name of the user of an API key, a token or a certificate, who has to be of the cluster and not of a tenant; without
+  `--auth` it has the initial role. An API key with fewer roles than its user runs no SQL, as the rights of a role are
+  not those of a key. A wrong password, a role that is not there and one that cannot log in get the same `401` after the
+  same work, and only the log says that it failed. The statement stops when its client closes the connection, and its
+  transaction is undone.
 - MCP. The `sql` tool (`teseladb-mcp/src/calls.rs`, FR-075), which refuses before sending anything a statement
   whose first word is not one that only reads. In a session of the relational layer its transaction is read only too.
 

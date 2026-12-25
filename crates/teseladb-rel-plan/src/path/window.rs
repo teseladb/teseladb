@@ -46,24 +46,19 @@ pub fn windowagg(
     let cost = target.cost;
     let winclause = Box::new(winclause.clone());
     let keys = winclause.partition_clause.len() + winclause.order_clause.len();
-    let (mut startup, mut each) = (0.0, 0.0);
+    let mut work = QualCost::default();
     for function in functions {
-        each += function_cost(p.s, function.winfnoid)?;
-        let QualCost { startup: once, per_tuple } = cost_qual_eval(
-            p.s,
-            Some(&mut p.st.view(root)),
-            function.args.iter().chain(&function.aggfilter),
-        )?;
-        startup += once;
-        each += per_tuple;
+        work += function_cost(p.s, function.winfnoid, Some(&function.clone().into()))?;
+        let given = function.args.iter().chain(&function.aggfilter);
+        work += cost_qual_eval(p.s, Some(&mut p.st.view(root)), given)?;
     }
     let first_after = startup_tuples(p, root, &winclause, p.st[subpath].rows)?;
     let kind = PathKind::WindowAgg { subpath, winclause, qual, run_condition, topwindow };
     let mut path = over(p, rel, subpath, target, kind);
     path.param_info = None;
     let rows = path.rows;
-    path.startup_cost += startup;
-    path.total_cost += each * rows;
+    path.startup_cost += work.startup;
+    path.total_cost += work.per_tuple * rows;
     path.total_cost += cpu_operator_cost(p.s) * keys as f64 * rows;
     path.total_cost += cpu_tuple_cost(p.s) * rows;
     if first_after > 1.0 {

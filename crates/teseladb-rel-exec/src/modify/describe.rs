@@ -133,7 +133,7 @@ pub fn key_text(
         }
     }
     let (mut names, mut values) = (Vec::new(), Vec::new());
-    let mut expressions = index_expressions(info)?.into_iter();
+    let mut expressions = index_expressions(s, info)?.into_iter();
     for (i, column) in columns.iter().enumerate() {
         let (value, type_oid) = if let Some(attribute) = rel.desc.attribute(*column) {
             names.push(quote_identifier(s, &attribute.name));

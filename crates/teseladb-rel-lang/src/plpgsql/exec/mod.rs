@@ -25,7 +25,7 @@ use teseladb_rel_core::{
     Attribute, Datum, HashMap, Oid, Row, Session, SqlError, SqlResult, TupleDesc, record, states,
 };
 
-use self::vars::{Rec, Value};
+use self::vars::{Layout, Rec, Value};
 use super::ast::{Checks, Function, Slot, VarType};
 use crate::cast::{self, Val};
 use crate::context::{self, Entry, Frame};
@@ -61,6 +61,8 @@ pub(super) struct Exec {
     /// The types of the variables of `CASE`, which are those of the value compared.
     case_types: HashMap<usize, Rc<VarType>>,
     result: Val,
+    /// The record a trigger returns.
+    returned: Option<Rec>,
     /// The rows of the result of a set.
     rows: Vec<Row>,
     /// The columns the caller expects.
@@ -92,6 +94,7 @@ impl Exec {
             values,
             case_types: HashMap::default(),
             result: Val::new(None, Oid::INVALID),
+            returned: None,
             rows: Vec::new(),
             expected: None,
             processed: 0,
@@ -242,7 +245,19 @@ pub fn call_trigger(
         exec.trigger_row(s, &data)
     });
     *s.slot::<TransitionTables>() = before;
-    *data.result.borrow_mut() = result?;
+    let (row, layout) = result?;
+    // It is whoever stores the row that finds that its type is not the one it was made with.
+    let is_stored = data.when != TriggerWhen::After && data.op != TriggerOp::Delete;
+    if let Some(layout) = layout.filter(|_| is_stored) {
+        let columns = data.relation.desc.clone();
+        let now = if layout.type_oid == columns.type_oid {
+            columns
+        } else {
+            record::row_type(s, layout.type_oid, -1)?
+        };
+        record::check_version(s, &now, layout.columns, layout.version)?;
+    }
+    *data.result.borrow_mut() = row;
     Ok(())
 }
 
@@ -360,19 +375,35 @@ impl Exec {
         Ok(())
     }
 
-    /// The row a trigger gives back.
-    fn trigger_row(&mut self, s: &mut Session, data: &TriggerData) -> SqlResult<Option<Row>> {
+    /// The row a trigger gives, and the layout it was made with if whoever stores it has to look at it.
+    fn trigger_row(
+        &mut self,
+        s: &mut Session,
+        data: &TriggerData,
+    ) -> SqlResult<(Option<Row>, Option<Layout>)> {
         if self.function.returns_set {
             let message = "trigger procedure cannot return a set";
             return Err(SqlError::new(states::DATATYPE_MISMATCH, message));
         }
-        let Some(value) = self.result.value.take().filter(|_| data.for_each_row) else {
-            return Ok(None);
-        };
-        let (given, row) = record::deform(s, &value)?;
+        if !data.for_each_row {
+            return Ok((None, None));
+        }
         let message = "returned row structure does not match the structure of the triggering table";
         let columns = data.relation.desc.clone();
-        Ok(Some(ByPosition::new(s, &given, &columns, message)?.convert(row)))
+        if let Some(rec) = self.returned.take() {
+            let layout = rec.layout();
+            let Rec { desc, row: Some(row), .. } = rec else { return Ok((None, None)) };
+            if Rc::ptr_eq(&desc, &columns) {
+                return Ok((Some(row), layout));
+            }
+            let map = ByPosition::new(s, &desc, &columns, message)?;
+            let layout = layout.filter(|_| !map.changes(&desc, &columns));
+            return Ok((Some(map.convert(row)), layout));
+        }
+        let Some(value) = self.result.value.take() else { return Ok((None, None)) };
+        let (given, row) = record::deform(s, &value)?;
+        let row = ByPosition::new(s, &given, &columns, message)?.convert(row);
+        Ok((Some(row), None))
     }
 
     /// Fails if a type has no rows.

@@ -4,10 +4,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use teseladb_rel_core::services::RowId;
 use teseladb_rel_core::usage::Usage;
-use teseladb_rel_core::{HashMap, Session, SqlResult, TupleDesc};
+use teseladb_rel_core::{HashMap, Oid, Session, SqlResult, TupleDesc};
+use teseladb_rel_nodes::explain::Purpose;
 use teseladb_rel_nodes::hooks::StatementContext;
-use teseladb_rel_nodes::pipeline::{Dest, Execution, Params, Pipeline, UtilityResult};
+use teseladb_rel_nodes::instrument::{Measure, Report};
+use teseladb_rel_nodes::pipeline::{Dest, Execution, Launches, Params, Pipeline, UtilityResult};
 use teseladb_rel_nodes::{Node, PlannedStmt, PlannedStmtOrigin, Query};
 use teseladb_rel_parse::jumble::{AfterAnalysis, JumbleState, QueryIds, clean_query_text};
 
@@ -201,7 +204,8 @@ fn analysed(
     }
     let (own, start) = part(text, query.stmt_location, query.stmt_len);
     let texts = &mut s.slot::<Tracking>().texts;
-    if !texts.contains_key(&id) {
+    // The same query can be inside another statement, whose text is then the one it has.
+    if texts.get(&id).is_none_or(|kept| **kept != *own) {
         if texts.len() >= max {
             texts.clear();
         }
@@ -236,6 +240,15 @@ fn plan(
     let done = Done { time: millis(time), usage, ..Done::default() };
     note(s, from.0, Stage::Plan, &done, || text);
     Ok(plan)
+}
+
+/// Whether a plan is for any value of its parameters, or for some; `None` when it is not kept.
+fn is_generic(plan: &PlannedStmt) -> Option<bool> {
+    match plan.plan_origin {
+        PlannedStmtOrigin::PlanStmtCacheGeneric => Some(true),
+        PlannedStmtOrigin::PlanStmtCacheCustom => Some(false),
+        _ => None,
+    }
 }
 
 /// A plan in course, whose time is only that of the calls to run it.
@@ -286,15 +299,34 @@ impl Execution for Watched {
             return Ok(());
         }
         let p = &self.plan;
-        let generic = match p.plan_origin {
-            PlannedStmtOrigin::PlanStmtCacheGeneric => Some(true),
-            PlannedStmtOrigin::PlanStmtCacheCustom => Some(false),
-            _ => None,
+        let done = Done {
+            time: millis(self.time),
+            rows: self.rows,
+            usage: self.usage,
+            launches: self.inner.launches(),
+            generic: is_generic(p),
         };
-        let done = Done { time: millis(self.time), rows: self.rows, usage: self.usage, generic };
         let text = known_text(s, (p.query_id, p.stmt_location, p.stmt_len));
         note(s, p.query_id, Stage::Run, &done, || text);
         Ok(())
+    }
+
+    fn report(&self) -> Report {
+        self.inner.report()
+    }
+
+    fn launches(&self) -> Launches {
+        self.inner.launches()
+    }
+
+    fn current_row(
+        &self,
+        s: &mut Session,
+        cursor: &str,
+        table: Oid,
+        on_row: bool,
+    ) -> SqlResult<Option<RowId>> {
+        self.inner.current_row(s, cursor, table, on_row)
     }
 }
 
@@ -305,7 +337,17 @@ fn execute(
 ) -> SqlResult<Box<dyn Execution>> {
     let start = stages(s).execute;
     let followed = plan.query_id != 0 && follows(s);
+    // The executor takes both. A plan that is only shown and not measured is not run nor finished.
+    let shown = *s.slot::<Purpose>() != Purpose::Run && !s.slot::<Measure>().on;
     let inner = start(s, plan.clone(), params)?;
+    if shown {
+        if followed {
+            let text = known_text(s, (plan.query_id, plan.stmt_location, plan.stmt_len));
+            let done = Done { generic: is_generic(&plan), ..Done::default() };
+            note(s, plan.query_id, Stage::Run, &done, || text);
+        }
+        return Ok(inner);
+    }
     // The rows are counted also for the command that runs it.
     if !followed && s.slot::<Tracking>().depth == 0 {
         return Ok(inner);
@@ -353,7 +395,7 @@ fn utility(
     let result = inside(s, |s| run(s, &own, text, params, dest))?;
     let (time, usage) = watch.stop(s);
     let rows = rows_of(s, &result.tag);
-    let done = Done { time: millis(time), rows, usage, generic: None };
+    let done = Done { time: millis(time), rows, usage, ..Done::default() };
     note(s, plan.query_id, Stage::Run, &done, || {
         part(text, plan.stmt_location, plan.stmt_len).0.into()
     });

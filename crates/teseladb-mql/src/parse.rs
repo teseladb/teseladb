@@ -590,7 +590,8 @@ fn regex_operand(
     options_first: bool,
 ) -> Result<Regex> {
     // An unknown flag of `$options` has a space before its message (measured).
-    let from_options = |e: MqlError| {
+    let from_options = |e: teseladb_regex::Error| {
+        let e = MqlError::from(e);
         if e.code == codes::REGEX_INVALID_OPTION {
             MqlError::new(e.code, format!(" {}", e.message))
         } else {
@@ -611,7 +612,7 @@ fn regex_operand(
             }
             match options.filter(|_| own.is_empty()) {
                 Some(o) => Regex::new(pattern, o).map_err(from_options),
-                None => Regex::new(pattern, own),
+                None => Ok(Regex::new(pattern, own)?),
             }
         }
         _ => Err(bad_value("$regex has to be a string")),

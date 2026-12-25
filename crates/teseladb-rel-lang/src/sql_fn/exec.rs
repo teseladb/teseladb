@@ -11,7 +11,7 @@ use teseladb_rel_core::{CacheId, Datum, Row, Session, SqlResult, TupleDesc, reco
 use teseladb_rel_nodes::pipeline::{Dest, Execution, Params, Pipeline, TopLevel};
 use teseladb_rel_nodes::{CmdType, PlannedStmt};
 
-use super::compile::{self, Function, Prepared, Shape, in_text, startup};
+use super::compile::{self, Function, Shape, in_text, startup};
 use crate::context::{Entry, within};
 use crate::language::at_level;
 
@@ -194,19 +194,19 @@ impl Run {
     }
 
     fn run_statement(&mut self, s: &mut Session) -> SqlResult<Option<Given>> {
-        let prepared = self.f.prepare(s, self.statement - 1)?;
-        for plan in &prepared.plans {
+        let (plans, whole) = self.f.plans(s, self.statement - 1, &self.params)?;
+        for plan in &plans {
             self.f.check(s, plan)?;
         }
         let gives =
             self.statement == self.f.source.count() && self.f.expected.oid != pg_type::VOIDOID;
-        let last = prepared.plans.iter().rposition(|p| p.can_set_tag).filter(|_| gives);
+        let last = plans.iter().rposition(|p| p.can_set_tag).filter(|_| gives);
         let mut given = None;
-        for (i, plan) in prepared.plans.iter().enumerate() {
+        for (i, plan) in plans.iter().enumerate() {
             s.check()?;
             let snapshot = self.snapshot(s)?;
             if Some(i) == last {
-                given = Some(self.run_last(s, &prepared, plan, snapshot)?);
+                given = Some(self.run_last(s, whole, plan, snapshot)?);
                 if matches!(given, Some(Given::One(_))) {
                     return Ok(given);
                 }
@@ -237,12 +237,11 @@ impl Run {
     fn run_last(
         &mut self,
         s: &mut Session,
-        prepared: &Prepared,
+        whole: bool,
         plan: &Rc<PlannedStmt>,
         snapshot: Option<Snapshot>,
     ) -> SqlResult<Given> {
         let f = self.f.clone();
-        let whole = prepared.whole;
         let lazy = plan.command_type == CmdType::CmdSelect && !plan.has_modifying_cte;
         let execute = s.slot::<Pipeline>().execute;
         let mut execution =

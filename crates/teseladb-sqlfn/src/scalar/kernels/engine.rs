@@ -1,4 +1,4 @@
-//! The regular expressions of the SQL functions over the node's engine (025 FR-012): the engine of `teseladb-mql`,
+//! The regular expressions of the SQL functions over the node's engine (025 FR-012): the engine of `teseladb-regex`,
 //! with the calls the brought code makes of a compiled expression.
 //!
 //! The engine has the syntax of PCRE2 in UTF mode. Flags are given as its options (`i`, `m`, `s`, `x` and `u`); a
@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use teseladb_mql::regex::Regex as Engine;
+use teseladb_regex::Regex as Engine;
 
 /// Why a pattern did not compile, or a search did not end.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,8 +38,8 @@ impl From<Error> for teseladb_sqlplan::common::SqlError {
     }
 }
 
-impl From<teseladb_mql::MqlError> for Error {
-    fn from(error: teseladb_mql::MqlError) -> Self {
+impl From<teseladb_regex::Error> for Error {
+    fn from(error: teseladb_regex::Error) -> Self {
         Self(error.message)
     }
 }

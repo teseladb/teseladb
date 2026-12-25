@@ -104,6 +104,11 @@ pub(crate) fn begin(s: &mut Session) {
     });
 }
 
+/// Tells that the transaction reads at a snapshot. One that begins within a statement has not said it with its state.
+pub(crate) fn reads(s: &mut Session) {
+    note(s, |a| a.reads = true);
+}
+
 /// Tells that the transaction ended.
 pub(crate) fn end(s: &mut Session) {
     note(s, |a| {

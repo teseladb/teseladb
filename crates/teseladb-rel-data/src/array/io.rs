@@ -57,12 +57,13 @@ pub fn read_text(s: &mut Session, text: &[u8], element: Oid, type_mod: i32) -> R
             return Err(p.malformed("Array contents must start with \"{\"."));
         }
     }
+    // What reads the elements can run functions of a user, which can drop the type.
+    let layout = layout_of(s, element)?;
     let values = p.elements(s, &mut lengths, &mut input, type_mod)?;
     p.spaces();
     if p.at < text.len() {
         return Err(p.malformed("Junk after closing right brace."));
     }
-    let layout = layout_of(s, element)?;
     if values.is_empty() {
         return Ok(to_value(&empty(element), layout)?);
     }

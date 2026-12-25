@@ -9,6 +9,7 @@ use super::subplans::process_sublinks;
 use crate::info::{Planner, RootId, Seen};
 use crate::prep::qual::canonicalize_qual;
 use crate::util::const_fold::eval_const_expressions;
+use crate::util::expr::returns_set;
 use crate::util::flatten::{flatten_group_exprs, flatten_join_alias_vars};
 use crate::util::make::ands_implicit;
 use crate::util::manip::increment_levels;
@@ -276,6 +277,13 @@ pub fn preprocess_having(p: &mut Planner<'_>, root: RootId, q: &mut Query) -> Sq
         let whole = q.clone();
         for node in q.target_list.iter_mut().chain(&mut q.having_qual) {
             flatten_group_exprs(p.s, Some(&mut p.st.view(root)), &whole, node)?;
+        }
+        if q.has_target_sr_fs {
+            // The functions could be only in the groups that nothing reads.
+            q.has_target_sr_fs = false;
+            for node in &q.target_list {
+                q.has_target_sr_fs |= returns_set(node)?;
+            }
         }
     }
     let Some(Node::List(quals)) = q.having_qual.take() else { return Ok(()) };

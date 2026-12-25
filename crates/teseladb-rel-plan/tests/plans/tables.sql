@@ -286,3 +286,15 @@ insert into split_or select i, 2, 2 from generate_series(1, 20000) i;
 create index split_or_bc on split_or (b, c);
 create index split_or_ab on split_or (a, b);
 vacuum (analyze) split_or;
+create table answers (id int, b bool, c bool);
+insert into answers select i, case when i % 100 = 0 then true when i % 100 = 1 then null else false end, i % 50 <> 0
+  from generate_series(1, 10000) i;
+create index answers_true on answers ((b is true));
+create index answers_not_c on answers ((not c));
+create index answers_sum on answers ((id + 1));
+vacuum (analyze) answers;
+-- The query of this one is not joined to that of who calls it.
+create function all_small() returns setof small language sql stable as 'select * from small offset 0';
+-- The methods of sampling that are not of the server itself.
+create extension tsm_system_rows;
+create extension tsm_system_time;

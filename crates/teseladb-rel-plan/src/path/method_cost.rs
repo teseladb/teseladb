@@ -6,7 +6,7 @@ use teseladb_rel_core::index_method::{DistanceMethod, ExtensionMethod};
 use teseladb_rel_core::{CacheId, Oid, Session, SqlError, SqlResult};
 
 use super::clausesel::{Within, index_selectivity};
-use super::cost::{IndexCost, cpu_index_tuple_cost, random_page_cost, seq_page_cost};
+use super::cost::{IndexCost, cpu_index_tuple_cost, page_costs};
 use super::gin_cost::gin_cost;
 use super::index_cost::{Known, PAGE_CPU, Scanned, btree_cost, generic_cost, operands_cost};
 use crate::info::{Planner, RootId};
@@ -92,8 +92,9 @@ fn brin_cost(p: &mut Planner<'_>, root: RootId, of: &Scanned<'_>) -> SqlResult<I
     let least = (ranges * part).ceil();
     let read = if correlation < 1.0e-10 { ranges } else { (least / correlation).min(ranges) };
     let operands = operands_cost(p, root, &quals)?;
-    let startup = seq_page_cost(p.s) * maps * of.loop_count + operands;
-    let pages = random_page_cost(p.s) * (index.pages - maps) * of.loop_count;
+    let (random, sequential) = page_costs(p, index.reltablespace)?;
+    let startup = sequential * maps * of.loop_count + operands;
+    let pages = random * (index.pages - maps) * of.loop_count;
     let marks = 0.1 * cpu_operator_cost(p.s) * read * per_range;
     Ok(IndexCost {
         startup,
@@ -127,7 +128,7 @@ fn distance_cost(
     }
     let mut cost = generic_cost(p, root, of, Known::default())?.cost;
     let part = (method.first)(p.s, &method.values(&of.index.options), of.index.tuples);
-    let (random, sequential) = (random_page_cost(p.s), seq_page_cost(p.s));
+    let (random, sequential) = page_costs(p, of.index.reltablespace)?;
     cost.total -= method.in_order * cost.pages * (random - sequential);
     cost.startup += (cost.total - cost.startup) * part;
     let (before, pages) = (cost.pages * part, p.st[of.rel].pages);

@@ -13,6 +13,7 @@ pub mod cost;
 pub mod exclude;
 pub mod expr;
 pub mod flatten;
+pub mod helper;
 pub mod inherit;
 pub mod joininfo;
 pub mod joinrel;

@@ -92,10 +92,9 @@ pub fn nearest(
     spec: ScanSpec,
 ) -> SqlResult<Box<dyn RowScan>> {
     let reader = Reader { columns: None, ..reader };
-    let keys = (spec.keys, spec.order_by);
     match index.method {
-        Method::Gist => Ok(Box::new(Nearest::new(s, reader, index, keys, GistSearch::new)?)),
-        Method::Spgist => Ok(Box::new(Nearest::new(s, reader, index, keys, SpgSearch::new)?)),
+        Method::Gist => Ok(Box::new(Nearest::new(s, reader, index, spec, GistSearch::new)?)),
+        Method::Spgist => Ok(Box::new(Nearest::new(s, reader, index, spec, SpgSearch::new)?)),
         _ => Err(SqlError::internal(format!("index {} gives no distances", index.rel.name))),
     }
 }

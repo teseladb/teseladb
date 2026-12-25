@@ -1,7 +1,10 @@
 //! What the sessions count and tell of themselves, as SQL gives it. The answers are those of the reference.
 
+use teseladb_rel_core::Oid;
 use teseladb_rel_nodes::explain::{Explaining, MemoryUse};
 use teseladb_rel_session::stat;
+use teseladb_rel_txn::deadlock::Wait;
+use teseladb_rel_txn::locks::Object;
 
 use crate::statements::Client;
 
@@ -88,6 +91,30 @@ fn a_session_sees_what_the_others_do() {
             ),
         ],
     );
+}
+
+#[test]
+fn who_waits_for_a_lock_says_its_kind() {
+    let mut c = Client::new();
+    let other = c.another().backend();
+    let database = c.session.database;
+    let seen = |c: &mut Client| {
+        c.send(&format!("select wait_event_type, wait_event from pg_stat_get_activity({other})"))
+    };
+    let idle = seen(&mut c);
+    for (object, name) in [
+        (Object::Advisory { database, high: 0, low: 1, kind: 1 }, "advisory"),
+        (Object::Relation { database, relation: Oid(1259) }, "relation"),
+        (Object::Transaction { xid: 9 }, "transactionid"),
+        (Object::Virtual { xid: (4, 2) }, "virtualxid"),
+    ] {
+        let wait = Wait { object, mode: 8, on: Vec::new(), since_ms: 0, dying: false };
+        c.nodes.0[0].borrow_mut().waiting(other, Some(wait), 0);
+        let row = format!("wait_event_type|wait_event\nLock|{name}\n[SELECT 1]\n");
+        assert_eq!(seen(&mut c), row);
+    }
+    c.nodes.0[0].borrow_mut().waiting(other, None, 0);
+    assert_eq!(seen(&mut c), idle);
 }
 
 #[test]
@@ -273,4 +300,121 @@ fn a_session_waits_for_a_place_of_the_log() {
     let over = c.send(&far(""));
     assert!(over.starts_with("ERROR: timed out while waiting for target LSN "), "{over}");
     assert!(over.contains(" to be flushed; current primary_flush LSN "), "{over}");
+}
+
+/// The functions that read the values can change nothing of the table below, and what they drop is told. The commands and
+/// the errors are those of `stats_import` of the reference.
+#[test]
+fn what_reads_the_statistics_cannot_change_their_table() {
+    let mut c = Client::new();
+    let mut run = |text: &str, wanted: &str| {
+        let said = c.send(text);
+        assert!(said.contains(wanted), "{text}: {said}");
+    };
+    let in_use = "because it is being used by active queries in this session";
+    let cases = [
+        ("alter table t alter id type int4range using int4range(1, 2)", in_use, in_use),
+        (
+            "drop domain d cascade",
+            "could not restore statistics for column \"id\": it was dropped during the import",
+            "",
+        ),
+        (
+            "drop statistics e",
+            "",
+            "could not restore extended statistics object \"public.e\": it was dropped during the import",
+        ),
+    ];
+    for (inside, of_column, of_expression) in cases {
+        run("create table t (id uuid)", "CREATE TABLE");
+        let body = format!("$$ begin {inside}; return true; end $$");
+        run(
+            &format!("create function f(uuid) returns boolean language plpgsql as {body}"),
+            "CREATE",
+        );
+        run("create domain d as uuid check (f(value))", "CREATE");
+        run("alter table t alter id type d", "ALTER");
+        run("create statistics e on (coalesce(id, id)) from t", "CREATE");
+        let wanted = [
+            ("select pg_restore_attribute_stats('schemaname', 'public', 'relname', 't', 'attname', 'id', 'inherited', false,
+              'null_frac', 0.5::real, 'most_common_vals', '{00000000-0000-0000-0000-000000000000}'::text,
+              'most_common_freqs', '{1}'::real[])", of_column),
+            ("select pg_restore_extended_stats('schemaname', 'public', 'relname', 't', 'statistics_schemaname', 'public',
+              'statistics_name', 'e', 'inherited', false, 'exprs',
+              '[{\"most_common_vals\": \"{00000000-0000-0000-0000-000000000000}\", \"most_common_freqs\": \"{1}\"}]'::jsonb)",
+             of_expression),
+        ];
+        for (text, error) in wanted.iter().filter(|w| !w.1.is_empty()) {
+            run(text, error);
+            run("select 'has ' || (select count(*) from pg_statistic where starelid = 't'::regclass)
+                 + (select count(*) from pg_statistic_ext_data)", "has 0");
+        }
+        // The table is not open any more.
+        run("alter table t add n int", "ALTER");
+        run("drop table t", "DROP");
+        run("drop domain d cascade", "DROP");
+        run("drop function f", "DROP");
+    }
+}
+
+// The cases of stats_rewrite.sql of the reference.
+#[test]
+fn a_table_that_is_written_again_has_the_same_rows() {
+    let mut c = Client::new();
+    c.session.guc.set("max_prepared_transactions", "2");
+    let one = ["alter table t alter column a type bigint"];
+    let some = ["insert into t values (1)", "insert into t values (2)", one[0]];
+    let abort = [&some[..], &["insert into t values (3)"]].concat();
+    let multi = [
+        &abort[..],
+        &["insert into t values (4)", "alter table t alter column a type int"],
+        &["insert into t values (5)"],
+    ]
+    .concat();
+    let parts = [
+        &["savepoint a"],
+        &some[..],
+        &["savepoint b", "insert into t values (3)", "alter table t alter column a type int"],
+        &["savepoint c", "insert into t values (4)", "insert into t values (5)"],
+        &["rollback to savepoint b"],
+    ]
+    .concat();
+    for (does, end, answer) in [
+        (&one[..], "commit", "1|1|0"),
+        (&some, "commit", "3|3|0"),
+        (&multi, "commit", "6|6|0"),
+        (&one, "rollback", "1|1|0"),
+        (&abort, "rollback", "4|1|3"),
+        (&parts, "commit", "6|3|3"),
+        (&one, "commit prepared 'x'", "1|1|0"),
+        (&some, "commit prepared 'x'", "3|3|0"),
+        (&multi, "commit prepared 'x'", "6|6|0"),
+        (&one, "rollback prepared 'x'", "1|1|0"),
+        (&abort, "rollback prepared 'x'", "4|1|3"),
+        (&parts, "commit prepared 'x'", "6|3|3"),
+    ] {
+        c.send("create table t (a int) with (autovacuum_enabled = false)");
+        c.send("insert into t values (1)");
+        c.send("begin");
+        for text in does {
+            let answer = c.send(text);
+            assert!(!answer.contains("ERROR"), "{text}: {answer}");
+        }
+        if end.contains("prepared") {
+            assert_eq!(c.send("prepare transaction 'x'"), "[PREPARE TRANSACTION]\n");
+        }
+        let ended = c.send(end);
+        assert!(!ended.contains("ERROR"), "{end}: {ended}");
+        let look = "select pg_stat_get_tuples_inserted(o) i, pg_stat_get_live_tuples(o) l, \
+                    pg_stat_get_dead_tuples(o) d from (select 't'::regclass::oid o) x";
+        check(&mut c, &[(look, &format!("i|l|d\n{answer}\n[SELECT 1]\n"))]);
+        c.send("drop table t");
+    }
+    // Its old rows are read once.
+    c.send("create table t (a int) with (autovacuum_enabled = false)");
+    c.send("insert into t values (1), (2)");
+    c.send(one[0]);
+    let look = "select pg_stat_get_numscans(o) s, pg_stat_get_tuples_returned(o) r, \
+                pg_stat_get_tuples_inserted(o) i from (select 't'::regclass::oid o) x";
+    check(&mut c, &[(look, "s|r|i\n1|2|2\n[SELECT 1]\n")]);
 }

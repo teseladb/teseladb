@@ -138,7 +138,7 @@ fn what_is_worked_out_of_the_catalogs_ends_with_a_change_of_another_core() {
     for database in [s.database, Oid::INVALID] {
         let version = s.catalog().version(s);
         assert_eq!(s.catalog().version(s), version);
-        other.change(s, database, false).unwrap();
+        other.change(s, database).unwrap();
         // Nobody reads the catalogs between the change and the question.
         let after = roles_is_member_of(s, user, Recurse::Members).unwrap();
         assert!(!Rc::ptr_eq(&before, &after), "{database}");

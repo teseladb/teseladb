@@ -1,6 +1,7 @@
 //! What the sessions of the node leave for the others, behind one lock, as the server keeps it.
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use teseladb_rel_core::{Oid, SqlResult};
@@ -43,12 +44,14 @@ pub type Told = Arc<Mutex<Vec<Oid>>>;
 pub struct Crew {
     pub sessions: Arc<Mutex<Sessions<Rope>>>,
     pub cores: Arc<Mutex<Vec<Told>>>,
+    /// How many times a transaction ended or a lock was released, for who waits.
+    ended: Arc<AtomicU64>,
 }
 
 impl Crew {
-    pub fn new() -> Crew {
+    pub fn new(ended: Arc<AtomicU64>) -> Crew {
         let sessions = Arc::new(Mutex::new(Sessions::new(1, 0)));
-        Crew { sessions, cores: Arc::default() }
+        Crew { sessions, cores: Arc::default(), ended }
     }
 
     fn answer(&self, ask: &Ask) -> Answer {
@@ -90,7 +93,11 @@ impl Peers for Crew {
         lock(&self.sessions).hear(database, backend, from);
     }
     fn note(&self, backend: i32, change: &mut dyn FnMut(&mut Activity)) {
-        lock(&self.sessions).note(backend, change);
+        let mut sessions = lock(&self.sessions);
+        sessions.note(backend, change);
+        if sessions.activity(backend).is_some_and(|a| a.transaction == 0) {
+            self.ended.fetch_add(1, Ordering::AcqRel);
+        }
     }
 }
 

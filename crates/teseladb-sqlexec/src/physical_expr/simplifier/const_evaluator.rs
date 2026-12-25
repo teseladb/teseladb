@@ -141,5 +141,5 @@ fn should_evaluate_const_expr(expr: &Rc<dyn PhysicalExpr>) -> bool {
     // The regular expressions are the node's engine (FR-012), which does not unroll counted repetitions: only a
     // pattern longer than the engine takes, or than the planning budget, is left for the execution, which reports
     // it.
-    pattern.len() <= teseladb_mql::regex::MAX_PATTERN_LEN.min(REGEX_PLANNING_SIZE_LIMIT_BYTES)
+    pattern.len() <= teseladb_regex::MAX_PATTERN_LEN.min(REGEX_PLANNING_SIZE_LIMIT_BYTES)
 }

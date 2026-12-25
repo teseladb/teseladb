@@ -73,15 +73,31 @@ pub fn alter(s: &mut Session, command: &AlterSystemStmt) -> SqlResult<()> {
     channel::of(s)?.port().alter_system(name, given.as_deref())
 }
 
-/// What is written when a cluster is created, as `setup_config` of the reference does: the configuration of text search
-/// of its language, which is always that of `C`.
-const CREATED: [(&str, &str); 1] = [("default_text_search_config", "pg_catalog.english")];
+/// The locale of every cluster.
+const LOCALE: &str = "C.UTF-8";
+
+/// What is written when a cluster is created, as `setup_config` of the reference does with its locale. The time zone
+/// goes with them.
+const CREATED: [(&str, &str); 6] = [
+    ("datestyle", "iso, mdy"),
+    ("lc_messages", LOCALE),
+    ("lc_monetary", LOCALE),
+    ("lc_numeric", LOCALE),
+    ("lc_time", LOCALE),
+    ("default_text_search_config", "pg_catalog.english"),
+];
+/// The variables that start with the time zone of the cluster.
+const OF_ZONE: [&str; 2] = ["log_timezone", "timezone"];
+/// The most that `max_connections` can say.
+const MOST_SESSIONS: usize = 262_143;
 
 /// The settings of the cluster at some moment. What was written later goes before what it was created with.
 fn settings_at(port: &dyn Port, at: Moment) -> Vec<(String, String)> {
     let written = port.settings(at);
     let is_written = |of: &str| written.iter().any(|(name, _)| name.eq_ignore_ascii_case(of));
-    let created = CREATED.into_iter().filter(|(name, _)| !is_written(name));
+    let zone = port.zone();
+    let of_zone = OF_ZONE.into_iter().filter_map(|name| Some((name, zone.as_deref()?)));
+    let created = CREATED.into_iter().chain(of_zone).filter(|(name, _)| !is_written(name));
     let created = created.map(|(name, value)| (name.to_owned(), value.to_owned()));
     created.collect::<Vec<_>>().into_iter().chain(written).collect()
 }
@@ -107,6 +123,11 @@ pub(super) fn start(s: &mut Session) -> SqlResult<()> {
     stack_from_platform(s)?;
     for (name, value) in settings_at(&*port, Moment::Started) {
         set_silently(s, &name, &value, Context::Postmaster);
+    }
+    if let Some(most) = port.most_sessions() {
+        // Each node has its own, whatever the settings of the cluster say.
+        let most = most.clamp(1, MOST_SESSIONS).to_string();
+        super::set_at_start(s, "max_connections", &most, Context::Postmaster, Source::Argv)?;
     }
     // Before what was read again, so that their variables know which ones wait for the node to start again.
     library::preload_shared(s)?;

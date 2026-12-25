@@ -9,7 +9,7 @@ use teseladb_rel_core::services::{RowId, RowLock, StoredRow, WaitPolicy, WriteOu
 use teseladb_rel_core::{Oid, Row, Session, Severity, SqlError, SqlResult, states};
 
 use super::{Counter, Reader, count_change, decode, forwarded, next_number, row_id, split_id};
-use crate::index::{size, unique};
+use crate::index::{size, tree, unique};
 use crate::kv::{
     Expect, KvHandle, KvValue, KvWrite, LockOutcome, ScanOpts, See, Span, Version, WriteBatch,
 };
@@ -69,6 +69,21 @@ impl Plan {
         }
         self.batch.add(entry.key, Some(entry.value), expect);
     }
+}
+
+/// The entries of a new row in an index, which has to take its values.
+fn new_entries(
+    s: &mut Session,
+    index: &Index,
+    space: TableSpace,
+    name: (&[u8], u64),
+    row: &Row,
+) -> SqlResult<Vec<Entry>> {
+    let entries = index.entries(s, space, name, row)?;
+    if index.is_tree() && !entries.is_empty() {
+        tree::check(s, index, row)?;
+    }
+    Ok(entries)
 }
 
 impl Writer {
@@ -148,7 +163,7 @@ impl Writer {
         let mut plan = Plan::at(&self.reader);
         let mut entries = Vec::new();
         for index in self.indexes(first).iter().filter(|i| i.writes) {
-            for entry in index.entries(s, table.space, (&suffix, number), row)? {
+            for entry in new_entries(s, index, table.space, (&suffix, number), row)? {
                 size::check(s, &table, index, row, &entry, number)?;
                 entries.push((index.oid, entry));
             }
@@ -311,8 +326,11 @@ impl Writer {
     ) -> SqlResult<BTreeMap<Vec<u8>, (Oid, Entry)>> {
         let mut out = BTreeMap::new();
         for index in self.table().indexes.iter().filter(|i| i.writes || !writes_only) {
-            let entries = if writes_only || index.public || !index.computes() {
-                index.entries(s, self.table().space, suffix, row)?
+            let space = self.table().space;
+            let entries = if writes_only {
+                new_entries(s, index, space, suffix, row)?
+            } else if index.public || !index.computes() {
+                index.entries(s, space, suffix, row)?
             } else {
                 self.old_entries(s, index, suffix, row)?
             };

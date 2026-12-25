@@ -140,20 +140,19 @@ pub fn pathkeys_for_sortclauses(
     clauses: &[Node],
     tlist: &[Node],
 ) -> SqlResult<Vec<PathKey>> {
-    let made = pathkeys_for_grouping(p, root, clauses, tlist, false)?;
-    let missing = || SqlError::internal("an ORDER BY without an ordering operator");
-    made.map(|(keys, _)| keys).ok_or_else(missing)
+    let (keys, _) = pathkeys_for_grouping(p, root, clauses, tlist, false)?;
+    keys.ok_or_else(|| SqlError::internal("an ORDER BY without an ordering operator"))
 }
 
-/// `make_pathkeys_for_sortclauses_extended`: the same with the clauses that add something to the order; `None` when some
-/// clause has no order. With `mark` each class knows which clause it is of.
+/// `make_pathkeys_for_sortclauses_extended`: the same with the clauses that add something to the order or that have
+/// none, in which case there are no keys. With `mark` each class knows which clause it is of.
 pub fn pathkeys_for_grouping(
     p: &mut Planner<'_>,
     root: RootId,
     clauses: &[Node],
     tlist: &[Node],
     mark: bool,
-) -> SqlResult<Option<(Vec<PathKey>, Vec<Node>)>> {
+) -> SqlResult<(Option<Vec<PathKey>>, Vec<Node>)> {
     let mut keys = Vec::new();
     let mut kept = Vec::new();
     let mut sortable = true;
@@ -162,6 +161,7 @@ pub fn pathkeys_for_grouping(
         let expr = sortgroupref_expr(clause.tle_sort_group_ref, tlist)?;
         if !clause.sortop.is_valid() {
             sortable = false;
+            kept.push(node.clone());
             continue;
         }
         let order = ordering_op(p.s, clause.sortop)?.ok_or_else(|| {
@@ -188,7 +188,7 @@ pub fn pathkeys_for_grouping(
             kept.push(node.clone());
         }
     }
-    Ok(sortable.then_some((keys, kept)))
+    Ok((sortable.then_some(keys), kept))
 }
 
 /// A clause of an `ORDER BY`, a `GROUP BY` or a `DISTINCT`.

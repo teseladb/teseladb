@@ -14,7 +14,7 @@ use teseladb_rel_catalog::{increment, is_system_class, lock};
 use teseladb_rel_core::error::Severity;
 use teseladb_rel_core::ids::pg_class::RELKIND_INDEX;
 use teseladb_rel_core::ids::{pg_attribute, pg_depend};
-use teseladb_rel_core::services::WaitPolicy;
+use teseladb_rel_core::services::{Isolation, WaitPolicy};
 use teseladb_rel_core::table_use::TablesInUse;
 use teseladb_rel_core::{CacheId, Oid, Session, SqlError, SqlResult, states};
 
@@ -93,6 +93,12 @@ pub(super) fn reindex(s: &mut Session, of: &PgClass, how: Reindex) -> SqlResult<
         }
     }
     txn.commit(s)?;
+    if copies.is_empty() {
+        // Once before the entries are made and once before they are looked over.
+        wait_for_users(s, table, lock::SHARE)?;
+        wait_for_users(s, table, lock::SHARE)?;
+        txn.wait_for_older_snapshots(s)?;
+    }
     // What the functions of an index run cannot change any of them.
     let pinned: Vec<Oid> =
         copies.iter().flat_map(|(index, copy)| [*index, *copy]).chain([table]).collect();
@@ -116,6 +122,11 @@ pub(super) fn reindex(s: &mut Session, of: &PgClass, how: Reindex) -> SqlResult<
         }
     }
     txn.commit(s)?;
+    if copies.is_empty() {
+        // Once before nobody uses the old entries and once before they go.
+        wait_for_users(s, table, lock::ACCESS_EXCLUSIVE)?;
+        wait_for_users(s, table, lock::ACCESS_EXCLUSIVE)?;
+    }
     for (_, copy) in &copies {
         (links.leave_index)(s, *copy)?;
     }
@@ -136,6 +147,16 @@ pub(super) fn reindex(s: &mut Session, of: &PgClass, how: Reindex) -> SqlResult<
         }
     }
     Ok(true)
+}
+
+/// Waits for who has the table, in a transaction of its own. The copy of an index does it when it is filled and when it
+/// goes, and an index that needs none waits for the same ones.
+fn wait_for_users(s: &mut Session, table: Oid, mode: i32) -> SqlResult<()> {
+    let txn = s.txn();
+    // Without a snapshot: another command that waits for those who read does not wait for this one.
+    txn.begin(s, Isolation::ReadCommitted, false, false)?;
+    txn.wait_for_lockers(s, table, mode)?;
+    txn.commit(s)
 }
 
 /// The rows of an index like another, for writing only. A primary key that can be read needs none when the rows of the table

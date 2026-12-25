@@ -51,8 +51,6 @@ pub(super) struct Local {
     /// Whether it changed a catalog of its database, and one of all of them.
     pub changed_own: bool,
     pub changed_shared: bool,
-    /// Whether nobody may stay at the version it replaces.
-    pub exclusive: bool,
     /// Whether the last version asked for was inside another transaction.
     pub was_deep: bool,
     /// How many reads of a catalog are in course.

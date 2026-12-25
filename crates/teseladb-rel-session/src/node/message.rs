@@ -15,6 +15,7 @@ use super::activity::COMMANDS;
 use super::lock_message::{
     get_ask, get_blocked, get_lock, get_view, put_ask, put_blocked, put_lock, put_view,
 };
+use super::lock_message::{get_blockers, put_blockers};
 use super::{
     Activity, Answer, Applying, Ask, Encryption, Kind, PROGRESS, Progress, Sending, Stage, State,
     Work,
@@ -132,6 +133,8 @@ impl Ask {
             Ask::Subscriptions(at_once) => {
                 e.u8(19).u32(at_once.0);
             }
+            Ask::Watch(whom) => put_blockers(e.u8(21), whom),
+            Ask::Over(whom) => put_blockers(e.u8(22), whom),
         }
         e.finish()
     }
@@ -189,6 +192,8 @@ impl Ask {
                 Ask::Statements(Some(Reset { which, only_ends, at, all }))
             }
             20 => Ask::Statements(None),
+            21 => Ask::Watch(get_blockers(&mut d)?),
+            22 => Ask::Over(get_blockers(&mut d)?),
             _ => return bad(&d),
         };
         d.finish()?;

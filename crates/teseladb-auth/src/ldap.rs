@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use teseladb_mql::regex::Regex;
+use teseladb_regex::Regex;
 
 use crate::ldap_ber::{self, BerError, tag};
 use crate::ldap_filter::{self, Query};

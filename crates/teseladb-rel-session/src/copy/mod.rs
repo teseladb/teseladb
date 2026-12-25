@@ -252,7 +252,8 @@ fn condition(
             return wrong("generated", &a.name, "generated");
         }
     }
-    Ok(Some(condition))
+    let prepare = s.slot::<Pipeline>().prepare;
+    prepare(s, condition).map(Some)
 }
 
 /// The query that reads a table as its policies let.

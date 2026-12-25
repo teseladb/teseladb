@@ -199,6 +199,13 @@ fn a_place_is_looked_for_in_a_table_or_in_that_of_a_view() {
         let args = [(pg_type::TEXTOID, Some(name.into())), (tid, Some(place.clone()))];
         call(s, "currtid_byrelname", &args, false, NONE)
     };
+    // Without rows it has no places.
+    for name in ["w29", "v29"] {
+        let error = "22023 tid (0, 1) is not valid for relation \"w29\"";
+        assert_eq!(told(latest(s, name)), error);
+    }
+    let rel = s.relation(table).unwrap();
+    s.store().insert(s, &rel, &Row(vec![Some(1.into())]), None).unwrap();
     assert_eq!(latest(s, "w29").unwrap(), Some(place.clone()));
     assert_eq!(latest(s, "v29").unwrap(), Some(place.clone()));
     for (name, error) in [

@@ -95,7 +95,8 @@ pub fn refresh_by_oid(s: &mut Session, view: Oid, what: Refresh) -> SqlResult<u6
         let settings = *s.slot::<Settings>();
         let level = (settings.enter)(s, &path.to_datum(layout)?)?;
         let rows = replace_rows(s, &view, what, outside)?;
-        (settings.leave)(s, level)?;
+        // What the functions of the query set of the variables goes with it.
+        (settings.undo)(s, level)?;
         Ok(rows)
     })
 }

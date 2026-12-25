@@ -1,7 +1,7 @@
 //! Translated from src/backend/access/common/attmap.c and tupconvert.c of the reference (see NOTICE): the rows of a type
 //! given as the rows of another, column by column in their order.
 
-use teseladb_rel_core::{Row, Session, SqlError, SqlResult, TupleDesc, states};
+use teseladb_rel_core::{Attribute, Row, Session, SqlError, SqlResult, TupleDesc, states};
 
 use crate::types::format_type_with;
 
@@ -55,6 +55,20 @@ impl ByPosition {
         Ok(ByPosition(map))
     }
 
+    /// Whether the rows of these columns have to be made again to be of the others (`check_attrmap_match`).
+    pub fn changes(&self, given: &TupleDesc, expected: &TupleDesc) -> bool {
+        let layout = |a: &Attribute| a.kept.map(|k| (k.length, k.align));
+        let stays = |(i, place): (usize, &Option<usize>)| {
+            let given = &given.attributes[i];
+            given.missing.is_none()
+                && match place {
+                    Some(place) => *place == i,
+                    None => given.dropped && layout(given) == layout(&expected.attributes[i]),
+                }
+        };
+        given.len() != expected.len() || !self.0.iter().enumerate().all(stays)
+    }
+
     /// A row as one of the type expected.
     pub fn convert(&self, mut row: Row) -> Row {
         let take = |place: &Option<usize>| row.0.get_mut((*place)?).and_then(Option::take);
@@ -74,7 +88,7 @@ pub fn compatible(from: &TupleDesc, to: &TupleDesc) -> bool {
 #[cfg(test)]
 mod tests {
     use teseladb_rel_core::ids::pg_type::{INT4OID, INT8OID, TEXTOID};
-    use teseladb_rel_core::{Attribute, Datum, Oid};
+    use teseladb_rel_core::{Datum, Oid};
 
     use super::*;
     use crate::double::kit;
@@ -94,6 +108,17 @@ mod tests {
         let mut map = |a: &[Oid], b: &[Oid]| ByPosition::new(s, &desc(a), &desc(b), "wrong");
         let gone = Oid::INVALID;
         let same = map(&[gone, INT4OID, TEXTOID], &[INT4OID, gone, TEXTOID]).unwrap();
+        assert!(same.changes(&desc(&[gone, INT4OID, TEXTOID]), &desc(&[INT4OID, gone, TEXTOID])));
+        let (own, more) = (desc(&[INT4OID, gone]), desc(&[INT4OID, gone, TEXTOID]));
+        assert!(!map(&[INT4OID, gone], &[INT4OID, gone]).unwrap().changes(&own, &own));
+        assert!(map(&[INT4OID, gone], &[INT4OID]).unwrap().changes(&own, &desc(&[INT4OID])));
+        let mut added = more.clone();
+        added.attributes[2].missing = Some(Datum::text("x"));
+        assert!(
+            map(&[INT4OID, gone, TEXTOID], &[INT4OID, gone, TEXTOID])
+                .unwrap()
+                .changes(&added, &more)
+        );
         let row = Row(vec![None, Some(1.into()), Some(Datum::text("a"))]);
         assert_eq!(same.convert(row).0, [Some(1.into()), None, Some(Datum::text("a"))]);
         let e = map(&[INT4OID, INT4OID], &[INT4OID, INT8OID]).unwrap_err();

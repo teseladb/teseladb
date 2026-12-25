@@ -7,7 +7,7 @@ use teseladb_rel_core::ids::pg_type;
 use teseladb_rel_core::result_type::output_columns;
 use teseladb_rel_core::security::SecurityContext;
 use teseladb_rel_core::{Attribute, CacheId, Oid, Session, SqlError, SqlResult, TupleDesc, states};
-use teseladb_rel_nodes::kept::CursorRow;
+use teseladb_rel_nodes::kept::{CursorRow, Reserve};
 use teseladb_rel_nodes::pipeline::{Dest, Params, Pipeline, TopLevel, UtilityResult};
 use teseladb_rel_nodes::typing::expr_type;
 use teseladb_rel_nodes::{
@@ -345,4 +345,5 @@ pub fn install(s: &mut Session, stages: Pipeline) {
     *s.slot::<Pipeline>() = Pipeline { utility: process, ..stages };
     *s.slot() = crate::portal::portals();
     *s.slot() = CursorRow(crate::portal::current_row);
+    *s.slot() = Reserve(crate::portal::reserve);
 }

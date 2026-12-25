@@ -4,6 +4,8 @@
 //! A request for a cursor another node opened goes to that node with the caller's credential
 //! ([`Forwarded`], 019 FR-008).
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use teseladb_auth::apikey::ApiKey;
@@ -13,6 +15,7 @@ use teseladb_auth::users::EXTERNAL_DB;
 use teseladb_http::http1::Request;
 use teseladb_http::server::Response;
 use teseladb_rest::api::{Executor, header};
+use teseladb_rest::problem::status;
 use teseladb_rest::statement::Order;
 use teseladb_wire::commands::auth;
 use teseladb_wire::commands::{Backend, Shared, lock, new_object_id};
@@ -26,7 +29,9 @@ use teseladb_types::{DecodeError, Decoder, Encoder};
 use crate::backend::{NodeHandle, ServerBackend};
 use crate::client_listener::NodeState;
 use crate::http_listener::Caller;
+use crate::late_answers;
 use crate::rel::requests::{self, Who};
+use crate::sql::flight_auth::basic_credentials;
 
 /// The database of the users of the cluster.
 const ADMIN_DB: &str = "admin";
@@ -43,6 +48,10 @@ pub struct NodeExecutor {
     node: u64,
     /// Whether its statements run in the sessions of the relational layer.
     has_sessions: bool,
+    /// The role that signed in with its password, which only runs statements.
+    role: Option<String>,
+    /// Turns true when the client gives up the request.
+    given_up: Arc<AtomicBool>,
 }
 
 impl NodeExecutor {
@@ -61,17 +70,19 @@ impl NodeExecutor {
             state,
             node: handle.node.0,
             has_sessions: false,
+            role: None,
+            given_up: Arc::default(),
         }
     }
 
     /// The same with its statements in sessions of the relational layer, as the role of whoever signed in
-    /// (036 FR-013).
+    /// (036 FR-013). They stop when `given_up` turns true.
     #[must_use]
-    pub fn with_sessions(self) -> NodeExecutor {
-        NodeExecutor { has_sessions: true, ..self }
+    pub fn with_sessions(self, given_up: &Arc<AtomicBool>) -> NodeExecutor {
+        NodeExecutor { has_sessions: true, given_up: given_up.clone(), ..self }
     }
 
-    /// Who asks for a statement: the role with the name of the user that signed in.
+    /// Who asks for a statement: the role that signed in, or the one with the name of the user that did.
     ///
     /// # Errors
     ///
@@ -84,6 +95,9 @@ impl NodeExecutor {
         let encrypted = self.conn.auth.required;
         if !self.conn.auth.required {
             return Ok(Who { role: None, peer, encrypted });
+        }
+        if self.role.is_some() {
+            return Ok(Who { role: self.role.clone(), peer, encrypted });
         }
         let user = self.conn.auth.user.as_ref();
         let of = user.filter(|u| u.tenant == 0 && [ADMIN_DB, EXTERNAL_DB].contains(&&*u.name.db));
@@ -112,7 +126,7 @@ impl NodeExecutor {
             return None;
         }
         match self.who() {
-            Ok(who) => requests::answer(&who, db, command),
+            Ok(who) => requests::answer(&who, db, command, &self.given_up),
             Err(e) => Some(e.to_document()),
         }
     }
@@ -268,12 +282,32 @@ pub fn counts_as_failed(status: u16, presented: bool) -> bool {
     status == 401 && presented
 }
 
+/// Whether a route runs statements or goes on with them: only there a role signs in with its password.
+fn takes_password(target: &str) -> bool {
+    let path = target.split('?').next().unwrap_or_default();
+    let of_rest = path.strip_prefix(teseladb_rest::routes::BASE);
+    path == crate::http_service::MCP
+        || of_rest.is_some_and(|path| path == "/sql" || path.starts_with("/cursors/"))
+}
+
 /// [`authenticate`]'s check of the credential of a node with credentials, without the limit.
 fn verify(
     exec: &mut NodeExecutor,
     request: &Request,
     who: &Credential,
 ) -> Result<Option<ApiKey>, Response> {
+    if exec.has_sessions
+        && takes_password(&request.target)
+        && let Some(given) = basic_credentials(request)
+    {
+        let (role, password) = given.map_err(|_| unauthenticated(true))?;
+        let good = requests::proves(&role, &password);
+        if !good.map_err(|e| Response::problem(status(&e)))? {
+            return Err(unauthenticated(true));
+        }
+        exec.role = Some(role);
+        return Ok(None);
+    }
     if let Some(value) = header(request, "Authorization") {
         return match bearer::parse(value) {
             Ok(Bearer::ApiKey(key)) => {
@@ -587,19 +621,43 @@ impl Executor for NodeExecutor {
     }
 
     fn forward(&mut self, node: u64, request: &Request) -> Option<Response> {
-        let who = Credential {
-            peer: self.conn.peer.clone().unwrap_or_default(),
-            x509_user: self.x509_user.clone(),
-        };
-        let resource = self.conn.auth.oidc_resource.clone();
-        let body = Forwarded { who, request: request.clone(), resource }.encode();
-        let answer = self.backend.forward_http(node, body)?;
-        decode_response(&answer).ok()
+        let mut bytes = [0u8; 16];
+        teseladb_rest::api::Executor::random(self, &mut bytes);
+        let number = format!("{:032x}", u128::from_le_bytes(bytes));
+        let numbered = late_answers::numbered(request, &number);
+        loop {
+            let given_up = self.given_up.clone();
+            let body = self.forwarded(&numbered);
+            let answer = self.backend.forward_http(node, body, &given_up);
+            let answer = answer.and_then(|answer| decode_response(&answer).ok());
+            match answer {
+                Some(answer) if late_answers::still_runs(&answer) => {}
+                Some(answer) => return Some(answer),
+                None => {
+                    // Its client left, or the other node does not answer: it stops there, if it can be told.
+                    let body = self.forwarded(&late_answers::left(request, &number));
+                    let _ = self.backend.forward_http(node, body, &AtomicBool::new(false));
+                    return None;
+                }
+            }
+        }
     }
 
     // `sql_batches` keeps the trait's default: the node answers the Arrow stream of `POST /v1/sql` only through
     // `crate::sql::http::open`, which streams the statement's batches as they come; nothing of the node reaches the
     // whole answer of `teseladb_rest::api::sql_arrow`, which would hold every batch in memory.
+}
+
+impl NodeExecutor {
+    /// A request for another node, with who sent it.
+    fn forwarded(&self, request: &Request) -> Vec<u8> {
+        let who = Credential {
+            peer: self.conn.peer.clone().unwrap_or_default(),
+            x509_user: self.x509_user.clone(),
+        };
+        let resource = self.conn.auth.oidc_resource.clone();
+        Forwarded { who, request: request.clone(), resource }.encode()
+    }
 }
 
 /// Namespace `ns` of a cursor as the user who opened it names it: the node keeps a tenant's databases qualified by the

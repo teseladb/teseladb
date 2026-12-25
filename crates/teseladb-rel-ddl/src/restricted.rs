@@ -11,29 +11,39 @@ use teseladb_rel_nodes::hooks::Settings;
 /// The path no function can be hidden in: `GUC_SAFE_SEARCH_PATH`.
 const SAFE_PATH: &str = "pg_catalog, pg_temp";
 
-/// Runs something with another path. When it fails, the transaction that is undone puts back the path there was.
-pub(crate) fn with_path<T>(
-    s: &mut Session,
-    path: &str,
-    run: impl FnOnce(&mut Session) -> SqlResult<T>,
-) -> SqlResult<T> {
+/// Sets the path, one level inside. When what follows fails, the transaction that is undone puts back the one there was.
+fn enter(s: &mut Session, path: &str) -> SqlResult<usize> {
     let layout = ElementLayout::builtin(pg_type::TEXTOID)
         .ok_or_else(|| SqlError::internal("the texts have no layout"))?;
     let setting = Datum::text(format!("search_path={path}"));
     let path = Array::vector(pg_type::TEXTOID, vec![Some(setting)]);
     let settings = *s.slot::<Settings>();
-    let level = (settings.enter)(s, &path.to_datum(layout)?)?;
+    (settings.enter)(s, &path.to_datum(layout)?)
+}
+
+/// Runs something with another path. What it sets of the variables stays.
+pub(crate) fn with_path<T>(
+    s: &mut Session,
+    path: &str,
+    run: impl FnOnce(&mut Session) -> SqlResult<T>,
+) -> SqlResult<T> {
+    let level = enter(s, path)?;
     let result = run(s)?;
+    let settings = *s.slot::<Settings>();
     (settings.leave)(s, level)?;
     Ok(result)
 }
 
-/// Runs something with a path that has nothing of other users.
-pub(crate) fn with_safe_path<T>(
+/// Runs something with a path that has nothing of other users. What it sets of the variables goes with it.
+pub fn with_safe_path<T>(
     s: &mut Session,
     run: impl FnOnce(&mut Session) -> SqlResult<T>,
 ) -> SqlResult<T> {
-    with_path(s, SAFE_PATH, run)
+    let level = enter(s, SAFE_PATH)?;
+    let result = run(s)?;
+    let settings = *s.slot::<Settings>();
+    (settings.undo)(s, level)?;
+    Ok(result)
 }
 
 /// Runs something as the owner of a table, with a path that has nothing of other users: the expressions of its indexes are

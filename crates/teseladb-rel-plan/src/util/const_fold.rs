@@ -14,6 +14,7 @@ use teseladb_rel_nodes::{
 use super::catalog;
 use super::clauses::{contain_mutable_functions, xml_is_immutable};
 use super::expr::{apply_relabel_type, expr_collation, expr_type, expr_typmod};
+use super::helper::{self, Answer, Helper, Request};
 use super::make::{and_clause, args_of, bool_const, constant, not_clause, or_clause};
 use super::nonnull::{NotNull, expr_is_nonnullable};
 use super::support::simplify_aggref;
@@ -312,11 +313,18 @@ impl Fold<'_, '_> {
 
     fn aggref(&mut self, node: Node) -> SqlResult<Node> {
         match (self.generic(node)?, &mut self.root) {
-            (Node::Aggref(agg), Some(root)) => {
-                let support =
-                    catalog::function_row(self.s, agg.aggfnoid)?.oid(pg_proc::PROSUPPORT)?;
-                simplify_aggref(self.s, &mut **root, support, agg)
-            }
+            (Node::Aggref(agg), Some(root)) => match Helper::of(self.s, agg.aggfnoid)? {
+                Some(Helper::Ours(helper)) => simplify_aggref(self.s, &mut **root, helper, agg),
+                Some(Helper::Called(helper)) => {
+                    let request = Request::SimplifyAggref(agg.clone());
+                    let answer = helper::ask(self.s, None, helper, request)?;
+                    let Some(Answer::Expression(simple)) = answer else {
+                        return Ok(Node::Aggref(agg));
+                    };
+                    Ok(simple)
+                }
+                None => Ok(Node::Aggref(agg)),
+            },
             (node, _) => Ok(node),
         }
     }

@@ -176,6 +176,8 @@ pub struct Settings {
     pub enter: fn(&mut Session, &Datum) -> SqlResult<usize>,
     /// Puts back the variables when the function ends. When it fails, the transaction that is undone does it.
     pub leave: fn(&mut Session, usize) -> SqlResult<()>,
+    /// Puts back every variable that changed since [enter](Self::enter), also those a `SET` inside it changed.
+    pub undo: fn(&mut Session, usize) -> SqlResult<()>,
 }
 
 fn no_settings<T>() -> SqlResult<T> {
@@ -191,6 +193,7 @@ impl Default for Settings {
             reset: |_, _| no_settings(),
             enter: |_, _| no_settings(),
             leave: |_, _| no_settings(),
+            undo: |_, _| no_settings(),
         }
     }
 }

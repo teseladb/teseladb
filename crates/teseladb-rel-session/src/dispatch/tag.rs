@@ -2,7 +2,8 @@
 //! client reads when it ends.
 
 use teseladb_rel_nodes::{
-    DiscardMode, Node, ObjectType, RepackCommand, TransactionStmtKind, VariableSetKind,
+    CmdType, DiscardMode, LockClauseStrength, Node, ObjectType, RepackCommand, TransactionStmtKind,
+    VariableSetKind,
 };
 
 const UNKNOWN: &str = "???";
@@ -58,6 +59,33 @@ macro_rules! over {
     };
 }
 
+/// The tag of a query, analysed or planned. That of one that locks rows says how, for the complaints of what only reads.
+fn of_query(kind: CmdType, utility: Option<&Node>, row_marks: &[Node]) -> &'static str {
+    match kind {
+        CmdType::CmdSelect => match row_marks.first() {
+            Some(Node::PlanRowMark(mark)) => of_lock(mark.strength),
+            Some(Node::RowMarkClause(mark)) => of_lock(mark.strength),
+            _ => "SELECT",
+        },
+        CmdType::CmdUpdate => "UPDATE",
+        CmdType::CmdInsert => "INSERT",
+        CmdType::CmdDelete => "DELETE",
+        CmdType::CmdMerge => "MERGE",
+        CmdType::CmdUtility => utility.map_or(UNKNOWN, of),
+        _ => UNKNOWN,
+    }
+}
+
+fn of_lock(strength: LockClauseStrength) -> &'static str {
+    match strength {
+        LockClauseStrength::LcsNone => "SELECT",
+        LockClauseStrength::LcsForkeyshare => "SELECT FOR KEY SHARE",
+        LockClauseStrength::LcsForshare => "SELECT FOR SHARE",
+        LockClauseStrength::LcsFornokeyupdate => "SELECT FOR NO KEY UPDATE",
+        LockClauseStrength::LcsForupdate => "SELECT FOR UPDATE",
+    }
+}
+
 fn of_transaction(kind: TransactionStmtKind) -> &'static str {
     match kind {
         TransactionStmtKind::TransStmtBegin => "BEGIN",
@@ -78,6 +106,8 @@ fn of_transaction(kind: TransactionStmtKind) -> &'static str {
 pub fn of(node: &Node) -> &'static str {
     match node {
         Node::RawStmt(n) => n.stmt.as_ref().map_or(UNKNOWN, of),
+        Node::PlannedStmt(n) => of_query(n.command_type, n.utility_stmt.as_ref(), &n.row_marks),
+        Node::Query(n) => of_query(n.command_type, n.utility_stmt.as_ref(), &n.row_marks),
         Node::InsertStmt(_) => "INSERT",
         Node::DeleteStmt(_) => "DELETE",
         Node::UpdateStmt(_) => "UPDATE",

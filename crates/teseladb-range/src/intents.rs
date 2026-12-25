@@ -189,6 +189,14 @@ impl TxnRecord {
             && !self.sql.as_ref().is_some_and(|s| s.prepared.is_some())
             && self.heartbeat_ts.physical.saturating_add(ABANDONED_AFTER_MS) < now.physical
     }
+
+    /// The attempt to end a prepared transaction that has said nothing for as long at `now`: whoever finds it may ask the
+    /// record to undo it.
+    pub fn abandoned_attempt_at(&self, now: Hlc) -> Option<u32> {
+        let silent = self.heartbeat_ts.physical.saturating_add(ABANDONED_AFTER_MS) < now.physical;
+        let trying = self.sql.as_ref().filter(|_| self.status == TxnStatus::Pending)?.trying()?;
+        silent.then_some(trying.number)
+    }
 }
 
 /// What an intent will write once its transaction commits.

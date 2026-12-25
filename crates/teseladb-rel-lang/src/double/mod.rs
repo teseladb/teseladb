@@ -29,6 +29,7 @@ use teseladb_rel_core::{
     CacheId, Datum, FnCall, Oid, PgFn, Row, Services, Session, SqlError, SqlResult, array::Array,
     states,
 };
+use teseladb_rel_nodes::explain::Explaining;
 use teseladb_rel_nodes::hooks::{Coercer, CommandTag, StatementContext};
 use teseladb_rel_nodes::pipeline::Pipeline;
 use teseladb_rel_nodes::{Node, RawStmt, SelectStmt};
@@ -171,6 +172,7 @@ pub fn running() -> (Kit, Rc<TestSpi>) {
         evaluate: sql::evaluate,
         ..Pipeline::default()
     };
+    s.slot::<Explaining>().identify = |_, _, _| Ok(());
     *s.slot::<Coercer>() = Coercer(sql::coerce);
     *s.slot::<CommandTag>() = CommandTag(sql::tag);
     s.slot::<StatementContext>().nonatomic = true;

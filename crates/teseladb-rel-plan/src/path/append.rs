@@ -10,7 +10,7 @@ use teseladb_rel_nodes::Node;
 
 use super::all::{is_dummy, set_dummy, set_paths, set_size};
 use super::bitmap::heap_path;
-use super::cost::{cost_incremental_sort, cost_sort, cpu_tuple_cost};
+use super::cost::{cost_incremental_sort, cost_sort, cpu_tuple_cost, disabled, log2, pgs};
 use super::equivclass::add_child_equivalences;
 use super::keys::{
     SortInfo, is_redundant, pathkey_from_sortinfo, pathkeys_contained_in,
@@ -18,9 +18,10 @@ use super::keys::{
 };
 use super::make::{
     ScanOrder, compare_costs, compare_fractional_costs, index_scan, material, memoize, offer, path,
-    seqscan,
+    result_scan, seqscan,
 };
 use super::merge_keys::{cheapest_for_keys, has_useful_keys};
+use super::sample::sample_scan;
 use super::subquery::subquery_scan;
 use crate::distributed::{append as parts, partial};
 use crate::info::clause::PathKey;
@@ -310,6 +311,8 @@ fn reparameterize(
     let rel = old.parent;
     let made = match &old.kind {
         PathKind::Scan(PlainScan::Seq | PlainScan::Remote) => seqscan(p, root, rel, outer)?,
+        PathKind::Scan(PlainScan::Sample) => sample_scan(p, root, rel, outer)?,
+        PathKind::Scan(PlainScan::Result) => result_scan(p, root, rel, outer)?,
         PathKind::Index(scan) => {
             let how = ScanOrder {
                 pathkeys: old.pathkeys.clone(),
@@ -510,6 +513,7 @@ pub(crate) fn wanted_rows(st: &State, root: RootId, rel: RelId) -> f64 {
 
 /// What the rows of a path cost in an order, with a sort when it has another.
 struct InOrder {
+    rows: f64,
     disabled: i32,
     startup: f64,
     total: f64,
@@ -524,7 +528,7 @@ fn in_order(
 ) -> SqlResult<InOrder> {
     let path = &p.st[id];
     let presorted = pathkeys_count_contained_in(keys, &path.pathkeys);
-    let (rows, width) = (path.rows, path.target.width);
+    let (mut rows, width) = (path.rows, path.target.width);
     let (mut disabled, mut startup, mut total) =
         (path.disabled_nodes, path.startup_cost, path.total_cost);
     if presorted < keys.len() {
@@ -532,12 +536,13 @@ fn in_order(
             let input = (startup, total);
             (startup, total) =
                 cost_incremental_sort(p, root, &keys[..presorted], input, rows, width, limit)?;
+            rows = rows.max(2.0);
         } else {
             (startup, total) = cost_sort(p.s, total, rows, width, limit);
             disabled += i32::from(!p.s.guc.on("enable_sort", true));
         }
     }
-    Ok(InOrder { disabled, startup, total })
+    Ok(InOrder { rows, disabled, startup, total })
 }
 
 /// `create_append_path`, with `cost_append`.
@@ -573,9 +578,10 @@ pub fn append(
         made.pathkeys = only.pathkeys.clone();
         return Ok(made);
     }
+    made.disabled_nodes = disabled(p.st, rel, pgs::APPEND | pgs::CONSIDER_NONPARTIAL);
     for (i, id) in subpaths.iter().enumerate() {
         let sub = in_order(p, root, *id, &pathkeys, limit_tuples)?;
-        made.rows += p.st[*id].rows;
+        made.rows += sub.rows;
         made.disabled_nodes += sub.disabled;
         // In an order each one may have to be read whole before the next one gives its first row.
         if i == 0 || !pathkeys.is_empty() {
@@ -615,9 +621,11 @@ pub fn merge_append(
     // The next row is found in a heap with one of each.
     let streams = subpaths.len().max(2) as f64;
     let compare = 2.0 * cpu_operator_cost(p.s);
-    let startup = compare * streams * streams.log2();
-    let each = compare * streams.log2() + cpu_tuple_cost(p.s) * PART_OF_TUPLE;
+    let startup = compare * streams * log2(streams);
+    let run = made.rows * compare * log2(streams);
+    let run = run + cpu_tuple_cost(p.s) * PART_OF_TUPLE * made.rows;
+    made.disabled_nodes += disabled(p.st, rel, pgs::MERGE_APPEND | pgs::CONSIDER_NONPARTIAL);
     made.startup_cost += startup;
-    made.total_cost += startup + made.rows * each;
+    made.total_cost += startup + run;
     Ok(made)
 }

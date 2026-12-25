@@ -30,13 +30,40 @@ use teseladb_rel_core::catalog_data::load::{Names, Seed, seed};
 use teseladb_rel_core::ids::{pg_am, pg_attribute as att, pg_class, pg_index, pg_opclass, pg_type};
 use teseladb_rel_core::services::{Spi, SpiPlan, SpiResult};
 use teseladb_rel_core::{
-    Datum, Env, FnCall, FnTable, HashSet, Oid, PgFn, Row, Services, Session, SqlError, SqlResult,
+    Datum, Env, FnCall, FnTable, GucStore, HashSet, Oid, PgFn, Row, Services, Session, SqlError,
+    SqlResult,
 };
 use teseladb_rel_nodes::hooks::Settings;
 
 pub use pushed::Remote;
 pub use store::compare;
 pub use txn::{ActiveSnapshots, TableLocks};
+
+/// What the variables are before anybody changes them, by name in lower case and in their base units. The tests of the
+/// crate of the sessions check that they are those of its table.
+#[must_use]
+pub fn starting() -> String {
+    let text = include_str!("starting.txt").replace("{product}", names::PRODUCT);
+    text.replace("{product_lower}", names::PRODUCT_LOWER)
+}
+
+/// The variables before anybody changes them.
+#[must_use]
+pub fn variables() -> GucStore {
+    let starting = starting();
+    let boot = starting.lines().filter_map(|line| line.split_once('='));
+    let mut variables = GucStore::default();
+    variables.set_boot(Rc::new(boot.map(|(n, v)| (Rc::from(n), Rc::from(v))).collect()));
+    variables
+}
+
+/// A session whose variables have the values they start with. Every bank makes its own with it.
+pub fn session(services: Services, functions: Rc<FnTable>, user: Oid, database: Oid) -> Session {
+    let mut session = Session::new(services, functions, user, database);
+    session.guc = variables();
+    *session.slot::<Settings>() = variables::settings();
+    session
+}
 
 /// The indexes that the store says lack rows for the active snapshot.
 #[derive(Default)]
@@ -249,9 +276,7 @@ impl Kit {
             env: Rc::new(env),
             spi: Rc::new(NoSpi),
         });
-        let mut session = Session::new(services, Rc::new(table), Oid(10), Oid(5));
-        *session.slot::<Settings>() = variables::settings();
-        Kit { session, notices, clock, memory }
+        Kit { session: session(services, Rc::new(table), Oid(10), Oid(5)), notices, clock, memory }
     }
 
     /// Makes a table in `public` with a unique index of its primary key, if it has one, and gives its identifier.

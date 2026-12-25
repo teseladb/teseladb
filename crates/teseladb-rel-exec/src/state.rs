@@ -13,7 +13,7 @@ use teseladb_rel_core::{
 };
 use teseladb_rel_nodes::explain::Purpose;
 use teseladb_rel_nodes::instrument::Measure;
-use teseladb_rel_nodes::pipeline::Params;
+use teseladb_rel_nodes::pipeline::{Launches, Params};
 use teseladb_rel_nodes::{
     Bitmapset, CmdType, Node, PlannedStmt, RTEPermissionInfo, RangeTblEntry, SubPlan,
 };
@@ -141,6 +141,8 @@ pub(crate) struct EState {
     pub crosscheck: Option<Snapshot>,
     /// Whether other sessions may run a part of the plan.
     pub parallel: Cell<bool>,
+    /// The workers it asked for and those it had, from its start.
+    pub launches: Cell<Launches>,
     /// The part of the rows that the nodes being built give in this session, below a `Gather` or in a worker.
     pub flow: RefCell<Option<Rc<Flow>>>,
     /// The other workers of the same work, in one of them.
@@ -187,6 +189,7 @@ impl EState {
             purpose: Purpose::Run,
             crosscheck: None,
             parallel: Cell::new(false),
+            launches: Cell::default(),
             flow: RefCell::default(),
             mesh: RefCell::default(),
             exchanges: Cell::new(false),

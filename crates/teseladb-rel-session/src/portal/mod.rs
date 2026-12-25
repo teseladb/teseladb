@@ -15,9 +15,9 @@ use teseladb_rel_nodes::pipeline::{Execution, Params};
 use teseladb_rel_nodes::{CURSOR_OPT_HOLD, CURSOR_OPT_NO_SCROLL, PlannedStmt};
 
 pub use cursor::{close, current_row, fetch, open};
-pub use kept::portals;
+pub use kept::{portals, reserve};
 pub use run::{ALL, Completion, run, run_fetch, set_formats, start};
-pub(crate) use run::{Nowhere, Shape, strategy, targets, with_snapshot};
+pub(crate) use run::{Nowhere, Shape, at_some_snapshot, strategy, targets, with_snapshot};
 use store::Kept;
 
 use crate::node::activity;
@@ -90,6 +90,8 @@ pub struct Portal {
     at_end: Cell<bool>,
     position: Cell<u64>,
     pinned: Cell<bool>,
+    /// Whether it only keeps the name of a cursor whose statement is being planned.
+    is_reserved: Cell<bool>,
     /// Whether its rows are kept because its procedure ended the transaction.
     auto_held: Cell<bool>,
 }
@@ -229,6 +231,7 @@ pub fn create(
         at_end: Cell::new(true),
         position: Cell::default(),
         pinned: Cell::default(),
+        is_reserved: Cell::default(),
         auto_held: Cell::default(),
     });
     s.slot::<Portals>().named.insert(portal.name.clone(), portal.clone());

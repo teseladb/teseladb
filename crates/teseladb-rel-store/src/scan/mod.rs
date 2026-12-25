@@ -5,6 +5,7 @@ pub mod columns;
 #[cfg(test)]
 mod columns_tests;
 pub mod condition;
+pub mod division;
 pub mod found;
 mod part;
 pub mod pushed;
@@ -188,7 +189,7 @@ impl OrderedScan {
         let kv = self.reader.kv.clone();
         let spans = match self.part {
             None => found.spans,
-            Some(part) => part::of(&kv, self.reader.at, found.spans, part)?,
+            Some(part) => part::of(&self.reader, found.spans, part)?,
         };
         self.walk = Walk::new(kv, self.reader.at, spans, direction, limit);
         self.given = self.walk.place().clone();

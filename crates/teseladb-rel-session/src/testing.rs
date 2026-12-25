@@ -31,6 +31,8 @@ pub struct TestPort {
     pub reloaded: RefCell<Vec<(String, String)>>,
     pub version: Cell<u64>,
     pub backend: Cell<i32>,
+    pub zone: RefCell<Option<String>>,
+    pub most: Cell<Option<usize>>,
     /// The stack in use, for a test that says it.
     pub used: Cell<Option<usize>>,
     /// Whether the node stops.
@@ -100,6 +102,14 @@ impl Port for TestPort {
             Moment::Reloaded => self.reloaded.borrow().clone(),
             Moment::Written => self.written.borrow().clone(),
         }
+    }
+
+    fn zone(&self) -> Option<String> {
+        self.zone.borrow().clone()
+    }
+
+    fn most_sessions(&self) -> Option<usize> {
+        self.most.get()
     }
 
     fn settings_version(&self) -> u64 {

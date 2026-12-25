@@ -1,7 +1,7 @@
 //! Translated from replication/logical/relation.c of the reference (see NOTICE): which table here takes the changes of each
 //! table of the publisher, and how its columns match.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 use teseladb_rel_catalog::forms::{Form, PgIndex};
@@ -17,7 +17,7 @@ use teseladb_rel_core::relation::IndexInfo;
 use teseladb_rel_core::services::WaitPolicy;
 use teseladb_rel_core::{HashMap, Oid, Relation, Session, SqlError, SqlResult};
 use teseladb_rel_exec::check_subscription_target;
-use teseladb_rel_nodes::{CompareType, RangeVar};
+use teseladb_rel_nodes::{CompareType, Node, RangeVar};
 
 use crate::logical::proto::RemoteTable;
 use crate::logical::{Lsn, not_now, subscription};
@@ -43,6 +43,8 @@ pub(super) struct Entry {
     pub is_identity: bool,
     /// The state of the table in the subscription, and up to where it is copied.
     pub state: Cell<(u8, Lsn)>,
+    /// The defaults of the columns that the publisher does not have, by place, once a row needs them.
+    pub defaults: OnceCell<Vec<(usize, Node)>>,
     /// The version of the catalogs it was made with.
     version: u64,
 }
@@ -213,6 +215,7 @@ fn entry(
         index,
         is_identity,
         state,
+        defaults: OnceCell::new(),
         version,
     })
 }

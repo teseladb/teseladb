@@ -4,7 +4,7 @@
 //! 31-10-2026 (a match, or the compile error's message), with the limits of group numbers and
 //! names.
 
-use teseladb_mql::regex::Regex;
+use teseladb_regex::Regex;
 
 /// `(pattern, options, subject, match or compile error)`.
 type Case = (&'static str, &'static str, &'static str, Result<bool, &'static str>);

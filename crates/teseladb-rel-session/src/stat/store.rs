@@ -5,13 +5,14 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use teseladb_rel_core::columns::ColumnScan;
+use teseladb_rel_core::ids::pg_class;
 use teseladb_rel_core::pushed::{Call, Filter, GroupScan};
 use teseladb_rel_core::services::{
     Built, Direction, Placement, RowId, RowLock, RowScan, SampleSpec, ScanKey, ScanSpec, StoredRow,
     TempFile, WaitPolicy, WriteOutcome,
 };
 use teseladb_rel_core::usage::Usage;
-use teseladb_rel_core::{Datum, Oid, Relation, Row, Session, SqlResult, Store};
+use teseladb_rel_core::{CacheId, Datum, Oid, Relation, Row, Session, SqlResult, Store};
 
 use super::pending::{Change, Fate, Pending};
 use super::table::{database, relation};
@@ -115,7 +116,10 @@ fn counting(
     index: Option<Oid>,
     index_only: bool,
 ) -> Box<dyn RowScan> {
-    let key = (database_of(s, rel.oid), rel.oid, index.unwrap_or(Oid::INVALID));
+    // The old rows of a table that is written again are its own.
+    let again = rel.row.oid(pg_class::RELREWRITE).ok().filter(|table| table.is_valid());
+    let table = again.unwrap_or(rel.oid);
+    let key = (database_of(s, table), table, index.unwrap_or(Oid::INVALID));
     let counts = of(s).scans.entry(key).or_default().clone();
     if index.is_none() {
         add(&counts.scans, 1);
@@ -144,6 +148,25 @@ pub(crate) fn waited<T>(s: &mut Session, kind: u64, run: impl FnOnce(&mut Sessio
     result
 }
 
+/// The relation the old rows of a table are read through while a command writes them again, if one does.
+fn old_rows(s: &mut Session, rel: &Relation) -> SqlResult<Option<Oid>> {
+    let name = format!("pg_temp_{}", rel.oid);
+    let Some(row) = s.lookup(CacheId::Relnamensp, &[(&*name).into(), rel.namespace.into()])? else {
+        return Ok(None);
+    };
+    Ok((row.oid(pg_class::RELREWRITE)? == rel.oid).then_some(row.oid(pg_class::OID)?))
+}
+
+/// Whether the rows that go to a table are those it had. The reference writes them in a table that is not told of.
+fn is_written_again(s: &mut Session, table: Oid) -> SqlResult<bool> {
+    let Some((_, old)) = of(s).again.filter(|(of, _)| *of == table) else { return Ok(false) };
+    let goes_on = s.lookup(CacheId::Reloid, &[old.into()])?.is_some();
+    if !goes_on {
+        of(s).again = None;
+    }
+    Ok(goes_on)
+}
+
 /// Writes a row, and counts it if it was written.
 fn written(
     s: &mut Session,
@@ -163,7 +186,7 @@ fn written(
         *counters.at(relation::HIT) += hits;
     }
     let outcome = outcome?;
-    if matches!(outcome, WriteOutcome::Done(_)) {
+    if matches!(outcome, WriteOutcome::Done(_)) && !is_written_again(s, rel.oid)? {
         let depth = s.txn().depth(s).max(1);
         of(s).pending.changed(database, rel.oid, depth, change);
     }
@@ -285,6 +308,10 @@ impl Store for SessionStore {
 
     fn truncate(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<()> {
         self.0.truncate(s, rel)?;
+        if let Some(old) = old_rows(s, rel)? {
+            of(s).again = Some((rel.oid, old));
+            return Ok(());
+        }
         crate::logical::log::emptied(s, rel);
         if counts(s) {
             let (depth, database) = (s.txn().depth(s).max(1), database_of(s, rel.oid));
@@ -366,6 +393,19 @@ impl Store for SessionStore {
             return Ok(scan);
         }
         Ok(scan.map(|scan| counting(s, rel, scan, spec.index, spec.index_only)))
+    }
+
+    fn divide(
+        &self,
+        s: &mut Session,
+        rel: &Rc<Relation>,
+        nodes: &[Option<u64>],
+    ) -> SqlResult<Option<Vec<u8>>> {
+        self.0.divide(s, rel, nodes)
+    }
+
+    fn divided(&self, rel: &Rc<Relation>, division: &[u8]) -> Option<Rc<dyn Store>> {
+        self.0.divided(rel, division).map(|store| Rc::new(SessionStore(store)) as Rc<dyn Store>)
     }
 
     // Of the scans whose rows are looked at in the ranges, the rows counted are those that come back.

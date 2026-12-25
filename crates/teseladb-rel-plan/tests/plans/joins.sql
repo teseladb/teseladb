@@ -139,3 +139,21 @@ select b.id, b.a, b.c, count(*) from big b join small s on s.id = b.a group by b
 select w.p, w.q, w.k from wide w group by w.k, w.q, w.p
 %%
 select b.id, s.w from big b left join small s on b.a = s.id join tiny t on t.x = b.id join mid m on m.big_id = b.id
+%%
+select count(distinct a.v) from small a join small b on a.id = b.id
+%%
+select count(distinct b.v) from small a join small b on a.id = b.id
+%%
+select string_agg(a.w, ',' order by a.v) filter (where a.v > 3), max(b.w) from small a join small b on a.id = b.id
+%%
+select min(a.id), max(b.id) from big a join big b on a.id = b.id
+%%
+select a.v, count(distinct a.w) from small a join small b on a.id = b.id group by a.v
+%%
+select count(distinct a.v) from small a left join keyed k on k.id = a.id
+%%
+select a.id from small a left join (select count(*) as n from small group by ()) b on b.n = a.v
+%%
+select a.id from small a left join (select count(*) as n from small group by grouping sets ((), ())) b on b.n = a.v
+%%
+select t2.d, max(t2.c), min(t1.b) from nested t1 left join keyed t2 on t1.c = t2.a where t2.a = 7 and t1.c <> 72 group by t2.d

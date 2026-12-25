@@ -53,3 +53,9 @@ select k.id from keyed k, first_small(3) f where k.a = f.id for update of k
 update keyed k set b = f.v from first_small(3) f where k.a = f.id returning f, k.id
 %%
 select * from small where id in (select ids_of from ids_of(1, 2))
+%%
+update small set w = n.w from all_small() n where n.id = small.id returning n
+%%
+select n, n.v from all_small() n where n.id < 5
+%%
+delete from small using tiny t where t.x = small.id returning small.w, t.y

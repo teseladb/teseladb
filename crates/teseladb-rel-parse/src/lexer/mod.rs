@@ -439,7 +439,7 @@ impl<'a> Scanner<'a> {
         }
         match c {
             b'u' | b'U' => return self.unicode_escape(out),
-            b'\'' if !quote_escape_is_safe(s) => {
+            b'\'' if !quote_escape_is_safe(s)? => {
                 self.pos += 2;
                 return Err(SqlError::new(
                     states::NONSTANDARD_USE_OF_ESCAPE_CHARACTER,
@@ -471,14 +471,14 @@ fn single(c: u8) -> u16 {
     }
 }
 
-fn quote_escape_is_safe(s: &Session) -> bool {
-    match s.guc.get("backslash_quote").unwrap_or("safe_encoding") {
+fn quote_escape_is_safe(s: &Session) -> SqlResult<bool> {
+    Ok(match s.guc.text("backslash_quote")? {
         "safe_encoding" => {
             let encoding = s.guc.get("client_encoding").unwrap_or("utf8").to_ascii_lowercase();
             !CLIENT_ONLY.contains(&encoding.as_str())
         }
         value => matches!(value, "on" | "true" | "yes" | "1"),
-    }
+    })
 }
 
 /// `$tag$` at the start of a text.

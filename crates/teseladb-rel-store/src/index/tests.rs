@@ -1,7 +1,7 @@
 use teseladb_rel_core::ids::pg_type::{BOOLOID, INT4OID, JSONBOID, TEXTOID};
 use teseladb_rel_core::ids::{pg_am, pg_class, pg_index};
 use teseladb_rel_core::services::{ScanSpec, WriteOutcome};
-use teseladb_rel_core::{Datum, FnTable, Oid, Row, SqlResult, states};
+use teseladb_rel_core::{Datum, FnTable, Oid, Row, SqlError, SqlResult, states};
 use teseladb_rel_nodes::pipeline::Pipeline;
 use teseladb_rel_nodes::{Const, Node, to_text};
 
@@ -41,6 +41,12 @@ fn noise(size: usize) -> String {
         .collect()
 }
 
+/// The schema, the table and the constraint an error is of.
+fn names(error: &SqlError) -> [Option<&str>; 3] {
+    let f = &error.fields;
+    [&f.schema, &f.table, &f.constraint].map(|name| name.as_deref())
+}
+
 #[test]
 fn an_entry_too_large_is_refused_as_in_the_reference() {
     let (mut db, t) = db();
@@ -58,6 +64,7 @@ fn an_entry_too_large_is_refused_as_in_the_reference() {
     );
     let detail = "Index row references tuple (0,3) in relation \"t\".";
     assert_eq!(error.fields.detail.as_deref(), Some(detail));
+    assert_eq!(names(&error), ["public", "t", "t_name"].map(Some));
 }
 
 #[test]
@@ -71,6 +78,7 @@ fn a_unique_index_can_hold_one_null_or_many() {
     let one = [(pg_index::INDNULLSNOTDISTINCT, Datum::Bool(true))];
     let error = db.index_with(t, &[2], true, &one).unwrap_err();
     assert_eq!(error.code, states::UNIQUE_VIOLATION);
+    assert_eq!(names(&error)[..2], ["public", "t"].map(Some));
 }
 
 #[test]

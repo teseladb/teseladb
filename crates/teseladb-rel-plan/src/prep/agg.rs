@@ -199,34 +199,30 @@ pub fn agg_costs(p: &mut Planner<'_>, root: RootId) -> SqlResult<AggCosts> {
 /// The same of one of the phases of the groups, or of the only one.
 pub fn agg_costs_of(p: &mut Planner<'_>, root: RootId, split: AggSplit) -> SqlResult<AggCosts> {
     let mut costs = AggCosts::default();
-    let add = |to: &mut QualCost, cost: QualCost| {
-        to.startup += cost.startup;
-        to.per_tuple += cost.per_tuple;
-    };
     for state in p.st[root].aggtransinfos.clone() {
         // It reads the states of the first phase, or the rows.
         let combines = split == AggSplit::AggsplitFinalDeserial;
         let step = if combines { state.combinefn_oid } else { state.transfn_oid };
-        costs.transition.per_tuple += function_cost(p.s, step)?;
+        costs.transition += function_cost(p.s, step, None)?;
         if combines && state.deserialfn_oid.is_valid() {
-            costs.transition.per_tuple += function_cost(p.s, state.deserialfn_oid)?;
+            costs.transition += function_cost(p.s, state.deserialfn_oid, None)?;
         }
         if split == AggSplit::AggsplitInitialSerial && state.serialfn_oid.is_valid() {
-            costs.last.per_tuple += function_cost(p.s, state.serialfn_oid)?;
+            costs.last += function_cost(p.s, state.serialfn_oid, None)?;
         }
         if !combines {
             let given = state.args.iter().chain(&state.aggfilter);
-            add(&mut costs.transition, cost_qual_eval(p.s, Some(&mut p.st.view(root)), given)?);
+            costs.transition += cost_qual_eval(p.s, Some(&mut p.st.view(root)), given)?;
         }
         costs.space += space(p, &state)?;
     }
     for info in p.st[root].agginfos.clone() {
         if split != AggSplit::AggsplitInitialSerial && info.finalfn_oid.is_valid() {
-            costs.last.per_tuple += function_cost(p.s, info.finalfn_oid)?;
+            costs.last += function_cost(p.s, info.finalfn_oid, None)?;
         }
         if let Some(Node::Aggref(aggref)) = info.aggrefs.first() {
             let given = &aggref.aggdirectargs;
-            add(&mut costs.last, cost_qual_eval(p.s, Some(&mut p.st.view(root)), given)?);
+            costs.last += cost_qual_eval(p.s, Some(&mut p.st.view(root)), given)?;
         }
     }
     Ok(costs)

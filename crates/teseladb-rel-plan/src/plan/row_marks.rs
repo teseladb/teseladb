@@ -7,6 +7,7 @@ use teseladb_rel_nodes::{
     CmdType, LockClauseStrength, LockWaitPolicy, Node, PlanRowMark, RTEKind, RangeTblEntry,
     RowMarkClause, RowMarkType,
 };
+use teseladb_rel_parse::analyze::statement::check_select_locking;
 
 use crate::foreign;
 use crate::info::{Planner, RootId};
@@ -20,6 +21,10 @@ pub(super) fn preprocess_rowmarks(p: &mut Planner<'_>, root: RootId) -> SqlResul
         matches!(parse.command_type, CmdType::CmdUpdate | CmdType::CmdDelete | CmdType::CmdMerge);
     if parse.row_marks.is_empty() && !writes {
         return Ok(());
+    }
+    if let Some(Node::RowMarkClause(first)) = parse.row_marks.first() {
+        // The one that wrote the query could not see it when the lock is of a view.
+        check_select_locking(&parse, first.strength)?;
     }
     let from = parse.jointree.unwrap_or_default();
     let mut rels = relids_in_from(&from, false, false)?;

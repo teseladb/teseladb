@@ -14,7 +14,7 @@ use teseladb_rel_session::node::{Activity, Answer, Ask, Peers, shared};
 use teseladb_types::NodeId;
 
 use super::conn::Conn;
-use super::ranges::{Check, DEADLINE, PAUSE, answer};
+use super::ranges::{Check, DEADLINE, PAUSE};
 use super::side::Side;
 use crate::clock::wall_ms;
 use crate::logic::NodeMsg;
@@ -54,7 +54,7 @@ fn others(side: &Side, check: Check<'_>) -> SqlResult<Vec<NodeId>> {
     }
     let (tx, rx) = channel();
     side.ranges.tell(0, NodeMsg::OtherNodes(tx));
-    let nodes = answer(&rx, Instant::now() + DEADLINE, check)?;
+    let nodes = side.ranges.answer(&rx, Instant::now() + DEADLINE, check)?;
     nodes.ok_or_else(|| SqlError::internal("the node does not know the others"))
 }
 
@@ -67,7 +67,7 @@ fn may_be_there(side: &Rc<Side>, node: NodeId) -> SqlResult<bool> {
 fn ask_one(side: &Side, node: NodeId, ask: &[u8], check: Check<'_>) -> SqlResult<Asked> {
     let (tx, rx) = channel();
     side.ranges.tell(0, NodeMsg::AskRel(node, ask.to_vec(), tx));
-    Ok(match answer(&rx, Instant::now() + DEADLINE, check)?.flatten().as_deref() {
+    Ok(match side.ranges.answer(&rx, Instant::now() + DEADLINE, check)?.flatten().as_deref() {
         None | Some([]) => Asked::Unknown,
         Some([bytes, ..]) if bytes.is_empty() => Asked::Nothing,
         Some([bytes, ..]) => {
@@ -129,6 +129,7 @@ pub(super) fn answer_here(side: &Rc<Side>, ask: &Ask) -> Answer {
         _ => {}
     }
     let answer = node.sessions().answer(ask, wall_ms());
+    side.tell_over();
     match ask {
         Ask::Changing(database) => {
             let database = *database;
@@ -182,7 +183,7 @@ impl Peers for NodePeers {
             })
             .collect();
         for (node, rx) in sent {
-            let came = answer(&rx, Instant::now() + DEADLINE, &check)?.flatten();
+            let came = self.side.ranges.answer(&rx, Instant::now() + DEADLINE, &check)?.flatten();
             match came.as_deref() {
                 Some([first, ..]) if first.is_empty() => {}
                 Some([first, ..]) if let Ok(answer) = Answer::decode(first) => answers.push(answer),
@@ -234,6 +235,7 @@ impl Peers for NodePeers {
 
     fn note(&self, backend: i32, change: &mut dyn FnMut(&mut Activity)) {
         self.side.node.sessions().note(backend, change);
+        self.side.tell_over();
     }
 }
 

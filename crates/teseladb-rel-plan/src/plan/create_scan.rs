@@ -28,6 +28,7 @@ use crate::util::cost::cpu_operator_cost;
 use crate::util::expr::{expr_collation, expr_type, expr_typmod};
 use crate::util::make::or_clause;
 use crate::util::opfamily::LESS;
+use crate::util::placeholder::strip_noop;
 use crate::util::predtest::implied_by;
 use crate::util::replace::{column_of, expand};
 use crate::util::restrict::{extract_actual_clauses, rinfo_cost};
@@ -118,6 +119,12 @@ pub(super) fn scan_plan(
             | PathKind::Tid { .. }
             | PathKind::TidRange { .. }
     );
+    let mut subplan = None;
+    if let PathKind::SubqueryScan { subpath } = &path.kind {
+        let missing = || SqlError::internal("a subquery that is not planned");
+        let subroot = p.st[path.parent].subroot.ok_or_else(missing)?;
+        subplan = Some(create_plan(p, subroot, *subpath)?);
+    }
     if !own_quals {
         let mut here = quals.clone();
         if matches!(path.kind, PathKind::Scan(PlainScan::Remote)) {
@@ -198,12 +205,15 @@ pub(super) fn scan_plan(
         PathKind::Scan(PlainScan::WorkTable) => {
             let rte = p.st[root].rte(relid)?.clone();
             let owner = recursive_root(p.st, root, &rte)?;
-            WorkTableScan { scan, wt_param: p.st[owner].wt_param_id }.into()
+            let wt_param = p.st[owner].wt_param_id;
+            if wt_param < 0 {
+                let name = rte.ctename.as_deref().unwrap_or("");
+                let message = format!("could not find param ID for CTE \"{name}\"");
+                return Err(SqlError::internal(message));
+            }
+            WorkTableScan { scan, wt_param }.into()
         }
-        PathKind::SubqueryScan { subpath } => {
-            let missing = || SqlError::internal("a subquery that is not planned");
-            let subroot = p.st[path.parent].subroot.ok_or_else(missing)?;
-            let subplan = Some(create_plan(p, subroot, *subpath)?);
+        PathKind::SubqueryScan { .. } => {
             SubqueryScan { scan, subplan, ..SubqueryScan::default() }.into()
         }
         PathKind::Tid { quals: own } => tid_plan(p, root, scan, path, own, &quals)?,
@@ -223,7 +233,7 @@ fn scan_tlist(p: &mut Planner<'_>, root: RootId, path: &Path, flags: u32) -> Sql
         return Ok(Vec::new());
     }
     if takes_any_tlist(p, root, path, flags)
-        && let Some(mut tlist) = physical_tlist(p, root, path)?
+        && let Some(mut tlist) = physical_tlist(p, root, path)?.filter(|tlist| !tlist.is_empty())
     {
         if flags & LABEL != 0 {
             label_groups(&mut tlist, &path.target)?;
@@ -593,6 +603,7 @@ fn fix_operand(
     column: usize,
     operand: &mut Node,
 ) -> SqlResult<()> {
+    strip_noop(operand)?;
     let mut inside = &*operand;
     while let Node::RelabelType(e) = inside {
         inside = e.arg.as_ref().ok_or_else(mismatch)?;
@@ -608,7 +619,15 @@ fn fix_operand(
         }
     } else {
         let before = index.indexkeys[..column].iter().filter(|k| **k == 0).count();
-        let expr = index.indexprs.get(before).ok_or_else(mismatch)?;
+        let few = || SqlError::internal("too few entries in indexprs list");
+        let expr = index.indexprs.get(before).ok_or_else(few)?;
+        let key = match expr {
+            Node::RelabelType(e) => e.arg.as_ref(),
+            expr => Some(expr),
+        };
+        if key != Some(inside) {
+            return Err(mismatch());
+        }
         Var {
             varno: INDEX_VAR,
             varattno: place,

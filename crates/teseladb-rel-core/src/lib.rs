@@ -7,6 +7,7 @@ pub mod bytes;
 pub mod catalog_data;
 pub mod collate;
 pub mod columns;
+pub mod commands;
 pub mod datum;
 pub mod enums;
 pub mod error;

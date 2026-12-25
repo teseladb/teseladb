@@ -2,7 +2,7 @@
 //! that reads another one point to the columns the other gives, the operators know their functions, and what the plan depends
 //! on is noted.
 
-use teseladb_rel_core::ids::pg_type::{REGCLASSARRAYOID, REGCLASSOID};
+use teseladb_rel_core::ids::pg_type::{OIDOID, REGCLASSOID};
 use teseladb_rel_core::{Oid, SqlError, SqlResult};
 use teseladb_rel_nodes::{
     AggSplit, Bitmapset, INNER_VAR, Join, JoinType, NestLoop, NestLoopParam, Node, OUTER_VAR,
@@ -185,14 +185,29 @@ impl Fix<'_, '_> {
                     None => self.below(v, (inner, INNER_VAR), nulling)?.ok_or_else(missing),
                 }
             }
-            Vars::Written { relation, .. } if v.varno == relation => Ok(self.moved(v).into()),
-            Vars::Written { tlist, varno, .. } => {
+            Vars::Written { tlist, varno, relation } => {
                 if v.varreturningtype != VarReturningType::VarReturningDefault {
-                    return Err(SqlError::internal(
-                        "variable returning old/new found outside RETURNING list",
-                    ));
+                    if varno != OUTER_VAR {
+                        return Err(SqlError::internal(
+                            "variable returning old/new found outside RETURNING list",
+                        ));
+                    }
+                    if v.varno != relation {
+                        return Err(SqlError::internal(format!(
+                            "wrong varno {} (expected {relation}) for variable returning old/new",
+                            v.varno
+                        )));
+                    }
                 }
-                self.below(v, (tlist, varno), Nulling::Equal)?.ok_or_else(missing)
+                let is_own = v.varno == relation;
+                // A `RETURNING` never takes a column of the relation from the rows below, which have it as it was.
+                if (!is_own || varno != OUTER_VAR)
+                    && let Some(found) = self.below(v, (tlist, varno), Nulling::Equal)?
+                {
+                    return Ok(found);
+                }
+                let missing = || SqlError::internal("variable not found in subplan target lists");
+                is_own.then(|| self.moved(v).into()).ok_or_else(missing)
             }
         }
     }
@@ -238,14 +253,18 @@ impl Fix<'_, '_> {
 
     /// `search_indexed_tlist_for_non_var`: an expression the node below worked out already.
     fn known(&mut self, node: &Node) -> SqlResult<Option<Node>> {
-        if matches!(
-            node,
-            Node::Const(_)
-                | Node::Var(_)
-                | Node::PlaceHolderVar(_)
-                | Node::List(_)
-                | Node::TargetEntry(_)
-        ) {
+        // An expression of a `RETURNING` is over the row that was written, and the rows below have the one there was.
+        let is_returning = matches!(self.vars, Vars::Written { varno: OUTER_VAR, .. });
+        if is_returning
+            || matches!(
+                node,
+                Node::Const(_)
+                    | Node::Var(_)
+                    | Node::PlaceHolderVar(_)
+                    | Node::List(_)
+                    | Node::TargetEntry(_)
+            )
+        {
             return Ok(None);
         }
         let found = self.lists().into_iter().flatten().find_map(|(tlist, varno)| {
@@ -323,11 +342,9 @@ impl Fix<'_, '_> {
                     g.cols = g.refs.iter().map(|r| Node::IntItem(column(r))).collect();
                 }
             }
-            Node::Const(c) if matches!(c.consttype, REGCLASSOID | REGCLASSARRAYOID) => {
-                // `ISREGCLASSCONST`: the name of a table that has to be there, as that of a sequence.
-                if c.consttype == REGCLASSOID
-                    && let Some(value) = &c.constvalue
-                {
+            Node::Const(c) if matches!(c.consttype, REGCLASSOID | OIDOID) => {
+                // `ISREGCLASSCONST`: it may be a table that has to be there, as that of a sequence.
+                if let Some(value) = &c.constvalue {
                     self.p.st.glob.relation_oids.push(value.as_oid()?);
                 }
             }
@@ -618,12 +635,17 @@ fn set_refs(p: &mut Planner<'_>, node: &mut Node, at: At) -> SqlResult<()> {
         }
         Node::NestLoop(n) => fix_nest(p, n, at)?,
         Node::LookupJoin(n) => fix_nest(p, &mut n.nest, at)?,
-        Node::MergeJoin(n) => fix_join(p, &mut n.join, &mut n.mergeclauses, at)?,
+        Node::MergeJoin(n) => {
+            let clauses = &mut n.mergeclauses;
+            fix_join(p, &mut n.join, at, |p, _, sides| fix_list(p, clauses, at, sides))?;
+        }
         Node::HashJoin(n) => {
-            let tlist = tlist_below(&n.join.plan);
-            let vars = Vars::Below { tlist: &tlist, varno: OUTER_VAR, nulling: Nulling::Equal };
-            fix_list(p, &mut n.hashkeys, at, vars)?;
-            fix_join(p, &mut n.join, &mut n.hashclauses, at)?;
+            let (clauses, keys) = (&mut n.hashclauses, &mut n.hashkeys);
+            fix_join(p, &mut n.join, at, |p, tlist, sides| {
+                fix_list(p, clauses, at, sides)?;
+                let vars = Vars::Below { tlist, varno: OUTER_VAR, nulling: Nulling::Equal };
+                fix_list(p, keys, at, vars)
+            })?;
         }
         Node::LockRows(n) => {
             fix_dummy(p, &mut n.plan, at)?;
@@ -716,14 +738,20 @@ fn fix_window(p: &mut Planner<'_>, n: &mut WindowAgg, at: At) -> SqlResult<()> {
     fix_list(p, &mut n.run_condition_orig, each, Vars::Scan)
 }
 
-/// `set_join_references`. `own` are the conditions the kind of join looks at by itself.
-fn fix_join(p: &mut Planner<'_>, join: &mut Join, own: &mut [Node], at: At) -> SqlResult<()> {
+/// `set_join_references`. `own` is for what the kind of join has by itself, with the columns of the outer side and those of
+/// both.
+fn fix_join(
+    p: &mut Planner<'_>,
+    join: &mut Join,
+    at: At,
+    own: impl FnOnce(&mut Planner<'_>, &[Node], Vars<'_>) -> SqlResult<()>,
+) -> SqlResult<()> {
     let outer = tlist_below(&join.plan);
     let inner = join.plan.righttree.as_ref().and_then(Node::plan);
     let inner = inner.map(|b| b.targetlist.clone()).unwrap_or_default();
     let vars = |nulling| Vars::Sides { outer: &outer, inner: &inner, nulling };
     fix_list(p, &mut join.joinqual, at, vars(Nulling::Equal))?;
-    fix_list(p, own, at, vars(Nulling::Equal))?;
+    own(p, &outer, vars(Nulling::Equal))?;
     // What comes out can be null also by this join.
     let after =
         if join.jointype == JoinType::JoinInner { Nulling::Equal } else { Nulling::Superset };
@@ -733,13 +761,15 @@ fn fix_join(p: &mut Planner<'_>, join: &mut Join, own: &mut [Node], at: At) -> S
 }
 
 fn fix_nest(p: &mut Planner<'_>, n: &mut NestLoop, at: At) -> SqlResult<()> {
-    let outer = tlist_below(&n.join.plan);
     let given = n.join.plan.lefttree.as_ref().and_then(Node::plan);
     let each = at.tlist(given.map_or(0.0, |plan| plan.plan_rows));
-    for param in &mut n.nest_params {
-        *param = fix_nest_param(p, param, &outer, each)?;
-    }
-    fix_join(p, &mut n.join, &mut [], at)
+    let params = &mut n.nest_params;
+    fix_join(p, &mut n.join, at, |p, outer, _| {
+        for param in params {
+            *param = fix_nest_param(p, param, outer, each)?;
+        }
+        Ok(())
+    })
 }
 
 /// A parameter of a nested loop as the plan has it: the column of the outer side with its value.

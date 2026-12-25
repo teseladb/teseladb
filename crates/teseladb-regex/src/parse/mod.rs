@@ -43,7 +43,7 @@ pub(super) struct Flags {
     pub ascii_posix: bool,
     /// `(?aT)`: `[:digit:]` and `[:xdigit:]` stay ASCII under UCP.
     pub ascii_digit: bool,
-    /// The pattern comes from a translation ([`crate::regex::Regex::without_length_limit`]), which
+    /// The pattern comes from a translation ([`crate::Regex::without_length_limit`]), which
     /// may use `\b{g}`, a grapheme cluster boundary that PCRE2 lacks.
     pub translated: bool,
 }

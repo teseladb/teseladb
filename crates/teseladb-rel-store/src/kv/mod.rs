@@ -262,6 +262,19 @@ pub struct SpanStats {
     pub bytes: u64,
 }
 
+/// The part of a span that a range has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvPart {
+    /// Its first key.
+    pub start: Vec<u8>,
+    /// Where it ends.
+    pub end: Vec<u8>,
+    /// The node that leads it, as far as this one knows.
+    pub leader: Option<u64>,
+    /// How many pieces of about a block it has, one at least.
+    pub pieces: u64,
+}
+
 /// Some keys of a span chosen at random.
 #[derive(Clone, Debug, Default)]
 pub struct KvSample {
@@ -361,6 +374,14 @@ pub trait Kv {
     }
     /// Where a span is and how much it holds.
     fn stats(&mut self, span: &Span) -> SqlResult<SpanStats>;
+    /// The parts of a span that each range has, in order; none when it is not known.
+    fn parts(&mut self, _: &Span) -> SqlResult<Vec<KvPart>> {
+        Ok(Vec::new())
+    }
+    /// The keys where some pieces of a part start, by their places in it, which go up. One that is no longer there is left out.
+    fn part_cuts(&mut self, _: &KvPart, _places: &[u64]) -> SqlResult<Vec<Vec<u8>>> {
+        Ok(Vec::new())
+    }
 }
 
 /// The ranges as a session shares them between the calls of the store.

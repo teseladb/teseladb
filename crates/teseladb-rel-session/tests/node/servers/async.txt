@@ -1,0 +1,1682 @@
+> SET timezone = 'PST8PDT'
+[SET]
+
+> CREATE EXTENSION @wrapper@
+[CREATE EXTENSION]
+
+> CREATE SERVER testserver1 FOREIGN DATA WRAPPER @wrapper@
+[CREATE SERVER]
+
+> CREATE SERVER loopback FOREIGN DATA WRAPPER @wrapper@
+> 	OPTIONS (host '127.0.0.1', dbname 'fdw029v', port '5519')
+[CREATE SERVER]
+
+> CREATE SERVER loopback2 FOREIGN DATA WRAPPER @wrapper@
+> 	OPTIONS (host '127.0.0.1', dbname 'fdw029v', port '5519')
+[CREATE SERVER]
+
+> CREATE SERVER loopback3 FOREIGN DATA WRAPPER @wrapper@
+> 	OPTIONS (host '127.0.0.1', dbname 'fdw029v', port '5519')
+[CREATE SERVER]
+
+> CREATE USER MAPPING FOR public SERVER testserver1
+> 	OPTIONS (user 'value', password 'value')
+[CREATE USER MAPPING]
+
+> CREATE USER MAPPING FOR CURRENT_USER SERVER loopback OPTIONS (user 'ref')
+[CREATE USER MAPPING]
+
+> CREATE USER MAPPING FOR CURRENT_USER SERVER loopback2 OPTIONS (user 'ref')
+[CREATE USER MAPPING]
+
+> CREATE USER MAPPING FOR public SERVER loopback3 OPTIONS (user 'ref')
+[CREATE USER MAPPING]
+
+> CREATE TYPE user_enum AS ENUM ('foo', 'bar', 'buz')
+[CREATE TYPE]
+
+> CREATE SCHEMA "S 1"
+[CREATE SCHEMA]
+
+> CREATE TABLE "S 1"."T 1" (
+> 	"C 1" int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	c4 timestamptz,
+> 	c5 timestamp,
+> 	c6 varchar(10),
+> 	c7 char(10),
+> 	c8 user_enum,
+> 	CONSTRAINT t1_pkey PRIMARY KEY ("C 1")
+> )
+[CREATE TABLE]
+
+> CREATE TABLE "S 1"."T 2" (
+> 	c1 int NOT NULL,
+> 	c2 text,
+> 	CONSTRAINT t2_pkey PRIMARY KEY (c1)
+> )
+[CREATE TABLE]
+
+> CREATE TABLE "S 1"."T 3" (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	CONSTRAINT t3_pkey PRIMARY KEY (c1)
+> )
+[CREATE TABLE]
+
+> CREATE TABLE "S 1"."T 4" (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	CONSTRAINT t4_pkey PRIMARY KEY (c1)
+> )
+[CREATE TABLE]
+
+> ALTER TABLE "S 1"."T 1" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> ALTER TABLE "S 1"."T 2" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> ALTER TABLE "S 1"."T 3" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> ALTER TABLE "S 1"."T 4" SET (autovacuum_enabled = 'false')
+[ALTER TABLE]
+
+> INSERT INTO "S 1"."T 1"
+> 	SELECT id,
+> 	       id % 10,
+> 	       to_char(id, 'FM00000'),
+> 	       '1970-01-01'::timestamptz + ((id % 100) || ' days')::interval,
+> 	       '1970-01-01'::timestamp + ((id % 100) || ' days')::interval,
+> 	       id % 10,
+> 	       id % 10,
+> 	       'foo'::user_enum
+> 	FROM generate_series(1, 1000) id
+[INSERT 0 1000]
+
+> INSERT INTO "S 1"."T 2"
+> 	SELECT id,
+> 	       'AAA' || to_char(id, 'FM000')
+> 	FROM generate_series(1, 100) id
+[INSERT 0 100]
+
+> INSERT INTO "S 1"."T 3"
+> 	SELECT id,
+> 	       id + 1,
+> 	       'AAA' || to_char(id, 'FM000')
+> 	FROM generate_series(1, 100) id
+[INSERT 0 100]
+
+> DELETE FROM "S 1"."T 3" WHERE c1 % 2 != 0
+[DELETE 50]
+
+> INSERT INTO "S 1"."T 4"
+> 	SELECT id,
+> 	       id + 1,
+> 	       'AAA' || to_char(id, 'FM000')
+> 	FROM generate_series(1, 100) id
+[INSERT 0 100]
+
+> DELETE FROM "S 1"."T 4" WHERE c1 % 3 != 0
+[DELETE 67]
+
+> ANALYZE "S 1"."T 1"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> ANALYZE "S 1"."T 2"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> ANALYZE "S 1"."T 3"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> ANALYZE "S 1"."T 4"
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 0]
+
+> CREATE FOREIGN TABLE ft1 (
+> 	c0 int,
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text,
+> 	c4 timestamptz,
+> 	c5 timestamp,
+> 	c6 varchar(10),
+> 	c7 char(10) default 'ft1',
+> 	c8 user_enum
+> ) SERVER loopback
+[CREATE FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft1 DROP COLUMN c0
+[ALTER FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft2 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	cx int,
+> 	c3 text,
+> 	c4 timestamptz,
+> 	c5 timestamp,
+> 	c6 varchar(10),
+> 	c7 char(10) default 'ft2',
+> 	c8 user_enum
+> ) SERVER loopback
+[CREATE FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft2 DROP COLUMN cx
+[ALTER FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft4 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback OPTIONS (schema_name 'S 1', table_name 'T 3')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft5 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback OPTIONS (schema_name 'S 1', table_name 'T 4')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft6 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback2 OPTIONS (schema_name 'S 1', table_name 'T 4')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE ft7 (
+> 	c1 int NOT NULL,
+> 	c2 int NOT NULL,
+> 	c3 text
+> ) SERVER loopback3 OPTIONS (schema_name 'S 1', table_name 'T 4')
+[CREATE FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft1 OPTIONS (schema_name 'S 1', table_name 'T 1')
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft2 OPTIONS (schema_name 'S 1', table_name 'T 1')
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft1 ALTER COLUMN c1 OPTIONS (column_name 'C 1')
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE ft2 ALTER COLUMN c1 OPTIONS (column_name 'C 1')
+[ALTER FOREIGN TABLE]
+
+> ANALYZE ft1
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 1]
+
+> ALTER FOREIGN TABLE ft2 OPTIONS (use_remote_estimate 'true')
+[ALTER FOREIGN TABLE]
+
+> ALTER SERVER loopback OPTIONS (DROP extensions)
+ERROR: option "extensions" not found
+
+> ALTER SERVER loopback OPTIONS (ADD async_capable 'true')
+[ALTER SERVER]
+
+> ALTER SERVER loopback2 OPTIONS (ADD async_capable 'true')
+[ALTER SERVER]
+
+> CREATE TABLE async_pt (a int, b int, c text) PARTITION BY RANGE (a)
+[CREATE TABLE]
+
+> CREATE TABLE base_tbl1 (a int, b int, c text)
+[CREATE TABLE]
+
+> CREATE TABLE base_tbl2 (a int, b int, c text)
+[CREATE TABLE]
+
+> CREATE FOREIGN TABLE async_p1 PARTITION OF async_pt FOR VALUES FROM (1000) TO (2000)
+>   SERVER loopback OPTIONS (table_name 'base_tbl1')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE async_p2 PARTITION OF async_pt FOR VALUES FROM (2000) TO (3000)
+>   SERVER loopback2 OPTIONS (table_name 'base_tbl2')
+[CREATE FOREIGN TABLE]
+
+> INSERT INTO async_p1 SELECT 1000 + i, i, to_char(i, 'FM0000') FROM generate_series(0, 999, 5) i
+[INSERT 0 200]
+
+> INSERT INTO async_p2 SELECT 2000 + i, i, to_char(i, 'FM0000') FROM generate_series(0, 999, 5) i
+[INSERT 0 200]
+
+> ANALYZE async_pt
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 3]
+
+> CREATE TABLE result_tbl (a int, b int, c text)
+[CREATE TABLE]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> INSERT INTO result_tbl SELECT * FROM async_pt WHERE b % 100 = 0
+QUERY PLAN
+Insert on public.result_tbl
+  ->  Append
+        ->  Async Foreign Scan on public.async_p1 async_pt_1
+              Output: async_pt_1.a, async_pt_1.b, async_pt_1.c
+              Remote SQL: SELECT a, b, c FROM public.base_tbl1 WHERE (((b % 100) = 0))
+        ->  Async Foreign Scan on public.async_p2 async_pt_2
+              Output: async_pt_2.a, async_pt_2.b, async_pt_2.c
+              Remote SQL: SELECT a, b, c FROM public.base_tbl2 WHERE (((b % 100) = 0))
+[EXPLAIN]
+
+> INSERT INTO result_tbl SELECT * FROM async_pt WHERE b % 100 = 0
+[INSERT 0 20]
+
+> SELECT * FROM result_tbl ORDER BY a
+a|b|c
+1000|0|0000
+1100|100|0100
+1200|200|0200
+1300|300|0300
+1400|400|0400
+1500|500|0500
+1600|600|0600
+1700|700|0700
+1800|800|0800
+1900|900|0900
+2000|0|0000
+2100|100|0100
+2200|200|0200
+2300|300|0300
+2400|400|0400
+2500|500|0500
+2600|600|0600
+2700|700|0700
+2800|800|0800
+2900|900|0900
+[SELECT 20]
+
+> DELETE FROM result_tbl
+[DELETE 20]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> INSERT INTO result_tbl SELECT * FROM async_pt WHERE b === 505
+ERROR: operator does not exist: integer === integer (There is no operator of that name.)
+
+> INSERT INTO result_tbl SELECT * FROM async_pt WHERE b === 505
+ERROR: operator does not exist: integer === integer (There is no operator of that name.)
+
+> SELECT * FROM result_tbl ORDER BY a
+a|b|c
+[SELECT 0]
+
+> DELETE FROM result_tbl
+[DELETE 0]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> INSERT INTO result_tbl SELECT a, b, 'AAA' || c FROM async_pt WHERE b === 505
+ERROR: operator does not exist: integer === integer (There is no operator of that name.)
+
+> INSERT INTO result_tbl SELECT a, b, 'AAA' || c FROM async_pt WHERE b === 505
+ERROR: operator does not exist: integer === integer (There is no operator of that name.)
+
+> SELECT * FROM result_tbl ORDER BY a
+a|b|c
+[SELECT 0]
+
+> DELETE FROM result_tbl
+[DELETE 0]
+
+> CREATE FOREIGN TABLE async_p_broken PARTITION OF async_pt FOR VALUES FROM (10000) TO (10001)
+>   SERVER loopback OPTIONS (table_name 'non_existent_table')
+[CREATE FOREIGN TABLE]
+
+> SELECT * FROM async_pt
+a|b|c
+1000|0|0000
+1005|5|0005
+1010|10|0010
+1015|15|0015
+1020|20|0020
+1025|25|0025
+1030|30|0030
+1035|35|0035
+1040|40|0040
+1045|45|0045
+1050|50|0050
+1055|55|0055
+1060|60|0060
+1065|65|0065
+1070|70|0070
+1075|75|0075
+1080|80|0080
+1085|85|0085
+1090|90|0090
+1095|95|0095
+1100|100|0100
+1105|105|0105
+1110|110|0110
+1115|115|0115
+1120|120|0120
+1125|125|0125
+1130|130|0130
+1135|135|0135
+1140|140|0140
+1145|145|0145
+1150|150|0150
+1155|155|0155
+1160|160|0160
+1165|165|0165
+1170|170|0170
+1175|175|0175
+1180|180|0180
+1185|185|0185
+1190|190|0190
+1195|195|0195
+1200|200|0200
+1205|205|0205
+1210|210|0210
+1215|215|0215
+1220|220|0220
+1225|225|0225
+1230|230|0230
+1235|235|0235
+1240|240|0240
+1245|245|0245
+1250|250|0250
+1255|255|0255
+1260|260|0260
+1265|265|0265
+1270|270|0270
+1275|275|0275
+1280|280|0280
+1285|285|0285
+1290|290|0290
+1295|295|0295
+1300|300|0300
+1305|305|0305
+1310|310|0310
+1315|315|0315
+1320|320|0320
+1325|325|0325
+1330|330|0330
+1335|335|0335
+1340|340|0340
+1345|345|0345
+1350|350|0350
+1355|355|0355
+1360|360|0360
+1365|365|0365
+1370|370|0370
+1375|375|0375
+1380|380|0380
+1385|385|0385
+1390|390|0390
+1395|395|0395
+1400|400|0400
+1405|405|0405
+1410|410|0410
+1415|415|0415
+1420|420|0420
+1425|425|0425
+1430|430|0430
+1435|435|0435
+1440|440|0440
+1445|445|0445
+1450|450|0450
+1455|455|0455
+1460|460|0460
+1465|465|0465
+1470|470|0470
+1475|475|0475
+1480|480|0480
+1485|485|0485
+1490|490|0490
+1495|495|0495
+2000|0|0000
+2005|5|0005
+2010|10|0010
+2015|15|0015
+2020|20|0020
+2025|25|0025
+2030|30|0030
+2035|35|0035
+2040|40|0040
+2045|45|0045
+2050|50|0050
+2055|55|0055
+2060|60|0060
+2065|65|0065
+2070|70|0070
+2075|75|0075
+2080|80|0080
+2085|85|0085
+2090|90|0090
+2095|95|0095
+2100|100|0100
+2105|105|0105
+2110|110|0110
+2115|115|0115
+2120|120|0120
+2125|125|0125
+2130|130|0130
+2135|135|0135
+2140|140|0140
+2145|145|0145
+2150|150|0150
+2155|155|0155
+2160|160|0160
+2165|165|0165
+2170|170|0170
+2175|175|0175
+2180|180|0180
+2185|185|0185
+2190|190|0190
+2195|195|0195
+2200|200|0200
+2205|205|0205
+2210|210|0210
+2215|215|0215
+2220|220|0220
+2225|225|0225
+2230|230|0230
+2235|235|0235
+2240|240|0240
+2245|245|0245
+2250|250|0250
+2255|255|0255
+2260|260|0260
+2265|265|0265
+2270|270|0270
+2275|275|0275
+2280|280|0280
+2285|285|0285
+2290|290|0290
+2295|295|0295
+2300|300|0300
+2305|305|0305
+2310|310|0310
+2315|315|0315
+2320|320|0320
+2325|325|0325
+2330|330|0330
+2335|335|0335
+2340|340|0340
+2345|345|0345
+2350|350|0350
+2355|355|0355
+2360|360|0360
+2365|365|0365
+2370|370|0370
+2375|375|0375
+2380|380|0380
+2385|385|0385
+2390|390|0390
+2395|395|0395
+2400|400|0400
+2405|405|0405
+2410|410|0410
+2415|415|0415
+2420|420|0420
+2425|425|0425
+2430|430|0430
+2435|435|0435
+2440|440|0440
+2445|445|0445
+2450|450|0450
+2455|455|0455
+2460|460|0460
+2465|465|0465
+2470|470|0470
+2475|475|0475
+2480|480|0480
+2485|485|0485
+2490|490|0490
+2495|495|0495
+1500|500|0500
+1505|505|0505
+1510|510|0510
+1515|515|0515
+1520|520|0520
+1525|525|0525
+1530|530|0530
+1535|535|0535
+1540|540|0540
+1545|545|0545
+1550|550|0550
+1555|555|0555
+1560|560|0560
+1565|565|0565
+1570|570|0570
+1575|575|0575
+1580|580|0580
+1585|585|0585
+1590|590|0590
+1595|595|0595
+1600|600|0600
+1605|605|0605
+1610|610|0610
+1615|615|0615
+1620|620|0620
+1625|625|0625
+1630|630|0630
+1635|635|0635
+1640|640|0640
+1645|645|0645
+1650|650|0650
+1655|655|0655
+1660|660|0660
+1665|665|0665
+1670|670|0670
+1675|675|0675
+1680|680|0680
+1685|685|0685
+1690|690|0690
+1695|695|0695
+1700|700|0700
+1705|705|0705
+1710|710|0710
+1715|715|0715
+1720|720|0720
+1725|725|0725
+1730|730|0730
+1735|735|0735
+1740|740|0740
+1745|745|0745
+1750|750|0750
+1755|755|0755
+1760|760|0760
+1765|765|0765
+1770|770|0770
+1775|775|0775
+1780|780|0780
+1785|785|0785
+1790|790|0790
+1795|795|0795
+1800|800|0800
+1805|805|0805
+1810|810|0810
+1815|815|0815
+1820|820|0820
+1825|825|0825
+1830|830|0830
+1835|835|0835
+1840|840|0840
+1845|845|0845
+1850|850|0850
+1855|855|0855
+1860|860|0860
+1865|865|0865
+1870|870|0870
+1875|875|0875
+1880|880|0880
+1885|885|0885
+1890|890|0890
+1895|895|0895
+1900|900|0900
+1905|905|0905
+1910|910|0910
+1915|915|0915
+1920|920|0920
+1925|925|0925
+1930|930|0930
+1935|935|0935
+1940|940|0940
+1945|945|0945
+1950|950|0950
+1955|955|0955
+1960|960|0960
+1965|965|0965
+1970|970|0970
+1975|975|0975
+1980|980|0980
+1985|985|0985
+1990|990|0990
+1995|995|0995
+2500|500|0500
+2505|505|0505
+2510|510|0510
+2515|515|0515
+2520|520|0520
+2525|525|0525
+2530|530|0530
+2535|535|0535
+2540|540|0540
+2545|545|0545
+2550|550|0550
+2555|555|0555
+2560|560|0560
+2565|565|0565
+2570|570|0570
+2575|575|0575
+2580|580|0580
+2585|585|0585
+2590|590|0590
+2595|595|0595
+2600|600|0600
+2605|605|0605
+2610|610|0610
+2615|615|0615
+2620|620|0620
+2625|625|0625
+2630|630|0630
+2635|635|0635
+2640|640|0640
+2645|645|0645
+2650|650|0650
+2655|655|0655
+2660|660|0660
+2665|665|0665
+2670|670|0670
+2675|675|0675
+2680|680|0680
+2685|685|0685
+2690|690|0690
+2695|695|0695
+2700|700|0700
+2705|705|0705
+2710|710|0710
+2715|715|0715
+2720|720|0720
+2725|725|0725
+2730|730|0730
+2735|735|0735
+2740|740|0740
+2745|745|0745
+2750|750|0750
+2755|755|0755
+2760|760|0760
+2765|765|0765
+2770|770|0770
+2775|775|0775
+2780|780|0780
+2785|785|0785
+2790|790|0790
+2795|795|0795
+2800|800|0800
+2805|805|0805
+2810|810|0810
+2815|815|0815
+2820|820|0820
+2825|825|0825
+2830|830|0830
+2835|835|0835
+2840|840|0840
+2845|845|0845
+2850|850|0850
+2855|855|0855
+2860|860|0860
+2865|865|0865
+2870|870|0870
+2875|875|0875
+2880|880|0880
+2885|885|0885
+2890|890|0890
+2895|895|0895
+2900|900|0900
+2905|905|0905
+2910|910|0910
+2915|915|0915
+2920|920|0920
+2925|925|0925
+2930|930|0930
+2935|935|0935
+2940|940|0940
+2945|945|0945
+2950|950|0950
+2955|955|0955
+2960|960|0960
+2965|965|0965
+2970|970|0970
+2975|975|0975
+2980|980|0980
+2985|985|0985
+2990|990|0990
+2995|995|0995
+ERROR: relation "public.non_existent_table" does not exist
+
+> DROP FOREIGN TABLE async_p_broken
+[DROP FOREIGN TABLE]
+
+> CREATE TABLE base_tbl3 (a int, b int, c text)
+[CREATE TABLE]
+
+> CREATE FOREIGN TABLE async_p3 PARTITION OF async_pt FOR VALUES FROM (3000) TO (4000)
+>   SERVER loopback2 OPTIONS (table_name 'base_tbl3')
+[CREATE FOREIGN TABLE]
+
+> INSERT INTO async_p3 SELECT 3000 + i, i, to_char(i, 'FM0000') FROM generate_series(0, 999, 5) i
+[INSERT 0 200]
+
+> ANALYZE async_pt
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 4]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> INSERT INTO result_tbl SELECT * FROM async_pt WHERE b === 505
+ERROR: operator does not exist: integer === integer (There is no operator of that name.)
+
+> INSERT INTO result_tbl SELECT * FROM async_pt WHERE b === 505
+ERROR: operator does not exist: integer === integer (There is no operator of that name.)
+
+> SELECT * FROM result_tbl ORDER BY a
+a|b|c
+[SELECT 0]
+
+> DELETE FROM result_tbl
+[DELETE 0]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT o.x FROM (VALUES (2505), (3505)) o(x), LATERAL (SELECT a FROM async_pt WHERE a = o.x OR a = 1505 LIMIT 1) s ORDER BY o.x
+QUERY PLAN
+Sort
+  Output: "*VALUES*".column1
+  Sort Key: "*VALUES*".column1
+  ->  Nested Loop
+        Output: "*VALUES*".column1
+        ->  Values Scan on "*VALUES*"
+              Output: "*VALUES*".column1
+        ->  Limit
+              Output: NULL::integer
+              ->  Append
+                    ->  Async Foreign Scan on public.async_p1 async_pt_1
+                          Output: NULL::integer
+                          Remote SQL: SELECT NULL FROM public.base_tbl1 WHERE (((a = $1::integer) OR (a = 1505)))
+                    ->  Async Foreign Scan on public.async_p2 async_pt_2
+                          Output: NULL::integer
+                          Remote SQL: SELECT NULL FROM public.base_tbl2 WHERE (((a = $1::integer) OR (a = 1505)))
+                    ->  Async Foreign Scan on public.async_p3 async_pt_3
+                          Output: NULL::integer
+                          Remote SQL: SELECT NULL FROM public.base_tbl3 WHERE (((a = $1::integer) OR (a = 1505)))
+[EXPLAIN]
+
+> SELECT o.x FROM (VALUES (2505), (3505)) o(x), LATERAL (SELECT a FROM async_pt WHERE a = o.x OR a = 1505 LIMIT 1) s ORDER BY o.x
+x
+2505
+3505
+[SELECT 2]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT o.x FROM (VALUES (2505), (3505)) o(x), LATERAL (SELECT a FROM async_pt WHERE a = o.x OR (a = 1505 AND o.x = 2505) LIMIT 1) s ORDER BY o.x
+QUERY PLAN
+Sort
+  Output: "*VALUES*".column1
+  Sort Key: "*VALUES*".column1
+  ->  Nested Loop
+        Output: "*VALUES*".column1
+        ->  Values Scan on "*VALUES*"
+              Output: "*VALUES*".column1
+        ->  Limit
+              Output: NULL::integer
+              ->  Append
+                    ->  Async Foreign Scan on public.async_p1 async_pt_1
+                          Output: NULL::integer
+                          Remote SQL: SELECT NULL FROM public.base_tbl1 WHERE (((a = $1::integer) OR ((a = 1505) AND ($1::integer = 2505))))
+                    ->  Async Foreign Scan on public.async_p2 async_pt_2
+                          Output: NULL::integer
+                          Remote SQL: SELECT NULL FROM public.base_tbl2 WHERE (((a = $1::integer) OR ((a = 1505) AND ($1::integer = 2505))))
+                    ->  Async Foreign Scan on public.async_p3 async_pt_3
+                          Output: NULL::integer
+                          Remote SQL: SELECT NULL FROM public.base_tbl3 WHERE (((a = $1::integer) OR ((a = 1505) AND ($1::integer = 2505))))
+[EXPLAIN]
+
+> SELECT o.x FROM (VALUES (2505), (3505)) o(x), LATERAL (SELECT a FROM async_pt WHERE a = o.x OR (a = 1505 AND o.x = 2505) LIMIT 1) s ORDER BY o.x
+x
+2505
+3505
+[SELECT 2]
+
+> COPY async_pt TO stdout
+ERROR: cannot copy from foreign table "async_p1" (Partition "async_p1" is a foreign table in partitioned table "async_pt".)
+
+> DROP FOREIGN TABLE async_p3
+[DROP FOREIGN TABLE]
+
+> DROP TABLE base_tbl3
+[DROP TABLE]
+
+> CREATE TABLE async_p3 PARTITION OF async_pt FOR VALUES FROM (3000) TO (4000)
+[CREATE TABLE]
+
+> INSERT INTO async_p3 SELECT 3000 + i, i, to_char(i, 'FM0000') FROM generate_series(0, 999, 5) i
+[INSERT 0 200]
+
+> ANALYZE async_pt
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 3]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> INSERT INTO result_tbl SELECT * FROM async_pt WHERE b === 505
+ERROR: operator does not exist: integer === integer (There is no operator of that name.)
+
+> INSERT INTO result_tbl SELECT * FROM async_pt WHERE b === 505
+ERROR: operator does not exist: integer === integer (There is no operator of that name.)
+
+> SELECT * FROM result_tbl ORDER BY a
+a|b|c
+[SELECT 0]
+
+> DELETE FROM result_tbl
+[DELETE 0]
+
+> SET enable_partitionwise_join TO true
+[SET]
+
+> CREATE TABLE join_tbl (a1 int, b1 int, c1 text, a2 int, b2 int, c2 text)
+[CREATE TABLE]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> INSERT INTO join_tbl SELECT * FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0
+QUERY PLAN
+Insert on public.join_tbl
+  ->  Append
+        ->  Async Foreign Scan
+              Output: t1_1.a, t1_1.b, t1_1.c, t2_1.a, t2_1.b, t2_1.c
+              Relations: (public.async_p1 t1_1) INNER JOIN (public.async_p1 t2_1)
+              Remote SQL: SELECT r5.a, r5.b, r5.c, r8.a, r8.b, r8.c FROM (public.base_tbl1 r5 INNER JOIN public.base_tbl1 r8 ON (((r5.a = r8.a)) AND ((r5.b = r8.b)) AND (((r5.b % 100) = 0))))
+        ->  Async Foreign Scan
+              Output: t1_2.a, t1_2.b, t1_2.c, t2_2.a, t2_2.b, t2_2.c
+              Relations: (public.async_p2 t1_2) INNER JOIN (public.async_p2 t2_2)
+              Remote SQL: SELECT r6.a, r6.b, r6.c, r9.a, r9.b, r9.c FROM (public.base_tbl2 r6 INNER JOIN public.base_tbl2 r9 ON (((r6.a = r9.a)) AND ((r6.b = r9.b)) AND (((r6.b % 100) = 0))))
+        ->  Hash Join
+              Output: t1_3.a, t1_3.b, t1_3.c, t2_3.a, t2_3.b, t2_3.c
+              Hash Cond: ((t2_3.a = t1_3.a) AND (t2_3.b = t1_3.b))
+              ->  Seq Scan on public.async_p3 t2_3
+                    Output: t2_3.a, t2_3.b, t2_3.c
+              ->  Hash
+                    Output: t1_3.a, t1_3.b, t1_3.c
+                    ->  Seq Scan on public.async_p3 t1_3
+                          Output: t1_3.a, t1_3.b, t1_3.c
+                          Filter: ((t1_3.b % 100) = 0)
+[EXPLAIN]
+
+> INSERT INTO join_tbl SELECT * FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0
+[INSERT 0 30]
+
+> SELECT * FROM join_tbl ORDER BY a1
+a1|b1|c1|a2|b2|c2
+1000|0|0000|1000|0|0000
+1100|100|0100|1100|100|0100
+1200|200|0200|1200|200|0200
+1300|300|0300|1300|300|0300
+1400|400|0400|1400|400|0400
+1500|500|0500|1500|500|0500
+1600|600|0600|1600|600|0600
+1700|700|0700|1700|700|0700
+1800|800|0800|1800|800|0800
+1900|900|0900|1900|900|0900
+2000|0|0000|2000|0|0000
+2100|100|0100|2100|100|0100
+2200|200|0200|2200|200|0200
+2300|300|0300|2300|300|0300
+2400|400|0400|2400|400|0400
+2500|500|0500|2500|500|0500
+2600|600|0600|2600|600|0600
+2700|700|0700|2700|700|0700
+2800|800|0800|2800|800|0800
+2900|900|0900|2900|900|0900
+3000|0|0000|3000|0|0000
+3100|100|0100|3100|100|0100
+3200|200|0200|3200|200|0200
+3300|300|0300|3300|300|0300
+3400|400|0400|3400|400|0400
+3500|500|0500|3500|500|0500
+3600|600|0600|3600|600|0600
+3700|700|0700|3700|700|0700
+3800|800|0800|3800|800|0800
+3900|900|0900|3900|900|0900
+[SELECT 30]
+
+> DELETE FROM join_tbl
+[DELETE 30]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> INSERT INTO join_tbl SELECT t1.a, t1.b, 'AAA' || t1.c, t2.a, t2.b, 'AAA' || t2.c FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0
+QUERY PLAN
+Insert on public.join_tbl
+  ->  Append
+        ->  Async Foreign Scan
+              Output: t1_1.a, t1_1.b, ('AAA'::text || t1_1.c), t2_1.a, t2_1.b, ('AAA'::text || t2_1.c)
+              Relations: (public.async_p1 t1_1) INNER JOIN (public.async_p1 t2_1)
+              Remote SQL: SELECT r5.a, r5.b, r5.c, r8.a, r8.b, r8.c FROM (public.base_tbl1 r5 INNER JOIN public.base_tbl1 r8 ON (((r5.a = r8.a)) AND ((r5.b = r8.b)) AND (((r5.b % 100) = 0))))
+        ->  Async Foreign Scan
+              Output: t1_2.a, t1_2.b, ('AAA'::text || t1_2.c), t2_2.a, t2_2.b, ('AAA'::text || t2_2.c)
+              Relations: (public.async_p2 t1_2) INNER JOIN (public.async_p2 t2_2)
+              Remote SQL: SELECT r6.a, r6.b, r6.c, r9.a, r9.b, r9.c FROM (public.base_tbl2 r6 INNER JOIN public.base_tbl2 r9 ON (((r6.a = r9.a)) AND ((r6.b = r9.b)) AND (((r6.b % 100) = 0))))
+        ->  Hash Join
+              Output: t1_3.a, t1_3.b, ('AAA'::text || t1_3.c), t2_3.a, t2_3.b, ('AAA'::text || t2_3.c)
+              Hash Cond: ((t2_3.a = t1_3.a) AND (t2_3.b = t1_3.b))
+              ->  Seq Scan on public.async_p3 t2_3
+                    Output: t2_3.a, t2_3.b, t2_3.c
+              ->  Hash
+                    Output: t1_3.a, t1_3.b, t1_3.c
+                    ->  Seq Scan on public.async_p3 t1_3
+                          Output: t1_3.a, t1_3.b, t1_3.c
+                          Filter: ((t1_3.b % 100) = 0)
+[EXPLAIN]
+
+> INSERT INTO join_tbl SELECT t1.a, t1.b, 'AAA' || t1.c, t2.a, t2.b, 'AAA' || t2.c FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0
+[INSERT 0 30]
+
+> SELECT * FROM join_tbl ORDER BY a1
+a1|b1|c1|a2|b2|c2
+1000|0|AAA0000|1000|0|AAA0000
+1100|100|AAA0100|1100|100|AAA0100
+1200|200|AAA0200|1200|200|AAA0200
+1300|300|AAA0300|1300|300|AAA0300
+1400|400|AAA0400|1400|400|AAA0400
+1500|500|AAA0500|1500|500|AAA0500
+1600|600|AAA0600|1600|600|AAA0600
+1700|700|AAA0700|1700|700|AAA0700
+1800|800|AAA0800|1800|800|AAA0800
+1900|900|AAA0900|1900|900|AAA0900
+2000|0|AAA0000|2000|0|AAA0000
+2100|100|AAA0100|2100|100|AAA0100
+2200|200|AAA0200|2200|200|AAA0200
+2300|300|AAA0300|2300|300|AAA0300
+2400|400|AAA0400|2400|400|AAA0400
+2500|500|AAA0500|2500|500|AAA0500
+2600|600|AAA0600|2600|600|AAA0600
+2700|700|AAA0700|2700|700|AAA0700
+2800|800|AAA0800|2800|800|AAA0800
+2900|900|AAA0900|2900|900|AAA0900
+3000|0|AAA0000|3000|0|AAA0000
+3100|100|AAA0100|3100|100|AAA0100
+3200|200|AAA0200|3200|200|AAA0200
+3300|300|AAA0300|3300|300|AAA0300
+3400|400|AAA0400|3400|400|AAA0400
+3500|500|AAA0500|3500|500|AAA0500
+3600|600|AAA0600|3600|600|AAA0600
+3700|700|AAA0700|3700|700|AAA0700
+3800|800|AAA0800|3800|800|AAA0800
+3900|900|AAA0900|3900|900|AAA0900
+[SELECT 30]
+
+> DELETE FROM join_tbl
+[DELETE 30]
+
+> RESET enable_partitionwise_join
+[RESET]
+
+> SET enable_hashjoin TO false
+[SET]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> INSERT INTO join_tbl SELECT * FROM async_p1 t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0
+QUERY PLAN
+Insert on public.join_tbl
+  ->  Nested Loop
+        Output: t1.a, t1.b, t1.c, t2.a, t2.b, t2.c
+        Join Filter: ((t1.a = t2.a) AND (t1.b = t2.b))
+        ->  Foreign Scan on public.async_p1 t1
+              Output: t1.a, t1.b, t1.c
+              Remote SQL: SELECT a, b, c FROM public.base_tbl1 WHERE (((b % 100) = 0))
+        ->  Append
+              ->  Async Foreign Scan on public.async_p1 t2_1
+                    Output: t2_1.a, t2_1.b, t2_1.c
+                    Remote SQL: SELECT a, b, c FROM public.base_tbl1
+              ->  Async Foreign Scan on public.async_p2 t2_2
+                    Output: t2_2.a, t2_2.b, t2_2.c
+                    Remote SQL: SELECT a, b, c FROM public.base_tbl2
+              ->  Seq Scan on public.async_p3 t2_3
+                    Output: t2_3.a, t2_3.b, t2_3.c
+[EXPLAIN]
+
+> INSERT INTO join_tbl SELECT * FROM async_p1 t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0
+[INSERT 0 10]
+
+> SELECT * FROM join_tbl ORDER BY a1
+a1|b1|c1|a2|b2|c2
+1000|0|0000|1000|0|0000
+1100|100|0100|1100|100|0100
+1200|200|0200|1200|200|0200
+1300|300|0300|1300|300|0300
+1400|400|0400|1400|400|0400
+1500|500|0500|1500|500|0500
+1600|600|0600|1600|600|0600
+1700|700|0700|1700|700|0700
+1800|800|0800|1800|800|0800
+1900|900|0900|1900|900|0900
+[SELECT 10]
+
+> DELETE FROM join_tbl
+[DELETE 10]
+
+> RESET enable_hashjoin
+[RESET]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM async_pt WHERE a < 3000
+QUERY PLAN
+Append
+  ->  Async Foreign Scan on public.async_p1 async_pt_1
+        Output: async_pt_1.a, async_pt_1.b, async_pt_1.c
+        Remote SQL: SELECT a, b, c FROM public.base_tbl1 WHERE ((a < 3000))
+  ->  Async Foreign Scan on public.async_p2 async_pt_2
+        Output: async_pt_2.a, async_pt_2.b, async_pt_2.c
+        Remote SQL: SELECT a, b, c FROM public.base_tbl2 WHERE ((a < 3000))
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM async_pt WHERE a < 2000
+QUERY PLAN
+Foreign Scan on public.async_p1 async_pt
+  Output: async_pt.a, async_pt.b, async_pt.c
+  Remote SQL: SELECT a, b, c FROM public.base_tbl1 WHERE ((a < 2000))
+[EXPLAIN]
+
+> SET plan_cache_mode TO force_generic_plan
+[SET]
+
+> PREPARE async_pt_query (int, int) AS
+>   INSERT INTO result_tbl SELECT * FROM async_pt WHERE a < $1 AND b === $2
+ERROR: operator does not exist: integer === integer (There is no operator of that name.)
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> EXECUTE async_pt_query (3000, 505)
+ERROR: prepared statement "async_pt_query" does not exist
+
+> EXECUTE async_pt_query (3000, 505)
+ERROR: prepared statement "async_pt_query" does not exist
+
+> SELECT * FROM result_tbl ORDER BY a
+a|b|c
+[SELECT 0]
+
+> DELETE FROM result_tbl
+[DELETE 0]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> EXECUTE async_pt_query (2000, 505)
+ERROR: prepared statement "async_pt_query" does not exist
+
+> EXECUTE async_pt_query (2000, 505)
+ERROR: prepared statement "async_pt_query" does not exist
+
+> SELECT * FROM result_tbl ORDER BY a
+a|b|c
+[SELECT 0]
+
+> DELETE FROM result_tbl
+[DELETE 0]
+
+> RESET plan_cache_mode
+[RESET]
+
+> CREATE TABLE local_tbl(a int, b int, c text)
+[CREATE TABLE]
+
+> INSERT INTO local_tbl VALUES (1505, 505, 'foo'), (2505, 505, 'bar')
+[INSERT 0 2]
+
+> ANALYZE local_tbl
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 3]
+
+> CREATE INDEX base_tbl1_idx ON base_tbl1 (a)
+[CREATE INDEX]
+
+> CREATE INDEX base_tbl2_idx ON base_tbl2 (a)
+[CREATE INDEX]
+
+> CREATE INDEX async_p3_idx ON async_p3 (a)
+[CREATE INDEX]
+
+> ANALYZE base_tbl1
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 3]
+
+> ANALYZE base_tbl2
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 3]
+
+> ANALYZE async_p3
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 3]
+
+> ALTER FOREIGN TABLE async_p1 OPTIONS (use_remote_estimate 'true')
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE async_p2 OPTIONS (use_remote_estimate 'true')
+[ALTER FOREIGN TABLE]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM local_tbl, async_pt WHERE local_tbl.a = async_pt.a AND local_tbl.c = 'bar'
+QUERY PLAN
+Nested Loop
+  Output: local_tbl.a, local_tbl.b, local_tbl.c, async_pt.a, async_pt.b, async_pt.c
+  ->  Seq Scan on public.local_tbl
+        Output: local_tbl.a, local_tbl.b, local_tbl.c
+        Filter: (local_tbl.c = 'bar'::text)
+  ->  Append
+        ->  Async Foreign Scan on public.async_p1 async_pt_1
+              Output: async_pt_1.a, async_pt_1.b, async_pt_1.c
+              Remote SQL: SELECT a, b, c FROM public.base_tbl1 WHERE ((a = $1::integer))
+        ->  Async Foreign Scan on public.async_p2 async_pt_2
+              Output: async_pt_2.a, async_pt_2.b, async_pt_2.c
+              Remote SQL: SELECT a, b, c FROM public.base_tbl2 WHERE ((a = $1::integer))
+        ->  Seq Scan on public.async_p3 async_pt_3
+              Output: async_pt_3.a, async_pt_3.b, async_pt_3.c
+              Filter: (async_pt_3.a = local_tbl.a)
+[EXPLAIN]
+
+> EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+> SELECT * FROM local_tbl, async_pt WHERE local_tbl.a = async_pt.a AND local_tbl.c = 'bar'
+QUERY PLAN
+Nested Loop (actual rows=1.00 loops=1)
+  ->  Seq Scan on local_tbl (actual rows=1.00 loops=1)
+        Filter: (c = 'bar'::text)
+        Rows Removed by Filter: 1
+  ->  Append (actual rows=1.00 loops=1)
+        ->  Async Foreign Scan on async_p1 async_pt_1 (never executed)
+        ->  Async Foreign Scan on async_p2 async_pt_2 (actual rows=1.00 loops=1)
+        ->  Seq Scan on async_p3 async_pt_3 (never executed)
+              Filter: (a = local_tbl.a)
+[EXPLAIN]
+
+> SELECT * FROM local_tbl, async_pt WHERE local_tbl.a = async_pt.a AND local_tbl.c = 'bar'
+a|b|c|a|b|c
+2505|505|bar|2505|505|0505
+[SELECT 1]
+
+> ALTER FOREIGN TABLE async_p1 OPTIONS (DROP use_remote_estimate)
+[ALTER FOREIGN TABLE]
+
+> ALTER FOREIGN TABLE async_p2 OPTIONS (DROP use_remote_estimate)
+[ALTER FOREIGN TABLE]
+
+> DROP TABLE local_tbl
+[DROP TABLE]
+
+> DROP INDEX base_tbl1_idx
+[DROP INDEX]
+
+> DROP INDEX base_tbl2_idx
+[DROP INDEX]
+
+> DROP INDEX async_p3_idx
+[DROP INDEX]
+
+> SET enable_sort TO off
+[SET]
+
+> SET enable_incremental_sort TO off
+[SET]
+
+> ALTER SERVER loopback2 OPTIONS (ADD fdw_startup_cost '0.00')
+[ALTER SERVER]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> INSERT INTO result_tbl
+> (SELECT a, b, 'AAA' || c FROM async_p1 ORDER BY a LIMIT 10)
+> UNION
+> (SELECT a, b, 'AAA' || c FROM async_p2 WHERE b < 10)
+QUERY PLAN
+Insert on public.result_tbl
+  ->  HashAggregate
+        Output: async_p1.a, async_p1.b, (('AAA'::text || async_p1.c))
+        Group Key: async_p1.a, async_p1.b, (('AAA'::text || async_p1.c))
+        ->  Append
+              ->  Async Foreign Scan on public.async_p1
+                    Output: async_p1.a, async_p1.b, ('AAA'::text || async_p1.c)
+                    Remote SQL: SELECT a, b, c FROM public.base_tbl1 ORDER BY a ASC NULLS LAST LIMIT 10::bigint
+              ->  Async Foreign Scan on public.async_p2
+                    Output: async_p2.a, async_p2.b, ('AAA'::text || async_p2.c)
+                    Remote SQL: SELECT a, b, c FROM public.base_tbl2 WHERE ((b < 10))
+[EXPLAIN]
+
+> INSERT INTO result_tbl
+> (SELECT a, b, 'AAA' || c FROM async_p1 ORDER BY a LIMIT 10)
+> UNION
+> (SELECT a, b, 'AAA' || c FROM async_p2 WHERE b < 10)
+[INSERT 0 12]
+
+> SELECT * FROM result_tbl ORDER BY a
+a|b|c
+1000|0|AAA0000
+1005|5|AAA0005
+1010|10|AAA0010
+1015|15|AAA0015
+1020|20|AAA0020
+1025|25|AAA0025
+1030|30|AAA0030
+1035|35|AAA0035
+1040|40|AAA0040
+1045|45|AAA0045
+2000|0|AAA0000
+2005|5|AAA0005
+[SELECT 12]
+
+> DELETE FROM result_tbl
+[DELETE 12]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> INSERT INTO result_tbl
+> (SELECT a, b, 'AAA' || c FROM async_p1 ORDER BY a LIMIT 10)
+> UNION ALL
+> (SELECT a, b, 'AAA' || c FROM async_p2 WHERE b < 10)
+QUERY PLAN
+Insert on public.result_tbl
+  ->  Append
+        ->  Async Foreign Scan on public.async_p1
+              Output: async_p1.a, async_p1.b, ('AAA'::text || async_p1.c)
+              Remote SQL: SELECT a, b, c FROM public.base_tbl1 ORDER BY a ASC NULLS LAST LIMIT 10::bigint
+        ->  Async Foreign Scan on public.async_p2
+              Output: async_p2.a, async_p2.b, ('AAA'::text || async_p2.c)
+              Remote SQL: SELECT a, b, c FROM public.base_tbl2 WHERE ((b < 10))
+[EXPLAIN]
+
+> INSERT INTO result_tbl
+> (SELECT a, b, 'AAA' || c FROM async_p1 ORDER BY a LIMIT 10)
+> UNION ALL
+> (SELECT a, b, 'AAA' || c FROM async_p2 WHERE b < 10)
+[INSERT 0 12]
+
+> SELECT * FROM result_tbl ORDER BY a
+a|b|c
+1000|0|AAA0000
+1005|5|AAA0005
+1010|10|AAA0010
+1015|15|AAA0015
+1020|20|AAA0020
+1025|25|AAA0025
+1030|30|AAA0030
+1035|35|AAA0035
+1040|40|AAA0040
+1045|45|AAA0045
+2000|0|AAA0000
+2005|5|AAA0005
+[SELECT 12]
+
+> DELETE FROM result_tbl
+[DELETE 12]
+
+> RESET enable_incremental_sort
+[RESET]
+
+> RESET enable_sort
+[RESET]
+
+> ALTER SERVER loopback2 OPTIONS (DROP fdw_startup_cost)
+[ALTER SERVER]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM async_pt WHERE CURRENT_USER = SESSION_USER
+QUERY PLAN
+Append
+  ->  Result
+        Output: async_pt_1.a, async_pt_1.b, async_pt_1.c
+        One-Time Filter: (CURRENT_USER = SESSION_USER)
+        ->  Foreign Scan on public.async_p1 async_pt_1
+              Output: async_pt_1.a, async_pt_1.b, async_pt_1.c
+              Remote SQL: SELECT a, b, c FROM public.base_tbl1
+  ->  Result
+        Output: async_pt_2.a, async_pt_2.b, async_pt_2.c
+        One-Time Filter: (CURRENT_USER = SESSION_USER)
+        ->  Foreign Scan on public.async_p2 async_pt_2
+              Output: async_pt_2.a, async_pt_2.b, async_pt_2.c
+              Remote SQL: SELECT a, b, c FROM public.base_tbl2
+  ->  Result
+        Output: async_pt_3.a, async_pt_3.b, async_pt_3.c
+        One-Time Filter: (CURRENT_USER = SESSION_USER)
+        ->  Seq Scan on public.async_p3 async_pt_3
+              Output: async_pt_3.a, async_pt_3.b, async_pt_3.c
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> (SELECT * FROM async_p1 WHERE CURRENT_USER = SESSION_USER)
+> UNION ALL
+> (SELECT * FROM async_p2 WHERE CURRENT_USER = SESSION_USER)
+QUERY PLAN
+Append
+  ->  Result
+        Output: async_p1.a, async_p1.b, async_p1.c
+        One-Time Filter: (CURRENT_USER = SESSION_USER)
+        ->  Foreign Scan on public.async_p1
+              Output: async_p1.a, async_p1.b, async_p1.c
+              Remote SQL: SELECT a, b, c FROM public.base_tbl1
+  ->  Result
+        Output: async_p2.a, async_p2.b, async_p2.c
+        One-Time Filter: (CURRENT_USER = SESSION_USER)
+        ->  Foreign Scan on public.async_p2
+              Output: async_p2.a, async_p2.b, async_p2.c
+              Remote SQL: SELECT a, b, c FROM public.base_tbl2
+[EXPLAIN]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM ((SELECT * FROM async_p1 WHERE b < 10) UNION ALL (SELECT * FROM async_p2 WHERE b < 10)) s WHERE CURRENT_USER = SESSION_USER
+QUERY PLAN
+Append
+  ->  Result
+        Output: async_p1.a, async_p1.b, async_p1.c
+        One-Time Filter: (CURRENT_USER = SESSION_USER)
+        ->  Foreign Scan on public.async_p1
+              Output: async_p1.a, async_p1.b, async_p1.c
+              Remote SQL: SELECT a, b, c FROM public.base_tbl1 WHERE ((b < 10))
+  ->  Result
+        Output: async_p2.a, async_p2.b, async_p2.c
+        One-Time Filter: (CURRENT_USER = SESSION_USER)
+        ->  Foreign Scan on public.async_p2
+              Output: async_p2.a, async_p2.b, async_p2.c
+              Remote SQL: SELECT a, b, c FROM public.base_tbl2 WHERE ((b < 10))
+[EXPLAIN]
+
+> SET enable_mergejoin TO false
+[SET]
+
+> SET enable_hashjoin TO false
+[SET]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM async_pt t1, async_p2 t2 WHERE t1.a = t2.a AND t1.b === 505
+ERROR: operator does not exist: integer === integer (There is no operator of that name.)
+
+> SELECT * FROM async_pt t1, async_p2 t2 WHERE t1.a = t2.a AND t1.b === 505
+ERROR: operator does not exist: integer === integer (There is no operator of that name.)
+
+> CREATE TABLE local_tbl (a int, b int, c text)
+[CREATE TABLE]
+
+> INSERT INTO local_tbl VALUES (1505, 505, 'foo')
+[INSERT 0 1]
+
+> ANALYZE local_tbl
+[ANALYZE]
+
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+[UPDATE 3]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM local_tbl t1 LEFT JOIN (SELECT *, (SELECT count(*) FROM async_pt WHERE a < 3000) FROM async_pt WHERE a < 3000) t2 ON t1.a = t2.a
+QUERY PLAN
+Nested Loop Left Join
+  Output: t1.a, t1.b, t1.c, async_pt.a, async_pt.b, async_pt.c, ((InitPlan expr_1).col1)
+  Join Filter: (t1.a = async_pt.a)
+  InitPlan expr_1
+    ->  Aggregate
+          Output: count(*)
+          ->  Append
+                ->  Async Foreign Scan on public.async_p1 async_pt_4
+                      Remote SQL: SELECT NULL FROM public.base_tbl1 WHERE ((a < 3000))
+                ->  Async Foreign Scan on public.async_p2 async_pt_5
+                      Remote SQL: SELECT NULL FROM public.base_tbl2 WHERE ((a < 3000))
+  ->  Seq Scan on public.local_tbl t1
+        Output: t1.a, t1.b, t1.c
+  ->  Append
+        ->  Async Foreign Scan on public.async_p1 async_pt_1
+              Output: async_pt_1.a, async_pt_1.b, async_pt_1.c, (InitPlan expr_1).col1
+              Remote SQL: SELECT a, b, c FROM public.base_tbl1 WHERE ((a < 3000))
+        ->  Async Foreign Scan on public.async_p2 async_pt_2
+              Output: async_pt_2.a, async_pt_2.b, async_pt_2.c, (InitPlan expr_1).col1
+              Remote SQL: SELECT a, b, c FROM public.base_tbl2 WHERE ((a < 3000))
+[EXPLAIN]
+
+> EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+> SELECT * FROM local_tbl t1 LEFT JOIN (SELECT *, (SELECT count(*) FROM async_pt WHERE a < 3000) FROM async_pt WHERE a < 3000) t2 ON t1.a = t2.a
+QUERY PLAN
+Nested Loop Left Join (actual rows=1.00 loops=1)
+  Join Filter: (t1.a = async_pt.a)
+  Rows Removed by Join Filter: 399
+  InitPlan expr_1
+    ->  Aggregate (actual rows=1.00 loops=1)
+          ->  Append (actual rows=400.00 loops=1)
+                ->  Async Foreign Scan on async_p1 async_pt_4 (actual rows=200.00 loops=1)
+                ->  Async Foreign Scan on async_p2 async_pt_5 (actual rows=200.00 loops=1)
+  ->  Seq Scan on local_tbl t1 (actual rows=1.00 loops=1)
+  ->  Append (actual rows=400.00 loops=1)
+        ->  Async Foreign Scan on async_p1 async_pt_1 (actual rows=200.00 loops=1)
+        ->  Async Foreign Scan on async_p2 async_pt_2 (actual rows=200.00 loops=1)
+[EXPLAIN]
+
+> SELECT * FROM local_tbl t1 LEFT JOIN (SELECT *, (SELECT count(*) FROM async_pt WHERE a < 3000) FROM async_pt WHERE a < 3000) t2 ON t1.a = t2.a
+a|b|c|a|b|c|count
+1505|505|foo|1505|505|0505|400
+[SELECT 1]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT * FROM async_pt t1 WHERE t1.b === 505 LIMIT 1
+ERROR: operator does not exist: integer === integer (There is no operator of that name.)
+
+> EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+> SELECT * FROM async_pt t1 WHERE t1.b === 505 LIMIT 1
+ERROR: operator does not exist: integer === integer (There is no operator of that name.)
+
+> SELECT * FROM async_pt t1 WHERE t1.b === 505 LIMIT 1
+ERROR: operator does not exist: integer === integer (There is no operator of that name.)
+
+> CREATE TABLE base_tbl3 (a int, b int, c text)
+[CREATE TABLE]
+
+> CREATE FOREIGN TABLE remote_tbl (a int, b int, c text)
+>   SERVER loopback OPTIONS (table_name 'base_tbl3')
+[CREATE FOREIGN TABLE]
+
+> INSERT INTO remote_tbl VALUES (2505, 505, 'bar')
+[INSERT 0 1]
+
+> CREATE TABLE base_tbl4 (a int, b int, c text)
+[CREATE TABLE]
+
+> CREATE FOREIGN TABLE insert_tbl (a int, b int, c text)
+>   SERVER loopback OPTIONS (table_name 'base_tbl4')
+[CREATE FOREIGN TABLE]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> INSERT INTO insert_tbl (SELECT * FROM local_tbl UNION ALL SELECT * FROM remote_tbl)
+QUERY PLAN
+Insert on public.insert_tbl
+  Remote SQL: INSERT INTO public.base_tbl4(a, b, c) VALUES ($1, $2, $3)
+  Batch Size: 1
+  ->  Append
+        ->  Seq Scan on public.local_tbl
+              Output: local_tbl.a, local_tbl.b, local_tbl.c
+        ->  Async Foreign Scan on public.remote_tbl
+              Output: remote_tbl.a, remote_tbl.b, remote_tbl.c
+              Remote SQL: SELECT a, b, c FROM public.base_tbl3
+[EXPLAIN]
+
+> INSERT INTO insert_tbl (SELECT * FROM local_tbl UNION ALL SELECT * FROM remote_tbl)
+[INSERT 0 2]
+
+> SELECT * FROM insert_tbl ORDER BY a
+a|b|c
+1505|505|foo
+2505|505|bar
+[SELECT 2]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> WITH t AS (UPDATE remote_tbl SET c = c || c RETURNING *)
+> INSERT INTO join_tbl SELECT * FROM async_pt LEFT JOIN t ON (async_pt.a = t.a AND async_pt.b = t.b) WHERE async_pt.b === 505
+ERROR: operator does not exist: integer === integer (There is no operator of that name.)
+
+> WITH t AS (UPDATE remote_tbl SET c = c || c RETURNING *)
+> INSERT INTO join_tbl SELECT * FROM async_pt LEFT JOIN t ON (async_pt.a = t.a AND async_pt.b = t.b) WHERE async_pt.b === 505
+ERROR: operator does not exist: integer === integer (There is no operator of that name.)
+
+> SELECT * FROM join_tbl ORDER BY a1
+a1|b1|c1|a2|b2|c2
+[SELECT 0]
+
+> DELETE FROM join_tbl
+[DELETE 0]
+
+> DROP TABLE local_tbl
+[DROP TABLE]
+
+> DROP FOREIGN TABLE remote_tbl
+[DROP FOREIGN TABLE]
+
+> DROP FOREIGN TABLE insert_tbl
+[DROP FOREIGN TABLE]
+
+> DROP TABLE base_tbl3
+[DROP TABLE]
+
+> DROP TABLE base_tbl4
+[DROP TABLE]
+
+> RESET enable_mergejoin
+[RESET]
+
+> RESET enable_hashjoin
+[RESET]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> UPDATE async_pt SET c = c || c WHERE b = 0 RETURNING *
+QUERY PLAN
+Update on public.async_pt
+  Output: async_pt_1.a, async_pt_1.b, async_pt_1.c
+  Foreign Update on public.async_p1 async_pt_1
+  Foreign Update on public.async_p2 async_pt_2
+  Update on public.async_p3 async_pt_3
+  ->  Append
+        ->  Foreign Update on public.async_p1 async_pt_1
+              Remote SQL: UPDATE public.base_tbl1 SET c = (c || c) WHERE ((b = 0)) RETURNING a, b, c
+        ->  Foreign Update on public.async_p2 async_pt_2
+              Remote SQL: UPDATE public.base_tbl2 SET c = (c || c) WHERE ((b = 0)) RETURNING a, b, c
+        ->  Seq Scan on public.async_p3 async_pt_3
+              Output: (async_pt_3.c || async_pt_3.c), async_pt_3.tableoid, async_pt_3.ctid, NULL::record
+              Filter: (async_pt_3.b = 0)
+[EXPLAIN]
+
+> UPDATE async_pt SET c = c || c WHERE b = 0 RETURNING *
+a|b|c
+1000|0|00000000
+2000|0|00000000
+3000|0|00000000
+[UPDATE 3]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> DELETE FROM async_pt WHERE b = 0 RETURNING *
+QUERY PLAN
+Delete on public.async_pt
+  Output: async_pt_1.a, async_pt_1.b, async_pt_1.c
+  Foreign Delete on public.async_p1 async_pt_1
+  Foreign Delete on public.async_p2 async_pt_2
+  Delete on public.async_p3 async_pt_3
+  ->  Append
+        ->  Foreign Delete on public.async_p1 async_pt_1
+              Remote SQL: DELETE FROM public.base_tbl1 WHERE ((b = 0)) RETURNING a, b, c
+        ->  Foreign Delete on public.async_p2 async_pt_2
+              Remote SQL: DELETE FROM public.base_tbl2 WHERE ((b = 0)) RETURNING a, b, c
+        ->  Seq Scan on public.async_p3 async_pt_3
+              Output: async_pt_3.tableoid, async_pt_3.ctid
+              Filter: (async_pt_3.b = 0)
+[EXPLAIN]
+
+> DELETE FROM async_pt WHERE b = 0 RETURNING *
+a|b|c
+1000|0|00000000
+2000|0|00000000
+3000|0|00000000
+[DELETE 3]
+
+> DELETE FROM async_p1
+[DELETE 199]
+
+> DELETE FROM async_p2
+[DELETE 199]
+
+> DELETE FROM async_p3
+[DELETE 199]
+
+> EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+> SELECT * FROM async_pt
+QUERY PLAN
+Append (actual rows=0.00 loops=1)
+  ->  Async Foreign Scan on async_p1 async_pt_1 (actual rows=0.00 loops=1)
+  ->  Async Foreign Scan on async_p2 async_pt_2 (actual rows=0.00 loops=1)
+  ->  Seq Scan on async_p3 async_pt_3 (actual rows=0.00 loops=1)
+[EXPLAIN]
+
+> DROP TABLE async_pt
+[DROP TABLE]
+
+> DROP TABLE base_tbl1
+[DROP TABLE]
+
+> DROP TABLE base_tbl2
+[DROP TABLE]
+
+> DROP TABLE result_tbl
+[DROP TABLE]
+
+> DROP TABLE join_tbl
+[DROP TABLE]
+
+> CREATE TABLE base_tbl (a int, b int)
+[CREATE TABLE]
+
+> INSERT INTO base_tbl VALUES (1, 11), (2, 22), (3, 33)
+[INSERT 0 3]
+
+> CREATE FOREIGN TABLE foreign_tbl (b int)
+>   SERVER loopback OPTIONS (table_name 'base_tbl')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE foreign_tbl2 () INHERITS (foreign_tbl)
+>   SERVER loopback OPTIONS (table_name 'base_tbl')
+[CREATE FOREIGN TABLE]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT a FROM base_tbl WHERE (a, random() > 0) IN (SELECT a, random() > 0 FROM foreign_tbl)
+QUERY PLAN
+Seq Scan on public.base_tbl
+  Output: base_tbl.a
+  Filter: (ANY ((base_tbl.a = (SubPlan any_1).col1) AND ((random() > '0'::double precision) = (SubPlan any_1).col2)))
+  SubPlan any_1
+    ->  Result
+          Output: base_tbl.a, (random() > '0'::double precision)
+          ->  Append
+                ->  Async Foreign Scan on public.foreign_tbl foreign_tbl_1
+                      Remote SQL: SELECT NULL FROM public.base_tbl
+                ->  Async Foreign Scan on public.foreign_tbl2 foreign_tbl_2
+                      Remote SQL: SELECT NULL FROM public.base_tbl
+[EXPLAIN]
+
+> SELECT a FROM base_tbl WHERE (a, random() > 0) IN (SELECT a, random() > 0 FROM foreign_tbl)
+a
+1
+2
+3
+[SELECT 3]
+
+> DROP FOREIGN TABLE foreign_tbl CASCADE
+NOTICE: drop cascades to foreign table foreign_tbl2
+[DROP FOREIGN TABLE]
+
+> DROP TABLE base_tbl
+[DROP TABLE]
+
+> ALTER SERVER loopback OPTIONS (DROP async_capable)
+[ALTER SERVER]
+
+> ALTER SERVER loopback2 OPTIONS (DROP async_capable)
+[ALTER SERVER]
+

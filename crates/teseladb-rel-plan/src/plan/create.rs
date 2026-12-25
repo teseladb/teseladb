@@ -14,12 +14,13 @@ use super::create_set_operation::set_operation_plan;
 use super::create_sort::{incremental_sort_plan, sort_plan, unique_plan};
 use super::min_max::min_max_plan;
 use super::params::replace_params;
+use super::subplans::init_plans_cost;
 use crate::distributed::remote;
 use crate::foreign;
 use crate::info::path::{ModifyTablePath, Path, PathKind, RollupData};
 use crate::info::rel::RelKind;
 use crate::info::target::entry;
-use crate::info::{PathId, Planner, Relids, RootId, State};
+use crate::info::{PathId, Planner, RelId, Relids, RootId, State};
 use crate::path::cost::cost_material;
 use crate::path::keys::{group_clause, sortgroupref_expr};
 use crate::path::make::can_project;
@@ -143,13 +144,13 @@ pub(crate) fn recurse(
         PathKind::Projection { subpath, .. } => projection_plan(p, root, &path, *subpath, flags),
         PathKind::Sort { subpath } => {
             let sub = recurse(p, root, *subpath, flags | SMALL)?;
-            let relids = relids_of_child(p.st, *subpath);
+            let relids = relids_of_child(p.st, path.parent, *subpath);
             sort_plan(p, root, plan_of(&path, Vec::new()), sub, (&path.pathkeys, &relids))
         }
         PathKind::IncrementalSort { subpath, presorted } => {
             let sub = recurse(p, root, *subpath, flags | SMALL)?;
             let keys = (&path.pathkeys[..], *presorted);
-            let relids = relids_of_child(p.st, *subpath);
+            let relids = relids_of_child(p.st, path.parent, *subpath);
             incremental_sort_plan(p, root, plan_of(&path, Vec::new()), sub, keys, &relids)
         }
         PathKind::Agg { subpath, strategy, split, num_groups, transition_space, clause, qual } => {
@@ -386,10 +387,9 @@ pub(super) fn group_columns(tlist: &[Node], clauses: &[Node]) -> SqlResult<Group
     Ok(by)
 }
 
-/// The relations of a path of a child, whose columns are not those of the classes; none for another one.
-fn relids_of_child(st: &State, path: PathId) -> Relids {
-    let rel = &st[st[path].parent];
-    if rel.is_other() { rel.relids.clone() } else { Relids::new() }
+/// The relations of a sort over a path of a child, whose columns are not those of the classes; none over another one.
+fn relids_of_child(st: &State, sorted: RelId, below: PathId) -> Relids {
+    if st[st[below].parent].is_other() { st[sorted].relids.clone() } else { Relids::new() }
 }
 
 fn tlist_of(plan: &Plan) -> Vec<Node> {
@@ -640,13 +640,18 @@ fn modify_plan(
 /// `materialize_finished_plan`: keeps the rows of a plan so that they can be read again.
 pub fn materialize_finished(s: &Session, mut sub: Node) -> SqlResult<Node> {
     let below = base(&mut sub)?;
+    // The initial plans go up, and what they cost with them.
+    let init_plan = std::mem::take(&mut below.init_plan);
+    let cost = init_plans_cost(&init_plan);
+    below.startup_cost -= cost;
+    below.total_cost -= cost;
     let input = (below.startup_cost, below.total_cost);
     let (startup_cost, total_cost) = cost_material(s, input, below.plan_rows, below.plan_width);
     let plan = Plan {
-        startup_cost,
-        total_cost,
+        startup_cost: startup_cost + cost,
+        total_cost: total_cost + cost,
         targetlist: below.targetlist.clone(),
-        init_plan: std::mem::take(&mut below.init_plan),
+        init_plan,
         ..costs_of(below)
     };
     Ok(Material { plan: Plan { lefttree: Some(sub), ..plan } }.into())

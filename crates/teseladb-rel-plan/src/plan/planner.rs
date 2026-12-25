@@ -12,6 +12,7 @@ use teseladb_rel_nodes::{
     Alias, CURSOR_OPT_FAST_PLAN, CURSOR_OPT_SCROLL, CmdType, Node, PlannedStmt, PlannedStmtOrigin,
     Query, RTEKind, RangeTblEntry, RangeTblRef, SetOperationStmt, pipeline::Params,
 };
+use teseladb_rel_parse::analyze::statement::check_select_locking;
 
 use super::create::{create_plan, materialize_finished};
 use super::ctes::process_ctes;
@@ -503,6 +504,9 @@ fn operations_step(p: &mut Planner<'_>, root: RootId, limit_tuples: f64) -> SqlR
     let tlist = std::mem::take(&mut p.st[root].processed_tlist);
     let tlist = with_references(tlist, &p.st[root].parse)?;
     p.st[root].processed_tlist = tlist.clone();
+    if let Some(Node::RowMarkClause(first)) = p.st[root].parse.row_marks.first() {
+        check_select_locking(&p.st[root].parse, first.strength)?;
+    }
     let sort = p.st[root].parse.sort_clause.clone();
     p.st[root].sort_pathkeys = pathkeys_for_sortclauses(p, root, &sort, &tlist)?;
     if sort.is_empty() {

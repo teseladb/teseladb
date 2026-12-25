@@ -188,6 +188,42 @@ fn a_write_over_a_row_that_changed_says_so() {
 }
 
 #[test]
+fn a_weak_write_leaves_the_value_of_who_committed_and_was_not_released() {
+    for waits in [WAIT, NOWAIT] {
+        let c = seeded();
+        let (mut first, mut second) = (client(&c), client(&c));
+        let name = second.get(&now(&c), None, &[A.to_vec()]).unwrap().remove(0).unwrap().name;
+        let new = write(&mut first, &[Put { mode: LockMode::NoKeyUpdate, ..put(A, "a1") }]);
+        c.keep_posts();
+        first.commit(None, false).unwrap();
+        let weak = Put { mode: LockMode::KeyShare, wants: Wants::Name(name), ..put(A, "lost") };
+        let written = second.write(&[weak], &[], waits).unwrap();
+        let Written::Changed { value: Some(value), own: false, .. } = written else {
+            panic!("{written:?}")
+        };
+        assert_eq!((value.bytes.as_slice(), value.name), (&b"a1"[..], new));
+        second.abort().unwrap();
+        c.let_go();
+        assert_eq!(read(&mut client(&c), &now(&c), A), some("a1"));
+    }
+}
+
+/// While the one that writes the key goes on, a weak write waits for it too, and does not spin.
+#[test]
+fn a_weak_write_waits_for_who_is_writing() {
+    let c = seeded();
+    let (mut first, mut second) = (client(&c), client(&c));
+    write(&mut first, &[Put { mode: LockMode::NoKeyUpdate, ..put(A, "a1") }]);
+    let weak = [Put { mode: LockMode::KeyShare, ..put(A, "a2") }];
+    assert_eq!(second.write(&weak, &[], NOWAIT).unwrap(), Written::Blocked { at: 0 });
+    c.later(200, move || first.commit(None, false).unwrap());
+    let written = second.write(&weak, &[], WAIT).unwrap();
+    assert!(matches!(written, Written::Done(_)), "{written:?}");
+    second.commit(None, false).unwrap();
+    assert_eq!(read(&mut client(&c), &now(&c), A), some("a2"));
+}
+
+#[test]
 fn a_wait_ends_at_lock_timeout() {
     let c = seeded();
     let (mut first, mut second) = (client(&c), client(&c));
@@ -358,5 +394,24 @@ fn an_uncertain_version_moves_the_mark_unless_what_was_read_changed() {
     // READ COMMITTED goes on at the mark it had.
     assert_eq!([A, B].map(|k| read(&mut reader, &stays, k)), [some("a0"), some("b0")]);
     let e = reader.get(&fails, None, &[B.to_vec()]).unwrap_err();
+    assert_eq!(e.code, states::T_R_SERIALIZATION_FAILURE);
+}
+
+/// One that was writing what was read when the mark moved may still commit, and that counts as a change.
+#[test]
+fn a_mark_that_moved_goes_on_looking_at_who_was_writing_what_was_read() {
+    let c = seeded();
+    c.many_clocks();
+    let (mut writer, mut reader) = (client(&c), client(&c));
+    let mark = now(&c);
+    assert_eq!(read(&mut reader, &mark, A), some("a0"));
+    write(&mut writer, &[put(A, "a1")]);
+    assert!(reader.make_certain(&mark).unwrap());
+    // A read at another mark, as those of the catalogs are, forgets what was known of the others.
+    assert_eq!(read(&mut reader, &now(&c), B), some("b0"));
+    c.keep_posts();
+    writer.commit(None, false).unwrap();
+    write(&mut reader, &[put(B, "b1")]);
+    let e = reader.commit(Some(&mark), false).unwrap_err();
     assert_eq!(e.code, states::T_R_SERIALIZATION_FAILURE);
 }

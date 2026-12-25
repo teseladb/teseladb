@@ -4,7 +4,7 @@
 //! callouts, recursion and version conditions, newline conventions, the `(?r)` and `(?a)`
 //! options, `{,n}`, and the grapheme boundary of translated patterns.
 
-use teseladb_mql::regex::Regex;
+use teseladb_regex::Regex;
 
 /// `(pattern, subject, the whole match or None)`.
 fn check(cases: &[(&str, &str, Option<&str>)]) {

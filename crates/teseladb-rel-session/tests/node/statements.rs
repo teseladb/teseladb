@@ -15,14 +15,14 @@ use teseladb_rel_txn::xact::block;
 use teseladb_sqlwire::rel::frame::Message;
 
 use crate::cluster::TestCluster;
-use crate::core::{Mute, core_of};
+use crate::core::{Coming, Mute, core_of};
 use crate::{Deaf, Nodes};
 
 /// A connection to a cluster made for it.
 pub struct Client {
     pub session: Session,
     pub port: Rc<Mute>,
-    core: Rc<Core>,
+    pub core: Rc<Core>,
     pub cluster: Rc<TestCluster>,
     pub nodes: Nodes,
 }
@@ -58,6 +58,15 @@ impl Client {
         self.joined(self.session.database, asked)
     }
 
+    /// One to the second node of the cluster, which has its own memory.
+    pub fn elsewhere(&self) -> Client {
+        let initial = initial().expect("the catalogs");
+        let nodes = self.nodes.at(1);
+        let core = Rc::new(core_of(&self.cluster, &initial, &nodes));
+        let place = (self.session.database, self.port.settings.borrow().clone());
+        Client::of(core, self.cluster.clone(), nodes, place, &[])
+    }
+
     fn joined(&self, database: Oid, asked: &[(String, String)]) -> Client {
         let place = (database, self.port.settings.borrow().clone());
         Client::of(self.core.clone(), self.cluster.clone(), self.nodes.clone(), place, asked)
@@ -70,9 +79,9 @@ impl Client {
         (database, settings): (Oid, Vec<(String, String)>),
         asked: &[(String, String)],
     ) -> Client {
-        let key = nodes.0[0].borrow_mut().enter(3, [7; 32], Deaf);
+        let key = nodes.0[nodes.1].borrow_mut().enter(3, [7; 32], Deaf);
         let backend = key.backend.0;
-        nodes.0[0].borrow_mut().note(backend, |a| (a.user, a.database) = (Oid(10), database));
+        nodes.0[nodes.1].borrow_mut().note(backend, |a| (a.user, a.database) = (Oid(10), database));
         // Its locks are its own.
         let cluster = cluster.seat();
         let port = Mute::numbered(backend);
@@ -99,9 +108,13 @@ impl Client {
 
     /// Sends a text and gives what comes back, a line for each message.
     pub fn send(&mut self, text: &str) -> String {
-        let body = [text.as_bytes(), b"\0"].concat();
-        let flow = dispatch::handle(&mut self.session, &Message { tag: b'Q', body });
-        assert_eq!(flow, Flow::Next, "{text}");
+        self.message(b'Q', &[text.as_bytes(), b"\0"].concat())
+    }
+
+    /// Sends a message and gives what comes back.
+    pub fn message(&mut self, tag: u8, body: &[u8]) -> String {
+        let flow = dispatch::handle(&mut self.session, &Message { tag, body: body.to_vec() });
+        assert_eq!(flow, Flow::Next, "{}", text(body));
         shown(&self.port.sent.take())
     }
 }
@@ -337,6 +350,64 @@ fn a_table_is_made_filled_changed_and_read() {
     ];
     for (text, expected) in cases {
         assert_eq!(c.send(text), expected, "{text}");
+    }
+}
+
+#[test]
+fn a_returning_reads_the_row_that_was_written() {
+    let mut c = Client::new();
+    c.send("create table t (a int primary key, b int)");
+    c.send("insert into t values (1, 10), (2, 20), (3, null)");
+    let cases = [
+        (
+            "update t set b = b + 1 returning a, b + 1 as n, b, old.b + 1 as o",
+            "a|n|b|o\n1|12|11|11\n2|22|21|21\n3|null|null|null\n[UPDATE 3]\n",
+        ),
+        (
+            "update t set b = b + 1 from (values (1, 5), (2, 6)) v(x, y) where a = v.x \
+             returning b + 1 as n, v.y + 1 as y",
+            "n|y\n13|6\n23|7\n[UPDATE 2]\n",
+        ),
+        (
+            "merge into t using (values (1, 5), (4, 6)) v(x, y) on a = v.x when matched then \
+             update set b = b + v.y when not matched then insert values (v.x, v.y) \
+             returning merge_action() as m, b + v.y as n, v.y",
+            "m|n|y\nUPDATE|22|5\nINSERT|12|6\n[MERGE 2]\n",
+        ),
+        (
+            "insert into t values (1, 7) on conflict (a) do update set b = t.b + excluded.b \
+             returning b + 1 as n",
+            "n\n25\n[INSERT 0 1]\n",
+        ),
+        ("select b, count(*) from t group by b, a having a = 1", "b|count\n24|1\n[SELECT 1]\n"),
+    ];
+    for (text, expected) in cases {
+        assert_eq!(c.send(text), expected, "{text}");
+    }
+}
+
+#[test]
+fn a_view_whose_rows_are_not_those_of_its_tables_is_not_locked() {
+    let mut c = Client::new();
+    c.send("create table t (a int primary key, b int)");
+    let cases = [
+        ("select b, count(*) from t group by b", "update", "GROUP BY clause"),
+        ("select distinct b from t", "share", "DISTINCT clause"),
+        ("select sum(b) as s from t", "no key update", "aggregate functions"),
+        ("select a, sum(b) over () as s from t", "key share", "window functions"),
+        (
+            "select generate_series(1, 2) as g from t",
+            "update",
+            "set-returning functions in the target list",
+        ),
+        ("select 1 as one from t having true", "update", "HAVING clause"),
+    ];
+    for (query, strength, what) in cases {
+        c.send(&format!("create view v as {query}"));
+        let expected =
+            format!("ERROR: FOR {} is not allowed with {what}\n", strength.to_uppercase());
+        assert_eq!(c.send(&format!("select * from v for {strength}")), expected, "{query}");
+        assert_eq!(c.send("drop view v"), "[DROP VIEW]\n");
     }
 }
 
@@ -594,4 +665,76 @@ fn a_change_of_the_schema_waits_for_what_another_session_commits_before_it() {
     };
     a.session.txn().at_end(&mut a.session, Box::new(hook));
     assert_eq!(a.send("commit"), "[COMMIT]\n");
+}
+
+/// A long statement keeps the version it began at, and the node gives back the newer one when nobody uses it. A plan of the
+/// older one is not good again.
+#[test]
+fn a_statement_does_not_go_back_to_the_version_of_a_longer_one() {
+    let mut long = Client::new();
+    long.send("create table t (a int)");
+    let (mut writer, mut reader) = (long.another(), long.another());
+    reader.send("prepare p as select * from t");
+    assert_eq!(reader.send("execute p"), "a\n[SELECT 0]\n");
+    let core = long.core.clone();
+    let mut node = core.session(long.cluster.clone(), Mute::new()).0;
+    let database = long.session.database;
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let reads = seen.clone();
+    let meanwhile = move || {
+        core.leases().told(&mut node, database).expect("the leases");
+        assert_eq!(writer.send("alter table t add b int"), "[ALTER TABLE]\n");
+        reads.borrow_mut().push(writer.send("select * from t"));
+        core.leases().renew(&mut node).expect("the leases");
+        reads.borrow_mut().push(reader.send("execute p"));
+    };
+    long.port.coming.borrow_mut().push_back((0, Coming::Run(Box::new(meanwhile))));
+    long.send("select pg_sleep(1) from pg_class where relname = 't'");
+    let seen = seen.borrow();
+    assert_eq!(seen[0], "a|b\n[SELECT 0]\n");
+    assert!(seen[1].contains("cached plan must not change result type"), "{}", seen[1]);
+}
+
+#[test]
+fn what_a_function_of_an_index_sets_goes_with_the_command() {
+    let mut c = Client::new();
+    for text in [
+        "create schema s",
+        "create function public.setter() returns bool volatile language sql as 'set search_path = s; select true'",
+        "create function s.const() returns bool immutable language sql as 'select public.setter()'",
+        "create function s.same(text, bool) returns text immutable language sql as 'select $1'",
+        "create table s.x (y text)",
+        "insert into s.x values ('a')",
+        "create index i on s.x ((s.same(y, s.const())))",
+        "reindex table s.x",
+        "analyze s.x",
+    ] {
+        assert!(!c.send(text).contains("ERROR"), "{text}");
+        assert_eq!(
+            c.send("show search_path"),
+            "search_path\n\"$user\", public\n[SHOW]\n",
+            "{text}"
+        );
+    }
+}
+
+/// Nobody has the table when the function gets to it: the lock is there at once, and what it reads is what the lock keeps.
+#[test]
+fn a_table_that_changed_before_its_lock_is_read_as_it_is_now() {
+    let mut long = Client::new();
+    for text in [
+        "create table t (a int)",
+        "insert into t values (1)",
+        "create function late() returns text language plpgsql as \
+         $$ declare r text; begin perform pg_sleep(1); execute 'select t::text from t' into r; return r; end $$",
+        "select * from t",
+    ] {
+        assert!(!long.send(text).contains("ERROR"), "{text}");
+    }
+    let mut writer = long.another();
+    let change = move || {
+        assert_eq!(writer.send("alter table t add b int default 2"), "[ALTER TABLE]\n");
+    };
+    long.port.coming.borrow_mut().push_back((0, Coming::Run(Box::new(change))));
+    assert_eq!(long.send("select late()"), "late\n(1,2)\n[SELECT 1]\n");
 }

@@ -140,6 +140,7 @@ impl Client {
         let order = self.orders.take()?;
         let name = Name::new(xid, order);
         puts.iter().for_each(|p| self.touch(&p.key, order));
+        self.attempting()?;
         let mut left: Vec<usize> = (0..puts.len()).collect();
         let mut written = false;
         let mut since = BTreeMap::new();
@@ -183,13 +184,15 @@ impl Client {
                 None => continue,
                 Some((_, Why::Stopped(why))) => why,
                 Some((at, Why::Held(holders))) => {
-                    let Put { key, mode, .. } = &puts[at];
+                    let key = &puts[at].key;
+                    // It waits for whoever writes the key too, whose lock lets a weaker one through.
+                    let mode = puts[at].mode.max(LockMode::NoKeyUpdate);
                     if waits.block {
-                        self.wait_turn(key, *mode, &holders, waits, &mut since)?;
+                        self.wait_turn(key, mode, &holders, waits, &mut since)?;
                         continue;
                     }
                     // Whoever is in the way may have ended without anyone taking its locks away.
-                    if self.freed(key, *mode)? {
+                    if self.freed(key, mode)? {
                         continue;
                     }
                     Written::Blocked { at }
@@ -353,7 +356,7 @@ impl Client {
                     self.clean(&r, vec![key.to_vec()]);
                     ended += 1;
                 }
-                Ok(Reply::Record(_)) => {}
+                Ok(Reply::Record(r)) => ended += usize::from(self.without_attempts(key, r)?),
                 Ok(other) => return Err(unexpected(&other)),
                 Err(e) => return Err(failed(&e)),
             }

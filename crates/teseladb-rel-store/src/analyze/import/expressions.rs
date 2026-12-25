@@ -9,7 +9,7 @@ use teseladb_rel_core::{Datum, Oid, Row, Session, Severity, SqlError, SqlResult,
 use teseladb_rel_data::json::jsonb::{Container, Item};
 use teseladb_rel_data::support::Func;
 
-use super::{Part, Typed, Wrong, list_length, put, read_array, read_or_warn, warn_value};
+use super::{Part, Typed, Wrong, put, read_list, read_or_warn, warn_value};
 use crate::analyze::column::{Stats, floats};
 use crate::analyze::extended::rows_of_statistics;
 
@@ -131,14 +131,14 @@ impl Given {
         &self,
         s: &mut Session,
         n: usize,
-        (element, modifier): (Oid, i32),
+        of: (Oid, i32),
         or_empty: bool,
     ) -> SqlResult<Option<(Datum, usize)>> {
-        let read = read_array(s, self.text(n), element, modifier);
-        let Some(array) = read_or_warn(s, read, |e| e.hint(self.hint(n)))? else {
+        let read = read_list(s, self.text(n), of, or_empty);
+        let Some((array, length)) = read_or_warn(s, read, |e| e.hint(self.hint(n)))? else {
             return Ok(None);
         };
-        let what = match list_length(s, &array, or_empty)? {
+        let what = match length {
             Ok(count) => return Ok(Some((array, count))),
             Err(Wrong::Dimensions) if or_empty => "must be an empty or one-dimensional array",
             Err(Wrong::Dimensions) => "must be a one-dimensional array",

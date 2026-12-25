@@ -10,6 +10,7 @@ use teseladb_rel_core::SqlResult;
 use teseladb_rel_core::usage::BlockUsage;
 
 use super::disk::{BLOCK, DiskFile, TempDisk};
+use crate::heap::VERSION_LEN;
 use crate::key::corrupted;
 use crate::kv::Span;
 
@@ -43,6 +44,13 @@ impl Entry {
     fn cost(&self) -> usize {
         let value = |w: &Write| WRITE_COST + w.value.as_ref().map_or(0, |v| v.len());
         KEY_COST + self.key.len() + self.writes.iter().map(value).sum::<usize>()
+    }
+
+    /// The bytes of the key, of its version and of its last value: what they take in the ranges, for a table to have the
+    /// same size in both places.
+    fn size(&self) -> usize {
+        let value = self.writes.last().and_then(|w| w.value.as_ref());
+        value.map_or(0, |v| self.key.len() + VERSION_LEN + v.len())
     }
 
     /// Forgets the committed writes that others came after, and says whether something is left.
@@ -107,6 +115,8 @@ struct Page {
     extent: Option<Extent>,
     /// What it takes in memory.
     bytes: usize,
+    /// What its keys and their last values take in a table.
+    size: usize,
     count: usize,
     /// The last write it has.
     newest: u64,
@@ -124,6 +134,7 @@ impl Page {
     fn measure(&mut self) {
         let entries = self.entries.as_deref().unwrap_or_default();
         self.bytes = entries.iter().map(Entry::cost).sum();
+        self.size = entries.iter().map(Entry::size).sum();
         self.count = entries.len();
         let writes = entries.iter().flat_map(|e| &e.writes);
         self.newest = writes.map(|w| w.seq).max().unwrap_or(0);
@@ -289,13 +300,15 @@ impl Pages {
             at
         });
         let entry = &mut entries[at];
-        let cost = entry.cost();
+        let (cost, size) = (entry.cost(), entry.size());
         run(&mut entry.writes);
         let stays = entry.settle(settled);
         page.newest = entry.writes.iter().map(|w| w.seq).fold(page.newest, u64::max);
         page.bytes = page.bytes + entry.cost() - cost;
+        page.size = page.size + entry.size() - size;
         if !stays {
             page.bytes -= entry.cost();
+            page.size -= entry.size();
             page.count -= 1;
             entries.remove(at);
         }
@@ -481,11 +494,11 @@ impl Pages {
         let (mut keys, mut bytes) = (0, 0);
         for (home, inside) in self.homes(span) {
             let (more, size) = match self.pages.get(&home) {
-                Some(page) if inside => (page.count, page.bytes),
+                Some(page) if inside => (page.count, page.size),
                 _ => {
                     let entries = self.load(&home)?.entries.as_deref().unwrap_or_default();
                     let mine = entries.iter().filter(|e| span.contains(&e.key));
-                    mine.fold((0, 0), |(n, size), e| (n + 1, size + e.cost()))
+                    mine.fold((0, 0), |(n, size), e| (n + 1, size + e.size()))
                 }
             };
             keys += more as u64;

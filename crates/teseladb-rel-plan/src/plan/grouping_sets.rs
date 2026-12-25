@@ -184,8 +184,8 @@ pub fn choose_order(p: &mut Planner<'_>, root: RootId, tlist: &[Node]) -> SqlRes
             remove_nulling_relids(node, &group, &Bitmapset::new())?;
         }
     }
-    let keys = pathkeys_for_grouping(p, root, &clauses, &tlist, false)?;
-    let keys = keys.map(|(keys, _)| keys).unwrap_or_default();
+    let (keys, _) = pathkeys_for_grouping(p, root, &clauses, &tlist, false)?;
+    let keys = keys.unwrap_or_default();
     p.st[root].num_groupby_pathkeys = keys.len();
     p.st[root].group_pathkeys = keys;
     Ok(())

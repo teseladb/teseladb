@@ -9,8 +9,8 @@ use teseladb_rel_core::ids::{pg_attribute as att, pg_class, pg_collation, pg_nam
 use teseladb_rel_core::services::Isolation;
 use teseladb_rel_core::session::Services;
 use teseladb_rel_core::{
-    CacheId, Datum, FnTable, GucStore, Oid, PgFn, Row, Session, Severity, SqlError, SqlResult,
-    functions, states,
+    CacheId, Datum, FnTable, GucStore, Oid, PgFn, Row, Severity, SqlError, SqlResult, functions,
+    states,
 };
 use teseladb_rel_nodes::pipeline::{Collect, ParamTypes, Pipeline};
 use teseladb_rel_nodes::{
@@ -44,7 +44,7 @@ pub enum Outcome {
 }
 
 fn initial_settings() -> GucStore {
-    let mut guc = GucStore::default();
+    let mut guc = teseladb_rel_testkit::variables();
     settings().iter().for_each(|(name, value)| guc.set(name, value));
     guc
 }
@@ -148,7 +148,8 @@ impl Client {
         });
         let (user, database) = (kit.session.user, kit.session.database);
         let services = services.expect("the services");
-        kit.session = Session::new(services, Rc::new(registered()), user, database);
+        kit.session =
+            teseladb_rel_testkit::session(services, Rc::new(registered()), user, database);
         teseladb_rel_types::prepare(&mut kit.session);
         teseladb_rel_data::prepare(&mut kit.session);
         teseladb_rel_parse::prepare(&mut kit.session);

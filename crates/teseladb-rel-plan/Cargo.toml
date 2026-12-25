@@ -23,5 +23,6 @@ teseladb-rel-types.workspace = true
 [dev-dependencies]
 teseladb-rel-ext.workspace = true
 teseladb-rel-lang.workspace = true
+teseladb-rel-regress = { path = "../../tools/teseladb-rel-regress" }
 teseladb-rel-store.workspace = true
 teseladb-rel-testkit.workspace = true

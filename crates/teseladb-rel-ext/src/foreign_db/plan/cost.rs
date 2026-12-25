@@ -7,7 +7,6 @@ use teseladb_rel_core::{SqlError, SqlResult};
 use teseladb_rel_nodes::Node;
 use teseladb_rel_plan::foreign::{ForeignCosts, ForeignPath, foreign_path};
 use teseladb_rel_plan::info::clause::PathKey;
-use teseladb_rel_plan::info::rel::RelKind;
 use teseladb_rel_plan::info::target::PathTarget;
 use teseladb_rel_plan::info::{Planner, RelId, Relids, RinfoId, RootId};
 use teseladb_rel_plan::path::clausesel::{Within, clauselist_selectivity};
@@ -24,7 +23,7 @@ use teseladb_rel_plan::util::restrict::rinfos_cost;
 use super::super::connection::connection;
 use super::super::deparse::classify;
 use super::super::deparse::{Select, select, tlist_to_deparse};
-use super::super::info::{Info, change, info};
+use super::super::info::{Info, change, info, is_upper};
 
 /// How much more a scan is thought to cost when its rows come in order.
 const SORT_MULTIPLIER: f64 = 1.2;
@@ -172,7 +171,7 @@ fn asked(
     e.startup += target.startup;
     e.total += target.startup;
     e.total += target.per_tuple * e.rows;
-    if p.st[rel].kind == RelKind::Upper {
+    if is_upper(p, rel) {
         // What groups the rows is worked out there.
         let cost = cost_of(p, root, &tlist)?;
         e.startup -= cost.startup;
@@ -224,7 +223,7 @@ fn guessed(
             total: kept.rel_total_cost - kept.rel_startup_cost,
             retrieved: kept.retrieved_rows,
         };
-        if extra.is_some() && p.st[rel].kind != RelKind::Upper {
+        if extra.is_some() && !is_upper(p, rel) {
             // What was kept is of before the relation had what the query gives.
             let cost = p.st[rel].reltarget.cost;
             e.startup += cost.startup;
@@ -233,13 +232,13 @@ fn guessed(
         e
     } else if p.st[rel].is_join() {
         of_join(p, root, rel, &kept)?
-    } else if p.st[rel].kind == RelKind::Upper {
+    } else if is_upper(p, rel) {
         of_groups(p, root, rel, &kept)?
     } else {
         of_table(p, rel, &kept)
     };
     if !pathkeys.is_empty() {
-        if p.st[rel].kind == RelKind::Upper {
+        if is_upper(p, rel) {
             sort_groups(p, root, pathkeys, extra.map_or(-1.0, |e| e.limit_tuples), &mut e)?;
         } else {
             e.startup *= SORT_MULTIPLIER;

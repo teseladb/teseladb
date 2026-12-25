@@ -17,7 +17,7 @@ pub use numbers::{Counter, changes, count_change, next_number};
 pub use read::{Reader, decode, forwarded};
 pub use write::{Writer, large_ops, put_entries};
 
-const VERSION_LEN: usize = 16;
+pub(crate) const VERSION_LEN: usize = 16;
 
 /// The places of a block in a `ctid`: the last number of two bytes is not one.
 const PLACES: u64 = 65_535;

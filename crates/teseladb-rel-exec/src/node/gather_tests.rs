@@ -1,10 +1,13 @@
 //! Parts of a plan run by several sessions at once. Each worker is a thread with its own session, whose tables have the same
 //! rows, and what goes between them goes through channels.
 
+use std::rc::Rc;
+
 use teseladb_rel_core::ids::pg_type as t;
 use teseladb_rel_core::{Oid, PgFn, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::exchange::{Arrival, Carrier, Team, WINDOW};
 use teseladb_rel_nodes::instrument::Detail;
+use teseladb_rel_nodes::pipeline::{Collect, Launches};
 use teseladb_rel_nodes::{
     Agg, AggSplit, AggStrategy, Aggref, Append, BitmapHeapScan, BitmapIndexScan, Gather,
     GatherMerge, IndexScan, JoinType, Limit, Material, NestLoop, Node, Plan, PlannedStmt,
@@ -375,6 +378,27 @@ fn the_parameters_go_with_the_work() {
     assert_eq!((crew.launches(), crew.failed()), (1, 0));
 }
 
+/// The workers a plan asked for and those it had, once it ended.
+fn launches(kit: &mut Kit, stmt: PlannedStmt) -> (u64, u64) {
+    let s = &mut kit.session;
+    let mut running = crate::execute(s, Rc::new(stmt), Rc::new([])).unwrap();
+    running.run(s, true, 0, &mut Collect::default()).unwrap();
+    running.finish(s).unwrap();
+    let Launches { wanted, launched } = running.launches();
+    (wanted, launched)
+}
+
+#[test]
+fn a_statement_says_how_many_workers_it_asked_for() {
+    for free in [3, 1, 0] {
+        let (mut kit, _, tables) = ready(free);
+        let stmt = parallel(&tables, gather(part(vec![])), 0);
+        assert_eq!(launches(&mut kit, stmt), (3, free as u64));
+        let alone = statement(&tables, gather(part(vec![])).into(), 0);
+        assert_eq!(launches(&mut kit, alone), (0, 0));
+    }
+}
+
 #[test]
 fn the_workers_start_again_with_the_plan() {
     let (mut kit, crew, tables) = ready(3);
@@ -389,8 +413,10 @@ fn the_workers_start_again_with_the_plan() {
         ..Default::default()
     };
     let wanted: Vec<_> = (ROWS - 99..=ROWS).flat_map(|n| [n; 3]).collect();
-    assert_eq!(sorted(&mut kit, parallel(&tables, tree, 1)), wanted);
+    let stmt = parallel(&tables, tree, 1);
+    assert_eq!(sorted(&mut kit, stmt.clone()), wanted);
     assert_eq!((crew.launches(), crew.failed()), (3, 0));
+    assert_eq!(launches(&mut kit, stmt), (9, 9));
 }
 
 #[test]

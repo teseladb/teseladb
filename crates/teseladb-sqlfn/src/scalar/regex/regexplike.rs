@@ -169,7 +169,7 @@ impl ScalarUDFImpl for RegexpLikeFunc {
         }
 
         // A pattern the engine refuses for its size is left for the execution, which reports it.
-        pattern.len() <= teseladb_mql::regex::MAX_PATTERN_LEN.min(REGEX_PLANNING_SIZE_LIMIT_BYTES)
+        pattern.len() <= teseladb_regex::MAX_PATTERN_LEN.min(REGEX_PLANNING_SIZE_LIMIT_BYTES)
     }
 
     fn simplify(&self, mut args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
@@ -616,7 +616,7 @@ mod tests {
         // The node's engine does not unroll repetitions: a nested count compiles small and is folded.
         assert!(should_evaluate(args("a{5}{5}{5}{5}{5}{5}", None)));
         // A pattern longer than the engine takes is left for the execution, with or without flags.
-        let long = "a".repeat(teseladb_mql::regex::MAX_PATTERN_LEN + 1);
+        let long = "a".repeat(teseladb_regex::MAX_PATTERN_LEN + 1);
         assert!(!should_evaluate(args(&long, None)));
         assert!(!should_evaluate(args(&long, Some(""))));
         assert!(!should_evaluate(args(&long, Some("m"))));

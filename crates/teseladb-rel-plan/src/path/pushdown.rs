@@ -11,18 +11,19 @@ use super::keys::group_clause;
 use crate::info::target::entry;
 use crate::info::{Planner, RelId, RinfoId};
 use crate::plan::group_conflicts::subquery_conflict;
-use crate::util::catalog::{func_support, op_strict};
+use crate::util::catalog::op_strict;
 use crate::util::clauses::{
     contain_leaked_vars, contain_subplans, contain_volatile_functions, is_pseudo_constant,
 };
 use crate::util::expr::{expr_type, returns_set};
 use crate::util::flatten::flatten_group_exprs;
+use crate::util::helper;
 use crate::util::make::and_clause;
 use crate::util::manip::replace_rte_variables;
 use crate::util::opfamily::{EQUAL, GREATER, GREATER_EQUAL, LESS, LESS_EQUAL};
 use crate::util::predtest::meanings;
 use crate::util::replace::{Target, from_target_list};
-use crate::util::support::{Monotonic, monotonic};
+use crate::util::support::Monotonic;
 use crate::util::typcache::opfamily_member;
 use crate::util::var::{FIRST_LOW_INVALID_ATTRIBUTE, Pull, PullFlags, pull_var_clause};
 
@@ -312,7 +313,7 @@ fn run_condition(
     let window = usize::try_from(function.winref).ok().and_then(|n| n.checked_sub(1));
     let window = window.and_then(|place| query.window_clause.get(place));
     let Some(Node::WindowClause(window)) = window else { return Ok(None) };
-    let goes = monotonic(func_support(p.s, function.winfnoid)?, function, window);
+    let goes = helper::goes(p, function, window)?;
     if goes == Monotonic::default() {
         return Ok(None);
     }

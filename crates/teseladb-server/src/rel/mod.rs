@@ -94,6 +94,10 @@ impl Reach for Handle {
     fn stop(&self, why: Stop) {
         self.with(move |conn| conn.stop(why));
     }
+
+    fn look_again(&self) {
+        self.with(conn::Conn::look_again);
+    }
 }
 
 /// What the shards of the node share.
@@ -116,6 +120,8 @@ pub struct RelNode {
     /// The settings of the cluster when the node started, and the last time they were read.
     started: OnceLock<Settings>,
     reloaded: Published<Settings>,
+    /// The time zone the cluster was created with.
+    zone: OnceLock<String>,
     rules: Published<Vec<Rule>>,
     /// Whether the cluster is made and the node takes connections.
     ready: AtomicBool,
@@ -127,6 +133,8 @@ pub struct RelNode {
     /// How many of its shards wait for numbers for their transactions.
     reserving: AtomicUsize,
     stopping: AtomicBool,
+    /// How many times a session that waited for others went on because the node heard that one of them ended.
+    woken: AtomicU64,
     /// How many workers of subscriptions it started.
     workers: AtomicU64,
     /// When it started, and when its settings were read.
@@ -186,6 +194,7 @@ impl RelNode {
             temp,
             started: OnceLock::new(),
             reloaded: Published::default(),
+            zone: OnceLock::new(),
             rules: Published::new(rules),
             ready: AtomicBool::new(false),
             waits: AtomicBool::new(false),
@@ -193,6 +202,7 @@ impl RelNode {
             there_until: AtomicI64::new(i64::MIN),
             reserving: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
+            woken: AtomicU64::new(0),
             workers: AtomicU64::new(0),
             started_at: now(),
             loaded_at: AtomicI64::new(now()),
@@ -202,6 +212,13 @@ impl RelNode {
     /// What the sessions of the node tell. Nobody waits for anything while it has them.
     fn sessions(&self) -> MutexGuard<'_, Sessions<Handle>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many times one of its sessions stopped waiting for others because it heard that one of them ended, and not because
+    /// it looked.
+    #[must_use]
+    pub fn woken(&self) -> u64 {
+        self.woken.load(Ordering::Relaxed)
     }
 
     fn is_stopping(&self) -> bool {

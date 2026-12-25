@@ -1,8 +1,8 @@
 //! The lease of a version of the schema (031 FR-003, contracts/schema-lease.md). `spec/tla/SchemaLease.tla` is its model.
 //!
 //! Each core of a node holds leases of its own. A statement runs at the newest version its core has a lease of. A change
-//! of the schema commits version `v + 1` once no lease of a version older than `v` is worth anything, or older than
-//! `v + 1` when it is exclusive. What is kept in ranges and what goes between nodes is of a `Host`.
+//! of the schema commits version `v + 1` once no lease of a version older than `v` is worth anything. The statements that
+//! use a table that changes are held back by its lock. What is kept in ranges and what goes between nodes is of a `Host`.
 
 mod memory;
 
@@ -36,9 +36,9 @@ pub struct Lease {
 
 /// What the leases need of the node. The database 0 stands for the catalogs that all of them share.
 pub trait Host {
-    /// Reads the committed version and writes a lease of it for this core, in one transaction. `None` while an exclusive
-    /// change has the database closed.
-    fn lease(&self, s: &mut Session, database: Oid, expiry: i64) -> SqlResult<Option<u64>>;
+    /// Writes a lease of the committed version for this core and gives the version, which is still the committed one once
+    /// the lease is there.
+    fn lease(&self, s: &mut Session, database: Oid, expiry: i64) -> SqlResult<u64>;
     /// Writes the lease of a version that is in use with another end.
     fn renew(&self, s: &mut Session, database: Oid, version: u64, expiry: i64) -> SqlResult<()>;
     /// Waits while something is so because someone works at an old version. The host sees how long it may.
@@ -59,10 +59,6 @@ pub trait Host {
     fn leases(&self, s: &mut Session, database: Oid) -> SqlResult<Vec<Lease>>;
     /// The committed version.
     fn committed(&self, s: &mut Session, database: Oid) -> SqlResult<u64>;
-    /// Gives no more leases of a database until a moment, or until `open`.
-    fn close(&self, s: &mut Session, database: Oid, until: i64) -> SqlResult<()>;
-    /// Gives leases again.
-    fn open(&self, s: &mut Session, database: Oid) -> SqlResult<()>;
     /// Writes version `from + 1` in the transaction of the session. `false` if the committed one is no longer `from`.
     fn advance(&self, s: &mut Session, database: Oid, from: u64) -> SqlResult<bool>;
     /// Tells every holder that the version is about to change, and waits until each one knows or has no lease left.
@@ -81,7 +77,7 @@ pub trait Versions {
     /// had a lease of; zero if it never had one.
     fn held(&self, s: &mut Session, database: Oid) -> u64;
     /// Prepares the commit of a change of the schema of a database.
-    fn change(&self, s: &mut Session, database: Oid, exclusive: bool) -> SqlResult<()>;
+    fn change(&self, s: &mut Session, database: Oid) -> SqlResult<()>;
     /// Waits, outside any transaction, until no statement runs at a version of the schema older than the committed one: the
     /// part of `Txn::wait_for_schema` about the leases. The transactions that are open are of who has them. A core that is
     /// idle holds nobody back once its node, told of the change, calls `Leases::leave`.
@@ -150,7 +146,9 @@ impl<H: Host> Leases<H> {
         let held = self.held.borrow();
         let held = held.get(&database)?;
         let (version, expiry, _) = held.leases.last()?;
-        (*expiry > now && held.notices == self.host.notices(database)).then_some(*version)
+        // When nobody uses the newest one it goes back, and a longer statement can still have an older one.
+        let is_last = *version == held.newest && held.notices == self.host.notices(database);
+        (*expiry > now && is_last).then_some(*version)
     }
 
     /// Asks for a lease of the committed version, or renews it.
@@ -160,16 +158,15 @@ impl<H: Host> Leases<H> {
             if let Some(version) = self.ask_once(s, database)? {
                 return Ok(version);
             }
-            s.env().sleep(POLL)?;
         }
     }
 
-    /// The same without waiting: `None` when the database is closed, or when the lease ended before it was there.
+    /// The same once: `None` when the lease ended before it was there.
     fn ask_once(&self, s: &mut Session, database: Oid) -> SqlResult<Option<u64>> {
         // Read before asking: a notice that comes meanwhile makes the lease doubtful.
         let notices = self.host.notices(database);
         let expiry = s.env().now() + TTL;
-        let Some(version) = self.host.lease(s, database, expiry)? else { return Ok(None) };
+        let version = self.host.lease(s, database, expiry)?;
         let now = s.env().now();
         let mut held_by_core = self.held.borrow_mut();
         // The last change this core was told of before its first lease can be still to commit.
@@ -296,8 +293,8 @@ impl<H: Host> Leases<H> {
     }
 
     /// Renews the leases past half their life; the node calls it from time to time. Those of the versions the statements in
-    /// course run at are renewed as they are, however old the version is and even with the database closed: a change waits
-    /// for those statements, and only the leases of a node that is gone run out.
+    /// course run at are renewed as they are, however old the version is: a change waits for those statements, and only the
+    /// leases of a node that is gone run out.
     pub fn renew(&self, s: &mut Session) -> SqlResult<()> {
         let limit = s.env().now() + TTL / 2;
         let mut used = Vec::new();
@@ -309,7 +306,7 @@ impl<H: Host> Leases<H> {
         let old = |held: &Held| held.leases.last().is_some_and(|(_, expiry, _)| *expiry < limit);
         let due: Vec<Oid> =
             self.held.borrow().iter().filter(|(_, h)| old(h)).map(|(d, _)| *d).collect();
-        // One that is closed has its lease from the statement that asks for it.
+        // One that ended before it was there is asked for again by the next statement.
         due.into_iter().try_for_each(|database| self.ask_once(s, database).map(drop))
     }
 
@@ -376,33 +373,15 @@ impl<H: Host> Versions for Leases<H> {
         self.held.borrow().get(&database).map_or(0, |h| h.newest)
     }
 
-    fn change(&self, s: &mut Session, database: Oid, exclusive: bool) -> SqlResult<()> {
+    fn change(&self, s: &mut Session, database: Oid) -> SqlResult<()> {
         // The session no longer reads the version it replaces, and two changes would wait for each other.
         self.unpin(s);
         self.drop_unused(s, database)?;
         loop {
             let from = self.host.committed(s, database)?;
-            let closed = s.env().now() + TTL;
-            if exclusive {
-                self.host.close(s, database, closed)?;
-                self.give_back(s, database)?;
-            }
-            let waited = self.wait(s, database, if exclusive { from + 1 } else { from });
-            // Closed for less than it waited, someone may have a new lease.
-            let still = !exclusive || s.env().now() + MAX_SKEW < closed;
-            let done = match waited {
-                Ok(()) if still => self.host.advance(s, database, from),
-                other => other.map(|()| false),
-            };
-            match done {
-                Ok(true) => return self.host.notify(s, database),
-                Ok(false) => {}
-                Err(e) => {
-                    if exclusive {
-                        self.host.open(s, database)?;
-                    }
-                    return Err(e);
-                }
+            self.wait(s, database, from)?;
+            if self.host.advance(s, database, from)? {
+                return self.host.notify(s, database);
             }
         }
     }
@@ -410,7 +389,7 @@ impl<H: Host> Versions for Leases<H> {
     fn wait_for_committed(&self, s: &mut Session, database: Oid) -> SqlResult<()> {
         // The statement that waits no longer reads what it read before.
         self.unpin(s);
-        self.give_back(s, database)?;
+        self.leave(s, database)?;
         let committed = self.host.committed(s, database)?;
         self.wait(s, database, committed)
     }
@@ -427,19 +406,14 @@ impl<H: Host> Versions for Leases<H> {
 }
 
 impl<H: Host> Leases<H> {
-    /// Gives back every lease of a database no statement runs at.
-    fn give_back(&self, s: &mut Session, database: Oid) -> SqlResult<()> {
+    /// Gives back every lease of a database no statement runs at. The node calls it when another one asks to change it.
+    pub fn leave(&self, s: &mut Session, database: Oid) -> SqlResult<()> {
         let mut gone = Vec::new();
         if let Some(held) = self.held.borrow_mut().get_mut(&database) {
             gone.extend(held.leases.iter().filter(|l| l.2 == 0).map(|l| l.0));
             held.leases.retain(|l| l.2 > 0);
         }
         gone.into_iter().try_for_each(|version| self.host.release(s, database, version))
-    }
-
-    /// Gives back what this core does not use of a database: the node calls it when another one asks to change it.
-    pub fn leave(&self, s: &mut Session, database: Oid, exclusive: bool) -> SqlResult<()> {
-        if exclusive { self.give_back(s, database) } else { self.ask(s, database).map(drop) }
     }
 }
 

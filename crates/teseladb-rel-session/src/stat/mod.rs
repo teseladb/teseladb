@@ -132,6 +132,10 @@ pub(crate) struct Stats {
     pub pending: Pending,
     /// What the scans of each table by each index, or by none, count while they go.
     pub scans: HashMap<(Oid, Oid, Oid), Rc<ScanCounts>>,
+    /// The table whose rows a command writes again, with the relation they are read through.
+    pub again: Option<(Oid, Oid)>,
+    /// What the prepared transaction that the session ends did.
+    ending: Option<Vec<u8>>,
     /// The microseconds spent in functions that are counted.
     pub functions: i64,
     /// What the store had used the last time it was looked at.
@@ -282,6 +286,41 @@ pub(crate) fn ended(s: &mut Session, commit: bool) {
     }
     let gone = stats.pending.ended(commit);
     forget(s, gone);
+}
+
+/// The kind of what [`keep_prepared`] leaves with a transaction that is prepared.
+pub(crate) const PREPARED: &str = "statistics";
+
+/// Leaves what the transaction did with it: it counts when it ends.
+pub(crate) fn keep_prepared(s: &mut Session) -> SqlResult<()> {
+    match of(s).pending.of_transaction() {
+        Some(bytes) => s.txn().keep_prepared(s, PREPARED, bytes),
+        None => Ok(()),
+    }
+}
+
+/// The transaction is prepared, and what it did is not of the session.
+pub(crate) fn prepared(s: &mut Session) {
+    let stats = of(s);
+    stats.read = Read::default();
+    stats.pending.left();
+}
+
+/// Takes what [`keep_prepared`] left with the transaction that the session ends.
+pub(crate) fn end_prepared(s: &mut Session, bytes: &[u8], _: bool) -> SqlResult<()> {
+    of(s).ending = Some(bytes.to_vec());
+    Ok(())
+}
+
+/// A prepared transaction ended. It is one more, besides that of the statement that ends it.
+pub(crate) fn prepared_ended(s: &mut Session, commit: bool) -> SqlResult<()> {
+    if let Some(bytes) = of(s).ending.take() {
+        let taken = of(s).pending.taken(&bytes);
+        taken
+            .map_err(|e| SqlError::internal(format!("the use of a prepared transaction: {e:?}")))?;
+    }
+    ended(s, commit);
+    Ok(())
 }
 
 /// A part of the transaction ends.

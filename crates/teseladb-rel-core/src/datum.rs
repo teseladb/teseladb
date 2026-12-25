@@ -137,13 +137,23 @@ impl Datum {
 
     /// The bytes as text.
     pub fn as_str(&self) -> SqlResult<&str> {
-        std::str::from_utf8(self.as_bytes()?).map_err(|_| {
-            SqlError::new(
-                crate::states::CHARACTER_NOT_IN_REPERTOIRE,
-                "invalid byte sequence for encoding \"UTF8\"",
-            )
-        })
+        let bytes = self.as_bytes()?;
+        std::str::from_utf8(bytes).map_err(|e| damaged(&bytes[e.valid_up_to()..]))
     }
+}
+
+/// The error of bytes that do not start with a character, with as many as the first one says that it has.
+#[cold]
+fn damaged(bytes: &[u8]) -> SqlError {
+    let length = match bytes.first() {
+        Some(0xc0..=0xdf) => 2,
+        Some(0xe0..=0xef) => 3,
+        Some(0xf0..=0xf7) => 4,
+        _ => 1,
+    };
+    let shown: Vec<String> = bytes.iter().take(length).map(|b| format!("0x{b:02x}")).collect();
+    let message = format!("invalid byte sequence for encoding \"UTF8\": {}", shown.join(" "));
+    SqlError::new(crate::states::CHARACTER_NOT_IN_REPERTOIRE, message)
 }
 
 impl fmt::Debug for Datum {
@@ -200,10 +210,16 @@ mod tests {
         assert_eq!(Datum::from(7).as_i32().unwrap(), 7);
         assert_eq!(Datum::from(7).as_i64().unwrap_err().code, crate::states::INTERNAL_ERROR);
         assert_eq!(Datum::text("año").as_str().unwrap(), "año");
-        assert_eq!(
-            Datum::bytes([0xff]).as_str().unwrap_err().code,
-            crate::states::CHARACTER_NOT_IN_REPERTOIRE
-        );
+        for (bytes, shown) in [
+            (&b"a\xff"[..], "0xff"),
+            (b"caf\xc3", "0xc3"),
+            (b"\xe2\x80", "0xe2 0x80"),
+            (b"\xc3\0a", "0xc3 0x00"),
+        ] {
+            let e = Datum::bytes(bytes).as_str().unwrap_err();
+            assert_eq!(e.code, crate::states::CHARACTER_NOT_IN_REPERTOIRE);
+            assert_eq!(e.message, format!("invalid byte sequence for encoding \"UTF8\": {shown}"));
+        }
     }
 
     #[test]

@@ -7,18 +7,20 @@ use std::rc::Rc;
 
 use teseladb_keys::rel::row::{Head, RowView};
 use teseladb_keys::rel::{COUNTERS, PART_LEN, TableSpace};
-use teseladb_rel_core::functions::F_PG_GET_INDEXDEF_OID_INT4_BOOL;
+use teseladb_rel_catalog::acl::{AclResult, attribute_check, class_check};
+use teseladb_rel_catalog::lsyscache::get_namespace_name;
+use teseladb_rel_core::functions::{F_PG_GET_INDEXDEF_OID_INT4_BOOL, F_ROW_SECURITY_ACTIVE_OID};
 use teseladb_rel_core::ids::{pg_am, pg_class, pg_index};
 use teseladb_rel_core::quote::quote_identifier;
-use teseladb_rel_core::services::Built;
-use teseladb_rel_core::services::Direction;
+use teseladb_rel_core::services::{Built, Direction, Isolation};
 use teseladb_rel_core::{Datum, Oid, Relation, Row, Session, SqlError, SqlResult, states};
+use teseladb_rel_nodes::ACL_SELECT;
 use teseladb_rel_nodes::typing::expr_type;
 
 use crate::heap::{Counter, Reader, Writer, decode, large_ops, next_number};
 use crate::index::{brin, distance, size, tree, unique};
 use crate::key::KeyColumn;
-use crate::kv::{Expect, KvSource, KvWrite, ReadAt, ScanOpts, See, Span, WriteBatch};
+use crate::kv::{Expect, KvSource, KvValue, KvWrite, ReadAt, ScanOpts, See, Span, WriteBatch};
 use crate::large;
 use crate::maintenance::{Garbage, note};
 use crate::online::note_key;
@@ -26,7 +28,8 @@ use crate::row::External;
 use crate::scan::walk::Walk;
 use crate::store::RelStore;
 use crate::table::{
-    Index, KeyPart, Layout, Method, Table, forget, is_system, space_of, storage_of, version,
+    Index, KeyPart, Layout, Method, Table, entry_row, forget, is_system, serves, space_of,
+    storage_of, version,
 };
 
 /// The writes that go together while a table is read whole.
@@ -38,8 +41,34 @@ fn latest(at: ReadAt) -> ReadAt {
     at.seeing(See::Latest)
 }
 
-/// The texts of the columns of an index and of some values of it: `(a, b)=(1, 2)`.
-pub fn describe(s: &mut Session, index: &Index, row: &Row) -> SqlResult<String> {
+/// Whether the user can read the columns of a key. Those an expression reads are not looked for: it takes the whole table.
+fn can_read_key(s: &mut Session, index: &Index) -> SqlResult<bool> {
+    let (table, user) = (s.relation(index.info.row.oid(pg_index::INDRELID)?)?, s.user);
+    if table.row.bool(pg_class::RELROWSECURITY)? {
+        let active = s.call(F_ROW_SECURITY_ACTIVE_OID, Oid::INVALID, &[Some(table.oid.into())])?;
+        if active == Some(true.into()) {
+            return Ok(false);
+        }
+    }
+    if class_check(s, table.oid, user, ACL_SELECT)? == AclResult::Ok {
+        return Ok(true);
+    }
+    for column in &index.info.columns[..index.info.key_columns] {
+        let readable = *column != 0
+            && attribute_check(s, table.oid, *column, user, ACL_SELECT)? == AclResult::Ok;
+        if !readable {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The texts of the columns of an index and of some values of it, `(a, b)=(1, 2)`: `BuildIndexValueDescription` of the
+/// reference. `None` when the user cannot read them.
+pub fn describe(s: &mut Session, index: &Index, row: &Row) -> SqlResult<Option<String>> {
+    if !can_read_key(s, index)? {
+        return Ok(None);
+    }
     let count = index.info.key_columns;
     let values = index.values(s, row, count)?;
     let mut expressions = index.expressions.iter();
@@ -70,21 +99,49 @@ pub fn describe(s: &mut Session, index: &Index, row: &Row) -> SqlResult<String> 
             }
         });
     }
-    Ok(format!("({})=({})", names.join(", "), texts.join(", ")))
+    Ok(Some(format!("({})=({})", names.join(", "), texts.join(", "))))
 }
 
-/// The error of two rows with the same values in a unique index being made.
+/// The row that has the key that another one wanted in a unique index.
+pub fn holder(
+    s: &mut Session,
+    reader: &Reader,
+    index: &Index,
+    wanted: &Row,
+    value: &KvValue,
+) -> SqlResult<Option<Row>> {
+    let reader = Reader { columns: None, ..reader.seeing(See::Latest) };
+    let row = if index.oid == reader.table.layout.owner {
+        let suffix = reader.table.layout.encode(s, wanted, 0)?;
+        decode(s, &reader, &suffix, value)?
+    } else {
+        reader.row(s, entry_row(&[], &value.bytes)?.0)?
+    };
+    Ok(row.map(|r| r.row))
+}
+
+/// An error with the names of a constraint, of its table and of the schema (`errtableconstraint`).
+pub fn of_constraint(s: &mut Session, table: &Table, name: &str, error: SqlError) -> SqlError {
+    let error = error.table(&*table.rel.name).constraint(name);
+    match get_namespace_name(s, table.rel.namespace) {
+        Ok(Some(schema)) => error.schema(schema),
+        Ok(None) => error,
+        Err(error) => error,
+    }
+}
+
+/// The error of two rows with the same values in a unique index being made. It has the values of the first one, which can
+/// be written in another way than those of the second.
 pub fn duplicated(s: &mut Session, table: &Table, index: &Index, row: &Row) -> SqlError {
     let error = SqlError::new(
         states::UNIQUE_VIOLATION,
         format!("could not create unique index \"{}\"", index.rel.name),
-    )
-    .table(&*table.rel.name)
-    .constraint(&*index.rel.name);
-    // A type whose output function is not there does not hide the error.
+    );
+    let error = of_constraint(s, table, &index.rel.name, error);
     match describe(s, index, row) {
-        Ok(key) => error.detail(format!("Key {key} is duplicated.")),
-        Err(_) => error,
+        Ok(Some(key)) => error.detail(format!("Key {key} is duplicated.")),
+        Ok(None) => error.detail("Duplicate keys exist."),
+        Err(error) => error,
     }
 }
 
@@ -140,21 +197,26 @@ impl<'a> Bulk<'a> {
         let mut keys: Vec<(&[u8], usize)> =
             batch.ops.iter().enumerate().map(|(i, op)| (op.key.as_slice(), i)).collect();
         keys.sort_unstable();
-        let same = keys.windows(2).find(|w| w[0].0 == w[1].0).map(|w| w[1].1);
-        let taken = match same {
-            Some(op) => Some(op),
-            None => match self.reader.kv.borrow_mut().write(batch)? {
-                KvWrite::Done(_) => None,
-                KvWrite::Exists { op, .. }
-                | KvWrite::Changed { op, .. }
-                | KvWrite::Blocked { op } => Some(op),
-            },
+        let same = keys.windows(2).find(|w| w[0].0 == w[1].0).map(|w| w[0].1);
+        let (op, other) = match same {
+            Some(op) => (op, None),
+            None => {
+                let written = self.reader.kv.borrow_mut().write(batch)?;
+                match written {
+                    KvWrite::Done(_) => return Ok(()),
+                    KvWrite::Exists { op, value } => (op, Some(value)),
+                    KvWrite::Changed { op, .. } | KvWrite::Blocked { op } => (op, None),
+                }
+            }
         };
-        match taken.map(|op| rows.get_mut(op).and_then(Option::take)) {
-            None => Ok(()),
-            Some(Some((index, row))) => Err(duplicated(s, &self.reader.table, &index, &row)),
-            Some(None) => Err(SqlError::internal("a write of a table made again found another")),
-        }
+        let Some((index, row)) = rows.get_mut(op).and_then(Option::take) else {
+            return Err(SqlError::internal("a write of a table made again found another"));
+        };
+        let first = match other {
+            Some(value) => holder(s, self.reader, &index, &row, &value)?,
+            None => None,
+        };
+        Err(duplicated(s, &self.reader.table, &index, first.as_ref().unwrap_or(&row)))
     }
 }
 
@@ -226,6 +288,8 @@ fn fill(
 ) -> SqlResult<Built> {
     let space = reader.table.space;
     let mut read = 0;
+    // Also when there are no rows to work them out for.
+    index.ready(s)?;
     if index.is_tree() {
         tree::discard(source, s, reader, index.part)?;
     }
@@ -291,6 +355,29 @@ pub fn verify(s: &mut Session, reader: &Reader, index: &Rc<Index>) -> SqlResult<
     unique::verify(s, &Reader { table: Rc::new(table), ..reader.clone() }, index)
 }
 
+/// Fails when a transaction that goes on reading at one moment is going to write again the rows of a table that others have
+/// changed since: it would no longer see them as they were.
+fn check_unchanged(s: &mut Session, reader: &Reader) -> SqlResult<()> {
+    let still = matches!(s.txn().isolation(s), Isolation::RepeatableRead | Isolation::Serializable);
+    if !still || crate::made::is_new_table(s, &reader.table.rel)? {
+        return Ok(());
+    }
+    let span = Span::prefix(reader.table.row_key(&[]));
+    let walk = |at| Walk::new(reader.kv.clone(), at, vec![span.clone()], Direction::Forward, 0);
+    let (mut then, mut now) = (walk(reader.at), walk(latest(reader.at)));
+    loop {
+        s.check()?;
+        let of = |found: Option<(Vec<u8>, KvValue)>| found.map(|(key, value)| (key, value.version));
+        let (seen, last) = (of(then.next(Direction::Forward)?), of(now.next(Direction::Forward)?));
+        if seen != last {
+            return Err(serves::moved());
+        }
+        if seen.is_none() {
+            return Ok(());
+        }
+    }
+}
+
 /// Writes the rows of a table again, in the order of an index.
 fn order_by(
     source: &Rc<dyn KvSource>,
@@ -315,6 +402,7 @@ fn order_by(
         let mut counter = space.part(COUNTERS);
         counter.push(u8::MAX);
         layout.part = REMADE + reader.kv.borrow_mut().reserve(&counter, 1)? as u32;
+        check_unchanged(s, reader)?;
         note(source, s, Garbage { space, part: Some(table.layout.part) })?;
     }
     let mut batch = WriteBatch { at: reader.at, ..WriteBatch::default() };
@@ -390,7 +478,13 @@ fn let_go(
     kv.borrow_mut().write(batch)?;
     let method = index.index.as_ref().map(|i| i.method);
     if matches!(method, Some(pg_am::GIST_AM_OID | pg_am::SPGIST_AM_OID)) {
-        let reader = Reader { table: Table::open(s, table, &kv, at)?, kv, at, columns: None };
+        let reader = Reader {
+            table: Table::open(s, table, &kv, at)?,
+            kv,
+            at,
+            columns: None,
+            division: None,
+        };
         tree::discard(source, s, &reader, part)?;
     }
     note(source, s, Garbage { space, part: Some(part) })
@@ -445,9 +539,17 @@ pub fn empty(source: &Rc<dyn KvSource>, s: &mut Session, rel: &Rc<Relation>) -> 
     let (kv, at) = (source.kv(s)?, source.at(s)?);
     let old = space_of(s, &rel)?;
     let layout = Layout::read(s, old, &kv, at)?;
-    let mut parts = Vec::new();
+    let (mut parts, mut distances) = (Vec::new(), Vec::new());
+    // In the reference the indexes of a table that is not of the transaction are made again.
+    let again = !crate::made::is_new_table(s, &rel)?;
     for oid in &rel.indexes {
         let index = s.relation(*oid)?;
+        if let Some(open) = Index::open(s, &rel, &index, old, (&kv, at))? {
+            if again {
+                open.ready(s)?;
+            }
+            distances.extend(Some(open).filter(|open| open.method == Method::Distance));
+        }
         let (before, after) = renew(s, &index)?;
         parts.push((before.0, after.0));
     }
@@ -470,5 +572,5 @@ pub fn empty(source: &Rc<dyn KvSource>, s: &mut Session, rel: &Rc<Relation>) -> 
     }
     note(source, s, Garbage { space: old, part: None })?;
     forget(s);
-    Ok(())
+    distances.iter().try_for_each(|index| distance::note_no_data(s, index))
 }

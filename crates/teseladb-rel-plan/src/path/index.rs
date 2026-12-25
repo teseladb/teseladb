@@ -196,7 +196,7 @@ fn match_classes(
             let family = &index.opfamily[column];
             Ok((index.relam != pg_am::BTREE_AM_OID || class.opfamilies.contains(family))
                 && collation_matches(index.indexcollations[column], class.collation)
-                && match_operand(p.st, rel, &p.st[em].expr, column, index))
+                && match_operand(p.st, rel, &p.st[em].expr, column, index)?)
         };
         for rinfo in implied_for_column(p, root, rel, &prohibited, &mut matches)? {
             match_clause(p, root, rel, rinfo, index, found)?;

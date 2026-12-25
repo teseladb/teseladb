@@ -16,6 +16,7 @@ use teseladb_rel_core::usage::Usage;
 use teseladb_rel_core::{Row, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::exchange::{Arrival, Carrier, Team};
 use teseladb_rel_nodes::instrument::{Facts, NodeReport, Report};
+use teseladb_rel_nodes::pipeline::Launches;
 use teseladb_rel_nodes::{Bitmapset, CmdType, Node, PlannedStmt, to_text};
 
 use crate::rows::decode;
@@ -116,12 +117,15 @@ impl Workers {
         (self.streams, self.next, self.launched) = (Vec::new(), 0, 0);
         flow.change(Part::WHOLE, Vec::new());
         let wanted = usize::try_from(order.workers).unwrap_or(0);
-        let (Some(stmt), Some(launch)) = (&self.stmt, s.slot::<Carrier>().0) else {
-            return Ok(true);
-        };
         if wanted == 0 || !es.parallel.get() || flow.alone.get() {
             return Ok(true);
         }
+        // Those that could not be had count as wanted too.
+        let before = es.launches.get();
+        es.launches.set(Launches { wanted: before.wanted + wanted as u64, ..before });
+        let (Some(stmt), Some(launch)) = (&self.stmt, s.slot::<Carrier>().0) else {
+            return Ok(true);
+        };
         // They may read other parameters, and those run other subplans.
         let mut given = (Vec::new(), Row::default());
         for id in order.init_param.iter() {
@@ -170,6 +174,9 @@ impl Workers {
         self.team = Some(team);
         self.streams.resize_with(count, Stream::default);
         self.launched = count as u64;
+        // The subplans of its parameters may have had others meanwhile.
+        let before = es.launches.get();
+        es.launches.set(Launches { launched: before.launched + self.launched, ..before });
         Ok(leads)
     }
 

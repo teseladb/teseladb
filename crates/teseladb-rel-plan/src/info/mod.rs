@@ -148,6 +148,8 @@ pub struct Global {
     pub network: Network,
     /// The columns that take no null of the tables seen.
     pub notnullatts: HashMap<Oid, Bitmapset>,
+    /// What reading a page costs in the tablespaces seen, in any place and after the one before it.
+    pub page_costs: HashMap<Oid, (f64, f64)>,
 }
 
 /// A parameter an outer level gives: `PlannerParamItem`.

@@ -157,6 +157,114 @@ fn the_statements_of_every_session_are_counted_together() {
 }
 
 #[test]
+fn a_statement_that_is_followed_says_what_it_did() {
+    let c = &mut Client::with(&[("shared_preload_libraries", "pg_stat_statements")]);
+    let made = [
+        ("create table f (a int)", "[CREATE TABLE]\n"),
+        ("insert into f select generate_series(1, 3)", "[INSERT 0 3]\n"),
+        (
+            "explain (analyze, costs off, summary off, timing off, buffers off) select 1",
+            "QUERY PLAN\nResult (actual rows=1.00 loops=1)\n[EXPLAIN]\n",
+        ),
+        ("begin", "[BEGIN]\n"),
+        ("declare c cursor for select * from f", "[DECLARE CURSOR]\n"),
+        ("fetch 2 from c", "a\n1\n2\n[FETCH 2]\n"),
+        ("delete from f where current of c", "[DELETE 1]\n"),
+        ("commit", "[COMMIT]\n"),
+        ("select * from f", "a\n1\n3\n[SELECT 2]\n"),
+        ("create extension pg_stat_statements", "[CREATE EXTENSION]\n"),
+        ("set pg_stat_statements.track = 'all'", "[SET]\n"),
+        ("begin", "[BEGIN]\n"),
+        ("declare c cursor for select * from f", "[DECLARE CURSOR]\n"),
+        ("fetch 1 from c", "a\n1\n[FETCH 1]\n"),
+        ("close c", "[CLOSE CURSOR]\n"),
+        ("commit", "[COMMIT]\n"),
+        // The query of a cursor has the text of the whole command.
+        (
+            "select calls, rows, query from pg_stat_statements where not toplevel",
+            "calls|rows|query\n1|1|declare c cursor for select * from f\n[SELECT 1]\n",
+        ),
+    ];
+    for (text, answer) in made {
+        check(c, text, answer);
+    }
+}
+
+#[test]
+fn what_a_function_runs_is_counted_and_what_it_only_evaluates_is_not() {
+    let c = &mut Client::with(&[("shared_preload_libraries", "pg_stat_statements")]);
+    let shows = "SHOW pg_stat_statements.track; show pg_stat_statements.track; SHOW pg_stat_statements.track_utility";
+    for (text, tag) in [
+        ("create extension pg_stat_statements".to_owned(), "CREATE EXTENSION"),
+        (format!("create procedure shows() language sql as $$ {shows}; $$"), "CREATE PROCEDURE"),
+        (
+            "create function next(a int) returns int language plpgsql as $$ \
+             declare b int; begin b := a + 1; return b; end $$"
+                .to_owned(),
+            "CREATE FUNCTION",
+        ),
+        ("set pg_stat_statements.track = 'all'".to_owned(), "SET"),
+    ] {
+        check(c, &text, &format!("[{tag}]\n"));
+    }
+    let reset = "select pg_stat_statements_reset() is not null as t";
+    let read = "select toplevel, calls, query from pg_stat_statements \
+                where query not like '%pg_stat_statements_reset%' order by query collate \"C\"";
+    check(c, reset, "t\nt\n[SELECT 1]\n");
+    check(c, "call shows()", "[CALL]\n");
+    let rows = "f|2|SHOW pg_stat_statements.track\n\
+                f|1|SHOW pg_stat_statements.track_utility\nt|1|call shows()\n";
+    check(c, read, &format!("toplevel|calls|query\n{rows}[SELECT 3]\n"));
+    check(c, reset, "t\nt\n[SELECT 1]\n");
+    check(c, "select next(1) as n", "n\n2\n[SELECT 1]\n");
+    check(c, read, "toplevel|calls|query\nt|1|select next($1) as n\n[SELECT 1]\n");
+}
+
+/// A client that counts all the statements, also those inside others, and their plans.
+fn counting() -> Client {
+    let mut c = Client::with(&[("shared_preload_libraries", "pg_stat_statements")]);
+    check(&mut c, "create extension pg_stat_statements", "[CREATE EXTENSION]\n");
+    check(&mut c, "set pg_stat_statements.track = 'all'", "[SET]\n");
+    check(&mut c, "set pg_stat_statements.track_planning = on", "[SET]\n");
+    c
+}
+
+#[test]
+fn a_function_in_sql_is_planned_for_its_arguments_five_times() {
+    let c = &mut counting();
+    let body = "select (i + 1.0)::int as made limit 1";
+    let text = format!("create function next(i int) returns int language sql as $$ {body} $$");
+    check(c, &text, "[CREATE FUNCTION]\n");
+    let read = "select plans, calls, generic_plan_calls as generic, custom_plan_calls as custom \
+                from pg_stat_statements where query like '%as made%' and not toplevel";
+    let head = "plans|calls|generic|custom\n";
+    check(c, "select next(1), next(2)", "next|next\n2|3\n[SELECT 1]\n");
+    check(c, read, &format!("{head}2|2|0|2\n[SELECT 1]\n"));
+    let rest = "select next(3) + next(4) + next(5) + next(6) + next(7) as n";
+    check(c, rest, "n\n30\n[SELECT 1]\n");
+    check(c, read, &format!("{head}6|7|2|5\n[SELECT 1]\n"));
+}
+
+#[test]
+fn the_query_that_fills_a_new_table_is_counted() {
+    let c = &mut counting();
+    check(c, "create temporary table made as select 1;", "[SELECT 1]\n");
+    check(
+        c,
+        "create temporary table empty as select 'a'::text with no data",
+        "[CREATE TABLE AS]\n",
+    );
+    let read = "select toplevel, plans, calls, rows, query from pg_stat_statements \
+                where query like 'create temporary%' order by query collate \"C\", toplevel";
+    // The one inside has the text of the whole message.
+    let rows = "t|0|1|1|create temporary table made as select $1\n\
+                f|1|1|1|create temporary table made as select $1;\n";
+    let empty = "t|0|1|0|create temporary table empty as select $1::text with no data\n";
+    let head = "toplevel|plans|calls|rows|query\n";
+    check(c, read, &format!("{head}{empty}{rows}[SELECT 3]\n"));
+}
+
+#[test]
 fn a_new_database_has_the_bodies_of_its_functions() {
     let c = &mut Client::new();
     let left = "select count(*) as n from pg_proc where prosrc like 'see %'";
@@ -291,4 +399,88 @@ fn a_variable_that_nobody_wrote_is_read_as_it_starts() {
     assert_eq!(c.send("select to_tsvector('cats') as words"), "words\n'cats':1\n[SELECT 1]\n");
     c.send("reset default_text_search_config");
     assert_eq!(c.send("select to_tsvector('cats') as words"), "words\n'cat':1\n[SELECT 1]\n");
+}
+
+/// The class of an index says which values it does not take when the row is written, and not when its trees are made.
+#[test]
+fn a_class_refuses_a_value_when_its_row_is_written() {
+    let c = &mut Client::new();
+    check(c, "create extension intarray", "[CREATE EXTENSION]\n");
+    check(c, "create table t (id int, a int[])", "[CREATE TABLE]\n");
+    check(c, "create index on t using gist (a gist__int_ops) where id > 0", "[CREATE INDEX]\n");
+    let array = |n: i32| format!("array(select x from generate_series(1, {n}) x)");
+    let refused = |c: &mut Client, text: &str, count: i32| {
+        let answer = c.send(text);
+        let error = format!(
+            "ERROR: input array is too big (199 maximum allowed, {count} current), use gist__intbig_ops opclass instead"
+        );
+        assert!(answer.starts_with(&error), "{text}: {answer}");
+    };
+    refused(c, &format!("insert into t select 1, {}", array(1001)), 1001);
+    check(c, "insert into t values (2, '{1,2}'), (3, null)", "[INSERT 0 2]\n");
+    refused(c, &format!("update t set a = {}", array(300)), 300);
+    check(c, "select id from t where a @> '{2}' and id > 0", "id\n2\n[SELECT 1]\n");
+    // A row that is not in the index can have it, and it can be taken away.
+    check(c, &format!("insert into t select -1, {}", array(1001)), "[INSERT 0 1]\n");
+    refused(c, "update t set id = 1 where id = -1", 1001);
+    check(c, "delete from t", "[DELETE 3]\n");
+}
+
+/// The sizes and the messages are those of the reference.
+#[test]
+fn a_tree_refuses_an_entry_larger_than_a_page() {
+    let c = &mut Client::new();
+    check(
+        c,
+        "create function noise(n int) returns text language sql immutable as $$select string_agg(chr(33 + \
+         (get_byte(sha256(i::text::bytea), 0) % 90)), '' order by i) from generate_series(1, n) i$$",
+        "[CREATE FUNCTION]\n",
+    );
+    check(
+        c,
+        "create type textrange as range (subtype = text, collation = \"C\")",
+        "[CREATE TYPE]\n",
+    );
+    check(c, "create table r (r textrange, extra text)", "[CREATE TABLE]\n");
+    let refused = |c: &mut Client, text: &str, message: &str| {
+        let answer = c.send(text);
+        assert!(answer.starts_with(&format!("ERROR: {message}")), "{text}: {answer}");
+    };
+    let one = |n: i32| format!("insert into r select textrange(noise({n}), null)");
+    let of_header = "index row requires 8224 bytes, maximum size is 8191";
+    check(c, "create index r_gist on r using gist (r)", "[CREATE INDEX]\n");
+    check(c, &one(8100), "[INSERT 0 1]\n");
+    refused(c, &one(8128), "index row size 8152 exceeds maximum 8152 for index \"r_gist\"");
+    refused(c, &one(8160), "index row size 8184 exceeds maximum 8152 for index \"r_gist\"");
+    refused(c, &one(8200), of_header);
+    check(c, "drop index r_gist", "[DROP INDEX]\n");
+    check(c, "create index r_two on r using gist (r) include (extra)", "[CREATE INDEX]\n");
+    refused(
+        c,
+        "insert into r select textrange(noise(200), null), noise(8160)",
+        "index row requires 8392 bytes, maximum size is 8191",
+    );
+    check(c, "drop index r_two", "[DROP INDEX]\n");
+    check(c, "create index r_spg on r using spgist (r)", "[CREATE INDEX]\n");
+    refused(c, &one(8128), "index row size 8160 exceeds maximum 8156 for index \"r_spg\"");
+    let long = "insert into r select textrange(repeat('x', 100000), null)";
+    refused(c, long, "index row size 100032 exceeds maximum 8156 for index \"r_spg\"");
+    check(c, "drop index r_spg", "[DROP INDEX]\n");
+    check(c, "create index r_inc on r using spgist (r) include (extra)", "[CREATE INDEX]\n");
+    refused(
+        c,
+        "insert into r select null, noise(8200)",
+        "index row size 8224 exceeds maximum 8156 for index \"r_inc\"",
+    );
+    check(c, "insert into r select null, noise(8130)", "[INSERT 0 1]\n");
+    check(c, "drop index r_inc", "[DROP INDEX]\n");
+    // Making the index refuses the same rows.
+    check(c, &one(8200), "[INSERT 0 1]\n");
+    refused(c, "create index r_gist on r using gist (r)", of_header);
+    let size = "index row size 8232 exceeds maximum 8156 for index \"r_spg\"";
+    refused(c, "create index r_spg on r using spgist (r)", size);
+    // A text becomes shorter on its way down.
+    check(c, "create table w (t text)", "[CREATE TABLE]\n");
+    check(c, "create index on w using spgist (t)", "[CREATE INDEX]\n");
+    check(c, "insert into w values (noise(9000)), (noise(20000))", "[INSERT 0 2]\n");
 }

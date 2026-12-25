@@ -2,8 +2,8 @@
 //! number and name, `\Q...\E`, and `[...]` with ranges, POSIX classes and properties.
 
 use super::{Flags, PResult, ParseError, Parser, group_limit, is_name_char};
-use crate::regex::ast::{Assertion, Case, Class, Item, Node, Posix, Prop, Set};
-use crate::regex::unicode::{bidi_index, binary_index, category_mask, loose, script_index};
+use crate::ast::{Assertion, Case, Class, Item, Node, Posix, Prop, Set};
+use crate::unicode::{bidi_index, binary_index, category_mask, loose, script_index};
 
 /// A braced hexadecimal code point without its `}`.
 const NON_HEX: &str = "non-hex character in \\x{} (closing brace missing?)";

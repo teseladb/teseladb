@@ -37,11 +37,6 @@ pub fn func_parallel(s: &mut Session, function: Oid) -> SqlResult<u8> {
     function_row(s, function)?.char(pg_proc::PROPARALLEL)
 }
 
-/// `prosupport`: the function that helps to plan it, or 0.
-pub fn func_support(s: &mut Session, function: Oid) -> SqlResult<Oid> {
-    function_row(s, function)?.oid(pg_proc::PROSUPPORT)
-}
-
 /// Whether it tells nothing of its arguments.
 pub fn func_leakproof(s: &mut Session, function: Oid) -> SqlResult<bool> {
     function_row(s, function)?.bool(pg_proc::PROLEAKPROOF)

@@ -13,10 +13,11 @@ use teseladb_rel_core::ids::{pg_proc, pg_type};
 use teseladb_rel_core::services::SpiPlan;
 use teseladb_rel_core::{CacheId, Oid, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::hooks::{CommandTag, ParseContext, RawParseMode, in_statement};
-use teseladb_rel_nodes::pipeline::{ParamTypes, Params, Pipeline};
+use teseladb_rel_nodes::pipeline::{ParamTypes, Pipeline};
 use teseladb_rel_nodes::{CmdType, Node, ParamKind, Query, RawStmt, SelectStmt, Var};
 use teseladb_rel_nodes::{Flow, Visit, Visitor, VisitorMut};
 use teseladb_rel_plan::cache::Stamp;
+use teseladb_rel_plan::util::expr::{expr_type, expr_typmod};
 
 use self::hooks::{SlotType, Variables};
 use super::ast::{Expr, Function};
@@ -267,7 +268,7 @@ fn first_look(s: &mut Session, raw: &[RawStmt], text: &str, types: &[Oid]) -> Sq
     if is_call {
         return Ok((Some(query), None));
     }
-    Ok((None, if is_simple(&query) { simple(s, query, types)? } else { None }))
+    Ok((None, if is_simple(&query) { simple(s, query)? } else { None }))
 }
 
 fn looks_simple(select: &SelectStmt) -> bool {
@@ -301,7 +302,7 @@ fn is_simple(query: &Query) -> bool {
 }
 
 /// Takes the expression out of the plan of its query.
-fn simple(s: &mut Session, query: Query, types: &[Oid]) -> SqlResult<Option<Simple>> {
+fn simple(s: &mut Session, query: Query) -> SqlResult<Option<Simple>> {
     let pipeline = *s.slot::<Pipeline>();
     // Before the planner puts the body of a function in the place of its call, which leaves no trace of the function.
     let fixed = query.target_list.iter().all(|target| match target {
@@ -313,14 +314,8 @@ fn simple(s: &mut Session, query: Query, types: &[Oid]) -> SqlResult<Option<Simp
         return Ok(None);
     };
     let node = expression.clone();
-    let params: Params = types.iter().map(|t| (*t, None)).collect();
-    // The columns of the plan say the type of the expression.
-    let mut execution = (pipeline.execute)(s, plan, params)?;
-    let desc = execution.desc();
-    execution.finish(s)?;
-    let [column] = &desc.attributes[..] else { return Ok(None) };
+    let (type_oid, type_mod) = (expr_type(s, &node)?, expr_typmod(s, &node)?);
     let mutable = is_mutable(s, &node)?;
-    let (type_oid, type_mod) = (column.type_oid, column.type_mod);
     let reads = Vec::new();
     Ok(Some(Simple { node, reads, type_oid, type_mod, mutable, fixed, in_use: Cell::new(None) }))
 }

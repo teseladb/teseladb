@@ -12,12 +12,12 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-use common::{READY, config};
+use common::{DataDir, READY, config};
 use rel_client::{Client, MADE, first_values, state};
 use teseladb_io::engine::disk::DiskPlace;
 use teseladb_names::rel::PRODUCT_LOWER;
 use teseladb_server::client_listener::ClientConfig;
-use teseladb_server::node::{Node, NodeConfig};
+use teseladb_server::node::{Node, NodeConfig, lock_dir};
 use teseladb_server::rel::{Access, RelPortConfig};
 use teseladb_sqlwire::messages::{Backend, Initial};
 
@@ -126,6 +126,88 @@ fn a_port_in_use_stops_the_start_with_its_name() {
     let cfg = open(insecure(), 100, at.port());
     let error = Node::start(cfg, DiskPlace::Memory, None).unwrap_err().to_string();
     assert!(error.contains(&format!("SQL port {at}")), "{error}");
+}
+
+/// Writes a row and takes long.
+const WRITES: &str =
+    "with w as (insert into cut values (1) returning a) select a, pg_sleep(60) from w";
+
+fn wait_for(client: &mut Client, text: &str, wanted: &str) {
+    let until = Instant::now() + MADE;
+    while first_values(&client.query(text)) != [wanted] {
+        assert!(Instant::now() < until, "{text}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_session_that_ends_in_a_statement_commits_nothing_with_the_sync_that_came_already() {
+    let node = start(insecure(), 100);
+    let mut other = Client::new(node.rel_addrs()[0]);
+    other.query("create table cut (a int)");
+    let writing =
+        "select count(*) from pg_stat_activity where query like 'with w%' and state = 'active'";
+
+    // Of its own.
+    let mut client = Client::new(node.rel_addrs()[0]);
+    client.query("set transaction_timeout = '300ms'");
+    client.send_at_once(WRITES);
+    assert_eq!(client.last_words().as_deref(), Some("25P04"));
+    assert_eq!(first_values(&other.query("select count(*) from cut")), ["0"]);
+
+    // By another one.
+    let mut client = Client::new(node.rel_addrs()[0]);
+    client.send_at_once(WRITES);
+    wait_for(&mut other, writing, "1");
+    let ends = "select pg_terminate_backend(pid) from pg_stat_activity where query like 'with w%'";
+    assert_eq!(first_values(&other.query(ends)), ["t"]);
+    assert_eq!(client.last_words().as_deref(), Some("57P01"));
+    assert_eq!(first_values(&other.query("select count(*) from cut")), ["0"]);
+
+    // Its client leaves.
+    let mut client = Client::new(node.rel_addrs()[0]);
+    client.query("set client_connection_check_interval = '100ms'");
+    client.send_at_once(WRITES);
+    wait_for(&mut other, writing, "1");
+    drop(client);
+    wait_for(&mut other, writing, "0");
+    assert_eq!(first_values(&other.query("select count(*) from cut")), ["0"]);
+
+    // In a block that waits too long for its client, whose `Sync` was answered.
+    let mut client = Client::new(node.rel_addrs()[0]);
+    client.query("set idle_in_transaction_session_timeout = '300ms'");
+    client.query("begin");
+    client.send_at_once("insert into cut values (1)");
+    assert_eq!(state(&client.answer()), None);
+    assert_eq!(client.last_words().as_deref(), Some("25P03"));
+    assert_eq!(first_values(&other.query("select count(*) from cut")), ["0"]);
+    node.stop();
+}
+
+#[test]
+fn a_node_that_stops_undoes_the_statement_whose_sync_came_already() {
+    let dir = DataDir::new("rel-stop");
+    let run = || {
+        let base = open(insecure(), 100, 0);
+        let config = NodeConfig { data_dir: Some(dir.0.clone()), ..base };
+        let lock = lock_dir(&dir.0).unwrap();
+        let node = Node::start(config, DiskPlace::Files(dir.0.clone()), Some(lock)).unwrap();
+        assert!(node.wait_ready(READY));
+        node
+    };
+    let node = run();
+    let mut other = Client::new(node.rel_addrs()[0]);
+    other.query("create table cut (a int)");
+    other.query("insert into cut values (7)");
+    let mut client = Client::new(node.rel_addrs()[0]);
+    client.send_at_once(WRITES);
+    wait_for(&mut other, "select count(*) from pg_stat_activity where query like 'with w%'", "1");
+    let stopped = std::thread::spawn(move || node.stop());
+    assert_eq!(client.last_words().as_deref(), Some("57P01"));
+    stopped.join().unwrap();
+    let node = run();
+    assert_eq!(first_values(&Client::new(node.rel_addrs()[0]).query("select a from cut")), ["7"]);
+    node.stop();
 }
 
 #[test]

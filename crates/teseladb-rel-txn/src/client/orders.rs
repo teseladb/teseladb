@@ -9,6 +9,8 @@ use teseladb_range::rows::{Undone, is_undone};
 pub struct Orders {
     /// The order of the next batch.
     next: u32,
+    /// The first order that is not its own.
+    end: u32,
     /// The command in course sees what is below this.
     seen: u32,
     /// What was undone, joined and ascending.
@@ -19,7 +21,7 @@ pub struct Orders {
 
 impl Default for Orders {
     fn default() -> Orders {
-        Orders { next: 1, seen: 1, undone: Undone::new(), savepoints: Vec::new() }
+        Orders { next: 1, end: u32::MAX, seen: 1, undone: Undone::new(), savepoints: Vec::new() }
     }
 }
 
@@ -30,7 +32,12 @@ pub struct Exhausted;
 impl Orders {
     /// Those of who reads what another transaction wrote below an order, without what it undid.
     pub fn up_to(order: u32, undone: Undone) -> Orders {
-        Orders { next: order, seen: order, undone, savepoints: Vec::new() }
+        Orders { next: order, seen: order, undone, ..Orders::default() }
+    }
+
+    /// Those of who writes for another transaction from an order until another one.
+    pub fn between((next, end): (u32, u32), undone: Undone) -> Orders {
+        Orders { next, end, seen: next, undone, savepoints: Vec::new() }
     }
 
     /// The command in course sees what the transaction wrote below this order.
@@ -50,7 +57,10 @@ impl Orders {
     /// There are no more orders.
     pub fn take(&mut self) -> Result<u32, Exhausted> {
         let order = self.next;
-        self.next = order.checked_add(1).ok_or(Exhausted)?;
+        if order >= self.end {
+            return Err(Exhausted);
+        }
+        self.next = order + 1;
         Ok(order)
     }
 

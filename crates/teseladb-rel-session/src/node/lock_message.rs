@@ -127,28 +127,42 @@ pub(super) fn get_lock(d: &mut Decoder<'_>) -> Decoded<Lock> {
     Ok((get_object(d)?, get_owner(d)?, d.u8()?))
 }
 
+fn put_blocker(e: &mut Encoder, blocker: &Blocker) {
+    match blocker {
+        Blocker::Xid(xid) => e.u8(1).u64(*xid),
+        Blocker::Session(session) => e.u8(2).u64(*session),
+    };
+}
+
+fn get_blocker(d: &mut Decoder<'_>) -> Decoded<Blocker> {
+    match d.u8()? {
+        1 => Ok(Blocker::Xid(d.u64()?)),
+        2 => Ok(Blocker::Session(d.u64()?)),
+        _ => bad(d),
+    }
+}
+
+pub(super) fn put_blockers(e: &mut Encoder, all: &[Blocker]) {
+    e.var(all.len() as u64);
+    all.iter().for_each(|b| put_blocker(e, b));
+}
+
+pub(super) fn get_blockers(d: &mut Decoder<'_>) -> Decoded<Vec<Blocker>> {
+    get_all(d, 9, get_blocker)
+}
+
 fn put_wait(e: &mut Encoder, w: &Wait) {
     put_object(e, &w.object);
     e.u8(w.mode).var(w.on.len() as u64);
     for (blocker, soft) in &w.on {
-        match blocker {
-            Blocker::Xid(xid) => e.u8(1).u64(*xid),
-            Blocker::Session(session) => e.u8(2).u64(*session),
-        };
+        put_blocker(e, blocker);
         e.bool(*soft);
     }
     e.u64(w.since_ms).bool(w.dying);
 }
 
 fn get_wait(d: &mut Decoder<'_>) -> Decoded<Wait> {
-    let blocker = |d: &mut Decoder<'_>| {
-        let blocker = match d.u8()? {
-            1 => Blocker::Xid(d.u64()?),
-            2 => Blocker::Session(d.u64()?),
-            _ => return bad(d),
-        };
-        Ok((blocker, d.bool()?))
-    };
+    let blocker = |d: &mut Decoder<'_>| Ok((get_blocker(d)?, d.bool()?));
     Ok(Wait {
         object: get_object(d)?,
         mode: d.u8()?,

@@ -9,6 +9,7 @@
 //! run off the shards (`node_ports`) until the backend answers with futures (023 T049).
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use teseladb_http::http1::Request;
@@ -86,7 +87,7 @@ pub enum Reply {
 /// What answers the port's requests on the node: called off the shards (`node_ports`).
 pub trait HttpService: Send + Sync {
     /// The answer to `request` of `caller`; `cancelled` turns true when the client gives it up.
-    fn serve(&self, request: &Request, caller: &Caller, cancelled: &AtomicBool) -> Reply;
+    fn serve(&self, request: &Request, caller: &Caller, cancelled: &Arc<AtomicBool>) -> Reply;
 
     /// The options of the port now (`httpOptions`).
     fn options(&self) -> HttpOptions;

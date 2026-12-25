@@ -6,7 +6,7 @@ use std::rc::Rc;
 use teseladb_keys::rel::tag;
 use teseladb_rel_core::index_support::{SpgInner, SpgInnerConsistent, SpgLeafConsistent, SpgPath};
 use teseladb_rel_core::services::ScanKey;
-use teseladb_rel_core::{Session, SqlError, SqlResult};
+use teseladb_rel_core::{Datum, Session, SqlError, SqlResult};
 
 use super::function::{INNER_CONSISTENT, LEAF_CONSISTENT};
 use super::{Shape, TWO, kind, number, take, take_value};
@@ -195,5 +195,10 @@ impl Descend for SpgSearch {
             }
         }
         Ok(())
+    }
+
+    /// The classes whose distances are of what is around a value do not keep the value, so no index of theirs is read alone.
+    fn is_lossy(&self, _: &mut Session, _: Vec<Option<Datum>>) -> SqlResult<bool> {
+        Ok(false)
     }
 }

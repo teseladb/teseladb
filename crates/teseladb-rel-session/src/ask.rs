@@ -6,12 +6,14 @@ use core::net::IpAddr;
 use std::collections::VecDeque;
 
 use teseladb_rel_catalog::lsyscache::format_type;
-use teseladb_rel_core::{Oid, Session, SqlError, SqlResult};
+use teseladb_rel_core::ids::pg_authid;
+use teseladb_rel_core::{CacheId, Datum, Oid, Session, SqlError, SqlResult, states};
 use teseladb_sqlwire::rel::PROTOCOL_3_0;
 use teseladb_sqlwire::rel::cancel::CancelKey;
 use teseladb_sqlwire::rel::client::statement::{self, Page};
 use teseladb_sqlwire::rel::frame::Message;
 use teseladb_sqlwire::rel::hba::{self, Rule};
+use teseladb_sqlwire::rel::password;
 use teseladb_sqlwire::rel::start::{Replication, Startup};
 
 use crate::channel;
@@ -110,6 +112,30 @@ pub fn enter(
     // What a session tells its client at the start, which nobody waits for here.
     drop(sent());
     Ok(())
+}
+
+/// A secret that no password has, with the work of any other. It is that of the roles that have none.
+const NOBODY: &str = "SCRAM-SHA-256$4096:AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+/// Whether a password is that of a role that can start a session. Whoever asks does not learn what is wrong when it is
+/// not, nor by the time it takes.
+///
+/// # Errors
+///
+/// The catalogs do not answer.
+pub fn proves(s: &mut Session, role: &str, password: &str) -> SqlResult<bool> {
+    let row = dispatch::in_transaction(s, |s| s.lookup(CacheId::Authname, &[Datum::text(role)]))?;
+    let now = s.env().now();
+    let (mut secret, mut is_good) = (None, false);
+    if let Some(row) = row {
+        secret =
+            row.get(pg_authid::ROLPASSWORD).map(|v| v.as_str().map(str::to_owned)).transpose()?;
+        let until = row.get(pg_authid::ROLVALIDUNTIL).map(|v| v.as_i64()).transpose()?;
+        is_good = row.bool(pg_authid::ROLCANLOGIN)? && until.is_none_or(|until| until >= now);
+    }
+    is_good &= secret.is_some();
+    let secret = secret.as_deref().unwrap_or(NOBODY);
+    Ok(password::verify_password(role, secret, password) && is_good)
 }
 
 /// A column of what a statement gives.
@@ -221,27 +247,39 @@ fn limit(wanted: usize) -> i32 {
     i32::try_from(wanted.clamp(1, CHUNK)).unwrap_or(i32::MAX)
 }
 
-fn send(s: &mut Session, sent: Sent<'_>, messages: &[Message], page: &mut Page) -> SqlResult<()> {
+fn send(s: &mut Session, sent: Sent<'_>, messages: &[Message], page: &mut Page) -> SqlResult<Flow> {
+    let mut flow = Flow::Next;
     for message in messages {
-        if dispatch::handle(s, message) == Flow::End {
+        flow = dispatch::handle(s, message);
+        if flow == Flow::End {
             break;
         }
     }
     channel::of(s)?.flush(s)?;
-    page.read(&sent())
+    page.read(&sent())?;
+    Ok(flow)
 }
 
 /// Sends messages and reads their answer. A statement that is over ends, which commits its transaction.
 fn asked(s: &mut Session, sent: Sent<'_>, messages: &[Message]) -> SqlResult<Page> {
     let mut page = Page::default();
-    if let Err(e) = send(s, sent, messages, &mut page) {
-        // What has no answer here leaves the session ready for something else.
+    let flow = match send(s, sent, messages, &mut page) {
+        Ok(Flow::Next) if page.error.is_some() || !page.is_suspended => {
+            send(s, sent, &statement::end(), &mut page)?
+        }
+        Ok(flow) => flow,
+        Err(e) => {
+            // What has no answer here leaves the session ready for something else.
+            dispatch::undo(s)?;
+            send(s, sent, &statement::end(), &mut Page::default())?;
+            return Err(e);
+        }
+    };
+    if flow == Flow::End {
+        // The end of the messages would commit what the session did until it had to end.
         dispatch::undo(s)?;
-        send(s, sent, &statement::end(), &mut Page::default())?;
-        return Err(e);
-    }
-    if page.error.is_some() || !page.is_suspended {
-        send(s, sent, &statement::end(), &mut page)?;
+        let gone = || SqlError::new(states::CONNECTION_FAILURE, "the session ended");
+        return Err(page.error.take().unwrap_or_else(gone));
     }
     match page.error.take() {
         Some(e) => Err(e),

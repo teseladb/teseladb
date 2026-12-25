@@ -8,26 +8,26 @@ use teseladb_rel_core::functions::{
     F_EQJOINSEL, F_EQSEL, F_NEQJOINSEL, F_NEQSEL, F_SCALARGESEL, F_SCALARGTSEL, F_SCALARLESEL,
     F_SCALARLTSEL,
 };
-use teseladb_rel_core::ids::pg_proc::PROSUPPORT;
 use teseladb_rel_core::{Oid, SqlError, SqlResult};
 use teseladb_rel_nodes::{
-    BoolExprType, CaseTestExpr, JoinType, Node, NullTestType, RTEKind, ScalarArrayOpExpr,
+    BoolExprType, CaseTestExpr, FuncExpr, JoinType, Node, NullTestType, RTEKind, ScalarArrayOpExpr,
 };
 
 use super::extended_sel::{extended_selectivity, single_rel};
 use crate::info::clause::{OrClause, SpecialJoinInfo};
 use crate::info::{Planner, RinfoId, RootId, Seen};
 use crate::selfuncs::array::{base_element_type, scalararraysel_containment};
-use crate::selfuncs::pattern::{function_selectivity, of_support};
+use crate::selfuncs::pattern::{self, of_support};
 use crate::selfuncs::scalar::{
     DEFAULT_INEQ_SEL, DEFAULT_RANGE_INEQ_SEL, booltestsel, boolvarsel, nulltestsel,
 };
 use crate::selfuncs::{EstimateArgs, call_estimator, clamp_probability};
-use crate::util::catalog::{function_row, negator};
+use crate::util::catalog::negator;
 use crate::util::clauses::{contain_volatile_functions, is_pseudo_constant};
 use crate::util::const_fold::estimate_expression_value;
 use crate::util::cost::strip_array_coercion;
 use crate::util::expr::expr_collation;
+use crate::util::helper::{self, Answer, Helper, Request};
 use crate::util::make::constant;
 use crate::util::opfamily::{join_estimator, restriction_estimator};
 use crate::util::predtest::implied_by;
@@ -409,24 +409,51 @@ fn one(
         }
         Node::RelabelType(e) => one(p, root, e.arg.as_ref().ok_or_else(missing)?, None, within)?,
         Node::CoerceToDomain(e) => one(p, root, e.arg.as_ref().ok_or_else(missing)?, None, within)?,
-        Node::FuncExpr(e) => match of_support(function_row(p.s, e.funcid)?.oid(PROSUPPORT)?) {
-            Some(kind) => {
-                let join = is_of_join(p, root, clause, rinfo, within)?;
-                let args = EstimateArgs {
-                    root,
-                    operator: Oid::INVALID,
-                    collation: e.inputcollid,
-                    args: e.args.clone(),
-                    var_relid: relid,
-                    jointype: within.jointype,
-                    sjinfo: None,
-                };
-                function_selectivity(p, &args, e.funcid, kind, join)?
+        Node::FuncExpr(e) => {
+            let join = is_of_join(p, root, clause, rinfo, within)?;
+            match function_selectivity(p, root, e, join, within)? {
+                Some(selec) => selec,
+                None => boolvarsel(p, root, clause, relid)?,
             }
-            None => boolvarsel(p, root, clause, relid)?,
-        },
+        }
         other => boolvarsel(p, root, other, relid)?,
     })
+}
+
+/// `function_selectivity`: what a call to a function that gives a boolean keeps, if its helper knows.
+fn function_selectivity(
+    p: &mut Planner<'_>,
+    root: RootId,
+    call: &FuncExpr,
+    is_join: bool,
+    within: Within<'_>,
+) -> SqlResult<Option<f64>> {
+    let function = call.funcid;
+    let Some(helper) = Helper::of(p.s, function)? else { return Ok(None) };
+    let args = EstimateArgs {
+        root,
+        operator: Oid::INVALID,
+        collation: call.inputcollid,
+        args: call.args.clone(),
+        var_relid: within.var_relid,
+        jointype: within.jointype,
+        sjinfo: within.sjinfo.cloned().map(Box::new),
+    };
+    let helper = match helper {
+        Helper::Ours(helper) => {
+            let Some(kind) = of_support(helper) else { return Ok(None) };
+            return pattern::function_selectivity(p, &args, function, kind, is_join).map(Some);
+        }
+        Helper::Called(helper) => helper,
+    };
+    let request = Request::Selectivity { function, args, is_join };
+    match helper::ask(p.s, Some(p.st), helper, request)? {
+        Some(Answer::Selectivity(selec)) if (0.0..=1.0).contains(&selec) => Ok(Some(selec)),
+        Some(Answer::Selectivity(selec)) => {
+            Err(SqlError::internal(format!("invalid function selectivity: {selec:.6}")))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// What a constant keeps: all of the rows or none.

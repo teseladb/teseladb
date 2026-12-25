@@ -113,6 +113,14 @@ impl Port for CorePort {
         settings(&self.side, at)
     }
 
+    fn zone(&self) -> Option<String> {
+        self.side.node.zone.get().cloned()
+    }
+
+    fn most_sessions(&self) -> Option<usize> {
+        Some(self.side.node.max)
+    }
+
     fn settings_version(&self) -> u64 {
         self.side.node.reloaded.version()
     }

@@ -118,6 +118,17 @@ fn an_error_undoes_the_statement_and_the_session_goes_on() {
 }
 
 #[test]
+fn a_session_that_ends_commits_nothing() {
+    let mut c = Client::new();
+    run(&mut c, "create table cut (a int)", &[], 1).unwrap();
+    run(&mut c, "set transaction_timeout = '10ms'", &[], 1).unwrap();
+    let text = "with w as (insert into cut values (1) returning a) select a, pg_sleep(1) from w";
+    let e = run(&mut c, text, &[], 1).unwrap_err();
+    assert_eq!(e.code, states::TRANSACTION_TIMEOUT);
+    assert_eq!(all(&mut c, "select count(*) from cut"), ["0"]);
+}
+
+#[test]
 fn a_copy_has_no_answer_here() {
     let mut c = Client::new();
     let e = run(&mut c, "copy (select 1) to stdout", &[], 1).unwrap_err();
@@ -155,5 +166,33 @@ fn who_proved_who_it_is_starts_as_its_role() {
     ] {
         let e = enter(user, database).err().unwrap();
         assert_eq!(e.message, message);
+    }
+}
+
+#[test]
+fn a_password_proves_only_a_role_that_can_start_a_session() {
+    let mut c = Client::new();
+    for text in [
+        "create role ana login password 'hers'",
+        "create role shut nologin password 'hers'",
+        "create role late login password 'hers' valid until '1970-01-01'",
+        "create role soon login password 'hers' valid until 'infinity'",
+        "create role bare login",
+    ] {
+        c.send(text);
+    }
+    let mut proves = |role, password| ask::proves(&mut c.session, role, password).unwrap();
+    assert!(proves("ana", "hers") && proves("soon", "hers"));
+    let refused = [
+        ("ana", "his"),
+        ("ana", ""),
+        ("shut", "hers"),
+        ("late", "hers"),
+        ("bare", ""),
+        ("nobody", "hers"),
+        ("nobody", ""),
+    ];
+    for (role, password) in refused {
+        assert!(!proves(role, password), "{role} {password}");
     }
 }

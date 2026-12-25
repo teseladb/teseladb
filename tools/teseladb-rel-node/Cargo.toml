@@ -19,6 +19,7 @@ teseladb-raftlog = { path = "../../crates/teseladb-raftlog" }
 teseladb-range = { path = "../../crates/teseladb-range" }
 teseladb-rel-catalog.workspace = true
 teseladb-rel-core.workspace = true
+teseladb-rel-nodes.workspace = true
 teseladb-rel-regress = { path = "../teseladb-rel-regress" }
 teseladb-rel-session.workspace = true
 teseladb-rel-store.workspace = true

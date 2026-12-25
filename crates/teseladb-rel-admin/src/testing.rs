@@ -176,7 +176,7 @@ pub(crate) fn kit() -> (Kit, Rc<Double>) {
         env: s.env(),
         spi: s.spi(),
     };
-    kit.session = Session::new(services, Rc::new(functions), s.user, s.database);
+    kit.session = teseladb_rel_testkit::session(services, Rc::new(functions), s.user, s.database);
     let log = Log {
         insert: 0x1_0234_5700,
         write: 0x1_0234_5678,

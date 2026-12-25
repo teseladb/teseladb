@@ -18,7 +18,7 @@ use teseladb_sqlwire::rel::out::{self, AuthRequest};
 use teseladb_sqlwire::rel::start::{Start, Step};
 use teseladb_x509::Certificate;
 
-use crate::statements::Client;
+use crate::statements::{Client, when_it_waits};
 
 /// What is written in the files instead of the name of the wrapper.
 const WRAPPER: &str = "@wrapper@";
@@ -33,6 +33,8 @@ struct Far {
     start: Start,
     came: Vec<u8>,
     ended: bool,
+    /// Whether it has a statement that takes for ever.
+    stuck: bool,
 }
 
 impl Far {
@@ -49,6 +51,22 @@ impl Far {
         e.severity = Severity::Fatal;
         out::error(&mut self.came, &e, &|text| text.as_bytes().to_vec());
         self.ended = true;
+    }
+
+    /// Ends the statement that takes for ever, once it was canceled.
+    fn stop_if_asked(&mut self) {
+        if !self.stuck || self.net.held.get() {
+            return;
+        }
+        self.stuck = false;
+        let message = "canceling statement due to user request";
+        let e = SqlError::new(states::QUERY_CANCELED, message);
+        out::error(&mut self.came, &e, &|text| text.as_bytes().to_vec());
+        // The transaction it was in failed.
+        self.came.extend_from_slice(b"Z\0\0\0\x05E");
+        if let Some(client) = &mut self.session {
+            client.send("select 1 / 0");
+        }
     }
 
     fn hear(&mut self, bytes: &[u8]) {
@@ -69,12 +87,19 @@ impl Far {
                     }
                     self.session = Some(client);
                 }
-                Step::Cancel(_) => self.ended = true,
+                Step::Cancel(_) => {
+                    self.net.held.set(false);
+                    self.ended = true;
+                }
                 Step::Tls | Step::Wait => {}
             }
             return;
         };
         while let Some(message) = self.frames.read().expect("a message") {
+            if self.net.held.get() && message.tag == b'Q' && message.body.starts_with(b"FETCH") {
+                self.stuck = true;
+                return;
+            }
             self.ended |= dispatch::handle(&mut client.session, &message) == Flow::End;
         }
         self.came.append(&mut client.sent());
@@ -93,6 +118,7 @@ impl Stream for Wire {
     fn take(&mut self) -> Came {
         let far = self.0.get_mut();
         far.end_if_asked();
+        far.stop_if_asked();
         match std::mem::take(&mut far.came) {
             came if !came.is_empty() => Came::Bytes(came),
             _ if far.ended => Came::End(None),
@@ -119,6 +145,8 @@ struct Loop {
     node: Rc<Client>,
     /// How many times all the sessions that came by it were ended.
     ends: Rc<Cell<u64>>,
+    /// Whether the rows that are asked for take for ever, until somebody cancels it.
+    held: Rc<Cell<bool>>,
 }
 
 impl Loop {
@@ -153,6 +181,7 @@ impl Transport for Loop {
             start: Start::new(false),
             came: Vec::new(),
             ended: false,
+            stuck: false,
         })))
     }
 
@@ -161,8 +190,14 @@ impl Transport for Loop {
     }
 
     fn wait(&self, s: &mut Session, _: u64, limit: Option<Duration>) -> SqlResult<()> {
-        // Everything happens at once here: what is waited for does not come.
-        let limit = limit.expect("something that never comes");
+        // Everything happens at once here: what is waited for does not come, unless somebody is made to wait.
+        let limit = match limit {
+            Some(limit) => limit,
+            None => {
+                assert!(self.held.get(), "something that never comes");
+                Duration::from_millis(1)
+            }
+        };
         s.env().sleep(u64::try_from(limit.as_micros()).expect("a time"))
     }
 
@@ -192,7 +227,7 @@ impl Files for Loop {
 /// A client whose session can open connections to its own node, and the network they go by.
 fn client() -> (Client, Loop) {
     let node = Client::new();
-    let net = Loop { node: Rc::new(node), ends: Rc::default() };
+    let net = Loop { node: Rc::new(node), ends: Rc::default(), held: Rc::default() };
     (net.client(), net)
 }
 
@@ -263,9 +298,76 @@ fn check(text: &str) {
     assert!(failed == 0, "{wrong}\n{failed} of {count} are not as in the reference");
 }
 
+/// The row a statement locks was changed by another that ends while it waits: whether it is still one of its rows is asked
+/// again with the ones that came from the other server.
+#[test]
+fn a_row_that_changed_is_looked_at_again_with_those_that_came_from_there() {
+    let text = include_str!("servers/again.txt");
+    let mut parts = text.split("== \n");
+    let setup = parts.next().expect("the tables");
+    for part in parts {
+        let (mut c, net) = client();
+        for (statement, expected) in cases(setup) {
+            assert_eq!(c.send(&statement), expected, "{statement}");
+        }
+        let mut other = net.client();
+        for s in [&mut c, &mut other] {
+            assert_eq!(s.send("begin isolation level read committed"), "[BEGIN]\n");
+        }
+        let [(change, changed), (explain, plan), (lock, rows)] =
+            cases(part).try_into().expect("three statements");
+        assert_eq!(other.send(&change), changed);
+        assert_eq!(c.send(&explain), plan, "{explain}");
+        let ended = Rc::new(Cell::new(false));
+        let end = ended.clone();
+        when_it_waits(&c.cluster, move || {
+            assert_eq!(other.send("commit"), "[COMMIT]\n");
+            end.set(true);
+        });
+        assert_eq!(c.send(&lock), rows, "{lock}");
+        assert!(ended.get(), "it waited for the other");
+        assert_eq!(c.send("commit"), "[COMMIT]\n");
+    }
+}
+
+/// A statement that ends because of its time stops the one that it had sent, and its connection goes on.
+#[test]
+fn a_statement_whose_time_ends_stops_the_one_there() {
+    let (mut c, net) = client();
+    let options = "host '127.0.0.1', dbname 'fdw029v', port '5519'";
+    for statement in [
+        format!("create extension {}", names::NAME),
+        format!("create server loopback foreign data wrapper {} options ({options})", names::NAME),
+        "create user mapping for current_user server loopback options (user 'ref')".into(),
+        "create table t (a int)".into(),
+        "insert into t select generate_series(1, 822)".into(),
+        "create foreign table ft1 (a int) server loopback options (table_name 't')".into(),
+    ] {
+        let answer = c.send(&statement);
+        assert!(!answer.contains("ERROR"), "{statement}: {answer}");
+    }
+    let product = "SELECT count(*) FROM ft1 a CROSS JOIN ft1 b CROSS JOIN ft1 c CROSS JOIN ft1 d";
+    let plan = c.send(&format!("EXPLAIN (VERBOSE, COSTS OFF) {product}"));
+    assert!(plan.contains("Remote SQL: SELECT count(*) FROM (((public.t"), "{plan}");
+    c.send("begin");
+    assert_eq!(c.send("SELECT count(*) FROM ft1 a"), "count\n822\n[SELECT 1]\n");
+    c.send("set local statement_timeout = '10ms'");
+    net.held.set(true);
+    let ended = "count\nERROR: canceling statement due to statement timeout\n";
+    assert_eq!(c.send(product), ended);
+    assert!(!net.held.get(), "the other one was told");
+    assert_eq!(c.send("commit"), "[ROLLBACK]\n");
+    assert_eq!(c.send("SELECT count(*) FROM ft1 a"), "count\n822\n[SELECT 1]\n");
+}
+
 #[test]
 fn the_rows_of_another_server_are_read() {
     check(include_str!("servers/read.txt"));
+}
+
+#[test]
+fn groups_and_changes_are_done_there() {
+    check(include_str!("servers/work.txt"));
 }
 
 #[test]
@@ -289,8 +391,18 @@ fn schemas_are_imported_and_tables_are_left_empty() {
 }
 
 #[test]
+fn partitions_are_joined_there() {
+    check(include_str!("servers/partitions.txt"));
+}
+
+#[test]
 fn connections_are_kept_and_closed() {
     check(include_str!("servers/links.txt"));
+}
+
+#[test]
+fn scans_do_not_wait_for_each_other() {
+    check(include_str!("servers/async.txt"));
 }
 
 #[test]

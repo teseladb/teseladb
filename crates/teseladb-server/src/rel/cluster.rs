@@ -18,6 +18,7 @@ use teseladb_rel_txn::deadlock::{SessionView, Wait};
 use teseladb_rel_txn::locks::Object;
 use teseladb_rel_txn::locks::node::{Blocked, NodeAsk, Owner};
 use teseladb_rel_txn::port::{Ask, Cluster, Held, History, Page, Part, Pieces, Read, Then};
+use teseladb_rel_txn::size;
 use teseladb_rel_txn::snapshot::Exported;
 use teseladb_rel_txn::xid::snapshot::PgSnapshot;
 use teseladb_rel_txn::xid::table::{BLOCK, join};
@@ -193,7 +194,9 @@ impl NodeCluster {
             wait::sleep(PAUSE);
         }
         if !everywhere {
-            return Ok(self.side.node.sessions().locks.apply(ask, wall_ms()));
+            let blocked = self.side.node.sessions().lock(ask, wall_ms());
+            self.side.tell_over();
+            return Ok(blocked);
         }
         let mut blocked = Vec::new();
         for answer in self.peers.ask(&NodeQuestion::Lock(ask))? {
@@ -433,22 +436,10 @@ impl Cluster for NodeCluster {
         for (from, to) in self.parts(span)? {
             let entry = self.side.node.handle.routes.lookup(&from);
             held.leaders.extend(entry.as_ref().and_then(leader_of));
-            let read = Read { ts: self.now(), uncertain_to: None, view: view.clone() };
-            // What a transaction still has to take away is not counted.
-            let Ok((rows, next)) = self.scan((&from, &to), &read, PAGE, false)? else { continue };
-            let size = |(key, value): &(Vec<u8>, Vec<u8>)| (key.len() + value.len()) as u64;
-            let (keys, bytes) = (rows.len() as u64, rows.iter().map(size).sum::<u64>());
-            let whole = entry.is_some_and(|e| e.start == from && e.end == to);
-            let live = match (next, whole) {
-                (None, _) => bytes,
-                (Some(_), true) => match self.ask(&[(from, RemoteReq::Live)])?.pop() {
-                    Some(Ok(RemoteReply::Live { bytes: live })) => live.max(bytes),
-                    _ => bytes,
-                },
-                (Some(_), false) => self.measure((&from, &to), view, bytes)?,
-            };
-            held.bytes += live;
-            held.keys += if bytes == 0 { 0 } else { (keys * live).div_ceil(bytes) };
+            let taken = |from: &[u8], to: &[u8]| self.taken(from, to);
+            let (keys, bytes) = size::measure(self, (&from, &to), view, size::LOOKED, taken)?;
+            held.keys += keys;
+            held.bytes += bytes;
         }
         Ok(held)
     }
@@ -457,7 +448,9 @@ impl Cluster for NodeCluster {
         let mut parts = Vec::new();
         for (start, end) in self.parts(span)? {
             let pieces = self.cuts(&start, &end)?.len() as u64 + 1;
-            parts.push(Part { start, end, pieces });
+            let entry = self.side.node.handle.routes.lookup(&start);
+            let leader = entry.as_ref().and_then(leader_of);
+            parts.push(Part { start, end, leader, pieces });
         }
         Ok(parts)
     }
@@ -497,12 +490,10 @@ impl Cluster for NodeCluster {
 
     fn end_xid(&self, xid: u64, at: Hlc) {
         self.left_xid(xid);
-        let mut sessions = self.side.node.sessions();
-        if sessions.xids.is_running(xid) {
-            sessions.xids.end(xid, at);
+        if self.side.node.sessions().end_xid(xid, at) {
+            self.side.tell_over();
             return;
         }
-        drop(sessions);
         self.peers.tell(&NodeQuestion::Ended(xid, at));
     }
 
@@ -550,7 +541,8 @@ impl Cluster for NodeCluster {
         if everywhere {
             self.peers.tell(&NodeQuestion::Lock(ask));
         } else {
-            self.side.node.sessions().locks.apply(ask, wall_ms());
+            self.side.node.sessions().lock(ask, wall_ms());
+            self.side.tell_over();
         }
     }
 
@@ -568,7 +560,13 @@ impl Cluster for NodeCluster {
     }
 
     fn waiting(&self, wait: Option<Wait>) {
-        self.side.node.sessions().waiting(self.backend, wait, wall_ms());
+        let mut sessions = self.side.node.sessions();
+        let elsewhere = wait.as_ref().map(|w| sessions.elsewhere(w)).unwrap_or_default();
+        sessions.waiting(self.backend, wait, wall_ms());
+        drop(sessions);
+        if !elsewhere.is_empty() {
+            self.peers.tell(&NodeQuestion::Watch(elsewhere));
+        }
     }
 
     fn sessions(&self) -> SqlResult<Vec<SessionView>> {
@@ -591,30 +589,23 @@ impl Cluster for NodeCluster {
             wait::sleep(left.min(Duration::from_millis(50)));
         }
     }
+
+    fn rest_ms(&self, ms: u64) -> SqlResult<()> {
+        let Some(conn) = &self.conn else { return self.sleep_ms(ms) };
+        self.check()?;
+        conn.rest(Duration::from_millis(ms));
+        self.check()
+    }
 }
 
 impl NodeCluster {
-    /// The bytes of a part of a range that is not small, from its share of the keys read after the first page: it goes on
-    /// until the page that ends it.
-    fn measure(&self, (from, to): (&[u8], &[u8]), view: &TxnView, first: u64) -> SqlResult<u64> {
-        /// How many pages are read of a part before its size is taken from that of the range.
-        const PAGES: usize = 16;
-        let mut bytes = 0;
-        let mut at = from.to_vec();
-        for _ in 0..PAGES {
-            let read = Read { ts: self.now(), uncertain_to: None, view: view.clone() };
-            let Ok((rows, next)) = self.scan((&at, to), &read, PAGE, false)? else { break };
-            bytes += rows.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum::<u64>();
-            match next {
-                Some(next) => at = next,
-                None => return Ok(bytes),
-            }
+    /// About what a part of a range takes in its store.
+    fn taken(&self, start: &[u8], end: &[u8]) -> SqlResult<u64> {
+        let request = RemoteReq::Taken { start: start.to_vec(), end: end.to_vec() };
+        match self.ask(&[(start.to_vec(), request)])?.pop() {
+            Some(Ok(RemoteReply::Live { bytes })) => Ok(bytes),
+            other => Err(failed("the size of a range could not be told", &other)),
         }
-        let live = match self.ask(&[(from.to_vec(), RemoteReq::Live)])?.pop() {
-            Some(Ok(RemoteReply::Live { bytes })) => bytes,
-            _ => 0,
-        };
-        Ok(live.max(bytes).max(first))
     }
 }
 

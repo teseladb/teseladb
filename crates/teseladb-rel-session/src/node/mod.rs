@@ -17,14 +17,14 @@ pub mod shared;
 mod tests;
 mod waits;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use teseladb_hlc::Hlc;
 use teseladb_rel_core::{HashMap, Oid, Session, SqlError, SqlResult};
 use teseladb_rel_ext::stat_statements::Reset;
 pub use teseladb_rel_ext::stat_statements::Statements;
-use teseladb_rel_txn::deadlock::{SessionView, Wait};
+use teseladb_rel_txn::deadlock::{Blocker, SessionView, Wait};
 use teseladb_rel_txn::locks::Object;
 use teseladb_rel_txn::locks::node::{Blocked, NodeAsk, NodeLocks, Owner};
 use teseladb_rel_txn::snapshot::Exported;
@@ -183,6 +183,8 @@ impl Kind {
 pub trait Reach {
     /// Asks it to stop what it does.
     fn stop(&self, why: Stop);
+    /// One of those it waits for ended or released a lock: it looks again now and not when its pause is over.
+    fn look_again(&self) {}
 }
 
 /// What a node asks of another.
@@ -228,6 +230,10 @@ pub enum Ask {
     LastCommit,
     /// To look at the subscriptions, as they changed. The worker of this one, if it is valid, can start at once.
     Subscriptions(Oid),
+    /// To say when some end that its sessions or its transactions are, as another node has sessions that wait for them.
+    Watch(Vec<Blocker>),
+    /// To wake its sessions that wait for some that ended.
+    Over(Vec<Blocker>),
 }
 
 /// What a node answers.
@@ -349,6 +355,12 @@ pub struct Sessions<R> {
     reloads: u64,
     last_commit: Option<(u64, Hlc)>,
     woken: u64,
+    /// Those of this node that sessions of others wait for.
+    watched: BTreeSet<Blocker>,
+    /// Those of them that ended and the other nodes were not told of.
+    over: Vec<Blocker>,
+    /// How many of its sessions wait for others.
+    waiters: usize,
     at_once: BTreeMap<Oid, u64>,
 }
 
@@ -374,6 +386,9 @@ impl<R: Reach> Sessions<R> {
             last_commit: None,
             woken: 0,
             at_once: BTreeMap::new(),
+            watched: BTreeSet::new(),
+            over: Vec::new(),
+            waiters: 0,
         }
     }
 
@@ -415,8 +430,12 @@ impl<R: Reach> Sessions<R> {
     /// Says what a session waits for, at a moment in milliseconds of the clock.
     pub fn waiting(&mut self, backend: i32, waits: Option<Wait>, now_ms: u64) {
         let Some(entry) = self.entries.get_mut(&backend) else { return };
+        let event = |w: &Wait| ("Lock".to_owned(), w.object.kind().to_owned());
+        entry.activity.wait = waits.as_ref().map(event);
         let ends = waits.is_none();
+        self.waiters += usize::from(!ends);
         let before = std::mem::replace(&mut entry.waits, waits);
+        self.waiters -= usize::from(before.is_some());
         if let Some(before) = before.filter(|_| ends) {
             self.meters.waited(now_ms.saturating_sub(before.since_ms));
         }
@@ -431,7 +450,8 @@ impl<R: Reach> Sessions<R> {
     /// A session goes, with the snapshots it left and its locks of the tables of this node.
     pub fn leave(&mut self, backend: i32) {
         if let Some(entry) = self.entries.remove(&backend) {
-            self.locks.apply(NodeAsk::LeaveAll { session: entry.number }, 0);
+            self.waiters -= usize::from(entry.waits.is_some());
+            self.lock(NodeAsk::LeaveAll { session: entry.number }, 0);
         }
         self.stats.leave(backend);
         self.exported.retain(|_, (owner, _)| *owner != backend);
@@ -459,14 +479,102 @@ impl<R: Reach> Sessions<R> {
 
     /// Changes what a session tells of itself.
     pub fn note(&mut self, backend: i32, change: impl FnOnce(&mut Activity)) {
-        if let Some(entry) = self.entries.get_mut(&backend) {
-            change(&mut entry.activity);
-            self.stats.add(std::mem::take(&mut entry.activity.counted));
-            if let Some((ran, max)) = entry.activity.statements.take() {
-                self.statements.absorb(ran, max);
+        let Some(entry) = self.entries.get_mut(&backend) else { return };
+        let transaction = |a: &Activity| (a.transaction != 0).then_some(a.transactions);
+        let before = transaction(&entry.activity);
+        change(&mut entry.activity);
+        self.stats.add(std::mem::take(&mut entry.activity.counted));
+        if let Some((ran, max)) = entry.activity.statements.take() {
+            self.statements.absorb(ran, max);
+        }
+        if let Some(did) = entry.activity.meter.take() {
+            self.meters.add(entry.activity.database, *did);
+        }
+        if before.is_some() && transaction(&entry.activity) != before {
+            let session = entry.number;
+            self.let_go(Blocker::Session(session));
+        }
+    }
+
+    /// Does something with the locks of this node and gives who is in the way.
+    pub fn lock(&mut self, ask: NodeAsk, now_ms: u64) -> Vec<Blocked> {
+        let releases = match &ask {
+            NodeAsk::Leave { session, .. }
+            | NodeAsk::LeaveTables { session }
+            | NodeAsk::LeaveAll { session } => Some(Blocker::Session(*session)),
+            NodeAsk::LeaveTxn { txn } => Blocker::of(*txn),
+            _ => None,
+        };
+        let blocked = self.locks.apply(ask, now_ms);
+        if let Some(who) = releases {
+            self.let_go(who);
+        }
+        blocked
+    }
+
+    /// A transaction with a number of this node ended at a mark: whether it was of this node.
+    pub fn end_xid(&mut self, xid: u64, at: Hlc) -> bool {
+        let mine = self.xids.is_running(xid);
+        if mine {
+            self.xids.end(xid, at);
+            self.let_go(Blocker::Xid(xid));
+        }
+        mine
+    }
+
+    /// Who may have what others wait for no longer has it.
+    fn let_go(&mut self, who: Blocker) {
+        self.wake(&[who]);
+        if !self.watched.contains(&who) {
+            return;
+        }
+        // One that released a lock and goes on is watched until it ends.
+        if !self.goes_on(who) {
+            self.watched.remove(&who);
+        }
+        self.over.push(who);
+    }
+
+    /// Whether it is of this node and has not ended.
+    fn goes_on(&self, who: Blocker) -> bool {
+        match who {
+            Blocker::Xid(xid) => self.xids.is_running(xid),
+            Blocker::Session(session) => {
+                self.entries.values().any(|e| e.number == session && e.activity.transaction != 0)
             }
-            if let Some(did) = entry.activity.meter.take() {
-                self.meters.add(entry.activity.database, *did);
+        }
+    }
+
+    fn wake(&self, ended: &[Blocker]) {
+        if self.waiters == 0 {
+            return;
+        }
+        let waits = |e: &&Entry<R>| {
+            e.waits.as_ref().is_some_and(|w| w.on.iter().any(|(b, _)| ended.contains(b)))
+        };
+        self.entries.values().filter(waits).for_each(|e| e.reach.look_again());
+    }
+
+    /// Those that ended or released something and that sessions of other nodes wait for: the node tells them with
+    /// [`Ask::Over`].
+    pub fn take_over(&mut self) -> Vec<Blocker> {
+        std::mem::take(&mut self.over)
+    }
+
+    /// Those of a wait that may be of other nodes, which say when they end if they are asked with [`Ask::Watch`].
+    #[must_use]
+    pub fn elsewhere(&self, wait: &Wait) -> Vec<Blocker> {
+        let here = |b: &Blocker| match b {
+            Blocker::Xid(xid) => self.xids.is_running(*xid),
+            Blocker::Session(session) => session >> NUMBER_BITS == self.node & NODE_MASK,
+        };
+        wait.on.iter().map(|(b, _)| *b).filter(|b| !here(b)).collect()
+    }
+
+    fn watch(&mut self, whom: &[Blocker]) {
+        for who in whom {
+            if self.goes_on(*who) {
+                self.watched.insert(*who);
             }
         }
     }
@@ -578,16 +686,18 @@ impl<R: Reach> Sessions<R> {
                 let found = self.entries.values().filter(asked).map(|e| e.activity.clone());
                 Answer::Activity(found.collect())
             }
-            Ask::Lock(ask) => Answer::Blocked(self.locks.apply(*ask, now_ms)),
+            Ask::Lock(ask) => Answer::Blocked(self.lock(*ask, now_ms)),
             Ask::Locks => Answer::Locks(self.locks.held().collect()),
             Ask::Strong => Answer::Strong(self.locks.strong()),
             Ask::Waits => Answer::Waits(self.entries.values().map(Self::view).collect()),
-            Ask::Ended(xid, at) => {
-                let mine = self.xids.is_running(*xid);
-                if mine {
-                    self.xids.end(*xid, *at);
-                }
-                Answer::Found(mine)
+            Ask::Ended(xid, at) => Answer::Found(self.end_xid(*xid, *at)),
+            Ask::Watch(whom) => {
+                self.watch(whom);
+                Answer::Found(true)
+            }
+            Ask::Over(whom) => {
+                self.wake(whom);
+                Answer::Found(true)
             }
             Ask::Reload => {
                 self.reloads += 1;

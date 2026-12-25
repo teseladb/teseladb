@@ -72,15 +72,18 @@ pub fn settings() -> Settings {
             s.slot::<Level>().0 = set.into_iter().map(|(name, _)| name).collect();
             Ok(1)
         },
-        leave: |s, level| {
-            assert_eq!(level, 1);
-            for name in std::mem::take(&mut s.slot::<Level>().0) {
-                s.guc.clear(&name);
-            }
-            Ok(())
-        },
+        leave,
+        undo: leave,
         ..Settings::default()
     }
+}
+
+fn leave(s: &mut Session, level: usize) -> SqlResult<()> {
+    assert_eq!(level, 1);
+    for name in std::mem::take(&mut s.slot::<Level>().0) {
+        s.guc.clear(&name);
+    }
+    Ok(())
 }
 
 /// The names of those a function has set.

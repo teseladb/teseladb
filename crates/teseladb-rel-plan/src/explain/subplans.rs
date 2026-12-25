@@ -81,6 +81,8 @@ impl Visitor for Finder {
                 aggregates.push((**aggregate).clone());
                 ControlFlow::Continue(())
             }
+            // Nobody works out its arguments, which only name columns of the groups.
+            (Node::GroupingFunc(_), _) => ControlFlow::Continue(()),
             _ => node.visit_children(self),
         }
     }

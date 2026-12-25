@@ -9,7 +9,6 @@ use super::slots::Slot;
 use crate::guc;
 
 const LIBRARIES: &str = "output_plugin_libraries";
-const DEFAULT_LIBRARIES: &str = "pgoutput, test_decoding";
 /// What writes the changes for a subscription, the only one that there is.
 pub(crate) const PGOUTPUT: &str = "pgoutput";
 /// What the reference uses for its own command.
@@ -22,7 +21,7 @@ pub(super) fn check_plugin(s: &Session, plugin: &str) -> SqlResult<()> {
         let detail = "This plugin can only be used by REPACK (CONCURRENTLY).";
         return Err(SqlError::new(states::FEATURE_NOT_SUPPORTED, text).detail(detail));
     }
-    let allowed = guc::check::split(s.guc.get(LIBRARIES).unwrap_or(DEFAULT_LIBRARIES));
+    let allowed = guc::check::split(s.guc.text(LIBRARIES)?);
     if !allowed.is_some_and(|names| names.iter().any(|name| name == plugin)) {
         let text = format!("library \"{plugin}\" may not be used as an output plugin");
         return Err(SqlError::new(states::INSUFFICIENT_PRIVILEGE, text).hint(format!(

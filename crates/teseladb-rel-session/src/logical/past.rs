@@ -10,7 +10,7 @@ use teseladb_rel_catalog::lease::Versions;
 use teseladb_rel_core::services::{Isolation, RowLock, WaitPolicy};
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult};
 use teseladb_rel_store::kv::{
-    Kept, Kv, KvChanges, KvCursor, KvHandle, KvPages, KvPieces, KvSource, KvValue, KvWrite,
+    Kept, Kv, KvChanges, KvCursor, KvHandle, KvPages, KvPart, KvPieces, KvSource, KvValue, KvWrite,
     LockOutcome, Place, ReadAt, ScanOpts, See, Span, SpanStats, WriteBatch,
 };
 
@@ -38,7 +38,7 @@ impl Versions for Fixed {
         if database.is_valid() { of.own } else { of.shared }
     }
 
-    fn change(&self, _: &mut Session, _: Oid, _: bool) -> SqlResult<()> {
+    fn change(&self, _: &mut Session, _: Oid) -> SqlResult<()> {
         Err(only_read())
     }
 
@@ -125,6 +125,14 @@ impl Kv for PastKv {
 
     fn stats(&mut self, span: &Span) -> SqlResult<SpanStats> {
         self.0.borrow_mut().stats(span)
+    }
+
+    fn parts(&mut self, span: &Span) -> SqlResult<Vec<KvPart>> {
+        self.0.borrow_mut().parts(span)
+    }
+
+    fn part_cuts(&mut self, part: &KvPart, places: &[u64]) -> SqlResult<Vec<Vec<u8>>> {
+        self.0.borrow_mut().part_cuts(part, places)
     }
 }
 

@@ -156,3 +156,8 @@ set max_parallel_workers_per_gather = 4; set min_parallel_table_scan_size = 0; s
 set max_parallel_workers_per_gather = 4; set min_parallel_table_scan_size = 0; set min_parallel_index_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 0;
 set enable_bitmapscan = off;
 with recursive r(n) as (select id from big where a = 1 union select n + 1 from r where n < 10) select * from r
+%%
+select t.x, u.v from tiny t join (select a, id as v from big union all select 7, 8) u on u.a = t.x where t.y = 3
+%%
+select t.x, u.v from tiny t left join (select b, id as v from big union all select 7, 8 union all select 9, null) u
+  on u.b = t.x where t.y = 3

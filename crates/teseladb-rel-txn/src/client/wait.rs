@@ -177,7 +177,7 @@ impl Client {
             }
             let on = vec![(Blocker::Session(session), false)];
             self.stall(began, (Object::Virtual { xid }, SHARE), on, waits)?;
-            self.cluster.sleep_ms(pause)?;
+            self.cluster.rest_ms(pause)?;
             pause = (pause * 2).min(LONGEST_PAUSE_MS);
         }
     }
@@ -201,7 +201,7 @@ impl Client {
             }
             let what = (Object::Transaction { xid }, SHARE);
             self.stall(began.physical, what, vec![(Blocker::Xid(xid), false)], waits)?;
-            self.cluster.sleep_ms(pause)?;
+            self.cluster.rest_ms(pause)?;
             pause = (pause * 2).min(LONGEST_PAUSE_MS);
         }
     }
@@ -260,7 +260,7 @@ impl Client {
             }
             let on = blocked.iter().map(|b| (Blocker::Session(b.owner.session), b.soft)).collect();
             self.stall(began, (object, mode), on, waits)?;
-            self.cluster.sleep_ms(pause)?;
+            self.cluster.rest_ms(pause)?;
             pause = (pause * 2).min(LONGEST_PAUSE_MS);
         }
     }

@@ -132,6 +132,18 @@ fn a_slot_reads_each_change_with_the_tables_of_then() {
 }
 
 #[test]
+fn the_call_in_the_filter_of_a_publication_has_the_arguments_it_leaves_out() {
+    let mut c = Client::new();
+    run(&mut c, "create table f (b text)");
+    run(&mut c, "create publication p for table f where (parse_ident(b) = '{x}')");
+    run(&mut c, "select pg_create_logical_replication_slot('s', 'pgoutput')");
+    run(&mut c, "insert into f values ('w'), ('x'), ('y')");
+    let sent = peek(&mut c, "pg_logical_slot_get_binary_changes", "");
+    let rows: Vec<&String> = sent.iter().filter(|m| m.starts_with("49")).collect();
+    assert_eq!(rows, ["494e0001740000000178"]);
+}
+
+#[test]
 fn a_publication_chooses_rows_and_says_them_as_of_their_root() {
     let mut c = Client::new();
     run(&mut c, "create table m (a int, b int, primary key (a, b)) partition by list (b)");

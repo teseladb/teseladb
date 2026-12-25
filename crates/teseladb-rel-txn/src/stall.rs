@@ -13,7 +13,7 @@ use crate::service::{Timeouts, Txns};
 
 /// How long it waits at a time: in between it says that it goes on and looks at whether those it waits for do.
 pub(crate) const SLICE_MS: u64 = 1_000;
-/// The longest between two looks at whether what it waits for came.
+/// The longest between two looks at whether what it waits for came, if nobody says so before.
 pub(crate) const LONGEST_PAUSE_MS: u64 = 50;
 
 /// Puts a session before another one among those who wait for an object in its range.

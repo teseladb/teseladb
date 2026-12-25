@@ -23,7 +23,7 @@ use teseladb_rel_exec::{
 };
 use teseladb_rel_nodes::pipeline::Pipeline;
 use teseladb_rel_nodes::{
-    ACL_DELETE, ACL_INSERT, ACL_SELECT, ACL_TRUNCATE, ACL_UPDATE, DropBehavior,
+    ACL_DELETE, ACL_INSERT, ACL_SELECT, ACL_TRUNCATE, ACL_UPDATE, DropBehavior, Node,
 };
 
 use super::Worker;
@@ -464,18 +464,32 @@ fn delete_from(s: &mut Session, rel: &Rc<Relation>, row: &StoredRow) -> SqlResul
     writer.finish(s)
 }
 
-/// Gives the columns that the publisher does not have their default: `slot_fill_defaults`.
-fn with_defaults(s: &mut Session, entry: &Entry, mut row: Row) -> SqlResult<Row> {
+/// The defaults of the columns that the publisher does not have.
+fn defaults(s: &mut Session, entry: &Entry) -> SqlResult<Vec<(usize, Node)>> {
+    let mut all = Vec::new();
     if entry.local.desc.attributes.len() == entry.remote.columns.len() {
-        return Ok(row);
+        return Ok(all);
     }
+    let prepare = s.slot::<Pipeline>().prepare;
     for (i, column) in entry.local.desc.attributes.iter().enumerate() {
         if column.dropped || column.generated != 0 || entry.columns[i].is_some() {
             continue;
         }
         if let Some(default) = (links::of(s).column_default)(s, &entry.local, i as i16 + 1)? {
-            row.0[i] = (s.slot::<Pipeline>().evaluate)(s, &default, &Row::default())?;
+            all.push((i, prepare(s, default)?));
         }
+    }
+    Ok(all)
+}
+
+/// Gives the columns that the publisher does not have their default: `slot_fill_defaults`.
+fn with_defaults(s: &mut Session, entry: &Entry, mut row: Row) -> SqlResult<Row> {
+    if entry.defaults.get().is_none() {
+        let all = defaults(s, entry)?;
+        let _ = entry.defaults.set(all);
+    }
+    for (i, default) in entry.defaults.get().into_iter().flatten() {
+        row.0[*i] = (s.slot::<Pipeline>().evaluate)(s, default, &Row::default())?;
     }
     Ok(row)
 }

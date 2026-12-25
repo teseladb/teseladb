@@ -44,5 +44,6 @@ pub fn can_select_column(s: &mut Session, relation: Oid, attno: i16, role: Oid) 
             return Ok(false);
         }
     }
-    Ok(true)
+    // Of a table without columns nothing is given.
+    Ok(columns.attributes.iter().any(|column| !column.dropped))
 }

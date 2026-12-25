@@ -9,6 +9,7 @@ use teseladb_rel_core::usage::Usage;
 use teseladb_rel_core::{Datum, Oid, Row, states};
 
 use super::disk::{BLOCK, MemoryDisk};
+use crate::heap::VERSION_LEN;
 use crate::kv::Span;
 use crate::kv::memory::MemoryKv;
 use crate::table::space_of;
@@ -38,6 +39,16 @@ fn keys(db: &mut Db, kv: &MemoryKv, table: Oid) -> usize {
     let rel = db.rel(table);
     let (start, end) = space_of(&mut db.kit.session, &rel).unwrap().span();
     kv.dump(&Span { start, end }).len()
+}
+
+/// What a table and its indexes take, without the versions.
+fn bytes(db: &mut Db, table: Oid, version: usize) -> u64 {
+    let rel = db.rel(table);
+    let s = &mut db.kit.session;
+    let (start, end) = space_of(s, &rel).unwrap().span();
+    let kv = RelStore::of(s).unwrap().reader(s, &rel, None).unwrap().kv;
+    let stats = kv.borrow_mut().stats(&Span { start, end }).unwrap();
+    stats.bytes - stats.keys * version as u64
 }
 
 fn values(db: &mut Db, table: Oid, spec: ScanSpec) -> Vec<(i32, String)> {
@@ -124,6 +135,8 @@ fn a_temporary_table_does_as_any_other_and_never_reaches_the_ranges() {
         assert_eq!(other, values(&mut db, shared.0, backward(by(shared.1, vec![]))));
         other.sort();
         assert_eq!(other, all);
+        let (own, shared) = (bytes(&mut db, own.0, VERSION_LEN), bytes(&mut db, shared.0, 0));
+        assert!(own.abs_diff(shared) * 10 <= shared, "{own} and {shared} bytes in round {round}");
     }
     assert!(keys(&mut db, &kv, tables[1].0) > 0);
     assert_eq!(keys(&mut db, &kv, tables[0].0), 0);

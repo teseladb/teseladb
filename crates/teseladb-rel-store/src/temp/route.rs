@@ -13,9 +13,9 @@ use super::disk::{BLOCK, TempDisk};
 use super::local::{Cursor, Local};
 use crate::index::derived::Derived;
 use crate::kv::{
-    Kept, Kv, KvChange, KvChanges, KvCursor, KvHandle, KvPages, KvPieces, KvSample, KvSource,
-    KvValue, KvWrite, LockOutcome, Place, ReadAt, ScanOpts, See, Span, SpanStats, WriteBatch,
-    choose,
+    Kept, Kv, KvChange, KvChanges, KvCursor, KvHandle, KvPages, KvPart, KvPieces, KvSample,
+    KvSource, KvValue, KvWrite, LockOutcome, Place, ReadAt, ScanOpts, See, Span, SpanStats,
+    WriteBatch, choose,
 };
 
 /// The temporary tables of the session.
@@ -246,5 +246,16 @@ impl Kv for Routed {
             return self.local.borrow_mut().stats(span);
         }
         self.ranges.borrow_mut().stats(span)
+    }
+
+    fn parts(&mut self, span: &Span) -> SqlResult<Vec<KvPart>> {
+        if self.is_own(&span.start) {
+            return Ok(Vec::new());
+        }
+        self.ranges.borrow_mut().parts(span)
+    }
+
+    fn part_cuts(&mut self, part: &KvPart, places: &[u64]) -> SqlResult<Vec<Vec<u8>>> {
+        self.ranges.borrow_mut().part_cuts(part, places)
     }
 }

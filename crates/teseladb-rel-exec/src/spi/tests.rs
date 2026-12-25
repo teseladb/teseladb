@@ -3,13 +3,13 @@
 use std::rc::Rc;
 
 use teseladb_rel_core::ids::pg_type as t;
-use teseladb_rel_core::services::{FetchDirection, Isolation};
+use teseladb_rel_core::services::{CheckRun, FetchDirection, Isolation};
 use teseladb_rel_core::{
     Datum, HashMap, Oid, Row, Session, SqlError, SqlResult, TupleDesc, states,
 };
 use teseladb_rel_nodes::hooks::StatementContext;
-use teseladb_rel_nodes::kept::{CursorDefinition, KeptStatement, Portals};
-use teseladb_rel_nodes::pipeline::{Collect, Dest, Params, Pipeline, UtilityResult};
+use teseladb_rel_nodes::kept::{CursorDefinition, KeptStatement, Portals, Reserve};
+use teseladb_rel_nodes::pipeline::{Collect, Dest, Execution, Params, Pipeline, UtilityResult};
 use teseladb_rel_nodes::{
     CURSOR_OPT_NO_SCROLL, CURSOR_OPT_SCROLL, CmdType, CopyStmt, CreateTableAsStmt, Node,
     NotifyStmt, Param, ParamKind, PlanRowMark, PlannedStmt, RTEKind, RangeTblEntry, RawStmt, Scan,
@@ -32,6 +32,8 @@ struct Book {
     held: usize,
     /// Whether the last command could end the transaction.
     nonatomic: bool,
+    /// How many plans went through the stage of the session.
+    executed: usize,
 }
 
 struct Kept(&'static str, Vec<Rc<PlannedStmt>>);
@@ -111,6 +113,16 @@ fn utility(
     Ok(UtilityResult { tag: book.done.clone() })
 }
 
+/// The stage of a session where another part follows the statements.
+fn execute(
+    s: &mut Session,
+    plan: Rc<PlannedStmt>,
+    params: Params,
+) -> SqlResult<Box<dyn Execution>> {
+    s.slot::<Book>().executed += 1;
+    crate::execute(s, plan, params)
+}
+
 fn query(value: Node) -> Rc<PlannedStmt> {
     Rc::new(PlannedStmt { can_set_tag: true, ..select(result(vec![value], None), vec![], 0) })
 }
@@ -127,7 +139,7 @@ fn command(node: impl Into<Node>) -> Rc<PlannedStmt> {
 fn kit() -> Kit {
     let mut kit = Kit::new(FUNCTIONS);
     let s = &mut kit.session;
-    *s.slot::<Pipeline>() = Pipeline { parse, utility, ..Pipeline::default() };
+    *s.slot::<Pipeline>() = Pipeline { parse, execute, utility, ..Pipeline::default() };
     *s.slot::<Portals>() = Portals {
         keep,
         open,
@@ -269,6 +281,36 @@ fn a_cursor_gives_its_rows_little_by_little() {
     assert_eq!(name, "<unnamed portal 1>");
 }
 
+/// The plans of a statement that asks for the name of its cursor.
+struct Asks(Kept);
+
+impl KeptStatement for Asks {
+    fn tag(&self) -> &'static str {
+        self.0.tag()
+    }
+    fn desc(&self) -> Option<Rc<TupleDesc>> {
+        self.0.desc()
+    }
+    fn plans(&self, s: &mut Session, params: &Params) -> SqlResult<Vec<Rc<PlannedStmt>>> {
+        assert_eq!(s.slot::<Book>().done, "reserved");
+        self.0.plans(s, params)
+    }
+}
+
+#[test]
+fn a_cursor_has_its_name_before_its_plan() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    s.slot::<Portals>().keep = |_, _, _, _| Ok(Rc::new(Asks(Kept("SELECT", vec![query(int(1))]))));
+    *s.slot() = Reserve(|s, name| {
+        assert_eq!(name, None);
+        s.slot::<Book>().done = "reserved".to_owned();
+        Ok(Some("mine".to_owned()))
+    });
+    let plan = spi().prepare(s, "one", &[]).unwrap();
+    assert_eq!(spi().open(s, None, &plan, &[], false), Ok("mine".to_owned()));
+}
+
 #[test]
 fn a_cursor_is_of_one_query() {
     let mut kit = kit();
@@ -309,4 +351,17 @@ fn only_a_procedure_ends_its_transaction() {
     txn.sub_begin(s).unwrap();
     let error = spi().end_transaction(s, true, false).unwrap_err();
     assert_eq!(error.message, "cannot commit while a subtransaction is active");
+}
+
+/// Whoever follows the statements of a session sees those of its functions and those of its foreign keys.
+#[test]
+fn every_query_goes_through_the_stage_of_the_session() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    let plan = spi().prepare(s, "one;two", &[]).unwrap();
+    spi().execute(s, &plan, &[], false, 0).unwrap();
+    assert_eq!(s.slot::<Book>().executed, 2);
+    let plan = spi().prepare(s, "one", &[]).unwrap();
+    spi().execute_check(s, &plan, &[], CheckRun::default()).unwrap();
+    assert_eq!(s.slot::<Book>().executed, 3);
 }

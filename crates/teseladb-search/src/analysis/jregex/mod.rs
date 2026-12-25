@@ -18,7 +18,7 @@ pub mod names;
 pub mod parse;
 pub mod set;
 
-use teseladb_mql::regex::Regex;
+use teseladb_regex::Regex;
 
 use crate::analysis::scratch::{Chars, Pooled, Text};
 

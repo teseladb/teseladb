@@ -16,7 +16,7 @@ fn the_next_statement_of_another_core_sees_a_change() {
     let (mut kit, mut other) = (kit(), kit());
     let (a, b) = two();
     let first = b.acquire(&mut other.session, DB).unwrap();
-    a.change(&mut kit.session, DB, false).unwrap();
+    a.change(&mut kit.session, DB).unwrap();
     assert_eq!(b.acquire(&mut other.session, DB).unwrap(), first + 1);
 }
 
@@ -27,11 +27,11 @@ fn a_statement_stays_at_its_version_and_holds_back_only_the_second_change() {
     b.start(&mut other.session);
     let first = b.acquire(&mut other.session, DB).unwrap();
     let before = kit.clock.get();
-    a.change(&mut kit.session, DB, false).unwrap();
+    a.change(&mut kit.session, DB).unwrap();
     assert_eq!(kit.clock.get(), before);
     assert_eq!(b.acquire(&mut other.session, DB).unwrap(), first);
     // The lease has to run out: nobody ends the statement.
-    a.change(&mut kit.session, DB, false).unwrap();
+    a.change(&mut kit.session, DB).unwrap();
     assert!(kit.clock.get() >= before + TTL + MAX_SKEW);
     other.clock.set(kit.clock.get());
     assert_eq!(b.check(&mut other.session).unwrap_err().code, states::T_R_SERIALIZATION_FAILURE);
@@ -40,23 +40,12 @@ fn a_statement_stays_at_its_version_and_holds_back_only_the_second_change() {
 }
 
 #[test]
-fn an_exclusive_change_waits_for_the_statements_at_the_version_it_replaces() {
-    let (mut kit, mut other) = (kit(), kit());
-    let (a, b) = two();
-    b.start(&mut other.session);
-    b.acquire(&mut other.session, DB).unwrap();
-    let before = kit.clock.get();
-    a.change(&mut kit.session, DB, true).unwrap();
-    assert!(kit.clock.get() >= before + TTL);
-}
-
-#[test]
 fn a_lease_is_renewed_at_half_its_life_and_the_old_ones_go_back() {
     let mut kit = kit();
     let (a, _) = two();
     let s = &mut kit.session;
     a.acquire(s, DB).unwrap();
-    a.change(s, DB, false).unwrap();
+    a.change(s, DB).unwrap();
     a.acquire(s, DB).unwrap();
     assert_eq!(a.host.leases(s, DB).unwrap().len(), 1);
     let first = a.host.leases(s, DB).unwrap()[0].expiry;
@@ -102,7 +91,7 @@ fn a_change_is_seen_when_it_commits_and_not_only_when_the_lease_is_renewed() {
 fn the_first_lease_of_a_core_can_be_of_a_version_that_is_about_to_change() {
     let (mut kit, mut other) = (kit(), kit());
     let (a, b) = two();
-    a.change(&mut kit.session, DB, false).unwrap();
+    a.change(&mut kit.session, DB).unwrap();
     a.host.notify(&mut kit.session, DB).unwrap();
     let first = b.acquire(&mut other.session, DB).unwrap();
     assert!(a.host.advance(&mut kit.session, DB, first).unwrap());
@@ -130,9 +119,9 @@ fn a_change_by_states_waits_for_the_statements_at_an_older_version() {
     let (s, t) = (&mut kit.session, &mut other.session);
     a.acquire(s, DB).unwrap();
     let first = b.acquire(t, DB).unwrap();
-    a.change(s, DB, false).unwrap();
+    a.change(s, DB).unwrap();
     // Nobody runs at the old version, and its node gives it back.
-    b.leave(t, DB, false).unwrap();
+    b.leave(t, DB).unwrap();
     let before = s.env().now();
     a.wait_for_committed(s, DB).unwrap();
     assert_eq!(s.env().now(), before);
@@ -140,8 +129,8 @@ fn a_change_by_states_waits_for_the_statements_at_an_older_version() {
     // Now a statement does, and nobody ends it.
     b.start(t);
     b.acquire(t, DB).unwrap();
-    a.change(s, DB, false).unwrap();
-    b.leave(t, DB, false).unwrap();
+    a.change(s, DB).unwrap();
+    b.leave(t, DB).unwrap();
     a.wait_for_committed(s, DB).unwrap();
     assert!(s.env().now() >= before + TTL);
 }
@@ -158,7 +147,7 @@ fn a_change_waits_for_a_statement_however_long_it_lasts() {
     let (a, b) = two();
     b.start(&mut other.session);
     let first = b.acquire(&mut other.session, DB).unwrap();
-    a.change(&mut kit.session, DB, false).unwrap();
+    a.change(&mut kit.session, DB).unwrap();
     // The node of the statement goes on renewing its lease, though the version is no longer the last.
     for _ in 0..5 {
         other.clock.set(other.clock.get() + TTL / 2 + 1);
@@ -167,15 +156,8 @@ fn a_change_waits_for_a_statement_however_long_it_lasts() {
     b.check(&mut other.session).unwrap();
     let expiry = other.clock.get() + TTL;
     assert_eq!(seen(&a, &mut kit.session, 1), [(first, expiry)]);
-    // The database closed to new leases does not end those in use.
-    a.host.close(&mut kit.session, DB, expiry).unwrap();
-    other.clock.set(other.clock.get() + TTL / 2 + 1);
-    b.renew(&mut other.session).unwrap();
-    let expiry = other.clock.get() + TTL;
-    assert_eq!(seen(&a, &mut kit.session, 1), [(first, expiry)]);
-    a.host.open(&mut kit.session, DB).unwrap();
     // Without its node, the lease runs out.
-    a.change(&mut kit.session, DB, false).unwrap();
+    a.change(&mut kit.session, DB).unwrap();
     assert!(kit.clock.get() >= expiry + MAX_SKEW);
 }
 
@@ -186,7 +168,7 @@ fn a_lease_that_ended_is_not_renewed() {
     let s = &mut other.session;
     b.start(s);
     b.acquire(s, DB).unwrap();
-    a.change(&mut kit().session, DB, false).unwrap();
+    a.change(&mut kit().session, DB).unwrap();
     let before = seen(&a, s, 1);
     s.env().sleep(TTL as u64).unwrap();
     b.renew(s).unwrap();
@@ -206,14 +188,14 @@ fn a_statement_that_waits_for_another_goes_on_at_the_newest_version() {
     b.start(t);
     let first = b.acquire(t, DB).unwrap();
     assert!(b.is_newest(t));
-    a.change(&mut kit.session, DB, false).unwrap();
+    a.change(&mut kit.session, DB).unwrap();
     // It learns of it with the next lock it gets, if it does not have to wait.
     assert!(!b.is_newest(t));
     t.slot::<SchemaInUse>().let_go();
     b.check(t).unwrap();
     assert_eq!(b.acquire(t, DB).unwrap(), first + 1);
     let before = kit.clock.get();
-    a.change(&mut kit.session, DB, false).unwrap();
+    a.change(&mut kit.session, DB).unwrap();
     assert_eq!(kit.clock.get(), before);
     // From then on it stays at the one it took.
     assert_eq!(b.acquire(t, DB).unwrap(), first + 1);
@@ -227,7 +209,7 @@ struct Told {
 }
 
 impl Host for Told {
-    fn lease(&self, s: &mut Session, database: Oid, expiry: i64) -> SqlResult<Option<u64>> {
+    fn lease(&self, s: &mut Session, database: Oid, expiry: i64) -> SqlResult<u64> {
         self.host.lease(s, database, expiry)
     }
     fn renew(&self, s: &mut Session, database: Oid, version: u64, expiry: i64) -> SqlResult<()> {
@@ -236,7 +218,7 @@ impl Host for Told {
     fn release(&self, s: &mut Session, database: Oid, version: u64) -> SqlResult<()> {
         self.host.release(s, database, version)?;
         match self.leases.take().upgrade() {
-            Some(leases) => leases.leave(s, database, true),
+            Some(leases) => leases.leave(s, database),
             None => Ok(()),
         }
     }
@@ -245,12 +227,6 @@ impl Host for Told {
     }
     fn committed(&self, s: &mut Session, database: Oid) -> SqlResult<u64> {
         self.host.committed(s, database)
-    }
-    fn close(&self, s: &mut Session, database: Oid, until: i64) -> SqlResult<()> {
-        self.host.close(s, database, until)
-    }
-    fn open(&self, s: &mut Session, database: Oid) -> SqlResult<()> {
-        self.host.open(s, database)
     }
     fn advance(&self, s: &mut Session, database: Oid, from: u64) -> SqlResult<bool> {
         self.host.advance(s, database, from)
@@ -280,4 +256,16 @@ fn a_lease_given_back_before_the_statement_uses_it_is_asked_for_again() {
     leases.start(s);
     assert_eq!(leases.acquire(s, DB).unwrap(), first + 1);
     leases.check(s).unwrap();
+}
+
+#[test]
+fn a_version_that_only_a_long_statement_uses_is_not_the_newest() {
+    let (mut kit, mut long, mut other) = (kit(), kit(), kit());
+    let (a, b) = two();
+    b.start(&mut long.session);
+    let first = b.acquire(&mut long.session, DB).unwrap();
+    a.change(&mut kit.session, DB).unwrap();
+    assert_eq!(b.acquire(&mut other.session, DB).unwrap(), first + 1);
+    b.leave(&mut other.session, DB).unwrap();
+    assert_eq!(b.acquire(&mut other.session, DB).unwrap(), first + 1);
 }

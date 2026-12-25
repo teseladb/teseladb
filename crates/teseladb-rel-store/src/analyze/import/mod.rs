@@ -15,18 +15,21 @@ use teseladb_rel_catalog::lsyscache::{
 use teseladb_rel_catalog::namespace::{Lookup, range_var_relid};
 use teseladb_rel_catalog::object::address::relkind_not_supported;
 use teseladb_rel_catalog::typcache::{self, TypeCache};
+use teseladb_rel_core::array::Array;
 use teseladb_rel_core::functions as f;
 use teseladb_rel_core::ids::pg_collation::DEFAULT_COLLATION_OID;
 use teseladb_rel_core::ids::pg_type::{
     TEXTOID, TSVECTOROID, TYPTYPE_MULTIRANGE, TYPTYPE_RANGE, UNKNOWNOID,
 };
 use teseladb_rel_core::ids::{pg_class, pg_database, pg_index, pg_statistic as st};
+use teseladb_rel_core::relation::ElementLayout;
 use teseladb_rel_core::services::WaitPolicy;
+use teseladb_rel_core::table_use::TablesInUse;
 use teseladb_rel_core::{
     CacheId, Datum, FnCall, FnTable, Oid, Row, Session, Severity, SqlError, SqlResult, SqlState,
     states,
 };
-use teseladb_rel_data::array::take_apart;
+use teseladb_rel_data::array::{layout_of, take_apart};
 use teseladb_rel_data::support::{Fail, Func, Read, soft};
 use teseladb_rel_nodes::typing::describe;
 use teseladb_rel_nodes::{ACL_MAINTAIN, RangeVar};
@@ -351,11 +354,37 @@ impl Typed {
     }
 }
 
-/// Reads an array from its text.
-fn read_array(s: &mut Session, text: &str, element: Oid, modifier: i32) -> Read<Datum> {
+/// Does something with a table open. What reads the values can run functions of a user, and an `ALTER TABLE` of one of them
+/// would change the table in the middle, which the lock of the session does not prevent.
+fn holding<T>(
+    s: &mut Session,
+    table: Oid,
+    run: impl FnOnce(&mut Session) -> SqlResult<T>,
+) -> SqlResult<T> {
+    s.slot::<TablesInUse>().open(table);
+    let done = run(s);
+    s.slot::<TablesInUse>().close(table);
+    done
+}
+
+/// An array and how many it has, or what is wrong with it.
+type List = (Datum, std::result::Result<usize, Wrong>);
+
+/// Reads a list without nulls, which can be empty if `or_empty`, from its text.
+fn read_list(
+    s: &mut Session,
+    text: &str,
+    (element, modifier): (Oid, i32),
+    or_empty: bool,
+) -> Read<List> {
+    // Reading it can leave the type dropped.
+    let layout = layout_of(s, element)?;
     let args = [Some(Datum::text(text)), Some(element.into()), Some(modifier.into())];
     match Func::new(s, f::F_ARRAY_IN)?.read(s, &args)? {
-        Some(array) => Ok(array),
+        Some(array) => {
+            let length = list_length(&array, layout, or_empty)?;
+            Ok((array, length))
+        }
         None => soft(SqlError::internal("array_in gave a null")),
     }
 }
@@ -368,11 +397,11 @@ enum Wrong {
 
 /// Whether an array is a list without nulls, which can be empty if `or_empty`, and how many it has.
 fn list_length(
-    s: &mut Session,
     array: &Datum,
+    layout: ElementLayout,
     or_empty: bool,
 ) -> SqlResult<std::result::Result<usize, Wrong>> {
-    let (array, _) = take_apart(s, array)?;
+    let array = Array::from_datum(array, layout)?;
     let dimensions = array.lengths.len();
     Ok(if dimensions != 1 && !(or_empty && dimensions == 0) {
         Err(Wrong::Dimensions)

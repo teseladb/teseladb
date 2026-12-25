@@ -2,6 +2,8 @@
 //! counted and its node does not know yet. The rows a transaction changes are counted by level, as those of one that is
 //! undone leave dead rows instead of live ones.
 
+mod prepared;
+
 use std::collections::BTreeMap;
 
 use teseladb_rel_core::Oid;

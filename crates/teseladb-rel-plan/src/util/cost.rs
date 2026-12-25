@@ -1,6 +1,8 @@
 //! Translated from `cost_qual_eval` of optimizer/path/costsize.c, `add_function_cost` of optimizer/util/plancat.c and
 //! `estimate_array_length` of utils/adt/selfuncs.c of the reference (see NOTICE): what it costs to work out an expression.
 
+use std::ops::AddAssign;
+
 use teseladb_rel_core::ids::pg_proc;
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::Node;
@@ -8,6 +10,7 @@ use teseladb_rel_nodes::Node;
 use super::catalog;
 use super::clauses::array_len;
 use super::expr::expr_type;
+use super::helper::{self, Answer, Helper, Request};
 use super::walk::{Walk, walk, walk_children};
 
 /// How many elements an array has when nothing is known of it.
@@ -20,6 +23,13 @@ pub struct QualCost {
     pub startup: f64,
     /// For each row.
     pub per_tuple: f64,
+}
+
+impl AddAssign for QualCost {
+    fn add_assign(&mut self, other: QualCost) {
+        self.startup += other.startup;
+        self.per_tuple += other.per_tuple;
+    }
 }
 
 /// `cpu_operator_cost`.
@@ -90,10 +100,18 @@ pub fn strip_array_coercion(mut node: &Node) -> &Node {
     }
 }
 
-/// `add_function_cost`: what a call to a function costs.
-pub fn function_cost(s: &mut Session, function: Oid) -> SqlResult<f64> {
+/// `add_function_cost`: what a call to a function costs. `node` is the expression that calls it, if there is one.
+pub fn function_cost(s: &mut Session, function: Oid, node: Option<&Node>) -> SqlResult<QualCost> {
     let row = catalog::function_row(s, function)?;
-    Ok(f64::from(row.need(pg_proc::PROCOST)?.as_f32()?) * cpu_operator_cost(s))
+    // No helper of the catalogs knows what its function costs.
+    if let Some(Helper::Called(helper)) = Helper::of_row(s, &row)? {
+        let request = Request::Cost { function, node: node.cloned() };
+        if let Some(Answer::Cost(cost)) = helper::ask(s, None, helper, request)? {
+            return Ok(cost);
+        }
+    }
+    let per_tuple = f64::from(row.need(pg_proc::PROCOST)?.as_f32()?) * cpu_operator_cost(s);
+    Ok(QualCost { startup: 0.0, per_tuple })
 }
 
 struct Cost<'a, 'r> {
@@ -103,13 +121,13 @@ struct Cost<'a, 'r> {
 }
 
 impl Cost<'_, '_> {
-    fn function(&mut self, function: Oid) -> SqlResult<f64> {
-        function_cost(self.s, function)
+    fn function(&mut self, function: Oid, node: Option<&Node>) -> SqlResult<QualCost> {
+        function_cost(self.s, function, node)
     }
 
-    fn operator(&mut self, op: Oid, mut function: Oid) -> SqlResult<f64> {
+    fn operator(&mut self, op: Oid, mut function: Oid, node: Option<&Node>) -> SqlResult<QualCost> {
         catalog::set_opfuncid(self.s, op, &mut function)?;
-        self.function(function)
+        self.function(function, node)
     }
 
     fn length(&mut self, array: Option<&Node>) -> SqlResult<f64> {
@@ -119,15 +137,16 @@ impl Cost<'_, '_> {
 
     fn any_of_array(&mut self, e: &teseladb_rel_nodes::ScalarArrayOpExpr) -> SqlResult<()> {
         let length = self.length(e.args.get(1))?;
-        let compare = self.operator(e.opno, e.opfuncid)?;
+        let compare = self.operator(e.opno, e.opfuncid, None)?;
+        self.total.startup += compare.startup;
         if e.hashfuncid.is_valid() {
             // The array goes to a table once, and each row looks in it.
-            let hash = self.function(e.hashfuncid)?;
-            self.total.startup += length * hash;
-            self.total.per_tuple += hash + compare;
+            let hash = self.function(e.hashfuncid, None)?;
+            self.total.startup += hash.startup + length * hash.per_tuple;
+            self.total.per_tuple += hash.per_tuple + compare.per_tuple;
         } else {
             // On average the element is found half way.
-            self.total.per_tuple += compare * length * 0.5;
+            self.total.per_tuple += compare.per_tuple * length * 0.5;
         }
         Ok(())
     }
@@ -136,10 +155,22 @@ impl Cost<'_, '_> {
 impl Walk for Cost<'_, '_> {
     fn node(&mut self, node: &Node) -> SqlResult<bool> {
         match node {
-            Node::FuncExpr(e) => self.total.per_tuple += self.function(e.funcid)?,
-            Node::OpExpr(e) => self.total.per_tuple += self.operator(e.opno, e.opfuncid)?,
-            Node::DistinctExpr(e) => self.total.per_tuple += self.operator(e.opno, e.opfuncid)?,
-            Node::NullIfExpr(e) => self.total.per_tuple += self.operator(e.opno, e.opfuncid)?,
+            Node::FuncExpr(e) => {
+                let cost = self.function(e.funcid, Some(node))?;
+                self.total += cost;
+            }
+            Node::OpExpr(e) => {
+                let cost = self.operator(e.opno, e.opfuncid, Some(node))?;
+                self.total += cost;
+            }
+            Node::DistinctExpr(e) => {
+                let cost = self.operator(e.opno, e.opfuncid, Some(node))?;
+                self.total += cost;
+            }
+            Node::NullIfExpr(e) => {
+                let cost = self.operator(e.opno, e.opfuncid, Some(node))?;
+                self.total += cost;
+            }
             Node::ScalarArrayOpExpr(e) => self.any_of_array(e)?,
             // They are worked out by their own nodes of the plan, which count them.
             Node::Aggref(_) | Node::WindowFunc(_) | Node::PlaceHolderVar(_) => return Ok(false),
@@ -151,7 +182,10 @@ impl Walk for Cost<'_, '_> {
                 let (input, _) = catalog::type_input(self.s, e.resulttype)?;
                 let from = expr_type(self.s, e.arg.as_ref().unwrap_or(&Node::Null))?;
                 let output = catalog::type_output(self.s, from)?;
-                self.total.per_tuple += self.function(input)? + self.function(output)?;
+                for function in [input, output] {
+                    let cost = self.function(function, None)?;
+                    self.total += cost;
+                }
             }
             Node::ArrayCoerceExpr(e) => {
                 let outer = std::mem::take(&mut self.total);
@@ -167,7 +201,8 @@ impl Walk for Cost<'_, '_> {
             Node::RowCompareExpr(e) => {
                 for op in &e.opnos {
                     if let Node::OidItem(op) = op {
-                        self.total.per_tuple += self.operator(*op, Oid::INVALID)?;
+                        let cost = self.operator(*op, Oid::INVALID, None)?;
+                        self.total += cost;
                     }
                 }
             }

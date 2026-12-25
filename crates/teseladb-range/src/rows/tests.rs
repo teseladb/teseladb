@@ -1,9 +1,9 @@
-use super::record::{Prepared, RecordChange, Refused, SqlRecord, change};
+use super::record::{ATTEMPT_ORDERS, Attempt, Prepared, RecordChange, Refused, SqlRecord, change};
 use super::sequence::{Options, State, next};
 use super::wait_queue::{TURN_MS, WaitQueue};
 use super::*;
 use crate::command::{Command, RowsKind};
-use crate::intents::{TxnRecord, TxnStatus};
+use crate::intents::{ABANDONED_AFTER_MS, TxnRecord, TxnStatus};
 
 const A: TxnId = TxnId(1);
 const B: TxnId = TxnId(2);
@@ -156,6 +156,23 @@ fn locks_are_shared_and_released() {
 }
 
 #[test]
+fn no_write_goes_over_the_value_of_another() {
+    let c = committed("n1");
+    let first = row(put("n2"), Expect::Write(b"n1".to_vec()), LockMode::NoKeyUpdate);
+    let c = after(&c, &write(&c, &by(A, 1), &first).unwrap(), ts(5));
+    // It may have committed already: its value is all there is of that.
+    let held = Refusal::Held(vec![Holder { txn: A, mode: LockMode::NoKeyUpdate, ts: ts(5) }]);
+    for expect in [Expect::Any, Expect::Write(b"n1".to_vec())] {
+        let weak = row(IntentOp::Delete, expect, LockMode::KeyShare);
+        assert_eq!(write(&c, &by(B, 1), &weak), Err(held.clone()));
+    }
+    // What does not fit whatever becomes of that one is said at once.
+    let changed = Refusal::Changed { value: Some(b"n1".to_vec()), own: false };
+    let weak = row(IntentOp::Delete, Expect::Write(b"n0".to_vec()), LockMode::KeyShare);
+    assert_eq!(write(&c, &by(B, 1), &weak), Err(changed));
+}
+
+#[test]
 fn the_lock_of_another_leaves_a_value_where_it_was() {
     let c = committed("v");
     let w = row(put("w"), Expect::Any, LockMode::NoKeyUpdate);
@@ -185,7 +202,7 @@ fn the_record_keeps_what_was_undone_and_refuses_above_the_validated_mark() {
     };
     let r = change(Some(&stored), A, commit(Some(ts(5))), ts(6), ts(0)).unwrap();
     assert_eq!((r.status, r.commit_ts), (TxnStatus::Committed, ts(5)));
-    assert_eq!(r.sql, Some(Box::new(SqlRecord { undone: vec![(1, 3)], prepared: None })));
+    assert_eq!(r.sql, Some(Box::new(SqlRecord { undone: vec![(1, 3)], ..SqlRecord::default() })));
     // Sent again: the answer is the same.
     let again = change(Some(&r.encode()), A, commit(Some(ts(4))), ts(8), ts(0)).unwrap();
     assert_eq!(again, r);
@@ -195,20 +212,79 @@ fn the_record_keeps_what_was_undone_and_refuses_above_the_validated_mark() {
     assert_eq!(change(None, A, commit(None), ts(8), ts(0)), Err(Refused::Gone));
 }
 
+/// A transaction that is prepared, whose next order is 9.
+fn prepared(spans: Vec<Span>) -> TxnRecord {
+    let begun = change(None, A, RecordChange::Begin { read_ts: ts(1) }, ts(2), ts(0)).unwrap();
+    let (gid, state) = ("foo1".into(), vec![1, 2]);
+    let prepared = Prepared { gid, owner: 10, database: 5, at: 7, state, next: 9 };
+    let undone = vec![(2, 4)];
+    let op = RecordChange::Prepare { spans, undone, validated: None, ts: ts(3), prepared };
+    change(Some(&begun.encode()), A, op, ts(4), ts(0)).unwrap()
+}
+
+/// The first of two attempts is slow: what the second one began stands (`spec/tla/PreparedSchema.tla`).
+#[test]
+fn an_attempt_to_end_a_prepared_one_that_was_undone_does_not_commit() {
+    const FIRST: (u32, u32) = (9, 9 + ATTEMPT_ORDERS);
+    const SECOND: (u32, u32) = (FIRST.1, FIRST.1 + ATTEMPT_ORDERS);
+    let of = |r: &TxnRecord, op, at| change(Some(&r.encode()), A, op, ts(at), ts(0));
+    let commit = |attempt| RecordChange::CommitPrepared { ts: ts(9), attempt };
+    let sql = |r: &TxnRecord| (**r.sql.as_ref().unwrap()).clone();
+    let was = (b"a".to_vec(), b"b".to_vec());
+    let key = (b"v".to_vec(), b"v\0".to_vec());
+    let r = prepared(vec![was.clone()]);
+    let one = of(&r, RecordChange::Resume { by: 1, over: None }, 100).unwrap();
+    assert_eq!(sql(&one).trying(), Some(Attempt { number: 1, by: 1, open: true }));
+    assert_eq!(sql(&one).orders_of(1), Some(FIRST));
+    assert_eq!(TxnRecord::decode(&one.encode()).unwrap(), one);
+    // Sent twice it is one attempt, and another session does not take its place while it goes on.
+    assert_eq!(of(&one, RecordChange::Resume { by: 1, over: None }, 101).unwrap(), one);
+    assert_eq!(of(&one, RecordChange::Resume { by: 2, over: None }, 101).unwrap(), one);
+    // What it is about to write is in the record, once.
+    let op = RecordChange::Attempting { number: 1, spans: vec![key.clone()] };
+    let one = of(&of(&one, op.clone(), 200).unwrap(), op, 300).unwrap();
+    assert_eq!((one.spans.clone(), one.heartbeat_ts), (vec![was, key], ts(300)));
+    assert_eq!(one.abandoned_attempt_at(ts(300 + ABANDONED_AFTER_MS)), None);
+    assert_eq!(one.abandoned_attempt_at(ts(301 + ABANDONED_AFTER_MS)), Some(1));
+    assert!(!one.abandoned_at(ts(1_000_000)));
+    // It does not say its attempt, or says another.
+    assert_eq!(of(&one, commit(None), 400), Err(Refused::Gone));
+    assert_eq!(of(&one, commit(Some(2)), 400), Err(Refused::Gone));
+
+    let two = of(&one, RecordChange::Resume { by: 2, over: Some(1) }, 400).unwrap();
+    assert_eq!(sql(&two).trying(), Some(Attempt { number: 2, by: 2, open: true }));
+    assert_eq!((sql(&two).undone, sql(&two).orders_of(2)), (vec![(2, 4), FIRST], Some(SECOND)));
+    assert_eq!(of(&two, commit(Some(1)), 401), Err(Refused::Gone));
+    // What the first one says and what is asked for it no longer change anything.
+    let late = RecordChange::Attempting { number: 1, spans: Vec::new() };
+    assert_eq!(of(&two, late, 500).unwrap(), two);
+    assert_eq!(of(&two, RecordChange::UndoAttempt { number: 1 }, 500).unwrap(), two);
+    assert_eq!(of(&two, RecordChange::Resume { by: 3, over: Some(1) }, 500).unwrap(), two);
+
+    // The first of the commit and of who undoes the attempt stands.
+    let done = of(&two, commit(Some(2)), 600).unwrap();
+    assert_eq!((done.status, done.spans.len()), (TxnStatus::Committed, 2));
+    assert_eq!(sql(&done).undone, [(2, 4), FIRST]);
+    assert_eq!(of(&done, RecordChange::UndoAttempt { number: 2 }, 601).unwrap(), done);
+    assert_eq!(of(&done, RecordChange::Resume { by: 3, over: Some(2) }, 601).unwrap(), done);
+    assert_eq!(of(&done, commit(Some(2)), 601).unwrap(), done);
+    let left = of(&two, RecordChange::UndoAttempt { number: 2 }, 600).unwrap();
+    assert_eq!((sql(&left).trying(), sql(&left).undone), (None, vec![(2, 4), (9, SECOND.1)]));
+    assert_eq!(of(&left, commit(Some(2)), 601), Err(Refused::Gone));
+    // Its session, told late, does not begin it again, and it waits for its end as before.
+    assert_eq!(of(&left, RecordChange::Resume { by: 2, over: Some(2) }, 602).unwrap(), left);
+    let three = of(&left, RecordChange::Resume { by: 3, over: None }, 602).unwrap();
+    assert_eq!(sql(&three).trying().unwrap().number, 3);
+    let gone = of(&three, RecordChange::Abort { spans: Vec::new() }, 603).unwrap();
+    assert_eq!((gone.status, gone.spans.len()), (TxnStatus::Aborted, 2));
+    let begun = change(None, A, RecordChange::Begin { read_ts: ts(1) }, ts(2), ts(0)).unwrap();
+    assert_eq!(of(&begun, RecordChange::Resume { by: 1, over: None }, 3), Err(Refused::Gone));
+}
+
 #[test]
 fn a_prepared_transaction_waits_for_its_end() {
-    let begun = change(None, A, RecordChange::Begin { read_ts: ts(1) }, ts(2), ts(0)).unwrap();
-    let prepared =
-        Prepared { gid: "foo1".into(), owner: 10, database: 5, at: 7, state: vec![1, 2] };
     let spans = vec![(b"a".to_vec(), b"b".to_vec())];
-    let op = RecordChange::Prepare {
-        spans: spans.clone(),
-        undone: Vec::new(),
-        validated: None,
-        ts: ts(3),
-        prepared,
-    };
-    let r = change(Some(&begun.encode()), A, op, ts(4), ts(0)).unwrap();
+    let r = prepared(spans.clone());
     assert_eq!(TxnRecord::decode(&r.encode()).unwrap(), r);
     assert!(!r.abandoned_at(ts(1_000_000)));
     let stored = r.encode();
@@ -216,7 +292,7 @@ fn a_prepared_transaction_waits_for_its_end() {
     let commit =
         RecordChange::Commit { ts: ts(9), spans: Vec::new(), undone: Vec::new(), validated: None };
     assert_eq!(change(Some(&stored), A, commit, ts(9), ts(0)), Err(Refused::Gone));
-    let end = RecordChange::CommitPrepared { ts: ts(9) };
+    let end = RecordChange::CommitPrepared { ts: ts(9), attempt: None };
     let done = change(Some(&stored), A, end, ts(9), ts(0)).unwrap();
     assert_eq!((done.status, done.commit_ts, done.spans), (TxnStatus::Committed, ts(9), spans));
 }
@@ -303,6 +379,13 @@ fn everything_goes_and_comes_back() {
             keys: vec![k.clone()],
         },
         RowOp::Record { txn: A, op: RecordChange::Abort { spans: vec![span.clone()] } },
+        RowOp::Record { txn: A, op: RecordChange::Resume { by: 5, over: Some(2) } },
+        RowOp::Record {
+            txn: A,
+            op: RecordChange::Attempting { number: 2, spans: vec![span.clone()] },
+        },
+        RowOp::Record { txn: A, op: RecordChange::UndoAttempt { number: 2 } },
+        RowOp::Record { txn: A, op: RecordChange::CommitPrepared { ts: ts(4), attempt: Some(2) } },
         RowOp::Refresh {
             txn: A,
             spans: vec![span.clone()],

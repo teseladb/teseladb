@@ -9,10 +9,11 @@ use teseladb_rel_core::services::{
     Direction, RowId, RowLock, RowScan, ScanKey, ScanSpec, StoredRow, WaitPolicy,
 };
 use teseladb_rel_core::session::oid_vector;
+use teseladb_rel_core::without_overlaps::{check_not_empty, is_without_overlaps};
 use teseladb_rel_core::{CacheId, Datum, HashMap, Oid, Row, Session, SqlError, SqlResult, states};
 
 use super::order::compare_keys;
-use crate::build::describe;
+use crate::build::{describe, duplicated, of_constraint};
 use crate::heap::{Reader, split_id};
 use crate::kv::See;
 use crate::scan;
@@ -210,7 +211,14 @@ pub fn verify(s: &mut Session, reader: &Reader, index: &Rc<Index>) -> SqlResult<
     if excludes(index) {
         let rows = Reader { columns: None, ..reader.seeing(See::Latest) };
         let mut each = scan::open(s, rows, ScanSpec::default())?;
+        let spans = is_without_overlaps(&index.info)?;
         while let Some(row) = each.next(s, Direction::Forward)? {
+            if spans && index.takes(s, &row.row)? {
+                // Before the nulls of the other columns are looked at: they do not make an empty value good.
+                let values = index.values(s, &row.row, index.info.key_columns)?;
+                let last = values.last().and_then(Option::as_ref);
+                check_not_empty(s, &reader.table.rel, &index.info, last)?;
+            }
             let own = split_id(&row.id)?.1;
             if let Some(other) = conflict(s, reader, index, &row.row, Some(own))? {
                 return Err(excluded(s, &reader.table, index, &row.row, &other.row));
@@ -223,17 +231,17 @@ pub fn verify(s: &mut Session, reader: &Reader, index: &Rc<Index>) -> SqlResult<
     }
     // Equal values are one after another.
     let mut each = search(s, reader, index, &[], See::Latest)?;
-    let mut last: Option<Vec<Option<Datum>>> = None;
+    let mut last: Option<(Vec<Option<Datum>>, Row)> = None;
     while let Some(row) = each.next(s, Direction::Forward)? {
         let values = index.values(s, &row.row, index.info.key_columns)?;
         let counts = index.nulls_equal || values.iter().all(Option::is_some);
         if counts
-            && let Some(last) = &last
+            && let Some((last, first)) = &last
             && compare_keys(s, &index.keys, last, &values)?.is_eq()
         {
-            return Err(crate::build::duplicated(s, &reader.table, index, &row.row));
+            return Err(duplicated(s, &reader.table, index, first));
         }
-        last = Some(values);
+        last = Some((values, row.row));
     }
     Ok(())
 }
@@ -242,11 +250,13 @@ fn excluded(s: &mut Session, table: &Table, index: &Index, new: &Row, old: &Row)
     let error = SqlError::new(
         states::EXCLUSION_VIOLATION,
         format!("could not create exclusion constraint \"{}\"", index.rel.name),
-    )
-    .table(&*table.rel.name)
-    .constraint(&*index.rel.name);
+    );
+    let error = of_constraint(s, table, &index.rel.name, error);
     match (describe(s, index, new), describe(s, index, old)) {
-        (Ok(new), Ok(old)) => error.detail(format!("Key {new} conflicts with key {old}.")),
+        (Ok(Some(new)), Ok(Some(old))) => {
+            error.detail(format!("Key {new} conflicts with key {old}."))
+        }
+        (Err(error), _) | (_, Err(error)) => error,
         _ => error.detail("Key conflicts exist."),
     }
 }

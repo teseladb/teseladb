@@ -50,7 +50,7 @@ fn a_schema_holds_what_its_command_makes() {
     assert!(get_relname_relid(s, "q", one).unwrap().is_valid());
     assert!(get_relname_relid(s, "r", one).unwrap().is_valid());
     // The path of the session is what it was.
-    assert_eq!(s.guc.get("search_path"), None);
+    assert_eq!(s.guc.get("search_path"), Some("\"$user\", public"));
     s.guc.set("search_path", "public");
     run(s, "CREATE SCHEMA two CREATE SEQUENCE q").unwrap();
     assert_eq!(s.guc.get("search_path"), Some("public"));

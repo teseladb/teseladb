@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use teseladb_rel_core::array::Array;
 use teseladb_rel_core::bytes::ByteReader;
+use teseladb_rel_core::commands::Commands;
 use teseladb_rel_core::ids::{pg_authid, pg_database, pg_type as t};
 use teseladb_rel_core::record::{Record, deform};
 use teseladb_rel_core::relation::ElementLayout;
@@ -18,7 +19,7 @@ use super::compile::first_columns;
 use super::subscript::Bounds;
 use super::{Action, ArrayCache, Context, Machine, Program, Reg, Step, Subscript, domain, row};
 use crate::lookup::call_unlisted;
-use crate::state::{EState, Slot, SlotData};
+use crate::state::{EState, Slot, SlotData, System};
 use crate::typing::{target, type_name};
 
 const TRUE: Option<Datum> = Some(Datum::Bool(true));
@@ -108,7 +109,17 @@ fn no_system() -> SqlError {
     SqlError::unsupported("cannot retrieve a system column in this context")
 }
 
-fn system(slot: &SlotData, attnum: i16) -> SqlResult<Option<Datum>> {
+/// The command that wrote a row of the transaction in course; 0 for those of others.
+fn command(s: &mut Session, system: &System) -> SqlResult<u32> {
+    // One that writes may not have ended any command: the transaction got its number in this one.
+    if s.slot::<Commands>().is_used() {
+        let xid = s.txn().xid(s)?;
+        s.slot::<Commands>().know(xid);
+    }
+    Ok(s.slot::<Commands>().command(system.xmin, &system.id))
+}
+
+fn system(s: &mut Session, slot: &SlotData, attnum: i16) -> SqlResult<Option<Datum>> {
     let system = slot.system.as_ref().ok_or_else(no_system)?;
     Ok(Some(match attnum {
         CTID => tid(system.ctid),
@@ -117,7 +128,8 @@ fn system(slot: &SlotData, attnum: i16) -> SqlResult<Option<Datum>> {
         // The column holds the low half of the number of the transaction.
         XMIN => Oid(system.xmin as u32).into(),
         XMAX => Oid(system.xmax as u32).into(),
-        CMIN | CMAX => Oid(0).into(),
+        // One field holds both.
+        CMIN | CMAX => Oid(command(s, system)?).into(),
         _ => return Err(SqlError::internal(format!("invalid system column {attnum}"))),
     }))
 }
@@ -240,7 +252,7 @@ impl Machine {
         match step {
             Step::SysVar { source, attnum, out } => {
                 self.regs[*out] = match cx.slot(*source) {
-                    Some(slot) => system(slot, *attnum)?,
+                    Some(slot) => system(s, slot, *attnum)?,
                     None => missing_row(cx, *source)?,
                 };
             }

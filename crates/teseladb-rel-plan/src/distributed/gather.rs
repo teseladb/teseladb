@@ -12,7 +12,7 @@ use crate::info::clause::PathKey;
 use crate::info::path::{Path, PathKind};
 use crate::info::target::PathTarget;
 use crate::info::{EcId, PathId, Planner, RelId, RootId};
-use crate::path::cost::pgs;
+use crate::path::cost::{log2, pgs};
 use crate::path::keys::{pathkeys_contained_in, pathkeys_count_contained_in};
 use crate::path::make::{self, incremental_sort, offer, path, sort};
 use crate::plan::create_sort::{computable_members, member_of};
@@ -72,7 +72,7 @@ pub fn gather_merge(
     new.rows = rows.unwrap_or(p.st[rel].rows);
     // The session of the statement is one more.
     let n = f64::from(workers) + 1.0;
-    let log = n.ln() / std::f64::consts::LN_2;
+    let log = log2(n);
     let compare = 2.0 * cpu_operator_cost(p.s);
     let mut startup = compare * n * log;
     let mut run = new.rows * compare * log;
@@ -86,6 +86,19 @@ pub fn gather_merge(
     new.startup_cost = startup + sub.startup_cost;
     new.total_cost = startup + run + sub.total_cost;
     Ok(new)
+}
+
+/// `create_projection_path`: a path over another with other expressions, which the workers may not be able to work out.
+pub fn projection(
+    p: &mut Planner<'_>,
+    root: RootId,
+    rel: RelId,
+    subpath: PathId,
+    target: Rc<PathTarget>,
+) -> SqlResult<PathId> {
+    let mut new = make::projection(p, rel, subpath, target.clone());
+    new.parallel_safe = new.parallel_safe && is_safe(p, root, &target.exprs)?;
+    Ok(p.st.add_path_node(new))
 }
 
 /// `apply_projection_to_path`: the same path with other expressions, which the workers work out if they can.

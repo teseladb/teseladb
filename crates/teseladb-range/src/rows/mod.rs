@@ -425,6 +425,14 @@ pub fn holders(current: &Current, txn: TxnId, mode: LockMode) -> Vec<Holder> {
     found
 }
 
+/// The one that is writing a key, as one that holds it.
+fn writing(current: &Current, writer: TxnId) -> Vec<Holder> {
+    let Some((ts, intent)) = &current.intent else { return Vec::new() };
+    let locks = intent.rows.iter().flat_map(|r| &r.locks);
+    let mode = locks.filter(|l| l.txn == writer).map(|l| l.mode).max();
+    vec![Holder { txn: writer, mode: mode.unwrap_or(LockMode::NoKeyUpdate), ts: *ts }]
+}
+
 /// Adds a lock to those of a key, without those of the transaction that it makes useless. `false` when it had it.
 fn add_lock(locks: &mut Vec<Lock>, by: &Writer, mode: LockMode) -> bool {
     let before = locks.len();
@@ -458,8 +466,8 @@ pub fn write(current: &Current, by: &Writer, w: &RowWrite) -> Result<Change, Ref
         return Err(Refusal::Held(held));
     }
     let (writer, mut row) = parts(current);
+    let of_another = writer != by.txn && !row.values.is_empty();
     if writer != by.txn {
-        // Whoever wrote the key holds it, so there is no other writer once nobody holds it.
         row.values.clear();
     }
     // A batch sent again, because its answer was lost, looks at what was there before itself: no other has its order.
@@ -478,6 +486,11 @@ pub fn write(current: &Current, by: &Writer, w: &RowWrite) -> Result<Change, Ref
         (Expect::Write(_), v) => {
             return Err(Refusal::Changed { value: v.cloned(), own: own.is_some() });
         }
+    }
+    // Whoever wrote the key may have committed already: its value is nowhere else until it is released. A write in a mode
+    // that its lock lets through waits for that too.
+    if of_another {
+        return Err(Refusal::Held(writing(current, writer)));
     }
     row.values.retain(|(o, _)| !is_undone(&by.undone, *o) && *o != by.order);
     row.values.push((by.order, w.op.clone()));

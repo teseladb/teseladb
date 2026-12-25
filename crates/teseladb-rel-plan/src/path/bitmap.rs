@@ -187,10 +187,10 @@ fn match_arm(p: &mut Planner<'_>, rel: RelId, arm: &OrClause) -> SqlResult<Optio
         if !index.am.has_getbitmap || !index.am.search_array {
             continue;
         }
-        let mut columns = 0..index.nkeycolumns;
-        let column = columns.find(|column| match_operand(p.st, rel, ours, *column, index));
-        if let Some(column) = column {
-            return Ok(Some((i, column, opno, collation)));
+        for column in 0..index.nkeycolumns {
+            if match_operand(p.st, rel, ours, column, index)? {
+                return Ok(Some((i, column, opno, collation)));
+            }
         }
     }
     Ok(None)

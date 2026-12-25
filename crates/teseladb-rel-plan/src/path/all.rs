@@ -175,7 +175,8 @@ fn set_plain_paths(p: &mut Planner<'_>, root: RootId, rel: RelId) -> SqlResult<(
             return Ok(());
         }
         RTEKind::RteResult => {
-            let path = result_scan(p, root, rel)?;
+            let outer = p.st[rel].lateral_relids.clone();
+            let path = result_scan(p, root, rel, &outer)?;
             offer(p.st, path);
             return Ok(());
         }

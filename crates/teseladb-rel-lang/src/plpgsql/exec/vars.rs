@@ -51,6 +51,26 @@ impl Rec {
     pub fn new(desc: Rc<TupleDesc>, row: Option<Row>, site: RowSite) -> Rec {
         Rec { desc, row, site, is_new: false, made: Made::Whole }
     }
+
+    /// The layout its row was made with, if the row says so.
+    pub fn layout(&self) -> Option<Layout> {
+        let type_oid = self.desc.type_oid;
+        let (columns, version) = match self.made {
+            _ if !type_oid.is_valid() || type_oid == pg_type::RECORDOID => return None,
+            Made::Whole => return None,
+            Made::Value(columns, version) => (columns, version),
+            Made::Fields => (self.desc.len(), self.desc.version(self.desc.len())),
+        };
+        Some(Layout { type_oid, columns, version })
+    }
+}
+
+/// What a row was made with: its type, how many columns and at which version.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Layout {
+    pub type_oid: Oid,
+    pub columns: usize,
+    pub version: u64,
 }
 
 /// The value of a variable.
@@ -414,7 +434,19 @@ impl Exec {
         {
             return self.set_record(s, slot, Rec::new(own, Some(row), site));
         }
-        let mut given = Given::new(Some((&row, desc)));
+        self.take_fields(s, slot, own, &row, desc)
+    }
+
+    /// Gives a record the values of a row of other columns, one by one (`exec_move_row_from_fields`).
+    fn take_fields(
+        &mut self,
+        s: &mut Session,
+        slot: usize,
+        own: Rc<TupleDesc>,
+        row: &Row,
+        desc: &TupleDesc,
+    ) -> SqlResult<()> {
+        let mut given = Given::new(Some((row, desc)));
         let mut values = Vec::with_capacity(own.len());
         for column in &own.attributes {
             if column.dropped {
@@ -463,8 +495,8 @@ impl Exec {
         Ok(())
     }
 
-    /// Gives a record the row of another of its type, whose columns can be those of before the type changed
-    /// (`check_record_tupdescs_match`). Says whether it could: a row of another type is taken value by value.
+    /// Gives a record the row of another as it is, with the columns of the type when it was made
+    /// (`exec_move_row_from_datum`). Says whether it could: a record without a row is a null.
     pub(super) fn copy_record(
         &mut self,
         s: &mut Session,
@@ -472,39 +504,62 @@ impl Exec {
         slot: usize,
     ) -> SqlResult<bool> {
         let function = self.function.clone();
-        let (Slot::Record(record), Value::Record(Some(given))) =
-            (&function.slots[slot], &self.values[from])
+        let (Slot::Record(record), Slot::Record(source), Value::Record(Some(given))) =
+            (&function.slots[slot], &function.slots[from], &self.values[from])
         else {
             return Ok(false);
         };
         if from == slot {
             return Ok(true);
         }
-        if given.row.is_none() || is_domain(record) {
+        if given.row.is_none() {
             return Ok(false);
         }
         let given = given.clone();
-        let is_same = |desc: &TupleDesc| {
-            desc.type_oid == given.desc.type_oid
-                && (desc.type_oid != pg_type::RECORDOID || desc.type_mod == given.desc.type_mod)
-        };
-        // A new record takes the columns of the one it comes from, though its type has others now.
-        let is_of_type = record.rows_now(s)?.is_none_or(|now| is_same(&now.desc));
-        if given.made == Made::Fields {
-            let (row, desc) = (given.row, given.desc);
-            if is_of_type {
-                let rec = Rec { made: Made::Fields, ..Rec::new(desc, row, RowSite::Loose) };
-                self.set_record(s, slot, rec)?;
-            } else {
-                self.move_row(s, slot, row, Some(&desc), RowSite::Loose)?;
-            }
-            return Ok(true);
+        let now = record.rows_now(s)?.map(|now| now.desc);
+        if given.made != Made::Fields
+            && let Value::Record(Some(kept)) = &self.values[slot]
+            && kept.desc.type_oid == given.desc.type_oid
+            && (kept.desc.type_oid != pg_type::RECORDOID
+                || kept.desc.type_mod == given.desc.type_mod)
+        {
+            let kept = kept.desc.clone();
+            return self.copy_whole(s, slot, kept, given).map(|()| true);
         }
-        let desc = match &self.values[slot] {
-            Value::Record(Some(kept)) if is_same(&kept.desc) => kept.desc.clone(),
-            _ if is_of_type => given.desc.clone(),
-            _ => return Ok(false),
+        // A new record takes the columns of the one it comes from when both are of one type, though the type has others
+        // now. The type of a record is that of its row, and a domain is not its type.
+        let declared = match source.type_oid() {
+            pg_type::RECORDOID => given.desc.type_oid,
+            named => named,
         };
+        let own = match now {
+            Some(now) if record.type_oid() != declared => now,
+            None if is_domain(source) => record::row_type(s, given.desc.type_oid, -1)?,
+            _ => given.desc.clone(),
+        };
+        let is_whole =
+            record.type_oid() == pg_type::RECORDOID || record.type_oid() == given.desc.type_oid;
+        if given.made != Made::Fields && is_whole {
+            return self.copy_whole(s, slot, own, given).map(|()| true);
+        }
+        let Rec { desc, row: Some(row), .. } = given else { return Ok(false) };
+        if Rc::ptr_eq(&own, &desc) {
+            let rec = Rec { made: Made::Fields, ..Rec::new(own, Some(row), RowSite::Loose) };
+            self.set_record(s, slot, rec)?;
+        } else {
+            self.take_fields(s, slot, own, &row, &desc)?;
+        }
+        Ok(true)
+    }
+
+    /// Gives a record with these columns the row of another of its type (`check_record_tupdescs_match`).
+    fn copy_whole(
+        &mut self,
+        s: &mut Session,
+        slot: usize,
+        desc: Rc<TupleDesc>,
+        given: Rec,
+    ) -> SqlResult<()> {
         if !Rc::ptr_eq(&desc, &given.desc) {
             if !compatible(&given.desc, &desc) {
                 return Err(other_columns());
@@ -515,8 +570,7 @@ impl Exec {
                 record::check_version(s, &desc, columns, version)?;
             }
         }
-        self.set_record(s, slot, Rec { desc, ..given })?;
-        Ok(true)
+        self.set_record(s, slot, Rec { desc, ..given })
     }
 
     /// Finds the place of a record that has the new row of a trigger, if nobody said it.

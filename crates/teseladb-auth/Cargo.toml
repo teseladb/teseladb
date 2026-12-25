@@ -17,6 +17,7 @@ teseladb-compress = { workspace = true }
 teseladb-crypto = { workspace = true }
 teseladb-hash = { workspace = true }
 teseladb-mql = { path = "../teseladb-mql" }
+teseladb-regex = { path = "../teseladb-regex" }
 teseladb-search = { path = "../teseladb-search" }
 teseladb-x509 = { workspace = true }
 

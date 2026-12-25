@@ -11,6 +11,7 @@ use teseladb_rel_catalog::publication::{
 };
 use teseladb_rel_core::ids::pg_class;
 use teseladb_rel_core::{Relation, Row, Session, SqlError, SqlResult};
+use teseladb_rel_nodes::pipeline::Pipeline;
 use teseladb_rel_nodes::{BoolExpr, BoolExprType, Node, from_text};
 use teseladb_rel_parse::rewrite::expand_generated_columns;
 
@@ -156,7 +157,12 @@ fn filters(
             }
         }
     }
-    Ok(all.map(|filters| any(filters.unwrap_or_default())))
+    let prepare = s.slot::<Pipeline>().prepare;
+    let mut out = [const { None }; CHANGES];
+    for (out, filters) in out.iter_mut().zip(all) {
+        *out = any(filters.unwrap_or_default()).map(|filter| prepare(s, filter)).transpose()?;
+    }
+    Ok(out)
 }
 
 /// `make_orclause`.

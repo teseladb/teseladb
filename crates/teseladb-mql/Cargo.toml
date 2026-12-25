@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 teseladb-keys = { path = "../teseladb-keys" }
 teseladb-bson = { workspace = true }
+teseladb-regex = { path = "../teseladb-regex" }
 
 [dev-dependencies]
 teseladb-names = { workspace = true }

@@ -31,9 +31,6 @@ use crate::reloptions::{self, TOAST_NAMESPACE};
 use crate::rows::class;
 use crate::tablespace;
 
-/// The access method of the tables that say none.
-const DEFAULT_METHOD: &str = "heap";
-
 /// The access method with a name and of a type (`amtype`).
 pub(crate) fn access_method(s: &mut Session, name: &str, of_type: u8) -> SqlResult<PgAm> {
     let Some(row) = s.lookup(CacheId::Amname, &[name.into()])? else {
@@ -121,7 +118,7 @@ fn method(s: &mut Session, stmt: &CreateStmt, kind: u8, parents: &[Oid]) -> SqlR
         found = get_rel_relam(s, *parent)?;
     }
     if has_table_method(kind) && !found.is_valid() {
-        let name = s.guc.get("default_table_access_method").unwrap_or(DEFAULT_METHOD).to_owned();
+        let name = s.guc.text("default_table_access_method")?.to_owned();
         found = access_method(s, &name, pg_am::AMTYPE_TABLE)?.oid;
     }
     Ok(found)

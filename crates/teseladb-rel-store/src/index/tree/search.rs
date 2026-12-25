@@ -5,7 +5,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, VecDeque};
 use std::rc::Rc;
 
-use teseladb_rel_core::services::{Direction, RowScan, ScanKey, StoredRow};
+use teseladb_rel_core::services::{Direction, RowScan, ScanKey, ScanSpec, StoredRow};
 use teseladb_rel_core::{Datum, Session, SqlError, SqlResult};
 
 use super::{Forest, Trees, loose, node_key};
@@ -59,6 +59,9 @@ pub trait Descend {
         state: &Self::State,
         out: &mut Vec<(Vec<Distance>, Reached<Self::State>)>,
     ) -> SqlResult<()>;
+
+    /// Whether the distances of a row with these values would be known only more or less if it were in a tree.
+    fn is_lossy(&self, s: &mut Session, values: Vec<Option<Datum>>) -> SqlResult<bool>;
 }
 
 fn roots<T: Default>(trees: &[Trees]) -> impl Iterator<Item = Visit<T>> + '_ {
@@ -150,8 +153,8 @@ impl<D: Descend> Finder for Search<D> {
 }
 
 enum What<T> {
-    /// A row that has been looked at.
-    Read(Box<StoredRow>),
+    /// A row that has been looked at, and whether the index alone cannot say how far it is.
+    Read(Box<StoredRow>, bool),
     Row(Candidate),
     Node(Visit<T>),
 }
@@ -202,6 +205,8 @@ pub struct Nearest<D: Descend> {
     index: Rc<Index>,
     keys: Vec<ScanKey>,
     order_by: Vec<ScanKey>,
+    /// Whether distances that are only known more or less are an error.
+    exact: bool,
     queue: BinaryHeap<Reverse<Item<D::State>>>,
     count: u64,
     /// Makes the method for other conditions.
@@ -214,12 +219,13 @@ impl<D: Descend> Nearest<D> {
         s: &mut Session,
         reader: Reader,
         index: Rc<Index>,
-        (keys, order_by): (Vec<ScanKey>, Vec<ScanKey>),
+        spec: ScanSpec,
         make: fn(&mut Session, &Rc<Index>, &[ScanKey], &[ScanKey]) -> SqlResult<D>,
     ) -> SqlResult<Nearest<D>> {
+        let ScanSpec { keys, order_by, exact_order: exact, .. } = spec;
         let base = Base::new(reader, &index, make(s, &index, &keys, &order_by)?)?;
         let queue = BinaryHeap::new();
-        let mut scan = Nearest { base, index, keys, order_by, queue, count: 0, make };
+        let mut scan = Nearest { base, index, keys, order_by, exact, queue, count: 0, make };
         scan.start();
         Ok(scan)
     }
@@ -239,7 +245,7 @@ impl<D: Descend> Nearest<D> {
     fn push(&mut self, distances: Vec<Distance>, what: What<D::State>) {
         self.count += 1;
         let kind = match what {
-            What::Read(_) => 0,
+            What::Read(..) => 0,
             What::Row(_) => 1,
             What::Node(_) => 2,
         };
@@ -263,6 +269,11 @@ impl<D: Descend> Nearest<D> {
         Ok(out)
     }
 
+    fn is_lossy(&self, s: &mut Session, row: &StoredRow) -> SqlResult<bool> {
+        let values = self.index.values(s, &row.row, self.index.info.key_columns)?;
+        self.base.method.is_lossy(s, values)
+    }
+
     /// Reads a row, if it is there and meets the conditions.
     fn read(&self, s: &mut Session, found: &Found) -> SqlResult<Option<StoredRow>> {
         let row = self.base.reader.row(s, &found.suffix)?;
@@ -274,6 +285,10 @@ impl<D: Descend> Nearest<D> {
         }
         Ok(Some(row))
     }
+}
+
+fn lossy() -> SqlError {
+    SqlError::unsupported("lossy distance functions are not supported in index-only scans")
 }
 
 /// A distance as the function of an operator gives it.
@@ -293,14 +308,20 @@ impl<D: Descend> RowScan for Nearest<D> {
         }
         while let Some(Reverse(item)) = self.queue.pop() {
             match item.what {
-                What::Read(row) => return Ok(Some(*row)),
+                What::Read(_, true) => return Err(lossy()),
+                What::Read(row, false) => return Ok(Some(*row)),
                 What::Row(candidate) => {
                     let Some(row) = self.read(s, &candidate.found)? else { continue };
                     if !candidate.recheck_order {
                         return Ok(Some(row));
                     }
+                    if self.exact && candidate.found.number.is_some() {
+                        return Err(lossy());
+                    }
+                    // A loose row has no distances yet: whether they are an error is said when its turn comes.
+                    let unknown = self.exact && self.is_lossy(s, &row)?;
                     let distances = self.distances(s, &row)?;
-                    self.push(distances, What::Read(Box::new(row)));
+                    self.push(distances, What::Read(Box::new(row), unknown));
                 }
                 What::Node(visit) => {
                     let reached = self.base.expand(s, &visit);

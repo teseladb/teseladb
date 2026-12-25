@@ -187,3 +187,7 @@ explain (verbose, costs off) select * from (select * from small limit 3) "T x" w
 explain (costs off, format json) select * from (select * from small limit 3) t where v = 1
 %%
 explain (verbose, costs off) select 'a' as "A b", current_date, now()
+%%
+explain (verbose, costs off) select grouping(ss.x) from tiny t cross join lateral (select (select t.x) as x) ss group by ss.x
+%%
+explain (verbose, costs off) select (select grouping(ss.x)) from tiny t cross join lateral (select (select t.x) as x) ss group by ss.x

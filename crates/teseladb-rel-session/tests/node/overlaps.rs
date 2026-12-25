@@ -37,3 +37,39 @@ fn a_key_without_overlaps_takes_no_empty_range() {
     assert_eq!(c.send("insert into d values ('[1,2)', null)"), "[INSERT 0 1]\n");
     assert_eq!(c.send("select count(*) from r"), "count\n1\n[SELECT 1]\n");
 }
+
+/// Without a target every constraint of the table counts, and a row that one refuses is not left there.
+#[test]
+fn a_row_that_an_exclusion_refuses_is_not_added_on_conflict_do_nothing() {
+    let mut c = Client::new();
+    for text in [
+        "create table ex (a int, r int4range, exclude using gist (r with &&))",
+        "create table wo (id int4range, at daterange, u int unique, \
+         constraint k primary key (id, at without overlaps))",
+        "create table pa (a int, r int4range) partition by list (a)",
+        "create table pa1 partition of pa for values in (1)",
+        "alter table pa1 add exclude using gist (r with &&)",
+        "insert into ex values (1, '[1,10)')",
+        "insert into wo values ('[1,2)', '[2000-01-01,2010-01-01)', 1)",
+        "insert into pa values (1, '[1,10)')",
+    ] {
+        let answer = c.send(text);
+        assert!(!answer.contains("ERROR"), "{text}: {answer}");
+    }
+    let year = "'[2005-01-01,2006-01-01)'";
+    for (text, answer) in [
+        ("insert into ex values (2, '[2,3)'), (3, '[20,30)'), (4, '[25,26)')", "[INSERT 0 1]\n"),
+        (
+            &format!(
+                "insert into wo values ('[1,2)', {year}, 2), ('[2,3)', {year}, 1), ('[2,3)', {year}, 3)"
+            ),
+            "[INSERT 0 1]\n",
+        ),
+        ("insert into pa values (1, '[2,3)')", "[INSERT 0 0]\n"),
+    ] {
+        assert_eq!(c.send(&format!("{text} on conflict do nothing")), answer, "{text}");
+    }
+    assert_eq!(c.send("select * from ex"), "a|r\n1|[1,10)\n3|[20,30)\n[SELECT 2]\n");
+    assert_eq!(c.send("select id, u from wo order by u"), "id|u\n[1,2)|1\n[2,3)|3\n[SELECT 2]\n");
+    assert_eq!(c.send("select * from pa"), "a|r\n1|[1,10)\n[SELECT 1]\n");
+}

@@ -29,7 +29,7 @@ pub(super) const TOKEN_PREFIX: &str = "tdbf_";
 /// # Errors
 ///
 /// `UNAUTHENTICATED` for a field of the scheme that does not decode to `user:password` in UTF-8.
-pub(super) fn basic_credentials(request: &Request) -> Option<Result<(String, String), Status>> {
+pub(crate) fn basic_credentials(request: &Request) -> Option<Result<(String, String), Status>> {
     let value = teseladb_rest::api::header(request, "authorization")?;
     let (scheme, encoded) = value.trim().split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") {

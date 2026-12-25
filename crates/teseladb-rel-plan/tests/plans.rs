@@ -7,8 +7,8 @@ use support::analyze::check_analyzed;
 use support::commands;
 use support::explain::check_explained;
 use support::{
-    check_all, check_methods, check_mutable, check_nodes, check_placed, check_placed_texts,
-    check_predicates, check_search, check_statistics,
+    check_all, check_helpers, check_methods, check_mutable, check_nodes, check_odd, check_placed,
+    check_placed_texts, check_predicates, check_search, check_statistics,
 };
 
 #[test]
@@ -77,6 +77,16 @@ fn some_of_the_rows_of_a_table() {
 }
 
 #[test]
+fn a_helper_of_a_user_is_called() {
+    check_helpers(include_str!("plans/helpers.txt"));
+}
+
+#[test]
+fn odd_statistics_are_read() {
+    check_odd(include_str!("plans/odd.txt"));
+}
+
+#[test]
 fn functions_written_in_sql_in_the_from() {
     check_all(include_str!("plans/routines.txt"));
 }
@@ -90,6 +100,21 @@ fn what_the_policies_of_a_table_let_see() {
 fn functions_of_the_catalog_written_in_sql() {
     check_all(include_str!("plans/mutable.txt"));
     check_mutable(include_str!("plans/mutable.txt"));
+}
+
+#[test]
+fn plans_that_the_regression_files_found_different() {
+    check_all(include_str!("plans/found.txt"));
+}
+
+#[test]
+fn conditions_that_an_index_is_of() {
+    check_all(include_str!("plans/indexes.txt"));
+}
+
+#[test]
+fn what_each_node_reads_of_the_others() {
+    check_all(include_str!("plans/refs.txt"));
 }
 
 #[test]
@@ -355,4 +380,9 @@ fn a_wrapper_says_how_it_changes_its_tables() {
 #[test]
 fn the_blocks_and_the_log_are_told() {
     commands::check_usage(include_str!("plans/explain.txt"));
+}
+
+#[test]
+fn a_tablespace_has_its_own_costs_of_a_page() {
+    support::check_tablespaces(include_str!("plans/methods.txt"));
 }

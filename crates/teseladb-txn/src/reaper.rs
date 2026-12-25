@@ -564,7 +564,7 @@ mod tests {
     #[test]
     fn the_rows_of_sql_are_released_with_what_was_undone() {
         let undone = vec![(2, 5)];
-        let sql = Some(Box::new(SqlRecord { undone: undone.clone(), prepared: None }));
+        let sql = Some(Box::new(SqlRecord { undone: undone.clone(), ..SqlRecord::default() }));
         let rec = TxnRecord {
             status: TxnStatus::Committed,
             commit_ts: ts(9),

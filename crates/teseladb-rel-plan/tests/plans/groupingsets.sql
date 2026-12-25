@@ -77,3 +77,11 @@ select x from tiny group by rollup (x)
 select 1 as one from tiny group by grouping sets ((), ())
 %%
 select 1 as one from tiny group by grouping sets ((), (), ()) having random() < 2
+%%
+select grouping(t1.c1), count(*) from (select t2.x as c0, t2.y as c1 from tiny t2 where t2.x in (1, 1, 5) union all select t3.a, t3.id from big t3 where t3.id = 3869) t1 group by grouping sets ((t1.c1, t1.c1), (t1.c1, t1.c0), (t1.c1), ()) having count(*) > 2
+%%
+select k, d, count(*) from (select id, xmin as k, d from keyed) s where d = 1 group by k, d
+%%
+select distinct xmin, d from keyed where d = 1
+%%
+select xmin, d, a from keyed where d = a group by d, xmin, a

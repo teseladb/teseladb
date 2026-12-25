@@ -3,7 +3,7 @@
 
 use teseladb_rel_catalog::acl::{self, AclResult};
 use teseladb_rel_core::ids::{CacheId, pg_language, pg_proc, pg_type};
-use teseladb_rel_core::{SqlError, SqlResult};
+use teseladb_rel_core::{Row, SqlError, SqlResult};
 use teseladb_rel_nodes::hooks::SqlTable;
 use teseladb_rel_nodes::{ACL_EXECUTE, FuncExpr, Node, ParamKind, Query, RTEKind, RangeTblEntry};
 
@@ -11,6 +11,7 @@ use crate::info::{Planner, RootId};
 use crate::util::catalog;
 use crate::util::clauses::{contain_subplans, contain_volatile_functions};
 use crate::util::const_fold::eval_const_expressions;
+use crate::util::helper::{self, Answer, Helper, Request};
 use crate::util::manip::increment_levels;
 use crate::util::walk::{Mutate, mutate_children, mutate_query};
 
@@ -49,11 +50,23 @@ fn inline_in_from(p: &mut Planner<'_>, rte: &RangeTblEntry) -> SqlResult<Option<
     if rte.funcordinality || !can_inline(p, call)? {
         return Ok(None);
     }
-    let Some(read) = p.s.slot::<SqlTable>().0 else { return Ok(None) };
     let row = catalog::function_row(p.s, call.funcid)?;
+    let mut query = None;
+    if let Some(Helper::Called(helper)) = Helper::of_row(p.s, &row)? {
+        let request = Request::InlineInFrom(function.clone());
+        if let Some(Answer::Query(made)) = helper::ask(p.s, Some(p.st), helper, request)? {
+            query = Some(*made);
+        }
+    }
     let name = row.str(pg_proc::PRONAME)?;
     let within = |error: SqlError| error.within(format!("SQL function \"{name}\" during inlining"));
-    let Some(mut query) = read(p.s, function).map_err(within)? else { return Ok(None) };
+    if query.is_none()
+        && is_plain_sql(&row, call)?
+        && let Some(read) = p.s.slot::<SqlTable>().0
+    {
+        query = read(p.s, function).map_err(within)?;
+    }
+    let Some(mut query) = query else { return Ok(None) };
     mutate_query(&mut query, &mut PutArgs { args: &call.args, level: 1 }, 0).map_err(within)?;
     let glob = &mut p.st.glob;
     glob.record_plan_dependency(CacheId::Procoid as i32, call.funcid);
@@ -61,11 +74,8 @@ fn inline_in_from(p: &mut Planner<'_>, rte: &RangeTblEntry) -> SqlResult<Option<
     Ok(Some(query))
 }
 
-/// Whether the call lets its query take its place, whatever the query is.
+/// Whether the call lets a query take its place, whoever makes it.
 fn can_inline(p: &mut Planner<'_>, call: &FuncExpr) -> SqlResult<bool> {
-    if !call.funcretset {
-        return Ok(false);
-    }
     // The query could work out an argument more than once.
     for arg in &call.args {
         if contain_volatile_functions(p.s, arg)? || contain_subplans(arg)? {
@@ -76,11 +86,16 @@ fn can_inline(p: &mut Planner<'_>, call: &FuncExpr) -> SqlResult<bool> {
     if acl::object_check(p.s, functions, call.funcid, user, ACL_EXECUTE)? != AclResult::Ok {
         return Ok(false);
     }
+    Ok(catalog::function_row(p.s, call.funcid)?.get(pg_proc::PROCONFIG).is_none())
+}
+
+/// The part of `inline_sql_function_in_from` that looks at the function: whether it is one of SQL whose query can take its
+/// place.
+fn is_plain_sql(row: &Row, call: &FuncExpr) -> SqlResult<bool> {
     // One that changes while it runs has its own snapshot, and one of `void` would show what it does not give.
-    let row = catalog::function_row(p.s, call.funcid)?;
-    Ok(row.oid(pg_proc::PROLANG)? == pg_language::SQLLANGUAGE_ID
+    Ok(call.funcretset
+        && row.oid(pg_proc::PROLANG)? == pg_language::SQLLANGUAGE_ID
         && row.char(pg_proc::PROKIND)? == pg_proc::PROKIND_FUNCTION
-        && row.get(pg_proc::PROCONFIG).is_none()
         && !row.bool(pg_proc::PROISSTRICT)?
         && row.char(pg_proc::PROVOLATILE)? != pg_proc::PROVOLATILE_VOLATILE
         && row.oid(pg_proc::PRORETTYPE)? != pg_type::VOIDOID

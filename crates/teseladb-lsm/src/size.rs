@@ -42,6 +42,21 @@ impl Lsm {
         memtables + files
     }
 
+    /// About what `[start, end)` takes before it is compressed, for a statement that is being planned: the blocks of the
+    /// files and some of the versions of the memtables, without what a memtable adds to each. It is to know what part of an
+    /// interval another one is, whatever each has in files and in memory: how much it takes on the disk is
+    /// [`Lsm::interval_size`].
+    #[must_use]
+    pub fn interval_about(&self, start: &[u8], end: &[u8]) -> u64 {
+        let block = self.cfg.block_bytes as u64;
+        let memtables: u64 = self.version.memtables.iter().map(|m| m.weigh(start, end)).sum();
+        let files = self
+            .version
+            .files()
+            .filter(|t| t.props.hi.as_slice() >= start && t.props.lo.as_slice() < end);
+        memtables + files.map(|t| t.bytes_within(start, end, block)).sum::<u64>()
+    }
+
     /// The logical keys strictly inside `[start, end)` where a block of a file ends, in order and once each: they cut the
     /// interval in one piece more than they are, each with about the rows of a block, without reading any. The memtables
     /// are not looked at: what they hold falls in the pieces of the files, or in the only one there is without them.

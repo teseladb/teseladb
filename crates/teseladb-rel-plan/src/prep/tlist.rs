@@ -146,7 +146,8 @@ fn missing_value(p: &mut Planner<'_>, root: RootId, column: &Attribute) -> SqlRe
         arg: Some(null),
         resulttype: column.type_oid,
         resulttypmod: -1,
-        resultcollid: column.collation,
+        // The analysis would put it, and here there is none after.
+        resultcollid: Oid::INVALID,
         coercionformat: CoercionForm::CoerceImplicitCast,
         location: -1,
     };

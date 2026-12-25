@@ -52,6 +52,14 @@ pub trait Port {
     /// The settings of the cluster, by the name of their variables and in the order they were written, as they were at some
     /// moment.
     fn settings(&self, at: Moment) -> Vec<(String, String)>;
+    /// The time zone the cluster was created with, which is that of the node that created it.
+    fn zone(&self) -> Option<String> {
+        None
+    }
+    /// The most sessions the node takes at a time, when it was told.
+    fn most_sessions(&self) -> Option<usize> {
+        None
+    }
     /// Changes when the settings are read again.
     fn settings_version(&self) -> u64;
     /// `ALTER SYSTEM`: writes a setting, or takes it out when it has no value; every one of them without a name.

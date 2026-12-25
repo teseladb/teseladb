@@ -12,6 +12,7 @@ use teseladb_rel_nodes::{
     FetchStmt, Node, PlannedStmt,
 };
 
+use teseladb_rel_parse::jumble::identify;
 use teseladb_rel_txn::xact::block;
 
 use super::run::{read_all, rewind};
@@ -69,7 +70,9 @@ pub fn open(
     let wrong = || SqlError::internal("non-SELECT statement in DECLARE CURSOR");
     let Some(Node::Query(query)) = &command.query else { return Err(wrong()) };
     let stages = *s.slot::<Pipeline>();
-    let mut queries = (stages.rewrite)(s, (**query).clone())?;
+    let mut query = (**query).clone();
+    identify(s, &mut query, text)?;
+    let mut queries = (stages.rewrite)(s, query)?;
     let query = match (queries.pop(), queries.is_empty()) {
         (Some(query), true) if query.command_type == CmdType::CmdSelect => query,
         _ => return Err(wrong()),

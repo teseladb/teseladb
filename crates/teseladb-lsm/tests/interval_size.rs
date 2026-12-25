@@ -116,3 +116,35 @@ fn the_bound_is_never_below_the_measured_size() {
     // Nothing of a file outside the interval counts.
     assert!(lsm.interval_size_bound(&[0x02], &[0x03]) < lsm.interval_size_bound(&[0x01], &[0x02]));
 }
+
+#[test]
+fn an_interval_is_told_about_without_going_over_it() {
+    let cfg = LsmConfig { block_bytes: 4 << 10, ..LsmConfig::default() };
+    let mut disk = MemDisk::new();
+    let mut lsm = Lsm::recover(&cfg, &mut disk).unwrap().0;
+    let mut index = 0;
+    let all = (vec![0x01], vec![0x02]);
+    assert_eq!(lsm.interval_about(&all.0, &all.1), 0);
+    // A tenth of the rows, in memory, in files and in both.
+    let check = |lsm: &Lsm, rows: u32| {
+        let whole = lsm.interval_about(&all.0, &all.1);
+        for from in [0, rows / 2, rows - rows / 10] {
+            let part = lsm.interval_about(&key(from), &key(from + rows / 10));
+            assert!((whole / 12..=whole / 8).contains(&part), "{part} of {whole} from {from}");
+        }
+        assert_eq!(lsm.interval_about(&[0x02], &[0x03]), 0);
+    };
+    fill(&mut lsm, 0, 6_000, &mut index);
+    check(&lsm, 6_000);
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    check(&lsm, 6_000);
+    let files = lsm.interval_about(&all.0, &all.1);
+    // The first half is in memory too: it counts as much as in the files, however well these are compressed.
+    fill(&mut lsm, 0, 3_000, &mut index);
+    let both = lsm.interval_about(&all.0, &all.1);
+    let near = |part: u64, of: u64| assert!(part.abs_diff(of) <= of / 5, "{part} for {of}");
+    near(both, files + files / 2);
+    near(lsm.interval_about(&all.0, &key(3_000)), files);
+    near(lsm.interval_about(&key(3_000), &all.1), files / 2);
+}

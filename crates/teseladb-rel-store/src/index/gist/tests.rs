@@ -197,7 +197,7 @@ impl Boxes {
         let (kv, at) = (source.kv(s).unwrap(), source.at(s).unwrap());
         let table = Table::open(s, &rel, &kv, at).unwrap();
         let index = table.indexes.iter().find(|i| i.oid == self.index).unwrap().clone();
-        let reader = Reader { table, kv, at, columns: None };
+        let reader = Reader { table, kv, at, columns: None, division: None };
         tree::merge(&source, s, &reader, &index, Some(1)).unwrap()
     }
 
@@ -317,6 +317,46 @@ fn a_reader_behind_a_merge_still_sees_its_rows() {
     writer.check();
     assert_eq!(reader.merge(), 2);
     writer.check();
+}
+
+/// An index that only has the boxes of its circles does not say how far they are, whether they are in its trees or not yet.
+#[test]
+fn distances_known_more_or_less_are_an_error_without_the_table() {
+    for built in [true, false] {
+        let mut db = Db::with(&MemoryKv::new(), functions());
+        let t = db.table(&[("id", INT4OID), ("p", POINTOID), ("c", CIRCLEOID)], &["id"]);
+        let circle = |x: f64| Datum::from([x, 5.0, 1.0].map(f64::to_le_bytes).concat());
+        let row = |id: i32| {
+            let x = f64::from(id);
+            vec![Some(id.into()), Some(Point { at: [x, 5.0] }.datum()), Some(circle(x))]
+        };
+        let rows: Vec<_> = (1..=20).map(row).collect();
+        if built {
+            db.rows(t, rows.clone());
+        }
+        let points = db.index_of((t, GIST_AM_OID), &[2], &[BOXOID]).unwrap();
+        let circles = db.index_of((t, GIST_AM_OID), &[3], &[BOXOID]).unwrap();
+        if !built {
+            db.rows(t, rows);
+        }
+        let from = Some(Point { at: [0.0, 5.0] }.datum());
+        let of = |index, function, exact_order| {
+            let order = ScanKey { function, ..condition(1, 15, POINTOID, from.clone()) };
+            ScanSpec { order_by: vec![order], exact_order, ..by(index, vec![]) }
+        };
+        db.begin();
+        for exact in [false, true] {
+            let found = db.firsts(t, of(points, f::F_POINT_DISTANCE, exact));
+            assert_eq!(found, (1..=20).collect::<Vec<_>>());
+        }
+        assert_eq!(db.firsts(t, of(circles, f::F_DIST_CPOINT, false)).len(), 20);
+        let error = db.try_scan(t, of(circles, f::F_DIST_CPOINT, true)).unwrap_err();
+        let text = "lossy distance functions are not supported in index-only scans";
+        assert_eq!(
+            (error.message.to_string().as_str(), error.code),
+            (text, states::FEATURE_NOT_SUPPORTED)
+        );
+    }
 }
 
 /// Points, and circles that are far from them, from the nearest.

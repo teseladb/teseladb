@@ -1,0 +1,48 @@
+pg_type	442367	many	2200	10	-1	false	c	C	false	true	,	442365	-	0	442366	record_in	record_out	record_recv	record_send	-	-	-	d	x	false	0	-1	0	0	\N	\N	\N
+pg_type	442374	texts	2200	10	-1	false	c	C	false	true	,	442372	-	0	442373	record_in	record_out	record_recv	record_send	-	-	-	d	x	false	0	-1	0	0	\N	\N	\N
+pg_class	442365	many	2200	442367	0	10	2	442365	0	64	10000	64	0	442368	true	false	p	r	3	0	false	false	false	false	false	true	d	false	0	303287	5	\N	\N	\N
+pg_class	442370	many_unique1	2200	0	0	10	403	442370	0	30	10000	0	0	0	false	false	p	i	1	0	false	false	false	false	false	true	n	false	0	0	0	\N	\N	\N
+pg_class	442371	many_body	2200	0	0	10	403	442371	0	41	10000	0	0	0	false	false	p	i	1	0	false	false	false	false	false	true	n	false	0	0	0	\N	\N	\N
+pg_class	442372	texts	2200	442374	0	10	2	442372	0	1	2	1	0	442375	false	false	p	r	1	0	false	false	false	false	false	true	d	false	0	303291	5	\N	\N	\N
+pg_attribute	442365	body	25	-1	3	-1	0	false	i	x		false	false	false			false	true	0	950	\N	\N	{pg_attver=2918362088}	\N	\N
+pg_attribute	442365	cmax	29	4	-5	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	442365	cmin	29	4	-3	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	442365	ctid	27	6	-1	-1	0	false	s	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	442365	tableoid	26	4	-6	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	442365	unique1	23	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	{pg_attver=2918362088}	\N	\N
+pg_attribute	442365	unique2	23	4	2	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	{pg_attver=2918362088}	\N	\N
+pg_attribute	442365	xmax	28	4	-4	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	442365	xmin	28	4	-2	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	442370	unique1	23	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	442371	body	25	-1	1	-1	0	false	i	x		false	false	false			false	true	0	950	\N	\N	\N	\N	\N
+pg_attribute	442372	cmax	29	4	-5	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	442372	cmin	29	4	-3	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	442372	ctid	27	6	-1	-1	0	false	s	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	442372	f1	25	-1	1	-1	0	false	i	x		false	false	false			false	true	0	100	\N	\N	{pg_attver=2919659808}	\N	\N
+pg_attribute	442372	tableoid	26	4	-6	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	442372	xmax	28	4	-4	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	442372	xmin	28	4	-2	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_index	442370	442365	1	1	true	false	false	false	true	false	true	false	true	true	false	1	0	1978	0	\N	\N
+pg_index	442371	442365	1	1	false	false	false	false	true	false	true	false	true	true	false	3	950	3126	0	\N	\N
+pg_statistic	442365	1	false	0	4	-1	2	3	0	0	0	97	97	0	0	0	0	0	0	0	0	\N	{-0.00054399}	\N	\N	\N	{0,99,199,299,399,499,599,699,799,899,999,1099,1199,1299,1399,1499,1599,1699,1799,1899,1999,2099,2199,2299,2399,2499,2599,2699,2799,2899,2999,3099,3199,3299,3399,3499,3599,3699,3799,3899,3999,4099,4199,4299,4399,4499,4599,4699,4799,4899,4999,5099,5199,5299,5399,5499,5599,5699,5799,5899,5999,6099,6199,6299,6399,6499,6599,6699,6799,6899,6999,7099,7199,7299,7399,7499,7599,7699,7799,7899,7999,8099,8199,8299,8399,8499,8599,8699,8799,8899,8999,9099,9199,9299,9399,9499,9599,9699,9799,9899,9999}	\N	\N	\N	\N
+pg_statistic	442365	2	false	0	4	-1	2	3	0	0	0	97	97	0	0	0	0	0	0	0	0	\N	{1}	\N	\N	\N	{0,99,199,299,399,499,599,699,799,899,999,1099,1199,1299,1399,1499,1599,1699,1799,1899,1999,2099,2199,2299,2399,2499,2599,2699,2799,2899,2999,3099,3199,3299,3399,3499,3599,3699,3799,3899,3999,4099,4199,4299,4399,4499,4599,4699,4799,4899,4999,5099,5199,5299,5399,5499,5599,5699,5799,5899,5999,6099,6199,6299,6399,6499,6599,6699,6799,6899,6999,7099,7199,7299,7399,7499,7599,7699,7799,7899,7999,8099,8199,8299,8399,8499,8599,8699,8799,8899,8999,9099,9199,9299,9399,9499,9599,9699,9799,9899,9999}	\N	\N	\N	\N
+pg_statistic	442365	3	false	0	9	-1	2	3	0	0	0	664	664	0	0	0	950	950	0	0	0	\N	{0.81865406}	\N	\N	\N	{"text 1","text 1087","text 1177","text 1267","text 1357","text 1447","text 1537","text 1627","text 1717","text 1807","text 1898","text 1988","text 2077","text 2167","text 2257","text 2347","text 2437","text 2527","text 2617","text 2707","text 2798","text 2888","text 2978","text 3067","text 3157","text 3247","text 3337","text 3427","text 3517","text 3607","text 3698","text 3788","text 3878","text 3968","text 4057","text 4147","text 4237","text 4327","text 4417","text 4507","text 4598","text 4688","text 4778","text 4868","text 4958","text 5047","text 5137","text 5227","text 5317","text 5407","text 5498","text 5588","text 5678","text 5768","text 5858","text 5948","text 6037","text 6127","text 6217","text 6307","text 6398","text 6488","text 6578","text 6668","text 6758","text 6848","text 6938","text 7027","text 7117","text 7207","text 7298","text 7388","text 7478","text 7568","text 7658","text 7748","text 7838","text 7928","text 8017","text 8107","text 8198","text 8288","text 8378","text 8468","text 8558","text 8648","text 8738","text 8828","text 8918","text 9007","text 9098","text 9188","text 9278","text 9368","text 9458","text 9548","text 9638","text 9728","text 9818","text 9908","text 9999"}	\N	\N	\N	\N
+pg_statistic	442372	1	false	0	11	-1	2	3	0	0	0	664	664	0	0	0	100	100	0	0	0	\N	{1}	\N	\N	\N	{doh!,"hi de ho neighbor"}	\N	\N	\N	\N
+pg_proc	442377	regress_helper	2200	10	13	1	0	0	-	f	false	false	true	false	v	u	1	0	2281	2281	\N	\N	\N	\N	\N	test_support_func	$libdir/regress	\N	\N	\N
+pg_proc	442378	regress_table	2200	10	13	1	0	0	-	f	false	false	true	false	v	u	1	0	2281	2281	\N	\N	\N	\N	\N	test_inline_in_from_support_func	$libdir/regress	\N	\N	\N
+pg_proc	442379	like_helper	2200	10	12	1	0	0	-	f	false	false	true	false	v	u	1	0	2281	2281	\N	\N	\N	\N	\N	textlike_support	\N	\N	\N	\N
+pg_proc	442380	number_helper	2200	10	12	1	0	0	-	f	false	false	true	false	v	u	1	0	2281	2281	\N	\N	\N	\N	\N	window_row_number_support	\N	\N	\N	\N
+pg_proc	442381	series_helper	2200	10	12	1	0	0	-	f	false	false	true	false	v	u	1	0	2281	2281	\N	\N	\N	\N	\N	generate_series_int4_support	\N	\N	\N	\N
+pg_proc	442382	plain_eq	2200	10	12	1	0	0	-	f	false	false	true	false	i	s	2	0	16	23 23	\N	\N	\N	\N	\N	int4eq	\N	\N	\N	\N
+pg_proc	442383	my_eq	2200	10	12	1	0	0	442377	f	false	false	true	false	i	s	2	0	16	23 23	\N	\N	\N	\N	\N	int4eq	\N	\N	\N	\N
+pg_proc	442384	my_series	2200	10	12	1	1000	0	442377	f	false	false	true	true	i	s	2	0	23	23 23	\N	\N	\N	\N	\N	generate_series_int4	\N	\N	\N	\N
+pg_proc	442385	their_series	2200	10	12	1	1000	0	442381	f	false	false	true	true	i	s	2	0	23	23 23	\N	\N	\N	\N	\N	generate_series_int4	\N	\N	\N	\N
+pg_proc	442386	my_like	2200	10	12	1	0	0	442379	f	false	false	true	false	i	s	2	0	16	25 25	\N	\N	\N	\N	\N	textlike	\N	\N	\N	\N
+pg_proc	442387	my_number	2200	10	12	1	0	0	442380	w	false	false	false	false	i	s	0	0	20		\N	\N	\N	\N	\N	window_row_number	\N	\N	\N	\N
+pg_proc	442388	from_table	2200	10	14084	100	1000	0	442378	f	false	false	false	true	s	u	3	0	25	25 25 25	\N	\N	{name,tablename,filter}	\N	\N	begin return query execute format('select %I::text from %I', name, tablename); end	\N	\N	\N	\N
+size	442365	64	10000
+size	442370	30	10000
+size	442371	41	10000
+size	442372	1	2
+ends	442365	1	0	9999
+ends	442365	3	text 1	text 9999

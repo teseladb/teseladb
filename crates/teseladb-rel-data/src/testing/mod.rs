@@ -73,7 +73,7 @@ impl Test {
             spi,
         };
         let guc = s.guc.clone();
-        *s = Session::new(services, Rc::new(table), s.user, s.database);
+        *s = teseladb_rel_testkit::session(services, Rc::new(table), s.user, s.database);
         s.guc = guc;
         teseladb_rel_types::prepare(s);
         crate::prepare(s);

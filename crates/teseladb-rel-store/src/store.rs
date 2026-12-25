@@ -16,10 +16,11 @@ use crate::index::unique;
 use crate::kv::{KvSource, See, account};
 use crate::made;
 use crate::online::at_a_snapshot;
+use crate::scan::division::{self, Division};
 use crate::scan::{self, sample::SampleScan};
 use crate::sequence;
 use crate::size;
-use crate::table::{Table, storage_of};
+use crate::table::{Index, Table, is_system, serves, storage_of};
 use crate::temp::{self, MemoryDisk, Sources, TempDisk};
 
 /// The rows of the tables on the ranges a source gives.
@@ -27,6 +28,8 @@ use crate::temp::{self, MemoryDisk, Sources, TempDisk};
 pub struct RelStore {
     pub(crate) source: Rc<dyn KvSource>,
     disk: Rc<dyn TempDisk>,
+    /// How a table is given out among the sessions that read it together.
+    division: Option<Rc<Division>>,
 }
 
 /// The store of a session, for the functions and the commands that ask for more than [`Store`] has.
@@ -41,7 +44,7 @@ impl RelStore {
 
     /// The same, where what is only of a session goes to a disk when it does not fit in its memory.
     pub fn with_disk(ranges: Rc<dyn KvSource>, disk: Rc<dyn TempDisk>) -> RelStore {
-        RelStore { source: Rc::new(Sources { ranges, disk: disk.clone() }), disk }
+        RelStore { source: Rc::new(Sources { ranges, disk: disk.clone() }), disk, division: None }
     }
 
     /// Leaves the store in a session, whose [`Store`] it is, for [`RelStore::of`].
@@ -68,7 +71,45 @@ impl RelStore {
         let columns = columns.map(|wanted| {
             (1i16..).take(table.rel.desc.len()).map(|n| wanted.contains(&n)).collect()
         });
-        Ok(Reader { table, kv, at, columns })
+        Ok(Reader { table, kv, at, columns, division: self.division.clone() })
+    }
+
+    /// The same, for who reads what the active snapshot sees, with the rows where they are for it.
+    fn seen(
+        &self,
+        s: &mut Session,
+        rel: &Rc<Relation>,
+        columns: Option<&[i16]>,
+    ) -> SqlResult<Reader> {
+        let reader = self.reader(s, rel, columns)?;
+        Ok(match serves::older(s, &reader)? {
+            Some(table) => Reader { table, ..reader },
+            None => reader,
+        })
+    }
+
+    /// The same, for who goes to a row by the place where the snapshot saw it. It fails if it is no longer the one it has.
+    fn placed(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Reader> {
+        let reader = self.reader(s, rel, None)?;
+        if serves::older(s, &reader)?.is_some() { Err(serves::moved()) } else { Ok(reader) }
+    }
+
+    /// Fails if what an index has to work out cannot be, also one where nobody writes yet: `ExecOpenIndices` of the reference
+    /// makes all of them ready.
+    fn check_indexes(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<()> {
+        if is_system(rel) || rel.indexes.is_empty() {
+            return Ok(());
+        }
+        let table = self.reader(s, rel, None)?.table;
+        let waits = |index: &&Rc<Index>| !index.writes && index.computes();
+        table.indexes.iter().filter(waits).try_for_each(|index| index.ready(s).map(|_| ()))
+    }
+
+    /// Who changes rows by their place.
+    fn changer(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Writer> {
+        let writer = self.writer(s, rel)?;
+        self.placed(s, rel)?;
+        Ok(writer)
     }
 
     /// Does something and adds what it read and wrote to what the session has, also when it fails.
@@ -93,6 +134,11 @@ impl RelStore {
     }
 }
 
+/// Says that a statement writes in a catalog, as `CacheInvalidateHeapTuple` does in the reference.
+fn note_catalog(s: &mut Session, rel: &Relation) -> SqlResult<()> {
+    if is_system(rel) { s.catalog().touched(s, rel.oid) } else { Ok(()) }
+}
+
 impl Store for RelStore {
     fn temp_file(&self, s: &mut Session) -> SqlResult<Box<dyn TempFile>> {
         Ok(temp::open(s, self.disk.clone()))
@@ -108,7 +154,7 @@ impl Store for RelStore {
             return Ok(sequence::open(rel.oid, spec.direction));
         }
         self.counted(s, |s| {
-            let reader = self.reader(s, rel, spec.columns.as_deref())?;
+            let reader = self.seen(s, rel, spec.columns.as_deref())?;
             scan::open(s, reader, spec)
         })
     }
@@ -124,7 +170,7 @@ impl Store for RelStore {
             return Ok(None);
         }
         self.counted(s, |s| {
-            let reader = self.reader(s, rel, spec.columns.as_deref())?;
+            let reader = self.seen(s, rel, spec.columns.as_deref())?;
             scan::open_part(s, reader, spec.clone(), part)
         })
     }
@@ -140,7 +186,7 @@ impl Store for RelStore {
             return Ok(None);
         }
         self.counted(s, |s| {
-            let reader = self.reader(s, rel, Some(columns))?;
+            let reader = self.seen(s, rel, Some(columns))?;
             scan::columns::open(reader, columns, part)
         })
     }
@@ -154,7 +200,7 @@ impl Store for RelStore {
         part: (u32, u32),
     ) -> SqlResult<Option<Box<dyn RowScan>>> {
         self.counted(s, |s| {
-            let reader = self.reader(s, rel, spec.columns.as_deref())?;
+            let reader = self.seen(s, rel, spec.columns.as_deref())?;
             scan::pushed::filtered(s, reader, spec, filter, part)
         })
     }
@@ -169,9 +215,29 @@ impl Store for RelStore {
         part: (u32, u32),
     ) -> SqlResult<Option<Box<dyn GroupScan>>> {
         self.counted(s, |s| {
-            let reader = self.reader(s, rel, None)?;
+            let reader = self.seen(s, rel, None)?;
             scan::pushed::groups(s, reader, filter, (by, calls), part)
         })
+    }
+
+    fn divide(
+        &self,
+        s: &mut Session,
+        rel: &Rc<Relation>,
+        nodes: &[Option<u64>],
+    ) -> SqlResult<Option<Vec<u8>>> {
+        if sequence::is_sequence(rel) {
+            return Ok(None);
+        }
+        self.counted(s, |s| {
+            let reader = self.seen(s, rel, None)?;
+            Ok(division::divide(&reader, nodes)?.map(|d| d.encode()))
+        })
+    }
+
+    fn divided(&self, _: &Rc<Relation>, division: &[u8]) -> Option<Rc<dyn Store>> {
+        let division = Some(Rc::new(Division::decode(division)?));
+        Some(Rc::new(RelStore { division, ..self.clone() }))
     }
 
     fn fetch(
@@ -183,7 +249,7 @@ impl Store for RelStore {
         if sequence::is_sequence(rel) {
             return sequence::row(s, rel.oid).map(Some);
         }
-        self.counted(s, |s| self.reader(s, rel, None)?.row(s, split_id(id)?.1))
+        self.counted(s, |s| self.seen(s, rel, None)?.row(s, split_id(id)?.1))
     }
 
     fn fetch_latest(
@@ -192,7 +258,10 @@ impl Store for RelStore {
         rel: &Rc<Relation>,
         id: &RowId,
     ) -> SqlResult<Option<StoredRow>> {
-        self.counted(s, |s| self.reader(s, rel, None)?.seeing(See::Latest).row(s, split_id(id)?.1))
+        self.counted(s, |s| {
+            let reader = self.placed(s, rel)?;
+            reader.seeing(See::Latest).row(s, split_id(id)?.1)
+        })
     }
 
     fn insert(
@@ -202,6 +271,8 @@ impl Store for RelStore {
         row: &Row,
         arbiters: Option<&[Oid]>,
     ) -> SqlResult<WriteOutcome> {
+        note_catalog(s, rel)?;
+        self.check_indexes(s, rel)?;
         self.counted(s, |s| self.writer(s, rel)?.insert(s, row, arbiters.unwrap_or_default()))
     }
 
@@ -213,7 +284,9 @@ impl Store for RelStore {
         row: &Row,
         wait: WaitPolicy,
     ) -> SqlResult<WriteOutcome> {
-        self.counted(s, |s| self.writer(s, rel)?.update(s, id, row, wait))
+        note_catalog(s, rel)?;
+        self.check_indexes(s, rel)?;
+        self.counted(s, |s| self.changer(s, rel)?.update(s, id, row, wait))
     }
 
     fn delete(
@@ -223,7 +296,8 @@ impl Store for RelStore {
         id: &RowId,
         wait: WaitPolicy,
     ) -> SqlResult<WriteOutcome> {
-        self.counted(s, |s| self.writer(s, rel)?.delete(s, id, wait))
+        note_catalog(s, rel)?;
+        self.counted(s, |s| self.changer(s, rel)?.delete(s, id, wait))
     }
 
     fn move_away(
@@ -233,7 +307,7 @@ impl Store for RelStore {
         id: &RowId,
         wait: WaitPolicy,
     ) -> SqlResult<WriteOutcome> {
-        self.counted(s, |s| self.writer(s, rel)?.move_away(s, id, wait))
+        self.counted(s, |s| self.changer(s, rel)?.move_away(s, id, wait))
     }
 
     fn lock(
@@ -244,7 +318,7 @@ impl Store for RelStore {
         lock: RowLock,
         wait: WaitPolicy,
     ) -> SqlResult<WriteOutcome> {
-        self.counted(s, |s| self.writer(s, rel)?.lock(s, id, lock, wait))
+        self.counted(s, |s| self.changer(s, rel)?.lock(s, id, lock, wait))
     }
 
     fn create(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<()> {
@@ -273,6 +347,10 @@ impl Store for RelStore {
         })
     }
 
+    fn index_serves(&self, s: &mut Session, index: &Rc<Relation>) -> SqlResult<bool> {
+        self.counted(s, |s| serves::serves(self, s, index))
+    }
+
     fn placement(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Placement> {
         let stats = size::stats(&self.source, s, rel)?;
         Ok(Placement { leaders: stats.leaders, rows: stats.keys as f64, bytes: stats.bytes })
@@ -287,7 +365,7 @@ impl Store for RelStore {
     ) -> SqlResult<Vec<Option<StoredRow>>> {
         let suffixes =
             ids.iter().map(|id| Ok(split_id(id)?.1.to_vec())).collect::<SqlResult<Vec<_>>>()?;
-        self.counted(s, |s| self.reader(s, rel, columns)?.rows(s, &suffixes))
+        self.counted(s, |s| self.seen(s, rel, columns)?.rows(s, &suffixes))
     }
 
     fn fetch_keys(
@@ -298,7 +376,7 @@ impl Store for RelStore {
         columns: Option<&[i16]>,
     ) -> SqlResult<Option<Vec<Option<StoredRow>>>> {
         self.counted(s, |s| {
-            let reader = self.reader(s, rel, columns)?;
+            let reader = self.seen(s, rel, columns)?;
             let layout = &reader.table.layout;
             // The place in the primary key of each column of the key of the rows, when they are the same ones.
             let place = |attnum: i16| rel.primary_key.iter().position(|c| *c == attnum);
@@ -333,7 +411,7 @@ impl Store for RelStore {
         spec: &SampleSpec,
     ) -> SqlResult<Box<dyn RowScan>> {
         self.counted(s, |s| {
-            let reader = self.reader(s, rel, spec.columns.as_deref())?;
+            let reader = self.seen(s, rel, spec.columns.as_deref())?;
             Ok(Box::new(SampleScan::new(s, reader, method, spec)?) as Box<dyn RowScan>)
         })
     }
@@ -346,7 +424,7 @@ impl Store for RelStore {
         id: &RowId,
     ) -> SqlResult<Option<RowId>> {
         self.counted(s, |s| {
-            let reader = self.reader(s, rel, None)?;
+            let reader = self.placed(s, rel)?;
             unique::check_later(s, &reader, index, id)
         })
     }

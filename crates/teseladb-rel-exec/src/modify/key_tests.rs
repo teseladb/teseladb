@@ -96,6 +96,7 @@ struct Next(Option<Rc<PlannedStmt>>);
 /// Runs a plan as the query of a foreign key. Gives how many rows it changed.
 fn checked(s: &mut Session, plan: Rc<PlannedStmt>, how: CheckRun) -> SqlResult<u64> {
     s.slot::<Pipeline>().parse = |_, _| Ok(vec![RawStmt::default()]);
+    s.slot::<Pipeline>().execute = crate::execute;
     s.slot::<Portals>().keep = |s, _, _, _| Ok(Rc::new(Same(s.slot::<Next>().0.take().unwrap())));
     s.slot::<Next>().0 = Some(Rc::new(PlannedStmt { can_set_tag: true, ..(*plan).clone() }));
     let spi = crate::spi();

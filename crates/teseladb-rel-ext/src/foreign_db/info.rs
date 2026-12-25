@@ -5,7 +5,7 @@ use std::rc::Rc;
 use teseladb_rel_catalog::foreign::{Mapping, Server, Table};
 use teseladb_rel_core::{SqlError, SqlResult};
 use teseladb_rel_nodes::{Bitmapset, JoinType, Node};
-use teseladb_rel_plan::info::rel::UpperRel;
+use teseladb_rel_plan::info::rel::{RelKind, UpperRel};
 use teseladb_rel_plan::info::{Planner, RelId, Relids, RinfoId};
 use teseladb_rel_plan::util::cost::QualCost;
 
@@ -114,6 +114,11 @@ pub fn known(p: &Planner<'_>, rel: RelId) -> Option<Rc<Info>> {
     p.st[rel].wrapper.as_ref()?.private.clone()?.downcast::<Info>().ok()
 }
 
+/// `IS_UPPER_REL`: whether a relation is of a step above the joins, for all the rows or for those of a partition.
+pub fn is_upper(p: &Planner<'_>, rel: RelId) -> bool {
+    matches!(p.st[rel].kind, RelKind::Upper | RelKind::OtherUpper)
+}
+
 /// What is kept of a relation.
 pub fn info(p: &Planner<'_>, rel: RelId) -> SqlResult<Rc<Info>> {
     known(p, rel).ok_or_else(|| SqlError::internal("a foreign relation that was not looked at"))
@@ -138,8 +143,7 @@ pub fn change(p: &mut Planner<'_>, rel: RelId, f: impl FnOnce(&mut Info)) -> Sql
 
 /// The tables a relation reads: a step above the joins does not have its own.
 pub fn scanned(p: &Planner<'_>, rel: RelId) -> SqlResult<Relids> {
-    use teseladb_rel_plan::info::rel::RelKind;
-    if p.st[rel].kind != RelKind::Upper {
+    if !is_upper(p, rel) {
         return Ok(p.st[rel].relids.clone());
     }
     Ok(p.st[info(p, rel)?.outer()?].relids.clone())

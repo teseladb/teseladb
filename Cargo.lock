@@ -17,6 +17,7 @@ dependencies = [
  "teseladb-json",
  "teseladb-mql",
  "teseladb-names",
+ "teseladb-regex",
  "teseladb-search",
  "teseladb-sqltest",
  "teseladb-types",
@@ -352,6 +353,7 @@ dependencies = [
  "teseladb-collation",
  "teseladb-keys",
  "teseladb-names",
+ "teseladb-regex",
 ]
 
 [[package]]
@@ -436,6 +438,10 @@ dependencies = [
  "teseladb-stages",
  "teseladb-types",
 ]
+
+[[package]]
+name = "teseladb-regex"
+version = "0.1.0"
 
 [[package]]
 name = "teseladb-rel-admin"
@@ -568,6 +574,7 @@ dependencies = [
  "teseladb-range",
  "teseladb-rel-catalog",
  "teseladb-rel-core",
+ "teseladb-rel-nodes",
  "teseladb-rel-regress",
  "teseladb-rel-session",
  "teseladb-rel-store",
@@ -613,6 +620,7 @@ dependencies = [
  "teseladb-rel-lang",
  "teseladb-rel-nodes",
  "teseladb-rel-parse",
+ "teseladb-rel-regress",
  "teseladb-rel-store",
  "teseladb-rel-testkit",
  "teseladb-rel-types",
@@ -624,6 +632,9 @@ version = "0.1.0"
 dependencies = [
  "teseladb-rel-catalog",
  "teseladb-rel-core",
+ "teseladb-rel-lang",
+ "teseladb-rel-nodes",
+ "teseladb-rel-plan",
  "teseladb-rel-store",
  "teseladb-rel-types",
 ]
@@ -784,6 +795,7 @@ dependencies = [
  "teseladb-keys",
  "teseladb-mql",
  "teseladb-names",
+ "teseladb-regex",
  "teseladb-types",
 ]
 
@@ -924,8 +936,8 @@ dependencies = [
  "teseladb-bson",
  "teseladb-columns",
  "teseladb-hash",
- "teseladb-mql",
  "teseladb-names",
+ "teseladb-regex",
  "teseladb-sqlfn",
  "teseladb-sqlparse",
  "teseladb-sqlplan",
@@ -940,8 +952,8 @@ dependencies = [
  "teseladb-crypto",
  "teseladb-embed",
  "teseladb-hash",
- "teseladb-mql",
  "teseladb-names",
+ "teseladb-regex",
  "teseladb-sqlparse",
  "teseladb-sqlplan",
  "teseladb-sqltest",

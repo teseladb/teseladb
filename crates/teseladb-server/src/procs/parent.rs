@@ -367,6 +367,16 @@ impl NodeProc {
             && self.ask(&format!("{} {}", super::SQL_READY, timeout.as_millis()), timeout) == "ok 1"
     }
 
+    /// How many times a SQL session of the node stopped waiting for others because the node heard that one of them ended
+    /// ([`Node::rel_woken`]).
+    ///
+    /// [`Node::rel_woken`]: crate::node::Node::rel_woken
+    #[must_use]
+    pub fn rel_woken(&self) -> u64 {
+        let answer = self.ask("rel-woken", ASK);
+        answer.strip_prefix("ok ").and_then(|n| n.parse().ok()).expect("a number")
+    }
+
     fn ask_ready(&self, timeout: Duration) -> bool {
         self.ask(&format!("ready {}", timeout.as_millis()), timeout) == "ok 1"
     }

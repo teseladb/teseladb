@@ -10,6 +10,7 @@ pub mod prepared;
 pub mod sequence;
 pub mod service;
 pub mod shared;
+pub mod size;
 pub mod snapshot;
 mod stall;
 pub mod xact;

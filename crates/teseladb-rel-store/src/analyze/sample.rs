@@ -4,11 +4,11 @@
 use std::rc::Rc;
 
 use teseladb_rel_catalog::foreign::handler_of_table;
+use teseladb_rel_catalog::inherit::all_inheritors;
+use teseladb_rel_catalog::lock;
 use teseladb_rel_core::foreign_sample::{ForeignSample, ForeignSamples, Sampled};
-use teseladb_rel_core::ids::{pg_class, pg_inherits};
-use teseladb_rel_core::{
-    Datum, HashSet, Oid, Relation, Row, Session, SqlError, SqlResult, TupleDesc,
-};
+use teseladb_rel_core::ids::pg_class;
+use teseladb_rel_core::{Datum, Oid, Relation, Row, Session, SqlError, SqlResult, TupleDesc};
 
 use teseladb_rel_nodes::{Flow, Node, Visitor};
 
@@ -159,28 +159,6 @@ pub fn take_foreign(
     Ok((rows, total))
 }
 
-/// The tables that inherit from one, itself first, each one before those that inherit from it.
-pub fn find_all_inheritors(s: &mut Session, relation: Oid) -> SqlResult<Vec<Oid>> {
-    let mut out = vec![relation];
-    let mut seen: HashSet<Oid> = HashSet::default();
-    seen.insert(relation);
-    let mut next = 0;
-    while let Some(parent) = out.get(next).copied() {
-        next += 1;
-        let filter = [(pg_inherits::INHPARENT, parent.into())];
-        let catalog = s.catalog();
-        let mut children = Vec::new();
-        for row in catalog.scan(s, pg_inherits::INHERITS_RELATION_ID, &filter)? {
-            if !row.need(pg_inherits::INHDETACHPENDING)?.as_bool()? {
-                children.push(row.oid(pg_inherits::INHRELID)?);
-            }
-        }
-        children.sort_unstable();
-        out.extend(children.into_iter().filter(|child| seen.insert(*child)));
-    }
-    Ok(out)
-}
-
 /// For each column of a parent, the one of a child with its name; `None` when they are in the same places.
 fn by_name(child: &TupleDesc, parent: &TupleDesc) -> SqlResult<Option<Vec<Option<usize>>>> {
     let mut places = Vec::with_capacity(parent.attributes.len());
@@ -216,7 +194,7 @@ pub fn take_inherited(
     wanted: &Wanted,
     tells: bool,
 ) -> SqlResult<Option<Sample>> {
-    let tables = find_all_inheritors(s, rel.oid)?;
+    let tables = all_inheritors(s, rel.oid, lock::ACCESS_SHARE)?;
     if tables.len() < 2 {
         // It had one that is no longer there. This command has already changed its row of the catalog.
         s.txn().command_counter_increment(s)?;
@@ -227,7 +205,7 @@ pub fn take_inherited(
     }
     let source = RelStore::of(s)?.source;
     let mut children = Vec::new();
-    for table in tables {
+    for (table, _) in tables {
         let child = s.relation(table)?;
         if matches!(child.kind, pg_class::RELKIND_RELATION | pg_class::RELKIND_MATVIEW) {
             let size = pages(&source, s, &child)? as f64;

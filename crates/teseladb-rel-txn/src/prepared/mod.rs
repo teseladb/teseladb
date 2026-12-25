@@ -14,6 +14,7 @@ use teseladb_rel_core::{Session, SqlError, SqlResult, states};
 use teseladb_types::{DecodeError, Decoder, Encoder};
 
 use crate::client::Client;
+use crate::client::attempt::busy;
 use crate::client::ids::{txn_id, xid_of};
 use crate::locks::node::{NodeAsk, Owner, PREPARED};
 use crate::locks::{Object, codec};
@@ -154,12 +155,29 @@ pub(crate) fn prepare(txns: &Txns, s: &mut Session, gid: &str) -> SqlResult<()> 
         database: s.database.0,
         at: functions::timestamp(txns.cluster().now()),
         state,
+        next: 0,
     };
     client.borrow_mut().leave_prepared(prepared)?;
     // Every node has them, the weak ones too: they have to outlive this one. The session has them until then.
     let owner = owner(xid);
     for (object, mode) in locks {
         txns.cluster().lock(NodeAsk::Note { owner, object, mode }, true)?;
+    }
+    Ok(())
+}
+
+fn run_ends(
+    s: &mut Session,
+    kinds: &[(String, Vec<u8>)],
+    commit: bool,
+    ends: &[(&str, PreparedEnd)],
+) -> SqlResult<()> {
+    for (kind, bytes) in kinds {
+        let end = ends.iter().find(|(k, _)| k == kind).map(|(_, end)| end);
+        let end = end.ok_or_else(|| {
+            SqlError::internal(format!("nobody ends the {kind} of a prepared transaction"))
+        })?;
+        end(s, bytes, commit)?;
     }
     Ok(())
 }
@@ -176,8 +194,11 @@ pub(crate) fn finish(
         let message = format!("prepared transaction with identifier \"{gid}\" does not exist");
         SqlError::new(states::UNDEFINED_OBJECT, message)
     };
-    let client = Client::new(txns.cluster().clone());
+    let mut client = Client::new(txns.cluster().clone());
     let record = client.prepared_as(gid)?.ok_or_else(missing)?;
+    if client.is_busy(&record) {
+        return Err(busy(gid));
+    }
     let prepared = record.sql.as_ref().and_then(|r| r.prepared.as_ref()).ok_or_else(missing)?;
     if s.user.0 != prepared.owner && !functions::is_superuser(s)? {
         let message = "permission denied to finish prepared transaction";
@@ -188,15 +209,32 @@ pub(crate) fn finish(
         let hint = "Connect to the database where the transaction was prepared to finish it.";
         return Err(unsupported("prepared transaction belongs to another database").hint(hint));
     }
-    for (kind, bytes) in kept(&prepared.state)?.kinds {
-        let end = ends.iter().find(|(k, _)| *k == kind).map(|(_, end)| end);
-        let end = end.ok_or_else(|| {
-            SqlError::internal(format!("nobody ends the {kind} of a prepared transaction"))
-        })?;
-        end(s, &bytes, commit)?;
+    let kinds = kept(&prepared.state)?.kinds;
+    if commit && !kinds.is_empty() {
+        // What they write is of the prepared transaction, which commits it with the rest.
+        let Some(mut attempt) = Client::resume(txns.cluster(), &record)? else {
+            return Err(if client.prepared_as(gid)?.is_some() { busy(gid) } else { missing() });
+        };
+        let own = txns.client(s)?;
+        own.borrow_mut().exchange(&mut attempt);
+        let done = run_ends(s, &kinds, commit, ends);
+        own.borrow_mut().exchange(&mut attempt);
+        client = attempt;
+        if let Err(e) = done {
+            client.give_up();
+            return Err(e);
+        }
+    } else {
+        run_ends(s, &kinds, commit, ends)?;
     }
-    if !client.end_prepared(&record, commit)? {
-        return Err(missing());
+    match client.end_prepared(&record, commit) {
+        Ok(true) => {}
+        Ok(false) => {
+            client.give_up();
+            return Err(if client.prepared_as(gid)?.is_some() { busy(gid) } else { missing() });
+        }
+        // It may have committed: whoever tries again finds out by its record.
+        Err(e) => return Err(e),
     }
     if let Some(xid) = xid_of(record.txn) {
         txns.cluster().unlock(NodeAsk::LeaveAll { session: owner(xid).session }, true);

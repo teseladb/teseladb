@@ -10,7 +10,7 @@ use teseladb_rel_nodes::{
     Bitmapset, INDEX_VAR, IndexOnlyScan, IndexScan, Node, Scan, ScanDirection,
 };
 
-use super::index_keys::IndexKeys;
+use super::index_keys::{IndexKeys, check_serves};
 use super::lookup_join::Together;
 use super::scan::{Rows, ScanNode, Wanted, place_of, wanted_columns};
 use super::{ExecNode, Place};
@@ -22,13 +22,17 @@ use crate::typing::{need, target, target_desc};
 /// A scan by an index.
 struct ByIndex {
     rel: Rc<Relation>,
-    index: Oid,
+    index: Rc<Relation>,
+    /// Whether the index is known to have what the snapshot sees.
+    serves: bool,
     keys: IndexKeys,
     order: IndexKeys,
     /// Whether the plan reads the index from its end.
     backward: bool,
     columns: Option<Vec<i16>>,
     index_only: bool,
+    /// Whether the distances of the index have to be exact.
+    exact_order: bool,
     limit: u64,
     scan: Option<Box<dyn RowScan>>,
     /// The only row, when it was found with others.
@@ -59,12 +63,14 @@ impl ByIndex {
         let together = Together::new(s, &rel, &of)?;
         Ok(ByIndex {
             rel,
-            index,
             keys: IndexKeys::new(s, es, &of, quals)?,
             order: IndexKeys::ordering(s, es, &of, order)?,
+            index: of,
+            serves: false,
             backward: direction == ScanDirection::BackwardScanDirection,
             columns: None,
             index_only: false,
+            exact_order: false,
             limit: 0,
             scan: None,
             one: None,
@@ -83,6 +89,10 @@ impl ByIndex {
         let keys = self.keys.values(s, es)?;
         self.empty = keys.is_none();
         let Some(keys) = keys else { return Ok(()) };
+        if !self.serves {
+            check_serves(s, &self.index)?;
+            self.serves = true;
+        }
         self.searches += 1;
         self.one = self.together.take(s, &self.rel, &keys, self.columns.as_deref())?;
         if self.one.is_some() {
@@ -94,12 +104,13 @@ impl ByIndex {
             return scan.rescan(s, Some(keys));
         }
         let spec = ScanSpec {
-            index: Some(self.index),
+            index: Some(self.index.oid),
             keys,
             order_by: self.order.order(s, es)?,
             direction,
             columns: self.columns.clone(),
             index_only: self.index_only,
+            exact_order: self.exact_order,
             limit: self.limit,
         };
         self.scan = Some(self.share.open(s, &self.rel, spec)?);
@@ -287,6 +298,7 @@ pub(super) fn index_only(
     }
     by.index_only = used.iter().all(|c| matches!(c, Node::Var(_) | Node::Null));
     by.columns = Wanted::of(n.scan.scanrelid as i32, &[&used]).columns();
+    by.exact_order = !n.indexorderby.is_empty();
     let env = Env { scan: Some(by.rel.desc.clone()), ..Env::new(es) };
     let null = teseladb_rel_nodes::Const::default().into();
     let list: Vec<_> = used.iter().map(|c| if *c == Node::Null { &null } else { c }).collect();

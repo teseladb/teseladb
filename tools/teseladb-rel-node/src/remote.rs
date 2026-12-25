@@ -1,6 +1,7 @@
 //! The cluster as a session sees it from its thread. The ranges are of the thread of the node ([`run`]), which does what
 //! the sessions ask while they wait.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -53,6 +54,8 @@ pub struct Line {
     pub events: Sender<Event>,
     /// The wall clock of the node, in milliseconds.
     pub wall: Arc<AtomicU64>,
+    /// How many times a transaction ended or a lock was released.
+    pub ended: Arc<AtomicU64>,
 }
 
 impl Line {
@@ -64,7 +67,12 @@ impl Line {
     pub fn seat(&self, watch: Rc<dyn Watch>) -> Remote {
         let (out, back) = channel();
         self.events.send(Event::Enter(out)).expect("the node goes on");
-        Remote { line: self.clone(), session: back.recv().expect("the node goes on"), watch }
+        Remote {
+            line: self.clone(),
+            session: back.recv().expect("the node goes on"),
+            watch,
+            seen: Cell::new(0),
+        }
     }
 }
 
@@ -76,6 +84,8 @@ pub trait Watch {
     fn told(&self) -> Vec<SessionView> {
         Vec::new()
     }
+    /// It waits for something, or no longer does.
+    fn waiting(&self, _: Option<Wait>) {}
 }
 
 /// Nothing stops it.
@@ -92,6 +102,8 @@ pub struct Remote {
     line: Line,
     session: u64,
     watch: Rc<dyn Watch>,
+    /// How many had ended when it looked last.
+    seen: Cell<u64>,
 }
 
 impl Remote {
@@ -229,6 +241,7 @@ impl Cluster for Remote {
     }
     fn end_xid(&self, xid: u64, at: Hlc) {
         self.job(move |c| c.end_xid(xid, at));
+        self.line.ended.fetch_add(1, Ordering::AcqRel);
     }
     fn committed(&self, xid: u64, at: Hlc) {
         self.job(move |c| c.committed(xid, at));
@@ -264,11 +277,13 @@ impl Cluster for Remote {
     }
     fn unlock(&self, ask: NodeAsk, everywhere: bool) {
         self.job(move |c| c.unlock(ask, everywhere));
+        self.line.ended.fetch_add(1, Ordering::AcqRel);
     }
     fn locks(&self) -> SqlResult<Vec<(Object, Owner, u8)>> {
         self.job(Cluster::locks)
     }
     fn waiting(&self, wait: Option<Wait>) {
+        self.watch.waiting(wait.clone());
         self.job(move |c| c.waiting(wait));
     }
     fn sessions(&self) -> SqlResult<Vec<SessionView>> {
@@ -288,6 +303,17 @@ impl Cluster for Remote {
         loop {
             self.watch.check()?;
             if self.line.wall() >= until {
+                return Ok(());
+            }
+            std::thread::sleep(TICK);
+        }
+    }
+    fn rest_ms(&self, ms: u64) -> SqlResult<()> {
+        let until = self.line.wall() + ms;
+        loop {
+            self.watch.check()?;
+            let ended = self.line.ended.load(Ordering::Acquire);
+            if self.seen.replace(ended) != ended || self.line.wall() >= until {
                 return Ok(());
             }
             std::thread::sleep(TICK);

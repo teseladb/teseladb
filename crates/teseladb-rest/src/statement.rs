@@ -15,7 +15,7 @@ use teseladb_wire::commands::sql::{ARROW_BYTES, ARROW_FIELD, CURSOR_COLLECTION, 
 use teseladb_wire::error::{
     BAD_VALUE, COMMAND_NOT_SUPPORTED, CURSOR_NOT_FOUND, Code, CommandError, DUPLICATE_KEY,
     FAILED_TO_PARSE, INTERNAL_ERROR, INTERRUPTED, MAX_TIME_MS_EXPIRED, NAMESPACE_NOT_FOUND,
-    TYPE_MISMATCH, UNAUTHORIZED, WRITE_CONFLICT,
+    RETRYABLE_WRITE_ERROR, TYPE_MISMATCH, UNAUTHORIZED, WRITE_CONFLICT,
 };
 
 /// The field of a statement that may not write.
@@ -422,6 +422,10 @@ pub struct Wrong<'a> {
     pub position: Option<u32>,
 }
 
+/// The codes of a node that takes no session now, as it starts, stops or has too many. Nothing ran: another try may go
+/// well.
+const NOT_NOW: [&str; 2] = ["57P03", "53300"];
+
 /// The code of a command for one of SQL.
 fn code(state: &str) -> Code {
     match state {
@@ -446,6 +450,9 @@ impl From<Wrong<'_>> for CommandError {
     fn from(of: Wrong<'_>) -> CommandError {
         let mut e = CommandError::new(code(of.state), of.message);
         e.extra.push("sqlState", of.state);
+        if NOT_NOW.contains(&of.state) {
+            e = e.with_label(RETRYABLE_WRITE_ERROR);
+        }
         for (name, text) in [("detail", of.detail), ("hint", of.hint)] {
             if let Some(text) = text {
                 e.extra.push(name, text);
@@ -512,6 +519,16 @@ mod tests {
         ] {
             assert!(Order::read(&d(wrong)).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn a_node_that_takes_no_session_can_be_asked_again() {
+        let status = |state| {
+            let wrong = Wrong { state, message: "sorry", ..Wrong::default() };
+            crate::problem::status(&CommandError::from(wrong))
+        };
+        assert_eq!(["57P03", "53300"].map(status), [503, 503]);
+        assert_eq!(status("53200"), 400);
     }
 
     #[test]

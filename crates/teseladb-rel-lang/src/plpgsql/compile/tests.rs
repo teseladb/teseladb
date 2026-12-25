@@ -37,6 +37,30 @@ fn a_function_is_compiled_once_until_it_is_defined_again() {
     assert_eq!((first.action.body.len(), second.action.body.len()), (1, 2));
 }
 
+/// The first call runs what `CREATE FUNCTION` compiled, whose name does not follow the path of the call.
+#[test]
+fn a_call_finds_what_the_definition_compiled() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    let arguments =
+        &[("a", pg_type::ANYELEMENTOID, PROARGMODE_IN), ("b", pg_type::INT8OID, PROARGMODE_IN)];
+    let result = pg_type::ANYELEMENTOID;
+    let oid =
+        Definition { arguments, result, body: "begin end", ..Definition::default() }.create(s);
+    check(s, oid, TriggerKind::Not).unwrap();
+    let kept = |s: &mut Session| s.slot::<Compiled>().0.len();
+    let mut call = |of: Oid| {
+        let (arguments, result) = (vec![of, pg_type::INT8OID], of);
+        function(s, CallShape { arguments, result, ..shape(oid) }).unwrap();
+        kept(s)
+    };
+    assert_eq!((call(pg_type::INT4OID), call(pg_type::TEXTOID)), (1, 2));
+    let result = pg_type::TRIGGEROID;
+    let oid = Definition { result, body: "begin end", ..Definition::default() }.create(s);
+    check(s, oid, TriggerKind::Row).unwrap();
+    assert_eq!(kept(s), 2);
+}
+
 #[test]
 fn the_types_of_a_call_are_of_its_own_function() {
     let mut kit = kit();

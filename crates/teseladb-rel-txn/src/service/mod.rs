@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use teseladb_range::rows::sequence::State;
+use teseladb_rel_core::commands::Commands;
 use teseladb_rel_core::error::Severity;
 use teseladb_rel_core::services::{
     EndHook, Isolation, PreparedEnd, SchemaInUse, Snapshot, TxnModes, WaitPolicy,
@@ -380,6 +381,7 @@ impl Txn for Txns {
             Client::pair(&tx.client, a.client());
         }
         state.tx = Some(tx);
+        *s.slot::<Commands>() = Commands::default();
         Ok(())
     }
 
@@ -518,9 +520,12 @@ impl Txn for Txns {
     }
 
     fn command_counter_increment(&self, s: &mut Session) -> SqlResult<()> {
-        let tx = tx(s)?;
-        let mut client = tx.client.borrow_mut();
+        let client = tx(s)?.client.clone();
+        let mut client = client.borrow_mut();
         client.orders.advance();
+        let xid = client.xid_if_any().unwrap_or(0);
+        s.slot::<Commands>().advance(xid, client.orders.seen());
+        let tx = tx(s)?;
         // What a statement runs inside comes before: the check of a key has its own error.
         if !tx.active.is_empty() {
             return Ok(());
@@ -662,6 +667,7 @@ impl Txn for Txns {
 
     fn share(&self, s: &mut Session) -> SqlResult<Option<Vec<u8>>> {
         let snap = self.active(s)?;
+        let commands = s.slot::<Commands>().clone();
         let tx = tx(s)?;
         let mut client = tx.client.borrow_mut();
         // What others read for a SERIALIZABLE one would not be validated with what it read.
@@ -676,6 +682,7 @@ impl Txn for Txns {
             undone: client.orders.undone().clone(),
             keeps_mark: tx.isolation == Isolation::RepeatableRead,
             tables: tx.tables.all(),
+            commands,
         };
         Ok(Some(shared.encode()))
     }
@@ -685,6 +692,7 @@ impl Txn for Txns {
             SqlError::internal(format!("the transaction of a parallel query: {e:?}"))
         })?;
         self.begin(s, shared.isolation(), true, false)?;
+        *s.slot::<Commands>() = shared.commands;
         let orders = Orders::up_to(shared.order, shared.undone);
         let tx = tx(s)?;
         *tx.client.borrow_mut() = Client::reader(self.cluster.clone(), shared.xid, orders);

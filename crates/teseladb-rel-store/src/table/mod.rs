@@ -5,6 +5,7 @@
 
 mod index;
 mod layout;
+pub(crate) mod serves;
 pub mod version;
 
 use std::rc::Rc;
@@ -18,7 +19,9 @@ use crate::kv::{KvHandle, ReadAt};
 use crate::row::{Column, RowFormat};
 use crate::temp::own;
 
-pub use index::{Entry, Index, Method, ROW_IN_KEY, entry_row, is_entry, nodes, payload_row};
+pub use index::{
+    Entry, Index, Method, ROW_IN_KEY, entry_row, is_entry, nodes, payload_row, prepared,
+};
 pub use layout::{KeyPart, Layout, MOVED};
 
 /// The schema of the catalogs.
@@ -71,8 +74,13 @@ pub fn space_of(s: &mut Session, rel: &Relation) -> SqlResult<TableSpace> {
 
 /// The number of the storage of a relation: `relfilenode`, or its identifier when it has none.
 pub fn storage_of(rel: &Relation) -> SqlResult<Oid> {
-    let node = rel.row.get(pg_class::RELFILENODE).map(|v| v.as_oid()).transpose()?;
-    Ok(node.filter(|n| n.is_valid()).unwrap_or(rel.oid))
+    storage_in(&rel.row, rel.oid)
+}
+
+/// The same, from the row of the relation.
+fn storage_in(row: &Row, oid: Oid) -> SqlResult<Oid> {
+    let node = row.get(pg_class::RELFILENODE).map(|v| v.as_oid()).transpose()?;
+    Ok(node.filter(|n| n.is_valid()).unwrap_or(oid))
 }
 
 /// Forgets the tables open, after changing how one is laid out.

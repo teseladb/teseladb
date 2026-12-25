@@ -27,6 +27,8 @@ const STACK: usize = 64 << 20;
 const FIRST_OWN: u32 = 16_384;
 const TABLES: &str = include_str!("../plans/tables.txt");
 const METHODS: &str = include_str!("../plans/vector_tables.txt");
+const HELPERS: &str = include_str!("../plans/helper_tables.txt");
+const ODD: &str = include_str!("../plans/odd_tables.txt");
 const STATISTICS: &str = include_str!("../plans/stats_tables.txt");
 /// The functions the reference made the method of the searches with, as their rows in the catalogs say them, and ours.
 const SEARCHES: [[&str; 2]; 2] =
@@ -39,6 +41,7 @@ fn functions() -> FnTable {
     teseladb_rel_data::register(&mut table);
     teseladb_rel_store::register(&mut table);
     table.add(teseladb_rel_plan::selfuncs::FUNCTIONS);
+    teseladb_rel_regress::register(&mut table);
     for extension in teseladb_rel_ext::EXTENSIONS {
         match extension.name {
             "vector" => table.add_extension(extension),
@@ -193,6 +196,16 @@ pub fn check_statistics(cases: &'static str) {
     check_over(STATISTICS, cases);
 }
 
+/// The same with functions whose helpers are of a user.
+pub fn check_helpers(cases: &'static str) {
+    check_over(HELPERS, cases);
+}
+
+/// The same with the tables whose statistics are out of the ordinary.
+pub fn check_odd(cases: &'static str) {
+    check_over(ODD, cases);
+}
+
 /// The same with the tables of the access methods of the extensions.
 pub fn check_methods(cases: &'static str) {
     check_over(METHODS, cases);
@@ -311,4 +324,37 @@ fn on_a_thread(run: impl FnOnce() + Send + 'static) {
 /// An identifier as the files have it.
 fn oid(text: &str) -> Oid {
     Oid(text.parse().expect("an identifier"))
+}
+
+/// Checks that a table and its indexes of a tablespace with its own costs of a page cost what they do with those costs for all.
+pub fn check_tablespaces(cases: &'static str) {
+    on_a_thread(move || {
+        let moved: Vec<String> = TABLES
+            .lines()
+            .map(|line| {
+                let mut fields: Vec<&str> = line.split('\t').collect();
+                if fields[0] == "pg_class" {
+                    assert_eq!(fields[9], "0", "the tablespace of the database");
+                    fields[9] = "90000";
+                }
+                fields.join("\t")
+            })
+            .collect();
+        let space = "pg_tablespace\t90000\tslow\t10\t\\N\t{random_page_cost=9,seq_page_cost=3}";
+        let mut there = kit(&format!("{}\n{space}\n", moved.join("\n")));
+        let mut here = kit(TABLES);
+        here.session.guc.set("random_page_cost", "9");
+        here.session.guc.set("seq_page_cost", "3");
+        let statements = [
+            "select * from found where k = 7",
+            "select * from found where t = 'k7'",
+            "select * from found where tags @> array[7]",
+            "select * from found where k > 7",
+        ];
+        for named in statements {
+            let case = case_of(cases, named);
+            let plan = |kit: &mut Kit| outline(&Tree::read(&to_text(&plan_of(kit, case))));
+            assert_eq!(plan(&mut there), plan(&mut here), "{named}");
+        }
+    });
 }

@@ -1958,6 +1958,13 @@ impl Node {
         self.rel.as_ref().map(|r| r.addrs().to_vec()).unwrap_or_default()
     }
 
+    /// How many times a SQL session of this node stopped waiting for others because the node heard that one of them ended
+    /// (033), and not because it looked.
+    #[must_use]
+    pub fn rel_woken(&self) -> u64 {
+        self.rel.as_ref().map_or(0, crate::node_ports::RelListener::woken)
+    }
+
     /// The addresses the port of the BI tools listens on; none if the node did not open it.
     pub fn sql_addrs(&self) -> Vec<SocketAddr> {
         self.sql.as_ref().map(|s| s.addrs().to_vec()).unwrap_or_default()

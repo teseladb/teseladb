@@ -2,17 +2,16 @@
 //! costs, by its conditions, and what is common to every method.
 
 use teseladb_rel_core::ids::pg_statistic;
-use teseladb_rel_core::{Oid, SqlError, SqlResult};
+use teseladb_rel_core::{CacheId, Datum, Oid, Row, SqlError, SqlResult};
 use teseladb_rel_nodes::{Node, NullTestType};
 
 use super::clausesel::{Within, index_selectivity};
-use super::cost::{IndexCost, cpu_index_tuple_cost, index_pages_fetched, random_page_cost};
+use super::cost::{IndexCost, cpu_index_tuple_cost, index_pages_fetched, page_costs};
 use crate::info::path::IndexClause;
 use crate::info::rel::IndexOptInfo;
-use crate::info::target::entry;
 use crate::info::{Planner, RelId, RinfoId, RootId};
 use crate::selfuncs::scalar::DEFAULT_RANGE_INEQ_SEL;
-use crate::selfuncs::variable::{VariableStats, examine_variable, num_distinct};
+use crate::selfuncs::variable::{VariableStats, num_distinct};
 use crate::stats::slot::{SLOT_NUMBERS, stats_slot};
 use crate::util::cost::{cost_qual_eval, cpu_operator_cost, estimate_array_length};
 use crate::util::opfamily::{EQUAL, LESS, strategy_in};
@@ -56,25 +55,38 @@ fn order_operands_cost(p: &mut Planner<'_>, root: RootId, orderbys: &[Node]) -> 
     Ok(total)
 }
 
-/// What is known of a column of the index: `examine_indexcol_variable`.
+/// What is known of a column of the index: `examine_indexcol_variable`. That a column has no repeated values is not
+/// looked at, and an expression has no relation unless a column before it was looked at too (`rel`), as in the reference.
 fn column_stats(
     p: &mut Planner<'_>,
     root: RootId,
     index: &IndexOptInfo,
     column: usize,
+    (table, rel): (RelId, &mut Option<RelId>),
 ) -> SqlResult<VariableStats> {
-    let expr = index.indextlist.get(column).and_then(entry).and_then(|e| e.expr.clone());
-    let expr = expr.ok_or_else(|| SqlError::internal("wrong number of index expressions"))?;
-    examine_variable(p, root, &expr, 0)
+    let key = match index.indexkeys[column] {
+        0 => [index.indexoid.into(), Datum::Int2(column as i16 + 1), false.into()],
+        attno => {
+            let entry = p.st[root].rte(p.st[table].relid)?;
+            *rel = Some(table);
+            [entry.relid.into(), attno.into(), entry.inh.into()]
+        }
+    };
+    Ok(VariableStats {
+        var: Node::Null,
+        rel: *rel,
+        stats: p.s.lookup(CacheId::Statrelattinh, &key)?,
+        vartype: Oid::INVALID,
+        atttype: Oid::INVALID,
+        atttypmod: -1,
+        isunique: false,
+        acl_ok: false,
+    })
 }
 
 /// `btcost_correlation`: how alike the order of the index and that of the table are.
-fn correlation(
-    p: &mut Planner<'_>,
-    index: &IndexOptInfo,
-    vardata: &VariableStats,
-) -> SqlResult<f64> {
-    let Some(row) = &vardata.stats else { return Ok(0.0) };
+fn correlation(p: &mut Planner<'_>, index: &IndexOptInfo, stats: Option<&Row>) -> SqlResult<f64> {
+    let Some(row) = stats else { return Ok(0.0) };
     let of = index.opcintype[0];
     let less = opfamily_member(p.s, index.opfamily[0], of, of, LESS)?;
     if !less.is_valid() {
@@ -154,8 +166,8 @@ pub(super) fn btree_cost(
     }
     cost.startup += descent;
     cost.total += scans * descent;
-    let vardata = column_stats(p, root, index, 0)?;
-    cost.correlation = correlation(p, index, &vardata)?;
+    let first = column_stats(p, root, index, 0, (rel, &mut None))?;
+    cost.correlation = correlation(p, index, first.stats.as_deref())?;
     Ok(cost)
 }
 
@@ -204,7 +216,7 @@ pub(super) fn generic_cost(
     } else {
         1.0
     };
-    let page_cost = random_page_cost(p.s);
+    let (page_cost, _) = page_costs(p, index.reltablespace)?;
     let every = scans * of.loop_count;
     let io = if every > 1.0 {
         let fetched = index_pages_fetched(p, root, pages * every, index.pages, index.pages);
@@ -239,6 +251,7 @@ fn find_bounds(
     };
     // Those of a column that is not `=`: the columns after it are looked for in each of its values.
     let mut skipped: Vec<RinfoId> = Vec::new();
+    let mut seen = None;
     for clause in clauses {
         if b.column < clause.indexcol {
             if b.found_rows {
@@ -252,7 +265,8 @@ fn find_bounds(
             b.equal = false;
             while b.column < clause.indexcol {
                 b.found_array = true;
-                let Some(values) = values_to_skip(p, root, rel, index, b.column, &skipped)? else {
+                let known = column_stats(p, root, index, b.column, (rel, &mut seen))?;
+                let Some(values) = values_to_skip(p, root, rel, index, &known, &skipped)? else {
                     b.scans = before;
                     break;
                 };
@@ -284,11 +298,10 @@ fn values_to_skip(
     root: RootId,
     rel: RelId,
     index: &IndexOptInfo,
-    column: usize,
+    column: &VariableStats,
     quals: &[RinfoId],
 ) -> SqlResult<Option<f64>> {
-    let vardata = column_stats(p, root, index, column)?;
-    let (distinct, is_default) = num_distinct(p, &vardata)?;
+    let (distinct, is_default) = num_distinct(p, column)?;
     if is_default {
         return Ok(None);
     }

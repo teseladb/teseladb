@@ -360,6 +360,47 @@ fn an_index_leaves_how_many_rows_its_table_has() {
     [("n", 1200), ("n_c", 500)].iter().for_each(|of| check(&mut c, *of));
 }
 
+/// The details are those of the reference for the same commands. Whoever cannot read the key is not told it.
+#[test]
+fn an_index_that_cannot_be_made_says_the_keys_that_its_owner_can_read() {
+    let mut c = Client::new();
+    let made = [
+        "create role o",
+        "create table x (a int, c circle)",
+        "insert into x values (1, '<(1,1),2>'), (1, '<(1,1),3>'), (2, null)",
+        "grant all on schema public to o",
+        "alter table x owner to o",
+    ];
+    for text in made {
+        let said = c.send(text);
+        assert!(!said.contains("ERROR"), "{text}: {said}");
+    }
+    let mut fails = |cases: &[(&str, &str)]| {
+        for (text, detail) in cases {
+            let said = c.send(text);
+            assert!(said.contains(detail), "{text}: {said}");
+        }
+    };
+    let expression = "alter table x add constraint x_e exclude using btree ((a + 1) with =)";
+    let column = "alter table x add constraint x_a exclude using btree (a with =)";
+    fails(&[
+        (expression, "Key ((a + 1))=(2) conflicts with key ((a + 1))=(2)."),
+        (
+            "alter table x add constraint x_g exclude using gist ((c::box) with &&)",
+            "Key ((c::box))=((2.414213562373095,2.414213562373095),(-0.4142135623730949,-0.4142135623730949)) conflicts \
+             with key ((c::box))=((3.1213203435596424,3.1213203435596424),(-1.1213203435596424,-1.1213203435596424)).",
+        ),
+        ("create unique index x_u on x ((a + 1))", "Key ((a + 1))=(2) is duplicated."),
+        ("revoke select on x from o", "REVOKE"),
+        (expression, "Key conflicts exist."),
+        (column, "Key conflicts exist."),
+        ("create unique index x_u on x (a)", "Duplicate keys exist."),
+        ("grant select (a) on x to o", "GRANT"),
+        (column, "Key (a)=(1) conflicts with key (a)=(1)."),
+        (expression, "Key conflicts exist."),
+    ]);
+}
+
 /// A row that an index cannot take can be removed once its making has failed, and the index is left as the reference leaves
 /// it when it fails while it is filled: `f` for ready and for valid.
 #[test]
@@ -385,11 +426,73 @@ fn a_row_that_stops_an_index_can_be_removed() {
     assert!(c.send(flags).contains("is t t t"), "{}", c.send(flags));
 }
 
+/// A function that says it is immutable and is not fails for a row that has an entry already: the entry goes with its row,
+/// and the index is right when it is read.
+#[test]
+fn the_entry_of_a_row_goes_with_it_when_it_cannot_be_worked_out() {
+    let mut c = Client::new();
+    let made = [
+        "create extension if not exists plpgsql",
+        "create table t (a int primary key, b int)",
+        "insert into t select i, i from generate_series(1, 40) i",
+        "create function f(int) returns int immutable language plpgsql as $$ begin
+            if current_setting('my.fails', true) = 'yes' then raise exception 'not now'; end if; return $1; end $$",
+        "create index t_f on t (f(b))",
+        "set allow_system_table_mods = on",
+        "update pg_index set indisvalid = false where indexrelid = 't_f'::regclass",
+        "set my.fails = 'yes'",
+        "delete from t where a = 13",
+        "set my.fails = 'no'",
+        "update pg_index set indisvalid = true where indexrelid = 't_f'::regclass",
+        "insert into t values (13, 99)",
+        "set enable_seqscan = off",
+    ];
+    for text in made {
+        let said = c.send(text);
+        assert!(!said.contains("ERROR"), "{text}: {said}");
+    }
+    let plan = c.send("explain (costs off) select a from t where f(b) between 12 and 14");
+    assert!(plan.contains("t_f"), "{plan}");
+    let said = c.send("select concat_ws(' ', 'has', count(*), min(a), max(a)) from t where f(b) between 12 and 14");
+    assert!(said.contains("has 2 12 14"), "{said}");
+}
+
+/// Of two rows with the same value written in two ways, the error has that of the first, as the sort of the reference gives.
+#[test]
+fn the_error_of_a_repeated_value_has_the_first_of_them() {
+    let mut c = Client::new();
+    let mut run = |text: &str, wanted: &str| {
+        let said = c.send(text);
+        assert!(said.contains(wanted), "{text}: {said}");
+    };
+    run("create table n (id int, a numeric)", "CREATE TABLE");
+    run("insert into n values (1, 1.0), (2, 2), (3, 1.00)", "INSERT");
+    let made = [
+        "create unique index on n (a)",
+        "alter table n add primary key (a)",
+        "alter table n add unique (a) deferrable",
+        "create unique index concurrently n_c on n (a)",
+    ];
+    for text in made {
+        run(text, "Key (a)=(1.0) is duplicated.");
+    }
+    // The first one was written long before the second.
+    run("drop table n", "DROP");
+    run("create table n (id int, a numeric)", "CREATE TABLE");
+    run("insert into n select i, i from generate_series(1, 2000) i", "INSERT");
+    run("insert into n values (2002, 700.00)", "INSERT");
+    for text in made {
+        run(text, "Key (a)=(700) is duplicated.");
+    }
+}
+
 /// Each index that is made leaves in `pg_class` what `ANALYZE` does, of its table and of itself, in the transaction that
-/// wrote the rows and out of it.
+/// wrote the rows and out of it. All the rows are read here: `a_large_table_is_measured_apart_from_those_of_its_range` is of
+/// what is worked out from some of them, which is not the same to the page.
 #[test]
 fn the_indexes_of_a_table_do_not_make_it_larger() {
     let mut c = Client::new();
+    c.cluster.look_at(u64::MAX);
     let mut run = |text: &str, wanted: &str| {
         let said = c.send(text);
         assert!(said.contains(wanted), "{text}: {said}");
@@ -420,8 +523,278 @@ fn the_indexes_of_a_table_do_not_make_it_larger() {
         run(&counts(3), "INSERT 0 4");
     }
     run("select 'none ' || count(*) from counted where relpages <= 0", "none 0");
-    let kinds = "select name from counted group by name having count(distinct relpages) > 1";
-    run(&format!("select 'differ ' || count(*) from ({kinds}) d"), "differ 0");
+    let kinds = "select name || string_agg(' ' || relpages, '' order by n) as pages from counted \
+                 group by name having count(distinct relpages) > 1";
+    run(
+        &format!("select 'differ: ' || coalesce(string_agg(pages, ', '), 'none') from ({kinds}) d"),
+        "differ: none",
+    );
     let rows = "select * from counted where name !~ '_c$' and reltuples <> 5000";
     run(&format!("select 'uncounted ' || count(*) from ({rows}) d"), "uncounted 0");
+}
+
+/// What a statement writes in a catalog counts from the next one on, in its transaction and in the other sessions.
+#[test]
+fn a_statement_that_changes_a_catalog_is_seen_by_the_next_one() {
+    let mut c = Client::new();
+    let mut run = |text: &str, wanted: &str| {
+        let said = c.send(text);
+        assert!(said.contains(wanted), "{text}: {said}");
+    };
+    run("create table t (a int, b int)", "CREATE TABLE");
+    run("create index t_b on t (b)", "CREATE INDEX");
+    run("set enable_seqscan = off", "SET");
+    run("set allow_system_table_mods = on", "SET");
+    let plan = "explain (costs off) select * from t where b = 1";
+    run(plan, "t_b");
+    for (valid, wanted) in [("false", "Seq Scan"), ("true", "t_b")] {
+        for around in [["begin", "commit"], ["select 1", "select 1"]] {
+            run(around[0], "");
+            let change = "update pg_index set indisvalid = ";
+            run(&format!("{change}{valid} where indexrelid = 't_b'::regclass"), "UPDATE 1");
+            run(plan, wanted);
+            run(around[1], "");
+            run(plan, wanted);
+        }
+    }
+}
+
+/// The arguments of an expression go by their names and with those left out, in all that reads or writes an index and in the
+/// statistics. The answers are those of the reference.
+#[test]
+fn the_expression_of_an_index_can_name_its_arguments() {
+    let mut c = Client::new();
+    let mut run = |text: &str, wanted: &str| {
+        let said = c.send(text);
+        assert!(said.contains(wanted), "{text}: {said}");
+    };
+    run("create table t (a int primary key, b int)", "CREATE");
+    let body = "language sql as 'select a * 10 + b'";
+    run(
+        &format!("create function p(a int, b int default 5) returns int immutable {body}"),
+        "CREATE",
+    );
+    run("insert into t select i, i from generate_series(1, 9) i", "INSERT");
+    run("create index t_n on t (p(b => 1, a => a))", "CREATE INDEX");
+    run("create index t_w on t (b) where p(a) > 50", "CREATE INDEX");
+    run("create unique index concurrently t_u on t (p(a))", "CREATE INDEX");
+    run("create statistics t_s on (p(b => 1, a => a)), (p(a)) from t", "CREATE");
+    run("insert into t values (10, 10)", "INSERT");
+    run("set enable_seqscan = off", "SET");
+    let all =
+        "select 'has ' || coalesce(string_agg(a::text, ' ' order by a), 'none') from t where ";
+    for (condition, index, rows) in [
+        ("p(b => 1, a => a) = 31", "t_n", "has 3"),
+        ("p(b => 1, a => a) = 101", "t_n", "has 10"),
+        ("p(a) > 50 and b > 0", "t_w", "has 5 6 7 8 9 10"),
+        ("p(a) = 105", "t_u", "has 10"),
+    ] {
+        if index == "t_u" {
+            // The smaller one is chosen while it is there.
+            run("drop index t_w", "DROP INDEX");
+        }
+        run(&format!("explain {all}{condition}"), index);
+        run(&format!("{all}{condition}"), rows);
+    }
+    run("delete from t where a = 3", "DELETE 1");
+    run(&format!("{all}p(b => 1, a => a) = 31"), "has none");
+    run(
+        "alter table t add constraint t_e exclude using btree ((p(b => 1, a => a / 2)) with =)",
+        "Key (public.p(b => 1, a => a / 2))=(21) conflicts with key (public.p(b => 1, a => a / 2))=(21).",
+    );
+    run("analyze t", "ANALYZE");
+    let bounds =
+        "select string_agg(histogram_bounds::text, ' ' order by expr) from pg_stats_ext_exprs";
+    run(bounds, "{15,25,45,55,65,75,85,95,105} {11,21,41,51,61,71,81,91,101}");
+}
+
+/// What never changes of an expression or of a condition is worked out before the index is made and when it is filled, also
+/// for a table without rows. An error at the second one leaves the index of `CONCURRENTLY`, where nobody writes. The answers
+/// are those of the reference.
+#[test]
+fn the_constants_of_an_index_are_worked_out_without_rows() {
+    let mut c = Client::new();
+    let mut run = |text: &str, wanted: &str| {
+        let said = c.send(text);
+        assert!(said.contains(wanted), "{text}: {said}");
+    };
+    run("create extension if not exists plpgsql", "");
+    let function = |name: &str, condition: &str| {
+        let body = format!("if {condition} then raise exception 'called'; end if; return true;");
+        format!(
+            "create function {name}(int) returns bool immutable language plpgsql as $$ begin {body} end $$"
+        )
+    };
+    let states = "select 'has' || coalesce(string_agg(' ' || relname || ' ' || indisvalid || ' ' || indisready, ''), ' none') \
+                  from pg_index join pg_class c on c.oid = indexrelid where indrelid = 't'::regclass";
+    run("create table t (a int)", "CREATE TABLE");
+    run(&function("always", "true"), "CREATE FUNCTION");
+    for text in [
+        "create index t_a on t (a) where always(1)",
+        "create index t_e on t ((always(1)))",
+        "create index concurrently t_c on t (a) where always(1)",
+        "create index concurrently t_c on t ((always(1)))",
+    ] {
+        run(text, "ERROR: called");
+        run(states, "has none");
+    }
+    // It is well until the index is in the catalog.
+    let later = "exists (select from pg_class where relname like 't\\_%')";
+    run(&function("later", later), "CREATE FUNCTION");
+    for index in ["t_c on t (a) where later(1)", "t_c on t ((later(1)))"] {
+        run(&format!("create index concurrently {index}"), "ERROR: called");
+        run(states, "has t_c false false");
+        run("select 'rows ' || count(*) from t", "rows 0");
+        run("insert into t values (1)", "ERROR: called");
+        run("truncate t", "ERROR: called");
+        run("drop index t_c", "DROP INDEX");
+        run("insert into t values (1)", "INSERT 0 1");
+        run("truncate t", "TRUNCATE TABLE");
+    }
+    // A table of the same transaction is emptied without its indexes being made again.
+    for text in [
+        "begin",
+        "create table n (a int)",
+        "create index n_a on n (a) where later(1)",
+        "create table t_x (a int)",
+    ] {
+        run(text, "");
+    }
+    run("truncate n", "TRUNCATE TABLE");
+    run("rollback", "ROLLBACK");
+    run("drop table t", "DROP TABLE");
+}
+
+/// The size of a table that is too large to be read is worked out from some of its rows, and the tables of the same range do
+/// not count: `CREATE INDEX`, `ANALYZE` and the planner have the same one.
+#[test]
+fn a_large_table_is_measured_apart_from_those_of_its_range() {
+    /// How far from what it holds the size can be, in parts of a hundred.
+    const MARGIN: i64 = 15;
+    let mut c = Client::new();
+    let pages = |c: &mut Client, name: &str| -> i64 {
+        let said = c.send(&format!("select relpages from pg_class where relname = '{name}'"));
+        said.lines().nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{said}"))
+    };
+    let run = |c: &mut Client, text: &str| {
+        let said = c.send(text);
+        assert!(!said.contains("ERROR"), "{text}: {said}");
+        said
+    };
+    let near = |found: i64, wanted: i64, what: &str| {
+        assert!((found - wanted).abs() * 100 <= wanted * MARGIN, "{what}: {found} for {wanted}");
+    };
+    for (name, rows) in [("small", 1_000), ("large", 12_000)] {
+        run(&mut c, "begin");
+        run(&mut c, &format!("create table {name} (a int primary key, b text, l int[])"));
+        let values = format!(
+            "select i, repeat('x', 100), array[i, i + 1] from generate_series(1, {rows}) i"
+        );
+        run(&mut c, &format!("insert into {name} {values}"));
+        c.cluster.look_at(3_000);
+        run(&mut c, &format!("create index {name}_b on {name} (b)"));
+        run(&mut c, &format!("create index {name}_l on {name} using gin (l)"));
+        let all = |c: &mut Client| ["", "_b", "_l"].map(|of| pages(c, &format!("{name}{of}")));
+        let made = all(&mut c);
+        run(&mut c, "commit");
+        c.cluster.look_at(u64::MAX);
+        run(&mut c, &format!("analyze {name}"));
+        let whole = all(&mut c);
+        assert!(whole[0] > rows / 100, "{whole:?}");
+        near(made[0], whole[0], "a table with its first index");
+        near(made[1], whole[1], "an index as it is made");
+        near(made[2], whole[2], "an index with two entries for each row");
+    }
+    c.cluster.look_at(3_000);
+    for (name, rows) in [("small", 1_000), ("large", 12_000)] {
+        let exact = pages(&mut c, name);
+        run(&mut c, &format!("analyze {name}"));
+        let told = pages(&mut c, name);
+        near(told, exact, "ANALYZE");
+        // The planner multiplies the rows of a page by the pages there are now.
+        let plan = run(&mut c, &format!("explain select * from {name}"));
+        assert!(plan.contains(&format!("rows={rows} ")), "{plan}");
+        run(&mut c, &format!("create index {name}_c on {name} (b, a)"));
+        near(pages(&mut c, name), told, "a table with another index");
+    }
+}
+
+/// A key `WITHOUT OVERLAPS` is not made over rows with an empty value, also those that a null keeps out of the key. The
+/// answers are those of the reference.
+#[test]
+fn a_key_without_overlaps_is_not_made_over_an_empty_value() {
+    let mut c = Client::new();
+    let mut run = |text: &str, wanted: &str| {
+        let said = c.send(text);
+        assert!(said.contains(wanted), "{text}: {said}");
+    };
+    run("create table w (a int4range, r int4range, m int4multirange)", "CREATE TABLE");
+    let rows = "(null, 'empty', '{}'), ('[1,2)', '[1,3)', '{[1,3)}'), ('[1,2)', null, null)";
+    run(&format!("insert into w values {rows}"), "INSERT 0 3");
+    for column in ["r", "m"] {
+        let error =
+            format!("empty WITHOUT OVERLAPS value found in column \"{column}\" in relation \"w\"");
+        run(&format!("alter table w add unique (a, {column} without overlaps)"), &error);
+    }
+    run("update w set r = '[1,2)', m = '{[1,2)}' where a is null", "UPDATE 1");
+    for column in ["r", "m"] {
+        run(&format!("alter table w add unique (a, {column} without overlaps)"), "ALTER TABLE");
+    }
+}
+
+/// The commands and the errors are those of `tid` of the reference.
+#[test]
+fn a_table_without_rows_has_no_places() {
+    let mut c = Client::new();
+    let mut run = |text: &str, wanted: &str| {
+        let said = c.send(text);
+        assert!(said.contains(wanted), "{text}: {said}");
+    };
+    run("create table t (a int)", "CREATE TABLE");
+    run("create view v as select ctid, a from t", "CREATE VIEW");
+    run("create materialized view m as select a from t", "0");
+    run("select currtid2('v'::text, '(0,1)'::tid)", "tid (0, 1) is not valid for relation \"t\"");
+    run("select currtid2('m'::text, '(0,1)'::tid)", "tid (0, 1) is not valid for relation \"m\"");
+    run("insert into t values (1)", "INSERT 0 1");
+    run("refresh materialized view m", "REFRESH");
+    for name in ["t", "v", "m"] {
+        run(&format!("select currtid2('{name}'::text, '(0,1)'::tid)"), "\n(0,1)\n");
+    }
+    run("select currtid2('t'::text, '(0,0)'::tid)", "tid (0, 0) is not valid for relation \"t\"");
+    run("create sequence q", "CREATE SEQUENCE");
+    run("select currtid2('q'::text, '(0,1)'::tid)", "\n(0,1)\n");
+}
+
+/// As `vacuum-skip-locked` of the reference: the partitions of a table that is not skipped are waited for.
+#[test]
+fn the_rows_of_a_partitioned_table_are_read_once_nobody_has_its_partitions() {
+    let mut c = Client::new();
+    c.send("create table p (a int) partition by list (a)");
+    c.send("create table p1 partition of p for values in (1)");
+    c.send("create table p2 partition of p for values in (2)");
+    let mut other = c.another();
+    c.send("begin");
+    c.send("lock p1 in access exclusive mode");
+    other.send("set lock_timeout = 50");
+    for text in ["analyze (skip_locked) p", "vacuum (analyze, skip_locked) p"] {
+        let said = other.send(text);
+        assert!(said.contains("canceling statement due to lock timeout"), "{text}: {said}");
+    }
+    c.send("commit");
+    assert_eq!(other.send("analyze (skip_locked) p"), "[ANALYZE]\n");
+}
+
+/// A temporary table takes about what another one of the same rows does.
+#[test]
+fn a_temporary_table_is_not_measured_by_its_memory() {
+    let mut c = Client::new();
+    let mut size = |kind: &str| -> u64 {
+        c.send(&format!("create {kind} table t (f1 int)"));
+        c.send("insert into t select generate_series(1, 10000)");
+        let said = c.send("select pg_relation_size('t')");
+        c.send("drop table t");
+        said.lines().nth(1).and_then(|n| n.parse().ok()).expect("a size")
+    };
+    let (own, shared) = (size("temp"), size(""));
+    assert!(own.abs_diff(shared) * 10 <= shared, "{own} and {shared}");
 }

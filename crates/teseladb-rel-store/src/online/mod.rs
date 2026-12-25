@@ -13,12 +13,13 @@ use std::rc::Rc;
 
 use teseladb_keys::rel::row::RowView;
 use teseladb_keys::rel::{DESCRIPTOR, PART_LEN, TableSpace, tag};
+use teseladb_rel_catalog::lock;
 use teseladb_rel_core::ids::{pg_class, pg_index};
 use teseladb_rel_core::relation::IndexInfo;
 use teseladb_rel_core::services::{Built, Isolation, RowLock, WaitPolicy};
 use teseladb_rel_core::{CacheId, Datum, Oid, Row, Session, SqlError, SqlResult};
 
-use crate::build::{duplicated, renew_index, verify, write_version};
+use crate::build::{duplicated, holder, renew_index, verify, write_version};
 use crate::heap::{Reader, decode};
 use crate::index::{brin, distance, size, tree};
 use crate::key::corrupted;
@@ -129,6 +130,23 @@ fn state_of(s: &mut Session, index: Oid) -> SqlResult<State> {
     })
 }
 
+/// Waits until every node uses the state an index has, and the transactions that have something of its table that conflicts
+/// with a lock end: `WaitForLockers`. It waits in a transaction of its own, so that the others see it.
+fn wait_for_users(s: &mut Session, index: Oid, mode: i32) -> SqlResult<()> {
+    let table = alone(s, |s| Ok(s.relation(index)?.table))?;
+    let txn = s.txn();
+    txn.wait_for_schema(s)?;
+    txn.begin(s, Isolation::ReadCommitted, false, false)?;
+    match txn.wait_for_lockers(s, table, mode) {
+        Ok(()) => txn.commit(s),
+        Err(error) => {
+            // The first error is the one that counts.
+            let _ = txn.rollback(s);
+            Err(error)
+        }
+    }
+}
+
 /// Puts an index in a state, in the transaction.
 fn set(s: &mut Session, index: Oid, state: State) -> SqlResult<()> {
     let row = s.need(CacheId::Indexrelid, &[index.into()])?;
@@ -187,7 +205,7 @@ pub fn build(s: &mut Session, index: Oid) -> SqlResult<()> {
 }
 
 /// Leaves an index that could not be filled as when it began: empty, and with nobody writing in it. It is emptied once
-/// nobody has the table open as it was, so that no entry goes to the storage it leaves.
+/// no statement uses the table as it was, so that no entry goes to the storage it leaves.
 fn take_back(s: &mut Session, index: Oid) -> SqlResult<()> {
     if state_of(s, index)? != State::WriteOnly {
         return Ok(());
@@ -209,14 +227,17 @@ fn take_back(s: &mut Session, index: Oid) -> SqlResult<()> {
 
 fn complete(s: &mut Session, index: Oid, state: State) -> SqlResult<()> {
     let txn = s.txn();
+    // Also when there are no rows. If it fails nobody has written in the index yet.
+    let ready = |s: &mut Session| open(s, index)?.1.ready(s).map(|_| ());
     match state {
         State::DeleteOnly => {
-            txn.wait_for_schema(s)?;
+            wait_for_users(s, index, lock::SHARE)?;
+            alone_as_owner(s, index, ready)?;
             alone(s, |s| set(s, index, State::WriteOnly))?;
         }
         State::WriteOnly | State::Public | State::Gone => {}
     }
-    txn.wait_for_schema(s)?;
+    wait_for_users(s, index, lock::SHARE)?;
     let mut built = Some(Built::default());
     loop {
         let filled = alone_as_owner(s, index, |s| batch(s, index, built))?;
@@ -253,16 +274,15 @@ fn complete(s: &mut Session, index: Oid, state: State) -> SqlResult<()> {
 
 /// Takes an index out of use, so that it can be dropped in a transaction that waits for nobody.
 pub fn leave(s: &mut Session, index: Oid) -> SqlResult<()> {
-    let txn = s.txn();
     let state = state_of(s, index)?;
     if state == State::Public {
         alone(s, |s| set(s, index, State::WriteOnly))?;
-        txn.wait_for_schema(s)?;
+        wait_for_users(s, index, lock::ACCESS_EXCLUSIVE)?;
     }
     if state != State::Gone {
         alone(s, |s| set(s, index, State::Gone))?;
     }
-    txn.wait_for_schema(s)
+    wait_for_users(s, index, lock::ACCESS_EXCLUSIVE)
 }
 
 /// Puts the loose entries of an index in its trees or its runs.
@@ -340,10 +360,12 @@ struct Writes {
 }
 
 impl Writes {
-    /// Adds an entry; gives its row back when another of the batch already has its key.
+    /// Adds an entry; gives the row of the batch that already has its key.
     fn add(&mut self, entry: Entry, suffix: &[u8], row: &Rc<Row>) -> Option<Rc<Row>> {
-        if entry.unique && self.batch.ops.iter().any(|op| op.key == entry.key) {
-            return Some(row.clone());
+        if entry.unique
+            && let Some(at) = self.batch.ops.iter().position(|op| op.key == entry.key)
+        {
+            return self.rows.get(at).map(|(_, row)| row.clone());
         }
         let expect = if entry.unique { Expect::Absent } else { Expect::Any };
         self.batch.add(entry.key, Some(entry.value), expect);
@@ -361,7 +383,9 @@ impl Writes {
                     let (suffix, row) = self.rows.get(op).ok_or_else(|| corrupted("an index"))?;
                     let key = &self.batch.ops[op].key;
                     if entry_row(key, &value.bytes)?.0 != suffix {
-                        return Err(duplicated(s, &reader.table, index, row));
+                        let first = holder(s, reader, index, row, &value)?;
+                        let first = first.as_ref().unwrap_or(row);
+                        return Err(duplicated(s, &reader.table, index, first));
                     }
                     self.batch.ops[op].expect = Expect::Version(value.version);
                 }

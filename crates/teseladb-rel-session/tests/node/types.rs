@@ -177,13 +177,92 @@ macro_rules! files {
 fn the_types_answer_as_in_the_reference() {
     let files: &[(&str, &str)] = files!(
         "test_setup" "boolean" "char" "name" "varchar" "text" "int2" "int4" "int8" "oid" "float4" "float8" "bit" "numeric"
-        "txid" "uuid" "money" "pg_lsn" "regproc" "strings" "md5" "numerology" "point" "lseg" "line" "path" "polygon"
-        "circle" "date" "time" "timetz" "timestamp" "timestamptz" "interval" "inet" "macaddr" "macaddr8"
-        "horology" "regex" "comments" "unicode" "xid" "oid8" "hash_func" "collate" "collate.utf8"
+        "txid" "uuid" "money" "pg_lsn" "regproc" "strings" "md5" "numerology" "point" "lseg" "line" "box" "path" "polygon"
+        "circle" "date" "time" "timetz" "timestamp" "timestamptz" "interval" "inet" "macaddr" "macaddr8" "geometry"
+        "horology" "regex" "comments" "unicode" "xid" "oid8" "hash_func" "collate" "collate.utf8" "collate.icu.utf8"
         "numeric_big" "random" "conversion"
     );
     let run = std::thread::Builder::new().stack_size(STACK).spawn(|| check(files));
     if let Err(panic) = run.expect("a thread").join() {
         std::panic::resume_unwind(panic);
     }
+}
+
+/// What a `ctid` carries of its row is not for the function, and the other arguments are given whole. The answers are those of
+/// the reference.
+#[test]
+fn a_function_that_takes_a_ctid_is_given_the_others_whole() {
+    let mut c = Client::new();
+    for text in [
+        "create table abcdefghijk (a int)",
+        "insert into abcdefghijk values (1)",
+        "create function g(text, tid) returns tid language plpgsql as \
+         $$ begin raise notice '%', $1; return $2; end $$",
+        "create function h(name text, place anyelement) returns text language plpgsql as \
+         $$ begin return name || place; end $$",
+    ] {
+        let answer = c.send(text);
+        assert!(!answer.contains("ERROR"), "{text}: {answer}");
+    }
+    let given = c.send("select g('abcdefghijk', '(0,1)')");
+    assert_eq!(given, "g\nNOTICE: abcdefghijk\n(0,1)\n[SELECT 1]\n");
+    let rows = c.send(
+        "select h('abcdefghijk', ctid) as p, h('abcdefghijk', a) as a from abcdefghijk for update",
+    );
+    assert_eq!(rows, "p|a\nabcdefghijk(0,1)|abcdefghijk1\n[SELECT 1]\n");
+    let changed = "update abcdefghijk set a = 2 where h('abcdefghijk', ctid) = 'abcdefghijk(0,1)'";
+    assert_eq!(c.send(changed), "[UPDATE 1]\n");
+}
+
+/// A value of a column takes what the column keeps of it, and one that the statement makes is whole. The answers are those of
+/// the reference.
+#[test]
+fn a_value_is_measured_as_the_column_keeps_it() {
+    let mut c = Client::new();
+    c.send("create table sz (a text, r numrange, b text)");
+    c.send("insert into sz values ('abc', numrange(1, 2), repeat('x', 200))");
+    for (values, sizes) in [
+        (
+            "numrange(1, 2)), pg_column_size(array[repeat('x', 100)]), \
+             pg_column_size(row(repeat('x', 100))), pg_column_size('abc'::text",
+            "19|128|125|7",
+        ),
+        ("a), pg_column_size(a::varchar), pg_column_size(r), pg_column_size(b", "4|4|16|204"),
+        ("a || ''), pg_column_size(b::varchar(200)", "7|204"),
+    ] {
+        let given = c.send(&format!("select pg_column_size({values}) from sz"));
+        assert_eq!(given.lines().nth(1), Some(sizes), "{given}");
+    }
+    let given = c.send("select pg_column_size(x) from (select a as x from sz offset 0) q");
+    assert_eq!(given.lines().nth(1), Some("4"), "{given}");
+}
+
+/// The values that others have inside are measured as the reference stores them.
+#[test]
+fn the_size_of_a_value_is_the_one_of_the_reference() {
+    let mut c = Client::new();
+    for statement in [
+        "create type pair_of as (a int, b text, c bigint)",
+        "create domain span_of as numrange",
+        "create table sizes (i int, r numrange, d span_of, e int4range, m int4multirange, n nummultirange, t text[], g int[], \
+         p pair_of, q pair_of[])",
+        "insert into sizes values \
+         (1, numrange(1, 2), numrange(1, 2), int4range(1, 5), '{[1,2),[3,4)}', '{[1,2),[3,4)}', array['a', 'b'], \
+          array[1, 2], row(1, 'a', 2), array[row(1, 'a', 2)::pair_of]), \
+         (2, '[1,)', '(,2]', 'empty', '{}', '{(,1.5)}', array['a', null, 'bcd'], array[1, null], row(null, 'a', null), \
+          '{}'), \
+         (3, numrange(repeat('1', 300)::numeric, null), null, '(,)', '{(,)}', '{}', array[repeat('x', 100)], '{}', \
+          row(1, repeat('x', 100), 2), array[null, row(null, repeat('x', 200), 1)::pair_of])",
+    ] {
+        let answer = c.send(statement);
+        assert!(!answer.contains("ERROR"), "{statement}: {answer}");
+    }
+    let sizes = c.send(
+        "select pg_column_size(r) as r, pg_column_size(d) as d, pg_column_size(e) as e, pg_column_size(m) as m, \
+         pg_column_size(n) as n, pg_column_size(t) as t, pg_column_size(g) as g, pg_column_size(p) as p, \
+         pg_column_size(q) as q from sizes order by i",
+    );
+    let expected = "r|d|e|m|n|t|g|p|q\n16|16|14|33|41|37|29|37|61\n11|11|6|9|21|45|33|23|13\n\
+                    167|null|6|13|9|125|13|144|272\n[SELECT 3]\n";
+    assert_eq!(sizes, expected);
 }

@@ -14,6 +14,16 @@ use crate::lookup::strategy_in;
 use crate::state::EState;
 use crate::typing::need;
 
+/// Fails for an index that lacks rows the snapshot sees. The planner leaves those out: without this, a plan that reads by one
+/// would give fewer rows and say nothing.
+pub(super) fn check_serves(s: &mut Session, index: &Rc<Relation>) -> SqlResult<()> {
+    if s.store().index_serves(s, index)? {
+        return Ok(());
+    }
+    let name = &index.name;
+    Err(SqlError::internal(format!("index \"{name}\" is newer than the snapshot that reads by it")))
+}
+
 /// The right side of a condition.
 enum Argument {
     /// `IS NULL` and `IS NOT NULL` have none.

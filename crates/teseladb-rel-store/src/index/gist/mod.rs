@@ -13,8 +13,10 @@ use teseladb_rel_core::index_support::{GistEntry, PLACEHOLDER};
 use teseladb_rel_core::{Datum, Row, Session, SqlResult};
 
 use super::class::ClassColumn;
+use super::size;
 use crate::key::corrupted;
 use crate::row::RowFormat;
+use crate::table::Index;
 
 /// The support functions.
 mod function {
@@ -55,6 +57,21 @@ fn change(
         return Ok(key);
     }
     Ok(class.call(s, number, &[Some(PLACEHOLDER)], GistEntry { key, leaf })?.1.key)
+}
+
+/// The keys of the entry of a row, as `gistFormTuple` makes it for a leaf. It fails if a class does not take its value or if
+/// the entry is too large. `values` are those of all the columns of the index.
+pub(super) fn leaf_keys(
+    s: &mut Session,
+    index: &Index,
+    mut values: Vec<Option<Datum>>,
+) -> SqlResult<Vec<Option<Datum>>> {
+    for (class, value) in index.classes.iter().zip(&mut values) {
+        *value = value.take().map(|v| change(s, class, function::COMPRESS, v, true)).transpose()?;
+    }
+    size::check_gist(s, index, &values)?;
+    values.truncate(index.classes.len());
+    Ok(values)
 }
 
 /// The bytes of an entry.

@@ -338,6 +338,15 @@ impl Memtable {
         zones.noted() != self.noted.load(Ordering::Acquire) || zones.may_match(prefix, may_match)
     }
 
+    /// About the bytes of the keys and the values of the versions of the logical keys in `[lo, hi)`, by some of them.
+    pub(crate) fn weigh(&self, lo: &[u8], hi: &[u8]) -> u64 {
+        /// How many versions are read.
+        const LOOKED: usize = 2_000;
+        let ends = (entry::first_version(lo), entry::first_version(hi));
+        let weight = |key: &[u8], slot: &Slot| (key.len() + slot.value.len()) as u64;
+        self.versions.weigh((&ends.0, &ends.1), LOOKED, &weight)
+    }
+
     /// Whether it holds a version of a logical key in `[lo, hi)`.
     pub(crate) fn holds_in(&self, lo: &[u8], hi: &[u8]) -> bool {
         let first = self.versions.seek(&entry::first_version(lo));

@@ -7,6 +7,7 @@
 
 mod checks;
 mod encoding;
+mod helpers;
 mod rows;
 mod types;
 
@@ -20,7 +21,14 @@ type Given = SqlResult<Option<Datum>>;
 
 /// Adds the library to the functions of a node.
 pub fn register(table: &mut FnTable) {
-    for functions in [checks::FUNCTIONS, encoding::FUNCTIONS, rows::FUNCTIONS, types::FUNCTIONS] {
+    let all = [
+        checks::FUNCTIONS,
+        encoding::FUNCTIONS,
+        helpers::FUNCTIONS,
+        rows::FUNCTIONS,
+        types::FUNCTIONS,
+    ];
+    for functions in all {
         table.add_library(LIBRARY, functions);
     }
 }

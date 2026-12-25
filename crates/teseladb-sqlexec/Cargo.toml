@@ -15,7 +15,7 @@ workspace = true
 teseladb-bson.workspace = true
 teseladb-columns = { path = "../teseladb-columns" }
 teseladb-hash.workspace = true
-teseladb-mql = { path = "../teseladb-mql" }
+teseladb-regex = { path = "../teseladb-regex" }
 teseladb-sqlfn = { path = "../teseladb-sqlfn" }
 teseladb-sqlparse = { path = "../teseladb-sqlparse" }
 teseladb-sqlplan = { path = "../teseladb-sqlplan" }

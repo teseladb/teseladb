@@ -105,6 +105,8 @@ const ROTATION_LOG_ID: i32 = 4_988_500;
 const ROTATION_DONE: &str = "Certificate rotation completed successfully";
 /// Longest a command waits for the catalog or the range.
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+/// How often who waits for another node's answer to a request looks whether its client left.
+const FORWARD_LOOK: Duration = Duration::from_millis(200);
 /// How long a read whose read preference no replica satisfies, without `maxTimeMS`, waits for one
 /// before `FailedToSatisfyReadPreference`: a reference router 9.0.4's server selection limit
 /// (measured, D-093).
@@ -602,10 +604,29 @@ impl ServerBackend {
 
     /// The answer of node `node` to an HTTP request forwarded to it (019 FR-008), or `None`
     /// when it cannot be reached or has no HTTP port.
-    pub fn forward_http(&self, node: u64, body: Vec<u8>) -> Option<Vec<u8>> {
+    pub fn forward_http(
+        &self,
+        node: u64,
+        body: Vec<u8>,
+        given_up: &std::sync::atomic::AtomicBool,
+    ) -> Option<Vec<u8>> {
         let until = self.until();
-        let answers = self.ask(0, |tx| NodeMsg::ForwardHttp(NodeId(node), body, tx), until)??;
-        answers.into_iter().next().filter(|a| !a.is_empty())
+        let (tx, rx) = mpsc::channel();
+        let ask = self.to_core(NodeMsg::ForwardHttp(NodeId(node), body, tx));
+        self.cores.first()?.send(CoreInput::App(ask)).ok()?;
+        loop {
+            let now = Instant::now();
+            match rx.recv_deadline(until.min(now + FORWARD_LOOK)) {
+                Ok(answers) => return answers?.into_iter().next().filter(|a| !a.is_empty()),
+                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => {
+                    let left = given_up.load(std::sync::atomic::Ordering::Relaxed);
+                    if left || Instant::now() >= until {
+                        return None;
+                    }
+                }
+            }
+        }
     }
 
     /// Sends node `to` the answer to the HTTP request it forwarded as its request `req`.

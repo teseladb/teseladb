@@ -10,6 +10,7 @@ use teseladb_rel_catalog::namespace::range_var_creation_namespace;
 use teseladb_rel_catalog::object::ObjectAddress;
 use teseladb_rel_core::ids::pg_class;
 use teseladb_rel_core::{Oid, Row, Session, Severity, SqlError, SqlResult, TupleDesc, states};
+use teseladb_rel_nodes::explain::Explaining;
 use teseladb_rel_nodes::pipeline::{Dest, Params, Pipeline};
 use teseladb_rel_nodes::typing::describe;
 use teseladb_rel_nodes::{
@@ -223,13 +224,16 @@ pub fn create_table_as(
         return Ok(Made::default());
     }
     let mut dest = Into { into, fill: Fill { table: Oid::INVALID } };
+    let mut query = (**query).clone();
+    let identify = s.slot::<Explaining>().identify;
+    identify(s, &mut query, text)?;
     if let Some(Node::ExecuteStmt(execute)) = &query.utility_stmt {
         let rows = from_prepared(s, execute, params, text, into, &mut dest)?;
         return Ok(Made { address: address(dest.fill.table), rows: Some(rows) });
     }
     if into.view_query.is_some() || into.skip_data {
         // A materialized view is made empty and refreshed, so that its first rows come out as those of any refresh.
-        let relation = define_empty(s, query, into)?;
+        let relation = define_empty(s, &query, into)?;
         let rows = if into.skip_data {
             None
         } else {
@@ -237,7 +241,7 @@ pub fn create_table_as(
         };
         return Ok(Made { address: address(relation), rows });
     }
-    let plan = plan_one(s, (**query).clone(), Some(params.clone()), "CREATE TABLE AS SELECT")?;
+    let plan = plan_one(s, query, Some(params.clone()), "CREATE TABLE AS SELECT")?;
     let rows = run(s, plan, params.clone(), &mut dest)?;
     Ok(Made { address: address(dest.fill.table), rows: Some(rows) })
 }

@@ -112,6 +112,36 @@ impl Client {
         self.socket.write_all(&bytes).unwrap();
     }
 
+    /// Sends all the messages of a statement of the extended protocol at once, the `Sync` too.
+    pub fn send_at_once(&mut self, text: &str) {
+        let mut bytes = Vec::new();
+        let empty = String::new;
+        let bind = Frontend::Bind {
+            portal: empty(),
+            statement: empty(),
+            param_formats: Vec::new(),
+            params: Vec::new(),
+            result_formats: Vec::new(),
+        };
+        let parse = Frontend::Parse { name: empty(), query: text.into(), param_types: Vec::new() };
+        for message in
+            [parse, bind, Frontend::Execute { portal: empty(), max_rows: 0 }, Frontend::Sync]
+        {
+            message.write(&mut bytes);
+        }
+        self.socket.write_all(&bytes).unwrap();
+    }
+
+    /// What it is told until the node closes.
+    pub fn last_words(&mut self) -> Option<String> {
+        let mut all = Vec::new();
+        while let Some(message) = self.next() {
+            assert!(!matches!(message, Backend::ReadyForQuery(_)), "the session goes on: {all:?}");
+            all.push(message);
+        }
+        state(&all)
+    }
+
     pub fn query(&mut self, text: &str) -> Vec<Backend> {
         self.send(text);
         self.answer()

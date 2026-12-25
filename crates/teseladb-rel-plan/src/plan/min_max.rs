@@ -225,12 +225,13 @@ fn min_max_path(p: &mut Planner<'_>, root: RootId, aggs: Vec<MinMaxAgg>) -> SqlR
     let tlist = p.st[root].processed_tlist.clone();
     let target = path_target(p, root, &tlist)?;
     let quals = quals_of(p.st[root].parse.having_qual.clone());
-    let (mut startup, mut disabled, mut safe) = (target.cost.startup, 0, true);
+    let (mut startup, mut disabled, mut safe) = (0.0, 0, true);
     for agg in &aggs {
         startup += agg.cost;
         disabled += p.st[agg.path].disabled_nodes;
         safe &= p.st[agg.path].parallel_safe;
     }
+    startup += target.cost.startup;
     let having = cost_qual_eval(p.s, Some(&mut p.st.view(root)), &quals)?;
     let total = startup + target.cost.per_tuple + cpu_tuple_cost(p.s);
     let safe = safe && is_safe(p, root, &target.exprs)? && is_safe(p, root, &quals)?;
@@ -238,7 +239,7 @@ fn min_max_path(p: &mut Planner<'_>, root: RootId, aggs: Vec<MinMaxAgg>) -> SqlR
     made.rows = 1.0;
     made.disabled_nodes = disabled;
     made.startup_cost = startup + having.startup;
-    made.total_cost = total + having.startup + having.per_tuple;
+    made.total_cost = total + (having.startup + having.per_tuple);
     made.parallel_safe = safe;
     Ok(made)
 }

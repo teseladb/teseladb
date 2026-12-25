@@ -3,13 +3,14 @@
 //! backtracking machine with a limit of steps.
 //!
 //! ```
-//! use teseladb_mql::regex::Regex;
+//! use teseladb_regex::Regex;
 //!
 //! let re = Regex::new(r"^(?<y>\d{4})-(\d\d)$", "").unwrap();
 //! assert!(re.is_match("2026-10").unwrap());
 //! assert!(Regex::new("ABC", "i").unwrap().is_match("xabcx").unwrap());
 //! assert!(Regex::new("(", "").is_err());
 //! ```
+#![forbid(unsafe_code)]
 
 mod ast;
 mod compile;
@@ -19,7 +20,8 @@ mod unicode;
 mod unicode_data;
 mod vm;
 
-use crate::error::{MqlError, Result, bad_value, codes};
+use std::fmt;
+
 use ast::{Assertion, Node};
 use compile::Program;
 use parse::Flags;
@@ -31,6 +33,41 @@ pub const MAX_PATTERN_LEN: usize = 32 * 1024;
 
 /// The options `$regex` and `$options` accept.
 pub const OPTIONS: &str = "imxsu";
+
+/// What an [`Error`] is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// An option that does not exist.
+    Flag,
+    /// A pattern that does not compile.
+    Syntax,
+    /// A null byte in the pattern, or a match that passed the limit of steps.
+    Value,
+}
+
+/// Why a pattern does not compile, or a match did not end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    /// What it is about.
+    pub kind: ErrorKind,
+    /// The message of the reference server.
+    pub message: String,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The result of what can fail here.
+pub type Result<T> = std::result::Result<T, Error>;
+
+fn bad_value(message: &str) -> Error {
+    Error { kind: ErrorKind::Value, message: message.to_owned() }
+}
 
 /// A compiled regular expression.
 #[derive(Debug)]
@@ -63,10 +100,8 @@ impl Regex {
                 's' => flags.dotall = true,
                 'u' => {}
                 c => {
-                    return Err(MqlError::new(
-                        codes::REGEX_INVALID_OPTION,
-                        format!("invalid flag in regex options: {c}"),
-                    ));
+                    let message = format!("invalid flag in regex options: {c}");
+                    return Err(Error { kind: ErrorKind::Flag, message });
                 }
             }
         }
@@ -177,8 +212,9 @@ impl Regex {
 }
 
 /// `Regular expression is invalid: <reason>`, the reference server's compile error.
-fn invalid(reason: &str) -> MqlError {
-    MqlError::new(codes::REGEX_INVALID, format!("Regular expression is invalid: {reason}"))
+fn invalid(reason: &str) -> Error {
+    let message = format!("Regular expression is invalid: {reason}");
+    Error { kind: ErrorKind::Syntax, message }
 }
 
 /// Whether every match must start at the start of the subject (`^` without `m`, `\A`).

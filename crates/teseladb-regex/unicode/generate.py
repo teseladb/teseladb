@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Writes src/regex/unicode_data.rs from the Unicode files of unicode/ucd.sha256.
+"""Writes src/unicode_data.rs from the Unicode files of unicode/ucd.sha256.
 
-    scripts/fetch-pinned.sh crates/teseladb-mql/unicode/ucd.sha256
-    python3 -I crates/teseladb-mql/unicode/generate.py .tools/unicode/ucd-16.0.0 \
-        > crates/teseladb-mql/src/regex/unicode_data.rs
-    cargo fmt -p teseladb-mql
+    scripts/fetch-pinned.sh crates/teseladb-regex/unicode/ucd.sha256
+    python3 -I crates/teseladb-regex/unicode/generate.py .tools/unicode/ucd-16.0.0 \
+        > crates/teseladb-regex/src/unicode_data.rs
+    cargo fmt -p teseladb-regex
 
 Tables of `(first, last, value)` code point ranges, sorted and without overlaps: general category,
 script, script extensions, grapheme cluster break, extended pictographic and bidi class, and the

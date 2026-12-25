@@ -74,7 +74,8 @@ pub(super) struct Conflict {
     pub action: OnConflictAction,
     /// The indexes it looks at; none is all of them.
     pub arbiters: Vec<Oid>,
-    checked: bool,
+    /// Those of the table that refuse a row and that it looks at, once they are needed.
+    refusing: Option<Rc<[Oid]>>,
     /// The values of the columns `DO UPDATE` changes, and which they are.
     set: Option<(Projection, Assignments)>,
     condition: Option<Program>,
@@ -105,7 +106,7 @@ impl Conflict {
             LockClauseStrength::LcsFornokeyupdate => Some(RowLock::NoKeyUpdate),
             LockClauseStrength::LcsForupdate => Some(RowLock::Update),
         };
-        Ok(Conflict { action: n.action, arbiters, checked: false, set, condition, lock })
+        Ok(Conflict { action: n.action, arbiters, refusing: None, set, condition, lock })
     }
 
     /// Whether a repeated key of an index is a conflict and not an error.
@@ -113,16 +114,22 @@ impl Conflict {
         self.arbiters.is_empty() || self.arbiters.contains(&index)
     }
 
-    /// Fails when one of its indexes is checked later than the row is written.
-    pub fn check_arbiters(&mut self, s: &mut Session, rel: &Relation) -> SqlResult<()> {
-        if std::mem::replace(&mut self.checked, true) {
-            return Ok(());
+    /// The indexes whose repeated keys are a conflict: the store takes back a row that one of them refuses. Fails when one is
+    /// checked later than the row is written.
+    pub fn refusing(&mut self, s: &mut Session, rel: &Relation) -> SqlResult<Rc<[Oid]>> {
+        if let Some(refusing) = &self.refusing {
+            return Ok(refusing.clone());
         }
+        let mut refusing = Vec::new();
         for oid in &rel.indexes {
             let index = s.relation(*oid)?;
             let Some(info) = &index.index else { continue };
             let refuses = info.unique || info.row.bool(pg_index::INDISEXCLUSION)?;
-            if !refuses || !self.takes(*oid) || info.row.bool(pg_index::INDIMMEDIATE)? {
+            if !refuses || !info.row.bool(pg_index::INDISREADY)? || !self.takes(*oid) {
+                continue;
+            }
+            if info.row.bool(pg_index::INDIMMEDIATE)? {
+                refusing.push(*oid);
                 continue;
             }
             let message = "ON CONFLICT does not support deferrable unique constraints/exclusion \
@@ -130,7 +137,9 @@ impl Conflict {
             let error = SqlError::new(states::OBJECT_NOT_IN_PREREQUISITE_STATE, message);
             return Err(of_table(s, rel, error).constraint(&index.name));
         }
-        Ok(())
+        let refusing: Rc<[Oid]> = refusing.into();
+        self.refusing = Some(refusing.clone());
+        Ok(refusing)
     }
 }
 

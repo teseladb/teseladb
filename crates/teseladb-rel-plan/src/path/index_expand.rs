@@ -56,12 +56,12 @@ pub(super) fn match_or(
         let [left, right] = &op.args[..] else { return Ok(None) };
         let (mut opno, collation) = (op.opno, op.inputcollid);
         let is_operand = |node: &Node| match_operand(p.st, rel, node, column, index);
-        let (operand, value) = if is_operand(left)
+        let (operand, value) = if is_operand(left)?
             && !r.right_relids.contains(relid)
             && !contain_volatile_functions(p.s, right)?
         {
             (left.clone(), right.clone())
-        } else if is_operand(right)
+        } else if is_operand(right)?
             && !r.left_relids.contains(relid)
             && !contain_volatile_functions(p.s, left)?
         {
@@ -145,10 +145,10 @@ pub(super) fn match_rows(
         return Ok(None);
     }
     let of_left =
-        match_operand(p.st, rel, left, column, index) && !is_not_a_value(p, root, rel, right)?;
+        match_operand(p.st, rel, left, column, index)? && !is_not_a_value(p, root, rel, right)?;
     if !of_left {
         let of_right =
-            match_operand(p.st, rel, right, column, index) && !is_not_a_value(p, root, rel, left)?;
+            match_operand(p.st, rel, right, column, index)? && !is_not_a_value(p, root, rel, left)?;
         op = commutator(p.s, op)?;
         if !of_right || !op.is_valid() {
             return Ok(None);
@@ -173,7 +173,7 @@ pub(super) fn match_rows(
         let collation = oid_at(&clause.inputcollids, at)?;
         let mut found = None;
         for i in 0..index.nkeycolumns {
-            if match_operand(p.st, rel, our, i, index)
+            if match_operand(p.st, rel, our, i, index)?
                 && strategy_in(p.s, op, index.opfamily[i])? == strategy
                 && collation_matches(index.indexcollations[i], collation)
             {

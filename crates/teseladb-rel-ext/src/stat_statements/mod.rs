@@ -222,8 +222,7 @@ fn row(key: &Key, entry: &Entry, version: u8, (sees, with_text): (bool, bool)) -
         out.extend([count(0), time(0)]);
     }
     if from(12) {
-        // Nor is it run by several workers.
-        out.extend([count(0), count(0)]);
+        out.extend([count(entry.launches.wanted), count(entry.launches.launched)]);
     }
     if from(13) {
         out.extend([count(entry.generic), count(entry.custom)]);

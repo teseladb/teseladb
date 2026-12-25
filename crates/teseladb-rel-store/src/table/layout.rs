@@ -58,7 +58,12 @@ impl Layout {
         at: ReadAt,
     ) -> SqlResult<Layout> {
         // The layout is that of now: who changes it has the table for itself.
-        let record = kv.borrow_mut().get(&Layout::record(space), at.seeing(See::Latest))?;
+        Layout::at(s, space, kv, at.seeing(See::Latest))
+    }
+
+    /// The layout a table has for who reads at a moment.
+    pub fn at(s: &mut Session, space: TableSpace, kv: &KvHandle, at: ReadAt) -> SqlResult<Layout> {
+        let record = kv.borrow_mut().get(&Layout::record(space), at)?;
         let Some(record) = record else { return Ok(Layout::default()) };
         let bad = || corrupted("the layout of a table");
         let mut r = ByteReader::new(&record.bytes);

@@ -4,21 +4,21 @@
 //! is compiled and run on its subjects, and the result is compared with the output PCRE2 printed:
 //! the match and every capture group, `No match`, or the compile error. The files are BSD-licensed
 //! and are not copied into the repository: `scripts/fetch-pinned.sh
-//! crates/teseladb-mql/tests/pcre2.sha256` downloads them, checked against their SHA-256.
+//! crates/teseladb-regex/tests/pcre2.sha256` downloads them, checked against their SHA-256.
 
 use std::fmt::Write;
 use std::path::PathBuf;
 
-use teseladb_mql::regex::Regex;
+use teseladb_regex::Regex;
 
-/// Where `scripts/fetch-pinned.sh crates/teseladb-mql/tests/pcre2.sha256` puts the files.
+/// Where `scripts/fetch-pinned.sh crates/teseladb-regex/tests/pcre2.sha256` puts the files.
 fn testdata(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../.tools/pcre2/pcre2-10.43/testdata")
         .join(name);
     let bytes = std::fs::read(&path).unwrap_or_else(|e| {
         panic!(
-            "{}: {e}; run scripts/fetch-pinned.sh crates/teseladb-mql/tests/pcre2.sha256",
+            "{}: {e}; run scripts/fetch-pinned.sh crates/teseladb-regex/tests/pcre2.sha256",
             path.display()
         )
     });

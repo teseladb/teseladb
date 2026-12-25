@@ -12,8 +12,15 @@ use super::table::{Context, Source, flag};
 use super::{check, show, statement};
 
 /// The operations for the crates that keep variables.
-pub(super) const SETTINGS: Settings =
-    Settings { value, add, remove, reset, enter, leave: |s, nest| end_level(s, true, nest) };
+pub(super) const SETTINGS: Settings = Settings {
+    value,
+    add,
+    remove,
+    reset,
+    enter,
+    leave: |s, nest| end_level(s, true, nest),
+    undo: |s, nest| end_level(s, false, nest),
+};
 
 /// The value of a `SET` that is kept.
 pub(super) fn value(s: &mut Session, command: &VariableSetStmt) -> SqlResult<Option<String>> {

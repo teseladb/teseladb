@@ -7,8 +7,8 @@ use teseladb_keys::rel::{put_varint, tag};
 use teseladb_rel_core::index_support::{SpgAction, SpgChoose, SpgInner, SpgPickSplit};
 use teseladb_rel_core::{Datum, Session, SqlError, SqlResult};
 
-use super::function::{CHOOSE, COMPRESS, PICK_SPLIT};
-use super::{Shape, TWO, kind, put};
+use super::function::{CHOOSE, PICK_SPLIT};
+use super::{Shape, TWO, kind, leaf_value, put};
 use crate::index::tree::{Grow, Nodes};
 use crate::table::Index;
 
@@ -64,15 +64,15 @@ impl SpgGrow {
         self.tuples.len() - 1
     }
 
-    /// `spgdoinsert`.
-    fn insert(&mut self, s: &mut Session, row: RowName, datum: Datum) -> SqlResult<()> {
+    /// `spgdoinsert`. `leaf` is what the leaves have of the value.
+    fn insert(
+        &mut self,
+        s: &mut Session,
+        row: RowName,
+        datum: Datum,
+        mut leaf: Datum,
+    ) -> SqlResult<()> {
         let class = &self.index.clone().classes[0];
-        let mut leaf = if class.has(COMPRESS) {
-            let made = class.call(s, COMPRESS, &[Some(datum.clone())], ())?.0;
-            made.ok_or_else(|| SqlError::internal("a value of an index became null"))?
-        } else {
-            datum.clone()
-        };
         if self.tuples.is_empty() {
             self.empty();
         }
@@ -234,9 +234,11 @@ fn put_row((suffix, number): &RowName, out: &mut Vec<u8>) {
 
 impl Grow for SpgGrow {
     fn add(&mut self, s: &mut Session, row: RowName, values: Vec<Option<Datum>>) -> SqlResult<()> {
-        match values.into_iter().next().flatten() {
-            Some(datum) => self.insert(s, row, datum),
-            None => {
+        let datum = values.first().cloned().flatten();
+        let index = self.index.clone();
+        match (datum, leaf_value(s, &index, Some(&self.shape), values)?) {
+            (Some(datum), Some(leaf)) => self.insert(s, row, datum, leaf),
+            _ => {
                 self.nulls.push(row);
                 Ok(())
             }

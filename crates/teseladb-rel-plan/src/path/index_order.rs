@@ -81,8 +81,8 @@ fn match_operator(
         Ok(!contain_var_clause(node)? && !contain_volatile_functions(p.s, node)?)
     };
     let mut clause = op.clone();
-    if !(match_operand(p.st, rel, left, column, index) && is_value(p, right)?) {
-        if !match_operand(p.st, rel, right, column, index) || !is_value(p, left)? {
+    if !(match_operand(p.st, rel, left, column, index)? && is_value(p, right)?) {
+        if !match_operand(p.st, rel, right, column, index)? || !is_value(p, left)? {
             return Ok(None);
         }
         clause.opno = commutator(p.s, op.opno)?;

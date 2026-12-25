@@ -113,7 +113,8 @@ impl Shell {
         functions.add(&keys::FUNCTIONS);
         let (user, database) = (kit.session.user, kit.session.database);
         let services = services.expect("the services");
-        let mut session = Session::new(services, Rc::new(functions), user, database);
+        let mut session =
+            teseladb_rel_testkit::session(services, Rc::new(functions), user, database);
         let s = &mut session;
         teseladb_rel_types::prepare(s);
         teseladb_rel_parse::prepare(s);

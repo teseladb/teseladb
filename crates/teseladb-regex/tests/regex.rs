@@ -2,8 +2,7 @@
 //! FR-015): options, classes, quantifiers, groups, references, lookaround, the limit of steps and
 //! the compile errors.
 
-use teseladb_mql::codes;
-use teseladb_mql::regex::{MAX_PATTERN_LEN, Regex};
+use teseladb_regex::{ErrorKind, MAX_PATTERN_LEN, Regex};
 
 /// `(pattern, options, subject, matches)`.
 fn check(cases: &[(&str, &str, &str, bool)]) {
@@ -412,17 +411,14 @@ fn compile_errors() {
     ];
     for p in cases {
         let e = Regex::new(p, "").expect_err(p);
-        assert_eq!(e.code, codes::REGEX_INVALID, "{p}");
+        assert_eq!(e.kind, ErrorKind::Syntax, "{p}");
         assert!(e.message.starts_with("Regular expression is invalid: "), "{p}: {}", e.message);
     }
     let e = Regex::new("a", "g").unwrap_err();
-    assert_eq!(
-        (e.code, e.message.as_str()),
-        (codes::REGEX_INVALID_OPTION, "invalid flag in regex options: g")
-    );
-    assert_eq!(Regex::new("a\0b", "").unwrap_err().code, codes::BAD_VALUE);
+    assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Flag, "invalid flag in regex options: g"));
+    assert_eq!(Regex::new("a\0b", "").unwrap_err().kind, ErrorKind::Value);
     let long = "a".repeat(MAX_PATTERN_LEN + 1);
-    assert_eq!(Regex::new(&long, "").unwrap_err().code, codes::REGEX_INVALID);
+    assert_eq!(Regex::new(&long, "").unwrap_err().kind, ErrorKind::Syntax);
     assert!(Regex::new(&"a".repeat(MAX_PATTERN_LEN), "").is_ok());
 }
 
@@ -442,7 +438,7 @@ fn pathological_patterns_hit_the_step_limit() {
     let re = Regex::new("^(a+)+$", "").unwrap();
     let subject = format!("{}b", "a".repeat(40));
     let e = re.is_match(&subject).unwrap_err();
-    assert_eq!(e.code, codes::BAD_VALUE);
+    assert_eq!(e.kind, ErrorKind::Value);
     let re = Regex::new("(x+x+)+[yz]", "").unwrap();
     assert!(re.is_match(&"x".repeat(30)).is_err());
     // A long subject without backtracking stays under the limit.

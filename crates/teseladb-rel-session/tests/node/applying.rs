@@ -187,6 +187,19 @@ fn a_transaction_that_fails_is_tried_again_or_skipped() {
 }
 
 #[test]
+fn the_columns_that_the_publisher_does_not_have_take_their_default() {
+    let (mut there, mut here) = following("");
+    here.send("create sequence n");
+    here.send("alter table t add c interval default make_interval(days => 2), add d int default nextval('n')");
+    there.send("insert into t values (1, 'one'), (2, 'two')");
+    let jobs = look(&mut here, &mut Launcher::default());
+    let said = work(worker(&mut here, &jobs[0]), &jobs[0]);
+    assert_eq!(said.len(), 2, "{said:?}");
+    let rows = "a|b|c|d\n1|one|2 days|1\n2|two|2 days|2\n[SELECT 2]";
+    check(&mut here, &[("select * from t order by a", rows)]);
+}
+
+#[test]
 fn a_subscription_can_be_disabled_by_an_error() {
     let (mut there, mut here) = following(", disable_on_error");
     here.send("insert into t values (1, 'here')");

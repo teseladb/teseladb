@@ -3,6 +3,7 @@
 
 use teseladb_hlc::Hlc;
 use teseladb_range::rows::Undone;
+use teseladb_rel_core::commands::{Commands, Run};
 use teseladb_rel_core::services::Isolation;
 use teseladb_types::{DecodeError, Decoder, Encoder};
 
@@ -23,6 +24,8 @@ pub struct Shared {
     pub keeps_mark: bool,
     /// Its locks: they do not stop those that read for it.
     pub tables: Vec<(Object, u8)>,
+    /// The commands of what it wrote.
+    pub commands: Commands,
 }
 
 impl Shared {
@@ -35,6 +38,11 @@ impl Shared {
             e.u32(*from).u32(*to);
         }
         codec::put(&mut e, &self.tables);
+        let (current, from, ended) = self.commands.parts();
+        e.u32(current).u32(from).var(ended.len() as u64);
+        for run in ended {
+            e.u32(run.order).u32(run.command).u32(run.last);
+        }
         e.finish()
     }
 
@@ -51,7 +59,14 @@ impl Shared {
         for _ in 0..d.var()? {
             undone.push((d.u32()?, d.u32()?));
         }
-        Ok(Shared { xid, at, order, undone, keeps_mark, tables: codec::read(d)? })
+        let tables = codec::read(d)?;
+        let (current, from) = (d.u32()?, d.u32()?);
+        let mut ended = Vec::new();
+        for _ in 0..d.var()? {
+            ended.push(Run { order: d.u32()?, command: d.u32()?, last: d.u32()? });
+        }
+        let commands = Commands::of(xid, current, from, ended);
+        Ok(Shared { xid, at, order, undone, keeps_mark, tables, commands })
     }
 
     /// The level of isolation of those that read for it.
@@ -75,6 +90,7 @@ mod tests {
             undone: vec![(2, 4), (6, 7)],
             keeps_mark: true,
             tables: vec![(Object::Relation { database: Oid(5), relation: Oid(30_000) }, 8)],
+            commands: Commands::of(700, 3, 9, vec![Run { order: 1, command: 0, last: 2 }]),
         };
         let bytes = shared.encode();
         assert_eq!(Shared::decode(&bytes), Ok(shared));

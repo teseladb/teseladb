@@ -349,7 +349,7 @@ pub fn together(answers: impl IntoIterator<Item = Counted>) -> BTreeMap<Key, Cou
 /// The fewest bytes of a key.
 const KEY_LEN: usize = 6;
 
-fn put_key(e: &mut Encoder, key: &Key) {
+pub(super) fn put_key(e: &mut Encoder, key: &Key) {
     e.u8(key.kind as u8).u32(key.database.0).var(key.object);
 }
 
@@ -361,7 +361,7 @@ fn get_kind(d: &mut Decoder<'_>) -> Decoded<Kind> {
     }
 }
 
-fn get_key(d: &mut Decoder<'_>) -> Decoded<Key> {
+pub(super) fn get_key(d: &mut Decoder<'_>) -> Decoded<Key> {
     Ok(Key { kind: get_kind(d)?, database: Oid(d.u32()?), object: d.var()? })
 }
 

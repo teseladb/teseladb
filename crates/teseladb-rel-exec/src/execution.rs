@@ -3,12 +3,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use teseladb_rel_core::commands::Commands;
 use teseladb_rel_core::services::{Direction, RowId, Snapshot};
 use teseladb_rel_core::table_use::TablesInUse;
 use teseladb_rel_core::{Oid, Row, Session, SqlError, SqlResult, TupleDesc};
 use teseladb_rel_nodes::explain::Purpose;
 use teseladb_rel_nodes::instrument::{Measure, Report, TriggerReport};
-use teseladb_rel_nodes::pipeline::{Dest, Execution, Params};
+use teseladb_rel_nodes::pipeline::{Dest, Execution, Launches, Params};
 use teseladb_rel_nodes::{CmdType, Node, PlannedStmt};
 
 use crate::current;
@@ -24,13 +25,23 @@ use crate::state::{EState, ParamExec, Slot};
 use crate::trigger;
 use crate::typing::{target, target_desc};
 
-/// A plan ready to run.
+/// That the plan about to be made ready is of a query of a foreign key, with the snapshot that has to see what it changes too.
+/// The stage of the session has no place for it.
+#[derive(Default)]
+pub(crate) struct Checking(pub Option<Option<Snapshot>>);
+
+/// A plan ready to run. The triggers of a query of a foreign key are left for the statement whose trigger runs it
+/// (`EXEC_FLAG_SKIP_TRIGGERS`).
 pub fn execute(
     s: &mut Session,
     stmt: Rc<PlannedStmt>,
     params: Params,
 ) -> SqlResult<Box<dyn Execution>> {
-    Ok(Box::new(Running::new(s, stmt, params, How::default())?))
+    let how = match s.slot::<Checking>().0.take() {
+        Some(crosscheck) => How { crosscheck, leaves_triggers: true, ..How::default() },
+        None => How::default(),
+    };
+    Ok(Box::new(Running::new(s, stmt, params, how)?))
 }
 
 /// How a plan runs when it is not a statement by itself.
@@ -44,18 +55,6 @@ pub(crate) struct How {
     pub flow: Option<Rc<Flow>>,
     /// The others, for a worker that has them.
     pub mesh: Option<Rc<Mesh>>,
-}
-
-/// A plan of a query of a foreign key: its triggers are left for the statement whose trigger runs it
-/// (`EXEC_FLAG_SKIP_TRIGGERS`).
-pub(crate) fn execute_check(
-    s: &mut Session,
-    stmt: Rc<PlannedStmt>,
-    params: Params,
-    crosscheck: Option<Snapshot>,
-) -> SqlResult<Running> {
-    let how = How { crosscheck, leaves_triggers: true, ..How::default() };
-    Running::new(s, stmt, params, how)
 }
 
 /// A plan in execution.
@@ -209,6 +208,9 @@ impl Running {
         }
         let fires = self.changes_rows() && !self.leaves_triggers;
         let query = if fires { Some(trigger::begin(s)?) } else { None };
+        if self.changes_rows() || !self.es.stmt.row_marks.is_empty() {
+            s.slot::<Commands>().uses();
+        }
         let tables = self.es.tables();
         use_tables(s, &tables);
         self.held = Some(Held { tables, query });
@@ -348,6 +350,10 @@ impl Execution for Running {
         on_row: bool,
     ) -> SqlResult<Option<RowId>> {
         current::current_row(s, &self.es, &self.plan, (cursor, on_row), table)
+    }
+
+    fn launches(&self) -> Launches {
+        self.es.launches.get()
     }
 
     fn report(&self) -> Report {

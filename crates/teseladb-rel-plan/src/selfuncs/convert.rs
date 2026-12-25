@@ -87,7 +87,11 @@ fn number_of(s: &mut Session, value: &Datum, of: Oid) -> SqlResult<Option<f64>> 
             time as f64 + f64::from(zone) * 1_000_000.0
         }
         (t::MACADDROID | t::MACADDR8OID, value) => {
-            value.as_bytes()?.iter().fold(0.0, |n, b| n * 256.0 + f64::from(*b))
+            // Its two halves are numbers with sign in the reference, which for a `macaddr` of six bytes never shows.
+            let bytes = value.as_bytes()?;
+            let half = |b: &[u8]| f64::from(b.iter().fold(0i32, |n, b| (n << 8) | i32::from(*b)));
+            let (high, low) = bytes.split_at(bytes.len() / 2);
+            half(high) * 256f64.powi(low.len() as i32) + half(low)
         }
         // The family, the bits, and the address, of which four or five bytes count.
         (t::INETOID | t::CIDROID, value) => {
@@ -134,6 +138,8 @@ fn string_bytes(
     collation: Oid,
 ) -> SqlResult<Option<Vec<u8>>> {
     let text = match (of, value) {
+        // It is a string of C, which the byte 0 leaves empty.
+        (t::CHAROID, Datum::Char(0)) => return Ok(Some(Vec::new())),
         (t::CHAROID, Datum::Char(c)) => return Ok(Some(vec![*c])),
         (t::BPCHAROID | t::VARCHAROID | t::TEXTOID | t::NAMEOID, value) => value.as_str()?,
         _ => return Ok(None),
@@ -199,6 +205,17 @@ mod tests {
         // With digits and letters every character between them counts.
         let [value, ..] = strings_to_scalars([b"5", b"0", b"z"]);
         assert_eq!(value, 5.0 / 75.0);
+    }
+
+    #[test]
+    fn an_address_of_eight_bytes_has_a_sign() {
+        let s = &mut Kit::new(&[]).session;
+        let address = |first| Datum::bytes([first, 0, 0, 0, 0, 0, 0, 1]);
+        let of = |s: &mut Session, first| number_of(s, &address(first), t::MACADDR8OID);
+        assert_eq!(of(s, 1), Ok(Some(2f64.powi(56))));
+        assert_eq!(of(s, 0x80), Ok(Some(-(2f64.powi(63)))));
+        let empty = string_bytes(s, &Datum::Char(0), t::CHAROID, Oid::INVALID);
+        assert_eq!(empty, Ok(Some(Vec::new())));
     }
 
     #[test]

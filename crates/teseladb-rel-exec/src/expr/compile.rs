@@ -218,7 +218,8 @@ impl<'a> Compiler<'a> {
         for arg in args {
             types.push(expr_type(s, arg)?);
         }
-        let site = Site::new(s, function, collation)?.typed(types, result, variadic);
+        let mut site = Site::new(s, function, collation)?.typed(types, result, variadic);
+        site.state.computed = args.first().is_some_and(|first| !is_column(first));
         self.env.es.calls(&site.info);
         if site.info.returns_set {
             return Err(SqlError::unsupported(
@@ -616,4 +617,13 @@ pub(super) fn first_columns(row: &Row, count: usize) -> Row {
 fn becomes_another(to: Storage) -> bool {
     use Storage::{Float4, Float8, Int4, Int8};
     matches!(to, Int4 | Int8 | Storage::Oid | Float4 | Float8)
+}
+
+/// Whether an expression gives a column as it is, though it may be under another type.
+fn is_column(mut node: &Node) -> bool {
+    while let Node::RelabelType(relabel) = node {
+        let Some(arg) = &relabel.arg else { return false };
+        node = arg;
+    }
+    matches!(node, Node::Var(_))
 }

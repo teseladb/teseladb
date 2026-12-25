@@ -162,7 +162,7 @@ fn both(db: &mut Db, table: &Rc<Table>) -> [Vec<String>; 2] {
     let wanted = [1, 11];
     let columns = (1..=11).map(|c| wanted.contains(&c)).collect();
     let (kv, at) = (ranges.kv(s).unwrap(), ranges.at(s).unwrap());
-    let reader = Reader { table: table.clone(), kv, at, columns: Some(columns) };
+    let reader = Reader { table: table.clone(), kv, at, columns: Some(columns), division: None };
     let mut scan = OrderedScan::new(s, reader.clone(), ScanSpec::default(), None).unwrap();
     let mut rows = Vec::new();
     while let Some(row) = scan.next(s, Direction::Forward).unwrap() {

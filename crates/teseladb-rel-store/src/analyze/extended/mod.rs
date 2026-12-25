@@ -28,7 +28,7 @@ use teseladb_rel_nodes::{CollateExpr, Flow, Node, VisitorMut};
 use super::Options;
 use super::column::{Column, Values};
 use super::sample::{Sample, Wanted};
-use crate::table::nodes;
+use crate::table::{nodes, prepared};
 use data::{Data, Dimension};
 
 /// How a row is inside an array.
@@ -229,11 +229,11 @@ fn make(
 ) -> SqlResult<()> {
     let evaluate = s.slot::<Pipeline>().evaluate;
     let mut computed = Vec::with_capacity(entry.expressions.len());
-    for expression in &entry.expressions {
+    for expression in prepared(s, entry.expressions.clone())? {
         let mut values = Vec::with_capacity(sample.rows.len());
         for row in &sample.rows {
             s.check()?;
-            values.push(evaluate(s, expression, row)?);
+            values.push(evaluate(s, &expression, row)?);
         }
         computed.push(values);
     }

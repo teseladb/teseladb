@@ -16,7 +16,7 @@ use teseladb_rel_parse::analyze::state::ParseState;
 use super::grouping::{is_hashable, is_sortable, not_implemented};
 use super::planner::{Level, choose_plan_name, path_target, subquery_planner};
 use crate::distributed::append::gather_union;
-use crate::distributed::gather::apply_projection;
+use crate::distributed::gather::{apply_projection, projection};
 use crate::distributed::partial;
 use crate::info::clause::PathKey;
 use crate::info::rel::{RelKind, UpperRel};
@@ -131,8 +131,8 @@ fn recurse(
         p.st[rel].pathlist = paths;
         let mut paths = Vec::new();
         for id in p.st[rel].partial_pathlist.clone() {
-            let path = make::projection(p, p.st[id].parent, id, target.clone());
-            paths.push(p.st.add_path_node(path));
+            let parent = p.st[id].parent;
+            paths.push(projection(p, root, parent, id, target.clone())?);
         }
         p.st[rel].partial_pathlist = paths;
     }

@@ -35,5 +35,5 @@ fn leave(s: &mut Session, level: usize) -> SqlResult<()> {
 
 /// The levels alone: what a kit has.
 pub(crate) fn settings() -> Settings {
-    Settings { enter, leave, ..Settings::default() }
+    Settings { enter, leave, undo: leave, ..Settings::default() }
 }

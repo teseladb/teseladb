@@ -11,7 +11,7 @@ use teseladb_rel_core::{Oid, Session, SqlError, SqlResult, Txn};
 use teseladb_rel_store::index::derived::Derived;
 use teseladb_rel_store::kv::memory::MemoryKv;
 use teseladb_rel_store::kv::{
-    Kept, Kv, KvChanges, KvCursor, KvHandle, KvPages, KvPieces, KvSource, KvValue, KvWrite,
+    Kept, Kv, KvChanges, KvCursor, KvHandle, KvPages, KvPart, KvPieces, KvSource, KvValue, KvWrite,
     LockOutcome, Place, ReadAt, ScanOpts, Span, SpanStats, WriteBatch,
 };
 
@@ -147,6 +147,14 @@ impl Kv for Counted {
 
     fn stats(&mut self, span: &Span) -> SqlResult<SpanStats> {
         self.kv.stats(span)
+    }
+
+    fn parts(&mut self, span: &Span) -> SqlResult<Vec<KvPart>> {
+        self.kv.parts(span)
+    }
+
+    fn part_cuts(&mut self, part: &KvPart, places: &[u64]) -> SqlResult<Vec<Vec<u8>>> {
+        self.kv.part_cuts(part, places)
     }
 }
 

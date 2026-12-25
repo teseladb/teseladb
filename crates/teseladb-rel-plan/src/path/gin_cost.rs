@@ -2,13 +2,14 @@
 //! elements its conditions look for.
 
 use teseladb_rel_core::array::Array;
+use teseladb_rel_core::ids::pg_class;
 use teseladb_rel_core::ids::pg_collation::DEFAULT_COLLATION_OID;
 use teseladb_rel_core::index_support::{GinQuery, GinSearchMode, PLACEHOLDER, call};
-use teseladb_rel_core::{Datum, Oid, SqlError, SqlResult};
+use teseladb_rel_core::{CacheId, Datum, Oid, SqlError, SqlResult};
 use teseladb_rel_nodes::{Node, OpExpr, ScalarArrayOpExpr};
 
 use super::clausesel::{Within, index_selectivity};
-use super::cost::{IndexCost, cpu_index_tuple_cost, index_pages_fetched, random_page_cost};
+use super::cost::{IndexCost, cpu_index_tuple_cost, index_pages_fetched, page_costs};
 use super::index_cost::{PAGE_CPU, Scanned, operands_cost};
 use crate::info::rel::IndexOptInfo;
 use crate::info::{Planner, RootId};
@@ -56,10 +57,11 @@ impl Counts {
         let strategy = strategy_in(p.s, op, family)?;
         let extract = opfamily_proc(p.s, family, of, of, EXTRACT_QUERY)?;
         if !extract.is_valid() {
+            let row = p.s.need(CacheId::Reloid, &[index.indexoid.into()])?;
             return Err(SqlError::internal(format!(
-                "missing support function {EXTRACT_QUERY} for attribute {} of index {}",
+                "missing support function {EXTRACT_QUERY} for attribute {} of index \"{}\"",
                 column + 1,
-                index.indexoid
+                row.str(pg_class::RELNAME)?
             )));
         }
         let given = index.indexcollations[column];
@@ -224,7 +226,8 @@ pub(super) fn gin_cost(
     if whole || quals.is_empty() {
         (counts.partial, counts.exact, counts.search) = (0.0, entries, entries);
     }
-    let (operator, page_cost) = (cpu_operator_cost(p.s), random_page_cost(p.s));
+    let (page_cost, _) = page_costs(p, index.reltablespace)?;
+    let operator = cpu_operator_cost(p.s);
     let page_cpu = PAGE_CPU * operator;
     let times = of.loop_count * counts.scans;
     let again = times > 1.0;

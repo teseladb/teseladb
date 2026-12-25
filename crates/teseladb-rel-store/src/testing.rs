@@ -43,6 +43,8 @@ pub struct Ranges {
     pub meanwhile: Cell<Option<Meanwhile>>,
     /// What happens while those who read at an older snapshot are waited for.
     pub older: Cell<Option<Meanwhile>>,
+    /// The tables whose users were waited for, with the lock theirs conflicted with.
+    pub lockers: Cell<Vec<(Oid, i32)>>,
     /// Whether the catalogs are only read in a transaction, as those of a node.
     pub strict: Cell<bool>,
 }
@@ -89,6 +91,9 @@ impl Catalog for Catalogs {
     }
     fn version(&self, s: &mut Session) -> u64 {
         self.0.version(s)
+    }
+    fn touched(&self, s: &mut Session, catalog: Oid) -> SqlResult<()> {
+        self.0.touched(s, catalog)
     }
 }
 
@@ -202,6 +207,15 @@ impl Txn for TestTxn {
             _ => Ok(()),
         }
     }
+    fn wait_for_lockers(&self, _: &mut Session, table: Oid, mode: i32) -> SqlResult<()> {
+        if self.0.txn.get() == 0 {
+            return absent();
+        }
+        let mut all = self.0.lockers.take();
+        all.push((table, mode));
+        self.0.lockers.set(all);
+        Ok(())
+    }
     fn wait_for_older_snapshots(&self, s: &mut Session) -> SqlResult<()> {
         self.0.older.get().map_or(Ok(()), |older| older(s))
     }
@@ -240,7 +254,13 @@ impl Db {
         Db::with(kv, FnTable::default())
     }
 
-    pub fn with(kv: &MemoryKv, functions: FnTable) -> Db {
+    pub fn with(kv: &MemoryKv, mut functions: FnTable) -> Db {
+        // The errors of an index write the values of its key.
+        functions.add(&[
+            ("int4out", |_, c| Ok(Some(Datum::text(c.arg(0)?.as_i32()?.to_string())))),
+            ("textout", |_, c| Ok(Some(c.arg(0)?.clone()))),
+            ("box_out", |_, _| Ok(Some(Datum::text("a box")))),
+        ]);
         let ranges = Rc::new(Ranges {
             kv: kv.clone(),
             txn: Cell::new(0),
@@ -251,6 +271,7 @@ impl Db {
             snapshots: Cell::new(None),
             meanwhile: Cell::new(None),
             older: Cell::new(None),
+            lockers: Cell::default(),
             strict: Cell::new(false),
         });
         let shared = ranges.clone();

@@ -9,8 +9,10 @@ use teseladb_rel_catalog::dependency::LARGE_OBJECTS;
 use teseladb_rel_catalog::lease::Leases;
 use teseladb_rel_catalog::namespace::find_default_conversion;
 use teseladb_rel_catalog::publication;
+use teseladb_rel_catalog::syscache::PREPARED_CHANGE;
 use teseladb_rel_core::large_object::LargeObjects;
 use teseladb_rel_core::server_file::{ServerFiles, ServerPrograms};
+use teseladb_rel_core::services::PreparedEnd;
 use teseladb_rel_core::{
     Catalog, FnTable, HashMap, Oid, Relation, Services, Session, SqlError, SqlResult, Store, Txn,
 };
@@ -247,7 +249,9 @@ impl Core {
     /// start says others.
     #[must_use]
     pub fn session(&self, cluster: Rc<dyn Cluster>, port: Rc<dyn Port>) -> (Session, Rc<Txns>) {
-        let txns = Rc::new(Txns::new(cluster.clone()));
+        let ends: [(_, PreparedEnd); 2] =
+            [(PREPARED_CHANGE, leases::end_prepared), (stat::PREPARED, stat::end_prepared)];
+        let txns = Rc::new(Txns::new(cluster.clone()).ending(&ends));
         let channel = Rc::new(Channel::new(port));
         let catalog: Rc<dyn Catalog> = self.catalog.clone();
         let store: Rc<dyn Store> = Rc::new(SessionStore(Rc::new(self.store.clone())));

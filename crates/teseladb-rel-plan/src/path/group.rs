@@ -115,22 +115,26 @@ fn agg_cost(
     quals: &[Node],
     input: Input,
 ) -> SqlResult<Input> {
-    let compare = cpu_operator_cost(p.s) * keys * input.rows;
-    let transition = costs.transition.startup + costs.transition.per_tuple * input.rows;
-    let last = costs.last.per_tuple * groups + cpu_tuple_cost(p.s) * groups;
+    // Rows in order have to cost the same as hashes to the last bit, so both add the same things one by one and in the same
+    // order. The one that gives rows sooner wins then.
+    let work = |from: f64| {
+        let moved = from + costs.transition.startup + costs.transition.per_tuple * input.rows;
+        moved + cpu_operator_cost(p.s) * keys * input.rows + costs.last.startup
+    };
+    let give = |from: f64| from + costs.last.per_tuple * groups + cpu_tuple_cost(p.s) * groups;
     let mut made = Input { rows: groups, ..input };
     match strategy {
         AggStrategy::AggPlain => {
-            made.startup = input.total + transition + costs.last.startup + costs.last.per_tuple;
+            let moved = input.total + costs.transition.startup;
+            let moved = moved + costs.transition.per_tuple * input.rows;
+            made.startup = moved + costs.last.startup + costs.last.per_tuple;
             made.total = made.startup + cpu_tuple_cost(p.s);
             made.rows = 1.0;
         }
-        AggStrategy::AggSorted | AggStrategy::AggMixed => {
-            made.total += transition + compare + costs.last.startup + last;
-        }
+        AggStrategy::AggSorted | AggStrategy::AggMixed => made.total = give(work(input.total)),
         AggStrategy::AggHashed => {
-            made.startup = input.total + transition + compare + costs.last.startup;
-            made.total = made.startup + last;
+            made.startup = work(input.total);
+            made.total = give(made.startup);
         }
     }
     if matches!(strategy, AggStrategy::AggHashed | AggStrategy::AggMixed) {

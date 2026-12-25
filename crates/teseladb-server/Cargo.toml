@@ -50,6 +50,10 @@ name = "admin_port"
 harness = false
 
 [[test]]
+name = "rel_http_cluster"
+harness = false
+
+[[test]]
 name = "api_keys"
 harness = false
 
@@ -207,6 +211,10 @@ harness = false
 
 [[test]]
 name = "node"
+harness = false
+
+[[test]]
+name = "rel_waits"
 harness = false
 
 [[test]]
@@ -445,6 +453,8 @@ teseladb-rel-search = { workspace = true }
 teseladb-rel-session = { workspace = true }
 teseladb-rel-store = { workspace = true }
 teseladb-rel-txn = { workspace = true }
+# The numbers of the cursors, which say in which node each one is.
+teseladb-session = { path = "../teseladb-session" }
 teseladb-sql = { path = "../teseladb-sql" }
 teseladb-sqlexec = { path = "../teseladb-sqlexec" }
 teseladb-sqlwire = { path = "../teseladb-sqlwire" }
@@ -454,5 +464,4 @@ teseladb-search = { path = "../teseladb-search" }
 
 [dev-dependencies]
 teseladb-rel-testkit = { workspace = true }
-teseladb-session = { path = "../teseladb-session" }
 teseladb-sqltest = { path = "../teseladb-sqltest" }

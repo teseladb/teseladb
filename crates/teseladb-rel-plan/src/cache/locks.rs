@@ -20,7 +20,9 @@ pub fn of_queries(queries: &[Query]) -> Vec<TableLock> {
     scan.locks
 }
 
-/// The locks of its plans, which have the partitions too (`AcquireExecutorLocks`).
+/// The locks of its plans, which have the partitions too (`AcquireExecutorLocks`), and those of the indexes they read by. The
+/// executor of the reference takes these when it opens each one, with the mode of its table; here they are taken before it is
+/// seen whether the plan is still good, since an index made again meanwhile can lack rows for the snapshot there is.
 pub fn of_plans(plans: &[Rc<PlannedStmt>]) -> Vec<TableLock> {
     let mut scan = Scan::default();
     for plan in plans {
@@ -33,8 +35,39 @@ pub fn of_plans(plans: &[Rc<PlannedStmt>]) -> Vec<TableLock> {
                 scan.entry(entry);
             }
         }
+        let mut indexes = Indexes { rtable: &plan.rtable, locks: &mut scan.locks };
+        for tree in plan.plan_tree.iter().chain(&plan.subplans) {
+            let _ = indexes.node(tree);
+        }
     }
     scan.locks
+}
+
+/// The indexes a plan reads by.
+struct Indexes<'a> {
+    rtable: &'a [Node],
+    locks: &'a mut Vec<TableLock>,
+}
+
+impl Visitor for Indexes<'_> {
+    fn node(&mut self, node: &Node) -> Flow {
+        let read = match node {
+            Node::IndexScan(n) => Some((&n.scan, n.indexid)),
+            Node::IndexOnlyScan(n) => Some((&n.scan, n.indexid)),
+            Node::BitmapIndexScan(n) => Some((&n.scan, n.indexid)),
+            _ => None,
+        };
+        if let Some((scan, index)) = read
+            && let Some(at) = (scan.scanrelid as usize).checked_sub(1)
+            && let Some(Node::RangeTblEntry(table)) = self.rtable.get(at)
+        {
+            let lock = (index, table.rellockmode);
+            if !self.locks.contains(&lock) {
+                self.locks.push(lock);
+            }
+        }
+        node.visit_children(self)
+    }
 }
 
 /// Takes some locks for what was made with a stamp. `false` if it is not good any more, as someone changed a table while this

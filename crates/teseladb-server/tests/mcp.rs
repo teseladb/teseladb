@@ -281,8 +281,9 @@ fn every_tool_in_read_only_mode_writes_nothing() {
             calls += 1;
         }
     }
-    // The 25 tools of the reference server and the node's own `sql` (025 FR-075), read-only too.
-    assert_eq!(calls, 8 * 26);
+    // The 25 tools of the reference server and the node's own `sql` (025 FR-075), `semantic-search` and `hybrid-search`
+    // (026), read-only too.
+    assert_eq!(calls, 8 * 28);
     assert_eq!(state(&mut wire), before);
     assert!(node.stop().success());
 }

@@ -30,13 +30,14 @@ CATALOGS = {
     "pg_cast": "oid >= 16384",
     "pg_type": f"typrelid in {OURS} or typrelid = 0 and typnamespace = 'public'::regnamespace"
     " and not exists (select from pg_type e where e.oid = t.typelem and e.typrelid <> 0)",
+    "pg_enum": "true",
     "pg_class": f"t.oid in {OURS}",
     "pg_attribute": f"attrelid in {OURS}",
     "pg_index": f"indrelid in {OURS}",
     "pg_statistic": f"starelid in {OURS}",
     "pg_inherits": f"inhrelid in {OURS}",
     "pg_partitioned_table": f"partrelid in {OURS}",
-    "pg_constraint": f"conrelid in {OURS}",
+    "pg_constraint": f"conrelid in {OURS} or contypid >= 16384",
     "pg_attrdef": f"adrelid in {OURS}",
     "pg_proc": "pronamespace = 'public'::regnamespace",
     "pg_statistic_ext": f"stxrelid in {OURS}",
@@ -44,10 +45,12 @@ CATALOGS = {
 }
 # The fields nobody compares.
 IGNORED = {"location", "parallel_safe", "queryId", "planId", "planOrigin", "stmt_location", "stmt_len", "jitFlags"}
-ARRAYS = {1000, 1005, 1007, 1009, 1010, 1015, 1016, 1022, 1028, 1182, 1231, 3645, 3807}
+ARRAYS = {1000, 1005, 1007, 1009, 1010, 1015, 1016, 1021, 1022, 1028, 1182, 1231, 3645, 3807}
 # The types whose values have their length before them.
 TEXTS = {25, 1042, 1043, 1700, 3615, 3802}
 OIDS = {24, 26, 2202, 2203, 2204, 2205, 2206, 3734, 3769, 4089, 4096}
+MACADDR8 = 774
+FIRST_OF_A_USER = 16384
 MISSING = "<>"
 
 
@@ -183,9 +186,10 @@ def constant(fields):
         return f"char:{data[0]}"
     if of in (700, 701):
         return f"float{length}:{number(data[:length], False)}"
-    if of in OIDS:
+    if of in OIDS or length == 4 and of >= FIRST_OF_A_USER:
+        # The only types of a user with four bytes are the enumerated ones.
         return f"oid:{number(data[:4], False)}"
-    if length in (2, 4, 8):
+    if length in (2, 4, 8) and of != MACADDR8:
         return f"int{length}:{number(data[:length])}"
     if of in ARRAYS:
         data = array(data)
@@ -196,7 +200,18 @@ def constant(fields):
     return "bytes:" + data.hex()
 
 
-VALUES = {4451: int4_multirange}
+def numeric_range(data):
+    """A range whose bounds have a length of one byte before them, as ours has them."""
+    out, at = data[:4], 4
+    while at < len(data) - 1:
+        length = data[at] >> 1
+        bound = data[at + 1 : at + length]
+        out += bytes(padded(len(out), 4) - len(out)) + len(bound).to_bytes(4, "little") + bound
+        at += length
+    return out + data[-1:]
+
+
+VALUES = {3906: numeric_range, 4451: int4_multirange}
 
 
 def convert(value, of, short):

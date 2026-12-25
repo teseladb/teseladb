@@ -15,7 +15,7 @@ use super::create_scan::{gating_quals, order_quals};
 use super::create_sort::sort_for_merge;
 use super::params::{replace_params, take_params_of};
 use super::reparam::by_child;
-use crate::distributed::network;
+use crate::distributed::{network, partial};
 use crate::info::clause::PathKey;
 use crate::info::path::{JoinPath, Path, PathKind};
 use crate::info::target::{entry, make_entry};
@@ -49,7 +49,7 @@ fn join_of(
     root: RootId,
     path: &Path,
     join: &JoinPath,
-    own: &[RinfoId],
+    (tlist, own): (Vec<Node>, &[RinfoId]),
 ) -> SqlResult<Join> {
     let quals = order_quals(p, root, join.restrictinfo.clone())?;
     let (mut joinqual, mut others) = if is_outer_join(join.jointype) {
@@ -62,7 +62,6 @@ fn join_of(
         replace_params(p, root, &mut joinqual)?;
         replace_params(p, root, &mut others)?;
     }
-    let tlist = path_tlist(p, root, path)?;
     Ok(Join {
         plan: Plan { qual: others, ..plan_of(path, tlist) },
         jointype: join.jointype,
@@ -85,6 +84,7 @@ fn nestloop_plan(
     path: &Path,
     join: &JoinPath,
 ) -> SqlResult<Node> {
+    let tlist = path_tlist(p, root, path)?;
     let outer_rel = p.st[join.outer].parent;
     let inner = by_child(p, root, join.inner, outer_rel)?;
     let mut outer = recurse(p, root, join.outer, 0)?;
@@ -94,7 +94,7 @@ fn nestloop_plan(
     p.st[root].cur_outer_rels = outside.union(&left);
     let inner = recurse(p, root, inner, 0)?;
     p.st[root].cur_outer_rels = outside.clone();
-    let node = join_of(p, root, path, join, &[])?;
+    let node = join_of(p, root, path, join, (tlist, &[]))?;
     let mut req_outer = path.req_outer();
     for relid in path.req_outer().iter() {
         if let Some(rel) = p.st[root].base_rel_opt(relid as i32) {
@@ -105,6 +105,7 @@ fn nestloop_plan(
     let params = take_params_of(p, root, &left, &req_outer)?;
     let mut tlist = targetlist(&outer);
     let given = tlist.len();
+    let mut is_safe = base(&mut outer)?.parallel_safe;
     let mut nest_params = Vec::with_capacity(params.len());
     for mut param in params {
         let there = |e: &TargetEntry| e.expr.as_ref() == Some(&param.paramval);
@@ -115,6 +116,7 @@ fn nestloop_plan(
             {
                 replace_params(p, root, std::slice::from_mut(expr))?;
             }
+            is_safe = is_safe && partial::is_safe(p, root, std::slice::from_ref(&param.paramval))?;
             let resno = tlist.len() + 1;
             tlist.push(make_entry(param.paramval.clone(), resno, None, true).into());
         }
@@ -126,7 +128,7 @@ fn nestloop_plan(
         nest_params.push(entry.into());
     }
     if tlist.len() > given {
-        outer = change_targetlist(outer, tlist)?;
+        outer = change_targetlist(outer, tlist, is_safe)?;
     }
     let nest = NestLoop { join: with_sides(node, outer, inner), nest_params };
     if network::is_lookup(p.st, join.inner) {
@@ -135,12 +137,14 @@ fn nestloop_plan(
     Ok(nest.into())
 }
 
-/// `change_plan_targetlist`.
-pub fn change_targetlist(mut plan: Node, tlist: Vec<Node>) -> SqlResult<Node> {
+/// `change_plan_targetlist`. `is_safe` is whether a worker can work out the new columns.
+fn change_targetlist(mut plan: Node, tlist: Vec<Node>, is_safe: bool) -> SqlResult<Node> {
     if !plan_can_project(&plan) {
-        return inject_projection(plan, tlist);
+        plan = inject_projection(plan, tlist)?;
+    } else {
+        base(&mut plan)?.targetlist = tlist;
     }
-    base(&mut plan)?.targetlist = tlist;
+    base(&mut plan)?.parallel_safe &= is_safe;
     Ok(plan)
 }
 
@@ -181,10 +185,11 @@ fn mergejoin_plan(
     else {
         return Err(SqlError::internal("a path that is not of a merge join"));
     };
+    let tlist = path_tlist(p, root, path)?;
     let small = |keys: &[PathKey]| if keys.is_empty() { 0 } else { SMALL };
     let mut outer = recurse(p, root, join.outer, small(outersortkeys))?;
     let mut inner = recurse(p, root, join.inner, small(innersortkeys))?;
-    let node = join_of(p, root, path, join, clauses)?;
+    let node = join_of(p, root, path, join, (tlist, clauses))?;
     let left = p.st[p.st[join.outer].parent].relids.clone();
     let right = p.st[p.st[join.inner].parent].relids.clone();
     let switched = switched(p, clauses, &left)?;
@@ -275,9 +280,10 @@ fn hashjoin_plan(
     let PathKind::Hash { clauses, num_batches, inner_rows_total, .. } = &path.kind else {
         return Err(SqlError::internal("a path that is not of a hash join"));
     };
+    let tlist = path_tlist(p, root, path)?;
     let mut outer = recurse(p, root, join.outer, if *num_batches > 1 { SMALL } else { 0 })?;
     let mut inner = recurse(p, root, join.inner, SMALL)?;
-    let node = join_of(p, root, path, join, clauses)?;
+    let node = join_of(p, root, path, join, (tlist, clauses))?;
     let left = p.st[p.st[join.outer].parent].relids.clone();
     let switched = switched(p, clauses, &left)?;
     // The rows of other nodes go to the workers by their keys, and each one makes the table of its own.

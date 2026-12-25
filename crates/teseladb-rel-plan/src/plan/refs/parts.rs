@@ -8,7 +8,7 @@ use teseladb_rel_parse::analyze::build::null_const;
 use super::{At, Vars, fix_list, set_refs};
 use crate::info::Planner;
 use crate::plan::create::{base, label};
-use crate::plan::subplans::init_plans_cost;
+use crate::plan::subplans::{are_safe, init_plans_cost};
 use crate::util::walk::{Mutate, mutate_children};
 
 /// A column of a node that gives no rows of a table: which row of an inherited table it was has no value, and a column of a
@@ -126,6 +126,7 @@ pub(super) fn take_place(above: &mut Plan, below: &mut Plan) -> SqlResult<()> {
         let cost = init_plans_cost(&above.init_plan);
         below.startup_cost += cost;
         below.total_cost += cost;
+        below.parallel_safe &= are_safe(&above.init_plan);
         let own = std::mem::take(&mut below.init_plan);
         below.init_plan = std::mem::take(&mut above.init_plan);
         below.init_plan.extend(own);

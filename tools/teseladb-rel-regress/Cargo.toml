@@ -13,5 +13,8 @@ workspace = true
 [dependencies]
 teseladb-rel-catalog.workspace = true
 teseladb-rel-core.workspace = true
+teseladb-rel-lang.workspace = true
+teseladb-rel-nodes.workspace = true
+teseladb-rel-plan.workspace = true
 teseladb-rel-store.workspace = true
 teseladb-rel-types.workspace = true

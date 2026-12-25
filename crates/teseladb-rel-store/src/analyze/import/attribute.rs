@@ -11,10 +11,11 @@ use teseladb_rel_core::{
 };
 
 use super::{
-    Argument, Arguments, Part, Result, Typed, Wrong, list_length, put, read_array, read_or_warn,
-    seen, statistics, target, warn_value,
+    Argument, Arguments, Part, Result, Typed, Wrong, holding, put, read_list, read_or_warn, seen,
+    statistics, target, warn_value,
 };
 use crate::analyze::column::{Stats, floats};
+use teseladb_rel_data::array::take_apart;
 
 const SCHEMA: usize = 0;
 const RELATION: usize = 1;
@@ -124,9 +125,9 @@ fn values(
     or_empty: bool,
 ) -> SqlResult<Option<(Datum, usize)>> {
     let (name, text) = (KNOWN[n].0, args.text(n)?);
-    let read = read_array(s, text, element, modifier);
-    let Some(array) = read_or_warn(s, read, |e| e)? else { return Ok(None) };
-    let text = match list_length(s, &array, or_empty)? {
+    let read = read_list(s, text, (element, modifier), or_empty);
+    let Some((array, length)) = read_or_warn(s, read, |e| e)? else { return Ok(None) };
+    let text = match length {
         Ok(count) => return Ok(Some((array, count))),
         Err(Wrong::Dimensions) if or_empty => {
             format!("\"{name}\" must be an empty or one-dimensional array")
@@ -259,7 +260,8 @@ fn set(
             row = row.with(column, Some(value.clone()));
         }
     }
-    let (row, all) = parts(s, args, &wanted, (row, &typed), (element, range))?;
+    let own = (row, &typed);
+    let (row, all) = holding(s, relation, |s| parts(s, args, &wanted, own, (element, range)))?;
     if get_attnum(s, relation, name)? == 0 {
         return Err(no_column(format!(
             "could not restore statistics for column \"{name}\": it was dropped during the import"
@@ -290,7 +292,7 @@ fn parts(
     if wanted.common {
         let frequencies = args.need(COMMON_FREQUENCIES)?.clone();
         let read = values(s, args, COMMON, own, false)?;
-        let expected = list_length(s, &frequencies, false)?.unwrap_or_default();
+        let expected = take_apart(s, &frequencies)?.0.values.len();
         match read {
             Some((array, count)) if count == expected => {
                 let part = Part {

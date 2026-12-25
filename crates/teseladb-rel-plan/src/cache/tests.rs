@@ -8,8 +8,9 @@ use teseladb_rel_catalog::namespace::create;
 use teseladb_rel_catalog::syscache::RelCatalog;
 use teseladb_rel_core::Services;
 use teseladb_rel_nodes::{
-    CommonTableExpr, DeallocateStmt, ExplainStmt, Query, RTEKind, RangeTblEntry, ResultPlan,
-    SubLink, TargetEntry,
+    BitmapAnd, BitmapHeapScan, BitmapIndexScan, CommonTableExpr, DeallocateStmt, ExplainStmt,
+    IndexOnlyScan, IndexScan, NestLoop, Query, RTEKind, RangeTblEntry, ResultPlan, Scan, SubLink,
+    TargetEntry,
 };
 use teseladb_rel_testkit::{Kit, TableLocks};
 
@@ -197,6 +198,35 @@ fn the_locks_of_the_queries_are_those_of_every_table_they_have() {
     };
     assert_eq!(locks::of_queries(&[command(explain.into())]), all);
     assert!(locks::of_queries(&[command(DeallocateStmt::default().into())]).is_empty());
+}
+
+#[test]
+fn the_locks_of_a_plan_are_those_of_its_indexes_too() {
+    let scan = |table: u32| Scan { scanrelid: table, ..Scan::default() };
+    let below = |indexid: u32| BitmapIndexScan {
+        scan: scan(2),
+        indexid: Oid(indexid),
+        ..BitmapIndexScan::default()
+    };
+    let both = BitmapAnd {
+        bitmapplans: vec![below(20).into(), below(21).into(), below(20).into()],
+        ..BitmapAnd::default()
+    };
+    let mut heap = BitmapHeapScan { scan: scan(2), ..BitmapHeapScan::default() };
+    heap.scan.plan.lefttree = Some(both.into());
+    let one = IndexScan { scan: scan(1), indexid: Oid(10), ..IndexScan::default() };
+    let mut join = NestLoop::default();
+    join.join.plan.lefttree = Some(one.into());
+    join.join.plan.righttree = Some(heap.into());
+    let alone = IndexOnlyScan { scan: scan(1), indexid: Oid(11), ..IndexOnlyScan::default() };
+    let plan = Rc::new(PlannedStmt {
+        rtable: vec![table(1, 1).into(), table(2, 3).into()],
+        plan_tree: Some(join.into()),
+        subplans: vec![alone.into()],
+        ..PlannedStmt::default()
+    });
+    let all = [(1, 1), (2, 3), (10, 1), (20, 3), (21, 3), (11, 1)].map(|(t, m)| (Oid(t), m));
+    assert_eq!(locks::of_plans(&[plan]), all);
 }
 
 #[test]

@@ -139,7 +139,30 @@ fn decode(bytes: &[u8]) -> SqlResult<Settings> {
 /// Their range does not answer.
 pub fn settings(cluster: &Rc<dyn Cluster>, root: &[u8]) -> SqlResult<Settings> {
     let rows = all(cluster, &key(root, Part::Settings, Oid::INVALID, &[]))?;
-    rows.first().map_or(Ok(Settings::new()), |(_, bytes)| decode(bytes))
+    let own = rows.iter().find(|(rest, _)| rest.is_empty());
+    own.map_or(Ok(Settings::new()), |(_, bytes)| decode(bytes))
+}
+
+/// What follows the key of the settings in that of the time zone, which `ALTER SYSTEM RESET ALL` does not take out.
+const ZONE: u64 = 1;
+
+/// The time zone the cluster was created with. The first node that asks gives its own, and it is the one of all of them
+/// from then on, whatever their systems have.
+///
+/// # Errors
+///
+/// Its range does not answer.
+pub fn zone(cluster: &Rc<dyn Cluster>, root: &[u8], own: &str) -> SqlResult<String> {
+    let key = key(root, Part::Settings, Oid::INVALID, &[ZONE]);
+    loop {
+        if let Some((_, zone)) = all(cluster, &key)?.into_iter().next() {
+            let unreadable = |_| SqlError::internal("the time zone of the cluster cannot be read");
+            return String::from_utf8(zone).map_err(unreadable);
+        }
+        if put(cluster, key.clone(), Some(own.as_bytes().to_vec()), Wants::Absent)? {
+            return Ok(own.to_owned());
+        }
+    }
 }
 
 /// Writes a setting of the cluster, or takes it out without a value; every one of them without a name. One that is written

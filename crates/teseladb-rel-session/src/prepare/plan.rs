@@ -12,7 +12,7 @@ use teseladb_rel_plan::cache::{Choice, Stamp, is_for_role, is_transient, locks};
 
 use crate::dispatch::{tag, utility};
 use crate::node::activity;
-use crate::portal::{Shape, Strategy, strategy, with_snapshot};
+use crate::portal::{Shape, Strategy, at_some_snapshot, strategy, with_snapshot};
 
 /// The plans of a statement.
 pub type Plans = Vec<Rc<PlannedStmt>>;
@@ -124,7 +124,7 @@ impl Source {
         let made = Rc::new(Stamp::now(s)?);
         self.generic.take();
         let types = ParamTypes { types: self.param_types.clone(), fixed: true };
-        let (queries, _) = with_snapshot(s, |s| super::analyze(s, raw, &self.text, types))?;
+        let (queries, _) = at_some_snapshot(s, |s| super::analyze(s, raw, &self.text, types))?;
         let desc = result_desc(s, &queries)?;
         if !same_columns(desc.as_deref(), self.desc.as_deref()) {
             let message = "cached plan must not change result type";
@@ -209,7 +209,8 @@ pub(crate) fn plan(
             }
         } else {
             let params = params.clone();
-            with_snapshot(s, |s| make(s, q.clone(), options, params))?
+            // Which partitions a table has depends on it, and the check of a key asks for the latest one.
+            at_some_snapshot(s, |s| make(s, q.clone(), options, params))?
         };
         plans.push(Rc::new(PlannedStmt { plan_origin, ..plan }));
     }

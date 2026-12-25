@@ -69,6 +69,10 @@ pub trait Execution {
     fn report(&self) -> Report {
         Report::default()
     }
+    /// The workers of all its `Gather` nodes so far.
+    fn launches(&self) -> Launches {
+        Launches::default()
+    }
     /// The row of a table the last row it gave comes from, for `WHERE CURRENT OF`; `None` when it comes from another table
     /// of the same inheritance. The name of the cursor is for the errors, and `on_row` says whether it is on a row.
     fn current_row(
@@ -80,6 +84,15 @@ pub trait Execution {
     ) -> SqlResult<Option<RowId>> {
         Err(SqlError::internal("this execution does not say where its rows come from"))
     }
+}
+
+/// How many workers an execution asked for, counting again each time a node starts again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Launches {
+    /// Those it wanted (`es_parallel_workers_to_launch`).
+    pub wanted: u64,
+    /// Those there were for it (`es_parallel_workers_launched`).
+    pub launched: u64,
 }
 
 /// Rows that come from outside a statement, as those of `COPY`, on their way to a table: with its triggers, its constraints,

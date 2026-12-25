@@ -6,13 +6,15 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use teseladb_rel_core::ids::{pg_proc, pg_type};
-use teseladb_rel_core::result_type::{CallTypes, result_type};
+use teseladb_rel_core::result_type::{CallTypes, ResultType, result_type};
 use teseladb_rel_core::{HashMap, Oid, Row, Session, SqlError, SqlResult, TupleDesc};
 use teseladb_rel_nodes::hooks::{CommandTag, ParseContext};
-use teseladb_rel_nodes::pipeline::{ParamTypes, Pipeline};
-use teseladb_rel_nodes::{CmdType, Node, PlannedStmt, Query, RawStmt, from_text};
+use teseladb_rel_nodes::pipeline::{ParamTypes, Params, Pipeline};
+use teseladb_rel_nodes::{
+    CmdType, Node, PlannedStmt, PlannedStmtOrigin, Query, RawStmt, from_text,
+};
 use teseladb_rel_parse::rewrite::acquire_rewrite_locks;
-use teseladb_rel_plan::cache::{Stamp, locks};
+use teseladb_rel_plan::cache::{Choice, Stamp, is_for_role, is_transient, locks};
 
 use super::names::ParseInfo;
 use super::retval::{Expected, check_retval, check_statement, no_result};
@@ -39,16 +41,20 @@ impl Source {
     }
 }
 
-/// A statement ready to run.
+/// The plans of the queries that the rules make of a statement.
+pub type Plans = Vec<Rc<PlannedStmt>>;
+
+/// A statement with its names resolved and its rules applied.
 #[derive(Debug)]
-pub struct Prepared {
+struct Prepared {
     made: Stamp,
     /// Whether its queries have the policies of the rows of the role they were made for.
     by_role: bool,
-    /// The plans of the queries its rules make of it.
-    pub plans: Vec<Rc<PlannedStmt>>,
+    queries: Vec<Query>,
+    /// The plans for any value of the arguments, with the role they were made for.
+    generic: RefCell<Option<(Plans, Oid)>>,
     /// For the last one, whether its rows are those of the result.
-    pub whole: bool,
+    whole: bool,
 }
 
 /// A function ready to run.
@@ -65,6 +71,8 @@ pub struct Function {
     /// Its statements.
     pub source: Source,
     prepared: RefCell<Vec<Option<Rc<Prepared>>>>,
+    /// For each statement, whether to plan it for the values of the arguments. It lasts when they are prepared again.
+    choices: Vec<Choice>,
     whole: Cell<Option<bool>>,
 }
 
@@ -75,7 +83,46 @@ struct Key {
     arguments: Vec<Oid>,
     result: Oid,
     collation: Oid,
-    columns: Vec<(Oid, i32, bool)>,
+    columns: Option<RowShape>,
+}
+
+/// What two descriptions have in common when one can be used in place of the other (`equalRowTypes`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RowShape {
+    type_oid: Oid,
+    /// The version of its layout, which only a type with a name has.
+    version: u64,
+    columns: Vec<ColumnShape>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ColumnShape {
+    name: Rc<str>,
+    type_oid: Oid,
+    type_mod: i32,
+    collation: Oid,
+    dropped: bool,
+    /// The length and the alignment of the values a dropped column had.
+    kept: Option<(i16, u8)>,
+}
+
+impl RowShape {
+    fn of(desc: &TupleDesc) -> RowShape {
+        let is_record = desc.type_oid == pg_type::RECORDOID;
+        let columns = desc.attributes.iter().map(|a| ColumnShape {
+            name: a.name.clone(),
+            type_oid: a.type_oid,
+            type_mod: a.type_mod,
+            collation: a.collation,
+            dropped: a.dropped,
+            kept: a.kept.filter(|_| a.dropped).map(|k| (k.length, k.align)),
+        });
+        RowShape {
+            type_oid: desc.type_oid,
+            version: if is_record { 0 } else { desc.version(desc.len()) },
+            columns: columns.collect(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -94,24 +141,20 @@ pub struct Shape<'a> {
 
 /// The function ready to run, compiled only if its definition is new. One that is running goes on with its own.
 pub fn function(s: &mut Session, row: &Rc<Row>, shape: Shape<'_>) -> SqlResult<Rc<Function>> {
-    let columns = shape.columns.map(|d| d.attributes.iter());
+    let result = result_type(s, shape.function, Some(shape.types), shape.columns)?;
     let key = Key {
         function: shape.function,
         arguments: shape.types.args.to_vec(),
         result: shape.types.result,
         collation: shape.types.collation,
-        columns: columns
-            .into_iter()
-            .flatten()
-            .map(|a| (a.type_oid, a.type_mod, a.dropped))
-            .collect(),
+        columns: result.desc.as_deref().map(RowShape::of),
     };
     if let Some((from, function)) = s.slot::<Compiled>().0.get(&key)
         && (Rc::ptr_eq(from, row) || **from == **row)
     {
         return Ok(function.clone());
     }
-    let function = Rc::new(compile(s, row, shape)?);
+    let function = Rc::new(compile(s, row, shape, result)?);
     s.slot::<Compiled>().0.insert(key, (row.clone(), function.clone()));
     Ok(function)
 }
@@ -138,9 +181,13 @@ pub fn stored_body(row: &Row) -> SqlResult<Option<Vec<Query>>> {
     list.into_iter().map(query).collect::<SqlResult<_>>().map(Some)
 }
 
-fn compile(s: &mut Session, row: &Row, shape: Shape<'_>) -> SqlResult<Function> {
+fn compile(
+    s: &mut Session,
+    row: &Row,
+    shape: Shape<'_>,
+    result: ResultType,
+) -> SqlResult<Function> {
     let CallTypes { args, collation, .. } = shape.types;
-    let result = result_type(s, shape.function, Some(shape.types), shape.columns)?;
     let info = ParseInfo::new(s, row, args, collation)?;
     let source = match stored_body(row)? {
         Some(queries) => Source::Analyzed(queries),
@@ -164,6 +211,7 @@ fn compile(s: &mut Session, row: &Row, shape: Shape<'_>) -> SqlResult<Function> 
         read_only: row.char(pg_proc::PROVOLATILE)? != pg_proc::PROVOLATILE_VOLATILE,
         source,
         prepared: RefCell::new(vec![None; count]),
+        choices: vec![Choice::new(CURSOR_OPTIONS); count],
         whole: Cell::new(None),
     })
 }
@@ -202,18 +250,27 @@ pub fn rewrite_stored(s: &mut Session, mut query: Query) -> SqlResult<Vec<Query>
     rewrite(s, query)
 }
 
-fn plan(s: &mut Session, query: Query) -> SqlResult<PlannedStmt> {
+fn plan(
+    s: &mut Session,
+    query: &Query,
+    params: Option<&Params>,
+    plan_origin: PlannedStmtOrigin,
+) -> SqlResult<PlannedStmt> {
     if query.command_type == CmdType::CmdUtility {
         return Ok(PlannedStmt {
             command_type: CmdType::CmdUtility,
+            query_id: query.query_id,
+            plan_origin,
             can_set_tag: query.can_set_tag,
-            utility_stmt: query.utility_stmt,
+            utility_stmt: query.utility_stmt.clone(),
             stmt_location: query.stmt_location,
             stmt_len: query.stmt_len,
             ..PlannedStmt::default()
         });
     }
-    (s.slot::<Pipeline>().plan)(s, query, CURSOR_OPTIONS, None)
+    let make = s.slot::<Pipeline>().plan;
+    let plan = make(s, query.clone(), CURSOR_OPTIONS, params.cloned())?;
+    Ok(PlannedStmt { plan_origin, ..plan })
 }
 
 /// Whether a plan writes nothing, not even a lock.
@@ -247,17 +304,74 @@ impl Function {
         }
     }
 
-    /// A statement ready to run, prepared again if what it uses has changed.
-    pub fn prepare(&self, s: &mut Session, place: usize) -> SqlResult<Rc<Prepared>> {
-        let known = self.prepared.borrow()[place].clone();
-        if let Some(known) = known {
-            let by_role = known.by_role || known.plans.iter().any(|p| p.depends_on_role);
-            let has_locks = |s: &mut Session| {
-                locks::hold(s, &locks::of_plans(&known.plans), &known.made, by_role)
-            };
-            if known.made.is_current(s, by_role)? && has_locks(s)? {
-                return Ok(known);
+    /// The plans to run a statement with some arguments, and whether the rows of the last one are those of the result. A
+    /// procedure can get here just after its caller ended the transaction, when there is no snapshot, and analysis and
+    /// planning read tables.
+    pub fn plans(
+        &self,
+        s: &mut Session,
+        place: usize,
+        params: &Params,
+    ) -> SqlResult<(Plans, bool)> {
+        let txn = s.txn();
+        if txn.active_snapshot(s).is_ok() {
+            return self.choose(s, place, params);
+        }
+        let snapshot = txn.statement_snapshot(s)?;
+        txn.push_snapshot(s, snapshot);
+        let plans = self.choose(s, place, params);
+        txn.pop_snapshot(s);
+        plans
+    }
+
+    /// Plans for the values of the arguments, or for any value once that is not worse: `GetCachedPlan`.
+    fn choose(&self, s: &mut Session, place: usize, params: &Params) -> SqlResult<(Plans, bool)> {
+        let make = |s: &mut Session, prepared: &Prepared, params, origin| -> SqlResult<Plans> {
+            prepared.queries.iter().map(|q| plan(s, q, params, origin).map(Rc::new)).collect()
+        };
+        let choice = &self.choices[place];
+        let mut prepared = self.prepare(s, place)?;
+        let is_planned = prepared.queries.iter().any(|q| q.command_type != CmdType::CmdUtility);
+        if !choice.is_custom(s, !params.is_empty(), is_planned) {
+            let user = s.user;
+            let fits = |(plans, role): &(Plans, Oid)| is_for_role(plans, *role, user);
+            let mut kept = prepared.generic.borrow().clone().filter(fits).map(|kept| kept.0);
+            if let Some(plans) = &kept
+                && !locks::hold(s, &locks::of_plans(plans), &prepared.made, prepared.by_role)?
+            {
+                prepared = self.prepare(s, place)?;
+                kept = None;
             }
+            let plans = match kept {
+                Some(plans) => plans,
+                None => {
+                    let plans = make(s, &prepared, None, PlannedStmtOrigin::PlanStmtCacheGeneric)?;
+                    choice.made_generic(&plans);
+                    if !is_transient(&plans) {
+                        prepared.generic.replace(Some((plans.clone(), user)));
+                    }
+                    plans
+                }
+            };
+            // Now that its cost is known, it may be worse than one for the values.
+            if !choice.is_custom(s, !params.is_empty(), is_planned) {
+                choice.used_generic();
+                return Ok((plans, prepared.whole));
+            }
+        }
+        let plans = make(s, &prepared, Some(params), PlannedStmtOrigin::PlanStmtCacheCustom)?;
+        choice.used_custom(s, &plans);
+        Ok((plans, prepared.whole))
+    }
+
+    /// The queries of a statement, with their tables locked, made again if what they use has changed.
+    fn prepare(&self, s: &mut Session, place: usize) -> SqlResult<Rc<Prepared>> {
+        let known = self.prepared.borrow()[place].clone();
+        if let Some(known) = known
+            && known.made.is_current(s, known.by_role)?
+            && locks::hold(s, &locks::of_queries(&known.queries), &known.made, known.by_role)?
+        {
+            return Ok(known);
         }
         let made = Stamp::now(s)?;
         let mut queries = match &self.source {
@@ -273,9 +387,8 @@ impl Function {
             }
         }
         let by_role = queries.iter().any(|q| q.has_row_security);
-        let plans: SqlResult<Vec<_>> =
-            queries.into_iter().map(|q| plan(s, q).map(Rc::new)).collect();
-        let prepared = Rc::new(Prepared { made, by_role, plans: plans?, whole });
+        let generic = RefCell::default();
+        let prepared = Rc::new(Prepared { made, by_role, queries, generic, whole });
         self.prepared.borrow_mut()[place] = Some(prepared.clone());
         Ok(prepared)
     }

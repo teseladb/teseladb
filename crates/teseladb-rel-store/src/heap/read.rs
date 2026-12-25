@@ -10,6 +10,7 @@ use super::{ctid, row_id};
 use crate::key::corrupted;
 use crate::kv::{KvHandle, KvValue, ReadAt, See};
 use crate::large;
+use crate::scan::division::Division;
 use crate::table::{MOVED, Table};
 
 /// The moves of a row that are followed: more is a circle.
@@ -26,6 +27,8 @@ pub struct Reader {
     pub at: ReadAt,
     /// The columns read; `None` is all of them.
     pub columns: Option<Rc<[bool]>>,
+    /// Which session reads each key, when several read the table and it was divided among them.
+    pub division: Option<Rc<Division>>,
 }
 
 /// The key a row went to, when the value is what it left behind: an empty one when it went to another partition.
@@ -43,7 +46,7 @@ pub fn decode(
     if forwarded(value).is_some() {
         return Ok(None);
     }
-    let Reader { table, kv, at, columns } = reader;
+    let Reader { table, kv, at, columns, .. } = reader;
     let wanted = |i: usize| columns.as_ref().is_none_or(|c| c.get(i).copied().unwrap_or(false));
     let mut fetch = |_: &mut Session, value| large::read(kv, *at, table.space, value);
     let (head, mut row) = table.format.decode(s, &value.bytes, &wanted, &mut fetch)?;

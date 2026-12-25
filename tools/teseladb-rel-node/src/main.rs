@@ -16,8 +16,10 @@ mod remote;
 mod tests;
 mod wire;
 
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, OnceLock};
 
@@ -46,24 +48,37 @@ impl Worker {
     }
 }
 
-fn main() {
+fn main() -> ExitCode {
     let port = std::env::args().nth(1).and_then(|p| p.parse().ok()).expect("the number of a port");
-    serve_all(port, |_| eprintln!("ready"));
+    match open(port) {
+        Ok((socket, _)) => serve_all(socket, || eprintln!("ready")),
+        Err(e) => {
+            eprintln!("port {port}: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
 }
 
-/// Serves whoever comes to a port, for ever; 0 is any that is free. `ready` is told which one it is.
-fn serve_all(port: u16, ready: impl FnOnce(SocketAddr) + Send + 'static) {
+/// Opens a port of this machine, before anything that would go on without it; 0 is any that is free. It gives its address.
+fn open(port: u16) -> io::Result<(TcpListener, SocketAddr)> {
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    socket.set_nonblocking(true)?;
+    let address = socket.local_addr()?;
+    Ok((socket, address))
+}
+
+/// Serves whoever comes to a port, for ever. Those that come before there are catalogs wait for them, and `ready` is called
+/// when they are there.
+fn serve_all(socket: TcpListener, ready: impl FnOnce() + Send + 'static) {
     let (events, events_in) = channel();
-    let line = Line { events, wall: Arc::new(AtomicU64::new(0)) };
-    let crew = Crew::new();
+    let line = Line { events, wall: Arc::default(), ended: Arc::default() };
+    let crew = Crew::new(line.ended.clone());
     let listener: Arc<OnceLock<TcpListener>> = Arc::default();
     let opened = listener.clone();
     let first = Worker::start(&line, &crew, 0, move || {
-        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("the port");
-        socket.set_nonblocking(true).expect("a socket that does not wait");
-        let address = socket.local_addr().expect("the address of the port");
         opened.set(socket).expect("it opens once");
-        ready(address);
+        ready();
     });
     let mut workers = vec![first];
     let wall = line.wall.clone();

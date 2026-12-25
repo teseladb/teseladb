@@ -140,6 +140,7 @@ impl Side {
     pub(super) fn stop(&self) {
         self.node.stopping.store(true, Ordering::Release);
         self.stopped.set(true);
+        self.ranges.leave();
         self.conns().iter().for_each(|c| c.end_soon());
         self.cursors.end(true);
     }
@@ -151,6 +152,15 @@ impl Side {
 
     fn peers(self: &Rc<Self>) -> Rc<NodePeers> {
         Rc::new(NodePeers { side: self.clone(), conn: None })
+    }
+
+    /// Tells the other nodes of those that ended and that their sessions wait for.
+    pub(super) fn tell_over(self: &Rc<Self>) {
+        let over = self.node.sessions().take_over();
+        if !over.is_empty() {
+            let side = self.clone();
+            crate::engine_jobs::spawn(move || side.peers().tell(&Ask::Over(over)));
+        }
     }
 
     /// The services of the sessions of the shard, made the first time.
@@ -427,6 +437,10 @@ impl Side {
     fn make_ready(self: &Rc<Self>) -> SqlResult<()> {
         let mut initial = initial()?;
         self.node.access.set_first_password(&mut initial)?;
+        // The C library reads UTC in a system that names no zone.
+        let own = crate::local_zone::local_zone().map_or("UTC", |zone| zone.name());
+        let zone = shared::zone(&self.cluster(), &self.node.root, own)?;
+        let _ = self.node.zone.set(zone);
         let port = Rc::new(CorePort { side: self.clone(), is_long: false });
         self.core()?.found(&initial, self.cluster(), port)?;
         let settings = shared::settings(&self.cluster(), &self.node.root)?;

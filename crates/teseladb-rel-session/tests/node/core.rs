@@ -71,7 +71,10 @@ impl Port for Mute {
         Ok(())
     }
     fn receive(&self) -> SqlResult<Option<Message>> {
-        Ok(None)
+        match self.arrived()? {
+            Arrived::Message(message) => Ok(Some(message)),
+            _ => Ok(None),
+        }
     }
     fn arrived(&self) -> SqlResult<Arrived> {
         let next = self.coming.borrow_mut().pop_front_if(|(at, _)| *at <= self.now.get());
@@ -124,12 +127,12 @@ pub fn core(cluster: &Rc<TestCluster>, initial: &Initial) -> Core {
     core_of(cluster, initial, &Nodes::new())
 }
 
-/// A core of the first of some nodes.
+/// A core of one of some nodes.
 pub fn core_of(cluster: &Rc<TestCluster>, initial: &Initial, nodes: &Nodes) -> Core {
     let place = Place {
         cluster: cluster.clone(),
         peers: Rc::new(nodes.clone()),
-        holder: 1 << 16,
+        holder: (nodes.1 as u64 + 1) << 16,
         root: [ROOT, b"~"].concat(),
         files: ServerFiles::default(),
         programs: ServerPrograms::default(),

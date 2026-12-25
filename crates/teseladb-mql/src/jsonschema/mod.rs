@@ -230,7 +230,7 @@ impl Schema {
                             .collect(),
                         patterns: names_of(kw::PATTERN_PROPERTIES)
                             .into_iter()
-                            .map(|p| Regex::new(p, ""))
+                            .map(|p| Ok(Regex::new(p, "")?))
                             .collect::<Result<_>>()?,
                     }
                 }

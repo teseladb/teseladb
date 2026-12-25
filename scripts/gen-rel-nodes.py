@@ -237,7 +237,9 @@ def main() -> None:
                 rust = f"Vec<{rust}>"
             decl.append(f"    pub {f.rust}: {rust},")
             ignore = "equal_ignore" in f.attrs or f.ctype in IGNORE_EQ or (f.ctype == "CoercionForm")
-            if not ignore:
+            if "equal_ignore_if_zero" in f.attrs:
+                eq.append(f"(self.{f.rust} == other.{f.rust} || !self.{f.rust}.is_valid() || !other.{f.rust}.is_valid())")
+            elif not ignore:
                 eq.append(f"self.{f.rust} == other.{f.rust}")
             walks = ("Node" in rust or f.ctype in names) and (name, f.rust) not in NOT_WALKED
             if walks:

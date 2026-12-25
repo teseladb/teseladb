@@ -76,6 +76,8 @@ pub struct FnState {
     pub context: Option<Rc<dyn Any>>,
     /// Where an input function leaves its error when the caller asked not to fail (`pg_input_is_valid`).
     pub soft_error: Option<Option<SqlError>>,
+    /// Whether the statement makes the first argument, which is not then what a column has (`pg_column_size`).
+    pub computed: bool,
 }
 
 /// A call.

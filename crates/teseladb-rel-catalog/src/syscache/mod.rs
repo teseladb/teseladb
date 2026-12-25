@@ -204,8 +204,13 @@ impl RelCatalog {
                     ended.changed_own.then_some(database),
                     ended.changed_shared.then_some(Oid::INVALID),
                 ];
+                let txn = s.txn();
+                if txn.preparing(s) {
+                    let left = left_for_the_end(changed);
+                    return txn.keep_prepared(s, PREPARED_CHANGE, left);
+                }
                 for database in changed.into_iter().flatten() {
-                    versions.change(s, database, ended.exclusive)?;
+                    versions.change(s, database)?;
                 }
             }
             Ok(())
@@ -375,7 +380,8 @@ impl Catalog for RelCatalog {
     }
 
     fn touched(&self, s: &mut Session, catalog: Oid) -> SqlResult<()> {
-        self.wrote(s, catalog)
+        // What this catalog writes is already noted.
+        if s.slot::<Local>().reading > 0 { Ok(()) } else { self.wrote(s, catalog) }
     }
 
     fn insert(&self, s: &mut Session, catalog: Oid, row: Row) -> SqlResult<()> {
@@ -499,10 +505,25 @@ impl Catalog for RelCatalog {
     }
 }
 
-/// Asks that the change of the schema of this transaction leaves nobody at the version it replaces (031, contract of the
-/// lease, 5). It is for the commands that take the strongest lock of a table.
-pub fn need_exclusive(s: &mut Session) {
-    s.slot::<Local>().exclusive = true;
+/// The kind of what a prepared transaction that changed the schema leaves for its end: a version that it had already
+/// written would hold back every other change until then.
+pub const PREPARED_CHANGE: &str = "schema";
+
+fn left_for_the_end(changed: [Option<Oid>; 2]) -> Vec<u8> {
+    changed.into_iter().flatten().flat_map(|d| d.0.to_be_bytes()).collect()
+}
+
+/// What a prepared transaction left of [`PREPARED_CHANGE`]: the databases whose schema it changed.
+///
+/// # Errors
+///
+/// The bytes are not of one.
+pub fn prepared_change(left: &[u8]) -> SqlResult<Vec<Oid>> {
+    let (databases, rest) = left.as_chunks::<4>();
+    if !rest.is_empty() {
+        return Err(SqlError::internal("a prepared change of the schema that cannot be read"));
+    }
+    Ok(databases.iter().map(|d| Oid(u32::from_be_bytes(*d))).collect())
 }
 
 #[cfg(test)]

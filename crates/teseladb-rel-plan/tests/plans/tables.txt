@@ -112,6 +112,7 @@ pg_type	441401	made_fixed	2200	10	-1	false	c	C	false	true	,	441399	-	0	441400	re
 pg_type	441486	threes	2200	10	-1	false	c	C	false	true	,	441484	-	0	441485	record_in	record_out	record_recv	record_send	-	-	-	d	x	false	0	-1	0	0	\N	\N	\N
 pg_type	441491	boxes	2200	10	-1	false	c	C	false	true	,	441489	-	0	441490	record_in	record_out	record_recv	record_send	-	-	-	d	x	false	0	-1	0	0	\N	\N	\N
 pg_type	441495	split_or	2200	10	-1	false	c	C	false	true	,	441493	-	0	441494	record_in	record_out	record_recv	record_send	-	-	-	d	x	false	0	-1	0	0	\N	\N	\N
+pg_type	443781	answers	2200	10	-1	false	c	C	false	true	,	443779	-	0	443780	record_in	record_out	record_recv	record_send	-	-	-	d	x	false	0	-1	0	0	\N	\N	\N
 pg_type	58011	big	2200	10	-1	false	c	C	false	true	,	58009	-	0	58010	record_in	record_out	record_recv	record_send	-	-	-	d	x	false	0	-1	0	0	\N	\N	\N
 pg_type	58021	mid	2200	10	-1	false	c	C	false	true	,	58019	-	0	58020	record_in	record_out	record_recv	record_send	-	-	-	d	x	false	0	-1	0	0	\N	\N	\N
 pg_type	58029	small	2200	10	-1	false	c	C	false	true	,	58027	-	0	58028	record_in	record_out	record_recv	record_send	-	-	-	d	x	false	0	-1	0	0	\N	\N	\N
@@ -282,6 +283,10 @@ pg_class	441492	boxes_f1	2200	0	0	10	4000	441492	0	69	5000	0	0	0	false	false	p	i
 pg_class	441493	split_or	2200	441495	0	10	2	441493	0	217	40000	217	0	0	true	false	p	r	3	0	false	false	false	false	false	true	d	false	0	302720	5	\N	\N	\N
 pg_class	441499	split_or_bc	2200	0	0	10	403	441499	0	74	40000	0	0	0	false	false	p	i	2	0	false	false	false	false	false	true	n	false	0	0	0	\N	\N	\N
 pg_class	441500	split_or_ab	2200	0	0	10	403	441500	0	74	40000	0	0	0	false	false	p	i	2	0	false	false	false	false	false	true	n	false	0	0	0	\N	\N	\N
+pg_class	443779	answers	2200	443781	0	10	2	443779	0	45	10000	45	0	0	true	false	p	r	3	0	false	false	false	false	false	true	d	false	0	303454	5	\N	\N	\N
+pg_class	443782	answers_true	2200	0	0	10	403	443782	0	11	10000	0	0	0	false	false	p	i	1	0	false	false	false	false	false	true	n	false	0	0	0	\N	\N	\N
+pg_class	443783	answers_not_c	2200	0	0	10	403	443783	0	11	10000	0	0	0	false	false	p	i	1	0	false	false	false	false	false	true	n	false	0	0	0	\N	\N	\N
+pg_class	443784	answers_sum	2200	0	0	10	403	443784	0	30	10000	0	0	0	false	false	p	i	1	0	false	false	false	false	false	true	n	false	0	0	0	\N	\N	\N
 pg_class	58009	big	2200	58011	0	10	2	58009	0	81	10000	81	0	58014	true	false	p	r	6	0	false	false	false	false	false	true	d	false	0	15086	1	\N	\N	\N
 pg_class	58016	big_id	2200	0	0	10	403	58016	0	30	10000	0	0	0	false	false	p	i	1	0	false	false	false	false	false	true	n	false	0	0	0	\N	\N	\N
 pg_class	58017	big_a_n	2200	0	0	10	403	58017	0	41	10000	0	0	0	false	false	p	i	2	0	false	false	false	false	false	true	n	false	0	0	0	\N	\N	\N
@@ -1387,6 +1392,18 @@ pg_attribute	441499	b	23	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\
 pg_attribute	441499	c	23	4	2	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
 pg_attribute	441500	a	23	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
 pg_attribute	441500	b	23	4	2	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	443779	b	16	1	2	-1	0	true	c	p		false	false	false			false	true	0	0	\N	\N	{pg_attver=2953187920}	\N	\N
+pg_attribute	443779	c	16	1	3	-1	0	true	c	p		false	false	false			false	true	0	0	\N	\N	{pg_attver=2953187920}	\N	\N
+pg_attribute	443779	cmax	29	4	-5	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	443779	cmin	29	4	-3	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	443779	ctid	27	6	-1	-1	0	false	s	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	443779	id	23	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	{pg_attver=2953187920}	\N	\N
+pg_attribute	443779	tableoid	26	4	-6	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	443779	xmax	28	4	-4	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	443779	xmin	28	4	-2	-1	0	true	i	p		true	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	443782	expr	16	1	1	-1	0	true	c	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	443783	expr	16	1	1	-1	0	true	c	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
+pg_attribute	443784	expr	23	4	1	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	\N	\N	\N
 pg_attribute	58009	a	23	4	2	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	{pg_attver=261065552}	\N	\N
 pg_attribute	58009	b	23	4	3	-1	0	true	i	p		false	false	false			false	true	0	0	\N	\N	{pg_attver=261065552}	\N	\N
 pg_attribute	58009	c	25	-1	4	-1	0	false	i	x		false	false	false			false	true	0	950	\N	\N	{pg_attver=261065552}	\N	\N
@@ -1497,6 +1514,9 @@ pg_index	441488	441484	2	2	false	false	false	false	true	false	true	false	true	tr
 pg_index	441492	441489	1	1	false	false	false	false	true	false	true	false	true	true	false	2	0	10085	0	\N	\N
 pg_index	441499	441493	2	2	false	false	false	false	true	false	true	false	true	true	false	2 3	0 0	1978 1978	0 0	\N	\N
 pg_index	441500	441493	2	2	false	false	false	false	true	false	true	false	true	true	false	1 2	0 0	1978 1978	0 0	\N	\N
+pg_index	443782	443779	1	1	false	false	false	false	true	false	true	false	true	true	false	0	0	10003	0	({BOOLEANTEST :arg {VAR :varno 1 :varattno 2 :vartype 16 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 1 :varattnosyn 2 :location -1} :booltesttype 0 :location -1})	\N
+pg_index	443783	443779	1	1	false	false	false	false	true	false	true	false	true	true	false	0	0	10003	0	({BOOLEXPR :boolop 2 :args ({VAR :varno 1 :varattno 3 :vartype 16 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 1 :varattnosyn 3 :location -1}) :location -1})	\N
+pg_index	443784	443779	1	1	false	false	false	false	true	false	true	false	true	true	false	0	0	1978	0	({OPEXPR :opno 551 :opfuncid 177 :opresulttype 23 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 1 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 1 :varattnosyn 1 :location -1} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :location -1 :constvalue int4:1}) :location -1})	\N
 pg_index	58016	58009	1	1	true	false	false	false	true	false	true	false	true	true	false	1	0	1978	0	\N	\N
 pg_index	58017	58009	2	2	false	false	false	false	true	false	true	false	true	true	false	2 5	0 0	1978 3124	0 0	\N	\N
 pg_index	58018	58009	1	1	false	false	false	false	true	false	true	false	true	true	false	3	0	1978	0	\N	\N
@@ -1844,6 +1864,12 @@ pg_statistic	441489	2	false	0	32	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	\N	\N	\N	\N	\N	
 pg_statistic	441493	1	false	0	4	-0.430025	1	2	3	0	0	96	97	97	0	0	0	0	0	0	0	{0.49853334}	\N	{1}	\N	\N	{1}	{5,216,414,635,827,1010,1209,1407,1612,1799,1997,2197,2401,2594,2790,2992,3188,3383,3577,3770,3974,4181,4392,4588,4789,4993,5188,5393,5581,5781,5991,6187,6389,6580,6778,6971,7159,7355,7568,7771,7983,8194,8411,8616,8812,9015,9218,9423,9623,9821,10002,10205,10400,10594,10793,11004,11216,11427,11629,11827,12038,12224,12424,12614,12811,13004,13219,13423,13632,13833,14029,14244,14431,14627,14822,15023,15219,15415,15607,15798,15993,16197,16391,16585,16782,16981,17190,17393,17603,17793,17983,18192,18398,18601,18808,19012,19203,19401,19611,19811,20000}	\N	\N	\N
 pg_statistic	441493	2	false	0	4	2	1	3	0	0	0	96	97	0	0	0	0	0	0	0	0	{0.5015,0.4985}	{1}	\N	\N	\N	{2,1}	\N	\N	\N	\N
 pg_statistic	441493	3	false	0	4	-0.4271	1	2	3	0	0	96	97	97	0	0	0	0	0	0	0	{0.5015333}	\N	{-0.4996859}	\N	\N	{2}	{1,209,406,608,806,1010,1215,1410,1597,1806,2003,2204,2412,2614,2822,3040,3252,3444,3646,3839,4034,4239,4437,4627,4831,5037,5230,5432,5625,5814,6005,6202,6413,6613,6819,7012,7230,7423,7603,7813,8025,8243,8455,8652,8851,9041,9222,9439,9644,9830,10021,10215,10405,10610,10797,10997,11187,11377,11572,11777,11983,12184,12390,12582,12788,13002,13207,13409,13605,13803,14003,14218,14429,14623,14812,15006,15216,15428,15614,15833,16024,16212,16413,16609,16818,17013,17197,17390,17594,17799,17993,18182,18378,18584,18785,19003,19199,19413,19613,19806,19997}	\N	\N	\N
+pg_statistic	443779	1	false	0	4	-1	2	3	0	0	0	97	97	0	0	0	0	0	0	0	0	\N	{1}	\N	\N	\N	{1,100,200,300,400,500,600,700,800,900,1000,1100,1200,1300,1400,1500,1600,1700,1800,1900,2000,2100,2200,2300,2400,2500,2600,2700,2800,2900,3000,3100,3200,3300,3400,3500,3600,3700,3800,3900,4000,4100,4200,4300,4400,4500,4600,4700,4800,4900,5000,5100,5200,5300,5400,5500,5600,5700,5800,5900,6000,6100,6200,6300,6400,6500,6600,6700,6800,6900,7000,7100,7200,7300,7400,7500,7600,7700,7800,7900,8000,8100,8200,8300,8400,8500,8600,8700,8800,8900,9000,9100,9200,9300,9400,9500,9600,9700,9800,9900,10000}	\N	\N	\N	\N
+pg_statistic	443779	2	false	0.01	1	2	1	3	0	0	0	91	58	0	0	0	0	0	0	0	0	{0.98,0.01}	{0.980301}	\N	\N	\N	{f,t}	\N	\N	\N	\N
+pg_statistic	443779	3	false	0	1	2	1	3	0	0	0	91	58	0	0	0	0	0	0	0	0	{0.98,0.02}	{0.9605055}	\N	\N	\N	{t,f}	\N	\N	\N	\N
+pg_statistic	443782	1	false	0	1	2	1	3	0	0	0	91	58	0	0	0	0	0	0	0	0	{0.99,0.01}	{0.980496}	\N	\N	\N	{f,t}	\N	\N	\N	\N
+pg_statistic	443783	1	false	0	1	2	1	3	0	0	0	91	58	0	0	0	0	0	0	0	0	{0.98,0.02}	{0.9610935}	\N	\N	\N	{f,t}	\N	\N	\N	\N
+pg_statistic	443784	1	false	0	4	-1	2	3	0	0	0	97	97	0	0	0	0	0	0	0	0	\N	{1}	\N	\N	\N	{2,101,201,301,401,501,601,701,801,901,1001,1101,1201,1301,1401,1501,1601,1701,1801,1901,2001,2101,2201,2301,2401,2501,2601,2701,2801,2901,3001,3101,3201,3301,3401,3501,3601,3701,3801,3901,4001,4101,4201,4301,4401,4501,4601,4701,4801,4901,5001,5101,5201,5301,5401,5501,5601,5701,5801,5901,6001,6101,6201,6301,6401,6501,6601,6701,6801,6901,7001,7101,7201,7301,7401,7501,7601,7701,7801,7901,8001,8101,8201,8301,8401,8501,8601,8701,8801,8901,9001,9101,9201,9301,9401,9501,9601,9701,9801,9901,10001}	\N	\N	\N	\N
 pg_statistic	58009	1	false	0	4	-1	2	3	0	0	0	97	97	0	0	0	0	0	0	0	0	\N	{1}	\N	\N	\N	{1,100,200,300,400,500,600,700,800,900,1000,1100,1200,1300,1400,1500,1600,1700,1800,1900,2000,2100,2200,2300,2400,2500,2600,2700,2800,2900,3000,3100,3200,3300,3400,3500,3600,3700,3800,3900,4000,4100,4200,4300,4400,4500,4600,4700,4800,4900,5000,5100,5200,5300,5400,5500,5600,5700,5800,5900,6000,6100,6200,6300,6400,6500,6600,6700,6800,6900,7000,7100,7200,7300,7400,7500,7600,7700,7800,7900,8000,8100,8200,8300,8400,8500,8600,8700,8800,8900,9000,9100,9200,9300,9400,9500,9600,9700,9800,9900,10000}	\N	\N	\N	\N
 pg_statistic	58009	2	false	0	4	100	1	3	0	0	0	96	97	0	0	0	0	0	0	0	0	{0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01}	{0.019404}	\N	\N	\N	{0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99}	\N	\N	\N	\N
 pg_statistic	58009	3	false	0.1	4	900	1	2	3	0	0	96	97	97	0	0	0	0	0	0	0	{0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001,0.001}	\N	{0.10109988}	\N	\N	{1,2,3,4,5,6,7,8,9,11,12,13,14,15,16,17,18,19,21,22,23,24,25,26,27,28,29,31,32,33,34,35,36,37,38,39,41,42,43,44,45,46,47,48,49,51,52,53,54,55,56,57,58,59,61,62,63,64,65,66,67,68,69,71,72,73,74,75,76,77,78,79,81,82,83,84,85,86,87,88,89,91,92,93,94,95,96,97,98,99,101,102,103,104,105,106,107,108,109,111}	{112,119,128,137,146,155,164,173,182,191,199,208,217,226,235,244,253,262,271,279,288,297,306,315,324,333,342,351,359,368,377,386,395,404,413,422,431,439,448,457,466,475,484,493,502,511,519,528,537,546,555,564,573,582,591,599,608,617,626,635,644,653,662,671,679,688,697,706,715,724,733,742,751,759,768,777,786,795,804,813,822,831,839,848,857,866,875,884,893,902,911,919,928,937,946,955,964,973,982,991,999}	\N	\N	\N
@@ -2047,6 +2073,9 @@ pg_proc	438575	mid_union	2200	10	14	100	1000	0	-	f	false	false	false	true	s	u	1	
 pg_proc	440568	or_other	2200	10	14	100	0	0	-	f	false	false	false	false	s	u	2	1	2283	2283 2283	\N	\N	{a,b}	({CONST :consttype 705 :consttypmod -1 :constcollid 0 :constlen -2 :constbyval false :location -1 :constvalue <>})	\N	select coalesce(b, a)	\N	\N	\N	\N
 pg_proc	440569	or_seven	2200	10	14084	100	0	0	-	f	false	false	false	false	s	u	2	1	2283	2283 2283	\N	\N	{a,b}	({CONST :consttype 705 :consttypmod -1 :constcollid 0 :constlen -2 :constbyval false :location -1 :constvalue bytes:37})	\N	begin return b; end	\N	\N	\N	\N
 pg_proc	440570	first_small	2200	10	14	100	1000	0	-	f	false	false	false	true	s	u	1	0	58029	23	\N	\N	\N	\N	\N	select * from small where id < $1	\N	\N	\N	\N
+pg_proc	444721	all_small	2200	10	14	100	1000	0	-	f	false	false	false	true	s	u	0	0	58029		\N	\N	\N	\N	\N	select * from small offset 0	\N	\N	\N	\N
+pg_proc	444723	system_rows	2200	10	13	1	0	0	-	f	false	false	true	false	v	u	1	0	3310	2281	\N	\N	\N	\N	\N	tsm_system_rows_handler	$libdir/tsm_system_rows	\N	\N	\N
+pg_proc	444725	system_time	2200	10	13	1	0	0	-	f	false	false	true	false	v	u	1	0	3310	2281	\N	\N	\N	\N	\N	tsm_system_time_handler	$libdir/tsm_system_time	\N	\N	\N
 size	58009	81	10000
 size	58016	30	10000
 size	58017	41	10000
@@ -2192,6 +2221,10 @@ size	441492	69	5000
 size	441493	217	40000
 size	441499	74	40000
 size	441500	74	40000
+size	443779	45	10000
+size	443782	11	10000
+size	443783	11	10000
+size	443784	30	10000
 ends	58009	1	1	10000
 ends	58009	2	0	99
 ends	58009	3	1	999
@@ -2233,3 +2266,6 @@ ends	441484	2	0	89
 ends	441493	1	1	20000
 ends	441493	2	1	2
 ends	187838	3	b1	b999
+ends	443779	1	1	10000
+ends	443779	2	\N	true
+ends	443779	3	true	false

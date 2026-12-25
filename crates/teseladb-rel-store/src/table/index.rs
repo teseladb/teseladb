@@ -1,5 +1,6 @@
 //! An index as the store sees it, and the entries a row has in it.
 
+use std::cell::OnceCell;
 use std::rc::Rc;
 
 use teseladb_keys::rel::row::Head;
@@ -70,6 +71,13 @@ impl Method {
     }
 }
 
+/// The expressions and the conditions of an index, ready to be worked out.
+#[derive(Debug)]
+pub struct Ready {
+    expressions: Vec<Node>,
+    predicate: Vec<Node>,
+}
+
 /// An index with all a read or a write of it needs.
 #[derive(Clone, Debug)]
 pub struct Index {
@@ -93,10 +101,12 @@ pub struct Index {
     pub search: Option<search::Searching>,
     /// The function of a class of a user that hashes its column.
     pub hash: Option<Oid>,
-    /// Its expressions, for the columns with number 0.
+    /// Its expressions, for the columns with number 0, as they were written.
     pub expressions: Vec<Node>,
-    /// The conditions a row has to meet to be in it, all of them.
+    /// The conditions a row has to meet to be in it, all of them, as they were written.
     pub predicate: Vec<Node>,
+    /// Both ready to be worked out, once someone has needed them: see [`Index::ready`].
+    ready: OnceCell<Rc<Ready>>,
     /// The columns an entry has besides its key, by their place in the index, and their bytes.
     pub payload: Option<(Vec<usize>, RowFormat)>,
     /// Whether an entry is the only one with its values.
@@ -157,6 +167,13 @@ pub fn nodes(row: &Row, column: i16) -> SqlResult<Vec<Node>> {
         Node::List(nodes) => nodes,
         node => vec![node],
     })
+}
+
+/// Expressions kept in a catalog, ready to be worked out: there they are as they were written, with the arguments of
+/// their calls by name and without those left out.
+pub fn prepared(s: &mut Session, nodes: Vec<Node>) -> SqlResult<Vec<Node>> {
+    let prepare = s.slot::<Pipeline>().prepare;
+    nodes.into_iter().map(|node| prepare(s, node)).collect()
 }
 
 /// FNV-1a.
@@ -277,6 +294,7 @@ impl Index {
             hash,
             expressions,
             predicate,
+            ready: OnceCell::new(),
             payload: (!kept.is_empty()).then_some((kept, format)),
             rel: rel.clone(),
             info,
@@ -305,6 +323,7 @@ impl Index {
             hash: None,
             expressions: Vec::new(),
             predicate: Vec::new(),
+            ready: OnceCell::new(),
             payload: None,
             rel: rel.clone(),
             info: info.clone(),
@@ -318,10 +337,25 @@ impl Index {
         column.or_else(|| rel.desc.attributes.get(i)).map_or(Oid::INVALID, |a| a.type_oid)
     }
 
+    /// Its expressions and its conditions with what never changes in them worked out, which runs functions of the user.
+    /// Who only drops the index or changes its state does not need them, and an error of one does not stop it.
+    pub fn ready(&self, s: &mut Session) -> SqlResult<Rc<Ready>> {
+        if let Some(ready) = self.ready.get() {
+            return Ok(ready.clone());
+        }
+        let expressions = prepared(s, self.expressions.clone())?;
+        let predicate = prepared(s, self.predicate.clone())?;
+        let ready = Rc::new(Ready { expressions, predicate });
+        Ok(self.ready.get_or_init(|| ready).clone())
+    }
+
     /// Whether a row is in the index.
     pub fn takes(&self, s: &mut Session, row: &Row) -> SqlResult<bool> {
+        if self.predicate.is_empty() {
+            return Ok(true);
+        }
         let evaluate = s.slot::<Pipeline>().evaluate;
-        for condition in &self.predicate {
+        for condition in &self.ready(s)?.predicate {
             if evaluate(s, condition, row)? != Some(Datum::Bool(true)) {
                 return Ok(false);
             }
@@ -336,7 +370,8 @@ impl Index {
         row: &Row,
         count: usize,
     ) -> SqlResult<Vec<Option<Datum>>> {
-        let mut expressions = self.expressions.iter();
+        let ready = if self.expressions.is_empty() { None } else { Some(self.ready(s)?) };
+        let mut expressions = ready.iter().flat_map(|ready| &ready.expressions);
         let mut out = Vec::with_capacity(count);
         for column in self.info.columns.iter().take(count) {
             out.push(if *column == 0 {

@@ -3,7 +3,7 @@
 use teseladb_hlc::Hlc;
 use teseladb_types::{DecodeError, Decoder, Encoder};
 
-use super::record::{Prepared, RecordChange, SqlRecord};
+use super::record::{Attempt, Prepared, RecordChange, SqlRecord};
 use super::sequence::{Options, State};
 use super::*;
 use crate::intents::{get_op, put_op};
@@ -122,7 +122,7 @@ impl RowIntent {
 }
 
 fn put_prepared(e: &mut Encoder, p: &Prepared) {
-    e.str(&p.gid).u32(p.owner).u32(p.database).i64(p.at).bytes(&p.state);
+    e.str(&p.gid).u32(p.owner).u32(p.database).i64(p.at).bytes(&p.state).u32(p.next);
 }
 
 fn get_prepared(d: &mut Decoder<'_>) -> Decoded<Prepared> {
@@ -132,17 +132,31 @@ fn get_prepared(d: &mut Decoder<'_>) -> Decoded<Prepared> {
         database: d.u32()?,
         at: d.i64()?,
         state: get_vec(d)?,
+        next: d.u32()?,
     })
+}
+
+fn put_attempt(e: &mut Encoder, a: &Attempt) {
+    e.u32(a.number).u128(a.by).bool(a.open);
+}
+
+fn get_attempt(d: &mut Decoder<'_>) -> Decoded<Attempt> {
+    Ok(Attempt { number: d.u32()?, by: d.u128()?, open: d.bool()? })
 }
 
 impl SqlRecord {
     pub(crate) fn encode_into(&self, e: &mut Encoder) {
         put_undone(e, &self.undone);
         put_opt(e, self.prepared.as_ref(), put_prepared);
+        put_opt(e, self.attempt.as_ref(), put_attempt);
     }
 
     pub(crate) fn decode_from(d: &mut Decoder<'_>) -> Decoded<SqlRecord> {
-        Ok(SqlRecord { undone: get_undone(d)?, prepared: get_opt(d, get_prepared)? })
+        Ok(SqlRecord {
+            undone: get_undone(d)?,
+            prepared: get_opt(d, get_prepared)?,
+            attempt: get_opt(d, get_attempt)?,
+        })
     }
 }
 
@@ -271,9 +285,24 @@ fn put_change(e: &mut Encoder, c: &RecordChange) {
             put_hlc(e, *ts);
             put_prepared(e, prepared);
         }
-        RecordChange::CommitPrepared { ts } => {
+        RecordChange::CommitPrepared { ts, attempt } => {
             e.u8(4);
             put_hlc(e, *ts);
+            put_opt(e, attempt.as_ref(), |e, n| {
+                e.u32(*n);
+            });
+        }
+        RecordChange::Resume { by, over } => {
+            e.u8(6).u128(*by);
+            put_opt(e, over.as_ref(), |e, n| {
+                e.u32(*n);
+            });
+        }
+        RecordChange::Attempting { number, spans } => {
+            put_spans(e.u8(7).u32(*number), spans);
+        }
+        RecordChange::UndoAttempt { number } => {
+            e.u8(8).u32(*number);
         }
         RecordChange::Abort { spans } => {
             e.u8(5);
@@ -300,8 +329,14 @@ fn get_change(d: &mut Decoder<'_>) -> Decoded<RecordChange> {
             ts: get_hlc(d)?,
             prepared: get_prepared(d)?,
         },
-        4 => RecordChange::CommitPrepared { ts: get_hlc(d)? },
+        4 => {
+            let ts = get_hlc(d)?;
+            RecordChange::CommitPrepared { ts, attempt: get_opt(d, |d| d.u32())? }
+        }
         5 => RecordChange::Abort { spans: get_all(d, get_span)? },
+        6 => RecordChange::Resume { by: d.u128()?, over: get_opt(d, |d| d.u32())? },
+        7 => RecordChange::Attempting { number: d.u32()?, spans: get_all(d, get_span)? },
+        8 => RecordChange::UndoAttempt { number: d.u32()? },
         _ => return Err(DecodeError::InvalidValue { offset }),
     })
 }

@@ -1,0 +1,163 @@
+> create extension @wrapper@
+[CREATE EXTENSION]
+
+> create server loopback foreign data wrapper @wrapper@ options (host '127.0.0.1', dbname 'fdw029v', port '5519', use_remote_estimate 'true')
+[CREATE SERVER]
+
+> create user mapping for current_user server loopback options (user 'ref')
+[CREATE USER MAPPING]
+
+> CREATE TABLE l (i int, v text)
+[CREATE TABLE]
+
+> CREATE TABLE t (i int, v text)
+[CREATE TABLE]
+
+> CREATE FOREIGN TABLE ft (i int, v text) SERVER loopback OPTIONS (table_name 't')
+[CREATE FOREIGN TABLE]
+
+> INSERT INTO l VALUES (123, 'foo'), (456, 'bar'), (789, 'baz')
+[INSERT 0 3]
+
+> INSERT INTO t SELECT i, to_char(i, 'FM0000') FROM generate_series(1, 1000) i
+[INSERT 0 1000]
+
+> CREATE INDEX t_idx ON t (i)
+[CREATE INDEX]
+
+> ANALYZE l, t
+[ANALYZE]
+
+> CREATE TABLE a (i int)
+[CREATE TABLE]
+
+> CREATE TABLE b (i int)
+[CREATE TABLE]
+
+> CREATE TABLE c (i int)
+[CREATE TABLE]
+
+> CREATE FOREIGN TABLE fb (i int) SERVER loopback OPTIONS (table_name 'b')
+[CREATE FOREIGN TABLE]
+
+> CREATE FOREIGN TABLE fc (i int) SERVER loopback OPTIONS (table_name 'c')
+[CREATE FOREIGN TABLE]
+
+> INSERT INTO a VALUES (1)
+[INSERT 0 1]
+
+> INSERT INTO b VALUES (1)
+[INSERT 0 1]
+
+> INSERT INTO c VALUES (1)
+[INSERT 0 1]
+
+> ANALYZE a, b, c
+[ANALYZE]
+
+== 
+> UPDATE l SET i = i + 1
+[UPDATE 3]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT l.* FROM l, ft WHERE l.i = ft.i AND l.i = 123 FOR UPDATE OF l
+QUERY PLAN
+LockRows
+  Output: l.i, l.v, l.ctid, ft.*
+  ->  Nested Loop
+        Output: l.i, l.v, l.ctid, ft.*
+        ->  Seq Scan on public.l
+              Output: l.i, l.v, l.ctid
+              Filter: (l.i = 123)
+        ->  Foreign Scan on public.ft
+              Output: ft.*, ft.i
+              Remote SQL: SELECT i, v FROM public.t WHERE ((i = 123))
+[EXPLAIN]
+
+> SELECT l.* FROM l, ft WHERE l.i = ft.i AND l.i = 123 FOR UPDATE OF l
+i|v
+[SELECT 0]
+
+== 
+> UPDATE l SET i = i + 1
+[UPDATE 3]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT l.* FROM l, ft WHERE l.i = ft.i AND l.v = 'foo' FOR UPDATE OF l
+QUERY PLAN
+LockRows
+  Output: l.i, l.v, l.ctid, ft.*
+  ->  Nested Loop
+        Output: l.i, l.v, l.ctid, ft.*
+        ->  Seq Scan on public.l
+              Output: l.i, l.v, l.ctid
+              Filter: (l.v = 'foo'::text)
+        ->  Foreign Scan on public.ft
+              Output: ft.*, ft.i
+              Remote SQL: SELECT i, v FROM public.t WHERE ((i = $1::integer))
+[EXPLAIN]
+
+> SELECT l.* FROM l, ft WHERE l.i = ft.i AND l.v = 'foo' FOR UPDATE OF l
+i|v
+[SELECT 0]
+
+== 
+> UPDATE a SET i = i + 1
+[UPDATE 1]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT a.i FROM a, fb, fc WHERE a.i = fb.i AND fb.i = fc.i FOR UPDATE OF a
+QUERY PLAN
+LockRows
+  Output: a.i, a.ctid, fb.*, fc.*
+  ->  Nested Loop
+        Output: a.i, a.ctid, fb.*, fc.*
+        Join Filter: (fb.i = a.i)
+        ->  Foreign Scan
+              Output: fb.*, fb.i, fc.*, fc.i
+              Relations: (public.fb) INNER JOIN (public.fc)
+              Remote SQL: SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.i) END, r2.i, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.i) END, r3.i FROM (public.b r2 INNER JOIN public.c r3 ON (((r2.i = r3.i))))
+              ->  Nested Loop
+                    Output: fb.*, fb.i, fc.*, fc.i
+                    Join Filter: (fb.i = fc.i)
+                    ->  Foreign Scan on public.fb
+                          Output: fb.*, fb.i
+                          Remote SQL: SELECT i FROM public.b ORDER BY i ASC NULLS LAST
+                    ->  Foreign Scan on public.fc
+                          Output: fc.*, fc.i
+                          Remote SQL: SELECT i FROM public.c
+        ->  Seq Scan on public.a
+              Output: a.i, a.ctid
+[EXPLAIN]
+
+> SELECT a.i FROM a, fb, fc WHERE a.i = fb.i AND fb.i = fc.i FOR UPDATE OF a
+i
+[SELECT 0]
+
+== 
+> UPDATE a SET i = i + 1
+[UPDATE 1]
+
+> EXPLAIN (VERBOSE, COSTS OFF)
+> SELECT a.i,
+> (SELECT 1 FROM fb, fc WHERE a.i = fb.i AND fb.i = fc.i)
+> FROM a FOR UPDATE
+QUERY PLAN
+LockRows
+  Output: a.i, ((SubPlan expr_1)), a.ctid
+  ->  Seq Scan on public.a
+        Output: a.i, (SubPlan expr_1), a.ctid
+        SubPlan expr_1
+          ->  Foreign Scan
+                Output: 1
+                Relations: (public.fb) INNER JOIN (public.fc)
+                Remote SQL: SELECT NULL FROM (public.b r1 INNER JOIN public.c r2 ON (((r2.i = $1::integer)) AND ((r1.i = $1::integer))))
+[EXPLAIN]
+
+> SELECT a.i,
+> (SELECT 1 FROM fb, fc WHERE a.i = fb.i AND fb.i = fc.i)
+> FROM a FOR UPDATE
+i|?column?
+2|null
+[SELECT 1]
+

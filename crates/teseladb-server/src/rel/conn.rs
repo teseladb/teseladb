@@ -4,6 +4,8 @@
 use std::cell::{Cell, RefCell};
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use teseladb::engine::core::condition_variable::ConditionVariable;
@@ -12,6 +14,7 @@ use teseladb::engine::core::future::ExceptionPtr;
 use teseladb::engine::core::iostream::{DataSink, DataSource};
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
 use teseladb::engine::net::api::ConnectedSocket;
+use teseladb_io::engine::wait::Waiter;
 use teseladb_rel_core::remote::Network;
 use teseladb_rel_core::{Env, Session, Severity, SqlError, SqlResult, states};
 use teseladb_rel_nodes::explain::{Explaining, MemoryUse};
@@ -58,6 +61,8 @@ pub(super) struct Conn {
     socket: Option<Rc<RefCell<ConnectedSocket>>>,
     /// What a session that answers the HTTP port says, which goes nowhere else; `None` for any other.
     kept: Option<RefCell<Vec<u8>>>,
+    /// What says that the client of the HTTP port gave up the request it answers.
+    given_up: RefCell<Option<Arc<AtomicBool>>>,
     /// Where it writes; nothing while something is written.
     output: RefCell<Option<DataSink>>,
     writing: Cell<bool>,
@@ -81,6 +86,8 @@ pub(super) struct Conn {
     room: Pin<Rc<ConditionVariable>>,
     channel: RefCell<Weak<Channel>>,
     session: RefCell<Option<(Session, Rc<Txns>)>>,
+    /// Tells the statement in course that one of those it waits for ended.
+    loose: Waiter,
 }
 
 /// What a connection waits for after a message.
@@ -163,6 +170,7 @@ impl Conn {
             backend: Cell::new(0),
             socket,
             kept,
+            given_up: RefCell::default(),
             output: RefCell::new(output),
             writing: Cell::new(false),
             frames: RefCell::new(frames),
@@ -178,6 +186,7 @@ impl Conn {
             room: Rc::pin(ConditionVariable::new()),
             channel: RefCell::default(),
             session: RefCell::default(),
+            loose: Waiter::default(),
         })
     }
 
@@ -190,6 +199,35 @@ impl Conn {
         self.kept.as_ref().map(RefCell::take).unwrap_or_default()
     }
 
+    /// It answers a request, until its client gives it up.
+    pub(super) fn answers(&self, given_up: Arc<AtomicBool>) {
+        self.given_up.replace(Some(given_up));
+    }
+
+    /// Its request has its answer: from now on its client may leave.
+    pub(super) fn answered(&self) {
+        self.given_up.replace(None);
+    }
+
+    /// Whether the client is gone.
+    pub(super) fn is_gone(&self) -> bool {
+        let given_up = self.given_up.borrow().as_ref().is_some_and(|g| g.load(Ordering::Relaxed));
+        self.gone.get() || given_up
+    }
+
+    /// Stops the statement whose request its client gave up, once.
+    fn look_at_request(&self) {
+        if !self.gone.get() && self.is_gone() {
+            self.leave();
+        }
+    }
+
+    /// Nobody waits for its statement.
+    pub(super) fn leave(&self) {
+        self.gone.set(true);
+        self.stop(Stop::ClientGone);
+    }
+
     /// Its number among those of the cluster.
     pub(super) fn backend(&self) -> i32 {
         self.backend.get()
@@ -197,6 +235,7 @@ impl Conn {
 
     /// Fails if the statement in course has to stop. What a connection that ends undoes goes on to its end.
     pub(super) fn check(&self) -> SqlResult<()> {
+        self.look_at_request();
         let channel = self.channel.borrow().upgrade();
         match channel {
             Some(channel) if !self.ending.get() => channel.check(),
@@ -235,8 +274,21 @@ impl Conn {
         self.news.signal();
     }
 
+    /// One of those it waits for ended.
+    pub(super) fn look_again(&self) {
+        self.loose.notify();
+    }
+
+    /// Waits for some time, or until one of those it waits for ends.
+    pub(super) fn rest(&self, time: Duration) {
+        if self.loose.wait(Some(Instant::now() + time)) {
+            self.side.node.woken.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Says that its transaction goes on, if no message runs: one that runs says it itself.
     pub(super) fn beat(&self) {
+        self.look_at_request();
         if let Ok(mut session) = self.session.try_borrow_mut()
             && let Some((s, txns)) = session.as_mut()
         {
@@ -639,6 +691,14 @@ impl Port for Conn {
 
     fn settings(&self, at: Moment) -> Vec<(String, String)> {
         outside::settings(&self.side, at)
+    }
+
+    fn zone(&self) -> Option<String> {
+        self.side.node.zone.get().cloned()
+    }
+
+    fn most_sessions(&self) -> Option<usize> {
+        Some(self.side.node.max)
     }
 
     fn settings_version(&self) -> u64 {

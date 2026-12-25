@@ -7,7 +7,7 @@ use teseladb_rel_core::index_support::{GistPenalty, GistSame, GistSplit, GistUni
 use teseladb_rel_core::{Datum, Session, SqlResult};
 
 use super::function::{COMPRESS, DECOMPRESS, PENALTY, PICK_SPLIT, SAME, UNION};
-use super::{Kept, Target, change, write_entry, write_node};
+use super::{Kept, Target, change, leaf_keys, write_entry, write_node};
 use crate::index::class::{ClassColumn, format};
 use crate::index::tree::{Grow, Nodes};
 use crate::row::RowFormat;
@@ -445,11 +445,10 @@ impl Grow for GistGrow {
         values: Keys,
     ) -> SqlResult<()> {
         let index = self.classes.clone();
-        let (mut kept, mut keys) = (Vec::new(), Vec::new());
-        for (class, value) in index.classes.iter().zip(values) {
-            let key = value.map(|v| change(s, class, COMPRESS, v, true)).transpose()?;
-            kept.push(key.clone());
-            keys.push(key.map(|k| change(s, class, DECOMPRESS, k, false)).transpose()?);
+        let kept = leaf_keys(s, &index, values)?;
+        let mut keys = Vec::with_capacity(kept.len());
+        for (class, key) in index.classes.iter().zip(&kept) {
+            keys.push(key.clone().map(|k| change(s, class, DECOMPRESS, k, false)).transpose()?);
         }
         let kept = Kept { target: Target::Row(suffix, number), keys: kept };
         let bytes: Rc<[u8]> = write_entry(s, &self.format, kept)?.into();

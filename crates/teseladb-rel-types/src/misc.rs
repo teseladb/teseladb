@@ -1,10 +1,12 @@
 //! Translated from utils/adt/misc.c, version.c and the part of tid.c that opens tables of the reference (see NOTICE).
 
+use std::rc::Rc;
+
 use teseladb_names::rel::{PRODUCT, VERSION};
 use teseladb_rel_core::functions::{F_HAS_TABLE_PRIVILEGE_OID_TEXT, F_REGCLASS, F_REGCOLLATIONOUT};
 use teseladb_rel_core::ids::{pg_class, pg_rewrite, pg_type};
 use teseladb_rel_core::result_type::type_name;
-use teseladb_rel_core::services::WaitPolicy;
+use teseladb_rel_core::services::{Direction, ScanSpec, WaitPolicy};
 use teseladb_rel_core::{
     CacheId, Datum, FnCall, FnTable, Oid, PgFn, Relation, Row, Session, SqlError, SqlResult,
     record, states,
@@ -12,6 +14,7 @@ use teseladb_rel_core::{
 use teseladb_rel_nodes::{Node, Query, from_text};
 
 use crate::generated::keywords::KEYWORDS;
+use crate::ids::Tid;
 use crate::numutils::is_space;
 use crate::support::{Ret, bad_parameter, get, get_opt, next_of_set, ok};
 use crate::vector;
@@ -154,7 +157,7 @@ fn unsupported(message: impl Into<String>) -> SqlError {
 }
 
 /// Opens a relation that a statement can read.
-fn open_table(s: &mut Session, oid: Oid) -> SqlResult<std::rc::Rc<Relation>> {
+fn open_table(s: &mut Session, oid: Oid) -> SqlResult<Rc<Relation>> {
     let access_share = 1;
     let txn = s.txn();
     txn.lock_table(s, oid, access_share, WaitPolicy::Block)?;
@@ -170,8 +173,8 @@ fn open_table(s: &mut Session, oid: Oid) -> SqlResult<std::rc::Rc<Relation>> {
         .detail(format!("This operation is not supported for {of}.")))
 }
 
-/// Checks that a relation has places for its rows, or the one that a view shows them of.
-fn check_places(s: &mut Session, rel: &Relation) -> SqlResult<()> {
+/// The relation that has the places of the rows of another one, which is itself or the one that a view shows them of.
+fn with_places(s: &mut Session, rel: Rc<Relation>) -> SqlResult<Rc<Relation>> {
     s.check_stack()?;
     let args = [Some(rel.oid.into()), Some("SELECT".into())];
     let may = s.call(F_HAS_TABLE_PRIVILEGE_OID_TEXT, Oid::INVALID, &args)?;
@@ -181,15 +184,15 @@ fn check_places(s: &mut Session, rel: &Relation) -> SqlResult<()> {
     }
     match rel.kind {
         pg_class::RELKIND_VIEW => {
-            let table = table_of_view(s, rel)?;
+            let table = table_of_view(s, &rel)?;
             let table = open_table(s, table)?;
-            check_places(s, &table)
+            with_places(s, table)
         }
         pg_class::RELKIND_RELATION
         | pg_class::RELKIND_INDEX
         | pg_class::RELKIND_SEQUENCE
         | pg_class::RELKIND_TOASTVALUE
-        | pg_class::RELKIND_MATVIEW => Ok(()),
+        | pg_class::RELKIND_MATVIEW => Ok(rel),
         _ => {
             let schema = s.need(CacheId::Namespaceoid, &[rel.namespace.into()])?;
             let schema = schema.str(teseladb_rel_core::ids::pg_namespace::NSPNAME)?.to_owned();
@@ -199,6 +202,14 @@ fn check_places(s: &mut Session, rel: &Relation) -> SqlResult<()> {
             )))
         }
     }
+}
+
+fn has_rows(s: &mut Session, rel: &Rc<Relation>) -> SqlResult<bool> {
+    if rel.kind == pg_class::RELKIND_SEQUENCE {
+        return Ok(true);
+    }
+    let mut rows = s.store().scan(s, rel, ScanSpec::default())?;
+    Ok(rows.next(s, Direction::Forward)?.is_some())
 }
 
 /// `ev_type` of the rule of a view.
@@ -255,13 +266,21 @@ fn table_of_column(query: &Query, number: i16) -> Option<Oid> {
 }
 
 /// The last version of the row that was at a place. A row that is written again goes to another place and the old one does
-/// not say which, as in the reference once it has cleaned the old version, so the answer is the place that was given.
+/// not say which, as in the reference once it has cleaned the old version, so the answer is the place that was given. A
+/// place says nothing of how large its table is: only one without rows has none.
 fn latest_place(s: &mut Session, c: &mut FnCall<'_>) -> Ret {
     let table = s.call(F_REGCLASS, Oid::INVALID, &[c.args[0].clone()])?;
     let table = table.map(|t| t.as_oid()).transpose()?.unwrap_or(Oid::INVALID);
     let rel = open_table(s, table)?;
-    check_places(s, &rel)?;
-    ok(c.arg(1)?.clone())
+    let rel = with_places(s, rel)?;
+    let given = c.arg(1)?.clone();
+    let Tid { block, offset } = Tid::read(given.as_bytes()?)?;
+    if offset == 0 || !has_rows(s, &rel)? {
+        let name = &rel.name;
+        let message = format!("tid ({block}, {offset}) is not valid for relation \"{name}\"");
+        return Err(bad_parameter(message));
+    }
+    ok(given)
 }
 
 /// The processor the server was made for.

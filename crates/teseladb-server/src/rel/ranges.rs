@@ -1,12 +1,13 @@
 //! What a core asks of the ranges for the sessions of the relational layer (036 FR-009): each request goes to the core of
 //! this node that has the range, which sends it to its leader.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use teseladb_io::engine::answer::{Receiver, channel};
 use teseladb_io::engine::{CoreInput, CoreSender, CoreSenders, wait};
 use teseladb_range::host::{RangeError, TxnOp};
-use teseladb_rel_core::SqlResult;
+use teseladb_rel_core::{SqlError, SqlResult, states};
 
 use crate::authz_lease::DEADLINE_SKEW;
 use crate::backend::NodeHandle;
@@ -18,6 +19,9 @@ use crate::logic::NodeMsg;
 pub(super) const DEADLINE: Duration = Duration::from_secs(30);
 /// How long a request waits before it goes again to a range without a leader.
 pub(super) const PAUSE: Duration = Duration::from_millis(20);
+/// How long what a node asks for goes on once it stops: its sessions undo what they left in course and it keeps what it
+/// counted. A cluster that has its nodes answers at once, and one that lost most of them never does.
+const LEAVE: Duration = Duration::from_secs(5);
 /// How often a wait looks at whether its statement goes on.
 const LOOK: Duration = Duration::from_millis(50);
 
@@ -30,31 +34,49 @@ type Answer = Result<RemoteReply, RangeError>;
 pub(super) struct Ranges {
     pub(super) handle: NodeHandle,
     cores: Vec<CoreSender<NodeMsg>>,
-}
-
-/// Waits for an answer up to a time; `None` when it did not come.
-pub(super) fn answer<T: Send + 'static>(
-    rx: &Receiver<T>,
-    until: Instant,
-    check: Check<'_>,
-) -> SqlResult<Option<T>> {
-    use std::sync::mpsc::RecvTimeoutError;
-    loop {
-        match rx.recv_deadline(until.min(Instant::now() + LOOK)) {
-            Ok(value) => return Ok(Some(value)),
-            Err(RecvTimeoutError::Disconnected) => return Ok(None),
-            Err(RecvTimeoutError::Timeout) => check()?,
-        }
-        if Instant::now() >= until {
-            return Ok(None);
-        }
-    }
+    /// Until when they are waited for, once the node stops.
+    leaves: Cell<Option<Instant>>,
 }
 
 impl Ranges {
     pub(super) fn new(handle: NodeHandle) -> Ranges {
         let cores = handle.senders.iter().map(CoreSenders::sender).collect();
-        Ranges { handle, cores }
+        Ranges { handle, cores, leaves: Cell::default() }
+    }
+
+    /// The node stops: from here on what is asked for has little time.
+    pub(super) fn leave(&self) {
+        self.leaves.set(Some(Instant::now() + LEAVE));
+    }
+
+    /// Whether a wait goes on, for its statement and for the node.
+    fn goes_on(&self, check: Check<'_>) -> SqlResult<()> {
+        check()?;
+        if self.leaves.get().is_some_and(|until| Instant::now() >= until) {
+            let message = "the node stopped before the cluster answered";
+            return Err(SqlError::new(states::ADMIN_SHUTDOWN, message));
+        }
+        Ok(())
+    }
+
+    /// Waits for an answer up to a time; `None` when it did not come.
+    pub(super) fn answer<T: Send + 'static>(
+        &self,
+        rx: &Receiver<T>,
+        until: Instant,
+        check: Check<'_>,
+    ) -> SqlResult<Option<T>> {
+        use std::sync::mpsc::RecvTimeoutError;
+        loop {
+            match rx.recv_deadline(until.min(Instant::now() + LOOK)) {
+                Ok(value) => return Ok(Some(value)),
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(RecvTimeoutError::Timeout) => self.goes_on(check)?,
+            }
+            if Instant::now() >= until {
+                return Ok(None);
+            }
+        }
     }
 
     /// Leaves a message in the mailbox of a core; whether it took it.
@@ -98,7 +120,7 @@ impl Ranges {
             for (n, rx) in sent {
                 let came = match rx {
                     None => Err(RangeError::OutOfRange),
-                    Some(rx) => match answer(&rx, until, check)? {
+                    Some(rx) => match self.answer(&rx, until, check)? {
                         Some(Ok(DataReply::Remote(reply))) => Ok(reply),
                         Some(Ok(_)) => Err(RangeError::Unavailable),
                         Some(Err(e)) => Err(e),
@@ -114,7 +136,7 @@ impl Ranges {
             if answers.iter().all(Option::is_some) {
                 return Ok(answers.into_iter().flatten().collect());
             }
-            check()?;
+            self.goes_on(check)?;
             wait::sleep(PAUSE);
         }
     }

@@ -210,6 +210,14 @@ pub enum RemoteReq {
         /// End (excluded).
         end: Vec<u8>,
     },
+    /// About how much `[start, end)` takes in the store of the range, by the blocks of its files and some of what it has in
+    /// memory: the answer is as that of `Live`.
+    Taken {
+        /// First key.
+        start: Vec<u8>,
+        /// End (excluded).
+        end: Vec<u8>,
+    },
     /// One of the archive's range commands (`Freeze`, `Release`, `ClearedIndexes`, encoded), on
     /// the leader (025 FR-065).
     Archive {
@@ -458,6 +466,7 @@ const TXN_SOON: u8 = 31;
 const SCAN_ROWS: u8 = 32;
 const CUTS: u8 = 33;
 const RESTORE_HELD: u8 = 34;
+const TAKEN: u8 = 35;
 
 pub(crate) fn put_hlc(e: &mut Encoder, ts: Hlc) {
     e.u64(ts.physical).u32(ts.logical);
@@ -696,6 +705,9 @@ impl RemoteReq {
             RemoteReq::Cuts { start, end } => {
                 e.u8(CUTS).bytes(start).bytes(end);
             }
+            RemoteReq::Taken { start, end } => {
+                e.u8(TAKEN).bytes(start).bytes(end);
+            }
             RemoteReq::DocCount { tenant, collection, span } => match span {
                 None => {
                     e.u8(DOC_COUNT).u32(*tenant).u32(*collection);
@@ -872,6 +884,7 @@ impl RemoteReq {
             },
             LIVE => RemoteReq::Live,
             CUTS => RemoteReq::Cuts { start: d.bytes()?.to_vec(), end: d.bytes()?.to_vec() },
+            TAKEN => RemoteReq::Taken { start: d.bytes()?.to_vec(), end: d.bytes()?.to_vec() },
             DOC_COUNT => RemoteReq::DocCount { tenant: d.u32()?, collection: d.u32()?, span: None },
             DOC_TALLY => RemoteReq::DocTally { tenant: d.u32()?, collection: d.u32()?, span: None },
             DOC_COUNT_IN => RemoteReq::DocCount {
@@ -1454,6 +1467,7 @@ mod tests {
             RemoteReq::Fence { start: vec![], end: vec![9], on: false },
             RemoteReq::Live,
             RemoteReq::Cuts { start: vec![1], end: vec![2, 3] },
+            RemoteReq::Taken { start: vec![1], end: vec![2, 3] },
             RemoteReq::Archive { cmd: vec![4, 5, 6] },
             RemoteReq::ArchiveState,
             RemoteReq::Pushed {

@@ -225,4 +225,7 @@ fn a_size_has_the_bytes_of_its_length() {
     assert_eq!(size(TEXTOID, "abc".into()), Some(4.into()));
     assert_eq!(size(TEXTOID, "x".repeat(200).into()), Some(204.into()));
     assert_eq!(size(INT2OID, 5i16.into()), Some(2.into()));
+    let mut made = FnState { computed: true, ..FnState::default() };
+    let abc = call_as(&mut kit().session, "pg_column_size", &[text("abc")], false, &mut made);
+    assert_eq!(abc.unwrap(), Some(7.into()));
 }

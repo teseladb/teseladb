@@ -37,12 +37,27 @@ fn keep(
     Ok(Rc::new(Source::new(s, Some(raw), text, types, 0)?))
 }
 
+/// `CreatePortal` of `SPI_cursor_open_internal`, which comes before the plan.
+pub fn reserve(s: &mut Session, name: Option<&str>) -> SqlResult<Option<String>> {
+    let definition = Definition::default();
+    let portal = match name.filter(|n| !n.is_empty()) {
+        Some(name) => super::create(s, name, Same::Fail, definition)?,
+        None => super::create_unnamed(s, definition)?,
+    };
+    portal.is_reserved.set(true);
+    Ok(Some(portal.name.to_string()))
+}
+
 fn open(s: &mut Session, cursor: CursorDefinition) -> SqlResult<String> {
     let CursorDefinition { name, text, tag, statements, params, options, snapshot } = cursor;
     let options = cursor::moves(s, options, &statements)?;
     let locks = matches!(&statements[..], [plan] if !plan.row_marks.is_empty());
     let definition =
         Definition { text, tag, statements, params, options, visible: true, prepared: None };
+    let reserved = name.as_deref().and_then(|name| super::get(s, name));
+    if let Some(reserved) = reserved.filter(|p| p.is_reserved.get()) {
+        super::forget(s, &reserved);
+    }
     let portal = match name.filter(|n| !n.is_empty()) {
         Some(name) => super::create(s, &name, Same::Fail, definition)?,
         None => super::create_unnamed(s, definition)?,
@@ -194,6 +209,25 @@ mod tests {
         assert_eq!(read(s, "c", FetchDirection::Forward, 2), [1, 2]);
         let e = (portals().fetch)(s, "c", FetchDirection::Backward, 1, None).expect_err("backward");
         assert_eq!(e.message, "cursor can only scan forward");
+    }
+
+    /// `portals_inflight`: the plan of a cursor may run a function that closes it.
+    #[test]
+    fn a_cursor_whose_statement_is_being_planned_cannot_be_closed() {
+        let mut c = begun();
+        let s = &mut c.kit.session;
+        let name = reserve(s, Some("c")).expect("a portal");
+        assert_eq!(name.as_deref(), Some("c"));
+        let e = (portals().close)(s, "c").expect_err("being set up");
+        assert_eq!(e.message, "cannot drop portal \"c\" while it is being set up");
+        super::super::drop_all(s).expect("the others closed");
+        let e = reserve(s, Some("c")).expect_err("a name in use");
+        assert_eq!(e.message, "cursor \"c\" already exists");
+        opened(s, name.as_deref(), "rows 2", 0).expect("a cursor");
+        assert_eq!(read(s, "c", FetchDirection::Forward, 2), [1, 2]);
+        (portals().close)(s, "c").expect("closed");
+        let name = reserve(s, None).expect("a portal");
+        assert_eq!(name.as_deref(), Some("<unnamed portal 1>"));
     }
 
     /// What the reference tells of `MOVE` over five rows, one after another.

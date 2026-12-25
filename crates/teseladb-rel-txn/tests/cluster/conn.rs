@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use teseladb_rel_core::services::{Isolation, PreparedEnd, WaitPolicy};
 use teseladb_rel_core::{Datum, FnCall, FnState, Oid, Row, Session, SqlResult, Txn};
-use teseladb_rel_store::kv::{KvSource, KvWrite, ReadAt, WriteBatch};
+use teseladb_rel_store::kv::{Expect, KvSource, KvWrite, ReadAt, See, WriteBatch};
 use teseladb_rel_testkit::Kit;
 use teseladb_rel_txn::service::Txns;
 use teseladb_rel_txn::{locks, prepared, sequence, snapshot, xact, xid};
@@ -20,6 +20,23 @@ pub const B: &[u8] = b"\x01x";
 #[derive(Default)]
 pub struct Ended(pub Vec<(Vec<u8>, bool)>);
 
+/// What the others do once a session wrote what the end of a prepared transaction needs, and before it commits.
+#[derive(Default)]
+pub struct Meanwhile(pub Option<Box<dyn FnOnce() -> SqlResult<()>>>);
+
+fn write_at_the_end(s: &mut Session, key: &[u8]) -> SqlResult<()> {
+    let txns = s.slot::<Option<Rc<Txns>>>().clone().expect("its transactions");
+    let kv = txns.kv(s)?;
+    let at = ReadAt { see: See::Latest, ..ReadAt::default() };
+    let now = kv.borrow_mut().get(key, at)?.expect("a value");
+    let next = String::from_utf8(now.bytes.to_vec()).expect("a text") + "+";
+    let mut batch = WriteBatch { at, ..WriteBatch::default() };
+    batch.add(key.to_vec(), Some(next.into()), Expect::Version(now.version));
+    let written = kv.borrow_mut().write(batch)?;
+    assert!(matches!(written, KvWrite::Done(_)), "{written:?}");
+    Ok(())
+}
+
 /// A session with its transactions.
 pub struct Conn {
     pub kit: Kit,
@@ -30,10 +47,20 @@ pub struct Conn {
 impl Conn {
     pub fn new(cluster: &Rc<TestCluster>) -> Conn {
         let cluster = cluster.seat();
-        let ends: [(&str, PreparedEnd); 1] = [("test", |s, bytes, commits| {
-            s.slot::<Ended>().0.push((bytes.to_vec(), commits));
-            Ok(())
-        })];
+        let ends: [(&str, PreparedEnd); 2] = [
+            ("test", |s, bytes, commits| {
+                s.slot::<Ended>().0.push((bytes.to_vec(), commits));
+                Ok(())
+            }),
+            ("write", |s, key, commits| {
+                let run = std::mem::take(&mut s.slot::<Meanwhile>().0);
+                if commits {
+                    write_at_the_end(s, key).and_then(|()| run.map_or(Ok(()), |f| f()))
+                } else {
+                    Ok(())
+                }
+            }),
+        ];
         let txns = Rc::new(Txns::new(cluster.clone()).ending(&ends));
         let txn: Rc<dyn Txn> = txns.clone();
         let functions = [
@@ -56,10 +83,11 @@ impl Conn {
             ],
         ]
         .concat();
-        let kit = Kit::with(&functions, |services| teseladb_rel_core::session::Services {
+        let mut kit = Kit::with(&functions, |services| teseladb_rel_core::session::Services {
             txn,
             ..services
         });
+        *kit.session.slot::<Option<Rc<Txns>>>() = Some(txns.clone());
         Conn { kit, txns, cluster }
     }
 

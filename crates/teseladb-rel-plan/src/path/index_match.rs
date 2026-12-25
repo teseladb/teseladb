@@ -1,8 +1,8 @@
 //! Translated from the second half of optimizer/path/indxpath.c of the reference (see NOTICE): which conditions a column of an
 //! index can answer.
 
-use teseladb_rel_core::ids::{pg_opfamily, pg_proc, pg_type::BOOLOID};
-use teseladb_rel_core::{Oid, SqlResult, functions};
+use teseladb_rel_core::ids::{pg_opfamily, pg_type::BOOLOID};
+use teseladb_rel_core::{Oid, SqlError, SqlResult, functions};
 use teseladb_rel_nodes::{BoolExprType, BoolTestType, Node, OpExpr};
 
 use super::index_expand::{match_or, match_rows};
@@ -12,10 +12,12 @@ use crate::info::rel::IndexOptInfo;
 use crate::info::{Planner, RelId, RinfoId, RootId, Seen, State};
 use crate::selfuncs::scalar::BOOLEAN_EQUAL;
 use crate::selfuncs::{network, pattern};
-use crate::util::catalog::{commutator, function_row, opcode};
+use crate::util::catalog::{commutator, opcode};
 use crate::util::clauses::{commute, contain_volatile_functions};
+use crate::util::helper::{self, Answer, Helper, Request};
 use crate::util::make::{args_of, bool_const};
 use crate::util::opfamily::op_in_family;
+use crate::util::placeholder::strip_noop;
 use crate::util::restrict::{RestrictPlace, make_restrictinfo};
 use crate::util::var::pull_varnos;
 
@@ -57,16 +59,19 @@ pub fn match_column(
     let is_operand = |p: &Planner<'_>, node: &Node| match_operand(p.st, rel, node, column, index);
     match p.st[rinfo].clause.clone() {
         Node::OpExpr(op) => match_operator(p, root, rel, rinfo, &op, column, index),
-        Node::FuncExpr(e) => match e.args.iter().position(|arg| is_operand(p, arg)) {
-            Some(place) => {
-                from_support(p, root, (e.funcid, e.inputcollid), (&e.args, place), (column, index))
+        Node::FuncExpr(e) => {
+            for (place, arg) in e.args.iter().enumerate() {
+                if is_operand(p, arg)? {
+                    let of = (e.funcid, e.inputcollid);
+                    return from_support(p, root, of, (&e.args, place), (column, index));
+                }
             }
-            None => Ok(None),
-        },
+            Ok(None)
+        }
         Node::ScalarArrayOpExpr(e) => {
             let [left, right] = &e.args[..] else { return Ok(None) };
             if !e.use_or
-                || !is_operand(p, left)
+                || !is_operand(p, left)?
                 || !collation_matches(index.indexcollations[column], e.inputcollid)
             {
                 return Ok(None);
@@ -82,8 +87,8 @@ pub fn match_column(
             _ => Ok(None),
         },
         Node::NullTest(test) if index.am.search_nulls && !test.argisrow => {
-            let ours = test.arg.as_ref().is_some_and(|arg| is_operand(p, arg));
-            Ok(ours.then(|| Matched::exact(rinfo)))
+            let ours = test.arg.as_ref().map(|arg| is_operand(p, arg)).transpose()?;
+            Ok(ours.unwrap_or(false).then(|| Matched::exact(rinfo)))
         }
         _ => Ok(None),
     }
@@ -106,7 +111,7 @@ fn match_operator(
     let us = &p.st[rel].relids;
     let (of_left, of_right) = (r.left_relids.overlaps(us), r.right_relids.overlaps(us));
     if !of_right
-        && match_operand(p.st, rel, left, column, index)
+        && match_operand(p.st, rel, left, column, index)?
         && !contain_volatile_functions(p.s, right)?
     {
         if same_order && op_in_family(p.s, op.opno, family)? {
@@ -116,7 +121,7 @@ fn match_operator(
         return from_support(p, root, (function, op.inputcollid), (&op.args, 0), (column, index));
     }
     if !of_left
-        && match_operand(p.st, rel, right, column, index)
+        && match_operand(p.st, rel, right, column, index)?
         && !contain_volatile_functions(p.s, left)?
     {
         if same_order {
@@ -140,23 +145,32 @@ fn from_support(
     (args, place): (&[Node], usize),
     (column, index): (usize, &IndexOptInfo),
 ) -> SqlResult<Option<Matched>> {
-    let support = function_row(p.s, function)?.oid(pg_proc::PROSUPPORT)?;
-    let [left, right] = args else { return Ok(None) };
     let family = index.opfamily[column];
-    let conditions = if support == functions::F_NETWORK_SUBSET_SUPPORT {
-        network::index_conditions(p.s, function, (left, right), place, family)?
-    } else if let (Some(kind), 0) = (pattern::of_support(support), place) {
-        let order = (family, index.indexcollations[column]);
-        pattern::index_conditions(p, kind, (left, right), collation, order)?
-    } else {
-        return Ok(None);
+    let (conditions, lossy) = match (Helper::of(p.s, function)?, args) {
+        (Some(Helper::Called(helper)), _) => {
+            let (args, index) = (args.to_vec(), Box::new(index.clone()));
+            let request = Request::IndexCondition { root, function, args, place, index, column };
+            match helper::ask(p.s, Some(p.st), helper, request)? {
+                Some(Answer::Conditions { quals, lossy }) => (quals, lossy),
+                _ => return Ok(None),
+            }
+        }
+        (Some(Helper::Ours(functions::F_NETWORK_SUBSET_SUPPORT)), [left, right]) => {
+            (network::index_conditions(p.s, function, (left, right), place, family)?, true)
+        }
+        (Some(Helper::Ours(helper)), [left, right]) if place == 0 => {
+            let Some(kind) = pattern::of_support(helper) else { return Ok(None) };
+            let order = (family, index.indexcollations[column]);
+            (pattern::index_conditions(p, kind, (left, right), collation, order)?, true)
+        }
+        _ => return Ok(None),
     };
     let place = RestrictPlace { is_pushed_down: true, ..RestrictPlace::default() };
     let mut quals = Vec::new();
     for condition in conditions {
         quals.push(make_restrictinfo(p, root, condition, &place)?);
     }
-    Ok((!quals.is_empty()).then_some(Matched { quals, lossy: true, columns: Vec::new() }))
+    Ok((!quals.is_empty()).then_some(Matched { quals, lossy, columns: Vec::new() }))
 }
 
 /// `commute_restrictinfo`: the same condition with its sides changed.
@@ -200,6 +214,8 @@ fn match_boolean(
     }
     let clause = &p.st[rinfo].clause;
     let found = match clause {
+        // The index can be of the condition itself.
+        clause if match_operand(p.st, rel, clause, column, index)? => Some((true, clause)),
         Node::BooleanTest(test) => {
             let value = match test.booltesttype {
                 BoolTestType::IsTrue => Some(true),
@@ -210,20 +226,21 @@ fn match_boolean(
         }
         _ => match args_of(clause, BoolExprType::NotExpr) {
             Some([arg]) => Some((false, arg)),
-            _ => Some((true, clause)),
+            _ => None,
         },
     };
-    let found = found.filter(|(_, arg)| match_operand(p.st, rel, arg, column, index));
-    Ok(found.map(|(value, arg)| {
-        OpExpr {
-            opno: BOOLEAN_EQUAL,
-            opresulttype: BOOLOID,
-            args: vec![arg.clone(), bool_const(Some(value))],
-            location: -1,
-            ..OpExpr::default()
-        }
-        .into()
-    }))
+    let Some((value, arg)) = found else { return Ok(None) };
+    if !match_operand(p.st, rel, arg, column, index)? {
+        return Ok(None);
+    }
+    let equal = OpExpr {
+        opno: BOOLEAN_EQUAL,
+        opresulttype: BOOLOID,
+        args: vec![arg.clone(), bool_const(Some(value))],
+        location: -1,
+        ..OpExpr::default()
+    };
+    Ok(Some(equal.into()))
 }
 
 /// `indexcol_is_bool_constant_for_query`: whether a boolean column of the index has one value in every row wanted.
@@ -258,25 +275,46 @@ fn bare(mut node: &Node) -> &Node {
     node
 }
 
-/// `match_index_to_operand`: whether an expression is a column of the index.
+/// The same, without the placeholders that no outer join makes null either.
+fn bare_operand(mut node: &Node) -> &Node {
+    loop {
+        let inside = match node {
+            Node::RelabelType(e) => &e.arg,
+            Node::PlaceHolderVar(phv) if phv.phnullingrels.is_empty() => &phv.phexpr,
+            _ => return node,
+        };
+        let Some(inside) = inside else { return node };
+        node = inside;
+    }
+}
+
+/// `match_index_to_operand`: whether an expression is a column of the index. The placeholders that no outer join makes null,
+/// which `GROUPING SETS` leaves in the conditions, say nothing.
 pub fn match_operand(
     st: &State,
     rel: RelId,
     operand: &Node,
     column: usize,
     index: &IndexOptInfo,
-) -> bool {
-    let operand = bare(operand);
+) -> SqlResult<bool> {
+    let operand = bare_operand(operand);
     let key = index.indexkeys[column];
     if key != 0 {
-        return matches!(operand, Node::Var(v)
+        return Ok(matches!(operand, Node::Var(v)
             if v.varno == st[rel].relid
                 && v.varattno == key
                 && v.varlevelsup == 0
-                && v.varnullingrels.is_empty());
+                && v.varnullingrels.is_empty()));
     }
     let before = index.indexkeys[..column].iter().filter(|k| **k == 0).count();
-    index.indexprs.get(before).is_some_and(|expr| bare(expr) == operand)
+    let expr = index.indexprs.get(before);
+    let expr = expr.ok_or_else(|| SqlError::internal("wrong number of index expressions"))?;
+    if st.glob.last_ph_id == 0 {
+        return Ok(bare(expr) == operand);
+    }
+    let mut operand = operand.clone();
+    strip_noop(&mut operand)?;
+    Ok(bare(expr) == bare(&operand))
 }
 
 /// `extract_nonindex_conditions`: the conditions that have to be looked at in the rows the index gives.

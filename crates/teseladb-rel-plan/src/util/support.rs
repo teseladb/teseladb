@@ -2,7 +2,7 @@
 //! varbit.c, datetime.c, timestamp.c and int8.c of the reference (see NOTICE): the calls that a simpler expression replaces;
 //! and from the parts of int8.c and windowfuncs.c that say how the functions of a window go.
 //!
-//! They are found by the `prosupport` of the function, and called directly because what they are given is not a value.
+//! They are those of the catalogs, found by their identifier. [`helper`](super::helper) calls those of a user.
 
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult, functions};
 use teseladb_rel_nodes::{

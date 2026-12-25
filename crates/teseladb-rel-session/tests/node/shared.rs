@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use teseladb_rel_session::node::shared::{
-    alter_settings, appear, first_there, settings, there_until,
+    alter_settings, appear, first_there, settings, there_until, zone,
 };
 use teseladb_rel_txn::port::Cluster;
 
@@ -27,6 +27,20 @@ fn a_setting_written_again_goes_to_the_end_and_all_go_at_once() {
     assert_eq!(now(), ["Work_Mem=16MB"]);
     alter(None, None);
     assert!(now().is_empty());
+}
+
+#[test]
+fn the_time_zone_is_that_of_the_first_node_for_all() {
+    let cluster: Rc<dyn Cluster> = TestCluster::new();
+    let zone = |own| zone(&cluster, ROOT, own).unwrap();
+    assert_eq!(zone("Europe/Madrid"), "Europe/Madrid");
+    assert_eq!(zone("Asia/Tokyo"), "Europe/Madrid");
+    // It is not one of the settings that somebody wrote, and does not go with them.
+    assert!(settings(&cluster, ROOT).unwrap().is_empty());
+    alter_settings(&cluster, ROOT, Some("work_mem"), Some("8MB")).unwrap();
+    assert_eq!(settings(&cluster, ROOT).unwrap().len(), 1);
+    alter_settings(&cluster, ROOT, None, None).unwrap();
+    assert_eq!(zone("Asia/Tokyo"), "Europe/Madrid");
 }
 
 #[test]

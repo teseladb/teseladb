@@ -281,6 +281,23 @@ impl Table {
         })
     }
 
+    /// About the bytes, before they are compressed, of the data blocks whose last logical key is in `[start, end)`, with
+    /// their part of those the file keeps in value files. A block is cut when it has `block_bytes`. It goes from one end to
+    /// the other, and not over the blocks of the whole file.
+    pub(crate) fn bytes_within(&self, start: &[u8], end: &[u8], block_bytes: u64) -> u64 {
+        let place = |at: &[u8]| self.last_keys.partition_point(|k| entry::logical(k) < at);
+        let (first, last) = (place(start), place(end));
+        // One can be larger, with a value that did not fit, and the last one is only what was left.
+        let size = |i: usize| {
+            let stored = self.handle(i).len;
+            if i + 1 == self.last_keys.len() { stored } else { stored.max(block_bytes) }
+        };
+        let blocks: u64 = (first..last).map(size).sum();
+        let values: u64 = self.props.values.iter().sum();
+        let share = (last.saturating_sub(first)) as u64;
+        blocks + values * share / self.last_keys.len().max(1) as u64
+    }
+
     /// The bytes of every data block of the file with those it keeps in value files: the sum of
     /// [`Table::index_entries_with_values`], added up once and kept. A range asks the bound of its size every
     /// second, of every file that overlaps it, and each asking added up the blocks of the whole file again: with

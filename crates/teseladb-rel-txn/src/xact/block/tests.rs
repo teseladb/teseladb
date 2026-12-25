@@ -167,6 +167,34 @@ fn savepoints_that_are_not_there() {
     assert_eq!(c.code(), 'E');
 }
 
+/// One that failed was undone before its block ends.
+#[test]
+fn chains_after_an_error_keep_the_modes() {
+    let of = |c: &mut Client| {
+        let s = &mut c.kit.session;
+        let txn = s.txn();
+        (txn.isolation(s), txn.read_only(s), txn.deferrable(s))
+    };
+    let ends: [Statement; 2] =
+        [|s| end_transaction_block(s, true).map(drop), |s| user_abort_transaction_block(s, true)];
+    for end in ends {
+        let mut c = Client::new();
+        c.all(&[begin_transaction_block, |s| {
+            let isolation = Some(Isolation::Serializable);
+            let (read_only, deferrable) = (Some(true), Some(true));
+            s.txn().set_modes(s, TxnModes { isolation, read_only, deferrable })
+        }]);
+        for _ in 0..2 {
+            c.fail();
+            c.run(end).unwrap();
+            assert_eq!((c.code(), of(&mut c)), ('T', (Isolation::Serializable, true, true)));
+        }
+        c.fail();
+        c.all(&[rollback_block, begin_transaction_block]);
+        assert_eq!(of(&mut c), (Isolation::ReadCommitted, false, false));
+    }
+}
+
 #[test]
 fn chains_keep_the_modes() {
     let mut c = Client::new();

@@ -10,7 +10,7 @@ use teseladb_rel_core::{Oid, Relation, Session, SqlResult};
 use teseladb_rel_nodes::instrument::{Detail, Facts, NodeReport};
 use teseladb_rel_nodes::{BitmapHeapScan, Bitmapset, Node};
 
-use super::index_keys::IndexKeys;
+use super::index_keys::{IndexKeys, check_serves};
 use super::scan::{Rows, ScanNode, place_of, wanted_columns};
 use super::table_scan::TableRows;
 use super::{ExecNode, Place, unrecognized};
@@ -44,7 +44,7 @@ struct Source {
 }
 
 enum From {
-    Index { rel: Rc<Relation>, index: Oid, keys: IndexKeys },
+    Index { rel: Rc<Relation>, index: Rc<Relation>, keys: IndexKeys },
     And(Vec<Source>),
     Or(Vec<Source>),
 }
@@ -62,7 +62,7 @@ impl Source {
                 let index = s.relation(n.indexid)?;
                 let keys = IndexKeys::new(s, es, &index, &n.indexqual)?;
                 let rel = es.relation(s, n.scan.scanrelid)?;
-                From::Index { rel, index: n.indexid, keys }
+                From::Index { rel, index, keys }
             }
             other => return Err(unrecognized(other.tag())),
         };
@@ -95,13 +95,14 @@ impl Source {
     ) -> SqlResult<()> {
         match &mut self.from {
             From::Index { rel, index, keys } => {
+                check_serves(s, index)?;
                 let most = work_mem(s);
                 for keys_of_search in keys.searches(s, es)? {
                     self.searches += 1;
                     found.loose |= keys.loose;
                     let Some(places) = &mut found.places else { return Ok(()) };
                     let spec = ScanSpec {
-                        index: Some(*index),
+                        index: Some(index.oid),
                         keys: keys_of_search,
                         columns: Some(Vec::new()),
                         index_only: true,

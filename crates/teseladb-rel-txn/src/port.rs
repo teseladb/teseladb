@@ -60,16 +60,7 @@ pub struct Held {
     pub bytes: u64,
 }
 
-/// The part of an interval that a range has.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Part {
-    /// Its first key.
-    pub start: Vec<u8>,
-    /// Where it ends.
-    pub end: Vec<u8>,
-    /// How many pieces of about a block it has, one at least.
-    pub pieces: u64,
-}
+pub use teseladb_rel_store::kv::KvPart as Part;
 
 /// What was committed in an interval between two marks.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,7 +195,7 @@ pub trait Cluster {
     fn held(&self, span: (&[u8], &[u8]), view: &TxnView) -> SqlResult<Held>;
     /// Cuts an interval in the parts that each range has, in order, with how many pieces of about a block each one has.
     fn pieces(&self, (start, end): (&[u8], &[u8])) -> SqlResult<Vec<Part>> {
-        Ok(vec![Part { start: start.to_vec(), end: end.to_vec(), pieces: 1 }])
+        Ok(vec![Part { start: start.to_vec(), end: end.to_vec(), leader: None, pieces: 1 }])
     }
     /// Where some pieces of a part are, by their places in it, which go up. One that is no longer there is left out.
     fn piece_spans(&self, part: &Part, _places: &[u64]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -257,4 +248,9 @@ pub trait Cluster {
     fn sessions(&self) -> SqlResult<Vec<SessionView>>;
     /// Sleeps at most some milliseconds; fails if the statement was cancelled or its time is over.
     fn sleep_ms(&self, ms: u64) -> SqlResult<()>;
+    /// Sleeps as [`Cluster::sleep_ms`] does between two looks at whether what the session waits for came, and less if the
+    /// node hears meanwhile that one of those that [`Cluster::waiting`] named ended or released a lock.
+    fn rest_ms(&self, ms: u64) -> SqlResult<()> {
+        self.sleep_ms(ms)
+    }
 }

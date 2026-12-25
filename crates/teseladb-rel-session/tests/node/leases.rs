@@ -36,8 +36,8 @@ impl Core {
         self.leases.acquire(&mut self.conn.kit.session, DB).unwrap()
     }
 
-    fn change(&mut self, exclusive: bool) {
-        self.leases.change(&mut self.conn.kit.session, DB, exclusive).unwrap();
+    fn change(&mut self) {
+        self.leases.change(&mut self.conn.kit.session, DB).unwrap();
     }
 }
 
@@ -50,7 +50,7 @@ fn two() -> (Core, Core, Nodes) {
 fn a_change_is_seen_by_the_other_core_once_it_commits() {
     let (mut a, mut b, peers) = two();
     let first = b.acquire();
-    a.change(false);
+    a.change();
     assert_eq!((peers.changes(DB), peers.changes(Oid(6))), (1, 0));
     assert_eq!(b.acquire(), first);
     a.conn.commit();
@@ -62,7 +62,7 @@ fn a_change_is_seen_by_the_other_core_once_it_commits() {
 fn a_change_that_is_undone_leaves_the_version_there_was() {
     let (mut a, mut b, _) = two();
     let first = a.acquire();
-    a.change(false);
+    a.change();
     a.conn.rollback();
     assert_eq!(a.host.committed(&mut a.conn.kit.session, DB).unwrap(), first);
     assert_eq!(b.acquire(), first);
@@ -77,7 +77,7 @@ fn a_core_that_is_told_gives_back_what_nobody_uses() {
         all.iter().filter(|l| l.holder == 2 << 16).map(|l| l.version).collect::<Vec<_>>()
     };
     b.acquire();
-    a.change(false);
+    a.change();
     core.told(&mut b.conn.kit.session, DB).unwrap();
     assert!(of_b(&mut a).is_empty());
     // A statement that comes before the commit leaves a lease of the version that goes away.
@@ -96,29 +96,12 @@ fn a_core_that_is_told_gives_back_what_nobody_uses() {
 }
 
 #[test]
-fn an_exclusive_change_waits_for_the_lease_of_a_statement_and_shuts_the_others_out() {
-    let (mut a, mut b, _) = two();
-    b.leases.start(&mut b.conn.kit.session);
-    b.acquire();
-    let before = a.conn.kit.clock.get();
-    a.change(true);
-    assert!(a.conn.kit.clock.get() >= before + TTL);
-    // Closed while the change is not committed: nobody gets a lease.
-    b.conn.kit.clock.set(before);
-    let expiry = before + TTL;
-    assert_eq!(b.host.lease(&mut b.conn.kit.session, DB, expiry).unwrap(), None);
-    a.conn.commit();
-    a.host.open(&mut a.conn.kit.session, DB).unwrap();
-    assert_eq!(b.host.lease(&mut b.conn.kit.session, DB, expiry).unwrap(), Some(1));
-}
-
-#[test]
 fn a_statement_that_waits_for_its_own_change_gives_back_its_older_version() {
     let (mut a, _, _) = two();
     let core = CoreLeases::new(a.leases.clone(), a.host.clone());
     a.leases.start(&mut a.conn.kit.session);
     a.acquire();
-    a.change(false);
+    a.change();
     a.conn.commit();
     let s = &mut a.conn.kit.session;
     assert!(!core.all_newest(s, DB).unwrap());
@@ -131,11 +114,11 @@ fn a_change_waits_no_longer_than_lock_timeout() {
     let (mut a, mut b, _) = two();
     b.leases.start(&mut b.conn.kit.session);
     b.acquire();
-    a.change(false);
+    a.change();
     a.conn.commit();
     let before = a.conn.kit.clock.get();
     a.conn.kit.session.guc.set("lock_timeout", "200");
-    let e = a.leases.change(&mut a.conn.kit.session, DB, false).unwrap_err();
+    let e = a.leases.change(&mut a.conn.kit.session, DB).unwrap_err();
     assert_eq!(
         (e.code, &*e.message),
         (states::LOCK_NOT_AVAILABLE, "canceling statement due to lock timeout")
@@ -172,7 +155,7 @@ fn the_numbers_of_the_cluster_are_given_once() {
     assert_eq!(next_xid(&*cluster, ROOT).unwrap(), 2_702);
 }
 
-/// It waits for the open transactions between its own ones, where the session has no transaction that says it goes on.
+/// It waits for who reads at an older snapshot, and meanwhile the locks of the session have to say that they go on.
 #[test]
 fn an_index_built_concurrently_keeps_the_advisory_locks_of_its_session() {
     const SECOND: i64 = 1_000_000;
@@ -180,7 +163,7 @@ fn an_index_built_concurrently_keeps_the_advisory_locks_of_its_session() {
     let (mut open, mut other) = (one.another(), one.another());
     one.send("create table t (a int)");
     one.send("select pg_advisory_lock(7)");
-    open.send("begin");
+    open.send("begin isolation level repeatable read");
     open.send("select * from t");
     let (cluster, start) = (one.cluster.clone(), one.session.env().now());
     let committed = Rc::new(Cell::new(false));

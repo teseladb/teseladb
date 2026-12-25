@@ -110,6 +110,17 @@ impl fmt::Display for MqlError {
 
 impl std::error::Error for MqlError {}
 
+impl From<teseladb_regex::Error> for MqlError {
+    fn from(error: teseladb_regex::Error) -> MqlError {
+        let code = match error.kind {
+            teseladb_regex::ErrorKind::Flag => codes::REGEX_INVALID_OPTION,
+            teseladb_regex::ErrorKind::Syntax => codes::REGEX_INVALID,
+            teseladb_regex::ErrorKind::Value => codes::BAD_VALUE,
+        };
+        MqlError::new(code, error.message)
+    }
+}
+
 /// `BadValue` with `message`.
 pub(crate) fn bad_value(message: impl Into<String>) -> MqlError {
     MqlError::new(codes::BAD_VALUE, message)

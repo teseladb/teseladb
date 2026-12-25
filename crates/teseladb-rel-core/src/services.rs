@@ -152,6 +152,9 @@ pub struct ScanSpec {
     pub columns: Option<Vec<i16>>,
     /// Whether the columns of the index are enough and the table is not read.
     pub index_only: bool,
+    /// Whether the order has to be that of the distances of the index: a class that only knows them more or less is an error
+    /// (`xs_recheckorderby` of a scan of the index alone).
+    pub exact_order: bool,
     /// About how many rows will be read, to ask for no more; 0 is unknown.
     pub limit: u64,
 }
@@ -665,8 +668,8 @@ pub trait Txn {
     fn wait_for(&self, _: &mut Session, xid: u64) -> SqlResult<()> {
         Err(SqlError::unsupported(format!("cannot wait for the transaction {xid}")))
     }
-    /// Waits, outside any transaction, until every node uses the last committed version of the schema and no transaction
-    /// that started with an older one is left.
+    /// Waits, outside any transaction, until every node uses the last committed version of the schema and no statement runs
+    /// at an older one. Who has something of a table in an open transaction is waited for with `wait_for_lockers`.
     fn wait_for_schema(&self, _: &mut Session) -> SqlResult<()> {
         Err(SqlError::unsupported("the nodes cannot be waited for to use the last schema"))
     }

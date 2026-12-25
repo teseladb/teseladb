@@ -151,7 +151,9 @@ impl Txn for SessionTxn {
     }
 
     fn statement_snapshot(&self, s: &mut Session) -> SqlResult<Snapshot> {
-        s.slot::<HasRead>().0 = true;
+        if !std::mem::replace(&mut s.slot::<HasRead>().0, true) {
+            activity::reads(s);
+        }
         self.0.statement_snapshot(s)
     }
 
@@ -246,15 +248,17 @@ impl Txn for SessionTxn {
         portal::before_commit(s, true)?;
         s.txn().at_end(s, Box::new(empty_temporary));
         notify::before_end(s, true);
+        stat::keep_prepared(s)?;
         self.0.prepare(s, name)?;
         activity::end(s);
-        stat::ended(s, true);
+        stat::prepared(s);
         transaction_ended(s)?;
         guc::end_level(s, true, TOP)
     }
 
     fn finish_prepared(&self, s: &mut Session, name: &str, commit: bool) -> SqlResult<()> {
-        self.0.finish_prepared(s, name, commit)
+        self.0.finish_prepared(s, name, commit)?;
+        stat::prepared_ended(s, commit)
     }
 
     fn import_snapshot(&self, s: &mut Session, id: &str) -> SqlResult<()> {
@@ -295,13 +299,23 @@ impl Txn for SessionTxn {
 
     fn wait_for_older_snapshots(&self, s: &mut Session) -> SqlResult<()> {
         let database = s.database;
-        activity::wait_for_those(s, database, |a| a.reads)
+        let wait = |s: &mut Session| activity::wait_for_those(s, database, |a| a.reads);
+        if self.0.depth(s) > 0 {
+            return wait(s);
+        }
+        // Who waits does it in a transaction, so that `pg_locks` has it.
+        self.begin(s, Isolation::ReadCommitted, false, false)?;
+        match wait(s) {
+            Ok(()) => self.commit(s),
+            Err(error) => {
+                // The first error is the one that counts.
+                let _ = self.rollback(s);
+                Err(error)
+            }
+        }
     }
 
     fn wait_for_schema(&self, s: &mut Session) -> SqlResult<()> {
-        leases::wait_for_newest(s)?;
-        // Those that began before may go on with what they worked out by the old version.
-        let database = s.database;
-        activity::wait_for_those(s, database, |_| true)
+        leases::wait_for_newest(s)
     }
 }
