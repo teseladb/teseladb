@@ -6,6 +6,7 @@ use std::rc::Rc;
 use teseladb_rel_core::{SqlError, SqlResult};
 use teseladb_rel_nodes::{JoinType, Node, ROWID_VAR, RTEKind};
 
+use super::childjoin::set_join_partitions;
 use super::placeholder;
 use super::relnode::NO_SECURITY;
 use super::restrict::is_movable_into;
@@ -59,6 +60,7 @@ pub fn build_join_rel(
     p.st[rel].has_eclass_joins = has_relevant_eclass_joinclause(p.st, root, rel);
     let rows = (p.st[outer].rows, p.st[inner].rows);
     p.st[rel].rows = join_size(p, root, (rel, outer, inner), rows, sj, &restrictlist)?;
+    set_join_partitions(p, root, rel, (outer, inner), sj.jointype, &restrictlist)?;
     if p.st[outer].consider_parallel && p.st[inner].consider_parallel {
         let clauses = restrictlist.iter().map(|r| p.st[*r].clause.clone());
         let mut exprs: Vec<Node> = clauses.collect();

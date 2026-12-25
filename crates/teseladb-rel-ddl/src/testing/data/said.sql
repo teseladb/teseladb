@@ -86,3 +86,39 @@ drop policy p2 on t;
 create rule mine as on insert to t do nothing;
 alter rule bad on t rename to mine;
 \as
+
+-- What the name of a type goes through is not there.
+create table mt (a int);
+drop type if exists no_such_schema.foo;
+drop domain if exists no_such_schema.foo;
+drop aggregate if exists foo(no_such_schema.t);
+drop cast if exists (integer as no_such_schema.bar);
+drop function if exists foo(no_such_schema.t);
+drop operator if exists # (none, no_such_schema.t);
+drop function if exists foo(no_such.a%type);
+drop function if exists foo(no_such_schema.t.a%type);
+drop function if exists foo(mt.b%type);
+drop type no_such_schema.foo;
+
+-- A column that was dropped is no error for who asks about its privileges.
+create table dropped (f1 int, f2 int);
+alter table dropped drop column f2;
+select has_column_privilege('dropped', 'f2', 'select');
+select has_column_privilege('dropped', '........pg.dropped.2........', 'select') is null;
+-- The messages about an index are written as those of its owner, with a safe path.
+create domain usable as int;
+revoke usage on domain usable from public;
+\role outsider
+grant all on schema lane to outsider;
+\as outsider
+create table of_outsider (a int);
+create index on of_outsider ((a::usable));
+\as
+-- What a publication leaves out.
+create table left_out (a int);
+create publication but_one for all tables except (table left_out);
+select * from pg_identify_object_as_address('pg_publication_rel'::regclass, (select oid from pg_publication_rel where prrelid = 'left_out'::regclass), 0);
+select (pg_identify_object(classid, objid, objsubid)).* from pg_get_object_address('publication excluded relation', '{lane,left_out}', '{but_one}');
+select pg_get_object_address('publication excluded relation', '{left_out}', '{}');
+-- The columns of what a function gives have the collations of their types.
+select a = a from pg_identify_object('pg_class'::regclass, 'pg_class'::regclass, 0) a;

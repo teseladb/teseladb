@@ -260,7 +260,7 @@ impl Client {
         self.own.map(|o| o.id).or_else(other)
     }
 
-    /// Joins the two of a session: while one waits, the other goes on.
+    /// Joins the two of a session: while one waits or works, the other goes on.
     pub fn pair(a: &Rc<RefCell<Client>>, b: &Rc<RefCell<Client>>) {
         a.borrow_mut().partner = Rc::downgrade(b);
         b.borrow_mut().partner = Rc::downgrade(a);
@@ -269,12 +269,12 @@ impl Client {
     fn beat_partner(&self) -> SqlResult<()> {
         // One that is borrowed is doing something, which already says that it goes on.
         match self.partner.upgrade().as_ref().and_then(|p| p.try_borrow_mut().ok()) {
-            Some(mut partner) => partner.beat(),
+            Some(mut partner) => partner.beat_own(),
             None => Ok(()),
         }
     }
 
-    /// Shares the versions of the schemas its session works at.
+    /// Shares the versions of the schemas its session works at, which it lets go of before it waits.
     pub(crate) fn works_at(&mut self, schema: SchemaInUse) {
         self.schema = schema;
     }
@@ -389,7 +389,7 @@ impl Client {
     }
 
     /// What a reader at a mark knows.
-    fn view(&self, seen: Option<u32>) -> TxnView {
+    pub(crate) fn view(&self, seen: Option<u32>) -> TxnView {
         let mut undone = self.undone.clone();
         let own = self.whose();
         if let Some(id) = own {
@@ -434,12 +434,17 @@ impl Client {
         }
     }
 
-    /// Tells its record it goes on, when it is time. Whatever waits calls it.
+    /// Tells its record it goes on, when it is time, and that of the other one of its session. Whatever waits calls it.
     ///
     /// # Errors
     ///
-    /// Another node undid it.
+    /// Another node undid one of them.
     pub fn beat(&mut self) -> SqlResult<()> {
+        // The other one goes on even if this one was undone.
+        self.beat_own().and(self.beat_partner())
+    }
+
+    fn beat_own(&mut self) -> SqlResult<()> {
         let now = self.cluster.now();
         let Some(own) = &mut self.own else { return Ok(()) };
         if now.physical < own.beat.physical.saturating_add(HEARTBEAT_EVERY_MS) {

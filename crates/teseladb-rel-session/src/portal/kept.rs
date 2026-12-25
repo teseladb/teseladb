@@ -116,7 +116,7 @@ mod tests {
     use teseladb_rel_core::{Datum, Row, Severity};
     use teseladb_rel_nodes::hooks::ParseContext;
     use teseladb_rel_nodes::pipeline::Pipeline;
-    use teseladb_rel_nodes::{CURSOR_OPT_HOLD, CURSOR_OPT_NO_SCROLL};
+    use teseladb_rel_nodes::{CURSOR_OPT_HOLD, CURSOR_OPT_NO_SCROLL, CURSOR_OPT_SCROLL};
     use teseladb_rel_txn::xact::block;
 
     use super::*;
@@ -194,6 +194,31 @@ mod tests {
         assert_eq!(read(s, "c", FetchDirection::Forward, 2), [1, 2]);
         let e = (portals().fetch)(s, "c", FetchDirection::Backward, 1, None).expect_err("backward");
         assert_eq!(e.message, "cursor can only scan forward");
+    }
+
+    /// What the reference tells of `MOVE` over five rows, one after another.
+    #[test]
+    fn going_back_to_the_start_counts_the_rows_gone_over() {
+        let mut c = begun();
+        let s = &mut c.kit.session;
+        opened(s, Some("c"), "rows 5", CURSOR_OPT_SCROLL).expect("a cursor");
+        let all = i64::MAX;
+        let steps = [
+            (FetchDirection::Forward, all, 5),
+            (FetchDirection::Backward, all, 5),
+            (FetchDirection::Forward, all, 5),
+            (FetchDirection::Backward, 2, 2),
+            (FetchDirection::Forward, all, 1),
+            (FetchDirection::Forward, 1, 0),
+            (FetchDirection::Backward, all, 5),
+            (FetchDirection::Absolute, 3, 1),
+            (FetchDirection::Backward, all, 2),
+            (FetchDirection::Backward, all, 0),
+        ];
+        for (at, (how, count, gone)) in steps.into_iter().enumerate() {
+            let moved = (portals().fetch)(s, "c", how, count, None).expect("moved");
+            assert_eq!(moved, gone, "step {at}");
+        }
     }
 
     #[test]

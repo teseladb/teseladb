@@ -8,6 +8,7 @@ pub mod conversation;
 pub mod login;
 pub mod options;
 mod scram;
+pub mod statement;
 
 pub use channel::{Files, tls_config};
 pub use conversation::{Conversation, Taken, error_text};

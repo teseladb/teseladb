@@ -6,6 +6,7 @@
 //! views are statements, which `crate::system_views` gives once a session can run them.
 
 mod defaults;
+mod descriptions;
 mod privileges;
 
 use teseladb_names::rel as names;
@@ -150,6 +151,7 @@ pub fn initial() -> SqlResult<Initial> {
     *b.out.rows_mut(PgDatabase::CATALOG)? = databases()?.iter().map(Form::row).collect();
     privileges::set(&mut b.out)?;
     defaults::set(&mut b.out, &b.types)?;
+    descriptions::set(&mut b.out)?;
     Ok(b.out)
 }
 

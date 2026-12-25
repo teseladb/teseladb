@@ -105,7 +105,7 @@ const FUNCTIONS: &[(&str, PgFn)] = &[
     }),
     // The scripts have left it since the version 1.2 for this one of the server, that only differs in what it takes for the
     // part of the rows when there are no statistics.
-    ("ltreeparentsel", |s, c| built_in(s, c, functions::F_MATCHINGSEL, None)),
+    ("ltreeparentsel", |s, c| built_in(s, c, functions::F_MATCHINGSEL)),
     ("ltree_isparent", |s, c| one(s, c, Test::Ancestor, [0, 1])),
     ("ltree_risparent", |s, c| one(s, c, Test::Descendant, [0, 1])),
     ("ltq_regex", |s, c| one(s, c, Test::Pattern, [0, 1])),

@@ -8,7 +8,6 @@ use teseladb_rel_catalog::lsyscache::{
 };
 use teseladb_rel_catalog::namespace::{Lookup, range_var_relid};
 use teseladb_rel_catalog::object::ObjectAddress;
-use teseladb_rel_catalog::relcache::index_predicate;
 use teseladb_rel_core::array::Array;
 use teseladb_rel_core::ids::{pg_class, pg_rewrite, pg_type};
 use teseladb_rel_core::relation::{ElementLayout, Relation};
@@ -20,6 +19,9 @@ use teseladb_rel_nodes::pipeline::Params;
 use teseladb_rel_nodes::{
     ACL_MAINTAIN, CmdType, Node, Query, RangeVar, RefreshMatViewStmt, from_text,
 };
+use teseladb_rel_parse::rewrite::acquire_rewrite_locks;
+
+use teseladb_rel_plan::util::plancat::worked_index_predicate;
 
 use super::{Fill, merge, plan_one, run};
 use crate::links::Links;
@@ -98,14 +100,15 @@ pub fn refresh_by_oid(s: &mut Session, view: Oid, what: Refresh) -> SqlResult<u6
     })
 }
 
-/// Whether the rows of two versions can be matched by an index: a unique one over plain columns and all the rows.
-pub(super) fn is_usable_unique_index(index: &Relation) -> SqlResult<bool> {
+/// Whether the rows of two versions can be matched by an index: a unique one over plain columns and all the rows. A condition
+/// that is always met leaves none out.
+pub(super) fn is_usable_unique_index(s: &mut Session, index: &Relation) -> SqlResult<bool> {
     let Some(info) = &index.index else { return Ok(false) };
     let of = PgIndex::of(&info.row)?;
     Ok(of.indisunique
         && of.indimmediate
         && of.indisvalid
-        && index_predicate(info)?.is_empty()
+        && worked_index_predicate(s, info)?.is_empty()
         && of.indnatts > 0
         && of.indkey.0.iter().all(|column| *column > 0))
 }
@@ -113,7 +116,7 @@ pub(super) fn is_usable_unique_index(index: &Relation) -> SqlResult<bool> {
 fn has_usable_index(s: &mut Session, view: &Relation) -> SqlResult<bool> {
     for index in &view.indexes {
         let index = s.relation(*index)?;
-        if is_usable_unique_index(&index)? {
+        if is_usable_unique_index(s, &index)? {
             return Ok(true);
         }
     }
@@ -181,7 +184,7 @@ fn replace_rows(
     outside: SecurityContext,
 ) -> SqlResult<u64> {
     check_options(view, what)?;
-    let query = query_of(s, view)?;
+    let mut query = query_of(s, view)?;
     if what.concurrent && !has_usable_index(s, view)? {
         let schema = get_namespace_name(s, view.namespace)?;
         let name = quote_qualified_identifier(s, schema.as_deref(), &view.name);
@@ -199,6 +202,7 @@ fn replace_rows(
     let table = (links.new_heap)(s, view.oid, persistence)?;
     let mut rows = 0;
     if !what.skip_data {
+        acquire_rewrite_locks(s, &mut query, true, false)?;
         let plan = plan_one(s, query, None, command)?;
         rows = run(s, plan, Params::default(), &mut Fill { table })?;
     }

@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use teseladb_rel_core::ids::pg_type::INT8OID;
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult, states};
-use teseladb_rel_nodes::{AggSplit, AggStrategy, LimitOption, Node, Query, SetOperationStmt, Var};
+use teseladb_rel_nodes::{AggSplit, AggStrategy, LimitOption, Node, Query, SetOperationStmt};
 
 use crate::distributed::{aggregate as parts, partial};
 use crate::foreign::{self, UpperExtra};
@@ -22,22 +22,19 @@ use crate::path::keys::{
 };
 use crate::path::make;
 use crate::path::ordered::ordered;
-use crate::path::pushdown::column_equality;
+use crate::plan::group_parts::{ByParts, Groups, make_grouping_rel, ordinary_grouping_paths};
 use crate::plan::grouping_sets::{Wanted, choose_order, count_groups, hash_paths, sorted_paths};
 use crate::plan::initsplan::ALL_VARS;
 use crate::plan::presorted::sort_for_aggregates;
 use crate::plan::windows::window_pathkeys;
-use crate::prep::agg::{AggCosts, agg_costs};
+use crate::prep::agg::{AggCosts, agg_costs, agg_costs_of};
 use crate::selfuncs::groups::estimate_num_groups;
-use crate::util::catalog::collation_deterministic;
 use crate::util::clauses::{contain_agg_clause, contain_subplans, contain_volatile_functions};
 use crate::util::expr::expr_type;
 use crate::util::make::constant;
 use crate::util::manip::remove_nulling_relids;
-use crate::util::opfamily::members_of;
 use crate::util::relnode::fetch_upper_rel;
 use crate::util::var::pull_var_clauses;
-use crate::util::walk::{Walk, walk, walk_children};
 use crate::util::width::set_target_cost_width;
 
 /// Whether the rows of a query are of groups.
@@ -45,115 +42,6 @@ pub fn has_grouping(p: &Planner<'_>, root: RootId) -> bool {
     let r = &p.st[root];
     let has_groups = !r.parse.group_clause.is_empty() || !r.parse.grouping_sets.is_empty();
     has_groups || r.parse.has_aggs || r.has_having_qual
-}
-
-/// `find_having_conflicts`: whether a condition of `HAVING` can tell apart two rows of the same group, and so has to look at
-/// the group. An expression that hides how it compares counts as one that can.
-struct Conflict<'a> {
-    s: &'a mut Session,
-    query: &'a Query,
-    /// The relation of the groups, or `None` when the columns are those the query gives.
-    group: Option<i32>,
-    found: bool,
-}
-
-impl Conflict<'_> {
-    /// The equality a column of the groups is grouped by.
-    fn equality(&self, var: &Var) -> SqlResult<Oid> {
-        if var.varlevelsup != 0 {
-            return Ok(Oid::INVALID);
-        }
-        let Some(group) = self.group else { return column_equality(self.query, var.varattno) };
-        if var.varno != group {
-            return Ok(Oid::INVALID);
-        }
-        let mut place = 0;
-        for clause in &self.query.group_clause {
-            let clause = group_clause(clause)?;
-            let mut entries = self.query.target_list.iter().filter_map(entry);
-            if entries.any(|e| e.ressortgroupref == clause.tle_sort_group_ref) {
-                place += 1;
-                if place == var.varattno {
-                    return Ok(clause.eqop);
-                }
-            }
-        }
-        let message = format!("could not find GROUP clause for GROUP Var attno {}", var.varattno);
-        Err(SqlError::internal(message))
-    }
-
-    /// `grouping_check_operand`: an operator of an index that is of no family where the groups have their equality.
-    fn operand(&mut self, node: &Node, op: Oid) -> SqlResult<()> {
-        let mut inside = node;
-        while let Node::RelabelType(e) = inside {
-            let Some(arg) = &e.arg else { break };
-            inside = arg;
-        }
-        let Node::Var(var) = inside else { return Ok(()) };
-        let equality = self.equality(var)?;
-        if !equality.is_valid() {
-            return Ok(());
-        }
-        let ours = members_of(self.s, op)?;
-        let theirs = members_of(self.s, equality)?;
-        let shared = ours.iter().any(|a| theirs.iter().any(|b| a.family == b.family));
-        self.found |= !ours.is_empty() && !shared;
-        Ok(())
-    }
-
-    fn operands<'n>(
-        &mut self,
-        nodes: impl IntoIterator<Item = &'n Node>,
-        op: Oid,
-    ) -> SqlResult<()> {
-        nodes.into_iter().try_for_each(|node| self.operand(node, op))
-    }
-}
-
-impl Walk for Conflict<'_> {
-    fn node(&mut self, node: &Node) -> SqlResult<bool> {
-        match node {
-            Node::Var(var) => {
-                self.found |= self.equality(var)?.is_valid()
-                    && var.varcollid.is_valid()
-                    && !collation_deterministic(self.s, var.varcollid)?;
-            }
-            Node::OpExpr(e) => self.operands(&e.args, e.opno)?,
-            Node::ScalarArrayOpExpr(e) => self.operands(&e.args, e.opno)?,
-            Node::RowCompareExpr(e) => {
-                for (i, op) in e.opnos.iter().enumerate() {
-                    let Node::OidItem(op) = op else { continue };
-                    self.operands(e.largs.get(i).into_iter().chain(e.rargs.get(i)), *op)?;
-                }
-            }
-            // What is compared goes through a place where it cannot be followed.
-            Node::CaseTestExpr(_) => self.found = true,
-            _ => {}
-        }
-        if self.found {
-            return Ok(true);
-        }
-        walk_children(node, self)
-    }
-}
-
-/// The conditions of `HAVING` that have to look at the groups for how they compare, by their place.
-pub fn having_conflicts(s: &mut Session, query: &Query, group: i32) -> SqlResult<Vec<bool>> {
-    let Some(Node::List(quals)) = &query.having_qual else { return Ok(Vec::new()) };
-    let mut conflicts = Vec::with_capacity(quals.len());
-    for qual in quals {
-        let mut conflict = Conflict { s, query, group: Some(group), found: false };
-        walk(qual, &mut conflict)?;
-        conflicts.push(conflict.found);
-    }
-    Ok(conflicts)
-}
-
-/// Whether a condition on what a subquery gives can tell apart two rows that are the same for it.
-pub fn subquery_conflict(s: &mut Session, query: &Query, qual: &Node) -> SqlResult<bool> {
-    let mut conflict = Conflict { s, query, group: None, found: false };
-    walk(qual, &mut conflict)?;
-    Ok(conflict.found)
 }
 
 /// Whether a condition of `HAVING` has to wait for the groups.
@@ -373,36 +261,40 @@ pub fn grouping_paths(
     (target, is_target_safe): (Rc<PathTarget>, bool),
 ) -> SqlResult<RelId> {
     let costs = agg_costs(p, root)?;
-    let rel = fetch_upper_rel(p.st, root, UpperRel::GroupAgg, &Relids::new());
-    p.st[rel].reltarget = target;
-    p.st[rel].pgs_mask = p.st[input].pgs_mask;
     let query = &p.st[root].parse;
     let having = match query.having_qual.clone() {
         Some(Node::List(quals)) => quals,
         other => other.into_iter().collect(),
     };
-    let quals = having.clone();
-    let can = p.st[input].consider_parallel && is_target_safe;
-    p.st[rel].consider_parallel = can && partial::is_safe(p, root, &quals)?;
+    let by_parts = p.s.guc.on("enable_partitionwise_aggregate", false);
+    let groups = Groups {
+        having,
+        tlist: p.st[root].processed_tlist.clone(),
+        by_parts: if by_parts && query.grouping_sets.is_empty() {
+            ByParts::Whole
+        } else {
+            ByParts::No
+        },
+        is_target_safe,
+        costs: &costs,
+    };
+    let rel = make_grouping_rel(p, root, input, target, &groups)?;
     let query = &p.st[root].parse;
     if !query.has_aggs && query.group_clause.is_empty() {
         // `HAVING` alone, or only empty sets: one group for each whatever the rows are.
-        let groups = query.grouping_sets.len().max(1);
-        let path = make::group_result(p, root, rel, p.st[rel].reltarget.clone(), having)?;
-        if groups == 1 {
+        let count = query.grouping_sets.len().max(1);
+        let target = p.st[rel].reltarget.clone();
+        let path = make::group_result(p, root, rel, target, groups.having)?;
+        if count == 1 {
             make::offer(p.st, path);
         } else {
-            let parts = (0..groups).map(|_| p.st.add_path_node(path.clone())).collect();
+            let parts = (0..count).map(|_| p.st.add_path_node(path.clone())).collect();
             let path = append(p, root, rel, Parts::of(parts), Vec::new(), &Relids::new())?;
             make::offer(p.st, path);
         }
     } else {
-        add_grouping_paths(p, root, input, rel, having, &costs)?;
+        ordinary_grouping_paths(p, root, (input, rel), &groups)?;
     }
-    if p.st[rel].pathlist.is_empty() {
-        return Err(not_implemented("GROUP BY"));
-    }
-    foreign::upper_paths(p, root, UpperRel::GroupAgg, (input, rel), &UpperExtra::Group(quals))?;
     make::set_cheapest(p.st, rel)?;
     Ok(rel)
 }
@@ -412,27 +304,27 @@ pub(super) fn not_implemented(what: &str) -> SqlError {
         .detail("Some of the datatypes only support hashing, while others only support sorting.")
 }
 
-/// `add_paths_to_grouping_rel`.
-fn add_grouping_paths(
+/// `add_paths_to_grouping_rel`. `again` is the relation of the first phase, if there is one.
+pub(super) fn add_grouping_paths(
     p: &mut Planner<'_>,
     root: RootId,
-    input: RelId,
-    rel: RelId,
-    having: Vec<Node>,
-    costs: &AggCosts,
+    (input, rel): (RelId, RelId),
+    again: Option<RelId>,
+    extra: &Groups<'_>,
 ) -> SqlResult<()> {
     let r = &p.st[root];
     let has_groups = !r.parse.group_clause.is_empty();
     let clauses = r.processed_group_clause.clone();
     let has_ordered = r.num_ordered_aggs > 0;
     let cheapest = p.st[input].cheapest_total_path;
-    let first = cheapest.ok_or_else(|| SqlError::internal("a relation without a path"))?;
+    let first = cheapest.ok_or_else(no_path)?;
     let rows = p.st[first].rows;
+    let (having, costs) = (&extra.having[..], extra.costs);
     if p.st[root].grouping_sets.is_some() {
         let groups = count_groups(p, root, rows)?;
         let sets = p.st[root].grouping_sets.clone().unwrap_or_default();
         let can_hash = has_groups && !has_ordered && sets.any_hashable;
-        let wanted = Wanted { having, costs, groups };
+        let wanted = Wanted { having: having.to_vec(), costs, groups };
         let keys = p.st[root].group_pathkeys.clone();
         if !sets.rollups.is_empty() || is_sortable(&clauses)? {
             for path in p.st[input].pathlist.clone() {
@@ -446,18 +338,18 @@ fn add_grouping_paths(
         }
         return Ok(());
     }
-    let again = parts::group_in_parts(p, root, (input, rel), &having)?;
-    let groups = group_count(p, root, rows)?;
+    let groups = group_count(p, root, rows, &extra.tlist)?;
     let split = AggSplit::AggsplitSimple;
-    let whole = Phase { split, partial: false, having: &having, costs, groups };
+    let whole = Phase { split, partial: false, having, costs, groups };
+    let final_costs;
     let mut last = None;
-    if let Some(again) = &again {
-        let list = p.st[again.rel].pathlist.clone();
-        let best = p.st[again.rel].cheapest_total_path;
-        let best = best.ok_or_else(|| SqlError::internal("a relation without a path"))?;
-        let groups = group_count(p, root, p.st[best].rows)?;
+    if let Some(again) = again {
+        let list = p.st[again].pathlist.clone();
+        let best = p.st[again].cheapest_total_path.ok_or_else(no_path)?;
+        let groups = group_count(p, root, p.st[best].rows, &extra.tlist)?;
         let split = AggSplit::AggsplitFinalDeserial;
-        let phase = Phase { split, partial: false, having: &having, costs: &again.costs, groups };
+        final_costs = agg_costs_of(p, root, split)?;
+        let phase = Phase { split, partial: false, having, costs: &final_costs, groups };
         last = Some((list, best, phase));
     }
     sorted_groups(p, root, rel, (p.st[input].pathlist.clone(), cheapest), &whole)?;
@@ -468,7 +360,15 @@ fn add_grouping_paths(
     if let Some((_, best, phase)) = &last {
         hashed_groups(p, root, rel, *best, phase)?;
     }
+    // Each partition was grouped by some workers.
+    if !p.st[rel].partial_pathlist.is_empty() {
+        parts::gather_groups(p, root, rel)?;
+    }
     Ok(())
+}
+
+fn no_path() -> SqlError {
+    SqlError::internal("a relation without a path")
 }
 
 /// One of the phases of the groups, or the only one.
@@ -483,12 +383,16 @@ pub(crate) struct Phase<'a> {
 }
 
 /// `get_number_of_groups`, without sets.
-pub(crate) fn group_count(p: &mut Planner<'_>, root: RootId, rows: f64) -> SqlResult<f64> {
+pub(crate) fn group_count(
+    p: &mut Planner<'_>,
+    root: RootId,
+    rows: f64,
+    tlist: &[Node],
+) -> SqlResult<f64> {
     if p.st[root].parse.group_clause.is_empty() {
         return Ok(1.0);
     }
-    let r = &p.st[root];
-    let exprs = exprs_of(&r.processed_group_clause, &r.processed_tlist)?;
+    let exprs = exprs_of(&p.st[root].processed_group_clause, tlist)?;
     estimate_num_groups(p, root, &exprs, rows)
 }
 

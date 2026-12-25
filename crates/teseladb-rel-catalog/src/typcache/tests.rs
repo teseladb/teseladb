@@ -155,6 +155,37 @@ fn a_domain_brings_the_conditions_of_the_ones_under_it() {
 }
 
 #[test]
+fn a_domain_over_a_range_has_order_and_no_hash() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    let catalog = s.catalog();
+    for (oid, base) in [(20000, Oid(3904)), (20001, Oid(4451))] {
+        let row = PgType {
+            oid: Oid(oid),
+            typname: format!("d{oid}"),
+            typnamespace: Oid(2200),
+            typlen: -1,
+            typtype: t::TYPTYPE_DOMAIN,
+            typisdefined: true,
+            typbasetype: base,
+            typtypmod: -1,
+            ..PgType::default()
+        };
+        catalog.insert(s, PgType::CATALOG, row.row()).unwrap();
+    }
+    crate::increment(s).unwrap();
+    for (domain, base) in [(Oid(20000), Oid(3904)), (Oid(20001), Oid(4451))] {
+        let (domain, base) = (lookup(s, domain).unwrap(), lookup(s, base).unwrap());
+        assert!(base.eq_opr.is_valid() && base.lt_opr.is_valid() && base.hash_proc.is_valid());
+        assert_eq!(
+            (domain.eq_opr, domain.lt_opr, domain.gt_opr, domain.cmp_proc),
+            (base.eq_opr, base.lt_opr, base.gt_opr, base.cmp_proc)
+        );
+        assert_eq!([domain.hash_proc, domain.hash_extended_proc], [Oid::INVALID; 2]);
+    }
+}
+
+#[test]
 fn the_values_of_an_enumeration_come_in_their_order() {
     let mut kit = kit();
     let s = &mut kit.session;

@@ -1,0 +1,91 @@
+//! The cursors that go back over an index: what the reference answers, with the rows of an index in the order of the store.
+
+use crate::statements::Client;
+
+fn check(c: &mut Client, text: &str, answer: &str) {
+    assert_eq!(c.send(text), answer, "{text}");
+}
+
+fn by_index(c: &mut Client) {
+    c.send("set enable_seqscan = off; set enable_bitmapscan = off");
+}
+
+/// A cursor that does not say how it moves goes back when its plan can, and a scan of a hash index can.
+#[test]
+fn a_cursor_over_a_hash_index_turns_at_any_row() {
+    let c = &mut Client::new();
+    c.send("create table h (k int, n int)");
+    c.send("insert into h select i % 3, i from generate_series(1, 15) i");
+    c.send("create index h_k on h using hash (k)");
+    by_index(c);
+    let query = "select n from h where k = 1";
+    check(
+        c,
+        &format!("explain (costs off) {query}"),
+        "QUERY PLAN\nIndex Scan using h_k on h\n  Index Cond: (k = 1)\n[EXPLAIN]\n",
+    );
+    c.send("begin");
+    check(c, &format!("declare c cursor for {query}"), "[DECLARE CURSOR]\n");
+    for (text, answer) in [
+        ("fetch 4 from c", "n\n1\n4\n7\n10\n[FETCH 4]\n"),
+        ("fetch backward 2 from c", "n\n7\n4\n[FETCH 2]\n"),
+        ("fetch 2 from c", "n\n7\n10\n[FETCH 2]\n"),
+        ("fetch backward all from c", "n\n7\n4\n1\n[FETCH 3]\n"),
+        ("fetch next from c", "n\n1\n[FETCH 1]\n"),
+        ("move forward all from c", "[MOVE 4]\n"),
+        ("fetch backward 3 from c", "n\n13\n10\n7\n[FETCH 3]\n"),
+        ("fetch forward 5 from c", "n\n10\n13\n[FETCH 2]\n"),
+        ("move backward all from c", "[MOVE 5]\n"),
+        ("fetch last from c", "n\n13\n[FETCH 1]\n"),
+        ("fetch prior from c", "n\n10\n[FETCH 1]\n"),
+        ("fetch absolute -2 from c", "n\n10\n[FETCH 1]\n"),
+        ("fetch relative -3 from c", "n\n1\n[FETCH 1]\n"),
+        ("fetch prior from c", "n\n[FETCH 0]\n"),
+        ("fetch next from c", "n\n1\n[FETCH 1]\n"),
+    ] {
+        check(c, text, answer);
+    }
+}
+
+/// A scan of the other methods does not go back: a cursor that has to keeps its rows, and the others only go forward.
+#[test]
+fn a_cursor_over_an_index_without_order_keeps_its_rows_to_go_back() {
+    let c = &mut Client::new();
+    c.send("create table g (p point, r int4range)");
+    c.send("insert into g select point(i, i), int4range(i, i + 2) from generate_series(1, 5) i");
+    c.send("create index g_p on g using gist (p); create index g_r on g using spgist (r)");
+    by_index(c);
+    let near = "select p from g order by p <-> point(0, 0)";
+    for (query, plan) in [
+        (near, "Index Only Scan using g_p on g\n        Order By: (p <-> '(0,0)'::point)"),
+        (
+            "select r from g where r && int4range(1, 4)",
+            "Index Only Scan using g_r on g\n        Index Cond: (r && '[1,4)'::int4range)",
+        ),
+    ] {
+        check(
+            c,
+            &format!("explain (costs off) declare c scroll cursor for {query}"),
+            &format!("QUERY PLAN\nMaterialize\n  ->  {plan}\n[EXPLAIN]\n"),
+        );
+    }
+    c.send("begin");
+    check(c, &format!("declare c scroll cursor for {near}"), "[DECLARE CURSOR]\n");
+    check(c, "fetch 3 from c", "p\n(1,1)\n(2,2)\n(3,3)\n[FETCH 3]\n");
+    check(c, "fetch backward 2 from c", "p\n(2,2)\n(1,1)\n[FETCH 2]\n");
+    check(c, &format!("declare d cursor for {near}"), "[DECLARE CURSOR]\n");
+    check(c, "fetch 2 from d", "p\n(1,1)\n(2,2)\n[FETCH 2]\n");
+    check(c, "fetch backward 1 from d", "ERROR: cursor can only scan forward\n");
+}
+
+/// A scan by a range of places goes back by itself, so nothing keeps its rows.
+#[test]
+fn a_cursor_over_a_range_of_places_reads_them_again() {
+    let c = &mut Client::new();
+    c.send("create table t (a int)");
+    check(
+        c,
+        "explain (costs off) declare c scroll cursor for select * from t where ctid >= '(0,1)' and ctid < '(1,1)'",
+        "QUERY PLAN\nTid Range Scan on t\n  TID Cond: ((ctid >= '(0,1)'::tid) AND (ctid < '(1,1)'::tid))\n[EXPLAIN]\n",
+    );
+}

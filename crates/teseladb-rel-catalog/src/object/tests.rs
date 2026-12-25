@@ -6,9 +6,10 @@ use teseladb_rel_core::functions::F_PG_GET_OBJECT_ADDRESS;
 use teseladb_rel_core::ids::pg_type;
 use teseladb_rel_core::relation::ElementLayout;
 use teseladb_rel_core::{Datum, Oid, PgFn, Row, Session, SqlResult, record};
-use teseladb_rel_nodes::{Node, ObjectType};
+use teseladb_rel_nodes::{Node, ObjectType, TypeName};
 use teseladb_rel_testkit::Kit;
 
+use super::address::type_oid;
 use super::{Search, object_address};
 use crate::testing::{index, kit_with, names, table};
 
@@ -113,4 +114,44 @@ fn what_may_not_be_there_has_no_identifier() {
     }
     let column = object_address(s, ObjectType::ObjectColumn, &name(&["t", "a"]), how).unwrap();
     assert_eq!((column.relation, column.address.sub), (t, 1));
+}
+
+/// A type may not be there because its schema is not, and then it is no error only for who says so.
+#[test]
+fn a_type_that_may_not_be_there_can_lack_its_schema_or_its_column() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    table(s, "t", &[("a", pg_type::INT4OID)]);
+    let written = |text: &str| {
+        let (text, bounds) = match text.strip_suffix("[]") {
+            Some(element) => (element, vec![Node::Integer(-1)]),
+            None => (text, Vec::new()),
+        };
+        let (text, pct_type) = match text.strip_suffix("%TYPE") {
+            Some(column) => (column, true),
+            None => (text, false),
+        };
+        let names = text.split('.').map(Node::string).collect();
+        TypeName { names, pct_type, array_bounds: bounds, ..TypeName::default() }
+    };
+    for text in ["nope", "nope[]", "nope.a", "nope.a[]", "nope.a%TYPE", "nope.t.a%TYPE", "t.b%TYPE"]
+    {
+        assert_eq!(type_oid(s, &written(text), true).unwrap(), Oid::INVALID, "{text}");
+    }
+    assert_eq!(type_oid(s, &written("pg_catalog.int4"), true).unwrap(), pg_type::INT4OID);
+    for (text, error) in
+        [("nope", "type \"nope\" does not exist"), ("nope.a", "schema \"nope\" does not exist")]
+    {
+        assert_eq!(type_oid(s, &written(text), false).unwrap_err().message, error);
+    }
+    let named = |text: &str| {
+        let kind = ObjectType::ObjectType;
+        let object = Node::TypeName(Box::new(written(text)));
+        (kind, object)
+    };
+    let (kind, object) = named("nope.a");
+    let found = object_address(s, kind, &object, Search { lock: 1, missing_ok: true });
+    assert_eq!(found.unwrap().address.object, Oid::INVALID);
+    let found = object_address(s, kind, &object, Search { lock: 1, missing_ok: false });
+    assert_eq!(found.unwrap_err().message, "schema \"nope\" does not exist");
 }

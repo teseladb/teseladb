@@ -6,8 +6,10 @@ use teseladb_rel_nodes::{JoinType, Node};
 
 use super::all::is_dummy;
 use super::cost_join::plain_join;
+use super::eager;
 use super::joinpath::add_paths_to_joinrel;
 use super::make::{dummy, offer, set_cheapest};
+use super::partjoin::{join_partitions, put_together};
 use super::unique::create_unique_paths;
 use crate::distributed::gather::generate_useful;
 use crate::info::clause::SpecialJoinInfo;
@@ -67,10 +69,13 @@ fn standard_join_search(
 
 /// What is done with the relation of a join once all of its paths are there.
 pub(crate) fn finish_join(p: &mut Planner<'_>, root: RootId, rel: RelId) -> SqlResult<()> {
-    if p.st[rel].relids != p.st[root].all_query_rels {
+    let is_top = p.st[rel].relids == p.st[root].all_query_rels;
+    put_together(p, root, rel)?;
+    if !is_top {
         generate_useful(p, root, rel, false)?;
     }
-    set_cheapest(p.st, rel)
+    set_cheapest(p.st, rel)?;
+    if is_top { Ok(()) } else { eager::set_grouped_paths(p, root, rel) }
 }
 
 fn level_rels(st: &State, root: RootId, level: usize) -> Vec<RelId> {
@@ -316,6 +321,7 @@ pub fn make_join_rel(
     let (joinrel, restrictlist) =
         build_join_rel(p, root, &relids, (rel1, rel2), &sj, &pushed_down)?;
     if !is_dummy(p.st, joinrel) {
+        eager::group_join(p, root, (rel1, rel2), joinrel, &sj, &restrictlist)?;
         add_paths(p, root, (rel1, rel2), joinrel, &sj, &restrictlist)?;
     }
     Ok(Some(joinrel))
@@ -363,7 +369,23 @@ pub fn with_outer_joins(
 }
 
 /// `populate_joinrel_with_paths`.
-fn add_paths(
+pub(super) fn add_paths(
+    p: &mut Planner<'_>,
+    root: RootId,
+    (rel1, rel2): (RelId, RelId),
+    joinrel: RelId,
+    sj: &SpecialJoinInfo,
+    restrictlist: &[RinfoId],
+) -> SqlResult<()> {
+    add_whole_paths(p, root, (rel1, rel2), joinrel, sj, restrictlist)?;
+    if is_dummy(p.st, joinrel) {
+        return Ok(());
+    }
+    join_partitions(p, root, (rel1, rel2), joinrel, sj, restrictlist)
+}
+
+/// The part of `populate_joinrel_with_paths` that joins the relations whole.
+fn add_whole_paths(
     p: &mut Planner<'_>,
     root: RootId,
     (rel1, rel2): (RelId, RelId),

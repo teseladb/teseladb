@@ -15,16 +15,17 @@ use teseladb_keys::rel::row::RowView;
 use teseladb_keys::rel::{DESCRIPTOR, PART_LEN, TableSpace, tag};
 use teseladb_rel_core::ids::{pg_class, pg_index};
 use teseladb_rel_core::relation::IndexInfo;
-use teseladb_rel_core::services::{Isolation, RowLock, WaitPolicy};
+use teseladb_rel_core::services::{Built, Isolation, RowLock, WaitPolicy};
 use teseladb_rel_core::{CacheId, Datum, Oid, Row, Session, SqlError, SqlResult};
 
-use crate::build::{duplicated, verify, write_version};
+use crate::build::{duplicated, renew_index, verify, write_version};
 use crate::heap::{Reader, decode};
 use crate::index::{brin, distance, size, tree};
 use crate::key::corrupted;
 use crate::kv::{Expect, KvWrite, ScanOpts, See, Span, WriteBatch};
 use crate::store::RelStore;
 use crate::table::{Entry, Index, Method, entry_row, forget};
+use teseladb_rel_ddl::index::note_built;
 use teseladb_rel_ddl::restricted::as_owner;
 
 /// The rows of a batch.
@@ -169,21 +170,60 @@ pub fn prepare(s: &mut Session, index: Oid) -> SqlResult<()> {
     Ok(())
 }
 
-/// Takes an index from the state it is in to being read, and fills it. When it fails, the index stays as it was in its
-/// last state: calling it again goes on from there.
+/// Takes an index from the state it is in to being read, and fills it. When it fails, the index is empty again and nobody
+/// writes in it, so that what is wrong in a row does not keep others from changing it. If the node stops in the middle, the
+/// index stays as it was in its last state. Calling it again goes on from there.
 pub fn build(s: &mut Session, index: Oid) -> SqlResult<()> {
-    let txn = s.txn();
-    match state_of(s, index)? {
+    let state = state_of(s, index)?;
+    match state {
         State::Public => return Ok(()),
         State::Gone => return Err(SqlError::internal(format!("index {index} is being dropped"))),
+        State::DeleteOnly | State::WriteOnly => {}
+    }
+    complete(s, index, state).inspect_err(|_| {
+        // The first error is the one that counts. Without this the index stays being written, as when the node stops.
+        let _ = take_back(s, index);
+    })
+}
+
+/// Leaves an index that could not be filled as when it began: empty, and with nobody writing in it. It is emptied once
+/// nobody has the table open as it was, so that no entry goes to the storage it leaves.
+fn take_back(s: &mut Session, index: Oid) -> SqlResult<()> {
+    if state_of(s, index)? != State::WriteOnly {
+        return Ok(());
+    }
+    alone(s, |s| {
+        let (reader, open) = open(s, index)?;
+        // Rows that come from now on have no entry: who fills it again begins with the first one.
+        let mut first = WriteBatch { at: reader.at, ..WriteBatch::default() };
+        first.delete(note_key(reader.table.space, open.part));
+        reader.kv.borrow_mut().write(first)?;
+        set(s, index, State::DeleteOnly)
+    })?;
+    s.txn().wait_for_schema(s)?;
+    alone(s, |s| {
+        renew_index(s, index)?;
+        prepare(s, index)
+    })
+}
+
+fn complete(s: &mut Session, index: Oid, state: State) -> SqlResult<()> {
+    let txn = s.txn();
+    match state {
         State::DeleteOnly => {
             txn.wait_for_schema(s)?;
             alone(s, |s| set(s, index, State::WriteOnly))?;
         }
-        State::WriteOnly => {}
+        State::WriteOnly | State::Public | State::Gone => {}
     }
     txn.wait_for_schema(s)?;
-    while alone_as_owner(s, index, |s| batch(s, index))? {
+    let mut built = Some(Built::default());
+    loop {
+        let filled = alone_as_owner(s, index, |s| batch(s, index, built))?;
+        built = filled.built;
+        if !filled.goes_on {
+            break;
+        }
         alone_as_owner(s, index, |s| gather(s, index, None))?;
     }
     alone_as_owner(s, index, |s| gather(s, index, Some(1)))?;
@@ -198,7 +238,15 @@ pub fn build(s: &mut Session, index: Oid) -> SqlResult<()> {
         let mut last = WriteBatch { at: reader.at, ..WriteBatch::default() };
         last.delete(note_key(reader.table.space, open.part));
         reader.kv.borrow_mut().write(last)?;
-        set(s, index, State::Public)
+        set(s, index, State::Public)?;
+        if open.method == Method::Brin
+            && let Some(built) = &mut built
+        {
+            // Its entries are the runs.
+            let (source, rel) = (RelStore::of(s)?.source, s.relation(index)?);
+            built.index = crate::size::keys(&source, s, &rel)?;
+        }
+        note_built(s, (reader.table.rel.oid, index), built)
     })?;
     txn.wait_for_schema(s)
 }
@@ -229,8 +277,16 @@ pub(crate) fn gather(s: &mut Session, index: Oid, least: Option<usize>) -> SqlRe
     Ok(())
 }
 
-/// Writes the entries of the next rows; `false` when there were no more.
-fn batch(s: &mut Session, index: Oid) -> SqlResult<bool> {
+/// What a batch has done.
+struct Filled {
+    /// Whether there may be more rows.
+    goes_on: bool,
+    /// What there is with it since the first row; `None` when others were done before by who did not end.
+    built: Option<Built>,
+}
+
+/// Writes the entries of the next rows, after those that were `built`.
+fn batch(s: &mut Session, index: Oid, mut built: Option<Built>) -> SqlResult<Filled> {
     let (reader, index) = open(s, index)?;
     let reader = reader.seeing(See::Latest);
     let (space, at) = (reader.table.space, reader.at);
@@ -239,6 +295,7 @@ fn batch(s: &mut Session, index: Oid) -> SqlResult<bool> {
     if let Some(found) = reader.kv.borrow_mut().get(&note, at)? {
         let done = found.bytes.strip_prefix(&[tag::RECORD]);
         span.start = done.ok_or_else(|| corrupted("the note of an index"))?.to_vec();
+        built = built.filter(|b| b.table > 0);
     }
     let opts = ScanOpts { limit: BATCH as u64, ..ScanOpts::default() };
     let mut cursor = reader.kv.borrow_mut().scan(span, at, opts)?;
@@ -249,10 +306,11 @@ fn batch(s: &mut Session, index: Oid) -> SqlResult<bool> {
         keys.push(key);
     }
     drop(cursor);
-    let Some(last) = keys.last() else { return Ok(false) };
+    let Some(last) = keys.last() else { return Ok(Filled { goes_on: false, built }) };
     let next = [&[tag::RECORD][..], last, &[0]].concat();
     reader.kv.borrow_mut().lock(&keys, at, RowLock::Share, WaitPolicy::Block)?;
     let values = reader.kv.borrow_mut().get_many(&keys, at)?;
+    let mut now = built.unwrap_or_default();
     let mut writes = Writes { batch: WriteBatch { at, ..WriteBatch::default() }, rows: Vec::new() };
     for (key, value) in keys.iter().zip(values) {
         s.check()?;
@@ -261,8 +319,10 @@ fn batch(s: &mut Session, index: Oid) -> SqlResult<bool> {
         let Some(row) = decode(s, &reader, suffix, &value)? else { continue };
         let number = RowView::open(&value.bytes).map_or(0, |v| v.head.number);
         let row = Rc::new(row.row);
+        now.table += 1;
         for entry in index.entries(s, space, (suffix, number), &row)? {
             size::check(s, &reader.table, &index, &row, &entry, number)?;
+            now.index += 1;
             if let Some(against) = writes.add(entry, suffix, &row) {
                 return Err(duplicated(s, &reader.table, &index, &against));
             }
@@ -270,7 +330,7 @@ fn batch(s: &mut Session, index: Oid) -> SqlResult<bool> {
     }
     writes.batch.put(note, next);
     writes.make(s, &reader, &index)?;
-    Ok(true)
+    Ok(Filled { goes_on: true, built: built.map(|_| now) })
 }
 
 /// The writes of a batch with the row of each one.

@@ -127,25 +127,25 @@
 > ANALYZE "S 1"."T 1"
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 0]
 
 > ANALYZE "S 1"."T 2"
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 0]
 
 > ANALYZE "S 1"."T 3"
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 0]
 
 > ANALYZE "S 1"."T 4"
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 0]
 
 > CREATE FOREIGN TABLE ft1 (
@@ -299,7 +299,7 @@ ERROR: invalid option "sslkeylogfile"
 > ANALYZE ft1
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 1]
 
 > ALTER FOREIGN TABLE ft2 OPTIONS (use_remote_estimate 'true')
@@ -642,7 +642,7 @@ C 1|c1|c1
 > ANALYZE ft_empty
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 2]
 
 > EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft_empty ORDER BY c1
@@ -1369,13 +1369,13 @@ Unique
 > ANALYZE ft4
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 3]
 
 > ANALYZE ft5
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 4]
 
 > EXPLAIN (VERBOSE, COSTS OFF)
@@ -2451,7 +2451,7 @@ ft5|c1|c2|c3|c1|c2
 > ANALYZE local_tbl
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 4]
 
 > SET enable_nestloop TO false

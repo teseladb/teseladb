@@ -8,10 +8,11 @@ mod tree;
 
 use teseladb_rel_core::ids::pg_class;
 use teseladb_rel_core::{FnTable, Oid};
-use teseladb_rel_nodes::hooks::SqlTable;
+use teseladb_rel_nodes::hooks::{SqlBody, SqlTable};
 use teseladb_rel_nodes::instrument::Report;
 use teseladb_rel_nodes::pipeline::Pipeline;
 use teseladb_rel_nodes::{CURSOR_OPT_PARALLEL_OK, Node, PlannedStmt, Query, from_text, to_text};
+use teseladb_rel_plan::util::const_fold::mutable_after_planning;
 use teseladb_rel_plan::util::make::ands_implicit;
 use teseladb_rel_plan::util::predtest::{implied_by, refuted_by};
 use teseladb_rel_testkit::Kit;
@@ -26,8 +27,10 @@ const STACK: usize = 64 << 20;
 const FIRST_OWN: u32 = 16_384;
 const TABLES: &str = include_str!("../plans/tables.txt");
 const METHODS: &str = include_str!("../plans/vector_tables.txt");
-/// The handler the reference made the method of the searches with, as its row in the catalogs says it, and ours.
-const HANDLER: [&str; 2] = ["\thashhandler\t", "\ttesela_search_handler\t"];
+const STATISTICS: &str = include_str!("../plans/stats_tables.txt");
+/// The functions the reference made the method of the searches with, as their rows in the catalogs say them, and ours.
+const SEARCHES: [[&str; 2]; 2] =
+    [["\thashhandler\t", "\ttesela_search_handler\t"], ["\thash_record\t", "\ttesela_score\t"]];
 
 /// The functions of the types and those of the planner.
 fn functions() -> FnTable {
@@ -53,9 +56,11 @@ fn kit(tables: &str) -> Kit {
     teseladb_rel_types::prepare(&mut kit.session);
     teseladb_rel_parse::prepare(&mut kit.session);
     teseladb_rel_plan::prepare(&mut kit.session);
+    *kit.session.slot::<SqlBody>() = SqlBody(Some(teseladb_rel_lang::sql_fn::body));
     *kit.session.slot::<SqlTable>() = SqlTable(Some(teseladb_rel_lang::sql_fn::table));
     kit.session.slot::<Pipeline>().evaluate = teseladb_rel_exec::evaluate;
-    catalogs::load(&mut kit, &tables.replace(HANDLER[0], HANDLER[1]));
+    let ours = SEARCHES.iter().fold(tables.to_owned(), |text, [a, b]| text.replace(a, b));
+    catalogs::load(&mut kit, &ours);
     kit
 }
 
@@ -183,6 +188,11 @@ pub fn check_all(cases: &'static str) {
     check_over(TABLES, cases);
 }
 
+/// The same with the tables that have statistics of several columns.
+pub fn check_statistics(cases: &'static str) {
+    check_over(STATISTICS, cases);
+}
+
 /// The same with the tables of the access methods of the extensions.
 pub fn check_methods(cases: &'static str) {
     check_over(METHODS, cases);
@@ -241,15 +251,20 @@ pub fn check_predicates(cases: &'static str) {
     });
 }
 
-/// Checks that a condition of a search is of its index, and what it costs.
-pub fn check_search(case: &'static str) {
+/// Checks that a condition of a search is of its index, what it costs, and that its rows come by their score.
+pub fn check_search(cases: &'static str) {
     on_a_thread(move || {
         let mut kit = kit(METHODS);
-        let parts: Vec<&str> = case.split("\n--\n").collect();
-        let query = from_text::<Vec<Query>>(parts[2]).expect("a query").remove(0);
-        let stage = kit.session.slot::<Pipeline>().plan;
-        let made = stage(&mut kit.session, query, CURSOR_OPT_PARALLEL_OK, None).expect("a plan");
-        let Some(Node::IndexScan(scan)) = &made.plan_tree else { panic!("{}", to_text(&made)) };
+        let mut plan = |case: &str| {
+            let parts: Vec<&str> = case.split("\n--\n").collect();
+            let query = from_text::<Vec<Query>>(parts[2]).expect("a query").remove(0);
+            let stage = kit.session.slot::<Pipeline>().plan;
+            let made = stage(&mut kit.session, query, CURSOR_OPT_PARALLEL_OK, None);
+            made.expect("a plan").plan_tree.expect("a tree")
+        };
+        let made: Vec<_> = cases.trim_end().split("\n%%\n").map(&mut plan).collect();
+        let [whole, by_score, backwards, without, few] = &made[..] else { panic!("{made:?}") };
+        let Node::IndexScan(scan) = whole else { panic!("{}", to_text(whole)) };
         assert_eq!(scan.indexqual.len(), 1);
         assert!(scan.scan.plan.qual.is_empty());
         // The lists and the score of each of the five rows, its entry, and then its page, wherever it is.
@@ -258,6 +273,31 @@ pub fn check_search(case: &'static str) {
         let least = index + found * 0.01;
         let cost = scan.scan.plan.total_cost;
         assert!(cost > least && cost <= least + found * 4.0, "{cost} and not from {least}");
+        let under = |node: &Node| match node {
+            Node::Limit(limit) => limit.plan.lefttree.clone().expect("a plan under it"),
+            other => panic!("{}", to_text(other)),
+        };
+        assert!(matches!(under(by_score), Node::IndexScan(_)), "{}", to_text(by_score));
+        // The least first is another order, and without a search nothing has one.
+        assert!(matches!(under(backwards), Node::Sort(_)), "{}", to_text(backwards));
+        assert!(matches!(under(without), Node::Sort(_)), "{}", to_text(without));
+        // However few rows there are, they are those its index finds.
+        assert!(matches!(few, Node::IndexScan(_)), "{}", to_text(few));
+    });
+}
+
+/// Checks whether the value of an expression of the list of a query can change, before and after its functions are put in it.
+pub fn check_mutable(cases: &'static str) {
+    on_a_thread(move || {
+        let mut kit = kit(TABLES);
+        for case in cases.trim_end().split("\n%%\n") {
+            let parts: Vec<&str> = case.split("\n--\n").collect();
+            let query = from_text::<Vec<Query>>(parts[2]).expect("a query").remove(0);
+            let Node::TargetEntry(entry) = &query.target_list[0] else { panic!("a column") };
+            let expr = entry.expr.as_ref().expect("an expression");
+            let planned = mutable_after_planning(&mut kit.session, expr);
+            assert_eq!(planned, Ok(parts[0].contains(" at ")), "{}", parts[0]);
+        }
     });
 }
 

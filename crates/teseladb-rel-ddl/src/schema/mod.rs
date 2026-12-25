@@ -18,6 +18,7 @@ use teseladb_rel_core::{CacheId, Oid, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::definitions::Definitions;
 use teseladb_rel_nodes::{ACL_CREATE, CreateSchemaStmt, Node, ObjectType};
 
+use crate::restricted::with_path;
 use crate::rows::{cached, save};
 use crate::utility::{run_inner, tell};
 
@@ -92,7 +93,7 @@ pub fn create_schema(s: &mut Session, stmt: &CreateSchemaStmt, text: &str) -> Sq
     };
     can_create(s, user)?;
     check_can_set_role(s, user, owner)?;
-    if is_reserved_name(&name) {
+    if is_reserved_name(&name) && !s.guc.on("allow_system_table_mods", false) {
         return Err(reserved(&name));
     }
     if stmt.if_not_exists {
@@ -112,17 +113,11 @@ pub fn create_schema(s: &mut Session, stmt: &CreateSchemaStmt, text: &str) -> Sq
         let object = ObjectAddress::new(PgNamespace::CATALOG, schema);
         tell(s, object, &Node::CreateSchemaStmt(Box::new(stmt.clone())))?;
         // The commands inside find what they make in the schema.
-        let before = s.guc.get(SEARCH_PATH).map(str::to_owned);
-        let rest = before.as_deref().unwrap_or(DEFAULT_SEARCH_PATH).trim_start();
         let first = quote_identifier(s, &name);
+        let rest = s.guc.get(SEARCH_PATH).unwrap_or(DEFAULT_SEARCH_PATH).trim_start();
         let path = if rest.is_empty() { first } else { format!("{first}, {rest}") };
-        s.guc.set(SEARCH_PATH, &path);
-        let done = elements(s, stmt, &name, text);
-        match &before {
-            Some(before) => s.guc.set(SEARCH_PATH, before),
-            None => s.guc.clear(SEARCH_PATH),
-        }
-        done.map(|()| schema)
+        with_path(s, &path, |s| elements(s, stmt, &name, text))?;
+        Ok(schema)
     })
 }
 
@@ -153,7 +148,7 @@ pub fn rename_schema(s: &mut Session, old: &str, new: &str) -> SqlResult<ObjectA
         return Err(denied(AclResult::NotOwner, kind, old));
     }
     can_create(s, user)?;
-    if is_reserved_name(new) {
+    if is_reserved_name(new) && !s.guc.on("allow_system_table_mods", false) {
         return Err(reserved(new));
     }
     save(s, &PgNamespace { nspname: new.to_owned(), ..form })?;

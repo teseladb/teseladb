@@ -12,6 +12,7 @@ use teseladb_rel_nodes::definitions::{DefinitionExpr, Definitions, ExprScope};
 use teseladb_rel_nodes::hooks::{Coercer, ExpressionFacts};
 use teseladb_rel_nodes::typing::expr_type;
 use teseladb_rel_nodes::{CoercionContext, Flow, Node, Visitor, expr_location};
+use teseladb_rel_plan::util::const_fold::{eval_const_expressions, fix_opfuncids};
 
 /// Calls something with each node of an expression, until it fails.
 struct Each<F>(F, Option<SqlError>);
@@ -48,23 +49,28 @@ pub fn columns_of(expr: &Node) -> Vec<i16> {
     found
 }
 
+/// An error at a place of the statement; one of a command that does not keep its text has no place.
+fn placed(error: SqlError, text: &str, location: i32) -> SqlError {
+    if text.is_empty() { error } else { error.at(text, location) }
+}
+
 fn check_generated(s: &mut Session, table: Oid, expr: &Node, text: &str) -> SqlResult<()> {
     let state = states::INVALID_OBJECT_DEFINITION;
     each(expr, |node| {
         let Node::Var(var) = node else { return Ok(()) };
         if var.varattno == 0 {
             let message = "cannot use whole-row variable in column generation expression";
-            return Err(SqlError::new(state, message)
-                .detail("This would cause the generated column to depend on its own value.")
-                .at(text, var.location));
+            let error = SqlError::new(state, message)
+                .detail("This would cause the generated column to depend on its own value.");
+            return Err(placed(error, text, var.location));
         }
         if var.varattno > 0 && get_attgenerated(s, table, var.varattno)? != 0 {
             let name = get_attname(s, table, var.varattno, false)?.unwrap_or_default();
             let message =
                 format!("cannot use generated column \"{name}\" in column generation expression");
-            return Err(SqlError::new(state, message)
-                .detail("A generated column cannot reference another generated column.")
-                .at(text, var.location));
+            let error = SqlError::new(state, message)
+                .detail("A generated column cannot reference another generated column.");
+            return Err(placed(error, text, var.location));
         }
         Ok(())
     })
@@ -79,7 +85,7 @@ fn check_virtual(s: &mut Session, expr: &Node, text: &str) -> SqlResult<()> {
             "Virtual generated columns that make use of user-defined {what}s are not yet supported."
         );
         let error = SqlError::new(states::FEATURE_NOT_SUPPORTED, message).detail(detail);
-        Err(error.at(text, expr_location(node)))
+        Err(placed(error, text, expr_location(node)))
     };
     each(expr, |node| {
         if matches!(node, Node::List(_)) {
@@ -93,6 +99,15 @@ fn check_virtual(s: &mut Session, expr: &Node, text: &str) -> SqlResult<()> {
         }
         Ok(())
     })
+}
+
+/// Whether the result of an expression can change with the same input once the planner has worked on it, which puts in it
+/// what the functions of SQL do: `contain_mutable_functions_after_planning`.
+pub(crate) fn is_mutable(s: &mut Session, expr: &Node) -> SqlResult<bool> {
+    let mut expr = eval_const_expressions(s, None, None, expr.clone())?;
+    fix_opfuncids(s, &mut expr)?;
+    let mutable = s.slot::<ExpressionFacts>().mutable;
+    mutable(s, &expr)
 }
 
 /// The default of a column, or the expression it is generated with, of the type of the column.
@@ -110,8 +125,7 @@ pub fn cook_default(
     let expr = expression(s, raw, &scope)?;
     if generated {
         check_generated(s, column.attrelid, &expr, text)?;
-        let mutable = s.slot::<ExpressionFacts>().mutable;
-        if mutable(s, &expr)? {
+        if is_mutable(s, &expr)? {
             let message = "generation expression is not immutable";
             return Err(SqlError::new(states::INVALID_OBJECT_DEFINITION, message));
         }

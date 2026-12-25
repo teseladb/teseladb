@@ -98,7 +98,12 @@ fn consider(
     if kept > 0.0 {
         let relids = p.st[rel].relids.clone();
         let sjinfo = plain_join(&p.st[from].clause_relids.difference(&relids), &relids);
-        let within = Within { var_relid: 0, jointype: JoinType::JoinInner, sjinfo: Some(&sjinfo) };
+        let within = Within {
+            var_relid: 0,
+            jointype: JoinType::JoinInner,
+            sjinfo: Some(&sjinfo),
+            ..Within::SCAN
+        };
         let before = clauselist_selectivity(p, root, &[from], within)?;
         p.st[from].norm_selec = Some((before / kept).min(1.0));
     }

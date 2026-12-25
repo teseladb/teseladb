@@ -180,3 +180,39 @@ dep constraint r5_a_fkey on table r5 -> column a of table pk n
 dep constraint r5_a_fkey on table r5 -> column a of table r5 a
 dep constraint r5_a_fkey on table r5 -> index pk_pkey n
 dep table r5 -> schema lane n
+> create table late_pk (a int primary key);
+> create table late_fk (a int references late_pk deferrable initially deferred) partition by list (a);
+> create table late_fk1 partition of late_fk for values in (1);
+> alter table late_fk alter constraint late_fk_a_fkey not enforced not deferrable;
+> \rel late_fk
+rel p|p||1|0|st
+col a|integer||l|0|p|||||0|
+con late_fk_a_fkey|f|l|0|1|
+dep column a of table late_fk -> table late_fk i
+dep constraint late_fk_a_fkey on table late_fk -> column a of table late_fk a
+dep constraint late_fk_a_fkey on table late_fk -> column a of table late_pk n
+dep constraint late_fk_a_fkey on table late_fk -> index late_pk_pkey n
+dep table late_fk -> schema lane n
+> \rel late_fk1
+rel r|p|heap|1|0|pt
+col a|integer|||1|p|||||0|
+con late_fk_a_fkey|f||1|1|late_fk_a_fkey
+inh late_fk
+dep constraint late_fk_a_fkey on table late_fk1 -> column a of table late_fk1 a
+dep constraint late_fk_a_fkey on table late_fk1 -> column a of table late_pk n
+dep constraint late_fk_a_fkey on table late_fk1 -> constraint late_fk_a_fkey on table late_fk P
+dep constraint late_fk_a_fkey on table late_fk1 -> index late_pk_pkey n
+dep constraint late_fk_a_fkey on table late_fk1 -> table late_fk1 S
+dep table late_fk1 -> schema lane n
+dep table late_fk1 -> table late_fk a
+> alter table late_fk alter constraint late_fk_a_fkey enforced;
+> \trg late_fk1
+trg late_fk_a_fkey|"RI_FKey_check_ins"|5||O|late_pk
+trg late_fk_a_fkey|"RI_FKey_check_upd"|17||O|late_pk
+> create table k6 (a int primary key) partition by list (a);
+> create table k61 partition of k6 for values in (1);
+> create table f6 (a int references k61) partition by list (a);
+> alter table f6 attach partition k6 for values in (1);
+ERROR:  cannot ALTER TABLE "k61" because it is being used by active queries in this session
+> alter table k6 add foreign key (a) references k61;
+ERROR:  cannot ALTER TABLE "k61" because it is being used by active queries in this session

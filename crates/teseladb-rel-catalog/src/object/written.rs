@@ -153,6 +153,7 @@ fn tree(s: &mut Session, kind: ObjectType, names: &Datum, args: &Datum) -> SqlRe
         | K::ObjectDomconstraint
         | K::ObjectCast
         | K::ObjectPublicationRel
+        | K::ObjectPublicationExcludedRel
         | K::ObjectDefacl
         | K::ObjectTransform
             if args.len() != 1 =>
@@ -175,7 +176,9 @@ fn tree(s: &mut Session, kind: ObjectType, names: &Datum, args: &Datum) -> SqlRe
         K::ObjectCast | K::ObjectDomconstraint | K::ObjectTransform => {
             Node::List(first.into_iter().chain(args).collect())
         }
-        K::ObjectPublicationRel => Node::List(vec![Node::List(names), args.remove(0)]),
+        K::ObjectPublicationRel | K::ObjectPublicationExcludedRel => {
+            Node::List(vec![Node::List(names), args.remove(0)])
+        }
         K::ObjectPublicationNamespace | K::ObjectUserMapping => {
             Node::List(vec![names.remove(0), args.remove(0)])
         }

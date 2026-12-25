@@ -36,6 +36,11 @@ pub trait Port {
     fn sleep(&self, micros: u64);
     /// Gives the core to others if the turn is over.
     fn turn(&self);
+    /// Whether what the session does has to end because its node stops. Whoever serves a client asks it with
+    /// [`Channel::stop`].
+    fn is_stopping(&self) -> bool {
+        false
+    }
     /// The bytes of stack left.
     fn stack_left(&self) -> usize;
     /// The bytes of stack the message has used, or `None` when it is not known.
@@ -99,6 +104,8 @@ struct Deadlines {
 /// The client of a session.
 pub struct Channel {
     port: Rc<dyn Port>,
+    /// Whether the session is ending.
+    ends: Cell<bool>,
     out: RefCell<Vec<u8>>,
     /// The notices that wait for the session, which has the functions of its encoding: only those that are not in ASCII, of
     /// a client whose encoding is not that of the server.
@@ -147,6 +154,7 @@ impl Channel {
         let now = port.now();
         Channel {
             port,
+            ends: Cell::new(false),
             out: RefCell::default(),
             pending: RefCell::default(),
             encoding: RefCell::default(),
@@ -272,7 +280,7 @@ impl Channel {
         self.deadlines.set(Deadlines { transaction, ..self.deadlines.get() });
     }
 
-    /// The transaction over the ranges that has to say that it goes on while its statement runs.
+    /// What of the session in the ranges has to say that it goes on while its statement runs.
     pub(crate) fn keep_alive(&self, client: Option<Rc<RefCell<Client>>>) {
         self.client.replace(client);
         self.beat.set(self.port.now());
@@ -325,6 +333,11 @@ impl Channel {
         self.stop.set(self.stop.get().max(why));
     }
 
+    /// The session ends: nothing stops what it does from now on, which nobody else would do.
+    pub fn ends(&self) {
+        self.ends.set(true);
+    }
+
     /// Forgets a cancellation that came when no statement was running.
     pub fn forget_cancel(&self) {
         if self.stop.get() == Stop::Cancel {
@@ -367,6 +380,13 @@ impl Env for Channel {
 
     fn check(&self) -> SqlResult<()> {
         self.port.turn();
+        if self.ends.get() {
+            // What it undoes can take long too.
+            return self.beat();
+        }
+        if self.port.is_stopping() {
+            self.stop(Stop::Terminate);
+        }
         match self.stop.get() {
             Stop::No => {}
             Stop::Terminate => {
@@ -443,6 +463,19 @@ mod tests {
     use crate::testing::TestPort;
 
     #[test]
+    fn the_work_of_a_node_ends_when_the_node_stops() {
+        let port = Rc::new(TestPort::default());
+        let c = Channel::new(port.clone());
+        assert!(c.check().is_ok());
+        port.stopping.set(true);
+        let e = c.check().unwrap_err();
+        assert_eq!(e.message, "terminating connection due to administrator command");
+        // What it undoes goes on.
+        c.ends();
+        assert!(c.check().is_ok());
+    }
+
+    #[test]
     fn a_statement_stops_when_it_is_asked_to_or_its_time_is_over() {
         let port = Rc::new(TestPort::default());
         let c = Channel::new(port.clone());
@@ -465,6 +498,10 @@ mod tests {
         c.stop(Stop::Cancel);
         let e = c.check().unwrap_err();
         assert_eq!(e.message, "terminating connection due to administrator command");
+        c.ends();
+        port.now.set(port.now.get() + BEAT);
+        assert!(c.check().is_ok());
+        assert_eq!(c.beat.get(), port.now.get(), "it says that it goes on");
     }
 
     #[test]

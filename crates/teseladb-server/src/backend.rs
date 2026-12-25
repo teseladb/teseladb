@@ -752,6 +752,7 @@ impl ServerBackend {
                     | CatalogAnswer::Principals(_)
                     | CatalogAnswer::Documents(_)
                     | CatalogAnswer::Dump(_)
+                    | CatalogAnswer::Backup(_)
                     | CatalogAnswer::Tenants(..)
                     | CatalogAnswer::Ddl(..),
                 ) => no_leader = false,

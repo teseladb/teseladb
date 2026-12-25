@@ -127,6 +127,16 @@ create table made_parts_1 partition of made_parts for values from (0) to (100);
 create table made_parts_2 partition of made_parts for values from (100) to (200);
 insert into made_parts (a, b) select i % 200, i from generate_series(1, 1000) i;
 vacuum (analyze) made, made_parts;
+create table made_fixed (
+    a int primary key,
+    b int generated always as (a * 2),
+    c int generated always as (10 + 10),
+    d int generated always as (coalesce(f, 100)),
+    e int,
+    f int
+);
+insert into made_fixed (a, f) values (1, 1), (2, 2);
+vacuum (analyze) made_fixed;
 create function mid_of(int) returns setof mid language sql stable as 'select * from mid where a = $1';
 create function ids_of(lo int, hi int) returns setof int language sql stable as 'select id from small where v between lo and hi';
 create function counts_of(above int) returns table (a int, n bigint) language sql stable as
@@ -156,3 +166,123 @@ create policy own on guarded_too for select using (owner = 'o1');
 create policy late on guarded_too as restrictive for select using (id > 20);
 grant select on guarded, guarded_too, tiny, small to plain034;
 vacuum analyze guarded, guarded_too;
+create table eager_agg_t1 (a int, b int, c double precision);
+create table eager_agg_t2 (a int, b int, c double precision);
+create table eager_agg_t3 (a int, b int, c double precision);
+insert into eager_agg_t1 select i, i, i from generate_series(1, 1000) i;
+insert into eager_agg_t2 select i, i % 10, i from generate_series(1, 1000) i;
+insert into eager_agg_t3 select i % 10, i % 10, i from generate_series(1, 1000) i;
+analyze eager_agg_t1, eager_agg_t2, eager_agg_t3;
+
+-- Those joined and grouped by partitions.
+create table p1 (a int, b int, c text) partition by range (a);
+create table p1_1 partition of p1 for values from (0) to (250);
+create table p1_2 partition of p1 for values from (250) to (500);
+create table p1_3 partition of p1 for values from (500) to (600);
+insert into p1 select i, i % 25, to_char(i, 'FM0000') from generate_series(0, 599) i where i % 2 = 0;
+create index p1_1_a on p1_1 (a);
+create index p1_2_a on p1_2 (a);
+create index p1_3_a on p1_3 (a);
+create table p2 (a int, b int, c text) partition by range (b);
+create table p2_1 partition of p2 for values from (0) to (250);
+create table p2_2 partition of p2 for values from (250) to (500);
+create table p2_3 partition of p2 for values from (500) to (600);
+insert into p2 select i % 25, i, to_char(i, 'FM0000') from generate_series(0, 599) i where i % 3 = 0;
+create index p2_1_b on p2_1 (b);
+create index p2_2_b on p2_2 (b);
+create index p2_3_b on p2_3 (b);
+create table p3 (a int, b int, c text) partition by range (((a + b) / 2));
+create table p3_1 partition of p3 for values from (0) to (250);
+create table p3_2 partition of p3 for values from (250) to (500);
+create table p3_3 partition of p3 for values from (500) to (600);
+insert into p3 select i, i, to_char(i, 'FM0000') from generate_series(0, 599, 2) i;
+-- The bounds are others, and one has no partition for some of the rows.
+create table p4 (a int, b int) partition by range (a);
+create table p4_1 partition of p4 for values from (-50) to (200);
+create table p4_2 partition of p4 for values from (200) to (260);
+create table p4_3 partition of p4 for values from (300) to (700);
+insert into p4 select i, i % 10 from generate_series(-40, 690) i where i not between 260 and 299;
+create table p5 (a int, b int) partition by range (a);
+create table p5_1 partition of p5 for values from (0) to (250);
+create table p5_2 partition of p5 for values from (250) to (500);
+create table p5_d partition of p5 default;
+insert into p5 select i, i % 10 from generate_series(0, 799) i;
+create table l1 (a int, b int, c text) partition by list (c);
+create table l1_1 partition of l1 for values in ('0000', '0003', '0004', '0010');
+create table l1_2 partition of l1 for values in ('0001', '0005', '0002', '0009');
+create table l1_3 partition of l1 for values in ('0006', '0007', '0008', '0011');
+insert into l1 select i, i, to_char(i % 12, 'FM0000') from generate_series(0, 599, 2) i;
+create table l2 (a int, b int, c text) partition by list (c);
+create table l2_1 partition of l2 for values in ('0000', '0003', '0004', '0010');
+create table l2_2 partition of l2 for values in ('0001', '0005', '0002', '0009');
+create table l2_3 partition of l2 for values in ('0006', '0007', '0008', '0011');
+insert into l2 select i, i, to_char(i % 12, 'FM0000') from generate_series(0, 599, 3) i;
+create table l3 (a int, b int, c text) partition by list (c);
+create table l3_1 partition of l3 for values in ('0001', '0002');
+create table l3_2 partition of l3 for values in ('0005', '0009', '0010');
+create table l3_3 partition of l3 for values in ('0006', null);
+insert into l3 select i, i, (array['0001', '0002', '0005', '0009', '0010', '0006', null])[1 + i % 7] from generate_series(0, 299) i;
+create table h1 (a int, b int, c text) partition by hash (a, b);
+create table h1_0 partition of h1 for values with (modulus 2, remainder 0);
+create table h1_1 partition of h1 for values with (modulus 2, remainder 1);
+insert into h1 select i % 50, i % 20, i::text from generate_series(0, 999) i;
+create table h2 (a int, b int, c text) partition by hash (a, b);
+create table h2_0 partition of h2 for values with (modulus 2, remainder 0);
+create table h2_1 partition of h2 for values with (modulus 2, remainder 1);
+insert into h2 select i % 40, i % 30, i::text from generate_series(0, 799) i;
+create table n1 (a int, b int, c int) partition by range (a);
+create table n1_1 partition of n1 for values from (0) to (250);
+create table n1_2 partition of n1 for values from (250) to (500) partition by list (c);
+create table n1_2a partition of n1_2 for values in (0, 1);
+create table n1_2b partition of n1_2 for values in (2, 3);
+create table n1_3 partition of n1 for values from (500) to (600) partition by range (b);
+create table n1_3a partition of n1_3 for values from (0) to (13);
+create table n1_3b partition of n1_3 for values from (13) to (25);
+insert into n1 select i, i % 25, i % 4 from generate_series(0, 599) i;
+create table n2 (a int, b int, c int) partition by range (a);
+create table n2_1 partition of n2 for values from (0) to (250);
+create table n2_2 partition of n2 for values from (250) to (500) partition by list (c);
+create table n2_2a partition of n2_2 for values in (0, 1);
+create table n2_2b partition of n2_2 for values in (2, 3);
+create table n2_3 partition of n2 for values from (500) to (600) partition by range (b);
+create table n2_3a partition of n2_3 for values from (0) to (13);
+create table n2_3b partition of n2_3 for values from (13) to (25);
+insert into n2 select i, i % 25, i % 4 from generate_series(0, 599, 2) i;
+create table g1 (a int, b int, c text, d int) partition by list (c);
+create table g1_1 partition of g1 for values in ('0000', '0001', '0002', '0003', '0004');
+create table g1_2 partition of g1 for values in ('0005', '0006', '0007', '0008');
+create table g1_3 partition of g1 for values in ('0009', '0010', '0011');
+insert into g1 select i % 20, i % 30, to_char(i % 12, 'FM0000'), i % 30 from generate_series(0, 2999) i;
+create table g2 (x int, y int, z text) partition by range (x);
+create table g2_1 partition of g2 for values from (0) to (10);
+create table g2_2 partition of g2 for values from (10) to (20);
+create table g2_3 partition of g2 for values from (20) to (30);
+insert into g2 select i % 30, i % 20, 'x' from generate_series(0, 29999) i;
+vacuum analyze p1, p2, p3, p4, p5, l1, l2, l3, h1, h2, n1, n2, g1, g2;
+
+-- The value a function has by default is of the type of the others, and the rows of one that is replaced by its query.
+create function or_other(a anyelement, b anyelement default null) returns anyelement language sql stable as 'select coalesce(b, a)';
+create function or_seven(a anyelement, b anyelement default '7') returns anyelement language plpgsql stable as $$begin return b; end$$;
+create function first_small(int) returns setof small language sql stable as 'select * from small where id < $1';
+
+-- Texts that are equal without being the same.
+create collation loose (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+create collation strict_icu (provider = icu, locale = 'und', deterministic = true);
+create table collated (id int, x text collate loose, y text collate "C", n int) with (autovacuum_enabled = off);
+insert into collated select i, 'x' || i % 9, 'y' || i % 9, i % 5 from generate_series(1, 200) i;
+create sequence numbers;
+create table threes (a int, b int, c int, d int);
+insert into threes select i % 100, i % 90, i % 7, i from generate_series(1, 9000) i;
+create index threes_bc on threes (b, c);
+create index threes_ab on threes (a, b);
+vacuum (analyze) threes;
+create table boxes (id int, f1 box);
+insert into boxes select i, box(point(i, i), point(i + 5, i + 5)) from generate_series(1, 5000) i;
+create index boxes_f1 on boxes using spgist (f1);
+vacuum (analyze) boxes;
+create table split_or (a int not null, b int not null, c int not null);
+insert into split_or select 1, 1, i from generate_series(1, 20000) i;
+insert into split_or select i, 2, 2 from generate_series(1, 20000) i;
+create index split_or_bc on split_or (b, c);
+create index split_or_ab on split_or (a, b);
+vacuum (analyze) split_or;

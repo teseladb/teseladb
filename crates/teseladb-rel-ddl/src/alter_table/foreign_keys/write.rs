@@ -20,6 +20,7 @@ use teseladb_rel_core::ids::pg_trigger::{
     TRIGGER_TYPE_AFTER, TRIGGER_TYPE_DELETE, TRIGGER_TYPE_INSERT, TRIGGER_TYPE_UPDATE,
 };
 use teseladb_rel_core::ids::{pg_constraint, pg_trigger};
+use teseladb_rel_core::table_use::TablesInUse;
 use teseladb_rel_core::trigger::KeySide;
 use teseladb_rel_core::{Oid, Relation, Session, SqlError, SqlResult, states};
 use teseladb_rel_lang::tables::open_oid;
@@ -330,7 +331,11 @@ pub(super) fn referencing(
     }
     for partition in partition_desc(s, table.oid, true)?.oids.clone() {
         let partition = open_oid(s, partition, mode)?;
-        check_free(s, &partition)?;
+        // The command has open the table the key points to, which may be this one.
+        s.slot::<TablesInUse>().open(given.confrelid);
+        let free = check_free(s, &partition);
+        s.slot::<TablesInUse>().close(given.confrelid);
+        free?;
         let conkey = in_partition(s, &table, &partition, given.conkey.as_deref())?;
         let own = PgConstraint { conrelid: partition.oid, conkey, ..given.clone() };
         if attach_one_of(s, waiting, &partition, constraint, &own, made)? {

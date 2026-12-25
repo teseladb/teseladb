@@ -11,25 +11,28 @@ use super::gather::{apply_projection, gather_merge, generate_useful};
 use super::partial::offer;
 use super::remote;
 use super::workers::gather_rows;
+use crate::foreign::{self, UpperExtra};
 use crate::info::clause::PathKey;
 use crate::info::rel::UpperRel;
 use crate::info::target::{PathTarget, make_entry};
 use crate::info::{PathId, Planner, RelId, Relids, RootId};
+use crate::path::all::is_dummy;
 use crate::path::keys::group_clause;
 use crate::path::make;
 use crate::path::ordered::ordered;
+use crate::plan::group_parts::{ByParts, Groups};
 use crate::plan::grouping::{
     Phase, distinct_count, distinct_in_order, group_count, hashed_distinct, hashed_groups,
     is_sortable, sorted_groups,
 };
-use crate::prep::agg::{AggCosts, agg_costs_of};
+use crate::prep::agg::agg_costs_of;
 use crate::util::relnode::fetch_upper_rel;
 use crate::util::var::{Pull, PullFlags, pull_var_clauses};
 use crate::util::walk::{Mutate, mutate_children};
 use crate::util::width::set_target_cost_width;
 
 /// `can_partial_agg`: whether the groups can be worked out in two phases.
-fn has_phases(p: &Planner<'_>, root: RootId) -> bool {
+pub(crate) fn has_phases(p: &Planner<'_>, root: RootId) -> bool {
     let r = &p.st[root];
     (r.parse.has_aggs || !r.parse.group_clause.is_empty())
         && r.parse.grouping_sets.is_empty()
@@ -38,7 +41,7 @@ fn has_phases(p: &Planner<'_>, root: RootId) -> bool {
 }
 
 /// `mark_partial_aggref`.
-fn mark_partial(aggref: &mut Aggref, split: AggSplit) {
+pub(crate) fn mark_partial(aggref: &mut Aggref, split: AggSplit) {
     aggref.aggsplit = split;
     if split == AggSplit::AggsplitInitialSerial {
         aggref.aggtype =
@@ -80,65 +83,75 @@ fn partial_target(
     set_target_cost_width(p, root, target)
 }
 
-/// What the workers grouped, to be grouped again.
-pub struct Grouped {
-    /// The relation of the groups of each worker.
-    pub rel: RelId,
-    /// What the second phase costs.
-    pub costs: AggCosts,
-}
-
-/// `create_partial_grouping_paths` with the paths of the workers, and the rows of all of them together. `rel` is the relation of the
-/// whole groups.
-pub fn group_in_parts(
+/// `create_partial_grouping_paths`: the first phase, with the rows of each worker, or with all those of a partition, or of the
+/// ranges of the table. `rel` is the relation of the whole groups. When it `is_forced` the paths come later from the partitions.
+pub(crate) fn group_in_parts(
     p: &mut Planner<'_>,
     root: RootId,
     (input, rel): (RelId, RelId),
-    having: &[Node],
-) -> SqlResult<Option<Grouped>> {
-    let list = p.st[input].partial_pathlist.clone();
-    let cheapest = list.first().copied().filter(|_| p.st[rel].consider_parallel);
-    if !has_phases(p, root) {
-        return Ok(None);
-    }
+    groups: &Groups<'_>,
+    is_forced: bool,
+) -> SqlResult<Option<RelId>> {
+    let shared = p.st[input].partial_pathlist.clone();
+    let cheapest_shared = shared.first().copied().filter(|_| p.st[rel].consider_parallel);
+    let list = p.st[input].pathlist.clone();
+    let cheapest = p.st[input].cheapest_total_path;
+    let cheapest = cheapest.filter(|_| groups.by_parts == ByParts::First && !list.is_empty());
     let by_ranges = remote::is_grouped_table(p, root, input)?;
-    if cheapest.is_none() && !by_ranges {
+    let eager = p.st[input].grouped_rel;
+    let eager = eager.filter(|of| !is_dummy(p.st, *of) && !p.st[*of].pathlist.is_empty());
+    let has_paths = cheapest.is_some() || cheapest_shared.is_some() || eager.is_some() || by_ranges;
+    if !has_paths && !is_forced {
         return Ok(None);
     }
     let relids = p.st[rel].relids.clone();
-    let partial = fetch_upper_rel(p.st, root, UpperRel::PartialGroupAgg, &relids);
+    let first = fetch_upper_rel(p.st, root, UpperRel::PartialGroupAgg, &relids);
     let whole = p.st[rel].reltarget.clone();
-    p.st[partial].consider_parallel = cheapest.is_some();
-    p.st[partial].pgs_mask = p.st[rel].pgs_mask;
-    p.st[partial].reltarget = partial_target(p, root, &whole, having)?;
+    p.st[first].consider_parallel = p.st[rel].consider_parallel;
+    p.st[first].pgs_mask = p.st[rel].pgs_mask;
+    p.st[first].kind = p.st[rel].kind;
+    p.st[first].reltarget = partial_target(p, root, &whole, &groups.having)?;
     let costs = agg_costs_of(p, root, AggSplit::AggsplitInitialSerial)?;
     if by_ranges {
-        remote::offer_groups(p, root, (input, partial), &costs)?;
+        remote::offer_groups(p, root, (input, first), &costs)?;
     }
-    if let Some(cheapest) = cheapest {
+    for (list, cheapest, partial) in [(list, cheapest, false), (shared, cheapest_shared, true)] {
+        let Some(cheapest) = cheapest else { continue };
         let phase = Phase {
             split: AggSplit::AggsplitInitialSerial,
-            partial: true,
+            partial,
             having: &[],
             costs: &costs,
-            groups: group_count(p, root, p.st[cheapest].rows)?,
+            groups: group_count(p, root, p.st[cheapest].rows, &groups.tlist)?,
         };
-        sorted_groups(p, root, partial, (list, Some(cheapest)), &phase)?;
-        hashed_groups(p, root, partial, cheapest, &phase)?;
+        sorted_groups(p, root, first, (list, Some(cheapest)), &phase)?;
+        hashed_groups(p, root, first, cheapest, &phase)?;
     }
-    if !p.st[partial].partial_pathlist.is_empty() {
-        gather_groups(p, root, partial)?;
+    if let Some(eager) = eager {
+        add_eager(p, eager, first);
     }
-    if p.st[partial].pathlist.is_empty() {
-        return Ok(None);
+    let extra = UpperExtra::Group(groups.having.clone());
+    foreign::upper_paths(p, root, UpperRel::PartialGroupAgg, (input, first), &extra)?;
+    Ok(Some(first))
+}
+
+/// The groups that were worked out before the joins, with the columns of those of the workers.
+fn add_eager(p: &mut Planner<'_>, eager: RelId, partial: RelId) {
+    let target = p.st[partial].reltarget.clone();
+    for path in p.st[eager].pathlist.clone() {
+        let path = make::projection(p, partial, path, target.clone());
+        make::offer(p.st, path);
     }
-    make::set_cheapest(p.st, partial)?;
-    let costs = agg_costs_of(p, root, AggSplit::AggsplitFinalDeserial)?;
-    Ok(Some(Grouped { rel: partial, costs }))
+    if p.st[partial].consider_parallel {
+        for path in p.st[eager].partial_pathlist.clone() {
+            let path = make::projection(p, partial, path, target.clone());
+            offer(p.st, path);
+        }
+    }
 }
 
 /// `gather_grouping_paths`: the groups of all the workers, as they come or in the order of the groups.
-fn gather_groups(p: &mut Planner<'_>, root: RootId, rel: RelId) -> SqlResult<()> {
+pub(crate) fn gather_groups(p: &mut Planner<'_>, root: RootId, rel: RelId) -> SqlResult<()> {
     let mut keys = p.st[root].group_pathkeys.clone();
     keys.truncate(p.st[root].num_groupby_pathkeys);
     generate_useful(p, root, rel, true)?;

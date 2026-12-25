@@ -228,8 +228,9 @@ fn text_subscript(
     let mut all = indirection.into_iter();
     let (Some(A_Indices { uidx: Some(bound), .. }), None, false) = (all.next(), all.next(), slice)
     else {
+        // The reference finds no position in a list of subscripts.
         let message = format!("{name} allows only one subscript");
-        return Err(p.error(states::FEATURE_NOT_SUPPORTED, message, location));
+        return Err(SqlError::new(states::FEATURE_NOT_SUPPORTED, message));
     };
     let kind = p.top.expr_kind;
     let bound = transform_expr(s, p, bound, kind)?;

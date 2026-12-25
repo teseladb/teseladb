@@ -132,6 +132,7 @@ pub(crate) fn serves_history(key: &[u8], kind: entry::Kind, value: &[u8]) -> boo
 pub const DOCUMENT_VALUE: u8 = 1;
 pub use candidates::{ScanPlan, scan_plans};
 pub use columnar::{ColumnChoice, ColumnStep, Columns, column_choices};
+pub use compaction::CountsFrom;
 pub use entry::{Kind, RangeTombstone};
 pub use error::LsmError;
 pub use gc::{GcTable, ReleasedDrop};

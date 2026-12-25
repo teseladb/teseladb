@@ -2,10 +2,11 @@
 //! the planner wants them.
 
 use super::deconstruct::quals_of;
-use super::grouping::{having_conflicts, needs_groups};
+use super::group_conflicts::having_conflicts;
+use super::grouping::needs_groups;
 use super::outer_params::replace_correlation_vars;
 use super::subplans::process_sublinks;
-use crate::info::{Planner, RootId};
+use crate::info::{Planner, RootId, Seen};
 use crate::prep::qual::canonicalize_qual;
 use crate::util::const_fold::eval_const_expressions;
 use crate::util::flatten::{flatten_group_exprs, flatten_join_alias_vars};
@@ -283,7 +284,8 @@ pub fn preprocess_having(p: &mut Planner<'_>, root: RootId, q: &mut Query) -> Sq
         // A column that the sets make null has no such value before them.
         let of_groups = !q.group_clause.is_empty()
             && !q.grouping_sets.is_empty()
-            && pull_varnos(None, &qual)?.contains(p.st[root].group_rtindex as usize);
+            && pull_varnos(Some(&Seen { st: p.st, root }), &qual)?
+                .contains(p.st[root].group_rtindex as usize);
         if of_groups || needs_groups(p.s, &qual)? || conflicts.get(i).copied().unwrap_or(false) {
             kept.push(qual);
             continue;

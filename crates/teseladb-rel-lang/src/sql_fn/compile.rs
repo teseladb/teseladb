@@ -11,7 +11,8 @@ use teseladb_rel_core::{HashMap, Oid, Row, Session, SqlError, SqlResult, TupleDe
 use teseladb_rel_nodes::hooks::{CommandTag, ParseContext};
 use teseladb_rel_nodes::pipeline::{ParamTypes, Pipeline};
 use teseladb_rel_nodes::{CmdType, Node, PlannedStmt, Query, RawStmt, from_text};
-use teseladb_rel_plan::cache::Stamp;
+use teseladb_rel_parse::rewrite::acquire_rewrite_locks;
+use teseladb_rel_plan::cache::{Stamp, locks};
 
 use super::names::ParseInfo;
 use super::retval::{Expected, check_retval, check_statement, no_result};
@@ -193,6 +194,14 @@ pub fn rewrite(s: &mut Session, query: Query) -> SqlResult<Vec<Query>> {
     (s.slot::<Pipeline>().rewrite)(s, query)
 }
 
+/// The same for a statement that comes from a catalog, whose tables are locked first.
+pub fn rewrite_stored(s: &mut Session, mut query: Query) -> SqlResult<Vec<Query>> {
+    if query.command_type != CmdType::CmdUtility {
+        acquire_rewrite_locks(s, &mut query, true, false)?;
+    }
+    rewrite(s, query)
+}
+
 fn plan(s: &mut Session, query: Query) -> SqlResult<PlannedStmt> {
     if query.command_type == CmdType::CmdUtility {
         return Ok(PlannedStmt {
@@ -243,14 +252,17 @@ impl Function {
         let known = self.prepared.borrow()[place].clone();
         if let Some(known) = known {
             let by_role = known.by_role || known.plans.iter().any(|p| p.depends_on_role);
-            if known.made.is_current(s, by_role)? {
+            let has_locks = |s: &mut Session| {
+                locks::hold(s, &locks::of_plans(&known.plans), &known.made, by_role)
+            };
+            if known.made.is_current(s, by_role)? && has_locks(s)? {
                 return Ok(known);
             }
         }
         let made = Stamp::now(s)?;
         let mut queries = match &self.source {
             Source::Raw(list) => analyze_and_rewrite(s, &self.info, &list[place])?,
-            Source::Analyzed(list) => rewrite(s, list[place].clone())?,
+            Source::Analyzed(list) => rewrite_stored(s, list[place].clone())?,
         };
         check_statement(&queries)?;
         let mut whole = false;

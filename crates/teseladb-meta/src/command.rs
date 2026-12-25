@@ -103,6 +103,8 @@ pub mod kind {
     pub const SET_EMBEDDING_PROVIDER: u16 = 59;
     /// [`super::Group0Command::SetNodeInference`].
     pub const SET_NODE_INFERENCE: u16 = 60;
+    /// [`super::Group0Command::EndRestore`].
+    pub const END_RESTORE: u16 = 61;
 }
 
 /// Addresses, name and cores of a node.
@@ -473,6 +475,68 @@ pub enum Group0Command {
         /// The change.
         change: ProviderChange,
     },
+    /// Ends the wait of a cluster for a backup (039 FR-006, kind 61): what the backup has of Group 0 goes in and
+    /// [`RESTORE_WAIT`] goes away, both or neither. Only for a cluster that waits.
+    EndRestore(Box<RestoredModels>),
+}
+
+/// The setting of Group 0 that a cluster has from its birth while it waits for a backup (039 FR-006): no node makes the
+/// databases, and none takes sessions, until the restore ends.
+pub const RESTORE_WAIT: &[u8] = b"restore/wait";
+
+/// What a physical backup has besides the rows (039 FR-006): the catalog of the models whose weights it copies, their
+/// providers with their keys sealed, and the keys that open those, in the form that every node of the PKI reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoredModels {
+    /// The models of the catalog.
+    pub models: Vec<ModelEntry>,
+    /// The providers.
+    pub providers: crate::embedding_providers::EmbeddingProviders,
+    /// The keys that seal the secrets of the providers; none without providers.
+    pub keys: crate::archive_keys::ArchiveKeys,
+}
+
+impl RestoredModels {
+    /// What a backup takes of `sm`.
+    #[must_use]
+    pub fn of(sm: &crate::group0::Group0Sm) -> RestoredModels {
+        let providers = (*sm.embedding_providers).clone();
+        let keys = match providers.is_empty() {
+            true => crate::archive_keys::ArchiveKeys::default(),
+            false => sm.archive_keys.shared_only(),
+        };
+        RestoredModels {
+            models: sm.embedding_models.models.values().cloned().collect(),
+            providers,
+            keys,
+        }
+    }
+
+    /// Writes it as the backup and the entry carry it.
+    pub fn encode(&self, e: &mut Encoder) {
+        e.var(self.models.len() as u64);
+        for m in &self.models {
+            crate::embedding_models::put_entry(e, m);
+        }
+        self.providers.encode(e);
+        self.keys.encode(e);
+    }
+
+    /// Reads what [`RestoredModels::encode`] wrote.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are not of one.
+    pub fn decode(d: &mut Decoder<'_>) -> Result<RestoredModels, DecodeError> {
+        let mut models = Vec::new();
+        // Grown one by one: a count that was read reserves nothing.
+        for _ in 0..d.var()? {
+            models.push(crate::embedding_models::get_entry(d)?);
+        }
+        let providers = crate::embedding_providers::EmbeddingProviders::decode(d)?;
+        let keys = crate::archive_keys::ArchiveKeys::decode(d)?;
+        Ok(RestoredModels { models, providers, keys })
+    }
 }
 
 /// A setting of [`Group0Command::SetSettings`].
@@ -589,6 +653,7 @@ impl Group0Command {
             Group0Command::SetEmbeddingModelState { .. } => kind::SET_EMBEDDING_MODEL_STATE,
             Group0Command::SetNodeInference { .. } => kind::SET_NODE_INFERENCE,
             Group0Command::SetEmbeddingProvider { .. } => kind::SET_EMBEDDING_PROVIDER,
+            Group0Command::EndRestore(_) => kind::END_RESTORE,
         }
     }
 
@@ -682,6 +747,7 @@ impl Group0Command {
                 e.u32(*tenant);
                 change.encode(&mut e);
             }
+            Group0Command::EndRestore(models) => models.encode(&mut e),
             Group0Command::HandoffMeta2 { ranges } => {
                 e.var(ranges.len() as u64);
                 for r in ranges {
@@ -891,6 +957,9 @@ impl Group0Command {
                 tenant: d.u32()?,
                 change: ProviderChange::decode(&mut d)?,
             },
+            kind::END_RESTORE => {
+                Group0Command::EndRestore(Box::new(RestoredModels::decode(&mut d)?))
+            }
             kind::SECURITY => Group0Command::Security(decode_ops(&mut d)?),
             kind::ADD_CLUSTER_TIME_KEY => Group0Command::AddClusterTimeKey {
                 key: SealedKey::decode(&mut d)?,

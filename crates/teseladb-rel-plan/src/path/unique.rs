@@ -26,6 +26,7 @@ use crate::info::{Planner, RelId, Relids, RinfoId, RootId};
 use crate::plan::deconstruct::two_args;
 use crate::prep::agg::AggCosts;
 use crate::selfuncs::groups::estimate_num_groups;
+use crate::util::appendinfo::adjust_attrs_multilevel;
 use crate::util::expr::expr_collation;
 use crate::util::opfamily::compatible_hash_operators;
 use crate::util::restrict::sides_match;
@@ -312,10 +313,21 @@ pub fn create_unique_paths(
     if !(sj.semi_can_btree || sj.semi_can_hash) {
         return Ok(None);
     }
-    let Some(Columns { tlist, keys, groups }) = unique_columns(p, root, rel, sj)? else {
-        return Ok(None);
+    let (target, keys, groups) = if let Some(top) = p.st[rel].top_parent {
+        // The same columns as those of the whole table.
+        let Some(of) = p.st[top].unique_rel else { return Ok(None) };
+        let mut target = (*p.st[of].reltarget).clone();
+        for expr in &mut target.exprs {
+            adjust_attrs_multilevel(p, root, expr, rel, top)?;
+        }
+        let of = &p.st[top];
+        (Rc::new(target), of.unique_pathkeys.clone(), of.unique_groupclause.clone())
+    } else {
+        let Some(Columns { tlist, keys, groups }) = unique_columns(p, root, rel, sj)? else {
+            return Ok(None);
+        };
+        (set_target_cost_width(p, root, PathTarget::from_tlist(&tlist))?, keys, groups)
     };
-    let target = set_target_cost_width(p, root, PathTarget::from_tlist(&tlist))?;
     let copy = RelOptInfo {
         reltarget: target,
         pathlist: Vec::new(),

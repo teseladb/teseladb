@@ -17,7 +17,7 @@ use teseladb_rel_nodes::{
 
 use teseladb_rel_txn::xact::block;
 
-use super::{State, tag};
+use super::{State, tag, wait};
 use crate::{notify, portal, prepare};
 
 /// The stage of 031, for the commands that are not of the session.
@@ -266,6 +266,7 @@ pub fn process(
             prepare::deallocate(s, n)?;
         }
         Node::VariableSetStmt(n) => crate::guc::set_statement(s, n, top)?,
+        Node::WaitStmt(n) => wait::wait(s, n, text, top, dest)?,
         Node::VariableShowStmt(n) => crate::guc::show(s, n.name.as_deref(), dest)?,
         Node::AlterSystemStmt(n) => {
             block::prevent_in_transaction_block(s, top, "ALTER SYSTEM")?;

@@ -296,6 +296,8 @@ pub struct NodeConfig {
     /// `--non-voting` (025 FR-080): the node records at start that it holds learner replicas
     /// only.
     pub non_voting: bool,
+    /// `--wait-for-restore` (039 FR-006): the cluster this node founds waits for a backup.
+    pub wait_for_restore: bool,
     /// Bytes of memory the node may use (`--memory-limit`, 012 FR-013), the engine's memory split
     /// evenly between its shards (023 FR-028); `None`: three quarters of the memory the process
     /// has.
@@ -387,6 +389,7 @@ impl Default for NodeConfig {
             data_dir: None,
             tags: Vec::new(),
             non_voting: false,
+            wait_for_restore: false,
             memory_limit: None,
             placement: teseladb_io::engine::Placement::Unpinned,
             files: teseladb_io::engine::DirectIo::Off,
@@ -572,6 +575,8 @@ struct Group0Spec {
     archive: crate::node_versions::ArchiveFlags,
     /// `--non-voting` (025 FR-080).
     non_voting: bool,
+    /// `--wait-for-restore` (039 FR-006).
+    wait_for_restore: bool,
     /// What this node announces of its inference (026 `data-model.md` §12).
     inference: teseladb_meta::embedding_models::NodeInference,
     /// The built-in models of this binary (026 FR-012).
@@ -653,7 +658,7 @@ fn open_data<D: Disk>(spec: &CoreSpec, disk: &mut D) -> Result<DataCore, NodeErr
     let clock = spec.clock.clone();
     let data = DataCore::new(spec.node_id, spec.core, lsm, clock, transfers, spec.split_bytes)
         .with_cores(spec.node_cores);
-    let data = data.with_backups(dir.join("backup"), random_u64(), spec.search.clone());
+    let data = data.with_backups(dir.join("backup"), random_u64());
     let data = data.with_views(spec.views.clone()).with_pressure(spec.pressure.clone());
     Ok(data.with_relocations(dir.join("relocate"), spec.hosting.clone(), spec.shared_files))
 }
@@ -692,6 +697,7 @@ fn build_core<D: Disk>(
             .with_tags(g.tags.clone())
             .with_archive(g.archive)
             .with_non_voting(g.non_voting)
+            .with_wait_for_restore(g.wait_for_restore)
             .with_inference(g.inference.clone())
             .with_builtins(g.builtin_models.clone())
             .with_zone(crate::local_zone::local_zone()),
@@ -1350,6 +1356,7 @@ impl Node {
                             .is_some_and(|a| a.shared.is_some()),
                 },
                 non_voting: cfg.non_voting,
+                wait_for_restore: cfg.wait_for_restore,
                 inference: cfg.inference.clone(),
                 builtin_models: cfg.builtin_models.clone(),
             });

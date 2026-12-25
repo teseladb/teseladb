@@ -29,6 +29,7 @@ use teseladb_rel_parse::analyze::state::ParseState;
 use teseladb_rel_parse::analyze::type_name::{column_def_collation, typename_type};
 use teseladb_rel_plan::util::const_fold::domain_has_constraints;
 use teseladb_rel_plan::util::manip::map_variable_attnos;
+use teseladb_rel_types::datetime::settings;
 
 use super::drop_column::in_partition_key;
 use super::expressions::{assign_to, column_default, expand, ready, var_of};
@@ -74,11 +75,9 @@ fn column_to_change(
     Ok(found)
 }
 
-/// Whether a zone has never been away from UTC, so that a time with zone and one without are the same number.
-fn is_utc(zone: &str) -> bool {
-    let zone = zone.strip_prefix("Etc/").unwrap_or(zone).to_ascii_lowercase();
-    ["utc", "gmt", "uct", "zulu", "universal", "greenwich", "gmt0", "gmt+0", "gmt-0"]
-        .contains(&zone.as_str())
+/// Whether the local time of the session is always that of UTC: `TimestampTimestampTzRequiresRewrite`, the other way.
+fn is_utc(s: &mut Session) -> SqlResult<bool> {
+    Ok(settings(s)?.zone.only_offset() == Some(0))
 }
 
 /// Whether the values change with the type: `ATColumnChangeRequiresRewrite`.
@@ -95,7 +94,7 @@ fn changes_values(s: &mut Session, mut expr: &Node, number: i16) -> SqlResult<bo
             }
             Node::FuncExpr(f)
                 if matches!(f.funcid, F_TIMESTAMPTZ_TIMESTAMP | F_TIMESTAMP_TIMESTAMPTZ)
-                    && s.guc.get("timezone").is_some_and(is_utc) =>
+                    && is_utc(s)? =>
             {
                 f.args.first()
             }
@@ -142,7 +141,7 @@ fn queue_value(
     };
     assign_expr_collations(s, &ParseState::default(), &mut expr)?;
     let expr = expand(s, of, expr)?;
-    let expr = ready(s, expr)?;
+    let expr = ready(s, expr, of.oid)?;
     if changes_values(s, &expr, old.attnum)? {
         work.tables[at].rewrite |= reason::COLUMN;
     }

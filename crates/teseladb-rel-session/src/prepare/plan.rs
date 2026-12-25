@@ -8,7 +8,7 @@ use teseladb_rel_core::{Oid, Session, SqlError, SqlResult, TupleDesc, states};
 use teseladb_rel_nodes::pipeline::{ParamTypes, Params, Pipeline};
 use teseladb_rel_nodes::typing;
 use teseladb_rel_nodes::{CmdType, Node, PlannedStmt, PlannedStmtOrigin, Query, RawStmt};
-use teseladb_rel_plan::cache::{Choice, Stamp, is_for_role, is_transient};
+use teseladb_rel_plan::cache::{Choice, Stamp, is_for_role, is_transient, locks};
 
 use crate::dispatch::{tag, utility};
 use crate::node::activity;
@@ -101,7 +101,14 @@ impl Source {
         self.choice.uses()
     }
 
-    /// Its queries, made again if something they depend on changed.
+    /// Whether what was made with the queries is good once it has some locks. If it is not, it has let go of them.
+    fn holds(&self, s: &mut Session, locks: &[(Oid, i32)]) -> SqlResult<bool> {
+        let by_role = self.queries.borrow().iter().any(|q| q.has_row_security);
+        let made = self.made.borrow().clone();
+        made.map_or(Ok(false), |made| locks::hold(s, locks, &made, by_role))
+    }
+
+    /// Its queries, with their tables locked, made again if something they depend on changed.
     pub fn queries(&self, s: &mut Session) -> SqlResult<Rc<[Query]>> {
         let Some(raw) = self.raw.as_ref().filter(|_| self.analyzed) else {
             return Ok(self.queries.borrow().clone());
@@ -109,7 +116,10 @@ impl Source {
         let by_role = self.queries.borrow().iter().any(|q| q.has_row_security);
         let made = self.made.borrow().clone();
         if made.map_or(Ok(false), |made| made.is_current(s, by_role))? {
-            return Ok(self.queries.borrow().clone());
+            let kept = self.queries.borrow().clone();
+            if self.holds(s, &locks::of_queries(&kept))? {
+                return Ok(kept);
+            }
         }
         let made = Rc::new(Stamp::now(s)?);
         self.generic.take();
@@ -137,14 +147,21 @@ impl Source {
     }
 
     fn choose(&self, s: &mut Session, params: &Params) -> SqlResult<Plans> {
-        let queries = self.queries(s)?;
+        let mut queries = self.queries(s)?;
         if !self.is_custom(s, params) {
             let user = s.user;
             // One made for a role is of that role only.
             let fits = |(plans, role): &(Plans, Oid)| is_for_role(plans, *role, user);
-            let kept = self.generic.borrow().clone().filter(fits);
+            let mut kept = self.generic.borrow().clone().filter(fits).map(|kept| kept.0);
+            if let Some(plans) = &kept
+                && self.analyzed
+                && !self.holds(s, &locks::of_plans(plans))?
+            {
+                queries = self.queries(s)?;
+                kept = None;
+            }
             let plans = match kept {
-                Some((plans, _)) => plans,
+                Some(plans) => plans,
                 None => {
                     let origin = PlannedStmtOrigin::PlanStmtCacheGeneric;
                     let plans = plan(s, &queries, self.options, None, origin)?;

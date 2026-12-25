@@ -637,32 +637,6 @@ fn modify_plan(
     Ok(node.into())
 }
 
-/// `ExecSupportsBackwardScan`: whether a plan can go back to the rows it gave.
-pub fn supports_backward(node: &Node) -> bool {
-    let below = |plan: &Plan| plan.lefttree.as_ref().is_some_and(supports_backward);
-    if node.plan().is_some_and(|plan| plan.parallel_aware) {
-        // The others would not go back with it.
-        return false;
-    }
-    match node {
-        Node::ResultPlan(n) => below(&n.plan),
-        Node::LockRows(n) => below(&n.plan),
-        Node::Limit(n) => below(&n.plan),
-        Node::SubqueryScan(n) => n.subplan.as_ref().is_some_and(supports_backward),
-        Node::Append(n) => n.nasyncplans == 0 && n.appendplans.iter().all(supports_backward),
-        Node::SeqScan(_)
-        | Node::TidScan(_)
-        | Node::FunctionScan(_)
-        | Node::CteScan(_)
-        | Node::IndexScan(_)
-        | Node::IndexOnlyScan(_)
-        | Node::ValuesScan(_)
-        | Node::Material(_)
-        | Node::Sort(_) => true,
-        _ => false,
-    }
-}
-
 /// `materialize_finished_plan`: keeps the rows of a plan so that they can be read again.
 pub fn materialize_finished(s: &Session, mut sub: Node) -> SqlResult<Node> {
     let below = base(&mut sub)?;

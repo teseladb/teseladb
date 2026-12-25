@@ -176,6 +176,15 @@ pub(super) fn find_or_make(s: &mut Session, name: &str) -> SqlResult<Variable> {
     Ok(variable)
 }
 
+/// What the variables of the table are before anybody changes them, for whoever reads them. Those that are worked out when
+/// a session starts have nothing until then.
+pub(crate) fn boot_values() -> HashMap<Rc<str>, Rc<str>> {
+    const WORKED_OUT: [&str; 4] =
+        ["client_encoding", "data_checksums", "max_stack_depth", "server_encoding"];
+    let all = VARIABLES.iter().filter(|v| !WORKED_OUT.contains(&&*v.name));
+    all.filter_map(|v| Some((Rc::from(v.name.to_ascii_lowercase()), value::boot(v)?))).collect()
+}
+
 fn boot(variable: &Variable) -> Held {
     Held {
         value: value::boot(variable),

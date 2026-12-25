@@ -379,7 +379,11 @@ impl Port for Wire {
     }
     fn settings(&self, _: Moment) -> Vec<(String, String)> {
         // The regression tests of the reference prepare transactions.
-        vec![("max_prepared_transactions".to_owned(), "10".to_owned())]
+        let mut settings = vec![("max_prepared_transactions".to_owned(), "10".to_owned())];
+        // Those given to the node after its port.
+        let given = std::env::args().skip(2);
+        settings.extend(given.filter_map(|a| a.split_once('=').map(|(n, v)| (n.into(), v.into()))));
+        settings
     }
     fn settings_version(&self) -> u64 {
         0

@@ -16,6 +16,8 @@ pub mod expressions;
 mod flat_rtable;
 pub mod foreign_keys;
 pub mod group_columns;
+pub mod group_conflicts;
+pub(crate) mod group_parts;
 pub mod grouping;
 pub mod grouping_sets;
 #[cfg(test)]
@@ -30,6 +32,7 @@ pub mod planmain;
 pub mod planner;
 mod presorted;
 pub mod refs;
+pub mod reparam;
 pub mod row_marks;
 pub mod self_joins;
 pub mod set_functions;

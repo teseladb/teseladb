@@ -35,8 +35,15 @@ pub(crate) fn current(s: &mut Session) -> SqlResult<TempState> {
     Ok(s.slot::<Slot>().0)
 }
 
+/// Says that the transaction has to do with temporary objects, which is why it cannot be prepared.
+pub fn note_temp_access(s: &mut Session) {
+    let text = "cannot PREPARE a transaction that has operated on temporary objects";
+    s.txn().cannot_prepare(s, SqlError::unsupported(text));
+}
+
 /// The temporary schemas of the session, made if it has none.
 pub fn access_temp_namespace(s: &mut Session) -> SqlResult<TempState> {
+    note_temp_access(s);
     let state = current(s)?;
     if state.schema.is_valid() {
         return Ok(state);

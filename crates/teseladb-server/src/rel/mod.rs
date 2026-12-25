@@ -13,15 +13,18 @@ mod network;
 mod outside;
 mod peers;
 mod ranges;
+pub mod requests;
+pub(crate) mod roles;
 mod side;
 mod site;
 
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use teseladb_io::engine::wait;
+use teseladb_rel_core::{SqlError, states};
 use teseladb_rel_session::channel::Stop;
 use teseladb_rel_session::node::leases::TABLE;
 use teseladb_rel_session::node::shared::Settings;
@@ -56,6 +59,11 @@ fn random<const N: usize>() -> [u8; N] {
         wait::sleep(Duration::from_millis(10));
     }
     bytes
+}
+
+/// What the sessions of the node do and did, as `/metrics` writes it; `None` on a node without the port of SQL.
+pub(crate) fn metrics() -> Option<String> {
+    side::here().map(|side| side.node.sessions().metrics())
 }
 
 /// How the node reaches a session of one of its shards.
@@ -111,12 +119,16 @@ pub struct RelNode {
     rules: Published<Vec<Rule>>,
     /// Whether the cluster is made and the node takes connections.
     ready: AtomicBool,
+    /// The cluster waits for a backup (039 FR-006).
+    waits: AtomicBool,
     /// Whether the node has the locks that every node has, which it does only while it is there for the others.
     knows: AtomicBool,
     there_until: AtomicI64,
     /// How many of its shards wait for numbers for their transactions.
     reserving: AtomicUsize,
     stopping: AtomicBool,
+    /// How many workers of subscriptions it started.
+    workers: AtomicU64,
     /// When it started, and when its settings were read.
     started_at: i64,
     loaded_at: AtomicI64,
@@ -176,10 +188,12 @@ impl RelNode {
             reloaded: Published::default(),
             rules: Published::new(rules),
             ready: AtomicBool::new(false),
+            waits: AtomicBool::new(false),
             knows: AtomicBool::new(false),
             there_until: AtomicI64::new(i64::MIN),
             reserving: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
+            workers: AtomicU64::new(0),
             started_at: now(),
             loaded_at: AtomicI64::new(now()),
         })
@@ -196,6 +210,24 @@ impl RelNode {
 
     fn knows_locks(&self) -> bool {
         self.knows.load(Ordering::Acquire) && now() < self.there_until.load(Ordering::Acquire)
+    }
+
+    /// Why the node takes no session now, if it does not.
+    fn refusal(&self) -> Option<SqlError> {
+        if self.is_stopping() || self.state.closed() {
+            let message = "the database system is shutting down";
+            return Some(listener::fatal(states::CANNOT_CONNECT_NOW, message));
+        }
+        if !self.ready.load(Ordering::Acquire) {
+            let message = match self.waits.load(Ordering::Acquire) {
+                true => "the database system is waiting for a backup to be restored",
+                false => "the database system is starting up",
+            };
+            return Some(listener::fatal(states::CANNOT_CONNECT_NOW, message));
+        }
+        (self.open.load(Ordering::Acquire) > self.max).then(|| {
+            listener::fatal(states::TOO_MANY_CONNECTIONS, "sorry, too many clients already")
+        })
     }
 
     fn is_reserving(&self) -> bool {

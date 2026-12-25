@@ -9,13 +9,14 @@ use teseladb_rel_nodes::{
     AppendRelInfo, CoercionForm, Node, NullTest, NullTestType, OpExpr, RelabelType,
 };
 
+use super::ec_join::classes_of;
 use crate::info::clause::{EquivalenceClass, EquivalenceMember, PathKey};
 use crate::info::target::entry;
 use crate::info::{EcId, EmId, JdId, Planner, RelId, Relids, RinfoId, RootId, Seen};
 use crate::plan::initsplan::{
     ALL_VARS, add_vars_to_targetlist, distribute_to_rels, process_implied,
 };
-use crate::util::appendinfo::{adjust_attrs, adjust_attrs_multilevel};
+use crate::util::appendinfo::{adjust_attrs, adjust_attrs_multilevel, child_relids_multilevel};
 use crate::util::catalog::{func_leakproof, func_strict, opcode, set_opfuncid};
 use crate::util::clauses::{
     contain_agg_clause, contain_volatile_functions, contain_window_function,
@@ -290,6 +291,93 @@ pub fn add_child_equivalences(
             let new = p.st.add_em(new);
             p.st[ec].childmembers.entry(relid).or_default().push(new);
             p.st[child].eclass_indexes.insert(place);
+        }
+    }
+    Ok(())
+}
+
+/// `add_child_join_rel_equivalences`: the members that are of several relations of a join, for a part of it.
+pub fn add_child_join_equivalences(
+    p: &mut Planner<'_>,
+    root: RootId,
+    infos: &[Rc<AppendRelInfo>],
+    parent: RelId,
+    child: RelId,
+) -> SqlResult<()> {
+    let (relids, of_top) = (p.st[child].relids.clone(), p.st[child].top_parent_relids.clone());
+    let first = relids.iter().next().unwrap_or_default();
+    let top = p.st[child].top_parent.unwrap_or(parent);
+    let is_child = p.st[parent].is_other();
+    for place in classes_of(p.st, root, &of_top).iter() {
+        let ec = p.st[root].eq_classes[place];
+        if p.st[ec].has_volatile {
+            continue;
+        }
+        for em in p.st[ec].members.clone() {
+            let member = p.st[em].clone();
+            // Those of one relation were added with it.
+            let several = member.relids.len() > 1 && member.relids.is_subset(&of_top);
+            if member.is_const || !several {
+                continue;
+            }
+            let mut expr = member.expr.clone();
+            if is_child {
+                adjust_attrs_multilevel(p, root, &mut expr, child, top)?;
+            } else {
+                adjust_attrs(p, root, infos, &mut expr)?;
+            }
+            let new = EquivalenceMember {
+                expr,
+                relids: relids.clone(),
+                is_child: true,
+                parent: Some(em),
+                ..member
+            };
+            let new = p.st.add_em(new);
+            p.st[ec].childmembers.entry(first).or_default().push(new);
+        }
+    }
+    Ok(())
+}
+
+/// `add_child_rel_pathkey_equivalences`: the members of the classes of an order for a child, when they were not needed before.
+pub fn add_child_key_equivalences(
+    p: &mut Planner<'_>,
+    root: RootId,
+    child: RelId,
+    keys: &[PathKey],
+) -> SqlResult<()> {
+    let (relids, of_top) = (p.st[child].relids.clone(), p.st[child].top_parent_relids.clone());
+    let Some(top) = p.st[child].top_parent else { return Ok(()) };
+    for ec in keys.iter().map(|key| key.ec) {
+        if p.st[ec].has_volatile {
+            continue;
+        }
+        for em in p.st[ec].members.clone() {
+            let member = p.st[em].clone();
+            if member.is_const || !member.relids.is_subset(&of_top) {
+                continue;
+            }
+            let is_known = members_for(p, ec, &relids).into_iter().any(|known| {
+                let known = &p.st[known];
+                known.parent == Some(em) && known.relids.is_subset(&relids)
+            });
+            if is_known {
+                continue;
+            }
+            let new_relids = child_relids_multilevel(p.st, root, &member.relids, child, top)?;
+            let Some(first) = new_relids.difference(&of_top).iter().next() else { continue };
+            let mut expr = member.expr.clone();
+            adjust_attrs_multilevel(p, root, &mut expr, child, top)?;
+            let new = EquivalenceMember {
+                expr,
+                relids: new_relids,
+                is_child: true,
+                parent: Some(em),
+                ..member
+            };
+            let new = p.st.add_em(new);
+            p.st[ec].childmembers.entry(first).or_default().push(new);
         }
     }
     Ok(())

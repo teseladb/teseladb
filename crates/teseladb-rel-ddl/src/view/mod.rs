@@ -16,6 +16,7 @@ use teseladb_rel_core::ids::pg_attribute::ATTRELID;
 use teseladb_rel_core::ids::pg_class::*;
 use teseladb_rel_core::table_use::check_not_in_use;
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult, states};
+use teseladb_rel_lang::event_trigger::{alter_table_change, alter_table_relation};
 use teseladb_rel_nodes::definitions::{Definitions, RuleDefinition};
 use teseladb_rel_nodes::pipeline::{ParamTypes, Pipeline};
 use teseladb_rel_nodes::typing::{describe, need, target};
@@ -183,6 +184,7 @@ fn define_view(
         store_query(s, view, query, replace)?;
         return Ok(view);
     }
+    alter_table_relation(s, existing);
     let form = class(s, existing)?;
     if form.relkind != RELKIND_VIEW {
         let text = format!("\"{}\" is not a view", form.relname);
@@ -206,6 +208,8 @@ fn define_view(
     reloptions::check_view(s, &options)?;
     let form = class(s, existing)?;
     save(s, &PgClass { reloptions: (!options.is_empty()).then_some(options), ..form })?;
+    // The options are always written again, as a step of ALTER TABLE.
+    alter_table_change(s);
     let own = ObjectAddress::new(PgClass::CATALOG, existing);
     record_on_current_extension(s, own, true)?;
     increment(s)?;

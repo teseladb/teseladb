@@ -196,14 +196,20 @@ fn a_lease_that_ended_is_not_renewed() {
 }
 
 #[test]
-fn a_statement_that_waits_for_a_table_goes_on_at_the_newest_version() {
+fn a_statement_that_waits_for_another_goes_on_at_the_newest_version() {
     let (mut kit, mut other) = (kit(), kit());
     let (a, b) = two();
     let t = &mut other.session;
+    let b = Rc::new(b);
+    let counts = b.clone();
+    t.slot::<SchemaInUse>().free = Some(Rc::new(move |versions| counts.free(versions)));
     b.start(t);
     let first = b.acquire(t, DB).unwrap();
+    assert!(b.is_newest(t));
     a.change(&mut kit.session, DB, false).unwrap();
-    b.let_go(t).unwrap();
+    // It learns of it with the next lock it gets, if it does not have to wait.
+    assert!(!b.is_newest(t));
+    t.slot::<SchemaInUse>().let_go();
     b.check(t).unwrap();
     assert_eq!(b.acquire(t, DB).unwrap(), first + 1);
     let before = kit.clock.get();

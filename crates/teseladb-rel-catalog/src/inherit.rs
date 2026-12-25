@@ -5,6 +5,7 @@ use teseladb_rel_core::ids::{pg_class, pg_inherits as inh, pg_partitioned_table 
 use teseladb_rel_core::services::WaitPolicy;
 use teseladb_rel_core::{CacheId, Datum, HashMap, HashSet, Oid, Session, SqlError, SqlResult};
 use teseladb_rel_core::{result_type, states};
+use teseladb_rel_nodes::partition::detach_is_seen;
 
 use crate::forms::{Form, PgInherits, PgPartitionedTable};
 use crate::lsyscache::{get_class, get_rel_relispartition, get_typ_typrelid};
@@ -39,7 +40,7 @@ pub fn parents(s: &mut Session, relation: Oid) -> SqlResult<Vec<PgInherits>> {
 }
 
 /// The relations made from another, by identifier, each locked in `mode`. A partition that is being detached is left out
-/// if `omit_detached`.
+/// if `omit_detached` and the snapshot in use sees it.
 pub fn children(
     s: &mut Session,
     parent: Oid,
@@ -49,9 +50,12 @@ pub fn children(
     if !has_subclass(s, parent)? {
         return Ok(Vec::new());
     }
-    let mut found = rows(s, inh::INHPARENT, parent)?;
-    found.retain(|r| !(omit_detached && r.inhdetachpending));
-    let mut found: Vec<Oid> = found.iter().map(|r| r.inhrelid).collect();
+    let mut found = Vec::new();
+    for row in rows(s, inh::INHPARENT, parent)? {
+        if !(omit_detached && row.inhdetachpending && detach_is_seen(s, row.inhrelid)?) {
+            found.push(row.inhrelid);
+        }
+    }
     found.sort_unstable();
     if mode == NO_LOCK {
         return Ok(found);

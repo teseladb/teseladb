@@ -35,3 +35,8 @@ create table searched (id int primary key, body text);
 insert into searched select i, 'text ' || i from generate_series(1, 5000) i;
 create index searched_body on searched using tesela_search (body);
 vacuum (analyze) near, few, searched;
+create function tesela_score(searched) returns int language internal stable strict parallel restricted as 'hash_record';
+create table searched_few (id int primary key, body text, place int);
+insert into searched_few select i, 'text ' || i, i from generate_series(1, 20) i;
+create index searched_few_body on searched_few using tesela_search (body);
+vacuum (analyze) searched_few;

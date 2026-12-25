@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use teseladb_rel_core::ids::{pg_constraint, pg_namespace, pg_type};
 use teseladb_rel_core::{CacheId, HashMap, Oid, Session, SqlError, SqlResult, states};
+use teseladb_rel_nodes::pipeline::Pipeline;
 use teseladb_rel_nodes::{Node, from_text};
 
 use super::compile::Compiler;
@@ -70,7 +71,8 @@ pub(crate) fn constraints(s: &mut Session, domain: Oid) -> SqlResult<Rc<Constrai
             };
             let condition = from_text::<Node>(condition.as_str()?)
                 .map_err(|e| SqlError::internal(format!("constraint \"{name}\": {e:?}")))?;
-            level.push((name, condition));
+            let prepare = s.slot::<Pipeline>().prepare;
+            level.push((name, prepare(s, condition)?));
         }
         // They are tested in the order of their names.
         level.sort_by(|a, b| a.0.cmp(&b.0));

@@ -8,7 +8,7 @@ use teseladb_rel_core::{Session, SqlResult};
 
 use teseladb_rel_nodes::instrument::{SortMethod, SortReport, Space};
 
-use super::key::{Entry, SortKeys};
+use super::key::{Entry, Order, SortKeys};
 use super::{Heap, quick, radix};
 use crate::rows::{Reader, RowFile, RowStore, step, work_mem};
 use crate::state::Slot;
@@ -41,6 +41,8 @@ struct Merge {
 /// Puts rows in order.
 pub(crate) struct Sorter {
     keys: SortKeys,
+    /// What the keys are made of, until the first rows come.
+    order: Option<Order>,
     /// Only this many of the first ones are wanted.
     bound: Option<usize>,
     entries: Vec<Entry>,
@@ -102,6 +104,7 @@ impl Sorter {
     pub fn new(keys: SortKeys) -> Sorter {
         Sorter {
             keys,
+            order: None,
             bound: None,
             entries: Vec::new(),
             used: 0,
@@ -113,11 +116,25 @@ impl Sorter {
         }
     }
 
+    /// Sorts by some columns of a plan. An operator without a function to compare fails with the first rows, as in the
+    /// reference, and not for who only looks at the plan.
+    pub fn by(order: Order) -> Sorter {
+        Sorter { order: Some(order), ..Sorter::new(SortKeys::default()) }
+    }
+
+    fn ready(&mut self, s: &mut Session) -> SqlResult<()> {
+        if let Some(order) = &self.order {
+            self.keys = order.keys(s)?;
+            self.order = None;
+        }
+        Ok(())
+    }
+
     /// Forgets the rows, to sort others of which only the first `bound` may be wanted.
     pub fn restart(&mut self, bound: Option<u64>) {
         let bound = bound.filter(|b| *b <= i32::MAX as u64 / 2).map(|b| b as usize);
         let keys = std::mem::take(&mut self.keys);
-        *self = Sorter { bound, ..Sorter::new(keys) };
+        *self = Sorter { bound, order: self.order.take(), ..Sorter::new(keys) };
     }
 
     /// How the rows were sorted and what they took.
@@ -138,6 +155,7 @@ impl Sorter {
     }
 
     pub fn push(&mut self, s: &mut Session, slot: Slot) -> SqlResult<()> {
+        self.ready(s)?;
         let size = slot.size();
         let entry = self.keys.entry(slot)?;
         if let Some(heap) = &mut self.first {
@@ -208,6 +226,7 @@ impl Sorter {
 
     /// Puts in order the rows given.
     pub fn finish(&mut self, s: &mut Session) -> SqlResult<()> {
+        self.ready(s)?;
         if let Some(mut heap) = self.first.take() {
             let keys = &mut self.keys;
             while let Some(entry) = heap.pop(&mut |a, b| keys.entries(s, b, a))? {

@@ -1,9 +1,10 @@
-//! The conditions an index answers, from those of the plan. Translated from ExecIndexBuildScanKeys of
-//! executor/nodeIndexscan.c of the reference (see NOTICE).
+//! The conditions an index answers, from those of the plan. Translated from ExecIndexBuildScanKeys, ExecIndexEvalArrayKeys and
+//! ExecIndexAdvanceArrayKeys of executor/nodeIndexscan.c of the reference (see NOTICE).
 
 use std::rc::Rc;
 
 use teseladb_rel_core::array::Array;
+use teseladb_rel_core::ids::pg_am::BTREE_AM_OID;
 use teseladb_rel_core::services::ScanKey;
 use teseladb_rel_core::{Datum, Oid, Relation, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::{CompareType, INDEX_VAR, Node, NullTestType, RowCompareExpr};
@@ -33,6 +34,8 @@ pub(super) struct IndexKeys {
     keys: Vec<Key>,
     /// Whether the index gives rows that do not meet the condition: it knows the first column of a comparison of rows only.
     pub loose: bool,
+    /// Whether the index takes a list of values in one search (`amsearcharray`), as only a tree of ordered keys does.
+    lists: bool,
 }
 
 fn without_label(node: &Node) -> SqlResult<&Node> {
@@ -196,7 +199,8 @@ impl IndexKeys {
         let builder = Builder { env: Env::new(es), index, ordering };
         let keys = quals.iter().map(|q| builder.key(s, q)).collect::<SqlResult<_>>()?;
         let loose = quals.iter().any(|q| matches!(q, Node::RowCompareExpr(_)));
-        Ok(IndexKeys { keys, loose })
+        let lists = index.index.as_ref().is_some_and(|i| i.method == BTREE_AM_OID);
+        Ok(IndexKeys { keys, loose, lists })
     }
 
     /// Whether some condition changes with the parameters.
@@ -206,6 +210,17 @@ impl IndexKeys {
 
     /// The conditions with their values; `None` when no row can meet them, as nothing is equal to a null.
     pub fn values(&mut self, s: &mut Session, es: &Rc<EState>) -> SqlResult<Option<Vec<ScanKey>>> {
+        let (values, possible) = self.worked_out(s, es)?;
+        Ok(possible.then_some(values))
+    }
+
+    /// The operators of an order with their values. One to a null is the same for every row, and the others still count.
+    pub fn order(&mut self, s: &mut Session, es: &Rc<EState>) -> SqlResult<Vec<ScanKey>> {
+        Ok(self.worked_out(s, es)?.0)
+    }
+
+    /// The keys with their values, and whether those that need one have it.
+    fn worked_out(&mut self, s: &mut Session, es: &Rc<EState>) -> SqlResult<(Vec<ScanKey>, bool)> {
         let cx = Context::new(es);
         let mut values = Vec::with_capacity(self.keys.len());
         let mut possible = true;
@@ -225,7 +240,32 @@ impl IndexKeys {
             possible &= value.is_some();
             values.push(ScanKey { argument: value, ..key.key.clone() });
         }
-        Ok(possible.then_some(values))
+        Ok((values, possible))
+    }
+
+    /// The conditions of each search that finds all the rows: one with each value of a list, if the index does not take lists.
+    /// The last list changes the soonest.
+    pub fn searches(&mut self, s: &mut Session, es: &Rc<EState>) -> SqlResult<Vec<Vec<ScanKey>>> {
+        let Some(keys) = self.values(s, es)? else { return Ok(Vec::new()) };
+        if self.lists || !keys.iter().any(|k| k.any_of) {
+            return Ok(vec![keys]);
+        }
+        let mut searches = vec![Vec::with_capacity(keys.len())];
+        for key in keys {
+            let one = |argument| ScanKey { argument, any_of: false, ..key.clone() };
+            let each = match &key.argument {
+                Some(list) if key.any_of => {
+                    let layout = s.type_info(key.subtype)?.layout;
+                    Array::from_datum(list, layout)?.values.into_iter().map(one).collect()
+                }
+                _ => vec![key],
+            };
+            let with = |search: &Vec<ScanKey>, key: &ScanKey| {
+                [&search[..], std::slice::from_ref(key)].concat()
+            };
+            searches = searches.iter().flat_map(|l| each.iter().map(move |k| with(l, k))).collect();
+        }
+        Ok(searches)
     }
 }
 

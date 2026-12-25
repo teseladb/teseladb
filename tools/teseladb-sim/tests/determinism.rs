@@ -45,8 +45,8 @@ fn replay_stops_at_the_event_and_keeps_the_prefix() {
 /// Runs that should give one trace: SC-001 asks for a hundred.
 const RUNS: usize = 100;
 
-/// The arguments of the runs: every workload, seed 7, heavy faults.
-const ALL: [&str; 8] = ["--seed", "7", "--plan", "heavy", "--sim-time", "8s", "--workload", "all"];
+/// The arguments of the runs: every workload, seed 7, heavy faults, for as long as `online-ddl` takes to make its indexes.
+const ALL: [&str; 8] = ["--seed", "7", "--plan", "heavy", "--sim-time", "12s", "--workload", "all"];
 
 /// The traces of `runs` separate processes of the simulator at `bin` with `args`, each one the
 /// traces of its workloads in order; `between` runs before each process. The processes run a

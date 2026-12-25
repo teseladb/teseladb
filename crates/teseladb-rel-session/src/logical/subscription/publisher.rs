@@ -37,6 +37,15 @@ const UNSAFE: [&str; 6] = [
     "sslkeylogfile",
 ];
 
+/// What becomes of the snapshot of a slot that is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotSnapshot {
+    /// Nobody uses it.
+    Nothing,
+    /// The transaction in course there reads with it.
+    Use,
+}
+
 /// What a statement gave there.
 #[derive(Debug)]
 pub(crate) enum Gave {
@@ -64,6 +73,8 @@ impl Gave {
 /// A connection to a publisher.
 pub(crate) struct Publisher {
     pub link: Box<dyn Remote>,
+    /// Whether it ended the copy or the stream that it was giving.
+    pub ended: bool,
 }
 
 fn prohibited(detail: &str) -> SqlError {
@@ -127,7 +138,7 @@ impl Publisher {
                 "Target server's authentication method must be changed, or set password_required=false in the subscription parameters.",
             ));
         }
-        let mut publisher = Publisher { link };
+        let mut publisher = Publisher { link, ended: false };
         match publisher.run(s, SECURE_PATH)? {
             Gave::Rows(_) => Ok(Ok(publisher)),
             Gave::Failed(_, why) => Ok(Err(format!("could not clear search path: {why}"))),
@@ -160,6 +171,7 @@ impl Publisher {
 
     /// Runs a statement: `walrcv_exec`. After several, it is what the last one gave.
     pub fn run(&mut self, s: &mut Session, text: &str) -> SqlResult<Gave> {
+        self.ended = false;
         self.link.send(s, Request::Query(text))?;
         self.answer(s)
     }
@@ -197,12 +209,18 @@ impl Publisher {
         name: &str,
         two_phase: bool,
         failover: bool,
+        snapshot: SlotSnapshot,
     ) -> SqlResult<Lsn> {
         let modern = self.link.version() >= OPTIONS_IN_PARENTHESES;
         let mut options = Vec::new();
         options.extend(two_phase.then_some("TWO_PHASE"));
         options.extend(failover.then_some("FAILOVER"));
-        options.push(if modern { "SNAPSHOT 'nothing'" } else { "NOEXPORT_SNAPSHOT" });
+        options.push(match (snapshot, modern) {
+            (SlotSnapshot::Nothing, true) => "SNAPSHOT 'nothing'",
+            (SlotSnapshot::Nothing, false) => "NOEXPORT_SNAPSHOT",
+            (SlotSnapshot::Use, true) => "SNAPSHOT 'use'",
+            (SlotSnapshot::Use, false) => "USE_SNAPSHOT",
+        });
         let options = if modern { format!("({})", options.join(", ")) } else { options.join(" ") };
         let command =
             format!("CREATE_REPLICATION_SLOT {} LOGICAL pgoutput {options}", quoted(name));

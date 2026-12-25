@@ -247,7 +247,7 @@ fn fire_each(s: &mut Session, trigger: &Rc<Trigger>, table: &Rc<Relation>) -> Sq
     let mut scan = s.store().scan(s, table, ScanSpec::default())?;
     while let Some(found) = scan.next(s, Direction::Forward)? {
         s.check()?;
-        *s.slot::<TriggerPlaces>() = TriggerPlaces { old: Some(found.id), new: None };
+        *s.slot::<TriggerPlaces>() = TriggerPlaces { old: None, new: Some(found.id) };
         let data = TriggerData {
             op: TriggerOp::Insert,
             when: TriggerWhen::After,

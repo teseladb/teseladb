@@ -46,3 +46,15 @@ update made_parts set b = twice where a = 7
 select twice from (select twice, a from made union all select twice, a from made_parts) u where twice < 8
 %%
 select kept from made where kept = 5
+%%
+select * from made_fixed t group by grouping sets (a, b, c, d, e, f) having c = 20
+%%
+select c, count(*) from made_fixed group by grouping sets (c, ()) having c = 20
+%%
+select a, c from made_fixed group by a, c having c = 20
+%%
+select b, d from made_fixed group by rollup (b, d) having d > 1 and b < 7
+%%
+select a, c from (select id as a, 10 + 10 as c from small) q group by grouping sets (a, c) having c = 20
+%%
+select a, c from (select id as a, v + 1 as c from small) q group by grouping sets (a, c) having c = 20 and a < 5

@@ -20,9 +20,10 @@ use crate::lsyscache::{
 };
 use crate::namespace::{
     FunctionSearch, Lookup, by_name, function_candidates, get_namespace_oid, is_visible,
-    lookup_explicit_namespace, name_list_to_string, operator_by_types, operator_candidates,
-    qualified_name, range_var, range_var_relid, split_identifiers,
+    name_list_to_string, operator_by_types, operator_candidates, range_var, range_var_relid,
+    split_identifiers,
 };
+use crate::object::address::is_lost;
 use crate::object::{oid_by_name, property};
 
 /// How many arguments a function can have.
@@ -96,11 +97,7 @@ pub fn parse_type_string(s: &mut Session, text: &str, soft: bool) -> Soft<(Oid, 
     if name.setof {
         return refuse(states::SYNTAX_ERROR, format!("invalid type name \"{text}\""));
     }
-    let lost = soft
-        && match qualified_name(s, &name.names)?.schema {
-            Some(schema) => !lookup_explicit_namespace(s, &schema, true)?.is_valid(),
-            None => false,
-        };
+    let lost = soft && is_lost(s, &name)?;
     let found = if lost { None } else { (stages.find_type)(s, &name)? };
     let Some((oid, typmod)) = found else {
         let text = format!("type \"{}\" does not exist", (stages.type_text)(&name));

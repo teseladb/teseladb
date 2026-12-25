@@ -1,7 +1,5 @@
-//! The statements and their statistics. Each core has a table with those it ran, so that no statement waits for another
-//! core; whoever reads puts the tables together.
-
-use std::rc::Rc;
+//! The statements and their statistics. Each node has a table with those its sessions ran, and whoever reads puts the
+//! tables together.
 
 use teseladb_rel_core::usage::{BlockUsage, Usage};
 use teseladb_rel_core::{HashMap, Oid};
@@ -115,7 +113,7 @@ pub struct Done {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     /// Its text, with its constants replaced.
-    pub text: Rc<str>,
+    pub text: Box<str>,
     /// How long its plans took.
     pub plans: Times,
     /// How long its runs took.
@@ -187,7 +185,7 @@ pub struct Reset {
     pub all: bool,
 }
 
-/// The statements that a core ran, or those of several cores together.
+/// The statements that a session or a node ran, or those of several nodes together.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Statements {
     entries: HashMap<Key, Entry>,
@@ -197,6 +195,9 @@ pub struct Statements {
     /// Since when it counts, in microseconds since 2000.
     pub since: i64,
 }
+
+// Its numbers come from times and counts: none of them is not a number.
+impl Eq for Statements {}
 
 impl Statements {
     /// An empty table, from a moment on.
@@ -215,7 +216,7 @@ impl Statements {
     }
 
     /// Adds a statement whose first run has not ended, if it is not there, so that its text is kept.
-    pub fn expect(&mut self, key: Key, text: impl FnOnce() -> Rc<str>, max: usize, now: i64) {
+    pub fn expect(&mut self, key: Key, text: impl FnOnce() -> Box<str>, max: usize, now: i64) {
         if !self.has(&key) {
             let score = self.make_room(max).unwrap_or(self.median);
             self.entries.insert(key, Entry::new(text(), score, now));
@@ -226,7 +227,7 @@ impl Statements {
     pub fn add(
         &mut self,
         key: Key,
-        text: impl FnOnce() -> Rc<str>,
+        text: impl FnOnce() -> Box<str>,
         (stage, done): (Stage, &Done),
         max: usize,
         now: i64,
@@ -303,7 +304,19 @@ impl Statements {
         }
     }
 
-    /// Its bytes, for another core or to keep them while the server is stopped.
+    /// Adds what a session ran since the last time, with room for no more than `max` statements.
+    pub fn absorb(&mut self, ran: Statements, max: usize) {
+        for (key, entry) in ran.entries {
+            if let Some(own) = self.entries.get_mut(&key) {
+                own.join(&entry);
+            } else {
+                self.make_room(max);
+                self.entries.insert(key, entry);
+            }
+        }
+    }
+
+    /// Its bytes, for another node or to keep them while the server is stopped.
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Encoder::new();
         e.u8(FORMAT).u64(self.median.to_bits()).u64(self.left).i64(self.since);
@@ -343,7 +356,7 @@ impl Statements {
         for _ in 0..d.var()? {
             let (user, database) = (Oid(d.u32()?), Oid(d.u32()?));
             let key = Key { user, database, query: d.i64()?, top: d.bool()? };
-            let text = Rc::from(d.str()?);
+            let text = Box::from(d.str()?);
             let (plans, runs) = (get_times(&mut d)?, get_times(&mut d)?);
             let (rows, generic, custom) = (d.u64()?, d.u64()?, d.u64()?);
             let usage = get_usage(&mut d)?;
@@ -359,7 +372,7 @@ impl Statements {
 }
 
 impl Entry {
-    fn new(text: Rc<str>, score: f64, now: i64) -> Entry {
+    fn new(text: Box<str>, score: f64, now: i64) -> Entry {
         Entry {
             text,
             plans: Times::default(),

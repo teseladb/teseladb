@@ -83,6 +83,7 @@ fn statement(
         s.txn().command_counter_increment(s)?;
         channel.unlimit_statement();
     }
+    crate::stat::meter::completed(s, tag);
     let text = done.unwrap_or_else(|| Completion::new(tag, 0)).text();
     channel.write(s, |out| out::command_complete(out, &text))
 }

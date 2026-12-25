@@ -112,6 +112,11 @@ fn statistics(table: Oid) -> Row {
 impl Table {
     /// A table whose only column is of arrays, and the extension as its scripts leave it.
     fn new(with_statistics: bool) -> Table {
+        Table::with_function(with_statistics, functions::F_ARRAYCONTSEL, "_int_matchsel")
+    }
+
+    /// The same with the function that estimates, which is made as one of the server.
+    fn with_function(with_statistics: bool, like: Oid, name: &str) -> Table {
         let mut library = Library::new(&EXTENSION);
         let table = library.kit.table("m", &[("a", INT4ARRAYOID)], &[]);
         let query = library.add_type(
@@ -121,13 +126,13 @@ impl Table {
         let s = &mut library.kit.session;
         let procedures = pg_proc::PROCEDURE_RELATION_ID;
         let function = s.catalog().new_oid(s, procedures).unwrap();
-        let like = [(pg_proc::OID, functions::F_ARRAYCONTSEL.into())];
+        let like = [(pg_proc::OID, like.into())];
         let row = (*s.catalog().scan(s, procedures, &like).unwrap().remove(0)).clone();
         let row = row
             .with(pg_proc::OID, Some(function.into()))
-            .with(pg_proc::PRONAME, Some("_int_matchsel".into()))
+            .with(pg_proc::PRONAME, Some(name.into()))
             .with(pg_proc::PROLANG, Some(pg_language::CLANGUAGE_ID.into()))
-            .with(pg_proc::PROSRC, Some("_int_matchsel".into()))
+            .with(pg_proc::PROSRC, Some(name.into()))
             .with(pg_proc::PROBIN, Some("$libdir/_int".into()));
         s.catalog().insert(s, procedures, row).unwrap();
         if with_statistics {
@@ -172,6 +177,10 @@ impl Table {
     }
 
     fn rows(&mut self, args: Vec<Node>) -> f64 {
+        clamp_row_est(self.part(args, "restriction") * ROWS)
+    }
+
+    fn part(&mut self, args: Vec<Node>, kind: &str) -> f64 {
         let args = EstimateArgs {
             root: self.root,
             operator: Oid(90_001),
@@ -182,7 +191,7 @@ impl Table {
             sjinfo: None,
         };
         let p = &mut Planner { s: &mut self.library.kit.session, st: &mut self.state };
-        clamp_row_est(call_estimator(p, self.function, args, "restriction").unwrap() * ROWS)
+        call_estimator(p, self.function, args, kind).unwrap()
     }
 }
 
@@ -227,4 +236,39 @@ fn what_is_not_a_query_over_a_column_is_taken_for_an_equality() {
     let mut table = Table::new(false);
     let query = table.asked("0");
     assert_eq!(table.rows(vec![column(INT4ARRAYOID), query]), equality);
+}
+
+/// The elements of an array, and the rows with the column before the operator and after it.
+type Case = (&'static [i32], f64, f64);
+
+/// The operators of the extension over arrays give the rows of those of the server.
+#[test]
+fn the_operators_of_sets_give_the_rows_the_reference_says() {
+    let cases: [(&str, &[Case]); 3] = [
+        ("_int_overlap_sel", &[(&[1], 323.0, 323.0), (&[0, 3], 808.0, 808.0), (&[500], 1.0, 1.0)]),
+        ("_int_contains_sel", &[(&[1], 323.0, 9.0), (&[0, 3], 83.0, 9.0), (&[500], 1.0, 9.0)]),
+        ("_int_contained_sel", &[(&[1], 9.0, 323.0), (&[0, 3], 9.0, 83.0)]),
+    ];
+    for (name, cases) in cases {
+        let mut table = Table::with_function(true, functions::F_ARRAYCONTSEL, name);
+        for (elements, column_first, column_last) in cases {
+            let array = table.constant(INT4ARRAYOID, Some(vector(INT4OID, elements)));
+            let first = table.rows(vec![column(INT4ARRAYOID), array.clone()]);
+            let last = table.rows(vec![array, column(INT4ARRAYOID)]);
+            assert_eq!((first, last), (*column_first, *column_last), "{name} {elements:?}");
+        }
+    }
+}
+
+#[test]
+fn a_join_of_sets_gives_the_part_the_reference_says() {
+    let joined = functions::F_ARRAYCONTJOINSEL;
+    for (name, part) in [
+        ("_int_overlap_joinsel", 0.01),
+        ("_int_contains_joinsel", 0.005),
+        ("_int_contained_joinsel", 0.005),
+    ] {
+        let mut table = Table::with_function(true, joined, name);
+        assert_eq!(table.part(vec![column(INT4ARRAYOID), column(INT4ARRAYOID)], "join"), part);
+    }
 }

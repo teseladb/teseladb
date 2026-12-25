@@ -144,14 +144,14 @@ pub fn fill(
     reader: &Reader,
     index: &Rc<Index>,
     rows: impl FnOnce(&mut Session, &mut Cutter<'_>) -> SqlResult<()>,
-) -> SqlResult<()> {
+) -> SqlResult<usize> {
     let mut cutter = Cutter::new(s, reader, index)?;
     rows(s, &mut cutter)?;
-    cutter.finish(s)?;
+    let made = cutter.finish(s)?;
     let mut batch = WriteBatch { at: reader.at, ..WriteBatch::default() };
     batch.put(prefix(reader.table.space, index, HEAD), head_value(0));
     reader.kv.borrow_mut().write(batch)?;
-    Ok(())
+    Ok(made)
 }
 
 /// Takes the loose entries of an index to the summaries of their runs, or to new ones. All of it is what the snapshot

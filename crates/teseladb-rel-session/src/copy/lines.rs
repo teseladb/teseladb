@@ -16,7 +16,12 @@ use crate::encoding::{self, Encoding};
 pub enum Source {
     Client(Rc<Channel>),
     File(Open),
+    /// What another server sends, until it gives nothing.
+    Server(Give),
 }
+
+/// Gives the next bytes of a copy.
+pub type Give = Box<dyn FnMut(&mut Session) -> SqlResult<Option<Vec<u8>>>>;
 
 /// How the lines end. The first one says it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -159,6 +164,10 @@ impl Lines {
         let before = into.len();
         match &mut self.source {
             Source::Client(channel) => match data(channel.receive(s)?)? {
+                Some(bytes) => into.extend_from_slice(&bytes),
+                None => self.ended = true,
+            },
+            Source::Server(give) => match give(s)? {
                 Some(bytes) => into.extend_from_slice(&bytes),
                 None => self.ended = true,
             },

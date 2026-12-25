@@ -24,14 +24,16 @@ use teseladb_rel_nodes::partition::partition_desc;
 use teseladb_rel_nodes::pipeline::{ParamTypes, Params, Pipeline};
 use teseladb_rel_nodes::{
     A_Star, ACL_INSERT, ACL_SELECT, Bitmapset, CURSOR_OPT_PARALLEL_OK, CmdType, ColumnRef,
-    CopyStmt, Node, PlannedStmt, QuerySource, RTEPermissionInfo, RangeVar, RawStmt, ResTarget,
-    SelectStmt,
+    CopyStmt, DefElem, Node, PlannedStmt, QuerySource, RTEPermissionInfo, RangeVar, RawStmt,
+    ResTarget, SelectStmt,
 };
 use teseladb_rel_plan::util::walk::{Walk, walk_children};
 
 use crate::node::{Command, activity};
 use crate::{channel, links};
 use file::Open;
+use from::Giver;
+pub(crate) use lines::Give;
 use options::{Columns, Options};
 pub use rows::FILES;
 use to::{Target, Writer};
@@ -172,7 +174,34 @@ pub fn run(s: &mut Session, command: &CopyStmt, text: &str, of: (i32, i32)) -> S
         return Err(crate::dispatch::utility::read_only("COPY FROM"));
     }
     let options = options::read(s, &command.options, true, text)?;
-    from::copy(s, &relation, command, condition.as_ref(), options)
+    let from = Giver::Command(Open::new);
+    from::copy(s, &relation, command, condition.as_ref(), options, from)
+}
+
+/// Copies into some columns of a table the rows that another server sends, with nobody asking whether the user may.
+pub(crate) fn from_server(
+    s: &mut Session,
+    relation: &Rc<Relation>,
+    columns: Vec<String>,
+    binary: bool,
+    give: Give,
+) -> SqlResult<u64> {
+    let binary = binary.then(|| {
+        DefElem {
+            defname: Some("format".to_owned()),
+            arg: Some(Node::string("binary")),
+            ..DefElem::default()
+        }
+        .into()
+    });
+    let command = CopyStmt {
+        attlist: columns.into_iter().map(Node::string).collect(),
+        is_from: true,
+        options: binary.into_iter().collect(),
+        ..CopyStmt::default()
+    };
+    let options = options::read(s, &command.options, true, "")?;
+    from::copy(s, relation, &command, None, options, Giver::Server(give))
 }
 
 /// The columns of a table that an expression reads.
@@ -263,6 +292,8 @@ mod told {
     pub const EXCLUDED: usize = 3;
     pub const COMMAND: usize = 4;
     pub const TYPE: usize = 5;
+    /// The type of a copy whose rows are given by a function.
+    pub const SENT: i64 = 4;
     pub const SKIPPED: usize = 6;
 }
 

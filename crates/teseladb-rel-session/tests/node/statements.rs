@@ -29,11 +29,18 @@ pub struct Client {
 
 impl Client {
     pub fn new() -> Client {
+        Client::with(&[])
+    }
+
+    /// One to a cluster with some settings.
+    pub fn with(settings: &[(&str, &str)]) -> Client {
+        let settings: Vec<_> =
+            settings.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect();
         let (cluster, initial) = (TestCluster::new(), initial().expect("the catalogs"));
         let nodes = Nodes::new();
         let core = Rc::new(core_of(&cluster, &initial, &nodes));
         core.found(&initial, cluster.clone(), Mute::new()).expect("made");
-        Client::of(core, cluster, nodes, Oid(5), &[])
+        Client::of(core, cluster, nodes, (Oid(5), settings), &[])
     }
 
     /// Another one to the same node.
@@ -43,21 +50,25 @@ impl Client {
 
     /// Another one to the same node, in a database.
     pub fn inside(&self, database: Oid) -> Client {
-        Client::of(self.core.clone(), self.cluster.clone(), self.nodes.clone(), database, &[])
+        self.joined(database, &[])
     }
 
     /// Another one to the same node, that asks for the values of some variables as it connects.
-    pub fn asking(&self, settings: &[(String, String)]) -> Client {
-        let database = self.session.database;
-        Client::of(self.core.clone(), self.cluster.clone(), self.nodes.clone(), database, settings)
+    pub fn asking(&self, asked: &[(String, String)]) -> Client {
+        self.joined(self.session.database, asked)
+    }
+
+    fn joined(&self, database: Oid, asked: &[(String, String)]) -> Client {
+        let place = (database, self.port.settings.borrow().clone());
+        Client::of(self.core.clone(), self.cluster.clone(), self.nodes.clone(), place, asked)
     }
 
     fn of(
         core: Rc<Core>,
         cluster: Rc<TestCluster>,
         nodes: Nodes,
-        database: Oid,
-        settings: &[(String, String)],
+        (database, settings): (Oid, Vec<(String, String)>),
+        asked: &[(String, String)],
     ) -> Client {
         let key = nodes.0[0].borrow_mut().enter(3, [7; 32], Deaf);
         let backend = key.backend.0;
@@ -65,12 +76,12 @@ impl Client {
         // Its locks are its own.
         let cluster = cluster.seat();
         let port = Mute::numbered(backend);
+        *port.settings.borrow_mut() = settings;
         let (mut session, _) = core.session(cluster.clone(), port.clone());
         session.database = database;
         // As a connection starts, in a transaction of its own.
         block::start_transaction_command(&mut session).expect("a transaction");
-        guc::start(&mut session, teseladb_names::rel::PRODUCT_LOWER, settings)
-            .expect("the settings");
+        guc::start(&mut session, teseladb_names::rel::PRODUCT_LOWER, asked).expect("the settings");
         block::commit_transaction_command(&mut session).expect("its end");
         port.sent.take();
         Client { session, port, core, cluster, nodes }
@@ -142,7 +153,7 @@ fn shown(mut bytes: &[u8]) -> String {
 }
 
 /// Leaves something for when the session waits for another.
-fn when_it_waits(cluster: &Rc<TestCluster>, run: impl FnOnce() + 'static) {
+pub fn when_it_waits(cluster: &Rc<TestCluster>, run: impl FnOnce() + 'static) {
     const LOOK_MS: u64 = 20;
     let again = cluster.clone();
     cluster.later(
@@ -441,6 +452,33 @@ fn a_table_that_changed_much_is_analyzed_by_the_node() {
     assert_eq!(c.send(rows), "reltuples\n100\n[SELECT 1]\n");
     let little = c.send("select reltuples from pg_class where relname = 'little'");
     assert_eq!(little, "reltuples\n-1\n[SELECT 1]\n");
+}
+
+#[test]
+fn a_node_measures_the_catalogs_of_every_database_also_without_autovacuum() {
+    let mut c = Client::new();
+    c.send("create table much (a int)");
+    c.send("insert into much select generate_series(1, 100)");
+    let mut other = c.inside(Oid(1));
+    let locked = other.send("begin; lock table pg_default_acl in share update exclusive mode");
+    assert_eq!(locked, "[BEGIN]\n[LOCK TABLE]\n");
+    let mut session = || {
+        let port = Mute::new();
+        port.settings.borrow_mut().push(("autovacuum".to_owned(), "off".to_owned()));
+        Ok(c.core.session(c.cluster.clone(), port).0)
+    };
+    let first = background::analyze(&mut session).expect("the databases");
+    assert_eq!(first, (Vec::new(), background::SOON), "one is locked");
+    other.send("rollback");
+    let second = background::analyze(&mut session).expect("the databases");
+    assert_eq!(second, (Vec::new(), background::NAP));
+    let left = "select relname from pg_class where relkind = 'r' and oid < 16384 and reltuples < 0";
+    for database in [1, 4, 5] {
+        let said = c.inside(Oid(database)).send(left);
+        assert_eq!(said, "relname\npg_statistic\n[SELECT 1]\n", "{database}");
+    }
+    let rows = c.send("select reltuples from pg_class where relname = 'much'");
+    assert_eq!(rows, "reltuples\n-1\n[SELECT 1]\n", "the tables of a user wait for autovacuum");
 }
 
 #[test]

@@ -34,6 +34,7 @@ use crate::index::table_of;
 use crate::rows::{constraint, forms, stored};
 use crate::statistics::define_statistics;
 use crate::table::{columns_of, relation_constraints};
+use crate::types::add_again;
 use crate::utility::run_inner;
 
 /// What a table has to make again, with the commands that do it.
@@ -468,13 +469,17 @@ pub(super) fn again(
     of: &Relation,
     step: &AlterTableCmd,
 ) -> SqlResult<ObjectAddress> {
-    let command = step.def.clone().ok_or_else(|| malformed(step.subtype))?;
-    if let Node::CreateStatsStmt(stmt) = &command {
-        // Who made them could, whatever the user can now.
-        define_statistics(s, of.oid, stmt, false)?;
-        increment(s)?;
-    } else {
-        run_inner(s, command, "")?;
+    // Who made them could, whatever the user can now.
+    match step.def.as_ref().ok_or_else(|| malformed(step.subtype))? {
+        Node::CreateStatsStmt(stmt) => {
+            define_statistics(s, of.oid, stmt, false)?;
+            increment(s)?;
+        }
+        Node::AlterDomainStmt(stmt) => {
+            add_again(s, stmt)?;
+            increment(s)?;
+        }
+        command => run_inner(s, command.clone(), "")?,
     }
     Ok(ObjectAddress::new(PgClass::CATALOG, of.oid))
 }

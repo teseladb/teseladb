@@ -102,7 +102,8 @@ fn cache_keys(
     clauses: &[RinfoId],
     lateral: Vec<Node>,
 ) -> SqlResult<Option<CacheKeys>> {
-    let (outer, inner) = (p.st[sides.outer].relids.clone(), p.st[sides.inner].relids.clone());
+    let outer = p.st[sides.outer].of_top().clone();
+    let inner = p.st[sides.inner].relids.clone();
     let mut keys = CacheKeys::default();
     for rinfo in clauses.iter().copied() {
         let r = &mut p.st[rinfo];

@@ -2,9 +2,10 @@
 
 use teseladb_rel_core::ids::{pg_cast, pg_proc, pg_type};
 use teseladb_rel_core::{CacheId, Oid, Session, SqlError, SqlResult, functions};
+use teseladb_rel_data::json::path::path_is_mutable;
 use teseladb_rel_nodes::{
-    BoolExprType, Node, OpExpr, Param, ParamKind, Query, ScalarArrayOpExpr, SubscriptingRef,
-    XmlExprOp,
+    BoolExprType, JsonExpr, Node, OpExpr, Param, ParamKind, Query, ScalarArrayOpExpr,
+    SubscriptingRef, XmlExprOp,
 };
 
 use super::catalog;
@@ -123,12 +124,7 @@ impl Walk for Mutable<'_> {
                     }
                 }
             }
-            // Whether a path depends on the time zone is known by who reads paths (029), so one that is not null counts as
-            // if it did: the expression is worked out when it runs instead of here.
-            Node::JsonExpr(e) if !matches!(&e.path_spec, Some(Node::Const(path)) if path.constvalue.is_none()) =>
-            {
-                return Ok(true);
-            }
+            Node::JsonExpr(e) if json_path_is_mutable(self.0, e)? => return Ok(true),
             Node::SQLValueFunction(_) | Node::NextValueExpr(_) => {
                 return Ok(true);
             }
@@ -141,6 +137,20 @@ impl Walk for Mutable<'_> {
     fn query(&mut self, query: &Query) -> SqlResult<bool> {
         walk_query(query, self, 0)
     }
+}
+
+/// Whether the path of a JSON function may give another result in another session. One that is not a constant may.
+fn json_path_is_mutable(s: &mut Session, node: &JsonExpr) -> SqlResult<bool> {
+    let Some(Node::Const(path)) = &node.path_spec else { return Ok(true) };
+    let Some(path) = &path.constvalue else { return Ok(false) };
+    let mut variables = Vec::with_capacity(node.passing_names.len());
+    for (name, value) in node.passing_names.iter().zip(&node.passing_values) {
+        let Node::String(name) = name else {
+            return Err(SqlError::internal("the name of a variable of a path is not a text"));
+        };
+        variables.push((name.as_str(), expr_type(s, value)?));
+    }
+    path_is_mutable(s, path, &variables)
 }
 
 /// Whether the text of a value in JSON is always the same.
@@ -442,7 +452,7 @@ pub fn commute(s: &mut Session, e: &mut OpExpr) -> SqlResult<()> {
 mod tests {
     use super::*;
     use crate::util::make::{and_clause, constant, not_clause};
-    use teseladb_rel_core::{array::Array, ids::pg_type::INT4OID, ids::pg_type::TEXTOID};
+    use teseladb_rel_core::{FnTable, array::Array, ids::pg_type::INT4OID, ids::pg_type::TEXTOID};
     use teseladb_rel_nodes::{
         ArrayExpr, CoerceViaIO, FuncExpr, JsonConstructorExpr, MinMaxExpr, NextValueExpr, SubLink,
         Var,
@@ -517,6 +527,30 @@ mod tests {
         };
         assert_eq!((json(INT4OID), json(pg_type::BOOLOID)), (Ok(false), Ok(false)));
         assert_eq!((json(pg_type::DATEOID), json(pg_type::INT4ARRAYOID)), (Ok(true), Ok(true)));
+    }
+
+    #[test]
+    fn a_path_depends_on_the_session_when_its_dates_do() {
+        let mut table = FnTable::default();
+        teseladb_rel_data::register(&mut table);
+        let s = &mut Kit::with_table(table).session;
+        let mut query = |path: Option<&str>, passing_values: Vec<Node>| {
+            let read = functions::F_JSONPATH_IN;
+            let path =
+                path.map(|p| s.call(read, Oid::INVALID, &[Some(p.into())]).unwrap().unwrap());
+            let path = constant(s, pg_type::JSONPATHOID, -1, Oid::INVALID, path).unwrap();
+            let passing_names = passing_values.iter().map(|_| Node::String("x".into())).collect();
+            let path_spec = Some(path.into());
+            let node = JsonExpr { path_spec, passing_names, passing_values, ..JsonExpr::default() };
+            contain_mutable_functions(s, &node.into())
+        };
+        assert_eq!(query(None, vec![]), Ok(false));
+        assert_eq!(query(Some("$.a[0]"), vec![]), Ok(false));
+        assert_eq!(query(Some("$.time()"), vec![]), Ok(true));
+        assert_eq!(query(Some("$.datetime() < $x"), vec![var(INT4OID)]), Ok(false));
+        assert_eq!(query(Some("$.datetime() < $x"), vec![var(pg_type::TIMETZOID)]), Ok(true));
+        let node = JsonExpr { path_spec: Some(var(pg_type::JSONPATHOID)), ..JsonExpr::default() };
+        assert_eq!(contain_mutable_functions(s, &node.into()), Ok(true));
     }
 
     #[test]

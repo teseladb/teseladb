@@ -272,14 +272,14 @@ impl<P, R> Cluster for Remote<P, R> {
             };
         }
     }
-    /// What is committed now, counted row by row. What a transaction still has to take away is not counted.
-    fn held(&self, (start, end): (&[u8], &[u8])) -> SqlResult<Held> {
+    /// What is there now, counted row by row. What a transaction still has to take away is not counted.
+    fn held(&self, (start, end): (&[u8], &[u8]), view: &TxnView) -> SqlResult<Held> {
         let (mut held, mut from) = (Held::default(), start.to_vec());
         loop {
             let border = self.range_end(&from)?;
             let ends = border.is_empty() || border.as_slice() >= end;
             let to = if ends { end } else { border.as_slice() };
-            let read = Read { ts: self.now(), uncertain_to: None, view: TxnView::default() };
+            let read = Read { ts: self.now(), uncertain_to: None, view: view.clone() };
             let next = match self.scan((&from, to), &read, PAGE, false)? {
                 Ok((rows, next)) => {
                     held.keys += rows.len() as u64;

@@ -167,6 +167,51 @@ fn a_cancellation_that_comes_between_two_statements_stops_neither() {
 }
 
 #[test]
+fn a_statement_whose_types_change_writes_its_rows_and_cannot_read_its_old_values() {
+    let mut c = Client::new();
+    c.run("create table part (a int, b text)");
+    c.run("create table kept (r part)");
+    c.run("create type pair as (b bytea)");
+    c.run("create table said (s text)");
+    // It stops with its rows made, until the other client lets it go.
+    c.run(
+        "create function stop() returns int language plpgsql as \
+         $$ begin perform pg_advisory_xact_lock(1); return 1; end $$",
+    );
+    c.run(
+        "create function say() returns text language plpgsql as \
+         $$ declare v pair := row('\\x4649'::bytea); begin perform stop(); return v::text; end $$",
+    );
+    let writes = [
+        (
+            "insert into kept select r from (select row(1, 'x')::part as r offset 0) t where stop() = 1",
+            "alter table part add column c int",
+            "",
+            "select r, (r).b, (r).c is null from kept",
+            "(1,x,)|x|t\n",
+        ),
+        (
+            "insert into said select say()",
+            "alter type pair alter attribute b type text",
+            "ERROR: row type of datum tuple was altered after the datum's creation\n",
+            "select s from said",
+            "",
+        ),
+    ];
+    for (write, change, written, read, answer) in writes {
+        assert_eq!(c.send("select pg_advisory_lock(1)"), "\n");
+        let mut other = c.beside();
+        let writer = std::thread::spawn(move || other.send(write));
+        while c.send("select count(*) from pg_locks where not granted") == "0\n" {}
+        c.run(change);
+        assert_eq!(c.send("select pg_advisory_unlock(1)"), "t\n");
+        assert_eq!(writer.join().unwrap(), written, "{write}");
+        assert_eq!(c.send(read), answer);
+        assert_eq!(c.beside().send(read), answer);
+    }
+}
+
+#[test]
 fn who_waits_for_a_transaction_goes_on_when_it_ends() {
     let mut reader = Client::new();
     reader.run("create table whole (a int) partition by list (a)");
@@ -303,4 +348,29 @@ fn the_types_of_the_library_of_the_regression_tests_are_read_and_written() {
         c.send("select '(1,2)'::widget"),
         "ERROR: invalid input syntax for type widget: \"(1,2)\"\n"
     );
+}
+
+#[test]
+fn a_partition_that_is_being_detached_is_read_by_who_does_not_see_it_yet() {
+    let mut c = Client::new();
+    c.run("create table p (a int) partition by list (a)");
+    c.run("create table p1 partition of p for values in (1)");
+    c.run("create table p2 partition of p for values in (2)");
+    c.run("insert into p values (1), (2)");
+    c.run("begin isolation level repeatable read");
+    assert_eq!(c.send("select * from p order by a"), "1\n2\n");
+    let mut other = c.beside();
+    let detach = "alter table p detach partition p2 concurrently";
+    let writer = std::thread::spawn(move || other.send(detach));
+    let mut third = c.beside();
+    let pending = "select count(*) from pg_inherits where inhdetachpending";
+    while third.send(pending) == "0\n" {
+        assert!(!writer.is_finished(), "the command ended before the other transaction");
+    }
+    assert_eq!(c.send("select * from p order by a"), "1\n2\n");
+    assert_eq!(third.send("select * from p order by a"), "1\n");
+    c.run("commit");
+    assert_eq!(writer.join().unwrap(), "");
+    assert_eq!(c.send("select * from p order by a"), "1\n");
+    assert_eq!(c.send("select * from p2"), "2\n");
 }

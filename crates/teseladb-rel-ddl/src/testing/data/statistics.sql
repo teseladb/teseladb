@@ -96,3 +96,17 @@ drop table own_table;
 select count(*) from pg_statistic_ext where stxname = 'tst';
 drop table t cascade;
 select count(*) from pg_statistic_ext where stxnamespace = 'lane'::regnamespace and stxname like 't\_%';
+-- A change of type makes the statistics of the column again, with their comment and their target.
+create table st_again (a int, b int, c int);
+create statistics st_kept (ndistinct, mcv) on a, b from st_again;
+create statistics st_expr on (a + b), c from st_again;
+create statistics st_other on b, c from st_again;
+alter statistics st_kept set statistics 7;
+comment on statistics st_kept is 'of a and b';
+create table st_oids (name name, was oid);
+insert into st_oids select stxname, oid from pg_statistic_ext where stxrelid = 'st_again'::regclass;
+alter table st_again alter column a type bigint;
+select name, stxkeys, stxkind, stxstattarget, oid <> was as again, (select description from pg_description where objoid = oid and classoid = 'pg_statistic_ext'::regclass) from pg_statistic_ext join st_oids on stxname = name order by name;
+select pg_get_statisticsobjdef(oid) from pg_statistic_ext where stxrelid = 'st_again'::regclass order by stxname;
+alter table st_again drop column b;
+select stxname from pg_statistic_ext where stxrelid = 'st_again'::regclass;

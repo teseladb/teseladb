@@ -9,6 +9,8 @@ use teseladb_rel_catalog::acl::is_superuser;
 use teseladb_rel_catalog::forms::{Form, PgAttribute, PgClass, PgIndex, PgType, Vector};
 use teseladb_rel_catalog::is_system_class;
 use teseladb_rel_catalog::lock::{ACCESS_SHARE, ROW_EXCLUSIVE};
+use teseladb_rel_catalog::lsyscache::get_namespace_name;
+use teseladb_rel_catalog::namespace::fetch_search_path;
 use teseladb_rel_catalog::relcache::key_indexes;
 use teseladb_rel_core::array::Array;
 use teseladb_rel_core::ids::pg_type;
@@ -31,6 +33,8 @@ pub const FUNCTIONS: &[(&str, PgFn)] = &[
     ("pg_index_has_property", index::of_index),
     ("pg_index_column_has_property", index::of_column),
     ("pg_indexam_progress_phasename", index::phase_name),
+    ("current_schema", current_schema),
+    ("current_schemas", current_schemas),
     ("pg_basetype", base_type),
     ("pg_relation_is_updatable", relation_is_updatable),
     ("pg_column_is_updatable", column_is_updatable),
@@ -65,6 +69,26 @@ pub const FUNCTIONS: &[(&str, PgFn)] = &[
 /// The keys between the catalogs: the table, its columns, the table they point to and its columns, whether the last of
 /// the columns is an array and whether it can be 0. They are made with `system_fk_info.h` of the reference.
 const FOREIGN_KEYS: &str = include_str!("foreign_keys.tsv");
+
+/// The schema where a new object without one goes.
+fn current_schema(s: &mut Session, _: &mut FnCall<'_>) -> Answer {
+    let Some(first) = fetch_search_path(s, false)?.first().copied() else { return Ok(None) };
+    // It may have been dropped just now.
+    Ok(get_namespace_name(s, first)?.map(Datum::from))
+}
+
+/// The schemas a name is looked for in, with those that are always there if it is asked.
+fn current_schemas(s: &mut Session, call: &mut FnCall<'_>) -> Answer {
+    let mut names = Vec::new();
+    for schema in fetch_search_path(s, call.arg_bool(0)?)? {
+        if let Some(name) = get_namespace_name(s, schema)? {
+            names.push(Some(name.into()));
+        }
+    }
+    let layout = ElementLayout::builtin(pg_type::NAMEOID)
+        .ok_or_else(|| SqlError::internal("the layout of name is missing"))?;
+    Array::vector(pg_type::NAMEOID, names).to_datum(layout).map(Some)
+}
 
 /// The type under a domain, and under those it is made of.
 fn base_type(s: &mut Session, call: &mut FnCall<'_>) -> Answer {

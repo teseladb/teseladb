@@ -26,6 +26,10 @@ pub struct Mute {
     pub sent: RefCell<Vec<u8>>,
     /// What the client says while a statement runs, and when.
     pub coming: RefCell<VecDeque<(i64, Coming)>>,
+    /// The settings of its cluster.
+    pub settings: RefCell<Vec<(String, String)>>,
+    /// What was left in the log.
+    pub logged: RefCell<Vec<String>>,
 }
 
 /// What comes at a time.
@@ -47,7 +51,14 @@ impl Mute {
             backend,
             sent: RefCell::default(),
             coming: RefCell::default(),
+            settings: RefCell::default(),
+            logged: RefCell::default(),
         })
+    }
+
+    /// Lets some microseconds pass.
+    pub fn rest(&self, micros: i64) {
+        self.now.set(self.now.get() + micros);
     }
 }
 
@@ -81,14 +92,25 @@ impl Port for Mute {
     }
     fn sleep(&self, micros: u64) {
         self.now.set(self.now.get() + micros.cast_signed());
+        // What the others do meanwhile.
+        loop {
+            let due = |(at, what): &mut (i64, Coming)| {
+                *at <= self.now.get() && matches!(what, Coming::Run(_))
+            };
+            let next = self.coming.borrow_mut().pop_front_if(due);
+            let Some((_, Coming::Run(run))) = next else { return };
+            run();
+        }
     }
     fn turn(&self) {}
     fn stack_left(&self) -> usize {
         1 << 20
     }
-    fn log(&self, _: &SqlError) {}
+    fn log(&self, message: &SqlError) {
+        self.logged.borrow_mut().push(message.message.to_string());
+    }
     fn settings(&self, _: Moment) -> Vec<(String, String)> {
-        Vec::new()
+        self.settings.borrow().clone()
     }
     fn settings_version(&self) -> u64 {
         0

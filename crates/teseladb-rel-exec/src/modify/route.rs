@@ -12,11 +12,12 @@ use teseladb_rel_nodes::partition::{
     AttributeMap, PartitionDesc, PartitionKey, map_by_name, map_by_name_if_needed, map_variables,
     need_partition_key, partition_ancestors, partition_desc,
 };
-use teseladb_rel_nodes::{CmdType, Node};
+use teseladb_rel_nodes::{CmdType, Node, OnConflictAction};
 
 use super::conflict::{Conflict, OnConflict};
 use super::describe::{key_of_partitions, of_table};
 use super::recheck::one_snapshot;
+use super::replica::check_command_identity;
 use super::target::{Target, check_relation, mapped};
 use super::write::Writer;
 use crate::expr::{Context, Env, Program};
@@ -75,7 +76,8 @@ impl Dispatch {
         let env = Env { scan: Some(rel.desc.clone()), ..Env::new(es) };
         let mut programs = Vec::with_capacity(key.columns.len());
         for column in &key.columns {
-            programs.push(Program::option(s, &env, column.expr.as_ref())?);
+            let expr = column.expr.clone();
+            programs.push(expr.map(|e| Program::prepared(s, &env, e)).transpose()?);
         }
         let (mut from_parent, mut target) = (None, None);
         if let Some((parent, root)) = above {
@@ -174,12 +176,15 @@ impl Writer {
         root: usize,
         table: Oid,
     ) -> SqlResult<usize> {
+        let conflict = self.template.as_ref().and_then(|t| t.conflict.as_ref());
+        let updates = conflict.is_some_and(|c| c.action == OnConflictAction::OnconflictUpdate);
         // It may be one of those the statement changes.
         let changed = self.targets.iter().position(|t| t.rel.oid == table && t.root.is_some());
         let at = match changed {
             Some(at) => {
                 if self.targets[at].foreign.is_none() {
                     check_relation(s, &mut self.targets[at], CmdType::CmdInsert, &[])?;
+                    check_updated(s, &self.targets[at].rel, updates)?;
                 }
                 at
             }
@@ -188,6 +193,7 @@ impl Writer {
                 let mut target = Target::child(s, rel, 0, &self.targets[root])?;
                 target.load_triggers(s, es)?;
                 check_relation(s, &mut target, CmdType::CmdInsert, &[])?;
+                check_updated(s, &target.rel, updates)?;
                 if let Some(template) = &self.template {
                     template.fill(s, es, &mut target, false)?;
                 }
@@ -237,6 +243,14 @@ impl Template {
         }
         Ok(())
     }
+}
+
+/// Fails for a partition that cannot take the updates of an `INSERT` that finds its key.
+fn check_updated(s: &mut Session, rel: &Rc<Relation>, updates: bool) -> SqlResult<()> {
+    if !updates || rel.kind != pg_class::RELKIND_RELATION {
+        return Ok(());
+    }
+    check_command_identity(s, rel, CmdType::CmdUpdate)
 }
 
 /// The indexes of a partition that are parts of some indexes of a table above it.

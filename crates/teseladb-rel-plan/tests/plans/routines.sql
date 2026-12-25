@@ -46,4 +46,10 @@ select * from rows from (ids_of(1, 2), wide_ids()) as r (a, b)
 %%
 select ids_of(1, 2)
 %%
+select or_other(x), or_seven(y) from tiny
+%%
+select k.id from keyed k, first_small(3) f where k.a = f.id for update of k
+%%
+update keyed k set b = f.v from first_small(3) f where k.a = f.id returning f, k.id
+%%
 select * from small where id in (select ids_of from ids_of(1, 2))

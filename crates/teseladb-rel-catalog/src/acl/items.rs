@@ -12,6 +12,7 @@ use super::{
     ALL_LETTERS, Acl, AclItem, PUBLIC, acl_default, grant_option_for, role_name_opt, role_oid,
 };
 use crate::bootstrap::BOOTSTRAP_SUPERUSER;
+use crate::lsyscache::get_typcollation;
 
 /// The longest name, with the zero the reference puts at its end.
 const NAME_LENGTH: usize = 64;
@@ -304,7 +305,10 @@ fn aclexplode(s: &mut Session, call: &mut FnCall) -> SqlResult<Option<Datum>> {
         ("privilege_type", pg_type::TEXTOID),
         ("is_grantable", pg_type::BOOLOID),
     ];
-    let columns = columns.map(|(name, of)| Attribute::new(name, of, -1, Oid::INVALID));
+    let mut described = Vec::with_capacity(columns.len());
+    for (name, of) in columns {
+        described.push(Attribute::new(name, of, -1, get_typcollation(s, of)?));
+    }
     let mut rows = Vec::new();
     for item in Acl::from_datum(call.arg(0)?)?.0 {
         for (place, name) in NAMES.iter().enumerate() {
@@ -320,7 +324,7 @@ fn aclexplode(s: &mut Session, call: &mut FnCall) -> SqlResult<Option<Datum>> {
             ]));
         }
     }
-    call.state.set.desc = Some(record::bless(s, &TupleDesc::new(columns.to_vec())));
+    call.state.set.desc = Some(record::bless(s, &TupleDesc::new(described)));
     call.state.set.rows = Some(rows);
     Ok(None)
 }

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use teseladb_rel_core::ids::pg_class;
 use teseladb_rel_core::index_method::ExtensionMethod;
 use teseladb_rel_core::{Datum, Oid};
-use teseladb_rel_nodes::partition::{PartitionDesc, PartitionKey};
+use teseladb_rel_nodes::partition::{PartitionBounds, PartitionDesc, PartitionKey};
 use teseladb_rel_nodes::{Bitmapset, Node, RTEKind};
 
 use super::clause::PathKey;
@@ -15,6 +15,7 @@ use super::path::ParamPathInfo;
 use super::target::PathTarget;
 use super::{EcId, EmId, PathId, RelId, Relids, RinfoId, RootId};
 use crate::foreign::Wrapper;
+use crate::path::eager::RelAggInfo;
 use crate::util::cost::QualCost;
 
 /// The first column of `attr_needed`, less one: the columns of the system are below 0.
@@ -59,6 +60,36 @@ pub struct PartInfo {
     pub exprs: Vec<Node>,
     /// What its rows meet for the table to be itself a partition.
     pub qual: Vec<Node>,
+}
+
+/// By what the rows of a relation are in partitions: `PartitionScheme`, `partexprs` and `nullable_partexprs`.
+#[derive(Clone, Debug)]
+pub struct PartKeys {
+    /// The key of one of the tables; those of all of them are alike.
+    pub key: Rc<PartitionKey>,
+    /// The expressions that are each column of the key.
+    pub exprs: Vec<Vec<Node>>,
+    /// Those that are it, or null because of an outer join.
+    pub nullable: Vec<Vec<Node>>,
+}
+
+/// The bounds of the partitions of a relation.
+#[derive(Clone, Debug)]
+pub enum PartBounds {
+    /// Those of a table.
+    Table(Rc<PartitionDesc>),
+    /// Those of a join between tables that have others.
+    Merged(Rc<PartitionBounds>),
+}
+
+impl PartBounds {
+    /// The bounds; `None` when there are no partitions.
+    pub fn get(&self) -> Option<&PartitionBounds> {
+        match self {
+            PartBounds::Table(desc) => desc.bounds.as_ref(),
+            PartBounds::Merged(bounds) => Some(bounds),
+        }
+    }
 }
 
 /// `RelOptInfo`.
@@ -114,6 +145,9 @@ pub struct RelOptInfo {
     pub unique_rel: Option<RelId>,
     pub unique_pathkeys: Vec<PathKey>,
     pub unique_groupclause: Vec<Node>,
+    /// The same with its rows grouped in part, and how: of the relation itself, and of the one of its groups.
+    pub grouped_rel: Option<RelId>,
+    pub agg_info: Option<RelAggInfo>,
     pub baserestrictinfo: Vec<RinfoId>,
     pub baserestrictcost: QualCost,
     pub baserestrict_min_security: u32,
@@ -124,6 +158,13 @@ pub struct RelOptInfo {
     pub top_parent: Option<RelId>,
     pub top_parent_relids: Relids,
     pub part: Option<Rc<PartInfo>>,
+    /// The same of a table and of a join whose rows are in partitions as those of its sides.
+    pub part_keys: Option<Rc<PartKeys>>,
+    pub part_bounds: Option<PartBounds>,
+    /// Whether the bounds are not those of both sides.
+    pub parts_merged: bool,
+    /// How many there are; `None` until it is known.
+    pub nparts: Option<usize>,
     pub part_rels: Vec<Option<RelId>>,
     pub live_parts: Bitmapset,
     pub all_partrels: Relids,
@@ -145,9 +186,20 @@ impl RelOptInfo {
         matches!(self.kind, RelKind::OtherMember | RelKind::OtherJoin | RelKind::OtherUpper)
     }
 
+    /// The relations a path of others can say that it needs of it: as it is, and the one it is a part of.
+    pub fn known_as(&self) -> Relids {
+        self.relids.union(&self.top_parent_relids)
+    }
+
+    /// The same without what it is a part of, which goes in its place: the paths of a join by partitions need the columns of the
+    /// whole tables until the plan is written.
+    pub fn of_top(&self) -> &Relids {
+        if self.top_parent.is_some() { &self.top_parent_relids } else { &self.relids }
+    }
+
     /// `IS_PARTITIONED_REL`, but for whether it is known that it has no rows.
     pub fn is_partitioned(&self) -> bool {
-        self.part.is_some() && !self.part_rels.is_empty()
+        self.part_keys.is_some() && self.nparts != Some(0) && !self.part_rels.is_empty()
     }
 
     /// The place of a column in `attr_needed` and `attr_widths`.

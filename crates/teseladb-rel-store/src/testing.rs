@@ -397,7 +397,7 @@ impl Db {
 
     pub fn build(&mut self, table: Oid, index: Oid) -> SqlResult<()> {
         let (table, index) = (self.rel(table), self.rel(index));
-        self.kit.session.store().build_index(&mut self.kit.session, &table, &index)
+        self.kit.session.store().build_index(&mut self.kit.session, &table, &index).map(|_| ())
     }
 
     pub fn rel(&mut self, oid: Oid) -> Rc<Relation> {

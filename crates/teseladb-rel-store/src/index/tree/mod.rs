@@ -262,14 +262,15 @@ pub fn fill(
     reader: &Reader,
     index: &Rc<Index>,
     rows: impl FnOnce(&mut Session, &mut Planter<'_>) -> SqlResult<()>,
-) -> SqlResult<()> {
+) -> SqlResult<u64> {
     let mut planter = Planter::new(s, reader, index)?;
     rows(s, &mut planter)?;
     let trees = planter.finish(s)?;
+    let count = trees.rows;
     let mut batch = WriteBatch { at: reader.at, ..WriteBatch::default() };
     batch.put(head(reader.table.space, index.part), Forest(vec![trees]).write());
     reader.kv.borrow_mut().write(batch)?;
-    Ok(())
+    Ok(count)
 }
 
 /// Adds to a planter the rows something finds, if they are still those of their entries.

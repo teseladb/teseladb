@@ -2,10 +2,10 @@
 
 use teseladb_rel_catalog::forms::PgSequence;
 use teseladb_rel_catalog::lsyscache::format_type_be;
-use teseladb_rel_catalog::object::address::type_oid;
 use teseladb_rel_core::ids::pg_type::{INT2OID, INT4OID, INT8OID};
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::{DefElem, Node};
+use teseladb_rel_parse::analyze::type_name::typename_type_id_and_mod;
 
 use crate::define;
 
@@ -92,7 +92,7 @@ pub(super) fn params(
     }
     let new = old.is_none();
     let (form, start) = old.unwrap_or((PgSequence::default(), Start { value: 0, called: false }));
-    let form = numbers(s, form, &given, identity, new)?;
+    let form = numbers(s, form, &given, identity, (new, text))?;
     let start = first(&form, start, &given, new)?;
     let form = PgSequence { seqcache: cache(&form, &given, new)?, ..form };
     Ok(Params { form, start, rewrite, owner })
@@ -103,11 +103,13 @@ fn numbers(
     mut form: PgSequence,
     given: &Given,
     identity: bool,
-    new: bool,
+    (new, text): (bool, &str),
 ) -> SqlResult<PgSequence> {
     let (mut reset_max, mut reset_min) = (false, false);
     if let Some(option) = given.of_type {
-        let of = type_oid(s, &define::type_name(option)?, false)?;
+        // A command that does not keep its text has no place to show.
+        let text = (!text.is_empty()).then_some(text);
+        let of = typename_type_id_and_mod(s, &define::type_name(option)?, text)?.0;
         if ![INT2OID, INT4OID, INT8OID].contains(&of) {
             let what = if identity { "identity column" } else { "sequence" };
             return Err(invalid(format!("{what} type must be smallint, integer, or bigint")));

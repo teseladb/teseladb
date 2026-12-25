@@ -1461,3 +1461,62 @@ fn a_file_ref_names_each_of_its_files_once() {
     let names: Vec<_> = linked.paths().cloned().collect();
     assert_eq!(names, [p("x/3.sst"), p("x/4.sst"), p("x/5.val"), p("x/6.val"), p("x/8.val")]);
 }
+
+/// The mark a value of [`an_export_takes_what_was_written_late_and_counts_from_before`] counts from: its first byte, when
+/// it is not 0.
+fn counts_from(value: &[u8]) -> Option<Hlc> {
+    value.first().filter(|b| **b != 0).map(|b| ts(u64::from(*b), 0))
+}
+
+/// 039 FR-006: the record of a transaction that commits at 20 is written at 21, and an export at 20 takes it, whether it
+/// is in memory or in a file. It takes nothing else written past its mark.
+#[test]
+fn an_export_takes_what_was_written_late_and_counts_from_before() {
+    for flushed in [false, true] {
+        let mut disk = MemDisk::new();
+        let mut lsm = open(&small(), &mut disk);
+        let mut index = 0;
+        let mut put = |lsm: &mut Lsm, k: &[u8], at: u64, value: &[u8]| {
+            index += 1;
+            lsm.put(G, index, k, ts(at, 0), value).unwrap();
+        };
+        // Pending at 10 and written again at 21: it counts from 20, from 21 or from no other mark.
+        for (key, late) in [(b"a", 20), (b"b", 21), (b"c", 0)] {
+            put(&mut lsm, key, 10, &[0, 1]);
+            put(&mut lsm, key, 21, &[late, 2]);
+        }
+        // Only there past the mark, and one that went away past it.
+        put(&mut lsm, b"d", 21, &[19, 2]);
+        put(&mut lsm, b"e", 15, &[15, 2]);
+        lsm.delete(G, 100, b"e", ts(30, 0)).unwrap();
+        if flushed {
+            lsm.flush();
+            lsm.run_io(&mut disk, Nanos::ZERO);
+        }
+
+        let id = lsm.export_late((b"a", b"z"), ts(20, 0), counts_from, "late".into());
+        let done = lsm.run_io(&mut disk, Nanos::ZERO);
+        let (got, files) = done.exported.into_iter().next().expect("the export finished");
+        assert_eq!(got, id);
+
+        let mut other_disk = MemDisk::new();
+        let mut other = open(&small(), &mut other_disk);
+        let sent = send(&files, &mut disk, &mut other_disk);
+        assert_eq!(ingest(&mut other, &mut other_disk, sent, b"a", b"z"), Ok(()));
+        let view = other.view();
+        let read = |lsm: &mut Lsm, disk: &mut MemDisk, key: &[u8]| {
+            get(lsm, disk, &view, key, ts(100, 0)).map(|(_, at, _, value)| (at.physical, value))
+        };
+        let expected: [(&[u8], u64, [u8; 2]); 5] = [
+            (b"a", 21, [20, 2]),
+            (b"b", 10, [0, 1]),
+            (b"c", 10, [0, 1]),
+            (b"d", 21, [19, 2]),
+            (b"e", 15, [15, 2]),
+        ];
+        for (key, at, value) in expected {
+            let found = read(&mut other, &mut other_disk, key);
+            assert_eq!(found, Some((at, value.to_vec())), "{key:?}, flushed: {flushed}");
+        }
+    }
+}

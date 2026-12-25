@@ -8,7 +8,8 @@
 # `teseladb-linux-test:1.98.0-sccache0.20.1`) has the pinned Rust toolchain, glibc and the libraries the engine's
 # battery links, and the default one is built from `scripts/docker/linux-test.Dockerfile` when the
 # engine does not have it; the build goes to the volume `TESELADB_LINUX_VOLUME` (default
-# `teseladb-linux-target`) under `TESELADB_LINUX_TARGET_DIR`, and the crates come from the host's
+# `teseladb-linux-target`) under `TESELADB_LINUX_TARGET_DIR` (by default a folder for each checkout), and the crates
+# come from the host's
 # Cargo registry (offline). `TESELADB_LINUX_CPUS` pins the container to a cpuset, and
 # `TESELADB_LINUX_FREE_GIB` (50) is the room a build of tests wants on the volume's disk and
 # `TESELADB_LINUX_DEBUG` the debug information of the tests' build (none). `TESELADB_LINUX_SCCACHE_SIZE`
@@ -95,7 +96,9 @@ if [[ -z ${TESELADB_LINUX_IMAGE:-} ]] && ! docker image inspect "$IMAGE" >/dev/n
     -f scripts/docker/linux-test.Dockerfile scripts/docker >/dev/null
 fi
 VOLUME=${TESELADB_LINUX_VOLUME:-teseladb-linux-target}
-TARGET_DIR=${TESELADB_LINUX_TARGET_DIR:-/target/test-linux}
+# Cargo names what it builds of a workspace the same in every checkout: two that shared a folder took each other's
+# crates for their own (25-12-2026).
+TARGET_DIR=${TESELADB_LINUX_TARGET_DIR:-/target/test-linux-$(basename "$PWD")}
 # The room a build of tests wants on the volume's disk, in GiB: with less, the executables of
 # earlier builds are removed before it (scripts/free-test-builds.sh).
 FREE_GIB=${TESELADB_LINUX_FREE_GIB:-50}
@@ -162,7 +165,7 @@ esac
 # tests run through `CARGO_BIN_EXE_*`, and examples, are not tests.
 # A test that does not build fails the run and shows cargo's errors: before, they went to /dev/null and
 # the binaries that did build ran alone, or the run ended with "nothing was built".
-# One run of tests at a time in a volume; a second one waits here for the first. Each run makes
+# One run of tests at a time in a folder; a second one waits here for the first. Each run makes
 # room and prunes: it removes test executables, and one started while another still ran its
 # tests took away those it had built and not run yet (18-11-2026: 87 "No such file").
 mkdir -p "$CARGO_TARGET_DIR"

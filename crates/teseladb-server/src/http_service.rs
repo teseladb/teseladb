@@ -239,7 +239,7 @@ impl NodeHttp {
 
     /// An executor for a request, with the node's mechanisms.
     fn executor(&self, backend: ServerBackend) -> NodeExecutor {
-        let mut exec = NodeExecutor::new(&self.handle, backend, self.state.clone());
+        let mut exec = NodeExecutor::new(&self.handle, backend, self.state.clone()).with_sessions();
         exec.auth_state().mechanisms.clone_from(&self.mechanisms);
         exec
     }

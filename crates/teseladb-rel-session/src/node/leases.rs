@@ -11,6 +11,7 @@ use teseladb_range::host::{Reply, TxnOp};
 use teseladb_range::rows::sequence::Options;
 use teseladb_range::rows::{RowOp, RowReply};
 use teseladb_rel_catalog::lease::{Host, Lease, Leases, MAX_SKEW, TTL};
+use teseladb_rel_core::services::SchemaInUse;
 use teseladb_rel_core::{HashMap, Oid, Session, SqlError, SqlResult};
 use teseladb_rel_store::kv::{Expect, KvSource, KvWrite, ReadAt, See, WriteBatch};
 use teseladb_rel_txn::client::Wants;
@@ -117,10 +118,10 @@ pub trait Leased {
     fn end(&self, s: &mut Session) -> SqlResult<()>;
     /// Fails if the lease it runs under ended.
     fn check(&self, s: &mut Session) -> SqlResult<()>;
-    /// It is about to wait for the lock of a table: it gives back its versions until it has it.
-    fn let_go(&self, s: &mut Session) -> SqlResult<()>;
-    /// The last version of the schema of a database.
-    fn last(&self, s: &mut Session, database: Oid) -> SqlResult<u64>;
+    /// Whether the versions the statement works at are surely the last ones.
+    fn is_newest(&self, s: &mut Session) -> bool;
+    /// Statements no longer work at some versions.
+    fn free(&self, versions: Vec<(Oid, u64)>);
     /// Whether every node works at it.
     fn all_newest(&self, s: &mut Session, database: Oid) -> SqlResult<bool>;
     /// Gives back the versions the statement worked at: from here on it reads the newest one.
@@ -188,18 +189,18 @@ impl Leased for CoreLeases {
         self.leases.check(s)
     }
 
-    fn let_go(&self, s: &mut Session) -> SqlResult<()> {
-        self.leases.let_go(s)
+    fn is_newest(&self, s: &mut Session) -> bool {
+        self.leases.is_newest(s)
+    }
+
+    fn free(&self, versions: Vec<(Oid, u64)>) {
+        self.leases.free(versions);
     }
 
     fn leave(&self, s: &mut Session, database: Oid) -> SqlResult<()> {
         self.leases.end(s)?;
         self.leases.start(s);
         self.leases.leave(s, database, true)
-    }
-
-    fn last(&self, s: &mut Session, database: Oid) -> SqlResult<u64> {
-        self.host.committed(s, database)
     }
 
     fn all_newest(&self, s: &mut Session, database: Oid) -> SqlResult<bool> {
@@ -216,6 +217,8 @@ struct Slot(Option<Rc<dyn Leased>>);
 
 /// Gives a session the leases of its core.
 pub fn attach(s: &mut Session, leases: Rc<dyn Leased>) {
+    let counts = leases.clone();
+    s.slot::<SchemaInUse>().free = Some(Rc::new(move |versions| counts.free(versions)));
     s.slot::<Slot>().0 = Some(leases);
 }
 
@@ -236,9 +239,11 @@ pub(crate) fn check(s: &mut Session) -> SqlResult<()> {
     s.slot::<Slot>().0.clone().map_or(Ok(()), |leases| leases.check(s))
 }
 
-/// It is about to wait for the lock of a table.
-pub(crate) fn let_go(s: &mut Session) -> SqlResult<()> {
-    s.slot::<Slot>().0.clone().map_or(Ok(()), |leases| leases.let_go(s))
+/// The statement has the lock of a table: if the schema changed since it took its versions, or is about to, it leaves them.
+pub(crate) fn learn(s: &mut Session) {
+    if s.slot::<Slot>().0.clone().is_some_and(|leases| !leases.is_newest(s)) {
+        s.slot::<SchemaInUse>().let_go();
+    }
 }
 
 /// Waits until every node works at the last version of the schema of the database of the session.
@@ -247,9 +252,8 @@ pub(crate) fn wait_for_newest(s: &mut Session) -> SqlResult<()> {
     // Its own lease of an older version would hold it back.
     leases.leave(s, s.database)?;
     let database = s.database;
-    let last = leases.last(s, database)?;
     let mut still = |s: &mut Session| leases.all_newest(s, database).map(|all| !all);
-    waits::while_so(s, &|v| v.waits_below(database, last), &mut still)
+    waits::while_so(s, &|_| false, &mut still)
 }
 
 /// Reserves a block of numbers for the transactions of a node.
@@ -350,14 +354,12 @@ impl Host for ClusterLeases {
     fn wait_while(
         &self,
         s: &mut Session,
-        database: Oid,
-        kept: u64,
         still: &mut dyn FnMut(&mut Session) -> SqlResult<bool>,
     ) -> SqlResult<()> {
         if !still(s)? {
             return Ok(());
         }
-        waits::while_so(s, &|v| v.waits_below(database, kept), still)
+        waits::while_so(s, &|_| false, still)
     }
 
     fn release(&self, _: &mut Session, database: Oid, version: u64) -> SqlResult<()> {

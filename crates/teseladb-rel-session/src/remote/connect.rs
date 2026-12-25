@@ -268,6 +268,7 @@ impl Attempt<'_> {
             talk: *talk,
             over: None,
             ready: None,
+            copied: None,
             options: self.options.clone(),
             place: self.place.clone(),
             target: self.target.clone(),

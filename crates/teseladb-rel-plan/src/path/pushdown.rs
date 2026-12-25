@@ -10,7 +10,7 @@ use teseladb_rel_nodes::{
 use super::keys::group_clause;
 use crate::info::target::entry;
 use crate::info::{Planner, RelId, RinfoId};
-use crate::plan::grouping::subquery_conflict;
+use crate::plan::group_conflicts::subquery_conflict;
 use crate::util::catalog::{func_support, op_strict};
 use crate::util::clauses::{
     contain_leaked_vars, contain_subplans, contain_volatile_functions, is_pseudo_constant,

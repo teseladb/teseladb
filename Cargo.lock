@@ -756,6 +756,7 @@ dependencies = [
  "teseladb-hash",
  "teseladb-http",
  "teseladb-json",
+ "teseladb-names",
  "teseladb-session",
  "teseladb-types",
  "teseladb-wire",

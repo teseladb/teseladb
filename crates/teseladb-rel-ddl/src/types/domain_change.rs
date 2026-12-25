@@ -34,6 +34,15 @@ const NO_OBJECT: ObjectAddress =
 
 /// `ALTER DOMAIN`.
 pub fn alter_domain(s: &mut Session, stmt: &AlterDomainStmt) -> SqlResult<Changed> {
+    alter(s, stmt, false)
+}
+
+/// Adds again a constraint that a change of type took away.
+pub(crate) fn add_again(s: &mut Session, stmt: &AlterDomainStmt) -> SqlResult<()> {
+    alter(s, stmt, true).map(drop)
+}
+
+fn alter(s: &mut Session, stmt: &AlterDomainStmt, again: bool) -> SqlResult<Changed> {
     use AlterDomainType::*;
     let form = named(s, &Node::List(stmt.type_name.clone()))?;
     if form.typtype != TYPTYPE_DOMAIN {
@@ -49,7 +58,7 @@ pub fn alter_domain(s: &mut Session, stmt: &AlterDomainStmt) -> SqlResult<Change
             let Some(Node::Constraint(rule)) = &stmt.def else {
                 return Err(SqlError::internal("a constraint is not one"));
             };
-            add_constraint(s, form, rule, false)
+            add_constraint(s, form, rule, again)
         }
         AdDropConstraint => drop_constraint(s, form, stmt),
         AdValidateConstraint => validate(s, &form, stmt),
@@ -287,7 +296,7 @@ fn find_violations(s: &mut Session, domain: Oid, condition: &Node) -> SqlResult<
         for number in columns {
             let mut condition = condition.clone();
             let _ = Value(var_of(&table, number).into()).node(&mut condition);
-            conditions.push((number, ready(s, condition)?));
+            conditions.push((number, ready(s, condition, table.oid)?));
         }
         each_row(s, &table, |s, row| {
             for (number, condition) in &conditions {

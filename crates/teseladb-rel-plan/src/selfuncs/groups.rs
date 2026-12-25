@@ -1,11 +1,12 @@
 //! Translated from `estimate_num_groups` of utils/adt/selfuncs.c of the reference (see NOTICE): how many groups some
-//! expressions make. The statistics of several columns at once are not looked at yet.
+//! expressions make.
 
 use teseladb_rel_core::SqlResult;
 use teseladb_rel_core::ids::pg_type::BOOLOID;
 use teseladb_rel_nodes::Node;
 
 use super::clamp_row_est;
+use super::ndistinct::together;
 use super::variable::{VariableStats, examine_variable, num_distinct};
 use crate::info::{Planner, RelId, RootId};
 use crate::path::functions::set_rows;
@@ -69,23 +70,38 @@ pub fn groups_and_guess(
             add_var(p, root, &mut vars, &var, &known)?;
         }
     }
-    let guessed = vars.iter().any(|v| v.guessed);
+    let mut guessed = false;
     while let Some(first) = vars.first().map(|v| v.rel) {
         let (these, others): (Vec<_>, Vec<_>) = vars.into_iter().partition(|v| v.rel == first);
         vars = others;
-        distinct *= groups_of(p, first, &these);
+        distinct *= groups_of(p, root, first, these, &mut guessed)?;
     }
     Ok(((distinct * each).ceil().min(input_rows).max(1.0), guessed))
 }
 
 /// The groups the columns of a relation make.
-fn groups_of(p: &Planner<'_>, rel: Option<RelId>, vars: &[GroupVar]) -> f64 {
-    let Some(rel) = rel.map(|r| &p.st[r]).filter(|r| r.tuples > 0.0) else { return 1.0 };
-    let mut distinct: f64 = vars.iter().map(|v| v.distinct).product();
+fn groups_of(
+    p: &mut Planner<'_>,
+    root: RootId,
+    rel: Option<RelId>,
+    mut vars: Vec<GroupVar>,
+    guessed: &mut bool,
+) -> SqlResult<f64> {
+    let mut each = Vec::new();
+    if let Some(rel) = rel {
+        while let Some(values) = together(p, root, rel, &mut vars, |v| &v.var)? {
+            each.push(values);
+        }
+    }
+    *guessed |= vars.iter().any(|v| v.guessed);
+    each.extend(vars.iter().map(|v| v.distinct));
+    let rel = rel.map(|r| &p.st[r]).filter(|r| r.tuples > 0.0);
+    let Some(rel) = rel else { return Ok(1.0) };
+    let mut distinct: f64 = each.iter().product();
     let mut most = rel.tuples;
-    if vars.len() > 1 {
+    if each.len() > 1 {
         // The columns are probably not independent.
-        let largest = vars.iter().map(|v| v.distinct).fold(1.0, f64::max);
+        let largest = each.iter().copied().fold(1.0, f64::max);
         most = (most * 0.1).max(largest).min(rel.tuples);
     }
     distinct = distinct.min(most);
@@ -93,7 +109,7 @@ fn groups_of(p: &Planner<'_>, rel: Option<RelId>, vars: &[GroupVar]) -> f64 {
         let left_out = (rel.tuples - rel.rows) / rel.tuples;
         distinct *= 1.0 - left_out.powf(rel.tuples / distinct);
     }
-    clamp_row_est(distinct)
+    Ok(clamp_row_est(distinct))
 }
 
 /// `add_unique_group_var`.

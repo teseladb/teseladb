@@ -14,6 +14,7 @@ use crate::distributed::mode::is_row_safe;
 use crate::info::clause::JoinDomain;
 use crate::info::{Planner, RelId, Relids, RootId};
 use crate::path::all::make_one_rel;
+use crate::path::eager;
 use crate::path::ec_join::reconsider_outer_join_clauses;
 use crate::path::equivclass::generate_base_implied_equalities;
 use crate::path::make;
@@ -46,6 +47,7 @@ fn forget_joins_known(p: &mut Planner<'_>, root: RootId) {
     r.placeholder_list = Vec::new();
     r.placeholders_frozen = false;
     r.fkey_list = Vec::new();
+    r.eager = Default::default();
     r.initial_rels = Vec::new();
     r.has_pseudo_constant_quals = false;
     r.join_domains.truncate(1);
@@ -103,6 +105,7 @@ fn try_query_planner(p: &mut Planner<'_>, root: RootId) -> SqlResult<Option<RelI
     create_lateral_join_info(p, root)?;
     match_foreign_keys(p, root)?;
     extract_or_clauses(p, root)?;
+    eager::setup(p, root)?;
     note_result_relation(p, root)?;
     add_other_rels(p, root)?;
     distribute_row_identity_vars(p, root)?;

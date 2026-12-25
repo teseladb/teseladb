@@ -9,6 +9,7 @@ use teseladb_io::engine::answer::channel;
 use teseladb_io::engine::wait;
 use teseladb_rel_catalog::lease::MAX_SKEW;
 use teseladb_rel_core::{Oid, SqlError, SqlResult, states};
+use teseladb_rel_session::logical::workers::Job;
 use teseladb_rel_session::node::{Activity, Answer, Ask, Peers, shared};
 use teseladb_types::NodeId;
 
@@ -225,6 +226,10 @@ impl Peers for NodePeers {
 
     fn hear(&self, database: Oid, backend: i32, from: Option<u64>) {
         self.side.node.sessions().hear(database, backend, from);
+    }
+
+    fn start(&self, job: &Job) -> bool {
+        self.side.start_worker(job)
     }
 
     fn note(&self, backend: i32, change: &mut dyn FnMut(&mut Activity)) {

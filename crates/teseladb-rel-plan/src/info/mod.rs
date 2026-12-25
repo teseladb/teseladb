@@ -19,6 +19,7 @@ use teseladb_rel_nodes::{
 };
 
 use crate::distributed::network::Network;
+use crate::path::eager::Eager;
 use crate::util::const_fold::FoldRoot;
 use crate::util::cost::ArrayLengths;
 use crate::util::flatten::FlattenRoot;
@@ -247,6 +248,8 @@ pub struct Root {
     pub grouping_map: Vec<i16>,
     pub agginfos: Vec<AggInfo>,
     pub aggtransinfos: Vec<AggTransInfo>,
+    /// What is needed to group before the joins.
+    pub eager: Rc<Eager>,
     /// The aggregates whose value is looked for apart, once the plan is made.
     pub minmax_aggs: Vec<crate::plan::min_max::MinMaxAgg>,
     pub num_ordered_aggs: usize,

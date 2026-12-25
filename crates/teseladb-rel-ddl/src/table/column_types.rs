@@ -2,6 +2,7 @@
 
 use teseladb_rel_catalog::bootstrap::{FIRST_UNPINNED, SYSTEM_COLUMNS};
 use teseladb_rel_catalog::forms::PgAttribute;
+use teseladb_rel_catalog::lock;
 use teseladb_rel_catalog::lsyscache::{
     format_type_be, get_base_type, get_element_type, get_multirange_range, get_range_collation,
     get_range_subtype, get_typ_typrelid, get_typtype, type_is_collatable,
@@ -9,6 +10,7 @@ use teseladb_rel_catalog::lsyscache::{
 use teseladb_rel_core::ids::pg_attribute::ATTRIBUTE_GENERATED_VIRTUAL;
 use teseladb_rel_core::ids::pg_class::{RELKIND_COMPOSITE_TYPE, RELKIND_VIEW};
 use teseladb_rel_core::ids::pg_type::*;
+use teseladb_rel_core::services::WaitPolicy;
 use teseladb_rel_core::{HashSet, Oid, Session, SqlError, SqlResult, states};
 
 /// The most columns a table can have.
@@ -129,6 +131,8 @@ fn check(
             }
             inside.push(type_oid);
             let relation = get_typ_typrelid(s, type_oid)?;
+            // Its columns stay as they are until the transaction that depends on them ends.
+            s.txn().lock_table(s, relation, lock::ACCESS_SHARE, WaitPolicy::Block)?;
             let desc = s.relation(relation)?.desc.clone();
             let of = ColumnUse { partition_key: false, ..of };
             for column in desc.attributes.iter().filter(|c| !c.dropped) {

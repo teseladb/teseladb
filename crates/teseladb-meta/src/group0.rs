@@ -1127,6 +1127,7 @@ impl Group0Sm {
             Group0Command::RestoreCatalog { catalog, indexes, security } => {
                 self.restore(catalog, indexes, security.as_deref(), mark)
             }
+            Group0Command::EndRestore(models) => self.end_restore(models),
             Group0Command::Idempotent { req, cmd } => {
                 if let Some(done) = self.requests.get(*req) {
                     return done.clone();
@@ -1229,6 +1230,36 @@ impl Group0Sm {
                 }
             }
         }
+        Ok(Group0Result::Ok)
+    }
+
+    /// `EndRestore`: the models, the providers and the keys of a backup in place of those of a cluster that waits for
+    /// it, which waits no more. Nothing changes if any of them cannot go in.
+    fn end_restore(
+        &mut self,
+        backup: &crate::command::RestoredModels,
+    ) -> Result<Group0Result, Group0Error> {
+        if !self.settings.contains_key(crate::command::RESTORE_WAIT) {
+            return Err(Group0Error::NotEmpty);
+        }
+        if !backup.keys.is_empty() && !self.archive_keys.is_empty() {
+            // The cluster made keys of its own: their ids would name other keys.
+            return Err(Group0Error::NotEmpty);
+        }
+        let mut models = (*self.embedding_models).clone();
+        models.models = models
+            .restored(&backup.models, &crate::indexes::Indexes::default())
+            .map_err(Group0Error::EmbeddingModel)?;
+        models.provider_models.clear();
+        for (tenant, names) in backup.providers.model_names() {
+            models.set_provider_models(tenant, names).map_err(Group0Error::EmbeddingModel)?;
+        }
+        *self.embedding_models = models;
+        self.embedding_providers.restore_from(&backup.providers);
+        if !backup.keys.is_empty() {
+            self.archive_keys = backup.keys.clone();
+        }
+        self.settings.remove(crate::command::RESTORE_WAIT);
         Ok(Group0Result::Ok)
     }
 

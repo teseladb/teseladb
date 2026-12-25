@@ -142,6 +142,8 @@ struct Connection {
     over: Option<Option<String>>,
     /// The answer that came while nobody waited for it.
     ready: Option<Taken>,
+    /// What came of a copy while nobody waited for it.
+    copied: Option<Copied>,
     options: Rc<Options>,
     place: Place,
     target: Target,
@@ -203,6 +205,24 @@ impl Connection {
         }
     }
 
+    /// What there is of a copy, or that it ended, without waiting.
+    fn copied_now(&mut self) -> SqlResult<Option<Copied>> {
+        loop {
+            match self.talk.take_copy()? {
+                Copied::Nothing => {}
+                copied => return Ok(Some(copied)),
+            }
+            if self.pull() {
+                continue;
+            }
+            if self.over.is_some() {
+                self.talk.cut_copy();
+                return Ok(Some(Copied::Done));
+            }
+            return Ok(None);
+        }
+    }
+
     /// Waits until the other side has taken enough of what was sent.
     fn drain(&mut self, s: &mut Session) -> SqlResult<()> {
         loop {
@@ -232,6 +252,12 @@ impl Remote for Connection {
     fn busy(&mut self, _: &mut Session) -> SqlResult<bool> {
         if self.listen() {
             return Ok(false);
+        }
+        if self.ready.is_none() && self.talk.gives_copy() {
+            if self.copied.is_none() {
+                self.copied = self.copied_now()?;
+            }
+            return Ok(self.copied.is_none());
         }
         let taken = self.poll();
         let waits = matches!(taken, Taken::Wait);
@@ -266,18 +292,13 @@ impl Remote for Connection {
 
     fn get_copy(&mut self, s: &mut Session, wait: bool) -> SqlResult<Copied> {
         self.ready = None;
+        if let Some(copied) = self.copied.take() {
+            return Ok(copied);
+        }
         loop {
             let seen = self.net.events();
-            match self.talk.take_copy()? {
-                Copied::Nothing => {}
-                copied => return Ok(copied),
-            }
-            if self.pull() {
-                continue;
-            }
-            if self.over.is_some() {
-                self.talk.cut_copy();
-                return Ok(Copied::Done);
+            if let Some(copied) = self.copied_now()? {
+                return Ok(copied);
             }
             if !wait {
                 return Ok(Copied::Nothing);

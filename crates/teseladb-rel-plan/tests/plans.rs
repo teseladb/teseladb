@@ -7,8 +7,8 @@ use support::analyze::check_analyzed;
 use support::commands;
 use support::explain::check_explained;
 use support::{
-    check_all, check_methods, check_nodes, check_placed, check_placed_texts, check_predicates,
-    check_search,
+    check_all, check_methods, check_mutable, check_nodes, check_placed, check_placed_texts,
+    check_predicates, check_search, check_statistics,
 };
 
 #[test]
@@ -19,6 +19,26 @@ fn scans() {
 #[test]
 fn bitmaps() {
     check_all(include_str!("plans/bitmaps.txt"));
+}
+
+#[test]
+fn groups_before_the_joins() {
+    check_all(include_str!("plans/eager.txt"));
+}
+
+#[test]
+fn what_tells_equal_texts_apart_waits_for_the_groups() {
+    check_all(include_str!("plans/collations.txt"));
+}
+
+#[test]
+fn joins_by_partitions() {
+    check_all(include_str!("plans/partition_joins.txt"));
+}
+
+#[test]
+fn groups_by_partitions() {
+    check_all(include_str!("plans/partition_groups.txt"));
 }
 
 #[test]
@@ -37,7 +57,12 @@ fn the_methods_by_distance() {
 }
 
 #[test]
-fn a_search_reads_its_whole_index() {
+fn statistics_of_several_columns() {
+    check_statistics(include_str!("plans/stats.txt"));
+}
+
+#[test]
+fn a_search_is_of_its_index_and_comes_by_its_score() {
     check_search(include_str!("plans/search.txt"));
 }
 
@@ -59,6 +84,12 @@ fn functions_written_in_sql_in_the_from() {
 #[test]
 fn what_the_policies_of_a_table_let_see() {
     check_all(include_str!("plans/policies.txt"));
+}
+
+#[test]
+fn functions_of_the_catalog_written_in_sql() {
+    check_all(include_str!("plans/mutable.txt"));
+    check_mutable(include_str!("plans/mutable.txt"));
 }
 
 #[test]

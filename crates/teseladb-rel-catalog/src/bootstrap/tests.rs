@@ -392,3 +392,19 @@ fn constant(node: &Node) -> String {
         c.consttype, c.consttypmod, c.constcollid, c.constlen, c.constbyval
     )
 }
+
+#[test]
+fn the_functions_of_the_operators_are_described() {
+    let initial = initial().unwrap();
+    let of_functions: Vec<_> = initial
+        .forms::<PgDescription>()
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.classoid == PgProc::CATALOG)
+        .collect();
+    let ours = |d: &&PgDescription| d.description.starts_with("implementation of ");
+    assert_eq!((of_functions.len(), of_functions.iter().filter(ours).count()), (3415, 791));
+    let said = |oid| of_functions.iter().find(|d| d.objoid == Oid(oid)).map(|d| &*d.description);
+    // int4eq.
+    assert_eq!(said(65), Some("implementation of = operator"));
+}

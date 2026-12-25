@@ -12,7 +12,7 @@ use teseladb_hlc::Hlc;
 use teseladb_keys::rel::TableSpace;
 use teseladb_keys::rel::row;
 use teseladb_lsm::columns::typed::RowKinds;
-use teseladb_lsm::{ColumnPieces, Kind, KnownRows, Lsm, LsmConfig, Step};
+use teseladb_lsm::{ColumnPieces, KnownRows, Lsm, LsmConfig};
 use teseladb_multiraft::{CoreConfig, GroupDesc, MultiRaftCore, NodeClock};
 use teseladb_raftlog::{CoreStore, Disk, MemDisk, StorageConfig};
 use teseladb_range::ack::{W, WriteConcern};
@@ -21,6 +21,7 @@ use teseladb_range::host::{
     ChangesReq, DeleteReq, RangeError, RangeHost, ReadSpec, Reply, ReqId, RowsScan, TxnReq,
     next_key,
 };
+use teseladb_range::push::TxnView;
 use teseladb_range::pushdown::{self, Program, Room};
 use teseladb_range::read::ReadConcern;
 use teseladb_range::sm::RangeSm;
@@ -74,8 +75,6 @@ struct Node {
     sessions: Vec<SessionView>,
     /// What another session does meanwhile, and when.
     later: Vec<(u64, Box<dyn FnOnce()>)>,
-    /// How many of its bytes are told as one.
-    scale: u64,
 }
 
 /// The cluster from the seat of a session.
@@ -164,7 +163,6 @@ impl TestCluster {
             locks: NodeLocks::default(),
             sessions: vec![],
             later: vec![],
-            scale: 1,
         };
         (0..1_000).for_each(|_| n.turn());
         TestCluster(Rc::new(RefCell::new(n)), 0).seat()
@@ -199,11 +197,6 @@ impl TestCluster {
     /// A node no longer answers.
     pub fn lose_a_node(&self) {
         self.0.borrow_mut().all_answer = false;
-    }
-
-    /// Tells the size of what the ranges hold as so many times smaller than it is.
-    pub fn tell_smaller(&self, times: u64) {
-        self.0.borrow_mut().scale = times;
     }
 
     /// The ranges keep the history of so many milliseconds from now on.
@@ -458,11 +451,7 @@ impl Cluster for TestCluster {
     }
 
     fn clear(&self, (start, end): (&[u8], &[u8])) -> SqlResult<()> {
-        let read = Read {
-            ts: self.now(),
-            uncertain_to: None,
-            view: teseladb_range::push::TxnView::default(),
-        };
+        let read = Read { ts: self.now(), uncertain_to: None, view: TxnView::default() };
         for (from, to) in [(start, end.min(BORDER)), (start.max(BORDER), end)] {
             if from >= to {
                 continue;
@@ -506,31 +495,26 @@ impl Cluster for TestCluster {
         Ok(history.whole(from))
     }
 
-    /// What the ranges hold committed now, and the bytes of all their versions, as a node measures them.
-    fn held(&self, (start, end): (&[u8], &[u8])) -> SqlResult<Held> {
-        let mut n = self.0.borrow_mut();
-        let lsm = n.host.lsm().clone();
-        let now = Hlc { physical: n.wall(), logical: u32::MAX };
-        let (bytes, mut scan) = {
-            let lsm = lsm.borrow();
-            (lsm.interval_size(start, end).bytes, lsm.view().scan(start, end, now))
-        };
-        let mut keys = 0;
-        loop {
-            let step = scan.next(&mut lsm.borrow_mut());
-            match step {
-                Step::Item(item) => keys += u64::from(item.kind != Kind::Intent),
-                Step::Miss(_) => n.turn(),
-                Step::Done => break,
-                Step::Failed(e) => panic!("{e:?}"),
+    /// What is there now, counted row by row as a node does. What a transaction still has to take away is not counted.
+    fn held(&self, (start, end): (&[u8], &[u8]), view: &TxnView) -> SqlResult<Held> {
+        let read = Read { ts: self.now(), uncertain_to: None, view: view.clone() };
+        let mut held = Held::default();
+        for (_, first, last) in GROUPS {
+            let (from, to) = (start.max(first), end.min(last));
+            if from >= to {
+                continue;
+            }
+            held.leaders.push(1);
+            let mut next = Some(from.to_vec());
+            while let Some(at) = next.take() {
+                if let Ok((rows, more)) = self.scan((&at, to), &read, 10_000, false)? {
+                    held.keys += rows.len() as u64;
+                    held.bytes += rows.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum::<u64>();
+                    next = more;
+                }
             }
         }
-        let there = |g: &&(GroupId, &[u8], &[u8])| start < g.2 && g.1 < end;
-        Ok(Held {
-            leaders: GROUPS.iter().filter(there).map(|_| 1).collect(),
-            keys,
-            bytes: bytes / n.scale,
-        })
+        Ok(held)
     }
 
     fn pieces(&self, (start, end): (&[u8], &[u8])) -> SqlResult<Vec<Part>> {

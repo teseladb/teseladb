@@ -8,7 +8,7 @@ use super::settings::set_or_tell;
 use super::state::{self, Action, Change};
 use super::table::{Context, Source, flag};
 use super::{check, library, settings, value};
-use crate::channel::{self, Moment};
+use crate::channel::{self, Moment, Port};
 
 fn may_alter(s: &mut Session, name: Option<&str>) -> SqlResult<()> {
     let user = s.user;
@@ -73,6 +73,19 @@ pub fn alter(s: &mut Session, command: &AlterSystemStmt) -> SqlResult<()> {
     channel::of(s)?.port().alter_system(name, given.as_deref())
 }
 
+/// What is written when a cluster is created, as `setup_config` of the reference does: the configuration of text search
+/// of its language, which is always that of `C`.
+const CREATED: [(&str, &str); 1] = [("default_text_search_config", "pg_catalog.english")];
+
+/// The settings of the cluster at some moment. What was written later goes before what it was created with.
+fn settings_at(port: &dyn Port, at: Moment) -> Vec<(String, String)> {
+    let written = port.settings(at);
+    let is_written = |of: &str| written.iter().any(|(name, _)| name.eq_ignore_ascii_case(of));
+    let created = CREATED.into_iter().filter(|(name, _)| !is_written(name));
+    let created = created.map(|(name, value)| (name.to_owned(), value.to_owned()));
+    created.collect::<Vec<_>>().into_iter().chain(written).collect()
+}
+
 /// The version of the settings of the cluster the session has.
 #[derive(Default)]
 struct Version(u64);
@@ -92,12 +105,12 @@ pub(super) fn start(s: &mut Session) -> SqlResult<()> {
     let port = channel::of(s)?.port().clone();
     s.slot::<Version>().0 = port.settings_version();
     stack_from_platform(s)?;
-    for (name, value) in port.settings(Moment::Started) {
+    for (name, value) in settings_at(&*port, Moment::Started) {
         set_silently(s, &name, &value, Context::Postmaster);
     }
     // Before what was read again, so that their variables know which ones wait for the node to start again.
     library::preload_shared(s)?;
-    use_settings(s, &port.settings(Moment::Reloaded))
+    use_settings(s, &settings_at(&*port, Moment::Reloaded))
 }
 
 /// Sets them again if they were read again since the last time. The ones that need the node to start again wait for it.
@@ -108,7 +121,7 @@ pub fn reload(s: &mut Session) -> SqlResult<()> {
         return Ok(());
     }
     s.slot::<Version>().0 = version;
-    use_settings(s, &port.settings(Moment::Reloaded))
+    use_settings(s, &settings_at(&*port, Moment::Reloaded))
 }
 
 /// The settings as `ALTER SYSTEM` left them, in use or not.

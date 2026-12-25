@@ -3,8 +3,9 @@
 
 use teseladb_rel_core::ids::pg_type::INT4OID;
 use teseladb_rel_core::index_method::{ExtensionMethod, extension_method};
-use teseladb_rel_core::{Oid, Session, SqlResult};
+use teseladb_rel_core::{CacheId, Oid, Session, SqlResult};
 
+use crate::forms::{Form, PgAm, PgClass};
 use crate::lsyscache::get_function;
 
 /// What the indexes of an access method can do.
@@ -36,6 +37,8 @@ pub struct IndexMethod {
     pub support: i16,
     /// `amcanorderbyop`: an operator can say how near a row is.
     pub orders_by_operator: bool,
+    /// `amcanbackward`: a scan can go back over the rows it gave.
+    pub backward: bool,
     /// `amcanhash`: its entries are found by their hash.
     pub hashes: bool,
     /// `amstorage`: the type of its entries can be other than that of the column.
@@ -74,6 +77,7 @@ const NONE: IndexMethod = IndexMethod {
     strategies: 0,
     support: 0,
     orders_by_operator: false,
+    backward: false,
     hashes: false,
     storage: false,
     members: Members::Command,
@@ -94,6 +98,7 @@ pub fn index_method(s: &mut Session, handler: Oid) -> SqlResult<IndexMethod> {
             strategies: 5,
             members: Members::Types,
             support: 6,
+            backward: true,
             ..NONE
         },
         "hashhandler" => IndexMethod {
@@ -104,6 +109,7 @@ pub fn index_method(s: &mut Session, handler: Oid) -> SqlResult<IndexMethod> {
             strategies: 1,
             members: Members::Types,
             support: 3,
+            backward: true,
             hashes: true,
             ..NONE
         },
@@ -164,4 +170,11 @@ pub fn index_method(s: &mut Session, handler: Oid) -> SqlResult<IndexMethod> {
             }
         }
     })
+}
+
+/// `IndexSupportsBackwardScan`: whether a scan of an index can go back over the rows it gave.
+pub fn index_reads_backward(s: &mut Session, index: Oid) -> SqlResult<bool> {
+    let class = s.need(CacheId::Reloid, &[index.into()])?;
+    let method = s.need(CacheId::Amoid, &[PgClass::of(&class)?.relam.into()])?;
+    Ok(index_method(s, PgAm::of(&method)?.amhandler)?.backward)
 }

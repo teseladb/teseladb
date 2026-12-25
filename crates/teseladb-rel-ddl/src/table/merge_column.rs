@@ -40,12 +40,12 @@ fn check_same_type(s: &mut Session, old: &ColumnDef, new: &ColumnDef, what: &str
     Ok(())
 }
 
-fn join_compression(old: &mut ColumnDef, new: &ColumnDef, what: &str) -> SqlResult<()> {
+fn join_compression(old: &mut ColumnDef, new: &ColumnDef) -> SqlResult<()> {
     match (&old.compression, &new.compression) {
         (None, _) => old.compression.clone_from(&new.compression),
         (Some(one), Some(other)) if one != other => {
             let name = name_of(new);
-            let text = format!("{what} \"{name}\" has a compression method conflict");
+            let text = format!("column \"{name}\" has a compression method conflict");
             return Err(mismatch(text, one, other));
         }
         _ => {}
@@ -74,7 +74,7 @@ pub(super) fn join_inherited(
     } else if old.storage != new.storage {
         return Err(storage_conflict(old, new, WHAT));
     }
-    join_compression(old, new, WHAT)?;
+    join_compression(old, new)?;
     if old.generated != new.generated {
         let text = format!("{WHAT} \"{name}\" has a generation conflict");
         return Err(SqlError::new(states::DATATYPE_MISMATCH, text));
@@ -136,7 +136,7 @@ pub(super) fn join_own(
     } else if new.storage != 0 && old.storage != new.storage {
         return Err(storage_conflict(old, new, WHAT));
     }
-    join_compression(old, new, WHAT)?;
+    join_compression(old, new)?;
     old.is_not_null |= new.is_not_null;
     check_generation(old, new)?;
     if new.raw_default.is_some() {

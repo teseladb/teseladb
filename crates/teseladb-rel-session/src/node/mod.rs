@@ -22,6 +22,8 @@ use std::rc::Rc;
 
 use teseladb_hlc::Hlc;
 use teseladb_rel_core::{HashMap, Oid, Session, SqlError, SqlResult};
+use teseladb_rel_ext::stat_statements::Reset;
+pub use teseladb_rel_ext::stat_statements::Statements;
 use teseladb_rel_txn::deadlock::{SessionView, Wait};
 use teseladb_rel_txn::locks::Object;
 use teseladb_rel_txn::locks::node::{Blocked, NodeAsk, NodeLocks, Owner};
@@ -33,6 +35,7 @@ use crate::channel::Stop;
 pub use crate::logical::sender::status::{Sending, Stage};
 pub use crate::logical::workers::{Applying, Work};
 use crate::start::Of;
+use crate::stat::meter::{Meter, Meters};
 use crate::stat::table::{Counted, StatAsk, StatTable};
 
 /// What a session is doing (`pg_stat_activity`).
@@ -118,6 +121,10 @@ pub struct Activity {
     pub applying: Option<Applying>,
     /// What it counted and its node has not added yet. It does not leave the node.
     pub counted: Counted,
+    /// The statements it ran and its node has not added yet, and how many the node may keep. They do not leave the node.
+    pub statements: Option<(Statements, usize)>,
+    /// The name of its database and what it did there that its node has not added yet. It does not leave the node.
+    pub meter: Option<Box<(String, Meter)>>,
 }
 
 /// The commands that say how far they are, by the number of the reference.
@@ -213,6 +220,8 @@ pub enum Ask {
     Reload,
     /// To do something with what it has counted.
     Stats(StatAsk),
+    /// The statements it has counted, after it forgets something of them.
+    Statements(Option<Reset>),
     /// Its clock.
     Clock,
     /// The last of its transactions that committed.
@@ -246,6 +255,8 @@ pub enum Answer {
     Waits(Vec<SessionView>),
     /// What it has counted.
     Stats(Counted),
+    /// The statements it has counted.
+    Statements(Statements),
     /// A mark above those it gave.
     Clock(Hlc),
     /// The number of the transaction and its mark, if there is one since the node started.
@@ -275,6 +286,10 @@ pub trait Peers {
     /// had been told so many times. By default nobody tells.
     fn woken(&self, _since: u64) -> (u64, Vec<Oid>) {
         (0, Vec::new())
+    }
+    /// Starts a worker of a subscription in this node; whether it could. By default a node has none.
+    fn start(&self, _job: &crate::logical::workers::Job) -> bool {
+        false
     }
 }
 
@@ -322,6 +337,10 @@ pub struct Sessions<R> {
     pub locks: NodeLocks,
     /// What the node has counted.
     pub stats: StatTable,
+    /// The statements it has counted.
+    pub statements: Statements,
+    /// What it did since it started, for `/metrics`.
+    meters: Meters,
     exported: BTreeMap<String, (i32, Exported)>,
     exports: u64,
     changing: HashMap<Oid, u64>,
@@ -344,6 +363,8 @@ impl<R: Reach> Sessions<R> {
             xids: XidTable::default(),
             locks: NodeLocks::default(),
             stats: StatTable::default(),
+            statements: Statements::new(0),
+            meters: Meters::default(),
             exported: BTreeMap::new(),
             exports: 0,
             changing: HashMap::default(),
@@ -391,11 +412,20 @@ impl<R: Reach> Sessions<R> {
         self.entries.get(&backend).map(|e| &e.activity)
     }
 
-    /// Says what a session waits for.
-    pub fn waiting(&mut self, backend: i32, waits: Option<Wait>) {
-        if let Some(entry) = self.entries.get_mut(&backend) {
-            entry.waits = waits;
+    /// Says what a session waits for, at a moment in milliseconds of the clock.
+    pub fn waiting(&mut self, backend: i32, waits: Option<Wait>, now_ms: u64) {
+        let Some(entry) = self.entries.get_mut(&backend) else { return };
+        let ends = waits.is_none();
+        let before = std::mem::replace(&mut entry.waits, waits);
+        if let Some(before) = before.filter(|_| ends) {
+            self.meters.waited(now_ms.saturating_sub(before.since_ms));
         }
+    }
+
+    /// What the sessions do and did since the node started, as `/metrics` writes it.
+    #[must_use]
+    pub fn metrics(&self) -> String {
+        self.meters.render(self.entries.values().map(|e| &e.activity))
     }
 
     /// A session goes, with the snapshots it left and its locks of the tables of this node.
@@ -432,6 +462,12 @@ impl<R: Reach> Sessions<R> {
         if let Some(entry) = self.entries.get_mut(&backend) {
             change(&mut entry.activity);
             self.stats.add(std::mem::take(&mut entry.activity.counted));
+            if let Some((ran, max)) = entry.activity.statements.take() {
+                self.statements.absorb(ran, max);
+            }
+            if let Some(did) = entry.activity.meter.take() {
+                self.meters.add(entry.activity.database, *did);
+            }
         }
     }
 
@@ -558,6 +594,12 @@ impl<R: Reach> Sessions<R> {
                 Answer::Found(true)
             }
             Ask::Stats(ask) => Answer::Stats(self.stats.answer(ask)),
+            Ask::Statements(reset) => {
+                if let Some(reset) = reset {
+                    self.statements.reset(reset);
+                }
+                Answer::Statements(self.statements.clone())
+            }
             Ask::Clock => Answer::Clock(Hlc { physical: now_ms, logical: 0 }),
             Ask::LastCommit => Answer::LastCommit(self.last_commit),
             Ask::Subscriptions(at_once) => {

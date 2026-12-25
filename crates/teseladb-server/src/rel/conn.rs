@@ -17,6 +17,8 @@ use teseladb_rel_core::{Env, Session, Severity, SqlError, SqlResult, states};
 use teseladb_rel_nodes::explain::{Explaining, MemoryUse};
 use teseladb_rel_session::channel::{self, Arrived, Channel, Moment, Port, Stop};
 use teseladb_rel_session::dispatch::{self, Flow};
+use teseladb_rel_session::logical::apply;
+use teseladb_rel_session::logical::workers::Job;
 use teseladb_rel_session::start::{Client, Login, Progress};
 use teseladb_rel_session::stat::{self, server};
 use teseladb_rel_session::wiring::Core;
@@ -52,7 +54,10 @@ pub(super) struct Conn {
     /// Its number in the shard.
     pub(super) id: u64,
     backend: Cell<i32>,
-    socket: Rc<RefCell<ConnectedSocket>>,
+    /// `None` for a session without a connection.
+    socket: Option<Rc<RefCell<ConnectedSocket>>>,
+    /// What a session that answers the HTTP port says, which goes nowhere else; `None` for any other.
+    kept: Option<RefCell<Vec<u8>>>,
     /// Where it writes; nothing while something is written.
     output: RefCell<Option<DataSink>>,
     writing: Cell<bool>,
@@ -98,11 +103,11 @@ enum Came {
 }
 
 /// A message that runs, among those that run at once in the shard.
-struct Place(Rc<Side>);
+pub(super) struct Place(Rc<Side>);
 
 impl Place {
     /// Waits for a place, unless the message is of a transaction in course, which others may wait for.
-    async fn take(side: &Rc<Side>, at_once: bool) -> Result<Place, ExceptionPtr> {
+    pub(super) async fn take(side: &Rc<Side>, at_once: bool) -> Result<Place, ExceptionPtr> {
         while !at_once && side.running.get() >= RUNNING {
             side.places.as_ref().wait().await?;
         }
@@ -129,12 +134,36 @@ impl Conn {
         output: DataSink,
         frames: Frames,
     ) -> Rc<Conn> {
+        Conn::with(side, side.next_conn(), Some((socket, output)), frames, None)
+    }
+
+    /// One of a session without a client, whose number the node already gave.
+    pub(super) fn worker(side: &Rc<Side>, id: u64, backend: i32) -> Rc<Conn> {
+        let conn = Conn::with(side, id, None, Frames::default(), None);
+        conn.set_backend(backend);
+        conn
+    }
+
+    /// One of a session that answers a request of the HTTP port.
+    pub(super) fn asker(side: &Rc<Side>) -> Rc<Conn> {
+        Conn::with(side, side.next_conn(), None, Frames::default(), Some(RefCell::default()))
+    }
+
+    fn with(
+        side: &Rc<Side>,
+        id: u64,
+        client: Option<(Rc<RefCell<ConnectedSocket>>, DataSink)>,
+        frames: Frames,
+        kept: Option<RefCell<Vec<u8>>>,
+    ) -> Rc<Conn> {
+        let (socket, output) = client.unzip();
         Rc::new(Conn {
             side: side.clone(),
-            id: side.next_conn(),
+            id,
             backend: Cell::new(0),
             socket,
-            output: RefCell::new(Some(output)),
+            kept,
+            output: RefCell::new(output),
             writing: Cell::new(false),
             frames: RefCell::new(frames),
             gone: Cell::new(false),
@@ -154,6 +183,11 @@ impl Conn {
 
     pub(super) fn set_backend(&self, backend: i32) {
         self.backend.set(backend);
+    }
+
+    /// What the session said since the last time, if somebody reads it here.
+    pub(super) fn kept(&self) -> Vec<u8> {
+        self.kept.as_ref().map(RefCell::take).unwrap_or_default()
     }
 
     /// Its number among those of the cluster.
@@ -181,8 +215,10 @@ impl Conn {
         if why == Stop::Terminate {
             self.ends.set(true);
             // A client that does not read would keep it forever.
-            if self.writing.get() {
-                shut(&self.socket);
+            if self.writing.get()
+                && let Some(socket) = &self.socket
+            {
+                shut(socket);
             }
         }
         self.news.signal();
@@ -289,17 +325,19 @@ impl Conn {
         run: impl FnOnce(&mut Session) -> T + 'static,
     ) -> Result<Option<T>, ExceptionPtr> {
         let conn = self.clone();
-        sql_thread::run(crate::sql::group::known(), move || {
-            let mut session = loop {
-                match conn.session.try_borrow_mut() {
-                    Ok(session) => break session,
-                    // It is saying that its transaction goes on.
-                    Err(_) => sql_thread::sleep(BUSY),
-                }
-            };
-            session.as_mut().map(|(s, _)| run(s))
-        })
-        .await
+        sql_thread::run(crate::sql::group::known(), move || conn.hold(run)).await
+    }
+
+    /// Runs something with the session in the engine thread of whoever calls it.
+    pub(super) fn hold<T>(&self, run: impl FnOnce(&mut Session) -> T) -> Option<T> {
+        let mut session = loop {
+            match self.session.try_borrow_mut() {
+                Ok(session) => break session,
+                // It is saying that its transaction goes on.
+                Err(_) => sql_thread::sleep(BUSY),
+            }
+        };
+        session.as_mut().map(|(s, _)| run(s))
     }
 
     /// Serves the client from its start to its end.
@@ -314,17 +352,7 @@ impl Conn {
         let number = self.side.node.sessions().number(self.backend()).unwrap_or_default();
         let conn = self.clone();
         let cluster = Rc::new(NodeCluster::of_session(&self.side, self, number));
-        let opened = sql_thread::run(crate::sql::group::known(), move || {
-            let (mut session, txns) = core.session(cluster, conn.clone());
-            server::attach(&mut session, Rc::new(NodeFacts(conn.side.clone())));
-            let network = Rc::new(dial::Network::new(conn.side.clone(), conn.news.clone()));
-            *session.slot::<Network>() = Network(Some(Rc::new(remote::Client(network))));
-            session.slot::<Explaining>().memory = memory_use;
-            let channel = channel::of(&mut session)?;
-            conn.channel.replace(Rc::downgrade(&channel));
-            conn.session.replace(Some((session, txns)));
-            Ok::<_, SqlError>(())
-        });
+        let opened = sql_thread::run(crate::sql::group::known(), move || conn.open(&core, cluster));
         let result = match opened.await {
             Ok(Ok(())) => self.converse(key, startup, client, until).await,
             Ok(Err(e)) => {
@@ -333,6 +361,46 @@ impl Conn {
             }
             Err(e) => Err(e),
         };
+        self.close(number).await?;
+        result
+    }
+
+    /// Makes its session.
+    pub(super) fn open(self: &Rc<Self>, core: &Core, cluster: Rc<NodeCluster>) -> SqlResult<()> {
+        let (mut session, txns) = core.session(cluster, self.clone());
+        server::attach(&mut session, Rc::new(NodeFacts(self.side.clone())));
+        let network = Rc::new(dial::Network::new(self.side.clone(), self.news.clone()));
+        *session.slot::<Network>() = Network(Some(Rc::new(remote::Client(network))));
+        session.slot::<Explaining>().memory = memory_use;
+        let channel = channel::of(&mut session)?;
+        self.channel.replace(Rc::downgrade(&channel));
+        self.session.replace(Some((session, txns)));
+        Ok(())
+    }
+
+    /// Does the work of a worker of a subscription, from its start to its end.
+    pub(super) async fn work(self: &Rc<Self>, job: Job) -> Result<(), ExceptionPtr> {
+        // It gives its place while it waits, as a message does.
+        let _place = Place::take(&self.side, true).await?;
+        let number = self.side.node.sessions().number(self.backend()).unwrap_or_default();
+        let conn = self.clone();
+        let done = sql_thread::run(crate::sql::group::known(), move || {
+            let cluster = Rc::new(NodeCluster::of_session(&conn.side, &conn, number));
+            let opened = conn.side.core().and_then(|core| conn.open(&core, cluster));
+            if let Err(e) = opened {
+                outside::log(&e);
+            }
+            if let Some((s, _)) = conn.session.borrow_mut().as_mut() {
+                apply::run(s, &job);
+            }
+        });
+        let done = done.await;
+        self.close(number).await?;
+        done
+    }
+
+    /// Ends its session, if it has one, and takes it from among those of the node.
+    pub(super) async fn close(self: &Rc<Self>, number: u64) -> Result<(), ExceptionPtr> {
         self.ending.set(true);
         self.closed.set(true);
         self.room.signal();
@@ -349,12 +417,13 @@ impl Conn {
                 if let Err(e) = dispatch::end(&mut s) {
                     outside::log(&e);
                 }
-                stat::disconnected(&mut s, conn.abandoned.get());
+                if conn.socket.is_some() || conn.kept.is_some() {
+                    stat::disconnected(&mut s, conn.abandoned.get());
+                }
             }
             conn.side.leave(&conn, number);
         });
-        ended.await?;
-        result
+        ended.await
     }
 
     async fn converse(
@@ -499,6 +568,13 @@ impl Port for Conn {
     }
 
     fn send(&self, bytes: &mut Vec<u8>) -> SqlResult<()> {
+        if self.socket.is_none() {
+            match &self.kept {
+                Some(kept) => kept.borrow_mut().append(bytes),
+                None => bytes.clear(),
+            }
+            return Ok(());
+        }
         let Some(mut output) = self.output.take() else {
             bytes.clear();
             return Err(lost());
@@ -517,7 +593,7 @@ impl Port for Conn {
             if let Some(message) = self.take()? {
                 return Ok(Some(message));
             }
-            if self.gone.get() {
+            if self.gone.get() || self.socket.is_none() {
                 return Ok(None);
             }
             self.check()?;

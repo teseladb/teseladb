@@ -11,7 +11,7 @@ mod show;
 mod state;
 mod statement;
 mod system;
-mod table;
+pub(crate) mod table;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -26,6 +26,7 @@ use teseladb_rel_nodes::hooks::{Settings, WrittenNumbers};
 pub use functions::FUNCTIONS;
 pub use library::load;
 pub use show::{by_name, show, show_desc, show_of_plans};
+pub(crate) use state::boot_values;
 pub use state::{Action, Change, begin_level, check_name, end_level, reset_all, set};
 pub use statement::{report_changes, set_from_client, set_statement, set_transaction_modes};
 pub use system::{alter, reload};

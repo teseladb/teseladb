@@ -10,9 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use teseladb_io::engine::answer as mpsc;
 
-use teseladb_auth::authz;
-use teseladb_auth::privileges::{self, Privilege};
-use teseladb_auth::users::{EXTERNAL_DB, RoleName, UserName};
+use teseladb_auth::users::{EXTERNAL_DB, UserName};
 use teseladb_bson::{Document, Value};
 use teseladb_io::engine::{CoreInput, CoreSender, CoreSenders};
 use teseladb_meta::catalog::{Catalog, Namespace};
@@ -22,12 +20,13 @@ use teseladb_rest::media::{self, Format};
 use teseladb_tls::{CertifiedKey, ClientConfig, Trust};
 use teseladb_types::{GroupId, NodeId};
 use teseladb_wire::commands::parameters::{GET_CLUSTER_PARAMETER, SET_CLUSTER_PARAMETER};
-use teseladb_wire::commands::roles::Graph;
-use teseladb_wire::commands::{Backend, Ctx, Shared, run as run_command};
+use teseladb_wire::commands::{Ctx, Shared, run as run_command};
 use teseladb_x509::{Certificate, PrivateKey};
 
 use crate::admin_http::{self, Caller, HttpRequest, HttpResponse, JSON, Method, PROMETHEUS};
+use crate::admin_roles::Needs;
 use crate::backend::{NodeHandle, ServerBackend};
+use crate::backup::Task;
 use crate::catalog_ops::{CatalogAnswer, CatalogReq};
 use crate::cli::{TLS_CA_FILE, TLS_CERTIFICATE_KEY_FILE};
 use crate::data::{DataReply, DataReq};
@@ -146,11 +145,10 @@ pub trait AdminBackend: Send + Sync {
     fn create_token(&self, ttl: Duration) -> Answer;
     /// A new node key and certificate of the cluster's CA, in use at once (013 FR-006).
     fn rotate_certificates(&self) -> Answer;
-    /// The privileges of `user`, with those of the roles it inherits; none if it does not exist.
-    fn privileges(&self, user: &UserName) -> Result<Vec<Privilege>, AdminError>;
-    /// A step of a backup or a restore (007 FR-021).
-    /// A restore's audit events carry `caller`, the port's user (`None`: a node of the cluster or
-    /// without TLS).
+    /// Whether the role of SQL `role` has what `needs` asks; one that does not exist has nothing.
+    fn allows(&self, role: &str, needs: Needs) -> Result<bool, AdminError>;
+    /// A step of a backup or a restore (039 FR-006). The log names `caller`, the port's user (`None`: a node of the
+    /// cluster or without TLS).
     fn backup(&self, op: crate::backup::Op, caller: Option<&UserName>) -> Answer;
     /// `{tenants: [{_id, name}]}` (007 FR-025).
     fn tenants(&self) -> Answer;
@@ -178,24 +176,17 @@ pub trait AdminBackend: Send + Sync {
     ) -> Answer;
 }
 
-/// The built-in role whose privileges `/metrics` asks for (013 FR-017).
-pub const METRICS_ROLE: &str = "clusterMonitor";
-/// The built-in role whose privileges the commands ask for (013 FR-017).
-pub const COMMANDS_ROLE: &str = "clusterAdmin";
-
 fn refused(status: u16, message: String) -> HttpResponse {
     json(Err(AdminError { status, message }))
 }
 
-/// The answer of the port to `req` from `caller`: `/healthz` for anyone; for a user, the
-/// privileges of the roles [`roles_for`] names (013 FR-017: `clusterMonitor` for `/metrics`,
-/// `clusterAdmin` for the other routes, with `backup` or `restore` for theirs), and anything for
-/// a node of the cluster or on a node without TLS.
+/// The answer of the port to `req` from `caller`: `/healthz` for anyone; for a user, what its role of SQL may
+/// ([`crate::admin_roles`]); and anything for a node of the cluster or on a node without TLS.
 pub fn answer(req: &HttpRequest, caller: &Caller, b: &dyn AdminBackend) -> HttpResponse {
     if req.path == HEALTHZ {
         return route(req, b);
     }
-    let user = match caller {
+    let subject = match caller {
         Caller::Open | Caller::Member => return route(req, b),
         Caller::Anonymous => {
             return refused(
@@ -203,50 +194,19 @@ pub fn answer(req: &HttpRequest, caller: &Caller, b: &dyn AdminBackend) -> HttpR
                 "the administration port needs a client certificate over TLS".to_owned(),
             );
         }
-        Caller::User(name) => UserName::new(name.clone(), EXTERNAL_DB),
+        Caller::User(name) => name,
     };
-    let roles = roles_for(&req.path);
-    let needed: Vec<Privilege> = roles
-        .iter()
-        .flat_map(|role| privileges::builtin(&RoleName::new(*role, "admin")).unwrap_or_default())
-        .collect();
-    match b.privileges(&user) {
-        Ok(has) if authz::holds_all(&has, &needed) => route_as(req, b, Some(&user)),
-        Ok(_) => refused(
-            403,
-            format!(
-                "{user} is not authorized: {} needs the privileges of {}",
-                req.path,
-                roles.join(" and ")
-            ),
-        ),
+    let needs = crate::admin_roles::needs(&req.path);
+    let allowed = match crate::admin_roles::common_name(subject) {
+        Some(role) if needs != Needs::Node => b.allows(&role, needs),
+        _ => Ok(false),
+    };
+    match allowed {
+        Ok(true) => route_as(req, b, Some(&UserName::new(subject.clone(), EXTERNAL_DB))),
+        Ok(false) => {
+            refused(403, format!("{subject} is not authorized: {} needs {needs}", req.path))
+        }
         Err(e) => json(Err(e)),
-    }
-}
-
-/// The built-in role whose privileges a backup asks for besides `clusterAdmin`'s (025 lane R47):
-/// it reads every document of the cluster, which `clusterAdmin` alone may not.
-pub const BACKUP_ROLE: &str = "backup";
-/// The built-in role whose privileges a restore asks for besides `clusterAdmin`'s (025 lane R47):
-/// it writes every document and replaces the users and roles (007 FR-037), which `clusterAdmin`
-/// alone may not.
-pub const RESTORE_ROLE: &str = "restore";
-
-/// The built-in roles whose privileges a route of the port asks for: `clusterMonitor`'s for
-/// `/metrics`, `clusterAdmin`'s for the others, and with them `backup`'s for the routes of a
-/// backup and `restore`'s for those of a restore, as the reference tools ask a user of the
-/// reference server.
-fn roles_for(path: &str) -> Vec<&'static str> {
-    let under =
-        |root: &str| path == root || path.strip_prefix(root).is_some_and(|r| r.starts_with('/'));
-    if path == METRICS {
-        vec![METRICS_ROLE]
-    } else if under(crate::backup::BACKUP) {
-        vec![COMMANDS_ROLE, BACKUP_ROLE]
-    } else if under(crate::backup::RESTORE) {
-        vec![COMMANDS_ROLE, RESTORE_ROLE]
-    } else {
-        vec![COMMANDS_ROLE]
     }
 }
 
@@ -1559,7 +1519,11 @@ impl AdminBackend for NodeAdmin {
             .collect();
         lsm_metrics(&mut out, &lsm);
         crate::pushed::metrics(&mut out);
-        crate::sql::metrics::render(&mut out);
+        // Those of the SQL over documents have the same names.
+        match crate::rel::metrics() {
+            Some(text) => out.push_str(&text),
+            None => crate::sql::metrics::render(&mut out),
+        }
         let indexes = self.embed_index_series();
         crate::embed_metrics::render(&mut out, self.handle.senders.len(), &indexes);
         crate::tenant_limits::metrics(&self.handle.routes, &mut out);
@@ -1758,14 +1722,11 @@ impl AdminBackend for NodeAdmin {
     }
 
     fn backup(&self, op: crate::backup::Op, caller: Option<&UserName>) -> Answer {
-        crate::backup::run_op(self, op, caller)
+        crate::backup::run_op(self, op, caller.map(|u| u.user.as_str()))
     }
 
-    fn privileges(&self, user: &UserName) -> Result<Vec<Privilege>, AdminError> {
-        let mut backend = ServerBackend::new(self.handle.clone(), self.handle.node.0);
-        let unavailable = |e: teseladb_wire::error::CommandError| AdminError::unavailable(e.errmsg);
-        let roles = backend.user(user).map_err(unavailable)?.map(|u| u.roles).unwrap_or_default();
-        Ok(Graph::new(&mut backend).inherit(&roles, None).map_err(unavailable)?.privileges)
+    fn allows(&self, role: &str, needs: Needs) -> Result<bool, AdminError> {
+        crate::rel::roles::allows(role, needs).map_err(AdminError::unavailable)
     }
 }
 
@@ -1882,20 +1843,19 @@ pub enum AdminAction {
         /// How long it lives.
         ttl: Duration,
     },
-    /// `backup --at <mark|now> --out <dir>` (007 FR-021).
+    /// `backup --at <mark|now|date> --out <dir>` (039 FR-006).
     Backup {
         /// The mark (`seconds.increment`), or `now`.
         at: Option<String>,
         /// Where the backup goes.
         out: String,
     },
-    /// `restore --from <dir>` (007 FR-021).
+    /// `restore --from <dir> [--resume]` (039 FR-006).
     Restore {
         /// Where the backup is.
         from: String,
-        /// `--security-parameters restore`: the backup's audit, HTTP and MCP parameters are set
-        /// too (025 lane R47); `keep`, the default, leaves the cluster's own.
-        security_parameters: bool,
+        /// Goes on with a restore of the same backup that was cut.
+        resume: bool,
     },
     /// `tenant create|list|drop` (007 FR-025).
     Tenant(crate::admin_tenants::TenantAction),
@@ -1997,8 +1957,8 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
             continue;
         }
         // `--clear` of `tenant access` takes no value.
-        // Nor does `--normalize` of `model import`.
-        if name == "clear" || name == crate::admin_model_import::NORMALIZE {
+        // Nor do `--normalize` of `model import` and `--resume` of `restore`.
+        if ["clear", "resume", crate::admin_model_import::NORMALIZE].contains(&name) {
             opts.push((name.to_owned(), String::new()));
             continue;
         }
@@ -2015,27 +1975,9 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
                     other => return Err(format!("--format: text or json, not {other}")),
                 }
             }
-            "collection"
-            | "at"
-            | "ttl"
-            | "core"
-            | "out"
-            | "from"
-            | "user"
-            | "db"
-            | "role"
-            | "expires-after-days"
-            | "name"
-            | "primary"
-            | "allow"
-            | "security-parameters"
-            | "tenant"
-            | "api"
-            | "endpoint"
-            | "model"
-            | "rerank-model"
-            | "indexing-key-file"
-            | "query-key-file" => {
+            "collection" | "at" | "ttl" | "core" | "out" | "from" | "user" | "db" | "role"
+            | "expires-after-days" | "name" | "primary" | "allow" | "tenant" | "api"
+            | "endpoint" | "model" | "rerank-model" | "indexing-key-file" | "query-key-file" => {
                 opts.push((name.to_owned(), value));
             }
             limit if crate::admin_tenants::LIMIT_OPTIONS.contains(&limit) => {
@@ -2095,22 +2037,15 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
             let out = opt("out").ok_or("backup needs --out <dir>")?;
             // A mark that does not read is a usage error, before anything is asked of the node.
             let at = opt("at");
-            if let Some(mark) = at.as_deref().filter(|m| *m != "now") {
+            if let Some(mark) = at.as_deref().filter(|m| *m != crate::backup::NOW) {
                 crate::backup::parse_mark(mark)?;
             }
             AdminAction::Backup { at, out }
         }
         ["restore"] => {
-            allow(&["from", "security-parameters"])?;
-            let security_parameters = match opt("security-parameters").as_deref() {
-                None | Some("keep") => false,
-                Some("restore") => true,
-                Some(other) => {
-                    return Err(format!("--security-parameters: keep or restore, not {other}"));
-                }
-            };
+            allow(&["from", "resume"])?;
             let from = opt("from").ok_or("restore needs --from <dir>")?;
-            AdminAction::Restore { from, security_parameters }
+            AdminAction::Restore { from, resume: opt("resume").is_some() }
         }
         ["token", "create"] => {
             allow(&["ttl"])?;
@@ -2185,8 +2120,8 @@ usage: teseladb admin [--node <ip:port>] [--format text|json] [--dbpath <dir>]
   topology set <${name:ROUTER}|replicaset> [--name <set>] [--primary <host:port>]
   token create [--ttl <90s|30m|1h|2d>]
   cert rotate
-  backup [--at <seconds.increment|now>] --out <dir>
-  restore --from <dir> [--security-parameters <keep|restore>]
+  backup [--at <now|seconds.increment|date>] --out <dir>
+  restore --from <dir> [--resume]
   tenant create <name>
   tenant list
   tenant drop <name>
@@ -2255,12 +2190,12 @@ pub fn run(o: &AdminOpts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             (Method::Post, format!("{TOKENS}?ttl={}", ttl.as_secs()), String::new())
         }
         AdminAction::Backup { at, out: dir } => {
-            let dir = std::path::Path::new(dir);
-            return crate::backup::run(o, Ok(dir), (at.as_deref(), false), out, err);
+            let task = Task::Backup(at.as_deref(), std::path::Path::new(dir));
+            return crate::backup::run(o, task, out, err);
         }
-        AdminAction::Restore { from, security_parameters } => {
-            let from = std::path::Path::new(from);
-            return crate::backup::run(o, Err(from), (None, *security_parameters), out, err);
+        AdminAction::Restore { from, resume } => {
+            let task = Task::Restore(std::path::Path::new(from), *resume);
+            return crate::backup::run(o, task, out, err);
         }
         AdminAction::Tenant(t) => match crate::admin_tenants::request(t) {
             Ok(r) => r,
@@ -2796,25 +2731,13 @@ mod tests {
             self.called(format!("tenant {name} {op:?}"))
         }
 
-        fn privileges(&self, user: &UserName) -> Result<Vec<Privilege>, AdminError> {
-            match user.user.as_str() {
-                "CN=broken" => Err(AdminError::unavailable("Group 0 did not answer")),
-                "CN=operator" | "CN=backups" | "CN=restores" => {
-                    let extra = match user.user.as_str() {
-                        "CN=backups" => Some(BACKUP_ROLE),
-                        "CN=restores" => Some(RESTORE_ROLE),
-                        _ => None,
-                    };
-                    let roles = std::iter::once(COMMANDS_ROLE).chain(extra);
-                    Ok(roles
-                        .flat_map(|r| privileges::builtin(&RoleName::new(r, "admin")).unwrap())
-                        .collect())
-                }
-                "CN=monitor" => {
-                    Ok(privileges::builtin(&RoleName::new(METRICS_ROLE, "admin")).unwrap())
-                }
-                "CN=admin" => Ok(privileges::builtin(&RoleName::new("root", "admin")).unwrap()),
-                _ => Ok(Vec::new()),
+        fn allows(&self, role: &str, needs: Needs) -> Result<bool, AdminError> {
+            match role {
+                "broken" => Err(AdminError::unavailable("the database system is starting up")),
+                "admin" => Ok(true),
+                "monitor" => Ok(needs == Needs::Monitor),
+                "backups" => Ok(needs == Needs::Backup),
+                _ => Ok(false),
             }
         }
     }
@@ -3022,7 +2945,12 @@ mod tests {
         }
         assert_eq!(
             (status(&user("CN=monitor"), METRICS), status(&user("CN=monitor"), NODES)),
-            (200, 403)
+            (200, 200)
+        );
+        let tokens = "/admin/config/x";
+        assert_eq!(
+            (status(&user("CN=monitor"), tokens), status(&user("CN=admin"), tokens)),
+            (403, 200)
         );
         assert_eq!(
             (status(&user("CN=nobody"), METRICS), status(&user("CN=nobody"), NODES)),
@@ -3035,34 +2963,27 @@ mod tests {
         assert_eq!(status(&user("CN=broken"), NODES), 503);
         // `/healthz` needs nothing.
         assert_eq!(status(&Caller::Anonymous, HEALTHZ), 200);
-        let r = answer(&req(Method::Get, NODES, ""), &user("CN=monitor"), &b);
+        let r = answer(&req(Method::Get, tokens, ""), &user("CN=monitor"), &b);
         let d = media::decode(&r.body, Format::Relaxed).unwrap();
         assert_eq!(
             d.get("error"),
             Some(&Value::String(
-                "$external.CN=monitor is not authorized: /admin/nodes needs the privileges of clusterAdmin".into()
+                "CN=monitor is not authorized: /admin/config/x needs a superuser".into()
             ))
         );
-        assert_eq!(b.calls.lock().unwrap().len(), 3, "only the allowed requests ran");
+        assert_eq!(b.calls.lock().unwrap().len(), 5, "only the allowed requests ran");
     }
 
-    /// 025 lane R47: a restore step and a change of a parameter reach the backend with the user
-    /// of the client certificate, which their audit events name; a node of the cluster, or a
-    /// node without TLS, with none.
     #[test]
-    fn the_caller_goes_down_to_a_restore_and_a_parameter_change() {
+    fn the_caller_goes_down_to_a_backup_and_a_parameter_change() {
         let b = Fake::default();
         let user = Caller::User("CN=admin".to_owned());
         let set = req(Method::Post, "/admin/config/x", r#"{"a": 1}"#);
-        let finish = req(
-            Method::Post,
-            "/admin/restore/finish",
-            r#"{"catalog": {"$binary": {"base64": "AQ==", "subType": "00"}}}"#,
-        );
+        let begin = req(Method::Post, "/admin/backup", "");
         assert_eq!(answer(&set, &user, &b).status, 200);
-        assert_eq!(answer(&finish, &user, &b).status, 200);
+        assert_eq!(answer(&begin, &user, &b).status, 200);
         assert_eq!(answer(&set, &Caller::Open, &b).status, 200);
-        assert_eq!(answer(&finish, &Caller::Member, &b).status, 200);
+        assert_eq!(answer(&begin, &Caller::Member, &b).status, 200);
         let admin = Some("CN=admin".to_owned());
         assert_eq!(*b.callers.lock().unwrap(), vec![admin.clone(), admin, None, None]);
     }
@@ -3087,46 +3008,27 @@ mod tests {
         );
     }
 
-    /// 025 lane R47: a backup reads every document and a restore writes them and replaces the
-    /// users and roles; `clusterAdmin` alone reaches neither, as on the reference server, where
-    /// the reference tools need the `backup` and `restore` roles.
     #[test]
-    fn a_backup_needs_the_backup_role_and_a_restore_the_restore_role_besides_cluster_admin() {
+    fn a_backup_needs_its_roles_and_a_restore_the_certificate_of_a_node() {
         let b = Fake::default();
         let user = |n: &str| Caller::User(n.to_owned());
-        let post = |c: &Caller, t: &str| answer(&req(Method::Post, t, ""), c, &b).status;
-        let backup = "/admin/backup";
-        let fetch = "/admin/backup/7/0?at=1.1";
-        let restore = "/admin/restore/prepare";
-        let finish = "/admin/restore/finish";
-        let get = |c: &Caller, t: &str| answer(&req(Method::Get, t, ""), c, &b).status;
-        // clusterAdmin alone: every other route, no backup or restore.
-        assert_eq!(get(&user("CN=operator"), NODES), 200);
-        for t in [backup, restore, finish] {
-            assert_eq!(post(&user("CN=operator"), t), 403, "{t}");
+        let status = |m: Method, c: &Caller, t: &str| answer(&req(m, t, ""), c, &b).status;
+        let fetch = "/admin/backup/7/0?at=1.1&start=06&end=07";
+        for (who, may) in [("CN=backups", true), ("CN=admin", true), ("CN=monitor", false)] {
+            assert_eq!(status(Method::Post, &user(who), "/admin/backup") == 200, may, "{who}");
+            assert_eq!(status(Method::Get, &user(who), fetch) == 200, may, "{who}");
         }
-        assert_eq!(get(&user("CN=operator"), fetch), 403);
-        // With backup: backups only.
-        assert_ne!(post(&user("CN=backups"), backup), 403);
-        assert_ne!(get(&user("CN=backups"), fetch), 403);
-        assert_eq!(post(&user("CN=backups"), restore), 403);
-        // With restore: restores only.
-        assert_ne!(post(&user("CN=restores"), restore), 403);
-        assert_ne!(post(&user("CN=restores"), finish), 403);
-        assert_eq!(post(&user("CN=restores"), backup), 403);
-        // root holds both; a path that only starts like them is not theirs.
-        assert_ne!(post(&user("CN=admin"), backup), 403);
-        assert_ne!(post(&user("CN=admin"), restore), 403);
-        assert_eq!(roles_for("/admin/backups"), vec![COMMANDS_ROLE]);
-        assert_eq!(roles_for("/admin/restore"), vec![COMMANDS_ROLE, RESTORE_ROLE]);
-        let r = answer(&req(Method::Post, backup, ""), &user("CN=operator"), &b);
+        // Not even a superuser restores: a cluster that waits has no roles, and one that has them does not wait.
+        let held = "/admin/restore/7/1";
+        assert_eq!(status(Method::Get, &user("CN=admin"), held), 403);
+        assert_eq!(status(Method::Get, &Caller::Anonymous, held), 401);
+        for c in [Caller::Member, Caller::Open] {
+            assert_eq!(status(Method::Get, &c, held), 200, "{c:?}");
+        }
+        let r = answer(&req(Method::Post, "/admin/backup", ""), &user("CN=monitor"), &b);
         let d = media::decode(&r.body, Format::Relaxed).unwrap();
-        assert_eq!(
-            d.get("error"),
-            Some(&Value::String(
-                "$external.CN=operator is not authorized: /admin/backup needs the privileges of clusterAdmin and backup".into()
-            ))
-        );
+        let says = "CN=monitor is not authorized: /admin/backup needs a member of pg_read_all_data and pg_checkpoint";
+        assert_eq!(d.get("error"), Some(&Value::String(says.into())));
     }
 
     #[test]

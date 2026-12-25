@@ -1,8 +1,7 @@
 //! Translated from the parts of optimizer/path/allpaths.c, optimizer/util/pathnode.c and optimizer/path/pathkeys.c of the
 //! reference (see NOTICE) about the relations whose rows are those of several others.
 //!
-//! The paths that several workers share are in `distributed/append.rs`. Not here yet: the joins and the groups by partitions,
-//! which the reference has off unless it is told.
+//! The paths that several workers share are in `distributed/append.rs`.
 
 use std::rc::Rc;
 
@@ -44,6 +43,16 @@ pub(crate) const PART_OF_TUPLE: f64 = 0.5;
 pub(super) fn set_append_size(p: &mut Planner<'_>, root: RootId, rel: RelId) -> SqlResult<()> {
     p.s.check_stack()?;
     let relid = p.st[rel].relid;
+    let r = &p.st[rel];
+    // The whole row of a partition is not that of its table.
+    let whole_row = r.attr(0).and_then(|at| r.attr_needed.get(at));
+    if r.kind == RelKind::Base
+        && r.part_keys.is_some()
+        && whole_row.is_some_and(|needed| needed.is_empty())
+        && p.s.guc.on("enable_partitionwise_join", false)
+    {
+        p.st[rel].consider_partitionwise_join = true;
+    }
     let (mut tuples, mut rows, mut size) = (0.0, 0.0, 0.0);
     let mut widths = vec![0.0; p.st[rel].attr_widths.len()];
     for info in children_of(p.st, root, relid) {
@@ -72,6 +81,7 @@ pub(super) fn set_append_size(p: &mut Planner<'_>, root: RootId, rel: RelId) -> 
             add_child_equivalences(p, root, &infos, rel, child)?;
         }
         p.st[child].has_eclass_joins = p.st[rel].has_eclass_joins;
+        p.st[child].consider_partitionwise_join |= p.st[rel].consider_partitionwise_join;
         if p.st[rel].consider_parallel {
             partial::consider(p, root, child)?;
         }

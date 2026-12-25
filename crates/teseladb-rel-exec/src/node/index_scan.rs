@@ -96,8 +96,7 @@ impl ByIndex {
         let spec = ScanSpec {
             index: Some(self.index),
             keys,
-            // A distance to nothing is the same for every row.
-            order_by: self.order.values(s, es)?.unwrap_or_default(),
+            order_by: self.order.order(s, es)?,
             direction,
             columns: self.columns.clone(),
             index_only: self.index_only,

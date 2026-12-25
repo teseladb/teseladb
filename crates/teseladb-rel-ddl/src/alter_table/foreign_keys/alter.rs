@@ -67,10 +67,13 @@ impl Enforcing<'_> {
         let table = open_oid(s, form.conrelid, self.mode)?;
         let changed = form.conenforced != enforced;
         if changed {
-            save(
-                s,
-                &PgConstraint { conenforced: enforced, convalidated: enforced, ..form.clone() },
-            )?;
+            let mut new =
+                PgConstraint { conenforced: enforced, convalidated: enforced, ..form.clone() };
+            if self.how.alter_deferrability {
+                new.condeferrable = self.how.deferrable;
+                new.condeferred = self.how.initdeferred;
+            }
+            save(s, &new)?;
         }
         let partitioned = table.kind == RELKIND_PARTITIONED_TABLE
             || get_rel_relkind(s, form.confrelid)? == RELKIND_PARTITIONED_TABLE;

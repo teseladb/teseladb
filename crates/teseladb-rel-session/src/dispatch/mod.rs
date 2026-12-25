@@ -11,6 +11,7 @@ pub(crate) mod tag;
 #[cfg(test)]
 mod tests;
 pub mod utility;
+mod wait;
 
 use teseladb_rel_core::{Session, Severity, SqlError, SqlResult, states};
 use teseladb_rel_nodes::{Node, PlannedStmt, TransactionStmtKind};
@@ -65,6 +66,34 @@ fn start_command(s: &mut Session) -> SqlResult<()> {
     let timeout = s.guc.int("statement_timeout", 0);
     channel::of(s)?.limit_statement(timeout * 1000);
     Ok(())
+}
+
+/// Starts the transaction of a session that has no client, unless it has one: what it does has no limit of time.
+pub(crate) fn begin(s: &mut Session) -> SqlResult<()> {
+    start_command(s)?;
+    channel::of(s)?.unlimit_statement();
+    Ok(())
+}
+
+/// Commits that transaction, if there is one.
+pub(crate) fn finish(s: &mut Session) -> SqlResult<()> {
+    finish_command(s)
+}
+
+/// Whether that transaction is in course.
+pub(crate) fn is_started(s: &mut Session) -> bool {
+    s.slot::<State>().started
+}
+
+/// Undoes what is in course.
+pub(crate) fn undo(s: &mut Session) -> SqlResult<()> {
+    let undone = block::abort_current_transaction(s)
+        .and_then(|()| crate::portal::after_error(s))
+        .and_then(|()| logical::after_error(s))
+        .and_then(|()| leases::end(s));
+    let state = s.slot::<State>();
+    (state.started, state.pipelining, state.commit_at_once) = (false, false, false);
+    undone
 }
 
 /// Runs something in a transaction of its own, or in the one there is.
@@ -217,6 +246,7 @@ fn recover(s: &mut Session, e: &SqlError) -> SqlResult<Flow> {
     let channel = channel::of(s)?;
     channel.unlimit_statement();
     channel.error(s, e)?;
+    crate::stat::meter::failed(s, e);
     if e.code == states::T_R_DEADLOCK_DETECTED {
         crate::stat::deadlock(s);
     }
@@ -225,12 +255,8 @@ fn recover(s: &mut Session, e: &SqlError) -> SqlResult<Flow> {
         channel.flush(s)?;
         return Ok(Flow::End);
     }
-    let undone = block::abort_current_transaction(s)
-        .and_then(|()| crate::portal::after_error(s))
-        .and_then(|()| logical::after_error(s))
-        .and_then(|()| leases::end(s));
+    let undone = undo(s);
     let state = s.slot::<State>();
-    (state.started, state.pipelining, state.commit_at_once) = (false, false, false);
     state.ignores = state.extended;
     let ignores = state.ignores;
     if let Err(e) = undone {
@@ -250,6 +276,9 @@ fn recover(s: &mut Session, e: &SqlError) -> SqlResult<Flow> {
 
 /// The connection ends: undoes what it left open and drops its temporary tables.
 pub fn end(s: &mut Session) -> SqlResult<()> {
+    if let Ok(channel) = channel::of(s) {
+        channel.ends();
+    }
     block::abort_out_of_any_transaction(s)?;
     logical::end_session(s)?;
     if s.database.is_valid() { temporary::end(s) } else { Ok(()) }

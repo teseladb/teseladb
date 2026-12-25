@@ -145,7 +145,7 @@ fn fill(
     let checked = domain_has_constraints(s, form.atttypid)?;
     let mut kept = false;
     if let Some(default) = default_of_new(s, &form, new, checked)? {
-        let expr = ready(s, default)?;
+        let expr = ready(s, default, table)?;
         let generated = new.generated != 0;
         work.tables[at].values.push(NewValue { column: number, expr: expr.clone(), generated });
         if kind == RELKIND_RELATION

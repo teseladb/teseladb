@@ -3,26 +3,34 @@
 
 use std::rc::Rc;
 
+use teseladb_rel_catalog::relcache::{index_predicate, statistics_objects};
 use teseladb_rel_core::array::Array;
-use teseladb_rel_core::ids::pg_type::TEXTOID;
-use teseladb_rel_core::ids::{CacheId, pg_am, pg_attribute, pg_class, pg_index, pg_opclass};
+use teseladb_rel_core::ids::pg_attribute::ATTRIBUTE_GENERATED_VIRTUAL;
+use teseladb_rel_core::ids::pg_type::{INT2OID, TEXTOID};
+use teseladb_rel_core::ids::{
+    CacheId, pg_am, pg_attribute, pg_class, pg_index, pg_opclass, pg_statistic,
+    pg_statistic_ext as ext, pg_statistic_ext_data as made,
+};
 use teseladb_rel_core::index_method::extension_method;
 use teseladb_rel_core::index_support::{PLACEHOLDER, SpgConfig, call};
-use teseladb_rel_core::relation::{ElementLayout, Relation};
+use teseladb_rel_core::relation::{ElementLayout, IndexInfo, Relation};
+use teseladb_rel_core::services::WaitPolicy;
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::partition::{need_partition_key, partition_desc, partition_qual};
 use teseladb_rel_nodes::{Bitmapset, Node, TargetEntry, Var, from_text};
+use teseladb_rel_parse::rewrite::generation_expression;
 
 use super::catalog::not_null_is_valid;
 use super::const_fold::eval_const_expressions;
 use super::expr::expr_type;
 use super::make::{ands_explicit, ands_implicit};
-use super::manip::change_var_nodes;
+use super::manip::{change_var_nodes, replace_rte_variables};
 use super::typcache::opfamily_proc;
 use super::width::{estimate_rel_size, relation_data_width};
 use crate::foreign;
 use crate::info::rel::{
-    AmRoutine, FIRST_LOW_INVALID_ATTRIBUTE, IndexOptInfo, PartInfo, RelOptInfo, has_storage,
+    AmRoutine, FIRST_LOW_INVALID_ATTRIBUTE, IndexOptInfo, PartBounds, PartInfo, PartKeys,
+    RelOptInfo, StatisticExtInfo, has_storage,
 };
 use crate::info::target::entry;
 use crate::info::{Planner, RootId};
@@ -103,19 +111,95 @@ pub fn get_relation_info(
     }
     // The indexes of a table that others inherit are not of its children.
     if !inhparent || partitioned {
+        // Nobody can drop one while the plan that may read it is in use.
+        let mode = p.st[root].rte(rel.relid)?.rellockmode;
         for index in &table.indexes {
+            if mode != NO_LOCK {
+                p.s.txn().lock_table(p.s, *index, mode, WaitPolicy::Block)?;
+            }
             if let Some(info) = index_info(p, root, *index, &table, rel)? {
                 rel.indexlist.insert(0, Rc::new(info));
             }
         }
     }
+    rel.statlist = statistics(p, root, &table, rel.relid)?;
     if inhparent && partitioned {
-        rel.part = Some(Rc::new(partitions(p.s, relation, rel.relid)?));
+        let part = partitions(p.s, relation, rel.relid)?;
+        rel.nparts = Some(part.desc.oids.len());
+        rel.part_bounds = Some(PartBounds::Table(part.desc.clone()));
+        rel.part_keys = Some(Rc::new(PartKeys {
+            key: part.key.clone(),
+            exprs: part.exprs.iter().map(|expr| vec![expr.clone()]).collect(),
+            nullable: vec![Vec::new(); part.exprs.len()],
+        }));
+        rel.part = Some(Rc::new(part));
     }
     if table.kind == pg_class::RELKIND_FOREIGN_TABLE {
         foreign::fill(p.s, relation, rel)?;
     }
     Ok(())
+}
+
+/// `get_relation_statistics`: the statistics of several columns and of expressions that were made.
+fn statistics(
+    p: &mut Planner<'_>,
+    root: RootId,
+    table: &Relation,
+    relid: i32,
+) -> SqlResult<Vec<Rc<StatisticExtInfo>>> {
+    const KINDS: [(i16, u8); 4] = [
+        (made::STXDNDISTINCT, ext::STATS_EXT_NDISTINCT),
+        (made::STXDDEPENDENCIES, ext::STATS_EXT_DEPENDENCIES),
+        (made::STXDMCV, ext::STATS_EXT_MCV),
+        (made::STXDEXPR, ext::STATS_EXT_EXPRESSIONS),
+    ];
+    let mut found = Vec::new();
+    for stat_oid in statistics_objects(p.s, table.oid)? {
+        let row = p.s.need(CacheId::Statextoid, &[stat_oid.into()])?;
+        let layout = ElementLayout::builtin(INT2OID)
+            .ok_or_else(|| SqlError::internal("a number has no layout"))?;
+        let mut keys = Bitmapset::new();
+        for key in Array::from_datum(row.need(ext::STXKEYS)?, layout)?.values.iter().flatten() {
+            keys.insert(key.as_i16()? as usize);
+        }
+        let mut exprs = Vec::new();
+        for mut expr in expressions(p, root, &row, ext::STXEXPRS, relid)? {
+            expand_generated(p.s, table, relid, &mut expr)?;
+            exprs.push(eval_const_expressions(p.s, Some(&mut p.st.view(root)), None, expr)?);
+        }
+        for inherit in [true, false] {
+            let keys_of = [stat_oid.into(), inherit.into()];
+            let Some(data) = p.s.lookup(CacheId::Statextdatastxoid, &keys_of)? else { continue };
+            for (column, kind) in KINDS {
+                if data.get(column).is_some() {
+                    let (keys, exprs) = (keys.clone(), exprs.clone());
+                    found.push(Rc::new(StatisticExtInfo { stat_oid, inherit, kind, keys, exprs }));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// `expand_generated_columns_in_expr`: the columns whose value is not kept, as their expressions.
+fn expand_generated(
+    s: &mut Session,
+    table: &Relation,
+    relid: i32,
+    expr: &mut Node,
+) -> SqlResult<()> {
+    let is_virtual = |attno: i16| {
+        table.desc.attribute(attno).is_some_and(|c| c.generated == ATTRIBUTE_GENERATED_VIRTUAL)
+    };
+    let mut replace = |v: &Var| -> SqlResult<Node> {
+        if !is_virtual(v.varattno) {
+            return Ok(v.clone().into());
+        }
+        let mut of = generation_expression(s, table, v.varattno)?;
+        change_var_nodes(&mut of, 1, relid, 0)?;
+        Ok(of)
+    };
+    replace_rte_variables(expr, relid, 0, &mut replace, Some(&mut false))
 }
 
 /// `set_relation_partition_info`.
@@ -217,7 +301,7 @@ fn index_info(
         found.canreturn.push(can);
     }
     if has_storage(index.kind) {
-        size_index(p.s, &index, &mut found, rel.tuples)?;
+        size_index(p.s, (table, &index), &mut found, rel.tuples)?;
     }
     Ok(Some(found))
 }
@@ -262,6 +346,16 @@ fn can_return(s: &mut Session, index: &IndexOptInfo, column: usize) -> SqlResult
         },
         _ => false,
     })
+}
+
+/// The condition of an index with its constants worked out: `RelationGetIndexPredicate`. One that is always met is none.
+pub fn worked_index_predicate(s: &mut Session, index: &IndexInfo) -> SqlResult<Vec<Node>> {
+    let kept = index_predicate(index)?;
+    if kept.is_empty() {
+        return Ok(kept);
+    }
+    let whole = eval_const_expressions(s, None, None, ands_explicit(kept))?;
+    Ok(ands_implicit(Some(canonicalize_qual(s, whole, false)?)))
 }
 
 /// The expressions a column of `pg_index` holds, of the table with a number in the query.
@@ -326,11 +420,55 @@ fn index_tlist(index: &IndexOptInfo, table: &Relation, relid: i32) -> SqlResult<
     Ok(list)
 }
 
+/// `BTEQUALIMAGE_PROC`.
+const EQUAL_IMAGE: i16 = 4;
+/// What the place of a row takes in an entry of several.
+const PLACE: f64 = 6.0;
+/// How a table is locked that is already locked.
+const NO_LOCK: i32 = 0;
+
+/// How many entries a tree has when each keeps the places of all the rows with its values (`_bt_dedup_pass`). `None` when it
+/// cannot (`_bt_allequalimage`) or it is not known how many values there are.
+fn shared_entries(
+    s: &mut Session,
+    table: &Relation,
+    info: &IndexOptInfo,
+) -> SqlResult<Option<f64>> {
+    if info.relam != pg_am::BTREE_AM_OID || info.ncolumns != info.nkeycolumns {
+        return Ok(None);
+    }
+    let mut all = 1.0;
+    for column in 0..info.nkeycolumns {
+        let (family, on) = (info.opfamily[column], info.opcintype[column]);
+        let whose = match info.indexkeys[column] {
+            0 => (info.indexoid, column as i16 + 1),
+            attno => (table.oid, attno),
+        };
+        let key = [whose.0.into(), whose.1.into(), false.into()];
+        let Some(row) = s.lookup(CacheId::Statrelattinh, &key)? else { return Ok(None) };
+        let distinct = f64::from(row.need(pg_statistic::STADISTINCT)?.as_f32()?);
+        if distinct == 0.0 {
+            return Ok(None);
+        }
+        let function = opfamily_proc(s, family, on, on, EQUAL_IMAGE)?;
+        if !function.is_valid() {
+            return Ok(None);
+        }
+        let alike = s.call(function, info.indexcollations[column], &[Some(on.into())])?;
+        if !alike.map_or(Ok(false), |alike| alike.as_bool())? {
+            return Ok(None);
+        }
+        // Less than zero is a part of the rows.
+        all *= if distinct < 0.0 { -distinct * info.tuples } else { distinct };
+    }
+    Ok(Some(all.min(info.tuples)))
+}
+
 /// The pages, the entries and the height of an index. The entries of the primary key are the rows (D-252), and an index just made
 /// has no size yet: the pages are then those its columns would take.
 fn size_index(
     s: &mut Session,
-    index: &Rc<Relation>,
+    (table, index): (&Relation, &Rc<Relation>),
     info: &mut IndexOptInfo,
     rows: f64,
 ) -> SqlResult<()> {
@@ -339,7 +477,11 @@ fn size_index(
     info.tuples = if info.indpred.is_empty() { rows } else { tuples.min(rows) };
     let width = (relation_data_width(s, index.oid, &index.desc, None)? + 7) / 8 * 8 + ENTRY_HEADER;
     info.pages = if primary || pages == 0.0 {
-        let mut level = (info.tuples * f64::from(width) / LEAF).ceil();
+        let mut bytes = info.tuples * f64::from(width);
+        if let Some(distinct) = shared_entries(s, table, info)? {
+            bytes = bytes.min(distinct * f64::from(width) + info.tuples * PLACE);
+        }
+        let mut level = (bytes / LEAF).ceil();
         // The first page says where the root is, and the levels above the entries have their own.
         let mut all = 1.0 + level;
         while level > 1.0 {

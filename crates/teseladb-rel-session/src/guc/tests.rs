@@ -96,6 +96,12 @@ fn the_values_that_are_worked_out_are_those_of_the_reference() {
         ("timezone", "est5edt,99,300", "EST5EDT,99,300"),
         ("timezone", "FOO-3 ", "FOO-3 "),
         ("client_encoding", "latin1", "LATIN1"),
+        ("log_min_messages", "autovacuum:debug1, warning", "warning, autovacuum:debug1"),
+        (
+            "log_min_messages",
+            "walsender:debug3, backend:error, FATAL, archiver:debug2",
+            "fatal, archiver:debug2, backend:error, walsender:debug3",
+        ),
         ("client_encoding", "unicode", "UTF8"),
         ("application_name", "a\t\u{f1}", "a\\x09\\xc3\\xb1"),
         ("a.b", "1", "1"),
@@ -166,6 +172,13 @@ fn a_change_that_is_refused_says_so_as_the_reference() {
             "22023",
             invalid("log_min_messages", "warning, error"),
             Some("Redundant specification of default log level."),
+        ),
+        (
+            "output_plugin_libraries",
+            "pgoutput,",
+            "22023",
+            invalid("output_plugin_libraries", "pgoutput,"),
+            Some("List syntax is invalid."),
         ),
         (
             "nothing",

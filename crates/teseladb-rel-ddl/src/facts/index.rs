@@ -49,7 +49,7 @@ pub(super) fn of_index(s: &mut Session, call: &mut FnCall<'_>) -> Answer {
         "clusterable" => Some(of.clusterable),
         "index_scan" => Some(of.one_by_one),
         "bitmap_scan" => Some(reads(method).has_getbitmap),
-        "backward_scan" => Some(matches!(method, pg_am::BTREE_AM_OID | pg_am::HASH_AM_OID)),
+        "backward_scan" => Some(of.backward),
         _ => None,
     }
     .map(Into::into))
@@ -139,7 +139,8 @@ fn distance(
     can: bool,
 ) -> SqlResult<Option<bool>> {
     if !matches!(method, pg_am::GIST_AM_OID | pg_am::SPGIST_AM_OID) {
-        return Ok((!can).then_some(false));
+        // The other methods that order by an operator are those of the vectors, which do it by their first column.
+        return Ok(Some(can && number == 1));
     }
     let Some((family, of)) = class_of(s, index, number)? else { return Ok(None) };
     if method == pg_am::GIST_AM_OID {
@@ -196,4 +197,21 @@ fn returnable(s: &mut Session, method: Oid, index: Oid, number: i16) -> SqlResul
         },
         _ => Some(false),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::kit;
+
+    /// As `hnswproperty` and `ivfflatproperty` say.
+    #[test]
+    fn an_index_of_vectors_orders_by_distance_in_its_first_column() {
+        let mut kit = kit();
+        let s = &mut kit.session;
+        let (method, index) = (Oid(20_000), Oid(20_001));
+        assert_eq!(distance(s, method, index, 1, true).unwrap(), Some(true));
+        assert_eq!(distance(s, method, index, 2, true).unwrap(), Some(false));
+        assert_eq!(distance(s, pg_am::BTREE_AM_OID, index, 1, false).unwrap(), Some(false));
+    }
 }

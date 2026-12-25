@@ -1,338 +1,318 @@
-//! 007 T034: a backup at a mark while the writes go on, and its restore into an empty cluster
-//! (FR-021, SC-007, plan «Copias de seguridad», contract `admin-cli.md`). `teseladb admin backup
-//! --at <mark|now> --out <dir>` writes the files of every range up to the mark and
-//! `manifest.bson`; `teseladb admin restore --from <dir>` brings them into a cluster without
-//! collections, and refuses a cluster that has any.
+//! 039 FR-006: a backup of the databases while they are written, and its restore into a new cluster that waits for it
+//! (contract `backup-admin.md`): what was committed before the mark and nothing else, with its roles and its indexes, on
+//! every replica; and a restore that was cut goes on.
 
 #[cfg(target_os = "linux")]
 mod common;
 #[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
-
 #[cfg(target_os = "linux")]
-use std::net::SocketAddr;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
-#[cfg(target_os = "linux")]
-use std::time::Duration;
-
-#[cfg(target_os = "linux")]
-use common::{Client, READY, batch, config, docs, ok, until};
-#[cfg(target_os = "linux")]
-use teseladb_bson::{Document, RawDoc, Value};
-
-#[cfg(target_os = "linux")]
-use teseladb_rest::media::{Format, decode};
-#[cfg(target_os = "linux")]
-use teseladb_server::admin_http::{Method, request};
-#[cfg(target_os = "linux")]
-use teseladb_server::backup::Cli;
-#[cfg(target_os = "linux")]
-use teseladb_server::node::NodeConfig;
-#[cfg(target_os = "linux")]
-use teseladb_server::procs::NodeProc;
-
-#[cfg(target_os = "linux")]
-fn main() {
-    procs::main(
-        &[
-            (
-                "a_backup_at_a_mark_restores_what_was_written_up_to_it_into_an_empty_cluster",
-                a_backup_at_a_mark_restores_what_was_written_up_to_it_into_an_empty_cluster,
-            ),
-            (
-                "a_restore_into_three_nodes_leaves_every_replica_with_the_data",
-                a_restore_into_three_nodes_leaves_every_replica_with_the_data,
-            ),
-            (
-                "a_restore_cut_while_a_replica_ingests_leaves_the_cluster_to_the_next_one",
-                a_restore_cut_while_a_replica_ingests_leaves_the_cluster_to_the_next_one,
-            ),
-            (
-                "a_backup_under_writes_holds_everything_acknowledged_before_it_and_nothing_torn",
-                a_backup_under_writes_holds_everything_acknowledged_before_it_and_nothing_torn,
-            ),
-        ],
-        &[("admin", |a| joining(a.join.clone()))],
-    );
-}
-
-#[cfg(target_os = "linux")]
-fn joining(join: Vec<String>) -> NodeConfig {
-    NodeConfig { admin_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))), ..config(join) }
-}
-
-/// How long a node's core may take to answer a test.
-#[cfg(target_os = "linux")]
-const ASK: std::time::Duration = std::time::Duration::from_secs(2);
-
-#[cfg(target_os = "linux")]
-fn admin(at: &str, args: &[&str]) -> (i32, String, String) {
-    let argv: Vec<String> =
-        ["admin", "--node", at].iter().chain(args).map(|s| (*s).to_owned()).collect();
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = teseladb_server::run(&argv, &mut out, &mut err, &|| true);
-    (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
-}
-
-/// A directory of its own under the system's temporary one, removed at the end.
-#[cfg(target_os = "linux")]
-struct Dir(PathBuf);
-
-#[cfg(target_os = "linux")]
-impl Dir {
-    fn new(name: &str) -> Dir {
-        let p = std::env::temp_dir().join(format!("teseladb-backup-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        Dir(p)
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// The SST files under `dir`, at any depth.
-#[cfg(target_os = "linux")]
-fn sst_files(dir: &std::path::Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for e in std::fs::read_dir(dir).unwrap() {
-        let p = e.unwrap().path();
-        if p.is_dir() {
-            found.extend(sst_files(&p));
-        } else if p.extension().is_some_and(|e| e == "sst") {
-            found.push(p);
-        }
-    }
-    found
-}
-
-/// The count of `app.c`, or `None` while the cluster cannot answer it.
-#[cfg(target_os = "linux")]
-fn try_count(c: &mut Client) -> Option<i32> {
-    match c.run("app", Document::new().with("count", "c")).get("n") {
-        Some(Value::Int32(n)) => Some(*n),
-        _ => None,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn count(c: &mut Client) -> i32 {
-    let r = c.run("app", Document::new().with("count", "c"));
-    match r.get("n") {
-        Some(Value::Int32(n)) => *n,
-        other => panic!("{other:?} in {r:?}"),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn a_backup_at_a_mark_restores_what_was_written_up_to_it_into_an_empty_cluster() {
-    let out = Dir::new("out");
-    let n = teseladb_server::procs::start_self("admin", &[], None, &[]);
-    assert!(n.wait_ready(READY));
-    let at = n.admin_addr().unwrap().to_string();
-    let mut c = Client::new(&n);
-    let r = c.run("app", Document::new().with("insert", "c").with("documents", docs(0..20)));
-    assert!(ok(&r), "{r:?}");
-    let (code, text, err) =
-        admin(&at, &["backup", "--at", "now", "--out", out.0.to_str().unwrap()]);
-    assert_eq!(code, 0, "{text}{err}");
-    // A write after the backup's mark is not in it.
-    let r = c.run("app", Document::new().with("insert", "c").with("documents", docs(20..25)));
-    assert!(ok(&r), "{r:?}");
-    let manifest = std::fs::read(out.0.join("manifest.bson")).expect("manifest.bson");
-    let m = Document::from(RawDoc::from_bytes(&manifest).unwrap());
-    assert_eq!(m.get("format"), Some(&Value::Int32(1)), "{m:?}");
-    assert!(matches!(m.get("at"), Some(Value::Timestamp { .. })), "{m:?}");
-    let Some(Value::Array(ranges)) = m.get("ranges") else { panic!("{m:?}") };
-    assert!(!ranges.is_empty());
-    // A cluster with collections refuses the restore and stays as it was.
-    let (code, _, err) = admin(&at, &["restore", "--from", out.0.to_str().unwrap()]);
-    assert_ne!(code, 0);
-    assert!(err.contains("empty"), "{err}");
-    assert_eq!(count(&mut c), 25);
-    n.stop();
-    // An empty cluster takes it: the catalog and the documents up to the mark.
-    let fresh = teseladb_server::procs::start_self("admin", &[], None, &[]);
-    assert!(fresh.wait_ready(READY));
-    let at = fresh.admin_addr().unwrap().to_string();
-    let (code, text, err) = admin(&at, &["restore", "--from", out.0.to_str().unwrap()]);
-    assert_eq!(code, 0, "{text}{err}");
-    let mut c = Client::new(&fresh);
-    until("the restored documents", || (count(&mut c) == 20).then_some(()));
-    let r = c.run(
-        "app",
-        Document::new().with("find", "c").with("filter", Document::new().with("_id", 3)),
-    );
-    assert_eq!(batch(&r, "firstBatch").len(), 1, "{r:?}");
-    // A damaged file is refused before anything changes.
-    let file = sst_files(&out.0.join("ranges")).into_iter().next().expect("an SST file");
-    let mut bytes = std::fs::read(&file).unwrap();
-    bytes[0] ^= 0xff;
-    std::fs::write(&file, bytes).unwrap();
-    let other = teseladb_server::procs::start_self("admin", &[], None, &[]);
-    assert!(other.wait_ready(READY));
-    let at = other.admin_addr().unwrap().to_string();
-    let (code, _, err) = admin(&at, &["restore", "--from", out.0.to_str().unwrap()]);
-    assert_ne!(code, 0);
-    assert!(err.contains("SHA-256"), "{err}");
-    other.stop();
-    fresh.stop();
-}
-
-#[cfg(target_os = "linux")]
-fn a_restore_into_three_nodes_leaves_every_replica_with_the_data() {
-    let out = Dir::new("three");
-    let n = teseladb_server::procs::start_self("admin", &[], None, &[]);
-    assert!(n.wait_ready(READY));
-    let mut c = Client::new(&n);
-    let r = c.run("app", Document::new().with("insert", "c").with("documents", docs(0..30)));
-    assert!(ok(&r), "{r:?}");
-    let at = n.admin_addr().unwrap().to_string();
-    let (code, text, err) = admin(&at, &["backup", "--out", out.0.to_str().unwrap()]);
-    assert_eq!(code, 0, "{text}{err}");
-    n.stop();
-    // A cluster of three nodes, its data range on all three.
-    let n1 = teseladb_server::procs::start_self("admin", &[], None, &[]);
-    assert!(n1.wait_ready(READY));
-    let seed = vec![n1.peer_addr().to_string()];
-    let n2 = teseladb_server::procs::start_self("admin", &seed, None, &[]);
-    let n3 = teseladb_server::procs::start_self("admin", &seed, None, &[]);
-    assert!(n2.wait_ready(READY) && n3.wait_ready(READY));
-    let voters = |n: &NodeProc| n.data_status(ASK).map_or(0, |s| s.voters.len());
-    until("three replicas", || (voters(&n1) == 3).then_some(()));
-    let at = n1.admin_addr().unwrap().to_string();
-    let (code, text, err) = admin(&at, &["restore", "--from", out.0.to_str().unwrap()]);
-    assert_eq!(code, 0, "{text}{err}");
-    // Every replica has the data: with the range's leader stopped, the others still answer with
-    // every document.
-    let mut nodes = vec![n1, n2, n3];
-    until("three replicas again", || nodes.iter().all(|n| voters(n) == 3).then_some(()));
-    let leads = |n: &NodeProc| {
-        n.data_status(ASK).is_some_and(|s| s.role == Some(teseladb_raft::Role::Leader))
-    };
-    let leader = until("a leader", || nodes.iter().position(leads));
-    let mut c = Client::new(&nodes[(leader + 1) % 3]);
-    until("the restored documents", || (try_count(&mut c) == Some(30)).then_some(()));
-    nodes.remove(leader).stop();
-    let mut c = Client::new(&nodes[1]);
-    until("the documents without the old leader", || (try_count(&mut c) == Some(30)).then_some(()));
-    for n in nodes {
-        n.stop();
-    }
-}
-
-/// What the CLI's restore calls the node's port with: the answer's document, or its error.
-#[cfg(target_os = "linux")]
-fn port(at: String) -> impl Fn(Method, &str, &[u8]) -> Result<Document, String> {
-    move |method, target, body| {
-        let (status, answer) = request(&at, method, target, body).map_err(|e| e.to_string())?;
-        let doc = decode(&answer, Format::Relaxed).map_err(|e| format!("{e:?}"))?;
-        match (status, doc.get("error")) {
-            (200, _) => Ok(doc),
-            (_, Some(Value::String(m))) => Err(m.clone()),
-            _ => Err(format!("HTTP {status}")),
-        }
-    }
-}
-
-/// A restore cut while a replica ingests (its worker died, or it waited for nothing) leaves the
-/// cluster without collections, and the next restore into it brings every document (007 FR-021).
-#[cfg(target_os = "linux")]
-fn a_restore_cut_while_a_replica_ingests_leaves_the_cluster_to_the_next_one() {
-    let out = Dir::new("cut");
-    let n = teseladb_server::procs::start_self("admin", &[], None, &[]);
-    assert!(n.wait_ready(READY));
-    let mut c = Client::new(&n);
-    let r = c.run("app", Document::new().with("insert", "c").with("documents", docs(0..30)));
-    assert!(ok(&r), "{r:?}");
-    let at = n.admin_addr().unwrap().to_string();
-    let (code, text, err) = admin(&at, &["backup", "--out", out.0.to_str().unwrap()]);
-    assert_eq!(code, 0, "{text}{err}");
-    n.stop();
-    let n1 = teseladb_server::procs::start_self("admin", &[], None, &[]);
-    assert!(n1.wait_ready(READY));
-    let seed = vec![n1.peer_addr().to_string()];
-    let n2 = teseladb_server::procs::start_self("admin", &seed, None, &[]);
-    let n3 = teseladb_server::procs::start_self("admin", &seed, None, &[]);
-    assert!(n2.wait_ready(READY) && n3.wait_ready(READY));
-    let voters = |n: &NodeProc| n.data_status(ASK).map_or(0, |s| s.voters.len());
-    until("three replicas", || (voters(&n1) == 3).then_some(()));
-    let call = port(n1.admin_addr().unwrap().to_string());
-    let prepared = call(Method::Post, "/admin/restore/prepare", b"{}").unwrap();
-    let Some(Value::Int32(range)) = prepared.get("range") else { panic!("{prepared:?}") };
-    // The first replica gets the files and starts ingesting them; nobody waits for it.
-    let cut = Cli { call: &call, wait: Duration::ZERO }.restore(&out.0);
-    assert!(matches!(&cut, Err(m) if m.contains("did not ingest the files in time")), "{cut:?}");
-    let next = Cli { call: &call, wait: Duration::from_secs(60) }.restore(&out.0);
-    assert_eq!(next, Ok(()));
-    let mut c = Client::new(&n1);
-    until("the restored documents", || (try_count(&mut c) == Some(30)).then_some(()));
-    // A replica of a cluster with collections never clears its range for a restore.
-    let ingest = r#"{"files": 1, "at": {"$timestamp": {"t": 1, "i": 0}}}"#;
-    let refused =
-        call(Method::Post, &format!("/admin/restore/{range}/1/ingest"), ingest.as_bytes());
-    assert!(matches!(&refused, Err(m) if m.contains("it has collections")), "{refused:?}");
-    assert_eq!(count(&mut c), 30);
-    for n in [n1, n2, n3] {
-        n.stop();
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn a_backup_under_writes_holds_everything_acknowledged_before_it_and_nothing_torn() {
-    let out = Dir::new("load");
-    let n = teseladb_server::procs::start_self("admin", &[], None, &[]);
-    assert!(n.wait_ready(READY));
-    let at = n.admin_addr().unwrap().to_string();
-    let mut c = Client::new(&n);
-    let r = c.run("app", Document::new().with("insert", "c").with("documents", docs(0..10)));
-    assert!(ok(&r), "{r:?}");
-    // A writer inserts one document at a time while the backup runs.
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let acked = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(10));
-    let writer = {
-        let (stop, acked) = (stop.clone(), acked.clone());
-        let mut w = Client::new(&n);
-        std::thread::spawn(move || {
-            let mut i = 10;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) && i < 2_000 {
-                let d = Document::new().with("insert", "c").with("documents", docs(i..i + 1));
-                assert!(ok(&w.run("app", d)));
-                i += 1;
-                acked.store(i, std::sync::atomic::Ordering::Relaxed);
-            }
-        })
-    };
-    let before = acked.load(std::sync::atomic::Ordering::Relaxed);
-    let (code, text, err) = admin(&at, &["backup", "--out", out.0.to_str().unwrap()]);
-    let after = acked.load(std::sync::atomic::Ordering::Relaxed);
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    writer.join().unwrap();
-    assert_eq!(code, 0, "{text}{err}");
-    n.stop();
-    let fresh = teseladb_server::procs::start_self("admin", &[], None, &[]);
-    assert!(fresh.wait_ready(READY));
-    let at = fresh.admin_addr().unwrap().to_string();
-    let (code, text, err) = admin(&at, &["restore", "--from", out.0.to_str().unwrap()]);
-    assert_eq!(code, 0, "{text}{err}");
-    let mut c = Client::new(&fresh);
-    let n = until("the restored documents", || try_count(&mut c));
-    // The documents are a prefix of the writer's: every one acknowledged before the backup
-    // started, none torn, and each `_id` below the count present.
-    assert!(before <= n && n <= after, "{before} <= {n} <= {after}");
-    let r = c.run(
-        "app",
-        Document::new().with("find", "c").with("filter", Document::new().with("_id", n - 1)),
-    );
-    assert_eq!(batch(&r, "firstBatch").len(), 1, "{r:?}");
-    fresh.stop();
-}
+#[path = "common/rel_client.rs"]
+mod rel_client;
 
 /// The tests run on Linux only (D-177): elsewhere the program does nothing.
 #[cfg(not(target_os = "linux"))]
 fn main() {}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    nodes::main();
+}
+
+#[cfg(target_os = "linux")]
+mod nodes {
+    use std::cell::Cell;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::time::Duration;
+
+    use teseladb_bson::{Document, Value};
+    use teseladb_names::rel::PRODUCT_LOWER;
+    use teseladb_rest::media::{Format, decode};
+    use teseladb_server::admin::AdminError;
+    use teseladb_server::admin_http::{Method, request};
+    use teseladb_server::backup::Cli;
+    use teseladb_server::node::NodeConfig;
+    use teseladb_server::procs::{NodeArgs, NodeProc, start_self};
+    use teseladb_server::rel::{Access, RelPortConfig};
+    use teseladb_sqlwire::messages::Backend;
+
+    use crate::common::{READY, config, until};
+    use crate::procs;
+    use crate::rel_client::{Client, first_values, state};
+
+    const RECIPE: &str = "node";
+    /// The parameter of a node whose cluster waits for a backup.
+    const WAITS: &str = "waits=1";
+    /// How long a node's core may take to answer a test.
+    const ASK: Duration = Duration::from_secs(2);
+
+    pub fn main() {
+        procs::main(
+            &[
+                (
+                    "a_backup_holds_what_was_committed_up_to_its_mark",
+                    a_backup_holds_what_was_committed_up_to_its_mark,
+                ),
+                (
+                    "a_restore_leaves_every_replica_with_the_rows",
+                    a_restore_leaves_every_replica_with_the_rows,
+                ),
+                ("a_restore_that_was_cut_goes_on", a_restore_that_was_cut_goes_on),
+                (
+                    "a_backup_under_writes_has_everything_committed_before_it",
+                    a_backup_under_writes_has_everything_committed_before_it,
+                ),
+            ],
+            &[(RECIPE, recipe)],
+        );
+    }
+
+    fn recipe(a: &NodeArgs) -> NodeConfig {
+        let local = SocketAddr::from(([127, 0, 0, 1], 0));
+        let access = Access { insecure: true, ..Access::default() };
+        NodeConfig {
+            admin_listen: Some(local),
+            rel: Some(RelPortConfig { addrs: vec![local], tls: None, access }),
+            wait_for_restore: a.param("waits").is_some(),
+            ..config(a.join.clone())
+        }
+    }
+
+    fn start(join: &[String], params: &[&str]) -> NodeProc {
+        let node = start_self(RECIPE, join, None, params);
+        assert!(node.wait_ready(READY));
+        node
+    }
+
+    /// Three nodes of a cluster that waits for a backup, each with a replica of the rows.
+    fn three_that_wait() -> Vec<NodeProc> {
+        let first = start(&[], &[WAITS]);
+        let seed = [first.peer_addr().to_string()];
+        let nodes = vec![first, start(&seed, &[]), start(&seed, &[])];
+        until("three replicas", || nodes.iter().all(|n| voters(n) == 3).then_some(()));
+        nodes
+    }
+
+    fn voters(n: &NodeProc) -> usize {
+        n.data_status(ASK).map_or(0, |s| s.voters.len())
+    }
+
+    fn client(node: &NodeProc) -> Client {
+        Client::new(node.rel_addrs()[0])
+    }
+
+    fn run(c: &mut Client, text: &str) {
+        let answer = c.query(text);
+        assert_eq!(state(&answer), None, "{text}: {answer:?}");
+    }
+
+    fn one(c: &mut Client, text: &str) -> String {
+        let answer = c.query(text);
+        first_values(&answer).pop().unwrap_or_else(|| panic!("{text}: {answer:?}"))
+    }
+
+    /// Runs `teseladb admin` against `node`: its code and its two outputs.
+    fn admin(node: &NodeProc, args: &[&str]) -> (i32, String) {
+        let at = node.admin_addr().unwrap().to_string();
+        let argv: Vec<String> =
+            ["admin", "--node", &at].iter().chain(args).map(|s| (*s).to_owned()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = teseladb_server::run(&argv, &mut out, &mut err, &|| true);
+        (code, String::from_utf8([out, err].concat()).unwrap())
+    }
+
+    /// What the command calls the port of `node` with.
+    fn port(
+        node: &NodeProc,
+    ) -> impl Fn(Method, &str, &[u8]) -> Result<Document, AdminError> + use<> {
+        let at = node.admin_addr().unwrap().to_string();
+        move |method, target, body| {
+            let failed = |status, message| AdminError { status, message };
+            let (status, answer) =
+                request(&at, method, target, body).map_err(|e| failed(503, e.to_string()))?;
+            let doc =
+                decode(&answer, Format::Relaxed).map_err(|e| failed(503, format!("{e:?}")))?;
+            match (status, doc.get("error")) {
+                (200, _) => Ok(doc),
+                (_, Some(Value::String(m))) => Err(failed(status, m.clone())),
+                _ => Err(failed(status, format!("HTTP {status}"))),
+            }
+        }
+    }
+
+    /// A directory of its own under the system's temporary one, removed at the end.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let own = format!("teseladb-backup-{name}-{}", std::process::id());
+            let path = std::env::temp_dir().join(own);
+            let _ = std::fs::remove_dir_all(&path);
+            Dir(path)
+        }
+
+        fn text(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn back_up(node: &NodeProc, dir: &Dir) {
+        let (code, text) = admin(node, &["backup", "--out", dir.text()]);
+        assert_eq!(code, 0, "{text}");
+    }
+
+    /// The backup of a cluster of its own whose table `t` has the numbers up to `rows`.
+    fn backup_of(rows: u32, name: &str) -> Dir {
+        let (node, dir) = (start(&[], &[]), Dir::new(name));
+        let mut c = client(&node);
+        run(&mut c, "create table t (a int primary key)");
+        run(&mut c, &format!("insert into t select generate_series(1, {rows})"));
+        back_up(&node, &dir);
+        node.stop();
+        dir
+    }
+
+    fn a_backup_holds_what_was_committed_up_to_its_mark() {
+        let (node, dir) = (start(&[], &[]), Dir::new("mark"));
+        let mut c = client(&node);
+        for text in [
+            "create role ann login",
+            "create table t (a int primary key, b text)",
+            "create index t_b on t (b)",
+            "insert into t select i, 'row ' || i from generate_series(1, 200) i",
+            "grant select on t to ann",
+        ] {
+            run(&mut c, text);
+        }
+        // One in course when the mark is taken, and one after it: neither is in the backup.
+        let mut open = client(&node);
+        run(&mut open, "begin");
+        run(&mut open, "insert into t values (1000, 'open')");
+        back_up(&node, &dir);
+        run(&mut open, "commit");
+        run(&mut c, "insert into t values (1001, 'after')");
+        assert_eq!(one(&mut c, "select count(*) from t"), "202");
+        // A cluster with databases takes no backup.
+        let (code, text) = admin(&node, &["restore", "--from", dir.text()]);
+        assert!(code != 0 && text.contains("--wait-for-restore"), "{text}");
+        assert_eq!(one(&mut c, "select count(*) from t"), "202");
+        node.stop();
+
+        let fresh = start(&[], &[WAITS]);
+        let says = |m: &Backend| matches!(m, Backend::ErrorResponse(f) if f.iter().any(|(_, v)| v.contains("backup")));
+        // It lets nobody in meanwhile, and says why once it knows.
+        until("a node that says it waits for a backup", || {
+            let (_, answer) = Client::enter(fresh.rel_addrs()[0], PRODUCT_LOWER);
+            assert_eq!(state(&answer).as_deref(), Some("57P03"), "{answer:?}");
+            answer.iter().any(says).then_some(())
+        });
+        let (code, text) = admin(&fresh, &["restore", "--from", dir.text()]);
+        assert_eq!(code, 0, "{text}");
+        let mut c = client(&fresh);
+        assert_eq!(one(&mut c, "select count(*) from t"), "200");
+        run(&mut c, "set enable_seqscan = off");
+        assert_eq!(one(&mut c, "select a from t where b = 'row 77'"), "77");
+        assert_eq!(state(&c.query("insert into t values (1, 'again')")).as_deref(), Some("23505"));
+        run(&mut c, "insert into t values (201, 'new')");
+        let (mut ann, _) = Client::enter(fresh.rel_addrs()[0], "ann");
+        assert_eq!(one(&mut ann, "select count(*) from t"), "201");
+        assert_eq!(state(&ann.query("delete from t")).as_deref(), Some("42501"));
+        fresh.stop();
+    }
+
+    fn a_restore_leaves_every_replica_with_the_rows() {
+        let dir = backup_of(300, "three");
+        let mut nodes = three_that_wait();
+        let (code, text) = admin(&nodes[0], &["restore", "--from", dir.text()]);
+        assert_eq!(code, 0, "{text}");
+        for node in &nodes {
+            assert_eq!(one(&mut client(node), "select count(*) from t"), "300");
+        }
+        // Without the leader of the rows, the others have them all.
+        let leads = |n: &NodeProc| {
+            n.data_status(ASK).is_some_and(|s| s.role == Some(teseladb_raft::Role::Leader))
+        };
+        let leader = until("a leader", || nodes.iter().position(leads));
+        nodes.remove(leader).stop();
+        until("the rows without the old leader", || {
+            let answer = client(&nodes[0]).query("select count(*) from t");
+            (first_values(&answer) == ["300"]).then_some(())
+        });
+        for node in nodes {
+            node.stop();
+        }
+    }
+
+    fn a_restore_that_was_cut_goes_on() {
+        let dir = backup_of(300, "cut");
+        let nodes = three_that_wait();
+        let call = port(&nodes[0]);
+        let ingested = Cell::new(0);
+        // It ends once the first replica has its files.
+        let cut = |m: Method, t: &str, b: &[u8]| {
+            if ingested.get() > 0 {
+                return Err(AdminError { status: 503, message: "cut".to_owned() });
+            }
+            let done = call(m, t, b);
+            ingested.set(ingested.get() + u32::from(t.ends_with("/ingest") && done.is_ok()));
+            done
+        };
+        let first = Cli { call: &cut, wait: Duration::ZERO }.restore(&dir.0, false);
+        assert!(first.is_err(), "{first:?}");
+        let (_, answer) = Client::enter(nodes[1].rel_addrs()[0], PRODUCT_LOWER);
+        assert_eq!(state(&answer).as_deref(), Some("57P03"), "it still waits");
+        let (code, text) = admin(&nodes[0], &["restore", "--from", dir.text(), "--resume"]);
+        assert_eq!(code, 0, "{text}");
+        for node in &nodes {
+            assert_eq!(one(&mut client(node), "select sum(a) from t"), "45150");
+        }
+        for node in nodes {
+            node.stop();
+        }
+    }
+
+    fn a_backup_under_writes_has_everything_committed_before_it() {
+        let (node, dir) = (start(&[], &[]), Dir::new("load"));
+        run(&mut client(&node), "create table t (a int primary key, twin int unique)");
+        let (stop, done) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicI32::new(0)));
+        let writer = {
+            let (stop, done, mut c) = (stop.clone(), done.clone(), client(&node));
+            std::thread::spawn(move || {
+                let mut i = 0;
+                while !stop.load(Ordering::Relaxed) && i < 5_000 {
+                    i += 1;
+                    run(&mut c, &format!("insert into t values ({i}, {i})"));
+                    done.store(i, Ordering::Relaxed);
+                }
+            })
+        };
+        until("some rows", || (done.load(Ordering::Relaxed) > 20).then_some(()));
+        let before = done.load(Ordering::Relaxed);
+        back_up(&node, &dir);
+        let after = done.load(Ordering::Relaxed) + 1;
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        node.stop();
+        let fresh = start(&[], &[WAITS]);
+        let (code, text) = admin(&fresh, &["restore", "--from", dir.text()]);
+        assert_eq!(code, 0, "{text}");
+        let mut c = client(&fresh);
+        let rows: i32 = one(&mut c, "select count(*) from t").parse().unwrap();
+        // The first ones of the writer, without a hole, and the index has the same.
+        assert!(before <= rows && rows <= after, "{before} <= {rows} <= {after}");
+        assert_eq!(one(&mut c, "select max(a) from t"), rows.to_string());
+        run(&mut c, "set enable_seqscan = off");
+        assert_eq!(one(&mut c, "select count(*) from t where twin > 0"), rows.to_string());
+        fresh.stop();
+    }
+}

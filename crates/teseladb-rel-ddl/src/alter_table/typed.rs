@@ -4,7 +4,9 @@
 use teseladb_rel_catalog::dependency::{references_of, rows_on};
 use teseladb_rel_catalog::describe::description;
 use teseladb_rel_catalog::forms::*;
+use teseladb_rel_catalog::lock;
 use teseladb_rel_catalog::object::ObjectAddress;
+use teseladb_rel_catalog::object::address::lock_object;
 use teseladb_rel_core::ids::pg_class::{self, *};
 use teseladb_rel_core::ids::{pg_index, pg_partitioned_table};
 use teseladb_rel_core::{CacheId, HashSet, Oid, Relation, Session, SqlError, SqlResult, states};
@@ -87,7 +89,10 @@ impl Search<'_> {
         if !type_oid.is_valid() || !self.seen.insert(type_oid) {
             return Ok(());
         }
-        for row in rows_on(s, ObjectAddress::new(PgType::CATALOG, type_oid))? {
+        // What is being made with the type in another transaction is seen once that one ends.
+        let of = ObjectAddress::new(PgType::CATALOG, type_oid);
+        lock_object(s, of, lock::ACCESS_EXCLUSIVE)?;
+        for row in rows_on(s, of)? {
             let object =
                 ObjectAddress { catalog: row.classid, object: row.objid, sub: row.objsubid };
             self.check(s, object, type_oid)?;
@@ -100,6 +105,8 @@ impl Search<'_> {
         let refused = match object.catalog {
             PgOperator::CATALOG | PgCast::CATALOG => false,
             PgProc::CATALOG => {
+                // Nobody gives it another default meanwhile.
+                lock_object(s, object, lock::ACCESS_SHARE)?;
                 let what = format!("function {oid}");
                 let form: PgProc = cached(s, CacheId::Procoid, &[oid.into()], &what)?;
                 let mut found = false;
@@ -112,6 +119,7 @@ impl Search<'_> {
                 let form = constraint(s, oid)?;
                 match form.conbin {
                     Some(text) if form.contypid == type_oid => {
+                        lock_object(s, object, lock::ACCESS_SHARE)?;
                         needs(s, &text, Oid::INVALID, type_oid)?
                     }
                     _ => form.contypid != type_oid,
@@ -136,6 +144,7 @@ impl Search<'_> {
         object: ObjectAddress,
         type_oid: Oid,
     ) -> SqlResult<bool> {
+        lock_object(s, object, lock::ACCESS_SHARE)?;
         let relation = s.relation(object.object)?;
         let columns = &relation.desc.attributes;
         let own = relation.row.oid(pg_class::RELTYPE)?;

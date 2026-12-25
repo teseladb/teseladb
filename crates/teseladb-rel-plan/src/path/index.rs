@@ -2,9 +2,10 @@
 
 use std::rc::Rc;
 
-use teseladb_rel_core::SqlResult;
-use teseladb_rel_core::ids::pg_am;
-use teseladb_rel_nodes::{JoinType, Node, ScanDirection};
+use teseladb_rel_core::ids::{pg_am, pg_proc};
+use teseladb_rel_core::index_method::ExtensionMethod;
+use teseladb_rel_core::{CacheId, SqlResult};
+use teseladb_rel_nodes::{CompareType, JoinType, Node, ScanDirection};
 
 use super::all::is_dummy;
 use super::bitmap::offer_bitmaps;
@@ -17,12 +18,14 @@ use super::make::{ScanOrder, index_scan, offer};
 use super::merge_keys::has_useful_keys;
 use crate::distributed::partial::offer_index;
 use crate::fast::key_index;
+use crate::info::clause::PathKey;
 use crate::info::path::{IndexClause, Path, PathKind};
 use crate::info::rel::{IndexOptInfo, RelKind};
-use crate::info::{EcId, EmId, PathId, Planner, RelId, Relids, RinfoId, RootId};
+use crate::info::{EcId, EmId, PathId, Planner, RelId, Relids, RinfoId, RootId, State};
 use crate::selfuncs::groups::estimate_num_groups;
 use crate::util::appendinfo::parents_of;
 use crate::util::clauses::contain_mutable_functions;
+use crate::util::opfamily::strategy_in;
 use crate::util::predtest::implied_by;
 use crate::util::restrict::{is_movable_to, is_securely_promotable};
 use crate::util::var::{FIRST_LOW_INVALID_ATTRIBUTE, pull_varattnos};
@@ -100,6 +103,9 @@ pub fn create_index_paths(p: &mut Planner<'_>, root: RootId, rel: RelId) -> SqlR
             match_clause(p, root, rel, *rinfo, &index, &mut own)?;
         }
         own_bitmaps.extend(offer_paths(p, root, rel, &index, &own)?);
+        if is_search(p, &index, own.iter().flatten())? {
+            leave_whole_scans(p.st, rel);
+        }
         let (mut joins, mut classes) = (empty.clone(), empty);
         for rinfo in p.st[rel].joininfo.clone() {
             if is_movable_to(&p.st[rinfo], &p.st[rel]) {
@@ -116,6 +122,59 @@ pub fn create_index_paths(p: &mut Planner<'_>, root: RootId, rel: RelId) -> SqlR
         join_bitmaps.append(&mut parts.bitmaps);
     }
     offer_bitmaps(p, root, rel, (own_bitmaps, join_bitmaps), &join_ors)
+}
+
+/// Takes out the scans of the whole table: a search is what its index finds.
+fn leave_whole_scans(st: &mut State, rel: RelId) {
+    let whole = |st: &State, id: &PathId| matches!(st[*id].kind, PathKind::Scan(_));
+    let paths = st[rel].pathlist.iter().filter(|id| !whole(st, id)).copied().collect();
+    let partial = st[rel].partial_pathlist.iter().filter(|id| !whole(st, id)).copied().collect();
+    st[rel].pathlist = paths;
+    st[rel].partial_pathlist = partial;
+}
+
+/// Whether some of the conditions is a search of an extension, and not only one that leaves rows out.
+fn is_search<'c>(
+    p: &mut Planner<'_>,
+    index: &IndexOptInfo,
+    clauses: impl IntoIterator<Item = &'c IndexClause>,
+) -> SqlResult<bool> {
+    let Some(ExtensionMethod::Search(method)) = &index.extension else { return Ok(false) };
+    for clause in clauses {
+        let Node::OpExpr(e) = &p.st[clause.rinfo].clause else { continue };
+        let strategy = strategy_in(p.s, e.opno, index.opfamily[clause.indexcol])?;
+        if method.searches.iter().any(|search| i32::from(*search) == i32::from(strategy)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The order a search gives its rows in, if the query asks for it: from the most to the least score.
+fn score_order(
+    p: &mut Planner<'_>,
+    root: RootId,
+    rel: RelId,
+    index: &IndexOptInfo,
+) -> SqlResult<Vec<PathKey>> {
+    let Some(ExtensionMethod::Search(method)) = &index.extension else { return Ok(Vec::new()) };
+    let Some(key) = p.st[root].query_pathkeys.first().copied() else { return Ok(Vec::new()) };
+    if key.cmptype != CompareType::CompareGt {
+        return Ok(Vec::new());
+    }
+    for em in p.st[key.ec].members.clone() {
+        let Node::FuncExpr(call) = &p.st[em].expr else { continue };
+        let (function, args) = (call.funcid, &call.args[..]);
+        let [Node::Var(var)] = args else { continue };
+        if var.varattno != 0 || var.varno != p.st[rel].relid || var.varlevelsup != 0 {
+            continue;
+        }
+        let row = p.s.need(CacheId::Procoid, &[function.into()])?;
+        if row.str(pg_proc::PROSRC)? == method.score {
+            return Ok(vec![key]);
+        }
+    }
+    Ok(Vec::new())
 }
 
 /// `match_eclass_clauses_to_index`: the conditions the classes say of each column of an index.
@@ -304,6 +363,7 @@ pub(super) fn build_paths(
     let ordered =
         !of.only_bitmap && !index.sortopfamily.is_empty() && has_useful_keys(p.st, root, rel);
     let only = !of.only_bitmap && check_index_only(p, rel, index)?;
+    let searches = is_search(p, index, &clauses)?;
     let mut order = OrderBy::default();
     if !of.only_bitmap && !ordered && index.am.can_order_by_op && has_useful_keys(p.st, root, rel) {
         order = match_order(p, root, rel, index)?;
@@ -316,6 +376,9 @@ pub(super) fn build_paths(
         }
         if !backward && !order.keys.is_empty() {
             keys = order.keys.clone();
+        }
+        if !backward && searches && !of.only_bitmap {
+            keys = score_order(p, root, rel, index)?;
         }
         let forward = !backward && (!clauses.is_empty() || of.useful_predicate || only);
         if keys.is_empty() && !forward {

@@ -531,9 +531,9 @@ fn fetch_active(
     }
     if !forward && count == ALL && moves {
         // Going back to the start needs no reading.
-        let position = portal.position.get();
+        let (position, at_end) = (portal.position.get(), portal.at_end.get());
         rewind(s, portal)?;
-        return Ok(position.saturating_sub(u64::from(position > 0 && !portal.at_end.get())));
+        return Ok(position.saturating_sub(u64::from(position > 0 && !at_end)));
     }
     run_select(s, portal, forward, count, dest)
 }

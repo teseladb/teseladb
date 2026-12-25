@@ -6,6 +6,7 @@ use teseladb_rel_nodes::{JoinType, RTEKind};
 
 use super::append::{set_append_paths, set_append_size};
 use super::clausesel::{Within, clauselist_selectivity};
+use super::eager;
 use super::functions::set_function_size;
 use super::index::{check_index_predicates, create_index_paths};
 use super::joinrels::make_rel_from_joinlist;
@@ -45,6 +46,7 @@ pub fn make_one_rel(p: &mut Planner<'_>, root: RootId, joinlist: &JoinList) -> S
         partial::consider(p, root, rel)?;
         set_size(p, root, rel)?;
     }
+    eager::group_base_rels(p, root)?;
     let with_rows = rels.iter().copied().filter(|r| !is_dummy(p.st, *r));
     let with_rows: Vec<_> = with_rows.collect();
     let all = p.st[root].base_rels().filter(|r| !is_dummy(p.st, *r));
@@ -148,7 +150,8 @@ pub(super) fn set_paths(p: &mut Planner<'_>, root: RootId, rel: RelId) -> SqlRes
     if p.st[rel].kind == RelKind::Base && p.st[rel].relids != p.st[root].all_query_rels {
         generate_useful(p, root, rel, false)?;
     }
-    set_cheapest(p.st, rel)
+    set_cheapest(p.st, rel)?;
+    eager::set_grouped_paths(p, root, rel)
 }
 
 fn set_plain_paths(p: &mut Planner<'_>, root: RootId, rel: RelId) -> SqlResult<()> {

@@ -1,17 +1,25 @@
 //! What the sessions of several nodes share, over the ranges of a cluster in memory (036 FR-007, FR-009).
 
+mod absent_types;
+mod applying;
+mod asking;
+mod attached;
 mod bitmaps;
 mod bytes;
 mod changes;
 #[path = "../../../teseladb-rel-txn/tests/cluster/mod.rs"]
 mod cluster;
 mod core;
+mod cursors;
 mod databases;
 mod events;
 mod extensions;
 mod files;
+mod generated;
 mod leases;
 mod networks;
+mod orders;
+mod overlaps;
 mod plans;
 mod prepared;
 mod queue;
@@ -27,6 +35,7 @@ mod stats;
 mod subscription;
 mod tables;
 mod types;
+mod waiting;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -36,6 +45,7 @@ use teseladb_rel_core::services::Isolation;
 use teseladb_rel_core::session::Services;
 use teseladb_rel_core::{Oid, SqlResult, Txn};
 use teseladb_rel_session::channel::Stop;
+use teseladb_rel_session::logical::workers::Job;
 use teseladb_rel_session::node::{Activity, Answer, Ask, Peers, Reach, Sessions};
 use teseladb_rel_testkit::Kit;
 use teseladb_rel_txn::service::Txns;
@@ -53,15 +63,26 @@ impl Reach for Deaf {
 
 /// The nodes, and which of them this one is.
 #[derive(Clone)]
-pub struct Nodes(pub Rc<Vec<RefCell<Sessions<Deaf>>>>, pub usize);
+pub struct Nodes(
+    pub Rc<Vec<RefCell<Sessions<Deaf>>>>,
+    pub usize,
+    /// The workers it was asked to start.
+    pub Rc<RefCell<Vec<Job>>>,
+);
 
 impl Nodes {
     fn new() -> Nodes {
-        Nodes(Rc::new((0..2).map(|n| RefCell::new(Sessions::new(n, 0))).collect()), 0)
+        let nodes = (0..2).map(|n| RefCell::new(Sessions::new(n, 0))).collect();
+        Nodes(Rc::new(nodes), 0, Rc::default())
+    }
+
+    /// The text of `/metrics` of this node.
+    pub fn metrics(&self) -> String {
+        self.0[self.1].borrow().metrics()
     }
 
     fn at(&self, node: usize) -> Nodes {
-        Nodes(self.0.clone(), node)
+        Nodes(self.0.clone(), node, self.2.clone())
     }
 }
 
@@ -83,6 +104,11 @@ impl Peers for Nodes {
     }
     fn woken(&self, since: u64) -> (u64, Vec<Oid>) {
         self.0[self.1].borrow().woken(since)
+    }
+
+    fn start(&self, job: &Job) -> bool {
+        self.2.borrow_mut().push(job.clone());
+        true
     }
 
     fn hear(&self, database: Oid, backend: i32, from: Option<u64>) {

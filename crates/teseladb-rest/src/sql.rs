@@ -16,7 +16,7 @@ use crate::cursors::public_id;
 use crate::media::{ArrowReply, MediaError};
 
 /// The database of the names without one when the body gives none.
-pub const DEFAULT_DATABASE: &str = "admin";
+pub const DEFAULT_DATABASE: &str = teseladb_names::rel::PRODUCT_LOWER;
 
 /// The fields a body may hold; any other is refused.
 pub const BODY_FIELDS: [&str; 7] =

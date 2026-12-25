@@ -71,6 +71,7 @@ fn add_named(s: &mut Session, name: &RangeVar, tables: &mut Vec<Oid>) -> SqlResu
         let form = class(s, child)?;
         // Those of other sessions stay as they are. The user may have no right on the children: that on the parent is enough.
         if is_other_temp(s, &form)? {
+            s.txn().unlock_table(s, child, lock::ACCESS_EXCLUSIVE);
             continue;
         }
         check_kind(s, &form)?;

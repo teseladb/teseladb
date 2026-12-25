@@ -29,6 +29,7 @@ pub(crate) const COLUMNS: [(&str, Oid); 4] =
     [("id", t::INT4OID), ("a", t::INT4OID), ("c", t::TEXTOID), ("n", t::INT8OID)];
 
 pub(crate) const MATHS: &[(&str, PgFn)] = &[
+    ("btequalimage", |_, _| Ok(Some(true.into()))),
     ("int4eq", |_, c| Ok(Some((c.arg_i32(0)? == c.arg_i32(1)?).into()))),
     ("int8eq", |_, c| Ok(Some((c.arg_i64(0)? == c.arg_i64(1)?).into()))),
     ("int8lt", |_, c| Ok(Some((c.arg_i64(0)? < c.arg_i64(1)?).into()))),

@@ -194,8 +194,8 @@ fn type_mask(s: &mut Session, oid: Oid, who: Oid, mask: u64, any: bool) -> SqlRe
     acl.mask(s, who, owner, mask, any).map(Some)
 }
 
-/// Which of the privileges of `mask` a role has on an object that is not a relation nor a large object; `None` when there
-/// is no such object.
+/// Which of the privileges of `mask` a role has on an object that is not a relation; `None` when there is no such
+/// object.
 pub fn object_mask(
     s: &mut Session,
     catalog: Oid,
@@ -218,10 +218,21 @@ pub fn object_mask(
     let Some(row) = syscache::object_row(s, catalog, object)? else { return Ok(None) };
     let owner = row.oid(owner)?;
     let acl = acl_of(&row, acl, kind, owner)?;
-    acl.mask(s, who, owner, mask, any).map(Some)
+    let mut result = acl.mask(s, who, owner, mask, any)?;
+    if catalog == pg_largeobject_metadata::LARGE_OBJECT_METADATA_RELATION_ID {
+        for (bit, reader) in [
+            (ACL_SELECT, pg_authid::ROLE_PG_READ_ALL_DATA),
+            (ACL_UPDATE, pg_authid::ROLE_PG_WRITE_ALL_DATA),
+        ] {
+            if mask & bit != 0 && result & bit == 0 && has_privs_of_role(s, who, role(reader))? {
+                result |= bit;
+            }
+        }
+    }
+    Ok(Some(result))
 }
 
-/// Whether a role has any of these privileges on an object that is not a relation nor a large object.
+/// Whether a role has any of these privileges on an object that is not a relation.
 pub fn object_check(
     s: &mut Session,
     catalog: Oid,

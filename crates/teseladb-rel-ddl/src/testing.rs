@@ -23,7 +23,8 @@ use teseladb_rel_nodes::hooks::{
 };
 use teseladb_rel_nodes::pipeline::{Collect, ParamTypes, Params, Pipeline, TopLevel};
 use teseladb_rel_nodes::{CmdType, Node, PlannedStmt};
-use teseladb_rel_plan::util::clauses::{check_functions, contain_mutable_functions};
+use teseladb_rel_plan::util::clauses::check_functions;
+use teseladb_rel_plan::util::const_fold::mutable_after_planning;
 use teseladb_rel_testkit::Kit;
 
 pub(crate) fn kit() -> Kit {
@@ -63,7 +64,7 @@ pub(crate) fn kit() -> Kit {
     analysis::install(&mut kit.session);
     kept::install(&mut kit.session);
     *kit.session.slot::<ExpressionFacts>() =
-        ExpressionFacts { mutable: contain_mutable_functions, functions: check_functions };
+        ExpressionFacts { mutable: mutable_after_planning, functions: check_functions };
     *kit.session.slot::<SettingName>() = SettingName(variables::known);
     crate::install(&mut kit.session);
     let stages = kit.session.slot::<Pipeline>();

@@ -4,7 +4,7 @@
 //! identifier. An object that is not there is an error by its name and a null by its identifier.
 
 use teseladb_rel_core::ids::*;
-use teseladb_rel_core::{Datum, FnCall, Oid, PgFn, Session, SqlError, SqlResult, states};
+use teseladb_rel_core::{CacheId, Datum, FnCall, Oid, PgFn, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::*;
 
 use super::{
@@ -15,7 +15,7 @@ use super::{
 use crate::acl::AclResult;
 use crate::describe::large_object_exists;
 use crate::describe::regtypes::{Reg, read, table_oid};
-use crate::lsyscache::{get_attribute_by_name, get_rel_name, get_rel_relkind};
+use crate::lsyscache::{get_rel_name, get_rel_relkind};
 use crate::object::oid_by_name;
 
 /// Reads a list of privileges with commas; `of` gives the bits of one of them.
@@ -156,8 +156,9 @@ fn has_any_column(s: &mut Session, call: &mut FnCall, who: Who, by: By) -> Answe
 
 /// The number of a column; 0 when it was dropped or the table is not there.
 fn column_number(s: &mut Session, table: Oid, name: &str) -> SqlResult<i16> {
-    if let Some(row) = get_attribute_by_name(s, table, name)? {
-        return row.need(pg_attribute::ATTNUM)?.as_i16();
+    if let Some(row) = s.lookup(CacheId::Attname, &[table.into(), name.into()])? {
+        let dropped = row.bool(pg_attribute::ATTISDROPPED)?;
+        return if dropped { Ok(0) } else { row.need(pg_attribute::ATTNUM)?.as_i16() };
     }
     let Some(table) = get_rel_name(s, table)? else { return Ok(0) };
     let text = format!("column \"{name}\" of relation \"{table}\" does not exist");

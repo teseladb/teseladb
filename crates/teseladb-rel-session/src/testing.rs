@@ -33,6 +33,8 @@ pub struct TestPort {
     pub backend: Cell<i32>,
     /// The stack in use, for a test that says it.
     pub used: Cell<Option<usize>>,
+    /// Whether the node stops.
+    pub stopping: Cell<bool>,
 }
 
 impl TestPort {
@@ -75,6 +77,10 @@ impl Port for TestPort {
     }
 
     fn turn(&self) {}
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.get()
+    }
 
     fn stack_left(&self) -> usize {
         STACK.saturating_sub(self.used.get().unwrap_or(0))

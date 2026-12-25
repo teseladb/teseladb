@@ -95,24 +95,28 @@ impl Source {
     ) -> SqlResult<()> {
         match &mut self.from {
             From::Index { rel, index, keys } => {
-                let Some(values) = keys.values(s, es)? else { return Ok(()) };
-                self.searches += 1;
-                found.loose |= keys.loose;
-                let Some(places) = &mut found.places else { return Ok(()) };
-                let columns = Some(Vec::new());
-                let (index, index_only) = (Some(*index), true);
-                let spec =
-                    ScanSpec { index, keys: values, columns, index_only, ..ScanSpec::default() };
-                let mut scan = s.store().scan(s, rel, spec)?;
                 let most = work_mem(s);
-                while let Some(row) = scan.next(s, Direction::Forward)? {
-                    s.check()?;
-                    *rows += 1;
-                    let size = row.id.0.len() + PLACE_BYTES;
-                    places.insert(RowPlace(row.id));
-                    if places.len() * size > most {
-                        *found = Found { places: None, loose: true };
-                        return Ok(());
+                for keys_of_search in keys.searches(s, es)? {
+                    self.searches += 1;
+                    found.loose |= keys.loose;
+                    let Some(places) = &mut found.places else { return Ok(()) };
+                    let spec = ScanSpec {
+                        index: Some(*index),
+                        keys: keys_of_search,
+                        columns: Some(Vec::new()),
+                        index_only: true,
+                        ..ScanSpec::default()
+                    };
+                    let mut scan = s.store().scan(s, rel, spec)?;
+                    while let Some(row) = scan.next(s, Direction::Forward)? {
+                        s.check()?;
+                        *rows += 1;
+                        let size = row.id.0.len() + PLACE_BYTES;
+                        places.insert(RowPlace(row.id));
+                        if places.len() * size > most {
+                            *found = Found { places: None, loose: true };
+                            return Ok(());
+                        }
                     }
                 }
                 Ok(())

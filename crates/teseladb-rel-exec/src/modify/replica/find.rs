@@ -17,6 +17,7 @@ use teseladb_rel_core::services::{
 use teseladb_rel_core::{
     Datum, Oid, Relation, Row, Session, Severity, SqlError, SqlResult, states,
 };
+use teseladb_rel_nodes::pipeline::Pipeline;
 use teseladb_rel_nodes::{CompareType, Node};
 
 use crate::lookup::{Site, type_ops};
@@ -252,7 +253,9 @@ fn key_of(s: &mut Session, info: &IndexInfo, row: &Row) -> SqlResult<Vec<Option<
     for column in &info.columns[..info.key_columns] {
         values.push(if *column == 0 {
             let missing = || SqlError::internal("too few entries in indexprs list");
-            crate::evaluate(s, &expressions.next().ok_or_else(missing)?, row)?
+            let prepare = s.slot::<Pipeline>().prepare;
+            let expression = prepare(s, expressions.next().ok_or_else(missing)?)?;
+            crate::evaluate(s, &expression, row)?
         } else {
             row.get(*column).cloned()
         });

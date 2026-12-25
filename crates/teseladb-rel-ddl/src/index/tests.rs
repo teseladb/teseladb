@@ -6,6 +6,7 @@ use teseladb_rel_catalog::forms::PgIndex;
 use teseladb_rel_catalog::increment;
 use teseladb_rel_catalog::object::ObjectAddress;
 use teseladb_rel_core::services::Isolation;
+use teseladb_rel_core::table_use::check_not_in_use;
 use teseladb_rel_core::{CacheId, Oid, Session, SqlResult};
 use teseladb_rel_nodes::Node;
 use teseladb_rel_nodes::hooks::OutsideBlocks;
@@ -120,6 +121,25 @@ fn an_index_made_again_concurrently_takes_the_entries_of_its_copy() {
     run(s, "reindex table concurrently t").unwrap();
     assert!(steps().is_empty());
     assert_eq!(told(&kit), ["skipping reindex of invalid index \"public.t_b\""]);
+}
+
+/// `create_index.sql` of the reference: a function of the index drops another one of the command.
+#[test]
+fn what_an_index_made_again_concurrently_runs_cannot_drop_those_of_the_command() {
+    let mut kit = by_states();
+    let s = &mut kit.session;
+    s.slot::<Links>().fill_index = |s, _| {
+        let txn = s.txn();
+        txn.begin(s, Isolation::ReadCommitted, false, false)?;
+        let done = run(s, "drop index t_b");
+        txn.rollback(s)?;
+        done.map(|_| ())
+    };
+    let refused =
+        "cannot DROP INDEX \"t_b\" because it is being used by active queries in this session";
+    assert_eq!(fails(s, "reindex index concurrently t_b"), refused);
+    let index = table_oid(s, "t_b").unwrap();
+    check_not_in_use(s, index, "t_b", "DROP INDEX").unwrap();
 }
 
 #[test]

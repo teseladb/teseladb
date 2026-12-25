@@ -343,6 +343,7 @@ impl Writer {
             conflict.check_arbiters(s, &rel)?;
             arbiters = Some(conflict.arbiters.clone());
         }
+        self.targets[at].check_overlaps(s, &row.row)?;
         loop {
             s.check()?;
             match s.store().insert(s, &rel, &row.row, arbiters.as_deref())? {
@@ -478,6 +479,7 @@ impl Writer {
         }
         target.check_views(s, es, WCOKind::WcoRlsUpdateCheck, &new)?;
         target.check_row(s, es, &new)?;
+        target.check_overlaps(s, &new.row)?;
         let sees = is_seen(s, es, &rel, id)?;
         let written = match s.store().update(s, &rel, id, &new.row, WaitPolicy::Block)? {
             WriteOutcome::Done(_) if !sees => return Err(concurrent("update")),

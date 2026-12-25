@@ -199,8 +199,9 @@ pub trait Cluster {
     }
     /// Removes an interval that nobody reads any more, with its history and outside any transaction.
     fn clear(&self, span: (&[u8], &[u8])) -> SqlResult<()>;
-    /// What an interval holds and where.
-    fn held(&self, span: (&[u8], &[u8])) -> SqlResult<Held>;
+    /// What an interval holds and where, for who knows this of the transactions: what it has written counts, and what
+    /// others have not committed does not.
+    fn held(&self, span: (&[u8], &[u8]), view: &TxnView) -> SqlResult<Held>;
     /// Cuts an interval in the parts that each range has, in order, with how many pieces of about a block each one has.
     fn pieces(&self, (start, end): (&[u8], &[u8])) -> SqlResult<Vec<Part>> {
         Ok(vec![Part { start: start.to_vec(), end: end.to_vec(), pieces: 1 }])

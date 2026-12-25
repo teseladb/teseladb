@@ -107,6 +107,8 @@ pub struct StartOpts {
     /// `--non-voting` (`teseladb.nonVoting`, 025 FR-080): the node records at start that it holds
     /// learner replicas only, which never count for a majority nor lead.
     pub non_voting: bool,
+    /// `--wait-for-restore` (039 FR-006): the cluster this node founds has no databases until a backup is restored.
+    pub wait_for_restore: bool,
     /// Memory the node may use (`--memory-limit`, `teseladb.memoryLimit`; 012 FR-013); `None`:
     /// three quarters of the memory the process has.
     pub memory_limit: Option<u64>,
@@ -444,6 +446,8 @@ pub const BLOCK_COMPRESSOR: &str = teseladb_names::OPTION_BLOCK_COMPRESSOR;
 pub const HTTP_BIND: &str = "http-bind";
 /// `--non-voting` (025 FR-080).
 pub const NON_VOTING: &str = "non-voting";
+/// `--wait-for-restore` (039 FR-006).
+pub const WAIT_FOR_RESTORE: &str = "wait-for-restore";
 /// `--sql-stack-size`: the stack a message of a SQL session runs on (027 FR-015).
 pub(crate) const SQL_STACK_SIZE: SizeOption = SizeOption {
     name: "sql-stack-size",
@@ -700,6 +704,7 @@ const START: &[Spec] = &[
     ("join", VALUE),
     ("tags", VALUE),
     (NON_VOTING, FLAG),
+    (WAIT_FOR_RESTORE, FLAG),
     (ENROLL_TOKEN, VALUE),
     (BOOTSTRAP_DIR, VALUE),
     ("insecure", FLAG),
@@ -1475,6 +1480,7 @@ fn start(o: &Opts) -> Result<StartOpts, CliError> {
         join: o.list("join"),
         tags: tags(&o.list("tags"))?,
         non_voting: o.flag(NON_VOTING)?,
+        wait_for_restore: o.flag(WAIT_FOR_RESTORE)?,
         memory_limit: o
             .get("memory-limit")
             .map(|v| {
@@ -1644,6 +1650,7 @@ usage:
                  [--sql-stack-size <bytes[K|M|G|T]>]
                  [--peer-listen <ip:port>] [--advertise <ip|host>] [--admin-listen <ip:port>]
                  [--join <ip:port>,...] [--tags <key=value>,...] [--non-voting]
+                 [--wait-for-restore]
                  [--enroll-token <token>] [--bootstrap-dir <dir>]
                  [--tlsMode <mode>] [--tlsCertificateKeyFile <file>] [--tlsCAFile <file>]
                  [--tlsPublicCertificateKeyFile <file>]

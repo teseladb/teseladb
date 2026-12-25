@@ -20,6 +20,7 @@ use crate::plan::deconstruct::two_args;
 use crate::selfuncs::clamp_row_est;
 use crate::selfuncs::groups::groups_and_guess;
 use crate::selfuncs::join::{hash_bucket_stats, merge_scan_sel};
+use crate::selfuncs::ndistinct::bucket_size;
 use crate::util::cost::cpu_operator_cost;
 use crate::util::restrict::{is_movable_into, rinfos_cost};
 use crate::util::width::node_width;
@@ -575,8 +576,9 @@ fn bucket_parts(
     clauses: &[RinfoId],
     buckets: f64,
 ) -> SqlResult<(f64, f64)> {
-    let (mut bucket, mut common) = (1.0f64, 1.0f64);
-    for clause in clauses {
+    let (mut bucket, clauses) = bucket_size(p, root, clauses)?;
+    let mut common = 1.0f64;
+    for clause in &clauses {
         let r = &p.st[*clause];
         let on_right = r.right_relids.is_subset(&p.st[inner].relids);
         let known = if on_right {
@@ -678,7 +680,7 @@ pub fn semi_factors(
         quals.retain(|r| !p.st[*r].is_pushed_down_in(relids));
     }
     let as_semi = if jointype == JoinType::JoinAnti { jointype } else { JoinType::JoinSemi };
-    let within = Within { var_relid: 0, jointype: as_semi, sjinfo: Some(sjinfo) };
+    let within = Within { var_relid: 0, jointype: as_semi, sjinfo: Some(sjinfo), ..Within::SCAN };
     let matched = clauselist_selectivity(p, root, &quals, within)?;
     let plain = plain_join(&p.st[outer].relids, &p.st[inner].relids);
     let pairs =
@@ -715,7 +717,7 @@ pub fn join_size(
     let (pushed, own): (Vec<_>, Vec<_>) = quals
         .into_iter()
         .partition(|r| is_outer_join(jointype) && p.st[*r].is_pushed_down_in(&relids));
-    let within = Within { var_relid: 0, jointype, sjinfo: Some(sjinfo) };
+    let within = Within { var_relid: 0, jointype, sjinfo: Some(sjinfo), ..Within::SCAN };
     let own = clauselist_selectivity(p, root, &own, within)?;
     // Those of after the join apply also to the rows without pairs.
     let after = clauselist_selectivity(p, root, &pushed, within)?;
@@ -774,8 +776,12 @@ fn foreign_key_selectivity(
             }
             // The condition with the constant is counted in its table and in the key.
             if let Some(rinfo) = super::ec_join::clause_with_constant(p.st, ec, em) {
-                let within =
-                    Within { var_relid: 0, jointype: sjinfo.jointype, sjinfo: Some(sjinfo) };
+                let within = Within {
+                    var_relid: 0,
+                    jointype: sjinfo.jointype,
+                    sjinfo: Some(sjinfo),
+                    ..Within::SCAN
+                };
                 let known = clauselist_selectivity(p, root, &[rinfo], within)?;
                 if known > 0.0 {
                     part /= known;

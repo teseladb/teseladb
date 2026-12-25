@@ -893,15 +893,9 @@ impl DataCore {
     }
 
     /// Backups and restores with their files under `dir`; `nonce` tells this life's file names
-    /// from an earlier one's (007 FR-021). They carry the segment files of `segments`, the
-    /// node's search indexes (026 FR-018).
-    pub fn with_backups(
-        mut self,
-        dir: PathBuf,
-        nonce: u64,
-        segments: std::sync::Arc<dyn crate::transfer::SegmentExchange>,
-    ) -> DataCore {
-        self.backups = Backups::new(dir, nonce).with_segments(segments);
+    /// from an earlier one's (007 FR-021).
+    pub fn with_backups(mut self, dir: PathBuf, nonce: u64) -> DataCore {
+        self.backups = Backups::new(dir, nonce);
         self
     }
 
@@ -1676,7 +1670,8 @@ impl DataCore {
             // A backup's or a restore's request (007 FR-021).
             r @ (RemoteReq::BackupFetch { .. }
             | RemoteReq::RestorePiece { .. }
-            | RemoteReq::RestoreIngest { .. }) => {
+            | RemoteReq::RestoreIngest { .. }
+            | RemoteReq::RestoreHeld) => {
                 self.backup_request(core, (g, r), client, (now, wall_ms));
                 return;
             }
@@ -3121,16 +3116,17 @@ mod tests {
     fn a_restore_whose_file_the_lsm_refuses_ends_in_an_error_and_takes_no_snapshot() {
         let (mut core, mut d, mut disk) = setup_disk(&[1]);
         let now = lead_alone(&mut core, &mut d, &mut disk);
-        let ask = |core: &mut MultiRaftCore<CoreSm>, d: &mut DataCore, r: RemoteReq| {
+        let mut ask = |core: &mut MultiRaftCore<CoreSm>, d: &mut DataCore, r: RemoteReq| {
             let (tx, rx) = channel();
             d.request(core, DataReq::At(ME, G, r), tx, (now, 0));
-            rx.try_recv().expect("answered at once")
+            // A piece is answered once it is on the disk.
+            run_io(core, d, &mut disk, now);
+            rx.try_recv().expect("answered")
         };
         let piece = RemoteReq::RestorePiece { file: 0, offset: 0, data: b"not an sst".to_vec() };
         assert!(ask(&mut core, &mut d, piece).is_ok());
-        assert!(ask(&mut core, &mut d, RemoteReq::RestoreIngest { files: 1 }).is_ok());
         let before = core.snapshot_index(G);
-        run_io(&mut core, &mut d, &mut disk, now);
+        assert!(ask(&mut core, &mut d, RemoteReq::RestoreIngest { files: 1 }).is_ok());
         let r = ask(&mut core, &mut d, RemoteReq::RestoreIngest { files: 1 });
         assert!(matches!(&r, Err(RangeError::Mutation(m)) if m.0.contains("failed")), "{r:?}");
         assert_eq!(core.snapshot_index(G), before);
@@ -3193,16 +3189,17 @@ mod tests {
         let now = Nanos::from_secs(1);
         d.poll(&mut core, (now, 0));
         assert!(core.state_machine(G).is_some_and(StateMachine::needs_snapshot));
-        let ask = |core: &mut MultiRaftCore<CoreSm>, d: &mut DataCore, r: RemoteReq| {
+        let mut ask = |core: &mut MultiRaftCore<CoreSm>, d: &mut DataCore, r: RemoteReq| {
             let (tx, rx) = channel();
             d.request(core, DataReq::At(ME, G, r), tx, (now, 0));
-            rx.try_recv().expect("answered at once")
+            // A piece is answered once it is on the disk.
+            run_io(core, d, &mut disk, now);
+            rx.try_recv().expect("answered")
         };
         let piece = RemoteReq::RestorePiece { file: 0, offset: 0, data: b"not an sst".to_vec() };
         assert!(ask(&mut core, &mut d, piece).is_ok());
         let not_yet = Ok(DataReply::Remote(RemoteReply::Restored { done: false }));
         assert_eq!(ask(&mut core, &mut d, RemoteReq::RestoreIngest { files: 1 }), not_yet);
-        run_io(&mut core, &mut d, &mut disk, now);
         // Nothing went to the LSM: the files wait, staged, for the snapshot.
         assert_eq!(ask(&mut core, &mut d, RemoteReq::RestoreIngest { files: 1 }), not_yet);
     }

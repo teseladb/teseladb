@@ -190,6 +190,21 @@ pub fn appear(
     put(cluster, key, until, Wants::Any).map(drop)
 }
 
+/// The first of the nodes that say that they are there at a moment.
+///
+/// # Errors
+///
+/// The range of the nodes does not answer.
+pub fn first_there(cluster: &Rc<dyn Cluster>, root: &[u8], now: i64) -> SqlResult<Option<u64>> {
+    let start = key(root, Part::Node, Oid::INVALID, &[]);
+    for (key, until) in all(cluster, &start)? {
+        if number(&until)?.cast_signed() > now {
+            return number(&key).map(Some);
+        }
+    }
+    Ok(None)
+}
+
 /// Until when a node said that it is there.
 ///
 /// # Errors

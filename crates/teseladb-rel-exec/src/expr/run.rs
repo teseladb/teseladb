@@ -8,7 +8,10 @@ use teseladb_rel_core::ids::{pg_authid, pg_database, pg_type as t};
 use teseladb_rel_core::record::{Record, deform};
 use teseladb_rel_core::relation::ElementLayout;
 use teseladb_rel_core::services::RowId;
-use teseladb_rel_core::{CacheId, Datum, Oid, Session, SqlError, SqlResult, functions, states};
+use teseladb_rel_core::subscript::{self, SubscriptCall};
+use teseladb_rel_core::{
+    CacheId, Datum, FnCall, FnState, Oid, Session, SqlError, SqlResult, functions, states,
+};
 use teseladb_rel_nodes::{CmdType, CompareType, Node, SQLValueFunctionOp};
 
 use super::compile::first_columns;
@@ -393,6 +396,12 @@ impl Machine {
                 let args = &self.regs[*first..first + types.len()];
                 self.regs[*out] = call_unlisted(s, name, types.clone(), *result, args, false)?.0;
             }
+            Step::TypeSubscript { handler, request, first, out } => {
+                let given = 1 + usize::from(request.assign);
+                let count = given + request.types.len();
+                let regs = &self.regs[*first..first + count];
+                self.regs[*out] = subscripted(s, *handler, request, regs.split_at(given))?;
+            }
             Step::JsonCoerce { state, exists, to_int, out } => {
                 self.json_coerce(s, *state, *exists, *to_int, *out)?;
             }
@@ -723,4 +732,29 @@ fn sql_value(s: &mut Session, op: SQLValueFunctionOp, type_mod: i32) -> SqlResul
 fn role(s: &mut Session, oid: Oid) -> SqlResult<Option<Datum>> {
     let row = s.need(CacheId::Authoid, &[oid.into()])?;
     Ok(row.get(pg_authid::ROLNAME).cloned())
+}
+
+/// Calls the function of a type for its subscripts with the container, the new value of an assignment and the subscripts.
+fn subscripted(
+    s: &mut Session,
+    handler: Oid,
+    request: &SubscriptCall,
+    (args, subscripts): (&[Option<Datum>], &[Option<Datum>]),
+) -> SqlResult<Option<Datum>> {
+    if !request.assign && args[0].is_none() {
+        return Ok(None);
+    }
+    let subscripts = subscripts
+        .iter()
+        .map(|v| subscript::Subscript { lower: None, upper: Some(v.clone()) })
+        .collect();
+    let context = Rc::new(SubscriptCall { subscripts, ..request.clone() });
+    let mut state = FnState { context: Some(context), ..FnState::default() };
+    let info = s.function(handler)?;
+    let call = &mut FnCall { args, collation: Oid::INVALID, info: &info, state: &mut state };
+    // The handler is strict about its own argument, not about the value that changes: a null one takes its first key.
+    match info.function {
+        Some(function) => function(s, call),
+        None => s.invoke(call),
+    }
 }

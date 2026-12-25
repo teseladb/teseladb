@@ -248,6 +248,11 @@ impl Txns {
         Ok(tx(s)?.client.clone())
     }
 
+    /// Who holds in the ranges what outlives the transactions of the session, if it has something.
+    pub fn holder(&self, s: &mut Session) -> Option<Rc<RefCell<Client>>> {
+        s.slot::<Slot>().advisory.as_ref().map(|a| a.client().clone())
+    }
+
     /// The snapshot the statement in course reads at.
     pub fn active(&self, s: &mut Session) -> SqlResult<Rc<Snap>> {
         let active = tx(s)?.active.last().cloned();

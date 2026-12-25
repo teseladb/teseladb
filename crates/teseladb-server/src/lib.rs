@@ -16,6 +16,7 @@ pub mod admin_http;
 pub mod admin_model_import;
 pub mod admin_models;
 pub mod admin_providers;
+pub mod admin_roles;
 pub mod admin_tenant_state;
 pub mod admin_tenants;
 pub mod archive_cleanup;
@@ -314,6 +315,7 @@ pub fn node_config(o: &StartOpts) -> NodeConfig {
         data_dir: Some(o.dbpath.clone()),
         tags: o.tags.clone(),
         non_voting: o.non_voting,
+        wait_for_restore: o.wait_for_restore,
         memory_limit: o.memory_limit,
         // The shards on `--cpu-list`, or on the CPUs the process may use (023 FR-027).
         placement: match &o.cpu_list {

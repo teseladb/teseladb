@@ -9,14 +9,11 @@ pub mod query;
 
 use teseladb_rel_core::ids::pg_operator;
 use teseladb_rel_core::index_support::PLACEHOLDER;
-use teseladb_rel_core::{
-    Datum, Extension, FnCall, PgFn, Session, SqlError, SqlResult, functions, states,
-};
+use teseladb_rel_core::{Datum, Extension, FnCall, PgFn, Session, SqlError, SqlResult, states};
 
 use query::Query;
 
 use crate::signature;
-use crate::support::built_in;
 
 /// The extension.
 pub static EXTENSION: Extension = Extension {
@@ -59,23 +56,15 @@ const FUNCTIONS: &[(&str, PgFn)] = &[
         let shared = ints::shared(&ints::set(a), &ints::set(b)).collect();
         ints::write(s, shared).map(Some)
     }),
-    ("_int_overlap_sel", |s, c| {
-        built_in(s, c, functions::F_ARRAYCONTSEL, Some(pg_operator::OID_ARRAY_OVERLAP_OP))
+    ("_int_overlap_sel", |s, c| estimate::of_arrays(s, c, pg_operator::OID_ARRAY_OVERLAP_OP)),
+    ("_int_contains_sel", |s, c| estimate::of_arrays(s, c, pg_operator::OID_ARRAY_CONTAINS_OP)),
+    ("_int_contained_sel", |s, c| estimate::of_arrays(s, c, pg_operator::OID_ARRAY_CONTAINED_OP)),
+    ("_int_overlap_joinsel", |_, _| estimate::of_joined_arrays(pg_operator::OID_ARRAY_OVERLAP_OP)),
+    ("_int_contains_joinsel", |_, _| {
+        estimate::of_joined_arrays(pg_operator::OID_ARRAY_CONTAINS_OP)
     }),
-    ("_int_contains_sel", |s, c| {
-        built_in(s, c, functions::F_ARRAYCONTSEL, Some(pg_operator::OID_ARRAY_CONTAINS_OP))
-    }),
-    ("_int_contained_sel", |s, c| {
-        built_in(s, c, functions::F_ARRAYCONTSEL, Some(pg_operator::OID_ARRAY_CONTAINED_OP))
-    }),
-    ("_int_overlap_joinsel", |s, c| {
-        built_in(s, c, functions::F_ARRAYCONTJOINSEL, Some(pg_operator::OID_ARRAY_OVERLAP_OP))
-    }),
-    ("_int_contains_joinsel", |s, c| {
-        built_in(s, c, functions::F_ARRAYCONTJOINSEL, Some(pg_operator::OID_ARRAY_CONTAINS_OP))
-    }),
-    ("_int_contained_joinsel", |s, c| {
-        built_in(s, c, functions::F_ARRAYCONTJOINSEL, Some(pg_operator::OID_ARRAY_CONTAINED_OP))
+    ("_int_contained_joinsel", |_, _| {
+        estimate::of_joined_arrays(pg_operator::OID_ARRAY_CONTAINED_OP)
     }),
     ("intset", |s, c| ints::write(s, vec![c.arg_i32(0)?]).map(Some)),
     ("icount", |s, c| Ok(Some((ints::array(s, c.arg(0)?)?.values.len() as i32).into()))),

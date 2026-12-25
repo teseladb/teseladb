@@ -40,6 +40,7 @@ pub use defaults::{default_of, drop_default, remove_default, store_default};
 pub use define::define_relation;
 pub(crate) use define::{access_method, constraints};
 pub use drop::{copy_statistics, drop_column, drop_relation, remove_statistics};
+pub(crate) use expression::is_mutable;
 pub use expression::{columns_of, cook_check, cook_default};
 pub use merge::{Merged, Parents, merge_columns};
 pub use not_null::{

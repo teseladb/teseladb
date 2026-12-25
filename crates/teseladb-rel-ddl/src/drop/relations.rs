@@ -189,7 +189,7 @@ fn look(
         index.map(|r| r.bool(pg_index::INDISVALID)).transpose()? == Some(false)
     };
     if !invalid {
-        not_a_system_catalog(&form, name)?;
+        not_a_system_catalog(s, &form, name)?;
     }
     if found == old {
         return Ok(());

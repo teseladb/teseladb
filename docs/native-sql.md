@@ -487,9 +487,13 @@ speaks and a failure into a SQLSTATE or a gRPC status.
   `sql/flight_engine.rs`, `flight_auth.rs` and `flight_info.rs` are the node's side (FR-076).
 - HTTP. `POST /v1/sql` (`teseladb-rest/src/sql.rs`, `teseladb-server/src/sql/http.rs`, FR-073): the first batch as
   `{columns, rows, cursor}`, the rest through `GET /v1/cursors/{id}`; with the Arrow stream media type in `Accept`,
-  the stream itself, sent in pieces as the statement makes its batches (`teseladb-columns/src/ipc/`, FR-074).
+  the stream itself, sent in pieces as the statement makes its batches (`teseladb-columns/src/ipc/`, FR-074). With the
+  relational layer the statement runs in a session of it (`teseladb-server/src/rel/requests.rs`), made for the request
+  and closed with its last row. The shape of the answers is `teseladb-rest/src/statement.rs`. The session has the role
+  with the name of the user of the request, who has to be of the cluster and not of a tenant; without `--auth` it has the
+  initial role. An API key with fewer roles than its user runs no SQL, as the rights of a role are not those of a key.
 - MCP. The `sql` tool (`teseladb-mcp/src/calls.rs`, FR-075), which refuses before sending anything a statement
-  whose first word is not one that only reads.
+  whose first word is not one that only reads. In a session of the relational layer its transaction is read only too.
 
 The audit log records each statement as a command, without its values when `redactClientLogData` is set
 (`teseladb-wire/src/redact.rs`, `teseladb-auth/src/audit_param.rs`, FR-078). Options, parameters and metrics are in

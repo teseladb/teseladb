@@ -3,7 +3,7 @@
 //! ask it what its cores see, and stop, kill or restart it.
 //!
 //! A node process writes one line to standard output once its ports are open (`member peer=…
-//! clients=… admin=… http=… cores=…`), or `error <kind> <message>` if it could not start, and then
+//! clients=… admin=… http=… rel=… cores=…`), or `error <kind> <message>` if it could not start, and then
 //! answers the requests of its standard input one line each ([`serve`]): `ready`, `sql-ready`, `id`, `view`,
 //! `status`, `range`, `ranges`, `put`, `get`, `token`. It stops when its standard input ends (its
 //! parent is gone) or on `SIGTERM`/`SIGINT`. Its log goes to standard error, which [`NodeProc`]
@@ -75,7 +75,7 @@ const LOG_TAIL: usize = 40;
 // ----- the node process -----
 
 /// What a node process takes after [`NODE_PROCESS`]: `<recipe> [--join a,b] [--dir path]
-/// [--param p]... [--ports peer;clients;admin;http]`. With `--dir` its disks are the files there,
+/// [--param p]... [--ports peer;clients;admin;http;rel]`. With `--dir` its disks are the files there,
 /// on the engine; without it, memory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeArgs {
@@ -102,6 +102,8 @@ pub struct Ports {
     pub admin: Option<SocketAddr>,
     /// HTTP port's addresses.
     pub http: Vec<SocketAddr>,
+    /// Addresses of the port of the SQL sessions.
+    pub rel: Vec<SocketAddr>,
 }
 
 impl NodeArgs {
@@ -170,6 +172,9 @@ impl NodeArgs {
             if let Some(h) = cfg.http.as_mut() {
                 h.addrs.clone_from(&p.http);
             }
+            if let Some(r) = cfg.rel.as_mut() {
+                r.addrs.clone_from(&p.rel);
+            }
         }
         cfg
     }
@@ -178,18 +183,19 @@ impl NodeArgs {
 impl Ports {
     fn to_arg(&self) -> String {
         format!(
-            "{};{};{};{}",
+            "{};{};{};{};{}",
             self.peer,
             addrs_text(&self.clients),
             self.admin.map_or_else(|| NONE.to_owned(), |a| a.to_string()),
-            addrs_text(&self.http)
+            addrs_text(&self.http),
+            addrs_text(&self.rel)
         )
     }
 
     fn parse(s: &str) -> Result<Ports, String> {
         let parts: Vec<&str> = s.split(';').collect();
-        let [peer, clients, admin, http] = parts.as_slice() else {
-            return Err(format!("{PORTS}: peer;clients;admin;http, not {s}"));
+        let [peer, clients, admin, http, rel] = parts.as_slice() else {
+            return Err(format!("{PORTS}: peer;clients;admin;http;rel, not {s}"));
         };
         let bad = |e: String| format!("{PORTS} {s}: {e}");
         Ok(Ports {
@@ -197,6 +203,7 @@ impl Ports {
             clients: parse_addrs(clients).map_err(bad)?,
             admin: parse_addrs(admin).map_err(bad)?.first().copied(),
             http: parse_addrs(http).map_err(bad)?,
+            rel: parse_addrs(rel).map_err(bad)?,
         })
     }
 }
@@ -325,10 +332,11 @@ pub fn serve(
 fn member_line(node: &Node) -> String {
     let admin = node.admin_addr().map_or_else(|| NONE.to_owned(), |a| a.to_string());
     format!(
-        "{MEMBER} peer={} clients={} admin={admin} http={} cores={}",
+        "{MEMBER} peer={} clients={} admin={admin} http={} rel={} cores={}",
         node.peer_addr(),
         addrs_text(node.client_addrs()),
         addrs_text(&node.http_addrs()),
+        addrs_text(&node.rel_addrs()),
         node.cores()
     )
 }

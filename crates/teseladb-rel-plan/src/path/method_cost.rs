@@ -9,7 +9,6 @@ use super::clausesel::{Within, index_selectivity};
 use super::cost::{IndexCost, cpu_index_tuple_cost, random_page_cost, seq_page_cost};
 use super::gin_cost::gin_cost;
 use super::index_cost::{Known, PAGE_CPU, Scanned, btree_cost, generic_cost, operands_cost};
-use crate::info::rel::IndexOptInfo;
 use crate::info::{Planner, RootId};
 use crate::stats::slot::{SLOT_NUMBERS, stats_slot};
 use crate::util::cost::cpu_operator_cost;
@@ -114,34 +113,6 @@ fn correlation_of(s: &mut Session, (relation, column): (Oid, i16)) -> SqlResult<
     Ok(slot.and_then(|slot| slot.numbers.first().copied()).map_or(0.0, |n| f64::from(n).abs()))
 }
 
-/// What part of an index by distance is read before its first row.
-fn part_before(s: &Session, method: &DistanceMethod, index: &IndexOptInfo) -> f64 {
-    let option = |name: &str| {
-        let known = method.options.iter().find(|o| o.name == name);
-        index.option(name).or(known.map(|o| f64::from(o.default))).unwrap_or(1.0)
-    };
-    if let Some(groups) = method.groups {
-        // Some of the groups.
-        let lists = option(groups);
-        let probes = match s.guc.int(&format!("{}.probes", method.name), -1) {
-            -1 => lists.sqrt().round(),
-            probes => probes as f64,
-        };
-        return (probes / lists).min(1.0);
-    }
-    if index.tuples <= 0.0 {
-        return 1.0;
-    }
-    // Some rows in each level of the graph and those that are looked at in the last one, but for those already seen.
-    const SEEN_AGAIN: f64 = 0.55;
-    let links = option("m");
-    let candidates = s.guc.int(&format!("{}.ef_search", method.name), 40) as f64;
-    let levels = (index.tuples.ln() * (1.0 / links.ln())).trunc();
-    let last = links * 2.0 * candidates;
-    let new = SEEN_AGAIN * index.tuples.ln() / (links.ln() * (1.0 + candidates.ln()));
-    ((levels * links + last * new) / index.tuples).min(1.0)
-}
-
 /// `hnswcostestimate` and `ivfflatcostestimate`: they only serve the first rows by distance.
 fn distance_cost(
     p: &mut Planner<'_>,
@@ -149,26 +120,20 @@ fn distance_cost(
     of: &Scanned<'_>,
     method: &DistanceMethod,
 ) -> SqlResult<Option<IndexCost>> {
-    // The part of the pages of a group that are one after another.
-    const TOGETHER: f64 = 0.5;
     // It may give fewer rows than there are.
     let wants_all = p.st[root].tuple_fraction <= 0.0 && p.s.guc.on("enable_seqscan", true);
     if of.orderbys.is_empty() || wants_all {
         return Ok(None);
     }
     let mut cost = generic_cost(p, root, of, Known::default())?.cost;
-    let part = part_before(p.s, method, of.index);
+    let part = (method.first)(p.s, &method.values(&of.index.options), of.index.tuples);
     let (random, sequential) = (random_page_cost(p.s), seq_page_cost(p.s));
-    let mut far = 1.0;
-    if method.groups.is_some() {
-        cost.total -= TOGETHER * cost.pages * (random - sequential);
-        far = 1.0 - TOGETHER;
-    }
+    cost.total -= method.in_order * cost.pages * (random - sequential);
     cost.startup += (cost.total - cost.startup) * part;
     let (before, pages) = (cost.pages * part, p.st[of.rel].pages);
     if before > pages && part < 0.5 {
         // The values kept outside the table are not counted when it is read whole.
-        cost.startup -= far * before * (random - sequential);
+        cost.startup -= (1.0 - method.in_order) * before * (random - sequential);
         cost.startup -= (before - pages) * sequential;
     }
     Ok(Some(cost))

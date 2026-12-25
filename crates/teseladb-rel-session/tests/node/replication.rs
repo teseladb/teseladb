@@ -2,6 +2,7 @@
 //! for the same statements.
 
 use teseladb_rel_session::dispatch;
+use teseladb_rel_session::logical::slots::obsolete::invalidate;
 
 use crate::statements::Client;
 
@@ -253,4 +254,42 @@ fn a_slot_is_kept_until_it_is_dropped_or_its_session_ends() {
     other.send("select pg_create_physical_replication_slot('stays')");
     dispatch::end(&mut c.session).expect("the end");
     assert_eq!(other.send(SLOTS), "slot_name\nstays\n[SELECT 1]\n");
+}
+
+#[test]
+fn a_slot_that_nobody_uses_is_marked_after_a_while() {
+    const HOUR: i64 = 3_600_000_000;
+    let mut c = Client::new();
+    c.send("select pg_create_physical_replication_slot('idle', true)");
+    c.send("select pg_create_physical_replication_slot('empty')");
+    c.send("select pg_create_physical_replication_slot('mine', true, true)");
+    let state = "select slot_name, wal_status, invalidation_reason from pg_get_replication_slots() order by 1";
+    let before = "slot_name|wal_status|invalidation_reason\nempty|null|null\nidle|reserved|null\nmine|reserved|null\n[SELECT 3]\n";
+    invalidate(&mut c.session).expect("a look");
+    assert_eq!(c.send(state), before);
+    c.session.guc.set("idle_replication_slot_timeout", "60");
+    c.port.rest(HOUR / 2);
+    c.session.guc.set("idle_replication_slot_timeout", "3600");
+    invalidate(&mut c.session).expect("a look");
+    assert_eq!(c.send(state), before);
+    c.port.rest(HOUR);
+    c.port.logged.take();
+    invalidate(&mut c.session).expect("a look");
+    // The one that needs nothing stays, and the one that a session has is marked once the session leaves it.
+    assert_eq!(
+        c.send(state),
+        "slot_name|wal_status|invalidation_reason\nempty|null|null\nidle|lost|idle_timeout\nmine|reserved|null\n[SELECT 3]\n"
+    );
+    assert_eq!(
+        c.port.logged.take(),
+        [
+            "invalidating obsolete replication slot \"idle\"",
+            "terminating process 1 to release replication slot \"mine\"",
+        ]
+    );
+    told(
+        &mut c,
+        "select pg_replication_slot_advance('idle', '0/1')",
+        "ERROR: can no longer access replication slot \"idle\" (This replication slot has been invalidated due to \"idle_timeout\".)\n",
+    );
 }

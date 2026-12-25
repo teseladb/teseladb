@@ -3,6 +3,7 @@
 //!
 //! Who keeps a statement keeps with it a [`Stamp`], for its queries, and a [`Choice`], for its plans.
 
+pub mod locks;
 #[cfg(test)]
 mod tests;
 

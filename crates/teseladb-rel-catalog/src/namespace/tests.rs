@@ -70,7 +70,8 @@ fn a_list_of_names_is_cut_at_its_separators() {
     let owned = |names: &[&str]| Some(names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>());
     assert_eq!(cut(""), owned(&[]));
     assert_eq!(cut(" A , \"B c\" ,\"d\"\"e\""), owned(&["a", "B c", "d\"e"]));
-    for wrong in ["a,", ",a", "a b", "\"a", "\"\"", "a,,b"] {
+    assert_eq!(cut("\"\", a"), owned(&["", "a"]));
+    for wrong in ["a,", ",a", "a b", "\"a", "a,,b"] {
         assert_eq!(cut(wrong), None, "{wrong}");
     }
     let long = "x".repeat(70);

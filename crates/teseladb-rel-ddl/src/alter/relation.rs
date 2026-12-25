@@ -61,7 +61,7 @@ fn can_rename_columns(s: &mut Session, relation: Oid, recursing: bool) -> SqlRes
     if !owner_check(s, PgClass::CATALOG, relation, user)? {
         return Err(denied(AclResult::NotOwner, relation_kind(form.relkind), name));
     }
-    not_a_system_catalog(&form, name)
+    not_a_system_catalog(s, &form, name)
 }
 
 /// The relation of a command that renames something in it; 0 when it is not there and may not be.
@@ -193,7 +193,7 @@ fn rename_constraint_in(
     );
     if form.conindid.is_valid() && of_index {
         // The constraint goes with its index.
-        rename_to(s, form.conindid, names.new)?;
+        rename_to(s, form.conindid, names.new, true)?;
     } else {
         crate::table::rename_constraint(s, oid, names.new)?;
     }
@@ -259,15 +259,21 @@ pub(super) fn rename_relation(s: &mut Session, stmt: &RenameStmt) -> SqlResult<O
         s.txn().unlock_table(s, relation, mode);
         as_index = found;
     };
-    rename_to(s, relation, new)?;
+    rename_to(s, relation, new, as_index)?;
     Ok(ObjectAddress::new(PgClass::CATALOG, relation))
 }
 
-/// Gives a relation, its type and its constraint another name: `RenameRelationInternal`.
-pub(crate) fn rename_to(s: &mut Session, relation: Oid, name: &str) -> SqlResult<()> {
+/// Gives a relation, its type and its constraint another name: `RenameRelationInternal`. With `as_index` it takes the lock
+/// that is enough for an index.
+pub(crate) fn rename_to(
+    s: &mut Session,
+    relation: Oid,
+    name: &str,
+    as_index: bool,
+) -> SqlResult<()> {
     let mut form = class(s, relation)?;
     let index = is_index(form.relkind);
-    let mode = if index { lock::SHARE_UPDATE_EXCLUSIVE } else { lock::ACCESS_EXCLUSIVE };
+    let mode = if as_index { lock::SHARE_UPDATE_EXCLUSIVE } else { lock::ACCESS_EXCLUSIVE };
     s.txn().lock_table(s, relation, mode, WaitPolicy::Block)?;
     if get_relname_relid(s, name, form.relnamespace)?.is_valid() {
         let text = format!("relation \"{name}\" already exists");

@@ -37,6 +37,7 @@ pub mod table_use;
 pub mod trigger;
 pub mod usage;
 pub mod window;
+pub mod without_overlaps;
 
 pub use catalog_data::{functions, ids, ids::CacheId, states};
 pub use datum::{Datum, Oid};

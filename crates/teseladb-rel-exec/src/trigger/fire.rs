@@ -12,6 +12,7 @@ use teseladb_rel_core::trigger::{
     KeyChanges, KeySide, Trigger, TriggerData, TriggerOp, TriggerWhen,
 };
 use teseladb_rel_core::{HashMap, Oid, Relation, Session, SqlError, SqlResult};
+use teseladb_rel_nodes::pipeline::Pipeline;
 use teseladb_rel_nodes::{Bitmapset, Flow, INNER_VAR, Node, OUTER_VAR, VisitorMut};
 
 use super::queue::{self, Event};
@@ -128,6 +129,8 @@ impl Firing {
             }
             let desc = Some(self.rel.desc.clone());
             let env = Env { inner: desc.clone(), outer: desc, ..Env::new(es) };
+            let prepare = s.slot::<Pipeline>().prepare;
+            let node = prepare(s, node)?;
             let program = condition(s, &env, Some(&node))?;
             self.conditions.insert(trigger.oid, program);
         }

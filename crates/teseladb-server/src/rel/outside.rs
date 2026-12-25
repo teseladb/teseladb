@@ -59,6 +59,8 @@ pub(super) fn log(message: &SqlError) {
 /// The surroundings of a session of the shard itself, which has no client.
 pub(super) struct CorePort {
     pub(super) side: Rc<Side>,
+    /// Whether its work can be long, so that it ends when the node stops.
+    pub(super) is_long: bool,
 }
 
 impl Port for CorePort {
@@ -89,6 +91,10 @@ impl Port for CorePort {
 
     fn turn(&self) {
         sql_thread::turn();
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.is_long && self.side.node.is_stopping()
     }
 
     fn stack_left(&self) -> usize {

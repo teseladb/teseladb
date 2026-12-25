@@ -1,6 +1,7 @@
 //! A node for the clients of the relational layer over the ranges in memory, to run against it the files of the battery
 //! with `scripts/rel-regress.sh` (032 T015) and the cases of several sessions with the tester of the reference (033 T016):
-//! `cargo run -p teseladb-rel-node -- <port>`.
+//! `cargo run -p teseladb-rel-node -- <port> [<setting>=<value> ...]`, where the settings are those of the start, such as
+//! `shared_preload_libraries`.
 //!
 //! The ranges are of the main thread, and each connection of a thread with a core of its own, as if every one came to
 //! another core of a server. Everything runs by the clock of the ranges, which goes on at least as the real one does.

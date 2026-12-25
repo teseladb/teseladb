@@ -97,7 +97,7 @@ pub(super) fn change(
         let expr = column_default(s, of.oid, number)?;
         let expr =
             expr.ok_or_else(|| SqlError::internal("a generated column has no expression"))?;
-        let expr = ready(s, expr)?;
+        let expr = ready(s, expr, of.oid)?;
         work.tables[at].values.push(NewValue { column: number, expr, generated: true });
         work.tables[at].rewrite |= reason::DEFAULT_VALUE;
     }

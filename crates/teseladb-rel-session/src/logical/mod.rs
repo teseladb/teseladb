@@ -2,6 +2,7 @@
 //! a client reads them. A position of the log is the mark of a commit.
 
 pub(crate) mod admin;
+pub mod apply;
 mod changes;
 mod decoding;
 mod functions;
@@ -43,12 +44,13 @@ pub fn mark(at: Lsn) -> Hlc {
 }
 
 /// The functions of the replication, by `prosrc`.
-pub(crate) const FUNCTIONS: [&[(&str, PgFn)]; 5] = [
+pub(crate) const FUNCTIONS: [&[(&str, PgFn)]; 6] = [
     slots::FUNCTIONS,
     origin::FUNCTIONS,
     functions::FUNCTIONS,
     log::FUNCTIONS,
     sender::status::FUNCTIONS,
+    apply::status::FUNCTIONS,
 ];
 
 /// Leaves what the session has of the replication after an error: its slots, and with them the temporary ones.
@@ -105,7 +107,7 @@ fn some_time(at: i64) -> Option<Datum> {
 }
 
 /// A position as the messages write it.
-fn shown(at: Lsn) -> String {
+pub(crate) fn shown(at: Lsn) -> String {
     format!("{:X}/{:08X}", at >> 32, at as u32)
 }
 

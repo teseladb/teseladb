@@ -458,8 +458,15 @@ fn build(
         };
         return Ok(Locale { oid, deterministic: true, letters, ..Locale::C });
     }
-    if provider == pg_collation::COLLPROVIDER_LIBC && matches!(name, "C" | "POSIX") {
+    let of_system = provider == pg_collation::COLLPROVIDER_LIBC;
+    if of_system && matches!(name, "C" | "POSIX") {
         return Ok(Locale { oid, ..Locale::C });
+    }
+    // The system changes the case of each letter into one other letter, as the simple tables do.
+    let simple = Letters::Builtin { full: false };
+    let encoding = name.strip_prefix("C.").map(|e| e.replace('-', "").to_ascii_lowercase());
+    if of_system && encoding.as_deref() == Some("utf8") {
+        return Ok(Locale { oid, letters: simple, ..Locale::C });
     }
     let IcuOrder { language, valid, order, reorder } = icu_order(name)?;
     let turkic = matches!(language.split('_').next(), Some("tr" | "az"));
@@ -475,8 +482,8 @@ fn build(
             ),
         )
     })?;
-    let (order, letters) = (Some(order), Letters::Icu { turkic });
-    Ok(Locale { oid, deterministic, letters, order, reorder, ruled })
+    let letters = if of_system && !turkic { simple } else { Letters::Icu { turkic } };
+    Ok(Locale { oid, deterministic, letters, order: Some(order), reorder, ruled })
 }
 
 fn optional(row: &Row, at: i16) -> SqlResult<Option<&str>> {
@@ -647,6 +654,31 @@ mod tests {
             error.message,
             "could not open collator for locale \"und\" with rules \"!!wrong!!\": U_INVALID_FORMAT_ERROR"
         );
+    }
+
+    #[test]
+    fn some_locales_order_by_the_code_of_the_letters() {
+        use pg_collation::{COLLPROVIDER_BUILTIN as BUILTIN, COLLPROVIDER_LIBC as LIBC};
+        for (provider, name) in [
+            (LIBC, "C.UTF-8"),
+            (LIBC, "C.utf8"),
+            (BUILTIN, "C"),
+            (BUILTIN, "C.UTF-8"),
+            (BUILTIN, "PG_UNICODE_FAST"),
+        ] {
+            let locale = build(Oid(1), provider, name, None, true).unwrap();
+            let expected = "-1BZ_azßéΑя漢😀";
+            let mut letters: Vec<String> = expected.chars().rev().map(String::from).collect();
+            letters.sort_by(|a, b| locale.compare(a.as_bytes(), b.as_bytes()));
+            assert_eq!(letters.concat(), expected, "{name}");
+        }
+        let english = build(Oid(1), LIBC, "en_US.UTF-8", None, true).unwrap();
+        assert!(english.compare(b"a", b"B").is_lt());
+        // Each letter gives one letter.
+        for name in ["C.UTF-8", "en_US.UTF-8"] {
+            let locale = build(Oid(1), LIBC, name, None, true).unwrap();
+            assert_eq!(locale.upper("aéßя"), "AÉßЯ", "{name}");
+        }
     }
 
     /// The rows come from the reference, with the script beside them.

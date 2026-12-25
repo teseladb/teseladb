@@ -334,6 +334,8 @@ pub struct NodeLogic {
     /// FR-080): its `NodeBoot` waits for it.
     non_voting_pending: bool,
     voting_op: Option<OpId>,
+    /// `--wait-for-restore` (core 0, 039 FR-006).
+    wait_for_restore: bool,
     /// The permanent learners last given to this node's cores (core 0).
     sent_learners: Option<Vec<NodeId>>,
     /// The Group 0 index at which the permanent learners last went to every core: a tick at the same index does not
@@ -467,6 +469,7 @@ impl NodeLogic {
             tags_op: None,
             non_voting_pending: false,
             voting_op: None,
+            wait_for_restore: false,
             sent_learners: None,
             learners_at: None,
             versions_op: None,
@@ -750,6 +753,11 @@ impl NodeLogic {
     /// false }` in Group 0 before its start (025 FR-080).
     pub fn with_non_voting(self, non_voting: bool) -> NodeLogic {
         NodeLogic { non_voting_pending: non_voting, ..self }
+    }
+
+    /// This node started with `--wait-for-restore` (core 0): the cluster it founds waits for a backup.
+    pub fn with_wait_for_restore(self, wait_for_restore: bool) -> NodeLogic {
+        NodeLogic { wait_for_restore, ..self }
     }
 
     /// The node's time zone (core 0), where the balancer reads the window of `config.settings`
@@ -1091,7 +1099,13 @@ impl NodeLogic {
     fn create_range(&mut self) {
         let leads = self.is_leader() && self.create_op.is_none();
         if leads && self.group0().is_some_and(needs_data_range) {
-            let cmd = create_data_range(FOUNDER).encode();
+            // Before any range, so that whoever knows of the one of SQL knows that the cluster waits.
+            let says = |sm: &Group0Sm| teseladb_meta::bootstrap::waits_for_restore(&sm.settings);
+            let cmd = match self.wait_for_restore && !self.group0().is_some_and(says) {
+                true => teseladb_meta::bootstrap::wait_for_restore(),
+                false => create_data_range(FOUNDER),
+            }
+            .encode();
             self.create_op = self.core.propose(GROUP0, &cmd, self.now).ok();
             return;
         }
@@ -1612,9 +1626,11 @@ impl NodeLogic {
                 };
                 let _ = reply.send(a);
             }
-            CatalogReq::Dump(at) => {
+            CatalogReq::Backup => {
                 let a = match self.group0() {
-                    Some(sm) if sm.bootstrapped() => crate::backup::dump(sm, at),
+                    Some(sm) if sm.bootstrapped() => {
+                        CatalogAnswer::Backup(Box::new(crate::backup::Group0Part::of(sm)))
+                    }
                     Some(_) | None => CatalogAnswer::Unavailable,
                 };
                 let _ = reply.send(a);
@@ -4082,6 +4098,7 @@ mod tests {
         assert_eq!(remote_class(&follower), ServiceClass::Background);
         let backup = RemoteReq::BackupFetch {
             at: teseladb_hlc::Hlc { physical: 0, logical: 0 },
+            interval: (vec![6], vec![7]),
             file: 0,
             offset: 0,
         };
@@ -4397,15 +4414,18 @@ mod tests {
         let halves = |c: &mut Cluster, id: u64| {
             c.logic(id).core.state_machine(m2).and_then(CoreSm::meta2).map_or(0, |m| m.ranges.len())
         };
+        // SQL has a range of its own besides the one that splits.
+        let before = halves(&mut c, 1);
         let mut turn = 0u32;
         c.run_until(|c| {
             turn += 1;
             if turn % 50 == 1 {
                 c.logic(2).send_group0(split.clone());
             }
-            (1..=3).all(|id| halves(c, id) == 2)
+            (1..=3).all(|id| halves(c, id) == before + 1)
         });
-        c.run_until(|c| c.logic(3).sent_ranges.as_ref().is_some_and(|r| r.descs.len() == 2));
+        let all = before + 1;
+        c.run_until(|c| c.logic(3).sent_ranges.as_ref().is_some_and(|r| r.descs.len() == all));
         // The split is in the history `config.changelog` shows.
         let (tx, rx) = channel();
         let now = c.now;

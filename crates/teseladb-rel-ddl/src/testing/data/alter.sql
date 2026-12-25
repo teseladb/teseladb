@@ -63,3 +63,15 @@ alter table ty alter column nope type int4;
 alter table ty alter column a type nope;
 \rel ty
 select * from ty;
+create table tt (a int primary key, b bool generated always as (tableoid = 'tt'::regclass) stored);
+insert into tt values (1), (2);
+alter table tt add column c regclass generated always as (tableoid) stored;
+select * from tt order by a;
+alter table tt add constraint own check (tableoid = 'tt'::regclass), add constraint other check (tableoid <> 'tt'::regclass);
+alter table tt alter column c type text using tableoid::regclass::text || a;
+alter table tt alter column a type text using tableoid::regclass::text || a;
+select * from tt order by a;
+create table opts (a int);
+alter table opts alter column a set (x.pg_attver = '0/1');
+alter table opts alter column a set (pg_attver = '0/1', n_distinct = 5);
+select 'n_distinct=5' = any (attoptions) from pg_attribute where attrelid = 'opts'::regclass and attname = 'a';

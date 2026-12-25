@@ -1,11 +1,14 @@
 //! Databases made and dropped with what they have, over the ranges in memory (031 FR-013).
 
+use teseladb_range::push::TxnView;
 use teseladb_rel_catalog::forms::{Form, PgDatabase};
 use teseladb_rel_core::{Oid, SqlResult};
 use teseladb_rel_ddl::links::Links;
 use teseladb_rel_session::node::databases::{GRACE, sweep};
+use teseladb_rel_session::node::found::{measure, unmeasured};
 use teseladb_rel_store::kv::Span;
 use teseladb_rel_store::maintenance::database_span;
+use teseladb_rel_store::online::alone;
 use teseladb_rel_txn::port::Cluster;
 
 use crate::statements::Client;
@@ -13,7 +16,7 @@ use crate::statements::Client;
 /// How many keys a database has.
 fn keys(c: &Client, database: Oid) -> u64 {
     let Span { start, end } = database_span(database.0);
-    c.cluster.held((&start, &end)).expect("the keys").keys
+    c.cluster.held((&start, &end), &TxnView::default()).expect("the keys").keys
 }
 
 fn number(c: &mut Client, name: &str) -> Oid {
@@ -232,4 +235,36 @@ fn the_objects_of_the_whole_cluster_are_locked_in_every_database() {
     let late = lock_object(&mut other.session, address, ROW_EXCLUSIVE).expect_err("it is taken");
     assert_eq!(late.message, "canceling statement due to lock timeout");
     other.send("rollback");
+}
+
+#[test]
+fn the_catalogs_are_measured_one_by_one_until_none_is_left() {
+    let mut c = Client::new();
+    let mut other = c.another();
+    let left = |c: &mut Client| alone(&mut c.session, unmeasured).expect("the catalogs");
+    let all = left(&mut c).len();
+    assert!(all > 60, "{all}");
+    let locked = other.send("begin; lock table pg_default_acl in share update exclusive mode");
+    assert_eq!(locked, "[BEGIN]\n[LOCK TABLE]\n");
+    assert!(measure(&mut c.session).expect("the catalogs").is_empty());
+    assert_eq!(left(&mut c), [Oid(826)], "one that is locked waits for the next call");
+    other.send("rollback");
+    // Any session goes on from there.
+    assert!(measure(&mut other.session).expect("the catalogs").is_empty());
+    assert!(left(&mut c).is_empty());
+    check(
+        &mut c,
+        &[
+            (
+                "select reltuples = (select count(*) from pg_proc) as counted from pg_class where relname = 'pg_proc'",
+                "counted\nt\n[SELECT 1]\n",
+            ),
+            (
+                "select count(*) from pg_stats where tablename = 'pg_proc' and attname = 'proname'",
+                "count\n1\n[SELECT 1]\n",
+            ),
+        ],
+    );
+    // The other databases have their own.
+    assert_eq!(left(&mut c.inside(Oid(1))).len(), all);
 }

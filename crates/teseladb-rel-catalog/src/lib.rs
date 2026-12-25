@@ -29,6 +29,10 @@ pub mod typcache;
 
 pub use syscache::{RelCatalog, increment, is_system_class};
 
+/// The version of the rows of the catalogs, which goes up when they change in a way that another version of the server
+/// would misread: a backup says it, and a server restores only those of its own (039 FR-006).
+pub const CATALOG_VERSION: u32 = 1;
+
 /// Adds the functions of SQL of this crate.
 pub fn register(table: &mut teseladb_rel_core::FnTable) {
     table.add(&acl::functions());

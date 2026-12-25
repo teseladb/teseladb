@@ -19,6 +19,8 @@ use super::vector::{MAX_WORD, limited};
 const MAX_KIND: i32 = 255;
 /// The most dictionaries of a kind of word.
 const MAX_DICTIONARIES: usize = 100;
+/// What `default_text_search_config` says before anybody sets it, when the session has no value for it.
+const INITIAL: &str = "pg_catalog.simple";
 
 /// A configuration.
 #[derive(Debug, Default)]
@@ -85,7 +87,7 @@ fn maps(s: &mut Session, oid: Oid) -> SqlResult<Vec<Vec<Oid>>> {
 
 /// The configuration that `default_text_search_config` names.
 pub fn current(s: &mut Session) -> SqlResult<Oid> {
-    let name = s.guc.get("default_text_search_config").unwrap_or_default().to_owned();
+    let name = s.guc.get("default_text_search_config").unwrap_or(INITIAL).to_owned();
     if name.is_empty() {
         return Err(SqlError::internal("text search configuration isn't set"));
     }

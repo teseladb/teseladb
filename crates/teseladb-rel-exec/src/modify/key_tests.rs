@@ -70,6 +70,10 @@ fn notes(s: &mut Session, call: &mut FnCall<'_>) -> SqlResult<Option<Datum>> {
     Ok(None)
 }
 
+/// The snapshot there was when a statement was planned.
+#[derive(Default)]
+struct Planned(Option<&'static str>);
+
 /// A statement that is always the same.
 struct Same(Rc<PlannedStmt>);
 
@@ -80,7 +84,8 @@ impl KeptStatement for Same {
     fn desc(&self) -> Option<Rc<TupleDesc>> {
         None
     }
-    fn plans(&self, _: &mut Session, _: &Params) -> SqlResult<Vec<Rc<PlannedStmt>>> {
+    fn plans(&self, s: &mut Session, _: &Params) -> SqlResult<Vec<Rc<PlannedStmt>>> {
+        s.slot::<Planned>().0 = s.slot::<Reading>().0.last().copied();
         Ok(vec![self.0.clone()])
     }
 }
@@ -353,9 +358,12 @@ fn the_query_of_a_key_says_when_it_reads() {
     s.slot::<Log>().0.clear();
     assert_eq!(checked(s, plan(5), how(CheckMoment::Statement)), Ok(2));
     assert_eq!(s.slot::<Log>().0, ["statement", "next", "brought up", "next"]);
+    assert_eq!(s.slot::<Planned>().0, None);
     s.slot::<Log>().0.clear();
     assert_eq!(checked(s, plan(6), how(CheckMoment::Latest)), Ok(2));
     assert_eq!(s.slot::<Log>().0, ["latest", "next", "brought up", "next"]);
+    // The plan depends on it: a partition that is being detached is there or not.
+    assert_eq!(s.slot::<Planned>().0, Some("latest"));
 
     // The rows are there for the latest snapshot and not for that of the transaction.
     let error = checked(s, plan(7), how(CheckMoment::LatestCrosschecked)).unwrap_err();

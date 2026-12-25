@@ -30,13 +30,17 @@ use teseladb_rel_core::catalog_data::load::{Names, Seed, seed};
 use teseladb_rel_core::ids::{pg_am, pg_attribute as att, pg_class, pg_index, pg_opclass, pg_type};
 use teseladb_rel_core::services::{Spi, SpiPlan, SpiResult};
 use teseladb_rel_core::{
-    Datum, Env, FnCall, FnTable, Oid, PgFn, Row, Services, Session, SqlError, SqlResult,
+    Datum, Env, FnCall, FnTable, HashSet, Oid, PgFn, Row, Services, Session, SqlError, SqlResult,
 };
 use teseladb_rel_nodes::hooks::Settings;
 
 pub use pushed::Remote;
 pub use store::compare;
 pub use txn::{ActiveSnapshots, TableLocks};
+
+/// The indexes that the store says lack rows for the active snapshot.
+#[derive(Default)]
+pub struct Unserving(pub HashSet<Oid>);
 
 /// Whether the store gives the tables by columns too, in a slot. Without it a scan by columns has nothing.
 #[derive(Default)]

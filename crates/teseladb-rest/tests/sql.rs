@@ -13,7 +13,7 @@ use teseladb_http::http1::Request;
 use teseladb_http::server::Response;
 use teseladb_rest::api::{AFTER_CLUSTER_TIME, Executor, OPERATION_TIME, handle, sql_arrow};
 use teseladb_rest::media::ARROW_STREAM;
-use teseladb_rest::sql::SqlBatches;
+use teseladb_rest::sql::{DEFAULT_DATABASE, SqlBatches};
 use teseladb_session::cursor::cursor_id;
 use teseladb_wire::error::{COMMAND_NOT_FOUND, CommandError, FAILED_TO_PARSE, INTERRUPTED};
 
@@ -152,10 +152,10 @@ fn the_body_becomes_the_sql_command_on_its_database() {
 }
 
 #[test]
-fn a_body_without_a_database_runs_on_admin() {
+fn a_body_without_a_database_runs_on_the_first_one() {
     let mut f = Fake::default();
     post(&mut f, r#"{"sql":"SELECT 1"}"#);
-    assert_eq!(f.ran, vec![("admin".to_owned(), doc(r#"{"sql":"SELECT 1"}"#))]);
+    assert_eq!(f.ran, vec![(DEFAULT_DATABASE.to_owned(), doc(r#"{"sql":"SELECT 1"}"#))]);
 }
 
 #[test]
@@ -552,7 +552,7 @@ fn the_command_of_a_body_starts_with_its_statement_and_passes_max_time_as_it_is(
     use teseladb_rest::sql::command;
     let body = Document::new().with("maxTimeMS", "soon").with("sql", "SELECT 1");
     let (db, built) = command(&body).expect("built");
-    assert_eq!(db, "admin");
+    assert_eq!(db, DEFAULT_DATABASE);
     assert_eq!(built.iter().next().map(|(k, _)| k), Some("sql"), "sql first");
     // The command, not the route, checks maxTimeMS as it does from a driver.
     assert_eq!(built.get("maxTimeMS"), Some(&Value::from("soon")));

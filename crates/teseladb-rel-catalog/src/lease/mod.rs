@@ -41,13 +41,10 @@ pub trait Host {
     fn lease(&self, s: &mut Session, database: Oid, expiry: i64) -> SqlResult<Option<u64>>;
     /// Writes the lease of a version that is in use with another end.
     fn renew(&self, s: &mut Session, database: Oid, version: u64, expiry: i64) -> SqlResult<()>;
-    /// Waits while something is so because someone works at a version older than `kept`. The host sees whether those wait
-    /// for this session, and how long it may wait.
+    /// Waits while something is so because someone works at an old version. The host sees how long it may.
     fn wait_while(
         &self,
         s: &mut Session,
-        _database: Oid,
-        _kept: u64,
         still: &mut dyn FnMut(&mut Session) -> SqlResult<bool>,
     ) -> SqlResult<()> {
         while still(s)? {
@@ -130,9 +127,9 @@ struct Pinned {
     active: bool,
 }
 
-/// Those versions, which whoever waits for the session sees too.
+/// Those versions, which the session lets go of before it waits for another.
 fn in_use(s: &mut Session) -> Rc<RefCell<Vec<(Oid, u64)>>> {
-    s.slot::<SchemaInUse>().0.clone()
+    s.slot::<SchemaInUse>().versions.clone()
 }
 
 /// The leases of a core.
@@ -259,8 +256,13 @@ impl<H: Host> Leases<H> {
     }
 
     fn unpin(&self, s: &mut Session) {
+        self.free(in_use(s).take());
+    }
+
+    /// Statements no longer work at some versions. The leases go when the core is told of a change, or when it renews them.
+    pub fn free(&self, versions: Vec<(Oid, u64)>) {
         let mut held = self.held.borrow_mut();
-        for (database, version) in in_use(s).take() {
+        for (database, version) in versions {
             let lease =
                 held.get_mut(&database).and_then(|h| h.leases.iter_mut().find(|l| l.0 == version));
             if let Some(lease) = lease {
@@ -269,12 +271,11 @@ impl<H: Host> Leases<H> {
         }
     }
 
-    /// The statement is about to wait for the lock of a table: it gives back the versions it works at, so that whoever has
-    /// the lock can change the schema, and works at the newest ones from when it goes on.
-    pub fn let_go(&self, s: &mut Session) -> SqlResult<()> {
-        let databases: Vec<Oid> = in_use(s).borrow().iter().map(|p| p.0).collect();
-        self.unpin(s);
-        databases.into_iter().try_for_each(|d| self.drop_unused(s, d))
+    /// Whether the versions the statement works at are surely the last ones. A core is told of a change before it commits, so
+    /// that who gets a lock of whoever made it knows by then.
+    pub fn is_newest(&self, s: &mut Session) -> bool {
+        let now = s.env().now();
+        in_use(s).borrow().iter().all(|(d, v)| self.valid(*d, now) == Some(*v))
     }
 
     /// Fails if a lease the statement runs under ended: it can be reading what others already write in another way.
@@ -347,7 +348,7 @@ impl<H: Host> Leases<H> {
             let old = |l: &Lease| l.version < kept && l.expiry + MAX_SKEW > now;
             Ok(self.host.leases(s, database)?.iter().any(old))
         };
-        self.host.wait_while(s, database, kept, &mut still)
+        self.host.wait_while(s, &mut still)
     }
 }
 

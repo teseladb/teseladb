@@ -1,26 +1,41 @@
 //! The rows the tables of the reference server have in the catalogs, put in those of the session.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use teseladb_rel_core::array::Array;
-use teseladb_rel_core::ids::{CacheId, pg_statistic, pg_type as t};
-use teseladb_rel_core::relation::ElementLayout;
-use teseladb_rel_core::{Datum, Oid, Row, Session};
+use teseladb_rel_core::ids::{CacheId, pg_statistic, pg_statistic_ext_data, pg_type as t};
+use teseladb_rel_core::record::form;
+use teseladb_rel_core::relation::{ElementLayout, Relation, Storage};
+use teseladb_rel_core::{Datum, HashMap, Oid, Row, Session};
 use teseladb_rel_testkit::Kit;
 
 /// `pg_statistic::STATISTIC_KIND_BOUNDS_HISTOGRAM` as the file has it.
 const BOUNDS_HISTOGRAM: &str = "7";
+/// How a row is inside an array.
+const ROW: ElementLayout = ElementLayout { length: -1, align: 8, storage: Storage::Bytes };
+
+type Fields = Vec<Option<String>>;
+/// The statistics of expressions, by the object they are of and whether they are of the children too.
+type Expressions = HashMap<(String, String), Vec<Fields>>;
 
 /// Reads a file of rows: the catalog and the text of each column, or `size`, the relation, its pages and its rows, or
-/// `ends`, the relation, a column and its least and greatest values.
+/// `ends`, the relation, a column and its least and greatest values, or `expression`, what `CREATE STATISTICS` made of one.
 pub fn load(kit: &mut Kit, text: &str) {
     let mut sizes = Vec::new();
     let mut ends: BTreeMap<Oid, Vec<(i16, [String; 2])>> = BTreeMap::new();
     let mut version = String::new();
+    let mut expressions = Expressions::default();
     for line in text.lines() {
         let mut fields = line.split('\t');
         let catalog = fields.next().unwrap_or_default();
-        let fields: Vec<Option<String>> = fields.map(unescape).collect();
+        let mut fields: Fields = fields.map(unescape).collect();
+        if catalog == "expression" {
+            let row = fields.split_off(2);
+            let [Some(object), Some(inherit)] = &fields[..] else { panic!("whose they are") };
+            expressions.entry((object.clone(), inherit.clone())).or_default().push(row);
+            continue;
+        }
         if catalog == "size" {
             sizes.push(fields.into_iter().flatten().collect::<Vec<_>>());
             continue;
@@ -34,7 +49,7 @@ pub fn load(kit: &mut Kit, text: &str) {
             continue;
         }
         catalog.clone_into(&mut version);
-        insert(&mut kit.session, catalog, fields);
+        insert(&mut kit.session, catalog, fields, &expressions);
     }
     for size in sizes {
         let [relation, pages, tuples] = &size[..] else { panic!("a size of three numbers") };
@@ -78,12 +93,39 @@ fn unescape(field: &str) -> Option<String> {
     Some(out)
 }
 
-fn insert(s: &mut Session, catalog: &str, fields: Vec<Option<String>>) {
-    let known = [CacheId::Relnamensp];
-    let row = s.lookup(known[0], &[catalog.into(), Oid(11).into()]).expect("the catalogs");
-    let row = row.unwrap_or_else(|| panic!("the catalog {catalog}"));
+fn insert(s: &mut Session, catalog: &str, fields: Fields, expressions: &Expressions) {
+    let relation = catalog_named(s, catalog);
+    let mut row = values(s, &relation, &fields);
+    if catalog == "pg_statistic_ext_data"
+        && let [Some(object), Some(inherit), ..] = &fields[..]
+        && let Some(of) = expressions.get(&(object.clone(), inherit.clone()))
+    {
+        let statistics = catalog_named(s, "pg_statistic");
+        let mut rows = Vec::with_capacity(of.len());
+        for fields in of {
+            // An expression without statistics has a null.
+            let known = fields.iter().any(Option::is_some);
+            rows.push(known.then(|| {
+                let row = values(s, &statistics, fields);
+                form(s, &statistics.desc, row).expect("the statistics of an expression")
+            }));
+        }
+        let array = Array::vector(statistics.desc.type_oid, rows).to_datum(ROW);
+        row = row.with(pg_statistic_ext_data::STXDEXPR, Some(array.expect("an array")));
+    }
+    s.catalog().insert(s, relation.oid, row).expect("the row");
+}
+
+fn catalog_named(s: &mut Session, catalog: &str) -> Rc<Relation> {
+    let row = s.lookup(CacheId::Relnamensp, &[catalog.into(), Oid(11).into()]);
+    let row = row.expect("the catalogs").unwrap_or_else(|| panic!("the catalog {catalog}"));
     let relation = row.oid(teseladb_rel_core::ids::pg_class::OID).expect("its identifier");
-    let desc = s.relation(relation).expect("its columns").desc.clone();
+    s.relation(relation).expect("its columns")
+}
+
+/// The row of a catalog whose columns have some texts.
+fn values(s: &mut Session, relation: &Relation, fields: &[Option<String>]) -> Row {
+    let desc = &relation.desc;
     // The values of `pg_statistic` are of the type its operator says, and the histogram of the bounds has none.
     let element = |s: &mut Session, i: usize| -> Oid {
         let slot = i as i16 + 1 - pg_statistic::STAVALUES1;
@@ -111,7 +153,7 @@ fn insert(s: &mut Session, catalog: &str, fields: Vec<Option<String>>) {
         });
         values.push(value);
     }
-    s.catalog().insert(s, relation, Row(values)).expect("the row");
+    Row(values)
 }
 
 /// A value from its text. What nobody reads in these tests is left empty.
@@ -140,6 +182,9 @@ fn datum(s: &mut Session, of: Oid, text: &str) -> Datum {
         t::INETOID | t::INT4RANGEOID | t::BYTEAOID | t::INT4ARRAYOID | t::JSONBOID => {
             let value = teseladb_rel_types::input::read(s, text, of, -1).expect("its function");
             value.expect("a value").expect("one that is not null")
+        }
+        t::PG_NDISTINCTOID | t::PG_DEPENDENCIESOID | t::PG_MCV_LISTOID => {
+            datum(s, t::BYTEAOID, text)
         }
         _ => Datum::from(text.as_bytes().to_vec()),
     }

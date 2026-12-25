@@ -262,7 +262,8 @@ pub fn paths(p: &mut Planner<'_>, root: RootId, join: &ForeignJoin<'_>) -> SqlRe
     let kept = info(p, rel)?;
     let local_conds_sel = clauselist_selectivity(p, root, &kept.local_conds, Within::SCAN)?;
     let local_conds_cost = rinfos_cost(p, root, &kept.local_conds)?;
-    let within = Within { var_relid: 0, jointype: join.jointype, sjinfo: Some(join.sjinfo) };
+    let within =
+        Within { var_relid: 0, jointype: join.jointype, sjinfo: Some(join.sjinfo), ..Within::SCAN };
     let joinclause_sel = match kept.use_remote_estimate {
         true => 0.0,
         false => clauselist_selectivity(p, root, &kept.joinclauses, within)?,

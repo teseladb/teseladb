@@ -105,7 +105,8 @@ pub fn offer_groups(
     let rows = scan.rows;
     let scan = p.st.add_path_node(scan);
     let nodes = p.st.glob.network.nodes();
-    let groups = (group_count(p, root, rows)? * nodes).min(rows.max(1.0));
+    let tlist = p.st[root].processed_tlist.clone();
+    let groups = (group_count(p, root, rows, &tlist)? * nodes).min(rows.max(1.0));
     let strategy = if clause.is_empty() { AggStrategy::AggPlain } else { AggStrategy::AggHashed };
     let grouping = Grouping { strategy, clause, qual: Vec::new(), groups };
     let split = AggSplit::AggsplitInitialSerial;

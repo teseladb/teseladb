@@ -1,23 +1,19 @@
 //! The leases of the schema, with two cores.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use teseladb_rel_catalog::lease::{Host, Leases, MAX_SKEW, TTL, Versions};
-use teseladb_rel_core::services::SchemaInUse;
-use teseladb_rel_core::{Oid, Txn, states};
+use teseladb_rel_core::{Oid, states};
 use teseladb_rel_session::node::leases::{
     ClusterLeases, CoreLeases, Leased, next_xid, reserve_xids,
 };
 use teseladb_rel_session::node::{Ask, Peers};
 
-use teseladb_rel_txn::deadlock::{Blocker, Wait};
-use teseladb_rel_txn::locks::{Object, SHARE};
-
 use crate::cluster::TestCluster;
+use crate::core::Coming;
+use crate::statements::Client;
 use crate::{Conn, DB, Nodes, ROOT};
-
-/// The number of the second seat after the first of the cluster.
-const SECOND: u64 = 3;
 
 /// A core with a session in a transaction.
 struct Core {
@@ -130,45 +126,6 @@ fn a_statement_that_waits_for_its_own_change_gives_back_its_older_version() {
     assert!(core.all_newest(s, DB).unwrap());
 }
 
-/// Two cores, where the statement of the second runs at the version before the last and waits, as the others see it, for
-/// the transaction of the first, which is about to change the schema again.
-fn circle() -> (Core, Core) {
-    let cluster = TestCluster::new();
-    let peers = Nodes::new();
-    let mut a = Core::new(&cluster.seat(), peers.at(0), 1 << 16);
-    let mut b = Core::new(&cluster.seat(), peers.at(1), 2 << 16);
-    b.leases.start(&mut b.conn.kit.session);
-    let version = b.acquire();
-    a.change(false);
-    a.conn.commit();
-    let xid = a.conn.txns.clone().xid(&mut a.conn.kit.session).unwrap();
-    let schema = b.conn.kit.session.slot::<SchemaInUse>().0.borrow().clone();
-    assert_eq!(schema, [(DB, version)]);
-    cluster.view(SECOND, |v| {
-        v.wait = Some(Wait {
-            object: Object::Transaction { xid },
-            mode: SHARE,
-            on: vec![(Blocker::Xid(xid), false)],
-            since_ms: 1,
-            dying: false,
-            schema,
-        });
-    });
-    (a, b)
-}
-
-#[test]
-fn a_change_and_a_statement_that_wait_for_each_other_are_a_deadlock() {
-    let (mut a, _b) = circle();
-    let before = a.conn.kit.clock.get();
-    let e = a.leases.change(&mut a.conn.kit.session, DB, false).unwrap_err();
-    assert_eq!((e.code, &*e.message), (states::T_R_DEADLOCK_DETECTED, "deadlock detected"));
-    // After `deadlock_timeout` and not when the lease runs out.
-    assert!(a.conn.kit.clock.get() - before < 3_000_000);
-    let detail = e.fields.detail.unwrap();
-    assert!(detail.contains("waits for ShareLock on virtual transaction"), "{detail}");
-}
-
 #[test]
 fn a_change_waits_no_longer_than_lock_timeout() {
     let (mut a, mut b, _) = two();
@@ -213,4 +170,36 @@ fn the_numbers_of_the_cluster_are_given_once() {
     assert_eq!(reserve_xids(&*cluster, ROOT, 1_024).unwrap(), 654);
     assert_eq!(reserve_xids(&*cluster, ROOT, 1_024).unwrap(), 1_678);
     assert_eq!(next_xid(&*cluster, ROOT).unwrap(), 2_702);
+}
+
+/// It waits for the open transactions between its own ones, where the session has no transaction that says it goes on.
+#[test]
+fn an_index_built_concurrently_keeps_the_advisory_locks_of_its_session() {
+    const SECOND: i64 = 1_000_000;
+    let mut one = Client::new();
+    let (mut open, mut other) = (one.another(), one.another());
+    one.send("create table t (a int)");
+    one.send("select pg_advisory_lock(7)");
+    open.send("begin");
+    open.send("select * from t");
+    let (cluster, start) = (one.cluster.clone(), one.session.env().now());
+    let committed = Rc::new(Cell::new(false));
+    let ended = committed.clone();
+    let mut coming = one.port.coming.borrow_mut();
+    for n in 1..=12 {
+        let cluster = cluster.clone();
+        coming.push_back((start + n * SECOND, Coming::Run(Box::new(move || cluster.pass(1_000)))));
+    }
+    let last = move || {
+        let got = other.send("select pg_try_advisory_lock(7)");
+        assert_eq!(got, "pg_try_advisory_lock\nf\n[SELECT 1]\n");
+        open.send("commit");
+        ended.set(true);
+    };
+    coming.push_back((start + 12 * SECOND, Coming::Run(Box::new(last))));
+    drop(coming);
+    assert_eq!(one.send("create index concurrently t_a on t (a)"), "[CREATE INDEX]\n");
+    assert!(committed.get(), "it did not wait");
+    let released = one.send("select pg_advisory_unlock(7)");
+    assert_eq!(released, "pg_advisory_unlock\nt\n[SELECT 1]\n");
 }

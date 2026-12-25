@@ -129,7 +129,7 @@ pub struct Conversation {
     open: bool,
 }
 
-fn text(bytes: &[u8]) -> String {
+pub(super) fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
@@ -137,7 +137,7 @@ fn lost(message: impl Into<String>) -> SqlError {
     SqlError::new(states::CONNECTION_FAILURE, message)
 }
 
-fn disagrees(kind: u8) -> SqlError {
+pub(super) fn disagrees(kind: u8) -> SqlError {
     SqlError::new(
         states::PROTOCOL_VIOLATION,
         format!(
@@ -211,7 +211,7 @@ pub fn error_text(e: &SqlError) -> String {
     out
 }
 
-fn columns(body: &[u8]) -> Option<Vec<RemoteColumn>> {
+pub(super) fn columns(body: &[u8]) -> Option<Vec<RemoteColumn>> {
     let mut body = Body::new(body);
     let count = body.count().ok()?;
     let mut out = Vec::new();
@@ -230,7 +230,7 @@ fn columns(body: &[u8]) -> Option<Vec<RemoteColumn>> {
     Some(out)
 }
 
-fn row(body: &[u8]) -> Option<Vec<Option<Vec<u8>>>> {
+pub(super) fn row(body: &[u8]) -> Option<Vec<Option<Vec<u8>>>> {
     let mut body = Body::new(body);
     let count = body.count().ok()?;
     let mut out = Vec::with_capacity(count.min(body.left()));
@@ -253,11 +253,11 @@ fn shape(body: &[u8]) -> Option<CopyShape> {
     Some(CopyShape { binary, columns })
 }
 
-fn sync(out: &mut Vec<u8>) {
+pub(super) fn sync(out: &mut Vec<u8>) {
     super::super::out::empty(out, tag::SYNC);
 }
 
-fn parse(out: &mut Vec<u8>, name: &str, statement: &str, types: &[Oid]) {
+pub(super) fn parse(out: &mut Vec<u8>, name: &str, statement: &str, types: &[Oid]) {
     let mut w = Writer::new(out, tag::PARSE);
     w.string(name.as_bytes()).string(statement.as_bytes()).count(types.len());
     for kind in types {
@@ -675,6 +675,11 @@ impl Conversation {
         }
         self.state = if self.state == State::CopyBoth { State::CopyOut } else { State::Busy };
         self.put(&out)
+    }
+
+    /// Whether the other side is sending a copy.
+    pub fn gives_copy(&self) -> bool {
+        matches!(self.state, State::CopyOut | State::CopyBoth)
     }
 
     /// The next data of a copy.

@@ -1,10 +1,10 @@
 use teseladb_rel_catalog::dependency::{Deletion, drop_object, rows_of, rows_on};
-use teseladb_rel_catalog::forms::{Form, PgAttribute, PgClass, PgConstraint};
+use teseladb_rel_catalog::forms::{Form, PgAttribute, PgClass, PgConstraint, PgProc};
 use teseladb_rel_catalog::increment;
 use teseladb_rel_catalog::known::{PG_CATALOG_NAMESPACE, PG_PUBLIC_NAMESPACE};
 use teseladb_rel_catalog::lsyscache::{get_class, get_relname_relid, get_typ_typrelid};
 use teseladb_rel_catalog::object::ObjectAddress;
-use teseladb_rel_core::ids::{pg_attribute, pg_type as t};
+use teseladb_rel_core::ids::{pg_attribute, pg_proc, pg_type as t};
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::DropBehavior;
 use teseladb_rel_nodes::definitions::{Definitions, ExprScope};
@@ -15,7 +15,7 @@ use teseladb_rel_nodes::{
 };
 
 use super::*;
-use crate::rows::{class, column as column_row, constraint, forms};
+use crate::rows::{add, class, column as column_row, constraint, forms};
 use crate::testing::{column, fails, kit, run, script};
 
 const CASCADE: Deletion = Deletion {
@@ -390,18 +390,26 @@ fn a_generated_column_reads_only_the_ordinary_ones() {
     assert_eq!(error.fields.position, Some(8));
     let expected = "cannot use generated column \"g\" in column generation expression";
     assert_eq!(text(error), expected);
+    // `ALTER TABLE` gives no text, so its errors have no place.
     let error = cook_default(s, &var(0, t::INT4OID), &g, "").unwrap_err();
+    assert_eq!(error.fields.position, None);
     assert_eq!(text(error), "cannot use whole-row variable in column generation expression");
-    let call = |function: u32| {
+    let call = |function: Oid, args| {
         Node::FuncExpr(Box::new(FuncExpr {
-            funcid: Oid(function),
+            funcid: function,
             funcresulttype: t::INT4OID,
+            args,
             ..FuncExpr::default()
         }))
     };
-    let error = cook_default(s, &call(1299), &g, "").unwrap_err();
+    let error = cook_default(s, &call(Oid(1299), Vec::new()), &g, "").unwrap_err();
     assert_eq!(text(error), "generation expression is not immutable");
-    let error = cook_default(s, &call(20000), &g, "").unwrap_err();
+    let own = Oid(90_002);
+    let abs = forms::<PgProc>(s, &[(pg_proc::OID, Oid(1397).into())]).unwrap().remove(0);
+    add(s, &PgProc { oid: own, proname: "own".into(), ..abs }).unwrap();
+    increment(s).unwrap();
+    let of_user = call(own, vec![var(1, t::INT4OID)]);
+    let error = cook_default(s, &of_user, &g, "").unwrap_err();
     assert_eq!(text(error), "generation expression uses user-defined function");
 }
 
@@ -528,4 +536,16 @@ fn the_triggers_for_a_truncation_go_around_it() {
     };
     truncate_tables(s, vec![with, without], DropBehavior::DropRestrict, false).unwrap();
     assert_eq!(count(s, with), 0.0);
+}
+
+/// The server the expected outputs come from has no lz4: the text is that of the reference with it.
+#[test]
+fn two_parents_with_another_compression_are_not_joined() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    run(s, "create table one (f1 text compression pglz)").unwrap();
+    run(s, "create table two (f1 text compression lz4)").unwrap();
+    let error = run(s, "create table three () inherits (one, two)").unwrap_err();
+    assert_eq!(error.message, "column \"f1\" has a compression method conflict");
+    assert_eq!(error.fields.detail.as_deref(), Some("pglz versus lz4"));
 }

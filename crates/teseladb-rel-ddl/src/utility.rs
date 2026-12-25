@@ -14,6 +14,8 @@ use teseladb_rel_nodes::hooks::{CommandTag, OutsideBlocks};
 use teseladb_rel_nodes::pipeline::{Collect, Dest, Params, Pipeline, TopLevel, UtilityResult};
 use teseladb_rel_nodes::{CmdType, DefineStmt, Node, ObjectType, PlannedStmt, PlannedStmtOrigin};
 
+use teseladb_rel_lang::event_trigger::{alter_table_end, alter_table_start};
+
 use crate::alter_table::alter_table;
 use crate::{
     access_method, acl, aggregate, alter, collation, comment, conversion, database, drop,
@@ -109,7 +111,10 @@ fn run(
         }
         Node::ViewStmt(stmt) => {
             let at = (plan.stmt_location, plan.stmt_len);
-            relation(view::create_view(s, stmt, text, at)?)
+            alter_table_start(s, command);
+            let made = view::create_view(s, stmt, text, at)?;
+            alter_table_end(s);
+            relation(made)
         }
         Node::IndexStmt(stmt) => index::create_index(s, stmt, text, top)?.into(),
         Node::ReindexStmt(stmt) => {

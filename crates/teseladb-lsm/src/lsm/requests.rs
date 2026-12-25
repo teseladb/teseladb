@@ -8,7 +8,7 @@ use teseladb_keys::Hlc;
 use teseladb_types::GroupId;
 
 use super::{CLEARED, EXPORT_PASSES, Job, Lsm, Request, Running, Stamps};
-use crate::compaction::{CompactJob, ExportSpec};
+use crate::compaction::{CompactJob, CountsFrom, ExportSpec};
 use crate::gc::GcTable;
 use crate::ingest::{FileRef, IngestJob};
 use crate::jobs::Script;
@@ -186,7 +186,20 @@ impl Lsm {
     /// memtables that hold the writes applied before it are flushed first; the files come in
     /// [`Completions::exported`](super::Completions::exported) with the returned identifier. Writes up to `ts` must all be applied before.
     pub fn export(&mut self, start: &[u8], end: &[u8], ts: Hlc, dir: std::path::PathBuf) -> u64 {
-        self.push_export(start, end, ts, dir, (false, None))
+        self.push_export(start, end, ts, dir, (false, None, None))
+    }
+
+    /// As [`Lsm::export`], with the values written past `ts` that count from `ts` or before too, each at the mark it was
+    /// written at (039 FR-006). The record of a transaction is one: it is written a little after the mark the
+    /// transaction commits at, and an export that left it out would undo half of what the transaction wrote.
+    pub fn export_late(
+        &mut self,
+        (start, end): (&[u8], &[u8]),
+        ts: Hlc,
+        counts_from: CountsFrom,
+        dir: std::path::PathBuf,
+    ) -> u64 {
+        self.push_export(start, end, ts, dir, (false, None, Some(counts_from)))
     }
 
     /// As [`Lsm::export`], for an interval of range `range` (its local keys or its data, 005
@@ -203,7 +216,7 @@ impl Lsm {
         ts: Hlc,
         dir: std::path::PathBuf,
     ) -> u64 {
-        self.push_export(start, end, ts, dir, (false, Some(range)))
+        self.push_export(start, end, ts, dir, (false, Some(range), None))
     }
 
     /// [`Lsm::export_for`] with the files that go whole linked, as [`Lsm::export_linked`].
@@ -214,7 +227,7 @@ impl Lsm {
         ts: Hlc,
         dir: std::path::PathBuf,
     ) -> u64 {
-        self.push_export(start, end, ts, dir, (true, Some(range)))
+        self.push_export(start, end, ts, dir, (true, Some(range), None))
     }
 
     /// As [`Lsm::export`], for another core of the node, whose LSM is on the same file system
@@ -229,7 +242,7 @@ impl Lsm {
         ts: Hlc,
         dir: std::path::PathBuf,
     ) -> u64 {
-        self.push_export(start, end, ts, dir, (true, None))
+        self.push_export(start, end, ts, dir, (true, None, None))
     }
 
     fn push_export(
@@ -238,7 +251,7 @@ impl Lsm {
         end: &[u8],
         ts: Hlc,
         dir: std::path::PathBuf,
-        (link, range): (bool, Option<GroupId>),
+        (link, range, late): (bool, Option<GroupId>, Option<CountsFrom>),
     ) -> u64 {
         let id = self.next_request;
         self.next_request += 1;
@@ -248,9 +261,12 @@ impl Lsm {
         // those that hold something of their interval.
         let needs = match range {
             Some(_) => self.flush_mark(),
-            None => self.mark_for(&[(start.clone(), end.clone())], ts, None),
+            None => {
+                let up_to = late.map_or(ts, |_| Hlc { physical: u64::MAX, logical: u32::MAX });
+                self.mark_for(&[(start.clone(), end.clone())], up_to, None)
+            }
         };
-        let spec = ExportSpec { id, start, end, ts, dir, link, range };
+        let spec = ExportSpec { id, start, end, ts, dir, link, range, late };
         let stamps = self.stamps();
         self.requests.push_back(Request::Export { spec, needs, stamps });
         id

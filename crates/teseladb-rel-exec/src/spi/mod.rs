@@ -233,13 +233,12 @@ fn run_plan(
 }
 
 /// Runs something with a new snapshot.
-fn with_new_snapshot<T>(
+fn with_snapshot<T>(
     s: &mut Session,
-    latest: bool,
+    snapshot: Snapshot,
     run: impl FnOnce(&mut Session) -> SqlResult<T>,
 ) -> SqlResult<T> {
     let txn = s.txn();
-    let snapshot = if latest { txn.catalog_snapshot(s)? } else { txn.statement_snapshot(s)? };
     txn.push_snapshot(s, snapshot);
     let result = run(s);
     txn.pop_snapshot(s);
@@ -293,26 +292,45 @@ fn run(
         check.is_none() && s.slot::<StatementContext>().nonatomic && s.txn().depth(s) <= 1;
     let text = &plan.text;
     let options = Options { text, params: &params, read_only, limit, nonatomic, check };
-    let (mut result, mut sites) = (SpiResult::default(), Vec::new());
+    // The snapshot that a check asks for is there before its query is planned: which partitions there are depends on it.
+    let (result, sites) = if options.reads_latest() {
+        let snapshot = s.txn().catalog_snapshot(s)?;
+        with_snapshot(s, snapshot, |s| run_kept(s, plan, &options))?
+    } else {
+        run_kept(s, plan, &options)?
+    };
+    // Last, as what it ran could run others.
+    s.slot::<ResultSites>().0 = sites;
+    Ok(result)
+}
+
+/// Runs the statements of a plan, each one with a snapshot of its own unless there is one for all.
+fn run_kept(
+    s: &mut Session,
+    plan: &Plan,
+    options: &Options<'_>,
+) -> SqlResult<(SpiResult, Vec<RowSite>)> {
+    let (read_only, given) = (options.read_only, options.reads_latest());
+    let mut last = (SpiResult::default(), Vec::new());
     for kept in &plan.kept {
-        let plans = plan.plans(s, &**kept, &params)?;
+        let plans = plan.plans(s, &**kept, options.params)?;
         let reads = plans.len() > 1 || plans.first().is_some_and(|p| needs_snapshot(p));
-        let latest = options.reads_latest();
-        let done = if reads && !nonatomic && (!read_only || latest) {
-            with_new_snapshot(s, latest, |s| run_plans(s, &plans, &options, !read_only))?
+        let done = if given {
+            run_plans(s, &plans, options, reads && !read_only)?
+        } else if reads && !options.nonatomic && !read_only {
+            let snapshot = s.txn().statement_snapshot(s)?;
+            with_snapshot(s, snapshot, |s| run_plans(s, &plans, options, true))?
         } else {
-            run_plans(s, &plans, &options, false)?
+            run_plans(s, &plans, options, false)?
         };
         if let Some(done) = done {
-            (result, sites) = done;
+            last = done;
         }
         if !read_only {
             s.txn().command_counter_increment(s)?;
         }
     }
-    // Last, as what it ran could run others.
-    s.slot::<ResultSites>().0 = sites;
-    Ok(result)
+    Ok(last)
 }
 
 /// How a cursor moves, when who opens it does not say: as its plan allows.

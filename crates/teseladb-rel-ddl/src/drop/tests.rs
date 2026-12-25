@@ -1,10 +1,12 @@
+use teseladb_rel_catalog::forms::PgClass;
 use teseladb_rel_catalog::known::PG_PUBLIC_NAMESPACE;
 use teseladb_rel_core::Oid;
 use teseladb_rel_core::ids::pg_type::INT4OID;
 use teseladb_rel_core::table_use::TablesInUse;
 
 use super::*;
-use crate::table::{NewRelation, create_relation};
+use crate::rows::class;
+use crate::table::{NewRelation, create_relation, not_a_system_catalog};
 use crate::testing::{column, fails, kit, run, told};
 
 fn relation(s: &mut Session, name: &str, kind: u8) -> Oid {
@@ -103,6 +105,23 @@ fn the_command_has_to_be_for_the_kind_of_the_relation() {
         fails(s, "DROP TABLE pg_class"),
         "permission denied: \"pg_class\" is a system catalog"
     );
+}
+
+#[test]
+fn what_is_of_the_system_changes_only_when_the_session_says_so() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    let refused = "unacceptable schema name \"pg_own\"\nDETAIL: The prefix \"pg_\" is reserved for system schemas.";
+    assert_eq!(fails(s, "CREATE SCHEMA pg_own"), refused);
+    let rename = "ALTER TABLE pg_class RENAME COLUMN relname TO other";
+    assert_eq!(fails(s, rename), "permission denied: \"pg_class\" is a system catalog");
+    s.guc.set("allow_system_table_mods", "on");
+    run(s, "CREATE SCHEMA pg_own").unwrap();
+    run(s, "ALTER SCHEMA pg_own RENAME TO pg_other").unwrap();
+    run(s, "DROP SCHEMA pg_other").unwrap();
+    // The check is what lets it by: the row is there to be changed.
+    let class = class(s, PgClass::CATALOG).unwrap();
+    not_a_system_catalog(s, &class, "pg_class").unwrap();
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! What the workers of the subscriptions tell of themselves, and how the others find, stop and wake them.
 
+use teseladb_rel_catalog::forms::PgSubscription;
 use teseladb_rel_core::{Oid, Session, SqlResult};
 use teseladb_rel_txn::prepared;
 
@@ -9,6 +10,8 @@ use crate::node::{Activity, Ask, activity, peers};
 
 /// How long to sleep between two looks at a worker that ends, in microseconds.
 const PAUSE: u64 = 10_000;
+/// After how many looks it is asked to end again.
+const ASK_AGAIN: u64 = 100;
 
 /// What a worker does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,6 +42,35 @@ pub struct Applying {
     pub reply: Lsn,
     /// When.
     pub replied: i64,
+    /// How the copy of its table goes, 0 for a worker that copies none.
+    pub state: u8,
+    /// The place of that state.
+    pub at: Lsn,
+}
+
+/// A worker to start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    /// The database of the subscription.
+    pub database: Oid,
+    /// Its owner, who the worker is.
+    pub owner: Oid,
+    /// The subscription.
+    pub subscription: Oid,
+    /// What the worker does.
+    pub work: Work,
+}
+
+impl Job {
+    /// The worker of a subscription that does something.
+    pub(crate) fn of(of: &PgSubscription, work: Work) -> Job {
+        Job { database: of.subdbid, owner: of.subowner, subscription: of.oid, work }
+    }
+}
+
+/// The name of a transaction that a worker prepares: `TwoPhaseTransactionGid`.
+pub(crate) fn prepared_name(id: Oid, xid: u32) -> String {
+    format!("pg_gid_{id}_{xid}")
 }
 
 /// The workers of a subscription: `logicalrep_workers_find`.
@@ -51,21 +83,21 @@ pub(crate) fn find(s: &mut Session, id: Oid) -> SqlResult<Vec<Activity>> {
 /// Has some workers of a subscription end, and waits for it: `logicalrep_worker_stop`.
 pub(crate) fn stop(s: &mut Session, id: Oid, which: impl Fn(Work) -> bool) -> SqlResult<()> {
     let peers = peers(s)?;
-    let mut told = Vec::new();
-    loop {
+    for look in 0_u64.. {
         let mut left = find(s, id)?;
         left.retain(|a| a.applying.as_ref().is_some_and(|w| which(w.work)));
         if left.is_empty() {
             return Ok(());
         }
-        for worker in left.iter().map(|a| a.backend) {
-            if !told.contains(&worker) {
-                peers.ask(&Ask::Stop(worker, Stop::Terminate))?;
-                told.push(worker);
+        // One that is starting may not hear it yet.
+        if look.is_multiple_of(ASK_AGAIN) {
+            for worker in &left {
+                peers.ask(&Ask::Stop(worker.backend, Stop::Terminate))?;
             }
         }
         s.env().sleep(PAUSE)?;
     }
+    Ok(())
 }
 
 /// Has the workers, and who starts them, look at the subscriptions once the transaction commits. The worker of `at_once`

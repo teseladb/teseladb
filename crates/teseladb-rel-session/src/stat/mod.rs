@@ -3,13 +3,17 @@
 //! session tells its node when a transaction ends and it waits for its client, so what it tells never waits for a timer.
 
 mod functions;
+pub mod meter;
 pub mod pending;
 pub mod server;
 mod sessions;
 pub mod spi;
+pub(crate) mod statements;
 pub mod store;
 pub mod table;
 mod whole;
+
+pub use statements::are_kept as statements_are_kept;
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -268,6 +272,7 @@ pub(crate) fn gather_scans(s: &mut Session) {
 
 /// The transaction ends.
 pub(crate) fn ended(s: &mut Session, commit: bool) {
+    meter::ended(s, commit);
     let stats = of(s);
     stats.read = Read::default();
     if commit {
@@ -332,6 +337,7 @@ fn gather_usage(s: &mut Session, backend: Option<i32>) {
         return;
     }
     let pending = &mut stats.pending;
+    let spilled = used.temporary.written * BLOCK.cast_unsigned();
     if database.is_valid() {
         let all = pending.other(database_key(database));
         let (tables, own) = (&used.shared, &used.local);
@@ -348,6 +354,10 @@ fn gather_usage(s: &mut Session, backend: Option<i32>) {
             add_blocks(pending.other(backend_key(backend)), io::COUNT * object, blocks);
         }
     }
+    if spilled > 0 {
+        meter::spilled(s, spilled);
+    }
+    let pending = &mut of(s).pending;
     let log = [
         (wal::RECORDS, used.log_records),
         (wal::IMAGES, used.log_images),
@@ -368,9 +378,11 @@ fn gather_usage(s: &mut Session, backend: Option<i32>) {
 
 /// Tells the node what is counted: `pgstat_report_stat`. Outside a transaction.
 pub(crate) fn flush(s: &mut Session) {
+    statements::flush(s);
     let backend = channel::of(s).ok().map(|c| c.port().backend());
     gather_scans(s);
     gather_usage(s, backend);
+    meter::flush(s);
     let (now, database) = (s.env().now(), s.database);
     let stats = of(s);
     if let Some(reported) = stats.reported {

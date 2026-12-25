@@ -39,6 +39,10 @@ select pg_nextoid('pg_type'::regclass, 'typnamespace', 'pg_type_oid_index'::regc
 select binary_upgrade_set_next_pg_type_oid(1);
 select binary_upgrade_set_record_init_privs(true);
 select binary_upgrade_set_missing_value('ft'::regclass, 'a', '1');
+select current_schema, current_schema(), current_schemas(false), current_schemas(true), pg_typeof(current_schemas(true));
+set search_path = 'nope';
+select current_schema() is null, current_schemas(false), current_schemas(true);
+set search_path = lane;
 \role f_r
 \as f_r
 select pg_nextoid('pg_type'::regclass, 'oid', 'pg_type_oid_index'::regclass);

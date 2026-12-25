@@ -7,7 +7,7 @@ use teseladb_rel_nodes::file_rows::{FileCopy, FileOrigin, FileRows};
 use teseladb_rel_nodes::{CopyStmt, Node};
 
 use super::file::Open;
-use super::from::{Reader, tell_errors};
+use super::from::{Giver, Reader, tell_errors};
 use super::options::{self, Format, OnError};
 use crate::node::activity;
 
@@ -39,7 +39,7 @@ fn open(
         filename: Some(origin.name.clone()),
         ..CopyStmt::default()
     };
-    let mut reader = Reader::new(s, table, &command, options, Open::chosen)?;
+    let mut reader = Reader::new(s, table, &command, options, Giver::Command(Open::chosen))?;
     if is_binary {
         reader.binary_header(s)?;
     }

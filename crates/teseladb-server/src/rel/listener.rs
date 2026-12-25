@@ -102,7 +102,7 @@ struct Shard {
 }
 
 /// A connection that counts among those of the node.
-struct Counted(Arc<AtomicUsize>);
+pub(super) struct Counted(pub(super) Arc<AtomicUsize>);
 
 impl Drop for Counted {
     fn drop(&mut self) {
@@ -131,7 +131,7 @@ fn streams(socket: &Socket) -> Result<Streams, ExceptionPtr> {
     Ok(Streams { input, output })
 }
 
-fn fatal(code: SqlState, message: &str) -> SqlError {
+pub(super) fn fatal(code: SqlState, message: &str) -> SqlError {
     SqlError::message(Severity::Fatal, code, message)
 }
 
@@ -273,21 +273,11 @@ impl Shard {
 
     /// Why the node takes no session now, if it does not.
     fn refusal(&self, encrypted: bool) -> Option<SqlError> {
-        let node = &self.side.node;
         if !encrypted && self.requires_tls() {
             let message = "the server only takes encrypted connections";
             return Some(fatal(states::INVALID_AUTHORIZATION_SPECIFICATION, message));
         }
-        if node.is_stopping() || node.state.closed() {
-            let message = "the database system is shutting down";
-            return Some(fatal(states::CANNOT_CONNECT_NOW, message));
-        }
-        if !node.ready.load(Ordering::Acquire) {
-            let message = "the database system is starting up";
-            return Some(fatal(states::CANNOT_CONNECT_NOW, message));
-        }
-        (node.open.load(Ordering::Acquire) > node.max)
-            .then(|| fatal(states::TOO_MANY_CONNECTIONS, "sorry, too many clients already"))
+        self.side.node.refusal()
     }
 
     async fn talk(

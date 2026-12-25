@@ -106,7 +106,7 @@ pub(super) fn rename(
     check_domain(s, kind, &form)?;
     is_its_own(s, &form)?;
     if form.typtype == t::TYPTYPE_COMPOSITE {
-        rename_to(s, form.typrelid, new)?;
+        rename_to(s, form.typrelid, new, false)?;
     } else {
         rename_type(s, form.oid, new)?;
     }

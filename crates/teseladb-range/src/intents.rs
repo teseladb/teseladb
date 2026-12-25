@@ -591,6 +591,13 @@ pub fn pushed_by_read(
     })
 }
 
+/// The mark that the stored record `value` commits its transaction at, which may be a little below the one the record was
+/// written at; `None` when it does not commit it or is no record (039 FR-006).
+pub fn commits_at(value: &[u8]) -> Option<Hlc> {
+    let record = TxnRecord::decode(value).ok()?;
+    (record.status == TxnStatus::Committed).then_some(record.commit_ts)
+}
+
 /// The mark just above the reads up to `floor`, or none when nothing was read.
 fn above(floor: Hlc) -> Hlc {
     if floor == ZERO { ZERO } else { succ(floor) }

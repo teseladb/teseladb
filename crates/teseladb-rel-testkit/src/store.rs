@@ -9,13 +9,13 @@ use teseladb_rel_core::ids::{pg_class, pg_index};
 use teseladb_rel_core::pushed::{Call, Filter, GroupScan};
 use teseladb_rel_core::relation::{ElementLayout, Relation, Storage};
 use teseladb_rel_core::services::{
-    Direction, Placement, RowId, RowLock, RowScan, SampleSpec, ScanKey, ScanSpec, StoredRow,
+    Built, Direction, Placement, RowId, RowLock, RowScan, SampleSpec, ScanKey, ScanSpec, StoredRow,
     TempFile, WaitPolicy, WriteOutcome,
 };
 use teseladb_rel_core::{Datum, Oid, Row, Session, SqlError, SqlResult, Store, states};
 
 use crate::pushed::{groups, takes};
-use crate::{ByColumns, Memory, Remote};
+use crate::{ByColumns, Memory, Remote, Unserving};
 
 #[derive(Clone)]
 pub(crate) struct MemoryStore(pub Rc<Memory>);
@@ -566,10 +566,18 @@ impl Store for MemoryStore {
         s: &mut Session,
         rel: &Rc<Relation>,
         index: &Rc<Relation>,
-    ) -> SqlResult<()> {
-        let Some(info) = index.index.as_ref().filter(|i| i.unique) else { return Ok(()) };
+    ) -> SqlResult<Option<Built>> {
+        let Some(info) = &index.index else { return Ok(None) };
+        let rows = self.read(s, rel, &ScanSpec::default())?;
+        let count = rows.len() as u64;
+        // How many rows a partial index takes is not known here.
+        let whole = info.row.get(pg_index::INDPRED).is_none();
+        let built = whole.then_some(Built { table: count, index: count });
+        if !info.unique {
+            return Ok(built);
+        }
         let mut seen: Vec<Vec<Datum>> = Vec::new();
-        for stored in self.read(s, rel, &ScanSpec::default())? {
+        for stored in rows {
             let columns = &info.columns[..info.key_columns];
             let key: Option<Vec<_>> = columns.iter().map(|c| stored.row.get(*c).cloned()).collect();
             let Some(key) = key else { continue };
@@ -591,7 +599,7 @@ impl Store for MemoryStore {
             let text = format!("could not create unique index \"{}\"", index.name);
             return Err(SqlError::new(states::UNIQUE_VIOLATION, text).detail(detail));
         }
-        Ok(())
+        Ok(built)
     }
 
     fn check_unique(
@@ -604,6 +612,10 @@ impl Store for MemoryStore {
         let Some(row) = self.fetch(s, rel, id)? else { return Ok(None) };
         let found = self.duplicate(s, rel, &row.row, (Some(id_of(id)?), Some(index)))?;
         Ok(found.map(|(_, other)| other))
+    }
+
+    fn index_serves(&self, s: &mut Session, index: &Rc<Relation>) -> SqlResult<bool> {
+        Ok(!s.slot::<Unserving>().0.contains(&index.oid))
     }
 
     fn placement(&self, _: &mut Session, rel: &Rc<Relation>) -> SqlResult<Placement> {

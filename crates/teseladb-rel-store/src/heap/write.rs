@@ -6,14 +6,16 @@ use std::rc::Rc;
 use teseladb_keys::rel::TableSpace;
 use teseladb_keys::rel::row::Head;
 use teseladb_rel_core::services::{RowId, RowLock, StoredRow, WaitPolicy, WriteOutcome};
-use teseladb_rel_core::{Oid, Row, Session, SqlError, SqlResult, states};
+use teseladb_rel_core::{Oid, Row, Session, Severity, SqlError, SqlResult, states};
 
 use super::{Counter, Reader, count_change, decode, forwarded, next_number, row_id, split_id};
 use crate::index::{size, unique};
-use crate::kv::{Expect, KvHandle, KvValue, KvWrite, LockOutcome, See, Version, WriteBatch};
+use crate::kv::{
+    Expect, KvHandle, KvValue, KvWrite, LockOutcome, ScanOpts, See, Span, Version, WriteBatch,
+};
 use crate::large;
 use crate::row::Encoded;
-use crate::table::{Entry, Index, MOVED, Table, entry_row};
+use crate::table::{Entry, Index, MOVED, Table, entry_row, is_entry};
 
 /// What changes the rows of a table for a statement.
 pub struct Writer {
@@ -41,6 +43,12 @@ pub fn large_ops(batch: &mut WriteBatch, space: TableSpace, row: &Encoded) {
 /// Adds entries that nobody has to look at.
 pub fn put_entries(batch: &mut WriteBatch, entries: Vec<Entry>) {
     entries.into_iter().for_each(|e| batch.put(e.key, e.value));
+}
+
+/// Whether an error is of the statement and not of what it was working out: it was cancelled, there is no room, or the
+/// transaction has to begin again.
+fn stops(error: &SqlError) -> bool {
+    ["40", "53", "57"].iter().any(|class| error.code.as_str().starts_with(class))
 }
 
 fn serialization() -> SqlError {
@@ -303,11 +311,55 @@ impl Writer {
     ) -> SqlResult<BTreeMap<Vec<u8>, (Oid, Entry)>> {
         let mut out = BTreeMap::new();
         for index in self.table().indexes.iter().filter(|i| i.writes || !writes_only) {
-            for entry in index.entries(s, self.table().space, suffix, row)? {
+            let entries = if writes_only || index.public || !index.computes() {
+                index.entries(s, self.table().space, suffix, row)?
+            } else {
+                self.old_entries(s, index, suffix, row)?
+            };
+            for entry in entries {
                 out.insert(entry.key.clone(), (index.oid, entry));
             }
         }
         Ok(out)
+    }
+
+    /// The entries a row has in an index that is being made, whose expressions may fail for the rows there were before it:
+    /// that does not keep a row from being changed. Then they are looked for one by one, as a function that is not what it
+    /// says may have given one before.
+    fn old_entries(
+        &self,
+        s: &mut Session,
+        index: &Index,
+        suffix: (&[u8], u64),
+        row: &Row,
+    ) -> SqlResult<Vec<Entry>> {
+        let (txn, space) = (s.txn(), self.table().space);
+        txn.sub_begin(s)?;
+        match index.entries(s, space, suffix, row) {
+            Ok(entries) => {
+                txn.sub_commit(s)?;
+                return Ok(entries);
+            }
+            Err(error) if error.severity == Severity::Fatal => return Err(error),
+            Err(error) => {
+                txn.sub_abort(s)?;
+                if stops(&error) {
+                    return Err(error);
+                }
+            }
+        }
+        let latest = self.reader.at.seeing(See::Latest);
+        let span = Span::prefix(space.part(index.part));
+        let mut cursor = self.kv().borrow_mut().scan(span, latest, ScanOpts::default())?;
+        let mut found = Vec::new();
+        while let Some((key, value)) = cursor.next()? {
+            s.check()?;
+            if is_entry(&value.bytes) && entry_row(&key, &value.bytes)?.0 == suffix.0 {
+                let value = value.bytes.to_vec();
+                found.push(Entry { key, value, unique: index.unique, ordered: false });
+            }
+        }
+        Ok(found)
     }
 
     /// The entries a row that is taken leaves behind. While a unique index is not read, two rows can have the same key:

@@ -315,9 +315,31 @@ fn of_relation(s: &mut Session, kind: ObjectType, object: &Node, how: Search) ->
     Ok(Found { address: ObjectAddress::new(catalog, oid), relation })
 }
 
+/// Whether what the name of a type goes through is not there, which is an error of its own when the type has to be: its
+/// schema or, with `%TYPE`, the relation and the column.
+pub(crate) fn is_lost(s: &mut Session, name: &TypeName) -> SqlResult<bool> {
+    if name.names.is_empty() {
+        return Ok(false);
+    }
+    if !name.pct_type {
+        let Some(schema) = qualified_name(s, &name.names)?.schema else { return Ok(false) };
+        return Ok(!lookup_explicit_namespace(s, &schema, true)?.is_valid());
+    }
+    let (Some((column, table)), 2..=4) = (name.names.split_last(), name.names.len()) else {
+        return Ok(false);
+    };
+    let how = Lookup { lock: 0, missing_ok: true, wait: WaitPolicy::Block };
+    let table = range_var_relid(s, &range_var(table)?, how, None)?;
+    let column = column.as_string().unwrap_or_default();
+    Ok(!table.is_valid() || get_attnum(s, table, column)? == 0)
+}
+
 /// The type of a name, also one that is only declared; 0 when it is not there and may not be.
 pub fn type_oid(s: &mut Session, name: &TypeName, missing_ok: bool) -> SqlResult<Oid> {
     let stages = *s.slot::<Pipeline>();
+    if missing_ok && is_lost(s, name)? {
+        return Ok(Oid::INVALID);
+    }
     let found = (stages.find_type)(s, name)?.map(|(oid, _)| oid).unwrap_or_default();
     or_missing(found, missing_ok, || {
         format!("type \"{}\" does not exist", (stages.type_text)(name))

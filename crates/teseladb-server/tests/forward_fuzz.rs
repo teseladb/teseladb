@@ -64,7 +64,7 @@ fn requests() -> Vec<RemoteReq> {
         },
         RemoteReq::Read { key: vec![1, 2, 3], at: Some(at) },
         RemoteReq::Read { key: vec![], at: None },
-        RemoteReq::BackupFetch { at, file: 2, offset: 4096 },
+        RemoteReq::BackupFetch { at, interval: (vec![6], vec![7]), file: 2, offset: 4096 },
         RemoteReq::RestorePiece { file: 0, offset: 0, data: vec![9; 40] },
         RemoteReq::RestoreIngest { files: 3 },
         RemoteReq::Txn {

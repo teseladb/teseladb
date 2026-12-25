@@ -12,7 +12,7 @@ use teseladb_rel_catalog::publication;
 use teseladb_rel_core::large_object::LargeObjects;
 use teseladb_rel_core::server_file::{ServerFiles, ServerPrograms};
 use teseladb_rel_core::{
-    Catalog, FnTable, Oid, Relation, Services, Session, SqlError, SqlResult, Store, Txn,
+    Catalog, FnTable, HashMap, Oid, Relation, Services, Session, SqlError, SqlResult, Store, Txn,
 };
 use teseladb_rel_ddl::links::Links as DefinitionLinks;
 use teseladb_rel_exec::{Published, Publishing, ViewQuery};
@@ -28,7 +28,10 @@ use teseladb_rel_nodes::pipeline::{Dest, Params, Pipeline, TopLevel, UtilityResu
 use teseladb_rel_nodes::{CmdType, Node, PlannedStmt, PlannedStmtOrigin};
 use teseladb_rel_parse::jumble::identify;
 use teseladb_rel_plan::explain::explain;
-use teseladb_rel_plan::util::clauses::{check_functions, contain_mutable_functions};
+use teseladb_rel_plan::util::clauses::check_functions;
+use teseladb_rel_plan::util::const_fold::{
+    eval_const_expressions, fix_opfuncids, mutable_after_planning,
+};
 use teseladb_rel_store::kv::KvSource;
 use teseladb_rel_store::temp::TempDisk;
 use teseladb_rel_store::{RelStore, command, online};
@@ -115,6 +118,8 @@ pub struct Core {
     history: Rc<RelCatalog>,
     store: RelStore,
     leases: Rc<CoreLeases>,
+    /// What the variables are before anybody changes them.
+    boot: Rc<HashMap<Rc<str>, Rc<str>>>,
     /// When it was made.
     made: i64,
 }
@@ -141,6 +146,7 @@ impl Core {
             history: Rc::new(RelCatalog::new(initial, Rc::new(Fixed))?),
             store: RelStore::new(source),
             leases: Rc::new(CoreLeases::new(leases, host)),
+            boot: Rc::new(guc::boot_values()),
             made: logical::admin::time_of(&*place.cluster),
             place,
         })
@@ -215,7 +221,7 @@ impl Core {
         let mut session = Session::new(services, functions, BOOTSTRAP_SUPERUSER, database);
         channel.attach(&mut session);
         store.install(&mut session);
-        fill(&mut session, self.place.files, self.place.programs);
+        fill(&mut session, &self.boot, self.place.files, self.place.programs);
         session
     }
 
@@ -269,7 +275,7 @@ impl Core {
         past::attach(s, self.past(cluster, channel));
         self.store.install(s);
         stat::install(s);
-        fill(s, self.place.files, self.place.programs);
+        fill(s, &self.boot, self.place.files, self.place.programs);
         (session, txns)
     }
 
@@ -277,6 +283,7 @@ impl Core {
     fn past(&self, cluster: Rc<dyn Cluster>, env: Rc<Channel>) -> past::Make {
         let (catalog, functions) = (self.history.clone(), self.functions.clone());
         let (files, programs) = (self.place.files, self.place.programs);
+        let boot = self.boot.clone();
         Rc::new(move |mark| {
             let txns = Rc::new(Txns::new(cluster.clone()));
             let ranges: Rc<dyn KvSource> = Rc::new(At { ranges: txns.clone(), mark });
@@ -291,14 +298,20 @@ impl Core {
             let functions = functions.clone();
             let mut session = Session::new(services, functions, BOOTSTRAP_SUPERUSER, Oid::INVALID);
             store.install(&mut session);
-            fill(&mut session, files, programs);
+            fill(&mut session, &boot, files, programs);
             (session, ranges)
         })
     }
 }
 
 /// Fills the slots of a session: what each crate gives to the others.
-fn fill(s: &mut Session, files: ServerFiles, programs: ServerPrograms) {
+fn fill(
+    s: &mut Session,
+    boot: &Rc<HashMap<Rc<str>, Rc<str>>>,
+    files: ServerFiles,
+    programs: ServerPrograms,
+) {
+    s.guc.set_boot(boot.clone());
     *s.slot::<ServerFiles>() = files;
     *s.slot::<ServerPrograms>() = programs;
     *s.slot::<FileCopy>() = copy::FILES;
@@ -309,7 +322,7 @@ fn fill(s: &mut Session, files: ServerFiles, programs: ServerPrograms) {
     guc::install(s);
     *s.slot::<SettingName>() = SettingName(guc::check_name);
     *s.slot::<ExpressionFacts>() =
-        ExpressionFacts { mutable: contain_mutable_functions, functions: check_functions };
+        ExpressionFacts { mutable: mutable_after_planning, functions: check_functions };
     teseladb_rel_types::prepare(s);
     teseladb_rel_data::prepare(s);
     teseladb_rel_parse::prepare(s);
@@ -350,6 +363,11 @@ fn fill(s: &mut Session, files: ServerFiles, programs: ServerPrograms) {
         before_commit: teseladb_rel_ddl::table::on_commit::before_commit,
     };
     let stages = Pipeline {
+        prepare: |s, node| {
+            let mut node = eval_const_expressions(s, None, None, node)?;
+            fix_opfuncids(s, &mut node)?;
+            Ok(node)
+        },
         execute: teseladb_rel_exec::execute,
         evaluate: teseladb_rel_exec::evaluate,
         insert: teseladb_rel_exec::insert,

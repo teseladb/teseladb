@@ -15,6 +15,7 @@ use teseladb_rel_core::error::Severity;
 use teseladb_rel_core::ids::pg_class::RELKIND_INDEX;
 use teseladb_rel_core::ids::{pg_attribute, pg_depend};
 use teseladb_rel_core::services::WaitPolicy;
+use teseladb_rel_core::table_use::TablesInUse;
 use teseladb_rel_core::{CacheId, Oid, Session, SqlError, SqlResult, states};
 
 use super::long_values::has_long_values;
@@ -92,9 +93,13 @@ pub(super) fn reindex(s: &mut Session, of: &PgClass, how: Reindex) -> SqlResult<
         }
     }
     txn.commit(s)?;
-    for (_, copy) in &copies {
-        (links.fill_index)(s, *copy)?;
-    }
+    // What the functions of an index run cannot change any of them.
+    let pinned: Vec<Oid> =
+        copies.iter().flat_map(|(index, copy)| [*index, *copy]).chain([table]).collect();
+    s.slot::<TablesInUse>().hold(&pinned);
+    let filled = copies.iter().try_for_each(|(_, copy)| (links.fill_index)(s, *copy));
+    s.slot::<TablesInUse>().release(&pinned);
+    filled?;
     begin(s)?;
     for (index, copy) in &copies {
         exchange(s, *index, *copy)?;

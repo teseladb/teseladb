@@ -17,6 +17,15 @@ const OWN: [&str; 3] = ["vector", "halfvec", "sparsevec"];
 /// How far a distance can be from that of the reference, which adds up in another order.
 const TOLERANCE: f64 = 1e-6;
 
+/// The length of a vector without numbers is written `0`.
+#[test]
+fn a_vector_of_zeros_has_a_length_without_sign() {
+    let l = &mut Library::new(&EXTENSION);
+    let empty = read(l, "sparsevec", "{}/2");
+    let norm = l.call("sparsevec_l2_norm", &[Some(empty)], &[]);
+    assert_eq!(shown(l, "float8", norm), "0");
+}
+
 /// A type of the server that the vectors name.
 fn server_type(name: &str) -> Oid {
     match name {

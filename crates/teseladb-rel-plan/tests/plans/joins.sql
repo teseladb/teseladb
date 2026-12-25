@@ -78,7 +78,6 @@ select s.id from small s left join mid m on s.id = m.a and false
 %%
 select s.id from small s join mid m on 1 = 1 and s.id = m.a where current_user = 'x'
 %%
-set enable_eager_aggregate = off;
 select s.v, sum(m.id) from small s join mid m on s.id = m.a group by s.v having sum(m.id) > 3 order by 2 desc limit 3
 %%
 select distinct s.v from small s join mid m on s.id = m.a

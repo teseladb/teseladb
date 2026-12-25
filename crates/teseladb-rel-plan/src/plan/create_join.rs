@@ -14,6 +14,7 @@ use super::create::{
 use super::create_scan::{gating_quals, order_quals};
 use super::create_sort::sort_for_merge;
 use super::params::{replace_params, take_params_of};
+use super::reparam::by_child;
 use crate::distributed::network;
 use crate::info::clause::PathKey;
 use crate::info::path::{JoinPath, Path, PathKind};
@@ -84,14 +85,23 @@ fn nestloop_plan(
     path: &Path,
     join: &JoinPath,
 ) -> SqlResult<Node> {
+    let outer_rel = p.st[join.outer].parent;
+    let inner = by_child(p, root, join.inner, outer_rel)?;
     let mut outer = recurse(p, root, join.outer, 0)?;
-    let left = p.st[p.st[join.outer].parent].relids.clone();
+    // The inner side has the columns of the partition, and the placeholders say the whole tables they are worked out in.
+    let left = p.st[outer_rel].known_as();
     let outside = p.st[root].cur_outer_rels.clone();
     p.st[root].cur_outer_rels = outside.union(&left);
-    let inner = recurse(p, root, join.inner, 0)?;
+    let inner = recurse(p, root, inner, 0)?;
     p.st[root].cur_outer_rels = outside.clone();
     let node = join_of(p, root, path, join, &[])?;
-    let req_outer = path.req_outer().union(&outside.intersect(&p.st[root].outer_join_rels));
+    let mut req_outer = path.req_outer();
+    for relid in path.req_outer().iter() {
+        if let Some(rel) = p.st[root].base_rel_opt(relid as i32) {
+            req_outer = req_outer.union(&p.st[rel].top_parent_relids);
+        }
+    }
+    let req_outer = req_outer.union(&outside.intersect(&p.st[root].outer_join_rels));
     let params = take_params_of(p, root, &left, &req_outer)?;
     let mut tlist = targetlist(&outer);
     let given = tlist.len();

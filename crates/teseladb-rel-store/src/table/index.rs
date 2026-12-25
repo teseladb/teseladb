@@ -130,6 +130,11 @@ const ROW_IN_VALUE: u8 = 0;
 /// The row is at the end of the key.
 pub const ROW_IN_KEY: u8 = 1;
 
+/// Whether a value of the part of an index is an entry of a row, and not something of the index itself.
+pub fn is_entry(value: &[u8]) -> bool {
+    value.first() == Some(&tag::ENTRY)
+}
+
 /// The key of the row of an entry, and what the value has after it.
 pub fn entry_row<'a>(key: &'a [u8], value: &'a [u8]) -> SqlResult<(&'a [u8], &'a [u8])> {
     let bad = || corrupted("an entry of an index");
@@ -160,6 +165,11 @@ fn hash_bytes(bytes: &[u8]) -> u32 {
 }
 
 impl Index {
+    /// Whether what a row has in it is worked out by functions.
+    pub fn computes(&self) -> bool {
+        !self.expressions.is_empty() || !self.predicate.is_empty()
+    }
+
     /// Opens an index of a table; `None` when it is being dropped and nobody looks at it.
     pub fn open(
         s: &mut Session,

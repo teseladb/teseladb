@@ -5,6 +5,7 @@ use core::net::{IpAddr, SocketAddr};
 use teseladb_hlc::Hlc;
 use teseladb_rel_core::Oid;
 use teseladb_rel_core::services::Isolation;
+use teseladb_rel_ext::stat_statements::{Reset, Statements, Which};
 use teseladb_rel_txn::snapshot::Exported;
 use teseladb_rel_txn::xid::table::XidReport;
 use teseladb_sqlwire::rel::cancel::{BackendId, CancelKey};
@@ -115,6 +116,13 @@ impl Ask {
                 e.u8(15);
             }
             Ask::Stats(ask) => table::put_ask(e.u8(16), ask),
+            Ask::Statements(reset) => {
+                e.u8(20).bool(reset.is_some());
+                if let Some(r) = reset {
+                    e.u32(r.which.user.0).u32(r.which.database.0).i64(r.which.query);
+                    e.bool(r.only_ends).i64(r.at).bool(r.all);
+                }
+            }
             Ask::Clock => {
                 e.u8(17);
             }
@@ -174,6 +182,13 @@ impl Ask {
             17 => Ask::Clock,
             18 => Ask::LastCommit,
             19 => Ask::Subscriptions(Oid(d.u32()?)),
+            20 if d.bool()? => {
+                let (user, database) = (Oid(d.u32()?), Oid(d.u32()?));
+                let which = Which { user, database, query: d.i64()? };
+                let (only_ends, at, all) = (d.bool()?, d.i64()?, d.bool()?);
+                Ask::Statements(Some(Reset { which, only_ends, at, all }))
+            }
+            20 => Ask::Statements(None),
             _ => return bad(&d),
         };
         d.finish()?;
@@ -271,6 +286,7 @@ fn put_applying(e: &mut Encoder, now: &Applying) {
     [now.sent, now.received, now.replied].into_iter().for_each(|time| {
         e.u64(time.cast_unsigned());
     });
+    e.u8(now.state).u64(now.at);
 }
 
 fn get_applying(d: &mut Decoder<'_>) -> Decoded<Applying> {
@@ -284,7 +300,8 @@ fn get_applying(d: &mut Decoder<'_>) -> Decoded<Applying> {
     let (last, reply) = (d.u64()?, d.u64()?);
     let mut time = || d.u64().map(u64::cast_signed);
     let (sent, received, replied) = (time()?, time()?, time()?);
-    Ok(Applying { subscription, work, last, sent, received, reply, replied })
+    let (state, at) = (d.u8()?, d.u64()?);
+    Ok(Applying { subscription, work, last, sent, received, reply, replied, state, at })
 }
 
 fn get_sending(d: &mut Decoder<'_>) -> Decoded<Sending> {
@@ -373,6 +390,8 @@ fn get_activity(d: &mut Decoder<'_>) -> Decoded<Activity> {
         sending,
         applying,
         counted: Vec::new(),
+        statements: None,
+        meter: None,
     })
 }
 
@@ -429,6 +448,9 @@ impl Answer {
                 all.iter().for_each(|v| put_view(&mut e, v));
             }
             Answer::Stats(counted) => table::put_counted(e.u8(11), counted),
+            Answer::Statements(table) => {
+                e.u8(14).bytes(&table.encode());
+            }
             Answer::Clock(at) => put_mark(e.u8(12), *at),
             Answer::LastCommit(last) => {
                 e.u8(13).bool(last.is_some());
@@ -474,6 +496,7 @@ impl Answer {
             9 => Answer::Strong(get_all(&mut d, 9, get_ask)?),
             10 => Answer::Waits(get_all(&mut d, 23, get_view)?),
             11 => Answer::Stats(table::get_counted(&mut d)?),
+            14 => Answer::Statements(Statements::decode(d.bytes()?)?),
             12 => Answer::Clock(get_mark(&mut d)?),
             13 if d.bool()? => Answer::LastCommit(Some((d.u64()?, get_mark(&mut d)?))),
             13 => Answer::LastCommit(None),

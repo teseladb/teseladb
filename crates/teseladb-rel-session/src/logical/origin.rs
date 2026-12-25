@@ -16,6 +16,7 @@ use teseladb_types::{DecodeError, Decoder, Encoder};
 use super::node::{self, Kept, commit_progress, has_written, origins, own, set_progress, sweep};
 use super::{Lsn, Value, lsn, not_now, rows, some_lsn, void};
 use crate::node::leases::Part;
+use crate::portal::with_snapshot;
 
 /// The most bytes of a name.
 const MAX_NAME: usize = 512;
@@ -191,7 +192,7 @@ pub fn create_named(s: &mut Session, name: &str) -> SqlResult<Oid> {
         SqlError::new(states::PROGRAM_LIMIT_EXCEEDED, text)
     })?;
     let row = PgReplicationOrigin { roident, roname: name.to_owned() };
-    catalog.insert(s, REPLICATION_ORIGIN_RELATION_ID, row.row())?;
+    with_snapshot(s, |s| catalog.insert(s, REPLICATION_ORIGIN_RELATION_ID, row.row()))?;
     increment(s)?;
     Ok(roident)
 }
@@ -229,7 +230,8 @@ pub fn drop_named(s: &mut Session, name: &str, missing_ok: bool) -> SqlResult<()
         Ok(())
     })?;
     set_progress(s, id, None)?;
-    s.catalog().delete(s, REPLICATION_ORIGIN_RELATION_ID, &row)?;
+    let catalog = s.catalog();
+    with_snapshot(s, |s| catalog.delete(s, REPLICATION_ORIGIN_RELATION_ID, &row))?;
     increment(s)
 }
 
@@ -328,6 +330,27 @@ pub fn take(s: &mut Session, id: Oid, with: i32) -> SqlResult<()> {
     })?;
     s.slot::<SessionOrigin>().taken = Some(id);
     Ok(())
+}
+
+/// Takes an origin that the transactions of the session write from now on.
+pub(super) fn follow(s: &mut Session, id: Oid) -> SqlResult<()> {
+    take(s, id, 0)?;
+    s.slot::<commit_ts::Origin>().0 = number(id)?;
+    Ok(())
+}
+
+/// Leaves it.
+pub(super) fn unfollow(s: &mut Session) -> SqlResult<()> {
+    end_session(s)?;
+    forget_transaction(s);
+    *s.slot::<SessionOrigin>() = SessionOrigin::default();
+    Ok(())
+}
+
+/// The transactions of the session no longer say where they come from.
+pub(super) fn forget_transaction(s: &mut Session) {
+    s.slot::<SessionOrigin>().transaction = TransactionOrigin::default();
+    s.slot::<commit_ts::Origin>().0 = 0;
 }
 
 /// Leaves an origin for others.

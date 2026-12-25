@@ -14,9 +14,9 @@ fn refused(text: String) -> SqlError {
     SqlError::new(states::INSUFFICIENT_PRIVILEGE, text)
 }
 
-/// Fails for a catalog, which no command changes.
-pub(crate) fn not_a_system_catalog(form: &PgClass, name: &str) -> SqlResult<()> {
-    if is_system_class(form) {
+/// Fails for a catalog, which no command changes unless the session says it can.
+pub(crate) fn not_a_system_catalog(s: &Session, form: &PgClass, name: &str) -> SqlResult<()> {
+    if is_system_class(form) && !s.guc.on("allow_system_table_mods", false) {
         return Err(refused(format!("permission denied: \"{name}\" is a system catalog")));
     }
     Ok(())
@@ -33,7 +33,7 @@ pub(crate) fn owns_relation(s: &mut Session, var: &RangeVar, relation: Oid) -> S
     if !owner_check(s, PgClass::CATALOG, relation, user)? {
         return Err(denied(AclResult::NotOwner, relation_kind(form.relkind), name));
     }
-    not_a_system_catalog(&form, name)
+    not_a_system_catalog(s, &form, name)
 }
 
 /// Fails for a temporary relation where nothing that lives after the command can be made.

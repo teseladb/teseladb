@@ -275,7 +275,8 @@ impl<'a, E: Element> Dense<'a, E> {
 
 /// The length of a vector with these numbers.
 pub(super) fn norm(values: impl Iterator<Item = f32>) -> f64 {
-    values.map(|v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt()
+    // The sum of no numbers is a negative zero for `sum`.
+    values.fold(0.0, |all, v| all + f64::from(v) * f64::from(v)).sqrt()
 }
 
 /// The distance from the product of two vectors and those of each one with itself.

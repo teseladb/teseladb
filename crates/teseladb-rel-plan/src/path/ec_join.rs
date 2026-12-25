@@ -19,7 +19,7 @@ use crate::util::opfamily::{can_hash, merge_families};
 use crate::util::restrict::{RestrictPlace, make_restrictinfo};
 
 /// `get_eclass_indexes_for_relids`: the classes some relations have a part in, in their order.
-fn classes_of(st: &State, root: RootId, relids: &Relids) -> Relids {
+pub(super) fn classes_of(st: &State, root: RootId, relids: &Relids) -> Relids {
     let rels = relids.iter().filter_map(|r| st[root].base_rel_opt(r as i32));
     rels.fold(Relids::new(), |all, rel| all.union(&st[rel].eclass_indexes))
 }

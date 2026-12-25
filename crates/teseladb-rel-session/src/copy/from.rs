@@ -14,7 +14,7 @@ use teseladb_rel_nodes::{CopyStmt, Node};
 use teseladb_sqlwire::rel::out;
 
 use super::file::Open;
-use super::lines::{Field, Lines, Source};
+use super::lines::{Field, Give, Lines, Source};
 use super::options::{Columns, Format, Header, OnError, Options, Verbosity};
 use super::{SIGNATURE, TELL, not_referenced, told};
 use crate::node::activity;
@@ -54,10 +54,18 @@ enum Place {
     Binary(Rc<str>),
 }
 
-/// Reads the rows.
 /// How the file is opened.
 type OpenFile = fn(&mut Session, &CopyStmt, &str) -> SqlResult<Open>;
 
+/// Where the rows come from.
+pub enum Giver {
+    /// From where the command says, with what opens its file.
+    Command(OpenFile),
+    /// From another server.
+    Server(Give),
+}
+
+/// Reads the rows.
 pub(super) struct Reader {
     relation: Rc<Relation>,
     pub options: Options,
@@ -163,7 +171,7 @@ impl Reader {
         relation: &Rc<Relation>,
         command: &CopyStmt,
         options: Options,
-        open: OpenFile,
+        from: Giver,
     ) -> SqlResult<Reader> {
         let desc = &relation.desc;
         let places = super::columns(desc, Some(relation), &command.attlist)?;
@@ -214,19 +222,24 @@ impl Reader {
         let channel = channel::of(s)?;
         let encoding = options.encoding.unwrap_or(channel.encoding());
         let mut total = 0;
-        let source = match &command.filename {
-            Some(path) => {
+        let is_sent = matches!(from, Giver::Server(_));
+        let source = match (from, &command.filename) {
+            (Giver::Server(give), _) => Source::Server(give),
+            (Giver::Command(open), Some(path)) => {
                 let file = open(s, command, path)?;
                 total = file.size();
                 Source::File(file)
             }
-            None => {
+            (Giver::Command(_), None) => {
                 let format = i16::from(binary);
                 channel.write(s, |out| out::copy_response(out, COPY_IN, format, places.len()))?;
                 Source::Client(channel)
             }
         };
         super::starts(s, command, relation.oid, total);
+        if is_sent {
+            activity::progress(s, &[(told::TYPE, told::SENT)]);
+        }
         let lines = Lines::new(source, encoding);
         let (relation, place) = (relation.clone(), Place::Line);
         Ok(Reader { relation, options, lines, columns, others, errors: 0, excluded: 0, place })
@@ -528,7 +541,7 @@ impl Reader {
     pub fn close(self, s: &mut Session) -> SqlResult<()> {
         match self.lines.into_source() {
             Source::File(file) => file.close(s),
-            Source::Client(_) => Ok(()),
+            Source::Client(_) | Source::Server(_) => Ok(()),
         }
     }
 }
@@ -583,10 +596,11 @@ pub fn copy(
     command: &CopyStmt,
     condition: Option<&Node>,
     options: Options,
+    from: Giver,
 ) -> SqlResult<u64> {
     let freeze = options.freeze;
     let (binary, limit) = (options.format == Format::Binary, options.reject_limit);
-    let mut reader = Reader::new(s, relation, command, options, Open::new)?;
+    let mut reader = Reader::new(s, relation, command, options, from)?;
     if binary {
         reader.binary_header(s)?;
     }

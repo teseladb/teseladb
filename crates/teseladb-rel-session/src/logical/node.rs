@@ -5,7 +5,8 @@
 use std::rc::Rc;
 
 use teseladb_hlc::Hlc;
-use teseladb_range::host::{Reply, TxnOp};
+use teseladb_range::host::{RangeError, Reply, TxnOp};
+use teseladb_range::intents::{TxnId, TxnStatus, record_key};
 use teseladb_range::rows::{LockMode, RowOp, RowReply};
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult};
 use teseladb_rel_store::kv::KvValue;
@@ -47,7 +48,7 @@ pub(super) fn own(s: &mut Session) -> SqlResult<i32> {
 }
 
 /// Up to where there are changes.
-pub(super) fn end_of_log(s: &mut Session) -> SqlResult<Lsn> {
+pub(crate) fn end_of_log(s: &mut Session) -> SqlResult<Lsn> {
     Ok(position(shared(s)?.cluster.now()))
 }
 
@@ -181,9 +182,17 @@ pub(super) fn progress(s: &mut Session, origin: Oid) -> SqlResult<(Lsn, Lsn)> {
     let RowReply::Peeked(keys, _) = *rows else {
         return Err(SqlError::internal(format!("unexpected {rows:?}")));
     };
-    let Some((at, Some(stored))) = keys.into_iter().next().and_then(|k| k.committed) else {
-        return Ok((0, 0));
+    let Some(found) = keys.into_iter().next() else { return Ok((0, 0)) };
+    // What a transaction wrote stays as its intent for a while after it commits.
+    let ended = match &found.writing {
+        Some((txn, _)) => committed_at(&shared, *txn)?,
+        None => None,
     };
+    let last = match (ended, found.writing) {
+        (Some(at), Some((_, mut values))) => values.pop().map(|(_, value)| (at, value)),
+        _ => found.committed,
+    };
+    let Some((at, Some(stored))) = last else { return Ok((0, 0)) };
     let mut d = Decoder::new(stored.get(Name::LEN..).unwrap_or_default());
     let half = |d: &mut Decoder<'_>| {
         let bytes = d.raw(size_of::<Lsn>()).map_err(unreadable)?;
@@ -191,6 +200,18 @@ pub(super) fn progress(s: &mut Session, origin: Oid) -> SqlResult<(Lsn, Lsn)> {
     };
     let (remote, local) = (half(&mut d)?, half(&mut d)?);
     Ok((remote, if local == COMMIT { position(at) } else { local }))
+}
+
+/// When a transaction committed, if it did.
+fn committed_at(shared: &Shared, txn: TxnId) -> SqlResult<Option<Hlc>> {
+    let ask = RangeAsk { at: record_key(txn), op: TxnOp::ReadRecord { txn } };
+    match shared.cluster.send(vec![ask])?.pop() {
+        Some(Ok(Reply::Record(r))) => Ok((r.status == TxnStatus::Committed).then_some(r.commit_ts)),
+        Some(Err(RangeError::NoSuchTransaction)) => Ok(None),
+        other => {
+            Err(SqlError::internal(format!("the origins of the cluster are not there: {other:?}")))
+        }
+    }
 }
 
 /// The origin of a write of how far it was replayed, and up to where, when a transaction that was replayed made it.

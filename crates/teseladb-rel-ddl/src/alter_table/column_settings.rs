@@ -104,7 +104,7 @@ pub(super) fn set_options(
     let given = list(step.def.as_ref())?;
     let mut options = Vec::with_capacity(given.len());
     for option in define::options(given)? {
-        if option.defnamespace.is_none() && define::name(option) != COLUMN_VERSION {
+        if option.defnamespace.is_some() || define::name(option) != COLUMN_VERSION {
             options.push(Node::from(option.clone()));
         }
     }

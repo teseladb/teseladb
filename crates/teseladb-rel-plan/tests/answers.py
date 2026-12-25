@@ -21,6 +21,7 @@ NODES = HERE.parent.parent.parent / "teseladb-rel-nodes/src/generated"
 OURS = "(select oid from pg_class where relnamespace = 'public'::regnamespace)"
 CATALOGS = {
     "pg_am": "oid >= 16384",
+    "pg_collation": "collnamespace = 'public'::regnamespace",
     "pg_operator": "oprnamespace = 'public'::regnamespace",
     "pg_opfamily": "opfnamespace = 'public'::regnamespace",
     "pg_opclass": "opcnamespace = 'public'::regnamespace",
@@ -311,7 +312,12 @@ def escape(value):
 
 
 def shown(name, of):
-    """A column as text: the name of a function of an extension is not of one alone."""
+    """A column as text: the name of a function of an extension is not of one alone, and the statistics of several columns
+    are their bytes. Those of expressions go in lines of their own."""
+    if of in ("pg_ndistinct", "pg_dependencies", "pg_mcv_list"):
+        return f"{name}::bytea::text"
+    if of == "pg_statistic[]":
+        return "null"
     if of != "regproc":
         return f"{name}::text"
     return f"case when {name}::oid >= 16384 then {name}::oid::text else {name}::text end"
@@ -319,7 +325,7 @@ def shown(name, of):
 
 def tables(server, file="tables"):
     server.ask((HERE / f"{file}.sql").read_text())
-    out = []
+    out = expressions(server)
     for catalog, where in CATALOGS.items():
         columns = server.rows(
             "select attname, atttypid::regtype from pg_attribute where attnum > 0 and not attisdropped"
@@ -336,6 +342,20 @@ def tables(server, file="tables"):
         out.append("\t".join(["size", *row]))
     out += ends(server)
     (HERE / f"{file}.txt").write_text("\n".join(out) + "\n")
+
+
+def expressions(server):
+    """The statistics of each expression of `CREATE STATISTICS`: the object, whether they are of the children too, and a row."""
+    columns = server.rows(
+        "select attname, atttypid::regtype from pg_attribute where attnum > 0 and not attisdropped"
+        " and attrelid = 'pg_statistic'::regclass order by attnum"
+    )
+    names = ", ".join(shown(*column) for column in columns)
+    rows = server.rows(
+        f"select stxoid, stxdinherit::text, {names} from pg_statistic_ext_data, unnest(stxdexpr) with ordinality e"
+        f" where {CATALOGS['pg_statistic_ext_data']} order by stxoid, stxdinherit, ordinality"
+    )
+    return ["\t".join(["expression", *map(escape, row)]) for row in rows]
 
 
 def ends(server):

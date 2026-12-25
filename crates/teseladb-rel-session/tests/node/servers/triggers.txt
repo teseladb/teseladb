@@ -127,25 +127,25 @@
 > ANALYZE "S 1"."T 1"
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 0]
 
 > ANALYZE "S 1"."T 2"
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 0]
 
 > ANALYZE "S 1"."T 3"
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 0]
 
 > ANALYZE "S 1"."T 4"
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 0]
 
 > CREATE FOREIGN TABLE ft1 (
@@ -223,7 +223,7 @@
 > ANALYZE ft1
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 1]
 
 > ALTER FOREIGN TABLE ft2 OPTIONS (use_remote_estimate 'true')
@@ -1743,13 +1743,13 @@ bar2|7|177
 > analyze foo
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 2]
 
 > analyze loct1
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 2]
 
 > explain (verbose, costs off)
@@ -2011,13 +2011,13 @@ NOTICE: drop cascades to foreign table bar2
 > analyze remt1
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 2]
 
 > analyze remt2
 [ANALYZE]
 
-> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND relpages > 0
+> UPDATE pg_class SET relpages = ceil(greatest(reltuples, 1) / 100) WHERE relkind = 'f' AND reltuples >= 0
 [UPDATE 3]
 
 > explain (verbose, costs off)

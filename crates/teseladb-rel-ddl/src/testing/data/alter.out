@@ -211,3 +211,24 @@ dep table ty -> schema lane n
 > select * from ty;
 1|10|ab|2
 2|20|cd|4
+> create table tt (a int primary key, b bool generated always as (tableoid = 'tt'::regclass) stored);
+> insert into tt values (1), (2);
+> alter table tt add column c regclass generated always as (tableoid) stored;
+> select * from tt order by a;
+1|t|tt
+2|t|tt
+> alter table tt add constraint own check (tableoid = 'tt'::regclass), add constraint other check (tableoid <> 'tt'::regclass);
+ERROR:  check constraint "other" of relation "tt" is violated by some row
+> alter table tt alter column c type text using tableoid::regclass::text || a;
+ERROR:  cannot specify USING when altering type of generated column
+DETAIL:  Column "c" is a generated column.
+> alter table tt alter column a type text using tableoid::regclass::text || a;
+> select * from tt order by a;
+tt1|t|tt
+tt2|t|tt
+> create table opts (a int);
+> alter table opts alter column a set (x.pg_attver = '0/1');
+ERROR:  unrecognized parameter namespace "x"
+> alter table opts alter column a set (pg_attver = '0/1', n_distinct = 5);
+> select 'n_distinct=5' = any (attoptions) from pg_attribute where attrelid = 'opts'::regclass and attname = 'a';
+t

@@ -52,3 +52,19 @@ alter table r5 alter constraint r5_a_fkey enforced;
 alter table pk drop column a;
 alter table pk alter column a type int8;
 \rel r5
+
+-- A key that stops being enforced and changes when it waits.
+create table late_pk (a int primary key);
+create table late_fk (a int references late_pk deferrable initially deferred) partition by list (a);
+create table late_fk1 partition of late_fk for values in (1);
+alter table late_fk alter constraint late_fk_a_fkey not enforced not deferrable;
+\rel late_fk
+\rel late_fk1
+alter table late_fk alter constraint late_fk_a_fkey enforced;
+\trg late_fk1
+-- The partition of what is attached is the one the key points to.
+create table k6 (a int primary key) partition by list (a);
+create table k61 partition of k6 for values in (1);
+create table f6 (a int references k61) partition by list (a);
+alter table f6 attach partition k6 for values in (1);
+alter table k6 add foreign key (a) references k61;

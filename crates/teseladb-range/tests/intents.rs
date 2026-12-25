@@ -14,8 +14,8 @@ use teseladb_range::command::{Command, IntentPut, Resolution};
 use teseladb_range::doc_count::Change;
 use teseladb_range::intents::{
     ABANDONED_AFTER_MS, Conflict, Intent, IntentOp, IntentOwner, Latest, Push, RecordError,
-    RecordOp, TXN_SPACE, TxnId, TxnRecord, TxnStatus, check_put, end_txn, end_txn_above, pred,
-    push_txn, record_key, succ,
+    RecordOp, TXN_SPACE, TxnId, TxnRecord, TxnStatus, check_put, commits_at, end_txn,
+    end_txn_above, pred, push_txn, record_key, succ,
 };
 use teseladb_range::sm::{RangeSm, last_mark_key, live_key};
 use teseladb_types::{GroupId, Nanos};
@@ -49,6 +49,21 @@ fn record(txn: TxnId, status: TxnStatus) -> TxnRecord {
         spans: vec![(b"\x01a".to_vec(), b"\x01b".to_vec())],
         sql: None,
     }
+}
+
+/// 039 FR-006: only the record of a committed transaction says the mark it commits at.
+#[test]
+fn a_record_commits_at_its_mark_only_once_it_is_committed() {
+    for (status, mark) in [
+        (TxnStatus::Pending, None),
+        (TxnStatus::Committed, Some(ts(300))),
+        (TxnStatus::Aborted, None),
+    ] {
+        let stored = TxnRecord { commit_ts: ts(300), ..record(T1, status) }.encode();
+        assert_eq!(commits_at(&stored), mark, "{status:?}");
+    }
+    assert_eq!(commits_at(b""), None);
+    assert_eq!(commits_at(b"no record"), None);
 }
 
 fn latest_value(ts_: u64) -> Latest {

@@ -8,15 +8,17 @@ use std::time::Duration;
 
 use teseladb_auth::apikey::ApiKey;
 use teseladb_auth::bearer::{self, Bearer};
+use teseladb_auth::sasl::SaslMechanism;
 use teseladb_auth::users::EXTERNAL_DB;
 use teseladb_http::http1::Request;
 use teseladb_http::server::Response;
 use teseladb_rest::api::{Executor, header};
+use teseladb_rest::statement::Order;
 use teseladb_wire::commands::auth;
-use teseladb_wire::commands::{Shared, lock, new_object_id};
+use teseladb_wire::commands::{Backend, Shared, lock, new_object_id};
 use teseladb_wire::connection::{Connection, Kind, Request as WireRequest};
 use teseladb_wire::dispatch::{self, Action, dispatch_with};
-use teseladb_wire::error::{CommandError, INTERNAL_ERROR};
+use teseladb_wire::error::{CommandError, INTERNAL_ERROR, UNAUTHORIZED};
 use teseladb_wire::msg::{Header, opcode};
 
 use teseladb_types::{DecodeError, Decoder, Encoder};
@@ -24,6 +26,10 @@ use teseladb_types::{DecodeError, Decoder, Encoder};
 use crate::backend::{NodeHandle, ServerBackend};
 use crate::client_listener::NodeState;
 use crate::http_listener::Caller;
+use crate::rel::requests::{self, Who};
+
+/// The database of the users of the cluster.
+const ADMIN_DB: &str = "admin";
 
 /// The executor of one request on the node.
 pub struct NodeExecutor {
@@ -35,6 +41,8 @@ pub struct NodeExecutor {
     shared: std::sync::Arc<Shared>,
     state: std::sync::Arc<dyn NodeState>,
     node: u64,
+    /// Whether its statements run in the sessions of the relational layer.
+    has_sessions: bool,
 }
 
 impl NodeExecutor {
@@ -52,6 +60,60 @@ impl NodeExecutor {
             shared: handle.sessions.clone(),
             state,
             node: handle.node.0,
+            has_sessions: false,
+        }
+    }
+
+    /// The same with its statements in sessions of the relational layer, as the role of whoever signed in
+    /// (036 FR-013).
+    #[must_use]
+    pub fn with_sessions(self) -> NodeExecutor {
+        NodeExecutor { has_sessions: true, ..self }
+    }
+
+    /// Who asks for a statement: the role with the name of the user that signed in.
+    ///
+    /// # Errors
+    ///
+    /// Nobody signed in, or the user is of a tenant or of another database: the roles are of the cluster, and one
+    /// with the same name is somebody else. Nor does a key that was given fewer roles than its user has: a session
+    /// has all that the role has.
+    fn who(&mut self) -> Result<Who, CommandError> {
+        let peer = self.conn.peer.as_deref().and_then(|p| p.parse().ok());
+        // The port of a node with credentials is always over TLS.
+        let encrypted = self.conn.auth.required;
+        if !self.conn.auth.required {
+            return Ok(Who { role: None, peer, encrypted });
+        }
+        let user = self.conn.auth.user.as_ref();
+        let of = user.filter(|u| u.tenant == 0 && [ADMIN_DB, EXTERNAL_DB].contains(&&*u.name.db));
+        let of = of.cloned().ok_or_else(|| {
+            let text = "a statement runs as a role, and the user that signed in is none";
+            CommandError::new(UNAUTHORIZED, text)
+        })?;
+        if let (SaslMechanism::ApiKey, Some(given)) = (of.mechanism, &of.roles) {
+            let has = Backend::user(&mut self.backend, &of.name)?.map(|u| u.roles);
+            if !has.unwrap_or_default().iter().all(|role| given.contains(role)) {
+                let text =
+                    "a statement runs with all that its role may do, and the key has fewer roles";
+                return Err(CommandError::new(UNAUTHORIZED, text));
+            }
+        }
+        Ok(Who { role: Some(of.name.user), peer, encrypted })
+    }
+
+    /// Answers a command about a statement in a session; `None` for any other.
+    fn answer_in_session(
+        &mut self,
+        db: &str,
+        command: &teseladb_bson::Document,
+    ) -> Option<teseladb_bson::Document> {
+        if !self.has_sessions || matches!(Order::read(command), Ok(None)) {
+            return None;
+        }
+        match self.who() {
+            Ok(who) => requests::answer(&who, db, command),
+            Err(e) => Some(e.to_document()),
         }
     }
 
@@ -424,6 +486,9 @@ pub fn decode_response(b: &[u8]) -> Result<Response, DecodeError> {
 
 impl Executor for NodeExecutor {
     fn run(&mut self, db: &str, mut command: teseladb_bson::Document) -> teseladb_bson::Document {
+        if let Some(reply) = self.answer_in_session(db, &command) {
+            return reply;
+        }
         command.push("$db", db);
         let req = WireRequest {
             header: Header { length: 0, request_id: 1, response_to: 0, op_code: opcode::OP_MSG },
@@ -461,6 +526,9 @@ impl Executor for NodeExecutor {
     }
 
     fn cursor_ns(&mut self, id: i64) -> Option<String> {
+        if self.has_sessions && requests::has_cursor(id) {
+            return Some(teseladb_rest::statement::namespace());
+        }
         let ns = lock(&self.shared).cursors.get(id).map(|c| c.ns.clone())?;
         Some(public_ns(&ns))
     }

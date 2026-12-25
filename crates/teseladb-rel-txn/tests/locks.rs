@@ -6,6 +6,7 @@ mod cluster;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use cluster::TestCluster;
 use cluster::conn::{A, B, Conn, call, set, some, two};
 use teseladb_rel_core::array::Array;
 use teseladb_rel_core::functions::*;
@@ -302,7 +303,6 @@ fn a_circle_ends_with_an_error() {
             on: vec![(Blocker::Xid(first), false)],
             since_ms: 1,
             dying: false,
-            schema: Vec::new(),
         });
     });
     let blocking = call(&mut one, F_PG_BLOCKING_PIDS, &[Datum::Int4(1_003)]).unwrap().unwrap();
@@ -359,7 +359,7 @@ fn who_ended_or_released_it_is_not_in_the_way() {
         let pids = |(object, mode, blocker): (Object, i32, Blocker)| {
             let on = vec![(blocker, false)];
             let mode = mode as u8;
-            let wait = Wait { object, mode, on, since_ms: 1, dying: false, schema: Vec::new() };
+            let wait = Wait { object, mode, on, since_ms: 1, dying: false };
             cluster.view(4, |v| v.wait = Some(wait));
             let args = [Datum::Int4(1_004), int4_array(&[1_003])];
             let is = call(one, F_PG_ISOLATION_TEST_SESSION_IS_BLOCKED, &args).unwrap();
@@ -378,4 +378,68 @@ fn who_ended_or_released_it_is_not_in_the_way() {
     assert_eq!(blocking(&mut one), [false; 4]);
     two.rollback();
     one.rollback();
+}
+
+/// Runs a statement of twelve seconds: the transaction says every second that it goes on.
+fn long_statement(c: &mut Conn, cluster: &TestCluster) {
+    let client = c.txns.clone().client(c.s()).unwrap();
+    for _ in 0..12 {
+        cluster.pass(1_000);
+        client.borrow_mut().beat().unwrap();
+    }
+}
+
+/// Whether another session finds the advisory lock 7 taken.
+fn is_taken(two: &mut Conn) -> bool {
+    two.begin(Isolation::ReadCommitted);
+    let got = int8(two, F_PG_TRY_ADVISORY_XACT_LOCK_INT8, 7).unwrap();
+    two.rollback();
+    got == Some(Datum::Bool(false))
+}
+
+#[test]
+fn the_advisory_locks_of_a_session_go_on_through_a_long_statement() {
+    let (mut one, mut two, cluster) = two();
+    // Taken in the transaction of the statement.
+    one.begin(Isolation::ReadCommitted);
+    int8(&mut one, F_PG_ADVISORY_LOCK_INT8, 7).unwrap();
+    long_statement(&mut one, &cluster);
+    assert!(is_taken(&mut two));
+    one.commit().unwrap();
+    // In one before.
+    one.begin(Isolation::ReadCommitted);
+    long_statement(&mut one, &cluster);
+    assert!(is_taken(&mut two));
+    int8(&mut one, F_PG_ADVISORY_UNLOCK_INT8, 7).unwrap();
+    assert!(!is_taken(&mut two));
+    // In one that is undone, after another lock was released.
+    int8(&mut one, F_PG_ADVISORY_LOCK_INT8, 7).unwrap();
+    one.rollback();
+    one.begin(Isolation::ReadCommitted);
+    long_statement(&mut one, &cluster);
+    assert!(is_taken(&mut two));
+    // And one of the transaction, which is of the same holder.
+    int8(&mut one, F_PG_ADVISORY_XACT_LOCK_INT8, 7).unwrap();
+    int8(&mut one, F_PG_ADVISORY_UNLOCK_INT8, 7).unwrap();
+    long_statement(&mut one, &cluster);
+    assert!(is_taken(&mut two));
+    one.commit().unwrap();
+    assert!(!is_taken(&mut two));
+}
+
+/// `CREATE INDEX CONCURRENTLY` waits between its transactions.
+#[test]
+fn the_advisory_locks_of_a_session_go_on_without_a_transaction() {
+    let (mut one, mut two, cluster) = two();
+    let txns = one.txns.clone();
+    assert!(txns.holder(one.s()).is_none());
+    one.begin(Isolation::ReadCommitted);
+    int8(&mut one, F_PG_ADVISORY_LOCK_INT8, 7).unwrap();
+    one.commit().unwrap();
+    let holder = txns.holder(one.s()).unwrap();
+    for _ in 0..12 {
+        cluster.pass(1_000);
+        holder.borrow_mut().beat().unwrap();
+    }
+    assert!(is_taken(&mut two));
 }

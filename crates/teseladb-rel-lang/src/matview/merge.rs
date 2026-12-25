@@ -36,7 +36,7 @@ fn conditions(s: &mut Session, view: &Relation) -> SqlResult<Vec<String>> {
     for index in &view.indexes {
         let index = s.relation(*index)?;
         let Some(info) = &index.index else { continue };
-        if !is_usable_unique_index(&index)? {
+        if !is_usable_unique_index(s, &index)? {
             continue;
         }
         let of = PgIndex::of(&info.row)?;

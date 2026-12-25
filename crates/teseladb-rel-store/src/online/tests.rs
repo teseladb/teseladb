@@ -147,17 +147,17 @@ fn a_backfill_goes_on_from_where_it_stopped() {
     let of = started(&mut db, 1300, true);
     let s = &mut db.kit.session;
     alone(s, |s| set(s, of.1, State::WriteOnly)).unwrap();
-    assert!(alone(s, |s| batch(s, of.1)).unwrap());
+    assert!(alone(s, |s| batch(s, of.1, None)).unwrap().goes_on);
     // What a batch that is undone wrote is not there.
     let stopped = alone(s, |s| {
-        batch(s, of.1)?;
+        batch(s, of.1, None)?;
         Err::<(), _>(SqlError::internal("stopped"))
     });
     assert_eq!(stopped.unwrap_err().message, "stopped");
     assert_eq!(entries(&mut db, of.1), BATCH);
     let s = &mut db.kit.session;
     change(s, of.0, 1).unwrap();
-    assert!(alone(s, |s| batch(s, of.1)).unwrap());
+    assert!(alone(s, |s| batch(s, of.1, None)).unwrap().goes_on);
     change(s, of.0, 2).unwrap();
     build(s, of.1).unwrap();
     check(&mut db, of);
@@ -175,7 +175,8 @@ fn two_rows_alike_stop_a_unique_index_until_one_goes() {
         let error = build(&mut db.kit.session, of.1).unwrap_err();
         assert_eq!(error.code, states::UNIQUE_VIOLATION);
         assert_eq!(error.message, "could not create unique index \"t_n\"");
-        assert_eq!(state_of(&mut db.kit.session, of.1).unwrap(), State::WriteOnly);
+        assert_eq!(state_of(&mut db.kit.session, of.1).unwrap(), State::DeleteOnly);
+        assert_eq!(entries(&mut db, of.1), 0);
         db.begin();
         for stored in db.all(of.0) {
             if numbers(&stored).0 == left {
@@ -200,7 +201,7 @@ fn a_row_does_not_change_while_its_entry_is_written() {
     assert_eq!(same, of.0);
     let id = other.all(same)[4].id.clone();
     db.begin();
-    assert!(batch(&mut db.kit.session, of.1).unwrap());
+    assert!(batch(&mut db.kit.session, of.1, None).unwrap().goes_on);
     other.begin();
     let rel = other.rel(same);
     let store = other.kit.session.store();

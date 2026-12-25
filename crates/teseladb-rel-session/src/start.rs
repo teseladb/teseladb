@@ -328,6 +328,7 @@ impl Login {
         if s.database.is_valid() {
             let now = s.env().now();
             stat::connected(s, now);
+            stat::meter::connected(s, &self.startup.database);
         }
         *s.slot::<Served>() = Served {
             pid: self.key.backend.0,
@@ -401,12 +402,14 @@ impl Login {
             self.check_database(s, site, &database, is_superuser)?;
             let number = database.need(pg_database::ENCODING)?.as_i32()?;
             let encoding = Encoding::numbered(number).unwrap_or_default().name();
-            for (name, context) in [
-                ("server_encoding", guc::Context::Internal),
-                ("client_encoding", guc::Context::Backend),
+            for (name, value, context) in [
+                ("server_encoding", encoding, guc::Context::Internal),
+                ("client_encoding", encoding, guc::Context::Backend),
+                // The blocks are always read with their sum.
+                ("data_checksums", "on", guc::Context::Internal),
             ] {
                 let source = guc::Source::DynamicDefault;
-                guc::set_at_start(s, name, encoding, context, source)?;
+                guc::set_at_start(s, name, value, context, source)?;
             }
         }
         guc::start(s, &name, &self.settings()?)

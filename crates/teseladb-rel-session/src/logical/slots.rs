@@ -2,6 +2,7 @@
 //! replication/logical/logical.c: the replication slots.
 
 mod copy;
+pub mod obsolete;
 mod view;
 
 use teseladb_rel_catalog::acl::is_superuser;

@@ -142,7 +142,7 @@ impl Port for Wire {
 }
 
 /// The node, for who comes in: it lets everybody.
-struct House;
+struct House(Rc<Remote<Plan, Report>>);
 
 impl Site for House {
     fn rules(&self) -> Vec<Rule> {
@@ -151,7 +151,9 @@ impl Site for House {
     fn connections(&self, _: Of) -> SqlResult<i64> {
         Ok(1)
     }
-    fn count(&self, _: Oid, _: Oid) -> SqlResult<()> {
+    fn count(&self, role: Oid, database: Oid) -> SqlResult<()> {
+        // Who changes an index waits for the transactions of its database.
+        self.0.note(self.0.who.backend, &mut |a| (a.user, a.database) = (role, database));
         Ok(())
     }
     fn places(&self) -> i64 {
@@ -270,7 +272,7 @@ impl Node {
         let key = CancelKey::new(backend, startup.protocol, [7; LONG_KEY]);
         let address = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let client = Client { address, ..Client::default() };
-        let entered = Login::new(startup, key).begin(&mut session, &House, client);
+        let entered = Login::new(startup, key).begin(&mut session, &House(remote.clone()), client);
         wire.out.borrow_mut().clear();
         match entered {
             Ok(Progress::Ready) => {

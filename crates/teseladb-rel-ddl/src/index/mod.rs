@@ -33,7 +33,7 @@ use teseladb_rel_catalog::{increment, lock};
 use teseladb_rel_core::ids::pg_attribute::ATTRIBUTE_GENERATED_VIRTUAL;
 use teseladb_rel_core::ids::pg_class::*;
 use teseladb_rel_core::ids::pg_index;
-use teseladb_rel_core::services::{Isolation, WaitPolicy};
+use teseladb_rel_core::services::{Built, Isolation, WaitPolicy};
 use teseladb_rel_core::table_use::check_not_in_use;
 use teseladb_rel_core::{CacheId, Oid, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::definitions::Definitions;
@@ -46,7 +46,7 @@ use teseladb_rel_plan::util::var::{FIRST_LOW_INVALID_ATTRIBUTE, pull_varattnos};
 use crate::comment::set_comment;
 use crate::links::Links;
 use crate::reloptions;
-use crate::restricted::as_owner;
+use crate::restricted::{as_owner, with_safe_path};
 use crate::rows::{class, column, save};
 use crate::table::owns_relation;
 use crate::tablespace;
@@ -318,9 +318,10 @@ pub fn define_index(
     shape.predicate = ands_implicit(stmt.where_clause.clone());
     if how.check_rights {
         let user = s.user;
-        for node in shape.expressions.iter().chain(&shape.predicate) {
-            check_types_of_expression(s, node, table, user)?;
-        }
+        with_safe_path(s, |s| {
+            let nodes = shape.expressions.iter().chain(&shape.predicate);
+            nodes.into_iter().try_for_each(|node| check_types_of_expression(s, node, table, user))
+        })?;
     }
     if stmt.primary {
         let distinct = stmt.nulls_not_distinct;
@@ -423,23 +424,50 @@ pub(crate) fn build(s: &mut Session, table: &PgClass, index: Oid) -> SqlResult<(
     let of_table = s.relation(table.oid)?;
     let of_index = s.relation(index)?;
     let store = s.store();
-    as_owner(s, table.relowner, |s| store.build_index(s, &of_table, &of_index))?;
+    let built = as_owner(s, table.relowner, |s| store.build_index(s, &of_table, &of_index))?;
     increment(s)?;
-    for (oid, has_index) in [(table.oid, true), (index, false)] {
+    note_built(s, (table.oid, index), built)
+}
+
+/// `index_update_stats` for a table and the index that has been filled from it: what was counted then, which is all there is
+/// to know while the transaction that wrote it has not ended.
+pub fn note_built(
+    s: &mut Session,
+    (table, index): (Oid, Oid),
+    built: Option<Built>,
+) -> SqlResult<()> {
+    let of = [(table, true, built.map(|b| b.table)), (index, false, built.map(|b| b.index))];
+    for (oid, has_index, count) in of {
         let relation = s.relation(oid)?;
-        let place = store.placement(s, &relation)?;
+        let place = s.store().placement(s, &relation)?;
         let mut form = class(s, oid)?;
         let before = (form.relhasindex, form.relpages, form.reltuples);
         form.relhasindex = has_index;
-        if place.rows > 0.0 {
+        let known = (place.rows > 0.0).then_some(place.rows);
+        let rows = count.map(|n| n as f64).or(known);
+        // An empty table that nobody has counted stays so: `CREATE TABLE` makes its indexes too.
+        let rows = rows.filter(|rows| *rows > 0.0 || form.reltuples >= 0.0);
+        if let Some(rows) = rows.filter(|_| lets_count(s, &form)) {
             form.relpages = i32::try_from(place.bytes.div_ceil(PAGE)).unwrap_or(i32::MAX);
-            form.reltuples = place.rows as f32;
+            form.reltuples = rows as f32;
         }
         if before != (form.relhasindex, form.relpages, form.reltuples) {
             save(s, &form)?;
         }
     }
     increment(s)
+}
+
+/// Whether the rows of a relation can be counted without being asked: those of a table that the node does not analyze by
+/// itself are as its user left them, which may be those of a copy.
+fn lets_count(s: &Session, form: &PgClass) -> bool {
+    if !matches!(form.relkind, RELKIND_RELATION | RELKIND_TOASTVALUE | RELKIND_MATVIEW) {
+        return true;
+    }
+    let options = form.reloptions.as_deref().unwrap_or_default();
+    let refused = |v: &str| matches!(v, "false" | "off" | "no" | "0");
+    s.guc.on("autovacuum", true)
+        && !reloptions::value(options, "autovacuum_enabled").is_some_and(refused)
 }
 
 /// Begins a transaction in the middle of a command, with what it reads. The snapshot goes with it.

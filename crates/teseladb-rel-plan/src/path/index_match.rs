@@ -182,14 +182,20 @@ fn commute_restrictinfo(p: &mut Planner<'_>, rinfo: RinfoId, mut op: OpExpr) -> 
 
 /// `match_boolean_index_clause`: a boolean column alone is `column = true`.
 fn match_boolean(
-    p: &Planner<'_>,
+    p: &mut Planner<'_>,
     rel: RelId,
     rinfo: RinfoId,
     column: usize,
     index: &IndexOptInfo,
 ) -> SqlResult<Option<Node>> {
+    // `IsBooleanOpfamily`: another family is one if it has the equality of the booleans.
     let family = index.opfamily[column];
-    if family != pg_opfamily::BOOL_BTREE_FAM_OID && family != pg_opfamily::BOOL_HASH_FAM_OID {
+    let is_boolean = if family < Oid::FIRST_NORMAL {
+        family == pg_opfamily::BOOL_BTREE_FAM_OID || family == pg_opfamily::BOOL_HASH_FAM_OID
+    } else {
+        op_in_family(p.s, BOOLEAN_EQUAL, family)?
+    };
+    if !is_boolean {
         return Ok(None);
     }
     let clause = &p.st[rinfo].clause;
@@ -222,13 +228,13 @@ fn match_boolean(
 
 /// `indexcol_is_bool_constant_for_query`: whether a boolean column of the index has one value in every row wanted.
 pub fn is_bool_constant(
-    p: &Planner<'_>,
+    p: &mut Planner<'_>,
     rel: RelId,
     index: &IndexOptInfo,
     column: usize,
 ) -> SqlResult<bool> {
-    for rinfo in &p.st[rel].baserestrictinfo {
-        if !p.st[*rinfo].pseudoconstant && match_boolean(p, rel, *rinfo, column, index)?.is_some() {
+    for rinfo in p.st[rel].baserestrictinfo.clone() {
+        if !p.st[rinfo].pseudoconstant && match_boolean(p, rel, rinfo, column, index)?.is_some() {
             return Ok(true);
         }
     }

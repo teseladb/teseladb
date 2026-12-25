@@ -2,17 +2,19 @@
 
 use std::rc::Rc;
 
-use teseladb_rel_core::ids::{pg_index, pg_type as t};
+use teseladb_rel_core::array::Array;
+use teseladb_rel_core::ids::{pg_am, pg_class, pg_index, pg_type as t};
+use teseladb_rel_core::relation::ElementLayout;
 use teseladb_rel_core::sites::{RowSite, Site};
 use teseladb_rel_core::{Datum, Oid, Row, SqlResult, functions as f};
 use teseladb_rel_nodes::instrument::Detail;
 use teseladb_rel_nodes::pipeline::Collect;
 use teseladb_rel_nodes::{
     BitmapAnd, BitmapHeapScan, BitmapIndexScan, BitmapOr, BoolExpr, BoolExprType, CompareType,
-    CteScan, INDEX_VAR, IndexOnlyScan, IndexScan, Limit, NamedTuplestoreScan, Node, NullTest,
-    NullTestType, OUTER_VAR, Plan, PlannedStmt, RangeTblEntry, RecursiveUnion, RelabelType,
-    RowCompareExpr, SampleScan, ScalarArrayOpExpr, Scan, ScanDirection, SeqScan, SubqueryScan,
-    TableSampleClause, TidRangeScan, TidScan, ValuesScan, Var, WorkTableScan,
+    Const, CteScan, INDEX_VAR, IndexOnlyScan, IndexScan, Limit, NamedTuplestoreScan, Node,
+    NullTest, NullTestType, OUTER_VAR, Plan, PlannedStmt, RangeTblEntry, RecursiveUnion,
+    RelabelType, RowCompareExpr, SampleScan, ScalarArrayOpExpr, Scan, ScanDirection, SeqScan,
+    SubqueryScan, TableSampleClause, TidRangeScan, TidScan, ValuesScan, Var, WorkTableScan,
 };
 use teseladb_rel_testkit::{Kit, vector};
 
@@ -491,4 +493,54 @@ fn what_the_searches_of_an_index_did() {
     };
     let report = measured(&mut kit, over(table, tree, 0), COUNTS);
     assert_eq!((counts(&report.nodes[&0]), report.nodes[&0].facts.searches), ((1, 1), 1));
+}
+
+/// Only a tree of ordered keys takes a list of values at once.
+#[test]
+fn an_index_that_takes_no_lists_is_searched_for_each_value() {
+    let (mut kit, table, index) = table();
+    let list = |values: &[Option<i32>]| {
+        let values = values.iter().map(|v| v.map(Datum::from)).collect();
+        let layout = ElementLayout::builtin(t::INT4OID).unwrap();
+        let constvalue = Some(Array::vector(t::INT4OID, values).to_datum(layout).unwrap());
+        Node::from(Const { consttype: t::INT4ARRAYOID, constvalue, ..Default::default() })
+    };
+    let any = |column, values: &[Option<i32>]| -> Node {
+        ScalarArrayOpExpr {
+            opno: Oid(EQ),
+            opfuncid: f::F_INT4EQ,
+            use_or: true,
+            args: vec![key(column), list(values)],
+            ..Default::default()
+        }
+        .into()
+    };
+    let mut run = |method: Oid, quals: Vec<Node>| {
+        let catalog = kit.session.catalog();
+        let key = [(pg_class::OID, index.into())];
+        let found = catalog.scan(&mut kit.session, pg_class::RELATION_RELATION_ID, &key).unwrap();
+        let row = found[0].with(pg_class::RELAM, Some(method.into()));
+        catalog.update(&mut kit.session, pg_class::RELATION_RELATION_ID, row).unwrap();
+        let below = BitmapIndexScan {
+            scan: scan(vec![], vec![]),
+            indexid: index,
+            indexqual: quals,
+            ..Default::default()
+        };
+        let mut heap = scan(vec![var(1, 1)], vec![]);
+        heap.plan.lefttree = Some(below.into());
+        let tree = BitmapHeapScan { scan: heap, bitmapqualorig: vec![boolean(true)] };
+        let report = measured(&mut kit, over(table, tree.clone(), 0), COUNTS);
+        let found = column(rows(&mut kit, over(table, tree, 0)));
+        (found, report.nodes[&1].facts.searches, counts(&report.nodes[&1]).0)
+    };
+    let (tree, other) = (pg_am::BTREE_AM_OID, pg_am::GIST_AM_OID);
+    // A value that is twice finds its rows twice, which are still one each.
+    let twice = [Some(4), None, Some(2), Some(4), Some(40)];
+    assert_eq!(run(tree, vec![any(1, &twice)]), (vec![2, 4], 1, 2));
+    assert_eq!(run(other, vec![any(1, &twice)]), (vec![2, 4], 4, 3));
+    let both = vec![any(1, &[Some(1), Some(2), Some(3)]), any(2, &[Some(1), Some(2)])];
+    assert_eq!(run(other, both), (vec![1, 2], 6, 2));
+    assert_eq!(run(other, vec![any(1, &[None])]), (vec![], 0, 0));
+    assert_eq!(run(other, vec![any(1, &[])]), (vec![], 0, 0));
 }

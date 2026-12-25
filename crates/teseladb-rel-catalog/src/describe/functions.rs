@@ -9,7 +9,7 @@ use teseladb_rel_core::{
 };
 
 use super::{description, identity, identity_text, object_type};
-use crate::lsyscache::{get_namespace_name, quote_identifier};
+use crate::lsyscache::{get_namespace_name, get_typcollation, quote_identifier};
 use crate::object::{ObjectAddress, property};
 use crate::syscache::object_row;
 
@@ -36,8 +36,11 @@ pub(crate) fn composite(
     columns: &[(&str, Oid)],
     values: Vec<Option<Datum>>,
 ) -> SqlResult<Datum> {
-    let columns = columns.iter().map(|(name, of)| Attribute::new(name, *of, -1, Oid::INVALID));
-    let desc = record::bless(s, &TupleDesc::new(columns.collect()));
+    let mut list = Vec::with_capacity(columns.len());
+    for (name, of) in columns {
+        list.push(Attribute::new(name, *of, -1, get_typcollation(s, *of)?));
+    }
+    let desc = record::bless(s, &TupleDesc::new(list));
     record::form(s, &desc, Row(values))
 }
 

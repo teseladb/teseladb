@@ -17,6 +17,7 @@ pub use composite::create_composite;
 pub use create::{NewType, create_shell, create_type, record_dependencies};
 use create::{add_array, invalid, new_form};
 pub use domain::create_domain;
+pub(crate) use domain_change::add_again;
 pub use domain_change::alter_domain;
 pub use enums::{alter_enum, create_enum};
 pub use names::{array_name, make_way, multirange_name, rename_type};

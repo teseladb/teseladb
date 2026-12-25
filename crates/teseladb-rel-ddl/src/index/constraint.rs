@@ -139,7 +139,7 @@ pub(crate) fn use_as_constraint(
         ..Shape::default()
     };
     if stmt.primary {
-        check_primary_key(s, table, &shape, stmt.nulls_not_distinct, true)?;
+        check_primary_key(s, table, &shape, form.indnullsnotdistinct, true)?;
     }
     let auto = DependencyType::Auto;
     delete_records_of_class(s, PgClass::CATALOG, index, PgClass::CATALOG, auto)?;

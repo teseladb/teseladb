@@ -82,7 +82,7 @@ fn can_rename(s: &mut Session, var: &RangeVar, relation: Oid) -> SqlResult<()> {
         return Err(SqlError::new(states::WRONG_OBJECT_TYPE, text)
             .detail(relkind_not_supported(form.relkind)));
     }
-    not_a_system_catalog(&form, name)?;
+    not_a_system_catalog(s, &form, name)?;
     let user = s.user;
     if owner_check(s, PgClass::CATALOG, relation, user)? {
         return Ok(());
@@ -97,6 +97,6 @@ pub(crate) fn drop_rule(s: &mut Session, rule: Oid) -> SqlResult<()> {
     let form = forms::<PgRewrite>(s, &filter)?.pop().ok_or_else(missing)?;
     s.txn().lock_table(s, form.ev_class, lock::ACCESS_EXCLUSIVE, WaitPolicy::Block)?;
     let of = class(s, form.ev_class)?;
-    not_a_system_catalog(&of, &of.relname)?;
+    not_a_system_catalog(s, &of, &of.relname)?;
     erase(s, PgRewrite::CATALOG, &filter).map(|_| ())
 }

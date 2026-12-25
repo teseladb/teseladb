@@ -23,6 +23,7 @@ use crate::info::clause::{PathKey, SpecialJoinInfo};
 use crate::info::path::{JoinPath, Path, PathKind, PlainScan};
 use crate::info::{EcId, PathId, Planner, RelId, Relids, RinfoId, RootId};
 use crate::plan::deconstruct::two_args;
+use crate::plan::reparam::can_be_by_child;
 use crate::util::catalog::commutator;
 use crate::util::joinrel::{clause_serials, joinrel_param_info};
 use crate::util::restrict::sides_match;
@@ -104,7 +105,7 @@ pub fn add_paths_to_joinrel(
 
 /// The relations a path of the join can wait for the columns of: those that have to be joined later anyway.
 fn param_sources(p: &Planner<'_>, root: RootId, joinrel: RelId) -> Relids {
-    let relids = &p.st[joinrel].relids;
+    let relids = p.st[joinrel].of_top();
     let mut sources = p.st[joinrel].lateral_relids.clone();
     let all = &p.st[root].all_baserels;
     for sj in p.st[root].join_info_list.iter().map(|id| &p.st[*id]) {
@@ -270,7 +271,8 @@ impl Try<'_> {
         if !self.is_visible(p, outer, inner) {
             return Ok(());
         }
-        let outer_relids = &p.st[p.st[outer].parent].relids;
+        let outer_rel = p.st[outer].parent;
+        let outer_relids = p.st[outer_rel].of_top();
         let (of_outer, of_inner) = (p.st[outer].req_outer(), p.st[inner].req_outer());
         let req_outer = of_outer.union(&of_inner.difference(outer_relids));
         // A star: the inner side takes columns of this side and of others.
@@ -280,6 +282,9 @@ impl Try<'_> {
             return Ok(());
         }
         let inside = of_inner.overlaps(outer_relids);
+        if inside && !can_be_by_child(p.st, inner, outer_rel) {
+            return Ok(());
+        }
         let Sides { root, jointype, .. } = self.sides;
         let mask = mask | self.alone();
         let work = initial_nestloop(p, root, jointype, mask, (outer, inner), self.extra)?;
@@ -494,8 +499,8 @@ fn sort_both(p: &mut Planner<'_>, sides: Sides, extra: &Extra) -> SqlResult<()> 
         return Ok(());
     }
     let paths = (cheapest_total(p, outer)?, cheapest_total(p, inner)?);
-    if is_param_by(p.st, paths.0, &p.st[inner].relids)
-        || is_param_by(p.st, paths.1, &p.st[outer].relids)
+    if is_param_by(p.st, paths.0, &p.st[inner].known_as())
+        || is_param_by(p.st, paths.1, &p.st[outer].known_as())
     {
         return Ok(());
     }
@@ -548,7 +553,7 @@ fn match_unsorted_outer(p: &mut Planner<'_>, sides: Sides, extra: &Extra) -> Sql
         other => return Err(SqlError::internal(format!("unrecognized join type: {other:?}"))),
     };
     let mut cheapest = Some(cheapest_total(p, inner)?);
-    if cheapest.is_some_and(|c| is_param_by(p.st, c, &p.st[outer].relids)) {
+    if cheapest.is_some_and(|c| is_param_by(p.st, c, &p.st[outer].known_as())) {
         if was_made_unique(p.st, inner, &extra.sjinfo, jointype) {
             return Ok(());
         }
@@ -566,7 +571,7 @@ fn match_unsorted_outer(p: &mut Planner<'_>, sides: Sides, extra: &Extra) -> Sql
     }
     let mut to = Try { sides, extra, partial: false };
     for outer_path in p.st[outer].pathlist.clone() {
-        if is_param_by(p.st, outer_path, &p.st[inner].relids) {
+        if is_param_by(p.st, outer_path, &p.st[inner].known_as()) {
             continue;
         }
         let inners = (can_nest.then_some(kept), cheapest);
@@ -581,7 +586,7 @@ fn match_unsorted_outer(p: &mut Planner<'_>, sides: Sides, extra: &Extra) -> Sql
     let mut kept = None;
     if extra.pgs_mask & pgs::NESTLOOP_MATERIALIZE != 0
         && p.st[best].parallel_safe
-        && !is_param_by(p.st, best, &p.st[outer].relids)
+        && !is_param_by(p.st, best, &p.st[outer].known_as())
         && !keeps_rows(&p.st[best])
     {
         let path = material(p, inner, best);
@@ -603,6 +608,7 @@ fn hash_inner(p: &mut Planner<'_>, sides: Sides, extra: &Extra) -> SqlResult<()>
     let Sides { joinrel, outer, inner, jointype, .. } = sides;
     let relids = p.st[joinrel].relids.clone();
     let (outer_relids, inner_relids) = (p.st[outer].relids.clone(), p.st[inner].relids.clone());
+    let (by_outer, by_inner) = (p.st[outer].known_as(), p.st[inner].known_as());
     let mut clauses = Vec::new();
     for rinfo in extra.restrictlist.iter().copied() {
         let r = &mut p.st[rinfo];
@@ -620,9 +626,7 @@ fn hash_inner(p: &mut Planner<'_>, sides: Sides, extra: &Extra) -> SqlResult<()>
         return Ok(());
     }
     let (total_outer, total_inner) = (cheapest_total(p, outer)?, cheapest_total(p, inner)?);
-    if is_param_by(p.st, total_outer, &inner_relids)
-        || is_param_by(p.st, total_inner, &outer_relids)
-    {
+    if is_param_by(p.st, total_outer, &by_inner) || is_param_by(p.st, total_inner, &by_outer) {
         return Ok(());
     }
     let to = Try { sides, extra, partial: false };
@@ -631,12 +635,12 @@ fn hash_inner(p: &mut Planner<'_>, sides: Sides, extra: &Extra) -> SqlResult<()>
         to.hashjoin(p, (startup, total_inner), &clauses, false)?;
     }
     for outer_path in p.st[outer].cheapest_parameterized_paths.clone() {
-        if is_param_by(p.st, outer_path, &inner_relids) {
+        if is_param_by(p.st, outer_path, &by_inner) {
             continue;
         }
         for inner_path in p.st[inner].cheapest_parameterized_paths.clone() {
             let done = startup == Some(outer_path) && inner_path == total_inner;
-            if done || is_param_by(p.st, inner_path, &outer_relids) {
+            if done || is_param_by(p.st, inner_path, &by_outer) {
                 continue;
             }
             to.hashjoin(p, (outer_path, inner_path), &clauses, false)?;

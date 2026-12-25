@@ -34,3 +34,10 @@ fn the_headlines_are_those_of_the_reference() {
 fn any_text_gives_what_the_reference_gives() {
     check_cases(&mut searching(), include_str!("cases/made.txt"));
 }
+
+/// A session has no value for a setting that nobody gave.
+#[test]
+fn without_a_configuration_the_words_are_only_put_in_small_letters() {
+    let mut test = Test::with_search(include_str!("cases/setup.sql"));
+    check_cases(&mut test, "SELECT to_tsvector('The cats sat');\n>'cats':2 'sat':3 'the':1\n");
+}

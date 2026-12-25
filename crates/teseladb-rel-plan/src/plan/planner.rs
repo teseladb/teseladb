@@ -13,7 +13,7 @@ use teseladb_rel_nodes::{
     Query, RTEKind, RangeTblEntry, RangeTblRef, SetOperationStmt, pipeline::Params,
 };
 
-use super::create::{create_plan, materialize_finished, supports_backward};
+use super::create::{create_plan, materialize_finished};
 use super::ctes::process_ctes;
 use super::deconstruct::quals_of;
 use super::expressions::preprocess_expressions;
@@ -99,7 +99,7 @@ pub fn plan(
     let last = fetch_upper_rel(p.st, root, UpperRel::Final, &Relids::new());
     let best = cheapest_fractional(p.st, last, fraction)?;
     let mut top = create_plan(p, root, best)?;
-    if options & CURSOR_OPT_SCROLL != 0 && !supports_backward(&top) {
+    if options & CURSOR_OPT_SCROLL != 0 && !teseladb_rel_exec::reads_backward(p.s, &top)? {
         top = materialize_finished(p.s, top)?;
     }
     top = mode::whole_in_worker(p, top)?;

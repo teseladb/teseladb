@@ -1,11 +1,9 @@
 //! Whether a plan can give its rows from the last one to the first. Translated from executor/execAmi.c of the reference (see
 //! NOTICE).
 
-use teseladb_rel_core::ids::pg_class;
-use teseladb_rel_core::{CacheId, Oid, Session, SqlResult};
+use teseladb_rel_catalog::access_method::index_reads_backward;
+use teseladb_rel_core::{Session, SqlResult};
 use teseladb_rel_nodes::Node;
-
-use crate::lookup::BTREE;
 
 /// `CUSTOMPATH_SUPPORT_BACKWARD_SCAN`.
 const CUSTOM_READS_BACKWARD: u32 = 1;
@@ -47,10 +45,4 @@ pub fn reads_backward(s: &mut Session, node: &Node) -> SqlResult<bool> {
         | Node::Sort(_) => Ok(true),
         _ => Ok(false),
     }
-}
-
-/// Of the methods of access, only the one of the trees in order goes back.
-fn index_reads_backward(s: &mut Session, index: Oid) -> SqlResult<bool> {
-    let row = s.need(CacheId::Reloid, &[index.into()])?;
-    Ok(row.oid(pg_class::RELAM)? == BTREE)
 }

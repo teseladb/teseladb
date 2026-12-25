@@ -1,7 +1,7 @@
 //! How a session says what it waits for and looks at whether the others wait for it (033 FR-007), whatever it waits for:
-//! the lock of another, or that nobody works at an old version of the schema (031 FR-003).
+//! the lock of another, or that the transactions of others end (031 FR-003).
 
-use teseladb_rel_core::services::WaitPolicy;
+use teseladb_rel_core::services::{SchemaInUse, WaitPolicy};
 use teseladb_rel_core::{Session, SqlError, SqlResult, states};
 
 use crate::client::Waits;
@@ -112,6 +112,7 @@ impl Txns {
         by: &dyn Fn(&SessionView) -> bool,
         still: &mut dyn FnMut(&mut Session) -> SqlResult<bool>,
     ) -> SqlResult<()> {
+        s.slot::<SchemaInUse>().let_go();
         let mut stall = Stall::default();
         let done = self.while_still(s, &mut stall, by, still);
         stall.end(&**self.cluster());
@@ -144,14 +145,7 @@ impl Txns {
                     let mut on: Vec<_> =
                         those.iter().map(|v| (Blocker::Session(v.session), false)).collect();
                     on.sort_unstable();
-                    let wait = Wait {
-                        object,
-                        mode: SHARE,
-                        on,
-                        since_ms: began,
-                        dying: false,
-                        schema: Vec::new(),
-                    };
+                    let wait = Wait { object, mode: SHARE, on, since_ms: began, dying: false };
                     // Nobody waits in a range for the end of a transaction.
                     stall.turn(&**cluster, at, wait, waits, &|_, _, _| Ok(()))?;
                 } else {

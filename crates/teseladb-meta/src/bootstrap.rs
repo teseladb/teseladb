@@ -33,6 +33,18 @@ pub fn create_data_range(founder: NodeId) -> Group0Command {
     }
 }
 
+/// The founder's mark, before any range, of a cluster that waits for a backup (039 FR-006): whoever knows of the
+/// relational range knows then that the cluster waits.
+pub fn wait_for_restore() -> Group0Command {
+    let key = crate::command::RESTORE_WAIT.to_vec();
+    Group0Command::SetSetting { key, value: vec![1] }
+}
+
+/// Whether the cluster waits for a backup.
+pub fn waits_for_restore(settings: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>) -> bool {
+    settings.contains_key(crate::command::RESTORE_WAIT)
+}
+
 /// First key of the relational space (032), which has its own first range.
 pub const SQL_START: [u8; 1] = [space::RELATIONAL];
 

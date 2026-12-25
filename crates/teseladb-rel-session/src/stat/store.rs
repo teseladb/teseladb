@@ -7,7 +7,7 @@ use std::rc::Rc;
 use teseladb_rel_core::columns::ColumnScan;
 use teseladb_rel_core::pushed::{Call, Filter, GroupScan};
 use teseladb_rel_core::services::{
-    Direction, Placement, RowId, RowLock, RowScan, SampleSpec, ScanKey, ScanSpec, StoredRow,
+    Built, Direction, Placement, RowId, RowLock, RowScan, SampleSpec, ScanKey, ScanSpec, StoredRow,
     TempFile, WaitPolicy, WriteOutcome,
 };
 use teseladb_rel_core::usage::Usage;
@@ -298,8 +298,12 @@ impl Store for SessionStore {
         s: &mut Session,
         table: &Rc<Relation>,
         index: &Rc<Relation>,
-    ) -> SqlResult<()> {
+    ) -> SqlResult<Option<Built>> {
         self.0.build_index(s, table, index)
+    }
+
+    fn index_serves(&self, s: &mut Session, index: &Rc<Relation>) -> SqlResult<bool> {
+        self.0.index_serves(s, index)
     }
 
     fn placement(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Placement> {

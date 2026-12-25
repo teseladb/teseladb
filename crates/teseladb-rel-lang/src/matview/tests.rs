@@ -54,6 +54,24 @@ fn again(s: &mut Session, concurrent: bool) -> SqlResult<()> {
     refresh(s, &RefreshMatViewStmt { concurrent, skip_data: false, relation }).map(|_| ())
 }
 
+#[test]
+fn an_index_whose_condition_is_always_met_has_all_the_rows() {
+    let mut shell = with_view();
+    let tag = ["=> TAG\tREFRESH MATERIALIZED VIEW"];
+    shell.kit.session.txn().commit(&mut shell.kit.session).unwrap();
+    for (view, index, serves) in [("m1", "where 1 = 1", true), ("m2", "where a > 0", false)] {
+        for text in [
+            format!("create materialized view {view} as select a, b from t"),
+            format!("create unique index {view}_a on {view} (a) {index}"),
+        ] {
+            let said = shell.run(&text);
+            assert!(!said.iter().any(|l| l.contains("ERROR")), "{text}: {said:?}");
+        }
+        let said = shell.run(&format!("refresh materialized view concurrently {view}"));
+        assert_eq!(said == tag, serves, "{index}: {said:?}");
+    }
+}
+
 /// The error of a refresh, whose changes are undone with the variables it set.
 fn wrong(s: &mut Session, concurrent: bool) -> String {
     let txn = s.txn();

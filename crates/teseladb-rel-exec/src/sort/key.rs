@@ -109,6 +109,20 @@ impl SortKey {
     }
 }
 
+/// The columns of a plan to compare by, whose functions are not looked for until there are rows to compare.
+pub(crate) struct Order {
+    pub columns: Vec<i16>,
+    pub operators: Vec<Oid>,
+    pub collations: Vec<Oid>,
+    pub nulls_first: Vec<bool>,
+}
+
+impl Order {
+    pub fn keys(&self, s: &mut Session) -> SqlResult<SortKeys> {
+        SortKeys::new(s, &self.columns, &self.operators, &self.collations, &self.nulls_first)
+    }
+}
+
 impl SortKeys {
     pub fn new(
         s: &mut Session,

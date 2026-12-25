@@ -21,6 +21,7 @@ use teseladb_rel_txn::port::{Ask, Cluster, Held, History, Page, Part, Pieces, Re
 use teseladb_rel_txn::snapshot::Exported;
 use teseladb_rel_txn::xid::snapshot::PgSnapshot;
 use teseladb_rel_txn::xid::table::{BLOCK, join};
+use teseladb_router::table::RouteEntry;
 use teseladb_txn::uncertainty::UNCERTAINTY_MS;
 use teseladb_wire::commands::mutation::{Bound, DocMutation, Rules};
 
@@ -48,6 +49,11 @@ pub(super) struct NodeCluster {
     /// The number of the session, and the one of its backend.
     number: u64,
     backend: i32,
+}
+
+/// The node that leads a range, or one that may.
+fn leader_of(range: &RouteEntry) -> Option<u64> {
+    range.leader_hint.or(range.voters.first().copied()).map(|node| node.0)
 }
 
 fn failed(what: &str, e: &impl std::fmt::Debug) -> SqlError {
@@ -422,13 +428,12 @@ impl Cluster for NodeCluster {
         }
     }
 
-    fn held(&self, span: (&[u8], &[u8])) -> SqlResult<Held> {
+    fn held(&self, span: (&[u8], &[u8]), view: &TxnView) -> SqlResult<Held> {
         let mut held = Held::default();
         for (from, to) in self.parts(span)? {
             let entry = self.side.node.handle.routes.lookup(&from);
-            let leader = entry.as_ref().and_then(|e| e.leader_hint.or(e.voters.first().copied()));
-            held.leaders.extend(leader.map(|node| node.0));
-            let read = Read { ts: self.now(), uncertain_to: None, view: TxnView::default() };
+            held.leaders.extend(entry.as_ref().and_then(leader_of));
+            let read = Read { ts: self.now(), uncertain_to: None, view: view.clone() };
             // What a transaction still has to take away is not counted.
             let Ok((rows, next)) = self.scan((&from, &to), &read, PAGE, false)? else { continue };
             let size = |(key, value): &(Vec<u8>, Vec<u8>)| (key.len() + value.len()) as u64;
@@ -440,7 +445,7 @@ impl Cluster for NodeCluster {
                     Some(Ok(RemoteReply::Live { bytes: live })) => live.max(bytes),
                     _ => bytes,
                 },
-                (Some(_), false) => self.measure(&from, &to, bytes)?,
+                (Some(_), false) => self.measure((&from, &to), view, bytes)?,
             };
             held.bytes += live;
             held.keys += if bytes == 0 { 0 } else { (keys * live).div_ceil(bytes) };
@@ -563,7 +568,7 @@ impl Cluster for NodeCluster {
     }
 
     fn waiting(&self, wait: Option<Wait>) {
-        self.side.node.sessions().waiting(self.backend, wait);
+        self.side.node.sessions().waiting(self.backend, wait, wall_ms());
     }
 
     fn sessions(&self) -> SqlResult<Vec<SessionView>> {
@@ -591,13 +596,13 @@ impl Cluster for NodeCluster {
 impl NodeCluster {
     /// The bytes of a part of a range that is not small, from its share of the keys read after the first page: it goes on
     /// until the page that ends it.
-    fn measure(&self, from: &[u8], to: &[u8], first: u64) -> SqlResult<u64> {
+    fn measure(&self, (from, to): (&[u8], &[u8]), view: &TxnView, first: u64) -> SqlResult<u64> {
         /// How many pages are read of a part before its size is taken from that of the range.
         const PAGES: usize = 16;
         let mut bytes = 0;
         let mut at = from.to_vec();
         for _ in 0..PAGES {
-            let read = Read { ts: self.now(), uncertain_to: None, view: TxnView::default() };
+            let read = Read { ts: self.now(), uncertain_to: None, view: view.clone() };
             let Ok((rows, next)) = self.scan((&at, to), &read, PAGE, false)? else { break };
             bytes += rows.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum::<u64>();
             match next {

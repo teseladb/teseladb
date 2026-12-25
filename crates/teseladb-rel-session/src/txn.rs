@@ -50,6 +50,17 @@ fn say_progress(s: &mut Session, stays: bool) -> SqlResult<()> {
     if stays { origin::before_commit(s) } else { Ok(()) }
 }
 
+/// The transaction ended. What the session still has in the ranges has to say that it goes on, as a command can wait before
+/// its next transaction.
+fn transaction_ended(s: &mut Session) -> SqlResult<()> {
+    let txns = s.slot::<Beats>().0.clone();
+    let holder = txns.and_then(|txns| txns.holder(s));
+    let channel = channel::of(s)?;
+    channel.transaction_ended();
+    channel.keep_alive(holder);
+    Ok(())
+}
+
 /// The service over the real one.
 pub struct SessionTxn(pub Rc<dyn Txn>);
 
@@ -85,7 +96,7 @@ impl Txn for SessionTxn {
         activity::end(s);
         stat::ended(s, true);
         notify::ended(s, true);
-        channel::of(s)?.transaction_ended();
+        transaction_ended(s)?;
         guc::end_level(s, true, TOP)
     }
 
@@ -95,7 +106,7 @@ impl Txn for SessionTxn {
         stat::ended(s, false);
         notify::ended(s, false);
         portal::after_rollback(s);
-        channel::of(s)?.transaction_ended();
+        transaction_ended(s)?;
         result.and(guc::end_level(s, false, TOP))
     }
 
@@ -171,15 +182,10 @@ impl Txn for SessionTxn {
         mode: i32,
         wait: WaitPolicy,
     ) -> SqlResult<bool> {
-        if wait == WaitPolicy::Block {
-            if self.0.lock_table(s, table, mode, WaitPolicy::Skip)? {
-                return Ok(true);
-            }
-            // Whoever has it may be about to change the schema. What the statement reads once it has the table is what there
-            // is then, as whoever gets a lock learns of what changed meanwhile.
-            leases::let_go(s)?;
-        }
-        waited(s, RELATION, |s| self.0.lock_table(s, table, mode, wait))
+        let taken = waited(s, RELATION, |s| self.0.lock_table(s, table, mode, wait))?;
+        // Whoever had it before may have changed it: what the statement reads of it from here on is what there is now.
+        leases::learn(s);
+        Ok(taken)
     }
 
     fn unlock_table(&self, s: &mut Session, table: Oid, mode: i32) {
@@ -243,7 +249,7 @@ impl Txn for SessionTxn {
         self.0.prepare(s, name)?;
         activity::end(s);
         stat::ended(s, true);
-        channel::of(s)?.transaction_ended();
+        transaction_ended(s)?;
         guc::end_level(s, true, TOP)
     }
 

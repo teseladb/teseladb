@@ -19,6 +19,9 @@ use teseladb_rel_plan::util::const_fold::{eval_const_expressions, fix_opfuncids}
 use crate::rows::{column, forms, stored};
 use teseladb_rel_catalog::forms::PgAttrdef;
 
+/// The number of the system column `tableoid`.
+const TABLE_OID: i16 = -6;
+
 /// The variable of a column of a relation, which is the first of the query.
 pub(crate) fn var_of(of: &Relation, number: i16) -> Var {
     let (vartype, vartypmod, varcollid) = match number {
@@ -165,8 +168,33 @@ pub(super) fn null_of(
     Ok(null.into())
 }
 
+/// Puts in place of `tableoid` the table the rows are of. A row that is read alone does not say it.
+struct TableOid(Oid);
+
+impl VisitorMut for TableOid {
+    fn node(&mut self, node: &mut Node) -> Flow {
+        match node {
+            Node::Var(var) if var.varattno == TABLE_OID && var.varlevelsup == 0 => {
+                let constant = Const {
+                    consttype: pg_type::OIDOID,
+                    consttypmod: -1,
+                    constlen: size_of::<Oid>() as i32,
+                    constvalue: Some(self.0.into()),
+                    constbyval: true,
+                    location: var.location,
+                    ..Const::default()
+                };
+                *node = Node::Const(Box::new(constant));
+                ControlFlow::Continue(())
+            }
+            _ => node.visit_children_mut(self),
+        }
+    }
+}
+
 /// Leaves an expression as a program takes it, with what never changes worked out: `expression_planner`.
-pub(crate) fn ready(s: &mut Session, expr: Node) -> SqlResult<Node> {
+pub(crate) fn ready(s: &mut Session, mut expr: Node, table: Oid) -> SqlResult<Node> {
+    let _ = TableOid(table).node(&mut expr);
     let mut expr = eval_const_expressions(s, None, None, expr)?;
     fix_opfuncids(s, &mut expr)?;
     Ok(expr)

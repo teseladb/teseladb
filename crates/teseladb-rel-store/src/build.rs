@@ -10,6 +10,7 @@ use teseladb_keys::rel::{COUNTERS, PART_LEN, TableSpace};
 use teseladb_rel_core::functions::F_PG_GET_INDEXDEF_OID_INT4_BOOL;
 use teseladb_rel_core::ids::{pg_am, pg_class, pg_index};
 use teseladb_rel_core::quote::quote_identifier;
+use teseladb_rel_core::services::Built;
 use teseladb_rel_core::services::Direction;
 use teseladb_rel_core::{Datum, Oid, Relation, Row, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::typing::expr_type;
@@ -87,12 +88,13 @@ pub fn duplicated(s: &mut Session, table: &Table, index: &Index, row: &Row) -> S
     }
 }
 
-/// Every row of a table as it is now, one after another.
+/// Every row of a table as it is now, one after another. Gives how many there were.
 fn each_row(
     s: &mut Session,
     reader: &Reader,
     mut each: impl FnMut(&mut Session, &[u8], &[u8], Row, u64) -> SqlResult<()>,
-) -> SqlResult<()> {
+) -> SqlResult<u64> {
+    let mut read = 0;
     let reader = Reader { columns: None, ..reader.seeing(See::Latest) };
     let span = Span::prefix(reader.table.row_key(&[]));
     let mut walk = Walk::new(reader.kv.clone(), reader.at, vec![span], Direction::Forward, 0);
@@ -100,10 +102,11 @@ fn each_row(
         s.check()?;
         let suffix = &key[PART_LEN..];
         if let Some(row) = decode(s, &reader, suffix, &value)? {
+            read += 1;
             each(s, suffix, &value.bytes, row.row, row.xmin)?;
         }
     }
-    Ok(())
+    Ok(read)
 }
 
 /// Writes of a statement that go by batches, with who to blame when a key is taken.
@@ -183,26 +186,26 @@ pub fn index(
     s: &mut Session,
     writer: &Writer,
     rel: &Rc<Relation>,
-) -> SqlResult<()> {
+) -> SqlResult<Option<Built>> {
     let reader = &writer.reader;
     let table = &reader.table;
     let from = (&reader.kv, reader.at);
     let Some(mut index) = Index::open(s, &table.rel, rel, table.space, from)? else {
-        return Ok(());
+        return Ok(None);
     };
     index.stale = false;
     let index = Rc::new(index);
     let owned = table.layout.owner == index.oid;
     if owned && !table.layout.stale() {
-        return Ok(());
+        return Ok(None);
     }
-    if owned || can_order(&index)? && !table.layout.exact {
-        order_by(source, s, writer, &index)?;
+    let built = if owned || can_order(&index)? && !table.layout.exact {
+        order_by(source, s, writer, &index)?
     } else {
-        fill(source, s, reader, &index)?;
-    }
+        fill(source, s, reader, &index)?
+    };
     forget(s);
-    Ok(())
+    Ok(Some(built))
 }
 
 /// Leaves written the order of the texts of an index.
@@ -220,36 +223,43 @@ fn fill(
     s: &mut Session,
     reader: &Reader,
     index: &Rc<Index>,
-) -> SqlResult<()> {
+) -> SqlResult<Built> {
     let space = reader.table.space;
+    let mut read = 0;
     if index.is_tree() {
         tree::discard(source, s, reader, index.part)?;
     }
     remove_span(s, reader, Span::prefix(space.part(index.part)))?;
     write_version(s, reader, index)?;
     if index.is_tree() {
-        tree::fill(s, reader, index, |s, trees| {
-            each_row(s, reader, |s, suffix, bytes, row, _| {
+        let rows = tree::fill(s, reader, index, |s, trees| {
+            read = each_row(s, reader, |s, suffix, bytes, row, _| {
                 let number = RowView::open(bytes).map_or(0, |v| v.head.number);
                 trees.add(s, (suffix, number), &row)
-            })
+            })?;
+            Ok(())
         })?;
-        return verify(s, reader, index);
+        verify(s, reader, index)?;
+        return Ok(Built { table: read, index: rows });
     }
     if index.method == Method::Brin {
-        return brin::build::fill(s, reader, index, |s, runs| {
-            each_row(s, reader, |s, suffix, _, row, _| runs.add_row(s, suffix, &row))
-        });
+        let runs = brin::build::fill(s, reader, index, |s, runs| {
+            read = each_row(s, reader, |s, suffix, _, row, _| runs.add_row(s, suffix, &row))?;
+            Ok(())
+        })?;
+        return Ok(Built { table: read, index: runs as u64 });
     }
     if index.method == Method::Distance {
         distance::check(index)?;
     }
     let mut bulk = Bulk::new(reader);
-    each_row(s, reader, |s, suffix, bytes, row, _| {
+    let mut written = 0;
+    let read = each_row(s, reader, |s, suffix, bytes, row, _| {
         let row = Rc::new(row);
         let number = RowView::open(bytes).map_or(0, |v| v.head.number);
         for entry in index.entries(s, space, (suffix, number), &row)? {
             size::check(s, &reader.table, index, &row, &entry, number)?;
+            written += 1;
             if entry.unique {
                 bulk.unique(entry.key, entry.value, index, &row);
             } else {
@@ -262,7 +272,8 @@ fn fill(
     if index.method == Method::Distance {
         distance::note_little_data(s, reader, index)?;
     }
-    verify(s, reader, index)
+    verify(s, reader, index)?;
+    Ok(Built { table: read, index: written })
 }
 
 /// Fails when the rows of a table are against an index that has just been filled.
@@ -286,7 +297,7 @@ fn order_by(
     s: &mut Session,
     writer: &Writer,
     index: &Rc<Index>,
-) -> SqlResult<()> {
+) -> SqlResult<Built> {
     let reader = &writer.reader;
     let (table, space) = (&reader.table, reader.table.space);
     let key = index.info.columns.iter().zip(&index.keys);
@@ -310,7 +321,7 @@ fn order_by(
     batch.put(Layout::record(space), layout.write());
     reader.kv.borrow_mut().write(batch)?;
     if empty {
-        return Ok(());
+        return Ok(Built::default());
     }
     let others: Vec<_> = table.indexes.iter().filter(|i| i.oid != index.oid).cloned().collect();
     for other in &others {
@@ -322,8 +333,10 @@ fn order_by(
     let mut made = Table::assemble(s, table.rel.clone(), space, layout, others)?;
     // The table open for the statement does not have the index yet: its columns are the whole key all the same.
     made.layout.exact = true;
-    let mut bulk = Bulk::new(reader);
-    each_row(s, reader, |s, _, bytes, row, xid| {
+    let renewed = Reader { table: Rc::new(made), ..reader.clone() };
+    let made = &renewed.table;
+    let mut bulk = Bulk::new(&renewed);
+    let read = each_row(s, reader, |s, _, bytes, row, xid| {
         let row = Rc::new(row);
         let number = RowView::open(bytes).map_or(0, |v| v.head.number);
         let suffix = made.layout.encode(s, &row, number)?;
@@ -344,8 +357,11 @@ fn order_by(
     })?;
     bulk.flush(s, 0)?;
     let whole: Vec<_> = made.indexes.iter().filter(|i| i.is_filled_whole()).cloned().collect();
-    let made = Reader { table: Rc::new(made), ..reader.clone() };
-    whole.iter().try_for_each(|index| fill(source, s, &made, index))
+    for index in &whole {
+        fill(source, s, &renewed, index)?;
+    }
+    // Its entries are the rows.
+    Ok(Built { table: read, index: read })
 }
 
 fn has_rows(rel: &Relation) -> bool {

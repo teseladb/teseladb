@@ -7,6 +7,8 @@ mod leave;
 mod options;
 pub(crate) mod publisher;
 
+pub(crate) use create::counted;
+
 use teseladb_rel_catalog::acl::{AclResult, is_superuser, object_check, require, role_name};
 use teseladb_rel_catalog::foreign::{Server, server, wrapper};
 use teseladb_rel_catalog::forms::{Form, PgSubscription, PgSubscriptionRel};
@@ -15,14 +17,15 @@ use teseladb_rel_catalog::lsyscache::{get_database_name, get_rel_relkind};
 use teseladb_rel_core::ids::pg_class::RELKIND_SEQUENCE;
 use teseladb_rel_core::ids::pg_database::DATABASE_RELATION_ID;
 use teseladb_rel_core::ids::pg_foreign_server::FOREIGN_SERVER_RELATION_ID;
-use teseladb_rel_core::ids::pg_subscription_rel as r;
 use teseladb_rel_core::ids::pg_subscription_rel::{SUBREL_STATE_READY, SUBREL_STATE_SYNCDONE};
+use teseladb_rel_core::ids::{pg_subscription as c, pg_subscription_rel as r};
 use teseladb_rel_core::quote::quote_literal;
 use teseladb_rel_core::services::WaitPolicy;
 use teseladb_rel_core::{CacheId, Oid, Session, Severity, SqlError, SqlResult, states};
 use teseladb_rel_nodes::{ACL_CREATE, ACL_USAGE, Node, ObjectType};
 
 use super::{Lsn, not_now};
+use crate::portal::with_snapshot;
 
 /// Runs a command on subscriptions; `None` when it is another command.
 pub(crate) fn command(
@@ -41,6 +44,79 @@ pub(crate) fn command(
         _ => return Ok(None),
     }
     Ok(Some(()))
+}
+
+/// How the copy of a table goes.
+pub(crate) use teseladb_rel_core::ids::pg_subscription_rel::{
+    SUBREL_STATE_CATCHUP as CATCHUP, SUBREL_STATE_DATASYNC as DATASYNC,
+    SUBREL_STATE_FINISHEDCOPY as FINISHEDCOPY, SUBREL_STATE_INIT as INIT,
+    SUBREL_STATE_READY as READY, SUBREL_STATE_SYNCDONE as SYNCDONE,
+    SUBREL_STATE_SYNCWAIT as SYNCWAIT,
+};
+
+/// A subscription of this database, if it is there: `GetSubscription`.
+pub(crate) fn get(s: &mut Session, id: Oid) -> SqlResult<Option<PgSubscription>> {
+    let row = s.lookup(CacheId::Subscriptionoid, &[id.into()])?;
+    row.map(|row| PgSubscription::of(&row)).transpose()
+}
+
+/// The subscriptions of every database: `get_subscription_list`.
+pub(crate) fn all(s: &mut Session) -> SqlResult<Vec<PgSubscription>> {
+    let catalog = s.catalog();
+    let rows = catalog.scan(s, c::SUBSCRIPTION_RELATION_ID, &[])?;
+    rows.iter().map(|row| PgSubscription::of(row)).collect()
+}
+
+/// Changes a subscription that has to be there, unless `change` finds nothing to do.
+fn change(
+    s: &mut Session,
+    id: Oid,
+    change: impl FnOnce(&mut PgSubscription) -> bool,
+) -> SqlResult<bool> {
+    lock_subscriptions(s)?;
+    lock_one(s, id, lock::ACCESS_SHARE)?;
+    with_snapshot(s, |s| {
+        let missing = || SqlError::internal(format!("cache lookup failed for subscription {id}"));
+        let mut of = get(s, id)?.ok_or_else(missing)?;
+        let changes = change(&mut of);
+        if changes {
+            update(s, &of)?;
+        }
+        Ok(changes)
+    })
+}
+
+/// Leaves a subscription disabled: `DisableSubscription`.
+pub(crate) fn disable(s: &mut Session, id: Oid) -> SqlResult<()> {
+    change(s, id, |of| std::mem::replace(&mut of.subenabled, false)).map(drop)
+}
+
+/// Notes whether a subscription takes prepared transactions: `UpdateTwoPhaseState`.
+pub(crate) fn set_two_phase(s: &mut Session, id: Oid, state: u8) -> SqlResult<()> {
+    change(s, id, |of| std::mem::replace(&mut of.subtwophasestate, state) != state).map(drop)
+}
+
+/// Forgets the transaction that a subscription skips, if it is still this one.
+pub(crate) fn clear_skip(s: &mut Session, id: Oid, skip: i64) -> SqlResult<bool> {
+    change(s, id, |of| {
+        let is_it = of.subskiplsn == skip;
+        if is_it {
+            of.subskiplsn = 0;
+        }
+        is_it
+    })
+}
+
+/// The state of a table of a subscription and its place, 0 if it is not of it.
+pub(crate) fn place_of(s: &mut Session, id: Oid, relation: Oid) -> SqlResult<(u8, Lsn)> {
+    let of = state_of(s, id, relation)?;
+    Ok(of.map_or((0, 0), |of| (of.srsubstate, of.srsublsn.unwrap_or(0).cast_unsigned())))
+}
+
+/// Whether a subscription has tables and all of them are ready: `AllTablesyncsReady`.
+pub(crate) fn are_ready(s: &mut Session, id: Oid) -> SqlResult<bool> {
+    let all = relations(s, id, Wanted::Tables, false)?;
+    Ok(!all.is_empty() && all.iter().all(|of| of.srsubstate == READY))
 }
 
 /// Some names one after another, to be written in a statement: `GetPublicationsStr`.
@@ -67,7 +143,7 @@ fn missing(name: &str) -> SqlError {
 /// Writes a subscription that changed.
 pub(crate) fn update(s: &mut Session, to: &PgSubscription) -> SqlResult<()> {
     let catalog = s.catalog();
-    catalog.update(s, PgSubscription::CATALOG, to.row())
+    with_snapshot(s, |s| catalog.update(s, PgSubscription::CATALOG, to.row()))
 }
 
 /// Whether what a subscription connects with has to be proved with a password.
@@ -210,7 +286,7 @@ pub(crate) fn set_state(
     };
     let row = PgSubscriptionRel { srsubstate: state, srsublsn: at_place(at), ..row };
     let catalog = s.catalog();
-    catalog.update(s, PgSubscriptionRel::CATALOG, row.row())
+    with_snapshot(s, |s| catalog.update(s, PgSubscriptionRel::CATALOG, row.row()))
 }
 
 /// Which relations of a subscription are wanted.

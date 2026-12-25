@@ -210,6 +210,12 @@ fn contents(s: &mut Session, e: &TypeCache) -> SqlResult<Contents> {
         _ => {}
     }
     let base = get_base_type(s, type_oid)?;
+    if base != type_oid
+        && matches!(s.type_info(base)?.kind, t::TYPTYPE_RANGE | t::TYPTYPE_MULTIRANGE)
+    {
+        // Only the range itself knows how its bounds are hashed.
+        return Ok(Contents { equality: true, compare: true, ..Contents::NONE });
+    }
     match base {
         // The columns of a row are not known until there is one, and neither are the bounds of any range.
         t::RECORDOID | t::ANYRANGEOID | t::ANYMULTIRANGEOID => {

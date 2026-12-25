@@ -199,7 +199,7 @@ fn a_condition_that_compares_otherwise_than_the_groups_waits_for_them() {
         clause.eqop = eqop;
         let quals = vec![query.having_qual.take().unwrap()];
         query.having_qual = Some(Node::List(quals));
-        super::grouping::having_conflicts(&mut one.kit.session, &query, 2).unwrap()
+        super::group_conflicts::having_conflicts(&mut one.kit.session, &query, 2).unwrap()
     };
     assert_eq!(conflicts(&mut one, &query, EQ), [false]);
     // An equality of another family makes other groups.

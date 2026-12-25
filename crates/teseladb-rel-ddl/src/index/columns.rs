@@ -11,7 +11,6 @@ use teseladb_rel_catalog::namespace::{
 use teseladb_rel_catalog::typcache::{default_opclass, is_binary_coercible};
 use teseladb_rel_core::ids::pg_collation::COLLATION_RELATION_ID;
 use teseladb_rel_core::{CacheId, Oid, Session, SqlError, SqlResult, states};
-use teseladb_rel_nodes::hooks::ExpressionFacts;
 use teseladb_rel_nodes::typing::describe;
 use teseladb_rel_nodes::{CompareType, IndexElem, Node, SortByDir, SortByNulls};
 use teseladb_rel_parse::analyze::oper::compatible_operator;
@@ -63,8 +62,7 @@ fn undefined(text: String) -> SqlError {
 
 /// Whether the result of an expression can change, which its functions decide when the planner has looked at it.
 pub(super) fn is_mutable(s: &mut Session, owner: Oid, node: &Node) -> SqlResult<bool> {
-    let mutable = s.slot::<ExpressionFacts>().mutable;
-    as_owner(s, owner, |s| mutable(s, node))
+    as_owner(s, owner, |s| crate::table::is_mutable(s, node))
 }
 
 /// Reads the columns: the first `key` are of the key.

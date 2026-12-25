@@ -4,12 +4,16 @@
 //! password of the credentials file, and on a restart loads the same PKI and keeps one `root`.
 #![cfg(target_os = "linux")]
 
+#[path = "common/blocking_tls.rs"]
+mod blocking_tls;
+#[path = "common/rel_client.rs"]
+mod rel_client;
 mod started;
 
 use started::*;
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -782,8 +786,8 @@ fn the_admin_command_rotates_the_node_certificate() {
 }
 
 /// The administration port of a secure node (013 FR-017): TLS, `/healthz` for anyone, and the
-/// rest for a client certificate whose user has the privileges of `clusterMonitor` (`/metrics`)
-/// or `clusterAdmin` (the commands).
+/// rest for a client certificate whose common name is a role of SQL that may (039 FR-006): a member of `pg_monitor`
+/// reads the metrics and the nodes, and what changes something needs a superuser.
 #[test]
 fn the_administration_port_asks_for_tls_and_roles() {
     use teseladb_server::admin_http::{Method, request, request_with};
@@ -791,19 +795,19 @@ fn the_administration_port_asks_for_tls_and_roles() {
     let d = dir("admin-roles");
     let data = d.0.join("data");
     let log = d.0.join("node.log");
-    let node = start(&data, &log);
+    let (options, sql) = with_sql(&d);
+    let options: Vec<&str> = options.iter().map(String::as_str).collect();
+    let node = start_with(&data, &log, &options);
     let ca_file = data.join(CA_CERT);
     let ca =
         Certificate::from_pem_all(&std::fs::read_to_string(&ca_file).unwrap()).unwrap().remove(0);
     let admin = node.admin.clone();
-    let mut root = root_client(node.port, &ca, &data);
-    let roles = Value::Array(vec![Value::Document(
-        Document::new().with("role", "clusterMonitor").with("db", "admin"),
-    )]);
+    let mut root = rel_client::Client::over(|| sealed(sql, &ca));
+    let mut run_sql = |text: &str| {
+        let answer = root.query(text);
+        assert_eq!(rel_client::state(&answer), None, "{text}: {answer:?}");
+    };
     let subject = "CN=ops,OU=operators,O=teseladb";
-    let r =
-        root.command("$external", Document::new().with("createUser", subject).with("roles", roles));
-    assert!(ok(&r), "{r:?}");
     // Without TLS only `/healthz` answers.
     assert_eq!(request(&admin, Method::Get, "/healthz", b"").unwrap(), (200, Vec::new()));
     assert_eq!(request(&admin, Method::Get, "/metrics", b"").unwrap().0, 401);
@@ -823,16 +827,23 @@ fn the_administration_port_asks_for_tls_and_roles() {
     std::fs::write(&pem_file, pem).unwrap();
     let mut client = teseladb_tls::ClientConfig::new(Trust::anchors(vec![ca.clone()]));
     client.identity = Some(id);
-    let (status, body) =
-        request_with(&admin, Some(Arc::new(client)), Method::Get, "/metrics", b"").unwrap();
+    let client = Arc::new(client);
+    let metrics =
+        || request_with(&admin, Some(client.clone()), Method::Get, "/metrics", b"").unwrap();
+    assert_eq!(metrics().0, 403, "nobody has that name");
+    run_sql("create role ops in role pg_monitor");
+    assert_eq!(metrics().0, 403, "it may not log in");
+    run_sql("alter role ops login");
+    let (status, body) = metrics();
     assert_eq!(status, 200);
-    assert!(String::from_utf8(body).unwrap().contains("teseladb_up 1"));
-    // `clusterMonitor` is not enough for a command.
-    let cli = |extra: &[&str]| {
+    let text = String::from_utf8(body).unwrap();
+    assert!(text.contains("teseladb_up 1"), "{text}");
+    assert!(text.contains("teseladb_sql_connections{database="), "{text}");
+    let cli = |extra: &[&str], words: &[&str]| {
         let args: Vec<String> = ["admin", "--node", &admin]
             .iter()
             .chain(extra)
-            .chain(&["nodes"])
+            .chain(words)
             .map(|s| s.to_string())
             .collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -840,29 +851,28 @@ fn the_administration_port_asks_for_tls_and_roles() {
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     };
     let (pem_arg, ca_arg) = (pem_file.to_str().unwrap(), ca_file.to_str().unwrap());
-    let (code, _, err) = cli(&["--tlsCertificateKeyFile", pem_arg, "--tlsCAFile", ca_arg]);
-    assert_eq!(code, 1);
-    assert_eq!(
-        err,
-        format!(
-            "teseladb admin: $external.{subject} is not authorized: /admin/nodes needs the privileges of clusterAdmin\n"
-        )
-    );
-    let r = root.command(
-        "$external",
-        Document::new().with("grantRolesToUser", subject).with(
-            "roles",
-            Value::Array(vec![Value::Document(
-                Document::new().with("role", "clusterAdmin").with("db", "admin"),
-            )]),
-        ),
-    );
-    assert!(ok(&r), "{r:?}");
-    let (code, out, err) = cli(&["--tlsCertificateKeyFile", pem_arg, "--tlsCAFile", ca_arg]);
+    let own = ["--tlsCertificateKeyFile", pem_arg, "--tlsCAFile", ca_arg];
+    let (code, out, err) = cli(&own, &["nodes"]);
+    assert!(code == 0 && !out.is_empty(), "{err}");
+    // `pg_monitor` is not enough to change something.
+    let (code, _, err) = cli(&own, &["token", "create"]);
+    let refused =
+        format!("teseladb admin: {subject} is not authorized: /admin/tokens needs a superuser\n");
+    assert_eq!((code, err), (1, refused));
+    let out_dir = d.0.join("backup");
+    let back_up = ["backup", "--out", out_dir.to_str().unwrap()];
+    assert_eq!(cli(&own, &back_up).0, 1);
+    run_sql("grant pg_read_all_data, pg_checkpoint to ops");
+    let (code, _, err) = cli(&own, &back_up);
     assert_eq!(code, 0, "{err}");
-    assert!(!out.is_empty());
+    run_sql("alter role ops superuser");
+    let (code, out, err) = cli(&own, &["token", "create"]);
+    assert!(code == 0 && !out.is_empty(), "{err}");
+    // Who did it is in the log.
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains("A backup begins") && text.contains(subject), "{text}");
     // A certificate file without its CA file, and files that do not read, stop the command.
-    let (code, _, err) = cli(&["--tlsCertificateKeyFile", pem_arg]);
+    let (code, _, err) = cli(&["--tlsCertificateKeyFile", pem_arg], &["nodes"]);
     assert_eq!(
         (code, err.as_str()),
         (1, "teseladb admin: --tlsCertificateKeyFile needs --tlsCAFile\n")
@@ -875,14 +885,14 @@ fn the_administration_port_asks_for_tls_and_roles() {
         ["--tlsCertificateKeyFile", ca_arg, "--tlsCAFile", ca_arg],
         ["--tlsCertificateKeyFile", pem_arg, "--tlsCAFile", pem_arg.trim_end_matches(".pem")],
     ] {
-        let (code, _, err) = cli(&args);
+        let (code, _, err) = cli(&args, &["nodes"]);
         assert_eq!(code, 1, "{args:?}: {err}");
     }
     // A data directory whose PKI does not load.
     let broken = d.0.join("broken");
     std::fs::create_dir_all(broken.join("pki")).unwrap();
     std::fs::write(broken.join(CA_CERT), "garbage").unwrap();
-    let (code, _, err) = cli(&["--dbpath", broken.to_str().unwrap()]);
+    let (code, _, err) = cli(&["--dbpath", broken.to_str().unwrap()], &["nodes"]);
     assert_eq!(code, 1, "{err}");
     drop(node);
 }
@@ -918,7 +928,9 @@ fn secrets_stay_out_of_the_log_the_diagnostics_and_the_metrics() {
     let d = dir("secrets");
     let data = d.0.join("data");
     let log = d.0.join("node.log");
-    let node = start(&data, &log);
+    let (options, sql) = with_sql(&d);
+    let options: Vec<&str> = options.iter().map(String::as_str).collect();
+    let node = start_with(&data, &log, &options);
     let ca = Certificate::from_pem_all(&std::fs::read_to_string(data.join(CA_CERT)).unwrap())
         .unwrap()
         .remove(0);
@@ -950,15 +962,11 @@ fn secrets_stay_out_of_the_log_the_diagnostics_and_the_metrics() {
     let r = root.command("admin", Document::new().with("getLog", "global"));
     assert!(ok(&r), "{r:?}");
     seen.push_str(&format!("{r:?}\n"));
-    // The metrics, read by an operator with `clusterMonitor`.
+    // The metrics, read by a member of `pg_monitor`, whose password is not there either.
     let admin = node.admin.clone();
-    let roles = Value::Array(vec![Value::Document(
-        Document::new().with("role", "clusterMonitor").with("db", "admin"),
-    )]);
-    let subject = "CN=ops,OU=operators,O=teseladb";
-    let r =
-        root.command("$external", Document::new().with("createUser", subject).with("roles", roles));
-    assert!(ok(&r), "{r:?}");
+    let mut session = rel_client::Client::over(|| sealed(sql, &ca));
+    let made = "create role ops login password 'role-pw-0123456789' in role pg_monitor";
+    assert_eq!(rel_client::state(&session.query(made)), None);
     let name: [(&[u8], &str); 3] = [
         (oid::ORGANIZATION, "teseladb"),
         (oid::ORGANIZATIONAL_UNIT, "operators"),
@@ -973,7 +981,7 @@ fn secrets_stay_out_of_the_log_the_diagnostics_and_the_metrics() {
     drop((c, root, node));
     seen.push_str(&std::fs::read_to_string(&log).unwrap());
     let mut secrets = data_secrets(&data);
-    for p in [PASSWORD, "wrong-pw-9876543210", "new-pw-0123456789"] {
+    for p in [PASSWORD, "wrong-pw-9876543210", "new-pw-0123456789", "role-pw-0123456789"] {
         secrets.push(("a user's password".to_owned(), p.to_owned()));
     }
     for (name, value) in &secrets {
@@ -983,6 +991,62 @@ fn secrets_stay_out_of_the_log_the_diagnostics_and_the_metrics() {
             "{name} is in the log, the diagnostics or the metrics"
         );
     }
+}
+
+/// The options of a node whose port of SQL lets in who comes from this machine, and the address of that port.
+fn with_sql(d: &Dir) -> (Vec<String>, SocketAddr) {
+    let rules = d.0.join("hba.conf");
+    std::fs::write(&rules, "host all all 127.0.0.1/32 trust\n").unwrap();
+    // The port 0 closes it: one that is free now.
+    let at = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let port = at.port().to_string();
+    let options = ["--sql-port", &port, "--sql-hba-file", rules.to_str().unwrap()];
+    (options.map(str::to_owned).to_vec(), at)
+}
+
+/// A connection under TLS read and written as a socket.
+struct Sealed {
+    stream: blocking_tls::TlsStream,
+    /// What came and was not read.
+    came: Vec<u8>,
+}
+
+impl Read for Sealed {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        if self.came.is_empty() {
+            self.came = self.stream.recv().map_err(std::io::Error::other)?;
+        }
+        let n = self.came.len().min(to.len());
+        to[..n].copy_from_slice(&self.came[..n]);
+        self.came.drain(..n);
+        Ok(n)
+    }
+}
+
+impl Write for Sealed {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.stream.send(bytes).map_err(std::io::Error::other)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A connection to the port of SQL that asks for TLS and trusts the node's CA.
+fn sealed(at: SocketAddr, ca: &Certificate) -> Box<dyn rel_client::Wire> {
+    let mut socket = TcpStream::connect(at).unwrap();
+    socket.set_read_timeout(Some(rel_client::MADE)).unwrap();
+    let mut asks = Vec::new();
+    teseladb_sqlwire::messages::Initial::SslRequest.write(&mut asks);
+    socket.write_all(&asks).unwrap();
+    let mut answer = [0];
+    socket.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer, b"S");
+    let trust = teseladb_tls::ClientConfig::new(Trust::anchors(vec![ca.clone()]));
+    let stream = blocking_tls::TlsStream::client(socket, Arc::new(trust), "localhost").unwrap();
+    Box::new(Sealed { stream, came: Vec::new() })
 }
 
 fn start(data: &Path, log: &Path) -> Started {

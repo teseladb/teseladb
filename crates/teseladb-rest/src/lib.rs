@@ -11,6 +11,7 @@
 //! - [`txn`]: `POST /transactions` as a transaction of 008 with its retries (FR-009).
 //! - [`openapi`]: the OpenAPI 3.1 document of the route table (FR-014).
 //! - [`sql`]: `POST /v1/sql` and its reply in JSON or in the Arrow stream (025 FR-073, FR-074).
+//! - [`statement`]: what a session of SQL is asked and answers (036 FR-013).
 //! - [`embeddings`]: `POST /v1/embeddings` with a model of the catalog (026 FR-099).
 #![cfg_attr(coverage, feature(coverage_attribute))]
 #![forbid(unsafe_code)]
@@ -26,6 +27,7 @@ pub mod openapi;
 pub mod problem;
 pub mod routes;
 pub mod sql;
+pub mod statement;
 pub mod txn;
 
 #[cfg(test)]

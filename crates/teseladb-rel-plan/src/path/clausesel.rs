@@ -1,6 +1,8 @@
 //! Translated from optimizer/path/clausesel.c of the reference (see NOTICE), and `scalararraysel` and `rowcomparesel` of
 //! utils/adt/selfuncs.c: what part of the rows some conditions keep.
 
+use std::collections::BTreeSet;
+
 use teseladb_rel_core::array::Array;
 use teseladb_rel_core::functions::{
     F_EQJOINSEL, F_EQSEL, F_NEQJOINSEL, F_NEQSEL, F_SCALARGESEL, F_SCALARGTSEL, F_SCALARLESEL,
@@ -9,9 +11,10 @@ use teseladb_rel_core::functions::{
 use teseladb_rel_core::ids::pg_proc::PROSUPPORT;
 use teseladb_rel_core::{Oid, SqlError, SqlResult};
 use teseladb_rel_nodes::{
-    BoolExprType, CaseTestExpr, JoinType, Node, NullTestType, ScalarArrayOpExpr,
+    BoolExprType, CaseTestExpr, JoinType, Node, NullTestType, RTEKind, ScalarArrayOpExpr,
 };
 
+use super::extended_sel::{extended_selectivity, single_rel};
 use crate::info::clause::{OrClause, SpecialJoinInfo};
 use crate::info::{Planner, RinfoId, RootId, Seen};
 use crate::selfuncs::array::{base_element_type, scalararraysel_containment};
@@ -40,17 +43,19 @@ pub struct Within<'a> {
     pub jointype: JoinType,
     /// The join; `None` for the conditions of one relation.
     pub sjinfo: Option<&'a SpecialJoinInfo>,
+    /// Whether the statistics of several columns together are looked at (`use_extended_stats`).
+    pub extended: bool,
 }
 
 impl Within<'_> {
     /// The conditions of one relation.
     pub const SCAN: Within<'static> =
-        Within { var_relid: 0, jointype: JoinType::JoinInner, sjinfo: None };
+        Within { var_relid: 0, jointype: JoinType::JoinInner, sjinfo: None, extended: true };
 }
 
 /// A condition, with what is known of it or without.
 #[derive(Clone, Debug)]
-enum Condition {
+pub(super) enum Condition {
     Known(RinfoId),
     Plain(Node),
     And(Vec<Condition>),
@@ -143,7 +148,8 @@ fn add_range(ranges: &mut Vec<Range>, of: &Node, is_low: bool, selec: f64) {
     *limit = Some(limit.map_or(selec, |known| known.min(selec)));
 }
 
-fn all_of(
+/// `clauselist_selectivity_ext`.
+pub(super) fn all_of(
     p: &mut Planner<'_>,
     root: RootId,
     conditions: &[Condition],
@@ -152,9 +158,13 @@ fn all_of(
     if let [only] = conditions {
         return condition(p, root, only, within);
     }
-    let mut kept = 1.0;
+    let mut estimated = BTreeSet::new();
+    let mut kept = together(p, root, conditions, within, (&mut estimated, false))?;
     let mut ranges = Vec::new();
-    for one in conditions {
+    for (place, one) in conditions.iter().enumerate() {
+        if estimated.contains(&place) {
+            continue;
+        }
         let selec = condition(p, root, one, within)?;
         match limit(p, root, one)? {
             Some((of, is_low)) => add_range(&mut ranges, &of, is_low, selec),
@@ -168,6 +178,25 @@ fn all_of(
         };
     }
     Ok(kept)
+}
+
+/// What the conditions the statistics of several columns speak of keep, whose places are added to `estimated`.
+fn together(
+    p: &mut Planner<'_>,
+    root: RootId,
+    conditions: &[Condition],
+    within: Within<'_>,
+    (estimated, is_or): (&mut BTreeSet<usize>, bool),
+) -> SqlResult<f64> {
+    let none = if is_or { 0.0 } else { 1.0 };
+    if !within.extended {
+        return Ok(none);
+    }
+    let Some(rel) = single_rel(p, root, conditions)? else { return Ok(none) };
+    if p.st[rel].rtekind != RTEKind::RteRelation || p.st[rel].statlist.is_empty() {
+        return Ok(none);
+    }
+    extended_selectivity(p, root, conditions, (rel, within), (estimated, is_or))
 }
 
 /// The part of the rows between two limits.
@@ -233,7 +262,8 @@ pub fn base_rels(p: &Planner<'_>, root: RootId, node: &Node) -> SqlResult<usize>
     Ok(p.st[root].without_outer_joins(&all).len())
 }
 
-fn condition(
+/// `clause_selectivity_ext`.
+pub(super) fn condition(
     p: &mut Planner<'_>,
     root: RootId,
     of: &Condition,
@@ -243,8 +273,12 @@ fn condition(
         Condition::Plain(node) => one(p, root, node, None, within),
         Condition::And(parts) => all_of(p, root, parts, within),
         Condition::Or(arms) => {
-            let mut kept = 0.0;
-            for arm in arms {
+            let mut estimated = BTreeSet::new();
+            let mut kept = together(p, root, arms, within, (&mut estimated, true))?;
+            for (place, arm) in arms.iter().enumerate() {
+                if estimated.contains(&place) {
+                    continue;
+                }
                 let selec = condition(p, root, arm, within)?;
                 // The two are taken as independent.
                 kept = kept + selec - kept * selec;

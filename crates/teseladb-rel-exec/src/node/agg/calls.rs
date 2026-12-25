@@ -18,7 +18,7 @@ use crate::expr::{Context, Env, Program, oid_list, passes};
 use crate::hash::SameGroup;
 use crate::lookup::{Site, check_execute_as};
 use crate::sets::is_binary_coercible;
-use crate::sort::{SortKeys, Sorter};
+use crate::sort::{Order, Sorter};
 use crate::state::Slot;
 use crate::typing::{describe, expr_type, need, target, type_name};
 
@@ -95,12 +95,13 @@ fn sort_columns(s: &mut Session, clauses: &[Node], args: &[Node]) -> SqlResult<V
     Ok(columns)
 }
 
-fn keys(s: &mut Session, columns: &[SortColumn]) -> SqlResult<SortKeys> {
-    let numbers: Vec<_> = columns.iter().map(|c| c.column).collect();
-    let operators: Vec<_> = columns.iter().map(|c| c.operator).collect();
-    let collations: Vec<_> = columns.iter().map(|c| c.collation).collect();
-    let nulls_first: Vec<_> = columns.iter().map(|c| c.nulls_first).collect();
-    SortKeys::new(s, &numbers, &operators, &collations, &nulls_first)
+fn order(columns: &[SortColumn]) -> Order {
+    Order {
+        columns: columns.iter().map(|c| c.column).collect(),
+        operators: columns.iter().map(|c| c.operator).collect(),
+        collations: columns.iter().map(|c| c.collation).collect(),
+        nulls_first: columns.iter().map(|c| c.nulls_first).collect(),
+    }
 }
 
 struct SetSort(Sorter);
@@ -124,7 +125,7 @@ impl RowSort for SetSort {
 }
 
 fn sort_rows(s: &mut Session, columns: &[SortColumn]) -> SqlResult<Box<dyn RowSort>> {
-    Ok(Box::new(SetSort(Sorter::new(keys(s, columns)?))))
+    Ok(Box::new(SetSort(Sorter::new(order(columns).keys(s)?))))
 }
 
 /// What the catalog says of an aggregate, with what its functions see.
@@ -261,7 +262,7 @@ impl Trans {
         let mut sorts = Vec::new();
         if !columns.is_empty() && !n.aggpresorted {
             for _ in 0..sets {
-                sorts.push(Sorter::new(keys(s, &columns)?));
+                sorts.push(Sorter::by(order(&columns)));
             }
         }
         let distinct = if n.aggdistinct.is_empty() || columns.is_empty() {

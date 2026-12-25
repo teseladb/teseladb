@@ -53,6 +53,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("teseladb.flight.port", Kind::Option(crate::cli::FLIGHT_PORT)),
     ("teseladb.join", Kind::List("join")),
     ("teseladb.nonVoting", Kind::Option(crate::cli::NON_VOTING)),
+    ("teseladb.waitForRestore", Kind::Option(crate::cli::WAIT_FOR_RESTORE)),
     ("teseladb.enrollToken", Kind::Option(crate::cli::ENROLL_TOKEN)),
     ("teseladb.bootstrapDir", Kind::Option(crate::cli::BOOTSTRAP_DIR)),
     ("teseladb.insecure", Kind::Option("insecure")),

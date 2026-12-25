@@ -4,14 +4,17 @@ use std::rc::Rc;
 
 use teseladb_names::rel as names;
 use teseladb_rel_catalog::acl;
+use teseladb_rel_catalog::lsyscache::get_namespace_name;
+use teseladb_rel_catalog::namespace::{by_name, split_identifiers};
 use teseladb_rel_core::extension::SettingChecks;
-use teseladb_rel_core::ids::{pg_am, pg_authid, pg_tablespace};
+use teseladb_rel_core::ids::{pg_am, pg_authid, pg_tablespace, pg_ts_config};
+use teseladb_rel_core::quote::quote_qualified_identifier;
 use teseladb_rel_core::services::Isolation;
 use teseladb_rel_core::{
     CacheId, Datum, Oid, Session, Severity, SqlError, SqlResult, functions, states,
 };
 use teseladb_rel_ddl::tablespace::{of_database, tablespace_oid};
-use teseladb_rel_nodes::{ACL_CREATE, ObjectType};
+use teseladb_rel_nodes::{ACL_CREATE, Node, ObjectType};
 
 use super::state::{self, Extra};
 use super::table::{Choice, Kind, Source, Variable};
@@ -131,14 +134,14 @@ pub(super) fn check(s: &mut Session, v: &Variable, given: Rc<str>, source: Sourc
                  \"log_planner_stats\", or \"log_executor_stats\" is true.",
             ))
         }
-        "search_path" | "local_preload_libraries" | "session_preload_libraries" => {
+        "search_path"
+        | "local_preload_libraries"
+        | "output_plugin_libraries"
+        | "session_preload_libraries" => {
             list(v, &given)?;
             same(given)
         }
-        "log_min_messages" => {
-            log_levels(v, &given)?;
-            same(given)
-        }
+        "log_min_messages" => same(Rc::from(log_levels(v, &given)?)),
         "max_stack_depth" => {
             let most = s.deepest_stack().unwrap_or(usize::MAX);
             if given.parse::<usize>().is_ok_and(|kilobytes| kilobytes > most) {
@@ -151,6 +154,7 @@ pub(super) fn check(s: &mut Session, v: &Variable, given: Rc<str>, source: Sourc
         }
         "createrole_self_grant" => words(v, given, &["set", "inherit"]),
         "restrict_nonsystem_relation_kind" => words(v, given, &["view", "foreign-table"]),
+        "default_text_search_config" => search_config(s, v, given, source),
         "default_table_access_method" => {
             named(s, v, given, is_table_method, "Table access method", source)
         }
@@ -355,8 +359,33 @@ pub(crate) fn clean_ascii(text: &str) -> String {
     clean
 }
 
-/// The levels of the log of each kind of process. A node has one kind for its sessions.
-fn log_levels(v: &Variable, given: &str) -> SqlResult<()> {
+/// A configuration of text search, whose name is kept with its schema: `check_default_text_search_config`.
+fn search_config(s: &mut Session, v: &Variable, given: Rc<str>, source: Source) -> Checked {
+    if s.txn().depth(s) == 0 || !s.database.is_valid() {
+        return Ok((Some(given), Extra::None));
+    }
+    let names = split_identifiers(&given, '.').unwrap_or_default();
+    let names: Vec<Node> = names.into_iter().map(Node::string).collect();
+    let catalog = pg_ts_config::TSCONFIG_RELATION_ID;
+    let oid = if names.is_empty() { Oid::INVALID } else { by_name(s, catalog, &names, true)? };
+    if !oid.is_valid() {
+        if source != Source::Test {
+            return Err(value::wrong(v, &given));
+        }
+        missing(s, "text search configuration", &given);
+        return Ok((Some(given), Extra::None));
+    }
+    let row = s.lookup(CacheId::Tsconfigoid, &[oid.into()])?.ok_or_else(|| {
+        SqlError::internal(format!("cache lookup failed for text search configuration {oid}"))
+    })?;
+    let schema = get_namespace_name(s, row.oid(pg_ts_config::CFGNAMESPACE)?)?;
+    let name = row.need(pg_ts_config::CFGNAME)?.as_str()?;
+    let whole = quote_qualified_identifier(s, schema.as_deref(), name);
+    Ok((Some(Rc::from(whole)), Extra::None))
+}
+
+/// The levels of the log of each kind of process, in their order. A node has one kind for its sessions.
+fn log_levels(v: &Variable, given: &str) -> SqlResult<String> {
     let is_level = |word: &str| {
         let levels: &[Choice] = match state::known("log_min_error_statement").map(|v| v.kind) {
             Some(Kind::Enum(_, levels)) => levels,
@@ -367,12 +396,13 @@ fn log_levels(v: &Variable, given: &str) -> SqlResult<()> {
     let fail = |detail: String| Err(value::wrong(v, given).detail(detail));
     let mut default = false;
     let mut seen = Vec::new();
-    for word in list(v, given)? {
+    let mut words = list(v, given)?;
+    for word in &words {
         match word.split_once(':') {
             None if default => {
                 return fail("Redundant specification of default log level.".to_owned());
             }
-            None if !is_level(&word) => {
+            None if !is_level(word) => {
                 return fail(format!("Unrecognized log level: \"{word}\"."));
             }
             None => default = true,
@@ -392,7 +422,12 @@ fn log_levels(v: &Variable, given: &str) -> SqlResult<()> {
             Some((kind, _)) => seen.push(kind.to_owned()),
         }
     }
-    if default { Ok(()) } else { fail("Default log level was not defined.".to_owned()) }
+    if !default {
+        return fail("Default log level was not defined.".to_owned());
+    }
+    // The level of the rest goes first.
+    words.sort_by(|a, b| (a.contains(':'), a).cmp(&(b.contains(':'), b)));
+    Ok(words.join(", "))
 }
 
 /// The kinds of processes the reference has, which `log_min_messages` can name.

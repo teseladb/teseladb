@@ -22,10 +22,6 @@ use crate::statements::Client;
 
 /// What is written in the files instead of the name of the wrapper.
 const WRAPPER: &str = "@wrapper@";
-/// How much larger a small table is here than in the files of the reference. With 1,000 rows of three integers it is seven
-/// times, and with 1,000 rows of the table most of these statements read, four. The planner is asked over sizes like those
-/// that the answers were given with: the plans of both can only be compared so.
-const LARGER: u64 = 6;
 
 /// The other side of a wire: a session that starts when the client says who it is.
 struct Far {
@@ -196,7 +192,6 @@ impl Files for Loop {
 /// A client whose session can open connections to its own node, and the network they go by.
 fn client() -> (Client, Loop) {
     let node = Client::new();
-    node.cluster.tell_smaller(LARGER);
     let net = Loop { node: Rc::new(node), ends: Rc::default() };
     (net.client(), net)
 }

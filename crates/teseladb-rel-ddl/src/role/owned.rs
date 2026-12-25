@@ -5,11 +5,12 @@ use teseladb_rel_catalog::acl::{
     check_can_set_role, has_createdb_privilege, has_privs_of_role, role_name, rolespec_oid,
 };
 use teseladb_rel_catalog::dependency::{
-    Deletion, SharedType, drop_objects, is_pinned, shared_rows_on,
+    Deletion, SharedType, drop_objects, is_pinned, lock_to_drop, shared_rows_on, unlock_to_drop,
 };
 use teseladb_rel_catalog::describe::description;
 use teseladb_rel_catalog::forms::*;
 use teseladb_rel_catalog::object::ObjectAddress;
+use teseladb_rel_catalog::object::address::lock_object;
 use teseladb_rel_catalog::{increment, lock};
 use teseladb_rel_core::ids::pg_largeobject;
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult, states};
@@ -67,6 +68,24 @@ fn dependents(
     Ok(out)
 }
 
+/// Whether an object still depends on a role.
+fn depends(s: &mut Session, role: Oid, of: ObjectAddress, how: SharedType) -> SqlResult<bool> {
+    Ok(shared_rows_on(s, ROLES, role)?.iter().any(|row| {
+        (row.classid, row.objid, row.objsubid) == (of.catalog, of.object, of.sub)
+            && SharedType::of(row.deptype) == Some(how)
+    }))
+}
+
+/// Locks an object that is to go. False if it no longer depends on the role: another transaction dropped or changed it.
+fn lock_owned(s: &mut Session, role: Oid, of: ObjectAddress, how: SharedType) -> SqlResult<bool> {
+    lock_to_drop(s, of, Deletion::default())?;
+    let is_there = depends(s, role, of, how)?;
+    if !is_there {
+        unlock_to_drop(s, of);
+    }
+    Ok(is_there)
+}
+
 /// `DROP OWNED`: what the roles own goes, and also the privileges they were given.
 pub(crate) fn drop_owned(s: &mut Session, stmt: &DropOwnedStmt) -> SqlResult<()> {
     let mut gone = Vec::new();
@@ -76,15 +95,23 @@ pub(crate) fn drop_owned(s: &mut Session, stmt: &DropOwnedStmt) -> SqlResult<()>
             let membership = of.catalog == PgAuthMembers::CATALOG;
             match how {
                 SharedType::Policy => {
-                    if !policy::remove_role(s, role, of.object)? {
+                    if !policy::remove_role(s, role, of.object)? && lock_owned(s, role, of, how)? {
                         gone.push(of);
                     }
                 }
                 SharedType::Acl if !membership => {
+                    if of.catalog == PgTablespace::CATALOG {
+                        lock_object(s, of, lock::ACCESS_SHARE)?;
+                        if !depends(s, role, of, how)? {
+                            s.txn().unlock_table(s, of.object, lock::ACCESS_SHARE);
+                            continue;
+                        }
+                    }
                     acl::remove_role(s, role, of.catalog, of.object)?;
                 }
                 SharedType::Acl | SharedType::Owner => {
-                    if membership || !teseladb_rel_catalog::dependency::is_shared(of.catalog) {
+                    let is_local = !teseladb_rel_catalog::dependency::is_shared(of.catalog);
+                    if (membership || is_local) && lock_owned(s, role, of, how)? {
                         gone.push(of);
                     }
                 }

@@ -77,6 +77,7 @@ impl ReplicaWriter {
             return Ok(Applied::Skipped);
         }
         self.check(s, &mut new, false)?;
+        self.writer.targets[TABLE].check_overlaps(s, &new.row)?;
         let id = loop {
             s.check()?;
             match s.store().insert(s, &rel, &new.row, None)? {
@@ -122,6 +123,7 @@ impl ReplicaWriter {
             return Ok(Applied::Skipped);
         }
         self.check(s, &mut new, true)?;
+        self.writer.targets[TABLE].check_overlaps(s, &new.row)?;
         let id = loop {
             s.check()?;
             match s.store().update(s, &rel, &old.id, &new.row, WaitPolicy::Block)? {

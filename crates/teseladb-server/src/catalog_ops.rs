@@ -75,11 +75,8 @@ pub enum CatalogReq {
     Security(Group0Command),
     /// The documents of a collection of `config` generated from this node's copy (007).
     Config(String),
-    /// The catalog and the index definitions of this node's copy, encoded as
-    /// `RestoreCatalog` carries them, for a backup (007 FR-021).
-    /// At a mark (`Some`), the catalog of that mark (007 FR-021), refused with `InvalidOptions`
-    /// when the history of the catalog's changes no longer reaches it.
-    Dump(Option<teseladb_hlc::Hlc>),
+    /// What a backup or a restore takes of this node's copy (039 FR-006): [`CatalogAnswer::Backup`].
+    Backup,
     /// The tenants of this node's copy (007 FR-025).
     Tenants,
     /// The catalog changes of this node's copy above a mark (014 FR-014).
@@ -128,8 +125,10 @@ pub enum CatalogAnswer {
     SearchIndexes(Vec<teseladb_meta::indexes::SearchIndexEntry>),
     /// Documents of users or roles.
     Principals(Vec<Vec<u8>>),
-    /// The catalog and the index definitions, encoded (`CatalogReq::Dump`).
+    /// The archive keys, encoded (`CatalogReq::ArchiveKeys`).
     Dump(Vec<u8>),
+    /// What a backup or a restore takes of Group 0 (`CatalogReq::Backup`).
+    Backup(Box<crate::backup::Group0Part>),
     /// Documents of a generated collection of `config`, in BSON.
     Documents(Vec<Vec<u8>>),
     /// The tenants, by number, with their names and states, and whether every node reads the

@@ -7,8 +7,11 @@ use teseladb_rel_catalog::lease::{Leases, MemoryHost};
 use teseladb_rel_catalog::namespace::create;
 use teseladb_rel_catalog::syscache::RelCatalog;
 use teseladb_rel_core::Services;
-use teseladb_rel_nodes::{RTEKind, RangeTblEntry, ResultPlan};
-use teseladb_rel_testkit::Kit;
+use teseladb_rel_nodes::{
+    CommonTableExpr, DeallocateStmt, ExplainStmt, Query, RTEKind, RangeTblEntry, ResultPlan,
+    SubLink, TargetEntry,
+};
+use teseladb_rel_testkit::{Kit, TableLocks};
 
 use super::*;
 
@@ -143,4 +146,78 @@ fn a_kept_plan_may_be_of_a_role_of_a_transaction_or_of_no_table() {
     for other in [own, passing, stmt(1.0, 1), utility()] {
         assert!(!is_simple(&[stmt(1.0, 0), other]));
     }
+}
+
+fn from(entries: Vec<RangeTblEntry>) -> Query {
+    Query { rtable: entries.into_iter().map(Into::into).collect(), ..Query::default() }
+}
+
+fn table(oid: u32, mode: i32) -> RangeTblEntry {
+    RangeTblEntry {
+        rtekind: RTEKind::RteRelation,
+        relid: Oid(oid),
+        rellockmode: mode,
+        ..RangeTblEntry::default()
+    }
+}
+
+#[test]
+fn the_locks_of_the_queries_are_those_of_every_table_they_have() {
+    // A view, whose subquery has its own table, and a subquery that is not of one.
+    let view = RangeTblEntry {
+        rtekind: RTEKind::RteSubquery,
+        subquery: Some(Box::new(from(vec![table(2, 1)]))),
+        ..table(1, 1)
+    };
+    let below = RangeTblEntry { relid: Oid(0), subquery: view.subquery.clone(), ..view.clone() };
+    let values = RangeTblEntry { rtekind: RTEKind::RteValues, ..table(9, 1) };
+    let with = CommonTableExpr {
+        ctequery: Some(from(vec![table(4, 3)]).into()),
+        ..CommonTableExpr::default()
+    };
+    let deeper = Query { has_sub_links: true, ..from(vec![table(5, 2)]) };
+    let link = |query: Query| SubLink { subselect: Some(query.into()), ..SubLink::default() };
+    let target = |node: Node| TargetEntry { expr: Some(node), ..TargetEntry::default() };
+    let deeper =
+        Query { target_list: vec![target(link(from(vec![table(6, 1)])).into()).into()], ..deeper };
+    let query = Query {
+        cte_list: vec![with.into()],
+        target_list: vec![target(link(deeper).into()).into()],
+        has_sub_links: true,
+        ..from(vec![table(3, 3), view, below, values])
+    };
+    let all = [(3, 3), (1, 1), (2, 1), (2, 1), (4, 3), (5, 2), (6, 1)].map(|(t, m)| (Oid(t), m));
+    assert_eq!(locks::of_queries(from_ref(&query)), all);
+    // A command has those of its query, and another one has none.
+    let explain = ExplainStmt { query: Some(query.into()), ..ExplainStmt::default() };
+    let command = |node: Node| Query {
+        command_type: CmdType::CmdUtility,
+        utility_stmt: Some(node),
+        ..Query::default()
+    };
+    assert_eq!(locks::of_queries(&[command(explain.into())]), all);
+    assert!(locks::of_queries(&[command(DeallocateStmt::default().into())]).is_empty());
+}
+
+#[test]
+fn a_plan_that_is_not_good_any_more_keeps_no_lock() {
+    let mut kit = whole();
+    let s = &mut kit.session;
+    let plan = Rc::new(PlannedStmt {
+        rtable: vec![table(1, 1).into(), table(2, 3).into()],
+        ..PlannedStmt::default()
+    });
+    let locks = locks::of_plans(&[plan, utility()]);
+    assert_eq!(locks, [(Oid(1), 1), (Oid(2), 3)]);
+    let stamp = Stamp::now(s).unwrap();
+    assert!(locks::hold(s, &locks, &stamp, false).unwrap());
+    assert_eq!(s.slot::<TableLocks>().held, locks);
+    s.slot::<TableLocks>().held.clear();
+    let owner = s.user;
+    create(s, "a", owner).unwrap();
+    increment(s).unwrap();
+    assert!(!locks::hold(s, &locks, &stamp, false).unwrap());
+    assert!(s.slot::<TableLocks>().held.is_empty());
+    // With no table there is nothing to wait for.
+    assert!(locks::hold(s, &[], &stamp, false).unwrap());
 }

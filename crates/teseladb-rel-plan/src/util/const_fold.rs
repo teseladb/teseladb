@@ -48,6 +48,14 @@ pub fn estimate_expression_value(
     Fold { s, root: None, params, estimate: true, active: Vec::new(), case_value: None }.fold(node)
 }
 
+/// `contain_mutable_functions_after_planning`: whether the result of an expression can change with the same input, once the
+/// defaults of its functions and the body of those that are a query are in it. A function of any type says the worst it can
+/// be, and its body for the types of a call can be better.
+pub fn mutable_after_planning(s: &mut Session, node: &Node) -> SqlResult<bool> {
+    let planned = eval_const_expressions(s, None, None, node.clone())?;
+    contain_mutable_functions(s, &planned)
+}
+
 pub(super) struct Fold<'a, 'r> {
     pub(super) s: &'a mut Session,
     pub(super) root: Option<&'a mut (dyn FoldRoot + 'r)>,

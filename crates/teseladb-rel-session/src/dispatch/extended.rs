@@ -228,6 +228,7 @@ pub(super) fn execute(s: &mut Session, mut body: Body<'_>) -> SqlResult<()> {
         s.slot::<State>().pipelining = true;
         channel.unlimit_statement();
     }
+    crate::stat::meter::completed(s, portal.tag);
     let text = done.unwrap_or_else(|| Completion::new(portal.tag, 0)).text();
     channel.write(s, |out| out::command_complete(out, &text))
 }

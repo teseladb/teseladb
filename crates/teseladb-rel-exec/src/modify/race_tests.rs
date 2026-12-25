@@ -4,7 +4,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use teseladb_rel_core::services::{
-    Isolation, Placement, RowId, RowLock, RowScan, ScanSpec, StoredRow, WaitPolicy, WriteOutcome,
+    Built, Isolation, Placement, RowId, RowLock, RowScan, ScanSpec, StoredRow, WaitPolicy,
+    WriteOutcome,
 };
 use teseladb_rel_core::{Oid, Relation, Row, Services, Session, SqlResult, Store, states};
 use teseladb_rel_nodes::{
@@ -172,7 +173,7 @@ impl Store for Racing {
     fn truncate(&self, s: &mut Session, rel: &Rel) -> SqlResult<()> {
         self.inner.truncate(s, rel)
     }
-    fn build_index(&self, s: &mut Session, table: &Rel, index: &Rel) -> SqlResult<()> {
+    fn build_index(&self, s: &mut Session, table: &Rel, index: &Rel) -> SqlResult<Option<Built>> {
         self.inner.build_index(s, table, index)
     }
     fn placement(&self, s: &mut Session, rel: &Rel) -> SqlResult<Placement> {

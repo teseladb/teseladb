@@ -97,7 +97,7 @@ impl Rules {
         let mut checks = Vec::with_capacity(table.checks.len());
         for check in &table.checks {
             let condition = expand(s, &relation, check.condition.clone())?;
-            checks.push((check.name.clone(), ready(s, condition)?));
+            checks.push((check.name.clone(), ready(s, condition, relation.oid)?));
         }
         let mut not_null = Vec::new();
         if all || table.verify_not_null {
@@ -116,7 +116,7 @@ impl Rules {
                         SqlError::internal("a generated column has no expression")
                     })?;
                     let expr = expand(s, &relation, expr)?;
-                    Some(ready(s, expr)?)
+                    Some(ready(s, expr, relation.oid)?)
                 } else {
                     None
                 };

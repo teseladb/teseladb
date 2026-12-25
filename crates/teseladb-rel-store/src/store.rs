@@ -5,8 +5,8 @@ use std::rc::Rc;
 use teseladb_rel_core::columns::ColumnScan;
 use teseladb_rel_core::pushed::{Call, Filter, GroupScan};
 use teseladb_rel_core::services::{
-    Placement, RowId, RowLock, RowScan, SampleSpec, ScanSpec, StoredRow, TempFile, WaitPolicy,
-    WriteOutcome,
+    Built, Placement, RowId, RowLock, RowScan, SampleSpec, ScanSpec, StoredRow, TempFile,
+    WaitPolicy, WriteOutcome,
 };
 use teseladb_rel_core::{Datum, Oid, Relation, Row, Session, SqlError, SqlResult, Store};
 
@@ -266,7 +266,7 @@ impl Store for RelStore {
         s: &mut Session,
         table: &Rc<Relation>,
         index: &Rc<Relation>,
-    ) -> SqlResult<()> {
+    ) -> SqlResult<Option<Built>> {
         self.counted(s, |s| {
             let writer = self.writer(s, table)?;
             build::index(&self.source, s, &writer, index)

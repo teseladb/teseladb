@@ -2,7 +2,9 @@
 
 use std::rc::Rc;
 
-use teseladb_rel_session::node::shared::{alter_settings, appear, settings, there_until};
+use teseladb_rel_session::node::shared::{
+    alter_settings, appear, first_there, settings, there_until,
+};
 use teseladb_rel_txn::port::Cluster;
 
 use crate::ROOT;
@@ -35,6 +37,10 @@ fn a_node_is_there_until_it_says_or_goes() {
     appear(&cluster, ROOT, 2, Some(-7)).unwrap();
     appear(&cluster, ROOT, 1, Some(9)).unwrap();
     assert_eq!((until(1), until(2), until(3)), (Some(9), Some(-7), None));
+    // The first is of those whose time is not over.
+    let first = |now| first_there(&cluster, ROOT, now).unwrap();
+    assert_eq!((first(-8), first(8), first(9)), (Some(1), Some(1), None));
     appear(&cluster, ROOT, 1, None).unwrap();
     assert_eq!((until(1), until(2)), (None, Some(-7)));
+    assert_eq!((first(-8), first(-7)), (Some(2), None));
 }

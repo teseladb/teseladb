@@ -2,6 +2,7 @@
 
 use teseladb_rel_core::ids::{pg_proc, pg_type as t};
 use teseladb_rel_core::record::{bless, layouts, row_type};
+use teseladb_rel_core::subscript::SubscriptCall;
 use teseladb_rel_core::{CacheId, Datum, Oid, Session, SqlError, SqlResult, functions, states};
 use teseladb_rel_nodes::{
     ArrayCoerceExpr, ArrayExpr, CaseExpr, FieldStore, JsonConstructorType, JsonExprOp, Node,
@@ -308,7 +309,7 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// A subscript of a type that is not an array: its functions are those of the crate of the type.
+    /// A subscript of a type that is not an array: the function in `typsubscript` of the type reads and changes its values.
     pub(super) fn document_subscript(
         &mut self,
         s: &mut Session,
@@ -316,23 +317,33 @@ impl Compiler<'_> {
         handler: Oid,
         out: Reg,
     ) -> SqlResult<()> {
-        let source = s.need(CacheId::Procoid, &[handler.into()])?;
-        let (fetch, set) = match source.str(pg_proc::PROSRC)? {
-            "jsonb_subscript_handler" => ("jsonb_get_element", "jsonb_set_element"),
-            "hstore_subscript_handler" => ("hstore_subscript_fetch", "hstore_subscript_assign"),
-            _ => {
-                let name = type_name(s, n.refcontainertype);
-                return Err(SqlError::unsupported(format!(
-                    "type {name} does not support subscripting in this server"
-                )));
-            }
-        };
         let args = std::iter::once(need(n.refexpr.as_ref())?)
             .chain(&n.refassgnexpr)
             .chain(&n.refupperindexpr);
         let args: Vec<Node> = args.cloned().collect();
-        let name = if n.refassgnexpr.is_some() { set } else { fetch };
-        self.unlisted(s, name, &args, n.refrestype, out)
+        let source = s.need(CacheId::Procoid, &[handler.into()])?;
+        if source.str(pg_proc::PROSRC)? == "jsonb_subscript_handler" {
+            let name = match n.refassgnexpr {
+                Some(_) => "jsonb_set_element",
+                None => "jsonb_get_element",
+            };
+            return self.unlisted(s, name, &args, n.refrestype, out);
+        }
+        let mut types = Vec::with_capacity(n.refupperindexpr.len());
+        for subscript in &n.refupperindexpr {
+            types.push(expr_type(s, subscript)?);
+        }
+        let request = SubscriptCall {
+            assign: n.refassgnexpr.is_some(),
+            slice: false,
+            subscripts: Vec::new(),
+            container: n.refcontainertype,
+            element: n.refelemtype,
+            types,
+        };
+        let first = self.arguments(s, &args)?;
+        self.push(Step::TypeSubscript { handler, request: Box::new(request), first, out });
+        Ok(())
     }
 
     /// The call of a function without a row in `pg_proc`.

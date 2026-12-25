@@ -17,6 +17,7 @@ use teseladb_rel_nodes::{CreateSubscriptionStmt, RangeVar};
 use teseladb_rel_txn::xact::block::prevent_in_transaction_block;
 
 use super::options::{self, ORIGIN_ANY};
+use super::publisher::SlotSnapshot;
 use super::publisher::{self, Origins, Published, Publisher};
 use super::*;
 use crate::logical::{origin, workers};
@@ -69,7 +70,7 @@ pub(super) fn target(s: &mut Session, of: &Published) -> SqlResult<Oid> {
 }
 
 /// The key of what is counted of a subscription.
-pub(super) fn counted(id: Oid) -> Key {
+pub(crate) fn counted(id: Oid) -> Key {
     Key { kind: Kind::Subscription, database: Oid::INVALID, object: u64::from(id.0) }
 }
 
@@ -206,7 +207,7 @@ fn begin(
     // With tables to copy, it waits until they are all ready.
     let waits = sub.subtwophasestate == LOGICALREP_TWOPHASE_STATE_PENDING;
     let two_phase = waits && !copies && has_tables;
-    publisher.create_slot(s, &slot, two_phase, sub.subfailover)?;
+    publisher.create_slot(s, &slot, two_phase, sub.subfailover, SlotSnapshot::Nothing)?;
     if two_phase {
         let subtwophasestate = LOGICALREP_TWOPHASE_STATE_ENABLED;
         update(s, &PgSubscription { subtwophasestate, ..sub })?;

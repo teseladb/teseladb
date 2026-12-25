@@ -10,7 +10,9 @@ mod qual;
 use std::cell::Cell;
 use std::rc::Rc;
 
+use teseladb_rel_core::ids::pg_type::OIDOID;
 use teseladb_rel_core::ids::{pg_class, pg_inherits, pg_opclass, pg_partitioned_table as part};
+use teseladb_rel_core::services::{Direction, ScanKey, ScanSpec};
 use teseladb_rel_core::session::oid_vector;
 use teseladb_rel_core::{CacheId, Datum, HashMap, Oid, Row, Session, SqlError, SqlResult, states};
 
@@ -24,6 +26,9 @@ pub use qual::{bound_qual, partition_qual};
 
 use crate::typing::{Typed, describe, type_name};
 use crate::{Node, PartitionBoundSpec, PartitionStrategy, Var, from_text};
+
+/// The strategy of `=` in the families of ordered trees.
+const EQUAL: u16 = 3;
 
 /// `partstrat` of a table partitioned by lists of values, by ranges and by hash.
 pub const PARTITION_STRATEGY_LIST: u8 = PartitionStrategy::PartitionStrategyList as u8;
@@ -243,7 +248,35 @@ pub fn partition_bound(
     }
 }
 
-/// The partitions of a table. Those a concurrent `DETACH` is taking out are left out with `omit_detached`.
+/// Whether the snapshot in use sees that a partition is being taken out by a concurrent `DETACH`. One that does not goes on
+/// reading the partition; without a snapshot nothing is seen.
+pub fn detach_is_seen(s: &mut Session, partition: Oid) -> SqlResult<bool> {
+    if s.txn().active_snapshot(s).is_err() {
+        return Ok(false);
+    }
+    let relation = s.relation(pg_inherits::INHERITS_RELATION_ID)?;
+    let key = ScanKey {
+        column: 1,
+        strategy: EQUAL,
+        subtype: OIDOID,
+        collation: Oid::INVALID,
+        function: Oid::INVALID,
+        argument: Some(partition.into()),
+        any_of: false,
+    };
+    let index = Some(pg_inherits::INHERITS_RELID_SEQNO_INDEX_ID);
+    let spec = ScanSpec { index, keys: vec![key], ..ScanSpec::default() };
+    let mut scan = s.store().scan(s, &relation, spec)?;
+    while let Some(found) = scan.next(s, Direction::Forward)? {
+        if found.row.bool(pg_inherits::INHDETACHPENDING)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The partitions of a table. Those a concurrent `DETACH` is taking out are left out with `omit_detached` once the snapshot
+/// in use sees it.
 pub fn partition_desc(
     s: &mut Session,
     relation: Oid,
@@ -252,20 +285,34 @@ pub fn partition_desc(
     if let Some(desc) = known(s).descs.get(&(relation, omit_detached)) {
         return Ok(desc.clone());
     }
-    let desc = Rc::new(read_desc(s, relation, omit_detached)?);
-    known(s).descs.insert((relation, omit_detached), desc.clone());
+    let mut lasts = true;
+    let desc = Rc::new(read_desc(s, relation, omit_detached, &mut lasts)?);
+    if lasts {
+        known(s).descs.insert((relation, omit_detached), desc.clone());
+    }
     Ok(desc)
 }
 
-fn read_desc(s: &mut Session, relation: Oid, omit_detached: bool) -> SqlResult<PartitionDesc> {
+/// `lasts` is left false when the answer is only that of the snapshot in use.
+fn read_desc(
+    s: &mut Session,
+    relation: Oid,
+    omit_detached: bool,
+    lasts: &mut bool,
+) -> SqlResult<PartitionDesc> {
     let key = need_partition_key(s, relation)?;
     let filter = [(pg_inherits::INHPARENT, relation.into())];
     let children = s.catalog().scan(s, pg_inherits::INHERITS_RELATION_ID, &filter)?;
     let mut oids = Vec::with_capacity(children.len());
     for child in children {
-        if !(omit_detached && child.bool(pg_inherits::INHDETACHPENDING)?) {
-            oids.push(child.oid(pg_inherits::INHRELID)?);
+        let oid = child.oid(pg_inherits::INHRELID)?;
+        if omit_detached && child.bool(pg_inherits::INHDETACHPENDING)? {
+            *lasts = false;
+            if detach_is_seen(s, oid)? {
+                continue;
+            }
         }
+        oids.push(oid);
     }
     oids.sort_unstable();
     if oids.is_empty() {

@@ -15,6 +15,8 @@ pub type HasPending = fn(&mut Session, Oid) -> SqlResult<bool>;
 #[derive(Default)]
 pub struct TablesInUse {
     open: HashMap<Oid, usize>,
+    /// Those of a command that goes through several transactions, whose ends do not close them.
+    held: Vec<Oid>,
     /// The triggers that wait (035).
     pub pending: Option<HasPending>,
 }
@@ -35,7 +37,25 @@ impl TablesInUse {
         }
     }
 
-    /// Forgets all of them, when the transaction is undone.
+    /// A command keeps some tables open until it releases them, also from one transaction to the next.
+    pub fn hold(&mut self, tables: &[Oid]) {
+        self.held.extend_from_slice(tables);
+    }
+
+    /// It releases them.
+    pub fn release(&mut self, tables: &[Oid]) {
+        for table in tables {
+            if let Some(at) = self.held.iter().rposition(|held| held == table) {
+                self.held.remove(at);
+            }
+        }
+    }
+
+    fn has(&self, table: Oid) -> bool {
+        self.open.contains_key(&table) || self.held.contains(&table)
+    }
+
+    /// Forgets those of the statements, when the transaction ends.
     pub fn clear(&mut self) {
         self.open.clear();
     }
@@ -47,7 +67,7 @@ pub fn check_not_in_use(s: &mut Session, table: Oid, name: &str, command: &str) 
         let text = format!("cannot {command} \"{name}\" because {why}");
         Err(SqlError::new(states::OBJECT_IN_USE, text))
     };
-    if s.slot::<TablesInUse>().open.contains_key(&table) {
+    if s.slot::<TablesInUse>().has(table) {
         return refused("it is being used by active queries in this session");
     }
     let pending = s.slot::<TablesInUse>().pending;
@@ -86,6 +106,17 @@ mod tests {
         all.close(Oid(7));
         all.close(Oid(7));
         assert!(all.open.is_empty());
+    }
+
+    #[test]
+    fn a_table_that_is_held_is_in_use_also_after_the_transaction() {
+        let mut all = TablesInUse::default();
+        all.hold(&[Oid(7), Oid(8), Oid(7)]);
+        all.clear();
+        all.release(&[Oid(7), Oid(8)]);
+        assert!(all.has(Oid(7)) && !all.has(Oid(8)));
+        all.release(&[Oid(7), Oid(7)]);
+        assert!(!all.has(Oid(7)));
     }
 
     #[test]

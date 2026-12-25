@@ -8,13 +8,21 @@ use std::rc::Rc;
 #[derive(Clone, Debug, Default)]
 pub struct GucStore {
     values: HashMap<Rc<str>, Rc<str>>,
+    /// The values of those that nobody changed.
+    boot: Rc<HashMap<Rc<str>, Rc<str>>>,
     version: u64,
 }
 
 impl GucStore {
-    /// The value, if the variable has one.
+    /// The value, if the variable has one: the one it was given or, without it, the one it starts with.
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.values.get(name).map(|v| &**v)
+        self.values.get(name).or_else(|| self.boot.get(name)).map(|v| &**v)
+    }
+
+    /// Gives the values that the variables have before anybody changes them, in their base units.
+    pub fn set_boot(&mut self, boot: Rc<HashMap<Rc<str>, Rc<str>>>) {
+        self.boot = boot;
+        self.version += 1;
     }
 
     /// Whether a boolean variable is on; `default` when it has no value.
@@ -32,7 +40,7 @@ impl GucStore {
         self.get(name).and_then(|v| v.parse().ok()).unwrap_or(default)
     }
 
-    /// All the variables with a value, in no order.
+    /// All the variables that were given a value, in no order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.values.iter().map(|(name, value)| (&**name, &**value))
     }
@@ -43,7 +51,7 @@ impl GucStore {
         self.version += 1;
     }
 
-    /// Forgets a value.
+    /// Forgets the value that was given.
     pub fn clear(&mut self, name: &str) {
         self.values.remove(name);
         self.version += 1;
@@ -69,5 +77,18 @@ mod tests {
         let version = g.version();
         g.clear("work_mem");
         assert!(g.version() > version && g.get("work_mem").is_none());
+    }
+
+    #[test]
+    fn a_variable_that_nobody_changed_has_the_value_it_starts_with() {
+        let mut g = GucStore::default();
+        let boot = [("work_mem", "4096"), ("xmloption", "content")];
+        let boot = boot.map(|(name, value)| (Rc::from(name), Rc::from(value)));
+        g.set_boot(Rc::new(boot.into_iter().collect()));
+        assert_eq!((g.int("work_mem", 0), g.get("xmloption")), (4096, Some("content")));
+        g.set("work_mem", "64");
+        assert_eq!((g.int("work_mem", 0), g.iter().count()), (64, 1));
+        g.clear("work_mem");
+        assert_eq!(g.int("work_mem", 0), 4096);
     }
 }

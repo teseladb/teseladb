@@ -10,6 +10,7 @@ use teseladb_hlc::Hlc;
 use teseladb_range::ack::{W, WriteConcern};
 use teseladb_range::changed::{ChangedPage, Since};
 use teseladb_range::host::{RangeError, Reply, ReqId};
+use teseladb_range::push::TxnView;
 use teseladb_range::pushdown::{self, Program, Room};
 use teseladb_rel_core::error::{SqlError, SqlResult};
 use teseladb_rel_core::states;
@@ -162,9 +163,9 @@ impl Cluster for Remote {
         self.job(move |c| c.clear((&start, &end)).unwrap());
         Ok(())
     }
-    fn held(&self, (start, end): (&[u8], &[u8])) -> SqlResult<Held> {
-        let (start, end) = (start.to_vec(), end.to_vec());
-        Ok(self.job(move |c| c.held((&start, &end)).unwrap()))
+    fn held(&self, (start, end): (&[u8], &[u8]), view: &TxnView) -> SqlResult<Held> {
+        let (start, end, view) = (start.to_vec(), end.to_vec(), view.clone());
+        Ok(self.job(move |c| c.held((&start, &end), &view).unwrap()))
     }
     fn assign_xid(&self) -> SqlResult<u64> {
         Ok(self.job(|c| c.assign_xid().unwrap()))

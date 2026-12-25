@@ -5,16 +5,16 @@
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
-use teseladb_rel_core::ids::{pg_attrdef, pg_class, pg_index};
+use teseladb_rel_core::ids::{pg_attrdef, pg_class, pg_index, pg_type};
 use teseladb_rel_core::relation::IndexInfo;
 use teseladb_rel_core::services::RowLock;
 use teseladb_rel_core::table_use::ViewMaintenance;
 use teseladb_rel_core::trigger::{TriggerOp, TriggerWhen};
-use teseladb_rel_core::{Relation, Row, Session, SqlError, SqlResult, states};
+use teseladb_rel_core::{Attribute, Relation, Row, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::partition::{AttributeMap, map_by_name_if_needed};
 use teseladb_rel_nodes::{
-    Bitmapset, CmdType, CollateExpr, Flow, Node, Visit, Visitor, VisitorMut, WithCheckOption,
-    from_text,
+    Bitmapset, CmdType, CoercionForm, CollateExpr, Const, Flow, Node, RowExpr, Var, Visit, Visitor,
+    VisitorMut, WithCheckOption, from_text,
 };
 
 use super::conflict::Conflict;
@@ -53,6 +53,8 @@ pub(super) struct Target {
     pub checks: Option<Vec<(String, Program)>>,
     /// The generated columns that are not kept and take no null.
     pub virtual_not_null: Option<Vec<(usize, Program)>>,
+    /// The indexes of its keys `WITHOUT OVERLAPS`, once they are needed.
+    pub without_overlaps: Option<Vec<Rc<Relation>>>,
     /// What the rows of a partition meet.
     pub partition: Option<Vec<Program>>,
     pub options: Vec<(WithCheckOption, Option<Program>)>,
@@ -234,6 +236,7 @@ impl Target {
             generated: [None, None],
             checks: None,
             virtual_not_null: None,
+            without_overlaps: None,
             partition: None,
             options: Vec::new(),
             returning: None,
@@ -340,7 +343,7 @@ impl Target {
             }
             let node = generation(s, &self.rel, at)?;
             if all || columns_of(&node).overlaps(&self.updated) {
-                programs.push((at, Program::new(s, &env, &node)?));
+                programs.push((at, Program::prepared(s, &env, node)?));
             }
         }
         Ok(programs)
@@ -436,15 +439,56 @@ pub(crate) fn expand(
     node: &mut Node,
     varno: i32,
 ) -> SqlResult<()> {
-    struct Expand(Vec<Option<Node>>, i32);
-    impl VisitorMut for Expand {
+    struct Expand<'a> {
+        columns: &'a [Attribute],
+        expressions: Vec<Option<Node>>,
+        varno: i32,
+    }
+    impl Expand<'_> {
+        /// The fields of a reference to the whole row; a column that was dropped has a null.
+        fn fields(&self, row: &Var) -> Vec<Node> {
+            let field = |(at, column): (usize, &Attribute)| match &self.expressions[at] {
+                _ if column.dropped => Const {
+                    consttype: pg_type::INT4OID,
+                    consttypmod: -1,
+                    location: -1,
+                    ..Const::default()
+                }
+                .into(),
+                Some(expression) => expression.clone(),
+                None => Node::from(Var {
+                    varattno: at as i16 + 1,
+                    vartype: column.type_oid,
+                    vartypmod: column.type_mod,
+                    varcollid: column.collation,
+                    varnosyn: row.varno as u32,
+                    varattnosyn: at as i16 + 1,
+                    ..row.clone()
+                }),
+            };
+            self.columns.iter().enumerate().map(field).collect()
+        }
+    }
+    impl VisitorMut for Expand<'_> {
         fn node(&mut self, node: &mut Node) -> Flow {
-            let place = match node {
-                Node::Var(var) if var.varno != self.1 => None,
-                Node::Var(var) => usize::try_from(i32::from(var.varattno) - 1).ok(),
+            let var = match node {
+                Node::Var(var) if var.varno == self.varno => var,
+                Node::Var(_) => return ControlFlow::Continue(()),
                 node => return node.visit_children_mut(self),
             };
-            if let Some(Some(expression)) = place.and_then(|at| self.0.get(at)) {
+            if var.varattno == 0 {
+                let row = RowExpr {
+                    args: self.fields(var),
+                    row_typeid: var.vartype,
+                    row_format: CoercionForm::CoerceImplicitCast,
+                    location: var.location,
+                    ..RowExpr::default()
+                };
+                *node = row.into();
+                return ControlFlow::Continue(());
+            }
+            let place = usize::try_from(i32::from(var.varattno) - 1).ok();
+            if let Some(Some(expression)) = place.and_then(|at| self.expressions.get(at)) {
                 *node = expression.clone();
             }
             ControlFlow::Continue(())
@@ -463,7 +507,7 @@ pub(crate) fn expand(
         }
         expressions.push(expression);
     }
-    let _ = node.visit_mut(&mut Expand(expressions, varno));
+    let _ = node.visit_mut(&mut Expand { columns, expressions, varno });
     Ok(())
 }
 

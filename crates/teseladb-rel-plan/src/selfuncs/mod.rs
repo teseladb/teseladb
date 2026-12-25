@@ -10,6 +10,7 @@ mod ends;
 pub mod generic;
 pub mod groups;
 pub mod join;
+pub mod ndistinct;
 pub mod network;
 pub mod pattern;
 pub mod range;
@@ -29,12 +30,21 @@ use pattern::Pattern;
 pub const FUNCTIONS: &[(&str, PgFn)] = &[
     ("areajoinsel", generic::area),
     ("areasel", generic::area),
+    ("array_append_support", helper),
+    ("array_prepend_support", helper),
+    ("array_subscript_handler_support", helper),
+    ("array_unnest_support", helper),
     ("arraycontjoinsel", array::arraycontjoinsel),
     ("arraycontsel", array::arraycontsel),
     ("contjoinsel", generic::contained),
     ("contsel", generic::contained),
+    ("elem_contained_by_range_support", helper),
     ("eqjoinsel", join::eqjoinsel),
     ("eqsel", scalar::eqsel),
+    ("generate_series_int4_support", helper),
+    ("generate_series_int8_support", helper),
+    ("generate_series_numeric_support", helper),
+    ("generate_series_timestamp_support", helper),
     ("iclikejoinsel", pattern::matches),
     ("iclikesel", |s, c| pattern::keeps(s, c, Pattern::LikeNoCase, false)),
     ("icnlikejoinsel", pattern::does_not_match),
@@ -43,6 +53,8 @@ pub const FUNCTIONS: &[(&str, PgFn)] = &[
     ("icregexeqsel", |s, c| pattern::keeps(s, c, Pattern::RegexNoCase, false)),
     ("icregexnejoinsel", pattern::does_not_match),
     ("icregexnesel", |s, c| pattern::keeps(s, c, Pattern::RegexNoCase, true)),
+    ("int8inc_support", helper),
+    ("interval_support", helper),
     ("likejoinsel", pattern::matches),
     ("likesel", |s, c| pattern::keeps(s, c, Pattern::Like, false)),
     ("matchingjoinsel", generic::matchingjoinsel),
@@ -50,14 +62,17 @@ pub const FUNCTIONS: &[(&str, PgFn)] = &[
     ("multirangesel", range::multirangesel),
     ("neqjoinsel", join::neqjoinsel),
     ("neqsel", scalar::neqsel),
+    ("network_subset_support", helper),
     ("networkjoinsel", network::networkjoinsel),
     ("networksel", network::networksel),
     ("nlikejoinsel", pattern::does_not_match),
     ("nlikesel", |s, c| pattern::keeps(s, c, Pattern::Like, true)),
+    ("numeric_support", helper),
     ("positionjoinsel", generic::position),
     ("positionsel", generic::position),
     ("prefixjoinsel", pattern::matches),
     ("prefixsel", |s, c| pattern::keeps(s, c, Pattern::Prefix, false)),
+    ("range_contains_elem_support", helper),
     ("rangesel", range::rangesel),
     ("regexeqjoinsel", pattern::matches),
     ("regexeqsel", |s, c| pattern::keeps(s, c, Pattern::Regex, false)),
@@ -71,9 +86,30 @@ pub const FUNCTIONS: &[(&str, PgFn)] = &[
     ("scalarlesel", scalar::scalarlesel),
     ("scalarltjoinsel", join::scalarjoinsel),
     ("scalarltsel", scalar::scalarltsel),
+    ("text_starts_with_support", helper),
+    ("texticlike_support", helper),
+    ("texticregexeq_support", helper),
+    ("textlike_support", helper),
+    ("textregexeq_support", helper),
+    ("time_support", helper),
+    ("timestamp_support", helper),
     ("tsmatchjoinsel", text_search::tsmatchjoinsel),
     ("tsmatchsel", text_search::tsmatchsel),
+    ("varbit_support", helper),
+    ("varchar_support", helper),
+    ("window_cume_dist_support", helper),
+    ("window_dense_rank_support", helper),
+    ("window_ntile_support", helper),
+    ("window_percent_rank_support", helper),
+    ("window_rank_support", helper),
+    ("window_row_number_support", helper),
 ];
+
+/// The helper of a function (`prosupport`). The planner answers for each one by its identifier, because what it asks is about nodes
+/// and not values; a call from anywhere else gets no answer.
+fn helper(_: &mut Session, _: &mut FnCall<'_>) -> SqlResult<Option<Datum>> {
+    Ok(None)
+}
 
 /// A probability is from 0 to 1: `CLAMP_PROBABILITY`.
 pub fn clamp_probability(p: f64) -> f64 {
@@ -128,6 +164,10 @@ pub fn estimate(
     })?;
     let mut data = support.set();
     let Estimate { state, args } = &mut *data;
+    // A function of an extension calls one of these for the operator whose estimate it wants.
+    if let Some(operator @ Datum::Oid(_)) = call.arg_opt(1) {
+        args.operator = operator.as_oid()?;
+    }
     Ok(Some(Datum::Float8(run(&mut Planner { s, st: state }, args)?)))
 }
 

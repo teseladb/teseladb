@@ -234,6 +234,7 @@ impl NodeProc {
                 clients: parse_addrs(field("clients")?).ok()?,
                 admin: parse_addrs(field("admin")?).ok()?.first().copied(),
                 http: parse_addrs(field("http")?).ok()?,
+                rel: parse_addrs(field("rel")?).ok()?,
             })
         })();
         let (Some(ports), Some(cores)) = (parsed, field("cores").and_then(|c| c.parse().ok()))
@@ -283,6 +284,12 @@ impl NodeProc {
     #[must_use]
     pub fn http_addrs(&self) -> Vec<SocketAddr> {
         self.ports.http.clone()
+    }
+
+    /// Addresses of the port of the SQL sessions; none if the node did not open it.
+    #[must_use]
+    pub fn rel_addrs(&self) -> &[SocketAddr] {
+        &self.ports.rel
     }
 
     /// The node's cores.

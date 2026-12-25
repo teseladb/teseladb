@@ -240,3 +240,24 @@ fn a_slot_gives_the_messages_and_the_tables_that_were_emptied() {
     assert_eq!(sent.len(), 6, "{sent:?}");
     assert_eq!((sent[0].as_str(), sent[1].as_str()), ("42", K));
 }
+
+/// The partition a row goes to has to take the updates too. The answers are those of the reference.
+#[test]
+fn an_insert_that_may_update_looks_at_the_key_of_the_partition() {
+    let mut c = Client::new();
+    run(&mut c, "create table m (a int unique, b int) partition by range (a)");
+    run(&mut c, "create table m1 partition of m for values from (1) to (10)");
+    run(&mut c, "create table m2 partition of m for values from (10) to (20)");
+    run(&mut c, "alter table m2 replica identity full");
+    run(&mut c, "create publication p for all tables");
+    let updates = "on conflict (a) do update set b = 2";
+    let refused = c.send(&format!("insert into m values (1, 1) {updates}"));
+    let error = "ERROR: cannot update table \"m1\" because it does not have a replica identity and \
+                 publishes updates";
+    assert!(refused.starts_with(error), "{refused}");
+    run(&mut c, "insert into m values (1, 1) on conflict do nothing");
+    run(&mut c, &format!("insert into m values (10, 1), (10, 3) {}", "on conflict do nothing"));
+    run(&mut c, &format!("insert into m values (10, 1) {updates}"));
+    let rows = c.send("select * from m order by a");
+    assert_eq!(rows, "a|b\n1|1\n10|2\n[SELECT 2]\n");
+}

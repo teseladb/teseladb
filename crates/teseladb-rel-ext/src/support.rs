@@ -115,20 +115,14 @@ fn integer(text: &str) -> Option<i32> {
     i32::try_from(if negative { -value } else { value }).ok()
 }
 
-/// Calls the estimate that the server has for its own operators with the arguments of this call, for another operator if one
-/// is given, which is the argument 1.
+/// Calls the estimate that the server has for its own operators with the arguments of this call.
 pub(crate) fn built_in(
     s: &mut Session,
     c: &mut FnCall<'_>,
     function: Oid,
-    operator: Option<i32>,
 ) -> SqlResult<Option<Datum>> {
     let info = s.function(function)?;
-    let mut args = c.args.to_vec();
-    if let Some(operator) = operator {
-        args[1] = Some(Oid(operator as u32).into());
-    }
-    s.invoke(&mut FnCall { args: &args, collation: c.collation, info: &info, state: c.state })
+    s.invoke(&mut FnCall { args: c.args, collation: c.collation, info: &info, state: c.state })
 }
 
 /// What says in `pg_depend` that an object is of an extension.

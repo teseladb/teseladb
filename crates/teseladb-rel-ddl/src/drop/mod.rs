@@ -8,7 +8,7 @@ use teseladb_rel_catalog::dependency::{Deletion, drop_objects};
 use teseladb_rel_catalog::forms::{Form, PgNamespace};
 use teseladb_rel_catalog::lock;
 use teseladb_rel_catalog::lsyscache::get_func_prokind;
-use teseladb_rel_catalog::namespace::name_list_to_string;
+use teseladb_rel_catalog::namespace::{is_temp_namespace, name_list_to_string, note_temp_access};
 use teseladb_rel_catalog::object::{Search, check_ownership, object_address, object_namespace};
 use teseladb_rel_core::ids::pg_proc;
 use teseladb_rel_core::{Session, SqlError, SqlResult, states};
@@ -69,6 +69,9 @@ fn drop_others(s: &mut Session, stmt: &DropStmt) -> SqlResult<()> {
         let schema = object_namespace(s, address.catalog, address.object)?;
         if !schema.is_valid() || !owner_check(s, PgNamespace::CATALOG, schema, user)? {
             check_ownership(s, user, kind, found, object)?;
+        }
+        if schema.is_valid() && is_temp_namespace(s, schema) {
+            note_temp_access(s);
         }
         objects.push(address);
     }

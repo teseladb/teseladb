@@ -374,6 +374,10 @@ impl Catalog for RelCatalog {
         Ok(rows.into_iter().map(|r| r.row).collect())
     }
 
+    fn touched(&self, s: &mut Session, catalog: Oid) -> SqlResult<()> {
+        self.wrote(s, catalog)
+    }
+
     fn insert(&self, s: &mut Session, catalog: Oid, row: Row) -> SqlResult<()> {
         let rel = self.nailed(catalog)?.clone();
         self.wrote(s, catalog)?;

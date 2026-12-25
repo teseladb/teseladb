@@ -329,6 +329,21 @@ pub(crate) struct ExportSpec {
     /// The range whose flushed index the export reports when it takes its files
     /// ([`Completions::exported_flushed`](crate::Completions::exported_flushed)), if any.
     pub(crate) range: Option<teseladb_types::GroupId>,
+    /// From which mark a value written past `ts` counts, for an export that takes those too ([`crate::Lsm::export_late`]).
+    pub(crate) late: Option<CountsFrom>,
+}
+
+/// The mark that a value counts from, which may be below the one it was written at; `None` when it is that one.
+pub type CountsFrom = fn(&[u8]) -> Option<Hlc>;
+
+impl ExportSpec {
+    /// Whether version `c` of `value`, written past the mark of the export, travels: it counts from that mark or before.
+    fn takes_late(&self, c: &Candidate, value: &Val) -> bool {
+        let (Some(from), Val::Inline(value), Kind::Put) = (self.late, value, c.kind) else {
+            return false;
+        };
+        from(value).is_some_and(|mark| mark <= self.ts)
+    }
 }
 
 /// A file an export links whole, with its precedence group (FR-033).
@@ -956,9 +971,13 @@ impl CompactJob {
             // Every version up to the timestamp; a `Retract` goes with the intent it merged with.
             // One that met no intent here stays when files go whole: its intent may be in one of
             // them, below the files written (FR-033).
-            Some(_) => cands
+            Some(spec) => self
+                .versions
                 .iter()
-                .map(|c| c.kind != Kind::Retract || (!self.links.is_empty() && !c.shadowed))
+                .map(|(c, value)| match c.ts > spec.ts {
+                    true => spec.takes_late(c, value),
+                    false => c.kind != Kind::Retract || (!self.links.is_empty() && !c.shadowed),
+                })
                 .collect(),
             // A key of a clearing's interval goes with every version (005 FR-012).
             None if self.plan.clears_key(&key) => vec![false; cands.len()],
@@ -1257,7 +1276,7 @@ impl CompactJob {
                 match (logical >= spec.end.as_slice(), logical < spec.start.as_slice()) {
                     (true, _) => Outside::Past,
                     (_, true) => Outside::Before,
-                    _ if ts > spec.ts => Outside::Later,
+                    _ if ts > spec.ts && spec.late.is_none() => Outside::Later,
                     _ => Outside::In,
                 }
             });

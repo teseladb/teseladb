@@ -12,18 +12,17 @@ use super::{ExecNode, PlanNode, build};
 use crate::hash::same_columns;
 use crate::lookup::{Site, equality_of};
 use crate::rows::{RowStore, step};
-use crate::sort::{SortKeys, Sorter};
+use crate::sort::{Order, Sorter};
 use crate::state::{EState, Slot};
 use crate::typing::need;
 
-fn keys(s: &mut Session, n: &Sort, from: usize) -> SqlResult<SortKeys> {
-    SortKeys::new(
-        s,
-        &n.sort_col_idx[from..],
-        &n.sort_operators[from..],
-        &n.collations[from..],
-        &n.nulls_first[from..],
-    )
+fn sorter(n: &Sort, from: usize) -> Sorter {
+    Sorter::by(Order {
+        columns: n.sort_col_idx[from..].to_vec(),
+        operators: n.sort_operators[from..].to_vec(),
+        collations: n.collations[from..].to_vec(),
+        nulls_first: n.nulls_first[from..].to_vec(),
+    })
 }
 
 pub(super) struct SortNode {
@@ -38,8 +37,7 @@ pub(super) struct SortNode {
 impl SortNode {
     pub fn new(s: &mut Session, es: &Rc<EState>, n: &Sort) -> SqlResult<SortNode> {
         let child = build(s, es, need(n.plan.lefttree.as_ref())?)?;
-        let sorter = Sorter::new(keys(s, n, 0)?);
-        Ok(SortNode { child, sorter, bound: None, bound_done: None, done: false })
+        Ok(SortNode { child, sorter: sorter(n, 0), bound: None, bound_done: None, done: false })
     }
 }
 
@@ -195,8 +193,8 @@ impl IncrementalNode {
             child,
             presorted: n.sort.sort_col_idx[..count].to_vec(),
             equal,
-            full: Sorter::new(keys(s, &n.sort, 0)?),
-            prefix: Sorter::new(keys(s, &n.sort, count)?),
+            full: sorter(&n.sort, 0),
+            prefix: sorter(&n.sort, count),
             phase: Phase::LoadFull,
             bound: None,
             bound_done: 0,

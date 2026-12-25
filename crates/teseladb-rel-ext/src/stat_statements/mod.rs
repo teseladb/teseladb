@@ -21,11 +21,13 @@ use teseladb_rel_data::composite::row::anonymous;
 use teseladb_rel_types::numeric::Numeric;
 
 pub use table::{Entry, Key, Reset, Statements, Times, Which};
-pub use track::{Tables, install};
+pub use track::{Tables, install, most};
 
 const MAX: (&str, i32) = ("pg_stat_statements.max", 5000);
 const TRACK: &str = "pg_stat_statements.track";
 const TRACK_UTILITY: &str = "pg_stat_statements.track_utility";
+/// Whether a server keeps the table while it is stopped.
+pub const SAVE: &str = "pg_stat_statements.save";
 const TRACK_PLANNING: &str = "pg_stat_statements.track_planning";
 
 macro_rules! scripts {
@@ -72,7 +74,7 @@ pub static EXTENSION: Extension = Extension {
             context: "superuser",
         },
         Setting {
-            name: "pg_stat_statements.save",
+            name: SAVE,
             short: "Save pg_stat_statements statistics across server shutdowns.",
             long: None,
             kind: SettingKind::Bool(true),

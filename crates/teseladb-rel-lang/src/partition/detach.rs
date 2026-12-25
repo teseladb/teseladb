@@ -71,6 +71,8 @@ fn wait_for_readers(s: &mut Session, whole: &Relation, table: &Relation) -> SqlR
     let deferrable = txn.deferrable(s);
     txn.commit(s)?;
     txn.begin(s, isolation, read_only, deferrable)?;
+    let snapshot = txn.statement_snapshot(s)?;
+    txn.push_snapshot(s, snapshot);
     txn.wait_for_lockers(s, whole.oid, ACCESS_EXCLUSIVE)?;
     let mut there = [false; 2];
     let wanted = [(whole.oid, SHARE_UPDATE_EXCLUSIVE), (table.oid, ACCESS_EXCLUSIVE)];

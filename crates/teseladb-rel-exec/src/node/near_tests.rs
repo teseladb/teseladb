@@ -3,8 +3,8 @@
 use std::rc::Rc;
 
 use teseladb_rel_core::services::{
-    Direction, Placement, RowId, RowLock, RowScan, ScanKey, ScanSpec, Store, StoredRow, WaitPolicy,
-    WriteOutcome,
+    Built, Direction, Placement, RowId, RowLock, RowScan, ScanKey, ScanSpec, Store, StoredRow,
+    WaitPolicy, WriteOutcome,
 };
 use teseladb_rel_core::{Oid, Relation, Row, Services, Session, SqlResult};
 use teseladb_rel_nodes::{Gather, JoinType, NestLoop};
@@ -140,7 +140,7 @@ impl Store for Ranged {
     fn truncate(&self, s: &mut Session, rel: &Rel) -> SqlResult<()> {
         self.inner.truncate(s, rel)
     }
-    fn build_index(&self, s: &mut Session, table: &Rel, index: &Rel) -> SqlResult<()> {
+    fn build_index(&self, s: &mut Session, table: &Rel, index: &Rel) -> SqlResult<Option<Built>> {
         self.inner.build_index(s, table, index)
     }
     fn placement(&self, s: &mut Session, rel: &Rel) -> SqlResult<Placement> {

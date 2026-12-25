@@ -28,6 +28,11 @@ pub trait Catalog {
         catalog: Oid,
         filter: &[(i16, Datum)],
     ) -> SqlResult<Vec<Rc<Row>>>;
+    /// Notes that a statement of a client writes rows of a catalog by itself, before it does: what was kept of the
+    /// catalogs is worth nothing, and the version of the schema changes with the transaction.
+    fn touched(&self, _s: &mut Session, _catalog: Oid) -> SqlResult<()> {
+        Ok(())
+    }
     /// Adds a row to a catalog.
     fn insert(&self, s: &mut Session, catalog: Oid, row: Row) -> SqlResult<()>;
     /// Changes a row, found by the primary key of the catalog, which does not change.
@@ -205,10 +210,29 @@ pub enum WaitPolicy {
     Error,
 }
 
-/// The versions of the schemas that the statement of a session works at, by database. The catalogs say them and whoever
-/// waits for another session tells them, so that a change of the schema that waits for this one is seen.
-#[derive(Clone, Debug, Default)]
-pub struct SchemaInUse(pub Rc<RefCell<Vec<(Oid, u64)>>>);
+/// Counts that some statements no longer work at those versions, each of a database.
+pub type FreeVersions = Rc<dyn Fn(Vec<(Oid, u64)>)>;
+
+/// The versions of the schemas that the statement of a session works at, by database, which hold back whoever changes one.
+#[derive(Clone, Default)]
+pub struct SchemaInUse {
+    /// The versions.
+    pub versions: Rc<RefCell<Vec<(Oid, u64)>>>,
+    /// Who counts the statements that work at each.
+    pub free: Option<FreeVersions>,
+}
+
+impl SchemaInUse {
+    /// The statement no longer works at them, and takes the newest ones when it reads the catalogs again. Whoever waits for
+    /// another session does so before: that one may be about to change the schema. The locks of the tables of the
+    /// statement keep them as it knows them.
+    pub fn let_go(&self) {
+        let versions = self.versions.take();
+        if let Some(free) = self.free.as_ref().filter(|_| !versions.is_empty()) {
+            free(versions);
+        }
+    }
+}
 
 /// The nodes and the sizes of a relation, for the planner.
 #[derive(Clone, Debug, Default)]
@@ -219,6 +243,15 @@ pub struct Placement {
     pub rows: f64,
     /// Its bytes.
     pub bytes: u64,
+}
+
+/// What an index was filled with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Built {
+    /// The rows that were read of its table.
+    pub table: u64,
+    /// The entries that were written in it.
+    pub index: u64,
 }
 
 /// A file for what does not fit in the memory of a statement. It is freed when it is dropped.
@@ -302,13 +335,25 @@ pub trait Store {
     fn drop(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<()>;
     /// Leaves a table and its indexes empty.
     fn truncate(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<()>;
-    /// Fills an index from its table.
+    /// Fills an index from its table. `None` when it did not read the table, as it already had it all.
     fn build_index(
         &self,
         s: &mut Session,
         table: &Rc<Relation>,
         index: &Rc<Relation>,
-    ) -> SqlResult<()>;
+    ) -> SqlResult<Option<Built>>;
+    /// Whether an index has all that the active snapshot sees of its table (`indcheckxmin`): what an index is filled with is
+    /// seen from when that was committed, so one made or made again after the snapshot was taken lacks rows for it. It is
+    /// `true` for the index whose entries are the rows of the table and for the one that the transaction itself made, unless
+    /// others could change the table between the snapshot and the index. Without an active snapshot it is the error of any
+    /// read. Whoever reads what is there now (repeated values, `ON CONFLICT`, foreign keys) does not need it.
+    ///
+    /// # Errors
+    ///
+    /// There is no active snapshot, or the catalogs cannot be read.
+    fn index_serves(&self, _: &mut Session, _index: &Rc<Relation>) -> SqlResult<bool> {
+        Ok(true)
+    }
     /// Where the relation is and how large.
     fn placement(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Placement>;
     /// The rows at `ids`, each in its place; `None` for those the active snapshot does not see. For the rows a bitmap of

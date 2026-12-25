@@ -25,6 +25,15 @@ fn numbers(s: &mut Session, name: &str) -> (Oid, [i64; 5], bool) {
 }
 
 #[test]
+fn a_type_that_is_not_there_has_a_place() {
+    let mut kit = kit();
+    let text = "CREATE SEQUENCE q AS nosuchtype";
+    let error = run(&mut kit.session, text).unwrap_err();
+    assert_eq!(&*error.message, "type \"nosuchtype\" does not exist");
+    assert_eq!(error.fields.position, Some(22));
+}
+
+#[test]
 fn the_options_that_do_not_agree_fail() {
     let mut kit = kit();
     let s = &mut kit.session;

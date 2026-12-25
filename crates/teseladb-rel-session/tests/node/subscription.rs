@@ -15,7 +15,7 @@ const ALTERED: &str = "[ALTER SUBSCRIPTION]";
 const DROPPED: &str = "[DROP SUBSCRIPTION]";
 
 /// A server that others can subscribe to, and one that can.
-fn both() -> (Client, Client, Rc<Told>) {
+pub fn both() -> (Client, Client, Rc<Told>) {
     let (there, mut here) = (Client::new(), Client::new());
     let told = Rc::<Told>::default();
     let wires = Wires(told.clone(), Some(Rc::new(there.another())));

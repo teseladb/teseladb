@@ -12,6 +12,7 @@ use teseladb_hlc::Hlc;
 use teseladb_range::ack::{W, WriteConcern};
 use teseladb_range::changed::{ChangedPage, Since};
 use teseladb_range::host::{RangeError, Reply, ReqId};
+use teseladb_range::push::TxnView;
 use teseladb_range::pushdown::{self, Program, Room};
 use teseladb_rel_core::SqlResult;
 use teseladb_rel_txn::deadlock::{SessionView, Wait};
@@ -211,9 +212,9 @@ impl Cluster for Remote {
         let (start, end) = (start.to_vec(), end.to_vec());
         self.job(move |c| c.clear((&start, &end)))
     }
-    fn held(&self, (start, end): (&[u8], &[u8])) -> SqlResult<Held> {
-        let (start, end) = (start.to_vec(), end.to_vec());
-        self.job(move |c| c.held((&start, &end)))
+    fn held(&self, (start, end): (&[u8], &[u8]), view: &TxnView) -> SqlResult<Held> {
+        let (start, end, view) = (start.to_vec(), end.to_vec(), view.clone());
+        self.job(move |c| c.held((&start, &end), &view))
     }
     fn pieces(&self, (start, end): (&[u8], &[u8])) -> SqlResult<Vec<Part>> {
         let (start, end) = (start.to_vec(), end.to_vec());

@@ -3,8 +3,9 @@
 
 use std::rc::Rc;
 
-use teseladb_rel_core::ids::{pg_class, pg_constraint};
-use teseladb_rel_core::{Datum, Session, SqlError, SqlResult, states};
+use teseladb_rel_core::ids::{pg_class, pg_constraint, pg_index};
+use teseladb_rel_core::without_overlaps::{check_not_empty, is_without_overlaps};
+use teseladb_rel_core::{Datum, Row, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::partition::partition_qual;
 use teseladb_rel_nodes::{NullTest, NullTestType, WCOKind};
 
@@ -39,6 +40,29 @@ impl Target {
         match self.failing(s, row, SqlError::new(states::NOT_NULL_VIOLATION, message)) {
             Ok(error) | Err(error) => of_table(s, &self.rel, error).column(&**column),
         }
+    }
+
+    /// Fails for a row that a key `WITHOUT OVERLAPS` does not take, before it is written.
+    pub fn check_overlaps(&mut self, s: &mut Session, row: &Row) -> SqlResult<()> {
+        if self.without_overlaps.is_none() {
+            let mut found = Vec::new();
+            for oid in &self.rel.indexes {
+                let index = s.relation(*oid)?;
+                if let Some(info) = &index.index
+                    && is_without_overlaps(info)?
+                    && info.row.bool(pg_index::INDISREADY)?
+                {
+                    found.push(index);
+                }
+            }
+            self.without_overlaps = Some(found);
+        }
+        for index in self.without_overlaps.iter().flatten() {
+            let Some(info) = &index.index else { continue };
+            let last = info.key_columns.checked_sub(1).and_then(|at| info.columns.get(at));
+            check_not_empty(s, &self.rel, info, last.and_then(|column| row.get(*column)))?;
+        }
+        Ok(())
     }
 
     /// Checks the columns that take no null and the `CHECK` constraints (`ExecConstraints`).
@@ -119,7 +143,7 @@ impl Target {
                 location: -1,
                 ..NullTest::default()
             };
-            programs.push((at, Program::new(s, &self.env(es), &test.into())?));
+            programs.push((at, Program::prepared(s, &self.env(es), test.into())?));
         }
         Ok(programs)
     }
@@ -143,7 +167,7 @@ impl Target {
             }
             let mut node = tree(row.str(pg_constraint::CONBIN)?)?;
             expand(s, &self.rel, &mut node, 1)?;
-            let program = Program::new(s, &self.env(es), &node)?;
+            let program = Program::prepared(s, &self.env(es), node)?;
             checks.push((row.str(pg_constraint::CONNAME)?.to_owned(), program));
         }
         let wanted = self.rel.row.need(pg_class::RELCHECKS)?.as_i16()?;
@@ -171,8 +195,8 @@ impl Target {
         if self.partition.is_none() {
             let env = self.env(es);
             let qual = partition_qual(s, self.rel.oid)?;
-            let programs = qual.iter().map(|n| Program::new(s, &env, n)).collect::<SqlResult<_>>();
-            self.partition = Some(programs?);
+            let programs = qual.iter().map(|n| Program::prepared(s, &env, n.clone()));
+            self.partition = Some(programs.collect::<SqlResult<_>>()?);
         }
         let cx = Context::new(es).scan(row);
         for program in self.partition.iter_mut().flatten() {

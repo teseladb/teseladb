@@ -8,9 +8,12 @@ use teseladb_rel_core::{
     Extension, Session, Setting, SettingKind, Severity, SqlError, SqlResult, states,
 };
 
+use teseladb_rel_ext::stat_statements;
+
 use super::table::{Context, Kind, Variable};
 use super::{check, state};
 use crate::channel;
+use crate::stat::statements;
 
 /// Where a client that is not a superuser can load libraries from.
 const PLUGINS: &str = "$libdir/plugins/";
@@ -42,6 +45,9 @@ pub(super) fn on_load(s: &mut Session, extension: &'static Extension) -> SqlResu
     // One with variables of the start of the node does nothing unless the node loads it.
     if extension.settings.iter().any(|v| v.context == "postmaster") && !s.slot::<Preloading>().0 {
         return Ok(());
+    }
+    if std::ptr::eq(extension, &raw const stat_statements::EXTENSION) {
+        statements::install(s);
     }
     let mut prefixes: Vec<&str> = Vec::new();
     for setting in extension.settings {

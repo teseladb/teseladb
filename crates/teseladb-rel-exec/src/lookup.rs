@@ -107,18 +107,14 @@ pub(crate) fn support(
 
 /// The function that compares for an operator of order, and whether the order is from the greatest.
 pub(crate) fn sort_function(s: &mut Session, operator: Oid) -> SqlResult<(Oid, bool)> {
-    let not_valid =
-        || SqlError::internal(format!("operator {operator} is not a valid ordering operator"));
     let found = places(s, operator)?;
     let place = found
         .iter()
-        .find(|p| p.method == BTREE && matches!(p.strategy, LESS | GREATER))
-        .ok_or_else(not_valid)?;
-    let function = support(s, place.family, place.left, place.right, ORDER_PROC)?;
-    if !function.is_valid() {
-        return Err(not_valid());
-    }
-    Ok((function, place.strategy == GREATER))
+        .find(|p| p.method == BTREE && matches!(p.strategy, LESS | GREATER) && p.left == p.right)
+        .ok_or_else(|| {
+            SqlError::internal(format!("operator {operator} is not a valid ordering operator"))
+        })?;
+    Ok((order_function(s, place.family, place.left, place.right)?, place.strategy == GREATER))
 }
 
 /// The function of the equality of the same family as an operator of order.
@@ -152,14 +148,19 @@ pub(crate) fn family_compare(
     let place = found.iter().find(|p| p.family == family).ok_or_else(|| {
         SqlError::internal(format!("operator {operator} is not a member of opfamily {family}"))
     })?;
-    let function = support(s, family, place.left, place.right, ORDER_PROC)?;
+    let function = order_function(s, family, place.left, place.right)?;
+    Ok((function, place.strategy, place.left, place.right))
+}
+
+/// The function of a family that compares two types.
+fn order_function(s: &mut Session, family: Oid, left: Oid, right: Oid) -> SqlResult<Oid> {
+    let function = support(s, family, left, right, ORDER_PROC)?;
     if !function.is_valid() {
         return Err(SqlError::internal(format!(
-            "missing support function {ORDER_PROC}({},{}) in opfamily {family}",
-            place.left, place.right
+            "missing support function {ORDER_PROC}({left},{right}) in opfamily {family}"
         )));
     }
-    Ok((function, place.strategy, place.left, place.right))
+    Ok(function)
 }
 
 /// The functions that hash the left and the right side of an operator of equality.

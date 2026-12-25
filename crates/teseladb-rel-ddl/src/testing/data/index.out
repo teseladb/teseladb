@@ -454,3 +454,23 @@ dep constraint pf_a_not_null on table pf -> column a of table pf a
 dep constraint pf_pkey on table pf -> column a of table pf a
 dep index pf_pkey -> constraint pf_pkey on table pf i
 dep table pf -> schema lane n
+> create table nn (a int not null, b int);
+> create unique index nn_a on nn (a) nulls not distinct;
+> alter table nn add primary key using index nn_a;
+ERROR:  primary keys cannot use NULLS NOT DISTINCT indexes
+> alter table nn add constraint nn_u unique using index nn_a;
+NOTICE:  ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index "nn_a" to "nn_u"
+> \rel nn
+rel r|p|heap|2|0|
+col a|integer||nl|0|p|||||0|
+col b|integer||l|0|p|||||0|
+con nn_a_not_null|n|lve|0|1|
+con nn_u|u|lven|0|1|
+ind nn_u|i|btree|uivrn|1|1|int4_ops|-|0|||a integer
+dep constraint nn_a_not_null on table nn -> column a of table nn a
+dep constraint nn_u on table nn -> column a of table nn a
+dep index nn_u -> constraint nn_u on table nn i
+dep table nn -> schema lane n
+> create index nn_text on nn ((b || ' sec'));
+> create index nn_now on nn ((b || now()::text));
+ERROR:  functions in index expression must be marked IMMUTABLE

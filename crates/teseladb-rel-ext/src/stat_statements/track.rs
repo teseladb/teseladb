@@ -17,7 +17,7 @@ use super::{MAX, TRACK, TRACK_PLANNING, TRACK_UTILITY};
 
 /// The tables of the server, as a session reaches them.
 pub trait Tables {
-    /// That of the core of the session.
+    /// That of the session, until its node has what is in it.
     fn own(&self) -> &RefCell<Statements>;
     /// All of them, put together.
     ///
@@ -64,7 +64,7 @@ struct Tracking {
     /// The rows of the last statement that ended, for the commands that run one and do not say how many it gave.
     rows: u64,
     /// The texts of the queries that were analysed, for the plans that are kept.
-    texts: HashMap<i64, Rc<str>>,
+    texts: HashMap<i64, Box<str>>,
 }
 
 /// Follows the statements of a session, whose stages have to be set.
@@ -80,6 +80,11 @@ pub fn install(s: &mut Session, tables: Rc<dyn Tables>) {
     ids.wanted = true;
     ids.after = Some(after);
     *s.slot::<Pipeline>() = Pipeline { plan, execute, utility, ..stages };
+}
+
+/// The most statements that are kept.
+pub fn most(s: &mut Session) -> usize {
+    settings(s).max
 }
 
 /// The tables, if the statements are followed.
@@ -156,7 +161,7 @@ fn part(text: &str, location: i32, length: i32) -> (&str, usize) {
 }
 
 /// Adds what a statement did.
-fn note(s: &mut Session, query: i64, stage: Stage, done: &Done, text: impl FnOnce() -> Rc<str>) {
+fn note(s: &mut Session, query: i64, stage: Stage, done: &Done, text: impl FnOnce() -> Box<str>) {
     if query == 0 {
         return;
     }
@@ -166,7 +171,7 @@ fn note(s: &mut Session, query: i64, stage: Stage, done: &Done, text: impl FnOnc
 }
 
 /// The text of a query that was analysed before.
-fn known_text(s: &mut Session, plan: (i64, i32, i32)) -> Rc<str> {
+fn known_text(s: &mut Session, plan: (i64, i32, i32)) -> Box<str> {
     let (query, location, length) = plan;
     if let Some(text) = s.slot::<Tracking>().texts.get(&query) {
         return text.clone();

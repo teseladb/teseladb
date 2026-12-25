@@ -232,7 +232,8 @@ impl Kv for TxnKv {
     }
 
     fn stats(&mut self, span: &Span) -> SqlResult<SpanStats> {
-        let held = self.cluster.held((&span.start, &span.end))?;
+        let view = self.client.borrow().view(None);
+        let held = self.cluster.held((&span.start, &span.end), &view)?;
         Ok(SpanStats { leaders: held.leaders, keys: held.keys, bytes: held.bytes })
     }
 }

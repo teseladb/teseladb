@@ -1,9 +1,11 @@
 //! How many rows a `query_int` gives, from the statistics of the column.
 
+use teseladb_rel_core::ids::pg_operator::OID_ARRAY_OVERLAP_OP;
 use teseladb_rel_core::ids::pg_statistic::STATISTIC_KIND_MCELEM;
 use teseladb_rel_core::ids::pg_type::INT4ARRAYOID;
-use teseladb_rel_core::{Datum, FnCall, Session, SqlResult};
+use teseladb_rel_core::{Datum, FnCall, Oid, Session, SqlResult};
 use teseladb_rel_nodes::Node;
+use teseladb_rel_plan::selfuncs::array::array_containment;
 use teseladb_rel_plan::selfuncs::variable::{Restriction, VariableStats, get_restriction_variable};
 use teseladb_rel_plan::selfuncs::{clamp_probability, estimate};
 use teseladb_rel_plan::stats::slot::{SLOT_NUMBERS, SLOT_VALUES, stats_slot};
@@ -13,6 +15,23 @@ use crate::support::sibling_type;
 
 /// What is taken for an equality of which nothing is known.
 pub const DEFAULT: f64 = 0.005;
+
+/// What is taken for a join of two arrays by whether they share an element (`DEFAULT_OVERLAP_SEL`), and by whether one has
+/// those of the other (`DEFAULT_CONTAIN_SEL`).
+const JOINED_BY_OVERLAP: f64 = 0.01;
+const JOINED_BY_CONTENT: f64 = 0.005;
+
+/// The part of the rows that an operator of the extension over arrays keeps, which is that of the one of the server that does
+/// the same.
+pub fn of_arrays(s: &mut Session, c: &FnCall<'_>, same_as: i32) -> SqlResult<Option<Datum>> {
+    estimate(s, c, |p, e| array_containment(p, e.root, Oid(same_as as u32), &e.args, e.var_relid))
+}
+
+/// The same for a join.
+pub fn of_joined_arrays(same_as: i32) -> SqlResult<Option<Datum>> {
+    let part = if same_as == OID_ARRAY_OVERLAP_OP { JOINED_BY_OVERLAP } else { JOINED_BY_CONTENT };
+    Ok(Some(Datum::Float8(part)))
+}
 
 /// The commonest elements of a column.
 #[derive(Clone, Copy, Debug)]

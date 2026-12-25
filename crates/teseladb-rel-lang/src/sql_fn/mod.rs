@@ -68,7 +68,7 @@ fn check_body(s: &mut Session, function: Oid, row: &Row, polymorphic: bool) -> S
     let mut statements = Vec::new();
     if let Some(queries) = compile::stored_body(row)? {
         for query in queries {
-            statements.push(compile::rewrite(s, query)?);
+            statements.push(compile::rewrite_stored(s, query)?);
         }
     } else {
         let parse = s.slot::<Pipeline>().parse;
@@ -144,7 +144,7 @@ pub fn table(s: &mut Session, function: &RangeTblFunction) -> SqlResult<Option<Q
     let row = s.need(CacheId::Procoid, &[call.funcid.into()])?;
     let args = arg_types(s, call)?;
     let Some(query) = only_query(s, call, &row, &args)? else { return Ok(None) };
-    let mut queries = compile::rewrite(s, query)?;
+    let mut queries = compile::rewrite_stored(s, query)?;
     if !matches!(&queries[..], [query] if query.command_type == CmdType::CmdSelect) {
         return Ok(None);
     }

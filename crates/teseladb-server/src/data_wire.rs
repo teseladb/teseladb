@@ -149,10 +149,12 @@ pub enum RemoteReq {
         /// As that of [`RemoteReq::Txn`].
         deadline: Option<u64>,
     },
-    /// A piece of the range's backup at mark `at` (007 FR-021): file `file` from byte `offset`.
+    /// A piece of the backup at mark `at` of an interval of the range (039 FR-006): file `file` from byte `offset`.
     BackupFetch {
         /// The backup's mark.
         at: Hlc,
+        /// The interval, all in the range.
+        interval: (Vec<u8>, Vec<u8>),
         /// File of the export.
         file: u32,
         /// Where in the file.
@@ -173,6 +175,9 @@ pub enum RemoteReq {
         /// How many files the restore has.
         files: u32,
     },
+    /// What the replica has of a restore (039 FR-006), so that one that was cut goes on: [`RemoteReply::Piece`] with
+    /// the bytes that came of each file, `ready` once they are ingested.
+    RestoreHeld,
     /// A change stream's read of `[start, end)` after mark `from` (014 FR-003), on the leader.
     Changes {
         /// First key.
@@ -452,6 +457,7 @@ const READ_ROWS_WITH_BACK: u8 = 30;
 const TXN_SOON: u8 = 31;
 const SCAN_ROWS: u8 = 32;
 const CUTS: u8 = 33;
+const RESTORE_HELD: u8 = 34;
 
 pub(crate) fn put_hlc(e: &mut Encoder, ts: Hlc) {
     e.u64(ts.physical).u32(ts.logical);
@@ -661,16 +667,19 @@ impl RemoteReq {
                     put_row_view(&mut e, &view.rows);
                 }
             }
-            RemoteReq::BackupFetch { at, file, offset } => {
+            RemoteReq::BackupFetch { at, interval: (start, end), file, offset } => {
                 e.u8(BACKUP_FETCH);
                 put_hlc(&mut e, *at);
-                e.u32(*file).u64(*offset);
+                e.bytes(start).bytes(end).u32(*file).u64(*offset);
             }
             RemoteReq::RestorePiece { file, offset, data } => {
                 e.u8(RESTORE_PIECE).u32(*file).u64(*offset).bytes(data);
             }
             RemoteReq::RestoreIngest { files } => {
                 e.u8(RESTORE_INGEST).u32(*files);
+            }
+            RemoteReq::RestoreHeld => {
+                e.u8(RESTORE_HELD);
             }
             RemoteReq::Changes { start, end, from, at } => {
                 e.u8(CHANGES).bytes(start).bytes(end);
@@ -835,7 +844,9 @@ impl RemoteReq {
                 RemoteReq::ReadWith { key, scan, backward, at, concern, view, uncertain_to }
             }
             BACKUP_FETCH => {
-                RemoteReq::BackupFetch { at: get_hlc(&mut d)?, file: d.u32()?, offset: d.u64()? }
+                let at = get_hlc(&mut d)?;
+                let interval = (d.bytes()?.to_vec(), d.bytes()?.to_vec());
+                RemoteReq::BackupFetch { at, interval, file: d.u32()?, offset: d.u64()? }
             }
             RESTORE_PIECE => RemoteReq::RestorePiece {
                 file: d.u32()?,
@@ -843,6 +854,7 @@ impl RemoteReq {
                 data: d.bytes()?.to_vec(),
             },
             RESTORE_INGEST => RemoteReq::RestoreIngest { files: d.u32()? },
+            RESTORE_HELD => RemoteReq::RestoreHeld,
             CHANGES => RemoteReq::Changes {
                 start: d.bytes()?.to_vec(),
                 end: d.bytes()?.to_vec(),
@@ -1419,11 +1431,13 @@ mod tests {
             },
             RemoteReq::BackupFetch {
                 at: Hlc { physical: 5, logical: 1 },
+                interval: (vec![6], vec![6, 1]),
                 file: 2,
                 offset: 1 << 20,
             },
             RemoteReq::RestorePiece { file: 1, offset: 9, data: vec![1, 2, 3] },
             RemoteReq::RestoreIngest { files: 3 },
+            RemoteReq::RestoreHeld,
             RemoteReq::Changes {
                 start: vec![1],
                 end: vec![2],

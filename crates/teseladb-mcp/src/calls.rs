@@ -6,6 +6,7 @@
 use teseladb_bson::{Document, RawDoc, Value as Bson, extjson};
 use teseladb_json::{Number, Object, Value, parse, to_string};
 use teseladb_rest::api::Executor;
+use teseladb_rest::statement::READ_ONLY_FIELD;
 
 mod search;
 
@@ -606,6 +607,8 @@ pub fn call<E: Executor + ?Sized>(
                 command.push("parameters", arg_array(args, "parameters")?);
             }
             command.push("batchSize", batch);
+            // What starts as a read can still write, as a function does: its transaction does not let it.
+            command.push(READ_ONLY_FIELD, true);
             let r = c.run(&db, command, true)?;
             // `{name, type}` of each column, which come with the first batch only.
             let columns: Vec<Value> = match r.get("columns") {

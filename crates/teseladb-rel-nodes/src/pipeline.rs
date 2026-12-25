@@ -124,6 +124,9 @@ pub struct Pipeline {
     pub deparse: fn(&mut Session, &Node, Oid, bool) -> SqlResult<String>,
     /// 034: the plan of a query, with `CURSOR_OPT_*` and the parameters if they are known.
     pub plan: fn(&mut Session, Query, i32, Option<Params>) -> SqlResult<PlannedStmt>,
+    /// 034: an expression kept in a catalog, ready to be compiled: with the arguments its calls leave out, those given by name
+    /// in their place and the constants worked out (`expression_planner`). By default it stays as it is.
+    pub prepare: fn(&mut Session, Node) -> SqlResult<Node>,
     /// 035: a plan ready to run.
     pub execute: fn(&mut Session, Rc<PlannedStmt>, Params) -> SqlResult<Box<dyn Execution>>,
     /// 035: the value of an expression whose columns are those of a row (`varno` 1).
@@ -154,6 +157,7 @@ impl Default for Pipeline {
             rewrite: |_, _| absent!("rewrite"),
             deparse: |_, _, _, _| absent!("deparse"),
             plan: |_, _, _, _| absent!("plan"),
+            prepare: |_, node| Ok(node),
             execute: |_, _, _| absent!("execute"),
             evaluate: |_, _, _| absent!("evaluate"),
             insert: |_, _| absent!("insert"),

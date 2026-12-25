@@ -30,9 +30,10 @@ pub fn to_log_time(ms: i64) -> Option<String> {
     Some(format!("{base}.{:03}+00:00", ms.rem_euclid(1000)))
 }
 
-/// The milliseconds of an ISO-8601 date with time and offset.
+/// The milliseconds since the epoch of an ISO-8601 date with time and offset; `None` if `t` is not one.
+#[must_use]
 #[expect(clippy::many_single_char_names, reason = "y, m, d, h and s are the fields of the date")]
-pub(crate) fn from_iso(t: &str) -> Option<i64> {
+pub fn from_iso(t: &str) -> Option<i64> {
     let b = t.as_bytes();
     let num = |from: usize, len: usize| -> Option<i64> {
         let s = t.get(from..from + len)?;

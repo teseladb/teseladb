@@ -14,7 +14,7 @@ use super::catalog;
 const LESS: i16 = 1;
 const EQUAL: i16 = 3;
 const GREATER: i16 = 5;
-const HASH_EQUAL: i16 = 1;
+pub(crate) const HASH_EQUAL: i16 = 1;
 const ORDER_PROC: i16 = 1;
 const HASH_PROC: i16 = 1;
 const HASH_EXTENDED_PROC: i16 = 2;

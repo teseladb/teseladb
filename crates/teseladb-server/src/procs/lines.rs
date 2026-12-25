@@ -465,6 +465,7 @@ mod tests {
                 clients: vec!["127.0.0.1:4".parse().unwrap()],
                 admin: None,
                 http: Vec::new(),
+                rel: vec!["127.0.0.1:5".parse().unwrap()],
             }),
         };
         let args = a.to_args();

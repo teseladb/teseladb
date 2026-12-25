@@ -63,11 +63,10 @@ impl Client {
         waits: Waits,
     ) -> SqlResult<u64> {
         self.beat()?;
-        self.beat_partner()?;
         on.sort_unstable();
         on.dedup();
-        let schema = self.schema.0.borrow().clone();
-        let wait = Wait { object, mode, on, since_ms: began_ms, dying: false, schema };
+        self.schema.let_go();
+        let wait = Wait { object, mode, on, since_ms: began_ms, dying: false };
         let mut stall = std::mem::take(&mut self.stall);
         let reorder = |object, first, second| self.put_before(object, first, second);
         let now = self.cluster.now().physical;

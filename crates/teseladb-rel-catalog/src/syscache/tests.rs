@@ -146,3 +146,20 @@ fn what_is_worked_out_of_the_catalogs_ends_with_a_change_of_another_core() {
         before = after;
     }
 }
+
+#[test]
+fn what_a_statement_writes_by_itself_is_seen_and_changes_the_version() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    let (catalog, txn, store) = (s.catalog(), s.txn(), s.store());
+    let first = catalog.version(s);
+    txn.begin(s, Isolation::ReadCommitted, false, false).unwrap();
+    assert!(!exists(s, "a"));
+    catalog.touched(s, PgNamespace::CATALOG).unwrap();
+    let relation = s.relation(PgNamespace::CATALOG).unwrap();
+    store.insert(s, &relation, &schema(20000, "a"), None).unwrap();
+    txn.command_counter_increment(s).unwrap();
+    assert!(exists(s, "a"));
+    txn.commit(s).unwrap();
+    assert!(exists(s, "a") && catalog.version(s) != first);
+}

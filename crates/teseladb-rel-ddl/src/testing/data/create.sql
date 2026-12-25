@@ -72,3 +72,6 @@ truncate a, c1;
 truncate q;
 truncate only b, a;
 truncate nothing;
+create table gen (a int, v text generated always as (a || ' sec') virtual, w text generated always as (a || ' sec') stored);
+\rel gen
+create table gen_changes (a int, v text generated always as (a || now()::text) virtual);

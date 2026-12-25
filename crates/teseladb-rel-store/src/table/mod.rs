@@ -18,7 +18,7 @@ use crate::kv::{KvHandle, ReadAt};
 use crate::row::{Column, RowFormat};
 use crate::temp::own;
 
-pub use index::{Entry, Index, Method, ROW_IN_KEY, entry_row, nodes, payload_row};
+pub use index::{Entry, Index, Method, ROW_IN_KEY, entry_row, is_entry, nodes, payload_row};
 pub use layout::{KeyPart, Layout, MOVED};
 
 /// The schema of the catalogs.

@@ -106,3 +106,10 @@ create unique index e on pe (a);
 drop table p;
 drop table pf1;
 \rel pf
+create table nn (a int not null, b int);
+create unique index nn_a on nn (a) nulls not distinct;
+alter table nn add primary key using index nn_a;
+alter table nn add constraint nn_u unique using index nn_a;
+\rel nn
+create index nn_text on nn ((b || ' sec'));
+create index nn_now on nn ((b || now()::text));

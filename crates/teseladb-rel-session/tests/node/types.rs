@@ -15,10 +15,6 @@ const THIRTY_YEARS: u64 = 30 * 365 * 86_400 * 1_000_000;
 /// What the reference adds to an `EXPLAIN VERBOSE` when it counts its statements, as the one that was asked did.
 const IDENTIFIER: &str = "Query Identifier: ";
 
-/// How much larger a small table is here than in the files of the reference (DP-013). The plans can only be compared over
-/// sizes like those that the answers were given with.
-const LARGER: u64 = 6;
-
 /// The statements that this server answers in its own way, by its registry of differences, and what it says.
 const OWN: [(&str, &str); 2] = [
     // DP-026: a long value is in the space of its table, which has no other table for them.
@@ -134,7 +130,6 @@ fn settings() -> [(String, String); 3] {
 /// Runs the files one after another, each one in a session of its own, and tells every statement with another answer.
 fn check(files: &[(&str, &str)]) {
     let mut node = Client::new();
-    node.cluster.tell_smaller(LARGER);
     assert_eq!(node.send("grant all on schema public to public"), "[GRANT]\n");
     // The program that makes a cluster of the reference leaves its catalogs analyzed.
     assert_eq!(node.send("analyze pg_class; analyze pg_proc"), "[ANALYZE]\n[ANALYZE]\n");

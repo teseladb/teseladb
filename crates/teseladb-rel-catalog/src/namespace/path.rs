@@ -56,9 +56,10 @@ pub fn split_identifiers(text: &str, separator: char) -> Option<Vec<String>> {
             let end = rest.find(|c| c == separator || space(c)).unwrap_or(rest.len());
             name = rest[..end].to_ascii_lowercase();
             rest = &rest[end..];
-        }
-        if name.is_empty() {
-            return None;
+            // Only a quoted name can be empty: `SET search_path = ''` leaves one.
+            if name.is_empty() {
+                return None;
+            }
         }
         name.truncate(name.floor_char_boundary(NAME_BYTES));
         names.push(name);

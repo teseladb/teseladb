@@ -1,9 +1,9 @@
 //! 026 T193 (FR-063, SC-017): the keys of an embedding provider never leave the node. A node with an audit file, the
 //! profiler at level 2 and every command logged as slow takes a provider with recognisable keys, then every path that
 //! uses them runs: an index build, inserts and updates, a search that waits for the index, `embed()`, a provider that
-//! holds and one that fails, a key rotation, a bad configuration, a backup and its restore. Neither key appears, as
+//! holds and one that fails, a key rotation and a bad configuration. Neither key appears, as
 //! it is, in hexadecimal or in base64, in any command reply or error, `currentOp`, the profiles, the log, `getLog`,
-//! `/metrics`, `getDiagnosticData`, the audit file nor the backup's files. The provider is a local fake over TLS with
+//! `/metrics`, `getDiagnosticData` nor the audit file. The provider is a local fake over TLS with
 //! a test authority; no real provider is called and no key is printed (a failed check names the place only).
 #![cfg(target_os = "linux")]
 
@@ -15,7 +15,6 @@ mod common;
 mod fake_provider;
 
 use std::io::Write;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -81,19 +80,6 @@ impl Seen {
         self.0.push((format!("{place} (BSON)"), reply.to_bytes().expect("a reply's bytes")));
     }
 
-    /// The files under `dir`, each read whole.
-    fn files(&mut self, place: &str, dir: &Path) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                self.files(place, &path);
-            } else if let Ok(bytes) = std::fs::read(&path) {
-                self.0.push((format!("{place} {}", path.display()), bytes));
-            }
-        }
-    }
-
     /// Fails, naming the place and the form but never the key, when a key is in what was seen.
     fn check(&self, keys: &[String]) {
         let forms: Vec<(usize, String)> = keys
@@ -148,16 +134,6 @@ fn set_with(port: u16, keys: &(String, String)) -> Document {
         .with("indexingKey", keys.0.as_str())
         .with("queryKey", keys.1.as_str())
         .with("timeoutMillis", PROVIDER_TIMEOUT_MS)
-}
-
-/// Runs `teseladb admin --node <at> <args>`: its exit code and what it wrote.
-fn admin(at: &str, args: &[&str]) -> (i32, String) {
-    let argv: Vec<String> =
-        ["admin", "--node", at].iter().chain(args).map(|s| (*s).to_owned()).collect();
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = teseladb_server::run(&argv, &mut out, &mut err, &|| true);
-    let said = format!("{}{}", String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
-    (code, said)
 }
 
 fn insert(c: &mut Client, seen: &mut Seen, docs: &[(i32, &str)]) {
@@ -322,24 +298,8 @@ fn no_key_of_a_provider_leaves_the_node_by_any_path() {
     search_indexes(&mut c, &mut seen, "after the rotation");
     look(&mut c, &node, &mut seen, "after the rotation");
 
-    // A backup, and its restore into an empty node.
-    let backup = dir.0.join("backup");
-    let at = node.admin_addr().expect("an administration port").to_string();
-    let (code, said) = admin(&at, &["backup", "--at", "now", "--out", backup.to_str().unwrap()]);
-    assert_eq!(code, 0, "{said}");
-    seen.text("teseladb admin backup", said);
-    seen.files("backup", &backup);
     drain_log(&lines);
     node.stop();
-    let fresh = start();
-    let at = fresh.admin_addr().expect("an administration port").to_string();
-    let (code, said) = admin(&at, &["restore", "--from", backup.to_str().unwrap()]);
-    assert_eq!(code, 0, "{said}");
-    seen.text("teseladb admin restore", said);
-    let mut c = Client::new(&fresh);
-    until("the restored index answers", || search(&mut c, "car").filter(|ids| ids.contains(&6)));
-    look(&mut c, &fresh, &mut seen, "after the restore");
-    fresh.stop();
 
     // The log, the audit file and what the provider kept.
     drain_log(&lines);

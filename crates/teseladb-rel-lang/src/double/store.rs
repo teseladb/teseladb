@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use teseladb_rel_core::relation::Relation;
 use teseladb_rel_core::services::{
-    Direction, Placement, RowId, RowLock, RowScan, ScanKey, ScanSpec, Store, StoredRow, WaitPolicy,
-    WriteOutcome,
+    Built, Direction, Placement, RowId, RowLock, RowScan, ScanKey, ScanSpec, Store, StoredRow,
+    WaitPolicy, WriteOutcome,
 };
 use teseladb_rel_core::{Datum, Oid, Row, Session, SqlError, SqlResult};
 
@@ -145,8 +145,12 @@ impl Store for Shared {
         s: &mut Session,
         table: &Rc<Relation>,
         index: &Rc<Relation>,
-    ) -> SqlResult<()> {
+    ) -> SqlResult<Option<Built>> {
         self.inner.build_index(s, table, index)
+    }
+
+    fn index_serves(&self, s: &mut Session, index: &Rc<Relation>) -> SqlResult<bool> {
+        self.inner.index_serves(s, index)
     }
 
     fn placement(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Placement> {

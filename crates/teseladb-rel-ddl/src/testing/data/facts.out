@@ -180,6 +180,12 @@ ERROR:  function can only be called when server is in binary upgrade mode
 ERROR:  function can only be called when server is in binary upgrade mode
 > select binary_upgrade_set_missing_value('ft'::regclass, 'a', '1');
 ERROR:  function can only be called when server is in binary upgrade mode
+> select current_schema, current_schema(), current_schemas(false), current_schemas(true), pg_typeof(current_schemas(true));
+lane|lane|{lane}|{pg_catalog,lane}|name[]
+> set search_path = 'nope';
+> select current_schema() is null, current_schemas(false), current_schemas(true);
+t|{}|{pg_catalog}
+> set search_path = lane;
 > \role f_r
 > \as f_r
 > select pg_nextoid('pg_type'::regclass, 'oid', 'pg_type_oid_index'::regclass);

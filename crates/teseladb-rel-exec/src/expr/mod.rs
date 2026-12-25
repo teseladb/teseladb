@@ -22,7 +22,9 @@ use std::rc::Rc;
 
 use teseladb_rel_core::ids::pg_type::TIDOID;
 use teseladb_rel_core::relation::{ElementLayout, Storage};
+use teseladb_rel_core::subscript::SubscriptCall;
 use teseladb_rel_core::{Datum, HashMap, Oid, Row, Session, SqlError, SqlResult, TupleDesc};
+use teseladb_rel_nodes::pipeline::Pipeline;
 use teseladb_rel_nodes::{
     Aggref, Bitmapset, CmdType, CompareType, Node, SQLValueFunctionOp, WindowFunc,
 };
@@ -379,6 +381,14 @@ enum Step {
         first: Reg,
         out: Reg,
     },
+    /// A subscript of a type of an extension: `handler` is the function of its type. The registers are the container, the
+    /// new value of an assignment and the subscripts.
+    TypeSubscript {
+        handler: Oid,
+        request: Box<SubscriptCall>,
+        first: Reg,
+        out: Reg,
+    },
     JsonPath {
         state: usize,
         out: Reg,
@@ -503,6 +513,13 @@ impl Program {
         let out = c.reg();
         c.expr(s, node, out)?;
         Ok(c.finish(out))
+    }
+
+    /// Compiles an expression that comes from a catalog and not from a plan (`ExecPrepareExpr`).
+    pub fn prepared(s: &mut Session, env: &Env<'_>, node: Node) -> SqlResult<Program> {
+        let prepare = s.slot::<Pipeline>().prepare;
+        let node = prepare(s, node)?;
+        Program::new(s, env, &node)
     }
 
     /// Compiles an expression that may be missing.
