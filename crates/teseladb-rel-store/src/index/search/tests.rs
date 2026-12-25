@@ -224,9 +224,9 @@ fn the_session_remembers_the_scores_until_the_transaction_ends() {
     // The same search twice is one, and the last one comes first.
     let words: Vec<_> = searches.iter().map(|s| s.keys[0].argument.clone()).collect();
     assert_eq!(words, [Some(Datum::text("cat")), Some(Datum::text("dog"))]);
-    let entry = (searches[0].entry_of)(s, &row).unwrap().unwrap();
-    assert_eq!(searches[0].scores.get(&entry[..]), Some(&3.0));
-    assert_eq!(searches[1].scores.get(&entry[..]), None);
+    let entry = (searches[0].name_of)(s, &row).unwrap().unwrap();
+    assert_eq!(searches[0].found.get(&entry).map(|found| found.score), Some(3.0));
+    assert!(!searches[1].found.contains_key(&entry));
     assert!(s.slot::<Searches>().of(index).is_empty());
     db.commit();
     assert!(db.kit.session.slot::<Searches>().is_empty());
@@ -285,7 +285,7 @@ fn a_scan_looks_for_more_rows_as_it_needs_them() {
     s.slot::<Searches>().clear();
     let mut scan = s.store().scan(s, &rel, words(index, &[Some("cat")])).unwrap();
     assert!(scan.next(s, Direction::Forward).unwrap().is_some());
-    assert_eq!(s.slot::<Searches>().of(table)[0].scores.len(), FIRST.min(400));
+    assert_eq!(s.slot::<Searches>().of(table)[0].found.len(), FIRST.min(400));
 }
 
 #[test]

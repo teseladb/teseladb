@@ -31,7 +31,7 @@ pub(super) type Found = (Rc<Row>, Stamp);
 pub(super) type Listed = (Rc<[Rc<Row>]>, Stamp);
 
 /// The rows of a version of the schema.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Cache {
     /// The version of the catalogs of the database, and that of those all of them share.
     pub versions: (u64, u64),
@@ -43,6 +43,15 @@ pub(super) struct Cache {
     pub types: HashMap<Oid, Option<Rc<TypeInfo>>>,
 }
 
+impl Cache {
+    /// Without the rows of a catalog that no relation and no type is worked out of.
+    pub fn forget(&mut self, catalog: Oid) {
+        self.rows.retain(|(cache, _), _| cache.info().0 != catalog);
+        self.lists.retain(|(cache, _), _| cache.info().0 != catalog);
+        self.scans.retain(|(of, _, _), _| *of != catalog);
+    }
+}
+
 /// What a session has of its own.
 #[derive(Default)]
 pub(super) struct Local {
@@ -50,6 +59,8 @@ pub(super) struct Local {
     pub changed: bool,
     /// Whether it wrote since the last command.
     pub written: bool,
+    /// Whether it wrote statistics alone since then: only they are not kept.
+    pub written_statistics: bool,
     /// Whether the end of the transaction is watched.
     pub hooked: bool,
     /// Whether it changed a catalog of its database, and one of all of them.

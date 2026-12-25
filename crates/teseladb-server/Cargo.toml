@@ -35,6 +35,10 @@ name = "removed_replica"
 harness = false
 
 [[test]]
+name = "rel_reads"
+harness = false
+
+[[test]]
 name = "split"
 harness = false
 

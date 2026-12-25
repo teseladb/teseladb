@@ -94,9 +94,9 @@ pub fn default_class(s: &mut Session, type_oid: Oid, method: Oid) -> SqlResult<O
     let type_oid = base_type(s, type_oid)?;
     let category = s.type_info(type_oid)?.row.char(t::TYPCATEGORY)?;
     let filter = [(pg_opclass::OPCMETHOD, method.into())];
-    let rows = s.catalog().scan(s, pg_opclass::OPERATOR_CLASS_RELATION_ID, &filter)?;
+    let rows = s.catalog().known(s, pg_opclass::OPERATOR_CLASS_RELATION_ID, &filter)?;
     let (mut preferred, mut compatible) = (Vec::new(), Vec::new());
-    for row in rows {
+    for row in rows.iter() {
         if !row.bool(pg_opclass::OPCDEFAULT)? {
             continue;
         }

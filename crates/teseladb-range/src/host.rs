@@ -45,6 +45,7 @@ mod closed;
 mod feed;
 mod fence;
 mod merge;
+mod points;
 mod purge;
 mod recount;
 mod rows;
@@ -53,12 +54,14 @@ mod txn;
 mod write;
 
 pub use barrier::BarrierReq;
-pub use by_columns::{RowsScan, next_key};
+pub use by_columns::{RowsScan, next_key, values_of};
 pub use feed::{ChangesReq, STREAM_HOLD};
 pub use fence::FenceOutcome;
 pub use merge::MergeSource;
 pub use split::SplitDone;
 pub use txn::{CONTINUES, FIND_BATCH, TxnOp, TxnReq, continues, intent_checks, last_activity};
+
+use points::Points;
 
 /// The lowest mark.
 const ZERO: Hlc = Hlc { physical: 0, logical: 0 };
@@ -664,6 +667,8 @@ enum GetState {
     Changed(Hlc, Box<ChangedScan>),
     /// Reading its uncertainty window above its mark before the read (008 FR-008).
     Window(Hlc, Box<Window>),
+    /// Reading the keys of a [`RowsScan::Keys`].
+    Points(Box<Points>),
 }
 
 pub use crate::push::Row;
@@ -1440,7 +1445,11 @@ impl RangeHost {
         self.now = now;
         let ReadSpec { g, key, scan, backward, at, concern, view, uncertain_to } = spec;
         let ends_inside = scan.as_ref().is_none_or(|(end, _)| {
-            self.ranges.get(&g).is_some_and(|r| *end <= r.end) && key < *end
+            let keys_inside = match &rows {
+                Some(RowsScan::Keys(keys)) => points::are_inside(keys, (&key, end)),
+                _ => true,
+            };
+            self.ranges.get(&g).is_some_and(|r| *end <= r.end) && key < *end && keys_inside
         });
         let gc_floor = match at {
             Some(_) => core.state_machine(g).map_or(ZERO, RangeState::gc_threshold),
@@ -1637,7 +1646,11 @@ impl RangeHost {
             return id;
         }
         if alone {
-            self.count_load(req.g, (&req.key, &req.key), now);
+            let last = match &req.rows {
+                Some(RowsScan::Keys(keys)) => keys.last(),
+                _ => None,
+            };
+            self.count_load(req.g, (&req.key, last.unwrap_or(&req.key)), now);
         }
         // Faulty variant (005 T017): a node that believes it leads serves the read at once, without
         // a lease or ReadIndex, also after a partition took its leadership.
@@ -2136,7 +2149,8 @@ impl RangeHost {
                         GetState::Admit(_)
                         | GetState::Read(_)
                         | GetState::Scanning(..)
-                        | GetState::Changed(..),
+                        | GetState::Changed(..)
+                        | GetState::Points(_),
                     ..
                 }) => *rg == g,
                 // A read waiting for the core is answered by the core.
@@ -2260,6 +2274,9 @@ impl RangeHost {
             // A mark the node chose may go just below the writes in flight instead of waiting
             // for them (DV-010); a mark the client gave is read where it was given.
             let (wait, ts) = match q.at {
+                _ if let Some(RowsScan::Keys(keys)) = &q.rows => {
+                    (points::admit(&l.latches, &mut l.cache, keys, ts, q.concern), ts)
+                }
                 None => match admit_own_read(&l.latches, &mut l.cache, &q.key, &end, ts, q.concern)
                 {
                     (wait, at) if at >= floor => (wait, at),
@@ -2277,6 +2294,10 @@ impl RangeHost {
             }
             record_wait(Stage::ReadLatchWait, self.now, q.since);
             q.state = match window_of(&q).filter(|limit| *limit > ts) {
+                _ if let Some(RowsScan::Keys(keys)) = &q.rows => {
+                    let marks = (ts, window_of(&q));
+                    GetState::Points(Box::new(Points::new(&self.lsm, keys, marks, &q.view)))
+                }
                 Some(limit) => {
                     let w = Window::new(&self.lsm, (&q.key, &end), (ts, limit), q.view.own);
                     GetState::Window(ts, Box::new(w))
@@ -2315,6 +2336,10 @@ impl RangeHost {
                     r.map(|value| Reply::Value { ts: *ts, value }).map_err(|e| read_fault(e, *ts))
                 })
             }
+            GetState::Points(points) => match &q.rows {
+                Some(RowsScan::Keys(keys)) => points.step(&self.lsm, keys, &q.view),
+                _ => Some(Err(RangeError::Unavailable)),
+            },
             GetState::Changed(at, scan) => scan
                 .step(&self.lsm, &q.view)
                 .map(|r| r.map(|p| Reply::Changed(Some(p))).map_err(|e| read_fault(e, *at))),

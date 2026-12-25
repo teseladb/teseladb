@@ -11,7 +11,8 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 use teseladb_rel_core::ids::{
-    pg_attribute as att, pg_class, pg_index, pg_language, pg_proc, pg_type,
+    pg_attribute as att, pg_class, pg_index, pg_language, pg_proc, pg_statistic,
+    pg_statistic_ext_data, pg_type,
 };
 use teseladb_rel_core::relation::{Relation, TypeInfo};
 use teseladb_rel_core::services::{
@@ -53,6 +54,12 @@ fn stamp(rows: &[Read]) -> Stamp {
     rows.iter().fold(Stamp::default(), |stamp, r| stamp.and(r.write))
 }
 
+/// Whether a catalog only has what was measured of the tables, which says nothing of any other.
+fn has_statistics(catalog: Oid) -> bool {
+    catalog == pg_statistic::STATISTIC_RELATION_ID
+        || catalog == pg_statistic_ext_data::STATISTIC_EXT_DATA_RELATION_ID
+}
+
 /// Whether a relation is a catalog, one of its indexes or a table of large values.
 pub fn is_system_class(class: &PgClass) -> bool {
     class.oid < FIRST_UNPINNED || class.relnamespace == known::PG_TOAST_NAMESPACE
@@ -63,7 +70,7 @@ pub fn increment(s: &mut Session) -> SqlResult<()> {
     let txn = s.txn();
     txn.command_counter_increment(s)?;
     let local = s.slot::<Local>();
-    local.written = false;
+    (local.written, local.written_statistics) = (false, false);
     local.cache = Cache::default();
     local.counter += 1;
     Ok(())
@@ -174,6 +181,13 @@ impl RelCatalog {
             // visible yet would be kept as it was.
             if deep || local.written {
                 local.cache = Cache::default();
+                return Ok(f(&mut local.cache));
+            }
+            // Others go on changing the schema while the transaction lasts.
+            let versions = self.acquire(s, database)?;
+            let local = s.slot::<Local>();
+            if local.cache.versions != versions {
+                local.cache = Cache { versions, ..Cache::default() };
             }
             return Ok(f(&mut local.cache));
         }
@@ -189,10 +203,22 @@ impl RelCatalog {
     /// Notes that the session changed a catalog.
     fn wrote(&self, s: &mut Session, catalog: Oid) -> SqlResult<()> {
         let shared = self.nailed(catalog)?.row.bool(pg_class::RELISSHARED)?;
+        let measured = has_statistics(catalog);
+        if measured && !s.slot::<Local>().changed && s.txn().depth(s) < 2 {
+            // The first change of all: what the core has is what this session would read.
+            let known = self.with_cache(s, |cache| cache.clone())?;
+            s.slot::<Local>().cache = known;
+        }
         let local = s.slot::<Local>();
-        (local.changed, local.written) = (true, true);
+        local.changed = true;
         local.counter += 1;
-        local.cache = Cache::default();
+        if measured {
+            local.written_statistics = true;
+            local.cache.forget(catalog);
+        } else {
+            local.written = true;
+            local.cache = Cache::default();
+        }
         local.changed_shared |= shared;
         local.changed_own |= !shared;
         if std::mem::replace(&mut local.hooked, true) {
@@ -313,6 +339,11 @@ impl RelCatalog {
         Ok(Some(Rc::new(rel)))
     }
 
+    /// Whether the session wrote statistics that its next command sees and this one does not.
+    fn is_in_doubt(s: &mut Session, catalog: Oid) -> bool {
+        has_statistics(catalog) && s.slot::<Local>().written_statistics
+    }
+
     /// The row of an object by a cache, and its write.
     fn found(&self, s: &mut Session, cache: CacheId, keys: &[Datum]) -> SqlResult<Option<Found>> {
         let key = (cache, key_bytes(keys));
@@ -323,7 +354,9 @@ impl RelCatalog {
         let filter: Vec<_> = columns.iter().copied().zip(keys.iter().cloned()).collect();
         let row = self.read(s, catalog, &filter)?.into_iter().next();
         let row = row.map(|r| (r.row, Stamp::default().and(r.write)));
-        self.with_cache(s, |c| c.rows.insert(key, row.clone()))?;
+        if !Self::is_in_doubt(s, catalog) {
+            self.with_cache(s, |c| c.rows.insert(key, row.clone()))?;
+        }
         Ok(row)
     }
 
@@ -339,7 +372,9 @@ impl RelCatalog {
         sort(&mut rows, columns);
         let stamp = stamp(&rows);
         let found: Listed = (rows.into_iter().map(|r| r.row).collect(), stamp);
-        self.with_cache(s, |c| c.lists.insert(key, found.clone()))?;
+        if !Self::is_in_doubt(s, catalog) {
+            self.with_cache(s, |c| c.lists.insert(key, found.clone()))?;
+        }
         Ok(found)
     }
 }
@@ -396,7 +431,9 @@ impl Catalog for RelCatalog {
             return Ok(rows);
         }
         let rows: Rc<[Rc<Row>]> = self.scan(s, catalog, filter)?.into();
-        self.with_cache(s, |c| c.scans.insert(key, rows.clone()))?;
+        if !Self::is_in_doubt(s, catalog) {
+            self.with_cache(s, |c| c.scans.insert(key, rows.clone()))?;
+        }
         Ok(rows)
     }
 

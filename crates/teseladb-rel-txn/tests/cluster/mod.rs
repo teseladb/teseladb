@@ -19,7 +19,7 @@ use teseladb_range::ack::{W, WriteConcern};
 use teseladb_range::changed::{ChangedPage, Since};
 use teseladb_range::host::{
     ChangesReq, DeleteReq, RangeError, RangeHost, ReadSpec, Reply, ReqId, RowsScan, TxnOp, TxnReq,
-    next_key,
+    next_key, values_of,
 };
 use teseladb_range::push::TxnView;
 use teseladb_range::pushdown::{self, Program, Room};
@@ -85,6 +85,8 @@ struct Node {
     kept: Option<Vec<Ask>>,
     /// How many requests the ranges have been sent.
     asked: usize,
+    /// The first key of each read the ranges have been sent.
+    reads: Vec<Vec<u8>>,
     /// The first key of each request they have been sent, but for the writes of others, since the last time it was looked at.
     requests: Vec<Vec<u8>>,
     /// What its replicas write.
@@ -241,6 +243,7 @@ impl TestCluster {
             later: vec![],
             kept: None,
             asked: 0,
+            reads: vec![],
             requests: vec![],
             written,
             heard: vec![],
@@ -452,6 +455,11 @@ impl TestCluster {
         self.0.borrow().asked
     }
 
+    /// The first key of each read the ranges have been sent since the last time.
+    pub fn reads(&self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.0.borrow_mut().reads)
+    }
+
     /// The first key of each request the ranges have been sent since this was asked, reads and sizes too.
     pub fn take_requests(&self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.0.borrow_mut().requests)
@@ -491,6 +499,7 @@ impl TestCluster {
         how: Option<RowsScan>,
     ) -> Result<Reply, RangeError> {
         let mut n = self.0.borrow_mut();
+        n.reads.push(key.to_vec());
         if let (Some(scans), Some((end, _))) = (&mut n.scans, &scan) {
             scans.push((self.1, (key.to_vec(), end.clone())));
         }
@@ -592,11 +601,13 @@ impl Cluster for TestCluster {
         keys: &[Vec<u8>],
         read: &Read,
     ) -> SqlResult<Result<Vec<Option<Vec<u8>>>, RangeError>> {
-        let value = |k: &Vec<u8>| match self.read(k, None, false, read)? {
-            Reply::Value { value, .. } => Ok(value.map(|(_, v)| v)),
+        let Some(last) = keys.last() else { return Ok(Ok(Vec::new())) };
+        let scan = Some(([last.as_slice(), &[0]].concat(), keys.len()));
+        let how = Some(RowsScan::Keys(keys.into()));
+        Ok(self.read_rows(&keys[0], scan, false, read, how).map(|r| match r {
+            Reply::Pieces(pieces) => values_of(keys, pieces),
             other => panic!("{other:?}"),
-        };
-        Ok(keys.iter().map(value).collect())
+        }))
     }
 
     fn scan(

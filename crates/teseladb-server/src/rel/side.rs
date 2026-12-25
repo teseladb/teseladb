@@ -26,13 +26,14 @@ use teseladb_rel_session::node::{Activity, Answer, Ask, Kind, Peers, Statements,
 use teseladb_rel_session::stat::statements_are_kept;
 use teseladb_rel_session::wiring::{Core, Place};
 use teseladb_rel_store::index::derived::Derived;
+use teseladb_rel_store::maintenance::database_span;
 use teseladb_rel_txn::port::Cluster;
 use teseladb_rel_txn::prepared;
 use teseladb_rel_txn::size::Sizes;
 use teseladb_sqlwire::rel::cancel::CancelKey;
 use teseladb_types::NodeId;
 
-use super::cluster::NodeCluster;
+use super::cluster::{NodeCluster, leader_of};
 use super::conn::Conn;
 use super::crew;
 use super::outside::{self, CorePort};
@@ -441,12 +442,8 @@ impl Side {
             }
         }
         self.appear()?;
-        if !ready {
-            if !self.make_ready()? {
-                return Ok(());
-            }
-            // The catalogs of a new cluster have no statistics, and until they do their queries are planned blindly.
-            self.analyze_at.set(now());
+        if !ready && !self.make_ready()? {
+            return Ok(());
         }
         if !self.node.knows_locks() {
             self.learn_locks()?;
@@ -498,7 +495,8 @@ impl Side {
         self.analyzing.set(true);
         let side = self.clone();
         crate::engine_jobs::spawn(move || {
-            let done = background::analyze(&mut || side.session_of_long_work());
+            let is_mine = |database| side.leads_catalogs_of(database);
+            let done = background::analyze(&mut || side.session_of_long_work(), &is_mine);
             let (errors, nap) = done.unwrap_or_else(|e| (vec![e], background::NAP));
             if !side.node.is_stopping() {
                 errors.iter().for_each(outside::log);
@@ -506,6 +504,14 @@ impl Side {
             side.analyze_at.set(now() + nap * 1_000_000);
             side.analyzing.set(false);
         });
+    }
+
+    /// Whether this node leads the range where the catalogs of a database begin, so that of all the nodes one looks after
+    /// it. While they do not agree on the leader two of them may, or none until the next time.
+    fn leads_catalogs_of(&self, database: Oid) -> bool {
+        let start = database_span(database.0).start;
+        let range = self.node.handle.routes.lookup(&start);
+        range.as_ref().and_then(leader_of) == Some(self.node.handle.node.0)
     }
 
     /// Says that the node is there.

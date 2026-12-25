@@ -159,7 +159,7 @@ pub trait Cluster {
     fn post_after(&self, ask: Ask, then: Then);
     /// Sends requests nobody waits for. They may be lost.
     fn post(&self, asks: Vec<Ask>);
-    /// The values of some keys of one range.
+    /// The values of some keys of one range, each after the one before.
     fn get(
         &self,
         keys: &[Vec<u8>],

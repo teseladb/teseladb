@@ -108,6 +108,7 @@ impl Client {
         let mut order: Vec<usize> = (0..keys.len()).collect();
         order.sort_by(|a, b| keys[*a].cmp(&keys[*b]));
         let mut left: Vec<Vec<u8>> = order.iter().map(|i| keys[*i].clone()).collect();
+        left.dedup();
         let mut found: Vec<Option<Vec<u8>>> = Vec::with_capacity(keys.len());
         let mut tries = 0;
         while !left.is_empty() {
@@ -131,8 +132,11 @@ impl Client {
         }
         self.go_on()?;
         let mut out = vec![None; keys.len()];
-        for (at, f) in order.into_iter().zip(found) {
-            out[at] = f.map(|bytes| value(&bytes, None)).transpose()?;
+        let mut place = 0;
+        for (n, at) in order.iter().enumerate() {
+            // One asked for twice was read once.
+            place += usize::from(n > 0 && keys[order[n - 1]] != keys[*at]);
+            out[*at] = found[place].as_deref().map(|bytes| value(bytes, None)).transpose()?;
         }
         Ok(out)
     }

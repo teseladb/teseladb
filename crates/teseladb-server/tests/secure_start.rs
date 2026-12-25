@@ -216,9 +216,9 @@ fn the_audit_log_records_logins_roles_and_refusals_without_secrets() {
     let named = |user: &str| format!(r#""user" : "{user}", "db" : "admin""#);
     let (owner, auditor) = (named(&user), named("auditor"));
     let good = r#""result" : 0 }"#;
-    assert_eq!(lines("authenticate", &[&owner, "SCRAM-SHA-256", good]), 1, "{text}");
-    assert_eq!(lines("authenticate", &[&auditor, "SCRAM-SHA-256"]), 2, "{text}");
-    assert_eq!(lines("authenticate", &[&auditor, "SCRAM-SHA-256", good]), 1, "{text}");
+    assert_eq!(lines("authenticate", &[&owner, "scram-sha-256", good]), 1, "{text}");
+    assert_eq!(lines("authenticate", &[&auditor, "scram-sha-256"]), 2, "{text}");
+    assert_eq!(lines("authenticate", &[&auditor, "scram-sha-256", good]), 1, "{text}");
     assert_eq!(lines("sqlStatement", &[&owner, "create role auditor", good]), 1, "{text}");
     assert_eq!(lines("sqlStatement", &[&auditor, r#""sqlState" : "42501""#]), 1, "{text}");
     assert_eq!(lines("logout", &[&auditor]), 1, "{text}");

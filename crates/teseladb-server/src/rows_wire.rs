@@ -56,6 +56,12 @@ impl ScanRows {
                 put_hlc(e, since.all);
                 put_hlc(e, since.own);
             }
+            RowsScan::Keys(keys) => {
+                e.u8(3).var(keys.len() as u64);
+                keys.iter().for_each(|key| {
+                    e.bytes(key);
+                });
+            }
         }
     }
 
@@ -66,15 +72,22 @@ impl ScanRows {
         let view = TxnView { rows: get_row_view(d)?, ..view };
         let uncertain_to = if d.bool()? { Some(get_hlc(d)?) } else { None };
         let offset = d.position();
-        let how = match d.u8()? {
-            0 => RowsScan::Columns,
-            1 => {
-                let bytes = usize::try_from(d.var()?).unwrap_or(usize::MAX);
-                RowsScan::program(Arc::new(Program::decode(d)?), bytes)
-            }
-            2 => RowsScan::Changed { since: Since { all: get_hlc(d)?, own: get_hlc(d)? } },
-            _ => return Err(DecodeError::InvalidValue { offset }),
-        };
+        let how =
+            match d.u8()? {
+                0 => RowsScan::Columns,
+                1 => {
+                    let bytes = usize::try_from(d.var()?).unwrap_or(usize::MAX);
+                    RowsScan::program(Arc::new(Program::decode(d)?), bytes)
+                }
+                2 => RowsScan::Changed { since: Since { all: get_hlc(d)?, own: get_hlc(d)? } },
+                // A count past the bytes that are left ends at the first key that is missing.
+                3 => RowsScan::Keys(
+                    (0..d.var()?)
+                        .map(|_| Ok(d.bytes()?.to_vec()))
+                        .collect::<Result<_, DecodeError>>()?,
+                ),
+                _ => return Err(DecodeError::InvalidValue { offset }),
+            };
         Ok(ScanRows { start, end, limit, at, view, uncertain_to, how })
     }
 
@@ -171,7 +184,8 @@ mod tests {
         view.rows.below = Some(3);
         let mark = Hlc { physical: 9, logical: 1 };
         let program = RowsScan::program(Arc::new(program), 1 << 20);
-        for how in [RowsScan::Columns, program, RowsScan::Changed { since: mark.into() }] {
+        let keys = RowsScan::Keys(Arc::from([vec![1], vec![1, 0]]));
+        for how in [RowsScan::Columns, program, RowsScan::Changed { since: mark.into() }, keys] {
             for uncertain_to in [None, Some(mark)] {
                 let request = RemoteReq::ScanRows(Box::new(ScanRows {
                     start: vec![1],

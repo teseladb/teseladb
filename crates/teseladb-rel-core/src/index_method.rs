@@ -151,6 +151,15 @@ pub trait SearchIndex: Debug {
     fn as_any(&self) -> &dyn Any;
     /// What it keeps of a row, from the values of its columns; `None` when nobody can find it.
     fn entry(&self, s: &mut Session, values: &[Option<Datum>]) -> SqlResult<Option<Vec<u8>>>;
+    /// The part of [`SearchIndex::entry`] that is worked out again without asking anybody: two rows with the same one have
+    /// the same entry.
+    fn name_of(&self, s: &mut Session, values: &[Option<Datum>]) -> SqlResult<Option<Vec<u8>>> {
+        self.entry(s, values)
+    }
+    /// That part of an entry already made.
+    fn name_in(&self, entry: &[u8]) -> SqlResult<Vec<u8>> {
+        Ok(entry.to_vec())
+    }
     /// The conditions with all that a session has to work out, so that [`SearchRows::find`] does not need one.
     fn prepare(&self, s: &mut Session, keys: &[ScanKey]) -> SqlResult<Vec<ScanKey>>;
     /// Where the rows are looked for, without any.
@@ -219,7 +228,7 @@ pub fn extension_method(s: &mut Session, handler: Oid) -> SqlResult<ExtensionMet
 }
 
 /// What an index keeps of a row of its table.
-pub type EntryOf = Rc<dyn Fn(&mut Session, &Row) -> SqlResult<Option<Vec<u8>>>>;
+pub type NameOf = Rc<dyn Fn(&mut Session, &Row) -> SqlResult<Option<Vec<u8>>>>;
 
 /// A search of the transaction, for the functions that say how well a row meets it.
 #[derive(Clone)]
@@ -230,12 +239,38 @@ pub struct Search {
     pub index_oid: Oid,
     /// What the index does.
     pub index: Rc<dyn SearchIndex>,
-    /// What it keeps of a row.
-    pub entry_of: EntryOf,
+    /// The part of what it keeps of a row that names it ([`SearchIndex::name_of`]).
+    pub name_of: NameOf,
     /// The conditions.
     pub keys: Vec<ScanKey>,
-    /// The score of each row found, by what the index keeps of it: two rows with the same have the same score.
-    pub scores: Rc<BTreeMap<Rc<[u8]>, f32>>,
+    /// The conditions as [`SearchIndex::prepare`] left them.
+    pub prepared: Vec<ScanKey>,
+    /// The rows found, by their names: two rows with the same one have the same score.
+    pub found: Rc<BTreeMap<Vec<u8>, Found>>,
+}
+
+/// What a search found of a row.
+#[derive(Clone, Debug)]
+pub struct Found {
+    /// What the index keeps of it.
+    pub entry: Rc<[u8]>,
+    /// How well it meets the search.
+    pub score: f32,
+}
+
+/// The rows found by their names, for [`Search::found`].
+///
+/// # Errors
+///
+/// An entry is wrong.
+pub fn by_name(
+    index: &dyn SearchIndex,
+    found: &[Match],
+) -> SqlResult<Rc<BTreeMap<Vec<u8>, Found>>> {
+    let named = found
+        .iter()
+        .map(|m| Ok((index.name_in(&m.entry)?, Found { entry: m.entry.clone(), score: m.score })));
+    named.collect::<SqlResult<_>>().map(Rc::new)
 }
 
 /// The last searches of the transaction, the last one at the end. In a slot of the session.

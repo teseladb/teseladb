@@ -111,7 +111,7 @@ impl Triggers {
             return Ok(found.clone());
         }
         let filter = [(tg::TGRELID, rel.oid.into())];
-        let rows = s.catalog().scan(s, PgTrigger::CATALOG, &filter)?;
+        let rows = s.catalog().known(s, PgTrigger::CATALOG, &filter)?;
         let all = rows.iter().map(|r| trigger_of(r).map(Rc::new));
         let mut all = all.collect::<SqlResult<Vec<_>>>()?;
         all.sort_by(|a, b| a.name.cmp(&b.name));

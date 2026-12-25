@@ -38,7 +38,7 @@ pub const FUNCTIONS: &[(&str, PgFn)] = &[
 /// The policies of a table, in the order of their names.
 pub fn policies(s: &mut Session, table: Oid) -> SqlResult<Vec<PgPolicy>> {
     let filter = [(pg_policy::POLRELID, table.into())];
-    let rows = s.catalog().scan(s, PgPolicy::CATALOG, &filter)?;
+    let rows = s.catalog().known(s, PgPolicy::CATALOG, &filter)?;
     let mut found = rows.iter().map(|r| PgPolicy::of(r)).collect::<SqlResult<Vec<_>>>()?;
     found.sort_by(|a, b| a.polname.cmp(&b.polname));
     Ok(found)

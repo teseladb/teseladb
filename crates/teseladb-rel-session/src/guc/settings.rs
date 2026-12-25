@@ -182,8 +182,9 @@ pub(crate) fn of_another(s: &mut Session, database: Oid, name: &str) -> SqlResul
             (pg_db_role_setting::SETDATABASE, database.into()),
             (pg_db_role_setting::SETROLE, Oid::INVALID.into()),
         ];
-        let rows = s.catalog().scan(s, pg_db_role_setting::DB_ROLE_SETTING_RELATION_ID, &filter)?;
-        for row in rows {
+        let rows =
+            s.catalog().known(s, pg_db_role_setting::DB_ROLE_SETTING_RELATION_ID, &filter)?;
+        for row in rows.iter() {
             let Some(settings) = row.get(pg_db_role_setting::SETCONFIG) else { continue };
             let found = pairs(s, settings)?.into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
             if let Some((_, value)) = found {
@@ -209,8 +210,9 @@ pub fn apply(s: &mut Session) -> SqlResult<()> {
             (pg_db_role_setting::SETDATABASE, database.into()),
             (pg_db_role_setting::SETROLE, role.into()),
         ];
-        let rows = s.catalog().scan(s, pg_db_role_setting::DB_ROLE_SETTING_RELATION_ID, &filter)?;
-        for row in rows {
+        let rows =
+            s.catalog().known(s, pg_db_role_setting::DB_ROLE_SETTING_RELATION_ID, &filter)?;
+        for row in rows.iter() {
             let Some(settings) = row.get(pg_db_role_setting::SETCONFIG) else { continue };
             for (name, value) in pairs(s, settings)? {
                 let (value, context, action) = (Some(&*value), Context::Suset, Action::Set);

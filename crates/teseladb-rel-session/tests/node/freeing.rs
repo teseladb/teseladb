@@ -288,6 +288,6 @@ fn a_node_frees_what_every_database_left() {
     let at = storage(&mut c);
     done(&mut c, &["drop table t"]);
     let mut session = || Ok(c.core.session(c.cluster.clone(), Mute::new()).0);
-    let (errors, _) = background::analyze(&mut session).expect("the databases");
+    let (errors, _) = background::analyze(&mut session, &|_| true).expect("the databases");
     assert_eq!((errors, keys(&c, at)), (Vec::new(), 0));
 }

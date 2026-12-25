@@ -88,22 +88,40 @@ impl Client {
         (database, settings): (Oid, Vec<(String, String)>),
         asked: &[(String, String)],
     ) -> Client {
+        let mut c = Client::outside(core, cluster, nodes, settings);
+        let (backend, node) = (c.port.backend(), &c.nodes.0[c.nodes.1]);
+        node.borrow_mut().note(backend, |a| (a.user, a.database) = (Oid(10), database));
+        let session = &mut c.session;
+        session.database = database;
+        // As a connection starts, in a transaction of its own.
+        block::start_transaction_command(session).expect("a transaction");
+        guc::start(session, teseladb_names::rel::PRODUCT_LOWER, asked).expect("the settings");
+        block::commit_transaction_command(session).expect("its end");
+        c.port.sent.take();
+        c
+    }
+
+    /// One that did not say yet who it is nor its database.
+    fn outside(
+        core: Rc<Core>,
+        cluster: Rc<TestCluster>,
+        nodes: Nodes,
+        settings: Vec<(String, String)>,
+    ) -> Client {
         let key = nodes.0[nodes.1].borrow_mut().enter(3, [7; 32], Deaf::default());
-        let backend = key.backend.0;
-        nodes.0[nodes.1].borrow_mut().note(backend, |a| (a.user, a.database) = (Oid(10), database));
         // Its locks are its own.
         let cluster = cluster.seat();
         cluster.sit(nodes.1 as u64 + 1);
-        let port = Mute::numbered(backend);
+        let port = Mute::numbered(key.backend.0);
         *port.settings.borrow_mut() = settings;
-        let (mut session, _) = core.session(cluster.clone(), port.clone());
-        session.database = database;
-        // As a connection starts, in a transaction of its own.
-        block::start_transaction_command(&mut session).expect("a transaction");
-        guc::start(&mut session, teseladb_names::rel::PRODUCT_LOWER, asked).expect("the settings");
-        block::commit_transaction_command(&mut session).expect("its end");
-        port.sent.take();
+        let (session, _) = core.session(cluster.clone(), port.clone());
         Client { session, port, core, cluster, nodes }
+    }
+
+    /// Another one to the same core, which did not start yet.
+    pub fn arriving(&self) -> Client {
+        let settings = self.port.settings.borrow().clone();
+        Client::outside(self.core.clone(), self.cluster.clone(), self.nodes.clone(), settings)
     }
 
     /// The number of its session.
@@ -542,7 +560,7 @@ fn a_table_that_changed_much_is_analyzed_by_the_node() {
     c.send("insert into much select generate_series(1, 100); insert into little values (1)");
     assert_eq!(c.send(rows), "reltuples\n-1\n[SELECT 1]\n");
     let mut session = || Ok(c.core.session(c.cluster.clone(), Mute::new()).0);
-    let (errors, nap) = background::analyze(&mut session).expect("the databases");
+    let (errors, nap) = background::analyze(&mut session, &|_| true).expect("the databases");
     assert_eq!((errors, nap), (Vec::new(), background::NAP));
     assert_eq!(c.send(rows), "reltuples\n100\n[SELECT 1]\n");
     let little = c.send("select reltuples from pg_class where relname = 'little'");
@@ -550,30 +568,80 @@ fn a_table_that_changed_much_is_analyzed_by_the_node() {
 }
 
 #[test]
-fn a_node_measures_the_catalogs_of_every_database_also_without_autovacuum() {
+fn the_catalogs_of_a_new_cluster_are_analyzed_when_it_is_made() {
     let mut c = Client::new();
+    let left = "select relname from pg_class where relkind = 'r' and reltuples < 0";
+    let counted = "select reltuples = (select count(*) from pg_proc) as counted from pg_class where relname = 'pg_proc'";
+    let known = "select count(*) from pg_stats where tablename = 'pg_proc' and attname = 'proname'";
+    for database in [1, 4, 5] {
+        let mut c = c.inside(Oid(database));
+        assert_eq!(c.send(left), "relname\npg_statistic\n[SELECT 1]\n", "{database}");
+        assert_eq!(c.send(counted), "counted\nt\n[SELECT 1]\n", "{database}");
+        assert_eq!(c.send(known), "count\n1\n[SELECT 1]\n", "{database}");
+    }
+    // What is worked out of the rows in memory is what comes out of the ranges.
+    let sizes = "select sum(relpages) from pg_class where relkind in ('r', 'i') and relname <> 'pg_statistic'";
+    let total = |said: String| -> f64 { said.lines().nth(1).unwrap().parse().unwrap() };
+    let before = total(c.send(sizes));
+    c.send("analyze");
+    let after = total(c.send(sizes));
+    assert!((after / before - 1.0).abs() < 0.1, "{before} pages, and then {after}");
+}
+
+/// What a node does by itself once it starts, with nothing changed: it looks at what it has and analyzes nothing.
+#[test]
+fn a_new_cluster_leaves_no_work_for_later() {
+    let mut c = Client::new();
+    let stamp = "select string_agg(xmin::text, ',' order by oid) from pg_class";
+    let before = c.send(stamp);
+    c.cluster.reads();
+    let mut session = || Ok(c.core.session(c.cluster.clone(), Mute::new()).0);
+    let done = background::analyze(&mut session, &|_| true).expect("the databases");
+    let asked = c.cluster.reads().len();
+    assert_eq!(done, (Vec::new(), background::NAP));
+    assert_eq!(c.send(stamp), before);
+    assert!(asked <= 50, "{asked} reads");
+}
+
+/// A database is a copy of its template, with the statistics that this one has.
+#[test]
+fn a_new_database_has_the_statistics_of_its_template() {
+    let mut c = Client::new();
+    assert_eq!(c.send("create database other"), "[CREATE DATABASE]\n");
+    let made = c.send("select oid from pg_database where datname = 'other'");
+    let mut other = c.inside(Oid(made.lines().nth(1).unwrap().parse().unwrap()));
+    let left = "select relname from pg_class where relkind = 'r' and reltuples < 0";
+    assert_eq!(other.send(left), "relname\npg_statistic\n[SELECT 1]\n");
+    let known = "select count(*) from pg_stats where tablename = 'pg_proc' and attname = 'proname'";
+    assert_eq!(other.send(known), "count\n1\n[SELECT 1]\n");
+}
+
+/// Three nodes that look after a cluster do the work of one, whatever each of them has.
+#[test]
+fn the_nodes_share_the_work_of_the_databases() {
+    let mut c = Client::new();
+    let work = |c: &Client, node: Option<u32>| {
+        let mut session = || Ok(c.core.session(c.cluster.clone(), Mute::new()).0);
+        let is_mine = |database: Oid| node.is_none_or(|n| database.0 % 3 == n);
+        let (errors, _) = background::analyze(&mut session, &is_mine).expect("the databases");
+        assert_eq!(errors, []);
+        c.cluster.reads().len()
+    };
+    c.cluster.reads();
+    let whole = work(&c, None);
+    let shared: usize = (0..3).map(|node| work(&c, Some(node))).sum();
+    // Each one reads which databases there are.
+    assert!(shared <= whole + 6, "{shared} reads, and one node alone {whole}");
     c.send("create table much (a int)");
     c.send("insert into much select generate_series(1, 100)");
-    let mut other = c.inside(Oid(1));
-    let locked = other.send("begin; lock table pg_default_acl in share update exclusive mode");
-    assert_eq!(locked, "[BEGIN]\n[LOCK TABLE]\n");
-    let mut session = || {
-        let port = Mute::new();
-        port.settings.borrow_mut().push(("autovacuum".to_owned(), "off".to_owned()));
-        Ok(c.core.session(c.cluster.clone(), port).0)
-    };
-    let first = background::analyze(&mut session).expect("the databases");
-    assert_eq!(first, (Vec::new(), background::SOON), "one is locked");
-    other.send("rollback");
-    let second = background::analyze(&mut session).expect("the databases");
-    assert_eq!(second, (Vec::new(), background::NAP));
-    let left = "select relname from pg_class where relkind = 'r' and oid < 16384 and reltuples < 0";
-    for database in [1, 4, 5] {
-        let said = c.inside(Oid(database)).send(left);
-        assert_eq!(said, "relname\npg_statistic\n[SELECT 1]\n", "{database}");
+    let rows = "select reltuples from pg_class where relname = 'much'";
+    let (mine, others) = (c.session.database.0 % 3, "reltuples\n-1\n[SELECT 1]\n");
+    for node in (0..3).filter(|node| *node != mine) {
+        work(&c, Some(node));
     }
-    let rows = c.send("select reltuples from pg_class where relname = 'much'");
-    assert_eq!(rows, "reltuples\n-1\n[SELECT 1]\n", "the tables of a user wait for autovacuum");
+    assert_eq!(c.send(rows), others);
+    work(&c, Some(mine));
+    assert_eq!(c.send(rows), "reltuples\n100\n[SELECT 1]\n");
 }
 
 #[test]
@@ -845,7 +913,7 @@ fn the_temporary_schemas_of_a_session_that_broke_go() {
     assert_eq!(c.send(TEMPORARY), all);
     let clean = |c: &Client| {
         let mut session = || Ok(c.core.session(c.cluster.clone(), Mute::new()).0);
-        let (errors, _) = background::analyze(&mut session).expect("the databases");
+        let (errors, _) = background::analyze(&mut session, &|_| true).expect("the databases");
         assert_eq!(errors, []);
     };
     clean(&c);
@@ -927,7 +995,7 @@ fn the_temporary_schema_of_a_session_that_has_just_come_stays() {
         node::attach(&mut s, Rc::new(Late(c.nodes.clone())));
         Ok(s)
     };
-    let (errors, _) = background::analyze(&mut session).expect("the databases");
+    let (errors, _) = background::analyze(&mut session, &|_| true).expect("the databases");
     let said: Vec<_> = errors.into_iter().map(|e| e.message).collect();
     assert_eq!(said, [format!("the temporary schema of session {number} is in use again")]);
     let both = format!("nspname\npg_temp_{number}\npg_toast_temp_{number}\n[SELECT 2]\n");

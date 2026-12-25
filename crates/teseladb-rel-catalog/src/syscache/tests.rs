@@ -163,3 +163,85 @@ fn what_a_statement_writes_by_itself_is_seen_and_changes_the_version() {
     txn.commit(s).unwrap();
     assert!(exists(s, "a") && catalog.version(s) != first);
 }
+
+/// A row of statistics of the first column of a table, which says that a part of its values is null.
+fn measured(table: Oid, nulls: f32) -> Row {
+    let mut row = vec![None; pg_statistic::NATTS_PG_STATISTIC as usize];
+    let mut set = |column: i16, value: Datum| row[column as usize - 1] = Some(value);
+    set(pg_statistic::STARELID, table.into());
+    set(pg_statistic::STAATTNUM, 1i16.into());
+    set(pg_statistic::STAINHERIT, false.into());
+    set(pg_statistic::STANULLFRAC, nulls.into());
+    for column in [pg_statistic::STAWIDTH, pg_statistic::STADISTINCT] {
+        let zero = if column == pg_statistic::STAWIDTH { 0i32.into() } else { 0f32.into() };
+        set(column, zero);
+    }
+    for slot in 0..5 {
+        set(pg_statistic::STAKIND1 + slot, 0i16.into());
+        set(pg_statistic::STAOP1 + slot, Oid::INVALID.into());
+        set(pg_statistic::STACOLL1 + slot, Oid::INVALID.into());
+    }
+    Row(row)
+}
+
+fn nulls(s: &mut Session) -> Option<f32> {
+    let key = [PgType::CATALOG.into(), 1i16.into(), false.into()];
+    let row = s.lookup(CacheId::Statrelattinh, &key).unwrap()?;
+    Some(row.need(pg_statistic::STANULLFRAC).unwrap().as_f32().unwrap())
+}
+
+#[test]
+fn what_was_read_stays_when_only_statistics_are_written() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    let (catalog, txn) = (s.catalog(), s.txn());
+    let statistics = pg_statistic::STATISTIC_RELATION_ID;
+    let read = |s: &mut Session| {
+        (s.relation(PgType::CATALOG).unwrap(), s.type_info(pg_type::INT4OID).unwrap())
+    };
+    let same = |a: &(Rc<Relation>, Rc<TypeInfo>), b: &(Rc<Relation>, Rc<TypeInfo>)| {
+        Rc::ptr_eq(&a.0, &b.0) && Rc::ptr_eq(&a.1, &b.1)
+    };
+    let before = read(s);
+    let version = catalog.version(s);
+    assert_eq!(nulls(s), None);
+    txn.begin(s, Isolation::ReadCommitted, false, false).unwrap();
+    catalog.insert(s, statistics, measured(PgType::CATALOG, 0.25)).unwrap();
+    assert!(same(&before, &read(s)), "what the core had");
+    assert!(catalog.version(s) > version, "the plans made with others are not good");
+    nulls(s);
+    txn.command_counter_increment(s).unwrap();
+    assert_eq!(nulls(s), Some(0.25));
+    catalog.update(s, statistics, measured(PgType::CATALOG, 0.5)).unwrap();
+    nulls(s);
+    txn.command_counter_increment(s).unwrap();
+    assert_eq!(nulls(s), Some(0.5));
+    assert!(same(&before, &read(s)));
+    // Any other change leaves nothing of what was read.
+    catalog.insert(s, PgNamespace::CATALOG, schema(20000, "a")).unwrap();
+    assert!(!same(&before, &read(s)));
+    txn.rollback(s).unwrap();
+    assert_eq!(nulls(s), None);
+}
+
+#[test]
+fn a_change_of_another_core_is_seen_after_statistics_are_written() {
+    let initial = initial().unwrap();
+    let host = MemoryHost::new();
+    let other = Leases::new(Rc::new(host.core(2)));
+    let catalog = RelCatalog::new(&initial, Rc::new(Leases::new(Rc::new(host)))).unwrap();
+    let mut kit = teseladb_rel_testkit::Kit::with_catalogs(&[], initial.tables, |services| {
+        teseladb_rel_core::Services { catalog: Rc::new(catalog), ..services }
+    });
+    let s = &mut kit.session;
+    let (catalog, txn) = (s.catalog(), s.txn());
+    let before = s.relation(PgType::CATALOG).unwrap();
+    txn.begin(s, Isolation::ReadCommitted, false, false).unwrap();
+    let statistics = pg_statistic::STATISTIC_RELATION_ID;
+    catalog.insert(s, statistics, measured(PgType::CATALOG, 0.25)).unwrap();
+    assert!(Rc::ptr_eq(&before, &s.relation(PgType::CATALOG).unwrap()));
+    let database = s.database;
+    other.change(s, database).unwrap();
+    assert!(!Rc::ptr_eq(&before, &s.relation(PgType::CATALOG).unwrap()));
+    txn.rollback(s).unwrap();
+}

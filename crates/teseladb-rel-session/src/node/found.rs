@@ -11,16 +11,13 @@ use teseladb_rel_catalog::system_views::{install, run};
 use teseladb_rel_catalog::{RelCatalog, relcache};
 use teseladb_rel_core::ids::{pg_class, pg_statistic};
 use teseladb_rel_core::relation::{Relation, TypeInfo};
-use teseladb_rel_core::services::{
-    Direction, Isolation, RowLock, ScanSpec, WaitPolicy, WriteOutcome,
-};
+use teseladb_rel_core::services::{Direction, Isolation, RowLock, ScanSpec, WriteOutcome};
 use teseladb_rel_core::{
     CacheId, Catalog, Datum, HashMap, Oid, Row, Session, SqlError, SqlResult, states,
 };
 use teseladb_rel_data::fts::dict::snowball::setup_script;
 use teseladb_rel_store::analyze;
 use teseladb_rel_store::kv::{Expect, KvSource, KvWrite, Op, ReadAt, See, WriteBatch};
-use teseladb_rel_store::online::alone;
 
 use super::alone::{Alone, Pairs};
 use crate::channel;
@@ -31,10 +28,9 @@ type Whole = (Pairs, Vec<(Vec<u8>, u64)>);
 
 /// The rows that go at a time.
 const BATCH: usize = 512;
-/// The first identifier of what a user makes: `FirstNormalObjectId`.
-const FIRST_NORMAL: Oid = Oid(16384);
-/// `ShareUpdateExclusiveLock`.
-const ANALYZE_LOCK: i32 = 4;
+/// How the catalogs are analyzed: whole, with nobody told.
+const ANALYZE: analyze::Options =
+    analyze::Options { columns: None, verbose: false, vacuum: false, auto: true };
 
 /// The catalogs as the ones that write them see them: only the rows they begin with.
 pub struct Founding {
@@ -140,8 +136,8 @@ pub type OpenSession<'a> = &'a dyn Fn(Oid, &Rc<Alone>, Rc<dyn Catalog>) -> SqlRe
 pub type Seed = Vec<(Rc<Relation>, Vec<Row>)>;
 
 /// Runs, in the memory of this process, what a new database has that is not in the first rows (the functions and the views
-/// of the system, `information_schema` and the extension of its language), and gives all its rows. They are always the
-/// same, with the same identifiers.
+/// of the system, `information_schema` and the extension of its language), works out the statistics of its catalogs, and
+/// gives all its rows. They are always the same, with the same identifiers.
 ///
 /// # Errors
 ///
@@ -173,6 +169,14 @@ pub fn seed(initial: &Initial, session: OpenSession<'_>) -> SqlResult<Seed> {
         },
         |s| run(s, EXTENSIONS),
     )?;
+    // The sizes are those of what is committed.
+    txn.commit(s)?;
+    txn.begin(s, Isolation::ReadCommitted, false, false)?;
+    // Here they cost nothing to the ranges, and no node has to do it for each database once it takes clients.
+    for catalog in unmeasured(s)? {
+        analyze::relation(s, catalog, &ANALYZE)?;
+    }
+    txn.command_counter_increment(s)?;
     let all = tables(s)?;
     // They go from here to each database.
     txn.rollback(s)?;
@@ -221,6 +225,8 @@ fn write(s: &mut Session, seed: &Seed, shared: bool) -> SqlResult<()> {
     for (rel, rows) in seed {
         if shared || !rel.row.bool(pg_class::RELISSHARED)? {
             insert(s, rel, rows)?;
+            // The rows a catalog begins with are not changes since it was analyzed.
+            analyze::auto::note_now(s, rel)?;
         }
     }
     txn.commit(s)
@@ -359,54 +365,17 @@ fn insert(s: &mut Session, rel: &Rc<Relation>, rows: &[Row]) -> SqlResult<()> {
     Ok(())
 }
 
-/// The catalogs of the database of a session that were never analyzed. A new cluster has them all so, and the row of each
-/// one in `pg_class` says when it no longer is: whoever goes on with the work of a node that fell needs nothing else.
-///
-/// # Errors
-///
-/// The catalogs cannot be read.
-pub fn unmeasured(s: &mut Session) -> SqlResult<Vec<Oid>> {
+/// The catalogs that were never analyzed, all but the one of the statistics, which has none.
+fn unmeasured(s: &mut Session) -> SqlResult<Vec<Oid>> {
     let mut out = Vec::new();
     for row in s.catalog().scan(s, PgClass::CATALOG, &[])? {
         let class = PgClass::of(&row)?;
-        // The statistics have no statistics.
         let kept = class.relkind == pg_class::RELKIND_RELATION
             && class.oid != pg_statistic::STATISTIC_RELATION_ID;
-        if kept && class.oid < FIRST_NORMAL && class.reltuples < 0.0 {
+        if kept && class.reltuples < 0.0 {
             out.push(class.oid);
         }
     }
     out.sort_unstable();
     Ok(out)
-}
-
-/// Works out the statistics of the catalogs of the database of a session, as the reference does when it makes a cluster.
-/// A node calls it outside any transaction, for each database, once it takes clients. Each catalog goes in a transaction
-/// of its own, and one that is analyzed is not again, so it can stop anywhere and be called by any node until
-/// [`unmeasured`] gives none. One that somebody has locked is left for the next call. Gives the errors of those that could
-/// not be.
-///
-/// # Errors
-///
-/// The catalogs cannot be read, or the session was told to stop.
-pub fn measure(s: &mut Session) -> SqlResult<Vec<SqlError>> {
-    let mut errors = Vec::new();
-    for catalog in alone(s, unmeasured)? {
-        s.check()?;
-        let done = alone(s, |s| {
-            let txn = s.txn();
-            if !txn.lock_table(s, catalog, ANALYZE_LOCK, WaitPolicy::Skip)? {
-                return Ok(());
-            }
-            // Another node may have done it.
-            let class = s.need(CacheId::Reloid, &[catalog.into()])?;
-            if PgClass::of(&class)?.reltuples >= 0.0 {
-                return Ok(());
-            }
-            let options = analyze::Options { auto: true, ..analyze::Options::default() };
-            analyze::relation(s, catalog, &options)
-        });
-        errors.extend(done.err());
-    }
-    Ok(errors)
 }

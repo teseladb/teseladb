@@ -12,7 +12,7 @@ use teseladb_rel_core::ids::pg_type::{
 };
 use teseladb_rel_core::ids::{CacheId, pg_class, pg_language, pg_type};
 use teseladb_rel_core::index_method::{
-    ExtensionMethod, MethodAnswer, Search, SearchColumn, SearchIndex, SearchRows, Searches,
+    ExtensionMethod, MethodAnswer, Search, SearchColumn, SearchIndex, SearchRows, Searches, by_name,
 };
 use teseladb_rel_core::index_support::{PLACEHOLDER, Support};
 use teseladb_rel_core::record::form;
@@ -173,9 +173,10 @@ impl Bench {
             relation: self.table,
             index_oid: Oid(1),
             index: self.index.clone(),
-            entry_of: Rc::new(move |s, row: &Row| index.entry(s, &row.0)),
+            name_of: Rc::new(move |s, row: &Row| index.name_of(s, &row.0)),
             keys,
-            scores: Rc::new(found.iter().map(|m| (m.entry.clone(), m.score)).collect()),
+            prepared,
+            found: by_name(&*self.index, &found)?,
         });
         assert!(found.windows(2).all(|w| w[0].score >= w[1].score));
         Ok(found.iter().map(|m| usize::from(m.key[0])).collect())
@@ -582,6 +583,18 @@ impl Models for Spent {
 }
 
 #[test]
+fn a_row_without_a_text_does_not_hide_those_with_one() {
+    let mut kit = kit();
+    kit.session.slot::<SessionModels>().0 = Some(Rc::new(RefCell::new(Topics)));
+    let index = try_open(&mut kit, &[("t", TEXTOID)], &[("model", "topics")]).unwrap();
+    let rows = vec![vec![text("cat")], vec![None], vec![text("food")], vec![text("")]];
+    let mut b = Bench::new(&[("t", TEXTOID)], &[], |_| rows);
+    b.kit.session.slot::<SessionModels>().0 = Some(Rc::new(RefCell::new(Topics)));
+    b.index = index;
+    assert_eq!(b.made(1, "tesela_semantic", &[text("pets"), Some(2.into()), None]), [0, 2]);
+}
+
+#[test]
 fn a_text_is_embedded_when_it_is_its_turn() {
     let mut kit = kit();
     kit.session.slot::<SessionModels>().0 = Some(Rc::new(RefCell::new(Spent)));
@@ -633,6 +646,27 @@ fn a_text_is_paid_once_it_has_its_vector() {
     call(&mut kit, "tesela_embed", &[text("m"), text("good"), Some(false.into())]).unwrap();
     call(&mut kit, "tesela_embed", &[text("m"), text("bad"), Some(false.into())]).unwrap_err();
     assert_eq!(noted.borrow().0, ["turn", "embed", "paid", "turn", "embed"]);
+}
+
+/// The score and the highlights of the rows found come from what the search left: a provider is not asked again for each row.
+#[test]
+fn what_a_search_found_is_told_without_asking_the_models() {
+    let mut kit = kit();
+    let noted = Rc::new(RefCell::new(Noted(Vec::new())));
+    kit.session.slot::<SessionModels>().0 = Some(noted.clone());
+    let index = try_open(&mut kit, &[("t", TEXTOID)], &[("model", "m")]).unwrap();
+    let rows = ["cat", "a dog and a cat"].map(|t| vec![text(t)]).to_vec();
+    let mut b = Bench::new(&[("t", TEXTOID)], &[], |_| rows);
+    b.kit.session.slot::<SessionModels>().0 = Some(noted.clone());
+    b.index = index;
+    let near = call(&mut b.kit, "tesela_semantic", &[text("pets"), Some(5.into()), None]).unwrap();
+    let words = call(&mut b.kit, "tesela_parse", &[text("cat"), None]).unwrap();
+    let both = array(&mut b.kit, TEXTOID, vec![near, words]);
+    assert_eq!(b.made(1, "tesela_boolean", &[both, None, None, None]), [0, 1]);
+    noted.borrow_mut().0.clear();
+    assert!(b.score(0) > b.score(1), "the shorter text is the better one");
+    assert_eq!(b.highlight(1, "t").unwrap(), ["a dog and a <b>cat</b>"]);
+    assert_eq!(noted.borrow().0, [""; 0]);
 }
 
 #[test]

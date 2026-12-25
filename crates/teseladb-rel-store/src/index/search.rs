@@ -6,7 +6,7 @@ use std::rc::Rc;
 use teseladb_keys::rel::TableSpace;
 use teseladb_rel_core::ids::pg_class;
 use teseladb_rel_core::index_method::{
-    Match, Search, SearchColumn, SearchIndex, SearchMethod, Searches,
+    Match, Search, SearchColumn, SearchIndex, SearchMethod, Searches, by_name,
 };
 use teseladb_rel_core::services::{Direction, RowScan, ScanKey, ScanSpec, StoredRow};
 use teseladb_rel_core::{Relation, Row, Session, SqlError, SqlResult};
@@ -117,7 +117,7 @@ fn find(
     };
     let found = looking(s, reader, index, what, |rows| rows.find(&prepared, Some(most)))?;
     if keys.iter().any(|k| searching.method.searches.contains(&k.strategy)) {
-        remember(s, reader, index, keys, &found)?;
+        remember(s, reader, index, (keys, prepared), &found)?;
     }
     let is_all = found.len() < most;
     Ok(Ranked { keys: found.into_iter().skip(so_far).map(|m| m.key).collect(), is_all })
@@ -127,7 +127,7 @@ fn remember(
     s: &mut Session,
     reader: &Reader,
     index: &Rc<Index>,
-    keys: &[ScanKey],
+    (keys, prepared): (&[ScanKey], Vec<ScanKey>),
     found: &[Match],
 ) -> SqlResult<()> {
     if s.slot::<Searches>().is_empty() {
@@ -138,14 +138,19 @@ fn remember(
         s.txn().at_end(s, Box::new(forget));
     }
     let of_row = index.clone();
-    let scores = found.iter().map(|m| (m.entry.clone(), m.score)).collect();
+    let method = search_of(index)?.index.clone();
+    let found = by_name(&*method, found)?;
     s.slot::<Searches>().remember(Search {
         relation: reader.table.rel.oid,
         index_oid: index.oid,
-        index: search_of(index)?.index.clone(),
-        entry_of: Rc::new(move |s, row| kept(s, &of_row, row)),
+        index: method,
+        name_of: Rc::new(move |s, row| {
+            let values = of_row.values(s, row, of_row.info.columns.len())?;
+            search_of(&of_row)?.index.name_of(s, &values)
+        }),
         keys: keys.to_vec(),
-        scores: Rc::new(scores),
+        prepared,
+        found,
     });
     Ok(())
 }

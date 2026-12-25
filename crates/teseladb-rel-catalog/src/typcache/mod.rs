@@ -251,10 +251,10 @@ pub fn default_opclass(s: &mut Session, type_oid: Oid, method: Oid) -> SqlResult
     let type_oid = get_base_type(s, type_oid)?;
     let category = category_of(s, type_oid)?;
     let filter = [(pg_opclass::OPCMETHOD, method.into())];
-    let rows = s.catalog().scan(s, pg_opclass::OPERATOR_CLASS_RELATION_ID, &filter)?;
+    let rows = s.catalog().known(s, pg_opclass::OPERATOR_CLASS_RELATION_ID, &filter)?;
     let (mut exact, mut preferred, mut other) = (Vec::new(), Vec::new(), Vec::new());
-    for row in rows {
-        let class = PgOpclass::of(&row)?;
+    for row in rows.iter() {
+        let class = PgOpclass::of(row)?;
         if !class.opcdefault {
             continue;
         }

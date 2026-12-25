@@ -14,6 +14,7 @@ use teseladb_rel_store::kv::{
     Kept, Kv, KvChanges, KvCursor, KvHandle, KvPages, KvPart, KvPieces, KvSource, KvValue, KvWrite,
     LockOutcome, Place, ReadAt, ScanOpts, Span, SpanStats, WriteBatch,
 };
+use teseladb_rel_txn::client::Name;
 
 /// Keys with their values.
 pub type Pairs = Vec<(Vec<u8>, Rc<[u8]>)>;
@@ -146,7 +147,9 @@ impl Kv for Counted {
     }
 
     fn stats(&mut self, span: &Span) -> SqlResult<SpanStats> {
-        self.kv.stats(span)
+        // The size of a table of the new cluster is worked out here, and it is the one it has in the ranges.
+        let stats = self.kv.stats(span)?;
+        Ok(SpanStats { bytes: stats.bytes + stats.keys * Name::LEN as u64, ..stats })
     }
 
     fn parts(&mut self, span: &Span) -> SqlResult<Vec<KvPart>> {

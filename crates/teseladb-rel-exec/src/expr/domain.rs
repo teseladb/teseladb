@@ -58,7 +58,7 @@ pub(crate) fn constraints(s: &mut Session, domain: Oid) -> SqlResult<Rc<Constrai
         all.not_null |= info.row.bool(pg_type::TYPNOTNULL)?;
         let filter = [(pg_constraint::CONTYPID, oid.into())];
         let mut level = Vec::new();
-        for row in s.catalog().scan(s, pg_constraint::CONSTRAINT_RELATION_ID, &filter)? {
+        for row in s.catalog().known(s, pg_constraint::CONSTRAINT_RELATION_ID, &filter)?.iter() {
             if row.char(pg_constraint::CONTYPE)? != pg_constraint::CONSTRAINT_CHECK {
                 continue;
             }

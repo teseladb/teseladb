@@ -17,7 +17,7 @@ use teseladb_rel_core::ids::{pg_class, pg_index};
 use teseladb_rel_core::{Oid, Relation, Session, SqlError, SqlResult, SqlState, states};
 use teseladb_rel_nodes::{ACL_MAINTAIN, Node};
 
-use crate::analyze::update_relation;
+use crate::analyze::update_relations;
 use crate::online::gather;
 use crate::size;
 use crate::store::RelStore;
@@ -102,14 +102,14 @@ fn rebuild_indexes(s: &mut Session, rel: &Rc<Relation>, verbose: bool) -> SqlRes
 fn count(s: &mut Session, rel: &Rc<Relation>) -> SqlResult<()> {
     let source = RelStore::of(s)?.source;
     let rows = size::keys(&source, s, rel)? as f64;
-    update_relation(s, rel.oid, rows, Some(!rel.indexes.is_empty()))?;
+    let mut sizes = vec![(rel.oid, rows, Some(!rel.indexes.is_empty()))];
     for oid in &rel.indexes {
         let index = s.relation(*oid)?;
         let whole = index.index.as_ref().is_some_and(|i| i.row.get(pg_index::INDPRED).is_none());
         // How many rows a partial index has is only known by who reads them.
         let known =
             if whole { rows } else { index.row.need(pg_class::RELTUPLES)?.as_f32()?.into() };
-        update_relation(s, *oid, known, None)?;
+        sizes.push((*oid, known, None));
     }
-    Ok(())
+    update_relations(s, &sizes)
 }

@@ -6,14 +6,11 @@ use teseladb_rel_store::analyze::auto;
 use teseladb_rel_store::online::alone;
 
 use crate::node::databases::sweep;
-use crate::node::found::{measure, unmeasured};
 use crate::node::freeing::free;
 use crate::{guc, temporary};
 
 /// The seconds of `autovacuum_naptime` that nobody changed.
 pub const NAP: i64 = 60;
-/// The seconds to wait when some catalog was never analyzed because somebody had it locked.
-pub const SOON: i64 = 5;
 /// `DATCONNLIMIT_INVALID_DB`: what is left of a database that was being dropped.
 const INVALID: i32 = -2;
 
@@ -29,30 +26,28 @@ fn databases(s: &mut Session) -> SqlResult<Vec<(Oid, bool)>> {
     Ok(found)
 }
 
-/// Works out the statistics of the catalogs that have none, which `autovacuum` does not decide, and gives whether some is
-/// left that can be the next time.
-fn first_statistics(s: &mut Session, errors: &mut Vec<SqlError>) -> SqlResult<bool> {
-    let failed = measure(s)?;
-    let left = failed.is_empty() && !alone(s, unmeasured)?.is_empty();
-    errors.extend(failed);
-    Ok(left)
-}
-
 /// Frees what the databases, the sessions, the tables and the indexes that went left, and works out the statistics of the
-/// catalogs of a new cluster and those of the tables that changed much, in every database that is there. `session` gives
-/// one of the node. The errors of what could not be are given back, with the seconds to wait until the next time.
+/// tables that changed much, in every database that is there. `session` gives one of the node. Every node calls it, and
+/// only one of them has to look at each database: `is_mine` says whether it is this one, and whether it looks after the
+/// list of the databases for [`Oid::INVALID`]. The errors of what could not be are given back, with the seconds to wait until the next time.
 ///
 /// # Errors
 ///
 /// The catalogs cannot be read.
-pub fn analyze(session: &mut dyn FnMut() -> SqlResult<Session>) -> SqlResult<(Vec<SqlError>, i64)> {
+pub fn analyze(
+    session: &mut dyn FnMut() -> SqlResult<Session>,
+    is_mine: &dyn Fn(Oid) -> bool,
+) -> SqlResult<(Vec<SqlError>, i64)> {
     let mut errors = Vec::new();
     let mut first = session()?;
     guc::start_cluster(&mut first)?;
-    let mut nap = first.guc.int("autovacuum_naptime", NAP);
-    errors.extend(sweep(&mut first).err());
+    let nap = first.guc.int("autovacuum_naptime", NAP);
+    if is_mine(Oid::INVALID) {
+        errors.extend(sweep(&mut first).err());
+    }
     // What fails in a database does not keep the others from theirs.
-    for (database, takes_connections) in databases(&mut first)? {
+    let all = databases(&mut first)?;
+    for (database, takes_connections) in all.into_iter().filter(|(oid, _)| is_mine(*oid)) {
         let mut s = session()?;
         s.database = database;
         if let Err(e) = guc::start_cluster(&mut s) {
@@ -61,11 +56,6 @@ pub fn analyze(session: &mut dyn FnMut() -> SqlResult<Session>) -> SqlResult<(Ve
         }
         match free(&mut s) {
             Ok((_, failed)) => errors.extend(failed),
-            Err(e) => errors.push(e),
-        }
-        match first_statistics(&mut s, &mut errors) {
-            Ok(true) => nap = nap.min(SOON),
-            Ok(false) => {}
             Err(e) => errors.push(e),
         }
         // Nobody changes the tables of one that takes none.

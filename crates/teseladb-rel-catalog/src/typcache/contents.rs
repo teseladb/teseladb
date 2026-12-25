@@ -113,10 +113,10 @@ pub fn domain_constraints(s: &mut Session, domain: Oid) -> SqlResult<Vec<DomainC
         }
         not_null |= form.typnotnull;
         let filter = [(con::CONTYPID, type_oid.into())];
-        let rows = s.catalog().scan(s, con::CONSTRAINT_RELATION_ID, &filter)?;
+        let rows = s.catalog().known(s, con::CONSTRAINT_RELATION_ID, &filter)?;
         let mut own = Vec::new();
-        for row in rows {
-            let c = PgConstraint::of(&row)?;
+        for row in rows.iter() {
+            let c = PgConstraint::of(row)?;
             if c.contype != con::CONSTRAINT_CHECK {
                 continue;
             }
@@ -145,7 +145,7 @@ pub fn domain_constraints(s: &mut Session, domain: Oid) -> SqlResult<Vec<DomainC
 /// The values of an enumeration in their order.
 pub fn enum_labels(s: &mut Session, type_oid: Oid) -> SqlResult<Vec<PgEnum>> {
     let filter = [(pg_enum::ENUMTYPID, type_oid.into())];
-    let rows = s.catalog().scan(s, pg_enum::ENUM_RELATION_ID, &filter)?;
+    let rows = s.catalog().known(s, pg_enum::ENUM_RELATION_ID, &filter)?;
     let mut labels = rows.iter().map(|r| PgEnum::of(r)).collect::<SqlResult<Vec<_>>>()?;
     labels.sort_by(|a, b| a.enumsortorder.total_cmp(&b.enumsortorder));
     Ok(labels)

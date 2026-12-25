@@ -1,5 +1,5 @@
 //! The scans of rows of SQL that do not give them one by one: by columns, whole blocks at a time (032 FR-013), or what a
-//! program makes of them (032 FR-008).
+//! program makes of them (032 FR-008), or only some of them, by their keys.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -28,6 +28,21 @@ pub enum RowsScan {
         /// The mark.
         since: Since,
     },
+    /// Those of some keys of the interval, each after the one before, and none of the others.
+    Keys(Arc<[Vec<u8>]>),
+}
+
+/// The values of some keys, each in its place, from what a [`RowsScan::Keys`] of them gave.
+#[must_use]
+pub fn values_of(keys: &[Vec<u8>], pieces: Vec<Piece>) -> Vec<Option<Vec<u8>>> {
+    let mut rows = pieces.into_iter().peekable();
+    let mut value = |key: &Vec<u8>| match rows
+        .next_if(|piece| matches!(piece, Piece::Row((k, _)) if k == key))?
+    {
+        Piece::Row((_, (_, value))) => Some(value),
+        Piece::Columns(_) | Piece::Passed(_) => None,
+    };
+    keys.iter().map(&mut value).collect()
 }
 
 /// The first key after another.

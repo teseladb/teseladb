@@ -14,7 +14,7 @@ use crate::Deaf;
 use crate::statements::Client;
 
 /// A node with some rules, a directory with one password and an issuer whose tokens say of whom they are.
-struct Ruled(&'static str);
+pub struct Ruled(pub &'static str);
 
 impl Site for Ruled {
     fn rules(&self) -> Vec<Rule> {

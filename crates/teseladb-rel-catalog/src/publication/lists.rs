@@ -143,7 +143,7 @@ pub fn excluded_tables(s: &mut Session, publication: Oid, parts: Parts) -> SqlRe
 /// The publications of all the tables.
 pub fn all_tables_publications(s: &mut Session) -> SqlResult<Vec<Oid>> {
     let filter = [(pg_publication::PUBALLTABLES, true.into())];
-    let rows = s.catalog().scan(s, PgPublication::CATALOG, &filter)?;
+    let rows = s.catalog().known(s, PgPublication::CATALOG, &filter)?;
     rows.iter().map(|row| row.oid(pg_publication::OID)).collect()
 }
 

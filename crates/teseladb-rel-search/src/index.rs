@@ -127,14 +127,33 @@ impl TextIndex {
         Ok(index)
     }
 
-    /// The query of some conditions.
-    pub fn query(
+    /// The query of some conditions already prepared.
+    pub fn query(&self, index: &MemIndex, keys: &[ScanKey]) -> SqlResult<Option<Document>> {
+        query_of(index, &self.columns, keys)
+    }
+
+    /// What it keeps of a row, with the vectors of its texts or without them.
+    fn kept(
         &self,
         s: &mut Session,
-        index: &MemIndex,
-        keys: &[ScanKey],
-    ) -> SqlResult<Option<Document>> {
-        query_of(index, &self.columns, &self.prepare(s, keys)?)
+        values: &[Option<Datum>],
+        model: Option<&str>,
+    ) -> SqlResult<Option<Vec<u8>>> {
+        let mut document = Document::new();
+        for (column, value) in self.columns.iter().zip(values) {
+            let Some(value) = value else { continue };
+            let value = column.value_type.value(s, value)?;
+            if let (Some(model), true, Value::String(text)) =
+                (model, has_vector(column.value_type), &value)
+                && !text.is_empty()
+            {
+                let vector = vector(s, model, text, Use::Document)?;
+                document.push(vector_field(&column.name), vector);
+            }
+            document.push(column.name.clone(), value);
+        }
+        // A row with nothing is there too: it meets a query of what a row must not have.
+        entry_of(&document).map(Some)
     }
 }
 
@@ -155,21 +174,26 @@ impl SearchIndex for TextIndex {
     }
 
     fn entry(&self, s: &mut Session, values: &[Option<Datum>]) -> SqlResult<Option<Vec<u8>>> {
-        let mut document = Document::new();
-        for (column, value) in self.columns.iter().zip(values) {
-            let Some(value) = value else { continue };
-            let value = column.value_type.value(s, value)?;
-            if let (Some(model), true, Value::String(text)) =
-                (&self.model, has_vector(column.value_type), &value)
-                && !text.is_empty()
-            {
-                let vector = vector(s, model, text, Use::Document)?;
-                document.push(vector_field(&column.name), vector);
-            }
-            document.push(column.name.clone(), value);
+        self.kept(s, values, self.model.as_deref())
+    }
+
+    /// The vectors come from the texts, and asking for them again costs as much as the first time.
+    fn name_of(&self, s: &mut Session, values: &[Option<Datum>]) -> SqlResult<Option<Vec<u8>>> {
+        self.kept(s, values, None)
+    }
+
+    fn name_in(&self, entry: &[u8]) -> SqlResult<Vec<u8>> {
+        if self.model.is_none() {
+            return Ok(entry.to_vec());
         }
-        // A row with nothing is there too: it meets a query of what a row must not have.
-        entry_of(&document).map(Some)
+        let vectors: Vec<String> = self.columns.iter().map(|c| vector_field(&c.name)).collect();
+        let mut name = Document::new();
+        for (field, value) in document(entry)?.iter() {
+            if !vectors.iter().any(|v| v == field) {
+                name.push(field, value.clone());
+            }
+        }
+        entry_of(&name)
     }
 
     fn prepare(&self, s: &mut Session, keys: &[ScanKey]) -> SqlResult<Vec<ScanKey>> {

@@ -272,6 +272,9 @@ fn analyze_as_owner(
         Sample { rows: Vec::new(), apart: apart(), total: 0.0, types: types(rel) }
     };
     if !sample.rows.is_empty() {
+        // All of them are worked out before any is written: what is known of the types and their operators is worked out
+        // again after a change of a catalog.
+        let mut found = Vec::new();
         for column in &columns {
             let values: Vec<_> =
                 sample.rows.iter().map(|row| row.get(column.number).cloned()).collect();
@@ -280,11 +283,14 @@ fn analyze_as_owner(
                 if let Some(distinct) = given_distinct(s, rel, column.number, inherited)? {
                     stats.distinct = distinct as f32;
                 }
-                write(s, rel.oid, column.number, inherited, &stats)?;
+                found.push((rel.oid, column.number, stats));
             }
         }
         for index in &mut indexes {
-            of_expressions(s, index, &sample)?;
+            found.extend(of_expressions(s, index, &sample)?);
+        }
+        for (relation, number, stats) in &found {
+            write(s, *relation, *number, inherited, stats)?;
         }
         extended::build(s, rel, &entries, &sample, (inherited, options))?;
     }
@@ -298,19 +304,18 @@ fn analyze_as_owner(
         report(s, rel.oid, Work::Analyze { auto: options.auto });
     }
     if !inherited {
-        update_relation(s, rel.oid, sample.total, Some(!rel.indexes.is_empty()))?;
+        let mut sizes = vec![(rel.oid, sample.total, Some(!rel.indexes.is_empty()))];
         for index in &indexes {
-            update_relation(s, index.index.oid, (index.fraction * sample.total).ceil(), None)?;
+            sizes.push((index.index.oid, (index.fraction * sample.total).ceil(), None));
         }
         // One whose entries are the rows of the table is not among them, and has them all.
         let is_apart = |oid: &&Oid| !indexes.iter().any(|on| on.index.oid == **oid);
         if is_stored {
-            for index in rel.indexes.iter().filter(is_apart) {
-                update_relation(s, *index, sample.total, None)?;
-            }
+            sizes.extend(rel.indexes.iter().filter(is_apart).map(|i| (*i, sample.total, None)));
         }
+        update_relations(s, &sizes)?;
     } else if rel.kind == pg_class::RELKIND_PARTITIONED_TABLE {
-        update_relation(s, rel.oid, sample.total, Some(!rel.indexes.is_empty()))?;
+        update_relations(s, &[(rel.oid, sample.total, Some(!rel.indexes.is_empty()))])?;
     }
     Ok(())
 }
@@ -330,10 +335,14 @@ fn given_distinct(
 }
 
 /// `compute_index_stats`: those of the expressions of an index in the rows it has.
-fn of_expressions(s: &mut Session, on: &mut Expressions, sample: &Sample) -> SqlResult<()> {
+fn of_expressions(
+    s: &mut Session,
+    on: &mut Expressions,
+    sample: &Sample,
+) -> SqlResult<Vec<(Oid, i16, Stats)>> {
     let index = on.index.clone();
     if on.columns.is_empty() && index.predicate.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut rows = Vec::new();
     let mut count = 0usize;
@@ -349,14 +358,15 @@ fn of_expressions(s: &mut Session, on: &mut Expressions, sample: &Sample) -> Sql
     }
     on.fraction = count as f64 / sample.rows.len() as f64;
     let total = (on.fraction * sample.total).ceil();
+    let mut found = Vec::with_capacity(on.columns.len());
     for column in &on.columns {
         let values: Vec<_> = rows.iter().map(|row| row.get(column.number).cloned()).collect();
         let values = Values { values: &values, apart: &sample.apart, total };
         if let Some(stats) = column.compute(s, &values)? {
-            write(s, index.oid, column.number, false, &stats)?;
+            found.push((index.oid, column.number, stats));
         }
     }
-    Ok(())
+    Ok(found)
 }
 
 /// `update_attstats`: leaves the statistics of a column in `pg_statistic`.
@@ -378,44 +388,47 @@ fn write(
     }
 }
 
-/// `vac_update_relstats`: how large a relation is now, in its row of `pg_class`. Every row it has can be seen by all: there
-/// are no versions of them in it.
-pub fn update_relation(
-    s: &mut Session,
-    relation: Oid,
-    rows: f64,
-    has_index: Option<bool>,
-) -> SqlResult<()> {
-    let rel = s.relation(relation)?;
-    let stored = matches!(
-        rel.kind,
-        pg_class::RELKIND_RELATION | pg_class::RELKIND_MATVIEW | pg_class::RELKIND_INDEX
-    );
-    let count = if stored {
-        let source = RelStore::of(s)?.source;
-        i32::try_from(pages(&source, s, &rel)?).unwrap_or(i32::MAX)
-    } else if rel.kind == pg_class::RELKIND_FOREIGN_TABLE {
-        let count = foreign_pages(s, &rel)?.unwrap_or(0);
-        i32::try_from(count).unwrap_or(i32::MAX)
-    } else {
-        // As the reference says that there is nothing in it.
-        -1
-    };
-    let change = |row: &Row| {
-        let mut new = row
-            .with(pg_class::RELTUPLES, Some((rows as f32).into()))
-            .with(pg_class::RELPAGES, Some(count.into()));
-        if stored && rel.kind != pg_class::RELKIND_INDEX {
-            new = new
-                .with(pg_class::RELALLVISIBLE, Some(count.into()))
-                .with(pg_class::RELALLFROZEN, Some(count.into()));
-        }
-        if has_index == Some(false) {
-            new = new.with(pg_class::RELHASINDEX, Some(false.into()));
-        }
-        Ok((new != *row).then_some(new))
-    };
+/// A relation, how many rows it has and, for a table, whether it has indexes.
+pub type Size = (Oid, f64, Option<bool>);
+
+/// `vac_update_relstats`: how large some relations are now, in their rows of `pg_class`. Every row they have can be seen by
+/// all: there are no versions of them. All are measured before any of them is written, because what is kept of the
+/// catalogs is read again after that.
+pub fn update_relations(s: &mut Session, sizes: &[Size]) -> SqlResult<()> {
+    let mut measured = Vec::with_capacity(sizes.len());
+    for (relation, rows, has_index) in sizes {
+        let rel = s.relation(*relation)?;
+        let is_table = matches!(rel.kind, pg_class::RELKIND_RELATION | pg_class::RELKIND_MATVIEW);
+        let count = if is_table || rel.kind == pg_class::RELKIND_INDEX {
+            let source = RelStore::of(s)?.source;
+            i32::try_from(pages(&source, s, &rel)?).unwrap_or(i32::MAX)
+        } else if rel.kind == pg_class::RELKIND_FOREIGN_TABLE {
+            let count = foreign_pages(s, &rel)?.unwrap_or(0);
+            i32::try_from(count).unwrap_or(i32::MAX)
+        } else {
+            // As the reference says that there is nothing in it.
+            -1
+        };
+        measured.push((*relation, *rows as f32, count, is_table, *has_index == Some(false)));
+    }
     let catalog = s.catalog();
-    let filter = [(pg_class::OID, relation.into())];
-    catalog.update_in_place(s, pg_class::RELATION_RELATION_ID, &filter, &change)
+    for (relation, rows, count, is_table, no_index) in measured {
+        let change = |row: &Row| {
+            let mut new = row
+                .with(pg_class::RELTUPLES, Some(rows.into()))
+                .with(pg_class::RELPAGES, Some(count.into()));
+            if is_table {
+                new = new
+                    .with(pg_class::RELALLVISIBLE, Some(count.into()))
+                    .with(pg_class::RELALLFROZEN, Some(count.into()));
+            }
+            if no_index {
+                new = new.with(pg_class::RELHASINDEX, Some(false.into()));
+            }
+            Ok((new != *row).then_some(new))
+        };
+        let filter = [(pg_class::OID, relation.into())];
+        catalog.update_in_place(s, pg_class::RELATION_RELATION_ID, &filter, &change)?;
+    }
+    Ok(())
 }

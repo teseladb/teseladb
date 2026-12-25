@@ -13,6 +13,7 @@ mod bytes;
 mod changes;
 #[path = "../../../teseladb-rel-txn/tests/cluster/mod.rs"]
 mod cluster;
+mod connecting;
 mod copying;
 mod core;
 mod cursors;
@@ -58,6 +59,7 @@ mod transactions;
 mod two_phase;
 mod types;
 mod waiting;
+mod work;
 mod workers;
 
 use std::cell::RefCell;

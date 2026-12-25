@@ -604,7 +604,7 @@ fn has_instead_of_insert(s: &mut Session, relation: &Relation) -> SqlResult<bool
         return Ok(false);
     }
     let filter = [(pg_trigger::TGRELID, relation.oid.into())];
-    let rows = s.catalog().scan(s, pg_trigger::TRIGGER_RELATION_ID, &filter)?;
+    let rows = s.catalog().known(s, pg_trigger::TRIGGER_RELATION_ID, &filter)?;
     let all = pg_trigger::TRIGGER_TYPE_ROW
         | pg_trigger::TRIGGER_TYPE_INSTEAD
         | pg_trigger::TRIGGER_TYPE_INSERT;

@@ -65,13 +65,18 @@ pub fn is_system(rel: &Relation) -> bool {
 
 /// Where the keys of a table are. Those of a temporary one are from here on of the session.
 pub fn space_of(s: &mut Session, rel: &Relation) -> SqlResult<TableSpace> {
-    let shared = matches!(rel.row.get(pg_class::RELISSHARED), Some(v) if v.as_bool()?);
-    let database = if shared { 0 } else { s.database.0 };
-    let space = TableSpace { database, table: storage_of(rel)?.0 };
+    let space = space_in(s, &rel.row, rel.oid)?;
     if rel.persistence == pg_class::RELPERSISTENCE_TEMP {
         own(s, space)?;
     }
     Ok(space)
+}
+
+/// The same, from the row of a relation that is not temporary.
+pub(crate) fn space_in(s: &Session, row: &Row, oid: Oid) -> SqlResult<TableSpace> {
+    let shared = matches!(row.get(pg_class::RELISSHARED), Some(v) if v.as_bool()?);
+    let database = if shared { 0 } else { s.database.0 };
+    Ok(TableSpace { database, table: storage_in(row, oid)?.0 })
 }
 
 /// The number of the storage of a relation: `relfilenode`, or its identifier when it has none.

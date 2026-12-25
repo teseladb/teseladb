@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use teseladb_hlc::{Hlc, Next};
 use teseladb_range::changed::{ChangedPage, Since};
-use teseladb_range::host::{RangeError, Reply, RowsScan, TxnOp, next_key};
+use teseladb_range::host::{RangeError, Reply, RowsScan, TxnOp, next_key, values_of};
 use teseladb_range::push::TxnView;
 use teseladb_range::pushdown::{self, Program, Room};
 use teseladb_range::read::ReadConcern;
@@ -298,13 +298,21 @@ impl Cluster for NodeCluster {
         keys: &[Vec<u8>],
         read: &Read,
     ) -> SqlResult<Result<Vec<Option<Vec<u8>>>, RangeError>> {
-        let request = |key: &Vec<u8>| (key.clone(), read_of(key, None, false, read));
-        let requests: Vec<_> = keys.iter().map(request).collect();
-        let value = |answer| match answer? {
-            RemoteReply::Value { value, .. } => Ok(value.map(|(_, bytes)| bytes)),
-            _ => Err(RangeError::Unavailable),
+        let request = |keys: &[Vec<u8>]| match keys {
+            [key] => (key.clone(), read_of(key, None, false, read)),
+            _ => (keys[0].clone(), read_of_keys(keys, read)),
         };
-        Ok(self.ask(&requests)?.into_iter().map(value).collect())
+        let requests: Vec<_> = keys.chunks(KEYS_AT_ONCE).map(request).collect();
+        let mut values = Vec::with_capacity(keys.len());
+        for (keys, answer) in keys.chunks(KEYS_AT_ONCE).zip(self.ask(&requests)?) {
+            match answer {
+                Ok(RemoteReply::Value { value, .. }) => values.push(value.map(|(_, v)| v)),
+                Ok(RemoteReply::Pieces(pieces)) => values.extend(values_of(keys, pieces)),
+                Ok(_) => return Ok(Err(RangeError::Unavailable)),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        Ok(Ok(values))
     }
 
     fn scan(
@@ -646,6 +654,23 @@ impl NodeCluster {
             other => Err(failed("the size of a range could not be told", &other)),
         }
     }
+}
+
+/// The keys a range is asked for in one request, at most: few enough to go before the long scans.
+const KEYS_AT_ONCE: usize = 100;
+
+/// The rows of some keys of a range, at least one, each after the one before.
+fn read_of_keys(keys: &[Vec<u8>], read: &Read) -> RemoteReq {
+    let last = &keys[keys.len() - 1];
+    RemoteReq::ScanRows(Box::new(ScanRows {
+        start: keys[0].clone(),
+        end: [last.as_slice(), &[0]].concat(),
+        limit: keys.len() as u32,
+        at: read.ts,
+        view: read.view.clone(),
+        uncertain_to: read.uncertain_to,
+        how: RowsScan::Keys(keys.into()),
+    }))
 }
 
 fn read_of(key: &[u8], scan: Option<(Vec<u8>, u32)>, backward: bool, read: &Read) -> RemoteReq {

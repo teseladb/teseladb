@@ -5,7 +5,7 @@ use std::rc::Rc;
 use teseladb_bson::{Document, Value};
 use teseladb_rel_core::array::Array;
 use teseladb_rel_core::ids::pg_type::TEXTOID;
-use teseladb_rel_core::index_method::{Search, SearchIndex, Searches};
+use teseladb_rel_core::index_method::{Found, Search, SearchIndex, Searches};
 use teseladb_rel_core::record::{Record, deform};
 use teseladb_rel_core::{Datum, FnCall, Session, SqlError, SqlResult, states};
 use teseladb_rel_data::json::jsonb::{self, Container};
@@ -59,13 +59,13 @@ fn searches(s: &mut Session, row: &Datum) -> SqlResult<(Vec<Search>, teseladb_re
     Ok((searches, row))
 }
 
-/// The last search that found a row, what its index keeps of the row and its score.
-fn found(s: &mut Session, row: &Datum) -> SqlResult<Option<(Search, Vec<u8>, f32)>> {
+/// The last search that found a row, and what it found.
+fn found(s: &mut Session, row: &Datum) -> SqlResult<Option<(Search, Found)>> {
     let (searches, row) = searches(s, row)?;
     for search in searches {
-        let Some(entry) = (search.entry_of.clone())(s, &row)? else { continue };
-        if let Some(score) = search.scores.get(&entry[..]).copied() {
-            return Ok(Some((search, entry, score)));
+        let Some(name) = (search.name_of.clone())(s, &row)? else { continue };
+        if let Some(found) = search.found.get(&name).cloned() {
+            return Ok(Some((search, found)));
         }
     }
     Ok(None)
@@ -74,7 +74,7 @@ fn found(s: &mut Session, row: &Datum) -> SqlResult<Option<(Search, Vec<u8>, f32
 /// `tesela_score(row)`
 pub fn score(s: &mut Session, c: &mut FnCall<'_>) -> SqlResult<Option<Datum>> {
     let row = c.arg(0)?.clone();
-    Ok(found(s, &row)?.map(|(_, _, score)| score.into()))
+    Ok(found(s, &row)?.map(|(_, found)| found.score.into()))
 }
 
 fn text_index(index: &dyn SearchIndex) -> SqlResult<&TextIndex> {
@@ -87,11 +87,11 @@ pub fn highlight(s: &mut Session, c: &mut FnCall<'_>) -> SqlResult<Option<Datum>
     let (start, stop) = (c.arg_str(2)?.to_owned(), c.arg_str(3)?.to_owned());
     let (field, fragments) = (c.arg_str(1)?.to_owned(), c.arg(4)?.as_i32()?);
     let row = c.arg(0)?.clone();
-    let Some((search, entry, _)) = found(s, &row)? else { return Ok(None) };
+    let Some((search, Found { entry, .. })) = found(s, &row)? else { return Ok(None) };
     let own = text_index(&*search.index)?;
     let index = own.index([(&[][..], &entry[..])].into_iter())?;
     let how = Document::new().with("path", field).with("maxNumPassages", fragments);
-    let Some(query) = own.query(s, &index, &search.keys)? else { return Ok(None) };
+    let Some(query) = own.query(&index, &search.prepared)? else { return Ok(None) };
     let query = query.with("highlight", how);
     let marked = search::highlights(&index, &query, &[]).map_err(failed)?;
     let Some(Value::Array(marked)) = marked else { return Ok(None) };
@@ -126,7 +126,7 @@ pub fn facets_step(s: &mut Session, c: &mut FnCall<'_>) -> SqlResult<Option<Datu
     let Some(search) = searches.into_iter().next() else {
         return Err(no_index("function tesela_facets"));
     };
-    let entry = (search.entry_of)(s, &row)?;
+    let entry = (search.name_of)(s, &row)?;
     if state::<Facets>(c)?.is_none() {
         let asked = c.arg_opt(2).ok_or_else(|| wrong("the facets cannot be null"))?;
         let Value::Document(asked) = json(Container::new(asked)?.as_item())? else {

@@ -51,7 +51,7 @@ fn only_none(s: &mut Session, rel: &Rc<Relation>, _: CmdType) -> SqlResult<Publi
     if s.slot::<NoneAt>().0 == Some(version) {
         return Ok(NOT_SENT);
     }
-    if !s.catalog().scan(s, pg_publication::PUBLICATION_RELATION_ID, &[])?.is_empty() {
+    if !s.catalog().known(s, pg_publication::PUBLICATION_RELATION_ID, &[])?.is_empty() {
         let message = format!("the publications of table \"{}\" cannot be read", rel.name);
         return Err(SqlError::unsupported(message));
     }
